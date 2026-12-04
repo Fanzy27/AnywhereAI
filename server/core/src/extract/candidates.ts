@@ -13,7 +13,7 @@ import {
 import type { Db } from '../db/pool.ts'
 import { commit } from '../docs/commit.ts'
 import type { DocEventSink } from '../docs/types.ts'
-import { getDoc } from '../docs/query.ts'
+import { AGENT_VISIBLE_DOC_SQL, getDoc } from '../docs/query.ts'
 import type { Tokenizer } from '../docs/tokenize.ts'
 import type { Log } from '../util/logger.ts'
 import { newId } from '../util/ids.ts'
@@ -272,7 +272,8 @@ export async function insertCandidates(ctx: InsertCtx, drafts: unknown[]): Promi
     if (d.kind === 'doc_patch') {
       const target = d.target
       if (!target.create) {
-        const known = ctx.structure.docs.find((x) => x.path === target.path)
+        // The structure index only holds the newest docs; older agent-visible docs are still valid targets.
+        const known = ctx.structure.docs.find((x) => x.path === target.path) ?? (await agentVisibleDocExists(ctx.db, target.path) ? { headings: undefined as string[] | undefined } : undefined)
         if (known === undefined) { needsReview++; reasons.push({ index, code: 'target', message: `unknown target doc: ${target.path}` }); continue }
         const forbidden = forbiddenTarget(target.path)
         if (forbidden !== undefined) { needsReview++; reasons.push({ index, code: 'target', message: forbidden }); continue }
@@ -293,7 +294,7 @@ export async function insertCandidates(ctx: InsertCtx, drafts: unknown[]): Promi
       } else {
         const forbidden = forbiddenTarget(target.path)
         if (forbidden !== undefined) { needsReview++; reasons.push({ index, code: 'target', message: forbidden }); continue }
-        const exists = ctx.structure.docs.find((x) => x.path === target.path)
+        const exists = ctx.structure.docs.find((x) => x.path === target.path) ?? (await agentVisibleDocExists(ctx.db, target.path) ? true : undefined)
         if (exists !== undefined) { needsReview++; reasons.push({ index, code: 'target', message: `doc already exists (set create=false): ${target.path}` }); continue }
         similar = await findSimilarDocs(ctx.db, draftText(d), ctx.tokenize !== undefined ? { tokenize: ctx.tokenize } : {})
         action = 'new'
@@ -850,3 +851,7 @@ export async function markCandidate(db: Db, id: string, o: { status: string; by:
 
 /** Dedupe decision for one payload (used by the API when the user edits a card before approving). */
 export function similarityOf(a: string, b: string): number { return similarity(a, b) }
+
+async function agentVisibleDocExists(db: Db, path: string): Promise<boolean> {
+  return (await db.query(`SELECT 1 FROM documents WHERE path = $1 AND ${AGENT_VISIBLE_DOC_SQL}`, [path])).rows.length > 0
+}

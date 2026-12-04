@@ -96,15 +96,26 @@ export class JsonRpcPeer {
 /** Feed a child's stdout into line-based handlers. Stdin errors (EPIPE on a dying child) are swallowed: exit handles them. */
 export function wireLines(child: ChildProcess, onLine: (line: string) => void): void {
   child.stdin?.on('error', () => {})
-  let rest = ''
   child.stdout?.setEncoding('utf8')
-  child.stdout?.on('data', (chunk: string) => {
-    rest += chunk
+  child.stdout?.on('data', lineSplitter(onLine))
+}
+
+/**
+ * Chunk → trimmed non-empty lines. Only the new chunk is searched for newlines and a partial line is kept as a list
+ * of pieces, so a single multi-megabyte line arriving in 64 KB chunks costs O(n), not O(n²) rescans/copies.
+ */
+export function lineSplitter(onLine: (line: string) => void): (chunk: string) => void {
+  let pending: string[] = []
+  return (chunk: string) => {
+    let start = 0
     let at: number
-    while ((at = rest.indexOf('\n')) !== -1) {
-      const line = rest.slice(0, at).trim()
-      rest = rest.slice(at + 1)
+    while ((at = chunk.indexOf('\n', start)) !== -1) {
+      const piece = chunk.slice(start, at)
+      const line = (pending.length > 0 ? pending.join('') + piece : piece).trim()
+      pending = []
+      start = at + 1
       if (line !== '') onLine(line)
     }
-  })
+    if (start < chunk.length) pending.push(start === 0 ? chunk : chunk.slice(start))
+  }
 }

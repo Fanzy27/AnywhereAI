@@ -25,6 +25,7 @@ import { writeClaudeCustomTitle } from '../discovery/native-sync.ts'
 import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport, LocalAttachment, CommandListResult, ConfigureSessionOptions, ExecuteCommandOptions, ExecuteCommandResult, ForkOptions, PermissionTier, SideAskOptions, SideAskResult } from './types.ts'
 import { stripLocalAttachments } from '../attachments.ts'
 import { extractToolCallDescription } from './background-helpers.ts'
+import { lineSplitter } from './jsonrpc.ts'
 
 /** Claude Code tools that only read; everything else may change files or run something. */
 export const READ_TOOLS: ReadonlySet<string> = new Set(['Read', 'Glob', 'Grep', 'LS', 'WebFetch', 'WebSearch', 'TodoWrite', 'NotebookRead'])
@@ -491,17 +492,8 @@ class ClaudeSession implements AdapterSession {
     }
     child.stdin?.on('error', () => { this.dead = true })
     child.on('exit', (code, sig) => { exited(code, sig ? `signal ${sig}` : undefined) })
-    let rest = ''
     child.stdout?.setEncoding('utf8')
-    child.stdout?.on('data', (chunk: string) => {
-      rest += chunk
-      let at: number
-      while ((at = rest.indexOf('\n')) !== -1) {
-        const line = rest.slice(0, at).trim()
-        rest = rest.slice(at + 1)
-        if (line !== '') this.onLine(line)
-      }
-    })
+    child.stdout?.on('data', lineSplitter((line) => this.onLine(line)))
     await new Promise<void>((resolve, reject) => {
       child.once('spawn', () => { resolve() })
       child.once('error', (e) => { this.dead = true; reject(new Error(`${this.spec.command} could not start: ${e.message}`)) })

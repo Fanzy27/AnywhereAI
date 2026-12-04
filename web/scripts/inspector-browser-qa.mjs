@@ -24,7 +24,9 @@ import { loadConfig } from '../../server/core/src/config.ts'
 import { createRootLogger } from '../../server/core/src/util/logger.ts'
 import { TestDevice } from '../../server/core/test/helpers.ts'
 
-const { chromium } = createRequire(process.env.AA_BROWSER_TOOLS_MANIFEST ?? '/nonexistent/package.json')('playwright-core')
+const { chromium } = createRequire(process.env.AA_BROWSER_TOOLS_MANIFEST
+  ?? [new URL('../../node_modules/playwright-core/package.json', import.meta.url).pathname, '/tmp/aa-browser-tools/package.json'].find((p) => existsSync(p))
+  ?? '/nonexistent/package.json')('playwright-core')
 const distIndex = new URL('../dist/index.html', import.meta.url).pathname
 if (!existsSync(distIndex)) { console.error('web/dist is missing — run `npm run build` in web/ first'); process.exit(1) }
 const root = mkdtempSync(join(tmpdir(), 'aa-inspector-qa-')), started = Date.now(), checks = []
@@ -284,9 +286,38 @@ try {
     const { hidden, tab, manual, expanded } = sessions[key]
     return { hidden, tab, manual, expanded }
   }, sid)
-  const actTab = (name) => page.locator('.orca-actbar').getByRole('tab', { name, exact: true })
+  // The Orca activity bar was replaced by a browser-like workspace tab strip (rendered into the window bar) plus a
+  // "New tab" launcher. `actTab(name)` focuses the existing workspace tab of that kind, or opens one via the launcher.
+  const ACT_KIND = { Explorer: 'files', Files: 'files', Subagents: 'subagents', Terminal: 'terminal', Browser: 'browser' }
+  const wsTabbar = page.locator('[data-testid="workspace-tabbar"]').first()
+  const wsTab = (kind) => wsTabbar.locator(`.aa-ws-tab[data-tab-kind="${kind}"]`).first()
+  const actTab = async (name) => {
+    const kind = ACT_KIND[name]
+    if (await wsTab(kind).count()) { await wsTab(kind).getByRole('tab').click(); return }
+    await wsTabbar.getByTestId('workspace-new-tab').click()
+    await page.getByTestId(`launcher-open-${kind}`).click()
+  }
+  // A Files workspace tab keeps a per-tab history (hub → file → file …); "Back to Explorer" is now history Back until
+  // the hub (Explorer) view is showing again.
+  const toExplorer = async () => {
+    for (let i = 0; i < 8; i++) {
+      if (await panel.locator('[data-testid="inspector-explorer"]:visible').count()) return
+      const back = panel.locator('[data-testid="files-nav-back"]:visible').first()
+      if (!(await back.count()) || await back.isDisabled()) break
+      await back.click()
+      await sleep(150)
+    }
+    if (!(await panel.locator('[data-testid="inspector-explorer"]:visible').count())) throw new Error('could not return to the Explorer hub')
+  }
+  // In a narrow panel the file tree is an overlay behind the "Toggle file tree" button and closes when a file opens.
+  const toTree = async () => {
+    await toExplorer()
+    if (await panel.locator('[data-testid="inspector-file-tree"]:visible').count()) return
+    await panel.locator('[data-testid="files-toggle-tree"]:visible').first().click()
+    await panel.locator('[data-testid="inspector-file-tree"]:visible').waitFor({ timeout: 8000 })
+  }
 
-  await check('panel starts hidden; header toggle opens Orca sidebar at 360–400px with single activity bar', async () => {
+  await check('panel starts hidden; header toggle opens Orca sidebar at 360–400px with one workspace tab strip', async () => {
     await page.goto(base + '/#/chat/ses_insp')
     await page.locator('.chat-scroll').waitFor({ timeout: 15000 })
     await page.getByText('Root answer', { exact: true }).waitFor({ timeout: 15000 })
@@ -311,9 +342,17 @@ try {
     // Pure Orca right sidebar: single top activity bar (no legacy DSH wb-tabbar or duplicate rail).
     assert.equal(await page.locator('.wb-tabbar').count(), 0, 'legacy DSH wb-tabbar is removed')
     assert.equal(await page.locator('.orca-wb-rail').count(), 0, 'no duplicate second rail')
-    assert.equal(await page.locator('.orca-actbar [role="tab"]').count(), 5, '5 Orca activity bar icons')
+    assert.equal(await page.locator('[data-testid="workspace-tabbar"]').count(), 1, 'one workspace tab strip')
+    assert.equal(await wsTabbar.getByRole('tab').count(), 1, 'a fresh panel has one workspace tab')
+    assert.equal(await wsTab('files').getByRole('tab').getAttribute('aria-selected'), 'true', 'the Files tab is active by default')
     assert.equal(await panel.locator('[data-testid="inspector-explorer"]').count(), 1, 'Explorer mounts by default')
-    await actTab('Subagents').click()
+    // "New tab" offers the four workspace destinations that the old activity bar held (Changes now lives in Files).
+    await wsTabbar.getByTestId('workspace-new-tab').click()
+    await panel.locator('[data-testid="workspace-launcher"]').waitFor()
+    for (const kind of ['files', 'terminal', 'browser', 'subagents']) {
+      assert.equal(await page.getByTestId(`launcher-open-${kind}`).count(), 1, `launcher card for ${kind}`)
+    }
+    await page.getByTestId('launcher-open-subagents').click()
     await waitFor(async () => (await panel.getAttribute('data-tab')) === 'subagents', 'Activity bar opens Subagents')
   })
 
@@ -350,10 +389,10 @@ try {
     ])
     await waitFor(async () => (await panel.getAttribute('data-tab')) === 'files', 'presentation opens the Files tab')
     // Return from file preview to Orca Explorer to see the Delivered section.
-    await panel.getByRole('button', { name: 'Back to Explorer', exact: true }).click()
+    await toExplorer()
     const presented = panel.locator('[data-testid="inspector-presented"]')
-    await waitFor(async () => (await presented.locator('.orca-fe-delivered-row').count()) === 2, 'one row per presented path')
-    await presented.locator('.orca-fe-delivered-row', { hasText: 'report.md' }).click()
+    await waitFor(async () => (await presented.locator('.aa-hub-file-row').count()) === 2, 'one row per presented path')
+    await presented.locator('.aa-hub-file-row', { hasText: 'report.md' }).click()
     await waitFor(async () => (await panelText()).includes('from the device'), 'presented body from the device')
     const presentedText = await panelText()
     assert.equal(await panel.locator('.orca-fe-source-pill').count(), 0, 'presented preview must not render source pill')
@@ -362,13 +401,13 @@ try {
   })
 
   await check('the owner can browse the Orca expandable file tree and open any file (files/list + files read)', async () => {
-    await panel.getByRole('button', { name: 'Back to Explorer', exact: true }).click()
+    await toExplorer()
     const explorer = panel.locator('[data-testid="inspector-explorer"]:visible')
     await explorer.waitFor({ timeout: 8000 })
     const filterInput = explorer.locator('[data-explorer-query-input="files"]')
     await filterInput.fill('/repo')
     await filterInput.press('Enter')
-    const tree = explorer.locator('[data-testid="inspector-file-tree"]')
+    const tree = panel.locator('[data-testid="inspector-file-tree"]:visible')
     await waitFor(async () => (await tree.innerText()).includes('src'), 'root directory listing')
     assert.ok((await tree.innerText()).includes('notes.md'), 'sibling file rendered in tree')
     // Click folder row to expand IN PLACE inside the tree (Orca multi-level tree behavior).
@@ -378,7 +417,8 @@ try {
     await tree.getByRole('treeitem', { name: 'app.ts', exact: true }).click()
     await waitFor(async () => (await panelText()).includes('export const app = 1'), 'browsed file body')
     const browsedText = await panelText()
-    assert.ok(browsedText.includes('/repo/src/app.ts'), 'browsed path is the active file')
+    // The preview header shows the path relative to the browsed root, so read the full path off the file view.
+    assert.equal(await panel.locator('.cx-file-view:visible').getAttribute('data-path'), '/repo/src/app.ts', 'browsed path is the active file')
     assert.equal(await panel.locator('.orca-fe-source-pill').count(), 0, 'browsed file preview has no source pill')
     assert.ok(!browsedText.includes('Opened by you') && !browsedText.includes('由你打开'), 'no provenance label on browsed file')
     assert.equal(await panel.locator('[data-testid="inspector-explorer"]:visible').count(), 0, 'explorer hides cleanly when file preview opens')
@@ -464,7 +504,7 @@ try {
     assert.equal(await panel.count(), 0, 'opening sidebar in ses_insp does NOT auto-open sidebar in ses_unsup')
     await toggle.click()
     await panel.waitFor()
-    await actTab('Subagents').click()
+    await actTab('Subagents')
     await waitFor(async () => (await panelText()).includes('Codex helper'), 'event-derived child row')
     assert.ok((await panelText()).includes('This engine does not support talking to subagents'), 'list-level unsupported note')
     await panel.locator('.cx-sub-row', { hasText: 'Codex helper' }).click()
@@ -512,14 +552,14 @@ try {
 
   await check('Orca multi-format previews render real PDF (pdf.js canvas), PNG image, CSV table, and Jupyter Notebook', async () => {
     await panel.waitFor()
-    await actTab('Explorer').click()
-    await panel.getByRole('button', { name: 'Back to Explorer', exact: true }).click()
+    await actTab('Explorer')
+    await toExplorer()
     const explorer = panel.locator('[data-testid="inspector-explorer"]:visible')
     await explorer.waitFor({ timeout: 8000 })
     const filterInput = explorer.locator('[data-explorer-query-input="files"]')
     await filterInput.fill('/repo/icml2026')
     await filterInput.press('Enter')
-    const tree = explorer.locator('[data-testid="inspector-file-tree"]')
+    const tree = panel.locator('[data-testid="inspector-file-tree"]:visible')
     await waitFor(async () => (await tree.innerText()).includes('main.pdf'), 'icml2026 directory loaded')
 
     // 1. Real PDF preview via pdf.js
@@ -531,7 +571,7 @@ try {
     assert.equal(await panel.locator('[data-preview="binary"]').count(), 0, 'PDF must NOT fall back to binary notice')
 
     // 2. Real PNG image preview via blob URL
-    await panel.getByRole('button', { name: 'Back to Explorer', exact: true }).click()
+    await toTree()
     await tree.getByRole('treeitem', { name: 'figure1.png', exact: true }).click()
     const imgView = panel.locator('[data-preview="image"]')
     await imgView.waitFor({ timeout: 10000 })
@@ -540,7 +580,7 @@ try {
     assert.ok(imgSrc?.startsWith('blob:'), 'PNG uses authenticated blob: URL')
 
     // 3. CSV table preview + Source toggle
-    await panel.getByRole('button', { name: 'Back to Explorer', exact: true }).click()
+    await toTree()
     await tree.getByRole('treeitem', { name: 'metrics.csv', exact: true }).click()
     const csvView = panel.locator('[data-preview="csv"]')
     await csvView.waitFor({ timeout: 10000 })
@@ -549,7 +589,7 @@ try {
     await panel.locator('[data-preview="code"]').waitFor({ timeout: 5000 })
 
     // 4. Jupyter Notebook (.ipynb) preview
-    await panel.getByRole('button', { name: 'Back to Explorer', exact: true }).click()
+    await toTree()
     await tree.getByRole('treeitem', { name: 'eval.ipynb', exact: true }).click()
     const nbView = panel.locator('[data-preview="ipynb"]')
     await nbView.waitFor({ timeout: 10000 })
@@ -593,7 +633,8 @@ try {
   await check('switching to Docs / Settings / Today and returning via sidebar Chat nav restores active session, tab, and open files without resetting', async () => {
     // ses_unsup currently has sidebar open on Files tab with multiple open files and textworld_env_cache.py active.
     // Switch to project_handoff.md and toggle Source view so we verify active pill + viewMode survive too.
-    await panel.locator('.orca-fe-open-pills [role="tab"]', { hasText: 'project_handoff.md' }).click()
+    // Open files are now workspace tabs (one Files tab per opened file) instead of pills inside the Files pane.
+    await wsTabbar.locator('.aa-ws-tab[data-tab-kind="files"]', { hasText: 'project_handoff.md' }).getByRole('tab').click()
     await waitFor(async () => (await panelText()).includes('Opened via relative citation!'), 'switched pill to project_handoff.md')
     await panel.getByRole('button', { name: 'View source', exact: true }).click()
     await panel.locator('[data-preview="code"]').waitFor({ timeout: 5000 })
@@ -612,7 +653,7 @@ try {
     assert.equal(await panel.getAttribute('data-tab'), 'files', 'sidebar stayed on Files tab')
     assert.equal(await panel.locator('.cx-file-view:visible').getAttribute('data-path'), '/repo/project_handoff.md', 'active open file restored')
     assert.equal(await panel.locator('[data-preview="code"]').count(), 1, 'Source view mode restored')
-    assert.ok((await panel.locator('.orca-fe-open-pills [role="tab"]').count()) >= 3, 'all open file pills preserved')
+    assert.ok((await wsTabbar.locator('.aa-ws-tab[data-tab-kind="files"]').count()) >= 3, 'all open file tabs preserved')
     assert.equal(await panel.locator('.orca-fe-source-pill').count(), 0, 'no source pill after returning')
   })
 
@@ -626,8 +667,11 @@ try {
     await waitFor(async () => (await panel.getAttribute('data-tab')) === 'subagents', 'ses_insp restored Subagents tab independently of ses_unsup')
     await waitFor(async () => (await panelText()).includes('Batch worker'), 'ses_insp restored selected subagent detail')
     // Switch ses_insp to Files tab (which previously opened /repo/src/app.ts, out/report.md, src/demo.ts).
-    await actTab('Explorer').click()
+    // Each opened file is its own workspace tab now; select the one that shows app.ts.
+    await wsTabbar.locator('.aa-ws-tab[data-tab-kind="files"]', { hasText: 'app.ts' }).getByRole('tab').click()
     await waitFor(async () => (await panel.getAttribute('data-tab')) === 'files', 'ses_insp switched to Files')
+    const insTabs = await wsTabbar.locator('.aa-ws-tab').allInnerTexts()
+    assert.ok(!insTabs.some((x) => x.includes('project_handoff.md')), 'ses_unsup file tabs never bleed into ses_insp: ' + insTabs.join(' | '))
     await waitFor(async () => (await panel.locator('.cx-file-view:visible').getAttribute('data-path')) === '/repo/src/app.ts', 'ses_insp restored its own active file /repo/src/app.ts')
     assert.ok(!(await panelText()).includes('project_handoff.md'), 'ses_unsup files never bleed into ses_insp')
 
@@ -668,6 +712,14 @@ try {
         localStorage.setItem('aa.settings.v1', JSON.stringify({ onboardingDone: true, packApplied: true, lang: 'zh' }))
       }, { token })
       const mPage = await mCtx.newPage()
+      // The phone roster lists keepers; plain device sessions sit in its collapsible "backstage" drawer.
+      const pickPhoneSession = async (sid) => {
+        const direct = mPage.locator(`.ph-session[data-session="${sid}"]`)
+        if (await direct.count()) { await direct.first().click(); return }
+        const row = mPage.locator(`[data-worker-session="${sid}"]`)
+        if (!(await row.count())) await mPage.locator('.ph-roster-backstage-toggle').click()
+        await row.first().click()
+      }
       mPage.on('pageerror', (e) => { errors.push('mobile: ' + e.message); console.log('PAGEERROR(mobile)', e.message) })
 
       // 1. Open ses_insp on phone and click a file path -> modal opens with OrcaFilePreviewPane and ZERO "由你打开".
@@ -682,11 +734,16 @@ try {
       assert.equal(await modal.locator('.orca-fe-source-pill').count(), 0, 'mobile preview has no source pill')
       assert.ok(!modalText.includes('由你打开') && !modalText.includes('Agent 展示给你') && !modalText.includes('Opened by you'), 'mobile preview omits "由你打开"')
 
-      // 2. Leave ses_insp to Docs, then tap bottom "对话" tab -> returns straight to #/chat/ses_insp with preview still open!
+      // 2. Leave ses_insp to Docs, then tap bottom Chat ("管家") tab -> returns straight to #/chat/ses_insp with preview still open!
       await mPage.evaluate(() => { location.hash = '#/docs' })
       await waitFor(async () => mPage.url().includes('#/docs'), 'mobile navigated to Docs')
-      await mPage.locator('.tabbar .tab', { hasText: '对话' }).click()
-      await waitFor(async () => mPage.url().includes('#/chat/ses_insp'), 'mobile Chat tab restored ses_insp')
+      // The phone Chat tab is labelled "管家" (keepers) in the current mobile vocabulary.
+      // In the default phone "roster" layout that tab always lands on the roster root (App.tsx goNav); re-entering
+      // ses_insp from there must bring back its still-open preview.
+      await mPage.locator('.tabbar .tab', { hasText: '管家' }).click()
+      await waitFor(async () => /#\/chat$/.test(mPage.url()), 'mobile Chat tab opened the roster root')
+      await pickPhoneSession('ses_insp')
+      await waitFor(async () => mPage.url().includes('#/chat/ses_insp'), 'mobile re-entered ses_insp')
       await modal.waitFor({ timeout: 10000 })
       assert.ok((await modal.innerText()).includes('device read: src/demo.ts'), 'mobile preview stayed open after Docs -> Chat')
 
@@ -700,7 +757,7 @@ try {
       // 4. Back to list -> enter ses_unsup -> open project_handoff.md (kept open) -> back to list -> switch back to ses_insp & ses_unsup.
       await mPage.locator('.ph-conv-bar .phone-back').click()
       await waitFor(async () => /#\/chat$/.test(mPage.url()), 'mobile backed to chat list')
-      await mPage.locator('.ph-session[data-session="ses_unsup"]').click()
+      await pickPhoneSession('ses_unsup')
       await waitFor(async () => mPage.url().includes('#/chat/ses_unsup'), 'mobile entered ses_unsup')
       assert.equal(await modal.count(), 0, 'ses_unsup starts without ses_insp modal')
       assert.equal(await filesBtn.count(), 0, 'ses_unsup has 0 open files initially')
@@ -826,7 +883,10 @@ try {
       dPage.on('pageerror', (e) => { errors.push('desktop: ' + e.message); console.log('PAGEERROR(desktop)', e.message) })
       await dPage.goto(base + '/#/chat/ses_unsup')
       const dPanel = dPage.locator('[data-testid="inspector"]')
-      const dTabItems = dPanel.locator('[data-testid="browser-tab-item"]')
+      // Browser pages are workspace tabs (kind "browser") in the shared tab strip, not a strip inside a Browser pane.
+      const dTabItems = dPage.locator('[data-testid="workspace-tabbar"] .aa-ws-tab[data-tab-kind="browser"]')
+      const dSelected = (i) => dTabItems.nth(i).getByRole('tab').getAttribute('aria-selected')
+      const bridgeIdFor = (host) => dPage.evaluate((h) => window.__browserLog.open.concat(window.__browserLog.navigate).find((o) => o.url.includes(h))?.id, host)
       await dPage.locator('.chat-scroll a[href="https://github.com/stablyai/orca"]').first().waitFor({ timeout: 15000 })
       assert.equal(await dPanel.count(), 0, 'desktop sidebar starts closed before clicking URL')
 
@@ -840,7 +900,7 @@ try {
       // 2. Clicking CJK-adjacent bare URL opens Tab 2 cleanly WITHOUT closing Tab 1.
       await dPage.locator('.chat-scroll a[href="https://example.com/spec"]').first().click()
       await waitFor(async () => (await dTabItems.count()) === 2, 'second URL opens Tab 2')
-      await waitFor(async () => (await dTabItems.nth(1).getAttribute('aria-selected')) === 'true', 'Tab 2 is active')
+      await waitFor(async () => (await dSelected(1)) === 'true', 'Tab 2 is active')
       assert.equal(await dPage.evaluate(() => window.__browserLog.close.length), 0, 'opening Tab 2 does NOT close Tab 1')
 
       // 3. Clicking inline-code URL opens Tab 3.
@@ -853,25 +913,30 @@ try {
 
       // 5. Re-clicking Tab 1's URL focuses existing Tab 1 without duplicating.
       await dPage.locator('.chat-scroll a[href="https://github.com/stablyai/orca"]').first().click()
-      await waitFor(async () => (await dTabItems.nth(0).getAttribute('aria-selected')) === 'true', 'duplicate URL focuses existing Tab 1')
+      await waitFor(async () => (await dSelected(0)) === 'true', 'duplicate URL focuses existing Tab 1')
       assert.equal(await dTabItems.count(), 4, 'still 4 tabs after re-clicking existing URL')
 
       // 6. Guest target=_blank event (`kind: 'open'`) spawns Tab 5 instead of overwriting Tab 1.
-      const tab1Id = await dTabItems.nth(0).getAttribute('data-browser-tab-id')
+      const tab1Id = await bridgeIdFor('github.com')
+      assert.ok(tab1Id, 'Tab 1 was opened through the host bridge')
       await dPage.evaluate((id) => window.__browserEmit({ id, kind: 'open', url: 'https://popup.example.com/page' }), tab1Id)
       await waitFor(async () => (await dTabItems.count()) === 5, 'guest window-open creates Tab 5')
       await waitFor(async () => (await dTabItems.nth(4).innerText()).includes('Title popup.example.com'), 'Tab 5 loads popup URL')
 
-      // 7. Clicking `+` opens Tab 6 (blank New tab) and focuses address bar.
-      await dPanel.locator('[data-testid="browser-new-tab"]').click()
-      await waitFor(async () => (await dTabItems.count()) === 6, '+ button creates Tab 6')
-      await waitFor(async () => (await dTabItems.nth(5).innerText()).includes('New tab'), 'Tab 6 shows New tab label')
+      // 7. `+` opens a "New tab" launcher; its Browser card turns it into blank browser Tab 6.
+      await dPage.locator('[data-testid="workspace-tabbar"] [data-testid="workspace-new-tab"]').click()
+      const launcherTab = dPage.locator('[data-testid="workspace-tabbar"] .aa-ws-tab[data-tab-kind="launcher"]')
+      await waitFor(async () => (await launcherTab.count()) === 1 && (await launcherTab.innerText()).includes('New tab'), '+ button opens a New tab launcher')
+      await dPage.getByTestId('launcher-open-browser').click()
+      await waitFor(async () => (await dTabItems.count()) === 6, 'launcher Browser card creates Tab 6')
+      await waitFor(async () => (await dSelected(5)) === 'true', 'Tab 6 is active')
 
       // 8. Switching to Tab 2 then closing Tab 2 closes ONLY Tab 2 in host bridge.
-      const tab2Id = await dTabItems.nth(1).getAttribute('data-browser-tab-id')
-      await dTabItems.nth(1).click()
-      await waitFor(async () => (await dTabItems.nth(1).getAttribute('aria-selected')) === 'true', 'clicked Tab 2 becomes active')
-      await dPanel.locator(`[data-browser-tab-id="${tab2Id}"] [data-testid="browser-tab-close"]`).click()
+      const tab2Id = await bridgeIdFor('example.com/spec')
+      assert.ok(tab2Id, 'Tab 2 was opened through the host bridge')
+      await dTabItems.nth(1).getByRole('tab').click()
+      await waitFor(async () => (await dSelected(1)) === 'true', 'clicked Tab 2 becomes active')
+      await dTabItems.nth(1).getByTestId('workspace-tab-close').click()
       await waitFor(async () => (await dTabItems.count()) === 5, 'closing Tab 2 leaves 5 tabs')
       await waitFor(async () => (await dPage.evaluate((id) => window.__browserLog.close.some((c) => c.id === id), tab2Id)), 'bridge.close called for Tab 2')
 

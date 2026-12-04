@@ -434,6 +434,9 @@ export class WakeDispatcher {
 
   private async drainOnce(): Promise<void> {
     if (this.stopped) return
+    // Idle fast path: the 2 s fallback tick must not resolve every online target (devices, sessions, hello JSON)
+    // when nothing is due. Enqueues still kick the dispatcher directly.
+    if (!(await this.wakes.hasDue())) return
     const targets = await this.resolveOnlineTargets()
     if (!targets.superTarget && targets.botTargets.length === 0) return
 

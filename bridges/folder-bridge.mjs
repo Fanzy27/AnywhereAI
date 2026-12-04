@@ -563,6 +563,10 @@ function splitPushBatches(events, maxCount = 500, maxBytes = MAX_PUSH_BATCH_BYTE
   return batches
 }
 
+/** Last catalog posted per (hub, folder) in this process, so an unchanged catalog is re-sent at most every 30 min. */
+const postedCatalogs = new Map()
+const CATALOG_REFRESH_MS = 30 * 60 * 1000
+
 export async function runFolderSyncCycle({
   baseUrl,
   sourceToken,
@@ -590,8 +594,16 @@ export async function runFolderSyncCycle({
   const discovered = new Map()
   const pendingEvents = []
   const updatedHashes = new Map()
+  const refreshed = new Map()
+  const scopeKey = JSON.stringify(monitoring)
 
   for (const f of files) {
+    // Unchanged size + mtime + scope: reuse the stored subjects instead of re-reading and re-hashing the file.
+    const known = state[f.relPath]
+    if (known && known.size === f.size && known.mtimeMs === f.mtimeMs && known.scopeKey === scopeKey && Array.isArray(known.subjects)) {
+      for (const s of known.subjects) discovered.set(s.id, s)
+      continue
+    }
     let raw
     try {
       raw = readFileSync(f.absPath, 'utf8')
@@ -611,26 +623,35 @@ export async function runFolderSyncCycle({
     for (const s of subjects) discovered.set(s.id, s)
 
     // Re-evaluate if file content changed OR monitoring scope changed since last sync.
-    const scopeKey = JSON.stringify(monitoring)
     const prev = state[f.relPath]
-    if (prev && prev.hash === hash && prev.scopeKey === scopeKey) continue
+    const fileMeta = { size: f.size, mtimeMs: f.mtimeMs, subjects }
+    if (prev && prev.hash === hash && prev.scopeKey === scopeKey) {
+      refreshed.set(f.relPath, { ...prev, ...fileMeta })
+      continue
+    }
 
     const allowedEvents = monitoring.mode === 'all'
       ? events
       : events.filter((e) => activeTargets.get(e.subject.id) === e.subject.kind)
 
     pendingEvents.push(...allowedEvents)
-    updatedHashes.set(f.relPath, { hash, scopeKey, syncedAt: Date.now() })
+    updatedHashes.set(f.relPath, { hash, scopeKey, syncedAt: Date.now(), ...fileMeta })
   }
+  for (const [rel, entry] of refreshed) state[rel] = entry
 
-  if (discovered.size > 0) {
+  const catalog = [...discovered.values()].slice(0, 2000)
+  const catalogKey = `${baseUrl}\u0000${targetPath}`
+  const catalogFingerprint = createHash('sha256').update(JSON.stringify(catalog)).digest('hex')
+  const lastCatalog = postedCatalogs.get(catalogKey)
+  if (discovered.size > 0 && (lastCatalog?.fingerprint !== catalogFingerprint || Date.now() - lastCatalog.at > CATALOG_REFRESH_MS)) {
     await aaFetch(
       baseUrl,
       sourceToken,
       '/api/v1/ingest/catalog',
-      { method: 'POST', body: { subjects: [...discovered.values()].slice(0, 2000) } },
+      { method: 'POST', body: { subjects: catalog } },
       fetchFn,
     )
+    postedCatalogs.set(catalogKey, { fingerprint: catalogFingerprint, at: Date.now() })
   }
 
   let accepted = 0

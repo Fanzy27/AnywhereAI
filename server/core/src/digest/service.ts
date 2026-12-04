@@ -1156,6 +1156,11 @@ export class DigestService {
       const r = await call(s.device_id, { sessionId, sinceSeq: since, limit: 200 })
       const wrong = r.entries.find((e) => e.sessionId !== sessionId)
       if (wrong) throw new ProtocolError('E_VALIDATION', 'digest_pull returned an entry for another session')
+      if (r.entries.length === 0 && r.throughSeq === since && !r.hasMore) {
+        // Nothing new on the device (the common case on reconnect): only clear the back-fill flag.
+        await this.lane.run(sessionId, () => this.upsertHead(sessionId, { digestState: 'fresh' }))
+        break
+      }
       total += await this.lane.run(sessionId, async () => {
         const cur = await this.d.store.require(sessionId)
         const n = await this.ingest(cur, r.entries, 'pull')

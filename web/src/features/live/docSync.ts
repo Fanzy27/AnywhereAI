@@ -13,6 +13,7 @@ import { docBackend, hubClient } from '../../lib/api'
 import { getHub } from '../../lib/api/hub'
 import { onIdle } from '../../lib/cache'
 import { DocumentStream, type LibraryChange, type LibrarySnapshot } from '../../lib/api/documentStream'
+import { libraryStore, type CachedDoc, type LibraryMeta } from './libraryCache'
 import { isApiError } from '../../lib/api/client'
 import { errText } from './errors'
 import type { CommitOutcome, DocBackend, DocIssue, FolderOutcome, MoveOutcome, PathWarnings, RemoteDoc } from '../../lib/api/docBackend'
@@ -69,43 +70,43 @@ export function safeCopyPath(path: string): string {
 const normBody = (s: string | undefined): string | undefined =>
   s === undefined ? undefined : s.replace(/\r\n?/g, '\n').replace(/\s+$/, '')
 
-// Accepted-library cache: the last bodies the hub accepted, keyed by hub + credential. The store paints from it at startup so a
-// cold start (phone relaunch, slow link) shows the real Home and documents at once; hydrate() then replaces whatever changed.
-// It is never treated as a draft: a cached body that differs from the hub is simply overwritten.
-const LIBRARY_PREFIX = 'aa.docSync.library.'
-const LIBRARY_MAX_CHARS = 4_000_000
+// Accepted-library cache: the last bodies the hub accepted, keyed by hub + credential, one IndexedDB record per document
+// (`libraryCache.ts`) plus the change-log cursor they are complete up to. `startLibrary()` paints it right after the first
+// frame (a cold start shows the real Home and documents without waiting for the network) and then asks the hub only for
+// changes after that cursor; the full snapshot is fetched only with no cache, on a stream reset, or when a delete/revert
+// may have recorded redirects. A cached body is never treated as a draft: if it differs from the hub it is overwritten.
+const LEGACY_LIBRARY_PREFIX = 'aa.docSync.library.'
 function fnv(text: string): string { let h = 0x811c9dc5; for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0 } return h.toString(36) }
-const libraryKey = (): string | undefined => { const hub = getHub(); return hub ? LIBRARY_PREFIX + fnv(hub.url + '\0' + hub.token) : undefined }
-interface CachedLibrary { v: 1; docs: Record<string, { body: string; revision: number }> }
-function readLibrary(): CachedLibrary | null {
-  const key = libraryKey(); if (!key) return null
-  try { const v = JSON.parse(localStorage.getItem(key) ?? 'null') as CachedLibrary | null; return v && v.v === 1 && v.docs && typeof v.docs === 'object' ? v : null } catch { return null }
-}
-/** Bodies of the last accepted library for the configured hub, or null. Read synchronously by the store's initial state. */
-export function cachedLibraryBodies(): Record<string, string> | null {
-  const lib = readLibrary(); if (!lib) return null
-  const out: Record<string, string> = {}
-  for (const [path, d] of Object.entries(lib.docs)) if (typeof d?.body === 'string') out[path] = d.body
-  return out
-}
+const libraryId = (): string | undefined => { const hub = getHub(); return hub ? fnv(hub.url + '\0' + hub.token) : undefined }
 const accepted = new Map<string, { body: string; revision: number }>()
+/** Docs changed since the last flush (null = deleted). */
+const dirtyDocs = new Map<string, CachedDoc | null>()
+let libMeta: LibraryMeta | null = null
+let libReplaceAll = false
+let libMetaDirty = false
+/** Library the in-memory state belongs to; nothing is written until it was loaded (or a snapshot replaced it). */
+let libOwner: string | undefined
 let libraryTimer: ReturnType<typeof setTimeout> | undefined
 let cancelLibraryIdle: (() => void) | null = null
-let libraryDirty = false
+let libFlush: Promise<void> = Promise.resolve()
 function persistLibrary(): void {
   if (libraryTimer) { clearTimeout(libraryTimer); libraryTimer = undefined }
   if (cancelLibraryIdle) { cancelLibraryIdle(); cancelLibraryIdle = null }
-  if (!libraryDirty) return
-  libraryDirty = false
-  const key = libraryKey(); if (!key) return
-  try {
-    const text = JSON.stringify({ v: 1, docs: Object.fromEntries(accepted) } satisfies CachedLibrary)
-    if (text.length > LIBRARY_MAX_CHARS) localStorage.removeItem(key); else localStorage.setItem(key, text)
-  } catch { /* storage full or unavailable: the next start just hydrates from the hub */ }
+  const lib = libOwner
+  if (!lib || (dirtyDocs.size === 0 && !libReplaceAll && !libMetaDirty)) return
+  const write = {
+    replaceAll: libReplaceAll,
+    docs: libReplaceAll ? [...accepted].map(([p, d]): [string, CachedDoc] => [p, d]) : [...dirtyDocs],
+    meta: libMeta ? { ...libMeta, folders: [...libMeta.folders], redirects: { ...libMeta.redirects } } : null,
+  }
+  dirtyDocs.clear(); libReplaceAll = false; libMetaDirty = false
+  // Writes are chained so an older flush can never land after a newer one.
+  libFlush = libFlush.then(async () => {
+    const ok = await libraryStore().write(lib, write)
+    if (!ok && libOwner === lib) { libMeta = null; libMetaDirty = true } // cache incomplete: next start takes the snapshot
+  }).catch(() => undefined)
 }
-function remember(path: string, body: string | undefined | null, revision: number): void {
-  if (body === undefined || body === null) accepted.delete(path); else accepted.set(path, { body, revision })
-  libraryDirty = true
+function scheduleLibraryFlush(): void {
   if (libraryTimer) clearTimeout(libraryTimer)
   if (cancelLibraryIdle) { cancelLibraryIdle(); cancelLibraryIdle = null }
   libraryTimer = setTimeout(() => {
@@ -113,7 +114,32 @@ function remember(path: string, body: string | undefined | null, revision: numbe
     cancelLibraryIdle = onIdle(persistLibrary, 2000)
   }, 1200)
 }
-if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('pagehide', () => { if (libraryDirty) persistLibrary() })
+function remember(path: string, body: string | undefined | null, revision: number): void {
+  if (body === undefined || body === null) {
+    if (!accepted.has(path) && !libReplaceAll && libLoaded) return
+    accepted.delete(path); dirtyDocs.set(path, null)
+  } else {
+    const prev = accepted.get(path)
+    if (prev && prev.body === body && prev.revision === revision) return
+    const d = { body, revision }; accepted.set(path, d); dirtyDocs.set(path, d)
+  }
+  scheduleLibraryFlush()
+}
+function updateLibMeta(patch: Partial<LibraryMeta>): void {
+  if (!libMeta) return
+  libMeta = { ...libMeta, ...patch }
+  libMetaDirty = true
+  scheduleLibraryFlush()
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('pagehide', () => persistLibrary())
+/** The old single-blob localStorage cache: drop it (it has no cursor) so it stops costing a synchronous 4 MB parse. */
+function dropLegacyLibrary(): void {
+  try {
+    if (typeof localStorage === 'undefined') return
+    for (let i = localStorage.length - 1; i >= 0; i--) { const k = localStorage.key(i); if (k?.startsWith(LEGACY_LIBRARY_PREFIX)) localStorage.removeItem(k) }
+  } catch { /* unavailable */ }
+}
+const CHANGES_PAGE = 500
 
 // Persist actual unsent drafts by credential fingerprint.
 let draftKey: string | undefined
@@ -181,6 +207,8 @@ let host: DocSyncHost | null = null
 let library: DocumentStream | undefined
 let libraryEpoch = 0
 let libraryCursor = 0
+/** The persisted cache of `libOwner` was read into `accepted` (so incremental writes are enough). */
+let libLoaded = false
 let pendingApproval: { path: string; body: string | null; lang: Lang } | null = null
 
 export const docSync = {
@@ -188,7 +216,7 @@ export const docSync = {
   get state(): DocSyncState { return state },
   attach(h: DocSyncHost): void { host = h },
   /** Forget everything (hub disconnected / switched). */
-  reset(): void { if (libraryTimer) { clearTimeout(libraryTimer); libraryTimer = undefined } accepted.clear(); libraryEpoch++; library?.stop(); library = undefined; draftKey = undefined; drafts = {}; libraryCursor = 0; revisions.clear(); latest.clear(); changesets.clear(); chains.clear(); pushed.clear(); pendingApproval = null; state = empty(); for (const s of subs) s() },
+  reset(): void { persistLibrary(); libOwner = undefined; libLoaded = false; libMeta = null; libReplaceAll = false; libMetaDirty = false; dirtyDocs.clear(); accepted.clear(); libraryEpoch++; library?.stop(); library = undefined; draftKey = undefined; drafts = {}; libraryCursor = 0; revisions.clear(); latest.clear(); changesets.clear(); chains.clear(); pushed.clear(); pendingApproval = null; state = empty(); for (const s of subs) s() },
   revisionOf: (path: string): number | undefined => revisions.get(path),
   /** First-run writes have already passed commit/approval; mirror them without a second HTTP write or conflict. */
   acceptCommitted(docs: RemoteDoc[]): void {
@@ -237,8 +265,69 @@ export const docSync = {
     if (snapshot.redirects && typeof snapshot.redirects === 'object') host.setRedirects?.(snapshot.redirects)
     libraryCursor = snapshot.asOfSeq
     if (library && snapshot.asOfSeq < library.after) library.setCursor(snapshot.asOfSeq, true)
+    const lib = libraryId()
+    if (lib) {
+      if (libOwner !== lib) { libOwner = lib; libLoaded = false }
+      // Without the persisted copy loaded, rows of documents deleted meanwhile may linger on disk: rewrite the library once.
+      if (!libLoaded) { libReplaceAll = true; libLoaded = true }
+      libMeta = {
+        v: 2,
+        asOfSeq: snapshot.asOfSeq,
+        folders: Array.isArray(snapshot.folders) ? snapshot.folders : (libMeta?.folders ?? []),
+        redirects: snapshot.redirects && typeof snapshot.redirects === 'object' ? snapshot.redirects : (libMeta?.redirects ?? {}),
+        redirectsAt: snapshot.asOfSeq,
+        structSeq: 0,
+      }
+      libMetaDirty = true
+      scheduleLibraryFlush()
+    }
     set({ hydrated: true })
     return snapshot.docs.length
+  },
+
+  /**
+   * Bring the library up to date from the persisted cursor using the change log only. Returns false when the caller must
+   * take the full snapshot instead: no cursor, a delete/revert (a move may have recorded redirects, which only the snapshot
+   * returns), or a backlog bigger than CHANGES_PAGE × 4 changes (each change carries a full body; past that the snapshot is
+   * cheaper). Changes already applied stay applied; the snapshot then reconciles the rest.
+   */
+  async catchUp(): Promise<boolean> {
+    if (docBackend().kind !== 'http' || !host || !libMeta || !libLoaded || libOwner !== libraryId()) return false
+    const epoch = libraryEpoch
+    let after = libMeta.asOfSeq
+    let structural = libMeta.structSeq > libMeta.redirectsAt
+    if (structural) return false
+    const batch: Array<{ path: string; body: string | undefined }> = []
+    let complete = false
+    for (let page = 0; page < 4; page++) {
+      const r = await hubClient.get<{ changes: LibraryChange[]; cursor: number }>('/api/v1/docs/changes', { query: { after, limit: CHANGES_PAGE } })
+      if (epoch !== libraryEpoch || !host) return false
+      const list = Array.isArray(r?.changes) ? r.changes : []
+      for (const c of list) {
+        if (c.change === 'delete' || c.change === 'revert') structural = true
+        applyAccepted(c.path, c.body ?? undefined, c.revision, c.changesetId, batch)
+        if (c.seq > after) after = c.seq
+      }
+      if (list.length < CHANGES_PAGE) { complete = true; break }
+    }
+    if (batch.length > 0) {
+      if (host.putLocalBatch) host.putLocalBatch(batch)
+      else for (const item of batch) host.putLocal(item.path, item.body)
+    }
+    if (!complete || structural) return false
+    try {
+      const f = await hubClient.get<{ folders?: unknown }>('/api/v1/docs/folders')
+      if (epoch !== libraryEpoch || !host) return false
+      if (Array.isArray(f?.folders)) {
+        const folders = f.folders.filter((x): x is string => typeof x === 'string')
+        host.setFolders?.(folders)
+        updateLibMeta({ folders })
+      }
+    } catch { /* folders stay as cached; the stream pushes the next change */ }
+    libraryCursor = after
+    if (libMeta && after > libMeta.asOfSeq) updateLibMeta({ asOfSeq: after })
+    set({ hydrated: true })
+    return true
   },
 
   startLibrary(): () => void {
@@ -252,8 +341,30 @@ export const docSync = {
         if (!hub) return
         const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(hub.url + '\0' + hub.token))
         if (stopped || epoch !== libraryEpoch) return
-        // base revisions for edits made before hydrate() answers (the body was painted from the cache)
-        for (const [path, d] of Object.entries(readLibrary()?.docs ?? {})) { accepted.set(path, d); if (!revisions.has(path)) revisions.set(path, d.revision) }
+        const lib = libraryId()
+        if (lib && libOwner !== lib) {
+          // Read after the first frame (this runs from an effect, behind an await) so a large library never blocks it.
+          const loaded = await libraryStore().load(lib).catch(() => null)
+          if (stopped || epoch !== libraryEpoch) return
+          libOwner = lib
+          libLoaded = loaded !== null
+          libMeta = loaded?.meta ?? null
+          const paint: Array<{ path: string; body: string | undefined }> = []
+          for (const [path, d] of loaded?.docs ?? []) {
+            accepted.set(path, d)
+            // base revisions for edits made before the hub answers (the body was painted from the cache)
+            if (!revisions.has(path)) revisions.set(path, d.revision)
+            // The cursor vouches that these are the hub's accepted revisions; without it they are only a paint.
+            if (libMeta && !latest.has(path)) latest.set(path, d.revision)
+            if (host && host.bodyOf(path) === undefined) paint.push({ path, body: d.body })
+          }
+          if (host && paint.length > 0) {
+            if (host.putLocalBatch) host.putLocalBatch(paint)
+            else for (const item of paint) host.putLocal(item.path, item.body)
+          }
+          if (host && libMeta) { host.setFolders?.(libMeta.folders); host.setRedirects?.(libMeta.redirects) }
+          dropLegacyLibrary()
+        }
         draftKey = 'aa.docSync.drafts.' + Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('')
         try {
           const value: unknown = JSON.parse(localStorage.getItem(draftKey) ?? '{}')
@@ -263,19 +374,33 @@ export const docSync = {
             set({ unsynced: Object.keys(drafts) })
           }
         } catch { /* malformed or unavailable cache */ }
-        await docSync.hydrate()
+        const caughtUp = await docSync.catchUp().catch(() => false)
+        if (stopped || epoch !== libraryEpoch) return
+        if (!caughtUp) await docSync.hydrate()
         if (stopped || epoch !== libraryEpoch) return
         library = new DocumentStream({
           client: hubClient,
           after: libraryCursor,
           onChange: (change: LibraryChange) => {
-            if (epoch === libraryEpoch) applyAccepted(change.path, change.body ?? undefined, change.revision, change.changesetId)
+            if (epoch !== libraryEpoch) return
+            applyAccepted(change.path, change.body ?? undefined, change.revision, change.changesetId)
+            if (change.seq > libraryCursor) libraryCursor = change.seq
+            if (libMeta) {
+              const patch: Partial<LibraryMeta> = {}
+              if (change.seq > libMeta.asOfSeq) patch.asOfSeq = change.seq
+              if (change.change === 'delete' || change.change === 'revert') patch.structSeq = Math.max(libMeta.structSeq, change.seq)
+              if (patch.asOfSeq !== undefined || patch.structSeq !== undefined) updateLibMeta(patch)
+            }
           },
           onFolders: (folders: string[]) => {
-            if (epoch === libraryEpoch) host?.setFolders?.(folders)
+            if (epoch !== libraryEpoch) return
+            host?.setFolders?.(folders)
+            updateLibMeta({ folders })
           },
           onReset: async () => {
             if (epoch !== libraryEpoch) return
+            // The hub's change log restarted below our cursor: revisions from the cache no longer order against it.
+            latest.clear()
             await docSync.hydrate()
             if (epoch === libraryEpoch) library?.setCursor(libraryCursor, true)
           },
@@ -695,6 +820,8 @@ function applyAccepted(
     return
   }
   if (normBody(local) !== normBody(body) && (state.unsynced.includes(path) || chains.has(path))) {
+    // Keep the hub's accepted body in the persisted cache (the cursor moves past this change); the draft stays in drafts.
+    remember(path, body, revision)
     const conflict: ConflictEntry = { path, kind: classify(local, body), hubBody: body, hubRevision: body === undefined ? 0 : revision }
     set({ conflicts: [...(state.conflicts ?? []).filter(c => c.path !== path), conflict], unsyncedConflicts: [...new Set([...state.unsyncedConflicts, path])] })
     return

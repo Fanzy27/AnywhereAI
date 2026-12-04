@@ -34,11 +34,29 @@ const dateFromKey = (key: string): { y: number; m: number; d: number } => {
   return { y: y as number, m: m as number, d: d as number }
 }
 
+/**
+ * `Intl.DateTimeFormat` construction costs tens of microseconds and dominated hot loops (per usage row, per wake,
+ * per digest entry). Formatters are immutable, so they are cached per (shape, timeZone). An invalid zone still throws
+ * from the constructor and is never cached.
+ */
+const FMT_CACHE_MAX = 64
+const fmtCache = new Map<string, Intl.DateTimeFormat>()
+export function cachedDateTimeFormat(shape: 'minute' | 'second', timeZone: string): Intl.DateTimeFormat {
+  const key = `${shape}\u0000${timeZone}`
+  let fmt = fmtCache.get(key)
+  if (fmt === undefined) {
+    fmt = new Intl.DateTimeFormat('en-CA', shape === 'second'
+      ? { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }
+      : { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
+    if (fmtCache.size >= FMT_CACHE_MAX) fmtCache.clear()
+    fmtCache.set(key, fmt)
+  }
+  return fmt
+}
+
 /** Local wall-clock parts in an IANA timezone. */
 export function localParts(now: number, timeZone: string): { date: string; time: string; hour: number; minute: number } {
-  const p = new Intl.DateTimeFormat('en-CA', {
-    timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
-  }).formatToParts(new Date(now))
+  const p = cachedDateTimeFormat('minute', timeZone).formatToParts(new Date(now))
   const get = (type: string): number => Number(p.find((x) => x.type === type)?.value ?? 0)
   const hour = get('hour') % 24
   const minute = get('minute')
@@ -50,7 +68,7 @@ export function localDayStart(date: string, timeZone: string): number {
   const { y, m, d } = dateFromKey(date)
   const base = Date.UTC(y, m - 1, d)
   let guess = base
-  const fmt = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
+  const fmt = cachedDateTimeFormat('second', timeZone)
   for (let i = 0; i < 4; i++) {
     const p = fmt.formatToParts(new Date(guess))
     const get = (type: string): number => Number(p.find((x) => x.type === type)?.value ?? 0)

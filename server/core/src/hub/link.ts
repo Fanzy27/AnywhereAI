@@ -253,8 +253,12 @@ export class DeviceLink {
         let count = 0
         const touchedProjects = new Set<string>()
         const autoImportIds: string[] = []
+        // One query for every previous row; an id repeated in the batch is re-read after its first upsert.
+        const prevRows = await hub.store.getRows(p.sessions.map((s) => s.id))
+        const synced = new Set<string>()
         for (const s of p.sessions) {
-          const prev = await hub.store.getRow(s.id)
+          const prev = synced.has(s.id) ? await hub.store.getRow(s.id) : prevRows.get(s.id)
+          synced.add(s.id)
           // Strict manual-import-only policy: `core.sessions.sync` MUST NEVER create new sessions
           // or resurrect archived sessions. External sessions enter the Hub ONLY when the user
           // explicitly imports them via `POST /api/v1/sessions/import`.

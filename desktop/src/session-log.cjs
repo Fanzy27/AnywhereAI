@@ -10,6 +10,28 @@ const crypto = require('node:crypto')
 const MAX_LINES = 20000
 const MAX_EVENTS_PER_CALL = 5000
 const COMPACT_BYTES = 8 * 1024 * 1024
+/** After a compaction pass the file must grow by this much before the next full read/parse/dedupe is attempted, so a
+ * session whose newest MAX_LINES events still exceed COMPACT_BYTES no longer re-parses the whole file on every append. */
+const COMPACT_REGROW_BYTES = 4 * 1024 * 1024
+/** Line-count slack over MAX_LINES before trimming again (5%), so a full log trims once per ~1000 events, not per append. */
+const LINE_SLACK = Math.ceil(MAX_LINES / 20)
+const posInt = (v) => { const n = Number(v); return Number.isSafeInteger(n) && n > 0 ? n : undefined }
+const compactDue = (size, meta) => {
+  if (size <= COMPACT_BYTES) return false
+  const last = posInt(meta && meta.compactedBytes)
+  const lines = posInt(meta && meta.lines)
+  if (last === undefined || lines === undefined) return true
+  return lines > MAX_LINES + LINE_SLACK || size > last + COMPACT_REGROW_BYTES
+}
+const compactedText = (raw, sorted) => {
+  const keep = sorted.length > MAX_LINES ? sorted.slice(sorted.length - MAX_LINES) : sorted
+  return { lines: keep.length, text: keep.length < raw ? keep.map((e) => JSON.stringify(e)).join('\n') + '\n' : null }
+}
+/** Carry the compaction bookkeeping (not part of the renderer-visible paging watermarks) across setMeta calls. */
+const bookkeeping = (m) => ({
+  ...(posInt(m && m.compactedBytes) !== undefined ? { compactedBytes: posInt(m.compactedBytes) } : {}),
+  ...(posInt(m && m.lines) !== undefined ? { lines: posInt(m.lines) } : {}),
+})
 
 const safe = (s) => String(s).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) || 'x'
 const spaceDir = (base, space) => path.join(base, crypto.createHash('sha256').update(String(space)).digest('hex').slice(0, 16))
@@ -112,6 +134,7 @@ function normalizeMeta(meta) {
     hasMoreBefore: meta?.hasMoreBefore === true,
     lastSeq: Number.isSafeInteger(rawLast) && rawLast >= 0 ? rawLast : 0,
     updatedAt: Number.isFinite(rawUpdated) && rawUpdated > 0 ? rawUpdated : Date.now(),
+    ...bookkeeping(meta),
   }
 }
 
@@ -145,17 +168,20 @@ function createSessionLog(base) {
       }
       // Compaction is maintenance, not semantics: deduplicate and sort by durable `seq` BEFORE keeping the newest
       // MAX_LINES events so out-of-order backfill/gap-heal appends never evict newer/middle events.
+      let compactedBytes = meta.compactedBytes
+      let lines = posInt(meta.lines) !== undefined ? posInt(meta.lines) + fresh.length : undefined
       try {
         const stat = fs.statSync(file)
-        if (stat.size > COMPACT_BYTES) {
-          const sorted = dedupeEvents(readLines(file))
-          if (sorted.length > MAX_LINES) {
-            writeAtomic(file, sorted.slice(sorted.length - MAX_LINES).map((e) => JSON.stringify(e)).join('\n') + '\n')
-          }
+        if (compactDue(stat.size, { ...meta, lines })) {
+          const raw = readLines(file)
+          const c = compactedText(raw.length, dedupeEvents(raw))
+          if (c.text !== null) writeAtomic(file, c.text)
+          compactedBytes = c.text !== null ? Buffer.byteLength(c.text) : stat.size
+          lines = c.lines
         }
       } catch { /* no file yet */ }
       const lastSeq = Math.max(from, ...fresh.map((e) => e.seq))
-      if (fresh.length > 0) this.setMeta(space, id, { ...meta, lastSeq })
+      if (fresh.length > 0) writeAtomic(metaOf(base, space, id), JSON.stringify(normalizeMeta({ ...meta, lastSeq, compactedBytes, lines })))
       return { appended: fresh.length, lastSeq }
     },
     /** Non-blocking async variant used by Electron IPC handlers so multi-MB JSONL I/O never stalls the main process. */
@@ -174,18 +200,21 @@ function createSessionLog(base) {
           await fs.promises.mkdir(path.dirname(file), { recursive: true })
           await fs.promises.appendFile(file, fresh.map((e) => JSON.stringify(e)).join('\n') + '\n', { mode: 0o600 })
         }
+        let compactedBytes = meta.compactedBytes
+        let lines = posInt(meta.lines) !== undefined ? posInt(meta.lines) + fresh.length : undefined
         try {
           const stat = await fs.promises.stat(file)
-          if (stat.size > COMPACT_BYTES) {
-            const sorted = dedupeEvents(await readLinesAsync(file))
-            if (sorted.length > MAX_LINES) {
-              await writeAtomicAsync(file, sorted.slice(sorted.length - MAX_LINES).map((e) => JSON.stringify(e)).join('\n') + '\n')
-            }
+          if (compactDue(stat.size, { ...meta, lines })) {
+            const raw = await readLinesAsync(file)
+            const c = compactedText(raw.length, dedupeEvents(raw))
+            if (c.text !== null) await writeAtomicAsync(file, c.text)
+            compactedBytes = c.text !== null ? Buffer.byteLength(c.text) : stat.size
+            lines = c.lines
           }
         } catch { /* no file yet */ }
         const lastSeq = Math.max(from, ...fresh.map((e) => e.seq))
         if (fresh.length > 0) {
-          await writeAtomicAsync(metaOf(base, space, id), JSON.stringify(normalizeMeta({ ...meta, lastSeq })))
+          await writeAtomicAsync(metaOf(base, space, id), JSON.stringify(normalizeMeta({ ...meta, lastSeq, compactedBytes, lines })))
         }
         return { appended: fresh.length, lastSeq }
       })
@@ -209,14 +238,16 @@ function createSessionLog(base) {
       })
     },
     setMeta(space, id, meta) {
-      const value = normalizeMeta(meta)
+      const value = normalizeMeta({ ...meta, ...bookkeeping(this.meta(space, id)) })
       writeAtomic(metaOf(base, space, id), JSON.stringify(value))
       return value
     },
     setMetaAsync(space, id, meta) {
       if (typeof space !== 'string' || typeof id !== 'string') return Promise.reject(new Error('E_VALIDATION'))
       return enqueue(space, id, async () => {
-        const value = normalizeMeta(meta)
+        let prev = {}
+        try { prev = JSON.parse(await fs.promises.readFile(metaOf(base, space, id), 'utf8')) } catch { prev = {} }
+        const value = normalizeMeta({ ...meta, ...bookkeeping(prev) })
         await writeAtomicAsync(metaOf(base, space, id), JSON.stringify(value))
         return value
       })

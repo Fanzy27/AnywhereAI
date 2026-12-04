@@ -4,6 +4,7 @@ import { defaultNavText, serializeWorkbench, DEFAULT_LAYOUT, guideHash } from '@
 import { sha256hex } from '../src/util/ids.ts'
 import { makeEnv, type Env } from './helpers.ts'
 import { commit, revert, markGuideRead, hasReadGuides, getDoc, listDocs, getRevisions, searchDocs, ApprovalStore, type DocDeps, type DocWrittenEvent, type CommitInput, type CommitResult, type CommitChanged } from '../src/docs/index.ts'
+import { readChangesetDocs } from '../src/docs/history.ts'
 
 let env: Env
 let events: DocWrittenEvent[] = []
@@ -41,8 +42,11 @@ test('commit happy path: revisions increment, rows + changeset written, doc_writ
   const revs = await getRevisions(env.db, 'notes/alpha')
   assert.deepEqual(revs.revisions.map((x) => [x.revision, x.change_type, x.prev_revision]), [[2, 'update', 1], [1, 'create', null]])
   assert.equal((await getDoc(env.db, 'notes/alpha', { revision: 1 }))?.body.includes('zebra'), true)
-  const cd = (await env.db.query('SELECT prev_body, next_body FROM changeset_docs WHERE changeset_id=$1', [r2.changeset_id])).rows[0]!
-  assert.match(cd.prev_body, /zebra/); assert.match(cd.next_body, /giraffe/)
+  // Undo data references the revisions instead of copying their text (migration 0073); resolved it is the same text.
+  const raw = (await env.db.query('SELECT prev_body, next_body, prev_rev, next_rev FROM changeset_docs WHERE changeset_id=$1', [r2.changeset_id])).rows[0]!
+  assert.deepEqual([raw.prev_body, raw.next_body, Number(raw.prev_rev), Number(raw.next_rev)], [null, null, 1, 2])
+  const cd = (await readChangesetDocs(env.db, r2.changeset_id))[0]!
+  assert.match(cd.prev_body!, /zebra/); assert.match(cd.next_body!, /giraffe/)
   assert.deepEqual(events.map((e) => [e.kind, e.session, e.sessionId, e.path, e.revision, e.change, e.changesetId === r1.changeset_id || e.changesetId === r2.changeset_id]),
     [['doc_written', 'ui', 'ui', 'notes/alpha', 1, 'create', true], ['doc_written', 'ui', 'ui', 'notes/alpha', 2, 'update', true]])
   // FTS reflects the latest body only

@@ -52,6 +52,50 @@ function safeStatMtimeMs(file: string): number | undefined {
   try { return statSync(file).mtimeMs } catch { return undefined }
 }
 
+/**
+ * Per-file memo for the native ACP store scan (`scanNativeAcpStores`), which runs on every external-session sync
+ * pass. A file whose (size, mtime, inode) did not change is not read or parsed again. `compute` returning `null`
+ * (corrupt or skipped file) is memoized too; a throw is not.
+ */
+const storeScanMemo = new Map<string, { stamp: string; value: unknown }>()
+const STORE_SCAN_MEMO_MAX = 8_192
+function memoStoreFile<T>(scope: string, file: string, compute: () => T): T {
+  let stamp: string
+  try {
+    const st = statSync(file)
+    stamp = `${st.size}:${st.mtimeMs}:${st.ino}`
+  } catch {
+    return compute()
+  }
+  const key = `${scope}\u0000${file}`
+  const hit = storeScanMemo.get(key)
+  if (hit && hit.stamp === stamp) {
+    storeScanMemo.delete(key)
+    storeScanMemo.set(key, hit)
+    return hit.value as T
+  }
+  const value = compute()
+  storeScanMemo.delete(key)
+  storeScanMemo.set(key, { stamp, value })
+  while (storeScanMemo.size > STORE_SCAN_MEMO_MAX) {
+    const oldest = storeScanMemo.keys().next().value
+    if (oldest === undefined) break
+    storeScanMemo.delete(oldest)
+  }
+  return value
+}
+
+/** Test hook: clears the store-scan memo and returns how many entries it held. */
+export function resetStoreScanMemo(): number {
+  const n = storeScanMemo.size
+  storeScanMemo.clear()
+  return n
+}
+
+function copySession<T extends { recent: unknown[] }>(s: T): T {
+  return { ...s, recent: [...s.recent] }
+}
+
 /** True when both the file modification time and the latest transcript timestamp fall within `maxAgeMs` of `now`. */
 export function isFreshExternalActivity(
   now: number,
@@ -791,35 +835,34 @@ function paginateDrafts(
     }
   }
   // Group contiguous events sharing the same `source.seq` so a page boundary never splits
-  // `(seq, index=0)` from its synthetic closing `(seq, index=1..k)`.
-  const groups: Array<{ seq: number; items: SessionEventDraft[]; bytes: number }> = []
-  for (const ev of filtered) {
-    const seq = ev.source?.seq ?? 0
-    const sz = utf8ByteLength(JSON.stringify(ev)) + 2
-    const last = groups[groups.length - 1]
-    if (last && last.seq === seq) {
-      last.items.push(ev)
-      last.bytes += sz
-    } else {
-      groups.push({ seq, items: [ev], bytes: sz })
-    }
-  }
+  // `(seq, index=0)` from its synthetic closing `(seq, index=1..k)`. Groups are built lazily and sized only until
+  // the page is full: sizing every remaining event on every page made a paginated import quadratic.
   const page: SessionEventDraft[] = []
   let bytes = 0
   let hasMore = false
   let lastAddedSeq = -1
-  for (const g of groups) {
-    const wouldExceedHardCap = page.length > 0 && page.length + g.items.length > LIMITS.maxBatchEvents
-    const wouldExceedCount = page.length > 0 && page.length + g.items.length > maxEvents
-    const wouldExceedBytes = page.length > 0 && bytes + g.bytes > maxBytes
-    const onlyAtAfterSoFar = page.length > 0 && lastAddedSeq === after && g.seq > after
+  let i = 0
+  while (i < filtered.length) {
+    const seq = filtered[i]!.source?.seq ?? 0
+    let j = i
+    let groupBytes = 0
+    while (j < filtered.length && (filtered[j]!.source?.seq ?? 0) === seq) {
+      groupBytes += utf8ByteLength(JSON.stringify(filtered[j])) + 2
+      j += 1
+    }
+    const groupLen = j - i
+    const wouldExceedHardCap = page.length > 0 && page.length + groupLen > LIMITS.maxBatchEvents
+    const wouldExceedCount = page.length > 0 && page.length + groupLen > maxEvents
+    const wouldExceedBytes = page.length > 0 && bytes + groupBytes > maxBytes
+    const onlyAtAfterSoFar = page.length > 0 && lastAddedSeq === after && seq > after
     if (wouldExceedHardCap || ((wouldExceedCount || wouldExceedBytes) && !onlyAtAfterSoFar)) {
       hasMore = true
       break
     }
-    page.push(...g.items)
-    bytes += g.bytes
-    lastAddedSeq = g.seq
+    for (let k = i; k < j; k++) page.push(filtered[k]!)
+    bytes += groupBytes
+    lastAddedSeq = seq
+    i = j
   }
   const nextSourceSeq = page.length > 0
     ? (page[page.length - 1]!.source?.seq ?? Math.max(0, after))
@@ -834,9 +877,114 @@ function paginateDrafts(
   }
 }
 
+/**
+ * Parsed-transcript cache shared by paginated imports. The hub pulls history 300 events per page, and each page used
+ * to re-read and re-parse the whole transcript (a 20 MB file ≈ 100 full parses for one import). The full parse is
+ * now computed once per file state and every page is sliced from it with `paginateDrafts`.
+ *
+ * - Keyed by importer + file + every option that changes the parse (session id, engine ref, run-state override,
+ *   mtime override, test clock); page options (`afterSourceSeq`, `maxEvents`, `maxBytes`, `includeAll`) are not part
+ *   of the key.
+ * - Invalidated when the file's (size, mtime, ino, ctime) changes, so appended lines and replaced files re-parse.
+ * - Also expires after `TRANSCRIPT_IMPORT_CACHE_TTL_MS`: the "still running" verdict depends on the wall clock
+ *   (recency windows of 5–30 min), so a cached verdict is at most this stale.
+ * - Bounded by entry count and by the summed source-file size (parsed events are roughly proportional).
+ * Callers never mutate returned events (`sanitizeImportedBatch` maps to new objects), so entries are shared.
+ */
+export const TRANSCRIPT_IMPORT_CACHE_TTL_MS = 15_000
+const TRANSCRIPT_IMPORT_CACHE_MAX_ENTRIES = 8
+const TRANSCRIPT_IMPORT_CACHE_MAX_SOURCE_BYTES = 96 * 1024 * 1024
+interface TranscriptImportCacheEntry { stamp: string; at: number; bytes: number; full: ImportedHistoryBatch }
+const transcriptImportCache = new Map<string, TranscriptImportCacheEntry>()
+let transcriptImportCacheBytes = 0
+const transcriptImportCacheStats = { hits: 0, misses: 0 }
+
+/** Test/diagnostic hook: drop all cached parses and return hit/miss counters since the last reset. */
+export function resetTranscriptImportCache(): { hits: number; misses: number } {
+  const out = { ...transcriptImportCacheStats }
+  transcriptImportCache.clear()
+  transcriptImportCacheBytes = 0
+  transcriptImportCacheStats.hits = 0
+  transcriptImportCacheStats.misses = 0
+  return out
+}
+
+function cachedTranscriptImport(
+  kind: string,
+  file: string,
+  opts: TranscriptImportOptions,
+  run: (file: string, opts: TranscriptImportOptions) => ImportedHistoryBatch,
+): ImportedHistoryBatch {
+  let st: ReturnType<typeof statSync>
+  try { st = statSync(file) } catch { return run(file, opts) }
+  if (!st.isFile()) return run(file, opts)
+  const stamp = `${String(st.size)}:${String(st.mtimeMs)}:${String(st.ino)}:${String(st.ctimeMs)}`
+  const key = [kind, file, opts.sessionId, opts.engineRef, opts.externalState ?? '', String(opts.fileMtimeMs ?? ''), String(opts.now ?? '')].join('\u0000')
+  const nowMs = Date.now()
+  let entry = transcriptImportCache.get(key)
+  if (entry !== undefined && entry.stamp === stamp && nowMs - entry.at <= TRANSCRIPT_IMPORT_CACHE_TTL_MS) {
+    transcriptImportCacheStats.hits++
+    transcriptImportCache.delete(key)
+    transcriptImportCache.set(key, entry)
+  } else {
+    transcriptImportCacheStats.misses++
+    const full = run(file, {
+      sessionId: opts.sessionId,
+      engineRef: opts.engineRef,
+      includeAll: true,
+      ...(opts.externalState !== undefined ? { externalState: opts.externalState } : {}),
+      ...(opts.fileMtimeMs !== undefined ? { fileMtimeMs: opts.fileMtimeMs } : {}),
+      ...(opts.now !== undefined ? { now: opts.now } : {}),
+    })
+    if (entry !== undefined) { transcriptImportCache.delete(key); transcriptImportCacheBytes -= entry.bytes }
+    entry = { stamp, at: nowMs, bytes: Number(st.size), full }
+    transcriptImportCache.set(key, entry)
+    transcriptImportCacheBytes += entry.bytes
+    for (const [k, e] of transcriptImportCache) {
+      if (transcriptImportCache.size <= TRANSCRIPT_IMPORT_CACHE_MAX_ENTRIES && transcriptImportCacheBytes <= TRANSCRIPT_IMPORT_CACHE_MAX_SOURCE_BYTES) break
+      if (k === key) continue
+      transcriptImportCache.delete(k)
+      transcriptImportCacheBytes -= e.bytes
+    }
+  }
+  const { events, nextSourceSeq: _n, hasMore: _h, truncated, totalMessages, ...meta } = entry.full
+  const paged = paginateDrafts(events, opts, truncated)
+  // Early-return results (unreadable/empty store) never carried a message count; keep that shape.
+  if (totalMessages === undefined) { const { totalMessages: _drop, ...rest } = paged; return { ...meta, ...rest } }
+  return { ...meta, ...paged }
+}
+
 /** Locate a Claude Code JSONL transcript file under `<claudeRoot>/projects`. */
 export function findClaudeTranscriptFile(claudeRoot: string, engineRef: string): string | undefined {
   if (!claudeRoot || !engineRef || engineRef.includes('/') || engineRef.includes('\\') || engineRef.includes('\0')) return undefined
+  return cachedTranscriptPath(`claude\u0000${claudeRoot}\u0000${engineRef}`, () => findClaudeTranscriptFileUncached(claudeRoot, engineRef))
+}
+
+/**
+ * Resolved transcript paths, so each import page / sync pass does not re-list every Claude project directory or walk
+ * the whole Codex sessions tree. Only hits are cached, and a hit is re-validated with `existsSync` (a moved, deleted
+ * or zstd-archived rollout falls back to a fresh lookup).
+ */
+const transcriptPathCache = new Map<string, string>()
+const TRANSCRIPT_PATH_CACHE_MAX = 2_048
+function cachedTranscriptPath(key: string, find: () => string | undefined): string | undefined {
+  const hit = transcriptPathCache.get(key)
+  if (hit !== undefined) {
+    if (existsSync(hit)) return hit
+    transcriptPathCache.delete(key)
+  }
+  const found = find()
+  if (found !== undefined) {
+    transcriptPathCache.set(key, found)
+    if (transcriptPathCache.size > TRANSCRIPT_PATH_CACHE_MAX) {
+      const oldest = transcriptPathCache.keys().next().value
+      if (oldest !== undefined) transcriptPathCache.delete(oldest)
+    }
+  }
+  return found
+}
+
+function findClaudeTranscriptFileUncached(claudeRoot: string, engineRef: string): string | undefined {
   const projects = join(claudeRoot, 'projects')
   if (!existsSync(projects)) return undefined
   const targetName = `${engineRef}.jsonl`
@@ -876,6 +1024,17 @@ export function findClaudeTranscriptFile(claudeRoot: string, engineRef: string):
 /** Locate a Codex rollout JSONL (or `.jsonl.zst` archived) file under `<codexRoot>/sessions`. */
 export function findCodexRolloutFile(codexRoot: string, engineRef: string): string | undefined {
   if (!codexRoot || !engineRef || engineRef.includes('\0')) return undefined
+  const found = cachedTranscriptPath(`codex\u0000${codexRoot}\u0000${engineRef}`, () => findCodexRolloutFileUncached(codexRoot, engineRef))
+  // A cached `.jsonl.zst` must not hide a plain `.jsonl` that reappeared (the walk prefers plain files).
+  if (found !== undefined && found.toLowerCase().endsWith('.zst') && existsSync(found.slice(0, -4))) {
+    transcriptPathCache.set(`codex\u0000${codexRoot}\u0000${engineRef}`, found.slice(0, -4))
+    return found.slice(0, -4)
+  }
+  return found
+}
+
+function findCodexRolloutFileUncached(codexRoot: string, engineRef: string): string | undefined {
+  if (!codexRoot || !engineRef || engineRef.includes('\0')) return undefined
   const sessionsDir = join(codexRoot, 'sessions')
   if (!existsSync(sessionsDir)) return undefined
   const plainSuffix = `${engineRef}.jsonl`
@@ -903,6 +1062,10 @@ export function findCodexRolloutFile(codexRoot: string, engineRef: string): stri
 /** Parse a full Claude Code JSONL transcript into idempotent `SessionEventDraft`s. */
 /** Parse a full Claude Code JSONL transcript into idempotent `SessionEventDraft`s with live turn-lifecycle detection. */
 export function importClaudeTranscript(file: string, opts: TranscriptImportOptions): ImportedHistoryBatch {
+  return cachedTranscriptImport('claude', file, opts, importClaudeTranscriptUncached)
+}
+
+function importClaudeTranscriptUncached(file: string, opts: TranscriptImportOptions): ImportedHistoryBatch {
   const { lines, fileTruncated } = readBoundedLines(file)
   const streamId = `import:${opts.engineRef}`
   let seq = 0
@@ -1294,6 +1457,10 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
 
 /** Parse a full Codex rollout JSONL file (v1 flat or v2 envelope) into idempotent `SessionEventDraft`s with live turn-lifecycle detection. */
 export function importCodexRollout(file: string, opts: TranscriptImportOptions): ImportedHistoryBatch {
+  return cachedTranscriptImport('codex', file, opts, importCodexRolloutUncached)
+}
+
+function importCodexRolloutUncached(file: string, opts: TranscriptImportOptions): ImportedHistoryBatch {
   const { lines, fileTruncated } = readBoundedLines(file)
   const streamId = `import:${opts.engineRef}`
   let seq = 0
@@ -1886,6 +2053,10 @@ export function findGeminiTranscriptFile(homeDir: string, engineRef: string): st
 
 /** Parse a Gemini CLI JSON session (`~/.gemini/tmp/<hash>/chats/session-*.json`) into `SessionEventDraft`s. */
 export function importGeminiTranscript(file: string, opts: TranscriptImportOptions): ImportedHistoryBatch {
+  return cachedTranscriptImport('gemini', file, opts, importGeminiTranscriptUncached)
+}
+
+function importGeminiTranscriptUncached(file: string, opts: TranscriptImportOptions): ImportedHistoryBatch {
   let raw: Record<string, unknown>
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown
@@ -2017,6 +2188,10 @@ export function importGeminiTranscript(file: string, opts: TranscriptImportOptio
  * into deterministic `SessionEventDraft`s.
  */
 export function importSimpleRoleJsonlTranscript(file: string, opts: TranscriptImportOptions): ImportedHistoryBatch {
+  return cachedTranscriptImport('simple', file, opts, importSimpleRoleJsonlTranscriptUncached)
+}
+
+function importSimpleRoleJsonlTranscriptUncached(file: string, opts: TranscriptImportOptions): ImportedHistoryBatch {
   const { lines, fileTruncated } = readBoundedLines(file)
   const streamId = `import:${opts.engineRef}`
   let seq = 0
@@ -2807,30 +2982,33 @@ function scanOpenCodeLikeStore(opts: {
     for (const { full, mtimeMs } of candidates) {
       if (byId.size >= opts.maxPerAgent * 2) break
       try {
-        const raw = JSON.parse(readFileSync(full, 'utf8')) as Record<string, unknown>
-        if (raw['parentID'] || raw['parent_id']) continue
-        const id = str(raw['id']) ?? basename(full, '.json')
-        if (byId.has(id)) continue
-        const time = isObj(raw['time']) ? raw['time'] : undefined
-        const createdAt = toMs(time?.['created'] ?? raw['createdAt'])
-        const lastAt = toMs(time?.['updated'] ?? raw['updatedAt']) ?? Math.round(mtimeMs)
-        const title = clip((str(raw['title']) ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200)
-        const cwd = str(raw['directory']) ?? str(raw['cwd'])
-        byId.set(id, {
-          engineRef: id,
-          ...(cwd ? { cwd } : {}),
-          title,
-          ...(createdAt !== undefined ? { createdAt } : {}),
-          lastAt,
-          startedBy: 'device',
-          file: full,
-          recent: [],
-          skippedLines: 0,
-          format: 'opencode-json',
-          sourceStore: opts.sourceStore,
-          sourceLabel: opts.sourceLabel,
-          canImportHistory: true,
+        const row = memoStoreFile(`opencode-json\u0000${opts.sourceStore}\u0000${opts.sourceLabel}`, full, (): Omit<DiscoveredSession, 'engine'> | null => {
+          const raw = JSON.parse(readFileSync(full, 'utf8')) as Record<string, unknown>
+          if (raw['parentID'] || raw['parent_id']) return null
+          const id = str(raw['id']) ?? basename(full, '.json')
+          const time = isObj(raw['time']) ? raw['time'] : undefined
+          const createdAt = toMs(time?.['created'] ?? raw['createdAt'])
+          const lastAt = toMs(time?.['updated'] ?? raw['updatedAt']) ?? Math.round(mtimeMs)
+          const title = clip((str(raw['title']) ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200)
+          const cwd = str(raw['directory']) ?? str(raw['cwd'])
+          return {
+            engineRef: id,
+            ...(cwd ? { cwd } : {}),
+            title,
+            ...(createdAt !== undefined ? { createdAt } : {}),
+            lastAt,
+            startedBy: 'device',
+            file: full,
+            recent: [],
+            skippedLines: 0,
+            format: 'opencode-json',
+            sourceStore: opts.sourceStore,
+            sourceLabel: opts.sourceLabel,
+            canImportHistory: true,
+          }
         })
+        if (!row || byId.has(row.engineRef)) continue
+        byId.set(row.engineRef, copySession(row))
       } catch { /* skip corrupt entry */ }
     }
   }
@@ -2967,66 +3145,75 @@ function scanSimpleJsonlFiles(opts: {
     .slice(0, opts.maxPerAgent)
 
   const out: DiscoveredSession[] = []
+  const scope = `simple-jsonl\u0000${opts.engine}\u0000${opts.sourceStore}\u0000${opts.sourceLabel}`
   for (const { file, mtimeMs } of withStat) {
     try {
-      const w = readJsonlWindow(file, 32_768, 8_192)
-      let id: string | undefined
-      let cwd: string | undefined
-      let title: string | undefined
-      let firstUser: string | undefined
-      let createdAt: number | undefined
-      let lastAt: number | undefined
-      for (const rec of [...w.head, ...w.tail]) {
-        if (!isObj(rec)) continue
-        const recType = str(rec['type'])
-        const dataObj = isObj(rec['data']) ? rec['data'] : undefined
-        const ctxObj = dataObj && isObj(dataObj['context']) ? dataObj['context'] : undefined
-        id ??= str(rec['sessionId']) ?? str(rec['session_id']) ?? (recType === 'session.start' ? str(dataObj?.['sessionId']) : undefined) ?? str(rec['id'])
-        cwd ??= str(rec['cwd']) ?? str(rec['workingDirectory']) ?? str(rec['directory']) ?? str(dataObj?.['cwd']) ?? str(ctxObj?.['cwd'])
-        const at = parseTimestampMs(rec['timestamp'] ?? rec['createdAt'] ?? rec['created_at'])
-        if (at !== undefined) {
-          createdAt = createdAt === undefined ? at : Math.min(createdAt, at)
-          lastAt = lastAt === undefined ? at : Math.max(lastAt, at)
-        }
-        if (recType === 'summary' && str(rec['summary'])) title ??= str(rec['summary'])
-        if (str(rec['title'])) title ??= str(rec['title'])
-        if (recType === 'user.message' && dataObj && !firstUser) {
-          const text = textOfContent(dataObj['content'] ?? dataObj['transformedContent'] ?? dataObj['text']).trim()
-          if (text && !CLAUDE_SYSTEM_PREFIXES.some((p) => text.startsWith(p))) firstUser = text
-        }
-        const msgObj = isObj(rec['message']) ? rec['message'] : dataObj ?? rec
-        const role = str(msgObj['role']) ?? str(rec['role']) ?? (recType === 'user' ? 'user' : undefined)
-        if (role === 'user' && !firstUser) {
-          const text = textOfContent(msgObj['content'] ?? rec['content'] ?? msgObj['text'] ?? rec['text']).trim()
-          if (text && !CLAUDE_SYSTEM_PREFIXES.some((p) => text.startsWith(p))) firstUser = text
-        }
-      }
-      if (!cwd && opts.engine === 'cursor') {
-        cwd = inferCursorCwdFromPath(file)
-      }
-      const fallbackId = basename(file, '.jsonl') === 'events'
-        ? basename(dirname(file))
-        : basename(file, '.jsonl')
-      const engineRef = id ?? fallbackId
-      out.push({
-        engine: opts.engine,
-        engineRef,
-        ...(cwd ? { cwd } : {}),
-        title: clip((title ?? firstUser ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200),
-        ...(createdAt !== undefined ? { createdAt } : {}),
-        lastAt: lastAt ?? Math.round(mtimeMs),
-        startedBy: 'device',
-        file,
-        recent: [],
-        skippedLines: w.skipped,
-        format: 'simple-jsonl',
-        sourceStore: opts.sourceStore,
-        sourceLabel: opts.sourceLabel,
-        canImportHistory: true,
-      })
+      out.push(copySession(memoStoreFile(scope, file, () => probeSimpleJsonlFile(opts, file, mtimeMs))))
     } catch { /* skip unreadable */ }
   }
   return out
+}
+
+function probeSimpleJsonlFile(
+  opts: { engine: string; sourceStore: string; sourceLabel: string },
+  file: string,
+  mtimeMs: number,
+): DiscoveredSession {
+  const w = readJsonlWindow(file, 32_768, 8_192)
+  let id: string | undefined
+  let cwd: string | undefined
+  let title: string | undefined
+  let firstUser: string | undefined
+  let createdAt: number | undefined
+  let lastAt: number | undefined
+  for (const rec of [...w.head, ...w.tail]) {
+    if (!isObj(rec)) continue
+    const recType = str(rec['type'])
+    const dataObj = isObj(rec['data']) ? rec['data'] : undefined
+    const ctxObj = dataObj && isObj(dataObj['context']) ? dataObj['context'] : undefined
+    id ??= str(rec['sessionId']) ?? str(rec['session_id']) ?? (recType === 'session.start' ? str(dataObj?.['sessionId']) : undefined) ?? str(rec['id'])
+    cwd ??= str(rec['cwd']) ?? str(rec['workingDirectory']) ?? str(rec['directory']) ?? str(dataObj?.['cwd']) ?? str(ctxObj?.['cwd'])
+    const at = parseTimestampMs(rec['timestamp'] ?? rec['createdAt'] ?? rec['created_at'])
+    if (at !== undefined) {
+      createdAt = createdAt === undefined ? at : Math.min(createdAt, at)
+      lastAt = lastAt === undefined ? at : Math.max(lastAt, at)
+    }
+    if (recType === 'summary' && str(rec['summary'])) title ??= str(rec['summary'])
+    if (str(rec['title'])) title ??= str(rec['title'])
+    if (recType === 'user.message' && dataObj && !firstUser) {
+      const text = textOfContent(dataObj['content'] ?? dataObj['transformedContent'] ?? dataObj['text']).trim()
+      if (text && !CLAUDE_SYSTEM_PREFIXES.some((p) => text.startsWith(p))) firstUser = text
+    }
+    const msgObj = isObj(rec['message']) ? rec['message'] : dataObj ?? rec
+    const role = str(msgObj['role']) ?? str(rec['role']) ?? (recType === 'user' ? 'user' : undefined)
+    if (role === 'user' && !firstUser) {
+      const text = textOfContent(msgObj['content'] ?? rec['content'] ?? msgObj['text'] ?? rec['text']).trim()
+      if (text && !CLAUDE_SYSTEM_PREFIXES.some((p) => text.startsWith(p))) firstUser = text
+    }
+  }
+  if (!cwd && opts.engine === 'cursor') {
+    cwd = inferCursorCwdFromPath(file)
+  }
+  const fallbackId = basename(file, '.jsonl') === 'events'
+    ? basename(dirname(file))
+    : basename(file, '.jsonl')
+  const engineRef = id ?? fallbackId
+  return {
+    engine: opts.engine,
+    engineRef,
+    ...(cwd ? { cwd } : {}),
+    title: clip((title ?? firstUser ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200),
+    ...(createdAt !== undefined ? { createdAt } : {}),
+    lastAt: lastAt ?? Math.round(mtimeMs),
+    startedBy: 'device',
+    file,
+    recent: [],
+    skippedLines: w.skipped,
+    format: 'simple-jsonl',
+    sourceStore: opts.sourceStore,
+    sourceLabel: opts.sourceLabel,
+    canImportHistory: true,
+  }
 }
 
 /** Locate an on-disk transcript file for native ACP stores when ACP `session/load` is unavailable or fails. */
@@ -3218,7 +3405,7 @@ export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: numbe
     for (const { full, mtimeMs } of candidates) {
       if (found.length >= maxPerAgent) break
       try {
-        const meta = probeClaudeLikeWindow(full)
+        const meta = memoStoreFile('claude-like-window', full, () => probeClaudeLikeWindow(full))
         if (meta.sidechain) continue
         const id = meta.sessionId ?? basename(full, '.jsonl')
         found.push({
@@ -3269,35 +3456,38 @@ export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: numbe
     const found: DiscoveredSession[] = []
     for (const { full, projCwd, mtimeMs } of candidates.slice(0, maxPerAgent)) {
       try {
-        const raw = JSON.parse(readFileSync(full, 'utf8')) as unknown
-        if (!isObj(raw)) continue
-        const id = str(raw['sessionId']) ?? basename(full, '.json')
-        const msgs = Array.isArray(raw['messages']) ? raw['messages'] : []
-        let firstUser: string | undefined
-        for (const m of msgs) {
-          if (isObj(m) && (m['type'] === 'user' || m['role'] === 'user')) {
-            const t = typeof m['content'] === 'string' ? m['content'].trim() : textOfContent(m['content']).trim()
-            if (t) { firstUser = t; break }
+        const row = memoStoreFile(`gemini-json\u0000${projCwd ?? ''}`, full, (): DiscoveredSession | null => {
+          const raw = JSON.parse(readFileSync(full, 'utf8')) as unknown
+          if (!isObj(raw)) return null
+          const id = str(raw['sessionId']) ?? basename(full, '.json')
+          const msgs = Array.isArray(raw['messages']) ? raw['messages'] : []
+          let firstUser: string | undefined
+          for (const m of msgs) {
+            if (isObj(m) && (m['type'] === 'user' || m['role'] === 'user')) {
+              const t = typeof m['content'] === 'string' ? m['content'].trim() : textOfContent(m['content']).trim()
+              if (t) { firstUser = t; break }
+            }
           }
-        }
-        const createdAt = parseTimestampMs(raw['startTime'])
-        const lastAt = parseTimestampMs(raw['lastUpdated']) ?? Math.round(mtimeMs)
-        found.push({
-          engine: 'gemini',
-          engineRef: id,
-          ...(projCwd ? { cwd: projCwd } : {}),
-          title: clip((str(raw['title']) ?? firstUser ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200),
-          ...(createdAt !== undefined ? { createdAt } : {}),
-          lastAt,
-          startedBy: 'device',
-          file: full,
-          recent: [],
-          skippedLines: 0,
-          format: 'gemini-json',
-          sourceStore: 'gemini-cli',
-          sourceLabel: 'Gemini CLI',
-          canImportHistory: true,
+          const createdAt = parseTimestampMs(raw['startTime'])
+          const lastAt = parseTimestampMs(raw['lastUpdated']) ?? Math.round(mtimeMs)
+          return {
+            engine: 'gemini',
+            engineRef: id,
+            ...(projCwd ? { cwd: projCwd } : {}),
+            title: clip((str(raw['title']) ?? firstUser ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200),
+            ...(createdAt !== undefined ? { createdAt } : {}),
+            lastAt,
+            startedBy: 'device',
+            file: full,
+            recent: [],
+            skippedLines: 0,
+            format: 'gemini-json',
+            sourceStore: 'gemini-cli',
+            sourceLabel: 'Gemini CLI',
+            canImportHistory: true,
+          }
         })
+        if (row) found.push(copySession(row))
       } catch { /* skip corrupt */ }
     }
     out.push(...found.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)))
@@ -3514,32 +3704,35 @@ export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: numbe
     const found: DiscoveredSession[] = []
     for (const { full, mtimeMs } of candidates.slice(0, maxPerAgent)) {
       try {
-        const raw = JSON.parse(readFileSync(full, 'utf8')) as unknown
-        if (!isObj(raw)) continue
-        const id = str(raw['session_id']) ?? str(raw['sessionId']) ?? str(raw['id']) ?? basename(full, '.json')
-        const cwd = str(raw['cwd']) ?? str(raw['working_directory']) ?? str(raw['workspace']) ?? str(raw['directory'])
-        const title = clip(
-          (str(raw['title']) ?? str(raw['name']) ?? str(raw['summary']) ?? str(raw['first_prompt']) ?? '(untitled)').replace(/\s+/g, ' ').trim(),
-          200,
-        )
-        const createdAt = parseTimestampMs(raw['created_at'] ?? raw['createdAt'] ?? raw['timestamp'])
-        const lastAt = parseTimestampMs(raw['updated_at'] ?? raw['updatedAt'] ?? raw['last_modified']) ?? Math.round(mtimeMs)
-        found.push({
-          engine: spec.engine,
-          engineRef: id,
-          ...(cwd ? { cwd } : {}),
-          title,
-          ...(createdAt !== undefined ? { createdAt } : {}),
-          lastAt,
-          startedBy: 'device',
-          file: full,
-          recent: [],
-          skippedLines: 0,
-          format: `${spec.engine}-json`,
-          sourceStore: spec.sourceStore,
-          sourceLabel: spec.sourceLabel,
-          canImportHistory: true,
+        const row = memoStoreFile(`json-meta\u0000${spec.engine}\u0000${spec.sourceStore}\u0000${spec.sourceLabel}`, full, (): DiscoveredSession | null => {
+          const raw = JSON.parse(readFileSync(full, 'utf8')) as unknown
+          if (!isObj(raw)) return null
+          const id = str(raw['session_id']) ?? str(raw['sessionId']) ?? str(raw['id']) ?? basename(full, '.json')
+          const cwd = str(raw['cwd']) ?? str(raw['working_directory']) ?? str(raw['workspace']) ?? str(raw['directory'])
+          const title = clip(
+            (str(raw['title']) ?? str(raw['name']) ?? str(raw['summary']) ?? str(raw['first_prompt']) ?? '(untitled)').replace(/\s+/g, ' ').trim(),
+            200,
+          )
+          const createdAt = parseTimestampMs(raw['created_at'] ?? raw['createdAt'] ?? raw['timestamp'])
+          const lastAt = parseTimestampMs(raw['updated_at'] ?? raw['updatedAt'] ?? raw['last_modified']) ?? Math.round(mtimeMs)
+          return {
+            engine: spec.engine,
+            engineRef: id,
+            ...(cwd ? { cwd } : {}),
+            title,
+            ...(createdAt !== undefined ? { createdAt } : {}),
+            lastAt,
+            startedBy: 'device',
+            file: full,
+            recent: [],
+            skippedLines: 0,
+            format: `${spec.engine}-json`,
+            sourceStore: spec.sourceStore,
+            sourceLabel: spec.sourceLabel,
+            canImportHistory: true,
+          }
         })
+        if (row) found.push(copySession(row))
       } catch { /* skip corrupt */ }
     }
     if (found.length > 0) {

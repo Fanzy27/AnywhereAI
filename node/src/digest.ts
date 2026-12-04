@@ -82,9 +82,11 @@ export class DigestLedger {
     return entry
   }
 
-  /** Drop the oldest entries beyond the cap (turn counters survive: they are derived from the max seen). */
+  /** Drop the oldest entries beyond the cap (turn counters survive: they are derived from the max seen). Trims ~20%
+   * below the cap so a full ledger rewrites its file once per ~maxEntries/5 turns, not on every turn. */
   private compact(): void {
-    this.entries = this.entries.slice(this.entries.length - this.maxEntries)
+    const keep = this.maxEntries - Math.floor(this.maxEntries / 5)
+    this.entries = this.entries.slice(this.entries.length - keep)
     if (this.file !== undefined) writeFileAtomic(this.file, this.entries.map((e) => JSON.stringify(e)).join('\n') + '\n')
   }
 

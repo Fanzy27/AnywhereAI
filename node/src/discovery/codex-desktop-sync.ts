@@ -200,6 +200,8 @@ export interface MirrorCodexThreadResult {
   targetRolloutPath?: string
   indexedInSqlite: boolean
   reason?: string
+  /** Source rollout that was copied (lets repeated mirrors of an unchanged rollout be skipped). */
+  sourceRollout?: string
 }
 
 function deriveTargetRolloutPath(sourceHome: string, targetHome: string, sourceRollout: string, createdAtMs: number): string {
@@ -219,10 +221,41 @@ function deriveTargetRolloutPath(sourceHome: string, targetHome: string, sourceR
  * Safely mirror ONE Codex thread (rollout JSONL + SQLite `threads` row) from `sourceHome` to `targetHome`.
  * NEVER touches `config.toml`, `auth.json`, or any other account file.
  */
+/**
+ * Last successful mirror per (homes, thread, options). Each import page used to re-open both SQLite stores, re-parse
+ * and re-copy the whole rollout; an unchanged source rollout (same size/mtime/ino) whose copy still exists is skipped
+ * for up to `MIRROR_MEMO_TTL_MS`.
+ */
+const mirrorMemo = new Map<string, { source: string; stamp: string; at: number; result: MirrorCodexThreadResult }>()
+const MIRROR_MEMO_MAX = 256
+/** Re-run the full mirror at least this often anyway, so an externally removed index row is restored. */
+const MIRROR_MEMO_TTL_MS = 60_000
+const rolloutStamp = (file: string): string | undefined => {
+  try { const st = statSync(file); return `${String(st.size)}:${String(st.mtimeMs)}:${String(st.ino)}` } catch { return undefined }
+}
+
 export async function mirrorCodexThread(opts: MirrorCodexThreadOptions): Promise<MirrorCodexThreadResult> {
   if (!opts.sourceHome || !opts.targetHome || !opts.threadId) {
     return { mirrored: false, indexedInSqlite: false, reason: 'missing arguments' }
   }
+  const memoKey = [resolve(opts.sourceHome), resolve(opts.targetHome), opts.threadId, opts.title ?? '', opts.cwd ?? '', opts.originator ?? ''].join('\u0000')
+  const memo = mirrorMemo.get(memoKey)
+  if (memo !== undefined) {
+    if (Date.now() - memo.at <= MIRROR_MEMO_TTL_MS && rolloutStamp(memo.source) === memo.stamp && memo.result.targetRolloutPath !== undefined && existsSync(memo.result.targetRolloutPath)) return memo.result
+    mirrorMemo.delete(memoKey)
+  }
+  const result = await mirrorCodexThreadUncached(opts)
+  if (result.mirrored && result.indexedInSqlite && result.sourceRollout !== undefined) {
+    const stamp = rolloutStamp(result.sourceRollout)
+    if (stamp !== undefined) {
+      mirrorMemo.set(memoKey, { source: result.sourceRollout, stamp, at: Date.now(), result })
+      if (mirrorMemo.size > MIRROR_MEMO_MAX) { const k = mirrorMemo.keys().next().value; if (k !== undefined) mirrorMemo.delete(k) }
+    }
+  }
+  return result
+}
+
+async function mirrorCodexThreadUncached(opts: MirrorCodexThreadOptions): Promise<MirrorCodexThreadResult> {
   if (resolve(opts.sourceHome) === resolve(opts.targetHome)) {
     return { mirrored: false, indexedInSqlite: false, reason: 'same codex home' }
   }
@@ -318,7 +351,7 @@ export async function mirrorCodexThread(opts: MirrorCodexThreadOptions): Promise
     const updateClause = updateCols.map((c) => `${c} = excluded.${c}`).join(', ')
     const sql = `INSERT INTO threads (${writeCols.join(', ')}) VALUES (${placeholders}) ON CONFLICT(id) DO UPDATE SET ${updateClause}`
     tdb.prepare(sql).run(...writeCols.map((c) => candidateValues[c]))
-    return { mirrored: true, targetRolloutPath, indexedInSqlite: true }
+    return { mirrored: true, targetRolloutPath, indexedInSqlite: true, sourceRollout }
   } catch (err) {
     return {
       mirrored: true,

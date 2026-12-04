@@ -52,7 +52,9 @@ export interface ManagerOptions {
   /** Extra non-secret metadata merged into `node.hello.meta` (e.g. hashed `machineFingerprint`). */
   nodeMeta?: DeviceNodeOptions['nodeMeta'] | (() => DeviceNodeOptions['nodeMeta'])
   /** Ordinary Markdown library replica. Only token getters cross this seam. */
-  vaultSync?: { clientToken?:()=>string|undefined; canUpload?:(path:string)=>boolean; onState?: (s:{state:string;documents:number;conflicts:number;error?:string})=>void }
+  /** `enabled` returning false skips the replica: in desktop local mode Core itself mirrors the same vault directory,
+   * and a second mirror bootstrapped from another hub's state would delete files that Core never imported. */
+  vaultSync?: { enabled?:()=>boolean; clientToken?:()=>string|undefined; canUpload?:(path:string)=>boolean; onState?: (s:{state:string;documents:number;conflicts:number;error?:string})=>void }
 }
 
 export interface DeviceStatus { state: string; paired: boolean; deviceId?: string; hubUrl?: string; dsh: { available: boolean; state: string }; node: boolean }
@@ -150,7 +152,7 @@ export function createDeviceManager(o: ManagerOptions) {
       if (url === undefined || !isWs(url)) throw new Error('not configured: pair with a hub first')
       node ??= build(url)
       await node.start()
-      if (o.vaultSync && !replica && !revoked && node.link.state() !== 'revoked') {
+      if (o.vaultSync && o.vaultSync.enabled?.() !== false && !replica && !revoked && node.link.state() !== 'revoked') {
         const l = storage.resolve()
         const base = new URL(url)
         base.protocol = base.protocol === 'wss:' ? 'https:' : 'http:'

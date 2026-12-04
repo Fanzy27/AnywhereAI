@@ -24,6 +24,20 @@ const newId = (): string => 'win_' + randomBytes(9).toString('base64url')
 const WINDOW_BUILD_LOCK_NS = 727_011
 const WINDOW_CLAIM_LOCK_NS = 727_012
 
+/**
+ * Per-source scan floor: every `source_events.id` below it is already inside a window, so `buildWindows` starts its index
+ * range there instead of re-reading every retained event of the source each tick. Kept in memory (a restart rescans once).
+ * Only ids received at least FLOOR_SETTLE_MS ago advance it, so an ingest transaction that allocated a smaller id but commits
+ * late is still picked up.
+ */
+const scanFloors = new WeakMap<object, Map<string, number>>()
+const FLOOR_SETTLE_MS = 10 * 60_000
+function floorsOf(db: Db): Map<string, number> {
+  let m = scanFloors.get(db)
+  if (!m) { m = new Map(); scanFloors.set(db, m) }
+  return m
+}
+
 interface Group { subjectId: string | null; subjectKind: string | null; events: EventRow[] }
 
 const isDocEvent = (e: EventRow): boolean => e.kind === 'meeting' || e.kind === 'note'
@@ -90,7 +104,9 @@ export async function buildWindows(db: Db, opts: WindowOpts = {}, now = Date.now
       WHERE s.paused = false AND s.cloud_analysis = true AND COALESCE(p.default_level, 'approve') <> 'off'
       ORDER BY s.created_at LIMIT $1`, [opts.maxSources ?? 50])).rows
   let created = 0
+  const floors = floorsOf(db)
   for (const s of sources) {
+    const floor = floors.get(s.id) ?? 0
     created += await db.tx(async (tx) => {
       await tx.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [WINDOW_BUILD_LOCK_NS, s.id])
       // Track watermark per (source_id, subject_id) so closing a window on subject B never skips open events of subject A.
@@ -100,11 +116,11 @@ export async function buildWindows(db: Db, opts: WindowOpts = {}, now = Date.now
            LEFT JOIN (
              SELECT COALESCE(subject_id, '') AS subject_key, MAX(to_event_id) AS max_id
                FROM source_windows
-              WHERE source_id = $1
+              WHERE source_id = $1 AND to_event_id >= $3
               GROUP BY COALESCE(subject_id, '')
            ) w ON w.subject_key = COALESCE(e.subject_id, '')
-          WHERE e.source_id = $1 AND e.id > COALESCE(w.max_id, 0)
-          ORDER BY e.id LIMIT $2`, [s.id, scanEvents])).rows
+          WHERE e.source_id = $1 AND e.id >= $3 AND e.id > COALESCE(w.max_id, 0)
+          ORDER BY e.id LIMIT $2`, [s.id, scanEvents, floor])).rows
       if (events.length === 0) return 0
       const groups = new Map<string, Group>()
       for (const e of events) {
@@ -115,8 +131,17 @@ export async function buildWindows(db: Db, opts: WindowOpts = {}, now = Date.now
         groups.set(key, g)
       }
       let added = 0
+      // Next floor: the first event still left open, else just past the scan; never past an unsettled id.
+      // An uncommitted id is newer than every settled event, so it lies above the last settled id before the first recent one.
+      let nextFloor = Number(events[events.length - 1]!.id) + 1
+      let prevId = floor - 1
+      for (const e of events) {
+        if (Number(e.received_at) > now - FLOOR_SETTLE_MS) { nextFloor = Math.min(nextFloor, prevId + 1); break }
+        prevId = Number(e.id)
+      }
       for (const g of groups.values()) {
-        const { closed } = split(g.events, idleMs, maxEvents, now)
+        const { closed, openRemainder } = split(g.events, idleMs, maxEvents, now)
+        if (openRemainder > 0) nextFloor = Math.min(nextFloor, Number(g.events[g.events.length - openRemainder]!.id))
         for (const win of closed) {
           const first = win[0] as EventRow
           const last = win[win.length - 1] as EventRow
@@ -135,6 +160,7 @@ export async function buildWindows(db: Db, opts: WindowOpts = {}, now = Date.now
           added += r.rowCount ?? 0
         }
       }
+      if (nextFloor > floor) floors.set(s.id, nextFloor)
       return added
     })
   }

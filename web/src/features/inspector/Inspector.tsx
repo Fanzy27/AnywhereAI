@@ -24,7 +24,7 @@ import {
   TerminalSquare,
 } from 'lucide-react'
 import { Bot, Globe, X } from '../../ui/icons'
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useWindowBarPanel, WindowBarContent } from '../../shell/WindowBar'
 import { useActivePage } from '../../lib/active'
 import { useT } from '../../lib/i18n'
@@ -43,7 +43,8 @@ import {
   readSessionWorkspaceTabs,
   writeSessionWorkspaceTabs,
 } from './fileSessionStore'
-import { TerminalTab } from './TerminalTab'
+// xterm (~290 KB) loads only when a terminal tab is first opened, not with every chat page (phones never open it).
+const TerminalTab = lazy(() => import('./TerminalTab').then((m) => ({ default: m.TerminalTab })))
 import { openFileKey, type InspectorStore, type InspectorTab } from './useInspector'
 import {
   MAX_WORKSPACE_TABS,
@@ -1046,6 +1047,7 @@ export const Inspector = memo(function Inspector({ store, sessionId, terminalSes
               role="tabpanel"
               hidden={!isActive}
             >
+              <Suspense fallback={null}>
               <TerminalTab
                 sessionId={terminalSessionId ?? sessionId}
                 deviceId={deviceId}
@@ -1054,6 +1056,7 @@ export const Inspector = memo(function Inspector({ store, sessionId, terminalSes
                 sessionEngineRef={sessionEngineRef}
                 visible={store.visible && isActive}
               />
+              </Suspense>
             </div>
           )
         })}

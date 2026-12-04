@@ -206,10 +206,20 @@ export async function backfillFromExistingData(db: Db, log?: Log, now = Date.now
     payload: Record<string, unknown>
     received_at: number
   }>(
-    `SELECT DISTINCT ON (session_id, payload->>'requestId') session_id, seq, payload, received_at
-       FROM session_events
-      WHERE kind = 'app_request' AND payload->>'requestId' IS NOT NULL
-      ORDER BY session_id, payload->>'requestId', seq ASC
+    // Requests whose approval row is already final are skipped in SQL (they were skipped one query at a time before);
+    // the join key repeats the `sourceKey` built below.
+    `SELECT r.session_id, r.seq, r.payload, r.received_at
+       FROM (SELECT DISTINCT ON (session_id, payload->>'requestId') session_id, seq, payload, received_at
+               FROM session_events
+              WHERE kind = 'app_request' AND payload->>'requestId' IS NOT NULL
+              ORDER BY session_id, payload->>'requestId', seq ASC) r
+       LEFT JOIN analytics_approvals a
+         ON a.source_key = (CASE WHEN (CASE WHEN jsonb_typeof(r.payload->'requestKind') = 'string' THEN r.payload->>'requestKind'
+                                            WHEN jsonb_typeof(r.payload->'type') = 'string' THEN r.payload->>'type'
+                                            ELSE 'unknown' END) = 'question' THEN 'session_question' ELSE 'session_approval' END)
+                           || ':' || r.session_id || ':' || (r.payload->>'requestId')
+      WHERE a.id IS NULL OR a.status = 'pending'
+      ORDER BY r.session_id, r.payload->>'requestId'
       LIMIT 5000`,
   )).rows
 

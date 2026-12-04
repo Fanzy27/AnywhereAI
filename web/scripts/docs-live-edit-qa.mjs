@@ -15,12 +15,13 @@ import { createServer as createNetServer } from 'node:net'
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, extname } from 'node:path'
+import { join, extname, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { makeEnv, stopShared } from '../../server/core/test/helpers.ts'
 
 const pwManifest = process.env.AA_BROWSER_TOOLS_MANIFEST
-  || (existsSync('/tmp/aa-browser-tools/package.json') ? '/tmp/aa-browser-tools/package.json' : '/nonexistent/package.json')
+  || [fileURLToPath(new URL('../../node_modules/playwright-core/package.json', import.meta.url)), '/tmp/aa-browser-tools/package.json'].find((p) => existsSync(p))
+  || '/nonexistent/package.json'
 const { chromium } = createRequire(pwManifest)('playwright-core')
 
 async function startWebServer() {
@@ -33,7 +34,9 @@ async function startWebServer() {
   }
   const port = await new Promise((res) => { const s = createNetServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)) }) })
   const webRoot = fileURLToPath(new URL('..', import.meta.url))
-  const viteBin = createRequire(import.meta.url).resolve('vite/bin/vite.js')
+  // `vite/bin/vite.js` is not in vite's `exports`; resolve the package manifest and follow its `bin` field.
+  const viteManifest = createRequire(import.meta.url).resolve('vite/package.json')
+  const viteBin = join(dirname(viteManifest), JSON.parse(readFileSync(viteManifest, 'utf8')).bin.vite)
   const vite = spawn(process.execPath, [viteBin, '--host', '127.0.0.1', '--port', String(port), '--strictPort'], {
     cwd: webRoot,
     env: { ...process.env, VITE_AA_DEMO: '1' },

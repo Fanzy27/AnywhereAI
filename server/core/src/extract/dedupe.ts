@@ -30,10 +30,17 @@ export function bigrams(s: string): Set<string> {
 
 /** Jaccard over bigrams. Identical short strings (<= 3 chars) score 1 when equal. */
 export function similarity(a: string, b: string): number {
-  const na = normalizeText(a), nb = normalizeText(b)
+  return similarityPrepared(prepareSimilarity(a), b)
+}
+
+/** A query string normalized and split into bigrams once, for scoring against many paragraphs. */
+interface PreparedText { norm: string; grams: Set<string> | undefined }
+function prepareSimilarity(a: string): PreparedText { return { norm: normalizeText(a), grams: undefined } }
+function similarityPrepared(pa: PreparedText, b: string): number {
+  const na = pa.norm, nb = normalizeText(b)
   if (na === '' || nb === '') return 0
   if (na === nb) return 1
-  const A = bigrams(na), B = bigrams(nb)
+  const A = pa.grams ??= bigrams(na), B = bigrams(nb)
   let inter = 0
   for (const x of A) if (B.has(x)) inter++
   return inter / (A.size + B.size - inter)
@@ -61,14 +68,16 @@ export async function findSimilarDocs(q: DocQ, text: string, opts: { limit?: num
   } catch { /* FTS is best-effort; the paragraph scan below is the source of truth */ }
   const bodies = new Map((await q.query<{ path: string; body: string }>(
     `SELECT path, left(body, 20000) AS body FROM documents WHERE path NOT LIKE 'system/%' AND ${AGENT_VISIBLE_DOC_SQL} ORDER BY updated_at DESC LIMIT $1`, [scan])).rows.map((r) => [r.path, r.body]))
-  for (const p of paths) {
-    if (bodies.has(p)) continue
-    const row = (await q.query<{ path: string; body: string }>(`SELECT path, left(body, 20000) AS body FROM documents WHERE path=$1 AND ${AGENT_VISIBLE_DOC_SQL}`, [p])).rows[0]
-    if (row !== undefined) bodies.set(row.path, row.body)
+  const missing = [...paths].filter((p) => !bodies.has(p))
+  if (missing.length > 0) {
+    const rows = (await q.query<{ path: string; body: string }>(`SELECT path, left(body, 20000) AS body FROM documents WHERE path = ANY($1::text[]) AND ${AGENT_VISIBLE_DOC_SQL}`, [missing])).rows
+    const byPath = new Map(rows.map((r) => [r.path, r.body]))
+    for (const p of missing) { const b = byPath.get(p); if (b !== undefined) bodies.set(p, b) }
   }
+  const prepared = prepareSimilarity(text)
   const out: SimilarDocHit[] = []
   for (const [path, body] of bodies) {
-    const best = bestParagraph(body, text)
+    const best = bestParagraphPrepared(body, prepared)
     if (best.score < 0.35) continue
     out.push({ path, ...(best.section !== undefined ? { section: best.section } : {}), score: Math.min(1, Number(best.score.toFixed(3))), excerpt: best.excerpt.slice(0, 300), mode: paths.has(path) ? 'fts' : 'substring' })
   }
@@ -77,6 +86,10 @@ export async function findSimilarDocs(q: DocQ, text: string, opts: { limit?: num
 
 /** Best-scoring paragraph (or line block) of a Markdown body, with its nearest preceding heading. */
 export function bestParagraph(body: string, text: string): { score: number; excerpt: string; section?: string } {
+  return bestParagraphPrepared(body, prepareSimilarity(text))
+}
+
+function bestParagraphPrepared(body: string, text: PreparedText): { score: number; excerpt: string; section?: string } {
   const lines = body.split(/\r?\n/)
   let heading: string | undefined
   let best: { score: number; excerpt: string; section?: string } = { score: 0, excerpt: '' }
@@ -86,7 +99,7 @@ export function bestParagraph(body: string, text: string): { score: number; exce
     const para = block.join(' ').trim()
     block = []
     if (para === '') return
-    const score = similarity(text, para)
+    const score = similarityPrepared(text, para)
     if (score > best.score) best = { score, excerpt: para, ...(heading !== undefined ? { section: heading } : {}) }
   }
   for (const line of lines) {
@@ -100,11 +113,12 @@ export function bestParagraph(body: string, text: string): { score: number; exce
 
 /** Compare against existing todo lines of a target document. */
 export function similarTodoLines(body: string, text: string, path: string): SimilarDocHit[] {
+  const prepared = prepareSimilarity(text)
   const out: SimilarDocHit[] = []
   for (const line of body.split(/\r?\n/)) {
     if (!/^\s*[-*+]\s+\[[ xX]\]/.test(line)) continue
     const plain = line.replace(/^\s*[-*+]\s+\[[ xX]\]\s*/, '').replace(/<!--.*$/s, '').replace(/@[a-z]+\([^)]*\)/g, '').trim()
-    const score = similarity(text, plain)
+    const score = similarityPrepared(prepared, plain)
     if (score >= 0.6) out.push({ path, score: Math.min(1, Number(score.toFixed(3))), excerpt: plain.slice(0, 200), mode: 'substring' })
   }
   return out.sort((a, b) => b.score - a.score).slice(0, 5)

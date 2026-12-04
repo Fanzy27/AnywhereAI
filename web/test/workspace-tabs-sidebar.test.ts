@@ -35,6 +35,7 @@ import {
 import { MAX_BROWSER_TABS } from '../src/features/inspector/browserTabs.ts'
 import {
   INSPECTOR_FILES_STORAGE_KEY,
+  flushInspectorFilesPersistence,
   bindSessionPersistKey,
   clearAllSessionFiles,
   fileSessionKey,
@@ -259,6 +260,7 @@ describe('workspaceTabs per-session persistence & UI invariants', () => {
       assert.equal(readSessionWorkspaceTabs(liveB), undefined, 'Session B must stay isolated from Session A')
 
       // Simulate reload with fresh hub uuid.
+      flushInspectorFilesPersistence()
       const raw = fakeStorage.getItem(INSPECTOR_FILES_STORAGE_KEY)
       assert.ok(raw)
       clearAllSessionFiles()

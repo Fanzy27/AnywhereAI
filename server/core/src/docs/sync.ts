@@ -38,8 +38,10 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
  app.addHook('preClose',async()=>{offCommit();offFolders();offRevoked();wakers.clear();folderPushers.clear();for(const close of [...streams])close();streams.clear();streamProbes.clear();streamsByDevice.clear()})
  const authorize=async(req:FastifyRequest):Promise<Principal>=>{rest.hit(req.ip);return hub.auth.authenticate(bearer(req),req.ip)}
  const isAgent=(p:Principal):boolean=>p.kind==='token'&&(p.role==='device'||p.agent===true)
+ // A superseded non-delete revision whose body retention dropped (maint/retention.ts) is skipped: a later change for the same
+ // path follows, and a NULL body would otherwise read as a transient delete on clients and device replicas.
  const changes=async(after:number,limit:number,excludeSealed=false)=>{
-  const rows=(await hub.db.query<DocumentChange>(`SELECT seq,path,revision,body,lang,changeset_id AS "changesetId",change_type AS change,received_at AS "updatedAt" FROM document_changes WHERE seq>$1${excludeSealed?" AND lower(path) <> 'sealed' AND lower(path) NOT LIKE 'sealed/%' AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.path = document_changes.path AND d.agent_access = 'none')":''} ORDER BY seq LIMIT $2`,[after,limit])).rows
+  const rows=(await hub.db.query<DocumentChange>(`SELECT seq,path,revision,body,lang,changeset_id AS "changesetId",change_type AS change,received_at AS "updatedAt" FROM document_changes WHERE seq>$1 AND NOT (body IS NULL AND change_type<>'delete' AND EXISTS (SELECT 1 FROM document_changes n WHERE n.path=document_changes.path AND n.revision>document_changes.revision))${excludeSealed?" AND lower(path) <> 'sealed' AND lower(path) NOT LIKE 'sealed/%' AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.path = document_changes.path AND d.agent_access = 'none')":''} ORDER BY seq LIMIT $2`,[after,limit])).rows
   return {changes:rows,cursor:rows.at(-1)?.seq??after}
  }
  const maxSeq=async():Promise<number>=>(await hub.db.query<{seq:number}>('SELECT COALESCE(max(seq),0)::bigint seq FROM document_changes')).rows[0]?.seq??0

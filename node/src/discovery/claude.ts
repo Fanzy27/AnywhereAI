@@ -148,7 +148,15 @@ export function scanClaudeSessions(opts: ScanOptions): DiscoveredSession[] {
   const includeSubagents = opts.includeSubagents !== false
   const candidates: Array<{ file: string; mtime: number; parentRef?: string; agentPath?: string[] }> = []
   let projDirs
-  try { projDirs = readdirSync(projects, { withFileTypes: true }).filter((d) => d.isDirectory()) } catch { return [] }
+  if (opts.files !== undefined) {
+    // Direct lookup: the caller already located the file(s); skip the tree walk.
+    projDirs = [] as Dirent[]
+    for (const f of opts.files) {
+      try { candidates.push({ file: f, mtime: statSync(f).mtimeMs }) } catch { /* vanished */ }
+    }
+  } else {
+    try { projDirs = readdirSync(projects, { withFileTypes: true }).filter((d) => d.isDirectory()) } catch { return [] }
+  }
   for (const proj of projDirs) {
     const pdir = join(projects, proj.name)
     for (const f of listJsonl(pdir)) {

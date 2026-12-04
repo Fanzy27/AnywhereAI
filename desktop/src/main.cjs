@@ -514,7 +514,7 @@ function createQuitCoordinator({
 }
 
 function startDesktopShell() {
-  const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, nativeTheme, powerMonitor, screen, shell, session, dialog, safeStorage, clipboard, systemPreferences, desktopCapturer } = require('electron')
+  const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, nativeTheme, powerMonitor, screen, shell, session, dialog, safeStorage, clipboard, systemPreferences, desktopCapturer, utilityProcess } = require('electron')
   const { registerDeviceIpc } = require('./device-node.cjs')
   const { createSetupRuntime } = require('./setup.cjs')
   const { createBootstrapAgentManager } = require('./bootstrap-agent.cjs')
@@ -872,6 +872,12 @@ function startDesktopShell() {
     },
     onLocalCoreReady: () => {
       try { win?.webContents?.send('aa:system-resume') } catch { /* window closed */ }
+    },
+    // Local Core + embedded PG run in a utility process (set AA_INPROCESS_CORE=1 to keep them in main).
+    utilityProcess,
+    onLocalCoreState: (state) => {
+      if (state?.state === 'restarting') console.warn('[aa] local Core process exited; restarting in', state.retryInMs, 'ms')
+      if (state?.state === 'running' && state.outOfProcess && DEV) console.log('[aa] local Core running in utility process on port', state.port)
     },
   })
   const bootstrapAgent = createBootstrapAgentManager({

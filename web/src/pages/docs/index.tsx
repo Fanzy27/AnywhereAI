@@ -1086,9 +1086,9 @@ function DocsPageInner({ param, go }: PageProps) {
     if (f.node.zone === 'system' && !sysOk.has(f.node.path)) { setSysAsk(f.node.path); return }
     setAttempted(false); setEditing(f.node.path); setDrafts((d) => (d[f.node.path] === undefined ? { ...d, [f.node.path]: bodyOf(f) } : d))
   }
-  const save = () => {
+  const save = (latest?: string) => {
     if (!cur) return
-    const draft = drafts[cur.node.path] ?? curBody
+    const draft = latest ?? drafts[cur.node.path] ?? curBody
     setAttempted(true)
     if (validate(draft).length) return
     writeBody(cur, draft, t('docs.toast.saved', { title: cur.node.title }))
@@ -1439,8 +1439,8 @@ function DocsPageInner({ param, go }: PageProps) {
     const reason = deepLink && deepLink.path === resolvedParam ? deepLink.status : (live ? 'loading' : 'not_found')
     center = <NotFound path={param} reason={reason === 'loaded' ? 'not_found' : reason} onHome={home} onRetry={reason === 'error' || reason === 'offline' ? () => setDeepLinkRetry((n) => n + 1) : undefined} />
   }
-  else if (cur && isEditing) center = <Editor phone={phone} title={cur.node.title} body={curBody} draft={draft} setDraft={(v) => setDrafts((d) => ({ ...d, [cur.node.path]: v }))} attempted={attempted} issues={issues} onSave={save}
-    onDiscard={() => (draft !== curBody ? setDiscardAsk(true) : discard())} ctx={previewCtx} dirty={draft !== curBody} />
+  else if (cur && isEditing) center = <Editor key={cur.node.path} phone={phone} title={cur.node.title} body={curBody} draft={draft} setDraft={(v) => setDrafts((d) => ({ ...d, [cur.node.path]: v }))} attempted={attempted} issues={issues} onSave={save}
+    onDiscard={(latest) => (latest !== curBody ? setDiscardAsk(true) : discard())} ctx={previewCtx} dirty={draft !== curBody} />
   else if (cur && isDoc && curIsHtml) center = <HtmlDocView key={cur.node.path} path={cur.node.path} body={curBody} live={live} phone={phone} readOnly={!liveEditable(cur)} onSave={(next) => saveLive(cur, next)} />
   else if (cur && isDoc) center = <div className="docs-pad">{docView(cur)}</div>
   else if (cur) center = <div className="docs-pad">{folderView}</div>

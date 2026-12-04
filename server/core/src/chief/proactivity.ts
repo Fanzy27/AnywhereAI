@@ -1,7 +1,7 @@
 /** Server-owned proactivity & quiet-hours policy (P0-2/P0-3): configurable quiet window, category scope, post-quiet action, daily caps, per-kind toggles/lead times. */
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
-import { localParts, localDayStart, nextDate } from '../digest/daily.ts'
+import { localParts, localDayStart, nextDate, cachedDateTimeFormat } from '../digest/daily.ts'
 
 export interface KindRule { enabled?: boolean; cooldownSec?: number; leadMin?: number }
 export interface BriefRule { enabled?: boolean; time?: string; weekday?: number; dayOfMonth?: 'last' | number }
@@ -189,16 +189,7 @@ export function localTimeMs(date: string, hour: number, minute: number, timeZone
   const [y, m, d] = date.split('-').map(Number) as [number, number, number]
   const target = Date.UTC(y, m - 1, d, hour, minute, 0)
   let guess = target
-  const fmt = new Intl.DateTimeFormat('en-CA', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  })
+  const fmt = cachedDateTimeFormat('second', timeZone)
   for (let i = 0; i < 4; i++) {
     const parts = fmt.formatToParts(new Date(guess))
     const get = (type: string): number => Number(parts.find((x) => x.type === type)?.value ?? 0)

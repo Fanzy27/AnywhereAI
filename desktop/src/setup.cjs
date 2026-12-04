@@ -7,6 +7,7 @@ const path = require("node:path"),
 const { randomBytes, createHash } = require("node:crypto"),
   { pathToFileURL } = require("node:url");
 const { nodeDist, loadNodePackage } = require("./dsh-host.cjs");
+const { createCoreProcess } = require("./core-process.cjs");
 const { spawn, execFileSync } = require("node:child_process");
 const { nativeAgentConfig, materializeNativeConfig } = require('./native-agent-config.cjs');
 const { scanSshHosts } = require('./ssh-config.cjs');
@@ -127,7 +128,7 @@ const stripBuiltinDsh = (ids) =>
 const hasLegacyDshIds = (ids) =>
   Array.isArray(ids) && ids.some((id) => typeof id !== "string" || id.trim() !== id || isBuiltinDshAgentId(id));
 
-function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager, dev = false, devUrl, devOrigin, onProvisionProgress, onSecretsChanged, onAgentsUpdated, onLocalCoreReady, machineFingerprint, agentScanTtlMs = 60_000, shutdownStepTimeoutMs = 2_500, scanAgentsImpl }) {
+function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager, dev = false, devUrl, devOrigin, onProvisionProgress, onSecretsChanged, onAgentsUpdated, onLocalCoreReady, onLocalCoreState, machineFingerprint, agentScanTtlMs = 60_000, shutdownStepTimeoutMs = 2_500, scanAgentsImpl, utilityProcess }) {
   const allowedDevOrigin = resolveDevOrigin({ dev, devUrl, devOrigin });
   const dir = app.getPath("userData"),
     file = path.join(dir, "setup-secrets.bin");
@@ -154,6 +155,15 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     }
     return cachedMachineFingerprint;
   };
+  // Local-mode Core + embedded PostgreSQL run in an Electron utility process when available, so hub CPU work never
+  // blocks the main process. `AA_INPROCESS_CORE=1` (or no utilityProcess, e.g. unit tests) keeps the old in-process path.
+  const coreProcess = utilityProcess && process.env.AA_INPROCESS_CORE !== "1"
+    ? createCoreProcess({ utilityProcess, onUnexpectedExit: (info) => onCoreProcessExit(info) })
+    : undefined;
+  let lastLocalCorePort = 0,
+    coreRestartTimer,
+    coreRestartAttempt = 0,
+    coreHealthySince = 0;
   let cachedSecrets,
     cachedStamp,
     data = {},
@@ -895,16 +905,27 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
             "dist",
           )
         : path.join(__dirname, "..", "..", "server", "core", "dist");
+      data.adminToken ??= "aa-admin-" + randomBytes(24).toString("base64url");
+      save();
+      const manager = await getManager(),
+        base = path.join(manager.storage.resolve().home.path, "core");
+      if (disposed) throw new Error("E_ABORTED");
+      if (coreProcess) {
+        const started = await coreProcess.start({
+          root,
+          base,
+          adminToken: data.adminToken,
+          vault: manager.storage.resolve().vault.path,
+          port: lastLocalCorePort,
+        });
+        core = started.core;
+        pg = started.pg;
+      } else {
       const [B, E, D, C, L] = await Promise.all(
         ["boot", "db/embedded", "db/pool", "config", "util/logger"].map(
           (p) => import(pathToFileURL(path.join(root, p + ".js")).href),
         ),
       );
-      if (disposed) throw new Error("E_ABORTED");
-      data.adminToken ??= "aa-admin-" + randomBytes(24).toString("base64url");
-      save();
-      const manager = await getManager(),
-        base = path.join(manager.storage.resolve().home.path, "core");
       if (disposed) throw new Error("E_ABORTED");
       pg = await E.startEmbedded({ dir: path.join(base, "pg"), keep: true });
       if (disposed) {
@@ -932,6 +953,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
         await p?.stop().catch(() => undefined);
         throw e;
       }
+      }
       if (disposed) {
         const c = core;
         const p = pg;
@@ -940,7 +962,10 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
         await p?.stop().catch(() => undefined);
         throw new Error("E_ABORTED");
       }
-      target = "http://127.0.0.1:" + core.app.server.address().port;
+      lastLocalCorePort = core.app.server.address().port;
+      coreHealthySince = Date.now();
+      try { onLocalCoreState?.({ state: "running", outOfProcess: Boolean(coreProcess), port: lastLocalCorePort }); } catch { /* best effort */ }
+      target = "http://127.0.0.1:" + lastLocalCorePort;
       data.target = target;
       data.mode = "local";
       await stopManager();
@@ -2536,10 +2561,30 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     });
     return restoreAdaptersTask;
   }
+  /** The Core utility process died without being asked to: drop the dead handles and restart with backoff. */
+  function onCoreProcessExit(info) {
+    core = pg = undefined;
+    if (disposed || shutdownPromise) return;
+    load();
+    if (data.mode !== "local") return;
+    if (coreHealthySince && Date.now() - coreHealthySince > 60_000) coreRestartAttempt = 0;
+    const delay = Math.min(30_000, 1_000 * 2 ** coreRestartAttempt);
+    coreRestartAttempt++;
+    try { onLocalCoreState?.({ state: "restarting", outOfProcess: true, exitCode: info?.code ?? null, retryInMs: delay }); } catch { /* best effort */ }
+    if (coreRestartTimer) clearTimeout(coreRestartTimer);
+    coreRestartTimer = setTimeout(() => {
+      coreRestartTimer = undefined;
+      if (disposed || shutdownPromise) return;
+      void local().catch(() => onCoreProcessExit({ code: null }));
+    }, delay);
+    coreRestartTimer.unref?.();
+  }
   let drainingDsh = null;
   let drainingPg = null;
   function forceTerminateChildren() {
     disposed = true;
+    if (coreRestartTimer) { clearTimeout(coreRestartTimer); coreRestartTimer = undefined; }
+    try { coreProcess?.forceTerminate(); } catch { /* ignore */ }
     invalidateAgentScanCache();
     if (dshBotSyncTimer) {
       clearTimeout(dshBotSyncTimer);
@@ -2626,7 +2671,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     secretStore,
     credentials,
     managerEnv,
-    vaultSync: { clientToken: () => { load(); return data.clientToken; } },
+    // Local mode: Core mirrors the vault directory itself; running the replica on the same directory as well let it
+    // replay a previous remote hub's baseline and delete files the local Core never imported (2026-12-04).
+    vaultSync: { enabled: () => { load(); return data.mode !== "local"; }, clientToken: () => { load(); return data.clientToken; } },
     configuredAgents: () => currentAdapters,
     botHost: () => localBotHost(),
     onMcpSync: async (payload) => {
@@ -2651,6 +2698,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       if (shutdownPromise) return shutdownPromise;
       shutdownPromise = (async () => {
         disposed = true;
+        if (coreRestartTimer) { clearTimeout(coreRestartTimer); coreRestartTimer = undefined; }
         invalidateAgentScanCache();
         const failures = [];
         const runStep = async (fn, ms = stepTimeoutMs) => {

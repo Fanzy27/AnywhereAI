@@ -1168,6 +1168,18 @@ export function WidgetWeeklyDigest({ go }: { go: PageProps['go'] }) {
 
 // ---- WidgetPinned ----------------------------------------------------------
 
+/** path → (body, pinned flag). Any doc save replaces `documentBodies`; unchanged bodies skip the frontmatter re-parse.
+ * Keyed by path so only the latest body per document is retained. */
+const pinnedByPath = new Map<string, { body: string; pinned: boolean }>()
+function isPinnedBody(path: string, body: string): boolean {
+  const hit = pinnedByPath.get(path)
+  if (hit && hit.body === body) return hit.pinned
+  const fm = parseFrontmatter(body)
+  const pinned = fm !== null && 'fields' in fm && fm.fields.pinned === 'true'
+  pinnedByPath.set(path, { body, pinned })
+  return pinned
+}
+
 export function WidgetPinned({ go, maxItems, hideHeader }: WidgetProps) {
   const { docs, documentBodies, lang } = useStore()
   const demo = useDemoMode()
@@ -1179,8 +1191,7 @@ export function WidgetPinned({ go, maxItems, hideHeader }: WidgetProps) {
       files
         .filter((n) => {
           const body = documentBodies[n.path] ?? (demo ? BODIES[lang]?.[n.path] : undefined) ?? ''
-          const fm = parseFrontmatter(body)
-          return fm !== null && 'fields' in fm && fm.fields.pinned === 'true'
+          return isPinnedBody(n.path, body)
         })
         .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '')),
     [files, documentBodies, lang, demo],

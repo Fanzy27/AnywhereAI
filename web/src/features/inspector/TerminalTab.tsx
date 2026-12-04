@@ -26,6 +26,9 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
   const fit = useRef<FitAddon | null>(null)
   const resizeRef = useRef<(() => void) | null>(null)
   const sendLineRef = useRef<((cmd: string) => void) | null>(null)
+  /** Wakes the remote poll loop (fast poll) after the tab or the document becomes visible again. */
+  const wakeRef = useRef<(() => void) | null>(null)
+  const visibleRef = useRef(visible); visibleRef.current = visible
   const [error, setError] = useState<string | null>(null)
   const [status, setStatus] = useState<'opening' | 'running' | 'exited' | 'error'>('opening')
   const [attempt, setAttempt] = useState(0)
@@ -133,6 +136,9 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
       if (pollInFlight) { wakePending = true; return }
       schedulePoll(0)
     }
+    wakeRef.current = wakePoll
+    const onVisibility = () => { if (document.visibilityState === 'visible') wakePoll() }
+    document.addEventListener('visibilitychange', onVisibility)
     const drainInput = async () => {
       if (sendingInput || closed || exited || inputFailed || !terminalId) return
       sendingInput = true
@@ -219,7 +225,10 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
           schedulePoll(16)
         } else {
           idlePolls++
-          schedulePoll(idlePolls <= 3 ? 24 : idlePolls <= 8 ? 48 : 80)
+          // Idle backoff: fast right after output, then settle at 500 ms; a hidden tab or document polls every 2 s.
+          // Input, a visibility return or new output resets it to a fast poll.
+          const hidden = !visibleRef.current || (typeof document !== 'undefined' && document.visibilityState === 'hidden')
+          schedulePoll(hidden ? 2000 : idlePolls <= 3 ? 24 : idlePolls <= 8 ? 48 : idlePolls <= 20 ? 160 : 500)
         }
       } catch (reason) {
         pollInFlight = false
@@ -236,7 +245,7 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
     const hide = () => { if (terminalId) void hubClient.delete(path(), { retries: 0 }).catch(() => {}) }
     window.addEventListener('pagehide', hide)
     return () => {
-      closed = true; resizeRef.current = null; sendLineRef.current = null; unbindCopy(); clearTimeout(polling); clearTimeout(inputTimer); clearTimeout(resizeTimer); observer.disconnect(); input.dispose(); hide(); window.removeEventListener('pagehide', hide)
+      closed = true; resizeRef.current = null; sendLineRef.current = null; wakeRef.current = null; document.removeEventListener('visibilitychange', onVisibility); unbindCopy(); clearTimeout(polling); clearTimeout(inputTimer); clearTimeout(resizeTimer); observer.disconnect(); input.dispose(); hide(); window.removeEventListener('pagehide', hide)
       try { screen.dispose() } catch { /* ignore disposal race during session switch */ }
       terminal.current = null; fit.current = null
     }
@@ -254,6 +263,7 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
       try { fit.current.fit() } catch { /* ignore transient layout transitions */ }
     }
     fitNow()
+    wakeRef.current?.()
     const frame = requestAnimationFrame(fitNow)
     terminal.current?.focus()
     return () => cancelAnimationFrame(frame)

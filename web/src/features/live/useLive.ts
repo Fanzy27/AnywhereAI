@@ -38,6 +38,55 @@ function useInterval(fn: () => void, ms: number, on: boolean) {
   }, [ms, on])
 }
 
+type RefreshFn = (opts?: { coalesceMs?: number }) => Promise<void>
+interface SharedFeed { refreshers: Set<{ current: RefreshFn }>; stop: () => void }
+const sharedFeeds = new Map<string, SharedFeed>()
+/**
+ * One subscription per `feedKey` no matter how many components mount the same live hook (the store, chat, inbox,
+ * docs, settings and every card used to each hold their own SSE listeners, poll timer and cache patcher). The feed
+ * starts with the first mounted instance and stops with the last; `refresh` calls any live instance's refresh (they
+ * all refresh the same cache key, and `put` notifies every instance).
+ */
+function useSharedFeed(feedKey: string | null, refresh: RefreshFn, setup: (refresh: RefreshFn) => () => void): void {
+  const ref = useRef(refresh); ref.current = refresh
+  const setupRef = useRef(setup); setupRef.current = setup
+  useEffect(() => {
+    if (feedKey === null) return
+    let feed = sharedFeeds.get(feedKey)
+    if (feed === undefined) {
+      const refreshers = new Set<{ current: RefreshFn }>()
+      const call: RefreshFn = (o) => {
+        const first = refreshers.values().next().value as { current: RefreshFn } | undefined
+        return first ? first.current(o) : Promise.resolve()
+      }
+      const created: SharedFeed = { refreshers, stop: () => {} }
+      sharedFeeds.set(feedKey, created)
+      refreshers.add(ref)
+      created.stop = setupRef.current(call)
+      feed = created
+    } else {
+      feed.refreshers.add(ref)
+    }
+    const mine = feed
+    return () => {
+      mine.refreshers.delete(ref)
+      if (mine.refreshers.size === 0) {
+        mine.stop()
+        if (sharedFeeds.get(feedKey) === mine) sharedFeeds.delete(feedKey)
+      }
+    }
+  }, [feedKey])
+}
+
+/** Map a cached raw list once per raw array reference, shared by every hook instance (stable output identity). */
+function useSharedMap<R extends object, T>(raw: R[], cache: WeakMap<R[], T[]>, map: (r: R) => T): T[] {
+  let out = cache.get(raw)
+  if (out === undefined) { out = raw.map(map); cache.set(raw, out) }
+  return out
+}
+
+/** Shared empty list so `data` keeps one identity (and the WeakMap-backed mappers one entry) before the first fetch. */
+const EMPTY_LIST: never[] = []
 export interface LiveList<T> { data: T[]; loading: boolean; refreshing: boolean; error: ApiError | null; refresh: (opts?: { coalesceMs?: number }) => Promise<void> }
 const asErr = (e: unknown): ApiError | null => (e == null ? null : isApiError(e) ? e : new ApiError('E_NETWORK', 'hub unreachable'))
 
@@ -49,13 +98,16 @@ function useLiveList<R, T>(
 ): LiveList<T> {
   const { persist = false, skipRefreshOnCursorReplay = true, staggerMs = 0 } = opts
   const hub = useHub(); const on = hub !== null
-  const c = useCached<T[]>(`live:${hubKey(hub)}:${name}`, async () => pick(await hubClient.get<R>(path)), { ttl: 8_000, persist, enabled: on })
-  useInterval(() => {
-    const live = clientStream().state === 'live'
-    void c.refresh({ coalesceMs: live ? REFRESH_LIVE_MS - 5_000 : REFRESH_DEGRADED_MS - 3_000 })
-  }, REFRESH_DEGRADED_MS, on)
-  useEffect(() => {
-    if (!on) return
+  const cacheKey = `live:${hubKey(hub)}:${name}`
+  const c = useCached<T[]>(cacheKey, async () => pick(await hubClient.get<R>(path)), { ttl: 8_000, persist, enabled: on })
+  useSharedFeed(on ? `list:${cacheKey}` : null, c.refresh, (refreshShared) => {
+    const pollId = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return
+      const live = clientStream().state === 'live'
+      void refreshShared({ coalesceMs: live ? REFRESH_LIVE_MS - 5_000 : REFRESH_DEGRADED_MS - 3_000 })
+    }, REFRESH_DEGRADED_MS)
+    const c = { refresh: refreshShared }
     const stream = clientStream()
     let prev = stream.state
     let staggerTimer: number | null = null
@@ -91,6 +143,7 @@ function useLiveList<R, T>(
     if (typeof window !== 'undefined') window.addEventListener('pageshow', onForeground)
     const offNative = onNativeAppState((active) => { if (active) onForeground() })
     return () => {
+      window.clearInterval(pollId)
       offState()
       offReset()
       offNative()
@@ -98,33 +151,33 @@ function useLiveList<R, T>(
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
       if (typeof window !== 'undefined') window.removeEventListener('pageshow', onForeground)
     }
-  }, [on, c.refresh, skipRefreshOnCursorReplay, staggerMs])
+  })
   const refresh = useCallback((o?: { coalesceMs?: number }) => c.refresh(o), [c.refresh])
-  return { data: c.data ?? [], loading: on && c.data === undefined && !c.error, refreshing: c.refreshing, error: asErr(c.error), refresh }
+  return { data: c.data ?? (EMPTY_LIST as T[]), loading: on && c.data === undefined && !c.error, refreshing: c.refreshing, error: asErr(c.error), refresh }
 }
 
+const visibleDevices = new WeakMap<HubDevice[], Device[]>()
 /** Devices incl. revoked ones are filtered out (the hub keeps them for audit). Refreshes immediately on SSE `device_presence`. */
 export function useLiveDevices(): LiveList<Device> & { raw: HubDevice[] } {
   const l = useLiveList<{ devices: HubDevice[] }, HubDevice>('devices', '/api/v1/devices', (r) => r.devices, { staggerMs: 100 })
   const hub = useHub()
-  useEffect(() => {
-    if (!hub) return
-    return clientStream().subscribePresence(() => { void l.refresh({ coalesceMs: 1_500 }) })
-  }, [hub, l.refresh])
-  const data = useMemo(() => l.data.filter((d) => !d.revoked).map(mapDevice), [l.data])
+  useSharedFeed(hub ? `devices-presence:${hubKey(hub)}` : null, l.refresh, (refresh) =>
+    clientStream().subscribePresence(() => { void refresh({ coalesceMs: 1_500 }) }))
+  let data = visibleDevices.get(l.data)
+  if (data === undefined) { data = l.data.filter((d) => !d.revoked).map(mapDevice); visibleDevices.set(l.data, data) }
   return { ...l, data, raw: l.data }
 }
+const mappedAgents = new WeakMap<HubAgent[], Agent[]>()
 export function useLiveAgents(): LiveList<Agent> {
   const l = useLiveList<{ agents: HubAgent[] }, HubAgent>('agents', '/api/v1/agents', (r) => r.agents, { staggerMs: 250 })
   const hub = useHub()
-  useEffect(() => {
-    if (!hub) return
+  useSharedFeed(hub ? `agents-presence:${hubKey(hub)}` : null, l.refresh, (refresh) => {
     const stream = clientStream()
-    const offPresence = stream.subscribePresence(() => { void l.refresh({ coalesceMs: 1_500 }) })
-    const offPrefs = stream.subscribeAgentPreferences(() => { void l.refresh({ coalesceMs: 400 }) })
+    const offPresence = stream.subscribePresence(() => { void refresh({ coalesceMs: 1_500 }) })
+    const offPrefs = stream.subscribeAgentPreferences(() => { void refresh({ coalesceMs: 400 }) })
     return () => { offPresence(); offPrefs() }
-  }, [hub, l.refresh])
-  return { ...l, data: useMemo(() => l.data.map(mapAgent), [l.data]) }
+  })
+  return { ...l, data: useSharedMap(l.data, mappedAgents, mapAgent) }
 }
 
 export interface RecheckAgentResult {
@@ -275,6 +328,7 @@ export function patchCachedSessionLifecycle(hk: string, event: SessionEvent): bo
   return true
 }
 
+const mappedSessions = new WeakMap<SessionMeta[], Session[]>()
 export function useLiveSessions(): LiveList<Session> {
   const l = useLiveList<{ sessions: SessionMeta[] }, SessionMeta>(
     'sessions',
@@ -283,23 +337,24 @@ export function useLiveSessions(): LiveList<Session> {
     { persist: true, skipRefreshOnCursorReplay: true },
   )
   const hub = useHub()
-  useEffect(() => {
-    if (!hub) return
+  const hk = hub ? hubKey(hub) : null
+  // One patcher per hub: each SSE meta/lifecycle frame is applied to the cache once, not once per mounted instance.
+  useSharedFeed(hk !== null ? `sessions-patch:${hk}` : null, l.refresh, (refresh) => {
     const stream = clientStream()
     let due: number | null = null
     const schedule = () => {
       if (due !== null) return
-      due = window.setTimeout(() => { due = null; void l.refresh({ coalesceMs: 1_500 }) }, 300)
+      due = window.setTimeout(() => { due = null; void refresh({ coalesceMs: 1_500 }) }, 300)
     }
     const offFrames = stream.subscribe((frame) => {
       const m = frame.msg
       if (m.type === 'meta') {
-        const patched = patchCachedSessionMeta(hubKey(hub), m.session)
+        const patched = patchCachedSessionMeta(hk!, m.session)
         if (!patched) schedule()
         return
       }
       if (m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended' || m.event.kind === 'exited' || m.event.kind === 'app_request' || m.event.kind === 'app_resolved')) {
-        const patched = patchCachedSessionLifecycle(hubKey(hub), m.event)
+        const patched = patchCachedSessionLifecycle(hk!, m.event)
         if (!patched) schedule()
       }
     })
@@ -308,14 +363,13 @@ export function useLiveSessions(): LiveList<Session> {
       if (frame.online) schedule()
     })
     return () => { offFrames(); offProjects(); offPresence(); if (due !== null) window.clearTimeout(due) }
-  }, [hub, l.refresh])
-  return { ...l, data: useMemo(() => l.data.map(mapSession), [l.data]) }
+  })
+  return { ...l, data: useSharedMap(l.data, mappedSessions, mapSession) }
 }
 export function useLiveTasks(): LiveList<MappedTask> {
   const l = useLiveList<{ tasks: unknown[] }, MappedTask>('tasks', '/api/v1/tasks?limit=100', (r) => parseTasks(r), { staggerMs: 1_400 })
   const hub = useHub()
-  useEffect(() => {
-    if (!hub) return
+  useSharedFeed(hub ? `tasks-frames:${hubKey(hub)}` : null, l.refresh, (refresh) => {
     let due: number | null = null
     const off = clientStream().subscribe((frame) => {
       const m = frame.msg
@@ -325,10 +379,10 @@ export function useLiveTasks(): LiveList<MappedTask> {
         return
       }
       if (due !== null) return
-      due = window.setTimeout(() => { due = null; void l.refresh({ coalesceMs: 1_500 }) }, 300)
+      due = window.setTimeout(() => { due = null; void refresh({ coalesceMs: 1_500 }) }, 300)
     })
     return () => { off(); if (due !== null) window.clearTimeout(due) }
-  }, [hub, l.refresh])
+  })
   return l
 }
 /** Home/settings show the same real metadata as the Sources page; no connector simulations. */
@@ -354,13 +408,12 @@ export function useLiveProjects(opts?: { status?: ProjectStatus | 'all'; deviceI
   const path = query ? `/api/v1/projects?${query}` : '/api/v1/projects'
   const l = useLiveList<unknown, ProjectView>(`projects:${query}`, path, (r) => parseProjectsResponse(r), { staggerMs: 400 })
   const hub = useHub()
-  useEffect(() => {
-    if (!hub) return
+  useSharedFeed(hub ? `projects-frames:${hubKey(hub)}:${query}` : null, l.refresh, (refresh) => {
     const stream = clientStream()
     let due: number | null = null
     const schedule = () => {
       if (due !== null) return
-      due = window.setTimeout(() => { due = null; void l.refresh({ coalesceMs: 1_500 }) }, 200)
+      due = window.setTimeout(() => { due = null; void refresh({ coalesceMs: 1_500 }) }, 200)
     }
     const offProjects = stream.subscribeProjects(schedule)
     const offPresence = stream.subscribePresence(schedule)
@@ -379,7 +432,7 @@ export function useLiveProjects(opts?: { status?: ProjectStatus | 'all'; deviceI
       offFrames()
       if (due !== null) window.clearTimeout(due)
     }
-  }, [hub, l.refresh])
+  })
   return l
 }
 

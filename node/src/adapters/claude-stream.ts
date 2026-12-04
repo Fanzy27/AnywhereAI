@@ -42,7 +42,7 @@ function parseInputForSemantics(raw: unknown): unknown {
 const record = (v: unknown): Record<string, unknown> | undefined =>
   v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : undefined
 
-type Block = { type: string; text: string; finalized: boolean; callId?: string }
+type Block = { type: string; text: string; finalized: boolean; callId?: string; /** Running UTF-8 byte length of `text` (tool input only). */ bytes?: number }
 type Message = { id?: string; blocks: Map<number, Block> }
 
 export class ClaudeStreamProjection {
@@ -91,10 +91,14 @@ export class ClaudeStreamProjection {
       }
       const previous = message.blocks.get(event.index)
       if (body.type === 'input_json_delta' && typeof body.partial_json === 'string' && previous?.callId !== undefined) {
-        if (utf8ByteLength(previous.text) < MAX_TOOL_INPUT_BYTES) {
+        // Track the byte length incrementally: measuring the whole growing buffer per delta is O(n²) for large inputs.
+        const priorBytes = previous.bytes ?? utf8ByteLength(previous.text)
+        if (priorBytes < MAX_TOOL_INPUT_BYTES) {
           previous.text += body.partial_json
-          if (utf8ByteLength(previous.text) > MAX_TOOL_INPUT_BYTES) {
+          previous.bytes = priorBytes + utf8ByteLength(body.partial_json)
+          if (previous.bytes > MAX_TOOL_INPUT_BYTES) {
             previous.text = boundText(previous.text, MAX_TOOL_INPUT_BYTES, { mode: 'head' }).text
+            previous.bytes = utf8ByteLength(previous.text)
           }
           this.streamedToolInputs.set(previous.callId, previous.text)
         }

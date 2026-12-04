@@ -12,7 +12,8 @@
  *   nested tree filtering (`buildFileTreeRows`), exact A/M badge matching (`resolveFileRowChangeStatus`),
  *   and standalone `OrcaFilePreviewPane` for mobile modals.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type Ref } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   ArrowLeft,
   ArrowRight,
@@ -235,6 +236,85 @@ export function resolveFileRowChangeStatus(
     ?? changeByPath.get(`./${normRel}`)
   )
 }
+
+/** Trees longer than this render only the rows in (and near) the viewport. Short trees render every row. */
+const TREE_VIRTUAL_MIN_ROWS = 150
+const TREE_ROW_ESTIMATE_PX = 27
+
+interface FileTreeRowProps {
+  row: TreeRow
+  index: number
+  status: 'A' | 'M' | undefined
+  isCurrent: boolean
+  newTabLabel: string
+  errorText: string | null
+  measureRef?: Ref<HTMLDivElement>
+  onActivate: (row: TreeRow, ev: MouseEvent) => void
+  onOpenNewTab: (path: string) => void
+  onHover: (row: TreeRow) => void
+  onLeave: () => void
+}
+
+/** One Explorer row. Memoized with stable handlers so streaming store updates don't re-render every row. */
+const FileTreeRow = memo(function FileTreeRow({
+  row, index, status, isCurrent, newTabLabel, errorText, measureRef, onActivate, onOpenNewTab, onHover, onLeave,
+}: FileTreeRowProps) {
+  const isDir = row.kind === 'dir'
+  return (
+    <div ref={measureRef} data-index={index} className={cx('orca-fe-row-wrap', isCurrent && 'is-current-row')}>
+      <button
+        type="button"
+        role="treeitem"
+        aria-expanded={isDir ? row.isExpanded : undefined}
+        aria-selected={isCurrent || undefined}
+        data-file-explorer-row=""
+        data-kind={row.kind}
+        title={row.path}
+        className={cx('orca-fe-row', isDir && 'is-dir', isCurrent && 'is-current', status && `has-status-${status.toLowerCase()}`)}
+        style={{ paddingLeft: `${row.depth * 14 + 8}px` }}
+        onMouseEnter={isDir ? undefined : () => onHover(row)}
+        onMouseLeave={onLeave}
+        onClick={(ev) => onActivate(row, ev)}
+      >
+        {isDir ? (
+          <>
+            {row.isLoading
+              ? <Loader2 size={12} className="orca-fe-chev cx-spin" aria-hidden />
+              : <ChevronRight size={12} className={cx('orca-fe-chev', row.isExpanded && 'is-open')} aria-hidden />}
+            <FolderTypeIcon open={row.isExpanded} size={14} />
+          </>
+        ) : (
+          <>
+            <span className="orca-fe-spacer" aria-hidden />
+            <FileTypeIcon name={row.name} size={14} />
+          </>
+        )}
+        <span className="orca-fe-row-name">{row.name}</span>
+        {status && (
+          <span className={cx('orca-sc-status', status === 'A' ? 'is-added' : 'is-modified')} aria-hidden>
+            {status}
+          </span>
+        )}
+      </button>
+      {!isDir && (
+        <button
+          type="button"
+          className="aa-fe-row-newtab"
+          title={newTabLabel}
+          aria-label={newTabLabel}
+          onClick={() => onOpenNewTab(row.path)}
+        >
+          <ExternalLink size={11} aria-hidden />
+        </button>
+      )}
+      {errorText && (
+        <div className="orca-fe-row-err" style={{ paddingLeft: `${(row.depth + 1) * 14 + 8}px` }}>
+          {errorText}
+        </div>
+      )}
+    </div>
+  )
+})
 
 /** Shared preview state (source/preview toggle, download progress, local HTML image resolution). */
 function useFilePreviewController(store: InspectorStore, file: OpenFile | undefined) {
@@ -567,6 +647,11 @@ export function FilesTab({
   useEffect(() => () => {
     if (prefetchTimerRef.current !== undefined) window.clearTimeout(prefetchTimerRef.current)
   }, [])
+  // Latest store / dirCache for stable callbacks (keeps `loadDir` and row handlers identity-stable across renders).
+  const storeRef = useRef(store)
+  storeRef.current = store
+  const dirCacheRef = useRef(dirCache)
+  dirCacheRef.current = dirCache
   const prevSessionKeyRef = useRef<string>(`${sessionId}\u0000${store.cacheKey ?? ''}`)
   const boundCacheKeyRef = useRef<string | null>(store.cacheKey)
   const prevCwdRef = useRef<string | undefined>(cwd)
@@ -622,7 +707,7 @@ export function FilesTab({
       ...prev,
       [target]: { entries: prev[target]?.entries ?? [], error: null, loading: true },
     }))
-    const res = await store.listDirectory(target)
+    const res = await storeRef.current.listDirectory(target)
     if (gen !== sessionGenRef.current || dirSeqRef.current.get(target) !== dirSeq) return
     if (res.ok) {
       const resolved = res.path || target
@@ -645,7 +730,7 @@ export function FilesTab({
       ...prev,
       [target]: { entries: [], error: res.error, loading: false },
     }))
-  }, [store])
+  }, [])
 
   // Restore saved Explorer state when switching sessions on a mounted FilesTab; adopt newly resolved cwd only if untouched.
   useEffect(() => {
@@ -799,10 +884,11 @@ export function FilesTab({
       else next.add(dirPath)
       return next
     })
-    if (willExpand && (!dirCache[dirPath] || dirCache[dirPath]?.error)) {
+    const cached = dirCacheRef.current[dirPath]
+    if (willExpand && (!cached || cached.error)) {
       void loadDir(dirPath)
     }
-  }, [dirCache, loadDir])
+  }, [loadDir])
 
   const handleRefresh = useCallback(async () => {
     setRefreshing(true)
@@ -866,6 +952,47 @@ export function FilesTab({
     () => buildFileTreeRows({ dirCache, expandedDirs, rootPath, showDotfiles, query: treeQuery }),
     [dirCache, expandedDirs, rootPath, showDotfiles, treeQuery],
   )
+
+  const triggerOpenFileRef = useRef(triggerOpenFile)
+  triggerOpenFileRef.current = triggerOpenFile
+  const clearPrefetch = useCallback(() => {
+    if (prefetchTimerRef.current !== undefined) {
+      window.clearTimeout(prefetchTimerRef.current)
+      prefetchTimerRef.current = undefined
+    }
+  }, [])
+  const onRowHover = useCallback((row: TreeRow) => {
+    if (!storeRef.current.prefetchFile) return
+    clearPrefetch()
+    prefetchTimerRef.current = window.setTimeout(() => {
+      prefetchTimerRef.current = undefined
+      storeRef.current.prefetchFile?.({
+        path: row.path,
+        ...(row.size !== undefined ? { byteSize: row.size } : {}),
+        ...(row.mtimeMs !== undefined ? { mtimeMs: row.mtimeMs } : {}),
+        kind: row.kind,
+      })
+    }, 120)
+  }, [clearPrefetch])
+  const onRowActivate = useCallback((row: TreeRow, ev: MouseEvent) => {
+    clearPrefetch()
+    if (row.kind === 'dir') handleToggleDir(row.path)
+    else triggerOpenFileRef.current({ path: row.path }, Boolean(ev.metaKey || ev.ctrlKey))
+  }, [clearPrefetch, handleToggleDir])
+  const onRowOpenNewTab = useCallback((path: string) => triggerOpenFileRef.current({ path }, true), [])
+  const newTabLabel = t('wb.fe.openInNewTab')
+
+  // Virtualize long trees (a few hundred expanded entries made every keystroke/stream tick re-render them all).
+  const treeScrollRef = useRef<HTMLDivElement>(null)
+  const virtualTree = treeRows.length > TREE_VIRTUAL_MIN_ROWS
+  const treeVirtualizer = useVirtualizer({
+    enabled: virtualTree,
+    count: virtualTree ? treeRows.length : 0,
+    getScrollElement: () => treeScrollRef.current,
+    estimateSize: () => TREE_ROW_ESTIMATE_PX,
+    overscan: 16,
+    getItemKey: (index) => treeRows[index]?.path ?? index,
+  })
 
   // Live search matches for the centered File Hub pill input.
   const normalizedHubQuery = hubQuery.trim().toLowerCase()
@@ -1173,7 +1300,7 @@ export function FilesTab({
         </form>
       </div>
 
-      <div className="aa-fe-tree-scroll" data-testid="inspector-file-tree" role="tree" aria-label={t('wb.act.explorer')}>
+      <div ref={treeScrollRef} className="aa-fe-tree-scroll" data-testid="inspector-file-tree" role="tree" aria-label={t('wb.act.explorer')}>
         {rootCache?.loading && treeRows.length === 0 && (
           <div className="orca-fe-tree-note">
             <Loader2 size={13} className="cx-spin" aria-hidden />
@@ -1203,89 +1330,38 @@ export function FilesTab({
             )}
           </div>
         )}
-        {treeRows.map((row) => {
-          const isDir = row.kind === 'dir'
-          const status = resolveFileRowChangeStatus(changeByPath, rootPath, row)
-          const isCurrent = !isDir && entry.view === 'file' && (entry.path === row.path || activeFile?.path === row.path)
-          return (
-            <div key={row.path} className={cx('orca-fe-row-wrap', isCurrent && 'is-current-row')}>
-              <button
-                type="button"
-                role="treeitem"
-                aria-expanded={isDir ? row.isExpanded : undefined}
-                aria-selected={isCurrent || undefined}
-                data-file-explorer-row=""
-                data-kind={row.kind}
-                title={row.path}
-                className={cx('orca-fe-row', isDir && 'is-dir', isCurrent && 'is-current', status && `has-status-${status.toLowerCase()}`)}
-                style={{ paddingLeft: `${row.depth * 14 + 8}px` }}
-                onMouseEnter={() => {
-                  if (isDir || !store.prefetchFile) return
-                  if (prefetchTimerRef.current !== undefined) window.clearTimeout(prefetchTimerRef.current)
-                  prefetchTimerRef.current = window.setTimeout(() => {
-                    prefetchTimerRef.current = undefined
-                    store.prefetchFile?.({
-                      path: row.path,
-                      ...(row.size !== undefined ? { byteSize: row.size } : {}),
-                      ...(row.mtimeMs !== undefined ? { mtimeMs: row.mtimeMs } : {}),
-                      kind: row.kind,
-                    })
-                  }, 120)
-                }}
-                onMouseLeave={() => {
-                  if (prefetchTimerRef.current !== undefined) {
-                    window.clearTimeout(prefetchTimerRef.current)
-                    prefetchTimerRef.current = undefined
-                  }
-                }}
-                onClick={(ev) => {
-                  if (prefetchTimerRef.current !== undefined) {
-                    window.clearTimeout(prefetchTimerRef.current)
-                    prefetchTimerRef.current = undefined
-                  }
-                  if (isDir) handleToggleDir(row.path)
-                  else handleRowOpenClick({ path: row.path }, ev)
-                }}
-              >
-                {isDir ? (
-                  <>
-                    {row.isLoading
-                      ? <Loader2 size={12} className="orca-fe-chev cx-spin" aria-hidden />
-                      : <ChevronRight size={12} className={cx('orca-fe-chev', row.isExpanded && 'is-open')} aria-hidden />}
-                    <FolderTypeIcon open={row.isExpanded} size={14} />
-                  </>
-                ) : (
-                  <>
-                    <span className="orca-fe-spacer" aria-hidden />
-                    <FileTypeIcon name={row.name} size={14} />
-                  </>
-                )}
-                <span className="orca-fe-row-name">{row.name}</span>
-                {status && (
-                  <span className={cx('orca-sc-status', status === 'A' ? 'is-added' : 'is-modified')} aria-hidden>
-                    {status}
-                  </span>
-                )}
-              </button>
-              {!isDir && (
-                <button
-                  type="button"
-                  className="aa-fe-row-newtab"
-                  title={t('wb.fe.openInNewTab')}
-                  aria-label={t('wb.fe.openInNewTab')}
-                  onClick={() => triggerOpenFile({ path: row.path }, true)}
-                >
-                  <ExternalLink size={11} aria-hidden />
-                </button>
-              )}
-              {isDir && row.isExpanded && row.error && (
-                <div className="orca-fe-row-err" style={{ paddingLeft: `${(row.depth + 1) * 14 + 8}px` }}>
-                  {t('insp.files.browser.error', { code: row.error })}
-                </div>
-              )}
-            </div>
+        {(() => {
+          const renderRow = (row: TreeRow, index: number, measured: boolean) => (
+            <FileTreeRow
+              key={row.path}
+              row={row}
+              index={index}
+              status={resolveFileRowChangeStatus(changeByPath, rootPath, row)}
+              isCurrent={row.kind !== 'dir' && entry.view === 'file' && (entry.path === row.path || activeFile?.path === row.path)}
+              newTabLabel={newTabLabel}
+              errorText={row.kind === 'dir' && row.isExpanded && row.error ? t('insp.files.browser.error', { code: row.error }) : null}
+              {...(measured ? { measureRef: treeVirtualizer.measureElement } : {})}
+              onActivate={onRowActivate}
+              onOpenNewTab={onRowOpenNewTab}
+              onHover={onRowHover}
+              onLeave={clearPrefetch}
+            />
           )
-        })}
+          if (!virtualTree) return treeRows.map((row, i) => renderRow(row, i, false))
+          const items = treeVirtualizer.getVirtualItems()
+          const top = items.length > 0 ? items[0]!.start : 0
+          const bottom = items.length > 0 ? Math.max(0, treeVirtualizer.getTotalSize() - items[items.length - 1]!.end) : 0
+          return (
+            <>
+              {top > 0 && <div aria-hidden style={{ height: top }} />}
+              {items.map((it) => {
+                const row = treeRows[it.index]
+                return row ? renderRow(row, it.index, true) : null
+              })}
+              {bottom > 0 && <div aria-hidden style={{ height: bottom }} />}
+            </>
+          )
+        })()}
       </div>
     </div>
   )

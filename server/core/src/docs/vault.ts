@@ -2,7 +2,7 @@
  * Accepted content is mirrored atomically; unaccepted edits stay on disk with
  * structured diagnostics. Filesystem events never acquire human permissions. */
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { constants } from 'node:fs'
+import { constants,watch,type FSWatcher } from 'node:fs'
 import { mkdir,readFile,writeFile,rename,unlink,rmdir,readdir,lstat,open,realpath,chmod } from 'node:fs/promises'
 import { resolve,join,dirname,relative,isAbsolute,sep } from 'node:path'
 import { createHash,randomUUID } from 'node:crypto'
@@ -16,13 +16,25 @@ import { commit,registerDocMirror,type DocDeps } from './commit.ts'
 import { assetResolutionCandidates,DOC_ASSET_MAX_BYTES,registerAssetMirror,type AssetMirrorEvent,type DocAssetStore } from './assets.ts'
 import { createFolder, isValidFolderPath, listFolders, registerFolderMirror } from './folders.ts'
 import { getDoc } from './query.ts'
+import { readRevisionBody } from './history.ts'
 import { markGuideRead } from './guides.ts'
 import { DocPath,type CommitResult } from './types.ts'
 
 const hash=(s:string)=>createHash('sha256').update(s).digest('hex')
 const UTF8_FATAL = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 const MAX_OBSERVE_ATTEMPTS = 5
+/** A disk body the pipeline rejected is not re-committed on every 250 ms scan; it is retried after this delay
+ * (e.g. once a guide receipt lands), immediately when the file or its Core revision changes. */
+const REJECTED_RETRY_MS = 30_000
 const FS_CONCURRENCY = 16
+/** Scan scheduling. With a recursive fs watcher, a debounced scan runs right after disk events and the fallback poll
+ * only covers missed events (backing off while idle); without one the poll stays fast. Previously every 250 ms
+ * walked the whole tree and lstat'ed every document even when nothing changed. */
+const WATCH_DEBOUNCE_MS = 80
+const POLL_WATCHED = { minMs: 2_000, maxMs: 10_000 }
+const POLL_UNWATCHED = { minMs: 500, maxMs: 2_000 }
+const ASSET_MISS_TTL_MS = 5_000
+const ignoredFsEvent=(name:string|null):boolean=>name!==null&&name.split(/[\\/]/).some(seg=>seg.startsWith('.')||seg.startsWith('~$'))
 const statStamp=(st:{ino:bigint;size:bigint;mtimeNs:bigint;ctimeNs:bigint}):string=>`${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`
 /** Guard against coarse-granularity filesystems (1ms/1s mtime) for racily clean rapid edits. */
 const isStampTrustworthy=(st:{mtimeNs:bigint},nowMs:number):boolean=>{
@@ -62,11 +74,19 @@ export class MarkdownVault {
   root:string
   private accepted=new Map<string,Accepted>()
   private claims=new Map<string,Claim>()
+  private rejectedBodies=new Map<string,{hash:string;sessionId:string;at:number}>()
   private issues=new Map<string,Issue>()
   private stateDirty=false
   private knownDbFolders=new Set<string>()
   private foldersLoaded=false
-  private timer:ReturnType<typeof setInterval>|undefined
+  private timer:ReturnType<typeof setTimeout>|undefined
+  private watcher:FSWatcher|undefined
+  /** Bumped on every relevant fs event; lets negative caches know the tree may have changed. */
+  private fsEventGen=0
+  /** Bumped on every state mutation; a scan that leaves it unchanged found nothing. */
+  private mutations=0
+  private idleScans=0
+  private assetMisses=new Map<string,{gen:number;at:number}>()
   private job:Promise<void>=Promise.resolve()
   private scanQueued=false
   private inScan=false
@@ -89,19 +109,19 @@ export class MarkdownVault {
     const prev=this.accepted.get(path)
     if(prev&&prev.revision===next.revision&&prev.hash===next.hash&&prev.session===next.session&&prev.stamp===next.stamp)return
     this.accepted.set(path,next)
-    this.stateDirty=true
+    this.stateDirty=true;this.mutations++
   }
   private deleteAccepted(path:string):void{
-    if(this.accepted.delete(path))this.stateDirty=true
+    if(this.accepted.delete(path))this.stateDirty=true;this.mutations++
   }
   private setIssue(path:string,next:Issue):void{
     const prev=this.issues.get(path)
-    if(prev&&prev.code===next.code&&prev.message===next.message&&prev.issues===next.issues)return
+    if(prev&&prev.code===next.code&&prev.message===next.message&&(prev.issues===next.issues||JSON.stringify(prev.issues)===JSON.stringify(next.issues)))return
     this.issues.set(path,next)
-    this.stateDirty=true
+    this.stateDirty=true;this.mutations++
   }
   private deleteIssue(path:string):void{
-    if(this.issues.delete(path))this.stateDirty=true
+    if(this.issues.delete(path))this.stateDirty=true;this.mutations++
   }
   async start():Promise<void>{
     if(this.root===dirname(this.root))throw new Error('AA_VAULT must not be a filesystem root')
@@ -121,7 +141,60 @@ export class MarkdownVault {
     await this.scan()
     if(!stateExisted)await this.persist(true)
     else await this.atomic(join(this.root,'.anywhereai-vault-errors.json'),JSON.stringify([...this.issues.values()],null,2),new Set<string>([this.root]),true)
-    this.timer=setInterval(()=>{if(this.closing||this.scanQueued)return;this.scanQueued=true;void this.scan().catch(e=>this.log.warn({code:'E_VAULT_SCAN',error:e instanceof Error?e.name:'Error'},'Markdown workspace scan failed')).finally(()=>{this.scanQueued=false})},250);this.timer.unref()
+    this.startWatcher()
+    this.schedulePoll()
+  }
+  private startWatcher():void{
+    try{
+      const w=watch(this.root,{recursive:true,persistent:false},(_ev,name)=>{
+        if(this.closing)return
+        const n=typeof name==='string'?name:name===null||name===undefined?null:String(name)
+        if(ignoredFsEvent(n))return
+        this.fsEventGen++
+        this.idleScans=0
+        this.armScan(WATCH_DEBOUNCE_MS)
+      })
+      w.on('error',e=>{
+        this.log.warn({code:'E_VAULT_WATCH',error:e instanceof Error?e.name:'Error'},'Markdown workspace watcher failed; falling back to polling')
+        try{w.close()}catch{/* already closed */}
+        if(this.watcher===w)this.watcher=undefined
+        this.idleScans=0
+        this.armScan(0)
+      })
+      this.watcher=w
+    }catch(e){
+      this.watcher=undefined
+      this.log.warn({code:'E_VAULT_WATCH',error:e instanceof Error?e.name:'Error'},'recursive fs.watch unavailable; polling the Markdown workspace')
+    }
+  }
+  private pollDelay():number{
+    const p=this.watcher?POLL_WATCHED:POLL_UNWATCHED
+    return Math.min(p.maxMs,p.minMs*2**Math.min(this.idleScans,6))
+  }
+  private schedulePoll():void{this.armScan(this.pollDelay())}
+  /** (Re)arm the single scan timer; an earlier deadline wins over a later one. */
+  private timerDue=0
+  private armScan(delayMs:number):void{
+    if(this.closing)return
+    const due=Date.now()+delayMs
+    if(this.timer&&this.timerDue<=due)return
+    if(this.timer)clearTimeout(this.timer)
+    this.timerDue=due
+    this.timer=setTimeout(()=>{this.timer=undefined;this.runScheduledScan()},delayMs)
+    this.timer.unref()
+  }
+  private runScheduledScan():void{
+    if(this.closing)return
+    if(this.scanQueued){this.armScan(WATCH_DEBOUNCE_MS);return}
+    this.scanQueued=true
+    const before=this.mutations
+    void this.scan()
+      .catch(e=>this.log.warn({code:'E_VAULT_SCAN',error:e instanceof Error?e.name:'Error'},'Markdown workspace scan failed'))
+      .finally(()=>{
+        this.scanQueued=false
+        if(this.mutations===before)this.idleScans++;else this.idleScans=0
+        this.schedulePoll()
+      })
   }
   private file(path:string):string {if(!DocPath.safeParse(path).success)throw new ProtocolError('E_VALIDATION','invalid vault path');return join(this.root,vaultDiskPathOf(path))}
   private assetFile(path:string):string {if(!DocPath.safeParse(path).success)throw new ProtocolError('E_VALIDATION','invalid vault asset path');return join(this.root,path)}
@@ -233,10 +306,20 @@ export class MarkdownVault {
       }catch{/* missing or unreadable */}
     }
     // For Obsidian short-name links without '/', run one fresh scan so newly placed files are indexed.
+    // A miss is remembered until the tree changes (fs event) or, without a watcher, for a few seconds, so a page with
+    // a broken embed does not force a full tree walk on every request.
     if(!rawTarget.includes('/')){
-      await this.scan().catch(()=>{})
+      const missKey=`${fromDoc??''}\u0000${rawTarget}`
+      const miss=this.assetMisses.get(missKey)
+      const recentMiss=miss!==undefined&&miss.gen===this.fsEventGen&&(this.watcher!==undefined||Date.now()-miss.at<ASSET_MISS_TTL_MS)
+      if(!recentMiss)await this.scan().catch(()=>{})
       const hit=await this.assetStore.resolve(rawTarget,{fromDoc})
-      if(hit)return hit.path
+      if(hit){this.assetMisses.delete(missKey);return hit.path}
+      if(!recentMiss){
+        this.assetMisses.delete(missKey)
+        if(this.assetMisses.size>=512)this.assetMisses.delete(this.assetMisses.keys().next().value!)
+        this.assetMisses.set(missKey,{gen:this.fsEventGen,at:Date.now()})
+      }
     }
     return null
   }
@@ -277,12 +360,15 @@ export class MarkdownVault {
   }
   private async lookupRevisionBody(path:string,revision:number):Promise<string|undefined>{
     if(revision<=0)return undefined
-    const row=(await this.db.query<{body:string}>('SELECT body FROM document_revisions WHERE path = $1 AND revision = $2',[path,revision])).rows[0]
-    return row?.body
+    // A revision that cannot be rebuilt (verified against its hash) is treated as missing: the caller then skips the merge.
+    try{return (await readRevisionBody(this.db,path,revision))?.body}catch(e){this.log.warn({path,revision,err:String(e)},'vault.revision_unreadable');return undefined}
   }
   private async lookupRevisionByHash(path:string,bodyHash:string):Promise<{revision:number;body:string}|undefined>{
-    const row=(await this.db.query<{revision:number;body:string}>('SELECT revision, body FROM document_revisions WHERE path = $1 AND body_hash = $2 ORDER BY revision DESC LIMIT 1',[path,bodyHash.toLowerCase()])).rows[0]
-    return row
+    const row=(await this.db.query<{revision:number}>('SELECT revision FROM document_revisions WHERE path = $1 AND body_hash = $2 ORDER BY revision DESC LIMIT 1',[path,bodyHash.toLowerCase()])).rows[0]
+    if(!row)return undefined
+    let full:{body:string}|undefined
+    try{full=await readRevisionBody(this.db,path,Number(row.revision))}catch(e){this.log.warn({path,revision:row.revision,err:String(e)},'vault.revision_unreadable');return undefined}
+    return full?{revision:row.revision,body:full.body}:undefined
   }
   /** Reconciles disk file after a merged commit; returns the file stamp if disk now equals committedBody, else undefined. */
   private async reconcileDiskAfterMergedCommit(file:string,originalWriteBody:string,committedBody:string):Promise<string|undefined>{
@@ -323,6 +409,7 @@ export class MarkdownVault {
     const checkedDirs=new Set<string>([this.root])
     const nowMs=Date.now()
     const docs=(await this.db.query<{path:string;revision:number;body:string;body_hash:string;session:string}>(`SELECT path,revision,body,body_hash,session FROM documents ${paths?'WHERE path=ANY($1::text[])':''}`,paths?[paths]:[])).rows
+    if(paths)for(const p of paths)this.rejectedBodies.delete(p);else this.rejectedBodies.clear()
     const found=new Set(docs.map(d=>d.path))
     await runPool(docs,FS_CONCURRENCY,async(d)=>{
       const file=this.file(d.path),old=this.accepted.get(d.path)
@@ -414,6 +501,7 @@ export class MarkdownVault {
           const d=await getDoc(this.db,r.path)
           if(d&&guideHash(r.body)!==guideHash(d.body))throw new ProtocolError('E_CONFLICT','read guide is not current')
           await markGuideRead(s.id,'agent:'+deviceId,r.path,this.db)
+          this.rejectedBodies.clear()
         }else if(this.issues.get(r.path)?.code==='E_STALE_BASE'){
           const d=await getDoc(this.db,r.path)
           if(d&&hash(r.body)===hash(d.body)){
@@ -685,6 +773,8 @@ export class MarkdownVault {
           }
           const claim=this.claims.get(path)
           const sessionId=claim?.bodyHash===bodyHash?claim.sessionId:'vault-files'
+          const rejected=this.rejectedBodies.get(path)
+          if(rejected&&rejected.hash===bodyHash&&rejected.sessionId===sessionId&&Date.now()-rejected.at<REJECTED_RETRY_MS)continue
           let finalResult:CommitResult|undefined
           let committedBody=body
           let didMerge=false
@@ -747,12 +837,14 @@ export class MarkdownVault {
               this.setAccepted(path,{revision:committedRev,hash:hash(committedBody),session:result.revisions.length>0?'vault-files':(currentAtCommit?.session??'vault-files'),...(finalStamp?{stamp:finalStamp}:{})})
             }
             this.deleteIssue(path)
+            this.rejectedBodies.delete(path)
             if(result.revisions.length>0){
               this.onCommitted?.(path,committedRev)
               scannedCommitted.push(path)
             }
           }else{
             this.setIssue(path,{path,code:result.code,issues:result.issues})
+            this.rejectedBodies.set(path,{hash:bodyHash,sessionId,at:Date.now()})
           }
         }
 
@@ -816,6 +908,6 @@ export class MarkdownVault {
     this.job=next.catch(()=>{})
     return next
   }
-  async stop():Promise<void>{this.closing=true;if(this.timer){clearInterval(this.timer);this.timer=undefined}this.off();this.offFolders();this.offAssets();await this.job}
+  async stop():Promise<void>{this.closing=true;if(this.timer){clearTimeout(this.timer);this.timer=undefined}if(this.watcher){try{this.watcher.close()}catch{/* closed */}this.watcher=undefined}this.off();this.offFolders();this.offAssets();await this.job}
   diagnostics():Issue[]{return [...this.issues.values()]}
 }

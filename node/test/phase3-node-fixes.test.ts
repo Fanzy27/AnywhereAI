@@ -200,7 +200,7 @@ test('DO-1.5: createDeviceManager stops VaultReplica and forwards onRevoked on n
     // Local vault write after revocation must NOT trigger VaultReplica scan/commit requests
     const commitsBefore = hub.stats().commitCalls
     writeFileSync(join(env.AA_VAULT, 'after-revoke.md'), '# ignored after revoke\n', 'utf8')
-    await new Promise((r) => setTimeout(r, 350))
+    await new Promise((r) => setTimeout(r, 1_200)) // > 2 replica scan intervals (500 ms)
     assert.equal(hub.stats().commitCalls, commitsBefore, 'stopped VaultReplica must not upload after revocation')
   } finally {
     await manager.stop().catch(() => undefined)
@@ -258,6 +258,30 @@ test('DO-1.5: createDeviceManager stops VaultReplica on E_TOKEN_REVOKED reconnec
     await waitFor(() => revokedCalls === 2 && manager.status().state === 'revoked', 5_000, 'revoked at boot')
     await waitFor(() => hub.stats().activeSse === 0, 5_000, 'no active SSE left after boot revocation')
     assert.ok(hub.stats().syncCalls <= syncBeforeBoot + 1, 'no recurring sync loop after boot revocation')
+  } finally {
+    await manager.stop().catch(() => undefined)
+    await hub.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('vaultSync.enabled=false (desktop local mode) never starts a VaultReplica on the shared vault directory', async () => {
+  const root = makeTempDir('vault-disabled-')
+  const hub = await startMockHubWithDocs()
+  const states: string[] = []
+  const env = { AA_HOME: join(root, 'aa-home'), AA_VAULT: join(root, 'vault'), AA_WORKSPACE: join(root, 'workspace') }
+  const manager = createDeviceManager({
+    userDataDir: join(root, 'userData'), homeDir: join(root, 'home'), appVersion: '0.1.0', platform: process.platform, env, agents: [],
+    vaultSync: { enabled: () => false, onState: (s) => { states.push(s.state) } },
+  })
+  try {
+    hub.pairCodes.add('pair-vault-disabled')
+    await manager.pair({ code: 'pair-vault-disabled', hubUrl: hub.wsUrl })
+    await manager.start()
+    await waitFor(() => manager.status().state === 'online', 5_000, 'online')
+    await new Promise((r) => setTimeout(r, 1_200))
+    assert.equal(hub.stats().sseOpened, 0, 'no replica sync stream when vault sync is disabled')
+    assert.deepEqual(states, [], 'replica never reported a state')
   } finally {
     await manager.stop().catch(() => undefined)
     await hub.close()

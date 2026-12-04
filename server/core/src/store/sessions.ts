@@ -40,6 +40,19 @@ const SESSION_COLS = `id, agent_id, device_id, title, title_source, model, effor
   no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_read_at, last_turn_reason, last_preview,
   plan_mode, mode_id, available_modes, commands, project_id, project_pin, working_mode, background_tasks`
 
+/**
+ * Columns the per-batch append needs. The slash-command / mode catalogs (often 10–30 KB of JSONB) and the queue are left
+ * out: a streaming turn appends many small batches, and reading + JSON-parsing the catalogs under the row lock each time
+ * was most of the per-batch cost. They are loaded only when a batch changes them or when a full `onMeta` is emitted.
+ */
+const APPEND_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
+  no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue_revision, created_at, last_at, last_read_at, last_turn_reason, last_preview,
+  plan_mode, mode_id, project_id, project_pin, working_mode, background_tasks`
+
+/** Streaming kinds whose batches may leave the indexed `last_at` untouched for up to LAST_AT_COALESCE_MS (so the row update can be HOT). */
+const STREAMING_KINDS = new Set(['text_delta', 'tool_call_input_delta'])
+const LAST_AT_COALESCE_MS = 1000
+
 const collapsePreview = (s: string): string => s.replace(/\s+/g, ' ').trim().slice(0, 140).trimEnd()
 
 /** One open approval/question, resolved from the durable session row plus its `app_request` events (bugfix-contract §3.3). */
@@ -58,6 +71,8 @@ export class SessionStore {
   private readonly lanes = new KeyedQueue()
   private readonly listeners = new Set<StoreListener>()
   private readonly textStreams = new Map<string, { messageId?: string | undefined; buf: string }>()
+  /** Bumped whenever a session's stored events are deleted or renumbered (reset, fork copy); see `timelineEpoch`. */
+  private readonly timelineEpochs = new Map<string, number>()
   private readonly now: () => number
   readonly stats = { appended: 0, duplicates: 0, appendBatches: 0 }
 
@@ -78,6 +93,21 @@ export class SessionStore {
   async getRow(id: string, q?: Tx): Promise<SessionRow | undefined> {
     const r = q ? await q.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1`, [id]) : await this.db.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1`, [id])
     return r.rows[0]
+  }
+  /**
+   * In-process counter that changes whenever a session's stored events are deleted or renumbered. Between two equal
+   * values the session's events are append-only, so a cached scan result up to some `last_seq` stays valid.
+   */
+  timelineEpoch(sessionId: string): number { return this.timelineEpochs.get(sessionId) ?? 0 }
+  private bumpTimelineEpoch(sessionId: string): void { this.timelineEpochs.set(sessionId, (this.timelineEpochs.get(sessionId) ?? 0) + 1) }
+
+  /** Rows for many ids in one query (missing ids are absent from the map). */
+  async getRows(ids: readonly string[]): Promise<Map<string, SessionRow>> {
+    const out = new Map<string, SessionRow>()
+    if (ids.length === 0) return out
+    const r = await this.db.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id = ANY($1::text[])`, [[...new Set(ids)]])
+    for (const row of r.rows) out.set(row.id, row)
+    return out
   }
   async getMeta(id: string): Promise<SessionMeta | undefined> { const r = await this.getRow(id); return r ? rowToMeta(r) : undefined }
 
@@ -444,8 +474,17 @@ export class SessionStore {
     return this.lanes.run(sessionId, async () => {
       const t = this.now()
       const res = await this.db.tx(async (c) => {
-        const cur = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
+        const cur = (await c.query<SessionRow>(`SELECT ${APPEND_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
         if (!cur || (deviceId !== null && cur.device_id !== deviceId)) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
+        // Catalog columns are not in APPEND_COLS; fetch them (row already locked) only when this batch needs them.
+        let catalogsLoaded = false
+        const loadCatalogs = async (): Promise<void> => {
+          if (catalogsLoaded) return
+          const r = (await c.query<Pick<SessionRow, 'available_modes' | 'commands'>>(`SELECT available_modes, commands FROM sessions WHERE id=$1`, [sessionId])).rows[0]
+          cur.available_modes = r?.available_modes ?? null
+          cur.commands = r?.commands ?? null
+          catalogsLoaded = true
+        }
         if (cur.state === 'archived' && deviceId !== null) { /* late events of an archived session are still stored (history stays complete) */ }
 
         // 1) drop duplicates: already stored, or repeated inside this batch
@@ -469,6 +508,7 @@ export class SessionStore {
         const toInsert = fresh.filter((d) => { const k = sourceKey(d.source); return !k || !stored.has(`${k.stream}\u0000${k.seq}\u0000${k.index}`) })
         const duplicates = drafts.length - toInsert.length
         if (toInsert.length === 0) return { cur, events: [] as SessionEvent[], duplicates, meta: rowToMeta(cur), accepted: 0, titled: false, metaChanged: false }
+        if (toInsert.some((d) => d.agentPath.length === 0 && d.kind === 'commands_updated')) await loadCatalogs()
 
         // 2) assign seq + fold derived state
         const ds: DerivedState = {
@@ -489,6 +529,8 @@ export class SessionStore {
         let nextAvailableModes: AgentModeDecl[] | null = cur.available_modes ?? null
         let nextCommands: SlashCommandDecl[] | null = cur.commands ?? null
         let metaChanged = false
+        let modesChanged = false
+        let commandsChanged = false
         const events: SessionEvent[] = []
         const cols = { seq: [] as number[], ap: [] as string[], kind: [] as string[], payload: [] as string[], src: [] as (string | null)[], ss: [] as (string | null)[], sq: [] as (number | null)[], ix: [] as (number | null)[], ra: [] as number[] }
         for (const rawDraft of toInsert) {
@@ -526,8 +568,8 @@ export class SessionStore {
                 nextPermissionMode = d.permissionMode; metaChanged = true
               }
             } else if (d.kind === 'commands_updated') {
-              if (Array.isArray(d.commands) && JSON.stringify(d.commands) !== JSON.stringify(nextCommands)) { nextCommands = d.commands; metaChanged = true }
-              if (Array.isArray(d.modes) && JSON.stringify(d.modes) !== JSON.stringify(nextAvailableModes)) { nextAvailableModes = d.modes; metaChanged = true }
+              if (Array.isArray(d.commands) && JSON.stringify(d.commands) !== JSON.stringify(nextCommands)) { nextCommands = d.commands; metaChanged = true; commandsChanged = true }
+              if (Array.isArray(d.modes) && JSON.stringify(d.modes) !== JSON.stringify(nextAvailableModes)) { nextAvailableModes = d.modes; metaChanged = true; modesChanged = true }
             } else if (d.kind === 'command_result') {
               if (typeof d.planMode === 'boolean' && d.planMode !== nextPlanMode) { nextPlanMode = d.planMode; metaChanged = true }
               if (typeof d.modeId === 'string' && d.modeId !== '' && d.modeId !== nextModeId) { nextModeId = d.modeId; metaChanged = true }
@@ -581,6 +623,11 @@ export class SessionStore {
         const nextBgTasks = state === 'archived' ? [] : (ds.backgroundTasks ?? [])
         const nextBgJson = JSON.stringify(nextBgTasks)
         if (nextWorkingMode !== prevWorkingMode || nextBgJson !== prevBgJson) metaChanged = true
+        // `last_at` is indexed, so touching it makes every row update non-HOT (a new entry in each of the table's indexes).
+        // A batch of pure streaming deltas within LAST_AT_COALESCE_MS of the stored value leaves it as is; any other
+        // event (turn boundaries, messages, tool calls, requests) still moves it to the exact append time.
+        const coalesceLastAt = t - cur.last_at < LAST_AT_COALESCE_MS && state === cur.state && toInsert.every((d) => STREAMING_KINDS.has(d.kind))
+        const nextLastAt = coalesceLastAt ? cur.last_at : Math.max(cur.last_at, t)
         await c.query(
           `UPDATE sessions SET last_seq=$2, last_at=GREATEST(last_at,$3), last_source=$4, turn_active=$5, turn_count=$6, pending_requests=$7, state=$8,
                   last_turn_reason=$9, last_preview=$11, working_mode=$18, background_tasks=$19::jsonb,
@@ -589,21 +636,24 @@ export class SessionStore {
                   plan_mode=CASE WHEN $12::boolean THEN $13::boolean ELSE plan_mode END,
                   mode_id=CASE WHEN $12::boolean THEN $14::text ELSE mode_id END,
                   permission_mode=CASE WHEN $12::boolean THEN COALESCE($15::text, permission_mode) ELSE permission_mode END,
-                  available_modes=CASE WHEN $12::boolean THEN $16::jsonb ELSE available_modes END,
-                  commands=CASE WHEN $12::boolean THEN $17::jsonb ELSE commands END WHERE id=$1`,
-          [sessionId, seq, t, lastSource ? JSON.stringify(lastSource) : null, ds.turnActive, ds.turnCount, JSON.stringify(ds.pending), state, nextLastTurnReason, autoTitle ?? null, nextPreview,
+                  available_modes=COALESCE($16::jsonb, available_modes),
+                  commands=COALESCE($17::jsonb, commands) WHERE id=$1`,
+          [sessionId, seq, nextLastAt, lastSource ? JSON.stringify(lastSource) : null, ds.turnActive, ds.turnCount, JSON.stringify(ds.pending), state, nextLastTurnReason, autoTitle ?? null, nextPreview,
             metaChanged, nextPlanMode, nextModeId, nextPermissionMode ?? null,
-            nextAvailableModes !== null ? JSON.stringify(nextAvailableModes) : null,
-            nextCommands !== null ? JSON.stringify(nextCommands) : null,
+            // A catalog is written only when this batch replaced it (catalogs are only ever replaced by another array).
+            modesChanged && nextAvailableModes !== null ? JSON.stringify(nextAvailableModes) : null,
+            commandsChanged && nextCommands !== null ? JSON.stringify(nextCommands) : null,
             nextWorkingMode, nextBgJson])
-        const meta = rowToMeta({ ...cur, last_seq: seq, last_at: Math.max(cur.last_at, t), turn_active: ds.turnActive, turn_count: ds.turnCount, pending_requests: ds.pending, state, last_turn_reason: nextLastTurnReason, last_preview: nextPreview,
+        // A full meta (with catalogs) is needed only when it will be published through onMeta.
+        if (state !== cur.state || metaChanged || autoTitle !== undefined) await loadCatalogs()
+        const meta = rowToMeta({ ...cur, last_seq: seq, last_at: nextLastAt, turn_active: ds.turnActive, turn_count: ds.turnCount, pending_requests: ds.pending, state, last_turn_reason: nextLastTurnReason, last_preview: nextPreview,
           working_mode: nextWorkingMode, background_tasks: nextBgTasks,
           ...(metaChanged ? {
             plan_mode: nextPlanMode,
             mode_id: nextModeId,
             ...(nextPermissionMode ? { permission_mode: nextPermissionMode } : {}),
-            available_modes: nextAvailableModes,
-            commands: nextCommands,
+            ...(modesChanged ? { available_modes: nextAvailableModes } : {}),
+            ...(commandsChanged ? { commands: nextCommands } : {}),
           } : {}),
           ...(autoTitle !== undefined ? { title: autoTitle, title_source: 'auto' as TitleSource } : {}) })
         return { cur, events, duplicates, meta, accepted: events.length, titled: autoTitle !== undefined, metaChanged }
@@ -707,6 +757,7 @@ export class SessionStore {
         }
         const hasExisting = cur.last_seq > 0
         const copyCount = rows.length
+        this.bumpTimelineEpoch(targetId)
         if (hasExisting) {
           await c.query(`UPDATE session_events SET seq = -seq WHERE session_id=$1 AND seq > 0`, [targetId])
         }
@@ -751,6 +802,8 @@ export class SessionStore {
           [targetId, finalLastSeq, lastAt, turns, sourceId],
         )
       })
+      // Bumped again after COMMIT: a scan that started between the first bump and the commit read the old numbering.
+      this.bumpTimelineEpoch(targetId)
     })
   }
 
@@ -908,11 +961,12 @@ export class SessionStore {
     const resetSeq = await this.lanes.run(sessionId, () => this.db.tx(async (c) => {
       const s = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
       if (!s) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
+      this.bumpTimelineEpoch(sessionId)
       await c.query(`DELETE FROM session_events WHERE session_id=$1`, [sessionId])
       await c.query(`UPDATE sessions SET reset_seq=last_seq, turn_active=false, turn_count=0, pending_requests='[]', last_source=NULL, last_turn_reason=NULL, last_preview=NULL, working_mode=NULL, background_tasks='[]'::jsonb WHERE id=$1`, [sessionId])
       this.textStreams.delete(sessionId)
       return s.last_seq
-    }))
+    }).finally(() => this.bumpTimelineEpoch(sessionId)))
     this.emit('onReset', sessionId, resetSeq)
     return resetSeq
   }
