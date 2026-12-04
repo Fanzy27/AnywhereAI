@@ -432,7 +432,7 @@ export function ObsidianImportModal({ open, onClose, onGoServer, onGoDocs }: {
                   <Button variant="ghost" disabled={!!busyMsg} onClick={onClose}>{t('common.cancel')}</Button>
                   <Button
                     variant="primary"
-                    disabled={!!busyMsg || (preview.summary.toCreate + preview.summary.toRename === 0)}
+                    disabled={!!busyMsg || !!errorMsg || (preview.summary.toCreate + preview.summary.toRename === 0)}
                     onClick={() => { void handleApply() }}
                   >
                     {t('settings.import.start')}

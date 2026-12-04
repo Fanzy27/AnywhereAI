@@ -228,9 +228,15 @@ export function isTopLevelProject(path: string, typeByPath: TypeLookup): boolean
   return lookupType(typeByPath, path) === 'project' && projectAncestorsOf(path, typeByPath).length === 0
 }
 
-export interface ProjectTreeNode<T extends { path: string; type: string; status?: string; order?: number }> {
+/** 1-based project nesting depth (1 = top-level project, 2 = sub-project, 3 = level-3 sub-project; 0 if not a project). */
+export function projectNestingDepth(path: string, typeByPath: TypeLookup): number {
+  if (lookupType(typeByPath, path) !== 'project') return 0
+  return projectAncestorsOf(path, typeByPath).length + 1
+}
+
+export interface ProjectTreeNode<T extends { path: string; type: string; status?: string; order?: number; parent?: string }> {
   doc: T
-  /** 0 = top-level project, 1 = direct sub-project, 2 = level-3 sub-project ... */
+  /** 0 = top-level project, 1 = direct sub-project, 2 = level-3 sub-project (clamped to MAX_PROJECT_NESTING - 1). */
   depth: number
   parentPath?: string
   subprojects: ProjectTreeNode<T>[]
@@ -238,31 +244,86 @@ export interface ProjectTreeNode<T extends { path: string; type: string; status?
   subdocs: T[]
 }
 
+const normProjectRef = (raw: string | undefined): string | undefined => {
+  if (!raw) return undefined
+  const s = raw.trim().replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '')
+  return s || undefined
+}
+
 /**
  * Build a recursive forest of all `type === 'project'` documents and attach direct sub-projects and non-project sub-docs.
+ * Enforces `MAX_PROJECT_NESTING` (clamping L4+ projects to depth `MAX_PROJECT_NESTING - 1`), rejects self/multi-hop parent cycles,
+ * and falls back safely on orphaned `parent` references.
  * Shared single source of truth for homepage WidgetProjects, Memory Atlas, and Vault overview.
  */
-export function buildProjectTree<T extends { path: string; type: string; status?: string; order?: number }>(docs: readonly T[]): ProjectTreeNode<T>[] {
+export function buildProjectTree<T extends { path: string; type: string; status?: string; order?: number; parent?: string }>(docs: readonly T[]): ProjectTreeNode<T>[] {
   const typeByPath = new Map<string, string>()
   for (const d of docs) typeByPath.set(d.path, d.type)
 
   const nodeByPath = new Map<string, ProjectTreeNode<T>>()
   for (const d of docs) {
     if (d.type !== 'project') continue
-    const ancestors = projectAncestorsOf(d.path, typeByPath)
     nodeByPath.set(d.path, {
       doc: d,
-      depth: ancestors.length,
-      ...(ancestors[0] ? { parentPath: ancestors[0] } : {}),
+      depth: 0,
       subprojects: [],
       subdocs: [],
     })
   }
 
+  // 1. Resolve raw parent pointer per project (explicit valid project `parent` if present, else nearest path-based project ancestor).
+  const rawParent = new Map<string, string | undefined>()
+  for (const [path, node] of nodeByPath) {
+    const explicit = normProjectRef(node.doc.parent)
+    if (explicit && explicit !== path && nodeByPath.has(explicit)) {
+      rawParent.set(path, explicit)
+    } else {
+      const pathAnc = projectAncestorsOf(path, typeByPath)[0]
+      rawParent.set(path, pathAnc && pathAnc !== path && nodeByPath.has(pathAnc) ? pathAnc : undefined)
+    }
+  }
+
+  // 2. Break any multi-hop cycles (e.g. A -> B -> A) deterministically so every project remains reachable.
+  const state = new Map<string, 1 | 2>() // 1 = visiting, 2 = done
+  for (const start of [...nodeByPath.keys()].sort((a, b) => NATURAL(a, b))) {
+    if (state.get(start) === 2) continue
+    const chain: string[] = []
+    let cur: string | undefined = start
+    while (cur !== undefined && state.get(cur) !== 2) {
+      if (state.get(cur) === 1) {
+        // Cycle detected: detach the edge entering `cur` from the previous node in the walk.
+        const breaker = chain[chain.length - 1]
+        if (breaker !== undefined) rawParent.set(breaker, undefined)
+        break
+      }
+      state.set(cur, 1)
+      chain.push(cur)
+      cur = rawParent.get(cur)
+    }
+    for (const p of chain) state.set(p, 2)
+  }
+
+  // 3. Enforce MAX_PROJECT_NESTING (0 = L1, 1 = L2, 2 = L3): clamp L4+ under the L2 ancestor so tree depth never exceeds MAX_PROJECT_NESTING.
+  const maxDepth = MAX_PROJECT_NESTING - 1
   const roots: ProjectTreeNode<T>[] = []
-  for (const node of nodeByPath.values()) {
-    if (node.parentPath && nodeByPath.has(node.parentPath)) nodeByPath.get(node.parentPath)!.subprojects.push(node)
-    else roots.push(node)
+  for (const [path, node] of nodeByPath) {
+    const ancestorsTopDown: string[] = []
+    let p = rawParent.get(path)
+    while (p !== undefined && ancestorsTopDown.length <= nodeByPath.size) {
+      ancestorsTopDown.unshift(p)
+      p = rawParent.get(p)
+    }
+    if (ancestorsTopDown.length === 0) {
+      node.depth = 0
+      delete node.parentPath
+      roots.push(node)
+    } else {
+      const clampedDepth = Math.min(ancestorsTopDown.length, maxDepth)
+      const effectiveParent = ancestorsTopDown[clampedDepth - 1]!
+      node.depth = clampedDepth
+      node.parentPath = effectiveParent
+      nodeByPath.get(effectiveParent)!.subprojects.push(node)
+    }
   }
 
   // Attach non-project descendants to their nearest project owner
@@ -292,7 +353,7 @@ export function buildProjectTree<T extends { path: string; type: string; status?
 }
 
 /** Count descendant sub-projects under `node` (optionally excluding closed ones). */
-export function countSubtreeProjects<T extends { path: string; type: string; status?: string; order?: number }>(
+export function countSubtreeProjects<T extends { path: string; type: string; status?: string; order?: number; parent?: string }>(
   node: ProjectTreeNode<T>,
   opts: { activeOnly?: boolean } = {},
 ): number {
@@ -305,7 +366,7 @@ export function countSubtreeProjects<T extends { path: string; type: string; sta
 }
 
 /** Latest `updatedAt` ISO/timestamp string across a project and all its sub-projects & sub-docs. */
-export function latestSubtreeUpdatedAt<T extends { path: string; type: string; status?: string; order?: number }>(
+export function latestSubtreeUpdatedAt<T extends { path: string; type: string; status?: string; order?: number; parent?: string }>(
   node: ProjectTreeNode<T>,
   getUpdatedAt: (doc: T) => string | undefined,
 ): string {

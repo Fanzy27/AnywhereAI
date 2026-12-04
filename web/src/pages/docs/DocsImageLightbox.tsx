@@ -2,7 +2,7 @@
  * Fullscreen lightbox modal for inspecting embedded Markdown images in the Docs page.
  * Supports fit / zoom in / zoom out, click-to-toggle 100%, Ctrl/Cmd+wheel zoom, keyboard shortcuts, and download.
  */
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Download, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react'
 import { X } from '../../ui/icons'
@@ -23,10 +23,17 @@ export function DocsImageLightbox({ image, onClose }: { image: LightboxImage; on
   const t = useT()
   const [zoom, setZoom] = useState<'fit' | number>('fit')
   const [dims, setDims] = useState<{ w: number; h: number } | null>(null)
+  const stageRef = useRef<HTMLDivElement>(null)
+  const imgRef = useRef<HTMLImageElement>(null)
 
   useEffect(() => {
     setZoom('fit')
-    setDims(null)
+    const el = imgRef.current
+    if (el && el.complete && el.naturalWidth > 0 && el.naturalHeight > 0) {
+      setDims({ w: el.naturalWidth, h: el.naturalHeight })
+    } else {
+      setDims(null)
+    }
   }, [image.src])
 
   const zoomOut = useCallback(() => {
@@ -45,20 +52,26 @@ export function DocsImageLightbox({ image, onClose }: { image: LightboxImage; on
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { e.preventDefault(); onClose() }
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onClose() }
       else if (e.key === '+' || e.key === '=') { e.preventDefault(); zoomIn() }
       else if (e.key === '-') { e.preventDefault(); zoomOut() }
       else if (e.key === '0') { e.preventDefault(); setZoom('fit') }
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
   }, [onClose, zoomIn, zoomOut])
 
-  const onWheel = useCallback((e: React.WheelEvent) => {
-    if (!e.ctrlKey && !e.metaKey) return
-    e.preventDefault()
-    if (e.deltaY < 0) zoomIn()
-    else zoomOut()
+  useEffect(() => {
+    const stage = stageRef.current
+    if (!stage) return
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return
+      e.preventDefault()
+      if (e.deltaY < 0) zoomIn()
+      else zoomOut()
+    }
+    stage.addEventListener('wheel', onWheel, { passive: false })
+    return () => stage.removeEventListener('wheel', onWheel)
   }, [zoomIn, zoomOut])
 
   const filename = (image.path && image.path.includes('/') ? image.path.slice(image.path.lastIndexOf('/') + 1) : image.path) || image.alt || 'image.png'
@@ -115,8 +128,9 @@ export function DocsImageLightbox({ image, onClose }: { image: LightboxImage; on
             </button>
           </div>
         </header>
-        <div className="docs-lb-stage" onWheel={onWheel} onClick={onClose}>
+        <div ref={stageRef} className="docs-lb-stage" onClick={onClose}>
           <img
+            ref={imgRef}
             src={image.src}
             alt={image.alt || filename}
             className={zoom === 'fit' ? 'docs-lb-img is-fit' : 'docs-lb-img'}

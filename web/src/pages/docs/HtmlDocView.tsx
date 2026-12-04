@@ -325,7 +325,7 @@ export function HtmlDocView({ path, body, onSave, readOnly, live, phone }: HtmlD
                 docKey={path}
                 html={hardenedHtml}
                 title={docTitle}
-                allowScripts={allowScripts}
+                allowScripts={hasScripts && allowScripts}
                 className="docs-html-frame"
               />
             ) : (

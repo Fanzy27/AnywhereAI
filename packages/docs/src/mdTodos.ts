@@ -7,7 +7,7 @@
 // (state, sessions, active, task, by, launch, notes, accept, links, src, sensitive, blocked, result, parent, recur).
 // Lines without a comment are still todos (a human typed them): their id is derived from doc path + text and is frozen into a comment the first time the line is patched.
 import type { Lang, TodoItem, TodoState } from './types.ts'
-import { clean, compact, findTags, flag, formatComment, hash36, isRealDate, listOf, scanLines, appendLineAtEnd, editTags, insertLine, removeLine, replaceLine, splitTail, stripTags, strOf, type MdIssue } from './mdCore.ts'
+import { clean, compact, findTags, flag, formatComment, hash36, isRealDate, listOf, scanLines, stripInlineCode, appendLineAtEnd, editTags, insertLine, removeLine, replaceLine, splitTail, stripTags, strOf, type MdIssue } from './mdCore.ts'
 import { extractTodoWikilinks, injectDetailWikilink, normDocRef } from './todoDetail.ts'
 
 export const TODO_STATES: TodoState[] = ['open', 'ready', 'launching', 'running', 'waiting_user', 'review', 'done', 'blocked', 'failed', 'cancelled']
@@ -191,11 +191,13 @@ export function appendTodo(md: string, todo: TodoItem, opts: TodoOpts & { sectio
 export function validateTodos(md: string): MdIssue[] {
   const out: MdIssue[] = [], ids = new Map<string, number>()
   for (const l of scanLines(md)) {
-    if (l.inFence || l.inFront || !LINE_RE.test(l.raw) && !/<!--\s*todo:/.test(l.raw)) continue
+    if (l.inFence || l.inFront) continue
+    const cleanRaw = stripInlineCode(l.raw)
+    if (!LINE_RE.test(l.raw) && !/<!--\s*todo:/.test(cleanRaw)) continue
     const ln = l.i + 1
-    const { content, comment } = splitTail(LINE_RE.exec(l.raw)?.[4] ?? l.raw, 'todo')
+    const { content, comment } = splitTail(LINE_RE.exec(cleanRaw)?.[4] ?? cleanRaw, 'todo')
     for (const t of findTags(content, ['prio'])) if (!PRIOS.includes(t.value.trim())) out.push({ code: 'E_TODO_PRIO', line: ln, params: { value: t.value }, expected: '@prio(high), @prio(medium) or @prio(low)', fix: `Replace @prio(${t.value}) with one of high / medium / low` })
-    if (!comment) { if (/<!--\s*todo:/.test(l.raw)) out.push({ code: 'E_TODO_META', line: ln, params: { detail: 'comment is not closed' }, expected: '<!-- todo:ID key=value … --> at the end of the line', fix: 'Close the comment with -->' }); continue }
+    if (!comment) { if (/<!--\s*todo:/.test(cleanRaw)) out.push({ code: 'E_TODO_META', line: ln, params: { detail: 'comment is not closed' }, expected: '<!-- todo:ID key=value … --> at the end of the line', fix: 'Close the comment with -->' }); continue }
     for (const e of comment.errors) out.push({ code: 'E_TODO_META', line: ln, params: { detail: e }, expected: 'key=value pairs; values with spaces or quotes are JSON ("…", […], {…})', fix: `Fix or delete the machine comment (${e})` })
     if (!comment.id) out.push({ code: 'E_TODO_META', line: ln, params: { detail: 'missing id' }, expected: '<!-- todo:ID … --> with a non-empty id', fix: 'Add an id after "todo:", e.g. <!-- todo:t9 -->' })
     const st = comment.fields.state

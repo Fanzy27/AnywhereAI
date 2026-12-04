@@ -34,7 +34,7 @@ export function isValidFolderPath(p: string): boolean {
   if (!isSafeDocPath(p)) return false
   const segs = p.split('/')
   if (segs.length > MAX_SEGMENTS - 1) return false
-  if (segs[0] === 'system') return false
+  if (segs[0]?.toLowerCase() === 'system') return false
   return segs.every((s) => !s.startsWith('.') && !s.startsWith('_') && !/[:*?"<>|]/.test(s))
 }
 
@@ -56,7 +56,15 @@ export async function listFolders(q: DocQ): Promise<string[]> {
 
 export async function listRedirects(q: DocQ): Promise<Record<string, string>> {
   try {
-    const r = await q.query<{ old_path: string; new_path: string }>('SELECT old_path, new_path FROM document_redirects')
+    const r = await q.query<{ old_path: string; new_path: string }>(
+      `SELECT r.old_path, r.new_path
+         FROM document_redirects r
+         LEFT JOIN changesets cs ON cs.id = r.changeset_id
+        WHERE r.old_path <> r.new_path
+          AND (cs.id IS NULL OR cs.reverted_at IS NULL)
+          AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.path = r.old_path)
+          AND EXISTS (SELECT 1 FROM documents d WHERE d.path = r.new_path)`,
+    )
     return Object.fromEntries(r.rows.map((x) => [x.old_path, x.new_path]))
   } catch {
     return {}
@@ -92,8 +100,8 @@ export async function deleteFolder(
 ): Promise<FolderOpResult> {
   const clean = path.trim().replace(/^\/+|\/+$/g, '')
   if (!isSafeDocPath(clean)) return { ok: false, code: 'E_VALIDATION', message: 'invalid folder path' }
-  const top = clean.split('/')[0] ?? ''
-  if (top === 'system' || (clean === top && CORE_ROOTS.includes(top))) {
+  const top = (clean.split('/')[0] ?? '').toLowerCase()
+  if (top === 'system' || (clean.toLowerCase() === top && CORE_ROOTS.includes(top))) {
     return { ok: false, code: 'E_CORE_LOCKED', message: 'core root directories cannot be deleted' }
   }
   const prefix = likeEscape(clean) + '/%'

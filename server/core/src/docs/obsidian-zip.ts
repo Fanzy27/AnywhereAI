@@ -7,8 +7,12 @@ import { ProtocolError } from '@anywhereai/protocol'
 import type { ObsidianFileInput } from './obsidian-types.ts'
 
 const MAX_ZIP_ENTRIES = 5_000
+const MAX_ZIP_ARCHIVE_BYTES = 25 * 1024 * 1024      // 25 MiB archive payload cap
 const MAX_ZIP_UNCOMPRESSED_BYTES = 64 * 1024 * 1024 // 64 MiB safety cap against zip bombs
 const MAX_SINGLE_TEXT_BYTES = 2 * 1024 * 1024       // 2 MiB per text document
+const MAX_ZIP_BOMB_RATIO = 100                      // reject >100:1 expansion on large entries/archives
+const MIN_RATIO_CHECK_ENTRY_BYTES = 256 * 1024
+const MIN_RATIO_CHECK_TOTAL_BYTES = 1024 * 1024
 
 const KNOWN_VAULT_ROOTS = new Set([
   'daily', 'journal', '10_journal', '日记', '日志',
@@ -22,8 +26,53 @@ const KNOWN_VAULT_ROOTS = new Set([
 ])
 
 const EOCD_SIG = 0x06054b50
+const ZIP64_LOCATOR_SIG = 0x07064b50
 const CD_SIG = 0x02014b50
 const LFH_SIG = 0x04034b50
+const UNICODE_PATH_EXTRA_ID = 0x7075
+
+const IGNORED_OS_FILES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini'])
+
+function decodeUnicodePathExtra(extra: Buffer): string | undefined {
+  let off = 0
+  while (off + 4 <= extra.length) {
+    const headerId = extra.readUInt16LE(off)
+    const dataSize = extra.readUInt16LE(off + 2)
+    const dataStart = off + 4
+    const dataEnd = dataStart + dataSize
+    if (dataEnd > extra.length) break
+    if (headerId === UNICODE_PATH_EXTRA_ID && dataSize > 5 && extra.readUInt8(dataStart) === 1) {
+      const decoded = extra.subarray(dataStart + 5, dataEnd).toString('utf8')
+      if (decoded) return decoded
+    }
+    off = dataEnd
+  }
+  return undefined
+}
+
+function validateZipEntryPath(rawName: string): string {
+  if (!rawName || rawName.includes('\0')) {
+    throw new ProtocolError('E_VALIDATION', 'unsafe path in .zip archive')
+  }
+  if (rawName.startsWith('/') || rawName.startsWith('\\') || /^[A-Za-z]:[\\/]/.test(rawName)) {
+    throw new ProtocolError('E_VALIDATION', `unsafe absolute path "${rawName}" in .zip archive`)
+  }
+  const normalized = rawName.replace(/\\/g, '/')
+  const rawSegs = normalized.split('/')
+  if (rawSegs.some((s) => s === '..')) {
+    throw new ProtocolError('E_VALIDATION', `unsafe path traversal "${rawName}" in .zip archive`)
+  }
+  return normalized.replace(/^(?:\.\/)+/, '').replace(/\/+/g, '/')
+}
+
+function isOsMetadataEntry(path: string): boolean {
+  const segs = path.split('/').filter(Boolean)
+  if (segs.length === 0) return true
+  if (segs.some((s) => s === '__MACOSX')) return true
+  const base = segs[segs.length - 1]!
+  if (IGNORED_OS_FILES.has(base) || base.startsWith('._')) return true
+  return false
+}
 
 export function readObsidianZip(zipBase64: string): ObsidianFileInput[] {
   let buf: Buffer
@@ -35,6 +84,9 @@ export function readObsidianZip(zipBase64: string): ObsidianFileInput[] {
   }
   if (buf.length < 22) {
     throw new ProtocolError('E_VALIDATION', 'archive is too small to be a valid .zip file')
+  }
+  if (buf.length > MAX_ZIP_ARCHIVE_BYTES) {
+    throw new ProtocolError('E_VALIDATION', 'archive exceeds 25 MiB size limit')
   }
 
   // Locate End-of-Central-Directory (search backwards up to 64 KiB + 22 bytes)
@@ -48,6 +100,9 @@ export function readObsidianZip(zipBase64: string): ObsidianFileInput[] {
   }
   if (eocdOff < 0) {
     throw new ProtocolError('E_VALIDATION', 'corrupted or unsupported .zip file (missing central directory)')
+  }
+  if (eocdOff >= 20 && buf.readUInt32LE(eocdOff - 20) === ZIP64_LOCATOR_SIG) {
+    throw new ProtocolError('E_VALIDATION', 'Zip64 or multi-disk archives are not supported; unzip locally and select the folder')
   }
 
   const diskNo = buf.readUInt16LE(eocdOff + 4)
@@ -68,10 +123,12 @@ export function readObsidianZip(zipBase64: string): ObsidianFileInput[] {
 
   const rawEntries: { path: string; isText: boolean; content?: string; sizeBytes: number }[] = []
   let totalUncompressed = 0
+  let totalCompressed = 0
   let ptr = cdOffset
+  const cdEnd = cdOffset + cdSize
 
   for (let idx = 0; idx < entryCount; idx++) {
-    if (ptr + 46 > cdOffset + cdSize || buf.readUInt32LE(ptr) !== CD_SIG) {
+    if (ptr + 46 > cdEnd || buf.readUInt32LE(ptr) !== CD_SIG) {
       throw new ProtocolError('E_VALIDATION', 'corrupted .zip central directory entry')
     }
     const flags = buf.readUInt16LE(ptr + 8)
@@ -84,7 +141,12 @@ export function readObsidianZip(zipBase64: string): ObsidianFileInput[] {
     const localHeaderOff = buf.readUInt32LE(ptr + 42)
     const nameStart = ptr + 46
     const nameEnd = nameStart + nameLen
-    ptr = nameEnd + extraLen + commentLen
+    const extraEnd = nameEnd + extraLen
+    const nextPtr = extraEnd + commentLen
+    if (nameEnd > cdEnd || nextPtr > cdEnd) {
+      throw new ProtocolError('E_VALIDATION', 'corrupted .zip central directory entry bounds')
+    }
+    ptr = nextPtr
 
     if ((flags & 1) !== 0) {
       throw new ProtocolError('E_VALIDATION', 'encrypted .zip archives are not supported; unzip locally and select the folder')
@@ -93,16 +155,30 @@ export function readObsidianZip(zipBase64: string): ObsidianFileInput[] {
       throw new ProtocolError('E_VALIDATION', 'Zip64 entries are not supported; unzip locally and select the folder')
     }
 
-    const name = buf.subarray(nameStart, nameEnd).toString('utf8').replace(/\\/g, '/')
+    const extraName = extraLen > 0 ? decodeUnicodePathExtra(buf.subarray(nameEnd, extraEnd)) : undefined
+    const headerName = buf.subarray(nameStart, nameEnd).toString('utf8')
+    const rawName = (flags & 0x0800) !== 0 ? headerName : (extraName ?? headerName)
+    const name = validateZipEntryPath(rawName)
     if (name.endsWith('/')) continue // directory entry
+    if (isOsMetadataEntry(name)) continue // skip __MACOSX/, .DS_Store, ._* AppleDouble junk before inflating or stripping wrapper
 
-    totalUncompressed += uncompSize
-    if (totalUncompressed > MAX_ZIP_UNCOMPRESSED_BYTES) {
-      throw new ProtocolError('E_VALIDATION', 'archive uncompressed size exceeds 64 MiB limit')
+    if (method === 0 && compSize !== uncompSize) {
+      throw new ProtocolError('E_VALIDATION', `corrupted stored entry size mismatch for "${name}"`)
     }
 
     const isText = /\.(md|base)$/i.test(name)
     if (!isText) {
+      if (uncompSize > MIN_RATIO_CHECK_ENTRY_BYTES && compSize > 0 && uncompSize / compSize > MAX_ZIP_BOMB_RATIO) {
+        throw new ProtocolError('E_VALIDATION', `entry "${name}" exceeds compression ratio limit (possible zip bomb)`)
+      }
+      totalUncompressed += uncompSize
+      totalCompressed += compSize
+      if (totalUncompressed > MAX_ZIP_UNCOMPRESSED_BYTES) {
+        throw new ProtocolError('E_VALIDATION', 'archive uncompressed size exceeds 64 MiB limit')
+      }
+      if (totalUncompressed > MIN_RATIO_CHECK_TOTAL_BYTES && totalCompressed > 0 && totalUncompressed / totalCompressed > MAX_ZIP_BOMB_RATIO) {
+        throw new ProtocolError('E_VALIDATION', 'archive exceeds compression ratio limit (possible zip bomb)')
+      }
       rawEntries.push({ path: name, isText: false, sizeBytes: uncompSize })
       continue
     }
@@ -121,17 +197,36 @@ export function readObsidianZip(zipBase64: string): ObsidianFileInput[] {
       throw new ProtocolError('E_VALIDATION', `truncated entry data for "${name}"`)
     }
     const compressed = buf.subarray(dataStart, dataEnd)
+    const remainingBudget = MAX_ZIP_UNCOMPRESSED_BYTES - totalUncompressed
+    if (remainingBudget < 0) {
+      throw new ProtocolError('E_VALIDATION', 'archive uncompressed size exceeds 64 MiB limit')
+    }
     let raw: Buffer
     if (method === 0) {
       raw = compressed
     } else if (method === 8) {
       try {
-        raw = inflateRawSync(compressed, { maxOutputLength: MAX_SINGLE_TEXT_BYTES })
+        raw = inflateRawSync(compressed, { maxOutputLength: Math.min(MAX_SINGLE_TEXT_BYTES, remainingBudget) })
       } catch {
-        throw new ProtocolError('E_VALIDATION', `failed to decompress "${name}"`)
+        throw new ProtocolError('E_VALIDATION', `failed to decompress "${name}" (exceeds size limit or corrupted)`)
+      }
+      if (raw.length !== uncompSize) {
+        throw new ProtocolError('E_VALIDATION', `decompressed size mismatch for "${name}"`)
       }
     } else {
       throw new ProtocolError('E_VALIDATION', `unsupported zip compression method (${String(method)}) for "${name}"`)
+    }
+
+    if (raw.length > MIN_RATIO_CHECK_ENTRY_BYTES && compSize > 0 && raw.length / compSize > MAX_ZIP_BOMB_RATIO) {
+      throw new ProtocolError('E_VALIDATION', `entry "${name}" exceeds compression ratio limit (possible zip bomb)`)
+    }
+    totalUncompressed += raw.length
+    totalCompressed += compSize
+    if (totalUncompressed > MAX_ZIP_UNCOMPRESSED_BYTES) {
+      throw new ProtocolError('E_VALIDATION', 'archive uncompressed size exceeds 64 MiB limit')
+    }
+    if (totalUncompressed > MIN_RATIO_CHECK_TOTAL_BYTES && totalCompressed > 0 && totalUncompressed / totalCompressed > MAX_ZIP_BOMB_RATIO) {
+      throw new ProtocolError('E_VALIDATION', 'archive exceeds compression ratio limit (possible zip bomb)')
     }
     rawEntries.push({ path: name, isText: true, content: raw.toString('utf8'), sizeBytes: raw.length })
   }

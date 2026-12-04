@@ -413,13 +413,14 @@ export function mergeMemoryAtlas(
     next = existingBody + suffix
   }
   // Bump `updated:` in frontmatter only when the atlas body actually changed.
-  const fmEnd = next.startsWith('---\n') ? next.indexOf('\n---', 4) : -1
-  if (fmEnd > 0) {
-    const fmBlock = next.slice(0, fmEnd)
-    const updatedFm = /^updated\s*:.*$/m.test(fmBlock)
-      ? fmBlock.replace(/^updated\s*:.*$/m, `updated: ${date}`)
-      : fmBlock + `\nupdated: ${date}`
-    next = updatedFm + next.slice(fmEnd)
+  const fmMatch = /^\uFEFF?---(\r?\n)([\s\S]*?)(\r?\n---(?:\r?\n|$))/.exec(next)
+  if (fmMatch) {
+    const eol = fmMatch[1]!
+    const fmInner = fmMatch[2]!
+    const updatedInner = /^updated\s*:[^\r\n]*/m.test(fmInner)
+      ? fmInner.replace(/^updated\s*:[^\r\n]*/m, `updated: ${date}`)
+      : fmInner + `${eol}updated: ${date}`
+    next = (next.startsWith('\uFEFF') ? '\uFEFF' : '') + '---' + eol + updatedInner + fmMatch[3]! + next.slice(fmMatch[0].length)
   }
   return { body: next, changed: next !== existingBody }
 }
@@ -432,7 +433,7 @@ const PLACEHOLDER_LINE = /^[-*]\s*(?:[^：:]{1,28}[：:]\s*|（[^）]*）\s*|\([
  */
 export function extractCuratedMemoryText(body: string, maxChars = 1200): string {
   if (!body) return ''
-  let text = body.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
+  let text = body.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
   const markerIdx = text.indexOf(VAULT_ATLAS_START)
   if (markerIdx >= 0) text = text.slice(0, markerIdx)
   text = text.replace(/\n##\s+(文档库全景|Vault atlas)\b[\s\S]*$/i, '')

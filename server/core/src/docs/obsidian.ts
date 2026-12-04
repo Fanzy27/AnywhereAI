@@ -8,9 +8,9 @@ import { z } from 'zod'
 import { ProtocolError } from '@anywhereai/protocol'
 import {
   appendEvent,
+  appendVaultPathSuffix,
   parseEvents,
   planObsidianImport,
-  sanitizeVaultPath,
   type ObsidianFileInput,
   type ObsidianFileOverride,
   type ObsidianImportOptions,
@@ -162,13 +162,13 @@ function resolveInputs(input: {
   return { files, options }
 }
 
-function nextFreeTarget(desired: string, taken: ReadonlySet<string>): string {
-  const base = sanitizeVaultPath(`${desired}-imported`)
-  if (!taken.has(base)) return base
+function nextFreeTarget(desired: string, takenLower: ReadonlySet<string>): string {
+  const base = appendVaultPathSuffix(desired, '-imported')
+  if (!takenLower.has(base.toLowerCase())) return base
   let n = 2
   while (true) {
-    const cand = sanitizeVaultPath(`${desired}-imported-${String(n++)}`)
-    if (!taken.has(cand)) return cand
+    const cand = appendVaultPathSuffix(desired, `-imported-${String(n++)}`)
+    if (!takenLower.has(cand.toLowerCase())) return cand
   }
 }
 
@@ -204,9 +204,11 @@ export async function previewObsidianImport(db: Db, raw: ObsidianPreviewInput): 
     for (const row of r.rows) existingMap.set(row.path, { revision: row.revision, body: row.body })
   }
 
-  // If renaming on collision, check wider existing set so proposed renames don't collide either
-  const taken = new Set(existingMap.keys())
-  for (const d of plan.docs) taken.add(d.targetPath)
+  // When renaming on collision, inspect all existing DB paths (case-insensitively) so preview matches apply exactly
+  const allDbPathsLower = strategy === 'rename' && existingMap.size > 0
+    ? new Set((await db.query<{ path: string }>('SELECT path FROM documents')).rows.map((r) => r.path.toLowerCase()))
+    : new Set([...existingMap.keys()].map((p) => p.toLowerCase()))
+  for (const d of plan.docs) allDbPathsLower.add(d.targetPath.toLowerCase())
 
   let toCreate = 0
   let toRename = 0
@@ -226,10 +228,14 @@ export async function previewObsidianImport(db: Db, raw: ObsidianPreviewInput): 
         action = 'skip'
         toSkip++
       } else if (strategy === 'rename') {
-        targetPath = nextFreeTarget(d.targetPath, taken)
-        taken.add(targetPath)
-        action = d.issues.length > 0 ? 'pending_fix' : 'rename'
-        toRename++
+        targetPath = nextFreeTarget(d.targetPath, allDbPathsLower)
+        allDbPathsLower.add(targetPath.toLowerCase())
+        if (d.issues.length > 0) {
+          action = 'pending_fix'
+        } else {
+          action = 'rename'
+          toRename++
+        }
       } else {
         // overwrite
         if (action === 'create') toCreate++
@@ -323,11 +329,11 @@ export async function applyObsidianImport(
     for (const row of r.rows) existingMap.set(row.path, { revision: row.revision, body: row.body })
   }
 
-  // When renaming on collision, check all existing DB docs so renamed paths are guaranteed free
-  const allDbPaths = strategy === 'rename' && existingMap.size > 0
-    ? new Set((await deps.db.query<{ path: string }>('SELECT path FROM documents')).rows.map((r) => r.path))
-    : new Set(existingMap.keys())
-  for (const d of plan.docs) allDbPaths.add(d.targetPath)
+  // When renaming on collision, check all existing DB docs (case-insensitively) so renamed paths are guaranteed free
+  const allDbPathsLower = strategy === 'rename' && existingMap.size > 0
+    ? new Set((await deps.db.query<{ path: string }>('SELECT path FROM documents')).rows.map((r) => r.path.toLowerCase()))
+    : new Set([...existingMap.keys()].map((p) => p.toLowerCase()))
+  for (const d of plan.docs) allDbPathsLower.add(d.targetPath.toLowerCase())
 
   const skipped: { sourcePath: string; targetPath?: string; reason: string }[] = [...plan.skipped]
   const renameMap = new Map<string, string>()
@@ -362,8 +368,8 @@ export async function applyObsidianImport(
         skipped.push({ sourcePath: d.sourcePath, targetPath: d.targetPath, reason: 'collision_skipped' })
         continue
       } else if (strategy === 'rename') {
-        targetPath = nextFreeTarget(d.targetPath, allDbPaths)
-        allDbPaths.add(targetPath)
+        targetPath = nextFreeTarget(d.targetPath, allDbPathsLower)
+        allDbPathsLower.add(targetPath.toLowerCase())
         renameMap.set(d.targetPath, targetPath)
         renamedCount++
       } else {
@@ -417,16 +423,20 @@ export async function applyObsidianImport(
   const writes: { path: string; body: string; base_revision: number }[] = []
   const agentAccessByPath = new Map<string, AgentAccess>()
   const seenWritePaths = new Set<string>()
+  const writtenPrepared: PreparedDoc[] = []
+  const writtenCalendars: { path: string; body: string; baseRevision: number }[] = []
 
   for (const p of prepared) {
     if (!isSafeDocPath(p.targetPath) || seenWritePaths.has(p.targetPath)) continue
     seenWritePaths.add(p.targetPath)
+    writtenPrepared.push(p)
     writes.push({ path: p.targetPath, body: p.body, base_revision: p.baseRevision })
     if (p.agentAccess !== 'open') agentAccessByPath.set(p.targetPath, p.agentAccess)
   }
   for (const cw of calendarWrites) {
     if (seenWritePaths.has(cw.path)) continue
     seenWritePaths.add(cw.path)
+    writtenCalendars.push(cw)
     writes.push({ path: cw.path, body: cw.body, base_revision: cw.baseRevision })
   }
 
@@ -529,23 +539,23 @@ export async function applyObsidianImport(
     changesetId,
     changeset_id: changesetId,
     undoId: changesetId,
-    importedCount: prepared.length + calendarWrites.length,
+    importedCount: writtenPrepared.length + writtenCalendars.length,
     skippedCount: skipped.length,
     renamedCount,
-    pendingFixCount: prepared.filter((p) => p.issues.length > 0).length,
-    sealedCount: prepared.filter((p) => p.sealed).length,
+    pendingFixCount: writtenPrepared.filter((p) => p.issues.length > 0).length,
+    sealedCount: writtenPrepared.filter((p) => p.sealed).length,
     baseConvertedCount: plan.summary.baseConvertedCount,
     tasksConvertedCount: plan.summary.tasksConvertedCount,
     dayPlannerCount: plan.summary.dayPlannerCount,
     imported: [
-      ...prepared.map((p) => ({
+      ...writtenPrepared.map((p) => ({
         sourcePath: p.sourcePath,
         targetPath: p.targetPath,
         revision: revByPath.get(p.targetPath) ?? 1,
         type: p.mappedType,
         zone: p.zone,
       })),
-      ...calendarWrites.map((cw) => ({
+      ...writtenCalendars.map((cw) => ({
         sourcePath: cw.path,
         targetPath: cw.path,
         revision: revByPath.get(cw.path) ?? 1,

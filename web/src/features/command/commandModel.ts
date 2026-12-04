@@ -135,6 +135,71 @@ export function isImeComposing(e: {
   return Boolean(e.isComposing || e.nativeEvent?.isComposing || e.keyCode === 229)
 }
 
+export interface ImeGuard {
+  onCompositionStart(): void
+  onCompositionEnd(): void
+  isComposing(): boolean
+  /** True when a keydown (ArrowUp/Down/Enter) should be ignored because IME is composing or Safari just fired Enter right after compositionend. */
+  shouldBlockKey(e: { key?: string; isComposing?: boolean; nativeEvent?: { isComposing?: boolean } | null; keyCode?: number }): boolean
+  /** True when Escape is canceling an active IME candidate window and must not dismiss the palette modal. */
+  shouldBlockEscape(e: { key?: string; isComposing?: boolean; nativeEvent?: { isComposing?: boolean } | null; keyCode?: number }): boolean
+}
+
+/**
+ * Stateful Chinese/CJK IME composition guard handling both standard (`isComposing`/`keyCode === 229`)
+ * and Safari/WebKit's quirk where `compositionend` fires immediately before the confirming `keydown(Enter)`.
+ */
+export function createImeGuard(now: () => number = () => Date.now(), safariEnterGraceMs = 100): ImeGuard {
+  let composing = false
+  let lastCompositionEndAt = -Infinity
+  return {
+    onCompositionStart() {
+      composing = true
+    },
+    onCompositionEnd() {
+      composing = false
+      lastCompositionEndAt = now()
+    },
+    isComposing() {
+      return composing
+    },
+    shouldBlockKey(e) {
+      if (composing || isImeComposing(e)) return true
+      if (e.key === 'Enter' && now() - lastCompositionEndAt < safariEnterGraceMs) return true
+      return false
+    },
+    shouldBlockEscape(e) {
+      return composing || isImeComposing(e)
+    },
+  }
+}
+
+export interface LatestSearchGate {
+  begin(query: string): number
+  isCurrent(token: number, query: string): boolean
+  reset(): void
+}
+
+/** Monotonic request gate preventing out-of-order async search responses from overwriting newer queries. */
+export function createLatestSearchGate(): LatestSearchGate {
+  let seq = 0
+  let activeQuery = ''
+  return {
+    begin(query: string) {
+      seq += 1
+      activeQuery = query.trim().toLowerCase()
+      return seq
+    },
+    isCurrent(token: number, query: string) {
+      return token === seq && query.trim().toLowerCase() === activeQuery
+    },
+    reset() {
+      seq += 1
+      activeQuery = ''
+    },
+  }
+}
+
 /** Privacy guard: never expose or match `lastPreview` when `privacy !== 'normal'`. */
 export function safeSessionPreview(s: Pick<Session, 'privacy' | 'lastPreview'>): string | undefined {
   if (s.privacy && s.privacy !== 'normal') return undefined
@@ -161,7 +226,7 @@ export function parseGlobalSearchResponse(raw: unknown): GlobalSearchResponse {
   for (const item of arr(o.docs)) {
     if (!isObj(item) || !str(item.path)) continue
     const path = item.path as string
-    const isSealed = item.sealed === true || path === 'sealed' || path.startsWith('sealed/')
+    const isSealed = item.sealed === true || /^sealed(\/|$)/i.test(path)
     const zone = item.zone === 'personal' || item.zone === 'system' || item.zone === 'sealed' ? item.zone : 'open'
     const matchedBy = Array.isArray(item.matchedBy)
       ? item.matchedBy.filter((m): m is 'vector' | 'fts' | 'substring' => m === 'vector' || m === 'fts' || m === 'substring')
@@ -388,6 +453,11 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
   const q = input.query.trim()
   const ql = q.toLowerCase()
   const { t } = input
+  // Ignore stale remote search responses from an earlier query while the user is still typing.
+  const remote =
+    input.remote && ql && input.remote.query.trim().toLowerCase() === ql
+      ? input.remote
+      : null
 
   // 1. Navigation items
   const navItems: CommandItem[] = []
@@ -533,8 +603,8 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
       exec: { kind: 'nav', page: 'chat', param: projectNavParam(p.id, p.hasBot, p.botSessionId) },
     })
   }
-  if (input.remote?.projects) {
-    for (const r of input.remote.projects) {
+  if (remote?.projects) {
+    for (const r of remote.projects) {
       if (r.status === 'archived') continue
       const existing = projectMap.get(r.id)
       const local = localProjectById.get(r.id)
@@ -586,8 +656,8 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
     })
   }
 
-  if (input.remote) {
-    for (const r of input.remote.sessions) {
+  if (remote) {
+    for (const r of remote.sessions) {
       const isPrivate = r.privacy !== 'normal'
       const title = sessionTitle(r.title, t)
       const agentName = resolveAgentName(r.agentId, r.deviceId)
@@ -613,11 +683,12 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
   const sessionItems = [...sessionMap.values()].sort((a, b) => b.score - a.score).slice(0, ql ? 8 : 5)
 
   // 4. Docs (local + remote merged by path)
+  const isSealedPath = (p?: string) => Boolean(p && /^sealed(\/|$)/i.test(p))
   const docFiles = flattenDocNodes(input.docs)
   const includeGuides = ql.includes('agents') || ql.includes('/')
   const docMap = new Map<string, CommandItem>()
   for (const d of docFiles) {
-    if (d.zone === 'sealed' || d.path === 'sealed' || d.path.startsWith('sealed/')) continue
+    if (d.zone === 'sealed' || isSealedPath(d.path)) continue
     if ((d.path === 'AGENTS.md' || d.path.endsWith('/AGENTS.md')) && !includeGuides) continue
     const body = input.documentBodies[d.path] ?? ''
     const sc = scoreMatch(ql, [d.title, d.path, ql ? extractBodySnippet(body, q) : undefined])
@@ -633,11 +704,11 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
       exec: { kind: 'nav', page: 'docs', param: d.path },
     })
   }
-  if (input.remote) {
-    for (const h of input.remote.docs) {
+  if (remote) {
+    for (const h of remote.docs) {
       if ((h.path === 'AGENTS.md' || h.path.endsWith('/AGENTS.md')) && !includeGuides) continue
       const existing = docMap.get(h.path)
-      const isSealed = h.sealed === true || h.zone === 'sealed' || h.path === 'sealed' || h.path.startsWith('sealed/')
+      const isSealed = h.sealed === true || h.zone === 'sealed' || isSealedPath(h.path)
       docMap.set(h.path, {
         id: `doc:${h.path}`,
         group: 'doc',
@@ -654,8 +725,8 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
 
   // 5. Platform Tasks (when searching)
   const taskItems: CommandItem[] = []
-  if (ql && input.remote) {
-    for (const tk of input.remote.tasks) {
+  if (ql && remote) {
+    for (const tk of remote.tasks) {
       taskItems.push({
         id: `task:${tk.id}`,
         group: 'task',
@@ -669,10 +740,11 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
     }
   }
 
-  // 6. Todos (local + remote deduped by id)
+  // 6. Todos (local + remote deduped by id; never expose sealed/ todos)
   const todoMap = new Map<string, CommandItem>()
   if (ql) {
     for (const td of input.todos) {
+      if (isSealedPath(td.doc?.path)) continue
       const sc = scoreMatch(ql, [td.text, td.project, td.doc?.path, td.due])
       if (sc === 0) continue
       todoMap.set(td.id, {
@@ -685,9 +757,9 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
         exec: { kind: 'nav', page: 'docs', param: td.doc?.path ?? 'inbox/tasks' },
       })
     }
-    if (input.remote) {
-      for (const td of input.remote.todos) {
-        if (todoMap.has(td.id)) continue
+    if (remote) {
+      for (const td of remote.todos) {
+        if (todoMap.has(td.id) || isSealedPath(td.docPath)) continue
         todoMap.set(td.id, {
           id: `todo:${td.id}`,
           group: 'todo',
@@ -702,11 +774,11 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
   }
   const todoItems = [...todoMap.values()].sort((a, b) => b.score - a.score).slice(0, 6)
 
-  // 7. Calendar Events (local + remote deduped by id)
+  // 7. Calendar Events (local + remote deduped by id; never expose sealed/ events)
   const eventMap = new Map<string, CommandItem>()
   if (ql) {
     for (const ev of input.events) {
-      if (ev.status === 'cancelled') continue
+      if (ev.status === 'cancelled' || isSealedPath(ev.doc?.path)) continue
       const sc = scoreMatch(ql, [ev.title, ev.location, ev.project, ev.start])
       if (sc === 0) continue
       eventMap.set(ev.id, {
@@ -718,9 +790,9 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
         exec: { kind: 'nav', page: 'calendar', param: ev.id },
       })
     }
-    if (input.remote) {
-      for (const ev of input.remote.events) {
-        if (ev.status === 'cancelled' || eventMap.has(ev.id)) continue
+    if (remote) {
+      for (const ev of remote.events) {
+        if (ev.status === 'cancelled' || eventMap.has(ev.id) || isSealedPath(ev.docPath)) continue
         eventMap.set(ev.id, {
           id: `event:${ev.id}`,
           group: 'event',
@@ -750,8 +822,8 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
         exec: { kind: 'nav', page: 'sources', param: src.id },
       })
     }
-    if (input.remote) {
-      for (const src of input.remote.sources) {
+    if (remote) {
+      for (const src of remote.sources) {
         if (sourceMap.has(src.id)) continue
         sourceMap.set(src.id, {
           id: `source:${src.id}`,
@@ -799,7 +871,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
   return {
     items,
     groups,
-    ...(input.remote ? { docsMode: input.remote.docsMode, ...(input.remote.docsDegradedReason ? { docsDegradedReason: input.remote.docsDegradedReason } : {}) } : {}),
+    ...(remote ? { docsMode: remote.docsMode, ...(remote.docsDegradedReason ? { docsDegradedReason: remote.docsDegradedReason } : {}) } : {}),
   }
 }
 

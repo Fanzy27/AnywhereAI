@@ -6,6 +6,7 @@
  * Nothing here talks to the hub.
  */
 import type { DocNode } from '../../data/types'
+import { isFenceClose, parseFenceOpen } from './liveEdit'
 
 export interface LocalDoc {
   path: string
@@ -59,16 +60,16 @@ export function uniqueDocPath(parent: string, title: string, taken: ReadonlySet<
 export function rewriteWikilinks(body: string, rewrites: ReadonlyMap<string, string>): string {
   if (rewrites.size === 0 || !body.includes('[[')) return body
   const lines = body.split('\n')
-  let fence: number | null = null
+  let fence: { ch: '`' | '~'; len: number } | null = null
   let changed = false
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!
-    const m = /^\s*(`{3,})/.exec(line)
     if (fence !== null) {
-      if (m && m[1]!.length >= fence && line.trim() === m[1]) fence = null
+      if (isFenceClose(line, fence.ch, fence.len)) fence = null
       continue
     }
-    if (m) { fence = m[1]!.length; continue }
+    const fo = parseFenceOpen(line)
+    if (fo) { fence = { ch: fo.ch, len: fo.len }; continue }
     if (!line.includes('[[')) continue
     const next = line.replace(/(!?\[\[)([^\]#|]+?)((?:#[^\]|]*)?)((?:\|[^\]]*)?)(\]\])/g, (full, open: string, rawTarget: string, sec: string, alias: string, close: string) => {
       const mapped = rewrites.get(rawTarget.trim())

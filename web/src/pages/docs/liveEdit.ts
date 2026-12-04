@@ -1,6 +1,9 @@
 // Pure helpers for the live (in-place) document editor (LiveDoc.tsx). No React, no DOM: checked by scripts/live-edit.mjs.
 // Own code. Conventions follow packages/docs/src/mdTodos.ts: the trailing `<!-- todo:… -->` / `<!-- event:… -->` comment and the
 // agent provenance marker `<!-- agent:name@35m -->` are machine data, so the editor hides them and puts them back on save.
+import { diffHunks, merge3, type LineHunk, type Merge3Options } from '../../../../packages/docs/src/merge3.ts'
+
+export { diffHunks, merge3, type LineHunk, type Merge3Options }
 
 /** Trailing machine comments of one line (todo / event / agent / project-bot marker), with the whitespace before them. */
 const HIDDEN_TAIL_RE = /(?:\s*<!--\s*(?:(?:todo|event|agent)\s*:|from\s*:\s*project-bot\s*:)(?:(?!-->)[\s\S])*-->)+\s*$/
@@ -20,139 +23,97 @@ export function joinHidden(text: string, tail: string): string {
   return /^\s/.test(tail) ? t + tail : t + ' ' + tail
 }
 
-/** Carry machine tails across an edit of the visible lines: unchanged lines keep theirs (matched from the top and from the bottom);
- *  changed lines take the old changed lines' tails in order; tails of deleted lines are dropped. */
+/** Carry machine tails across an edit of the visible lines: every unchanged line (aligned via Myers diff) keeps its own tail;
+ *  within each changed hunk, positional slots keep their own tail without shifting across empty slots, and tails of deleted lines are dropped. */
 export function remapTails(prev: string[], tails: string[], next: string[]): string[] {
-  let p = 0
-  while (p < prev.length && p < next.length && prev[p] === next[p]) p++
-  let s = 0
-  while (s < prev.length - p && s < next.length - p && prev[prev.length - 1 - s] === next[next.length - 1 - s]) s++
+  const hunks = diffHunks(prev, next)
   const out: string[] = new Array(next.length).fill('')
-  for (let i = 0; i < p; i++) out[i] = tails[i] ?? ''
-  for (let i = 0; i < s; i++) out[next.length - 1 - i] = tails[prev.length - 1 - i] ?? ''
-  const oldMid = tails.slice(p, prev.length - s).filter(Boolean)
-  for (let k = 0; k < oldMid.length && p + k < next.length - s; k++) out[p + k] = oldMid[k]
+  let prevPos = 0
+  let nextPos = 0
+  for (const h of hunks) {
+    const unchanged = h.start - prevPos
+    for (let k = 0; k < unchanged; k++) {
+      out[nextPos + k] = tails[prevPos + k] ?? ''
+    }
+    nextPos += unchanged
+    const oldLen = h.end - h.start
+    const newLen = h.repl.length
+    const mapped = Math.min(oldLen, newLen)
+    for (let k = 0; k < mapped; k++) {
+      out[nextPos + k] = tails[h.start + k] ?? ''
+    }
+    prevPos = h.end
+    nextPos += newLen
+  }
+  const trailing = prev.length - prevPos
+  for (let k = 0; k < trailing && nextPos + k < next.length; k++) {
+    out[nextPos + k] = tails[prevPos + k] ?? ''
+  }
   return out
 }
 
-/** One contiguous changed region of `a` → `b`, in `a`'s line coordinates. */
-interface Hunk { start: number; end: number; repl: string[] }
-
-function sameLines(a: readonly string[], b: readonly string[]): boolean {
-  if (a.length !== b.length) return false
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
-  return true
+/** CommonMark fenced code block opener supporting both backtick (```) and tilde (~~~) fences of length >= 3. */
+export function parseFenceOpen(raw: string): { ch: '`' | '~'; len: number; info: string } | null {
+  const m = /^\s*(`{3,}|~{3,})(.*)$/.exec(raw)
+  if (!m) return null
+  const ch = m[1]![0] as '`' | '~'
+  // Per CommonMark, backtick fence info strings cannot contain backticks.
+  if (ch === '`' && m[2]!.includes('`')) return null
+  return { ch, len: m[1]!.length, info: m[2]!.trim() }
 }
 
-/** Line-level Myers diff producing disjoint hunks in `a`'s line coordinates. */
-export function diffHunks(a: string[], b: string[]): Hunk[] {
-  let p = 0
-  while (p < a.length && p < b.length && a[p] === b[p]) p++
-  let s = 0
-  while (s < a.length - p && s < b.length - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++
-  const A = a.slice(p, a.length - s)
-  const B = b.slice(p, b.length - s)
-  const N = A.length
-  const M = B.length
-  if (N === 0 && M === 0) return []
-  if (N === 0 || M === 0) return [{ start: p, end: a.length - s, repl: B }]
-
-  const max = N + M
-  const v = new Int32Array(2 * max + 1)
-  const trace: Int32Array[] = []
-  let found = false
-  for (let d = 0; d <= max; d++) {
-    trace.push(v.slice())
-    for (let k = -d; k <= d; k += 2) {
-      let x = (k === -d || (k !== d && v[k - 1 + max] < v[k + 1 + max]))
-        ? v[k + 1 + max]
-        : v[k - 1 + max] + 1
-      let y = x - k
-      while (x < N && y < M && A[x] === B[y]) { x++; y++ }
-      v[k + max] = x
-      if (x >= N && y >= M) { found = true; break }
-    }
-    if (found) break
-  }
-
-  // Backtrack to recover matching (x, y) pairs along diagonals
-  const matches: [number, number][] = []
-  let x = N, y = M
-  for (let d = trace.length - 1; d >= 0; d--) {
-    const vd = trace[d]
-    const k = x - y
-    const prevK = (k === -d || (k !== d && vd[k - 1 + max] < vd[k + 1 + max])) ? k + 1 : k - 1
-    const prevX = vd[prevK + max]
-    const prevY = prevX - prevK
-    while (x > prevX && y > prevY) {
-      x--; y--
-      matches.push([x, y])
-    }
-    if (d === 0) break
-    x = prevX; y = prevY
-  }
-  matches.reverse()
-  matches.push([N, M])
-
-  const hunks: Hunk[] = []
-  let cx = 0, cy = 0
-  for (const [mx, my] of matches) {
-    if (cx < mx || cy < my) {
-      hunks.push({ start: p + cx, end: p + mx, repl: B.slice(cy, my) })
-    }
-    cx = mx + 1
-    cy = my + 1
-  }
-  return hunks
+/** CommonMark fenced code block closer matching the opening fence character and length >= openLen. */
+export function isFenceClose(raw: string, ch: '`' | '~', openLen: number): boolean {
+  const m = ch === '`' ? /^\s*(`{3,})\s*$/.exec(raw) : /^\s*(~{3,})\s*$/.exec(raw)
+  return Boolean(m && m[1]!.length >= openLen)
 }
 
-/** Line-based multi-hunk three-way merge for "I was typing while another device saved". Disjoint hunks and identical convergent
- *  hunks apply cleanly; overlapping edits or differing insertions at the exact same line return null (conflict prompt). */
-export function merge3(base: string, mine: string, theirs: string): string | null {
-  if (mine === base) return theirs
-  if (theirs === base || theirs === mine) return mine
-  const B = base.split('\n')
-  const mHunks = diffHunks(B, mine.split('\n'))
-  const tHunks = diffHunks(B, theirs.split('\n'))
-  if (!mHunks.length) return theirs
-  if (!tHunks.length) return mine
+/** Match an H1 Markdown heading (`# Title` or bare `#`), never H2..H6 (`## ...`). */
+export function isH1Line(line: string): boolean {
+  return /^#(?:\s|$)/.test(line.trim())
+}
 
-  const out: string[] = []
-  let pos = 0
-  let i = 0, j = 0
-  while (i < mHunks.length && j < tHunks.length) {
-    const m = mHunks[i]!
-    const t = tHunks[j]!
-    if (m.start === t.start && m.end === t.end && sameLines(m.repl, t.repl)) {
-      out.push(...B.slice(pos, m.start), ...m.repl)
-      pos = m.end
-      i++; j++
-    } else if (m.start === m.end && t.start === t.end && m.start === t.start) {
-      return null
-    } else if (m.end <= t.start) {
-      out.push(...B.slice(pos, m.start), ...m.repl)
-      pos = m.end
-      i++
-    } else if (t.end <= m.start) {
-      out.push(...B.slice(pos, t.start), ...t.repl)
-      pos = t.end
-      j++
-    } else {
-      return null
-    }
+/** Whether an active block editor is currently empty (blank lines, or a bare list marker with no content). */
+export function isEmptyActiveBlock(a: { kind: string; len: number; lines: readonly string[] }): boolean {
+  return !a.lines.join('\n').trim() || (a.kind === 'li' && a.len === 1 && syntaxPrefix(a.lines[0] ?? '') >= (a.lines[0] ?? '').length)
+}
+
+/** Strip temporary empty `created` placeholder lines (e.g. an empty `- [ ] ` after pressing Enter) before autosave validation/commit. */
+export function stripEmptyCreated(
+  draft: string,
+  active: { from: number; len: number; lines: readonly string[]; kind: string; created?: { at: number; n: number } } | null,
+): string {
+  if (!active?.created || !isEmptyActiveBlock(active)) return draft
+  const ls = draft.split('\n')
+  const n = active.created.n + active.len - 1
+  if (active.created.at < 0 || active.created.at >= ls.length || n <= 0) return draft
+  ls.splice(active.created.at, n)
+  return ls.join('\n')
+}
+
+/** Translate a rendered `post` line number into current `draftRef` coordinates when an open block changed line count. */
+export function adjustLineForActive(
+  line: number,
+  active: { from: number; origLen: number; len: number } | null,
+): number {
+  if (!active) return line
+  return line >= active.from + active.origLen ? line + (active.len - active.origLen) : line
+}
+
+/** Window (ms) after `compositionend` during which WebKit/Safari may still dispatch the confirming `Enter` keydown. */
+export const IME_POST_COMPOSITION_GUARD_MS = 80
+
+/** Guard against IME composition keys (including WebKit/Safari's `Enter` keydown immediately after `compositionend`). */
+export function isImeEnterGuard(
+  e: { key: string; isComposing?: boolean; keyCode?: number },
+  lastCompositionEndMs: number,
+  nowMs: number = Date.now(),
+): boolean {
+  if (e.isComposing || e.keyCode === 229) return true
+  if (e.key === 'Enter' && lastCompositionEndMs > 0 && nowMs - lastCompositionEndMs >= 0 && nowMs - lastCompositionEndMs <= IME_POST_COMPOSITION_GUARD_MS) {
+    return true
   }
-  while (i < mHunks.length) {
-    const m = mHunks[i++]!
-    out.push(...B.slice(pos, m.start), ...m.repl)
-    pos = m.end
-  }
-  while (j < tHunks.length) {
-    const t = tHunks[j++]!
-    out.push(...B.slice(pos, t.start), ...t.repl)
-    pos = t.end
-  }
-  out.push(...B.slice(pos))
-  return out.join('\n')
+  return false
 }
 
 /** Where `seg` (consecutive lines) sits in `lines`, choosing the match nearest to `near`; -1 when it is gone. */

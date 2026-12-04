@@ -4,9 +4,15 @@ import { isGuidePath, parseShardPath, JOURNAL_DIR } from '@anywhereai/docs'
 export const CORE_ROOTS: readonly string[] = ['inbox', 'journal', 'calendar', 'projects', 'people', 'system']
 export const ROOT_GUIDE = 'AGENTS.md'
 
+export const isSealedPath = (path: string): boolean => {
+  const lower = path.toLowerCase()
+  return lower === 'sealed' || lower.startsWith('sealed/')
+}
+
 export const coreRootOf = (path: string): string | undefined => {
-  if (path === ROOT_GUIDE) return ROOT_GUIDE
-  const first = path.split('/')[0] ?? ''
+  const lower = path.toLowerCase()
+  if (lower === 'agents.md' || lower === 'agents') return ROOT_GUIDE
+  const first = lower.split('/')[0] ?? ''
   return CORE_ROOTS.includes(first) ? first : undefined
 }
 export const isCorePath = (path: string): boolean => coreRootOf(path) !== undefined
@@ -14,16 +20,21 @@ export const isCorePath = (path: string): boolean => coreRootOf(path) !== undefi
 /**
  * Core-dir policy for agents: STRUCTURE is locked, CONTENT is writable.
  *  - `system`: everything under `system/` is read-only for agents (changes go through the system session / the user, with approval for home + nav)
- *  - `guide` : any `AGENTS.md` inside a core directory (and the vault root one) is read-only for agents
+ *  - `guide` : any `AGENTS.md` inside a core directory (and the vault root one) is read-only for agents; bare `AGENTS` or wrong-case `agents.md`
+ *              that would collide with `AGENTS.md` on disk are also locked
  * Everything else inside a core dir may be created / modified by agents; they still cannot delete (E_AGENT_DELETE), cannot change a document's
  * `type`, and `journal/` paths must be sharded (see `shardIssueOf`). undefined = not locked.
  */
 export type CoreLock = 'system' | 'guide'
 export function agentLockOf(path: string): CoreLock | undefined {
   const root = coreRootOf(path)
-  if (root === undefined) return undefined
+  const base = (path.split('/').pop() ?? '').toLowerCase()
+  if (root === undefined) {
+    if (base === 'agents' || (base === 'agents.md' && !isGuidePath(path))) return 'guide'
+    return undefined
+  }
   if (root === 'system') return 'system'
-  if (isGuidePath(path)) return 'guide'
+  if (isGuidePath(path) || base === 'agents.md' || base === 'agents') return 'guide'
   return undefined
 }
 

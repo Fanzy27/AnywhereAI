@@ -9,7 +9,7 @@
 // status: pending | confirmed | cancelled · by: human | agent | sync · extra machine keys: synced, local, conflict.
 // Times are local wall-clock with minute precision (seconds are dropped on write).
 import type { CalEvent } from './types.ts'
-import { appendLineAtEnd, clean, compact, editTags, findTags, flag, formatComment, hash36, insertLine, isRealDate, removeLine, replaceLine, scanLines, splitTail, stripTags, strOf, type MdIssue } from './mdCore.ts'
+import { appendLineAtEnd, clean, compact, editTags, findTags, flag, formatComment, hash36, insertLine, isRealDate, removeLine, replaceLine, scanLines, splitTail, stripInlineCode, stripTags, strOf, type MdIssue } from './mdCore.ts'
 
 export const EVENT_STATUSES = ['pending', 'confirmed', 'cancelled']
 const BYS = ['human', 'agent', 'sync']
@@ -64,8 +64,10 @@ function parseLine(raw: string, docPath: string, line: number, seen: Map<string,
   let start: string, end: string, allDay: boolean | undefined
   if (time === 'all-day' || time === '全天') { allDay = true; start = `${d0}T00:00:00`; end = `${d1 || d0}T23:59:00` }
   else {
+    if (d1) return null
     const tm = new RegExp(`^(${T})(?:-(?:(${D})\\s+)?(${T}))?$`).exec(time)!
     if (!validTime(tm[1]) || (tm[3] && !validTime(tm[3]))) return null
+    if (tm[2] && !isRealDate(tm[2])) return null
     start = `${d0}T${tm[1]}:00`
     if (tm[3]) end = `${tm[2] || d0}T${tm[3]}:00`
     else { const dt = new Date(`${start}`); dt.setMinutes(dt.getMinutes() + 60); const p = (n: number) => String(n).padStart(2, '0'); end = `${dt.getFullYear()}-${p(dt.getMonth() + 1)}-${p(dt.getDate())}T${p(dt.getHours())}:${p(dt.getMinutes())}:00` }
@@ -164,9 +166,10 @@ export function validateEvents(md: string, isCalendar: boolean): MdIssue[] {
   const out: MdIssue[] = [], ids = new Map<string, number>()
   for (const l of scanLines(md)) {
     if (l.inFence || l.inFront) continue
-    const hasComment = /<!--\s*event:/.test(l.raw), ln = l.i + 1
+    const cleanRaw = stripInlineCode(l.raw)
+    const hasComment = /<!--\s*event:/.test(cleanRaw), ln = l.i + 1
     if (!hasComment && !(isCalendar && /^\s*[-*+]\s+\S/.test(l.raw) && !/^\s*[-*+]\s+\[[ xX]\]/.test(l.raw))) continue
-    const m = LINE_RE.exec(l.raw)
+    const m = LINE_RE.exec(cleanRaw)
     if (!m) {
       if (hasComment || LOOSE_RE.test(l.raw)) out.push({ code: 'E_EVENT_FORMAT', line: ln, params: { found: l.raw.trim().slice(0, 28) }, expected: '- YYYY-MM-DD HH:MM-HH:MM title  (or "- YYYY-MM-DD all-day title"; multi-day: YYYY-MM-DD..YYYY-MM-DD all-day)', fix: 'Rewrite the line as "- 2026-11-20 09:30-10:30 title"' })
       continue
@@ -174,11 +177,14 @@ export function validateEvents(md: string, isCalendar: boolean): MdIssue[] {
     const [, , d0, d1, , time, , rest] = m
     for (const [w, d] of [['start', d0], ['end', d1]] as const) if (d && !isRealDate(d)) out.push({ code: 'E_DATE_FORMAT', line: ln, params: { where: w, value: d }, expected: 'YYYY-MM-DD, a real calendar date', fix: 'Write the date as 2026-11-20' })
     if (time !== 'all-day' && time !== '全天') {
+      if (d1) out.push({ code: 'E_EVENT_FORMAT', line: ln, params: { found: `${d0}..${d1} ${time}`.slice(0, 28) }, expected: 'multi-day range YYYY-MM-DD..YYYY-MM-DD is only for all-day events; overnight timed events use YYYY-MM-DD HH:MM-YYYY-MM-DD HH:MM', fix: 'Use "all-day" for multi-day ranges or "- 2026-11-20 23:00-2026-11-21 01:00 title" for overnight timed events' })
       const tm = new RegExp(`^(${T})(?:-(?:(${D})\\s+)?(${T}))?$`).exec(time)!
+      const badEndDate = Boolean(tm[2] && !isRealDate(tm[2]))
+      if (badEndDate) out.push({ code: 'E_DATE_FORMAT', line: ln, params: { where: 'end', value: tm[2]! }, expected: 'YYYY-MM-DD, a real calendar date', fix: 'Write a real calendar end date such as 2026-11-21' })
       const bad = !validTime(tm[1]) || (tm[3] && !validTime(tm[3]))
       const endDay = tm[2] || d0
       if (bad) out.push({ code: 'E_EVENT_TIME', line: ln, params: { value: time }, expected: 'HH:MM between 00:00 and 23:59', fix: 'Use 24-hour times such as 09:30' })
-      else if (tm[3] && `${endDay}T${tm[3]}` <= `${d0}T${tm[1]}`) out.push({ code: 'E_EVENT_TIME', line: ln, params: { value: time }, expected: 'the end is after the start', fix: 'Fix the end time, or put the end date in front for overnight events: 23:00-2026-11-21 01:00' })
+      else if (!badEndDate && tm[3] && `${endDay}T${tm[3]}` <= `${d0}T${tm[1]}`) out.push({ code: 'E_EVENT_TIME', line: ln, params: { value: time }, expected: 'the end is after the start', fix: 'Fix the end time, or put the end date in front for overnight events: 23:00-2026-11-21 01:00' })
     } else if (d1 && d1 < d0) out.push({ code: 'E_EVENT_TIME', line: ln, params: { value: `${d0}..${d1}` }, expected: 'the end date is not before the start date', fix: 'Swap the two dates' })
     const { comment } = splitTail(rest, 'event')
     if (!comment) { if (hasComment) out.push({ code: 'E_EVENT_META', line: ln, params: { detail: 'comment is not closed' }, expected: '<!-- event:ID status=… by=… -->', fix: 'Close the comment with -->' }); continue }

@@ -32,22 +32,58 @@ export function hash36(s: string): string {
 }
 
 /* ---------------- lines ---------------- */
-/** CommonMark-style fences: a fence of N backticks (N ≥ 3) closes only on a bare line of ≥ N backticks, so ```` can wrap ``` examples. */
-export const fenceOpen = (raw: string): { len: number; info: string } | null => { const m = /^\s*(`{3,})(.*)$/.exec(raw); return m && !m[2].includes('`') ? { len: m[1].length, info: m[2].trim() } : null }
-export const fenceClose = (raw: string, len: number): boolean => { const m = /^\s*(`{3,})\s*$/.exec(raw); return !!m && m[1].length >= len }
+/** CommonMark-style fences: a fence of N backticks or tildes (N ≥ 3) closes only on a bare line of ≥ N matching chars, so ```` / ~~~~ can wrap ``` / ~~~ examples. */
+export const fenceOpen = (raw: string): { len: number; info: string; char: '`' | '~' } | null => {
+  const s = raw.endsWith('\r') ? raw.slice(0, -1) : raw
+  const m = /^\s*(`{3,}|~{3,})(.*)$/.exec(s)
+  if (!m) return null
+  const char = m[1][0] as '`' | '~'
+  if (char === '`' && m[2].includes('`')) return null
+  return { len: m[1].length, info: m[2].trim(), char }
+}
+export const fenceClose = (raw: string, len: number, char?: '`' | '~'): boolean => {
+  const s = raw.endsWith('\r') ? raw.slice(0, -1) : raw
+  const m = char === '~' ? /^\s*(~{3,})\s*$/.exec(s)
+    : char === '`' ? /^\s*(`{3,})\s*$/.exec(s)
+    : /^\s*(`{3,}|~{3,})\s*$/.exec(s)
+  return !!m && m[1].length >= len
+}
+/** Strip inline backtick code spans while preserving HTML comments (`<!-- ... -->`) intact. */
+export function stripInlineCode(raw: string): string {
+  if (!raw.includes('`')) return raw
+  let out = ''
+  for (let i = 0; i < raw.length; ) {
+    if (raw.startsWith('<!--', i)) {
+      const end = raw.indexOf('-->', i + 4)
+      if (end < 0) { out += raw.slice(i); break }
+      out += raw.slice(i, end + 3)
+      i = end + 3
+      continue
+    }
+    if (raw[i] === '`') {
+      let ticks = 1
+      while (i + ticks < raw.length && raw[i + ticks] === '`') ticks++
+      const close = raw.indexOf('`'.repeat(ticks), i + ticks)
+      if (close >= 0) { i = close + ticks; continue }
+    }
+    out += raw[i++]
+  }
+  return out
+}
 export interface ScanLine { i: number; raw: string; eol: string; inFence: boolean; inFront: boolean }
 /** Walk a document line by line, flagging frontmatter and fenced code (which never hold todos/events). \r is split off into `eol`. */
 export function scanLines(md: string): ScanLine[] {
   const out: ScanLine[] = []
   const parts = md.split('\n')
-  let fence = 0, front = parts[0]?.replace(/\r$/, '').trim() === '---'     // fence = length of the open fence (0 = none)
+  let fence: { len: number; char: '`' | '~' } | null = null
+  let front = (parts[0] ?? '').replace(/\r$/, '').replace(/^\uFEFF/, '').trim() === '---'
   for (let i = 0; i < parts.length; i++) {
     const eol = parts[i].endsWith('\r') ? '\r' : ''
     const raw = eol ? parts[i].slice(0, -1) : parts[i]
     let inFront = false, inFence = false
     if (front) { inFront = true; if (i > 0 && raw.trim() === '---') front = false }
-    else if (fence) { inFence = true; if (fenceClose(raw, fence)) fence = 0 }
-    else { const f = fenceOpen(raw); if (f) { fence = f.len; inFence = true } }
+    else if (fence) { inFence = true; if (fenceClose(raw, fence.len, fence.char)) fence = null }
+    else { const f = fenceOpen(raw); if (f) { fence = { len: f.len, char: f.char }; inFence = true } }
     out.push({ i, raw, eol, inFence, inFront })
   }
   return out
