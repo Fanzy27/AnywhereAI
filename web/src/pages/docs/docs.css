@@ -594,7 +594,7 @@ button.docs-live-status:hover { text-decoration: underline; }
 .obsidian-done-card svg { color: var(--ok); flex: none; }
 .obsidian-done-card p { margin: 0; }
 
-/* ---------- Linked project pill, Bot revision receipt & AboutPanel workdir (Plan C compact pill) ---------- */
+/* ---------- Linked project bar, Bot revision receipt & AboutPanel workdir (Plan C compact pill) ---------- */
 .docs-projbar {
   align-self: flex-start;
   display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;
@@ -1076,7 +1076,7 @@ button.docs-html-status { border: 0; background: none; font: inherit; font-size:
 .docs-side-qitem.is-active {
   background: var(--surface-card);
   color: var(--text);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, .06), 0 0 0 1px color-mix(in srgb, var(--line-strong) 45%, transparent);
+  box-shadow: var(--shadow-card), 0 0 0 1px color-mix(in srgb, var(--line-strong) 45%, transparent);
 }
 :root[data-theme="dark"] .docs-side-qitem.is-active {
   background: var(--surface-card);
@@ -1752,7 +1752,7 @@ button.docs-html-status { border: 0; background: none; font: inherit; font-size:
   position: fixed;
   inset: 0;
   z-index: 110;
-  background: rgba(0, 0, 0, .28);
+  background: var(--scrim, color-mix(in srgb, var(--text) 28%, transparent));
   backdrop-filter: blur(4px);
   display: flex;
   align-items: flex-start;

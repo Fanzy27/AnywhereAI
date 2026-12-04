@@ -30,6 +30,7 @@ import {
   bindSessionPersistKey,
   clearAllSessionFiles,
   fileSessionKey,
+  flushInspectorFilesPersistence,
   readSessionWorkspaceTabs,
   writeSessionWorkspaceTabs,
 } from '../src/features/inspector/fileSessionStore.ts'
@@ -65,7 +66,8 @@ async function loadInlineTsx<T = Record<string, unknown>>(contents: string): Pro
     }
   }
   if (!g.matchMedia) g.matchMedia = () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {}, addListener: () => {}, removeListener: () => {} })
-  if (!g.navigator) g.navigator = { language: 'zh-CN', languages: ['zh-CN'] }
+  // Node >= 21 ships a global `navigator` whose language follows the host locale; pin zh-CN for Chinese SSR assertions.
+  Object.defineProperty(g, 'navigator', { value: { language: 'zh-CN', languages: ['zh-CN'] }, configurable: true, writable: true })
   if (!g.location) {
     g.location = { hash: '', search: '?aa-demo', pathname: '/' }
   }
@@ -284,6 +286,7 @@ describe('Inspector acceptance workspace tab & per-session persistence', () => {
       const persistKey = fileSessionKey('stable-hub', 'ses_acc')
       bindSessionPersistKey(liveKey, persistKey)
       writeSessionWorkspaceTabs(liveKey, st)
+      flushInspectorFilesPersistence()
       const raw = fakeStorage.getItem(INSPECTOR_FILES_STORAGE_KEY)
       assert.ok(raw)
       clearAllSessionFiles()
