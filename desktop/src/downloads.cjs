@@ -21,13 +21,17 @@ const ALLOWED_PATH_RE = /^\/api\/v1\/(?:devices\/[^/]+\/files\/raw|sessions\/[^/
 const MAX_SAVED_PATHS = 200
 const PROGRESS_THROTTLE_MS = 100
 
+const WIN_RESERVED_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i
+
 function sanitizeDownloadFilename(rawName) {
   const base = String(rawName || 'download')
     .replace(/[\r\n\x00-\x1f\x7f]/g, '')
     .split(/[\\/]/)
     .filter(Boolean)
     .pop() || 'download'
-  const cleaned = base.replace(/^\.+/, '').replace(/[<>:"|?*]/g, '_').trim().slice(0, 200)
+  let cleaned = base.replace(/^\.+/, '').replace(/[<>:"|?*]/g, '_').replace(/[. ]+$/, '').trim().slice(0, 200)
+  if (!cleaned) return 'download'
+  if (WIN_RESERVED_RE.test(cleaned)) cleaned = `_${cleaned}`.slice(0, 200)
   return cleaned || 'download'
 }
 
@@ -46,9 +50,15 @@ function pickUniquePath(dir, rawFilename) {
 
 function isAllowedDownloadUrl(rawUrl, allowedOrigins) {
   try {
-    const u = new URL(String(rawUrl))
+    const str = String(rawUrl)
+    if (/[\x00-\x1f\x7f]/.test(str)) return false
+    const u = new URL(str)
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
+    if (u.username || u.password) return false
     if (!ALLOWED_PATH_RE.test(u.pathname)) return false
+    if (/(?:%2e|%2f|%5c)/i.test(u.pathname)) return false
+    const segments = u.pathname.split('/')
+    if (segments.some((seg) => seg === '.' || seg === '..')) return false
     if (!allowedOrigins || allowedOrigins.length === 0) return false
     return allowedOrigins.includes(u.origin)
   } catch {
@@ -337,6 +347,12 @@ function registerDownloadIpc({ app, ipcMain, shell, trusted, getWindow, getAllow
     const expectedSize = typeof input?.expectedSize === 'number' && Number.isFinite(input.expectedSize) ? input.expectedSize : undefined
     const expectedSha256 = typeof input?.expectedSha256 === 'string' ? input.expectedSha256 : undefined
 
+    const prevCancel = activeCancels.get(id)
+    if (prevCancel) {
+      activeCancels.delete(id)
+      try { prevCancel() } catch { /* ignore */ }
+    }
+    let myCancel = null
     const res = await downloadFileToDir({
       id,
       url: rawUrl,
@@ -348,12 +364,20 @@ function registerDownloadIpc({ app, ipcMain, shell, trusted, getWindow, getAllow
         const w = getWindow?.()
         if (w && !w.isDestroyed()) w.webContents.send('aa:download-progress', prog)
       },
-      onRegisterCancel: (cancel) => activeCancels.set(id, cancel),
+      onRegisterCancel: (cancel) => {
+        myCancel = cancel
+        activeCancels.set(id, cancel)
+      },
     })
-    activeCancels.delete(id)
+    if (activeCancels.get(id) === myCancel) activeCancels.delete(id)
     if (res.ok && res.value?.path) recordSavedPath(res.value.path)
     return res
   })
+
+  const isSavedRegularFile = (p) => {
+    if (!savedPaths.has(p)) return false
+    try { return fs.lstatSync(p).isFile() } catch { return false }
+  }
 
   ipcMain.handle('aa:download:cancel', (e, id) => {
     trusted(e)
@@ -368,7 +392,7 @@ function registerDownloadIpc({ app, ipcMain, shell, trusted, getWindow, getAllow
   ipcMain.handle('aa:download:reveal', (e, savedPath) => {
     trusted(e)
     const p = String(savedPath || '')
-    if (!savedPaths.has(p) || !fs.existsSync(p)) {
+    if (!isSavedRegularFile(p)) {
       return { ok: false, error: { code: 'E_FORBIDDEN', message: 'file is not a downloaded artifact' } }
     }
     shell.showItemInFolder(p)
@@ -378,7 +402,7 @@ function registerDownloadIpc({ app, ipcMain, shell, trusted, getWindow, getAllow
   ipcMain.handle('aa:download:open', async (e, savedPath) => {
     trusted(e)
     const p = String(savedPath || '')
-    if (!savedPaths.has(p) || !fs.existsSync(p)) {
+    if (!isSavedRegularFile(p)) {
       return { ok: false, error: { code: 'E_FORBIDDEN', message: 'file is not a downloaded artifact' } }
     }
     const errMsg = await shell.openPath(p)

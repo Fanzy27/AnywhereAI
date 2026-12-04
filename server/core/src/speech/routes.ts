@@ -101,19 +101,31 @@ export async function registerSpeechRoutes(
       }
     })
 
-    scoped.post('/api/v1/speech/cancel-prepare', async (req) => {
+    scoped.post('/api/v1/speech/cancel-prepare', async (req, reply) => {
       await deps.clientAuth(req, 'write')
-      return deps.service.cancelPrepare()
+      try {
+        return deps.service.cancelPrepare()
+      } catch (err) {
+        return sendSpeechError(reply, err)
+      }
     })
 
-    scoped.post('/api/v1/speech/unload', async (req) => {
+    scoped.post('/api/v1/speech/unload', async (req, reply) => {
       await deps.clientAuth(req, 'write')
-      return deps.service.unloadWorker()
+      try {
+        return deps.service.unloadWorker()
+      } catch (err) {
+        return sendSpeechError(reply, err)
+      }
     })
 
-    scoped.post('/api/v1/speech/delete-models', async (req) => {
+    scoped.post('/api/v1/speech/delete-models', async (req, reply) => {
       await deps.clientAuth(req, 'write')
-      return deps.service.deleteModels()
+      try {
+        return await deps.service.deleteModels()
+      } catch (err) {
+        return sendSpeechError(reply, err)
+      }
     })
 
     scoped.post('/api/v1/speech/transcribe', { bodyLimit: SPEECH_JSON_BODY_LIMIT }, async (req, reply) => {

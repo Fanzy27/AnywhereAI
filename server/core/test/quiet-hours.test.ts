@@ -474,6 +474,8 @@ test('end-to-end Web Push quiet hours: approval cards & urgent pierce; silenced 
   const mockUrl = `http://127.0.0.1:${String((mockServer.address() as { port: number }).port)}`
 
   let clock = at('2026-11-30T23:10:00+08:00')
+  const prevAllowLoopback = process.env['AA_PUSH_ALLOW_LOOPBACK']
+  process.env['AA_PUSH_ALLOW_LOOPBACK'] = 'true'
   const env = await makeEnv({ AA_DATA_DIR: tmpDir }, { chiefNow: () => clock })
   const ecdh = createECDH('prime256v1')
   ecdh.generateKeys()
@@ -548,6 +550,8 @@ test('end-to-end Web Push quiet hours: approval cards & urgent pierce; silenced 
     assert.equal(dropFlush.dropped, 1)
     assert.equal(captured.length, 0, 'onEnd=drop must send zero Web Pushes when quiet hours end')
   } finally {
+    if (prevAllowLoopback === undefined) delete process.env['AA_PUSH_ALLOW_LOOPBACK']
+    else process.env['AA_PUSH_ALLOW_LOOPBACK'] = prevAllowLoopback
     dev.close()
     await env.close()
     await stopShared()

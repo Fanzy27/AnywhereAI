@@ -262,6 +262,20 @@ export function WidgetsSettings({ go }: { go: PageProps['go'] }) {
     setWizardMode(true)
     setRefreshError(null)
     setPinFeedback(null)
+    const freshSnap = buildWidgetSnapshot({
+      todos,
+      events,
+      inbox,
+      docs,
+      documentBodies,
+      config: fresh,
+      live,
+      lang,
+      theme,
+      hubUrl: hub?.url,
+      source: 'app',
+    })
+    await syncWidgetToNative({ config: fresh, snapshot: freshSnap, hub })
     await reloadStatus(fresh)
     toast(t('settings.widgets.resetDone'))
   }
@@ -396,7 +410,7 @@ export function WidgetsSettings({ go }: { go: PageProps['go'] }) {
       }
     }
 
-    if (refreshError) {
+    if (refreshError && !health.diagnostics.some((d) => d.code === 'refresh_failed' || d.code === 'permission_auth_denied')) {
       cards.push(
         <div key="manual-refresh-err" className="wg-banner is-danger" role="alert" data-diag="manual_refresh_error">
           <AlertTriangle size={16} aria-hidden />
@@ -442,20 +456,24 @@ export function WidgetsSettings({ go }: { go: PageProps['go'] }) {
           : snapshot.eventsTotalCount
     const catTitle = t(`settings.widgets.cat.${previewCat}`)
 
+    const previewCats = activeConfig.enabledCategories.length > 0 ? activeConfig.enabledCategories : WIDGET_CATEGORIES
+
     return (
       <Card>
         <SectionHeader
           title={t('settings.widgets.preview.title')}
           sub={t('settings.widgets.preview.sub')}
-          action={
+        />
+        {previewCats.length > 1 && (
+          <div className="wg-preview-tabs">
             <Segmented
               label={t('settings.widgets.preview.title')}
               value={previewCat}
-              options={WIDGET_CATEGORIES.map((c) => ({ value: c, label: t(`settings.widgets.catShort.${c}`) }))}
+              options={previewCats.map((c) => ({ value: c, label: t(`settings.widgets.catShort.${c}`) }))}
               onChange={(v) => setPreviewCat(v)}
             />
-          }
-        />
+          </div>
+        )}
 
         <div className="wg-phone-preview" data-category={previewCat}>
           <div className="wg-phone-preview-head">

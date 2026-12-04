@@ -64,11 +64,13 @@ function dedupeEvents(lines) {
   return [...rawBySeq.values(), ...accepted.map((a) => a.event)].sort((a, b) => a.seq - b.seq)
 }
 
+const isValidSeq = (seq) => typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0
+
 function parseLinesText(text) {
   const out = []
   for (const line of text.split('\n')) {
     if (!line) continue
-    try { const e = JSON.parse(line); if (e && typeof e.seq === 'number' && typeof e.kind === 'string') out.push(e) } catch { /* torn last line: ignore */ }
+    try { const e = JSON.parse(line); if (e && isValidSeq(e.seq) && typeof e.kind === 'string') out.push(e) } catch { /* torn last line: ignore */ }
   }
   return out
 }
@@ -85,36 +87,40 @@ async function readLinesAsync(file) {
   return parseLinesText(text)
 }
 
+let atomicTmpSeq = 0
+
 function writeAtomic(file, text) {
   fs.mkdirSync(path.dirname(file), { recursive: true })
-  const tmp = file + '.tmp'
+  const tmp = `${file}.${process.pid}.${++atomicTmpSeq}.tmp`
   fs.writeFileSync(tmp, text, { mode: 0o600 })
   fs.renameSync(tmp, file)
 }
 
 async function writeAtomicAsync(file, text) {
   await fs.promises.mkdir(path.dirname(file), { recursive: true })
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
+  const tmp = `${file}.${process.pid}.${++atomicTmpSeq}.tmp`
   await fs.promises.writeFile(tmp, text, { mode: 0o600 })
   await fs.promises.rename(tmp, file)
 }
 
 function normalizeMeta(meta) {
+  const rawLast = Number(meta?.lastSeq)
+  const rawUpdated = Number(meta?.updatedAt)
   return {
     beforeSeq: meta?.beforeSeq ?? null,
     windowStartSeq: meta?.windowStartSeq ?? null,
     hasMoreBefore: meta?.hasMoreBefore === true,
-    lastSeq: Number(meta?.lastSeq) || 0,
-    updatedAt: Number(meta?.updatedAt) || Date.now(),
+    lastSeq: Number.isSafeInteger(rawLast) && rawLast >= 0 ? rawLast : 0,
+    updatedAt: Number.isFinite(rawUpdated) && rawUpdated > 0 ? rawUpdated : Date.now(),
   }
 }
 
 function createSessionLog(base) {
-  // Serialize async file operations per (space, id) so concurrent IPC appends/reads/compactions stay strictly ordered
+  // Serialize async file operations per canonical resolved file path so colliding sanitized IDs stay strictly ordered
   // while keeping the Electron main process event loop non-blocking.
   const queues = new Map()
   const enqueue = (space, id, task) => {
-    const key = `${space}\0${id}`
+    const key = fileOf(base, space, id)
     const prev = queues.get(key) || Promise.resolve()
     const run = prev.catch(() => undefined).then(task)
     const cleanup = run.finally(() => {
@@ -128,10 +134,10 @@ function createSessionLog(base) {
     /** Append events (append-only; readers sort/dedupe by seq, so out-of-order backfill blocks are fine). */
     append(space, id, events) {
       if (typeof space !== 'string' || typeof id !== 'string' || !Array.isArray(events)) throw new Error('E_VALIDATION')
-      const list = events.slice(0, MAX_EVENTS_PER_CALL).filter((e) => e && typeof e.seq === 'number' && typeof e.kind === 'string')
+      const list = events.slice(0, MAX_EVENTS_PER_CALL).filter((e) => e && isValidSeq(e.seq) && typeof e.kind === 'string')
       const file = fileOf(base, space, id)
       const meta = this.meta(space, id)
-      const from = meta.lastSeq || 0
+      const from = isValidSeq(meta.lastSeq) ? meta.lastSeq : 0
       const fresh = list.slice().sort((a, b) => a.seq - b.seq)
       if (fresh.length > 0) {
         fs.mkdirSync(path.dirname(file), { recursive: true })
@@ -157,12 +163,12 @@ function createSessionLog(base) {
       if (typeof space !== 'string' || typeof id !== 'string' || !Array.isArray(events)) {
         return Promise.reject(new Error('E_VALIDATION'))
       }
-      const list = events.slice(0, MAX_EVENTS_PER_CALL).filter((e) => e && typeof e.seq === 'number' && typeof e.kind === 'string')
+      const list = events.slice(0, MAX_EVENTS_PER_CALL).filter((e) => e && isValidSeq(e.seq) && typeof e.kind === 'string')
       return enqueue(space, id, async () => {
         const file = fileOf(base, space, id)
         let meta = {}
         try { meta = JSON.parse(await fs.promises.readFile(metaOf(base, space, id), 'utf8')) } catch { meta = {} }
-        const from = meta.lastSeq || 0
+        const from = isValidSeq(meta.lastSeq) ? meta.lastSeq : 0
         const fresh = list.slice().sort((a, b) => a.seq - b.seq)
         if (fresh.length > 0) {
           await fs.promises.mkdir(path.dirname(file), { recursive: true })

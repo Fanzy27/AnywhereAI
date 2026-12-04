@@ -154,18 +154,42 @@ struct AnywhereWidgetView: View {
         }
     }
 
+    private var todayYmd: String {
+        WidgetMarkdownParser.formatYmd(entry.date, offsetDays: 0)
+    }
+
+    private var visibleTodos: [WidgetTodoEntry] {
+        let today = todayYmd
+        return entry.snapshot.todos.filter { t in
+            let isOverdue = t.due.map { $0 < today } ?? (t.overdue == true)
+            return entry.config.includeOverdueTodos || !isOverdue
+        }
+    }
+
+    private var visibleEvents: [WidgetEventEntry] {
+        let today = todayYmd
+        return entry.snapshot.events.filter { ev in
+            let endDay = String((ev.end.isEmpty ? ev.start : ev.end).prefix(10))
+            return endDay.isEmpty || endDay >= today
+        }
+    }
+
     private var totalCount: Int {
         guard entry.snapshot.mode == "live", entry.config.isCategoryEnabled(entry.category) else { return 0 }
         switch entry.category {
-        case .todos: return entry.snapshot.todosTotalOpen
+        case .todos:
+            let dropped = max(0, entry.snapshot.todos.count - visibleTodos.count)
+            return max(0, entry.snapshot.todosTotalOpen - dropped)
         case .inbox: return entry.snapshot.inboxTotalCount
-        case .schedule: return entry.snapshot.eventsTotalCount
+        case .schedule:
+            let expired = max(0, entry.snapshot.events.count - visibleEvents.count)
+            return max(0, entry.snapshot.eventsTotalCount - expired)
         }
     }
 
     private var defaultDeepLink: URL {
         let s: String
-        if entry.snapshot.mode != "live" {
+        if entry.snapshot.mode != "live" || WidgetHubFetcher.isAuthError(activeErrorCode) {
             s = "anywhereai://open?page=settings&param=server"
         } else if !entry.config.isCategoryEnabled(entry.category) {
             s = "anywhereai://open?page=settings&param=widgets"
@@ -268,7 +292,8 @@ struct AnywhereWidgetView: View {
         } else {
             switch entry.category {
             case .todos:
-                let items = Array(entry.snapshot.todos.prefix(maxRows))
+                let items = Array(visibleTodos.prefix(maxRows))
+                let today = todayYmd
                 if items.isEmpty {
                     emptyState(entry.config.projectFilter.isEmpty
                         ? (zh ? "暂无未完成待办" : "No open todos")
@@ -276,10 +301,12 @@ struct AnywhereWidgetView: View {
                 } else {
                     VStack(alignment: .leading, spacing: 5) {
                         ForEach(items) { t in
+                            let isOverdue = t.due.map { $0 < today } ?? (t.overdue == true)
                             rowView(
-                                dotColor: t.overdue == true ? .red : (t.priority == "high" ? .orange : mutedText),
+                                dotColor: isOverdue ? .red : (t.priority == "high" ? .orange : mutedText),
                                 title: t.text,
-                                meta: todoMeta(t)
+                                meta: todoMeta(t, isOverdue: isOverdue),
+                                deepLink: t.deepLink
                             )
                         }
                     }
@@ -294,13 +321,14 @@ struct AnywhereWidgetView: View {
                             rowView(
                                 dotColor: it.urgency == "blocking" ? .red : .orange,
                                 title: it.title,
-                                meta: inboxMeta(it)
+                                meta: inboxMeta(it),
+                                deepLink: it.deepLink
                             )
                         }
                     }
                 }
             case .schedule:
-                let items = Array(entry.snapshot.events.prefix(maxRows))
+                let items = Array(visibleEvents.prefix(maxRows))
                 if items.isEmpty {
                     emptyState(entry.config.projectFilter.isEmpty
                         ? (zh ? "当前时间范围内暂无日程" : "No upcoming events")
@@ -311,7 +339,8 @@ struct AnywhereWidgetView: View {
                             rowView(
                                 dotColor: ev.ongoing == true ? .green : mutedText,
                                 title: ev.title,
-                                meta: eventMeta(ev)
+                                meta: eventMeta(ev),
+                                deepLink: ev.deepLink
                             )
                         }
                     }
@@ -320,8 +349,9 @@ struct AnywhereWidgetView: View {
         }
     }
 
-    private func rowView(dotColor: Color, title: String, meta: String) -> some View {
-        HStack(alignment: .top, spacing: 6) {
+    @ViewBuilder
+    private func rowView(dotColor: Color, title: String, meta: String, deepLink: String) -> some View {
+        let content = HStack(alignment: .top, spacing: 6) {
             Circle()
                 .fill(dotColor)
                 .frame(width: 6, height: 6)
@@ -339,6 +369,11 @@ struct AnywhereWidgetView: View {
                 }
             }
             Spacer(minLength: 0)
+        }
+        if family != .systemSmall, let url = URL(string: deepLink) {
+            Link(destination: url) { content }
+        } else {
+            content
         }
     }
 
@@ -369,10 +404,10 @@ struct AnywhereWidgetView: View {
         return zh ? "更新于 \(hm)" : "Updated \(hm)"
     }
 
-    private func todoMeta(_ t: WidgetTodoEntry) -> String {
+    private func todoMeta(_ t: WidgetTodoEntry, isOverdue: Bool) -> String {
         var parts: [String] = []
         if let due = t.due, !due.isEmpty {
-            parts.append(t.overdue == true ? (zh ? "已逾期 \(due)" : "Overdue \(due)") : due)
+            parts.append(isOverdue ? (zh ? "已逾期 \(due)" : "Overdue \(due)") : due)
         }
         if let proj = t.project, !proj.isEmpty { parts.append(proj) }
         return parts.joined(separator: " · ")
@@ -387,7 +422,7 @@ struct AnywhereWidgetView: View {
 
     private func eventMeta(_ e: WidgetEventEntry) -> String {
         let day = String(e.start.prefix(10))
-        let today = WidgetMarkdownParser.formatYmd(Date(), offsetDays: 0)
+        let today = todayYmd
         let dayPrefix = day == today ? (zh ? "今天" : "Today") : String(day.suffix(5))
         let timeStr: String
         if e.allDay == true {

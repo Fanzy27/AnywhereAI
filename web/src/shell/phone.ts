@@ -121,11 +121,16 @@ export function computeNativeKeyboardViewport(opts: {
   baseHeight: number
   keyboardHeight: number
 }): NativeKeyboardViewport {
-  const inner = Math.max(0, Math.round(opts.innerHeight))
-  const base = Math.max(inner, Math.round(opts.baseHeight))
-  const kb = Math.max(0, Math.round(opts.keyboardHeight))
+  const rawInner = Number.isFinite(opts.innerHeight) ? opts.innerHeight : 0
+  const rawBase = Number.isFinite(opts.baseHeight) ? opts.baseHeight : rawInner
+  const rawKb = Number.isFinite(opts.keyboardHeight) ? opts.keyboardHeight : 0
+  const inner = Math.max(0, Math.round(rawInner))
+  const base = Math.max(inner, Math.round(rawBase))
+  const kb = Math.max(0, Math.round(rawKb))
   const nativeShrink = Math.max(0, base - inner)
-  const extraInset = kb > 0 ? (nativeShrink >= 80 ? 0 : Math.max(0, kb - nativeShrink)) : 0
+  const rawExtra = kb > 0 ? (nativeShrink >= 80 ? 0 : Math.max(0, kb - nativeShrink)) : 0
+  const maxExtra = Math.max(0, inner - 200)
+  const extraInset = Math.min(rawExtra, maxExtra)
   const viewportHeight = Math.max(200, inner - extraInset)
   return { viewportHeight, extraInset, open: kb > 0 }
 }

@@ -43,7 +43,8 @@
 .pill-info { background: var(--surface-2); color: var(--text-2); }
 .pill-outline { background: transparent; border: 1px solid var(--line-strong); padding: 0 var(--s2); color: var(--text-2); }
 .badge { display: inline-flex; align-items: center; justify-content: center; min-width: 17px; height: 17px; padding: 0 5px; border-radius: var(--r-pill); font-size: 10.5px; font-weight: 400; background: var(--surface-3); color: var(--text-2); font-variant-numeric: tabular-nums; }
-.badge-alert { background: var(--terra); color: #ffffff; font-weight: 400; }   /* terracotta dot/count is reserved for BLOCKING items only */
+.badge-alert { background: var(--terra-ink); color: #ffffff; font-weight: 500; }   /* terracotta dot/count is reserved for BLOCKING items only */
+:root[data-theme="dark"] .badge-alert { background: var(--terra); color: #1d0e09; }
 .badge-count { background: var(--surface-3); color: var(--text); }
 
 /* ---------- Status dot (color + label are always paired by callers) ---------- */
@@ -99,7 +100,7 @@
 
 /* ---------- Kbd ---------- */
 .kbd { display: none; align-items: center; justify-content: center; min-width: 19px; height: 19px; padding: 0 5px; border-radius: 5px; border: 1px solid var(--line-strong); background: var(--surface-2); font-size: 10.5px; color: var(--text-2); font-family: var(--mono); }
-.btn-primary .kbd { border-color: rgba(255, 255, 255, 0.22); background: rgba(255, 255, 255, 0.14); color: var(--on-accent); }
+.btn-primary .kbd { border-color: color-mix(in srgb, var(--on-accent) 26%, transparent); background: color-mix(in srgb, var(--on-accent) 14%, transparent); color: var(--on-accent); }
 :is(button, a, .cmdk, .capture-cta):is(:hover, :focus-visible) > .kbd, .kbd-show .kbd, .kbd.kbd-always { display: inline-flex; align-items: center; justify-content: center; }
 @media (pointer: coarse) { .kbd, :is(button, a):hover > .kbd { display: none !important; } }
 
@@ -160,7 +161,7 @@ button.list-row:hover, a.list-row:hover { background: var(--surface-2); }
 .sheet-head h3 { font-size: var(--fs-lg); font-weight: 500; letter-spacing: -.012em; color: var(--text); }
 .sheet-head .icon-btn { width: 30px; height: 30px; border-radius: var(--r-pill); color: var(--text-3); }
 .sheet-head .icon-btn:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
-.sheet-body { overflow: auto; padding: 0 var(--modal-pad, 20px) var(--modal-pad, 20px); overscroll-behavior: contain; }
+.sheet-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 0 var(--modal-pad, 20px) var(--modal-pad, 20px); overscroll-behavior: contain; }
 .is-headless > .sheet-body { padding-top: var(--modal-pad, 20px); }
 .confirm-body { margin: 0 0 var(--s5); font-size: var(--fs-ui); line-height: 1.62; color: var(--text-2); }
 .confirm-actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--s2); }
@@ -262,7 +263,7 @@ button.list-row:hover, a.list-row:hover { background: var(--surface-2); }
 :root[data-theme="dark"] .toast button { color: var(--accent); }
 .toast-ok::before { content: "✓"; font-weight: 500; color: #7fc498; }
 :root[data-theme="dark"] .toast-ok::before { color: var(--ok); }
-.toast-danger { background: var(--danger, #c0392b); color: #fff; }
+.toast-danger { background: var(--danger, #c0392b); color: var(--on-danger); }
 :root[data-theme="dark"] .toast-danger { background: var(--danger); color: var(--on-danger); border-color: transparent; }
 :root[data-theme="dark"] .toast-danger button { color: var(--on-danger); }
 
@@ -732,6 +733,10 @@ button.list-row:hover, a.list-row:hover { background: var(--surface-2); }
   flex-direction: column;
   gap: 10px;
   padding: 12px 14px 14px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .ui-picker-sheet .ui-cal { padding: 4px 16px 14px; gap: 12px; }
 .ui-cal-quick {
@@ -832,17 +837,24 @@ button.list-row:hover, a.list-row:hover { background: var(--surface-2); }
   flex-direction: column;
   padding: 8px 12px 12px;
   gap: 10px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .ui-time-cols {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
+  flex: 1 1 auto;
+  min-height: 0;
 }
 .ui-time-col {
   display: flex;
   flex-direction: column;
   gap: 4px;
   min-width: 0;
+  min-height: 0;
 }
 .ui-time-col-head {
   text-align: center;

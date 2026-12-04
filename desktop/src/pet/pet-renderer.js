@@ -597,6 +597,13 @@
   /* =====================================================================
    * Render Scheme A: 4-Tab Integrated Panel (`viewMode === 'panel'`)
    * ===================================================================== */
+  function safePreviewDataUrl(raw) {
+    if (typeof raw !== 'string' || !raw) return ''
+    if (/^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(raw)) return raw
+    if (!bridge && /^data:image\/svg\+xml;utf8,[^"<>]+$/.test(raw)) return raw
+    return ''
+  }
+
   function renderAttachmentTray() {
     const el = $('pp-atts')
     if (pendingAttachments.length === 0) {
@@ -606,8 +613,9 @@
     }
     el.classList.remove('is-hidden')
     el.innerHTML = pendingAttachments.map((a, i) => {
-      const thumb = a.kind === 'image' && a.previewDataUrl
-        ? `<img class="att-thumb" src="${a.previewDataUrl}" alt="" />`
+      const safeSrc = a.kind === 'image' ? safePreviewDataUrl(a.previewDataUrl) : ''
+      const thumb = safeSrc
+        ? `<img class="att-thumb" src="${esc(safeSrc)}" alt="" />`
         : `<span class="att-icon">${a.kind === 'image' ? '🖼' : '📄'}</span>`
       const meta = [
         a.width && a.height ? `${a.width}×${a.height}` : '',

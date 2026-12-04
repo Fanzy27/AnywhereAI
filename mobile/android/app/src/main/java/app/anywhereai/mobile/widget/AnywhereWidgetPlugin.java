@@ -108,15 +108,19 @@ public class AnywhereWidgetPlugin extends Plugin {
                 WidgetConfig cfg = WidgetConfig.fromJsonString(configJson);
                 WidgetStore.saveConfig(app, cfg);
             }
+            WidgetSnapshot snap = snapshotJson != null ? WidgetSnapshot.fromJsonString(snapshotJson) : null;
+            boolean isLiveMode = snap != null && "live".equals(snap.mode);
             if (hubUrl != null && !hubUrl.isEmpty() && hubToken != null && !hubToken.isEmpty()) {
                 WidgetStore.saveCredentials(app, hubUrl, hubToken);
+            } else if (!isLiveMode) {
+                // Wipe stale encrypted credentials when web explicitly syncs a disconnected state.
+                WidgetStore.clearCredentials(app);
             }
             long syncedAt = System.currentTimeMillis();
-            if (snapshotJson != null) {
-                WidgetSnapshot snap = WidgetSnapshot.fromJsonString(snapshotJson);
+            if (snap != null) {
                 if (snap.generatedAt <= 0) snap.generatedAt = syncedAt;
                 syncedAt = snap.generatedAt;
-                WidgetStore.saveSnapshot(app, snap, "live".equals(snap.mode));
+                WidgetStore.saveSnapshot(app, snap, isLiveMode);
             }
 
             BaseAnywhereWidgetProvider.refreshAllWidgets(app, false);

@@ -109,6 +109,11 @@ const MIME_BY_EXT = Object.freeze({
 })
 
 const clamp = (v, min, max) => Math.max(min, Math.min(max, v))
+const clampCount = (v, max = 999999) => {
+  const n = Number(v)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return Math.min(max, Math.floor(n))
+}
 
 /**
  * Resolve the always-on-top window level for the desktop pet.
@@ -167,28 +172,37 @@ function defaultAnchorForWorkArea(wa) {
 function resolvePetDock(screenX, screenY, wa, opts = {}) {
   const edgeSnap = typeof opts.edgeSnap === 'number' ? opts.edgeSnap : 64
   const bottomSnap = typeof opts.bottomSnap === 'number' ? opts.bottomSnap : 58
-  const minX = wa.x + 68
-  const maxX = wa.x + wa.width - 68
-  const minY = wa.y + 84
-  const maxY = wa.y + wa.height - 84
+  const padX = Math.min(68, Math.floor(wa.width / 2))
+  const padY = Math.min(84, Math.floor(wa.height / 2))
+  const minX = wa.x + padX
+  const maxX = Math.max(minX, wa.x + wa.width - padX)
+  const minY = wa.y + padY
+  const maxY = Math.max(minY, wa.y + wa.height - padY)
 
   const dLeft = Math.abs(screenX - wa.x)
   const dRight = Math.abs(wa.x + wa.width - screenX)
   const dBottom = Math.abs(wa.y + wa.height - screenY)
 
   if (screenX <= wa.x + edgeSnap && dLeft <= dRight && dLeft <= dBottom + 16) {
-    return { dock: 'left', anchorX: Math.round(wa.x + 6), anchorY: Math.round(clamp(screenY, minY, maxY)) }
+    return { dock: 'left', anchorX: Math.round(wa.x + Math.min(6, Math.floor(wa.width / 2))), anchorY: Math.round(clamp(screenY, minY, maxY)) }
   }
   if (screenX >= wa.x + wa.width - edgeSnap && dRight < dLeft && dRight <= dBottom + 16) {
-    return { dock: 'right', anchorX: Math.round(wa.x + wa.width - 6), anchorY: Math.round(clamp(screenY, minY, maxY)) }
+    return { dock: 'right', anchorX: Math.round(wa.x + wa.width - Math.min(6, Math.floor(wa.width / 2))), anchorY: Math.round(clamp(screenY, minY, maxY)) }
   }
   if (screenY >= wa.y + wa.height - bottomSnap) {
     return { dock: 'bottom', anchorX: Math.round(clamp(screenX, minX, maxX)), anchorY: Math.round(wa.y + wa.height) }
   }
+  const freePadX = Math.min(92, Math.floor(wa.width / 2))
+  const freeMinX = wa.x + freePadX
+  const freeMaxX = Math.max(freeMinX, wa.x + wa.width - freePadX)
+  const freeTopPad = Math.min(92, Math.floor(wa.height / 2))
+  const freeBotPad = Math.min(40, Math.floor(wa.height / 2))
+  const freeMinY = wa.y + freeTopPad
+  const freeMaxY = Math.max(freeMinY, wa.y + wa.height - freeBotPad)
   return {
     dock: 'free',
-    anchorX: Math.round(clamp(screenX, wa.x + 92, wa.x + wa.width - 92)),
-    anchorY: Math.round(clamp(screenY, wa.y + 92, wa.y + wa.height - 40)),
+    anchorX: Math.round(clamp(screenX, freeMinX, freeMaxX)),
+    anchorY: Math.round(clamp(screenY, freeMinY, freeMaxY)),
   }
 }
 
@@ -427,10 +441,10 @@ function sanitizePetSnapshot(raw) {
     live: Boolean(s.live),
     petMood: moodList.has(s.petMood) ? s.petMood : 'idle',
     quietNow: Boolean(s.quietNow),
-    workingCount: Math.max(0, Number(s.workingCount) | 0),
-    waitingCount: Math.max(0, Number(s.waitingCount) | 0),
-    openTodoCount: Math.max(0, Number(s.openTodoCount) | 0),
-    todayEventCount: Math.max(0, Number(s.todayEventCount) | 0),
+    workingCount: clampCount(s.workingCount),
+    waitingCount: clampCount(s.waitingCount),
+    openTodoCount: clampCount(s.openTodoCount),
+    todayEventCount: clampCount(s.todayEventCount),
     chiefSessionId: cutStr(s.chiefSessionId, 160),
     chiefLabel: cutStr(s.chiefLabel, 60) || 'Anywhere',
     activeReplySessionId: cutStr(s.activeReplySessionId, 160),
@@ -560,11 +574,11 @@ function decodeXmlEntities(s) {
     if (low === 'apos') return "'"
     if (low.startsWith('#x')) {
       const cp = parseInt(low.slice(2), 16)
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : ''
+      return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : ''
     }
     if (low.startsWith('#')) {
       const cp = parseInt(low.slice(1), 10)
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : ''
+      return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : ''
     }
     return ''
   })
@@ -1404,15 +1418,25 @@ function createDesktopPetManager({
       return { ok: false, code: 'E_UNSUPPORTED' }
     }
     if (capturingScreen) return { ok: false, code: 'E_BUSY' }
+    if (MAC && typeof systemPreferences?.getMediaAccessStatus === 'function') {
+      try {
+        const perm = systemPreferences.getMediaAccessStatus('screen')
+        if (perm === 'denied' || perm === 'restricted') {
+          return { ok: false, code: 'E_PERMISSION' }
+        }
+      } catch { /* continue */ }
+    }
     capturingScreen = true
     const wasVisible = Boolean(petWin && !petWin.isDestroyed() && petWin.isVisible())
 
     try {
       const cursorPt = screen.getCursorScreenPoint?.() || { x: config.anchorX ?? 0, y: config.anchorY ?? 0 }
       const display = screen.getDisplayNearestPoint(cursorPt) || screen.getPrimaryDisplay()
+      const dispSize = display.size || display.bounds || { width: 1440, height: 900 }
+      const dispBounds = display.bounds || { x: 0, y: 0, width: dispSize.width, height: dispSize.height }
       const sf = Math.min(2, Math.max(1, display.scaleFactor || 1))
-      const rawW = Math.round(display.size.width * sf)
-      const rawH = Math.round(display.size.height * sf)
+      const rawW = Math.round(dispSize.width * sf)
+      const rawH = Math.round(dispSize.height * sf)
       const ratio = Math.min(1, 3840 / Math.max(1, rawW), 2160 / Math.max(1, rawH))
       const thumbW = Math.max(320, Math.round(rawW * ratio))
       const thumbH = Math.max(200, Math.round(rawH * ratio))
@@ -1442,9 +1466,16 @@ function createDesktopPetManager({
 
       return await new Promise((resolve) => {
         let settled = false
+        let readySent = false
+        const readyTimer = setTimeout(() => {
+          finish({ ok: false, code: 'E_CAPTURE_FAILED' })
+        }, 10_000)
+        readyTimer.unref?.()
+
         const finish = (result) => {
           if (settled) return
           settled = true
+          clearTimeout(readyTimer)
           ipcMain.removeListener('aa:pet-snip:ready', onReady)
           ipcMain.removeListener('aa:pet-snip:done', onDone)
           ipcMain.removeListener('aa:pet-snip:cancel', onCancel)
@@ -1456,7 +1487,9 @@ function createDesktopPetManager({
           Boolean(snipWin && !snipWin.isDestroyed() && ev.sender === snipWin.webContents && ev.senderFrame === snipWin.webContents.mainFrame)
 
         const onReady = (ev) => {
-          if (!trustedSnip(ev)) return
+          if (!trustedSnip(ev) || readySent) return
+          readySent = true
+          clearTimeout(readyTimer)
           snipWin.webContents.send('aa:pet-snip:init', {
             imageDataUrl,
             lang: lastSnapshot.lang,
@@ -1504,10 +1537,10 @@ function createDesktopPetManager({
         ipcMain.on('aa:pet-snip:cancel', onCancel)
 
         snipWin = new BrowserWindow({
-          x: display.bounds.x,
-          y: display.bounds.y,
-          width: display.bounds.width,
-          height: display.bounds.height,
+          x: dispBounds.x,
+          y: dispBounds.y,
+          width: dispBounds.width,
+          height: dispBounds.height,
           frame: false,
           transparent: false,
           backgroundColor: '#0f1118',
@@ -1531,9 +1564,12 @@ function createDesktopPetManager({
         try {
           if (MAC) snipWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true })
           snipWin.setAlwaysOnTop(true, 'screen-saver', 2)
+          snipWin.setBounds(dispBounds, false)
         } catch { /* ignore */ }
         snipWin.webContents.on('will-navigate', (ev) => ev.preventDefault())
         snipWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+        snipWin.webContents.once('did-fail-load', () => finish({ ok: false, code: 'E_CAPTURE_FAILED' }))
+        snipWin.webContents.once('render-process-gone', () => finish({ ok: false, code: 'E_CAPTURE_FAILED' }))
         snipWin.on('closed', () => finish({ ok: false, canceled: true }))
         snipWin.loadFile(path.join(__dirname, 'pet', 'snip.html'))
       })
@@ -1582,28 +1618,33 @@ function createDesktopPetManager({
   }
 
   // ---------- Main-window IPC (`window.aaPet`) ----------
-  ipcMain.handle('aa:pet:status', (e) => {
+  const registeredHandles = []
+  const registeredOns = []
+  const addHandle = (ch, fn) => { ipcMain.handle(ch, fn); registeredHandles.push(ch) }
+  const addOn = (ch, fn) => { ipcMain.on(ch, fn); registeredOns.push([ch, fn]) }
+
+  addHandle('aa:pet:status', (e) => {
     trusted(e)
     return { ok: true, value: { ...config } }
   })
 
-  ipcMain.handle('aa:pet:configure', (e, patch) => {
+  addHandle('aa:pet:configure', (e, patch) => {
     trusted(e)
     return { ok: true, value: configure(patch) }
   })
 
-  ipcMain.handle('aa:pet:reset-position', (e) => {
+  addHandle('aa:pet:reset-position', (e) => {
     trusted(e)
     return { ok: true, value: resetPosition() }
   })
 
-  ipcMain.on('aa:pet:sync', (e, rawSnapshot) => {
+  addOn('aa:pet:sync', (e, rawSnapshot) => {
     try { trusted(e) } catch { return }
     lastSnapshot = sanitizePetSnapshot(rawSnapshot)
     pushSnapshotToPet()
   })
 
-  ipcMain.on('aa:pet:result', (e, rawResult) => {
+  addOn('aa:pet:result', (e, rawResult) => {
     try { trusted(e) } catch { return }
     if (!petWin || petWin.isDestroyed()) return
     const res = rawResult && typeof rawResult === 'object' ? {
@@ -1616,7 +1657,7 @@ function createDesktopPetManager({
   })
 
   // ---------- Pet-window IPC (`window.aaPetWindow`) ----------
-  ipcMain.on('aa:pet-win:ready', (e) => {
+  addOn('aa:pet-win:ready', (e) => {
     try { trustedPet(e) } catch { return }
     if (isMainWindowActive(getMainWindow?.())) {
       clearAlertUnsuppressTimer()
@@ -1626,18 +1667,18 @@ function createDesktopPetManager({
     pushSnapshotToPet()
   })
 
-  ipcMain.on('aa:pet-win:interactive', (e, on) => {
+  addOn('aa:pet-win:interactive', (e, on) => {
     try { trustedPet(e) } catch { return }
     if (viewMode === 'idle' || viewMode === 'panel' || dragOffset) { setIgnoreMouse(false); return }
     setIgnoreMouse(!on)
   })
 
-  ipcMain.on('aa:pet-win:keep-open', (e, keep) => {
+  addOn('aa:pet-win:keep-open', (e, keep) => {
     try { trustedPet(e) } catch { return }
     keepPanelOpen = Boolean(keep)
   })
 
-  ipcMain.on('aa:pet-win:mode', (e, opts) => {
+  addOn('aa:pet-win:mode', (e, opts) => {
     try { trustedPet(e) } catch { return }
     const raw = opts?.mode === 'spotlight' ? 'panel' : opts?.mode
     let nextMode = VALID_MODES.has(raw) ? raw : 'idle'
@@ -1673,24 +1714,24 @@ function createDesktopPetManager({
     }
   })
 
-  ipcMain.handle('aa:pet-win:capture-screen', async (e) => {
+  addHandle('aa:pet-win:capture-screen', async (e) => {
     trustedPet(e)
     return runScreenCapture()
   })
 
-  ipcMain.on('aa:pet-win:open-screen-permissions', (e) => {
+  addOn('aa:pet-win:open-screen-permissions', (e) => {
     try { trustedPet(e) } catch { return }
     if (MAC && shell && typeof shell.openExternal === 'function') {
       try { void shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture') } catch { /* ignore */ }
     }
   })
 
-  ipcMain.handle('aa:pet-win:pick-files', async (e) => {
+  addHandle('aa:pet-win:pick-files', async (e) => {
     trustedPet(e)
     return runPickFiles()
   })
 
-  ipcMain.handle('aa:pet-win:read-clipboard', async (e) => {
+  addHandle('aa:pet-win:read-clipboard', async (e) => {
     trustedPet(e)
     panelFocusGraceUntil = Math.max(panelFocusGraceUntil, Date.now() + 600)
     const res = await readClipboardAttachments({ clipboard, nativeImage })
@@ -1700,21 +1741,21 @@ function createDesktopPetManager({
     }
   })
 
-  ipcMain.on('aa:pet-win:copy-text', (e, text) => {
+  addOn('aa:pet-win:copy-text', (e, text) => {
     try { trustedPet(e) } catch { return }
     if (typeof text === 'string' && text.length > 0 && text.length <= 2000000 && clipboard?.writeText) {
       try { void clipboard.writeText(text) } catch { /* ignore */ }
     }
   })
 
-  ipcMain.handle('aa:pet-win:read-dropped-files', (e, payload) => {
+  addHandle('aa:pet-win:read-dropped-files', (e, payload) => {
     trustedPet(e)
     panelFocusGraceUntil = Math.max(panelFocusGraceUntil, Date.now() + 800)
     const { files, skippedTooLarge, skippedNonFiles } = readLocalFilesSafe(payload?.paths, { nativeImage })
     return { ok: files.length > 0 || skippedTooLarge > 0 || skippedNonFiles > 0, files, skippedTooLarge, skippedNonFiles }
   })
 
-  ipcMain.on('aa:pet-win:drag-start', (e, pt) => {
+  addOn('aa:pet-win:drag-start', (e, pt) => {
     try { trustedPet(e) } catch { return }
     if (!petWin || petWin.isDestroyed()) return
     const sx = Number(pt?.screenX), sy = Number(pt?.screenY)
@@ -1729,7 +1770,7 @@ function createDesktopPetManager({
     setIgnoreMouse(false)
   })
 
-  ipcMain.on('aa:pet-win:drag-move', (e, pt) => {
+  addOn('aa:pet-win:drag-move', (e, pt) => {
     try { trustedPet(e) } catch { return }
     if (!petWin || petWin.isDestroyed() || !dragOffset) return
     const sx = Number(pt?.screenX), sy = Number(pt?.screenY)
@@ -1737,17 +1778,19 @@ function createDesktopPetManager({
     const rawAx = sx - dragOffset.dx
     const rawAy = sy - dragOffset.dy
     const wa = getWorkAreaForPoint(sx, sy)
-    const preview = resolvePetDock(rawAx, rawAy, wa)
-    config = { ...config, dock: preview.dock, anchorX: Math.round(rawAx), anchorY: Math.round(rawAy) }
+    const clampedAx = clamp(rawAx, wa.x, wa.x + wa.width)
+    const clampedAy = clamp(rawAy, wa.y, wa.y + wa.height)
+    const preview = resolvePetDock(clampedAx, clampedAy, wa)
+    config = { ...config, dock: preview.dock, anchorX: Math.round(clampedAx), anchorY: Math.round(clampedAy) }
     const spec = COMPACT_SIZE[preview.dock]
-    const wx = Math.round(rawAx - spec.localX)
-    const wy = Math.round(rawAy - spec.localY)
+    const wx = clamp(Math.round(clampedAx - spec.localX), wa.x, Math.max(wa.x, wa.x + wa.width - spec.width))
+    const wy = clamp(Math.round(clampedAy - spec.localY), wa.y, Math.max(wa.y, wa.y + wa.height - spec.height + 12))
     lastLayout = {
       bounds: { x: wx, y: wy, width: spec.width, height: spec.height },
-      anchorX: Math.round(rawAx),
-      anchorY: Math.round(rawAy),
-      localX: spec.localX,
-      localY: spec.localY,
+      anchorX: Math.round(clampedAx),
+      anchorY: Math.round(clampedAy),
+      localX: Math.round(clampedAx - wx),
+      localY: Math.round(clampedAy - wy),
       dock: preview.dock,
       panelSide: preview.dock === 'left' ? 'right' : preview.dock === 'right' ? 'left' : 'above',
       viewMode: 'idle',
@@ -1756,7 +1799,7 @@ function createDesktopPetManager({
     pushStateToPet()
   })
 
-  ipcMain.on('aa:pet-win:drag-end', (e, pt) => {
+  addOn('aa:pet-win:drag-end', (e, pt) => {
     try { trustedPet(e) } catch { return }
     if (!dragOffset) return
     const sx = Number(pt?.screenX), sy = Number(pt?.screenY)
@@ -1771,7 +1814,7 @@ function createDesktopPetManager({
     broadcastConfigToMain()
   })
 
-  ipcMain.on('aa:pet-win:action', (e, rawAction) => {
+  addOn('aa:pet-win:action', (e, rawAction) => {
     try { trustedPet(e) } catch { return }
     const action = sanitizePetAction(rawAction)
     if (!action) return
@@ -1862,6 +1905,12 @@ function createDesktopPetManager({
     shutdown: () => {
       disposed = true
       clearAlertUnsuppressTimer()
+      for (const ch of registeredHandles.splice(0)) {
+        try { ipcMain.removeHandler?.(ch) } catch { /* ignore */ }
+      }
+      for (const [ch, fn] of registeredOns.splice(0)) {
+        try { ipcMain.removeListener?.(ch, fn) } catch { /* ignore */ }
+      }
       if (displayListenersAttached && screen?.removeListener) {
         screen.removeListener('display-metrics-changed', onDisplayChange)
         screen.removeListener('display-added', onDisplayChange)

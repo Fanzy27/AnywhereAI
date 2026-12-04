@@ -7,19 +7,38 @@
  */
 'use strict'
 
-function isAllowedAudioRequest({ wc, win, details, origin, isAppUrl }) {
+function isOwnedMainFrame({ wc, win, details, origin, isAppUrl }) {
   if (!wc || !win || (typeof win.isDestroyed === 'function' && win.isDestroyed())) return false
   if (wc !== win.webContents) return false
   if (details && details.isMainFrame === false) return false
   const url = (details && details.requestingUrl) || origin || (typeof wc.getURL === 'function' ? wc.getURL() : '')
   if (!url || !isAppUrl(url)) return false
+  return true
+}
+
+function isAllowedAudioRequest({ wc, win, details, origin, isAppUrl }) {
+  if (!isOwnedMainFrame({ wc, win, details, origin, isAppUrl })) return false
   if (details && Array.isArray(details.mediaTypes)) {
-    return details.mediaTypes.length === 1 && details.mediaTypes[0] === 'audio'
+    const uniq = [...new Set(details.mediaTypes)]
+    return uniq.length === 1 && uniq[0] === 'audio'
   }
   if (details && typeof details.mediaType === 'string') {
     return details.mediaType === 'audio'
   }
   return false
+}
+
+const MAC_MIC_SETTINGS_URL = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone'
+const pendingMicPrompts = new WeakMap()
+
+function openMicPrivacySettings({ shell, platform = process.platform }) {
+  if (platform !== 'darwin' || !shell || typeof shell.openExternal !== 'function') return false
+  try {
+    void shell.openExternal(MAC_MIC_SETTINGS_URL)
+    return true
+  } catch {
+    return false
+  }
 }
 
 function getMicPermissionStatus({ systemPreferences, platform = process.platform }) {
@@ -35,23 +54,43 @@ function getMicPermissionStatus({ systemPreferences, platform = process.platform
   }
 }
 
-async function requestMicPermission({ systemPreferences, platform = process.platform }) {
+async function requestMicPermission({ systemPreferences, platform = process.platform, shell, openSettingsOnDenied = false }) {
   if (platform !== 'darwin') return { granted: true, status: 'granted' }
   const current = getMicPermissionStatus({ systemPreferences, platform })
   if (current === 'granted') return { granted: true, status: 'granted' }
-  if (current === 'denied' || current === 'restricted') return { granted: false, status: current }
-  try {
-    const granted = Boolean(await systemPreferences?.askForMediaAccess?.('microphone'))
-    return { granted, status: granted ? 'granted' : getMicPermissionStatus({ systemPreferences, platform }) }
-  } catch {
-    return { granted: false, status: getMicPermissionStatus({ systemPreferences, platform }) }
+  if (current === 'denied' || current === 'restricted') {
+    if (openSettingsOnDenied) {
+      const openedSettings = openMicPrivacySettings({ shell, platform })
+      return { granted: false, status: current, openedSettings }
+    }
+    return { granted: false, status: current }
   }
+  const cacheKey = systemPreferences && typeof systemPreferences === 'object' ? systemPreferences : null
+  if (cacheKey && pendingMicPrompts.has(cacheKey)) {
+    return pendingMicPrompts.get(cacheKey)
+  }
+  const promptPromise = (async () => {
+    try {
+      const granted = Boolean(await systemPreferences?.askForMediaAccess?.('microphone'))
+      return { granted, status: granted ? 'granted' : getMicPermissionStatus({ systemPreferences, platform }) }
+    } catch {
+      return { granted: false, status: getMicPermissionStatus({ systemPreferences, platform }) }
+    } finally {
+      if (cacheKey && pendingMicPrompts.get(cacheKey) === promptPromise) {
+        pendingMicPrompts.delete(cacheKey)
+      }
+    }
+  })()
+  if (cacheKey) pendingMicPrompts.set(cacheKey, promptPromise)
+  return promptPromise
 }
 
 function installMicrophonePermissions({ session, getWindow, isAppUrl, systemPreferences, platform = process.platform }) {
   if (typeof session.setPermissionCheckHandler === 'function') {
     session.setPermissionCheckHandler((wc, permission, requestingOrigin, details) => {
-      if (permission === 'notifications' || permission === 'clipboard-sanitized-write') return true
+      if (permission === 'notifications' || permission === 'clipboard-sanitized-write') {
+        return isOwnedMainFrame({ wc, win: getWindow(), details, origin: requestingOrigin, isAppUrl })
+      }
       if (permission !== 'media') return false
       const allowed = isAllowedAudioRequest({ wc, win: getWindow(), details, origin: requestingOrigin, isAppUrl })
       if (!allowed) return false
@@ -62,7 +101,7 @@ function installMicrophonePermissions({ session, getWindow, isAppUrl, systemPref
   if (typeof session.setPermissionRequestHandler === 'function') {
     session.setPermissionRequestHandler((wc, permission, callback, details) => {
       if (permission === 'notifications' || permission === 'clipboard-sanitized-write') {
-        callback(true)
+        callback(isOwnedMainFrame({ wc, win: getWindow(), details, origin: details?.requestingUrl, isAppUrl }))
         return
       }
       if (permission !== 'media') {
@@ -87,8 +126,10 @@ function installMicrophonePermissions({ session, getWindow, isAppUrl, systemPref
 }
 
 module.exports = {
+  isOwnedMainFrame,
   isAllowedAudioRequest,
   getMicPermissionStatus,
   requestMicPermission,
+  openMicPrivacySettings,
   installMicrophonePermissions,
 }

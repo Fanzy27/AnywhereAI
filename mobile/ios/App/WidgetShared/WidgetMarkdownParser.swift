@@ -239,7 +239,7 @@ public enum WidgetMarkdownParser {
             else if let mapped = projectPathByTitle[lower] { resolvedProjPath = mapped }
         }
 
-        let encoded = docPath.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? docPath
+        let encoded = encodeQueryValue(docPath)
         return WidgetTodoEntry(
             id: id,
             text: text,
@@ -299,7 +299,7 @@ public enum WidgetMarkdownParser {
         let status = commentBody.contains("status=cancelled")
             ? "cancelled"
             : (commentBody.contains("status=pending") ? "pending" : "confirmed")
-        let encodedId = id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? id
+        let encodedId = encodeQueryValue(id)
         return WidgetEventEntry(
             id: id,
             title: title,
@@ -428,6 +428,14 @@ public enum WidgetMarkdownParser {
     }
 
     // MARK: - Helpers
+
+    private static let queryValueAllowed = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
+
+    private static func encodeQueryValue(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? value
+    }
 
     private static func isHtmlDoc(_ path: String) -> Bool {
         let low = path.lowercased()

@@ -132,6 +132,8 @@
     })
   }
 
+  const SAFE_HASH_RE = /^#\/[^\s\x00-\x1f]{0,480}$/
+
   function renderRichInline(container, fallbackText, parts, itemId) {
     if (!Array.isArray(parts) || parts.length === 0) {
       container.textContent = fallbackText || ''
@@ -140,7 +142,7 @@
     container.replaceChildren()
     for (const part of parts) {
       if (!part || typeof part.t !== 'string' || !part.t) continue
-      if (typeof part.h === 'string' && part.h.startsWith('#/')) {
+      if (typeof part.h === 'string' && SAFE_HASH_RE.test(part.h)) {
         const a = document.createElement('a')
         a.className = 'inline-doc-link'
         a.href = part.h
@@ -188,9 +190,10 @@
       } else {
         alertMorePill.classList.add('is-hidden')
       }
+      const hasBody = Boolean(item.body || (Array.isArray(item.bodyParts) && item.bodyParts.length > 0))
       renderRichInline(alertTitle, item.title || 'AnywhereAI', item.titleParts, item.id)
       renderRichInline(alertSnippet, item.body || '', item.bodyParts, item.id)
-      alertSnippet.classList.toggle('is-hidden', !item.body)
+      alertSnippet.classList.toggle('is-hidden', !hasBody)
       alertMeta.textContent = item.meta || ''
       alertMeta.classList.toggle('is-hidden', !item.meta)
 
@@ -342,10 +345,10 @@
           renderRichInline(titleEl, item.title || 'AnywhereAI', item.titleParts, item.id)
           content.append(metaRow, titleEl)
 
-          if (item.body) {
+          if (item.body || (Array.isArray(item.bodyParts) && item.bodyParts.length > 0)) {
             const snip = document.createElement('div')
             snip.className = 'item-snippet clamp-2'
-            renderRichInline(snip, item.body, item.bodyParts, item.id)
+            renderRichInline(snip, item.body || '', item.bodyParts, item.id)
             content.appendChild(snip)
           }
 

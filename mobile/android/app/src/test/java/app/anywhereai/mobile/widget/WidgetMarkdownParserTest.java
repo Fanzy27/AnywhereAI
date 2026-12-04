@@ -10,6 +10,7 @@ import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.TimeZone;
 
 import app.anywhereai.mobile.widget.WidgetMarkdownParser.RawDoc;
 import app.anywhereai.mobile.widget.WidgetModels.WidgetConfig;
@@ -109,5 +110,60 @@ public class WidgetMarkdownParserTest {
                 snap.inbox.stream().anyMatch(i -> "conf:cf_1".equals(i.id) && !i.title.contains("私密对话")));
         assertFalse("Pending task candidate must be excluded",
                 snap.inbox.stream().anyMatch(i -> "cand:cd_skip".equals(i.id)));
+    }
+
+    @Test
+    public void formatsInboxCreatedAtInUtcRegardlessOfDeviceTimezone() {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
+            // 1704067200000L == 2024-01-01T00:00:00Z
+            JsonObject liveInbox = JsonParser.parseString(
+                    "{\"items\":[{\"sessionId\":\"ses_tz\",\"requestId\":\"req_tz\",\"kind\":\"approval\",\"action\":\"UTC Check\",\"askedAt\":1704067200000}]}"
+            ).getAsJsonObject();
+            WidgetSnapshot snap = WidgetMarkdownParser.buildFromHubPayloads(
+                    Arrays.asList(),
+                    liveInbox,
+                    null,
+                    WidgetConfig.defaults(),
+                    "en",
+                    "light",
+                    "https://hub.example.com",
+                    WidgetModels.SOURCE_BACKGROUND,
+                    new Date(1704067200000L)
+            );
+            assertEquals(1, snap.inbox.size());
+            assertEquals("2024-01-01T00:00:00Z", snap.inbox.get(0).createdAt);
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
+    public void sanitizesWidgetDeepLinkAllowList() {
+        assertEquals(
+                "anywhereai://open?page=docs&param=projects%2Falpha",
+                WidgetModels.sanitizeWidgetDeepLink("anywhereai://open?page=docs&param=projects%2Falpha", WidgetModels.CAT_TODOS)
+        );
+        assertEquals(
+                "anywhereai://open?page=settings&param=server",
+                WidgetModels.sanitizeWidgetDeepLink("anywhereai://open?page=settings&param=server", WidgetModels.CAT_INBOX)
+        );
+        assertEquals(
+                "anywhereai://open?page=today",
+                WidgetModels.sanitizeWidgetDeepLink("https://evil.example/phish", WidgetModels.CAT_TODOS)
+        );
+        assertEquals(
+                "anywhereai://open?page=inbox",
+                WidgetModels.sanitizeWidgetDeepLink("anywhereai://connect?url=https://evil.example&token=leak", WidgetModels.CAT_INBOX)
+        );
+        assertEquals(
+                "anywhereai://open?page=calendar",
+                WidgetModels.sanitizeWidgetDeepLink("anywhereai://open?page=unknown", WidgetModels.CAT_SCHEDULE)
+        );
+        assertEquals(
+                "anywhereai://open?page=today",
+                WidgetModels.sanitizeWidgetDeepLink(null, WidgetModels.CAT_TODOS)
+        );
     }
 }

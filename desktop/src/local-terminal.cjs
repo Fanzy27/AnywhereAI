@@ -31,14 +31,19 @@ function shellArgsFor(shell, platform = process.platform) {
 }
 
 function resolveTerminalCwd(inputCwd, home = os.homedir()) {
-  if (typeof inputCwd !== 'string' || !inputCwd.trim()) return home
+  if (typeof inputCwd !== 'string' || !inputCwd.trim() || inputCwd.includes('\0')) return home
   const trimmed = inputCwd.trim()
   const expanded = trimmed === '~'
     ? home
     : (trimmed.startsWith('~/') || trimmed.startsWith('~\\'))
       ? path.join(home, trimmed.slice(2))
       : trimmed
-  return path.isAbsolute(expanded) && fs.existsSync(expanded) ? expanded : home
+  if (!path.isAbsolute(expanded)) return home
+  try {
+    return fs.statSync(expanded).isDirectory() ? expanded : home
+  } catch {
+    return home
+  }
 }
 
 function fallbackAgentSearchDirs(home, env, platform) {
@@ -133,21 +138,41 @@ function buildLocalTerminalEnv({
   return env
 }
 
+let searchDirsCache = null
+
 async function resolveNodeSearchDirs(app, home, basePath) {
+  const key = `${app?.isPackaged ? '1' : '0'}\0${home}\0${basePath}`
+  const now = Date.now()
+  if (searchDirsCache && searchDirsCache.key === key && now - searchDirsCache.at < 30_000) {
+    return searchDirsCache.dirs
+  }
   try {
     const entry = nodeDist(process.resourcesPath, app.isPackaged)
     if (!fs.existsSync(entry)) return []
     const mod = await loadNodePackage(entry)
     if (typeof mod?.getSearchDirs !== 'function') return []
-    return mod.getSearchDirs(home, { basePath, includeShellPath: true, existingOnly: true })
+    const dirs = await mod.getSearchDirs(home, { basePath, includeShellPath: true, existingOnly: true })
+    searchDirsCache = { key, at: Date.now(), dirs }
+    return dirs
   } catch {
     return []
   }
 }
 
+const MAX_TERMINALS = 16
+const MAX_TERMINAL_INPUT_CHARS = 1_048_576
+
+function clampInt(val, min, max, fallback) {
+  const n = Number(val)
+  if (!Number.isFinite(n)) return fallback
+  return Math.max(min, Math.min(max, Math.trunc(n)))
+}
+
 function registerLocalTerminal({ ipcMain, trusted, app, getWindow }) {
   const pty = loadPty(app)
   const records = new Map() // id -> { proc, owner, sender }
+  const watchedSenders = new WeakSet()
+  let quitting = false
   const reply = async (fn) => { try { return { ok: true, value: await fn() } } catch (e) { const code = typeof e?.code === 'string' && /^E_[A-Z_]+$/.test(e.code) ? e.code : 'E_TERMINAL_FAILED'; return { ok: false, error: { code } } } }
   const owner = (event, id) => {
     const r = records.get(String(id))
@@ -166,43 +191,67 @@ function registerLocalTerminal({ ipcMain, trusted, app, getWindow }) {
     return reply(async () => {
       if (!pty) throw Object.assign(new Error('E_TERMINAL_UNAVAILABLE'), { code: 'E_TERMINAL_UNAVAILABLE' })
       const id = String(input?.id ?? '')
-      const cols = Math.max(10, Math.min(500, Number(input?.cols) || 80))
-      const rows = Math.max(2, Math.min(300, Number(input?.rows) || 24))
+      const cols = clampInt(input?.cols, 10, 500, 80)
+      const rows = clampInt(input?.rows, 2, 300, 24)
       if (!/^[A-Za-z0-9_.:-]{1,120}$/.test(id)) throw Object.assign(new Error('E_VALIDATION'), { code: 'E_VALIDATION' })
+      const existing = records.get(id)
+      if (!existing && records.size >= MAX_TERMINALS) {
+        throw Object.assign(new Error('E_TERMINAL_LIMIT'), { code: 'E_TERMINAL_LIMIT' })
+      }
       const home = typeof app?.getPath === 'function' ? app.getPath('home') : os.homedir()
       const cwd = resolveTerminalCwd(input?.cwd, home)
       const shell = shellFor()
       const shellArgs = shellArgsFor(shell)
       const pathKey = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH'
       const extraDirs = await resolveNodeSearchDirs(app, home, process.env[pathKey] ?? '')
+      if (quitting || event.sender.isDestroyed?.()) {
+        throw Object.assign(new Error('E_TERMINAL_FAILED'), { code: 'E_TERMINAL_FAILED' })
+      }
+      if (records.has(id)) dispose(id)
+      else if (records.size >= MAX_TERMINALS) {
+        throw Object.assign(new Error('E_TERMINAL_LIMIT'), { code: 'E_TERMINAL_LIMIT' })
+      }
       const env = buildLocalTerminalEnv({ baseEnv: process.env, home, extraDirs })
       const proc = pty.spawn(shell, shellArgs, { name: 'xterm-256color', cols, rows, cwd, env, encoding: 'utf8' })
       const record = { proc, owner: event.sender.id, sender: event.sender }
       records.set(id, record)
       proc.onData((data) => { try { if (!event.sender.isDestroyed()) event.sender.send('aa:terminal:data', { id, data }) } catch { /* window gone */ } })
       proc.onExit(({ exitCode, signal }) => {
-        records.delete(id)
+        if (records.get(id) === record) records.delete(id)
         try { if (!event.sender.isDestroyed()) event.sender.send('aa:terminal:exit', { id, exitCode, ...(signal ? { signal } : {}) }) } catch { /* window gone */ }
       })
-      event.sender.once('destroyed', () => { for (const [key, r] of records) if (r.owner === event.sender.id) dispose(key) })
+      if (!watchedSenders.has(event.sender)) {
+        watchedSenders.add(event.sender)
+        event.sender.once('destroyed', () => { for (const [key, r] of [...records.entries()]) if (r.owner === event.sender.id) dispose(key) })
+      }
       return { terminalId: id, pid: proc.pid, shell, cwd, cols, rows }
     })
   })
   ipcMain.handle('aa:terminal:input', (event, input) => {
     trusted(event)
-    return reply(() => { const r = owner(event, input?.id); r.proc.write(String(input?.data ?? '')); return { accepted: true } })
+    return reply(() => {
+      const r = owner(event, input?.id)
+      const data = String(input?.data ?? '')
+      if (data.length > MAX_TERMINAL_INPUT_CHARS) throw Object.assign(new Error('E_VALIDATION'), { code: 'E_VALIDATION' })
+      r.proc.write(data)
+      return { accepted: true }
+    })
   })
   ipcMain.handle('aa:terminal:resize', (event, input) => {
     trusted(event)
-    return reply(() => { const r = owner(event, input?.id); r.proc.resize(Math.max(10, Math.min(500, Number(input?.cols) || 80)), Math.max(2, Math.min(300, Number(input?.rows) || 24))); return { accepted: true } })
+    return reply(() => {
+      const r = owner(event, input?.id)
+      r.proc.resize(clampInt(input?.cols, 10, 500, 80), clampInt(input?.rows, 2, 300, 24))
+      return { accepted: true }
+    })
   })
   ipcMain.handle('aa:terminal:close', (event, input) => {
     trusted(event)
     return reply(() => { owner(event, input?.id); dispose(input.id); return { closed: true } })
   })
   // Window/main shutdown: never leave child shells behind.
-  app.on('before-quit', () => { for (const id of [...records.keys()]) dispose(id) })
-  return { disposeAll: () => { for (const id of [...records.keys()]) dispose(id) } }
+  app.on('before-quit', () => { quitting = true; for (const id of [...records.keys()]) dispose(id) })
+  return { disposeAll: () => { quitting = true; for (const id of [...records.keys()]) dispose(id) } }
 }
 
 module.exports = { registerLocalTerminal, buildLocalTerminalEnv, shellFor, shellArgsFor, resolveTerminalCwd }

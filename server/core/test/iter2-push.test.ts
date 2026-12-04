@@ -85,8 +85,11 @@ let mockPushUrl: string
 let mockPushServer: ReturnType<typeof createServer>
 let capturedPushes: CapturedPush[] = []
 let nextPushStatus = 201
+let prevAllowLoopback: string | undefined
 
 before(async () => {
+  prevAllowLoopback = process.env['AA_PUSH_ALLOW_LOOPBACK']
+  process.env['AA_PUSH_ALLOW_LOOPBACK'] = 'true'
   tmpDir = realpathSync(mkdtempSync(join(tmpdir(), 'aa-push-test-')))
   mockPushServer = createServer((req: IncomingMessage, res) => {
     const chunks: Buffer[] = []
@@ -112,6 +115,8 @@ before(async () => {
 })
 
 after(async () => {
+  if (prevAllowLoopback === undefined) delete process.env['AA_PUSH_ALLOW_LOOPBACK']
+  else process.env['AA_PUSH_ALLOW_LOOPBACK'] = prevAllowLoopback
   await env.close()
   await new Promise<void>((resolve) => mockPushServer.close(() => resolve()))
   rmSync(tmpDir, { recursive: true, force: true })

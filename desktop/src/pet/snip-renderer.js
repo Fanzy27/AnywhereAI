@@ -12,6 +12,22 @@
   let pendingCrop = null
   let start = null
   let rect = { x: 0, y: 0, w: 0, h: 0 }
+  let settled = false
+  let loadFailed = false
+
+  function safeCancel() {
+    if (settled) return
+    settled = true
+    pendingCrop = null
+    start = null
+    api?.cancel?.()
+  }
+
+  function clampCoord(val, max) {
+    const n = Number(val)
+    if (!Number.isFinite(n)) return 0
+    return Math.max(0, Math.min(max, n))
+  }
 
   function applyLang(lang) {
     if (lang === 'en') {
@@ -24,24 +40,37 @@
   }
 
   function loadImage(dataUrl) {
+    loadFailed = false
     bgImg.onload = () => {
       if (!sourceImg && bgImg.naturalWidth > 0 && bgImg.naturalHeight > 0) {
         sourceImg = bgImg
-        if (pendingCrop) {
+        if (pendingCrop && !settled) {
           const c = pendingCrop
           pendingCrop = null
           cropAndSubmit(c.rx, c.ry, c.rw, c.rh)
         }
       }
     }
+    bgImg.onerror = () => {
+      if (!sourceImg) {
+        loadFailed = true
+        safeCancel()
+      }
+    }
     bgImg.src = dataUrl
     const img = new Image()
     img.onload = () => {
       sourceImg = img
-      if (pendingCrop) {
+      if (pendingCrop && !settled) {
         const c = pendingCrop
         pendingCrop = null
         cropAndSubmit(c.rx, c.ry, c.rw, c.rh)
+      }
+    }
+    img.onerror = () => {
+      if (!sourceImg) {
+        loadFailed = true
+        safeCancel()
       }
     }
     img.src = dataUrl
@@ -60,24 +89,36 @@
   }
 
   function cropAndSubmit(rx, ry, rw, rh) {
+    if (settled) return
     const img = sourceImg || (bgImg && bgImg.naturalWidth > 0 ? bgImg : null)
     if (!img || !img.naturalWidth || !img.naturalHeight) {
-      if (bgImg && bgImg.src) {
+      if (!loadFailed && bgImg && bgImg.src) {
         pendingCrop = { rx, ry, rw, rh }
         return
       }
-      api?.cancel?.()
+      safeCancel()
       return
     }
+    settled = true
     const vw = Math.max(1, window.innerWidth)
     const vh = Math.max(1, window.innerHeight)
-    const sxRatio = img.naturalWidth / vw
-    const syRatio = img.naturalHeight / vh
+    // Match `#bg-img { object-fit: cover; }` centered scaling so cropped pixels align with the crosshair even when
+    // the OS constrains the overlay height (e.g. menu bar / notch aspect mismatch).
+    const scale = Math.max(vw / img.naturalWidth, vh / img.naturalHeight)
+    const renderW = img.naturalWidth * scale
+    const renderH = img.naturalHeight * scale
+    const offsetX = (renderW - vw) / 2
+    const offsetY = (renderH - vh) / 2
 
-    let cx = Math.max(0, Math.round(rx * sxRatio))
-    let cy = Math.max(0, Math.round(ry * syRatio))
-    let cw = Math.max(1, Math.round(rw * sxRatio))
-    let ch = Math.max(1, Math.round(rh * syRatio))
+    const safeRx = clampCoord(rx, vw)
+    const safeRy = clampCoord(ry, vh)
+    const safeRw = Math.max(1, Math.min(vw - safeRx, Number(rw) || vw))
+    const safeRh = Math.max(1, Math.min(vh - safeRy, Number(rh) || vh))
+
+    let cx = Math.max(0, Math.min(img.naturalWidth - 1, Math.round((safeRx + offsetX) / scale)))
+    let cy = Math.max(0, Math.min(img.naturalHeight - 1, Math.round((safeRy + offsetY) / scale)))
+    let cw = Math.max(1, Math.round(safeRw / scale))
+    let ch = Math.max(1, Math.round(safeRh / scale))
     if (cx + cw > img.naturalWidth) cw = Math.max(1, img.naturalWidth - cx)
     if (cy + ch > img.naturalHeight) ch = Math.max(1, img.naturalHeight - cy)
 
@@ -95,30 +136,32 @@
     const dataUrl = encodeCanvasSafe(canvas)
     api?.submit?.({
       dataUrl,
-      width: Math.round(rw),
-      height: Math.round(rh),
+      width: Math.round(safeRw),
+      height: Math.round(safeRh),
     })
   }
 
   cancelBtn.addEventListener('pointerdown', (e) => { e.stopPropagation() })
-  cancelBtn.addEventListener('click', (e) => { e.stopPropagation(); api?.cancel?.() })
+  cancelBtn.addEventListener('click', (e) => { e.stopPropagation(); safeCancel() })
 
   window.addEventListener('contextmenu', (e) => {
     e.preventDefault()
-    api?.cancel?.()
+    safeCancel()
   })
 
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       e.preventDefault()
-      api?.cancel?.()
+      safeCancel()
     }
   })
 
   window.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0) return
-    start = { x: e.clientX, y: e.clientY }
-    rect = { x: e.clientX, y: e.clientY, w: 0, h: 0 }
+    if (settled || e.button !== 0) return
+    const x = clampCoord(e.clientX, window.innerWidth)
+    const y = clampCoord(e.clientY, window.innerHeight)
+    start = { x, y }
+    rect = { x, y, w: 0, h: 0 }
     scrim.style.background = 'transparent'
     sel.style.display = 'block'
     sel.style.left = rect.x + 'px'
@@ -129,11 +172,13 @@
   })
 
   window.addEventListener('pointermove', (e) => {
-    if (!start) return
-    const x = Math.min(start.x, e.clientX)
-    const y = Math.min(start.y, e.clientY)
-    const w = Math.abs(e.clientX - start.x)
-    const h = Math.abs(e.clientY - start.y)
+    if (settled || !start) return
+    const curX = clampCoord(e.clientX, window.innerWidth)
+    const curY = clampCoord(e.clientY, window.innerHeight)
+    const x = Math.min(start.x, curX)
+    const y = Math.min(start.y, curY)
+    const w = Math.abs(curX - start.x)
+    const h = Math.abs(curY - start.y)
     rect = { x, y, w, h }
     sel.style.left = x + 'px'
     sel.style.top = y + 'px'
@@ -144,7 +189,7 @@
   })
 
   window.addEventListener('pointerup', (e) => {
-    if (!start || e.button !== 0) return
+    if (settled || !start || e.button !== 0) return
     const cur = rect
     start = null
     if (cur.w >= 14 && cur.h >= 14) {
