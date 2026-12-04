@@ -22,7 +22,7 @@ import type { Config } from '../config.ts'
 import type { Db } from '../db/pool.ts'
 import type { SecretVault } from './secrets.ts'
 import type { SourceProviderType, SourceSubject } from './types.ts'
-import { fetchSignal, safeErrMsg, str } from './connectors/types.ts'
+import { fetchSignal, parseRetryAfterMs, safeErrMsg, str } from './connectors/types.ts'
 
 export const OAUTH_PROVIDERS = ['google', 'microsoft', 'slack', 'feishu', 'lark', 'discord'] as const
 export type OAuthProviderId = (typeof OAUTH_PROVIDERS)[number]
@@ -301,7 +301,7 @@ export class OAuthAppConfigStore {
     const res = await this.db.query<OAuthAppRow>(
       `SELECT provider, client_id, client_secret_enc, extra_config, extra_secret_enc FROM oauth_app_configs`,
     )
-    const byId = new Map<string, OAuthAppRow>(res.rows.map((r) => [r.provider, r]))
+    const byId = new Map<string, OAuthAppRow>(res.rows.map((r: OAuthAppRow) => [r.provider, r]))
     return OAUTH_PROVIDERS.map((id) => {
       const spec = OAUTH_SPECS[id]
       const row = byId.get(id)
@@ -421,6 +421,20 @@ export async function refreshOAuthToken(opts: {
     }
     if (!res.ok || (data.code !== undefined && data.code !== 0) || !data.access_token) {
       const code = data.error || String(data.code ?? res.status)
+      const isTransient =
+        res.status === 429 ||
+        res.status >= 500 ||
+        data.code === 99991400 ||
+        data.error === 'temporarily_unavailable' ||
+        data.error === 'server_error'
+      if (isTransient) {
+        const retryAfterMs = parseRetryAfterMs(res.headers)
+        throw new ProtocolError(
+          'E_CONNECTOR_UNAVAILABLE',
+          `Feishu OAuth refresh temporarily unavailable (${code})`,
+          retryAfterMs !== null ? { retryAfterMs } : undefined,
+        )
+      }
       throw new ProtocolError('E_CONNECTOR_AUTH', `Feishu OAuth refresh failed (${code})`)
     }
     return {
@@ -459,6 +473,20 @@ export async function refreshOAuthToken(opts: {
   const refreshToken = data.authed_user?.refresh_token || data.refresh_token
   const expiresIn = data.authed_user?.expires_in ?? data.expires_in
   if (!res.ok || data.error || data.ok === false || !accessToken) {
+    const isTransient =
+      res.status === 429 ||
+      res.status >= 500 ||
+      data.error === 'temporarily_unavailable' ||
+      data.error === 'server_error' ||
+      data.error === 'ratelimited'
+    if (isTransient) {
+      const retryAfterMs = parseRetryAfterMs(res.headers)
+      throw new ProtocolError(
+        'E_CONNECTOR_UNAVAILABLE',
+        `${opts.provider} OAuth token refresh temporarily unavailable (${data.error || `HTTP ${res.status}`})`,
+        retryAfterMs !== null ? { retryAfterMs } : undefined,
+      )
+    }
     throw new ProtocolError(
       'E_CONNECTOR_AUTH',
       `${opts.provider} OAuth token refresh failed (${data.error || `HTTP ${res.status}`})`,
@@ -800,7 +828,7 @@ export function renderOAuthCallbackHtml(opts: {
     sessionId: opts.sessionId,
     provider: opts.provider,
     ok: opts.ok,
-  })
+  }).replace(/</g, '\\u003c')
   return `<!doctype html>
 <html lang="zh-CN">
 <head>

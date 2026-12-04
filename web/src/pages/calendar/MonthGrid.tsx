@@ -1,5 +1,5 @@
 // Desktop month view: a plain CSS-grid of days with up to 3 event chips per day.
-import { NOW } from '../../data/mock'
+import { NOW } from '../../lib/clock'
 import { useLang, useT } from '../../lib/i18n'
 import { cx } from '../../ui'
 import { addDays, hm, onDay, sameDay, type Item } from './cal-utils'

@@ -87,8 +87,9 @@ export interface VaultOverview {
 
 /** Zone of a path for policy purposes (design §12.2). */
 export function zoneOf(path: string): 'journal' | 'knowledge' | 'inbox' | 'project' | 'people' | 'calendar' | 'areas' | 'other' | 'system' {
-  const root = path.split('/')[0] ?? ''
-  if (root === 'system' || path === 'AGENTS.md') return 'system'
+  const norm = path.trim().replace(/^(?:\.\/|\/)+/, '').toLowerCase()
+  const root = norm.split('/')[0] ?? ''
+  if (root === 'system' || norm === 'agents.md' || norm === 'agents') return 'system'
   if (root === 'journal') return 'journal'
   if (root === 'knowledge' || root === 'research' || root === 'notes') return 'knowledge'
   if (root === 'inbox') return 'inbox'
@@ -551,7 +552,7 @@ export async function buildVaultOverview(q: DocQ, opts: VaultOverviewOpts = {}):
     text,
     chars: text.length,
     hash: createHash('sha256').update(text).digest('hex').slice(0, 16),
-    truncated: text.includes('未展开') || text.includes('已截断'),
+    truncated: text.includes('未展开') || text.includes('已截断') || text.includes('已按预算压缩'),
     counts: { dirs: s.dirs.length, docs: userDocs.length, todoDocs: s.todoDocs.length, openTodos },
   }
 }

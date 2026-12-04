@@ -5,7 +5,7 @@ export function Sources() {
     <Page
       go={(page, param) => {
         window.location.hash =
-          '#/' + page + (param ? '/' + encodeURIComponent(param) : '')
+          '#/' + page + (param ? '/' + encodeURIComponent(param).replace(/%2F/g, '/') : '')
       }}
     />
   )

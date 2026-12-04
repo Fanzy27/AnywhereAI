@@ -18,11 +18,15 @@ import {
   type NormalizedEvent,
   clampText,
   fetchSignal,
+  isRetryableHttpStatus,
   num,
+  parseRetryAfterMs,
+  retryAfterOf,
   safeErrMsg,
   sleepAbortable,
   str,
   toIsoMs,
+  waitTransientRetry,
 } from './types.ts'
 
 // ── Minimal protobuf Frame codec for Feishu WebSocket long-connection (larksuite/oapi-sdk-go v3) ────
@@ -231,6 +235,15 @@ interface FeishuChatItem {
   chat_mode?: string
 }
 
+const FEISHU_AUTH_CODES = new Set([
+  10003, 10014, 20001, 20003, 20004, 20026, 20037, 20038, 20064, 20065, 20073,
+  99991663, 99991668, 99991677,
+])
+
+function isFeishuAuthCode(code: number | undefined): boolean {
+  return typeof code === 'number' && FEISHU_AUTH_CODES.has(code)
+}
+
 async function listFeishuChats(
   baseUrl: string,
   token: string,
@@ -242,21 +255,50 @@ async function listFeishuChats(
   for (let page = 0; page < 10; page++) {
     const q = new URLSearchParams({ page_size: '100' })
     if (pageToken) q.set('page_token', pageToken)
-    const res = await fetchFn(`${baseUrl}/open-apis/im/v1/chats?${q}`, {
-      headers: { Authorization: `Bearer ${token}` },
-      signal: fetchSignal(signal, 12_000),
-    })
-    if (res.status === 401 || res.status === 403) {
-      throw new ProtocolError('E_CONNECTOR_AUTH', 'Feishu token lacks im:chat permission or expired')
-    }
-    if (!res.ok) throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `Feishu list chats HTTP ${res.status}`)
-    const data = (await res.json()) as {
+    let data: {
       code?: number
       msg?: string
       data?: { items?: FeishuChatItem[]; has_more?: boolean; page_token?: string }
+    } | null = null
+    for (let attempt = 0; ; attempt++) {
+      const res = await fetchFn(`${baseUrl}/open-apis/im/v1/chats?${q}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: fetchSignal(signal, 12_000),
+      })
+      if (res.status === 401 || res.status === 403) {
+        throw new ProtocolError('E_CONNECTOR_AUTH', 'Feishu token lacks im:chat permission or expired')
+      }
+      if (isRetryableHttpStatus(res.status)) {
+        const retryAfterMs = parseRetryAfterMs(res.headers)
+        if (attempt < 2 && (await waitTransientRetry(attempt, retryAfterMs, signal))) continue
+        throw new ProtocolError(
+          'E_CONNECTOR_UNAVAILABLE',
+          `Feishu list chats HTTP ${res.status}`,
+          retryAfterMs !== null ? { retryAfterMs } : undefined,
+        )
+      }
+      if (!res.ok) throw await feishuApiFailure(res, 'list chats')
+      data = (await res.json()) as {
+        code?: number
+        msg?: string
+        data?: { items?: FeishuChatItem[]; has_more?: boolean; page_token?: string }
+      }
+      if (data.code === 99991400) {
+        const retryAfterMs = parseRetryAfterMs(res.headers)
+        if (attempt < 2 && (await waitTransientRetry(attempt, retryAfterMs, signal))) continue
+        throw new ProtocolError(
+          'E_CONNECTOR_UNAVAILABLE',
+          data.msg || 'Feishu rate limited (99991400)',
+          retryAfterMs !== null ? { retryAfterMs } : undefined,
+        )
+      }
+      break
     }
-    if (data.code !== 0) {
-      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', data.msg || `Feishu chats error ${data.code}`)
+    if (!data || data.code !== 0) {
+      if (isFeishuAuthCode(data?.code)) {
+        throw new ProtocolError('E_CONNECTOR_AUTH', data?.msg || `Feishu auth error ${data?.code}`)
+      }
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', data?.msg || `Feishu chats error ${data?.code}`)
     }
     for (const c of data.data?.items ?? []) {
       if (!c.chat_id) continue
@@ -278,7 +320,7 @@ export function extractFeishuMessageText(msgType: string | undefined, rawContent
   let parsed: Record<string, unknown> | null = null
   try {
     const v = JSON.parse(rawContent)
-    if (v && typeof v === 'object') parsed = v as Record<string, unknown>
+    if (v && typeof v === 'object' && !Array.isArray(v)) parsed = v as Record<string, unknown>
   } catch {
     return clampText(rawContent)
   }
@@ -287,7 +329,21 @@ export function extractFeishuMessageText(msgType: string | undefined, rawContent
     case 'text':
       return clampText(str(parsed.text))
     case 'post': {
-      const root = (parsed.zh_cn || parsed.en_us || parsed) as { title?: string; content?: unknown[][] }
+      let root = (parsed.zh_cn || parsed.en_us || (Array.isArray(parsed.content) || typeof parsed.title === 'string' ? parsed : null)) as
+        | { title?: string; content?: unknown[][] }
+        | null
+      if (!root) {
+        for (const v of Object.values(parsed)) {
+          if (v && typeof v === 'object' && !Array.isArray(v)) {
+            const cand = v as { title?: string; content?: unknown[][] }
+            if (Array.isArray(cand.content) || typeof cand.title === 'string') {
+              root = cand
+              break
+            }
+          }
+        }
+      }
+      root = root ?? (parsed as { title?: string; content?: unknown[][] })
       const lines: string[] = []
       if (typeof root.title === 'string' && root.title.trim()) lines.push(root.title.trim())
       if (Array.isArray(root.content)) {
@@ -317,8 +373,8 @@ export function extractFeishuMessageText(msgType: string | undefined, rawContent
         const o = x as Record<string, unknown>
         if (typeof o.text === 'string' && o.text.trim()) bits.push(o.text.trim())
         if (typeof o.content === 'string' && o.content.trim()) bits.push(o.content.trim())
-        for (const [k, v] of Object.entries(o)) {
-          if (k !== 'text' && k !== 'content' && typeof v === 'object') walk(v)
+        for (const v of Object.values(o)) {
+          if (v && typeof v === 'object') walk(v)
         }
       }
       walk(elems)
@@ -373,6 +429,9 @@ async function feishuApiFailure(res: { status: number; json(): Promise<unknown> 
   if (code === 230002) {
     return new ProtocolError('E_CONNECTOR_CONFIG', '应用机器人不在目标群里：请先把该飞书应用机器人拉进目标群聊后再同步')
   }
+  if (isFeishuAuthCode(code)) {
+    return new ProtocolError('E_CONNECTOR_AUTH', `Feishu ${what} auth error (${code}${msg ? `: ${msg}` : ''})`)
+  }
   if (res.status === 401 || res.status === 403) {
     return new ProtocolError('E_CONNECTOR_AUTH', `Feishu ${what} unauthorized (HTTP ${res.status}${code ? ` / ${code}` : ''})`)
   }
@@ -404,23 +463,52 @@ async function pullChatMessages(
     // The history API expects a bounded window; without end_time some tenants reject the ascending query.
     q.set('end_time', String(Math.floor(Date.now() / 1000) + 60))
     if (pageToken) q.set('page_token', pageToken)
-    const res = await fetchFn(`${baseUrl}/open-apis/im/v1/messages?${q}`, {
-      headers: { Authorization: `Bearer ${token}` },
-      signal: fetchSignal(signal, 15_000),
-    })
-    if (res.status === 401 || res.status === 403) {
-      throw await feishuApiFailure(res, 'message read')
-    }
-    if (!res.ok) {
-      throw await feishuApiFailure(res, 'messages')
-    }
-    const data = (await res.json()) as {
+    let data: {
       code?: number
       msg?: string
       data?: { items?: FeishuMsgItem[]; has_more?: boolean; page_token?: string }
+    } | null = null
+    for (let attempt = 0; ; attempt++) {
+      const res = await fetchFn(`${baseUrl}/open-apis/im/v1/messages?${q}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: fetchSignal(signal, 15_000),
+      })
+      if (res.status === 401 || res.status === 403) {
+        throw await feishuApiFailure(res, 'message read')
+      }
+      if (isRetryableHttpStatus(res.status)) {
+        const retryAfterMs = parseRetryAfterMs(res.headers)
+        if (attempt < 2 && (await waitTransientRetry(attempt, retryAfterMs, signal))) continue
+        throw new ProtocolError(
+          'E_CONNECTOR_UNAVAILABLE',
+          `Feishu messages HTTP ${res.status}`,
+          retryAfterMs !== null ? { retryAfterMs } : undefined,
+        )
+      }
+      if (!res.ok) {
+        throw await feishuApiFailure(res, 'messages')
+      }
+      data = (await res.json()) as {
+        code?: number
+        msg?: string
+        data?: { items?: FeishuMsgItem[]; has_more?: boolean; page_token?: string }
+      }
+      if (data.code === 99991400) {
+        const retryAfterMs = parseRetryAfterMs(res.headers)
+        if (attempt < 2 && (await waitTransientRetry(attempt, retryAfterMs, signal))) continue
+        throw new ProtocolError(
+          'E_CONNECTOR_UNAVAILABLE',
+          data.msg || 'Feishu messages rate limited (99991400)',
+          retryAfterMs !== null ? { retryAfterMs } : undefined,
+        )
+      }
+      break
     }
-    if (data.code !== 0) {
-      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', data.msg || `Feishu messages error ${data.code}`)
+    if (!data || data.code !== 0) {
+      if (isFeishuAuthCode(data?.code)) {
+        throw new ProtocolError('E_CONNECTOR_AUTH', data?.msg || `Feishu messages auth error ${data?.code}`)
+      }
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', data?.msg || `Feishu messages error ${data?.code}`)
     }
     for (const m of data.data?.items ?? []) {
       if (m.deleted) continue
@@ -506,6 +594,7 @@ function parseFeishuWsEvent(
   } catch {
     return null
   }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null
   if (obj.header?.event_type !== 'im.message.receive_v1') return null
   const msg = obj.event?.message
   if (!msg?.message_id || !msg?.chat_id) return null
@@ -555,7 +644,8 @@ export async function resolveFeishuToken(
   const oauthClientSecret = str(secret.oauthClientSecret)
 
   if (userToken || refreshToken) {
-    const needsRefresh = !userToken || (expiresAt > 0 && Date.now() >= expiresAt - 120_000)
+    const refreshBufferMs = onRefresh ? 120_000 : 0
+    const needsRefresh = !userToken || (expiresAt > 0 && Date.now() >= expiresAt - refreshBufferMs)
     if (!needsRefresh && userToken) return userToken
     if (refreshToken && oauthClientId && oauthClientSecret) {
       const provider = str(config.region) === 'lark' || str(config.oauthProvider) === 'lark' ? 'lark' : 'feishu'
@@ -618,7 +708,18 @@ async function runFeishuRestSync(ctx: ConnectorRuntimeCtx): Promise<ConnectorSyn
   for (const target of enabledTargets) {
     if (ctx.signal.aborted) break
     try {
-      const pulled = await pullChatMessages(baseUrl, token, target, cursors[target.id] ?? defaultStartSec, ctx.signal, ctx.fetchFn)
+      let pulled: { events: NormalizedEvent[]; maxSec: string | undefined }
+      try {
+        pulled = await pullChatMessages(baseUrl, token, target, cursors[target.id] ?? defaultStartSec, ctx.signal, ctx.fetchFn)
+      } catch (err) {
+        if (err instanceof ProtocolError && err.code === 'E_CONNECTOR_AUTH' && str(ctx.secret.refreshToken)) {
+          ctx.secret.expiresAt = 1
+          token = await resolveFeishuToken(ctx.config, ctx.secret, ctx.signal, ctx.fetchFn, onRefresh)
+          pulled = await pullChatMessages(baseUrl, token, target, cursors[target.id] ?? defaultStartSec, ctx.signal, ctx.fetchFn)
+        } else {
+          throw err
+        }
+      }
       allEvents.push(...pulled.events)
       if (pulled.maxSec) cursors[target.id] = pulled.maxSec
     } catch (err) {
@@ -659,7 +760,7 @@ export const feishuConnector: CloudConnector = {
       }
     }
     try {
-      const token = userToken || (await getTenantToken(baseUrl, appId, appSecret, undefined, fetchFn)).token
+      const token = await resolveFeishuToken(config, { ...secret }, undefined, fetchFn)
       const subjects = await listFeishuChats(baseUrl, token, undefined, fetchFn)
       return {
         ok: true,
@@ -723,7 +824,7 @@ export const feishuConnector: CloudConnector = {
         const code = err instanceof ProtocolError ? err.code : 'E_CONNECTOR_UNAVAILABLE'
         await ctx.heartbeat('error', code, msg)
         await ctx.setStatus('error', msg)
-        await sleepAbortable(backoffMs, ctx.signal)
+        await sleepAbortable(Math.max(backoffMs, retryAfterOf(err) ?? 0), ctx.signal)
         backoffMs = Math.min(backoffMs * 2, 30_000)
         continue
       }
@@ -785,57 +886,74 @@ export const feishuConnector: CloudConnector = {
 
           ws.addEventListener('message', (ev) => {
             void (async () => {
-              const start = Date.now()
-              const raw = ev.data instanceof ArrayBuffer
-                ? new Uint8Array(ev.data)
-                : ev.data instanceof Uint8Array
-                  ? ev.data
-                  : null
-              if (!raw) return
-              const frame = decodeFeishuFrame(raw)
-              if (frame.method === 0) return // control pong
+              try {
+                const start = Date.now()
+                const raw = ev.data instanceof ArrayBuffer
+                  ? new Uint8Array(ev.data)
+                  : ev.data instanceof Uint8Array
+                    ? ev.data
+                    : null
+                if (!raw) return
+                const frame = decodeFeishuFrame(raw)
+                if (frame.method === 0) return // control pong
 
-              const msgType = headerOf(frame, 'type')
-              if (msgType !== 'event') return
+                const msgType = headerOf(frame, 'type')
+                if (msgType !== 'event') return
 
-              // Reassemble multi-part frames when sum > 1
-              const msgId = headerOf(frame, 'message_id') || String(frame.seqId)
-              const sum = Math.max(Number(headerOf(frame, 'sum') || 1), 1)
-              const partSeq = Math.max(Number(headerOf(frame, 'seq') || 0), 0)
-              let payload = frame.payload
-              if (sum > 1) {
-                let entry = fragments.get(msgId)
-                if (!entry) {
-                  entry = { sum, parts: new Map(), createdAt: Date.now() }
-                  fragments.set(msgId, entry)
+                // Reassemble multi-part frames when sum > 1 (evict stale incomplete fragments > 60s)
+                const msgId = headerOf(frame, 'message_id') || String(frame.seqId)
+                const sum = Math.max(Number(headerOf(frame, 'sum') || 1), 1)
+                const partSeq = Math.max(Number(headerOf(frame, 'seq') || 0), 0)
+                let payload = frame.payload
+                if (sum > 1) {
+                  for (const [k, v] of fragments) {
+                    if (start - v.createdAt > 60_000) fragments.delete(k)
+                  }
+                  let entry = fragments.get(msgId)
+                  if (!entry) {
+                    entry = { sum, parts: new Map(), createdAt: start }
+                    fragments.set(msgId, entry)
+                  }
+                  entry.parts.set(partSeq, frame.payload)
+                  if (entry.parts.size < sum) return
+                  const chunks: Uint8Array[] = []
+                  for (let i = 0; i < sum; i++) chunks.push(entry.parts.get(i) ?? new Uint8Array(0))
+                  payload = Buffer.concat(chunks)
+                  fragments.delete(msgId)
                 }
-                entry.parts.set(partSeq, frame.payload)
-                if (entry.parts.size < sum) return
-                const chunks: Uint8Array[] = []
-                for (let i = 0; i < sum; i++) chunks.push(entry.parts.get(i) ?? new Uint8Array(0))
-                payload = Buffer.concat(chunks)
-                fragments.delete(msgId)
-              }
 
-              // Always acknowledge within 3s per Feishu protocol
-              const ack = encodeFeishuFrame({
-                seqId: frame.seqId,
-                logId: frame.logId,
-                service: frame.service,
-                method: frame.method,
-                headers: [...frame.headers, ['biz_rt', String(Date.now() - start)]],
-                payload: Buffer.from(JSON.stringify({ code: 200, headers: null, data: null }), 'utf8'),
-              })
-              if (ws.readyState === WebSocket.OPEN) ws.send(ack)
-
-              const parsed = parseFeishuWsEvent(payload, labelLookup)
-              if (parsed) {
-                labelLookup.set(parsed.subject.id, parsed.subject)
-                await ctx.publishCatalog([parsed.subject]).catch(() => {})
-                await ctx.ingest([parsed.event]).catch((e) => {
-                  ctx.log.warn({ sourceId: ctx.sourceId, err: safeErrMsg(e) }, 'feishu ws ingest error')
+                // Always acknowledge within 3s per Feishu protocol
+                const ack = encodeFeishuFrame({
+                  seqId: frame.seqId,
+                  logId: frame.logId,
+                  service: frame.service,
+                  method: frame.method,
+                  headers: [...frame.headers, ['biz_rt', String(Date.now() - start)]],
+                  payload: Buffer.from(JSON.stringify({ code: 200, headers: null, data: null }), 'utf8'),
                 })
-                await ctx.saveState({ lastSyncAt: Date.now(), status: 'connected', message: null }).catch(() => {})
+                if (ws.readyState === WebSocket.OPEN) ws.send(ack)
+
+                const parsed = parseFeishuWsEvent(payload, labelLookup)
+                if (parsed) {
+                  labelLookup.set(parsed.subject.id, parsed.subject)
+                  await ctx.publishCatalog([parsed.subject]).catch(() => {})
+                  await ctx.ingest([parsed.event]).catch((e) => {
+                    ctx.log.warn({ sourceId: ctx.sourceId, err: safeErrMsg(e) }, 'feishu ws ingest error')
+                  })
+                  const evSec = Math.floor(Date.parse(parsed.event.occurredAt) / 1000)
+                  const prevSec = Number(ctx.state.cursors?.[parsed.subject.id] || '0')
+                  const cursorsPatch = Number.isFinite(evSec) && evSec > prevSec
+                    ? { [parsed.subject.id]: String(evSec) }
+                    : undefined
+                  await ctx.saveState({
+                    ...(cursorsPatch ? { cursors: cursorsPatch } : {}),
+                    lastSyncAt: Date.now(),
+                    status: 'connected',
+                    message: null,
+                  }).catch(() => {})
+                }
+              } catch (err) {
+                ctx.log.warn({ sourceId: ctx.sourceId, err: safeErrMsg(err) }, 'feishu ws frame handling error')
               }
             })()
           })

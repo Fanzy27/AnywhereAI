@@ -23,15 +23,22 @@ export class LlmError extends Error {
   constructor(code: string, message: string, retryable: boolean) { super(message); this.name = 'LlmError'; this.code = code; this.retryable = retryable }
 }
 
-const stripFences = (s: string): string => {
-  const m = /```(?:json)?\s*([\s\S]*?)```/.exec(s)
-  return (m?.[1] ?? s).trim()
+const stripOuterFence = (s: string): string => {
+  const trimmed = s.trim()
+  const m = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(trimmed)
+  return m?.[1] !== undefined ? m[1].trim() : trimmed
 }
 
 /** First balanced JSON object/array inside arbitrary text (models occasionally add a sentence around the JSON). */
 export function extractJson(text: string): unknown {
-  const s = stripFences(text)
-  try { return JSON.parse(s) } catch { /* fall through */ }
+  const trimmed = text.trim()
+  if (trimmed === '') throw new LlmError('E_INTERNAL', 'model reply contains no JSON', true)
+  // Try raw JSON first so markdown code fences (` ``` `) embedded inside JSON string values are never mangled.
+  try { return JSON.parse(trimmed) } catch { /* fall through */ }
+  const s = stripOuterFence(trimmed)
+  if (s !== trimmed) {
+    try { return JSON.parse(s) } catch { /* fall through */ }
+  }
   const start = s.search(/[[{]/)
   if (start < 0) throw new LlmError('E_INTERNAL', 'model reply contains no JSON', true)
   const open = s[start] as string
@@ -42,7 +49,16 @@ export function extractJson(text: string): unknown {
     if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; continue }
     if (ch === '"') { inStr = true; continue }
     if (ch === open) depth++
-    else if (ch === close) { depth--; if (depth === 0) return JSON.parse(s.slice(start, i + 1)) }
+    else if (ch === close) {
+      depth--
+      if (depth === 0) {
+        try {
+          return JSON.parse(s.slice(start, i + 1))
+        } catch (e) {
+          throw new LlmError('E_INTERNAL', `invalid JSON in model reply: ${(e as Error).message}`, true)
+        }
+      }
+    }
   }
   throw new LlmError('E_INTERNAL', 'unterminated JSON in model reply', true)
 }
@@ -72,28 +88,37 @@ export class LlmClient {
     const model = o.model ?? this.model
     const ac = new AbortController()
     const timer = setTimeout(() => ac.abort(), this.timeoutMs)
-    let res: Response
+    let payload: { choices?: { message?: { content?: unknown }; finish_reason?: unknown }[]; usage?: { prompt_tokens?: number; completion_tokens?: number }; model?: string } | null
     try {
-      res = await this.f(`${this.baseUrl}/chat/completions`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${this.apiKey}` },
-        body: JSON.stringify({
-          model, messages, temperature: o.temperature ?? 0.1, max_tokens: o.maxTokens ?? this.maxTokens,
-          response_format: { type: 'json_object' },
-        }),
-        signal: ac.signal,
-      })
-    } catch (e) {
+      let res: Response
+      try {
+        res = await this.f(`${this.baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${this.apiKey}` },
+          body: JSON.stringify({
+            model, messages, temperature: o.temperature ?? 0.1, max_tokens: o.maxTokens ?? this.maxTokens,
+            response_format: { type: 'json_object' },
+          }),
+          signal: ac.signal,
+        })
+      } catch (e) {
+        const aborted = (e as Error).name === 'AbortError' || ac.signal.aborted
+        throw new LlmError(aborted ? 'E_TIMEOUT' : 'E_ANALYSIS_UNAVAILABLE', aborted ? 'model call timed out' : `model transport failed: ${(e as Error).message}`, true)
+      }
+      if (!res.ok) {
+        const body = await res.text().catch(() => '')
+        throw new LlmError('E_ANALYSIS_UNAVAILABLE', `model HTTP ${String(res.status)}${body ? ': ' + body.slice(0, 300) : ''}`, res.status === 408 || res.status === 429 || res.status >= 500)
+      }
+      try {
+        payload = (await res.json()) as { choices?: { message?: { content?: unknown }; finish_reason?: unknown }[]; usage?: { prompt_tokens?: number; completion_tokens?: number }; model?: string } | null
+      } catch (e) {
+        const aborted = (e as Error).name === 'AbortError' || ac.signal.aborted
+        if (aborted) throw new LlmError('E_TIMEOUT', 'model call timed out while reading response body', true)
+        payload = null
+      }
+    } finally {
       clearTimeout(timer)
-      const aborted = (e as Error).name === 'AbortError'
-      throw new LlmError(aborted ? 'E_TIMEOUT' : 'E_ANALYSIS_UNAVAILABLE', aborted ? 'model call timed out' : `model transport failed: ${(e as Error).message}`, true)
     }
-    clearTimeout(timer)
-    if (!res.ok) {
-      const body = await res.text().catch(() => '')
-      throw new LlmError('E_ANALYSIS_UNAVAILABLE', `model HTTP ${String(res.status)}${body ? ': ' + body.slice(0, 300) : ''}`, res.status === 429 || res.status >= 500)
-    }
-    const payload = (await res.json().catch(() => null)) as { choices?: { message?: { content?: unknown }; finish_reason?: unknown }[]; usage?: { prompt_tokens?: number; completion_tokens?: number }; model?: string } | null
     const choice = payload?.choices?.[0]
     const finishReason = typeof choice?.finish_reason === 'string' ? choice.finish_reason : undefined
     const content = choice?.message?.content

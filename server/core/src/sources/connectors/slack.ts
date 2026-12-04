@@ -15,11 +15,15 @@ import {
   type NormalizedEvent,
   clampText,
   fetchSignal,
+  isRetryableHttpStatus,
   num,
+  parseRetryAfterMs,
+  retryAfterOf,
   safeErrMsg,
   sleepAbortable,
   str,
   toIsoMs,
+  waitTransientRetry,
 } from './types.ts'
 
 const DEFAULT_SLACK_API = 'https://slack.com/api'
@@ -41,30 +45,50 @@ async function slackApi<T extends { ok?: boolean; error?: string }>(
     httpMethod === 'GET' && params
       ? `${apiBase}/${method}?${new URLSearchParams(params)}`
       : `${apiBase}/${method}`
-  const res = await fetchFn(url, {
-    method: httpMethod,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      ...(httpMethod === 'POST' ? { 'Content-Type': 'application/json; charset=utf-8' } : {}),
-    },
-    ...(httpMethod === 'POST' && params ? { body: JSON.stringify(params) } : {}),
-    signal: fetchSignal(signal, 15_000),
-  })
-  if (res.status === 401) {
-    throw new ProtocolError('E_CONNECTOR_AUTH', 'Slack token rejected (HTTP 401)')
-  }
-  if (!res.ok) {
-    throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `Slack ${method} HTTP ${res.status}`)
-  }
-  const data = (await res.json()) as T
-  if (!data.ok) {
-    const code = data.error || 'slack_error'
-    if (['invalid_auth', 'not_authed', 'token_revoked', 'token_expired', 'account_inactive'].includes(code)) {
-      throw new ProtocolError('E_CONNECTOR_AUTH', `Slack auth error: ${code}`)
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetchFn(url, {
+      method: httpMethod,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(httpMethod === 'POST' ? { 'Content-Type': 'application/json; charset=utf-8' } : {}),
+      },
+      ...(httpMethod === 'POST' && params ? { body: JSON.stringify(params) } : {}),
+      signal: fetchSignal(signal, 15_000),
+    })
+    if (res.status === 401) {
+      throw new ProtocolError('E_CONNECTOR_AUTH', 'Slack token rejected (HTTP 401)')
     }
-    throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `Slack ${method} failed: ${code}`)
+    if (isRetryableHttpStatus(res.status)) {
+      const retryAfterMs = parseRetryAfterMs(res.headers)
+      if (attempt < 2 && (await waitTransientRetry(attempt, retryAfterMs, signal))) continue
+      throw new ProtocolError(
+        'E_CONNECTOR_UNAVAILABLE',
+        `Slack ${method} HTTP ${res.status}`,
+        retryAfterMs !== null ? { retryAfterMs } : undefined,
+      )
+    }
+    if (!res.ok) {
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `Slack ${method} HTTP ${res.status}`)
+    }
+    const data = (await res.json()) as T
+    if (!data.ok) {
+      const code = data.error || 'slack_error'
+      if (code === 'ratelimited') {
+        const retryAfterMs = parseRetryAfterMs(res.headers)
+        if (attempt < 2 && (await waitTransientRetry(attempt, retryAfterMs, signal))) continue
+        throw new ProtocolError(
+          'E_CONNECTOR_UNAVAILABLE',
+          `Slack ${method} failed: ratelimited`,
+          retryAfterMs !== null ? { retryAfterMs } : undefined,
+        )
+      }
+      if (['invalid_auth', 'not_authed', 'token_revoked', 'token_expired', 'account_inactive'].includes(code)) {
+        throw new ProtocolError('E_CONNECTOR_AUTH', `Slack auth error: ${code}`)
+      }
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `Slack ${method} failed: ${code}`)
+    }
+    return data
   }
-  return data
 }
 
 interface SlackChannel {
@@ -157,14 +181,41 @@ function channelIdOf(subjectId: string): string {
   return parts.length >= 3 ? parts.slice(2).join(':') : subjectId
 }
 
+interface SlackAttachment {
+  author_name?: string
+  pretext?: string
+  title?: string
+  text?: string
+  fallback?: string
+}
+
 interface SlackMessage {
   ts?: string
+  thread_ts?: string
   user?: string
   bot_id?: string
   username?: string
   subtype?: string
   text?: string
   files?: Array<{ name?: string; title?: string }>
+  attachments?: SlackAttachment[]
+}
+
+/** Exact microsecond comparison of Slack ts strings (e.g. "1764151300.123456") with zero float precision loss. */
+function parseSlackTsMicros(ts: string | undefined): bigint | null {
+  if (!ts) return null
+  const m = ts.trim().match(/^(\d+)(?:\.(\d+))?$/)
+  if (!m) return null
+  const sec = BigInt(m[1]!)
+  const frac = (m[2] || '').slice(0, 6).padEnd(6, '0')
+  return sec * 1_000_000n + BigInt(frac)
+}
+
+function compareSlackTs(a: string | undefined, b: string | undefined): number {
+  const pa = parseSlackTsMicros(a)
+  const pb = parseSlackTsMicros(b)
+  if (pa !== null && pb !== null) return pa < pb ? -1 : pa > pb ? 1 : 0
+  return (a || '').localeCompare(b || '')
 }
 
 function slackTsToIso(ts: string | undefined): string {
@@ -185,6 +236,16 @@ function formatSlackEvent(
   }
   const bits: string[] = []
   if (msg.text && msg.text.trim()) bits.push(msg.text.trim())
+  if (Array.isArray(msg.attachments)) {
+    for (const att of msg.attachments) {
+      if (!att || typeof att !== 'object') continue
+      const content = str(att.text) || str(att.fallback) || str(att.title)
+      const pretext = str(att.pretext)
+      const author = str(att.author_name)
+      const line = [pretext, author ? `${author}: ${content}` : content].filter(Boolean).join('\n').trim()
+      if (line) bits.push(`> ${line}`)
+    }
+  }
   if (Array.isArray(msg.files)) {
     for (const f of msg.files) {
       const name = str(f.title) || str(f.name)
@@ -219,7 +280,8 @@ async function resolveSlackToken(
   const clientId = str(secret.oauthClientId)
   const clientSecret = str(secret.oauthClientSecret)
 
-  const needsRefresh = !token || (expiresAt > 0 && Date.now() >= expiresAt - 120_000)
+  const refreshBufferMs = onRefresh ? 120_000 : 0
+  const needsRefresh = !token || (expiresAt > 0 && Date.now() >= expiresAt - refreshBufferMs)
   if (!needsRefresh && token) return token
   if (refreshToken && clientId && clientSecret) {
     const refreshed = await refreshOAuthToken({
@@ -281,66 +343,100 @@ async function syncSlackRest(
   const cursors: Record<string, string> = { ...(fresh.state.cursors ?? {}) }
   const defaultOldest = String(Math.floor((Date.now() - 24 * 3600_000) / 1000))
   const events: NormalizedEvent[] = []
+  const failures: unknown[] = []
+
+  const fetchHistoryPage = async (params: Record<string, string>) => {
+    try {
+      return await slackApi<{
+        ok?: boolean
+        error?: string
+        messages?: SlackMessage[]
+        has_more?: boolean
+        response_metadata?: { next_cursor?: string }
+      }>(apiBase, token, 'conversations.history', params, 'GET', ctx.signal, ctx.fetchFn)
+    } catch (err) {
+      if (err instanceof ProtocolError && err.code === 'E_CONNECTOR_AUTH' && str(ctx.secret.refreshToken)) {
+        ctx.secret.expiresAt = 1
+        token = await resolveSlackToken(ctx.config, ctx.secret, ctx.signal, ctx.fetchFn, onRefresh)
+        return slackApi<{
+          ok?: boolean
+          error?: string
+          messages?: SlackMessage[]
+          has_more?: boolean
+          response_metadata?: { next_cursor?: string }
+        }>(apiBase, token, 'conversations.history', params, 'GET', ctx.signal, ctx.fetchFn)
+      }
+      throw err
+    }
+  }
 
   for (const target of enabled) {
     if (ctx.signal.aborted) break
     const chId = channelIdOf(target.id)
     const oldest = cursors[target.id] || defaultOldest
     try {
-      // conversations.history returns newest-first and caps one page at 50 messages, so a single call
-      // silently drops everything older in a busy window. Page backwards with `latest` until has_more
-      // is false, then emit in chronological order.
+      // conversations.history returns newest-first and caps one page at 50 messages, so page backwards
+      // via response_metadata.next_cursor (or `latest`) until has_more is false, then emit chronologically.
       const collected: SlackMessage[] = []
       let latest: string | undefined
+      let nextCursor: string | undefined
       let truncated = false
       for (let page = 0; page < 10; page++) {
         const params: Record<string, string> = { channel: chId, oldest, limit: '50', inclusive: 'false' }
-        if (latest) params.latest = latest
-        const data = await slackApi<{ ok?: boolean; error?: string; messages?: SlackMessage[]; has_more?: boolean }>(
-          apiBase,
-          token,
-          'conversations.history',
-          params,
-          'GET',
-          ctx.signal,
-          ctx.fetchFn,
-        )
+        if (nextCursor) params.cursor = nextCursor
+        else if (latest) params.latest = latest
+        const data = await fetchHistoryPage(params)
         const batch = data.messages ?? []
         collected.push(...batch)
         if (!data.has_more || batch.length === 0) break
-        const batchMin = batch.reduce((min, m) => {
-          const n = Number(m.ts)
-          return Number.isFinite(n) && n < min ? n : min
-        }, Number.POSITIVE_INFINITY)
-        if (!Number.isFinite(batchMin)) break
-        latest = String(batchMin)
+        const metaCursor = str(data.response_metadata?.next_cursor)
+        if (metaCursor) {
+          nextCursor = metaCursor
+        } else {
+          let batchMinStr: string | undefined
+          for (const m of batch) {
+            if (!m.ts) continue
+            if (!batchMinStr || compareSlackTs(m.ts, batchMinStr) < 0) batchMinStr = m.ts
+          }
+          if (!batchMinStr) break
+          latest = batchMinStr
+        }
         if (page === 9) truncated = true
       }
       const seen = new Set<string>()
       const msgs = collected
         .filter((m) => {
-          const key = String(m.ts)
-          if (seen.has(key)) return false
-          seen.add(key)
+          if (!m?.ts) return false
+          if (seen.has(m.ts)) return false
+          seen.add(m.ts)
           return true
         })
-        .sort((a, b) => Number(a.ts) - Number(b.ts))
-      let maxTs = Number(oldest) || 0
+        .sort((a, b) => compareSlackTs(a.ts, b.ts))
+      let maxTsStr = cursors[target.id] || ''
       for (const m of msgs) {
         const ev = formatSlackEvent(chId, m, target, users)
         if (ev) events.push(ev)
-        const n = Number(m.ts)
-        if (Number.isFinite(n) && n > maxTs) maxTs = n
+        if (m.ts && (!maxTsStr || compareSlackTs(m.ts, maxTsStr) > 0)) {
+          maxTsStr = m.ts
+        }
       }
       if (truncated) {
-        // Extremely busy channel: stop at the page cap but do not advance past the unread tail.
+        // Extremely busy channel: stop at the page cap and do NOT advance past the unread tail.
         ctx.log.warn({ sourceId: ctx.sourceId, subjectId: target.id, pages: 10, fetched: msgs.length }, 'slack history reached pagination cap')
+      } else if (maxTsStr) {
+        cursors[target.id] = maxTsStr
       }
-      if (maxTs > 0) cursors[target.id] = String(maxTs)
     } catch (err) {
       if (err instanceof ProtocolError && err.code === 'E_CONNECTOR_AUTH') throw err
+      failures.push(err)
       ctx.log.warn({ sourceId: ctx.sourceId, subjectId: target.id, err: safeErrMsg(err) }, 'slack history pull skipped')
     }
+  }
+
+  if (enabled.length > 0 && failures.length === enabled.length) {
+    const first = failures[0]
+    if (first instanceof ProtocolError) throw first
+    throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', safeErrMsg(first))
   }
 
   return {
@@ -393,10 +489,11 @@ export const slackConnector: CloudConnector = {
   async run(ctx): Promise<void> {
     const apiBase = apiBaseOf(ctx.config)
     const token = str(ctx.secret.botToken) || str(ctx.secret.userToken)
+    const refreshToken = str(ctx.secret.refreshToken)
     const appToken = str(ctx.secret.appToken)
     const pollIntervalMs = Math.max(num(ctx.config.pollIntervalMs, 60_000), 2_000)
 
-    if (!token) {
+    if (!token && !refreshToken) {
       await ctx.heartbeat('error', 'E_CONNECTOR_AUTH', 'Missing Slack token')
       await ctx.setStatus('auth_required', 'Missing Slack token')
       return
@@ -431,7 +528,7 @@ export const slackConnector: CloudConnector = {
         const msg = safeErrMsg(err)
         await ctx.heartbeat('error', 'E_CONNECTOR_UNAVAILABLE', msg)
         await ctx.setStatus('error', msg)
-        await sleepAbortable(backoffMs, ctx.signal)
+        await sleepAbortable(Math.max(backoffMs, retryAfterOf(err) ?? 0), ctx.signal)
         backoffMs = Math.min(backoffMs * 2, 30_000)
         continue
       }
@@ -470,51 +567,65 @@ export const slackConnector: CloudConnector = {
 
           ws.addEventListener('message', (ev) => {
             void (async () => {
-              let envelope: {
-                envelope_id?: string
-                type?: string
-                payload?: {
-                  event?: SlackMessage & { type?: string; channel?: string; channel_type?: string }
-                }
-              }
               try {
-                envelope = JSON.parse(String(ev.data))
-              } catch {
-                return
-              }
-              if (envelope.envelope_id && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ envelope_id: envelope.envelope_id }))
-              }
-              if (envelope.type === 'disconnect') {
-                cleanup()
-                resolve()
-                return
-              }
-              if (envelope.type === 'hello') {
-                await ctx.heartbeat('ok').catch(() => {})
-                return
-              }
-              if (envelope.type === 'events_api' && envelope.payload?.event?.type === 'message') {
-                const msg = envelope.payload.event
-                const chId = str(msg.channel)
-                if (!chId) return
-                const known = channelLookup.get(chId)
-                const kind: SourceSubject['kind'] =
-                  msg.channel_type === 'im' ? 'person' : msg.channel_type === 'mpim' ? 'group' : 'channel'
-                const subject: SourceSubject = known ?? {
-                  id: `slack:${kind}:${chId}`,
-                  kind,
-                  label: chId,
+                let envelope: {
+                  envelope_id?: string
+                  type?: string
+                  payload?: {
+                    event?: SlackMessage & { type?: string; channel?: string; channel_type?: string }
+                  }
                 }
-                const event = formatSlackEvent(chId, msg, subject, users)
-                if (event) {
-                  await ctx.publishCatalog([subject]).catch(() => {})
-                  await ctx.ingest([event]).catch((e) => {
-                    ctx.log.warn({ sourceId: ctx.sourceId, err: safeErrMsg(e) }, 'slack socket ingest error')
-                  })
-                  const cur = { ...(ctx.state.cursors ?? {}), [subject.id]: str(msg.ts) }
-                  await ctx.saveState({ cursors: cur, lastSyncAt: Date.now(), status: 'connected', message: null }).catch(() => {})
+                try {
+                  envelope = JSON.parse(String(ev.data))
+                } catch {
+                  return
                 }
+                if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) return
+                if (envelope.envelope_id && ws.readyState === WebSocket.OPEN) {
+                  ws.send(JSON.stringify({ envelope_id: envelope.envelope_id }))
+                }
+                if (envelope.type === 'disconnect') {
+                  cleanup()
+                  resolve()
+                  return
+                }
+                if (envelope.type === 'hello') {
+                  await ctx.heartbeat('ok').catch(() => {})
+                  return
+                }
+                if (envelope.type === 'events_api' && envelope.payload?.event?.type === 'message') {
+                  const msg = envelope.payload.event
+                  const chId = str(msg.channel)
+                  if (!chId) return
+                  const known = channelLookup.get(chId)
+                  const kind: SourceSubject['kind'] =
+                    msg.channel_type === 'im' ? 'person' : msg.channel_type === 'mpim' ? 'group' : 'channel'
+                  const subject: SourceSubject = known ?? {
+                    id: `slack:${kind}:${chId}`,
+                    kind,
+                    label: chId,
+                  }
+                  const event = formatSlackEvent(chId, msg, subject, users)
+                  if (event) {
+                    await ctx.publishCatalog([subject]).catch(() => {})
+                    await ctx.ingest([event]).catch((e) => {
+                      ctx.log.warn({ sourceId: ctx.sourceId, err: safeErrMsg(e) }, 'slack socket ingest error')
+                    })
+                    const msgTs = str(msg.ts)
+                    const prevTs = ctx.state.cursors?.[subject.id]
+                    const cur = msgTs && (!prevTs || compareSlackTs(msgTs, prevTs) > 0)
+                      ? { [subject.id]: msgTs }
+                      : undefined
+                    await ctx.saveState({
+                      ...(cur ? { cursors: cur } : {}),
+                      lastSyncAt: Date.now(),
+                      status: 'connected',
+                      message: null,
+                    }).catch(() => {})
+                  }
+                }
+              } catch (err) {
+                ctx.log.warn({ sourceId: ctx.sourceId, err: safeErrMsg(err) }, 'slack socket message error')
               }
             })()
           })

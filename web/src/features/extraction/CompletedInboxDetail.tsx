@@ -12,7 +12,6 @@
 import { useMemo } from 'react'
 import { CheckSquare, ExternalLink, FileCode2, FileText, Folder, Globe, MessageSquare } from 'lucide-react'
 import { useLang, useT, type TFn } from '../../lib/i18n'
-import { relTime } from '../../lib/format'
 import { openExternal } from '../../lib/native'
 import { Button, Card, cx } from '../../ui'
 import {
@@ -30,7 +29,7 @@ import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from 
 import { formatBytes } from '../live/errors'
 import { PlainTextWithLinks } from '../chat/PlainTextWithLinks'
 import { isHtmlDocPath } from '../../pages/docs/docMedia'
-import { AcceptanceImageThumb, AcceptanceMarkdown, linkDisplayLabel } from './ExtractionCards'
+import { AcceptanceImageThumb, AcceptanceMarkdown, linkDisplayLabel, safeExternalHref, safeRelTime } from './ExtractionCards'
 
 export interface CompletedOutcomeMeta {
   label: string
@@ -53,13 +52,14 @@ export function completedOutcomeMeta(item: CompletedInboxItem, t: TFn): Complete
     const st = item.proposal.status
     if (st === 'rejected') return { label: t('inbox.completed.outcome.rejected'), tone: 'rej' }
     if (st === 'failed') return { label: t('inbox.completed.outcome.failed'), tone: 'rej' }
+    if (st === 'deferred') return { label: t('inbox.completed.outcome.cancelled'), tone: 'muted' }
     if (st === 'done') return { label: t('inbox.completed.outcome.done'), tone: 'ok' }
     if (st === 'approved') return { label: t('inbox.completed.outcome.approved'), tone: 'ok' }
     return { label: t('inbox.completed.outcome.running'), tone: 'ok' }
   }
-  return item.confirmation.status === 'approved'
-    ? { label: t('inbox.completed.outcome.approved'), tone: 'ok' }
-    : { label: t('inbox.completed.outcome.rejected'), tone: 'rej' }
+  if (item.confirmation.status === 'approved') return { label: t('inbox.completed.outcome.approved'), tone: 'ok' }
+  if (item.confirmation.status === 'expired') return { label: t('inbox.completed.outcome.cancelled'), tone: 'muted' }
+  return { label: t('inbox.completed.outcome.rejected'), tone: 'rej' }
 }
 
 export interface CompletedInboxDetailProps {
@@ -94,7 +94,7 @@ export function CompletedInboxDetail({
 
   const deviceById = useMemo(() => new Map(liveDevices.data.map((d) => [d.id, d])), [liveDevices.data])
   const outcome = completedOutcomeMeta(item, t)
-  const decidedRel = item.decidedAt > 0 ? relTime(new Date(item.decidedAt).toISOString(), lang) : ''
+  const decidedRel = safeRelTime(item.decidedAt, lang)
 
   if (item.kind === 'acceptance') {
     const a = item.acceptance
@@ -109,7 +109,10 @@ export function CompletedInboxDetail({
     const docs = a.docs ?? []
     const htmlDocs = docs.filter((d) => isHtmlDocPath(d.path))
     const files = a.files ?? []
-    const links = a.links ?? []
+    const links = (a.links ?? []).flatMap((l) => {
+      const href = safeExternalHref(l.url)
+      return href ? [{ ...l, url: href }] : []
+    })
     const images = a.images ?? []
     const criteria = a.criteria ?? []
     const replies = a.replies ?? []
@@ -388,7 +391,7 @@ export function CompletedInboxDetail({
                     <div className="ext-chat-bubble">
                       <PlainTextWithLinks text={rep.text} onOpenUrl={onOpenLink} onOpenDoc={(docPath) => onOpenDoc?.(docPath)} />
                     </div>
-                    <span className="ext-chat-time">{relTime(new Date(rep.createdAt).toISOString(), lang)}</span>
+                    <span className="ext-chat-time">{safeRelTime(rep.createdAt, lang)}</span>
                   </div>
                 ) : (
                   <div key={rep.id} className="ext-chat-turn is-agent">
@@ -397,7 +400,7 @@ export function CompletedInboxDetail({
                         {t(rep.action === 'reply' ? 'inbox.extract.acceptance.replyByAgentReply' : 'inbox.extract.acceptance.replyByAgent', { owner: ownerLabel })}
                       </span>
                       <span className="ext-acc-dot" aria-hidden>·</span>
-                      <span className="ext-chat-time">{relTime(new Date(rep.createdAt).toISOString(), lang)}</span>
+                      <span className="ext-chat-time">{safeRelTime(rep.createdAt, lang)}</span>
                     </div>
                     <AcceptanceMarkdown text={rep.text} className="ext-chat-agent-body" onOpenDoc={onOpenDoc} onPreviewDoc={onPreviewDoc} onOpenLink={onOpenLink} />
                   </div>
@@ -412,9 +415,12 @@ export function CompletedInboxDetail({
 
   if (item.kind === 'proposal') {
     const p = item.proposal
-    const proj = p.target.projectId ? liveProjects.data.find((x) => x.id === p.target.projectId) : undefined
-    const target = proposalTargetView(p.target)
-    const dev = p.target.deviceId ? deviceById.get(p.target.deviceId) : undefined
+    const targetObj = p.target ?? { mode: 'new' as const }
+    const goalText = typeof p.goal === 'string' ? p.goal.trim() : ''
+    const doneWhenList = Array.isArray(p.doneWhen) ? p.doneWhen : []
+    const proj = targetObj.projectId ? liveProjects.data.find((x) => x.id === targetObj.projectId) : undefined
+    const target = proposalTargetView(targetObj)
+    const dev = targetObj.deviceId ? deviceById.get(targetObj.deviceId) : undefined
     const targetLine = target.mode === 'reuse'
       ? t('inbox.extract.proposal.targetReuse', { session: target.sessionShort ?? t('inbox.extract.proposal.unknownSession') })
       : t('inbox.extract.proposal.targetNew', {
@@ -449,18 +455,18 @@ export function CompletedInboxDetail({
           </div>
         )}
 
-        {p.goal.trim() && (
+        {goalText && (
           <div className="ext-acc-sec">
             <div className="ext-acc-sec-h">{t('inbox.extract.proposal.goal')}</div>
-            <AcceptanceMarkdown text={p.goal.trim()} onOpenDoc={onOpenDoc} onPreviewDoc={onPreviewDoc} onOpenLink={onOpenLink} />
+            <AcceptanceMarkdown text={goalText} onOpenDoc={onOpenDoc} onPreviewDoc={onPreviewDoc} onOpenLink={onOpenLink} />
           </div>
         )}
 
-        {p.doneWhen.length > 0 && (
+        {doneWhenList.length > 0 && (
           <div className="ext-acc-sec">
             <div className="ext-acc-sec-h">{t('inbox.extract.proposal.doneWhen')}</div>
             <ul className="ext-acc-criteria">
-              {p.doneWhen.map((d, i) => <li key={i}>{d}</li>)}
+              {doneWhenList.map((d, i) => <li key={i}>{d}</li>)}
             </ul>
           </div>
         )}
@@ -472,15 +478,15 @@ export function CompletedInboxDetail({
           </div>
         )}
 
-        {(proj?.id || p.target.sessionId) && (
+        {(proj?.id || targetObj.sessionId) && (
           <div className="ext-actions">
             {proj?.id && onOpenProject && (
               <Button size="sm" variant="ghost" onClick={() => onOpenProject(proj.id)}>
                 {t('inbox.extract.acceptance.openProject', { name: proj.name })}
               </Button>
             )}
-            {p.target.sessionId && onOpenSession && (
-              <Button size="sm" variant="ghost" onClick={() => onOpenSession(p.target.sessionId!)}>
+            {targetObj.sessionId && onOpenSession && (
+              <Button size="sm" variant="ghost" onClick={() => onOpenSession(targetObj.sessionId!)}>
                 {t('inbox.live.openSession')}
               </Button>
             )}
@@ -495,7 +501,8 @@ export function CompletedInboxDetail({
   const actionLabel = t(c.action === 'agent_stop' ? 'inbox.extract.confirm.agentStop' : 'inbox.extract.confirm.sessionArchive')
   const safeTitle = c.privacy !== 'normal'
     ? t('inbox.extract.confirm.privateTitle')
-    : c.sessionTitle.trim() || t('inbox.live.untitled')
+    : (c.sessionTitle ?? '').trim() || t('inbox.live.untitled')
+  const safeReason = (c.reason ?? '').trim()
   const uiAgentKey = c.deviceId ? `${c.deviceId}:${c.agentId}` : c.agentId
   const agentName = liveAgents.data.find((a) => a.id === uiAgentKey || a.id === c.agentId)?.name ?? (c.agentId || '—')
   const deviceName = c.deviceName ?? (c.deviceId ? deviceById.get(c.deviceId)?.name : undefined) ?? c.deviceId ?? t('inbox.extract.confirm.unknownDevice')
@@ -520,8 +527,8 @@ export function CompletedInboxDetail({
         </p>
       )}
       <p className="ext-target-line">{t('inbox.extract.confirm.agentDevice', { agent: agentName, device: deviceName })}</p>
-      {c.reason.trim() !== '' && (
-        <p className="ext-why">{t('inbox.extract.confirm.reasonLabel')}：{c.reason}</p>
+      {safeReason !== '' && (
+        <p className="ext-why">{t('inbox.extract.confirm.reasonLabel')}：{safeReason}</p>
       )}
       {c.decisionReason?.trim() && (
         <div className="inbox-done-note-box">

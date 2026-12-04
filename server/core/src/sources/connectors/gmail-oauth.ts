@@ -14,11 +14,15 @@ import {
   type NormalizedEvent,
   clampText,
   fetchSignal,
+  isRetryableHttpStatus,
   num,
+  parseRetryAfterMs,
+  retryAfterOf,
   safeErrMsg,
   sleepAbortable,
   str,
   toIsoMs,
+  waitTransientRetry,
 } from './types.ts'
 
 const DEFAULT_GMAIL_API = 'https://gmail.googleapis.com/gmail/v1/users/me'
@@ -130,7 +134,8 @@ async function ensureFreshAccessToken(
   const clientId = str(secret.oauthClientId)
   const clientSecret = str(secret.oauthClientSecret)
 
-  const needsRefresh = !accessToken || (expiresAt > 0 && Date.now() >= expiresAt - 120_000)
+  const refreshBufferMs = onRefresh ? 120_000 : 0
+  const needsRefresh = !accessToken || (expiresAt > 0 && Date.now() >= expiresAt - refreshBufferMs)
   if (!needsRefresh && accessToken) return accessToken
 
   if (!refreshToken || !clientId || !clientSecret) {
@@ -160,6 +165,13 @@ async function ensureFreshAccessToken(
   return refreshed.accessToken
 }
 
+const GMAIL_RATE_LIMIT_REASONS = new Set([
+  'rateLimitExceeded',
+  'userRateLimitExceeded',
+  'dailyLimitExceeded',
+  'quotaExceeded',
+])
+
 async function gmailApi<T>(
   apiBase: string,
   token: string,
@@ -167,18 +179,50 @@ async function gmailApi<T>(
   signal: AbortSignal | undefined,
   fetchFn: typeof fetch,
 ): Promise<T> {
-  const res = await fetchFn(`${apiBase}${path}`, {
-    method: 'GET',
-    headers: { Authorization: `Bearer ${token}` },
-    signal: fetchSignal(signal, 20_000),
-  })
-  if (res.status === 401 || res.status === 403) {
-    throw new ProtocolError('E_CONNECTOR_AUTH', `Gmail API rejected credentials (HTTP ${res.status})`)
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetchFn(`${apiBase}${path}`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+      signal: fetchSignal(signal, 20_000),
+    })
+    if (res.status === 401) {
+      throw new ProtocolError('E_CONNECTOR_AUTH', `Gmail API rejected credentials (HTTP ${res.status})`, { status: 401 })
+    }
+    if (res.status === 403) {
+      const errBody = (await res.json().catch(() => ({}))) as {
+        error?: { message?: string; errors?: Array<{ reason?: string }> }
+      }
+      const reasons = (errBody.error?.errors ?? []).map((e) => e.reason || '')
+      const isRateLimit = reasons.some((r) => GMAIL_RATE_LIMIT_REASONS.has(r))
+      if (!isRateLimit) {
+        throw new ProtocolError('E_CONNECTOR_AUTH', `Gmail API rejected credentials (HTTP 403)`, { status: 403 })
+      }
+      const retryAfterMs = parseRetryAfterMs(res.headers)
+      if (attempt < 2 && (await waitTransientRetry(attempt, retryAfterMs, signal))) {
+        continue
+      }
+      throw new ProtocolError(
+        'E_CONNECTOR_UNAVAILABLE',
+        `Gmail API rate limited (HTTP 403)`,
+        { status: 403, ...(retryAfterMs !== null ? { retryAfterMs } : {}) },
+      )
+    }
+    if (isRetryableHttpStatus(res.status)) {
+      const retryAfterMs = parseRetryAfterMs(res.headers)
+      if (attempt < 2 && (await waitTransientRetry(attempt, retryAfterMs, signal))) {
+        continue
+      }
+      throw new ProtocolError(
+        'E_CONNECTOR_UNAVAILABLE',
+        `Gmail API ${path} HTTP ${res.status}`,
+        { status: res.status, ...(retryAfterMs !== null ? { retryAfterMs } : {}) },
+      )
+    }
+    if (!res.ok) {
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `Gmail API ${path} HTTP ${res.status}`, { status: res.status })
+    }
+    return (await res.json()) as T
   }
-  if (!res.ok) {
-    throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `Gmail API ${path} HTTP ${res.status}`)
-  }
-  return (await res.json()) as T
 }
 
 async function gmailApiWithRefresh<T>(
@@ -210,8 +254,8 @@ async function listGmailSubjects(
   signal: AbortSignal | undefined,
   fetchFn: typeof fetch,
   onRefresh?: (patch: Record<string, unknown>) => Promise<void>,
-): Promise<{ email: string; subjects: SourceSubject[] }> {
-  const profile = await gmailApiWithRefresh<{ emailAddress?: string }>(
+): Promise<{ email: string; subjects: SourceSubject[]; historyId?: string }> {
+  const profile = await gmailApiWithRefresh<{ emailAddress?: string; historyId?: string }>(
     config,
     secret,
     '/profile',
@@ -236,7 +280,11 @@ async function listGmailSubjects(
   if (!subjects.some((s) => s.id === 'gmail:label:INBOX')) {
     subjects.unshift({ id: 'gmail:label:INBOX', kind: 'mailbox', label: 'INBOX' })
   }
-  return { email: profile.emailAddress || str(config.email) || 'Gmail', subjects }
+  return {
+    email: profile.emailAddress || str(config.email) || 'Gmail',
+    subjects,
+    ...(profile.historyId ? { historyId: String(profile.historyId) } : {}),
+  }
 }
 
 function labelIdFromSubjectId(subjectId: string): string {
@@ -258,7 +306,13 @@ export const gmailOAuthConnector: CloudConnector = {
 
   async syncOnce(ctx: ConnectorRuntimeCtx): Promise<ConnectorSyncResult> {
     const onRefresh = (patch: Record<string, unknown>) => ctx.updateSecret(patch)
-    const { email, subjects } = await listGmailSubjects(ctx.config, ctx.secret, ctx.signal, ctx.fetchFn, onRefresh)
+    const { email, subjects, historyId: profileHistoryId } = await listGmailSubjects(
+      ctx.config,
+      ctx.secret,
+      ctx.signal,
+      ctx.fetchFn,
+      onRefresh,
+    )
     const inbox = subjects.filter((s) => s.id === 'gmail:label:INBOX')
     const enabled =
       ctx.monitoring.mode === 'all'
@@ -268,28 +322,107 @@ export const gmailOAuthConnector: CloudConnector = {
     const cursors: Record<string, string> = { ...(ctx.state.cursors ?? {}) }
     const events: NormalizedEvent[] = []
     const maxPerLabel = Math.min(50, Math.max(5, num(ctx.config.maxMessagesPerSync, 25)))
+    const maxPages = Math.min(20, Math.max(1, num(ctx.config.maxPagesPerSync, 10)))
 
     for (const target of enabled) {
       if (ctx.signal.aborted) break
       const labelId = labelIdFromSubjectId(target.id)
       const prevMs = Number(cursors[labelId] || '0')
-      const qs = new URLSearchParams({
-        labelIds: labelId,
-        maxResults: String(maxPerLabel),
-      })
-      if (prevMs > 0) {
-        qs.set('q', `after:${Math.floor(prevMs / 1000) - 60}`)
+      const prevLastIds = new Set((cursors[`lastIds:${labelId}`] || '').split(',').filter(Boolean))
+      const histCursorKey = `history:${labelId}`
+      const prevHistId = cursors[histCursorKey] || ''
+
+      let ids: string[] = []
+      let usedHistory = false
+      let nextHistoryId = profileHistoryId || ''
+
+      // 1) Incremental sync via Gmail historyId when available (with clean 404 fallback to /messages)
+      if (prevHistId) {
+        try {
+          const addedIds: string[] = []
+          const seenAdded = new Set<string>()
+          let pageToken = ''
+          for (let page = 0; page < maxPages; page++) {
+            const hqs = new URLSearchParams({
+              startHistoryId: prevHistId,
+              labelId,
+              historyTypes: 'messageAdded',
+              maxResults: String(maxPerLabel),
+            })
+            if (pageToken) hqs.set('pageToken', pageToken)
+            const hRes = await gmailApiWithRefresh<{
+              historyId?: string
+              nextPageToken?: string
+              history?: Array<{
+                messagesAdded?: Array<{ message?: { id?: string; labelIds?: string[] } }>
+              }>
+            }>(ctx.config, ctx.secret, `/history?${hqs.toString()}`, ctx.signal, ctx.fetchFn, onRefresh)
+            if (hRes.historyId) nextHistoryId = String(hRes.historyId)
+            for (const rec of hRes.history ?? []) {
+              for (const added of rec.messagesAdded ?? []) {
+                const mid = added.message?.id
+                if (mid && !seenAdded.has(mid)) {
+                  seenAdded.add(mid)
+                  addedIds.push(mid)
+                }
+              }
+            }
+            if (!hRes.nextPageToken) break
+            pageToken = hRes.nextPageToken
+          }
+          ids = addedIds
+          usedHistory = true
+        } catch (err) {
+          const status = (err instanceof ProtocolError ? (err.details as { status?: number } | undefined)?.status : undefined)
+          if (status === 404) {
+            // Gmail returns 404 when startHistoryId has expired; clear and fall back to /messages.
+            delete cursors[histCursorKey]
+          } else {
+            throw err
+          }
+        }
       }
-      const listRes = await gmailApiWithRefresh<{ messages?: Array<{ id: string }> }>(
-        ctx.config,
-        ctx.secret,
-        `/messages?${qs.toString()}`,
-        ctx.signal,
-        ctx.fetchFn,
-        onRefresh,
-      )
-      const ids = (listRes.messages ?? []).map((m) => m.id).reverse()
+
+      // 2) Full/time-bounded /messages sync following nextPageToken across pages
+      if (!usedHistory) {
+        const rawIds: string[] = []
+        const seenRaw = new Set<string>()
+        let pageToken = ''
+        for (let page = 0; page < maxPages; page++) {
+          const qs = new URLSearchParams({
+            labelIds: labelId,
+            maxResults: String(maxPerLabel),
+          })
+          if (prevMs > 0) {
+            qs.set('q', `after:${Math.floor(prevMs / 1000) - 60}`)
+          }
+          if (pageToken) qs.set('pageToken', pageToken)
+          const listRes = await gmailApiWithRefresh<{
+            messages?: Array<{ id: string }>
+            nextPageToken?: string
+          }>(
+            ctx.config,
+            ctx.secret,
+            `/messages?${qs.toString()}`,
+            ctx.signal,
+            ctx.fetchFn,
+            onRefresh,
+          )
+          for (const m of listRes.messages ?? []) {
+            if (m.id && !seenRaw.has(m.id)) {
+              seenRaw.add(m.id)
+              rawIds.push(m.id)
+            }
+          }
+          if (!listRes.nextPageToken) break
+          pageToken = listRes.nextPageToken
+        }
+        // Gmail returns newest-first across pages; reverse so we emit oldest-to-newest.
+        ids = rawIds.reverse()
+      }
+
       let maxSeenMs = prevMs
+      let maxSeenIds = new Set<string>(prevLastIds)
 
       for (const id of ids) {
         if (ctx.signal.aborted) break
@@ -302,7 +435,10 @@ export const gmailOAuthConnector: CloudConnector = {
           onRefresh,
         )
         const internalMs = Number(msg.internalDate || '0') || Date.now()
-        if (prevMs > 0 && internalMs <= prevMs) continue
+        if (!usedHistory && prevMs > 0) {
+          if (internalMs < prevMs) continue
+          if (internalMs === prevMs && prevLastIds.has(msg.id)) continue
+        }
         const subjectLine = headerOf(msg, 'Subject') || '(No Subject)'
         const from = headerOf(msg, 'From')
         const body = extractGmailBody(msg.payload, msg.snippet || '')
@@ -317,11 +453,22 @@ export const gmailOAuthConnector: CloudConnector = {
           title: subjectLine.slice(0, 500),
           text,
         })
-        if (internalMs > maxSeenMs) maxSeenMs = internalMs
+        if (internalMs > maxSeenMs) {
+          maxSeenMs = internalMs
+          maxSeenIds = new Set([msg.id])
+        } else if (internalMs === maxSeenMs) {
+          maxSeenIds.add(msg.id)
+        }
       }
 
-      if (maxSeenMs > prevMs) {
+      if (maxSeenMs > 0) {
         cursors[labelId] = String(maxSeenMs)
+        if (maxSeenIds.size > 0) {
+          cursors[`lastIds:${labelId}`] = [...maxSeenIds].slice(-20).join(',')
+        }
+      }
+      if (nextHistoryId) {
+        cursors[histCursorKey] = nextHistoryId
       }
     }
 
@@ -338,7 +485,9 @@ export const gmailOAuthConnector: CloudConnector = {
 
   async run(ctx: ConnectorRuntimeCtx): Promise<void> {
     const pollMs = Math.max(30_000, num(ctx.config.pollIntervalMs, 90_000))
+    let backoffMs = 5_000
     while (!ctx.signal.aborted) {
+      let sleepMs = pollMs
       try {
         const latest = await ctx.reload()
         if (latest.paused) {
@@ -352,6 +501,7 @@ export const gmailOAuthConnector: CloudConnector = {
           config: latest.config,
           state: latest.state,
         })
+        backoffMs = 5_000
         if (res.subjects.length) await ctx.publishCatalog(res.subjects)
         if (res.events.length) await ctx.ingest(res.events)
         if (res.statePatch) await ctx.saveState(res.statePatch)
@@ -367,8 +517,10 @@ export const gmailOAuthConnector: CloudConnector = {
         }
         await ctx.setStatus('error', msg)
         await ctx.heartbeat('error', 'E_CONNECTOR_UNAVAILABLE', msg)
+        sleepMs = Math.max(backoffMs, retryAfterOf(err) ?? 0)
+        backoffMs = Math.min(backoffMs * 2, pollMs)
       }
-      await sleepAbortable(pollMs, ctx.signal)
+      await sleepAbortable(sleepMs, ctx.signal)
     }
   },
 }

@@ -1,5 +1,5 @@
 /** Shared monitoring target selector & per-target note editor. */
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Plus } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { displayLabel } from '../../lib/labels'
@@ -33,6 +33,19 @@ export const mergeTargets = (
     .map((s) => targetOf(s, enabled)),
 ]
 
+const defaultSubjectKindFor = (kind: SourceKind): SubjectKind =>
+  kind === 'wechat'
+    ? 'person'
+    : kind === 'feishu' || kind === 'slack' || kind === 'discord'
+      ? 'channel'
+      : kind === 'email' || kind === 'outlook'
+        ? 'mailbox'
+        : kind === 'meeting'
+          ? 'meeting'
+          : kind === 'telegram'
+            ? 'group'
+            : 'feed'
+
 export function TargetEditor({
   value,
   onChange,
@@ -54,19 +67,10 @@ export function TargetEditor({
   const [id, setId] = useState('')
   const [label, setLabel] = useState('')
   const guidance = targetIdGuidance(kind, provider)
-  const [subjectKind, setSubjectKind] = useState<SubjectKind>(
-    kind === 'wechat'
-      ? 'person'
-      : kind === 'feishu' || kind === 'slack' || kind === 'discord'
-        ? 'channel'
-      : kind === 'email' || kind === 'outlook'
-        ? 'mailbox'
-          : kind === 'meeting'
-            ? 'meeting'
-            : kind === 'telegram'
-              ? 'group'
-              : 'feed',
-  )
+  const [subjectKind, setSubjectKind] = useState<SubjectKind>(() => defaultSubjectKindFor(kind))
+  useEffect(() => {
+    setSubjectKind(defaultSubjectKindFor(kind))
+  }, [kind])
 
   const change = (index: number, patch: Partial<MonitorTarget>) =>
     onChange(value.map((v, i) => (i === index ? { ...v, ...patch } : v)))

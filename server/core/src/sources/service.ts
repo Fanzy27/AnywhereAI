@@ -517,7 +517,12 @@ export class SourcesService {
         last = Math.max(last, Date.parse(e.occurredAt))
       }
       await c.query(
-        `UPDATE information_sources SET last_received_at=$2,last_event_at=GREATEST(COALESCE(last_event_at,0),$3),error_code=NULL,updated_at=$2 WHERE id=$1`,
+        `UPDATE information_sources
+         SET last_received_at=$2,
+             last_event_at=CASE WHEN $3::bigint > 0 THEN GREATEST(COALESCE(last_event_at,0),$3::bigint) ELSE last_event_at END,
+             error_code=NULL,
+             updated_at=$2
+         WHERE id=$1`,
         [id, receivedAt, last],
       )
       return { accepted, duplicates, filtered, sourceId: id, receivedAt }
@@ -612,6 +617,9 @@ export class SourcesService {
           ],
         })
       }
+      if (ms < 0 || ms > 253402300799000) {
+        throw new ProtocolError('E_VALIDATION', 'occurredAt timestamp out of range')
+      }
       return new Date(ms).toISOString()
     }
 
@@ -626,13 +634,18 @@ export class SourcesService {
       subject: SourceSubject
     }> = []
     const discoveredMap = new Map<string, SourceSubject>()
-    const singleIdemKey =
-      rawItems.length === 1 &&
-      typeof opts?.idempotencyKey === 'string' &&
-      opts.idempotencyKey.trim().length > 0 &&
-      opts.idempotencyKey.trim().length <= 300
-        ? opts.idempotencyKey.trim()
-        : undefined
+    const rawIdemKey = typeof opts?.idempotencyKey === 'string' ? opts.idempotencyKey.trim() : ''
+    if (rawIdemKey.length > 300 || /[\r\n]/.test(rawIdemKey)) {
+      throw new ProtocolError('E_VALIDATION', 'invalid Idempotency-Key header')
+    }
+    const idemKeyFor = (idx: number): string | undefined => {
+      if (!rawIdemKey) return undefined
+      if (rawItems.length === 1) return rawIdemKey
+      const candidate = `${rawIdemKey}:${idx}`
+      if (candidate.length <= 300) return candidate
+      return `idem_${hash(rawIdemKey).slice(0, 32)}:${idx}`
+    }
+    const defaultTsEventIndices: number[] = []
 
     for (let idx = 0; idx < rawItems.length; idx++) {
       const entry = rawItems[idx]
@@ -713,16 +726,38 @@ export class SourcesService {
         discoveredMap.set(subject.id, subject)
       }
 
+      const deterministicId = item.externalId ?? idemKeyFor(idx)
+      if (item.occurredAt === undefined && deterministicId) {
+        defaultTsEventIndices.push(normalizedEvents.length)
+      }
       normalizedEvents.push({
-        externalId: item.externalId ?? singleIdemKey ?? `push_${randomUUID()}`,
+        externalId: deterministicId ?? `push_${randomUUID()}`,
         occurredAt: parseOccurredAt(item.occurredAt),
         kind: item.kind,
         actor: item.actor,
-        conversation: item.conversation || subject.label,
+        conversation: item.conversation.trim() || subject.label,
         title: item.title,
         text: item.text,
         subject,
       })
+    }
+
+    // Preserve idempotency for retries that omit `occurredAt` by reusing the original stored timestamp
+    // when the same deterministic externalId / Idempotency-Key already exists (content conflicts still 409).
+    if (!dryRun && defaultTsEventIndices.length > 0) {
+      const lookupIds = [...new Set(defaultTsEventIndices.map((i) => normalizedEvents[i]!.externalId))]
+      const existing = await this.db.query<{ external_id: string; occurred_at: string | number }>(
+        'SELECT external_id, occurred_at FROM source_events WHERE source_id=$1 AND external_id = ANY($2::text[])',
+        [id, lookupIds],
+      )
+      if (existing.rows.length > 0) {
+        const tsById = new Map(existing.rows.map((r) => [r.external_id, new Date(Number(r.occurred_at)).toISOString()]))
+        for (const i of defaultTsEventIndices) {
+          const ev = normalizedEvents[i]!
+          const prevIso = tsById.get(ev.externalId)
+          if (prevIso) ev.occurredAt = prevIso
+        }
+      }
     }
 
     const discovered = [...discoveredMap.values()]
@@ -757,11 +792,10 @@ export class SourcesService {
       }
     }
 
+    const res = await this.ingest(id, { events: normalizedEvents })
     if (discovered.length > 0) {
       await this.publishCatalog(id, { subjects: discovered }).catch(() => undefined)
     }
-
-    const res = await this.ingest(id, { events: normalizedEvents })
     return {
       ok: true,
       ...res,

@@ -1,7 +1,7 @@
 /**
  * Pure guidance, domain auto-detection, and default-monitoring helpers for information source setup and management.
  */
-import type { ImapPreset, SourceKind, SourceProvider } from '../../lib/api/sources'
+import type { ImapPreset, MonitorTarget, SourceKind, SourceProvider } from '../../lib/api/sources'
 
 export interface GuideStepLink {
   url: string
@@ -44,6 +44,9 @@ export function buildSourceConfigJson(opts: {
   )
 }
 
+const shellSingleQuote = (raw: string): string => `'${raw.replace(/'/g, "'\\''")}'`
+const shellDoubleQuoteBody = (raw: string): string => raw.replace(/([\\"$`])/g, '\\$1')
+
 export function buildQuickPushCurl(opts: {
   hubUrl: string
   token: string
@@ -66,10 +69,10 @@ export function buildQuickPushCurl(opts: {
           ...(opts.sampleSubjectId ? { targetId: opts.sampleSubjectId } : {}),
         }
   return [
-    `curl -X POST "${base}/api/v1/ingest/push" \\`,
-    `  -H "Authorization: Bearer ${opts.token}" \\`,
+    `curl -X POST "${shellDoubleQuoteBody(base)}/api/v1/ingest/push" \\`,
+    `  -H "Authorization: Bearer ${shellDoubleQuoteBody(opts.token)}" \\`,
     `  -H "Content-Type: application/json" \\`,
-    `  -d '${JSON.stringify(body)}'`,
+    `  -d ${shellSingleQuote(JSON.stringify(body))}`,
   ].join('\n')
 }
 
@@ -77,6 +80,7 @@ export function buildQuickPushPython(opts: {
   hubUrl: string
   token: string
   lang: 'zh' | 'en'
+  sampleSubjectId?: string
 }): string {
   const base = opts.hubUrl.replace(/\/+$/, '')
   const sampleText =
@@ -85,16 +89,20 @@ export function buildQuickPushPython(opts: {
       : 'Please send the Q4 review slides before Friday.'
   const sampleActor = opts.lang === 'zh' ? '李四' : 'Sam'
   const sampleConv = opts.lang === 'zh' ? '项目协作群' : 'Project Group'
+  const targetLine = opts.sampleSubjectId
+    ? [`        "targetId": ${JSON.stringify(opts.sampleSubjectId)},`]
+    : []
   return [
     'import requests',
     '',
     'res = requests.post(',
-    `    "${base}/api/v1/ingest/push",`,
-    `    headers={"Authorization": "Bearer ${opts.token}"},`,
+    `    ${JSON.stringify(`${base}/api/v1/ingest/push`)},`,
+    `    headers={"Authorization": ${JSON.stringify(`Bearer ${opts.token}`)}},`,
     '    json={',
-    `        "text": "${sampleText}",`,
-    `        "actor": "${sampleActor}",`,
-    `        "conversation": "${sampleConv}",`,
+    `        "text": ${JSON.stringify(sampleText)},`,
+    `        "actor": ${JSON.stringify(sampleActor)},`,
+    `        "conversation": ${JSON.stringify(sampleConv)},`,
+    ...targetLine,
     '        # "externalId": "msg-001",  # optional: stable ID for deduplication',
     '    },',
     '    timeout=15,',
@@ -107,6 +115,7 @@ export function buildQuickPushNode(opts: {
   hubUrl: string
   token: string
   lang: 'zh' | 'en'
+  sampleSubjectId?: string
 }): string {
   const base = opts.hubUrl.replace(/\/+$/, '')
   const sampleText =
@@ -115,17 +124,21 @@ export function buildQuickPushNode(opts: {
       : 'Please send the Q4 review slides before Friday.'
   const sampleActor = opts.lang === 'zh' ? '李四' : 'Sam'
   const sampleConv = opts.lang === 'zh' ? '项目协作群' : 'Project Group'
+  const targetLine = opts.sampleSubjectId
+    ? [`    targetId: ${JSON.stringify(opts.sampleSubjectId)},`]
+    : []
   return [
-    `const res = await fetch("${base}/api/v1/ingest/push", {`,
+    `const res = await fetch(${JSON.stringify(`${base}/api/v1/ingest/push`)}, {`,
     '  method: "POST",',
     '  headers: {',
-    `    Authorization: "Bearer ${opts.token}",`,
+    `    Authorization: ${JSON.stringify(`Bearer ${opts.token}`)},`,
     '    "Content-Type": "application/json",',
     '  },',
     '  body: JSON.stringify({',
-    `    text: "${sampleText}",`,
-    `    actor: "${sampleActor}",`,
-    `    conversation: "${sampleConv}",`,
+    `    text: ${JSON.stringify(sampleText)},`,
+    `    actor: ${JSON.stringify(sampleActor)},`,
+    `    conversation: ${JSON.stringify(sampleConv)},`,
+    ...targetLine,
     '  }),',
     '})',
     'console.log(await res.json())',
@@ -170,6 +183,27 @@ const ALL_MODE_PROVIDERS = new Set<string>([
 export function supportsAllMode(kind: SourceKind, provider?: string): boolean {
   if (provider) return ALL_MODE_PROVIDERS.has(provider)
   return kind === 'email' || kind === 'outlook' || kind === 'telegram' || kind === 'webhook'
+}
+
+/** Scope enforcement: in `selected` mode (or when `all` is unsupported), at least one target must be enabled. */
+export function canSaveMonitoringScope(opts: {
+  mode: 'all' | 'selected'
+  canAllowAll: boolean
+  targets: readonly MonitorTarget[]
+}): boolean {
+  const effectiveMode = opts.canAllowAll ? opts.mode : 'selected'
+  if (effectiveMode === 'all') return true
+  return opts.targets.some((t) => t.enabled)
+}
+
+/** Scope enforcement: cannot resume/enable a paused source in `selected` mode without at least one enabled target. */
+export function canResumeSourceScope(monitoring?: {
+  mode?: 'all' | 'selected'
+  targets?: readonly MonitorTarget[]
+}): boolean {
+  const mode = monitoring?.mode ?? 'selected'
+  if (mode === 'all') return true
+  return (monitoring?.targets ?? []).some((t) => t.enabled)
 }
 
 export function isBridgeSource(kind: SourceKind, provider?: string, placement?: string): boolean {

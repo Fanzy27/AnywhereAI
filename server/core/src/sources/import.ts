@@ -8,11 +8,15 @@ import {
   type SourceSubject,
 } from './types.ts'
 const ChatLabMeta = z.object({
-  name: z.string().min(1).max(200),
-  platform: z.string().min(1).max(100),
+  name: z.string().trim().min(1).max(200),
+  platform: z.string().trim().min(1).max(100),
   type: z.enum(['group', 'private']),
-  groupId: z.string().min(1).max(200).optional(),
+  groupId: z.string().max(200).optional(),
 })
+function chatLabConversation(m: z.infer<typeof ChatLabMeta>): string {
+  const g = m.groupId?.trim()
+  return g && g.length > 0 ? g : m.name
+}
 export function previewChatLab(data: unknown): { subjects: SourceSubject[] } {
   const r = z
     .object({
@@ -29,15 +33,21 @@ export function previewChatLab(data: unknown): { subjects: SourceSubject[] } {
       })),
     })
   const m = r.data.meta
-  return {
-    subjects: [
-      Subject.parse({
-        id: m.platform + ':' + m.type + ':' + (m.groupId ?? m.name),
-        kind: m.type === 'group' ? 'group' : 'person',
-        label: m.name,
-      }),
-    ],
-  }
+  const conv = chatLabConversation(m)
+  const subj = Subject.safeParse({
+    id: m.platform + ':' + m.type + ':' + conv,
+    kind: m.type === 'group' ? 'group' : 'person',
+    label: m.name,
+  })
+  if (!subj.success)
+    throw new ProtocolError('E_VALIDATION', 'invalid ChatLab subject', {
+      issues: subj.error.issues.map((i) => ({
+        path: i.path.join('.'),
+        code: i.code,
+        message: i.message,
+      })),
+    })
+  return { subjects: [subj.data] }
 }
 const ChatLab = z.object({
   chatlab: z.object({
@@ -45,12 +55,7 @@ const ChatLab = z.object({
     exportedAt: z.number().optional(),
     generator: z.string().optional(),
   }),
-  meta: z.object({
-    name: z.string().min(1).max(200),
-    platform: z.string().min(1).max(100),
-    type: z.enum(['group', 'private']),
-    groupId: z.string().max(200).optional(),
-  }),
+  meta: ChatLabMeta,
   members: z
     .array(z.object({ platformId: z.string(), accountName: z.string() }))
     .max(20000)
@@ -71,7 +76,16 @@ const ChatLab = z.object({
     .max(500),
 })
 export function parseImport(raw: unknown): z.infer<typeof EventBatch> {
-  const input = ImportInput.parse(raw)
+  const inputRes = ImportInput.safeParse(raw)
+  if (!inputRes.success)
+    throw new ProtocolError('E_VALIDATION', 'invalid import payload', {
+      issues: inputRes.error.issues.map((i) => ({
+        path: i.path.join('.'),
+        code: i.code,
+        message: i.message,
+      })),
+    })
+  const input = inputRes.data
   if (input.format === 'normalized') return { events: input.events }
   const parsed = ChatLab.safeParse(input.data)
   if (!parsed.success)
@@ -87,10 +101,10 @@ export function parseImport(raw: unknown): z.infer<typeof EventBatch> {
         hint: 'export a batch of <=500 nonempty text messages; platformMessageId is required; null media bodies are not supported',
       },
     )
-  const d = parsed.data,
-    conversation = d.meta.groupId ?? d.meta.name
+  const d = parsed.data
+  const conversation = chatLabConversation(d.meta)
   const subject = previewChatLab(d).subjects[0]!
-  return EventBatch.parse({
+  const batch = EventBatch.safeParse({
     events: d.messages.map((m) => {
       const id = m.platformMessageId
       return {
@@ -104,4 +118,13 @@ export function parseImport(raw: unknown): z.infer<typeof EventBatch> {
       }
     }),
   })
+  if (!batch.success)
+    throw new ProtocolError('E_VALIDATION', 'invalid ChatLab batch', {
+      issues: batch.error.issues.map((i) => ({
+        path: i.path.join('.'),
+        code: i.code,
+        message: i.message,
+      })),
+    })
+  return batch.data
 }

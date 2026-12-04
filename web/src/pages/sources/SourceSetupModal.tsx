@@ -65,6 +65,7 @@ import {
 } from './sourceGuidance'
 
 interface QueuedFile {
+  id: string
   name: string
   format: 'chatlab' | 'normalized' | 'text'
   data: unknown
@@ -485,10 +486,11 @@ export function SourceSetupModal({
             throw new Error('E_EXPORT_JSON')
           }
           const isChatLab = Boolean(data && typeof data === 'object' && 'chatlab' in data && 'meta' in data)
+          const fileKey = `${f.name}#${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
           if (isChatLab) {
             const preview = await sourcesApi.preview(chatMetadata(data))
             if (!alive.current || getHub() !== hub) return
-            setFiles((cur) => [...cur, { name: f.name, format: 'chatlab', data, subjects: preview.subjects }])
+            setFiles((cur) => [...cur, { id: fileKey, name: f.name, format: 'chatlab', data, subjects: preview.subjects }])
             setTargets((cur) => mergeTargets(cur, preview.subjects, true))
           } else {
             const events = Array.isArray(data)
@@ -500,19 +502,22 @@ export function SourceSetupModal({
             const subjects = extractNormalizedSubjects(events)
             const fallbackSubj = subjectForTextDocument(kind, f.name.replace(/\.json$/i, ''), f.name)
             const resolvedSubjects = subjects.length > 0 ? subjects : [fallbackSubj]
-            const normalizedEvents = events.map((ev) =>
-              ev && typeof ev === 'object' && !('subject' in ev)
+            const normalizedEvents = events.map((ev) => {
+              if (!ev || typeof ev !== 'object') return ev
+              const subj = (ev as { subject?: Partial<SourceSubject> | null }).subject
+              return !subj || !subj.id || !subj.kind
                 ? { ...(ev as Record<string, unknown>), subject: fallbackSubj }
-                : ev,
-            )
-            setFiles((cur) => [...cur, { name: f.name, format: 'normalized', data: normalizedEvents, subjects: resolvedSubjects }])
+                : ev
+            })
+            setFiles((cur) => [...cur, { id: fileKey, name: f.name, format: 'normalized', data: normalizedEvents, subjects: resolvedSubjects }])
             setTargets((cur) => mergeTargets(cur, resolvedSubjects, true))
           }
         } else {
           if (!raw.trim()) continue
+          const fileKey = `${f.name}#${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
           const title = extractDocumentTitle(raw, f.name)
           const subject = subjectForTextDocument(kind, title, f.name)
-          setFiles((cur) => [...cur, { name: f.name, format: 'text', data: null, rawText: raw, title, subjects: [subject] }])
+          setFiles((cur) => [...cur, { id: fileKey, name: f.name, format: 'text', data: null, rawText: raw, title, subjects: [subject] }])
           setTargets((cur) => mergeTargets(cur, [subject], true))
         }
       }
@@ -612,7 +617,7 @@ export function SourceSetupModal({
         const total = { accepted: 0, duplicates: 0, filtered: 0 }
         const done = [...current.done]
         for (const f of files) {
-          if (done.includes(f.name)) continue
+          if (done.includes(f.id)) continue
           const rawInput =
             f.format === 'chatlab'
               ? { format: 'chatlab', data: f.data }
@@ -632,7 +637,7 @@ export function SourceSetupModal({
             total.filtered += r.filtered ?? 0
           }
           total.filtered += scoped.filtered
-          done.push(f.name)
+          done.push(f.id)
           setCreated({ ...current, done: [...done] })
         }
         importedResult = total
@@ -1284,7 +1289,7 @@ export function SourceSetupModal({
                     <>
                       <ul className="sources-file-list">
                         {files.map((f) => (
-                          <li key={f.name}>{f.name}</li>
+                          <li key={f.id}>{f.name}</li>
                         ))}
                       </ul>
                       <div className="sources-wizard-ready-banner" role="status">

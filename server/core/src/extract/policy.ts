@@ -37,14 +37,25 @@ export async function loadPolicy(db: Db, sourceId: string): Promise<ExtractionPo
 const parseLevel = (v: string): 'off' | 'approve' | 'auto_append' | 'auto_all' => (PolicyLevel.safeParse(v).success ? (v as ResolvedPolicy['level']) : 'approve')
 
 function matchingRule(policy: ExtractionPolicy, kind: CandidateKind, zone: string): PolicyRule | undefined {
-  const rules = policy.rules ?? []
-  // most specific first: kind + zone, then kind, then zone
-  return rules.find((r) => r.candidateKind === kind && (r.zone === 'any' || r.zone === zone))
+  const rules = (policy.rules ?? []).filter((r): r is PolicyRule => typeof r === 'object' && r !== null)
+  // most specific first: kind + zone, then kind + any, then zone, then wildcard any
+  return rules.find((r) => r.candidateKind === kind && r.zone === zone)
     ?? rules.find((r) => r.candidateKind === kind && r.zone === 'any')
     ?? rules.find((r) => r.candidateKind === undefined && r.zone === zone)
+    ?? rules.find((r) => r.candidateKind === undefined && r.zone === 'any')
 }
 
-export interface CandidateFacts { kind: CandidateKind; zone: string; path?: string | undefined; confidence: number; op?: string | undefined; create?: boolean | undefined; hasEvidence: boolean }
+export interface CandidateFacts {
+  kind: CandidateKind
+  zone: string
+  path?: string | undefined
+  confidence: number
+  op?: string | undefined
+  create?: boolean | undefined
+  hasEvidence: boolean
+  /** True when similarity lookup flagged an existing conflicting/near-duplicate item (e.g. `dedupe.action === 'update'`). */
+  hasConflict?: boolean | undefined
+}
 
 /** Resolve the effective level for one candidate. Auto levels fall back to `approve` when a guard fails. */
 export function resolveLevel(policy: ExtractionPolicy, facts: CandidateFacts, autoCountToday: number): ResolvedPolicy {
@@ -57,20 +68,27 @@ export function resolveLevel(policy: ExtractionPolicy, facts: CandidateFacts, au
   if (ruleLevel === 'off') return { level: 'off', ruleLevel, threshold, dailyCap, ...(rule ? { rule } : {}) }
   if (ruleLevel === 'approve') return { level: 'approve', ruleLevel, blockedReason: 'policy_approve', threshold, dailyCap, ...(rule ? { rule } : {}) }
   // hard exceptions that can never auto-apply
-  const hardNo = facts.zone === 'system' || !facts.hasEvidence || facts.kind === 'task'
+  const pathForbidden = facts.path !== undefined && facts.path !== '' && forbiddenTarget(facts.path) !== undefined
+  const hardNo = facts.zone === 'system' || pathForbidden || !facts.hasEvidence || facts.kind === 'task'
   const op = facts.op
-  const normPath = (facts.path ?? '').trim().replace(/^(?:\.\/|\/)+/, '')
+  const normPath = normalizeTargetPath(facts.path ?? '') ?? ''
   const additiveLeafCreate = facts.create === true && (
     facts.zone === 'journal' ||
-    (facts.zone === 'knowledge' && normPath.startsWith('knowledge/papers/'))
+    (facts.zone === 'knowledge' && normPath.toLowerCase().startsWith('knowledge/papers/'))
   )
-  const appendOnly = (op === 'append' && facts.create !== true) || additiveLeafCreate
-  const autoOk = ruleLevel === 'auto_all' ? (op === 'append' || facts.create === true || op === 'set_field') : appendOnly
+  const isTodoAppend = facts.kind === 'todo' && (op === undefined || op === 'append')
+  const todoBlockedByConflict = isTodoAppend && facts.hasConflict === true && ruleLevel === 'auto_append'
+  const appendOnly = (isTodoAppend && facts.hasConflict !== true) || (op === 'append' && facts.create !== true) || additiveLeafCreate
+  const autoOk = ruleLevel === 'auto_all'
+    ? (isTodoAppend || op === 'append' || facts.create === true || op === 'set_field')
+    : appendOnly
   if (hardNo || !autoOk || facts.confidence < threshold || autoCountToday >= dailyCap) {
     const blockedReason = hardNo
-      ? (facts.kind === 'task' ? 'task_requires_chief' : !facts.hasEvidence ? 'missing_evidence' : 'forbidden_zone')
+      ? (facts.kind === 'task' ? 'task_requires_chief' : !facts.hasEvidence ? 'missing_evidence' : pathForbidden ? 'forbidden_target' : 'forbidden_zone')
       : !autoOk
-        ? (op === 'replace_text' || op === 'set_field' ? 'replace_text_requires_task_or_approval' : facts.create === true ? 'create_requires_approval' : 'op_requires_approval')
+        ? (todoBlockedByConflict
+            ? 'similar_todo_conflict'
+            : (op === 'replace_text' || op === 'set_field' ? 'replace_text_requires_task_or_approval' : facts.create === true ? 'create_requires_approval' : 'op_requires_approval'))
         : facts.confidence < threshold
           ? 'below_confidence_threshold'
           : 'daily_cap_reached'
@@ -88,10 +106,24 @@ export async function autoAppliedToday(db: Db, sourceId: string, now = Date.now(
   return Number(r.rows[0]?.n ?? 0)
 }
 
+/** Normalize a vault path by collapsing empty/`.` segments; returns null on traversal (`..`), backslash, or control chars. */
+function normalizeTargetPath(path: string): string | null {
+  const trimmed = path.trim()
+  if (!trimmed || /[\0\r\n\\]/.test(trimmed) || trimmed.includes('..')) return null
+  const parts: string[] = []
+  for (const seg of trimmed.split('/')) {
+    if (seg === '' || seg === '.') continue
+    if (seg === '..') return null
+    parts.push(seg)
+  }
+  return parts.length === 0 ? null : parts.join('/')
+}
+
 /** True when a target path may never be written by the monitor, regardless of policy. */
 export function forbiddenTarget(path: string): string | undefined {
-  const norm = path.trim().replace(/^(?:\.\/|\/)+/, '').replace(/\/+$/, '').toLowerCase()
-  if (!norm || norm.includes('..') || norm.includes('\\')) return '目标路径不合法'
+  const clean = normalizeTargetPath(path)
+  if (clean === null) return '目标路径不合法'
+  const norm = clean.toLowerCase()
   if (norm === 'agents.md' || norm.endsWith('/agents.md') || norm === 'agents' || norm.endsWith('/agents')) {
     return 'AGENTS.md 指南不能由信息源Bot 修改'
   }
@@ -99,7 +131,7 @@ export function forbiddenTarget(path: string): string | undefined {
     return '_module.md 模块定义不能由信息源Bot 修改'
   }
   if (norm === 'sealed' || norm.startsWith('sealed/')) return 'sealed 私密分区不能由信息源Bot 修改'
-  if (norm === 'system' || norm.startsWith('system/') || zoneOf(path) === 'system') return 'system 分区不能由信息源Bot 修改'
+  if (norm === 'system' || norm.startsWith('system/') || zoneOf(clean) === 'system') return 'system 分区不能由信息源Bot 修改'
   return undefined
 }
 

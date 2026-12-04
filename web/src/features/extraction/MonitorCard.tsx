@@ -58,16 +58,24 @@ export function MonitorCard(): ReactElement {
         <p className="sources-monitor-last">{t('sources.monitor.workerSessions', { n: activeSessions })}</p>
       ) : null}
       {m?.lastError !== undefined ? <p className="sources-monitor-warn">{t('sources.monitor.lastError', { code: m.lastError })}</p> : null}
-      {m !== null && m.lastProcessedAt !== undefined ? (
-        <p className="sources-monitor-last">
-          {t('sources.monitor.lastRun', { time: relTime(new Date(m.lastProcessedAt).toISOString(), lang) })}
-        </p>
-      ) : null}
+      {(() => {
+        const lastIso = safeIsoOf(m?.lastProcessedAt)
+        return lastIso ? (
+          <p className="sources-monitor-last">
+            {t('sources.monitor.lastRun', { time: relTime(lastIso, lang) })}
+          </p>
+        ) : null
+      })()}
       <p className="sources-monitor-note">{t('sources.monitor.note')}</p>
     </Card>
   )
 }
 
 const cxMonitor = (base: string, tone: string): string => [base, `is-${tone}`].join(' ')
+const safeIsoOf = (ms: number | undefined): string | null => {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0 || Math.abs(ms) > 8.64e15) return null
+  const d = new Date(ms)
+  return Number.isNaN(d.getTime()) ? null : d.toISOString()
+}
 
 export type { MonitorData }

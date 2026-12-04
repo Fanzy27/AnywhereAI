@@ -32,6 +32,7 @@ import {
   CaldavPreconditionError,
   deleteCaldavEvent,
   discoverCaldav,
+  getCaldavResource,
   pullCaldav,
   putCaldavEvent,
   type CaldavCredentials,
@@ -40,10 +41,12 @@ import {
   createFeishuEvent,
   deleteFeishuEvent,
   FeishuPreconditionError,
+  getFeishuEvent,
   pullFeishuEvents,
   resolveAccountFeishuContext,
   resolveFeishuCalendarId,
   updateFeishuEvent,
+  type FeishuTokenContext,
 } from './providers/feishu-cal.ts'
 
 export type CalendarProvider = 'ics' | 'caldav' | 'feishu'
@@ -228,6 +231,17 @@ function snapshotHash(s: CalendarConflictSide): string {
   })
 }
 
+/**
+ * Compute the exact `calendarEventHash` produced after Markdown serialization & re-parsing,
+ * preventing echo loops and false conflicts when external titles/locations contain newlines,
+ * consecutive spaces, or comment markers normalized by `serializeEvent`.
+ */
+function roundTrippedLocalHash(ev: CalEvent, vaultPath: string): string {
+  const line = appendEvent('', ev, { docPath: vaultPath })
+  const parsed = parseEvents(vaultPath, line)[0]
+  return calendarEventHash(parsed ?? ev)
+}
+
 function cleanCreds(raw: Record<string, unknown> | undefined): Record<string, unknown> {
   if (!raw) return {}
   const out: Record<string, unknown> = {}
@@ -260,12 +274,22 @@ export class CalendarSyncService {
   private readonly fetchFn: typeof fetch
   private readonly now: () => number
   private readonly queue = new KeyedQueue()
-  private readonly activeSyncPaths = new Set<string>()
+  private readonly activeSyncPaths = new Map<string, number>()
   private readonly inflightJobs = new Set<Promise<unknown>>()
   private timer: ReturnType<typeof setInterval> | undefined
   private offCommit: (() => void) | undefined
   private pollBusy = false
   private ac: AbortController | undefined
+
+  private enterSyncPath(path: string): void {
+    this.activeSyncPaths.set(path, (this.activeSyncPaths.get(path) ?? 0) + 1)
+  }
+
+  private leaveSyncPath(path: string): void {
+    const next = (this.activeSyncPaths.get(path) ?? 0) - 1
+    if (next <= 0) this.activeSyncPaths.delete(path)
+    else this.activeSyncPaths.set(path, next)
+  }
 
   constructor(deps: CalendarSyncDeps) {
     this.db = deps.db
@@ -468,7 +492,18 @@ export class CalendarSyncService {
 
     let nextUrl = cur.url
     if (input.url !== undefined) {
-      nextUrl = input.url === null ? null : validateCalendarUrl(input.url, this.urlOpts).toString()
+      if (input.url === null) {
+        if (cur.provider === 'ics' || cur.provider === 'caldav') {
+          throw new ProtocolError('E_VALIDATION', `${cur.provider} account requires url`)
+        }
+        nextUrl = null
+      } else {
+        nextUrl = validateCalendarUrl(input.url, this.urlOpts).toString()
+      }
+    }
+    if (input.sourceId !== undefined && input.sourceId !== null) {
+      const src = (await this.db.query(`SELECT id FROM information_sources WHERE id = $1`, [input.sourceId])).rows[0]
+      if (!src) throw new ProtocolError('E_NOT_FOUND', 'linked source not found')
     }
     let nextCredsEnc = cur.credentials_enc
     if (input.credentials !== undefined) {
@@ -476,6 +511,8 @@ export class CalendarSyncService {
       const merged = { ...existingCreds, ...this.redeemClaimIfPresent(input.credentials) }
       nextCredsEnc = Object.keys(merged).length > 0 ? this.vault.encryptJson(merged) : null
     }
+    const nextCalendarId = input.calendarId === undefined ? cur.calendar_id : input.calendarId
+    const resetCursors = nextUrl !== cur.url || nextCalendarId !== cur.calendar_id
     const nextDirection: CalendarDirection =
       cur.provider === 'ics' ? 'pull' : (input.direction ?? cur.direction)
     const nextPaused = input.paused ?? cur.paused
@@ -494,13 +531,17 @@ export class CalendarSyncService {
               poll_interval_sec = $10,
               paused = $11,
               status = $12,
+              etag = CASE WHEN $14 THEN NULL ELSE etag END,
+              last_modified = CASE WHEN $14 THEN NULL ELSE last_modified END,
+              ctag = CASE WHEN $14 THEN NULL ELSE ctag END,
+              sync_token = CASE WHEN $14 THEN NULL ELSE sync_token END,
               updated_at = $13
         WHERE id = $1`,
       [
         id,
         input.name?.trim() || cur.name,
         nextUrl,
-        input.calendarId === undefined ? cur.calendar_id : input.calendarId,
+        nextCalendarId,
         input.sourceId === undefined ? cur.source_id : input.sourceId,
         nextCredsEnc,
         nextDirection,
@@ -510,15 +551,54 @@ export class CalendarSyncService {
         nextPaused,
         nextStatus,
         this.now(),
+        resetCursors,
       ],
     )
     return this.getAccountView(id)
   }
 
   async deleteAccount(id: string): Promise<void> {
-    const r = await this.db.query(`DELETE FROM calendar_sync_accounts WHERE id = $1`, [id])
-    if (!r.rowCount) throw new ProtocolError('E_NOT_FOUND', 'calendar sync account not found')
-    inboxBus.emit()
+    await this.queue.run(`acc:${id}`, async () => {
+      const acc = (
+        await this.db.query<{ id: string; provider: CalendarProvider; name: string }>(
+          `SELECT id, provider, name FROM calendar_sync_accounts WHERE id = $1`,
+          [id],
+        )
+      ).rows[0]
+      if (!acc) throw new ProtocolError('E_NOT_FOUND', 'calendar sync account not found')
+
+      const conflictedLinks = (
+        await this.db.query<{ vault_path: string; event_id: string }>(
+          `SELECT vault_path, event_id FROM calendar_event_links WHERE account_id = $1 AND conflict_state = 'conflict'`,
+          [id],
+        )
+      ).rows
+
+      await this.db.query(`DELETE FROM calendar_sync_accounts WHERE id = $1`, [id])
+
+      if (conflictedLinks.length > 0) {
+        const byPath = new Map<string, string[]>()
+        for (const l of conflictedLinks) {
+          const arr = byPath.get(l.vault_path) ?? []
+          arr.push(l.event_id)
+          byPath.set(l.vault_path, arr)
+        }
+        for (const [vaultPath, eventIds] of byPath) {
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const doc = await getDoc(this.db, vaultPath)
+            if (!doc) break
+            let nextBody = doc.body
+            for (const eid of eventIds) {
+              nextBody = applyEventPatch(nextBody, eid, { conflictWith: undefined }, { docPath: vaultPath })
+            }
+            if (nextBody === doc.body) break
+            const ok = await this.commitSyncDoc(acc.provider, acc.name, vaultPath, nextBody, doc.revision, doc.lang).catch(() => true)
+            if (ok) break
+          }
+        }
+      }
+      inboxBus.emit()
+    })
   }
 
   async syncAccount(accountId: string): Promise<SyncAccountResult> {
@@ -555,10 +635,11 @@ export class CalendarSyncService {
 
     try {
       const creds = this.decryptCreds(acc)
-      let remoteEvents: NormalizedRemoteEvent[] = []
+      let rawRemoteEvents: NormalizedRemoteEvent[] = []
       let remoteRawUids = new Set<string>()
       let deletedHrefs = new Set<string>()
-      let canInferMissingDeletions = false
+      let deletionScope: 'none' | 'all' | 'time-range' = 'none'
+      let expandWindow: { startDay: string; endDay: string } | null = null
       let nextEtag = acc.etag
       let nextLastModified = acc.last_modified
       let nextCtag = acc.ctag
@@ -582,8 +663,9 @@ export class CalendarSyncService {
           nextEtag = res.etag
           nextLastModified = res.lastModified
           remoteRawUids = new Set(res.calendar.rawUids)
-          canInferMissingDeletions = true
-          remoteEvents = res.calendar.events.map((ev) => ({
+          deletionScope = 'all'
+          expandWindow = res.expandWindow
+          rawRemoteEvents = res.calendar.events.map((ev) => ({
             externalUid: ev.occurrenceKey,
             rawUid: ev.uid,
             remoteHref: null,
@@ -618,11 +700,12 @@ export class CalendarSyncService {
           nextCtag = res.ctag
           nextSyncToken = res.syncToken
           deletedHrefs = new Set(res.deletedHrefs)
-          canInferMissingDeletions = true
+          expandWindow = res.expandWindow
+          deletionScope = res.syncMode === 'incremental' ? 'none' : res.syncMode === 'time-range' ? 'time-range' : 'all'
           for (const r of res.resources) {
             for (const u of r.rawUids) remoteRawUids.add(u)
             for (const ev of r.events) {
-              remoteEvents.push({
+              rawRemoteEvents.push({
                 externalUid: ev.occurrenceKey,
                 rawUid: ev.uid,
                 remoteHref: r.href,
@@ -669,7 +752,8 @@ export class CalendarSyncService {
           now: this.now(),
         })
         nextSyncToken = res.syncToken
-        remoteEvents = res.events.map((ev) => ({
+        deletedHrefs = new Set(res.deletedEventIds)
+        rawRemoteEvents = res.events.map((ev) => ({
           externalUid: ev.externalUid,
           rawUid: ev.externalUid,
           remoteHref: ev.remoteHref,
@@ -687,6 +771,11 @@ export class CalendarSyncService {
         }))
       }
 
+      // Deduplicate by externalUid (last-write-wins) so duplicate UIDs in a single feed/paginated pull never orphan duplicate Markdown lines.
+      const dedupMap = new Map<string, NormalizedRemoteEvent>()
+      for (const item of rawRemoteEvents) dedupMap.set(item.externalUid, item)
+      const remoteEvents = [...dedupMap.values()]
+
       pulled = remoteEvents.length
 
       // Load existing links for this account
@@ -695,18 +784,60 @@ export class CalendarSyncService {
       ).rows
       const linkByUid = new Map(existingLinks.map((l) => [l.external_uid, l]))
 
-      // Synthesize remote cancellations for deleted CalDAV resources or ICS feeds missing previously synced UIDs
+      // Lazy doc cache for checking whether a CalDAV time-range link falls inside `expandWindow`
+      const cachedDocEvents = new Map<string, Map<string, CalEvent>>()
+      const getCachedLocalEv = async (vp: string, eid: string): Promise<CalEvent | undefined> => {
+        let map = cachedDocEvents.get(vp)
+        if (!map) {
+          const d = await getDoc(this.db, vp)
+          map = new Map((d ? parseEvents(vp, d.body) : []).map((e) => [e.id, e]))
+          cachedDocEvents.set(vp, map)
+        }
+        return map.get(eid)
+      }
+
+      // Synthesize remote cancellations for deleted resources, full-feed removals, or EXDATE'd in-window RRULE occurrences
       const seenRemoteUids = new Set(remoteEvents.map((r) => r.externalUid))
       const cancelPaths = new Set<string>()
       const pendingCancellations = new Map<string, CalendarEventLinkRow[]>()
 
       for (const link of existingLinks) {
         if (seenRemoteUids.has(link.external_uid)) continue
-        const baseUid = link.external_uid.split('#')[0]!
-        const isDeletedHref = link.remote_href !== null && deletedHrefs.has(link.remote_href)
-        const isMissingIcs = acc.provider === 'ics' && canInferMissingDeletions && !remoteRawUids.has(baseUid)
-        const isMissingCaldav = acc.provider === 'caldav' && canInferMissingDeletions && !remoteRawUids.has(baseUid)
-        if (isDeletedHref || isMissingIcs || isMissingCaldav) {
+        const hashIdx = link.external_uid.indexOf('#')
+        const baseUid = hashIdx >= 0 ? link.external_uid.slice(0, hashIdx) : link.external_uid
+        const occDay = hashIdx >= 0 ? link.external_uid.slice(hashIdx + 1, hashIdx + 11) : null
+        const hasValidOccDay = Boolean(occDay && /^\d{4}-\d{2}-\d{2}$/.test(occDay))
+        const isOccInWindow = Boolean(hasValidOccDay && expandWindow && occDay! >= expandWindow.startDay && occDay! <= expandWindow.endDay)
+
+        const isDeletedHref =
+          (link.remote_href !== null && deletedHrefs.has(link.remote_href)) ||
+          (acc.provider === 'feishu' && deletedHrefs.has(link.external_uid))
+
+        let isMissing = false
+        if (remoteRawUids.has(baseUid)) {
+          // Recurring master still exists remotely, but this specific in-window occurrence disappeared (e.g. EXDATE / RRULE edit).
+          if (isOccInWindow) isMissing = true
+        } else if (deletionScope === 'all') {
+          isMissing = true
+        } else if (deletionScope === 'time-range' && expandWindow) {
+          // CalDAV REPORT calendar-query only returns events overlapping [expandWindow.startDay, expandWindow.endDay].
+          // NEVER cancel historical or far-future events outside that queried time-range!
+          if (hasValidOccDay) {
+            isMissing = isOccInWindow
+          } else {
+            const localEv = await getCachedLocalEv(link.vault_path, link.event_id)
+            if (localEv) {
+              const evStartDay = localEv.start.slice(0, 10)
+              const evEndDay = localEv.end.slice(0, 10)
+              isMissing = evEndDay >= expandWindow.startDay && evStartDay <= expandWindow.endDay
+            } else {
+              const month = link.vault_path.startsWith('calendar/') ? link.vault_path.slice('calendar/'.length) : ''
+              isMissing = Boolean(month && month >= expandWindow.startDay.slice(0, 7) && month <= expandWindow.endDay.slice(0, 7))
+            }
+          }
+        }
+
+        if (isDeletedHref || isMissing) {
           cancelPaths.add(link.vault_path)
           const arr = pendingCancellations.get(link.vault_path) ?? []
           arr.push(link)
@@ -714,9 +845,26 @@ export class CalendarSyncService {
         }
       }
 
+      // Handle cross-month reschedules before per-month inbound writes so moving an event from YYYY-MM to another YYYY-MM
+      // migrates cleanly instead of triggering a bogus local-deleted conflict.
+      const remainingRemote: NormalizedRemoteEvent[] = []
+      for (const r of remoteEvents) {
+        const vp = eventDocPath(r.event)
+        const existing = linkByUid.get(r.externalUid)
+        if (existing && existing.vault_path !== vp) {
+          const moved = await this.moveEventAcrossMonths(acc, tag, existing, r, vp)
+          if (moved.handled) {
+            updated += moved.updated
+            conflicts += moved.conflicts
+            continue
+          }
+        }
+        remainingRemote.push(r)
+      }
+
       // Group incoming events by target vault path (`calendar/YYYY-MM`)
       const byPath = new Map<string, NormalizedRemoteEvent[]>()
-      for (const r of remoteEvents) {
+      for (const r of remainingRemote) {
         const vp = eventDocPath(r.event)
         const arr = byPath.get(vp) ?? []
         arr.push(r)
@@ -797,7 +945,7 @@ export class CalendarSyncService {
     baseRevision: number,
     lang: 'zh' | 'en',
   ): Promise<boolean> {
-    this.activeSyncPaths.add(vaultPath)
+    this.enterSyncPath(vaultPath)
     try {
       const r = await commit(
         {
@@ -816,8 +964,94 @@ export class CalendarSyncService {
       }
       return true
     } finally {
-      this.activeSyncPaths.delete(vaultPath)
+      this.leaveSyncPath(vaultPath)
     }
+  }
+
+  private async moveEventAcrossMonths(
+    acc: CalendarSyncAccountRow,
+    tag: string,
+    existing: CalendarEventLinkRow,
+    item: NormalizedRemoteEvent,
+    targetPath: string,
+  ): Promise<{ handled: boolean; updated: number; conflicts: number }> {
+    const oldDoc = await getDoc(this.db, existing.vault_path)
+    const oldEvents = oldDoc ? parseEvents(existing.vault_path, oldDoc.body) : []
+    const oldLocalEv = oldEvents.find((e) => e.id === existing.event_id)
+    if (!oldLocalEv) return { handled: false, updated: 0, conflicts: 0 }
+
+    const rHash = calendarEventHash(item.event)
+    const lHash = calendarEventHash(oldLocalEv)
+    const localChanged = lHash !== existing.local_hash
+    const now = this.now()
+
+    if (localChanged && lHash !== rHash) {
+      // Concurrent local edit in old month + remote reschedule to new month -> conflict on old path
+      await this.annotateConflictWithRetry(acc, existing.vault_path, oldLocalEv.id, existing.id)
+      await this.recordConflict(
+        acc,
+        existing,
+        existing.vault_path,
+        oldLocalEv.id,
+        toSnapshot(oldLocalEv),
+        toSnapshot(item.event),
+        item.remoteEtag,
+        item.remoteHref,
+      )
+      inboxBus.emit()
+      return { handled: true, updated: 0, conflicts: 1 }
+    }
+
+    // Remove from old month doc
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const curOld = await getDoc(this.db, existing.vault_path)
+      if (!curOld) break
+      const removedBody = removeEvent(curOld.body, existing.event_id, { docPath: existing.vault_path })
+      if (removedBody === curOld.body) break
+      const ok = await this.commitSyncDoc(acc.provider, acc.name, existing.vault_path, removedBody, curOld.revision, curOld.lang)
+      if (ok) break
+    }
+
+    // Append to new month doc
+    const targetMonth = targetPath.startsWith('calendar/') ? targetPath.slice('calendar/'.length) : new Date(now).toISOString().slice(0, 7)
+    const today = new Date(now).toISOString().slice(0, 10)
+    let nextEventId = existing.event_id
+    let storedLocalHash = rHash
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const curNew = await getDoc(this.db, targetPath)
+      const baseRev = curNew?.revision ?? 0
+      const origBody = curNew?.body ?? ''
+      let nextBody = origBody || newCalendarDoc(targetMonth, targetMonth, today)
+      const existingIds = new Set(parseEvents(targetPath, nextBody).map((e) => e.id))
+      nextEventId = existing.event_id
+      let suffix = 1
+      while (existingIds.has(nextEventId)) {
+        nextEventId = `${deterministicSyncEventId(acc.id, item.externalUid)}_${String(suffix++)}`
+      }
+      const ev: CalEvent = { ...item.event, id: nextEventId, by: 'sync', syncedTo: tag }
+      nextBody = appendEvent(nextBody, ev, { docPath: targetPath })
+      storedLocalHash = roundTrippedLocalHash(ev, targetPath)
+      const ok = await this.commitSyncDoc(acc.provider, acc.name, targetPath, nextBody, baseRev, curNew?.lang ?? 'zh')
+      if (ok) break
+    }
+
+    await this.db.query(
+      `UPDATE calendar_event_links
+          SET vault_path = $2,
+              event_id = $3,
+              remote_href = $4,
+              remote_etag = $5,
+              local_hash = $6,
+              remote_hash = $7,
+              conflict_state = 'clean',
+              last_synced_at = $8
+        WHERE id = $1`,
+      [existing.id, targetPath, nextEventId, item.remoteHref, item.remoteEtag, storedLocalHash, rHash, now],
+    )
+    if (existing.conflict_state === 'conflict') {
+      await this.db.query(`DELETE FROM calendar_sync_conflicts WHERE link_id = $1 AND status = 'pending'`, [existing.id])
+    }
+    return { handled: true, updated: 1, conflicts: 0 }
   }
 
   private async applyPathInbound(
@@ -831,7 +1065,7 @@ export class CalendarSyncService {
     const month = vaultPath.startsWith('calendar/') ? vaultPath.slice('calendar/'.length) : new Date(this.now()).toISOString().slice(0, 7)
     const today = new Date(this.now()).toISOString().slice(0, 10)
 
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 5; attempt++) {
       const current = await getDoc(this.db, vaultPath)
       const baseRev = current?.revision ?? 0
       const origBody = current?.body ?? ''
@@ -859,17 +1093,18 @@ export class CalendarSyncService {
           const ev: CalEvent = { ...item.event, id: eventId, by: 'sync', syncedTo: tag }
           nextBody = appendEvent(nextBody, ev, { docPath: vaultPath })
           localById.set(eventId, ev)
+          const storedLocalHash = roundTrippedLocalHash(ev, vaultPath)
           created++
           const linkId = newId('calnk')
           dbOps.push(async () => {
             await this.db.query(
               `INSERT INTO calendar_event_links(id, account_id, external_uid, remote_href, remote_etag, vault_path, event_id, local_hash, remote_hash, conflict_state, last_synced_at)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,'clean',$9)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'clean',$10)
                ON CONFLICT (account_id, external_uid) DO UPDATE
                SET remote_href = EXCLUDED.remote_href, remote_etag = EXCLUDED.remote_etag, vault_path = EXCLUDED.vault_path,
                    event_id = EXCLUDED.event_id, local_hash = EXCLUDED.local_hash, remote_hash = EXCLUDED.remote_hash,
                    conflict_state = 'clean', last_synced_at = EXCLUDED.last_synced_at`,
-              [linkId, acc.id, item.externalUid, item.remoteHref, item.remoteEtag, vaultPath, eventId, rHash, now],
+              [linkId, acc.id, item.externalUid, item.remoteHref, item.remoteEtag, vaultPath, eventId, storedLocalHash, rHash, now],
             )
           })
           continue
@@ -906,6 +1141,8 @@ export class CalendarSyncService {
           continue
         }
 
+        const remoteRoundedHash = roundTrippedLocalHash({ ...item.event, id: localEv.id, by: 'sync', syncedTo: tag }, vaultPath)
+
         if (remoteChanged && !localChanged) {
           nextBody = applyEventPatch(
             nextBody,
@@ -928,16 +1165,37 @@ export class CalendarSyncService {
           dbOps.push(async () => {
             await this.db.query(
               `UPDATE calendar_event_links
-                  SET remote_href = $2, remote_etag = $3, local_hash = $4, remote_hash = $4, conflict_state = 'clean', last_synced_at = $5
+                  SET remote_href = $2, remote_etag = $3, local_hash = $4, remote_hash = $5, conflict_state = 'clean', last_synced_at = $6
                 WHERE id = $1`,
-              [existing.id, item.remoteHref, item.remoteEtag, rHash, now],
+              [existing.id, item.remoteHref, item.remoteEtag, remoteRoundedHash, rHash, now],
             )
+            if (existing.conflict_state === 'conflict') {
+              await this.db.query(`DELETE FROM calendar_sync_conflicts WHERE link_id = $1 AND status = 'pending'`, [existing.id])
+            }
           })
           continue
         }
 
         if (remoteChanged && localChanged) {
-          // Both changed concurrently -> CONFLICT! Preserve human/agent edits and annotate conflictWith.
+          // If both sides independently converged to the identical canonical event, do NOT create a false conflict!
+          if (lHash === rHash || lHash === remoteRoundedHash) {
+            if (localEv.conflictWith) {
+              nextBody = applyEventPatch(nextBody, localEv.id, { conflictWith: undefined }, { docPath: vaultPath })
+            }
+            dbOps.push(async () => {
+              await this.db.query(
+                `UPDATE calendar_event_links
+                    SET remote_href = $2, remote_etag = $3, local_hash = $4, remote_hash = $5, conflict_state = 'clean', last_synced_at = $6
+                  WHERE id = $1`,
+                [existing.id, item.remoteHref, item.remoteEtag, lHash, rHash, now],
+              )
+              if (existing.conflict_state === 'conflict') {
+                await this.db.query(`DELETE FROM calendar_sync_conflicts WHERE link_id = $1 AND status = 'pending'`, [existing.id])
+              }
+            })
+            continue
+          }
+          // Both changed divergently -> CONFLICT! Preserve human/agent edits and annotate conflictWith.
           nextBody = applyEventPatch(nextBody, localEv.id, { conflictWith: existing.id }, { docPath: vaultPath })
           conflicts++
           const localSnap = toSnapshot(localEv)
@@ -1045,6 +1303,131 @@ export class CalendarSyncService {
     }
   }
 
+  private async annotateConflictWithRetry(
+    acc: CalendarSyncAccountRow,
+    vaultPath: string,
+    eventId: string,
+    linkId: string,
+  ): Promise<void> {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const latestDoc = await getDoc(this.db, vaultPath)
+      if (!latestDoc) return
+      const patched = applyEventPatch(latestDoc.body, eventId, { conflictWith: linkId }, { docPath: vaultPath })
+      if (patched === latestDoc.body) return
+      const ok = await this.commitSyncDoc(acc.provider, acc.name, vaultPath, patched, latestDoc.revision, latestDoc.lang)
+      if (ok) return
+    }
+  }
+
+  private async fetchRemoteConflictState(
+    acc: CalendarSyncAccountRow,
+    creds: Record<string, unknown>,
+    link: CalendarEventLinkRow,
+    fallback: CalendarConflictSide,
+    ensureFeishu: () => Promise<{ ctx: FeishuTokenContext; calId: string } | null>,
+  ): Promise<{ deleted: boolean; remoteSnap: CalendarConflictSide; latestEtag: string | null }> {
+    const signal = this.ac?.signal
+    if (acc.provider === 'caldav' && acc.url) {
+      if (link.remote_href) {
+        const direct = await getCaldavResource({
+          collectionUrl: acc.url,
+          remoteHref: link.remote_href,
+          timezone: acc.timezone,
+          creds: creds as CaldavCredentials,
+          ...this.urlOpts,
+          signal,
+          fetchFn: this.fetchFn,
+          now: this.now(),
+        }).catch(() => null)
+        if (direct) {
+          if (direct.deleted) {
+            return { deleted: true, remoteSnap: { ...fallback, status: 'cancelled', deleted: true }, latestEtag: null }
+          }
+          const match = direct.events.find((e) => e.occurrenceKey === link.external_uid || e.uid === link.external_uid) ?? direct.events[0]
+          if (match) {
+            return {
+              deleted: false,
+              remoteSnap: {
+                title: match.summary,
+                start: match.start,
+                end: match.end,
+                ...(match.allDay ? { allDay: true } : {}),
+                ...(match.location ? { location: match.location } : {}),
+                ...(match.attendees?.length ? { people: match.attendees } : {}),
+                status: match.status,
+              },
+              latestEtag: direct.etag,
+            }
+          }
+        }
+      }
+      const pulled = await pullCaldav({
+        url: acc.url,
+        creds: creds as CaldavCredentials,
+        timezone: acc.timezone,
+        ...this.urlOpts,
+        signal,
+        fetchFn: this.fetchFn,
+        now: this.now(),
+      }).catch(() => null)
+      if (pulled && !pulled.unchanged) {
+        for (const r of pulled.resources) {
+          const match = r.events.find((e) => e.occurrenceKey === link.external_uid || e.uid === link.external_uid)
+          if (match) {
+            return {
+              deleted: false,
+              remoteSnap: {
+                title: match.summary,
+                start: match.start,
+                end: match.end,
+                ...(match.allDay ? { allDay: true } : {}),
+                ...(match.location ? { location: match.location } : {}),
+                ...(match.attendees?.length ? { people: match.attendees } : {}),
+                status: match.status,
+              },
+              latestEtag: r.etag,
+            }
+          }
+        }
+        const baseUid = link.external_uid.split('#')[0]!
+        if ((link.remote_href && pulled.deletedHrefs.includes(link.remote_href)) || !pulled.resources.some((r) => r.rawUids.includes(baseUid))) {
+          return { deleted: true, remoteSnap: { ...fallback, status: 'cancelled', deleted: true }, latestEtag: null }
+        }
+      }
+    } else if (acc.provider === 'feishu') {
+      const fs = await ensureFeishu().catch(() => null)
+      if (fs) {
+        const fetched = await getFeishuEvent(fs.ctx, {
+          calendarId: fs.calId,
+          eventId: link.remote_href ?? link.external_uid,
+          timezone: acc.timezone,
+          ...this.urlOpts,
+          signal,
+          fetchFn: this.fetchFn,
+        }).catch(() => null)
+        if (fetched) {
+          if (fetched.deleted) {
+            return { deleted: true, remoteSnap: { ...fallback, status: 'cancelled', deleted: true }, latestEtag: null }
+          }
+          const ev = fetched.event
+          return {
+            deleted: false,
+            remoteSnap: {
+              title: ev.title,
+              start: ev.start,
+              end: ev.end,
+              ...(ev.allDay ? { allDay: true } : {}),
+              ...(ev.location ? { location: ev.location } : {}),
+              status: ev.status,
+            },
+            latestEtag: ev.remoteEtag,
+          }
+        }
+      }
+    }
+    return { deleted: false, remoteSnap: fallback, latestEtag: null }
+  }
+
   private async pushPathForAccount(
     acc: CalendarSyncAccountRow,
     vaultPath: string,
@@ -1064,24 +1447,29 @@ export class CalendarSyncService {
     let conflicts = 0
     const creds = this.decryptCreds(acc)
     const signal = this.ac?.signal
-    const feishuCtx =
-      acc.provider === 'feishu'
-        ? await resolveAccountFeishuContext({
-            db: this.db,
-            vault: this.vault,
-            accountId: acc.id,
-            sourceId: acc.source_id,
-            url: acc.url,
-            credentialsEnc: acc.credentials_enc,
-            ...this.urlOpts,
-            signal,
-            fetchFn: this.fetchFn,
-          })
-        : null
-    const resolvedFeishuCal =
-      feishuCtx && acc.provider === 'feishu'
-        ? await resolveFeishuCalendarId(feishuCtx, calendarId ?? acc.calendar_id, { ...this.urlOpts, signal, fetchFn: this.fetchFn })
-        : null
+    let feishuResolved: { ctx: FeishuTokenContext; calId: string } | null | undefined
+    const ensureFeishu = async (): Promise<{ ctx: FeishuTokenContext; calId: string } | null> => {
+      if (acc.provider !== 'feishu') return null
+      if (feishuResolved !== undefined) return feishuResolved
+      const ctx = await resolveAccountFeishuContext({
+        db: this.db,
+        vault: this.vault,
+        accountId: acc.id,
+        sourceId: acc.source_id,
+        url: acc.url,
+        credentialsEnc: acc.credentials_enc,
+        ...this.urlOpts,
+        signal,
+        fetchFn: this.fetchFn,
+      })
+      const calId = await resolveFeishuCalendarId(ctx, calendarId ?? acc.calendar_id, {
+        ...this.urlOpts,
+        signal,
+        fetchFn: this.fetchFn,
+      })
+      feishuResolved = { ctx, calId }
+      return feishuResolved
+    }
 
     const linkedEventIds = new Set(links.map((l) => l.event_id))
 
@@ -1100,23 +1488,48 @@ export class CalendarSyncService {
               signal,
               fetchFn: this.fetchFn,
             })
-          } else if (acc.provider === 'feishu' && feishuCtx && resolvedFeishuCal && link.remote_href) {
-            await deleteFeishuEvent(feishuCtx, {
-              calendarId: resolvedFeishuCal,
-              eventId: link.remote_href,
-              ...this.urlOpts,
-              signal,
-              fetchFn: this.fetchFn,
-            })
+          } else if (acc.provider === 'feishu' && link.remote_href) {
+            const fs = await ensureFeishu()
+            if (fs) {
+              await deleteFeishuEvent(fs.ctx, {
+                calendarId: fs.calId,
+                eventId: link.remote_href,
+                ...this.urlOpts,
+                signal,
+                fetchFn: this.fetchFn,
+              })
+            }
           }
           await this.db.query(`DELETE FROM calendar_event_links WHERE id = $1`, [link.id])
           pushed++
         } catch (err) {
           if (err instanceof CaldavPreconditionError || err instanceof FeishuPreconditionError) {
-            conflicts++
-            const fallbackRemote: CalendarConflictSide = { title: link.external_uid, start: `${vaultPath.slice(9)}-01T09:00:00`, end: `${vaultPath.slice(9)}-01T10:00:00`, status: 'confirmed' }
-            await this.recordConflict(acc, link, vaultPath, link.event_id, { ...fallbackRemote, status: 'cancelled', deleted: true }, fallbackRemote, null, link.remote_href)
-            inboxBus.emit()
+            const monthStr = /^calendar\/\d{4}-\d{2}$/.test(vaultPath) ? vaultPath.slice(9) : new Date(this.now()).toISOString().slice(0, 7)
+            const fallbackRemote: CalendarConflictSide = {
+              title: link.external_uid,
+              start: `${monthStr}-01T09:00:00`,
+              end: `${monthStr}-01T10:00:00`,
+              status: 'confirmed',
+            }
+            const fetched = await this.fetchRemoteConflictState(acc, creds, link, fallbackRemote, ensureFeishu)
+            if (fetched.deleted) {
+              // Both sides deleted -> clean up link with no conflict
+              await this.db.query(`DELETE FROM calendar_event_links WHERE id = $1`, [link.id])
+              pushed++
+            } else {
+              conflicts++
+              await this.recordConflict(
+                acc,
+                link,
+                vaultPath,
+                link.event_id,
+                { ...fetched.remoteSnap, status: 'cancelled', deleted: true },
+                fetched.remoteSnap,
+                fetched.latestEtag,
+                link.remote_href,
+              )
+              inboxBus.emit()
+            }
           } else {
             throw err
           }
@@ -1147,69 +1560,32 @@ export class CalendarSyncService {
             [link.id, putRes.href, putRes.etag, lHash, this.now()],
           )
           pushed++
-        } else if (acc.provider === 'feishu' && feishuCtx && resolvedFeishuCal) {
-          const upd = await updateFeishuEvent(feishuCtx, {
-            calendarId: resolvedFeishuCal,
-            eventId: link.remote_href ?? link.external_uid,
-            event: localEv,
-            timezone: acc.timezone,
-            ...this.urlOpts,
-            signal,
-            fetchFn: this.fetchFn,
-          })
-          await this.db.query(
-            `UPDATE calendar_event_links SET remote_etag = $2, local_hash = $3, remote_hash = $3, last_synced_at = $4 WHERE id = $1`,
-            [link.id, upd.etag, lHash, this.now()],
-          )
-          pushed++
-        }
-      } catch (err) {
-        if (err instanceof CaldavPreconditionError || err instanceof FeishuPreconditionError) {
-          conflicts++
-          let remoteSnap = toSnapshot(localEv)
-          let latestEtag: string | null = null
-          if (acc.provider === 'caldav' && acc.url) {
-            const pulled = await pullCaldav({
-              url: acc.url,
-              creds: creds as CaldavCredentials,
+        } else if (acc.provider === 'feishu') {
+          const fs = await ensureFeishu()
+          if (fs) {
+            const upd = await updateFeishuEvent(fs.ctx, {
+              calendarId: fs.calId,
+              eventId: link.remote_href ?? link.external_uid,
+              event: localEv,
               timezone: acc.timezone,
               ...this.urlOpts,
               signal,
               fetchFn: this.fetchFn,
-              now: this.now(),
-            }).catch(() => null)
-            if (pulled && !pulled.unchanged) {
-              let found = false
-              for (const r of pulled.resources) {
-                const match = r.events.find((e) => e.occurrenceKey === link.external_uid || e.uid === link.external_uid)
-                if (match) {
-                  found = true
-                  remoteSnap = {
-                    title: match.summary,
-                    start: match.start,
-                    end: match.end,
-                    ...(match.allDay ? { allDay: true } : {}),
-                    ...(match.location ? { location: match.location } : {}),
-                    ...(match.attendees?.length ? { people: match.attendees } : {}),
-                    status: match.status,
-                  }
-                  latestEtag = r.etag
-                  break
-                }
-              }
-              const baseUid = link.external_uid.split('#')[0]!
-              if (!found && ((link.remote_href && pulled.deletedHrefs.includes(link.remote_href)) || !pulled.resources.some((r) => r.rawUids.includes(baseUid)))) {
-                remoteSnap = { ...toSnapshot(localEv), status: 'cancelled', deleted: true }
-              }
-            }
+            })
+            await this.db.query(
+              `UPDATE calendar_event_links SET remote_etag = $2, local_hash = $3, remote_hash = $3, last_synced_at = $4 WHERE id = $1`,
+              [link.id, upd.etag, lHash, this.now()],
+            )
+            pushed++
           }
-          if (doc) {
-            const patched = applyEventPatch(doc.body, localEv.id, { conflictWith: link.id }, { docPath: vaultPath })
-            if (patched !== doc.body) {
-              await this.commitSyncDoc(acc.provider, acc.name, vaultPath, patched, doc.revision, doc.lang)
-            }
-          }
-          await this.recordConflict(acc, link, vaultPath, localEv.id, toSnapshot(localEv), remoteSnap, latestEtag, link.remote_href)
+        }
+      } catch (err) {
+        if (err instanceof CaldavPreconditionError || err instanceof FeishuPreconditionError) {
+          conflicts++
+          const localSnap = toSnapshot(localEv)
+          const fetched = await this.fetchRemoteConflictState(acc, creds, link, localSnap, ensureFeishu)
+          await this.annotateConflictWithRetry(acc, vaultPath, localEv.id, link.id)
+          await this.recordConflict(acc, link, vaultPath, localEv.id, localSnap, fetched.remoteSnap, fetched.latestEtag, link.remote_href)
           inboxBus.emit()
         } else {
           throw err
@@ -1245,27 +1621,50 @@ export class CalendarSyncService {
             [newId('calnk'), acc.id, externalUid, putRes.href, putRes.etag, vaultPath, localEv.id, lHash, this.now()],
           )
           pushed++
-        } else if (acc.provider === 'feishu' && feishuCtx && resolvedFeishuCal) {
-          const cr = await createFeishuEvent(feishuCtx, {
-            calendarId: resolvedFeishuCal,
-            event: localEv,
-            timezone: acc.timezone,
-            ...this.urlOpts,
-            signal,
-            fetchFn: this.fetchFn,
-          })
-          await this.db.query(
-            `INSERT INTO calendar_event_links(id, account_id, external_uid, remote_href, remote_etag, vault_path, event_id, local_hash, remote_hash, conflict_state, last_synced_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,'clean',$9)
-             ON CONFLICT DO NOTHING`,
-            [newId('calnk'), acc.id, cr.eventId, cr.eventId, cr.etag, vaultPath, localEv.id, lHash, this.now()],
-          )
-          pushed++
+        } else if (acc.provider === 'feishu') {
+          const fs = await ensureFeishu()
+          if (fs) {
+            const cr = await createFeishuEvent(fs.ctx, {
+              calendarId: fs.calId,
+              event: localEv,
+              timezone: acc.timezone,
+              ...this.urlOpts,
+              signal,
+              fetchFn: this.fetchFn,
+            })
+            await this.db.query(
+              `INSERT INTO calendar_event_links(id, account_id, external_uid, remote_href, remote_etag, vault_path, event_id, local_hash, remote_hash, conflict_state, last_synced_at)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,'clean',$9)
+               ON CONFLICT DO NOTHING`,
+              [newId('calnk'), acc.id, cr.eventId, cr.eventId, cr.etag, vaultPath, localEv.id, lHash, this.now()],
+            )
+            pushed++
+          }
         }
       }
     }
 
     return { pushed, conflicts }
+  }
+
+  private conflictView(r: CalendarSyncConflictRow & { account_name: string; provider: CalendarProvider }): CalendarSyncConflictView {
+    return {
+      id: r.id,
+      accountId: r.account_id,
+      accountName: r.account_name,
+      provider: r.provider,
+      linkId: r.link_id,
+      vaultPath: r.vault_path,
+      eventId: r.event_id,
+      externalUid: r.external_uid,
+      base: r.base_snapshot,
+      local: r.local_snapshot,
+      remote: r.remote_snapshot,
+      status: r.status,
+      resolution: r.resolution,
+      createdAt: r.created_at,
+      resolvedAt: r.resolved_at,
+    }
   }
 
   async listConflicts(opts: { status?: 'pending' | 'resolved' | 'all'; limit?: number } = {}): Promise<CalendarSyncConflictView[]> {
@@ -1284,39 +1683,47 @@ export class CalendarSyncService {
         args,
       )
     ).rows
-    return rows.map((r) => ({
-      id: r.id,
-      accountId: r.account_id,
-      accountName: r.account_name,
-      provider: r.provider,
-      linkId: r.link_id,
-      vaultPath: r.vault_path,
-      eventId: r.event_id,
-      externalUid: r.external_uid,
-      base: r.base_snapshot,
-      local: r.local_snapshot,
-      remote: r.remote_snapshot,
-      status: r.status,
-      resolution: r.resolution,
-      createdAt: r.created_at,
-      resolvedAt: r.resolved_at,
-    }))
+    return rows.map((r) => this.conflictView(r))
+  }
+
+  private async getConflictView(conflictId: string): Promise<CalendarSyncConflictView> {
+    const row = (
+      await this.db.query<CalendarSyncConflictRow & { account_name: string; provider: CalendarProvider }>(
+        `SELECT c.*, a.name AS account_name, a.provider
+           FROM calendar_sync_conflicts c
+           JOIN calendar_sync_accounts a ON a.id = c.account_id
+          WHERE c.id = $1`,
+        [conflictId],
+      )
+    ).rows[0]
+    if (!row) throw new ProtocolError('E_NOT_FOUND', 'calendar conflict not found')
+    return this.conflictView(row)
   }
 
   async resolveConflict(
     conflictId: string,
     resolution: ConflictResolution,
   ): Promise<{ conflict: CalendarSyncConflictView; changesetId?: string }> {
-    const row = (
+    const initial = (
       await this.db.query<CalendarSyncConflictRow>(
         `SELECT * FROM calendar_sync_conflicts WHERE id = $1`,
         [conflictId],
       )
     ).rows[0]
-    if (!row) throw new ProtocolError('E_NOT_FOUND', 'calendar conflict not found')
-    if (row.status !== 'pending') throw new ProtocolError('E_CONFLICT', 'calendar conflict already resolved')
+    if (!initial) throw new ProtocolError('E_NOT_FOUND', 'calendar conflict not found')
+    if (initial.status !== 'pending') throw new ProtocolError('E_CONFLICT', 'calendar conflict already resolved')
 
-    return this.queue.run(`acc:${row.account_id}`, async () => {
+    return this.queue.run(`acc:${initial.account_id}`, async () => {
+      // Re-read conflict row under the account mutex to prevent concurrent double-resolution TOCTOU races.
+      const row = (
+        await this.db.query<CalendarSyncConflictRow>(
+          `SELECT * FROM calendar_sync_conflicts WHERE id = $1`,
+          [conflictId],
+        )
+      ).rows[0]
+      if (!row) throw new ProtocolError('E_NOT_FOUND', 'calendar conflict not found')
+      if (row.status !== 'pending') throw new ProtocolError('E_CONFLICT', 'calendar conflict already resolved')
+
       const acc = (
         await this.db.query<CalendarSyncAccountRow>(`SELECT * FROM calendar_sync_accounts WHERE id = $1`, [row.account_id])
       ).rows[0]
@@ -1334,14 +1741,37 @@ export class CalendarSyncService {
       let nextBody = doc?.body ?? newCalendarDoc(row.vault_path.slice(9), row.vault_path.slice(9), new Date(this.now()).toISOString().slice(0, 10))
       let changesetId: string | undefined
       let nextEventId = row.event_id
-      let nextHash = snapshotHash(row.local_snapshot)
+      let nextExternalUid = link.external_uid
+      let nextLocalHash = snapshotHash(row.local_snapshot)
+      let nextRemoteHash = nextLocalHash
       let nextRemoteEtag = row.remote_etag ?? link.remote_etag
       let nextRemoteHref = row.remote_href ?? link.remote_href
+
+      const resolveFeishu = async () => {
+        const ctx = await resolveAccountFeishuContext({
+          db: this.db,
+          vault: this.vault,
+          accountId: acc.id,
+          sourceId: acc.source_id,
+          url: acc.url,
+          credentialsEnc: acc.credentials_enc,
+          ...this.urlOpts,
+          signal: this.ac?.signal,
+          fetchFn: this.fetchFn,
+        })
+        const calId = await resolveFeishuCalendarId(ctx, acc.calendar_id, {
+          ...this.urlOpts,
+          signal: this.ac?.signal,
+          fetchFn: this.fetchFn,
+        })
+        return { ctx, calId }
+      }
 
       if (resolution === 'keep_local') {
         if (currentLocalEv) {
           nextBody = applyEventPatch(nextBody, currentLocalEv.id, { conflictWith: undefined }, { docPath: row.vault_path })
-          nextHash = calendarEventHash(currentLocalEv)
+          nextLocalHash = calendarEventHash(currentLocalEv)
+          nextRemoteHash = nextLocalHash
           if (acc.direction === 'bidirectional') {
             const creds = this.decryptCreds(acc)
             if (acc.provider === 'caldav' && acc.url) {
@@ -1361,28 +1791,31 @@ export class CalendarSyncService {
               nextRemoteHref = putRes.href
               nextRemoteEtag = putRes.etag
             } else if (acc.provider === 'feishu') {
-              const ctx = await resolveAccountFeishuContext({
-                db: this.db,
-                vault: this.vault,
-                accountId: acc.id,
-                sourceId: acc.source_id,
-                url: acc.url,
-                credentialsEnc: acc.credentials_enc,
-                ...this.urlOpts,
-                signal: this.ac?.signal,
-                fetchFn: this.fetchFn,
-              })
-              const calId = await resolveFeishuCalendarId(ctx, acc.calendar_id, { ...this.urlOpts, signal: this.ac?.signal, fetchFn: this.fetchFn })
-              const upd = await updateFeishuEvent(ctx, {
-                calendarId: calId,
-                eventId: nextRemoteHref ?? row.external_uid,
-                event: currentLocalEv,
-                timezone: acc.timezone,
-                ...this.urlOpts,
-                signal: this.ac?.signal,
-                fetchFn: this.fetchFn,
-              })
-              nextRemoteEtag = upd.etag
+              const { ctx, calId } = await resolveFeishu()
+              if (row.remote_snapshot.deleted) {
+                const cr = await createFeishuEvent(ctx, {
+                  calendarId: calId,
+                  event: currentLocalEv,
+                  timezone: acc.timezone,
+                  ...this.urlOpts,
+                  signal: this.ac?.signal,
+                  fetchFn: this.fetchFn,
+                })
+                nextExternalUid = cr.eventId
+                nextRemoteHref = cr.eventId
+                nextRemoteEtag = cr.etag
+              } else {
+                const upd = await updateFeishuEvent(ctx, {
+                  calendarId: calId,
+                  eventId: nextRemoteHref ?? row.external_uid,
+                  event: currentLocalEv,
+                  timezone: acc.timezone,
+                  ...this.urlOpts,
+                  signal: this.ac?.signal,
+                  fetchFn: this.fetchFn,
+                })
+                nextRemoteEtag = upd.etag
+              }
             }
           }
         } else if (row.local_snapshot.deleted && acc.direction === 'bidirectional') {
@@ -1397,13 +1830,23 @@ export class CalendarSyncService {
               signal: this.ac?.signal,
               fetchFn: this.fetchFn,
             })
+          } else if (acc.provider === 'feishu' && (nextRemoteHref ?? row.external_uid)) {
+            const { ctx, calId } = await resolveFeishu()
+            await deleteFeishuEvent(ctx, {
+              calendarId: calId,
+              eventId: nextRemoteHref ?? row.external_uid,
+              ...this.urlOpts,
+              signal: this.ac?.signal,
+              fetchFn: this.fetchFn,
+            })
           }
         }
       } else if (resolution === 'keep_remote') {
         const rem = row.remote_snapshot
         if (rem.deleted) {
           if (currentLocalEv) {
-            nextHash = calendarEventHash({ ...currentLocalEv, status: 'cancelled' })
+            nextLocalHash = calendarEventHash({ ...currentLocalEv, status: 'cancelled' })
+            nextRemoteHash = nextLocalHash
             nextBody = applyEventPatch(
               nextBody,
               currentLocalEv.id,
@@ -1416,10 +1859,24 @@ export class CalendarSyncService {
               { docPath: row.vault_path },
             )
           } else {
-            nextHash = snapshotHash(rem)
+            nextLocalHash = snapshotHash(rem)
+            nextRemoteHash = nextLocalHash
           }
         } else {
-          nextHash = snapshotHash(rem)
+          nextRemoteHash = snapshotHash(rem)
+          const evObj: CalEvent = {
+            id: row.event_id,
+            title: rem.title,
+            start: rem.start,
+            end: rem.end,
+            ...(rem.allDay ? { allDay: true } : {}),
+            status: rem.status,
+            ...(rem.location ? { location: rem.location } : {}),
+            ...(rem.people?.length ? { people: rem.people } : {}),
+            by: 'sync',
+            syncedTo: tag,
+          }
+          nextLocalHash = roundTrippedLocalHash(evObj, row.vault_path)
           if (currentLocalEv) {
             nextBody = applyEventPatch(
               nextBody,
@@ -1439,22 +1896,7 @@ export class CalendarSyncService {
               { docPath: row.vault_path },
             )
           } else {
-            nextBody = appendEvent(
-              nextBody,
-              {
-                id: row.event_id,
-                title: rem.title,
-                start: rem.start,
-                end: rem.end,
-                ...(rem.allDay ? { allDay: true } : {}),
-                status: rem.status,
-                ...(rem.location ? { location: rem.location } : {}),
-                ...(rem.people?.length ? { people: rem.people } : {}),
-                by: 'sync',
-                syncedTo: tag,
-              },
-              { docPath: row.vault_path },
-            )
+            nextBody = appendEvent(nextBody, evObj, { docPath: row.vault_path })
           }
         }
       } else if (resolution === 'keep_both') {
@@ -1469,35 +1911,34 @@ export class CalendarSyncService {
         const rem = row.remote_snapshot
         if (rem.deleted) {
           // Remote event was deleted; keep local event as local-only without appending a phantom cancelled remote copy.
-          nextHash = currentLocalEv ? calendarEventHash(currentLocalEv) : snapshotHash(rem)
+          nextLocalHash = currentLocalEv ? calendarEventHash(currentLocalEv) : snapshotHash(rem)
+          nextRemoteHash = nextLocalHash
         } else {
-          nextHash = snapshotHash(rem)
+          nextRemoteHash = snapshotHash(rem)
           const existingIds = new Set(parseEvents(row.vault_path, nextBody).map((e) => e.id))
           let dupId = `${deterministicSyncEventId(acc.id, row.external_uid)}_remote`
           let n = 1
           while (existingIds.has(dupId)) dupId = `${deterministicSyncEventId(acc.id, row.external_uid)}_remote_${String(n++)}`
           nextEventId = dupId
-          nextBody = appendEvent(
-            nextBody,
-            {
-              id: dupId,
-              title: rem.title,
-              start: rem.start,
-              end: rem.end,
-              ...(rem.allDay ? { allDay: true } : {}),
-              status: rem.status,
-              ...(rem.location ? { location: rem.location } : {}),
-              ...(rem.people?.length ? { people: rem.people } : {}),
-              by: 'sync',
-              syncedTo: tag,
-            },
-            { docPath: row.vault_path },
-          )
+          const dupEv: CalEvent = {
+            id: dupId,
+            title: rem.title,
+            start: rem.start,
+            end: rem.end,
+            ...(rem.allDay ? { allDay: true } : {}),
+            status: rem.status,
+            ...(rem.location ? { location: rem.location } : {}),
+            ...(rem.people?.length ? { people: rem.people } : {}),
+            by: 'sync',
+            syncedTo: tag,
+          }
+          nextLocalHash = roundTrippedLocalHash(dupEv, row.vault_path)
+          nextBody = appendEvent(nextBody, dupEv, { docPath: row.vault_path })
         }
       }
 
       if (nextBody !== (doc?.body ?? '')) {
-        this.activeSyncPaths.add(row.vault_path)
+        this.enterSyncPath(row.vault_path)
         try {
           const cr = await commit(
             {
@@ -1513,7 +1954,7 @@ export class CalendarSyncService {
           if (!cr.ok) throw new ProtocolError('E_CONFLICT', `failed to commit conflict resolution (${cr.code})`)
           changesetId = cr.changeset_id
         } finally {
-          this.activeSyncPaths.delete(row.vault_path)
+          this.leaveSyncPath(row.vault_path)
         }
       }
 
@@ -1521,14 +1962,15 @@ export class CalendarSyncService {
       await this.db.query(
         `UPDATE calendar_event_links
             SET event_id = $2,
-                remote_href = $3,
-                remote_etag = $4,
-                local_hash = $5,
-                remote_hash = $5,
+                external_uid = $3,
+                remote_href = $4,
+                remote_etag = $5,
+                local_hash = $6,
+                remote_hash = $7,
                 conflict_state = 'clean',
-                last_synced_at = $6
+                last_synced_at = $8
           WHERE id = $1`,
-        [link.id, nextEventId, nextRemoteHref, nextRemoteEtag, nextHash, now],
+        [link.id, nextEventId, nextExternalUid, nextRemoteHref, nextRemoteEtag, nextLocalHash, nextRemoteHash, now],
       )
       await this.db.query(
         `UPDATE calendar_sync_conflicts
@@ -1538,8 +1980,7 @@ export class CalendarSyncService {
       )
 
       inboxBus.emit()
-      const updatedList = await this.listConflicts({ status: 'all', limit: 200 })
-      const resolvedView = updatedList.find((c) => c.id === conflictId)!
+      const resolvedView = await this.getConflictView(conflictId)
       return { conflict: resolvedView, ...(changesetId ? { changesetId } : {}) }
     })
   }

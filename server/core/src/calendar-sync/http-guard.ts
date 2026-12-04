@@ -30,7 +30,12 @@ function isPrivateOrMetadataIpv4Octets(a: number, b: number, c: number, d: numbe
   if (a === 127) return true                        // 127.0.0.0/8 loopback
   if (a === 169 && b === 254) return true           // 169.254.0.0/16 link-local / cloud metadata
   if (a === 172 && b >= 16 && b <= 31) return true  // 172.16.0.0/12 (RFC1918)
+  if (a === 192 && b === 0 && c === 0) return true  // 192.0.0.0/24 IETF protocol assignments
+  if (a === 192 && b === 0 && c === 2) return true  // 192.0.2.0/24 TEST-NET-1
   if (a === 192 && b === 168) return true           // 192.168.0.0/16 (RFC1918)
+  if (a === 198 && (b === 18 || b === 19)) return true // 198.18.0.0/15 benchmarking
+  if (a === 198 && b === 51 && c === 100) return true  // 198.51.100.0/24 TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true   // 203.0.113.0/24 TEST-NET-3
   if (a >= 224) return true                         // multicast / reserved
   return false
 }
@@ -103,6 +108,12 @@ export function isPrivateOrMetadataIp(rawIp: string): boolean {
     if (isIpv4Compatible || isSiit || isNat64) {
       return isPrivateOrMetadataIpv4Octets((h6 >> 8) & 0xff, h6 & 0xff, (h7 >> 8) & 0xff, h7 & 0xff)
     }
+    // RFC 8215 local-use NAT64 (64:ff9b:1::/48)
+    if (h0 === 0x0064 && h1 === 0xff9b && h2 === 0x0001) return true
+    // Teredo tunneling (2001:0000::/32) — non-public / obfuscated IPv4 encapsulation
+    if (h0 === 0x2001 && h1 === 0x0000) return true
+    // Discard-only (100::/64)
+    if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) return true
     // 6to4 (2002::/16) embedded IPv4
     if (h0 === 0x2002) {
       return isPrivateOrMetadataIpv4Octets((h1 >> 8) & 0xff, h1 & 0xff, (h2 >> 8) & 0xff, h2 & 0xff)
@@ -214,37 +225,53 @@ export async function safeCalendarFetch(
     throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `calendar fetch failed: ${safeErrMsg(err)}`)
   }
 
+  if (res.status >= 300 && res.status < 400 && res.status !== 304) {
+    await res.body?.cancel().catch(() => {})
+    throw new ProtocolError('E_VALIDATION', `calendar fetch redirects are blocked (HTTP ${String(res.status)})`)
+  }
+
   const lenHeader = res.headers.get('content-length')
   if (lenHeader !== null && Number(lenHeader) > maxBytes) {
+    await res.body?.cancel().catch(() => {})
     throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `calendar response exceeds ${String(maxBytes)} bytes`)
   }
 
   let text = ''
-  if (res.body) {
-    const reader = res.body.getReader()
-    const chunks: Uint8Array[] = []
-    let total = 0
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      if (value) {
-        total += value.byteLength
-        if (total > maxBytes) {
-          await reader.cancel().catch(() => {})
-          throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `calendar response exceeds ${String(maxBytes)} bytes`)
+  try {
+    if (res.body) {
+      const reader = res.body.getReader()
+      const chunks: Uint8Array[] = []
+      let total = 0
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (value) {
+            total += value.byteLength
+            if (total > maxBytes) {
+              await reader.cancel().catch(() => {})
+              throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `calendar response exceeds ${String(maxBytes)} bytes`)
+            }
+            chunks.push(value)
+          }
         }
-        chunks.push(value)
+      } catch (err) {
+        await reader.cancel().catch(() => {})
+        throw err
+      }
+      const merged = new Uint8Array(total)
+      let off = 0
+      for (const c of chunks) { merged.set(c, off); off += c.byteLength }
+      text = new TextDecoder().decode(merged)
+    } else {
+      text = await res.text()
+      if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+        throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `calendar response exceeds ${String(maxBytes)} bytes`)
       }
     }
-    const merged = new Uint8Array(total)
-    let off = 0
-    for (const c of chunks) { merged.set(c, off); off += c.byteLength }
-    text = new TextDecoder().decode(merged)
-  } else {
-    text = await res.text()
-    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
-      throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `calendar response exceeds ${String(maxBytes)} bytes`)
-    }
+  } catch (err) {
+    if (err instanceof ProtocolError) throw err
+    throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `calendar fetch failed: ${safeErrMsg(err)}`)
   }
 
   return { status: res.status, headers: res.headers, text, url: u.toString() }

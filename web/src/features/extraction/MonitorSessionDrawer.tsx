@@ -145,15 +145,16 @@ export function MonitorSessionDrawer({
   }, [open, sessionId, loadSnapshot])
 
   // Gently poll for new events only while the monitor worker session is actively running and visible.
+  const metaState = meta?.state ?? null
   useEffect(() => {
     if (!open || !pageLive) return
-    const activeRun = meta?.state === 'running' || (meta === null && target?.state === 'processing')
+    const activeRun = metaState === 'running' || (metaState === null && target?.state === 'processing')
     if (!activeRun) return
     const timer = setInterval(() => {
       void loadSnapshot(sessionId, { silent: true })
     }, LIVE_REFRESH_MS)
     return () => clearInterval(timer)
-  }, [open, pageLive, meta, target?.state, sessionId, loadSnapshot])
+  }, [open, pageLive, metaState, target?.state, sessionId, loadSnapshot])
 
   useEffect(() => {
     if (!open || !pageActive) return
@@ -202,8 +203,11 @@ export function MonitorSessionDrawer({
   if (!open || !target) return null
 
   const title = meta?.title?.trim() || t('sources.analysis.windows.drawer.defaultTitle')
-  const fmtTime = (ms: number | undefined): string =>
-    ms ? new Date(ms).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US') : ''
+  const fmtTime = (ms: number | undefined): string => {
+    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0 || Math.abs(ms) > 8.64e15) return ''
+    const d = new Date(ms)
+    return Number.isNaN(d.getTime()) ? '' : d.toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US')
+  }
 
   const sessionState = meta?.state ?? (target.sessionArchived ? 'archived' : target.state === 'processing' ? 'running' : 'idle')
   const sessionStateLabel = t(`sources.analysis.windows.drawer.sessionState.${sessionState}`)

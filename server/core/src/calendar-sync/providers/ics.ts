@@ -17,6 +17,7 @@ export interface PullIcsInput extends CalendarUrlOpts {
   etag?: string | null
   lastModified?: string | null
   creds?: IcsCredentials
+  timeoutMs?: number
   signal?: AbortSignal
   fetchFn?: typeof fetch
   now?: number
@@ -24,7 +25,37 @@ export interface PullIcsInput extends CalendarUrlOpts {
 
 export type PullIcsResult =
   | { notModified: true }
-  | { notModified: false; etag: string | null; lastModified: string | null; calendar: IcsCalendar }
+  | {
+      notModified: false
+      etag: string | null
+      lastModified: string | null
+      calendar: IcsCalendar
+      expandWindow: { startDay: string; endDay: string }
+    }
+
+const pad2 = (n: number) => String(n).padStart(2, '0')
+
+function dayInTz(epochMs: number, tz: string): string {
+  const d = new Date(epochMs)
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(d)
+    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '01'
+    return `${get('year')}-${get('month')}-${get('day')}`
+  } catch {
+    return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`
+  }
+}
+
+function shiftDay(day: string, delta: number): string {
+  const [y, m, d] = day.split('-').map(Number)
+  const dt = new Date(Date.UTC(y!, m! - 1, d! + delta))
+  return `${dt.getUTCFullYear()}-${pad2(dt.getUTCMonth() + 1)}-${pad2(dt.getUTCDate())}`
+}
 
 function authHeader(creds?: IcsCredentials): Record<string, string> {
   if (!creds) return {}
@@ -48,6 +79,7 @@ export async function pullIcsFeed(input: PullIcsInput): Promise<PullIcsResult> {
     method: 'GET',
     headers,
     maxBytes: 10 * 1024 * 1024,
+    ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
     allowInsecureHttp: input.allowInsecureHttp,
     allowPrivate: input.allowPrivate,
     allowLoopback: input.allowLoopback,
@@ -63,14 +95,21 @@ export async function pullIcsFeed(input: PullIcsInput): Promise<PullIcsResult> {
     throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `ICS feed returned HTTP ${String(res.status)}`)
   }
 
+  const nowMs = input.now ?? Date.now()
+  const nowDay = dayInTz(nowMs, input.timezone)
+  const startDay = shiftDay(nowDay, -30)
+  const endDay = shiftDay(nowDay, 90)
   const calendar = parseIcs(res.text, {
     defaultTz: input.timezone,
-    ...(input.now !== undefined ? { now: input.now } : {}),
+    expandFrom: startDay,
+    expandTo: endDay,
+    now: nowMs,
   })
   return {
     notModified: false,
     etag: res.headers.get('etag'),
     lastModified: res.headers.get('last-modified'),
     calendar,
+    expandWindow: { startDay, endDay },
   }
 }
