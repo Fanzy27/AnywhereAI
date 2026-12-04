@@ -637,17 +637,63 @@ export class SessionStore {
         ORDER BY seq ASC`,
       [sourceId],
     )).rows
-    // A message-level fork cuts at the assistant message's timestamp, which is usually INSIDE a turn. Copy through
-    // the following root turn_ended too; otherwise the cloned transcript ends in streaming deltas and the new session
-    // is painted as "working" forever. This keeps the fork looking like a completed conversation.
+    // A message-level fork cuts at the assistant message's timestamp, which may land INSIDE a root turn.
+    // Track root turn_started/turn_ended balance so:
+    //  - when `upToAt` already ends on a closed root turn (e.g. turn 1's `turn_ended`), we NEVER swallow turn 2;
+    //  - when `upToAt` lands inside an open root turn that later completes, we extend through THAT turn's `turn_ended`;
+    //  - when a trailing root turn is still open/unclosed (for `upToAt === undefined` or an unclosed cut), we truncate
+    //    to the last completed root `turn_ended` (or before the unclosed root `turn_started` if none completed yet).
+    const isRoot = (r: Row): boolean => Array.isArray(r.agent_path) && r.agent_path.length === 0
+    const scanRootTurns = (list: readonly Row[]): { openRootTurn: boolean; openStartSeq: number | undefined; lastEndSeq: number | undefined } => {
+      let openRootTurn = false
+      let openStartSeq: number | undefined
+      let lastEndSeq: number | undefined
+      for (const r of list) {
+        if (!isRoot(r)) continue
+        if (r.kind === 'turn_started') {
+          if (!openRootTurn) openStartSeq = r.seq
+          openRootTurn = true
+        } else if (r.kind === 'turn_ended') {
+          openRootTurn = false
+          openStartSeq = undefined
+          lastEndSeq = r.seq
+        }
+      }
+      return { openRootTurn, openStartSeq, lastEndSeq }
+    }
+    const dropUnclosedTail = (list: Row[], st: { openStartSeq: number | undefined; lastEndSeq: number | undefined }): Row[] => {
+      if (st.lastEndSeq !== undefined) return list.filter((r) => r.seq <= st.lastEndSeq!)
+      if (st.openStartSeq !== undefined) return list.filter((r) => r.seq < st.openStartSeq!)
+      return list
+    }
+
     let rows = all
     if (upToAt !== undefined) {
       const cut = all.filter((r) => r.received_at <= upToAt)
       const last = cut.at(-1)
-      if (last === undefined) rows = []
-      else {
-        const end = all.find((r) => r.seq > last.seq && r.kind === 'turn_ended' && Array.isArray(r.agent_path) && r.agent_path.length === 0)
-        rows = end ? all.filter((r) => r.seq <= end.seq) : cut
+      if (last === undefined) {
+        rows = []
+      } else {
+        const st = scanRootTurns(cut)
+        if (!st.openRootTurn) {
+          rows = cut
+        } else {
+          let end: Row | undefined
+          for (const r of all) {
+            if (r.seq <= last.seq || !isRoot(r)) continue
+            if (r.kind === 'turn_ended') {
+              end = r
+              break
+            }
+            if (r.kind === 'turn_started') break
+          }
+          rows = end ? all.filter((r) => r.seq <= end.seq) : dropUnclosedTail(cut, st)
+        }
+      }
+    } else {
+      const st = scanRootTurns(all)
+      if (st.openRootTurn) {
+        rows = dropUnclosedTail(all, st)
       }
     }
     await this.lanes.run(targetId, async () => {

@@ -31,15 +31,15 @@ Automatically discovered on connected desktop and SSH devices:
 ```text
 Device (MacBook Pro / Windows PC / Linux Server / SSH Host)
   └── Agent (Claude Code / Codex / Gemini CLI / …)
-        └── Session (cwd, engineRef, state, write lease, taskId)
+        └── Session (cwd, engineRef, state, workspace grant, taskId)
               └── Durable Timeline Events (seq, approvals, diffs, receipts)
 ```
 
 ### Key Guarantees
-1. **Directory-Level Single-Writer Leases**: Only one active session may hold a write lease on a given `(device, working directory)` at a time; other sessions on that directory safely run read-only until the lease is released.
+1. **Per-Session Multi-Writer Workspace Access Grants**: Multiple active sessions and agents can share the same `(device, working directory)` simultaneously, each holding its own independent V2 workspace access grant (with normalized `cwd` paths, Device Node as the authoritative arbiter, and Hub-side mirroring). Releasing, archiving, or expiring one session's grant is strictly isolated to that session without affecting sibling writers, and legacy V1 exclusive lease files migrate automatically without dropping existing permissions.
 2. **Native Session Discovery & Interop**: Sessions you start directly in your laptop's terminal (e.g., Claude Code or Codex CLI) are automatically discovered and surfaced in AnywhereAI so you can monitor or continue them from your phone.
 3. **Queue & Steer Without Breaking Turns**: Sending a message while an agent is mid-turn places it in the durable session queue (`QueueDock`), where you can edit, withdraw, or steer immediately without aborting in-progress work.
-4. **Read-Only Side-Ask (`agent_ask`) & Billing Transparency**: Asking a side question never interrupts the running turn, never takes a write lease, and never appends to the target session transcript. Support depends on whether the executor exposes a native read-only protocol channel:
+4. **Read-Only Side-Ask (`agent_ask`) & Billing Transparency**: Asking a side question never interrupts the running turn, never takes a workspace write grant, and never appends to the target session transcript. Support depends on whether the executor exposes a native read-only protocol channel:
 
 | Executor | Live Side-Ask | Native Channel & Mode | Extra Cloud LLM Call / Billing |
 | --- | --- | --- | --- |

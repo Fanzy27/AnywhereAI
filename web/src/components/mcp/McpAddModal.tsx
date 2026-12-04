@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowLeft, Settings } from 'lucide-react'
 import { Check, Plus, Search, X } from '../../ui/icons'
 import { AutoGrowTextarea, Button, IconButton, Overlay, SelectField, cx } from '../../ui'
@@ -33,6 +33,82 @@ import './mcp.css'
 type ModalView = 'catalog' | 'custom'
 
 const SECTION_PREVIEW_COUNT = 6
+
+export function presetRequiresConfig(preset: McpCatalogPreset): boolean {
+  return Boolean(
+    preset.variable ||
+      preset.authType === 'bearer' ||
+      preset.authType === 'api_key' ||
+      preset.authType === 'headers' ||
+      (preset.envKeys && preset.envKeys.length > 0),
+  )
+}
+
+export function draftFromCatalogPreset(
+  preset: McpCatalogPreset,
+  takenSlugs: ReadonlySet<string>,
+): McpServerFormDraft {
+  const slug = takenSlugs.has(preset.slug.toLowerCase()) ? slugifyMcpName(preset.slug, takenSlugs) : preset.slug
+  return emptyMcpFormDraft({
+    name: preset.name,
+    slug,
+    slugTouched: true,
+    transport: preset.transport,
+    url: preset.url ?? '',
+    command: preset.command ?? '',
+    argsText: formatArgsText(preset.args ?? []),
+    authType: preset.transport === 'stdio' ? 'none' : preset.authType,
+    apiKeyHeader: preset.authConfig?.apiKeyHeader ?? 'X-API-Key',
+    apiKeyPrefix: preset.authConfig?.apiKeyPrefix ?? '',
+    headers: (preset.headers ?? []).map((h, idx) => ({
+      id: `preset_hdr_${idx}`,
+      key: h.key,
+      value: h.prefix ?? '',
+      configured: false,
+      dirty: true,
+    })),
+    env: (preset.envKeys ?? []).map((key, idx) => ({
+      id: `preset_env_${idx}`,
+      key,
+      value: '',
+      configured: false,
+      dirty: true,
+    })),
+  })
+}
+
+export type InitialPresetState =
+  | { view: 'catalog'; varPreset: McpCatalogPreset; varValue: string; draft: McpServerFormDraft }
+  | { view: 'custom'; varPreset: null; varValue: ''; draft: McpServerFormDraft }
+  | { view: 'catalog'; varPreset: null; varValue: ''; draft: McpServerFormDraft }
+
+export function resolveInitialPresetState(
+  preset: McpCatalogPreset | null | undefined,
+  takenSlugs: ReadonlySet<string>,
+): InitialPresetState {
+  if (preset?.variable) {
+    return {
+      view: 'catalog',
+      varPreset: preset,
+      varValue: preset.variable.defaultValue,
+      draft: emptyMcpFormDraft(),
+    }
+  }
+  if (preset && presetRequiresConfig(preset)) {
+    return {
+      view: 'custom',
+      varPreset: null,
+      varValue: '',
+      draft: draftFromCatalogPreset(preset, takenSlugs),
+    }
+  }
+  return {
+    view: 'catalog',
+    varPreset: null,
+    varValue: '',
+    draft: emptyMcpFormDraft(),
+  }
+}
 
 function draftFromCandidate(c: McpParsedCandidate, takenSlugs: ReadonlySet<string>): McpServerFormDraft {
   const slug = takenSlugs.has(c.slug.toLowerCase()) ? slugifyMcpName(c.slug, takenSlugs) : c.slug
@@ -78,6 +154,7 @@ export function McpAddModal({
   onClose,
   onCreated,
   onOpenServer,
+  initialPreset,
   targetAgentId,
   targetAgentName,
   boundServerIds,
@@ -89,6 +166,8 @@ export function McpAddModal({
   onClose: () => void
   onCreated: (server: McpServerView, opts?: { startOAuth?: boolean }) => void
   onOpenServer?: (serverId: string) => void
+  /** Optional catalog preset to pre-select on open (e.g. from Settings quick-connect). */
+  initialPreset?: McpCatalogPreset | null
   /** Agent to auto-bind newly added servers to (defaults to `chief` / Anywhere). */
   targetAgentId?: string
   targetAgentName?: string
@@ -102,11 +181,25 @@ export function McpAddModal({
   const t = useT()
   const { toast } = useStore()
 
-  const [view, setView] = useState<ModalView>('catalog')
+  const takenSlugs = useMemo(
+    () => new Set(servers.map((s) => s.slug.toLowerCase())),
+    [servers],
+  )
+  const takenSlugsRef = useRef(takenSlugs)
+  takenSlugsRef.current = takenSlugs
+  const initialPresetRef = useRef(initialPreset)
+  initialPresetRef.current = initialPreset
+  const initialPresetId = initialPreset?.id ?? null
+
+  const [initialState] = useState<InitialPresetState>(() =>
+    resolveInitialPresetState(open ? initialPreset : null, takenSlugs),
+  )
+
+  const [view, setView] = useState<ModalView>(initialState.view)
   const [catQuery, setCatQuery] = useState('')
   const [expandedCats, setExpandedCats] = useState<Record<string, boolean>>({})
-  const [varPreset, setVarPreset] = useState<McpCatalogPreset | null>(null)
-  const [varValue, setVarValue] = useState('')
+  const [varPreset, setVarPreset] = useState<McpCatalogPreset | null>(initialState.varPreset)
+  const [varValue, setVarValue] = useState(initialState.varValue)
   const [busyId, setBusyId] = useState<string | null>(null)
 
   const [pasteInput, setPasteInput] = useState('')
@@ -116,7 +209,7 @@ export function McpAddModal({
   const [parsedSelected, setParsedSelected] = useState<string[]>([])
   const [pendingCandidate, setPendingCandidate] = useState<McpParsedCandidate | null>(null)
 
-  const [draft, setDraft] = useState<McpServerFormDraft>(() => emptyMcpFormDraft())
+  const [draft, setDraft] = useState<McpServerFormDraft>(initialState.draft)
   const [formDirty, setFormDirty] = useState(false)
   const [saving, setSaving] = useState(false)
   const [saveErr, setSaveErr] = useState('')
@@ -125,10 +218,40 @@ export function McpAddModal({
   const effectiveAgentName = targetAgentName ?? 'Anywhere'
   const isAgentScoped = Boolean(targetAgentId && boundServerIds)
 
-  const takenSlugs = useMemo(
-    () => new Set(servers.map((s) => s.slug.toLowerCase())),
-    [servers],
-  )
+  const applyModalState = (preset: McpCatalogPreset | null | undefined, currentTakenSlugs: ReadonlySet<string>) => {
+    const next = resolveInitialPresetState(preset, currentTakenSlugs)
+    setView(next.view)
+    setCatQuery('')
+    setVarPreset(next.varPreset)
+    setVarValue(next.varValue)
+    setBusyId(null)
+    setPasteInput('')
+    setParseErr('')
+    setParsedList(null)
+    setParsedSelected([])
+    setPendingCandidate(null)
+    setDraft(next.draft)
+    setFormDirty(false)
+    setSaveErr('')
+  }
+
+  const lastSyncedRef = useRef<{ open: boolean; presetId: string | null }>({
+    open,
+    presetId: open ? initialPresetId : null,
+  })
+
+  useEffect(() => {
+    const targetPresetId = open ? initialPresetId : null
+    if (lastSyncedRef.current.open === open && lastSyncedRef.current.presetId === targetPresetId) {
+      return
+    }
+    lastSyncedRef.current = { open, presetId: targetPresetId }
+    if (open) {
+      applyModalState(initialPresetRef.current, takenSlugsRef.current)
+    } else {
+      applyModalState(null, takenSlugsRef.current)
+    }
+  }, [open, initialPresetId])
 
   const customServers = useMemo(() => {
     const q = catQuery.trim().toLowerCase()
@@ -163,19 +286,7 @@ export function McpAddModal({
   }, [catQuery, t])
 
   const resetAndClose = () => {
-    setView('catalog')
-    setCatQuery('')
-    setVarPreset(null)
-    setVarValue('')
-    setBusyId(null)
-    setPasteInput('')
-    setParseErr('')
-    setParsedList(null)
-    setParsedSelected([])
-    setPendingCandidate(null)
-    setDraft(emptyMcpFormDraft())
-    setFormDirty(false)
-    setSaveErr('')
+    applyModalState(null, takenSlugs)
     onClose()
   }
 
@@ -252,33 +363,10 @@ export function McpAddModal({
       return
     }
 
-    if (
-      preset.authType === 'bearer' ||
-      preset.authType === 'api_key' ||
-      preset.authType === 'headers' ||
-      (preset.envKeys && preset.envKeys.length > 0)
-    ) {
-      const slug = takenSlugs.has(preset.slug) ? slugifyMcpName(preset.slug, takenSlugs) : preset.slug
-      setDraft(
-        emptyMcpFormDraft({
-          name: preset.name,
-          slug,
-          slugTouched: true,
-          transport: preset.transport,
-          url: preset.url ?? '',
-          command: preset.command ?? '',
-          argsText: formatArgsText(preset.args ?? []),
-          authType: preset.transport === 'stdio' ? 'none' : preset.authType,
-          env: (preset.envKeys ?? []).map((key, idx) => ({
-            id: `preset_env_${idx}`,
-            key,
-            value: '',
-            configured: false,
-            dirty: true,
-          })),
-        }),
-      )
+    if (presetRequiresConfig(preset)) {
+      setDraft(draftFromCatalogPreset(preset, takenSlugs))
       setFormDirty(false)
+      setSaveErr('')
       setView('custom')
       return
     }

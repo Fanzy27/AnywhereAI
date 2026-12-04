@@ -11,7 +11,7 @@ import type { McpServerSummary, McpServerView } from '../../data/types'
 import { MCP_CATALOG, mcpAuthNeedsSignIn, type McpCatalogPreset } from '../../lib/api/mcp'
 import { getMcpStore, useMcpServers } from '../../features/mcp/mcpStore'
 import { errText } from '../../features/live/errors'
-import { McpAddModal } from '../../components/mcp/McpAddModal'
+import { McpAddModal, presetRequiresConfig } from '../../components/mcp/McpAddModal'
 import { McpAppIcon } from '../../components/mcp/McpAppIcon'
 import { McpOAuthModal } from '../../components/mcp/McpOAuthModal'
 import { McpServerDetail } from '../../components/mcp/McpServerDetail'
@@ -27,6 +27,7 @@ export function McpServers({ go }: { go?: PageProps['go'] }) {
 
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [addOpen, setAddOpen] = useState(false)
+  const [addPreset, setAddPreset] = useState<McpCatalogPreset | null>(null)
   const [oauthTarget, setOauthTarget] = useState<{ id: string; name: string } | null>(null)
   const [query, setQuery] = useState('')
   const [togglingId, setTogglingId] = useState<string | null>(null)
@@ -97,10 +98,20 @@ export function McpServers({ go }: { go?: PageProps['go'] }) {
     setOauthTarget({ id: srv.id, name: srv.name })
   }
 
+  const openAddModal = (preset: McpCatalogPreset | null = null) => {
+    setAddPreset(preset)
+    setAddOpen(true)
+  }
+
+  const closeAddModal = () => {
+    setAddOpen(false)
+    setAddPreset(null)
+  }
+
   const handleQuickConnect = async (preset: McpCatalogPreset) => {
     if (quickBusyId) return
-    if (preset.variable || preset.authType === 'bearer' || preset.authType === 'api_key' || preset.authType === 'headers' || preset.envKeys?.length) {
-      setAddOpen(true)
+    if (presetRequiresConfig(preset)) {
+      openAddModal(preset)
       return
     }
     setQuickBusyId(preset.id)
@@ -163,7 +174,7 @@ export function McpServers({ go }: { go?: PageProps['go'] }) {
             <Button type="button" variant="ghost" size="sm" icon={RefreshCw} disabled={loading} onClick={() => void refresh()}>
               {t('mcp.refresh')}
             </Button>
-            <Button type="button" variant="primary" size="sm" icon={Plus} onClick={() => setAddOpen(true)}>
+            <Button type="button" variant="primary" size="sm" icon={Plus} onClick={() => openAddModal(null)}>
               {t('mcp.add')}
             </Button>
           </div>
@@ -197,7 +208,7 @@ export function McpServers({ go }: { go?: PageProps['go'] }) {
           <div className="mcp-quick-section">
             <div className="mcp-quick-head">
               <h4>{t('mcp.addModal.quickTitle')}</h4>
-              <button type="button" className="mcp-cat-more" onClick={() => setAddOpen(true)}>
+              <button type="button" className="mcp-cat-more" onClick={() => openAddModal(null)}>
                 {t('mcp.addModal.browseAll', { n: MCP_CATALOG.length })}
               </button>
             </div>
@@ -314,7 +325,8 @@ export function McpServers({ go }: { go?: PageProps['go'] }) {
       <McpAddModal
         open={addOpen}
         servers={servers}
-        onClose={() => setAddOpen(false)}
+        initialPreset={addPreset}
+        onClose={closeAddModal}
         onOpenServer={(id) => setSelectedId(id)}
         onCreated={(created, opts) => {
           setSelectedId(created.id)

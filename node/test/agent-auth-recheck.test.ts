@@ -142,6 +142,9 @@ test('DeviceNode: automatic background auth recheck recovers needs_login -> read
     assert.equal(readyDecl.engine.model, 'claude-4.5-opus')
     assert.ok(catalogCalls >= 1)
 
+    // Drain any in-flight passive recheck before snapshotting steady-state counters
+    await node.recheckAgents({ passive: true })
+
     // Once ready, polling stops automatically & transient errors never downgrade back to needs_login
     const callsAfterReady = detectCalls
     const updatesAfterReady = hub.updates.length

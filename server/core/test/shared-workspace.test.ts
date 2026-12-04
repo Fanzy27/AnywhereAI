@@ -24,8 +24,12 @@ test('one directory supports two agents and multiple writable sessions, isolated
   // The scripted CLI has a fixed engine name; sessions/processes and platform
   // streams must remain independent even when different engines use same name.
   const sends=await Promise.all([a,b].map((s,i)=>env.http('POST',`/api/v1/sessions/${s.id}/messages`,{body:{text:'SLOW shared-'+i,clientMessageId:randomUUID()}})));assert.ok(sends.every(r=>r.status===202))
-  await waitFor(()=>node.sessionMeta(a.id)?.state==='running'&&node.sessionMeta(b.id)?.state==='running')
-  await waitFor(async()=>[a,b].every(s=>node.digest.forSession(s.id).length===1))
+  await waitFor(()=>node.sessionMeta(a.id)?.state==='running'&&node.sessionMeta(b.id)?.state==='running', 10_000)
+  await waitFor(async()=>[a,b].every(s=>node.digest.forSession(s.id).length===1), 10_000)
+  await waitFor(async()=>{
+    const timelines=await Promise.all([a,b].map(s=>env.store.eventsAfter(s.id,0,200)))
+    return timelines.every((t,i)=>t.events.some(e=>e.kind==='text_delta'&&e.text.includes('shared-'+i))&&t.events.some(e=>e.kind==='turn_ended'))
+  }, 10_000)
   for(const [i,s]of [a,b].entries()){const timeline=await env.store.eventsAfter(s.id,0,200);assert.ok(timeline.events.some(e=>e.kind==='text_delta'&&e.text.includes('shared-'+i)));assert.deepEqual(timeline.events.map(e=>e.seq),timeline.events.map((_,i)=>i+1))}
   const c=await open('alpha');assert.equal(c.writes,true)
   assert.equal((await env.db.query('SELECT 1 FROM leases WHERE device_id=$1 AND released_at IS NULL',[paired.deviceId])).rowCount,3)

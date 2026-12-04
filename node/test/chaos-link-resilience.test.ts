@@ -259,7 +259,7 @@ test('Chaos B2: HubLink survives TCP RST waves, latency/jitter, mid-frame trunca
     await waitFor(() => link.state() !== 'online', 4000, 'blackhole detection')
     proxy.setBlackhole(false)
     await waitFor(
-      () => link.state() === 'online' && hub.hellos.length > hellosBeforeBlackhole && hub.eventsOf('s_chaos').length === 55,
+      () => link.state() === 'online' && hub.hellos.length > hellosBeforeBlackhole && hub.eventsOf('s_chaos').length === 55 && link.outbox.size() === 0,
       5000,
       'recovery after blackhole',
     )

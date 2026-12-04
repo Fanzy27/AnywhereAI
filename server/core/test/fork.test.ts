@@ -156,3 +156,69 @@ test('fork survives early resume events on target session without seq collision 
     dev.handlers.set('node.session.open', origOpenHandler)
   }
 })
+
+test('ANW-KI-01: copyForkTimeline respects root turn balance at exact turn_ended boundary and truncates unclosed running root turns', async () => {
+  reset()
+  // Source with 2 completed root turns (plus a subagent turn inside turn 1)
+  await dev.upsertSession('src_ki01_two', { agentId: 'codex', title: 'Two turns' })
+  await dev.append('src_ki01_two', [
+    { ...ev('src_ki01_two', 'user_message', 1, { input: 'q1', evidence: 'conversation' }), receivedAt: 1000 },
+    { ...ev('src_ki01_two', 'turn_started', 2), receivedAt: 1100 },
+    { ...ev('src_ki01_two', 'turn_started', 3), agentPath: ['sub1'], receivedAt: 1150 },
+    { ...ev('src_ki01_two', 'text_delta', 4, { text: 'sub work' }), agentPath: ['sub1'], receivedAt: 1160 },
+    { ...ev('src_ki01_two', 'turn_ended', 5), agentPath: ['sub1'], receivedAt: 1170 },
+    { ...ev('src_ki01_two', 'text_delta', 6, { text: 'answer 1' }), receivedAt: 1200 },
+    { ...ev('src_ki01_two', 'turn_ended', 7), receivedAt: 1300 },
+    { ...ev('src_ki01_two', 'user_message', 8, { input: 'q2', evidence: 'conversation' }), receivedAt: 2000 },
+    { ...ev('src_ki01_two', 'turn_started', 9), receivedAt: 2100 },
+    { ...ev('src_ki01_two', 'text_delta', 10, { text: 'answer 2' }), receivedAt: 2200 },
+    { ...ev('src_ki01_two', 'turn_ended', 11), receivedAt: 2300 },
+  ])
+
+  // 1. upToAt === turn 1's exact turn_ended (1300) MUST NOT swallow turn 2
+  const rExact = await env.http('POST', '/api/v1/sessions/src_ki01_two/fork', { body: { upToAt: 1300 } })
+  assert.equal(rExact.status, 201, JSON.stringify(rExact.body))
+  const snapExact = await env.http('GET', `/api/v1/sessions/${rExact.body.session.id}/snapshot`)
+  assert.equal(snapExact.body.session.turnCount, 1)
+  assert.equal(snapExact.body.events.length, 7, 'exact turn_ended boundary must copy only turn 1')
+  assert.ok(!snapExact.body.events.some((e: { text?: string; input?: string }) => e.text === 'answer 2' || e.input === 'q2'))
+
+  // 2. upToAt inside turn 1 (1200) closes turn 1 at 1300 and still excludes turn 2
+  const rMid = await env.http('POST', '/api/v1/sessions/src_ki01_two/fork', { body: { upToAt: 1200 } })
+  assert.equal(rMid.status, 201, JSON.stringify(rMid.body))
+  const snapMid = await env.http('GET', `/api/v1/sessions/${rMid.body.session.id}/snapshot`)
+  assert.equal(snapMid.body.session.turnCount, 1)
+  assert.equal(snapMid.body.events.length, 7, 'mid-turn cut must close turn 1 without swallowing turn 2')
+  assert.ok(!snapMid.body.events.some((e: { text?: string; input?: string }) => e.text === 'answer 2' || e.input === 'q2'))
+
+  // 3. Direct copyForkTimeline(src, tgt) with upToAt === undefined truncates a trailing unclosed running root turn to last completed turn_ended
+  await dev.upsertSession('src_ki01_run2', { agentId: 'codex', title: 'Running turn 2' })
+  await dev.append('src_ki01_run2', [
+    { ...ev('src_ki01_run2', 'user_message', 1, { input: 'done q1', evidence: 'conversation' }), receivedAt: 3000 },
+    { ...ev('src_ki01_run2', 'turn_started', 2), receivedAt: 3100 },
+    { ...ev('src_ki01_run2', 'text_delta', 3, { text: 'done a1' }), receivedAt: 3200 },
+    { ...ev('src_ki01_run2', 'turn_ended', 4), receivedAt: 3300 },
+    { ...ev('src_ki01_run2', 'user_message', 5, { input: 'inflight q2', evidence: 'conversation' }), receivedAt: 4000 },
+    { ...ev('src_ki01_run2', 'turn_started', 6), receivedAt: 4100 },
+    { ...ev('src_ki01_run2', 'text_delta', 7, { text: 'streaming partial' }), receivedAt: 4200 },
+  ])
+  await dev.upsertSession('tgt_ki01_run2', { agentId: 'codex', title: 'Target 2' })
+  await env.store.copyForkTimeline('src_ki01_run2', 'tgt_ki01_run2')
+  const tlRun2 = await env.store.eventsAfter('tgt_ki01_run2', 0, 100)
+  assert.equal(tlRun2.events.length, 4, 'unclosed turn 2 must be truncated at turn 1 turn_ended')
+  assert.equal(tlRun2.events.at(-1)?.kind, 'turn_ended')
+  assert.equal((await env.store.getMeta('tgt_ki01_run2'))?.turnCount, 1)
+
+  // 4. Direct copyForkTimeline(src, tgt) with upToAt === undefined when NO turn has completed yet truncates before unclosed turn_started
+  await dev.upsertSession('src_ki01_run1', { agentId: 'codex', title: 'Running turn 1' })
+  await dev.append('src_ki01_run1', [
+    { ...ev('src_ki01_run1', 'user_message', 1, { input: 'first q', evidence: 'conversation' }), receivedAt: 5000 },
+    { ...ev('src_ki01_run1', 'turn_started', 2), receivedAt: 5100 },
+    { ...ev('src_ki01_run1', 'text_delta', 3, { text: 'partial' }), receivedAt: 5200 },
+  ])
+  await dev.upsertSession('tgt_ki01_run1', { agentId: 'codex', title: 'Target 1' })
+  await env.store.copyForkTimeline('src_ki01_run1', 'tgt_ki01_run1')
+  const tlRun1 = await env.store.eventsAfter('tgt_ki01_run1', 0, 100)
+  assert.deepEqual(tlRun1.events.map((e) => e.kind), ['user_message'], 'unclosed first turn must truncate before turn_started')
+  assert.equal((await env.store.getMeta('tgt_ki01_run1'))?.turnCount, 0)
+})

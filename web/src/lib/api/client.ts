@@ -20,8 +20,37 @@ export const isApiError = (e: unknown): e is ApiError => e instanceof ApiError |
 
 /** Mirror of ERROR_REGISTRY[*].retryable (packages/protocol/src/errors.ts); scripts/live-api.mjs cross-checks it against the registry. */
 export const RETRYABLE_CODES: ReadonlySet<string> = new Set(['E_RATE_LIMITED', 'E_DEVICE_OFFLINE', 'E_INTERNAL', 'E_TIMEOUT', 'E_AGENT_UNAVAILABLE', 'E_ASK_TIMEOUT', 'E_APPROVAL_REQUIRED', 'E_ANALYSIS_UNAVAILABLE', 'E_CONNECTOR_UNAVAILABLE', 'E_NETWORK'])
+/**
+ * Protocol error codes safe for automatic retry on an idempotent write (`idempotentRetry`).
+ * Explicitly excludes `E_OUTCOME_UNKNOWN` (HTTP 502, `retryable: false`), all non-retryable
+ * protocol error codes (e.g. `E_SUBAGENT_UNAVAILABLE`, `E_BROWSER_UNAVAILABLE`, business/unknown codes),
+ * `E_INTERNAL` (may have partially applied), and `E_APPROVAL_REQUIRED` (needs caller-supplied approval).
+ */
+export const IDEMPOTENT_WRITE_RETRYABLE_CODES: ReadonlySet<string> = new Set([
+  'E_DEVICE_OFFLINE',
+  'E_AGENT_UNAVAILABLE',
+  'E_TIMEOUT',
+  'E_ASK_TIMEOUT',
+  'E_ANALYSIS_UNAVAILABLE',
+  'E_CONNECTOR_UNAVAILABLE',
+])
 /** Codes after which retrying with the same credentials is pointless: the app should ask the user to reconnect. */
 export const AUTH_CODES: ReadonlySet<string> = new Set(['E_UNAUTHENTICATED', 'E_TOKEN_REVOKED', 'E_FORBIDDEN'])
+
+/**
+ * Whether an HTTP error response to an idempotent write (`idempotentRetry: true | 'safe_status_only'`) may be retried:
+ * - Bare upstream/gateway `502`/`503`/`504` (no structured protocol error code) -> retryable.
+ * - Structured protocol error code -> NEVER retry `E_OUTCOME_UNKNOWN` or any non-retryable code; only retry
+ *   explicitly safe retryable upstream codes in `IDEMPOTENT_WRITE_RETRYABLE_CODES`.
+ */
+export function isRetryableIdempotentWriteResponse(status: number, errCode: string | undefined): boolean {
+  if (errCode !== undefined) {
+    if (errCode === 'E_OUTCOME_UNKNOWN') return false
+    if (!RETRYABLE_CODES.has(errCode) || !IDEMPOTENT_WRITE_RETRYABLE_CODES.has(errCode)) return false
+    return status === 502 || status === 503 || status === 504 || errCode === 'E_DEVICE_OFFLINE'
+  }
+  return status === 502 || status === 503 || status === 504
+}
 
 export interface ClientOptions {
   /** Called per request so a changed Settings entry applies immediately. */
@@ -42,8 +71,9 @@ export interface ReqOptions {
   auth?: boolean
   /**
    * Opt-in retry for write requests carrying a server-enforced idempotency key (e.g. `clientMessageId`, `sessionId`, `idempotencyKey`).
-   * - `true`: retry transient gateway/device statuses (`502`/`503`/`504`/`E_DEVICE_OFFLINE`) and pre-response transport drops.
-   * - `'safe_status_only'`: retry only explicit unexecuted upstream statuses (`502`/`503`/`504`/`E_DEVICE_OFFLINE`).
+   * Never retries `E_OUTCOME_UNKNOWN` (HTTP 502, `retryable: false`) or any non-retryable protocol error code.
+   * - `true`: retry bare gateway `502`/`503`/`504`, explicitly retryable upstream protocol codes (`E_DEVICE_OFFLINE`, etc.), and pre-response transport drops.
+   * - `'safe_status_only'`: retry only bare gateway `502`/`503`/`504` or explicitly retryable upstream protocol codes (`E_DEVICE_OFFLINE`, etc.), never transport drops.
    */
   idempotentRetry?: boolean | 'safe_status_only'
 }
@@ -111,10 +141,12 @@ export class HubClient {
         let json: unknown = null
         const text = await res.text()
         if (text) { try { json = JSON.parse(text) } catch { json = null } }
-        const errCode = isObj(json) && isObj(json.error) && typeof json.error.code === 'string' ? json.error.code : undefined
+        const errCode = isObj(json) && isObj(json.error) && typeof json.error.code === 'string'
+          ? json.error.code
+          : (isObj(json) && json.ok === false && typeof json.code === 'string' ? json.code : undefined)
         const retryable = idempotent
           ? (res.status === 429 || res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504)
-          : (idempotentWrite && (res.status === 502 || res.status === 503 || res.status === 504 || errCode === 'E_DEVICE_OFFLINE'))
+          : (idempotentWrite && !res.ok && isRetryableIdempotentWriteResponse(res.status, errCode))
         if (retryable && attempt + 1 < maxAttempts) {
           const wait = res.status === 429 && isObj(json) && isObj(json.error) && isObj(json.error.details) && typeof json.error.details.retryAfterMs === 'number'
             ? Math.min(5_000, json.error.details.retryAfterMs)

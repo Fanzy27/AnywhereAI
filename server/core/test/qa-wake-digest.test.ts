@@ -96,6 +96,7 @@ before(async () => {
       AA_DATA_DIR: qaDataDir('wake-digest'),
       AA_CONNECTORS_AUTOSTART: 'false',
       AA_EXTRACT_ENABLED: 'false',
+      AA_PUSH_ALLOW_LOOPBACK: 'true',
       AA_REPORT_TIMEOUT_MIN: '5',
       AA_REPORT_WORKER_ARCHIVE_MIN: '1',
     },

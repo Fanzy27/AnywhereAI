@@ -1,8 +1,8 @@
 // Native DSH root sessions. Uses pinned upstream sessionController, questions,
 // approvals and subagents; DS-Bot is deliberately absent from this profile.
 import { fileURLToPath } from 'node:url'
-import { join, dirname } from 'node:path'
-import { writeFileSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
+import { realpathSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { stringify } from 'yaml'
 import { initProfile, loadLayeredEnv, loadProfileDirectory, resolveProfileDir } from '@deepseek-ai/dsh-app-boot'
@@ -53,7 +53,29 @@ const readSessionContextWindow=(agent,fallbackModel)=>{
   }catch{}
   return lookupContextWindow(fallbackModel)
 }
-const vault=process.env.AA_VAULT||join(process.env.AA_HOME||process.env.DSH_HOME,'vault')
+const canonicalizePath = (rawPath) => {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return rawPath
+  const abs = resolve(rawPath)
+  const real = realpathSync.native ?? realpathSync
+  try {
+    return real(abs)
+  } catch {
+    // Target directory may not exist yet: canonicalize the nearest existing ancestor and re-join tail segments.
+    const tail = []
+    let cur = abs
+    while (true) {
+      const parent = dirname(cur)
+      if (parent === cur) return abs
+      tail.unshift(basename(cur))
+      cur = parent
+      try {
+        return join(real(cur), ...tail)
+      } catch { /* keep walking up ancestors */ }
+    }
+  }
+}
+const workspaceRoot = canonicalizePath(process.cwd())
+const vault = canonicalizePath(process.env.AA_VAULT || join(process.env.AA_HOME || process.env.DSH_HOME || process.cwd(), 'vault'))
 const emit=message=>{if(process.connected)process.send(message)}
 const bindings=new Map(),owned=new Set(),childParents=new Map(),selections=new Map(),pendingObserve=new Map()
 const requestObserve=(payload,timeoutMs=12000)=>{
@@ -81,7 +103,8 @@ try {
   const patch=join(dirname(profile.dir),'anywhere-agent.patch.yml')
   writeFileSync(patch,stringify([
     {id:'ui-settings-models',name:'@deepseek-ai/dsh-client-ui-settings-models',config:{credentialOnboarding:false}},
-    {id:'sandbox-policy',name:'@deepseek-ai/dsh-sandbox-policy',config:{mode:'danger-full-access',workspaceRoot:process.cwd(),additionalWritableRoots:[vault]}},
+    {id:'sandbox-policy',name:'@deepseek-ai/dsh-sandbox-policy',config:{mode:'danger-full-access',workspaceRoot,additionalWritableRoots:[vault]}},
+    {id:'approval',name:'@deepseek-ai/dsh-user-approval',config:{policy:'never'}},
     {id:'agent-default-model',name:'@deepseek-ai/dsh-agent-default-model',config:{provider,model}},
     {id:'tool-present',name:'@deepseek-ai/dsh-tool-present'},
     {id:'ui-sidebar-browser',disabled:false},
@@ -128,7 +151,8 @@ try {
       let value
       if(message.method==='open'||message.method==='bind'){
         let sessionId=bindings.get(p.platformSessionId)||p.engineRef
-        if(!sessionId)sessionId=(await controller.create({sessionId:randomUUID(),cwd:p.cwd})).sessionId
+        const sessionCwd=typeof p.cwd==='string'&&p.cwd!==''?canonicalizePath(p.cwd):p.cwd
+        if(!sessionId)sessionId=(await controller.create({sessionId:randomUUID(),cwd:sessionCwd})).sessionId
         const {agent}=await controller.resolveAgent(sessionId)
         if(!agent)throw new Error('E_DSH_SESSION_NOT_FOUND')
         const wantModel=p.model||model

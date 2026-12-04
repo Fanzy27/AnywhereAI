@@ -43,6 +43,7 @@ import { ATTACHMENT_LIMITS } from '../../../../packages/protocol/src/limits.ts'
 import { errText, formatBytes } from '../live/errors'
 import type { UserAttachment } from '../../lib/agentEvents'
 import { Button, IconButton, Overlay, SelectField, cx } from '../../ui'
+import { createImeGuard, isImeEvent, type ImeGuard } from '../../ui/ime'
 import type { Draft, SessionPrefs } from './useChatRuns'
 import { deleteDraftBlob, loadDraftBlob, saveDraftBlob } from './draftBlobStore'
 import {
@@ -283,6 +284,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   voicePhaseRef.current = voicePhase
   const [mentionIdx, setMentionIdx] = useState(0)
   const ta = useRef<HTMLTextAreaElement>(null)
+  const imeRef = useRef<ImeGuard>(createImeGuard())
   const file = useRef<HTMLInputElement>(null)
   const composerRef = useRef<HTMLDivElement>(null)
   const slashListRef = useRef<HTMLUListElement>(null)
@@ -1393,7 +1395,9 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const input = (
 <textarea ref={ta} className="chat-input" rows={1} value={text} enterKeyHint={newlineOnEnter ? 'enter' : 'send'} aria-label={t('chat.input.label', { name })} placeholder={t('chat.workspace.placeholder')}
           onChange={(e) => setTextLocal(e.target.value)}
-          onBlur={flushDraftNow}
+          onCompositionStart={(e) => imeRef.current.onCompositionStart(e.currentTarget)}
+          onCompositionEnd={() => imeRef.current.onCompositionEnd()}
+          onBlur={() => { imeRef.current.reset(); flushDraftNow() }}
           onPaste={(e) => {
             const files = extractFilesFromDataTransfer(e.clipboardData)
             if (files.length) {
@@ -1410,7 +1414,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             }
           }}
           onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing || e.keyCode === 229) return
+            if (isImeEvent(e) || imeRef.current.shouldIgnore(e)) return
             if (slash.length) {
               if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setSlashIdx((i) => (i + (e.key === 'ArrowDown' ? 1 : slash.length - 1)) % slash.length); return }
               if (e.key === 'Tab') {
@@ -1437,7 +1441,9 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
               altKey: e.altKey,
               isComposing: e.nativeEvent.isComposing,
               keyCode: e.keyCode,
-            }, newlineOnEnter)) {
+              nativeEvent: e.nativeEvent,
+              imeActive: isImeEvent(e) || imeRef.current.isActive(),
+            }, newlineOnEnter, imeRef.current)) {
               e.preventDefault()
               submit()
             }

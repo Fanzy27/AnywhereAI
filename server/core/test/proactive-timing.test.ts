@@ -14,11 +14,21 @@ import { ProactivitySettings } from '../src/chief/proactivity.ts'
 
 const at = (iso: string): number => Date.parse(iso)
 
+async function quiesceBootProactive(env: Awaited<ReturnType<typeof makeEnv>>): Promise<void> {
+  // Drain any in-flight boot tick started by bootCore() without scheduling a follow-up rerun, then clear stray rows.
+  const inflight = env.core.hub.proactive?.tick()
+  env.core.hub.proactive?.stop()
+  await inflight
+  await env.db.query(`DELETE FROM chief_wakes`)
+  await env.db.query(`DELETE FROM user_notifications`)
+}
+
 test('proactive timing: todos batch into one digest after morning brief; calendar sets expiresAt; evening_brief stays opt-in', async () => {
-  const env = await makeEnv()
+  let clock = at('2026-11-26T00:05:00+08:00')
+  const now = () => clock
+  const env = await makeEnv({}, { chiefNow: now })
   try {
-    let clock = at('2026-11-26T00:05:00+08:00')
-    const now = () => clock
+    await quiesceBootProactive(env)
     const policy = new ProactivitySettings(env.db, env.core.hub.log, now)
     const wakes = new ChiefWakes(env.db, env.core.hub.log, now, policy)
     const sched = new ProactiveScheduler({ db: env.db, log: env.core.hub.log, wakes, policy, now })
@@ -82,10 +92,11 @@ test('proactive timing: todos batch into one digest after morning brief; calenda
 })
 
 test('wakes.claim drops stale approval wakes, defers low-priority wakes during active Chief chat, and uses exponential backoff', async () => {
-  const env = await makeEnv()
+  let clock = at('2026-11-26T11:00:00+08:00')
+  const now = () => clock
+  const env = await makeEnv({}, { chiefNow: now })
   try {
-    let clock = at('2026-11-26T11:00:00+08:00')
-    const now = () => clock
+    await quiesceBootProactive(env)
     const policy = new ProactivitySettings(env.db, env.core.hub.log, now)
     const wakes = new ChiefWakes(env.db, env.core.hub.log, now, policy)
 
@@ -135,8 +146,9 @@ test('wakes.claim drops stale approval wakes, defers low-priority wakes during a
 })
 
 test('wake ack creates clean user-facing notification body without leaking internal prompts or IDs', async () => {
-  const env = await makeEnv()
+  const env = await makeEnv({}, { chiefNow: () => at('2026-11-26T00:05:00+08:00') })
   try {
+    await quiesceBootProactive(env)
     const id = await env.core.chief.wakes.enqueue({
       kind: 'morning_brief',
       priority: 65,

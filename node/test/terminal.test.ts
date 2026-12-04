@@ -20,10 +20,10 @@ test('real PTY: raw ANSI, cwd, dimensions, input replay, owner isolation, clean 
     assert.equal(opened.cwd, root); assert.ok(alive(shellPid))
     let cursor = 0, output = ''
     const collect = () => { const result = registry.read({ ...target, after: cursor }); for (const chunk of result.chunks) { assert.ok(chunk.seq > cursor); output += chunk.data; cursor = chunk.seq } return output }
-    const command = `printf '\\033[32mREAL_PTY\\033[0m\\n'; pwd; stty size; printf '%s\\n' "$API_KEY"; printf 'only-once\\n' >> count.txt\r`
+    const command = `printf '\\033[32mREAL_PTY\\033[0m\\n'; pwd; stty size; printf '%s\\n' "$API_KEY"; printf 'only-once\\n' >> count.txt; printf 'DONE_%s\\n' 'PTY_ONCE'\r`
     registry.input({ ...target, inputId: 'input_1', data: command }); registry.input({ ...target, inputId: 'input_1', data: command })
     assert.throws(() => registry.input({ ...target, inputId: 'input_1', data: 'different bytes' }), (e: unknown) => (e as { code: string }).code === 'E_CONFLICT')
-    await until(() => collect().includes('33 90'), 'PTY output')
+    await until(() => collect().includes('33 90') && output.includes('DONE_PTY_ONCE') && existsSync(join(root, 'count.txt')), 'PTY output and count.txt flushed')
     assert.ok(output.includes('\u001b[32mREAL_PTY')); assert.ok(output.includes(root)); assert.ok(!output.includes('sentinel-do-not-leak'))
     const { readFileSync } = await import('node:fs'); assert.equal(readFileSync(join(root, 'count.txt'), 'utf8'), 'only-once\n')
     registry.resize({ ...target, cols: 100, rows: 40 }); registry.input({ ...target, inputId: 'input_2', data: 'stty size\r' })

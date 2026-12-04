@@ -474,7 +474,15 @@ rl.on('line', (l) => {
     assert.ok(evs.some((e) => e.kind === 'text_delta' && e.text === 'Context: 42%'))
 
     await adapter.configure!({ sessionId: 'rc-ses', planMode: true, effort: 'max' })
-    await new Promise((r) => setTimeout(r, 30))
+    await waitFor(() => {
+      try {
+        const txt = readFileSync(logFile, 'utf8')
+        return txt.includes('"set_permission_mode"') && txt.includes('"plan"')
+          && txt.includes('"apply_flag_settings"') && txt.includes('"effortLevel":"max"')
+      } catch {
+        return false
+      }
+    }, 4000, 'configure control_requests flushed to stdin log')
     const stdinText = readFileSync(logFile, 'utf8')
     assert.ok(stdinText.includes('"set_permission_mode"') && stdinText.includes('"plan"'))
     assert.ok(stdinText.includes('"apply_flag_settings"') && stdinText.includes('"effortLevel":"max"'))

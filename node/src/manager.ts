@@ -45,6 +45,8 @@ export interface ManagerOptions {
   botHost?: DeviceNodeOptions['botHost'] | (() => DeviceNodeOptions['botHost'])
   /** Extra MCP sync consumer (e.g. desktop Local Edition's embedded Chief DSH channel). */
   onMcpSync?: DeviceNodeOptions['onMcpSync']
+  /** Invoked when the Hub revokes this device's token (`node.auth.revoked` or `E_TOKEN_REVOKED` on hello). */
+  onRevoked?: DeviceNodeOptions['onRevoked']
   /** Extra capabilities advertised in `node.hello.meta.capabilities` (thunk supported for mode switches). */
   capabilities?: string[] | (() => string[] | undefined)
   /** Extra non-secret metadata merged into `node.hello.meta` (e.g. hashed `machineFingerprint`). */
@@ -60,6 +62,8 @@ export function createDeviceManager(o: ManagerOptions) {
   let node: DeviceNode | undefined
   let dsh: DshHost | undefined
   let replica: VaultReplica | undefined
+  let replicaStarting: Promise<void> | undefined
+  let revoked = false
   const stateDir = (): string => { const d = join(storage.resolve().home.path, 'node'); mkdirSync(d, { recursive: true }); return d }
   const tokenFile = (): string => join(stateDir(), 'device-token.json')
   const credentials = (): TokenStore => o.credentialStore ?? fileTokenStore(tokenFile())
@@ -67,6 +71,7 @@ export function createDeviceManager(o: ManagerOptions) {
   const hubUrl = (): string | undefined => o.env?.AA_HUB_URL ?? HubFile.safeParse(readJsonFile(hubFile())).data?.hubUrl
 
   function build(url: string): DeviceNode {
+    revoked = false
     const locations = storage.resolve()
     const device: Omit<DeviceInfo, 'id'> = { name: hostname().slice(0, 100), platform: o.platform === 'darwin' ? 'macos' : o.platform === 'win32' ? 'windows' : 'linux', os: { name: o.platform }, app: { name: 'AnywhereAI', version: o.appVersion } }
     const agents = o.configuredAgents?.() ?? o.agents ?? [
@@ -89,6 +94,21 @@ export function createDeviceManager(o: ManagerOptions) {
       onMcpSync: async (payload) => {
         await dsh?.sendMcpSync(payload)
         await o.onMcpSync?.(payload)
+      },
+      onRevoked: () => {
+        revoked = true
+        const pendingStart = replicaStarting
+        const activeReplica = replica
+        replica = undefined
+        const stopActive = () => {
+          if (activeReplica) void activeReplica.stop().catch(() => undefined)
+        }
+        if (pendingStart) {
+          void pendingStart.finally(stopActive)
+        } else {
+          stopActive()
+        }
+        o.onRevoked?.()
       },
     })
   }
@@ -113,8 +133,10 @@ export function createDeviceManager(o: ManagerOptions) {
     /** Adopt credentials issued by the hub's connection-code exchange (desktop `joinRemote`): token already exists. */
     async adoptDevice(input: { hubUrl: string; deviceId: string; deviceToken: string }): Promise<DeviceStatus> {
       if (!isWs(input.hubUrl)) throw new Error('a ws:// or wss:// hub URL is required')
-      await replica?.stop()
+      await replicaStarting?.catch(() => undefined)
+      const prevReplica = replica
       replica = undefined
+      await prevReplica?.stop()
       await node?.stop()
       node = undefined
       credentials().save({ deviceId: input.deviceId, deviceToken: input.deviceToken, hubUrl: input.hubUrl })
@@ -128,10 +150,49 @@ export function createDeviceManager(o: ManagerOptions) {
       if (url === undefined || !isWs(url)) throw new Error('not configured: pair with a hub first')
       node ??= build(url)
       await node.start()
-      if(o.vaultSync&&!replica){const l=storage.resolve();const base=new URL(url);base.protocol=base.protocol==='wss:'?'https:':'http:';base.pathname='';base.search='';base.hash='';replica=new VaultReplica({root:l.vault.path,stateDir:stateDir(),hubUrl:base.toString().replace(/\/$/,''),token:()=>credentials().load()?.deviceToken,clientToken:o.vaultSync.clientToken,isAgentActive:()=>node?.hasActiveAgentWork()??false,canUpload:o.vaultSync.canUpload,onState:o.vaultSync.onState});await replica.start()}
+      if (o.vaultSync && !replica && !revoked && node.link.state() !== 'revoked') {
+        const l = storage.resolve()
+        const base = new URL(url)
+        base.protocol = base.protocol === 'wss:' ? 'https:' : 'http:'
+        base.pathname = ''
+        base.search = ''
+        base.hash = ''
+        const created = new VaultReplica({
+          root: l.vault.path,
+          stateDir: stateDir(),
+          hubUrl: base.toString().replace(/\/$/, ''),
+          token: () => credentials().load()?.deviceToken,
+          clientToken: o.vaultSync.clientToken,
+          isAgentActive: () => node?.hasActiveAgentWork() ?? false,
+          canUpload: o.vaultSync.canUpload,
+          onState: o.vaultSync.onState,
+        })
+        replica = created
+        const starting = created.start()
+        replicaStarting = starting
+        try {
+          await starting
+        } finally {
+          if (replicaStarting === starting) replicaStarting = undefined
+        }
+        if (revoked || node?.link.state() === 'revoked' || replica !== created) {
+          if (replica === created) replica = undefined
+          await created.stop().catch(() => undefined)
+        }
+      }
       return this.status()
     },
-    async stop(): Promise<DeviceStatus> { await replica?.stop();replica=undefined;await node?.stop(); node = undefined; await dsh?.stop(); dsh = undefined; return this.status() },
+    async stop(): Promise<DeviceStatus> {
+      await replicaStarting?.catch(() => undefined)
+      const prevReplica = replica
+      replica = undefined
+      await prevReplica?.stop()
+      await node?.stop()
+      node = undefined
+      await dsh?.stop()
+      dsh = undefined
+      return this.status()
+    },
     /** Wake the active device link after OS sleep/resume. */
     wake(): void { node?.wake() },
     async dshStart(): Promise<DeviceStatus> {

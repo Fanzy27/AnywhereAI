@@ -344,9 +344,9 @@ test('single-choice question can be answered with only optionId (normalized to a
     questions: [{ id: 'q-one', text: 'Pick', options: [{ id: 'Alpha', label: 'Alpha' }, { id: 'Beta', label: 'Beta' }], multi: false }],
   })
   const received: Array<Record<string, unknown>> = []
-  dev.handlers.set('node.session.answer', (p: Record<string, unknown>) => {
+  dev.handlers.set('node.session.answer', async (p: Record<string, unknown>) => {
     received.push(p)
-    void dev.append(sessionId, [{ ...ev(sessionId, 'app_resolved', 20), requestId, by: 'user', answers: p['answers'] } as unknown as Parameters<typeof dev.append>[1][0]])
+    await dev.append(sessionId, [{ ...ev(sessionId, 'app_resolved', 20), requestId, by: 'user', answers: p['answers'] } as unknown as Parameters<typeof dev.append>[1][0]])
     return { accepted: true }
   })
   const r = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, { token: clientToken, body: { requestId, by: 'user', optionId: 'Beta' } })
@@ -413,9 +413,9 @@ test('inbox exposes allowOther:true on pending questions and declining a questio
   assert.equal((item['questions'] as Array<Record<string, unknown>>)[0]?.['allowOther'], true)
 
   const received: Array<Record<string, unknown>> = []
-  dev.handlers.set('node.session.answer', (p: Record<string, unknown>) => {
+  dev.handlers.set('node.session.answer', async (p: Record<string, unknown>) => {
     received.push(p)
-    void dev.append(sessionId, [{ ...ev(sessionId, 'app_resolved', 25), requestId, by: 'user', decision: 'deny' } as unknown as Parameters<typeof dev.append>[1][0]])
+    await dev.append(sessionId, [{ ...ev(sessionId, 'app_resolved', 25), requestId, by: 'user', decision: 'deny' } as unknown as Parameters<typeof dev.append>[1][0]])
     return { accepted: true }
   })
   const r = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, { token: clientToken, body: { requestId, by: 'user', decision: 'deny', idempotencyKey: 'ans_q_decline_1' } })
@@ -425,6 +425,10 @@ test('inbox exposes allowOther:true on pending questions and declining a questio
   assert.equal(received[0]?.['answers'], undefined)
   dev.handlers.delete('node.session.answer')
 
+  await waitFor(async () => {
+    const inboxCheck = await env.http('GET', '/api/v1/inbox', { token: clientToken })
+    return inboxCheck.status === 200 && !(inboxCheck.body.items as Array<Record<string, unknown>>).some((x) => x['sessionId'] === sessionId && x['requestId'] === requestId)
+  })
   const inboxAfter = await env.http('GET', '/api/v1/inbox', { token: clientToken })
   const stillThere = (inboxAfter.body.items as Array<Record<string, unknown>>).some((x) => x['sessionId'] === sessionId && x['requestId'] === requestId)
   assert.equal(stillThere, false, 'declined question must disappear from GET /api/v1/inbox')
