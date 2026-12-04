@@ -19,6 +19,19 @@ import { resolveLocations } from '../src/locations/resolve.ts'
 import { fileTokenStore } from '../src/link/token-store.ts'
 import { FakeHub, waitFor } from './helpers/fake-hub.ts'
 
+interface HelloAgentDecl {
+  id: string
+  state: string
+  loginHint?: string
+  engine?: { model?: string }
+}
+
+function latestHelloAgents(hub: FakeHub): HelloAgentDecl[] {
+  const hello = hub.hellos.at(-1) as { node?: { agents?: HelloAgentDecl[] } } | undefined
+  assert.ok(hello?.node?.agents, 'expected hello.node.agents')
+  return hello.node.agents
+}
+
 function makeFakeTerminalController(): TerminalController & {
   opened: Array<{ terminalId: string; sessionId: string; cwd: string }>
   closed: string[]
@@ -101,7 +114,8 @@ test('DeviceNode: automatic background auth recheck recovers needs_login -> read
     await node.start()
     await waitFor(() => hub.hellos.length > 0, 5000, 'initial hello')
 
-    const initialDecl = hub.hellos.at(-1)!.node.agents.find((a: any) => a.id === 'cursor')
+    const initialDecl = latestHelloAgents(hub).find((a) => a.id === 'cursor')
+    assert.ok(initialDecl, 'expected cursor agent in initial hello')
     assert.equal(initialDecl.state, 'needs_login')
     assert.equal(initialDecl.loginHint, 'Run `cursor-agent login` in terminal')
 
@@ -186,7 +200,7 @@ test('DeviceNode: manual node.agent.recheck and __device__ terminal close trigge
     await node.link.pair('auth-term-1234')
     await node.start()
     await waitFor(() => hub.hellos.length > 0, 5000, 'initial hello')
-    assert.equal(hub.hellos.at(-1)!.node.agents[0].state, 'needs_login')
+    assert.equal(latestHelloAgents(hub)[0]?.state, 'needs_login')
 
     // 1. Explicit recheck before login stays needs_login (changed: false)
     const before = await hub.call('node.agent.recheck', { agentId: 'codebuddy' })
@@ -266,7 +280,7 @@ test('DeviceNode: opening a session immediately promotes a stale needs_login age
     await node.link.pair('auth-open-1234')
     await node.start()
     await waitFor(() => hub.hellos.length > 0, 5000, 'initial hello')
-    assert.equal(hub.hellos.at(-1)!.node.agents[0].state, 'needs_login')
+    assert.equal(latestHelloAgents(hub)[0]?.state, 'needs_login')
 
     await hub.call('node.session.open', {
       sessionId: 'ses_open_heal',

@@ -1,23 +1,67 @@
-// Docs UI browser QA: production dist served statically (demo mode, no hub), isolated Chrome.
+// Docs UI browser QA: launches isolated Vite dev server with VITE_AA_DEMO=1 (or serves a demo-enabled dist when
+// AA_QA_STATIC_DEMO=1) and opens pages with `?aa-demo` in isolated headless Chrome.
 // Run: AA_BROWSER_TOOLS_MANIFEST=/path/to/playwright-core/package.json AA_CHROME_BIN="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" node scripts/docs-browser-qa.mjs
 import { createRequire } from 'node:module'
+import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
+import { createServer as createNetServer } from 'node:net'
 import { readFileSync, existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, extname } from 'node:path'
-const { chromium } = createRequire(process.env.AA_BROWSER_TOOLS_MANIFEST ?? '/nonexistent/package.json')('playwright-core')
-const dist = new URL('../dist', import.meta.url).pathname
-const mime = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json' }
-const server = createServer((req, res) => { const url = new URL(req.url, 'http://x'); let p = url.pathname === '/' ? '/index.html' : url.pathname; const file = join(dist, p); try { res.setHeader('content-type', mime[extname(file)] ?? 'application/octet-stream'); res.end(readFileSync(file)) } catch { res.writeHead(404); res.end() } })
-await new Promise((r) => server.listen(0, '127.0.0.1', r))
-const base = 'http://127.0.0.1:' + server.address().port
+import { fileURLToPath } from 'node:url'
+
+const pwManifest = process.env.AA_BROWSER_TOOLS_MANIFEST
+  || (existsSync('/tmp/aa-browser-tools/package.json') ? '/tmp/aa-browser-tools/package.json' : '/nonexistent/package.json')
+const { chromium } = createRequire(pwManifest)('playwright-core')
+
+async function startWebServer() {
+  if (process.env.AA_QA_STATIC_DEMO === '1') {
+    const dist = fileURLToPath(new URL('../dist', import.meta.url))
+    const mime = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json' }
+    const server = createServer((req, res) => { const url = new URL(req.url, 'http://x'); const p = url.pathname === '/' ? '/index.html' : url.pathname; const file = join(dist, p); try { res.setHeader('content-type', mime[extname(file)] ?? 'application/octet-stream'); res.end(readFileSync(file)) } catch { res.writeHead(404); res.end() } })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    return { base: 'http://127.0.0.1:' + server.address().port, stop: () => new Promise((r) => server.close(r)) }
+  }
+  const port = await new Promise((res) => { const s = createNetServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)) }) })
+  const webRoot = fileURLToPath(new URL('..', import.meta.url))
+  const viteBin = createRequire(import.meta.url).resolve('vite/bin/vite.js')
+  const vite = spawn(process.execPath, [viteBin, '--host', '127.0.0.1', '--port', String(port), '--strictPort'], {
+    cwd: webRoot,
+    env: { ...process.env, VITE_AA_DEMO: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let errOut = ''
+  vite.stderr.on('data', (d) => { errOut += d })
+  const base = `http://127.0.0.1:${port}`
+  const stop = async () => {
+    if (vite.exitCode === null) {
+      vite.kill('SIGTERM')
+      await new Promise((r) => { vite.once('exit', r); setTimeout(r, 5000) })
+    }
+  }
+  const deadline = Date.now() + 25_000
+  while (Date.now() < deadline) {
+    if (vite.exitCode !== null) throw new Error('vite exited early: ' + errOut.slice(-400))
+    try {
+      const r = await fetch(base + '/')
+      if (r.ok) return { base, stop }
+    } catch { /* retry */ }
+    await new Promise((r) => setTimeout(r, 150))
+  }
+  await stop()
+  throw new Error('vite dev server timed out: ' + errOut.slice(-400))
+}
+
+const { base, stop: stopServer } = await startWebServer()
+const demoUrl = (hashPath) => `${base}/?aa-demo#${hashPath}`
 const browser = await chromium.launch({ executablePath: process.env.AA_CHROME_BIN ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true, args: ['--no-proxy-server'] })
 const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'zh-CN' })
 await ctx.addInitScript(() => { localStorage.setItem('aa.settings.v1', JSON.stringify({ onboardingDone: true, packApplied: true, lang: 'zh' })) })
 const page = await ctx.newPage(); const errors = []
 page.on('pageerror', (e) => errors.push(e.message.slice(0, 200)))
 const results = []
-const check = async (name, fn) => { try { await fn(); results.push('PASS ' + name); console.log('PASS', name) } catch (e) { results.push('FAIL ' + name + ' — ' + e.message); console.log('FAIL', name, '—', e.message); await browser.close(); server.close(); process.exit(1) } }
-await page.goto(base + '/#/docs', { waitUntil: 'domcontentloaded', timeout: 30000 })
+const check = async (name, fn) => { try { await fn(); results.push('PASS ' + name); console.log('PASS', name) } catch (e) { results.push('FAIL ' + name + ' — ' + e.message); console.log('FAIL', name, '—', e.message); await browser.close(); await stopServer(); process.exit(1) } }
+await page.goto(demoUrl('/docs'), { waitUntil: 'domcontentloaded', timeout: 30000 })
 await page.locator('.docs-side-tree').waitFor({ timeout: 20000 })
 await page.waitForTimeout(600)
 await check('one vault root holds the system folders; owner folders are its siblings (no extra section blocks)', async () => {
@@ -33,7 +77,7 @@ await check('one vault root holds the system folders; owner folders are its sibl
   if ((await page.locator('.docs-tlabel', { hasText: '2026' }).count()) > 0) throw new Error('journal year should be collapsed by default')
 })
 await check('the home page is the Obsidian-like document workbench (entry points, no task widgets)', async () => {
-  await page.goto(base + '/#/docs')
+  await page.goto(demoUrl('/docs'))
   await page.locator('[data-testid="docs-workbench"]').waitFor({ timeout: 10000 })
   const text = await page.locator('[data-testid="docs-workbench"]').innerText()
   if (!/个人文档工作台|Personal document workbench/.test(text)) throw new Error('hero missing')
@@ -116,7 +160,7 @@ await check('guides are Settings, not documents; folder pages are easy to enter'
   const crumb = await page.locator('.docs-crumb').innerText()
   if ((crumb.match(/projects\/AGENTS\.md/g) ?? []).length > 0) throw new Error('guide path leaks into the breadcrumb as a document title: ' + crumb)
   if (!crumb.includes('设置')) throw new Error('breadcrumb should present the guide as Settings: ' + crumb)
-  await page.goto(base + '/#/docs'); await page.waitForTimeout(800)
+  await page.goto(demoUrl('/docs')); await page.waitForTimeout(800)
   const card = page.locator('.dwb-folder-card').filter({ hasText: /项目|projects/ }).first()
   await card.click()
   await page.locator('.docs-folder-page').waitFor({ timeout: 8000 })
@@ -132,9 +176,9 @@ await check('user documents persist across reload', async () => {
   if ((await page.locator('.docs-tlabel', { hasText: 'QA 项目' }).count()) === 0) throw new Error('QA 项目 lost after reload')
   if ((await page.locator('.docs-tlabel', { hasText: 'QA 目录' }).count()) === 0) throw new Error('QA 目录 lost after reload')
 })
-await page.screenshot({ path: '/tmp/docs-board.png' })
+await page.screenshot({ path: process.env.AA_QA_SCREENSHOT ?? join(tmpdir(), 'aa-docs-board.png') })
 await check('a calendar date opens its journal entry', async () => {
-  await page.goto(base + '/#/calendar')
+  await page.goto(demoUrl('/calendar'))
   await page.locator('.calendar-page').waitFor({ state: 'visible', timeout: 15000 })
   const head = page.locator('.calendar-dayhead').first()
   await head.waitFor({ timeout: 10000 })
@@ -148,7 +192,7 @@ await check('a calendar date opens its journal entry', async () => {
 })
 
 await check('Home always has the mini calendar and a date opens/creates its journal', async () => {
-  await page.goto(base + '/#/today')
+  await page.goto(demoUrl('/today'))
   await page.locator('.wb-cal-grid').waitFor({ state: 'visible', timeout: 15000 })
   // Right column, last slot: the calendar is anchored at the bottom of the side column.
   const side = page.locator('.wb-side-col').last()
@@ -167,4 +211,4 @@ await check('Home always has the mini calendar and a date opens/creates its jour
 })
 await check('no page errors during the docs flow', async () => { if (errors.length) throw new Error(errors.join(' | ')) })
 console.log('\n' + results.length + '/' + results.length + ' PASS')
-await browser.close(); server.close()
+await browser.close(); await stopServer()

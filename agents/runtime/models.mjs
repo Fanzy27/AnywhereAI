@@ -202,6 +202,111 @@ function boundCatalogModels(models, configured) {
   return deduped.slice(0, MAX_CATALOG_MODELS)
 }
 
+function originOf(rawUrl) {
+  try {
+    return new URL(rawUrl).origin
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Resolve the next page URL for paginated `/models` endpoints (aligned with `desktop/src/model-gateway.cjs`):
+ * supports `has_more` + `last_id`/`after_id`/`next_cursor`, same-origin `next_page` (absolute URL, relative path,
+ * or page token), Gemini `nextPageToken`, and standalone `next_cursor`, while rejecting cross-origin or
+ * credential-bearing pagination links to prevent API-key SSRF leaks.
+ */
+export function resolveNextPageUrl(endpoint, curBody) {
+  if (!curBody || typeof curBody !== 'object' || Array.isArray(curBody)) return null
+  const baseOrigin = originOf(endpoint)
+
+  if (curBody.has_more === true) {
+    const afterId =
+      (typeof curBody.last_id === 'string' && curBody.last_id.trim()) ||
+      (typeof curBody.after_id === 'string' && curBody.after_id.trim()) ||
+      ''
+    if (afterId) {
+      try {
+        const u = new URL(endpoint)
+        u.searchParams.set('after_id', afterId)
+        return u.toString()
+      } catch {
+        const sep = endpoint.includes('?') ? '&' : '?'
+        return `${endpoint}${sep}after_id=${encodeURIComponent(afterId)}`
+      }
+    }
+    const cursor = typeof curBody.next_cursor === 'string' ? curBody.next_cursor.trim() : ''
+    if (cursor) {
+      try {
+        const u = new URL(endpoint)
+        u.searchParams.set('cursor', cursor)
+        return u.toString()
+      } catch {
+        const sep = endpoint.includes('?') ? '&' : '?'
+        return `${endpoint}${sep}cursor=${encodeURIComponent(cursor)}`
+      }
+    }
+  }
+
+  if (typeof curBody.next_page === 'string' || typeof curBody.next_page === 'number') {
+    const raw = String(curBody.next_page).trim()
+    if (raw) {
+      if (/^https?:\/\//i.test(raw)) {
+        try {
+          const parsed = new URL(raw)
+          // Security: never send gateway API keys to a different origin via pagination links.
+          if (!baseOrigin || parsed.origin !== baseOrigin || parsed.username || parsed.password) return null
+          return parsed.toString()
+        } catch {
+          return null
+        }
+      }
+      if (raw.startsWith('/')) {
+        if (!baseOrigin || raw.startsWith('//')) return null
+        try {
+          const parsed = new URL(raw, baseOrigin)
+          if (parsed.origin !== baseOrigin || parsed.username || parsed.password) return null
+          return parsed.toString()
+        } catch {
+          return null
+        }
+      }
+      try {
+        const u = new URL(endpoint)
+        u.searchParams.set('page', raw)
+        return u.toString()
+      } catch {
+        const sep = endpoint.includes('?') ? '&' : '?'
+        return `${endpoint}${sep}page=${encodeURIComponent(raw)}`
+      }
+    }
+  }
+
+  if (typeof curBody.nextPageToken === 'string' && curBody.nextPageToken.trim()) {
+    try {
+      const u = new URL(endpoint)
+      u.searchParams.set('pageToken', curBody.nextPageToken.trim())
+      return u.toString()
+    } catch {
+      const sep = endpoint.includes('?') ? '&' : '?'
+      return `${endpoint}${sep}pageToken=${encodeURIComponent(curBody.nextPageToken.trim())}`
+    }
+  }
+
+  if (typeof curBody.next_cursor === 'string' && curBody.next_cursor.trim()) {
+    try {
+      const u = new URL(endpoint)
+      u.searchParams.set('cursor', curBody.next_cursor.trim())
+      return u.toString()
+    } catch {
+      const sep = endpoint.includes('?') ? '&' : '?'
+      return `${endpoint}${sep}cursor=${encodeURIComponent(curBody.next_cursor.trim())}`
+    }
+  }
+
+  return null
+}
+
 function buildDiscoveryHeaderVariants(isAnthropic, apiKey) {
   if (!apiKey) return [{ accept: 'application/json' }]
   if (isAnthropic) {
@@ -240,53 +345,73 @@ export async function discoverProviderModels(env = process.env, fetchImpl = glob
       const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
       let res
       try {
-        res = await fetchImpl(url, { headers, signal: controller.signal })
+        res = await fetchImpl(url, { headers, redirect: 'error', signal: controller.signal })
       } catch {
         clearTimeout(timer)
         break
       }
       clearTimeout(timer)
-      if (res.status === 401 || res.status === 403) continue
-      if (!res.ok) break
+      if (res.status === 401 || res.status === 403) {
+        await res.body?.cancel?.().catch(() => {})
+        continue
+      }
+      if (!res.ok) {
+        await res.body?.cancel?.().catch(() => {})
+        break
+      }
       let body
       try { body = await res.json() } catch { break }
       const rows = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : Array.isArray(body) ? body : undefined
       if (!rows) break
-      const collected = rows.map(mapProviderModel).filter(Boolean)
+      const seenIds = new Set()
+      const collected = []
+      const collectRows = (list) => {
+        for (const item of list) {
+          const mapped = mapProviderModel(item)
+          if (!mapped || seenIds.has(mapped.id)) continue
+          seenIds.add(mapped.id)
+          collected.push(mapped)
+        }
+      }
+      collectRows(rows)
 
-      // Follow cursor pagination (Anthropic `/v1/models` returns 20 models per page with `has_more` + `last_id`).
+      // Follow cursor / page pagination with cycle and same-origin guards.
+      const visitedUrls = new Set([url])
+      try { visitedUrls.add(new URL(url).toString()) } catch { /* ignore non-URL */ }
       let page = 1
       let curBody = body
-      while (
-        page < MAX_PAGINATION_PAGES &&
-        collected.length < 500 &&
-        curBody?.has_more === true &&
-        typeof curBody?.last_id === 'string' &&
-        curBody.last_id.trim() !== ''
-      ) {
+      while (page < MAX_PAGINATION_PAGES && collected.length < 500) {
+        const nextUrl = resolveNextPageUrl(url, curBody)
+        if (!nextUrl || visitedUrls.has(nextUrl)) break
+        visitedUrls.add(nextUrl)
         page += 1
         const nextCtl = new AbortController()
         const nextTimer = setTimeout(() => nextCtl.abort(), REQUEST_TIMEOUT_MS)
         let nextRes
         try {
-          const sep = url.includes('?') ? '&' : '?'
-          nextRes = await fetchImpl(`${url}${sep}after_id=${encodeURIComponent(curBody.last_id.trim())}`, { headers, signal: nextCtl.signal })
+          nextRes = await fetchImpl(nextUrl, { headers, redirect: 'error', signal: nextCtl.signal })
         } catch {
           clearTimeout(nextTimer)
           break
         }
         clearTimeout(nextTimer)
-        if (!nextRes.ok) break
+        if (!nextRes.ok) {
+          await nextRes.body?.cancel?.().catch(() => {})
+          break
+        }
         let nextBody
         try { nextBody = await nextRes.json() } catch { break }
-        const nextRows = Array.isArray(nextBody?.data) ? nextBody.data : Array.isArray(nextBody?.models) ? nextBody.models : undefined
+        const nextRows = Array.isArray(nextBody?.data)
+          ? nextBody.data
+          : Array.isArray(nextBody?.models)
+            ? nextBody.models
+            : Array.isArray(nextBody)
+              ? nextBody
+              : undefined
         if (!nextRows || nextRows.length === 0) break
         const before = collected.length
-        for (const item of nextRows) {
-          const mapped = mapProviderModel(item)
-          if (mapped) collected.push(mapped)
-        }
-        if (collected.length === before || nextBody?.last_id === curBody.last_id) break
+        collectRows(nextRows)
+        if (collected.length === before) break
         curBody = nextBody
       }
 

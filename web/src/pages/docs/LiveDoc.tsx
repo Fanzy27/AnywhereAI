@@ -211,8 +211,17 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     }
     pendingCompFlushRef.current = false
     const next = stripEmptyCreated(draftRef.current, activeRef.current)
-    if (next === baseRef.current) { setStatus('saved'); setIssues([]); return }
-    if (live && (docSync.hasConflict(pathRef.current) || heldConflictRef.current)) { setStatus('conflict'); return }
+    const holdingConflict = Boolean(live && (docSync.hasConflict(pathRef.current) || heldConflictRef.current))
+    if (next === baseRef.current) {
+      if (holdingConflict) { setStatus('conflict'); return }
+      setStatus('saved'); setIssues([]); return
+    }
+    if (holdingConflict) {
+      baseRef.current = next
+      docSync.updateHeldDraft(pathRef.current, next)
+      setStatus('conflict')
+      return
+    }
     const found = newIssues(validate(next), validate(baseRef.current))
     if (found.length) { setIssues(found); setStatus('invalid'); return }
     setIssues([])

@@ -4,6 +4,7 @@ import { BellRing, Cloud, Play } from 'lucide-react'
 import { Pencil, RefreshCw, Smartphone, Trash2 } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { Button, Card, Pill, SectionHeader, Segmented, SelectField, Switch, TimeField } from '../../ui'
+import { createImeGuard, isImeEvent } from '../../ui/ime'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isNativeApp, notifyNow } from '../../lib/native'
@@ -206,6 +207,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
   const pushKindsDraftRef = useRef<Record<string, Record<string, boolean>>>({})
   const pushKindsInflightRef = useRef<Record<string, number>>({})
   const pushKindsChainRef = useRef<Promise<void>>(Promise.resolve())
+  const numInputImeRef = useRef(createImeGuard())
   const [subTab, setSubTab] = useState<'general' | 'rules' | 'history'>('general')
 
   const wakeKindLabel = (kind: string) => {
@@ -802,8 +804,10 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                 aria-label={t('settings.notif.pro.max')}
                 value={maxDraft}
                 onChange={(e) => setMaxDraft(e.target.value)}
-                onBlur={commitMaxWakes}
-                onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); commitMaxWakes(); (e.target as HTMLInputElement).blur() } }}
+                onCompositionStart={(e) => numInputImeRef.current.onCompositionStart(e.target)}
+                onCompositionEnd={() => numInputImeRef.current.onCompositionEnd()}
+                onBlur={() => { numInputImeRef.current.reset(); commitMaxWakes() }}
+                onKeyDown={(e) => { if (e.key === 'Enter' && !numInputImeRef.current.shouldIgnore(e) && !isImeEvent(e)) { e.preventDefault(); commitMaxWakes(); (e.target as HTMLInputElement).blur() } }}
               />
             </div>
           </div>
@@ -823,8 +827,10 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                 aria-label={t('settings.notif.pro.lead')}
                 value={leadDraft}
                 onChange={(e) => setLeadDraft(e.target.value)}
-                onBlur={commitLeadMin}
-                onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); commitLeadMin(); (e.target as HTMLInputElement).blur() } }}
+                onCompositionStart={(e) => numInputImeRef.current.onCompositionStart(e.target)}
+                onCompositionEnd={() => numInputImeRef.current.onCompositionEnd()}
+                onBlur={() => { numInputImeRef.current.reset(); commitLeadMin() }}
+                onKeyDown={(e) => { if (e.key === 'Enter' && !numInputImeRef.current.shouldIgnore(e) && !isImeEvent(e)) { e.preventDefault(); commitLeadMin(); (e.target as HTMLInputElement).blur() } }}
               />
             </div>
           </div>
@@ -861,8 +867,10 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                   aria-label={t('settings.notif.pro.replyTimeout')}
                   value={replyTimeoutDraft}
                   onChange={(e) => setReplyTimeoutDraft(e.target.value)}
-                  onBlur={commitReplyTimeout}
-                  onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); commitReplyTimeout(); (e.target as HTMLInputElement).blur() } }}
+                  onCompositionStart={(e) => numInputImeRef.current.onCompositionStart(e.target)}
+                  onCompositionEnd={() => numInputImeRef.current.onCompositionEnd()}
+                  onBlur={() => { numInputImeRef.current.reset(); commitReplyTimeout() }}
+                  onKeyDown={(e) => { if (e.key === 'Enter' && !numInputImeRef.current.shouldIgnore(e) && !isImeEvent(e)) { e.preventDefault(); commitReplyTimeout(); (e.target as HTMLInputElement).blur() } }}
                 />
               </div>
             </div>

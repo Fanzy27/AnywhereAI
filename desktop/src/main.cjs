@@ -728,6 +728,9 @@ function startDesktopShell() {
     onSecretsChanged: () => {
       try { win?.webContents?.send('aa:secrets:changed') } catch { /* window closed */ }
     },
+    onAgentsUpdated: (payload) => {
+      try { win?.webContents?.send('aa:setup:agents-updated', payload) } catch { /* window closed */ }
+    },
   })
   const bootstrapAgent = createBootstrapAgentManager({
     setup,

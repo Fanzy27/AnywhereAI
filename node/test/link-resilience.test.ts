@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, realpathSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DeviceNode } from '../src/node.ts'
+import { DeviceNode, type TerminalController } from '../src/node.ts'
 import { HubLink } from '../src/link/client.ts'
 import { fileTokenStore } from '../src/link/token-store.ts'
 import { resolveLocations } from '../src/locations/resolve.ts'
@@ -19,14 +19,15 @@ test('DeviceNode: transient WS backoff preserves open terminals during grace win
   mkdirSync(stateDir)
   const hub = await FakeHub.start()
   let closeAllCalls = 0
-  const fakeTerminals = {
-    open: (p: { terminalId: string; sessionId: string; cwd: string; cols: number; rows: number }) => ({
+  const fakeTerminals: TerminalController = {
+    open: (p) => ({
       terminalId: p.terminalId, sessionId: p.sessionId, cwd: p.cwd, shell: '/bin/sh', pid: 1234, cols: p.cols, rows: p.rows,
     }),
     read: () => ({ terminalId: 't1', cursor: 0, truncated: false, chunks: [], status: 'running' as const, exitCode: null }),
-    input: () => ({ ok: true }),
-    resize: () => ({ ok: true }),
+    input: () => ({ accepted: true }),
+    resize: () => ({ accepted: true }),
     close: () => ({ closed: true }),
+    closeSession: async () => {},
     closeAll: async () => { closeAllCalls++ },
   }
   const node = new DeviceNode({

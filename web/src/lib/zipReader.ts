@@ -10,6 +10,34 @@ export type ZipErrorCode =
   | 'E_ZIP_ZIP64'
   | 'E_ZIP_UNSUPPORTED_METHOD'
   | 'E_ZIP_UNSUPPORTED_RUNTIME'
+  | 'E_ZIP_LIMIT'
+
+export const MAX_ZIP_ARCHIVE_BYTES = 25 * 1024 * 1024      // 25 MiB archive payload cap (matches server obsidian-zip.ts)
+export const MAX_ZIP_ENTRIES = 5_000                       // 5,000 entries cap
+export const MAX_ZIP_UNCOMPRESSED_BYTES = 64 * 1024 * 1024 // 64 MiB cumulative uncompressed cap
+export const MAX_ZIP_BOMB_RATIO = 100                      // reject >100:1 expansion on large entries/archives
+export const MIN_RATIO_CHECK_ENTRY_BYTES = 256 * 1024
+export const MIN_RATIO_CHECK_TOTAL_BYTES = 1024 * 1024
+
+export interface ZipParseLimits {
+  maxArchiveBytes?: number
+  maxEntries?: number
+  maxUncompressedBytes?: number
+  maxCompressionRatio?: number
+  minRatioCheckEntryBytes?: number
+  minRatioCheckTotalBytes?: number
+}
+
+const KNOWN_VAULT_ROOTS = new Set([
+  'daily', 'journal', '10_journal', '日记', '日志',
+  'projects', 'project', '20_projects', '项目',
+  'people', 'contacts', '人物', '联系人',
+  'inbox', 'tasks', '00_inbox', '收集箱', '待办',
+  'papers', 'literature', '文献', '论文',
+  'areas', '40_areas', '领域',
+  'research', 'knowledge', '30_research', 'notes', '知识库', '研究',
+  '_private', 'private', 'sealed', '.obsidian',
+])
 
 export class ZipError extends Error {
   readonly code: ZipErrorCode
@@ -99,7 +127,10 @@ function normalizeRelPath(raw: string): string {
   return raw.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/+$/, '')
 }
 
-async function inflateRaw(compressed: Uint8Array): Promise<Uint8Array> {
+async function inflateRaw(
+  compressed: Uint8Array,
+  budget: { maxBytes: number; maxRatio: number; minRatioEntryBytes: number },
+): Promise<Uint8Array> {
   if (typeof DecompressionStream !== 'function') {
     throw new ZipError('E_ZIP_UNSUPPORTED_RUNTIME', 'DecompressionStream is unavailable in this environment')
   }
@@ -115,11 +146,26 @@ async function inflateRaw(compressed: Uint8Array): Promise<Uint8Array> {
       const { value, done } = await reader.read()
       if (done) break
       if (value) {
-        chunks.push(value)
         total += value.byteLength
+        if (total > budget.maxBytes) {
+          try { await reader.cancel('decompression size limit exceeded') } catch { /* ignore */ }
+          throw new ZipError('E_ZIP_LIMIT', 'Archive uncompressed size exceeds limit')
+        }
+        if (
+          budget.maxRatio > 0
+          && compressed.byteLength > 0
+          && total > budget.minRatioEntryBytes
+          && total / compressed.byteLength > budget.maxRatio
+        ) {
+          try { await reader.cancel('compression ratio limit exceeded') } catch { /* ignore */ }
+          throw new ZipError('E_ZIP_LIMIT', 'Zip entry exceeds compression ratio limit (possible zip bomb)')
+        }
+        chunks.push(value)
       }
     }
   } catch (e) {
+    try { await reader.cancel() } catch { /* ignore */ }
+    if (e instanceof ZipError) throw e
     throw new ZipError('E_ZIP_INVALID', e instanceof Error ? e.message : 'Failed to inflate zip entry')
   }
   const out = new Uint8Array(total)
@@ -133,12 +179,22 @@ async function inflateRaw(compressed: Uint8Array): Promise<Uint8Array> {
 
 /**
  * Parse a standard PKZIP archive supporting method 0 (store) and method 8 (deflate-raw).
- * Rejects encrypted archives, Zip64 archives, and unsupported compression methods explicitly.
+ * Rejects encrypted archives, Zip64 archives, unsupported compression methods, and zip bombs explicitly.
  */
-export async function parseZip(input: ArrayBuffer | Uint8Array): Promise<ZipEntry[]> {
+export async function parseZip(input: ArrayBuffer | Uint8Array, limits: ZipParseLimits = {}): Promise<ZipEntry[]> {
+  const maxArchiveBytes = limits.maxArchiveBytes ?? MAX_ZIP_ARCHIVE_BYTES
+  const maxEntries = limits.maxEntries ?? MAX_ZIP_ENTRIES
+  const maxUncompressedBytes = limits.maxUncompressedBytes ?? MAX_ZIP_UNCOMPRESSED_BYTES
+  const maxRatio = limits.maxCompressionRatio ?? MAX_ZIP_BOMB_RATIO
+  const minRatioEntryBytes = limits.minRatioCheckEntryBytes ?? MIN_RATIO_CHECK_ENTRY_BYTES
+  const minRatioTotalBytes = limits.minRatioCheckTotalBytes ?? MIN_RATIO_CHECK_TOTAL_BYTES
+
   const bytes = toBytes(input)
   if (bytes.byteLength < 22) {
     throw new ZipError('E_ZIP_INVALID', 'File is too small to be a .zip archive')
+  }
+  if (bytes.byteLength > maxArchiveBytes) {
+    throw new ZipError('E_ZIP_LIMIT', `Archive exceeds ${Math.round(maxArchiveBytes / (1024 * 1024))} MiB size limit`)
   }
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
 
@@ -178,12 +234,17 @@ export async function parseZip(input: ArrayBuffer | Uint8Array): Promise<ZipEntr
   if (diskNum !== 0 || cdDisk !== 0 || diskEntries !== totalEntries) {
     throw new ZipError('E_ZIP_INVALID', 'Multi-disk zip archives are not supported')
   }
+  if (totalEntries > maxEntries) {
+    throw new ZipError('E_ZIP_LIMIT', `Archive has too many entries (max ${maxEntries})`)
+  }
   if (cdOffset + cdSize > bytes.byteLength) {
     throw new ZipError('E_ZIP_INVALID', 'Corrupted zip central directory bounds')
   }
 
   const decoder = new TextDecoder('utf-8', { fatal: false })
   const entries: ZipEntry[] = []
+  let totalUncompressed = 0
+  let totalCompressed = 0
   let pos = cdOffset
 
   for (let idx = 0; idx < totalEntries; idx++) {
@@ -233,10 +294,45 @@ export async function parseZip(input: ArrayBuffer | Uint8Array): Promise<ZipEntr
       throw new ZipError('E_ZIP_INVALID', `Truncated file payload for ${rawName}`)
     }
 
+    const remainingBudget = maxUncompressedBytes - totalUncompressed
+    if (remainingBudget < 0 || uncompSize > remainingBudget) {
+      throw new ZipError('E_ZIP_LIMIT', 'Archive uncompressed size exceeds 64 MiB limit')
+    }
+    if (method === 0 && compSize !== uncompSize) {
+      throw new ZipError('E_ZIP_INVALID', `Corrupted stored entry size mismatch for ${rawName}`)
+    }
+    if (maxRatio > 0 && compSize > 0 && uncompSize > minRatioEntryBytes && uncompSize / compSize > maxRatio) {
+      throw new ZipError('E_ZIP_LIMIT', `Zip entry "${rawName}" exceeds compression ratio limit (possible zip bomb)`)
+    }
+
     const compSlice = bytes.subarray(dataStart, dataEnd)
-    const data = method === 0 ? new Uint8Array(compSlice) : await inflateRaw(compSlice)
-    if (method === 8 && uncompSize > 0 && data.byteLength !== uncompSize) {
-      throw new ZipError('E_ZIP_INVALID', `Decompressed size mismatch for ${rawName}`)
+    let data: Uint8Array
+    if (method === 0) {
+      if (compSlice.byteLength > remainingBudget) {
+        throw new ZipError('E_ZIP_LIMIT', 'Archive uncompressed size exceeds 64 MiB limit')
+      }
+      data = new Uint8Array(compSlice)
+    } else {
+      data = await inflateRaw(compSlice, {
+        maxBytes: remainingBudget,
+        maxRatio,
+        minRatioEntryBytes,
+      })
+      if (uncompSize > 0 && data.byteLength !== uncompSize) {
+        throw new ZipError('E_ZIP_INVALID', `Decompressed size mismatch for ${rawName}`)
+      }
+    }
+
+    if (maxRatio > 0 && compSize > 0 && data.byteLength > minRatioEntryBytes && data.byteLength / compSize > maxRatio) {
+      throw new ZipError('E_ZIP_LIMIT', `Zip entry "${rawName}" exceeds compression ratio limit (possible zip bomb)`)
+    }
+    totalUncompressed += data.byteLength
+    totalCompressed += compSize
+    if (totalUncompressed > maxUncompressedBytes) {
+      throw new ZipError('E_ZIP_LIMIT', 'Archive uncompressed size exceeds 64 MiB limit')
+    }
+    if (maxRatio > 0 && totalCompressed > 0 && totalUncompressed > minRatioTotalBytes && totalUncompressed / totalCompressed > maxRatio) {
+      throw new ZipError('E_ZIP_LIMIT', 'Archive exceeds compression ratio limit (possible zip bomb)')
     }
 
     entries.push({
@@ -276,21 +372,28 @@ export function isVaultTextPath(path: string): boolean {
   return /\.(md|base)$/i.test(path)
 }
 
-function stripSingleObsidianRoot(paths: readonly string[]): string | null {
+/**
+ * Detect a single non-canonical top-level wrapper folder (ignoring `__MACOSX/` and OS metadata files),
+ * matching server-side `obsidian-zip.ts` regardless of whether `.obsidian/` is present.
+ */
+export function stripSingleObsidianRoot(paths: readonly string[]): string | null {
   const roots = new Set<string>()
-  let hasRootObsidian = false
   for (const raw of paths) {
     const p = normalizeRelPath(raw)
     if (!p) continue
-    const slash = p.indexOf('/')
-    if (slash <= 0) return null
-    const root = p.slice(0, slash)
-    if (root === '__MACOSX') continue
-    roots.add(root)
-    if (p.slice(slash + 1).startsWith('.obsidian/')) hasRootObsidian = true
+    const segs = p.split('/').filter(Boolean)
+    if (segs.length === 0) continue
+    if (segs.some((s) => s === '__MACOSX')) continue
+    const base = segs[segs.length - 1]!
+    if (IGNORED_FILES.has(base) || base.startsWith('._')) continue
+    if (segs.length < 2) return null
+    roots.add(segs[0]!)
+    if (roots.size > 1) return null
   }
-  if (roots.size === 1 && hasRootObsidian) return [...roots][0]!
-  return null
+  if (roots.size !== 1) return null
+  const onlyRoot = [...roots][0]!
+  if (KNOWN_VAULT_ROOTS.has(onlyRoot.toLowerCase())) return null
+  return onlyRoot
 }
 
 function classifyEntries(
@@ -334,8 +437,8 @@ function classifyEntries(
 }
 
 /** Read an Obsidian `.zip` archive into filtered Markdown/`.base` text files and binary attachments. */
-export async function readZipVault(input: ArrayBuffer | Uint8Array): Promise<ParsedVault> {
-  const entries = await parseZip(input)
+export async function readZipVault(input: ArrayBuffer | Uint8Array, limits?: ZipParseLimits): Promise<ParsedVault> {
+  const entries = await parseZip(input, limits)
   const wrapper = stripSingleObsidianRoot(entries.map((e) => e.path))
   return classifyEntries(
     entries.map((e) => ({

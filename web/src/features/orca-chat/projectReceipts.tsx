@@ -349,7 +349,9 @@ const AgentAskReceiptRow = memo(function AgentAskReceiptRow({
   const failed = hasErrorReceiptOutput(n)
   const running = !failed && n.status === 'running'
   const isDigestOnly = !running && !failed && !parsed.modelAsked
-  const toneClass = failed || isDigestOnly ? 'is-terra' : (!running ? 'is-ok' : '')
+  const isDegradedSnapshot = !running && !failed && parsed.modelAsked && parsed.degraded
+  const isWarn = failed || isDigestOnly || isDegradedSnapshot
+  const toneClass = isWarn ? 'is-terra' : (!running ? 'is-ok' : '')
 
   const reasonLabel = parsed.degradationReason === 'agent_unsupported'
     ? t('projects.receipt.askReason.agentUnsupported')
@@ -385,7 +387,9 @@ const AgentAskReceiptRow = memo(function AgentAskReceiptRow({
 
   const subNotice = isDigestOnly
     ? (parsed.degradationNotice || parsed.disclaimer || t('projects.receipt.askDegradedSubnote'))
-    : undefined
+    : isDegradedSnapshot
+      ? (parsed.degradationNotice || parsed.disclaimer || reasonLabel)
+      : undefined
 
   return (
     <div
@@ -399,14 +403,14 @@ const AgentAskReceiptRow = memo(function AgentAskReceiptRow({
         <button type="button" className="aa-receipt-main" onClick={() => setDetailsOpen((v) => !v)}>
           <span className="aa-receipt-ic" aria-hidden>
             {running ? <Loader2 size={13} className="cx-spin" />
-              : (failed || isDigestOnly) ? <AlertCircle size={13} />
+              : isWarn ? <AlertCircle size={13} />
                 : <Check size={13} />}
           </span>
           <span>
             <strong>{headline}</strong>
             {' · '}
             {agentName}{deviceName ? ` (${deviceName})` : ''} · 「{title}」 ·{' '}
-            <span className={cx((failed || isDigestOnly) && 'aa-receipt-terra', !running && !failed && !isDigestOnly && 'aa-receipt-ok')}>
+            <span className={cx(isWarn && 'aa-receipt-terra', !running && !isWarn && 'aa-receipt-ok')}>
               {statusText}
             </span>
           </span>
@@ -414,7 +418,7 @@ const AgentAskReceiptRow = memo(function AgentAskReceiptRow({
         {validSessionId && env?.go && (
           <button
             type="button"
-            className={cx('aa-receipt-link', (failed || isDigestOnly) && 'is-terra', !running && !failed && !isDigestOnly && 'is-ok')}
+            className={cx('aa-receipt-link', isWarn && 'is-terra', !running && !isWarn && 'is-ok')}
             onClick={() => env.go?.('chat', validSessionId)}
           >
             {t('projects.receipt.viewSession')}

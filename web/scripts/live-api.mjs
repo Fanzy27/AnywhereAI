@@ -882,15 +882,15 @@ await ok('session cache: pending requests settle on resolved/answered/cancelled 
   assert.deepEqual(SS.settledPending(pending, [{ ...mkEvt('s1', 2, 'app_answered'), requestId: 'r2' }]).map((p) => p.id), ['r1'])
   assert.equal(SS.settledPending(pending, []), pending, 'no settled event keeps the array identity')
 })
-await ok('session cache: LRU caps at 24, mounted sessions are pinned, clear(hub) drops only that hub', () => {
+await ok('session cache: LRU caps at STORE_LRU, mounted sessions are pinned, clear(hub) drops only that hub', () => {
   SS.__resetStore()
   const hub = 'h-lru-test'
-  for (let i = 0; i < 30; i++) SS.storeEnsure(hub, 's' + i)
+  for (let i = 0; i < SS.STORE_LRU + 10; i++) SS.storeEnsure(hub, 's' + i)
   assert.ok(SS.storeSize(hub) <= SS.STORE_LRU, 'size ' + SS.storeSize(hub) + ' <= ' + SS.STORE_LRU)
   SS.__resetStore()
   SS.storeEnsure(hub, 's0')
   const off = SS.subscribeSession(hub, 's0', () => {})
-  for (let i = 0; i < 40; i++) SS.storeEnsure(hub, 'n' + i)
+  for (let i = 0; i < SS.STORE_LRU + 10; i++) SS.storeEnsure(hub, 'n' + i)
   assert.equal(SS.storeSize(hub), SS.STORE_LRU, 'the cache stays at its cap')
   assert.ok(SS.storeGet(hub, 's0'), 'a session with a mounted view is not evicted')
   off()
@@ -1330,6 +1330,7 @@ await ok('extraction notifications: proposals, acceptances and todo candidates a
     acceptances: [
       {
         id: 'a1',
+        status: 'pending',
         title: '完成改造',
         ownerName: 'Alpha 管家',
         replies: [
@@ -1337,7 +1338,7 @@ await ok('extraction notifications: proposals, acceptances and todo candidates a
           { id: 'rep_a1', by: 'agent', action: 'reply', text: '已补充 P99 延迟 18ms', createdAt: 20 },
         ],
       },
-      { id: 'b1', cardKind: 'blocker', title: '需要确认部署环境' },
+      { id: 'b1', status: 'pending', cardKind: 'blocker', title: '需要确认部署环境' },
     ],
   }
   const nextFresh = PN.newExtractionItems({ 'ext:acc:a1': 1 }, withBlockerAndReply)
@@ -2205,7 +2206,7 @@ await ok('usage: token-only usage never fabricates used=0, real context grows ac
 })
 
 await ok('acceptance artifacts: parseAcceptance preserves valid files/links/images and strips unsafe URLs and traversal paths', () => {
-  const parsed = EX.parseAcceptance({
+  const parsed = X.parseAcceptance({
     id: 'acc_art_1',
     status: 'pending',
     title: '报告与截图待验收',

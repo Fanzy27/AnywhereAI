@@ -1,10 +1,14 @@
-import { test } from 'node:test'
+import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { access, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ADMIN, makeEnv } from './helpers.ts'
+import { ADMIN, makeEnv, stopShared } from './helpers.ts'
 import { commit, getDoc, rewriteLinksInBody } from '../src/docs/index.ts'
+
+after(async () => {
+  await stopShared()
+})
 
 // Real 1x1 PNG fixtures
 const PNG_1X1 = Buffer.from(
@@ -87,86 +91,87 @@ test('DocAssetStore: rejects spoofed MIME/extensions, SVG XSS, path traversal, c
   const vault = join(root, 'vault')
   const env = await makeEnv({ AA_VAULT: vault, AA_DATA_DIR: join(root, 'data') })
   try {
+    const uploadAsset = async (headers: Record<string, string>, body: Buffer) => {
+      const res = await fetch(`${env.base}/api/v1/docs/assets`, { method: 'POST', headers, body })
+      const text = await res.text()
+      let json: any
+      try { json = JSON.parse(text) } catch { /* non-json */ }
+      return { status: res.status, text, json }
+    }
+
     // 1. Non-image Content-Type without explicit path MUST NOT silently fall back to .png!
-    const htmlUp = await fetch(`${env.base}/api/v1/docs/assets`, {
-      method: 'POST',
-      headers: {
+    const htmlUp = await uploadAsset(
+      {
         authorization: `Bearer ${ADMIN}`,
         'content-type': 'text/html',
         'x-asset-name': 'evil.html',
       },
-      body: Buffer.from('<script>alert(1)</script>'),
-    })
+      Buffer.from('<script>alert(1)</script>'),
+    )
     assert.equal(htmlUp.status, 400, `text/html asset upload should fail with 400, got ${htmlUp.status}`)
 
-    const exeUp = await fetch(`${env.base}/api/v1/docs/assets`, {
-      method: 'POST',
-      headers: {
+    const exeUp = await uploadAsset(
+      {
         authorization: `Bearer ${ADMIN}`,
         'content-type': 'application/octet-stream',
         'x-asset-name': 'malware.exe',
       },
-      body: Buffer.from('MZfake-exe'),
-    })
+      Buffer.from('MZfake-exe'),
+    )
     assert.equal(exeUp.status, 400, `octet-stream .exe upload should fail with 400, got ${exeUp.status}`)
 
     // 2. Spoofed extension: text/html header or HTML bytes disguised as .png
-    const spoofHeader = await fetch(`${env.base}/api/v1/docs/assets`, {
-      method: 'POST',
-      headers: {
+    const spoofHeader = await uploadAsset(
+      {
         authorization: `Bearer ${ADMIN}`,
         'content-type': 'text/html',
         'x-asset-path': 'notes/assets/fake.png',
       },
-      body: PNG_1X1,
-    })
+      PNG_1X1,
+    )
     assert.equal(spoofHeader.status, 400, 'non-image Content-Type with .png path must be rejected')
 
-    const spoofBytes = await fetch(`${env.base}/api/v1/docs/assets`, {
-      method: 'POST',
-      headers: {
+    const spoofBytes = await uploadAsset(
+      {
         authorization: `Bearer ${ADMIN}`,
         'content-type': 'image/png',
         'x-asset-path': 'notes/assets/fake-bytes.png',
       },
-      body: Buffer.from('<html><script>alert(1)</script></html>'),
-    })
+      Buffer.from('<html><script>alert(1)</script></html>'),
+    )
     assert.equal(spoofBytes.status, 400, 'HTML payload disguised as PNG magic bytes must be rejected')
 
     // 3. Path traversal rejected
-    const trav = await fetch(`${env.base}/api/v1/docs/assets`, {
-      method: 'POST',
-      headers: {
+    const trav = await uploadAsset(
+      {
         authorization: `Bearer ${ADMIN}`,
         'content-type': 'image/png',
         'x-asset-path': encodeURIComponent('../../etc/passwd.png'),
       },
-      body: PNG_1X1,
-    })
+      PNG_1X1,
+    )
     assert.equal(trav.status, 400)
 
     // 4. Case-sensitivity bypass on System/ and agent SEALED/
-    const sysUpper = await fetch(`${env.base}/api/v1/docs/assets`, {
-      method: 'POST',
-      headers: {
+    const sysUpper = await uploadAsset(
+      {
         authorization: `Bearer ${ADMIN}`,
         'content-type': 'image/png',
         'x-asset-path': 'System/bypass.png',
       },
-      body: PNG_1X1,
-    })
+      PNG_1X1,
+    )
     assert.equal(sysUpper.status, 403, 'System/ (uppercase) must be forbidden just like system/')
 
     const dev = await env.pairDevice('qa-asset-agent')
-    const agentSealedUpper = await fetch(`${env.base}/api/v1/docs/assets`, {
-      method: 'POST',
-      headers: {
+    const agentSealedUpper = await uploadAsset(
+      {
         authorization: `Bearer ${dev.token}`,
         'content-type': 'image/png',
         'x-asset-path': 'SEALED/leak.png',
       },
-      body: PNG_1X1,
-    })
+      PNG_1X1,
+    )
     assert.equal(agentSealedUpper.status, 403, 'agent upload to SEALED/ must be forbidden')
 
     // 5. SVG XSS rejected; static safe SVG accepted
@@ -177,26 +182,24 @@ test('DocAssetStore: rejects spoofed MIME/extensions, SVG XSS, path traversal, c
       ['foreignObject', XSS_SVG_FOREIGN],
       ['entity-js-href', XSS_SVG_ENTITY],
     ] as const) {
-      const r = await fetch(`${env.base}/api/v1/docs/assets`, {
-        method: 'POST',
-        headers: {
+      const r = await uploadAsset(
+        {
           authorization: `Bearer ${ADMIN}`,
           'content-type': 'image/svg+xml',
           'x-asset-path': `notes/assets/xss-${label}.svg`,
         },
-        body: payload,
-      })
+        payload,
+      )
       assert.equal(r.status, 400, `SVG XSS (${label}) must be rejected with 400`)
     }
-    const okSvg = await fetch(`${env.base}/api/v1/docs/assets`, {
-      method: 'POST',
-      headers: {
+    const okSvg = await uploadAsset(
+      {
         authorization: `Bearer ${ADMIN}`,
         'content-type': 'image/svg+xml',
         'x-asset-path': 'notes/assets/diagram.svg',
       },
-      body: SAFE_SVG,
-    })
+      SAFE_SVG,
+    )
     assert.equal(okSvg.status, 201, 'static safe SVG should still be accepted')
 
     // 6. Overwriting an existing asset path with different content cleans up the unreferenced old blob (no orphan leak)
@@ -209,33 +212,31 @@ test('DocAssetStore: rejects spoofed MIME/extensions, SVG XSS, path traversal, c
 
     // 7. Uploading an asset attached to a near-200-char docPath falls back cleanly to assets/ (or sealed/assets/ for sealed docs!)
     const deepDoc = `notes/${'a'.repeat(92)}/${'b'.repeat(91)}/leaf`
-    const deepUp = await fetch(`${env.base}/api/v1/docs/assets`, {
-      method: 'POST',
-      headers: {
+    const deepUp = await uploadAsset(
+      {
         authorization: `Bearer ${ADMIN}`,
         'content-type': 'image/png',
         'x-doc-path': deepDoc,
         'x-asset-name': 'shot.png',
       },
-      body: PNG_1X1,
-    })
+      PNG_1X1,
+    )
     assert.equal(deepUp.status, 201, `deep docPath upload should succeed via assets/ fallback, got ${deepUp.status}`)
-    const { asset: deepAsset } = await deepUp.json() as { asset: { path: string } }
+    const { asset: deepAsset } = deepUp.json as { asset: { path: string } }
     assert.ok(deepAsset.path.startsWith('assets/') && deepAsset.path.length <= 200, `unexpected fallback path: ${deepAsset.path}`)
 
     const deepSealedDoc = `sealed/${'a'.repeat(91)}/${'b'.repeat(91)}/leaf`
-    const deepSealedUp = await fetch(`${env.base}/api/v1/docs/assets`, {
-      method: 'POST',
-      headers: {
+    const deepSealedUp = await uploadAsset(
+      {
         authorization: `Bearer ${ADMIN}`,
         'content-type': 'image/png',
         'x-doc-path': deepSealedDoc,
         'x-asset-name': 'secret.png',
       },
-      body: PNG_1X1,
-    })
+      PNG_1X1,
+    )
     assert.equal(deepSealedUp.status, 201, `deep sealed docPath upload must stay inside sealed/assets/, got ${deepSealedUp.status}`)
-    const { asset: deepSealedAsset } = await deepSealedUp.json() as { asset: { path: string } }
+    const { asset: deepSealedAsset } = deepSealedUp.json as { asset: { path: string } }
     assert.ok(deepSealedAsset.path.startsWith('sealed/assets/') && deepSealedAsset.path.length <= 200, `deep sealed fallback leaked outside sealed/: ${deepSealedAsset.path}`)
   } finally {
     await env.close()

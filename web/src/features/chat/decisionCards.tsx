@@ -62,22 +62,97 @@ function approvalName(t: ReturnType<typeof useT>, kind: ApprovalDecision, name?:
   return t('cx.approval.once')
 }
 
-/** Latch a decision before React's next render, so a double click / Enter sends exactly one answer. */
-function useAnswerLatch(ui?: DockUi) {
-  const lock = useRef(false)
+/** Pure latch controller backing `useAnswerLatch`, exported for deterministic unit testing. */
+export function createAnswerLatch(opts: {
+  isBusy: () => boolean
+  onStateChange?: (sent: boolean) => void
+  scheduleCheck?: (fn: () => void) => () => void
+}) {
+  let locked = false
+  let disposed = false
+  let cancelCheck: (() => void) | null = null
+  const schedule = opts.scheduleCheck ?? ((fn: () => void) => {
+    const id = setTimeout(fn, 0)
+    return () => clearTimeout(id)
+  })
+  const clearScheduled = () => {
+    if (cancelCheck) {
+      cancelCheck()
+      cancelCheck = null
+    }
+  }
+  const unlock = () => {
+    clearScheduled()
+    if (!locked) return
+    locked = false
+    if (!disposed) opts.onStateChange?.(false)
+  }
+  const scheduleUnlockIfIdle = () => {
+    clearScheduled()
+    cancelCheck = schedule(() => {
+      cancelCheck = null
+      if (!disposed && !opts.isBusy()) unlock()
+    })
+  }
+  return {
+    isLocked: () => locked,
+    unlock,
+    syncFromUi() {
+      if (!opts.isBusy()) unlock()
+    },
+    dispose() {
+      disposed = true
+      clearScheduled()
+    },
+    send(action: () => void | Promise<unknown>): boolean {
+      if (locked || opts.isBusy()) return false
+      locked = true
+      if (!disposed) opts.onStateChange?.(true)
+      let res: void | Promise<unknown>
+      try {
+        res = action()
+      } catch {
+        unlock()
+        return false
+      }
+      if (res && typeof (res as PromiseLike<unknown>).then === 'function') {
+        void Promise.resolve(res).then(
+          () => {
+            if (!disposed && !opts.isBusy()) scheduleUnlockIfIdle()
+          },
+          () => {
+            if (!disposed && !opts.isBusy()) unlock()
+          },
+        )
+      } else {
+        scheduleUnlockIfIdle()
+      }
+      return true
+    },
+  }
+}
+
+/** Latch a decision before React's next render, so a double click / Enter sends exactly one answer,
+ *  and always unlocks if `action` throws (sync or async) or returns early while `ui?.busy` stays false. */
+function useAnswerLatch(ui?: DockUi, requestId?: string) {
   const [sent, setSent] = useState(false)
+  const busyRef = useRef(Boolean(ui?.busy))
+  busyRef.current = Boolean(ui?.busy)
+  const ctrlRef = useRef<ReturnType<typeof createAnswerLatch> | null>(null)
+  if (!ctrlRef.current) {
+    ctrlRef.current = createAnswerLatch({
+      isBusy: () => busyRef.current,
+      onStateChange: setSent,
+    })
+  }
+  useEffect(() => () => { ctrlRef.current?.dispose() }, [])
   useEffect(() => {
-    if (ui?.busy) return
-    lock.current = false
-    setSent(false)
-  }, [ui?.busy])
+    ctrlRef.current?.syncFromUi()
+  }, [requestId, ui?.busy, ui?.note, ui?.tone])
   return {
     sent,
-    send(action: () => void) {
-      if (lock.current || ui?.busy) return
-      lock.current = true
-      setSent(true)
-      action()
+    send(action: () => void | Promise<unknown>) {
+      ctrlRef.current?.send(action)
     },
   }
 }
@@ -101,7 +176,7 @@ function ApprovalPrompt({ node, onDecide, disabledReason, ui }: {
   ui?: DockUi
 }) {
   const t = useT()
-  const latch = useAnswerLatch(ui)
+  const latch = useAnswerLatch(ui, node.id)
   const composing = useRef(false), compositionEnded = useRef(false)
   // Anti-misclick guard (Orca WorkerDockFrame pattern): ignore Enter/Escape during the first 250ms after a new
   // approval prompt appears so a user finishing a message in the composer cannot accidentally approve a tool call.
@@ -182,7 +257,7 @@ function QuestionPrompt({ node, onAnswer, onDecline, disabledReason, ui }: {
   const [step, setStep] = useState(0)
   // Fade a step in only once the card has moved, not when it first shows (linger).
   const [stepped, setStepped] = useState(false)
-  const latch = useAnswerLatch(ui)
+  const latch = useAnswerLatch(ui, node.id)
   const beat = useRef<number | null>(null)
   useEffect(() => () => { if (beat.current !== null) window.clearTimeout(beat.current) }, [])
   if (!questions.length) return <UnknownPrompt id={node.id} ui={ui} />

@@ -54,18 +54,30 @@ interface ChiefModelRow {
   updated_at: string | number
 }
 
-function normalizeUrl(raw: string | null | undefined): string {
-  const s = String(raw ?? '').trim().replace(/\/+$/, '')
-  if (!s) return ''
+const ENDPOINT_SUFFIX_RE = /\/+(chat\/completions|completions|responses|messages|models)$/i
+
+export function normalizeUrl(raw: string | null | undefined, protocol?: ChiefModelProtocol): string {
+  const trimmed = String(raw ?? '').trim()
+  if (!trimmed) return ''
   let u: URL
   try {
-    u = new URL(s)
+    u = new URL(trimmed)
   } catch {
     throw new ProtocolError('E_VALIDATION', 'invalid model gateway URL')
   }
   if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password) {
     throw new ProtocolError('E_VALIDATION', 'invalid model gateway URL')
   }
+  u.search = ''
+  u.hash = ''
+  let pathname = u.pathname.replace(/\/+$/, '')
+  if (ENDPOINT_SUFFIX_RE.test(pathname)) {
+    pathname = pathname.replace(ENDPOINT_SUFFIX_RE, '').replace(/\/+$/, '')
+  }
+  if (protocol === 'anthropic' && /\/v1$/i.test(pathname)) {
+    pathname = pathname.replace(/\/v1$/i, '').replace(/\/+$/, '')
+  }
+  u.pathname = pathname || '/'
   return u.href.replace(/\/+$/, '')
 }
 
@@ -142,7 +154,15 @@ export class ChiefModelConfigStore {
   async getRuntime(): Promise<RuntimeChiefModelConfig> {
     const row = await this.readRow()
     const protocol: ChiefModelProtocol = row.protocol === 'anthropic' ? 'anthropic' : 'openai'
-    const baseUrl = String(row.base_url ?? '').trim()
+    const rawBaseUrl = String(row.base_url ?? '').trim()
+    let baseUrl = rawBaseUrl
+    if (rawBaseUrl) {
+      try {
+        baseUrl = normalizeUrl(rawBaseUrl, protocol)
+      } catch {
+        baseUrl = rawBaseUrl
+      }
+    }
     const apiKey = this.decryptKey(row.api_key_enc)
     const primaryModel = String(row.primary_model ?? '').trim()
     const models = normalizeModels(row.models, primaryModel)
@@ -177,19 +197,27 @@ export class ChiefModelConfigStore {
 
   async update(input: ChiefModelUpdateInput, chiefOnline: boolean): Promise<PublicChiefModelConfig> {
     const cur = await this.readRow()
-    const baseUrl = normalizeUrl(input.baseUrl)
+    const baseUrl = normalizeUrl(input.baseUrl, input.protocol)
     const primaryModel = String(input.primaryModel ?? '').trim()
     if (!baseUrl || !primaryModel || primaryModel.length > 200) {
       throw new ProtocolError('E_VALIDATION', 'baseUrl and primaryModel are required')
     }
     const rawKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : ''
     let apiKeyEnc = cur.api_key_enc
+    let curBaseUrl = ''
+    if (cur.base_url) {
+      try {
+        curBaseUrl = normalizeUrl(cur.base_url, input.protocol)
+      } catch {
+        curBaseUrl = String(cur.base_url).trim()
+      }
+    }
     if (rawKey) {
       if (rawKey.length < 8 || rawKey.length > 1000) {
         throw new ProtocolError('E_VALIDATION', 'invalid API key length')
       }
       apiKeyEnc = this.encryptKey(rawKey)
-    } else if (!apiKeyEnc || String(cur.base_url ?? '').trim() !== baseUrl) {
+    } else if (!apiKeyEnc || curBaseUrl !== baseUrl) {
       throw new ProtocolError('E_VALIDATION', 'apiKey is required when configuring a new model gateway')
     }
     const wireApi = inferWireApi(input.protocol, baseUrl, input.wireApi)

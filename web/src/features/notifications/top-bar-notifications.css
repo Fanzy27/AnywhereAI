@@ -64,7 +64,7 @@
   height: 15px;
   padding: 0 4px;
   border-radius: var(--r-pill);
-  background: var(--terra);
+  background: var(--terra-ink);
   color: #ffffff;
   font-size: 10px;
   font-weight: 500;
@@ -73,8 +73,8 @@
 }
 
 :root[data-theme="dark"] .strip-notif-count {
-  background: #cf6444;
-  color: #ffffff;
+  background: var(--terra);
+  color: #1d0e09;
 }
 
 @media (prefers-reduced-motion: no-preference) {

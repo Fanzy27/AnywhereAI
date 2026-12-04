@@ -82,6 +82,7 @@ export default {
   "docs.about.authors": "最近作者",
   "docs.about.backlinks": "反向链接",
   "docs.about.reportWorkers": "报告工作过程",
+  "docs.worker.viewProcess": "查看工作过程",
   "docs.about.noBacklinks": "还没有文档链接到这里。",
   "docs.about.history": "修订历史",
   "docs.rev.edited": "手动修改并保存",

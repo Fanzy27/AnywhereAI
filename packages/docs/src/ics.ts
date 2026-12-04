@@ -353,6 +353,43 @@ function parseRrule(raw: string, defaultTz: string, vtimezones: Map<string, numb
   return { freq, interval, count, until, byDay, byMonthDay, byMonth }
 }
 
+function resolveMonthCandidateDays(y: number, mo: number, baseD: number, rule: ParsedRrule): number[] {
+  const dim = daysInMonth(y, mo)
+  const resolveByDay = (): number[] => {
+    const out: number[] = []
+    for (const bd of rule.byDay ?? []) {
+      const matching: number[] = []
+      for (let d = 1; d <= dim; d++) {
+        const ds = `${String(y).padStart(4, '0')}-${pad2(mo)}-${pad2(d)}`
+        if (weekdayIndexOf(ds) === bd.day) matching.push(d)
+      }
+      if (bd.ord !== undefined) {
+        const idx = bd.ord > 0 ? bd.ord - 1 : matching.length + bd.ord
+        if (idx >= 0 && idx < matching.length) out.push(matching[idx]!)
+      } else {
+        out.push(...matching)
+      }
+    }
+    return out
+  }
+  const candidateDays: number[] = []
+  if (rule.byMonthDay && rule.byMonthDay.length > 0) {
+    for (const md of rule.byMonthDay) {
+      const resolved = md > 0 ? md : dim + 1 + md
+      if (resolved >= 1 && resolved <= dim) candidateDays.push(resolved)
+    }
+    if (rule.byDay && rule.byDay.length > 0) {
+      const allowed = new Set(resolveByDay())
+      return [...new Set(candidateDays.filter((d) => allowed.has(d)))].sort((a, b) => a - b)
+    }
+  } else if (rule.byDay && rule.byDay.length > 0) {
+    candidateDays.push(...resolveByDay())
+  } else if (baseD <= dim) {
+    candidateDays.push(baseD)
+  }
+  return [...new Set(candidateDays)].sort((a, b) => a - b)
+}
+
 function expandRruleStarts(
   baseStart: string,
   rruleRaw: string,
@@ -387,7 +424,14 @@ function expandRruleStarts(
 
   if (rule.freq === 'DAILY') {
     let day = baseDay
+    if (rule.count === undefined && baseDay < windowStartDay) {
+      const delta = diffDays(baseDay, windowStartDay)
+      const steps = Math.ceil(delta / rule.interval)
+      day = addDays(baseDay, steps * rule.interval)
+    }
     for (let i = 0; i < maxIterations; i++) {
+      if (day > windowEndDay) break
+      if (rule.until && `${day}T${baseTime}` > rule.until) break
       const wd = weekdayIndexOf(day)
       const mo = Number(day.slice(5, 7))
       const md = Number(day.slice(8, 10))
@@ -408,8 +452,14 @@ function expandRruleStarts(
       .sort((a, b) => a - b)
     const baseWd = weekdayIndexOf(baseDay)
     const weekSunday = addDays(baseDay, -baseWd)
-    for (let w = 0; w < maxIterations; w++) {
-      const curSun = addDays(weekSunday, w * 7 * rule.interval)
+    const stepDays = 7 * rule.interval
+    let startW = 0
+    if (rule.count === undefined && weekSunday < windowStartDay) {
+      const delta = diffDays(weekSunday, windowStartDay)
+      startW = Math.floor(delta / stepDays)
+    }
+    for (let i = 0; i < maxIterations; i++) {
+      const curSun = addDays(weekSunday, (startW + i) * stepDays)
       if (curSun > windowEndDay) break
       let stopped = false
       for (const wd of days) {
@@ -425,39 +475,21 @@ function expandRruleStarts(
     const baseY = Number(baseDay.slice(0, 4))
     const baseM = Number(baseDay.slice(5, 7))
     const baseD = Number(baseDay.slice(8, 10))
-    for (let mOff = 0; mOff < maxIterations; mOff++) {
-      const totalM = (baseY * 12 + (baseM - 1)) + mOff * rule.interval
+    const baseTotalM = baseY * 12 + (baseM - 1)
+    const winTotalM = Number(windowStartDay.slice(0, 4)) * 12 + (Number(windowStartDay.slice(5, 7)) - 1)
+    const startMOff = rule.count === undefined && winTotalM > baseTotalM
+      ? Math.floor((winTotalM - baseTotalM) / rule.interval)
+      : 0
+    for (let i = 0; i < maxIterations; i++) {
+      const totalM = baseTotalM + (startMOff + i) * rule.interval
       const y = Math.floor(totalM / 12)
       const mo = (totalM % 12) + 1
+      if (`${String(y).padStart(4, '0')}-${pad2(mo)}-01` > windowEndDay) break
       if (rule.byMonth && !rule.byMonth.includes(mo)) continue
-      const dim = daysInMonth(y, mo)
-      const candidateDays: number[] = []
-      if (rule.byMonthDay && rule.byMonthDay.length > 0) {
-        for (const md of rule.byMonthDay) {
-          const resolved = md > 0 ? md : dim + 1 + md
-          if (resolved >= 1 && resolved <= dim) candidateDays.push(resolved)
-        }
-      } else if (rule.byDay && rule.byDay.length > 0) {
-        for (const bd of rule.byDay) {
-          const matching: number[] = []
-          for (let d = 1; d <= dim; d++) {
-            const ds = `${y}-${pad2(mo)}-${pad2(d)}`
-            if (weekdayIndexOf(ds) === bd.day) matching.push(d)
-          }
-          if (bd.ord !== undefined) {
-            const idx = bd.ord > 0 ? bd.ord - 1 : matching.length + bd.ord
-            if (idx >= 0 && idx < matching.length) candidateDays.push(matching[idx]!)
-          } else {
-            candidateDays.push(...matching)
-          }
-        }
-      } else if (baseD <= dim) {
-        candidateDays.push(baseD)
-      }
-      const uniqueDays = [...new Set(candidateDays)].sort((a, b) => a - b)
+      const uniqueDays = resolveMonthCandidateDays(y, mo, baseD, rule)
       let stopped = false
       for (const d of uniqueDays) {
-        const day = `${y}-${pad2(mo)}-${pad2(d)}`
+        const day = `${String(y).padStart(4, '0')}-${pad2(mo)}-${pad2(d)}`
         if (emitIfInWindow(day) === 'stop') { stopped = true; break }
       }
       if (stopped) break
@@ -469,17 +501,22 @@ function expandRruleStarts(
   const baseY = Number(baseDay.slice(0, 4))
   const baseM = Number(baseDay.slice(5, 7))
   const baseD = Number(baseDay.slice(8, 10))
-  for (let yOff = 0; yOff < 200; yOff++) {
-    const y = baseY + yOff * rule.interval
+  const winY = Number(windowStartDay.slice(0, 4))
+  const startYOff = rule.count === undefined && winY > baseY
+    ? Math.floor((winY - baseY) / rule.interval)
+    : 0
+  for (let i = 0; i < 200; i++) {
+    const y = baseY + (startYOff + i) * rule.interval
+    if (`${String(y).padStart(4, '0')}-01-01` > windowEndDay) break
     const months = rule.byMonth && rule.byMonth.length > 0 ? [...new Set(rule.byMonth)].sort((a, b) => a - b) : [baseM]
     let stopped = false
     for (const mo of months) {
-      const dim = daysInMonth(y, mo)
-      const md = rule.byMonthDay?.[0] ?? baseD
-      if (md >= 1 && md <= dim) {
-        const day = `${y}-${pad2(mo)}-${pad2(md)}`
+      const uniqueDays = resolveMonthCandidateDays(y, mo, baseD, rule)
+      for (const d of uniqueDays) {
+        const day = `${String(y).padStart(4, '0')}-${pad2(mo)}-${pad2(d)}`
         if (emitIfInWindow(day) === 'stop') { stopped = true; break }
       }
+      if (stopped) break
     }
     if (stopped) break
   }
@@ -604,7 +641,7 @@ export function parseIcs(raw: string, opts: ParseIcsOpts = {}): IcsCalendar {
       }
       // Clamp zero/negative durations so mdEvents.validateEvents() never fails with E_EVENT_TIME.
       if (endIso <= dtStart.iso) endIso = addMinutesLocal(dtStart.iso, 30)
-      durMin = Math.max(30, diffMinutesLocal(dtStart.iso, endIso))
+      durMin = Math.max(1, diffMinutesLocal(dtStart.iso, endIso))
     }
 
     const summary = unescapeText(first('SUMMARY')?.value ?? '').trim() || '(No title)'
@@ -739,7 +776,7 @@ function formatLocalIcsTime(iso: string): string {
 
 export function serializeIcsEvent(
   ev: CalEvent,
-  opts: { uid: string; tz?: string; sequence?: number; description?: string; now?: number },
+  opts: { uid: string; tz?: string; sourceTz?: string; sequence?: number; description?: string; now?: number },
 ): string {
   const lines: string[] = [
     'BEGIN:VCALENDAR',
@@ -759,17 +796,32 @@ export function serializeIcsEvent(
     lines.push(`DTEND;VALUE=DATE:${exclEndDay}`)
   } else {
     const tz = opts.tz ?? 'Asia/Shanghai'
-    if (tz === 'UTC') {
-      const sUtc = wallToEpochMs(
-        Number(ev.start.slice(0, 4)), Number(ev.start.slice(5, 7)), Number(ev.start.slice(8, 10)),
-        Number(ev.start.slice(11, 13)), Number(ev.start.slice(14, 16)), 0, 'Asia/Shanghai', new Map(),
-      )
-      const eUtc = wallToEpochMs(
-        Number(ev.end.slice(0, 4)), Number(ev.end.slice(5, 7)), Number(ev.end.slice(8, 10)),
-        Number(ev.end.slice(11, 13)), Number(ev.end.slice(14, 16)), 0, 'Asia/Shanghai', new Map(),
-      )
-      lines.push(`DTSTART:${sUtc ? formatUtcStamp(sUtc) : formatLocalIcsTime(ev.start) + 'Z'}`)
-      lines.push(`DTEND:${eUtc ? formatUtcStamp(eUtc) : formatLocalIcsTime(ev.end) + 'Z'}`)
+    const isUtcTarget = tz === 'UTC' || WINDOWS_TZ_MAP[tz] === 'UTC' || tz === 'Etc/UTC'
+    const sourceTz = opts.sourceTz
+    const sourceResolved = sourceTz ? (WINDOWS_TZ_MAP[sourceTz] ?? sourceTz) : undefined
+    const targetResolved = WINDOWS_TZ_MAP[tz] ?? tz
+    const needsConvert = Boolean(sourceResolved && sourceResolved !== targetResolved)
+    const toEpoch = (iso: string): number | null => wallToEpochMs(
+      Number(iso.slice(0, 4)), Number(iso.slice(5, 7)), Number(iso.slice(8, 10)),
+      Number(iso.slice(11, 13)), Number(iso.slice(14, 16)), 0, sourceTz, new Map(),
+    )
+    if (isUtcTarget) {
+      if (needsConvert) {
+        const sUtc = toEpoch(ev.start)
+        const eUtc = toEpoch(ev.end)
+        lines.push(`DTSTART:${sUtc !== null ? formatUtcStamp(sUtc) : formatLocalIcsTime(ev.start) + 'Z'}`)
+        lines.push(`DTEND:${eUtc !== null ? formatUtcStamp(eUtc) : formatLocalIcsTime(ev.end) + 'Z'}`)
+      } else {
+        lines.push(`DTSTART:${formatLocalIcsTime(ev.start)}Z`)
+        lines.push(`DTEND:${formatLocalIcsTime(ev.end)}Z`)
+      }
+    } else if (needsConvert) {
+      const sUtc = toEpoch(ev.start)
+      const eUtc = toEpoch(ev.end)
+      const sIso = sUtc !== null ? epochMsToLocalIso(sUtc, tz) : ev.start
+      const eIso = eUtc !== null ? epochMsToLocalIso(eUtc, tz) : ev.end
+      lines.push(`DTSTART;TZID=${tz}:${formatLocalIcsTime(sIso)}`)
+      lines.push(`DTEND;TZID=${tz}:${formatLocalIcsTime(eIso)}`)
     } else {
       lines.push(`DTSTART;TZID=${tz}:${formatLocalIcsTime(ev.start)}`)
       lines.push(`DTEND;TZID=${tz}:${formatLocalIcsTime(ev.end)}`)

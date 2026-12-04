@@ -279,7 +279,8 @@ export class PushService {
     this.log = opts.log
     this.cfg = opts.cfg
     this.now = opts.now ?? Date.now
-    this.allowLoopback = opts.allowLoopback ?? (process.env['AA_PUSH_ALLOW_LOOPBACK'] === 'true' || process.env['AA_PUSH_ALLOW_LOOPBACK'] === '1')
+    const envAllowLoopback = process.env['AA_PUSH_ALLOW_LOOPBACK'] === 'true' || process.env['AA_PUSH_ALLOW_LOOPBACK'] === '1'
+    this.allowLoopback = opts.allowLoopback ?? (opts.cfg.AA_PUSH_ALLOW_LOOPBACK || envAllowLoopback)
     this.lookup = opts.lookup
     this.fetchImpl = opts.fetchImpl ?? fetch
     this.setProactivity(opts.proactivity)

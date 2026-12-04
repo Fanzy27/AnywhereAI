@@ -1161,12 +1161,28 @@ export function sideEffectTone(kind: SideEffectKind): 'danger' | 'warn' | 'agent
   return kind === 'device_tool' ? 'warn' : 'agent'
 }
 
-/** Infer the shipped preset from a stored policy; undefined = custom rules. */
+const DAILY_PRESET_ZONES = new Set<string>(['journal', 'knowledge', 'inbox', 'calendar', 'areas', 'any'])
+
+/** Infer the shipped preset from a stored policy; undefined = custom/mixed rules. */
 export function policyPresetOf(policy: ExtractionPolicy): PolicyPreset | undefined {
-  if (policy.defaultLevel === 'auto_all') return 'hands_off'
+  if (policy.defaultLevel === 'auto_all') {
+    if (
+      policy.rules.length === 0
+      || policy.rules.every((r) => r.zone === 'any' && r.level === 'auto_all' && !r.candidateKind)
+    ) {
+      return 'hands_off'
+    }
+    return undefined
+  }
   if (policy.defaultLevel !== 'approve') return undefined
   if (policy.rules.length === 0) return 'conservative'
-  if (policy.rules.some((r) => r.level === 'auto_append')) return 'daily'
+  if (
+    policy.rules.every(
+      (r) => r.level === 'auto_append' && !r.candidateKind && DAILY_PRESET_ZONES.has(r.zone),
+    )
+  ) {
+    return 'daily'
+  }
   return undefined
 }
 

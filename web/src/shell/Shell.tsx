@@ -4,7 +4,7 @@ import { CalendarDays, ChevronLeft, Ellipsis, FileText, Inbox, House, MessageCir
 import { PAGES, useBreakpoint, type PageId } from '../lib/router'
 import { prefetchPage } from '../lib/pagePreload'
 import { useStore } from '../lib/store'
-import { useDemoMode, useLiveMode } from '../lib/api'
+import { hubClient, useDemoMode, useLiveMode } from '../lib/api'
 import { usePendingNotifications } from '../lib/pendingNotify'
 import { useNotificationPush } from '../lib/notificationsPush'
 import { useReminderAlerts, useServerReminders } from '../lib/reminders'
@@ -12,7 +12,8 @@ import { useWidgetSync } from '../lib/useWidgetSync'
 import { useDesktopPetSync } from '../lib/useDesktopPetSync'
 import { useT } from '../lib/i18n'
 import { AutoGrowTextarea, Badge, BrandIcon, Button, Kbd, Overlay, Toasts, createImeGuard, cx, isImeEvent, type ImeGuard } from '../ui'
-import { isFullscreen, nativePlatform, onNativeCapture, onNativeKeyboard, onNativeNavigate, onNativeNotificationClick, scheduleReminders, setBadge } from '../lib/native'
+import { isFullscreen, kind, nativePlatform, onNativeCapture, onNativeKeyboard, onNativeNavigate, onNativeNotificationClick, scheduleReminders, setBadge, setStatusBarDark, type Reminder } from '../lib/native'
+import { DEFAULT_QUIET_CATEGORIES, detectLocalTimezone, normalizeQuietHours, shouldSilenceInQuietHours, type ProactivitySettingsView, type QuietHoursConfig } from '../pages/settings/quietHours'
 import { isWebPushSupported, syncExistingWebPushSubscription } from '../lib/webPush'
 import { NOW } from '../data/mock'
 import { CommandPalette } from '../features/command/CommandPalette'
@@ -33,6 +34,49 @@ const isApplePlatform = (): boolean =>
 const SAFE_SW_NAVIGATE_HASH_RE = /^#\/(?!\/)[^\s\x00-\x1f\x7f\\]{0,480}$/
 export function sanitizeSwNavigateHash(raw: unknown): string | null {
   return typeof raw === 'string' && SAFE_SW_NAVIGATE_HASH_RE.test(raw) ? raw : null
+}
+
+/** Build upcoming local reminders with click target hashes and quiet-hours filtering (`shouldSilenceInQuietHours`). */
+export function buildScheduledReminders(input: {
+  events: ReadonlyArray<{ id: string; title: string; start: string; allDay?: boolean; status?: string }>
+  todos: ReadonlyArray<{ id: string; text: string; done?: boolean; due?: string }>
+  serverReminders: ReadonlyArray<{ id: string; title: string; body?: string; dueAt: number; sessionId?: string }>
+  nowMs: number
+  quietCfg: Pick<QuietHoursConfig, 'enabled' | 'start' | 'end' | 'timezone' | 'categories'>
+  labels: { soon: string; due: string }
+}): Reminder[] {
+  const all: Reminder[] = [
+    ...input.events
+      .filter((e) => e.status !== 'cancelled' && !e.allDay)
+      .map((e) => ({
+        id: e.id,
+        at: new Date(new Date(e.start).getTime() - 15 * 60000),
+        title: e.title,
+        body: input.labels.soon,
+        hash: '#/calendar',
+      })),
+    ...input.todos
+      .filter((x) => !x.done && x.due)
+      .map((x) => ({
+        id: x.id,
+        at: new Date(`${x.due}T09:00:00`),
+        title: x.text,
+        body: input.labels.due,
+        hash: '#/today',
+      })),
+    ...input.serverReminders.map((r) => ({
+      id: r.id,
+      at: new Date(r.dueAt),
+      title: r.title,
+      body: r.body,
+      hash: r.sessionId ? `#/chat/${encodeURIComponent(r.sessionId)}` : '#/today',
+    })),
+  ]
+  return all.filter((r) => {
+    const ts = r.at.getTime()
+    if (!Number.isFinite(ts) || ts <= input.nowMs) return false
+    return !shouldSilenceInQuietHours(input.quietCfg, 'proactive', ts)
+  })
 }
 
 export const NAV: { id: PageId; icon: LucideIcon; primary: boolean; group: NavGroup; shortcut?: string }[] = [
@@ -66,7 +110,24 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   useWidgetSync()
   useDesktopPetSync()
   const pending = live ? livePending : demo ? inbox.length : 0
-  const { events, todos } = useStore()
+  const { events, todos, quietHours } = useStore()
+  const [serverQuietCfg, setServerQuietCfg] = useState<QuietHoursConfig | null>(null)
+  useEffect(() => {
+    if (!live || kind() !== 'capacitor') { setServerQuietCfg(null); return }
+    let cancelled = false
+    const pull = () => {
+      void hubClient.get<{ settings: ProactivitySettingsView | null }>('/api/v1/proactivity')
+        .then((r) => {
+          if (cancelled) return
+          setServerQuietCfg(r?.settings ? normalizeQuietHours(r.settings, detectLocalTimezone()) : null)
+        })
+        .catch(() => { /* keep previous quiet config when offline */ })
+    }
+    pull()
+    const onFocus = () => pull()
+    window.addEventListener('focus', onFocus)
+    return () => { cancelled = true; window.removeEventListener('focus', onFocus) }
+  }, [live])
   // Live mode: one 30 s poll + SSE wakeup of unread user notifications feeds OS toasts (P2-5), top-bar center, desktop menu bar, and phone arrival alerts.
   useNotificationPush()
   const reminderCenter = useReminderCenter({ enabled: true })
@@ -117,32 +178,43 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   // Deduplicate by content signature so doc edits or 60s reminder refreshes don't cancel/reschedule unchanged OS notifications.
   const lastScheduledRemSig = useRef<string>('')
   useEffect(() => {
-    const rem = [
-      ...events.filter((e) => e.status !== 'cancelled' && !e.allDay).map((e) => ({ id: e.id, at: new Date(new Date(e.start).getTime() - 15 * 60000), title: e.title, body: t('shell.reminderSoon') })),
-      ...todos.filter((x) => !x.done && x.due).map((x) => ({ id: x.id, at: new Date(`${x.due}T09:00:00`), title: x.text, body: t('shell.reminderDue') })),
-      ...serverReminders.map((r) => ({ id: r.id, at: new Date(r.dueAt), title: r.title, body: r.body })),
-    ].filter((r) => r.at.getTime() > (demo ? NOW.getTime() : Date.now()))
-    const sig = rem.map((r) => `${r.id}@${r.at.getTime()}:${r.title}:${r.body ?? ''}`).join('\n')
+    const quietCfg: QuietHoursConfig = serverQuietCfg ?? {
+      enabled: Boolean(quietHours.from && quietHours.to && quietHours.from !== quietHours.to),
+      start: quietHours.from,
+      end: quietHours.to,
+      timezone: detectLocalTimezone(),
+      categories: DEFAULT_QUIET_CATEGORIES,
+      onEnd: 'digest',
+    }
+    const rem = buildScheduledReminders({
+      events,
+      todos,
+      serverReminders,
+      nowMs: demo ? NOW.getTime() : Date.now(),
+      quietCfg,
+      labels: { soon: t('shell.reminderSoon'), due: t('shell.reminderDue') },
+    })
+    const sig = rem.map((r) => `${r.id}@${r.at.getTime()}:${r.title}:${r.body ?? ''}:${r.hash ?? ''}`).join('\n')
     if (sig === lastScheduledRemSig.current) return
     lastScheduledRemSig.current = sig
     void scheduleReminders(rem)
-  }, [events, todos, serverReminders, t])
+  }, [events, todos, serverReminders, quietHours, serverQuietCfg, demo, t])
 
-  // Keep browser/PWA <meta name="theme-color"> synced to the active accent + theme + viewport tokens.
+  // Keep browser/PWA <meta name="theme-color"> and Android native status bar synced to the active accent + theme + viewport tokens.
   useEffect(() => {
     if (typeof document === 'undefined' || typeof window === 'undefined') return
     const root = document.documentElement
     const phoneMq = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 719px)') : null
     const darkMq = typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-color-scheme: dark)') : null
     const syncMeta = () => {
-      const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')
-      if (!meta) return
       const dark = root.dataset.theme === 'dark' || (root.dataset.theme !== 'light' && Boolean(darkMq?.matches))
       const cs = window.getComputedStyle(root)
       const color = dark && phoneMq?.matches
         ? (cs.getPropertyValue('--surface').trim() || '#070708')
         : (cs.getPropertyValue('--bg').trim() || (dark ? '#111115' : '#ededed'))
-      if (meta.content !== color) meta.content = color
+      const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')
+      if (meta && meta.content !== color) meta.content = color
+      setStatusBarDark(dark, color)
     }
     let raf = 0
     const schedule = () => {

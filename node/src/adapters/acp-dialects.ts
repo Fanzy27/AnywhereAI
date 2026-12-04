@@ -6,13 +6,14 @@
  * Adding a new ACP-compliant coding agent is a declarative entry here instead of a bespoke adapter file.
  */
 import { execFile, spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { rm, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import type { AgentModeDecl } from '@anywhereai/protocol'
 import {
   cleanEnv,
+  findExecutable,
   getCachedShellSearchDirs,
   getCommonSearchDirs,
   resolveSpawnLaunch,
@@ -1308,9 +1309,49 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
 
 const BY_ID = new Map<string, AcpAgentSpec>(ACP_LAUNCH_SPECS.map((s) => [s.id, s]))
 
-const RESERVED_CUSTOM_IDS = new Set(['dsh', 'claude', 'codex', 'chief', 'super'])
+const BUILTIN_DSH_NAMES = new Set(['dsh', 'ds-bot'])
+const RESERVED_CUSTOM_IDS = new Set(['dsh', 'ds-bot', 'claude', 'codex', 'chief', 'super'])
 const CUSTOM_ID_RE = /^[a-z0-9][a-z0-9_-]{1,39}$/
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/
+
+function baseExecutableName(rawCmd: string): string {
+  const s = rawCmd.trim()
+  if (!s) return ''
+  const parts = s.split(/[\\/]+/).filter(Boolean)
+  const base = (parts[parts.length - 1] ?? '').toLowerCase()
+  return base.replace(/\.(exe|cmd|bat|com|sh|mjs|cjs)$/i, '')
+}
+
+function isBuiltinDshCommand(rawCmd: string, env?: Readonly<Record<string, string>>): boolean {
+  const cmd = rawCmd.trim()
+  if (!cmd) return false
+  if (BUILTIN_DSH_NAMES.has(baseExecutableName(cmd))) return true
+  const expanded = cmd === '~'
+    ? homedir()
+    : (cmd.startsWith('~/') || cmd.startsWith('~\\'))
+      ? join(homedir(), cmd.slice(2))
+      : cmd
+  const candidates: string[] = []
+  if (isAbsolute(expanded) || /[\\/]/.test(expanded)) {
+    candidates.push(expanded)
+  } else {
+    const found = findExecutable(expanded)
+    if (found) candidates.push(found)
+    const envPath = env ? Object.entries(env).find(([k]) => k.toUpperCase() === 'PATH')?.[1] : undefined
+    if (envPath) {
+      const foundInEnv = findExecutable(expanded, envPath, [])
+      if (foundInEnv && !candidates.includes(foundInEnv)) candidates.push(foundInEnv)
+    }
+  }
+  for (const cand of candidates) {
+    if (BUILTIN_DSH_NAMES.has(baseExecutableName(cand))) return true
+    try {
+      const real = realpathSync(cand)
+      if (BUILTIN_DSH_NAMES.has(baseExecutableName(real))) return true
+    } catch { /* missing or unreadable target */ }
+  }
+  return false
+}
 
 export function validateCustomAcpAgent(raw: unknown): CustomAcpAgentConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -1354,6 +1395,9 @@ export function validateCustomAcpAgent(raw: unknown): CustomAcpAgentConfig {
       }
       env[k] = v
     }
+  }
+  if (isBuiltinDshCommand(command, env)) {
+    throw Object.assign(new Error('Built-in DSH runtime cannot be registered as a custom ACP agent'), { code: 'E_VALIDATION' })
   }
   const loginHint = typeof r['loginHint'] === 'string' && r['loginHint'].trim()
     ? r['loginHint'].trim().slice(0, 240)

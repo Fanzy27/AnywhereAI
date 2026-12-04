@@ -172,8 +172,8 @@ export function mapSession(s: SessionMeta): MappedSession {
   }
 }
 
-/** List filters: hub-internal fork sessions never reach the UI. */
-export const visibleSession = (s: SessionMeta): boolean => s.kind !== 'ask-fork'
+/** List filters: hub-internal fork and background worker sessions never reach the UI. */
+export const visibleSession = (s: SessionMeta): boolean => s.kind !== 'ask-fork' && s.worker !== true
 
 const TASK_STATES: readonly TaskState[] = ['queued', 'running', 'paused', 'manual', 'waiting_user', 'waiting_device', 'review', 'done', 'failed', 'cancelled']
 const ACTIVE_SESSION_STATES = new Set<Session['state']>(['running', 'waiting_user', 'queued'])

@@ -279,8 +279,8 @@ export interface ForkOptions {
 
 /** One no-tools side question that must not disturb the target session (super-agent-tools §5). */
 export interface SideAskOptions {
-  /** `fork`: ask on an ephemeral fork of `engineRef`. `snapshot`: ask on a fresh ephemeral thread primed with `snapshot`, or an engine-native read-only side question. */
-  mode: 'fork' | 'snapshot'
+  /** `fork`: ask on an ephemeral fork of `engineRef`. `snapshot`: ask on a fresh ephemeral thread primed with `snapshot`, or an engine-native read-only side question. `readonly_resume`: read-only concurrent resume of `engineRef` when verified. */
+  mode: 'fork' | 'snapshot' | 'readonly_resume'
   /** Platform session id when available (lets adapters locate an active in-memory live session directly). */
   sessionId?: string | undefined
   cwd: string

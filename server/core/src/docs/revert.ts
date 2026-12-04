@@ -3,6 +3,7 @@ import { MEMORY_PATH, VAULT_ATLAS_END, VAULT_ATLAS_START, isHtmlDocPath, stripHt
 import type { Db } from '../db/pool.ts'
 import { newId, sha256hex } from '../util/ids.ts'
 import { currentOf, emitAll, lockPaths, type DocDeps } from './commit.ts'
+import { listFolders, notifyFolders } from './folders.ts'
 import { isSealedPath } from './paths.ts'
 import type { RevertResult } from './types.ts'
 
@@ -10,6 +11,7 @@ interface CsRow { id: string; reverted_at: number | null }
 interface CsDoc { path: string; prev_body: string | null; next_body: string | null }
 
 const SQL_CHUNK = 250
+const likeEscape = (s: string): string => s.replace(/[\\%_]/g, (m) => '\\' + m)
 
 /** Split `memory.md` around its auto-maintained Vault Atlas markers for atlas-tolerant drift comparison. */
 function splitMemoryAtlas(body: string): { before: string; inner: string; after: string; normalizedOutside: string } | null {
@@ -34,6 +36,8 @@ function splitMemoryAtlas(body: string): { before: string; inner: string; after:
 export async function revert(changesetId: string, session: string, deps: DocDeps & { db: Db }): Promise<RevertResult> {
   const now = (deps.now ?? Date.now)()
   let written: { path: string; revision: number; change: 'revert' }[] = []
+  let removedFolders: string[] = []
+  let nextFolders: string[] = []
   const out = await deps.db.tx(async (c): Promise<RevertResult> => {
     // Acquire global commit-order lock first (matching commit() and movePath() lock order).
     await c.query('SELECT pg_advisory_xact_lock(727003)')
@@ -279,10 +283,45 @@ export async function revert(changesetId: string, session: string, deps: DocDeps
       )
     }
     await c.query('DELETE FROM document_redirects WHERE changeset_id = $1', [changesetId])
+    // Clean up newly-empty folders created by this changeset (deepest first so empty ancestors collapse cleanly).
+    const csFolders = (await c.query<{ path: string }>(
+      'SELECT path FROM document_folders WHERE changeset_id = $1',
+      [changesetId],
+    )).rows
+      .map((r) => r.path)
+      .sort((a, b) => {
+        const depthDiff = b.split('/').length - a.split('/').length
+        if (depthDiff !== 0) return depthDiff
+        return b.length - a.length || b.localeCompare(a)
+      })
+    const deletedFolders: string[] = []
+    for (const folder of csFolders) {
+      const folderPrefix = likeEscape(folder) + '/%'
+      const del = await c.query<{ path: string }>(
+        `DELETE FROM document_folders
+          WHERE path = $1
+            AND changeset_id = $2
+            AND NOT EXISTS (SELECT 1 FROM documents WHERE path LIKE $3 ESCAPE '\\')
+            AND NOT EXISTS (SELECT 1 FROM document_folders child WHERE child.path LIKE $3 ESCAPE '\\')
+            AND NOT EXISTS (SELECT 1 FROM document_assets WHERE path LIKE $3 ESCAPE '\\')
+         RETURNING path`,
+        [folder, changesetId, folderPrefix],
+      )
+      if (del.rows.length > 0) deletedFolders.push(folder)
+    }
+    if (deletedFolders.length > 0) {
+      removedFolders = deletedFolders
+      nextFolders = await listFolders(c)
+    }
     await c.query('UPDATE changesets SET reverted_at = $2 WHERE id = $1', [changesetId, now])
     written = revisions
     return { ok: true, changeset_id: newCs, revisions: revisions.map((r) => ({ path: r.path, revision: r.revision })) }
   })
-  if (out.ok) await emitAll(deps, session, session, out.changeset_id, written)
+  if (out.ok) {
+    await emitAll(deps, session, session, out.changeset_id, written)
+    if (removedFolders.length > 0) {
+      await notifyFolders(deps.db, nextFolders, removedFolders)
+    }
+  }
   return out
 }

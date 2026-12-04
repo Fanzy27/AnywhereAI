@@ -20,7 +20,7 @@ const Nav = await load('../../packages/docs/src/navDoc.ts')
 
 const port = await new Promise((res) => { const s = createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)) }) })
 const coreDir = fileURLToPath(new URL('../../server/core/', import.meta.url))
-const child = spawn(process.execPath, ['src/dev.ts'], { cwd: coreDir, env: { ...process.env, AA_PORT: String(port), AA_HOST: '127.0.0.1', AA_LOG_LEVEL: 'silent', AA_DEV_KEEP: '' }, stdio: ['ignore', 'pipe', 'pipe'] })
+const child = spawn(process.execPath, ['src/dev.ts'], { cwd: coreDir, env: { ...process.env, AA_PORT: String(port), AA_HOST: '127.0.0.1', AA_LOG_LEVEL: 'silent', AA_DEV_KEEP: '', AA_PUSH_ALLOW_LOOPBACK: 'true' }, stdio: ['ignore', 'pipe', 'pipe'] })
 let out = '', errOut = ''
 child.stdout.on('data', (d) => { out += d }); child.stderr.on('data', (d) => { errOut += d })
 const stop = async () => { child.kill('SIGTERM'); await new Promise((r) => { child.once('exit', r); setTimeout(r, 8000) }) }

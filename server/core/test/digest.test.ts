@@ -12,11 +12,22 @@ import { TurnFold } from '../src/digest/capture.ts'
 let env: Env, dev: TestDevice, devId: string, other: TestDevice, otherId: string, clientToken: string
 let src = 0
 const n = () => ++src
+const defaultDigestPull = (p: { sinceSeq: number }) => ({ entries: [], throughSeq: p.sinceSeq, hasMore: false })
+const settleDeviceJobs = async (e: Env = env): Promise<void> => {
+  const jobs = (e.core.chief as unknown as { deviceJobs?: Set<Promise<unknown>> }).deviceJobs
+  if (!jobs) return
+  while (jobs.size > 0) await Promise.allSettled([...jobs])
+}
 
 before(async () => {
   env = await makeEnv()
-  const d = await env.pairDevice('dg-dev'); devId = d.deviceId; dev = new TestDevice(env, d.token, 'dg-dev'); await dev.connect()
-  const o = await env.pairDevice('dg-other'); otherId = o.deviceId; other = new TestDevice(env, o.token, 'dg-other'); await other.connect()
+  const d = await env.pairDevice('dg-dev'); devId = d.deviceId; dev = new TestDevice(env, d.token, 'dg-dev')
+  dev.handlers.set('node.session.digest_pull', defaultDigestPull)
+  await dev.connect()
+  const o = await env.pairDevice('dg-other'); otherId = o.deviceId; other = new TestDevice(env, o.token, 'dg-other')
+  other.handlers.set('node.session.digest_pull', defaultDigestPull)
+  await other.connect()
+  await settleDeviceJobs(env)
   clientToken = (await env.pairDevice('dg-cli', 'client', 'read')).token
 })
 after(async () => { dev.close(); other.close(); await env.close() })
@@ -199,11 +210,14 @@ test('digest_pull back-fill: degraded while pulling, entries ordered and complet
     states.push((await q1(env, `SELECT digest_state FROM session_digest_head WHERE session_id=$1`, [sid])).digest_state)
     return pages[seen.length - 1]
   })
-  const got = await digest().pullFromDevice(sid)
-  assert.equal(got, 3); assert.deepEqual(seen, [0, 10]); assert.deepEqual(states, ['degraded', 'degraded'])
-  assert.deepEqual((await rows(sid)).map((x) => x.turn), [0, 1, 2])
-  assert.equal((await q1(env, `SELECT digest_state FROM session_digest_head WHERE session_id=$1`, [sid])).digest_state, 'fresh')
-  dev.handlers.delete('node.session.digest_pull')
+  try {
+    const got = await digest().pullFromDevice(sid)
+    assert.equal(got, 3); assert.deepEqual(seen, [0, 10]); assert.deepEqual(states, ['degraded', 'degraded'])
+    assert.deepEqual((await rows(sid)).map((x) => x.turn), [0, 1, 2])
+    assert.equal((await q1(env, `SELECT digest_state FROM session_digest_head WHERE session_id=$1`, [sid])).digest_state, 'fresh')
+  } finally {
+    dev.handlers.set('node.session.digest_pull', defaultDigestPull)
+  }
 })
 
 test('retrieval: filters (session/agent/cwd prefix/task/since), session endpoint paging, forget', async () => {
@@ -273,7 +287,7 @@ test('freshness: stale while a turn runs (live query + age), degraded when the s
   assert.equal(off.items[0].head.freshness.state, 'degraded'); assert.equal(off.items[0].head.freshness.reason, 'device_offline'); assert.deepEqual(off.stale, [sid])
   mod.offlineSince.set(devId, Date.now() - 60_000)
   assert.equal((await env.http('GET', `/api/v1/digest?session=${sid}`)).body.items[0].head.freshness.state, 'fresh', 'a short outage is not degraded')
-  await dev.connect(); await waitFor(() => env.hub.isOnline(devId))
+  await dev.connect(); await waitFor(() => env.hub.isOnline(devId)); await settleDeviceJobs(env)
 })
 
 test('summariser: long text goes through the pluggable summariser; failure / timeout / empty output => truncation + degraded, entry still written; no network involved', async () => {
@@ -286,7 +300,9 @@ test('summariser: long text goes through the pluggable summariser; failure / tim
   }
   const env2 = await makeEnv({}, { summarizer: { summarize: () => { throw new Error('llm down') } } })
   try {
-    const d = await env2.pairDevice('sum-dev'); const dv = new TestDevice(env2, d.token, 'sum-dev'); await dv.connect()
+    const d = await env2.pairDevice('sum-dev'); const dv = new TestDevice(env2, d.token, 'sum-dev')
+    dv.handlers.set('node.session.digest_pull', defaultDigestPull)
+    await dv.connect(); await settleDeviceJobs(env2)
     const sid = env2.store.newId('ses'); await dv.upsertSession(sid)
     const t0 = Date.now()
     await dv.append(sid, turnEvents(sid, { query: 'q'.repeat(500), final: 'long reply. '.repeat(100) }))
@@ -343,7 +359,7 @@ test('device digest cursor stays independent of timeline seq and survives servic
     const fresh = new DigestService({ db: env.db, log: env.hub.log, store: env.store, callDevice: (id, p) => env.hub.callDevice(id, 'node.session.digest_pull', p) })
     assert.equal(await fresh.pullFromDevice(sid), 0)
     assert.equal(seen.at(-1), 3)
-  } finally { dev.handlers.delete('node.session.digest_pull') }
+  } finally { dev.handlers.set('node.session.digest_pull', defaultDigestPull) }
 })
 
 test('reconnect automatically pulls offline ledger entries without timeline changes', async () => {
@@ -361,7 +377,10 @@ test('reconnect automatically pulls offline ledger entries without timeline chan
     assert.ok(calls > 0)
     assert.equal((await env.store.require(sid)).last_seq, before)
     assert.equal((await rows(sid))[0].reply_text, 'offline-only')
-  } finally { dev.handlers.delete('node.session.digest_pull') }
+  } finally {
+    await settleDeviceJobs(env)
+    dev.handlers.set('node.session.digest_pull', defaultDigestPull)
+  }
 })
 
 test('worker sessions are excluded from DigestService and DailyDigest, while DailyDigest injects active projects and dedupe instructions', async () => {

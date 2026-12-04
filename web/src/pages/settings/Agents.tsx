@@ -19,6 +19,7 @@ import {
   type CustomAcpAgentConfig,
   type InteropPrefs,
   type ScanAgent,
+  type SetupResult,
   type SshRelayStatus,
 } from '../../lib/setup'
 import { useLiveMode, hubClient, useHub, hubKey } from '../../lib/api'
@@ -140,10 +141,13 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
   const [interopBusy, setInteropBusy] = useState(false)
   const [digestSyncTick, setDigestSyncTick] = useState(0)
 
-  const refresh = async () => {
+  const refresh = async (force = false) => {
     if (!window.aaSetup) return
     try {
-      const list = await setupValue(window.aaSetup.scanAgents())
+      const setupExt = window.aaSetup as typeof window.aaSetup & {
+        scanAgents: (input?: { force?: boolean }) => Promise<SetupResult<ScanAgent[]>>
+      }
+      const list = await setupValue(force ? setupExt.scanAgents({ force: true }) : window.aaSetup.scanAgents())
       setScan(list)
       setSavedSelectedIds(list.filter((a) => a.selected).map((a) => a.id))
     } catch {
@@ -181,10 +185,23 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
   useEffect(() => {
     if (!window.aaSetup) return
     let alive = true
+    const setupExt = window.aaSetup as typeof window.aaSetup & {
+      onAgentsUpdated?: (cb: (evt: { agents?: ScanAgent[]; scannedAt?: number | null; scanning?: boolean }) => void) => () => void
+    }
+    const unsub = setupExt.onAgentsUpdated?.((evt) => {
+      if (!alive || !Array.isArray(evt?.agents)) return
+      setScan(evt.agents)
+      setSavedSelectedIds(evt.agents.filter((a) => a.selected).map((a) => a.id))
+    })
     void window.aaSetup.status().then((r) => {
-      if (alive && r.ok && r.value.deviceId) setLocalDeviceId(r.value.deviceId)
+      if (!alive || !r.ok) return
+      if (r.value.deviceId) setLocalDeviceId(r.value.deviceId)
+      if (Array.isArray(r.value.agents) && r.value.agents.length > 0) {
+        setScan((prev) => (prev.length > 0 ? prev : r.value.agents!))
+        setSavedSelectedIds((prev) => (prev.length > 0 ? prev : r.value.agents!.filter((a) => a.selected).map((a) => a.id)))
+      }
     }).catch(() => undefined)
-    return () => { alive = false }
+    return () => { alive = false; unsub?.() }
   }, [])
 
   const installedScan = useMemo(() => scan.filter((a) => a.installed || a.custom), [scan])
@@ -535,7 +552,7 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
                   {t('settings.acp.custom.add')}
                 </Button>
               )}
-              <Button size="sm" variant="ghost" icon={RefreshCw} disabled={busy} onClick={() => void refresh()}>
+              <Button size="sm" variant="ghost" icon={RefreshCw} disabled={busy} onClick={() => void refresh(true)}>
                 {t('first.agents.scan')}
               </Button>
             </div>

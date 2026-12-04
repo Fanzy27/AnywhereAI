@@ -716,7 +716,7 @@ export class SessionStore {
     const lim = Math.min(Math.max(1, limit), 200)
     const rows = (await this.db.query<Pick<SessionRow, 'id' | 'agent_id' | 'device_id' | 'title' | 'pending_requests' | 'last_at'>>(
       `SELECT id, agent_id, device_id, title, pending_requests, last_at FROM sessions
-        WHERE kind = 'normal' AND state <> 'archived' AND jsonb_array_length(pending_requests) > 0
+        WHERE kind = 'normal' AND worker = false AND state <> 'archived' AND jsonb_array_length(pending_requests) > 0
         ORDER BY last_at DESC, id LIMIT $1`, [lim])).rows
     if (rows.length === 0) return []
     const wanted = [...new Set(rows.flatMap((r) => r.pending_requests.filter((x) => typeof x === 'string')))]

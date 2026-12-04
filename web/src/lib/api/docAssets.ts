@@ -11,6 +11,8 @@ import { classifyImageSource, encodeAssetUrlPath } from '../../pages/docs/docMed
 
 const BLOB_LRU_MAX = 120
 const DATA_LRU_MAX = 60
+const DEMO_LRU_MAX = 120
+const ALIAS_LRU_MAX = 480
 
 export interface UploadedDocAsset {
   path: string
@@ -21,10 +23,14 @@ export interface UploadedDocAsset {
   updatedAt: number
 }
 
+let cacheEpoch = 0
+/** Canonical cache keyed by `${hubUrl}\0${canonicalPath}` (deduped across documents referencing the same asset). */
 const blobCache = new Map<string, string>()
 const blobInflight = new Map<string, Promise<string>>()
 const dataUrlCache = new Map<string, string>()
 const dataUrlInflight = new Map<string, Promise<string | null>>()
+/** Alias map: `${hubUrl}\0${fromDoc ?? ''}\0${assetPath}` -> `canonicalPath` (from `x-doc-asset-path`). */
+const canonicalAliases = new Map<string, string>()
 
 interface DemoAssetEntry {
   path: string
@@ -34,6 +40,31 @@ interface DemoAssetEntry {
   size: number
 }
 const demoAssets = new Map<string, DemoAssetEntry>()
+
+const canonicalKey = (hubUrl: string, canonicalPath: string): string => `${hubUrl}\u0000${canonicalPath}`
+const lookupKey = (hubUrl: string, fromDoc: string | undefined, assetPath: string): string =>
+  `${hubUrl}\u0000${fromDoc ?? ''}\u0000${assetPath}`
+
+function setAliasLru(key: string, canonicalPath: string): void {
+  if (canonicalAliases.has(key)) canonicalAliases.delete(key)
+  canonicalAliases.set(key, canonicalPath)
+  while (canonicalAliases.size > ALIAS_LRU_MAX) {
+    const oldest = canonicalAliases.keys().next().value
+    if (oldest === undefined) break
+    canonicalAliases.delete(oldest)
+  }
+}
+
+function resolveCachedCanonicalPath(hubUrl: string, fromDoc: string | undefined, assetPath: string): string | undefined {
+  const key = lookupKey(hubUrl, fromDoc, assetPath)
+  const hit = canonicalAliases.get(key)
+  if (hit !== undefined) {
+    canonicalAliases.delete(key)
+    canonicalAliases.set(key, hit)
+    return hit
+  }
+  return undefined
+}
 
 function setBlobLru(key: string, url: string): void {
   if (blobCache.has(key)) {
@@ -61,40 +92,98 @@ function setDataLru(key: string, url: string): void {
   }
 }
 
+function setDemoAssetLru(path: string, entry: DemoAssetEntry): void {
+  const prev = demoAssets.get(path)
+  if (prev) {
+    demoAssets.delete(path)
+    if (prev.blobUrl && prev.blobUrl !== entry.blobUrl && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(prev.blobUrl)
+    }
+  }
+  demoAssets.set(path, entry)
+  while (demoAssets.size > DEMO_LRU_MAX) {
+    const oldest = demoAssets.keys().next().value
+    if (oldest === undefined) break
+    const oldEntry = demoAssets.get(oldest)
+    demoAssets.delete(oldest)
+    if (oldEntry?.blobUrl && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(oldEntry.blobUrl)
+    }
+  }
+}
+
+export function getDocAssetCacheStats(): {
+  blobSize: number
+  dataUrlSize: number
+  demoSize: number
+  aliasSize: number
+  epoch: number
+} {
+  return {
+    blobSize: blobCache.size,
+    dataUrlSize: dataUrlCache.size,
+    demoSize: demoAssets.size,
+    aliasSize: canonicalAliases.size,
+    epoch: cacheEpoch,
+  }
+}
+
 export function clearDocAssetCache(): void {
+  cacheEpoch++
   for (const url of blobCache.values()) {
     if (typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url)
   }
   blobCache.clear()
+  blobInflight.clear()
   dataUrlCache.clear()
+  dataUrlInflight.clear()
+  canonicalAliases.clear()
+  for (const entry of demoAssets.values()) {
+    if (entry.blobUrl && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(entry.blobUrl)
+  }
+  demoAssets.clear()
 }
 
 export function invalidateDocAssetUrl(assetPath: string): void {
   const needle = `\u0000${assetPath}`
+  const targetPaths = new Set<string>([assetPath])
+  for (const [k, canonical] of [...canonicalAliases.entries()]) {
+    if (k.endsWith(needle) || canonical === assetPath) {
+      targetPaths.add(canonical)
+      canonicalAliases.delete(k)
+    }
+  }
+  const needles = [...targetPaths].map((p) => `\u0000${p}`)
   for (const [k, url] of [...blobCache.entries()]) {
-    if (k.endsWith(needle)) {
+    if (needles.some((n) => k.endsWith(n))) {
       blobCache.delete(k)
       if (typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url)
     }
   }
   for (const k of [...dataUrlCache.keys()]) {
-    if (k.endsWith(needle)) dataUrlCache.delete(k)
+    if (needles.some((n) => k.endsWith(n))) dataUrlCache.delete(k)
   }
+}
+
+function promoteDemoAsset(key: string, entry: DemoAssetEntry): DemoAssetEntry {
+  demoAssets.delete(key)
+  demoAssets.set(key, entry)
+  return entry
 }
 
 function lookupDemoAsset(assetPath: string, fromDoc?: string): DemoAssetEntry | undefined {
   const exact = demoAssets.get(assetPath)
-  if (exact) return exact
+  if (exact) return promoteDemoAsset(assetPath, exact)
   if (fromDoc && fromDoc.includes('/')) {
     const rel = `${fromDoc.slice(0, fromDoc.lastIndexOf('/'))}/${assetPath}`
     const hit = demoAssets.get(rel)
-    if (hit) return hit
+    if (hit) return promoteDemoAsset(rel, hit)
   }
   const base = assetPath.includes('/') ? assetPath.slice(assetPath.lastIndexOf('/') + 1) : assetPath
   const lc = base.toLowerCase()
-  for (const entry of demoAssets.values()) {
+  for (const [k, entry] of demoAssets.entries()) {
     const eb = entry.path.includes('/') ? entry.path.slice(entry.path.lastIndexOf('/') + 1) : entry.path
-    if (eb.toLowerCase() === lc) return entry
+    if (eb.toLowerCase() === lc) return promoteDemoAsset(k, entry)
   }
   return undefined
 }
@@ -147,28 +236,53 @@ export async function fetchDocAssetBlobUrl(
   }
 
   const hubUrl = client.connection().url
-  const cacheKey = `${hubUrl}\u0000${fromDoc ?? ''}\u0000${assetPath}`
-  const directKey = `${hubUrl}\u0000\u0000${assetPath}`
-  const hit = blobCache.get(cacheKey) ?? blobCache.get(directKey)
-  if (hit) {
-    const k = blobCache.has(cacheKey) ? cacheKey : directKey
-    blobCache.delete(k)
-    blobCache.set(k, hit)
+  const reqKey = lookupKey(hubUrl, fromDoc, assetPath)
+  const aliased = resolveCachedCanonicalPath(hubUrl, fromDoc, assetPath)
+  const cKeyFromAlias = aliased !== undefined ? canonicalKey(hubUrl, aliased) : undefined
+  const directKey = canonicalKey(hubUrl, assetPath)
+  const hitKey = cKeyFromAlias && blobCache.has(cKeyFromAlias)
+    ? cKeyFromAlias
+    : blobCache.has(directKey)
+      ? directKey
+      : undefined
+  if (hitKey) {
+    const hit = blobCache.get(hitKey)!
+    blobCache.delete(hitKey)
+    blobCache.set(hitKey, hit)
     return hit
   }
 
-  const existing = blobInflight.get(cacheKey)
+  const inflightKey = cKeyFromAlias ?? reqKey
+  const existing = blobInflight.get(inflightKey) ?? blobInflight.get(reqKey)
   if (existing) return existing
 
+  const reqEpoch = cacheEpoch
   const req = (async () => {
-    const { blob } = await fetchDocAssetBlob(assetPath, fromDoc, client)
+    const { blob, canonicalPath } = await fetchDocAssetBlob(assetPath, fromDoc, client)
+    if (reqEpoch !== cacheEpoch) {
+      throw new ApiError('E_ABORTED', 'document asset cache cleared', 0)
+    }
+    setAliasLru(reqKey, canonicalPath)
+    const cKey = canonicalKey(hubUrl, canonicalPath)
+    const existingCanonical = blobCache.get(cKey)
+    if (existingCanonical) {
+      blobCache.delete(cKey)
+      blobCache.set(cKey, existingCanonical)
+      return existingCanonical
+    }
     const objUrl = URL.createObjectURL(blob)
-    setBlobLru(cacheKey, objUrl)
+    if (reqEpoch !== cacheEpoch) {
+      if (typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(objUrl)
+      throw new ApiError('E_ABORTED', 'document asset cache cleared', 0)
+    }
+    setBlobLru(cKey, objUrl)
     return objUrl
   })().finally(() => {
-    blobInflight.delete(cacheKey)
+    if (blobInflight.get(inflightKey) === req) blobInflight.delete(inflightKey)
+    if (blobInflight.get(reqKey) === req) blobInflight.delete(reqKey)
   })
-  blobInflight.set(cacheKey, req)
+  blobInflight.set(inflightKey, req)
+  if (reqKey !== inflightKey) blobInflight.set(reqKey, req)
   return req
 }
 
@@ -191,23 +305,42 @@ export async function fetchDocAssetDataUrl(
   }
 
   const hubUrl = client.connection().url
-  const cacheKey = classified.kind === 'attachment'
+  const reqKey = classified.kind === 'attachment'
     ? `${hubUrl}\u0000att\u0000${classified.id}`
-    : `${hubUrl}\u0000${docPath ?? ''}\u0000${classified.path}`
+    : lookupKey(hubUrl, docPath, classified.path)
 
-  const hit = dataUrlCache.get(cacheKey)
-  if (hit) {
-    dataUrlCache.delete(cacheKey)
-    dataUrlCache.set(cacheKey, hit)
-    return hit
+  if (classified.kind === 'attachment') {
+    const hit = dataUrlCache.get(reqKey)
+    if (hit) {
+      dataUrlCache.delete(reqKey)
+      dataUrlCache.set(reqKey, hit)
+      return hit
+    }
+  } else {
+    const aliased = resolveCachedCanonicalPath(hubUrl, docPath, classified.path)
+    const cKeyFromAlias = aliased !== undefined ? canonicalKey(hubUrl, aliased) : undefined
+    const directKey = canonicalKey(hubUrl, classified.path)
+    const hitKey = cKeyFromAlias && dataUrlCache.has(cKeyFromAlias)
+      ? cKeyFromAlias
+      : dataUrlCache.has(directKey)
+        ? directKey
+        : undefined
+    if (hitKey) {
+      const hit = dataUrlCache.get(hitKey)!
+      dataUrlCache.delete(hitKey)
+      dataUrlCache.set(hitKey, hit)
+      return hit
+    }
   }
 
-  const inflight = dataUrlInflight.get(cacheKey)
+  const inflight = dataUrlInflight.get(reqKey)
   if (inflight) return inflight
 
+  const reqEpoch = cacheEpoch
   const req = (async (): Promise<string | null> => {
     try {
       let blob: Blob
+      let storeKey = reqKey
       if (classified.kind === 'attachment') {
         const { token } = client.connection()
         const path = classified.ref.startsWith('/api/v1/attachments/')
@@ -219,21 +352,32 @@ export async function fetchDocAssetDataUrl(
         })
         if (!res.ok) return null
         blob = await res.blob()
+        if (reqEpoch !== cacheEpoch) return null
       } else {
         const out = await fetchDocAssetBlob(classified.path, docPath, client)
+        if (reqEpoch !== cacheEpoch) return null
+        setAliasLru(reqKey, out.canonicalPath)
+        storeKey = canonicalKey(hubUrl, out.canonicalPath)
+        const existingCanonical = dataUrlCache.get(storeKey)
+        if (existingCanonical) {
+          dataUrlCache.delete(storeKey)
+          dataUrlCache.set(storeKey, existingCanonical)
+          return existingCanonical
+        }
         blob = out.blob
       }
       const dataUrl = await blobToDataUrl(blob)
+      if (reqEpoch !== cacheEpoch) return null
       if (!dataUrl.startsWith('data:image/')) return null
-      setDataLru(cacheKey, dataUrl)
+      setDataLru(storeKey, dataUrl)
       return dataUrl
     } catch {
       return null
     }
   })().finally(() => {
-    dataUrlInflight.delete(cacheKey)
+    if (dataUrlInflight.get(reqKey) === req) dataUrlInflight.delete(reqKey)
   })
-  dataUrlInflight.set(cacheKey, req)
+  dataUrlInflight.set(reqKey, req)
   return req
 }
 
@@ -262,10 +406,13 @@ export async function uploadDocAsset(
   const safeName = normalizeAttachmentName(compressed.name, mediaType, 'image')
 
   if (!getHub()) {
+    const reqEpoch = cacheEpoch
     const path = opts.assetPath?.trim().replace(/^\/+|\/+$/g, '') || demoSuggestedPath(safeName, opts.docPath)
-    const blobUrl = URL.createObjectURL(compressed.blob)
     const dataUrl = await blobToDataUrl(compressed.blob)
-    demoAssets.set(path, { path, blobUrl, dataUrl, mediaType, size: compressed.blob.size })
+    if (reqEpoch === cacheEpoch) {
+      const blobUrl = URL.createObjectURL(compressed.blob)
+      setDemoAssetLru(path, { path, blobUrl, dataUrl, mediaType, size: compressed.blob.size })
+    }
     return {
       path,
       mediaType,
@@ -276,6 +423,7 @@ export async function uploadDocAsset(
     }
   }
 
+  const reqEpoch = cacheEpoch
   const { url: hubUrl, token } = hubClient.connection()
   const headers: Record<string, string> = {
     authorization: `Bearer ${token}`,
@@ -301,10 +449,10 @@ export async function uploadDocAsset(
     throw new ApiError('E_VALIDATION', 'invalid document asset response', res.status)
   }
 
-  // Pre-warm blob cache under the direct key (`fetchDocAssetBlobUrl` checks both scoped and direct keys).
-  if (typeof URL.createObjectURL === 'function') {
+  // Pre-warm blob cache under the canonical `(hubUrl, asset.path)` key if the cache epoch has not been cleared.
+  if (reqEpoch === cacheEpoch && typeof URL.createObjectURL === 'function') {
     const warmUrl = URL.createObjectURL(compressed.blob)
-    setBlobLru(`${hubUrl}\u0000\u0000${asset.path}`, warmUrl)
+    setBlobLru(canonicalKey(hubUrl, asset.path), warmUrl)
   }
   return asset
 }

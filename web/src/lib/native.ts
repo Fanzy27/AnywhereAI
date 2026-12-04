@@ -199,13 +199,22 @@ interface TrackedWebNotification {
 }
 const activeWebNotifications = new Set<TrackedWebNotification>()
 
+const SAFE_NOTIFICATION_HASH_RE = /^#\/(?!\/)[^\s\x00-\x1f\x7f\\]{0,480}$/
+const REMINDER_ID_MIN = 1000
+const REMINDER_ID_MAX = 1060
+
+/** Validate a notification click target hash (only safe in-app `#/...` routes). */
+export function sanitizeNativeNotificationHash(raw: unknown): string | undefined {
+  return typeof raw === 'string' && SAFE_NOTIFICATION_HASH_RE.test(raw) ? raw : undefined
+}
+
 /** Show a notification now. Returns false if nothing could be shown (permission denied etc.). */
 export async function notifyNow(
   title: string,
   body: string,
   opts?: { hash?: string; key?: string; tags?: readonly string[] },
 ): Promise<boolean> {
-  const safeHash = typeof opts?.hash === 'string' && /^#\/[^\s\x00-\x1f]{0,480}$/.test(opts.hash) ? opts.hash : undefined
+  const safeHash = sanitizeNativeNotificationHash(opts?.hash)
   const cleanKey = typeof opts?.key === 'string' && opts.key.trim() ? opts.key.trim().slice(0, 180) : undefined
   const cleanTags = Array.isArray(opts?.tags)
     ? [...new Set(opts.tags.map((t) => String(t).trim().slice(0, 180)).filter(Boolean))].slice(0, 12)
@@ -358,8 +367,8 @@ export function onNativeNotificationClick(cb: (hash: string) => void): () => voi
   let handle: Promise<{ remove: () => void }> | undefined
   try {
     handle = Promise.resolve(ln.addListener('localNotificationActionPerformed', (ev: { notification?: { extra?: { hash?: unknown } } }) => {
-      const h = ev?.notification?.extra?.hash
-      if (typeof h === 'string' && /^#\/[^\s\x00-\x1f]{0,480}$/.test(h)) cb(h)
+      const h = sanitizeNativeNotificationHash(ev?.notification?.extra?.hash)
+      if (h) cb(h)
     }))
   } catch { return () => {} }
   return () => { void handle?.then((h) => h?.remove?.()).catch(() => {}) }
@@ -372,12 +381,13 @@ export function setBadge(n: number) {
   } catch { /* badge is best-effort */ }
 }
 
-export interface Reminder { id: string; at: Date; title: string; body?: string }
+export interface Reminder { id: string; at: Date; title: string; body?: string; hash?: string }
 
 /**
  * iOS/Android only: pre-schedule the next reminders as local notifications so time-based alerts
  * work with no push infrastructure (design v1.3 §3.4). iOS keeps at most 64 pending, so we send the soonest 60.
- * Idempotent: cancels what we scheduled before, then schedules the new list.
+ * Idempotent: cancels only previously scheduled reminder IDs (1000..1059) so immediate `notifyNow()` IDs
+ * (100_000..2_000_000_000) are never cancelled, then schedules the new list with validated `extra.hash`.
  */
 export async function scheduleReminders(list: Reminder[]): Promise<number> {
   const ln = cap('LocalNotifications')
@@ -386,11 +396,25 @@ export async function scheduleReminders(list: Reminder[]): Promise<number> {
     const perm = await ln.checkPermissions()
     if (perm.display !== 'granted') { const r = await ln.requestPermissions(); if (r.display !== 'granted') return 0 }
     const pending = await ln.getPending()
-    if (pending?.notifications?.length) await ln.cancel({ notifications: pending.notifications })
+    const reminderPending = (pending?.notifications ?? []).filter(
+      (n: { id?: unknown }) => typeof n?.id === 'number' && n.id >= REMINDER_ID_MIN && n.id < REMINDER_ID_MAX,
+    )
+    if (reminderPending.length) await ln.cancel({ notifications: reminderPending })
     const now = Date.now()
-    const next = list.filter((r) => r.at.getTime() > now + 5000).sort((a, b) => a.at.getTime() - b.at.getTime()).slice(0, 60)
+    const next = list.filter((r) => r.at.getTime() > now + 5000).sort((a, b) => a.at.getTime() - b.at.getTime()).slice(0, REMINDER_ID_MAX - REMINDER_ID_MIN)
     if (!next.length) return 0
-    await ln.schedule({ notifications: next.map((r, i) => ({ id: 1000 + i, title: r.title, body: r.body ?? '', schedule: { at: r.at, allowWhileIdle: true } })) })
+    await ln.schedule({
+      notifications: next.map((r, i) => {
+        const safeHash = sanitizeNativeNotificationHash(r.hash)
+        return {
+          id: REMINDER_ID_MIN + i,
+          title: r.title,
+          body: r.body ?? '',
+          ...(safeHash ? { extra: { hash: safeHash } } : {}),
+          schedule: { at: r.at, allowWhileIdle: true },
+        }
+      }),
+    })
     return next.length
   } catch { return 0 }
 }
@@ -398,9 +422,8 @@ export async function scheduleReminders(list: Reminder[]): Promise<number> {
 /** Desktop: global shortcut in the shell → open Quick capture. Returns an unsubscribe. */
 export const onNativeCapture = (cb: () => void) => window.aaNative?.onCapture(cb) ?? (() => {})
 export const onNativeNavigate = (cb: (hash: string) => void) => window.aaNative?.onNavigate(cb) ?? (() => {})
-export const consumeNativeDeepLink = async (): Promise<string | null> => {
-  try { return (await window.aaNative?.consumeDeepLink?.()) ?? null } catch { return null }
-}
+/** @deprecated Use `getNativeLaunchUrl()` — unified cold-start deep link reader for Electron and Capacitor. */
+export const consumeNativeDeepLink = (): Promise<string | null> => getNativeLaunchUrl()
 export function openExternal(url: string) { if (window.aaNative) window.aaNative.openExternal(url); else window.open(url, '_blank', 'noopener') }
 
 /** Copy text through the shell bridge when present (the renderer clipboard API can be unavailable). */
@@ -444,12 +467,49 @@ export function onNativeKeyboard(cb: (height: number) => void): (() => void) | n
   return () => { for (const s of subs) void s.then((h) => h?.remove?.()).catch(() => {}) }
 }
 
-export function setStatusBarDark(dark: boolean) {
+function normalizeHexColor(raw: string | undefined): string | null {
+  const s = (raw ?? '').trim()
+  if (/^#[0-9a-fA-F]{6}$/.test(s)) return s.toLowerCase()
+  if (/^#[0-9a-fA-F]{3}$/.test(s)) {
+    return `#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}`.toLowerCase()
+  }
+  const rgb = /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*[\d.]+)?\s*\)$/i.exec(s)
+  if (rgb) {
+    const parts = [Number(rgb[1]), Number(rgb[2]), Number(rgb[3])]
+    if (parts.every((n) => Number.isFinite(n) && n >= 0 && n <= 255)) {
+      return `#${parts.map((n) => n.toString(16).padStart(2, '0')).join('')}`
+    }
+  }
+  return null
+}
+
+/** Read computed `--surface` (dark phone) or `--bg` hex color from `:root` for status bar / theme-color sync across all 5 accent palettes. */
+export function readThemeChromeColor(dark: boolean, isPhone?: boolean): string {
+  const phone = isPhone ?? (typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(max-width: 719px)').matches
+    : true)
+  const fallback = dark ? (phone ? '#070708' : '#111115') : '#ededed'
+  if (typeof document === 'undefined' || typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+    return fallback
+  }
+  try {
+    const cs = window.getComputedStyle(document.documentElement)
+    const raw = dark && phone
+      ? cs.getPropertyValue('--surface').trim()
+      : cs.getPropertyValue('--bg').trim()
+    return normalizeHexColor(raw) ?? fallback
+  } catch {
+    return fallback
+  }
+}
+
+export function setStatusBarDark(dark: boolean, color?: string) {
   try {
     const sb = cap('StatusBar')
     void sb?.setStyle?.({ style: dark ? 'DARK' : 'LIGHT' })
     if (nativePlatform() === 'android') {
-      void sb?.setBackgroundColor?.({ color: dark ? '#070708' : '#ededed' })
+      const resolved = normalizeHexColor(color) ?? readThemeChromeColor(dark)
+      void sb?.setBackgroundColor?.({ color: resolved })
     }
   } catch { /* best effort */ }
 }

@@ -26,6 +26,7 @@ import {
 } from 'lucide-react'
 import type { PageProps } from '../../App'
 import { Button, Card, ConfirmDialog, Dot, Pill, Progress, SectionHeader, Segmented, Switch, cx } from '../../ui'
+import { createImeGuard, isImeEvent } from '../../ui/ime'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { useHub, useLiveMode } from '../../lib/api'
@@ -125,6 +126,7 @@ export function VoiceInputSettings({ go }: { go: PageProps['go'] }) {
   const [validatingDir, setValidatingDir] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [stepsOpen, setStepsOpen] = useState(false)
+  const dirImeRef = useRef(createImeGuard())
 
   // Microphone input device list + live level preview
   const [deviceOptions, setDeviceOptions] = useState<InputDeviceOption[]>(() => [
@@ -1040,8 +1042,12 @@ export function VoiceInputSettings({ go }: { go: PageProps['go'] }) {
                     setDirDirty(true)
                     if (dirCheck) setDirCheck(null)
                   }}
+                  onCompositionStart={(e) => dirImeRef.current.onCompositionStart(e.target)}
+                  onCompositionEnd={() => dirImeRef.current.onCompositionEnd()}
+                  onBlur={() => dirImeRef.current.reset()}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                    if (e.key === 'Enter' && !dirImeRef.current.shouldIgnore(e) && !isImeEvent(e)) {
+                      e.preventDefault()
                       void handleValidateAndApplyDir()
                     }
                   }}

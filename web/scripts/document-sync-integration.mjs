@@ -51,7 +51,7 @@ try{
  await docSync.resolveConflicts({'system/home':'upload'})
  assert.equal(docSync.state.conflicts,null)
  assert.ok(!docSync.state.unsynced.includes('system/home'))
- assert.equal((await env.http('GET','/api/v1/docs/item/system%2Fhome',{token:web.token})).body.body,myHome)
+ assert.equal((await env.http('GET','/api/v1/docs/system/home',{token:web.token})).body.doc.body,myHome)
  check('system/home 冲突选「上传我的版本」自动完成审批并解除冲突')
  const changes=[],sources=[]
  stream=new DocumentStream({client,after:(await client.get('/api/v1/docs/sync')).asOfSeq,onChange:c=>changes.push(c),source:url=>{assert.ok(!url.includes(web.token));const s=fetchSseSource(url);sources.push(s);return s}})

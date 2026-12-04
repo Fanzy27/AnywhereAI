@@ -17,6 +17,7 @@ import { getDoc } from '../docs/query.ts'
 import type { Tokenizer } from '../docs/tokenize.ts'
 import type { Log } from '../util/logger.ts'
 import { newId } from '../util/ids.ts'
+import { KeyedQueue } from '../util/sync.ts'
 import { applyPatch, appendTodoLine, renderDiff } from './patch.ts'
 import { decide, findSimilarDocs, similarTodoLines, similarity, type SimilarDocHit } from './dedupe.ts'
 import { pickTodoDoc, zoneOf, type DocStructure } from './structure.ts'
@@ -354,10 +355,93 @@ export type ApplyOutcome = { ok: true; changesetId: string; body: string; diff: 
 export interface ApplyCandidateOpts {
   batchLatestRev?: Map<string, { base: number; next: number }> | undefined
   rebaseStaleTodo?: boolean | undefined
+  /** Internal: caller already atomically claimed the candidate row under `candidateApplyQueue`. */
+  alreadyClaimed?: boolean | undefined
 }
 
-/** Apply an approved doc_patch / todo candidate through the single commit pipeline. */
+const candidateApplyQueue = new KeyedQueue()
+
+type ClaimableCandidateStatus = 'pending' | 'needs_review'
+
+async function claimCandidateForApply(
+  db: Db,
+  id: string,
+  allowedStatuses: readonly ClaimableCandidateStatus[],
+): Promise<
+  | { claimed: true; previousStatus: ClaimableCandidateStatus; row: CandidateRow }
+  | { claimed: false; currentStatus: string | null; row?: CandidateRow }
+> {
+  return db.tx(async (c) => {
+    const cur = (await c.query<CandidateRow>(`SELECT * FROM candidates WHERE id = $1 FOR UPDATE`, [id])).rows[0]
+    if (cur === undefined) return { claimed: false, currentStatus: null }
+    if (!allowedStatuses.includes(cur.status as ClaimableCandidateStatus)) {
+      return { claimed: false, currentStatus: cur.status, row: cur }
+    }
+    const previousStatus = cur.status as ClaimableCandidateStatus
+    // Use DB-valid intermediate status `'approved'` (permitted by `candidates_status_check`) as the atomic
+    // in-flight claim for doc_patch / todo applications; rolled back to `previousStatus` on any failure.
+    const updated = (await c.query<CandidateRow>(
+      `UPDATE candidates SET status = 'approved' WHERE id = $1 AND status = $2 RETURNING *`,
+      [id, previousStatus],
+    )).rows[0]
+    if (updated === undefined) return { claimed: false, currentStatus: cur.status, row: cur }
+    return { claimed: true, previousStatus, row: updated }
+  })
+}
+
+async function rollbackCandidateClaim(db: Db, id: string, previousStatus: ClaimableCandidateStatus): Promise<void> {
+  await db.query(
+    `UPDATE candidates SET status = $2 WHERE id = $1 AND status = 'approved'`,
+    [id, previousStatus],
+  )
+}
+
+async function dropPendingCandidateWake(db: Db, id: string): Promise<void> {
+  await db.query(
+    `UPDATE chief_wakes SET status='dropped', last_error='candidate no longer pending', lease_until=NULL
+      WHERE kind='task_candidate' AND status='pending'
+        AND (
+          (COALESCE(jsonb_typeof(payload->'candidateIds'), '') <> 'array' AND payload->>'candidateId'=$1)
+          OR (
+            jsonb_typeof(payload->'candidateIds') = 'array'
+            AND payload->'candidateIds' ? $1
+            AND NOT EXISTS (
+              SELECT 1 FROM candidates c
+               WHERE c.status = 'pending'
+                 AND c.id IN (SELECT jsonb_array_elements_text(chief_wakes.payload->'candidateIds'))
+            )
+          )
+        )`,
+    [id],
+  ).catch(() => undefined)
+}
+
+/** Apply an approved doc_patch / todo candidate through the single commit pipeline with atomic per-candidate claim. */
 export async function applyCandidate(deps: ApplyDeps, row: CandidateRow, opts?: ApplyCandidateOpts): Promise<ApplyOutcome> {
+  if (opts?.alreadyClaimed === true) {
+    return applyCandidateCore(deps, row, opts)
+  }
+  return candidateApplyQueue.run(row.id, async () => {
+    const claim = await claimCandidateForApply(deps.db, row.id, ['pending', 'needs_review'])
+    if (!claim.claimed && claim.currentStatus !== null) {
+      return { ok: false, code: 'E_CANDIDATE_DECIDED', message: `candidate is ${claim.currentStatus}`, hint: '该候选已处理或正在处理中' }
+    }
+    try {
+      const outcome = await applyCandidateCore(deps, row, opts)
+      if (!outcome.ok && claim.claimed) {
+        await rollbackCandidateClaim(deps.db, row.id, claim.previousStatus)
+      }
+      return outcome
+    } catch (err) {
+      if (claim.claimed) {
+        await rollbackCandidateClaim(deps.db, row.id, claim.previousStatus).catch(() => undefined)
+      }
+      throw err
+    }
+  })
+}
+
+async function applyCandidateCore(deps: ApplyDeps, row: CandidateRow, opts?: ApplyCandidateOpts): Promise<ApplyOutcome> {
   const payload = row.payload
   const now = deps.now ?? Date.now
   const docDeps = { db: deps.db, ...(deps.log ? { log: deps.log } : {}), ...(deps.tokenize ? { tokenize: deps.tokenize } : {}), ...(deps.emit ? { emit: deps.emit } : {}), now }
@@ -505,173 +589,190 @@ export async function batchDecideCandidates(
   const results: CandidateBatchItemResult[] = []
 
   for (const id of ids) {
-    try {
-      const row = await getCandidate(deps.db, id)
-      if (row === undefined) {
-        results.push({ id, ok: false, status: 'failed', error: { code: 'E_NOT_FOUND', message: 'candidate not found' } })
-        continue
-      }
+    const itemResult = await candidateApplyQueue.run(id, async (): Promise<CandidateBatchItemResult> => {
+      try {
+        if (input.action === 'reject') {
+          const rej = await deps.db.tx(async (c) => {
+            const cur = (await c.query<CandidateRow>(`SELECT * FROM candidates WHERE id = $1 FOR UPDATE`, [id])).rows[0]
+            if (cur === undefined) return { outcome: 'not_found' as const }
+            if (!['pending', 'needs_review'].includes(cur.status)) {
+              return { outcome: 'decided' as const, row: cur }
+            }
+            await c.query(
+              `UPDATE candidates
+                  SET status = 'rejected', decided_by = 'user', decided_at = $2, decision_reason = $3
+                WHERE id = $1 AND status = $4`,
+              [id, now(), (input.reason ?? '').slice(0, 2000), cur.status],
+            )
+            return { outcome: 'rejected' as const, row: cur }
+          })
+          if (rej.outcome === 'not_found') {
+            return { id, ok: false, status: 'failed', error: { code: 'E_NOT_FOUND', message: 'candidate not found' } }
+          }
+          if (rej.outcome === 'decided') {
+            return {
+              id,
+              ok: false,
+              status: 'skipped',
+              kind: rej.row.kind,
+              error: { code: 'E_CANDIDATE_DECIDED', message: `candidate is ${rej.row.status}` },
+            }
+          }
+          await dropPendingCandidateWake(deps.db, id)
+          inboxBus.emit()
+          return { id, ok: true, status: 'rejected', kind: rej.row.kind }
+        }
 
-      if (input.action === 'reject') {
-        if (!['pending', 'needs_review'].includes(row.status)) {
-          results.push({
+        // action === 'approve': strictly pending-only with atomic DB claim (`pending` -> `approved`)
+        const claim = await claimCandidateForApply(deps.db, id, ['pending'])
+        if (!claim.claimed) {
+          if (claim.currentStatus === null) {
+            return { id, ok: false, status: 'failed', error: { code: 'E_NOT_FOUND', message: 'candidate not found' } }
+          }
+          return {
             id,
             ok: false,
             status: 'skipped',
+            ...(claim.row !== undefined ? { kind: claim.row.kind } : {}),
+            error: { code: 'E_CANDIDATE_DECIDED', message: `candidate is ${claim.currentStatus}` },
+          }
+        }
+
+        const row = claim.row
+        let committedDoc = false
+        try {
+          if (row.kind === 'task') {
+            return {
+              id,
+              ok: false,
+              status: 'failed',
+              kind: 'task',
+              error: { code: 'E_CANDIDATE_TARGET', message: 'task candidates require proposal assessment and cannot be batch-approved' },
+            }
+          }
+
+          let targetPath: string | undefined
+          if (row.kind === 'doc_patch') {
+            const parsed = DocPatchDraft.safeParse(row.payload)
+            if (!parsed.success) {
+              return {
+                id,
+                ok: false,
+                status: 'failed',
+                kind: 'doc_patch',
+                error: { code: 'E_CANDIDATE_TARGET', message: '候选内容不完整' },
+              }
+            }
+            targetPath = parsed.data.target.path
+            if (!input.allowDocPatchAppend || parsed.data.patch.op !== 'append' || parsed.data.target.create === true) {
+              return {
+                id,
+                ok: false,
+                status: 'failed',
+                kind: 'doc_patch',
+                targetPath,
+                error: { code: 'E_CANDIDATE_TARGET', message: 'only non-create doc_patch append is allowed in batch mode when allowDocPatchAppend=true' },
+              }
+            }
+            const forbidden = forbiddenTarget(targetPath)
+            if (forbidden !== undefined) {
+              return {
+                id,
+                ok: false,
+                status: 'failed',
+                kind: 'doc_patch',
+                targetPath,
+                error: { code: 'E_CANDIDATE_TARGET', message: forbidden },
+              }
+            }
+            const doc = await getDoc(deps.db, targetPath)
+            if (doc !== null && doc.agent_access !== undefined && doc.agent_access !== 'open') {
+              return {
+                id,
+                ok: false,
+                status: 'failed',
+                kind: 'doc_patch',
+                targetPath,
+                error: { code: 'E_CANDIDATE_TARGET', message: '目标文档对 Agent/信息源Bot 设为只读或屏蔽' },
+              }
+            }
+          } else if (row.kind === 'todo') {
+            const parsed = TodoDraft.safeParse(row.payload)
+            if (!parsed.success) {
+              return {
+                id,
+                ok: false,
+                status: 'failed',
+                kind: 'todo',
+                error: { code: 'E_CANDIDATE_TARGET', message: '候选内容不完整' },
+              }
+            }
+            targetPath = parsed.data.target.path
+            const forbidden = forbiddenTarget(targetPath)
+            if (forbidden !== undefined) {
+              return {
+                id,
+                ok: false,
+                status: 'failed',
+                kind: 'todo',
+                targetPath,
+                error: { code: 'E_CANDIDATE_TARGET', message: forbidden },
+              }
+            }
+            const doc = await getDoc(deps.db, targetPath)
+            if (doc !== null && doc.agent_access !== undefined && doc.agent_access !== 'open') {
+              return {
+                id,
+                ok: false,
+                status: 'failed',
+                kind: 'todo',
+                targetPath,
+                error: { code: 'E_CANDIDATE_TARGET', message: '目标待办文档对 Agent/信息源Bot 设为只读或屏蔽' },
+              }
+            }
+          }
+
+          const applied = await applyCandidate(deps, row, {
+            batchLatestRev,
+            rebaseStaleTodo: input.rebaseStaleTodos,
+            alreadyClaimed: true,
+          })
+          if (!applied.ok) {
+            return {
+              id,
+              ok: false,
+              status: 'failed',
+              kind: row.kind,
+              ...(targetPath !== undefined ? { targetPath } : {}),
+              error: { code: applied.code, message: applied.message },
+            }
+          }
+
+          committedDoc = true
+          await markCandidate(deps.db, id, { status: 'applied', by: 'user', changesetId: applied.changesetId }, now())
+          return {
+            id,
+            ok: true,
+            status: 'applied',
             kind: row.kind,
-            error: { code: 'E_CANDIDATE_DECIDED', message: `candidate is ${row.status}` },
-          })
-          continue
+            changesetId: applied.changesetId,
+            ...(targetPath !== undefined ? { targetPath } : {}),
+          }
+        } finally {
+          if (!committedDoc) {
+            await rollbackCandidateClaim(deps.db, id, claim.previousStatus).catch(() => undefined)
+          }
         }
-        await markCandidate(deps.db, id, { status: 'rejected', by: 'user', reason: input.reason ?? '' }, now())
-        results.push({ id, ok: true, status: 'rejected', kind: row.kind })
-        continue
-      }
-
-      // action === 'approve': strictly pending-only
-      if (row.status !== 'pending') {
-        results.push({
-          id,
-          ok: false,
-          status: 'skipped',
-          kind: row.kind,
-          error: { code: 'E_CANDIDATE_DECIDED', message: `candidate is ${row.status}` },
-        })
-        continue
-      }
-
-      if (row.kind === 'task') {
-        results.push({
+      } catch (err) {
+        return {
           id,
           ok: false,
           status: 'failed',
-          kind: 'task',
-          error: { code: 'E_CANDIDATE_TARGET', message: 'task candidates require proposal assessment and cannot be batch-approved' },
-        })
-        continue
-      }
-
-      let targetPath: string | undefined
-      if (row.kind === 'doc_patch') {
-        const parsed = DocPatchDraft.safeParse(row.payload)
-        if (!parsed.success) {
-          results.push({
-            id,
-            ok: false,
-            status: 'failed',
-            kind: 'doc_patch',
-            error: { code: 'E_CANDIDATE_TARGET', message: '候选内容不完整' },
-          })
-          continue
-        }
-        targetPath = parsed.data.target.path
-        if (!input.allowDocPatchAppend || parsed.data.patch.op !== 'append' || parsed.data.target.create === true) {
-          results.push({
-            id,
-            ok: false,
-            status: 'failed',
-            kind: 'doc_patch',
-            targetPath,
-            error: { code: 'E_CANDIDATE_TARGET', message: 'only non-create doc_patch append is allowed in batch mode when allowDocPatchAppend=true' },
-          })
-          continue
-        }
-        const forbidden = forbiddenTarget(targetPath)
-        if (forbidden !== undefined) {
-          results.push({
-            id,
-            ok: false,
-            status: 'failed',
-            kind: 'doc_patch',
-            targetPath,
-            error: { code: 'E_CANDIDATE_TARGET', message: forbidden },
-          })
-          continue
-        }
-        const doc = await getDoc(deps.db, targetPath)
-        if (doc !== null && doc.agent_access !== undefined && doc.agent_access !== 'open') {
-          results.push({
-            id,
-            ok: false,
-            status: 'failed',
-            kind: 'doc_patch',
-            targetPath,
-            error: { code: 'E_CANDIDATE_TARGET', message: '目标文档对 Agent/信息源Bot 设为只读或屏蔽' },
-          })
-          continue
-        }
-      } else if (row.kind === 'todo') {
-        const parsed = TodoDraft.safeParse(row.payload)
-        if (!parsed.success) {
-          results.push({
-            id,
-            ok: false,
-            status: 'failed',
-            kind: 'todo',
-            error: { code: 'E_CANDIDATE_TARGET', message: '候选内容不完整' },
-          })
-          continue
-        }
-        targetPath = parsed.data.target.path
-        const forbidden = forbiddenTarget(targetPath)
-        if (forbidden !== undefined) {
-          results.push({
-            id,
-            ok: false,
-            status: 'failed',
-            kind: 'todo',
-            targetPath,
-            error: { code: 'E_CANDIDATE_TARGET', message: forbidden },
-          })
-          continue
-        }
-        const doc = await getDoc(deps.db, targetPath)
-        if (doc !== null && doc.agent_access !== undefined && doc.agent_access !== 'open') {
-          results.push({
-            id,
-            ok: false,
-            status: 'failed',
-            kind: 'todo',
-            targetPath,
-            error: { code: 'E_CANDIDATE_TARGET', message: '目标待办文档对 Agent/信息源Bot 设为只读或屏蔽' },
-          })
-          continue
+          error: { code: 'E_INTERNAL', message: err instanceof Error ? err.message : 'unexpected error' },
         }
       }
-
-      const applied = await applyCandidate(deps, row, {
-        batchLatestRev,
-        rebaseStaleTodo: input.rebaseStaleTodos,
-      })
-      if (!applied.ok) {
-        results.push({
-          id,
-          ok: false,
-          status: 'failed',
-          kind: row.kind,
-          ...(targetPath !== undefined ? { targetPath } : {}),
-          error: { code: applied.code, message: applied.message },
-        })
-        continue
-      }
-
-      await markCandidate(deps.db, id, { status: 'applied', by: 'user', changesetId: applied.changesetId }, now())
-      results.push({
-        id,
-        ok: true,
-        status: 'applied',
-        kind: row.kind,
-        changesetId: applied.changesetId,
-        ...(targetPath !== undefined ? { targetPath } : {}),
-      })
-    } catch (err) {
-      results.push({
-        id,
-        ok: false,
-        status: 'failed',
-        error: { code: 'E_INTERNAL', message: err instanceof Error ? err.message : 'unexpected error' },
-      })
-    }
+    })
+    results.push(itemResult)
   }
 
   const succeededCount = results.filter((r) => r.ok).length
@@ -742,23 +843,7 @@ export async function markCandidate(db: Db, id: string, o: { status: string; by:
     `UPDATE candidates SET status=$2, decided_by=$3, decided_at=$4, decision_reason=$5, applied_changeset_id=COALESCE($6, applied_changeset_id), proposal_id=COALESCE($7, proposal_id) WHERE id=$1`,
     [id, o.status, o.by, now, o.reason === undefined ? null : o.reason.slice(0, 2000), o.changesetId ?? null, o.proposalId ?? null])
   if (o.status !== 'pending') {
-    await db.query(
-      `UPDATE chief_wakes SET status='dropped', last_error='candidate no longer pending', lease_until=NULL
-        WHERE kind='task_candidate' AND status='pending'
-          AND (
-            (COALESCE(jsonb_typeof(payload->'candidateIds'), '') <> 'array' AND payload->>'candidateId'=$1)
-            OR (
-              jsonb_typeof(payload->'candidateIds') = 'array'
-              AND payload->'candidateIds' ? $1
-              AND NOT EXISTS (
-                SELECT 1 FROM candidates c
-                 WHERE c.status = 'pending'
-                   AND c.id IN (SELECT jsonb_array_elements_text(chief_wakes.payload->'candidateIds'))
-              )
-            )
-          )`,
-      [id],
-    ).catch(() => undefined)
+    await dropPendingCandidateWake(db, id)
   }
   inboxBus.emit()
 }

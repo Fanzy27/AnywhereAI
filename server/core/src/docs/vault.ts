@@ -121,7 +121,7 @@ export class MarkdownVault {
     await this.scan()
     if(!stateExisted)await this.persist(true)
     else await this.atomic(join(this.root,'.anywhereai-vault-errors.json'),JSON.stringify([...this.issues.values()],null,2),new Set<string>([this.root]),true)
-    this.timer=setInterval(()=>{if(this.scanQueued)return;this.scanQueued=true;void this.scan().catch(e=>this.log.warn({code:'E_VAULT_SCAN',error:e instanceof Error?e.name:'Error'},'Markdown workspace scan failed')).finally(()=>{this.scanQueued=false})},250);this.timer.unref()
+    this.timer=setInterval(()=>{if(this.closing||this.scanQueued)return;this.scanQueued=true;void this.scan().catch(e=>this.log.warn({code:'E_VAULT_SCAN',error:e instanceof Error?e.name:'Error'},'Markdown workspace scan failed')).finally(()=>{this.scanQueued=false})},250);this.timer.unref()
   }
   private file(path:string):string {if(!DocPath.safeParse(path).success)throw new ProtocolError('E_VALIDATION','invalid vault path');return join(this.root,vaultDiskPathOf(path))}
   private assetFile(path:string):string {if(!DocPath.safeParse(path).success)throw new ProtocolError('E_VALIDATION','invalid vault asset path');return join(this.root,path)}
@@ -782,27 +782,40 @@ export class MarkdownVault {
       }
     })
   }
-  private async mirrorFolders(folders:string[],removed?:string[]):Promise<void>{
-    this.knownDbFolders=new Set(folders)
-    this.foldersLoaded=true
-    const checkedDirs=new Set<string>([this.root])
-    if(await realpath(this.root)!==this.root)throw new Error('E_VAULT_SYMLINK')
-    for(const f of folders){if(!isValidFolderPath(f))continue;try{await this.safeParents(join(this.root,f,'x'),checkedDirs,true)}catch{/* ignore unsafe */}}
-    if(removed){
-      for(const f of [...removed].sort((a,b)=>b.length-a.length)){
-        if(!DocPath.safeParse(f).success)continue
-        const dir=join(this.root,f)
-        const rel=relative(this.root,dir)
-        if(!rel||rel==='..'||rel.startsWith('..'+sep)||isAbsolute(rel))continue
-        try{
-          await this.safeParents(dir)
-          const st=await lstat(dir)
-          if(st.isSymbolicLink()||!st.isDirectory())continue
-          await rmdir(dir)
-        }catch{/* non-empty, unsafe symlink, or already removed */}
+  private mirrorFolders(folders:string[],removed?:string[]):Promise<void>{
+    if(this.closing)return Promise.resolve()
+    const run=async()=>{
+      if(this.closing)return
+      this.knownDbFolders=new Set(folders)
+      this.foldersLoaded=true
+      const checkedDirs=new Set<string>([this.root])
+      if(await realpath(this.root)!==this.root)throw new Error('E_VAULT_SYMLINK')
+      for(const f of folders){if(!isValidFolderPath(f))continue;try{await this.safeParents(join(this.root,f,'x'),checkedDirs,true)}catch{/* ignore unsafe */}}
+      if(removed){
+        for(const f of [...removed].sort((a,b)=>b.length-a.length)){
+          if(!DocPath.safeParse(f).success)continue
+          const dir=join(this.root,f)
+          const rel=relative(this.root,dir)
+          if(!rel||rel==='..'||rel.startsWith('..'+sep)||isAbsolute(rel))continue
+          try{
+            let cur=this.root
+            let valid=true
+            for(const part of rel.split(sep).filter(Boolean)){
+              cur=join(cur,part)
+              const st=await lstat(cur)
+              if(st.isSymbolicLink()||!st.isDirectory()){valid=false;break}
+            }
+            if(!valid)continue
+            await rmdir(dir)
+          }catch{/* non-empty, unsafe symlink, or already removed */}
+        }
       }
     }
+    if((this.inScan||this.inObserve)&&this.opContext.getStore()===true)return run()
+    const next=this.job.then(run)
+    this.job=next.catch(()=>{})
+    return next
   }
-  async stop():Promise<void>{this.closing=true;if(this.timer)clearInterval(this.timer);this.off();this.offFolders();this.offAssets();await this.job}
+  async stop():Promise<void>{this.closing=true;if(this.timer){clearInterval(this.timer);this.timer=undefined}this.off();this.offFolders();this.offAssets();await this.job}
   diagnostics():Issue[]{return [...this.issues.values()]}
 }

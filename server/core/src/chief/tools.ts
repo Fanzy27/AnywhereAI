@@ -687,65 +687,111 @@ export class ToolRouter {
           const subjectKind = target?.kind ?? w.subject_kind ?? undefined
           const events = await windowEvents(this.hub.db, w)
           const slicedEvents = events.slice(0, 100)
-          const clipUtf8 = (str: string, maxChars: number, maxBytes: number): { text: string; truncated: boolean } => {
+          const TITLE_MAX_CHARS = 500
+          const clipJsonUtf8 = (str: string, maxChars: number, maxJsonBytes: number): { text: string; truncated: boolean } => {
             let out = str.length <= maxChars ? str : str.slice(0, maxChars)
-            if (Buffer.byteLength(out, 'utf8') > maxBytes) {
+            const jsonInnerBytes = (s: string): number => Buffer.byteLength(JSON.stringify(s), 'utf8') - 2
+            const cap = Math.max(0, maxJsonBytes)
+            if (jsonInnerBytes(out) > cap) {
               let lo = 0, hi = out.length
               while (lo < hi) {
                 const mid = Math.ceil((lo + hi) / 2)
-                if (Buffer.byteLength(out.slice(0, mid), 'utf8') <= maxBytes) lo = mid
+                if (jsonInnerBytes(out.slice(0, mid)) <= cap) lo = mid
                 else hi = mid - 1
+              }
+              if (lo > 0 && lo < out.length) {
+                const code = out.charCodeAt(lo - 1)
+                if (code >= 0xd800 && code <= 0xdbff) lo--
               }
               out = out.slice(0, lo)
             }
             return { text: out, truncated: out.length < str.length }
           }
-          const eventsBudgetBytes = Math.max(4_000, DRILLDOWN_CAP - 5_500)
-          const perEventByteCap = Math.max(
-            600,
-            Math.floor((eventsBudgetBytes - slicedEvents.length * 180) / Math.max(1, slicedEvents.length)),
-          )
-          const formattedEvents = slicedEvents.map((e) => {
-            const clipped = clipUtf8(e.text, LIMITS.extract.eventChars, perEventByteCap)
-            return {
-              id: e.external_id,
-              at: new Date(e.occurred_at).toISOString(),
-              actor: e.actor,
-              kind: e.kind,
-              ...(e.title ? { title: e.title.slice(0, 200) } : {}),
-              text: clipped.text,
-              ...(clipped.truncated ? { text_truncated: true, full_chars: e.text.length } : {}),
-            }
-          })
           const structure = await loadStructure(this.hub.db, {})
           const allText = events.map((e) => (e.title ? `${e.title}\n${e.text}` : e.text)).join('\n').slice(0, 1_500)
           const similar = allText.trim() !== ''
             ? await findSimilarDocs(this.hub.db, allText, { ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}), limit: 5 })
             : []
-          // Leave headroom so vault_overview + session_context never force capResult to truncate the window events.
-          const eventsBytes = Buffer.byteLength(JSON.stringify(formattedEvents))
-          const remainBudget = Math.max(400, DRILLDOWN_CAP - eventsBytes - 1_800)
-          const sessionBudget = Math.min(800, Math.max(0, Math.floor(remainBudget / 5)))
-          const sessionContext = sessionBudget >= 200
-            ? await buildMonitorSessionContext(this.hub.db, {
-                maxChars: sessionBudget,
-                now: this.now(),
-                monitorAgentId: this.d.cfg.AA_MONITOR_AGENT_ID,
-                reporterAgentId: this.d.cfg.AA_REPORTER_AGENT_ID,
-              }).catch(() => '')
-            : ''
-          const overviewBudget = Math.max(400, Math.min(1_800, Math.floor((remainBudget - Buffer.byteLength(sessionContext)) / 3)))
-          const vaultOverview = vaultOverviewText(structure, { maxChars: overviewBudget, vaultPath: this.d.cfg.AA_VAULT, compact: true, includeRevisions: true })
-          return {
+          const todoDocs = structure.todoDocs.slice(0, 12).map((t) => ({ path: t.path, section: t.section, revision: t.revision }))
+          const similarDocs = similar.map((h) => ({ path: h.path, ...(h.section ? { section: h.section } : {}), score: Number(h.score.toFixed(2)), ...(h.excerpt ? { excerpt: h.excerpt.slice(0, 160) } : {}) }))
+          // Bound auxiliary context in UTF-8 bytes before sizing events so 50+ events stay strictly <= DRILLDOWN_CAP
+          // and capResult never silently halves the events array.
+          const rawSessionContext = await buildMonitorSessionContext(this.hub.db, {
+            maxChars: 800,
+            now: this.now(),
+            monitorAgentId: this.d.cfg.AA_MONITOR_AGENT_ID,
+            reporterAgentId: this.d.cfg.AA_REPORTER_AGENT_ID,
+          }).catch(() => '')
+          const sessionContext = rawSessionContext !== '' ? clipJsonUtf8(rawSessionContext, 800, 1_200).text : ''
+          const rawVaultOverview = vaultOverviewText(structure, { maxChars: 1_800, vaultPath: this.d.cfg.AA_VAULT, compact: true, includeRevisions: true })
+          const vaultOverview = clipJsonUtf8(rawVaultOverview, 1_800, 2_400).text
+          const wrapperShell = {
             window: { id: w.id, state: w.state, events: w.event_count, last_error: w.last_error },
             source: { id: src.id, kind: src.kind, name: src.name },
             subject: { ...(w.subject_id !== null ? { id: w.subject_id } : {}), ...(subjectKind !== undefined ? { kind: subjectKind } : {}), ...(target ? { label: target.label, note: target.note ?? '' } : {}) },
-            events: formattedEvents,
+            events: [] as unknown[],
             vault_overview: vaultOverview,
             ...(sessionContext !== '' ? { session_context: sessionContext } : {}),
             ...(this.d.cfg.AA_VAULT ? { vault_path: this.d.cfg.AA_VAULT } : {}),
-            todo_docs: structure.todoDocs.slice(0, 12).map((t) => ({ path: t.path, section: t.section, revision: t.revision })),
-            similar_docs: similar.map((h) => ({ path: h.path, ...(h.section ? { section: h.section } : {}), score: Number(h.score.toFixed(2)), ...(h.excerpt ? { excerpt: h.excerpt.slice(0, 160) } : {}) })),
+            todo_docs: todoDocs,
+            similar_docs: similarDocs,
+          }
+          const wrapperBytes = Buffer.byteLength(JSON.stringify(wrapperShell), 'utf8')
+          const eventsBudgetBytes = Math.max(4_000, DRILLDOWN_CAP - wrapperBytes - 128)
+          const eventTitles = slicedEvents.map((e) => (e.title ? e.title.slice(0, TITLE_MAX_CHARS) : ''))
+          const baseShells = slicedEvents.map((e, i) => ({
+            id: e.external_id,
+            at: new Date(e.occurred_at).toISOString(),
+            actor: e.actor,
+            kind: e.kind,
+            ...(eventTitles[i] ? { title: eventTitles[i] } : {}),
+            text: '',
+            text_truncated: true,
+            full_chars: e.text.length,
+          }))
+          let overheadBytes = Buffer.byteLength(JSON.stringify(baseShells), 'utf8')
+          if (overheadBytes > eventsBudgetBytes && slicedEvents.length > 0) {
+            const titleCapBytes = Math.max(40, Math.floor((eventsBudgetBytes - slicedEvents.length * 140) / slicedEvents.length))
+            for (let i = 0; i < eventTitles.length; i++) {
+              if (eventTitles[i]) {
+                eventTitles[i] = clipJsonUtf8(eventTitles[i]!, TITLE_MAX_CHARS, titleCapBytes).text
+                baseShells[i] = { ...baseShells[i]!, title: eventTitles[i] }
+              }
+            }
+            overheadBytes = Buffer.byteLength(JSON.stringify(baseShells), 'utf8')
+          }
+          const textBudgetTotal = Math.max(0, eventsBudgetBytes - overheadBytes)
+          // Water-filling byte allocation across events without a hardcoded 600B floor so full windows fit in DRILLDOWN_CAP.
+          const rawTextBytes = slicedEvents.map((e) => {
+            const capped = e.text.length <= LIMITS.extract.eventChars ? e.text : e.text.slice(0, LIMITS.extract.eventChars)
+            return Buffer.byteLength(JSON.stringify(capped), 'utf8') - 2
+          })
+          const order = slicedEvents.map((_e, i) => i).sort((a, b) => rawTextBytes[a]! - rawTextBytes[b]!)
+          const perEventByteCap = new Array<number>(slicedEvents.length).fill(0)
+          let remainingBudget = textBudgetTotal
+          let remainingCount = slicedEvents.length
+          for (const idx of order) {
+            const share = remainingCount > 0 ? Math.floor(remainingBudget / remainingCount) : 0
+            const alloc = Math.min(rawTextBytes[idx]!, share)
+            perEventByteCap[idx] = alloc
+            remainingBudget -= alloc
+            remainingCount--
+          }
+          const formattedEvents = slicedEvents.map((e, i) => {
+            const clipped = clipJsonUtf8(e.text, LIMITS.extract.eventChars, perEventByteCap[i] ?? 0)
+            return {
+              id: e.external_id,
+              at: new Date(e.occurred_at).toISOString(),
+              actor: e.actor,
+              kind: e.kind,
+              ...(eventTitles[i] ? { title: eventTitles[i] } : {}),
+              text: clipped.text,
+              ...(clipped.truncated ? { text_truncated: true, full_chars: e.text.length } : {}),
+            }
+          })
+          return {
+            ...wrapperShell,
+            events: formattedEvents,
           }
         }, DRILLDOWN_CAP),
       t('source_query', 'Search events of one source, or up to 20 sources at once with `sources` (bounded, only what the user allowed the platform to keep). Newest first; pass `cursor` (from `nextCursor`) to page further back. Read-only.', 'read',
@@ -783,7 +829,7 @@ export class ToolRouter {
               kind: r.kind,
               at: new Date(r.occurred_at).toISOString(),
               actor: r.actor,
-              ...(r.title ? { title: r.title.slice(0, 200) } : {}),
+              ...(r.title ? { title: r.title.slice(0, 500) } : {}),
               text: r.text.slice(0, LIMITS.extract.eventChars),
             })),
             DRILLDOWN_CAP - 1_024,
@@ -864,6 +910,7 @@ export class ToolRouter {
           const monitorSupervisor = this.hub.botOrg
             ? await this.hub.botOrg.resolveSupervisorWakeTarget(monitorAgentId).catch(() => null)
             : null
+          const batchLatestRev = new Map<string, { base: number; next: number }>()
           for (const c of r.inserted) {
             if (c.kind === 'task') {
               emitTaskCandidate(this.d.events, c, src?.name, { targetAgentId: monitorSupervisor })
@@ -883,7 +930,11 @@ export class ToolRouter {
             }
             const level = resolveLevel(policy, facts, autoToday + autoApplied)
             if (level.level === 'auto_append' || level.level === 'auto_all') {
-              const applied = await applyCandidate({ db: this.hub.db, ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}), emit, now: this.now }, row)
+              const applied = await applyCandidate(
+                { db: this.hub.db, ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}), emit, now: this.now },
+                row,
+                { batchLatestRev },
+              )
               if (applied.ok) {
                 const appliedAt = this.now()
                 await markCandidate(this.hub.db, row.id, { status: 'applied', by: 'system', changesetId: applied.changesetId, reason: `${level.level} 自动写入` }, appliedAt)
@@ -5666,13 +5717,91 @@ export class ToolRouter {
     return { bodies, revisions }
   }
 
-  private inferCurrentPack(docs: Readonly<Record<string, string | undefined>>): PackId {
+  private static parsePackFromFrontmatter(body: string | undefined): PackId | undefined {
+    if (!body) return undefined
+    const norm = body.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
+    if (!norm.startsWith('---\n')) return undefined
+    const endIdx = norm.indexOf('\n---', 4)
+    if (endIdx < 0) return undefined
+    const fm = norm.slice(4, endIdx)
+    const m = /^pack\s*:\s*['"]?([a-z0-9_-]+)['"]?\s*(?:#.*)?$/im.exec(fm)
+    const id = m?.[1]?.toLowerCase()
+    return id && packById(id) ? (id as PackId) : undefined
+  }
+
+  private static parsePackFromChangesetDescription(description: string | null | undefined): PackId | undefined {
+    if (!description) return undefined
+    const m = /^(?:pack_reset\s+([a-z0-9_-]+)\b|User confirmed starter pack \(([a-z0-9_-]+)\b)/i.exec(description.trim())
+    const id = (m?.[1] ?? m?.[2])?.toLowerCase()
+    return id && packById(id) ? (id as PackId) : undefined
+  }
+
+  private async readPersistedPackId(): Promise<PackId | undefined> {
+    const [csRes, auditRes] = await Promise.all([
+      this.hub.db.query<{ description: string; created_at: number | string }>(
+        `SELECT description, created_at
+           FROM changesets
+          WHERE reverted_at IS NULL
+            AND (description LIKE 'pack_reset %' OR description LIKE 'User confirmed starter pack (%')
+          ORDER BY created_at DESC, id DESC
+          LIMIT 1`,
+      ),
+      this.hub.db.query<{ target_id: string | null; at: number | string }>(
+        `SELECT a.target_id, a.at
+           FROM audit_log a
+           LEFT JOIN changesets c ON c.id = a.details->>'changesetId'
+          WHERE a.action = 'pack.active.set'
+            AND (a.details->>'changesetId' IS NULL OR c.reverted_at IS NULL)
+          ORDER BY a.at DESC, a.id DESC
+          LIMIT 1`,
+      ),
+    ])
+    const csRow = csRes.rows[0]
+    const csPack = ToolRouter.parsePackFromChangesetDescription(csRow?.description)
+    const csAt = csPack ? Number(csRow?.created_at ?? 0) : -1
+
+    const auditRow = auditRes.rows[0]
+    const rawAuditPack = auditRow?.target_id?.trim().toLowerCase()
+    const auditPack = rawAuditPack && packById(rawAuditPack) ? (rawAuditPack as PackId) : undefined
+    const auditAt = auditPack ? Number(auditRow?.at ?? 0) : -1
+
+    if (auditPack && auditAt >= csAt) return auditPack
+    if (csPack) return csPack
+    return undefined
+  }
+
+  private async persistActivePackId(packId: PackId, opts: { scope: ResetScope; changesetId?: string | undefined }): Promise<void> {
+    await this.hub.db.query(
+      `INSERT INTO audit_log (at, actor_kind, actor_id, action, target_kind, target_id, details)
+       VALUES ($1, 'system', 'chief', 'pack.active.set', 'pack', $2, $3::jsonb)`,
+      [
+        this.now(),
+        packId,
+        JSON.stringify({
+          scope: opts.scope,
+          ...(opts.changesetId !== undefined ? { changesetId: opts.changesetId } : {}),
+        }),
+      ],
+    )
+  }
+
+  private inferCurrentPack(docs: Readonly<Record<string, string | undefined>>, persistedPack?: PackId): PackId {
+    const fmPack = ToolRouter.parsePackFromFrontmatter(docs['system/home'])
+    if (fmPack) return fmPack
+    if (persistedPack) return persistedPack
     const norm = (s: string | undefined): string => (s ?? '').replace(/\r\n?/g, '\n').replace(/\s+$/, '')
     const home = norm(docs['system/home'])
     if (home) {
+      const stripCreated = (s: string): string => s.replace(/^created:\s*\d{4}-\d{2}-\d{2}\s*$/m, 'created: <date>')
+      const homeNoDate = stripCreated(home)
       for (const id of PACK_IDS) {
         const p = packById(id)
-        if (p && (home === norm(p.home.zh) || home === norm(p.home.en))) return id
+        if (
+          p && (
+            home === norm(p.home.zh) || home === norm(p.home.en) ||
+            homeNoDate === stripCreated(norm(p.home.zh)) || homeNoDate === stripCreated(norm(p.home.en))
+          )
+        ) return id
       }
     }
     if (docs['courses/timetable'] !== undefined || docs['courses/assignments'] !== undefined) return 'student'
@@ -5683,15 +5812,15 @@ export class ToolRouter {
 
   private async packListCall(c: Ctx, a: { lang: 'zh' | 'en' }): Promise<Record<string, unknown>> {
     void c
-    const { bodies } = await this.loadVaultDocsMap()
-    const current = this.inferCurrentPack(bodies)
+    const [{ bodies }, persistedPack] = await Promise.all([this.loadVaultDocsMap(), this.readPersistedPackId()])
+    const current = this.inferCurrentPack(bodies, persistedPack)
     return { current, packs: packList(a.lang, current) }
   }
 
   private async packDiffCall(c: Ctx, a: { pack?: string; lang: 'zh' | 'en' }): Promise<Record<string, unknown>> {
     void c
-    const { bodies } = await this.loadVaultDocsMap()
-    const targetPack = a.pack ?? this.inferCurrentPack(bodies)
+    const [{ bodies }, persistedPack] = await Promise.all([this.loadVaultDocsMap(), this.readPersistedPackId()])
+    const targetPack = a.pack ?? this.inferCurrentPack(bodies, persistedPack)
     if (!packById(targetPack)) throw new ProtocolError('E_PACK_UNKNOWN', `unknown starter pack: ${targetPack}`, { pack: targetPack, known: [...PACK_IDS] })
     return { pack: targetPack, lang: a.lang, entries: diffAgainstPack(targetPack, bodies, a.lang) }
   }
@@ -5705,18 +5834,19 @@ export class ToolRouter {
     request_id?: string
   }): Promise<Record<string, unknown>> {
     return this.idem(c, a.request_id, a, async () => {
-      const { bodies, revisions } = await this.loadVaultDocsMap()
-      const currentPack = this.inferCurrentPack(bodies)
+      const [{ bodies, revisions }, persistedPack] = await Promise.all([this.loadVaultDocsMap(), this.readPersistedPackId()])
+      const currentPack = this.inferCurrentPack(bodies, persistedPack)
       const targetPack = a.pack ?? currentPack
       if (!packById(targetPack)) throw new ProtocolError('E_PACK_UNKNOWN', `unknown starter pack: ${targetPack}`, { pack: targetPack, known: [...PACK_IDS] })
-      if (targetPack !== currentPack && a.scope !== 'all-pack-docs') {
-        throw new ProtocolError('E_PACK_SCOPE', `switching from "${currentPack}" to "${targetPack}" requires scope="all-pack-docs"`, { current: currentPack, target: targetPack, scope: a.scope })
+      const resolvedTargetPack = targetPack as PackId
+      if (resolvedTargetPack !== currentPack && a.scope !== 'all-pack-docs') {
+        throw new ProtocolError('E_PACK_SCOPE', `switching from "${currentPack}" to "${resolvedTargetPack}" requires scope="all-pack-docs"`, { current: currentPack, target: resolvedTargetPack, scope: a.scope })
       }
-      const plan = resetPlan(targetPack, a.scope, bodies, a.lang, { overwriteStarter: a.overwrite_starter })
+      const plan = resetPlan(resolvedTargetPack, a.scope, bodies, a.lang, { overwriteStarter: a.overwrite_starter })
       if (!a.confirm) {
         return {
           dry_run: true,
-          pack: targetPack,
+          pack: resolvedTargetPack,
           scope: a.scope,
           writes: plan.writes.map(({ path, kind, status, added, removed }) => ({ path, kind, status, added, removed })),
           unchanged: plan.unchanged,
@@ -5725,7 +5855,8 @@ export class ToolRouter {
         }
       }
       if (plan.writes.length === 0) {
-        return { ok: true, pack: targetPack, scope: a.scope, written: [], unchanged: plan.unchanged, kept_starter: plan.keptStarter }
+        await this.persistActivePackId(resolvedTargetPack, { scope: a.scope })
+        return { ok: true, pack: resolvedTargetPack, scope: a.scope, written: [], unchanged: plan.unchanged, kept_starter: plan.keptStarter }
       }
       const approvals = new ApprovalStore(this.now)
       const { token } = approvals.mint(SYSTEM_SESSION, plan.writes.map((w) => ({ path: w.path, body: w.body })))
@@ -5733,7 +5864,7 @@ export class ToolRouter {
         session: SYSTEM_SESSION,
         lang: a.lang,
         source: 'human',
-        description: `pack_reset ${targetPack} ${a.scope}`,
+        description: `pack_reset ${resolvedTargetPack} ${a.scope}`,
         approvalToken: token,
         writes: plan.writes.map((w) => ({ path: w.path, body: w.body, base_revision: revisions.get(w.path) ?? 0 })),
       }, {
@@ -5746,9 +5877,10 @@ export class ToolRouter {
       if (!res.ok) {
         throw new ProtocolError(res.code as ErrorCode, `pack_reset commit failed: ${res.code}`, { issues: res.issues as unknown as JsonValue })
       }
+      await this.persistActivePackId(resolvedTargetPack, { scope: a.scope, changesetId: res.changeset_id })
       return {
         ok: true,
-        pack: targetPack,
+        pack: resolvedTargetPack,
         scope: a.scope,
         written: plan.writes.map((w) => w.path),
         unchanged: plan.unchanged,

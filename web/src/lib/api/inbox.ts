@@ -16,7 +16,7 @@ import type { AgentQuestion, ApprovalOption } from '../agentEvents'
 import { ApiError, isApiError } from './client'
 import { hubClient } from './index'
 import { useHub } from './hub'
-import { AnswerTracker, IDLE, submitAnswer, type AnswerPayload, type AnswerState } from './answers'
+import { AnswerTracker, IDLE, submitAnswer, type AnswerPayload, type AnswerReplyDelivery, type AnswerResult, type AnswerState } from './answers'
 import { clientStream } from './clientStream'
 
 export const INBOX_POLL_MS = 12_000
@@ -257,51 +257,82 @@ export function useLiveInbox(): LiveInbox {
 
 /* ---------------- answering from the inbox ---------------- */
 
+export interface InboxAnswerMeta {
+  reply?: AnswerReplyDelivery
+}
+
 export interface InboxAnswers {
   /** Answer state of one pending item (request ids are only unique within a session, so the key is session + request). */
   stateOf(item: Pick<InboxPending, 'sessionId' | 'requestId'>): AnswerState
-  submit(item: InboxPending, p: AnswerPayload): Promise<void>
+  submit(item: InboxPending, p: AnswerPayload): Promise<AnswerResult | null>
   /** Refetch the list and report whether the request is still pending (hub truth, not the local ack). */
   recheck(item: InboxPending): Promise<boolean>
 }
 
-/**
- * Answer one inbox item through the same per-session answer API the chat dock uses, with the same idempotency rules.
- * `onAnswered` fires only after the hub acks (202) — the caller hides the item and refreshes the list.
- */
-export function useInboxAnswers(onAnswered: (item: InboxPending) => void): InboxAnswers {
-  const tracker = useRef(new AnswerTracker())
+/** Pure controller backing `useInboxAnswers`, testable directly without React. */
+export function createInboxAnswerController(opts: {
+  client: Pick<typeof hubClient, 'post' | 'get'>
+  onAnswered: (item: InboxPending, meta?: InboxAnswerMeta) => void
+  onChange?: () => void
+  tracker?: AnswerTracker
+}): InboxAnswers {
+  const tr = opts.tracker ?? new AnswerTracker()
   const keyOf = (item: Pick<InboxPending, 'sessionId' | 'requestId'>) => `${item.sessionId}\u0000${item.requestId}`
-  const [, bump] = useState(0)
-  const answeredRef = useRef(onAnswered); answeredRef.current = onAnswered
+  const bump = () => opts.onChange?.()
 
-  const submit = useCallback(async (item: InboxPending, p: AnswerPayload) => {
-    const tr = tracker.current
+  const submit = async (item: InboxPending, p: AnswerPayload): Promise<AnswerResult | null> => {
     const k = keyOf(item)
     const b = tr.begin(k, p)
-    if (b.duplicate) return
-    bump((n) => n + 1)
+    if (b.duplicate) return null
+    bump()
+    let out: AnswerResult | null = null
     try {
-      const r = await submitAnswer(hubClient, item.sessionId, item.requestId, p, b.key)
-      if (r.accepted) { tr.ack(k); answeredRef.current(item) } else tr.fail(k, new ApiError('E_CONFLICT', 'the device no longer has this request', 409))
-    } catch (e) { tr.fail(k, e) }
-    bump((n) => n + 1)
-  }, [])
+      const r = await submitAnswer(opts.client, item.sessionId, item.requestId, p, b.key)
+      if (r.accepted) {
+        tr.ack(k, r.reply)
+        out = r
+        opts.onAnswered(item, r.reply ? { reply: r.reply } : undefined)
+      } else {
+        tr.fail(k, new ApiError('E_CONFLICT', 'the device no longer has this request', 409))
+      }
+    } catch (e) {
+      tr.fail(k, e)
+    }
+    bump()
+    return out
+  }
 
-  const recheck = useCallback(async (item: InboxPending): Promise<boolean> => {
-    const tr = tracker.current
+  const recheck = async (item: InboxPending): Promise<boolean> => {
     const k = keyOf(item)
-    tr.recheck(k); bump((n) => n + 1)
+    tr.recheck(k); bump()
     let still = true
     try {
-      const r = await hubClient.get<unknown>(`/api/v1/inbox?limit=${INBOX_LIMIT}`)
+      const r = await opts.client.get<unknown>(`/api/v1/inbox?limit=${INBOX_LIMIT}`)
       const list = parseInbox(r)
       still = list.some((i) => i.requestId === item.requestId && i.sessionId === item.sessionId)
-      if (!still) answeredRef.current(item)
+      if (!still) opts.onAnswered(item)
     } catch { still = true }
-    tr.rechecked(k, still); bump((n) => n + 1)
+    tr.rechecked(k, still); bump()
     return still
-  }, [])
+  }
 
-  return { stateOf: (item) => tracker.current.get(keyOf(item)) ?? IDLE, submit, recheck }
+  return { stateOf: (item) => tr.get(keyOf(item)) ?? IDLE, submit, recheck }
+}
+
+/**
+ * Answer one inbox item through the same per-session answer API the chat dock uses, with the same idempotency rules.
+ * `onAnswered` fires only after the hub acks (202) — receiving `{ reply }` so the UI can warn when `reply === 'failed'`.
+ */
+export function useInboxAnswers(onAnswered: (item: InboxPending, meta?: InboxAnswerMeta) => void): InboxAnswers {
+  const [, bump] = useState(0)
+  const answeredRef = useRef(onAnswered); answeredRef.current = onAnswered
+  const ctrlRef = useRef<InboxAnswers | null>(null)
+  if (!ctrlRef.current) {
+    ctrlRef.current = createInboxAnswerController({
+      client: hubClient,
+      onAnswered: (item, meta) => answeredRef.current(item, meta),
+      onChange: () => bump((n) => n + 1),
+    })
+  }
+  return ctrlRef.current
 }

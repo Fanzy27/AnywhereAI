@@ -771,8 +771,8 @@ export async function movePath(input: MoveInput, deps: DocDeps): Promise<MoveRes
       const targetAncestors = [...new Set(folderMoves.flatMap((fm) => ancestorDirs(fm.to)))].sort()
       if (targetAncestors.length > 0) {
         await c.query(
-          'INSERT INTO document_folders (path, created_at, updated_at) SELECT d, $2, $2 FROM unnest($1::text[]) AS d ON CONFLICT (path) DO NOTHING',
-          [targetAncestors, now],
+          'INSERT INTO document_folders (path, created_at, updated_at, changeset_id) SELECT d, $2, $2, $3 FROM unnest($1::text[]) AS d ON CONFLICT (path) DO NOTHING',
+          [targetAncestors, now, csId ?? null],
         )
       }
     }

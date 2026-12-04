@@ -26,15 +26,37 @@ export interface PushTestResult {
   results: { id: string; ok: boolean; status?: number; error?: string }[]
 }
 
+function isNativePushShell(): boolean {
+  if (typeof window === 'undefined') return false
+  const w = window as unknown as {
+    aaNative?: unknown
+    aaDevice?: unknown
+    aaShell?: unknown
+    Capacitor?: { isNativePlatform?: () => boolean }
+  }
+  return Boolean(w.aaNative || w.aaDevice || w.aaShell || w.Capacitor?.isNativePlatform?.())
+}
+
+function getNotificationApi(): typeof Notification | undefined {
+  if (typeof Notification !== 'undefined') return Notification
+  if (typeof window !== 'undefined') {
+    const winNotif = (window as unknown as { Notification?: typeof Notification }).Notification
+    if (typeof winNotif !== 'undefined') return winNotif
+  }
+  return undefined
+}
+
 export function isWebPushSupported(): boolean {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') return false
-  if (window.aaNative || window.Capacitor?.isNativePlatform?.()) return false
-  return 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window
+  if (isNativePushShell()) return false
+  return 'serviceWorker' in navigator
+    && typeof (window as unknown as { PushManager?: unknown }).PushManager !== 'undefined'
+    && typeof getNotificationApi() !== 'undefined'
 }
 
 export function isIosSafariInstallRequired(): boolean {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') return false
-  if (window.aaNative || window.Capacitor?.isNativePlatform?.()) return false
+  if (isNativePushShell()) return false
   const ua = navigator.userAgent
   const ios = /iPhone|iPad|iPod/i.test(ua)
   const standalone = (window.navigator as unknown as { standalone?: boolean }).standalone === true
@@ -52,9 +74,11 @@ export function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuf
   return out
 }
 
-export function arrayBufferToBase64Url(buf: ArrayBuffer | null): string {
+export function arrayBufferToBase64Url(buf: ArrayBuffer | ArrayBufferView | null | undefined): string {
   if (!buf) return ''
-  const bytes = new Uint8Array(buf)
+  const bytes = ArrayBuffer.isView(buf)
+    ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+    : new Uint8Array(buf)
   let bin = ''
   for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]!)
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
@@ -118,7 +142,9 @@ export async function syncExistingWebPushSubscription(): Promise<void> {
 
 export async function subscribeWebPush(opts: { label?: string; kinds?: Record<string, boolean> } = {}): Promise<{ subscription: PushSubscriptionView; endpointHash: string }> {
   if (!isWebPushSupported()) throw new Error('E_PUSH_UNSUPPORTED')
-  const perm = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission()
+  const notifApi = getNotificationApi()
+  if (!notifApi) throw new Error('E_PUSH_UNSUPPORTED')
+  const perm = notifApi.permission === 'granted' ? 'granted' : await notifApi.requestPermission()
   if (perm !== 'granted') throw new Error('E_PUSH_DENIED')
 
   const reg = await registerServiceWorker()
@@ -126,8 +152,16 @@ export async function subscribeWebPush(opts: { label?: string; kinds?: Record<st
   await navigator.serviceWorker.ready.catch(() => reg)
 
   const { publicKey } = await hubClient.get<{ publicKey: string }>('/api/v1/push/vapid-public-key')
-  const appServerKey = urlBase64ToUint8Array(publicKey)
+  const expectedKey = publicKey.trim().replace(/=+$/, '')
+  const appServerKey = urlBase64ToUint8Array(expectedKey)
   let sub = await reg.pushManager.getSubscription()
+  if (sub) {
+    const existingKey = arrayBufferToBase64Url(sub.options?.applicationServerKey ?? null)
+    if (existingKey !== expectedKey) {
+      try { await sub.unsubscribe() } catch { /* best-effort before resubscribing with rotated VAPID key */ }
+      sub = null
+    }
+  }
   if (!sub) {
     sub = await reg.pushManager.subscribe({
       userVisibleOnly: true,

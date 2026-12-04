@@ -1,7 +1,8 @@
 /** Settings > Data & privacy: Hub attachment auto-cleanup, real storage locations (desktop bridge), honest document zones, and Obsidian import. */
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { RefreshCw } from '../../ui/icons'
 import { BrandIcon, Button, Card, Pill, SectionHeader } from '../../ui'
+import { createImeGuard, isImeEvent } from '../../ui/ime'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { useHub, useLiveMode } from '../../lib/api'
@@ -45,6 +46,7 @@ export function DataPrivacy() {
   const [attError, setAttError] = useState(false)
   const [attSaving, setAttSaving] = useState(false)
   const [customDays, setCustomDays] = useState('3')
+  const customDaysImeRef = useRef(createImeGuard())
 
   const loadAttSettings = useCallback(() => {
     if (!live || !hub) {
@@ -208,7 +210,15 @@ export function DataPrivacy() {
                   value={customDays}
                   disabled={attSaving}
                   onChange={(e) => setCustomDays(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === 'Enter') submitCustomDays() }}
+                  onCompositionStart={(e) => customDaysImeRef.current.onCompositionStart(e.target)}
+                  onCompositionEnd={() => customDaysImeRef.current.onCompositionEnd()}
+                  onBlur={() => customDaysImeRef.current.reset()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !customDaysImeRef.current.shouldIgnore(e) && !isImeEvent(e)) {
+                      e.preventDefault()
+                      submitCustomDays()
+                    }
+                  }}
                 />
                 <span className="settings-hint">{t('settings.data.attachments.customUnit')}</span>
                 <Button

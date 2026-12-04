@@ -31,30 +31,70 @@ const startedAt = Date.now()
 const PROFILE = 'anywhere-chief-preflight'
 const BUNDLES = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'ds-bot']
 const ANCHOR = process.env.AA_DSH_INSTALL_ANCHOR || fileURLToPath(new URL('../package.json', import.meta.url))
-const TIMEOUT_MS = Math.max(10_000, Number(process.env.AA_PREFLIGHT_TIMEOUT_MS || 35_000))
+const DEFAULT_TIMEOUT_MS = 35_000
+const rawTimeout = process.env.AA_PREFLIGHT_TIMEOUT_MS?.trim()
+const parsedTimeout = rawTimeout ? Number(rawTimeout) : NaN
+const TIMEOUT_MS = Math.max(10_000, Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : DEFAULT_TIMEOUT_MS)
 
 const scratch = mkdtempSync(join(tmpdir(), 'aa-chief-preflight-'))
 let runningApp = null
+let cleanupPromise = null
+let terminating = false
 
-const cleanup = async () => {
-  try {
-    if (runningApp && typeof runningApp.stop === 'function') {
-      await Promise.race([runningApp.stop(), new Promise((r) => setTimeout(r, 3000))])
-    } else if (runningApp?.ctx && typeof runningApp.ctx.stop === 'function') {
-      await Promise.race([runningApp.ctx.stop(), new Promise((r) => setTimeout(r, 3000))])
-    }
-  } catch { /* best effort */ }
-  try {
-    rmSync(scratch, { recursive: true, force: true })
-  } catch { /* best effort */ }
+const cleanup = () => {
+  if (cleanupPromise) return cleanupPromise
+  cleanupPromise = (async () => {
+    try {
+      const stopFn = runningApp && typeof runningApp.stop === 'function'
+        ? () => runningApp.stop()
+        : runningApp?.ctx && typeof runningApp.ctx.stop === 'function'
+          ? () => runningApp.ctx.stop()
+          : null
+      if (stopFn) {
+        let stopTimer
+        try {
+          await Promise.race([
+            stopFn(),
+            new Promise((r) => {
+              stopTimer = setTimeout(r, 3000)
+              stopTimer.unref?.()
+            }),
+          ])
+        } finally {
+          clearTimeout(stopTimer)
+        }
+      }
+    } catch { /* best effort */ }
+    try {
+      process.chdir(tmpdir())
+    } catch { /* best effort */ }
+    try {
+      rmSync(scratch, { recursive: true, force: true })
+    } catch { /* best effort */ }
+  })()
+  return cleanupPromise
 }
 
 const hardTimer = setTimeout(async () => {
+  if (terminating) return
+  terminating = true
   console.error(JSON.stringify({ ok: false, code: 'E_CHIEF_PREFLIGHT_TIMEOUT', error: `Chief DSH preflight timed out after ${TIMEOUT_MS}ms` }))
   await cleanup()
   process.exit(1)
 }, TIMEOUT_MS)
 hardTimer.unref?.()
+
+const onSignal = (signal) => {
+  if (terminating) return
+  terminating = true
+  clearTimeout(hardTimer)
+  const exitCode = signal === 'SIGINT' ? 130 : 143
+  void cleanup().finally(() => {
+    process.exit(exitCode)
+  })
+}
+process.once('SIGINT', onSignal)
+process.once('SIGTERM', onSignal)
 
 try {
   const homeDir = join(scratch, 'home')
@@ -143,25 +183,40 @@ try {
       const bots = Object.values(out?.value?.bots ?? {})
       chief = bots.find((b) => b?.name === 'Chief')
       if (chief) {
-        console.log(JSON.stringify({
-          ok: true,
-          chiefId: chief.id,
-          botCount: bots.length,
-          elapsedMs: Date.now() - startedAt,
-        }))
-        clearTimeout(hardTimer)
-        await cleanup()
-        process.exit(0)
+        if (terminating) {
+          await cleanup()
+        } else {
+          terminating = true
+          console.log(JSON.stringify({
+            ok: true,
+            chiefId: chief.id,
+            botCount: bots.length,
+            elapsedMs: Date.now() - startedAt,
+          }))
+          clearTimeout(hardTimer)
+          await cleanup()
+          process.exit(0)
+        }
+        break
       }
     }
+    if (terminating) break
     await new Promise((r) => setTimeout(r, 300))
   }
 
-  throw new Error(`Chief bot did not initialize during preflight: ${lastError ? JSON.stringify(lastError) : 'no Chief bot in state'}`)
-} catch (err) {
-  clearTimeout(hardTimer)
-  const msg = err instanceof Error ? err.message : String(err)
-  console.error(JSON.stringify({ ok: false, code: 'E_CHIEF_PREFLIGHT_FAILED', error: msg }))
+  if (!terminating) {
+    throw new Error(`Chief bot did not initialize during preflight: ${lastError ? JSON.stringify(lastError) : 'no Chief bot in state'}`)
+  }
   await cleanup()
-  process.exit(1)
+} catch (err) {
+  if (terminating) {
+    await cleanup()
+  } else {
+    terminating = true
+    clearTimeout(hardTimer)
+    const msg = err instanceof Error ? err.message : String(err)
+    console.error(JSON.stringify({ ok: false, code: 'E_CHIEF_PREFLIGHT_FAILED', error: msg }))
+    await cleanup()
+    process.exit(1)
+  }
 }

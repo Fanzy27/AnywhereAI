@@ -38,7 +38,8 @@ export function fingerprintOf(requestId: string, p: AnswerPayload): string {
   return JSON.stringify([requestId, p.decision ?? null, p.optionId ?? null, a, p.message ?? null])
 }
 
-export interface AnswerResult { accepted: boolean; key: string }
+export type AnswerReplyDelivery = 'native' | 'message' | 'failed'
+export interface AnswerResult { accepted: boolean; key: string; reply?: AnswerReplyDelivery }
 
 /** POST the answer. A 429 (rejected before any processing) is retried once with the SAME key; every other error propagates. */
 export async function submitAnswer(
@@ -50,8 +51,10 @@ export async function submitAnswer(
   const sleep = o.sleep ?? ((ms) => new Promise<void>((r) => setTimeout(r, ms)))
   for (let attempt = 0; ; attempt++) {
     try {
-      const r = await client.post<{ accepted: boolean }>(path, body, { idempotentRetry: 'safe_status_only', retries: 2 })
-      return { accepted: r.accepted !== false, key }
+      const r = await client.post<{ accepted: boolean; reply?: unknown }>(path, body)
+      const reply: AnswerReplyDelivery | undefined =
+        r?.reply === 'native' || r?.reply === 'message' || r?.reply === 'failed' ? r.reply : undefined
+      return { accepted: r.accepted !== false, key, ...(reply ? { reply } : {}) }
     } catch (e) {
       if (attempt === 0 && isApiError(e) && e.code === 'E_RATE_LIMITED') {
         const d = (e.details as { retryAfterMs?: unknown } | undefined)?.retryAfterMs
@@ -92,12 +95,12 @@ export type AnswerPhase =
   | 'error'       // `kind` says which; `offline`/`failed`/`too_large` re-enable the buttons, the others keep them disabled
   | 'rechecking'  // "Check again" in flight (snapshot refetch)
   | 'still_pending' // after a check the request is still pending: the user may retry (with a NEW key)
-export interface AnswerState { phase: AnswerPhase; key?: string; fingerprint?: string; kind?: AnswerErrorKind; code?: string }
+export interface AnswerState { phase: AnswerPhase; key?: string; fingerprint?: string; kind?: AnswerErrorKind; code?: string; reply?: AnswerReplyDelivery }
 export const IDLE: AnswerState = { phase: 'idle' }
 
 export type AnswerAction =
   | { type: 'click'; key: string; fingerprint: string }
-  | { type: 'ack' }
+  | { type: 'ack'; reply?: AnswerReplyDelivery }
   | { type: 'error'; kind: AnswerErrorKind; code: string }
   | { type: 'recheck' }
   | { type: 'rechecked'; stillPending: boolean }
@@ -105,7 +108,7 @@ export type AnswerAction =
 export function answerReducer(s: AnswerState, a: AnswerAction): AnswerState {
   switch (a.type) {
     case 'click': return s.phase === 'sending' || s.phase === 'rechecking' ? s : { phase: 'sending', key: a.key, fingerprint: a.fingerprint }
-    case 'ack': return s.phase === 'sending' ? { phase: 'acked', ...(s.key ? { key: s.key } : {}), ...(s.fingerprint ? { fingerprint: s.fingerprint } : {}) } : s
+    case 'ack': return s.phase === 'sending' ? { phase: 'acked', ...(s.key ? { key: s.key } : {}), ...(s.fingerprint ? { fingerprint: s.fingerprint } : {}), ...(a.reply ? { reply: a.reply } : {}) } : s
     case 'error': return s.phase === 'sending' ? { phase: 'error', kind: a.kind, code: a.code, ...(s.key ? { key: s.key } : {}), ...(s.fingerprint ? { fingerprint: s.fingerprint } : {}) } : s
     case 'recheck': return s.phase === 'error' || s.phase === 'acked' ? { ...s, phase: 'rechecking' } : s
     case 'rechecked':
@@ -136,7 +139,7 @@ export class AnswerTracker {
     this.set(requestId, answerReducer(cur.phase === 'error' || cur.phase === 'still_pending' ? IDLE : cur, { type: 'click', key, fingerprint: fp }))
     return { duplicate: false, key }
   }
-  ack(requestId: string): AnswerState { return this.set(requestId, answerReducer(this.get(requestId), { type: 'ack' })) }
+  ack(requestId: string, reply?: AnswerReplyDelivery): AnswerState { return this.set(requestId, answerReducer(this.get(requestId), { type: 'ack', ...(reply ? { reply } : {}) })) }
   fail(requestId: string, e: unknown): AnswerState { const c = classifyAnswerError(e); return this.set(requestId, answerReducer(this.get(requestId), { type: 'error', kind: c.kind, code: c.code })) }
   recheck(requestId: string): AnswerState { return this.set(requestId, answerReducer(this.get(requestId), { type: 'recheck' })) }
   rechecked(requestId: string, stillPending: boolean): AnswerState { return this.set(requestId, answerReducer(this.get(requestId), { type: 'rechecked', stillPending })) }

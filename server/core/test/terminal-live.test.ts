@@ -16,7 +16,7 @@ import { resolveLocations } from '../../../node/src/locations/resolve.ts'
 import { createOarAdapter } from '../../../node/src/adapters/oar.ts'
 
 const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
-async function until(fn: () => boolean | Promise<boolean>, label: string) { for (let i = 0; i < 150; i++) { if (await fn()) return; await wait(20) } throw new Error('timeout: ' + label) }
+async function until(fn: () => boolean | Promise<boolean>, label: string) { for (let i = 0; i < 400; i++) { if (await fn()) return; await wait(20) } throw new Error('timeout: ' + label) }
 const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
 
 test('terminal: REST write scope, real device cwd, input/output/resize and disconnect cleanup across sockets', async () => {
@@ -58,13 +58,13 @@ test('terminal: REST write scope, real device cwd, input/output/resize and disco
     const route = `/sessions/${sid}/terminals/${terminalId}`
     assert.equal((await req('GET', route, undefined, readToken)).status, 403)
     const other = await paired('write'); assert.equal((await req('GET', route, undefined, other)).status, 403)
-    const input = { inputId: 'input-test-1', data: "printf 'REAL_SOCKET_PTY\\n'; pwd; stty size; printf x >> socket-once.txt\r" }
+    const input = { inputId: 'input-test-1', data: "printf 'REAL_SOCKET_%s\\n' 'PTY'; pwd; stty size; printf x >> socket-once.txt; printf 'DONE_%s\\n' 'ONCE'\r" }
     assert.equal((await req('POST', route + '/input', input)).status, 200); assert.equal((await req('POST', route + '/input', input)).status, 200)
     let after = 0, output = ''
     await until(async () => {
       const result = await req('GET', route + '?after=' + after); assert.equal(result.status, 200, JSON.stringify(result.body))
       for (const chunk of result.body.chunks as Array<{ seq: number; data: string }>) { assert.ok(chunk.seq > after); after = chunk.seq; output += chunk.data }
-      return output.includes('31 83')
+      return output.includes('31 83') && output.includes('DONE_ONCE')
     }, 'PTY output over real WS and HTTP')
     assert.ok(output.includes('REAL_SOCKET_PTY')); assert.ok(output.includes(cwd)); assert.equal(readFileSync(join(cwd, 'socket-once.txt'), 'utf8'), 'x')
     assert.equal((await req('POST', route + '/resize', { cols: 110, rows: 45 })).status, 200)

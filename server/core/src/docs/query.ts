@@ -6,6 +6,7 @@ import { detectPgvectorReady, vectorLiteral, type EmbeddingClient } from './embe
 
 const likeEscape = (s: string): string => s.replace(/[\\%_]/g, (m) => '\\' + m)
 const HAS_CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
+const HTML_SAFE_BODY_SQL = "CASE WHEN path ~* '\\.html?$' AND fts_tokens <> '' THEN fts_tokens ELSE body END"
 /** Shared SQL predicate restricting queries to documents visible to agents (excludes `sealed/` case-insensitively and `agent_access='none'`). */
 export const AGENT_VISIBLE_DOC_SQL = "agent_access <> 'none' AND LOWER(path) <> 'sealed' AND LOWER(path) NOT LIKE 'sealed/%'"
 export type DocMeta = Omit<DocRow, 'body'>
@@ -142,7 +143,7 @@ async function lexicalSearch(
                LIMIT $${String(ftsArgs.length)}
             )
        SELECT path, revision, lang, rank,
-              ts_headline('simple', CASE WHEN path ~* '\\.html?$' AND fts_tokens <> '' THEN fts_tokens ELSE body END, (SELECT query FROM q), 'MaxWords=24, MinWords=8, ShortWord=0') AS snippet
+              ts_headline('simple', ${HTML_SAFE_BODY_SQL}, (SELECT query FROM q), 'MaxWords=24, MinWords=8, ShortWord=0') AS snippet
          FROM ranked
         ORDER BY rank DESC, path COLLATE "C"`,
       ftsArgs,
@@ -158,14 +159,14 @@ async function lexicalSearch(
   const subFilter = filterClause(1, o)
   const subArgs = [pat, ...subFilter.args, limit]
   let sub = await q.query<{ path: string; revision: number; lang: 'zh' | 'en'; body: string }>(
-    `SELECT path, revision, lang, body FROM documents WHERE (body ILIKE $1 ESCAPE '\\' OR path ILIKE $1 ESCAPE '\\') ${subFilter.sql} ORDER BY path COLLATE "C" LIMIT $${String(subArgs.length)}`,
+    `SELECT path, revision, lang, body FROM documents WHERE (${HTML_SAFE_BODY_SQL} ILIKE $1 ESCAPE '\\' OR path ILIKE $1 ESCAPE '\\') ${subFilter.sql} ORDER BY path COLLATE "C" LIMIT $${String(subArgs.length)}`,
     subArgs,
   )
   if (sub.rows.length === 0) {
     const terms = trimmed.split(/\s+/).filter(Boolean).slice(0, 8)
     if (terms.length >= 2) {
       const termPats = terms.map((t) => '%' + likeEscape(t) + '%')
-      const termPreds = terms.map((_, i) => `(body ILIKE $${String(i + 1)} ESCAPE '\\' OR path ILIKE $${String(i + 1)} ESCAPE '\\')`).join(' AND ')
+      const termPreds = terms.map((_, i) => `(${HTML_SAFE_BODY_SQL} ILIKE $${String(i + 1)} ESCAPE '\\' OR path ILIKE $${String(i + 1)} ESCAPE '\\')`).join(' AND ')
       const multiFilter = filterClause(terms.length, o)
       const multiArgs = [...termPats, ...multiFilter.args, limit]
       sub = await q.query<{ path: string; revision: number; lang: 'zh' | 'en'; body: string }>(

@@ -497,8 +497,8 @@ export async function applyObsidianImport(
     const dirs = [...dirSet].sort()
     await deps.db.tx(async (c) => {
       await c.query(
-        'INSERT INTO document_folders (path, created_at, updated_at) SELECT d, $2, $2 FROM unnest($1::text[]) AS d ON CONFLICT (path) DO NOTHING',
-        [dirs, now],
+        'INSERT INTO document_folders (path, created_at, updated_at, changeset_id) SELECT d, $2, $2, $3 FROM unnest($1::text[]) AS d ON CONFLICT (path) DO NOTHING',
+        [dirs, now, changesetId || null],
       )
     })
   }

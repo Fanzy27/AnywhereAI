@@ -426,6 +426,23 @@ export const docSync = {
     const conflict: ConflictEntry = { path, kind: classify(localBody, hubBody), hubBody, hubRevision: hubBody === undefined ? 0 : revisions.get(path) ?? 0 }
     set({ conflicts: [...(state.conflicts ?? []).filter((c) => c.path !== path), conflict] })
   },
+  /** Update the locally held draft for a conflicted path (e.g. continued typing after clicking "Handle later")
+   *  without committing to the hub or overwriting the remote revision. */
+  updateHeldDraft(path: string, localBody: string): void {
+    const h = host
+    if (docBackend().kind !== 'http' || !h) return
+    if (!state.unsynced.includes(path) && !state.unsyncedConflicts.includes(path) && !state.conflicts?.some((c) => c.path === path)) {
+      return
+    }
+    drafts[path] = localBody
+    h.putLocal(path, localBody)
+    persistUnsynced(state.unsynced)
+    if (state.conflicts?.some((c) => c.path === path)) {
+      set({
+        conflicts: state.conflicts.map((c) => (c.path === path ? { ...c, kind: classify(localBody, c.hubBody) } : c)),
+      })
+    }
+  },
   /** Whether `path` has an unresolved conflict (the live editor pauses autosave until it is settled). */
   hasConflict: (path: string): boolean => !!state.conflicts?.some((c) => c.path === path),
   /** Whether a write of `path` is on its way to the hub right now. */
@@ -563,6 +580,17 @@ export const docSync = {
   async move(from: string, to: string, kind: 'auto' | 'doc' | 'folder' = 'auto'): Promise<MoveOutcome> {
     const b = docBackend()
     if (b.kind !== 'http') return { ok: true, moved: [], movedFolders: [], updatedLinks: [], folders: [], local: true }
+    // Wait for any in-flight writes on `from` or `from/*` before moving so trailing pushes do not race with rename.
+    const cleanFrom = from.replace(/^\/+|\/+$/g, '')
+    const prefix = `${cleanFrom}/`
+    for (;;) {
+      const pending: Promise<void>[] = []
+      for (const [k, p] of chains.entries()) {
+        if (k === from || k === cleanFrom || k.startsWith(prefix)) pending.push(p)
+      }
+      if (pending.length === 0) break
+      await Promise.allSettled(pending)
+    }
     const r = await b.move(from, to, kind)
     if (r.ok) {
       const nextWarnings = { ...state.warnings }

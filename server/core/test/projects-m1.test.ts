@@ -92,6 +92,30 @@ function wireDeviceHandlers(device: TestDevice, opts: { defaultCwd?: string; nex
   return { sessions, opens, configures, sends }
 }
 
+/** Connect a test device and await its background `reconcileDeviceSessionsOnConnect` (including Pass B) so it cannot race with subsequent project creation. */
+async function connectSettled(env: Env, device: TestDevice, deviceId: string): Promise<void> {
+  let resolveDone!: () => void
+  const done = new Promise<void>((resolve) => { resolveDone = resolve })
+  const orig = env.hub.reconcileDeviceSessionsOnConnect.bind(env.hub)
+  env.hub.reconcileDeviceSessionsOnConnect = async (id, opts) => {
+    try {
+      return await orig(id, opts)
+    } finally {
+      if (id === deviceId) {
+        env.hub.reconcileDeviceSessionsOnConnect = orig
+        resolveDone()
+      }
+    }
+  }
+  try {
+    await device.connect()
+  } catch (err) {
+    env.hub.reconcileDeviceSessionsOnConnect = orig
+    throw err
+  }
+  await done
+}
+
 describe('projects M1: paths unit tests', () => {
   test('normalizeProjectPath handles POSIX, Windows drive, UNC, and rejects invalid inputs', () => {
     assert.equal(normalizeProjectPath('/work/app///sub/'), '/work/app/sub')
@@ -825,7 +849,7 @@ describe('projects M1: migration, CRUD, attribution, execution lock, bot & board
       const execDev = new TestDevice(env, execPair.token, 'exec-atomic')
       execDev.agents = [cliDecl('claude', 'Claude')]
       wireDeviceHandlers(execDev)
-      await execDev.connect()
+      await connectSettled(env, execDev, execPair.deviceId)
 
       await execDev.upsertSession('ses_atomic_pre', { agentId: 'claude', cwd: '/work/atomic-fail/sub' })
 
@@ -861,7 +885,7 @@ describe('projects M1: migration, CRUD, attribution, execution lock, bot & board
       const hostDev = new TestDevice(env, hostPair.token, 'host-atomic')
       hostDev.agents = [superDecl('chief', 'Anywhere')]
       wireDeviceHandlers(hostDev, { nextBotId: () => 'bot_atomic_1' })
-      await hostDev.connect()
+      await connectSettled(env, hostDev, hostPair.deviceId)
 
       const retryRes = await env.http('POST', '/api/v1/projects', {
         body: {
@@ -1665,7 +1689,7 @@ describe('projects M1: migration, CRUD, attribution, execution lock, bot & board
         cliDecl('codex', 'Codex'),
       ]
       wireDeviceHandlers(macDev)
-      await macDev.connect()
+      await connectSettled(env, macDev, macPair.deviceId)
       await macDev.upsertSession('ses_anywhere_existing', { agentId: 'codex', cwd: '/Users/alice/data/AnywhereAI' })
 
       // Before Super Agent host is online, enableBot returns E_NO_AGENT with reason=no_bot_host
@@ -1700,7 +1724,7 @@ describe('projects M1: migration, CRUD, attribution, execution lock, bot & board
         botCreatePayloads.push(p)
         return origCreate(p)
       })
-      await chiefDev.connect()
+      await connectSettled(env, chiefDev, chiefPair.deviceId)
 
       // Now creating the exact project (even with execution agent Codex defaultModel/defaultEffort) succeeds cleanly
       // and must NOT forward Codex's model/effort to DS-Bot node.bot.create

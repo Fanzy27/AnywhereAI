@@ -483,7 +483,7 @@ export function Inline({ text, ctx }: { text: string; ctx: MdCtx }): ReactNode {
       const alias = sepMatch ? inner.slice(sepMatch.index + sepMatch[0].length).trim() : undefined
       const workerId = normalizeWorkerTarget(rawTarget)
       if (workerId !== undefined) {
-        const label = alias || '查看工作过程'
+        const label = alias || t('docs.worker.viewProcess')
         parts.push(
           <button
             key={key}

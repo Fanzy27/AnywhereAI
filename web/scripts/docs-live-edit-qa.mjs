@@ -1,26 +1,67 @@
-// Live (in-place) document editing — real-browser QA. Production dist served statically, isolated Chrome.
-//   Part 1 (demo mode, 1440×900): click a block → its Markdown source in place, debounced autosave without losing the caret,
+// Live (in-place) document editing — real-browser QA. Launches isolated Vite dev server with VITE_AA_DEMO=1
+// (or serves a demo-enabled dist when AA_QA_STATIC_DEMO=1) and runs isolated headless Chrome.
+//   Part 1 (demo mode `?aa-demo`, 1440×900): click a block → its Markdown source in place, debounced autosave without losing the caret,
 //          headings / lists / todos / code, checkbox toggles, machine comments kept, reload shows the same text, source view,
 //          system documents stay read-only.
-//   Part 2 (390×844 touch): tap to edit, 16px fields (no iOS zoom), no horizontal overflow, a simulated keyboard keeps the caret line visible.
-//   Part 3 (live mode): a real Core with embedded Postgres; one commit per pause in typing, another client's edit is pushed in without
+//   Part 2 (demo mode `?aa-demo`, 390×844 touch): tap to edit, 16px fields (no iOS zoom), no horizontal overflow, a simulated keyboard keeps the caret line visible.
+//   Part 3 (live mode, no `?aa-demo`): a real Core with embedded Postgres; one commit per pause in typing, another client's edit is pushed in without
 //          moving the caret, edits on different lines merge, edits on the same line raise the docSync conflict dialog.
-// Run (from web/, after `npm run build` here and `npm run build` at the repo root):
+// Run (from web/):
 //   AA_BROWSER_TOOLS_MANIFEST=/path/to/playwright-core/package.json node scripts/docs-live-edit-qa.mjs
 import { createRequire } from 'node:module'
+import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
-import { readFileSync } from 'node:fs'
+import { createServer as createNetServer } from 'node:net'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, extname } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { makeEnv, stopShared } from '../../server/core/test/helpers.ts'
-const { chromium } = createRequire(process.env.AA_BROWSER_TOOLS_MANIFEST ?? '/nonexistent/package.json')('playwright-core')
 
-const dist = new URL('../dist', import.meta.url).pathname
-const mime = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json' }
-const server = createServer((req, res) => { const url = new URL(req.url, 'http://x'); const file = join(dist, url.pathname === '/' ? '/index.html' : url.pathname); try { res.setHeader('content-type', mime[extname(file)] ?? 'application/octet-stream'); res.end(readFileSync(file)) } catch { res.writeHead(404); res.end() } })
-await new Promise((r) => server.listen(0, '127.0.0.1', r))
-const base = 'http://127.0.0.1:' + server.address().port
+const pwManifest = process.env.AA_BROWSER_TOOLS_MANIFEST
+  || (existsSync('/tmp/aa-browser-tools/package.json') ? '/tmp/aa-browser-tools/package.json' : '/nonexistent/package.json')
+const { chromium } = createRequire(pwManifest)('playwright-core')
+
+async function startWebServer() {
+  if (process.env.AA_QA_STATIC_DEMO === '1') {
+    const dist = fileURLToPath(new URL('../dist', import.meta.url))
+    const mime = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json' }
+    const server = createServer((req, res) => { const url = new URL(req.url, 'http://x'); const file = join(dist, url.pathname === '/' ? '/index.html' : url.pathname); try { res.setHeader('content-type', mime[extname(file)] ?? 'application/octet-stream'); res.end(readFileSync(file)) } catch { res.writeHead(404); res.end() } })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    return { base: 'http://127.0.0.1:' + server.address().port, stop: () => new Promise((r) => server.close(r)) }
+  }
+  const port = await new Promise((res) => { const s = createNetServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)) }) })
+  const webRoot = fileURLToPath(new URL('..', import.meta.url))
+  const viteBin = createRequire(import.meta.url).resolve('vite/bin/vite.js')
+  const vite = spawn(process.execPath, [viteBin, '--host', '127.0.0.1', '--port', String(port), '--strictPort'], {
+    cwd: webRoot,
+    env: { ...process.env, VITE_AA_DEMO: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let errOut = ''
+  vite.stderr.on('data', (d) => { errOut += d })
+  const base = `http://127.0.0.1:${port}`
+  const stop = async () => {
+    if (vite.exitCode === null) {
+      vite.kill('SIGTERM')
+      await new Promise((r) => { vite.once('exit', r); setTimeout(r, 5000) })
+    }
+  }
+  const deadline = Date.now() + 25_000
+  while (Date.now() < deadline) {
+    if (vite.exitCode !== null) throw new Error('vite exited early: ' + errOut.slice(-400))
+    try {
+      const r = await fetch(base + '/')
+      if (r.ok) return { base, stop }
+    } catch { /* retry */ }
+    await new Promise((r) => setTimeout(r, 150))
+  }
+  await stop()
+  throw new Error('vite dev server timed out: ' + errOut.slice(-400))
+}
+
+const { base, stop: stopServer } = await startWebServer()
 const browser = await chromium.launch({ executablePath: process.env.AA_CHROME_BIN ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true, args: ['--no-proxy-server'] })
 
 const DOC = 'notes/live-qa'
@@ -49,6 +90,7 @@ const clickEnd = async (page, sel, text) => {
 const errors = []
 
 /* ============================== Part 1: desktop, demo mode ============================== */
+try {
 {
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'zh-CN' })
   await ctx.addInitScript(([s, doc, body]) => {
@@ -57,7 +99,7 @@ const errors = []
   }, [SETTINGS, DOC, BODY])
   const page = await ctx.newPage()
   page.on('pageerror', (e) => errors.push(e.message.slice(0, 200)))
-  await page.goto(`${base}/#/docs/${DOC}`, { waitUntil: 'domcontentloaded' })
+  await page.goto(`${base}/?aa-demo#/docs/${DOC}`, { waitUntil: 'domcontentloaded' })
   await page.locator('.docs-live').waitFor({ timeout: 20000 })
 
   await check('the document opens ready to edit: no edit-mode button in front of it', async () => {
@@ -168,7 +210,7 @@ const errors = []
     assert(await page.locator('.docs-p', { hasText: '源码里加的一行' }).count() === 1, 'not rendered back')
   })
   await check('system documents stay read-only and keep the explicit edit + approval flow', async () => {
-    await page.goto(`${base}/#/docs/system/rules`)
+    await page.goto(`${base}/?aa-demo#/docs/system/rules`)
     await page.locator('.docs-live').waitFor({ timeout: 10000 })
     assert(await page.locator('.docs-live.is-readonly').count() === 1, 'system doc is editable in place')
     assert(await page.locator('.docs-live-b').count() === 0, 'system doc blocks are click targets')
@@ -191,7 +233,7 @@ const errors = []
   }, [SETTINGS, DOC, BODY])
   const page = await ctx.newPage()
   page.on('pageerror', (e) => errors.push(e.message.slice(0, 200)))
-  await page.goto(`${base}/#/docs/${DOC}`, { waitUntil: 'domcontentloaded' })
+  await page.goto(`${base}/?aa-demo#/docs/${DOC}`, { waitUntil: 'domcontentloaded' })
   await page.locator('.docs-live').waitFor({ timeout: 20000 })
 
   await check('phone: tap a paragraph to edit; 16px field; no horizontal overflow', async () => {
@@ -296,6 +338,9 @@ try {
 }
 
 await check('no page errors', async () => { assert(errors.length === 0, errors.join(' | ')) })
-await browser.close(); server.close()
+} finally {
+  await browser.close()
+  await stopServer()
+}
 console.log(`\n${results.filter((r) => r.startsWith('PASS')).length}/${results.length} PASS`)
 process.exit(failed ? 1 : 0)

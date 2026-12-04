@@ -111,6 +111,7 @@ contextBridge.exposeInMainWorld('aaSetup', {
   ...Object.fromEntries(['status','disconnect','startLocal','connectRemote','scanAgents','scanSshHosts','configureModel','syncModelToServer','listModels','enableAgents','openAssistant','disconnectAgent','joinRemote','probeServer','provisionServer','pickSshKeyFile','bootstrapStart','bootstrapSend','bootstrapStop','bootstrapSubmitSecret','bootstrapConfirm','bootstrapClose','listCustomAcp','saveCustomAcp','deleteCustomAcp','getInteropPrefs','setInteropPrefs'].map(method => [method, input => call('aa:setup:' + method, input)])),
   onProvisionProgress: (cb) => sub('aa:setup:provision-progress', cb),
   onBootstrapEvent: (cb) => sub('aa:setup:bootstrap-event', cb),
+  onAgentsUpdated: (cb) => sub('aa:setup:agents-updated', cb),
 })
 contextBridge.exposeInMainWorld('aaRemote', Object.fromEntries(['list','probe','add','update','connect','disconnect','disconnectAgent','remove','removeByDeviceId'].map(method => [method, input => call('aa:remote:' + method, input)])))
 // Cache browser secrets and small JSON stores in renderer memory so React `useSyncExternalStore`

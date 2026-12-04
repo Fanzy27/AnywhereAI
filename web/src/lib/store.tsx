@@ -12,7 +12,7 @@ import { appendEvent, applyEventPatch, eventDocPath, isCalendarPath, newCalendar
 import { normalizeExternalPath } from './allFiles'
 import { journalPathOf, newJournalDoc, parseShardPath } from './shard'
 import { buildIndex, defaultProjectOf, docOrder, type DocInfo } from './mdIndex'
-import { getNativeLaunchUrl, onNativeDeepLink, setStatusBarDark } from './native'
+import { getNativeLaunchUrl, onNativeDeepLink, readThemeChromeColor, setStatusBarDark } from './native'
 import { resolveWidgetDeepLink } from './mobileWidgets'
 import { extractConnectCodeFromUrl, setPendingConnectCode, stripConnectParamFromUrl } from './api/join'
 import { cachedLibraryBodies, docSync } from '../features/live/docSync'
@@ -76,7 +76,103 @@ export interface ExternalFile { path: string; body?: string }
 /** The todo fields the detail sheet edits. `undefined` clears a field. */
 export type TodoDetailsPatch = Partial<Pick<TodoItem, 'text' | 'detailDoc' | 'notes' | 'acceptance' | 'links' | 'priority' | 'due' | 'launch'>>
 
-interface Store extends Mock {
+/** Pure in-flight lock tracker for stopAgent / stopSession / stopAll to prevent duplicate concurrent stop requests. */
+export interface StopFlightSnapshot {
+  stoppingAgentIds: ReadonlySet<string>
+  stoppingSessionIds: ReadonlySet<string>
+  stoppingAll: boolean
+}
+
+export function createStopFlightController(onChange?: (snap: StopFlightSnapshot) => void) {
+  const agents = new Set<string>()
+  const sessions = new Set<string>()
+  let all = false
+  const emit = () => onChange?.({
+    stoppingAgentIds: new Set(agents),
+    stoppingSessionIds: new Set(sessions),
+    stoppingAll: all,
+  })
+  return {
+    snapshot(): StopFlightSnapshot {
+      return { stoppingAgentIds: new Set(agents), stoppingSessionIds: new Set(sessions), stoppingAll: all }
+    },
+    runAgent<T>(id: string, fn: () => Promise<T>): Promise<T> | null {
+      if (all || agents.has(id)) return null
+      agents.add(id)
+      emit()
+      let p: Promise<T>
+      try { p = Promise.resolve(fn()) } catch (err) {
+        agents.delete(id)
+        emit()
+        return Promise.reject(err)
+      }
+      return p.finally(() => {
+        agents.delete(id)
+        emit()
+      })
+    },
+    runSession<T>(id: string, fn: () => Promise<T>): Promise<T> | null {
+      if (all || sessions.has(id)) return null
+      sessions.add(id)
+      emit()
+      let p: Promise<T>
+      try { p = Promise.resolve(fn()) } catch (err) {
+        sessions.delete(id)
+        emit()
+        return Promise.reject(err)
+      }
+      return p.finally(() => {
+        sessions.delete(id)
+        emit()
+      })
+    },
+    runAll<T>(fn: () => Promise<T>): Promise<T> | null {
+      if (all) return null
+      all = true
+      emit()
+      let p: Promise<T>
+      try { p = Promise.resolve(fn()) } catch (err) {
+        all = false
+        emit()
+        return Promise.reject(err)
+      }
+      return p.finally(() => {
+        all = false
+        emit()
+      })
+    },
+  }
+}
+
+/** Unified deep-link dispatcher handling both widget routes (`anywhereai://open?...`) and connection codes (`anywhereai://connect?...` / `?connect=`). */
+export function dispatchIncomingDeepLink(
+  rawUrl: string,
+  env: {
+    currentHref: string
+    currentHash: string
+    onboardingDone: boolean
+    setHash: (hash: string) => void
+    replaceUrl?: (cleaned: string) => void
+    onConnectCode?: (code: string) => void
+  },
+): 'widget' | 'connect' | null {
+  const widgetHash = resolveWidgetDeepLink(rawUrl)
+  if (widgetHash) {
+    if (env.currentHash !== widgetHash) env.setHash(widgetHash)
+    return 'widget'
+  }
+  const code = extractConnectCodeFromUrl(rawUrl)
+  if (!code) return null
+  ;(env.onConnectCode ?? setPendingConnectCode)(code)
+  const cleaned = stripConnectParamFromUrl(env.currentHref)
+  if (cleaned !== null) env.replaceUrl?.(cleaned)
+  if (env.onboardingDone && !env.currentHash.startsWith('#/settings/server')) {
+    env.setHash('#/settings/server')
+  }
+  return 'connect'
+}
+
+export interface StoreContextValue extends Mock {
   lang: Lang; setLang: (l: Lang) => void
   theme: ThemePref; setTheme: (t: ThemePref) => void
   accent: AccentId; setAccent: (a: AccentId) => void
@@ -112,6 +208,9 @@ interface Store extends Mock {
   stopAgent: (id: string) => void
   stopSession: (id: string) => void
   stopAll: () => void
+  stoppingAgentIds: ReadonlySet<string>
+  stoppingSessionIds: ReadonlySet<string>
+  stoppingAll: boolean
   addCapture: (text: string) => void
   /** The journal document of `date` (default: today) at its sharded path; created from the daily template when absent. Never builds the path by hand (lib/shard.ts). */
   ensureJournalDoc: (date?: string) => { path: string; created: boolean; undo: () => void }
@@ -146,6 +245,7 @@ interface Store extends Mock {
   online: boolean
 }
 
+type Store = StoreContextValue
 const Ctx = createContext<Store | null>(null)
 export const useStore = () => {
   const s = useContext(Ctx)
@@ -509,12 +609,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const dark = theme === 'dark' || (theme === 'system' && mq.matches)
       document.documentElement.dataset.theme = dark ? 'dark' : 'light'
       applyAccent(accent)
-      setStatusBarDark(dark)
-      const themeMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')
-      if (themeMeta) {
-        if (!dark) themeMeta.content = '#ededed'
-        else themeMeta.content = phoneMq.matches ? '#070708' : '#111115'
-      }
+      setStatusBarDark(dark, readThemeChromeColor(dark, phoneMq.matches))
       document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'
     }
     apply()
@@ -526,27 +621,27 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
   }, [theme, accent, lang])
 
-  // Deep-link / `?connect=` connection code & widget `anywhereai://open?...` handoff (browser URL + Capacitor `appUrlOpen` / `getLaunchUrl`).
+  // Unified deep-link consumer (`?connect=`, `anywhereai://connect?...`, and widget `anywhereai://open?...`) across browser URL, Electron `consumeDeepLink`/`onDeepLink`, and Capacitor `getLaunchUrl`/`appUrlOpen`.
+  const nativeLaunchFetchedRef = useRef(false)
   useEffect(() => {
     const handleUrl = (rawUrl: string) => {
-      const widgetHash = resolveWidgetDeepLink(rawUrl)
-      if (widgetHash) {
-        if (window.location.hash !== widgetHash) window.location.hash = widgetHash
-        return
-      }
-      const code = extractConnectCodeFromUrl(rawUrl)
-      if (!code) return
-      setPendingConnectCode(code)
-      const cleaned = stripConnectParamFromUrl(window.location.href)
-      if (cleaned !== null && typeof window.history?.replaceState === 'function') {
-        window.history.replaceState(null, '', cleaned)
-      }
-      if (getPrefs().onboardingDone && !window.location.hash.startsWith('#/settings/server')) {
-        window.location.hash = '#/settings/server'
-      }
+      dispatchIncomingDeepLink(rawUrl, {
+        currentHref: window.location.href,
+        currentHash: window.location.hash,
+        onboardingDone: getPrefs().onboardingDone,
+        setHash: (hash) => { window.location.hash = hash },
+        replaceUrl: (cleaned) => {
+          if (typeof window.history?.replaceState === 'function') {
+            window.history.replaceState(null, '', cleaned)
+          }
+        },
+      })
     }
     handleUrl(window.location.href)
-    void getNativeLaunchUrl().then((url) => { if (url) handleUrl(url) })
+    if (!nativeLaunchFetchedRef.current) {
+      nativeLaunchFetchedRef.current = true
+      void getNativeLaunchUrl().then((url) => { if (url) handleUrl(url) })
+    }
     const onHash = () => handleUrl(window.location.href)
     window.addEventListener('hashchange', onHash)
     const offNative = onNativeDeepLink(handleUrl)
@@ -718,15 +813,28 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     editDocs([todoEdit(todo, { done, state: done ? 'done' : todo.sessionIds?.length ? 'ready' : 'open' })])
   }, [liveIndex, editDocs, todoEdit])
   const undoSettled = useCallback((id: string) => { settledUndos.current.get(id)?.(); setData((d) => ({ ...d, settled: d.settled.map((s) => (s.id === id ? { ...s, undone: true } : s)) })); toast(tr('toast.undone')) }, [toast, tr])
+  const [stopFlight, setStopFlight] = useState<StopFlightSnapshot>(() => ({
+    stoppingAgentIds: new Set<string>(),
+    stoppingSessionIds: new Set<string>(),
+    stoppingAll: false,
+  }))
+  const stopFlightCtrl = useRef<ReturnType<typeof createStopFlightController> | null>(null)
+  if (!stopFlightCtrl.current) {
+    stopFlightCtrl.current = createStopFlightController((snap) => setStopFlight(snap))
+  }
   const stopAgent = useCallback((id: string) => {
     if (liveRef.current) {
       const ag = liveAgentsRef.current.find((a) => a.id === id)
       const deviceId = ag?.deviceId ?? (id.includes(':') ? id.slice(0, id.indexOf(':')) : undefined)
       const wireId = deviceId ? wireAgentId(deviceId, id) : id
-      void hubClient.post<{ stoppedSessions?: number; failed?: { sessionId: string; code: string }[] }>(
-        `/api/v1/agents/${encodeURIComponent(wireId)}/stop`,
-        { ...(deviceId ? { deviceId } : {}), dropQueue: true },
-      ).then((r) => {
+      const req = stopFlightCtrl.current!.runAgent(id, () =>
+        hubClient.post<{ stoppedSessions?: number; failed?: { sessionId: string; code: string }[] }>(
+          `/api/v1/agents/${encodeURIComponent(wireId)}/stop`,
+          { ...(deviceId ? { deviceId } : {}), dropQueue: true },
+        ),
+      )
+      if (!req) return
+      void req.then((r) => {
         void Promise.all([liveSessions.refresh(), liveTasks.refresh(), liveInbox.refresh()])
         if (r?.failed?.length) {
           const reason = errText(tr, r.failed[0].code)
@@ -745,15 +853,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [liveSessions, liveTasks, liveInbox, toast, tr])
   const stopSession = useCallback((id: string) => {
     if (liveRef.current) {
-      void hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/stop`, { dropQueue: true })
-        .then(() => {
-          void Promise.all([liveSessions.refresh(), liveTasks.refresh(), liveInbox.refresh()])
-          toast(tr('toast.stopped'), { tone: 'ok' })
-        })
-        .catch((e) => {
-          void Promise.all([liveSessions.refresh(), liveTasks.refresh(), liveInbox.refresh()])
-          toast(errText(tr, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
-        })
+      const req = stopFlightCtrl.current!.runSession(id, () =>
+        hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/stop`, { dropQueue: true }),
+      )
+      if (!req) return
+      void req.then(() => {
+        void Promise.all([liveSessions.refresh(), liveTasks.refresh(), liveInbox.refresh()])
+        toast(tr('toast.stopped'), { tone: 'ok' })
+      }).catch((e) => {
+        void Promise.all([liveSessions.refresh(), liveTasks.refresh(), liveInbox.refresh()])
+        toast(errText(tr, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+      })
       return
     }
     setData((d) => {
@@ -766,10 +876,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [liveSessions, liveTasks, liveInbox, toast, tr])
   const stopAll = useCallback(() => {
     if (liveRef.current) {
-      void hubClient.post<{ stoppedSessions?: number; failed?: { sessionId: string; code: string }[] }>(
-        '/api/v1/sessions/stop-all',
-        { dropQueue: true },
-      ).then((r) => {
+      const req = stopFlightCtrl.current!.runAll(() =>
+        hubClient.post<{ stoppedSessions?: number; failed?: { sessionId: string; code: string }[] }>(
+          '/api/v1/sessions/stop-all',
+          { dropQueue: true },
+        ),
+      )
+      if (!req) return
+      void req.then((r) => {
         void Promise.all([liveSessions.refresh(), liveTasks.refresh(), liveInbox.refresh()])
         if (r?.failed?.length) {
           const reason = errText(tr, r.failed[0].code)
@@ -1092,11 +1206,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [live, liveInbox.data, liveExtraction.data, tr])
   const value: Store = useMemo(() => ({
     ...data, docs: visibleDocs, ...(live ? {devices:liveDevices.data,agents:derivedLiveAgents,sessions:liveSessions.data,tasks:mergedLiveTasks,inbox:mergedLiveInbox,chat:[],sources:liveSources.data} : {}), todos, events, lang, setLang, theme, setTheme, accent, setAccent, inboxTotal, approve, reject, batchDecideDemo, snooze, answer, handledIds,
-    toggleTodo, addTodo, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, quietHours, setQuietHours,
+    toggleTodo, addTodo, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, undoSettled, stopAgent, stopSession, stopAll,
+    stoppingAgentIds: stopFlight.stoppingAgentIds, stoppingSessionIds: stopFlight.stoppingSessionIds, stoppingAll: stopFlight.stoppingAll,
+    addCapture, ensureJournalDoc, quietHours, setQuietHours,
     putEvent, putTask, removeTask, documentBodies, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, hydrateDocumentBody: putLocal, syncExternalFiles,
     autoApprove, setAutoApprove: (k, v) => setAuto((a) => ({ ...a, [k]: v })),
     commandOpen, setCommandOpen, captureOpen, setCaptureOpen, toasts, toast, dismissToast, online,
-  }), [live, online, visibleDocs, liveDevices.data,derivedLiveAgents,liveSessions.data,mergedLiveTasks,mergedLiveInbox,liveSources.data,data, todos, events, lang, setLang, theme, setTheme, accent, setAccent, inboxTotal, approve, reject, batchDecideDemo, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, putLocal, syncExternalFiles])
+  }), [live, online, visibleDocs, liveDevices.data,derivedLiveAgents,liveSessions.data,mergedLiveTasks,mergedLiveInbox,liveSources.data,data, todos, events, lang, setLang, theme, setTheme, accent, setAccent, inboxTotal, approve, reject, batchDecideDemo, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, stopFlight, addCapture, ensureJournalDoc, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, putLocal, syncExternalFiles])
 
   return <Ctx.Provider value={value}><I18nProvider lang={lang}>{children}<UnsyncedBanner /><LiveDocDialogs /></I18nProvider></Ctx.Provider>
 }

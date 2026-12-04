@@ -262,12 +262,15 @@ test('docAssets: Bearer-auth blob LRU cache evicts entries >120 and calls URL.re
     revoked.push(u)
     created.delete(u)
   }
-  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+  globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
     const auth = (init?.headers as Record<string, string> | undefined)?.authorization ?? ''
     seenAuthHeaders.push(auth)
+    const rawUrl = typeof url === 'string' ? url : url instanceof URL ? url.href : (url as Request)?.url ?? ''
+    const m = /\/api\/v1\/docs\/assets\/([^?]+)/.exec(rawUrl)
+    const assetPath = m ? decodeURIComponent(m[1]!) : 'assets/pic.png'
     return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
       status: 200,
-      headers: { 'content-type': 'image/png', 'x-doc-asset-path': 'assets/pic.png' },
+      headers: { 'content-type': 'image/png', 'x-doc-asset-path': encodeURIComponent(assetPath) },
     })
   }) as typeof fetch
 

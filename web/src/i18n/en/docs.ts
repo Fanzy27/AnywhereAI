@@ -82,6 +82,7 @@ export default {
   "docs.about.authors": "Recent authors",
   "docs.about.backlinks": "Backlinks",
   "docs.about.reportWorkers": "Report worker traces",
+  "docs.worker.viewProcess": "View work process",
   "docs.about.noBacklinks": "No other document links here yet.",
   "docs.about.history": "Revision history",
   "docs.rev.edited": "Edited and saved by hand",

@@ -4172,27 +4172,43 @@ export class DeviceNode {
   async ask(p: ParamsOf<'node.session.ask'>): Promise<ResultOf<'node.session.ask'>> {
     const t = this.resolveTarget(p.sessionId)
     const adapter = t.agent.adapter
-    const can = { fork: adapter.askSide !== undefined && adapter.capabilities().fork === 'native' && adapter.capabilities().ask.includes('fork'), snapshot: adapter.askSide !== undefined && adapter.capabilities().ask.includes('snapshot') }
-    const hint = [...(can.snapshot ? ['snapshot'] : []), 'digest']
-    if (p.mode === 'digest' || p.mode === 'readonly_resume' || (p.mode === 'fork' && !can.fork) || (p.mode === 'snapshot' && !can.snapshot)) {
+    const caps = adapter.capabilities()
+    const can = {
+      fork: adapter.askSide !== undefined && caps.fork === 'native' && caps.ask.includes('fork'),
+      snapshot: adapter.askSide !== undefined && caps.ask.includes('snapshot'),
+      readonly_resume: adapter.askSide !== undefined && caps.resumeReadonlyVerified === true && caps.ask.includes('readonly_resume'),
+    }
+    const hint = [
+      ...(can.snapshot && p.mode !== 'snapshot' ? ['snapshot'] : []),
+      ...(can.readonly_resume && p.mode !== 'readonly_resume' ? ['readonly_resume'] : []),
+      'digest',
+    ]
+    if (
+      p.mode === 'digest' ||
+      (p.mode === 'fork' && !can.fork) ||
+      (p.mode === 'snapshot' && !can.snapshot) ||
+      (p.mode === 'readonly_resume' && !can.readonly_resume)
+    ) {
       throw new ProtocolError('E_FORK_UNSUPPORTED', `${adapter.kind} cannot serve ask mode '${p.mode}' on this device`, { hint, requested: p.mode } as never)
     }
     if (p.allowTools) throw new ProtocolError('E_VALIDATION', 'side questions never get tools', { field: 'allowTools' } as never)
     const cwd = t.meta.cwd ?? this.o.locations.workspace.path
     const snap = this.snapshotText(p.sessionId, t.recent)
-    if (p.mode === 'fork' && t.meta.engineRef === undefined) throw new ProtocolError('E_NO_ENGINE_REF', 'session has no engine session to fork')
+    if ((p.mode === 'fork' || p.mode === 'readonly_resume') && t.meta.engineRef === undefined) {
+      throw new ProtocolError('E_NO_ENGINE_REF', p.mode === 'fork' ? 'session has no engine session to fork' : 'session has no engine session to resume')
+    }
     // fork boundary: the last COMPLETED turn the adapter session knows; a running turn is never part of the fork
     const lastTurnId = t.rec?.session?.lastTurnId?.()
     const asOf = snap.asOf
     try {
-      const r = await adapter.askSide!({ mode: p.mode as 'fork' | 'snapshot', sessionId: p.sessionId, cwd, engineRef: t.meta.engineRef, lastTurnId, question: p.question, snapshot: snap.text, timeoutMs: p.timeoutMs, maxReplyChars: p.maxReplyChars })
+      const r = await adapter.askSide!({ mode: p.mode as 'fork' | 'snapshot' | 'readonly_resume', sessionId: p.sessionId, cwd, engineRef: t.meta.engineRef, lastTurnId, question: p.question, snapshot: snap.text, timeoutMs: p.timeoutMs, maxReplyChars: p.maxReplyChars })
       return {
         answer: r.text,
         modeUsed: p.mode,
         basedOn: {
           turn: snap.turn,
           asOf,
-          includesInflight: r.includesInflight ?? (p.mode === 'fork' && lastTurnId === undefined && t.rec?.session?.state() === 'running'),
+          includesInflight: r.includesInflight ?? ((p.mode === 'fork' || p.mode === 'readonly_resume') && lastTurnId === undefined && t.rec?.session?.state() === 'running'),
         },
         ...(r.forkRef ? { forkRef: r.forkRef } : {}),
       } as never

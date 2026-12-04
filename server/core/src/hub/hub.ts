@@ -130,7 +130,7 @@ export type AskDegradationReason = 'agent_unsupported' | 'device_offline' | 'for
 
 export interface SessionAskResult {
   sessionId: string
-  modeUsed: 'fork' | 'snapshot' | 'digest'
+  modeUsed: 'fork' | 'snapshot' | 'readonly_resume' | 'digest'
   requestedMode: AskMode | 'auto'
   availableModes: AskMode[]
   answerKind: 'model_answer' | 'retrieved_entries'
@@ -4001,6 +4001,9 @@ export class Hub {
     if (s.worker === true) {
       throw new ProtocolError('E_FORBIDDEN', 'worker sessions do not accept side-channel ask', { sessionId: s.id })
     }
+    if (s.kind === 'ask-fork') {
+      throw new ProtocolError('E_FORBIDDEN', 'ask-fork sessions do not accept side-channel ask', { sessionId: s.id })
+    }
     const mode = input.mode ?? 'auto'
     const timeoutMs = Math.max(1_000, Math.min(600_000, input.timeoutMs ?? 90_000))
     const maxReplyChars = Math.max(100, Math.min(20_000, input.maxReplyChars ?? 2_000))
@@ -4029,13 +4032,20 @@ export class Hub {
     }
 
     const tried: Array<{ mode: string; code: string; message: string }> = []
-    const order: Array<'fork' | 'snapshot' | 'digest'> =
-      mode === 'auto' ? ['fork', 'snapshot', 'digest']
-        : mode === 'digest' ? ['digest']
-          : mode === 'fork' ? ['fork']
-            : ['snapshot', 'digest']
+    let deviceAttemptFailed = false
+    const deadlineMs = Date.now() + timeoutMs
+    const order: Array<'fork' | 'snapshot' | 'readonly_resume' | 'digest'> =
+      mode === 'auto'
+        ? ['fork', 'snapshot', 'digest']
+        : mode === 'digest'
+          ? ['digest']
+          : mode === 'fork'
+            ? ['fork']
+            : mode === 'readonly_resume'
+              ? ['readonly_resume']
+              : ['snapshot', 'digest']
 
-    const buildDegradation = (modeUsed: 'fork' | 'snapshot' | 'digest'): {
+    const buildDegradation = (modeUsed: 'fork' | 'snapshot' | 'readonly_resume' | 'digest'): {
       modelAsked: boolean
       degraded: boolean
       degradationReason: AskDegradationReason | null
@@ -4049,9 +4059,11 @@ export class Hub {
           ? 'device_offline'
           : tried.some((x) => x.code === 'E_ASK_TIMEOUT')
             ? 'timeout'
-            : tried.length > 0
-              ? 'fork_failed'
-              : 'agent_unsupported'
+            : !deviceAttemptFailed && tried.length > 0 && tried.every((x) => x.code === 'E_FORK_UNSUPPORTED')
+              ? 'agent_unsupported'
+              : tried.length > 0
+                ? 'fork_failed'
+                : 'agent_unsupported'
       const degradationNotice = !degraded
         ? null
         : !modelAsked
@@ -4082,6 +4094,10 @@ export class Hub {
         tried.push({ mode: m, code: 'E_FORK_UNSUPPORTED', message: `${m} not supported by this agent` })
         continue
       }
+      if (s.state === 'archived' && mode !== 'fork' && mode !== 'readonly_resume') {
+        tried.push({ mode: m, code: 'E_SESSION_ARCHIVED', message: 'session is archived; using historical digest' })
+        continue
+      }
       if (!online || !s.device_id) {
         if (mode === 'auto') {
           tried.push({ mode: m, code: 'E_DEVICE_OFFLINE', message: 'device is not connected' })
@@ -4089,18 +4105,31 @@ export class Hub {
         }
         throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
       }
+      const remainingMs = deadlineMs - Date.now()
+      if (remainingMs < 1_000 && tried.length > 0 && order.includes('digest')) {
+        if (!tried.some((x) => x.code === 'E_ASK_TIMEOUT')) {
+          tried.push({ mode: m, code: 'E_ASK_TIMEOUT', message: 'the question timed out' })
+        }
+        continue
+      }
+      const attemptTimeoutMs = Math.max(1_000, Math.min(timeoutMs, remainingMs))
       try {
-        // Delegate ephemeral fork / snapshot creation & cleanup atomically to `node.session.ask` so we never leak a
-        // persisted `node.session.fork` thread before `askSide()` creates its own ephemeral read-only fork.
+        // Delegate ephemeral fork / snapshot / readonly_resume creation & cleanup atomically to `node.session.ask`
+        // so we never leak a persisted `node.session.fork` thread before `askSide()` creates its own ephemeral read-only fork.
         const r = await this.callDevice(s.device_id, 'node.session.ask', {
           sessionId: s.id,
           question: input.question,
           mode: m,
-          timeoutMs,
+          timeoutMs: attemptTimeoutMs,
           maxReplyChars,
           allowTools: false,
-        }, timeoutMs + 5_000)
-        const modeUsed = r.modeUsed === 'fork' ? 'fork' : 'snapshot'
+        }, attemptTimeoutMs + 5_000)
+        const modeUsed: 'fork' | 'snapshot' | 'readonly_resume' =
+          r.modeUsed === 'fork'
+            ? 'fork'
+            : r.modeUsed === 'readonly_resume'
+              ? 'readonly_resume'
+              : 'snapshot'
         return {
           sessionId: s.id,
           modeUsed,
@@ -4114,7 +4143,9 @@ export class Hub {
           basedOn: r.basedOn as unknown as Record<string, unknown>,
           disclaimer: modeUsed === 'fork'
             ? 'Answered by a read-only fork at the last completed turn boundary; in-flight work is not visible.'
-            : 'Answered via read-only side question without tools; claims of having executed actions are not trustworthy.',
+            : modeUsed === 'readonly_resume'
+              ? 'Answered by a verified read-only resume without tools; in-flight work is not visible.'
+              : 'Answered via read-only side question without tools; claims of having executed actions are not trustworthy.',
           ...(tried.length > 0 ? { tried, downgradedFrom: tried[0]!.mode } : {}),
         }
       } catch (e) {
@@ -4122,9 +4153,23 @@ export class Hub {
           ? new ProtocolError('E_ASK_TIMEOUT', 'the question timed out', { mode: m })
           : e
         const code = mapped instanceof ProtocolError ? mapped.code : 'E_INTERNAL'
-        if (mode === 'fork' || !(code === 'E_FORK_UNSUPPORTED' || code === 'E_DEVICE_OFFLINE' || code === 'E_ASK_TIMEOUT' || code === 'E_UNSUPPORTED_METHOD' || code === 'E_NO_ENGINE_REF' || code === 'E_AGENT_UNAVAILABLE')) {
+        if (
+          mode === 'fork' ||
+          mode === 'readonly_resume' ||
+          !(
+            code === 'E_FORK_UNSUPPORTED' ||
+            code === 'E_DEVICE_OFFLINE' ||
+            code === 'E_ASK_TIMEOUT' ||
+            code === 'E_UNSUPPORTED_METHOD' ||
+            code === 'E_NO_ENGINE_REF' ||
+            code === 'E_AGENT_UNAVAILABLE' ||
+            code === 'E_SESSION_NOT_FOUND' ||
+            code === 'E_SESSION_ARCHIVED'
+          )
+        ) {
           throw mapped
         }
+        deviceAttemptFailed = true
         tried.push({ mode: m, code, message: mapped instanceof ProtocolError ? mapped.message : 'failed' })
       }
     }

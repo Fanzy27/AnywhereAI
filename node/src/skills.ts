@@ -6,7 +6,7 @@
  * can read, customize, or add Markdown skills in this shared directory without rebuilding the app.
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { basename, dirname, extname, join } from 'node:path'
+import { basename, dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { ResolvedLocations } from './locations/resolve.ts'
 
@@ -46,8 +46,15 @@ export function resolveSharedSkillsDir(
   return join(locations.home.path, 'skills')
 }
 
+const SAFE_SKILL_NAME_RE = /^[A-Za-z0-9._-]+$/
+
+function isSafeSkillName(name: string): boolean {
+  if (!name || name === '.' || name === '..' || name.startsWith('.')) return false
+  return SAFE_SKILL_NAME_RE.test(name)
+}
+
 function parseFrontmatter(raw: string, fallbackName: string): { name: string; description: string; whenToUse: string } {
-  const text = raw.replace(/\r\n?/g, '\n')
+  const text = raw.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
   const match = /^---\n([\s\S]*?)\n---/.exec(text)
   const fm: Record<string, string> = {}
   if (match && match[1] !== undefined) {
@@ -120,12 +127,26 @@ export function ensureSharedSkillsDir(opts: {
   } catch {
     return { skillsDir: opts.skillsDir, seeded }
   }
+  const rootDir = resolve(opts.skillsDir)
+  const rootPrefix = rootDir.endsWith(sep) ? rootDir : `${rootDir}${sep}`
   const seeds = opts.seedDirs ?? defaultDeviceSeedSkillDirs()
   for (const seedDir of seeds) {
     for (const entry of discoverDeviceSkills(seedDir)) {
-      const targetDir = join(opts.skillsDir, entry.name)
-      const targetFile = join(targetDir, 'SKILL.md')
-      const flatFile = join(opts.skillsDir, `${entry.name}.md`)
+      if (!isSafeSkillName(entry.name)) {
+        console.warn(`[skills] skipping seed skill with unsafe name: ${JSON.stringify(entry.name)}`)
+        continue
+      }
+      const targetDir = resolve(rootDir, entry.name)
+      const targetFile = resolve(targetDir, 'SKILL.md')
+      const flatFile = resolve(rootDir, `${entry.name}.md`)
+      if (
+        !targetDir.startsWith(rootPrefix) ||
+        !targetFile.startsWith(rootPrefix) ||
+        !flatFile.startsWith(rootPrefix)
+      ) {
+        console.warn(`[skills] skipping seed skill outside skillsDir: ${JSON.stringify(entry.name)}`)
+        continue
+      }
       if (existsSync(targetFile) || existsSync(flatFile)) continue
       try {
         const content = readFileSync(entry.path, 'utf8')

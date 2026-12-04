@@ -42,6 +42,7 @@ import {
   setupValue,
   type BootstrapAgentMode,
   type ScanAgent,
+  type SetupResult,
 } from '../../lib/setup'
 import {
   parseConnectionCode,
@@ -233,10 +234,24 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
   // Load existing connection & model status on mount
   useEffect(() => {
     let live = true
+    const setupExt = bridge as (NonNullable<typeof bridge> & {
+      onAgentsUpdated?: (cb: (evt: { agents?: ScanAgent[]; scannedAt?: number | null; scanning?: boolean }) => void) => () => void
+    }) | undefined
+    const unsubAgents = setupExt?.onAgentsUpdated?.((evt) => {
+      if (!live || !Array.isArray(evt?.agents)) return
+      setAgents(evt.agents)
+      setScanningAgents(false)
+      if (!getPrefs().setup.selectedAgents.length) {
+        patch({ selectedAgents: evt.agents.filter((a) => a.installed).map((a) => a.id) })
+      }
+    })
     const load = async () => {
       if (bridge) {
         const status = await setupValue(bridge.status())
         if (!live) return
+        if (Array.isArray(status.agents) && status.agents.length > 0) {
+          setAgents((prev) => (prev.length > 0 ? prev : status.agents!))
+        }
         if (status.mode && !deepLinkConnectRef.current) {
           setMode(status.mode)
           patch({ mode: status.mode })
@@ -263,7 +278,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
       }
     }
     void load().catch(() => undefined)
-    return () => { live = false }
+    return () => { live = false; unsubAgents?.() }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Sync server daily-digest schedule once connected (unless user edited it here)
@@ -286,12 +301,15 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     return () => { live = false }
   }, [connection?.hub.url, connection?.hub.token, connection?.documents])
 
-  const scan = async () => {
+  const scan = async (force = false) => {
     if (!bridge) return
     setScanningAgents(true)
     setError('')
     try {
-      const list = await setupValue(bridge.scanAgents())
+      const setupExt = bridge as NonNullable<typeof bridge> & {
+        scanAgents: (input?: { force?: boolean }) => Promise<SetupResult<ScanAgent[]>>
+      }
+      const list = await setupValue(force ? setupExt.scanAgents({ force: true }) : bridge.scanAgents())
       setAgents(list)
       if (!getPrefs().setup.selectedAgents.length) {
         patch({ selectedAgents: list.filter((a) => a.installed).map((a) => a.id) })
@@ -792,7 +810,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                             <strong>{t('first.agents.title')}</strong>
                             <span className="settings-hint">{t('first.ai.agentsSub')}</span>
                           </div>
-                          <Button size="sm" variant="ghost" icon={RefreshCw} disabled={busy || scanningAgents} onClick={() => void scan()}>
+                          <Button size="sm" variant="ghost" icon={RefreshCw} disabled={busy || scanningAgents} onClick={() => void scan(true)}>
                             {t('first.agents.scan')}
                           </Button>
                         </div>

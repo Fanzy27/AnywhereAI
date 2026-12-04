@@ -10,6 +10,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CloudDownload, Loader2, Star } from 'lucide-react'
 import { Check, Plus, Search, X } from '../../ui/icons'
 import { Button, Card, Pill, SelectField, cx } from '../../ui'
+import { createImeGuard, isImeEvent } from '../../ui/ime'
 import { useT } from '../../lib/i18n'
 import { setupValue, type GatewayModelEntry, type ModelInput } from '../../lib/setup'
 import { invalidateAllCatalogs } from '../../lib/api/catalog'
@@ -66,6 +67,7 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
   const [error, setError] = useState('')
 
   const fetchSeqRef = useRef(0)
+  const customModelImeRef = useRef(createImeGuard())
   const lastFetchSigRef = useRef('')
   const lastFetchedUrlRef = useRef('')
   const lastFetchedProtoRef = useRef<ModelInput['protocol'] | ''>('')
@@ -559,7 +561,15 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
             placeholder={t('first.model.customPh')}
             aria-label={t('first.model.customPh')}
             onChange={(e) => setCustomInput(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addCustomModel() } }}
+            onCompositionStart={(e) => customModelImeRef.current.onCompositionStart(e.target)}
+            onCompositionEnd={() => customModelImeRef.current.onCompositionEnd()}
+            onBlur={() => customModelImeRef.current.reset()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !customModelImeRef.current.shouldIgnore(e) && !isImeEvent(e)) {
+                e.preventDefault()
+                addCustomModel()
+              }
+            }}
           />
           <Button size="sm" variant="secondary" icon={Plus} disabled={busy || !customInput.trim()} onClick={addCustomModel}>
             {t('first.model.addCustom')}

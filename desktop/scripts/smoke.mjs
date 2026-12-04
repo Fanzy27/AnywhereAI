@@ -16,8 +16,47 @@ const ok = (n, c, x = '') => { results.push(!!c); console.log(`${c ? '✓' : '�
 if (!existsSync(new URL('../../web/dist/index.html', import.meta.url).pathname)) { console.error('build the web app first: npm run web'); process.exit(2) }
 const executablePath = createRequire(import.meta.url)('electron') // path to the electron binary from this package
 const app = await electron.launch({ executablePath, args: [new URL('../', import.meta.url).pathname, '--no-sandbox','--user-data-dir='+join(tmp,'shell')], env: { ...process.env, ELECTRON_DISABLE_SECURITY_WARNINGS: '1', AA_ALLOW_MULTI_INSTANCE: '1', HOME:join(tmp,'isolated-home'),CLAUDE_CONFIG_DIR:join(tmp,'claude'),CODEX_HOME:join(tmp,'codex'),DSH_HOME:join(tmp,'dsh'),AA_SHELL_DATA:join(tmp,'shell'),AA_HOME: join(tmp, 'home'), AA_VAULT: join(tmp, 'vault'), AA_WORKSPACE: join(tmp, 'ws') } })
+const AUX_WINDOW_RE = /(?:^|\/)(?:tray|pet|snip)\.html(?:$|[?#])/i
+const isAuxWindowUrl = (url) => !url || AUX_WINDOW_RE.test(url) || url.startsWith('devtools://') || url === 'about:blank'
+async function findMainWindow(electronApp, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs
+  await electronApp.firstWindow().catch(() => undefined)
+  while (Date.now() < deadline) {
+    for (const w of electronApp.windows()) {
+      if (w.isClosed()) continue
+      if (!isAuxWindowUrl(w.url())) return w
+    }
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  throw new Error('main window not found among: ' + electronApp.windows().map((w) => w.url()).join(', '))
+}
+
+const EXPECTED_NATIVE_KEYS = [
+  'cancelDownload',
+  'consumeDeepLink',
+  'downloadFile',
+  'isFullscreen',
+  'notify',
+  'onCapture',
+  'onDeepLink',
+  'onDownloadProgress',
+  'onFullscreen',
+  'onNavigate',
+  'onSystemResume',
+  'openDownloadedFile',
+  'openExternal',
+  'platform',
+  'revealDownloadedFile',
+  'setBadge',
+  'setTitleBarOverlay',
+  'titleBar',
+  'toggleMaximize',
+  'version',
+  'writeClipboard',
+]
+
 try {
-  const page = await app.firstWindow()
+  const page = await findMainWindow(app, 20000)
   await page.waitForSelector('.onb', {timeout:20000})
   await page.evaluate(() => window.aaPreferences.set(JSON.stringify({onboardingDone:true})))
   await page.reload()
@@ -27,13 +66,19 @@ try {
 
   const info = await page.evaluate(() => ({ bridge: typeof window.aaNative, keys: window.aaNative ? Object.keys(window.aaNative).sort() : [], node: typeof require, proc: typeof process, plat: window.aaNative?.platform, ver: window.aaNative?.version }))
   ok('preload bridge exposed', info.bridge === 'object', info.keys.join(','))
-  ok('bridge surface is exactly the allow-list', JSON.stringify(info.keys) === JSON.stringify(['isFullscreen', 'notify', 'onCapture', 'onFullscreen', 'onNavigate', 'openExternal', 'platform', 'setBadge', 'setTitleBarOverlay', 'titleBar', 'toggleMaximize', 'version', 'writeClipboard']))
+  ok('bridge surface is exactly the allow-list', JSON.stringify(info.keys) === JSON.stringify(EXPECTED_NATIVE_KEYS), info.keys.join(','))
   ok('no Node in the page (nodeIntegration off, isolated)', info.node === 'undefined' && info.proc === 'undefined')
   const browserBridge = await page.evaluate(async () => ({ keys: Object.keys(window.aaBrowser ?? {}).sort(), invalid: await window.aaBrowser?.open({ id: 'smoke_browser', url: 'javascript:alert(1)' }) }))
   ok('workspace browser bridge exposes only fixed methods', browserBridge.keys.join() === 'action,close,layout,navigate,onEvent,open,state')
   ok('workspace browser refuses executable URLs', browserBridge.invalid?.ok === false && browserBridge.invalid?.error?.code === 'E_BROWSER_URL')
 
-  const wp = await app.evaluate(({ BrowserWindow }) => { const w = BrowserWindow.getAllWindows()[0]; const p = w.webContents.getLastWebPreferences(); return { ci: p.contextIsolation, ni: p.nodeIntegration, sb: p.sandbox } })
+  const wp = await app.evaluate(({ BrowserWindow }) => {
+    const auxRe = /(?:^|\/)(?:tray|pet|snip)\.html(?:$|[?#])/i
+    const w = BrowserWindow.getAllWindows().find((win) => !win.isDestroyed() && !auxRe.test(win.webContents.getURL()))
+    if (!w) return { ci: false, ni: true, sb: false, missing: true }
+    const p = w.webContents.getLastWebPreferences()
+    return { ci: p.contextIsolation, ni: p.nodeIntegration, sb: p.sandbox }
+  })
   ok('contextIsolation + sandbox on, nodeIntegration off', wp.ci === true && wp.sb === true && wp.ni === false, JSON.stringify(wp))
 
   // frameless chrome: the OS title bar is hidden and the web top strip is the drag region
@@ -63,10 +108,18 @@ try {
   ok('navigation lock keeps the window on the app UI', page.url() === before, page.url().slice(0, 60))
 
   // routing + global-shortcut channel
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send('aa:navigate', '#/inbox'))
+  await app.evaluate(({ BrowserWindow }) => {
+    const auxRe = /(?:^|\/)(?:tray|pet|snip)\.html(?:$|[?#])/i
+    const w = BrowserWindow.getAllWindows().find((win) => !win.isDestroyed() && !auxRe.test(win.webContents.getURL()))
+    w?.webContents.send('aa:navigate', '#/inbox')
+  })
   await page.waitForTimeout(500)
   ok('main → UI navigate message changes the page', /#\/inbox/.test(page.url()))
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send('aa:capture'))
+  await app.evaluate(({ BrowserWindow }) => {
+    const auxRe = /(?:^|\/)(?:tray|pet|snip)\.html(?:$|[?#])/i
+    const w = BrowserWindow.getAllWindows().find((win) => !win.isDestroyed() && !auxRe.test(win.webContents.getURL()))
+    w?.webContents.send('aa:capture')
+  })
   await page.waitForTimeout(500)
   ok('main → UI capture message opens Quick capture', await page.locator('[role=dialog] textarea').count() === 1)
 

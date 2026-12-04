@@ -13,10 +13,14 @@ import { FakeHub, waitFor } from './helpers/fake-hub.ts'
 
 const tmp = () => realpathSync(mkdtempSync(join(tmpdir(), 'aa-recon-node-')))
 
+type ControllableEventPayload = SessionEventDraft extends infer U
+  ? Omit<U, 'sessionId' | 'agentPath' | 'receivedAt' | 'source'>
+  : never
+
 function makeControllableAdapter(): {
   adapter: AgentAdapter
   setState: (s: 'idle' | 'running' | 'closed') => void
-  emitEvent: (d: Omit<SessionEventDraft, 'sessionId' | 'agentPath' | 'receivedAt' | 'source'>) => void
+  emitEvent: (d: ControllableEventPayload) => void
   closeCount: () => number
 } {
   let state: 'idle' | 'running' | 'closed' = 'idle'
@@ -91,7 +95,7 @@ function makeControllableAdapter(): {
         agentPath: [],
         receivedAt: Date.now(),
         source: { streamId: 'st-ctrl', seq: ++seq, index: 0 },
-      } as SessionEventDraft)
+      } as unknown as SessionEventDraft)
     },
     closeCount: () => closes,
   }

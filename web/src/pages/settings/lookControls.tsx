@@ -19,7 +19,7 @@ export interface AccentSwatch {
 
 export const ACCENT_SWATCHES: readonly AccentSwatch[] = [
   { id: 'ink', light: '#181818', dark: '#4d8ef7', paperLight: '#ededed', paperDark: '#111115' },
-  { id: 'terracotta', light: '#c25936', dark: '#e48a6b', paperLight: '#f3e4dc', paperDark: '#261a16' },
+  { id: 'terracotta', light: '#aa4626', dark: '#e48a6b', paperLight: '#f3e4dc', paperDark: '#261a16' },
   { id: 'sage', light: '#245c49', dark: '#7ec7a8', paperLight: '#dcece4', paperDark: '#16241f' },
   { id: 'cobalt', light: '#2556bd', dark: '#73adff', paperLight: '#dfe8fa', paperDark: '#16233d' },
   { id: 'iris', light: '#5946a6', dark: '#b8a8f2', paperLight: '#e7e2f8', paperDark: '#221c33' },

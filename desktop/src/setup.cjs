@@ -127,10 +127,11 @@ const stripBuiltinDsh = (ids) =>
 const hasLegacyDshIds = (ids) =>
   Array.isArray(ids) && ids.some((id) => typeof id !== "string" || id.trim() !== id || isBuiltinDshAgentId(id));
 
-function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = false, devUrl, devOrigin, onProvisionProgress, onSecretsChanged, machineFingerprint }) {
+function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = false, devUrl, devOrigin, onProvisionProgress, onSecretsChanged, onAgentsUpdated, machineFingerprint, agentScanTtlMs = 60_000, scanAgentsImpl }) {
   const allowedDevOrigin = resolveDevOrigin({ dev, devUrl, devOrigin });
   const dir = app.getPath("userData"),
     file = path.join(dir, "setup-secrets.bin");
+  const scanTtlMs = Number.isFinite(agentScanTtlMs) && agentScanTtlMs >= 0 ? agentScanTtlMs : 60_000;
   let cachedMachineFingerprint;
   const getMachineFingerprint = () => {
     if (typeof machineFingerprint === "string") return machineFingerprint.trim() || null;
@@ -155,7 +156,14 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     dshSignature,
     dshWebUrl,
     dshBotSyncTimer,
-    relayManager;
+    relayManager,
+    cachedAgents = null,
+    agentsScannedAt = 0,
+    agentsScanTask = null,
+    agentsScanTaskEpoch = 0,
+    agentsScanEpoch = 0,
+    agentsScanAbort = null,
+    disposed = false;
   const pendingBotNames = new Set();
   const restHttpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 15_000, maxSockets: 32, maxFreeSockets: 16 });
   const restHttpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 15_000, maxSockets: 32, maxFreeSockets: 16 });
@@ -1398,11 +1406,19 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
           notifySecretsChanged();
         }
       }
+      const cacheFresh = cachedAgents !== null && scanTtlMs > 0 && (Date.now() - agentsScannedAt < scanTtlMs);
+      if (!cacheFresh && !disposed) {
+        void startAgentScan({ force: false }).catch(() => undefined);
+      }
+      const agents = cachedAgents ? cloneAgentsWithSelection(cachedAgents) : [];
+      const agentsScanning = Boolean(agentsScanTask);
       return {
         mode: data.mode,
         ...(data.target ? { serverUrl: data.target } : {}),
         ...(data.device?.deviceId ? { deviceId: data.device.deviceId } : {}),
-        agents: await scanAgents(),
+        agents,
+        agentsScanning,
+        agentsScannedAt: agentsScannedAt || null,
         sshKeys: listSshKeys(),
         sshHosts: listSshHosts(),
         ...(data.managedServer ? { managedServer: data.managedServer } : {}),
@@ -1423,13 +1439,34 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     });
     return statusTask;
   }
-  async function scanAgents() {
+  function cloneAgentsWithSelection(list) {
+    const selectedIds = new Set(Array.isArray(data.agentIds) ? data.agentIds : []);
+    return list.map((a) => ({
+      ...a,
+      ...("selected" in a ? { selected: selectedIds.has(a.id) } : {}),
+    }));
+  }
+  function invalidateAgentScanCache() {
+    agentsScannedAt = 0;
+    agentsScanEpoch += 1;
+    if (agentsScanAbort) {
+      try { agentsScanAbort.abort(); } catch { /* ignore */ }
+      agentsScanAbort = null;
+    }
+    agentsScanTask = null;
+  }
+  async function runRawAgentScan({ force = false, signal } = {}) {
+    if (typeof scanAgentsImpl === "function") {
+      return await scanAgentsImpl({ force, signal });
+    }
     const mod = await loadNodePackage(
       nodeDist(process.resourcesPath, app.isPackaged),
     );
+    if (signal?.aborted || disposed) return [];
     if (typeof mod.refreshSearchDirs === "function") {
       await mod.refreshSearchDirs().catch(() => undefined);
     }
+    if (signal?.aborted || disposed) return [];
     const cli = await Promise.all(
       ["claude", "codex"].map(async (id) => {
         const bin = installedAgent(mod, id);
@@ -1440,11 +1477,18 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
             installed: false,
           };
         const p = await mod.probeVersion(bin);
+        if (signal?.aborted || disposed) {
+          return {
+            id,
+            name: id === "claude" ? "Claude Code" : "Codex",
+            installed: false,
+          };
+        }
         const launcher = installedAgent(mod, id);
         const native = data.nativeAgents?.[id] ?? nativeAgentConfig(app.getPath('home'), id, id === 'codex' ? { codexHome: codexRealHome(launcher) } : {});
         const compatible = data.model && ((id === 'claude' && data.model.protocol === 'anthropic') || (id === 'codex' && data.model.protocol === 'openai'));
         // The user's real CLI may already be signed in with its own OAuth login (e.g. Claude Code desktop / `claude auth login`).
-        const userSignedIn = id === 'claude' ? await claudeLoggedIn(bin, mod) : false;
+        const userSignedIn = id === 'claude' ? await claudeLoggedIn(bin, mod, { force, signal }) : false;
         return {
           id,
           name: id === "claude" ? "Claude Code" : "Codex",
@@ -1460,6 +1504,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         };
       }),
     );
+    if (signal?.aborted || disposed) return [];
     const customSpecs = safeCustomAcpSpecs(mod);
     const acpList = typeof mod.scanInstalledAcpAgents === 'function'
       ? await mod.scanInstalledAcpAgents({
@@ -1493,6 +1538,59 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       ...cli,
       ...acpCards,
     ];
+  }
+  function startAgentScan({ force = false } = {}) {
+    if (disposed) {
+      return Promise.resolve(cachedAgents ? cloneAgentsWithSelection(cachedAgents) : []);
+    }
+    const now = Date.now();
+    if (!force && cachedAgents !== null && scanTtlMs > 0 && now - agentsScannedAt < scanTtlMs) {
+      return Promise.resolve(cloneAgentsWithSelection(cachedAgents));
+    }
+    if (agentsScanTask && agentsScanTaskEpoch === agentsScanEpoch) {
+      return agentsScanTask;
+    }
+    const epoch = agentsScanEpoch;
+    const ac = new AbortController();
+    agentsScanAbort = ac;
+    const task = (async () => {
+      try {
+        const fresh = await runRawAgentScan({ force, signal: ac.signal });
+        if (disposed || ac.signal.aborted) {
+          return cachedAgents ? cloneAgentsWithSelection(cachedAgents) : [];
+        }
+        const snapshot = Array.isArray(fresh) ? fresh : [];
+        if (epoch === agentsScanEpoch) {
+          cachedAgents = snapshot;
+          agentsScannedAt = Date.now();
+          const view = cloneAgentsWithSelection(snapshot);
+          try {
+            onAgentsUpdated?.({
+              agents: view,
+              scannedAt: agentsScannedAt,
+              scanning: false,
+            });
+          } catch { /* best effort IPC push */ }
+          return view;
+        }
+        return cloneAgentsWithSelection(snapshot);
+      } finally {
+        if (agentsScanTask === task) {
+          agentsScanTask = null;
+        }
+        if (agentsScanAbort === ac) {
+          agentsScanAbort = null;
+        }
+      }
+    })();
+    agentsScanTask = task;
+    agentsScanTaskEpoch = epoch;
+    return task;
+  }
+  async function scanAgents(input) {
+    load();
+    const force = input === true || Boolean(input && typeof input === "object" && input.force === true);
+    return startAgentScan({ force });
   }
   function safeCustomAcpSpecs(mod) {
     const raw = Array.isArray(data.customAcpAgents) ? data.customAcpAgents : [];
@@ -1528,26 +1626,40 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     ]);
     return mod.findExecutable("claude", "", dirs);
   }
-  /** Is the user's real Claude Code CLI signed in? Cached briefly: scanAgents refreshes on every status poll. */
+  /** Is the user's real Claude Code CLI signed in? Cached briefly: scanAgents refreshes on TTL or explicit force. */
   let claudeAuthCache = { bin: "", at: 0, ok: false };
-  function claudeLoggedIn(bin, mod) {
-    if (!bin) return Promise.resolve(false);
-    if (bin === claudeAuthCache.bin && Date.now() - claudeAuthCache.at < 60_000) return Promise.resolve(claudeAuthCache.ok);
+  function claudeLoggedIn(bin, mod, { force = false, signal } = {}) {
+    if (!bin || signal?.aborted || disposed) return Promise.resolve(false);
+    if (!force && bin === claudeAuthCache.bin && Date.now() - claudeAuthCache.at < 60_000) return Promise.resolve(claudeAuthCache.ok);
     const dirs = mod ? localSearchDirs(mod, [path.dirname(bin)]) : [path.dirname(bin), ...(process.env.PATH ?? "").split(path.delimiter).filter(Boolean)];
     const authEnv = { ...process.env, PATH: [...new Set(dirs)].join(path.delimiter) };
     delete authEnv.ELECTRON_RUN_AS_NODE;
     return new Promise((resolve) => {
+      let settled = false;
+      let child;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener?.("abort", onAbort);
+        resolve(ok);
+      };
+      const onAbort = () => {
+        try { child?.kill?.("SIGTERM"); } catch { /* ignore */ }
+        finish(false);
+      };
+      if (signal?.aborted || disposed) { finish(false); return; }
+      signal?.addEventListener?.("abort", onAbort, { once: true });
       try {
         const launch = mod && typeof mod.resolveSpawnLaunch === "function"
           ? mod.resolveSpawnLaunch(bin, ["auth", "status"])
           : { file: bin, args: ["auth", "status"] };
-        require("node:child_process").execFile(launch.file, launch.args, { encoding: "utf8", timeout: 8_000, env: authEnv, windowsHide: true, ...(launch.options ?? {}) }, (_error, stdout) => {
+        child = require("node:child_process").execFile(launch.file, launch.args, { encoding: "utf8", timeout: 8_000, env: authEnv, windowsHide: true, ...(launch.options ?? {}) }, (_error, stdout) => {
           let ok = false;
           try { ok = JSON.parse(stdout)?.loggedIn === true } catch { ok = false }
-          claudeAuthCache = { bin, at: Date.now(), ok };
-          resolve(ok);
+          if (!signal?.aborted && !disposed) claudeAuthCache = { bin, at: Date.now(), ok };
+          finish(ok);
         });
-      } catch { resolve(false) }
+      } catch { finish(false) }
     });
   }
   /** The codex home the user's CLI really uses: $CODEX_HOME, the launcher's own assignment, a managed gateway home, else ~/.codex. */
@@ -1749,6 +1861,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     load();
     data.model = { protocol: i.protocol, wireApi: verifiedWireApi, url: savedUrl, key: effectiveKey, model: primaryModel, models };
     dshSignature = undefined;
+    invalidateAgentScanCache();
     if (hasLegacyDshIds(data.agentIds)) {
       data.agentIds = stripBuiltinDsh(data.agentIds);
     }
@@ -1947,6 +2060,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       if (native.ready) data.nativeAgents[id] = native;
     }
     save();
+    invalidateAgentScanCache();
     const manager = await getManager();
     await stopManager();
     for (const removedId of removedIds) {
@@ -1970,6 +2084,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     data.agentIds = (data.agentIds ?? []).filter((entry) => entry !== id);
     if (data.nativeAgents) delete data.nativeAgents[id];
     save();
+    invalidateAgentScanCache();
     await stopManager();
     const manager = await getManager();
     try { manager.resetDiscoveryAgent?.(id); } catch {}
@@ -1978,9 +2093,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       await manager.start();
       await waitOnline(manager);
       await replayCachedMcpSync(manager);
-      return { status: manager.status(), agents: await scanAgents() };
+      return { status: manager.status(), agents: await scanAgents({ force: true }) };
     }
-    return { status: undefined, agents: await scanAgents() };
+    return { status: undefined, agents: await scanAgents({ force: true }) };
   }
   async function listCustomAcp() {
     load();
@@ -2000,7 +2115,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     else prev.push(clean);
     data.customAcpAgents = prev;
     save();
-    return { customAcpAgents: data.customAcpAgents, agents: await scanAgents() };
+    invalidateAgentScanCache();
+    return { customAcpAgents: data.customAcpAgents, agents: await scanAgents({ force: true }) };
   }
   async function deleteCustomAcp(input) {
     const id = typeof input?.id === "string" ? input.id.trim() : "";
@@ -2012,6 +2128,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       data.agentIds = (data.agentIds ?? []).filter((x) => x !== id);
     }
     save();
+    invalidateAgentScanCache();
     if (wasConnected) {
       await stopManager();
       const manager = await getManager();
@@ -2023,7 +2140,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         await replayCachedMcpSync(manager);
       }
     }
-    return { customAcpAgents: data.customAcpAgents, agents: await scanAgents() };
+    return { customAcpAgents: data.customAcpAgents, agents: await scanAgents({ force: true }) };
   }
   function discoveryConfig() {
     load();
@@ -2314,6 +2431,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       if (key === "home" && data.mode === "local") await local();
     },
     shutdown: async () => {
+      disposed = true;
+      invalidateAgentScanCache();
       const failures = [];
       // A locked credential store can make manager.stop's final status read fail.
       // Still close every owned runtime before exiting.

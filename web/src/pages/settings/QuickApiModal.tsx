@@ -12,6 +12,7 @@ import { createPortal } from 'react-dom'
 import { CloudDownload, KeyRound, Loader2, Sparkles, Star, Terminal } from 'lucide-react'
 import { AiMark, Check, Plus, Search, X } from '../../ui/icons'
 import { Button, Pill, cx } from '../../ui'
+import { createImeGuard, isImeEvent } from '../../ui/ime'
 import { useT } from '../../lib/i18n'
 import { setupValue, type GatewayModelEntry, type ModelInput, type ScanAgent } from '../../lib/setup'
 import { invalidateAllCatalogs } from '../../lib/api/catalog'
@@ -66,6 +67,8 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli }: Quic
   const fetchSeqRef = useRef(0)
   const lastFetchSigRef = useRef('')
   const lastFetchedUrlRef = useRef('')
+  const keyImeRef = useRef(createImeGuard())
+  const customImeRef = useRef(createImeGuard())
   const selectedRef = useRef(selected)
   selectedRef.current = selected
   const primaryRef = useRef(primaryModel)
@@ -77,6 +80,8 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli }: Quic
     if (!open) {
       fetchSeqRef.current += 1
       lastFetchSigRef.current = ''
+      keyImeRef.current.reset()
+      customImeRef.current.reset()
       setKey('')
       setError('')
       setFetching(false)
@@ -88,18 +93,28 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli }: Quic
     if (!bridge) return
     let live = true
     lastFetchSigRef.current = ''
+    const applyScannedAgents = (list: ScanAgent[]) => {
+      if (!live) return
+      const ready = list.filter(
+        (a) => (a.id === 'claude' || a.id === 'codex') && a.installed && a.readiness === 'ready',
+      )
+      setReadyClis(ready)
+    }
+    const setupExt = bridge as typeof bridge & {
+      onAgentsUpdated?: (cb: (evt: { agents?: ScanAgent[]; scannedAt?: number | null; scanning?: boolean }) => void) => () => void
+    }
+    const unsubAgents = setupExt.onAgentsUpdated?.((evt) => {
+      if (Array.isArray(evt?.agents)) applyScannedAgents(evt.agents)
+    })
     void setupValue(bridge.scanAgents())
-      .then((list) => {
-        if (!live) return
-        const ready = list.filter(
-          (a) => (a.id === 'claude' || a.id === 'codex') && a.installed && a.readiness === 'ready',
-        )
-        setReadyClis(ready)
-      })
+      .then(applyScannedAgents)
       .catch(() => undefined)
     void setupValue(bridge.status())
       .then((s) => {
         if (!live) return
+        if (Array.isArray(s.agents) && s.agents.length > 0) {
+          applyScannedAgents(s.agents)
+        }
         if (s.model?.configured) {
           const nextProto: ModelInput['protocol'] = s.model.protocol === 'anthropic' ? 'anthropic' : 'openai'
           const savedModels = Array.isArray(s.model.models) && s.model.models.length
@@ -116,13 +131,20 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli }: Quic
         }
       })
       .catch(() => undefined)
-    return () => { live = false }
+    return () => { live = false; unsubAgents?.() }
   }, [open, bridge])
 
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229 && !busy) {
+      if (
+        e.key === 'Escape'
+        && !e.isComposing
+        && !isImeEvent(e)
+        && !keyImeRef.current.shouldIgnore(e)
+        && !customImeRef.current.shouldIgnore(e)
+        && !busy
+      ) {
         e.stopImmediatePropagation()
         onClose()
       }
@@ -466,7 +488,10 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli }: Quic
                 lastFetchSigRef.current = ''
                 setError('')
               }}
-              onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && canSubmit) void submit() }}
+              onCompositionStart={(e) => keyImeRef.current.onCompositionStart(e.target)}
+              onCompositionEnd={() => keyImeRef.current.onCompositionEnd()}
+              onBlur={() => keyImeRef.current.reset()}
+              onKeyDown={(e) => { if (e.key === 'Enter' && !keyImeRef.current.shouldIgnore(e) && !isImeEvent(e) && canSubmit) void submit() }}
             />
           </div>
 
@@ -608,7 +633,10 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli }: Quic
                 placeholder={t('first.model.customPh')}
                 aria-label={t('first.model.customPh')}
                 onChange={(e) => { setCustomInput(e.target.value); setError('') }}
-                onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); addCustomModel() } }}
+                onCompositionStart={(e) => customImeRef.current.onCompositionStart(e.target)}
+                onCompositionEnd={() => customImeRef.current.onCompositionEnd()}
+                onBlur={() => customImeRef.current.reset()}
+                onKeyDown={(e) => { if (e.key === 'Enter' && !customImeRef.current.shouldIgnore(e) && !isImeEvent(e)) { e.preventDefault(); addCustomModel() } }}
               />
               <Button size="sm" variant="secondary" icon={Plus} disabled={busy || !customInput.trim()} onClick={addCustomModel}>
                 {t('first.model.addCustom')}

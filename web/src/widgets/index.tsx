@@ -28,8 +28,9 @@ import { documentFiles } from '../features/DocumentHub'
 import { buildProjectTree, countSubtreeProjects, isClosedProjectStatus, isPausedProjectStatus, latestSubtreeUpdatedAt, orderFromBody, projectStatusRank } from '../lib/docTree'
 import { relTime, clock, dayLabel } from '../lib/format'
 import { ymd, NOW } from '../lib/clock'
-import type { TodoItem } from '../data/types'
+import type { Task, TodoItem } from '../data/types'
 import { AutoGrowTextarea, Button, Check_, IconButton, Pill, Progress, SectionHeader, Skeleton, StatusLabel, cx } from '../ui'
+import { createImeGuard, isImeEvent } from '../ui/ime'
 import { clampHomeLimit } from '../pages/today/todayModel'
 
 // ---- shared helpers --------------------------------------------------------
@@ -184,6 +185,7 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
   const launching = launchingId ? todos.find((x) => x.id === launchingId) ?? null : null
   const detail = detailId ? todos.find((x) => x.id === detailId) ?? null : null
   const [draft, setDraft] = useState('')
+  const draftImeRef = useRef(createImeGuard())
 
   const allOpen = useMemo(() => {
     const prio = { high: 0, medium: 1, low: 2 } as const
@@ -254,6 +256,14 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
           type="text"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
+          onCompositionStart={(e) => draftImeRef.current.onCompositionStart(e.target)}
+          onCompositionEnd={() => draftImeRef.current.onCompositionEnd()}
+          onBlur={() => draftImeRef.current.reset()}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && (draftImeRef.current.shouldIgnore(e) || isImeEvent(e))) {
+              e.preventDefault()
+            }
+          }}
           placeholder={t('home.todos.addPh')}
           aria-label={t('home.todos.addPh')}
         />
@@ -367,7 +377,11 @@ export function WidgetInbox({ go }: { go: PageProps['go'] }) {
 // ---- WidgetAgents ----------------------------------------------------------
 
 export function WidgetAgents({ go }: { go: PageProps['go'] }) {
-  const { agents, stopAgent } = useStore()
+  const store = useStore() as ReturnType<typeof useStore> & {
+    stoppingAgentIds?: ReadonlySet<string>
+    stoppingAll?: boolean
+  }
+  const { agents, stopAgent, stoppingAgentIds, stoppingAll } = store
   const t = useT()
   const phone = useBreakpoint() === 'phone'
   const active = agents.filter((a) => a.state === 'working' || a.state === 'waiting_user').slice(0, 3)
@@ -389,19 +403,25 @@ export function WidgetAgents({ go }: { go: PageProps['go'] }) {
       )}
     >
       <ul className="wb-agent-list">
-        {active.map((agent) => (
-          <li key={agent.id} className="wb-agent-row">
-            <StatusLabel state={agent.state} kind="agent" />
-            <span className="wb-agent-name">{agent.name}</span>
-            {agent.doing && <span className="wb-agent-doing faint">{agent.doing}</span>}
-            <IconButton
-              icon={StopCircle}
-              label={t('home.agents.stop')}
-              size={15}
-              onClick={() => stopAgent(agent.id)}
-            />
-          </li>
-        ))}
+        {active.map((agent) => {
+          const stopping = Boolean(stoppingAll || stoppingAgentIds?.has(agent.id))
+          return (
+            <li key={agent.id} className="wb-agent-row">
+              <StatusLabel state={agent.state} kind="agent" />
+              <span className="wb-agent-name">{agent.name}</span>
+              {agent.doing && <span className="wb-agent-doing faint">{agent.doing}</span>}
+              <IconButton
+                type="button"
+                icon={StopCircle}
+                label={t('home.agents.stop')}
+                size={15}
+                disabled={stopping}
+                aria-busy={stopping || undefined}
+                onClick={() => stopAgent(agent.id)}
+              />
+            </li>
+          )
+        })}
       </ul>
     </WidgetShell>
   )
@@ -679,6 +699,7 @@ export function WidgetCapture({ go, hideHeader }: WidgetProps) {
   const t = useT()
   const [text, setText] = useState('')
   const ref = useRef<HTMLTextAreaElement>(null)
+  const imeRef = useRef(createImeGuard())
 
   const submit = () => {
     const v = text.trim()
@@ -689,7 +710,10 @@ export function WidgetCapture({ go, hideHeader }: WidgetProps) {
   }
 
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit() }
+    if (e.key === 'Enter' && !e.shiftKey && !imeRef.current.shouldIgnore(e) && !isImeEvent(e)) {
+      e.preventDefault()
+      submit()
+    }
   }
 
   const recent = useMemo(
@@ -710,6 +734,9 @@ export function WidgetCapture({ go, hideHeader }: WidgetProps) {
           placeholder={t('home.capture.ph')}
           value={text}
           onChange={(e) => setText(e.target.value)}
+          onCompositionStart={(e) => imeRef.current.onCompositionStart(e.target)}
+          onCompositionEnd={() => imeRef.current.onCompositionEnd()}
+          onBlur={() => imeRef.current.reset()}
           onKeyDown={onKey}
           aria-label={t('home.widget.capture')}
         />
@@ -1198,8 +1225,50 @@ export function WidgetPinned({ go, maxItems, hideHeader }: WidgetProps) {
 
 // ---- WidgetRunning ---------------------------------------------------------
 
+export type RunningTaskLike = Pick<Task, 'id' | 'title' | 'state' | 'agentId' | 'progress'> & {
+  sessionIds?: readonly string[]
+}
+
+export type RunningTaskStopTarget =
+  | { kind: 'session'; id: string }
+  | { kind: 'agent'; id: string }
+
+export function resolveRunningTaskStopTarget(
+  tk: Pick<RunningTaskLike, 'agentId' | 'sessionIds'>,
+): RunningTaskStopTarget | null {
+  const sid = tk.sessionIds?.find((s) => typeof s === 'string' && s.trim().length > 0)
+  if (sid) return { kind: 'session', id: sid }
+  if (typeof tk.agentId === 'string' && tk.agentId.trim().length > 0) return { kind: 'agent', id: tk.agentId }
+  return null
+}
+
+export function isRunningTaskStopping(
+  tk: Pick<RunningTaskLike, 'agentId' | 'sessionIds'>,
+  state: {
+    stoppingSessionIds?: ReadonlySet<string>
+    stoppingAgentIds?: ReadonlySet<string>
+    stoppingAll?: boolean
+  },
+): boolean {
+  if (state.stoppingAll) return true
+  const target = resolveRunningTaskStopTarget(tk)
+  if (!target) return false
+  if (target.kind === 'session') {
+    return Boolean(
+      state.stoppingSessionIds?.has(target.id)
+      || (tk.agentId && state.stoppingAgentIds?.has(tk.agentId)),
+    )
+  }
+  return Boolean(state.stoppingAgentIds?.has(target.id))
+}
+
 export function WidgetRunning({ go, maxItems, hideHeader }: WidgetProps) {
-  const { tasks } = useStore()
+  const store = useStore() as ReturnType<typeof useStore> & {
+    stoppingSessionIds?: ReadonlySet<string>
+    stoppingAgentIds?: ReadonlySet<string>
+    stoppingAll?: boolean
+  }
+  const { tasks, stopSession, stopAgent, stoppingSessionIds, stoppingAgentIds, stoppingAll } = store
   const t = useT()
   const phone = useBreakpoint() === 'phone'
 
@@ -1226,17 +1295,43 @@ export function WidgetRunning({ go, maxItems, hideHeader }: WidgetProps) {
       )}
     >
       <ul className="wb-run-list">
-        {running.map((tk) => (
-          <li key={tk.id} className="wb-run-row">
-            <span className="wb-run-title">{tk.title}</span>
-            {tk.state === 'running'
-              ? <Loader2 size={13} className="wb-spin" aria-hidden />
-              : <span className="wb-badge-warn" style={{ fontSize: 'var(--fs-xs)' }}>{t('today.tl.pending')}</span>}
-            {tk.progress !== undefined && (
-              <div className="wb-run-bar"><Progress value={tk.progress} /></div>
-            )}
-          </li>
-        ))}
+        {running.map((tk) => {
+          const runningTask = tk as RunningTaskLike
+          const stopTarget = resolveRunningTaskStopTarget(runningTask)
+          const stopping = isRunningTaskStopping(runningTask, {
+            stoppingSessionIds,
+            stoppingAgentIds,
+            stoppingAll,
+          })
+          return (
+            <li key={tk.id} className="wb-run-row">
+              <span className="wb-run-title">{tk.title}</span>
+              {tk.state === 'running'
+                ? <Loader2 size={13} className="wb-spin" aria-hidden />
+                : <span className="wb-badge-warn" style={{ fontSize: 'var(--fs-xs)' }}>{t('today.tl.pending')}</span>}
+              {stopTarget && (
+                <IconButton
+                  type="button"
+                  icon={StopCircle}
+                  label={t('home.agents.stop')}
+                  size={15}
+                  disabled={stopping}
+                  aria-busy={stopping || undefined}
+                  data-testid={`wb-run-stop-${tk.id}`}
+                  style={phone ? { minWidth: 44, minHeight: 44, width: 44, height: 44, flexShrink: 0 } : { flexShrink: 0 }}
+                  onClick={() => {
+                    if (stopping) return
+                    if (stopTarget.kind === 'session') stopSession(stopTarget.id)
+                    else stopAgent(stopTarget.id)
+                  }}
+                />
+              )}
+              {tk.progress !== undefined && (
+                <div className="wb-run-bar"><Progress value={tk.progress} /></div>
+              )}
+            </li>
+          )
+        })}
       </ul>
       {remaining > 0 && !phone && (
         <button type="button" className="wb-todo-more" onClick={() => go('console')}>

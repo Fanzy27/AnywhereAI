@@ -11,7 +11,7 @@ import { clientStream } from './clientStream'
 import { docSync } from '../../features/live/docSync'
 import type { TFn } from '../i18n'
 
-export type CalSyncProvider = 'ics' | 'caldav' | 'feishu' | 'lark'
+export type CalSyncProvider = 'ics' | 'caldav' | 'feishu' | 'lark' | 'unknown'
 export type CalSyncDirection = 'pull' | 'bidirectional'
 export type CalSyncStatus = 'idle' | 'active' | 'syncing' | 'connected' | 'error' | 'paused' | 'auth_required'
 export type CalendarConflictResolution = 'keep_local' | 'keep_remote' | 'keep_both'
@@ -19,6 +19,8 @@ export type CalendarConflictResolution = 'keep_local' | 'keep_remote' | 'keep_bo
 export interface CalendarConnection {
   id: string
   provider: CalSyncProvider
+  /** Preserved raw provider string when `provider === 'unknown'` (future/unrecognized backend provider). */
+  rawProvider?: string
   name: string
   direction: CalSyncDirection
   status: CalSyncStatus
@@ -51,6 +53,8 @@ export interface CalendarSyncConflict {
   id: string
   accountId: string
   provider: CalSyncProvider
+  /** Preserved raw provider string when `provider === 'unknown'`. */
+  rawProvider?: string
   connectionName: string
   eventId: string
   docPath: string
@@ -110,8 +114,8 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim
 const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
 const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : [])
 
-const providerOf = (v: unknown): CalSyncProvider =>
-  v === 'ics' || v === 'caldav' || v === 'feishu' || v === 'lark' ? v : 'ics'
+export const providerOf = (v: unknown): CalSyncProvider =>
+  v === 'ics' || v === 'caldav' || v === 'feishu' || v === 'lark' ? v : 'unknown'
 
 const directionOf = (v: unknown): CalSyncDirection =>
   v === 'pull' || v === 'bidirectional' ? v : 'pull'
@@ -175,9 +179,12 @@ export function parseCalendarAccount(raw: unknown): CalendarConnection | undefin
   const timezone = str(raw.timezone)
   const paused = raw.paused === true
   const status = paused ? 'paused' : statusOf(raw.status)
+  const provider = providerOf(raw.provider)
+  const rawProvider = provider === 'unknown' ? str(raw.provider) : undefined
   return {
     id,
-    provider: providerOf(raw.provider),
+    provider,
+    ...(rawProvider ? { rawProvider } : {}),
     name,
     direction: directionOf(raw.direction),
     status,
@@ -213,10 +220,13 @@ export function parseCalendarConflict(raw: unknown): CalendarSyncConflict | unde
   const docPath = str(raw.vaultPath) ?? str(raw.vault_path) ?? str(raw.docPath)
   if (!id || !accountId || !eventId || !docPath) return undefined
   const connectionName = str(raw.accountName) ?? str(raw.account_name) ?? str(raw.connectionName) ?? ''
+  const provider = providerOf(raw.provider)
+  const rawProvider = provider === 'unknown' ? str(raw.provider) : undefined
   return {
     id,
     accountId,
-    provider: providerOf(raw.provider),
+    provider,
+    ...(rawProvider ? { rawProvider } : {}),
     connectionName,
     eventId,
     docPath,

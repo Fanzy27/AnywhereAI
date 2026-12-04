@@ -41,7 +41,7 @@ import { registerChiefRoutes } from '../chief/routes.ts'
 import { registerSourceRoutes } from '../sources/routes.ts'
 import { registerExtractRoutes } from '../extract/routes.ts'
 import { inboxBus } from '../extract/inbox-bus.ts'
-import { enqueueAcceptanceActionWake, getAcceptanceView, sweepStaleAcceptances } from '../proposals/service.ts'
+import { decideAcceptance, sweepStaleAcceptances } from '../proposals/service.ts'
 import type { ExtractionWorker } from '../extract/worker.ts'
 import type { TaskService } from '../chief/tasks.ts'
 import { registerPushRoutes } from '../push/routes.ts'
@@ -1818,50 +1818,61 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       : []
     return { tasks: list }
   })
-  // User decision on a Super-Agent acceptance card (legacy task-review endpoint; synced with acceptances + wakes).
+  // User decision on a Super-Agent acceptance card (legacy task-review endpoint; delegates pending acceptances to decideAcceptance).
   app.post('/api/v1/tasks/:id/review', async (req) => {
     await clientAuth(req, 'write')
     if (taskStore === undefined) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'tasks are not configured')
     const { id } = parse(z.object({ id: z.string().min(1) }), req.params)
     const b = parse(z.object({ decision: z.enum(['accept', 'reject']), evidence: z.array(z.union([z.number().int(), z.string().max(2_000)])).max(50).optional(), result: z.string().max(20_000).optional(), notification_id: z.number().int().positive().optional() }), req.body ?? {})
-    const now = Date.now()
+    const now = nowFn()
     const pendingAcc = (await hub.db.query<{ id: string }>(
-      `SELECT id FROM acceptances WHERE task_id = $1 AND proposal_id IS NULL AND status = 'pending' ORDER BY created_at DESC LIMIT 1`,
+      `SELECT id FROM acceptances WHERE task_id = $1 AND proposal_id IS NULL AND status = 'pending' AND COALESCE(card_kind, 'acceptance') <> 'blocker' ORDER BY created_at DESC LIMIT 1`,
       [id],
     )).rows[0]
     const note = (b.result ?? '').trim().slice(0, 2_000)
+    if (pendingAcc) {
+      const r = await decideAcceptance(
+        {
+          db: hub.db,
+          hub,
+          tasks: taskStore,
+          log,
+          ...(chief !== undefined ? { events: chief.events } : {}),
+          ...(tokenize !== undefined ? { tokenize } : {}),
+          emit: timelineSink(hub.store),
+        },
+        pendingAcc.id,
+        {
+          action: b.decision,
+          ...(note !== '' ? { note, ...(b.decision === 'reject' ? { reason: note } : {}) } : {}),
+        },
+        now,
+      )
+      if (!r.ok) {
+        throw new ProtocolError((r.code ?? 'E_INTERNAL') as never, 'acceptance decision failed')
+      }
+      if (b.notification_id !== undefined) await hub.notifications?.dismiss(b.notification_id)
+      await hub.notifications?.dismissByRef(id, ['task_review'])
+      const task = await taskStore.require(id)
+      return {
+        task,
+        decision: b.decision,
+        ...(r.acceptance !== undefined ? { acceptance: r.acceptance } : {}),
+        ...(r.completedTodos && r.completedTodos.length > 0 ? { completedTodos: r.completedTodos } : {}),
+      }
+    }
     if (b.decision === 'accept') {
       const { task } = await taskStore.accept(id, b.evidence ?? ['user accepted from inbox'], b.result)
       chief?.events.emit({ kind: 'task_done', taskId: task.id, summary: `task ${task.id} "${task.title}" accepted by user`, ...(task.result ? { replySummary: task.result.slice(0, 1_000) } : {}) })
       if (b.notification_id !== undefined) await hub.notifications?.dismiss(b.notification_id)
       await hub.notifications?.dismissByRef(id, ['task_review'])
-      if (pendingAcc) {
-        await hub.db.query(
-          `UPDATE acceptances SET status='accepted', turn_state='needs_user', user_replied_at=NULL, stale_notified_at=NULL, last_read_at=$2, decided_by='user', decided_at=$2, decision_note=$3, updated_at=$2 WHERE id=$1 AND status='pending'`,
-          [pendingAcc.id, now, note === '' ? null : note],
-        )
-        await hub.notifications?.markReadByRef(`#/inbox/${pendingAcc.id}`)
-        inboxBus.emit()
-        const view = await getAcceptanceView(hub.db, pendingAcc.id)
-        if (view) await enqueueAcceptanceActionWake(hub, view, 'accept', { note, now })
-      }
-      hub.analytics?.recordTaskReviewDecision({ acceptanceId: pendingAcc?.id, taskId: task.id, title: task.title, decision: 'accept', note: b.result ?? null, notificationId: b.notification_id, sessionIds: task.sessionIds })
+      hub.analytics?.recordTaskReviewDecision({ taskId: task.id, title: task.title, decision: 'accept', note: b.result ?? null, notificationId: b.notification_id, sessionIds: task.sessionIds })
       return { task, decision: 'accept' }
     }
     const { task } = await taskStore.update(id, { state: 'running', ...(b.result !== undefined ? { result: b.result } : {}) })
     if (b.notification_id !== undefined) await hub.notifications?.dismiss(b.notification_id)
     await hub.notifications?.dismissByRef(id, ['task_review'])
-    if (pendingAcc) {
-      await hub.db.query(
-        `UPDATE acceptances SET status='rejected', turn_state='needs_user', user_replied_at=NULL, stale_notified_at=NULL, last_read_at=$2, decided_by='user', decided_at=$2, reason=$3, decision_note=$4, updated_at=$2 WHERE id=$1 AND status='pending'`,
-        [pendingAcc.id, now, note, note === '' ? null : note],
-      )
-      await hub.notifications?.markReadByRef(`#/inbox/${pendingAcc.id}`)
-      inboxBus.emit()
-      const view = await getAcceptanceView(hub.db, pendingAcc.id)
-      if (view) await enqueueAcceptanceActionWake(hub, view, 'reject', { note, reason: note, now })
-    }
-    hub.analytics?.recordTaskReviewDecision({ acceptanceId: pendingAcc?.id, taskId: task.id, title: task.title, decision: 'reject', note: b.result ?? null, notificationId: b.notification_id, sessionIds: task.sessionIds })
+    hub.analytics?.recordTaskReviewDecision({ taskId: task.id, title: task.title, decision: 'reject', note: b.result ?? null, notificationId: b.notification_id, sessionIds: task.sessionIds })
     return { task, decision: 'reject' }
   })
   if (taskStore !== undefined) {
