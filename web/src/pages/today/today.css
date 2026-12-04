@@ -824,6 +824,18 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
 .wb-sch-list { list-style: none; margin: 0; padding: 0; }
 .wb-sch-row { display: grid; grid-template-columns: 42px 10px 1fr; column-gap: var(--s2); align-items: center; width: 100%; text-align: left; min-height: 32px; padding: 3px 4px; border-radius: 7px; cursor: pointer; transition: background var(--t-micro); }
 .wb-sch-row:hover { background: var(--surface-2); }
+.wb-sch-ctxmenu {
+  position: fixed; z-index: 90; min-width: 190px; padding: 4px; border-radius: 9px;
+  border: 1px solid var(--line); background: var(--surface); box-shadow: 0 10px 30px rgba(0,0,0,.18);
+  display: flex; flex-direction: column;
+}
+.wb-sch-ctxmenu button {
+  display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 9px; border: 0; border-radius: 6px;
+  background: none; color: inherit; font: inherit; font-size: 13px; text-align: left; cursor: pointer;
+}
+.wb-sch-ctxmenu button:hover { background: var(--surface-2); }
+.wb-sch-ctxmenu button.is-danger { color: var(--danger, #d64545); }
+.wb-sch-ctxmenu button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .wb-sch-time { font-size: var(--fs-sm); color: var(--text-3); font-variant-numeric: tabular-nums; text-align: right; }
 .wb-sch-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--line-strong); justify-self: center; }
 .wb-sch-dot-on { background: var(--terra); box-shadow: 0 0 0 3px var(--terra-soft); }

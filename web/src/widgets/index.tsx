@@ -3,14 +3,16 @@
  * Each widget answers one question and links out — none embeds raw markdown or auto-navigates.
  */
 import { useBreakpoint } from '../lib/router'
-import { useCallback, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { Bookmark, Circle, Loader2, Plus, RotateCcw, Square, StopCircle } from 'lucide-react'
+import { createPortal } from 'react-dom'
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
+import { Bookmark, CalendarX2, Circle, Loader2, Plus, RotateCcw, Square, StopCircle } from 'lucide-react'
 import { ChevronLeft, ChevronRight as ChevronRightIc, AiMark, FileText, CalendarDays } from '../ui/icons'
 import type { PageProps } from '../App'
 import { numSetting, type WidgetId } from '../lib/workbench'
 import { WORKBENCH_PATH } from '../lib/workbenchDoc'
 import { useStore } from '../lib/store'
 import { docBackend, useDemoMode, useLiveMode } from '../lib/api'
+import { syncProviderName } from '../lib/api/calendarSync'
 import { docSync } from '../features/live/docSync'
 import { errText } from '../features/live/errors'
 import { openLiveSession, useLiveProjects } from '../features/live/useLive'
@@ -28,7 +30,7 @@ import { buildProjectTree, countSubtreeProjects, isClosedProjectStatus, isPaused
 import { relTime, clock, dayLabel } from '../lib/format'
 import { ymd, NOW } from '../lib/clock'
 import type { Task, TodoItem } from '../data/types'
-import { AutoGrowTextarea, Button, Check_, IconButton, Pill, Progress, SectionHeader, Skeleton, StatusLabel, cx } from '../ui'
+import { AutoGrowTextarea, Button, Check_, ConfirmDialog, IconButton, Pill, Progress, SectionHeader, Skeleton, StatusLabel, cx } from '../ui'
 import { createImeGuard, isImeEvent } from '../ui/ime'
 import { clampHomeLimit, formatCompactTodoDue, splitTodoDisplay } from '../pages/today/todayModel'
 
@@ -85,8 +87,12 @@ function WidgetShell({
 // ---- WidgetSchedule --------------------------------------------------------
 
 export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeader, onResetToday, railVariant }: WidgetProps) {
-  const { events } = useStore()
+  const { events, putEvent, toast } = useStore()
   const t = useT(); const lang = useLang()
+  const [contextMenu, setContextMenu] = useState<{ id: string; x: number; y: number } | null>(null)
+  const [cancelTargetId, setCancelTargetId] = useState<string | null>(null)
+  const contextMenuRef = useRef<HTMLDivElement>(null)
+  const contextTriggerRef = useRef<HTMLElement | null>(null)
   const today = ymd(0)
   const activeDay = selectedDate ?? today
   const days = numSetting('schedule', settings, 'days')
@@ -102,6 +108,44 @@ export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeade
           : a.start.slice(0, 10).localeCompare(b.start.slice(0, 10)) || (a.allDay ? -1 : b.allDay ? 1 : a.start.localeCompare(b.start))),
     [events, activeDay, lastDay, days, selectedDate],
   )
+  const contextEvent = contextMenu ? matchingEvs.find((event) => event.id === contextMenu.id) : undefined
+  const contextMenuEventId = contextEvent?.id
+  const cancelTarget = cancelTargetId ? events.find((event) => event.id === cancelTargetId && event.status !== 'cancelled') : undefined
+  const openContextMenu = useCallback((event: MouseEvent, id: string) => {
+    event.preventDefault()
+    event.stopPropagation()
+    contextTriggerRef.current = event.currentTarget as HTMLElement
+    const width = 198, height = 48
+    setCancelTargetId(null)
+    setContextMenu({
+      id,
+      x: Math.max(8, Math.min(event.clientX + 4, window.innerWidth - width - 8)),
+      y: Math.max(8, Math.min(event.clientY + 4, window.innerHeight - height - 8)),
+    })
+  }, [])
+
+  useEffect(() => {
+    if (!contextMenu) return
+    const close = () => setContextMenu(null)
+    const outside = (event: PointerEvent) => {
+      if (!contextMenuRef.current?.contains(event.target as Node)) close()
+    }
+    const escape = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      close()
+      contextTriggerRef.current?.focus()
+    }
+    document.addEventListener('pointerdown', outside)
+    document.addEventListener('keydown', escape)
+    window.addEventListener('resize', close)
+    return () => {
+      document.removeEventListener('pointerdown', outside)
+      document.removeEventListener('keydown', escape)
+      window.removeEventListener('resize', close)
+    }
+  }, [contextMenu])
 
   const allDay = matchingEvs.filter((e) => e.allDay)
   const allTimed = matchingEvs.filter((e) => !e.allDay)
@@ -137,6 +181,7 @@ export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeade
   )
 
   return (
+    <>
     <WidgetShell
       id="schedule"
       title={t('home.widget.schedule')}
@@ -145,7 +190,7 @@ export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeade
     >
       {allDay.length > 0 && (
         <div className="wb-sch-allday">
-          {allDay.slice(0, 3).map((e) => <span key={e.id} className="wb-sch-allday-ev">{!selectedDate && e.start.slice(0, 10) !== today && `${dayLabel(e.start, lang)} · `}{e.title}</span>)}
+          {allDay.slice(0, 3).map((e) => <span key={e.id} className="wb-sch-allday-ev" onContextMenu={(event) => openContextMenu(event, e.id)}>{!selectedDate && e.start.slice(0, 10) !== today && `${dayLabel(e.start, lang)} · `}{e.title}</span>)}
         </div>
       )}
       {timed.length > 0 && (
@@ -185,7 +230,7 @@ export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeade
             }
             return (
               <li key={e.id}>
-                <button className="wb-sch-row" onClick={() => go('calendar', e.id)}>
+                <button className="wb-sch-row" onClick={() => go('calendar', e.id)} onContextMenu={(event) => openContextMenu(event, e.id)}>
                   <span className="wb-sch-time">{clock(e.start)}</span>
                   <span className={cx('wb-sch-dot', ongoing && 'wb-sch-dot-on')} aria-hidden />
                   <span className="wb-sch-title">
@@ -207,6 +252,43 @@ export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeade
         </button>
       )}
     </WidgetShell>
+    {contextMenu && contextMenuEventId && createPortal(
+      <div
+        ref={contextMenuRef}
+        className="wb-sch-ctxmenu"
+        style={{ left: contextMenu.x, top: contextMenu.y }}
+        role="menu"
+        aria-label={t('calendar.act.cancel')}
+        onPointerDown={(event) => event.stopPropagation()}
+        onContextMenu={(event) => event.preventDefault()}
+      >
+        <button type="button" role="menuitem" className="is-danger" autoFocus onClick={() => {
+          setCancelTargetId(contextMenuEventId)
+          setContextMenu(null)
+        }}>
+          <CalendarX2 size={14} aria-hidden />
+          {t('calendar.act.cancel')}
+        </button>
+      </div>, document.body,
+    )}
+    <ConfirmDialog
+      open={Boolean(cancelTarget)}
+      danger
+      title={t('calendar.cancel.title', { title: cancelTarget?.title ?? '' })}
+      body={cancelTarget?.syncedTo
+        ? t('calendar.cancel.bodySynced', { name: syncProviderName(cancelTarget.syncedTo, t) })
+        : t('calendar.cancel.body')}
+      confirmLabel={t('calendar.cancel.confirm')}
+      onClose={() => setCancelTargetId(null)}
+      onConfirm={() => {
+        const target = cancelTarget
+        if (!target) return
+        putEvent({ ...target, status: 'cancelled' })
+        toast(t('calendar.toast.cancelled', { title: target.title }), { undo: () => putEvent(target) })
+        setCancelTargetId(null)
+      }}
+    />
+    </>
   )
 }
 
