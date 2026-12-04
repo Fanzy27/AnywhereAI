@@ -365,9 +365,10 @@ export function isSubordinateBotToolAllowed(name, opts = {}) {
 
 let markAgentLoopRequestFn
 let markAgentLoopRequestPromise
+let markAgentLoopRequestSettled = false
 
 export function ensureMarkAgentLoopRequest() {
-  if (typeof markAgentLoopRequestFn === 'function') return Promise.resolve(markAgentLoopRequestFn)
+  if (markAgentLoopRequestSettled) return Promise.resolve(markAgentLoopRequestFn)
   if (markAgentLoopRequestPromise) return markAgentLoopRequestPromise
 
   const candidates = [
@@ -375,47 +376,62 @@ export function ensureMarkAgentLoopRequest() {
     process.env.AA_DSH_INSTALL_ANCHOR,
     new URL('../../desktop/runtime/package.json', import.meta.url),
   ]
+  let anyResolvable = false
   for (const anchor of candidates) {
     if (!anchor) continue
     try {
       if (typeof anchor === 'string' && !anchor.startsWith('file:') && !existsSync(anchor)) continue
+      if (anchor instanceof URL && !existsSync(anchor)) continue
       const req = createRequire(anchor)
       const mod = req('@deepseek-ai/dsh-llm')
       if (typeof mod?.markAgentLoopRequest === 'function') {
         markAgentLoopRequestFn = mod.markAgentLoopRequest
+        markAgentLoopRequestSettled = true
         markAgentLoopRequestPromise = Promise.resolve(markAgentLoopRequestFn)
         return markAgentLoopRequestPromise
       }
-    } catch {
+    } catch (err) {
+      if (err?.code !== 'MODULE_NOT_FOUND') anyResolvable = true
       // Try next anchor or async ESM fallback.
     }
   }
 
+  if (!anyResolvable) {
+    markAgentLoopRequestSettled = true
+    markAgentLoopRequestPromise = Promise.resolve(undefined)
+    return markAgentLoopRequestPromise
+  }
+
   markAgentLoopRequestPromise = (async () => {
-    for (const anchor of candidates) {
-      if (!anchor) continue
-      try {
-        if (anchor === import.meta.url) {
-          const mod = await import('@deepseek-ai/dsh-llm')
-          if (typeof mod?.markAgentLoopRequest === 'function') {
-            markAgentLoopRequestFn = mod.markAgentLoopRequest
-            return markAgentLoopRequestFn
+    try {
+      for (const anchor of candidates) {
+        if (!anchor) continue
+        try {
+          if (anchor === import.meta.url) {
+            const mod = await import('@deepseek-ai/dsh-llm')
+            if (typeof mod?.markAgentLoopRequest === 'function') {
+              markAgentLoopRequestFn = mod.markAgentLoopRequest
+              return markAgentLoopRequestFn
+            }
+          } else {
+            if (typeof anchor === 'string' && !anchor.startsWith('file:') && !existsSync(anchor)) continue
+            if (anchor instanceof URL && !existsSync(anchor)) continue
+            const req = createRequire(anchor)
+            const resolved = req.resolve('@deepseek-ai/dsh-llm')
+            const mod = await import(pathToFileURL(resolved).href)
+            if (typeof mod?.markAgentLoopRequest === 'function') {
+              markAgentLoopRequestFn = mod.markAgentLoopRequest
+              return markAgentLoopRequestFn
+            }
           }
-        } else {
-          if (typeof anchor === 'string' && !anchor.startsWith('file:') && !existsSync(anchor)) continue
-          const req = createRequire(anchor)
-          const resolved = req.resolve('@deepseek-ai/dsh-llm')
-          const mod = await import(pathToFileURL(resolved).href)
-          if (typeof mod?.markAgentLoopRequest === 'function') {
-            markAgentLoopRequestFn = mod.markAgentLoopRequest
-            return markAgentLoopRequestFn
-          }
+        } catch {
+          // Try next candidate.
         }
-      } catch {
-        // Try next candidate.
       }
+      return undefined
+    } finally {
+      markAgentLoopRequestSettled = true
     }
-    return undefined
   })()
   return markAgentLoopRequestPromise
 }
@@ -449,6 +465,9 @@ export function registerSessionLlmToolFilter(agent, predicate, label = 'anywhere
         const nextOpts = { ...options, tools: filtered }
         if (typeof markAgentLoopRequestFn === 'function') {
           markAgentLoopRequestFn(nextOpts)
+          return llm.stream(nextOpts)
+        }
+        if (markAgentLoopRequestSettled) {
           return llm.stream(nextOpts)
         }
         return (async function* () {

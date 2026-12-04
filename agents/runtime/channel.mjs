@@ -55,12 +55,13 @@ export class HostChannel {
     for (const p of this.pending.values()) { clearTimeout(p.timer); const failure = p.method === 'send' ? 'E_OUTCOME_UNKNOWN' : code; p.reject(Object.assign(new Error(failure), { code: failure })) }
     this.pending.clear()
   }
-  async request(method, params = {}) {
+  async request(method, params = {}, opts = {}) {
     await this.ready
     if (this.dead || !this.child.connected) throw Object.assign(new Error('E_CHIEF_HOST_EXIT'), { code: 'E_CHIEF_HOST_EXIT' })
+    const timeoutMs = Number.isFinite(opts?.timeoutMs) && opts.timeoutMs > 0 ? Math.floor(opts.timeoutMs) : this.callTimeoutMs
     return new Promise((resolve, reject) => {
       const timeoutCode = method === 'send' ? 'E_OUTCOME_UNKNOWN' : 'E_CHIEF_TIMEOUT'
-      const id = randomUUID(); const timer = setTimeout(() => { this.pending.delete(id); reject(Object.assign(new Error(timeoutCode), { code: timeoutCode })) }, this.callTimeoutMs)
+      const id = randomUUID(); const timer = setTimeout(() => { this.pending.delete(id); reject(Object.assign(new Error(timeoutCode), { code: timeoutCode })) }, timeoutMs)
       this.pending.set(id, { resolve, reject, timer, method })
       try { this.child.send({ type: 'request', id, method, params }, error => { if (!error) return; const p = this.pending.get(id); if (p) { clearTimeout(p.timer); this.pending.delete(id); reject(Object.assign(new Error('E_CHIEF_HOST_EXIT'), { code: 'E_CHIEF_HOST_EXIT' })) } }) } catch { clearTimeout(timer); this.pending.delete(id); reject(Object.assign(new Error('E_CHIEF_HOST_EXIT'), { code: 'E_CHIEF_HOST_EXIT' })) }
     })

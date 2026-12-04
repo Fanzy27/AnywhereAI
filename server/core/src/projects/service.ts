@@ -749,8 +749,10 @@ export class ProjectsService {
     if (patch.name !== undefined) put('name', patch.name.trim())
     if (patch.description !== undefined) put('description', patch.description)
     let rootPathChanged = false
+    let attemptedRootPath = cur.root_path
     if (patch.rootPath !== undefined) {
       const nextRoot = normalizeProjectPath(patch.rootPath)
+      attemptedRootPath = nextRoot
       if (nextRoot !== cur.root_path) {
         rootPathChanged = true
         put('root_path', nextRoot)
@@ -782,7 +784,7 @@ export class ProjectsService {
           throw new ProtocolError('E_CONFLICT', 'an active project already binds this device and root_path', {
             reason: 'duplicate_project_root',
             deviceId: cur.device_id,
-            rootPath: cur.root_path,
+            rootPath: attemptedRootPath,
           })
         }
         throw e
@@ -870,6 +872,7 @@ export class ProjectsService {
           await this.hub.store.archive(cur.bot_session_id).catch(() => undefined)
         }
       }
+      await this.hub.botOrg?.removeBot(cur.bot_agent_id).catch(() => undefined)
       await this.hub.mcp?.cleanupAgentBindings(cur.bot_agent_id).catch(() => undefined)
       await this.db.query(`DELETE FROM agent_tool_policies WHERE agent_id = $1`, [cur.bot_agent_id])
     }

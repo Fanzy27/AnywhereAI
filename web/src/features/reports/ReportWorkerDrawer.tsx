@@ -102,6 +102,7 @@ export function ReportWorkerDrawer({ go }: { go: PageProps['go'] }) {
   const loadSnapshot = useCallback(async (sessionId: string) => {
     const reqId = ++reqIdRef.current
     setLoading(true)
+    setLoadingOlder(false)
     setIssue(null)
     setMeta(null)
     setTranscript(EMPTY_TRANSCRIPT)
@@ -137,6 +138,7 @@ export function ReportWorkerDrawer({ go }: { go: PageProps['go'] }) {
   useEffect(() => {
     if (!target) {
       reqIdRef.current++
+      setLoadingOlder(false)
       return
     }
     void loadSnapshot(target.sessionId)
@@ -145,10 +147,9 @@ export function ReportWorkerDrawer({ go }: { go: PageProps['go'] }) {
   useEffect(() => {
     if (!target) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation()
-        closeWorkerDrawer()
-      }
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return
+      e.stopPropagation()
+      closeWorkerDrawer()
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)

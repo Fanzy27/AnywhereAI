@@ -3,6 +3,7 @@
  * Pure time-zone and calendar helpers are kept local so this file is testable without a browser.
  */
 import { z } from 'zod'
+import { ProtocolError } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import { loadStructure } from '../extract/structure.ts'
@@ -178,13 +179,15 @@ export async function loadCompressedSessionBriefing(
        FROM session_digest_head h JOIN sessions s ON s.id = h.session_id
       WHERE s.kind = 'normal' AND s.worker = false AND s.state <> 'archived'
         AND (
-          h.turn_count > 0
-          OR EXISTS (
+          EXISTS (
             SELECT 1 FROM session_digest_entry e
              WHERE e.session_id = h.session_id AND e.ended_at >= $1 AND e.ended_at < $2
           )
+          OR (
+            h.turn_count > 0
+            AND COALESCE(h.last_turn_at, s.last_at) >= $1 AND COALESCE(h.last_turn_at, s.last_at) < $2
+          )
         )
-        AND COALESCE(h.last_turn_at, s.last_at) >= $1 AND COALESCE(h.last_turn_at, s.last_at) < $2
       ORDER BY COALESCE(h.last_turn_at, s.last_at) DESC, h.session_id ASC
       LIMIT 400`,
     [opts.startMs, opts.endMs],
@@ -404,8 +407,8 @@ export class DailyDigest {
   async update(patch: { enabled?: boolean; localTime?: string; timezone?: string }): Promise<DailySettingsT> {
     const current = await this.get()
     const next = { ...current, ...patch }
-    if (!/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(next.localTime)) throw new Error('E_VALIDATION')
-    try { new Intl.DateTimeFormat('en', { timeZone: next.timezone }) } catch { throw new Error('E_VALIDATION') }
+    if (!/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(next.localTime)) throw new ProtocolError('E_VALIDATION', `invalid localTime: ${next.localTime}`)
+    try { new Intl.DateTimeFormat('en', { timeZone: next.timezone }) } catch { throw new ProtocolError('E_VALIDATION', `invalid timezone: ${next.timezone}`) }
     // Enabling from off is an explicit request: clear today's claim so a time already passed can run immediately.
     const lastRunDate = patch.enabled === true && !current.enabled ? null : current.lastRunDate
     const r = await this.db.query(

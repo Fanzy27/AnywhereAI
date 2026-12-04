@@ -393,6 +393,7 @@ export class BotOrgService {
     const id = botId.trim()
     if (!id || id === CHIEF_BOT_ID) return
     await this.queue.run('org', async () => {
+      this.cachedSnapshot = undefined
       const existingOrg = await this.readDoc(BOT_ORG_PATH)
       if (!existingOrg) return
       const parsed = parseBotOrgDoc(existingOrg.body)
@@ -435,6 +436,7 @@ export class BotOrgService {
   async reconcileFromRuntime(opts: { createIfMissing?: boolean } = {}): Promise<void> {
     if (this.stopped) return
     await this.queue.run('org', async () => {
+      this.cachedSnapshot = undefined
       const existingOrg = await this.readDoc(BOT_ORG_PATH)
       if (!existingOrg && opts.createIfMissing !== true && !this.autoCreate) {
         return

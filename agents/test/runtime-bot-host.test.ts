@@ -132,12 +132,15 @@ test('ensureBotTools mounts the Anywhere MCP server once per Bot agent scope', a
   }
   await assert.rejects(
     ensureBotTools({ sessionController: failingController, mcpClient, bot: { id: 'bot-bad', sessionId: 'sess-bad' }, config }),
-    (err: any) => err instanceof Error
-      && err.code === 'E_AGENT_UNAVAILABLE'
-      && /E_BOT_AGENT_UNAVAILABLE/.test(err.message)
-      && /SessionFormatError/.test(err.message)
-      && err.details?.sessionId === 'sess-bad'
-      && err.details?.causeCode === 'gateway/internal',
+    (err: unknown) => {
+      const e = err as Error & { code?: string; details?: { sessionId?: string; causeCode?: string } }
+      return e instanceof Error
+        && e.code === 'E_AGENT_UNAVAILABLE'
+        && /E_BOT_AGENT_UNAVAILABLE/.test(e.message)
+        && /SessionFormatError/.test(e.message)
+        && e.details?.sessionId === 'sess-bad'
+        && e.details?.causeCode === 'gateway/internal'
+    },
   )
 })
 

@@ -281,7 +281,12 @@ function TodayPageInner({ go }: PageProps) {
         {docError && (
           <div className="wb-banner" role="status">
             <span>{t('home.doc.invalid', { line: docError.line, msg: t(`docs.err.${docError.code}.msg`, docError.params) })}</span>
-            <button className="wb-banner-btn" onClick={() => go('docs', WORKBENCH_MOBILE_PATH)}>{t('home.doc.source')}</button>
+            <button
+              className="wb-banner-btn"
+              onClick={() => go('docs', documentBodies[WORKBENCH_MOBILE_PATH] !== undefined ? WORKBENCH_MOBILE_PATH : WORKBENCH_PATH)}
+            >
+              {t('home.doc.source')}
+            </button>
           </div>
         )}
 

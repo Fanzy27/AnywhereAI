@@ -21,6 +21,15 @@ import {
 
 const READ_POLL_MS = 30_000
 const PUSH_DEBOUNCE_MS = 150
+const MAX_READ_SYNC_CHUNK = 200
+
+/** Split deduplicated read keys into <=200 chunks matching `POST /api/v1/reminders/reads` batch limits. */
+export function chunkReadKeys(keys: readonly string[], chunkSize = MAX_READ_SYNC_CHUNK): string[][] {
+  const size = Math.max(1, chunkSize)
+  const out: string[][] = []
+  for (let i = 0; i < keys.length; i += size) out.push(keys.slice(i, i + size))
+  return out
+}
 
 function loadLocalMap(): ReadTimestampMap {
   try {
@@ -193,7 +202,9 @@ class ReminderReadStore {
       const nextServer: ReadTimestampMap = { ...this.serverMap }
       for (const k of clean) nextServer[k] = Math.max(nextServer[k] ?? 0, now)
       this.serverMap = pruneTimestampMap(nextServer, now)
-      void hubClient.post('/api/v1/reminders/reads', { keys: clean.slice(0, 200) }).catch(() => undefined)
+      for (const batch of chunkReadKeys(clean, MAX_READ_SYNC_CHUNK)) {
+        void hubClient.post('/api/v1/reminders/reads', { keys: batch }).catch(() => undefined)
+      }
     }
     this.recompute()
   }

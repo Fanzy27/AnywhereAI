@@ -1,0 +1,65 @@
+/**
+ * Pure session visibility, cache-patching, and cross-session answer key helpers for `useLive.ts`.
+ * Zero React dependencies so unit tests exercise the exact runtime functions directly.
+ */
+import { put, snapshot } from '../../lib/cache'
+import { visibleSession } from '../../lib/api/mappers'
+import type { SessionMeta } from '../../lib/api/protocol'
+
+/** Composite key isolating identical `requestId`s across distinct sessions in `AnswerTracker`. */
+export function sessionAnswerKey(sessionId: string, requestId: string): string {
+  return `${sessionId}\u0000${requestId}`
+}
+
+/**
+ * Visible user-facing live session predicate:
+ * excludes both `kind === 'ask-fork'` side-channel forks AND `worker === true` background
+ * worker sessions (Monitor Bot / Briefing Bot periodic runs) so they never leak into normal lists.
+ */
+export function isVisibleLiveSession(
+  meta: Pick<SessionMeta, 'kind' | 'worker'> | null | undefined,
+): boolean {
+  if (!meta) return false
+  return visibleSession(meta as SessionMeta) && meta.worker !== true
+}
+
+/**
+ * Apply an authoritative SSE `meta` frame to `live:<hk>:sessions`.
+ * Returns `true` when the frame was fully handled (including intentionally ignoring absent
+ * hidden `worker` / `ask-fork` sessions so callers do NOT fire redundant REST list refetches).
+ */
+export function patchCachedSessionMeta(hk: string, meta: SessionMeta): boolean {
+  const key = `live:${hk}:sessions`
+  const cur = snapshot<SessionMeta[]>(key)
+  if (!cur) return !isVisibleLiveSession(meta)
+  const idx = cur.value.findIndex((s) => s.id === meta.id)
+  if (!isVisibleLiveSession(meta)) {
+    if (idx < 0) return true
+    const next = cur.value.slice()
+    next.splice(idx, 1)
+    put(key, next, true)
+    return true
+  }
+  if (idx < 0) {
+    // Upsert newly-created visible session arriving via SSE delta replay so no full-list refetch is needed.
+    const next = [meta, ...cur.value]
+      .sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0))
+      .slice(0, 100)
+    put(key, next, true)
+    return true
+  }
+  const prev = cur.value[idx]!
+  const merged: SessionMeta = {
+    ...prev,
+    ...meta,
+    workingMode: meta.workingMode,
+    backgroundTasks: meta.backgroundTasks,
+    ...((prev.lastReadAt ?? 0) > (meta.lastReadAt ?? 0) ? { lastReadAt: prev.lastReadAt } : {}),
+  }
+  if (merged.workingMode === undefined) delete merged.workingMode
+  if (merged.backgroundTasks === undefined) delete merged.backgroundTasks
+  const next = cur.value.slice()
+  next[idx] = merged
+  put(key, next, true)
+  return true
+}

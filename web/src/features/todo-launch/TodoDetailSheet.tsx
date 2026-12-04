@@ -4,7 +4,9 @@ import { FileText, Plus, X } from '../../ui/icons'
 import type { DocNode, TodoItem } from '../../data/types'
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
+import { useMonitor } from '../../lib/api/monitor'
 import { todoStateOf } from '../../lib/todoSessions'
+import { filterEligibleTodoAgents, mergeTodoLinks, resolveTodoLink } from './todoDetailModel'
 import {
   AgentTile,
   AutoGrowTextarea,
@@ -37,6 +39,7 @@ export function TodoDetailSheet({ todo, open, onClose, onStart, onOpenDoc }: {
 }) {
   const t = useT()
   const { updateTodo, ensureTodoDetailDoc, agents, devices, docs, toast } = useStore()
+  const monitorAgentId = useMonitor().data?.agentId ?? null
   const deviceLabel = (a: (typeof agents)[number]) => a.deviceName ?? (a.deviceId ? devices.find((d) => d.id === a.deviceId)?.name : undefined)
   const [text, setText] = useState(todo.text)
   const [notes, setNotes] = useState(todo.notes ?? '')
@@ -57,7 +60,7 @@ export function TodoDetailSheet({ todo, open, onClose, onStart, onOpenDoc }: {
 
   const files = useMemo(() => flat(docs).filter((n) => n.type !== 'folder' && !n.path.startsWith('system/')), [docs])
   const titleOf = (path: string) => files.find((f) => f.path === path)?.title
-  const eligible = useMemo(() => agents.filter((a) => a.kind === 'cli' || a.kind === 'server-bot' || a.kind === 'device-bot'), [agents])
+  const eligible = useMemo(() => filterEligibleTodoAgents(agents, monitorAgentId), [agents, monitorAgentId])
 
   const agentOptions = useMemo<SelectOption[]>(() => {
     const list: SelectOption[] = [
@@ -101,16 +104,14 @@ export function TodoDetailSheet({ todo, open, onClose, onStart, onOpenDoc }: {
   }, [files, links])
 
   const addLink = (raw: string) => {
-    const v = raw.trim().replace(/^\[\[|\]\]$/g, '')
-    if (!v) return
-    const hit = files.find((f) => f.path === v) ?? files.find((f) => f.title.toLowerCase() === v.toLowerCase())
-    const path = hit?.path ?? v
+    const path = resolveTodoLink(raw, files)
+    if (!path) return
     if (!links.includes(path)) setLinks([...links, path])
     setLinkDraft('')
   }
 
   const draftPatch = () => {
-    const pending = linkDraft.trim() ? [...links, linkDraft.trim()] : links
+    const pending = mergeTodoLinks(links, linkDraft, files)
     return {
       ...(text.trim() && text.trim() !== todo.text ? { text: text.trim() } : {}),
       notes: notes.trim() || undefined,

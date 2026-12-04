@@ -282,7 +282,7 @@ export function MobileInboxView({
   useEffect(() => {
     if (!detailOpen) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.defaultPrevented) return
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return
       const nestedDialogs = document.querySelectorAll('[role="dialog"]:not(.mob-inbox-sheet)')
       if (nestedDialogs.length > 0) return
       e.preventDefault()

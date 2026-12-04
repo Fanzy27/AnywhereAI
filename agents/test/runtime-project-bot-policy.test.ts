@@ -93,7 +93,7 @@ test('enforceProjectBotPolicy applies 4-layer isolation, strips bot-identity, su
     ]
     const restrictions: Array<{ allow?: string[]; deny?: string[] }> = []
     const preExecuteHandlers: Array<(exec: any, next: () => Promise<any>) => Promise<any>> = []
-    const promptAssembleHandlers: Array<(payload: any, next: () => Promise<any>) => Promise<any>> = []
+    const promptAssembleHandlers: Array<(assembly: any, context: any, next: () => Promise<any>) => Promise<any>> = []
     const sandboxModes: Array<{ session: unknown; mode: string }> = []
     const promptSections: Array<{ name: string; order: number; interpolate: boolean; text: string; disposed?: boolean }> = []
 

@@ -103,7 +103,7 @@ export class ChiefService {
     await this.digest.backfillHeads()
     await recoverDispatches(this.hub, this.events, this.ledger)
     this.offs.push(this.digest.attach())
-    this.offs.push(this.hub.store.addListener({ onMeta: (m) => this.onMeta(m.id, m.state, m.privacy ?? 'normal', m.title, m.kind, m.agentId, m.queued) }))
+    this.offs.push(this.hub.store.addListener({ onMeta: (m) => this.onMeta(m.id, m.state, m.privacy ?? 'normal', m.title, m.kind, m.agentId, m.queued, m.worker) }))
     this.offs.push(this.hub.onOnlineChange((id, online) => {
       const job = this.onDevice(id, online); this.deviceJobs.add(job)
       void job.finally(() => this.deviceJobs.delete(job))
@@ -206,8 +206,8 @@ export class ChiefService {
     void job.finally(() => this.receiptJobs.delete(job))
   }
 
-  private onMeta(id: string, state: string, privacy: string, title: string, kind: string | undefined, agentId?: string, queued?: number): void {
-    if (kind === 'ask-fork') return
+  private onMeta(id: string, state: string, privacy: string, title: string, kind: string | undefined, agentId?: string, queued?: number, worker?: boolean): void {
+    if (kind === 'ask-fork' || worker === true) return
     const prev = this.states.get(id)
     const wasBusy = this.busySessions.has(id)
     const nowBusy = state === 'running' || state === 'waiting_user' || (queued ?? 0) > 0

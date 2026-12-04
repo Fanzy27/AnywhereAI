@@ -13,7 +13,9 @@ import { invalidateAgentCatalog } from '../../lib/api/catalog'
 import { ApiError, isApiError } from '../../lib/api/client'
 import { AnswerTracker, IDLE, submitAnswer, type AnswerPayload, type AnswerState } from '../../lib/api/answers'
 import type { PendingRequestSummary } from '../../../../packages/protocol/src/recovery.ts'
-import { mapAgent, mapDevice, mapProjectBoard, mapSession, parseProjectsResponse, parseTasks, visibleSession, wireAgentId, type HubAgent, type HubDevice, type MappedSession, type MappedTask } from '../../lib/api/mappers'
+import { mapAgent, mapDevice, mapProjectBoard, mapSession, parseProjectsResponse, parseTasks, wireAgentId, type HubAgent, type HubDevice, type MappedSession, type MappedTask } from '../../lib/api/mappers'
+import { isVisibleLiveSession, patchCachedSessionMeta, sessionAnswerKey } from './liveSessionHelpers'
+export { isVisibleLiveSession, patchCachedSessionMeta, sessionAnswerKey }
 import type { DeliverResult, SessionEvent, SessionMeta, SessionQueueState } from '../../lib/api/protocol'
 import type { InputAttachment } from '../../../../packages/protocol/src/deliver.ts'
 import type { ConnState } from '../../lib/api/stream'
@@ -245,42 +247,6 @@ export async function patchAgentPreferences(
   }
   return null
 }
-export function patchCachedSessionMeta(hk: string, meta: SessionMeta): boolean {
-  const key = `live:${hk}:sessions`
-  const cur = snapshot<SessionMeta[]>(key)
-  if (!cur) return false
-  const idx = cur.value.findIndex((s) => s.id === meta.id)
-  if (!visibleSession(meta)) {
-    if (idx < 0) return false
-    const next = cur.value.slice()
-    next.splice(idx, 1)
-    put(key, next, true)
-    return true
-  }
-  if (idx < 0) {
-    // Upsert newly-created visible session arriving via SSE delta replay so no full-list refetch is needed.
-    const next = [meta, ...cur.value]
-      .sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0))
-      .slice(0, 100)
-    put(key, next, true)
-    return true
-  }
-  const prev = cur.value[idx]!
-  const merged: SessionMeta = {
-    ...prev,
-    ...meta,
-    workingMode: meta.workingMode,
-    backgroundTasks: meta.backgroundTasks,
-    ...((prev.lastReadAt ?? 0) > (meta.lastReadAt ?? 0) ? { lastReadAt: prev.lastReadAt } : {}),
-  }
-  if (merged.workingMode === undefined) delete merged.workingMode
-  if (merged.backgroundTasks === undefined) delete merged.backgroundTasks
-  const next = cur.value.slice()
-  next[idx] = merged
-  put(key, next, true)
-  return true
-}
-
 /**
  * Optimistically reflect committed turn/session lifecycle SSE events in `live:<hk>:sessions` immediately so
  * foreground lists on any tab (Home / Inbox / Chat) never wait for a follow-up REST poll. Authoritative `meta`
@@ -313,7 +279,7 @@ export function useLiveSessions(): LiveList<Session> {
   const l = useLiveList<{ sessions: SessionMeta[] }, SessionMeta>(
     'sessions',
     '/api/v1/sessions?limit=100',
-    (r) => r.sessions.filter(visibleSession),
+    (r) => r.sessions.filter(isVisibleLiveSession),
     { persist: true, skipRefreshOnCursorReplay: true },
   )
   const hub = useHub()
@@ -350,7 +316,11 @@ export function useLiveTasks(): LiveList<MappedTask> {
     let due: number | null = null
     const off = clientStream().subscribe((frame) => {
       const m = frame.msg
-      if (m.type !== 'meta' && !(m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended'))) return
+      if (m.type === 'meta') {
+        if (!isVisibleLiveSession(m.session)) return
+      } else if (!(m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended'))) {
+        return
+      }
       if (due !== null) return
       due = window.setTimeout(() => { due = null; void l.refresh({ coalesceMs: 1_500 }) }, 300)
     })
@@ -393,7 +363,11 @@ export function useLiveProjects(opts?: { status?: ProjectStatus | 'all'; deviceI
     const offPresence = stream.subscribePresence(schedule)
     const offFrames = stream.subscribe((frame) => {
       const m = frame.msg
-      if (m.type !== 'meta' && !(m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended' || m.event.kind === 'exited' || m.event.kind === 'app_request' || m.event.kind === 'app_resolved'))) return
+      if (m.type === 'meta') {
+        if (!isVisibleLiveSession(m.session)) return
+      } else if (!(m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended' || m.event.kind === 'exited' || m.event.kind === 'app_request' || m.event.kind === 'app_resolved'))) {
+        return
+      }
       schedule()
     })
     return () => {
@@ -450,7 +424,11 @@ export function useLiveProjectBoard(projectId: string | undefined, enabled = tru
     })
     const offFrames = stream.subscribe((frame) => {
       const m = frame.msg
-      if (m.type !== 'meta' && !(m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended' || m.event.kind === 'exited' || m.event.kind === 'app_request' || m.event.kind === 'app_resolved'))) return
+      if (m.type === 'meta') {
+        if (!isVisibleLiveSession(m.session)) return
+      } else if (!(m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended' || m.event.kind === 'exited' || m.event.kind === 'app_request' || m.event.kind === 'app_resolved'))) {
+        return
+      }
       schedule()
     })
     return () => {
@@ -561,7 +539,7 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
   const [lastLiveAt, setLastLiveAt] = useState<number | null>(() => clientStream().liveAt)
   const [error, setError] = useState<ApiError | null>(null)
   const tracker = useRef(new AnswerTracker())
-  const [, bump] = useState(0)
+  const [answerVer, bump] = useState(0)
 
   // Read the cache synchronously: a warm session paints on the first frame of the switch (no skeleton, no "connecting").
   const view = useMemo(() => (id && hk ? storeView(hk, id) : undefined), [id, hk, version]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -752,35 +730,47 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
 
   /** Refetch the snapshot (realigned view) and report whether `requestId` is still pending on the hub. */
   const recheck = useCallback(async (requestId: string) => {
+    if (!id) return
+    const key = sessionAnswerKey(id, requestId)
     const tr = tracker.current
-    tr.recheck(requestId); bump((n) => n + 1)
+    tr.recheck(key); bump((n) => n + 1)
     let still = true
     try {
-      if (hk && id) {
+      if (hk) {
         await ensureSnapshot(hk, id, { history: false })
         still = (storeGet(hk, id)?.pending ?? []).some((p) => p.id === requestId)
       }
     } catch { still = true }
-    tr.rechecked(requestId, still); bump((n) => n + 1)
+    tr.rechecked(key, still); bump((n) => n + 1)
   }, [hk, id])
   const submit = useCallback(async (requestId: string, p: AnswerPayload) => {
     if (!id) return
+    const key = sessionAnswerKey(id, requestId)
     const tr = tracker.current
-    const b = tr.begin(requestId, p)
+    const b = tr.begin(key, p)
     if (b.duplicate) return                       // same click while in flight / buttons disabled: never a second POST
     bump((n) => n + 1)
     try {
       const r = await submitAnswer(hubClient, id, requestId, p, b.key)
-      if (r.accepted) tr.ack(requestId); else tr.fail(requestId, new ApiError('E_CONFLICT', 'the device no longer has this request', 409))
-    } catch (e) { tr.fail(requestId, e) }
+      if (r.accepted) tr.ack(key); else tr.fail(key, new ApiError('E_CONFLICT', 'the device no longer has this request', 409))
+    } catch (e) { tr.fail(key, e) }
     bump((n) => n + 1)
-    if (tr.get(requestId).kind === 'conflict') void recheck(requestId)   // already answered elsewhere: show the hub's truth
+    if (tr.get(key).kind === 'conflict') void recheck(requestId)   // already answered elsewhere: show the hub's truth
   }, [id, recheck])
   const loadOlder = useCallback(async () => {
     if (!hk || !id) return
     try { await revealOlder(hk, id) } catch (e) { setError(asErr(e)) }
   }, [hk, id])
-  const answers = useMemo(() => ({ stateOf: (rid: string) => tracker.current.get(rid) ?? IDLE, submit, recheck }), [submit, recheck])
+  const answers = useMemo(
+    () => ({
+      stateOf: (rid: string) => (id ? tracker.current.get(sessionAnswerKey(id, rid)) : IDLE),
+      submit,
+      recheck,
+    }),
+    // answerVer ensures memoized consumers observe state transitions for the current session's pending requests.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [id, submit, recheck, answerVer],
+  )
 
   const viewError = error ?? view?.error ?? null
   const loading = streaming && !!id && !view?.ready && !viewError

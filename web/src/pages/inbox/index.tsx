@@ -60,14 +60,21 @@ import { Button, Card, Check_, DateField, EmptyState, IconButton, Kbd, Overlay, 
 import { permissionEngineOf, permissionLabel, permissionView } from '../../features/chat/permissionLabel'
 import {
   collectBatchChangesets,
+  executeChunkedBatchDecide,
   isBatchEligibleCandidate,
   isBatchEligibleDemo,
   isBatchEligibleLive,
+  isImeComposingEvent,
   isSafeKeyboardApproveDemo,
   isSafeKeyboardApproveLive,
   pruneBatchKeys,
+  pruneOptimisticDoneKeys,
+  resolveInboxDeepLink,
   revertChangesetsReverse,
+  shouldIgnoreInboxKeyEvent,
   toggleBatchKey,
+  type DeepLinkActiveEntry,
+  type DeepLinkCompletedEntry,
 } from './batchTriage'
 
 type Filter = 'all' | 'need' | 'proposal' | 'suggestion'
@@ -169,24 +176,52 @@ function useInboxInspectorWidth() {
 }
 
 function LightboxImageContent({ image, initialSrc, onDownload }: { image: AcceptanceImage; initialSrc?: string; onDownload?: () => void }) {
-  const [src, setSrc] = useState<string | undefined>(initialSrc ?? (!image.deviceId && !image.attachmentId ? image.url : undefined))
+  const t = useT()
+  const directSrc = initialSrc ?? (!image.deviceId && !image.attachmentId ? image.url : undefined)
+  const [src, setSrc] = useState<string | undefined>(directSrc)
+  const [failedCode, setFailedCode] = useState<string | null>(null)
+
   useEffect(() => {
     let cancelled = false
-    if (initialSrc) { setSrc(initialSrc); return }
+    setFailedCode(null)
+    if (initialSrc) {
+      setSrc(initialSrc)
+      return
+    }
     if (image.deviceId && image.path) {
+      setSrc(undefined)
       void fetchDeviceImageBlobUrl(image.deviceId, image.path, image.mimeType || 'image/png')
         .then((u) => { if (!cancelled) setSrc(u) })
-        .catch(() => undefined)
+        .catch((e) => { if (!cancelled) setFailedCode(errorCodeOf(e)) })
     } else if (image.attachmentId) {
+      setSrc(undefined)
       void fetchAttachmentBlobUrl(image.attachmentId)
         .then((u) => { if (!cancelled) setSrc(u) })
-        .catch(() => undefined)
+        .catch((e) => { if (!cancelled) setFailedCode(errorCodeOf(e)) })
     } else if (image.url) {
       setSrc(image.url)
+    } else {
+      setSrc(undefined)
+      setFailedCode('E_NOT_FOUND')
     }
     return () => { cancelled = true }
   }, [image, initialSrc])
+
   const displayPath = image.path || image.title || image.caption || image.url || 'image.png'
+  if (failedCode) {
+    return (
+      <div className="orca-modal-preview" data-testid="inbox-lightbox-error">
+        <div className="orca-pane-empty" role="alert">
+          <span>{t('wb.preview.imageError')} · {errText(t, failedCode)}</span>
+          {onDownload && (
+            <Button size="sm" variant="secondary" onClick={onDownload}>
+              {t('wb.preview.download')}
+            </Button>
+          )}
+        </div>
+      </div>
+    )
+  }
   return (
     <div className="orca-modal-preview">
       <ImageViewer filePath={displayPath} blobUrl={src} onDownload={onDownload} />
@@ -215,6 +250,8 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const { startDrag: startInspectorDrag } = useInboxInspectorWidth()
   const [done, setDone] = useState<Set<string>>(() => new Set())
   const [reviews, setReviews] = useState<ReviewNotif[]>([])
+  const [reviewBusyId, setReviewBusyId] = useState<number | null>(null)
+  const approvingCandidateIdsRef = useRef<Set<string>>(new Set())
   const [dispatchNotices, setDispatchNotices] = useState<{ id: string; title: string; code: string }[]>([])
   const [filter, setFilter] = useState<LiveFilter>('all')
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
@@ -253,13 +290,25 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     loadReviews()
     return clientStream().subscribeInbox(() => loadReviews())
   }, [loadReviews])
+  // Prune optimistically-hidden keys once the hub drops them so a future request reusing `(sessionId, requestId)` is never hidden.
+  useEffect(() => {
+    setDone((prev) => {
+      if (prev.size === 0) return prev
+      const next = pruneOptimisticDoneKeys(prev, inbox.data.map(inboxItemKey))
+      return next.size === prev.size ? prev : next
+    })
+  }, [inbox.data])
+
   const decideReview = async (n: ReviewNotif, decision: 'accept' | 'reject') => {
-    if (!n.ref) return
+    if (!n.ref || reviewBusyId !== null) return
+    setReviewBusyId(n.id)
     try {
       await new HubClient({ hub: () => getHub() ?? null }).request('POST', `/api/v1/tasks/${encodeURIComponent(n.ref)}/review`, { body: { decision, notification_id: n.id } })
       setReviews((p) => p.filter((x) => x.id !== n.id))
       toast(t(decision === 'accept' ? 'inbox.review.accepted' : 'inbox.review.rejected'))
-    } catch { toast(t('inbox.review.failed'), { tone: 'danger' }) }
+    } catch { toast(t('inbox.review.failed'), { tone: 'danger' }) } finally {
+      setReviewBusyId(null)
+    }
   }
   const items = useMemo(() => inbox.data.filter((i) => !done.has(inboxItemKey(i))), [inbox.data, done])
   const candidates = useMemo(() => candidateCardsOf(ext.data), [ext.data])
@@ -895,16 +944,19 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     if (ids.length === 0) return
     setBatchBusy(action)
     try {
-      const results: CandidateBatchItemResult[] = []
-      for (let i = 0; i < ids.length; i += 25) {
-        const chunk = ids.slice(i, i + 25)
-        const res = await batchDecideCandidates({
-          ids: chunk,
-          action,
-          allowDocPatchAppend: action === 'approve',
-        })
-        results.push(...res.results)
-      }
+      const { results } = await executeChunkedBatchDecide(
+        ids,
+        async (chunk) => {
+          const res = await batchDecideCandidates({
+            ids: chunk,
+            action,
+            allowDocPatchAppend: action === 'approve',
+            rebaseStaleTodos: action === 'approve',
+          })
+          return res.results
+        },
+        25,
+      )
       const succeeded = results.filter((r) => r.ok)
       const failed = results.filter((r) => !r.ok)
       const changesetIds = collectBatchChangesets(results)
@@ -951,6 +1003,8 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   }
 
   const approveSingleSafeCandidate = async (candidate: Candidate): Promise<void> => {
+    if (approvingCandidateIdsRef.current.has(candidate.id)) return
+    approvingCandidateIdsRef.current.add(candidate.id)
     try {
       const r = await decideCandidate(candidate.id, { action: 'approve' })
       await ext.refresh()
@@ -973,52 +1027,79 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
       }
     } catch (e) {
       toast(t('inbox.extract.candidate.error', { error: errText(t, errorCodeOf(e)) }), { tone: 'danger' })
+    } finally {
+      approvingCandidateIdsRef.current.delete(candidate.id)
     }
   }
 
-  // Focus & scroll target item at most once per `param` navigation (e.g. from Home WidgetInbox `go('inbox', item.id)`)
+  // Focus & scroll target item at most once per `param` navigation (including `#/inbox/completed` and completed archive keys)
   const appliedParamRef = useRef<string | null>(null)
   useEffect(() => {
     if (!onActive || !param) {
       appliedParamRef.current = null
       return
     }
-    if (appliedParamRef.current === param || allEntries.length === 0) return
-    const match = allEntries.find((e) =>
-      e.key === param
-      || ('item' in e && (e.item.requestId === param || inboxItemKey(e.item) === param))
-      || ('confirmation' in e && e.confirmation.id === param)
-      || ('calConflict' in e && e.calConflict.id === param)
-      || ('candidate' in e && e.candidate.id === param)
-      || ('proposal' in e && e.proposal.id === param)
-      || ('acceptance' in e && e.acceptance.id === param),
-    )
-    if (!match) return
+    if (appliedParamRef.current === param) return
+    const activeIndex: DeepLinkActiveEntry[] = allEntries.map((e) => {
+      if ('item' in e) return { key: e.key, group: e.group, ids: [inboxItemKey(e.item)], fallbackIds: [e.item.requestId] }
+      if ('confirmation' in e) return { key: e.key, group: e.group, ids: [e.confirmation.id] }
+      if ('calConflict' in e) return { key: e.key, group: e.group, ids: [e.calConflict.id] }
+      if ('candidate' in e) return { key: e.key, group: e.group, ids: [e.candidate.id] }
+      if ('proposal' in e) return { key: e.key, group: e.group, ids: [e.proposal.id] }
+      if ('acceptance' in e) return { key: e.key, group: e.group, ids: [e.acceptance.id] }
+      if ('review' in e) return { key: e.key, group: e.group, ids: [`rev:${e.review.id}`, String(e.review.id)] }
+      return { key: e.key, group: e.group, ids: [e.dispatchNotice.id] }
+    })
+    const completedIndex: DeepLinkCompletedEntry[] = completedEntries.map((e) => ({
+      key: e.key,
+      ids: [e.completed.id],
+    }))
+    const resolved = resolveInboxDeepLink(param, activeIndex, completedIndex)
+    if (!resolved) return
     appliedParamRef.current = param
-    setFilter((f) => (f === 'all' || f === match.group ? f : 'all'))
-    setSelectedKey(match.key)
-    if (phone) {
-      setMobileOpenKey(match.key)
-      go('inbox', undefined, { replace: true })
+    if (resolved.filter === 'completed') {
+      setFilter('completed')
+      if (resolved.key) {
+        setSelectedKey(resolved.key)
+        if (phone && param !== 'completed') {
+          setMobileOpenKey(resolved.key)
+          go('inbox', undefined, { replace: true })
+          return
+        }
+      }
+      if (resolved.key) {
+        requestAnimationFrame(() => {
+          const el = document.getElementById(`live-inbox-${resolved.key}`)
+          el?.scrollIntoView({ block: 'center' })
+          el?.focus({ preventScroll: true })
+        })
+      }
       return
     }
-    requestAnimationFrame(() => {
-      const el = document.getElementById(`live-inbox-${match.key}`)
-      el?.scrollIntoView({ block: 'center' })
-      el?.focus({ preventScroll: true })
-    })
-  }, [onActive, param, allEntries, phone, go])
+    setFilter((f) => (f === 'all' || f === resolved.filter ? f : 'all'))
+    if (resolved.key) {
+      setSelectedKey(resolved.key)
+      if (phone) {
+        setMobileOpenKey(resolved.key)
+        go('inbox', undefined, { replace: true })
+        return
+      }
+      requestAnimationFrame(() => {
+        const el = document.getElementById(`live-inbox-${resolved.key}`)
+        el?.scrollIntoView({ block: 'center' })
+        el?.focus({ preventScroll: true })
+      })
+    }
+  }, [onActive, param, allEntries, completedEntries, phone, go])
 
   // Unified rapid keyboard navigation on desktop & tablet live triage
   useEffect(() => {
     const navList: readonly { key: string }[] = isCompletedFilter ? completedEntries : filteredEntries
     if (!kbd || !onActive || navList.length === 0) return
     const on = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return
+      if (shouldIgnoreInboxKeyEvent(e)) return
       const el = e.target as HTMLElement | null
-      if (el?.closest('input, textarea, select, [contenteditable="true"]')) return
-      if (document.querySelector('[role="dialog"]')) return
-      if (e.key === 'Escape' && selectedBatchKeys.size > 0) {
+      if (e.key === 'Escape' && selectedBatchKeys.size > 0 && batchBusy === null) {
         e.preventDefault()
         setSelectedBatchKeys(new Set())
         return
@@ -1038,12 +1119,14 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
       }
       if (isCompletedFilter || !activeEntry) return
       if (k === 'x') {
+        if (batchBusy !== null) return
         e.preventDefault()
         if (isBatchEligibleLive(activeEntry)) toggleBatchSelect(activeEntry.key)
         else toast(t('inbox.batch.ineligibleHint'))
         return
       }
       if (k === 'a') {
+        if (batchBusy !== null) return
         if (isSafeKeyboardApproveLive(activeEntry) && 'candidate' in activeEntry) {
           e.preventDefault()
           void approveSingleSafeCandidate(activeEntry.candidate)
@@ -1063,7 +1146,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     document.addEventListener('keydown', on)
     return () => document.removeEventListener('keydown', on)
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [kbd, desktop, onActive, isCompletedFilter, completedEntries, filteredEntries, activeCompletedEntry, activeEntry, selectedBatchKeys.size])
+  }, [kbd, desktop, onActive, isCompletedFilter, completedEntries, filteredEntries, activeCompletedEntry, activeEntry, selectedBatchKeys.size, batchBusy])
 
   const card = (item: InboxPending) => {
     const base = dockUi(t, answers.stateOf(item), () => { void answers.recheck(item) })
@@ -1672,6 +1755,12 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                 <button type="button" className="cx-queue-btn" onClick={() => void ext.refresh()}>{t('inbox.extract.retry')}</button>
               </p>
             )}
+            {calSync.error && (
+              <p className="inbox-error" role="alert">
+                {t('inbox.live.loadError', { error: errText(t, calSync.error.code) })}{' '}
+                <button type="button" className="cx-queue-btn" onClick={() => void calSync.refresh()}>{t('inbox.live.retry')}</button>
+              </p>
+            )}
             {isCompletedFilter && completed.error && (
               <p className="inbox-error" role="alert">
                 {t('inbox.completed.loadError', { error: errText(t, completed.error.code) })}{' '}
@@ -1880,7 +1969,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
 
   /* Phone (< 720px): 4 switchable message-list layouts + detail sheet / push view */
   if (phone) {
-    const errorBanner = (inbox.error || ext.error) ? (
+    const errorBanner = (inbox.error || ext.error || calSync.error || (isCompletedFilter && completed.error)) ? (
       <>
         {inbox.error && (
           <p className="inbox-error" role="alert">
@@ -1892,6 +1981,18 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
           <p className="inbox-error" role="alert">
             {t('inbox.extract.loadError', { error: errText(t, ext.error.code) })}{' '}
             <button type="button" className="cx-queue-btn" onClick={() => void ext.refresh()}>{t('inbox.extract.retry')}</button>
+          </p>
+        )}
+        {calSync.error && (
+          <p className="inbox-error" role="alert">
+            {t('inbox.live.loadError', { error: errText(t, calSync.error.code) })}{' '}
+            <button type="button" className="cx-queue-btn" onClick={() => void calSync.refresh()}>{t('inbox.live.retry')}</button>
+          </p>
+        )}
+        {isCompletedFilter && completed.error && (
+          <p className="inbox-error" role="alert">
+            {t('inbox.completed.loadError', { error: errText(t, completed.error.code) })}{' '}
+            <button type="button" className="cx-queue-btn" onClick={() => void completed.refresh()}>{t('inbox.live.retry')}</button>
           </p>
         )}
       </>
@@ -1994,6 +2095,18 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
           <p className="inbox-error" role="alert">
             {t('inbox.extract.loadError', { error: errText(t, ext.error.code) })}{' '}
             <button type="button" className="cx-queue-btn" onClick={() => void ext.refresh()}>{t('inbox.extract.retry')}</button>
+          </p>
+        )}
+        {calSync.error && (
+          <p className="inbox-error" role="alert">
+            {t('inbox.live.loadError', { error: errText(t, calSync.error.code) })}{' '}
+            <button type="button" className="cx-queue-btn" onClick={() => void calSync.refresh()}>{t('inbox.live.retry')}</button>
+          </p>
+        )}
+        {isCompletedFilter && completed.error && (
+          <p className="inbox-error" role="alert">
+            {t('inbox.completed.loadError', { error: errText(t, completed.error.code) })}{' '}
+            <button type="button" className="cx-queue-btn" onClick={() => void completed.refresh()}>{t('inbox.live.retry')}</button>
           </p>
         )}
         {!isCompletedFilter && eligibleLiveKeys.length > 0 && (
@@ -2229,11 +2342,11 @@ function DemoPage({ param, go }: PageProps) {
   useEffect(() => {
     if (!kbd || !onActive) return
     const on = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isImeComposingEvent(e)) return
       if (e.metaKey || e.ctrlKey || e.altKey) return
       if (e.key === 'Escape' && editId && desktop) { setEditId(null); return }
+      if (shouldIgnoreInboxKeyEvent(e)) return
       const el = e.target as HTMLElement | null
-      if (el?.closest('input, textarea, select, [contenteditable="true"]')) return
-      if (document.querySelector('[role="dialog"]')) return
       if (editId) return
       if (e.key === 'Escape' && selectedDemoIds.size > 0) {
         e.preventDefault()

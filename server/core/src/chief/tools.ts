@@ -57,6 +57,7 @@ import {
   type AcceptanceDocLink, type AcceptanceFileLink, type AcceptanceImage, type AcceptanceTodoLink, type AcceptanceUrlLink, type AssessmentDraft, type BlockerKind, type InboxInputOption, type SideEffect,
 } from '@anywhereai/protocol'
 import { newId } from '../util/ids.ts'
+import { KeyedQueue } from '../util/sync.ts'
 import { forbiddenTarget, loadPolicy, resolveLevel, autoAppliedToday } from '../extract/policy.ts'
 import { dispatchTodoCandidatePush, emitTaskCandidate, maybeEmitPendingPatchHandoff, type PendingPatchHandoffCandidate } from '../extract/notify.ts'
 import { timelineSink } from '../docs/timeline.ts'
@@ -492,6 +493,7 @@ export class ToolRouter {
   private readonly d: ToolDeps
   private readonly hub: Hub
   private readonly calls = new Map<string, number[]>()
+  private readonly candidateLocks = new KeyedQueue()
   private readonly now: () => number
   private readonly defs: { name: string; description: string; schema: z.ZodType; tier: 'none' | 'read' | 'act'; maxBytes?: number; run: (c: Ctx, a: any) => Promise<Record<string, unknown>> }[]
 
@@ -1578,14 +1580,41 @@ export class ToolRouter {
     return principal.kind === 'token' && principal.agent === true && principal.projectId === undefined && principal.agentId !== undefined
   }
 
-  private monitorExcludedAgents(): string[] {
-    return [...new Set(['chief', 'ag_monitor', 'ag_reporter', this.d.cfg.AA_MONITOR_AGENT_ID, this.d.cfg.AA_REPORTER_AGENT_ID])]
+  private async monitorExcludedAgents(principal?: Principal): Promise<string[]> {
+    const out = new Set<string>(['chief', BUILTIN_MONITOR_AGENT_ID, BUILTIN_REPORTER_AGENT_ID])
+    if (this.d.cfg.AA_MONITOR_AGENT_ID && this.d.cfg.AA_MONITOR_AGENT_ID !== 'auto') out.add(this.d.cfg.AA_MONITOR_AGENT_ID)
+    if (this.d.cfg.AA_REPORTER_AGENT_ID && this.d.cfg.AA_REPORTER_AGENT_ID !== 'auto') out.add(this.d.cfg.AA_REPORTER_AGENT_ID)
+    if (principal?.kind === 'token' && principal.agentId) out.add(principal.agentId)
+    for (const dev of await this.devices()) {
+      for (const a of dev.node_hello?.agents ?? []) {
+        if (
+          a.kind === 'super'
+          || a.id === BUILTIN_MONITOR_AGENT_ID
+          || a.id === BUILTIN_REPORTER_AGENT_ID
+          || (a.kind === 'server-bot' && isBuiltinWorkerBotName(a.name))
+        ) {
+          out.add(a.id)
+        }
+      }
+    }
+    return [...out]
+  }
+
+  /** Serialize concurrent mutations on one or more source candidate IDs in sorted order (deadlock-free). */
+  private async withCandidateLocks<T>(ids: string[], fn: () => Promise<T>): Promise<T> {
+    const sorted = [...new Set(ids)].sort()
+    if (sorted.length === 0) return fn()
+    const runAt = (idx: number): Promise<T> => {
+      if (idx >= sorted.length) return fn()
+      return this.candidateLocks.run(sorted[idx]!, () => runAt(idx + 1))
+    }
+    return runAt(0)
   }
 
   /** Monitor Bot read-only drilldown guard: blocks worker sessions and internal system sessions (chief/monitor/reporter). */
-  private assertMonitorCanInspectSession(principal: Principal, s: SessionRow, what: string): void {
+  private async assertMonitorCanInspectSession(principal: Principal, s: SessionRow, what: string): Promise<void> {
     if (!this.isMonitorCaller(principal)) return
-    const blockedAgents = new Set(this.monitorExcludedAgents())
+    const blockedAgents = new Set(await this.monitorExcludedAgents(principal))
     if (s.worker === true || blockedAgents.has(s.agent_id)) {
       throw new ProtocolError('E_FORBIDDEN', `${what} is not allowed on worker or internal system sessions`, {
         sessionId: s.id,
@@ -1825,7 +1854,20 @@ export class ToolRouter {
     tool: 'agent_send' | 'session_open' | 'todo_launch',
     mp: { id: string; name: string; slug: string; bot_agent_id: string; bot_session_id: string | null },
     rawReason: string | undefined,
+    customBotId?: string,
   ): string {
+    if (customBotId !== undefined) {
+      throw new ProtocolError(
+        'E_FORBIDDEN',
+        `target belongs to Managed Project "${mp.name}" (${mp.id} / ${mp.slug}) managed by Project Bot "${mp.bot_agent_id}"; direct bypass_project_bot_reason exemption is restricted to Chief`,
+        {
+          reason: 'managed_project_bypass_chief_only',
+          tool,
+          projectId: mp.id,
+          callerBotId: customBotId,
+        },
+      )
+    }
     const reason = rawReason?.trim() ?? ''
     if (reason.length < 4) {
       throw new ProtocolError(
@@ -2231,7 +2273,7 @@ export class ToolRouter {
     }
   }
 
-  private async agentSessions(c: Ctx, a: { agent: string; device?: string; project?: string; include_project_children: boolean; active?: boolean; cwd?: string; task?: string; limit: number }): Promise<Record<string, unknown>> {
+  private async agentSessions(c: Ctx, a: { agent: string; device?: string; project?: string; include_project_children: boolean; include_archived?: boolean; active?: boolean; cwd?: string; task?: string; limit: number }): Promise<Record<string, unknown>> {
     const scope = await this.requireProjectScope(c.principal)
     let targetDevice = a.device
     let targetProject: string | undefined
@@ -2250,7 +2292,7 @@ export class ToolRouter {
     } else if (a.project) {
       targetProject = await this.resolveProjectId(undefined, { project: a.project })
     }
-    if (this.isMonitorCaller(c.principal) && this.monitorExcludedAgents().includes(a.agent)) {
+    if (this.isMonitorCaller(c.principal) && (await this.monitorExcludedAgents(c.principal)).includes(a.agent)) {
       throw new ProtocolError('E_FORBIDDEN', 'agent_sessions is not allowed on internal system agents', { agentId: a.agent })
     }
     const { dev, decl } = await this.resolveAgent(a.agent, targetDevice)
@@ -2259,7 +2301,7 @@ export class ToolRouter {
 
     const w = [`s.device_id = $1`, `s.agent_id = $2`, `s.kind = 'normal'`, `s.worker = false`]
     const args: unknown[] = [dev.id, a.agent]
-    if (a.active === true) w.push(`s.state IN ('running','waiting_user','queued')`); else if (a.active === false) w.push(`s.state = 'idle'`); else w.push(`s.state <> 'archived'`)
+    if (a.active === true) w.push(`s.state IN ('running','waiting_user','queued')`); else if (a.active === false) w.push(`s.state = 'idle'`); else if (a.include_archived !== true) w.push(`s.state <> 'archived'`)
     if (a.task) { args.push(a.task); w.push(`s.task_id = $${String(args.length)}`) }
     if (targetProject) { args.push(targetProject); w.push(`s.project_id = $${String(args.length)}`) }
     if (a.cwd) { args.push(a.cwd.replace(/[\\%_]/g, (m) => '\\' + m) + '%'); w.push(`s.cwd LIKE $${String(args.length)} ESCAPE '\\'`) }
@@ -2367,7 +2409,7 @@ export class ToolRouter {
           : null
         return {
           id: r.id,
-          title: r.privacy === 'private' ? '' : r.title,
+          title: r.privacy === 'normal' ? r.title : '',
           cwd: r.cwd,
           state: r.state,
           writes: r.writes,
@@ -2434,7 +2476,7 @@ export class ToolRouter {
       targetProject = await this.resolveProjectId(undefined, { project: a.project })
     }
     const isMonitor = this.isMonitorCaller(c.principal)
-    const excludedMonitorAgents = isMonitor ? new Set(this.monitorExcludedAgents()) : undefined
+    const excludedMonitorAgents = isMonitor ? new Set(await this.monitorExcludedAgents(c.principal)) : undefined
     if (isMonitor && a.agent && excludedMonitorAgents!.has(a.agent)) {
       throw new ProtocolError('E_FORBIDDEN', 'agent_digest is not allowed on internal system agents', { agentId: a.agent })
     }
@@ -2443,7 +2485,7 @@ export class ToolRouter {
       if (scope && (s.project_id !== scope.projectId || s.worker === true)) {
         throw new ProtocolError('E_FORBIDDEN', 'session does not belong to this project', { sessionId: s.id, projectId: scope.projectId })
       }
-      this.assertMonitorCanInspectSession(c.principal, s, 'agent_digest')
+      await this.assertMonitorCanInspectSession(c.principal, s, 'agent_digest')
       await this.needEffectiveTier(scope, s.device_id, 'read', 'reading the digest', s.agent_id)
       if (s.privacy !== 'normal' && detail === 'full') throw new ProtocolError('E_PRIVATE', 'detail=full is not available for a private or sensitive session', { sessionId: s.id, privacy: s.privacy })
     }
@@ -2552,9 +2594,11 @@ export class ToolRouter {
               : (it.head.rollingSummary ? truncateText(it.head.rollingSummary, isL1 ? SUPER_AGENT_BRIEF_MAX_CHARS : 200) : null))
           : null
         const { compressedPrefix: fullPrefix, ...headWithoutPrefix } = it.head
+        const maskedTitle = it.head.privacy === 'normal' ? it.head.title : ''
         const headOut = isL1
           ? {
               ...headWithoutPrefix,
+              title: maskedTitle,
               briefSummary: compactBrief,
               rollingSummary: tier === 'L1_search' && it.head.privacy === 'normal' && it.head.rollingSummary
                 ? truncateText(it.head.briefSummary ?? it.head.rollingSummary, 200)
@@ -2562,6 +2606,7 @@ export class ToolRouter {
             }
           : {
               ...it.head,
+              title: maskedTitle,
               ...(fullPrefix ? { compressedPrefix: fullPrefix } : {}),
             }
         return {
@@ -2585,7 +2630,7 @@ export class ToolRouter {
     if (scope && (s.project_id !== scope.projectId || s.worker === true)) {
       throw new ProtocolError('E_FORBIDDEN', 'session does not belong to this project', { sessionId: s.id, projectId: scope.projectId })
     }
-    this.assertMonitorCanInspectSession(c.principal, s, 'session_outline')
+    await this.assertMonitorCanInspectSession(c.principal, s, 'session_outline')
     await this.needEffectiveTier(scope, s.device_id, 'read', 'reading session outline', s.agent_id)
     this.noPrivate(s, 'session_outline')
     return sessionOutline(this.hub.db, s, { offsetTurn: a.offset_turn, limit: a.limit })
@@ -2601,7 +2646,7 @@ export class ToolRouter {
     if (scope && (s.project_id !== scope.projectId || s.worker === true)) {
       throw new ProtocolError('E_FORBIDDEN', 'session does not belong to this project', { sessionId: s.id, projectId: scope.projectId })
     }
-    this.assertMonitorCanInspectSession(c.principal, s, 'session_read')
+    await this.assertMonitorCanInspectSession(c.principal, s, 'session_read')
     await this.needEffectiveTier(scope, s.device_id, 'read', 'reading session content', s.agent_id)
     this.noPrivate(s, 'session_read')
     return sessionRead(this.hub.db, s, {
@@ -2642,7 +2687,8 @@ export class ToolRouter {
     } else if (a.project) {
       targetProjectId = await this.resolveProjectId(undefined, { project: a.project })
     }
-    if (isMonitor && a.agent && this.monitorExcludedAgents().includes(a.agent)) {
+    const excludedForMonitor = isMonitor ? await this.monitorExcludedAgents(c.principal) : undefined
+    if (isMonitor && a.agent && excludedForMonitor!.includes(a.agent)) {
       throw new ProtocolError('E_FORBIDDEN', 'session_grep is not allowed on internal system agents', { agentId: a.agent })
     }
     if (a.session) {
@@ -2650,7 +2696,7 @@ export class ToolRouter {
       if (scope && (s.project_id !== scope.projectId || s.worker === true)) {
         throw new ProtocolError('E_FORBIDDEN', 'session does not belong to this project', { sessionId: s.id, projectId: scope.projectId })
       }
-      this.assertMonitorCanInspectSession(c.principal, s, 'session_grep')
+      await this.assertMonitorCanInspectSession(c.principal, s, 'session_grep')
       await this.needEffectiveTier(scope, s.device_id, 'read', 'searching session content', s.agent_id)
       this.noPrivate(s, 'session_grep')
     }
@@ -2673,7 +2719,7 @@ export class ToolRouter {
       agent: a.agent,
       device: scope ? scope.deviceId : a.device,
       ...(targetProjectId ? { projectId: targetProjectId } : {}),
-      ...(isMonitor ? { excludeAgents: this.monitorExcludedAgents(), excludeWorkers: true } : {}),
+      ...(isMonitor ? { excludeAgents: excludedForMonitor!, excludeWorkers: true } : {}),
       cwd: a.cwd,
       since: a.since,
       until: a.until,
@@ -2694,7 +2740,7 @@ export class ToolRouter {
     if (scope && (s.project_id !== scope.projectId || s.worker === true)) {
       throw new ProtocolError('E_FORBIDDEN', 'session does not belong to this project', { sessionId: s.id, projectId: scope.projectId })
     }
-    this.assertMonitorCanInspectSession(c.principal, s, 'agent_transcript')
+    await this.assertMonitorCanInspectSession(c.principal, s, 'agent_transcript')
     await this.needEffectiveTier(scope, s.device_id, 'read', 'reading a transcript', s.agent_id)
     this.noPrivate(s, 'agent_transcript')
     const w = [`session_id = $1`]; const args: unknown[] = [s.id]
@@ -2791,6 +2837,7 @@ export class ToolRouter {
         ...(a.device !== undefined ? { device: a.device } : {}),
         ...(a.project !== undefined ? { project: a.project } : {}),
         include_project_children: a.include_project_children,
+        include_archived: a.include_archived,
         ...(a.active !== undefined ? { active: a.active } : {}),
         ...(a.cwd !== undefined ? { cwd: a.cwd } : {}),
         ...(a.task !== undefined ? { task: a.task } : {}),
@@ -3561,8 +3608,19 @@ export class ToolRouter {
       if (allowedIds && !allowedIds.has(dev.id)) continue
       if (a.device && dev.id !== a.device) continue
       const online = this.hub.isOnline(dev.id)
-      if (!tierAtLeast(await this.tierOf(dev.id), 'read')) continue
-      const agents = (dev.node_hello?.agents ?? []).map((d) => ({ id: d.id, kind: d.kind, state: online ? d.state : 'offline', runtime: d.engine.runtime }))
+      const devTier = scope ? await this.effectiveTier(dev.id, undefined, scope.autonomyMode) : await this.tierOf(dev.id)
+      if (!tierAtLeast(devTier, 'read')) continue
+      const agents = (dev.node_hello?.agents ?? [])
+        .filter((d) => {
+          if (
+            d.id === BUILTIN_MONITOR_AGENT_ID
+            || d.id === BUILTIN_REPORTER_AGENT_ID
+            || (d.kind === 'server-bot' && isBuiltinWorkerBotName(d.name))
+          ) return false
+          if (scope && (d.kind === 'super' || d.kind === 'server-bot')) return false
+          return true
+        })
+        .map((d) => ({ id: d.id, kind: d.kind, state: online ? d.state : 'offline', runtime: d.engine.runtime }))
       out.push({
         id: dev.id, name: dev.name, online, presence: presence.get(dev.id) ?? { deviceId: dev.id, state: online ? 'online' : 'offline', lastSeenAt: null, offlineSince: null, revision: 0 },
         tools: (dev.node_hello?.tools ?? []).map((t) => ({ name: t.name, tier: t.tier, required_permission: requiredTier(t.tier), scope: t.scope, ...(t.description ? { description: t.description } : {}) })),
@@ -3615,7 +3673,7 @@ export class ToolRouter {
       if (!decl) throw new ProtocolError('E_TOOL_NOT_DECLARED', `the device did not declare the tool "${a.tool}"`, { deviceId: dev.id, tool: a.tool })
       const need = requiredTier(decl.tier)
       if (need === 'never') throw new ProtocolError('E_FORBIDDEN', `the tool "${a.tool}" is declared as never callable`, { deviceId: dev.id, tool: a.tool })
-      await this.needTier(dev.id, need, `calling the device tool "${a.tool}"`)
+      await this.needEffectiveTier(scope, dev.id, need, `calling the device tool "${a.tool}"`)
       if (!this.hub.isOnline(dev.id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: dev.id })
       const requestId = `dev-${createHash('sha256').update(c.actor + '\0' + (a.request_id ?? '') + '\0' + this.now().toString()).digest('hex').slice(0, 24)}`
       const r = await this.hub.callDevice(dev.id, 'node.tool.call', { tool: a.tool, args: (a.args ?? {}) as Record<string, JsonValue>, requestId }, 60_000)
@@ -4012,7 +4070,7 @@ export class ToolRouter {
         ? await this.findManagedProjectForDirectDispatch({ session: sess, deviceId, cwd: targetCwd, agentId, decl })
         : undefined
       const bypassReason = managedProj
-        ? this.assertManagedProjectDirectExemption('agent_send', managedProj, a.bypass_project_bot_reason)
+        ? this.assertManagedProjectDirectExemption('agent_send', managedProj, a.bypass_project_bot_reason, customBotId)
         : undefined
       if (managedProj && a.task && managedProj.bot_session_id) {
         const dup = (await this.hub.db.query<{ request_id: string }>(
@@ -4306,21 +4364,43 @@ export class ToolRouter {
       const lc: LedgerCtx = { actor: c.actor, tool: 'agent_ask', sessionId: sess.id, agentId: sess.agent_id, deviceId: sess.device_id ?? undefined, requestId: a.request_id }
       const intent = await this.d.ledger.intent(lc, a.question, { mode: a.mode, allow_tools: a.allow_tools })
       const tried: { mode: string; code: string; message: string }[] = []
+      let deviceAttemptFailed = false
+      const deadlineMs = this.now() + Math.max(1, a.timeout_s) * 1_000
       try {
-        const order: ('fork' | 'snapshot' | 'digest')[] = a.mode === 'auto' ? ['fork', 'snapshot', 'digest'] : a.mode === 'digest' ? ['digest'] : a.mode === 'fork' ? ['fork'] : ['snapshot', 'digest']
+        const order: ('fork' | 'snapshot' | 'readonly_resume' | 'digest')[] =
+          a.mode === 'auto'
+            ? ['fork', 'snapshot', 'digest']
+            : a.mode === 'digest'
+              ? ['digest']
+              : a.mode === 'fork'
+                ? ['fork']
+                : a.mode === 'readonly_resume'
+                  ? ['readonly_resume']
+                  : ['snapshot', 'digest']
         let answered: Record<string, unknown> | undefined
         for (const m of order) {
           if (m === 'digest') { answered = await this.askDigest(sess, a); break }
           if (!supports[m]) { if (a.mode === 'auto') continue; tried.push({ mode: m, code: 'E_FORK_UNSUPPORTED', message: `${m} not supported by this agent` }); continue }
+          if (sess.state === 'archived' && a.mode !== 'fork' && a.mode !== 'readonly_resume') {
+            tried.push({ mode: m, code: 'E_SESSION_ARCHIVED', message: 'session is archived; using historical digest' })
+            continue
+          }
           if (!online) { if (a.mode === 'auto') { tried.push({ mode: m, code: 'E_DEVICE_OFFLINE', message: 'device is not connected' }); continue } throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: sess.device_id }) }
-          try { answered = await this.askDevice(sess, m, a); break }
+          const remainingMs = deadlineMs - this.now()
+          if (tried.some((x) => x.code === 'E_ASK_TIMEOUT') && remainingMs < 1_000) {
+            break
+          }
+          const attemptTimeoutS = Math.max(1, Math.min(a.timeout_s, Math.ceil(Math.max(1_000, remainingMs) / 1_000)))
+          try { answered = await this.askDevice(sess, m, { ...a, timeout_s: attemptTimeoutS }); break }
           catch (e) {
             const code = e instanceof ProtocolError ? e.code : 'E_INTERNAL'
-            // explicit fork never degrades; auto / snapshot continue down the ladder and say so
-            if (a.mode === 'fork' || !(code === 'E_FORK_UNSUPPORTED' || code === 'E_DEVICE_OFFLINE' || code === 'E_ASK_TIMEOUT' || code === 'E_UNSUPPORTED_METHOD' || code === 'E_NO_ENGINE_REF' || code === 'E_AGENT_UNAVAILABLE')) throw e
+            // explicit fork / readonly_resume never degrade; auto / snapshot continue down the ladder and say so
+            if (a.mode === 'fork' || a.mode === 'readonly_resume' || !(code === 'E_FORK_UNSUPPORTED' || code === 'E_DEVICE_OFFLINE' || code === 'E_ASK_TIMEOUT' || code === 'E_UNSUPPORTED_METHOD' || code === 'E_NO_ENGINE_REF' || code === 'E_AGENT_UNAVAILABLE' || code === 'E_SESSION_NOT_FOUND' || code === 'E_SESSION_ARCHIVED')) throw e
+            deviceAttemptFailed = true
             tried.push({ mode: m, code, message: e instanceof ProtocolError ? e.message : 'failed' })
           }
         }
+        if (!answered && order.includes('digest')) answered = await this.askDigest(sess, a)
         if (!answered) throw new ProtocolError('E_FORK_UNSUPPORTED', 'no ask mode available', { available })
         const modeUsed = String(answered['mode_used'])
         const modelAsked = modeUsed !== 'digest'
@@ -4331,9 +4411,11 @@ export class ToolRouter {
             ? 'device_offline'
             : tried.some((x) => x.code === 'E_ASK_TIMEOUT')
               ? 'timeout'
-              : tried.length > 0
-                ? 'fork_failed'
-                : 'agent_unsupported'
+              : !deviceAttemptFailed && tried.length > 0 && tried.every((x) => x.code === 'E_FORK_UNSUPPORTED')
+                ? 'agent_unsupported'
+                : tried.length > 0
+                  ? 'fork_failed'
+                  : 'agent_unsupported'
         const degradationNotice = !degraded
           ? null
           : !modelAsked
@@ -4376,7 +4458,7 @@ export class ToolRouter {
     })
   }
 
-  private async askDevice(s: SessionRow, mode: 'fork' | 'snapshot', a: { question: string; timeout_s: number; max_reply_chars: number; allow_tools: boolean; fork_point: 'last_turn_end' | 'now' }): Promise<Record<string, unknown>> {
+  private async askDevice(s: SessionRow, mode: 'fork' | 'snapshot' | 'readonly_resume', a: { question: string; timeout_s: number; max_reply_chars: number; allow_tools: boolean; fork_point: 'last_turn_end' | 'now' }): Promise<Record<string, unknown>> {
     const dev = s.device_id as string
     const timeoutMs = a.timeout_s * 1_000
     try {
@@ -4498,11 +4580,12 @@ export class ToolRouter {
         }
       }
       await this.needEffectiveTier(scope, dev.id, 'act', 'opening a session', targetAgent)
+      const customBotId = !scope ? this.customSubordinateBotIdOf(c.principal, c) : undefined
       const managedProj = !scope
         ? await this.findManagedProjectForDirectDispatch({ deviceId: dev.id, cwd: targetCwd, agentId: targetAgent, decl })
         : undefined
       const bypassReason = managedProj
-        ? this.assertManagedProjectDirectExemption('session_open', managedProj, a.bypass_project_bot_reason)
+        ? this.assertManagedProjectDirectExemption('session_open', managedProj, a.bypass_project_bot_reason, customBotId)
         : undefined
       if (decl.state === 'unavailable' || decl.state === 'needs_login') throw new ProtocolError('E_AGENT_UNAVAILABLE', `agent is ${decl.state}`, { state: decl.state })
       if (a.mode !== 'new' && !a.engine_ref) throw new ProtocolError('E_NO_ENGINE_REF', 'resume/attach needs engine_ref')
@@ -5879,11 +5962,12 @@ export class ToolRouter {
           deviceId: proj.device_id,
         })
       }
+      const customBotId = !scope ? this.customSubordinateBotIdOf(c.principal, c) : undefined
       const managedProj = !scope && proj && proj.bot_agent_id !== null && agentId !== proj.bot_agent_id
         ? { id: proj.id, name: proj.name, slug: proj.slug, bot_agent_id: proj.bot_agent_id, bot_session_id: proj.bot_session_id }
         : undefined
       const bypassReason = managedProj
-        ? this.assertManagedProjectDirectExemption('todo_launch', managedProj, a.bypass_project_bot_reason)
+        ? this.assertManagedProjectDirectExemption('todo_launch', managedProj, a.bypass_project_bot_reason, customBotId)
         : undefined
 
       const matchesProjDefaultAgent = Boolean(proj && (!proj.default_agent_id || agentId === proj.default_agent_id))
@@ -6168,9 +6252,13 @@ export class ToolRouter {
       return { ok: true, proposal: { id: proposal.id, status: proposal.status, target: proposal.target, message: proposal.message } }
     }
 
-    // Chief/admin proposal flow: supports BOTH candidate-linked proposals AND standalone proposals (without candidate)
+    // Chief/admin (or Custom Subordinate Bot) proposal flow
+    const customBotId = this.customSubordinateBotIdOf(c.principal, c)
     let row: CandidateRow | undefined
     if (typeof a['candidate'] === 'string' && a['candidate'].trim() !== '') {
+      if (customBotId !== undefined) {
+        throw new ProtocolError('E_FORBIDDEN', 'custom subordinate bot cannot reference or decide global source candidates', { callerBotId: customBotId })
+      }
       row = await getCandidate(this.hub.db, String(a['candidate']))
       if (row === undefined) throw new ProtocolError('E_NOT_FOUND', 'candidate not found')
       if (row.kind !== 'task') throw new ProtocolError('E_VALIDATION', 'only task candidates become proposals')
@@ -6218,6 +6306,15 @@ export class ToolRouter {
       if (proj.status === 'archived') throw new ProtocolError('E_CONFLICT', 'archived project cannot receive proposals', { projectId: projId })
       if (!proj.bot_agent_id || !proj.bot_session_id) {
         throw new ProtocolError('E_CONFLICT', 'project does not have an active Project Bot', { projectId: projId })
+      }
+      if (customBotId !== undefined) {
+        const supervises = await this.hub.botOrg?.isAncestor(customBotId, proj.bot_agent_id).catch(() => false)
+        if (!supervises) {
+          throw new ProtocolError('E_FORBIDDEN', 'custom subordinate bot cannot target an unsupervised Managed Project with mode="project_bot"', {
+            callerBotId: customBotId,
+            projectId: proj.id,
+          })
+        }
       }
       target = ProposalTarget.parse({
         mode: 'project_bot',
@@ -6358,6 +6455,7 @@ export class ToolRouter {
     }
 
     const hasSearch = Boolean((a.query && a.query.trim() !== '') || (a.keywords && a.keywords.length > 0))
+    const monitorExcludes = this.isMonitorCaller(c.principal) ? await this.monitorExcludedAgents(c.principal) : undefined
     if (hasSearch) {
       const searched = await searchProjectRelatedSessions(this.hub.db, {
         projectId,
@@ -6368,7 +6466,7 @@ export class ToolRouter {
         active: a.active,
         includeArchived: a.include_archived === true,
         excludeSessionIds: proj.bot_session_id ? [proj.bot_session_id] : undefined,
-        excludeAgents: this.isMonitorCaller(c.principal) ? this.monitorExcludedAgents() : undefined,
+        excludeAgents: monitorExcludes,
         limit: effectiveLimit,
       })
       const visibleMatches: RelatedProjectSession[] = []
@@ -6429,10 +6527,10 @@ export class ToolRouter {
     const args: unknown[] = [projectId]
     if (a.active === true) w.push(`s.state IN ('running','waiting_user','queued')`)
     else if (a.active === false) w.push(`s.state = 'idle'`)
-    else w.push(`s.state <> 'archived'`)
+    else if (a.include_archived !== true) w.push(`s.state <> 'archived'`)
     if (a.agent) { args.push(a.agent); w.push(`s.agent_id = $${String(args.length)}`) }
-    if (this.isMonitorCaller(c.principal)) {
-      args.push(this.monitorExcludedAgents())
+    if (monitorExcludes) {
+      args.push(monitorExcludes)
       w.push(`NOT (s.agent_id = ANY($${String(args.length)}::text[]))`)
     }
     args.push(effectiveLimit)
@@ -6474,7 +6572,7 @@ export class ToolRouter {
         return {
           id: r.id,
           agent_id: r.agent_id,
-          title: r.privacy === 'private' ? '' : r.title,
+          title: r.privacy === 'normal' ? r.title : '',
           cwd: r.cwd,
           state: r.state,
           writes: r.writes,
@@ -7178,6 +7276,8 @@ export class ToolRouter {
       if (!proj.bot_agent_id || !proj.bot_session_id) {
         throw new ProtocolError('E_CONFLICT', 'project does not have an active Project Bot; dispatch to device agent directly instead', { projectId })
       }
+      const botAgentId = proj.bot_agent_id
+      const botSessionId = proj.bot_session_id
       if (customBotId !== undefined) {
         const supervises = await this.hub.botOrg?.isAncestor(customBotId, proj.bot_agent_id).catch(() => false)
         if (!supervises) {
@@ -7197,6 +7297,13 @@ export class ToolRouter {
         ...(a.candidate ? [a.candidate] : []),
         ...(Array.isArray(a.candidates) ? a.candidates : []),
       ])]
+      if (customBotId !== undefined && candIds.length > 0) {
+        throw new ProtocolError('E_FORBIDDEN', 'custom subordinate bot cannot resolve global source candidates via project_dispatch', {
+          callerBotId: customBotId,
+          projectId: proj.id,
+        })
+      }
+      return this.withCandidateLocks(candIds, async () => {
       const candRows: CandidateRow[] = []
       for (const cid of candIds) {
         const crow = await getCandidate(this.hub.db, cid)
@@ -7240,9 +7347,9 @@ export class ToolRouter {
         }
       }
 
-      if (fromSession) await this.loopCheck(proj.bot_session_id, fromSession)
-      await this.checkPingPongBreaker(proj.id, proj.bot_session_id, 'dispatch')
-      await this.checkRetryBreaker({ actor: c.actor, sessionId: proj.bot_session_id, taskId: a.task })
+      if (fromSession) await this.loopCheck(botSessionId, fromSession)
+      await this.checkPingPongBreaker(proj.id, botSessionId, 'dispatch')
+      await this.checkRetryBreaker({ actor: c.actor, sessionId: botSessionId, taskId: a.task })
       await this.inflightCheck(c.actor)
 
       let contextText = a.context?.trim() ?? ''
@@ -7260,7 +7367,7 @@ export class ToolRouter {
           query: `${a.goal} ${contextText}`,
           preferredAgent: proj.default_agent_id ?? undefined,
           includeArchived: true,
-          excludeSessionIds: [proj.bot_session_id],
+          excludeSessionIds: [botSessionId],
           limit: 3,
           minScore: 4,
         })
@@ -7302,8 +7409,8 @@ export class ToolRouter {
       const lc: LedgerCtx = {
         actor: c.actor,
         tool: 'project_dispatch',
-        sessionId: proj.bot_session_id,
-        agentId: proj.bot_agent_id,
+        sessionId: botSessionId,
+        agentId: botAgentId,
         deviceId: proj.bot_device_id ?? proj.device_id,
         requestId: a.request_id,
         taskId: a.task,
@@ -7315,16 +7422,17 @@ export class ToolRouter {
         dispatch_depth: 1,
         ...(resolvedAttachments.length > 0 ? { attachment_ids: resolvedAttachments.map((x) => x.id) } : {}),
       })
+      let deliverySucceeded = false
       try {
         const cmid = 'chief:prj:' + createHash('sha256').update(c.actor + '\0' + a.request_id).digest('hex').slice(0, 36)
         const inputId = '00000000-0000-4000-8000-' + createHash('sha256').update(cmid).digest('hex').slice(0, 12)
         await this.hub.db.query(
           `INSERT INTO agent_dispatch_receipts(actor,request_id,session_id,input_id,from_session,reply_to,project_id,dispatch_depth,agent_id,device_id,task_id,intent_id,created_at)
            VALUES($1,$2,$3,$4,$5,$6,$7,1,$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING`,
-          [c.actor, a.request_id, proj.bot_session_id, inputId, fromSession ?? null, a.reply_to, proj.id, proj.bot_agent_id, proj.bot_device_id ?? proj.device_id, a.task ?? null, intent, this.now()],
+          [c.actor, a.request_id, botSessionId, inputId, fromSession ?? null, a.reply_to, proj.id, botAgentId, proj.bot_device_id ?? proj.device_id, a.task ?? null, intent, this.now()],
         )
         const dispatchPreview = `[${proj.name}] ${a.goal.replace(/\s+/g, ' ').trim()}`.slice(0, 180)
-        const res = await this.hub.deliver(proj.bot_session_id, {
+        const res = await this.hub.deliver(botSessionId, {
           text,
           when: 'after_turn',
           inputId,
@@ -7337,8 +7445,9 @@ export class ToolRouter {
           await this.d.ledger.outcome(lc, 'failed', intent, `rejected: ${res.code ?? ''} ${res.reason ?? ''}`, { code: res.code ?? null, project_id: proj.id })
           throw new ProtocolError('E_INPUT_REJECTED', res.reason ?? 'the runtime refused the input', { code: res.code ?? null, reason: res.reason ?? null })
         }
+        deliverySucceeded = true
         const delivered = await this.d.ledger.outcome(lc, 'delivered', intent, `landed: ${res.landed}`, { landed: res.landed, input_id: res.inputId, project_id: proj.id })
-        if (a.task) await this.d.tasks.bindSession(a.task, proj.bot_session_id)
+        if (a.task) await this.d.tasks.bindSession(a.task, botSessionId)
 
         // Atomically resolve linked candidates ONLY after delivery succeeded (failed deliveries leave candidates pending).
         const resolvedCandidates: string[] = []
@@ -7393,14 +7502,15 @@ export class ToolRouter {
           delivered_ledger_id: delivered,
         }
       } catch (e) {
-        if (!(e instanceof ProtocolError && e.code === 'E_OUTCOME_UNKNOWN')) {
+        if (!deliverySucceeded && !(e instanceof ProtocolError && e.code === 'E_OUTCOME_UNKNOWN')) {
           await this.hub.db.query(`DELETE FROM agent_dispatch_receipts WHERE actor=$1 AND request_id=$2 AND completed_at IS NULL`, [c.actor, a.request_id]).catch(() => undefined)
         }
-        if (!(e instanceof ProtocolError && e.code === 'E_INPUT_REJECTED')) {
+        if (!deliverySucceeded && !(e instanceof ProtocolError && e.code === 'E_INPUT_REJECTED')) {
           await this.d.ledger.outcome(lc, 'failed', intent, e instanceof ProtocolError ? `${e.code}: ${e.message}` : 'internal error', { code: e instanceof ProtocolError ? e.code : 'E_INTERNAL', project_id: proj.id }).catch(() => undefined)
         }
         throw e
       }
+      })
     })
   }
 }

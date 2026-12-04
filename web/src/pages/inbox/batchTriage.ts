@@ -105,3 +105,141 @@ export async function revertChangesetsReverse(
   }
   return { reverted, failed }
 }
+
+/** True while a CJK/dead-key IME composition session is active (handles WebKit `keyCode === 229`). */
+export function isImeComposingEvent(e: {
+  isComposing?: boolean
+  keyCode?: number
+  nativeEvent?: { isComposing?: boolean; keyCode?: number }
+}): boolean {
+  return Boolean(
+    e.isComposing
+    || e.nativeEvent?.isComposing
+    || e.keyCode === 229
+    || e.nativeEvent?.keyCode === 229,
+  )
+}
+
+interface EditableTargetLike {
+  isContentEditable?: boolean
+  closest?: (selector: string) => unknown
+}
+
+export interface InboxKeyEventLike {
+  defaultPrevented?: boolean
+  metaKey?: boolean
+  ctrlKey?: boolean
+  altKey?: boolean
+  isComposing?: boolean
+  keyCode?: number
+  nativeEvent?: { isComposing?: boolean; keyCode?: number }
+  target?: unknown
+}
+
+const EDITABLE_SELECTOR = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])'
+
+/**
+ * Unified keyboard safety gate for Inbox triage (`j`/`k`/`x`/`a`/`Enter`/`Backspace`/`Escape`):
+ * blocks events during CJK IME composition, inside any editable element (including bare
+ * `contenteditable` / `plaintext-only`), when modifiers are held, or when a modal dialog is open.
+ */
+export function shouldIgnoreInboxKeyEvent(
+  e: InboxKeyEventLike,
+  opts?: { hasOpenDialog?: boolean },
+): boolean {
+  if (e.defaultPrevented) return true
+  if (isImeComposingEvent(e)) return true
+  if (e.metaKey || e.ctrlKey || e.altKey) return true
+  const el = e.target as EditableTargetLike | null | undefined
+  if (el?.isContentEditable) return true
+  if (typeof el?.closest === 'function' && el.closest(EDITABLE_SELECTOR)) return true
+  const dialogOpen = opts?.hasOpenDialog ?? (typeof document !== 'undefined' && Boolean(document.querySelector('[role="dialog"]')))
+  if (dialogOpen) return true
+  return false
+}
+
+export interface DeepLinkActiveEntry {
+  key: string
+  group: string
+  /** Primary identifiers (exact composite keys like `ses_1:req_1`, entity IDs). */
+  ids: readonly string[]
+  /** Secondary fallback identifiers (e.g. bare `requestId`), only checked if no primary ID matches. */
+  fallbackIds?: readonly string[]
+}
+
+export interface DeepLinkCompletedEntry {
+  key: string
+  ids: readonly string[]
+}
+
+/**
+ * Resolve `#/inbox/<param>` across active entries and completed history:
+ *  - `param === 'completed'` switches to the completed archive tab even when the active queue is empty.
+ *  - Exact key / primary ID matches always beat secondary fallback IDs (preventing cross-session `requestId` collisions).
+ *  - Falls back to completed entries when the item has already been decided.
+ */
+export function resolveInboxDeepLink(
+  param: string,
+  active: readonly DeepLinkActiveEntry[],
+  completed: readonly DeepLinkCompletedEntry[],
+): { filter: string; key: string | null } | null {
+  const clean = param.trim()
+  if (!clean) return null
+  if (clean === 'completed') {
+    return { filter: 'completed', key: completed[0]?.key ?? null }
+  }
+  const exactActive = active.find((e) => e.key === clean || e.ids.includes(clean))
+  if (exactActive) return { filter: exactActive.group, key: exactActive.key }
+
+  const fallbackActive = active.find((e) => e.fallbackIds?.includes(clean))
+  if (fallbackActive) return { filter: fallbackActive.group, key: fallbackActive.key }
+
+  const doneMatch = completed.find((e) => e.key === clean || e.ids.includes(clean))
+  if (doneMatch) return { filter: 'completed', key: doneMatch.key }
+
+  return null
+}
+
+/**
+ * Execute chunked batch decisions (<= 25 per hub request) so a mid-batch transport failure in
+ * chunk 2+ NEVER discards earlier committed chunks, their changesets, or reverse-order Undo.
+ */
+export async function executeChunkedBatchDecide(
+  ids: readonly string[],
+  runChunk: (chunk: string[]) => Promise<CandidateBatchItemResult[]>,
+  chunkSize = 25,
+): Promise<{ results: CandidateBatchItemResult[]; chunkErrorCode?: string }> {
+  const size = Math.max(1, chunkSize)
+  const results: CandidateBatchItemResult[] = []
+  for (let i = 0; i < ids.length; i += size) {
+    const chunk = ids.slice(i, i + size)
+    try {
+      const chunkResults = await runChunk(chunk)
+      results.push(...chunkResults)
+    } catch (e) {
+      const rawCode = typeof e === 'object' && e !== null && 'code' in e && typeof (e as { code?: unknown }).code === 'string'
+        ? (e as { code: string }).code
+        : 'E_NETWORK'
+      const rawMessage = e instanceof Error && e.message ? e.message : rawCode
+      for (let j = i; j < ids.length; j++) {
+        results.push({ id: ids[j]!, ok: false, status: 'failed', error: { code: rawCode, message: rawMessage } })
+      }
+      return { results, chunkErrorCode: rawCode }
+    }
+  }
+  return { results }
+}
+
+/** Prune optimistically-hidden `(sessionId:requestId)` keys once the hub no longer reports them pending. */
+export function pruneOptimisticDoneKeys(
+  done: ReadonlySet<string>,
+  activeHubKeys: Iterable<string>,
+): Set<string> {
+  if (done.size === 0) return new Set()
+  const present = new Set(activeHubKeys)
+  const next = new Set<string>()
+  for (const k of done) {
+    if (present.has(k)) next.add(k)
+  }
+  return next
+}

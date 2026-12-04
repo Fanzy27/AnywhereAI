@@ -1,6 +1,7 @@
 /** Durable reminders: create/list/cancel/ack. The Web app schedules upcoming ones as native local notifications and
  * alerts on due reminders; a server restart keeps everything because the table is the source of truth. */
 import { z } from 'zod'
+import { ProtocolError } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import { newId } from '../util/ids.ts'
@@ -49,9 +50,9 @@ export class Reminders {
 
   async create(input: CreateReminder): Promise<Reminder> {
     const title = input.title.trim().slice(0, 500)
-    if (title === '') throw new Error('E_VALIDATION')
+    if (title === '') throw new ProtocolError('E_VALIDATION', 'reminder title must not be empty')
     const dueAt = Math.trunc(input.dueAt)
-    if (!Number.isFinite(dueAt) || dueAt < 0) throw new Error('E_VALIDATION')
+    if (!Number.isFinite(dueAt) || dueAt < 0) throw new ProtocolError('E_VALIDATION', 'reminder dueAt must be a non-negative finite timestamp')
     const id = newId('rem')
     const now = this.now()
     const r = await this.db.query(
