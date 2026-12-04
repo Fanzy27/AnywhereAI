@@ -86,11 +86,47 @@ function badgeKindOf(cmd: SlashCommandDecl): SlashBadgeKind {
   return 'agent'
 }
 
+function normalizeSlashToken(raw: string): string {
+  return raw.replace(/^\/+/, '').trim().toLowerCase()
+}
+
+/** Find a declared slash command matching a typed command name or any alias (tolerating optional leading `/`). */
+export function findMatchingSlashCommand(
+  commands: readonly SlashCommandDecl[] | undefined,
+  commandName: string,
+): SlashCommandDecl | undefined {
+  const lower = normalizeSlashToken(commandName)
+  if (!lower || !commands?.length) return undefined
+  return commands.find(
+    (c) =>
+      normalizeSlashToken(c.name) === lower ||
+      c.aliases?.some((a) => normalizeSlashToken(a) === lower),
+  )
+}
+
+/** True when a command or matched alias resolves to `/compact` (with or without explicit `modeAction`). */
+export function isCompactSlashCommand(
+  commandName: string,
+  matched?: Pick<SlashCommandDecl, 'name' | 'modeAction'>,
+): boolean {
+  const lower = normalizeSlashToken(commandName)
+  const matchedName = matched ? normalizeSlashToken(matched.name) : ''
+  return lower === 'compact' || matchedName === 'compact' || matched?.modeAction === 'compact'
+}
+
+/** Resolve Tab completion for a slash menu entry: always completes into the input rather than executing immediately. */
+export function resolveSlashTabCompletion(
+  entry: Pick<SlashEntryDesc, 'key' | 'isSkill' | 'hint' | 'requiresArg'>,
+): { text: string; execute: boolean } {
+  const needsSpace = Boolean(entry.isSkill || entry.hint || entry.requiresArg)
+  return { text: needsSpace ? `/${entry.key} ` : `/${entry.key}`, execute: false }
+}
+
 function matchRank(entry: SlashEntryDesc, q: string): number {
   const key = entry.key.toLowerCase()
   if (key === q) return 0
   if (key.startsWith(q)) return 1
-  const aliases = entry.commandDecl?.aliases?.map((a) => a.toLowerCase()) ?? []
+  const aliases = entry.commandDecl?.aliases?.map(normalizeSlashToken) ?? []
   if (aliases.some((a) => a === q || a.startsWith(q))) return 2
   return -1
 }

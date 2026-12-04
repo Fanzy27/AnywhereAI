@@ -8,7 +8,7 @@
  * and the `pgid` is still alive, it reaps `-pgid` (`SIGTERM` -> `SIGKILL`) and removes the journal entry.
  */
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -103,12 +103,26 @@ export class ProviderOwnershipJournal {
    * Reap any process groups left behind by a previously crashed node process on this host.
    * Safe against PID reuse because we only act when `record.bootId !== this.bootId` AND `!isPidAlive(record.ownerPid)`.
    */
-  async recoverOrphans(opts: { sigtermGraceMs?: number } = {}): Promise<{ swept: number; cleaned: number }> {
+  async recoverOrphans(opts: { sigtermGraceMs?: number; pendingStaleMs?: number } = {}): Promise<{ swept: number; cleaned: number }> {
     if (process.platform === 'win32' || !existsSync(this.dir)) return { swept: 0, cleaned: 0 }
     const graceMs = opts.sigtermGraceMs ?? 1_000
+    const pendingStaleMs = opts.pendingStaleMs ?? 60_000
     let swept = 0
     let cleaned = 0
-    const entries = readdirSync(this.dir).filter((f) => f.endsWith('.json'))
+    const allEntries = readdirSync(this.dir)
+    const now = Date.now()
+    for (const name of allEntries) {
+      if (!name.endsWith('.json.pending')) continue
+      const full = join(this.dir, name)
+      try {
+        const st = statSync(full)
+        if (now - st.mtimeMs >= pendingStaleMs) {
+          unlinkSync(full)
+          cleaned++
+        }
+      } catch { /* already gone */ }
+    }
+    const entries = allEntries.filter((f) => f.endsWith('.json'))
     for (const name of entries) {
       const full = join(this.dir, name)
       let rec: ProviderOwnershipRecord | null = null
@@ -132,16 +146,26 @@ export class ProviderOwnershipJournal {
       // Only reap when the previous owner PID is confirmed gone
       if (isPidAlive(rec.ownerPid)) continue
 
-      if (isGroupAlive(rec.pgid)) {
-        try { process.kill(-rec.pgid, 'SIGTERM') } catch { /* ignore */ }
-        const deadline = Date.now() + graceMs
-        while (Date.now() < deadline && isGroupAlive(rec.pgid)) {
-          await new Promise((r) => setTimeout(r, 30))
+      // Guard against PID/PGID reuse colliding with our own process or parent process
+      const unsafePgid = !Number.isInteger(rec.pgid) || rec.pgid < 2 || rec.pgid === process.pid || rec.pgid === process.ppid
+      if (!unsafePgid && isGroupAlive(rec.pgid)) {
+        let signalled = true
+        try {
+          process.kill(-rec.pgid, 'SIGTERM')
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code
+          if (code === 'EPERM' || code === 'ESRCH') signalled = false
         }
-        if (isGroupAlive(rec.pgid)) {
-          try { process.kill(-rec.pgid, 'SIGKILL') } catch { /* ignore */ }
+        if (signalled) {
+          const deadline = Date.now() + graceMs
+          while (Date.now() < deadline && isGroupAlive(rec.pgid)) {
+            await new Promise((r) => setTimeout(r, 30))
+          }
+          if (isGroupAlive(rec.pgid)) {
+            try { process.kill(-rec.pgid, 'SIGKILL') } catch { /* ignore */ }
+          }
+          swept++
         }
-        swept++
       }
       try { unlinkSync(full) } catch { /* ignore */ }
       cleaned++

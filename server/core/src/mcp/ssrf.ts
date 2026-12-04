@@ -5,7 +5,11 @@
  * cross-origin credential protection, body-size limits, and streaming support.
  */
 import { lookup as dnsLookup } from 'node:dns/promises'
+import { request as httpRequest } from 'node:http'
+import { request as httpsRequest } from 'node:https'
 import { BlockList, isIP } from 'node:net'
+import { Readable } from 'node:stream'
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib'
 
 export type McpSsrfRefusalCode =
   | 'insecure'
@@ -40,6 +44,7 @@ NOT_PUBLIC.addSubnet('169.254.0.0', 16, 'ipv4')
 NOT_PUBLIC.addSubnet('172.16.0.0', 12, 'ipv4')
 NOT_PUBLIC.addSubnet('192.0.0.0', 24, 'ipv4')
 NOT_PUBLIC.addSubnet('192.0.2.0', 24, 'ipv4')
+NOT_PUBLIC.addSubnet('192.88.99.0', 24, 'ipv4')
 NOT_PUBLIC.addSubnet('192.168.0.0', 16, 'ipv4')
 NOT_PUBLIC.addSubnet('198.18.0.0', 15, 'ipv4')
 NOT_PUBLIC.addSubnet('198.51.100.0', 24, 'ipv4')
@@ -51,7 +56,13 @@ NOT_PUBLIC.addAddress('::', 'ipv6')
 NOT_PUBLIC.addAddress('::1', 'ipv6')
 NOT_PUBLIC.addSubnet('64:ff9b:1::', 48, 'ipv6')
 NOT_PUBLIC.addSubnet('100::', 64, 'ipv6')
+NOT_PUBLIC.addSubnet('2001::', 32, 'ipv6')
+NOT_PUBLIC.addSubnet('2001:2::', 48, 'ipv6')
+NOT_PUBLIC.addSubnet('2001:10::', 28, 'ipv6')
+NOT_PUBLIC.addSubnet('2001:20::', 28, 'ipv6')
 NOT_PUBLIC.addSubnet('2001:db8::', 32, 'ipv6')
+NOT_PUBLIC.addSubnet('3fff::', 20, 'ipv6')
+NOT_PUBLIC.addSubnet('5f00::', 16, 'ipv6')
 NOT_PUBLIC.addSubnet('fc00::', 7, 'ipv6')
 NOT_PUBLIC.addSubnet('fe80::', 10, 'ipv6')
 NOT_PUBLIC.addSubnet('fec0::', 10, 'ipv6')
@@ -139,6 +150,10 @@ function extractEncapsulatedIpv4(h: number[]): string | null {
   // 6to4 (2002::/16)
   if (h0 === 0x2002) {
     return hextetsToIpv4(h1, h2)
+  }
+  // Teredo (2001:0000::/32): client IPv4 is stored bitwise-inverted in h6, h7
+  if (h0 === 0x2001 && h1 === 0) {
+    return hextetsToIpv4((~h6) & 0xffff, (~h7) & 0xffff)
   }
   return null
 }
@@ -298,11 +313,19 @@ export interface SsrfFetchOptions {
   allowPrivateIp?: boolean | undefined
 }
 
+const SENSITIVE_HEADER_RE = /(?:^|[-_])(auth|token|secret|key|credential|session|cookie)(?:$|[-_])/i
+
 function carriesCredential(init?: RequestInit): boolean {
   if (init?.body !== undefined && init.body !== null) return true
   if (!init?.headers) return false
   const headers = new Headers(init.headers)
-  return headers.has('authorization') || headers.has('cookie') || headers.has('proxy-authorization')
+  if (headers.has('authorization') || headers.has('cookie') || headers.has('proxy-authorization')) {
+    return true
+  }
+  for (const name of headers.keys()) {
+    if (SENSITIVE_HEADER_RE.test(name)) return true
+  }
+  return false
 }
 
 async function assertUrlAllowed(
@@ -313,7 +336,7 @@ async function assertUrlAllowed(
     lookup: AddressLookup
     signal: AbortSignal | undefined
   },
-): Promise<void> {
+): Promise<readonly string[]> {
   assertSecureMcpEndpoint(url)
   const addrs = await resolveHostAddresses(url, opts.lookup, opts.signal)
   for (const addr of addrs) {
@@ -321,7 +344,7 @@ async function assertUrlAllowed(
       throw new McpSsrfError('private_endpoint', url.origin, 'cloud metadata IP is blocked')
     }
   }
-  if (opts.allowPrivateIp) return
+  if (opts.allowPrivateIp) return addrs
 
   if (opts.resourceIsLoopbackTarget === true) {
     // Direct loopback MCP target: allow explicit loopback endpoints resolving to loopback IPs, or public IPs.
@@ -331,14 +354,14 @@ async function assertUrlAllowed(
           throw new McpSsrfError('private_endpoint', url.origin, 'loopback host resolved to non-loopback IP')
         }
       }
-      return
+      return addrs
     }
     for (const addr of addrs) {
       if (!isPublicIp(addr)) {
         throw new McpSsrfError('private_endpoint', url.origin, 'non-public IP address blocked')
       }
     }
-    return
+    return addrs
   }
 
   if (opts.resourceIsLoopbackTarget === null && isLoopbackHost(url.hostname)) {
@@ -347,7 +370,7 @@ async function assertUrlAllowed(
         throw new McpSsrfError('private_endpoint', url.origin, 'loopback host resolved to non-loopback IP')
       }
     }
-    return
+    return addrs
   }
 
   // Public resource (or standalone non-loopback target): every hop must resolve strictly to public IPs.
@@ -356,6 +379,7 @@ async function assertUrlAllowed(
       throw new McpSsrfError('private_endpoint', url.origin, 'non-public IP address blocked')
     }
   }
+  return addrs
 }
 
 function toUrl(input: string | URL | Request): URL {
@@ -372,7 +396,12 @@ async function cancelBodyQuietly(res: Response): Promise<void> {
   }
 }
 
-async function readBoundedResponse(res: Response, maxBytes: number, origin: string): Promise<Response> {
+async function readBoundedResponse(
+  res: Response,
+  maxBytes: number,
+  origin: string,
+  signal?: AbortSignal,
+): Promise<Response> {
   const headers = new Headers(res.headers)
   headers.delete('content-encoding')
   headers.delete('content-length')
@@ -386,7 +415,7 @@ async function readBoundedResponse(res: Response, maxBytes: number, origin: stri
   let total = 0
   try {
     for (;;) {
-      const { done, value } = await reader.read()
+      const { done, value } = await untilAborted(reader.read(), signal, origin)
       if (done) break
       if (!value) continue
       total += value.byteLength
@@ -409,6 +438,218 @@ async function readBoundedResponse(res: Response, maxBytes: number, origin: stri
     offset += chunk.byteLength
   }
   return new Response(body, { status: res.status, statusText: res.statusText, headers })
+}
+
+/**
+ * Perform a single HTTP(S) hop pinned strictly to the validated IP address(es) returned by `assertUrlAllowed`,
+ * preventing DNS rebinding TOCTOU while preserving original `Host` header, TLS SNI, and certificate validation.
+ */
+async function pinnedNodeFetch(
+  url: URL,
+  init: RequestInit,
+  pinnedAddrs: readonly string[],
+  signal: AbortSignal,
+): Promise<Response> {
+  const method = (init.method ?? 'GET').toUpperCase()
+  const headers = new Headers(init.headers)
+  if (!headers.has('accept-encoding')) {
+    headers.set('accept-encoding', 'gzip, deflate, br')
+  }
+
+  let bodyBuf: Uint8Array | undefined
+  let bodyStream: ReadableStream<Uint8Array> | undefined
+  if (init.body !== undefined && init.body !== null) {
+    if (init.body instanceof ReadableStream) {
+      bodyStream = init.body as ReadableStream<Uint8Array>
+    } else if (typeof init.body === 'string') {
+      bodyBuf = Buffer.from(init.body, 'utf8')
+    } else if (init.body instanceof Uint8Array) {
+      bodyBuf = init.body
+    } else if (ArrayBuffer.isView(init.body)) {
+      bodyBuf = new Uint8Array(init.body.buffer, init.body.byteOffset, init.body.byteLength)
+    } else if (init.body instanceof ArrayBuffer) {
+      bodyBuf = new Uint8Array(init.body)
+    } else {
+      // FormData / Blob / URLSearchParams: serialize via Response to capture boundary Content-Type cleanly.
+      const serialized = new Response(init.body)
+      const ct = serialized.headers.get('content-type')
+      if (ct && !headers.has('content-type')) headers.set('content-type', ct)
+      bodyBuf = new Uint8Array(await untilAborted(serialized.arrayBuffer(), signal, url.origin))
+    }
+    if (bodyBuf && !headers.has('content-length')) {
+      headers.set('content-length', String(bodyBuf.byteLength))
+    }
+  }
+
+  const reqHeaders: Record<string, string> = {}
+  headers.forEach((v, k) => {
+    reqHeaders[k] = v
+  })
+
+  const normalizedEntries = pinnedAddrs.map((raw) => {
+    const clean = stripBracketsAndZone(raw)
+    return { address: clean, family: isIP(clean) === 6 ? 6 : 4 }
+  })
+  const firstEntry = normalizedEntries[0]!
+
+  const pinnedLookup = (
+    _hostname: string,
+    options: { all?: boolean; family?: number } | ((err: NodeJS.ErrnoException | null, address: string, family: number) => void),
+    cb?: (err: NodeJS.ErrnoException | null, address: unknown, family?: number) => void,
+  ) => {
+    if (typeof options === 'function') {
+      options(null, firstEntry.address, firstEntry.family)
+      return
+    }
+    const callback = cb!
+    if (options?.all) {
+      const filtered =
+        options.family === 4 || options.family === 6
+          ? normalizedEntries.filter((e) => e.family === options.family)
+          : normalizedEntries
+      callback(null, filtered.length > 0 ? filtered : normalizedEntries)
+    } else {
+      const match =
+        options?.family === 4 || options?.family === 6
+          ? normalizedEntries.find((e) => e.family === options.family) ?? firstEntry
+          : firstEntry
+      callback(null, match.address, match.family)
+    }
+  }
+
+  return await new Promise<Response>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason instanceof Error ? signal.reason : new McpSsrfError('timeout', url.origin, 'request aborted'))
+      return
+    }
+
+    const isHttps = url.protocol === 'https:'
+    const reqFn = isHttps ? httpsRequest : httpRequest
+    const bareHost = stripBracketsAndZone(url.hostname)
+    const req = reqFn(
+      {
+        protocol: url.protocol,
+        hostname: bareHost,
+        port: url.port ? Number(url.port) : isHttps ? 443 : 80,
+        path: `${url.pathname}${url.search}`,
+        method,
+        headers: reqHeaders,
+        agent: false,
+        lookup: pinnedLookup as never,
+        ...(isHttps ? { servername: bareHost } : {}),
+        ...(normalizedEntries.length > 1 ? { autoSelectFamily: true } : {}),
+      },
+      (res) => {
+        signal.removeEventListener('abort', onAbort)
+        const status = res.statusCode ?? 500
+        const statusText = res.statusMessage ?? ''
+        const respHeaders = new Headers()
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (v === undefined) continue
+          if (Array.isArray(v)) {
+            for (const item of v) respHeaders.append(k, item)
+          } else {
+            respHeaders.set(k, v)
+          }
+        }
+
+        if (NO_BODY_STATUSES.has(status) || method === 'HEAD') {
+          res.resume()
+          resolve(new Response(null, { status, statusText, headers: respHeaders }))
+          return
+        }
+
+        const encoding = (respHeaders.get('content-encoding') ?? '').trim().toLowerCase()
+        let stream: Readable = res
+        if (encoding === 'gzip' || encoding === 'x-gzip') {
+          const gunzip = createGunzip()
+          res.pipe(gunzip)
+          stream = gunzip
+          respHeaders.delete('content-encoding')
+          respHeaders.delete('content-length')
+        } else if (encoding === 'deflate') {
+          const inflate = createInflate()
+          res.pipe(inflate)
+          stream = inflate
+          respHeaders.delete('content-encoding')
+          respHeaders.delete('content-length')
+        } else if (encoding === 'br') {
+          const brotli = createBrotliDecompress()
+          res.pipe(brotli)
+          stream = brotli
+          respHeaders.delete('content-encoding')
+          respHeaders.delete('content-length')
+        }
+
+        if (stream !== res) {
+          res.on('error', (err) => {
+            if (!stream.destroyed) stream.destroy(err)
+          })
+          res.once('aborted', () => {
+            if (!stream.destroyed) stream.destroy(new Error('upstream response aborted'))
+          })
+          stream.once('close', () => {
+            if (!res.destroyed) res.destroy()
+          })
+        }
+
+        const webStream = Readable.toWeb(stream) as unknown as ReadableStream<Uint8Array>
+
+        const onStreamAbort = () => {
+          const reason = signal.reason instanceof Error ? signal.reason : new McpSsrfError('timeout', url.origin, 'request aborted')
+          if (!stream.destroyed) stream.destroy(reason)
+          if (stream !== res && !res.destroyed) res.destroy()
+        }
+        signal.addEventListener('abort', onStreamAbort, { once: true })
+        stream.once('close', () => signal.removeEventListener('abort', onStreamAbort))
+        stream.once('end', () => signal.removeEventListener('abort', onStreamAbort))
+        if (signal.aborted) {
+          onStreamAbort()
+        }
+
+        resolve(new Response(webStream, { status, statusText, headers: respHeaders }))
+      },
+    )
+
+    const onAbort = () => {
+      const reason = signal.reason instanceof Error ? signal.reason : new McpSsrfError('timeout', url.origin, 'request aborted')
+      req.destroy(reason)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+
+    req.on('error', (err) => {
+      signal.removeEventListener('abort', onAbort)
+      if (signal.aborted && signal.reason instanceof McpSsrfError) {
+        reject(signal.reason)
+        return
+      }
+      reject(err)
+    })
+
+    if (bodyStream) {
+      const reader = bodyStream.getReader()
+      void (async () => {
+        try {
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            if (value && !req.destroyed) {
+              if (!req.write(value)) {
+                await new Promise<void>((r) => req.once('drain', r))
+              }
+            }
+          }
+          if (!req.destroyed) req.end()
+        } catch (err) {
+          req.destroy(err instanceof Error ? err : new Error(String(err)))
+        }
+      })()
+    } else if (bodyBuf) {
+      req.end(bodyBuf)
+    } else {
+      req.end()
+    }
+  })
 }
 
 async function executeGuardedFetch(
@@ -498,7 +739,12 @@ async function executeGuardedFetch(
     }
 
     for (let hop = 0; ; hop++) {
-      await assertUrlAllowed(currentUrl, {
+      // Anchor target policy on hop 0 when resourceUrl is omitted so public URLs can never redirect to loopback.
+      if (hop === 0 && resourceIsLoopbackTarget === null) {
+        resourceIsLoopbackTarget = isLoopbackHost(currentUrl.hostname)
+      }
+
+      const resolvedAddrs = await assertUrlAllowed(currentUrl, {
         resourceIsLoopbackTarget,
         allowPrivateIp,
         lookup,
@@ -515,11 +761,14 @@ async function executeGuardedFetch(
         requestToBuffer = undefined
       }
 
-      const res = await fetchFn(currentUrl.href, {
-        ...currentInit,
-        redirect: 'manual',
-        signal: combinedSignal,
-      })
+      const usePinnedTransport = opts.fetchFn === undefined && isIP(stripBracketsAndZone(currentUrl.hostname)) === 0
+      const res = usePinnedTransport
+        ? await pinnedNodeFetch(currentUrl, currentInit, resolvedAddrs, combinedSignal)
+        : await fetchFn(currentUrl.href, {
+            ...currentInit,
+            redirect: 'manual',
+            signal: combinedSignal,
+          })
 
       if (res.type === 'opaqueredirect' || res.status === 0) {
         await cancelBodyQuietly(res)
@@ -531,7 +780,7 @@ async function executeGuardedFetch(
           clearTimeout(timer)
           return res
         }
-        return await readBoundedResponse(res, maxBytes, currentUrl.origin)
+        return await readBoundedResponse(res, maxBytes, currentUrl.origin, combinedSignal)
       }
 
       await cancelBodyQuietly(res)

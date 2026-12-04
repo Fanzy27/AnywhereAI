@@ -3297,6 +3297,7 @@ export class DeviceNode {
     }) as never)
     L.handle('node.session.configure', (async (p: ParamsOf<'node.session.configure'>) => {
       const r = this.rec(p.sessionId)
+      if (r.meta.state === 'archived') throw new ProtocolError('E_CONFLICT', 'the session is archived')
       // Title sync is non-disruptive and allowed even while a turn runs.
       if (p.title !== undefined && p.title.trim() !== '') {
         r.meta.title = p.title.trim().slice(0, 500)
@@ -3483,6 +3484,25 @@ export class DeviceNode {
       if (r.meta.state === 'archived') throw new ProtocolError('E_CONFLICT', 'the session is archived')
       const command = p.command.trim().replace(/^\/+/, '').slice(0, 120)
       if (!command) throw new ProtocolError('E_VALIDATION', 'command must not be empty')
+      const cmdLower = command.toLowerCase()
+      const isCompact = cmdLower === 'compact'
+        || (r.meta.commands?.some((c) => c.name.trim().replace(/^\/+/, '').toLowerCase() === cmdLower && c.modeAction === 'compact') ?? false)
+      if (
+        isCompact
+        && (
+          r.meta.state === 'running'
+          || r.meta.state === 'waiting_user'
+          || r.session?.state() === 'running'
+          || (r.session?.pendingRequests() ?? 0) > 0
+          || r.gate.isHeld()
+        )
+      ) {
+        return {
+          ok: false,
+          handled: true,
+          error: 'Finish the active turn before running /compact',
+        }
+      }
       const s = await this.ensureOpen(r)
       const prevPlanMode = r.meta.planMode
       const prevModeId = r.meta.modeId
@@ -4002,6 +4022,7 @@ export class DeviceNode {
     /** Native session fork: the runtime copies its own conversation into a new engine session; the hub opens a new row. */
     L.handle('node.session.fork', (async (p: ParamsOf<'node.session.fork'>) => {
       const r = this.rec(p.sessionId)
+      if (r.meta.state === 'archived') throw new ProtocolError('E_CONFLICT', 'the session is archived')
       const s = await this.ensureOpen(r)
       if (typeof s.fork !== 'function') throw new ProtocolError('E_FORK_UNSUPPORTED', 'this runtime cannot fork', { hint: 'use ask/snapshot' } as never)
       try {
@@ -4288,6 +4309,9 @@ export class DeviceNode {
       filteredAgents[agentId] = [...mounts]
     }
 
+    const prevLastRevision = this._lastMcpRevision
+    const prevLatestSync = this._latestMcpSync
+    const wasSeen = this._seenMcpRevisions.has(revision)
     this._lastMcpRevision = revision
     this._seenMcpRevisions.add(revision)
     if (this._seenMcpRevisions.size > 256) {
@@ -4303,7 +4327,16 @@ export class DeviceNode {
     this._mcpSyncQueue = run.catch((err) => {
       this.o.log?.('warn', 'onMcpSync failed', { error: err instanceof Error ? err.message : String(err) })
     })
-    await run
+    try {
+      await run
+    } catch (err) {
+      if (this._lastMcpRevision === revision) {
+        this._lastMcpRevision = prevLastRevision
+        this._latestMcpSync = prevLatestSync
+      }
+      if (!wasSeen) this._seenMcpRevisions.delete(revision)
+      throw err
+    }
 
     return NodeMcpSyncResultSchema.parse({
       applied: true,

@@ -79,7 +79,7 @@ export function readLocalFileChunk(
   if (!Number.isSafeInteger(offset) || offset < 0) {
     throw validation('offset must be a non-negative integer', { field: 'offset' })
   }
-  const length = requestedLength === undefined
+  const length = requestedLength === undefined || !Number.isFinite(requestedLength)
     ? FILE_CHUNK_DEFAULT_BYTES
     : Math.min(Math.max(1, Math.floor(requestedLength)), FILE_CHUNK_MAX_BYTES)
   let fd: number

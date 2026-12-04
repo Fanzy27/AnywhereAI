@@ -59,6 +59,8 @@ async function readProcessRssKb(pid: number): Promise<number | null> {
 export interface CodexSharedServerPoolOptions {
   idleStopMs?: number
   rssCeilingKb?: number
+  rssCheckIntervalMs?: number
+  readRssKb?: (pid: number) => Promise<number | null>
   ownership?: ProviderOwnershipJournal
   featureArgs?: readonly string[]
   directSpawn?: boolean
@@ -73,6 +75,7 @@ interface PoolEntry {
   rpc: JsonRpcPeer
   ownership?: OwnershipHandle
   leases: Set<string>
+  pendingAcquires: number
   handlers: Set<CodexPoolHandlers>
   draining: boolean
   exited: boolean
@@ -85,8 +88,11 @@ export class CodexSharedServerPool {
   private readonly entries = new Map<string, PoolEntry[]>()
   /** Coalesces concurrent cold spawns per key so N simultaneous acquires launch 1 server (zero orphaned processes). */
   private readonly spawning = new Map<string, Promise<PoolEntry>>()
+  private readonly noFeaturesKeys = new Set<string>()
   private readonly idleStopMs: number
   private readonly rssCeilingKb: number
+  private readonly rssCheckIntervalMs: number
+  private readonly readRssKb: (pid: number) => Promise<number | null>
   private readonly ownership: ProviderOwnershipJournal | undefined
   private readonly featureArgs: readonly string[]
   private readonly directSpawn: boolean
@@ -95,61 +101,81 @@ export class CodexSharedServerPool {
   constructor(opts: CodexSharedServerPoolOptions = {}) {
     this.idleStopMs = opts.idleStopMs ?? CODEX_SHARED_IDLE_STOP_MS
     this.rssCeilingKb = opts.rssCeilingKb ?? CODEX_SHARED_RSS_CEILING_KB
+    this.rssCheckIntervalMs = opts.rssCheckIntervalMs ?? 30_000
+    this.readRssKb = opts.readRssKb ?? readProcessRssKb
     this.ownership = opts.ownership
     this.featureArgs = opts.featureArgs ?? []
     this.directSpawn = opts.directSpawn ?? false
     this.remote = opts.remote
   }
 
-  private getOrSpawnEntry(key: string, spec: LaunchSpec, withFeatureArgs = true): Promise<PoolEntry> {
-    const existing = (this.entries.get(key) ?? []).find((e) => !e.draining && !e.exited)
-    if (existing) {
-      if (!this.remote) this.checkRssAsync(existing)
-      return Promise.resolve(existing)
-    }
-    const inflight = this.spawning.get(key)
-    if (inflight) return inflight
-    const p = this.spawnEntry(key, spec, withFeatureArgs).then((entry) => {
-      if (!entry.exited) {
-        const current = this.entries.get(key) ?? []
-        if (!current.includes(entry)) {
-          current.push(entry)
-          this.entries.set(key, current)
+  private async getOrSpawn(targetKey: string, spec: LaunchSpec, withFeatureArgs: boolean): Promise<{ entry: PoolEntry; reused: boolean }> {
+    const existing = this.entries.get(targetKey)?.find((e) => !e.draining && !e.exited)
+    if (existing) return { entry: existing, reused: true }
+    let pending = this.spawning.get(targetKey)
+    if (!pending) {
+      pending = (async () => {
+        const created = await this.spawnEntry(targetKey, spec, withFeatureArgs)
+        if (!created.exited) {
+          const liveGroup = this.entries.get(targetKey) ?? []
+          if (!liveGroup.includes(created)) {
+            liveGroup.push(created)
+            this.entries.set(targetKey, liveGroup)
+          }
         }
-      }
-      return entry
-    }).finally(() => {
-      if (this.spawning.get(key) === p) this.spawning.delete(key)
-    })
-    this.spawning.set(key, p)
-    return p
+        return created
+      })().finally(() => {
+        if (this.spawning.get(targetKey) === pending) this.spawning.delete(targetKey)
+      })
+      this.spawning.set(targetKey, pending)
+    }
+    const entry = await pending
+    return { entry, reused: false }
   }
 
   /** Obtain a ready shared `codex app-server` for `spec`, starting one if no healthy non-draining server exists. */
   async acquire(spec: LaunchSpec, handlers: CodexPoolHandlers): Promise<PooledCodexServer> {
-    const key = `${this.remote ? `remote:${this.remote.id}:` : ''}${codexSpecKey(spec)}`
-    let entry = await this.getOrSpawnEntry(key, spec, true)
-    this.cancelIdle(entry)
-    entry.handlers.add(handlers)
+    const baseKey = `${this.remote ? `remote:${this.remote.id}:` : ''}${codexSpecKey(spec)}`
+    const useNoFeatures = this.noFeaturesKeys.has(baseKey)
+    const initialKey = useNoFeatures ? `${baseKey}:nofeatures` : baseKey
+    const withFeatures = !useNoFeatures
+
+    let { entry, reused } = await this.getOrSpawn(initialKey, spec, withFeatures)
+    if (reused && !this.remote) this.checkRssAsync(entry)
+
+    const waitReady = async (target: PoolEntry): Promise<void> => {
+      this.cancelIdle(target)
+      target.pendingAcquires++
+      target.handlers.add(handlers)
+      let ok = false
+      try {
+        await target.ready
+        if (target.exited) throw new Error('codex shared app-server exited before becoming ready')
+        ok = true
+      } catch (err) {
+        target.handlers.delete(handlers)
+        throw err
+      } finally {
+        target.pendingAcquires = Math.max(0, target.pendingAcquires - 1)
+        if (target.leases.size === 0 && target.pendingAcquires === 0) {
+          if (!ok && target.draining) void this.stopEntry(target)
+          else this.maybeScheduleIdle(target)
+        }
+      }
+    }
+
     try {
-      await entry.ready
-      if (entry.exited) throw new Error('codex shared app-server exited before becoming ready')
+      await waitReady(entry)
     } catch (err) {
-      entry.handlers.delete(handlers)
-      this.maybeScheduleIdle(entry)
       // Fallback: older Codex CLIs (e.g. remote 0.165) may reject experimental featureArgs on launch.
-      if (this.featureArgs.length > 0 && entry.exited) {
-        const retryKey = `${key}:nofeatures`
-        const fallback = await this.getOrSpawnEntry(retryKey, spec, false)
-        this.cancelIdle(fallback)
-        fallback.handlers.add(handlers)
+      if (withFeatures && this.featureArgs.length > 0 && entry.exited) {
+        this.noFeaturesKeys.add(baseKey)
+        const retryKey = `${baseKey}:nofeatures`
+        const retry = await this.getOrSpawn(retryKey, spec, false)
         try {
-          await fallback.ready
-          if (fallback.exited) throw new Error('codex shared app-server exited before becoming ready')
-          entry = fallback
+          await waitReady(retry.entry)
+          entry = retry.entry
         } catch {
-          fallback.handlers.delete(handlers)
-          this.maybeScheduleIdle(fallback)
           throw err
         }
       } else {
@@ -183,7 +209,7 @@ export class CodexSharedServerPool {
             // Detach this handle's callbacks when it holds no active leases so closed callers never leak listeners.
             activeEntry.handlers.delete(handlers)
           }
-          if (activeEntry.leases.size === 0) {
+          if (activeEntry.leases.size === 0 && activeEntry.pendingAcquires === 0) {
             if (activeEntry.draining) void this.stopEntry(activeEntry)
             else this.maybeScheduleIdle(activeEntry)
           }
@@ -195,6 +221,7 @@ export class CodexSharedServerPool {
 
   /** Stop all servers managed by this pool (called on adapter dispose / node shutdown). */
   async disposeAll(): Promise<void> {
+    this.spawning.clear()
     const all = [...this.entries.values()].flat()
     this.entries.clear()
     await Promise.all(all.map((e) => this.stopEntry(e, true)))
@@ -235,6 +262,11 @@ export class CodexSharedServerPool {
       try { proc.child.stdin?.write(`${JSON.stringify(m)}\n`) } catch { /* stream closed */ }
     })
     wireLines(proc.child, (line) => { rpc.handleLine(line) })
+    let stderrTail = ''
+    proc.child.stderr?.setEncoding('utf8')
+    proc.child.stderr?.on('data', (chunk: string) => {
+      stderrTail = (stderrTail + chunk).slice(-4_096)
+    })
 
     const entry: PoolEntry = {
       key,
@@ -242,6 +274,7 @@ export class CodexSharedServerPool {
       proc,
       rpc,
       leases: new Set(),
+      pendingAcquires: 0,
       handlers: new Set(),
       draining: false,
       exited: false,
@@ -272,7 +305,8 @@ export class CodexSharedServerPool {
     }
 
     proc.child.on('exit', (code) => {
-      onGone(new Error(`codex exited${code === null ? '' : ` (${String(code)})`}`))
+      const detail = stderrTail.trim() ? `: ${stderrTail.trim().slice(-500)}` : ''
+      onGone(new Error(`codex exited${code === null ? '' : ` (${String(code)})`}${detail}`))
     })
     proc.child.on('error', (err) => {
       onGone(new Error(`codex could not start: ${err.message}`))
@@ -307,16 +341,19 @@ export class CodexSharedServerPool {
   private checkRssAsync(entry: PoolEntry): void {
     if (entry.draining || entry.exited || this.rssCeilingKb <= 0) return
     const now = Date.now()
-    if (now - entry.lastRssCheckAt < 30_000) return
+    if (now - entry.lastRssCheckAt < this.rssCheckIntervalMs) return
     entry.lastRssCheckAt = now
-    const pid = entry.proc.child.pid
-    if (!pid) return
-    void readProcessRssKb(pid).then((kb) => {
+    void (async () => {
+      const targetPid = (await entry.proc.pgid) ?? entry.proc.child.pid
+      if (!targetPid || entry.exited) return
+      const kb = await this.readRssKb(targetPid)
       if (kb !== null && kb > this.rssCeilingKb && !entry.exited) {
         entry.draining = true
-        if (entry.leases.size === 0) void this.stopEntry(entry)
+        // Do not synchronously stop the server out from under the active acquire() caller;
+        // leased callers stop it on release, and unleased callers are reaped by idle stop.
+        this.maybeScheduleIdle(entry)
       }
-    })
+    })().catch(() => undefined)
   }
 
   private cancelIdle(entry: PoolEntry): void {
@@ -327,14 +364,16 @@ export class CodexSharedServerPool {
   }
 
   private maybeScheduleIdle(entry: PoolEntry): void {
-    if (entry.exited || entry.leases.size > 0 || this.idleStopMs <= 0) return
+    if (entry.exited || entry.leases.size > 0 || entry.pendingAcquires > 0) return
+    if (!entry.draining && this.idleStopMs <= 0) return
     if (entry.idleTimer) return
+    const delay = this.idleStopMs > 0 ? this.idleStopMs : CODEX_SHARED_IDLE_STOP_MS
     entry.idleTimer = setTimeout(() => {
       entry.idleTimer = undefined
-      if (entry.leases.size === 0 && !entry.exited) {
+      if (entry.leases.size === 0 && entry.pendingAcquires === 0 && !entry.exited) {
         void this.stopEntry(entry)
       }
-    }, this.idleStopMs)
+    }, delay)
     entry.idleTimer.unref?.()
   }
 

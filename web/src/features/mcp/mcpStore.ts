@@ -125,6 +125,15 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
   const pendingAgentIds = new Set<string>()
   let pendingAllCachedAgents = false
 
+  let resetEpoch = 0
+  let serversSeq = 0
+  let eligibleSeq = 0
+  const detailSeqById = new Map<string, number>()
+  const botBindingsSeqByAgent = new Map<string, number>()
+
+  const sameHub = (keyAtStart: string, epochAtStart: number) =>
+    deps.getHubKey() === keyAtStart && resetEpoch === epochAtStart
+
   const clearDebounce = () => {
     if (refreshTimer !== null) {
       clearTimeout(refreshTimer)
@@ -149,6 +158,39 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
       })
     }
 
+    const purgeServerLocally = (id: string) => {
+      pendingServerIds.delete(id)
+      detailSeqById.set(id, (detailSeqById.get(id) ?? 0) + 1)
+      set((s) => {
+        const detailsById = { ...s.detailsById }
+        delete detailsById[id]
+        const detailLoadingIds = { ...s.detailLoadingIds }
+        delete detailLoadingIds[id]
+        const testResultsById = { ...s.testResultsById }
+        delete testResultsById[id]
+        const ambiguousDevicesById = { ...s.ambiguousDevicesById }
+        delete ambiguousDevicesById[id]
+        const oauthFlowsByServer = { ...s.oauthFlowsByServer }
+        delete oauthFlowsByServer[id]
+        const conflictByServer = { ...s.conflictByServer }
+        delete conflictByServer[id]
+        const botBindingsByAgent: Record<string, McpBotBindingRow[]> = {}
+        for (const [agentId, rows] of Object.entries(s.botBindingsByAgent)) {
+          botBindingsByAgent[agentId] = rows.filter((r) => r.serverId !== id)
+        }
+        return {
+          servers: s.servers.filter((x) => x.id !== id),
+          detailsById,
+          detailLoadingIds,
+          testResultsById,
+          ambiguousDevicesById,
+          oauthFlowsByServer,
+          conflictByServer,
+          botBindingsByAgent,
+        }
+      })
+    }
+
     return {
       hubKey: deps.getHubKey(),
       servers: [],
@@ -169,6 +211,11 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
 
       reset(nextHubKey) {
         clearDebounce()
+        resetEpoch += 1
+        serversSeq += 1
+        eligibleSeq += 1
+        detailSeqById.clear()
+        botBindingsSeqByAgent.clear()
         set({
           hubKey: nextHubKey ?? deps.getHubKey(),
           servers: [],
@@ -213,14 +260,16 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
           return []
         }
         const keyAtStart = deps.getHubKey()
+        const epochAtStart = resetEpoch
+        const seq = ++serversSeq
         set({ serversLoading: true, serversError: null })
         try {
           const servers = await deps.api.list()
-          if (deps.getHubKey() !== keyAtStart) return []
+          if (!sameHub(keyAtStart, epochAtStart) || seq !== serversSeq) return []
           set({ servers, serversLoading: false, serversLoaded: true, serversError: null })
           return servers
         } catch (e) {
-          if (deps.getHubKey() !== keyAtStart) return []
+          if (!sameHub(keyAtStart, epochAtStart) || seq !== serversSeq) return []
           set({ serversLoading: false, serversError: asApiErr(e) })
           throw e
         }
@@ -229,10 +278,13 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
       async refreshServer(id) {
         if (!deps.isLive() || !id) return null
         const keyAtStart = deps.getHubKey()
+        const epochAtStart = resetEpoch
+        const seq = (detailSeqById.get(id) ?? 0) + 1
+        detailSeqById.set(id, seq)
         set((s) => ({ detailLoadingIds: { ...s.detailLoadingIds, [id]: true } }))
         try {
           const detail = await deps.api.get(id)
-          if (deps.getHubKey() !== keyAtStart) return null
+          if (!sameHub(keyAtStart, epochAtStart) || detailSeqById.get(id) !== seq) return null
           set((s) => {
             const loading = { ...s.detailLoadingIds }
             delete loading[id]
@@ -247,7 +299,7 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
           syncSummaryInList(detail.server, detail.bindings.filter((b) => b.enabled).length)
           return detail
         } catch (e) {
-          if (deps.getHubKey() !== keyAtStart) return null
+          if (!sameHub(keyAtStart, epochAtStart) || detailSeqById.get(id) !== seq) return null
           set((s) => {
             const loading = { ...s.detailLoadingIds }
             delete loading[id]
@@ -263,14 +315,16 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
           return []
         }
         const keyAtStart = deps.getHubKey()
+        const epochAtStart = resetEpoch
+        const seq = ++eligibleSeq
         set({ eligibleAgentsLoading: true })
         try {
           const eligibleAgents = await deps.api.listEligibleAgents(monitorAgentId)
-          if (deps.getHubKey() !== keyAtStart) return []
+          if (!sameHub(keyAtStart, epochAtStart) || seq !== eligibleSeq) return []
           set({ eligibleAgents, eligibleAgentsLoading: false })
           return eligibleAgents
         } catch (e) {
-          if (deps.getHubKey() !== keyAtStart) return []
+          if (!sameHub(keyAtStart, epochAtStart) || seq !== eligibleSeq) return []
           set({ eligibleAgentsLoading: false })
           throw e
         }
@@ -279,10 +333,13 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
       async refreshBotBindings(agentId) {
         if (!deps.isLive() || !agentId) return []
         const keyAtStart = deps.getHubKey()
+        const epochAtStart = resetEpoch
+        const seq = (botBindingsSeqByAgent.get(agentId) ?? 0) + 1
+        botBindingsSeqByAgent.set(agentId, seq)
         set((s) => ({ botBindingsLoading: { ...s.botBindingsLoading, [agentId]: true } }))
         try {
           const rows = await deps.api.listBindingsForAgent(agentId)
-          if (deps.getHubKey() !== keyAtStart) return []
+          if (!sameHub(keyAtStart, epochAtStart) || botBindingsSeqByAgent.get(agentId) !== seq) return []
           set((s) => {
             const loading = { ...s.botBindingsLoading }
             delete loading[agentId]
@@ -293,7 +350,7 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
           })
           return rows
         } catch (e) {
-          if (deps.getHubKey() !== keyAtStart) return []
+          if (!sameHub(keyAtStart, epochAtStart) || botBindingsSeqByAgent.get(agentId) !== seq) return []
           set((s) => {
             const loading = { ...s.botBindingsLoading }
             delete loading[agentId]
@@ -304,7 +361,12 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
       },
 
       async createServer(input) {
+        const keyAtStart = deps.getHubKey()
+        const epochAtStart = resetEpoch
         const server = await deps.api.create(input)
+        if (!sameHub(keyAtStart, epochAtStart)) return server
+        serversSeq += 1
+        detailSeqById.set(server.id, (detailSeqById.get(server.id) ?? 0) + 1)
         set((s) => ({
           detailsById: {
             ...s.detailsById,
@@ -317,8 +379,12 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
       },
 
       async patchServer(id, input) {
+        const keyAtStart = deps.getHubKey()
+        const epochAtStart = resetEpoch
         try {
           const server = await deps.api.patch(id, input)
+          if (!sameHub(keyAtStart, epochAtStart)) return server
+          detailSeqById.set(id, (detailSeqById.get(id) ?? 0) + 1)
           set((s) => {
             const prevDetail = s.detailsById[id]
             const conflicts = { ...s.conflictByServer }
@@ -338,6 +404,7 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
           syncSummaryInList(server)
           return server
         } catch (e) {
+          if (!sameHub(keyAtStart, epochAtStart)) throw e
           if (isApiError(e) && e.code === 'E_CONFLICT' && e.details && typeof e.details === 'object') {
             const d = e.details as Record<string, unknown>
             const reason = typeof d.reason === 'string' ? d.reason : 'conflict'
@@ -359,35 +426,17 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
       },
 
       async deleteServer(id) {
+        const keyAtStart = deps.getHubKey()
+        const epochAtStart = resetEpoch
         await deps.api.remove(id)
-        set((s) => {
-          const detailsById = { ...s.detailsById }
-          delete detailsById[id]
-          const testResultsById = { ...s.testResultsById }
-          delete testResultsById[id]
-          const ambiguousDevicesById = { ...s.ambiguousDevicesById }
-          delete ambiguousDevicesById[id]
-          const oauthFlowsByServer = { ...s.oauthFlowsByServer }
-          delete oauthFlowsByServer[id]
-          const conflictByServer = { ...s.conflictByServer }
-          delete conflictByServer[id]
-          const botBindingsByAgent: Record<string, McpBotBindingRow[]> = {}
-          for (const [agentId, rows] of Object.entries(s.botBindingsByAgent)) {
-            botBindingsByAgent[agentId] = rows.filter((r) => r.serverId !== id)
-          }
-          return {
-            servers: s.servers.filter((x) => x.id !== id),
-            detailsById,
-            testResultsById,
-            ambiguousDevicesById,
-            oauthFlowsByServer,
-            conflictByServer,
-            botBindingsByAgent,
-          }
-        })
+        if (!sameHub(keyAtStart, epochAtStart)) return
+        serversSeq += 1
+        purgeServerLocally(id)
       },
 
       async testServer(id, opts) {
+        const keyAtStart = deps.getHubKey()
+        const epochAtStart = resetEpoch
         set((s) => {
           const amb = { ...s.ambiguousDevicesById }
           delete amb[id]
@@ -398,6 +447,7 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
         })
         try {
           const res = await deps.api.test(id, opts)
+          if (!sameHub(keyAtStart, epochAtStart)) return res
           set((s) => {
             const testingIds = { ...s.testingIds }
             delete testingIds[id]
@@ -418,6 +468,7 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
           if (res?.server) syncSummaryInList(res.server)
           return res
         } catch (e) {
+          if (!sameHub(keyAtStart, epochAtStart)) throw e
           set((s) => {
             const testingIds = { ...s.testingIds }
             delete testingIds[id]
@@ -441,7 +492,10 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
       },
 
       async upsertBinding(serverId, agentId, body = { enabled: true }) {
+        const keyAtStart = deps.getHubKey()
+        const epochAtStart = resetEpoch
         const binding = await deps.api.upsertBinding(serverId, agentId, body)
+        if (!sameHub(keyAtStart, epochAtStart)) return binding
         set((s) => {
           const prevDetail = s.detailsById[serverId]
           const nextBindings = prevDetail
@@ -451,14 +505,16 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
               ]
             : undefined
           const nextEnabledCount = nextBindings ? nextBindings.filter((b) => b.enabled).length : undefined
+          const prevBotRows = s.botBindingsByAgent[agentId]
+          const prevBotRow = prevBotRows?.find((r) => r.serverId === serverId)
+          const countDelta = (binding.enabled ? 1 : 0) - (prevBotRow?.enabled ? 1 : 0)
           const nextServers = s.servers.map((srv) => {
             if (srv.id !== serverId) return srv
             if (nextEnabledCount !== undefined) return { ...srv, bindingCount: nextEnabledCount }
-            return { ...srv, bindingCount: srv.bindingCount + (binding.enabled ? 1 : 0) }
+            return { ...srv, bindingCount: Math.max(0, srv.bindingCount + countDelta) }
           })
 
           // Update botBindingsByAgent cache if already loaded for this agent
-          const prevBotRows = s.botBindingsByAgent[agentId]
           let nextBotBindings = s.botBindingsByAgent
           if (prevBotRows) {
             const serverObj = prevDetail?.server ?? s.servers.find((x) => x.id === serverId)
@@ -488,16 +544,21 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
       },
 
       async deleteBinding(serverId, agentId) {
+        const keyAtStart = deps.getHubKey()
+        const epochAtStart = resetEpoch
         await deps.api.deleteBinding(serverId, agentId)
+        if (!sameHub(keyAtStart, epochAtStart)) return
         set((s) => {
           const prevDetail = s.detailsById[serverId]
           const nextBindings = prevDetail ? prevDetail.bindings.filter((b) => b.agentId !== agentId) : undefined
+          const prevBotRows = s.botBindingsByAgent[agentId]
+          const prevBotRow = prevBotRows?.find((r) => r.serverId === serverId)
+          const countDelta = prevBotRow ? (prevBotRow.enabled ? -1 : 0) : -1
           const nextServers = s.servers.map((srv) => {
             if (srv.id !== serverId) return srv
             if (nextBindings) return { ...srv, bindingCount: nextBindings.filter((b) => b.enabled).length }
-            return { ...srv, bindingCount: Math.max(0, srv.bindingCount - 1) }
+            return { ...srv, bindingCount: Math.max(0, srv.bindingCount + countDelta) }
           })
-          const prevBotRows = s.botBindingsByAgent[agentId]
           const nextBotBindings = prevBotRows
             ? { ...s.botBindingsByAgent, [agentId]: prevBotRows.filter((r) => r.serverId !== serverId) }
             : s.botBindingsByAgent
@@ -517,6 +578,8 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
       },
 
       async startOAuthFlow(serverId, opts) {
+        const keyAtStart = deps.getHubKey()
+        const epochAtStart = resetEpoch
         const mode = opts?.mode ?? 'popup'
         set((s) => ({
           oauthFlowsByServer: {
@@ -533,6 +596,7 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
         }))
         try {
           const started = await deps.api.startOAuth(serverId, opts)
+          if (!sameHub(keyAtStart, epochAtStart)) return started
           set((s) => ({
             oauthFlowsByServer: {
               ...s.oauthFlowsByServer,
@@ -548,6 +612,7 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
           }))
           return started
         } catch (e) {
+          if (!sameHub(keyAtStart, epochAtStart)) throw e
           const msg = isApiError(e) ? e.message : (e instanceof Error ? e.message : 'E_CONNECTOR_CONFIG')
           set((s) => ({
             oauthFlowsByServer: {
@@ -603,7 +668,10 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
       },
 
       async pollOAuthFlow(serverId, flowId, timeoutMs = 10_000) {
+        const keyAtStart = deps.getHubKey()
+        const epochAtStart = resetEpoch
         const res = await deps.api.waitOAuth(serverId, flowId, timeoutMs)
+        if (!sameHub(keyAtStart, epochAtStart)) return res
         const current = get().oauthFlowsByServer[serverId]
         if (current && current.flowId === flowId) {
           if (res.status === 'completed') {
@@ -633,7 +701,10 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
       },
 
       async finishOAuthManual(serverId, flowId, callbackUrl) {
+        const keyAtStart = deps.getHubKey()
+        const epochAtStart = resetEpoch
         const res = await deps.api.finishOAuth(serverId, flowId, callbackUrl)
+        if (!sameHub(keyAtStart, epochAtStart)) return res
         const current = get().oauthFlowsByServer[serverId]
         if (current && current.flowId === flowId) {
           set((s) => ({
@@ -657,7 +728,10 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
       },
 
       async signOutOAuth(serverId) {
+        const keyAtStart = deps.getHubKey()
+        const epochAtStart = resetEpoch
         await deps.api.signOutOAuth(serverId)
+        if (!sameHub(keyAtStart, epochAtStart)) return
         set((s) => {
           const flows = { ...s.oauthFlowsByServer }
           delete flows[serverId]
@@ -695,11 +769,7 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
         pendingServers = true
         if (ev.serverId) {
           if (ev.action === 'deleted') {
-            set((s) => {
-              const detailsById = { ...s.detailsById }
-              delete detailsById[ev.serverId!]
-              return { detailsById }
-            })
+            purgeServerLocally(ev.serverId)
           } else if (get().detailsById[ev.serverId]) {
             pendingServerIds.add(ev.serverId)
           }

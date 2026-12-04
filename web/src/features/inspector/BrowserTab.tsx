@@ -7,6 +7,7 @@ import { useT } from '../../lib/i18n'
 import { useActivePage } from '../../lib/active'
 import { openExternal } from '../../lib/native'
 import { browserAvailable, subscribeBrowserTabEvents, type BrowserFrameState } from '../../lib/browserNative'
+import { sanitizeBrowserUrl } from './browserTabs'
 import './browser-tab.css'
 
 export interface BrowserTabStateUpdate {
@@ -48,6 +49,8 @@ export function BrowserTab({
   const initial = useRef(initialUrl)
   const editing = useRef(false)
   const opening = useRef(false)
+  const mounted = useRef(true)
+  useEffect(() => () => { mounted.current = false }, [])
   const lastFocusTick = useRef(0)
   const callbacks = useRef({ onTitle, onStateChange, onOpenRequested })
   callbacks.current = { onTitle, onStateChange, onOpenRequested }
@@ -99,13 +102,23 @@ export function BrowserTab({
       else if (callbacks.current.onOpenRequested) callbacks.current.onOpenRequested(event.url)
       else void bridge.navigate({ id, url: event.url }).then(result => { if (!cancelled && !result.ok) reportError(result.error.code, event.url) })
     })
-    void bridge.open({ id, url: initial.current }).then(result => {
+    const rawInit = initial.current.trim()
+    const safeInit = rawInit ? sanitizeBrowserUrl(rawInit) : ''
+    if (rawInit && !safeInit) {
       opening.current = false
-      if (cancelled) return
-      if (result.ok) { accept(result.value); setReady(true) } else reportError(result.error.code, initial.current)
+      reportError('E_BROWSER_URL', rawInit)
+      return () => {
+        cancelled = true
+        off()
+      }
+    }
+    void bridge.open({ id, url: safeInit || '' }).then(result => {
+      opening.current = false
+      if (cancelled) { if (result.ok) void bridge.close({ id }).catch(() => undefined); return }
+      if (result.ok) { accept(result.value); setReady(true) } else reportError(result.error.code, safeInit || '')
     }).catch(() => {
       opening.current = false
-      if (!cancelled) reportError('E_BROWSER_UNAVAILABLE', initial.current)
+      if (!cancelled) reportError('E_BROWSER_UNAVAILABLE', safeInit || '')
     })
     return () => {
       cancelled = true
@@ -153,34 +166,44 @@ export function BrowserTab({
     const bridge = window.aaBrowser
     const target = address.trim()
     if (!target || !bridge || opening.current) return
+    const safeUrl = sanitizeBrowserUrl(target)
+    if (!safeUrl) {
+      editing.current = false
+      reportError('E_BROWSER_URL', state.url || target)
+      return
+    }
     setError(null)
     editing.current = false
     if (!ready) {
       opening.current = true
-      void bridge.open({ id, url: target }).then(result => {
+      void bridge.open({ id, url: safeUrl }).then(result => {
         opening.current = false
-        if (result.ok) { accept(result.value); setReady(true) } else reportError(result.error.code, target)
+        if (!mounted.current) { if (result.ok) void bridge.close({ id }).catch(() => undefined); return }
+        if (result.ok) { accept(result.value); setReady(true) } else reportError(result.error.code, safeUrl)
       }).catch(() => {
         opening.current = false
-        reportError('E_BROWSER_UNAVAILABLE', target)
+        if (mounted.current) reportError('E_BROWSER_UNAVAILABLE', safeUrl)
       })
       return
     }
-    void bridge.navigate({ id, url: target }).then(result => {
+    void bridge.navigate({ id, url: safeUrl }).then(result => {
+      if (!mounted.current) return
       if (result.ok) accept(result.value)
-      else reportError(result.error.code, state.url || target)
-    }).catch(() => reportError('E_BROWSER_UNAVAILABLE', state.url || target))
+      else reportError(result.error.code, state.url || safeUrl)
+    }).catch(() => { if (mounted.current) reportError('E_BROWSER_UNAVAILABLE', state.url || safeUrl) })
   }
   const action = (value: 'back' | 'forward' | 'reload' | 'stop') => {
     if (!ready || !window.aaBrowser) return
     void window.aaBrowser.action({ id, action: value }).then(result => {
+      if (!mounted.current) return
       if (result.ok) accept(result.value)
       else reportError(result.error.code, state.url)
-    }).catch(() => reportError('E_BROWSER_UNAVAILABLE', state.url))
+    }).catch(() => { if (mounted.current) reportError('E_BROWSER_UNAVAILABLE', state.url) })
   }
   const failure = error === 'E_BROWSER_URL' ? t('browser.error.url') : error === 'E_BROWSER_CERTIFICATE'
     ? t('browser.error.certificate') : error === 'E_BROWSER_LIMIT' ? t('browser.error.limit') : t('browser.error.load')
   const available = browserAvailable()
+  const safeExternalUrl = sanitizeBrowserUrl(state.url || initialUrl || '')
   return (
     <div
       className="aa-browser-tab"
@@ -218,8 +241,8 @@ export function BrowserTab({
         <button
           type="button"
           className="aa-browser-tool"
-          disabled={!state.url}
-          onClick={() => { if (state.url) openExternal(state.url) }}
+          disabled={!safeExternalUrl}
+          onClick={() => { if (safeExternalUrl) openExternal(safeExternalUrl) }}
           aria-label={t('browser.openExternal')}
           title={t('browser.openExternal')}
         >

@@ -134,7 +134,7 @@ export class Outbox {
     if (keep.length !== before) {
       this.entries = keep
       this.keys = new Set(keep.map((e) => keyOf(e.draft)))
-      this.bytes = keep.reduce((n, e) => n + JSON.stringify(e.draft).length + 1, 0)
+      this.bytes = this.entries.reduce((n, e) => n + JSON.stringify(e.draft).length + 1, 0)
       this.rewrite()
     }
     return before - keep.length

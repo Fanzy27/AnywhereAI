@@ -462,6 +462,15 @@ function splitEnvAssignment(item: string): { key: string; value: string } {
   return { key, value }
 }
 
+function dedupeEnvList(rows: Array<{ key: string; value: string }>): Array<{ key: string; value: string }> {
+  const byKey = new Map<string, string>()
+  for (const r of rows) {
+    if (byKey.has(r.key)) byKey.delete(r.key)
+    byKey.set(r.key, r.value)
+  }
+  return [...byKey.entries()].map(([key, value]) => ({ key, value }))
+}
+
 function headersToAuthFields(headersList: Array<{ key: string; value: string }>): {
   authType: McpAuthType
   headers?: Array<{ key: string; value: string }>
@@ -470,9 +479,12 @@ function headersToAuthFields(headersList: Array<{ key: string; value: string }>)
   if (headersList.length === 0) return { authType: 'none' }
   if (headersList.length === 1) {
     const only = headersList[0]!
-    const bearerMatch = /^Bearer\s+(.+)$/i.exec(only.value)
-    if (only.key.toLowerCase() === 'authorization' && bearerMatch && bearerMatch[1]) {
-      return { authType: 'bearer', bearerToken: bearerMatch[1].trim() }
+    if (only.key.toLowerCase() === 'authorization' && /^Bearer\s+/i.test(only.value)) {
+      const token = only.value.replace(/^Bearer\s+/i, '').trim()
+      if (!token) {
+        throw new ProtocolError('E_VALIDATION', 'Authorization Bearer token must not be empty')
+      }
+      return { authType: 'bearer', bearerToken: token }
     }
   }
   // Check case-insensitive duplicate headers
@@ -547,7 +559,14 @@ function parseJsonEntry(
         envList.push({ key: k, value: v })
       }
     }
-    const cwd = typeof obj['cwd'] === 'string' && !obj['cwd'].includes('\0') ? obj['cwd'] : undefined
+    let cwd: string | undefined
+    if (obj['cwd'] !== undefined) {
+      if (typeof obj['cwd'] !== 'string' || obj['cwd'].includes('\0') || hasTemplateSubstitution(obj['cwd'])) {
+        warnings.push(`skipped MCP entry "${configName || 'root'}" due to invalid cwd`)
+        return null
+      }
+      cwd = obj['cwd']
+    }
     const displayName = configName.trim() || deriveNameFromCommand(command, args)
     return {
       name: displayName.slice(0, 200),
@@ -799,15 +818,20 @@ function parseClaudeAdd(tokens: string[], warnings: string[]): ParsedCandidateDr
   if (headerList.length > 0) {
     throw new ProtocolError('E_VALIDATION', 'HTTP headers cannot be used with stdio transport')
   }
+  const cleanCommand = target.trim()
+  if (!cleanCommand || /[\r\n\0]/.test(cleanCommand)) {
+    throw new ProtocolError('E_VALIDATION', 'invalid command executable in claude mcp add')
+  }
+  const dedupedEnv = dedupeEnvList(envList)
   return [
     {
       name: name.slice(0, 200),
       transport: 'stdio',
-      command: target,
+      command: cleanCommand,
       args: rest,
       authType: 'none',
       authConfig: {},
-      ...(envList.length > 0 ? { env: envList } : {}),
+      ...(dedupedEnv.length > 0 ? { env: dedupedEnv } : {}),
     },
   ]
 }
@@ -917,7 +941,12 @@ function parseCodexAdd(tokens: string[], warnings: string[]): ParsedCandidateDra
   if (commandArgs.length === 0) {
     throw new ProtocolError('E_VALIDATION', 'codex mcp add requires either --url or -- <command>')
   }
-  const [command, ...args] = commandArgs as [string, ...string[]]
+  const [rawCommand, ...args] = commandArgs as [string, ...string[]]
+  const command = rawCommand.trim()
+  if (!command || /[\r\n\0]/.test(command)) {
+    throw new ProtocolError('E_VALIDATION', 'invalid command executable in codex mcp add')
+  }
+  const dedupedEnv = dedupeEnvList(envList)
   return [
     {
       name: name.slice(0, 200),
@@ -926,7 +955,7 @@ function parseCodexAdd(tokens: string[], warnings: string[]): ParsedCandidateDra
       args,
       authType: 'none',
       authConfig: {},
-      ...(envList.length > 0 ? { env: envList } : {}),
+      ...(dedupedEnv.length > 0 ? { env: dedupedEnv } : {}),
     },
   ]
 }
@@ -986,6 +1015,7 @@ function parseLineServer(
     throw new ProtocolError('E_VALIDATION', 'invalid command executable')
   }
   const args = tokens.slice(idx + 1)
+  const dedupedEnv = dedupeEnvList(envList)
   return [
     {
       name: deriveNameFromCommand(command, args).slice(0, 200),
@@ -994,9 +1024,300 @@ function parseLineServer(
       args,
       authType: 'none',
       authConfig: {},
-      ...(envList.length > 0 ? { env: envList } : {}),
+      ...(dedupedEnv.length > 0 ? { env: dedupedEnv } : {}),
     },
   ]
+}
+
+// ── Codex TOML `[mcp_servers.<name>]` Parser (zero external deps) ────────────────────────────────
+
+function stripTomlComment(line: string): string {
+  let inDouble = false
+  let inSingle = false
+  let escaped = false
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!
+    if (inSingle) {
+      if (ch === "'") inSingle = false
+      continue
+    }
+    if (inDouble) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inDouble = false
+      continue
+    }
+    if (ch === '"') inDouble = true
+    else if (ch === "'") inSingle = true
+    else if (ch === '#') return line.slice(0, i)
+  }
+  return line
+}
+
+function parseTomlKeySegment(input: string, start: number): { key: string; next: number } {
+  let i = start
+  while (i < input.length && /\s/.test(input[i]!)) i++
+  if (i >= input.length) throw new ProtocolError('E_VALIDATION', 'unexpected end of TOML key')
+  const ch = input[i]!
+  if (ch === '"') {
+    let out = ''
+    i++
+    let escaped = false
+    while (i < input.length) {
+      const c = input[i]!
+      i++
+      if (escaped) {
+        if (c === 'n') out += '\n'
+        else if (c === 'r') out += '\r'
+        else if (c === 't') out += '\t'
+        else if (c === '\\' || c === '"') out += c
+        else throw new ProtocolError('E_VALIDATION', `unsupported TOML escape \\${c}`)
+        escaped = false
+      } else if (c === '\\') {
+        escaped = true
+      } else if (c === '"') {
+        return { key: out, next: i }
+      } else {
+        out += c
+      }
+    }
+    throw new ProtocolError('E_VALIDATION', 'unterminated double-quoted TOML string')
+  }
+  if (ch === "'") {
+    const end = input.indexOf("'", i + 1)
+    if (end < 0) throw new ProtocolError('E_VALIDATION', 'unterminated single-quoted TOML string')
+    return { key: input.slice(i + 1, end), next: end + 1 }
+  }
+  const m = /^[A-Za-z0-9_-]+/.exec(input.slice(i))
+  if (!m) throw new ProtocolError('E_VALIDATION', `invalid TOML key near "${input.slice(i, i + 20)}"`)
+  return { key: m[0], next: i + m[0].length }
+}
+
+function parseTomlDottedKey(raw: string): string[] {
+  const parts: string[] = []
+  let pos = 0
+  for (;;) {
+    const seg = parseTomlKeySegment(raw, pos)
+    parts.push(seg.key)
+    pos = seg.next
+    while (pos < raw.length && /\s/.test(raw[pos]!)) pos++
+    if (pos >= raw.length) break
+    if (raw[pos] !== '.') {
+      throw new ProtocolError('E_VALIDATION', `invalid TOML table header "${raw}"`)
+    }
+    pos++
+  }
+  return parts
+}
+
+const MAX_TOML_NESTING_DEPTH = 16
+const FORBIDDEN_TOML_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function parseTomlValue(raw: string, start = 0, depth = 0): { value: unknown; next: number } {
+  if (depth > MAX_TOML_NESTING_DEPTH) {
+    throw new ProtocolError('E_VALIDATION', 'TOML nesting depth exceeded')
+  }
+  let i = start
+  while (i < raw.length && /\s/.test(raw[i]!)) i++
+  if (i >= raw.length) throw new ProtocolError('E_VALIDATION', 'missing TOML value')
+  const ch = raw[i]!
+
+  if (ch === '"' || ch === "'") {
+    const seg = parseTomlKeySegment(raw, i)
+    return { value: seg.key, next: seg.next }
+  }
+  if (ch === '[') {
+    i++
+    const arr: unknown[] = []
+    for (;;) {
+      while (i < raw.length && /\s/.test(raw[i]!)) i++
+      if (i >= raw.length) throw new ProtocolError('E_VALIDATION', 'unterminated TOML array')
+      if (raw[i] === ']') return { value: arr, next: i + 1 }
+      const item = parseTomlValue(raw, i, depth + 1)
+      arr.push(item.value)
+      i = item.next
+      while (i < raw.length && /\s/.test(raw[i]!)) i++
+      if (raw[i] === ',') {
+        i++
+        continue
+      }
+      if (raw[i] === ']') return { value: arr, next: i + 1 }
+      throw new ProtocolError('E_VALIDATION', 'invalid TOML array syntax')
+    }
+  }
+  if (ch === '{') {
+    i++
+    const obj = Object.create(null) as Record<string, unknown>
+    for (;;) {
+      while (i < raw.length && /\s/.test(raw[i]!)) i++
+      if (i >= raw.length) throw new ProtocolError('E_VALIDATION', 'unterminated TOML inline table')
+      if (raw[i] === '}') return { value: obj, next: i + 1 }
+      const k = parseTomlKeySegment(raw, i)
+      if (FORBIDDEN_TOML_KEYS.has(k.key)) {
+        throw new ProtocolError('E_VALIDATION', `forbidden key "${k.key}" in TOML inline table`)
+      }
+      i = k.next
+      while (i < raw.length && /\s/.test(raw[i]!)) i++
+      if (raw[i] !== '=') throw new ProtocolError('E_VALIDATION', 'expected "=" in TOML inline table')
+      i++
+      const v = parseTomlValue(raw, i, depth + 1)
+      obj[k.key] = v.value
+      i = v.next
+      while (i < raw.length && /\s/.test(raw[i]!)) i++
+      if (raw[i] === ',') {
+        i++
+        continue
+      }
+      if (raw[i] === '}') return { value: obj, next: i + 1 }
+      throw new ProtocolError('E_VALIDATION', 'invalid TOML inline table syntax')
+    }
+  }
+  const rest = raw.slice(i)
+  if (/^true(?=[\s,\]}]|$)/.test(rest)) return { value: true, next: i + 4 }
+  if (/^false(?=[\s,\]}]|$)/.test(rest)) return { value: false, next: i + 5 }
+  const numMatch = /^[+-]?\d+(?:\.\d+)?(?=[\s,\]}]|$)/.exec(rest)
+  if (numMatch) return { value: Number(numMatch[0]), next: i + numMatch[0].length }
+  throw new ProtocolError('E_VALIDATION', `invalid TOML value near "${rest.slice(0, 24)}"`)
+}
+
+function looksLikeCodexToml(text: string): boolean {
+  const lines = text.split(/\r?\n/)
+  for (const rawLine of lines) {
+    const trimmed = stripTomlComment(rawLine).trim()
+    if (!trimmed) continue
+    return /^\[mcp_servers\./.test(trimmed)
+  }
+  return false
+}
+
+function parseCodexToml(text: string, warnings: string[]): ParsedCandidateDraft[] {
+  const rawLines = text.split(/\r?\n/)
+  const tables = new Map<string, Record<string, unknown>>()
+  let currentServer: string | null = null
+  let currentSubtable: 'env' | 'http_headers' | null = null
+
+  const ensureServer = (name: string): Record<string, unknown> => {
+    if (FORBIDDEN_TOML_KEYS.has(name)) {
+      throw new ProtocolError('E_VALIDATION', `forbidden MCP server name "${name}" in TOML`)
+    }
+    let obj = tables.get(name)
+    if (!obj) {
+      obj = Object.create(null) as Record<string, unknown>
+      tables.set(name, obj)
+    }
+    return obj
+  }
+
+  let idx = 0
+  while (idx < rawLines.length) {
+    let line = stripTomlComment(rawLines[idx++]!).trim()
+    if (!line) continue
+
+    if (line.startsWith('[')) {
+      if (!line.endsWith(']') || line.startsWith('[[')) {
+        throw new ProtocolError('E_VALIDATION', `invalid TOML table header "${line}"`)
+      }
+      const parts = parseTomlDottedKey(line.slice(1, -1).trim())
+      if (parts[0] !== 'mcp_servers' || parts.length < 2 || parts.length > 3) {
+        throw new ProtocolError('E_VALIDATION', `unsupported TOML table "${line}"`)
+      }
+      currentServer = parts[1]!
+      ensureServer(currentServer)
+      if (parts.length === 3) {
+        const sub = parts[2]!
+        if (sub !== 'env' && sub !== 'http_headers') {
+          throw new ProtocolError('E_VALIDATION', `unsupported TOML subtable "${sub}" under mcp_servers.${currentServer}`)
+        }
+        currentSubtable = sub
+      } else {
+        currentSubtable = null
+      }
+      continue
+    }
+
+    if (!currentServer) {
+      throw new ProtocolError('E_VALIDATION', 'TOML key-value pair outside [mcp_servers.<name>] table')
+    }
+
+    const keySeg = parseTomlKeySegment(line, 0)
+    if (FORBIDDEN_TOML_KEYS.has(keySeg.key)) {
+      throw new ProtocolError('E_VALIDATION', `forbidden key "${keySeg.key}" in Codex TOML`)
+    }
+    let pos = keySeg.next
+    while (pos < line.length && /\s/.test(line[pos]!)) pos++
+    if (line[pos] !== '=') {
+      throw new ProtocolError('E_VALIDATION', `expected "=" in TOML assignment near "${line.slice(0, 30)}"`)
+    }
+    let valText = line.slice(pos + 1).trim()
+
+    // Support multiline arrays `[ ... ]`
+    if (valText.startsWith('[')) {
+      const countUnquotedBrackets = (s: string): number => {
+        let depth = 0
+        let inD = false
+        let inS = false
+        let esc = false
+        for (let k = 0; k < s.length; k++) {
+          const c = s[k]!
+          if (inS) { if (c === "'") inS = false; continue }
+          if (inD) { if (esc) esc = false; else if (c === '\\') esc = true; else if (c === '"') inD = false; continue }
+          if (c === '"') inD = true
+          else if (c === "'") inS = true
+          else if (c === '[') depth++
+          else if (c === ']') depth--
+        }
+        return depth
+      }
+      while (countUnquotedBrackets(valText) > 0 && idx < rawLines.length) {
+        valText += ' ' + stripTomlComment(rawLines[idx++]!).trim()
+      }
+    }
+
+    const parsedVal = parseTomlValue(valText, 0)
+    if (valText.slice(parsedVal.next).trim().length > 0) {
+      throw new ProtocolError('E_VALIDATION', `unexpected trailing tokens in TOML value for "${keySeg.key}"`)
+    }
+
+    const serverObj = ensureServer(currentServer)
+    if (currentSubtable === 'env') {
+      const existingEnv = (serverObj['env'] && typeof serverObj['env'] === 'object' && !Array.isArray(serverObj['env'])
+        ? (serverObj['env'] as Record<string, unknown>)
+        : (Object.create(null) as Record<string, unknown>))
+      existingEnv[keySeg.key] = parsedVal.value
+      serverObj['env'] = existingEnv
+    } else if (currentSubtable === 'http_headers') {
+      const existingHdrs = (serverObj['headers'] && typeof serverObj['headers'] === 'object' && !Array.isArray(serverObj['headers'])
+        ? (serverObj['headers'] as Record<string, unknown>)
+        : (Object.create(null) as Record<string, unknown>))
+      existingHdrs[keySeg.key] = parsedVal.value
+      serverObj['headers'] = existingHdrs
+    } else {
+      if (keySeg.key === 'bearer_token_env_var' || keySeg.key === 'env_http_headers') {
+        throw new ProtocolError('E_VALIDATION', `unsupported key "${keySeg.key}" in Codex TOML configuration`)
+      }
+      if (keySeg.key === 'http_headers') {
+        if (!parsedVal.value || typeof parsedVal.value !== 'object' || Array.isArray(parsedVal.value)) {
+          throw new ProtocolError('E_VALIDATION', 'http_headers must be an inline table in Codex TOML')
+        }
+        const existingHdrs = (serverObj['headers'] && typeof serverObj['headers'] === 'object' && !Array.isArray(serverObj['headers'])
+          ? (serverObj['headers'] as Record<string, unknown>)
+          : (Object.create(null) as Record<string, unknown>))
+        const mergedHdrs = Object.assign(Object.create(null) as Record<string, unknown>, existingHdrs, parsedVal.value)
+        serverObj['headers'] = mergedHdrs
+      } else if (keySeg.key === 'startup_timeout_sec' || keySeg.key === 'tool_timeout_sec') {
+        serverObj['timeout'] = parsedVal.value
+      } else {
+        serverObj[keySeg.key] = parsedVal.value
+      }
+    }
+  }
+
+  const out: ParsedCandidateDraft[] = []
+  for (const [name, obj] of tables.entries()) {
+    const entry = parseJsonEntry(name, obj, warnings)
+    if (entry) out.push(entry)
+  }
+  return out
 }
 
 function stripLeadingCommentsAndWs(input: string): string {
@@ -1059,6 +1380,8 @@ export function parseMcpPaste(input: string, opts: ParseMcpPasteOpts = {}): McpP
         if (rawEntries.length === 0) warnings.push(...singleWarnings)
       }
     }
+  } else if (looksLikeCodexToml(text)) {
+    rawEntries.push(...parseCodexToml(text, warnings))
   } else {
     // Line-based branch: join `\\\r?\n` continuations without extra whitespace
     const joined = text.replace(/\\\r?\n/g, '')
@@ -1083,8 +1406,9 @@ export function parseMcpPaste(input: string, opts: ParseMcpPasteOpts = {}): McpP
     byName.set(item.name, item)
   }
   let entries = [...byName.values()]
-  if (opts.name && entries.length === 1) {
-    entries = [{ ...entries[0]!, name: opts.name.trim().slice(0, 200) }]
+  const overrideName = opts.name?.trim()
+  if (overrideName && entries.length === 1) {
+    entries = [{ ...entries[0]!, name: overrideName.slice(0, 200) }]
   }
 
   const usedSlugs = new Set<string>(

@@ -10,8 +10,33 @@ import { boundText, canonicalizeToolStart, utf8ByteLength } from '@anywhereai/pr
 const MAX_TOOL_INPUT_BYTES = 700 * 1024
 
 function serializeToolInput(raw: unknown): string {
-  const s = JSON.stringify(raw)
+  let s: string
+  if (typeof raw === 'string') {
+    s = raw
+  } else {
+    try {
+      s = JSON.stringify(raw) ?? ''
+    } catch {
+      s = String(raw)
+    }
+  }
   return utf8ByteLength(s) > MAX_TOOL_INPUT_BYTES ? boundText(s, MAX_TOOL_INPUT_BYTES, { mode: 'head-tail' }).text : s
+}
+
+function isNonEmptyToolInput(raw: unknown): boolean {
+  if (raw === undefined || raw === null) return false
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    return trimmed !== '' && trimmed !== '{}' && trimmed !== 'null'
+  }
+  if (Array.isArray(raw)) return raw.length > 0
+  if (typeof raw === 'object') return Object.keys(raw as object).length > 0
+  return true
+}
+
+function parseInputForSemantics(raw: unknown): unknown {
+  if (typeof raw !== 'string') return raw
+  try { return JSON.parse(raw) } catch { return raw }
 }
 
 const record = (v: unknown): Record<string, unknown> | undefined =>
@@ -23,8 +48,15 @@ type Message = { id?: string; blocks: Map<number, Block> }
 export class ClaudeStreamProjection {
   private readonly lanes = new Map<string, Message>()
   private readonly announcedTools = new Set<string>()
+  private readonly streamedToolInputs = new Map<string, string>()
+  private readonly finalizedToolInputs = new Set<string>()
 
-  reset(): void { this.lanes.clear(); this.announcedTools.clear() }
+  reset(): void {
+    this.lanes.clear()
+    this.announcedTools.clear()
+    this.streamedToolInputs.clear()
+    this.finalizedToolInputs.clear()
+  }
 
   project(frame: Record<string, unknown>, path: readonly string[]): DraftBody[] {
     const lane = JSON.stringify(path)
@@ -39,6 +71,18 @@ export class ClaudeStreamProjection {
       if (typeof event.index !== 'number') return []
       let message = this.lanes.get(lane)
       if (message === undefined) { message = { blocks: new Map() }; this.lanes.set(lane, message) }
+      if (event.type === 'content_block_stop') {
+        const previous = message.blocks.get(event.index)
+        if (previous?.type === 'tool_use' && previous.callId !== undefined && !previous.finalized) {
+          previous.finalized = true
+          const accumulated = previous.text || this.streamedToolInputs.get(previous.callId) || ''
+          if (accumulated.trim() !== '') {
+            this.finalizedToolInputs.add(previous.callId)
+            return [{ kind: 'tool_call_input', callId: previous.callId, input: serializeToolInput(accumulated) }]
+          }
+        }
+        return []
+      }
       const body = record(event.type === 'content_block_start' ? event.content_block : event.type === 'content_block_delta' ? event.delta : undefined)
       if (body === undefined) return []
       if (body.type === 'tool_use' && typeof body.id === 'string') {
@@ -47,6 +91,13 @@ export class ClaudeStreamProjection {
       }
       const previous = message.blocks.get(event.index)
       if (body.type === 'input_json_delta' && typeof body.partial_json === 'string' && previous?.callId !== undefined) {
+        if (utf8ByteLength(previous.text) < MAX_TOOL_INPUT_BYTES) {
+          previous.text += body.partial_json
+          if (utf8ByteLength(previous.text) > MAX_TOOL_INPUT_BYTES) {
+            previous.text = boundText(previous.text, MAX_TOOL_INPUT_BYTES, { mode: 'head' }).text
+          }
+          this.streamedToolInputs.set(previous.callId, previous.text)
+        }
         return [{ kind: 'tool_call_input_delta', callId: previous.callId, delta: body.partial_json }]
       }
       const type = body.type === 'text' || body.type === 'text_delta' ? 'text' : body.type === 'thinking' || body.type === 'thinking_delta' ? 'thinking' : undefined
@@ -69,7 +120,20 @@ export class ClaudeStreamProjection {
       if (body === undefined) return
       if (body.type === 'tool_use') {
         output.push(...this.startTool(body))
-        if (typeof body.id === 'string' && body.input !== undefined) output.push({ kind: 'tool_call_input', callId: body.id, input: serializeToolInput(body.input) })
+        if (typeof body.id === 'string') {
+          if (isNonEmptyToolInput(body.input)) {
+            this.finalizedToolInputs.add(body.id)
+            output.push({ kind: 'tool_call_input', callId: body.id, input: serializeToolInput(body.input) })
+          } else if (!this.finalizedToolInputs.has(body.id)) {
+            const streamed = this.streamedToolInputs.get(body.id)
+            if (streamed !== undefined && streamed.trim() !== '') {
+              this.finalizedToolInputs.add(body.id)
+              output.push({ kind: 'tool_call_input', callId: body.id, input: serializeToolInput(streamed) })
+            } else if (body.input !== undefined) {
+              output.push({ kind: 'tool_call_input', callId: body.id, input: serializeToolInput(body.input) })
+            }
+          }
+        }
         return
       }
       if (body.type === 'redacted_thinking') { output.push({ kind: 'reasoning', content: { kind: 'redacted' }, ...(id ? { messageId: id } : {}) }); return }
@@ -97,17 +161,17 @@ export class ClaudeStreamProjection {
 
   /**
    * Announce a tool call. `input` is only attached when the runtime already delivered a NON-EMPTY argument object
-   * (a `content_block_start` carries `{}` before the argument deltas): an empty object is never sent as `'{}'`, the
-   * complete input arrives later as `tool_call_input`.
+   * or JSON string (a `content_block_start` carries `{}` before the argument deltas): an empty object is never sent as `'{}'`,
+   * the complete input arrives later as `tool_call_input`.
    */
   private startTool(body: Record<string, unknown>): DraftBody[] {
     const id = body.id
     if (typeof id !== 'string' || this.announcedTools.has(id)) return []
     this.announcedTools.add(id)
     const raw = body.input
-    const hasInput = raw !== undefined && raw !== null && typeof raw === 'object' && !Array.isArray(raw) && Object.keys(raw).length > 0
+    const hasInput = isNonEmptyToolInput(raw)
     const tool = typeof body.name === 'string' ? body.name : 'tool'
-    const canon = canonicalizeToolStart(tool, hasInput ? raw : undefined)
+    const canon = canonicalizeToolStart(tool, hasInput ? parseInputForSemantics(raw) : undefined)
     return [{
       kind: 'tool_call_started',
       callId: id,

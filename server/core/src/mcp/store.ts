@@ -106,6 +106,20 @@ function isPgUniqueViolation(err: unknown): boolean {
   return typeof err === 'object' && err !== null && (err as { code?: string }).code === '23505'
 }
 
+const MAX_CACHED_TOOL_SCHEMA_BYTES = 32_768
+
+function boundToolInputSchema(raw: Record<string, unknown> | undefined): McpCachedTool['inputSchema'] | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  try {
+    if (Buffer.byteLength(JSON.stringify(raw), 'utf8') <= MAX_CACHED_TOOL_SCHEMA_BYTES) {
+      return raw as McpCachedTool['inputSchema']
+    }
+  } catch {
+    // Non-serializable schema falls back to minimal object schema
+  }
+  return { type: 'object' }
+}
+
 export function normalizeCachedTools(
   slug: string,
   tools: Array<{ name: string; description?: string | undefined; inputSchema?: Record<string, unknown> | undefined }>,
@@ -114,6 +128,7 @@ export function normalizeCachedTools(
   const seenPublic = new Set<string>()
   const out: McpCachedTool[] = []
   for (const t of tools) {
+    if (typeof t.name !== 'string' || t.name.length === 0 || t.name.length > 200) continue
     if (seenRaw.has(t.name)) {
       throw new ProtocolError('E_CONFLICT', `duplicate MCP tool "${t.name}" on server "${slug}"`, {
         reason: 'duplicate_mcp_tool',
@@ -130,11 +145,12 @@ export function normalizeCachedTools(
       })
     }
     seenPublic.add(publicName)
+    const boundedSchema = boundToolInputSchema(t.inputSchema)
     out.push({
       name: t.name,
       publicName,
-      ...(t.description !== undefined ? { description: t.description } : {}),
-      ...(t.inputSchema !== undefined ? { inputSchema: t.inputSchema as McpCachedTool['inputSchema'] } : {}),
+      ...(typeof t.description === 'string' ? { description: t.description.slice(0, 8_000) } : {}),
+      ...(boundedSchema !== undefined ? { inputSchema: boundedSchema } : {}),
     })
   }
   return out
@@ -907,7 +923,15 @@ export class McpRegistryService {
   }
 
   async cleanupAgentBindings(agentId: string): Promise<void> {
-    await this.db.query(`DELETE FROM mcp_agent_bindings WHERE agent_id = $1`, [agentId.trim()])
+    const cleanAgentId = agentId.trim()
+    if (!cleanAgentId) return
+    const res = await this.db.query<{ server_id: string }>(
+      `DELETE FROM mcp_agent_bindings WHERE agent_id = $1 RETURNING server_id`,
+      [cleanAgentId],
+    )
+    if ((res.rowCount ?? 0) > 0) {
+      this.emitChange({ agentId: cleanAgentId, action: 'binding_changed' })
+    }
   }
 
   /**

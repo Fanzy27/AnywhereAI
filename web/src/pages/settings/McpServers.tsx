@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Cloud } from 'lucide-react'
 import { Plus, RefreshCw, Search } from '../../ui/icons'
 import { Button, Card, Skeleton, Switch } from '../../ui'
@@ -23,7 +23,7 @@ export function McpServers({ go }: { go?: PageProps['go'] }) {
   const t = useT()
   const { toast } = useStore()
   const liveOn = useLiveMode()
-  const { servers, loading, error, refresh } = useMcpServers(liveOn)
+  const { servers, loading, loaded, error, refresh } = useMcpServers(liveOn)
 
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [addOpen, setAddOpen] = useState(false)
@@ -31,6 +31,12 @@ export function McpServers({ go }: { go?: PageProps['go'] }) {
   const [query, setQuery] = useState('')
   const [togglingId, setTogglingId] = useState<string | null>(null)
   const [quickBusyId, setQuickBusyId] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (selectedId && loaded && !loading && !servers.some((s) => s.id === selectedId)) {
+      setSelectedId(null)
+    }
+  }, [selectedId, loaded, loading, servers])
 
   const popularPresets = useMemo(
     () =>
@@ -287,11 +293,16 @@ export function McpServers({ go }: { go?: PageProps['go'] }) {
                     >
                       {t('mcp.manage')}
                     </Button>
-                    <Switch
-                      checked={srv.enabled}
-                      label={t('mcp.enableLabel', { name: srv.name })}
-                      onChange={(next) => void toggleEnabled(srv, next)}
-                    />
+                    <span
+                      aria-busy={togglingId === srv.id || undefined}
+                      style={togglingId === srv.id ? { opacity: 0.55, pointerEvents: 'none' } : undefined}
+                    >
+                      <Switch
+                        checked={srv.enabled}
+                        label={t('mcp.enableLabel', { name: srv.name })}
+                        onChange={(next) => void toggleEnabled(srv, next)}
+                      />
+                    </span>
                   </div>
                 </div>
               )

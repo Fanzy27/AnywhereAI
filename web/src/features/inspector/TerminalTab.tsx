@@ -24,6 +24,7 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
   const host = useRef<HTMLDivElement>(null)
   const terminal = useRef<Terminal | null>(null)
   const fit = useRef<FitAddon | null>(null)
+  const resizeRef = useRef<(() => void) | null>(null)
   const sendLineRef = useRef<((cmd: string) => void) | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [status, setStatus] = useState<'opening' | 'running' | 'exited' | 'error'>('opening')
@@ -60,28 +61,30 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
     const screen = new Terminal({ cursorBlink: true, convertEol: false, fontSize: 13, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', scrollback: 5000, theme: { background: '#14171c', foreground: '#e1e5ec', cursor: '#e1e5ec', ...XTERM_SELECTION_THEME } })
     const fitting = new FitAddon(); screen.loadAddon(fitting); screen.open(host.current); terminal.current = screen; fit.current = fitting
     const unbindCopy = bindXtermCopyShortcut(screen, host.current)
-    setStatus('opening'); setError(null)
+    setResourceId(null); setStatus('opening'); setError(null)
+    let exited = false
     const offData = bridge.onData((event) => { if (!closed && event.id === id) screen.write(event.data) })
-    const offExit = bridge.onExit((event) => { if (!closed && event.id === id) { setStatus('exited'); screen.write(`\r\n${labels.current('insp.terminal.exited', { code: event.exitCode ?? '?' })}\r\n`) } })
+    const offExit = bridge.onExit((event) => { if (!closed && event.id === id) { exited = true; setStatus('exited'); screen.write(`\r\n${labels.current('insp.terminal.exited', { code: event.exitCode ?? '?' })}\r\n`) } })
     const resize = () => {
-      if (closed || !host.current) return
+      if (closed || exited || !host.current) return
       const rect = host.current.getBoundingClientRect()
       if (rect.width === 0 || rect.height === 0) return
       try { fitting.fit() } catch { return }
-      if (!closed) void bridge.resize({ id, cols: Math.max(10, Math.min(500, screen.cols)), rows: Math.max(2, Math.min(300, screen.rows)) }).catch(() => undefined)
+      if (!closed && !exited) void bridge.resize({ id, cols: Math.max(10, Math.min(500, screen.cols)), rows: Math.max(2, Math.min(300, screen.rows)) }).catch(() => undefined)
     }
+    resizeRef.current = resize
     const observer = new ResizeObserver(resize); observer.observe(host.current)
     void bridge.open({ id, cols: 80, rows: 24, ...(cwd ? { cwd } : {}) }).then((result) => {
       if (closed) { void bridge.close({ id }).catch(() => undefined); return }
       if (!result.ok) { setStatus('error'); setError(result.error.code); screen.write(`\r\n${labels.current('insp.terminal.disconnected')} (${result.error.code})\r\n`); return }
       setResourceId(result.value.terminalId); setStatus('running'); resize(); screen.focus()
     }).catch(() => { if (!closed) { setStatus('error'); setError('E_TERMINAL_UNAVAILABLE') } })
-    const input = screen.onData((data) => { if (!closed) void bridge.input({ id, data }).catch(() => undefined) })
-    sendLineRef.current = (cmd: string) => { if (!closed) void bridge.input({ id, data: `${cmd}\r` }).catch(() => undefined) }
+    const input = screen.onData((data) => { if (!closed && !exited) void bridge.input({ id, data }).catch(() => undefined) })
+    sendLineRef.current = (cmd: string) => { if (!closed && !exited) void bridge.input({ id, data: `${cmd}\r` }).catch(() => undefined) }
     const hide = () => { void bridge.close({ id }).catch(() => undefined) }
     window.addEventListener('pagehide', hide)
     return () => {
-      closed = true; sendLineRef.current = null; unbindCopy(); offData(); offExit(); observer.disconnect(); input.dispose(); window.removeEventListener('pagehide', hide); hide()
+      closed = true; resizeRef.current = null; sendLineRef.current = null; unbindCopy(); offData(); offExit(); observer.disconnect(); input.dispose(); window.removeEventListener('pagehide', hide); hide()
       try { screen.dispose() } catch { /* ignore disposal race during session switch */ }
       terminal.current = null; fit.current = null
     }
@@ -89,49 +92,62 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
 
   useEffect(() => {
     if (!host.current || mode === 'detecting' || mode === 'local') return
-    let closed = false, terminalId: string | undefined, cursor = 0, polling: ReturnType<typeof setTimeout> | undefined
+    let closed = false, exited = false, terminalId: string | undefined, cursor = 0, polling: ReturnType<typeof setTimeout> | undefined
     let inputBuffer = '', inputTimer: ReturnType<typeof setTimeout> | undefined, writes = Promise.resolve(), inputFailed = false
     const screen = new Terminal({ cursorBlink: true, convertEol: false, fontSize: 13, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', scrollback: 3000, theme: { background: '#14171c', foreground: '#e1e5ec', cursor: '#e1e5ec', ...XTERM_SELECTION_THEME } })
     const fitting = new FitAddon(); screen.loadAddon(fitting); screen.open(host.current); terminal.current = screen; fit.current = fitting
     const unbindCopy = bindXtermCopyShortcut(screen, host.current)
     const path = () => `/api/v1/sessions/${encodeURIComponent(sessionId)}/terminals/${encodeURIComponent(terminalId!)}`
-    const fail = (reason: unknown) => { inputFailed = true; if (!closed) { const code = isApiError(reason) ? reason.code : 'E_NETWORK'; setStatus('error'); setError(code); screen.write(`\r\n${labels.current('insp.terminal.disconnected')} (${code})\r\n`) } }
+    const fail = (reason: unknown) => {
+      inputFailed = true
+      clearTimeout(polling); polling = undefined
+      clearTimeout(inputTimer); inputTimer = undefined
+      if (!closed && !exited) {
+        const code = isApiError(reason) ? reason.code : 'E_NETWORK'
+        setStatus('error'); setError(code)
+        screen.write(`\r\n${labels.current('insp.terminal.disconnected')} (${code})\r\n`)
+      }
+    }
     const flush = () => {
       inputTimer = undefined
       const data = inputBuffer; inputBuffer = ''
-      if (!data || !terminalId || closed || inputFailed) return
+      if (!data || !terminalId || closed || exited || inputFailed) return
       for (let offset = 0; offset < data.length;) {
         let end = Math.min(data.length, offset + 8192)
         if (end < data.length && /[\uD800-\uDBFF]/.test(data[end - 1]!)) end--
         const chunk = data.slice(offset, end), inputId = crypto.randomUUID()
         offset = end
-        writes = writes.then(async () => { if (closed || inputFailed) return; await hubClient.post(path() + '/input', { data: chunk, inputId }, { retries: 0 }) }).catch(fail)
+        writes = writes.then(async () => { if (closed || exited || inputFailed) return; await hubClient.post(path() + '/input', { data: chunk, inputId }, { retries: 0 }) }).catch(fail)
       }
     }
     const input = screen.onData(data => {
-      if (!terminalId || closed || inputFailed) return
+      if (!terminalId || closed || exited || inputFailed) return
       inputBuffer += data
       if (inputBuffer.length >= 8192) { clearTimeout(inputTimer); flush() }
       else if (!inputTimer) inputTimer = setTimeout(flush, 8)
     })
     sendLineRef.current = (cmd: string) => {
-      if (!terminalId || closed || inputFailed) return
+      if (!terminalId || closed || exited || inputFailed) return
       inputBuffer += `${cmd}\r`
       clearTimeout(inputTimer); flush()
     }
     const resize = () => {
-      if (closed || !host.current) return
+      if (closed || exited || !host.current) return
       const rect = host.current.getBoundingClientRect()
       if (rect.width === 0 || rect.height === 0) return
       try { fitting.fit() } catch { return }
-      if (terminalId && !closed) void hubClient.post(path() + '/resize', { cols: Math.max(10, Math.min(500, screen.cols)), rows: Math.max(2, Math.min(300, screen.rows)) }, { retries: 0 }).catch(fail)
+      if (terminalId && !closed && !exited && !inputFailed) {
+        void hubClient.post(path() + '/resize', { cols: Math.max(10, Math.min(500, screen.cols)), rows: Math.max(2, Math.min(300, screen.rows)) }, { retries: 0 })
+          .catch((reason) => { if (!exited) fail(reason) })
+      }
     }
+    resizeRef.current = resize
     const observer = new ResizeObserver(resize); observer.observe(host.current)
     const poll = async () => {
-      if (closed || !terminalId) return
+      if (closed || exited || inputFailed || !terminalId) return
       try {
         const data = TerminalReadResultSchema.parse(await hubClient.get(path() + '?after=' + cursor, { retries: 0 }))
-        if (closed) return
+        if (closed || inputFailed) return
         if (data.truncated) screen.write(`\r\n${labels.current('insp.terminal.truncated')}\r\n`)
         for (const chunk of data.chunks) {
           if (chunk.seq <= cursor) continue
@@ -139,11 +155,15 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
           screen.write(chunk.data); cursor = chunk.seq
         }
         setStatus(data.status)
-        if (data.status === 'exited' && data.chunks.length < 8) { screen.write(`\r\n${labels.current('insp.terminal.exited', { code: data.exitCode ?? '?' })}\r\n`); return }
+        if (data.status === 'exited' && data.chunks.length < 8) {
+          exited = true
+          screen.write(`\r\n${labels.current('insp.terminal.exited', { code: data.exitCode ?? '?' })}\r\n`)
+          return
+        }
         polling = setTimeout(() => { void poll() }, 80)
       } catch (reason) { fail(reason) }
     }
-    setStatus('opening'); setError(null)
+    setResourceId(null); setStatus('opening'); setError(null)
     void hubClient.post(`/api/v1/sessions/${encodeURIComponent(sessionId)}/terminals`, { cols: 80, rows: 24 }, { retries: 0 })
       .then(async data => {
         const opened = TerminalInfoSchema.parse(data); terminalId = opened.terminalId
@@ -153,7 +173,7 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
     const hide = () => { if (terminalId) void hubClient.delete(path(), { retries: 0 }).catch(() => {}) }
     window.addEventListener('pagehide', hide)
     return () => {
-      closed = true; sendLineRef.current = null; unbindCopy(); clearTimeout(polling); clearTimeout(inputTimer); observer.disconnect(); input.dispose(); hide(); window.removeEventListener('pagehide', hide)
+      closed = true; resizeRef.current = null; sendLineRef.current = null; unbindCopy(); clearTimeout(polling); clearTimeout(inputTimer); observer.disconnect(); input.dispose(); hide(); window.removeEventListener('pagehide', hide)
       try { screen.dispose() } catch { /* ignore disposal race during session switch */ }
       terminal.current = null; fit.current = null
     }
@@ -164,6 +184,7 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
   useEffect(() => {
     if (!visible) return
     const fitNow = () => {
+      if (resizeRef.current) { resizeRef.current(); return }
       if (!host.current || !fit.current || !terminal.current) return
       const rect = host.current.getBoundingClientRect()
       if (rect.width === 0 || rect.height === 0) return

@@ -142,12 +142,24 @@ function isCodexPermissionModeId(raw: unknown): raw is CodexPermissionModeId {
  */
 export function toolItemInput(item: Record<string, unknown>): string | undefined {
   const args = item.arguments
-  if (args !== undefined && args !== null) return typeof args === 'string' ? args : JSON.stringify(args)
+  if (args !== undefined && args !== null) {
+    let raw: string
+    if (typeof args === 'string') {
+      raw = args
+    } else {
+      try { raw = JSON.stringify(args) ?? '' } catch { raw = String(args) }
+    }
+    if (!raw || raw === '{}' || raw === 'null') return undefined
+    return boundText(raw, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head' }).text
+  }
   const picked: Record<string, unknown> = {}
   for (const key of ['command', 'cmd', 'cwd', 'path', 'file_path', 'grantRoot', 'query', 'pattern', 'url', 'server', 'tool']) {
     if (item[key] !== undefined && item[key] !== null) picked[key] = item[key]
   }
-  return Object.keys(picked).length > 0 ? JSON.stringify(picked) : undefined
+  if (Object.keys(picked).length === 0) return undefined
+  let raw: string
+  try { raw = JSON.stringify(picked) } catch { raw = String(picked) }
+  return boundText(raw, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head' }).text
 }
 
 /**
@@ -299,7 +311,7 @@ class CodexSession implements AdapterSession {
 
   constructor(sessionId: string, host: CodexHost, idleMs: number, opts: { emitter?: DraftEmitter; path?: readonly string[]; childOf?: CodexSession } = {}) {
     this.sessionId = sessionId
-    this.emitter = opts.emitter ?? new DraftEmitter(sessionId)
+    this.emitter = opts.emitter ?? new DraftEmitter(sessionId, Date.now, { bufferEarly: true })
     this.agentPath = opts.path ?? []
     this.childOf = opts.childOf
     this.host = host
@@ -327,6 +339,7 @@ class CodexSession implements AdapterSession {
   onEvent(cb: (d: SessionEventDraft) => void): () => void { return this.emitter.onEvent(cb) }
 
   async prompt(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<void> {
+    if (this.dead) throw new Error('Codex session is closed')
     clearTimeout(this.idleTimer)
     const trimmed = text.trim()
     const planMatch = /^\/plan(?:\s+([\s\S]+))?$/i.exec(trimmed)
@@ -637,7 +650,9 @@ class CodexSession implements AdapterSession {
   }
   scheduleIdle(): void {
     clearTimeout(this.idleTimer)
+    if (this.idleMs <= 0 || this.dead || this.childOf !== undefined) return
     this.idleTimer = setTimeout(() => {
+      if (this.dead) return
       if (this.turnId !== undefined || this.tasks.size > 0 || this.pending.size > 0) { this.scheduleIdle(); return }
       void this.close()
     }, this.idleMs)
@@ -789,7 +804,7 @@ class CodexHost {
     try {
       const rpc = await this.ensure()
       const [r, profiles] = await Promise.all([
-        rpc.request('collaborationMode/list', {}, { timeout: 10_000 }) as Promise<{ data?: unknown[]; modes?: unknown[] } | undefined>,
+        (rpc.request('collaborationMode/list', {}, { timeout: 10_000 }) as Promise<{ data?: unknown[]; modes?: unknown[] } | undefined>).catch(() => undefined),
         this.listPermissionProfiles(),
       ])
       const rawModes = Array.isArray(r?.data) ? r.data : Array.isArray(r?.modes) ? r.modes : []
@@ -937,7 +952,8 @@ class CodexHost {
       onNotification: (m, p) => this.onNotice(m, p),
       onRequest: (m, p) => this.onRequest(m, p) ?? Promise.resolve({}),
       onExit: (err) => {
-        if (this.server === srv) this.server = undefined
+        const isCurrent = this.server === srv
+        if (isCurrent) this.server = undefined
         const affected = [...this.threads].filter((t) => t.server === srv || t.server === undefined)
         for (const t of affected) {
           const rel = this.leases.get(t)
@@ -946,6 +962,9 @@ class CodexHost {
         if (this.server === undefined) {
           this.clearUnrouted()
           this.retired.clear()
+          this.completed.clear()
+          for (const s of this.side.values()) s.done('failed', err.message)
+          this.side.clear()
         }
         const affectedChildren = [...this.children.values()].filter((c) => affected.includes(c.rootSession()))
         for (const t of [...affected, ...affectedChildren]) {
@@ -962,6 +981,7 @@ class CodexHost {
           }
           t.emit({ kind: 'exited', code: null, reason: err.message })
         }
+        for (const t of affected) this.threads.delete(t)
         for (const c of affectedChildren) {
           if (c.threadId) this.children.delete(c.threadId)
         }
@@ -982,8 +1002,9 @@ class CodexHost {
 
   private byThreadId(id: unknown): CodexSession | undefined {
     if (typeof id !== 'string' || id === '') return undefined
-    for (const t of this.threads) if (t.threadId === id) return t
-    return this.children.get(id)
+    for (const t of this.threads) if (!t.dead && t.threadId === id) return t
+    const child = this.children.get(id)
+    return child && !child.dead ? child : undefined
   }
 
   private holdUnrouted(threadId: string, method: string, params: Record<string, unknown>): void {
@@ -1238,7 +1259,13 @@ class CodexHost {
         break
       case 'item/commandExecution/outputDelta':
       case 'item/fileChange/outputDelta':
-        if (typeof p.itemId === 'string' && t.activeCalls.has(p.itemId) && typeof p.delta === 'string') t.emit({ kind: 'tool_call_progress', callId: p.itemId, outputDelta: p.delta })
+        if (typeof p.itemId === 'string' && t.activeCalls.has(p.itemId) && typeof p.delta === 'string') {
+          t.emit({
+            kind: 'tool_call_progress',
+            callId: p.itemId,
+            outputDelta: boundText(p.delta, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text,
+          })
+        }
         break
       case 'turn/plan/updated':
         if (Array.isArray(p.plan)) t.emit({ kind: 'plan', entries: p.plan.slice(0, 200).map((step: unknown) => {
@@ -1283,7 +1310,11 @@ class CodexHost {
           const prompt = typeof item.prompt === 'string' ? item.prompt : typeof item.task === 'string' ? item.task : undefined
           const cModel = typeof item.model === 'string' && item.model !== '' ? item.model : undefined
           const cEffort = typeof item.reasoningEffort === 'string' && item.reasoningEffort !== '' ? item.reasoningEffort : typeof item.reasoning_effort === 'string' ? item.reasoning_effort : undefined
-          const input = JSON.stringify({ tool, ...(prompt !== undefined ? { prompt } : {}), ...(cModel ? { model: cModel } : {}), ...(cEffort ? { effort: cEffort } : {}), receivers })
+          const input = boundText(
+            JSON.stringify({ tool, ...(prompt !== undefined ? { prompt } : {}), ...(cModel ? { model: cModel } : {}), ...(cEffort ? { effort: cEffort } : {}), receivers }),
+            DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+            { mode: 'head' },
+          ).text
           if (!done) {
             if (!t.announced.has(callId)) {
               t.announced.add(callId)
@@ -1296,7 +1327,10 @@ class CodexHost {
               t.emit({ kind: 'tool_call_started', callId, tool: `collab.${tool}`, toolKind: 'other', input })
             }
             t.announced.delete(callId)
-            t.emit({ kind: 'tool_call_ended', callId, result: item.status === 'failed' || item.status === 'interrupted' ? 'failed' : 'ok', content: item.agents_states !== undefined || item.agentsStates !== undefined ? [{ type: 'text', text: JSON.stringify(item.agents_states ?? item.agentsStates) }] : [] })
+            const collabOut = item.agents_states !== undefined || item.agentsStates !== undefined
+              ? boundText(JSON.stringify(item.agents_states ?? item.agentsStates), DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text
+              : undefined
+            t.emit({ kind: 'tool_call_ended', callId, result: item.status === 'failed' || item.status === 'interrupted' ? 'failed' : 'ok', content: collabOut !== undefined ? [{ type: 'text', text: collabOut }] : [] })
             // A completed spawn can name receivers for the first time at completion: register them explicitly.
             for (const child of receivers) this.ensureChild(child, t)
             // The spawn item carries the task prompt; attach it to the child lane so the UI can show what was delegated.
@@ -1329,7 +1363,7 @@ class CodexHost {
             ? (item.changes as Array<{ path?: unknown; kind?: unknown; diff?: unknown }>) : []
           const kindOf = (v: unknown): string => typeof v === 'string' ? v : v && typeof v === 'object' ? (Object.keys(v as Record<string, unknown>)[0] ?? 'update') : String(v ?? 'update')
           const input = changes.length > 0
-            ? JSON.stringify({ changes: changes.map((c) => ({ path: String(c.path ?? ''), kind: kindOf(c.kind), diff: String(c.diff ?? '') })) })
+            ? boundText(JSON.stringify({ changes: changes.map((c) => ({ path: String(c.path ?? ''), kind: kindOf(c.kind), diff: String(c.diff ?? '') })) }), DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head' }).text
             : toolItemInput(item)
           const locations = changes.map((c) => ({ path: String(c.path ?? '') })).filter((x) => x.path !== '')
           const toolKind = type === 'commandExecution' ? 'shell' : type === 'webSearch' ? 'web_search' : type
@@ -1552,7 +1586,7 @@ class CodexHost {
       const prompt = [o.mode === 'snapshot' && o.snapshot ? `Conversation snapshot (oldest first):\n${o.snapshot}\n` : '', `Question: ${o.question}`, `(Keep the reply under ${String(o.maxReplyChars)} characters.)`].filter(Boolean).join('\n')
       await rpc.request('turn/start', { threadId: id, input: [{ type: 'text', text: prompt, text_elements: [] }] }, { timeout: o.timeoutMs })
       let timer: NodeJS.Timeout | undefined
-      const r = await Promise.race([finished, new Promise<'timeout'>((res) => { timer = setTimeout(() => { res('timeout') }, o.timeoutMs) })])
+      const r = await Promise.race([finished, new Promise<'timeout'>((res) => { timer = setTimeout(() => { res('timeout') }, o.timeoutMs); timer.unref?.() })])
       clearTimeout(timer)
       if (r === 'timeout') { await rpc.request('turn/interrupt', { threadId: id }, { timeout: 5_000 }).catch(() => undefined); throw Object.assign(new Error('side question timed out'), { code: 'TIMEOUT' }) }
       if (r.status !== 'completed' && r.status !== 'success') throw new Error(`side turn ${r.status}${r.error ? `: ${r.error}` : ''}`)

@@ -87,12 +87,33 @@ export class BackgroundTurnGate {
     this.settleTimer.unref?.()
   }
 
+  private applyTaskLifecycleEvent(d: SessionEventDraft): SessionEventDraft[] {
+    this.tracker.apply(d as unknown as Record<string, unknown> & { kind: string })
+    const out: SessionEventDraft[] = [d]
+    if (this.heldMode !== null && !this.foregroundActive && this.turnOpen) {
+      const ended = d.kind === 'task_ended' || (d.kind === 'task_updated' && isTerminalTaskStatus(d.status))
+      const next = this.tracker.finiteLiveness()
+      if (next === null) {
+        if (ended) this.armSettleTimer()
+      } else {
+        // Live finite background work exists — cancel any pending settle timer and reconcile held mode.
+        this.clearSettleTimer()
+        const nextMode: TurnYieldMode = next === 'working' ? 'background_agent' : 'monitoring'
+        if (nextMode !== this.heldMode) {
+          this.heldMode = nextMode
+          out.push(this.synth({ kind: 'turn_yielded', mode: nextMode, activeTasks: this.tracker.finiteBackgroundCount() }, d.receivedAt))
+        }
+      }
+    }
+    return out
+  }
+
   /** Transform one raw adapter event into 1+ gated protocol drafts for timeline, digest, and state derivation. */
   process(d: SessionEventDraft): SessionEventDraft[] {
     const root = !Array.isArray(d.agentPath) || d.agentPath.length === 0
     if (!root) {
       if (d.kind === 'task_started' || d.kind === 'task_updated' || d.kind === 'task_ended') {
-        this.tracker.apply(d as unknown as Record<string, unknown> & { kind: string })
+        return this.applyTaskLifecycleEvent(d)
       }
       return [d]
     }
@@ -193,22 +214,7 @@ export class BackgroundTurnGate {
       case 'task_started':
       case 'task_updated':
       case 'task_ended': {
-        this.tracker.apply(d as unknown as Record<string, unknown> & { kind: string })
-        const out: SessionEventDraft[] = [d]
-        const ended = d.kind === 'task_ended' || (d.kind === 'task_updated' && isTerminalTaskStatus(d.status))
-        if (ended && this.heldMode !== null && !this.foregroundActive && this.turnOpen) {
-          const next = this.tracker.finiteLiveness()
-          if (next === null) {
-            this.armSettleTimer()
-          } else {
-            const nextMode: TurnYieldMode = next === 'working' ? 'background_agent' : 'monitoring'
-            if (nextMode !== this.heldMode) {
-              this.heldMode = nextMode
-              out.push(this.synth({ kind: 'turn_yielded', mode: nextMode, activeTasks: this.tracker.finiteBackgroundCount() }, d.receivedAt))
-            }
-          }
-        }
-        return out
+        return this.applyTaskLifecycleEvent(d)
       }
 
       case 'turn_ended': {

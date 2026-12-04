@@ -179,7 +179,7 @@ function subagentWaitSummary(
   return `${listed}${parts.length ? ' — ' + parts.join(' · ') : ''}`
 }
 
-function ToolDetails({ n, onOpenFile, onOpenSubagent }: { n: ToolNode } & SidebarLinks) {
+export function ToolDetails({ n, onOpenFile, onOpenSubagent }: { n: ToolNode } & SidebarLinks) {
   const t = useT()
   const labels = useToolLabels()
   const subNames = useContext(SubagentNames)
@@ -324,15 +324,15 @@ function ToolDetails({ n, onOpenFile, onOpenSubagent }: { n: ToolNode } & Sideba
           ) : null}
           {!partial && !view.args && view.raw ? <pre className="cx-out" tabIndex={0}>{view.raw}</pre> : null}
           {n.output && <pre className="cx-out" tabIndex={0}>{n.output}</pre>}
-          {n.outputTruncated && (
-            <p className="orca-trunc-banner cx-trunc-note">
-              Output bounded for stability{n.outputBytes ? ` (${Math.round(n.outputBytes / 1024)} KiB total)` : ''}
-            </p>
-          )}
           {n.name.startsWith('collab.wait') && (n.output === '{}' || n.output === '') && !partial ? (
             <p className="cx-inspector-note">{t('cx.tool.collab.empty')}</p>
           ) : null}
         </>
+      )}
+      {n.outputTruncated && (
+        <p className="orca-trunc-banner cx-trunc-note">
+          Output bounded for stability{n.outputBytes ? ` (${Math.round(n.outputBytes / 1024)} KiB total)` : ''}
+        </p>
       )}
       {diffs.length ? <DiffBlock diffs={diffs} labels={labels} /> : null}
     </>
@@ -1003,24 +1003,24 @@ export const ProcessGroup = memo(function ProcessGroup({
     <div className={cx('cx-group', onlyReceipts && 'is-receipts-only')}>
       {grouped.map((g, idx) =>
         !Array.isArray(g) ? (
-          <Fragment key={g.workflow[0]!.id}>
+          <Fragment key={g.workflow[0]!.id || `wf-${idx}`}>
             <AgentWorkflow agents={g.workflow} {...links} />
-            {g.calls.map((c) => <ToolRow key={c.id} n={c} {...links} />)}
+            {g.calls.map((c, ci) => <ToolRow key={c.id || `call-${idx}-${ci}`} n={c} {...links} />)}
           </Fragment>
         ) : g.length > 1 ? (
-          <ToolGroup key={g[0]!.id} nodes={g as WorkStepNode[]} live={live && idx === grouped.length - 1} {...links} />
-        ) : (
-          g.map((n) => {
-            if (n.k === 'tool') {
-              const receipt = receiptById.get(n.id)
-              if (receipt) return <ProjectReceiptRow key={n.id} n={n} parsed={receipt} />
-              return <ToolRow key={n.id} n={n} {...links} />
-            }
-            return n.k === 'thought' ? <ThoughtRow key={n.id} n={n} />
-              : n.k === 'agent' ? <AgentRow key={n.id} n={n} {...links} />
-                : <PlanRow key={n.id} n={n} />
-          })
-        ),
+          <ToolGroup key={g[0]!.id || `grp-${idx}`} nodes={g as WorkStepNode[]} live={live && idx === grouped.length - 1} {...links} />
+        ) : (() => {
+          const n = g[0]!
+          const rowKey = n.id || `node-${idx}`
+          if (n.k === 'tool') {
+            const receipt = receiptById.get(n.id)
+            if (receipt) return <ProjectReceiptRow key={rowKey} n={n} parsed={receipt} />
+            return <ToolRow key={rowKey} n={n} {...links} />
+          }
+          return n.k === 'thought' ? <ThoughtRow key={rowKey} n={n} />
+            : n.k === 'agent' ? <AgentRow key={rowKey} n={n} {...links} />
+              : <PlanRow key={rowKey} n={n} />
+        })(),
       )}
       <TurnDiffRollup nodes={nodes} onOpenFile={onOpenFile} onOpenDiff={onOpenDiff} />
     </div>

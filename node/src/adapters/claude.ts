@@ -81,6 +81,7 @@ function probeCommands(bin: string, spec: LaunchSpec): Promise<RawClaudeSdkComma
     let done = false
     let buf = ''
     let timer: NodeJS.Timeout
+    let kickTimer: NodeJS.Timeout | undefined
     const child = spawn(bin, [...(spec.args ?? []), '--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'plan', '--permission-prompt-tool', 'stdio'], {
       env: cleanEnv(process.env, spec.env ?? {}), stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
     })
@@ -88,6 +89,7 @@ function probeCommands(bin: string, spec: LaunchSpec): Promise<RawClaudeSdkComma
       if (done) return
       done = true
       clearTimeout(timer)
+      if (kickTimer) clearTimeout(kickTimer)
       try { child.stdin?.end() } catch { /* already closed */ }
       try { child.kill('SIGTERM') } catch { /* already gone */ }
       if (value !== undefined) commandCache.set(key, { at: Date.now(), value })
@@ -116,9 +118,10 @@ function probeCommands(bin: string, spec: LaunchSpec): Promise<RawClaudeSdkComma
         return
       }
     })
-    setTimeout(() => {
+    kickTimer = setTimeout(() => {
       try { child.stdin?.write(JSON.stringify({ type: 'control_request', request_id: 'anywhere-init-cmds', request: { subtype: 'initialize' } }) + '\n') } catch { finish(undefined) }
     }, 400)
+    kickTimer.unref?.()
   })
 }
 
@@ -135,6 +138,7 @@ function probeModels(bin: string, spec: LaunchSpec): Promise<ModelInfo[] | undef
     let done = false
     let buf = ''
     let timer: NodeJS.Timeout
+    let kickTimer: NodeJS.Timeout | undefined
     const child = spawn(bin, [...(spec.args ?? []), '--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'plan', '--permission-prompt-tool', 'stdio'], {
       env: cleanEnv(process.env, spec.env ?? {}), stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
     })
@@ -142,12 +146,14 @@ function probeModels(bin: string, spec: LaunchSpec): Promise<ModelInfo[] | undef
       if (done) return
       done = true
       clearTimeout(timer)
+      if (kickTimer) clearTimeout(kickTimer)
       try { child.stdin?.end() } catch { /* already closed */ }
       try { child.kill('SIGTERM') } catch { /* already gone */ }
       if (value !== undefined) modelCache.set(key, { at: Date.now(), value })
       resolve(value)
     }
     timer = setTimeout(() => finish(undefined), 12_000)
+    timer.unref?.()
     child.on('error', () => finish(undefined))
     child.on('exit', () => finish(undefined))
     child.stdout?.setEncoding('utf8')
@@ -170,9 +176,10 @@ function probeModels(bin: string, spec: LaunchSpec): Promise<ModelInfo[] | undef
         return
       }
     })
-    setTimeout(() => {
+    kickTimer = setTimeout(() => {
       try { child.stdin?.write(JSON.stringify({ type: 'control_request', request_id: 'anywhere-list-models', request: { subtype: 'list_models' } }) + '\n') } catch { finish(undefined) }
     }, 600)
+    kickTimer.unref?.()
   })
 }
 
@@ -221,6 +228,9 @@ class ClaudeSession implements AdapterSession {
   private idWaiters: Array<(id: string | undefined) => void> = []
   private dead = false
   private running = false
+  private steeredPending = false
+  private awaitingLateSteerTurn = false
+  private cancelRequested = false
   /** Active foreground tool calls (separated from background `tasks` so `activeTasks()` tracks real tasks). */
   private readonly activeCalls = new Set<string>()
   private readonly tasks = new Set<string>()
@@ -355,6 +365,13 @@ class ClaudeSession implements AdapterSession {
   }
 
   private resolveIds(id: string | undefined): void { for (const r of this.idWaiters.splice(0)) r(id) }
+  private resumeLateSteerTurnIfNeeded(path: readonly string[]): void {
+    if (path.length > 0 || this.running || !this.awaitingLateSteerTurn) return
+    this.awaitingLateSteerTurn = false
+    clearTimeout(this.idleTimer)
+    this.running = true
+    this.emitter.emit({ kind: 'turn_started' })
+  }
   private send(msg: unknown): void {
     try { this.child?.stdin?.write(`${JSON.stringify(msg)}\n`) } catch { this.dead = true }
   }
@@ -551,6 +568,7 @@ class ClaudeSession implements AdapterSession {
         if (r?.subtype === 'error') {
           this.modeId = pending.previous
           this.planMode = pending.previous === 'plan'
+          if (!this.planMode) this.lastNonPlanModeId = pending.previous
           const tier = this.planMode ? undefined : tierOfClaudeMode(pending.previous)
           if (tier !== undefined) this.mode = tier
           this.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_CLAUDE_MODE_REJECTED', text: `Claude Code refused permission mode "${pending.target}": ${String(r.error ?? r.error_code ?? 'unknown error').slice(0, 300)}. Still running ${pending.previous}.` })
@@ -562,8 +580,10 @@ class ClaudeSession implements AdapterSession {
     switch (ev.type) {
       case 'system':
         if (ev.subtype === 'init') {
-          this.cliSessionId = String(ev.session_id ?? '')
-          this.resolveIds(this.cliSessionId)
+          if (typeof ev.session_id === 'string' && ev.session_id !== '') {
+            this.cliSessionId = ev.session_id
+          }
+          if (this.cliSessionId) this.resolveIds(this.cliSessionId)
           if (typeof ev.model === 'string') this.emitter.emit({ kind: 'model', model: ev.model })
           const hasSlash = Array.isArray(ev.slash_commands)
           const hasSkills = Array.isArray(ev.skills)
@@ -590,6 +610,7 @@ class ClaudeSession implements AdapterSession {
           }
         } else if (ev.subtype === 'compact_boundary') this.emitter.emit({ kind: 'compaction_ended', outcome: 'completed' })
         else if (ev.subtype === 'status') {
+          if (ev.status === 'requesting') this.resumeLateSteerTurnIfNeeded(path)
           if (ev.status === 'compacting') this.emitter.emit({ kind: 'compaction_started' })
           if (typeof ev.permissionMode === 'string' && ev.permissionMode !== '') {
             const perm = ev.permissionMode
@@ -775,6 +796,7 @@ class ClaudeSession implements AdapterSession {
         break
       case 'stream_event':
       case 'assistant': {
+        this.resumeLateSteerTurnIfNeeded(path)
         const directMsg = ev.message as { usage?: Record<string, number>; content?: unknown[] } | undefined
         const streamEvent = ev.event as { type?: string; message?: { usage?: Record<string, number> } } | undefined
         const msgUsage = directMsg?.usage ?? (streamEvent?.type === 'message_start' ? streamEvent.message?.usage : undefined)
@@ -894,18 +916,43 @@ class ClaudeSession implements AdapterSession {
       case 'result': {
         this.emitResultUsage(ev)
         this.turnContextTokens = undefined
-        this.running = false
-        for (const r of this.idleWaiters.splice(0)) r()
-        const failed = ev.is_error === true || (ev.subtype !== undefined && ev.subtype !== 'success')
-        const errText = clampChars(String(ev.result ?? 'the agent failed'), 8_000)
-        this.emitter.emit({ kind: 'turn_ended', outcome: failed ? { kind: 'failed', failure: classifyFailure(errText), reason: errText } : { kind: 'completed' } })
-        this.requestContextUsage()
-        this.scheduleIdle()
         this.content.reset()
         this.toolParents.clear()
         this.toolCallDescriptions.clear()
         this.streamedToolInput.clear()
         this.fgTasks.clear()
+        const isErr = ev.is_error === true || (ev.subtype !== undefined && ev.subtype !== 'success')
+        const sub = typeof ev.subtype === 'string' ? ev.subtype : ''
+        const errText = clampChars(String(ev.result ?? 'the agent failed'), 8_000)
+        const terminalReason = typeof ev['terminal_reason'] === 'string' ? ev['terminal_reason'] : ''
+        const aborted = /^aborted(?:_|$)/i.test(terminalReason)
+          || (sub === 'error_during_execution' && /interrupt|abort|cancel/i.test(errText))
+        const hasExplicitStopReason = Object.prototype.hasOwnProperty.call(ev, 'stop_reason')
+        const stopReason = hasExplicitStopReason ? ev['stop_reason'] : undefined
+        const isPreemptedSteerResult = this.steeredPending
+          && !this.cancelRequested
+          && (
+            (!isErr && hasExplicitStopReason && (stopReason === null || stopReason === 'tool_use'))
+            || aborted
+          )
+        if (isPreemptedSteerResult) {
+          this.steeredPending = false
+          break
+        }
+        const hadSteeredPending = this.steeredPending
+        this.steeredPending = false
+        this.cancelRequested = false
+        this.awaitingLateSteerTurn = hadSteeredPending && !isErr && !aborted
+        this.running = false
+        for (const r of this.idleWaiters.splice(0)) r()
+        const outcome = !isErr
+          ? { kind: 'completed' as const }
+          : aborted
+            ? { kind: 'aborted' as const }
+            : { kind: 'failed' as const, failure: classifyFailure(errText), reason: errText }
+        this.emitter.emit({ kind: 'turn_ended', outcome })
+        this.requestContextUsage()
+        this.scheduleIdle()
         break
       }
       default: break
@@ -915,7 +962,9 @@ class ClaudeSession implements AdapterSession {
   /** Idle reclaim: free the process after `idleMs` without a turn, never while background tasks or requests are active. */
   private scheduleIdle(): void {
     clearTimeout(this.idleTimer)
+    if (this.idleMs <= 0 || this.dead) return
     this.idleTimer = setTimeout(() => {
+      if (this.dead) return
       if (this.running || this.tasks.size > 0 || this.pending.size > 0) { this.scheduleIdle(); return }
       void this.close()
     }, this.idleMs)
@@ -923,6 +972,7 @@ class ClaudeSession implements AdapterSession {
   }
 
   async prompt(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<void> {
+    if (this.dead) throw new Error('Claude session is closed')
     clearTimeout(this.idleTimer)
     const trimmed = text.trim()
     const planMatch = /^\/plan(?:\s+([\s\S]+))?$/i.exec(trimmed)
@@ -940,12 +990,18 @@ class ClaudeSession implements AdapterSession {
         return
       }
       await this.setPlanMode(true)
+      this.steeredPending = false
+      this.awaitingLateSteerTurn = false
+      this.cancelRequested = false
       this.running = true
       this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
       this.emitter.emit({ kind: 'turn_started' })
       this.send({ type: 'user', message: { role: 'user', content: buildClaudeUserContent(arg, attachments) } })
       return
     }
+    this.steeredPending = false
+    this.awaitingLateSteerTurn = false
+    this.cancelRequested = false
     this.running = true
     const wireAtts = stripLocalAttachments(attachments)
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
@@ -1090,6 +1146,10 @@ class ClaudeSession implements AdapterSession {
       }
     }
 
+    if (cmd === 'compact' && this.running) {
+      return { ok: false, error: 'Finish the active turn before running /compact' }
+    }
+
     if (cmd === 'model' && cleanArgs !== '') {
       await this.setModel(cleanArgs)
       return { ok: true, handled: true, output: `Switched model to ${cleanArgs}` }
@@ -1113,14 +1173,20 @@ class ClaudeSession implements AdapterSession {
   }
 
   steer(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<boolean> {
-    if (!this.running) return Promise.resolve(false)
+    if (!this.running || this.dead) return Promise.resolve(false)
+    if (/^\/compact(?:\s|$)/i.test(text.trim())) return Promise.resolve(false)
+    this.steeredPending = true
+    this.cancelRequested = false
     const wireAtts = stripLocalAttachments(attachments)
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
-    this.send({ type: 'user', message: { role: 'user', content: buildClaudeUserContent(text, attachments) } })
+    this.send({ type: 'user', priority: 'now', message: { role: 'user', content: buildClaudeUserContent(text, attachments) } })
     return Promise.resolve(true)
   }
 
   cancel(): Promise<void> {
+    this.cancelRequested = true
+    this.steeredPending = false
+    this.awaitingLateSteerTurn = false
     this.send({ type: 'control_request', request_id: `int-${String(Date.now())}`, request: { subtype: 'interrupt' } })
     return Promise.resolve()
   }
@@ -1450,8 +1516,23 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
         ?? [...sessions.values()].find((s) => s.state() !== 'closed' && opts.engineRef !== undefined && s.engineRef() === opts.engineRef)
       if (live && live.state() !== 'closed') {
         const wasRunning = live.state() === 'running'
-        const text = await live.askSideQuestion(opts.question, opts.timeoutMs)
-        return { text: text.slice(0, opts.maxReplyChars), includesInflight: wasRunning }
+        try {
+          const text = await live.askSideQuestion(opts.question, opts.timeoutMs)
+          return { text: text.slice(0, opts.maxReplyChars), includesInflight: wasRunning }
+        } catch (err) {
+          const code = (err as { code?: unknown } | null)?.code
+          const fallbackRef = opts.engineRef ?? live.engineRef()
+          if (code !== 'E_FORK_UNSUPPORTED' || wasRunning || !fallbackRef) throw err
+          const text = await runColdClaudeSideQuestion({
+            spec,
+            ...(options.remote ? { remote: options.remote } : {}),
+            cwd: opts.cwd,
+            engineRef: fallbackRef,
+            question: opts.question,
+            timeoutMs: opts.timeoutMs,
+          })
+          return { text: text.slice(0, opts.maxReplyChars), includesInflight: false }
+        }
       }
       if (!opts.engineRef) {
         throw Object.assign(new Error('Claude session is not active and has no engine ref to resume'), { code: 'E_NO_ENGINE_REF' })
@@ -1525,6 +1606,7 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
         let out = ''
         const finish = (value: string | undefined): void => { if (done) return; done = true; clearTimeout(timer); child.kill(); resolve(value) }
         const timer = setTimeout(() => finish(undefined), 25_000)
+        timer.unref?.()
         child.stdout?.setEncoding('utf8')
         child.stdout?.on('data', (chunk: string) => { out = (out + chunk).slice(-4_000) })
         child.on('error', () => finish(undefined))

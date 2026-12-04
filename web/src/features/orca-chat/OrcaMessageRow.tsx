@@ -684,6 +684,15 @@ export const DocumentReceipt = memo(function DocumentReceipt({
   )
 }, (a, b) => a.n === b.n && a.go === b.go)
 
+/** Fork is available on completed assistant turns (including earlier turns while a later turn is running), never mid-turn. */
+export function canForkAssistantMessage(opts: {
+  chiefSession: boolean
+  hasHandler: boolean
+  turnMeta?: { endedAt?: number }
+}): boolean {
+  return !opts.chiefSession && opts.hasHandler && (opts.turnMeta === undefined || opts.turnMeta.endedAt !== undefined)
+}
+
 export const AssistantMsg = memo(function AssistantMsg({
   n,
   chiefSession,
@@ -765,8 +774,8 @@ export const AssistantMsg = memo(function AssistantMsg({
             </button>
           )}
           <CopyActionButton text={n.text} size={16} />
-          {!chiefSession && onForkMessage && (
-            <button type="button" className="cx-act" onClick={() => onForkMessage(n.at)} aria-label={t('chat.fork.action')} title={t('chat.fork.action')}>
+          {canForkAssistantMessage({ chiefSession, hasHandler: Boolean(onForkMessage), turnMeta }) && (
+            <button type="button" className="cx-act" onClick={() => onForkMessage!(n.at)} aria-label={t('chat.fork.action')} title={t('chat.fork.action')}>
               <GitFork size={16} aria-hidden />
             </button>
           )}

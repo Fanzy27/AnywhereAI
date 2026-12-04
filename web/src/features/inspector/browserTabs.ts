@@ -23,6 +23,7 @@ export interface BrowserTabMutation {
   state: BrowserTabsState
   limitReached: boolean
   createdId?: string
+  invalidUrl?: boolean
 }
 
 /** Generate a host-safe tab identifier matching `/^[A-Za-z0-9_-]{1,100}$/`. */
@@ -31,16 +32,39 @@ export function makeBrowserTabId(sessionId: string, seq: number): string {
   return `b_${safeSession}_${seq}`
 }
 
-/** Normalize an HTTP(S) URL for tab deduplication (e.g. `https://example.com` === `https://example.com/`). */
-export function normalizeComparableUrl(raw: string): string {
+const EXPLICIT_SCHEME_RE = /^[A-Za-z][A-Za-z\d+.-]*:(?!\d+(?:[/?#]|$))/
+
+/**
+ * Validate and normalize a user/agent-supplied browser URL.
+ * Allows only `http:` and `https:` URLs without embedded credentials, rejecting `javascript:`, `file:`, `data:`,
+ * `chrome:`, control characters, and whitespace. Bare hostnames (e.g. `docs.example.org/guide`) default to `https://`.
+ */
+export function sanitizeBrowserUrl(raw: string): string | null {
   const trimmed = raw.trim()
-  if (!trimmed) return ''
-  const candidate = /^[A-Za-z][A-Za-z\d+.-]*:(?!\d+(?:[/?#]|$))/.test(trimmed) ? trimmed : `https://${trimmed}`
+  if (!trimmed) return null
+  if (/[\s\u0000-\u001f\u007f]/.test(trimmed)) return null
+  const hasExplicitScheme = EXPLICIT_SCHEME_RE.test(trimmed)
+  const candidate = hasExplicitScheme ? trimmed : `https://${trimmed}`
   try {
     const u = new URL(candidate)
-    if (u.protocol === 'http:' || u.protocol === 'https:') return u.href
-  } catch { /* fall through */ }
-  return trimmed
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
+    if (u.username || u.password) return null
+    if (!u.hostname) return null
+    return hasExplicitScheme ? trimmed : candidate
+  } catch {
+    return null
+  }
+}
+
+/** Normalize an HTTP(S) URL for tab deduplication (e.g. `https://example.com` === `https://example.com/`). */
+export function normalizeComparableUrl(raw: string): string {
+  const safe = sanitizeBrowserUrl(raw)
+  if (!safe) return ''
+  try {
+    return new URL(safe).href
+  } catch {
+    return ''
+  }
 }
 
 function isBlankTab(tab: BrowserTabRecord): boolean {
@@ -48,10 +72,10 @@ function isBlankTab(tab: BrowserTabRecord): boolean {
 }
 
 function createTab(sessionId: string, seq: number, initialUrl = ''): BrowserTabRecord {
-  const trimmed = initialUrl.trim()
+  const safeInitial = initialUrl.trim() ? (sanitizeBrowserUrl(initialUrl) ?? '') : ''
   return {
     id: makeBrowserTabId(sessionId, seq),
-    initialUrl: trimmed,
+    initialUrl: safeInitial,
     url: '',
     title: '',
     loading: false,
@@ -87,8 +111,10 @@ export function openBrowserUrlTab(
   rawUrl: string,
   opts: { reuseExisting?: boolean } = {},
 ): BrowserTabMutation {
-  const url = rawUrl.trim()
-  if (!url) return { state, limitReached: false }
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return { state, limitReached: false }
+  const url = sanitizeBrowserUrl(trimmed)
+  if (!url) return { state, limitReached: false, invalidUrl: true }
   const comparable = normalizeComparableUrl(url)
 
   // 1. Optionally activate an already-open healthy tab displaying the exact same URL.

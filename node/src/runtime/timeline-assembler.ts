@@ -32,7 +32,7 @@ export class ProviderTimelineAssembler {
   private turnActive = false
   private turnCount = 0
   private closed = false
-  private readonly pendingReqs = new Set<string>()
+  private readonly pendingReqs = new Map<string, readonly string[]>()
   private readonly activeTaskIds = new Set<string>()
   private readonly openTools = new Set<string>()
 
@@ -140,7 +140,8 @@ export class ProviderTimelineAssembler {
       }
 
       case 'tool.input.delta': {
-        push({ kind: 'tool_call_input_delta', callId: ev.callId, delta: ev.delta })
+        const boundedDelta = boundText(ev.delta, this.maxToolOutputBytes, { mode: 'head' }).text
+        push({ kind: 'tool_call_input_delta', callId: ev.callId, delta: boundedDelta })
         break
       }
 
@@ -179,7 +180,7 @@ export class ProviderTimelineAssembler {
       }
 
       case 'request.open': {
-        this.pendingReqs.add(ev.requestId)
+        this.pendingReqs.set(ev.requestId, [...path])
         push({
           kind: 'app_request',
           requestId: ev.requestId,
@@ -329,10 +330,11 @@ export class ProviderTimelineAssembler {
 
       case 'session.exited': {
         if (root) {
-          // Cancel any unanswered requests so the hub inbox does not leave ghosts
-          for (const reqId of [...this.pendingReqs]) {
+          if (this.closed) break
+          // Cancel any unanswered requests so the hub inbox does not leave ghosts, preserving subagent agentPath
+          for (const [reqId, reqPath] of [...this.pendingReqs.entries()]) {
             this.pendingReqs.delete(reqId)
-            push({ kind: 'app_request_cancelled', requestId: reqId }, [])
+            push({ kind: 'app_request_cancelled', requestId: reqId }, reqPath)
           }
           if (this.turnActive) {
             this.turnActive = false
@@ -346,6 +348,7 @@ export class ProviderTimelineAssembler {
           }
           this.closed = true
           this.activeTaskIds.clear()
+          this.openTools.clear()
           push({
             kind: 'exited',
             code: ev.code ?? null,
@@ -363,7 +366,16 @@ export class ProviderTimelineAssembler {
 
 function serializeToolInput(input: unknown, maxBytes: number): string | undefined {
   if (input === undefined || input === null) return undefined
-  const raw = typeof input === 'string' ? input : JSON.stringify(input)
+  let raw: string
+  if (typeof input === 'string') {
+    raw = input
+  } else {
+    try {
+      raw = JSON.stringify(input) ?? ''
+    } catch {
+      raw = String(input)
+    }
+  }
   if (!raw || raw === '{}' || raw === 'null') return undefined
   return boundText(raw, maxBytes, { mode: 'head' }).text
 }

@@ -88,9 +88,19 @@ function sanitizeProbeError(
   redact(secrets.oauthClientSecret)
   redact(tokens.accessToken)
   redact(tokens.refreshToken)
+  redact(tokens.idToken)
   for (const v of Object.values(secrets.headers ?? {})) redact(v)
   for (const v of Object.values(secrets.env ?? {})) redact(v)
   return msg.slice(0, 4_000)
+}
+
+function boundServerInfo(raw: McpServerInfo | undefined): McpServerInfo | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  return {
+    ...(typeof raw.name === 'string' ? { name: raw.name.slice(0, 300) } : {}),
+    ...(typeof raw.version === 'string' ? { version: raw.version.slice(0, 120) } : {}),
+    ...(typeof raw.title === 'string' ? { title: raw.title.slice(0, 300) } : {}),
+  }
 }
 
 export class McpProbeService {
@@ -162,15 +172,16 @@ export class McpProbeService {
     serverId: string,
     opts: { deviceId?: string | undefined; timeoutMs?: number | undefined } = {},
   ): Promise<McpTestConnectionResult> {
-    const existing = this.inflight.get(serverId)
+    const flightKey = `${serverId}\0${opts.deviceId ?? ''}`
+    const existing = this.inflight.get(flightKey)
     if (existing) return existing
 
     const promise = this.runTest(serverId, opts).finally(() => {
-      if (this.inflight.get(serverId) === promise) {
-        this.inflight.delete(serverId)
+      if (this.inflight.get(flightKey) === promise) {
+        this.inflight.delete(flightKey)
       }
     })
-    this.inflight.set(serverId, promise)
+    this.inflight.set(flightKey, promise)
     return promise
   }
 
@@ -199,6 +210,10 @@ export class McpProbeService {
       stdioDeviceId = await this.resolveStdioProbeDevice(opts.deviceId)
     }
 
+    // Decrypt credentials BEFORE flipping connection_status to 'connecting' so a decrypt failure never leaves a server stuck in 'connecting'.
+    const secrets = decryptSecrets(this.vault, row.secrets_enc)
+    let activeTokens = decryptOAuthTokens(this.vault, row.oauth_tokens_enc)
+
     if (row.enabled) {
       await this.db.query(
         `UPDATE mcp_servers SET connection_status = 'connecting', updated_at = $2 WHERE id = $1`,
@@ -207,8 +222,6 @@ export class McpProbeService {
     }
 
     const startedAt = Date.now()
-    const secrets = decryptSecrets(this.vault, row.secrets_enc)
-    let activeTokens = decryptOAuthTokens(this.vault, row.oauth_tokens_enc)
 
     let ok = false
     let latencyMs = 0
@@ -238,8 +251,8 @@ export class McpProbeService {
         latencyMs = res.latencyMs
         if (res.ok) {
           cachedTools = normalizeCachedTools(row.slug, res.tools ?? [])
-          serverInfo = res.serverInfo
-          instructions = res.instructions
+          serverInfo = boundServerInfo(res.serverInfo)
+          instructions = typeof res.instructions === 'string' ? res.instructions.slice(0, 100_000) : undefined
           ok = true
         } else {
           errorMsg = sanitizeProbeError(res.error ?? 'stdio probe failed', secrets, activeTokens)
@@ -315,8 +328,8 @@ export class McpProbeService {
 
         latencyMs = Math.max(0, Date.now() - startedAt)
         cachedTools = normalizeCachedTools(row.slug, probeOut.tools)
-        serverInfo = probeOut.serverInfo
-        instructions = probeOut.instructions
+        serverInfo = boundServerInfo(probeOut.serverInfo)
+        instructions = typeof probeOut.instructions === 'string' ? probeOut.instructions.slice(0, 100_000) : undefined
         if (row.auth_type !== 'none' && row.auth_status !== 'authorized') {
           nextAuthStatus = 'authorized'
         }
@@ -336,8 +349,9 @@ export class McpProbeService {
         : 'error'
 
     // IMPORTANT: Never bump `version` on test connection so concurrent user edits do not get spurious 409 stale errors.
+    let updatedRows = 0
     if (ok) {
-      await this.db.query(
+      const upd = await this.db.query(
         `UPDATE mcp_servers
          SET connection_status = $2,
              last_error = NULL,
@@ -360,8 +374,9 @@ export class McpProbeService {
           nextAuthStatus ?? null,
         ],
       )
+      updatedRows = upd.rowCount ?? 0
     } else {
-      await this.db.query(
+      const upd = await this.db.query(
         `UPDATE mcp_servers
          SET connection_status = $2,
              last_error = $3,
@@ -379,6 +394,11 @@ export class McpProbeService {
           nextAuthStatus ?? null,
         ],
       )
+      updatedRows = upd.rowCount ?? 0
+    }
+
+    if (updatedRows === 0) {
+      throw new ProtocolError('E_NOT_FOUND', 'MCP server not found', { serverId })
     }
 
     try {

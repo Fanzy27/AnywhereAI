@@ -63,7 +63,7 @@ export function SubagentsTab({ store, sessionId, cwd, events, go }: {
   const t = useT()
   const selected = store.selectedId ? store.subagents.find((entry) => entry.id === store.selectedId) : undefined
   if (selected) {
-    return <SubagentDetail entry={selected} store={store} sessionId={sessionId} cwd={cwd} events={events} go={go} />
+    return <SubagentDetail key={selected.id} entry={selected} store={store} sessionId={sessionId} cwd={cwd} events={events} go={go} />
   }
 
   const runningCount = store.subagents.filter((entry) => entryStatus(entry) === 'running').length
@@ -331,6 +331,8 @@ function SubagentComposer({ entry, sessionId, store }: { entry: SubagentEntry; s
   const [text, setText] = useState('')
   const [sending, setSending] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const mountedRef = useRef(true)
+  useEffect(() => () => { mountedRef.current = false }, [])
   const send = () => {
     const value = text.trim()
     if (!value || sending) return
@@ -338,11 +340,12 @@ function SubagentComposer({ entry, sessionId, store }: { entry: SubagentEntry; s
     setError(null)
     void hubClient.post(`/api/v1/sessions/${encodeURIComponent(sessionId)}/subagents/${encodeURIComponent(entry.id)}/messages`, { text: value })
       .then(() => {
-        setText('')
+        if (mountedRef.current) setText('')
         toast(t('insp.sub.sent'))
         void store.refresh()
       })
       .catch((e: unknown) => {
+        if (!mountedRef.current) return
         const code = isApiError(e) ? e.code : 'E_NETWORK'
         setError(code === 'E_SUBAGENT_NOT_RESUMABLE'
           ? t('insp.sub.err.notResumable')
@@ -352,7 +355,7 @@ function SubagentComposer({ entry, sessionId, store }: { entry: SubagentEntry; s
               ? t('insp.sub.err.unavailable')
               : t('insp.sub.err.code', { code }))
       })
-      .finally(() => setSending(false))
+      .finally(() => { if (mountedRef.current) setSending(false) })
   }
   return (
     <div className="cx-sub-composer orca-sub-composer">
@@ -367,7 +370,8 @@ function SubagentComposer({ entry, sessionId, store }: { entry: SubagentEntry; s
           disabled={sending}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send() }
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return
+            if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send() }
           }}
         />
         <div className="orca-sub-composer-bar">

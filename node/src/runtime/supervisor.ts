@@ -347,7 +347,7 @@ export function spawnSupervisedProcess(opts: SupervisedLaunchOptions): Supervise
       timer = setTimeout(() => {
         try { child.kill('SIGKILL') } catch { /* ignore */ }
         void pgid.then((id) => {
-          if (id && process.platform !== 'win32') {
+          if (useSupervisor && id && process.platform !== 'win32') {
             try { process.kill(-id, 'SIGKILL') } catch { /* ignore */ }
           }
         })

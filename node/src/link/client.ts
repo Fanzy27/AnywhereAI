@@ -210,7 +210,7 @@ export class HubLink {
             try { ws.terminate() } catch { /* ignore */ }
             finish()
           }, 1_000)
-          t.unref()
+          t.unref?.()
           ws.once('close', finish)
           try { ws.close(1000, 'bye') } catch { try { ws.terminate() } catch { /* ignore */ } finish() }
         })

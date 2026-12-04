@@ -11,7 +11,7 @@
  */
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, lstatSync, mkdirSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
@@ -165,6 +165,10 @@ export function buildSshBaseArgs(target: SshTargetConfig, opts: { tty?: boolean;
   const controlPath = resolveSshControlPath(clean.controlDir, clean)
   if (controlPath) {
     args.push('-o', 'ControlMaster=auto', '-o', 'ControlPersist=120', '-o', `ControlPath=${controlPath}`)
+  } else if (clean.disableControlMaster || clean.controlDir !== undefined) {
+    // Explicitly override any `Host * ControlMaster auto` in the user's `~/.ssh/config` so disabled or
+    // fallback connections never leak unmanaged mux sockets/daemons into `~/.ssh/`.
+    args.push('-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'ControlPersist=no')
   }
   return args
 }
@@ -475,9 +479,18 @@ export class SshTransport implements RemoteSpawnTransport {
   async closeControlMaster(): Promise<void> {
     const controlPath = resolveSshControlPath(this.target.controlDir, this.target)
     if (!controlPath) return
-    const args = ['-O', 'exit', '-o', `ControlPath=${controlPath}`, sshDestination(this.target)]
+    const args: string[] = ['-O', 'exit', '-o', 'BatchMode=yes', '-o', `ControlPath=${controlPath}`]
+    if (this.target.sshConfigPath) args.push('-F', this.target.sshConfigPath)
+    if (this.target.port !== undefined) args.push('-p', String(this.target.port))
+    args.push(sshDestination(this.target))
     await new Promise<void>((resolve) => {
       execFile(this.sshBin(), args, { timeout: 5_000, env: this.localEnv(), windowsHide: true }, () => resolve())
     })
+    // OpenSSH `-O exit` signals the background mux daemon asynchronously; wait briefly for socket unlink
+    // so an immediate reconnect does not race a shutting-down mux socket.
+    const deadline = Date.now() + 500
+    while (existsSync(controlPath) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
   }
 }

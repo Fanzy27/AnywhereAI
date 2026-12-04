@@ -192,6 +192,56 @@ function escHtml(s: string): string {
     .replaceAll("'", '&#39;')
 }
 
+function serializeSafeInlineJson(obj: unknown): string {
+  return JSON.stringify(obj).replace(/[<>&\u2028\u2029]/g, (ch) => {
+    switch (ch) {
+      case '<': return '\\u003c'
+      case '>': return '\\u003e'
+      case '&': return '\\u0026'
+      case '\u2028': return '\\u2028'
+      case '\u2029': return '\\u2029'
+      default: return ch
+    }
+  })
+}
+
+const SAFE_OAUTH_TOKEN_TYPE_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}$/
+
+function validateOAuthTokenFields(exchanged: OAuthTokens): { accessToken: string; tokenType?: string | undefined } {
+  const accessToken = exchanged.access_token
+  if (typeof accessToken !== 'string' || accessToken.length === 0 || /[\r\n\0]/.test(accessToken)) {
+    throw new ProtocolError('E_VALIDATION', 'OAuth server returned an invalid access_token')
+  }
+  let tokenType: string | undefined
+  if (exchanged.token_type !== undefined && exchanged.token_type !== '') {
+    if (typeof exchanged.token_type !== 'string' || !SAFE_OAUTH_TOKEN_TYPE_RE.test(exchanged.token_type)) {
+      throw new ProtocolError('E_VALIDATION', 'OAuth server returned an invalid token_type')
+    }
+    tokenType = exchanged.token_type.toLowerCase() === 'bearer' ? 'Bearer' : exchanged.token_type
+  }
+  return { accessToken, ...(tokenType ? { tokenType } : {}) }
+}
+
+function redactOAuthError(
+  raw: unknown,
+  secrets?: McpDecryptedSecrets,
+  tokens?: McpDecryptedOAuthTokens,
+): string {
+  let msg = raw instanceof Error ? raw.message : String(raw ?? 'OAuth error')
+  const redact = (val: string | undefined) => {
+    if (val && val.length >= 4) {
+      msg = msg.replaceAll(val, '[redacted]')
+    }
+  }
+  redact(secrets?.oauthClientSecret)
+  redact(secrets?.apiKey)
+  redact(secrets?.bearerToken)
+  redact(tokens?.accessToken)
+  redact(tokens?.refreshToken)
+  redact(tokens?.idToken)
+  return safeErrMsg(msg)
+}
+
 export function renderMcpOAuthCallbackHtml(opts: {
   ok: boolean
   flowId?: string | undefined
@@ -204,7 +254,7 @@ export function renderMcpOAuthCallbackHtml(opts: {
   const subtitle = opts.ok
     ? `已成功连接 ${opts.serverName || 'MCP 服务'}，可以关闭此窗口返回 AnywhereAI。`
     : `原因：${safeErrMsg(opts.errorMessage || opts.errorCode || 'Authorization failed')}。请关闭此窗口后重试。`
-  const payload = JSON.stringify({
+  const payload = serializeSafeInlineJson({
     type: 'anywhereai:mcp-oauth',
     flowId: opts.flowId ?? null,
     serverId: opts.serverId ?? null,
@@ -343,11 +393,17 @@ function pickSearchParamsFromCallback(rawUrlOrQuery: string): URLSearchParams {
     throw new ProtocolError('E_VALIDATION', 'callbackUrl is required')
   }
   if (/^https?:\/\//i.test(trimmed)) {
-    const u = new URL(trimmed)
-    return u.searchParams
+    try {
+      const u = new URL(trimmed)
+      return u.searchParams
+    } catch {
+      throw new ProtocolError('E_VALIDATION', 'invalid callbackUrl')
+    }
   }
-  const qIdx = trimmed.indexOf('?')
-  const qs = qIdx >= 0 ? trimmed.slice(qIdx + 1) : trimmed.replace(/^\?/, '')
+  const hashIdx = trimmed.indexOf('#')
+  const withoutHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed
+  const qIdx = withoutHash.indexOf('?')
+  const qs = qIdx >= 0 ? withoutHash.slice(qIdx + 1) : withoutHash.replace(/^\?/, '')
   return new URLSearchParams(qs)
 }
 
@@ -1267,6 +1323,7 @@ export class McpOAuthService {
 
     const oauthFetch = this.createGuardedFetch(row.url, OAUTH_HTTP_TIMEOUT_MS)
     let exchanged: OAuthTokens
+    let validatedToken: { accessToken: string; tokenType?: string | undefined }
     try {
       exchanged = await exchangeAuthorization(issuer, {
         metadata,
@@ -1277,8 +1334,9 @@ export class McpOAuthService {
         ...(attempt.resource ? { resource: attempt.resource } : {}),
         fetchFn: oauthFetch,
       })
+      validatedToken = validateOAuthTokenFields(exchanged)
     } catch (err) {
-      const msg = safeErrMsg(err)
+      const msg = redactOAuthError(err, secrets)
       await this.markAttemptFailedPreservingChangedServer(
         attempt.flow_id,
         row.id,
@@ -1297,10 +1355,10 @@ export class McpOAuthService {
 
     const tokenNow = this.now()
     const newTokens: McpDecryptedOAuthTokens = {
-      accessToken: exchanged.access_token,
+      accessToken: validatedToken.accessToken,
       ...(exchanged.refresh_token ? { refreshToken: exchanged.refresh_token } : {}),
       ...(exchanged.id_token ? { idToken: exchanged.id_token } : {}),
-      ...(exchanged.token_type ? { tokenType: exchanged.token_type } : {}),
+      ...(validatedToken.tokenType ? { tokenType: validatedToken.tokenType } : {}),
       ...(typeof exchanged.expires_in === 'number' && Number.isFinite(exchanged.expires_in)
         ? { expiresAt: tokenNow + exchanged.expires_in * 1000 }
         : {}),
@@ -1669,9 +1727,12 @@ export class McpOAuthService {
     }
   }
 
-  private refreshShared(serverId: string, expectedAccessToken: string | undefined): Promise<McpDecryptedOAuthTokens | null> {
+  private joinOrStartRefresh(
+    serverId: string,
+    expectedAccessToken: string | undefined,
+  ): { joined: boolean; promise: Promise<McpDecryptedOAuthTokens | null> } {
     const existing = this.inFlightRefresh.get(serverId)
-    if (existing) return existing
+    if (existing) return { joined: true, promise: existing }
 
     const promise = this.refreshOnce(serverId, expectedAccessToken).finally(() => {
       if (this.inFlightRefresh.get(serverId) === promise) {
@@ -1679,7 +1740,11 @@ export class McpOAuthService {
       }
     })
     this.inFlightRefresh.set(serverId, promise)
-    return promise
+    return { joined: false, promise }
+  }
+
+  private refreshShared(serverId: string, expectedAccessToken: string | undefined): Promise<McpDecryptedOAuthTokens | null> {
+    return this.joinOrStartRefresh(serverId, expectedAccessToken).promise
   }
 
   private async refreshOnce(
@@ -1722,6 +1787,7 @@ export class McpOAuthService {
     }
 
     let refreshed: OAuthTokens
+    let validatedRefreshed: { accessToken: string; tokenType?: string | undefined }
     try {
       refreshed = await refreshAuthorization(issuer, {
         metadata,
@@ -1730,28 +1796,32 @@ export class McpOAuthService {
         ...(meta.resource ? { resource: meta.resource } : {}),
         fetchFn: oauthFetch,
       })
+      validatedRefreshed = validateOAuthTokenFields(refreshed)
     } catch (err) {
       if (err instanceof InvalidClientError || err instanceof UnauthorizedClientError) {
-        await this.handleTerminalRefreshLoss(serverId, startGrantVersion, 'client', safeErrMsg(err))
+        await this.handleTerminalRefreshLoss(serverId, startGrantVersion, 'client', redactOAuthError(err, secrets, tokens))
         return null
       }
       if (err instanceof InvalidGrantError) {
-        await this.handleTerminalRefreshLoss(serverId, startGrantVersion, 'grant', safeErrMsg(err))
+        await this.handleTerminalRefreshLoss(serverId, startGrantVersion, 'grant', redactOAuthError(err, secrets, tokens))
         return null
       }
       if (err instanceof McpSsrfError) {
         throw new ProtocolError('E_VALIDATION', err.message, { ssrfCode: err.code })
       }
+      if (err instanceof ProtocolError) {
+        throw err
+      }
       // Transient 5xx / network error: preserve existing tokens!
-      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `OAuth token refresh failed: ${safeErrMsg(err)}`)
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `OAuth token refresh failed: ${redactOAuthError(err, secrets, tokens)}`)
     }
 
     const now = this.now()
     const nextTokens: McpDecryptedOAuthTokens = {
-      accessToken: refreshed.access_token,
+      accessToken: validatedRefreshed.accessToken,
       refreshToken: refreshed.refresh_token ?? tokens.refreshToken,
       ...(refreshed.id_token ? { idToken: refreshed.id_token } : tokens.idToken ? { idToken: tokens.idToken } : {}),
-      ...(refreshed.token_type ? { tokenType: refreshed.token_type } : tokens.tokenType ? { tokenType: tokens.tokenType } : {}),
+      ...(validatedRefreshed.tokenType ? { tokenType: validatedRefreshed.tokenType } : tokens.tokenType ? { tokenType: tokens.tokenType } : {}),
       ...(typeof refreshed.expires_in === 'number' && Number.isFinite(refreshed.expires_in)
         ? { expiresAt: now + refreshed.expires_in * 1000 }
         : {}),
@@ -1951,11 +2021,22 @@ export class McpOAuthService {
       return null
     }
 
-    await waitForAbortable(this.refreshShared(serverId, rejectedAccessToken), signal)
-    const reloaded = await this.loadServerRow(serverId)
-    const fresh = decryptOAuthTokens(this.vault, reloaded.oauth_tokens_enc)
+    const first = this.joinOrStartRefresh(serverId, rejectedAccessToken)
+    await waitForAbortable(first.promise, signal)
+    let reloaded = await this.loadServerRow(serverId)
+    let fresh = decryptOAuthTokens(this.vault, reloaded.oauth_tokens_enc)
     if (fresh.accessToken && fresh.accessToken !== rejectedAccessToken) {
       return fresh
+    }
+    // If we piggybacked on an older in-flight refresh (e.g. from a superseded grant_version) that
+    // aborted without touching the current grant, run one fresh refresh for rejectedAccessToken.
+    if (first.joined && fresh.accessToken === rejectedAccessToken && fresh.refreshToken) {
+      await waitForAbortable(this.refreshShared(serverId, rejectedAccessToken), signal)
+      reloaded = await this.loadServerRow(serverId)
+      fresh = decryptOAuthTokens(this.vault, reloaded.oauth_tokens_enc)
+      if (fresh.accessToken && fresh.accessToken !== rejectedAccessToken) {
+        return fresh
+      }
     }
     return null
   }
@@ -2080,7 +2161,7 @@ export class McpOAuthService {
         })
         await res.body?.cancel().catch(() => undefined)
       } catch (err) {
-        this.log.debug({ err: safeErrMsg(err), serverId: snapshot.serverId, hint }, 'best-effort RFC 7009 revocation failed')
+        this.log.debug({ err: redactOAuthError(err, snapshot.secrets, snapshot.oauthTokens), serverId: snapshot.serverId, hint }, 'best-effort RFC 7009 revocation failed')
       }
     }
 

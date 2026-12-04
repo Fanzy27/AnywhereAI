@@ -53,7 +53,7 @@ import { collectProjectKeepers, computeFloatingMenuPosition, computeProjectSideb
 import { usePrefs, type SidebarStyle } from '../settings/prefs'
 import { chatListSessions, collectProjectBotIds, findLatestAgentSession, isBot, isBuiltinWorkerBot, isDeviceExecutionAgent, isProjectBotAgent, selectWarmSessionIds } from '../../features/chat/botUi'
 import { modelOf, useAgentCatalog } from '../../lib/api/catalog'
-import { pickNonEmptyList } from '../../features/chat/slashCommands'
+import { findMatchingSlashCommand, isCompactSlashCommand, pickNonEmptyList } from '../../features/chat/slashCommands'
 import { executeSessionCommand, useAgentCommands, useSessionCommands } from '../../lib/api/commands'
 import { projectsApi } from '../../lib/api/projects'
 import { mcpWireAgentId, uiAgentId } from '../../lib/api/mappers'
@@ -175,10 +175,11 @@ function ChatPageInner({ param, go }: PageProps) {
   /** A session the draft page just created but the list has not refreshed yet (prevents a blank/no-selection flash). */
   const [createdPending, setCreatedPending] = useState<Session | null>(null)
   /** Draft hand-over: the first message was painted optimistically before the real session existed. */
-  const [draftPendingSend, setDraftPendingSend] = useState<{ sid: string; text: string; attachments?: UserAttachment[]; at: number } | null>(null)
+  const [draftPendingSend, setDraftPendingSend] = useState<{ sid: string; text: string; attachments?: UserAttachment[]; at: number; inputId?: string } | null>(null)
   /** The first message of a draft whose session could not be opened: restored into the draft composer. */
   const [draftRetry, setDraftRetry] = useState<{
     agentId: string
+    projectId?: string
     text: string
     attachments?: UserAttachment[]
     sessionId: string
@@ -237,6 +238,16 @@ function ChatPageInner({ param, go }: PageProps) {
     setPhoneFiles((cur) => (cur?.sid === sid && cur.count === count ? cur : { sid, count }))
   }, [])
   const archiving = useRef(false)
+  const forkingRef = useRef(false)
+  const paramRef = useRef(param)
+  paramRef.current = param
+  useEffect(() => {
+    if (!draftRetry) return
+    const retryDraftParam = draftParamOf(draftRetry.agentId, draftRetry.projectId)
+    if (param !== retryDraftParam && param !== draftRetry.sessionId) {
+      setDraftRetry(null)
+    }
+  }, [param, draftRetry])
 
   const syncExternalSession = useCallback(async (sid: string) => {
     if (!liveOn) return
@@ -685,10 +696,13 @@ function ChatPageInner({ param, go }: PageProps) {
       return
     }
     const sentAt = Date.now()
+    const inputId = crypto.randomUUID()
     const wireAttachments = attachments?.length ? toWireAttachments(attachments) : []
+    const draftRouteParam = draftParamOf(a.id, start.projectId)
     // A retry after an ambiguous open failure reuses the id: the server treats an existing same-owner id as an
     // idempotent open, so a session that was actually created is not duplicated behind the user's back.
-    const sessionId = draftRetry?.agentId === a.id ? draftRetry.sessionId : `ses_${crypto.randomUUID().replace(/-/g, '')}`
+    const reuseRetry = draftRetry?.agentId === a.id && (draftRetry.projectId ?? undefined) === (start.projectId ?? undefined)
+    const sessionId = reuseRetry ? draftRetry.sessionId : `ses_${crypto.randomUUID().replace(/-/g, '')}`
     const optimistic: Session = {
       id: sessionId, agentId: a.id, title: '', ...(start.cwd ? { cwd: start.cwd } : {}), ...(start.projectId ? { projectId: start.projectId, projectPin: 'manual' } : {}), state: 'idle', startedBy: 'you',
       writes: start.permissionMode !== 'read', permissionMode: start.permissionMode, lastAt: localIso(new Date(sentAt)),
@@ -698,25 +712,29 @@ function ChatPageInner({ param, go }: PageProps) {
     setDraftRetry(null)
     setDraftAbort(null)
     setCreatedPending(optimistic)
-    setDraftPendingSend({ sid: sessionId, text: firstMessage, ...(attachments?.length ? { attachments } : {}), at: sentAt })
+    setDraftPendingSend({ sid: sessionId, text: firstMessage, ...(attachments?.length ? { attachments } : {}), at: sentAt, inputId })
     setShowNavigation(false)
     go('chat', sessionId, phone ? { replace: true } : undefined)
     const fail = (e: unknown) => {
       setCreatedPending((cur) => (cur?.id === sessionId ? null : cur))
       setDraftPendingSend((cur) => (cur?.sid === sessionId ? null : cur))
-      setDraftRetry({
-        agentId: a.id,
-        text: firstMessage,
-        ...(attachments?.length ? { attachments } : {}),
-        sessionId,
-        ...(start.cwd ? { cwd: start.cwd } : {}),
-        permissionMode: start.permissionMode,
-        ...(start.model ? { model: start.model } : {}),
-        ...(start.effort ? { effort: start.effort } : {}),
-        ...(start.planMode !== undefined ? { planMode: start.planMode } : {}),
-        ...(start.modeId ? { modeId: start.modeId } : {}),
-      }) // give the message back instead of losing it
-      go('chat', draftParamOf(a.id, start.projectId), phone ? { replace: true } : undefined)
+      const stillOnPending = paramRef.current === sessionId || paramRef.current === draftRouteParam
+      if (stillOnPending) {
+        setDraftRetry({
+          agentId: a.id,
+          ...(start.projectId ? { projectId: start.projectId } : {}),
+          text: firstMessage,
+          ...(attachments?.length ? { attachments } : {}),
+          sessionId,
+          ...(start.cwd ? { cwd: start.cwd } : {}),
+          permissionMode: start.permissionMode,
+          ...(start.model ? { model: start.model } : {}),
+          ...(start.effort ? { effort: start.effort } : {}),
+          ...(start.planMode !== undefined ? { planMode: start.planMode } : {}),
+          ...(start.modeId ? { modeId: start.modeId } : {}),
+        }) // give the message back instead of losing it
+        go('chat', draftRouteParam, phone ? { replace: true } : undefined)
+      }
       toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
     }
     void openLiveSession({
@@ -729,22 +747,28 @@ function ChatPageInner({ param, go }: PageProps) {
     }).then(() => {
       void liveSessions.refresh()
       if (hub) void ensureSnapshot(hubKey(hub), sessionId, { history: false }).catch(() => { /* the live stream fills it in */ })
-      const inputId = crypto.randomUUID()
-      return hubClient.post(`/api/v1/sessions/${encodeURIComponent(sessionId)}/messages`, {
+      const restoreFirstMessage = (reasonText: string) => {
+        // The session exists, so do not send the user back to the draft (that would create a second one). Drop the
+        // optimistic bubble/working header and put the text + attachments in THIS conversation's composer.
+        setDraftPendingSend((cur) => (cur?.sid === sessionId ? null : cur))
+        setDraftAbort({ sid: sessionId, at: Date.now() })
+        runs.restoreDraftIfEmpty(sessionId, { text: firstMessage, attachments: attachments ?? [] })
+        toast(reasonText, { tone: 'danger' })
+      }
+      return hubClient.post<{ landed?: 'sent' | 'queue' | 'steered' | 'rejected'; reason?: string; code?: string }>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/messages`, {
         text: firstMessage,
         when: 'now',
         inputId,
         clientMessageId: `cm_${inputId}`,
         origin: { kind: 'user' },
         ...(wireAttachments.length ? { attachments: wireAttachments } : {}),
-      }, { idempotentRetry: true, retries: 2 }).catch((e: unknown) => {
-        // The session exists, so do not send the user back to the draft (that would create a second one). Drop the
-        // optimistic bubble/working header and put the text in THIS conversation's composer; the user can retry safely.
+      }, { idempotentRetry: true, retries: 2 }).then((res) => {
+        if (res?.landed === 'rejected') {
+          restoreFirstMessage(t('live.chat.rejected', { reason: res.reason ?? res.code ?? '' }))
+        }
+      }).catch((e: unknown) => {
         const code = isApiError(e) ? e.code : 'E_NETWORK'
-        setDraftPendingSend((cur) => (cur?.sid === sessionId ? null : cur))
-        setDraftAbort({ sid: sessionId, at: Date.now() })
-        runs.setDraft(sessionId, { text: firstMessage, attachments: attachments ?? [] })
-        toast(t('chat.draft.firstFailed', { code }), { tone: 'danger' })
+        restoreFirstMessage(t('chat.draft.firstFailed', { code }))
       })
     }, fail)
   }
@@ -800,17 +824,22 @@ function ChatPageInner({ param, go }: PageProps) {
   }, [sessions, agents, archiving, liveOn, liveSessions, toast, t, selected, go, tl])
   /** Native session fork: the device forks its engine session, the hub opens a new conversation bound to the fork. */
   const forkSession = useCallback(async (target: Session, targetAgent: Agent | undefined, upToAt?: number) => {
+    if (forkingRef.current) return
     if (targetAgent?.fork !== 'native') { toast(t('chat.fork.unsupported'), { tone: 'danger' }); return }
     if (!liveOn) { toast(t('chat.fork.liveOnly'), { tone: 'danger' }); return }
+    forkingRef.current = true
     try {
-      const r = await hubClient.post<{ session: Session }>(`/api/v1/sessions/${encodeURIComponent(target.id)}/fork`, upToAt !== undefined ? { upToAt } : {})
-      await liveSessions.refresh()
+      const safeUpToAt = typeof upToAt === 'number' && Number.isFinite(upToAt) && upToAt > 0 ? Math.trunc(upToAt) : undefined
+      const r = await hubClient.post<{ session: Session }>(`/api/v1/sessions/${encodeURIComponent(target.id)}/fork`, safeUpToAt !== undefined ? { upToAt: safeUpToAt } : {})
+      await liveSessions.refresh().catch(() => undefined)
       toast(t('chat.fork.done'))
       if (r?.session?.id) goChatSession(r.session.id)
     } catch (e) {
       if (isApiError(e) && e.code === 'E_FORK_UNSUPPORTED') toast(t('chat.fork.unsupported'), { tone: 'danger' })
       else if (isApiError(e)) toast(errText(t, e.code, e.details, e.message), { tone: 'danger' })
       else toast(errText(t, 'E_NETWORK'), { tone: 'danger' })
+    } finally {
+      forkingRef.current = false
     }
   }, [liveOn, liveSessions, toast, t, goChatSession])
   const archiveSelected = async () => {
@@ -1108,7 +1137,7 @@ function ChatPageInner({ param, go }: PageProps) {
     }
   }, [archiveProjTarget, liveOn, liveProjects, liveSessions, liveAgents, selected?.id, selected?.projectId, param, deepLinkProjId, go, toast, t])
 
-  const retryForDraft = draftAgent && draftRetry?.agentId === draftAgent.id ? draftRetry : undefined
+  const retryForDraft = draftAgent && draftRetry?.agentId === draftAgent.id && (draftRetry.projectId ?? undefined) === (draftLockedProject?.id ?? undefined) ? draftRetry : undefined
   const draftEl = draftAgent ? (
         <DraftSession
           key={draftAgent.id + (draftLockedProject ? ':' + draftLockedProject.id : '')}
@@ -1133,7 +1162,7 @@ function ChatPageInner({ param, go }: PageProps) {
           retryLabel={t('common.retry')}
         >
         <Conversation key={selected.id} session={selected} agent={selAgent} allAgents={ordered} sessions={sessions} projects={projects} base={baseMsgs} runs={runs} loading={loading} phone={phone}
-          initialPendingSend={draftPendingSend?.sid === selected.id ? { text: draftPendingSend.text, attachments: draftPendingSend.attachments, at: draftPendingSend.at } : undefined}
+          initialPendingSend={draftPendingSend?.sid === selected.id ? { text: draftPendingSend.text, attachments: draftPendingSend.attachments, at: draftPendingSend.at, ...(draftPendingSend.inputId ? { inputId: draftPendingSend.inputId } : {}) } : undefined}
           pendingOpen={createdPending?.id === selected.id}
           abortSendAt={draftAbort?.sid === selected.id ? draftAbort.at : undefined}
           onNew={() => quickNew(selAgentRegistered ? selAgent : newSessionAgent)}
@@ -2895,8 +2924,10 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
     }
     return false
   }, [sendMark, viewNodes])
-  // Revoke optimistic `blob:` URLs once the real user message has echoed into the transcript.
+  // Revoke optimistic `blob:` URLs once the real user message has echoed into the transcript, or on unmount.
   const revokedMarkAtRef = useRef<number | null>(null)
+  const latestSendMarkRef = useRef(sendMark)
+  latestSendMarkRef.current = sendMark
   useEffect(() => {
     if (!liveOn || !echoed || !sendMark?.attachments?.length) return
     if (revokedMarkAtRef.current === sendMark.at) return
@@ -2906,6 +2937,15 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
       if (a.preview?.startsWith('blob:')) URL.revokeObjectURL(a.preview)
     }
   }, [liveOn, echoed, sendMark])
+  useEffect(() => () => {
+    const cur = latestSendMarkRef.current
+    if (!liveOn || !cur?.attachments?.length || revokedMarkAtRef.current === cur.at) return
+    revokedMarkAtRef.current = cur.at
+    if (typeof URL.revokeObjectURL !== 'function') return
+    for (const a of cur.attachments) {
+      if (a.preview?.startsWith('blob:')) URL.revokeObjectURL(a.preview)
+    }
+  }, [liveOn])
   // Resolve the turn number created by this send: prefer `turnBase`, falling back to any new turn not in `priorTurns`
   // (covers engine restarts / non-contiguous turn numbering without spawning a duplicate running header).
   const matchedTurn = useMemo(() => {
@@ -3028,8 +3068,6 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
   }, [tr.nodes])
   const actualModel = runtimeInfo?.k==='info'&&runtimeInfo.model ? runtimeInfo.model : agent.model
   const draft = runs.data.drafts[sid] ?? { text: '', attachments: [] }
-  const draftRef = useRef(draft)
-  draftRef.current = draft
   const todos = tl.todosOf(sid)
   // A Bot (super | server-bot) runs on the platform runtime, not a CLI: permission tiers, the workspace directory and
   // "read-only" do not apply to it — it still switches model/effort through the same catalogue (§6.4).
@@ -3188,11 +3226,7 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
         })
       }
       const restoreDraftOnFail = () => {
-        if (effectiveWhen === 'after_turn') return
-        const curDraft = draftRef.current
-        if (!curDraft.text.trim() && curDraft.attachments.length === 0) {
-          runs.setDraft(sid, { text: body || text, attachments })
-        }
+        runs.restoreDraftIfEmpty(sid, { text: body || text, attachments })
       }
       ls.send(body, effectiveWhen, wireAttachments.length ? wireAttachments : undefined, inputId, opts).then((r) => {
         if (r.stopAndSent) {
@@ -3219,24 +3253,24 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
     if (runs.send(sid, body, attachments.length ? attachments : undefined) === 'queued') toast(t('chat.queued.toast'))
   }
   const executeCommand = async (command: string, args: string, attachments: UserAttachment[], rawText?: string) => {
-    const lower = command.toLowerCase()
-    const matched = liveCommands.find((c) => c.name.toLowerCase() === lower || c.aliases?.some((a) => a.toLowerCase() === lower))
+    const lower = command.replace(/^\/+/, '').trim().toLowerCase()
+    const matched = findMatchingSlashCommand(liveCommands, command)
     if (!liveOn) {
       if (lower === 'plan') { runs.setPrefs(sid, !!session.writes, { plan: !prefs.plan }, agent.id); return }
-      if (lower === 'compact') { if (canLiveCompact) runs.compact(sid); return }
+      if (isCompactSlashCommand(command, matched)) { if (canLiveCompact) runs.compact(sid); return }
       toast(t('cx.cmd.unknown', { command: '/' + command }), { tone: 'danger' })
       return
     }
     if (!online) { toast(t('chat.netOffline', { name: agent.name }), { tone: 'danger' }); return }
     if (agentDeviceOffline) { toast(errText(t, 'E_DEVICE_OFFLINE'), { tone: 'danger' }); return }
-    if ((lower === 'compact' || matched?.modeAction === 'compact') && isBusy) {
+    if (isCompactSlashCommand(command, matched) && isBusy) {
       toast(t('cx.compact.busyUnavailable'), { tone: 'danger' })
       return
     }
     const wireAttachments = attachments.length ? toWireAttachments(attachments) : []
     try {
       const res = await executeSessionCommand(sid, {
-        command: matched?.name ?? command,
+        command: matched?.name.replace(/^\/+/, '') ?? command.replace(/^\/+/, ''),
         ...(args ? { args } : {}),
         ...(wireAttachments.length ? { attachments: wireAttachments } : {}),
       })

@@ -113,6 +113,10 @@ export function createDeviceManager(o: ManagerOptions) {
     /** Adopt credentials issued by the hub's connection-code exchange (desktop `joinRemote`): token already exists. */
     async adoptDevice(input: { hubUrl: string; deviceId: string; deviceToken: string }): Promise<DeviceStatus> {
       if (!isWs(input.hubUrl)) throw new Error('a ws:// or wss:// hub URL is required')
+      await replica?.stop()
+      replica = undefined
+      await node?.stop()
+      node = undefined
       credentials().save({ deviceId: input.deviceId, deviceToken: input.deviceToken, hubUrl: input.hubUrl })
       writeFileAtomic(hubFile(), JSON.stringify({ hubUrl: input.hubUrl }))
       node = build(input.hubUrl)
