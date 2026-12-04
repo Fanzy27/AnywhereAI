@@ -1504,6 +1504,7 @@ test('5.1 Notification tiering (port 19442): Urgent penetrates quiet hours, Norm
     cfg: ePush.cfg,
     proactivity: ePush.hub.proactivity!,
     now: () => pushClock,
+    allowLoopback: true,
   })
 
   // Generate valid P-256 subscription keys

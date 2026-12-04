@@ -597,11 +597,11 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     const res = applyLiveToggleTask(draftRef.current, line, a)
     if (!res.changed) return
     if (a) {
-      activeEdgesRef.current = res.nextEdges
+      captureActiveEdges(res.nextDraft.split('\n'), a.from, a.len)
       if (res.nextOrigLen !== null && a.origLen !== res.nextOrigLen) setAct({ ...a, origLen: res.nextOrigLen })
     }
     change(res.nextDraft, true)
-  }, [change, setAct])
+  }, [change, captureActiveEdges, setAct])
 
   /* ---------- keyboard inside the block editor ---------- */
   const onKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {

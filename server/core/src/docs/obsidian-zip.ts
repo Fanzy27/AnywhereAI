@@ -211,7 +211,7 @@ export function readObsidianZip(zipBase64: string): ObsidianFileInput[] {
         throw new ProtocolError('E_VALIDATION', `failed to decompress "${name}" (exceeds size limit or corrupted)`)
       }
       if (raw.length !== uncompSize) {
-        throw new ProtocolError('E_VALIDATION', `decompressed size mismatch for "${name}"`)
+        throw new ProtocolError('E_VALIDATION', `uncompressed size mismatch for "${name}"`)
       }
     } else {
       throw new ProtocolError('E_VALIDATION', `unsupported zip compression method (${String(method)}) for "${name}"`)
