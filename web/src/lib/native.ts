@@ -48,7 +48,14 @@ interface CapacitorGlobal {
   Plugins?: Record<string, any>
 }
 interface TerminalBridge {
-  open(input: { id: string; cols: number; rows: number; cwd?: string }): Promise<{ ok: true; value: { terminalId: string; pid: number; shell: string; cwd: string } } | { ok: false; error: { code: string } }>
+  canDirect?(input: { deviceId?: string }): Promise<
+    | { ok: true; value: { direct: boolean; kind: 'local' | 'ssh-relay' | 'none'; host?: string } }
+    | { ok: false; error: { code: string } }
+  >
+  open(input: { id: string; cols: number; rows: number; cwd?: string; deviceId?: string }): Promise<
+    | { ok: true; value: { terminalId: string; pid: number; shell: string; cwd: string; transport?: 'local' | 'ssh-relay' } }
+    | { ok: false; error: { code: string } }
+  >
   input(input: { id: string; data: string }): Promise<{ ok: boolean }>
   resize(input: { id: string; cols: number; rows: number }): Promise<{ ok: boolean }>
   close(input: { id: string }): Promise<{ ok: boolean }>

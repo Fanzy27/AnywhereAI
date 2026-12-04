@@ -60,6 +60,8 @@ export interface HubLinkOptions {
   stableConnectionMs?: number
   /** Minimum age (ms) of an in-flight `connecting` handshake before `kick()` aborts and redials it. Default 2_000ms. */
   staleConnectMs?: number
+  /** Consecutive `E_UNAUTHENTICATED` hello errors required before clearing local credentials (explicit `E_TOKEN_REVOKED` / `node.auth.revoked` still revoke immediately). Default 5. */
+  unauthRevokeThreshold?: number
 }
 
 interface Pending { method: string; ws: WebSocket; resolve: (v: unknown) => void; reject: (e: unknown) => void; timer: NodeJS.Timeout | undefined; sideEffects: boolean }
@@ -111,6 +113,7 @@ export class HubLink {
   private appendAckSeq = 0
   private hello_: HelloResult | undefined
   private helloRevision = 0
+  private consecutiveUnauth = 0
   private stopped = false
   readonly outbox: Outbox
   private readonly o: HubLinkOptions
@@ -418,13 +421,27 @@ export class HubLink {
       const parsed = parseResult('core.hello', res)
       if (!parsed.ok) throw new ProtocolError('E_VALIDATION', 'invalid hello result')
       this.hello_ = parsed.value
+      this.consecutiveUnauth = 0
     } catch (e) {
       if (gen !== this.connectGeneration || ws !== this.ws || this.stopped) {
         try { ws.terminate() } catch { /* ignore */ }
         return
       }
       const code = e instanceof ProtocolError ? e.code : undefined
-      if (code === 'E_TOKEN_REVOKED' || code === 'E_UNAUTHENTICATED') { this.revoke(); ws.close(); return }
+      if (code === 'E_TOKEN_REVOKED') { this.revoke(); ws.close(); return }
+      if (code === 'E_UNAUTHENTICATED') {
+        this.consecutiveUnauth += 1
+        const limit = Math.max(1, this.o.unauthRevokeThreshold ?? 5)
+        if (this.consecutiveUnauth >= limit) {
+          this.log('warn', 'persistent E_UNAUTHENTICATED on hello; revoking local credentials', { consecutiveUnauth: this.consecutiveUnauth })
+          this.revoke()
+          ws.close()
+          return
+        }
+        this.log('warn', 'transient E_UNAUTHENTICATED on hello; keeping credentials and retrying with backoff', { consecutiveUnauth: this.consecutiveUnauth, limit })
+        ws.terminate()
+        return
+      }
       this.log('warn', 'hello failed', { code })
       ws.terminate()
       return

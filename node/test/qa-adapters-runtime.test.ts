@@ -290,4 +290,6 @@ test('protocol boundText & classifyFailure safety invariants', () => {
   assert.equal(classifyFailure('529 overloaded'), 'overloaded')
   assert.equal(classifyFailure('NOT_FOUND (code 404): Requested entity was not found'), 'provider')
   assert.equal(classifyFailure('process exited (137) broken pipe'), 'runtime_exited')
+  assert.equal(classifyFailure('ACP stdout closed'), 'runtime_exited')
+  assert.equal(classifyFailure('FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory'), 'runtime_exited')
 })

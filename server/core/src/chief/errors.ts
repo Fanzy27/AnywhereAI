@@ -15,6 +15,8 @@ const HINTS: Partial<Record<string, string>> = {
   E_OUTCOME_UNKNOWN: 'The call may or may not have taken effect. Verify (agent_sessions / agent_digest) before retrying with a NEW request_id.',
   E_FORBIDDEN: 'Not allowed for this token or device permission tier. Ask the user.',
   E_RATE_LIMITED: 'Too many calls; slow down and retry after details.retryAfterMs.',
+  E_AGENT_UNAVAILABLE: 'Executor/channel unavailable (infrastructure or auth issue, not a task bug). Do NOT repeatedly create new tasks; switch to another healthy executor or report once.',
+  E_ALREADY_LAUNCHED: 'This todo already has an active bound session/task. Inspect or continue that session instead of launching a duplicate task.',
 }
 
 export function toToolError(e: unknown, extra: { hint?: string; details?: JsonValue } = {}): AgentToolError {

@@ -98,7 +98,7 @@ export function readLocalFileChunk(
   try {
     const st = fstatSync(fd)
     if (!st.isFile()) {
-      throw validation('path is not a regular file', { path })
+      throw validation('path is not a regular file', { path, kind: st.isDirectory() ? 'dir' : st.isSymbolicLink() ? 'symlink' : 'other' })
     }
     const totalSize = st.size
     const mtimeMs = Math.floor(st.mtimeMs)

@@ -90,8 +90,8 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
       WHERE status <> 'archived'
       ORDER BY updated_at DESC, created_at DESC, id ASC
       LIMIT 100`)).rows
-  const tasks = (await db.query<{ id: string; title: string; state: string }>(
-    `SELECT id, title, state FROM tasks WHERE state NOT IN ('done','cancelled','failed') ORDER BY updated_at DESC, id LIMIT 30`)).rows
+  const tasks = (await db.query<{ id: string; title: string; state: string; session_ids: string[] | null; proposal_id: string | null }>(
+    `SELECT id, title, state, session_ids, proposal_id FROM tasks WHERE state NOT IN ('done','cancelled','failed') ORDER BY updated_at DESC, id LIMIT 30`)).rows
   // Durable delivery summaries survive the in-memory wake feed's restart gap (excluding archived sessions).
   const deliveries = (await db.query<{request_id:string;agent_id:string;session_id:string;session_privacy:string|null;completion:{outcome:string;replySummary?:string;privacy?:string}}>(
     `SELECT r.request_id,r.agent_id,r.session_id,s.privacy AS session_privacy,r.completion
@@ -130,7 +130,13 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
     const projTag = pName && s.privacy === 'normal' ? ` [${truncateText(pName, 16)}]` : ''
     return `${s.id}${s.privacy === 'normal' ? ` "${truncateText(s.title, 24)}"` : ''}${projTag}`
   }).join(', ')}${approvals.length > 5 ? ' …' : ''}` : 'approvals waiting: none')
-  head.push(tasks.length > 0 ? `open tasks(${String(tasks.length)}): ${tasks.slice(0, 8).map((t) => `${t.id} ${t.state} "${truncateText(t.title, 28)}"`).join('; ')}${tasks.length > 8 ? ' …' : ''}` : 'open tasks: none')
+  head.push(tasks.length > 0 ? `open tasks(${String(tasks.length)}): ${tasks.slice(0, 8).map((t) => {
+    const hasSessions = Array.isArray(t.session_ids) && t.session_ids.length > 0
+    const stateLabel = t.state === 'queued' && !hasSessions
+      ? (t.proposal_id ? 'queued(awaiting-approval)' : 'unbound(no-session; not auto-running, use task_cancel)')
+      : t.state
+    return `${t.id} ${stateLabel} "${truncateText(t.title, 28)}"`
+  }).join('; ')}${tasks.length > 8 ? ' …' : ''}` : 'open tasks: none')
   if(deliveries.length) head.push(`recent deliveries: ${deliveries.map(r=>`${r.request_id} ${r.agent_id}→${r.session_id} ${r.completion.outcome}${(r.session_privacy??r.completion.privacy)==='normal'&&r.completion.privacy==='normal'&&r.completion.replySummary?' '+truncateText(r.completion.replySummary,60):''}`).join('; ')}`)
   // Durable one-way notices from the monitor bot and Project Bot escalations; show newest first so
   // older unread notices can never starve fresh escalations behind LIMIT 5.

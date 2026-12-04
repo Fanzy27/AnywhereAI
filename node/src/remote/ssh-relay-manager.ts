@@ -18,7 +18,7 @@ import { createRegisteredAdapter } from '../adapters/registry.ts'
 import { getAcpAgentSpec, type CustomAcpAgentConfig } from '../adapters/acp-dialects.ts'
 import { readJsonFile, writeFileAtomic } from '../fsutil.ts'
 import { DiscoveryBaselineStore } from '../discovery/baseline.ts'
-import { SshTransport, validateSshTarget, type RemoteHostProbeResult, type SshTargetConfig } from './ssh-transport.ts'
+import { SshTransport, buildRemoteTerminalCommand, buildSshBaseArgs, sshDestination, validateSshTarget, type RemoteHostProbeResult, type SshTargetConfig } from './ssh-transport.ts'
 import { buildRemoteDeviceTools, createRemoteAttachmentStager, createRemoteDiscoveryBridge, createRemoteFsBridge, RemoteTerminalRegistry } from './ssh-remote-fs.ts'
 
 export interface SshRelayProfile {
@@ -50,6 +50,17 @@ export interface SshRelayStatus extends SshRelayProfile {
   state: 'disconnected' | 'connecting' | 'online' | 'error'
   error?: string | undefined
   relayedBy?: string | undefined
+}
+
+export interface SshRelayTerminalTarget {
+  profileId: string
+  deviceId: string
+  host: string
+  displayName: string
+  sshBinary: string
+  sshArgs: string[]
+  cwd: string
+  shell: string
 }
 
 export interface SshRelayManagerOptions {
@@ -753,6 +764,52 @@ export class SshRelayManager {
     })
     this.connectAutoInFlight = task
     return task
+  }
+
+  /**
+   * Resolve local direct `ssh -tt` spawn parameters for a Hub `deviceId` hosted by this desktop's `SshRelayManager`.
+   * Allows the local Electron desktop renderer to open a zero-hop IPC PTY directly to the remote SSH host
+   * instead of round-tripping Renderer -> Cloud Hub HTTP polling -> Device WS -> local `ssh -tt`.
+   */
+  resolveTerminalTarget(deviceId: string, requestedCwd?: string): SshRelayTerminalTarget | undefined {
+    const cleanId = typeof deviceId === 'string' ? deviceId.trim() : ''
+    if (!cleanId) return undefined
+    const profile = this.profiles.find((p) => {
+      if (p.deviceId === cleanId) return true
+      return this.tokenStoreFor(p.id).load()?.deviceId === cleanId
+    })
+    if (!profile) return undefined
+    const act = this.active.get(profile.id)
+    const target = act ? act.transport.target : this.toTarget(profile)
+    const remoteHome = profile.lastProbe?.home?.trim()
+    const cleanHome = remoteHome && remoteHome.startsWith('/') && !/[\r\n\0]/.test(remoteHome) ? remoteHome : undefined
+    let resolvedCwd = cleanHome
+    if (typeof requestedCwd === 'string') {
+      const trimmed = requestedCwd.trim()
+      if (trimmed && !/[\r\n\0]/.test(trimmed) && !trimmed.split('/').includes('..')) {
+        if (trimmed === '~' && cleanHome) {
+          resolvedCwd = cleanHome
+        } else if (trimmed.startsWith('~/') && cleanHome) {
+          resolvedCwd = `${cleanHome.replace(/\/+$/, '')}/${trimmed.slice(2)}`
+        } else if (trimmed.startsWith('/')) {
+          resolvedCwd = trimmed
+        }
+      }
+    }
+    const extraDirs = act?.transport.learnedRemoteDirs() ?? []
+    const effectiveCwd = resolvedCwd ?? '.'
+    const remoteCmd = buildRemoteTerminalCommand(effectiveCwd, extraDirs)
+    const sshArgs = [...buildSshBaseArgs(target, { tty: true }), sshDestination(target), remoteCmd]
+    return {
+      profileId: profile.id,
+      deviceId: cleanId,
+      host: target.host,
+      displayName: profile.displayName,
+      sshBinary: target.sshBinary ?? 'ssh',
+      sshArgs,
+      cwd: effectiveCwd,
+      shell: `ssh:${target.host}`,
+    }
   }
 
   /** Wake all active relayed device links after OS sleep/resume. */

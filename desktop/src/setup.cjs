@@ -2400,6 +2400,19 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       const fp = getMachineFingerprint();
       return fp ? { machineFingerprint: fp } : undefined;
     },
+    localDeviceId: () => {
+      load();
+      return data.device?.deviceId;
+    },
+    resolveRelayTerminal: async (deviceId, cwd) => {
+      const cleanId = typeof deviceId === "string" ? deviceId.trim() : "";
+      if (!cleanId) return undefined;
+      if (!relayManager && !fs.existsSync(path.join(dir, "ssh-relays", "ssh-relays.json"))) {
+        return undefined;
+      }
+      const rm = await getRelayManager();
+      return typeof rm.resolveTerminalTarget === "function" ? rm.resolveTerminalTarget(cleanId, cwd) : undefined;
+    },
     remote: remoteBridge,
     startGateway,
     gatewayTarget: () => target,

@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 // @ts-expect-error production runtime is plain ESM
-import { CHIEF_NATIVE_TOOLS, CHIEF_MCP_TOOLS, CUSTOM_BOT_DEFAULT_MCP_TOOLS, DS_BOT_COLLAB_TOOLS, DEFAULT_DROPPED_PROMPT_SECTIONS, STRIPPED_TIME_CONTEXT_KINDS, BUILTIN_WORKER_MESSAGE_DENY_REASON, BUILTIN_WORKER_LIST_DENY_REASON, filterListBotsOutput, isChiefToolAllowed, enforceChiefPolicy, isSubordinateBotToolAllowed, enforceSubordinateBotPolicy, resolveBrowserPluginConfig } from '../runtime/policy-core.mjs'
+import { CHIEF_NATIVE_TOOLS, CHIEF_MCP_TOOLS, CUSTOM_BOT_DEFAULT_MCP_TOOLS, DS_BOT_COLLAB_TOOLS, DS_BOT_BROWSER_REFS_TOOLS, DEFAULT_DROPPED_PROMPT_SECTIONS, STRIPPED_TIME_CONTEXT_KINDS, BUILTIN_WORKER_MESSAGE_DENY_REASON, BUILTIN_WORKER_LIST_DENY_REASON, PROJECT_BOT_MESSAGE_DENY_REASON, MESSAGE_BOT_PING_PONG_DENY_REASON, filterListBotsOutput, isChiefToolAllowed, enforceChiefPolicy, isSubordinateBotToolAllowed, enforceSubordinateBotPolicy, resolveBrowserPluginConfig, isBrowserTaskDriverCall } from '../runtime/policy-core.mjs'
 // @ts-expect-error production runtime is plain ESM
 import { MONITOR_MCP_TOOLS, isMonitorToolAllowed } from '../runtime/monitor-policy.mjs'
 // @ts-expect-error production runtime is plain ESM
@@ -106,11 +106,12 @@ test('resolveBrowserPluginConfig defaults to task/headless and respects AA_BROWS
   assert.equal(bogus.headless, true)
 })
 
-test('enforceChiefPolicy allows Chief native tools + browser_task + 28 Hub MCP + mounted user MCP and hides DS-Bot bloat + worker tools', async () => {
+test('enforceChiefPolicy allows Chief native tools + browser_task + 29 Hub MCP + mounted user MCP and hides DS-Bot bloat + worker tools', async () => {
   assert.ok(CHIEF_NATIVE_TOOLS.has('bash'))
   assert.ok(DS_BOT_COLLAB_TOOLS.has('ask_user'))
   assert.ok(DS_BOT_COLLAB_TOOLS.has('message_bot'))
-  assert.equal(CHIEF_MCP_TOOLS.size, 28)
+  assert.equal(CHIEF_MCP_TOOLS.size, 29)
+  assert.ok(CHIEF_MCP_TOOLS.has('mcp__anywhere__task_cancel'))
   assert.ok(CHIEF_MCP_TOOLS.has('mcp__anywhere__todo_add'))
   assert.ok(CHIEF_MCP_TOOLS.has('mcp__anywhere__schedule'))
   assert.ok(CHIEF_MCP_TOOLS.has('mcp__anywhere__watcher'))
@@ -421,4 +422,173 @@ test('DEFAULT_DROPPED_PROMPT_SECTIONS strips conflicting DS-Bot/DSH sections, al
     messages: [userMsg, ourClock, dshClock, dsBotClock],
   }))
   assert.deepEqual(stepDecision.messages, [userMsg, ourClock])
+})
+
+test('P1-1 & P1-3: message_bot denies Managed Project Bots and enforces 10-min ping-pong breaker (reset on human user turn)', async () => {
+  let clock = 1_796_360_000_000
+  const preStepHandlers: Array<(payload: any, next: () => Promise<any>) => Promise<any>> = []
+  const preExecuteHandlers: Array<(exec: any, next: () => Promise<any>) => Promise<any>> = []
+  const makeAgent = (id: string) => ({
+    id,
+    session: { id: `sess_${id}` },
+    ctx: {
+      root: { on: () => () => {} },
+      get: () => undefined,
+      on: (event: string, fn: any) => {
+        if (event === 'agent/pre-step') preStepHandlers.push(fn)
+        if (event === 'tools/pre-execute') preExecuteHandlers.push(fn)
+        return () => {}
+      },
+      effect: (fn: () => void) => { fn() },
+      systemPrompt: { section: () => () => {} },
+    },
+  })
+
+  const managedProjectBots = new Set(['AnywhereAI 项目总管', 'bot_prj_anywhere'])
+  const isManagedProjectBotTarget = (ref: string) => managedProjectBots.has(ref)
+
+  // 1) Chief policy: denies message_bot to Managed Project Bot; allows custom Bot up to 2 sends/10min, blocks 3rd
+  enforceChiefPolicy({
+    agent: makeAgent('ag_chief_p1'),
+    contractText: platformContract('/srv/vault', 'chief'),
+    isManagedProjectBotTarget,
+    now: () => clock,
+  })
+  const chiefExec = preExecuteHandlers[0]!
+  const chiefPreStep = preStepHandlers[0]!
+
+  const projDeny = await chiefExec({ name: 'message_bot', input: { to: 'AnywhereAI 项目总管', message: '撤销任务' } }, async () => ({ ok: true }))
+  assert.equal(projDeny.kind, 'deny')
+  assert.equal(projDeny.reason, PROJECT_BOT_MESSAGE_DENY_REASON)
+
+  const projIdDeny = await chiefExec({ name: 'message_bot', input: { to: '@bot_prj_anywhere', message: '查进度' } }, async () => ({ ok: true }))
+  assert.equal(projIdDeny.kind, 'deny')
+  assert.equal(projIdDeny.reason, PROJECT_BOT_MESSAGE_DENY_REASON)
+
+  // Normal custom subordinate Bot: 2 sends allowed within 10 min, 3rd blocked by ping-pong breaker
+  const send1 = await chiefExec({ name: 'message_bot', input: { to: '文献助理', message: '第一轮' } }, async () => ({ ok: true }))
+  assert.deepEqual(send1, { ok: true })
+  clock += 60_000
+  const send2 = await chiefExec({ name: 'message_bot', input: { to: '文献助理', message: '第二轮' } }, async () => ({ ok: true }))
+  assert.deepEqual(send2, { ok: true })
+  clock += 60_000
+  const send3 = await chiefExec({ name: 'message_bot', input: { to: '文献助理', message: '第三轮轰炸' } }, async () => ({ ok: true }))
+  assert.equal(send3.kind, 'deny')
+  assert.equal(send3.reason, MESSAGE_BOT_PING_PONG_DENY_REASON)
+
+  // Different custom Bot peer has independent counter
+  const otherPeer = await chiefExec({ name: 'message_bot', input: { to: '设计助理', message: '单独问一下' } }, async () => ({ ok: true }))
+  assert.deepEqual(otherPeer, { ok: true })
+
+  // Non-human automation message does NOT reset the ping-pong counter
+  await chiefPreStep({}, async () => ({
+    kind: 'enter',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '[Reply from 文献助理]\n收到' }], source: { kind: 'bot', form: 'relay' } }],
+  }))
+  const stillBlocked = await chiefExec({ name: 'message_bot', input: { to: '文献助理', message: '仍无用户介入' } }, async () => ({ ok: true }))
+  assert.equal(stillBlocked.kind, 'deny')
+  assert.equal(stillBlocked.reason, MESSAGE_BOT_PING_PONG_DENY_REASON)
+
+  // Human user message resets the breaker immediately
+  clock += 1_000
+  await chiefPreStep({}, async () => ({
+    kind: 'enter',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '继续让他们查一下' }], source: { kind: 'user' } }],
+  }))
+  const afterHuman = await chiefExec({ name: 'message_bot', input: { to: '文献助理', message: '用户让继续查' } }, async () => ({ ok: true }))
+  assert.deepEqual(afterHuman, { ok: true })
+
+  // 2) Subordinate Bot policy also denies message_bot to Managed Project Bots and enforces ping-pong breaker
+  preExecuteHandlers.length = 0
+  enforceSubordinateBotPolicy({
+    agent: makeAgent('ag_sub_p1'),
+    contractText: 'sub contract',
+    isManagedProjectBotTarget,
+    now: () => clock,
+  })
+  const subExec = preExecuteHandlers[0]!
+  const subProjDeny = await subExec({ name: 'message_bot', input: { to: 'AnywhereAI 项目总管', message: '跨通道私聊' } }, async () => ({ ok: true }))
+  assert.equal(subProjDeny.kind, 'deny')
+  assert.equal(subProjDeny.reason, PROJECT_BOT_MESSAGE_DENY_REASON)
+  assert.deepEqual(await subExec({ name: 'message_bot', input: { to: 'Chief', message: '1' } }, async () => ({ ok: true })), { ok: true })
+  assert.deepEqual(await subExec({ name: 'message_bot', input: { to: 'Chief', message: '2' } }, async () => ({ ok: true })), { ok: true })
+  const subPingPong = await subExec({ name: 'message_bot', input: { to: 'Chief', message: '3' } }, async () => ({ ok: true }))
+  assert.equal(subPingPong.kind, 'deny')
+  assert.equal(subPingPong.reason, MESSAGE_BOT_PING_PONG_DENY_REASON)
+})
+
+test('resolveBrowserPluginConfig supports refs mode while keeping task as default', () => {
+  const refs = resolveBrowserPluginConfig({ AA_BROWSER_PLUGIN: 'refs' })
+  assert.equal(refs.plugin, 'refs')
+  assert.equal(refs.headless, true)
+  assert.deepEqual([...refs.allowedTools].sort(), [...DS_BOT_BROWSER_REFS_TOOLS].sort())
+  assert.equal(isChiefToolAllowed('browser_open', { browserPlugin: 'refs' }), true)
+  assert.equal(isChiefToolAllowed('browser_task', { browserPlugin: 'refs' }), false)
+})
+
+test('llm/stream passes nested browser_task driver tools through for authorized Chief without weakening outer or subordinate filtering', async () => {
+  const driverTools = [...DS_BOT_BROWSER_REFS_TOOLS].map((name) => ({ name }))
+  assert.equal(driverTools.length, 12)
+
+  // 1) Chief with default `task` browser plugin
+  const chief = makeMockAgent('ag_chief_bt', 'sess-chief-bt', ['read', 'browser_task', 'show_view'])
+  enforceChiefPolicy({
+    agent: chief.agent,
+    contractText: platformContract('/srv/vault', 'chief'),
+    browserPlugin: 'task',
+  })
+  const chiefLlm = chief.rootCtx.get('llm')!
+
+  // Nested `browser_task` LLM call reuses Chief's sessionId and sends only the 12 ARIA-ref driver tools
+  const nested = await chiefLlm.stream({
+    sessionId: 'sess-chief-bt',
+    tools: driverTools,
+  })
+  assert.deepEqual(
+    nested.streamed.sort(),
+    [...DS_BOT_BROWSER_REFS_TOOLS].sort(),
+    'nested browser_task call must receive all 12 refs driver tools unfiltered',
+  )
+
+  // OpenAI function-tool shape is also recognized by isBrowserTaskDriverCall
+  assert.equal(
+    isBrowserTaskDriverCall(
+      { tools: [{ type: 'function', function: { name: 'browser_open' } }, { type: 'function', function: { name: 'browser_snapshot' } }] },
+      (n: string) => isChiefToolAllowed(n, { browserPlugin: 'task' }),
+    ),
+    true,
+  )
+
+  // Mixed outer turn MUST still filter out browser_open / show_view (never bypass when outer tools are present)
+  const mixed = await chiefLlm.stream({
+    sessionId: 'sess-chief-bt',
+    tools: [{ name: 'read' }, { name: 'browser_task' }, { name: 'browser_open' }, { name: 'show_view' }],
+  })
+  assert.deepEqual(mixed.streamed, ['read', 'browser_task'])
+
+  // 2) Subordinate Bot without browser permission MUST still have all 12 refs tools stripped
+  const sub = makeMockAgent('ag_sub_bt', 'sess-sub-bt', ['read', 'browser_task'])
+  enforceSubordinateBotPolicy({
+    agent: sub.agent,
+    contractText: platformContract('/srv/vault', 'subordinate-bot', { botId: 'bot-sub', botName: 'Sub' }),
+    allowBrowser: false,
+    browserPlugin: 'task',
+  })
+  const subLlm = sub.rootCtx.get('llm')!
+  const subNested = await subLlm.stream({
+    sessionId: 'sess-sub-bt',
+    tools: driverTools,
+  })
+  assert.deepEqual(subNested.streamed, [], 'unauthorized subordinate bot must never bypass llm/stream for refs driver tools')
+
+  // 3) Chief with browserPlugin: null (off) or 'script' must NOT pass refs driver tools through
+  const chiefOff = makeMockAgent('ag_chief_off', 'sess-chief-off', ['read'])
+  enforceChiefPolicy({ agent: chiefOff.agent, contractText: 'contract', browserPlugin: null })
+  const offNested = await chiefOff.rootCtx.get('llm')!.stream({ sessionId: 'sess-chief-off', tools: driverTools })
+  assert.deepEqual(offNested.streamed, [])
+
+  const chiefScript = makeMockAgent('ag_chief_script', 'sess-chief-script', ['read', 'browser_exec'])
+  enforceChiefPolicy({ agent: chiefScript.agent, contractText: 'contract', browserPlugin: 'script' })
+  const scriptNested = await chiefScript.rootCtx.get('llm')!.stream({ sessionId: 'sess-chief-script', tools: driverTools })
+  assert.deepEqual(scriptNested.streamed, ['browser_handoff', 'browser_resume'])
 })

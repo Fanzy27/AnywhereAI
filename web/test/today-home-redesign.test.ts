@@ -2,12 +2,12 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { PACKS } from '../../packages/docs/src/presets/index.ts'
-import { parseWorkbench, defaultWorkbenchText, defaultMobileWorkbenchText } from '../../packages/docs/src/workbenchDoc.ts'
+import { parseWorkbench, defaultWorkbenchText, defaultMobileWorkbenchText, extractSection } from '../../packages/docs/src/workbenchDoc.ts'
 import { HOME_CAPS, HOME_RETIRED_WIDGETS, buildWeekStrip, clampHomeLimit, classifyHomeCards, isGenericWeekDueQuery, truncateLines } from '../src/pages/today/todayModel.ts'
 import zhToday from '../src/i18n/zh/today.ts'
 import enToday from '../src/i18n/en/today.ts'
 
-test('all 4 starter packs (zh/en) and default workbench docs exclude agents and weekly_digest', () => {
+test('all 4 starter packs (zh/en) and default workbench docs exclude retired widgets and place Projects first among secondary tabs', () => {
   for (const pack of PACKS) {
     for (const lang of ['zh', 'en'] as const) {
       const parsed = parseWorkbench(pack.home[lang])
@@ -19,6 +19,9 @@ test('all 4 starter packs (zh/en) and default workbench docs exclude agents and 
       assert.equal(widgetIds.includes('agents'), false, `${pack.id}/${lang} excludes agents`)
       assert.equal(widgetIds.includes('weekly_digest'), false, `${pack.id}/${lang} excludes weekly_digest`)
       assert.equal(widgetIds.includes('calendar'), false, `${pack.id}/${lang} excludes calendar`)
+      assert.equal(widgetIds.includes('projects'), true, `${pack.id}/${lang} includes projects`)
+      const classified = classifyHomeCards(parsed.layout, lang, lang === 'zh' ? '其他' : 'Other')
+      assert.equal(classified.secondaryTabs[0]?.key, 'w:projects', `${pack.id}/${lang} puts Projects first in secondary tabs`)
     }
   }
   for (const lang of ['zh', 'en'] as const) {
@@ -31,6 +34,8 @@ test('all 4 starter packs (zh/en) and default workbench docs exclude agents and 
         .map((b) => b.id)
       assert.equal(ids.includes('agents'), false)
       assert.equal(ids.includes('weekly_digest'), false)
+      const classified = classifyHomeCards(parsed.layout, lang, lang === 'zh' ? '其他' : 'Other')
+      assert.equal(classified.secondaryTabs[0]?.key, 'w:projects', `default/${lang} puts Projects first in secondary tabs`)
     }
   }
 })
@@ -89,14 +94,72 @@ test('classifyHomeCards strips retired widgets and redundant generic week-due qu
   assert.ok(classified.todosCard, 'todos card extracted')
   assert.equal(classified.hasInboxCard, true, 'inbox card detected')
   assert.equal(classified.errorCards.length, 0)
-  // Retired widgets & redundant generic `tasks due=week` are omitted; custom project query + projects remain
+  // Retired widgets & redundant generic `tasks due=week` are omitted; Projects is always promoted first before other tabs
   assert.deepEqual(
     classified.secondaryTabs.map((t) => t.label),
-    ['课题待办', '项目推进'],
+    ['项目推进', '课题待办'],
   )
   assert.equal(HOME_RETIRED_WIDGETS.has('agents'), true)
   assert.equal(HOME_RETIRED_WIDGETS.has('weekly_digest'), true)
   assert.equal(HOME_RETIRED_WIDGETS.has('calendar'), true)
+})
+
+test('classifyHomeCards hides unfilled demo embed tabs and promotes Projects ahead of embeds on legacy vaults', () => {
+  const legacyResearcherHome = [
+    '---',
+    'type: workbench',
+    'created: 2026-11-18',
+    '---',
+    '# 首页工作台',
+    '## main',
+    '### 今日日程',
+    '```widget',
+    'schedule {days: 2}',
+    '```',
+    '### 待办',
+    '```widget',
+    'todos {limit: 5}',
+    '```',
+    '### 在读',
+    '![[knowledge/reading-list#在读]]',
+    '### 项目推进',
+    '```widget',
+    'projects {limit: 3}',
+    '```',
+    '## side',
+    '### 需要你',
+    '```widget',
+    'inbox',
+    '```',
+  ].join('\n')
+
+  const parsed = parseWorkbench(legacyResearcherHome)
+  assert.deepEqual(parsed.errors, [])
+
+  const demoReadingDoc = [
+    '---',
+    'type: note',
+    'created: 2026-11-18',
+    '---',
+    '# 阅读清单',
+    '## 在读',
+    '- 在这里列出正在读的论文，一行一篇，可附与哪个课题相关（如 `[[projects/first-paper]]`）。',
+  ].join('\n')
+
+  const resolveDoc = (body: string) => (target: string, section?: string) => {
+    if (target !== 'knowledge/reading-list') return null
+    const got = extractSection(body, section)
+    return got ? { found: true, text: got.text } : null
+  }
+
+  // When reading-list only has the demo bullet, the empty demo tab is omitted entirely.
+  const demoOnly = classifyHomeCards(parsed.layout, 'zh', '其他', { resolveEmbed: resolveDoc(demoReadingDoc) })
+  assert.deepEqual(demoOnly.secondaryTabs.map((t) => t.label), ['项目推进'])
+
+  // Once the user adds a real paper, the Reading tab appears AFTER Projects (never before).
+  const realReadingDoc = `${demoReadingDoc}\n- DeepSeek-R1（[[projects/rl]]）\n`
+  const withRealEntry = classifyHomeCards(parsed.layout, 'zh', '其他', { resolveEmbed: resolveDoc(realReadingDoc) })
+  assert.deepEqual(withRealEntry.secondaryTabs.map((t) => t.label), ['项目推进', '在读'])
 })
 
 test('isGenericWeekDueQuery only matches generic due=week queries, preserving project-scoped queries', () => {
@@ -153,6 +216,10 @@ test('today page source uses desktop Scheme A focus stream and phone Scheme C se
   assert.ok(src.includes('wb-phone-seg'), 'phone segmented control')
   assert.ok(src.includes('HOME_CAPS.phone') && src.includes('HOME_CAPS.desktop'), 'enforces hard caps')
   assert.equal(src.includes("id: 'calendar' as const"), false, 'does not force-append calendar card')
+
+  const widgetSrc = readFileSync(new URL('../src/widgets/index.tsx', import.meta.url), 'utf8')
+  assert.equal(widgetSrc.includes('wb-proj-next'), false, 'WidgetProjects keeps rows single-line without cluttered small-text summaries')
+  assert.equal(widgetSrc.includes('wb-proj-dev'), false, 'WidgetProjects hides redundant device name small text')
 })
 
 test('today zh/en i18n keys remain symmetric', () => {

@@ -165,9 +165,36 @@ function extractAssistantUsage(d){
   }
   return undefined
 }
+const SILENT_REPLY_TOKENS = ['[NO_REPLY]', '[PASS]']
+export function isSilentNoReplyText(text) {
+  if (typeof text !== 'string') return false
+  const clean = text.trim().replace(/^`+|`+$/g, '').trim()
+  return /^\[(?:NO_REPLY|PASS)\]$/i.test(clean)
+}
+function isPotentialSilentReplyPrefix(buf) {
+  if (typeof buf !== 'string') return false
+  const trimmedStart = buf.trimStart().replace(/^`+/, '')
+  if (trimmedStart === '') return buf.length <= 5
+  if (trimmedStart.length > 16) return false
+  const upper = trimmedStart.toUpperCase()
+  return SILENT_REPLY_TOKENS.some((tok) => tok.startsWith(upper) || (upper.startsWith(tok) && upper.slice(tok.length).replace(/`+$/g, '').trim() === ''))
+}
+export function isSilentBotRelayMessage(message) {
+  if (!message || typeof message !== 'object') return false
+  if (message.source?.kind !== 'bot' || message.source?.roomId) return false
+  const raw = textOf(message.content).trim()
+  if (raw === '') return false
+  const isReplyRole = message.source?.role === 'reply'
+  const isRelayReply = message.source?.form === 'relay' && raw.startsWith('[Reply from ')
+  if (!isReplyRole && !isRelayReply) return false
+  const nl = raw.indexOf('\n')
+  const body = nl >= 0 && raw.startsWith('[Reply from ') ? raw.slice(nl + 1).trim() : raw
+  return isSilentNoReplyText(body)
+}
+
 export class DshProjector {
   constructor(emit) {
-    this.emit = emit; this.attempt = undefined; this.text = ''; this.reasoning = ''
+    this.emit = emit; this.attempt = undefined; this.text = ''; this.silentPrefixBuf = ''; this.reasoning = ''
     this.messageId = ''; this.running = false; this.lastSeq = -1; this.lastChunk = -1
     this.tools = new Set()
     /** Track started DSH tool calls so tool/result can attach derived diffs & exitCode consistently with Claude/Codex/ACP. */
@@ -221,7 +248,7 @@ export class DshProjector {
   stream(frame) {
     if (frame?.type === 'start') {
       if (frame.attemptId === this.attempt) return
-      this.attempt = frame.attemptId; this.text = ''; this.reasoning = ''
+      this.attempt = frame.attemptId; this.text = ''; this.silentPrefixBuf = ''; this.reasoning = ''
       // DSH attempt ids (`session-…:N`) restart their counter per turn, so the raw id repeats across turns. Prefix the turn:
       // the UI keys text/thought nodes by this id, and a repeat would append a later answer to an older message.
       this.messageId = String(this.turn) + ':' + String(frame.attemptId); this.lastChunk = -1
@@ -229,7 +256,7 @@ export class DshProjector {
     }
     if (frame?.attemptId !== this.attempt) return
     if (frame.type === 'end') {
-      if (frame.outcome?.kind === 'abandoned') { this.notice('E_DSH_ATTEMPT_ABANDONED'); this.attempt = undefined }
+      if (frame.outcome?.kind === 'abandoned') { this.notice('E_DSH_ATTEMPT_ABANDONED'); this.attempt = undefined; this.silentPrefixBuf = '' }
       return
     }
     if (frame.type !== 'chunk') return
@@ -239,7 +266,21 @@ export class DshProjector {
       this.lastChunk = frame.index
     }
     const c = frame.chunk
-    if (c?.type === 'text-delta' && typeof c.text === 'string') { this.text += c.text; this.emit({ kind: 'text_delta', messageId: this.messageId, text: c.text }) }
+    if (c?.type === 'text-delta' && typeof c.text === 'string') {
+      if (this.text === '') {
+        const cand = this.silentPrefixBuf + c.text
+        if (isPotentialSilentReplyPrefix(cand)) {
+          this.silentPrefixBuf = cand
+        } else {
+          this.silentPrefixBuf = ''
+          this.text = cand
+          this.emit({ kind: 'text_delta', messageId: this.messageId, text: cand })
+        }
+      } else {
+        this.text += c.text
+        this.emit({ kind: 'text_delta', messageId: this.messageId, text: c.text })
+      }
+    }
     if (c?.type === 'reasoning-delta' && typeof c.text === 'string') { this.reasoning += c.text; this.emit({ kind: 'reasoning', messageId: this.messageId, content: { kind: 'text', text: c.text } }) }
   }
   reconcile(full, previous, kind, messageId) {
@@ -270,6 +311,7 @@ export class DshProjector {
       // must never appear as user prompts in the transcript.
       if (anywhereKind === 'anywhere-daily-digest' || anywhereKind === 'anywhere-vault-feedback' || anywhereKind === 'anywhere-digest' || anywhereKind === 'anywhere-vault' || anywhereKind === 'anywhere-time' || anywhereKind === 'anywhere-bot-kickoff' || anywhereKind === 'anywhere-bot-update') return
       if (source === 'bot' && (message.source?.role === 'kickoff' || message.source?.role === 'update' || message.source?.role === 'handoff' || message.source?.handoff === true)) return
+      if (isSilentBotRelayMessage(message)) return
       // Board/time/guide injections are context, never another human prompt.
       if (source !== undefined && source !== 'user' && source !== 'anywhere-event' && source !== 'user-question-reply' && source !== 'bot' && source !== 'agent-message' && source !== 'subagent-settled') return
       const rawInput = textOf(message.content)
@@ -352,9 +394,20 @@ export class DshProjector {
     if (event.type === 'turn/start') { this.running = true; this.turn = Number.isSafeInteger(d.turn) ? d.turn : this.turn + 1; this.emit({ kind: 'turn_started' }) }
     if (event.type === 'assistant/message') {
       const id = this.messageId || String(this.turn) + ':' + String(d.message?.id ?? `dsh-${event.seq ?? this.lastSeq}`)
-      this.reconcile(textOf(d.message?.content), this.text, 'text_delta', id)
+      const fullText = textOf(d.message?.content)
+      if (this.silentPrefixBuf !== '' && this.text === '') {
+        this.silentPrefixBuf = ''
+      }
+      if (isSilentNoReplyText(fullText)) {
+        // Emit the finalized silent token once (no streaming flicker) so transcript/UI hides the bubble cleanly.
+        if (this.text === '') {
+          this.emit({ kind: 'text_delta', messageId: id, text: fullText.trim() })
+        }
+      } else {
+        this.reconcile(fullText, this.text, 'text_delta', id)
+      }
       this.reconcile(textOf(d.message?.content, 'reasoning'), this.reasoning, 'reasoning', id)
-      this.text = ''; this.reasoning = ''; this.attempt = undefined; this.messageId = ''
+      this.text = ''; this.silentPrefixBuf = ''; this.reasoning = ''; this.attempt = undefined; this.messageId = ''
       const u = extractAssistantUsage(d)
       if (u) {
         const input = finiteNonNeg(u.inputTokens)
@@ -386,7 +439,7 @@ export class DshProjector {
         }
       }
     }
-    if (event.type === 'assistant/attempt' && this.attempt !== undefined) { this.notice('E_DSH_ATTEMPT_FAILED'); this.attempt = undefined; this.text = ''; this.reasoning = '' }
+    if (event.type === 'assistant/attempt' && this.attempt !== undefined) { this.notice('E_DSH_ATTEMPT_FAILED'); this.attempt = undefined; this.text = ''; this.silentPrefixBuf = ''; this.reasoning = '' }
     const emitToolStart = (rawId, rawName, rawArgs) => {
       const callId = String(rawId)
       const tool = String(rawName ?? 'tool')

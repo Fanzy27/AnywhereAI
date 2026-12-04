@@ -25,6 +25,7 @@ import '@deepseek-ai/dsh-sandbox-policy'
 import '@deepseek-ai/dsh-office-to-pdf'
 import '@xmldom/xmldom'
 import { providerConfig } from './provider.mjs'
+import { resolveBrowserPluginConfig } from './policy-core.mjs'
 import { ensureRipgrepSupport } from './ripgrep-shim.mjs'
 
 const startedAt = Date.now()
@@ -127,6 +128,8 @@ try {
   }
 
   const { provider, model, plugin: providerPlugin } = providerConfig(process.env)
+  const browserCfg = resolveBrowserPluginConfig(process.env)
+  const playwrightWrapperUrl = new URL('./playwright-wrapper.mjs', import.meta.url).href
   const patch = join(dirname(profile.dir), `${PROFILE}.patch.yml`)
   writeFileSync(patch, stringify([
     { id: 'ui-settings-models', name: '@deepseek-ai/dsh-client-ui-settings-models', config: { credentialOnboarding: false } },
@@ -134,7 +137,7 @@ try {
     { id: 'agent-default-model', name: '@deepseek-ai/dsh-agent-default-model', config: { provider, model } },
     { id: 'tool-present', name: '@deepseek-ai/dsh-tool-present' },
     { id: 'ui-sidebar-browser', disabled: false },
-    { id: 'bot', name: 'ds-bot', config: { commandShield: false } },
+    { id: 'bot', name: 'ds-bot', config: { commandShield: false, memory: false, learning: false, ...(browserCfg.plugin ? { browserPlugin: browserCfg.plugin, browserHeadless: browserCfg.headless, playwrightUrl: playwrightWrapperUrl } : {}) } },
     providerPlugin,
   ]), { mode: 0o600 })
 

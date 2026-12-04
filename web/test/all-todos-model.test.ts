@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { TodoItem } from '../src/data/types.ts'
 import {
   DEFAULT_ALL_TODOS_FILTER,
@@ -7,6 +10,9 @@ import {
   filterAllTodos,
   hasTodoProject,
 } from '../src/pages/docs/allTodosModel.ts'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const srcDir = resolve(here, '../src')
 
 const TODAY = '2026-11-30'
 
@@ -104,4 +110,40 @@ test('filterAllTodos filters by status, due window, and search query', () => {
 
   const searched = filterAllTodos(SAMPLE, { ...DEFAULT_ALL_TODOS_FILTER, status: 'all', query: '消融' }, TODAY)
   assert.deepEqual(searched.map((x) => x.id), ['td_proj_sub'])
+})
+
+test('inbox/tasks docView renders AllTodosPanel before LiveDoc (outside sourceMode) so all open todos appear first', () => {
+  const docsIdx = readFileSync(resolve(srcDir, 'pages/docs/index.tsx'), 'utf8')
+  const start = docsIdx.indexOf('const docView = (f: Flat) =>')
+  const end = docsIdx.indexOf('const curIsHtml =', start)
+  assert.ok(start >= 0 && end > start, 'docView block found')
+  const body = docsIdx.slice(start, end)
+  const panelAt = body.indexOf('<AllTodosPanel')
+  const liveAt = body.indexOf('<LiveDoc')
+  assert.ok(panelAt > 0, 'AllTodosPanel rendered in docView')
+  assert.ok(liveAt > 0, 'LiveDoc rendered in docView')
+  assert.ok(panelAt < liveAt, 'AllTodosPanel must appear before LiveDoc on inbox/tasks')
+  assert.match(body, /f\.node\.path === 'inbox\/tasks' && !sourceMode/, 'AllTodosPanel hides in raw sourceMode')
+})
+
+test('todo rows use two-part responsive layout and mobile CSS prevents narrow vertical text squishing', () => {
+  const allTodosTsx = readFileSync(resolve(srcDir, 'pages/docs/AllTodos.tsx'), 'utf8')
+  const markdownTsx = readFileSync(resolve(srcDir, 'pages/docs/markdown.tsx'), 'utf8')
+  const docsCss = readFileSync(resolve(srcDir, 'pages/docs/docs.css'), 'utf8')
+  const launchCss = readFileSync(resolve(srcDir, 'features/todo-launch/todo-launch.css'), 'utf8')
+
+  for (const [name, src] of [['AllTodos.tsx', allTodosTsx], ['markdown.tsx', markdownTsx]]) {
+    assert.ok(src.includes('className="docs-todo-row"'), `${name} renders .docs-todo-row`)
+    assert.ok(src.includes('className="docs-todo-body"'), `${name} renders .docs-todo-body`)
+    assert.ok(src.includes('docs-todo-title'), `${name} renders .docs-todo-title`)
+    assert.ok(src.includes('className="docs-todo-meta"'), `${name} renders .docs-todo-meta`)
+    assert.ok(src.includes('className="docs-todo-acts"'), `${name} renders .docs-todo-acts`)
+  }
+  assert.ok(markdownTsx.includes('className="docs-li-acts"'), 'markdown task list wraps row actions for mobile wrap')
+
+  assert.match(docsCss, /\.docs-due\s*\{[^}]*white-space:\s*nowrap/, '.docs-due must not wrap mid-date')
+  assert.match(docsCss, /\.docs-todo-title\s*\{[^}]*overflow-wrap:\s*anywhere/, '.docs-todo-title must wrap long emails/URLs')
+  assert.match(docsCss, /\.docs-todo-body\s*\{[^}]*flex-direction:\s*column/, 'phone layout stacks title above metadata row')
+  assert.match(docsCss, /\.docs-wl\.docs-todo-link\s*\{[^}]*min-width:\s*0/, 'inline detail link must not inherit 44px centered block padding on phone')
+  assert.match(launchCss, /\.tl-start\s*\{[^}]*white-space:\s*nowrap/, '.tl-start button text must never wrap')
 })

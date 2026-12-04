@@ -8,6 +8,7 @@
 import type { Lang } from '../../data/types.ts'
 import { HOME_LIMITS, widgetSpec, type CardBlock, type HomeCard, type WidgetId, type WorkbenchLayout } from '../../lib/workbench.ts'
 import { soleWidget } from '../../lib/workbenchDoc.ts'
+import { stripTemplatePlaceholderLines } from '../../lib/templates.ts'
 
 /** Widgets retired from the Home surface (still parse-valid in system/home to avoid errors on legacy vaults). */
 export const HOME_RETIRED_WIDGETS: ReadonlySet<WidgetId> = new Set(['agents', 'weekly_digest', 'calendar'])
@@ -95,11 +96,42 @@ function cardKeyOf(card: HomeCard, index: number): string {
   return `c:${card.line}:${index}`
 }
 
+export interface EmbedResolution {
+  found: boolean
+  text: string
+}
+
+export interface ClassifyHomeOptions {
+  /** Resolve an `![[target#section]]` embed so empty / demo-placeholder-only embed cards are omitted from Home. */
+  resolveEmbed?: (target: string, section?: string) => EmbedResolution | null
+}
+
+function isPlaceholderOnlyEmbedCard(card: HomeCard, resolveEmbed?: ClassifyHomeOptions['resolveEmbed']): boolean {
+  if (!resolveEmbed || card.blocks.length === 0) return false
+  if (!card.blocks.every((b) => b.kind === 'embed')) return false
+  return card.blocks.every((b) => {
+    if (b.kind !== 'embed') return false
+    const resolved = resolveEmbed(b.target, b.section)
+    if (!resolved || !resolved.found) return false
+    return stripTemplatePlaceholderLines(resolved.text).trim().length === 0
+  })
+}
+
+function isProjectsTab(tab: SecondaryHomeTab): boolean {
+  return tab.card.blocks.some((b) => b.kind === 'widget' && b.id === 'projects')
+}
+
 /**
  * Partition parsed `system/home` cards into core focus slots (schedule, todos, conditional inbox)
- * and a tidy list of secondary tabs (projects, reading, runbook, recent docs, custom embeds/queries).
+ * and a tidy list of secondary tabs (`projects` always first, followed by custom embeds/queries/recent docs).
+ * Pure-embed cards whose target section contains only unfilled template demo hints are omitted.
  */
-export function classifyHomeCards(layout: WorkbenchLayout, lang: Lang, fallbackLabel: string): ClassifiedHome {
+export function classifyHomeCards(
+  layout: WorkbenchLayout,
+  lang: Lang,
+  fallbackLabel: string,
+  opts?: ClassifyHomeOptions,
+): ClassifiedHome {
   const combined = [...layout.main, ...layout.side].slice(0, HOME_LIMITS.cards)
   const cleaned = combined.map(stripRetiredBlocks).filter((c): c is HomeCard => c !== null)
 
@@ -126,7 +158,8 @@ export function classifyHomeCards(layout: WorkbenchLayout, lang: Lang, fallbackL
     rest.push(card)
   }
 
-  // Pass 2: split pure error cards vs secondary tabs, dropping redundant generic `tasks due=week` when Todos is shown.
+  // Pass 2: split pure error cards vs secondary tabs, dropping redundant generic `tasks due=week` when Todos is shown
+  // and hiding pure-embed cards that only contain unfilled starter-pack placeholder guidance.
   const errorCards: HomeCard[] = []
   const secondaryTabs: SecondaryHomeTab[] = []
   const usedKeys = new Set<string>()
@@ -138,6 +171,7 @@ export function classifyHomeCards(layout: WorkbenchLayout, lang: Lang, fallbackL
     }
     const q = soleQuery(card)
     if (todosCard && q && isGenericWeekDueQuery(q.text)) return
+    if (isPlaceholderOnlyEmbedCard(card, opts?.resolveEmbed)) return
 
     let key = cardKeyOf(card, idx)
     if (usedKeys.has(key)) key = `${key}:${idx}`
@@ -149,7 +183,13 @@ export function classifyHomeCards(layout: WorkbenchLayout, lang: Lang, fallbackL
     })
   })
 
-  return { scheduleCard, todosCard, hasInboxCard, secondaryTabs, errorCards }
+  // Always place Projects (`项目推进`) first in the secondary tab bar, including for legacy vaults.
+  const orderedSecondaryTabs = [
+    ...secondaryTabs.filter(isProjectsTab),
+    ...secondaryTabs.filter((tab) => !isProjectsTab(tab)),
+  ]
+
+  return { scheduleCard, todosCard, hasInboxCard, secondaryTabs: orderedSecondaryTabs, errorCards }
 }
 
 /** Clamp a configured widget limit against the hard Home display cap. */

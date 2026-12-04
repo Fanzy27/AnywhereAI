@@ -395,3 +395,309 @@ test('Multi-dialect ACP registry: Cursor, Antigravity (agy+turbo), CodeBuddy, Ge
   await regAdapter.dispose()
   assert.throws(() => createRegisteredAdapter('does-not-exist'), /Unsupported agent id/)
 })
+
+test('ACP stdout-close / exit race: surfaces real exit code, signal & stderr; never fails completed turn on immediate EOF; reaps hung stdout-closing child; guards concurrent open & malformed frames', async () => {
+  const dir = makeTmp('acp-stdout-race-')
+  const fakeBin = join(dir, 'fake-acp-exit.mjs')
+  const pidFile = join(dir, 'hung.pid')
+  writeFileSync(
+    fakeBin,
+    `#!/usr/bin/env node
+import { createInterface } from 'node:readline'
+import { closeSync, writeFileSync } from 'node:fs'
+
+const rl = createInterface({ input: process.stdin })
+const out = (m) => process.stdout.write(JSON.stringify(m) + '\\n')
+let seq = 0
+
+rl.on('line', (line) => {
+  let m
+  try { m = JSON.parse(line) } catch { return }
+  if (m.method === 'initialize') {
+    out({
+      jsonrpc: '2.0',
+      id: m.id,
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } },
+    })
+    return
+  }
+  if (m.method === 'session/new' || m.method === 'session/resume') {
+    const sid = m.params?.sessionId || ('acp-race-' + (++seq))
+    out({ jsonrpc: '2.0', id: m.id, result: { sessionId: sid } })
+    return
+  }
+  if (m.method === 'session/prompt') {
+    const txt = (m.params?.prompt || []).map((b) => b.text || '').join('')
+    if (txt === 'CRASH_429') {
+      process.stderr.write('\\u001b[31mError: HTTP 429 Too Many Requests: rate limit exceeded\\u001b[0m\\n')
+      process.exit(1)
+    }
+    if (txt === 'KILL_SIGKILL') {
+      process.stderr.write('FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\\n')
+      setTimeout(() => process.kill(process.pid, 'SIGKILL'), 10)
+      return
+    }
+    if (txt === 'DONE_NO_NL_EXIT') {
+      out({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: m.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'final answer' } } },
+      })
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }))
+      process.exit(0)
+    }
+    if (txt === 'DONE_WITH_NL_EXIT') {
+      out({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } })
+      process.exit(0)
+    }
+    if (txt === 'EXIT0_MID_TURN') {
+      process.exit(0)
+    }
+    if (txt === 'CLOSE_STDOUT_AND_HANG') {
+      writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))
+      process.stderr.write('shutting down stdout only\\n')
+      // Close fd 1 directly while keeping the event loop alive so the host must reap us after exitGraceMs
+      closeSync(1)
+      setInterval(() => {}, 10_000)
+      return
+    }
+    if (txt === 'MALFORMED_NOTICES') {
+      // Non-array plan.entries must not crash the NDJSON reader loop
+      out({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: m.params.sessionId, update: { sessionUpdate: 'plan', entries: 'not-an-array' } },
+      })
+      out({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } })
+      return
+    }
+    out({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } })
+  }
+})
+`,
+    'utf8',
+  )
+  chmodSync(fakeBin, 0o755)
+
+  const runScenario = async (promptText: string, extraOpts: { exitGraceMs?: number; directSpawn?: boolean } = {}) => {
+    const adapter = createAcpAdapter({ command: fakeBin }, { idleReclaimMs: 0, ...extraOpts })
+    try {
+      const s = await adapter.open({ sessionId: `ses-${promptText}`, cwd: dir })
+      const evs: SessionEventDraft[] = []
+      s.onEvent((e) => evs.push(e))
+      await s.prompt(`in-${promptText}`, promptText)
+      await waitFor(() => evs.some((e) => e.kind === 'turn_ended'), 4_000, `${promptText} turn_ended`)
+      if (promptText !== 'MALFORMED_NOTICES') {
+        await waitFor(() => evs.some((e) => e.kind === 'exited'), 4_000, `${promptText} exited`)
+      }
+      for (const e of evs) {
+        assert.equal(SessionEventDraftSchema.safeParse(e).success, true, `invalid draft in ${promptText}: ${e.kind}`)
+      }
+      return { adapter, s, evs }
+    } finally {
+      await adapter.dispose()
+    }
+  }
+
+  try {
+    // 1. Supervised exit(1) with ANSI-colored 429 stderr: must NOT collapse to generic "ACP stdout closed"
+    {
+      const { evs } = await runScenario('CRASH_429')
+      const end = evs.find((e) => e.kind === 'turn_ended') as Extract<SessionEventDraft, { kind: 'turn_ended' }>
+      const ex = evs.find((e) => e.kind === 'exited') as Extract<SessionEventDraft, { kind: 'exited' }>
+      assert.equal(end.outcome.kind, 'failed')
+      if (end.outcome.kind === 'failed') {
+        assert.equal(end.outcome.failure, 'rate_limited')
+        assert.match(end.outcome.reason, /ACP agent exited \(1\)/)
+        assert.match(end.outcome.reason, /HTTP 429 Too Many Requests/)
+        assert.doesNotMatch(end.outcome.reason, /\u001b\[/)
+      }
+      assert.equal(ex.code, 1)
+    }
+
+    // 2. Supervised SIGKILL (OOM): must report SIGKILL + heap stderr instead of "ACP stdout closed"
+    {
+      const { evs } = await runScenario('KILL_SIGKILL')
+      const end = evs.find((e) => e.kind === 'turn_ended') as Extract<SessionEventDraft, { kind: 'turn_ended' }>
+      assert.equal(end.outcome.kind, 'failed')
+      if (end.outcome.kind === 'failed') {
+        assert.equal(end.outcome.failure, 'runtime_exited')
+        assert.match(end.outcome.reason, /SIGKILL/)
+        assert.match(end.outcome.reason, /heap out of memory/i)
+      }
+    }
+
+    // 3. Final session/prompt result without trailing newline immediately followed by exit(0): turn MUST complete cleanly!
+    {
+      const { evs } = await runScenario('DONE_NO_NL_EXIT')
+      const end = evs.find((e) => e.kind === 'turn_ended') as Extract<SessionEventDraft, { kind: 'turn_ended' }>
+      const ex = evs.find((e) => e.kind === 'exited') as Extract<SessionEventDraft, { kind: 'exited' }>
+      assert.equal(end.outcome.kind, 'completed', 'completed turn immediately before EOF without newline must not be marked failed')
+      assert.equal(ex.code, 0)
+      assert.equal(ex.reason, undefined)
+      const txt = evs.filter((e) => e.kind === 'text_delta').map((e) => (e as { text: string }).text).join('')
+      assert.equal(txt, 'final answer')
+    }
+
+    // 4. Final session/prompt result WITH trailing newline immediately followed by exit(0): turn MUST complete cleanly!
+    {
+      const { evs } = await runScenario('DONE_WITH_NL_EXIT')
+      const end = evs.find((e) => e.kind === 'turn_ended') as Extract<SessionEventDraft, { kind: 'turn_ended' }>
+      const ex = evs.find((e) => e.kind === 'exited') as Extract<SessionEventDraft, { kind: 'exited' }>
+      assert.equal(end.outcome.kind, 'completed')
+      assert.equal(ex.code, 0)
+      assert.equal(ex.reason, undefined)
+    }
+
+    // 5. Premature exit(0) mid-turn (no response sent): must fail cleanly AND allow subsequent open() to recover!
+    {
+      const adapter = createAcpAdapter({ command: fakeBin }, { idleReclaimMs: 0 })
+      try {
+        const s1 = await adapter.open({ sessionId: 'ses-exit0-1', cwd: dir })
+        const evs1: SessionEventDraft[] = []
+        s1.onEvent((e) => evs1.push(e))
+        await s1.prompt('in-exit0', 'EXIT0_MID_TURN')
+        await waitFor(() => evs1.some((e) => e.kind === 'exited'), 4_000, 'exit0 mid turn')
+        const end1 = evs1.find((e) => e.kind === 'turn_ended') as Extract<SessionEventDraft, { kind: 'turn_ended' }>
+        assert.equal(end1.outcome.kind, 'failed')
+        if (end1.outcome.kind === 'failed') {
+          assert.match(end1.outcome.reason, /exited \(0\) before completing the turn/i)
+        }
+        assert.equal(s1.state(), 'closed')
+
+        // Recovery: opening again spawns a fresh host process and completes normally
+        const s2 = await adapter.open({ sessionId: 'ses-exit0-2', cwd: dir, engineRef: s1.engineRef() })
+        const evs2: SessionEventDraft[] = []
+        s2.onEvent((e) => evs2.push(e))
+        await s2.prompt('in-recover', 'HELLO_OK')
+        await waitFor(() => evs2.some((e) => e.kind === 'turn_ended'), 4_000, 'recovered turn')
+        const end2 = evs2.find((e) => e.kind === 'turn_ended') as Extract<SessionEventDraft, { kind: 'turn_ended' }>
+        assert.equal(end2.outcome.kind, 'completed')
+      } finally {
+        await adapter.dispose()
+      }
+    }
+
+    // 6. Hung child closes stdout without exiting: grace timer must reap the orphan and surface stderr!
+    {
+      const { evs } = await runScenario('CLOSE_STDOUT_AND_HANG', { exitGraceMs: 250, directSpawn: true })
+      const end = evs.find((e) => e.kind === 'turn_ended') as Extract<SessionEventDraft, { kind: 'turn_ended' }>
+      assert.equal(end.outcome.kind, 'failed')
+      if (end.outcome.kind === 'failed') {
+        assert.match(end.outcome.reason, /process did not exit; terminated/i)
+        assert.match(end.outcome.reason, /shutting down stdout only/i)
+      }
+      const { readFileSync } = await import('node:fs')
+      const hungPid = Number(readFileSync(pidFile, 'utf8').trim())
+      assert.ok(Number.isInteger(hungPid) && hungPid > 1)
+      await waitFor(() => {
+        try { process.kill(hungPid, 0); return false } catch { return true }
+      }, 3_000, 'hung child reaped')
+    }
+
+    // 7. Malformed non-array plan.entries notification must not break the peer
+    {
+      const { evs } = await runScenario('MALFORMED_NOTICES')
+      const end = evs.find((e) => e.kind === 'turn_ended') as Extract<SessionEventDraft, { kind: 'turn_ended' }>
+      assert.equal(end.outcome.kind, 'completed')
+    }
+
+    // 8. Standalone AcpJsonRpcPeer: onClose MUST fire AFTER final EOF-flushed response microtask settles
+    {
+      const fromAgent = new PassThrough()
+      const toAgent = new PassThrough()
+      const seqLog: string[] = []
+      const peer = new AcpJsonRpcPeer(fromAgent, toAgent, {
+        onClose: (err) => seqLog.push(`close:${err.message}`),
+      })
+      const p = peer.request<{ stopReason: string }>('session/prompt', {}, { timeoutMs: null }).then((r) => {
+        seqLog.push(`resolved:${r.stopReason}`)
+        assert.equal(peer.closed, true, 'peer must already report closed while final response microtask settles')
+      })
+      fromAgent.end('{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}')
+      await p
+      await new Promise((r) => setTimeout(r, 20))
+      assert.deepEqual(seqLog, ['resolved:end_turn', 'close:ACP stdout closed'])
+    }
+
+    // 9. AcpJsonRpcPeer with resolveCloseError: stdin closing before stdout flushes final response still delivers response
+    {
+      const fromAgent = new PassThrough()
+      const toAgent = new PassThrough()
+      let releaseClose!: () => void
+      const closeGate = new Promise<void>((r) => { releaseClose = r })
+      const peer = new AcpJsonRpcPeer(fromAgent, toAgent, {}, {
+        resolveCloseError: async (err) => {
+          await closeGate
+          return err
+        },
+      })
+      const p = peer.request<{ stopReason: string }>('session/prompt', {}, { timeoutMs: null })
+      // stdin closes FIRST while stdout still has the final response in flight
+      toAgent.destroy()
+      await new Promise((r) => setTimeout(r, 15))
+      fromAgent.end('{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}\n')
+      releaseClose()
+      const res = await p
+      assert.deepEqual(res, { stopReason: 'end_turn' }, 'final response on stdout must still resolve even if stdin closed earlier')
+    }
+
+    // 10. Concurrent open() in flight must NOT be killed by an idle-reclaim timer or empty initialize catalog probe
+    {
+      const slowBin = join(dir, 'fake-acp-slow-open.mjs')
+      writeFileSync(
+        slowBin,
+        `#!/usr/bin/env node
+import { createInterface } from 'node:readline'
+const rl = createInterface({ input: process.stdin })
+const out = (m) => process.stdout.write(JSON.stringify(m) + '\\n')
+rl.on('line', (line) => {
+  const m = JSON.parse(line)
+  if (m.method === 'initialize') {
+    out({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } })
+    return
+  }
+  if (m.method === 'session/new') {
+    setTimeout(() => out({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'slow-s1' } }), 180)
+    return
+  }
+  if (m.method === 'session/prompt') {
+    out({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } })
+    return
+  }
+  if (m.id !== undefined) out({ jsonrpc: '2.0', id: m.id, error: { code: -32601, message: 'not found' } })
+})
+`,
+        'utf8',
+      )
+      chmodSync(slowBin, 0o755)
+      const slowAdapter = createAcpAdapter(
+        { command: slowBin },
+        {
+          idleReclaimMs: 60,
+          dialect: {
+            probeInitializeCatalog: async () => undefined,
+          },
+        },
+      )
+      try {
+        // Trigger open() (takes 180ms > 60ms idleReclaimMs) concurrently with catalog() (which sees 0 models & probeInitializeCatalog)
+        const openPromise = slowAdapter.open({ sessionId: 'ses-slow-open', cwd: dir })
+        await new Promise((r) => setTimeout(r, 20))
+        await slowAdapter.catalog!()
+        const s = await openPromise
+        assert.equal(s.state(), 'idle', 'in-flight open() must NOT be killed by concurrent empty catalog probe or short idleReclaimMs')
+        const evs: SessionEventDraft[] = []
+        s.onEvent((e) => evs.push(e))
+        await s.prompt('in-slow-ok', 'hello')
+        await waitFor(() => evs.some((e) => e.kind === 'turn_ended'), 4_000, 'slow open prompt')
+        assert.equal((evs.find((e) => e.kind === 'turn_ended') as Extract<SessionEventDraft, { kind: 'turn_ended' }>).outcome.kind, 'completed')
+        await s.close()
+      } finally {
+        await slowAdapter.dispose()
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

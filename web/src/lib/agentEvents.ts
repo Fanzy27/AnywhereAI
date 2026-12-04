@@ -169,6 +169,28 @@ export const isProcessNode = (n: TNode): n is Extract<TNode, { k: 'thought' | 't
  */
 export const QUIET_RUNTIME_NOTICE_CODES: ReadonlySet<string> = new Set(['E_DSH_UNKNOWN_EVENT', 'E_ACP_UNKNOWN_UPDATE'])
 
+/** True when an assistant message is an intentional silent-absorption marker (`[NO_REPLY]` / `[PASS]`). */
+export function isSilentNoReplyText(text: string): boolean {
+  const clean = text.trim().replace(/^`+|`+$/g, '').trim()
+  return /^\[(?:NO_REPLY|PASS)\]$/i.test(clean)
+}
+
+/** Finished turns that intentionally ended with `[NO_REPLY]` / `[PASS]` and produced no user-facing text. */
+export function silentTurnNumbers(nodes: readonly TNode[], turns: Transcript['turns'] = {}): Set<number> {
+  const hasSilent = new Set<number>()
+  const hasVisible = new Set<number>()
+  for (const n of nodes) {
+    if (n.k !== 'assistant' || !n.text.trim()) continue
+    if (isSilentNoReplyText(n.text)) hasSilent.add(n.turn)
+    else hasVisible.add(n.turn)
+  }
+  const out = new Set<number>()
+  for (const tNo of hasSilent) {
+    if (!hasVisible.has(tNo) && turns[tNo]?.endedAt !== undefined) out.add(tNo)
+  }
+  return out
+}
+
 /**
  * The assistant node that owns a turn's footer (token count, time, "mark as result") — i.e. the turn's FINAL answer.
  */
@@ -185,7 +207,7 @@ export function finalAnswerIds(nodes: TNode[], turns: Transcript['turns'] = {}):
   for (let i = nodes.length - 1; i >= 0; i--) {
     const n = nodes[i]!, turn = turnAt[i]!
     if (isProcessNode(n)) { blocked.add(turn); continue }
-    if (n.k === 'assistant' && n.text.trim()) {
+    if (n.k === 'assistant' && n.text.trim() && !isSilentNoReplyText(n.text)) {
       if (!blocked.has(turn) && !out.has(turn) && finished(turn)) out.set(turn, n.id)
       blocked.add(turn)          // an earlier sentence of the same turn is commentary, never the answer
     }

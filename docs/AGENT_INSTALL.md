@@ -107,7 +107,7 @@ Optional flags to append to `install-server.sh`:
 - Corporate intranet / private-network direct HTTP (no SSH `-L`, no VPN): `--intranet --advertise-host <reachable-host> --port 8787`
 - Personal NAT / mainland China VPS without 80/443: `--tunnel tailscale` (or `--tunnel cloudflare --public-url https://...` with `CLOUDFLARE_TUNNEL_TOKEN`)
 - Explicit China download mirror: `--mirror https://ghfast.top/`
-- Also install Playwright Chromium headless browser: `--with-browser`
+- Skip headless Chromium installation (installed by default for Chief's `browser_task`; only skip on minimal/air-gapped hosts): `--without-browser`
 
 Parse the final JSON line from stdout:
 ```json
@@ -119,7 +119,8 @@ Parse the final JSON line from stdout:
   "deepLink": "anywhereai://connect?url=https%3A%2F%2F203.0.113.10&code=XXXX-YYYY",
   "tlsMode": "ip-https",
   "chiefInstalled": true,
-  "chiefStatus": "awaiting_model"
+  "chiefStatus": "awaiting_model",
+  "browserReady": true
 }
 ```
 

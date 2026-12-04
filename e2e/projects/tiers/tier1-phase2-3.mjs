@@ -2416,11 +2416,13 @@ export function registerTests(registry) {
       await env.device.upsertSession('ses_beta_1', { cwd: '/work/beta', title: 'Refactor blog CSS' })
 
       const pageWrap = await env.openAppPage({ viewport: { width: 1440, height: 900 }, lang: 'zh', hash: '#/today' })
-      const widget = pageWrap.page.locator('.page-slot[data-active="on"] section.wb-widget[data-widget="projects"]')
+      const widget = pageWrap.page.locator('.page-slot[data-active="on"] [data-widget="projects"]')
       await widget.waitFor({ timeout: 10_000 })
       const wText = await widget.innerText()
-      assert.ok(wText.includes('Alpha') && wText.includes('PR #42 awaiting review') && wText.includes('MacBook'))
-      assert.ok(wText.includes('Beta') && wText.includes('Refactor blog CSS'))
+      assert.ok(wText.includes('Alpha') && wText.includes('找管家'))
+      assert.ok(wText.includes('Beta') && wText.includes('看会话'))
+      const alphaRowTitle = await widget.locator('.wb-proj-row-main', { hasText: 'Alpha' }).first().getAttribute('title')
+      assert.equal(alphaRowTitle, 'PR #42 awaiting review')
 
       await widget.getByRole('button', { name: /找管家/i }).first().click()
       await pageWrap.page.waitForFunction((sid) => window.location.hash.includes(sid), managedAlpha.botSessionId, { timeout: 10_000 })

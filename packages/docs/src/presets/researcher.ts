@@ -54,7 +54,7 @@ const readingEn = md('---', 'type: note', 'created: 2026-11-18', 'summary: Activ
 export const researcher: PackDef = {
   id: 'researcher',
   name: { zh: '研究者', en: 'Researcher' },
-  description: { zh: '课题与实验归项目，外部文献归知识库；首页突出本周截止、在读与顶层项目。', en: 'Research topics & experiments in Projects, external papers in Knowledge; home highlights deadlines, reading and top-level projects.' },
+  description: { zh: '课题与实验归项目，外部文献归知识库；首页突出日程、待办、项目推进与在读清单。', en: 'Research topics & experiments in Projects, external papers in Knowledge; home highlights schedule, to-dos, active projects, and reading list.' },
   persona: { zh: '写论文、做实验、追文献的人：研究生、博士后、研究员。', en: 'People who write papers, run experiments and follow the literature.' },
   nav: {
     zh: defaultNavText('zh', [{ dir: 'knowledge', label: '知识库', label_en: 'Knowledge', icon: 'book-open', order: 50, area: 'knowledge' }, LIFE_NAV_ENTRY]),

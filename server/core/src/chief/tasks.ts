@@ -167,4 +167,56 @@ export class TaskService {
       `UPDATE tasks SET session_ids = CASE WHEN session_ids ? $2::text THEN session_ids ELSE session_ids || to_jsonb($2::text) END,
               state = CASE WHEN state IN ('queued','paused','review','waiting_user','waiting_device') THEN 'running' ELSE state END, updated_at=$3 WHERE id=$1`, [id, sessionId, this.now()])
   }
+
+  /** Idempotently cancel/void a non-done task (e.g. duplicate, superseded, or orphan queued dispatch). */
+  async cancel(id: string, reason?: string): Promise<{ task: ReturnType<typeof rowToTask>; from: TaskState; alreadyTerminal: boolean }> {
+    const cur = await this.require(id)
+    if (cur.state === 'cancelled') return { task: cur, from: 'cancelled', alreadyTerminal: true }
+    if (cur.state === 'done') throw new ProtocolError('E_TODO_CLOSED', 'task is already done and cannot be cancelled', { taskId: id })
+    const cleanReason = typeof reason === 'string' && reason.trim() !== ''
+      ? scrubText(reason.trim()).text.slice(0, 2_000)
+      : null
+    const r = await this.db.query<TaskRow>(
+      `UPDATE tasks
+          SET state = 'cancelled',
+              result = COALESCE($2, result),
+              updated_at = $3
+        WHERE id = $1
+        RETURNING ${COLS}`,
+      [id, cleanReason, this.now()],
+    )
+    return { task: rowToTask(r.rows[0] as TaskRow), from: cur.state, alreadyTerminal: false }
+  }
+
+  /**
+   * Auto-heal orphan `queued` tasks that never bound to any session and are not awaiting a live proposal.
+   * Core has no background runner executing `queued` tasks, so unbound queued rows past `minAgeMs` are stale
+   * artifacts of interrupted/failed dispatches that would otherwise mislead Chief/Project Bots on the board.
+   */
+  async cleanupOrphanQueued(opts: { minAgeMs?: number | undefined; now?: number | undefined } = {}): Promise<number> {
+    const now = opts.now ?? this.now()
+    const minAgeMs = Math.max(0, opts.minAgeMs ?? 5 * 60_000)
+    const cutoff = now - minAgeMs
+    const r = await this.db.query<{ id: string }>(
+      `UPDATE tasks t
+          SET state = 'cancelled',
+              result = COALESCE(t.result, 'orphan_dispatch_cleanup'),
+              updated_at = $1
+        WHERE t.state = 'queued'
+          AND t.proposal_id IS NULL
+          AND (t.session_ids IS NULL OR jsonb_array_length(t.session_ids) = 0)
+          AND t.updated_at <= $2
+          AND NOT EXISTS (
+            SELECT 1 FROM sessions s
+             WHERE s.task_id = t.id AND s.state <> 'archived'
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM proposals p
+             WHERE p.task_id = t.id AND p.status IN ('pending', 'approved', 'dispatched', 'running')
+          )
+        RETURNING t.id`,
+      [now, cutoff],
+    )
+    return r.rowCount ?? r.rows.length
+  }
 }

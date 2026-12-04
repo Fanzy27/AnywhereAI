@@ -971,3 +971,32 @@ export function notificationDismissSpec(items: readonly ReminderFeedItem[]): Not
   }
   return { keys: [...keys], hashes: [...hashes] }
 }
+
+export interface DesktopArrivalCoordination {
+  /** Suppress the in-app arrival card below the top-right bell while the OS menu bar alert box owns arrival popups. */
+  suppressInAppArrival: boolean
+  /** Clear the renderer arrivalBanner after handing it off to the active OS menu bar alert host. */
+  dismissAfterTrayHandoff: boolean
+}
+
+/**
+ * Coordinate arrival popups between the in-app top-right notification bell and the Electron OS menu bar tray.
+ * The top-right bell trigger, badge, pulse, and popover always remain visible on Desktop; only the auto-popping
+ * arrival card yields to the menu bar alert box while menu bar alerts are active so the two never double-pop.
+ */
+export function resolveDesktopArrivalCoordination(input: {
+  hasBridge: boolean
+  trayStateLoaded: boolean
+  trayActive: boolean
+}): DesktopArrivalCoordination {
+  if (!input.hasBridge) {
+    return { suppressInAppArrival: false, dismissAfterTrayHandoff: false }
+  }
+  if (!input.trayStateLoaded) {
+    return { suppressInAppArrival: true, dismissAfterTrayHandoff: false }
+  }
+  return {
+    suppressInAppArrival: input.trayActive,
+    dismissAfterTrayHandoff: input.trayActive,
+  }
+}

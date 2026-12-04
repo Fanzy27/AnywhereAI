@@ -13,7 +13,7 @@
  *     display caps (`HOME_CAPS`) keep both desktop and phone calm and scannable.
  */
 import './today.css'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronRight as ChevronRightIc, House, Search } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { useStore } from '../../lib/store'
@@ -26,10 +26,10 @@ import { useActivePage } from '../../lib/active'
 import { useDocActiveViewing, useReportViewedTarget } from '../../features/notifications/reminderReadStore'
 import { NOW, currentTime, ymd } from '../../lib/clock'
 import { takeLegacyLayout } from '../../lib/workbench'
-import { WORKBENCH_PATH, WORKBENCH_MOBILE_PATH, defaultMobileWorkbenchText, defaultWorkbenchText, parseWorkbench, serializeWorkbench, soleWidget } from '../../lib/workbenchDoc'
+import { WORKBENCH_PATH, WORKBENCH_MOBILE_PATH, defaultMobileWorkbenchText, defaultWorkbenchText, extractSection, parseWorkbench, serializeWorkbench, soleWidget } from '../../lib/workbenchDoc'
 import { WidgetSchedule, WidgetTodos } from '../../widgets'
 import { IconButton, cx } from '../../ui'
-import { HomeCardView, useHomeCtx } from './Cards'
+import { HomeCardView, useDocLookup, useHomeCtx } from './Cards'
 import { StarterChecklist } from './StarterChecklist'
 import { HOME_CAPS, buildWeekStrip, classifyHomeCards, type WeekStripDay } from './todayModel'
 
@@ -150,9 +150,20 @@ function TodayPageInner({ go }: PageProps) {
   const layout = parsed.layout
   const docError = parsed.errors[0]
 
+  const { find, bodyOf } = useDocLookup()
+  const resolveEmbed = useCallback((target: string, section?: string) => {
+    const node = find(target)
+    if (!node) return null
+    const body = bodyOf(node.path)
+    if (body === undefined) return null
+    const got = extractSection(body, section)
+    if (!got) return null
+    return { found: true, text: got.text }
+  }, [find, bodyOf])
+
   const classified = useMemo(
-    () => classifyHomeCards(layout, lang, t('home.focus.other')),
-    [layout, lang, t],
+    () => classifyHomeCards(layout, lang, t('home.focus.other'), { resolveEmbed }),
+    [layout, lang, t, resolveEmbed],
   )
 
   // one-off: move the old demo localStorage layout into the document (demo mode only; in live mode the hub owns system/home)

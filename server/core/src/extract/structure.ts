@@ -416,7 +416,7 @@ export function vaultOverviewText(s: DocStructure, opts: VaultOverviewOpts = {})
   }
 
   // 1. Directory structure & purpose
-  lines.push('目录与用途：')
+  lines.push('目录与用途（仅标有「有AGENTS.md」的目录存在子指南，其余目录无子 AGENTS.md）：')
   for (const dir of s.dirs) {
     const flags = [
       dir.docCount > 0 ? `${String(dir.docCount)}篇` : '空',
@@ -428,7 +428,7 @@ export function vaultOverviewText(s: DocStructure, opts: VaultOverviewOpts = {})
 
   // 2. Todo documents & currently recorded open items
   if (s.todoDocs.length > 0) {
-    lines.push('待办文档（可追加 `- [ ]` 行）与已记未完成事项：')
+    lines.push('待办文档与已记未完成事项：')
     const maxSamples = compact ? 3 : 5
     for (const t of s.todoDocs.slice(0, 12)) {
       const rev = includeRevisions ? ` (rev ${String(t.revision)})` : ''

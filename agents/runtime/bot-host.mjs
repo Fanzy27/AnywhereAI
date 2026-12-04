@@ -1128,6 +1128,27 @@ export function sanitizeRuntimeBridgeText(text) {
     .replace(/\bDS Bot\b/g, 'AnywhereAI')
 }
 
+/** True when an assistant reply is the intentional silent-absorption marker (`[NO_REPLY]` / `[PASS]`). */
+export function isSilentNoReplyText(text) {
+  if (typeof text !== 'string') return false
+  const clean = text.trim().replace(/^`+|`+$/g, '').trim()
+  return /^\[(?:NO_REPLY|PASS)\]$/i.test(clean)
+}
+
+/** True for a DS-Bot `[Reply from ...]` relay whose body is strictly `[NO_REPLY]` / `[PASS]`. */
+export function isSilentBotReplyMessage(message) {
+  if (!message || typeof message !== 'object' || message.role !== 'user') return false
+  if (message.source?.kind !== 'bot' || message.source?.roomId) return false
+  const raw = extractMessageText(message).trim()
+  if (raw === '') return false
+  const isReplyRole = message.source?.role === 'reply'
+  const isRelayReply = message.source?.form === 'relay' && raw.startsWith('[Reply from ')
+  if (!isReplyRole && !isRelayReply) return false
+  const nl = raw.indexOf('\n')
+  const body = nl >= 0 && raw.startsWith('[Reply from ') ? raw.slice(nl + 1).trim() : raw
+  return isSilentNoReplyText(body)
+}
+
 /** True for DS-Bot's automatic profile/instructions update notice (`source.kind === 'bot'`, `source.role === 'update'`). */
 export function isBotProfileUpdateMessage(message) {
   return Boolean(
@@ -1205,10 +1226,16 @@ export function installBotRuntimeMessageFilter({
 
   const listener = async (payload, next) => {
     const incoming = Array.isArray(payload?.messages) ? payload.messages : []
+    const silentReplies = incoming.filter(isSilentBotReplyMessage)
     const updates = typeof resolveUpdate === 'function' ? incoming.filter(isBotProfileUpdateMessage) : []
 
     const decisions = new Map()
     const decisionsByExchangeId = new Map()
+    for (const orig of silentReplies) {
+      decisions.set(orig, { action: 'suppress' })
+      const exId = typeof orig.source?.exchangeId === 'string' && orig.source.exchangeId !== '' ? orig.source.exchangeId : ''
+      if (exId) decisionsByExchangeId.set(exId, { action: 'suppress' })
+    }
     for (const orig of updates) {
       const resolved = await resolveUpdate({
         agent: payload.agent,
@@ -1226,6 +1253,7 @@ export function installBotRuntimeMessageFilter({
     const actionFor = (msg) => {
       const direct = decisions.get(msg)
       if (direct) return direct
+      if (isSilentBotReplyMessage(msg)) return { action: 'suppress' }
       if (isBotProfileUpdateMessage(msg)) {
         const exId = typeof msg.source?.exchangeId === 'string' && msg.source.exchangeId !== '' ? msg.source.exchangeId : ''
         if (exId) return decisionsByExchangeId.get(exId)
@@ -1233,8 +1261,8 @@ export function installBotRuntimeMessageFilter({
       return undefined
     }
 
-    if (updates.length > 0 && incoming.every((msg) => actionFor(msg)?.action === 'suppress')) {
-      for (const orig of updates) discardForResume(payload.agent, orig)
+    if ((updates.length > 0 || silentReplies.length > 0) && incoming.every((msg) => actionFor(msg)?.action === 'suppress')) {
+      for (const orig of [...silentReplies, ...updates]) discardForResume(payload.agent, orig)
       return { kind: 'enter', messages: [] }
     }
 

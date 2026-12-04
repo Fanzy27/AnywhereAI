@@ -7,7 +7,8 @@ import { PageActiveProvider } from './lib/active'
 import { onIdle } from './lib/cache'
 import { usePrefs } from './pages/settings/prefs'
 import { useT } from './lib/i18n'
-import { Button } from './ui'
+import { Button, Toasts } from './ui'
+import { useStore } from './lib/store'
 import { subscribeWorkerDrawer } from './lib/api/reports'
 import { isNativeApp, kind } from './lib/native'
 import { subscribePendingConnectCode } from './lib/api/join'
@@ -27,6 +28,11 @@ function ReportWorkerDrawerHost({ go }: { go: PageProps['go'] }) {
       <ReportWorkerDrawer go={go} />
     </Suspense>
   )
+}
+
+function OnboardingToasts() {
+  const { toasts, dismissToast } = useStore()
+  return <Toasts items={toasts} onDismiss={dismissToast} />
 }
 
 export type { PageProps }
@@ -137,9 +143,9 @@ export function App() {
 
   if (!prefs.onboardingDone) {
     const phoneShell = typeof window !== 'undefined' && (Boolean(window.Capacitor?.isNativePlatform?.()) || (typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) && !window.aaNative))
-    if (phoneShell) return <Suspense fallback={<div className="first-run-paused" aria-busy="true">AnywhereAI</div>}><MobileFirstRun go={go} /></Suspense>
+    if (phoneShell) return <><Suspense fallback={<div className="first-run-paused" aria-busy="true">AnywhereAI</div>}><MobileFirstRun go={go} /></Suspense><OnboardingToasts /></>
     if (setupPaused) return <div className="first-run-paused"><h1>{t('first.paused')}</h1><p>{t('first.paused.sub')}</p><Button variant="primary" onClick={() => setSetupPaused(false)}>{t('first.continue')}</Button></div>
-    return <Suspense fallback={<div className="first-run-paused" aria-busy="true">AnywhereAI</div>}><FirstRun go={go} onPause={() => setSetupPaused(true)} /></Suspense>
+    return <><Suspense fallback={<div className="first-run-paused" aria-busy="true">AnywhereAI</div>}><FirstRun go={go} onPause={() => setSetupPaused(true)} /></Suspense><OnboardingToasts /></>
   }
   return (
     <>

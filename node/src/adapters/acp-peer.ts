@@ -52,6 +52,13 @@ export interface AcpPeerOptions {
   maxQueuedWriteBytes?: number
   requestTimeoutMs?: number
   maxPendingRequests?: number
+  /**
+   * Optional hook invoked when `stdout`/`stdin` closes or errors before an explicit `close()`.
+   * Lets a process host wait briefly for child `close`/`exit` + stderr drain and flush microtasks
+   * so pending requests and `onClose` receive the authoritative exit code, signal, and stderr
+   * instead of a racing generic `"ACP stdout closed"`.
+   */
+  resolveCloseError?: (streamError: Error) => Promise<Error>
 }
 
 interface PendingOutgoing {
@@ -171,11 +178,15 @@ export class AcpJsonRpcPeer {
   private readonly maxQueuedWriteBytes: number
   private readonly defaultTimeoutMs: number
   private readonly maxPendingRequests: number
+  private readonly resolveCloseError: ((streamError: Error) => Promise<Error>) | undefined
 
   private readonly pending = new Map<number, PendingOutgoing>()
   private readonly incomingControllers = new Map<string | number, AbortController>()
   private nextId = 1
   private terminalError: Error | undefined
+  private closing = false
+  private closingError: Error | undefined
+  private settledInTick = false
 
   // Incremental line framer state
   private lineChunks: Buffer[] = []
@@ -196,22 +207,25 @@ export class AcpJsonRpcPeer {
     this.maxQueuedWriteBytes = opts.maxQueuedWriteBytes ?? ACP_DEFAULT_MAX_QUEUED_WRITE_BYTES
     this.defaultTimeoutMs = opts.requestTimeoutMs ?? ACP_DEFAULT_REQUEST_TIMEOUT_MS
     this.maxPendingRequests = opts.maxPendingRequests ?? ACP_DEFAULT_MAX_PENDING_REQUESTS
+    this.resolveCloseError = opts.resolveCloseError
 
     input.on('data', this.onData)
     input.on('end', this.onInputEnd)
     input.on('close', this.onInputEnd)
-    input.on('error', this.onStreamError)
+    input.on('error', this.onInputError)
     output.on('drain', this.onDrain)
-    output.on('error', this.onStreamError)
+    output.on('error', this.onOutputError)
     output.on('close', this.onOutputClose)
   }
 
   get closed(): boolean {
-    return this.terminalError !== undefined
+    return this.terminalError !== undefined || this.closing
   }
 
   request<T = unknown>(method: string, params?: unknown, opts: { timeoutMs?: number | null; sendCancelOnTimeout?: boolean } = {}): Promise<T> {
-    if (this.terminalError) return Promise.reject(this.terminalError)
+    if (this.terminalError || this.closing) {
+      return Promise.reject(this.terminalError ?? this.closingError ?? new AcpConnectionClosedError())
+    }
     if (this.pending.size >= this.maxPendingRequests) {
       return Promise.reject(new Error('ACP pending request capacity exceeded'))
     }
@@ -239,21 +253,58 @@ export class AcpJsonRpcPeer {
   }
 
   notify(method: string, params?: unknown): void {
-    if (this.terminalError) return
+    if (this.terminalError || this.closing) return
     this.enqueueWrite({ jsonrpc: '2.0', method, ...(params !== undefined ? { params } : {}) })
+  }
+
+  private detachInput(): void {
+    this.input.off('data', this.onData)
+    this.input.off('end', this.onInputEnd)
+    this.input.off('close', this.onInputEnd)
+    this.input.off('error', this.onInputError)
+  }
+
+  private detachOutput(): void {
+    this.output.off('drain', this.onDrain)
+    this.output.off('error', this.onOutputError)
+    this.output.off('close', this.onOutputClose)
+    this.writeQueue.length = 0
+    this.queuedBytes = 0
+    this.waitingDrain = false
+  }
+
+  private beginStreamClose(err: Error, opts: { keepInputOpen?: boolean; deferMicrotask?: boolean } = {}): void {
+    if (this.terminalError || this.closing) return
+    if (this.resolveCloseError) {
+      this.closing = true
+      this.closingError = err
+      this.detachOutput()
+      if (!opts.keepInputOpen) this.detachInput()
+      void Promise.resolve(this.resolveCloseError(err)).then(
+        (finalErr) => this.close(finalErr ?? err),
+        () => this.close(err),
+      )
+      return
+    }
+    if (opts.deferMicrotask) {
+      this.closing = true
+      this.closingError = err
+      this.detachOutput()
+      if (!opts.keepInputOpen) this.detachInput()
+      queueMicrotask(() => this.close(err))
+      return
+    }
+    this.close(err)
   }
 
   close(reason?: Error): void {
     if (this.terminalError) return
     const err = reason ?? new AcpConnectionClosedError()
     this.terminalError = err
-    this.input.off('data', this.onData)
-    this.input.off('end', this.onInputEnd)
-    this.input.off('close', this.onInputEnd)
-    this.input.off('error', this.onStreamError)
-    this.output.off('drain', this.onDrain)
-    this.output.off('error', this.onStreamError)
-    this.output.off('close', this.onOutputClose)
+    this.closing = false
+    this.closingError = undefined
+    this.detachInput()
+    this.detachOutput()
 
     for (const entry of this.pending.values()) {
       if (entry.timer) clearTimeout(entry.timer)
@@ -262,13 +313,11 @@ export class AcpJsonRpcPeer {
     this.pending.clear()
     for (const ac of this.incomingControllers.values()) ac.abort(err)
     this.incomingControllers.clear()
-    this.writeQueue.length = 0
-    this.queuedBytes = 0
     this.handlers.onClose?.(err)
   }
 
   private enqueueWrite(msg: Record<string, unknown>): void {
-    if (this.terminalError) return
+    if (this.terminalError || this.closing) return
     const line = `${JSON.stringify(msg)}\n`
     const bytes = Buffer.byteLength(line, 'utf8')
     if (this.queuedBytes + bytes > this.maxQueuedWriteBytes) {
@@ -280,7 +329,7 @@ export class AcpJsonRpcPeer {
         const ok = this.output.write(line, 'utf8')
         if (!ok) this.waitingDrain = true
       } catch (err) {
-        this.close(err instanceof Error ? err : new Error(String(err)))
+        this.beginStreamClose(err instanceof Error ? err : new Error(String(err)), { keepInputOpen: true })
       }
       return
     }
@@ -290,7 +339,7 @@ export class AcpJsonRpcPeer {
 
   private readonly onDrain = (): void => {
     this.waitingDrain = false
-    while (this.writeQueue.length > 0 && !this.terminalError) {
+    while (this.writeQueue.length > 0 && !this.terminalError && !this.closing) {
       const next = this.writeQueue.shift()!
       this.queuedBytes -= Buffer.byteLength(next, 'utf8')
       try {
@@ -300,7 +349,7 @@ export class AcpJsonRpcPeer {
           return
         }
       } catch (err) {
-        this.close(err instanceof Error ? err : new Error(String(err)))
+        this.beginStreamClose(err instanceof Error ? err : new Error(String(err)), { keepInputOpen: true })
         return
       }
     }
@@ -405,6 +454,10 @@ export class AcpJsonRpcPeer {
       if (!entry) return
       this.pending.delete(id)
       if (entry.timer) clearTimeout(entry.timer)
+      if (!this.settledInTick) {
+        this.settledInTick = true
+        queueMicrotask(() => { this.settledInTick = false })
+      }
       if (msg['error'] !== undefined && msg['error'] !== null) {
         const e = msg['error'] as { code?: unknown; message?: unknown; data?: unknown }
         entry.reject(new AcpRpcError(
@@ -434,7 +487,11 @@ export class AcpJsonRpcPeer {
         }
         return
       }
-      this.handlers.onNotification?.(method, msg['params'])
+      try {
+        this.handlers.onNotification?.(method, msg['params'])
+      } catch {
+        // Isolate malformed agent notification frames so the NDJSON reader loop stays healthy
+      }
       return
     }
 
@@ -451,13 +508,13 @@ export class AcpJsonRpcPeer {
       .then(() => handler(method, msg['params'], { id: reqId, signal: ac.signal }))
       .then((result) => {
         this.incomingControllers.delete(reqId)
-        if (!this.terminalError) {
+        if (!this.terminalError && !this.closing) {
           this.enqueueWrite({ jsonrpc: '2.0', id: reqId, result: result === undefined ? null : result })
         }
       })
       .catch((err: unknown) => {
         this.incomingControllers.delete(reqId)
-        if (this.terminalError) return
+        if (this.terminalError || this.closing) return
         const code = err instanceof AcpRpcError
           ? err.code
           : (err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'number')
@@ -481,14 +538,23 @@ export class AcpJsonRpcPeer {
         if (raw) this.handleLine(raw)
       }
     }
-    this.close(new AcpConnectionClosedError('ACP stdout closed'))
+    this.detachInput()
+    if (!this.closing) {
+      this.beginStreamClose(new AcpConnectionClosedError('ACP stdout closed'), { deferMicrotask: this.settledInTick })
+    }
   }
 
   private readonly onOutputClose = (): void => {
-    this.close(new AcpConnectionClosedError('ACP stdin closed'))
+    this.detachOutput()
+    this.beginStreamClose(new AcpConnectionClosedError('ACP stdin closed'), { keepInputOpen: true })
   }
 
-  private readonly onStreamError = (err: Error): void => {
-    this.close(err)
+  private readonly onInputError = (err: Error): void => {
+    this.beginStreamClose(err)
+  }
+
+  private readonly onOutputError = (err: Error): void => {
+    this.detachOutput()
+    this.beginStreamClose(err, { keepInputOpen: true })
   }
 }

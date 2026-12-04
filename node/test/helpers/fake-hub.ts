@@ -28,6 +28,8 @@ export class FakeHub {
   dropCorePing = false
   /** Simulate a stalled `core.hello` handshake on the next connection (never replies to `core.hello`). */
   holdNextHello = false
+  /** Fail upcoming `core.hello` calls in FIFO order with these protocol error codes (for transient auth resilience tests). */
+  failNextHellosWith: Array<Parameters<typeof makeError>[0]> = []
   /** Count of `core.ping` requests received by the hub. */
   corePingCalls = 0
   /** Fail the next `core.events.append` once with this protocol error code (for retry tests). */
@@ -78,6 +80,11 @@ export class FakeHub {
           reply({ selectedVersion: '1.0', deviceId, deviceToken: token, tokenId: 't1', issuedAt: Date.now() }); return
         }
         case 'core.hello': {
+          if (this.failNextHellosWith.length > 0) {
+            const code = this.failNextHellosWith.shift()!
+            fail(code, 'injected hello error')
+            return
+          }
           const deviceId = this.tokens.get(params.deviceToken)
           if (deviceId === undefined) { fail('E_TOKEN_REVOKED', 'revoked'); return }
           if (this.holdNextHello) {

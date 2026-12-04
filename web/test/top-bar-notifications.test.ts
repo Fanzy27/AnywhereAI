@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import {
   buildDemoReminderFeed,
   buildLiveReminderFeed,
@@ -15,6 +17,7 @@ import {
   notificationTargetHash,
   parseHashTarget,
   pruneTimestampMap,
+  resolveDesktopArrivalCoordination,
   resolveNotificationTarget,
   type ReminderFeedItem,
   type ReminderSource,
@@ -530,4 +533,35 @@ test('mergeReadMaps unions local and server read receipts keeping the newest tim
   assert.equal(merged['inbox:s1:r1'], now - 1_000)
   assert.equal(merged['ext:prop:p1'], now - 2_000)
   assert.equal(merged['ext:cand:c1'], now - 500)
+})
+
+test('resolveDesktopArrivalCoordination keeps top-right bell active on Desktop while preventing double-pop with active menu bar alerts', () => {
+  // Web / mobile: no tray bridge -> always show in-app arrival card, never dismiss for tray.
+  assert.deepEqual(
+    resolveDesktopArrivalCoordination({ hasBridge: false, trayStateLoaded: false, trayActive: false }),
+    { suppressInAppArrival: false, dismissAfterTrayHandoff: false },
+  )
+
+  // Desktop cold boot before getState() resolves -> defer showing arrival card to prevent 1-frame flash, but keep banner until known.
+  assert.deepEqual(
+    resolveDesktopArrivalCoordination({ hasBridge: true, trayStateLoaded: false, trayActive: false }),
+    { suppressInAppArrival: true, dismissAfterTrayHandoff: false },
+  )
+
+  // Desktop with OS menu bar alerts active -> menu bar alert owns popup; suppress in-app arrival card & clear after handoff.
+  assert.deepEqual(
+    resolveDesktopArrivalCoordination({ hasBridge: true, trayStateLoaded: true, trayActive: true }),
+    { suppressInAppArrival: true, dismissAfterTrayHandoff: true },
+  )
+
+  // Desktop with OS menu bar alerts off or paused by Desktop Pet -> in-app top-right bell shows arrival card.
+  assert.deepEqual(
+    resolveDesktopArrivalCoordination({ hasBridge: true, trayStateLoaded: true, trayActive: false }),
+    { suppressInAppArrival: false, dismissAfterTrayHandoff: false },
+  )
+
+  // Regression guard: Shell must never hide TopBarNotifications on Desktop (`window.aaNative`).
+  const shellSrc = readFileSync(fileURLToPath(new URL('../src/shell/Shell.tsx', import.meta.url)), 'utf8')
+  assert.doesNotMatch(shellSrc, /showNotifications=\{!isDesktopApp\}/, 'Desktop Shell must render the top-right notification bell')
+  assert.match(shellSrc, /<TopBarNotifications[\s\S]*?suppressArrival=\{suppressArrival\}/, 'TopStrip must render TopBarNotifications with coordinated suppressArrival')
 })

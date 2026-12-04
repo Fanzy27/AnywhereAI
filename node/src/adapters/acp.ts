@@ -45,11 +45,12 @@ import {
   parseLineModelListing,
   probeAcpAuthStatus,
   specFromCustomAcp,
+  stripAnsiAndSpinner,
   type AcpAgentSpec,
   type AcpDialectHooks,
   type CustomAcpAgentConfig,
 } from './acp-dialects.ts'
-import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
+import { parseSpawnFailureLine, spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
 import { finalizeImportedEvents, normalizeImportedCwd, sanitizeImportedEvent } from '../discovery/transcript-import.ts'
 import type {
@@ -108,6 +109,21 @@ export function buildAcpPromptBlocks(
 
 const CATALOG_CACHE_TTL_MS = 5 * 60_000
 const DEFAULT_IDLE_RECLAIM_MS = 10 * 60_000
+/** How long to wait for child `close`/`exit` + stderr drain after `stdout`/`stdin` closes before force-reaping. */
+const DEFAULT_EXIT_GRACE_MS = 1_500
+/** Short wait after `exit` for `close` so buffered stderr chunks finish draining even if a grandchild leaked an fd. */
+const POST_EXIT_CLOSE_WAIT_MS = 250
+
+function formatAcpStderrTail(raw: string): string {
+  const cleaned = stripAnsiAndSpinner(raw)
+    .split(/\r?\n/)
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim().length > 0)
+    .join('\n')
+    .trim()
+  if (!cleaned) return ''
+  return cleaned.length > 1_000 ? cleaned.slice(-1_000) : cleaned
+}
 
 const kindOf = (k: unknown): 'allow_once' | 'allow_always' | 'deny' =>
   k === 'allow_once' ? 'allow_once' : k === 'allow_always' ? 'allow_always' : 'deny'
@@ -520,13 +536,15 @@ class AcpSession implements AdapterSession {
   planMode = false
   turnEpoch = 0
   requestSeq = 0
+  readonly ownerProc: SupervisedProcess | undefined
   private idleTimer: ReturnType<typeof setTimeout> | undefined
   private readonly host: AcpHost
 
-  constructor(sessionId: string, host: AcpHost) {
+  constructor(sessionId: string, host: AcpHost, ownerProc?: SupervisedProcess) {
     this.sessionId = sessionId
     this.emitter = new DraftEmitter(sessionId, Date.now, { bufferEarly: true })
     this.host = host
+    this.ownerProc = ownerProc
   }
 
   cancelIdle(): void {
@@ -599,7 +617,7 @@ class AcpSession implements AdapterSession {
         this.calls.clear()
         this.toolCallDescriptions.clear()
         this.turnTailText = ''
-        const reason = e instanceof Error ? e.message : String(e)
+        const reason = clampChars(e instanceof Error ? e.message : String(e), 8_000)
         this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'failed', failure: classifyFailure(reason), reason } })
         this.scheduleIdle()
       },
@@ -752,6 +770,8 @@ export interface AcpAdapterOptions {
   remote?: RemoteSpawnTransport
   /** Reclaim idle ACP host process after this many ms with zero open sessions (0 disables; default 10 min). */
   idleReclaimMs?: number
+  /** Grace window (ms) to wait for child exit/close + stderr drain after stdout/stdin EOF before force-reaping (default 1500 ms). */
+  exitGraceMs?: number
   /** Default working directory for host launch / catalog probes. */
   defaultCwd?: string
 }
@@ -787,6 +807,7 @@ class AcpHost {
   private ownershipHandle: OwnershipHandle | undefined
   private rpc: AcpJsonRpcPeer | undefined
   private starting: Promise<AcpJsonRpcPeer> | undefined
+  private markActiveExplicitClose: (() => void) | undefined
   private idleTimer: ReturnType<typeof setTimeout> | undefined
   private catalogProbedAt = 0
   private catalogProbing: Promise<void> | undefined
@@ -794,6 +815,7 @@ class AcpHost {
   private sessionProbing: Promise<void> | undefined
   private lastLocalBin: string | undefined
   private lastRemoteBin: string | undefined
+  openingCount = 0
   readonly sessions = new Set<AcpSession>()
   readonly historyCaptures = new Map<string, HistoryCapture>()
   readonly historyCache = new Map<string, CachedHistoryCapture>()
@@ -826,6 +848,18 @@ class AcpHost {
     return this.rpc
   }
 
+  currentProc(): SupervisedProcess | undefined {
+    return this.proc
+  }
+
+  hasActiveWork(): boolean {
+    return this.sessions.size > 0
+      || this.openingCount > 0
+      || this.historyCaptures.size > 0
+      || this.sideAskCaptures.size > 0
+      || this.commandProbeCaptures.size > 0
+  }
+
   sessionIdleReclaimMs(): number {
     return this.opts.idleReclaimMs ?? DEFAULT_IDLE_RECLAIM_MS
   }
@@ -841,11 +875,11 @@ class AcpHost {
     this.cancelIdleReclaim()
     const ms = this.opts.idleReclaimMs ?? DEFAULT_IDLE_RECLAIM_MS
     if (ms <= 0) return
-    if (this.sessions.size > 0 || this.historyCaptures.size > 0 || this.sideAskCaptures.size > 0 || this.commandProbeCaptures.size > 0) return
+    if (this.hasActiveWork()) return
     if (!this.proc) return
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined
-      if (this.sessions.size === 0 && this.historyCaptures.size === 0 && this.sideAskCaptures.size === 0 && this.commandProbeCaptures.size === 0) {
+      if (!this.hasActiveWork()) {
         void this.close()
       }
     }, ms)
@@ -915,13 +949,15 @@ class AcpHost {
       })
     }
     this.proc = proc
+    let ownHandle: OwnershipHandle | undefined
     if (this.opts.ownership) {
       void proc.pgid.then((pgid) => {
-        if (pgid && this.proc === proc) {
-          this.ownershipHandle = this.opts.ownership!.register({
+        if (pgid && this.proc === proc && !explicitClose && !goneRan) {
+          ownHandle = this.opts.ownership!.register({
             pgid,
             agentId: this.opts.dialectId ?? 'acp',
           })
+          this.ownershipHandle = ownHandle
         }
       })
     }
@@ -932,20 +968,129 @@ class AcpHost {
       await proc.stop({ immediate: true }).catch(() => undefined)
       throw new Error('ACP child process missing stdio pipes')
     }
+    // Keep harmless error absorbers attached so late EPIPE/stream errors after peer detach never become uncaught.
+    stdout.on('error', () => {})
+    stdin.on('error', () => {})
     let stderrTail = ''
     proc.child.stderr?.setEncoding('utf8')
     proc.child.stderr?.on('data', (chunk: string) => {
-      stderrTail = (stderrTail + chunk).slice(-4_096)
+      stderrTail = (stderrTail + chunk).slice(-8_192)
     })
 
+    interface ExitInfo {
+      error: Error
+      code: number | null
+      signal: NodeJS.Signals | null
+      stderr: string
+    }
+
+    let explicitClose = false
+    let goneRan = false
+    let exitSettled = false
+    let exitCode: number | null = null
+    let exitSignal: NodeJS.Signals | null = null
+    let spawnError: Error | undefined
+    let closeResolved = false
+    let resolveExitWait: (() => void) | undefined
+    let postExitTimer: ReturnType<typeof setTimeout> | undefined
+    let lastExitInfo: ExitInfo | undefined
+    const exitClosed = new Promise<void>((resolve) => { resolveExitWait = resolve })
+
+    const markExitClosed = (): void => {
+      if (postExitTimer !== undefined) {
+        clearTimeout(postExitTimer)
+        postExitTimer = undefined
+      }
+      if (!closeResolved) {
+        closeResolved = true
+        resolveExitWait?.()
+      }
+    }
+
+    const markExplicitClose = (): void => {
+      explicitClose = true
+      markExitClosed()
+    }
+    this.markActiveExplicitClose = markExplicitClose
+
+    const buildExitError = (fallbackStreamError?: Error): ExitInfo => {
+      const cleanStderr = formatAcpStderrTail(stderrTail)
+      const spawnFailure = cleanStderr
+        .split('\n')
+        .map((line) => parseSpawnFailureLine(line))
+        .find((parsed) => parsed !== null)
+      if (spawnFailure) {
+        return {
+          error: new Error(`ACP agent failed to start (${spawnFailure.code}): ${spawnFailure.message}`),
+          code: exitCode,
+          signal: exitSignal,
+          stderr: cleanStderr,
+        }
+      }
+      if (spawnError) {
+        return {
+          error: new Error(`ACP agent could not start: ${spawnError.message}`),
+          code: exitCode,
+          signal: exitSignal,
+          stderr: cleanStderr,
+        }
+      }
+      const detail = cleanStderr ? `: ${cleanStderr}` : ''
+      if (exitSettled) {
+        if (exitSignal) {
+          const hint = exitSignal === 'SIGKILL' ? ' (possibly out of memory or killed externally)' : ''
+          return {
+            error: new Error(`ACP agent terminated by ${exitSignal}${hint}${detail}`),
+            code: exitCode,
+            signal: exitSignal,
+            stderr: cleanStderr,
+          }
+        }
+        return {
+          error: new Error(`ACP agent exited${exitCode === null ? '' : ` (${String(exitCode)})`}${detail}`),
+          code: exitCode,
+          signal: null,
+          stderr: cleanStderr,
+        }
+      }
+      // Stream closed while the process is still alive: actively reap it so it does not leak as an orphan.
+      void proc.stop({ immediate: true }).catch(() => undefined)
+      const baseMsg = fallbackStreamError?.message || 'ACP stdout closed'
+      return {
+        error: new Error(`${baseMsg} (process did not exit; terminated)${detail}`),
+        code: null,
+        signal: null,
+        stderr: cleanStderr,
+      }
+    }
+
     const gone = (error: Error): void => {
-      if (this.proc !== proc) return
-      this.cancelIdleReclaim()
-      this.proc = undefined
-      this.rpc = undefined
-      this.ownershipHandle?.remove()
-      this.ownershipHandle = undefined
+      if (explicitClose || goneRan) return
+      goneRan = true
+      if (this.proc === proc) {
+        this.cancelIdleReclaim()
+        this.proc = undefined
+        this.rpc = undefined
+        if (this.markActiveExplicitClose === markExplicitClose) this.markActiveExplicitClose = undefined
+      }
+      if (ownHandle) {
+        ownHandle.remove()
+        if (this.ownershipHandle === ownHandle) this.ownershipHandle = undefined
+        ownHandle = undefined
+      }
+
+      const info = lastExitInfo ?? buildExitError(error)
+      const rawReason = info.error.message || error.message
+      const stderrClass = info.stderr ? classifyFailure(info.stderr) : 'unknown'
+      const msgClass = classifyFailure(rawReason)
+      const failureClass = stderrClass !== 'unknown'
+        ? stderrClass
+        : msgClass !== 'unknown'
+          ? msgClass
+          : 'runtime_exited'
+
       for (const s of [...this.sessions]) {
+        if (s.ownerProc !== undefined && s.ownerProc !== proc) continue
         s.cancelIdle()
         const wasRunning = s.running
         s.dead = true
@@ -959,32 +1104,102 @@ class AcpHost {
         s.calls.clear()
         s.bgTasks.clear()
         s.toolCallDescriptions.clear()
+        this.sessions.delete(s)
         if (wasRunning) {
-          s.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'failed', failure: 'runtime_exited', reason: error.message } })
+          const turnReason = clampChars(
+            info.code === 0 && !info.signal && !info.stderr
+              ? 'ACP agent exited (0) before completing the turn'
+              : rawReason,
+            8_000,
+          )
+          s.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'failed', failure: failureClass, reason: turnReason } })
+          s.emitter.emit({ kind: 'exited', code: info.code, reason: clampChars(turnReason, 2_000) })
+        } else if (info.code === 0 && !info.signal && !info.stderr) {
+          s.emitter.emit({ kind: 'exited', code: 0 })
+        } else {
+          s.emitter.emit({ kind: 'exited', code: info.code, reason: clampChars(rawReason, 2_000) })
         }
-        s.emitter.emit({ kind: 'exited', code: null, reason: error.message })
       }
-      this.sessions.clear()
-      this.historyCaptures.clear()
-      this.sideAskCaptures.clear()
+      if (this.proc === undefined) {
+        this.historyCaptures.clear()
+        this.sideAskCaptures.clear()
+        this.commandProbeCaptures.clear()
+      }
     }
 
-    const rpc = new AcpJsonRpcPeer(stdout, stdin, {
-      onNotification: (m, p) => this.onNotice(m, isRec(p) ? p : undefined),
-      onRequest: (m, p, ctx) => this.onRequest(m, isRec(p) ? p : undefined, ctx),
-      onClose: (err) => gone(err),
-    })
+    const rpc = new AcpJsonRpcPeer(
+      stdout,
+      stdin,
+      {
+        onNotification: (m, p) => this.onNotice(m, isRec(p) ? p : undefined),
+        onRequest: (m, p, ctx) => this.onRequest(m, isRec(p) ? p : undefined, ctx),
+        onClose: (err) => gone(err),
+      },
+      {
+        resolveCloseError: async (streamErr) => {
+          if (explicitClose) return streamErr
+          if (!closeResolved) {
+            const graceMs = Math.max(0, this.opts.exitGraceMs ?? DEFAULT_EXIT_GRACE_MS)
+            if (graceMs > 0) {
+              let timer: ReturnType<typeof setTimeout> | undefined
+              await Promise.race([
+                exitClosed,
+                new Promise<void>((resolve) => {
+                  timer = setTimeout(resolve, graceMs)
+                  timer.unref?.()
+                }),
+              ])
+              if (timer !== undefined) clearTimeout(timer)
+            }
+          }
+          // Yield a microtask so any final JSON-RPC response parsed right before EOF settles its turn before `gone()`.
+          await Promise.resolve()
+          const info = buildExitError(streamErr)
+          lastExitInfo = info
+          return info.error
+        },
+      },
+    )
 
-    proc.child.on('exit', (code) => {
-      const detail = stderrTail.trim() ? `: ${stderrTail.trim().slice(-500)}` : ''
-      const err = new Error(`ACP agent exited${code === null ? '' : ` (${String(code)})`}${detail}`)
-      rpc.close(err)
-      gone(err)
+    proc.child.once('exit', (code, signal) => {
+      exitSettled = true
+      exitCode = code
+      exitSignal = signal
+      if (!closeResolved && postExitTimer === undefined) {
+        postExitTimer = setTimeout(() => {
+          postExitTimer = undefined
+          markExitClosed()
+          if (!explicitClose && !rpc.closed) {
+            const info = buildExitError()
+            lastExitInfo = info
+            rpc.close(info.error)
+          }
+        }, POST_EXIT_CLOSE_WAIT_MS)
+        postExitTimer.unref?.()
+      }
     })
-    proc.child.on('error', (e) => {
-      const err = new Error(`ACP agent could not start: ${e.message}`)
-      rpc.close(err)
-      gone(err)
+    proc.child.once('close', (code, signal) => {
+      if (!exitSettled) {
+        exitSettled = true
+        exitCode = code
+        exitSignal = signal
+      }
+      markExitClosed()
+      if (!explicitClose && !rpc.closed) {
+        const info = buildExitError()
+        lastExitInfo = info
+        rpc.close(info.error)
+      }
+    })
+    proc.child.once('error', (e) => {
+      spawnError = e
+      exitSettled = true
+      markExitClosed()
+      if (!explicitClose && !rpc.closed) {
+        const info = buildExitError()
+        lastExitInfo = info
+        rpc.close(info.error)
+      }
     })
 
     try {
@@ -1036,9 +1251,22 @@ class AcpHost {
           }
         }
       }
+      if (explicitClose) {
+        throw new Error('ACP host was closed while starting')
+      }
     } catch (e) {
+      markExplicitClose()
       rpc.close(e instanceof Error ? e : new Error(String(e)))
-      this.proc = undefined
+      if (this.proc === proc) {
+        this.proc = undefined
+        this.rpc = undefined
+        if (this.markActiveExplicitClose === markExplicitClose) this.markActiveExplicitClose = undefined
+      }
+      if (ownHandle) {
+        ownHandle.remove()
+        if (this.ownershipHandle === ownHandle) this.ownershipHandle = undefined
+        ownHandle = undefined
+      }
       await proc.stop({ immediate: true }).catch(() => undefined)
       throw e
     }
@@ -1394,7 +1622,7 @@ class AcpHost {
     } catch (err) {
       const errCode = (err as { code?: unknown } | undefined)?.code
       const errMsg = err instanceof Error ? err.message : String(err)
-      if (this.sessions.size === 0 && (errCode === -32000 || /auth(?:entication)?\s+required|not logged in/i.test(errMsg))) {
+      if (!this.hasActiveWork() && (errCode === -32000 || /auth(?:entication)?\s+required|not logged in/i.test(errMsg))) {
         await this.close().catch(() => undefined)
       }
       return false
@@ -1472,7 +1700,7 @@ class AcpHost {
       if (probeId) this.commandProbeCaptures.delete(probeId)
       const errCode = (err as { code?: unknown } | undefined)?.code
       const errMsg = err instanceof Error ? err.message : String(err)
-      if (this.sessions.size === 0 && (errCode === -32000 || /auth(?:entication)?\s+required|not logged in/i.test(errMsg))) {
+      if (!this.hasActiveWork() && (errCode === -32000 || /auth(?:entication)?\s+required|not logged in/i.test(errMsg))) {
         await this.close().catch(() => undefined)
       }
     } finally {
@@ -1553,7 +1781,7 @@ class AcpHost {
       }
       // If an initialize-only CLI (e.g. Cursor) returned no models (such as before `cursor-agent login`) and
       // no session is open, release the unauthenticated child process immediately so signing in takes effect right away.
-      if (this.listed.models.length === 0 && this.sessions.size === 0 && this.opts.dialect?.probeInitializeCatalog) {
+      if (this.listed.models.length === 0 && !this.hasActiveWork() && this.opts.dialect?.probeInitializeCatalog) {
         await this.close().catch(() => undefined)
       }
       return
@@ -2009,9 +2237,10 @@ class AcpHost {
         break
       }
       case 'plan': {
-        const entries = ((u['entries'] ?? []) as Array<{ content?: string; status?: string }>).slice(0, 200).map((e) => ({
-          text: String(e.content ?? '').slice(0, 2_000),
-          status: e.status === 'completed' ? 'done' as const : e.status === 'in_progress' ? 'running' as const : 'pending' as const,
+        const rawEntries = Array.isArray(u['entries']) ? u['entries'] : []
+        const entries = rawEntries.filter(isRec).slice(0, 200).map((e) => ({
+          text: String(e['content'] ?? '').slice(0, 2_000),
+          status: e['status'] === 'completed' ? 'done' as const : e['status'] === 'in_progress' ? 'running' as const : 'pending' as const,
         }))
         push({ kind: 'plan', entries })
         break
@@ -2248,9 +2477,10 @@ class AcpHost {
         break
       }
       case 'plan': {
-        const entries = ((u['entries'] ?? []) as Array<{ content?: string; status?: string }>).slice(0, 200).map((e) => ({
-          text: String(e.content ?? '').slice(0, 2_000),
-          status: e.status === 'completed' ? 'done' as const : e.status === 'in_progress' ? 'running' as const : 'pending' as const,
+        const rawEntries = Array.isArray(u['entries']) ? u['entries'] : []
+        const entries = rawEntries.filter(isRec).slice(0, 200).map((e) => ({
+          text: String(e['content'] ?? '').slice(0, 2_000),
+          status: e['status'] === 'completed' ? 'done' as const : e['status'] === 'in_progress' ? 'running' as const : 'pending' as const,
         }))
         s.emitter.emit({ kind: 'plan', entries })
         break
@@ -2344,9 +2574,9 @@ class AcpHost {
     // Read-only side-ask forks ALWAYS decline every tool permission or elicitation request
     if (reqSid && this.sideAskCaptures.has(reqSid)) {
       if (method === 'session/request_permission') {
-        const options = ((p?.['options'] ?? []) as Array<{ optionId?: string; kind?: string }>)
-        const deny = options.find((o) => kindOf(o.kind) === 'deny')
-        return Promise.resolve(deny?.optionId ? { outcome: { outcome: 'selected', optionId: String(deny.optionId) } } : { outcome: { outcome: 'cancelled' } })
+        const rawOpts = Array.isArray(p?.['options']) ? p['options'].filter(isRec) : []
+        const deny = rawOpts.find((o) => kindOf(o['kind']) === 'deny')
+        return Promise.resolve(deny?.['optionId'] ? { outcome: { outcome: 'selected', optionId: String(deny['optionId']) } } : { outcome: { outcome: 'cancelled' } })
       }
       if (method === 'elicitation/create' || method === 'session/request_form') {
         return Promise.resolve({ action: 'decline' })
@@ -2356,11 +2586,12 @@ class AcpHost {
     if (method === 'session/request_permission') {
       const s = this.byAcpId(reqSid)
       if (s === undefined) return Promise.reject({ code: -32603, message: 'unknown session' })
-      const options = ((p?.['options'] ?? []) as Array<{ optionId?: string; name?: string; kind?: string }>).map((o) => ({
-        id: String(o.optionId),
-        kind: kindOf(o.kind),
-        name: String(o.name ?? o.optionId),
-        nativeKind: o.kind,
+      const rawOpts = Array.isArray(p?.['options']) ? p['options'].filter(isRec) : []
+      const options = rawOpts.map((o) => ({
+        id: String(o['optionId'] ?? ''),
+        kind: kindOf(o['kind']),
+        name: String(o['name'] ?? o['optionId'] ?? ''),
+        nativeKind: typeof o['kind'] === 'string' ? o['kind'] : undefined,
       }))
       // Full permission mode auto-approves permission requests when allowed by the dialect,
       // but never auto-approves question-style interaction permissions (e.g. Antigravity `interaction_*`).
@@ -2592,6 +2823,9 @@ class AcpHost {
 
   async close(): Promise<void> {
     this.cancelIdleReclaim()
+    const markExplicit = this.markActiveExplicitClose
+    this.markActiveExplicitClose = undefined
+    markExplicit?.()
     const proc = this.proc
     this.proc = undefined
     const rpc = this.rpc
@@ -2618,6 +2852,7 @@ class AcpHost {
     this.sessions.clear()
     this.historyCaptures.clear()
     this.sideAskCaptures.clear()
+    this.commandProbeCaptures.clear()
     if (proc) await proc.stop().catch(() => undefined)
     this.ownershipHandle?.remove()
     this.ownershipHandle = undefined
@@ -2804,6 +3039,11 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       }
 
       return host.runSerializedHistoryLoad(async () => {
+        // Never run `session/load` on top of an actively running live session for the same engineRef,
+        // which would hijack its live `session/update` notifications into `historyCaptures`.
+        if ([...host.sessions].some((s) => s.acpId === engineRef && !s.dead && s.running)) {
+          return undefined
+        }
         const rpc = await host.ensure()
         if (!host.loadAdvertised) return undefined
         const capture: HistoryCapture = {
@@ -2911,190 +3151,201 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       }
     },
     async open(opts: OpenOptions): Promise<AdapterSession> {
-      const rpc = await host.ensure()
-      const s = new AcpSession(opts.sessionId, host)
-      s.mode = opts.mode ?? 'full'
-      let reply: Record<string, unknown> | undefined
-      let loadedExisting = false
-      let resumeErr: string | undefined
-      if (opts.engineRef && (host.resumeAdvertised || host.loadAdvertised)) {
-        const methods: Array<'session/resume' | 'session/load'> = []
-        if (host.resumeAdvertised) methods.push('session/resume')
-        if (host.loadAdvertised) methods.push('session/load')
-        for (const method of methods) {
-          // Register session early with suppressReplay when using session/load so historical replay doesn't duplicate events
-          if (method === 'session/load') {
-            s.acpId = opts.engineRef
-            s.suppressReplay = true
-            host.sessions.add(s)
-          }
-          try {
-            reply = (await rpc.request(method, { sessionId: opts.engineRef, cwd: opts.cwd, mcpServers: [] }, { timeoutMs: 60_000 })) as Record<string, unknown> | undefined
-            s.acpId = typeof reply?.['sessionId'] === 'string' ? reply['sessionId'] : opts.engineRef
-            loadedExisting = true
-            break
-          } catch (err) {
-            resumeErr = err instanceof Error ? err.message : String(err)
-            host.sessions.delete(s)
-            s.acpId = undefined
-            s.commands = []
-            s.pendingCommandsUpdate = false
-            s.pendingModeId = undefined
-            s.pendingModeEvent = false
-            s.modeId = undefined
-            s.planMode = false
-            s.availableModes = []
-            s.config = []
-            if (opts.engineRef) {
-              host.earlySessionCommands.delete(opts.engineRef)
-              host.earlySessionModes.delete(opts.engineRef)
+      host.openingCount++
+      try {
+        const rpc = await host.ensure()
+        const s = new AcpSession(opts.sessionId, host, host.currentProc())
+        s.mode = opts.mode ?? 'full'
+        let reply: Record<string, unknown> | undefined
+        let loadedExisting = false
+        let resumeErr: string | undefined
+        if (opts.engineRef && (host.resumeAdvertised || host.loadAdvertised)) {
+          const methods: Array<'session/resume' | 'session/load'> = []
+          if (host.resumeAdvertised) methods.push('session/resume')
+          if (host.loadAdvertised) methods.push('session/load')
+          for (const method of methods) {
+            // Register session early with suppressReplay when using session/load so historical replay doesn't duplicate events
+            if (method === 'session/load') {
+              s.acpId = opts.engineRef
+              s.suppressReplay = true
+              host.sessions.add(s)
             }
-            reply = undefined
-          } finally {
-            s.suppressReplay = false
+            try {
+              reply = (await rpc.request(method, { sessionId: opts.engineRef, cwd: opts.cwd, mcpServers: [] }, { timeoutMs: 60_000 })) as Record<string, unknown> | undefined
+              s.acpId = typeof reply?.['sessionId'] === 'string' ? reply['sessionId'] : opts.engineRef
+              loadedExisting = true
+              break
+            } catch (err) {
+              resumeErr = err instanceof Error ? err.message : String(err)
+              host.sessions.delete(s)
+              s.acpId = undefined
+              s.commands = []
+              s.pendingCommandsUpdate = false
+              s.pendingModeId = undefined
+              s.pendingModeEvent = false
+              s.modeId = undefined
+              s.planMode = false
+              s.availableModes = []
+              s.config = []
+              if (opts.engineRef) {
+                host.earlySessionCommands.delete(opts.engineRef)
+                host.earlySessionModes.delete(opts.engineRef)
+              }
+              reply = undefined
+            } finally {
+              s.suppressReplay = false
+            }
           }
         }
-      }
-      if (!s.acpId) {
-        const newParams: Record<string, unknown> = {
-          cwd: opts.cwd,
-          mcpServers: [],
-          ...(opts.system && opts.system.trim() ? { _meta: { systemPrompt: opts.system } } : {}),
-        }
-        try {
-          reply = (await rpc.request('session/new', newParams, { timeoutMs: 60_000 })) as Record<string, unknown> | undefined
-        } catch (err) {
-          // If an idle unauthenticated child rejected `session/new` (e.g. Cursor `-32000 Authentication required`),
-          // drop the cached process so a subsequent `cursor-agent login` takes effect immediately.
-          const errCode = (err as { code?: unknown } | undefined)?.code
-          const errMsg = err instanceof Error ? err.message : String(err)
-          if (host.sessions.size === 0 && (errCode === -32000 || /auth(?:entication)?\s+required|not logged in/i.test(errMsg))) {
-            await host.close().catch(() => undefined)
+        if (!s.acpId) {
+          const newParams: Record<string, unknown> = {
+            cwd: opts.cwd,
+            mcpServers: [],
+            ...(opts.system && opts.system.trim() ? { _meta: { systemPrompt: opts.system } } : {}),
           }
-          throw err
-        }
-        if (reply?.['sessionId'] === undefined) throw new Error('session/new returned no sessionId')
-        s.acpId = String(reply['sessionId'])
-        if (opts.engineRef) {
-          const detail = resumeErr
-            ? `Could not resume ACP session ${opts.engineRef}; started a fresh session instead (${resumeErr.slice(0, 160)})`
-            : `ACP agent does not advertise session resume/load for ${opts.engineRef}; started a fresh session instead`
-          s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_RESUME_FALLBACK', text: detail })
-        }
-      }
-      host.rememberModels(reply)
-      const replyConfig = configOptionsOf(reply?.['configOptions'])
-      if (replyConfig.length > 0) {
-        s.config = replyConfig
-      } else if (loadedExisting && s.config.length > 0) {
-        host.listed.config = s.config
-      }
-      const rawSessionModel =
-        (isRec(reply?.['models']) && typeof reply!['models']['currentModelId'] === 'string' ? reply!['models']['currentModelId'] : undefined)
-        ?? findOption(s.config, 'model')?.currentValue
-      if (rawSessionModel !== undefined && options.dialect?.transformModels && host.listed.rawModels.length > 0) {
-        const tr = options.dialect.transformModels(host.listed.rawModels, rawSessionModel)
-        s.model = tr.model ?? rawSessionModel
-        s.effort = tr.effort ?? (findOption(s.config, 'thought_level') ?? findOption(s.config, 'effort'))?.currentValue
-      } else {
-        s.model = rawSessionModel ?? host.listed.currentModel
-        s.effort = (findOption(s.config, 'thought_level') ?? findOption(s.config, 'effort'))?.currentValue ?? host.listed.currentEffort
-      }
-      const { availableModes, currentModeId } = parseAcpModes(reply, s.config)
-      if (availableModes.length > 0) {
-        const withFull = appendDialectFullAccessMode(availableModes, options.dialect)
-        s.availableModes = withFull
-        host.cachedModes = withFull
-      } else if (host.cachedModes.length === 0) {
-        const dModes = modesFromDialect(options.dialect)
-        if (dModes.length > 0) host.cachedModes = dModes
-      }
-      if (s.pendingModeId) {
-        const pendingModeId = s.pendingModeId
-        const shouldEmit = s.pendingModeEvent
-        s.pendingModeId = undefined
-        s.pendingModeEvent = false
-        const nextPlan = isPlanModeId(pendingModeId)
-        if (s.modeId !== pendingModeId || s.planMode !== nextPlan) {
-          s.modeId = pendingModeId
-          s.planMode = nextPlan
-          if (shouldEmit) {
-            s.emitter.emit({ kind: 'mode_changed', modeId: pendingModeId, planMode: nextPlan })
-          }
-        }
-      }
-      if (currentModeId && !s.modeId) {
-        s.modeId = currentModeId
-        s.planMode = isPlanModeId(currentModeId)
-      }
-      const earlyMode = host.earlySessionModes.get(s.acpId)
-      if (earlyMode) {
-        host.earlySessionModes.delete(s.acpId)
-        s.modeId = earlyMode
-        s.planMode = isPlanModeId(earlyMode)
-      }
-      const earlyCmds = host.earlySessionCommands.get(s.acpId)
-      if (earlyCmds) {
-        host.earlySessionCommands.delete(s.acpId)
-        s.commands = earlyCmds
-        host.cachedCommands = earlyCmds
-      }
-      if (loadedExisting && s.commands.length > 0) {
-        host.cachedCommands = s.commands
-      }
-      if (s.pendingCommandsUpdate) {
-        s.pendingCommandsUpdate = false
-        s.emitter.emit({
-          kind: 'commands_updated',
-          commands: s.commands,
-          ...(s.availableModes.length > 0 ? { modes: s.availableModes } : {}),
-        })
-      }
-      host.sessions.add(s)
-
-      // Apply requested modeId / planMode, else dialect permission mode (unless resume/load already populated modeId).
-      // For dialects with a platform-synthesized fullAccessMode (e.g. Antigravity `turbo` over wire `auto`), the CLI
-      // itself never reports the logical fullAccessMode id on resume, so a resumed `full` session must still apply it.
-      const needsDialectFullApply = Boolean(
-        s.mode === 'full' && options.dialect?.fullAccessMode && s.modeId !== options.dialect.fullAccessMode.id,
-      )
-      if (opts.modeId) {
-        // A mode id the agent never advertised cannot be forwarded: fall back to the tier's native mode and say so.
-        const advertised = s.availableModes.length > 0 ? s.availableModes.map((m) => m.id) : (host.cachedModes ?? []).map((m) => m.id)
-        const listed = advertised.length > 0 ? advertised : (findOption(s.config, 'mode')?.options ?? []).map((o) => o.value)
-        if (listed.length > 0 && !listed.includes(opts.modeId)) {
-          s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_MODE_UNKNOWN', text: `The agent does not advertise mode "${opts.modeId}"; the session opens with the "${s.mode}" tier's native mode instead.` })
-          await host.applyPermissionMode(s, s.mode)
-        } else {
           try {
-            await host.applyModeId(s, opts.modeId, { updateTier: opts.mode === undefined })
-          } catch {
-            s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_MODE_REJECTED', text: `The agent rejected mode "${opts.modeId}"; the session opens with the "${s.mode}" tier's native mode instead.` })
+            reply = (await rpc.request('session/new', newParams, { timeoutMs: 60_000 })) as Record<string, unknown> | undefined
+          } catch (err) {
+            // If an idle unauthenticated child rejected `session/new` (e.g. Cursor `-32000 Authentication required`),
+            // drop the cached process so a subsequent `cursor-agent login` takes effect immediately.
+            const errCode = (err as { code?: unknown } | undefined)?.code
+            const errMsg = err instanceof Error ? err.message : String(err)
+            const soleOpening = host.openingCount <= 1
+              && host.sessions.size === 0
+              && host.historyCaptures.size === 0
+              && host.sideAskCaptures.size === 0
+              && host.commandProbeCaptures.size === 0
+            if (soleOpening && (errCode === -32000 || /auth(?:entication)?\s+required|not logged in/i.test(errMsg))) {
+              await host.close().catch(() => undefined)
+            }
+            throw err
+          }
+          if (reply?.['sessionId'] === undefined) throw new Error('session/new returned no sessionId')
+          s.acpId = String(reply['sessionId'])
+          if (opts.engineRef) {
+            const detail = resumeErr
+              ? `Could not resume ACP session ${opts.engineRef}; started a fresh session instead (${resumeErr.slice(0, 160)})`
+              : `ACP agent does not advertise session resume/load for ${opts.engineRef}; started a fresh session instead`
+            s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_RESUME_FALLBACK', text: detail })
+          }
+        }
+        host.rememberModels(reply)
+        const replyConfig = configOptionsOf(reply?.['configOptions'])
+        if (replyConfig.length > 0) {
+          s.config = replyConfig
+        } else if (loadedExisting && s.config.length > 0) {
+          host.listed.config = s.config
+        }
+        const rawSessionModel =
+          (isRec(reply?.['models']) && typeof reply!['models']['currentModelId'] === 'string' ? reply!['models']['currentModelId'] : undefined)
+          ?? findOption(s.config, 'model')?.currentValue
+        if (rawSessionModel !== undefined && options.dialect?.transformModels && host.listed.rawModels.length > 0) {
+          const tr = options.dialect.transformModels(host.listed.rawModels, rawSessionModel)
+          s.model = tr.model ?? rawSessionModel
+          s.effort = tr.effort ?? (findOption(s.config, 'thought_level') ?? findOption(s.config, 'effort'))?.currentValue
+        } else {
+          s.model = rawSessionModel ?? host.listed.currentModel
+          s.effort = (findOption(s.config, 'thought_level') ?? findOption(s.config, 'effort'))?.currentValue ?? host.listed.currentEffort
+        }
+        const { availableModes, currentModeId } = parseAcpModes(reply, s.config)
+        if (availableModes.length > 0) {
+          const withFull = appendDialectFullAccessMode(availableModes, options.dialect)
+          s.availableModes = withFull
+          host.cachedModes = withFull
+        } else if (host.cachedModes.length === 0) {
+          const dModes = modesFromDialect(options.dialect)
+          if (dModes.length > 0) host.cachedModes = dModes
+        }
+        if (s.pendingModeId) {
+          const pendingModeId = s.pendingModeId
+          const shouldEmit = s.pendingModeEvent
+          s.pendingModeId = undefined
+          s.pendingModeEvent = false
+          const nextPlan = isPlanModeId(pendingModeId)
+          if (s.modeId !== pendingModeId || s.planMode !== nextPlan) {
+            s.modeId = pendingModeId
+            s.planMode = nextPlan
+            if (shouldEmit) {
+              s.emitter.emit({ kind: 'mode_changed', modeId: pendingModeId, planMode: nextPlan })
+            }
+          }
+        }
+        if (currentModeId && !s.modeId) {
+          s.modeId = currentModeId
+          s.planMode = isPlanModeId(currentModeId)
+        }
+        const earlyMode = host.earlySessionModes.get(s.acpId)
+        if (earlyMode) {
+          host.earlySessionModes.delete(s.acpId)
+          s.modeId = earlyMode
+          s.planMode = isPlanModeId(earlyMode)
+        }
+        const earlyCmds = host.earlySessionCommands.get(s.acpId)
+        if (earlyCmds) {
+          host.earlySessionCommands.delete(s.acpId)
+          s.commands = earlyCmds
+          host.cachedCommands = earlyCmds
+        }
+        if (loadedExisting && s.commands.length > 0) {
+          host.cachedCommands = s.commands
+        }
+        if (s.pendingCommandsUpdate) {
+          s.pendingCommandsUpdate = false
+          s.emitter.emit({
+            kind: 'commands_updated',
+            commands: s.commands,
+            ...(s.availableModes.length > 0 ? { modes: s.availableModes } : {}),
+          })
+        }
+        host.sessions.add(s)
+
+        // Apply requested modeId / planMode, else dialect permission mode (unless resume/load already populated modeId).
+        // For dialects with a platform-synthesized fullAccessMode (e.g. Antigravity `turbo` over wire `auto`), the CLI
+        // itself never reports the logical fullAccessMode id on resume, so a resumed `full` session must still apply it.
+        const needsDialectFullApply = Boolean(
+          s.mode === 'full' && options.dialect?.fullAccessMode && s.modeId !== options.dialect.fullAccessMode.id,
+        )
+        if (opts.modeId) {
+          // A mode id the agent never advertised cannot be forwarded: fall back to the tier's native mode and say so.
+          const advertised = s.availableModes.length > 0 ? s.availableModes.map((m) => m.id) : (host.cachedModes ?? []).map((m) => m.id)
+          const listed = advertised.length > 0 ? advertised : (findOption(s.config, 'mode')?.options ?? []).map((o) => o.value)
+          if (listed.length > 0 && !listed.includes(opts.modeId)) {
+            s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_MODE_UNKNOWN', text: `The agent does not advertise mode "${opts.modeId}"; the session opens with the "${s.mode}" tier's native mode instead.` })
+            await host.applyPermissionMode(s, s.mode)
+          } else {
+            try {
+              await host.applyModeId(s, opts.modeId, { updateTier: opts.mode === undefined })
+            } catch {
+              s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_MODE_REJECTED', text: `The agent rejected mode "${opts.modeId}"; the session opens with the "${s.mode}" tier's native mode instead.` })
+              await host.applyPermissionMode(s, s.mode)
+            }
+          }
+        } else if (opts.planMode === true) {
+          await host.applyModeId(s, host.resolvePlanModeId(s)).catch(() => undefined)
+        } else if (opts.planMode === false) {
+          if (s.planMode) {
+            await host.applyModeId(s, host.resolveDefaultModeId(s)).catch(() => undefined)
+          } else if (!loadedExisting || !s.modeId || needsDialectFullApply) {
             await host.applyPermissionMode(s, s.mode)
           }
-        }
-      } else if (opts.planMode === true) {
-        await host.applyModeId(s, host.resolvePlanModeId(s)).catch(() => undefined)
-      } else if (opts.planMode === false) {
-        if (s.planMode) {
-          await host.applyModeId(s, host.resolveDefaultModeId(s)).catch(() => undefined)
         } else if (!loadedExisting || !s.modeId || needsDialectFullApply) {
           await host.applyPermissionMode(s, s.mode)
         }
-      } else if (!loadedExisting || !s.modeId || needsDialectFullApply) {
-        await host.applyPermissionMode(s, s.mode)
-      }
 
-      if (opts.model !== undefined || opts.effort !== undefined) {
-        try {
-          await host.applyModelAndEffort(s, opts.model, opts.effort)
-        } catch (e) {
-          s.close().catch(() => undefined)
-          throw e
+        if (opts.model !== undefined || opts.effort !== undefined) {
+          try {
+            await host.applyModelAndEffort(s, opts.model, opts.effort)
+          } catch (e) {
+            s.close().catch(() => undefined)
+            throw e
+          }
         }
+        s.scheduleIdle()
+        return s
+      } finally {
+        host.openingCount = Math.max(0, host.openingCount - 1)
+        if (!host.hasActiveWork()) host.scheduleIdleReclaim()
       }
-      s.scheduleIdle()
-      return s
     },
     dispose(): Promise<void> { return host.close() },
   }

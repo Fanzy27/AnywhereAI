@@ -69,7 +69,7 @@ export function guideIssue(docPath: string, source: WriteSource, receipts: reado
   return {
     code: 'E_GUIDE_UNREAD', line: 1, params: { paths, doc: norm(docPath) },
     expected: `the AGENTS.md chain of "${norm(docPath)}" was read in this session before writing`,
-    fix: `read ${paths} first (doc_read on the document attaches them), then retry the write`,
+    fix: `read ${paths} completely with native read first, then retry the write`,
   }
 }
 

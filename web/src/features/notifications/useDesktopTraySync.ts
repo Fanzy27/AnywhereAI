@@ -7,15 +7,22 @@
  *    main-process menu bar host (`desktop/src/tray-popover.cjs`).
  *  - Executes mark-read / mark-all-read / open-item / refresh commands triggered from the
  *    menu bar notification box or menu bar popover so renderer & menu bar stay 100% in sync.
- *  - Clears renderer `arrivalBanner` after handoff because Electron desktop delegates reminder
- *    visibility solely to the OS menu bar (no in-app top-bar bell or arrival popup).
+ *  - Coordinates arrival popups with the in-app top-right bell (`TopBarNotifications`):
+ *    the top-right bell & popover stay visible on Desktop at all times, while auto-popping
+ *    arrival cards yield to the OS menu bar alert box when menu bar alerts are active so the
+ *    two never double-pop.
  */
 import { useEffect, useRef, useState } from 'react'
 import { routeHref, type PageId } from '../../lib/router'
 import { useLang } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
 import type { ReminderCenterController } from './useReminderCenter'
-import { isReportNotificationKind, parseHashTarget, type ReminderFeedItem } from './reminderCenterModel'
+import {
+  isReportNotificationKind,
+  parseHashTarget,
+  resolveDesktopArrivalCoordination,
+  type ReminderFeedItem,
+} from './reminderCenterModel'
 import { serializeSummaryParts, type TrayInlinePart } from './reminderSummary'
 
 export interface DesktopTrayState {
@@ -107,23 +114,34 @@ function currentDocumentTheme(): 'light' | 'dark' {
 export function useDesktopTraySync(
   center: ReminderCenterController,
   go: (page: PageId, param?: string) => void,
-): { trayAlertsActive: boolean; petEnabled: boolean } {
+): { trayAlertsActive: boolean; petEnabled: boolean; suppressInAppArrival: boolean } {
   const lang = useLang()
   const bridge = typeof window !== 'undefined' ? window.aaTray : undefined
   const [trayState, setTrayState] = useState<DesktopTrayState>(INACTIVE_STATE)
+  const [trayStateLoaded, setTrayStateLoaded] = useState(!bridge)
 
   const latestRef = useRef({ center, go })
   latestRef.current = { center, go }
 
   // Read initial state & subscribe to live updates (toggle clicks / Desktop Pet on-off).
   useEffect(() => {
-    if (!bridge) return
+    if (!bridge) {
+      setTrayStateLoaded(true)
+      return
+    }
     let cancelled = false
     void bridge.getState().then((res) => {
-      if (!cancelled && res && res.ok && res.value) setTrayState(res.value)
-    }).catch(() => undefined)
+      if (cancelled) return
+      if (res && res.ok && res.value) setTrayState(res.value)
+      setTrayStateLoaded(true)
+    }).catch(() => {
+      if (!cancelled) setTrayStateLoaded(true)
+    })
     const offState = bridge.onState((next) => {
-      if (!cancelled && next) setTrayState(next)
+      if (!cancelled && next) {
+        setTrayState(next)
+        setTrayStateLoaded(true)
+      }
     })
     const offCmd = bridge.onCommand((cmd) => {
       if (!cmd) return
@@ -156,6 +174,11 @@ export function useDesktopTraySync(
   }, [bridge])
 
   const handedSeqRef = useRef(0)
+  const coord = resolveDesktopArrivalCoordination({
+    hasBridge: Boolean(bridge),
+    trayStateLoaded,
+    trayActive: trayState.active,
+  })
 
   // Push unread reminders & new arrival batches to the macOS menu bar host.
   useEffect(() => {
@@ -174,16 +197,25 @@ export function useDesktopTraySync(
       items,
       arrival,
     })
-    // Desktop delegates arrival popups solely to the OS menu bar host (which respects its toggle & Desktop Pet);
-    // clear renderer arrivalBanner immediately after handoff so stale banners never accumulate.
-    if (arrival && arrival.seq !== handedSeqRef.current) {
+    // Clear renderer arrivalBanner only after handing off to an active OS menu bar alert host;
+    // when menu bar alerts are off (or paused by Desktop Pet), let the in-app top-right bell show it.
+    if (coord.dismissAfterTrayHandoff && arrival && arrival.seq !== handedSeqRef.current) {
       handedSeqRef.current = arrival.seq
       center.dismissArrival()
     }
-  }, [bridge, lang, center.items, center.unreadCount, center.arrivalBanner, center.dismissArrival])
+  }, [
+    bridge,
+    lang,
+    center.items,
+    center.unreadCount,
+    center.arrivalBanner,
+    center.dismissArrival,
+    coord.dismissAfterTrayHandoff,
+  ])
 
   return {
     trayAlertsActive: Boolean(bridge && trayState.active),
     petEnabled: Boolean(bridge && trayState.petEnabled),
+    suppressInAppArrival: coord.suppressInAppArrival,
   }
 }

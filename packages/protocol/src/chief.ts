@@ -79,6 +79,7 @@ export const CHIEF_TOOL_NAMES = [
   'agent_ask',
   'agent_send',
   'agent_stop',
+  'task_cancel',
   'session_archive',
   'project_dispatch',
   'review_request',

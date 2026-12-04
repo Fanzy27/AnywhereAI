@@ -94,6 +94,8 @@ export class TestDevice {
   agents: unknown[] | undefined
   /** custom device tool declarations sent in core.hello (default: none) */
   tools: unknown[] | undefined
+  /** optional extra `node.hello.meta` fields (e.g. `machineFingerprint` or `ssh-relay` metadata) */
+  meta: Record<string, unknown> | undefined
   constructor(env: Env, token: string, name = 'test-dev') { this.env = env; this.token = token; this.name = name }
   async connect(opts: { hello?: boolean; revision?: number } = {}): Promise<any> {
     this.ws = new WebSocket(this.env.wsUrl, { maxPayload: 64 * 1024 * 1024 })
@@ -105,7 +107,9 @@ export class TestDevice {
     return this.hello(opts.revision)
   }
   hello(revision = 1) {
-    return this.rpc('core.hello', { protocolVersions: ['1.0'], deviceToken: this.token, client: { kind: 'node', version: '0' }, node: nodeHello(this.name, revision, this.agents, this.tools ?? []) })
+    const base = nodeHello(this.name, revision, this.agents, this.tools ?? [])
+    const node = this.meta ? { ...base, meta: { ...(base.meta ?? {}), ...this.meta } } : base
+    return this.rpc('core.hello', { protocolVersions: ['1.0'], deviceToken: this.token, client: { kind: 'node', version: '0' }, node })
   }
   private async onMsg(text: string): Promise<void> {
     const f = JSON.parse(text) as Frame

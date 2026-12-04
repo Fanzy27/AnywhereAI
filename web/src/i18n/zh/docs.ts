@@ -119,6 +119,7 @@ export default {
   "docs.allTodos.due.overdue": "已逾期",
   "docs.allTodos.due.undated": "无截止日期",
   "docs.allTodos.reset": "重置筛选",
+  "docs.allTodos.sourceDoc": "杂事待办原文档",
   "docs.sys.note": "这是系统文档。Agent 修改它需要你明确确认；你可以直接改。",
   "docs.sys.askTitle": "要编辑系统文档吗？",
   "docs.sys.askBody": "系统文档需要你明确确认后才能由 Agent 修改，你可以直接改。注意：这里的规则会影响所有 Agent 的行为。",

@@ -248,6 +248,31 @@ test('formatVaultValidationFeedback unpacks real Core nested CommitFail payloads
   assert.match(text, /E_SECTION_MISSING/)
   assert.match(text, /近期日志/)
   assert.match(text, /AGENTS\.md、projects\/AGENTS\.md/)
+
+  // Real Core E_GUIDE_UNREAD payload uses `params.paths` (see @anywhereai/docs guideIssue).
+  const realGuideFail = [
+    {
+      ok: false,
+      code: 'E_GUIDE_UNREAD',
+      issues: [
+        {
+          path: 'inbox/tasks',
+          issues: [
+            {
+              code: 'E_GUIDE_UNREAD',
+              line: 1,
+              params: { paths: 'AGENTS.md', doc: 'inbox/tasks' },
+              expected: 'the AGENTS.md chain of "inbox/tasks" was read in this session before writing',
+              fix: 'read AGENTS.md completely with native read first, then retry the write',
+            },
+          ],
+        },
+      ],
+    },
+  ]
+  const realText = formatVaultValidationFeedback(realGuideFail)!
+  assert.match(realText, /以下未读指南（如被截断必须读到末尾）：AGENTS\.md，/)
+  assert.ok(!realText.includes('目标目录链上的 AGENTS.md'), 'must extract params.paths instead of falling back to generic wording')
 })
 
 test('synchronous vault-observation with requestId replies over channel.send without firing duplicate follow-up turns', async () => {

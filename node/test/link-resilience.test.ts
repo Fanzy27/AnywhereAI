@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DeviceNode, type TerminalController } from '../src/node.ts'
 import { HubLink } from '../src/link/client.ts'
-import { fileTokenStore } from '../src/link/token-store.ts'
+import { fileTokenStore, type StoredCredentials, type TokenStore } from '../src/link/token-store.ts'
 import { resolveLocations } from '../src/locations/resolve.ts'
 import { FakeHub, waitFor } from './helpers/fake-hub.ts'
 
@@ -208,6 +208,71 @@ test('HubLink.kick(): decisive end-to-end wake probe recycles proxy-pong fake-al
     assert.equal(link.state(), 'connecting')
     link.kick()
     await waitFor(() => hub.hellos.length >= 3 && link.state() === 'online', 3000, 'stalled handshake aborted and reconnected on kick()')
+  } finally {
+    await link.stop()
+    await hub.close()
+  }
+})
+
+test('HubLink tolerates transient E_UNAUTHENTICATED without wiping credentials, while explicit E_TOKEN_REVOKED revokes immediately', async () => {
+  const hub = await FakeHub.start()
+  let creds: StoredCredentials | undefined
+  let revokedCalls = 0
+  const store: TokenStore = {
+    load: () => creds,
+    save: (c) => { creds = c },
+    clear: () => { creds = undefined },
+  }
+  const device = { id: 'dev-unauth-1', name: 'unauth-dev', platform: 'macos' as const, os: {}, app: { name: 'test', version: '0.1.0' } }
+  const link = new HubLink({
+    url: hub.url,
+    store,
+    device,
+    hello: () => ({
+      revision: 1,
+      device,
+      presence: { state: 'online' as const, since: Date.now() },
+      agents: [],
+      tools: [],
+      paths: {
+        home: { path: '/tmp', source: 'default' as const },
+        vault: { path: '/tmp', source: 'default' as const },
+        workspace: { path: '/tmp', source: 'default' as const },
+        shellData: { path: '/tmp', source: 'default' as const },
+        denied: [],
+      },
+      meta: {},
+    }),
+    backoff: { baseMs: 25, capMs: 60 },
+    stableConnectionMs: 0,
+    unauthRevokeThreshold: 3,
+    onRevoked: () => { revokedCalls += 1 },
+  })
+  try {
+    hub.pairCodes.add('code-unauth-0001')
+    await link.pair('code-unauth-0001')
+    assert.ok(creds?.deviceToken, 'paired token stored')
+
+    // 1) Two transient E_UNAUTHENTICATED errors (below threshold=3): MUST NOT clear credentials, and recovers on 3rd attempt.
+    hub.failNextHellosWith.push('E_UNAUTHENTICATED', 'E_UNAUTHENTICATED')
+    link.start()
+    await waitFor(() => hub.hellos.length === 1 && link.state() === 'online', 3000, 'recovered after transient E_UNAUTHENTICATED')
+    assert.equal(revokedCalls, 0, 'transient E_UNAUTHENTICATED must not trigger onRevoked')
+    assert.ok(creds?.deviceToken, 'credentials must remain intact across transient E_UNAUTHENTICATED')
+
+    // 2) After a successful hello, the counter resets, so 2 more transient errors STILL do not revoke.
+    hub.failNextHellosWith.push('E_UNAUTHENTICATED', 'E_UNAUTHENTICATED')
+    link.forceDisconnect()
+    await waitFor(() => hub.hellos.length === 2 && link.state() === 'online', 3000, 'recovered again after counter reset')
+    assert.equal(revokedCalls, 0)
+    assert.ok(creds?.deviceToken)
+
+    // 3) Explicit E_TOKEN_REVOKED revokes IMMEDIATELY on the very first attempt and clears credentials.
+    hub.failNextHellosWith.push('E_TOKEN_REVOKED')
+    link.forceDisconnect()
+    await waitFor(() => link.state() === 'revoked', 3000, 'explicit E_TOKEN_REVOKED revokes immediately')
+    assert.equal(revokedCalls, 1)
+    assert.equal(creds, undefined, 'explicit E_TOKEN_REVOKED must clear stored credentials')
   } finally {
     await link.stop()
     await hub.close()

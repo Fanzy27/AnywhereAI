@@ -451,6 +451,18 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
 .app-phone .docs-search { height: 38px; border: 0; border-radius: 11px; background: var(--ph-fill); }
 .app-phone .docs-search-in { height: 38px; font-size: 16px; background: none; }
 .app-phone .docs-pad { padding-top: 8px; }
+/* docs query / all-todos cards on phones: match Scheme C soft warm cards & crisp 18px checkboxes */
+.app-phone .docs-query { background: var(--ph-cell); border-color: var(--ph-card-border); border-radius: var(--ph-card-radius); box-shadow: var(--ph-card-shadow); }
+.app-phone .docs-query-list li { border-top-color: var(--ph-sep); }
+.app-phone .docs-query-list li > .check { width: 18px; height: 18px; border-radius: 5.5px; margin-top: 2px; }
+.app-phone .docs-query-list li > .check::before { inset: -12px; }
+.app-phone .docs-query-list .docs-todo-detail-btn { position: relative; width: 28px; height: 28px; margin-top: 0; }
+.app-phone .docs-query-list .docs-todo-detail-btn::after { content: ""; position: absolute; inset: -8px; }
+.app-phone .docs-query-list li .tl-start.docs-todo-chip,
+.app-phone .docs-query-list li .tl-chip.docs-todo-chip { min-height: 28px; padding: 0 10px; border-radius: var(--r-pill); font-size: 12px; }
+.app-phone .docs-query-list li .tl-start.docs-todo-chip::after,
+.app-phone .docs-query-list li .tl-chip.docs-todo-chip::after { inset: -8px -4px; }
+:root[data-theme="dark"] .app-phone .docs-filter-pill.is-active { background: var(--surface-3); box-shadow: none; }
 /* pages with their own navigation bar (an open document): no shared top bar, the page bar carries the safe area */
 .app-phone.has-own-bar .page-slot { padding-top: 0; }
 .app-phone .docs-toolbar { position: sticky; top: 0; z-index: 6; min-height: var(--ph-top); padding: var(--safe-top) 6px 0 4px !important; background: var(--ph-frost) !important; -webkit-backdrop-filter: blur(12px) saturate(140%); backdrop-filter: blur(12px) saturate(140%); border-bottom: .5px solid var(--ph-hair) !important; }

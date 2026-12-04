@@ -55,7 +55,7 @@ export function classifyFailure(text: string): FailureClass {
   if (/overloaded|529|service unavailable|503|capacity/.test(s)) return 'overloaded'
   if (/invalid.?request|400 bad request/.test(s)) return 'invalid_request'
   if (/requested entity was not found|not_found \(code 404\)|internal \(code 500\)|deadline_exceeded|502 bad gateway|504 gateway|transport error/.test(s)) return 'provider'
-  if (/exit|crashed|terminated|eof|broken pipe|epipe/.test(s)) return 'runtime_exited'
+  if (/exit|crashed|terminated|eof|broken pipe|epipe|stdout closed|stdin closed|connection closed|out of memory|heap limit/.test(s)) return 'runtime_exited'
   return 'unknown'
 }
 

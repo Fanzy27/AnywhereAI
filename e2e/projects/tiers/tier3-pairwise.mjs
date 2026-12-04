@@ -1976,7 +1976,11 @@ export function registerTests(registry) {
         assert.equal(patchRes.status, 200, patchRes.text)
 
         await pw.page.getByText('RenamedProj', { exact: false }).first().waitFor({ timeout: 10_000 })
-        await pw.page.getByText('Live SSE summary', { exact: false }).first().waitFor({ timeout: 5_000 })
+        await pw.page.waitForFunction(
+          () => document.querySelector('.page-slot[data-active="on"] [data-widget="projects"] .wb-proj-row-main')?.getAttribute('title') === 'Live SSE summary',
+          null,
+          { timeout: 5_000 },
+        )
 
         await pw.page.evaluate(() => {
           location.hash = '#/console'

@@ -616,3 +616,56 @@ test('internal Bot initialization kickoff prompts stay hidden while the Bot open
     assert.ok(EVENT_BODY_SCHEMAS.some((schema) => schema.safeParse(e).success), JSON.stringify(e))
   }
 })
+
+test('P1-6: DshProjector buffers [NO_REPLY] streaming deltas without partial flicker, flushes normal [ text, and drops silent bot relays', () => {
+  const events: Array<Record<string, unknown>> = []
+  const p = new DshProjector((e: Record<string, unknown>) => events.push(e))
+
+  // 1) Silent bot relay user/message is dropped from visible timeline
+  p.event({
+    type: 'user/message',
+    seq: 1,
+    data: {
+      id: 'relay-silent-1',
+      source: { kind: 'bot', form: 'relay', senderName: '文献助理' },
+      content: [{ type: 'text', text: '[Reply from 文献助理]\n[NO_REPLY]' }],
+    },
+  })
+  assert.equal(events.filter((e) => e.kind === 'user_message').length, 0, 'silent bot relay must not emit user_message')
+
+  // 2) Streaming [NO_REPLY] token is buffered during chunks so no partial `[NO_` flickers,
+  //    then emitted cleanly once at assistant/message reconciliation
+  p.event({ type: 'turn/start', seq: 2, data: { turn: 1 } })
+  p.stream({ type: 'start', attemptId: 'silent-a', revision: 1 })
+  p.stream({ type: 'chunk', attemptId: 'silent-a', revision: 2, index: 0, chunk: { type: 'text-delta', index: 0, text: '[' } })
+  p.stream({ type: 'chunk', attemptId: 'silent-a', revision: 3, index: 1, chunk: { type: 'text-delta', index: 0, text: 'NO_' } })
+  p.stream({ type: 'chunk', attemptId: 'silent-a', revision: 4, index: 2, chunk: { type: 'text-delta', index: 0, text: 'REPLY]' } })
+  assert.equal(events.filter((e) => e.kind === 'text_delta').length, 0, 'streaming [NO_REPLY] chunks must be held back to avoid UI flicker')
+
+  p.event({
+    type: 'assistant/message',
+    seq: 3,
+    data: { message: { id: 'asst-silent', content: [{ type: 'text', text: '[NO_REPLY]' }] } },
+  })
+  p.event({ type: 'turn/end', seq: 4, data: { turn: 1, reason: { kind: 'completed' } } })
+  assert.deepEqual(
+    events.filter((e) => e.kind === 'text_delta').map((e) => e.text),
+    ['[NO_REPLY]'],
+  )
+
+  // 3) Normal text starting with `[` (e.g. `[[notes]]` or `[进度] 完成`) flushes immediately once it diverges from silent tokens
+  events.length = 0
+  p.event({ type: 'turn/start', seq: 5, data: { turn: 2 } })
+  p.stream({ type: 'start', attemptId: 'normal-b', revision: 1 })
+  p.stream({ type: 'chunk', attemptId: 'normal-b', revision: 2, index: 0, chunk: { type: 'text-delta', index: 0, text: '[' } })
+  assert.equal(events.filter((e) => e.kind === 'text_delta').length, 0)
+  p.stream({ type: 'chunk', attemptId: 'normal-b', revision: 3, index: 1, chunk: { type: 'text-delta', index: 0, text: '进度] 已完成' } })
+  assert.equal(events.filter((e) => e.kind === 'text_delta').map((e) => e.text).join(''), '[进度] 已完成')
+  p.event({
+    type: 'assistant/message',
+    seq: 6,
+    data: { message: { id: 'asst-normal', content: [{ type: 'text', text: '[进度] 已完成' }] } },
+  })
+  p.event({ type: 'turn/end', seq: 7, data: { turn: 2, reason: { kind: 'completed' } } })
+  assert.equal(events.filter((e) => e.kind === 'text_delta').map((e) => e.text).join(''), '[进度] 已完成')
+})

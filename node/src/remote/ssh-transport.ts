@@ -164,7 +164,7 @@ export function buildSshBaseArgs(target: SshTargetConfig, opts: { tty?: boolean;
   if (clean.identityFile) args.push('-i', clean.identityFile)
   const controlPath = resolveSshControlPath(clean.controlDir, clean)
   if (controlPath) {
-    args.push('-o', 'ControlMaster=auto', '-o', 'ControlPersist=120', '-o', `ControlPath=${controlPath}`)
+    args.push('-o', 'ControlMaster=auto', '-o', 'ControlPersist=600', '-o', `ControlPath=${controlPath}`)
   } else if (clean.disableControlMaster || clean.controlDir !== undefined) {
     // Explicitly override any `Host * ControlMaster auto` in the user's `~/.ssh/config` so disabled or
     // fallback connections never leak unmanaged mux sockets/daemons into `~/.ssh/`.

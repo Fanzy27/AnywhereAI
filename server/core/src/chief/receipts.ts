@@ -20,6 +20,7 @@ interface Dispatch {
   device_id: string | null
   task_id: string | null
   intent_id: number
+  created_at: number
   completion: EntryEvent | null
   delivered_at: number | null
 }
@@ -106,6 +107,23 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
         targetAgentId = originAgentId
       }
     }
+    let suppressedDuplicateOfEscalation = false
+    if (row.reply_to === 'chief' && row.project_id !== null && row.dispatch_depth >= 1) {
+      const escHit = (await hub.db.query<{ id: number }>(
+        `SELECT id FROM chief_wakes
+          WHERE kind = 'project_escalation'
+            AND target_agent_id IS NULL
+            AND status <> 'dropped'
+            AND payload->>'projectId' = $1
+            AND (
+              payload->>'inFlightDispatchRequestId' = $2
+              OR (created_at >= $3 AND created_at <= $4)
+            )
+          LIMIT 1`,
+        [row.project_id, row.request_id, Math.max(0, Number(row.created_at) - 1_000), Number(event.endedAt) + 10_000],
+      )).rows[0]
+      if (escHit) suppressedDuplicateOfEscalation = true
+    }
     feed.emit({
       kind:'turn_done',
       sessionId:event.sessionId,
@@ -125,7 +143,8 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
         outcome:event.outcome,
         ...(fail?{failureSource:fail.source,...(fail.failureClass?{failure:fail.failureClass}:{})}:{}),
         ...(event.filesTouched?{filesTouched:event.filesTouched}:{}),
-        receipt:true,
+        ...(suppressedDuplicateOfEscalation ? { suppressedDuplicateOfEscalation: true } : {}),
+        receipt: !suppressedDuplicateOfEscalation,
       },
     })
     await hub.db.query(`UPDATE agent_dispatch_receipts SET delivered_at=$3 WHERE actor=$1 AND request_id=$2 AND delivered_at IS NULL`,[row.actor,row.request_id,Date.now()]); n++

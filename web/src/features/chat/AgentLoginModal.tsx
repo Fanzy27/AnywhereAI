@@ -84,9 +84,14 @@ export function AgentLoginModal({
     void (async () => {
       let local = false
       try {
-        if (window.aaTerminal && window.aaDevice) {
-          const st = await window.aaDevice.status()
-          local = st.ok && st.value.deviceId === deviceId
+        if (window.aaTerminal) {
+          if (typeof window.aaTerminal.canDirect === 'function') {
+            const direct = await window.aaTerminal.canDirect({ deviceId })
+            local = direct.ok && direct.value.direct
+          } else if (window.aaDevice) {
+            const st = await window.aaDevice.status()
+            local = st.ok && st.value.deviceId === deviceId
+          }
         }
       } catch {
         /* fall through to remote hub device terminal */
@@ -173,7 +178,7 @@ export function AgentLoginModal({
       const observer = new ResizeObserver(resize)
       observer.observe(hostRef.current)
 
-      void bridge.open({ id, cols: 80, rows: 22 }).then((result) => {
+      void bridge.open({ id, cols: 80, rows: 22, deviceId }).then((result) => {
         if (closed) { void bridge.close({ id }).catch(() => undefined); return }
         if (!result.ok) {
           setTermStatus('error')
@@ -226,11 +231,18 @@ export function AgentLoginModal({
       if (closed || !hostRef.current) return
       let terminalId: string | undefined
       let cursor = 0
+      let exited = false
       let polling: ReturnType<typeof setTimeout> | undefined
+      let pollInFlight = false
+      let wakePending = false
+      let idlePolls = 0
       let inputBuffer = ''
       let inputTimer: ReturnType<typeof setTimeout> | undefined
-      let writes = Promise.resolve()
+      let sendingInput = false
       let inputFailed = false
+      let resizeTimer: ReturnType<typeof setTimeout> | undefined
+      let lastCols = 0
+      let lastRows = 0
 
       const screen = new Terminal({
         cursorBlink: true,
@@ -257,28 +269,46 @@ export function AgentLoginModal({
         setTermError(code)
       }
     }
+    const schedulePoll = (delayMs: number) => {
+      if (closed || exited || !terminalId) return
+      clearTimeout(polling)
+      polling = setTimeout(() => { void poll() }, delayMs)
+    }
+    const wakePoll = () => {
+      if (closed || exited || !terminalId) return
+      idlePolls = 0
+      if (pollInFlight) { wakePending = true; return }
+      schedulePoll(0)
+    }
+    const drainInput = async () => {
+      if (sendingInput || closed || inputFailed || !terminalId) return
+      sendingInput = true
+      try {
+        while (!closed && !inputFailed && inputBuffer.length > 0) {
+          let end = Math.min(inputBuffer.length, 8192)
+          if (end < inputBuffer.length && end > 1 && /[\uD800-\uDBFF]/.test(inputBuffer[end - 1]!)) end--
+          const chunk = inputBuffer.slice(0, end)
+          inputBuffer = inputBuffer.slice(end)
+          const inputId = crypto.randomUUID()
+          await hubClient.post(`${termPath()}/input`, { data: chunk, inputId }, { retries: 0 })
+          wakePoll()
+        }
+      } catch (reason) {
+        fail(reason)
+      } finally {
+        sendingInput = false
+      }
+    }
     const flush = () => {
       inputTimer = undefined
-      const data = inputBuffer
-      inputBuffer = ''
-      if (!data || !terminalId || closed || inputFailed) return
-      for (let offset = 0; offset < data.length;) {
-        let end = Math.min(data.length, offset + 8192)
-        if (end < data.length && /[\uD800-\uDBFF]/.test(data[end - 1]!)) end--
-        const chunk = data.slice(offset, end)
-        const inputId = crypto.randomUUID()
-        offset = end
-        writes = writes.then(async () => {
-          if (closed || inputFailed) return
-          await hubClient.post(`${termPath()}/input`, { data: chunk, inputId }, { retries: 0 })
-        }).catch(fail)
-      }
+      if (!inputBuffer || !terminalId || closed || inputFailed) return
+      void drainInput()
     }
     const input = screen.onData((data) => {
       if (!terminalId || closed || inputFailed) return
       inputBuffer += data
       if (inputBuffer.length >= 8192) { clearTimeout(inputTimer); flush() }
-      else if (!inputTimer) inputTimer = setTimeout(flush, 8)
+      else if (!inputTimer) inputTimer = setTimeout(flush, 4)
     })
     sendLineRef.current = (cmd: string) => {
       if (!terminalId || closed || inputFailed) return
@@ -286,41 +316,64 @@ export function AgentLoginModal({
       clearTimeout(inputTimer)
       flush()
     }
-    const resize = () => {
+    const sendResize = (cols: number, rows: number) => {
+      if (!terminalId || closed || inputFailed) return
+      if (cols === lastCols && rows === lastRows) return
+      lastCols = cols
+      lastRows = rows
+      void hubClient.post(`${termPath()}/resize`, { cols, rows }, { retries: 0 }).catch(() => undefined)
+    }
+    const resize = (immediate = false) => {
       if (closed || !hostRef.current) return
       const rect = hostRef.current.getBoundingClientRect()
       if (rect.width === 0 || rect.height === 0) return
       try { fitting.fit() } catch { return }
-      if (terminalId && !closed) {
-        void hubClient.post(`${termPath()}/resize`, {
-          cols: Math.max(10, Math.min(500, screen.cols)),
-          rows: Math.max(2, Math.min(300, screen.rows)),
-        }, { retries: 0 }).catch(() => undefined)
-      }
+      const cols = Math.max(10, Math.min(500, screen.cols))
+      const rows = Math.max(2, Math.min(300, screen.rows))
+      if (!terminalId || closed) return
+      clearTimeout(resizeTimer)
+      if (immediate) sendResize(cols, rows)
+      else resizeTimer = setTimeout(() => sendResize(cols, rows), 80)
     }
-    const observer = new ResizeObserver(resize)
+    const observer = new ResizeObserver(() => resize(false))
     observer.observe(hostRef.current)
 
     const poll = async () => {
-      if (closed || !terminalId) return
+      if (closed || exited || !terminalId || pollInFlight) return
+      pollInFlight = true
+      wakePending = false
       try {
         const data = TerminalReadResultSchema.parse(await hubClient.get(`${termPath()}?after=${cursor}`, { retries: 0 }))
+        pollInFlight = false
         if (closed) return
         if (data.truncated) screen.write(`\r\n${labelsRef.current('insp.terminal.truncated')}\r\n`)
+        let batch = ''
         for (const chunk of data.chunks) {
           if (chunk.seq <= cursor) continue
           if (!data.truncated && chunk.seq !== cursor + 1) throw new Error('terminal cursor gap')
-          screen.write(chunk.data)
+          batch += chunk.data
           cursor = chunk.seq
         }
+        if (batch) screen.write(batch)
         setTermStatus(data.status)
         if (data.status === 'exited' && data.chunks.length < 8) {
+          exited = true
           screen.write(`\r\n${labelsRef.current('insp.terminal.exited', { code: data.exitCode ?? '?' })}\r\n`)
           void triggerRecheckRef.current({ silent: true })
           return
         }
-        polling = setTimeout(() => { void poll() }, 80)
+        if (wakePending || data.chunks.length >= 16 || (data.status === 'exited' && data.chunks.length >= 8)) {
+          idlePolls = 0
+          schedulePoll(0)
+        } else if (data.chunks.length > 0) {
+          idlePolls = 0
+          schedulePoll(16)
+        } else {
+          idlePolls++
+          schedulePoll(idlePolls <= 3 ? 24 : idlePolls <= 8 ? 48 : 80)
+        }
       } catch (reason) {
+        pollInFlight = false
         fail(reason)
       }
     }
@@ -331,7 +384,7 @@ export function AgentLoginModal({
           terminalId = opened.terminalId
           if (closed) { await hubClient.delete(termPath(), { retries: 0 }).catch(() => undefined); return }
           setTermStatus('running')
-          resize()
+          resize(true)
           screen.focus()
           void poll()
         })
@@ -344,6 +397,7 @@ export function AgentLoginModal({
         unbindCopy()
         clearTimeout(polling)
         clearTimeout(inputTimer)
+        clearTimeout(resizeTimer)
         observer.disconnect()
         input.dispose()
         window.removeEventListener('pagehide', hide)

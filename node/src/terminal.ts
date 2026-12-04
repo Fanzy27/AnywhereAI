@@ -10,9 +10,11 @@ import { getSearchDirs } from './adapters/env.ts'
 
 const LIMIT = 8
 const BUFFER_CHUNKS = 256
+const CHUNK_COALESCE_BYTES = 16_384
+const READ_CHUNK_LIMIT = 32
 const TTL = 30_000
 type Chunk = { seq: number; data: string }
-interface Rec { info: TerminalInfo; ownerId: string; pty: IPty; output: Chunk[]; seq: number; status: 'running' | 'exited'; exitCode: number | null; timer: NodeJS.Timeout; inputs: Map<string, string> }
+interface Rec { info: TerminalInfo; ownerId: string; pty: IPty; output: Chunk[]; seq: number; lastServedSeq: number; status: 'running' | 'exited'; exitCode: number | null; timer: NodeJS.Timeout; inputs: Map<string, string> }
 export interface TerminalOptions { homeDir: string; env?: NodeJS.ProcessEnv; shell?: string }
 const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 const processChildren = (pid: number): number[] => {
@@ -68,12 +70,28 @@ export class TerminalRegistry {
     try { pty = spawn(shell, shellArgs, { cwd: input.cwd, env, name: 'xterm-256color', cols: input.cols, rows: input.rows }) }
     catch { throw new ProtocolError('E_AGENT_UNAVAILABLE', 'the device terminal could not start') }
     const info = { terminalId: input.terminalId, sessionId: input.sessionId, cwd: input.cwd, shell, pid: pty.pid, cols: input.cols, rows: input.rows }
-    const record: Rec = { info, ownerId: input.ownerId, pty, output: [], seq: 0, status: 'running', exitCode: null, timer: setTimeout(() => { void this.close(input) }, TTL), inputs: new Map() }
+    const record: Rec = { info, ownerId: input.ownerId, pty, output: [], seq: 0, lastServedSeq: 0, status: 'running', exitCode: null, timer: setTimeout(() => { void this.close(input) }, TTL), inputs: new Map() }
     record.timer.unref()
     this.records.set(input.terminalId, record)
     pty.onData(data => {
-      // Retain bounded raw ANSI/UTF-8 output; readers report gaps rather than pretend scrollback is complete.
-      for (let at = 0; at < data.length; at += 4_096) record.output.push({ seq: ++record.seq, data: data.slice(at, at + 4_096) })
+      // Retain bounded raw ANSI/UTF-8 output; coalesce consecutive unobserved writes into the tail chunk to avoid
+      // chunk-starvation & premature truncation during bursts while keeping every served seq strictly immutable.
+      let at = 0
+      while (at < data.length) {
+        const tail = record.output[record.output.length - 1]
+        if (tail && tail.seq > record.lastServedSeq && tail.data.length < CHUNK_COALESCE_BYTES) {
+          const room = CHUNK_COALESCE_BYTES - tail.data.length
+          let end = Math.min(data.length, at + room)
+          if (end < data.length && end > at + 1 && /[\uD800-\uDBFF]/.test(data[end - 1]!)) end--
+          tail.data += data.slice(at, end)
+          at = end
+          continue
+        }
+        let end = Math.min(data.length, at + CHUNK_COALESCE_BYTES)
+        if (end < data.length && end > at + 1 && /[\uD800-\uDBFF]/.test(data[end - 1]!)) end--
+        record.output.push({ seq: ++record.seq, data: data.slice(at, end) })
+        at = end
+      }
       if (record.output.length > BUFFER_CHUNKS) record.output.splice(0, record.output.length - BUFFER_CHUNKS)
     })
     pty.onExit(({ exitCode }) => { record.status = 'exited'; record.exitCode = exitCode })
@@ -109,8 +127,10 @@ export class TerminalRegistry {
   read(input: { terminalId: string; sessionId: string; ownerId: string; after: number }): TerminalReadResult {
     const record = this.require(input)
     if (input.after > record.seq) throw new ProtocolError('E_VALIDATION', 'terminal cursor is beyond the latest output')
-    const chunks = record.output.filter(chunk => chunk.seq > input.after).slice(0, 8)
-    return { terminalId: input.terminalId, chunks, cursor: chunks.at(-1)?.seq ?? input.after, truncated: input.after < (record.output[0]?.seq ?? 1) - 1, status: record.status, exitCode: record.exitCode }
+    const chunks = record.output.filter(chunk => chunk.seq > input.after).slice(0, READ_CHUNK_LIMIT)
+    const lastSeq = chunks.at(-1)?.seq
+    if (lastSeq !== undefined && lastSeq > record.lastServedSeq) record.lastServedSeq = lastSeq
+    return { terminalId: input.terminalId, chunks, cursor: lastSeq ?? input.after, truncated: input.after < (record.output[0]?.seq ?? 1) - 1, status: record.status, exitCode: record.exitCode }
   }
   async close(input: { terminalId: string; sessionId: string; ownerId: string }): Promise<{ closed: boolean }> {
     if (!this.records.has(input.terminalId)) return { closed: true }

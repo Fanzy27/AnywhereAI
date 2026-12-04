@@ -14,9 +14,10 @@ const protocolProject = await import('../../packages/protocol/src/project.ts' as
   PROJECT_BOT_MCP_TOOLS: readonly string[]
 }
 
-test('PROJECT_BOT_MCP_TOOLS matches exact 17 canonical tools in @anywhereai/protocol', () => {
+test('PROJECT_BOT_MCP_TOOLS matches exact 18 canonical tools in @anywhereai/protocol', () => {
   assert.equal(PROJECT_BOT_MCP_TOOL, 'mcp__anywhere__project_board')
-  assert.equal(PROJECT_BOT_MCP_TOOLS.size, 17)
+  assert.equal(PROJECT_BOT_MCP_TOOLS.size, 18)
+  assert.ok(PROJECT_BOT_MCP_TOOLS.has('mcp__anywhere__task_cancel'))
   assert.ok(PROJECT_BOT_MCP_TOOLS.has('mcp__anywhere__inbox_request'))
   assert.ok(PROJECT_BOT_MCP_TOOLS.has('mcp__anywhere__todo_add'))
   assert.ok(PROJECT_BOT_MCP_TOOLS.has('mcp__anywhere__device_list'))

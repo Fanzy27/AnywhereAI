@@ -95,6 +95,8 @@ if (role === 'agent') {
   const profile=loadProfileDirectory('dsh',dir,ANCHOR)
   if(profile.skippedBundles.some(b=>BUNDLES.includes(b.packageName)))throw new Error('required DSH bundle was not loaded')
   const browserCfg=resolveBrowserPluginConfig(process.env)
+  const playwrightWrapperUrl=new URL('./playwright-wrapper.mjs',import.meta.url).href
+  const explicitBrowserExe=typeof process.env.AA_BROWSER_EXECUTABLE_PATH==='string'&&process.env.AA_BROWSER_EXECUTABLE_PATH.trim()!==''?process.env.AA_BROWSER_EXECUTABLE_PATH.trim():undefined
   const patch=join(dirname(profile.dir),'anywhere-chief.patch.yml')
   writeFileSync(patch,stringify([
     {id:'ui-settings-models',name:'@deepseek-ai/dsh-client-ui-settings-models',config:{credentialOnboarding:false}},
@@ -102,7 +104,7 @@ if (role === 'agent') {
     {id:'agent-default-model',name:'@deepseek-ai/dsh-agent-default-model',config:{provider,model}},
     {id:'tool-present',name:'@deepseek-ai/dsh-tool-present'},
     {id:'ui-sidebar-browser',disabled:false},
-    {id:'bot',name:'ds-bot',config:{commandShield:false,memory:false,learning:false,...(browserCfg.plugin?{browserPlugin:browserCfg.plugin,browserHeadless:browserCfg.headless}:{})}},
+    {id:'bot',name:'ds-bot',config:{commandShield:false,memory:false,learning:false,...(browserCfg.plugin?{browserPlugin:browserCfg.plugin,browserHeadless:browserCfg.headless,playwrightUrl:playwrightWrapperUrl,...(explicitBrowserExe?{browserExecutablePath:explicitBrowserExe}:{})}:{})}},
     providerPlugin,
   ]),{mode:0o600})
   bootStage='run-profile'
@@ -172,6 +174,22 @@ if (role === 'agent') {
     if(typeof monitorAgentId==='string'&&monitorAgentId!==''&&clean===monitorAgentId.toLowerCase())return true
     if(typeof reporterAgentId==='string'&&reporterAgentId!==''&&clean===reporterAgentId.toLowerCase())return true
     return liveBuiltinWorkerRefs.has(clean)
+  }
+  const isManagedProjectBotTarget=ref=>{
+    const clean=typeof ref==='string'?ref.trim().toLowerCase():''
+    if(clean==='')return false
+    for(const item of projectBotsByAgentId.values()){
+      for(const cand of [item?.botAgentId,item?.botSessionId,item?.botName]){
+        if(typeof cand==='string'&&cand.trim().toLowerCase()===clean)return true
+      }
+    }
+    for(const bot of latestBotsById.values()){
+      if(!isProjectBot(bot,projectBotsByAgentId))continue
+      for(const cand of [bot.id,bot.sessionId,bot.name]){
+        if(typeof cand==='string'&&cand.trim().toLowerCase()===clean)return true
+      }
+    }
+    return false
   }
 
   // Live Bot Organization snapshot (`GET /api/v1/chief/bot-org`): drives each Bot's reporting supervisor, nameplate path,
@@ -369,9 +387,9 @@ if (role === 'agent') {
     const applyScopedPolicy=(targetAgent)=>{
       if(!targetAgent)return
       if(isChiefBot){
-        enforceChiefPolicy({agent:targetAgent,rootTools:ctx.get('tools'),contractText:scopedContractText,isUserMcpTool,browserPlugin:browserCfg.plugin,isBuiltinWorkerTarget})
+        enforceChiefPolicy({agent:targetAgent,rootTools:ctx.get('tools'),contractText:scopedContractText,isUserMcpTool,browserPlugin:browserCfg.plugin,isBuiltinWorkerTarget,isManagedProjectBotTarget})
       }else{
-        enforceSubordinateBotPolicy({agent:targetAgent,rootTools:ctx.get('tools'),contractText:scopedContractText,isUserMcpTool,allowProjectDispatch,allowBrowser:false,browserPlugin:browserCfg.plugin,isBuiltinWorkerTarget})
+        enforceSubordinateBotPolicy({agent:targetAgent,rootTools:ctx.get('tools'),contractText:scopedContractText,isUserMcpTool,allowProjectDispatch,allowBrowser:false,browserPlugin:browserCfg.plugin,isBuiltinWorkerTarget,isManagedProjectBotTarget})
       }
     }
     const sid=typeof bot?.sessionId==='string'&&bot.sessionId!==''?bot.sessionId:bot?.id
@@ -454,7 +472,7 @@ if (role === 'agent') {
       enforceProjectBotPolicy({agent:liveAgent,rootTools:ctx.get('tools'),setSandboxMode,vault,docPath:preMeta.docPath??null,configDocPath:preMeta.configDocPath??null,contractText:projectBotContract(vault,preMeta)})
     }else{
       const subMeta={...buildBotOrgPromptMeta({id:sid,name:intent.name,brief:intent.role},'custom'),botId:sid,botName:intent.name,...(intent.role?{role:intent.role}:{})}
-      enforceSubordinateBotPolicy({agent:liveAgent,rootTools:ctx.get('tools'),contractText:platformContract(vault,'subordinate-bot',subMeta),allowProjectDispatch:false,allowBrowser:false,browserPlugin:browserCfg.plugin,isBuiltinWorkerTarget})
+      enforceSubordinateBotPolicy({agent:liveAgent,rootTools:ctx.get('tools'),contractText:platformContract(vault,'subordinate-bot',subMeta),allowProjectDispatch:false,allowBrowser:false,browserPlugin:browserCfg.plugin,isBuiltinWorkerTarget,isManagedProjectBotTarget})
     }
   })
   const extractDutyFromInstructions=raw=>{

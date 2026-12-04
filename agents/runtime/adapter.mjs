@@ -118,12 +118,12 @@ export function formatVaultValidationFeedback(results) {
     lines.push(`- 文档：${path}（原因：${code}）`)
     if (code === 'E_GUIDE_UNREAD') {
       const unread = [...new Set(issues.flatMap((i) => {
-        const g = i?.params?.guides ?? i?.params?.unread
+        const g = i?.params?.paths ?? i?.params?.guides ?? i?.params?.unread
         return typeof g === 'string' ? g.split(/[,\s]+/).filter(Boolean) : []
       }))]
       lines.push(unread.length > 0
         ? `  处理：请先用原生 read 完整读取以下未读指南（如被截断必须读到末尾）：${unread.join('、')}，然后重新写入该文档。`
-        : '  处理：请先用原生 read 完整读取 Vault 根 AGENTS.md 和目标目录链上的 AGENTS.md（读到文件末尾），再重新写入该文档。')
+        : '  处理：请先用原生 read 完整读取 Vault 根 AGENTS.md 和目标目录链上实际存在的 AGENTS.md（不存在则勿盲读，读到文件末尾），再重新写入该文档。')
     } else if (code === 'E_CORE_LOCKED' || code === 'E_APPROVAL_REQUIRED' || code === 'E_AGENT_ACCESS') {
       lines.push('  处理：该文档受保护或需要用户审批，请勿重复写入；向用户说明无法直接改写，并给出可复制的建议草稿或引导其在文档页修改。')
     } else if (code === 'E_STALE_BASE' || code === 'E_CONFLICT') {

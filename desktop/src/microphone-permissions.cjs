@@ -1,7 +1,7 @@
 /**
  * Scoped Electron microphone permissions modelled on DSH (`apps/desktop/src/microphone-permissions.ts`).
  *
- * Keeps existing notifications + clipboard-sanitized-write grants untouched, and opens audio-only
+ * Keeps existing notifications + clipboard-sanitized-write + clipboard-read grants strictly scoped to the owned main frame, and opens audio-only
  * `media` access strictly for the owned main application window's main frame, triggering the real
  * macOS system authorization prompt via `systemPreferences.askForMediaAccess('microphone')`.
  */
@@ -88,7 +88,7 @@ async function requestMicPermission({ systemPreferences, platform = process.plat
 function installMicrophonePermissions({ session, getWindow, isAppUrl, systemPreferences, platform = process.platform }) {
   if (typeof session.setPermissionCheckHandler === 'function') {
     session.setPermissionCheckHandler((wc, permission, requestingOrigin, details) => {
-      if (permission === 'notifications' || permission === 'clipboard-sanitized-write') {
+      if (permission === 'notifications' || permission === 'clipboard-sanitized-write' || permission === 'clipboard-read') {
         return isOwnedMainFrame({ wc, win: getWindow(), details, origin: requestingOrigin, isAppUrl })
       }
       if (permission !== 'media') return false
@@ -100,7 +100,7 @@ function installMicrophonePermissions({ session, getWindow, isAppUrl, systemPref
   }
   if (typeof session.setPermissionRequestHandler === 'function') {
     session.setPermissionRequestHandler((wc, permission, callback, details) => {
-      if (permission === 'notifications' || permission === 'clipboard-sanitized-write') {
+      if (permission === 'notifications' || permission === 'clipboard-sanitized-write' || permission === 'clipboard-read') {
         callback(isOwnedMainFrame({ wc, win: getWindow(), details, origin: details?.requestingUrl, isAppUrl }))
         return
       }

@@ -8,7 +8,7 @@
  *  - `normalizeToolArgs` accepts legacy parameter aliases transparently while slimmed schemas omit them
  *  - Lightweight `BrowserService` bridges DS-Bot persistent `cookies.json` for `/api/v1/browser/status` & `/cookies`
  */
-import { test } from 'node:test'
+import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -18,7 +18,9 @@ import { MONITOR_BOT_TOOLS } from '../src/extract/worker.ts'
 import { REPORTER_BOT_TOOLS } from '../src/reports/runner.ts'
 import { BrowserService } from '../src/browser/service.ts'
 import { createRootLogger } from '../src/util/logger.ts'
-import { makeEnv, type Env } from './helpers.ts'
+import { makeEnv, stopShared, type Env } from './helpers.ts'
+
+after(async () => { await stopShared() })
 
 async function pairAgentToken(env: Env, agentId?: string): Promise<string> {
   const code = await env.auth.createPairingCode({ kind: 'admin' }, { role: 'client', agent: true, ...(agentId ? { agentId } : {}) })
@@ -56,11 +58,12 @@ test('Refined Hub MCP surface: exact per-role tool counts, zero removed tools, C
   try {
     const chiefTok = await pairAgentToken(env)
 
-    // 1. Chief sees exact 28 tools (< 40 KB schema) and ZERO worker-only or removed tools
+    // 1. Chief sees exact 29 tools (< 40 KB schema) and ZERO worker-only or removed tools
     const chiefTools = await mcpList(env, chiefTok)
     const chiefNames = chiefTools.map((t) => t.name)
-    assert.equal(chiefNames.length, 28)
+    assert.equal(chiefNames.length, 29)
     assert.ok(chiefNames.includes('todo_add'))
+    assert.ok(chiefNames.includes('task_cancel'))
     assert.ok(chiefNames.includes('schedule'))
     assert.ok(chiefNames.includes('watcher'))
     assert.ok(chiefNames.includes('custom_source'))
@@ -101,13 +104,14 @@ test('Refined Hub MCP surface: exact per-role tool counts, zero removed tools, C
     assert.equal(subTodoDenied.ok, false)
     assert.equal(subTodoDenied.code, 'E_FORBIDDEN')
 
-    // 4. Monitor (11) & Reporter (13) & Project Bot (17) tool sets match protocol/runner constants
+    // 4. Monitor (11) & Reporter (13) & Project Bot (18) tool sets match protocol/runner constants
     assert.equal(MONITOR_BOT_TOOLS.length, 11)
     assert.equal(REPORTER_BOT_TOOLS.length, 13)
-    assert.equal(PROJECT_BOT_TOOLS.length, 17)
+    assert.equal(PROJECT_BOT_TOOLS.length, 18)
     assert.equal((MONITOR_BOT_TOOLS as readonly string[]).includes('todo_add'), false)
     assert.equal((REPORTER_BOT_TOOLS as readonly string[]).includes('todo_add'), false)
     assert.equal((PROJECT_BOT_TOOLS as readonly string[]).includes('todo_add'), true)
+    assert.equal((PROJECT_BOT_TOOLS as readonly string[]).includes('task_cancel'), true)
 
     // 5. Reporter calling `chief_board` NEVER marks Chief's unread notices read; Chief calling `chief_board` DOES
     const repProv = await env.http('POST', '/api/v1/chief/reporter-bot', { body: { agentId: 'bot_rep_refined' } })

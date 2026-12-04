@@ -168,7 +168,15 @@ function clampInt(val, min, max, fallback) {
   return Math.max(min, Math.min(max, Math.trunc(n)))
 }
 
-function registerLocalTerminal({ ipcMain, trusted, app, getWindow }) {
+function buildSshRelayTerminalEnv(baseEnv = process.env) {
+  const env = { TERM: 'xterm-256color', COLORTERM: 'truecolor' }
+  for (const k of ['PATH', 'HOME', 'USER', 'SSH_AUTH_SOCK', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR']) {
+    if (baseEnv[k]) env[k] = baseEnv[k]
+  }
+  return env
+}
+
+function registerLocalTerminal({ ipcMain, trusted, app, getWindow, getLocalDeviceId, resolveRelayTerminal }) {
   const pty = loadPty(app)
   const records = new Map() // id -> { proc, owner, sender }
   const watchedSenders = new WeakSet()
@@ -183,8 +191,25 @@ function registerLocalTerminal({ ipcMain, trusted, app, getWindow }) {
     const r = records.get(String(id))
     if (!r) return
     records.delete(String(id))
+    try { r.flushOut?.() } catch { /* ignore */ }
     try { r.proc.kill() } catch { /* already gone */ }
   }
+
+  ipcMain.handle('aa:terminal:can-direct', async (event, input) => {
+    trusted(event)
+    return reply(async () => {
+      if (!pty) return { direct: false, kind: 'none' }
+      const deviceId = typeof input?.deviceId === 'string' ? input.deviceId.trim() : ''
+      if (!deviceId) return { direct: true, kind: 'local' }
+      const localId = typeof getLocalDeviceId === 'function' ? await getLocalDeviceId() : undefined
+      if (localId && localId === deviceId) return { direct: true, kind: 'local' }
+      if (typeof resolveRelayTerminal === 'function') {
+        const relay = await resolveRelayTerminal(deviceId)
+        if (relay) return { direct: true, kind: 'ssh-relay', host: relay.host }
+      }
+      return { direct: false, kind: 'none' }
+    })
+  })
 
   ipcMain.handle('aa:terminal:open', async (event, input) => {
     trusted(event)
@@ -198,12 +223,39 @@ function registerLocalTerminal({ ipcMain, trusted, app, getWindow }) {
       if (!existing && records.size >= MAX_TERMINALS) {
         throw Object.assign(new Error('E_TERMINAL_LIMIT'), { code: 'E_TERMINAL_LIMIT' })
       }
-      const home = typeof app?.getPath === 'function' ? app.getPath('home') : os.homedir()
-      const cwd = resolveTerminalCwd(input?.cwd, home)
-      const shell = shellFor()
-      const shellArgs = shellArgsFor(shell)
-      const pathKey = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH'
-      const extraDirs = await resolveNodeSearchDirs(app, home, process.env[pathKey] ?? '')
+      const requestedDeviceId = typeof input?.deviceId === 'string' ? input.deviceId.trim() : ''
+      const localId = requestedDeviceId && typeof getLocalDeviceId === 'function' ? await getLocalDeviceId() : undefined
+      let spawnCmd
+      let spawnArgs
+      let spawnOpts
+      let shell
+      let cwd
+      let transport = 'local'
+      if (requestedDeviceId && (!localId || requestedDeviceId !== localId)) {
+        const relay = typeof resolveRelayTerminal === 'function'
+          ? await resolveRelayTerminal(requestedDeviceId, input?.cwd)
+          : undefined
+        if (!relay) throw Object.assign(new Error('E_NOT_FOUND'), { code: 'E_NOT_FOUND' })
+        // Direct Electron IPC -> local `ssh -tt` PTY for locally hosted SSH relays (zero Cloud Hub round-trip / zero HTTP polling).
+        const sshEnv = buildSshRelayTerminalEnv(process.env)
+        spawnCmd = relay.sshBinary
+        spawnArgs = relay.sshArgs
+        spawnOpts = { name: 'xterm-256color', cols, rows, cwd: process.cwd(), env: sshEnv, encoding: 'utf8' }
+        shell = relay.shell
+        cwd = relay.cwd
+        transport = 'ssh-relay'
+      } else {
+        const home = typeof app?.getPath === 'function' ? app.getPath('home') : os.homedir()
+        cwd = resolveTerminalCwd(input?.cwd, home)
+        shell = shellFor()
+        const shellArgs = shellArgsFor(shell)
+        const pathKey = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH'
+        const extraDirs = await resolveNodeSearchDirs(app, home, process.env[pathKey] ?? '')
+        const env = buildLocalTerminalEnv({ baseEnv: process.env, home, extraDirs })
+        spawnCmd = shell
+        spawnArgs = shellArgs
+        spawnOpts = { name: 'xterm-256color', cols, rows, cwd, env, encoding: 'utf8' }
+      }
       if (quitting || event.sender.isDestroyed?.()) {
         throw Object.assign(new Error('E_TERMINAL_FAILED'), { code: 'E_TERMINAL_FAILED' })
       }
@@ -211,12 +263,38 @@ function registerLocalTerminal({ ipcMain, trusted, app, getWindow }) {
       else if (records.size >= MAX_TERMINALS) {
         throw Object.assign(new Error('E_TERMINAL_LIMIT'), { code: 'E_TERMINAL_LIMIT' })
       }
-      const env = buildLocalTerminalEnv({ baseEnv: process.env, home, extraDirs })
-      const proc = pty.spawn(shell, shellArgs, { name: 'xterm-256color', cols, rows, cwd, env, encoding: 'utf8' })
-      const record = { proc, owner: event.sender.id, sender: event.sender }
+      const proc = pty.spawn(spawnCmd, spawnArgs, spawnOpts)
+      let pendingOut = ''
+      let flushTimer = null
+      let lastImmediateAt = 0
+      const flushOut = () => {
+        if (flushTimer) { clearTimeout(flushTimer); flushTimer = null }
+        if (!pendingOut) return
+        const chunk = pendingOut
+        pendingOut = ''
+        lastImmediateAt = Date.now()
+        try { if (!event.sender.isDestroyed()) event.sender.send('aa:terminal:data', { id, data: chunk }) } catch { /* window gone */ }
+      }
+      const record = { proc, owner: event.sender.id, sender: event.sender, flushOut: () => { if (flushTimer) { clearTimeout(flushTimer); flushTimer = null } pendingOut = '' } }
       records.set(id, record)
-      proc.onData((data) => { try { if (!event.sender.isDestroyed()) event.sender.send('aa:terminal:data', { id, data }) } catch { /* window gone */ } })
+      proc.onData((data) => {
+        if (!data) return
+        const now = Date.now()
+        if (!pendingOut && !flushTimer && now - lastImmediateAt >= 4) {
+          // Leading-edge immediate send: 0 ms latency for interactive keystroke echo.
+          lastImmediateAt = now
+          try { if (!event.sender.isDestroyed()) event.sender.send('aa:terminal:data', { id, data }) } catch { /* window gone */ }
+          return
+        }
+        pendingOut += data
+        if (pendingOut.length >= 16384) {
+          flushOut()
+        } else if (!flushTimer) {
+          flushTimer = setTimeout(flushOut, 4)
+        }
+      })
       proc.onExit(({ exitCode, signal }) => {
+        flushOut()
         if (records.get(id) === record) records.delete(id)
         try { if (!event.sender.isDestroyed()) event.sender.send('aa:terminal:exit', { id, exitCode, ...(signal ? { signal } : {}) }) } catch { /* window gone */ }
       })
@@ -224,7 +302,7 @@ function registerLocalTerminal({ ipcMain, trusted, app, getWindow }) {
         watchedSenders.add(event.sender)
         event.sender.once('destroyed', () => { for (const [key, r] of [...records.entries()]) if (r.owner === event.sender.id) dispose(key) })
       }
-      return { terminalId: id, pid: proc.pid, shell, cwd, cols, rows }
+      return { terminalId: id, pid: proc.pid, shell, cwd, cols, rows, transport }
     })
   })
   ipcMain.handle('aa:terminal:input', (event, input) => {
@@ -254,4 +332,4 @@ function registerLocalTerminal({ ipcMain, trusted, app, getWindow }) {
   return { disposeAll: () => { quitting = true; for (const id of [...records.keys()]) dispose(id) } }
 }
 
-module.exports = { registerLocalTerminal, buildLocalTerminalEnv, shellFor, shellArgsFor, resolveTerminalCwd }
+module.exports = { registerLocalTerminal, buildLocalTerminalEnv, buildSshRelayTerminalEnv, shellFor, shellArgsFor, resolveTerminalCwd }

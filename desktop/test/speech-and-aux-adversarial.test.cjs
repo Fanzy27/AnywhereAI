@@ -72,16 +72,24 @@ test('microphone-permissions: denies notifications & clipboard-sanitized-write f
   // Main window main frame on app origin -> allowed
   assert.equal(checkHandler(mainWc, 'notifications', 'http://127.0.0.1:41234/', { isMainFrame: true }), true)
   assert.equal(checkHandler(mainWc, 'clipboard-sanitized-write', 'http://127.0.0.1:41234/', { isMainFrame: true }), true)
+  assert.equal(checkHandler(mainWc, 'clipboard-read', 'http://127.0.0.1:41234/', { isMainFrame: true }), true)
   assert.equal(await req(mainWc, 'notifications', { isMainFrame: true, requestingUrl: 'http://127.0.0.1:41234/' }), true)
+  assert.equal(await req(mainWc, 'clipboard-read', { isMainFrame: true, requestingUrl: 'http://127.0.0.1:41234/' }), true)
 
   // Sandboxed HTML iframe (subframe), foreign origin, or other WebContents -> MUST BE DENIED!
   assert.equal(checkHandler(mainWc, 'notifications', 'http://127.0.0.1:41234/', { isMainFrame: false }), false)
   assert.equal(checkHandler(mainWc, 'clipboard-sanitized-write', 'http://127.0.0.1:41234/', { isMainFrame: false }), false)
+  assert.equal(checkHandler(mainWc, 'clipboard-read', 'http://127.0.0.1:41234/', { isMainFrame: false }), false)
   assert.equal(checkHandler(mainWc, 'notifications', 'https://evil.example/', { isMainFrame: true }), false)
+  assert.equal(checkHandler(mainWc, 'clipboard-read', 'https://evil.example/', { isMainFrame: true }), false)
   assert.equal(checkHandler(otherWc, 'clipboard-sanitized-write', 'http://127.0.0.1:41234/', { isMainFrame: true }), false)
+  assert.equal(checkHandler(otherWc, 'clipboard-read', 'http://127.0.0.1:41234/', { isMainFrame: true }), false)
   assert.equal(await req(mainWc, 'notifications', { isMainFrame: false, requestingUrl: 'http://127.0.0.1:41234/' }), false)
   assert.equal(await req(mainWc, 'clipboard-sanitized-write', { isMainFrame: true, requestingUrl: 'https://evil.example/' }), false)
+  assert.equal(await req(mainWc, 'clipboard-read', { isMainFrame: false, requestingUrl: 'http://127.0.0.1:41234/' }), false)
+  assert.equal(await req(mainWc, 'clipboard-read', { isMainFrame: true, requestingUrl: 'https://evil.example/' }), false)
   assert.equal(await req(otherWc, 'notifications', { isMainFrame: true, requestingUrl: 'http://127.0.0.1:41234/' }), false)
+  assert.equal(await req(otherWc, 'clipboard-read', { isMainFrame: true, requestingUrl: 'http://127.0.0.1:41234/' }), false)
 })
 
 test('microphone-permissions: deduplicates concurrent macOS askForMediaAccess calls and opens System Settings on denied/restricted when requested', async () => {

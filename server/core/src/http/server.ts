@@ -243,8 +243,8 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
   app.addHook('onRequest', async (req, reply) => {
     reply.header('access-control-allow-origin', '*')
     reply.header('access-control-allow-methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS')
-    reply.header('access-control-allow-headers', 'authorization,content-type,accept,last-event-id,range,x-attachment-name,x-attachment-kind,x-session-id,x-asset-path,x-doc-path,x-asset-name,x-watcher-token')
-    reply.header('access-control-expose-headers', 'content-disposition,content-length,content-range,etag,x-content-sha256')
+    reply.header('access-control-allow-headers', 'authorization,content-type,accept,last-event-id,range,if-none-match,x-attachment-name,x-attachment-kind,x-session-id,x-asset-path,x-doc-path,x-asset-name,x-watcher-token')
+    reply.header('access-control-expose-headers', 'content-disposition,content-length,content-range,etag,x-content-sha256,x-file-size,x-file-mtime,x-file-path')
     reply.header('access-control-max-age', '600')
   })
   // Explicit OPTIONS routes: Fastify runs request hooks only after a route matches, so the wildcard hook above
@@ -924,7 +924,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     return t.principal
   }
 
-  /** Shared raw file streamer with HTTP Range (206), `nosniff`, and sandboxed CSP for both session & device routes. */
+  /** Shared raw file streamer with HTTP Range (206), ETag/304, `nosniff`, and sandboxed CSP for both session & device routes. */
   const streamRawFile = async (
     req: FastifyRequest,
     reply: FastifyReply,
@@ -934,48 +934,111 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       readChunk: (path: string, offset: number, length: number) => Promise<ResultOf<'node.file.read_chunk'>>
     },
   ) => {
-    const stat = await ops.stat(q.path)
-    if (stat.kind !== 'file') {
-      throw new ProtocolError('E_VALIDATION', 'path is not a regular file', { path: stat.path })
-    }
-    const totalSize = stat.size
-    const mimeType = stat.mimeType || fileMimeTypeForPath(stat.path)
-    const fileName = stat.path.split(/[\\/]/).filter(Boolean).pop() || 'file'
-    const asciiName = fileName.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'file'
     const isDownload = q.download === '1' || q.download === 'true'
     const disposition = isDownload ? 'attachment' : 'inline'
     const maxBytes = isDownload ? FILE_DOWNLOAD_MAX_BYTES : FILE_RAW_MAX_BYTES
     const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : ''
 
+    // Size raw chunks to fit comfortably inside the configured WS `AA_MAX_FRAME_BYTES` (accounting for base64 + JSON framing).
+    const maxRawForFrame = Math.max(4_096, Math.floor(((hub.cfg.AA_MAX_FRAME_BYTES - 4_096) * 3) / 4))
+    const chunkCap = Math.min(FILE_CHUNK_MAX_BYTES, maxRawForFrame)
+
+    let resolvedPath = q.path
+    let totalSize = 0
+    let mtimeMs = 0
+    let mimeType = ''
     let start = 0
-    let end = totalSize > 0 ? totalSize - 1 : -1
+    let end = -1
     let partial = false
+    let firstChunk: ResultOf<'node.file.read_chunk'> | undefined
+
+    let needsPreStat = false
+    let reqStart = 0
+    let reqEnd: number | undefined
+    let suffixBytes: number | undefined
+
     if (rangeHeader) {
       const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader)
-      if (!m || totalSize === 0) {
-        return reply.status(416).header('content-range', `bytes */${String(totalSize)}`).send()
-      }
-      const rawStart = m[1] ?? ''
-      const rawEnd = m[2] ?? ''
-      if (rawStart === '' && rawEnd === '') {
-        return reply.status(416).header('content-range', `bytes */${String(totalSize)}`).send()
-      }
-      if (rawStart === '') {
-        const suffix = Number.parseInt(rawEnd, 10)
-        if (!Number.isSafeInteger(suffix) || suffix <= 0) {
-          return reply.status(416).header('content-range', `bytes */${String(totalSize)}`).send()
-        }
-        start = Math.max(0, totalSize - suffix)
-        end = totalSize - 1
+      if (!m) {
+        needsPreStat = true
       } else {
-        start = Number.parseInt(rawStart, 10)
-        end = rawEnd === '' ? totalSize - 1 : Math.min(totalSize - 1, Number.parseInt(rawEnd, 10))
-        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= totalSize || end < start) {
-          return reply.status(416).header('content-range', `bytes */${String(totalSize)}`).send()
+        const rawStart = m[1] ?? ''
+        const rawEnd = m[2] ?? ''
+        if (rawStart === '' && rawEnd === '') {
+          needsPreStat = true
+        } else if (rawStart === '') {
+          const suffix = Number.parseInt(rawEnd, 10)
+          if (!Number.isSafeInteger(suffix) || suffix <= 0) {
+            needsPreStat = true
+          } else {
+            suffixBytes = suffix
+            needsPreStat = true
+          }
+        } else {
+          reqStart = Number.parseInt(rawStart, 10)
+          reqEnd = rawEnd === '' ? undefined : Number.parseInt(rawEnd, 10)
+          if (!Number.isSafeInteger(reqStart) || reqStart < 0 || (reqEnd !== undefined && (!Number.isSafeInteger(reqEnd) || reqEnd < reqStart))) {
+            needsPreStat = true
+          } else {
+            partial = true
+          }
         }
       }
-      partial = true
     }
+
+    if (needsPreStat) {
+      const stat = await ops.stat(q.path)
+      if (stat.kind !== 'file') {
+        throw new ProtocolError('E_VALIDATION', 'path is not a regular file', { path: stat.path, kind: stat.kind })
+      }
+      resolvedPath = stat.path
+      totalSize = stat.size
+      mtimeMs = stat.mtimeMs
+      mimeType = stat.mimeType || fileMimeTypeForPath(stat.path)
+      if (suffixBytes === undefined || totalSize === 0) {
+        return reply.status(416).header('content-range', `bytes */${String(totalSize)}`).send()
+      }
+      start = Math.max(0, totalSize - suffixBytes)
+      end = totalSize - 1
+      partial = true
+    } else {
+      // Single-RPC fast path: read the first chunk directly without a redundant pre-flight `node.file.stat` round-trip.
+      // `node.file.read_chunk` already returns `path`, `size`, `mtimeMs`, and `eof` in one device/SSH call.
+      const firstLen = reqEnd !== undefined ? Math.min(chunkCap, Math.max(1, reqEnd - reqStart + 1)) : chunkCap
+      try {
+        firstChunk = await ops.readChunk(q.path, reqStart, firstLen)
+      } catch (err) {
+        if (err instanceof ProtocolError && err.code === 'E_NOT_FOUND') {
+          const st = await ops.stat(q.path).catch(() => undefined)
+          if (st && st.kind !== 'file') {
+            throw new ProtocolError('E_VALIDATION', 'path is not a regular file', { path: st.path, kind: st.kind })
+          }
+        }
+        throw err
+      }
+      resolvedPath = firstChunk.path || q.path
+      totalSize = firstChunk.size
+      mtimeMs = firstChunk.mtimeMs
+      mimeType = fileMimeTypeForPath(resolvedPath)
+      if (partial) {
+        if (totalSize === 0 || reqStart < 0 || reqStart >= totalSize) {
+          return reply.status(416).header('content-range', `bytes */${String(totalSize)}`).send()
+        }
+        start = reqStart
+        end = reqEnd === undefined ? totalSize - 1 : Math.min(totalSize - 1, reqEnd)
+        if (end < start) {
+          return reply.status(416).header('content-range', `bytes */${String(totalSize)}`).send()
+        }
+      } else {
+        start = 0
+        end = totalSize > 0 ? totalSize - 1 : -1
+      }
+    }
+
+    const fileName = resolvedPath.split(/[\\/]/).filter(Boolean).pop() || 'file'
+    const asciiName = fileName.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'file'
+    const etag = `"f-${String(totalSize)}-${String(mtimeMs)}"`
+    const encodedPath = encodeURIComponent(resolvedPath)
 
     const spanLength = end >= start ? (end - start + 1) : 0
     if (spanLength > maxBytes) {
@@ -986,6 +1049,18 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       )
     }
 
+    const ifNoneMatch = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'].trim() : ''
+    if (!partial && !isDownload && ifNoneMatch && ifNoneMatch === etag) {
+      return reply
+        .status(304)
+        .header('etag', etag)
+        .header('x-file-size', String(totalSize))
+        .header('x-file-mtime', String(mtimeMs))
+        .header('x-file-path', encodedPath)
+        .header('cache-control', 'private, no-cache')
+        .send()
+    }
+
     if (spanLength === 0) {
       return reply
         .status(partial ? 206 : 200)
@@ -993,20 +1068,21 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
         .header('accept-ranges', 'bytes')
         .header('content-length', '0')
         .header('content-disposition', `${disposition}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`)
-        .header('etag', `"f-${String(totalSize)}-${String(stat.mtimeMs)}"`)
+        .header('etag', etag)
+        .header('x-file-size', String(totalSize))
+        .header('x-file-mtime', String(mtimeMs))
+        .header('x-file-path', encodedPath)
         .header('cache-control', 'private, no-store')
         .header('x-content-type-options', 'nosniff')
         .header('content-security-policy', "default-src 'none'; sandbox")
         .send(Buffer.alloc(0))
     }
 
-    // Size raw chunks to fit comfortably inside the configured WS `AA_MAX_FRAME_BYTES` (accounting for base64 + JSON framing).
-    const maxRawForFrame = Math.max(4_096, Math.floor(((hub.cfg.AA_MAX_FRAME_BYTES - 4_096) * 3) / 4))
-    const chunkCap = Math.min(FILE_CHUNK_MAX_BYTES, maxRawForFrame)
-
     // Pull the first chunk eagerly BEFORE setting binary headers so device/permission errors become clean JSON HTTP errors.
-    const firstLen = Math.min(chunkCap, spanLength)
-    const firstChunk = await ops.readChunk(stat.path, start, firstLen)
+    if (!firstChunk) {
+      const firstLen = Math.min(chunkCap, spanLength)
+      firstChunk = await ops.readChunk(resolvedPath, start, firstLen)
+    }
     const firstBuf = Buffer.from(firstChunk.contentBase64, 'base64')
     const firstSlice = firstBuf.length > spanLength ? firstBuf.subarray(0, spanLength) : firstBuf
     const singleReply = firstSlice.length >= spanLength || firstChunk.eof
@@ -1018,7 +1094,10 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       .header('accept-ranges', 'bytes')
       .header('content-length', String(responseLen))
       .header('content-disposition', `${disposition}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`)
-      .header('etag', `"f-${String(totalSize)}-${String(stat.mtimeMs)}"`)
+      .header('etag', etag)
+      .header('x-file-size', String(totalSize))
+      .header('x-file-mtime', String(mtimeMs))
+      .header('x-file-path', encodedPath)
       .header('cache-control', 'private, no-store')
       .header('x-content-type-options', 'nosniff')
       .header('content-security-policy', "default-src 'none'; sandbox")
@@ -1043,7 +1122,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
           const off = nextOffset
           nextOffset += len
           remaining -= len
-          const promise = ops.readChunk(stat.path, off, len)
+          const promise = ops.readChunk(resolvedPath, off, len)
           // Prevent unhandled rejection if an earlier chunk fails or downstream closes early.
           promise.catch(() => undefined)
           queue.push({ expected: len, promise })
@@ -1053,8 +1132,8 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       while (queue.length > 0) {
         const next = queue.shift()!
         const chunk = await next.promise
-        if (chunk.size !== totalSize || chunk.mtimeMs !== stat.mtimeMs) {
-          throw new ProtocolError('E_CONFLICT', 'file changed while reading', { path: stat.path })
+        if (chunk.size !== totalSize || chunk.mtimeMs !== mtimeMs) {
+          throw new ProtocolError('E_CONFLICT', 'file changed while reading', { path: resolvedPath })
         }
         const buf = Buffer.from(chunk.contentBase64, 'base64')
         const piece = buf.length > next.expected ? buf.subarray(0, next.expected) : buf

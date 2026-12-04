@@ -430,3 +430,58 @@ test('preload: concurrent consumeDeepLink calls on mount coalesce so sibling Rea
   assert.equal(invokeCount, 2)
   assert.equal(p3, null)
 })
+
+// =========================================================================
+// 7. macOS Cmd+V Paste Safeguard & Native Editable Context Menu
+// =========================================================================
+
+test('main-shell: isMacPasteShortcutInput matches macOS Cmd+V (incl. CapsLock & IME KeyV) and avoids Dvorak/non-macOS conflicts', () => {
+  assert.equal(typeof mainShell.isMacPasteShortcutInput, 'function')
+  const base = { type: 'keyDown', key: 'v', code: 'KeyV', meta: true, control: false, alt: false, shift: false }
+  assert.equal(mainShell.isMacPasteShortcutInput(base, true), true)
+  assert.equal(mainShell.isMacPasteShortcutInput({ ...base, key: 'V' }, true), true)
+  assert.equal(mainShell.isMacPasteShortcutInput({ ...base, key: 'Process', code: 'KeyV' }, true), true)
+  assert.equal(mainShell.isMacPasteShortcutInput({ ...base, key: 'м', code: 'KeyV' }, true), true)
+  // Dvorak Cmd+K on physical KeyV must NOT trigger paste
+  assert.equal(mainShell.isMacPasteShortcutInput({ ...base, key: 'k', code: 'KeyV' }, true), false)
+  // Non-macOS, keyUp, extra modifiers must not match
+  assert.equal(mainShell.isMacPasteShortcutInput(base, false), false)
+  assert.equal(mainShell.isMacPasteShortcutInput({ ...base, type: 'keyUp' }, true), false)
+  assert.equal(mainShell.isMacPasteShortcutInput({ ...base, shift: true }, true), false)
+  assert.equal(mainShell.isMacPasteShortcutInput({ ...base, alt: true }, true), false)
+  assert.equal(mainShell.isMacPasteShortcutInput({ ...base, control: true }, true), false)
+})
+
+test('main-shell: buildEditableContextMenuTemplate provides Cut/Copy/Paste on editable fields, Copy on selection, and wires main window listeners', () => {
+  assert.equal(typeof mainShell.buildEditableContextMenuTemplate, 'function')
+  const macEditable = mainShell.buildEditableContextMenuTemplate(
+    { isEditable: true, selectionText: '', editFlags: { canCut: false, canCopy: false, canPaste: false, canSelectAll: true } },
+    { mac: true },
+  )
+  assert.deepEqual(
+    macEditable.map((item) => item.role || item.type),
+    ['cut', 'copy', 'paste', 'pasteAndMatchStyle', 'separator', 'selectAll'],
+  )
+  // Paste must remain enabled on editable targets even if Blink editFlags.canPaste is stale
+  assert.equal(macEditable.find((item) => item.role === 'paste').enabled, true)
+  assert.equal(macEditable.find((item) => item.role === 'cut').enabled, false)
+
+  const winEditable = mainShell.buildEditableContextMenuTemplate(
+    { isEditable: true, selectionText: 'abc', editFlags: { canCut: true, canCopy: true, canPaste: true, canSelectAll: true } },
+    { mac: false },
+  )
+  assert.deepEqual(
+    winEditable.map((item) => item.role || item.type),
+    ['cut', 'copy', 'paste', 'separator', 'selectAll'],
+  )
+
+  const nonEditableSelected = mainShell.buildEditableContextMenuTemplate({ isEditable: false, selectionText: 'hello', editFlags: { canCopy: true } })
+  assert.deepEqual(nonEditableSelected, [{ role: 'copy', enabled: true }])
+
+  const nonEditableBlank = mainShell.buildEditableContextMenuTemplate({ isEditable: false, selectionText: '   ', editFlags: {} })
+  assert.deepEqual(nonEditableBlank, [])
+
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.cjs'), 'utf8')
+  assert.match(src, /win\.webContents\.on\('before-input-event'/, 'main BrowserWindow must wire macOS Cmd+V before-input-event safeguard')
+  assert.match(src, /win\.webContents\.on\('context-menu'/, 'main BrowserWindow must wire native editable context-menu')
+})

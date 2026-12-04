@@ -403,3 +403,40 @@ test('POST /api/v1/files/download-ticket enforces pre-flight limits (100 MiB vs 
     dev.handlers.set('node.file.read_chunk', origChunk)
   }
 })
+
+test('GET /files/raw uses single-RPC read_chunk fast path (zero pre-stat), emits x-file-* metadata headers, and honors If-None-Match 304', async () => {
+  reset()
+  await dev.upsertSession('fs-fast')
+  const txt = Buffer.from('export const fast = true\n', 'utf8')
+  binaryFiles.set('/repo/fast.ts', { buf: txt, mtimeMs: 1_700_000_009_999, mimeType: 'text/typescript; charset=utf-8' })
+
+  // 1. Full inline fetch: MUST NOT call node.file.stat (1 RPC total!)
+  const r1 = await fetch(`${env.base}/api/v1/sessions/fs-fast/files/raw?path=${encodeURIComponent('/repo/fast.ts')}`, {
+    headers: { authorization: `Bearer ${ADMIN}` },
+  })
+  assert.equal(r1.status, 200)
+  assert.equal(statCalls.length, 0, 'inline /files/raw should skip redundant node.file.stat')
+  assert.equal(chunkCalls.length, 1, 'small file should complete in 1 read_chunk RPC')
+  assert.equal(r1.headers.get('x-file-size'), String(txt.length))
+  assert.equal(r1.headers.get('x-file-mtime'), '1700000009999')
+  assert.equal(decodeURIComponent(r1.headers.get('x-file-path') ?? ''), '/repo/fast.ts')
+  const etag = r1.headers.get('etag')
+  assert.ok(etag, 'ETag header must be set')
+  assert.equal(Buffer.compare(Buffer.from(await r1.arrayBuffer()), txt), 0)
+
+  // 2. Conditional revalidation with matching If-None-Match returns 304 Not Modified with empty body
+  const r304 = await fetch(`${env.base}/api/v1/sessions/fs-fast/files/raw?path=${encodeURIComponent('/repo/fast.ts')}`, {
+    headers: { authorization: `Bearer ${ADMIN}`, 'if-none-match': etag! },
+  })
+  assert.equal(r304.status, 304)
+  assert.equal((await r304.arrayBuffer()).byteLength, 0)
+  assert.equal(statCalls.length, 0)
+
+  // 3. Explicit byte range also skips pre-stat
+  const rRange = await fetch(`${env.base}/api/v1/sessions/fs-fast/files/raw?path=${encodeURIComponent('/repo/fast.ts')}`, {
+    headers: { authorization: `Bearer ${ADMIN}`, range: 'bytes=0-5' },
+  })
+  assert.equal(rRange.status, 206)
+  assert.equal(statCalls.length, 0, 'explicit bytes=start-end Range should skip pre-stat')
+  assert.equal(await rRange.text(), 'export')
+})

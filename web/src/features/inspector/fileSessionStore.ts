@@ -10,6 +10,7 @@
  */
 import type { DirEntry, FileSource, OpenFile } from './useInspector'
 import type { BrowserTabsState } from './browserTabs'
+import type { FileHistoryEntry, WorkspaceTab, WorkspaceTabsState } from './workspaceTabs'
 
 export const MAX_INSPECTOR_FILE_SESSIONS = 48
 export const INSPECTOR_FILES_STORAGE_KEY = 'aa.inspector.files.v1'
@@ -46,6 +47,7 @@ export interface SessionInspectorUiState {
   activeDiffPath?: string | null
   expandedDiffs?: Record<string, boolean>
   browserTabs?: BrowserTabsState
+  workspaceTabs?: WorkspaceTabsState
   mobileFileOpen?: boolean
 }
 
@@ -77,6 +79,7 @@ interface PersistedSessionRecord {
   activeDiffPath?: string | null
   expandedDiffs?: Record<string, boolean>
   browserTabs?: BrowserTabsState
+  workspaceTabs?: WorkspaceTabsState
   mobileFileOpen?: boolean
   updatedAt: number
 }
@@ -203,6 +206,70 @@ function loadPersistedMap(): Map<string, PersistedSessionRecord> {
             browserTabs = { tabs, activeId, seq }
           }
         }
+        let workspaceTabs: WorkspaceTabsState | undefined
+        if (
+          rec.workspaceTabs
+          && typeof rec.workspaceTabs === 'object'
+          && Array.isArray(rec.workspaceTabs.tabs)
+          && rec.workspaceTabs.tabs.length > 0
+          && typeof rec.workspaceTabs.activeId === 'string'
+        ) {
+          const parsedTabs: WorkspaceTab[] = []
+          for (const rawTab of rec.workspaceTabs.tabs) {
+            if (!rawTab || typeof rawTab !== 'object' || typeof rawTab.id !== 'string' || !rawTab.id) continue
+            const kind = rawTab.kind
+            if (kind !== 'launcher' && kind !== 'files' && kind !== 'terminal' && kind !== 'browser' && kind !== 'subagents') continue
+            if (kind === 'files') {
+              const rawHist = Array.isArray(rawTab.fileHistory) ? rawTab.fileHistory : []
+              const cleanedHist: FileHistoryEntry[] = []
+              for (const h of rawHist) {
+                if (!h || typeof h !== 'object') continue
+                if (h.view === 'hub') cleanedHist.push({ view: 'hub' })
+                else if (h.view === 'changes') cleanedHist.push({ view: 'changes' })
+                else if (h.view === 'file' && typeof h.fileKey === 'string' && h.fileKey && typeof h.path === 'string' && h.path) {
+                  cleanedHist.push({ view: 'file', fileKey: h.fileKey, path: h.path, ...(typeof h.title === 'string' && h.title ? { title: h.title } : {}) })
+                }
+              }
+              const history: FileHistoryEntry[] = cleanedHist.length > 0 ? cleanedHist : [{ view: 'hub' }]
+              const idx = typeof rawTab.fileHistoryIdx === 'number' && Number.isFinite(rawTab.fileHistoryIdx)
+                ? Math.max(0, Math.min(rawTab.fileHistoryIdx, history.length - 1))
+                : history.length - 1
+              parsedTabs.push({
+                id: rawTab.id,
+                kind: 'files',
+                fileHistory: history,
+                fileHistoryIdx: idx,
+                treeOpen: rawTab.treeOpen === true,
+              })
+            } else if (kind === 'browser') {
+              const url = typeof rawTab.url === 'string' ? rawTab.url : ''
+              parsedTabs.push({
+                id: rawTab.id,
+                kind: 'browser',
+                ...(typeof rawTab.browserId === 'string' && rawTab.browserId ? { browserId: rawTab.browserId } : {}),
+                initialUrl: url || (typeof rawTab.initialUrl === 'string' ? rawTab.initialUrl : ''),
+                url,
+                browserTitle: typeof rawTab.browserTitle === 'string' ? rawTab.browserTitle : '',
+                browserLoading: false,
+                browserError: null,
+              })
+            } else if (kind === 'terminal') {
+              parsedTabs.push({
+                id: rawTab.id,
+                kind: 'terminal',
+                ...(typeof rawTab.terminalKey === 'string' && rawTab.terminalKey ? { terminalKey: rawTab.terminalKey } : {}),
+              })
+            } else {
+              parsedTabs.push({ id: rawTab.id, kind })
+            }
+          }
+          if (parsedTabs.length > 0) {
+            const activeId = parsedTabs.some((t) => t.id === rec.workspaceTabs!.activeId) ? rec.workspaceTabs.activeId : parsedTabs[0]!.id
+            const seq = typeof rec.workspaceTabs.seq === 'number' && Number.isFinite(rec.workspaceTabs.seq) ? rec.workspaceTabs.seq : parsedTabs.length
+            const browserSeq = typeof rec.workspaceTabs.browserSeq === 'number' && Number.isFinite(rec.workspaceTabs.browserSeq) ? rec.workspaceTabs.browserSeq : 0
+            workspaceTabs = { tabs: parsedTabs, activeId, seq, browserSeq }
+          }
+        }
         persistedCache.set(k, {
           files,
           activePath,
@@ -212,6 +279,7 @@ function loadPersistedMap(): Map<string, PersistedSessionRecord> {
           ...(typeof rec.activeDiffPath === 'string' && rec.activeDiffPath ? { activeDiffPath: rec.activeDiffPath } : {}),
           ...(expandedDiffs ? { expandedDiffs } : {}),
           ...(browserTabs ? { browserTabs } : {}),
+          ...(workspaceTabs ? { workspaceTabs } : {}),
           ...(rec.mobileFileOpen === true && activePath !== null ? { mobileFileOpen: true } : {}),
           updatedAt: typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0,
         })
@@ -252,6 +320,7 @@ function hasUiState(ui: SessionInspectorUiState): boolean {
     || ui.activeDiffPath
     || (ui.expandedDiffs && Object.keys(ui.expandedDiffs).length > 0)
     || ui.browserTabs
+    || ui.workspaceTabs
     || ui.mobileFileOpen,
   )
 }
@@ -297,6 +366,16 @@ function persistEntryFor(cacheKey: string, entry: CacheEntry | undefined): void 
         })),
       }
     : undefined
+  const workspaceTabs = entry.ui.workspaceTabs
+    ? {
+        ...entry.ui.workspaceTabs,
+        tabs: entry.ui.workspaceTabs.tabs.map((t) => (
+          t.kind === 'browser'
+            ? { ...t, initialUrl: t.url || t.initialUrl || '', browserLoading: false, browserError: null }
+            : t
+        )),
+      }
+    : undefined
   map.set(persistKey, {
     files,
     activePath: entry.activePath,
@@ -306,6 +385,7 @@ function persistEntryFor(cacheKey: string, entry: CacheEntry | undefined): void 
     ...(entry.ui.activeDiffPath ? { activeDiffPath: entry.ui.activeDiffPath } : {}),
     ...(entry.ui.expandedDiffs && Object.keys(entry.ui.expandedDiffs).length > 0 ? { expandedDiffs: entry.ui.expandedDiffs } : {}),
     ...(browserTabs ? { browserTabs } : {}),
+    ...(workspaceTabs ? { workspaceTabs } : {}),
     ...(entry.ui.mobileFileOpen && entry.activePath !== null ? { mobileFileOpen: true } : {}),
     updatedAt: nextTimestamp(),
   })
@@ -391,6 +471,7 @@ export function bindSessionPersistKey(cacheKey: string | null, persistKey: strin
       ...(stored.activeDiffPath ? { activeDiffPath: stored.activeDiffPath } : {}),
       ...(stored.expandedDiffs ? { expandedDiffs: { ...stored.expandedDiffs } } : {}),
       ...(stored.browserTabs ? { browserTabs: stored.browserTabs } : {}),
+      ...(stored.workspaceTabs ? { workspaceTabs: stored.workspaceTabs } : {}),
       ...(stored.mobileFileOpen && validActive !== null ? { mobileFileOpen: true } : {}),
     },
   }
@@ -518,6 +599,20 @@ export function writeSessionBrowserTabs(key: string | null, state: BrowserTabsSt
   if (!key) return
   if (!state && !entries.has(key)) return
   patchSessionInspectorUi(key, { browserTabs: state })
+}
+
+export function readSessionWorkspaceTabs(key: string | null): WorkspaceTabsState | undefined {
+  if (!key) return undefined
+  const entry = entries.get(key)
+  if (!entry?.ui.workspaceTabs) return undefined
+  touch(key, entry)
+  return entry.ui.workspaceTabs
+}
+
+export function writeSessionWorkspaceTabs(key: string | null, state: WorkspaceTabsState | undefined): void {
+  if (!key) return
+  if (!state && !entries.has(key)) return
+  patchSessionInspectorUi(key, { workspaceTabs: state })
 }
 
 export function setSessionFileBlob(key: string | null, path: string, nextUrl: string | undefined): void {

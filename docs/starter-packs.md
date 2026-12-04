@@ -8,10 +8,10 @@
 
 | id | 名称 | 给谁 | 首页重点 | 起步目录 |
 |---|---|---|---|---|
-| `general` | 通用 / 极简 | 想先用起来的人（默认） | 日程、待办、最近文档、需要你、快速记录 | `knowledge/` `life/` `journal/`（分片） |
-| `researcher` | 研究者 | 写论文、做实验 | 本周截止、在读清单、项目推进、Agent 状态 | `knowledge/` `life/` `journal/` `projects/first-paper`（所有者 + 子文档） |
-| `developer` | 开发者 | 写代码、让 Agent 跑任务 | 待办、进行中的任务、常用命令、项目 | `knowledge/` `life/` `journal/` `projects/first-service`（所有者 + 子文档） |
-| `student` | 学生 | 上课、交作业 | 日程（3 天）、作业、本周截止、课表、本周统计 | `courses/` `life/` `journal/` |
+| `general` | 通用 / 极简 | 想先用起来的人（默认） | 日程、待办、项目推进、最近文档、需要你 | `knowledge/` `life/` `journal/`（分片） |
+| `researcher` | 研究者 | 写论文、做实验 | 日程、待办、项目推进、在读清单、需要你 | `knowledge/` `life/` `journal/` `projects/first-paper`（所有者 + 子文档） |
+| `developer` | 开发者 | 写代码、让 Agent 跑任务 | 日程、待办、项目推进、常用命令、最近文档、需要你 | `knowledge/` `life/` `journal/` `projects/first-service`（所有者 + 子文档） |
+| `student` | 学生 | 上课、交作业 | 日程（3 天）、作业与待办、项目推进、课表、最近文档、需要你 | `courses/` `life/` `journal/` |
 
 所有 4 套启动包默认自带「生活」类目（`life/`）：含目录规则 `life/AGENTS.md`、总览 `life/overview`（`type: area`）、健康与作息 `life/health`（`type: area`, `zone: personal`）与日常与计划 `life/routines`（`type: note`），并在 `system/nav` 的 `## mounted` 挂载 `- life {label: 生活, label_en: Life, icon: heart, order: 70, area: life}`。
 

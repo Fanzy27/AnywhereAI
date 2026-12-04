@@ -1,8 +1,8 @@
 // Runtime policy for Managed Project Bots (项目管家).
 // A Project Bot acts as a lightweight Router + project collaborator with full native filesystem read/write access on the
 // host machine (`danger-full-access`, with Vault Markdown edits synchronously validated/synced by `vault-observer.mjs`),
-// `ask_user`, its 17 canonical granted `mcp__anywhere__*` tools (including `device_list` / `device_call` for project &
-// host devices), and explicitly bound third-party user MCP tools.
+// `ask_user`, its 18 canonical granted `mcp__anywhere__*` tools (including `device_list` / `device_call` for project &
+// host devices, and `task_cancel` for project-scoped Core tasks), and explicitly bound third-party user MCP tools.
 // Shell/exec/browser/subagent/create_bot/message_bot/run_code and unapproved `mcp__*` tools remain denied via
 // `policy-core.mjs` (`tools.restrict({ allow })`, `llm/stream`, `system-prompt/assemble`, and `tools/pre-execute`).
 // Keep `PROJECT_BOT_MCP_TOOLS` in sync with `PROJECT_BOT_TOOLS` (`packages/protocol/src/project.ts`).
@@ -32,6 +32,7 @@ export const PROJECT_BOT_MCP_TOOLS = new Set([
   'mcp__anywhere__agent_ask',
   'mcp__anywhere__agent_send',
   'mcp__anywhere__agent_stop',
+  'mcp__anywhere__task_cancel',
   'mcp__anywhere__proposal_create',
   'mcp__anywhere__review_request',
   'mcp__anywhere__inbox_request',
@@ -55,7 +56,7 @@ export const PROJECT_BOT_NATIVE_TOOLS = new Set([
 ])
 
 export const PROJECT_BOT_DENY_REASON =
-  '项目管家仅允许使用原生文件读写工具、ask_user、read_own_chat、已授权的 17 个项目/设备 MCP 工具及显式绑定的外部 MCP 工具，禁止执行终端命令、操控浏览器、启动子 Agent 或调用其他 Bot。'
+  '项目管家仅允许使用原生文件读写工具、ask_user、read_own_chat、已授权的 18 个项目/设备 MCP 工具及显式绑定的外部 MCP 工具，禁止执行终端命令、操控浏览器、启动子 Agent 或调用其他 Bot。'
 
 export function isProjectBotToolAllowed(name, opts) {
   if (typeof name !== 'string' || name === '') return false

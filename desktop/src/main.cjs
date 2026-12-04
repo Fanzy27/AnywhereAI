@@ -268,6 +268,33 @@ function isValidAcceleratorCandidate(accel) {
   return typeof accel === 'string' && accel.trim().length > 0 && accel.trim().length <= 120 && !/[\x00-\x1f\x7f]/.test(accel)
 }
 
+function isMacPasteShortcutInput(input, mac = MAC) {
+  if (!mac || !input || input.type !== 'keyDown') return false
+  if (!input.meta || input.control || input.alt || input.shift) return false
+  const key = String(input.key || '')
+  if (key.toLowerCase() === 'v') return true
+  return input.code === 'KeyV' && !/^[a-z]$/i.test(key)
+}
+
+function buildEditableContextMenuTemplate(params, { mac = MAC } = {}) {
+  const editFlags = params?.editFlags || {}
+  const hasSelection = typeof params?.selectionText === 'string' && params.selectionText.trim().length > 0
+  if (params?.isEditable) {
+    return [
+      { role: 'cut', enabled: Boolean(editFlags.canCut) },
+      { role: 'copy', enabled: Boolean(editFlags.canCopy) },
+      { role: 'paste', enabled: true },
+      ...(mac ? [{ role: 'pasteAndMatchStyle', enabled: true }] : []),
+      { type: 'separator' },
+      { role: 'selectAll', enabled: editFlags.canSelectAll !== false },
+    ]
+  }
+  if (hasSelection) {
+    return [{ role: 'copy', enabled: editFlags.canCopy !== false }]
+  }
+  return []
+}
+
 function createShortcutManager({ globalShortcut, onTrigger }) {
   let activeAccel = null
 
@@ -593,6 +620,20 @@ function startDesktopShell() {
       if (/Uncaught|Maximum update depth|Minified React error|Refused to/.test(message))
         console.error('E_RENDERER_FAILURE')
     })
+    // Safeguard macOS Cmd+V (incl. Chinese IME / CapsLock / responder-chain desync after focus or Keychain transitions).
+    win.webContents.on('before-input-event', (event, input) => {
+      if (!isMacPasteShortcutInput(input, MAC)) return
+      event.preventDefault()
+      if (!input.isAutoRepeat) {
+        try { win.webContents.paste() } catch { /* ignore */ }
+      }
+    })
+    // Standard editable context menu (Cut/Copy/Paste/Select All) when page code does not preventDefault().
+    win.webContents.on('context-menu', (_event, params) => {
+      const tpl = buildEditableContextMenuTemplate(params, { mac: MAC })
+      if (!tpl.length) return
+      try { Menu.buildFromTemplate(tpl).popup({ window: win }) } catch { /* ignore */ }
+    })
 
     win.on('resize', () => saveState(false)); win.on('move', () => saveState(false)); win.on('maximize', () => saveState(true)); win.on('unmaximize', () => saveState(true))
     // Suppress Desktop Pet proactive alert popups while the main window is focused/open in foreground.
@@ -741,7 +782,14 @@ function startDesktopShell() {
   const deviceIpc = registerDeviceIpc({ app, ipcMain, dialog, shell, getWindow: () => win, isAppUrl, setup })
   // Separate, sandboxed webpage guests for the right-side workspace. No app preload or credentials are shared.
   require('./browser-host.cjs').registerBrowserIpc({ ipcMain, trusted, getWindow: () => win, isAppUrl })
-  require('./local-terminal.cjs').registerLocalTerminal({ ipcMain, trusted, app, getWindow: () => win })
+  require('./local-terminal.cjs').registerLocalTerminal({
+    ipcMain,
+    trusted,
+    app,
+    getWindow: () => win,
+    getLocalDeviceId: () => setup.localDeviceId(),
+    resolveRelayTerminal: (deviceId, cwd) => setup.resolveRelayTerminal(deviceId, cwd),
+  })
   // Device-local append-only session log (JSONL): the UI paints history from here and syncs only deltas.
   require('./session-log.cjs').registerSessionLogIpc({ app, ipcMain, trusted })
   // Device-local SenseVoice speech-to-text (audio never leaves this computer).
@@ -978,4 +1026,6 @@ module.exports = {
   createMainWindowCommandBuffer,
   createShortcutManager,
   createAsyncJsonStore,
+  isMacPasteShortcutInput,
+  buildEditableContextMenuTemplate,
 }

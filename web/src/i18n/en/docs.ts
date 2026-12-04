@@ -119,6 +119,7 @@ export default {
   "docs.allTodos.due.overdue": "Overdue",
   "docs.allTodos.due.undated": "No due date",
   "docs.allTodos.reset": "Reset",
+  "docs.allTodos.sourceDoc": "Loose tasks document",
   "docs.sys.note": "This is a system document. Agents need your explicit OK to change it; you can edit it directly.",
   "docs.sys.askTitle": "Edit a system document?",
   "docs.sys.askBody": "Agents need your explicit confirmation before changing system documents; you can edit them directly. Note that these rules affect how every agent behaves.",

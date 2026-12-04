@@ -12,6 +12,24 @@ export const XTERM_SELECTION_THEME = {
   selectionInactiveBackground: 'rgba(64, 156, 255, 0.18)',
 } as const
 
+export type ClipboardReadResult =
+  | { ok: true; text: string }
+  | { ok: false; reason: 'empty' | 'denied' }
+
+/** Read plain text from the clipboard (works on Electron main frame, secure browsers, and Capacitor WebViews). */
+export async function readClipboardText(): Promise<ClipboardReadResult> {
+  try {
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.readText) {
+      return { ok: false, reason: 'denied' }
+    }
+    const text = await navigator.clipboard.readText()
+    if (typeof text === 'string' && text.trim()) return { ok: true, text: text.trim() }
+    return { ok: false, reason: 'empty' }
+  } catch {
+    return { ok: false, reason: 'denied' }
+  }
+}
+
 export async function copyText(text: string): Promise<boolean> {
   if (writeClipboard(text)) return true
   try {

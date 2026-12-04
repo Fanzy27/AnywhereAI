@@ -554,7 +554,8 @@ export class SessionStore {
               if (st.buf.length < 600) st.buf += d.text
               this.textStreams.set(sessionId, st)
               const p = collapsePreview(st.buf)
-              if (p !== '') nextPreview = p
+              const cleanP = p.replace(/^`+|`+$/g, '').trim()
+              if (p !== '' && !/^\[(?:NO_REPLY|PASS)\]$/i.test(cleanP)) nextPreview = p
             } else if (d.kind === 'turn_ended') {
               this.textStreams.delete(sessionId)
             }

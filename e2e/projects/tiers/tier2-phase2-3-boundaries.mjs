@@ -2223,16 +2223,20 @@ export function registerTests(registry) {
       await env.http.patch(`/api/v1/projects/${project.id}`, { statusSummary: 'Initial summary' })
 
       const pageWrap = await env.openAppPage({ viewport: { width: 1440, height: 900 }, lang: 'zh', hash: '#/today' })
-      const widget = pageWrap.page.locator('.page-slot[data-active="on"] section.wb-widget[data-widget="projects"]')
+      const widget = pageWrap.page.locator('.page-slot[data-active="on"] [data-widget="projects"]')
       await widget.waitFor({ timeout: 10_000 })
-      assert.ok((await widget.innerText()).includes('Initial summary'), 'Positive guard: Initial summary visible')
+      assert.equal(
+        await widget.locator('.wb-proj-row-main', { hasText: 'LiveProj' }).first().getAttribute('title'),
+        'Initial summary',
+        'Positive guard: Initial summary reflected in project row tooltip',
+      )
 
       const chief = await env.tokens.pairAgent('chief-f22-b3')
       const bot = await env.tokens.provisionProjectBot(chief.token, managed.botAgentId, project.id)
       await bot.mcp.expectToolOk('project_status_update', { status_summary: 'SSE Updated Milestone' })
 
       await pageWrap.page.waitForFunction(
-        () => document.querySelector('.page-slot[data-active="on"] section.wb-widget[data-widget="projects"]')?.innerText?.includes('SSE Updated Milestone'),
+        () => document.querySelector('.page-slot[data-active="on"] [data-widget="projects"] .wb-proj-row-main')?.getAttribute('title') === 'SSE Updated Milestone',
         null,
         { timeout: 10_000 },
       )
@@ -2270,11 +2274,11 @@ export function registerTests(registry) {
       const assertRouteHasM5ProjectUi = async (hash) => {
         const active = pageWrap.page.locator('.page-slot[data-active="on"]')
         if (hash === '#/today') {
-          const widget = active.locator('section.wb-widget[data-widget="projects"]')
+          const widget = active.locator('[data-widget="projects"]')
           await widget.waitFor({ timeout: 10_000 })
           const wText = await widget.innerText()
           assert.ok(
-            wText.includes('Internationalization Verification Workspace') && (wText.includes('MacBook') || /Ask Bot|Open Bot|Project Bot|找管家/i.test(wText)),
+            wText.includes('Internationalization Verification Workspace') && /Ask Keeper|Ask Bot|Open Bot|Project Bot|找管家/i.test(wText),
             `Today Projects widget missing M5 project runtime info:\n${wText}`,
           )
         } else if (hash.startsWith('#/docs/')) {

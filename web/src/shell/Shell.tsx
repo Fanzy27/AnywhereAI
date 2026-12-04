@@ -131,10 +131,7 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   // Live mode: one 30 s poll + SSE wakeup of unread user notifications feeds OS toasts (P2-5), top-bar center, desktop menu bar, and phone arrival alerts.
   useNotificationPush()
   const reminderCenter = useReminderCenter({ enabled: true })
-  useDesktopTraySync(reminderCenter, go)
-  // Electron desktop hands reminders off to the macOS/OS menu bar icon + popover;
-  // Web browsers and mobile shells keep the in-app top-bar notification entry.
-  const isDesktopApp = typeof window !== 'undefined' && Boolean(window.aaNative)
+  const { suppressInAppArrival } = useDesktopTraySync(reminderCenter, go)
 
   // Native shells: app-icon badge mirrors unread notifications only (clears once viewed; pending inbox actions stay on Inbox nav badge).
   const appBadge = reminderCenter.unreadCount
@@ -273,7 +270,7 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
     <TopStrip
       page={page}
       phone={bp === 'phone'}
-      showNotifications={!isDesktopApp}
+      suppressArrival={suppressInAppArrival}
       refs={windowBar.refs}
       panelWidth={windowBar.panelWidth}
       shortcutHint={shortcutHint}
@@ -303,17 +300,18 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
             refs={windowBar.refs}
             reminderCenter={reminderCenter}
             externalOverlayOpen={commandOpen || captureOpen || guideOpen}
-            showNotifications={!isDesktopApp}
+            suppressArrival={suppressInAppArrival}
           />
-        ) : !isDesktopApp ? (
+        ) : (
           <TopBarNotifications
             center={reminderCenter}
             go={go}
             panelWidth={0}
             externalOverlayOpen={commandOpen || captureOpen || guideOpen}
+            suppressArrival={suppressInAppArrival}
             floatingOnly
           />
-        ) : null}
+        )}
         <main className="main" id="main">{children}</main>
         {!immersive && <nav className="tabbar" aria-label={t('shell.nav')}>
           {primaryTabs.map((id) => { const n = NAV.find((x) => x.id === id)!; const b = badgeOf(id); return <TabItem key={id} n={n} active={tab === id} go={navGo} label={t(phoneTabLabelKey(id))} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
@@ -361,10 +359,10 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
  * published as --strip-inset-* by lib/native.ts from the preload's report, and collapse in full screen. In a browser or
  * PWA the insets are 0, and Window Controls Overlay (if the app is installed that way) is honoured via env() in CSS.
  */
-function TopStrip({ page, phone, showNotifications, refs, panelWidth, shortcutHint, onOpenCommand, go, reminderCenter, externalOverlayOpen }: {
+function TopStrip({ page, phone, suppressArrival, refs, panelWidth, shortcutHint, onOpenCommand, go, reminderCenter, externalOverlayOpen }: {
   page: PageId
   phone: boolean
-  showNotifications: boolean
+  suppressArrival: boolean
   refs: ReturnType<typeof useWindowBarHost>['refs']
   panelWidth: number
   shortcutHint: string
@@ -401,12 +399,13 @@ function TopStrip({ page, phone, showNotifications, refs, panelWidth, shortcutHi
             <Search size={14} strokeWidth={1.75} aria-hidden />
           </button>
         )}
-        {!phone && showNotifications && (
+        {!phone && (
           <TopBarNotifications
             center={reminderCenter}
             go={go}
             panelWidth={panelWidth}
             externalOverlayOpen={externalOverlayOpen}
+            suppressArrival={suppressArrival}
           />
         )}
         <div className="strip-panel">
@@ -499,14 +498,14 @@ function usePhoneKeyboard(enabled: boolean): boolean {
  * button; a page can replace the title or put its own controls in the navigation / primary slots.
  */
 const MORE_TAB = { id: 'settings' as PageId, icon: Ellipsis, primary: false, group: 'system' as NavGroup }
-function PhoneTopBar({ page, param, go, refs, reminderCenter, externalOverlayOpen, showNotifications = true }: {
+function PhoneTopBar({ page, param, go, refs, reminderCenter, externalOverlayOpen, suppressArrival = false }: {
   page: PageId
   param?: string
   go: (p: PageId, param?: string) => void
   refs: ReturnType<typeof useWindowBarHost>['refs']
   reminderCenter: ReminderCenterController
   externalOverlayOpen: boolean
-  showNotifications?: boolean
+  suppressArrival?: boolean
 }) {
   const t = useT()
   const large = phoneHasLargeTitle(page, param)
@@ -535,14 +534,13 @@ function PhoneTopBar({ page, param, go, refs, reminderCenter, externalOverlayOpe
       <div className="phone-bar-side is-end" role="group" aria-label={t('shell.pageActions')}>
         <div className="strip-slot strip-tools" ref={refs.tools} />
         <div className="strip-slot strip-primary" ref={refs.primary} />
-        {showNotifications && (
-          <TopBarNotifications
-            center={reminderCenter}
-            go={go}
-            panelWidth={0}
-            externalOverlayOpen={externalOverlayOpen}
-          />
-        )}
+        <TopBarNotifications
+          center={reminderCenter}
+          go={go}
+          panelWidth={0}
+          externalOverlayOpen={externalOverlayOpen}
+          suppressArrival={suppressArrival}
+        />
         <div className="strip-slot strip-panel-tabs" ref={refs.panelTabs} hidden />
         <div className="strip-slot strip-panel-tools" ref={refs.panelTools} hidden />
         <div className="strip-slot strip-panel-toggle" ref={refs.panel} hidden />

@@ -772,6 +772,8 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     )
   })()
 
+  const hooks = useMemo(() => (readOnly ? undefined : { onToggleTask: toggleTask }), [readOnly, toggleTask])
+
   if (source && !readOnly) {
     return (
       <div
@@ -798,7 +800,6 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     )
   }
 
-  const hooks = useMemo(() => (readOnly ? undefined : { onToggleTask: toggleTask }), [readOnly, toggleTask])
   const empty = !lines.slice(start).some((l) => l.trim()) && !active
   const showTemplateBar = !readOnly && templateBar && bodyEmptyBelowH1 && !(active && active.kind !== 'h1' && active.lines.some((l) => l.trim()))
   return (

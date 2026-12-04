@@ -332,3 +332,105 @@ test('file preview omits provenance pills (由你打开 / Opened by you) and pre
     else Object.defineProperty(globalThis, 'localStorage', { value: prevStorage, configurable: true, writable: true })
   }
 })
+
+test('fileLoader LRU content cache, in-flight raw deduplication, ETag 304, and hover prefetch work without duplicate fetches', async () => {
+  const prevStorage = globalThis.localStorage
+  const backing = new Map<string, string>([
+    ['aa.hub', JSON.stringify({ url: 'http://127.0.0.1:8787', token: 'tok_test' })],
+  ])
+  Object.defineProperty(globalThis, 'localStorage', {
+    value: {
+      getItem: (k: string) => backing.get(k) ?? null,
+      setItem: (k: string, v: string) => { backing.set(k, String(v)) },
+      removeItem: (k: string) => { backing.delete(k) },
+      clear: () => { backing.clear() },
+      key: (i: number) => [...backing.keys()][i] ?? null,
+      get length() { return backing.size },
+    } as Storage,
+    configurable: true,
+    writable: true,
+  })
+  const bundled = await build({
+    stdin: {
+      contents: `export * from './src/features/inspector/viewers/fileLoader.ts';`,
+      resolveDir: resolve(hereDir, '..'),
+      loader: 'ts',
+    },
+    bundle: true,
+    format: 'esm',
+    write: false,
+    platform: 'node',
+    logLevel: 'silent',
+    define: { 'import.meta.env': '{}' },
+  })
+  const loader = await import('data:text/javascript;base64,' + Buffer.from(bundled.outputFiles[0]!.text).toString('base64')) as typeof import('../src/features/inspector/viewers/fileLoader.ts')
+  loader.clearFileContentCache()
+  const origFetch = globalThis.fetch
+  let fetchCount = 0
+  let lastIfNoneMatch: string | null = null
+  try {
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      fetchCount++
+      const headers = new Headers(init?.headers)
+      lastIfNoneMatch = headers.get('if-none-match')
+      if (lastIfNoneMatch === '"f-12-1700000001234"') {
+        return new Response(null, {
+          status: 304,
+          headers: {
+            etag: '"f-12-1700000001234"',
+            'x-file-size': '12',
+            'x-file-mtime': '1700000001234',
+            'x-file-path': encodeURIComponent('/repo/app.ts'),
+          },
+        })
+      }
+      await new Promise((r) => setTimeout(r, 15))
+      return new Response('const x = 1\n', {
+        status: 200,
+        headers: {
+          'content-type': 'text/typescript; charset=utf-8',
+          etag: '"f-12-1700000001234"',
+          'x-file-size': '12',
+          'x-file-mtime': '1700000001234',
+          'x-file-path': encodeURIComponent('/repo/app.ts'),
+        },
+      })
+    }) as typeof fetch
+
+    const target = { kind: 'session' as const, sessionId: 'ses_cache_test' }
+
+    // 1. Overlapping hover prefetch + real open share 1 single HTTP fetch
+    const pPrefetch = loader.prefetchSessionFile(target, '/repo/app.ts', { byteSize: 12, mtimeMs: 1_700_000_001_234, kind: 'file' })
+    const pOpen = loader.fetchSessionFileBytes(target, '/repo/app.ts')
+    const [, raw] = await Promise.all([pPrefetch, pOpen])
+    assert.equal(fetchCount, 1, 'concurrent prefetch and open must deduplicate into 1 HTTP request')
+    assert.equal(raw.mtimeMs, 1_700_000_001_234)
+    assert.equal(raw.etag, '"f-12-1700000001234"')
+    assert.equal(raw.resolvedPath, '/repo/app.ts')
+
+    // 2. Cache is populated by prefetch and skips redundant prefetch when mtime matches
+    const hit = loader.getCachedFileContent(target, '/repo/app.ts')
+    assert.ok(hit)
+    assert.equal(hit!.text, 'const x = 1\n')
+    await loader.prefetchSessionFile(target, '/repo/app.ts', { byteSize: 12, mtimeMs: 1_700_000_001_234, kind: 'file' })
+    assert.equal(fetchCount, 1, 'matching mtime in cache must skip duplicate prefetch')
+
+    // 3. Oversized files (> FILE_PREFETCH_MAX_BYTES) are never prefetched
+    await loader.prefetchSessionFile(target, '/repo/huge.ts', { byteSize: loader.FILE_PREFETCH_MAX_BYTES + 1, kind: 'file' })
+    assert.equal(fetchCount, 1)
+
+    // 4. Conditional If-None-Match returns notModified=true on HTTP 304
+    const reval = await loader.fetchSessionFileBytes(target, '/repo/app.ts', undefined, { ifNoneMatch: hit!.etag, deduplicate: false })
+    assert.equal(reval.notModified, true)
+    assert.equal(lastIfNoneMatch, '"f-12-1700000001234"')
+
+    // 5. Explicit invalidation clears cache entry
+    loader.invalidateCachedFileContent(target, '/repo/app.ts')
+    assert.equal(loader.getCachedFileContent(target, '/repo/app.ts'), undefined)
+  } finally {
+    globalThis.fetch = origFetch
+    loader.clearFileContentCache()
+    if (prevStorage === undefined) delete (globalThis as { localStorage?: Storage }).localStorage
+    else Object.defineProperty(globalThis, 'localStorage', { value: prevStorage, configurable: true, writable: true })
+  }
+})

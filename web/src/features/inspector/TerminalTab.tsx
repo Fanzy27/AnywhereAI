@@ -43,19 +43,25 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
     void (async () => {
       let local = false
       try {
-        if (deviceId && window.aaTerminal && window.aaDevice) {
-          const status = await window.aaDevice.status()
-          local = status.ok && status.value.deviceId === deviceId
+        if (deviceId && window.aaTerminal) {
+          if (typeof window.aaTerminal.canDirect === 'function') {
+            const direct = await window.aaTerminal.canDirect({ deviceId })
+            local = direct.ok && direct.value.direct
+          } else if (window.aaDevice) {
+            const status = await window.aaDevice.status()
+            local = status.ok && status.value.deviceId === deviceId
+          }
         }
       } catch { /* fall through to the hub path */ }
       if (!cancelled) setMode(local ? 'local' : 'remote')
     })()
     return () => { cancelled = true }
   }, [deviceId, attempt])
-  // Local device: main-process PTY over IPC, no hub round-trip and no 200 ms input debounce.
+  // Local device & locally hosted SSH relays: main-process PTY over Electron IPC (zero Cloud Hub hop, zero HTTP polling).
   useEffect(() => {
     if (mode !== 'local' || !host.current || !window.aaTerminal) return
     let closed = false
+    let lastCols = 0, lastRows = 0
     const bridge = window.aaTerminal
     const id = `local_${crypto.randomUUID()}`
     const screen = new Terminal({ cursorBlink: true, convertEol: false, fontSize: 13, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', scrollback: 5000, theme: { background: '#14171c', foreground: '#e1e5ec', cursor: '#e1e5ec', ...XTERM_SELECTION_THEME } })
@@ -70,11 +76,16 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
       const rect = host.current.getBoundingClientRect()
       if (rect.width === 0 || rect.height === 0) return
       try { fitting.fit() } catch { return }
-      if (!closed && !exited) void bridge.resize({ id, cols: Math.max(10, Math.min(500, screen.cols)), rows: Math.max(2, Math.min(300, screen.rows)) }).catch(() => undefined)
+      const cols = Math.max(10, Math.min(500, screen.cols))
+      const rows = Math.max(2, Math.min(300, screen.rows))
+      if (!closed && !exited && (cols !== lastCols || rows !== lastRows)) {
+        lastCols = cols; lastRows = rows
+        void bridge.resize({ id, cols, rows }).catch(() => undefined)
+      }
     }
     resizeRef.current = resize
     const observer = new ResizeObserver(resize); observer.observe(host.current)
-    void bridge.open({ id, cols: 80, rows: 24, ...(cwd ? { cwd } : {}) }).then((result) => {
+    void bridge.open({ id, cols: 80, rows: 24, ...(cwd ? { cwd } : {}), ...(deviceId ? { deviceId } : {}) }).then((result) => {
       if (closed) { void bridge.close({ id }).catch(() => undefined); return }
       if (!result.ok) { setStatus('error'); setError(result.error.code); screen.write(`\r\n${labels.current('insp.terminal.disconnected')} (${result.error.code})\r\n`); return }
       setResourceId(result.value.terminalId); setStatus('running'); resize(); screen.focus()
@@ -88,12 +99,14 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
       try { screen.dispose() } catch { /* ignore disposal race during session switch */ }
       terminal.current = null; fit.current = null
     }
-  }, [mode, sessionId, attempt, cwd])
+  }, [mode, sessionId, deviceId, attempt, cwd])
 
   useEffect(() => {
     if (!host.current || mode === 'detecting' || mode === 'local') return
-    let closed = false, exited = false, terminalId: string | undefined, cursor = 0, polling: ReturnType<typeof setTimeout> | undefined
-    let inputBuffer = '', inputTimer: ReturnType<typeof setTimeout> | undefined, writes = Promise.resolve(), inputFailed = false
+    let closed = false, exited = false, terminalId: string | undefined, cursor = 0
+    let polling: ReturnType<typeof setTimeout> | undefined, pollInFlight = false, wakePending = false, idlePolls = 0
+    let inputBuffer = '', inputTimer: ReturnType<typeof setTimeout> | undefined, sendingInput = false, inputFailed = false
+    let resizeTimer: ReturnType<typeof setTimeout> | undefined, lastCols = 0, lastRows = 0
     const screen = new Terminal({ cursorBlink: true, convertEol: false, fontSize: 13, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', scrollback: 3000, theme: { background: '#14171c', foreground: '#e1e5ec', cursor: '#e1e5ec', ...XTERM_SELECTION_THEME } })
     const fitting = new FitAddon(); screen.loadAddon(fitting); screen.open(host.current); terminal.current = screen; fit.current = fitting
     const unbindCopy = bindXtermCopyShortcut(screen, host.current)
@@ -102,78 +115,128 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
       inputFailed = true
       clearTimeout(polling); polling = undefined
       clearTimeout(inputTimer); inputTimer = undefined
+      clearTimeout(resizeTimer); resizeTimer = undefined
       if (!closed && !exited) {
         const code = isApiError(reason) ? reason.code : 'E_NETWORK'
         setStatus('error'); setError(code)
         screen.write(`\r\n${labels.current('insp.terminal.disconnected')} (${code})\r\n`)
       }
     }
+    const schedulePoll = (delayMs: number) => {
+      if (closed || exited || inputFailed || !terminalId) return
+      clearTimeout(polling)
+      polling = setTimeout(() => { void poll() }, delayMs)
+    }
+    const wakePoll = () => {
+      if (closed || exited || inputFailed || !terminalId) return
+      idlePolls = 0
+      if (pollInFlight) { wakePending = true; return }
+      schedulePoll(0)
+    }
+    const drainInput = async () => {
+      if (sendingInput || closed || exited || inputFailed || !terminalId) return
+      sendingInput = true
+      try {
+        while (!closed && !exited && !inputFailed && inputBuffer.length > 0) {
+          let end = Math.min(inputBuffer.length, 8192)
+          if (end < inputBuffer.length && end > 1 && /[\uD800-\uDBFF]/.test(inputBuffer[end - 1]!)) end--
+          const chunk = inputBuffer.slice(0, end)
+          inputBuffer = inputBuffer.slice(end)
+          const inputId = crypto.randomUUID()
+          await hubClient.post(path() + '/input', { data: chunk, inputId }, { retries: 0 })
+          wakePoll()
+        }
+      } catch (reason) {
+        fail(reason)
+      } finally {
+        sendingInput = false
+      }
+    }
     const flush = () => {
       inputTimer = undefined
-      const data = inputBuffer; inputBuffer = ''
-      if (!data || !terminalId || closed || exited || inputFailed) return
-      for (let offset = 0; offset < data.length;) {
-        let end = Math.min(data.length, offset + 8192)
-        if (end < data.length && /[\uD800-\uDBFF]/.test(data[end - 1]!)) end--
-        const chunk = data.slice(offset, end), inputId = crypto.randomUUID()
-        offset = end
-        writes = writes.then(async () => { if (closed || exited || inputFailed) return; await hubClient.post(path() + '/input', { data: chunk, inputId }, { retries: 0 }) }).catch(fail)
-      }
+      if (!inputBuffer || !terminalId || closed || exited || inputFailed) return
+      void drainInput()
     }
     const input = screen.onData(data => {
       if (!terminalId || closed || exited || inputFailed) return
       inputBuffer += data
       if (inputBuffer.length >= 8192) { clearTimeout(inputTimer); flush() }
-      else if (!inputTimer) inputTimer = setTimeout(flush, 8)
+      else if (!inputTimer) inputTimer = setTimeout(flush, 4)
     })
     sendLineRef.current = (cmd: string) => {
       if (!terminalId || closed || exited || inputFailed) return
       inputBuffer += `${cmd}\r`
       clearTimeout(inputTimer); flush()
     }
-    const resize = () => {
+    const sendResize = (cols: number, rows: number) => {
+      if (!terminalId || closed || exited || inputFailed) return
+      if (cols === lastCols && rows === lastRows) return
+      lastCols = cols; lastRows = rows
+      void hubClient.post(path() + '/resize', { cols, rows }, { retries: 0 }).catch((reason) => { if (!exited) fail(reason) })
+    }
+    const resize = (immediate = false) => {
       if (closed || exited || !host.current) return
       const rect = host.current.getBoundingClientRect()
       if (rect.width === 0 || rect.height === 0) return
       try { fitting.fit() } catch { return }
-      if (terminalId && !closed && !exited && !inputFailed) {
-        void hubClient.post(path() + '/resize', { cols: Math.max(10, Math.min(500, screen.cols)), rows: Math.max(2, Math.min(300, screen.rows)) }, { retries: 0 })
-          .catch((reason) => { if (!exited) fail(reason) })
-      }
+      const cols = Math.max(10, Math.min(500, screen.cols))
+      const rows = Math.max(2, Math.min(300, screen.rows))
+      if (!terminalId || closed || exited || inputFailed) return
+      clearTimeout(resizeTimer)
+      if (immediate) sendResize(cols, rows)
+      else resizeTimer = setTimeout(() => sendResize(cols, rows), 80)
     }
-    resizeRef.current = resize
-    const observer = new ResizeObserver(resize); observer.observe(host.current)
+    resizeRef.current = () => resize(true)
+    const observer = new ResizeObserver(() => resize(false)); observer.observe(host.current)
     const poll = async () => {
-      if (closed || exited || inputFailed || !terminalId) return
+      if (closed || exited || inputFailed || !terminalId || pollInFlight) return
+      pollInFlight = true
+      wakePending = false
       try {
         const data = TerminalReadResultSchema.parse(await hubClient.get(path() + '?after=' + cursor, { retries: 0 }))
+        pollInFlight = false
         if (closed || inputFailed) return
         if (data.truncated) screen.write(`\r\n${labels.current('insp.terminal.truncated')}\r\n`)
+        let batch = ''
         for (const chunk of data.chunks) {
           if (chunk.seq <= cursor) continue
           if (!data.truncated && chunk.seq !== cursor + 1) throw new Error('terminal cursor gap')
-          screen.write(chunk.data); cursor = chunk.seq
+          batch += chunk.data
+          cursor = chunk.seq
         }
+        if (batch) screen.write(batch)
         setStatus(data.status)
         if (data.status === 'exited' && data.chunks.length < 8) {
           exited = true
           screen.write(`\r\n${labels.current('insp.terminal.exited', { code: data.exitCode ?? '?' })}\r\n`)
           return
         }
-        polling = setTimeout(() => { void poll() }, 80)
-      } catch (reason) { fail(reason) }
+        if (wakePending || data.chunks.length >= 16 || (data.status === 'exited' && data.chunks.length >= 8)) {
+          idlePolls = 0
+          schedulePoll(0)
+        } else if (data.chunks.length > 0) {
+          idlePolls = 0
+          schedulePoll(16)
+        } else {
+          idlePolls++
+          schedulePoll(idlePolls <= 3 ? 24 : idlePolls <= 8 ? 48 : 80)
+        }
+      } catch (reason) {
+        pollInFlight = false
+        fail(reason)
+      }
     }
     setResourceId(null); setStatus('opening'); setError(null)
     void hubClient.post(`/api/v1/sessions/${encodeURIComponent(sessionId)}/terminals`, { cols: 80, rows: 24 }, { retries: 0 })
       .then(async data => {
         const opened = TerminalInfoSchema.parse(data); terminalId = opened.terminalId
         if (closed) { await hubClient.delete(path(), { retries: 0 }); return }
-        setResourceId(terminalId); setStatus('running'); resize(); screen.focus(); void poll()
+        setResourceId(terminalId); setStatus('running'); resize(true); screen.focus(); void poll()
       }).catch(fail)
     const hide = () => { if (terminalId) void hubClient.delete(path(), { retries: 0 }).catch(() => {}) }
     window.addEventListener('pagehide', hide)
     return () => {
-      closed = true; resizeRef.current = null; sendLineRef.current = null; unbindCopy(); clearTimeout(polling); clearTimeout(inputTimer); observer.disconnect(); input.dispose(); hide(); window.removeEventListener('pagehide', hide)
+      closed = true; resizeRef.current = null; sendLineRef.current = null; unbindCopy(); clearTimeout(polling); clearTimeout(inputTimer); clearTimeout(resizeTimer); observer.disconnect(); input.dispose(); hide(); window.removeEventListener('pagehide', hide)
       try { screen.dispose() } catch { /* ignore disposal race during session switch */ }
       terminal.current = null; fit.current = null
     }

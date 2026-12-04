@@ -12,6 +12,7 @@ import { useDemoMode } from '../../lib/api/hub'
 import { useLang, useT } from '../../lib/i18n'
 import { HOME_LIMITS, type CardBlock, type HomeCard } from '../../lib/workbench'
 import { WORKBENCH_PATH, extractSection, soleWidget } from '../../lib/workbenchDoc'
+import { stripTemplatePlaceholderLines } from '../../lib/templates'
 import { WIDGET_COMPONENTS } from '../../widgets'
 import { BODIES } from '../docs/data'
 import { Markdown, QueryBlock, type MdCtx } from '../docs/markdown'
@@ -56,7 +57,9 @@ function Embed({ block, go, ctx, maxLines }: { block: Extract<CardBlock, { kind:
   const got = body !== undefined ? extractSection(body, block.section) : null
   const label = `${node?.title ?? block.target}${block.section ? ` › ${block.section}` : ''}`
   if (!node || !got) return <p className="wb-embed-missing" role="status">{t(node ? 'home.embed.noSection' : 'home.embed.noDoc', { target: label })}</p>
-  const trimmed = maxLines !== undefined ? truncateLines(got.text, maxLines) : { text: got.text, truncated: false }
+  const cleaned = stripTemplatePlaceholderLines(got.text)
+  if (!cleaned) return null
+  const trimmed = maxLines !== undefined ? truncateLines(cleaned, maxLines) : { text: cleaned, truncated: false }
   const truncated = got.truncated || trimmed.truncated
   return (
     <div className="stack gap-2">

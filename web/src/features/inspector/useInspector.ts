@@ -33,7 +33,8 @@ import {
 } from './viewers/fileKind'
 import {
   MAX_PREVIEW_BINARY_BYTES, MAX_PREVIEW_TEXT_BYTES, PDF_RANGE_THRESHOLD_BYTES,
-  downloadAttachmentFile, downloadSessionFile, fetchSessionFileBlobUrl, fetchSessionFileBytes, fileApiBase, statSessionFile,
+  downloadAttachmentFile, downloadSessionFile, fetchSessionFileBlobUrl, fetchSessionFileBytes, fileApiBase,
+  getCachedFileContent, invalidateCachedFileContent, prefetchSessionFile, putCachedFileContent, statSessionFile,
   type DownloadProgress, type DownloadResult, type FileApiTarget,
 } from './viewers/fileLoader'
 import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
@@ -106,6 +107,10 @@ export interface InspectorStore {
   activeDiffPath: string | null
   pendingUrl: { id: number; url: string } | null
   pendingDir: { id: number; path: string } | null
+  fileReq: { id: number; key: string; path: string; title?: string; inCurrentTab?: boolean } | null
+  diffReq: { id: number; path: string | null } | null
+  subagentReq: { id: number; subagentId: string | null } | null
+  closedFileReq: { id: number; key: string } | null
   terminalReq: number
   files: OpenFile[]
   activePath: string | null
@@ -130,8 +135,9 @@ export interface InspectorStore {
   openTerminal: () => void
   openUrl: (url: string) => void
   openDirectory: (path: string) => void
-  openFile: (target: FileOpenRequest) => void
-  openPresented: (path: string) => void
+  openFile: (target: FileOpenRequest, opts?: { inCurrentTab?: boolean }) => void
+  prefetchFile?: (target: { path: string; byteSize?: number; mtimeMs?: number; kind?: DirEntry['kind']; deviceId?: string }) => void
+  openPresented: (path: string, opts?: { inCurrentTab?: boolean }) => void
   reloadFile: (path: string) => void
   downloadFile: (path: string, opts?: { onProgress?: (p: DownloadProgress) => void }) => Promise<DownloadResult>
   setActiveFile: (path: string | null) => void
@@ -162,6 +168,9 @@ const normalizeEntry = (entry: SubagentEntry): SubagentEntry => ({
   ...entry,
   mode: entry.mode === 'one-shot' || entry.mode === 'continuable' || entry.mode === 'external' ? entry.mode : 'unknown',
 })
+
+const TEXT_LIKE_PREVIEW_KINDS = new Set<ViewerKind>(['code', 'text', 'markdown', 'json', 'html', 'svg', 'csv', 'ipynb', 'mermaid'])
+const FILE_CACHE_SOFT_TTL_MS = 10_000
 
 interface FileReadResult { text: string; bytes: number; truncated: boolean }
 
@@ -237,6 +246,10 @@ export function useInspector(options: {
   const [activeDiffPath, setActiveDiffPathState] = useState<string | null>(() => initialSnapRef.current!.activeDiffPath)
   const [pendingUrl, setPendingUrl] = useState<{ id: number; url: string } | null>(null)
   const [pendingDir, setPendingDir] = useState<{ id: number; path: string } | null>(null)
+  const [fileReq, setFileReq] = useState<{ id: number; key: string; path: string; title?: string; inCurrentTab?: boolean } | null>(null)
+  const [diffReq, setDiffReq] = useState<{ id: number; path: string | null } | null>(null)
+  const [subagentReq, setSubagentReq] = useState<{ id: number; subagentId: string | null } | null>(null)
+  const [closedFileReq, setClosedFileReq] = useState<{ id: number; key: string } | null>(null)
   const [terminalReq, setTerminalReq] = useState(0)
   const [files, setFilesState] = useState<OpenFile[]>(() => initialSnapRef.current!.files)
   const [activePath, setActivePathState] = useState<string | null>(() => initialSnapRef.current!.activePath)
@@ -249,6 +262,10 @@ export function useInspector(options: {
   const requestSeq = useRef(0)
   const urlSeq = useRef(0)
   const dirSeq = useRef(0)
+  const fileReqSeq = useRef(0)
+  const diffReqSeq = useRef(0)
+  const subagentReqSeq = useRef(0)
+  const closedFileReqSeq = useRef(0)
   const fileSeq = useRef(new Map<string, number>())
   const fileAbort = useRef(new Map<string, AbortController>())
   const panelStateRef = useRef<SessionInspectorState>(panelState)
@@ -406,6 +423,10 @@ export function useInspector(options: {
       setActiveDiffPathState(restoredUi.activeDiffPath ?? null)
       setPendingUrl(null)
       setPendingDir(null)
+      setFileReq(null)
+      setDiffReq(null)
+      setSubagentReq(null)
+      setClosedFileReq(null)
       fileSeq.current = new Map()
       fileGeneration.current++
     }
@@ -451,6 +472,7 @@ export function useInspector(options: {
     const fresh = ids.filter((id) => !subSeeded.current!.has(id))
     if (fresh.length === 0) return
     for (const id of ids) subSeeded.current.add(id)
+    setSubagentReq({ id: ++subagentReqSeq.current, subagentId: null })
     commitPanelState((cur) => ({ ...cur, hidden: false, tab: 'subagents' }))
   }, [disableSubagents, subagents, events.length, enabled, commitPanelState])
 
@@ -492,13 +514,17 @@ export function useInspector(options: {
     line?: number,
     opts?: {
       background?: boolean
+      inCurrentTab?: boolean
       deviceId?: string
       deviceName?: string
       attachmentId?: string
       byteSize?: number
+      mtimeMs?: number
+      knownKind?: DirEntry['kind']
       mimeType?: string
       sha256?: string
       title?: string
+      forceReload?: boolean
     },
   ) => {
     const at = Date.now()
@@ -517,6 +543,19 @@ export function useInspector(options: {
     const ctl = new AbortController()
     fileAbort.current.set(key, ctl)
 
+    const { target, online } = resolveFileTarget(reqDeviceId)
+    if (opts?.forceReload && target) {
+      invalidateCachedFileContent(target, path)
+    }
+    const cached = !opts?.forceReload && target && hub && online ? getCachedFileContent(target, path) : undefined
+    const exactCacheHit = Boolean(
+      cached
+      && (
+        (opts?.mtimeMs !== undefined && cached.mtimeMs !== undefined && cached.mtimeMs === opts.mtimeMs)
+        || (opts?.mtimeMs === undefined && at - cached.cachedAt < FILE_CACHE_SOFT_TTL_MS)
+      ),
+    )
+
     const initialClass = classifyFileKind(path, opts?.mimeType)
     if (line !== undefined) writeSessionFileViewMode(cacheKey, key, undefined)
     commitFiles(
@@ -531,20 +570,20 @@ export function useInspector(options: {
           ...(opts?.sha256 ? { sha256: opts.sha256 } : prev?.sha256 ? { sha256: prev.sha256 } : {}),
           ...(opts?.title ? { title: opts.title } : prev?.title ? { title: prev.title } : {}),
           path,
-          text: fallback ? cleanReadOutput(fallback) : (prev?.text ?? ''),
-          eof: false,
+          text: cached ? cached.text : (fallback ? cleanReadOutput(fallback) : (prev?.text ?? '')),
+          eof: exactCacheHit,
           at,
           source,
-          loading: true,
+          loading: !exactCacheHit,
           error: undefined,
-          viewerKind: prev?.viewerKind ?? initialClass.kind,
-          mimeType: opts?.mimeType ?? prev?.mimeType ?? initialClass.mimeType,
-          byteSize: opts?.byteSize ?? prev?.byteSize,
+          viewerKind: cached?.viewerKind ?? prev?.viewerKind ?? initialClass.kind,
+          mimeType: cached?.mimeType ?? opts?.mimeType ?? prev?.mimeType ?? initialClass.mimeType,
+          byteSize: cached?.byteSize ?? opts?.byteSize ?? prev?.byteSize,
           blobUrl: prev?.blobUrl,
           pdfBytes: prev?.pdfBytes,
           pdfRange: prev?.pdfRange,
           tooLarge: false,
-          truncated: false,
+          truncated: cached ? cached.truncated : false,
           ...(description ? { description } : prev?.description ? { description: prev.description } : {}),
           ...(line !== undefined ? { line } : {}),
         }
@@ -556,8 +595,16 @@ export function useInspector(options: {
       opts?.background ? undefined : key,
     )
     if (!opts?.background) {
+      setFileReq({
+        id: ++fileReqSeq.current,
+        key,
+        path,
+        ...(opts?.title ? { title: opts.title } : {}),
+        ...(opts?.inCurrentTab ? { inCurrentTab: true } : {}),
+      })
       commitPanelState((cur) => ({ ...cur, tab: 'files', hidden: false, manual: false }))
     }
+    if (exactCacheHit) return
 
     const isStale = () => fileGeneration.current !== generation || fileSeq.current.get(key) !== seq || ctl.signal.aborted
     const patchFile = (patch: Partial<OpenFile>) => {
@@ -567,9 +614,16 @@ export function useInspector(options: {
     const replaceBlob = (nextUrl: string | undefined) => {
       setSessionFileBlob(cacheKey, key, nextUrl)
     }
+    const openDirInstead = (dirPath: string) => {
+      replaceBlob(undefined)
+      commitFiles(
+        (current) => current.filter((f) => openFileKey(f) !== key),
+        (active, nextFiles) => (active === key ? (nextFiles.length > 0 ? openFileKey(nextFiles[nextFiles.length - 1]!) : null) : active),
+      )
+      openDirectory(dirPath)
+    }
 
     void (async () => {
-      const { target, online } = resolveFileTarget(reqDeviceId)
       // Hub-hosted attachment file (when no device path is bound, OR source device is offline): render metadata/image
       // directly from Hub attachment storage so installers and deliverables stay downloadable offline.
       if (reqAttachmentId && (!target || !online)) {
@@ -599,7 +653,121 @@ export function useInspector(options: {
         patchFile({ loading: false, eof: true, ...(fallback ? { error: undefined } : { error: 'E_DEVICE_OFFLINE' }) })
         return
       }
-      const statRes = await statSessionFile(target, path, ctl.signal)
+
+      // Fast path for text/code/markdown/json/html/svg/csv/ipynb/mermaid: go straight to `/files/raw` in ONE RPC
+      // (skipping redundant pre-flight `/files/stat`), using ETag revalidation when stale cached bytes exist.
+      const knownOversizedText = opts?.knownKind === 'file' && opts.byteSize !== undefined && opts.byteSize > MAX_PREVIEW_TEXT_BYTES
+      if (TEXT_LIKE_PREVIEW_KINDS.has(initialClass.kind) && !knownOversizedText) {
+        try {
+          const raw = await fetchSessionFileBytes(
+            target,
+            path,
+            ctl.signal,
+            cached?.etag ? { ifNoneMatch: cached.etag, deduplicate: false } : { deduplicate: true },
+          )
+          if (isStale()) return
+          replaceBlob(undefined)
+          if (raw.notModified && cached) {
+            putCachedFileContent(target, path, { ...cached, cachedAt: Date.now() })
+            patchFile({ loading: false, eof: true, error: undefined })
+            return
+          }
+          const resolvedPath = raw.resolvedPath || path
+          const classified = classifyFileKind(resolvedPath, raw.mimeType || opts?.mimeType)
+          const mimeType = classified.mimeType || raw.mimeType
+          if (isBinaryBytes(raw.bytes)) {
+            putCachedFileContent(target, path, {
+              path,
+              resolvedPath,
+              text: '',
+              mimeType: raw.mimeType || mimeType,
+              viewerKind: 'binary',
+              byteSize: raw.size,
+              ...(raw.mtimeMs !== undefined ? { mtimeMs: raw.mtimeMs } : opts?.mtimeMs !== undefined ? { mtimeMs: opts.mtimeMs } : {}),
+              ...(raw.etag ? { etag: raw.etag } : {}),
+              truncated: false,
+              isBinary: true,
+              cachedAt: Date.now(),
+            })
+            patchFile({ viewerKind: 'binary', mimeType: raw.mimeType || mimeType, byteSize: raw.size, text: '', loading: false, eof: true, error: undefined })
+            return
+          }
+          const decoded = new TextDecoder('utf-8', { ignoreBOM: false }).decode(raw.bytes)
+          putCachedFileContent(target, path, {
+            path,
+            resolvedPath,
+            text: decoded,
+            mimeType,
+            viewerKind: classified.kind,
+            byteSize: raw.size,
+            ...(raw.mtimeMs !== undefined ? { mtimeMs: raw.mtimeMs } : opts?.mtimeMs !== undefined ? { mtimeMs: opts.mtimeMs } : {}),
+            ...(raw.etag ? { etag: raw.etag } : {}),
+            truncated: false,
+            cachedAt: Date.now(),
+          })
+          patchFile({
+            viewerKind: classified.kind,
+            mimeType,
+            byteSize: raw.size,
+            text: decoded,
+            truncated: false,
+            loading: false,
+            eof: true,
+            error: undefined,
+          })
+          return
+        } catch (e) {
+          if (isStale()) return
+          if (isApiError(e)) {
+            const det = e.details && typeof e.details === 'object' ? e.details as { kind?: unknown; path?: unknown; size?: unknown } : undefined
+            if (e.code === 'E_VALIDATION') {
+              if (det?.kind === 'dir') {
+                openDirInstead(typeof det.path === 'string' && det.path ? det.path : path)
+                return
+              }
+              const probe = await statSessionFile(target, path, ctl.signal)
+              if (isStale()) return
+              if (probe.supported && 'stat' in probe && probe.stat.kind === 'dir') {
+                openDirInstead(probe.stat.path || path)
+                return
+              }
+              patchFile({ loading: false, eof: true, ...(fallback ? { error: undefined } : { error: e.code }) })
+              return
+            }
+            if (e.code === 'E_PAYLOAD_TOO_LARGE') {
+              const sz = typeof det?.size === 'number' ? det.size : opts?.byteSize
+              const legacy = await fetchLegacyFile(target, online, path, ctl.signal)
+              if (isStale()) return
+              replaceBlob(undefined)
+              if (legacy) {
+                patchFile({ viewerKind: initialClass.kind, mimeType: initialClass.mimeType, byteSize: sz ?? legacy.bytes, text: legacy.text, truncated: true, loading: false, eof: true, error: undefined })
+              } else {
+                patchFile({ viewerKind: initialClass.kind, mimeType: initialClass.mimeType, byteSize: sz, tooLarge: true, loading: false, eof: true, error: undefined })
+              }
+              return
+            }
+            if (e.code === 'E_NOT_FOUND' || e.code === 'E_FORBIDDEN' || e.code === 'E_DEVICE_OFFLINE') {
+              patchFile({ loading: false, eof: true, ...(fallback ? { error: undefined } : { error: e.code }) })
+              return
+            }
+          }
+          // Fall through to stat + legacy path for older nodes / stubbed QA servers without `/files/raw`.
+        }
+      }
+
+      // Reuse already-known file metadata from `dirCache` when available to skip `/files/stat`.
+      const statRes = opts?.knownKind === 'file' && opts.byteSize !== undefined
+        ? {
+            supported: true as const,
+            stat: {
+              path,
+              kind: 'file' as const,
+              size: opts.byteSize,
+              mtimeMs: opts.mtimeMs ?? 0,
+              ...(opts.mimeType ? { mimeType: opts.mimeType } : {}),
+            },
+          }
+        : await statSessionFile(target, path, ctl.signal)
       if (isStale()) return
 
       if (statRes.supported) {
@@ -610,12 +778,7 @@ export function useInspector(options: {
         const st = statRes.stat
         // Clicking a directory citation opens that folder right in the Orca File Explorer tree.
         if (st.kind === 'dir') {
-          replaceBlob(undefined)
-          commitFiles(
-            (current) => current.filter((f) => openFileKey(f) !== key),
-            (active, nextFiles) => (active === key ? (nextFiles.length > 0 ? openFileKey(nextFiles[nextFiles.length - 1]!) : null) : active),
-          )
-          openDirectory(st.path || path)
+          openDirInstead(st.path || path)
           return
         }
         const classified = classifyFileKind(st.path || path, st.mimeType)
@@ -728,6 +891,18 @@ export function useInspector(options: {
             return
           }
           const decoded = new TextDecoder('utf-8', { ignoreBOM: false }).decode(raw.bytes)
+          putCachedFileContent(target, path, {
+            path,
+            resolvedPath: st.path || path,
+            text: decoded,
+            mimeType,
+            viewerKind: classified.kind,
+            byteSize: raw.size,
+            ...(raw.mtimeMs !== undefined ? { mtimeMs: raw.mtimeMs } : st.mtimeMs > 0 ? { mtimeMs: st.mtimeMs } : {}),
+            ...(raw.etag ? { etag: raw.etag } : {}),
+            truncated: false,
+            cachedAt: Date.now(),
+          })
           patchFile({
             viewerKind: classified.kind,
             mimeType,
@@ -841,12 +1016,14 @@ export function useInspector(options: {
 
   const openSubagent = useCallback((id: string) => {
     commitSelectedId(id)
+    setSubagentReq({ id: ++subagentReqSeq.current, subagentId: id })
     commitPanelState((cur) => ({ ...cur, tab: 'subagents', hidden: false, manual: false }))
     void refresh()
   }, [refresh, commitPanelState, commitSelectedId])
 
   const openDiff = useCallback((path?: string) => {
     commitActiveDiffPath(path ?? null)
+    setDiffReq({ id: ++diffReqSeq.current, path: path ?? null })
     commitPanelState((cur) => ({ ...cur, tab: 'changes', hidden: false, manual: false }))
   }, [commitPanelState, commitActiveDiffPath])
 
@@ -862,31 +1039,48 @@ export function useInspector(options: {
     commitPanelState((cur) => ({ ...cur, tab: 'browser', hidden: false, manual: false }))
   }, [commitPanelState])
 
-  const openFile = useCallback((target: FileOpenRequest) => {
+  const openFile = useCallback((target: FileOpenRequest, opts?: { inCurrentTab?: boolean }) => {
     const effectiveDeviceId = target.deviceId ?? (!target.attachmentId && !effectiveFileSessionId ? defaultDeviceId : undefined)
     const known = effectiveDeviceId || target.attachmentId ? undefined : clickable.filter((candidate) => candidate.path === target.path).sort((a, b) => b.at - a.at)[0]
     showFile(target.path, 'user', target.text || known?.text, target.description, target.line, {
+      ...(opts?.inCurrentTab ? { inCurrentTab: true } : {}),
       ...(effectiveDeviceId ? { deviceId: effectiveDeviceId } : {}),
       ...(target.deviceName ? { deviceName: target.deviceName } : {}),
       ...(target.attachmentId ? { attachmentId: target.attachmentId } : {}),
       ...(target.byteSize !== undefined ? { byteSize: target.byteSize } : {}),
+      ...(target.mtimeMs !== undefined ? { mtimeMs: target.mtimeMs } : {}),
+      ...(target.knownKind ? { knownKind: target.knownKind } : {}),
       ...(target.mimeType ? { mimeType: target.mimeType } : {}),
       ...(target.sha256 ? { sha256: target.sha256 } : {}),
       ...(target.title ? { title: target.title } : {}),
     })
   }, [clickable, effectiveFileSessionId, defaultDeviceId, showFile])
 
-  const openPresented = useCallback((keyOrPath: string) => {
+  const prefetchFile = useCallback((req: { path: string; byteSize?: number; mtimeMs?: number; kind?: DirEntry['kind']; deviceId?: string }) => {
+    if (!hub || !req.path) return
+    const { target, online } = resolveFileTarget(req.deviceId)
+    if (!target || !online) return
+    void prefetchSessionFile(target, req.path, {
+      ...(req.byteSize !== undefined ? { byteSize: req.byteSize } : {}),
+      ...(req.mtimeMs !== undefined ? { mtimeMs: req.mtimeMs } : {}),
+      ...(req.kind ? { kind: req.kind } : {}),
+    })
+  }, [hub, resolveFileTarget])
+
+  const openPresented = useCallback((keyOrPath: string, opts?: { inCurrentTab?: boolean }) => {
     const item = [...presented].reverse().find((candidate) => openFileKey(candidate) === keyOrPath || candidate.path === keyOrPath)
     if (!item) {
-      showFile(keyOrPath, 'agent')
+      showFile(keyOrPath, 'agent', undefined, undefined, undefined, opts?.inCurrentTab ? { inCurrentTab: true } : undefined)
       return
     }
     showFile(item.path, 'agent', undefined, item.description, undefined, {
+      ...(opts?.inCurrentTab ? { inCurrentTab: true } : {}),
       ...(item.deviceId ? { deviceId: item.deviceId } : {}),
       ...(item.deviceName ? { deviceName: item.deviceName } : {}),
       ...(item.attachmentId ? { attachmentId: item.attachmentId } : {}),
       ...(item.byteSize !== undefined ? { byteSize: item.byteSize } : {}),
+      ...(item.mtimeMs !== undefined ? { mtimeMs: item.mtimeMs } : {}),
+      ...(item.knownKind ? { knownKind: item.knownKind } : {}),
       ...(item.mimeType ? { mimeType: item.mimeType } : {}),
       ...(item.sha256 ? { sha256: item.sha256 } : {}),
       ...(item.title ? { title: item.title } : {}),
@@ -904,6 +1098,7 @@ export function useInspector(options: {
       ...(existing.mimeType ? { mimeType: existing.mimeType } : {}),
       ...(existing.sha256 ? { sha256: existing.sha256 } : {}),
       ...(existing.title ? { title: existing.title } : {}),
+      forceReload: true,
     })
   }, [showFile])
 
@@ -939,6 +1134,7 @@ export function useInspector(options: {
     fileAbort.current.get(key)?.abort()
     fileAbort.current.delete(key)
     setSessionFileBlob(fileCacheKeyRef.current, key, undefined)
+    setClosedFileReq({ id: ++closedFileReqSeq.current, key })
     commitFiles(
       (current) => current.filter((file) => openFileKey(file) !== key),
       (active, next) => (active === key ? (next.length > 0 ? openFileKey(next[next.length - 1]!) : null) : active),
@@ -980,6 +1176,10 @@ export function useInspector(options: {
     activeDiffPath,
     pendingUrl,
     pendingDir,
+    fileReq,
+    diffReq,
+    subagentReq,
+    closedFileReq,
     terminalReq,
     files,
     activePath,
@@ -1002,6 +1202,7 @@ export function useInspector(options: {
     openUrl,
     openDirectory,
     openFile,
+    prefetchFile,
     openPresented,
     reloadFile,
     downloadFile,

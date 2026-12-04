@@ -973,3 +973,75 @@ test('SshRelayManager keeps distinct SSH users separate and coalesces concurrent
     rmSync(env.base, { recursive: true, force: true })
   }
 })
+
+test('SshRelayManager.resolveTerminalTarget builds direct non-forwarding ssh -tt args and remoteFs caches repeated validateCwd/statFile', async () => {
+  const env = createFakeSshEnv()
+  const hub = await FakeHub.start()
+  hub.pairCodes.add('PAIR-TERM-DIRECT')
+  try {
+    const stateDir = join(env.base, 'relay-term-state')
+    const mgr = new SshRelayManager({
+      stateDir,
+      appVersion: '0.1.0-test',
+      getHubUrl: () => hub.url,
+      getLocalDeviceId: () => 'dev_local_mac',
+      requestPairingCode: async () => 'PAIR-TERM-DIRECT',
+      sshBinary: env.fakeSsh,
+      disableControlMaster: false,
+    })
+    const added = mgr.add({
+      displayName: 'gpu-box',
+      host: 'gpu-box',
+      user: 'alice',
+      agents: ['claude'],
+      autoConnect: true,
+    })
+    const connected = await mgr.connect(added.id)
+    assert.ok(connected.deviceId)
+
+    const target = mgr.resolveTerminalTarget(connected.deviceId!, '~/repo')
+    assert.ok(target, 'resolveTerminalTarget must resolve paired relay deviceId')
+    assert.equal(target!.sshBinary, env.fakeSsh)
+    assert.equal(target!.host, 'gpu-box')
+    assert.equal(target!.cwd, `${env.remoteHome}/repo`)
+    assert.ok(target!.sshArgs.includes('-tt'))
+    assert.ok(target!.sshArgs.includes('ClearAllForwardings=yes'))
+    assert.ok(target!.sshArgs.includes('ControlPersist=600'))
+    assert.ok(!target!.sshArgs.some((a) => /^-[LRDW]/.test(a)))
+    assert.equal(mgr.resolveTerminalTarget('dev_unknown_machine'), undefined)
+
+    // Verify validateCwd & statFile cache repeated SSH invocations
+    const transport = new SshTransport({
+      id: 'cache-test',
+      displayName: 'cache-test',
+      host: 'gpu-box',
+      sshBinary: env.fakeSsh,
+      disableControlMaster: true,
+    })
+    const fsBridge = createRemoteFsBridge(transport, env.remoteHome)
+    const countLog = () => (existsSync(env.argLog) ? readFileSync(env.argLog, 'utf8').trim().split('\n').filter(Boolean).length : 0)
+
+    const beforeCwd = countLog()
+    const c1 = await fsBridge.validateCwd('~/repo')
+    const afterCwd1 = countLog()
+    const c2 = await fsBridge.validateCwd('~/repo')
+    const afterCwd2 = countLog()
+    assert.equal(c1, c2)
+    assert.equal(afterCwd1, beforeCwd + 1)
+    assert.equal(afterCwd2, afterCwd1, 'second validateCwd within TTL should hit cache without spawning ssh')
+
+    const beforeStat = countLog()
+    const [s1, s2] = await Promise.all([
+      fsBridge.statFile!('~/repo/hello.txt'),
+      fsBridge.statFile!('~/repo/hello.txt'),
+    ])
+    const afterStat = countLog()
+    assert.equal(s1.size, s2.size)
+    assert.equal(afterStat, beforeStat + 1, 'concurrent statFile calls for same path should share 1 ssh invocation')
+
+    await mgr.stopAll()
+  } finally {
+    await hub.close()
+    rmSync(env.base, { recursive: true, force: true })
+  }
+})

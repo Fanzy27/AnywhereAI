@@ -519,6 +519,36 @@ export const UserMsg = memo(function UserMsg({ n, groupIndex, anchorKey, onOpenU
   )
 }, (a, b) => a.n === b.n && a.groupIndex === b.groupIndex && a.anchorKey === b.anchorKey && a.onOpenUrl === b.onOpenUrl)
 
+export function summarizeRawAutomationText(text: string): string | undefined {
+  const clean = text.trim()
+  if (!clean) return undefined
+  const lines = clean.split('\n').map((l) => l.trim()).filter(Boolean)
+  const first = lines[0] ?? ''
+  const batchMatch = /^\[(后台协作汇总[^\]]*)\]$/.exec(first)
+  if (batchMatch) return batchMatch[1]
+  const escMatch = /^\[项目管家上抛\s*·\s*([^·\]]+?)(?:\s*\([^)]*\))?(?:\s*·\s*([^\]]+))?\]$/.exec(first)
+  if (escMatch) {
+    const proj = escMatch[1]?.trim() ?? ''
+    const subjLine = lines.find((l) => l.startsWith('主题：'))
+    const subj = subjLine ? subjLine.slice(3).trim() : ''
+    return [proj ? `项目管家上抛 · ${proj}` : '项目管家上抛', subj].filter(Boolean).join('：').slice(0, 80)
+  }
+  const replyMatch = /^\[Reply from ([^\]·]+)/.exec(first)
+  if (replyMatch) {
+    const sender = replyMatch[1]?.trim() ?? ''
+    const body = (lines[1] ?? '').replace(/[*#`]/g, '').trim()
+    return [sender ? `来自 ${sender}` : '', body].filter(Boolean).join('：').slice(0, 80)
+  }
+  const dispMatch = /^\[Anywhere 转发任务\s*·\s*([^·\]]+?)(?:\s*\([^)]*\))?\]$/.exec(first)
+  if (dispMatch) {
+    const proj = dispMatch[1]?.trim() ?? ''
+    const taskLine = lines.find((l) => l.startsWith('任务内容：'))
+    const goal = taskLine ? taskLine.slice(5).trim() : ''
+    return [proj ? `转发至 ${proj}` : '转发任务', goal].filter(Boolean).join('：').slice(0, 80)
+  }
+  return undefined
+}
+
 export const HubRow = memo(function HubRow({
   n,
   sessions,
@@ -536,8 +566,19 @@ export const HubRow = memo(function HubRow({
   const [open, setOpen] = useState(false)
   const parsed = useMemo(() => parseHubEvent(n.text), [n.text])
   if (parsed === undefined) {
+    const summary = summarizeRawAutomationText(n.text)
     return (
-      <OrcaDisclosureRow className="cx-step cx-hub" anchorKey={anchorKey} groupIndex={groupIndex} icon={<span className="orca-icon-pill is-hub" aria-hidden><Activity size={13} aria-hidden /></span>} title={t('cx.hub.automation')} open={open} expandable onToggle={() => setOpen((v) => !v)}>
+      <OrcaDisclosureRow
+        className="cx-step cx-hub"
+        anchorKey={anchorKey}
+        groupIndex={groupIndex}
+        icon={<span className="orca-icon-pill is-hub" aria-hidden><Activity size={13} aria-hidden /></span>}
+        title={t('cx.hub.automation')}
+        open={open}
+        expandable
+        onToggle={() => setOpen((v) => !v)}
+        collapsedContent={summary ? <span className="cx-step-title clamp-1">{summary}</span> : undefined}
+      >
         {open && <div className="cx-step-body cx-hub-body"><pre className="cx-hub-raw"><PlainTextWithLinks text={n.text} onOpenDoc={(path) => go('docs', path)} /></pre></div>}
       </OrcaDisclosureRow>
     )

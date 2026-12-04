@@ -33,6 +33,8 @@ import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
 import {
   finalAnswerIds,
+  isSilentNoReplyText,
+  silentTurnNumbers,
   isProcessNode,
   toolDiffs,
   type TNode,
@@ -633,6 +635,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       const n = nodes[i]!
       if (n.k === 'doc') continue
       if (n.k === 'info' && !n.goal) continue
+      if (n.k === 'assistant' && isSilentNoReplyText(n.text)) continue
       // Collapse a generic synthetic "Stopped" notice when an immediate reconciliation notice explains the reason.
       if (n.k === 'notice' && n.tone === 'stopped') {
         const next = nodes[i + 1]
@@ -667,6 +670,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   }, [nodes])
 
   const tails = useMemo(() => finalAnswerIds(nodes, turns), [nodes, turns])
+  const silentTurns = useMemo(() => silentTurnNumbers(nodes, turns), [nodes, turns])
   const processTurns = useMemo(() => {
     const set = new Set<number>()
     for (const n of nodes) if (isProcessNode(n) && 'turn' in n) set.add(n.turn)
@@ -713,7 +717,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     for (const [tNo, block] of lastBlockByTurn) {
       const meta = turns[tNo]
       if (!meta || meta.endedAt === undefined) continue
-      if (tails.has(tNo)) continue
+      if (tails.has(tNo) || silentTurns.has(tNo)) continue
       if (hasNoticeByTurn.has(tNo)) continue
       const reason = meta.reason ?? 'done'
       const rawMs = meta.workedMs !== undefined ? meta.workedMs : (meta.endedAt - meta.startedAt)
@@ -727,21 +731,22 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       })
     }
     return map
-  }, [blocks, turns, tails])
+  }, [blocks, turns, tails, silentTurns])
 
   const turnsRef = useRef(turns); turnsRef.current = turns
   const chiefRef = useRef(chiefSession); chiefRef.current = chiefSession
   const tailsRef = useRef(tails); tailsRef.current = tails
+  const silentTurnsRef = useRef(silentTurns); silentTurnsRef.current = silentTurns
   const turnKey = (turn: number): number => turns[turn]?.startedAt ?? -turn
   const autoFoldBotTurn = (turn: number): boolean =>
-    chiefSession && turns[turn]?.endedAt !== undefined && tails.has(turn)
+    chiefSession && turns[turn]?.endedAt !== undefined && (tails.has(turn) || silentTurns.has(turn))
   const isTurnCollapsed = (turn: number): boolean =>
     autoFoldBotTurn(turn) ? !expandedTurns.has(turnKey(turn)) : collapsedTurns.has(turnKey(turn))
 
   const toggleTurn = useCallback((turn: number): void => {
     const curTurns = turnsRef.current
     const k = curTurns[turn]?.startedAt ?? -turn
-    if (chiefRef.current && curTurns[turn]?.endedAt !== undefined && tailsRef.current.has(turn)) {
+    if (chiefRef.current && curTurns[turn]?.endedAt !== undefined && (tailsRef.current.has(turn) || silentTurnsRef.current.has(turn))) {
       setExpandedTurns((prev) => { const next = new Set(prev); next.has(k) ? next.delete(k) : next.add(k); return next })
     } else {
       setCollapsedTurns((prev) => { const next = new Set(prev); next.has(k) ? next.delete(k) : next.add(k); return next })

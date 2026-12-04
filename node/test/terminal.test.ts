@@ -96,3 +96,53 @@ test('buildRemoteTerminalCommand preserves remote agent bin dirs and learned PAT
   assert.ok(cmd.includes(`'/custom/bin'`), 'includes learned remote dirs')
   assert.ok(cmd.includes(`cd '/srv/my'\\''s repo' && exec "\${SHELL:-/bin/sh}" -l`))
 })
+
+test('TerminalRegistry coalesces unobserved burst output without mutating served chunks and drains cleanly without truncation', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aa-terminal-burst-')))
+  const registry = new TerminalRegistry({ homeDir: root, shell: '/bin/bash' })
+  const target = { terminalId: 'term_burst', sessionId: 'ses_burst', ownerId: 'owner_burst' }
+  try {
+    registry.open({ ...target, cwd: root, cols: 120, rows: 30 })
+    // Emit 200 distinct lines rapidly before the reader drains so PTY fires many small onData events.
+    registry.input({
+      ...target,
+      inputId: 'burst_1',
+      data: `for i in $(seq 1 200); do printf 'LINE_%03d_PAYLOAD\\n' "$i"; done; echo BURST_DONE\r`,
+    })
+    await wait(250)
+    let cursor = 0
+    let output = ''
+    let reads = 0
+    let everTruncated = false
+    await until(() => {
+      const res = registry.read({ ...target, after: cursor })
+      reads++
+      if (res.truncated) everTruncated = true
+      for (const c of res.chunks) {
+        assert.ok(c.seq > cursor, 'chunk seq must strictly increase')
+        cursor = c.seq
+        output += c.data
+      }
+      return output.includes('BURST_DONE')
+    }, 'burst output complete')
+    assert.equal(everTruncated, false, 'coalesced burst must never truncate 200 lines')
+    assert.ok(output.includes('LINE_001_PAYLOAD'))
+    assert.ok(output.includes('LINE_200_PAYLOAD'))
+    assert.ok(reads <= 4, `coalesced burst should drain in very few reads, got ${reads}`)
+    // Verify served chunks remain immutable on subsequent output (seq advances cleanly).
+    const prevCursor = cursor
+    registry.input({ ...target, inputId: 'burst_2', data: `echo AFTER_SERVED\r` })
+    await until(() => {
+      const res = registry.read({ ...target, after: cursor })
+      for (const c of res.chunks) {
+        assert.ok(c.seq > prevCursor)
+        cursor = c.seq
+        output += c.data
+      }
+      return output.includes('AFTER_SERVED')
+    }, 'post-served output')
+  } finally {
+    await registry.closeAll()
+    rmSync(root, { recursive: true, force: true })
+  }
+})

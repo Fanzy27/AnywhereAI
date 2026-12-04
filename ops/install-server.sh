@@ -17,7 +17,8 @@
 #   --tunnel none|tailscale|cloudflare
 #   --public-url <https://...>   Public URL exposed by tunnel (auto-detected for Tailscale when omitted)
 #   --mirror <prefix>            Mirror prefix for GitHub downloads (e.g. https://ghfast.top/)
-#   --with-browser               Also install Playwright Chromium + OS libs (skipped by default for fast low-RAM install)
+#   --with-browser               Install headless Chromium + OS libs for Chief (default; kept for compatibility)
+#   --without-browser            Skip installing headless Chromium (alias: --no-browser; for minimal/offline hosts)
 #   --behind-nginx               Keep Core on 127.0.0.1:<port>, skip Caddy, and write a ready-to-use Nginx reverse-proxy config to /etc/anywhereai/nginx-anywhereai.conf (alias: --behind-proxy)
 #   --no-tls                     Skip HTTPS setup (LAN / direct HTTP mode; binds 127.0.0.1:<port> unless --lan or --intranet is set)
 #   --lan                        With --no-tls, listen on 0.0.0.0:<port> for trusted LAN / intranet access
@@ -40,6 +41,7 @@ DATA_DIR=${AA_DATA_DIR:-/var/lib/anywhereai/data}
 RUN_DIR=${AA_RUN_DIR:-/var/lib/anywhereai/run}
 LOG_DIR=${AA_LOG_DIR:-/var/log/anywhereai}
 CHIEF_HOME=${AA_CHIEF_HOME:-/var/lib/anywhereai-chief}
+CHIEF_BROWSERS_DIR=${AA_CHIEF_BROWSERS_DIR:-$CHIEF_HOME/browsers}
 BIN_DIR=${AA_BIN_DIR:-/usr/local/bin}
 SERVICE_USER=${AA_SERVICE_USER:-anywhereai}
 CHIEF_USER=${AA_CHIEF_USER:-anywhereai-chief}
@@ -47,6 +49,7 @@ NODE_VERSION=${AA_NODE_VERSION:-24.22.3}
 MIRROR_PREFIX=${AA_MIRROR_PREFIX:-}
 MIRROR_FALLBACKS=${AA_MIRROR_FALLBACKS:-"https://ghfast.top/ https://gh-proxy.com/"}
 NODE_MIRROR_BASE=${AA_NODE_MIRROR_BASE:-https://npmmirror.com/mirrors/node}
+PLAYWRIGHT_MIRROR=${AA_PLAYWRIGHT_MIRROR:-https://npmmirror.com/mirrors/playwright}
 HEALTH_TIMEOUT_SECONDS=${AA_HEALTH_TIMEOUT_SECONDS:-60}
 
 BUNDLE=""
@@ -62,7 +65,9 @@ CORE_PORT=${AA_PORT:-8787}
 PORT_EXPLICIT=0
 ADVERTISE_HOST=""
 SERVICE_MANAGER_OPT="auto"
-WITH_BROWSER=0
+WITH_BROWSER=1
+BROWSER_READY="false"
+BROWSER_EXECUTABLE=""
 TUNNEL="none"
 PUBLIC_URL=""
 DRY_RUN=0
@@ -84,6 +89,7 @@ while [ $# -gt 0 ]; do
     --advertise-host) ADVERTISE_HOST=${2:?}; shift 2 ;;
     --service-manager) SERVICE_MANAGER_OPT=${2:?}; shift 2 ;;
     --with-browser) WITH_BROWSER=1; shift ;;
+    --without-browser|--no-browser) WITH_BROWSER=0; shift ;;
     --tunnel) TUNNEL=${2:?}; shift 2 ;;
     --public-url) PUBLIC_URL=${2:?}; shift 2 ;;
     --mirror) MIRROR_PREFIX=${2:?}; shift 2 ;;
@@ -1149,6 +1155,146 @@ rollback_release_on_failure() {
   fi
 }
 
+find_playwright_browser_exe() {
+  local root_dir=$1
+  [ -d "$root_dir" ] || return 1
+  local d cand
+  for d in $(ls -1d "$root_dir"/chromium_headless_shell-* 2>/dev/null | sort -t- -k2,2nr || true); do
+    [ -d "$d" ] || continue
+    for cand in \
+      "$d/chrome-headless-shell-linux64/chrome-headless-shell" \
+      "$d/chrome-headless-shell-linux-arm64/chrome-headless-shell" \
+      "$d/chrome-linux/headless_shell"; do
+      if [ -f "$cand" ] && [ -x "$cand" ]; then
+        printf '%s' "$cand"
+        return 0
+      fi
+    done
+  done
+  for d in $(ls -1d "$root_dir"/chromium-* 2>/dev/null | sort -t- -k2,2nr || true); do
+    [ -d "$d" ] || continue
+    for cand in \
+      "$d/chrome-linux64/chrome" \
+      "$d/chrome-linux-arm64/chrome" \
+      "$d/chrome-linux/chrome"; do
+      if [ -f "$cand" ] && [ -x "$cand" ]; then
+        printf '%s' "$cand"
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+find_system_browser_exe() {
+  local cand
+  for cand in \
+    /usr/bin/chromium \
+    /usr/bin/chromium-browser \
+    /usr/bin/google-chrome \
+    /usr/bin/google-chrome-stable \
+    /usr/bin/microsoft-edge \
+    /usr/bin/microsoft-edge-stable \
+    /snap/bin/chromium; do
+    if [ -f "$cand" ] && [ -x "$cand" ]; then
+      printf '%s' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+install_chief_browser() {
+  local pw_cli="$CORE_DIR/node_modules/playwright-core/cli.js"
+  local existing=""
+  install -d -m 0755 "$CHIEF_BROWSERS_DIR"
+
+  # 1. Reuse already-installed Playwright browser in $CHIEF_BROWSERS_DIR, or migrate legacy $DATA_DIR/browser/browsers.
+  existing=$(find_playwright_browser_exe "$CHIEF_BROWSERS_DIR" || true)
+  if [ -z "$existing" ] && [ -d "$DATA_DIR/browser/browsers" ]; then
+    if find_playwright_browser_exe "$DATA_DIR/browser/browsers" >/dev/null 2>&1; then
+      say "migrating existing Playwright browser cache from $DATA_DIR/browser/browsers to $CHIEF_BROWSERS_DIR..."
+      cp -a "$DATA_DIR/browser/browsers"/. "$CHIEF_BROWSERS_DIR"/ 2>/dev/null || true
+      existing=$(find_playwright_browser_exe "$CHIEF_BROWSERS_DIR" || true)
+    fi
+  fi
+
+  # 2. Download lightweight chromium-headless-shell (~50% smaller than full Chromium) with mirror fallback.
+  if [ -z "$existing" ] && [ -f "$pw_cli" ]; then
+    say "installing headless Chromium for Chief (chromium-headless-shell -> $CHIEF_BROWSERS_DIR)..."
+    local dl_ok=0
+    if [ -n "$MIRROR_PREFIX" ]; then
+      if PLAYWRIGHT_BROWSERS_PATH="$CHIEF_BROWSERS_DIR" PLAYWRIGHT_DOWNLOAD_HOST="$PLAYWRIGHT_MIRROR" PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=60000 \
+          "$NODE_BIN" "$pw_cli" install --no-progress chromium-headless-shell >&2; then
+        dl_ok=1
+      else
+        say "Playwright mirror ($PLAYWRIGHT_MIRROR) failed; retrying official Playwright CDN..."
+        if PLAYWRIGHT_BROWSERS_PATH="$CHIEF_BROWSERS_DIR" PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=60000 \
+            "$NODE_BIN" "$pw_cli" install --no-progress chromium-headless-shell >&2; then
+          dl_ok=1
+        fi
+      fi
+    else
+      if PLAYWRIGHT_BROWSERS_PATH="$CHIEF_BROWSERS_DIR" PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=60000 \
+          "$NODE_BIN" "$pw_cli" install --no-progress chromium-headless-shell >&2; then
+        dl_ok=1
+      else
+        say "official Playwright CDN failed; retrying via mirror ($PLAYWRIGHT_MIRROR)..."
+        if PLAYWRIGHT_BROWSERS_PATH="$CHIEF_BROWSERS_DIR" PLAYWRIGHT_DOWNLOAD_HOST="$PLAYWRIGHT_MIRROR" PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=60000 \
+            "$NODE_BIN" "$pw_cli" install --no-progress chromium-headless-shell >&2; then
+          dl_ok=1
+        fi
+      fi
+    fi
+    if [ "$dl_ok" = 1 ]; then
+      existing=$(find_playwright_browser_exe "$CHIEF_BROWSERS_DIR" || true)
+    fi
+  fi
+
+  # 3. Install OS shared libraries needed by headless Chromium when a Playwright binary is present.
+  if [ -n "$existing" ] && [ -f "$pw_cli" ]; then
+    if command -v apt-get >/dev/null 2>&1; then
+      say "ensuring Chromium OS runtime libraries (apt)..."
+      ( cd "$CORE_DIR" && DEBIAN_FRONTEND=noninteractive "$NODE_BIN" "$pw_cli" install-deps chromium-headless-shell >&2 ) || true
+    elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+      local pm
+      pm=$(command -v dnf || command -v yum)
+      say "ensuring Chromium OS runtime libraries ($pm)..."
+      "$pm" install -y atk at-spi2-atk at-spi2-core cups-libs libdrm libxkbcommon libXcomposite libXdamage libXfixes libXrandr libXext libX11 libxcb mesa-libgbm pango cairo fontconfig freetype glib2 nss nspr alsa-lib >&2 || true
+    fi
+  fi
+
+  # 4. Fallback to system Chromium/Chrome (e.g. older distros like Ubuntu 20.04 / Debian 11 or restricted CDNs).
+  if [ -z "$existing" ]; then
+    existing=$(find_system_browser_exe || true)
+    if [ -z "$existing" ] && [ -f "$pw_cli" ]; then
+      if command -v apt-get >/dev/null 2>&1; then
+        say "Playwright download unavailable; trying OS chromium package fallback..."
+        ( DEBIAN_FRONTEND=noninteractive apt-get update -qq && (DEBIAN_FRONTEND=noninteractive apt-get install -y -qq chromium || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq chromium-browser) ) >&2 || true
+      elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+        local pm
+        pm=$(command -v dnf || command -v yum)
+        say "Playwright download unavailable; trying OS chromium package fallback ($pm)..."
+        "$pm" install -y chromium >&2 || true
+      fi
+      existing=$(find_system_browser_exe || true)
+    fi
+  fi
+
+  chown -R "$CHIEF_USER:$SERVICE_USER" "$CHIEF_BROWSERS_DIR" 2>/dev/null || true
+  chmod -R g+rX "$CHIEF_BROWSERS_DIR" 2>/dev/null || true
+
+  if [ -n "$existing" ] && [ -x "$existing" ]; then
+    BROWSER_EXECUTABLE="$existing"
+    BROWSER_READY="true"
+    say "Chief headless browser verified ready: $BROWSER_EXECUTABLE"
+  else
+    BROWSER_EXECUTABLE=""
+    BROWSER_READY="false"
+    say "WARNING: headless Chromium could not be installed automatically (Chief browser_task will be unavailable until installed). Re-run install-server.sh or install chromium manually."
+  fi
+}
+
 if [ "$DRY_RUN" = 0 ]; then
   PG_PKG="$CORE_DIR/node_modules/@embedded-postgres/linux-$ARCH"
   if [ -d "$PG_PKG" ]; then
@@ -1170,17 +1316,15 @@ if [ "$DRY_RUN" = 0 ]; then
   [ -f "$PG_PKG/scripts/hydrate-symlinks.js" ] && "$NODE_BIN" "$PG_PKG/scripts/hydrate-symlinks.js" >/dev/null 2>&1 || true
   ensure_chief_native_bindings
 
-  # Optional headless browser for Super Agent (skipped by default for fast/low-RAM installs)
-  if [ "$WITH_BROWSER" = 1 ] && [ -f "$CORE_DIR/node_modules/playwright-core/cli.js" ]; then
-    say "installing Playwright Chromium (--with-browser)..."
-    PLAYWRIGHT_BROWSERS_PATH="$DATA_DIR/browser/browsers" "$NODE_BIN" "$CORE_DIR/node_modules/playwright-core/cli.js" install chromium >/dev/null 2>&1 || true
-    if command -v apt-get >/dev/null 2>&1; then
-      ( cd "$CORE_DIR" && "$NODE_BIN" node_modules/playwright-core/cli.js install-deps chromium >/dev/null 2>&1 || true )
-    elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
-      PM=$(command -v dnf || command -v yum)
-      "$PM" install -y atk at-spi2-atk at-spi2-core cups-libs libdrm libxkbcommon libXcomposite libXdamage libXfixes libXrandr libXext libX11 libxcb mesa-libgbm pango cairo fontconfig freetype glib2 nss nspr alsa-lib >/dev/null 2>&1 || true
+  # Headless browser for Chief Super Agent (enabled by default; skip with --without-browser)
+  if [ "$WITH_BROWSER" = 1 ]; then
+    install_chief_browser
+  else
+    say "skipping headless Chromium installation (--without-browser)"
+    BROWSER_EXECUTABLE=$(find_playwright_browser_exe "$CHIEF_BROWSERS_DIR" || find_system_browser_exe || true)
+    if [ -n "$BROWSER_EXECUTABLE" ] && [ -x "$BROWSER_EXECUTABLE" ]; then
+      BROWSER_READY="true"
     fi
-    chown -R "$SERVICE_USER:$SERVICE_USER" "$DATA_DIR/browser" 2>/dev/null || true
   fi
   chown -R "$SERVICE_USER:$SERVICE_USER" "$CORE_DIR"
   chmod -R g+rX "$CORE_DIR"
@@ -1188,6 +1332,14 @@ if [ "$DRY_RUN" = 0 ]; then
   # so a broken bundle never disrupts or bricks an already-running server.
   if [ -z "$CHIEF_BUNDLE" ] && [ -f "$CORE_DIR/packages/agents/runtime/device.mjs" ]; then
     run_chief_preflight "$CORE_DIR"
+  fi
+else
+  if [ "$WITH_BROWSER" = 1 ]; then
+    say "DRY: install Playwright chromium-headless-shell into $CHIEF_BROWSERS_DIR and set PLAYWRIGHT_BROWSERS_PATH in $STATE_DIR/chief.env"
+    BROWSER_READY="true"
+  else
+    say "DRY: skip headless Chromium installation (--without-browser)"
+    BROWSER_READY="false"
   fi
 fi
 run ln -sfn "$CORE_DIR" "$ROOT/current"
@@ -1256,7 +1408,7 @@ AA_DATA_DIR=$DATA_DIR
 AA_VAULT=$DATA_DIR/vault
 AA_LOG_LEVEL=info
 AA_ADMIN_TOKEN=$ADMIN_TOKEN
-PLAYWRIGHT_BROWSERS_PATH=$DATA_DIR/browser/browsers
+PLAYWRIGHT_BROWSERS_PATH=$CHIEF_BROWSERS_DIR
 ENV
     )
     chown root:"$SERVICE_USER" "$ENV_FILE"
@@ -1265,6 +1417,7 @@ ENV
 else
   if [ "$DRY_RUN" = 0 ]; then
     grep -q '^AA_VAULT=' "$ENV_FILE" || printf 'AA_VAULT=%s\n' "$DATA_DIR/vault" >> "$ENV_FILE"
+    upsert_env "$ENV_FILE" "PLAYWRIGHT_BROWSERS_PATH" "$CHIEF_BROWSERS_DIR"
     if [ "$PORT_EXPLICIT" = 1 ]; then
       upsert_env "$ENV_FILE" "AA_PORT" "$CORE_PORT"
     else
@@ -1556,6 +1709,7 @@ AA_HOME=$CHIEF_HOME
 AA_VAULT=$DATA_DIR/vault
 AA_DSH_ROLE=chief
 AA_DSH_INSTALL_ANCHOR=$CHIEF_WORKDIR/package.json
+PLAYWRIGHT_BROWSERS_PATH=$CHIEF_BROWSERS_DIR
 ANYWHERE_AGENT_TOKEN=$CHIEF_AGENT_TOKEN
 CENV
     )
@@ -1564,6 +1718,7 @@ CENV
   else
     upsert_env "$CHIEF_ENV" "ANYWHERE_HUB_URL" "http://127.0.0.1:${CORE_PORT}"
     upsert_env "$CHIEF_ENV" "AA_DSH_INSTALL_ANCHOR" "$CHIEF_WORKDIR/package.json"
+    upsert_env "$CHIEF_ENV" "PLAYWRIGHT_BROWSERS_PATH" "$CHIEF_BROWSERS_DIR"
     if ! chief_device_token_valid; then
       say "Chief device-token.json missing or invalid; provisioning durable Chief device credentials..."
       provision_chief_device_token
@@ -2529,6 +2684,9 @@ fi
 if [ "$TLS_MODE" = "behind-nginx" ] || [ "$TLS_MODE" = "behind-existing-proxy" ]; then
   NOTICES_LIST+=("behind_reverse_proxy_mode")
 fi
+if [ "$WITH_BROWSER" = 1 ] && [ "$BROWSER_READY" != "true" ]; then
+  NOTICES_LIST+=("browser_not_installed")
+fi
 NOTICES_CSV=$(IFS=,; echo "${NOTICES_LIST[*]:-}")
 
 print_json() {
@@ -2547,6 +2705,8 @@ print_json() {
         ...(process.argv[21] ? { tlsError: process.argv[21] } : {}),
         chiefInstalled: process.argv[7] === "true",
         chiefStatus: process.argv[18] || "unknown",
+        browserReady: process.argv[22] === "true",
+        ...(process.argv[23] ? { browserExecutable: process.argv[23] } : {}),
         dataDir: process.argv[8],
         installRoot: process.argv[9],
         serviceManager: process.argv[10],
@@ -2564,7 +2724,7 @@ print_json() {
       process.stdout.write(JSON.stringify(out) + "\n");
     ' "$u" "$DEVICE_CODE" "$CLIENT_CODE" "$DEEP_LINK" "$TLS_MODE" "$TLS_WARNING" "$CHIEF_INSTALLED" "$DATA_DIR" "$ROOT" \
       "$SERVICE_MANAGER" "$CONTAINER_TYPE" "$IS_INTRANET" "$CORE_HOST" "$CORE_PORT" "$MANAGE_CMD" "$LOG_HINT" "$NOTICES_CSV" "$CHIEF_STATUS" \
-      "$NGINX_SNIPPET_PATH" "$PORT80_OWNER" "$TLS_ERROR"
+      "$NGINX_SNIPPET_PATH" "$PORT80_OWNER" "$TLS_ERROR" "$BROWSER_READY" "$BROWSER_EXECUTABLE"
   elif command -v python3 >/dev/null 2>&1; then
     python3 -c '
 import json, sys
@@ -2579,6 +2739,7 @@ out = {
   "tlsMode": a[5],
   "chiefInstalled": a[7] == "true",
   "chiefStatus": a[18] or "unknown",
+  "browserReady": a[22] == "true",
   "dataDir": a[8],
   "installRoot": a[9],
   "serviceManager": a[10],
@@ -2590,6 +2751,7 @@ out = {
   "logPath": a[16],
   "codeCommand": "sudo anywhereai-code",
 }
+if a[23]: out["browserExecutable"] = a[23]
 if a[6]: out["tlsWarning"] = a[6]
 if a[21]: out["tlsError"] = a[21]
 if a[19]: out["nginxSnippetPath"] = a[19]
@@ -2598,7 +2760,7 @@ if notices: out["notices"] = notices
 sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
 ' "$u" "$DEVICE_CODE" "$CLIENT_CODE" "$DEEP_LINK" "$TLS_MODE" "$TLS_WARNING" "$CHIEF_INSTALLED" "$DATA_DIR" "$ROOT" \
       "$SERVICE_MANAGER" "$CONTAINER_TYPE" "$IS_INTRANET" "$CORE_HOST" "$CORE_PORT" "$MANAGE_CMD" "$LOG_HINT" "$NOTICES_CSV" "$CHIEF_STATUS" \
-      "$NGINX_SNIPPET_PATH" "$PORT80_OWNER" "$TLS_ERROR"
+      "$NGINX_SNIPPET_PATH" "$PORT80_OWNER" "$TLS_ERROR" "$BROWSER_READY" "$BROWSER_EXECUTABLE"
   else
     die "neither node nor python3 is available to render --print-json output"
   fi
@@ -2606,10 +2768,12 @@ sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
 
 print_card() {
   local u=${EXTERNAL_URL:-"http://127.0.0.1:${CORE_PORT}"}
+  local browser_label="未安装"
+  [ "$BROWSER_READY" = "true" ] && browser_label="就绪"
   cat <<CARD
 
 ============================================================
- AnywhereAI 服务器已就绪 (TLS: $TLS_MODE · 托管: $SERVICE_MANAGER · Chief: $CHIEF_STATUS)
+ AnywhereAI 服务器已就绪 (TLS: $TLS_MODE · 托管: $SERVICE_MANAGER · Chief: $CHIEF_STATUS · 浏览器: $browser_label)
  地址: $u
 
  电脑连接码: $DEVICE_CODE   （$( [ "$CODE_TTL" -ge 3600 ] && echo "$((CODE_TTL/3600)) 小时" || echo "$CODE_TTL 秒" )内有效，用一次）
@@ -2666,6 +2830,14 @@ ${TLS_ERROR:+  • 失败原因: ${TLS_ERROR}
   • 个人无公网 IP 或国内未备案主机：执行下方命令用 Tailscale 一键开启手机 HTTPS 访问：
     sudo bash ${0} --tunnel tailscale
 WARN
+  fi
+  if [ "$WITH_BROWSER" = 1 ] && [ "$BROWSER_READY" != "true" ]; then
+    cat <<BWARN
+[提示 · 无头浏览器未就绪]
+  • 未能自动下载 Chief 的无头 Chromium（网络受限或旧版系统），核心与总管服务不受影响，但 browser_task 暂不可用。
+  • 可检查网络后重跑本脚本，或手动安装：
+    sudo PLAYWRIGHT_BROWSERS_PATH=$CHIEF_BROWSERS_DIR $NODE_BIN $ROOT/current/node_modules/playwright-core/cli.js install chromium-headless-shell
+BWARN
   fi
   if command -v qrencode >/dev/null 2>&1; then
     if ! printf '%s' "$u" | grep -Eqi '^https?://(127\.0\.0\.1|localhost|\[::1\])(:|/|$)'; then

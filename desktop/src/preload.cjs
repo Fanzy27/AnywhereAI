@@ -179,8 +179,9 @@ contextBridge.exposeInMainWorld('aaPreferences', {
 })
 
 // Native browser workspace: fixed operations only. Guests have no preload and cannot access this bridge.
-// Direct local PTY (this computer only). Remote sessions keep using the hub HTTP terminal path.
+// Direct local PTY (this computer + locally hosted SSH relays). Other remote machines use the hub terminal path.
 contextBridge.exposeInMainWorld('aaTerminal', {
+  canDirect: (input) => call('aa:terminal:can-direct', input),
   open: (input) => call('aa:terminal:open', input),
   input: (input) => call('aa:terminal:input', input),
   resize: (input) => call('aa:terminal:resize', input),

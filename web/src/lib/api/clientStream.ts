@@ -244,6 +244,7 @@ export class ClientEventStream {
   private connectUsedCursor = false
   private resetInCurrentSession = false
   private lastConnType: string | undefined
+  private authHaltedAt = 0
 
   constructor(opts?: {
     openSse?: typeof openFetchSse
@@ -366,7 +367,13 @@ export class ClientEventStream {
 
   /** Page visible again or OS woke from sleep: reset backoff, reconnect immediately if down, or run a decisive short probe if live. */
   resume(opts?: { fromSystemWake?: boolean }): void {
-    if (this.stopped) return
+    if (this.stopped) {
+      if (this.state === 'auth' && getHub() && Date.now() - this.authHaltedAt >= 30_000) {
+        this.authHaltedAt = Date.now()
+        this.kick()
+      }
+      return
+    }
     const sleepGapMs = Math.max(this.sleepClock.consumeForegroundSleepGapMs(), this.sleepClock.sampleWallJumpMs())
     const wokeFromSleep = opts?.fromSystemWake === true || sleepGapMs >= SLEEP_GAP_THRESHOLD_MS
     if (this.paused) {
@@ -863,7 +870,7 @@ export class ClientEventStream {
     this.clearTimer()
     this.clearWatchdog()
     this.closeSource()
-    if (error && AUTH_CODES.has(error.code)) { this.stopped = true; this.setState('auth', error); return }
+    if (error && AUTH_CODES.has(error.code)) { this.authHaltedAt = Date.now(); this.stopped = true; this.setState('auth', error); return }
     const now = Date.now()
     if (this.disconnectedSince === null) this.disconnectedSince = now
     this.attempt++

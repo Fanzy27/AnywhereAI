@@ -56,6 +56,8 @@ export interface FileOpenRequest {
   /** Optional Hub-hosted attachment ID (`att_*`) so downloads work even if the source device goes offline. */
   attachmentId?: string
   byteSize?: number
+  mtimeMs?: number
+  knownKind?: 'file' | 'dir' | 'symlink' | 'other'
   mimeType?: string
   sha256?: string
   title?: string
@@ -211,6 +213,8 @@ export interface PresentedFile {
   deviceName?: string
   attachmentId?: string
   byteSize?: number
+  mtimeMs?: number
+  knownKind?: 'file' | 'dir' | 'symlink' | 'other'
   mimeType?: string
   sha256?: string
   /** The presenting tool call (or synthetic card source); one panel entry per call+path. */

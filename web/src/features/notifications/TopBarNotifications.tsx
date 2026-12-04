@@ -85,6 +85,8 @@ export interface TopBarNotificationsProps {
   externalOverlayOpen?: boolean
   /** Render only the floating top arrival banner (used on phone screens that hide the shared top bar). */
   floatingOnly?: boolean
+  /** Suppress only the auto-popping arrival card (e.g., while OS menu bar alerts are active) while keeping the bell and popover usable. */
+  suppressArrival?: boolean
 }
 
 export function TopBarNotifications({
@@ -93,6 +95,7 @@ export function TopBarNotifications({
   panelWidth,
   externalOverlayOpen = false,
   floatingOnly = false,
+  suppressArrival = false,
 }: TopBarNotificationsProps) {
   const t = useT()
   const lang = useLang()
@@ -155,7 +158,7 @@ export function TopBarNotifications({
   const lastSeqRef = useRef(0)
 
   useEffect(() => {
-    if (!arrivalBanner || open) {
+    if (!arrivalBanner || open || suppressArrival) {
       remainingRef.current = arrivalDurationMs
       setBannerHovered(false)
       setBannerFocused(false)
@@ -176,9 +179,9 @@ export function TopBarNotifications({
       const elapsed = Date.now() - timerStartRef.current
       remainingRef.current = Math.max(0, delay - elapsed)
     }
-  }, [arrivalBanner, arrivalDurationMs, open, bannerPaused, dismissArrival])
+  }, [arrivalBanner, arrivalDurationMs, open, suppressArrival, bannerPaused, dismissArrival])
 
-  const showArrival = Boolean(arrivalBanner && arrivalBanner.items.length > 0 && !open)
+  const showArrival = Boolean(!suppressArrival && arrivalBanner && arrivalBanner.items.length > 0 && !open)
 
   const popoverGeo = useAnchorGeometry(triggerRef, !floatingOnly && open, POPOVER_WIDTH, [panelWidth, unreadCount])
   const anchoredArrivalGeo = useAnchorGeometry(triggerRef, !floatingOnly && showArrival, ARRIVAL_WIDTH, [panelWidth, unreadCount, arrivalBanner?.seq])

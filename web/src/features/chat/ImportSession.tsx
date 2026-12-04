@@ -14,24 +14,16 @@ import { hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { useLiveDevices } from '../live/useLive'
 import { errText } from '../live/errors'
+import {
+  reconcileSelectionAfterLoad,
+  rowKeyOf,
+  toggleRowSelection,
+  toggleVisibleSelection,
+  type ExternalSessionRow,
+} from './importSessionSelection'
+import './chat-ext.css'
 
-export interface ExternalSessionRow {
-  agentId: string
-  engine: string
-  engineRef: string
-  title: string
-  cwd?: string
-  model?: string
-  createdAt?: number
-  lastAt?: number
-  messageCount?: number
-  sourceStore?: string
-  sourceLabel?: string
-  importedSessionId?: string
-  matchedProjectId?: string
-  matchedProjectName?: string
-  canImportHistory?: boolean
-}
+export type { ExternalSessionRow }
 
 export interface ImportSessionLaunchOpts {
   deviceId?: string
@@ -39,8 +31,6 @@ export interface ImportSessionLaunchOpts {
   /** True when opened immediately after connecting a new agent for the first time. */
   afterAgentConnect?: boolean
 }
-
-const rowKeyOf = (row: Pick<ExternalSessionRow, 'agentId' | 'engineRef'>) => `${row.agentId}\u0000${row.engineRef}`
 
 export function ImportSessionModal({
   open,
@@ -79,20 +69,25 @@ export function ImportSessionModal({
   const [error, setError] = useState('')
   const [importingKey, setImportingKey] = useState<string | null>(null)
   const [batchImporting, setBatchImporting] = useState(false)
-  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set())
+  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null)
+  const [selectedByKey, setSelectedByKey] = useState<Map<string, ExternalSessionRow>>(() => new Map())
   const wasOpenRef = useRef(false)
   const requestSeqRef = useRef(0)
+  const anchorKeyRef = useRef<string | null>(null)
+  const lastCheckShiftRef = useRef(false)
 
   // Initialize modal state strictly on open transition (never on background device presence ticks!).
   useEffect(() => {
     if (!open) {
       wasOpenRef.current = false
       requestSeqRef.current += 1
+      anchorKeyRef.current = null
       return
     }
     if (!wasOpenRef.current) {
       wasOpenRef.current = true
-      setSelectedKeys(new Set())
+      setSelectedByKey(new Map())
+      anchorKeyRef.current = null
       setQuery('')
       setLimit(200)
       setAgentFilter(initialAgentId ?? '')
@@ -119,7 +114,8 @@ export function ImportSessionModal({
         ? initialDeviceId
         : onlineDevices[0]!.id
       setDeviceId(next)
-      setSelectedKeys(new Set())
+      setSelectedByKey(new Map())
+      anchorKeyRef.current = null
     }
   }, [open, deviceId, initialDeviceId, onlineDevices])
 
@@ -149,12 +145,7 @@ export function ImportSessionModal({
       const list = Array.isArray(res.sessions) ? res.sessions : []
       setItems(list)
       setTotalCount(typeof res.total === 'number' && Number.isFinite(res.total) ? res.total : list.length)
-      setSelectedKeys((cur) => {
-        if (cur.size === 0) return cur
-        const valid = new Set(list.filter((r) => !r.importedSessionId).map(rowKeyOf))
-        const next = new Set([...cur].filter((k) => valid.has(k)))
-        return next.size === cur.size ? cur : next
-      })
+      setSelectedByKey((cur) => reconcileSelectionAfterLoad(cur, list))
     } catch (e) {
       if (seq !== requestSeqRef.current) return
       setError(errText(t, isApiError(e) ? e.code : 'E_NETWORK'))
@@ -172,27 +163,34 @@ export function ImportSessionModal({
   }, [open, deviceId, agentFilter, query, limit, loadSessions])
 
   const importableItems = useMemo(() => items.filter((r) => !r.importedSessionId), [items])
-  const selectedRows = useMemo(
-    () => importableItems.filter((r) => selectedKeys.has(rowKeyOf(r))),
-    [importableItems, selectedKeys],
+  const selectedRows = useMemo(() => [...selectedByKey.values()], [selectedByKey])
+  const visibleSelectedCount = useMemo(
+    () => importableItems.reduce((acc, r) => acc + (selectedByKey.has(rowKeyOf(r)) ? 1 : 0), 0),
+    [importableItems, selectedByKey],
   )
-  const allImportableSelected = importableItems.length > 0 && selectedRows.length === importableItems.length
+  const hiddenSelectedCount = selectedRows.length - visibleSelectedCount
+  const allImportableSelected = importableItems.length > 0 && visibleSelectedCount === importableItems.length
   const remainingMore = totalCount !== null && totalCount > items.length ? totalCount - items.length : 0
 
-  const toggleRow = (row: ExternalSessionRow) => {
+  const toggleRow = (row: ExternalSessionRow, shiftKey = false) => {
     if (row.importedSessionId || batchImporting || importingKey !== null) return
-    const key = rowKeyOf(row)
-    setSelectedKeys((cur) => {
-      const next = new Set(cur)
-      if (next.has(key)) next.delete(key)
-      else next.add(key)
+    setSelectedByKey((cur) => {
+      const { next, anchorKey } = toggleRowSelection(cur, items, row, {
+        shiftKey,
+        anchorKey: anchorKeyRef.current,
+      })
+      anchorKeyRef.current = anchorKey
       return next
     })
   }
 
-  const toggleSelectAll = () => {
-    if (allImportableSelected) setSelectedKeys(new Set())
-    else setSelectedKeys(new Set(importableItems.map(rowKeyOf)))
+  const toggleSelectAllVisible = () => {
+    setSelectedByKey((cur) => toggleVisibleSelection(cur, importableItems))
+  }
+
+  const clearAllSelection = () => {
+    setSelectedByKey(new Map())
+    anchorKeyRef.current = null
   }
 
   const importOne = async (row: ExternalSessionRow) => hubClient.post<{
@@ -237,15 +235,27 @@ export function ImportSessionModal({
 
   const doBatchImport = async () => {
     if (!deviceId || batchImporting || importingKey !== null || selectedRows.length === 0) return
+    const queue = selectedRows.slice()
     setBatchImporting(true)
+    setBatchProgress({ done: 0, total: queue.length })
     const importedIds: string[] = []
     let failed = 0
     try {
-      for (const row of selectedRows) {
-        setImportingKey(rowKeyOf(row))
+      for (let i = 0; i < queue.length; i++) {
+        const row = queue[i]!
+        const key = rowKeyOf(row)
+        setImportingKey(key)
+        setBatchProgress({ done: i + 1, total: queue.length })
         try {
           const res = await importOne(row)
           importedIds.push(res.session.id)
+          setItems((cur) => cur.map((r) => (rowKeyOf(r) === key ? { ...r, importedSessionId: res.session.id } : r)))
+          setSelectedByKey((cur) => {
+            if (!cur.has(key)) return cur
+            const next = new Map(cur)
+            next.delete(key)
+            return next
+          })
         } catch {
           failed++
         }
@@ -257,7 +267,8 @@ export function ImportSessionModal({
             : t('chat.import.batchDone', { n: importedIds.length }),
           { tone: failed > 0 ? 'default' : 'ok' },
         )
-        setSelectedKeys(new Set())
+        setSelectedByKey(new Map())
+        anchorKeyRef.current = null
         onClose()
         if (onBatchImported) onBatchImported(importedIds)
         else onImported(importedIds[0]!)
@@ -266,12 +277,21 @@ export function ImportSessionModal({
       }
     } finally {
       setImportingKey(null)
+      setBatchProgress(null)
       setBatchImporting(false)
     }
   }
 
+  const showClearAllBtn = selectedRows.length > 0 && !(allImportableSelected && hiddenSelectedCount === 0)
+
   return (
-    <Overlay open={open} onClose={onClose} title={afterAgentConnect ? t('chat.import.firstConnectTitle') : t('chat.import.title')} wide>
+    <Overlay
+      open={open}
+      onClose={onClose}
+      title={afterAgentConnect ? t('chat.import.firstConnectTitle') : t('chat.import.title')}
+      className="chat-import-modal"
+      wide
+    >
       <div className="chat-import-wrap">
         <p className={afterAgentConnect ? 'chat-import-callout' : 'settings-hint'}>
           {afterAgentConnect ? t('chat.import.firstConnectHint') : t('chat.import.hint')}
@@ -303,7 +323,7 @@ export function ImportSessionModal({
                   value: d.id,
                   label: `${d.name}${d.meta?.transport === 'ssh-relay' ? ' (SSH)' : ''}`,
                 }))}
-                onChange={(v) => { setDeviceId(v); setAgentFilter(''); setLimit(200); setSelectedKeys(new Set()) }}
+                onChange={(v) => { setDeviceId(v); setAgentFilter(''); setLimit(200); clearAllSelection() }}
               />
 
               <SelectField
@@ -316,7 +336,7 @@ export function ImportSessionModal({
                   { value: '', label: t('chat.import.allAgents') },
                   ...deviceAgents.filter((a) => Boolean(a.id)).map((a) => ({ value: a.id ?? '', label: a.name ?? a.id ?? '' })),
                 ]}
-                onChange={(v) => { setAgentFilter(v); setLimit(200); setSelectedKeys(new Set()) }}
+                onChange={(v) => { setAgentFilter(v); setLimit(200) }}
               />
 
               <Button size="sm" variant="secondary" icon={RefreshCw} disabled={loading || batchImporting} onClick={() => void loadSessions()}>
@@ -324,26 +344,44 @@ export function ImportSessionModal({
               </Button>
             </div>
 
-            {(importableItems.length > 0 || remainingMore > 0) && !loading && (
+            {(importableItems.length > 0 || selectedRows.length > 0 || remainingMore > 0) && !loading && (
               <div className="chat-import-selbar">
                 <span className="chat-import-selbar-text">
-                  {importableItems.length > 0
-                    ? t('chat.import.selectedCount', { n: selectedRows.length, total: importableItems.length })
-                    : ''}
+                  {hiddenSelectedCount > 0 && importableItems.length > 0
+                    ? t('chat.import.selectedCrossFilter', { n: selectedRows.length, visible: visibleSelectedCount, total: importableItems.length })
+                    : importableItems.length > 0
+                      ? t('chat.import.selectedCount', { n: visibleSelectedCount, total: importableItems.length })
+                      : selectedRows.length > 0
+                        ? t('chat.import.footerSelected', { n: selectedRows.length })
+                        : ''}
                   {remainingMore > 0 && totalCount !== null
-                    ? `${importableItems.length > 0 ? ' · ' : ''}${t('chat.import.showingCount', { shown: items.length, total: totalCount })}`
+                    ? `${importableItems.length > 0 || selectedRows.length > 0 ? ' · ' : ''}${t('chat.import.showingCount', { shown: items.length, total: totalCount })}`
                     : ''}
                 </span>
-                {importableItems.length > 0 && (
-                  <button
-                    type="button"
-                    className="chat-import-selbar-btn"
-                    disabled={batchImporting || importingKey !== null}
-                    onClick={toggleSelectAll}
-                  >
-                    {allImportableSelected ? t('chat.import.clearSel') : t('chat.import.selectAll')}
-                  </button>
-                )}
+                <div className="chat-import-selbar-actions">
+                  {importableItems.length > 0 && (
+                    <button
+                      type="button"
+                      className="chat-import-selbar-btn"
+                      disabled={batchImporting || importingKey !== null}
+                      onClick={toggleSelectAllVisible}
+                    >
+                      {allImportableSelected
+                        ? (hiddenSelectedCount > 0 ? t('chat.import.deselectVisible') : t('chat.import.clearSel'))
+                        : t('chat.import.selectAll')}
+                    </button>
+                  )}
+                  {showClearAllBtn && (
+                    <button
+                      type="button"
+                      className="chat-import-selbar-btn is-muted"
+                      disabled={batchImporting || importingKey !== null}
+                      onClick={clearAllSelection}
+                    >
+                      {t('chat.import.clearSel')}
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -359,18 +397,33 @@ export function ImportSessionModal({
                   {items.map((row) => {
                     const key = rowKeyOf(row)
                     const busy = importingKey === key
-                    const checked = !row.importedSessionId && selectedKeys.has(key)
+                    const imported = Boolean(row.importedSessionId)
+                    const checked = !imported && selectedByKey.has(key)
                     return (
-                      <div key={`${row.agentId}:${row.engineRef}`} className={`chat-import-row${checked ? ' is-selected' : ''}`}>
+                      <div
+                        key={`${row.agentId}:${row.engineRef}`}
+                        className={`chat-import-row${checked ? ' is-selected' : ''}${imported ? ' is-imported' : ''}`}
+                        aria-selected={imported ? undefined : checked}
+                        onClick={(e) => {
+                          if (imported) return
+                          if (e.target instanceof HTMLElement && e.target.closest('button, input')) return
+                          toggleRow(row, e.shiftKey)
+                        }}
+                      >
                         <input
                           type="checkbox"
                           className="chat-import-check"
                           checked={checked}
-                          disabled={Boolean(row.importedSessionId) || batchImporting || importingKey !== null}
+                          disabled={imported || batchImporting || importingKey !== null}
                           aria-label={row.title || t('chat.new.untitled')}
-                          onChange={() => toggleRow(row)}
+                          onClick={(e) => { lastCheckShiftRef.current = e.shiftKey }}
+                          onChange={() => {
+                            const shift = lastCheckShiftRef.current
+                            lastCheckShiftRef.current = false
+                            toggleRow(row, shift)
+                          }}
                         />
-                        <div className="grow stack gap-1" style={{ minWidth: 0, cursor: row.importedSessionId ? 'default' : 'pointer' }} onClick={() => toggleRow(row)}>
+                        <div className="grow stack gap-1" style={{ minWidth: 0 }}>
                           <div className="row gap-2 wrap">
                             <span className="chat-import-title clamp-1">
                               {row.title || t('chat.new.untitled')}
@@ -379,10 +432,10 @@ export function ImportSessionModal({
                             {row.matchedProjectName && (
                               <Pill tone="accent">
                                 <FolderKanban size={11} aria-hidden />
-                                {t(row.importedSessionId ? 'chat.import.projectLinked' : 'chat.import.projectMatch', { name: row.matchedProjectName })}
+                                {t(imported ? 'chat.import.projectLinked' : 'chat.import.projectMatch', { name: row.matchedProjectName })}
                               </Pill>
                             )}
-                            {row.importedSessionId && (
+                            {imported && (
                               <Pill tone="ok">
                                 <CheckCircle2 size={11} aria-hidden />
                                 {t('chat.import.already')}
@@ -401,14 +454,14 @@ export function ImportSessionModal({
                         </div>
                         <Button
                           size="sm"
-                          variant={row.importedSessionId ? 'secondary' : 'ghost'}
+                          variant={imported ? 'secondary' : 'ghost'}
                           icon={Download}
                           disabled={importingKey !== null || batchImporting}
-                          onClick={() => void doImport(row)}
+                          onClick={(e) => { e.stopPropagation(); void doImport(row) }}
                         >
                           {busy
                             ? t('chat.import.importing')
-                            : row.importedSessionId
+                            : imported
                               ? t('chat.import.openOrSync')
                               : t('chat.import.action')}
                         </Button>
@@ -432,21 +485,32 @@ export function ImportSessionModal({
             </div>
 
             <div className="chat-import-footer">
-              <Button variant="ghost" disabled={batchImporting} onClick={onClose}>
-                {afterAgentConnect ? t('chat.import.skipNone') : t('common.close')}
-              </Button>
-              {importableItems.length > 0 && (
-                <Button
-                  variant="primary"
-                  icon={Download}
-                  disabled={selectedRows.length === 0 || batchImporting || importingKey !== null}
-                  onClick={() => void doBatchImport()}
-                >
-                  {batchImporting
-                    ? t('chat.import.importing')
-                    : t('chat.import.importSelected', { n: selectedRows.length })}
+              <span className="chat-import-footer-meta">
+                {batchProgress
+                  ? t('chat.import.batchProgress', batchProgress)
+                  : selectedRows.length > 0
+                    ? t('chat.import.footerSelected', { n: selectedRows.length })
+                    : importableItems.length > 0
+                      ? t('chat.import.footerHint')
+                      : ''}
+              </span>
+              <div className="chat-import-footer-actions">
+                <Button variant="ghost" disabled={batchImporting} onClick={onClose}>
+                  {afterAgentConnect ? t('chat.import.skipNone') : t('common.close')}
                 </Button>
-              )}
+                {(importableItems.length > 0 || selectedRows.length > 0) && (
+                  <Button
+                    variant="primary"
+                    icon={Download}
+                    disabled={selectedRows.length === 0 || batchImporting || importingKey !== null}
+                    onClick={() => void doBatchImport()}
+                  >
+                    {batchProgress
+                      ? t('chat.import.batchProgress', batchProgress)
+                      : t('chat.import.importSelected', { n: selectedRows.length })}
+                  </Button>
+                )}
+              </div>
             </div>
           </>
         )}

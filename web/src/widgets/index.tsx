@@ -15,8 +15,7 @@ import { docSync } from '../features/live/docSync'
 import { errText } from '../features/live/errors'
 import { openLiveSession, useLiveProjects } from '../features/live/useLive'
 import { normalizeProjectDocPath } from '../lib/api/projects'
-import { sessionTitle } from '../features/chat/sessionTitle'
-import { isNonNormalPrivacy } from '../features/chat/sessionPreview'
+import { isTemplatePlaceholderText } from '../lib/templates'
 import { CHIEF_SESSION, prefillDraft } from '../features/chat/prefill'
 import { computeSilentSources, exportWeeklyDigest, useWeeklyDigest, type WeeklySilentSource } from '../lib/api/weeklyDigest'
 import { openDailyDoc } from '../lib/dailyDoc'
@@ -461,19 +460,13 @@ export function WidgetProjects({ go, settings, maxItems, hideHeader }: WidgetPro
         const childSessions = sessions
           .filter((s) => s.projectId === p.id && s.state !== 'archived' && s.id !== p.botSessionId)
           .sort((a, b) => b.lastAt.localeCompare(a.lastAt))
-        const latest = childSessions[0]
-        const latestTitle = latest
-          ? (isNonNormalPrivacy(latest.privacy) ? t('inbox.extract.confirm.privateTitle') : sessionTitle(latest.title, t))
-          : undefined
         return {
           project: p,
           pending: p.stats?.pendingApprovals ?? 0,
-          activeCount: p.stats ? p.stats.totalSessions : childSessions.length,
-          latestSession: latest,
-          latestTitle,
+          latestSession: childSessions[0],
         }
       })
-  }, [allLiveSorted, limit, sessions, t])
+  }, [allLiveSorted, limit, sessions])
 
   const boundDocPaths = useMemo(
     () => new Set(allLiveSorted.map((p) => (p.docPath ? normalizeProjectDocPath(p.docPath) : '')).filter(Boolean)),
@@ -524,7 +517,8 @@ export function WidgetProjects({ go, settings, maxItems, hideHeader }: WidgetPro
     (path: string): string => {
       const body = documentBodies[path] ?? (demo ? BODIES[lang]?.[path] : undefined) ?? ''
       const m = body.match(/(?:next_action:\s*["']?([^\n"']+)|## (?:下一步|Next action|Next steps)\s*\n+([^\n]+))/i)
-      return ((m?.[1] ?? m?.[2]) || '').replace(/<!--.*?-->/g, '').replace(/^[-*]\s*/, '').replace(/^\d+[.)、]\s*/, '').replace(/[*_`]|\[\[|\]\]/g, '').trim()
+      const text = ((m?.[1] ?? m?.[2]) || '').replace(/<!--.*?-->/g, '').replace(/^(?:>\s*|[-*]\s*|\d+[.)、]\s*)+/, '').replace(/[*_`]|\[\[|\]\]/g, '').trim()
+      return isTemplatePlaceholderText(text) ? '' : text
     },
     [documentBodies, lang, demo],
   )
@@ -547,11 +541,9 @@ export function WidgetProjects({ go, settings, maxItems, hideHeader }: WidgetPro
       }
     >
       <ul className="wb-proj-list">
-        {liveRows.map(({ project: p, pending, activeCount, latestSession, latestTitle }) => {
+        {liveRows.map(({ project: p, pending, latestSession }) => {
           const offline = p.deviceOnline === false
-          const summary = p.hasBot
-            ? (p.statusSummary.trim() || t('projects.today.managedNoSummary', { n: activeCount }))
-            : (latestTitle ? t('projects.today.plainLatest', { title: latestTitle }) : t('projects.today.plainNoSession', { root: p.rootPath }))
+          const summaryTip = p.statusSummary.trim() || undefined
           const targetChatParam = p.hasBot
             ? (p.botSessionId || `project:${p.id}`)
             : (latestSession?.id ?? `project:${p.id}`)
@@ -560,12 +552,12 @@ export function WidgetProjects({ go, settings, maxItems, hideHeader }: WidgetPro
               <button
                 type="button"
                 className="wb-proj-row wb-proj-row-main"
+                title={summaryTip}
                 onClick={() => (p.docPath ? go('docs', p.docPath) : go('chat', targetChatParam))}
               >
                 <span className="wb-proj-head">
                   <span className="wb-proj-title-wrap">
                     <span className="wb-proj-title">{p.name}</span>
-                    <span className="wb-proj-dev">{p.deviceName ?? p.deviceId}</span>
                     {offline && (
                       <span className="wb-proj-off">
                         <span className="wb-proj-off-dot" aria-hidden />
@@ -577,7 +569,6 @@ export function WidgetProjects({ go, settings, maxItems, hideHeader }: WidgetPro
                     )}
                   </span>
                 </span>
-                <span className="wb-proj-next clamp-1">{summary}</span>
               </button>
               <Button
                 size="sm"
@@ -598,12 +589,15 @@ export function WidgetProjects({ go, settings, maxItems, hideHeader }: WidgetPro
           if (openTodos > 0) metaParts.push(t('home.projects.todoCount', { n: openTodos }))
           return (
             <li key={node.path}>
-              <button className="wb-proj-row" onClick={() => go('docs', node.path)}>
+              <button
+                className="wb-proj-row"
+                title={next || undefined}
+                onClick={() => go('docs', node.path)}
+              >
                 <span className="wb-proj-head">
                   <span className="wb-proj-title">{node.title}</span>
                   {metaParts.length > 0 && <span className="wb-proj-meta faint">{metaParts.join(' · ')}</span>}
                 </span>
-                {next && <span className="wb-proj-next"><span className="faint">{t('home.projects.next')}:</span> {next}</span>}
               </button>
             </li>
           )

@@ -142,4 +142,35 @@ test('Desktop Onboarding & Server connect/modal invariants: no loopback fallback
     onbSrc.includes("open={sheet === 'local'} onClose={() => { if (!busy) setSheet(null) }}"),
     'Onboarding local overlay must not close while busy',
   )
+
+  // 6. Connection-code textareas use readOnly (not disabled) while connecting so macOS Electron paste/responder focus never breaks across retries,
+  //    and Onboarding provides an inline Paste button alongside Scan.
+  const onbJoinBlock = onbSrc.match(/id="setup-join"[\s\S]{0,800}?\/>/)?.[0] ?? ''
+  assert.ok(onbJoinBlock.includes('readOnly={busy}') && !onbJoinBlock.includes('disabled={busy}'), 'Onboarding #setup-join must use readOnly={busy} instead of disabled={busy}')
+  assert.ok(onbSrc.includes('pasteJoinCode') && onbSrc.includes('ClipboardPaste'), 'Onboarding connect overlay must provide an inline Paste button')
+
+  const srvJoinBlock = srvSrc.match(/id="server-join-code"[\s\S]{0,800}?\/>/)?.[0] ?? ''
+  assert.ok(srvJoinBlock.includes('readOnly={connectBusy}') && !srvJoinBlock.includes('disabled={connectBusy}'), 'Server #server-join-code must use readOnly={connectBusy} instead of disabled={connectBusy}')
+})
+
+test('readClipboardText distinguishes trimmed clipboard text, empty clipboard, and denied permission cleanly', async () => {
+  const { readClipboardText } = await loadTs<typeof import('../src/lib/clipboard.ts')>('../src/lib/clipboard.ts')
+  const prevDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const setNav = (val: unknown) => Object.defineProperty(globalThis, 'navigator', { value: val, configurable: true, writable: true })
+  try {
+    setNav({ clipboard: { readText: async () => '  https://hub.example.com|ABCD-1234 \n' } })
+    assert.deepEqual(await readClipboardText(), { ok: true, text: 'https://hub.example.com|ABCD-1234' })
+
+    setNav({ clipboard: { readText: async () => '   ' } })
+    assert.deepEqual(await readClipboardText(), { ok: false, reason: 'empty' })
+
+    setNav({ clipboard: { readText: async () => { throw new Error('NotAllowedError') } } })
+    assert.deepEqual(await readClipboardText(), { ok: false, reason: 'denied' })
+
+    setNav({})
+    assert.deepEqual(await readClipboardText(), { ok: false, reason: 'denied' })
+  } finally {
+    if (prevDesc) Object.defineProperty(globalThis, 'navigator', prevDesc)
+    else delete (globalThis as Record<string, unknown>).navigator
+  }
 })

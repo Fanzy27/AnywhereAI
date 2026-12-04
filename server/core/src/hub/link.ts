@@ -336,6 +336,8 @@ export class DeviceLink {
     // Presence is emitted by `emitDeviceOnline` after `attach()` + `sendOk`, not here (before attach, the device isn't online yet).
     this.nodeRevision = await this.hub.saveNodeHello(who.deviceId, p.node, { force: true, skipMcpSync: true, emitPresence: false })
     this.assertOpenDuringHello()
+    await this.hub.adoptSupersededDevices(who.deviceId, p.node)
+    this.assertOpenDuringHello()
     this.deviceId = who.deviceId; this.tokenId = who.tokenId; this.scope = who.scope
     if (this.helloTimer) { clearTimeout(this.helloTimer); this.helloTimer = undefined }
     this.hub.attach(this, who.deviceId, { emitOnline: false })

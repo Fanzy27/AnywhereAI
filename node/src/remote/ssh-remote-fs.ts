@@ -148,6 +148,12 @@ function posixParent(target: string): string | undefined {
 export function createRemoteFsBridge(transport: SshTransport, remoteHome: string): RemoteFsBridge {
   const cleanHome = assertRemotePath(remoteHome, 'remoteHome')
   const sshDir = posix.join(cleanHome, '.ssh')
+  const CWD_CACHE_TTL_MS = 60_000
+  const STAT_CACHE_TTL_MS = 2_000
+  const cwdCache = new Map<string, { resolved: string; at: number }>()
+  const cwdInflight = new Map<string, Promise<string>>()
+  const statCache = new Map<string, { value: ResultOf<'node.file.stat'>; at: number }>()
+  const statInflight = new Map<string, Promise<ResultOf<'node.file.stat'>>>()
   const assertReadable = (rawPath: unknown): string => {
     const p = assertRemotePath(rawPath, 'path', cleanHome)
     if (isWithinPosix(p, sshDir)) {
@@ -158,30 +164,44 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
   return {
     async validateCwd(candidate: string): Promise<string> {
       const target = assertReadable(candidate)
-      const qTarget = shellQuote(target)
-      const qHome = shellQuote(cleanHome)
-      const qSsh = shellQuote(sshDir)
-      const script = [
-        `t=$(cd ${qTarget} 2>/dev/null && pwd -P) || { echo "__AA_NODIR__"; exit 2; }`,
-        `h=$(cd ${qHome} 2>/dev/null && pwd -P) || h=${qHome}`,
-        `s=$(cd ${qSsh} 2>/dev/null && pwd -P) || s="$h/.ssh"`,
-        'case "$t" in "$s"|"$s"/*|"$h/.ssh"|"$h/.ssh"/*) echo "__AA_FORBIDDEN__"; exit 5 ;; esac',
-        'printf "REAL\\t%s\\n" "$t"',
-      ].join('\n')
-      const res = await transport.execShell(script, { timeoutMs: 10_000 })
-      if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
-        throw new ProtocolError('E_FORBIDDEN', 'reading remote ~/.ssh is forbidden', { path: target } as never)
-      }
-      const realLine = res.stdout.split(/\r?\n/).find((l) => l.startsWith('REAL\t'))
-      const resolved = realLine ? realLine.slice(5).trim() : res.stdout.split(/\r?\n/).map((l) => l.trim()).find((l) => l.startsWith('/'))
-      if (res.code !== 0 || !resolved) {
-        throw new ProtocolError('E_VALIDATION', 'remote working directory does not exist')
-      }
-      const norm = posix.normalize(resolved)
-      if (isWithinPosix(norm, sshDir)) {
-        throw new ProtocolError('E_FORBIDDEN', 'reading remote ~/.ssh is forbidden', { path: target } as never)
-      }
-      return norm
+      const now = Date.now()
+      const cached = cwdCache.get(target)
+      if (cached && now - cached.at < CWD_CACHE_TTL_MS) return cached.resolved
+      const inflight = cwdInflight.get(target)
+      if (inflight) return inflight
+      const req = (async () => {
+        const qTarget = shellQuote(target)
+        const qHome = shellQuote(cleanHome)
+        const qSsh = shellQuote(sshDir)
+        const script = [
+          `t=$(cd ${qTarget} 2>/dev/null && pwd -P) || { echo "__AA_NODIR__"; exit 2; }`,
+          `h=$(cd ${qHome} 2>/dev/null && pwd -P) || h=${qHome}`,
+          `s=$(cd ${qSsh} 2>/dev/null && pwd -P) || s="$h/.ssh"`,
+          'case "$t" in "$s"|"$s"/*|"$h/.ssh"|"$h/.ssh"/*) echo "__AA_FORBIDDEN__"; exit 5 ;; esac',
+          'printf "REAL\\t%s\\n" "$t"',
+        ].join('\n')
+        const res = await transport.execShell(script, { timeoutMs: 10_000 })
+        if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
+          throw new ProtocolError('E_FORBIDDEN', 'reading remote ~/.ssh is forbidden', { path: target } as never)
+        }
+        const realLine = res.stdout.split(/\r?\n/).find((l) => l.startsWith('REAL\t'))
+        const resolved = realLine ? realLine.slice(5).trim() : res.stdout.split(/\r?\n/).map((l) => l.trim()).find((l) => l.startsWith('/'))
+        if (res.code !== 0 || !resolved) {
+          throw new ProtocolError('E_VALIDATION', 'remote working directory does not exist')
+        }
+        const norm = posix.normalize(resolved)
+        if (isWithinPosix(norm, sshDir)) {
+          throw new ProtocolError('E_FORBIDDEN', 'reading remote ~/.ssh is forbidden', { path: target } as never)
+        }
+        cwdCache.set(target, { resolved: norm, at: Date.now() })
+        if (cwdCache.size > 64) {
+          const oldest = cwdCache.keys().next().value
+          if (oldest !== undefined) cwdCache.delete(oldest)
+        }
+        return norm
+      })().finally(() => { cwdInflight.delete(target) })
+      cwdInflight.set(target, req)
+      return req
     },
 
     async browse(path: string | undefined, showHidden: boolean): Promise<ResultOf<'node.workspace.browse'>> {
@@ -307,90 +327,105 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
 
     async statFile(rawPath: string): Promise<ResultOf<'node.file.stat'>> {
       const target = assertReadable(rawPath)
-      const qTarget = shellQuote(target)
-      const qSsh = shellQuote(sshDir)
-      const pyStat = [
-        'import errno, os, stat, sys',
-        'p, ssh_dir = sys.argv[1], sys.argv[2]',
-        'def inside(c, r):',
-        '  return c == r or c.startswith((r if r.endswith("/") else r + "/"))',
-        'rp = os.path.realpath(p)',
-        'rssh = os.path.realpath(ssh_dir)',
-        'rssh2 = os.path.join(os.path.realpath(os.path.dirname(ssh_dir)), ".ssh")',
-        'if inside(rp, rssh) or inside(rp, rssh2):',
-        '  print("__AA_FORBIDDEN__"); sys.exit(5)',
-        'try:',
-        '  st = os.stat(p)',
-        'except FileNotFoundError:',
-        '  try:',
-        '    os.lstat(p)',
-        '    print("STAT\\tsymlink\\t0\\t0\\t0")',
-        '    sys.exit(0)',
-        '  except Exception:',
-        '    print("__AA_NOFILE__"); sys.exit(2)',
-        'except PermissionError:',
-        '  print("__AA_EACCES__"); sys.exit(4)',
-        'except OSError as exc:',
-        '  if exc.errno == errno.ELOOP:',
-        '    print("__AA_ELOOP__"); sys.exit(6)',
-        '  if exc.errno == errno.ENOTDIR:',
-        '    print("__AA_NOFILE__"); sys.exit(2)',
-        '  sys.stderr.write(str(exc) + "\\n"); sys.exit(1)',
-        'k = "file" if stat.S_ISREG(st.st_mode) else ("dir" if stat.S_ISDIR(st.st_mode) else "other")',
-        'sz = st.st_size if k == "file" else 0',
-        'print(f"STAT\\t{k}\\t{sz}\\t{int(st.st_mtime*1000)}\\t{int(st.st_ctime*1000)}")',
-      ].join('\n')
-      const shStat = [
-        POSIX_SH_SSH_GUARD,
-        'p="$1"; ssh_dir="$2"',
-        'aa_check_not_ssh "$p" "$ssh_dir"',
-        'if [ ! -e "$p" ] && [ ! -L "$p" ]; then echo "__AA_NOFILE__"; exit 2; fi',
-        'if [ -d "$p" ]; then k=dir; sz=0',
-        'elif [ -f "$p" ]; then k=file; sz=$(stat -L -c "%s" "$p" 2>/dev/null || stat -L -f "%z" "$p" 2>/dev/null || wc -c < "$p" 2>/dev/null | tr -d " \\t\\r\\n")',
-        'elif [ -L "$p" ]; then k=symlink; sz=0',
-        'else k=other; sz=0; fi',
-        'mt=$(stat -L -c "%Y" "$p" 2>/dev/null || stat -L -f "%m" "$p" 2>/dev/null || echo 0)',
-        'printf "STAT\\t%s\\t%s\\t%s\\t0\\n" "$k" "${sz:-0}" "$(( ${mt:-0} * 1000 ))"',
-      ].join('\n')
-      const script = [
-        `if command -v python3 >/dev/null 2>&1; then`,
-        `  python3 -c ${shellQuote(pyStat)} ${qTarget} ${qSsh}`,
-        `else`,
-        `  /bin/sh -c ${shellQuote(shStat)} _ ${qTarget} ${qSsh}`,
-        `fi`,
-      ].join('\n')
-      const res = await transport.execShell(script, { timeoutMs: 15_000 })
-      if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
-        throw new ProtocolError('E_FORBIDDEN', 'reading remote ~/.ssh is forbidden', { path: target } as never)
-      }
-      if (hasErrorSentinel(res, '__AA_ELOOP__', 6)) {
-        throw new ProtocolError('E_VALIDATION', 'too many levels of symbolic links', { path: target } as never)
-      }
-      if (hasErrorSentinel(res, '__AA_NOFILE__', 2)) {
-        throw new ProtocolError('E_NOT_FOUND', 'remote file does not exist', { path: target } as never)
-      }
-      if (hasErrorSentinel(res, '__AA_EACCES__', 4)) {
-        throw new ProtocolError('E_FORBIDDEN', 'remote file permission denied', { path: target } as never)
-      }
-      const statLine = res.stdout.split(/\r?\n/).find((l) => l.startsWith('STAT\t'))
-      if (res.code !== 0 || !statLine) {
-        throw new ProtocolError('E_INTERNAL', res.stderr.trim() || 'remote stat failed', { path: target } as never)
-      }
-      const parts = statLine.split('\t')
-      const rawKind = parts[1]
-      const kind = rawKind === 'file' || rawKind === 'dir' || rawKind === 'symlink' ? rawKind : 'other'
-      const size = Math.max(0, Number.parseInt(parts[2] ?? '0', 10) || 0)
-      const mtimeMs = Math.max(0, Number.parseInt(parts[3] ?? '0', 10) || 0)
-      const ctimeMs = Math.max(0, Number.parseInt(parts[4] ?? '0', 10) || 0)
-      const mimeType = kind === 'file' ? fileMimeTypeForPath(target) : undefined
-      return {
-        path: target,
-        kind,
-        size,
-        mtimeMs,
-        ...(ctimeMs > 0 ? { ctimeMs } : {}),
-        ...(mimeType ? { mimeType } : {}),
-      }
+      const now = Date.now()
+      const cached = statCache.get(target)
+      if (cached && now - cached.at < STAT_CACHE_TTL_MS) return cached.value
+      const inflight = statInflight.get(target)
+      if (inflight) return inflight
+      const run = (async (): Promise<ResultOf<'node.file.stat'>> => {
+        const qTarget = shellQuote(target)
+        const qSsh = shellQuote(sshDir)
+        const pyStat = [
+          'import errno, os, stat, sys',
+          'p, ssh_dir = sys.argv[1], sys.argv[2]',
+          'def inside(c, r):',
+          '  return c == r or c.startswith((r if r.endswith("/") else r + "/"))',
+          'rp = os.path.realpath(p)',
+          'rssh = os.path.realpath(ssh_dir)',
+          'rssh2 = os.path.join(os.path.realpath(os.path.dirname(ssh_dir)), ".ssh")',
+          'if inside(rp, rssh) or inside(rp, rssh2):',
+          '  print("__AA_FORBIDDEN__"); sys.exit(5)',
+          'try:',
+          '  st = os.stat(p)',
+          'except FileNotFoundError:',
+          '  try:',
+          '    os.lstat(p)',
+          '    print("STAT\\tsymlink\\t0\\t0\\t0")',
+          '    sys.exit(0)',
+          '  except Exception:',
+          '    print("__AA_NOFILE__"); sys.exit(2)',
+          'except PermissionError:',
+          '  print("__AA_EACCES__"); sys.exit(4)',
+          'except OSError as exc:',
+          '  if exc.errno == errno.ELOOP:',
+          '    print("__AA_ELOOP__"); sys.exit(6)',
+          '  if exc.errno == errno.ENOTDIR:',
+          '    print("__AA_NOFILE__"); sys.exit(2)',
+          '  sys.stderr.write(str(exc) + "\\n"); sys.exit(1)',
+          'k = "file" if stat.S_ISREG(st.st_mode) else ("dir" if stat.S_ISDIR(st.st_mode) else "other")',
+          'sz = st.st_size if k == "file" else 0',
+          'print(f"STAT\\t{k}\\t{sz}\\t{int(st.st_mtime*1000)}\\t{int(st.st_ctime*1000)}")',
+        ].join('\n')
+        const shStat = [
+          POSIX_SH_SSH_GUARD,
+          'p="$1"; ssh_dir="$2"',
+          'aa_check_not_ssh "$p" "$ssh_dir"',
+          'if [ ! -e "$p" ] && [ ! -L "$p" ]; then echo "__AA_NOFILE__"; exit 2; fi',
+          'if [ -d "$p" ]; then k=dir; sz=0',
+          'elif [ -f "$p" ]; then k=file; sz=$(stat -L -c "%s" "$p" 2>/dev/null || stat -L -f "%z" "$p" 2>/dev/null || wc -c < "$p" 2>/dev/null | tr -d " \\t\\r\\n")',
+          'elif [ -L "$p" ]; then k=symlink; sz=0',
+          'else k=other; sz=0; fi',
+          'mt=$(stat -L -c "%Y" "$p" 2>/dev/null || stat -L -f "%m" "$p" 2>/dev/null || echo 0)',
+          'printf "STAT\\t%s\\t%s\\t%s\\t0\\n" "$k" "${sz:-0}" "$(( ${mt:-0} * 1000 ))"',
+        ].join('\n')
+        const script = [
+          `if command -v python3 >/dev/null 2>&1; then`,
+          `  python3 -c ${shellQuote(pyStat)} ${qTarget} ${qSsh}`,
+          `else`,
+          `  /bin/sh -c ${shellQuote(shStat)} _ ${qTarget} ${qSsh}`,
+          `fi`,
+        ].join('\n')
+        const res = await transport.execShell(script, { timeoutMs: 15_000 })
+        if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
+          throw new ProtocolError('E_FORBIDDEN', 'reading remote ~/.ssh is forbidden', { path: target } as never)
+        }
+        if (hasErrorSentinel(res, '__AA_ELOOP__', 6)) {
+          throw new ProtocolError('E_VALIDATION', 'too many levels of symbolic links', { path: target } as never)
+        }
+        if (hasErrorSentinel(res, '__AA_NOFILE__', 2)) {
+          throw new ProtocolError('E_NOT_FOUND', 'remote file does not exist', { path: target } as never)
+        }
+        if (hasErrorSentinel(res, '__AA_EACCES__', 4)) {
+          throw new ProtocolError('E_FORBIDDEN', 'remote file permission denied', { path: target } as never)
+        }
+        const statLine = res.stdout.split(/\r?\n/).find((l) => l.startsWith('STAT\t'))
+        if (res.code !== 0 || !statLine) {
+          throw new ProtocolError('E_INTERNAL', res.stderr.trim() || 'remote stat failed', { path: target } as never)
+        }
+        const parts = statLine.split('\t')
+        const rawKind = parts[1]
+        const kind = rawKind === 'file' || rawKind === 'dir' || rawKind === 'symlink' ? rawKind : 'other'
+        const size = Math.max(0, Number.parseInt(parts[2] ?? '0', 10) || 0)
+        const mtimeMs = Math.max(0, Number.parseInt(parts[3] ?? '0', 10) || 0)
+        const ctimeMs = Math.max(0, Number.parseInt(parts[4] ?? '0', 10) || 0)
+        const mimeType = kind === 'file' ? fileMimeTypeForPath(target) : undefined
+        const out: ResultOf<'node.file.stat'> = {
+          path: target,
+          kind,
+          size,
+          mtimeMs,
+          ...(ctimeMs > 0 ? { ctimeMs } : {}),
+          ...(mimeType ? { mimeType } : {}),
+        }
+        statCache.set(target, { value: out, at: Date.now() })
+        if (statCache.size > 256) {
+          const oldest = statCache.keys().next().value
+          if (oldest !== undefined) statCache.delete(oldest)
+        }
+        return out
+      })().finally(() => { statInflight.delete(target) })
+      statInflight.set(target, run)
+      return run
     },
 
     async readFileChunk(rawPath: string, offset: number, requestedLength: number): Promise<ResultOf<'node.file.read_chunk'>> {
@@ -425,6 +460,8 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         '  if exc.errno == errno.ENOTDIR:',
         '    print("__AA_NOFILE__"); sys.exit(2)',
         '  sys.stderr.write(str(exc) + "\\n"); sys.exit(1)',
+        'if stat.S_ISDIR(st.st_mode):',
+        '  print("__AA_ISDIR__"); sys.exit(7)',
         'if not stat.S_ISREG(st.st_mode):',
         '  print("__AA_NOTFILE__"); sys.exit(3)',
         'try:',
@@ -446,6 +483,7 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         'p="$1"; off="$2"; len="$3"; ssh_dir="$4"',
         'aa_check_not_ssh "$p" "$ssh_dir"',
         '[ -e "$p" ] || { echo "__AA_NOFILE__"; exit 2; }',
+        '[ -d "$p" ] && { echo "__AA_ISDIR__"; exit 7; }',
         '[ -f "$p" ] || { echo "__AA_NOTFILE__"; exit 3; }',
         '[ -r "$p" ] || { echo "__AA_EACCES__"; exit 4; }',
         'sz=$(stat -L -c "%s" "$p" 2>/dev/null || stat -L -f "%z" "$p" 2>/dev/null || wc -c < "$p" 2>/dev/null | tr -d " \\t\\r\\n")',
@@ -471,6 +509,9 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
       }
       if (hasErrorSentinel(res, '__AA_NOFILE__', 2)) {
         throw new ProtocolError('E_NOT_FOUND', 'remote file does not exist', { path: target } as never)
+      }
+      if (hasErrorSentinel(res, '__AA_ISDIR__', 7)) {
+        throw new ProtocolError('E_VALIDATION', 'remote path is not a regular file', { path: target, kind: 'dir' } as never)
       }
       if (hasErrorSentinel(res, '__AA_NOTFILE__', 3)) {
         throw new ProtocolError('E_VALIDATION', 'remote path is not a regular file', { path: target } as never)
@@ -2021,6 +2062,8 @@ export function createRemoteDiscoveryBridge(
 
 const TERM_LIMIT = 8
 const TERM_BUFFER_CHUNKS = 256
+const TERM_CHUNK_COALESCE_BYTES = 16_384
+const TERM_READ_CHUNK_LIMIT = 32
 const TERM_TTL = 30_000
 const TERM_INPUT_LEDGER_CAP = 20_000
 
@@ -2054,6 +2097,7 @@ interface RemoteTermRec {
   pty: IPty
   output: Array<{ seq: number; data: string }>
   seq: number
+  lastServedSeq: number
   status: 'running' | 'exited'
   exitCode: number | null
   timer: NodeJS.Timeout
@@ -2109,6 +2153,7 @@ export class RemoteTerminalRegistry implements TerminalController {
       pty,
       output: [],
       seq: 0,
+      lastServedSeq: 0,
       status: 'running',
       exitCode: null,
       timer: setTimeout(() => { void this.close(input) }, TERM_TTL),
@@ -2117,7 +2162,24 @@ export class RemoteTerminalRegistry implements TerminalController {
     record.timer.unref()
     this.records.set(input.terminalId, record)
     pty.onData((data) => {
-      for (let at = 0; at < data.length; at += 4_096) record.output.push({ seq: ++record.seq, data: data.slice(at, at + 4_096) })
+      // Coalesce consecutive unobserved PTY chunks so bursts (ls, vim, claude TUI) drain in 1-2 reads instead of
+      // starving behind small-chunk caps, while never mutating any seq already observed by a reader.
+      let at = 0
+      while (at < data.length) {
+        const tail = record.output[record.output.length - 1]
+        if (tail && tail.seq > record.lastServedSeq && tail.data.length < TERM_CHUNK_COALESCE_BYTES) {
+          const room = TERM_CHUNK_COALESCE_BYTES - tail.data.length
+          let end = Math.min(data.length, at + room)
+          if (end < data.length && end > at + 1 && /[\uD800-\uDBFF]/.test(data[end - 1]!)) end--
+          tail.data += data.slice(at, end)
+          at = end
+          continue
+        }
+        let end = Math.min(data.length, at + TERM_CHUNK_COALESCE_BYTES)
+        if (end < data.length && end > at + 1 && /[\uD800-\uDBFF]/.test(data[end - 1]!)) end--
+        record.output.push({ seq: ++record.seq, data: data.slice(at, end) })
+        at = end
+      }
       if (record.output.length > TERM_BUFFER_CHUNKS) record.output.splice(0, record.output.length - TERM_BUFFER_CHUNKS)
     })
     pty.onExit(({ exitCode }) => { record.status = 'exited'; record.exitCode = exitCode })
@@ -2165,11 +2227,13 @@ export class RemoteTerminalRegistry implements TerminalController {
   read(input: ParamsOf<'node.terminal.read'>): TerminalReadResult {
     const record = this.require(input)
     if (input.after > record.seq) throw new ProtocolError('E_VALIDATION', 'terminal cursor is beyond the latest output')
-    const chunks = record.output.filter((c) => c.seq > input.after).slice(0, 8)
+    const chunks = record.output.filter((c) => c.seq > input.after).slice(0, TERM_READ_CHUNK_LIMIT)
+    const lastSeq = chunks.at(-1)?.seq
+    if (lastSeq !== undefined && lastSeq > record.lastServedSeq) record.lastServedSeq = lastSeq
     return {
       terminalId: input.terminalId,
       chunks,
-      cursor: chunks.at(-1)?.seq ?? input.after,
+      cursor: lastSeq ?? input.after,
       truncated: input.after < (record.output[0]?.seq ?? 1) - 1,
       status: record.status,
       exitCode: record.exitCode,

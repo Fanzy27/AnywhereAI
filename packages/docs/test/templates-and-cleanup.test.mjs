@@ -13,6 +13,7 @@ import {
   matchTemplatePlaceholderTodoLine,
   stripTemplatePlaceholderTodos,
   isTemplatePlaceholderText,
+  stripTemplatePlaceholderLines,
 } from '../dist/index.js'
 
 test('renderProjectTemplateDoc produces valid project docs with zero placeholder todos or events', () => {
@@ -149,6 +150,33 @@ test('isTemplatePlaceholderText filters unfilled template guidance while keeping
   assert.equal(isTemplatePlaceholderText('今天最重要的一件事'), true)
   assert.equal(isTemplatePlaceholderText('核心难点：'), true)
   assert.equal(isTemplatePlaceholderText('身份 / 关系：'), true)
+  assert.equal(isTemplatePlaceholderText('- 在这里列出正在读的论文，一行一篇，可附与哪个课题相关（如 `[[projects/first-paper]]`）。'), true)
+  assert.equal(isTemplatePlaceholderText('> 在这里列出正在读的论文，一行一篇，可附与哪个课题相关（如 `[[projects/first-paper]]`）。'), true)
+  assert.equal(isTemplatePlaceholderText('> List the papers you are reading now, one per line, optionally linked to a project (e.g. `[[projects/first-paper]]`).'), true)
+  assert.equal(isTemplatePlaceholderText('> 构建、测试、部署的命令写在这里，一行一条，附一句用途。'), true)
+  assert.equal(isTemplatePlaceholderText('> 按 `- 周一 08:00 课程名 @ 教室` 的格式添加本学期课程，一行一节课。'), true)
   assert.equal(isTemplatePlaceholderText('用成功轨迹的条件对数似然训练 Agent 的内部动作'), false)
   assert.equal(isTemplatePlaceholderText('完成 ICML 2026 投稿定稿'), false)
+  assert.equal(isTemplatePlaceholderText('- Attention Is All You Need（[[projects/first-paper]]）'), false)
+})
+
+test('stripTemplatePlaceholderLines hides unfilled demo embed hints while preserving real user entries and code fences', () => {
+  assert.equal(
+    stripTemplatePlaceholderLines('- 在这里列出正在读的论文，一行一篇，可附与哪个课题相关（如 `[[projects/first-paper]]`）。'),
+    '',
+  )
+  assert.equal(
+    stripTemplatePlaceholderLines('> 在这里列出正在读的论文，一行一篇，可附与哪个课题相关（如 `[[projects/first-paper]]`）。\n\n'),
+    '',
+  )
+  assert.equal(
+    stripTemplatePlaceholderLines([
+      '> 在这里列出正在读的论文，一行一篇，可附与哪个课题相关（如 `[[projects/first-paper]]`）。',
+      '',
+      '- DeepSeek-R1（[[projects/rl]]）',
+    ].join('\n')),
+    '- DeepSeek-R1（[[projects/rl]]）',
+  )
+  const fenced = '```bash\n# 构建、测试、部署的命令写在这里\nnpm test\n```'
+  assert.equal(stripTemplatePlaceholderLines(fenced), fenced)
 })

@@ -61,7 +61,20 @@ function dirLabel(path: string): string {
   return slash > 0 ? path.slice(0, slash) : ''
 }
 
-export function ChangesTab({ store }: { store: InspectorStore }) {
+export function ChangesTab({
+  store,
+  embedded = false,
+  collapseAllTick = 0,
+  onOpenFile,
+}: {
+  store: InspectorStore
+  /** When embedded inside FilesTab's unified navigation bar, omit the redundant inner toolbar. */
+  embedded?: boolean
+  /** External signal from parent toolbar to collapse all expanded diff rows. */
+  collapseAllTick?: number
+  /** Optional override for opening a full file (supports in-tab navigation or Cmd/Ctrl+click new tab). */
+  onOpenFile?: (path: string, opts?: { newTab?: boolean }) => void
+}) {
   const t = useT()
   const changes = store.changes
   const [expanded, setExpanded] = useState<Record<string, boolean>>(() => ({
@@ -79,6 +92,14 @@ export function ChangesTab({ store }: { store: InspectorStore }) {
       return next
     })
   }
+
+  useEffect(() => {
+    if (collapseAllTick <= 0) return
+    const next: Record<string, boolean> = {}
+    for (const item of changes) next[item.path] = false
+    updateExpanded(() => next)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [collapseAllTick])
 
   // When chat deep-links to a specific file diff, auto-expand and scroll to it.
   useEffect(() => {
@@ -139,33 +160,41 @@ export function ChangesTab({ store }: { store: InspectorStore }) {
     window: (shown: number, total: number) => t('cx.tool.lines', { shown, total }),
   }), [t])
 
+  const openFullFile = (path: string, ev?: { metaKey?: boolean; ctrlKey?: boolean }) => {
+    const newTab = Boolean(ev?.metaKey || ev?.ctrlKey)
+    if (onOpenFile) onOpenFile(path, { newTab })
+    else store.openFile({ path })
+  }
+
   return (
-    <div className="orca-sc-panel" data-testid="inspector-changes">
-      <div className="orca-pane-toolbar">
-        <span className="orca-pane-title">
-          <GitBranch size={13} strokeWidth={1.8} aria-hidden />
-          <span>{t('wb.tabs.changes')}</span>
-          {changes.length > 0 && <span className="orca-pane-count">{changes.length}</span>}
-        </span>
-        {changes.length > 0 && (
-          <div className="orca-pane-actions">
-            <span className="orca-sc-totals" aria-label={`+${totals.added} -${totals.removed}`}>
-              {totals.added > 0 && <span className="orca-sc-add">+{totals.added}</span>}
-              {totals.removed > 0 && <span className="orca-sc-del">−{totals.removed}</span>}
-            </span>
-            <button
-              type="button"
-              className="orca-icon-btn"
-              disabled={!anyOpen}
-              title={t('wb.fe.collapseAll')}
-              aria-label={t('wb.fe.collapseAll')}
-              onClick={collapseAll}
-            >
-              <ListCollapse size={13} aria-hidden />
-            </button>
-          </div>
-        )}
-      </div>
+    <div className={cx('orca-sc-panel', embedded && 'is-embedded')} data-testid="inspector-changes">
+      {!embedded && (
+        <div className="orca-pane-toolbar">
+          <span className="orca-pane-title">
+            <GitBranch size={13} strokeWidth={1.8} aria-hidden />
+            <span>{t('wb.tabs.changes')}</span>
+            {changes.length > 0 && <span className="orca-pane-count">{changes.length}</span>}
+          </span>
+          {changes.length > 0 && (
+            <div className="orca-pane-actions">
+              <span className="orca-sc-totals" aria-label={`+${totals.added} -${totals.removed}`}>
+                {totals.added > 0 && <span className="orca-sc-add">+{totals.added}</span>}
+                {totals.removed > 0 && <span className="orca-sc-del">−{totals.removed}</span>}
+              </span>
+              <button
+                type="button"
+                className="orca-icon-btn"
+                disabled={!anyOpen}
+                title={t('wb.fe.collapseAll')}
+                aria-label={t('wb.fe.collapseAll')}
+                onClick={collapseAll}
+              >
+                <ListCollapse size={13} aria-hidden />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {changes.length === 0 ? (
         <div className="orca-pane-empty">
@@ -213,7 +242,7 @@ export function ChangesTab({ store }: { store: InspectorStore }) {
                       className="orca-sc-open"
                       title={t('wb.changes.openFile')}
                       aria-label={t('wb.changes.openFile')}
-                      onClick={() => store.openFile({ path: item.path })}
+                      onClick={(e) => openFullFile(item.path, e)}
                     >
                       <ExternalLink size={12} aria-hidden />
                     </button>
@@ -225,7 +254,7 @@ export function ChangesTab({ store }: { store: InspectorStore }) {
                         <div className="orca-sc-diff" data-diff-guard="binary">
                           <div className="orca-pane-empty" style={{ padding: '12px 10px' }}>
                             <p>{t('wb.preview.binaryUnsupported')}</p>
-                            <button type="button" className="cx-link-btn" onClick={() => store.openFile({ path: item.path })}>
+                            <button type="button" className="cx-link-btn" onClick={(e) => openFullFile(item.path, e)}>
                               {t('wb.changes.openFile')}
                             </button>
                           </div>
@@ -245,7 +274,7 @@ export function ChangesTab({ store }: { store: InspectorStore }) {
                               >
                                 {t('cx.tool.expand')}
                               </button>
-                              <button type="button" className="cx-link-btn" onClick={() => store.openFile({ path: item.path })}>
+                              <button type="button" className="cx-link-btn" onClick={(e) => openFullFile(item.path, e)}>
                                 {t('wb.changes.openFile')}
                               </button>
                             </div>

@@ -1,18 +1,36 @@
 /**
- * Orca File Explorer + Document Preview for the Right Sidebar.
+ * Redesigned File Hub, Collapsible Directory Tree, Integrated Changes, and Single-Bar File Preview.
  *
- * Adapted from Orca (MIT, Lovecast Inc.) right-sidebar/file-explorer (FileExplorer, FileExplorerToolbar,
- * FileExplorerQueryStrip, FileExplorerNameFilter, FileExplorerRow):
- * - 32px toolbar with root workspace label (clickable to jump to any allowed path), Collapse All, Refresh, Dotfiles toggle
- * - Query strip with segmented Explorer / Delivered switch and real-time file filter (plus `/path` + Enter jump)
- * - Lazy-loaded multi-level expandable directory tree with semantic FileTypeIcon, indent guides, and session change badges
- * - Clean inline Orca File Preview with open-file tabs, copy button, and syntax-highlighted CodeBlock/Markdown
- *
- * Owner semantics preserved: agent reads NEVER auto-open or pollute open files; only explicit `present` deliveries
- * and owner clicks open files in preview.
+ * Scheme B (with Changes integrated inside Files):
+ * - Single 36px contextual toolbar with in-tab `← →` navigation history, relative path/status,
+ *   file actions (source toggle, refresh, copy, download), and a `[◧]` directory tree toggle.
+ * - Search-first File Hub: centered pill search bar, clean quick options (Browse Files, Changes,
+ *   Deliverables), and Recent files list.
+ * - Responsive Directory Tree: side-by-side split pane when the sidebar is wide (>= 580px),
+ *   or slide-over drawer when narrow (< 580px).
+ * - Preserves all concurrency guards (`sessionGenRef`, `rootSeqRef`, `dirSeqRef`), ancestor-preserving
+ *   nested tree filtering (`buildFileTreeRows`), exact A/M badge matching (`resolveFileRowChangeStatus`),
+ *   and standalone `OrcaFilePreviewPane` for mobile modals.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Code2, Download, Eye, EyeOff, FolderSearch, ListCollapse, ListFilter, Loader2, PackageCheck } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
+import {
+  ArrowLeft,
+  ArrowRight,
+  Code2,
+  Download,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  FolderOpen,
+  FolderSearch,
+  GitBranch,
+  ListCollapse,
+  ListFilter,
+  Loader2,
+  PackageCheck,
+  PanelRight,
+  Search,
+} from 'lucide-react'
 import { ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, RefreshCw, X } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -20,7 +38,7 @@ import { browserAvailable } from '../../lib/browserNative'
 import { openDownloadedFile, revealDownloadedFile } from '../../lib/native'
 import { cx } from '../../ui'
 import { FileTypeIcon, FolderTypeIcon } from './fileIcons'
-import { baseName } from './model'
+import { baseName, type FileOpenRequest } from './model'
 import { openFileKey, type DirEntry, type InspectorStore, type OpenFile } from './useInspector'
 import {
   patchSessionInspectorUi, readSessionFileViewMode, readSessionInspectorUi, writeSessionFileViewMode,
@@ -34,8 +52,11 @@ import type { BinaryDownloadState } from './viewers/BinaryViewer'
 import { dirnameOfPath, resolveChatFilePath } from '../chat/fileLinks'
 import { fetchDocAssetDataUrl } from '../../lib/api/docAssets'
 import { imageMimeFromPath } from '../../pages/docs/docMedia'
+import { ChangesTab } from './ChangesTab'
+import type { FileHistoryEntry } from './workspaceTabs'
 
 const MAX_HTML_INLINE_IMG_BYTES = 4 * 1024 * 1024
+const WIDE_SPLIT_THRESHOLD_PX = 580
 
 function bytesToDataUrl(bytes: Uint8Array, mimeType: string): Promise<string | null> {
   return new Promise((resolve) => {
@@ -67,6 +88,18 @@ const sortEntries = (entries: readonly DirEntry[]): DirEntry[] =>
     if (aDir !== bDir) return aDir - bDir
     return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
   })
+
+function relativeDisplayPath(fullPath: string, rootPath: string): string {
+  if (!rootPath || rootPath === '.' || rootPath === '/') return fullPath
+  const cleanRoot = rootPath.replace(/\/+$/, '')
+  if (fullPath.startsWith(`${cleanRoot}/`)) return fullPath.slice(cleanRoot.length + 1)
+  return fullPath
+}
+
+function isPathJumpQuery(raw: string): boolean {
+  const trimmed = raw.trim()
+  return trimmed.startsWith('/') || trimmed.startsWith('~') || trimmed.startsWith('./') || trimmed.startsWith('../')
+}
 
 /** One file body (multi-format Orca preview: PDF, images, audio/video, Markdown, CSV, IPYNB, Mermaid, HTML, JSON, code). */
 export function FilePreview({ path, text, eof }: { path: string; text: string; eof: boolean }) {
@@ -102,6 +135,8 @@ export interface TreeRow {
   path: string
   name: string
   kind: DirEntry['kind']
+  size?: number
+  mtimeMs?: number
   depth: number
   isExpanded: boolean
   isLoading: boolean
@@ -201,28 +236,52 @@ export function resolveFileRowChangeStatus(
   )
 }
 
-/** Orca File Preview view (shown when a file is actively opened from chat, Delivered, or the Explorer tree). */
-export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: InspectorStore; file: OpenFile; hideBack?: boolean }) {
+/** Shared preview state (source/preview toggle, download progress, local HTML image resolution). */
+function useFilePreviewController(store: InspectorStore, file: OpenFile | undefined) {
   const t = useT()
   const { toast } = useStore()
-  const fileKey = openFileKey(file)
-  const classified = useMemo(() => classifyFileKind(file.path, file.mimeType), [file.path, file.mimeType])
-  const effectiveKind = file.viewerKind ?? classified.kind
-  const canToggleSource = hasSourceToggle(effectiveKind) && !file.tooLarge && file.text.length > 0
+  const fileKey = file ? openFileKey(file) : ''
+  const classified = useMemo(
+    () => (file ? classifyFileKind(file.path, file.mimeType) : { kind: 'text' as const, mimeType: 'text/plain' }),
+    [file?.path, file?.mimeType],
+  )
+  const effectiveKind = file?.viewerKind ?? classified.kind
+  const canToggleSource = Boolean(file && hasSourceToggle(effectiveKind) && !file.tooLarge && file.text.length > 0)
   const isBinary = isBinaryViewerKind(effectiveKind)
-  const sizeText = file.byteSize !== undefined && file.byteSize > 0 ? formatFileBytes(file.byteSize) : ''
+  const sizeText = file?.byteSize !== undefined && file.byteSize > 0 ? formatFileBytes(file.byteSize) : ''
   const [downloadState, setDownloadState] = useState<BinaryDownloadState>({ busy: false })
   const [viewMode, setViewMode] = useState<FilePreviewMode>(() => {
+    if (!fileKey) return 'preview'
     const saved = readSessionFileViewMode(store.cacheKey, fileKey)
     if (saved) return saved
-    return file.line !== undefined && canToggleSource ? 'source' : 'preview'
+    return file?.line !== undefined && canToggleSource ? 'source' : 'preview'
   })
 
   useEffect(() => {
     setDownloadState({ busy: false })
   }, [fileKey])
 
+  useEffect(() => {
+    if (!fileKey) return
+    const saved = readSessionFileViewMode(store.cacheKey, fileKey)
+    if (saved) {
+      setViewMode(saved)
+      return
+    }
+    setViewMode(file?.line !== undefined && canToggleSource ? 'source' : 'preview')
+  }, [store.cacheKey, fileKey, file?.line, canToggleSource])
+
+  const toggleViewMode = useCallback(() => {
+    if (!fileKey) return
+    setViewMode((current) => {
+      const next: FilePreviewMode = current === 'preview' ? 'source' : 'preview'
+      writeSessionFileViewMode(store.cacheKey, fileKey, next)
+      return next
+    })
+  }, [store.cacheKey, fileKey])
+
   const handleDownload = useCallback(async () => {
+    if (!fileKey) return
     setDownloadState({ busy: true, percent: 0 })
     const res = await store.downloadFile(fileKey, {
       onProgress: (p) => {
@@ -245,28 +304,12 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
     toast(fullMsg, { tone: 'danger' })
   }, [store, fileKey, toast, t])
 
-  // Restore saved mode per file, or default to Source when a specific line is requested on dual-mode text.
-  useEffect(() => {
-    const saved = readSessionFileViewMode(store.cacheKey, fileKey)
-    if (saved) {
-      setViewMode(saved)
-      return
-    }
-    setViewMode(file.line !== undefined && canToggleSource ? 'source' : 'preview')
-  }, [store.cacheKey, fileKey, file.line, canToggleSource])
-
-  const toggleViewMode = useCallback(() => {
-    setViewMode((current) => {
-      const next: FilePreviewMode = current === 'preview' ? 'source' : 'preview'
-      writeSessionFileViewMode(store.cacheKey, fileKey, next)
-      return next
-    })
-  }, [store.cacheKey, fileKey])
-
-  const hasRenderablePayload = Boolean(file.text || file.blobUrl || file.pdfBytes || file.pdfRange || file.tooLarge || effectiveKind === 'binary')
+  const hasRenderablePayload = Boolean(
+    file && (file.text || file.blobUrl || file.pdfBytes || file.pdfRange || file.tooLarge || effectiveKind === 'binary'),
+  )
 
   const resolveHtmlLocalImage = useMemo(() => {
-    if (effectiveKind !== 'html') return undefined
+    if (!file || effectiveKind !== 'html') return undefined
     const baseDir = dirnameOfPath(file.path)
     return async (rawSrc: string): Promise<string | null> => {
       if (rawSrc.startsWith('/api/v1/attachments/') || rawSrc.startsWith('/api/v1/docs/assets/')) {
@@ -287,7 +330,27 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
       }
       return fetchDocAssetDataUrl(rawSrc)
     }
-  }, [effectiveKind, file.deviceId, file.path])
+  }, [effectiveKind, file?.deviceId, file?.path])
+
+  return {
+    fileKey,
+    effectiveKind,
+    canToggleSource,
+    isBinary,
+    sizeText,
+    downloadState,
+    viewMode,
+    toggleViewMode,
+    handleDownload,
+    hasRenderablePayload,
+    resolveHtmlLocalImage,
+  }
+}
+
+/** Standalone Orca File Preview pane (used by mobile Chat & mobile Inbox overlay previews). */
+export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: InspectorStore; file: OpenFile; hideBack?: boolean }) {
+  const t = useT()
+  const ctrl = useFilePreviewController(store, file)
 
   return (
     <div className="cx-file-view orca-fe-preview" data-path={file.path} data-device={file.deviceId || undefined} data-source={file.source}>
@@ -308,7 +371,7 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
         <div className="orca-fe-open-pills" role="tablist" aria-label={t('insp.files.list')}>
           {store.files.map((item) => {
             const itemKey = openFileKey(item)
-            const active = itemKey === fileKey
+            const active = itemKey === ctrl.fileKey
             const name = item.title?.trim() || baseName(item.path)
             const tip = item.deviceName ? `${item.deviceName} · ${item.path}` : item.path
             return (
@@ -338,16 +401,16 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
         </div>
 
         <div className="orca-fe-preview-tools">
-          {canToggleSource && (
+          {ctrl.canToggleSource && (
             <button
               type="button"
-              className={cx('orca-icon-btn', viewMode === 'source' && 'is-active')}
-              aria-label={t(viewMode === 'source' ? 'wb.preview.showPreview' : 'wb.preview.showSource')}
-              title={t(viewMode === 'source' ? 'wb.preview.showPreview' : 'wb.preview.showSource')}
-              aria-pressed={viewMode === 'source'}
-              onClick={toggleViewMode}
+              className={cx('orca-icon-btn', ctrl.viewMode === 'source' && 'is-active')}
+              aria-label={t(ctrl.viewMode === 'source' ? 'wb.preview.showPreview' : 'wb.preview.showSource')}
+              title={t(ctrl.viewMode === 'source' ? 'wb.preview.showPreview' : 'wb.preview.showSource')}
+              aria-pressed={ctrl.viewMode === 'source'}
+              onClick={ctrl.toggleViewMode}
             >
-              {viewMode === 'source' ? <Eye size={13} aria-hidden /> : <Code2 size={13} aria-hidden />}
+              {ctrl.viewMode === 'source' ? <Eye size={13} aria-hidden /> : <Code2 size={13} aria-hidden />}
             </button>
           )}
           <button
@@ -356,20 +419,20 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
             aria-label={t('wb.fe.refresh')}
             title={t('wb.fe.refresh')}
             disabled={file.loading}
-            onClick={() => store.reloadFile(fileKey)}
+            onClick={() => store.reloadFile(ctrl.fileKey)}
           >
             <RefreshCw size={12} className={cx(file.loading && 'cx-spin')} aria-hidden />
           </button>
-          {!isBinary && file.text && <FileCopyButton text={file.text} />}
+          {!ctrl.isBinary && file.text && <FileCopyButton text={file.text} />}
           <button
             type="button"
             className="orca-icon-btn"
             aria-label={t('wb.preview.download')}
             title={t('wb.preview.download')}
-            disabled={downloadState.busy}
-            onClick={() => { void handleDownload() }}
+            disabled={ctrl.downloadState.busy}
+            onClick={() => { void ctrl.handleDownload() }}
           >
-            {downloadState.busy ? <Loader2 size={13} className="cx-spin" aria-hidden /> : <Download size={13} aria-hidden />}
+            {ctrl.downloadState.busy ? <Loader2 size={13} className="cx-spin" aria-hidden /> : <Download size={13} aria-hidden />}
           </button>
         </div>
       </div>
@@ -386,17 +449,17 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
             {file.path}
             {file.line !== undefined ? `:${file.line}` : ''}
           </span>
-          {sizeText && <span className="orca-fe-size-pill">{sizeText}</span>}
+          {ctrl.sizeText && <span className="orca-fe-size-pill">{ctrl.sizeText}</span>}
         </div>
         {file.description && (
           <p className="orca-fe-preview-desc">{file.description}</p>
         )}
-        {downloadState.error && !isBinary && !file.tooLarge && (
+        {ctrl.downloadState.error && !ctrl.isBinary && !file.tooLarge && (
           <p className="orca-fe-preview-err" role="alert" data-testid="file-download-error">
-            {downloadState.error}
+            {ctrl.downloadState.error}
           </p>
         )}
-        {file.error && !hasRenderablePayload && (
+        {file.error && !ctrl.hasRenderablePayload && (
           <p className="orca-fe-preview-err" role="alert">
             {file.error === 'E_FILE_UNREADABLE' ? t('insp.files.unreadable') : `${t('insp.files.unreadable')}（${errText(t, file.error)}）`}
           </p>
@@ -404,14 +467,14 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
       </div>
 
       <div className="orca-fe-preview-body">
-        {file.loading && !hasRenderablePayload
+        {file.loading && !ctrl.hasRenderablePayload
           ? <div className="orca-pane-empty"><Loader2 size={15} className="cx-spin" aria-hidden /><span>{t('insp.files.loading')}</span></div>
           : (
             <RichFilePreview
               path={file.path}
               text={file.text}
               eof={file.eof}
-              viewerKind={effectiveKind}
+              viewerKind={ctrl.effectiveKind}
               mimeType={file.mimeType}
               byteSize={file.byteSize}
               blobUrl={file.blobUrl}
@@ -420,18 +483,18 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
               tooLarge={file.tooLarge}
               truncated={file.truncated}
               line={file.line}
-              viewMode={viewMode}
-              downloadState={downloadState}
-              onDownload={() => { void handleDownload() }}
-              onRevealDownloaded={downloadState.savedPath ? () => { void revealDownloadedFile(downloadState.savedPath!) } : undefined}
-              onOpenDownloaded={downloadState.savedPath ? () => { void openDownloadedFile(downloadState.savedPath!) } : undefined}
+              viewMode={ctrl.viewMode}
+              downloadState={ctrl.downloadState}
+              onDownload={() => { void ctrl.handleDownload() }}
+              onRevealDownloaded={ctrl.downloadState.savedPath ? () => { void revealDownloadedFile(ctrl.downloadState.savedPath!) } : undefined}
+              onOpenDownloaded={ctrl.downloadState.savedPath ? () => { void openDownloadedFile(ctrl.downloadState.savedPath!) } : undefined}
               onOpenLinkedFile={(req) => store.openFile({
                 ...req,
                 ...(file.deviceId ? { deviceId: file.deviceId } : {}),
                 ...(file.deviceName ? { deviceName: file.deviceName } : {}),
               })}
               onOpenExternalUrl={browserAvailable() ? store.openUrl : undefined}
-              resolveHtmlLocalImage={resolveHtmlLocalImage}
+              resolveHtmlLocalImage={ctrl.resolveHtmlLocalImage}
             />
           )}
       </div>
@@ -439,42 +502,115 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
   )
 }
 
+export interface FilesTabProps {
+  store: InspectorStore
+  cwd?: string
+  sessionId: string
+  visible: boolean
+  /** Current navigation entry for this `files` tab (defaults to hub). */
+  entry?: FileHistoryEntry
+  canGoBack?: boolean
+  canGoForward?: boolean
+  treeOpen?: boolean
+  allowChanges?: boolean
+  searchFocusTick?: number
+  dirJumpReq?: { id: number; path: string } | null
+  onNavigate?: (next: FileHistoryEntry) => void
+  onStepHistory?: (delta: -1 | 1) => void
+  onToggleTree?: (open?: boolean) => void
+  onOpenFile?: (req: FileOpenRequest, opts?: { newTab?: boolean }) => void
+  onOpenPresented?: (keyOrPath: string, opts?: { newTab?: boolean }) => void
+}
+
 export function FilesTab({
   store,
   cwd,
   sessionId,
   visible,
-}: {
-  store: InspectorStore
-  cwd?: string
-  sessionId: string
-  visible: boolean
-}) {
+  entry = { view: 'hub' },
+  canGoBack = false,
+  canGoForward = false,
+  treeOpen = false,
+  allowChanges = true,
+  searchFocusTick = 0,
+  dirJumpReq = null,
+  onNavigate,
+  onStepHistory,
+  onToggleTree,
+  onOpenFile,
+  onOpenPresented,
+}: FilesTabProps) {
   const t = useT()
   const initialExplorer = useMemo(() => readSessionInspectorUi(store.cacheKey).explorer, [store.cacheKey])
-  const [viewMode, setViewMode] = useState<'tree' | 'delivered'>(() => initialExplorer?.viewMode ?? 'tree')
   const [rootPath, setRootPath] = useState<string>(() => initialExplorer?.rootPath || cwd || '.')
   const [editingRoot, setEditingRoot] = useState(false)
   const [rootDraft, setRootDraft] = useState<string>(() => initialExplorer?.rootPath || cwd || '.')
   const [filterQuery, setFilterQuery] = useState(() => initialExplorer?.filterQuery ?? '')
+  const [hubQuery, setHubQuery] = useState('')
   const [showDotfiles, setShowDotfiles] = useState(() => initialExplorer?.showDotfiles ?? true)
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set(initialExplorer?.expandedDirs ?? []))
   const [dirCache, setDirCache] = useState<Record<string, DirCacheEntry>>(() => initialExplorer?.dirCache ?? {})
   const [refreshing, setRefreshing] = useState(false)
   const [deliveredOpen, setDeliveredOpen] = useState(() => initialExplorer?.deliveredOpen ?? true)
-  const [openEditorsOpen, setOpenEditorsOpen] = useState(() => initialExplorer?.openEditorsOpen ?? true)
+  const [collapseAllTick, setCollapseAllTick] = useState(0)
+  const [isWidePane, setIsWidePane] = useState(false)
+
+  const shellRef = useRef<HTMLDivElement>(null)
+  const hubInputRef = useRef<HTMLInputElement>(null)
+  const rootInputRef = useRef<HTMLInputElement>(null)
   const sessionGenRef = useRef(0)
   const rootSeqRef = useRef(0)
   const dirSeqRef = useRef(new Map<string, number>())
   const expandedDirsRef = useRef(expandedDirs)
   expandedDirsRef.current = expandedDirs
-  const rootInputRef = useRef<HTMLInputElement>(null)
+  const prefetchTimerRef = useRef<number | undefined>(undefined)
+  useEffect(() => () => {
+    if (prefetchTimerRef.current !== undefined) window.clearTimeout(prefetchTimerRef.current)
+  }, [])
   const prevSessionKeyRef = useRef<string>(`${sessionId}\u0000${store.cacheKey ?? ''}`)
   const boundCacheKeyRef = useRef<string | null>(store.cacheKey)
   const prevCwdRef = useRef<string | undefined>(cwd)
   const rootPathRef = useRef<string>(rootPath)
   rootPathRef.current = rootPath
   const hasSavedExplorerRef = useRef<boolean>(initialExplorer !== undefined)
+  const lastSearchFocusRef = useRef(searchFocusTick)
+
+  // Track pane width to switch smoothly between side-by-side split tree (>= 580px) and slide-over drawer (< 580px).
+  useEffect(() => {
+    const el = shellRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const update = () => {
+      const w = el.getBoundingClientRect().width
+      if (w > 0) setIsWidePane(w >= WIDE_SPLIT_THRESHOLD_PX)
+    }
+    update()
+    const obs = new ResizeObserver(update)
+    obs.observe(el)
+    return () => obs.disconnect()
+  }, [])
+
+  // Focus search input when requested (e.g. Cmd/Ctrl+P or clicking search button).
+  useEffect(() => {
+    if (!visible || searchFocusTick <= lastSearchFocusRef.current) return
+    lastSearchFocusRef.current = searchFocusTick
+    window.requestAnimationFrame(() => {
+      hubInputRef.current?.focus()
+      hubInputRef.current?.select()
+    })
+  }, [visible, searchFocusTick])
+
+  // Close narrow overlay drawer on Escape.
+  useEffect(() => {
+    if (!visible || !treeOpen || isWidePane) return
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape') return
+      if (editingRoot) return
+      ev.preventDefault()
+      onToggleTree?.(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [visible, treeOpen, isWidePane, editingRoot, onToggleTree])
 
   const loadDir = useCallback(async (dirPath: string, opts?: { setAsRoot?: boolean }) => {
     const target = dirPath.trim() || '.'
@@ -511,7 +647,7 @@ export function FilesTab({
     }))
   }, [store])
 
-  // Restore saved Explorer state when switching sessions on a mounted FilesTab; adopt a newly resolved cwd only if untouched.
+  // Restore saved Explorer state when switching sessions on a mounted FilesTab; adopt newly resolved cwd only if untouched.
   useEffect(() => {
     const sessionKey = `${sessionId}\u0000${store.cacheKey ?? ''}`
     if (prevSessionKeyRef.current !== sessionKey) {
@@ -528,12 +664,11 @@ export function FilesTab({
       setRootDraft(nextRoot)
       setEditingRoot(false)
       setFilterQuery(saved?.filterQuery ?? '')
+      setHubQuery('')
       setShowDotfiles(saved?.showDotfiles ?? true)
       setExpandedDirs(new Set(saved?.expandedDirs ?? []))
       setDirCache(saved?.dirCache ?? {})
-      setViewMode(saved?.viewMode ?? 'tree')
       setDeliveredOpen(saved?.deliveredOpen ?? true)
-      setOpenEditorsOpen(saved?.openEditorsOpen ?? true)
       return
     }
     if (prevCwdRef.current !== cwd) {
@@ -553,35 +688,33 @@ export function FilesTab({
     }
   }, [sessionId, store.cacheKey, cwd])
 
-  // Persist non-default Explorer state (plus in-memory dirCache) per session so switching tabs or sessions restores it.
+  // Persist non-default Explorer state (plus in-memory dirCache) per session.
   useEffect(() => {
     if (boundCacheKeyRef.current !== store.cacheKey) return
     const defaultRoot = cwd || '.'
     const isCustomized =
-      viewMode !== 'tree'
-      || (rootPath !== defaultRoot && rootPath !== '.')
+      (rootPath !== defaultRoot && rootPath !== '.')
       || filterQuery !== ''
       || !showDotfiles
       || expandedDirs.size > 0
       || !deliveredOpen
-      || !openEditorsOpen
     if (!isCustomized && !hasSavedExplorerRef.current && Object.keys(dirCache).length === 0) return
     if (isCustomized) hasSavedExplorerRef.current = true
     patchSessionInspectorUi(store.cacheKey, {
       explorer: {
-        viewMode,
+        viewMode: 'tree',
         ...(rootPath && rootPath !== '.' ? { rootPath } : {}),
         filterQuery,
         showDotfiles,
         expandedDirs: [...expandedDirs],
         deliveredOpen,
-        openEditorsOpen,
+        openEditorsOpen: true,
         dirCache,
       },
     })
-  }, [store.cacheKey, cwd, viewMode, rootPath, filterQuery, showDotfiles, expandedDirs, deliveredOpen, openEditorsOpen, dirCache])
+  }, [store.cacheKey, cwd, rootPath, filterQuery, showDotfiles, expandedDirs, deliveredOpen, dirCache])
 
-  // Auto-load root directory and any restored expanded subdirectories when Explorer becomes visible.
+  // Auto-load root directory and restored expanded subdirs when FilesTab becomes visible.
   useEffect(() => {
     if (!visible) return
     if (dirCache[rootPath] === undefined) {
@@ -612,6 +745,16 @@ export function FilesTab({
     return map
   }, [store.changes])
 
+  const changeTotals = useMemo(() => {
+    let added = 0
+    let removed = 0
+    for (const c of store.changes) {
+      added += c.added
+      removed += c.removed
+    }
+    return { added, removed }
+  }, [store.changes])
+
   const latestPresented = useMemo(() => {
     const byKey = new Map<string, (typeof store.presented)[number]>()
     for (const item of store.presented) {
@@ -629,7 +772,6 @@ export function FilesTab({
     setRootPath(cleaned)
     setRootDraft(cleaned)
     setExpandedDirs(new Set())
-    setViewMode('tree')
     void loadDir(cleaned, { setAsRoot: true })
   }, [loadDir])
 
@@ -640,6 +782,14 @@ export function FilesTab({
       jumpToRoot(store.pendingDir.path)
     }
   }, [store.pendingDir, jumpToRoot])
+
+  const lastDirJumpId = useRef(0)
+  useEffect(() => {
+    if (dirJumpReq && dirJumpReq.id > lastDirJumpId.current) {
+      lastDirJumpId.current = dirJumpReq.id
+      jumpToRoot(dirJumpReq.path)
+    }
+  }, [dirJumpReq, jumpToRoot])
 
   const handleToggleDir = useCallback((dirPath: string) => {
     const willExpand = !expandedDirsRef.current.has(dirPath)
@@ -668,37 +818,220 @@ export function FilesTab({
     setExpandedDirs(new Set())
   }, [])
 
-  // Flatten expandable tree rows recursively for crisp Orca rendering.
-  const query = filterQuery.trim().toLowerCase()
+  const triggerOpenFile = useCallback((req: FileOpenRequest, newTab = false) => {
+    if (onOpenFile) onOpenFile(req, { newTab })
+    else store.openFile(req, { inCurrentTab: !newTab })
+    if (!newTab && !isWidePane && treeOpen) {
+      onToggleTree?.(false)
+    }
+  }, [onOpenFile, store, isWidePane, treeOpen, onToggleTree])
+
+  const triggerOpenPresented = useCallback((keyOrPath: string, newTab = false) => {
+    if (onOpenPresented) onOpenPresented(keyOrPath, { newTab })
+    else store.openPresented(keyOrPath, { inCurrentTab: !newTab })
+    if (!newTab && !isWidePane && treeOpen) {
+      onToggleTree?.(false)
+    }
+  }, [onOpenPresented, store, isWidePane, treeOpen, onToggleTree])
+
+  const handleRowOpenClick = (req: FileOpenRequest, ev?: MouseEvent) => {
+    triggerOpenFile(req, Boolean(ev?.metaKey || ev?.ctrlKey))
+  }
+
+  // Active file when this tab is positioned on a file entry.
+  const activeFile = useMemo(() => {
+    if (entry.view !== 'file') return undefined
+    return store.files.find((f) => openFileKey(f) === entry.fileKey || f.path === entry.path)
+  }, [entry, store.files])
+
+  // If this tab points to a file entry that wasn't loaded into `store.files` yet (e.g. restored after reload), trigger fetch once.
+  const autoFetchRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!visible || entry.view !== 'file') return
+    if (activeFile) {
+      autoFetchRef.current = null
+      return
+    }
+    const sig = `${store.cacheKey ?? ''}:${entry.fileKey}`
+    if (autoFetchRef.current === sig) return
+    autoFetchRef.current = sig
+    store.openFile({ path: entry.path, ...(entry.title ? { title: entry.title } : {}) }, { inCurrentTab: true })
+  }, [visible, entry, activeFile, store])
+
+  const ctrl = useFilePreviewController(store, activeFile)
+
+  // Tree rows for the directory drawer/split pane.
+  const treeQuery = filterQuery.trim().toLowerCase()
   const treeRows = useMemo(
-    () => buildFileTreeRows({ dirCache, expandedDirs, rootPath, showDotfiles, query }),
-    [dirCache, expandedDirs, rootPath, showDotfiles, query],
+    () => buildFileTreeRows({ dirCache, expandedDirs, rootPath, showDotfiles, query: treeQuery }),
+    [dirCache, expandedDirs, rootPath, showDotfiles, treeQuery],
   )
 
-  const filteredPresented = useMemo(() => {
-    if (!query) return latestPresented
-    return latestPresented.filter((item) =>
-      item.path.toLowerCase().includes(query)
-      || (item.title?.toLowerCase().includes(query) ?? false)
-      || (item.deviceName?.toLowerCase().includes(query) ?? false)
-      || (item.description?.toLowerCase().includes(query) ?? false),
-    )
-  }, [latestPresented, query])
+  // Live search matches for the centered File Hub pill input.
+  const normalizedHubQuery = hubQuery.trim().toLowerCase()
+  const hubMatches = useMemo(() => {
+    if (!normalizedHubQuery) return []
+    const results: Array<{
+      key: string
+      path: string
+      name: string
+      hint: string
+      kind: 'file' | 'dir'
+      status?: 'A' | 'M'
+      isDelivered?: boolean
+      presentedKey?: string
+    }> = []
+    const seen = new Set<string>()
+    const add = (item: (typeof results)[number]) => {
+      if (seen.has(item.key)) return
+      seen.add(item.key)
+      results.push(item)
+    }
 
-  // If a file is actively selected in preview, show the clean Orca File Preview pane.
-  const activeFile = store.activePath ? store.files.find((file) => openFileKey(file) === store.activePath) : undefined
-  if (activeFile) {
-    return <OrcaFilePreviewPane store={store} file={activeFile} />
-  }
+    for (const p of latestPresented) {
+      const name = p.title?.trim() || baseName(p.path)
+      const hint = p.deviceName ? `${p.deviceName} · ${p.path}` : relativeDisplayPath(p.path, rootPath)
+      if (
+        name.toLowerCase().includes(normalizedHubQuery)
+        || p.path.toLowerCase().includes(normalizedHubQuery)
+        || (p.description?.toLowerCase().includes(normalizedHubQuery) ?? false)
+      ) {
+        add({ key: `pres:${openFileKey(p)}`, path: p.path, name, hint, kind: 'file', isDelivered: true, presentedKey: openFileKey(p) })
+      }
+    }
+
+    for (const f of store.files) {
+      const name = f.title?.trim() || baseName(f.path)
+      if (name.toLowerCase().includes(normalizedHubQuery) || f.path.toLowerCase().includes(normalizedHubQuery)) {
+        const status = resolveFileRowChangeStatus(changeByPath, rootPath, { path: f.path, name: baseName(f.path), kind: 'file' })
+        add({ key: `file:${f.path}`, path: f.path, name, hint: relativeDisplayPath(f.path, rootPath), kind: 'file', status })
+      }
+    }
+
+    for (const c of store.changes) {
+      const name = baseName(c.path)
+      if (name.toLowerCase().includes(normalizedHubQuery) || c.path.toLowerCase().includes(normalizedHubQuery)) {
+        add({
+          key: `file:${c.path}`,
+          path: c.path,
+          name,
+          hint: relativeDisplayPath(c.path, rootPath),
+          kind: 'file',
+          status: c.isNew ? 'A' : 'M',
+        })
+      }
+    }
+
+    const loadedRows = buildFileTreeRows({
+      dirCache,
+      expandedDirs,
+      rootPath,
+      showDotfiles: true,
+      query: normalizedHubQuery,
+    })
+    for (const row of loadedRows) {
+      const rowKey = row.kind === 'dir' ? `dir:${row.path}` : `file:${row.path}`
+      const status = resolveFileRowChangeStatus(changeByPath, rootPath, row)
+      add({
+        key: rowKey,
+        path: row.path,
+        name: row.name,
+        hint: relativeDisplayPath(row.path, rootPath),
+        kind: row.kind === 'dir' ? 'dir' : 'file',
+        status,
+      })
+      if (results.length >= 30) break
+    }
+    return results
+  }, [normalizedHubQuery, latestPresented, store.files, store.changes, dirCache, expandedDirs, rootPath, changeByPath])
+
+  // Recent / suggested files for the File Hub's "最近" list.
+  const recentFiles = useMemo(() => {
+    const out: Array<{
+      key: string
+      openKey?: string
+      path: string
+      name: string
+      hint: string
+      status?: 'A' | 'M'
+      closable?: boolean
+      deviceId?: string
+      deviceName?: string
+      attachmentId?: string
+    }> = []
+    const seen = new Set<string>()
+
+    // 1. User/session open files (most recent first).
+    const sortedOpen = [...store.files].sort((a, b) => b.at - a.at)
+    for (const f of sortedOpen) {
+      const fk = openFileKey(f)
+      if (seen.has(fk) || seen.has(f.path)) continue
+      seen.add(fk)
+      seen.add(f.path)
+      const name = f.title?.trim() || baseName(f.path)
+      const hint = f.deviceName ? `${f.deviceName} · ${f.path}` : relativeDisplayPath(f.path, rootPath)
+      const status = resolveFileRowChangeStatus(changeByPath, rootPath, { path: f.path, name: baseName(f.path), kind: 'file' })
+      out.push({
+        key: fk,
+        openKey: fk,
+        path: f.path,
+        name,
+        hint,
+        status,
+        closable: true,
+        deviceId: f.deviceId,
+        deviceName: f.deviceName,
+        attachmentId: f.attachmentId,
+      })
+    }
+
+    // 2. Changed files not already listed.
+    for (const c of store.changes) {
+      if (seen.has(c.path)) continue
+      seen.add(c.path)
+      out.push({
+        key: `chg:${c.path}`,
+        path: c.path,
+        name: baseName(c.path),
+        hint: relativeDisplayPath(c.path, rootPath),
+        status: c.isNew ? 'A' : 'M',
+      })
+      if (out.length >= 8) break
+    }
+
+    // 3. Fallback: top-level files in root directory so a brand-new session still has quick clickable files.
+    if (out.length === 0) {
+      const rootEntries = dirCache[rootPath]?.entries ?? []
+      for (const e of rootEntries) {
+        if (e.kind !== 'file' || (!showDotfiles && e.name.startsWith('.'))) continue
+        const full = joinPath(rootPath, e.name)
+        if (seen.has(full)) continue
+        seen.add(full)
+        out.push({
+          key: `root:${full}`,
+          path: full,
+          name: e.name,
+          hint: e.name,
+        })
+        if (out.length >= 6) break
+      }
+    }
+    return out.slice(0, 10)
+  }, [store.files, store.changes, dirCache, rootPath, showDotfiles, changeByPath])
 
   const rootCache = dirCache[rootPath]
   const rootLabel = rootPath === '.' ? t('wb.fe.workspace') : rootPath === '/' ? '/' : baseName(rootPath)
   const canGoUp = rootPath !== '' && rootPath !== '/' && rootPath !== '.'
+  const fileDisplayPath = activeFile ? relativeDisplayPath(activeFile.path, rootPath) : ''
+  const showSplitTree = treeOpen && isWidePane
+  const showOverlayTree = treeOpen && !isWidePane
 
-  return (
-    <div className="orca-fe-shell" data-testid="inspector-explorer">
-      {/* Orca FileExplorerToolbar (32px) */}
-      <div className="orca-pane-toolbar orca-fe-toolbar">
+  const renderTreePanel = (mode: 'split' | 'drawer') => (
+    <div
+      className={cx('aa-fe-tree-pane', mode === 'split' ? 'is-split' : 'is-drawer')}
+      data-testid="inspector-file-tree-pane"
+    >
+      <div className="aa-fe-tree-head">
         {editingRoot ? (
           <form
             className="orca-fe-root-form"
@@ -789,52 +1122,37 @@ export function FilesTab({
               >
                 {showDotfiles ? <Eye size={13} aria-hidden /> : <EyeOff size={13} aria-hidden />}
               </button>
+              {mode === 'drawer' && (
+                <button
+                  type="button"
+                  className="orca-icon-btn"
+                  title={t('common.close')}
+                  aria-label={t('common.close')}
+                  onClick={() => onToggleTree?.(false)}
+                >
+                  <X size={13} aria-hidden />
+                </button>
+              )}
             </div>
           </>
         )}
       </div>
 
-      {/* Orca FileExplorerQueryStrip: segmented Files / Delivered toggle + Orca NameFilter */}
-      <div className="orca-fe-query">
-        {latestPresented.length > 0 && (
-          <div className="orca-seg-switch" role="tablist" aria-label={t('wb.fe.viewSwitch')}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === 'tree'}
-              className={cx('orca-seg-btn', viewMode === 'tree' && 'is-active')}
-              onClick={() => setViewMode('tree')}
-            >
-              {t('insp.tab.files')}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === 'delivered'}
-              className={cx('orca-seg-btn', viewMode === 'delivered' && 'is-active')}
-              onClick={() => setViewMode('delivered')}
-            >
-              <span>{t('wb.start.deliverables')}</span>
-              <span className="orca-seg-count">{latestPresented.length}</span>
-            </button>
-          </div>
-        )}
-
+      <div className="aa-fe-tree-filter-wrap">
         <form
           className="orca-fe-filter"
           onSubmit={(e) => {
             e.preventDefault()
-            const trimmed = filterQuery.trim()
-            if (trimmed.startsWith('/') || trimmed.startsWith('~') || trimmed.startsWith('./') || trimmed.startsWith('../')) {
+            if (isPathJumpQuery(filterQuery)) {
+              const target = filterQuery.trim()
               setFilterQuery('')
-              jumpToRoot(trimmed)
+              jumpToRoot(target)
             }
           }}
         >
-          <ListFilter size={13} className="orca-fe-filter-ic" aria-hidden />
+          <ListFilter size={12} className="orca-fe-filter-ic" aria-hidden />
           <input
             type="text"
-            data-explorer-query-input="files"
             className="orca-fe-filter-input"
             aria-label={t('wb.fe.filterLabel')}
             placeholder={t('wb.fe.filterPlaceholder')}
@@ -849,191 +1167,647 @@ export function FilesTab({
               aria-label={t('wb.fe.clearFilter')}
               onClick={() => setFilterQuery('')}
             >
-              <X size={12} aria-hidden />
+              <X size={11} aria-hidden />
             </button>
           )}
         </form>
       </div>
 
-      {/* Scrollable Explorer Body */}
-      <div className="orca-fe-scroll">
-        {/* Agent-presented deliverables section (always visible in Delivered mode, or pinned collapsible at top) */}
-        {latestPresented.length > 0 && (viewMode === 'delivered' || deliveredOpen || !query) && (
-          <section className="orca-fe-section" data-testid="inspector-presented">
-            {viewMode === 'tree' && (
+      <div className="aa-fe-tree-scroll" data-testid="inspector-file-tree" role="tree" aria-label={t('wb.act.explorer')}>
+        {rootCache?.loading && treeRows.length === 0 && (
+          <div className="orca-fe-tree-note">
+            <Loader2 size={13} className="cx-spin" aria-hidden />
+            <span>{t('insp.files.loading')}</span>
+          </div>
+        )}
+        {!rootCache?.loading && rootCache?.error && (
+          <div className="orca-fe-tree-note is-error">
+            <span>{t('insp.files.browser.error', { code: rootCache.error })}</span>
+            <button type="button" className="orca-fe-retry" onClick={() => { void loadDir(rootPath) }}>
+              {t('insp.terminal.retry')}
+            </button>
+          </div>
+        )}
+        {!rootCache?.loading && !rootCache?.error && treeRows.length === 0 && (
+          <div className="orca-fe-tree-empty">
+            <p>{treeQuery ? t('wb.fe.noMatch') : t('insp.files.browser.empty')}</p>
+            {!treeQuery && (
               <button
                 type="button"
-                className="orca-fe-sec-head"
-                aria-expanded={deliveredOpen}
-                onClick={() => setDeliveredOpen((v) => !v)}
+                className="orca-fe-jump-btn"
+                onClick={() => { setRootDraft(rootPath === '.' ? '' : rootPath); setEditingRoot(true) }}
               >
-                {deliveredOpen ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}
-                <PackageCheck size={12} aria-hidden />
-                <span>{t('insp.files.presented')}</span>
-                <span className="orca-pane-count">{filteredPresented.length}</span>
+                <FolderSearch size={13} aria-hidden />
+                <span>{t('wb.fe.goToPath')}</span>
               </button>
             )}
-            {(viewMode === 'delivered' || deliveredOpen) && (
-              <ul className="orca-fe-delivered-list" role="list">
-                {filteredPresented.map((item) => {
-                  const itemKey = openFileKey(item)
-                  const name = item.title?.trim() || baseName(item.path)
-                  const pathHint = item.deviceName ? `${item.deviceName} · ${item.path}` : item.path
-                  return (
-                    <li key={`${item.toolId}:${itemKey}`}>
-                      <button
-                        type="button"
-                        className="orca-fe-delivered-row"
-                        title={pathHint}
-                        onClick={() => store.openPresented(itemKey)}
-                      >
-                        <FileTypeIcon name={baseName(item.path)} size={14} />
-                        <span className="orca-fe-delivered-main">
-                          <span className="orca-fe-delivered-name">{name}</span>
-                          <span className="orca-fe-delivered-path">{pathHint}</span>
-                          {item.description !== undefined && (
-                            <span className="orca-fe-delivered-desc">{item.description}</span>
-                          )}
-                        </span>
-                      </button>
-                    </li>
-                  )
-                })}
-                {filteredPresented.length === 0 && (
-                  <li className="orca-fe-tree-note">{t('wb.fe.noMatch')}</li>
-                )}
-              </ul>
-            )}
-          </section>
+          </div>
         )}
+        {treeRows.map((row) => {
+          const isDir = row.kind === 'dir'
+          const status = resolveFileRowChangeStatus(changeByPath, rootPath, row)
+          const isCurrent = !isDir && entry.view === 'file' && (entry.path === row.path || activeFile?.path === row.path)
+          return (
+            <div key={row.path} className={cx('orca-fe-row-wrap', isCurrent && 'is-current-row')}>
+              <button
+                type="button"
+                role="treeitem"
+                aria-expanded={isDir ? row.isExpanded : undefined}
+                aria-selected={isCurrent || undefined}
+                data-file-explorer-row=""
+                data-kind={row.kind}
+                title={row.path}
+                className={cx('orca-fe-row', isDir && 'is-dir', isCurrent && 'is-current', status && `has-status-${status.toLowerCase()}`)}
+                style={{ paddingLeft: `${row.depth * 14 + 8}px` }}
+                onMouseEnter={() => {
+                  if (isDir || !store.prefetchFile) return
+                  if (prefetchTimerRef.current !== undefined) window.clearTimeout(prefetchTimerRef.current)
+                  prefetchTimerRef.current = window.setTimeout(() => {
+                    prefetchTimerRef.current = undefined
+                    store.prefetchFile?.({
+                      path: row.path,
+                      ...(row.size !== undefined ? { byteSize: row.size } : {}),
+                      ...(row.mtimeMs !== undefined ? { mtimeMs: row.mtimeMs } : {}),
+                      kind: row.kind,
+                    })
+                  }, 120)
+                }}
+                onMouseLeave={() => {
+                  if (prefetchTimerRef.current !== undefined) {
+                    window.clearTimeout(prefetchTimerRef.current)
+                    prefetchTimerRef.current = undefined
+                  }
+                }}
+                onClick={(ev) => {
+                  if (prefetchTimerRef.current !== undefined) {
+                    window.clearTimeout(prefetchTimerRef.current)
+                    prefetchTimerRef.current = undefined
+                  }
+                  if (isDir) handleToggleDir(row.path)
+                  else handleRowOpenClick({ path: row.path }, ev)
+                }}
+              >
+                {isDir ? (
+                  <>
+                    {row.isLoading
+                      ? <Loader2 size={12} className="orca-fe-chev cx-spin" aria-hidden />
+                      : <ChevronRight size={12} className={cx('orca-fe-chev', row.isExpanded && 'is-open')} aria-hidden />}
+                    <FolderTypeIcon open={row.isExpanded} size={14} />
+                  </>
+                ) : (
+                  <>
+                    <span className="orca-fe-spacer" aria-hidden />
+                    <FileTypeIcon name={row.name} size={14} />
+                  </>
+                )}
+                <span className="orca-fe-row-name">{row.name}</span>
+                {status && (
+                  <span className={cx('orca-sc-status', status === 'A' ? 'is-added' : 'is-modified')} aria-hidden>
+                    {status}
+                  </span>
+                )}
+              </button>
+              {!isDir && (
+                <button
+                  type="button"
+                  className="aa-fe-row-newtab"
+                  title={t('wb.fe.openInNewTab')}
+                  aria-label={t('wb.fe.openInNewTab')}
+                  onClick={() => triggerOpenFile({ path: row.path }, true)}
+                >
+                  <ExternalLink size={11} aria-hidden />
+                </button>
+              )}
+              {isDir && row.isExpanded && row.error && (
+                <div className="orca-fe-row-err" style={{ paddingLeft: `${(row.depth + 1) * 14 + 8}px` }}>
+                  {t('insp.files.browser.error', { code: row.error })}
+                </div>
+              )}
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
 
-        {/* Open files quick strip when user navigated back to Explorer tree */}
-        {viewMode === 'tree' && store.files.length > 0 && (
-          <section className="orca-fe-section">
+  return (
+    <div
+      ref={shellRef}
+      className="aa-files-shell"
+      data-testid={entry.view === 'hub' ? 'inspector-explorer' : undefined}
+      data-files-view={entry.view}
+    >
+      {/* Single 36px Unified Navigation & Context Bar */}
+      <div className="aa-files-bar">
+        <div className="aa-files-bar-left">
+          <button
+            type="button"
+            className="orca-icon-btn"
+            disabled={!canGoBack}
+            aria-label={t('wb.fe.historyBack')}
+            title={t('wb.fe.historyBack')}
+            data-testid="files-nav-back"
+            onClick={() => onStepHistory?.(-1)}
+          >
+            <ArrowLeft size={14} aria-hidden />
+          </button>
+          <button
+            type="button"
+            className="orca-icon-btn"
+            disabled={!canGoForward}
+            aria-label={t('wb.fe.historyForward')}
+            title={t('wb.fe.historyForward')}
+            data-testid="files-nav-forward"
+            onClick={() => onStepHistory?.(1)}
+          >
+            <ArrowRight size={14} aria-hidden />
+          </button>
+
+          {entry.view === 'file' && activeFile && (
+            <div className="aa-files-bar-context" title={activeFile.path}>
+              {activeFile.deviceName && (
+                <span className="orca-fe-size-pill" title={activeFile.deviceId}>{activeFile.deviceName}</span>
+              )}
+              {activeFile.attachmentId && (
+                <span className="orca-fe-size-pill" title={activeFile.attachmentId}>{t('wb.preview.hubHosted')}</span>
+              )}
+              <span className="aa-files-bar-path">
+                {fileDisplayPath}
+                {activeFile.line !== undefined ? `:${activeFile.line}` : ''}
+              </span>
+              {ctrl.sizeText && <span className="orca-fe-size-pill">{ctrl.sizeText}</span>}
+            </div>
+          )}
+
+          {entry.view === 'changes' && (
+            <div className="aa-files-bar-context">
+              <GitBranch size={13} className="aa-files-bar-ic" aria-hidden />
+              <span className="aa-files-bar-title">{t('wb.fe.changesOption')}</span>
+              {store.changes.length > 0 && <span className="orca-pane-count">{store.changes.length}</span>}
+              {store.changes.length > 0 && (
+                <span className="orca-sc-totals" aria-label={`+${changeTotals.added} -${changeTotals.removed}`}>
+                  {changeTotals.added > 0 && <span className="orca-sc-add">+{changeTotals.added}</span>}
+                  {changeTotals.removed > 0 && <span className="orca-sc-del">−{changeTotals.removed}</span>}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="aa-files-bar-right">
+          {entry.view === 'file' && activeFile && (
+            <>
+              {ctrl.canToggleSource && (
+                <button
+                  type="button"
+                  className={cx('orca-icon-btn', ctrl.viewMode === 'source' && 'is-active')}
+                  aria-label={t(ctrl.viewMode === 'source' ? 'wb.preview.showPreview' : 'wb.preview.showSource')}
+                  title={t(ctrl.viewMode === 'source' ? 'wb.preview.showPreview' : 'wb.preview.showSource')}
+                  aria-pressed={ctrl.viewMode === 'source'}
+                  onClick={ctrl.toggleViewMode}
+                >
+                  {ctrl.viewMode === 'source' ? <Eye size={13} aria-hidden /> : <Code2 size={13} aria-hidden />}
+                </button>
+              )}
+              <button
+                type="button"
+                className="orca-icon-btn"
+                aria-label={t('wb.fe.refresh')}
+                title={t('wb.fe.refresh')}
+                disabled={activeFile.loading}
+                onClick={() => store.reloadFile(ctrl.fileKey)}
+              >
+                <RefreshCw size={12} className={cx(activeFile.loading && 'cx-spin')} aria-hidden />
+              </button>
+              {!ctrl.isBinary && activeFile.text && <FileCopyButton text={activeFile.text} />}
+              <button
+                type="button"
+                className="orca-icon-btn"
+                aria-label={t('wb.preview.download')}
+                title={t('wb.preview.download')}
+                disabled={ctrl.downloadState.busy}
+                onClick={() => { void ctrl.handleDownload() }}
+              >
+                {ctrl.downloadState.busy ? <Loader2 size={13} className="cx-spin" aria-hidden /> : <Download size={13} aria-hidden />}
+              </button>
+            </>
+          )}
+
+          {entry.view === 'changes' && store.changes.length > 0 && (
             <button
               type="button"
-              className="orca-fe-sec-head"
-              aria-expanded={openEditorsOpen}
-              onClick={() => setOpenEditorsOpen((v) => !v)}
+              className="orca-icon-btn"
+              title={t('wb.fe.collapseAll')}
+              aria-label={t('wb.fe.collapseAll')}
+              onClick={() => setCollapseAllTick((n) => n + 1)}
             >
-              {openEditorsOpen ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}
-              <span>{t('insp.files.list')}</span>
-              <span className="orca-pane-count">{store.files.length}</span>
+              <ListCollapse size={13} aria-hidden />
             </button>
-            {openEditorsOpen && (
-              <ul className="orca-fe-open-list" role="list">
-                {store.files.map((item) => {
-                  const itemKey = openFileKey(item)
-                  const name = item.title?.trim() || baseName(item.path)
-                  const pathHint = item.deviceName ? `${item.deviceName} · ${item.path}` : item.path
-                  return (
-                    <li key={itemKey} className="orca-fe-open-item">
-                      <button
-                        type="button"
-                        className="orca-fe-open-row"
-                        title={pathHint}
-                        onClick={() => store.setActiveFile(itemKey)}
-                      >
-                        <FileTypeIcon name={baseName(item.path)} size={14} />
-                        <span className="orca-fe-row-name">{name}</span>
-                        <span className="orca-fe-row-hint">{pathHint}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="orca-fe-open-close"
-                        aria-label={t('insp.files.close', { name })}
-                        onClick={() => store.closeFile(itemKey)}
-                      >
-                        <X size={11} aria-hidden />
-                      </button>
-                    </li>
-                  )
-                })}
-              </ul>
-            )}
-          </section>
-        )}
+          )}
 
-        {/* Expandable Multi-Level Workspace File Tree (Orca FileExplorerFilesTreePane) */}
-        {viewMode === 'tree' && (
-          <div className="orca-fe-tree" data-testid="inspector-file-tree" role="tree" aria-label={t('wb.act.explorer')}>
-            {rootCache?.loading && treeRows.length === 0 && (
-              <div className="orca-fe-tree-note">
-                <Loader2 size={13} className="cx-spin" aria-hidden />
-                <span>{t('insp.files.loading')}</span>
-              </div>
-            )}
-            {!rootCache?.loading && rootCache?.error && (
-              <div className="orca-fe-tree-note is-error">
-                <span>{t('insp.files.browser.error', { code: rootCache.error })}</span>
-                <button type="button" className="orca-fe-retry" onClick={() => { void loadDir(rootPath) }}>
-                  {t('insp.terminal.retry')}
-                </button>
-              </div>
-            )}
-            {!rootCache?.loading && !rootCache?.error && treeRows.length === 0 && (
-              <div className="orca-fe-tree-empty">
-                <p>{query ? t('wb.fe.noMatch') : t('insp.files.browser.empty')}</p>
-                {!query && (
-                  <button
-                    type="button"
-                    className="orca-fe-jump-btn"
-                    onClick={() => { setRootDraft(rootPath === '.' ? '' : rootPath); setEditingRoot(true) }}
-                  >
-                    <FolderSearch size={13} aria-hidden />
-                    <span>{t('wb.fe.goToPath')}</span>
-                  </button>
+          {entry.view === 'hub' && (
+            <button
+              type="button"
+              className="orca-icon-btn"
+              aria-label={t('wb.fe.focusSearch')}
+              title={t('wb.fe.focusSearch')}
+              onClick={() => hubInputRef.current?.focus()}
+            >
+              <Search size={13} aria-hidden />
+            </button>
+          )}
+
+          <button
+            type="button"
+            className={cx('orca-icon-btn', treeOpen && 'is-active')}
+            aria-label={t('wb.fe.toggleTree')}
+            title={t('wb.fe.toggleTree')}
+            aria-pressed={treeOpen}
+            data-testid="files-toggle-tree"
+            onClick={() => onToggleTree?.(!treeOpen)}
+          >
+            <PanelRight size={14} aria-hidden />
+          </button>
+        </div>
+      </div>
+
+      {/* Main Workspace Area: Optional Split/Drawer Tree + Active View (Hub / Changes / File Preview) */}
+      <div className="aa-files-stage">
+        {showSplitTree && renderTreePanel('split')}
+
+        <div className="aa-files-main">
+          {entry.view === 'hub' && (
+            <div className="aa-hub-scroll">
+              <div className="aa-hub-inner">
+                {/* Centered Rounded Search Pill (Reference Image 4 Style) */}
+                <form
+                  className="aa-hub-search"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    const trimmed = hubQuery.trim()
+                    if (!trimmed) return
+                    if (isPathJumpQuery(trimmed)) {
+                      setHubQuery('')
+                      jumpToRoot(trimmed)
+                      onToggleTree?.(true)
+                      return
+                    }
+                    const first = hubMatches[0]
+                    if (first) {
+                      if (first.kind === 'dir') {
+                        setHubQuery('')
+                        jumpToRoot(first.path)
+                        onToggleTree?.(true)
+                      } else if (first.presentedKey) {
+                        triggerOpenPresented(first.presentedKey, false)
+                      } else {
+                        triggerOpenFile({ path: first.path }, false)
+                      }
+                    }
+                  }}
+                >
+                  <Search size={15} className="aa-hub-search-ic" aria-hidden />
+                  <input
+                    ref={hubInputRef}
+                    type="text"
+                    data-explorer-query-input="files"
+                    className="aa-hub-search-input"
+                    aria-label={t('wb.fe.filterLabel')}
+                    placeholder={t('wb.fe.hubPlaceholder')}
+                    value={hubQuery}
+                    spellCheck={false}
+                    onChange={(e) => setHubQuery(e.target.value)}
+                  />
+                  {hubQuery && (
+                    <button
+                      type="button"
+                      className="aa-hub-search-clear"
+                      aria-label={t('wb.fe.clearFilter')}
+                      onClick={() => setHubQuery('')}
+                    >
+                      <X size={13} aria-hidden />
+                    </button>
+                  )}
+                </form>
+
+                {/* Live Search Results */}
+                {normalizedHubQuery ? (
+                  <div className="aa-hub-results">
+                    {isPathJumpQuery(hubQuery) && (
+                      <button
+                        type="button"
+                        className="aa-hub-action-row is-highlight"
+                        onClick={() => {
+                          const target = hubQuery.trim()
+                          setHubQuery('')
+                          jumpToRoot(target)
+                          onToggleTree?.(true)
+                        }}
+                      >
+                        <FolderSearch size={15} aria-hidden />
+                        <span className="aa-hub-row-label">{t('wb.ws.openPathAction', { path: hubQuery.trim() })}</span>
+                      </button>
+                    )}
+                    {hubMatches.map((item) => (
+                      <div key={item.key} className="aa-hub-file-wrap">
+                        <button
+                          type="button"
+                          className="aa-hub-file-row"
+                          title={item.path}
+                          onClick={(ev) => {
+                            if (item.kind === 'dir') {
+                              setHubQuery('')
+                              jumpToRoot(item.path)
+                              onToggleTree?.(true)
+                            } else if (item.presentedKey) {
+                              triggerOpenPresented(item.presentedKey, Boolean(ev.metaKey || ev.ctrlKey))
+                            } else {
+                              handleRowOpenClick({ path: item.path }, ev)
+                            }
+                          }}
+                        >
+                          {item.kind === 'dir'
+                            ? <FolderTypeIcon open={false} size={14} />
+                            : item.isDelivered
+                              ? <PackageCheck size={14} className="aa-hub-ic-delivered" aria-hidden />
+                              : <FileTypeIcon name={baseName(item.path)} size={14} />}
+                          <span className="aa-hub-file-name">{item.name}</span>
+                          {item.hint !== item.name && <span className="aa-hub-file-hint">{item.hint}</span>}
+                          {item.status && (
+                            <span className={cx('orca-sc-status', item.status === 'A' ? 'is-added' : 'is-modified')} aria-hidden>
+                              {item.status}
+                            </span>
+                          )}
+                        </button>
+                        {item.kind === 'file' && (
+                          <button
+                            type="button"
+                            className="aa-hub-row-ext"
+                            title={t('wb.fe.openInNewTab')}
+                            aria-label={t('wb.fe.openInNewTab')}
+                            onClick={() => {
+                              if (item.presentedKey) triggerOpenPresented(item.presentedKey, true)
+                              else triggerOpenFile({ path: item.path }, true)
+                            }}
+                          >
+                            <ExternalLink size={12} aria-hidden />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                    {hubMatches.length === 0 && !isPathJumpQuery(hubQuery) && (
+                      <div className="aa-hub-empty-note">{t('wb.fe.noMatch')}</div>
+                    )}
+                  </div>
+                ) : (
+                  <>
+                    {/* Core File Hub Options: Browse Files + Changes (integrated!) */}
+                    <div className="aa-hub-actions">
+                      <button
+                        type="button"
+                        className="aa-hub-action-row"
+                        data-testid="files-hub-browse"
+                        onClick={() => onToggleTree?.(true)}
+                      >
+                        <FolderOpen size={15} className="aa-hub-action-ic" aria-hidden />
+                        <span className="aa-hub-row-label">{t('wb.fe.browseTree')}</span>
+                        <span className="aa-hub-row-meta">{rootLabel}</span>
+                      </button>
+
+                      {allowChanges && (
+                        <button
+                          type="button"
+                          className="aa-hub-action-row"
+                          data-testid="files-hub-changes"
+                          onClick={() => onNavigate?.({ view: 'changes' })}
+                        >
+                          <GitBranch size={15} className="aa-hub-action-ic" aria-hidden />
+                          <span className="aa-hub-row-label">{t('wb.fe.changesOption')}</span>
+                          {store.changes.length > 0 ? (
+                            <span className="aa-hub-changes-meta">
+                              <span className="orca-sc-totals">
+                                {changeTotals.added > 0 && <span className="orca-sc-add">+{changeTotals.added}</span>}
+                                {changeTotals.removed > 0 && <span className="orca-sc-del">−{changeTotals.removed}</span>}
+                              </span>
+                              <span className="orca-pane-count">{store.changes.length}</span>
+                            </span>
+                          ) : (
+                            <span className="aa-hub-row-meta">{t('wb.fe.changesEmptyShort')}</span>
+                          )}
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Agent Deliverables (only when present) */}
+                    {latestPresented.length > 0 && (
+                      <section className="aa-hub-section" data-testid="inspector-presented">
+                        <button
+                          type="button"
+                          className="aa-hub-sec-head"
+                          aria-expanded={deliveredOpen}
+                          onClick={() => setDeliveredOpen((v) => !v)}
+                        >
+                          {deliveredOpen ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}
+                          <PackageCheck size={13} className="aa-hub-ic-delivered" aria-hidden />
+                          <span>{t('insp.files.presented')}</span>
+                          <span className="orca-pane-count">{latestPresented.length}</span>
+                        </button>
+                        {deliveredOpen && (
+                          <div className="aa-hub-list">
+                            {latestPresented.map((item) => {
+                              const itemKey = openFileKey(item)
+                              const name = item.title?.trim() || baseName(item.path)
+                              const pathHint = item.deviceName ? `${item.deviceName} · ${item.path}` : relativeDisplayPath(item.path, rootPath)
+                              return (
+                                <div key={`${item.toolId}:${itemKey}`} className="aa-hub-file-wrap">
+                                  <button
+                                    type="button"
+                                    className="aa-hub-file-row"
+                                    title={item.path}
+                                    onClick={(ev) => triggerOpenPresented(itemKey, Boolean(ev.metaKey || ev.ctrlKey))}
+                                  >
+                                    <FileTypeIcon name={baseName(item.path)} size={14} />
+                                    <span className="aa-hub-file-col">
+                                      <span className="aa-hub-file-name">{name}</span>
+                                      {item.description ? (
+                                        <span className="aa-hub-file-desc">{item.description}</span>
+                                      ) : pathHint !== name ? (
+                                        <span className="aa-hub-file-hint">{pathHint}</span>
+                                      ) : null}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="aa-hub-row-ext"
+                                    title={t('wb.fe.openInNewTab')}
+                                    aria-label={t('wb.fe.openInNewTab')}
+                                    onClick={() => triggerOpenPresented(itemKey, true)}
+                                  >
+                                    <ExternalLink size={12} aria-hidden />
+                                  </button>
+                                </div>
+                              )
+                            })}
+                          </div>
+                        )}
+                      </section>
+                    )}
+
+                    {/* Recent Files Section */}
+                    <section className="aa-hub-section">
+                      <div className="aa-hub-sec-title">{t('wb.fe.recent')}</div>
+                      {recentFiles.length === 0 ? (
+                        <div className="aa-hub-empty-note">
+                          {rootCache?.loading ? t('insp.files.loading') : t('insp.files.browser.empty')}
+                        </div>
+                      ) : (
+                        <div className="aa-hub-list">
+                          {recentFiles.map((item) => (
+                            <div key={item.key} className="aa-hub-file-wrap">
+                              <button
+                                type="button"
+                                className="aa-hub-file-row"
+                                title={item.path}
+                                onClick={(ev) => handleRowOpenClick({
+                                  path: item.path,
+                                  ...(item.deviceId ? { deviceId: item.deviceId } : {}),
+                                  ...(item.deviceName ? { deviceName: item.deviceName } : {}),
+                                  ...(item.attachmentId ? { attachmentId: item.attachmentId } : {}),
+                                }, ev)}
+                              >
+                                <FileTypeIcon name={baseName(item.path)} size={14} />
+                                <span className="aa-hub-file-name">{item.name}</span>
+                                {item.hint !== item.name && <span className="aa-hub-file-hint">{item.hint}</span>}
+                                {item.status && (
+                                  <span className={cx('orca-sc-status', item.status === 'A' ? 'is-added' : 'is-modified')} aria-hidden>
+                                    {item.status}
+                                  </span>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                className="aa-hub-row-ext"
+                                title={t('wb.fe.openInNewTab')}
+                                aria-label={t('wb.fe.openInNewTab')}
+                                onClick={() => triggerOpenFile({
+                                  path: item.path,
+                                  ...(item.deviceId ? { deviceId: item.deviceId } : {}),
+                                  ...(item.deviceName ? { deviceName: item.deviceName } : {}),
+                                  ...(item.attachmentId ? { attachmentId: item.attachmentId } : {}),
+                                }, true)}
+                              >
+                                <ExternalLink size={12} aria-hidden />
+                              </button>
+                              {item.closable && item.openKey && (
+                                <button
+                                  type="button"
+                                  className="aa-hub-row-ext"
+                                  aria-label={t('insp.files.close', { name: item.name })}
+                                  title={t('insp.files.close', { name: item.name })}
+                                  onClick={() => store.closeFile(item.openKey!)}
+                                >
+                                  <X size={11} aria-hidden />
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </section>
+                  </>
                 )}
               </div>
-            )}
-            {treeRows.map((row) => {
-              const isDir = row.kind === 'dir'
-              const status = resolveFileRowChangeStatus(changeByPath, rootPath, row)
-              return (
-                <div key={row.path} className="orca-fe-row-wrap">
-                  <button
-                    type="button"
-                    role="treeitem"
-                    aria-expanded={isDir ? row.isExpanded : undefined}
-                    data-file-explorer-row=""
-                    data-kind={row.kind}
-                    title={row.path}
-                    className={cx('orca-fe-row', isDir && 'is-dir', status && `has-status-${status.toLowerCase()}`)}
-                    style={{ paddingLeft: `${row.depth * 16 + 8}px` }}
-                    onClick={() => {
-                      if (isDir) handleToggleDir(row.path)
-                      else store.openFile({ path: row.path })
-                    }}
-                  >
-                    {isDir ? (
-                      <>
-                        {row.isLoading
-                          ? <Loader2 size={12} className="orca-fe-chev cx-spin" aria-hidden />
-                          : <ChevronRight size={12} className={cx('orca-fe-chev', row.isExpanded && 'is-open')} aria-hidden />}
-                        <FolderTypeIcon open={row.isExpanded} size={14} />
-                      </>
-                    ) : (
-                      <>
-                        <span className="orca-fe-spacer" aria-hidden />
-                        <FileTypeIcon name={row.name} size={14} />
-                      </>
+            </div>
+          )}
+
+          {entry.view === 'changes' && (
+            <ChangesTab
+              store={store}
+              embedded
+              collapseAllTick={collapseAllTick}
+              onOpenFile={(path, opts) => triggerOpenFile({ path }, Boolean(opts?.newTab))}
+            />
+          )}
+
+          {entry.view === 'file' && (
+            activeFile ? (
+              <div
+                className="cx-file-view orca-fe-preview aa-fe-preview-clean"
+                data-path={activeFile.path}
+                data-device={activeFile.deviceId || undefined}
+                data-source={activeFile.source}
+              >
+                {(activeFile.description || (ctrl.downloadState.error && !ctrl.isBinary && !activeFile.tooLarge) || (activeFile.error && !ctrl.hasRenderablePayload)) && (
+                  <div className="aa-fe-preview-notices">
+                    {activeFile.description && (
+                      <p className="orca-fe-preview-desc">{activeFile.description}</p>
                     )}
-                    <span className="orca-fe-row-name">{row.name}</span>
-                    {status && (
-                      <span className={cx('orca-sc-status', status === 'A' ? 'is-added' : 'is-modified')} aria-hidden>
-                        {status}
-                      </span>
+                    {ctrl.downloadState.error && !ctrl.isBinary && !activeFile.tooLarge && (
+                      <p className="orca-fe-preview-err" role="alert" data-testid="file-download-error">
+                        {ctrl.downloadState.error}
+                      </p>
                     )}
-                  </button>
-                  {isDir && row.isExpanded && row.error && (
-                    <div className="orca-fe-row-err" style={{ paddingLeft: `${(row.depth + 1) * 16 + 8}px` }}>
-                      {t('insp.files.browser.error', { code: row.error })}
+                    {activeFile.error && !ctrl.hasRenderablePayload && (
+                      <p className="orca-fe-preview-err" role="alert">
+                        {activeFile.error === 'E_FILE_UNREADABLE'
+                          ? t('insp.files.unreadable')
+                          : `${t('insp.files.unreadable')}（${errText(t, activeFile.error)}）`}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                <div className="orca-fe-preview-body">
+                  {activeFile.loading && !ctrl.hasRenderablePayload ? (
+                    <div className="orca-pane-empty">
+                      <Loader2 size={15} className="cx-spin" aria-hidden />
+                      <span>{t('insp.files.loading')}</span>
                     </div>
+                  ) : (
+                    <RichFilePreview
+                      path={activeFile.path}
+                      text={activeFile.text}
+                      eof={activeFile.eof}
+                      viewerKind={ctrl.effectiveKind}
+                      mimeType={activeFile.mimeType}
+                      byteSize={activeFile.byteSize}
+                      blobUrl={activeFile.blobUrl}
+                      pdfBytes={activeFile.pdfBytes}
+                      pdfRange={activeFile.pdfRange}
+                      tooLarge={activeFile.tooLarge}
+                      truncated={activeFile.truncated}
+                      line={activeFile.line}
+                      viewMode={ctrl.viewMode}
+                      downloadState={ctrl.downloadState}
+                      onDownload={() => { void ctrl.handleDownload() }}
+                      onRevealDownloaded={ctrl.downloadState.savedPath ? () => { void revealDownloadedFile(ctrl.downloadState.savedPath!) } : undefined}
+                      onOpenDownloaded={ctrl.downloadState.savedPath ? () => { void openDownloadedFile(ctrl.downloadState.savedPath!) } : undefined}
+                      onOpenLinkedFile={(req) => triggerOpenFile({
+                        ...req,
+                        ...(activeFile.deviceId ? { deviceId: activeFile.deviceId } : {}),
+                        ...(activeFile.deviceName ? { deviceName: activeFile.deviceName } : {}),
+                      }, false)}
+                      onOpenExternalUrl={browserAvailable() ? store.openUrl : undefined}
+                      resolveHtmlLocalImage={ctrl.resolveHtmlLocalImage}
+                    />
                   )}
                 </div>
-              )
-            })}
-          </div>
+              </div>
+            ) : (
+              <div className="orca-pane-empty">
+                <Loader2 size={15} className="cx-spin" aria-hidden />
+                <span>{t('insp.files.loading')}</span>
+              </div>
+            )
+          )}
+        </div>
+
+        {/* Narrow-mode Slide-Over File Tree Drawer */}
+        {showOverlayTree && (
+          <>
+            <div className="aa-fe-drawer-backdrop" onClick={() => onToggleTree?.(false)} aria-hidden />
+            {renderTreePanel('drawer')}
+          </>
         )}
       </div>
     </div>

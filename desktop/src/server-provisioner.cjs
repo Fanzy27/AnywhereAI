@@ -439,6 +439,7 @@ function validateServerInput(input, homeDir = os.homedir()) {
   const servicePort = hasServicePort ? Number(input.servicePort) : 8787;
   const advertiseHost = String(input?.advertiseHost ?? "").trim();
   const withBrowser = input?.withBrowser === true;
+  const withoutBrowser = input?.withoutBrowser === true || input?.withBrowser === false;
 
   const urlish = (v) => /^https?:\/\/[^\s"'`]{4,2048}$/.test(v);
   if (!urlish(installerUrl)) throw makeError("E_VALIDATION");
@@ -497,6 +498,7 @@ function validateServerInput(input, homeDir = os.homedir()) {
     servicePort,
     advertiseHost,
     withBrowser,
+    withoutBrowser,
     confirmed: input?.confirmed === true,
     target: authMode === "alias" ? sshAlias : `${user}@${host}`,
     secrets,
@@ -1449,7 +1451,8 @@ function buildInstallCommand(cfg, useSudo, useSudoStdin, hooks = {}, runtimeOpts
   if (advertiseHost && (useIntranet || cfg.noTls || cfg.lan || cfg.behindNginx)) {
     argList.push("--advertise-host", sq(advertiseHost));
   }
-  if (cfg.withBrowser) argList.push("--with-browser");
+  if (cfg.withoutBrowser) argList.push("--without-browser");
+  else if (cfg.withBrowser) argList.push("--with-browser");
   argList.push("--print-json");
   const installArgs = argList.join(" ");
 

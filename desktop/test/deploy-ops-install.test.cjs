@@ -708,3 +708,160 @@ test("End-to-end supervisor install, port 443 conflict detection, anywhereai-cod
     assert.equal(alive, false, `Grandchild PID ${gcPid} survived anywhereai-ctl stop`);
   }
 });
+
+test("ops/install-server.sh enables headless browser by default in dry-run and respects --without-browser", () => {
+  const def = runDryJson(["--intranet", "--advertise-host", "10.0.0.8"]);
+  assert.equal(def.status, 0, def.stderr);
+  assert.equal(def.json.browserReady, true, "default install should enable headless Chromium");
+  assert.match(def.stderr, /chromium-headless-shell/i);
+
+  const skip = runDryJson(["--intranet", "--advertise-host", "10.0.0.8", "--without-browser"]);
+  assert.equal(skip.status, 0, skip.stderr);
+  assert.equal(skip.json.browserReady, false, "--without-browser should skip headless Chromium");
+  assert.match(skip.stderr, /skip headless Chromium/i);
+});
+
+test("ops/install-server.sh installs chromium-headless-shell into CHIEF_HOME/browsers with mirror fallback and writes PLAYWRIGHT_BROWSERS_PATH to chief.env on fresh install and upgrade", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aa-ops-browser-"));
+  const rootDir = path.join(tmpDir, "opt", "anywhereai");
+  const stateDir = path.join(tmpDir, "etc", "anywhereai");
+  const dataDir = path.join(tmpDir, "var", "lib", "anywhereai", "data");
+  const runDir = path.join(tmpDir, "var", "lib", "anywhereai", "run");
+  const logDir = path.join(tmpDir, "var", "log", "anywhereai");
+  const chiefHome = path.join(tmpDir, "var", "lib", "anywhereai-chief");
+  const binDir = path.join(tmpDir, "usr", "local", "bin");
+  const bundleV1 = path.join(tmpDir, "bundle-v1");
+  const bundleV2 = path.join(tmpDir, "bundle-v2");
+
+  createFakeBundle(bundleV1, { version: "1.0.0" });
+  createFakeBundle(bundleV2, { version: "2.0.0" });
+
+  // Attach a mock playwright-core/cli.js that simulates direct CDN failure followed by mirror success
+  // and records invocations to verify idempotent reuse on upgrade.
+  const pwLogFile = path.join(tmpDir, "pw-calls.jsonl");
+  const mockPwCli = `
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const entry = {
+  args,
+  browsersPath: process.env.PLAYWRIGHT_BROWSERS_PATH || "",
+  downloadHost: process.env.PLAYWRIGHT_DOWNLOAD_HOST || "",
+};
+fs.appendFileSync(${JSON.stringify(pwLogFile)}, JSON.stringify(entry) + "\\n");
+if (args[0] === "install") {
+  if (!entry.downloadHost) {
+    console.error("simulated direct CDN timeout");
+    process.exit(1);
+  }
+  const exe = path.join(entry.browsersPath, "chromium_headless_shell-1248", "chrome-headless-shell-linux64", "chrome-headless-shell");
+  fs.mkdirSync(path.dirname(exe), { recursive: true });
+  fs.writeFileSync(exe, "#!/bin/sh\\nexit 0\\n", { mode: 0o755 });
+  fs.chmodSync(exe, 0o755);
+  process.exit(0);
+}
+process.exit(0);
+`;
+  for (const b of [bundleV1, bundleV2]) {
+    const cliPath = path.join(b, "node_modules", "playwright-core", "cli.js");
+    fs.mkdirSync(path.dirname(cliPath), { recursive: true });
+    fs.writeFileSync(cliPath, mockPwCli);
+  }
+
+  const mockBin = createMockSystemBin(tmpDir);
+  const probeSrv = http.createServer();
+  await new Promise((r) => probeSrv.listen(0, "127.0.0.1", r));
+  const port = probeSrv.address().port;
+  await new Promise((r) => probeSrv.close(r));
+
+  const baseEnv = {
+    ...process.env,
+    PATH: `${mockBin}:/usr/bin:/bin`,
+    AA_INSTALL_ROOT: rootDir,
+    AA_STATE_DIR: stateDir,
+    AA_DATA_DIR: dataDir,
+    AA_RUN_DIR: runDir,
+    AA_LOG_DIR: logDir,
+    AA_CHIEF_HOME: chiefHome,
+    AA_BIN_DIR: binDir,
+    AA_SERVICE_USER: "root",
+    AA_CHIEF_USER: "root",
+  };
+
+  t.after(() => {
+    try {
+      const ctl = path.join(rootDir, "bin", "anywhereai-ctl");
+      if (fs.existsSync(ctl)) spawnSync("bash", [ctl, "stop", "all"], { env: baseEnv, timeout: 10000 });
+    } catch {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // 1) Fresh zero-flag install (no --with-browser needed!)
+  const res1 = spawnSync(
+    "bash",
+    [
+      INSTALL_SCRIPT,
+      "--bundle", bundleV1,
+      "--intranet",
+      "--advertise-host", "10.0.0.9",
+      "--port", String(port),
+      "--service-manager", "supervisor",
+      "--print-json",
+    ],
+    { cwd: REPO_ROOT, env: baseEnv, encoding: "utf8" },
+  );
+  assert.equal(res1.status, 0, `Fresh install failed:\nstdout=${res1.stdout}\nstderr=${res1.stderr}`);
+  const card1 = JSON.parse(res1.stdout.trim());
+  assert.equal(card1.ok, true);
+  assert.equal(card1.browserReady, true, "browserReady must be true after mirror fallback install");
+  const expectedExe = path.join(chiefHome, "browsers", "chromium_headless_shell-1248", "chrome-headless-shell-linux64", "chrome-headless-shell");
+  assert.equal(card1.browserExecutable, expectedExe);
+
+  const chiefEnv1 = fs.readFileSync(path.join(stateDir, "chief.env"), "utf8");
+  assert.match(
+    chiefEnv1,
+    new RegExp(`^PLAYWRIGHT_BROWSERS_PATH=${chiefHome.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/browsers$`, "m"),
+    "chief.env must set PLAYWRIGHT_BROWSERS_PATH to CHIEF_HOME/browsers",
+  );
+
+  const callsAfterFresh = fs.readFileSync(pwLogFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const installCalls1 = callsAfterFresh.filter((c) => c.args[0] === "install");
+  assert.equal(installCalls1.length, 2, "expected 1 direct CDN attempt + 1 mirror fallback attempt");
+  assert.equal(installCalls1[0].downloadHost, "");
+  assert.match(installCalls1[1].downloadHost, /npmmirror\.com\/mirrors\/playwright/);
+  assert.ok(installCalls1[0].args.includes("chromium-headless-shell"));
+
+  // 2) Simulate legacy chief.env lacking PLAYWRIGHT_BROWSERS_PATH and run in-place upgrade
+  const strippedChiefEnv = chiefEnv1.replace(/^PLAYWRIGHT_BROWSERS_PATH=.*\n?/m, "");
+  fs.writeFileSync(path.join(stateDir, "chief.env"), strippedChiefEnv, { mode: 0o600 });
+
+  const res2 = spawnSync(
+    "bash",
+    [
+      INSTALL_SCRIPT,
+      "--bundle", bundleV2,
+      "--intranet",
+      "--advertise-host", "10.0.0.9",
+      "--port", String(port),
+      "--service-manager", "supervisor",
+      "--print-json",
+    ],
+    { cwd: REPO_ROOT, env: baseEnv, encoding: "utf8" },
+  );
+  assert.equal(res2.status, 0, `Upgrade failed:\nstdout=${res2.stdout}\nstderr=${res2.stderr}`);
+  const card2 = JSON.parse(res2.stdout.trim());
+  assert.equal(card2.browserReady, true);
+  assert.equal(card2.browserExecutable, expectedExe);
+
+  const chiefEnv2 = fs.readFileSync(path.join(stateDir, "chief.env"), "utf8");
+  assert.match(
+    chiefEnv2,
+    new RegExp(`^PLAYWRIGHT_BROWSERS_PATH=${chiefHome.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/browsers$`, "m"),
+    "in-place upgrade must upsert PLAYWRIGHT_BROWSERS_PATH into existing chief.env",
+  );
+
+  // Already-installed browser in CHIEF_HOME/browsers must be reused with zero re-downloads on upgrade
+  const callsAfterUpgrade = fs.readFileSync(pwLogFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const installCalls2 = callsAfterUpgrade.filter((c) => c.args[0] === "install");
+  assert.equal(installCalls2.length, 2, "upgrade must reuse existing chromium-headless-shell without re-downloading");
+});

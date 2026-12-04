@@ -5,7 +5,7 @@
 .tl-chip-static:hover { background: transparent; color: var(--text-2); }
 .tl-chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tl-chip-attn { background: var(--terra-soft); border-color: transparent; color: var(--terra-ink); }
-.tl-start { display: inline-flex; align-items: center; gap: 4px; min-height: 22px; padding: 0 7px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--text-3); font-size: 11px; font-weight: 400; letter-spacing: .01em; cursor: pointer; transition: opacity var(--t-micro), background var(--t-micro), color var(--t-micro), border-color var(--t-micro); }
+.tl-start { display: inline-flex; align-items: center; gap: 4px; min-height: 22px; padding: 0 7px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--text-3); font-size: 11px; font-weight: 400; letter-spacing: .01em; white-space: nowrap; cursor: pointer; transition: opacity var(--t-micro), background var(--t-micro), color var(--t-micro), border-color var(--t-micro); }
 @media (hover: hover) and (pointer: fine) {
   .wb-todo-row .tl-start { opacity: 0; }
   .wb-todo-row:hover .tl-start, .wb-todo-row:focus-within .tl-start { opacity: 1; }

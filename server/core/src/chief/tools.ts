@@ -306,6 +306,10 @@ function normalizeToolArgs(name: string, rawArgs: unknown): unknown {
   moveAlias('project', 'project_id')
   moveAlias('session', 'session_id')
   moveAlias('device', 'device_id', 'deviceId')
+  if (name === 'task_cancel') {
+    moveAlias('task', 'task_id')
+    moveAlias('tasks', 'task_ids')
+  }
   normalizeDeviceInItems('attachments')
 
   if (name === 'review_request') {
@@ -493,6 +497,7 @@ export class ToolRouter {
   private readonly d: ToolDeps
   private readonly hub: Hub
   private readonly calls = new Map<string, number[]>()
+  private readonly channelFaults = new Map<string, { count: number; lastAt: number; faultClass: 'auth_required' | 'gateway_error' | 'channel_unavailable'; lastError: string }>()
   private readonly candidateLocks = new KeyedQueue()
   private readonly now: () => number
   private readonly defs: { name: string; description: string; schema: z.ZodType; tier: 'none' | 'read' | 'act'; maxBytes?: number; run: (c: Ctx, a: any) => Promise<Record<string, unknown>> }[]
@@ -505,9 +510,9 @@ export class ToolRouter {
     const TurnRange = z.array(z.number().int().min(0)).min(2).max(2)
     this.defs = [
       t('sources_list', 'Read source health and counts only. No message bodies, credentials, or authority to act on incoming content.', 'read', z.object({}).strict(), async () => ({ sources: (await new SourcesService(d.hub.db).list()).map(s => ({ id:s.id, kind:s.kind, state:s.state, events_24h:s.events24h, event_count:s.eventCount, last_received_at:s.lastReceivedAt, last_heartbeat_at:s.lastHeartbeatAt })) })),
-      t('agent_list', 'List agents on all paired devices (or the scoped project device for a Project Bot) with state, device receipt, fork capability and ask modes. Each online agent also lists `models`: the models and reasoning efforts its device really offers.', 'read',
+      t('agent_list', 'List agents on paired devices (or project device for Project Bots) with state, device receipt, fork/ask modes, and `models` (real models/efforts offered by each online device).', 'read',
         z.object({ kind: z.string().max(40).optional(), ...Opt, project: Id.optional(), state: z.string().max(40).optional(), include_offline: z.boolean().default(true), include_models: z.boolean().default(true).describe('false skips reading the per-agent model catalogue (faster)') }), (c, a) => this.agentList(c, a)),
-      t('session_list', `L1/L2 session index, digest & exploration reuse (Hub DB only, works offline): without \`session\`/\`topic\`/\`query\` returns L1 summaries (non-archived by default, max ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)} sessions, <=${String(SUPER_AGENT_BRIEF_MAX_CHARS)}c brief; managed project children folded unless \`project\` or \`include_project_children=true\`). Pass \`query\`/\`keywords\` inside a project (optionally \`include_archived=true\`) BEFORE opening a new session to find related sessions with \`files_touched\`, \`key_conclusions\`, \`recommended_action\`, and \`reusable_context\`. Pass \`topic\` for cross-session FTS/hybrid search, or \`session\` for L2 single-session rolling summary + recent turns.`, 'read',
+      t('session_list', `L1/L2 session index, digest & reuse (Hub DB, offline): default lists non-archived L1 summaries (max ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)}, <=${String(SUPER_AGENT_BRIEF_MAX_CHARS)}c; project children folded unless \`project\`/\`include_project_children=true\`). Pass \`query\`/\`keywords\` before \`session="new"\` to reuse prior exploration (\`files_touched\`, \`key_conclusions\`). Pass \`topic\` for FTS/hybrid search, or \`session\` for L2 summary + recent turns.`, 'read',
         z.object({
           session: Id.optional().describe('Open L2 single-session summary + recent turns'),
           ...Opt,
@@ -564,7 +569,7 @@ export class ToolRouter {
           limit: z.number().int().min(1).max(100).default(15),
           cursor: z.number().int().min(0).optional(),
         }), (c, a) => this.sessionGrepCall(c, a), DRILLDOWN_CAP),
-      t('agent_send', 'Dispatch work into an existing or new (session="new") agent session (QUEUE-ONLY; never interrupts an ongoing turn — call agent_stop first to interrupt/amend; use agent_ask for read-only questions). Before opening session="new", check session_list(query=...) to continue or reuse prior exploration summaries. Provide goal, background, boundary constraints, and outcome criteria ONLY (never prescribe implementation steps). Managed Projects MUST go through project_dispatch unless user explicitly named the executor (pass bypass_project_bot_reason). Set open_only=true to open/resume/attach an empty session without sending text, or pass todo_id ("td_*") to atomically bind and launch a Vault todo.', 'act',
+      t('agent_send', 'Dispatch to existing or new (session="new") session (QUEUE-ONLY; call agent_stop to interrupt; use agent_ask for read-only questions). Check session_list(query=...) before session="new" to reuse context. Give goal, context, constraints, and acceptance criteria ONLY (never prescribe implementation steps). Managed Projects require project_dispatch unless user named executor (bypass_project_bot_reason). Use open_only=true or todo_id ("td_*") to launch a Vault todo.', 'act',
         z.object({
           ...Opt,
           ...ModelPick,
@@ -588,7 +593,7 @@ export class ToolRouter {
           ...BypassProjectBotPick,
           request_id: RequestId.optional().describe('Idempotency key (required when delivering a message)'),
         }), (c, a) => this.agentSendEntry(c, a)),
-      t('agent_ask', 'Read-only side-channel question (旁路提问) to an existing/running agent session WITHOUT interrupting, queuing, or taking a write lease. Always prefer agent_ask over agent_send for explanations, status, or read-only checks. Worker sessions are refused. IMPORTANT: ALWAYS inspect `model_asked` / `mode_used` / `degraded` in the result. When `model_asked === false` (`mode_used === "digest"`), NO model was asked and only historical completed-turn digest entries were returned (in-flight work is NOT visible); you MUST explicitly tell the user that side-ask degraded to historical digest (with `degradation_reason`) and NEVER paraphrase digest entries as a live answer from the target agent.', 'read',
+      t('agent_ask', 'Read-only side-channel question (旁路提问) to an existing/running session without interrupting or taking a write lease. Worker sessions refused. Always check `model_asked`/`mode_used`/`degraded`: when `model_asked === false` (`mode_used === "digest"`), only past turn digests were returned (in-flight work invisible)—disclose the degradation honestly and never present digest text as a live reply.', 'read',
         z.object({
           ...Opt,
           session: Id.optional(),
@@ -602,6 +607,15 @@ export class ToolRouter {
         }), (c, a) => this.agentAsk(c, a)),
       t('agent_stop', 'Stop the running turn of a session (user-started sessions create an inbox confirmation card). Call before agent_send when interrupting or amending an in-flight query.', 'act',
         z.object({ session: Id, reason: z.string().min(1).max(500), drop_queue: z.boolean().default(false), request_id: RequestId.optional() }), (c, a) => this.agentStop(c, a)),
+      t('task_cancel', 'Cancel non-done Core task(s) (tk_*) — duplicate, superseded, or orphan unbound tasks. Project Bots are scoped to their own project.', 'act',
+        z.object({
+          task: Id.optional(),
+          tasks: z.array(Id).min(1).max(20).optional(),
+          reason: z.string().trim().min(1).max(500).optional(),
+          stop_sessions: z.boolean().default(false),
+          request_id: RequestId.optional(),
+        }).refine((v) => v.task !== undefined || (v.tasks !== undefined && v.tasks.length > 0), { message: 'provide task or tasks' }),
+        (c, a) => this.taskCancelCall(c, a)),
       t('session_archive', 'Archive a session (user-started sessions require inbox confirmation).', 'act',
         z.object({ session: Id, request_id: RequestId.optional() }), (c, a) => this.sessionArchive(c, a)),
       t('review_request', 'Send or update an inbox acceptance card. Updates/fixes/follow-ups MUST pass `card` (acc_*) + `reply` in place—NEVER open a second card until the prior one is accepted/rejected. Bind `todo` (td_*) by default (only way Bots complete todos; omit only if none exists; max 1 pending card/todo across all roles). Attach `docs`/`files`/`links`/`images`.', 'act',
@@ -651,7 +665,7 @@ export class ToolRouter {
           images: CardImagesSchema,
           request_id: RequestId.optional(),
         }), (c, a) => this.inboxRequest(c, a)),
-      t('todo_add', 'Create a Vault todo with a system-assigned td_* ID (or backfill a missing td_* ID onto a matching open unnumbered todo line in place) so review_request(todo="td_xxx") can auto-complete it on user acceptance. Project Bots write only inside their own project; Chief may target inbox/tasks, non-managed docs, or Plain Projects (Managed Projects still require project_dispatch).', 'act',
+      t('todo_add', 'Create a Vault todo with td_* ID (or backfill td_* onto matching open line) so review_request(todo="td_xxx") auto-completes on accept. Writes server-side directly (no guide read needed). Project Bots: own project only; Chief: inbox/tasks, non-managed docs, or Plain Projects (Managed Projects need project_dispatch).', 'act',
         z.object({
           text: z.string().trim().min(1).max(500).describe('Short scannable todo title (<=25 chars recommended)'),
           project: Id.optional().describe('Project ID or slug (auto-locked for Project Bots; Plain Projects only for Chief)'),
@@ -667,9 +681,9 @@ export class ToolRouter {
         }), (c, a) => this.todoAddCall(c, a)),
       t('chief_board', `L0 hot pulse board of devices, agents, up to ${String(SUPER_AGENT_BOARD_MAX_SESSIONS)} active/warm sessions (<=7d), approvals and open tasks (<= 2,500 chars). \`hash\` changes only when content changes.`, 'read',
         z.object({}), (c) => this.board(c)),
-      t('device_list', 'List accessible paired devices (for Project Bots: bound project device and host device) with online state, presence, agents, and every declared device tool (e.g. fs.list/fs.read/fs.write with tier).', 'read',
+      t('device_list', 'List accessible paired devices (Project Bots: bound + host) with online state, presence, agents, and declared tools (e.g. fs.list/read/write).', 'read',
         z.object({ ...Opt }), (c, a) => this.deviceList(c, a)),
-      t('device_call', 'Call a tool declared by a paired device (e.g. fs.list/fs.read/fs.write at any absolute path; prefer native file tools on the local host). For Project Bots, omit device to target the bound project device.', 'act',
+      t('device_call', 'Call a declared device tool (e.g. fs.list/read/write; prefer native tools locally). Project Bots omit device to target bound device.', 'act',
         z.object({ device: Id.optional(), tool: z.string().min(1).max(100), args: z.record(z.string(), z.unknown()).optional(), request_id: RequestId.optional() }), (c, a) => this.deviceCall(c, a)),
 
       // ── information-source monitoring (监控员 bot + Anywhere assessment) ───────────────────────────────────
@@ -1235,7 +1249,7 @@ export class ToolRouter {
           blockers: z.array(z.string().max(500)).max(20).optional(),
           next_steps: z.array(z.string().max(500)).max(20).optional(),
         }), (c, a) => this.projectStatusUpdateCall(c, a)),
-      t('project_escalate', 'Project Bot only: one-way escalation to supervisor (default Chief) when out of scope, cross-project/cross-device, or needing decision.', 'act',
+      t('project_escalate', 'Project Bot only: one-way escalation to supervisor (default Chief) when out of scope, cross-project/cross-device, or needing decision. NEVER call this for the same topic when already replying to an active project_dispatch(reply_to="chief") — your turn reply already returns automatically.', 'act',
         z.object({
           kind: z.enum(['out_of_scope', 'blocker', 'need_decision', 'handoff']).default('out_of_scope'),
           urgency: z.enum(['normal', 'urgent']).default('normal'),
@@ -1246,7 +1260,7 @@ export class ToolRouter {
           suggested_action: z.string().max(500).optional(),
           request_id: RequestId.optional(),
         }), (c, a) => this.projectEscalateCall(c, a)),
-      t('project_dispatch', 'Chief/supervisor: forward a user request or source candidate(s) to a Managed Project Bot (dispatch_depth=1). Forward only original intent (`goal`) and raw clues (`context`); leave `done_when` empty unless explicitly stated by the user/source.', 'act',
+      t('project_dispatch', 'Chief/supervisor: forward a user request, sync note, or source candidate(s) to a Managed Project Bot. Forward original intent (`goal`) & raw clues (`context`); leave `done_when` empty unless explicitly stated. Use reply_to="none" for one-way sync.', 'act',
         z.object({
           project: Id.optional().describe('Project ID or slug'),
           goal: z.string().min(1).max(20_000),
@@ -1254,7 +1268,7 @@ export class ToolRouter {
           context: z.string().max(8_000).optional(),
           task: Id.optional(),
           candidates: z.array(Id).max(10).optional().describe('Pending source candidate ID(s) to resolve atomically on delivery'),
-          reply_to: z.enum(['chief', 'user']).default('chief'),
+          reply_to: z.enum(['chief', 'user', 'none']).default('chief'),
           ...OutboundAttachmentsPick,
           ...PermissionPick,
           request_id: RequestId,
@@ -2088,14 +2102,14 @@ export class ToolRouter {
       if (userTurn) return
     }
 
-    // Allow Chief->Bot (1) -> Bot->Chief (2) once; block any 3rd hop (e.g. Chief->Bot->Chief->Bot or repeated escalate after dispatch+escalate).
+    // Allow one back-and-forth (Chief->Bot->Chief or Bot->Chief->Bot); block any 3rd alternating hop without an intervening execution or user turn.
     if (direction === 'dispatch' && hops.length >= 2 && hops[0]!.tool === 'project_escalate' && hops[1]!.tool === 'project_dispatch') {
       throw new ProtocolError('E_WAITING_LOOP', 'ping-pong loop detected between Chief and Project Bot', {
         reason: 'chief_bot_ping_pong',
         projectId,
       })
     }
-    if (direction === 'escalate' && hops.length >= 2 && hops[0]!.tool === 'project_escalate' && hops[1]!.tool === 'project_dispatch') {
+    if (direction === 'escalate' && hops.length >= 2 && hops[0]!.tool === 'project_dispatch' && hops[1]!.tool === 'project_escalate') {
       throw new ProtocolError('E_WAITING_LOOP', 'ping-pong loop detected between Project Bot and Chief', {
         reason: 'chief_bot_ping_pong',
         projectId,
@@ -2156,6 +2170,120 @@ export class ToolRouter {
         { reason: 'retry_limit_exceeded', consecutiveFailures, ...(opts.taskId ? { taskId: opts.taskId } : {}) },
       )
     }
+  }
+
+  private classifyChannelFault(err: unknown): 'auth_required' | 'gateway_error' | 'channel_unavailable' | undefined {
+    const code = err instanceof ProtocolError ? err.code : undefined
+    const msg = err instanceof Error ? err.message : String(err ?? '')
+    const detailsObj = err instanceof ProtocolError && err.details && typeof err.details === 'object' && !Array.isArray(err.details)
+      ? (err.details as Record<string, unknown>)
+      : undefined
+    const state = typeof detailsObj?.['state'] === 'string' ? detailsObj['state'] : ''
+    const combined = `${code ?? ''} ${state} ${msg}`
+    if (state === 'needs_login' || /authentication required|needs_login|unauthenticated|unauthorized|invalid[_\s-]*api[_\s-]*key|\b401\b/i.test(combined)) {
+      return 'auth_required'
+    }
+    if (/\b(501|502|503|504)\b|gateway|bad gateway|service unavailable|overloaded|upstream/i.test(combined)) {
+      return 'gateway_error'
+    }
+    if (
+      code === 'E_AGENT_UNAVAILABLE'
+      || code === 'E_DEVICE_OFFLINE'
+      || /acp connection closed|connection closed|econnrefused|econnreset|etimedout|socket hang up|agent is unavailable/i.test(combined)
+    ) {
+      return 'channel_unavailable'
+    }
+    return undefined
+  }
+
+  private channelFaultKey(deviceId: string | null | undefined, agentId: string): string {
+    return `${deviceId ?? 'unknown'}\u0000${agentId}`
+  }
+
+  private recordChannelFault(deviceId: string | null | undefined, agentId: string, err: unknown): 'auth_required' | 'gateway_error' | 'channel_unavailable' | undefined {
+    const faultClass = this.classifyChannelFault(err)
+    if (!faultClass) return undefined
+    const now = this.now()
+    const key = this.channelFaultKey(deviceId, agentId)
+    const prev = this.channelFaults.get(key)
+    const windowMs = 3 * 60_000
+    const nextCount = prev && (now - prev.lastAt) <= windowMs ? prev.count + 1 : 1
+    const msg = err instanceof Error ? err.message.slice(0, 240) : String(err ?? '').slice(0, 240)
+    this.channelFaults.set(key, { count: nextCount, lastAt: now, faultClass, lastError: msg })
+    if (this.channelFaults.size > 256) {
+      for (const [k, v] of this.channelFaults) {
+        if (now - v.lastAt > windowMs) this.channelFaults.delete(k)
+      }
+    }
+    return faultClass
+  }
+
+  private clearChannelFault(deviceId: string | null | undefined, agentId: string): void {
+    this.channelFaults.delete(this.channelFaultKey(deviceId, agentId))
+  }
+
+  private assertChannelHealthy(deviceId: string | null | undefined, agentId: string, dev?: DevRow): void {
+    const key = this.channelFaultKey(deviceId, agentId)
+    const rec = this.channelFaults.get(key)
+    if (!rec) return
+    const now = this.now()
+    const cooldownMs = 2 * 60_000
+    const elapsed = now - rec.lastAt
+    if (elapsed > cooldownMs) {
+      this.channelFaults.delete(key)
+      return
+    }
+    if (rec.count < 2) return
+    const alternatives = (dev?.node_hello?.agents ?? [])
+      .filter((a) => a.id !== agentId && a.kind !== 'super' && a.kind !== 'server-bot' && a.state !== 'unavailable' && a.state !== 'needs_login')
+      .map((a) => a.id)
+      .slice(0, 5)
+    const remainingMs = Math.max(1_000, cooldownMs - elapsed)
+    const altNote = alternatives.length > 0 ? ` Healthy alternatives on this device: ${alternatives.join(', ')}.` : ''
+    throw new ProtocolError(
+      'E_AGENT_UNAVAILABLE',
+      `executor "${agentId}" recently failed ${String(rec.count)} times at the channel/auth layer (${rec.faultClass}: ${rec.lastError}); circuit breaker active for ${String(Math.ceil(remainingMs / 1_000))}s`,
+      {
+        reason: 'channel_circuit_open',
+        agentId,
+        ...(deviceId ? { deviceId } : {}),
+        fault_class: rec.faultClass,
+        consecutive_faults: rec.count,
+        cooldown_remaining_ms: remainingMs,
+        retryable_with_new_task: false,
+        ...(alternatives.length > 0 ? { healthy_alternatives: alternatives } : {}),
+        hint: `这是执行通道/认证/网关故障，不是业务任务出错。切勿重复新建任务重试；请切换到健康执行器或排查认证/网关后再试。${altNote}`,
+      },
+    )
+  }
+
+  private enrichChannelFaultError(
+    err: unknown,
+    opts: { deviceId?: string | null | undefined; agentId: string; dev?: DevRow | undefined; taskRolledBack?: boolean | undefined },
+  ): unknown {
+    const faultClass = this.recordChannelFault(opts.deviceId, opts.agentId, err)
+    if (!faultClass) return err
+    const alternatives = (opts.dev?.node_hello?.agents ?? [])
+      .filter((a) => a.id !== opts.agentId && a.kind !== 'super' && a.kind !== 'server-bot' && a.state !== 'unavailable' && a.state !== 'needs_login')
+      .map((a) => a.id)
+      .slice(0, 5)
+    const baseDetails = err instanceof ProtocolError && err.details && typeof err.details === 'object' && !Array.isArray(err.details)
+      ? { ...(err.details as Record<string, JsonValue>) }
+      : {}
+    const hint = `${faultClass === 'auth_required' ? '执行器认证失效' : faultClass === 'gateway_error' ? '上游推理网关异常' : '执行通道不可用'}（非任务业务失败）。${opts.taskRolledBack ? '本次未完成的任务已自动回滚，未遗留重复排队任务。' : ''}切勿反复新建任务重试；请切换健康执行器${alternatives.length > 0 ? `（可用：${alternatives.join('、')}）` : ''}或一次性上报/排查通道。`
+    const nextDetails: Record<string, JsonValue> = {
+      ...baseDetails,
+      fault_class: faultClass,
+      retryable_with_new_task: false,
+      ...(opts.taskRolledBack ? { task_rolled_back: true } : {}),
+      ...(alternatives.length > 0 ? { healthy_alternatives: alternatives } : {}),
+      hint,
+    }
+    if (err instanceof ProtocolError) {
+      return new ProtocolError(err.code, err.message, nextDetails)
+    }
+    const msg = err instanceof Error ? err.message : String(err ?? 'executor channel error')
+    return new ProtocolError('E_AGENT_UNAVAILABLE', msg, nextDetails)
   }
 
   private async devices(): Promise<DevRow[]> {
@@ -2946,6 +3074,7 @@ export class ToolRouter {
         ...(a.mode_id !== undefined ? { mode_id: a.mode_id } : {}),
         ...(a.open_mode !== undefined ? { mode: a.open_mode } : {}),
         ...(a.session !== undefined && a.session !== 'new' ? { session: a.session } : {}),
+        ...(a.task !== undefined ? { task: a.task } : {}),
         ...(a.message !== undefined ? { message: a.message } : {}),
         ...(a.model !== undefined ? { model: a.model } : {}),
         ...(a.effort !== undefined ? { effort: a.effort } : {}),
@@ -4142,9 +4271,17 @@ export class ToolRouter {
       if (sess && fromSession) await this.loopCheck(sess.id, fromSession)
       const dispatchDepth = await this.computeNextDispatchDepth(fromSession, scope)
       await this.checkRetryBreaker({ actor: c.actor, sessionId: sess?.id, taskId: a.task })
-      // 6) budget
+      // 6) budget & channel health
       await this.inflightCheck(c.actor)
-      if (!sess && decl && (decl.state === 'unavailable' || decl.state === 'needs_login')) throw new ProtocolError('E_AGENT_UNAVAILABLE', `agent is ${decl.state}`, { state: decl.state })
+      if (!sess && decl && (decl.state === 'unavailable' || decl.state === 'needs_login')) {
+        throw this.enrichChannelFaultError(
+          new ProtocolError('E_AGENT_UNAVAILABLE', `agent is ${decl.state}`, { state: decl.state }),
+          { deviceId, agentId, dev },
+        )
+      }
+      if (!sess) {
+        this.assertChannelHealthy(deviceId, agentId, dev)
+      }
       // model / effort configure the session this call opens; an existing session keeps its own (change it with the user, not silently)
       let pick: { model?: string; effort?: string } = {}
       if (a.model !== undefined || a.effort !== undefined) {
@@ -4269,6 +4406,7 @@ export class ToolRouter {
           mode: 'queue',
           ...(managedProj && bypassReason ? { managed_project_bypass_reason: bypassReason } : {}),
         })
+        this.clearChannelFault(deviceId, agentId)
         if (a.task) await this.d.tasks.bindSession(a.task, sess.id)
         let exemption: Record<string, unknown> | undefined
         const hints: string[] = []
@@ -4324,8 +4462,9 @@ export class ToolRouter {
         }
       } catch (e) {
         if (!(e instanceof ProtocolError && e.code === 'E_OUTCOME_UNKNOWN')) await this.hub.db.query(`DELETE FROM agent_dispatch_receipts WHERE actor=$1 AND request_id=$2 AND completed_at IS NULL`, [c.actor,a.request_id]).catch(() => undefined)
-        if (!(e instanceof ProtocolError && e.code === 'E_INPUT_REJECTED')) await this.d.ledger.outcome(lc, 'failed', intent, e instanceof ProtocolError ? `${e.code}: ${e.message}` : 'internal error', { code: e instanceof ProtocolError ? e.code : 'E_INTERNAL' }).catch(() => undefined)
-        throw e
+        const enriched = this.enrichChannelFaultError(e, { deviceId, agentId, dev })
+        if (!(enriched instanceof ProtocolError && enriched.code === 'E_INPUT_REJECTED')) await this.d.ledger.outcome(lc, 'failed', intent, enriched instanceof ProtocolError ? `${enriched.code}: ${enriched.message}` : 'internal error', { code: enriched instanceof ProtocolError ? enriched.code : 'E_INTERNAL' }).catch(() => undefined)
+        throw enriched
       }
     })
   }
@@ -4786,6 +4925,103 @@ export class ToolRouter {
   private async taskList(c: Ctx, a: { state?: z.infer<typeof TaskStateSchema>; open?: boolean; limit: number }): Promise<Record<string, unknown>> {
     void c
     return { tasks: (await this.d.tasks.list({ state: a.state, open: a.open, limit: a.limit })).map((t) => snake(t) as JsonValue) }
+  }
+
+  private async taskCancelCall(
+    c: Ctx,
+    a: { task?: string; tasks?: string[]; reason?: string; stop_sessions: boolean; request_id?: string },
+  ): Promise<Record<string, unknown>> {
+    return this.idem(c, a.request_id, a, async () => {
+      const scope = await this.requireProjectScope(c.principal)
+      const ids = [...new Set([...(a.task ? [a.task] : []), ...(Array.isArray(a.tasks) ? a.tasks : [])])]
+      if (ids.length === 0) throw new ProtocolError('E_VALIDATION', 'provide task or tasks')
+
+      const cancelled: Array<Record<string, unknown>> = []
+      const stoppedSessions: string[] = []
+      const pendingConfirmations: Array<Record<string, unknown>> = []
+
+      for (const taskId of ids) {
+        const existing = await this.d.tasks.require(taskId)
+        if (scope) {
+          await this.assertTaskInProjectScope(existing, scope)
+          const boundRows = (
+            await this.hub.db.query<{ id: string }>(
+              `SELECT id FROM sessions WHERE (id = ANY($1::text[]) OR task_id = $2) AND kind = 'normal'`,
+              [existing.sessionIds, existing.id],
+            )
+          ).rows
+          if (boundRows.length === 0) {
+            const ownedDevice = existing.deviceId !== undefined && existing.deviceId === scope.deviceId
+            const ownedActor = existing.createdBy === c.actor
+            if (!ownedDevice && !ownedActor) {
+              throw new ProtocolError('E_FORBIDDEN', 'unbound task does not belong to this project scope', {
+                taskId: existing.id,
+                projectId: scope.projectId,
+              })
+            }
+          }
+        }
+        const { task, from, alreadyTerminal } = await this.d.tasks.cancel(existing.id, a.reason ?? 'cancelled')
+        const lc: LedgerCtx = {
+          actor: c.actor,
+          tool: 'task_cancel',
+          taskId: task.id,
+          ...(task.agentId ? { agentId: task.agentId } : {}),
+          ...(task.deviceId ? { deviceId: task.deviceId } : {}),
+          requestId: a.request_id,
+        }
+        const intent = await this.d.ledger.intent(lc, a.reason ?? `cancel ${task.id}`, {
+          from_state: from,
+          already_terminal: alreadyTerminal,
+          ...(scope ? { project_id: scope.projectId } : {}),
+        })
+        await this.d.ledger.outcome(lc, 'stopped', intent, `cancelled from ${from}`)
+
+        if (a.stop_sessions) {
+          const liveSessions = (
+            await this.hub.db.query<SessionRow>(
+              `SELECT * FROM sessions
+                WHERE (id = ANY($1::text[]) OR task_id = $2)
+                  AND kind = 'normal' AND worker = false AND state IN ('running', 'waiting_user', 'queued')`,
+              [task.sessionIds, task.id],
+            )
+          ).rows
+          for (const s of liveSessions) {
+            if (scope && s.id === scope.botSessionId) continue
+            try {
+              const stopRes = await this.agentStop(c, {
+                session: s.id,
+                reason: a.reason ?? `任务 ${task.id} 已撤销`,
+                drop_queue: true,
+              })
+              if (stopRes['confirmation_required'] === true) {
+                pendingConfirmations.push({ session_id: s.id, ...stopRes })
+              } else {
+                stoppedSessions.push(s.id)
+              }
+            } catch {
+              // Best-effort session stop; task itself is already cancelled.
+            }
+          }
+        }
+
+        cancelled.push({
+          task_id: task.id,
+          title: task.title,
+          from_state: from,
+          state: task.state,
+          already_cancelled: alreadyTerminal,
+        })
+      }
+
+      return {
+        ok: true,
+        cancelled_count: cancelled.length,
+        cancelled,
+        ...(stoppedSessions.length > 0 ? { stopped_sessions: stoppedSessions } : {}),
+        ...(pendingConfirmations.length > 0 ? { pending_confirmations: pendingConfirmations } : {}),
+      }
+    })
   }
   private async resolveReviewDocs(rawDocs: Array<string | { path: string; title?: string }> | undefined, singleDocPath?: string): Promise<AcceptanceDocLink[]> {
     const combined: Array<string | { path: string; title?: string }> = [
@@ -5923,6 +6159,7 @@ export class ToolRouter {
     mode_id?: string
     mode?: 'new' | 'resume' | 'attach'
     session?: string
+    task?: string
     message?: string
     model?: string
     effort?: string
@@ -5940,6 +6177,38 @@ export class ToolRouter {
         const activeRow = (await this.hub.db.query<{ id: string; state: string }>(`SELECT id, state FROM sessions WHERE id=$1`, [todo.activeSessionId])).rows[0]
         if (activeRow && activeRow.state !== 'archived') {
           throw new ProtocolError('E_ALREADY_LAUNCHED', 'todo already has an active bound session', { todoId: todo.id, sessionId: activeRow.id })
+        }
+      }
+
+      // Deduplicate against an existing open task bound to this todo (or passed explicitly via `task`):
+      // - if it already has an active non-archived session and mode !== 'attach', block duplicate launch;
+      // - if it is an unbound `queued` task (e.g. from an earlier interrupted attempt), reuse it instead of creating a duplicate.
+      let reusableTask: Awaited<ReturnType<TaskService['get']>>
+      const candidateTaskId = a.task ?? todo.taskId
+      if (candidateTaskId) {
+        const existingTask = await this.d.tasks.get(candidateTaskId)
+        if (a.task && !existingTask) {
+          throw new ProtocolError('E_NOT_FOUND', 'task not found; `task` only accepts an existing tk_* Core task ID', { taskId: a.task })
+        }
+        if (existingTask && !TERMINAL.has(existingTask.state) && existingTask.state !== 'failed') {
+          if (scope) await this.assertTaskInProjectScope(existingTask, scope)
+          const liveTaskSess = (await this.hub.db.query<{ id: string; state: string }>(
+            `SELECT id, state FROM sessions
+              WHERE (id = ANY($1::text[]) OR task_id = $2)
+                AND kind = 'normal' AND worker = false AND state <> 'archived'
+              ORDER BY last_at DESC LIMIT 1`,
+            [existingTask.sessionIds, existingTask.id],
+          )).rows[0]
+          if (liveTaskSess && mode !== 'attach') {
+            throw new ProtocolError('E_ALREADY_LAUNCHED', 'todo already has an active bound task and session', {
+              todoId: todo.id,
+              taskId: existingTask.id,
+              sessionId: liveTaskSess.id,
+            })
+          }
+          if (!liveTaskSess || mode === 'attach') {
+            reusableTask = existingTask
+          }
         }
       }
 
@@ -6075,7 +6344,10 @@ export class ToolRouter {
         decl = resolved.decl
         agentId = decl.id
         if (decl.state === 'unavailable' || decl.state === 'needs_login') {
-          throw new ProtocolError('E_AGENT_UNAVAILABLE', `agent is ${decl.state}`, { state: decl.state })
+          throw this.enrichChannelFaultError(
+            new ProtocolError('E_AGENT_UNAVAILABLE', `agent is ${decl.state}`, { state: decl.state }),
+            { deviceId: dev.id, agentId, dev },
+          )
         }
         sessionId = ''
       }
@@ -6102,6 +6374,15 @@ export class ToolRouter {
         ? this.assertManagedProjectDirectExemption('todo_launch', managedProj, a.bypass_project_bot_reason, customBotId)
         : undefined
 
+      await this.checkRetryBreaker({
+        actor: c.actor,
+        sessionId: mode === 'attach' ? sessionId : a.session,
+        taskId: reusableTask?.id,
+      })
+      if (mode !== 'attach') {
+        this.assertChannelHealthy(dev.id, agentId, dev)
+      }
+
       const matchesProjDefaultAgent = Boolean(proj && (!proj.default_agent_id || agentId === proj.default_agent_id))
       let pick: { model?: string; effort?: string } = {}
       if (a.model !== undefined || a.effort !== undefined) {
@@ -6112,22 +6393,14 @@ export class ToolRouter {
         if (proj.default_effort) pick.effort = proj.default_effort
       }
 
-      const task = await this.d.tasks.create(c.actor, {
-        title: todo.text,
-        goal: todo.notes ?? todo.text,
-        doneWhen: todo.acceptance ?? [],
-        agentId,
-        deviceId: dev.id,
-        origin: 'chief',
-      })
-
+      let resolvedPermission: 'read' | 'write' | 'full' | undefined
+      let resolvedModeId: string | undefined
+      let writes = true
       if (mode !== 'attach') {
-        const cwd = lockedCwd
         const inheritedPermission: 'read' | 'write' | 'full' =
           todo.launch?.writes === false ? 'read' : (proj?.default_permission ?? 'full')
-        const resolvedPermission: 'read' | 'write' | 'full' =
-          resolveRequestedTier(a, inheritedPermission) ?? inheritedPermission
-        const resolvedModeId =
+        resolvedPermission = resolveRequestedTier(a, inheritedPermission) ?? inheritedPermission
+        resolvedModeId =
           a.mode_id ??
           (mode === 'new' &&
           matchesProjDefaultAgent &&
@@ -6135,28 +6408,31 @@ export class ToolRouter {
           resolvedPermission === proj.default_permission
             ? proj.default_mode_id
             : undefined)
-        const writes = resolvedPermission !== 'read'
+        writes = resolvedPermission !== 'read'
         if (resolvedPermission === 'full') await this.needEffectiveTier(scope, dev.id, 'act', 'a full-access (no approval prompts) session', agentId)
-        const opened = await this.hub.openSession({
-          deviceId: dev.id,
-          agentId,
-          mode: mode === 'resume' ? 'resume' : 'new',
-          ...(cwd ? { cwd } : {}),
-          ...(proj ? { projectId: proj.id } : {}),
-          title: `☑ ${todo.text}`.slice(0, 40),
-          writes,
-          permissionMode: resolvedPermission,
-          ...(resolvedModeId !== undefined ? { modeId: resolvedModeId, ...(resolvedModeId === 'plan' ? { planMode: true } : {}) } : {}),
-          taskId: task.id,
-          ...(resumeEngineRef ? { engineRef: resumeEngineRef } : {}),
-          ...pick,
-          startedBy: 'chief',
-        })
-        sessionId = opened.session.id
-      } else {
-        await this.hub.db.query(`UPDATE sessions SET task_id = COALESCE(task_id, $2) WHERE id = $1`, [sessionId, task.id])
       }
 
+      const taskOrigin: 'chief' | 'bot' = scope || customBotId ? 'bot' : 'chief'
+      const replyTo: 'chief' | 'bot' = scope || customBotId ? 'bot' : 'chief'
+      let fromSession: string | undefined = scope?.botSessionId ?? undefined
+      if (!fromSession && customBotId) {
+        const own = (await this.hub.db.query<{ id: string }>(
+          `SELECT id FROM sessions WHERE agent_id=$1 AND state<>'archived' AND privacy='normal' AND worker=false ORDER BY last_at DESC LIMIT 1`,
+          [customBotId],
+        )).rows[0]
+        if (own) fromSession = own.id
+      }
+      if (!fromSession && replyTo === 'chief') {
+        const chiefs = (await this.hub.db.query<{ id: string }>(
+          `SELECT s.id FROM sessions s JOIN devices d ON d.id=s.device_id
+            WHERE s.state<>'archived' AND s.privacy='normal'
+              AND EXISTS (SELECT 1 FROM jsonb_array_elements(d.node_hello->'agents') ag WHERE ag->>'id'=s.agent_id AND ag->>'kind'='super')
+            ORDER BY s.last_at DESC LIMIT 2`,
+        )).rows
+        if (chiefs.length === 1) fromSession = chiefs[0]!.id
+      }
+      const dispatchDepth = await this.computeNextDispatchDepth(fromSession, scope)
+      const receiptRequestId = a.request_id ?? `todo_${newId('req')}`
       const defaultPromptParts = [
         `请完成以下待办（来自 ${doc.path}，id=${todo.id}）：`,
         `- 任务：${todo.text}`,
@@ -6166,100 +6442,205 @@ export class ToolRouter {
         ...(todo.links?.length ? [`- 关联文档：${todo.links.map((l) => `[[${l}]]`).join(' ')}`] : []),
       ]
       const promptText = a.message?.trim() ? a.message : defaultPromptParts.join('\n')
-      const cmid = a.request_id
-        ? 'chief:todo:' + createHash('sha256').update(c.actor + '\0' + a.request_id).digest('hex').slice(0, 36)
-        : undefined
-      const delivered = await this.hub.deliver(sessionId, {
-        text: promptText,
-        when: 'after_turn',
-        ...(cmid ? { clientMessageId: cmid } : {}),
-        origin: { kind: 'automation', source: 'chief' },
+      const lc: LedgerCtx = {
+        actor: c.actor,
+        tool: 'agent_send',
+        ...(sessionId ? { sessionId } : {}),
+        agentId,
+        deviceId: dev.id,
+        requestId: receiptRequestId,
+        ...(reusableTask ? { taskId: reusableTask.id } : {}),
+        ...(fromSession ? { fromSession } : {}),
+      }
+      const intent = await this.d.ledger.intent(lc, promptText, {
+        todo_id: todo.id,
+        mode,
+        reply_to: replyTo,
+        dispatch_depth: dispatchDepth,
+        ...(proj ? { project_id: proj.id } : {}),
       })
-      if (delivered.landed === 'rejected') {
-        throw new ProtocolError('E_INPUT_REJECTED', delivered.reason ?? 'runtime refused todo prompt', { code: delivered.code ?? null })
-      }
-      await this.d.tasks.bindSession(task.id, sessionId)
 
-      const launchDocDeps = {
-        db: this.hub.db,
-        emit: timelineSink(this.hub.store),
-        ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}),
-        now: this.now,
-      }
-      let committed: Awaited<ReturnType<typeof commit>> | undefined
-      for (let attempt = 0; attempt < 5; attempt++) {
-        const latestDoc = attempt === 0 ? doc : await getDoc(this.hub.db, doc.path)
-        if (!latestDoc) {
-          throw new ProtocolError('E_DOC_NOT_FOUND', `todo document "${doc.path}" no longer exists`, { path: doc.path, todoId: todo.id })
-        }
-        const latestTodo = attempt === 0 ? todo : parseTodos(latestDoc.path, latestDoc.body).find((t) => t.id === todo.id)
-        if (!latestTodo) {
-          throw new ProtocolError('E_TODO_NOT_FOUND', `todo "${todo.id}" not found in "${doc.path}"`, { path: doc.path, todoId: todo.id })
-        }
-        const nextSessionIds = [...new Set([...(latestTodo.sessionIds ?? []), sessionId])]
-        const nextBody = applyTodoPatch(
-          latestDoc.body,
-          todo.id,
-          { state: 'running', taskId: task.id, activeSessionId: sessionId, sessionIds: nextSessionIds },
-          { docPath: latestDoc.path, lang: latestDoc.lang },
-        )
-        const res = await commit({
-          session: SYSTEM_SESSION,
-          lang: latestDoc.lang,
-          source: 'human',
-          description: `todo_launch ${todo.id}`,
-          writes: [{ path: latestDoc.path, body: nextBody, base_revision: latestDoc.revision }],
-        }, launchDocDeps)
-        if (res.ok) {
-          committed = res
-          break
-        }
-        if (res.code === 'E_CONFLICT' && attempt + 1 < 5) continue
-        throw new ProtocolError(res.code as ErrorCode, `todo_launch failed to update ${doc.path}: ${res.code}`, { issues: res.issues as unknown as JsonValue })
-      }
-      if (!committed || !committed.ok) {
-        throw new ProtocolError('E_CONFLICT', `todo_launch failed to update ${doc.path}: E_CONFLICT`)
-      }
-      if (this.hub.vault?.readMirrored) {
-        const hasBoundTask = (body: string | null | undefined): boolean =>
-          typeof body === 'string' && parseTodos(doc.path, body).some((t) => t.id === todo.id && t.taskId === task.id && t.activeSessionId === sessionId)
-        let mirrored = await this.hub.vault.readMirrored(doc.path)
-        if (!hasBoundTask(mirrored.body)) {
-          await this.hub.vault.syncFromDb?.([doc.path])
-          mirrored = await this.hub.vault.readMirrored(doc.path)
-        }
-        if (!hasBoundTask(mirrored.body)) {
-          throw new ProtocolError('E_CONFLICT', `todo_launch could not confirm updated todo "${todo.id}" on Vault disk`, {
-            path: doc.path,
-            todoId: todo.id,
-            ...(mirrored.issue ? { vaultIssue: mirrored.issue as unknown as JsonValue } : {}),
+      let task: Awaited<ReturnType<TaskService['create']>> | undefined
+      let createdFreshTask = false
+      let openedFreshSessionId: string | undefined
+      let deliveryLanded = false
+
+      try {
+        // Open session BEFORE inserting a new Core task so connection/auth failures never leave orphan queued tasks!
+        if (mode !== 'attach') {
+          const opened = await this.hub.openSession({
+            deviceId: dev.id,
+            agentId,
+            mode: mode === 'resume' ? 'resume' : 'new',
+            ...(lockedCwd ? { cwd: lockedCwd } : {}),
+            ...(proj ? { projectId: proj.id } : {}),
+            title: `☑ ${todo.text}`.slice(0, 40),
+            writes,
+            permissionMode: resolvedPermission ?? 'full',
+            ...(resolvedModeId !== undefined ? { modeId: resolvedModeId, ...(resolvedModeId === 'plan' ? { planMode: true } : {}) } : {}),
+            ...(reusableTask ? { taskId: reusableTask.id } : {}),
+            ...(resumeEngineRef ? { engineRef: resumeEngineRef } : {}),
+            ...pick,
+            startedBy: 'chief',
           })
+          sessionId = opened.session.id
+          openedFreshSessionId = sessionId
+          lc.sessionId = sessionId
         }
-      }
 
-      const exemption = managedProj && bypassReason
-        ? await this.recordManagedProjectBypass(c.actor, managedProj, {
-            tool: 'todo_launch',
-            reason: bypassReason,
-            sessionId,
+        if (reusableTask) {
+          task = reusableTask
+        } else {
+          task = await this.d.tasks.create(c.actor, {
+            title: todo.text,
+            goal: todo.notes ?? todo.text,
+            doneWhen: todo.acceptance ?? [],
             agentId,
             deviceId: dev.id,
-            requestId: a.request_id,
-            taskId: task.id,
-            todoId: todo.id,
+            origin: taskOrigin,
           })
-        : undefined
+          createdFreshTask = true
+        }
+        lc.taskId = task.id
+        await this.hub.db.query(`UPDATE sessions SET task_id = COALESCE(task_id, $2) WHERE id = $1`, [sessionId, task.id])
 
-      return {
-        ok: true,
-        todo_id: todo.id,
-        doc_path: doc.path,
-        session_id: sessionId,
-        task_id: task.id,
-        queued: delivered.queued,
-        landed: delivered.landed,
-        ...(exemption ? { exemption } : {}),
-        ...(committed.changeset_id ? { changeset_id: committed.changeset_id } : {}),
+        const cmid = 'chief:todo:' + createHash('sha256').update(c.actor + '\0' + receiptRequestId).digest('hex').slice(0, 36)
+        const inputId = '00000000-0000-4000-8000-' + createHash('sha256').update(cmid).digest('hex').slice(0, 12)
+        await this.hub.db.query(
+          `INSERT INTO agent_dispatch_receipts(actor,request_id,session_id,input_id,from_session,reply_to,project_id,dispatch_depth,agent_id,device_id,task_id,intent_id,created_at)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT DO NOTHING`,
+          [c.actor, receiptRequestId, sessionId, inputId, fromSession ?? null, replyTo, proj?.id ?? scope?.projectId ?? null, dispatchDepth, agentId, dev.id, task.id, intent, this.now()],
+        )
+
+        const delivered = await this.hub.deliver(sessionId, {
+          text: promptText,
+          when: 'after_turn',
+          inputId,
+          clientMessageId: cmid,
+          origin: { kind: 'automation', source: scope ? 'project_bot' : (customBotId ? 'bot' : 'chief') },
+        })
+        if (delivered.landed === 'rejected') {
+          throw new ProtocolError('E_INPUT_REJECTED', delivered.reason ?? 'runtime refused todo prompt', { code: delivered.code ?? null })
+        }
+        deliveryLanded = true
+        this.clearChannelFault(dev.id, agentId)
+        await this.d.tasks.bindSession(task.id, sessionId)
+        await this.d.ledger.outcome(lc, 'delivered', intent, `landed: ${delivered.landed}`, {
+          landed: delivered.landed,
+          input_id: delivered.inputId,
+          todo_id: todo.id,
+          task_id: task.id,
+        })
+
+        const launchDocDeps = {
+          db: this.hub.db,
+          emit: timelineSink(this.hub.store),
+          ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}),
+          now: this.now,
+        }
+        let committed: Awaited<ReturnType<typeof commit>> | undefined
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const latestDoc = attempt === 0 ? doc : await getDoc(this.hub.db, doc.path)
+          if (!latestDoc) {
+            throw new ProtocolError('E_DOC_NOT_FOUND', `todo document "${doc.path}" no longer exists`, { path: doc.path, todoId: todo.id })
+          }
+          const latestTodo = attempt === 0 ? todo : parseTodos(latestDoc.path, latestDoc.body).find((t) => t.id === todo.id)
+          if (!latestTodo) {
+            throw new ProtocolError('E_TODO_NOT_FOUND', `todo "${todo.id}" not found in "${doc.path}"`, { path: doc.path, todoId: todo.id })
+          }
+          const nextSessionIds = [...new Set([...(latestTodo.sessionIds ?? []), sessionId])]
+          const nextBody = applyTodoPatch(
+            latestDoc.body,
+            todo.id,
+            { state: 'running', taskId: task.id, activeSessionId: sessionId, sessionIds: nextSessionIds },
+            { docPath: latestDoc.path, lang: latestDoc.lang },
+          )
+          const res = await commit({
+            session: SYSTEM_SESSION,
+            lang: latestDoc.lang,
+            source: 'human',
+            description: `todo_launch ${todo.id}`,
+            writes: [{ path: latestDoc.path, body: nextBody, base_revision: latestDoc.revision }],
+          }, launchDocDeps)
+          if (res.ok) {
+            committed = res
+            break
+          }
+          if (res.code === 'E_CONFLICT' && attempt + 1 < 5) continue
+          throw new ProtocolError(res.code as ErrorCode, `todo_launch failed to update ${doc.path}: ${res.code}`, { issues: res.issues as unknown as JsonValue })
+        }
+        if (!committed || !committed.ok) {
+          throw new ProtocolError('E_CONFLICT', `todo_launch failed to update ${doc.path}: E_CONFLICT`)
+        }
+        if (this.hub.vault?.readMirrored) {
+          const hasBoundTask = (body: string | null | undefined): boolean =>
+            typeof body === 'string' && parseTodos(doc.path, body).some((t) => t.id === todo.id && t.taskId === task!.id && t.activeSessionId === sessionId)
+          let mirrored = await this.hub.vault.readMirrored(doc.path)
+          if (!hasBoundTask(mirrored.body)) {
+            await this.hub.vault.syncFromDb?.([doc.path])
+            mirrored = await this.hub.vault.readMirrored(doc.path)
+          }
+          if (!hasBoundTask(mirrored.body)) {
+            throw new ProtocolError('E_CONFLICT', `todo_launch could not confirm updated todo "${todo.id}" on Vault disk`, {
+              path: doc.path,
+              todoId: todo.id,
+              ...(mirrored.issue ? { vaultIssue: mirrored.issue as unknown as JsonValue } : {}),
+            })
+          }
+        }
+
+        const exemption = managedProj && bypassReason
+          ? await this.recordManagedProjectBypass(c.actor, managedProj, {
+              tool: 'todo_launch',
+              reason: bypassReason,
+              sessionId,
+              agentId,
+              deviceId: dev.id,
+              requestId: a.request_id,
+              taskId: task.id,
+              todoId: todo.id,
+            })
+          : undefined
+
+        return {
+          ok: true,
+          todo_id: todo.id,
+          doc_path: doc.path,
+          session_id: sessionId,
+          task_id: task.id,
+          task_reused: !createdFreshTask,
+          reply_to: replyTo,
+          queued: delivered.queued,
+          landed: delivered.landed,
+          ...(exemption ? { exemption } : {}),
+          ...(committed.changeset_id ? { changeset_id: committed.changeset_id } : {}),
+        }
+      } catch (e) {
+        let taskRolledBack = false
+        if (!deliveryLanded) {
+          if (!(e instanceof ProtocolError && e.code === 'E_OUTCOME_UNKNOWN')) {
+            await this.hub.db.query(
+              `DELETE FROM agent_dispatch_receipts WHERE actor=$1 AND request_id=$2 AND completed_at IS NULL`,
+              [c.actor, receiptRequestId],
+            ).catch(() => undefined)
+          }
+          if (createdFreshTask && task) {
+            await this.d.tasks.cancel(task.id, 'dispatch_failed_rollback').catch(() => undefined)
+            taskRolledBack = true
+          }
+          if (openedFreshSessionId) {
+            await this.hub.archiveSession(openedFreshSessionId).catch(() => undefined)
+          }
+        }
+        const enriched = this.enrichChannelFaultError(e, { deviceId: dev.id, agentId, dev, taskRolledBack })
+        await this.d.ledger.outcome(
+          lc,
+          'failed',
+          intent,
+          enriched instanceof ProtocolError ? `${enriched.code}: ${enriched.message}` : 'internal error',
+          { code: enriched instanceof ProtocolError ? enriched.code : 'E_INTERNAL', todo_id: todo.id, task_rolled_back: taskRolledBack },
+        ).catch(() => undefined)
+        throw enriched
       }
     })
   }
@@ -7294,6 +7675,49 @@ export class ToolRouter {
         ? await this.hub.botOrg.resolveSupervisorWakeTarget(scope.botAgentId).catch(() => null)
         : null
       const now = this.now()
+
+      // Subject deduplication within 5 minutes for the same (projectId, supervisorTarget, normalized subject)
+      // so repeated escalations on the same issue collapse instead of bombing the supervisor.
+      const normalizedSubject = a.subject.trim().toLowerCase().replace(/\s+/g, ' ')
+      if (this.hub.wakes && normalizedSubject !== '') {
+        const dupWake = (await this.hub.db.query<{ id: number }>(
+          `SELECT id FROM chief_wakes
+            WHERE kind = 'project_escalation'
+              AND status <> 'dropped'
+              AND created_at >= $1
+              AND payload->>'projectId' = $2
+              AND target_agent_id IS NOT DISTINCT FROM $3
+              AND lower(regexp_replace(trim(COALESCE(payload->>'subject', '')), '\\s+', ' ', 'g')) = $4
+            ORDER BY id DESC
+            LIMIT 1`,
+          [now - 5 * 60_000, scope.projectId, supervisorTarget, normalizedSubject],
+        )).rows[0]
+        if (dupWake) {
+          return {
+            ok: true,
+            deduplicated: true,
+            project_id: scope.projectId,
+            routed_to: supervisorTarget ?? 'chief',
+            wake_enqueued: false,
+            existing_wake_id: Number(dupWake.id),
+            wake_skipped_reason: 'duplicate',
+          }
+        }
+      }
+
+      // Link any in-flight Chief project_dispatch on this Project Bot session so `deliverReceipts` suppresses
+      // the redundant `turn_done` wake when this turn finishes (eliminates same-turn dual wake).
+      let inFlightDispatchRequestId: string | undefined
+      if (supervisorTarget === null && scope.botSessionId) {
+        const inflight = (await this.hub.db.query<{ request_id: string }>(
+          `SELECT request_id FROM agent_dispatch_receipts
+            WHERE session_id = $1 AND reply_to = 'chief' AND completed_at IS NULL
+            ORDER BY created_at DESC LIMIT 1`,
+          [scope.botSessionId],
+        )).rows[0]
+        if (inflight) inFlightDispatchRequestId = inflight.request_id
+      }
+
       await this.hub.db.query(
         `INSERT INTO chief_notices(id, from_agent, kind, subject, text, refs, created_at, read_at) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)`,
         [
@@ -7318,7 +7742,9 @@ export class ToolRouter {
       ].join('\n')
 
       const urgency = a.urgency ?? 'normal'
-      const wakePriority = a.kind === 'blocker' || urgency === 'urgent' ? 82 : 70
+      // Only explicit `urgency === 'urgent'` (>= 80) penetrates the per-project 60s cooldown;
+      // routine `blocker` keeps elevated priority (75) without bypassing cooldown.
+      const wakePriority = urgency === 'urgent' ? 82 : (a.kind === 'blocker' ? 75 : 70)
 
       const wakeResult = this.hub.wakes
         ? await this.hub.wakes.enqueueWithResult({
@@ -7337,6 +7763,7 @@ export class ToolRouter {
               subject: a.subject,
               noticeId,
               routedTo: supervisorTarget ?? 'chief',
+              ...(inFlightDispatchRequestId ? { inFlightDispatchRequestId } : {}),
               ...(a.task ? { taskId: a.task } : {}),
               ...(a.session ? { sessionId: a.session } : {}),
             },
@@ -7390,7 +7817,7 @@ export class ToolRouter {
     })
   }
 
-  private async projectDispatchCall(c: Ctx, a: { project?: string; project_id?: string; goal: string; done_when: string[]; context?: string; task?: string; candidate?: string; candidates?: string[]; reply_to: 'chief' | 'user'; attachments?: OutboundAttachmentInput[]; permission?: 'read' | 'write' | 'full'; mode_id?: string; request_id: string }): Promise<Record<string, unknown>> {
+  private async projectDispatchCall(c: Ctx, a: { project?: string; project_id?: string; goal: string; done_when: string[]; context?: string; task?: string; candidate?: string; candidates?: string[]; reply_to: 'chief' | 'user' | 'none'; attachments?: OutboundAttachmentInput[]; permission?: 'read' | 'write' | 'full'; mode_id?: string; request_id: string }): Promise<Record<string, unknown>> {
     const customBotId = this.customSubordinateBotIdOf(c.principal, c)
     if (customBotId === undefined) {
       this.assertChiefOnly(c.principal, 'project_dispatch', c)
@@ -7515,6 +7942,11 @@ export class ToolRouter {
         maxChars: 1_500,
       })
 
+      const replyModeNotice = a.reply_to === 'none'
+        ? '[单向同步 · 无需回复总管] 本消息仅为同步指令或背景更新：请直接落实到项目文档/状态或按要求执行，无需调用 project_escalate 或回复确认消息；仅在出现新的实质性阻塞需要上级/用户拍板时再上报。'
+        : a.reply_to === 'chief'
+          ? '[回执提示] 你本轮的最终回复会自动作为回执返回上级；严禁在同一回合内再调用 project_escalate 重复上抛同一事项。'
+          : undefined
       const text = [
         `[Anywhere 转发任务 · ${proj.name} (${proj.id})]`,
         ...(deviceTier === 'read' ? ['[权限提示] 绑定设备当前为只读（tier=read），仅可查询项目会话、维护项目文档/待办或通过 proposal_create 提交审批提案，不可直接派发执行会话。'] : []),
@@ -7528,6 +7960,7 @@ export class ToolRouter {
         ...(a.permission !== undefined || a.mode_id !== undefined
           ? [`权限要求：开执行会话时请传入${a.permission !== undefined ? ` permission="${a.permission}"` : ''}${a.mode_id !== undefined ? ` mode_id="${a.mode_id}"` : ''}（full = 免审批；各 Agent 原生模式见 docs/backend/permission-modes.md）。`]
           : []),
+        ...(replyModeNotice ? [replyModeNotice] : []),
       ].join('\n\n')
 
       const resolvedAttachments = await this.resolveOutboundAttachments(a.attachments, {
@@ -7558,11 +7991,13 @@ export class ToolRouter {
       try {
         const cmid = 'chief:prj:' + createHash('sha256').update(c.actor + '\0' + a.request_id).digest('hex').slice(0, 36)
         const inputId = '00000000-0000-4000-8000-' + createHash('sha256').update(cmid).digest('hex').slice(0, 12)
-        await this.hub.db.query(
-          `INSERT INTO agent_dispatch_receipts(actor,request_id,session_id,input_id,from_session,reply_to,project_id,dispatch_depth,agent_id,device_id,task_id,intent_id,created_at)
-           VALUES($1,$2,$3,$4,$5,$6,$7,1,$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING`,
-          [c.actor, a.request_id, botSessionId, inputId, fromSession ?? null, a.reply_to, proj.id, botAgentId, proj.bot_device_id ?? proj.device_id, a.task ?? null, intent, this.now()],
-        )
+        if (a.reply_to !== 'none') {
+          await this.hub.db.query(
+            `INSERT INTO agent_dispatch_receipts(actor,request_id,session_id,input_id,from_session,reply_to,project_id,dispatch_depth,agent_id,device_id,task_id,intent_id,created_at)
+             VALUES($1,$2,$3,$4,$5,$6,$7,1,$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING`,
+            [c.actor, a.request_id, botSessionId, inputId, fromSession ?? null, a.reply_to, proj.id, botAgentId, proj.bot_device_id ?? proj.device_id, a.task ?? null, intent, this.now()],
+          )
+        }
         const dispatchPreview = `[${proj.name}] ${a.goal.replace(/\s+/g, ' ').trim()}`.slice(0, 180)
         const res = await this.hub.deliver(botSessionId, {
           text,

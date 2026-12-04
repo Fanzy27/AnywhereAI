@@ -1,12 +1,29 @@
 /**
- * Pure Orca Right Sidebar for ALL agents (DSH, Chief, Claude, Codex, 17 ACP).
+ * Unified Multi-Tab Right Sidebar for ALL agents (DSH, Chief, Claude, Codex, 17 ACP) & Inbox.
  *
- * Adapted from Orca (MIT, Lovecast Inc.) right-sidebar/RightSidebar & activity-bar/right-sidebar-top-activity-bar:
- * ONE clean top activity bar integrated into the frameless window titlebar slot (Explorer / Changes / Subagents /
- * Terminal / Browser), zero duplicate tab bars, zero legacy DSH Start/WindowBar dock.
+ * Scheme B (Changes integrated inside Files, no permanent pinned Changes tab):
+ * - Single top pill tab strip integrated into the frameless window titlebar slot (`panelTabs`) + `+` button.
+ * - Every opened view (Files / File preview / Changes / Terminal / Browser / Subagents / New Tab) is
+ *   a top-level tab; eliminates nested secondary pill bars in both Files and Browser.
+ * - Clicking `+` opens a lightweight Launcher tab with a smart omnibox (file search / `/path` / URL)
+ *   and quick-launch cards to choose what to open inside that tab.
+ * - Keeps mounted Terminal PTYs and native Electron Browser WebContentsViews alive while their tabs stay open.
  */
-import { Files, GitBranch, Maximize2, Minimize2, TerminalSquare, type LucideIcon } from 'lucide-react'
-import { Bot, Globe } from '../../ui/icons'
+import {
+  AlertCircle,
+  Files,
+  FolderSearch,
+  GitBranch,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  PackageCheck,
+  Plus,
+  Search,
+  Sparkles,
+  TerminalSquare,
+} from 'lucide-react'
+import { Bot, Globe, X } from '../../ui/icons'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useWindowBarPanel, WindowBarContent } from '../../shell/WindowBar'
 import { useActivePage } from '../../lib/active'
@@ -14,45 +31,457 @@ import { useT } from '../../lib/i18n'
 import { IconButton, cx } from '../../ui'
 import type { PageProps } from '../../App'
 import type { AgentEvent } from '../../lib/agentEvents'
-import { entryStatus } from './model'
-import { ChangesTab } from './ChangesTab'
+import { baseName, entryStatus, type FileOpenRequest } from './model'
+import { FileTypeIcon } from './fileIcons'
 import { FilesTab } from './FilesTab'
 import { SubagentsTab } from './SubagentsTab'
-import { BrowserWorkspace } from './BrowserWorkspace'
-import { activeBrowserTabCount } from './browserTabs'
-import { readSessionBrowserTabs } from './fileSessionStore'
+import { BrowserTab, type BrowserTabStateUpdate } from './BrowserTab'
+import { browserTabLabel, sanitizeBrowserUrl } from './browserTabs'
+import {
+  readSessionBrowserTabs,
+  readSessionInspectorUi,
+  readSessionWorkspaceTabs,
+  writeSessionWorkspaceTabs,
+} from './fileSessionStore'
 import { TerminalTab } from './TerminalTab'
-import type { InspectorStore, InspectorTab } from './useInspector'
+import { openFileKey, type InspectorStore, type InspectorTab } from './useInspector'
+import {
+  MAX_WORKSPACE_TABS,
+  addLauncherTab,
+  canFileGoBack,
+  canFileGoForward,
+  closeWorkspaceTab,
+  convertTabTo,
+  currentFileEntry,
+  inspectorTabOf,
+  openBrowserWorkspaceTab,
+  openChangesWorkspaceTab,
+  openFileWorkspaceTab,
+  openFilesHubWorkspaceTab,
+  openSingletonWorkspaceTab,
+  pruneClosedFileFromWorkspaceTabs,
+  pushFileTabEntry,
+  sanitizeWorkspaceTabs,
+  selectWorkspaceTab,
+  setFileTabTreeOpen,
+  stepFileTabHistory,
+  updateBrowserWorkspaceTab,
+  type FileHistoryEntry,
+  type WorkspaceTab,
+  type WorkspaceTabsState,
+} from './workspaceTabs'
 import './workbench.css'
 
-interface ActivitySpec {
-  id: InspectorTab
-  icon: LucideIcon
-  labelKey: string
-  shortcut?: string
+const ALL_TABS: readonly InspectorTab[] = ['files', 'changes', 'subagents', 'terminal', 'browser']
+const URL_HINT_RE = /^(?:https?:\/\/|localhost(?::\d+)?(?:\/|$)|127\.0\.0\.1(?::\d+)?(?:\/|$)|(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:\/|$))/i
+
+function looksLikePath(raw: string): boolean {
+  const s = raw.trim()
+  return s.startsWith('/') || s.startsWith('~') || s.startsWith('./') || s.startsWith('../')
 }
 
-const ACTIVITIES: readonly ActivitySpec[] = [
-  { id: 'files', icon: Files, labelKey: 'wb.act.explorer', shortcut: '⌘P' },
-  { id: 'changes', icon: GitBranch, labelKey: 'wb.tabs.changes' },
-  { id: 'subagents', icon: Bot, labelKey: 'insp.tab.subagents' },
-  { id: 'terminal', icon: TerminalSquare, labelKey: 'wb.tabs.terminal', shortcut: '⌃`' },
-  { id: 'browser', icon: Globe, labelKey: 'wb.tabs.browser', shortcut: '⌘T' },
-]
+function looksLikeUrl(raw: string): string | null {
+  const s = raw.trim()
+  if (!s || looksLikePath(s) || !URL_HINT_RE.test(s)) return null
+  return sanitizeBrowserUrl(s)
+}
+
+function hydrateSessionWorkspace(
+  store: InspectorStore,
+  sessionId: string,
+  allowedTabs: readonly InspectorTab[],
+): WorkspaceTabsState {
+  const saved = readSessionWorkspaceTabs(store.cacheKey)
+  const activeFile = store.activePath
+    ? store.files.find((f) => openFileKey(f) === store.activePath)
+    : undefined
+  const legacyBrowser = readSessionBrowserTabs(store.cacheKey)?.tabs
+  return sanitizeWorkspaceTabs(saved, {
+    sessionId,
+    initialTab: store.tab,
+    allowedTabs,
+    activeFile: activeFile
+      ? { fileKey: openFileKey(activeFile), path: activeFile.path, ...(activeFile.title ? { title: activeFile.title } : {}) }
+      : null,
+    legacyBrowserTabs: legacyBrowser,
+  })
+}
+
+interface WorkspaceLauncherProps {
+  store: InspectorStore
+  cwd?: string
+  allowFiles: boolean
+  allowChanges: boolean
+  allowTerminal: boolean
+  allowBrowser: boolean
+  allowSubagents: boolean
+  runningSubagents: number
+  focusTick: number
+  onPickFiles: (opts?: { treeOpen?: boolean }) => void
+  onPickTerminal: () => void
+  onPickBrowser: (url?: string) => void
+  onPickSubagents: () => void
+  onPickFile: (req: FileOpenRequest) => void
+  onPickPresented: (keyOrPath: string) => void
+  onJumpPath: (path: string) => void
+}
+
+function WorkspaceLauncher({
+  store,
+  cwd,
+  allowFiles,
+  allowChanges,
+  allowTerminal,
+  allowBrowser,
+  allowSubagents,
+  runningSubagents,
+  focusTick,
+  onPickFiles,
+  onPickTerminal,
+  onPickBrowser,
+  onPickSubagents,
+  onPickFile,
+  onPickPresented,
+  onJumpPath,
+}: WorkspaceLauncherProps) {
+  const t = useT()
+  const [query, setQuery] = useState('')
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => {
+      inputRef.current?.focus()
+    })
+    return () => window.cancelAnimationFrame(frame)
+  }, [focusTick])
+
+  const trimmed = query.trim()
+  const urlCandidate = allowBrowser ? looksLikeUrl(trimmed) : null
+  const isPath = allowFiles && looksLikePath(trimmed)
+
+  const latestPresented = useMemo(() => {
+    const byKey = new Map<string, (typeof store.presented)[number]>()
+    for (const item of store.presented) {
+      const k = openFileKey(item)
+      const prev = byKey.get(k)
+      if (!prev || item.at >= prev.at) byKey.set(k, item)
+    }
+    return [...byKey.values()]
+  }, [store.presented])
+
+  const omniboxFiles = useMemo(() => {
+    if (!trimmed || !allowFiles) return []
+    const q = trimmed.toLowerCase()
+    const out: Array<{ key: string; path: string; name: string; hint: string; presentedKey?: string; status?: 'A' | 'M' }> = []
+    const seen = new Set<string>()
+    const add = (item: (typeof out)[number]) => {
+      if (seen.has(item.key)) return
+      seen.add(item.key)
+      out.push(item)
+    }
+    const relOf = (p: string) => {
+      const cleanRoot = cwd && cwd !== '.' ? cwd.replace(/\/+$/, '') : ''
+      return cleanRoot && p.startsWith(`${cleanRoot}/`) ? p.slice(cleanRoot.length + 1) : p
+    }
+    for (const p of latestPresented) {
+      const name = p.title?.trim() || baseName(p.path)
+      if (name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q)) {
+        add({ key: `pres:${openFileKey(p)}`, path: p.path, name, hint: relOf(p.path), presentedKey: openFileKey(p) })
+      }
+    }
+    for (const f of store.files) {
+      const name = f.title?.trim() || baseName(f.path)
+      if (name.toLowerCase().includes(q) || f.path.toLowerCase().includes(q)) {
+        add({ key: `file:${f.path}`, path: f.path, name, hint: relOf(f.path) })
+      }
+    }
+    for (const c of store.changes) {
+      const name = baseName(c.path)
+      if (name.toLowerCase().includes(q) || c.path.toLowerCase().includes(q)) {
+        add({ key: `file:${c.path}`, path: c.path, name, hint: relOf(c.path), status: c.isNew ? 'A' : 'M' })
+      }
+    }
+    const dirCache = readSessionInspectorUi(store.cacheKey).explorer?.dirCache
+    if (dirCache) {
+      for (const [dir, entry] of Object.entries(dirCache)) {
+        for (const item of entry.entries) {
+          if (item.kind !== 'file') continue
+          const full = dir && dir !== '.' ? (dir.endsWith('/') ? `${dir}${item.name}` : `${dir}/${item.name}`) : item.name
+          if (item.name.toLowerCase().includes(q) || full.toLowerCase().includes(q)) {
+            add({ key: `file:${full}`, path: full, name: item.name, hint: relOf(full) })
+          }
+          if (out.length >= 8) break
+        }
+        if (out.length >= 8) break
+      }
+    }
+    return out.slice(0, 8)
+  }, [trimmed, allowFiles, cwd, latestPresented, store.files, store.changes, store.cacheKey])
+
+  const quickJumpItems = useMemo(() => {
+    if (!allowFiles) return []
+    const out: Array<{ key: string; path: string; name: string; hint: string; isDelivered?: boolean; presentedKey?: string; status?: 'A' | 'M' }> = []
+    const seen = new Set<string>()
+    const relOf = (p: string) => {
+      const cleanRoot = cwd && cwd !== '.' ? cwd.replace(/\/+$/, '') : ''
+      return cleanRoot && p.startsWith(`${cleanRoot}/`) ? p.slice(cleanRoot.length + 1) : p
+    }
+    for (const p of latestPresented.slice(0, 3)) {
+      const k = openFileKey(p)
+      if (seen.has(p.path)) continue
+      seen.add(p.path)
+      out.push({ key: `pres:${k}`, path: p.path, name: p.title?.trim() || baseName(p.path), hint: relOf(p.path), isDelivered: true, presentedKey: k })
+    }
+    for (const f of [...store.files].sort((a, b) => b.at - a.at)) {
+      if (seen.has(f.path)) continue
+      seen.add(f.path)
+      out.push({ key: `file:${openFileKey(f)}`, path: f.path, name: f.title?.trim() || baseName(f.path), hint: relOf(f.path) })
+      if (out.length >= 5) break
+    }
+    for (const c of store.changes) {
+      if (seen.has(c.path) || out.length >= 5) continue
+      seen.add(c.path)
+      out.push({ key: `chg:${c.path}`, path: c.path, name: baseName(c.path), hint: relOf(c.path), status: c.isNew ? 'A' : 'M' })
+    }
+    return out
+  }, [allowFiles, cwd, latestPresented, store.files, store.changes])
+
+  const handleSubmit = (ev: React.FormEvent) => {
+    ev.preventDefault()
+    if (!trimmed) return
+    if (urlCandidate) {
+      onPickBrowser(urlCandidate)
+      return
+    }
+    if (isPath) {
+      onJumpPath(trimmed)
+      return
+    }
+    const first = omniboxFiles[0]
+    if (first) {
+      if (first.presentedKey) onPickPresented(first.presentedKey)
+      else onPickFile({ path: first.path })
+      return
+    }
+    if (allowBrowser) {
+      const fallbackUrl = sanitizeBrowserUrl(trimmed)
+      if (fallbackUrl && trimmed.includes('.')) {
+        onPickBrowser(fallbackUrl)
+        return
+      }
+    }
+    if (allowFiles) onPickFiles({ treeOpen: true })
+  }
+
+  const subagentSubtitle = runningSubagents > 0
+    ? t('wb.ws.card.subagentsLive', { running: runningSubagents, total: store.subagents.length })
+    : store.subagents.length > 0
+      ? t('wb.ws.card.subagentsCount', { total: store.subagents.length })
+      : t('wb.ws.card.subagentsDesc')
+
+  return (
+    <div className="aa-launcher" data-testid="workspace-launcher">
+      <div className="aa-launcher-inner">
+        <form className="aa-hub-search" onSubmit={handleSubmit}>
+          <Search size={15} className="aa-hub-search-ic" aria-hidden />
+          <input
+            ref={inputRef}
+            type="text"
+            className="aa-hub-search-input"
+            data-testid="workspace-omnibox"
+            aria-label={t('wb.ws.omniboxLabel')}
+            placeholder={t('wb.ws.omniboxPlaceholder')}
+            value={query}
+            spellCheck={false}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          {query && (
+            <button
+              type="button"
+              className="aa-hub-search-clear"
+              aria-label={t('wb.fe.clearFilter')}
+              onClick={() => setQuery('')}
+            >
+              <X size={13} aria-hidden />
+            </button>
+          )}
+        </form>
+
+        {trimmed && (
+          <div className="aa-launcher-results">
+            {urlCandidate && (
+              <button
+                type="button"
+                className="aa-hub-action-row is-highlight"
+                onClick={() => onPickBrowser(urlCandidate)}
+              >
+                <Globe size={15} aria-hidden />
+                <span className="aa-hub-row-label">{t('wb.ws.openUrlAction', { url: urlCandidate })}</span>
+              </button>
+            )}
+            {isPath && (
+              <button
+                type="button"
+                className="aa-hub-action-row is-highlight"
+                onClick={() => onJumpPath(trimmed)}
+              >
+                <FolderSearch size={15} aria-hidden />
+                <span className="aa-hub-row-label">{t('wb.ws.openPathAction', { path: trimmed })}</span>
+              </button>
+            )}
+            {omniboxFiles.map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                className="aa-hub-file-row"
+                title={item.path}
+                onClick={() => {
+                  if (item.presentedKey) onPickPresented(item.presentedKey)
+                  else onPickFile({ path: item.path })
+                }}
+              >
+                <FileTypeIcon name={baseName(item.path)} size={14} />
+                <span className="aa-hub-file-name">{item.name}</span>
+                {item.hint !== item.name && <span className="aa-hub-file-hint">{item.hint}</span>}
+                {item.status && (
+                  <span className={cx('orca-sc-status', item.status === 'A' ? 'is-added' : 'is-modified')} aria-hidden>
+                    {item.status}
+                  </span>
+                )}
+              </button>
+            ))}
+            {!urlCandidate && !isPath && omniboxFiles.length === 0 && (
+              <div className="aa-hub-empty-note">{t('wb.ws.noMatchHint')}</div>
+            )}
+          </div>
+        )}
+
+        {/* 2x2 Bento Quick-Launch Grid (Files includes Changes; no separate pinned Changes tab) */}
+        <div className="aa-launcher-grid">
+          {allowFiles && (
+            <button
+              type="button"
+              className="aa-launcher-card"
+              data-testid="launcher-open-files"
+              onClick={() => onPickFiles()}
+            >
+              <div className="aa-launcher-card-top">
+                <span className="aa-launcher-card-ic"><Files size={15} strokeWidth={1.75} aria-hidden /></span>
+                {allowChanges && store.changes.length > 0 ? (
+                  <span className="orca-pane-count">{store.changes.length}</span>
+                ) : latestPresented.length > 0 ? (
+                  <span className="orca-pane-count">{latestPresented.length}</span>
+                ) : null}
+              </div>
+              <div className="aa-launcher-card-title">{t('insp.tab.files')}</div>
+              <div className="aa-launcher-card-desc">
+                {t(allowChanges ? 'wb.ws.card.filesDesc' : 'wb.ws.card.filesDescNoChanges')}
+              </div>
+            </button>
+          )}
+
+          {allowTerminal && (
+            <button
+              type="button"
+              className="aa-launcher-card"
+              data-testid="launcher-open-terminal"
+              onClick={onPickTerminal}
+            >
+              <div className="aa-launcher-card-top">
+                <span className="aa-launcher-card-ic"><TerminalSquare size={15} strokeWidth={1.75} aria-hidden /></span>
+                <span className="aa-launcher-kbd">⌃`</span>
+              </div>
+              <div className="aa-launcher-card-title">{t('wb.tabs.terminal')}</div>
+              <div className="aa-launcher-card-desc">{t('wb.ws.card.terminalDesc')}</div>
+            </button>
+          )}
+
+          {allowBrowser && (
+            <button
+              type="button"
+              className="aa-launcher-card"
+              data-testid="launcher-open-browser"
+              onClick={() => onPickBrowser()}
+            >
+              <div className="aa-launcher-card-top">
+                <span className="aa-launcher-card-ic"><Globe size={15} strokeWidth={1.75} aria-hidden /></span>
+                <span className="aa-launcher-kbd">⌘T</span>
+              </div>
+              <div className="aa-launcher-card-title">{t('wb.tabs.browser')}</div>
+              <div className="aa-launcher-card-desc">{t('wb.ws.card.browserDesc')}</div>
+            </button>
+          )}
+
+          {allowSubagents && (
+            <button
+              type="button"
+              className="aa-launcher-card"
+              data-testid="launcher-open-subagents"
+              onClick={onPickSubagents}
+            >
+              <div className="aa-launcher-card-top">
+                <span className="aa-launcher-card-ic"><Bot size={15} strokeWidth={1.75} aria-hidden /></span>
+                {runningSubagents > 0 ? (
+                  <span className="orca-agent-dot is-running" aria-hidden />
+                ) : store.subagents.length > 0 ? (
+                  <span className="orca-pane-count">{store.subagents.length}</span>
+                ) : null}
+              </div>
+              <div className="aa-launcher-card-title">{t('insp.tab.subagents')}</div>
+              <div className="aa-launcher-card-desc">{subagentSubtitle}</div>
+            </button>
+          )}
+        </div>
+
+        {/* Quick Jump section for deliverables / recent / changed files */}
+        {quickJumpItems.length > 0 && (
+          <section className="aa-hub-section">
+            <div className="aa-hub-sec-title">{t('wb.ws.quickJump')}</div>
+            <div className="aa-hub-list">
+              {quickJumpItems.map((item) => (
+                <button
+                  key={item.key}
+                  type="button"
+                  className="aa-hub-file-row"
+                  title={item.path}
+                  onClick={() => {
+                    if (item.presentedKey) onPickPresented(item.presentedKey)
+                    else onPickFile({ path: item.path })
+                  }}
+                >
+                  {item.isDelivered
+                    ? <PackageCheck size={14} className="aa-hub-ic-delivered" aria-hidden />
+                    : <FileTypeIcon name={baseName(item.path)} size={14} />}
+                  <span className="aa-hub-file-name">{item.name}</span>
+                  {item.hint !== item.name && <span className="aa-hub-file-hint">{item.hint}</span>}
+                  {item.status && (
+                    <span className={cx('orca-sc-status', item.status === 'A' ? 'is-added' : 'is-modified')} aria-hidden>
+                      {item.status}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
+      </div>
+    </div>
+  )
+}
 
 export const Inspector = memo(function Inspector({ store, sessionId, terminalSessionId, sessionEngineRef, agentId, deviceId, cwd, events, tabs, fullscreenOverlay = false, go }: {
   store: InspectorStore
   sessionId: string
   /** Optional alternate session id for remote PTY HTTP transport (defaults to `sessionId`). */
   terminalSessionId?: string
-  /** Optional caller compatibility; all agents use the unified Orca right sidebar natively. */
+  /** Optional caller compatibility; all agents use the unified multi-tab right sidebar natively. */
   engineRef?: string
   sessionEngineRef?: string
   agentId?: string
   deviceId?: string
   cwd?: string
   events: AgentEvent[]
-  /** Optional subset of sidebar tabs to expose (defaults to all 5 Orca tabs). */
+  /** Optional subset of sidebar capabilities to expose (defaults to all 5). */
   tabs?: readonly InspectorTab[]
   /** When true (Inbox right sidebar), expanding fills the entire viewport cleanly with an in-panel exit bar instead of merely widening inside the split pane. */
   fullscreenOverlay?: boolean
@@ -61,76 +490,225 @@ export const Inspector = memo(function Inspector({ store, sessionId, terminalSes
   const t = useT()
   const activePage = useActivePage()
   const panelRef = useRef<HTMLElement>(null)
+  const stripRef = useRef<HTMLDivElement>(null)
   const expanded = store.expanded
   const isViewportFullscreen = fullscreenOverlay && expanded && store.visible
   useWindowBarPanel(panelRef, `${store.visible ? 1 : 0}:${expanded ? 1 : 0}`)
-  const [terminalMountedFor, setTerminalMountedFor] = useState<string | null>(null)
-  const [browserMountedFor, setBrowserMountedFor] = useState<string | null>(null)
-  const [browserNewTabReq, setBrowserNewTabReq] = useState(0)
-  const [browserTabCount, setBrowserTabCount] = useState(() => {
-    const saved = readSessionBrowserTabs(store.cacheKey)
-    return saved ? activeBrowserTabCount(saved.tabs) : 0
-  })
 
-  const visibleActivities = useMemo(
-    () => (tabs && tabs.length > 0 ? ACTIVITIES.filter((a) => tabs.includes(a.id)) : ACTIVITIES),
+  const allowedTabs = useMemo(
+    () => (tabs && tabs.length > 0 ? tabs : ALL_TABS),
     [tabs],
   )
-  const hasTab = useCallback((id: InspectorTab) => visibleActivities.some((a) => a.id === id), [visibleActivities])
-  const activeTab: InspectorTab = hasTab(store.tab) ? store.tab : (visibleActivities[0]?.id ?? 'files')
+  const hasTab = useCallback((id: InspectorTab) => allowedTabs.includes(id), [allowedTabs])
+  const allowFiles = hasTab('files')
+  const allowChanges = hasTab('changes')
+  const allowSubagents = hasTab('subagents')
+  const allowTerminal = hasTab('terminal')
+  const allowBrowser = hasTab('browser')
 
-  const terminalMounted = hasTab('terminal') && (terminalMountedFor === sessionId || (store.visible && activeTab === 'terminal'))
-  const browserMounted = hasTab('browser') && (browserMountedFor === sessionId || (store.visible && activeTab === 'browser') || Boolean(store.pendingUrl))
+  const [wsState, setWsState] = useState<WorkspaceTabsState>(() =>
+    hydrateSessionWorkspace(store, sessionId, allowedTabs),
+  )
+  const [limitNotice, setLimitNotice] = useState<string | null>(null)
+  const [launcherFocusTick, setLauncherFocusTick] = useState(0)
+  const [filesSearchTick, setFilesSearchTick] = useState(0)
+  const [browserFocusTick, setBrowserFocusTick] = useState(0)
+  const [dirJumpReq, setDirJumpReq] = useState<{ id: number; path: string } | null>(null)
+  const dirJumpSeqRef = useRef(0)
 
-  // Remember mounted heavy views for the current session so switching tabs keeps PTY / browser tabs alive.
+  const boundScopeRef = useRef<string>(`${sessionId}\u0000${store.cacheKey ?? ''}`)
+  const boundCacheKeyRef = useRef<string | null>(store.cacheKey)
+  const hasPersistedWsRef = useRef<boolean>(readSessionWorkspaceTabs(store.cacheKey) !== undefined)
+
+  // Track deep-link request IDs so every signal is consumed exactly once.
+  const lastFileReqRef = useRef(store.fileReq?.id ?? 0)
+  const lastDiffReqRef = useRef(store.diffReq?.id ?? 0)
+  const lastDirReqRef = useRef(store.pendingDir?.id ?? 0)
+  const lastUrlReqRef = useRef(store.pendingUrl?.id ?? 0)
+  const lastTermReqRef = useRef(store.terminalReq)
+  const lastSubReqRef = useRef(store.subagentReq?.id ?? 0)
+  const lastClosedFileReqRef = useRef(store.closedFileReq?.id ?? 0)
+
+  // Re-hydrate isolated workspace tabs when switching sessions on a mounted Inspector (e.g. Inbox).
   useEffect(() => {
-    if (terminalMounted && terminalMountedFor !== sessionId) setTerminalMountedFor(sessionId)
-    if (browserMounted && browserMountedFor !== sessionId) setBrowserMountedFor(sessionId)
-  }, [sessionId, terminalMounted, terminalMountedFor, browserMounted, browserMountedFor])
+    const scope = `${sessionId}\u0000${store.cacheKey ?? ''}`
+    if (boundScopeRef.current === scope) return
+    boundScopeRef.current = scope
+    boundCacheKeyRef.current = store.cacheKey
+    hasPersistedWsRef.current = readSessionWorkspaceTabs(store.cacheKey) !== undefined
+    setLimitNotice(null)
+    setWsState(hydrateSessionWorkspace(store, sessionId, allowedTabs))
+    lastFileReqRef.current = store.fileReq?.id ?? 0
+    lastDiffReqRef.current = store.diffReq?.id ?? 0
+    lastDirReqRef.current = store.pendingDir?.id ?? 0
+    lastUrlReqRef.current = store.pendingUrl?.id ?? 0
+    lastTermReqRef.current = store.terminalReq
+    lastSubReqRef.current = store.subagentReq?.id ?? 0
+    lastClosedFileReqRef.current = store.closedFileReq?.id ?? 0
+  }, [sessionId, store, allowedTabs])
 
-  // Restore per-session browser badge count when switching conversations.
+  // Persist customized workspace tabs per session cleanly without polluting untouched sessions.
   useEffect(() => {
-    const saved = readSessionBrowserTabs(store.cacheKey)
-    setBrowserTabCount(saved ? activeBrowserTabCount(saved.tabs) : 0)
-  }, [sessionId, store.cacheKey])
+    if (boundCacheKeyRef.current !== store.cacheKey || !store.cacheKey) return
+    const first = wsState.tabs[0]
+    const isDefaultSingleHub =
+      wsState.tabs.length === 1
+      && first?.kind === 'files'
+      && !first.treeOpen
+      && (!first.fileHistory || (first.fileHistory.length === 1 && first.fileHistory[0]?.view === 'hub'))
+    if (isDefaultSingleHub && !hasPersistedWsRef.current) return
+    if (!isDefaultSingleHub) hasPersistedWsRef.current = true
+    writeSessionWorkspaceTabs(store.cacheKey, wsState)
+  }, [store.cacheKey, wsState])
 
-  const selectActivity = useCallback((id: InspectorTab) => {
-    if (!hasTab(id)) return
-    store.setTab(id)
-    if (id === 'terminal') setTerminalMountedFor(sessionId)
-    if (id === 'browser') setBrowserMountedFor(sessionId)
-  }, [hasTab, store, sessionId])
+  const activeWsTab: WorkspaceTab = useMemo(
+    () => wsState.tabs.find((tab) => tab.id === wsState.activeId) ?? wsState.tabs[0]!,
+    [wsState],
+  )
+  const activeInspectorTab: InspectorTab = inspectorTabOf(activeWsTab)
 
+  // Sync descriptive `store.tab` when user switches tabs so panelSessionStore restores the right category.
+  useEffect(() => {
+    if (!store.visible) return
+    const mapped = inspectorTabOf(activeWsTab)
+    if (hasTab(mapped) && store.tab !== mapped) {
+      store.setTab(mapped)
+    }
+  }, [activeWsTab, store.visible, store.tab, store.setTab, hasTab])
+
+  // Keep active tab pill scrolled into view when opening or switching tabs.
+  useEffect(() => {
+    const el = stripRef.current?.querySelector<HTMLElement>(`[data-workspace-tab-id="${wsState.activeId}"]`)
+    el?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [wsState.activeId, wsState.tabs.length])
+
+  // Consume deep-link: openFile / openPresented from chat citations or acceptance cards.
+  useEffect(() => {
+    const req = store.fileReq
+    if (!req || req.id <= lastFileReqRef.current) return
+    lastFileReqRef.current = req.id
+    if (!allowFiles) return
+    setLimitNotice(null)
+    setWsState((prev) => {
+      const res = openFileWorkspaceTab(
+        prev,
+        { fileKey: req.key, path: req.path, ...(req.title ? { title: req.title } : {}) },
+        { inCurrentTab: req.inCurrentTab === true, reuseExisting: true },
+      )
+      return res.state
+    })
+  }, [store.fileReq, allowFiles])
+
+  // Consume deep-link: openDiff from chat TurnDiffRollup.
+  useEffect(() => {
+    const req = store.diffReq
+    if (!req || req.id <= lastDiffReqRef.current) return
+    lastDiffReqRef.current = req.id
+    if (!allowFiles || !allowChanges) return
+    setLimitNotice(null)
+    setWsState((prev) => openChangesWorkspaceTab(prev).state)
+  }, [store.diffReq, allowFiles, allowChanges])
+
+  // Consume deep-link: openDirectory from chat or folder citations.
+  useEffect(() => {
+    const req = store.pendingDir
+    if (!req || req.id <= lastDirReqRef.current) return
+    lastDirReqRef.current = req.id
+    if (!allowFiles) return
+    setLimitNotice(null)
+    setDirJumpReq({ id: ++dirJumpSeqRef.current, path: req.path })
+    setWsState((prev) => openFilesHubWorkspaceTab(prev, { treeOpen: true }).state)
+  }, [store.pendingDir, allowFiles])
+
+  // Consume deep-link: openUrl from chat messages, tool rows, or Markdown links.
+  useEffect(() => {
+    const req = store.pendingUrl
+    if (!req || req.id <= lastUrlReqRef.current) return
+    lastUrlReqRef.current = req.id
+    if (!allowBrowser) return
+    setWsState((prev) => {
+      const res = openBrowserWorkspaceTab(prev, sessionId, req.url, { reuseExisting: true })
+      if (res.browserLimitReached) setLimitNotice(t('browser.error.limit'))
+      else if (res.limitReached) setLimitNotice(t('wb.ws.tabLimit', { n: MAX_WORKSPACE_TABS }))
+      else setLimitNotice(null)
+      return res.state
+    })
+  }, [store.pendingUrl, allowBrowser, sessionId, t])
+
+  // Consume deep-link: openTerminal from chat.
+  useEffect(() => {
+    if (store.terminalReq <= lastTermReqRef.current) return
+    lastTermReqRef.current = store.terminalReq
+    if (!allowTerminal) return
+    setLimitNotice(null)
+    setWsState((prev) => openSingletonWorkspaceTab(prev, sessionId, 'terminal').state)
+  }, [store.terminalReq, allowTerminal, sessionId])
+
+  // Consume deep-link: openSubagent or fresh live subagent spawn.
+  useEffect(() => {
+    const req = store.subagentReq
+    if (!req || req.id <= lastSubReqRef.current) return
+    lastSubReqRef.current = req.id
+    if (!allowSubagents) return
+    setLimitNotice(null)
+    setWsState((prev) => openSingletonWorkspaceTab(prev, sessionId, 'subagents').state)
+  }, [store.subagentReq, allowSubagents, sessionId])
+
+  // Prune closed files from file-tab history so closed files never render dead entries.
+  useEffect(() => {
+    const req = store.closedFileReq
+    if (!req || req.id <= lastClosedFileReqRef.current) return
+    lastClosedFileReqRef.current = req.id
+    setWsState((prev) => pruneClosedFileFromWorkspaceTabs(prev, req.key))
+  }, [store.closedFileReq])
+
+  const handleAddTab = useCallback(() => {
+    setWsState((prev) => {
+      const res = addLauncherTab(prev)
+      if (res.limitReached) {
+        setLimitNotice(t('wb.ws.tabLimit', { n: MAX_WORKSPACE_TABS }))
+      } else {
+        setLimitNotice(null)
+        setLauncherFocusTick((n) => n + 1)
+      }
+      return res.state
+    })
+  }, [t])
+
+  const handleSelectTab = useCallback((id: string) => {
+    setLimitNotice(null)
+    setWsState((prev) => selectWorkspaceTab(prev, id))
+  }, [])
+
+  const handleCloseTab = useCallback((id: string) => {
+    setLimitNotice(null)
+    setWsState((prev) => closeWorkspaceTab(prev, id))
+  }, [])
+
+  // Global sidebar shortcuts when visible: Cmd/Ctrl+P -> Files Hub search, Cmd/Ctrl+T -> New Tab, Ctrl+` -> Terminal.
   useEffect(() => {
     if (!activePage || !store.visible) return
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null
       if (target?.closest('input,textarea,[contenteditable=true]') || document.querySelector('[role=dialog]')) return
       if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey) {
-        if (event.key.toLowerCase() === 'p' && hasTab('files')) {
+        if (event.key.toLowerCase() === 'p' && allowFiles) {
           event.preventDefault()
-          store.setActiveFile(null)
-          selectActivity('files')
-          window.requestAnimationFrame(() => {
-            panelRef.current?.querySelector<HTMLInputElement>('[data-explorer-query-input="files"]')?.focus()
-          })
-        } else if (event.key.toLowerCase() === 't' && hasTab('browser')) {
+          setWsState((prev) => openFilesHubWorkspaceTab(prev).state)
+          setFilesSearchTick((n) => n + 1)
+        } else if (event.key.toLowerCase() === 't') {
           event.preventDefault()
-          if (activeTab === 'browser' && browserMounted) {
-            setBrowserNewTabReq((n) => n + 1)
-          } else {
-            selectActivity('browser')
-          }
+          handleAddTab()
         }
       }
-      if (event.ctrlKey && event.key === '`' && hasTab('terminal')) {
+      if (event.ctrlKey && event.key === '`' && allowTerminal) {
         event.preventDefault()
-        selectActivity('terminal')
+        setWsState((prev) => openSingletonWorkspaceTab(prev, sessionId, 'terminal').state)
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [activePage, store, activeTab, hasTab, selectActivity, browserMounted])
+  }, [activePage, store.visible, allowFiles, allowTerminal, handleAddTab, sessionId])
 
   useEffect(() => {
     if (!activePage || !isViewportFullscreen) return
@@ -149,73 +727,194 @@ export const Inspector = memo(function Inspector({ store, sessionId, terminalSes
     [store.subagents],
   )
 
-  const badgeOf = (id: InspectorTab): { count?: number; status?: 'running' } => {
-    if (id === 'changes' && store.changes.length > 0) return { count: store.changes.length }
-    if (id === 'subagents') {
+  const handleBrowserStateChange = useCallback((tabId: string, update: BrowserTabStateUpdate) => {
+    setWsState((prev) => updateBrowserWorkspaceTab(prev, tabId, update))
+  }, [])
+
+  const handleBrowserOpenRequested = useCallback((url: string) => {
+    setWsState((prev) => {
+      const res = openBrowserWorkspaceTab(prev, sessionId, url, { reuseExisting: false })
+      if (res.browserLimitReached) setLimitNotice(t('browser.error.limit'))
+      else if (res.limitReached) setLimitNotice(t('wb.ws.tabLimit', { n: MAX_WORKSPACE_TABS }))
+      else setLimitNotice(null)
+      return res.state
+    })
+  }, [sessionId, t])
+
+  const handleConvertActive = useCallback((
+    target:
+      | { kind: 'files'; entry?: FileHistoryEntry; treeOpen?: boolean }
+      | { kind: 'terminal' }
+      | { kind: 'subagents' }
+      | { kind: 'browser'; url?: string },
+  ) => {
+    setWsState((prev) => {
+      const res = convertTabTo(prev, prev.activeId, sessionId, target)
+      if (res.browserLimitReached) {
+        setLimitNotice(t('browser.error.limit'))
+      } else {
+        setLimitNotice(null)
+        if (target.kind === 'browser' && !target.url) {
+          setBrowserFocusTick((n) => n + 1)
+        }
+      }
+      return res.state
+    })
+  }, [sessionId, t])
+
+  const tabMetaOf = (tab: WorkspaceTab): { label: string; title: string; badge?: number; live?: boolean } => {
+    if (tab.kind === 'launcher') {
+      const label = t('wb.ws.newTab')
+      return { label, title: label }
+    }
+    if (tab.kind === 'files') {
+      const entry = currentFileEntry(tab)
+      if (entry.view === 'changes') {
+        const label = t('wb.fe.changesOption')
+        return { label, title: label, ...(store.changes.length > 0 ? { badge: store.changes.length } : {}) }
+      }
+      if (entry.view === 'file') {
+        const openItem = store.files.find((f) => openFileKey(f) === entry.fileKey || f.path === entry.path)
+        const label = openItem?.title?.trim() || entry.title?.trim() || baseName(entry.path)
+        const tip = openItem?.deviceName ? `${openItem.deviceName} · ${entry.path}` : entry.path
+        return { label, title: tip }
+      }
+      const label = t('insp.tab.files')
+      return { label, title: label }
+    }
+    if (tab.kind === 'terminal') {
+      const label = t('wb.tabs.terminal')
+      return { label, title: label }
+    }
+    if (tab.kind === 'subagents') {
+      const label = t('insp.tab.subagents')
       return {
-        ...(store.subagents.length > 0 ? { count: store.subagents.length } : {}),
-        ...(runningSubagents > 0 ? { status: 'running' } : {}),
+        label,
+        title: label,
+        ...(runningSubagents > 0 ? { live: true } : store.subagents.length > 0 ? { badge: store.subagents.length } : {}),
       }
     }
-    if (id === 'files' && store.presented.length > 0) return { count: store.presented.length }
-    if (id === 'browser' && browserTabCount > 0) return { count: browserTabCount }
-    return {}
+    const label = browserTabLabel(
+      { title: tab.browserTitle ?? '', url: tab.url ?? '', initialUrl: tab.initialUrl ?? '' },
+      t('wb.tabs.browser'),
+    )
+    const tip = tab.url && tab.url !== label ? `${label}\n${tab.url}` : label
+    return { label, title: tip }
   }
 
-  const activityTabList = (
-    <div className="orca-actbar" role="tablist" aria-label={t('wb.orca.rail')}>
-      {visibleActivities.map((item, index) => {
-        const Icon = item.icon
-        const active = activeTab === item.id
-        const label = t(item.labelKey)
-        const badge = badgeOf(item.id)
-        const title = item.shortcut ? `${label} (${item.shortcut})` : label
-        return (
-          <button
-            key={item.id}
-            type="button"
-            role="tab"
-            id={isViewportFullscreen ? `orca-fs-act-${item.id}` : `orca-act-${item.id}`}
-            data-activity-item-id={item.id}
-            aria-selected={active}
-            aria-controls={`orca-panel-${item.id}`}
-            aria-label={label}
-            title={title}
-            tabIndex={active ? 0 : -1}
-            className={cx('orca-act-btn', active && 'is-active')}
-            onClick={() => selectActivity(item.id)}
-            onKeyDown={(event) => {
-              if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
-              event.preventDefault()
-              const nextIndex = event.key === 'Home' ? 0
-                : event.key === 'End' ? visibleActivities.length - 1
-                  : (index + (event.key === 'ArrowRight' ? 1 : -1) + visibleActivities.length) % visibleActivities.length
-              const next = visibleActivities[nextIndex]!
-              selectActivity(next.id)
-              document.getElementById(isViewportFullscreen ? `orca-fs-act-${next.id}` : `orca-act-${next.id}`)?.focus()
-            }}
-          >
-            <Icon size={16} strokeWidth={1.75} aria-hidden />
-            {badge.count !== undefined && badge.count > 0 && !active ? (
-              <span className={cx('orca-act-count', badge.status === 'running' && 'is-running')} aria-hidden>
-                {badge.count > 99 ? '99+' : badge.count}
-              </span>
-            ) : badge.status === 'running' ? (
-              <span className="orca-act-status is-running" aria-hidden />
-            ) : null}
-            {active && <span className="orca-act-indicator" aria-hidden />}
-          </button>
-        )
-      })}
+  const renderTabIcon = (tab: WorkspaceTab) => {
+    if (tab.kind === 'launcher') return <Sparkles size={13} strokeWidth={1.75} aria-hidden />
+    if (tab.kind === 'files') {
+      const entry = currentFileEntry(tab)
+      if (entry.view === 'changes') return <GitBranch size={13} strokeWidth={1.75} aria-hidden />
+      if (entry.view === 'file') return <FileTypeIcon name={baseName(entry.path)} size={13} />
+      return <Files size={13} strokeWidth={1.75} aria-hidden />
+    }
+    if (tab.kind === 'terminal') return <TerminalSquare size={13} strokeWidth={1.75} aria-hidden />
+    if (tab.kind === 'subagents') return <Bot size={13} strokeWidth={1.75} aria-hidden />
+    if (tab.browserLoading) return <Loader2 size={12} className="cx-spin" aria-hidden />
+    if (tab.browserError) return <AlertCircle size={12} className="aa-ws-tab-err-ic" aria-hidden />
+    return <Globe size={13} strokeWidth={1.75} aria-hidden />
+  }
+
+  const workspaceTabBar = (
+    <div className="aa-ws-tabbar no-drag" data-testid="workspace-tabbar">
+      <div
+        ref={stripRef}
+        className="aa-ws-tabs"
+        role="tablist"
+        aria-label={t('wb.ws.tablist')}
+      >
+        {wsState.tabs.map((tab, index) => {
+          const active = tab.id === activeWsTab.id
+          const meta = tabMetaOf(tab)
+          return (
+            <span
+              key={tab.id}
+              className={cx('aa-ws-tab', active && 'is-active')}
+              data-workspace-tab-id={tab.id}
+              data-tab-kind={tab.kind}
+            >
+              <button
+                type="button"
+                role="tab"
+                id={isViewportFullscreen ? `aa-fs-ws-tab-${tab.id}` : `aa-ws-tab-${tab.id}`}
+                aria-selected={active}
+                title={meta.title}
+                tabIndex={active ? 0 : -1}
+                className="aa-ws-tab-main"
+                onClick={() => handleSelectTab(tab.id)}
+                onAuxClick={(ev) => {
+                  if (ev.button === 1) {
+                    ev.preventDefault()
+                    handleCloseTab(tab.id)
+                  }
+                }}
+                onKeyDown={(ev) => {
+                  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(ev.key)) return
+                  ev.preventDefault()
+                  const nextIdx = ev.key === 'Home' ? 0
+                    : ev.key === 'End' ? wsState.tabs.length - 1
+                      : (index + (ev.key === 'ArrowRight' ? 1 : -1) + wsState.tabs.length) % wsState.tabs.length
+                  const next = wsState.tabs[nextIdx]!
+                  handleSelectTab(next.id)
+                  document.getElementById(isViewportFullscreen ? `aa-fs-ws-tab-${next.id}` : `aa-ws-tab-${next.id}`)?.focus()
+                }}
+              >
+                <span className="aa-ws-tab-ic">{renderTabIcon(tab)}</span>
+                <span className="aa-ws-tab-label">{meta.label}</span>
+                {meta.live ? (
+                  <span className="aa-ws-tab-dot is-running" aria-hidden />
+                ) : meta.badge !== undefined && meta.badge > 0 ? (
+                  <span className="aa-ws-tab-badge" aria-hidden>{meta.badge > 99 ? '99+' : meta.badge}</span>
+                ) : null}
+              </button>
+              <button
+                type="button"
+                className="aa-ws-tab-x"
+                data-testid="workspace-tab-close"
+                aria-label={t('wb.ws.closeTab', { title: meta.label })}
+                title={t('wb.ws.closeTab', { title: meta.label })}
+                onClick={(ev) => {
+                  ev.stopPropagation()
+                  handleCloseTab(tab.id)
+                }}
+              >
+                <X size={11} aria-hidden />
+              </button>
+            </span>
+          )
+        })}
+        <button
+          type="button"
+          className="aa-ws-tab-add"
+          data-testid="workspace-new-tab"
+          aria-label={t('wb.ws.addTab')}
+          title={`${t('wb.ws.addTab')} (⌘T)`}
+          onClick={handleAddTab}
+        >
+          <Plus size={14} strokeWidth={1.9} aria-hidden />
+        </button>
+      </div>
     </div>
   )
+
+  const terminalTabs = useMemo(
+    () => wsState.tabs.filter((tab) => tab.kind === 'terminal'),
+    [wsState.tabs],
+  )
+  const browserTabs = useMemo(
+    () => wsState.tabs.filter((tab) => tab.kind === 'browser'),
+    [wsState.tabs],
+  )
+  const activeFileEntry = activeWsTab.kind === 'files' ? currentFileEntry(activeWsTab) : undefined
 
   return (
     <aside
       ref={panelRef}
       className={cx('cx-inspector orca-sidebar', expanded && 'orca-sidebar-expanded', isViewportFullscreen && 'is-viewport-fullscreen')}
       data-testid={store.visible ? 'inspector' : undefined}
-      data-tab={activeTab}
+      data-tab={activeInspectorTab}
       data-expanded={expanded ? 'true' : 'false'}
       data-fullscreen={isViewportFullscreen ? 'true' : 'false'}
       aria-label={t('insp.panel.label')}
@@ -226,7 +925,7 @@ export const Inspector = memo(function Inspector({ store, sessionId, terminalSes
       {store.visible && !isViewportFullscreen && (
         <>
           <WindowBarContent slot="panelTabs">
-            {activityTabList}
+            {workspaceTabBar}
           </WindowBarContent>
           <WindowBarContent slot="panelTools">
             <IconButton
@@ -244,7 +943,7 @@ export const Inspector = memo(function Inspector({ store, sessionId, terminalSes
 
       {isViewportFullscreen && (
         <header className="orca-fs-bar" data-testid="inspector-fullscreen-bar">
-          <div className="orca-fs-tabs">{activityTabList}</div>
+          <div className="orca-fs-tabs">{workspaceTabBar}</div>
           <IconButton
             className="strip-action orca-fs-exit"
             size={15}
@@ -257,84 +956,130 @@ export const Inspector = memo(function Inspector({ store, sessionId, terminalSes
         </header>
       )}
 
+      {limitNotice && (
+        <div className="aa-ws-limit-notice" role="status" data-testid="workspace-limit-notice">
+          <span>{limitNotice}</span>
+          <button
+            type="button"
+            className="aa-ws-limit-dismiss"
+            aria-label={t('common.close')}
+            onClick={() => setLimitNotice(null)}
+          >
+            <X size={12} aria-hidden />
+          </button>
+        </div>
+      )}
+
       <div className="orca-sidebar-body">
-        {hasTab('files') && (
-          <div
-            id="orca-panel-files"
-            role="tabpanel"
-            aria-labelledby="orca-act-files"
-            className="orca-sidebar-pane"
-            hidden={activeTab !== 'files'}
-          >
-            {activeTab === 'files' && <FilesTab key={store.cacheKey ?? sessionId} store={store} cwd={cwd} sessionId={sessionId} visible={store.visible} />}
-          </div>
-        )}
-
-        {hasTab('changes') && (
-          <div
-            id="orca-panel-changes"
-            role="tabpanel"
-            aria-labelledby="orca-act-changes"
-            className="orca-sidebar-pane"
-            hidden={activeTab !== 'changes'}
-          >
-            {activeTab === 'changes' && <ChangesTab key={store.cacheKey ?? sessionId} store={store} />}
-          </div>
-        )}
-
-        {hasTab('subagents') && (
-          <div
-            id="orca-panel-subagents"
-            role="tabpanel"
-            aria-labelledby="orca-act-subagents"
-            className="orca-sidebar-pane"
-            hidden={activeTab !== 'subagents'}
-          >
-            {activeTab === 'subagents' && (
-              <SubagentsTab store={store} sessionId={sessionId} cwd={cwd} events={events} go={go} />
-            )}
-          </div>
-        )}
-
-        {terminalMounted && (
-          <div
-            id="orca-panel-terminal"
-            role="tabpanel"
-            aria-labelledby="orca-act-terminal"
-            className="orca-sidebar-pane"
-            hidden={activeTab !== 'terminal'}
-          >
-            <TerminalTab
-              key={sessionId}
-              sessionId={terminalSessionId ?? sessionId}
-              deviceId={deviceId}
+        {/* Launcher pane (New Tab) */}
+        {activeWsTab.kind === 'launcher' && (
+          <div className="orca-sidebar-pane" role="tabpanel">
+            <WorkspaceLauncher
+              store={store}
               cwd={cwd}
-              agentId={agentId}
-              sessionEngineRef={sessionEngineRef}
-              visible={store.visible && activeTab === 'terminal'}
+              allowFiles={allowFiles}
+              allowChanges={allowChanges}
+              allowTerminal={allowTerminal}
+              allowBrowser={allowBrowser}
+              allowSubagents={allowSubagents}
+              runningSubagents={runningSubagents}
+              focusTick={launcherFocusTick}
+              onPickFiles={(opts) => handleConvertActive({ kind: 'files', entry: { view: 'hub' }, treeOpen: opts?.treeOpen })}
+              onPickTerminal={() => handleConvertActive({ kind: 'terminal' })}
+              onPickBrowser={(url) => handleConvertActive({ kind: 'browser', ...(url ? { url } : {}) })}
+              onPickSubagents={() => handleConvertActive({ kind: 'subagents' })}
+              onPickFile={(req) => store.openFile(req, { inCurrentTab: true })}
+              onPickPresented={(key) => store.openPresented(key, { inCurrentTab: true })}
+              onJumpPath={(path) => {
+                setDirJumpReq({ id: ++dirJumpSeqRef.current, path })
+                handleConvertActive({ kind: 'files', entry: { view: 'hub' }, treeOpen: true })
+              }}
             />
           </div>
         )}
 
-        {browserMounted && (
-          <div
-            id="orca-panel-browser"
-            role="tabpanel"
-            aria-labelledby="orca-act-browser"
-            className="orca-sidebar-pane"
-            hidden={activeTab !== 'browser'}
-          >
-            <BrowserWorkspace
+        {/* Files / Integrated Changes / Single-Bar File Preview pane (kept mounted while any files tab exists) */}
+        {allowFiles && (activeWsTab.kind === 'files' || wsState.tabs.some((tab) => tab.kind === 'files')) && (
+          <div className="orca-sidebar-pane" role="tabpanel" hidden={activeWsTab.kind !== 'files'}>
+            <FilesTab
               key={store.cacheKey ?? sessionId}
+              store={store}
+              cwd={cwd}
               sessionId={sessionId}
-              cacheKey={store.cacheKey}
-              active={store.visible && activeTab === 'browser'}
-              pendingUrl={store.pendingUrl}
-              newTabReq={browserNewTabReq}
-              onTabCountChange={setBrowserTabCount}
+              visible={store.visible && activeWsTab.kind === 'files'}
+              entry={activeFileEntry ?? { view: 'hub' }}
+              canGoBack={activeWsTab.kind === 'files' && canFileGoBack(activeWsTab)}
+              canGoForward={activeWsTab.kind === 'files' && canFileGoForward(activeWsTab)}
+              treeOpen={activeWsTab.kind === 'files' && Boolean(activeWsTab.treeOpen)}
+              allowChanges={allowChanges}
+              searchFocusTick={filesSearchTick}
+              dirJumpReq={dirJumpReq}
+              onNavigate={(next) => {
+                if (activeWsTab.kind === 'files') setWsState((prev) => pushFileTabEntry(prev, activeWsTab.id, next))
+              }}
+              onStepHistory={(delta) => {
+                if (activeWsTab.kind === 'files') setWsState((prev) => stepFileTabHistory(prev, activeWsTab.id, delta))
+              }}
+              onToggleTree={(open) => {
+                if (activeWsTab.kind === 'files') setWsState((prev) => setFileTabTreeOpen(prev, activeWsTab.id, open ?? !activeWsTab.treeOpen))
+              }}
+              onOpenFile={(req, opts) => store.openFile(req, { inCurrentTab: !opts?.newTab })}
+              onOpenPresented={(keyOrPath, opts) => store.openPresented(keyOrPath, { inCurrentTab: !opts?.newTab })}
             />
           </div>
         )}
+
+        {/* Subagents pane */}
+        {allowSubagents && activeWsTab.kind === 'subagents' && (
+          <div className="orca-sidebar-pane" role="tabpanel">
+            <SubagentsTab store={store} sessionId={sessionId} cwd={cwd} events={events} go={go} />
+          </div>
+        )}
+
+        {/* Persistent Terminal tabs (kept alive while open so switching tabs never drops PTYs) */}
+        {allowTerminal && terminalTabs.map((tab) => {
+          const isActive = tab.id === activeWsTab.id
+          return (
+            <div
+              key={tab.terminalKey ?? tab.id}
+              className="orca-sidebar-pane"
+              role="tabpanel"
+              hidden={!isActive}
+            >
+              <TerminalTab
+                sessionId={terminalSessionId ?? sessionId}
+                deviceId={deviceId}
+                cwd={cwd}
+                agentId={agentId}
+                sessionEngineRef={sessionEngineRef}
+                visible={store.visible && isActive}
+              />
+            </div>
+          )
+        })}
+
+        {/* Persistent Native Browser tabs (each is a top-level tab; no nested browser tab strip) */}
+        {allowBrowser && browserTabs.map((tab) => {
+          const isActive = tab.id === activeWsTab.id
+          const browserId = tab.browserId ?? `b_${tab.id}`
+          return (
+            <div
+              key={browserId}
+              className="orca-sidebar-pane"
+              role="tabpanel"
+              hidden={!isActive}
+            >
+              <BrowserTab
+                id={browserId}
+                active={store.visible && isActive}
+                initialUrl={tab.initialUrl ?? ''}
+                focusAddressTick={isActive ? browserFocusTick : 0}
+                onStateChange={(update) => handleBrowserStateChange(tab.id, update)}
+                onOpenRequested={handleBrowserOpenRequested}
+              />
+            </div>
+          )
+        })}
       </div>
     </aside>
   )

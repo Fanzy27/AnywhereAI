@@ -547,6 +547,197 @@ export class Hub {
     return r.rows[0].node_rev
   }
 
+  /**
+   * Automatic device identity continuity on reconnect / re-pair (`core.hello`):
+   *
+   * When the exact same physical machine (`machineFingerprint` + platform), the exact same SSH remote host
+   * (`transport='ssh-relay'` + `remoteHostname`/`remoteHome` or `sshHost`/`sshUser`), or the singleton
+   * Super Agent reconnects under a NEW `deviceId` (e.g. after re-pairing, re-adding an SSH relay, or
+   * restoring a backup), adopt all operational ownership (`projects`, `sessions`, `session_digest_head`,
+   * `tasks`, `reminders`, `information_sources`, `agent_preferences`, `agent_device_tiers`, `device_agent_tier`)
+   * from any OFFLINE/revoked superseded `deviceId` sharing that identity, and revoke stale un-revoked duplicates.
+   *
+   * Safety invariants:
+   *  - Never matches generic display names alone (requires strong identity keys).
+   *  - Never steals from an actively connected live WebSocket (`this.links.has(cand.id)`).
+   *  - Never mutates append-only `message_ledger`.
+   *  - Runs atomically in one Postgres transaction BEFORE `cursorsFor(deviceId)` so the reconnected node
+   *    immediately receives resume cursors and `ensureDeviceSession` can auto-reopen sessions via `engineRef`.
+   */
+  async adoptSupersededDevices(
+    deviceId: string,
+    node: NodeHello,
+  ): Promise<{ adoptedDeviceIds: string[]; sessionsMoved: number; projectsMoved: number }> {
+    const targetKeys = deviceIdentityKeys(node)
+    if (targetKeys.length === 0) {
+      return { adoptedDeviceIds: [], sessionsMoved: 0, projectsMoved: 0 }
+    }
+    const targetKeySet = new Set(targetKeys)
+    const isSuper = node.agents.some((a) => a.kind === 'super')
+
+    const rows = (await this.db.query<{ id: string; revoked_at: string | number | null; node_hello: NodeHello | null }>(
+      `SELECT id, revoked_at, node_hello FROM devices WHERE id <> $1 AND node_hello IS NOT NULL`,
+      [deviceId],
+    )).rows
+
+    const candidates = rows.filter((row) => {
+      if (this.links.has(row.id)) return false
+      const candNode = row.node_hello
+      if (!candNode) return false
+      const candIsSuper = Array.isArray(candNode.agents) && candNode.agents.some((a) => a.kind === 'super')
+      if (candIsSuper !== isSuper) return false
+      const candKeys = deviceIdentityKeys(candNode)
+      return candKeys.some((k) => targetKeySet.has(k))
+    })
+
+    if (candidates.length === 0) {
+      return { adoptedDeviceIds: [], sessionsMoved: 0, projectsMoved: 0 }
+    }
+
+    const now = Date.now()
+    const adoptedDeviceIds: string[] = []
+    const movedProjectIds = new Set<string>()
+    const movedSessionIds = new Set<string>()
+
+    await this.db.tx(async (c) => {
+      for (const cand of candidates) {
+        const oldId = cand.id
+        const rProj = await c.query<{ id: string }>(
+          `UPDATE projects SET device_id = $2 WHERE device_id = $1 RETURNING id`,
+          [oldId, deviceId],
+        )
+        for (const r of rProj.rows) movedProjectIds.add(r.id)
+
+        let botProjCount = 0
+        if (isSuper) {
+          const rBotProj = await c.query<{ id: string }>(
+            `UPDATE projects SET bot_device_id = $2 WHERE bot_device_id = $1 RETURNING id`,
+            [oldId, deviceId],
+          )
+          botProjCount = rBotProj.rows.length
+          for (const r of rBotProj.rows) movedProjectIds.add(r.id)
+        }
+
+        const rSess = await c.query<{ id: string }>(
+          `UPDATE sessions SET device_id = $2 WHERE device_id = $1 RETURNING id`,
+          [oldId, deviceId],
+        )
+        for (const r of rSess.rows) movedSessionIds.add(r.id)
+
+        const rDig = await c.query(`UPDATE session_digest_head SET device_id = $2 WHERE device_id = $1`, [oldId, deviceId])
+        const rTask = await c.query(`UPDATE tasks SET device_id = $2 WHERE device_id = $1`, [oldId, deviceId])
+        const rRem = await c.query(`UPDATE reminders SET device_id = $2 WHERE device_id = $1`, [oldId, deviceId])
+        const rSrc = await c.query(`UPDATE information_sources SET device_id = $2 WHERE device_id = $1`, [oldId, deviceId])
+
+        const rPrefIns = await c.query(
+          `INSERT INTO agent_preferences (device_id, agent_id, permission_mode, mode_id, model, effort, updated_at)
+           SELECT $2, agent_id, permission_mode, mode_id, model, effort, updated_at
+             FROM agent_preferences WHERE device_id = $1
+           ON CONFLICT (device_id, agent_id) DO NOTHING`,
+          [oldId, deviceId],
+        )
+        const rPrefDel = await c.query(`DELETE FROM agent_preferences WHERE device_id = $1`, [oldId])
+
+        const rTierIns = await c.query(
+          `INSERT INTO agent_device_tiers (device_id, agent_id, tier, updated_at, updated_by)
+           SELECT $2, agent_id, tier, updated_at, updated_by
+             FROM agent_device_tiers WHERE device_id = $1
+           ON CONFLICT (device_id, agent_id) DO NOTHING`,
+          [oldId, deviceId],
+        )
+        const rTierDel = await c.query(`DELETE FROM agent_device_tiers WHERE device_id = $1`, [oldId])
+
+        const rDevTierIns = await c.query(
+          `INSERT INTO device_agent_tier (device_id, tier, updated_at, updated_by)
+           SELECT $2, tier, updated_at, updated_by
+             FROM device_agent_tier WHERE device_id = $1
+           ON CONFLICT (device_id) DO NOTHING`,
+          [oldId, deviceId],
+        )
+        const rDevTierDel = await c.query(`DELETE FROM device_agent_tier WHERE device_id = $1`, [oldId])
+
+        await c.query(`DELETE FROM leases WHERE device_id = $1`, [oldId])
+        await c.query(`DELETE FROM device_presence WHERE device_id = $1`, [oldId])
+
+        let revokedOld = false
+        if (cand.revoked_at === null) {
+          const rRev = await c.query(
+            `UPDATE devices SET revoked_at = $2, revoked_reason = 'superseded_by_reconnected_device'
+              WHERE id = $1 AND revoked_at IS NULL`,
+            [oldId, now],
+          )
+          await c.query(
+            `UPDATE device_tokens SET revoked_at = $2, revoked_reason = 'superseded_by_reconnected_device'
+              WHERE device_id = $1 AND revoked_at IS NULL`,
+            [oldId, now],
+          )
+          revokedOld = (rRev.rowCount ?? 0) > 0
+        }
+
+        const movedAnything =
+          revokedOld
+          || rProj.rows.length > 0
+          || botProjCount > 0
+          || rSess.rows.length > 0
+          || (rDig.rowCount ?? 0) > 0
+          || (rTask.rowCount ?? 0) > 0
+          || (rRem.rowCount ?? 0) > 0
+          || (rSrc.rowCount ?? 0) > 0
+          || (rPrefIns.rowCount ?? 0) > 0
+          || (rPrefDel.rowCount ?? 0) > 0
+          || (rTierIns.rowCount ?? 0) > 0
+          || (rTierDel.rowCount ?? 0) > 0
+          || (rDevTierIns.rowCount ?? 0) > 0
+          || (rDevTierDel.rowCount ?? 0) > 0
+        if (movedAnything) adoptedDeviceIds.push(oldId)
+      }
+    })
+
+    if (adoptedDeviceIds.length === 0) {
+      return { adoptedDeviceIds: [], sessionsMoved: 0, projectsMoved: 0 }
+    }
+
+    this.log.info(
+      { deviceId, adoptedDeviceIds, sessionsMoved: movedSessionIds.size, projectsMoved: movedProjectIds.size },
+      'adopted superseded device identity on reconnect',
+    )
+
+    for (const oldId of adoptedDeviceIds) {
+      const g = this.offlineGrace.get(oldId)
+      if (g) {
+        clearTimeout(g.timer)
+        this.offlineGrace.delete(oldId)
+        for (const resolve of g.waiters) { try { resolve(false) } catch { /* ignore */ } }
+        g.waiters.clear()
+      }
+      this.presence.delete(oldId)
+      this.invalidateCatalogs(oldId)
+      if (!this.shuttingDown) {
+        this.fanout.publishGlobal({ type: 'device_presence', deviceId: oldId, online: false, at: now })
+      }
+    }
+
+    if (!this.shuttingDown) {
+      for (const projectId of movedProjectIds) {
+        this.fanout.publishGlobal({ type: 'project_updated', projectId, at: now })
+      }
+      if (movedSessionIds.size > 0) {
+        const listed = await this.store.list({ deviceId, limit: 100 }).catch(() => ({ sessions: [] as SessionMeta[] }))
+        for (const meta of listed.sessions) {
+          if (movedSessionIds.has(meta.id)) {
+            this.fanout.publish(meta.id, { type: 'meta', session: meta })
+          }
+        }
+      }
+    }
+
+    return {
+      adoptedDeviceIds,
+      sessionsMoved: movedSessionIds.size,
+      projectsMoved: movedProjectIds.size,
+    }
+  }
+
   // ── hub -> device ────────────────────────────────────────────────────────────────────────────────────────
   async callDevice<M extends MethodName>(deviceId: string, method: M, params: ParamsOf<M>, timeoutMs?: number): Promise<ResultOf<M>> {
     let l = this.links.get(deviceId)
@@ -4357,4 +4548,42 @@ export class Hub {
     await Promise.allSettled([...this.presenceJobs])
     await this.sseReplay?.flush()
   }
+}
+
+/**
+ * Derive strong, deterministic identity keys from a device's `NodeHello` so the Hub can recognize
+ * the exact same physical machine, SSH remote host, or singleton Super Agent when it reconnects
+ * under a newly paired `deviceId` and seamlessly adopt its sessions, projects, and preferences.
+ *
+ * Returns `[]` when no strong identity signal is present (never matches by display name alone).
+ */
+export function deviceIdentityKeys(node: NodeHello | null | undefined): string[] {
+  if (!node || typeof node !== 'object') return []
+  const agents = Array.isArray(node.agents) ? node.agents : []
+  if (agents.some((a) => a && a.kind === 'super')) {
+    return ['super-agent:singleton']
+  }
+  const meta = (node.meta && typeof node.meta === 'object' ? node.meta : undefined) as Record<string, unknown> | undefined
+  if (!meta) return []
+  const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
+  if (meta['transport'] === 'ssh-relay') {
+    const keys: string[] = []
+    const remoteHostname = str(meta['remoteHostname']).toLowerCase()
+    const remoteHome = str(meta['remoteHome'])
+    if (remoteHostname && remoteHome) {
+      keys.push(`ssh-host:${remoteHostname}::${remoteHome}`)
+    }
+    const sshHost = str(meta['sshHost']).toLowerCase()
+    if (sshHost) {
+      const userOrHome = (str(meta['sshUser']) || remoteHome).toLowerCase()
+      keys.push(`ssh-target:${sshHost}::${userOrHome}`)
+    }
+    return [...new Set(keys)]
+  }
+  const fp = str(meta['machineFingerprint']).toLowerCase()
+  if (fp.length >= 16) {
+    const platform = str(node.device?.platform).toLowerCase() || 'unknown'
+    return [`machine:${platform}::${fp}`]
+  }
+  return []
 }

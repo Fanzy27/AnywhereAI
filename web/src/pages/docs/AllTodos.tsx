@@ -142,71 +142,84 @@ export function AllTodosPanel({
             const projTarget = x.projectPath ?? (x.project ? ctx.resolve(x.project)?.path : undefined)
             const sourcePath = x.doc?.path && x.doc.path !== 'inbox/tasks' ? x.doc.path : undefined
             const projLabel = x.project || (x.projectPath ? ctx.resolve(x.projectPath)?.title ?? x.projectPath : undefined)
+            const hasActs = Boolean(ctx.onOpenTodoDetail || ctx.onStartTodo || ctx.onOpenTodoSession)
+            const hasMeta = Boolean(projLabel || sourcePath || x.due || x.by === 'agent' || hasActs)
+            const dueText = x.due ? (x.due.slice(0, 4) !== today.slice(0, 4) ? x.due : x.due.slice(5)) : undefined
             return (
-              <li key={x.id}>
+              <li key={x.id} className="docs-todo-row">
                 <Check_ checked={x.done} onChange={() => onToggle(x.id)} label={x.text} />
-                <span className={cx('grow', x.done && 'docs-struck')}>
-                  <Inline text={x.text} ctx={ctx} />
-                  {x.detailDoc && (
-                    <> <button type="button" className="docs-wl docs-todo-link" onClick={() => ctx.open(x.detailDoc!)}>{t('todoDetail.detailLinkLabel')}</button></>
-                  )}
-                  {(x.links ?? []).filter((p) => !/^https?:/.test(p)).map((p) => {
-                    const hit = ctx.resolve(p)
-                    return (
-                      <Fragment key={p}>
-                        {' '}
-                        <button type="button" className="docs-wl docs-todo-link" onClick={() => ctx.open(hit?.path ?? p)}>
-                          {hit?.title ?? p}
+                <div className="docs-todo-body">
+                  <div className={cx('docs-todo-title', 'grow', x.done && 'docs-struck')}>
+                    <Inline text={x.text} ctx={ctx} />
+                    {x.detailDoc && (
+                      <> <button type="button" className="docs-wl docs-todo-link" onClick={() => ctx.open(x.detailDoc!)}>{t('todoDetail.detailLinkLabel')}</button></>
+                    )}
+                    {(x.links ?? []).filter((p) => !/^https?:/.test(p)).map((p) => {
+                      const hit = ctx.resolve(p)
+                      return (
+                        <Fragment key={p}>
+                          {' '}
+                          <button type="button" className="docs-wl docs-todo-link" onClick={() => ctx.open(hit?.path ?? p)}>
+                            {hit?.title ?? p}
+                          </button>
+                        </Fragment>
+                      )
+                    })}
+                  </div>
+                  {hasMeta && (
+                    <div className="docs-todo-meta">
+                      {projLabel ? (
+                        <button
+                          type="button"
+                          className="docs-todo-proj"
+                          onClick={() => { if (projTarget ?? sourcePath) ctx.open((projTarget ?? sourcePath)!) }}
+                          title={projTarget ?? projLabel}
+                        >
+                          <Briefcase size={11} aria-hidden />
+                          <span>{projLabel}</span>
                         </button>
-                      </Fragment>
-                    )
-                  })}
-                </span>
-                {projLabel ? (
-                  <button
-                    type="button"
-                    className="docs-todo-proj"
-                    onClick={() => { if (projTarget ?? sourcePath) ctx.open((projTarget ?? sourcePath)!) }}
-                    title={projTarget ?? projLabel}
-                  >
-                    <Briefcase size={11} aria-hidden />
-                    <span>{projLabel}</span>
-                  </button>
-                ) : sourcePath ? (
-                  <button
-                    type="button"
-                    className="docs-todo-proj is-doc"
-                    onClick={() => ctx.open(sourcePath)}
-                    title={sourcePath}
-                  >
-                    <span>{ctx.resolve(sourcePath)?.title ?? sourcePath}</span>
-                  </button>
-                ) : null}
-                {ctx.onOpenTodoDetail && (
-                  <button
-                    type="button"
-                    className={cx('docs-todo-detail-btn', hasDetail && 'has-detail')}
-                    onClick={() => ctx.onOpenTodoDetail!(x)}
-                    aria-label={t('todoDetail.open', { text: x.text })}
-                    title={t('todoDetail.title')}
-                  >
-                    <FileText size={13} aria-hidden />
-                  </button>
-                )}
-                {x.due && (
-                  <span className={cx('docs-due', x.due < today && !x.done && 'is-late')}>
-                    {x.due.slice(5)}
-                  </span>
-                )}
-                {x.by === 'agent' && <AiMark size={12} className="docs-agent-ic" aria-label={t('common.agent')} />}
-                {(ctx.onStartTodo || ctx.onOpenTodoSession) && (
-                  <TodoSessionChip
-                    todo={x}
-                    onStart={!x.done && ctx.onStartTodo ? () => ctx.onStartTodo!(x) : undefined}
-                    onOpenSession={ctx.onOpenTodoSession}
-                    className="docs-todo-chip"
-                  />
-                )}
+                      ) : sourcePath ? (
+                        <button
+                          type="button"
+                          className="docs-todo-proj is-doc"
+                          onClick={() => ctx.open(sourcePath)}
+                          title={sourcePath}
+                        >
+                          <span>{ctx.resolve(sourcePath)?.title ?? sourcePath}</span>
+                        </button>
+                      ) : null}
+                      {dueText && (
+                        <span className={cx('docs-due', x.due! < today && !x.done && 'is-late')} title={x.due}>
+                          {dueText}
+                        </span>
+                      )}
+                      {x.by === 'agent' && <AiMark size={12} className="docs-agent-ic" aria-label={t('common.agent')} />}
+                      {hasActs && (
+                        <span className="docs-todo-acts">
+                          {ctx.onOpenTodoDetail && (
+                            <button
+                              type="button"
+                              className={cx('docs-todo-detail-btn', hasDetail && 'has-detail')}
+                              onClick={() => ctx.onOpenTodoDetail!(x)}
+                              aria-label={t('todoDetail.open', { text: x.text })}
+                              title={t('todoDetail.title')}
+                            >
+                              <FileText size={13} aria-hidden />
+                            </button>
+                          )}
+                          {(ctx.onStartTodo || ctx.onOpenTodoSession) && (
+                            <TodoSessionChip
+                              todo={x}
+                              onStart={!x.done && ctx.onStartTodo ? () => ctx.onStartTodo!(x) : undefined}
+                              onOpenSession={ctx.onOpenTodoSession}
+                              className="docs-todo-chip"
+                            />
+                          )}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
               </li>
             )
           })}

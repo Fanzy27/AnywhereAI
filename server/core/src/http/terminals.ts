@@ -18,9 +18,38 @@ function parse<T extends z.ZodType>(schema: T, value: unknown): z.infer<T> {
 }
 
 const DEVICE_TERMINAL_SESSION_ID = '__device__'
+const ROUTE_CACHE_TTL_MS = 15_000
+const ROUTE_CACHE_MAX = 512
 
 export function terminalRoutes(app: FastifyInstance, hub: Hub, auth: (req: FastifyRequest, need: 'write') => Promise<Principal>): void {
   const owner = async (req: FastifyRequest) => { const principal = await auth(req, 'write'); return principal.kind === 'admin' ? 'admin' : principal.tokenId }
+  // Short-TTL verified terminal route cache: avoids running 2 PostgreSQL queries on every keystroke and output poll,
+  // while still verifying live online status (`hub.isOnline`) synchronously on every request and re-checking DB every 15 s.
+  const routeCache = new Map<string, { deviceId: string; ownerId: string; verifiedAt: number }>()
+  const cacheKey = (scope: string, terminalId: string) => `${scope}\u0000${terminalId}`
+  const rememberRoute = (scope: string, terminalId: string, deviceId: string, ownerId: string) => {
+    const k = cacheKey(scope, terminalId)
+    routeCache.delete(k)
+    routeCache.set(k, { deviceId, ownerId, verifiedAt: Date.now() })
+    if (routeCache.size > ROUTE_CACHE_MAX) {
+      const oldest = routeCache.keys().next().value
+      if (oldest !== undefined) routeCache.delete(oldest)
+    }
+  }
+  const forgetRoute = (scope: string, terminalId: string) => {
+    routeCache.delete(cacheKey(scope, terminalId))
+  }
+  const resolveCached = (scope: string, terminalId: string, ownerId: string): string | undefined => {
+    const k = cacheKey(scope, terminalId)
+    const hit = routeCache.get(k)
+    if (!hit) return undefined
+    if (hit.ownerId !== ownerId) return undefined
+    if (Date.now() - hit.verifiedAt > ROUTE_CACHE_TTL_MS || !hub.isOnline(hit.deviceId)) {
+      routeCache.delete(k)
+      return undefined
+    }
+    return hit.deviceId
+  }
   const requireDeviceTerminal = async (deviceId: string) => {
     await hub.ensureDeviceOnline(deviceId)
     const device = (await hub.db.query<{ node_hello: unknown; revoked_at: string | null }>('SELECT node_hello, revoked_at FROM devices WHERE id=$1', [deviceId])).rows[0]
@@ -36,28 +65,64 @@ export function terminalRoutes(app: FastifyInstance, hub: Hub, auth: (req: Fasti
     await hub.ensureDeviceOnline(session.device_id)
     return requireDeviceTerminal(session.device_id)
   }
+  const resolveSessionTerminalDevice = async (sessionId: string, terminalId: string, ownerId: string) => {
+    const cached = resolveCached(`ses:${sessionId}`, terminalId, ownerId)
+    if (cached) return cached
+    const dev = await target(sessionId)
+    rememberRoute(`ses:${sessionId}`, terminalId, dev, ownerId)
+    return dev
+  }
+  const resolveDeviceTerminalDevice = async (deviceId: string, terminalId: string, ownerId: string) => {
+    const cached = resolveCached(`dev:${deviceId}`, terminalId, ownerId)
+    if (cached) return cached
+    const dev = await requireDeviceTerminal(deviceId)
+    rememberRoute(`dev:${deviceId}`, terminalId, dev, ownerId)
+    return dev
+  }
   app.post('/api/v1/sessions/:id/terminals', async req => {
     const ownerId = await owner(req), { id } = parse(Session, req.params)
     const size = parse(Size, req.body ?? {})
     const device = await target(id)
-    return TerminalInfoSchema.parse(await hub.callDevice(device, 'node.terminal.open', { sessionId: id, ownerId, terminalId: `term_${randomUUID()}`, ...size }))
+    const terminalId = `term_${randomUUID()}`
+    const opened = TerminalInfoSchema.parse(await hub.callDevice(device, 'node.terminal.open', { sessionId: id, ownerId, terminalId, ...size }))
+    rememberRoute(`ses:${id}`, opened.terminalId, device, ownerId)
+    return opened
   })
   app.get('/api/v1/sessions/:id/terminals/:terminalId', async req => {
     const ownerId = await owner(req), { id, terminalId } = parse(Target, req.params)
     const { after } = parse(z.object({ after: z.coerce.number().int().nonnegative().default(0) }), req.query)
-    return TerminalReadResultSchema.parse(await hub.callDevice(await target(id), 'node.terminal.read', { sessionId: id, terminalId, ownerId, after }))
+    const device = await resolveSessionTerminalDevice(id, terminalId, ownerId)
+    try {
+      return TerminalReadResultSchema.parse(await hub.callDevice(device, 'node.terminal.read', { sessionId: id, terminalId, ownerId, after }))
+    } catch (e) {
+      forgetRoute(`ses:${id}`, terminalId)
+      throw e
+    }
   })
   app.post('/api/v1/sessions/:id/terminals/:terminalId/input', async req => {
     const ownerId = await owner(req), { id, terminalId } = parse(Target, req.params)
     const input = parse(Input, req.body)
-    return hub.callDevice(await target(id), 'node.terminal.input', { sessionId: id, terminalId, ownerId, ...input })
+    const device = await resolveSessionTerminalDevice(id, terminalId, ownerId)
+    try {
+      return await hub.callDevice(device, 'node.terminal.input', { sessionId: id, terminalId, ownerId, ...input })
+    } catch (e) {
+      forgetRoute(`ses:${id}`, terminalId)
+      throw e
+    }
   })
   app.post('/api/v1/sessions/:id/terminals/:terminalId/resize', async req => {
     const ownerId = await owner(req), { id, terminalId } = parse(Target, req.params)
-    return hub.callDevice(await target(id), 'node.terminal.resize', { sessionId: id, terminalId, ownerId, ...parse(Size, req.body) })
+    const device = await resolveSessionTerminalDevice(id, terminalId, ownerId)
+    try {
+      return await hub.callDevice(device, 'node.terminal.resize', { sessionId: id, terminalId, ownerId, ...parse(Size, req.body) })
+    } catch (e) {
+      forgetRoute(`ses:${id}`, terminalId)
+      throw e
+    }
   })
   app.delete('/api/v1/sessions/:id/terminals/:terminalId', async req => {
     const ownerId = await owner(req), { id, terminalId } = parse(Target, req.params)
+    forgetRoute(`ses:${id}`, terminalId)
     return hub.callDevice(await target(id), 'node.terminal.close', { sessionId: id, terminalId, ownerId })
   })
 
@@ -66,24 +131,46 @@ export function terminalRoutes(app: FastifyInstance, hub: Hub, auth: (req: Fasti
     const ownerId = await owner(req), { id } = parse(Session, req.params)
     const size = parse(Size, req.body ?? {})
     const device = await requireDeviceTerminal(id)
-    return TerminalInfoSchema.parse(await hub.callDevice(device, 'node.terminal.open', { sessionId: DEVICE_TERMINAL_SESSION_ID, ownerId, terminalId: `term_${randomUUID()}`, ...size }))
+    const terminalId = `term_${randomUUID()}`
+    const opened = TerminalInfoSchema.parse(await hub.callDevice(device, 'node.terminal.open', { sessionId: DEVICE_TERMINAL_SESSION_ID, ownerId, terminalId, ...size }))
+    rememberRoute(`dev:${id}`, opened.terminalId, device, ownerId)
+    return opened
   })
   app.get('/api/v1/devices/:id/terminals/:terminalId', async req => {
     const ownerId = await owner(req), { id, terminalId } = parse(Target, req.params)
     const { after } = parse(z.object({ after: z.coerce.number().int().nonnegative().default(0) }), req.query)
-    return TerminalReadResultSchema.parse(await hub.callDevice(await requireDeviceTerminal(id), 'node.terminal.read', { sessionId: DEVICE_TERMINAL_SESSION_ID, terminalId, ownerId, after }))
+    const device = await resolveDeviceTerminalDevice(id, terminalId, ownerId)
+    try {
+      return TerminalReadResultSchema.parse(await hub.callDevice(device, 'node.terminal.read', { sessionId: DEVICE_TERMINAL_SESSION_ID, terminalId, ownerId, after }))
+    } catch (e) {
+      forgetRoute(`dev:${id}`, terminalId)
+      throw e
+    }
   })
   app.post('/api/v1/devices/:id/terminals/:terminalId/input', async req => {
     const ownerId = await owner(req), { id, terminalId } = parse(Target, req.params)
     const input = parse(Input, req.body)
-    return hub.callDevice(await requireDeviceTerminal(id), 'node.terminal.input', { sessionId: DEVICE_TERMINAL_SESSION_ID, terminalId, ownerId, ...input })
+    const device = await resolveDeviceTerminalDevice(id, terminalId, ownerId)
+    try {
+      return await hub.callDevice(device, 'node.terminal.input', { sessionId: DEVICE_TERMINAL_SESSION_ID, terminalId, ownerId, ...input })
+    } catch (e) {
+      forgetRoute(`dev:${id}`, terminalId)
+      throw e
+    }
   })
   app.post('/api/v1/devices/:id/terminals/:terminalId/resize', async req => {
     const ownerId = await owner(req), { id, terminalId } = parse(Target, req.params)
-    return hub.callDevice(await requireDeviceTerminal(id), 'node.terminal.resize', { sessionId: DEVICE_TERMINAL_SESSION_ID, terminalId, ownerId, ...parse(Size, req.body) })
+    const device = await resolveDeviceTerminalDevice(id, terminalId, ownerId)
+    try {
+      return await hub.callDevice(device, 'node.terminal.resize', { sessionId: DEVICE_TERMINAL_SESSION_ID, terminalId, ownerId, ...parse(Size, req.body) })
+    } catch (e) {
+      forgetRoute(`dev:${id}`, terminalId)
+      throw e
+    }
   })
   app.delete('/api/v1/devices/:id/terminals/:terminalId', async req => {
     const ownerId = await owner(req), { id, terminalId } = parse(Target, req.params)
+    forgetRoute(`dev:${id}`, terminalId)
     return hub.callDevice(await requireDeviceTerminal(id), 'node.terminal.close', { sessionId: DEVICE_TERMINAL_SESSION_ID, terminalId, ownerId })
   })
 }

@@ -63,7 +63,7 @@ export const DS_BOT_COLLAB_TOOLS = new Set([
   'read_own_chat',
 ])
 
-/** DS-Bot persistent browser plugin tool surfaces (`task` = 1 tool; `script` = 3 tools). */
+/** DS-Bot persistent browser plugin tool surfaces (`task` = 1 tool; `script` = 3 tools; `refs` = 12 tools). */
 export const DS_BOT_BROWSER_TASK_TOOLS = new Set([
   'browser_task',
 ])
@@ -74,13 +74,29 @@ export const DS_BOT_BROWSER_SCRIPT_TOOLS = new Set([
   'browser_resume',
 ])
 
+export const DS_BOT_BROWSER_REFS_TOOLS = new Set([
+  'browser_open',
+  'browser_snapshot',
+  'browser_click',
+  'browser_upload',
+  'browser_type',
+  'browser_select',
+  'browser_press',
+  'browser_tabs',
+  'browser_back',
+  'browser_screenshot',
+  'browser_handoff',
+  'browser_resume',
+])
+
 export const DS_BOT_ALL_BROWSER_TOOLS = new Set([
   ...DS_BOT_BROWSER_TASK_TOOLS,
   ...DS_BOT_BROWSER_SCRIPT_TOOLS,
+  ...DS_BOT_BROWSER_REFS_TOOLS,
 ])
 
 /**
- * Canonical Hub MCP whitelist for Chief (built-in Super Agent, 28 tools).
+ * Canonical Hub MCP whitelist for Chief (built-in Super Agent, 29 tools).
  * Excludes worker-only tools (`project_escalate`, `candidate_write`, `window_skip`, `report_deliver`, `notify_anywhere`,
  * `source_window_get`, `source_windows_list`) and all deprecated/removed tools.
  */
@@ -95,6 +111,7 @@ export const CHIEF_MCP_TOOLS = new Set([
   'mcp__anywhere__agent_ask',
   'mcp__anywhere__agent_send',
   'mcp__anywhere__agent_stop',
+  'mcp__anywhere__task_cancel',
   'mcp__anywhere__session_archive',
   'mcp__anywhere__project_dispatch',
   'mcp__anywhere__review_request',
@@ -175,7 +192,15 @@ export const BUILTIN_WORKER_MESSAGE_DENY_REASON =
 export const BUILTIN_WORKER_LIST_DENY_REASON =
   '信息源Bot 与 简报Bot 是平台内置后台管道角色，不属于可对话的团队 Bot，不可通过 list_bots 检索或通过 message_bot 对话。'
 
+export const PROJECT_BOT_MESSAGE_DENY_REASON =
+  '托管项目管家（Project Bot）禁止通过 message_bot 直接对话（避免与 project_dispatch / project_escalate 双通道重复唤醒及多轮消息轰炸）。请统一使用 mcp__anywhere__project_dispatch(project=..., goal=..., reply_to=...)；若仅为单向同步、无需对方回复确认，请传 reply_to="none"。查项目进展请直接用 project_board / session_list。'
+
+export const MESSAGE_BOT_PING_PONG_DENY_REASON =
+  '防消息轰炸熔断：10 分钟内无用户新消息介入时，禁止通过 message_bot 与同一 Bot 连续多轮往返（上限 2 次）。请直接汇总当前结论或阻塞一次性告知用户，或调用 inbox_request 请用户决策。'
+
 const BUILTIN_WORKER_IDS = new Set(['ag_monitor', 'ag_reporter'])
+const MESSAGE_BOT_PING_PONG_WINDOW_MS = 10 * 60_000
+const MESSAGE_BOT_PING_PONG_MAX_SENDS = 2
 
 function normalizePeerRef(raw) {
   if (typeof raw !== 'string') return ''
@@ -194,6 +219,46 @@ export function isBuiltinWorkerPeerRef(rawRef, customChecker) {
   if (isBuiltinWorkerBotName(clean)) return true
   if (typeof customChecker === 'function' && Boolean(customChecker(clean))) return true
   return false
+}
+
+export function isManagedProjectBotPeerRef(rawRef, customChecker) {
+  const clean = normalizePeerRef(rawRef)
+  if (clean === '') return false
+  if (typeof customChecker === 'function' && Boolean(customChecker(clean))) return true
+  return false
+}
+
+function hasHumanUserMessage(messages) {
+  if (!Array.isArray(messages)) return false
+  return messages.some((msg) => {
+    if (!msg || typeof msg !== 'object' || msg.role !== 'user') return false
+    const src = msg.source
+    if (src === undefined || src === null) return true
+    if (typeof src === 'object' && src.kind === 'user') return true
+    return false
+  })
+}
+
+function checkAndRecordMessageBotSend(state, args) {
+  if (args?.reply_to === 'user') return { allowed: true }
+  const peerKey = normalizePeerRef(args?.to).toLowerCase()
+  if (peerKey === '') return { allowed: true }
+  const now = state.now()
+  const cutoff = Math.max(now - MESSAGE_BOT_PING_PONG_WINDOW_MS, state.lastHumanUserAt ?? 0)
+  const prev = state.messageBotSends.get(peerKey) ?? []
+  const recent = prev.filter((ts) => ts > cutoff)
+  if (recent.length >= MESSAGE_BOT_PING_PONG_MAX_SENDS) {
+    state.messageBotSends.set(peerKey, recent)
+    return { allowed: false, count: recent.length }
+  }
+  recent.push(now)
+  state.messageBotSends.set(peerKey, recent)
+  if (state.messageBotSends.size > 128) {
+    for (const [k, list] of state.messageBotSends) {
+      if (list.every((ts) => ts <= cutoff)) state.messageBotSends.delete(k)
+    }
+  }
+  return { allowed: true, count: recent.length }
 }
 
 function extractToolCallArgs(exec) {
@@ -296,7 +361,7 @@ function attachPeerBotChannelGuards(agent, getCustomChecker) {
 }
 
 /**
- * Resolve DS-Bot persistent browser plugin configuration from env (`AA_BROWSER_PLUGIN=task|script|off`).
+ * Resolve DS-Bot persistent browser plugin configuration from env (`AA_BROWSER_PLUGIN=task|script|refs|off`).
  * Defaults to `'task'` (single isolated `browser_task(goal)` tool with per-Bot persistent profile & ARIA refs).
  */
 export function resolveBrowserPluginConfig(env = process.env) {
@@ -305,12 +370,16 @@ export function resolveBrowserPluginConfig(env = process.env) {
     ? null
     : raw === 'script'
       ? 'script'
-      : 'task'
+      : raw === 'refs'
+        ? 'refs'
+        : 'task'
   const allowedTools = plugin === 'script'
     ? new Set(DS_BOT_BROWSER_SCRIPT_TOOLS)
-    : plugin === 'task'
-      ? new Set(DS_BOT_BROWSER_TASK_TOOLS)
-      : new Set()
+    : plugin === 'refs'
+      ? new Set(DS_BOT_BROWSER_REFS_TOOLS)
+      : plugin === 'task'
+        ? new Set(DS_BOT_BROWSER_TASK_TOOLS)
+        : new Set()
   const headless = env?.AA_BROWSER_HEADLESS === '0' || env?.AA_BROWSER_HEADLESS === 'false' ? false : true
   return { plugin, allowedTools, headless }
 }
@@ -439,6 +508,18 @@ export function ensureMarkAgentLoopRequest() {
 const rootLlmFilters = new WeakMap()
 
 /**
+ * Detect DS-Bot's nested `browser_task` tool-loop LLM request.
+ * `ds-bot/src/host/browser/session-model.js` reuses the owning Bot's `sessionId` and supplies the 12 internal
+ * ARIA-ref driver tools (`browser_open`, `browser_snapshot`, `browser_click`, ...). Only sessions authorized
+ * for `browser_task` may pass those nested driver tools through `llm/stream` unfiltered.
+ */
+export function isBrowserTaskDriverCall(options, checkToolAllowed) {
+  if (typeof checkToolAllowed !== 'function' || !checkToolAllowed('browser_task')) return false
+  if (!Array.isArray(options?.tools) || options.tools.length === 0) return false
+  return options.tools.every((tool) => DS_BOT_BROWSER_REFS_TOOLS.has(tool?.name ?? tool?.function?.name))
+}
+
+/**
  * Filter `options.tools` in `llm/stream` for a single agent/session. This catches locally-scoped tools
  * (like DS-Bot `rt.teamTools`) that DSH's `tools.restrict()` cannot mask.
  */
@@ -455,6 +536,7 @@ export function registerSessionLlmToolFilter(agent, predicate, label = 'anywhere
       const sid = options?.sessionId
       const check = typeof sid === 'string' && sid !== '' ? sessionMap.get(sid) : undefined
       if (!check || !Array.isArray(options?.tools)) return next()
+      if (isBrowserTaskDriverCall(options, check)) return next()
       const filtered = options.tools.filter((tool) => {
         const name = tool?.name ?? tool?.function?.name
         return check(name)
@@ -570,7 +652,7 @@ const promptFiltersInstalled = new WeakSet()
  * - Filters `assembled.tools` when present on older DSH assemblies;
  * - Removes preset-level `dsh-time-context` ("Browser time zone unavailable. Ask the user...") and `ds-bot-time-context`.
  */
-export function attachPromptAssemblyFilter(agent, { dropSections = DEFAULT_DROPPED_PROMPT_SECTIONS, isToolAllowed } = {}) {
+export function attachPromptAssemblyFilter(agent, { dropSections = DEFAULT_DROPPED_PROMPT_SECTIONS, isToolAllowed, onHumanUserMessage } = {}) {
   if (!agent?.ctx || typeof agent.ctx.on !== 'function') return false
   if (promptFiltersInstalled.has(agent)) return true
   promptFiltersInstalled.add(agent)
@@ -597,9 +679,15 @@ export function attachPromptAssemblyFilter(agent, { dropSections = DEFAULT_DROPP
       ...(Array.isArray(assembled.tools) ? { tools: nextTools } : {}),
     }
   })
-  agent.ctx.on('agent/pre-step', async (_payload, next) => {
+  agent.ctx.on('agent/pre-step', async (payload, next) => {
+    if (typeof onHumanUserMessage === 'function' && hasHumanUserMessage(payload?.messages)) {
+      onHumanUserMessage()
+    }
     const decision = await next()
     if (!decision || decision.kind === 'reject' || !Array.isArray(decision.messages)) return decision
+    if (typeof onHumanUserMessage === 'function' && hasHumanUserMessage(decision.messages)) {
+      onHumanUserMessage()
+    }
     const nextMessages = decision.messages.filter((msg) => !STRIPPED_TIME_CONTEXT_KINDS.has(msg?.source?.kind))
     if (nextMessages.length === decision.messages.length) return decision
     return { ...decision, messages: nextMessages }
@@ -647,7 +735,7 @@ export function syncContractSection(agent, contractText, label = 'anywhere: plat
 
 const chiefStates = new WeakMap()
 
-export function enforceChiefPolicy({ agent, rootTools, contractText, isUserMcpTool, browserPlugin, isBuiltinWorkerTarget } = {}) {
+export function enforceChiefPolicy({ agent, rootTools, contractText, isUserMcpTool, browserPlugin, isBuiltinWorkerTarget, isManagedProjectBotTarget, now = Date.now } = {}) {
   if (!agent || !agent.ctx) {
     return { alreadyApplied: false, updated: false, allowedGlobal: [], deniedGlobal: [], guarded: false, promptOverridden: false, promptFiltered: false }
   }
@@ -656,10 +744,13 @@ export function enforceChiefPolicy({ agent, rootTools, contractText, isUserMcpTo
     const nextUserMcp = typeof isUserMcpTool === 'function' ? isUserMcpTool : existing.isUserMcpTool
     const nextBrowser = browserPlugin !== undefined ? browserPlugin : existing.browserPlugin
     const nextWorkerTarget = typeof isBuiltinWorkerTarget === 'function' ? isBuiltinWorkerTarget : existing.isBuiltinWorkerTarget
+    const nextProjectBotTarget = typeof isManagedProjectBotTarget === 'function' ? isManagedProjectBotTarget : existing.isManagedProjectBotTarget
     const mcpChanged = nextUserMcp !== existing.isUserMcpTool || nextBrowser !== existing.browserPlugin
     existing.isUserMcpTool = nextUserMcp
     existing.browserPlugin = nextBrowser
     existing.isBuiltinWorkerTarget = nextWorkerTarget
+    existing.isManagedProjectBotTarget = nextProjectBotTarget
+    if (typeof now === 'function') existing.now = now
     registerSessionLlmToolFilter(agent, existing.checkToolAllowed, 'anywhere: chief llm tool filter')
     if (mcpChanged && typeof existing.reapplyRestriction === 'function') existing.reapplyRestriction()
     const promptOverridden = syncContractSection(agent, contractText, 'anywhere: chief platform contract')
@@ -670,6 +761,10 @@ export function enforceChiefPolicy({ agent, rootTools, contractText, isUserMcpTo
     isUserMcpTool: typeof isUserMcpTool === 'function' ? isUserMcpTool : undefined,
     browserPlugin,
     isBuiltinWorkerTarget: typeof isBuiltinWorkerTarget === 'function' ? isBuiltinWorkerTarget : undefined,
+    isManagedProjectBotTarget: typeof isManagedProjectBotTarget === 'function' ? isManagedProjectBotTarget : undefined,
+    now: typeof now === 'function' ? now : Date.now,
+    lastHumanUserAt: 0,
+    messageBotSends: new Map(),
     reapplyRestriction: undefined,
     checkToolAllowed: null,
   }
@@ -684,6 +779,10 @@ export function enforceChiefPolicy({ agent, rootTools, contractText, isUserMcpTo
   state.reapplyRestriction = reapply
   const promptFiltered = attachPromptAssemblyFilter(agent, {
     isToolAllowed: (name) => state.checkToolAllowed(name),
+    onHumanUserMessage: () => {
+      state.lastHumanUserAt = state.now()
+      state.messageBotSends.clear()
+    },
   })
 
   let guarded = false
@@ -696,6 +795,13 @@ export function enforceChiefPolicy({ agent, rootTools, contractText, isUserMcpTo
         const args = extractToolCallArgs(exec)
         if (isBuiltinWorkerPeerRef(args.to, state.isBuiltinWorkerTarget)) {
           return { kind: 'deny', reason: BUILTIN_WORKER_MESSAGE_DENY_REASON }
+        }
+        if (isManagedProjectBotPeerRef(args.to, state.isManagedProjectBotTarget)) {
+          return { kind: 'deny', reason: PROJECT_BOT_MESSAGE_DENY_REASON }
+        }
+        const limitCheck = checkAndRecordMessageBotSend(state, args)
+        if (!limitCheck.allowed) {
+          return { kind: 'deny', reason: MESSAGE_BOT_PING_PONG_DENY_REASON }
         }
       }
       if (exec?.name === 'list_bots') {
@@ -725,6 +831,8 @@ export function enforceSubordinateBotPolicy({
   allowBrowser = false,
   browserPlugin,
   isBuiltinWorkerTarget,
+  isManagedProjectBotTarget,
+  now = Date.now,
 } = {}) {
   if (!agent || !agent.ctx) {
     return { alreadyApplied: false, updated: false, allowedGlobal: [], deniedGlobal: [], guarded: false, promptOverridden: false, promptFiltered: false }
@@ -736,6 +844,7 @@ export function enforceSubordinateBotPolicy({
     const nextBrowser = Boolean(allowBrowser)
     const nextPlugin = browserPlugin !== undefined ? browserPlugin : existing.browserPlugin
     const nextWorkerTarget = typeof isBuiltinWorkerTarget === 'function' ? isBuiltinWorkerTarget : existing.isBuiltinWorkerTarget
+    const nextProjectBotTarget = typeof isManagedProjectBotTarget === 'function' ? isManagedProjectBotTarget : existing.isManagedProjectBotTarget
     const changed =
       nextUserMcp !== existing.isUserMcpTool ||
       nextDispatch !== existing.allowProjectDispatch ||
@@ -746,6 +855,8 @@ export function enforceSubordinateBotPolicy({
     existing.allowBrowser = nextBrowser
     existing.browserPlugin = nextPlugin
     existing.isBuiltinWorkerTarget = nextWorkerTarget
+    existing.isManagedProjectBotTarget = nextProjectBotTarget
+    if (typeof now === 'function') existing.now = now
     registerSessionLlmToolFilter(agent, existing.checkToolAllowed, 'anywhere: subordinate-bot llm tool filter')
     if (changed && typeof existing.reapplyRestriction === 'function') existing.reapplyRestriction()
     const promptOverridden = syncContractSection(agent, contractText, 'anywhere: subordinate-bot platform contract')
@@ -758,6 +869,10 @@ export function enforceSubordinateBotPolicy({
     allowBrowser: Boolean(allowBrowser),
     browserPlugin,
     isBuiltinWorkerTarget: typeof isBuiltinWorkerTarget === 'function' ? isBuiltinWorkerTarget : undefined,
+    isManagedProjectBotTarget: typeof isManagedProjectBotTarget === 'function' ? isManagedProjectBotTarget : undefined,
+    now: typeof now === 'function' ? now : Date.now,
+    lastHumanUserAt: 0,
+    messageBotSends: new Map(),
     reapplyRestriction: undefined,
     checkToolAllowed: null,
   }
@@ -777,6 +892,10 @@ export function enforceSubordinateBotPolicy({
   state.reapplyRestriction = reapply
   const promptFiltered = attachPromptAssemblyFilter(agent, {
     isToolAllowed: (name) => state.checkToolAllowed(name),
+    onHumanUserMessage: () => {
+      state.lastHumanUserAt = state.now()
+      state.messageBotSends.clear()
+    },
   })
 
   let guarded = false
@@ -789,6 +908,13 @@ export function enforceSubordinateBotPolicy({
         const args = extractToolCallArgs(exec)
         if (isBuiltinWorkerPeerRef(args.to, state.isBuiltinWorkerTarget)) {
           return { kind: 'deny', reason: BUILTIN_WORKER_MESSAGE_DENY_REASON }
+        }
+        if (isManagedProjectBotPeerRef(args.to, state.isManagedProjectBotTarget)) {
+          return { kind: 'deny', reason: PROJECT_BOT_MESSAGE_DENY_REASON }
+        }
+        const limitCheck = checkAndRecordMessageBotSend(state, args)
+        if (!limitCheck.allowed) {
+          return { kind: 'deny', reason: MESSAGE_BOT_PING_PONG_DENY_REASON }
         }
       }
       if (exec?.name === 'list_bots') {

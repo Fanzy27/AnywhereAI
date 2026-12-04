@@ -44,7 +44,7 @@ import {
 } from '../../lib/api/join'
 import { checkServer, setupValue, type BootstrapAgentMode } from '../../lib/setup'
 import { isNativeApp } from '../../lib/native'
-import { copyText } from '../../lib/clipboard'
+import { copyText, readClipboardText } from '../../lib/clipboard'
 import { AgentSetupChat, buildExternalAgentPrompt } from './AgentSetupChat'
 import { ServerSetupGuide } from './ServerSetupGuide'
 import { QuickApiModal } from './QuickApiModal'
@@ -288,17 +288,16 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
   }
 
   const pasteJoinCode = async () => {
-    try {
-      const text = await navigator.clipboard?.readText?.()
-      if (typeof text === 'string' && text.trim()) {
-        setJoinCode(text.trim())
-        setConnectError('')
-        return
-      }
-      toast(t('scan.pasteEmpty'))
-    } catch {
-      toast(t('scan.pasteDenied'))
+    if (connectBusy) return
+    const res = await readClipboardText()
+    if (res.ok) {
+      setJoinCode(res.text)
+      setConnectError('')
+      setLastErrorCode('')
+      joinCodeRef.current?.focus()
+      return
     }
+    toast(t(res.reason === 'empty' ? 'scan.pasteEmpty' : 'scan.pasteDenied'))
     joinCodeRef.current?.focus()
   }
 
@@ -731,9 +730,10 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
                 className="textarea"
                 minRows={2}
                 value={joinCode}
-                disabled={connectBusy}
+                readOnly={connectBusy}
+                aria-busy={connectBusy || undefined}
                 placeholder={t('first.join.placeholder')}
-                onChange={(e) => { setJoinCode(e.target.value); setConnectError(''); setLastErrorCode('') }}
+                onChange={(e) => { if (connectBusy) return; setJoinCode(e.target.value); setConnectError(''); setLastErrorCode('') }}
                 aria-label={t('first.join.label')}
                 autoCapitalize="off" autoCorrect="off" spellCheck={false}
               />
@@ -742,10 +742,10 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
                 <input
                   className="input"
                   value={joinName}
-                  disabled={connectBusy}
+                  readOnly={connectBusy}
                   placeholder={t('first.join.deviceNamePh')}
                   aria-label={t('first.join.deviceName')}
-                  onChange={(e) => setJoinName(e.target.value)}
+                  onChange={(e) => { if (connectBusy) return; setJoinName(e.target.value) }}
                 />
                 <span className="settings-hint">{t('first.join.deviceNameHint')}</span>
               </label>
@@ -762,9 +762,9 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
                   spellCheck={false}
                   placeholder="https://hub.example.com"
                   value={url}
-                  disabled={connectBusy}
+                  readOnly={connectBusy}
                   aria-invalid={urlBad}
-                  onChange={(e) => { setUrl(e.target.value); setConnectError(''); setLastErrorCode('') }}
+                  onChange={(e) => { if (connectBusy) return; setUrl(e.target.value); setConnectError(''); setLastErrorCode('') }}
                 />
                 <div className="settings-hint">{urlBad ? t('live.server.url.bad') : t('live.server.url.hint')}</div>
               </div>
@@ -777,9 +777,9 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
                   autoComplete="off"
                   spellCheck={false}
                   value={token}
-                  disabled={connectBusy}
+                  readOnly={connectBusy}
                   placeholder={t('first.server.token')}
-                  onChange={(e) => { setToken(e.target.value); setConnectError(''); setLastErrorCode('') }}
+                  onChange={(e) => { if (connectBusy) return; setToken(e.target.value); setConnectError(''); setLastErrorCode('') }}
                 />
                 <div className="settings-hint">{t('live.server.token.hint')}</div>
               </div>
@@ -792,8 +792,8 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
                     type="password"
                     autoComplete="off"
                     value={pairingCode}
-                    disabled={connectBusy}
-                    onChange={(e) => setPairingCode(e.target.value)}
+                    readOnly={connectBusy}
+                    onChange={(e) => { if (connectBusy) return; setPairingCode(e.target.value) }}
                   />
                   <div className="settings-hint">{t('first.server.codeHint')}</div>
                 </div>

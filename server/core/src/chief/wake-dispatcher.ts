@@ -14,7 +14,24 @@ import { ProtocolError, type NodeHello } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
 import type { Log } from '../util/logger.ts'
 import { journalDayPath, journalMonthPath, journalWeekPath } from '../digest/daily.ts'
-import { formatWakeQueuePreview, wakeOriginSource, type ChiefWakes, type WakeRow } from './wakes.ts'
+import { formatWakeQueuePreview, QUIET_KIND_LABELS, wakeOriginSource, type ChiefWakes, type WakeRow } from './wakes.ts'
+
+/** Chief-targeted internal coordination wakes eligible for multi-item batch coalescing & silent-absorption hints. */
+export const COALESCABLE_CHIEF_WAKE_KINDS = new Set([
+  'project_escalation',
+  'turn_done',
+  'task_review',
+  'task_failed',
+  'task_stall',
+  'agent_stuck',
+  'bot_notice',
+  'user_turn_report',
+])
+const COALESCABLE_CHIEF_KINDS_ARRAY = [...COALESCABLE_CHIEF_WAKE_KINDS]
+const MAX_COALESCED_CHIEF_WAKES = 5
+
+const CHIEF_SILENT_ABSORB_HINT =
+  '\n\n[防刷屏提示] 若上述内容仅属内部确认/重复回声/无实质进展变化且无需用户立刻知情或拍板，请完成内部处理后直接只输出 `[NO_REPLY]` 静默结束本轮，切勿向用户刷屏。'
 
 const NOTIFY_KINDS = new Set([
   'reminder_due', 'todo_due', 'calendar_soon', 'task_review', 'task_failed', 'approval_waiting',
@@ -49,6 +66,13 @@ const NOTIFY_LABELS: Record<string, string> = {
 /** Deterministic RFC-4122 UUID derived from a durable wake id for idempotent `Hub.deliver`. */
 export function wakeInputId(wakeId: number): string {
   const h = createHash('sha256').update(`chief-wake:${String(wakeId)}`).digest('hex')
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`
+}
+
+/** Deterministic RFC-4122 UUID for a coalesced batch of Chief wakes. */
+export function wakeBatchInputId(wakeIds: readonly number[]): string {
+  const key = `chief-wake-batch:${[...wakeIds].sort((a, b) => a - b).join(',')}`
+  const h = createHash('sha256').update(key).digest('hex')
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`
 }
 
@@ -423,7 +447,27 @@ export class WakeDispatcher {
         if (wake) {
           progressed = true
           dispatched++
-          await this.deliverWake(wake, targets.superTarget.sessionId)
+          if (COALESCABLE_CHIEF_WAKE_KINDS.has(wake.kind)) {
+            const batch: WakeRow[] = [wake]
+            while (batch.length < MAX_COALESCED_CHIEF_WAKES && dispatched < MAX_PER_DRAIN && !this.stopped) {
+              const more = await this.wakes.claim({
+                targetAgentId: null,
+                allowSessionBusy: true,
+                orderBy: 'fifo',
+                onlyKinds: COALESCABLE_CHIEF_KINDS_ARRAY,
+              })
+              if (!more) break
+              batch.push(more)
+              dispatched++
+            }
+            if (batch.length > 1) {
+              await this.deliverCoalescedChiefWakes(batch, targets.superTarget.sessionId)
+            } else {
+              await this.deliverWake(wake, targets.superTarget.sessionId)
+            }
+          } else {
+            await this.deliverWake(wake, targets.superTarget.sessionId)
+          }
         }
       }
 
@@ -447,9 +491,15 @@ export class WakeDispatcher {
     const clientMessageId = `wake:${String(wake.id)}`
     const preview = formatWakeQueuePreview(wake)
     const origin = { kind: 'automation' as const, source: wakeOriginSource(wake) }
+    const shouldAppendSilentHint = wake.targetAgentId === null
+      && (wake.kind === 'project_escalation' || wake.kind === 'turn_done' || wake.kind === 'user_turn_report' || wake.kind === 'bot_notice')
+      && !wake.text.includes('[NO_REPLY]')
+    const text = shouldAppendSilentHint
+      ? `${wake.text}${CHIEF_SILENT_ABSORB_HINT}`.slice(0, 24_000)
+      : wake.text
     try {
       const res = await this.hub.deliver(sessionId, {
-        text: wake.text,
+        text,
         when: 'after_turn',
         inputId,
         clientMessageId,
@@ -479,6 +529,81 @@ export class WakeDispatcher {
       const reason = err instanceof Error ? err.message : String(err)
       this.log.warn({ wakeId: wake.id, kind: wake.kind, sessionId, code, err: reason }, 'wake delivery to session queue failed')
       await this.wakes.ack(wake.id, false, reason)
+    }
+  }
+
+  private async deliverCoalescedChiefWakes(batch: WakeRow[], sessionId: string): Promise<void> {
+    const ids = batch.map((w) => w.id)
+    const inputId = wakeBatchInputId(ids)
+    const clientMessageId = `wake-batch:${ids.join(',')}`.slice(0, 120)
+    const distinctKinds = [...new Set(batch.map((w) => w.kind))]
+    const originSource = distinctKinds.length === 1 ? wakeOriginSource(batch[0]!) : 'wake:coordination_batch'
+    const origin = { kind: 'automation' as const, source: originSource }
+    const header = `[后台协作汇总（共 ${String(batch.length)} 条）]\n以下 ${String(batch.length)} 条后台协作事件已合并送达，请一次性综合处理，切勿逐条重复回复用户：`
+    const budgetPerItem = Math.max(400, Math.floor((22_500 - header.length - CHIEF_SILENT_ABSORB_HINT.length) / batch.length))
+    const sections = batch.map((w, idx) => {
+      const label = QUIET_KIND_LABELS[w.kind] ?? w.kind
+      const body = w.text.length > budgetPerItem ? `${w.text.slice(0, Math.max(120, budgetPerItem - 1)).trimEnd()}…` : w.text
+      return `### ${String(idx + 1)}. 【${label}】\n${body}`
+    })
+    const text = `${header}\n\n${sections.join('\n\n')}${CHIEF_SILENT_ABSORB_HINT}`.slice(0, 24_000)
+    const previews = batch.map((w) => formatWakeQueuePreview(w)).filter(Boolean)
+    const preview = `后台协作汇总（${String(batch.length)} 条）：${previews.slice(0, 2).join('；')}`.slice(0, 180)
+    const allHidden = batch.every((w) => w.hidden === true)
+
+    try {
+      const res = await this.hub.deliver(sessionId, {
+        text,
+        when: 'after_turn',
+        inputId,
+        clientMessageId,
+        origin,
+        preview,
+        ...(allHidden ? { hidden: true } : {}),
+      })
+      if (res.landed === 'prompt' || res.landed === 'queue') {
+        const ackedList: WakeRow[] = []
+        for (const w of batch) {
+          const acked = await this.wakes.ack(w.id, true)
+          if (acked) ackedList.push(acked)
+        }
+        // Emit at most ONE consolidated notification for the whole coalesced batch (highest priority first).
+        const notifiable = ackedList
+          .filter((w) => w.targetAgentId === null && NOTIFY_KINDS.has(w.kind))
+          .sort((a, b) => b.priority - a.priority || b.id - a.id)
+        if (notifiable.length === 1) {
+          await notifyForAckedWake(this.hub, notifiable[0]!)
+        } else if (notifiable.length > 1 && this.hub.notifications) {
+          const top = notifiable[0]!
+          const summaryBody = notifiable.slice(0, 3).map((w) => formatWakeQueuePreview(w)).join('；')
+          await this.hub.notifications.create({
+            kind: top.kind,
+            title: `后台协作汇总（${String(notifiable.length)} 条）`,
+            body: summaryBody.slice(0, 240),
+            ref: 'se_chief',
+            priority: top.priority,
+            agentId: 'chief',
+          }).catch(() => undefined)
+        }
+        return
+      }
+      if (res.code === 'queue_full' || res.code === 'busy') {
+        for (const w of batch) await this.wakes.deferBusy(w.id, 5_000)
+        return
+      }
+      for (const w of batch) await this.wakes.ack(w.id, false, res.reason ?? res.code ?? 'delivery_rejected')
+    } catch (err) {
+      const code = err instanceof ProtocolError ? err.code : undefined
+      const detailsCode = err instanceof ProtocolError && err.details && typeof err.details === 'object'
+        ? (err.details as Record<string, unknown>)['code']
+        : undefined
+      if (code === 'E_DEVICE_OFFLINE' || detailsCode === 'queue_full') {
+        for (const w of batch) await this.wakes.deferBusy(w.id, 5_000)
+        return
+      }
+      const reason = err instanceof Error ? err.message : String(err)
+      this.log.warn({ wakeIds: ids, sessionId, code, err: reason }, 'coalesced wake delivery to session queue failed')
+      for (const w of batch) await this.wakes.ack(w.id, false, reason)
     }
   }
 }

@@ -1357,6 +1357,7 @@ function DocsPageInner({ param, go }: PageProps) {
 
   const docView = (f: Flat) => {
     const latestAgentRev = live ? revsOf(f).find((r, idx) => idx === 0 && r.agent && r.changesetId) : undefined
+    const showAllTodosFirst = f.node.path === 'inbox/tasks' && !sourceMode
     return (
       <article className="docs-article" aria-label={titleOf(f.node)}>
         {matchedProject && projectBindingBar(matchedProject)}
@@ -1367,6 +1368,12 @@ function DocsPageInner({ param, go }: PageProps) {
             <Button size="sm" variant="ghost" icon={Undo2} onClick={() => void revertRevision(latestAgentRev.changesetId!)}>
               {t('projects.docs.undoRevision')}
             </Button>
+          </div>
+        )}
+        {showAllTodosFirst && <AllTodosPanel todos={todos} ctx={ctx} onToggle={toggleTodo} />}
+        {showAllTodosFirst && (
+          <div className="docs-all-todos-docsep">
+            <span className="eyebrow">{t('docs.allTodos.sourceDoc')}</span>
           </div>
         )}
         {docMeta(f)}
@@ -1388,7 +1395,6 @@ function DocsPageInner({ param, go }: PageProps) {
           templateBar={templateBarFor(f)}
           onSave={(next) => saveLive(f, next)}
         />
-        {f.node.path === 'inbox/tasks' && <AllTodosPanel todos={todos} ctx={ctx} onToggle={toggleTodo} />}
       </article>
     )
   }

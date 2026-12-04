@@ -9,6 +9,7 @@ import { ApiError, isApiError } from '../../../lib/api/client'
 import { isUnsupportedRouteError } from '../../live/errors'
 import { hasNativeDownload, kind as nativeKind, onNativeDownloadProgress } from '../../../lib/native'
 import { baseName } from '../model'
+import { classifyFileKind, isBinaryBytes, type ViewerKind } from './fileKind'
 
 export interface SessionFileStat {
   path: string
@@ -121,26 +122,248 @@ async function parseErrorCode(res: Response): Promise<string> {
   return (await parseErrorPayload(res)).code
 }
 
-/** Fetch full raw file bytes over authenticated HTTP (`/files/raw`). */
+export const FILE_CONTENT_CACHE_MAX_ENTRIES = 64
+export const FILE_CONTENT_CACHE_MAX_BYTES = 16 * 1024 * 1024
+export const FILE_PREFETCH_MAX_BYTES = 256 * 1024
+
+export interface CachedFileContent {
+  path: string
+  resolvedPath?: string
+  text: string
+  mimeType: string
+  viewerKind: ViewerKind
+  byteSize: number
+  mtimeMs?: number
+  etag?: string
+  truncated: boolean
+  isBinary?: boolean
+  cachedAt: number
+}
+
+interface RawFileBytesResult {
+  bytes: Uint8Array
+  mimeType: string
+  size: number
+  mtimeMs?: number
+  etag?: string
+  resolvedPath?: string
+  notModified?: boolean
+}
+
+const fileContentCache = new Map<string, CachedFileContent>()
+let fileContentCacheBytes = 0
+const inflightRawRequests = new Map<string, Promise<RawFileBytesResult>>()
+
+function fileCacheKeyOf(target: FileApiTarget, path: string): string {
+  let hubUrl = 'disconnected'
+  try { hubUrl = hubClient.connection().url } catch { /* disconnected */ }
+  return `${hubUrl}\u0000${fileApiBase(target)}\u0000${path}`
+}
+
+function entryByteCost(entry: CachedFileContent): number {
+  return entry.text.length * 2 + 128
+}
+
+export function getCachedFileContent(target: FileApiTarget, path: string): CachedFileContent | undefined {
+  const key = fileCacheKeyOf(target, path)
+  const hit = fileContentCache.get(key)
+  if (!hit) return undefined
+  // Refresh LRU recency.
+  fileContentCache.delete(key)
+  fileContentCache.set(key, hit)
+  return hit
+}
+
+export function putCachedFileContent(target: FileApiTarget, path: string, entry: CachedFileContent): void {
+  const cost = entryByteCost(entry)
+  if (cost > FILE_CONTENT_CACHE_MAX_BYTES / 2) return
+  const key = fileCacheKeyOf(target, path)
+  const prev = fileContentCache.get(key)
+  if (prev) {
+    fileContentCacheBytes -= entryByteCost(prev)
+    fileContentCache.delete(key)
+  }
+  fileContentCache.set(key, entry)
+  fileContentCacheBytes += cost
+  while (fileContentCache.size > FILE_CONTENT_CACHE_MAX_ENTRIES || fileContentCacheBytes > FILE_CONTENT_CACHE_MAX_BYTES) {
+    const oldestKey = fileContentCache.keys().next().value
+    if (oldestKey === undefined) break
+    const oldest = fileContentCache.get(oldestKey)
+    fileContentCache.delete(oldestKey)
+    if (oldest) fileContentCacheBytes = Math.max(0, fileContentCacheBytes - entryByteCost(oldest))
+  }
+}
+
+export function invalidateCachedFileContent(target: FileApiTarget, path: string): void {
+  const key = fileCacheKeyOf(target, path)
+  const prev = fileContentCache.get(key)
+  if (prev) {
+    fileContentCacheBytes = Math.max(0, fileContentCacheBytes - entryByteCost(prev))
+    fileContentCache.delete(key)
+  }
+}
+
+export function clearFileContentCache(): void {
+  fileContentCache.clear()
+  fileContentCacheBytes = 0
+  inflightRawRequests.clear()
+}
+
+function parseRawResponseMeta(res: Response): { mtimeMs?: number; etag?: string; resolvedPath?: string; headerSize?: number } {
+  const rawMtime = res.headers.get('x-file-mtime')
+  const parsedMtime = rawMtime ? Number.parseInt(rawMtime, 10) : Number.NaN
+  const rawSize = res.headers.get('x-file-size')
+  const parsedSize = rawSize ? Number.parseInt(rawSize, 10) : Number.NaN
+  const etag = res.headers.get('etag')?.trim() || undefined
+  const rawPath = res.headers.get('x-file-path')
+  let resolvedPath: string | undefined
+  if (rawPath) {
+    try { resolvedPath = decodeURIComponent(rawPath) } catch { resolvedPath = rawPath }
+  }
+  return {
+    ...(Number.isFinite(parsedMtime) && parsedMtime > 0 ? { mtimeMs: parsedMtime } : {}),
+    ...(Number.isFinite(parsedSize) && parsedSize >= 0 ? { headerSize: parsedSize } : {}),
+    ...(etag ? { etag } : {}),
+    ...(resolvedPath ? { resolvedPath } : {}),
+  }
+}
+
+/** Fetch full raw file bytes over authenticated HTTP (`/files/raw`), with optional ETag revalidation and in-flight deduplication. */
 export async function fetchSessionFileBytes(
   target: FileApiTarget,
   path: string,
   signal?: AbortSignal,
-): Promise<{ bytes: Uint8Array; mimeType: string; size: number }> {
-  const { url, token } = rawFileUrl(target, path, false)
-  const res = await fetch(url, {
-    method: 'GET',
-    headers: { authorization: `Bearer ${token}` },
-    signal,
-    cache: 'no-store',
-  })
-  if (!res.ok) {
-    throw new ApiError(await parseErrorCode(res), `file raw fetch failed (${res.status})`, res.status)
+  opts?: { ifNoneMatch?: string; deduplicate?: boolean },
+): Promise<RawFileBytesResult> {
+  const canDedupe = opts?.deduplicate !== false && !opts?.ifNoneMatch
+  const dedupeKey = canDedupe ? fileCacheKeyOf(target, path) : ''
+  if (canDedupe) {
+    const existing = inflightRawRequests.get(dedupeKey)
+    if (existing) {
+      if (!signal) return existing
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+      return new Promise<RawFileBytesResult>((resolve, reject) => {
+        const onAbort = () => reject(new DOMException('Aborted', 'AbortError'))
+        signal.addEventListener('abort', onAbort, { once: true })
+        existing.then(
+          (val) => { signal.removeEventListener('abort', onAbort); resolve(val) },
+          (err) => { signal.removeEventListener('abort', onAbort); reject(err) },
+        )
+      })
+    }
   }
-  const buf = await res.arrayBuffer()
-  const bytes = new Uint8Array(buf)
-  const mimeType = res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream'
-  return { bytes, mimeType, size: bytes.byteLength }
+
+  const run = (async (): Promise<RawFileBytesResult> => {
+    const { url, token } = rawFileUrl(target, path, false)
+    const headers: Record<string, string> = { authorization: `Bearer ${token}` }
+    if (opts?.ifNoneMatch) headers['if-none-match'] = opts.ifNoneMatch
+    const res = await fetch(url, {
+      method: 'GET',
+      headers,
+      // Shared deduped fetches intentionally stay uncancellable by a single hover-out so an overlapping click inherits them.
+      signal: canDedupe ? undefined : signal,
+      cache: 'no-store',
+    })
+    const meta = parseRawResponseMeta(res)
+    if (res.status === 304) {
+      return {
+        bytes: new Uint8Array(0),
+        mimeType: res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream',
+        size: meta.headerSize ?? 0,
+        ...(meta.mtimeMs !== undefined ? { mtimeMs: meta.mtimeMs } : {}),
+        ...(meta.etag ? { etag: meta.etag } : {}),
+        ...(meta.resolvedPath ? { resolvedPath: meta.resolvedPath } : {}),
+        notModified: true,
+      }
+    }
+    if (!res.ok) {
+      const err = await parseErrorPayload(res)
+      throw new ApiError(err.code, err.message ?? `file raw fetch failed (${res.status})`, res.status, err.details)
+    }
+    const buf = await res.arrayBuffer()
+    const bytes = new Uint8Array(buf)
+    const mimeType = res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream'
+    return {
+      bytes,
+      mimeType,
+      size: bytes.byteLength,
+      ...(meta.mtimeMs !== undefined ? { mtimeMs: meta.mtimeMs } : {}),
+      ...(meta.etag ? { etag: meta.etag } : {}),
+      ...(meta.resolvedPath ? { resolvedPath: meta.resolvedPath } : {}),
+    }
+  })()
+
+  if (!canDedupe) return run
+
+  inflightRawRequests.set(dedupeKey, run)
+  run.finally(() => {
+    if (inflightRawRequests.get(dedupeKey) === run) inflightRawRequests.delete(dedupeKey)
+  })
+  if (!signal) return run
+  if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+  return new Promise<RawFileBytesResult>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException('Aborted', 'AbortError'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    run.then(
+      (val) => { signal.removeEventListener('abort', onAbort); resolve(val) },
+      (err) => { signal.removeEventListener('abort', onAbort); reject(err) },
+    )
+  })
+}
+
+const PREFETCHABLE_TEXT_KINDS = new Set<ViewerKind>(['code', 'text', 'markdown', 'json', 'html', 'svg', 'csv', 'ipynb', 'mermaid'])
+
+/** Silently prefetch a small text/code file on hover into `fileContentCache` (deduplicated with real opens). */
+export async function prefetchSessionFile(
+  target: FileApiTarget,
+  path: string,
+  meta?: { byteSize?: number; mtimeMs?: number; kind?: string },
+): Promise<void> {
+  if (meta?.kind && meta.kind !== 'file') return
+  if (meta?.byteSize !== undefined && meta.byteSize > FILE_PREFETCH_MAX_BYTES) return
+  const classified = classifyFileKind(path)
+  if (!PREFETCHABLE_TEXT_KINDS.has(classified.kind)) return
+  const cached = getCachedFileContent(target, path)
+  if (cached) {
+    if (meta?.mtimeMs !== undefined && cached.mtimeMs === meta.mtimeMs) return
+    if (meta?.mtimeMs === undefined && Date.now() - cached.cachedAt < 15_000) return
+  }
+  try {
+    const raw = await fetchSessionFileBytes(target, path, undefined, { deduplicate: true })
+    if (raw.notModified) return
+    if (raw.size > FILE_PREFETCH_MAX_BYTES) return
+    if (isBinaryBytes(raw.bytes)) {
+      putCachedFileContent(target, path, {
+        path,
+        ...(raw.resolvedPath ? { resolvedPath: raw.resolvedPath } : {}),
+        text: '',
+        mimeType: raw.mimeType || classified.mimeType,
+        viewerKind: 'binary',
+        byteSize: raw.size,
+        ...(raw.mtimeMs !== undefined ? { mtimeMs: raw.mtimeMs } : meta?.mtimeMs !== undefined ? { mtimeMs: meta.mtimeMs } : {}),
+        ...(raw.etag ? { etag: raw.etag } : {}),
+        truncated: false,
+        isBinary: true,
+        cachedAt: Date.now(),
+      })
+      return
+    }
+    const decoded = new TextDecoder('utf-8', { ignoreBOM: false }).decode(raw.bytes)
+    putCachedFileContent(target, path, {
+      path,
+      ...(raw.resolvedPath ? { resolvedPath: raw.resolvedPath } : {}),
+      text: decoded,
+      mimeType: classified.mimeType || raw.mimeType,
+      viewerKind: classified.kind,
+      byteSize: raw.size,
+      ...(raw.mtimeMs !== undefined ? { mtimeMs: raw.mtimeMs } : meta?.mtimeMs !== undefined ? { mtimeMs: meta.mtimeMs } : {}),
+      ...(raw.etag ? { etag: raw.etag } : {}),
+      truncated: false,
+      cachedAt: Date.now(),
+    })
+  } catch {
+    /* hover prefetch is strictly best-effort */
+  }
 }
 
 /** Fetch one inclusive byte range `[begin, endExclusive)` over authenticated HTTP `Range` (`206 Partial Content`). */

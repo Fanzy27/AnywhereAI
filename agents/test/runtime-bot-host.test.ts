@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 // @ts-expect-error production runtime is plain ESM
-import { ANYWHERE_MCP_TOOL, BLOCKED_DS_BOT_SKILLS, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, PROJECT_BOT_BRIEF, PROJECT_BOT_ROLE, REPORTER_BOT_NAME, applyBotContractSection, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools, ensureMonitorBot, ensureReporterBot, fetchBotOrg, fetchProjectBots, installBlockedSkillsFilter, installBotKickoffInterceptor, installBotRuntimeMessageFilter, installCompactionPromptSanitizer, isAfterUserKickoffMessage, isBotKickoffMessage, isBotProfileUpdateMessage, isLegacyChiefInstructions, isProjectBot, makeCreateBot, normalizeBotNameKey, planBotAgentSync, provisionProjectBot, provisionProjectBotToken, reconcileSubordinateBotInstructions, rememberClosedBinding, removeMissingBotAgents, resolveOpenBot, runBotAgentSync, sanitizeRuntimeBridgeText, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot, shouldUseReporterWorker } from '../runtime/bot-host.mjs'
+import { ANYWHERE_MCP_TOOL, BLOCKED_DS_BOT_SKILLS, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, PROJECT_BOT_BRIEF, PROJECT_BOT_ROLE, REPORTER_BOT_NAME, applyBotContractSection, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools, ensureMonitorBot, ensureReporterBot, fetchBotOrg, fetchProjectBots, installBlockedSkillsFilter, installBotKickoffInterceptor, installBotRuntimeMessageFilter, installCompactionPromptSanitizer, isAfterUserKickoffMessage, isBotKickoffMessage, isBotProfileUpdateMessage, isLegacyChiefInstructions, isProjectBot, isSilentBotReplyMessage, isSilentNoReplyText, makeCreateBot, normalizeBotNameKey, planBotAgentSync, provisionProjectBot, provisionProjectBotToken, reconcileSubordinateBotInstructions, rememberClosedBinding, removeMissingBotAgents, resolveOpenBot, runBotAgentSync, sanitizeRuntimeBridgeText, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot, shouldUseReporterWorker } from '../runtime/bot-host.mjs'
 // @ts-expect-error production runtime is plain ESM
 import { MONITOR_MCP_TOOL } from '../runtime/monitor-policy.mjs'
 // @ts-expect-error production runtime is plain ESM
@@ -1124,6 +1124,77 @@ test('installCompactionPromptSanitizer de-brands compaction LLM calls without re
   assert.ok(!sanitizedPrompt.includes('DS Bot'))
   assert.equal(captured[1].messages[0].content[0].text, 'User asks about DS Bot')
   assert.equal(sanitizeRuntimeBridgeText("read_group_chat shows the group's latest messages, and read_own_chat your own chat."), 'read_own_chat searches every part of your own chat.')
+})
+
+test('P1-6: installBotRuntimeMessageFilter absorbs silent [NO_REPLY] / [PASS] bot replies before waking Chief LLM', async () => {
+  assert.equal(isSilentNoReplyText('[NO_REPLY]'), true)
+  assert.equal(isSilentNoReplyText('  `[PASS]` \n'), true)
+  assert.equal(isSilentNoReplyText('[NO_REPLY] 还有别的事'), false)
+
+  const silentRelay = {
+    id: 'm_silent_1',
+    role: 'user',
+    source: { kind: 'bot', form: 'relay', senderName: '文献助理' },
+    content: [{ type: 'text', text: '[Reply from 文献助理]\n[NO_REPLY]' }],
+  }
+  const silentPass = {
+    id: 'm_silent_2',
+    role: 'user',
+    source: { kind: 'bot', form: 'relay', senderName: '文献助理' },
+    content: [{ type: 'text', text: '[Reply from 文献助理 · 12:30]\n[PASS]' }],
+  }
+  const substantiveRelay = {
+    id: 'm_real_1',
+    role: 'user',
+    source: { kind: 'bot', form: 'relay', senderName: '文献助理' },
+    content: [{ type: 'text', text: '[Reply from 文献助理]\n找到 3 篇关键论文' }],
+  }
+  const humanLiteral = {
+    id: 'm_human_1',
+    role: 'user',
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: '[Reply from test]\n[NO_REPLY]' }],
+  }
+
+  assert.equal(isSilentBotReplyMessage(silentRelay), true)
+  assert.equal(isSilentBotReplyMessage(silentPass), true)
+  assert.equal(isSilentBotReplyMessage(substantiveRelay), false)
+  assert.equal(isSilentBotReplyMessage(humanLiteral), false, 'human messages must never be treated as silent bot replies')
+
+  const discarded: Array<{ agentId: string; id: string }> = []
+  let registered: ((ev: any, next: () => Promise<any>) => Promise<any>) | undefined
+  const ctx: any = {
+    on: (event: string, fn: any) => {
+      if (event === 'agent/pre-step') registered = fn
+      return () => {}
+    },
+    emit: (event: string, payload: any) => {
+      if (event === 'agent/inbox/discarded') discarded.push({ agentId: payload?.agent?.id, id: payload?.message?.id })
+    },
+  }
+  installBotRuntimeMessageFilter({ ctx })
+  assert.ok(registered)
+
+  // All-silent batch suppresses the turn completely (empty messages) and discards for resume
+  const res1 = await registered!(
+    { agent: { id: 'chief-1' }, messages: [silentRelay, silentPass], signal: new AbortController().signal },
+    async () => ({ kind: 'enter', messages: [silentRelay, silentPass] }),
+  )
+  assert.deepEqual(res1, { kind: 'enter', messages: [] })
+  assert.deepEqual(discarded, [
+    { agentId: 'chief-1', id: 'm_silent_1' },
+    { agentId: 'chief-1', id: 'm_silent_2' },
+  ])
+
+  // Mixed batch drops silent reply while keeping substantive peer message
+  discarded.length = 0
+  const res2 = await registered!(
+    { agent: { id: 'chief-1' }, messages: [silentRelay, substantiveRelay], signal: new AbortController().signal },
+    async () => ({ kind: 'enter', messages: [silentRelay, substantiveRelay] }),
+  )
+  assert.equal(res2.messages.length, 1)
+  assert.equal(res2.messages[0].id, 'm_real_1')
+  assert.deepEqual(discarded, [{ agentId: 'chief-1', id: 'm_silent_1' }])
 })
 
 

@@ -22,5 +22,6 @@ export { SshRelayManager } from './ssh-relay-manager.ts'
 export type {
   SshRelayProfile,
   SshRelayStatus,
+  SshRelayTerminalTarget,
   SshRelayManagerOptions,
 } from './ssh-relay-manager.ts'

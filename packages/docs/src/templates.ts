@@ -256,6 +256,16 @@ const KNOWN_PLACEHOLDER_TEXTS = new Set([
   '写下最具体的第一步（≤ 3 条）',
   'write down the first concrete next step (<= 3 items).',
   'write down the first concrete next step (<= 3 items)',
+  '写下当下最具体的 1–3 步动作。',
+  '写下当下最具体的 1–3 步动作',
+  'write down 1–3 concrete next steps here.',
+  'write down 1–3 concrete next steps here',
+  'list 1–3 concrete immediate actions here.',
+  'list 1–3 concrete immediate actions here',
+  '用 1–3 句话说明场景、核心问题与成功标准。',
+  'describe the context, core problem, and success criteria in 1–3 sentences.',
+  '在下方按 - [ ] 任务标题 @prio(high) 添加真实待办，或通过待办面板 / 项目管家创建。',
+  'add real tasks below as - [ ] task title @prio(high), or create them via the tasks panel / project bot.',
   '当下最具体的第一步（≤ 3 条）',
   '当下最具体的第一步',
   '最具体、可立即动手的下一步',
@@ -275,27 +285,110 @@ const KNOWN_PLACEHOLDER_TEXTS = new Set([
   'role and relationship in one line.',
   '一句话核心贡献。',
   'one-line core contribution.',
+  // Starter-pack embed & note guidance lines (zh + en, both current blockquote & historical bullet forms)
+  '在这里列出正在读的论文，一行一篇，可附与哪个课题相关（如 [[projects/first-paper]]）。',
+  '之后要读的论文放这里。',
+  '读完并整理成 knowledge/papers/ 笔记后移到这里并留双链。',
+  'list the papers you are reading now, one per line, optionally linked to a project (e.g. [[projects/first-paper]]).',
+  'papers for later go here.',
+  'move finished papers here with a wikilink to their knowledge/papers/ note.',
+  '构建、测试、部署的命令写在这里，一行一条，附一句用途。',
+  '只记录脱敏后的操作前提与排障要点，不存密钥或 token。',
+  'build, test and deploy commands go here, one per line with a one-line purpose.',
+  'note prerequisites and troubleshooting tips here; never store secrets or tokens.',
+  '按 - 周一 08:00 课程名 @ 教室 的格式添加本学期课程，一行一节课。',
+  'add classes one per line using the format - mon 08:00 course name @ room.',
+  '在这里按 - [ ] 内容 添加真实作业，截止日用 @due(yyyy-mm-dd) 标记。',
+  '尚未发布题目或后续学期的作业与考试提醒可放在这里。',
+  'add real assignments here as - [ ] text, with the deadline in @due(yyyy-mm-dd).',
+  'keep upcoming exams or unreleased assignments here.',
+  '按日期追加体检摘要、运动里程碑或身体状态变化（无需事无巨细）。',
+  'append brief dated entries for checkups, workouts, or notable changes.',
+  '这是启动包放进来的第一篇日记。一天一篇，路径按年/月分片（journal/yyyy/mm/yyyy-mm-dd），规则见 journal/agents.md。',
+  'the first daily note from the starter pack. one note per day, sharded by year/month (journal/yyyy/mm/yyyy-mm-dd); rules in journal/agents.md.',
 ])
 
 const PARENTHETICAL_HINT_RE = /^[（(][^）)]{4,80}[）)]$/
 const EMPTY_KEY_LABEL_RE = /^[^：:]{1,24}[：:]\s*$/
 
 /**
- * True when an extracted single-line summary / next-step candidate is purely unfilled template guidance
- * rather than user-authored content (e.g. `（1–3 句话说明场景…）`, `当下最具体的第一步（≤ 3 条）`, `核心难点：`).
+ * True when an extracted single-line summary / next-step / embed candidate is purely unfilled template guidance
+ * rather than user-authored content (e.g. `（1–3 句话说明场景…）`, `当下最具体的第一步（≤ 3 条）`, `核心难点：`,
+ * or starter-pack reading-list / runbook / timetable demo hints).
  */
 export function isTemplatePlaceholderText(raw: string): boolean {
   const clean = raw
     .replace(/\s+/g, ' ')
     .trim()
-    .replace(/^(?:[-*+]\s+|\d+[.)、]\s+)+/, '')
+    .replace(/^(?:>\s*|[-*+•]\s+|\d+[.)、]\s+)+/, '')
     .trim()
   if (!clean) return true
-  const lower = clean.toLowerCase()
-  if (KNOWN_PLACEHOLDER_TEXTS.has(lower)) return true
+  const normalized = clean.replace(/`/g, '').replace(/\s+/g, ' ').trim().toLowerCase()
+  if (KNOWN_PLACEHOLDER_TEXTS.has(normalized)) return true
+  const withoutTrailingPeriod = normalized.replace(/[。.]+$/, '')
+  if (withoutTrailingPeriod !== normalized && KNOWN_PLACEHOLDER_TEXTS.has(withoutTrailingPeriod)) return true
   if (EMPTY_KEY_LABEL_RE.test(clean)) return true
   if (PARENTHETICAL_HINT_RE.test(clean) && /(?:说明|写清|填写|可选|一句话|3\s*行内|1[–-]3|describe|optional|one-line|write\s)/i.test(clean)) {
     return true
   }
   return false
+}
+
+const FENCE_RE = /^\s*(`{3,}|~{3,})/
+
+/**
+ * Remove unfilled starter-pack / template guidance lines from an embedded Markdown excerpt while
+ * preserving real user prose, lists, and code blocks verbatim. Returns `''` when no real content remains.
+ */
+export function stripTemplatePlaceholderLines(markdown: string): string {
+  const lines = markdown.replace(/\r\n?/g, '\n').split('\n')
+  const kept: string[] = []
+  let fenceChar = ''
+  let fenceLen = 0
+  let removedAny = false
+
+  for (const line of lines) {
+    if (fenceLen > 0) {
+      kept.push(line)
+      const trimmed = line.trim()
+      if (trimmed.length >= fenceLen && trimmed === fenceChar.repeat(trimmed.length)) {
+        fenceChar = ''
+        fenceLen = 0
+      }
+      continue
+    }
+    const fm = FENCE_RE.exec(line)
+    if (fm) {
+      fenceChar = fm[1][0]!
+      fenceLen = fm[1].length
+      kept.push(line)
+      continue
+    }
+    if (!line.trim()) {
+      kept.push(line)
+      continue
+    }
+    if (isTemplatePlaceholderText(line)) {
+      removedAny = true
+      continue
+    }
+    kept.push(line)
+  }
+
+  while (kept.length > 0 && !kept[0]!.trim()) kept.shift()
+  while (kept.length > 0 && !kept[kept.length - 1]!.trim()) kept.pop()
+  if (!removedAny) return kept.join('\n')
+
+  const compacted: string[] = []
+  let blankRun = 0
+  for (const line of kept) {
+    if (!line.trim()) {
+      blankRun++
+      if (blankRun <= 1) compacted.push(line)
+    } else {
+      blankRun = 0
+      compacted.push(line)
+    }
+  }
+  return compacted.join('\n')
 }

@@ -316,6 +316,8 @@ export interface WakeClaimOptions {
   allowSessionBusy?: boolean | undefined
   /** Candidate ordering: `'priority'` (default legacy poll) or `'fifo'` (strict chronological arrival order). */
   orderBy?: 'priority' | 'fifo' | undefined
+  /** Optional whitelist of wake kinds to claim (used by WakeDispatcher coalescing). */
+  onlyKinds?: readonly string[] | undefined
   /** Exclude targets already owned by the Hub's direct WakeDispatcher so legacy `/wakes/next` polls never steal or race them. */
   excludeTargets?: {
     excludeGlobal?: boolean | undefined
@@ -431,9 +433,12 @@ export class ChiefWakes {
         const entity = (['projectId', 'sessionId', 'taskId', 'reminderId', 'ruleId'] as const)
           .map((k) => (typeof payload[k] === 'string' ? [k, payload[k] as string] as const : undefined))
           .find((pair) => pair !== undefined)
+        const targetVal = input.targetAgentId ?? null
         const r = await this.db.query<{ n: string }>(
-          `SELECT count(*)::text AS n FROM chief_wakes WHERE kind=$1 AND status <> 'dropped' AND created_at >= $2${entity ? ` AND payload->>'${entity[0]}'=$3` : ''}`,
-          entity ? [input.kind, since, entity[1]] : [input.kind, since],
+          entity
+            ? `SELECT count(*)::text AS n FROM chief_wakes WHERE kind=$1 AND status <> 'dropped' AND created_at >= $2 AND payload->>'${entity[0]}'=$3 AND target_agent_id IS NOT DISTINCT FROM $4`
+            : `SELECT count(*)::text AS n FROM chief_wakes WHERE kind=$1 AND status <> 'dropped' AND created_at >= $2 AND target_agent_id IS NOT DISTINCT FROM $3`,
+          entity ? [input.kind, since, entity[1], targetVal] : [input.kind, since, targetVal],
         )
         if (Number(r.rows[0]?.n ?? 0) > 0) {
           this.log.info({ kind: input.kind, entity: entity?.[0] }, 'wake skipped: cooldown')
@@ -755,6 +760,11 @@ export class ChiefWakes {
       if (excludedAgents.length > 0) {
         args.push(excludedAgents)
         extraFilters.push(`AND (target_agent_id IS NULL OR NOT (target_agent_id = ANY($${String(args.length)}::text[])))`)
+      }
+      const allowedKinds = (opts.onlyKinds ?? []).filter((k) => typeof k === 'string' && k.length > 0)
+      if (allowedKinds.length > 0) {
+        args.push(allowedKinds)
+        extraFilters.push(`AND kind = ANY($${String(args.length)}::text[])`)
       }
       const orderClause = opts.orderBy === 'fifo' ? 'created_at ASC, id ASC' : 'priority DESC, id ASC'
 

@@ -16,6 +16,7 @@ import {
   ArrowLeft,
   ArrowRight,
   CalendarClock,
+  ClipboardPaste,
   Cloud,
   HelpCircle,
   Info,
@@ -53,7 +54,7 @@ import {
 } from '../../lib/api/join'
 import { errText } from '../../features/live/errors'
 import { docSync } from '../../features/live/docSync'
-import { copyText } from '../../lib/clipboard'
+import { copyText, readClipboardText } from '../../lib/clipboard'
 import { AgentSetupChat, buildExternalAgentPrompt } from './AgentSetupChat'
 import { ServerSetupGuide } from './ServerSetupGuide'
 import { ModelApiForm } from './ModelConfiguration'
@@ -175,6 +176,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
 
   const root = useRef<HTMLDivElement>(null)
   const head = useRef<HTMLHeadingElement>(null)
+  const joinInputRef = useRef<HTMLTextAreaElement>(null)
   const deepLinkConnectRef = useRef(false)
 
   const patch = (v: Partial<typeof p.setup>) => setPrefs({ setup: { ...getPrefs().setup, ...v } })
@@ -334,6 +336,19 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     } else {
       setQuickApiOpen(true)
     }
+  }
+
+  const pasteJoinCode = async () => {
+    if (busy) return
+    const res = await readClipboardText()
+    if (res.ok) {
+      setJoinInput(res.text)
+      setError('')
+      joinInputRef.current?.focus()
+      return
+    }
+    toast(t(res.reason === 'empty' ? 'scan.pasteEmpty' : 'scan.pasteDenied'))
+    joinInputRef.current?.focus()
   }
 
   const connectExisting = () => act(async () => {
@@ -1285,16 +1300,26 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
             <>
               <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
                 <label className="field-label" htmlFor="setup-join" style={{ margin: 0 }}>{t('first.join.label')}</label>
-                <ScanCodeButton disabled={busy} onResult={(value) => { setJoinInput(value); setError('') }} />
+                <div className="row gap-1">
+                  <ScanCodeButton disabled={busy} onResult={(value) => { setJoinInput(value); setError('') }} />
+                  <Button type="button" variant="ghost" size="sm" icon={ClipboardPaste} disabled={busy} onClick={() => void pasteJoinCode()}>
+                    {t('mobileSetup.pasteShort')}
+                  </Button>
+                </div>
               </div>
               <AutoGrowTextarea
+                ref={joinInputRef}
                 className="textarea"
                 id="setup-join"
                 minRows={2}
                 value={joinInput}
-                disabled={busy}
+                readOnly={busy}
+                aria-busy={busy || undefined}
                 placeholder={t('first.join.placeholder')}
-                onChange={(e) => { setJoinInput(e.target.value); setError('') }}
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
+                onChange={(e) => { if (busy) return; setJoinInput(e.target.value); setError('') }}
               />
               <div>
                 <label className="field-label" htmlFor="setup-device-name">{t('first.join.deviceName')}</label>
@@ -1302,9 +1327,9 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                   className="input"
                   id="setup-device-name"
                   value={deviceName}
-                  disabled={busy}
+                  readOnly={busy}
                   placeholder={t('first.join.deviceNamePh')}
-                  onChange={(e) => setDeviceName(e.target.value)}
+                  onChange={(e) => { if (busy) return; setDeviceName(e.target.value) }}
                 />
               </div>
             </>
@@ -1316,7 +1341,8 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                   className="input"
                   id="setup-url"
                   value={serverUrl}
-                  onChange={(e) => { setServerUrl(e.target.value); setError('') }}
+                  readOnly={busy}
+                  onChange={(e) => { if (busy) return; setServerUrl(e.target.value); setError('') }}
                   inputMode="url"
                   placeholder="https://hub.example.com"
                 />
@@ -1330,7 +1356,8 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                   type="password"
                   autoComplete="off"
                   value={token}
-                  onChange={(e) => { setToken(e.target.value); setError('') }}
+                  readOnly={busy}
+                  onChange={(e) => { if (busy) return; setToken(e.target.value); setError('') }}
                 />
                 <p className="settings-hint">{t('first.server.token.hint')}</p>
               </div>
@@ -1343,7 +1370,8 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                     type="password"
                     autoComplete="off"
                     value={code}
-                    onChange={(e) => setCode(e.target.value)}
+                    readOnly={busy}
+                    onChange={(e) => { if (busy) return; setCode(e.target.value) }}
                   />
                   <p className="settings-hint">{t('first.server.codeHint')}</p>
                 </div>

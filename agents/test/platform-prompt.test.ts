@@ -172,9 +172,9 @@ test('projectBotContract covers bound vs unbound docPath, routingHint, defaults,
     '优先用 Antigravity；代码审查交给 Codex。',
     'Antigravity (`acp-antigravity`)', '`gemini-3-pro`', '`high`', 'turbo',
     'projects/anywhere-ai/config.md',
-    '17 个授权 MCP 工具', 'project_board', 'session_list', 'session_outline', 'session_grep', 'session_read',
+    '18 个授权 MCP 工具', 'project_board', 'session_list', 'session_outline', 'session_grep', 'session_read',
     'device_list', 'device_call', 'fs.list', 'fs.read', 'fs.write',
-    'agent_ask', 'agent_send', 'agent_stop', 'proposal_create', 'review_request', 'inbox_request', 'todo_add',
+    'agent_ask', 'agent_send', 'agent_stop', 'task_cancel', 'proposal_create', 'review_request', 'inbox_request', 'todo_add',
     'project_status_update', 'project_escalate', 'ask_user',
     'E_AGENT_TODO_DONE', 'state=review', 'recommended_action="continue_session"', 'reuse_sessions',
   ]) {
@@ -484,5 +484,23 @@ test('contracts embed Vault memory hygiene, role-scoped present guidance, read_o
     assert.ok(subUpdate.text.includes('严禁向用户提问'))
     assert.ok(!subUpdate.text.includes('Your profile was updated'))
     assert.ok(!subUpdate.text.includes('DS-Bot'))
+  }
+})
+
+test('contracts scope AGENTS.md guide reads to existing guides only and exempt todo_add from pre-reading guides', () => {
+  const chief = mod.platformContract('/srv/vault', 'chief')
+  const pbotBound = mod.projectBotContract('/srv/vault', { name: 'Alpha', slug: 'alpha', docPath: 'projects/alpha' })
+  const pbotUnbound = mod.projectBotContract('/srv/vault', { name: 'Beta', slug: 'beta', docPath: null })
+  const sub = mod.platformContract('/srv/vault', 'subordinate-bot', { botId: 'b1', botName: '助理' })
+  const rep = mod.platformContract('/srv/vault', 'reporter')
+  const devAgent = mod.platformContract('/srv/vault', 'agent')
+
+  assert.ok(chief.includes('实际存在'), 'chief must only require reading existing AGENTS.md guides')
+  assert.ok(chief.includes('`inbox/` 无子指南'), 'chief should explicitly warn inbox/ has no subdir AGENTS.md')
+  assert.ok(chief.includes('调 `todo_add` 免读') && chief.includes('无需先读 `AGENTS.md`'), 'chief must exempt todo_add from reading AGENTS.md')
+  assert.ok(pbotBound.includes('实际存在的 `AGENTS.md`') && pbotBound.includes('无需先读 `AGENTS.md`'))
+  assert.ok(pbotUnbound.includes('实际存在的 `AGENTS.md`') && pbotUnbound.includes('无需先读 `AGENTS.md`'))
+  for (const [label, text] of [['subordinate-bot', sub], ['reporter', rep], ['agent', devAgent]] as const) {
+    assert.ok(text.includes('实际存在的 `AGENTS.md`'), `${label} must scope guide reads to existing AGENTS.md only`)
   }
 })

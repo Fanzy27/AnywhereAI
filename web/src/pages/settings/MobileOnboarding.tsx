@@ -587,9 +587,10 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today' | 'chat')
                       className="textarea"
                       minRows={2}
                       value={code}
-                      disabled={busy}
+                      readOnly={busy}
+                      aria-busy={busy || undefined}
                       placeholder={t('first.join.placeholder')}
-                      onChange={(e) => { setCode(e.target.value); setError('') }}
+                      onChange={(e) => { if (busy) return; setCode(e.target.value); setError('') }}
                       aria-label={t('mobileSetup.code')}
                       autoCapitalize="off"
                       autoCorrect="off"

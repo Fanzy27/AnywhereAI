@@ -304,7 +304,10 @@ export function useLiveSessions(): LiveList<Session> {
       }
     })
     const offProjects = stream.subscribeProjects(schedule)
-    return () => { offFrames(); offProjects(); if (due !== null) window.clearTimeout(due) }
+    const offPresence = stream.subscribePresence((frame) => {
+      if (frame.online) schedule()
+    })
+    return () => { offFrames(); offProjects(); offPresence(); if (due !== null) window.clearTimeout(due) }
   }, [hub, l.refresh])
   return { ...l, data: useMemo(() => l.data.map(mapSession), [l.data]) }
 }

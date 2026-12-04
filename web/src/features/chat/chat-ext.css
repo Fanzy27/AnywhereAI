@@ -1105,13 +1105,36 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
 .chat-bot-agent { display: flex; align-items: center; gap: var(--s2); min-height: 38px; padding: 6px 12px; border-radius: 12px; background: var(--surface-2); font-size: var(--fs-sm); }
 .chat-bot-kind { flex: none; color: var(--text-3); font-family: var(--mono); font-size: var(--fs-xs); }
 
-/* Import external CLI sessions modal — lightweight borderless rows */
-.chat-import-wrap { display: flex; flex-direction: column; gap: var(--s3); min-width: 0; }
+/* Import external CLI sessions modal — pinned top controls & bottom batch-import bar, middle list scrolls */
+.modal.chat-import-modal {
+  top: 8vh;
+  max-height: 84vh;
+}
+.sheet.chat-import-modal {
+  overflow: hidden;
+}
+.modal.chat-import-modal > .sheet-body,
+.sheet.chat-import-modal > .sheet-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  padding-bottom: 0;
+}
+.chat-import-wrap { display: flex; flex-direction: column; gap: var(--s3); min-width: 0; min-height: 0; flex: 1 1 auto; }
+.chat-import-wrap > .settings-hint,
+.chat-import-wrap > .settings-err,
+.chat-import-callout,
+.chat-import-toolbar,
+.chat-import-selbar { flex: none; }
 .chat-import-callout { margin: 0; padding: 10px 12px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--line); font-size: var(--fs-sm); color: var(--text-2); line-height: 1.5; }
 .chat-import-toolbar { display: flex; align-items: center; gap: var(--s2); flex-wrap: wrap; }
-.chat-import-selbar { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); padding: 2px 4px; font-size: var(--fs-xs); color: var(--text-3); }
+.chat-import-selbar { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); flex-wrap: wrap; padding: 2px 4px; font-size: var(--fs-xs); color: var(--text-3); }
 .chat-import-selbar-text { font-variant-numeric: tabular-nums; }
-.chat-import-selbar-btn { background: none; border: 0; padding: 2px 6px; border-radius: 6px; color: var(--accent); font-size: var(--fs-xs); cursor: pointer; }
+.chat-import-selbar-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.chat-import-selbar-btn { background: none; border: 0; padding: 2px 6px; border-radius: 6px; color: var(--accent); font-size: var(--fs-xs); font-weight: 500; cursor: pointer; }
+.chat-import-selbar-btn.is-muted { color: var(--text-2); font-weight: 400; }
 .chat-import-selbar-btn:hover { background: var(--surface-2); }
 .chat-import-selbar-btn:disabled { opacity: 0.5; cursor: default; }
 .chat-import-search { position: relative; display: flex; align-items: center; flex: 1 1 200px; min-width: 0; }
@@ -1120,13 +1143,17 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
 .chat-import-search-input::placeholder { color: var(--text-3); }
 .chat-import-search-input:focus { outline: none; background: var(--surface); border-color: var(--line-strong); box-shadow: 0 0 0 3px var(--surface-3); }
 .chat-import-select { flex: 0 1 160px; min-width: 128px; min-height: 36px; border-radius: var(--r-pill); }
-.chat-import-list { display: flex; flex-direction: column; gap: 2px; max-height: 52vh; overflow-y: auto; overscroll-behavior: contain; padding: 2px 4px; margin: 0 -4px; }
-.chat-import-row { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); padding: 10px 12px; border-radius: 14px; transition: background var(--t-micro); }
+.chat-import-list { display: flex; flex-direction: column; gap: 3px; flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 2px 4px 6px; margin: 0 -4px; }
+.chat-import-row { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); padding: 10px 12px; border-radius: 14px; border: 1px solid transparent; cursor: pointer; user-select: none; transition: background var(--t-micro), border-color var(--t-micro); }
+.chat-import-row.is-imported { cursor: default; }
 .chat-import-row:hover { background: var(--surface-2); }
-.chat-import-row.is-selected { background: var(--surface-2); }
-.chat-import-check { flex: none; width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }
+.chat-import-row.is-selected { background: color-mix(in srgb, var(--accent) 10%, var(--surface-2)); border-color: color-mix(in srgb, var(--accent) 34%, transparent); }
+.chat-import-row.is-selected:hover { background: color-mix(in srgb, var(--accent) 14%, var(--surface-2)); }
+.chat-import-check { flex: none; width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
 .chat-import-check:disabled { opacity: 0.4; cursor: default; }
-.chat-import-footer { display: flex; align-items: center; justify-content: flex-end; gap: var(--s2); padding-top: var(--s2); border-top: 1px solid var(--line); }
+.chat-import-footer { flex: none; display: flex; align-items: center; justify-content: space-between; gap: var(--s3); flex-wrap: wrap; padding: var(--s3) 0 var(--modal-pad, 20px); border-top: 1px solid var(--line); background: var(--surface-float); }
+.chat-import-footer-meta { font-size: var(--fs-xs); color: var(--text-2); font-variant-numeric: tabular-nums; min-width: 0; }
+.chat-import-footer-actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--s2); margin-left: auto; }
 .chat-import-title { font-size: var(--fs-ui); font-weight: 500; color: var(--text); }
 .chat-import-meta { display: flex; align-items: center; gap: var(--s2); flex-wrap: wrap; font-size: var(--fs-xs); color: var(--text-3); }
 .chat-import-cwd { display: inline-flex; align-items: center; gap: 4px; max-width: 300px; min-width: 0; }

@@ -102,6 +102,9 @@ export class ChiefService {
     await this.events.init()
     await this.digest.backfillHeads()
     await recoverDispatches(this.hub, this.events, this.ledger)
+    await this.tasks.cleanupOrphanQueued({ now: this.now() }).catch((err: unknown) => {
+      this.log.warn({ err: (err as Error).message }, 'startup orphan queued task cleanup failed')
+    })
     this.offs.push(this.digest.attach())
     this.offs.push(this.hub.store.addListener({ onMeta: (m) => this.onMeta(m.id, m.state, m.privacy ?? 'normal', m.title, m.kind, m.agentId, m.queued, m.worker) }))
     this.offs.push(this.hub.onOnlineChange((id, online) => {
@@ -252,6 +255,7 @@ export class ChiefService {
    * Child sessions belonging to an active Managed Project fold their `agent_stuck` wake to the owning Project Bot;
    * if the Project Bot's own session is stuck, the wake stays on Chief (`targetAgentId: null`). */
   async scanStuck(): Promise<number> {
+    await this.tasks.cleanupOrphanQueued({ now: this.now() }).catch(() => undefined)
     const cutoff = this.now() - this.cfg.AA_CHIEF_STUCK_MIN * 60_000
     const rows = (await this.hub.db.query<{
       id: string; device_id: string | null; title: string; privacy: string; last_at: number
