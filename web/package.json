@@ -16,7 +16,7 @@
   "dependencies": {
     "@deepseek-ai/dsh-client-store": "0.2.2-rc.1",
     "@deepseek-ai/dsh-client-ui-primitives": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-util-code-language": "0.2.2-rc.1",
+    "@deepseek-ai/dsh-util-code-language": "0.2.2-rc.5",
     "@deepseek-ai/dsh-util-workspace-path": "0.2.2-rc.1",
     "@shikijs/langs": "4.4.3",
     "@tanstack/react-virtual": "^3.14.28",
