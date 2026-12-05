@@ -28,17 +28,17 @@
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "^0.2.141",
+    "@anthropic-ai/claude-agent-sdk": "^0.3.334",
     "@anywhereai/protocol": "0.1.0",
-    "@botiverse/oar": "0.120.0",
+    "@botiverse/oar": "0.142.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "node-pty": "1.1.0",
-    "ws": "8.18.2",
+    "ws": "8.23.1",
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@types/node": "24.19.2",
-    "@types/ws": "8.18.1",
+    "@types/node": "24.19.4",
+    "@types/ws": "8.18.2",
     "typescript": "5.9.3"
   }
 }
