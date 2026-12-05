@@ -46,7 +46,7 @@
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
   },
   "devDependencies": {
-    "@types/node": "24.19.2",
+    "@types/node": "26.6.11",
     "typescript": "5.9.3"
   }
 }
