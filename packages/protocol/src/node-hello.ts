@@ -105,6 +105,8 @@ export const AgentDeclSchema = looseObject({
   }),
   state: AgentReadinessSchema,
   name: z.string().max(200).optional(),
+  /** Optional human-readable duty/role brief (populated for Bots; absent for generic CLI agents). */
+  role: z.string().max(300).optional(),
   /** Non-secret sign-in instruction shown when `state === 'needs_login'` (e.g. `Run cursor-agent login in terminal`). */
   loginHint: z.string().max(300).optional(),
   capabilities: AgentCapabilitiesSchema,

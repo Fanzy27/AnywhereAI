@@ -8,7 +8,7 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import QRCode from 'qrcode'
-import { AlertTriangle, Loader2, Maximize2, Minimize2, Send, Smartphone, Square } from 'lucide-react'
+import { AlertTriangle, CirclePause, Loader2, Maximize2, Minimize2, Send, Smartphone, Square } from 'lucide-react'
 import { AiMark, Check, Copy, X } from '../../ui/icons'
 import { Button, Pill, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
@@ -21,13 +21,18 @@ import {
   type BootstrapProgressStatus,
   type ServerProvisionProgress,
 } from '../../lib/setup'
-import type { HubConfig } from '../../lib/api'
+import { getHub, type HubConfig } from '../../lib/api'
+import { invalidateAllCatalogs } from '../../lib/api/catalog'
 import { isLoopbackUrl, isPlainHttpUrl } from '../../lib/api/join'
+import { formatMigrationReportToast } from '../../lib/migration'
+import { hydrateHubAfterMigration } from '../../lib/migrationHydrate'
+import { docSync } from '../../features/live/docSync'
 import { errText } from '../../features/live/errors'
 import { MigrationConflictModal } from '../../features/devices/MigrationConflictModal'
+import { setSetupModalOwnsMigration } from '../../features/devices/PendingMigrationHost'
 import { useDesktopRemoteMigration } from '../../features/devices/useDesktopRemoteMigration'
 
-interface SetupProgressState {
+export interface SetupProgressState {
   phase: ServerProvisionProgress['phase'] | 'done'
   step: number
   totalSteps: number
@@ -37,11 +42,73 @@ interface SetupProgressState {
   label?: string
 }
 
+/**
+ * When the setup assistant stops working and waits for user input, never leave
+ * the progress bar spinning in `running` state (or claiming active troubleshooting).
+ */
+export function settleSetupProgressOnIdle(prev: SetupProgressState | null): SetupProgressState | null {
+  if (!prev) return null
+  if (prev.status === 'running') {
+    if (prev.percent >= 100) {
+      return {
+        ...prev,
+        phase: 'done',
+        step: 5,
+        percent: 100,
+        status: 'done',
+        label: undefined,
+        messageKey: 'setup.agentSetup.progressDone',
+      }
+    }
+    return {
+      ...prev,
+      status: 'paused',
+      label: undefined,
+      messageKey: 'setupAgent.progressWaitingInput',
+    }
+  }
+  if (prev.status === 'error' && prev.messageKey === 'setupAgent.progressPaused') {
+    return {
+      ...prev,
+      status: 'paused',
+      label: undefined,
+      messageKey: 'setupAgent.progressWaitingInput',
+    }
+  }
+  return prev
+}
+
+/** Resolve the displayed progress state based on whether the assistant turn is actively running. */
+export function resolveSetupProgressDisplay(
+  progress: SetupProgressState | null,
+  thinking: boolean,
+): SetupProgressState | null {
+  if (!progress) return null
+  if (!thinking) return settleSetupProgressOnIdle(progress)
+  if (progress.status === 'paused' && progress.messageKey === 'setupAgent.progressWaitingInput') {
+    return {
+      ...progress,
+      label: undefined,
+      messageKey: 'setupAgent.progressStandby',
+    }
+  }
+  return progress
+}
+
 type FeedItem =
   | { id: string; kind: 'user'; text: string }
   | { id: string; kind: 'assistant'; text: string }
   | { id: string; kind: 'tool'; tool: string; status: 'running' | 'ok' | 'fail' | 'aborted'; detail?: string }
   | { id: string; kind: 'notice'; messageKey: string }
+  | {
+      id: string
+      kind: 'migration_choice'
+      pendingJoinId: string
+      url: string
+      scenario: string
+      alreadyConnected: boolean
+      state: 'pending' | 'resolved' | 'canceled'
+    }
   | {
       id: string
       kind: 'connected'
@@ -391,7 +458,7 @@ function ConnectedCardInline({
 
 export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorContext, onClose, onConnected }: SetupAgentModalProps) {
   const t = useT()
-  const { lang } = useStore()
+  const { lang, toast } = useStore()
   const bridge = window.aaSetup
   const [sessionId, setSessionId] = useState<string | null>(null)
   const [feed, setFeed] = useState<FeedItem[]>([])
@@ -401,8 +468,11 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
   const [installLogs, setInstallLogs] = useState<string[]>([])
   const [input, setInput] = useState('')
   const [connectedResult, setConnectedResult] = useState<{ hub?: HubConfig; mode: 'remote' | 'local' } | null>(null)
+  const [migrationModalHidden, setMigrationModalHidden] = useState(false)
   const pendingMigCardRef = useRef<{
+    pendingJoinId: string
     url: string
+    alreadyConnected?: boolean
     clientCode?: string
     deepLink?: string
     tlsMode?: string
@@ -437,6 +507,25 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
     onCompleted: async (res) => {
       const meta = pendingMigCardRef.current
       pendingMigCardRef.current = null
+      setMigrationModalHidden(false)
+      setFeed((prev) => prev.map((item) => (
+        item.kind === 'migration_choice' && item.state === 'pending'
+          ? { ...item, state: 'resolved' as const }
+          : item
+      )))
+      if (!res.hydrated) {
+        docSync.reset()
+        invalidateAllCatalogs()
+      }
+      if (meta?.alreadyConnected || res.alreadyConnected) {
+        const msg = res.report ? formatMigrationReportToast(t, res.report) : t('migration.toast.resolved')
+        toast(msg, { tone: 'ok' })
+        return
+      }
+      const syncObj = res.chiefSync as { synced?: boolean; chief?: { chiefOnline?: boolean; configured?: boolean } } | undefined
+      const chiefSynced = Boolean(syncObj?.synced)
+      const chiefOnline = Boolean(syncObj?.chief?.chiefOnline)
+      const chiefStatus = chiefOnline ? 'online' : (chiefSynced || syncObj?.chief?.configured ? 'activating' : undefined)
       setInstallProgress((p) => (
         p && (p.percent < 100 || p.status !== 'done')
           ? { ...p, phase: 'done', step: 5, percent: 100, status: 'done', label: undefined, messageKey: 'setup.agentSetup.progressDone' }
@@ -453,6 +542,9 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
         clientCode: meta?.clientCode,
         deepLink: meta?.deepLink,
         tlsMode: meta?.tlsMode,
+        chiefSynced,
+        chiefOnline,
+        chiefStatus,
         serviceManager: meta?.serviceManager,
         containerType: meta?.containerType,
         isIntranet: meta?.isIntranet,
@@ -468,6 +560,22 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
   })
   const openMigrationRef = useRef(migration.openInspection)
   openMigrationRef.current = migration.openInspection
+  const clearMigrationLocalRef = useRef(migration.clearLocal)
+  clearMigrationLocalRef.current = migration.clearLocal
+  const cancelMigrationRef = useRef(migration.cancel)
+  cancelMigrationRef.current = migration.cancel
+  const migrationInspectionRef = useRef(migration.inspection)
+  migrationInspectionRef.current = migration.inspection
+  const migrationBusyRef = useRef(migration.busy)
+  migrationBusyRef.current = migration.busy
+
+  useEffect(() => {
+    if (!open) return
+    setSetupModalOwnsMigration(true)
+    return () => {
+      setSetupModalOwnsMigration(false)
+    }
+  }, [open])
 
   useEffect(() => {
     if (!open) {
@@ -476,7 +584,17 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
       setDragging(false)
       setModalBox(null)
       setExpanded(false)
+      setMigrationModalHidden(false)
       preExpandBoxRef.current = null
+      const curMig = migrationInspectionRef.current
+      if (curMig) {
+        if (curMig.alreadyConnected) {
+          clearMigrationLocalRef.current()
+        } else {
+          void cancelMigrationRef.current()
+        }
+      }
+      pendingMigCardRef.current = null
     }
     return () => {
       dragCleanupRef.current?.()
@@ -600,6 +718,8 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
     setConnectedResult(null)
     setInput('')
 
+    let latestProgressStatus: BootstrapProgressStatus | null = null
+
     const applyProgress = (patch: {
       phase?: ServerProvisionProgress['phase'] | 'done'
       step?: number
@@ -613,10 +733,14 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
       clear?: boolean
     }) => {
       if (patch.clear) {
+        latestProgressStatus = null
         setInstallProgress(null)
         setInstallLogs([])
         return
       }
+      const nextStatusHint: BootstrapProgressStatus = patch.status
+        ?? (typeof patch.percent === 'number' && Number.isFinite(patch.percent) && Math.round(patch.percent) >= 100 ? 'done' : 'running')
+      latestProgressStatus = nextStatusHint
       setInstallProgress((prev) => {
         const nextPercent = typeof patch.percent === 'number' && Number.isFinite(patch.percent)
           ? Math.max(0, Math.min(100, Math.round(patch.percent)))
@@ -651,7 +775,14 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
       if (sidRef.current && evt.sessionId !== sidRef.current) return
       if (evt.type === 'thinking') {
         setThinking(evt.active)
-        if (!evt.active) setStopping(false)
+        if (!evt.active) {
+          setStopping(false)
+          if (latestProgressStatus === 'running') {
+            latestProgressStatus = 'paused'
+            setInstallLogs([])
+          }
+          setInstallProgress((prev) => settleSetupProgressOnIdle(prev))
+        }
       } else if (evt.type === 'assistant_message') {
         setFeed((prev) => [...prev, { id: nextId(), kind: 'assistant', text: evt.text }])
       } else if (evt.type === 'progress') {
@@ -681,6 +812,7 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
           { id: nextId(), kind: 'notice', messageKey: 'setupAgent.interruptedNotice' },
         ])
       } else if (evt.type === 'connected_card') {
+        latestProgressStatus = 'done'
         setInstallProgress((p) => (
           p && (p.percent < 100 || p.status !== 'done')
             ? { ...p, phase: 'done', step: 5, percent: 100, status: 'done', label: undefined, messageKey: 'setup.agentSetup.progressDone' }
@@ -714,8 +846,11 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
           void onConnectedRef.current?.(evt.hub, evt.mode, evt.url)
         }
       } else if (evt.type === 'migration_conflict_card') {
+        const alreadyConnected = Boolean(evt.alreadyConnected || evt.inspection?.alreadyConnected)
         pendingMigCardRef.current = {
+          pendingJoinId: evt.pendingJoinId,
           url: evt.url,
+          alreadyConnected,
           clientCode: evt.clientCode,
           deepLink: evt.deepLink,
           tlsMode: evt.tlsMode,
@@ -729,10 +864,57 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
           codeCommand: evt.codeCommand,
           notices: evt.notices,
         }
+        setMigrationModalHidden(false)
         openMigrationRef.current(evt.inspection)
+        if (!alreadyConnected && latestProgressStatus === 'running') {
+          latestProgressStatus = 'paused'
+          setInstallLogs([])
+          setInstallProgress((p) => (
+            p && p.status === 'running'
+              ? { ...p, status: 'paused', label: undefined, messageKey: 'setupAgent.progressWaitingMigration' }
+              : p
+          ))
+        }
+        setFeed((prev) => [
+          ...prev.map((item) => (
+            item.kind === 'migration_choice' && item.state === 'pending'
+              ? { ...item, state: 'canceled' as const }
+              : item
+          )),
+          {
+            id: nextId(),
+            kind: 'migration_choice',
+            pendingJoinId: evt.pendingJoinId,
+            url: evt.url,
+            scenario: evt.inspection.scenario,
+            alreadyConnected,
+            state: 'pending',
+          },
+        ])
       } else if (evt.type === 'error') {
         setStopping(false)
         setFeed((prev) => [...prev, { id: nextId(), kind: 'error', text: evt.message }])
+      }
+    })
+
+    const offPendingMig = bridge.onPendingMigrationChanged?.((next) => {
+      if (!active) return
+      if (!next) {
+        // Keep modal open until confirmPlan finishes post-migration client sync & hydration.
+        if (migrationBusyRef.current) return
+        pendingMigCardRef.current = null
+        setMigrationModalHidden(false)
+        clearMigrationLocalRef.current()
+        setFeed((prev) => prev.map((item) => (
+          item.kind === 'migration_choice' && item.state === 'pending'
+            ? { ...item, state: 'resolved' as const }
+            : item
+        )))
+        // Resolved via chat tool (`resolve_pending_migration`): warm-hydrate devices, bots, docs, and sessions.
+        const activeHub = getHub()
+        if (activeHub) {
+          void hydrateHubAfterMigration({ hub: activeHub }).catch(() => undefined)
+        }
       }
     })
 
@@ -770,6 +952,7 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
     return () => {
       active = false
       offEvt?.()
+      offPendingMig?.()
       offProg?.()
       if (sidRef.current) {
         closedSessionIdsRef.current.add(sidRef.current)
@@ -800,17 +983,20 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
     el.style.height = `${Math.min(el.scrollHeight, 132)}px`
   }, [input])
 
+  const displayProgress = resolveSetupProgressDisplay(installProgress, thinking)
+  const migrationModalVisible = migration.open && !migrationModalHidden
+
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229 && !thinking && installProgress?.status !== 'running') {
+      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229 && !thinking && !migrationModalVisible && displayProgress?.status !== 'running') {
         e.stopImmediatePropagation()
         onClose()
       }
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [open, thinking, installProgress?.status, onClose])
+  }, [open, thinking, migrationModalVisible, displayProgress?.status, onClose])
 
   if (!open) return null
 
@@ -862,9 +1048,15 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
     return translated === key ? toolName : translated
   }
 
-  const progressText = installProgress
-    ? (installProgress.label || t(installProgress.messageKey || 'serverSetup.running'))
+  const progressText = displayProgress
+    ? (displayProgress.label || t(displayProgress.messageKey || 'serverSetup.running'))
     : ''
+  const visibleProgressLogs =
+    displayProgress &&
+    displayProgress.status !== 'done' &&
+    !(installProgress?.status === 'running' && !thinking)
+      ? installLogs
+      : []
 
   const modalStyle = modalBox
     ? {
@@ -974,6 +1166,43 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
                 </div>
               )
             }
+            if (item.kind === 'migration_choice') {
+              if (item.state === 'resolved') {
+                return (
+                  <div key={item.id} className="bs-card bs-card-done" data-testid="bs-migration-card-resolved">
+                    <Check size={14} aria-hidden />
+                    <span>{t('setupAgent.migrationCardResolved')}</span>
+                  </div>
+                )
+              }
+              if (item.state === 'canceled') {
+                return (
+                  <div key={item.id} className="bs-card bs-card-muted">
+                    <span>{t('setupAgent.migrationCardCanceled')}</span>
+                  </div>
+                )
+              }
+              return (
+                <div key={item.id} className="bs-card bs-confirm-card" data-testid="bs-migration-card-pending">
+                  <div className="row gap-2" style={{ alignItems: 'center' }}>
+                    <AlertTriangle size={15} aria-hidden />
+                    <strong>{t('setupAgent.migrationCardTitle')}</strong>
+                  </div>
+                  <p className="settings-hint" style={{ margin: 0 }}>
+                    {t(item.alreadyConnected ? 'setupAgent.migrationCardConnectedSub' : 'setupAgent.migrationCardPendingSub')}
+                  </p>
+                  <div className="row gap-2 wrap" style={{ justifyContent: 'flex-end' }}>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      onClick={() => setMigrationModalHidden(false)}
+                    >
+                      {t('setupAgent.migrationCardOpenBtn')}
+                    </Button>
+                  </div>
+                </div>
+              )
+            }
             if (item.kind === 'connected') {
               return <ConnectedCardInline key={item.id} item={item} onDone={onClose} onMediaReady={scrollFeedToBottom} />
             }
@@ -988,32 +1217,34 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
           )}
         </div>
 
-        {installProgress && (
+        {displayProgress && (
           <div className="bs-progress-dock">
             <div
               className={cx(
                 'server-progress-box',
                 'is-docked',
-                installProgress.status === 'done' && 'is-done',
-                installProgress.status === 'paused' && 'is-paused',
-                installProgress.status === 'error' && 'is-error',
+                displayProgress.status === 'done' && 'is-done',
+                displayProgress.status === 'paused' && 'is-paused',
+                displayProgress.status === 'error' && 'is-error',
               )}
               aria-live="polite"
             >
               <div className="row between gap-2" style={{ alignItems: 'center' }}>
                 <div className="row gap-2" style={{ alignItems: 'center', minWidth: 0 }}>
-                  {installProgress.status === 'running' ? (
+                  {displayProgress.status === 'running' ? (
                     <Loader2 size={13} className="spin" aria-hidden />
-                  ) : installProgress.status === 'done' ? (
+                  ) : displayProgress.status === 'done' ? (
                     <Check size={13} strokeWidth={2.4} aria-hidden />
+                  ) : displayProgress.status === 'paused' ? (
+                    <CirclePause size={13} aria-hidden />
                   ) : (
                     <AlertTriangle size={13} aria-hidden />
                   )}
                   <strong className="bs-progress-label">{progressText}</strong>
                 </div>
                 <div className="row gap-2" style={{ alignItems: 'center', flex: 'none' }}>
-                  <span className="settings-hint num">{installProgress.percent}%</span>
-                  {installProgress.status !== 'running' && (
+                  <span className="settings-hint num">{displayProgress.percent}%</span>
+                  {displayProgress.status !== 'running' && (
                     <button
                       type="button"
                       className="bs-progress-dismiss"
@@ -1031,18 +1262,18 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
               <div
                 className="server-progress-bar"
                 role="progressbar"
-                aria-valuenow={installProgress.percent}
+                aria-valuenow={displayProgress.percent}
                 aria-valuemin={0}
                 aria-valuemax={100}
                 aria-label={progressText}
               >
                 <div
                   className="server-progress-fill"
-                  style={{ width: `${installProgress.percent === 0 ? 0 : Math.min(100, Math.max(6, installProgress.percent))}%` }}
+                  style={{ width: `${displayProgress.percent === 0 ? 0 : Math.min(100, Math.max(6, displayProgress.percent))}%` }}
                 />
               </div>
-              {installProgress.status !== 'done' && installLogs.length > 0 && (
-                <pre className="server-progress-log">{installLogs.join('\n')}</pre>
+              {visibleProgressLogs.length > 0 && (
+                <pre className="server-progress-log">{visibleProgressLogs.join('\n')}</pre>
               )}
             </div>
           </div>
@@ -1085,13 +1316,18 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
         </footer>
       </div>
       <MigrationConflictModal
-        open={migration.open}
+        open={migrationModalVisible}
         inspection={migration.inspection}
         busy={migration.busy}
         progress={migration.progress}
         error={migration.error}
         onConfirm={migration.confirmPlan}
-        onCancel={migration.cancel}
+        onCancel={() => {
+          if (migration.busy) return
+          // Hide modal so the user can review the assistant's guidance in chat or reopen from the inline card;
+          // for alreadyConnected flows, closing SetupAgentModal will hand off to PendingMigrationHost automatically.
+          setMigrationModalHidden(true)
+        }}
       />
     </div>
   )

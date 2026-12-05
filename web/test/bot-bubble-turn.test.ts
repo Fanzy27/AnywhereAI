@@ -117,10 +117,14 @@ test('Bot Plan B two-tier bubble stays default-collapsed across working/streamin
   const ui = await loadInlineTsx<{
     renderAll: () => {
       botWorking: string
+      botWorkingWithPending: string
       botStreaming: string
+      botStreamingWithPending: string
       botDone: string
       botPending: string
+      botPendingEchoOnly: string
       agentWorking: string
+      agentWorkingWithPending: string
       agentDone: string
     }
   }>(`
@@ -132,6 +136,11 @@ test('Bot Plan B two-tier bubble stays default-collapsed across working/streamin
     import { I18nProvider } from './src/lib/i18n.tsx'
 
     const t0 = 1796400000000
+    const echoOnlyTx = foldEvents([
+      { t: 'user', id: 'u1', text: '帮我查一下机票', at: t0, seq: 1 },
+      { t: 'turn.start', turn: 1, at: t0 + 100, seq: 2 },
+    ])
+
     const workingTx = foldEvents([
       { t: 'user', id: 'u1', text: '帮我查一下机票', at: t0, seq: 1 },
       { t: 'turn.start', turn: 1, at: t0 + 100, seq: 2 },
@@ -162,7 +171,10 @@ test('Bot Plan B two-tier bubble stays default-collapsed across working/streamin
       { t: 'turn.end', turn: 1, reason: 'done', at: t0 + 162100, seq: 9 },
     ])
 
-    const renderTx = (tx: ReturnType<typeof foldEvents>, opts: { chief: boolean; running: boolean; pending?: boolean }) =>
+    const renderTx = (
+      tx: ReturnType<typeof foldEvents>,
+      opts: { chief: boolean; running: boolean; pending?: boolean; livePendingTurn?: number },
+    ) =>
       renderToStaticMarkup(
         <StoreProvider>
           <I18nProvider lang="zh">
@@ -170,7 +182,10 @@ test('Bot Plan B two-tier bubble stays default-collapsed across working/streamin
               nodes={tx.nodes}
               turns={tx.turns}
               running={opts.running}
-              pendingSend={opts.pending ? { text: '查机票', at: t0 } : undefined}
+              pendingSend={opts.livePendingTurn !== undefined
+                ? { text: '帮我查一下机票', at: t0, showHeader: true, showBubble: false }
+                : (opts.pending ? { text: '查机票', at: t0 } : undefined)}
+              pendingTurn={opts.livePendingTurn}
               chiefSession={opts.chief}
               loading={false}
               empty={null}
@@ -184,29 +199,48 @@ test('Bot Plan B two-tier bubble stays default-collapsed across working/streamin
 
     export const renderAll = () => ({
       botWorking: renderTx(workingTx, { chief: true, running: true }),
+      botWorkingWithPending: renderTx(workingTx, { chief: true, running: true, livePendingTurn: 1 }),
       botStreaming: renderTx(streamingTx, { chief: true, running: true }),
+      botStreamingWithPending: renderTx(streamingTx, { chief: true, running: true, livePendingTurn: 1 }),
       botDone: renderTx(doneTx, { chief: true, running: false }),
       botPending: renderTx({ nodes: [], turns: {} } as never, { chief: true, running: false, pending: true }),
+      botPendingEchoOnly: renderTx(echoOnlyTx, { chief: true, running: true, livePendingTurn: 1 }),
       agentWorking: renderTx(workingTx, { chief: false, running: true }),
+      agentWorkingWithPending: renderTx(workingTx, { chief: false, running: true, livePendingTurn: 1 }),
       agentDone: renderTx(doneTx, { chief: false, running: false }),
     })
   `)
 
   const out = ui.renderAll()
 
-  // 1) Bot working: Plan B drawer bubble, default collapsed (aria-expanded="false", no expanded drawer body)
-  assert.ok(out.botWorking.includes('class="cx-bot-turn is-drawer-only is-running"'), 'working Bot turn renders drawer-only bubble')
-  assert.ok(out.botWorking.includes('data-bot-drawer-head=""'), 'working Bot turn uses Plan B drawer header')
-  assert.ok(out.botWorking.includes('aria-expanded="false"'), 'working Bot turn defaults to collapsed')
-  assert.ok(!out.botWorking.includes('data-bot-drawer-body=""'), 'working Bot turn hides process steps while collapsed')
-  assert.ok(out.botWorking.includes('已工作 '), 'working Bot turn displays 已工作 inside the bubble')
-  assert.ok(out.botWorking.includes('fetch_flights.py'), 'working Bot drawer header previews active step headline')
+  // 1) Bot working (both direct & live user-initiated with pendingSend+pendingTurn): Plan B interactive drawer bubble,
+  // default collapsed, live active step headline, clickable chevron, NEVER stuck on static PendingWorkHeader or .is-empty!
+  for (const [label, html] of [
+    ['botWorking', out.botWorking],
+    ['botWorkingWithPending', out.botWorkingWithPending],
+  ] as const) {
+    assert.ok(html.includes('class="cx-bot-turn is-drawer-only is-running"'), `${label}: working Bot turn renders drawer-only bubble`)
+    assert.ok(html.includes('data-bot-drawer-head=""'), `${label}: working Bot turn uses Plan B drawer header`)
+    assert.ok(html.includes('aria-expanded="false"'), `${label}: working Bot turn defaults to collapsed and is expandable`)
+    assert.ok(!html.includes('disabled=""'), `${label}: working Bot drawer header is clickable mid-turn`)
+    assert.ok(!html.includes('data-bot-drawer-body=""'), `${label}: working Bot turn hides process steps while collapsed`)
+    assert.ok(html.includes('已工作 '), `${label}: working Bot turn displays 已工作 inside the bubble`)
+    assert.ok(html.includes('fetch_flights.py'), `${label}: working Bot drawer header previews active step headline`)
+    assert.ok(!html.includes('data-pending-working'), `${label}: live Bot turn hands off from static PendingWorkHeader`)
+    assert.ok(!html.includes('cx-bot-turn is-empty'), `${label}: live Bot turn never collapses into .is-empty`)
+  }
 
-  // 2) Bot streaming: Tier 1 stays collapsed while Tier 2 streams live reply immediately
-  assert.ok(out.botStreaming.includes('class="cx-bot-drawer has-body"'), 'streaming Bot turn separates Tier 1 drawer from Tier 2 body')
-  assert.ok(out.botStreaming.includes('aria-expanded="false"') && !out.botStreaming.includes('data-bot-drawer-body=""'), 'streaming Bot turn keeps drawer collapsed by default')
-  assert.ok(out.botStreaming.includes('已整理结果，正在回复…'), 'streaming Bot drawer header switches to replying label')
-  assert.ok(out.botStreaming.includes('class="cx-bot-body"') && out.botStreaming.includes('深圳到北京最低 ¥712'), 'streaming Bot reply renders live inside Tier 2 body')
+  // 2) Bot streaming (both direct & live user-initiated with pendingSend+pendingTurn): Tier 1 stays interactive & collapsed while Tier 2 streams live reply
+  for (const [label, html] of [
+    ['botStreaming', out.botStreaming],
+    ['botStreamingWithPending', out.botStreamingWithPending],
+  ] as const) {
+    assert.ok(html.includes('class="cx-bot-drawer has-body"'), `${label}: streaming Bot turn separates Tier 1 drawer from Tier 2 body`)
+    assert.ok(html.includes('aria-expanded="false"') && !html.includes('data-bot-drawer-body=""'), `${label}: streaming Bot turn keeps drawer collapsed by default`)
+    assert.ok(html.includes('已整理结果，正在回复…'), `${label}: streaming Bot drawer header switches to replying label`)
+    assert.ok(html.includes('class="cx-bot-body"') && html.includes('深圳到北京最低 ¥712'), `${label}: streaming Bot reply renders live inside Tier 2 body`)
+    assert.ok(!html.includes('data-pending-working'), `${label}: streaming Bot turn hands off from static PendingWorkHeader`)
+  }
 
   // 3) Bot done: completed 2 steps + 已工作 2 分 42 秒 inside bubble, default collapsed + crisp Tier 2 reply
   assert.ok(out.botDone.includes('完成了 2 个步骤'), 'completed Bot drawer header shows step count')
@@ -214,12 +248,15 @@ test('Bot Plan B two-tier bubble stays default-collapsed across working/streamin
   assert.ok(out.botDone.includes('aria-expanded="false"') && !out.botDone.includes('data-bot-drawer-body=""'), 'completed Bot drawer stays collapsed by default')
   assert.ok(out.botDone.includes('class="cx-bot-body"') && out.botDone.includes('深圳到北京最低 ¥712'), 'completed Bot reply sits in Tier 2 white body')
 
-  // 4) Bot pending: optimistic waiting pill uses Plan B bot drawer styling
+  // 4) Bot pending (before any live turn block arrives): optimistic waiting pill still renders Plan B bot drawer style
   assert.ok(out.botPending.includes('is-bot-pending is-bot-drawer-head') && out.botPending.includes('已工作 '), 'PendingWorkHeader renders Bot bubble drawer style')
+  assert.ok(out.botPendingEchoOnly.includes('data-pending-working=""') && out.botPendingEchoOnly.includes('is-bot-pending'), 'Before first turn block arrives, Bot keeps optimistic PendingWorkHeader')
 
-  // 5) Non-Bot Work Agent isolation: ZERO Bot bubble classes & process remains expanded by default
+  // 5) Non-Bot Work Agent isolation: ZERO Bot bubble classes & process remains expanded by default (including with live pendingSend+pendingTurn!)
   assert.ok(!out.agentWorking.includes('cx-bot-turn') && !out.agentWorking.includes('cx-bot-drawer') && !out.agentWorking.includes('data-bot-drawer-head'), 'Work Agent working view never receives Bot bubble markup')
   assert.ok(out.agentWorking.includes('aria-expanded="true"'), 'Work Agent working process remains expanded by default')
+  assert.ok(out.agentWorkingWithPending.includes('data-pending-working=""') && !out.agentWorkingWithPending.includes('is-bot-pending'), 'Work Agent keeps non-Bot PendingWorkHeader during live send')
+  assert.ok(out.agentWorkingWithPending.includes('fetch_flights.py') && !out.agentWorkingWithPending.includes('cx-bot-turn'), 'Work Agent still renders live expanded process steps beneath PendingWorkHeader')
   assert.ok(!out.agentDone.includes('cx-bot-turn') && !out.agentDone.includes('cx-bot-drawer') && !out.agentDone.includes('完成了 2 个步骤'), 'Work Agent completed view keeps original TurnHeader and flat layout')
   assert.ok(out.agentDone.includes('已完成，用时 2 分 42 秒'), 'Work Agent keeps original Completed TurnHeader text')
 })

@@ -48,7 +48,11 @@ async function setup() {
     hubUrl: hub.url, homeDir, stateDir: join(root, 'state'), locations,
     store: fileTokenStore(join(root, 'state', 'token')),
     device: { name: 'test', platform: 'linux', os: { name: 'test' }, app: { name: 'test', version: '0' } },
-    agents: [{ id: 'a1', name: 'A1', adapter }, { id: 'su', name: 'Super', kind: 'super', adapter }], backoff: { baseMs: 20, capMs: 100 },
+    agents: [
+      { id: 'a1', name: 'A1', adapter },
+      { id: 'su', name: 'Super', kind: 'super', adapter },
+      { id: 'bot-1', name: 'Researcher', role: '文献综述', kind: 'server-bot', adapter },
+    ], backoff: { baseMs: 20, capMs: 100 },
     log: (level: string, message: string, fields?: Record<string, unknown>) => { if (level !== 'debug') console.error('NODE', level, message, JSON.stringify(fields ?? {})) },
   })
   hub.pairCodes.add('inplace-code-1234')
@@ -82,5 +86,29 @@ test('the Super Agent may change model/effort; its permissions and directory sta
     assert.deepEqual(configures.at(-1), { sessionId: 'SU1', model: 'm2', effort: 'low' })
     await assert.rejects(hub.call('node.session.configure', { sessionId: 'SU1', permissionMode: 'read' }), (e: any) => e.code === 'E_FORBIDDEN')
     await assert.rejects(hub.call('node.session.configure', { sessionId: 'SU1', cwd: workspace }), (e: any) => e.code === 'E_FORBIDDEN')
+  } finally { await node.stop(); await hub.close() }
+})
+
+test('each Bot keeps its own role declaration and independent model/effort config on the same node', async () => {
+  const { hub, node, workspace } = await setup()
+  try {
+    const helloBefore = node.buildHello()
+    const botDecl = helloBefore.agents.find((a) => a.id === 'bot-1')
+    assert.equal(botDecl?.role, '文献综述', 'AgentDecl carries the Bot duty role')
+
+    await hub.call('node.session.open', { sessionId: 'SU-IND', agentId: 'su', mode: 'new', cwd: workspace, writes: false })
+    await hub.call('node.session.open', { sessionId: 'BOT-IND', agentId: 'bot-1', mode: 'new', cwd: workspace, writes: false })
+
+    await hub.call('node.session.configure', { sessionId: 'SU-IND', model: 'm2', effort: 'high' })
+    await hub.call('node.session.configure', { sessionId: 'BOT-IND', model: 'm1', effort: 'low' })
+
+    const suCat = await hub.call('node.agent.catalog', { agentId: 'su' })
+    const botCat = await hub.call('node.agent.catalog', { agentId: 'bot-1' })
+    assert.equal(suCat.model, 'm2'); assert.equal(suCat.effort, 'high')
+    assert.equal(botCat.model, 'm1'); assert.equal(botCat.effort, 'low')
+
+    const helloAfter = node.buildHello()
+    assert.equal(helloAfter.agents.find((a) => a.id === 'su')?.engine.model, 'm2')
+    assert.equal(helloAfter.agents.find((a) => a.id === 'bot-1')?.engine.model, 'm1')
   } finally { await node.stop(); await hub.close() }
 })

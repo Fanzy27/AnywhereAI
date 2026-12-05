@@ -826,9 +826,11 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
 .page.chat .chat-msgs > .cx-vrow:has(> .chat-msg-you > .cx-user-actions) + .cx-turn-header[data-pending-working] { margin-top: 4px; }
 .page.chat .chat-msgs > .cx-turn-header[data-pending-working] + :is(.cx-process-seat,.cx-response-seat,.cx-vrow) { margin-top: 16px; }
 .page.chat .chat-msgs > .chat-msg-you + .cx-turn-header[data-pending-working].is-bot-pending,
-.page.chat .chat-msgs > .cx-vrow:has(> .chat-msg-you) + .cx-turn-header[data-pending-working].is-bot-pending { margin-top: 12px; }
+.page.chat .chat-msgs > .cx-vrow:has(> .chat-msg-you) + .cx-turn-header[data-pending-working].is-bot-pending,
+.page.chat .chat-msgs > .chat-msg-you + .cx-bot-turn { margin-top: 12px; }
 .page.chat .chat-msgs > .chat-msg-you:has(> .cx-user-actions) + .cx-turn-header[data-pending-working].is-bot-pending,
-.page.chat .chat-msgs > .cx-vrow:has(> .chat-msg-you > .cx-user-actions) + .cx-turn-header[data-pending-working].is-bot-pending { margin-top: 6px; }
+.page.chat .chat-msgs > .cx-vrow:has(> .chat-msg-you > .cx-user-actions) + .cx-turn-header[data-pending-working].is-bot-pending,
+.page.chat .chat-msgs > .chat-msg-you:has(> .cx-user-actions) + .cx-bot-turn { margin-top: 6px; }
 .page.chat .chat-msgs > .cx-turn-header[data-pending-working].is-bot-pending {
   width: fit-content;
   min-width: min(260px, 100%);
@@ -1475,6 +1477,7 @@ body.is-pane-resizing iframe { pointer-events: none !important; }
   flex-direction: column;
   background: color-mix(in srgb, var(--bg) 52%, var(--surface-card));
   border-radius: 3px 17px 0 0;
+  overflow: hidden;
 }
 :root[data-theme="dark"] .page.chat .cx-bot-drawer {
   background: var(--surface-float);
@@ -1506,6 +1509,10 @@ body.is-pane-resizing iframe { pointer-events: none !important; }
 }
 .page.chat .cx-bot-turn.is-drawer-only .cx-turn-header.is-bot-drawer-head:not(.is-open) {
   border-radius: 3px 17px 17px 17px;
+}
+.page.chat .cx-turn-header.is-bot-drawer-head[data-turn-running]::after,
+.page.chat .cx-turn-header.is-bot-pending[data-pending-working]::after {
+  bottom: 0;
 }
 .page.chat .cx-turn-header.is-bot-drawer-head:not(:disabled) {
   cursor: pointer;

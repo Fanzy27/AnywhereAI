@@ -11,7 +11,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import * as mcpClient from '@deepseek-ai/dsh-mcp-client'
 import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import { pendingFromState, questionAnswer } from './requests.mjs'
-import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, REPORTER_BOT_NAME, bareModel as bareModelOf, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools as mountBotTools, ensureMonitorBot, ensureReporterBot, fetchBotOrg, fetchProjectBots, installBlockedSkillsFilter, installBotKickoffInterceptor, installBotRuntimeMessageFilter, installCompactionPromptSanitizer, isLegacyChiefInstructions, isMonitorBotBrief, isMonitorBotName, isProjectBot, isReporterBotBrief, isReporterBotName, makeCreateBot, normalizeBotNameKey, provisionMonitorBotToken, provisionProjectBotToken, provisionReporterBotToken, reconcileBotModelRef, reconcileSubordinateBotInstructions, rememberClosedBinding, resolveOpenBot, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot, shouldUseReporterWorker } from './bot-host.mjs'
+import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, REPORTER_BOT_NAME, bareModel as bareModelOf, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools as mountBotTools, ensureMonitorBot, ensureReporterBot, extractBotDuty, fetchBotOrg, fetchProjectBots, installBlockedSkillsFilter, installBotKickoffInterceptor, installBotRuntimeMessageFilter, installCompactionPromptSanitizer, isLegacyChiefInstructions, isMonitorBotBrief, isMonitorBotName, isProjectBot, isReporterBotBrief, isReporterBotName, makeCreateBot, normalizeBotNameKey, provisionMonitorBotToken, provisionProjectBotToken, provisionReporterBotToken, reconcileBotModelRef, reconcileSubordinateBotInstructions, rememberClosedBinding, resolveOpenBot, resolveRuntimeModelCatalog, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot, shouldUseReporterWorker } from './bot-host.mjs'
 import { MONITOR_MCP_TOOL, enforceMonitorReadOnly } from './monitor-policy.mjs'
 import { REPORTER_MCP_TOOL, enforceReporterPolicy } from './reporter-policy.mjs'
 import { enforceProjectBotPolicy } from './project-bot-policy.mjs'
@@ -50,11 +50,12 @@ const ANCHOR = process.env.AA_DSH_INSTALL_ANCHOR || fileURLToPath(new URL('../pa
 // The real provider catalogue (models.mjs) decides what the bots may run on — every advertised model plus its effort levels.
 const discovered=await discoverProviderModels(process.env)
 const {provider,model,plugin:providerPlugin}=providerConfig(process.env,discovered.models)
+let liveCatalogModels=discovered.models
 const bareModel=(ref)=>bareModelOf(provider,ref)
 const lookupContextWindow=(modelId)=>{
   const id=bareModel(modelId)??(typeof modelId==='string'&&modelId!==''?modelId:undefined)
   if(!id)return undefined
-  const hit=discovered.models.find(m=>String(m.id)===id)
+  const hit=liveCatalogModels.find(m=>String(m.id)===id)??discovered.models.find(m=>String(m.id)===id)
   return Number.isFinite(hit?.contextWindow)&&hit.contextWindow>0?Math.round(hit.contextWindow):undefined
 }
 const readSessionContextWindow=(agent,fallbackModel)=>{
@@ -584,10 +585,20 @@ if (role === 'agent') {
     syncBotOrgRegistry(true).catch(()=>undefined),
     syncProjectBotsRegistry(true).catch(()=>undefined),
   ])
+  const readRuntimeCatalog=async()=>{
+    const catalog=await resolveRuntimeModelCatalog({llm:ctx.get('llm'),provider,discovered,fallbackModel:model})
+    if(catalog.models.length>0)liveCatalogModels=catalog.models
+    return catalog
+  }
   const chiefTools=await pinBotTools(chief)
   bootStage='chief-update'
+  await readRuntimeCatalog().catch(()=>undefined)
+  const chiefMigratedModel=reconcileBotModelRef({currentModel:chief.model,provider,defaultModel:model,availableModels:liveCatalogModels})
+  const chiefBootModel=chiefMigratedModel??chief.model??`${provider}/${model}`
   if(chief.instructions!==instructions)markInternalBotUpdate(chief)
-  await api('update-bot',{id:chief.id,model:`${provider}/${model}`,instructions})
+  await api('update-bot',{id:chief.id,model:chiefBootModel,instructions})
+  chief.model=chiefBootModel
+  chief.instructions=instructions
   if(role==='chief'&&process.env.AA_MONITOR_BOT!=='0'){
     bootStage='monitor-bot'
     const provisioned=await ensureMonitorBot({
@@ -667,7 +678,7 @@ if (role === 'agent') {
       if(monitor||reporter)rememberBuiltinWorkerBot(bot)
       const projectBot=!isChiefBot&&!monitor&&!reporter&&isProjectBot(bot,projectBotsByAgentId)
       const customSubordinate=!isChiefBot&&!monitor&&!reporter&&!projectBot
-      const migratedModel=reconcileBotModelRef({currentModel:bot.model,provider,defaultModel:model,availableModels:discovered.models})
+      const migratedModel=reconcileBotModelRef({currentModel:bot.model,provider,defaultModel:model,availableModels:liveCatalogModels})
       if(customSubordinate){
         const botPatch={}
         if(migratedModel!==undefined)botPatch.model=migratedModel
@@ -870,12 +881,12 @@ if (role === 'agent') {
         value={engineRef:sessionId,botId:bot.id,...(modeState!==undefined?{planMode:modeState.active,modeId:modeState.modeId}:{}),...(contextWindow!==undefined?{contextWindow}:{})};void update()
         }
       }else if(message.method==='models'){
-        // Catalog for the UI: every model the provider advertises (with effort levels), the current Bot model/effort and
-        // whether a switch is possible without a restart (it is: DS-Bot applies it to the Bot's next part).
+        // Catalog for the UI: every model the provider advertises (with real live reasoning effort levels from
+        // `ctx.get('llm')`), the current Bot's own model/effort, and whether an in-place switch is supported.
         const held=bindings.get(p.platformSessionId)
-        const state=await api('state',{locale:'zh'})
+        const [state,runtimeCat]=await Promise.all([api('state',{locale:'zh'}),readRuntimeCatalog()])
         const bot=selectBot({bots:state.bots,chief,binding:held,botId:p.botId,engineRef:p.engineRef})
-        value={models:discovered.models.map(m=>({id:String(m.id),name:String(m.name??m.id),...(Number.isFinite(m.contextWindow)&&m.contextWindow>0?{contextWindow:Math.round(m.contextWindow)}:{}),...(Array.isArray(m.efforts)&&m.efforts.length?{efforts:m.efforts.map(e=>({id:String(e.id),name:String(e.name??e.id)}))}:{}),...(typeof m.defaultEffort==='string'?{defaultEffort:m.defaultEffort}:{})})),...(bot&&bareModel(bot.model)?{model:bareModel(bot.model)}:{}),...(bot&&typeof bot.effort==='string'?{effort:bot.effort}:{}),canSwitch:true,source:discovered.source}
+        value={models:runtimeCat.models.map(m=>({id:String(m.id),name:String(m.name??m.id),...(Number.isFinite(m.contextWindow)&&m.contextWindow>0?{contextWindow:Math.round(m.contextWindow)}:{}),...(Array.isArray(m.efforts)&&m.efforts.length?{efforts:m.efforts.map(e=>({id:String(e.id),name:String(e.name??e.id)}))}:{}),...(typeof m.defaultEffort==='string'?{defaultEffort:m.defaultEffort}:{})})),...(bot&&bareModel(bot.model)?{model:bareModel(bot.model)}:{}),...(bot&&typeof bot.effort==='string'?{effort:bot.effort}:{}),canSwitch:true,source:runtimeCat.source}
       }else if(message.method==='configure'){
         let selectedBot
         if(p.botId!==undefined||p.engineRef!==undefined){
@@ -887,14 +898,22 @@ if (role === 'agent') {
         }
         const botId=selectedBot?.id??chief?.id
         if(!botId)throw new Error('E_CHIEF_NO_BOT')
-        const patch={...(p.model!==undefined?{model:p.model===null?null:`${provider}/${p.model}`}:{}),...(p.effort!==undefined?{effort:p.effort}:{})}
+        const patch={...(p.model!==undefined?{model:p.model===null?`${provider}/${model}`:`${provider}/${p.model}`}:{}),...(p.effort!==undefined?{effort:p.effort}:{})}
         let nextVal={}
         if(Object.keys(patch).length>0){
           await api('update-bot',{id:botId,...patch})
+          if(botId===chief?.id){
+            if(patch.model!==undefined)chief.model=patch.model
+            if(patch.effort!==undefined){
+              if(patch.effort===null)delete chief.effort
+              else chief.effort=patch.effort
+            }
+          }
           const held=bindings.get(p.platformSessionId)
           const cw=p.model!==undefined?lookupContextWindow(p.model===null?model:p.model):undefined
           if(held&&p.model)emit({type:'binding',platformSessionId:p.platformSessionId,engineRef:held.sessionId,botId:held.botId,...(cw!==undefined?{contextWindow:cw}:{})})
           nextVal={...(p.model?{model:p.model}:{}),...(p.effort!==undefined?{effort:p.effort}:{}),...(cw!==undefined?{contextWindow:cw}:{})}
+          void update()
         }
         if(hasModeIntent(p)){
           const targetSessionId=resolveConfigureTargetSessionId({bindings,platformSessionId:p.platformSessionId,selectedBot,chiefId})
@@ -1178,7 +1197,7 @@ if (role === 'agent') {
   process.once('disconnect',shutdown);process.once('SIGTERM',shutdown)
   // Bots beyond the Chief are advertised here as well as in every `runtime-state`, so a restarted device
   // node can declare them from the boot handshake (DS-Bot keeps them in its own state).
-  emit({type:'ready',chiefId,model,provider,role,bots:Object.values(initialState?.bots??{}).map(b=>({id:b.id,name:b.name,role:b.role,model:bareModel(b.model),effort:b.effort,sessionId:b.sessionId})),mcpTools:toolNames().filter(n=>n.startsWith('mcp__anywhere__'))})
+  emit({type:'ready',chiefId,model,provider,role,bots:Object.values(initialState?.bots??{}).map(b=>{const duty=extractBotDuty(b);return {id:b.id,name:b.name,role:b.role,...(duty!==undefined?{brief:duty}:{}),model:bareModel(b.model),effort:b.effort,sessionId:b.sessionId}}),mcpTools:toolNames().filter(n=>n.startsWith('mcp__anywhere__'))})
 }catch(error){
   emit({type:'fatal',code:'E_CHIEF_BOOT',stage:bootStage})
   console.error(JSON.stringify({level:'error',code:'E_CHIEF_BOOT_DETAIL',stage:bootStage,message:error instanceof Error?error.message:String(error)}))

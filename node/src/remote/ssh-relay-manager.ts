@@ -107,6 +107,7 @@ const NON_RETRYABLE_AUTO_ERRORS = new Set([
 
 interface ActiveRelay {
   profileId: string
+  hubUrl: string
   transport: SshTransport
   node: DeviceNode
   state: 'connecting' | 'online' | 'error'
@@ -695,7 +696,7 @@ export class SshRelayManager {
       return this.list().find((x) => x.id === id) ?? { ...profile, state: 'disconnected' }
     }
 
-    entry = { profileId: profile.id, transport, node, state: 'connecting' }
+    entry = { profileId: profile.id, hubUrl, transport, node, state: 'connecting' }
     this.active.set(profile.id, entry)
 
     try {
@@ -906,10 +907,36 @@ export class SshRelayManager {
         }
       }
       if (this.stopEpoch !== expectedStopEpoch) return
+      const currentHubUrl = this.o.getHubUrl()?.trim()
       const toStart: SshRelayProfile[] = []
+      const inFlightTasks: Promise<unknown>[] = []
       let disabledAny = false
       for (const p of [...this.profiles]) {
-        if (!p.autoConnect || this.manuallyDisconnected.has(p.id) || this.active.has(p.id) || this.isConnectingCurrent(p.id)) continue
+        if (!p.autoConnect || this.manuallyDisconnected.has(p.id)) continue
+        const act = this.active.get(p.id)
+        if (act) {
+          const hubChanged = Boolean(currentHubUrl && act.hubUrl !== currentHubUrl)
+          const linkState = act.node.link.state()
+          if (hubChanged || act.state === 'error' || linkState === 'stopped') {
+            // Hub switched (e.g. Local -> Remote migration) or relay link dropped permanently:
+            // cleanly tear down the stale relay so connectInternal can re-pair/reconnect to currentHubUrl.
+            this.bumpGen(p.id)
+            await this.stopActive(p.id)
+            if (this.stopEpoch !== expectedStopEpoch) return
+          } else if (linkState === 'online') {
+            continue
+          } else if (this.isConnectingCurrent(p.id)) {
+            const cur = this.connecting.get(p.id)
+            if (cur) inFlightTasks.push(cur.task)
+            continue
+          } else {
+            continue
+          }
+        } else if (this.isConnectingCurrent(p.id)) {
+          const cur = this.connecting.get(p.id)
+          if (cur) inFlightTasks.push(cur.task)
+          continue
+        }
         const creds = this.tokenStoreFor(p.id).load()
         // Never silently re-pair a previously paired relay whose token was wiped (e.g. revoked on an older version).
         if (p.deviceId && !creds) {
@@ -926,9 +953,10 @@ export class SshRelayManager {
         toStart.push(p)
       }
       if (disabledAny) this.saveProfiles()
-      await Promise.allSettled(
-        toStart.map((p) => this.connectOneAuto(p.id, expectedStopEpoch, true)),
-      )
+      await Promise.allSettled([
+        ...inFlightTasks,
+        ...toStart.map((p) => this.connectOneAuto(p.id, expectedStopEpoch, true)),
+      ])
     })().finally(() => {
       if (this.connectAutoInFlight === task) this.connectAutoInFlight = undefined
     })
@@ -984,8 +1012,16 @@ export class SshRelayManager {
 
   /** Wake all active relayed device links after OS sleep/resume and immediately retry any pending auto-connect relays. */
   wakeAll(): void {
-    for (const relay of this.active.values()) relay.node.wake()
-    const hasInactiveAuto = this.profiles.some(
+    const currentHubUrl = this.o.getHubUrl()?.trim()
+    let hasStaleHub = false
+    for (const relay of this.active.values()) {
+      if (currentHubUrl && relay.hubUrl !== currentHubUrl) {
+        hasStaleHub = true
+      } else {
+        relay.node.wake()
+      }
+    }
+    const hasInactiveAuto = hasStaleHub || this.profiles.some(
       (p) => p.autoConnect && !this.manuallyDisconnected.has(p.id) && !this.active.has(p.id) && !this.isConnectingCurrent(p.id),
     )
     if (hasInactiveAuto) {

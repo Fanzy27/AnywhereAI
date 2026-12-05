@@ -8,6 +8,8 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-171717?style=flat-square" alt="开源协议：Apache 2.0" /></a>
   <img src="https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-525252?style=flat-square" alt="桌面端：macOS、Windows、Linux" />
   <img src="https://img.shields.io/badge/iOS%20%7C%20Android-d97757?style=flat-square" alt="移动端：iOS、Android" />
+  <a href="https://applink.feishu.cn/client/chat/chatter/add_by_link?link_token=021tb9cf-567f-49c0-894f-10ft1lheeuq2"><img src="https://img.shields.io/badge/%E9%A3%9E%E4%B9%A6%E7%BE%A4-%E7%82%B9%E5%87%BB%E5%8A%A0%E5%85%A5-3370FF?style=flat-square" alt="加入飞书交流群" /></a>
+  <a href="https://discord.gg/K8H5nMB7Vq"><img src="https://img.shields.io/badge/Discord-%E5%8A%A0%E5%85%A5%E7%A4%BE%E7%BE%A4-5865F2?style=flat-square&logo=discord&logoColor=white" alt="加入 Discord 社群" /></a>
 </p>
 
 <p align="center">
@@ -348,7 +350,10 @@ AnywhereAI 最初是为了解决我自己的日常痛点写出来的，但每个
 
 有任何想法、使用痛点或建议，直接到 **[GitHub Issues](https://github.com/Fanzy27/AnywhereAI/issues)** 聊聊；准备动手提 PR 的朋友，可以先看 **[CONTRIBUTING.md](CONTRIBUTING.md)** 里的目录结构与本地开发说明。
 
-<!-- 社群入口：建好国内外社群后可在此补充邀请链接或二维码 -->
+### 加入交流社群
+
+- **国内交流（飞书群）**：[点击加入飞书群](https://applink.feishu.cn/client/chat/chatter/add_by_link?link_token=021tb9cf-567f-49c0-894f-10ft1lheeuq2) — 日常交流、工作流反馈与协作共建。
+- **海外交流（Discord）**：[加入 Discord 社群](https://discord.gg/K8H5nMB7Vq) — 英文社区、自托管排障与全球开发者交流。
 
 ---
 

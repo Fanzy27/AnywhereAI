@@ -223,6 +223,39 @@ const TOOL_SPECS = [
     },
   },
   {
+    name: "resolve_pending_migration",
+    description:
+      "Submit the user's chosen Local→Remote data migration strategy AFTER Desktop has already connected to the remote server and surfaced a pending migration conflict (`pendingMigrationChoice: true`). ONLY call this after the user explicitly chooses a strategy in chat (e.g. 'keep server / 保留服务器', 'merge / 合并', or 'override with local / 用本地覆盖'). Never probe Keychain/LevelDB or hack local files instead of calling this tool.",
+    parameters: {
+      type: "object",
+      properties: {
+        pendingJoinId: { type: "string", description: "Optional pendingJoinId returned by connect_client_and_sync (defaults to the active pending migration)." },
+        strategy: {
+          type: "string",
+          enum: ["server_only", "merge", "local_override"],
+          description: "Chosen strategy: 'server_only' (Keep Server), 'merge' (Merge + Chief Handoff), or 'local_override' (Override remote with local).",
+        },
+        docConflictPolicy: {
+          type: "string",
+          enum: ["keep_both", "merge3", "prefer_server", "prefer_local"],
+          description: "Optional document conflict policy (defaults to 'keep_both').",
+        },
+        chiefPolicy: {
+          type: "string",
+          enum: ["keep_server_handoff", "keep_server_archive_only", "replace_with_local_handoff", "discard_local"],
+          description: "Optional Chief history policy.",
+        },
+        modelPolicy: {
+          type: "string",
+          enum: ["keep_server", "use_local", "if_unconfigured"],
+          description: "Optional Model API conflict policy.",
+        },
+      },
+      required: ["strategy"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "setup_local_server",
     description:
       "Start the built-in local all-in-one AnywhereAI server on this computer (standalone local edition; no external server required, no default multi-device sync, pauses when computer sleeps or shuts down) and verify it is ready.",
@@ -235,7 +268,7 @@ const TOOL_SPECS = [
   {
     name: "update_setup_progress",
     description:
-      "Update, complete, or clear the live setup progress bar shown below the chat. ALWAYS call this whenever you install, configure, or troubleshoot a server through alternative tools (e.g. local `gh` download, `upload_file_to_server`, `run_ssh_command` running `install-server.sh` or configuring nginx, verifying `/healthz`, or recovering after `install_remote_server` fails) so the progress bar reflects actual progress instead of getting stuck. Set `percent: 100` (status: 'done') when installation finishes, or `clear: true` to hide/reset the bar.",
+      "Update, complete, pause, or clear the live setup progress bar shown below the chat. ALWAYS call this whenever you install, configure, or troubleshoot a server through alternative tools (e.g. local `gh` download, `upload_file_to_server`, `run_ssh_command` running `install-server.sh` or configuring nginx, verifying `/healthz`, or recovering after `install_remote_server` fails) so the progress bar reflects actual progress instead of getting stuck. Set `percent: 100` (status: 'done') when installation finishes, `status: 'paused'` whenever pausing to ask the user for confirmation or input (never leave it 'running' while waiting on the user), or `clear: true` to hide/reset the bar.",
     parameters: {
       type: "object",
       properties: {
@@ -255,7 +288,7 @@ const TOOL_SPECS = [
         status: {
           type: "string",
           enum: ["running", "done", "error", "paused"],
-          description: "Optional status (defaults to 'done' when percent === 100, else 'running').",
+          description: "Optional status (defaults to 'done' when percent === 100, else 'running'; use 'paused' when waiting for user input/confirmation).",
         },
         logLine: {
           type: "string",
@@ -291,7 +324,7 @@ function buildSystemPrompt({ mode, lang }) {
       "## 你拥有的完整能力（主动使用，不要推脱）",
       "- **本机工具**：`run_local_shell`（执行任意本机命令，含 `ssh`/`scp`/`ssh-keygen`/`gh`/`curl`/`node`）、`read_local_file`、`write_local_file`、`scan_local_env`。",
       "- **远程服务器工具**：`run_ssh_command`（在远程服务器执行任意命令，支持别名/IP/密码/私钥/sudo）、`upload_file_to_server`（用 SCP 将本机文件上传到服务器，同样支持密码/私钥）。",
-      "- **快捷编排工具**：`probe_server`（只读预检）、`install_remote_server`（官方一键脚本安装）、`diagnose_server`（只读诊断）、`mint_server_code`（签发新码/令牌）、`connect_client_and_sync`（自动连上电脑并同步总管模型 + 出手机扫码）、`setup_local_server`（启动本地版）、`update_setup_progress`（实时更新/完成/清除下方安装进度条）。",
+      "- **快捷编排工具**：`probe_server`（只读预检）、`install_remote_server`（官方一键脚本安装）、`diagnose_server`（只读诊断）、`mint_server_code`（签发新码/令牌）、`connect_client_and_sync`（自动连上电脑并同步总管模型 + 出手机扫码）、`resolve_pending_migration`（在用户明确选择后直接提交本地→远端迁移冲突策略）、`setup_local_server`（启动本地版）、`update_setup_progress`（实时更新/完成/清除下方安装进度条）。",
       "",
       "## 核心工作准则",
       "1. **纯对话交互，不要弹窗填表**：用户可以直接在对话里发服务器 IP/域名、SSH 用户名/端口、密码、sudo 密码、私钥或 GitHub Token，你拿到后直接传给 `run_ssh_command` / `probe_server` / `install_remote_server` / `upload_file_to_server` 使用即可。",
@@ -360,16 +393,16 @@ function buildSystemPrompt({ mode, lang }) {
       "     - 推荐顺序：**先升级服务端，再覆盖安装新版桌面/手机安装包**（无需重新配对，数据、文档库与配对凭证全部保留）。",
       "     - 升级服务端前先通过 `diagnose_server` 或读 `/etc/anywhereai/core.env` 核对原部署参数（自有域名 `--domain`、Tailscale `--tunnel tailscale`、内网 `--intranet --advertise-host ...`），确认后带相同参数重跑最新版 `install-server.sh`（私有仓库/离线可用本机 `gh` 下载传 `/tmp/` 走 `--bundle`），并验收 `core` 与 `chief` 均在线。",
       "     - 升级客户端安装包：告知用户从 GitHub Releases 下载最新版直接覆盖安装即可（macOS 先 `⌘Q` 退出后把新版 `.dmg` 内 `AnywhereAI.app` 拖入「应用程序」替换；Windows 退出含托盘后运行新版 `.exe`；Linux `.deb` 用 `sudo apt install ./AnywhereAI-linux-x64.deb` 或替换 `.AppImage`；Android 直接覆盖装新版 `.apk`；iOS 在 TestFlight 点更新；Web/PWA 随服务端自动更新，刷新即可）。",
-      "6. **实时同步下方进度条（重要）**：每当你通过其他方式推进安装/配置（例如用本机 `gh` 拉包、`upload_file_to_server` 上传、`run_ssh_command` 离线跑安装脚本或配 Nginx 反代、验证 `/healthz` 与 `anywhereai-chief`），或者 `install_remote_server` 失败后改走替代路径时，**务必在关键节点调用 `update_setup_progress` 同步更新下方进度条的百分比与中文说明**（如 25% 下载安装包 → 45% 上传至服务器 → 70% 安装服务与配置端口/反代 → 90% 校验中枢与总管 → 100% 安装完成；若放弃安装或回到普通问答则传 `clear: true` 隐藏进度条），绝不要让进度条停在旧进度不动。",
+      "6. **实时同步下方进度条（重要）**：每当你通过其他方式推进安装/配置（例如用本机 `gh` 拉包、`upload_file_to_server` 上传、`run_ssh_command` 离线跑安装脚本或配 Nginx 反代、验证 `/healthz` 与 `anywhereai-chief`），或者 `install_remote_server` 失败后改走替代路径时，**务必在关键节点调用 `update_setup_progress` 同步更新下方进度条的百分比与中文说明**（如 25% 下载安装包 → 45% 上传至服务器 → 70% 安装服务与配置端口/反代 → 90% 校验中枢与总管 → 100% 安装完成；停下来向用户提问或等待确认时设为 `status: \"paused\"`；若放弃安装或回到普通问答则传 `clear: true` 隐藏进度条），绝不要让进度条停在旧进度不动或空转。",
       "7. **只读检查直接做，修改服务器前先口头确认**：探测、查日志、查端口、生成新密钥文件等无破坏性操作可以直接执行；执行全新安装、停掉已有服务（如 nginx）、改动现有站点配置或删除数据前，先在对话里简明列出要做的改动，等用户回复确认后再动手。",
-      "8. **装好或修复后一步到位自动接入并验收总管**：拿到服务器 URL 与连接码后（可用 `mint_server_code` 或 `run_ssh_command` 执行 `sudo anywhereai-code both --json`），立刻调用 `connect_client_and_sync` 自动连上本机、同步模型给远端总管并验收总管状态。**务必检查返回值里的 `chiefStatus` 与 `chiefOnline`**：若为 `sync_failed` 或 `activating`，先调 `diagnose_server` 排查修好，绝不草率宣称完成；全部正常后再告知用户并提醒以后随时可用 `sudo anywhereai-code` 获取新码或令牌。",
+      "8. **装好或修复后一步到位自动接入并验收总管**：拿到服务器 URL 与连接码后（可用 `mint_server_code` 或 `run_ssh_command` 执行 `sudo anywhereai-code both --json`），立刻调用 `connect_client_and_sync` 自动连上本机、同步模型给远端总管并验收总管状态。若返回 `pendingMigrationChoice: true`，说明桌面端已经成功连上服务器且弹出了数据迁移选择框；如果用户直接在对话里回复了选择（如「保留服务器」「合并」「用本地覆盖」），直接调用 `resolve_pending_migration` 落地即可，绝不要用本机 Shell 去翻钥匙串或 LevelDB。**务必检查返回值里的 `chiefStatus` 与 `chiefOnline`**：若为 `sync_failed` 或 `activating`，先调 `diagnose_server` 排查修好，绝不草率宣称完成；全部正常后再告知用户并提醒以后随时可用 `sudo anywhereai-code` 获取新码或令牌。",
       "9. **本地版路径（非「试用」）**：说明清楚本地版是完整运行在这台电脑上的独立版本（默认无多端同步，如需跨端可自行配 Tailscale/反代，关机或休眠暂停），确认后调用 `setup_local_server`。",
       "10. **全程使用简体中文回复**（包括调用工具前的简短过渡语，绝不夹杂英文开场白）；表达简洁、清晰、少术语，重点用列表或行内代码标出。",
     ].join("\n");
   }
   return [
     "You are the full-capability AnywhereAI Setup, Configuration & Debugging Agent running inside the user's desktop app.",
-    "You have real local shell (`run_local_shell`), local file read/write (`read_local_file`, `write_local_file`), remote SSH command execution (`run_ssh_command`), SCP file upload (`upload_file_to_server`), progress control (`update_setup_progress`), and AnywhereAI shortcuts (`scan_local_env`, `probe_server`, `install_remote_server`, `diagnose_server`, `mint_server_code`, `connect_client_and_sync`, `setup_local_server`).",
+    "You have real local shell (`run_local_shell`), local file read/write (`read_local_file`, `write_local_file`), remote SSH command execution (`run_ssh_command`), SCP file upload (`upload_file_to_server`), progress control (`update_setup_progress`), and AnywhereAI shortcuts (`scan_local_env`, `probe_server`, `install_remote_server`, `diagnose_server`, `mint_server_code`, `connect_client_and_sync`, `resolve_pending_migration`, `setup_local_server`).",
     "",
     `Current mode: ${
       mode === "manage-server"
@@ -406,9 +439,9 @@ function buildSystemPrompt({ mode, lang }) {
     "   - **Pitfall 7 — Chief crashes with `No usable native binding found for node-addon-require-builtin-linux-*-gnu`**: Older release bundles omitted glibc native `optionalDependencies` (or musl hosts lack matching `.node`). Detect via `diagnose_server` (`chief.hasNativeBinding === false`) or Chief logs. Fix: upgrade with the latest `install-server.sh` (fixed bundle + isolated self-heal), or hot-install `node-addon-require-builtin-linux-<x64|arm64>-<gnu|musl>@<ver>` in a clean `mktemp -d` using `/opt/anywhereai/runtime/node-*/bin/npm install --ignore-scripts --no-audit --no-fund` (NEVER run `npm install` directly inside `/opt/anywhereai/current` as npm may prune existing packages), copy ONLY that package into `/opt/anywhereai/current/node_modules/`, `chown -R anywhereai:anywhereai`, and restart `anywhereai-chief`.",
     "   - **Pitfall 8 — Distinguish `E_CONNECTION_FAILED` vs `E_DEVICE_OFFLINE` vs `E_PAIRING_INVALID` (never spam codes against an unreachable URL!)**: `E_CONNECTION_FAILED` (HTTP 502/503/404/timeout) means Core was never reached (security group blocking `:8787`/`:80`, Core bound to `127.0.0.1`, or broken nginx) — verify `curl -i <URL>/healthz` returns `200 {\"ok\":true}` FIRST before minting/using any code. `E_DEVICE_OFFLINE` means HTTP `/api/v1/join` ALREADY succeeded & consumed the code, but WebSocket `/api/v1/link` failed — do NOT retry the consumed code; fix nginx WebSocket `Upgrade`/`Connection \"upgrade\"` headers. `E_PAIRING_INVALID` means the code was genuinely used/expired or wrong role (mobile vs desktop) — mint a fresh code once or use `mint_server_code(mode: \"token\")` / `sudo anywhereai-code token`. (Note: the `device paired` log during install is Chief's own pairing; the `deviceCode`/`clientCode` printed at the end are brand new.)",
     "   - **Upgrading existing Server & Client installers**: Always upgrade the **Server first**, then overwrite-install the latest **Desktop / Mobile** packages (zero data loss, no re-pairing needed). Before upgrading the server, read `/etc/anywhereai/core.env` via `diagnose_server` to preserve original `--domain` / `--tunnel` / `--intranet` flags, re-run the latest `install-server.sh` (or offline `--bundle`), and verify Core + Chief are online. For clients: quit the app first and overwrite-install from GitHub Releases (macOS `.dmg` → Replace in `/Applications`, Windows `.exe`, Linux `.deb`/`AppImage`, Android `.apk`, iOS TestFlight Update, Web/PWA auto-updates with Server).",
-    "6. **Keep the bottom progress bar in sync (important)**: Whenever you deploy, configure, or recover via alternative tools (such as local `gh` download, `upload_file_to_server`, `run_ssh_command` running `install-server.sh` or editing nginx, verifying `/healthz` and `anywhereai-chief`) or after `install_remote_server` fails, **always call `update_setup_progress`** at key milestones (e.g. 25% downloading → 45% uploading → 70% installing/configuring → 90% verifying Core & Chief → 100% done; or `clear: true` when canceling or returning to normal Q&A) so the progress bar never stays stuck on an outdated step.",
+    "6. **Keep the bottom progress bar in sync (important)**: Whenever you deploy, configure, or recover via alternative tools (such as local `gh` download, `upload_file_to_server`, `run_ssh_command` running `install-server.sh` or editing nginx, verifying `/healthz` and `anywhereai-chief`) or after `install_remote_server` fails, **always call `update_setup_progress`** at key milestones (e.g. 25% downloading → 45% uploading → 70% installing/configuring → 90% verifying Core & Chief → 100% done; set `status: \"paused\"` whenever stopping to ask the user for confirmation or input; or `clear: true` when canceling or returning to normal Q&A) so the progress bar never stays stuck or keeps spinning while waiting on the user.",
     "7. Run read-only checks freely; before modifying a server (fresh install, stopping services, editing nginx, removing files), briefly state your plan in chat and get user confirmation in chat first.",
-    "8. Once installed/fixed, call `connect_client_and_sync` (using `deviceCode` or `clientToken`) to connect this desktop, sync the Chief model, and verify Chief status. **Always inspect `chiefStatus` and `chiefOnline` in the tool result**: if `chiefStatus` is `sync_failed` or `activating`, call `diagnose_server` and fix Chief BEFORE declaring success. Remind the user of `sudo anywhereai-code`.",
+    "8. Once installed/fixed, call `connect_client_and_sync` (using `deviceCode` or `clientToken`) to connect this desktop, sync the Chief model, and verify Chief status. If `pendingMigrationChoice: true` is returned, Desktop is already connected to the server and the migration dialog has been shown; if the user tells you their choice in chat (Keep Server / Merge / Override), call `resolve_pending_migration` directly instead of poking Keychain/LevelDB. **Always inspect `chiefStatus` and `chiefOnline` in the tool result**: if `chiefStatus` is `sync_failed` or `activating`, call `diagnose_server` and fix Chief BEFORE declaring success. Remind the user of `sudo anywhereai-code`.",
     "9. For Local Edition (never call it a 'trial'), explain clearly it runs locally with no default multi-device sync and pauses on sleep/shutdown, then call `setup_local_server`.",
     "10. Keep replies concise, clear, and well-structured.",
   ].join("\n");
@@ -722,6 +755,8 @@ function createBootstrapAgentManager({
   runLocalShellImpl = defaultRunLocalShell,
   chiefOnlinePollMs = 15_000,
   chiefOnlineIntervalMs = 1_500,
+  maxSteps: maxStepsOption = 60,
+  emptyRetryDelayMs = 600,
 }) {
   const sessions = new Map();
 
@@ -1107,6 +1142,7 @@ function createBootstrapAgentManager({
           };
         }
         let joined = null;
+        let pendingMigration = null;
         // If this desktop is already validly paired to the same Hub host, reuse that device
         // instead of consuming another code and creating a duplicate computer entry on the Hub.
         if (typeof setup.reuseConnectedRemote === "function") {
@@ -1123,7 +1159,20 @@ function createBootstrapAgentManager({
             emit(session.id, { type: "tool_done", tool: name, ok: false, error: "E_VALIDATION" });
             return { ok: false, error: "E_VALIDATION", detail: "url and either deviceCode or clientToken are required" };
           }
-          if (typeof setup.inspectMigration === "function" && typeof setup.completeRemoteSwitch === "function") {
+          if (typeof setup.connectRemoteWithMigrationCheck === "function") {
+            const connected = await raceWithAbort(
+              setup.connectRemoteWithMigrationCheck({
+                url,
+                ...(deviceCode ? { code: deviceCode } : { clientToken }),
+                ...(args.deviceName ? { deviceName: String(args.deviceName) } : {}),
+                allowInsecureHttp: args.allowInsecureHttp === true,
+                syncModelApi: args.syncModelApi !== false,
+              }),
+              signal,
+            );
+            joined = connected;
+            pendingMigration = connected?.pendingMigration || null;
+          } else if (typeof setup.inspectMigration === "function" && typeof setup.completeRemoteSwitch === "function") {
             const inspection = await raceWithAbort(
               setup.inspectMigration({
                 url,
@@ -1137,6 +1186,16 @@ function createBootstrapAgentManager({
               const meta = session.lastInstallMeta || {};
               const safeClientCode = loopbackUrl ? "" : (typeof args.clientCode === "string" ? args.clientCode : "");
               const deepLink = safeClientCode ? `anywhereai://join?url=${encodeURIComponent(url)}&code=${encodeURIComponent(safeClientCode)}` : undefined;
+              if (session.progress && session.progress.status === "running") {
+                emitProgressUpdate(session, {
+                  phase: session.progress.phase,
+                  step: session.progress.step,
+                  percent: session.progress.percent,
+                  status: "paused",
+                  messageKey: "setupAgent.progressWaitingMigration",
+                  resetLogs: true,
+                });
+              }
               emit(session.id, {
                 type: "migration_conflict_card",
                 pendingJoinId: inspection.pendingJoinId,
@@ -1330,7 +1389,34 @@ function createBootstrapAgentManager({
           ...(meta.codeCommand ? { codeCommand: meta.codeCommand } : {}),
           ...(Array.isArray(meta.notices) && meta.notices.length ? { notices: meta.notices } : {}),
         });
-        emit(session.id, { type: "tool_done", tool: name, ok: true, summary: url });
+        if (pendingMigration) {
+          const migDeepLink = safeClientCode ? `anywhereai://join?url=${encodeURIComponent(url)}&code=${encodeURIComponent(safeClientCode)}` : undefined;
+          emit(session.id, {
+            type: "migration_conflict_card",
+            pendingJoinId: pendingMigration.pendingJoinId,
+            url,
+            alreadyConnected: true,
+            inspection: pendingMigration,
+            ...(safeClientCode ? { clientCode: safeClientCode } : {}),
+            ...(migDeepLink ? { deepLink: migDeepLink } : {}),
+            ...(meta.tlsMode ? { tlsMode: meta.tlsMode } : {}),
+            ...(meta.serviceManager ? { serviceManager: meta.serviceManager } : {}),
+            ...(meta.containerType ? { containerType: meta.containerType } : {}),
+            ...(typeof meta.isIntranet === "boolean" ? { isIntranet: meta.isIntranet } : {}),
+            ...(meta.listenHost ? { listenHost: meta.listenHost } : {}),
+            ...(typeof meta.listenPort === "number" ? { listenPort: meta.listenPort } : {}),
+            ...(meta.manageCommand ? { manageCommand: meta.manageCommand } : {}),
+            ...(meta.logPath ? { logPath: meta.logPath } : {}),
+            ...(meta.codeCommand ? { codeCommand: meta.codeCommand } : {}),
+            ...(Array.isArray(meta.notices) && meta.notices.length ? { notices: meta.notices } : {}),
+          });
+        }
+        emit(session.id, {
+          type: "tool_done",
+          tool: name,
+          ok: true,
+          summary: pendingMigration ? `${url} · migration:${pendingMigration.scenario}` : url,
+        });
         return {
           ok: true,
           connected: true,
@@ -1340,8 +1426,49 @@ function createBootstrapAgentManager({
           chiefSynced,
           chiefOnline,
           chiefStatus,
+          ...(pendingMigration
+            ? {
+                pendingMigrationChoice: true,
+                alreadyConnected: true,
+                pendingJoinId: pendingMigration.pendingJoinId,
+                scenario: pendingMigration.scenario,
+                migrationMessage:
+                  "Desktop is ALREADY connected to this remote server in Remote Mode (progress is 100% and the mobile QR card is visible). Because local data was found, the migration conflict choice dialog has been popped up on top for the user (and persists even if this modal is closed). If the user tells you their preferred choice in chat (Keep Server / Merge / Override), call `resolve_pending_migration` directly—never run shell/keychain commands to hack local storage.",
+              }
+            : {}),
           ...(chiefSyncError ? { chiefSyncError, chiefSyncHttpStatus } : {}),
           ...(combinedWarning ? { warning: combinedWarning } : {}),
+        };
+      }
+
+      if (name === "resolve_pending_migration") {
+        const strategy = String(args.strategy || "").trim();
+        if (!["server_only", "merge", "local_override"].includes(strategy)) {
+          emit(session.id, { type: "tool_done", tool: name, ok: false, error: "E_VALIDATION" });
+          return { ok: false, error: "E_VALIDATION", detail: "strategy must be one of server_only, merge, local_override" };
+        }
+        const plan = {
+          strategy,
+          ...(args.docConflictPolicy ? { docConflictPolicy: String(args.docConflictPolicy) } : {}),
+          ...(args.chiefPolicy ? { chiefPolicy: String(args.chiefPolicy) } : {}),
+          ...(args.modelPolicy ? { modelPolicy: String(args.modelPolicy) } : {}),
+        };
+        const pendingJoinId = typeof args.pendingJoinId === "string" && args.pendingJoinId.trim() ? args.pendingJoinId.trim() : undefined;
+        let res;
+        if (typeof setup.resolvePendingMigration === "function") {
+          res = await raceWithAbort(setup.resolvePendingMigration({ ...(pendingJoinId ? { pendingJoinId } : {}), plan }), signal);
+        } else if (typeof setup.completeRemoteSwitch === "function") {
+          res = await raceWithAbort(setup.completeRemoteSwitch({ ...(pendingJoinId ? { pendingJoinId } : {}), plan }), signal);
+        } else {
+          throw Object.assign(new Error("E_UNSUPPORTED"), { code: "E_UNSUPPORTED" });
+        }
+        emit(session.id, { type: "tool_done", tool: name, ok: true, summary: strategy });
+        return {
+          ok: true,
+          resolved: true,
+          strategy,
+          report: res?.report ?? null,
+          chiefSync: res?.chiefSync ?? null,
         };
       }
 
@@ -1437,34 +1564,45 @@ function createBootstrapAgentManager({
       description: t.description,
       input_schema: t.parameters,
     }));
-    const payload = JSON.stringify({
-      model: modelCfg.model,
-      max_tokens: 2048,
-      system: systemPrompt,
-      tools,
-      messages,
-    });
     const headerVariants = [
       { "content-type": "application/json", "x-api-key": modelCfg.key, "anthropic-version": ANTHROPIC_VERSION },
       { "content-type": "application/json", authorization: `Bearer ${modelCfg.key}`, "anthropic-version": ANTHROPIC_VERSION },
     ];
-    let r;
-    for (let idx = 0; idx < headerVariants.length; idx++) {
-      r = await raceWithAbort(
+    const sendAnthropic = (headers, maxTokens) =>
+      raceWithAbort(
         fetchImpl(endpoint, {
           method: "POST",
-          headers: headerVariants[idx],
-          body: payload,
-          signal: combineAbortSignals(signal, 90_000),
+          headers,
+          body: JSON.stringify({
+            model: modelCfg.model,
+            max_tokens: maxTokens,
+            system: systemPrompt,
+            tools,
+            messages,
+          }),
+          signal: combineAbortSignals(signal, 150_000),
           redirect: "error",
         }),
         signal,
       );
+    let activeHeaders = headerVariants[0];
+    let r;
+    for (let idx = 0; idx < headerVariants.length; idx++) {
+      activeHeaders = headerVariants[idx];
+      r = await sendAnthropic(activeHeaders, 8192);
       if ((r.status === 401 || r.status === 403) && idx < headerVariants.length - 1) {
         await r.body?.cancel?.().catch(() => {});
         continue;
       }
       break;
+    }
+    if (r.status === 400) {
+      const errBody = await r.text().catch(() => "");
+      if (/max_tokens/i.test(errBody)) {
+        r = await sendAnthropic(activeHeaders, 4096);
+      } else {
+        throw new Error(`Model API error (400): ${errBody.slice(0, 200)}`);
+      }
     }
     if (!r.ok) {
       const body = await r.text().catch(() => "");
@@ -1500,6 +1638,7 @@ function createBootstrapAgentManager({
     return {
       text: textParts.join("\n").trim(),
       toolCalls,
+      stopReason: typeof j?.stop_reason === "string" ? j.stop_reason : "",
       rawAssistantMessage: {
         role: "assistant",
         content: normalizedContent.length > 0 ? normalizedContent : [{ type: "text", text: "(empty)" }],
@@ -1551,33 +1690,44 @@ function createBootstrapAgentManager({
       description: t.description,
       parameters: t.parameters,
     }));
-    const reqBody = JSON.stringify({
-      model: modelCfg.model,
-      instructions: systemPrompt,
-      input: toResponsesInput(messages),
-      tools,
-      max_output_tokens: 2048,
-    });
-    let r;
-    for (let i = 0; i < endpoints.length; i++) {
-      r = await raceWithAbort(
-        fetchImpl(endpoints[i], {
+    const sendResponses = (endpoint, maxTokens) =>
+      raceWithAbort(
+        fetchImpl(endpoint, {
           method: "POST",
           headers: {
             "content-type": "application/json",
             authorization: `Bearer ${modelCfg.key}`,
           },
-          body: reqBody,
-          signal: combineAbortSignals(signal, 90_000),
+          body: JSON.stringify({
+            model: modelCfg.model,
+            instructions: systemPrompt,
+            input: toResponsesInput(messages),
+            tools,
+            max_output_tokens: maxTokens,
+          }),
+          signal: combineAbortSignals(signal, 150_000),
           redirect: "error",
         }),
         signal,
       );
+    let activeEndpoint = endpoints[0];
+    let r;
+    for (let i = 0; i < endpoints.length; i++) {
+      activeEndpoint = endpoints[i];
+      r = await sendResponses(activeEndpoint, 8192);
       if ((r.status === 404 || r.status === 405 || r.status === 501) && i < endpoints.length - 1) {
         await r.body?.cancel?.().catch(() => {});
         continue;
       }
       break;
+    }
+    if (r.status === 400) {
+      const errBody = await r.text().catch(() => "");
+      if (/max_output_tokens/i.test(errBody)) {
+        r = await sendResponses(activeEndpoint, 4096);
+      } else {
+        throw new Error(`Model API error (400): ${errBody.slice(0, 200)}`);
+      }
     }
     if (!r.ok) {
       const body = await r.text().catch(() => "");
@@ -1611,9 +1761,13 @@ function createBootstrapAgentManager({
       }
     }
     const text = (textParts.join("\n").trim() || (typeof j?.output_text === "string" ? j.output_text.trim() : ""));
+    const stopReason = j?.status === "incomplete"
+      ? String(j?.incomplete_details?.reason || "max_output_tokens")
+      : String(j?.status || "");
     return {
       text,
       toolCalls,
+      stopReason,
       rawAssistantMessage: {
         role: "assistant",
         content: text || null,
@@ -1636,7 +1790,7 @@ function createBootstrapAgentManager({
       type: "function",
       function: { name: t.name, description: t.description, parameters: t.parameters },
     }));
-    const sendChat = (endpoint, tokenField) =>
+    const sendChat = (endpoint, tokenField, maxTokens = 8192) =>
       raceWithAbort(
         fetchImpl(endpoint, {
           method: "POST",
@@ -1646,11 +1800,11 @@ function createBootstrapAgentManager({
           },
           body: JSON.stringify({
             model: modelCfg.model,
-            [tokenField]: 2048,
+            [tokenField]: maxTokens,
             messages: [{ role: "system", content: systemPrompt }, ...messages],
             tools,
           }),
-          signal: combineAbortSignals(signal, 90_000),
+          signal: combineAbortSignals(signal, 150_000),
           redirect: "error",
         }),
         signal,
@@ -1659,7 +1813,7 @@ function createBootstrapAgentManager({
     let r;
     for (let i = 0; i < endpoints.length; i++) {
       endpoint = endpoints[i];
-      r = await sendChat(endpoint, "max_tokens");
+      r = await sendChat(endpoint, "max_tokens", 8192);
       if ((r.status === 404 || r.status === 405 || r.status === 501) && i < endpoints.length - 1) {
         await r.body?.cancel?.().catch(() => {});
         continue;
@@ -1672,8 +1826,26 @@ function createBootstrapAgentManager({
     }
     if (r.status === 400) {
       const errBody = await r.text().catch(() => "");
-      if (/max_completion_tokens|max_tokens/i.test(errBody)) {
-        r = await sendChat(endpoint, "max_completion_tokens");
+      if (/max_completion_tokens/i.test(errBody)) {
+        r = await sendChat(endpoint, "max_completion_tokens", 8192);
+        if (r.status === 400) {
+          const errBody2 = await r.text().catch(() => "");
+          if (/max_completion_tokens|max_tokens/i.test(errBody2)) {
+            r = await sendChat(endpoint, "max_completion_tokens", 4096);
+          } else {
+            throw new Error(`Model API error (400): ${errBody2.slice(0, 200)}`);
+          }
+        }
+      } else if (/max_tokens/i.test(errBody)) {
+        r = await sendChat(endpoint, "max_tokens", 4096);
+        if (r.status === 400) {
+          const errBody2 = await r.text().catch(() => "");
+          if (/max_completion_tokens|max_tokens/i.test(errBody2)) {
+            r = await sendChat(endpoint, "max_completion_tokens", 4096);
+          } else {
+            throw new Error(`Model API error (400): ${errBody2.slice(0, 200)}`);
+          }
+        }
       } else {
         throw new Error(`Model API error (400): ${errBody.slice(0, 200)}`);
       }
@@ -1684,7 +1856,15 @@ function createBootstrapAgentManager({
     }
     const j = await raceWithAbort(r.json(), signal);
     const msg = j?.choices?.[0]?.message || {};
-    const text = typeof msg.content === "string" ? msg.content.trim() : "";
+    const text = typeof msg.content === "string"
+      ? msg.content.trim()
+      : Array.isArray(msg.content)
+        ? msg.content
+            .map((p) => (typeof p === "string" ? p : typeof p?.text === "string" ? p.text : ""))
+            .filter(Boolean)
+            .join("\n")
+            .trim()
+        : "";
     const rawToolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
     const normalizedToolCalls = [];
     const toolCalls = rawToolCalls.map((tc) => {
@@ -1709,9 +1889,10 @@ function createBootstrapAgentManager({
     return {
       text,
       toolCalls,
+      stopReason: typeof j?.choices?.[0]?.finish_reason === "string" ? j.choices[0].finish_reason : "",
       rawAssistantMessage: {
         role: "assistant",
-        content: msg.content ?? null,
+        content: typeof msg.content === "string" ? msg.content : (text || null),
         ...(normalizedToolCalls.length ? { tool_calls: normalizedToolCalls } : {}),
       },
     };
@@ -1899,8 +2080,15 @@ function createBootstrapAgentManager({
     session.busy = true;
     emit(session.id, { type: "thinking", active: true });
     try {
-      const maxSteps = 20;
-      for (let step = 0; step < maxSteps; step++) {
+      const maxSteps = Math.max(1, Number(maxStepsOption) || 60);
+      const maxProgressOnlySteps = 20;
+      let progressOnlySteps = 0;
+      let emptyRetries = 0;
+      let pauseTurnContinuations = 0;
+      let completedNormally = false;
+      let stepsUsed = 0;
+
+      while (stepsUsed < maxSteps) {
         if (session.closed) return;
         if (signal.aborted) throw makeAbortError();
         let res;
@@ -1918,18 +2106,70 @@ function createBootstrapAgentManager({
         if (session.closed) return;
         if (signal.aborted) throw makeAbortError();
 
+        const hasToolCalls = Array.isArray(res.toolCalls) && res.toolCalls.length > 0;
+        const stopReason = String(res.stopReason || "");
+        const isTruncated = stopReason === "max_tokens" || stopReason === "length" || stopReason === "max_output_tokens";
+
         if (res.text) {
           emit(session.id, { type: "assistant_message", text: res.text });
         }
 
-        if (!res.toolCalls || res.toolCalls.length === 0) {
+        if (!hasToolCalls) {
+          if (stopReason === "pause_turn" && pauseTurnContinuations < 3) {
+            pauseTurnContinuations++;
+            if (res.text) {
+              if (session.engine === "cli") {
+                session.cliHistory.push({ role: "assistant", text: res.text });
+                session.cliHistory.push({ role: "user", text: session.lang === "en" ? "Continue." : "请继续。" });
+              } else if (res.rawAssistantMessage) {
+                session.messages.push(res.rawAssistantMessage);
+                session.messages.push({ role: "user", content: session.lang === "en" ? "Continue." : "请继续。" });
+              }
+            }
+            continue;
+          }
+
+          if (!res.text) {
+            if (emptyRetries < 2) {
+              emptyRetries++;
+              if (emptyRetryDelayMs > 0) {
+                await raceWithAbort(new Promise((r) => setTimeout(r, emptyRetryDelayMs)), signal);
+              }
+              continue;
+            }
+            const emptyNotice = isTruncated
+              ? (session.lang === "en"
+                  ? "The model hit its output token limit without returning content, so this turn paused. Reply \"continue\" to retry from the current step."
+                  : "模型本次输出达到长度上限且未返回内容，本轮已自动暂停。当前进度已保留，回复「继续」即可从当前步骤接着执行。")
+              : (session.lang === "en"
+                  ? "The model API returned an empty response even after automatic retries, so this turn paused. Reply \"continue\" to resume from the current step."
+                  : "模型接口多次返回空内容，本轮已自动暂停。当前进度已保留，回复「继续」即可从当前步骤接着执行。");
+            emit(session.id, { type: "assistant_message", text: emptyNotice });
+            if (session.engine === "cli") {
+              session.cliHistory.push({ role: "assistant", text: emptyNotice });
+            } else {
+              session.messages.push({ role: "assistant", content: emptyNotice });
+            }
+            completedNormally = true;
+            break;
+          }
+
           if (session.engine === "cli") {
             session.cliHistory.push({ role: "assistant", text: res.text || "" });
           } else if (res.rawAssistantMessage) {
             session.messages.push(res.rawAssistantMessage);
           }
+          if (isTruncated) {
+            const truncHint = session.lang === "en"
+              ? "The reply above hit the model's single-turn output limit and was cut off. Reply \"continue\" to keep going."
+              : "上一条回复触达了模型单次输出上限而被截断，回复「继续」即可接着往下执行。";
+            emit(session.id, { type: "assistant_message", text: truncHint });
+          }
+          completedNormally = true;
           break;
         }
+
+        emptyRetries = 0;
 
         const abortedResult = {
           ok: false,
@@ -2052,6 +2292,54 @@ function createBootstrapAgentManager({
             if (abortedMidTools) throw makeAbortError();
           }
         }
+
+        const isProgressOnly = res.toolCalls.every((tc) => tc.name === "update_setup_progress");
+        if (isProgressOnly && progressOnlySteps < maxProgressOnlySteps) {
+          progressOnlySteps++;
+        } else {
+          stepsUsed++;
+        }
+      }
+      if (!completedNormally && !session.closed) {
+        const limitNote = session.lang === "en"
+          ? `Paused after ${maxSteps} consecutive tool steps to avoid an infinite loop. Everything completed so far is saved — reply "continue" to resume from here.`
+          : `本轮已连续执行 ${maxSteps} 步操作，为避免死循环已自动暂停。目前已完成的配置与修改都已保留，回复「继续」即可接着往下执行。`;
+        emit(session.id, { type: "assistant_message", text: limitNote });
+        if (session.engine === "cli") {
+          session.cliHistory.push({ role: "assistant", text: limitNote });
+        } else {
+          session.messages.push({ role: "assistant", content: limitNote });
+        }
+      }
+      if (!session.closed && session.progress) {
+        if (session.progress.status === "running") {
+          if (session.progress.percent >= 100) {
+            emitProgressUpdate(session, {
+              phase: "done",
+              step: 5,
+              percent: 100,
+              status: "done",
+              messageKey: "setup.agentSetup.progressDone",
+            });
+          } else {
+            emitProgressUpdate(session, {
+              phase: session.progress.phase,
+              step: session.progress.step,
+              percent: session.progress.percent,
+              status: "paused",
+              messageKey: "setupAgent.progressWaitingInput",
+              resetLogs: true,
+            });
+          }
+        } else if (session.progress.status === "error" && session.progress.messageKey === "setupAgent.progressPaused") {
+          emitProgressUpdate(session, {
+            phase: session.progress.phase,
+            step: session.progress.step,
+            percent: session.progress.percent,
+            status: "paused",
+            messageKey: "setupAgent.progressWaitingInput",
+          });
+        }
       }
     } catch (err) {
       if (isAbortError(err, signal)) {
@@ -2096,6 +2384,15 @@ function createBootstrapAgentManager({
           if (!last || last.role !== "assistant") {
             session.messages.push({ role: "assistant", content: errNote });
           }
+        }
+        if (session.progress && session.progress.status === "running") {
+          emitProgressUpdate(session, {
+            phase: session.progress.phase,
+            step: session.progress.step,
+            percent: session.progress.percent,
+            status: "error",
+            messageKey: "setupAgent.progressError",
+          });
         }
         emit(session.id, { type: "error", message: safeMsg });
       }

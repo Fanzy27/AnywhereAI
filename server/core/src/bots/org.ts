@@ -263,10 +263,12 @@ export class BotOrgService {
             : isReporter
               ? 'reporter'
               : 'custom'
+        const declaredRole = typeof a.role === 'string' && a.role.trim() !== '' ? a.role.trim() : undefined
         byId.set(id, {
           id,
           name: a.name || id,
           kind,
+          ...(declaredRole ? { role: declaredRole } : {}),
           ...(proj ? { projectSlug: proj.slug, projectName: proj.name } : {}),
         })
       }

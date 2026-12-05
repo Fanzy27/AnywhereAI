@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 // @ts-expect-error production runtime is plain ESM
-import { ANYWHERE_MCP_TOOL, BLOCKED_DS_BOT_SKILLS, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, PROJECT_BOT_BRIEF, PROJECT_BOT_ROLE, REPORTER_BOT_NAME, applyBotContractSection, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools, ensureMonitorBot, ensureReporterBot, fetchBotOrg, fetchProjectBots, installBlockedSkillsFilter, installBotKickoffInterceptor, installBotRuntimeMessageFilter, installCompactionPromptSanitizer, isAfterUserKickoffMessage, isBotKickoffMessage, isBotProfileUpdateMessage, isLegacyChiefInstructions, isProjectBot, isSilentBotReplyMessage, isSilentNoReplyText, makeCreateBot, normalizeBotNameKey, planBotAgentSync, provisionProjectBot, provisionProjectBotToken, reconcileBotModelRef, reconcileSubordinateBotInstructions, rememberClosedBinding, removeMissingBotAgents, resolveOpenBot, runBotAgentSync, sanitizeRuntimeBridgeText, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot, shouldUseReporterWorker } from '../runtime/bot-host.mjs'
+import { ANYWHERE_MCP_TOOL, BLOCKED_DS_BOT_SKILLS, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, PROJECT_BOT_BRIEF, PROJECT_BOT_ROLE, REPORTER_BOT_NAME, applyBotContractSection, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools, ensureMonitorBot, ensureReporterBot, extractBotDuty, fetchBotOrg, fetchProjectBots, installBlockedSkillsFilter, installBotKickoffInterceptor, installBotRuntimeMessageFilter, installCompactionPromptSanitizer, isAfterUserKickoffMessage, isBotKickoffMessage, isBotProfileUpdateMessage, isLegacyChiefInstructions, isProjectBot, isSilentBotReplyMessage, isSilentNoReplyText, makeCreateBot, normalizeBotNameKey, planBotAgentSync, provisionProjectBot, provisionProjectBotToken, reconcileBotModelRef, reconcileSubordinateBotInstructions, rememberClosedBinding, removeMissingBotAgents, resolveOpenBot, resolveRuntimeModelCatalog, runBotAgentSync, sanitizeRuntimeBridgeText, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot, shouldUseReporterWorker } from '../runtime/bot-host.mjs'
 // @ts-expect-error production runtime is plain ESM
 import { MONITOR_MCP_TOOL } from '../runtime/monitor-policy.mjs'
 // @ts-expect-error production runtime is plain ESM
@@ -43,7 +43,7 @@ test('bot.create sends the DS-Bot create-bot parameters and answers with the new
   }, 'the create-bot payload carries the platform role, merged instructions, provider-qualified model and the runtime workDir')
   assert.deepEqual(mounted, ['bot-9'], 'the new Bot gets the platform MCP tools before the call returns')
   assert.equal(refreshes.length, 1, 'the host refreshes runtime-state once after the mount')
-  assert.deepEqual(out, { botId: 'bot-9', agentId: 'bot-9', name: 'Researcher', model: 'deepseek-v4-pro', effort: 'high', sessionId: 'sess-9' })
+  assert.deepEqual(out, { botId: 'bot-9', agentId: 'bot-9', name: 'Researcher', role: '文献综述', model: 'deepseek-v4-pro', effort: 'high', sessionId: 'sess-9' })
   // A request with only a name inherits the platform role/instructions/default model and passes no effort/color.
   await createBot({ name: 'Defaulted' })
   const payload = calls[1]!.payload
@@ -942,7 +942,7 @@ test('host.mjs installs kickoff interceptor + early session/title policy binding
   const hostSrc = readFileSync(new URL('../runtime/host.mjs', import.meta.url), 'utf8')
   const interceptorIdx = hostSrc.indexOf('installBotKickoffInterceptor({')
   const pinChiefIdx = hostSrc.indexOf('const chiefTools=await pinBotTools(chief)')
-  const updateChiefIdx = hostSrc.indexOf("await api('update-bot',{id:chief.id,model:`${provider}/${model}`,instructions})")
+  const updateChiefIdx = hostSrc.indexOf("await api('update-bot',{id:chief.id,model:chiefBootModel,instructions})")
   assert.ok(interceptorIdx > 0, 'host.mjs must install bot kickoff interceptor')
   assert.ok(pinChiefIdx > interceptorIdx, 'Chief policy pinning must happen after kickoff interceptor is registered')
   assert.ok(updateChiefIdx > pinChiefIdx, 'Chief update-bot (which releases DS-Bot held kickoff) must run AFTER pinBotTools(chief)')
@@ -1209,6 +1209,78 @@ test('reconcileBotModelRef migrates stale provider prefixes while preserving val
   assert.equal(reconcileBotModelRef({ currentModel: '', provider: 'deepseek-official', defaultModel: 'deepseek-flash', availableModels: models }), 'deepseek-official/deepseek-flash')
   // Symmetric migration back to anywhere-user
   assert.equal(reconcileBotModelRef({ currentModel: 'deepseek-official/deepseek-flash', provider: 'anywhere-user', defaultModel: 'claude-sonnet-4-5', availableModels: [{ id: 'claude-sonnet-4-5' }] }), 'anywhere-user/claude-sonnet-4-5')
+  // Active provider whose old model is no longer in availableModels migrates to defaultModel
+  assert.equal(reconcileBotModelRef({ currentModel: 'anywhere-user/removed-model', provider: 'anywhere-user', defaultModel: 'claude-sonnet-4-5', availableModels: [{ id: 'claude-sonnet-4-5' }] }), 'anywhere-user/claude-sonnet-4-5')
+})
+
+test('extractBotDuty, resolveRuntimeModelCatalog, Chief restore in resolveOpenBot, and per-bot sync', async () => {
+  assert.equal(extractBotDuty({ brief: '负责文献检索与综述', role: DEFAULT_BOT_ROLE }), '负责文献检索与综述')
+  assert.equal(extractBotDuty({ role: DEFAULT_BOT_ROLE, instructions: '基础指令\n\n职责：跟踪实验进度\n\n备注' }), '跟踪实验进度')
+  assert.equal(extractBotDuty({ role: DEFAULT_BOT_ROLE, brief: DEFAULT_BOT_ROLE }), undefined)
+
+  // Live LLM catalog merges official models and real reasoning efforts (e.g. DeepSeek off/low/high/max)
+  const llm = {
+    listModels: async (prov: string) => prov === 'deepseek-official'
+      ? [{ id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash' }, { id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro' }]
+      : [],
+    resolveModelInfo: async (_prov: string, id: string) => ({
+      id,
+      name: id === 'deepseek-v4-pro' ? 'DeepSeek-V4-Pro' : 'DeepSeek-V4.1-Flash',
+      context: { contextWindow: 1048576 },
+      reasoning: {
+        efforts: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }, { id: 'max', name: 'Max' }],
+        defaultEffort: 'high',
+      },
+    }),
+  }
+  const cat = await resolveRuntimeModelCatalog({
+    llm,
+    provider: 'deepseek-official',
+    discovered: { models: [{ id: 'deepseek-flash', name: 'deepseek-flash' }], source: 'static' },
+    fallbackModel: 'deepseek-flash',
+  })
+  assert.equal(cat.source, 'runtime')
+  assert.deepEqual(cat.models.map((m: any) => m.id), ['deepseek-flash', 'deepseek-v4-pro'])
+  assert.deepEqual(cat.models[0].efforts.map((e: any) => e.id), ['off', 'low', 'high', 'max'])
+  assert.equal(cat.models[0].defaultEffort, 'high')
+  assert.equal(cat.models[0].contextWindow, 1048576)
+
+  // resolveOpenBot applies persisted Chief model/effort even when needsState is false
+  const updates: any[] = []
+  const chief = { id: 'chief-bot', name: 'Chief', model: 'deepseek-official/deepseek-flash', effort: 'high' }
+  const openedChief = await resolveOpenBot({
+    api: async (ep: string, payload: any) => { updates.push({ ep, payload }); return {} },
+    p: { model: 'deepseek-v4-pro', effort: 'max' },
+    chief,
+    role: 'chief',
+    needsState: false,
+    provider: 'deepseek-official',
+    defaultModel: 'deepseek-flash',
+  })
+  assert.equal(openedChief.id, 'chief-bot')
+  assert.deepEqual(updates, [{ ep: 'update-bot', payload: { id: 'chief-bot', model: 'deepseek-official/deepseek-v4-pro', effort: 'max' } }])
+
+  // runBotAgentSync with updateAgent tracks independent role & model updates per Bot
+  const agents: any[] = [{ id: 'chief', name: 'Anywhere', kind: 'super' }]
+  const normalizeModel = (m?: string) => (m?.startsWith('deepseek-official/') ? m.slice('deepseek-official/'.length) : m)
+  const runSync = (list: any[]) => runBotAgentSync({
+    agents,
+    bots: list,
+    normalizeModel,
+    addAgent: (spec: any) => ({ id: spec.id, name: spec.name, kind: 'server-bot', role: spec.role, model: normalizeModel(spec.model) }),
+    updateAgent: (agent: any, change: any) => {
+      agent.name = change.name
+      if (change.role !== undefined) agent.role = change.role
+      if (change.model !== undefined) agent.model = change.model
+    },
+  })
+  assert.equal(runSync([{ id: 'bot-a', name: 'A', role: DEFAULT_BOT_ROLE, brief: '文献综述', model: 'deepseek-official/deepseek-flash' }]), true)
+  assert.equal(agents[1].role, '文献综述')
+  assert.equal(agents[1].model, 'deepseek-flash')
+  assert.equal(runSync([{ id: 'bot-a', name: 'A', role: DEFAULT_BOT_ROLE, brief: '文献综述', model: 'deepseek-official/deepseek-flash' }]), false)
+  assert.equal(runSync([{ id: 'bot-a', name: 'A', role: DEFAULT_BOT_ROLE, brief: '实验分析', model: 'deepseek-official/deepseek-v4-pro' }]), true)
+  assert.equal(agents[1].role, '实验分析')
+  assert.equal(agents[1].model, 'deepseek-v4-pro')
 })
 
 

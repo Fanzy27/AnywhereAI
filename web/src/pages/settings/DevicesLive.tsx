@@ -143,6 +143,35 @@ export function DevicesLive() {
     }
   }
 
+  const connectRemoteRelayHere = async (
+    d: Device,
+    sshHost: string,
+    sshUser: string | undefined,
+    agentIds: string[],
+  ) => {
+    if (!window.aaRemote || relayBusyId) return
+    setRelayBusyId(d.id)
+    try {
+      const added = await setupValue(
+        window.aaRemote.add({
+          displayName: d.name || sshHost,
+          host: sshHost,
+          ...(sshUser ? { user: sshUser } : {}),
+          agents: agentIds.length > 0 ? agentIds : ['claude', 'codex'],
+          autoConnect: true,
+        }),
+      )
+      await setupValue(window.aaRemote.connect({ id: added.id }))
+      toast(t('settings.relay.connected', { name: d.name || sshHost }), { tone: 'ok' })
+      await refreshRelays()
+      await devs.refresh()
+    } catch (e) {
+      toast(e instanceof Error ? e.message : t('settings.relay.connectFailed'), { tone: 'danger' })
+    } finally {
+      setRelayBusyId(null)
+    }
+  }
+
   const removeRelay = async (relay: SshRelayStatus) => {
     if (!window.aaRemote || relayBusyId) return
     setRelayBusyId(relay.id)
@@ -215,6 +244,37 @@ export function DevicesLive() {
                   )}
                 </span>
                 <div className="row gap-2 wrap" style={{ flexShrink: 0 }}>
+                  {window.aaRemote && isSshRelay && d.state === 'offline' && matchedRelay && (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      icon={Plug}
+                      disabled={relayBusyId === matchedRelay.id}
+                      onClick={() => void toggleRelay(matchedRelay)}
+                    >
+                      {relayBusyId === matchedRelay.id ? t('settings.relay.connecting') : t('settings.relay.reconnect')}
+                    </Button>
+                  )}
+                  {window.aaRemote && isSshRelay && d.state === 'offline' && !matchedRelay && sshHost && (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      icon={Plug}
+                      disabled={relayBusyId === d.id}
+                      onClick={() => {
+                        const rawAgentIds = [
+                          ...new Set(
+                            agentsOf(d.id)
+                              .map((a) => (typeof a.id === 'string' ? a.id.trim() : ''))
+                              .filter((id) => Boolean(id) && id !== 'dsh'),
+                          ),
+                        ]
+                        void connectRemoteRelayHere(d, sshHost, sshUser, rawAgentIds)
+                      }}
+                    >
+                      {relayBusyId === d.id ? t('settings.relay.connecting') : t('settings.relay.connectHere')}
+                    </Button>
+                  )}
                   {matchedRelay && (
                     <Button variant="ghost" size="sm" icon={SlidersHorizontal} onClick={() => { setEditingRelay(matchedRelay); setRelayModalOpen(true) }}>
                       {t('settings.relay.manageAgents')}

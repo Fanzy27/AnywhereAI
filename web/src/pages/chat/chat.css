@@ -1933,7 +1933,7 @@
 /* Bottom Footer: continuous cross-morph between expanded ServerModeDock <-> compact vertical dock stack */
 .chat-list[data-dock-enabled="on"] .chat-sidebar-footer {
   position: relative;
-  min-height: calc(56px + 76px * var(--chat-dock-ease, 0));
+  min-height: calc(42px + 90px * var(--chat-dock-ease, 0));
   padding:
     calc(8px * (1 - var(--chat-dock-ease, 0)))
     calc(4px * (1 - var(--chat-dock-ease, 0)))

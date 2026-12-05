@@ -1332,6 +1332,9 @@ export class Hub {
         }
         await this.persistAgentPreferences(s.device_id, s.agent_id, prefPatch)
       }
+      if (patch.model !== undefined || patch.effort !== undefined) {
+        this.catalogs.delete(`${s.device_id}\u0000${s.agent_id}`)
+      }
       if (patch.title !== undefined) {
         const link = this.links.get(s.device_id)
         if (link?.isOpen) {
@@ -1388,6 +1391,9 @@ export class Hub {
       }
     }
     const saved = await this.agentPreferences.upsert(deviceId, agentId, normalized)
+    if (normalized.model !== undefined || normalized.effort !== undefined) {
+      this.catalogs.delete(`${deviceId}\u0000${agentId}`)
+    }
     this.fanout.publishGlobal({ type: 'agent_preferences_updated', deviceId, agentId, at: saved.updatedAt })
     return saved
   }
@@ -3777,25 +3783,42 @@ export class Hub {
     if (isBuiltinReporterBotName(trimmed)) throw new ProtocolError('E_CONFLICT', 'reserved reporter bot name')
     const deviceId = await this.botHostDevice()
     const created = await this.callDevice(deviceId, 'node.bot.create', params)
-    await this.rememberBotAgent(deviceId, created.agent)
+    const declaredRole = typeof params.role === 'string' && params.role.trim() !== '' ? params.role.trim() : undefined
+    const declaredAgent: AgentDecl = !created.agent.role && declaredRole
+      ? { ...created.agent, role: declaredRole }
+      : created.agent
+    await this.rememberBotAgent(deviceId, declaredAgent)
     if (opts?.onBeforeOpen) {
-      await opts.onBeforeOpen({ agent: created.agent, deviceId })
+      await opts.onBeforeOpen({ agent: declaredAgent, deviceId })
     }
     if (this.botOrg) {
       await this.botOrg.ensureBot({
-        id: created.agent.id,
+        id: declaredAgent.id,
         name: params.name,
         kind: params.projectMeta ? 'project-bot' : 'custom',
-        ...(params.role ? { role: params.role } : {}),
+        ...(declaredRole ? { role: declaredRole } : {}),
         ...(params.projectMeta?.slug ? { projectSlug: params.projectMeta.slug } : {}),
         ...(params.projectMeta?.name ? { projectName: params.projectMeta.name } : {}),
       }).catch((err: unknown) => {
-        this.log.warn({ agentId: created.agent.id, err: err instanceof Error ? err.message : String(err) }, 'botOrg.ensureBot failed')
+        this.log.warn({ agentId: declaredAgent.id, err: err instanceof Error ? err.message : String(err) }, 'botOrg.ensureBot failed')
       })
     }
     // `engineRef` = the Bot id: the runtime binds this platform session to that exact Bot (never creates another one).
-    const { session } = await this.openSession({ deviceId, agentId: created.agent.id, engineRef: created.agent.id, mode: 'new', title: params.name, startedBy: 'you', writes: false, permissionMode: 'read' })
-    return { agent: created.agent, session }
+    const hasExplicitModelConfig = params.model !== undefined || params.effort !== undefined
+    const { session } = await this.openSession({
+      deviceId,
+      agentId: created.agent.id,
+      engineRef: created.agent.id,
+      mode: 'new',
+      title: params.name,
+      startedBy: 'you',
+      writes: false,
+      permissionMode: 'read',
+      ...(params.model !== undefined ? { model: params.model } : {}),
+      ...(params.effort !== undefined ? { effort: params.effort } : {}),
+      ...(hasExplicitModelConfig ? { persistPreferences: true } : {}),
+    })
+    return { agent: declaredAgent, session }
   }
 
 

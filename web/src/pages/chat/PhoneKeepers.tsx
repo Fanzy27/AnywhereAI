@@ -12,6 +12,7 @@ import type { Agent, ProjectView } from '../../data/types'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
 import { BotAvatar, BrandIcon, Button, Overlay, Skeleton, brandOfAgent, cx, isQuietCatAgent } from '../../ui'
+import { cleanBotDutyText } from '../../features/chat/botUi'
 import type { PhoneKeeperItem, PhoneKeepersModel, PhoneWorkerItem } from '../../features/chat/phoneKeepers'
 import { agentTone } from './PhoneChat'
 
@@ -514,11 +515,14 @@ export function PhoneKeeperProfileSheet({
   const t = useT()
   if (!keeper) return null
   const isChief = keeper.kind === 'chief'
+  const customDuty = !isChief && keeper.agent ? cleanBotDutyText(keeper.agent.role, keeper.agent) : ''
   const roleLine = isChief
     ? t('chat.ph.chiefRole')
-    : keeper.kind === 'project' && keeper.deviceLabel
-      ? t('chat.ph.projectKeeperRole', { device: keeper.deviceLabel })
-      : t('chat.ph.botRole')
+    : keeper.kind === 'project'
+      ? (keeper.project?.description?.trim()
+        || customDuty
+        || (keeper.deviceLabel ? t('chat.ph.projectKeeperRole', { device: keeper.deviceLabel }) : t('chat.ph.botRole')))
+      : (customDuty || t('chat.ph.botRole'))
   const scopedRunningCount = isChief
     ? Math.max(keeper.runningWorkerCount, activeWorkersCount)
     : keeper.runningWorkerCount

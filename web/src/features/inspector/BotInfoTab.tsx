@@ -9,11 +9,28 @@ import { botMemoryPath, botProfilePath } from '../../../../packages/docs/src/bot
 import type { Agent, ProjectView } from '../../data/types'
 import type { PageProps } from '../../App'
 import { hubClient, useLiveMode } from '../../lib/api'
+import { effortOf, effortsOf, type AgentCatalog } from '../../lib/api/catalog'
 import { wireAgentId } from '../../lib/api/mappers'
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
-import { BotAvatar, BrandIcon, Dot, cx } from '../../ui'
+import { BotAvatar, BrandIcon, Dot, SelectField, cx } from '../../ui'
+import { cleanBotDutyText, formatEffortLabel } from '../chat/botUi'
 import { Markdown } from '../../pages/docs/markdown'
+
+export interface BotModelConfigContext {
+  model?: string
+  effort?: string
+  catalog?: AgentCatalog
+  loading?: boolean
+  saving?: boolean
+  error?: string
+  canSwitch?: boolean
+  disabled?: boolean
+  disabledReason?: string
+  awaitingModel?: boolean
+  onOpenModelSetup?: () => void
+  onConfigure?: (patch: { model?: string; effort?: string }) => void | Promise<void>
+}
 
 export interface BotInfoContext {
   agent: Agent
@@ -21,6 +38,7 @@ export interface BotInfoContext {
   project?: ProjectView
   projectSessionsCount?: number
   pendingAcceptancesCount?: number
+  modelConfig?: BotModelConfigContext
   onOpenAcceptance?: () => void
   onOpenProjectSessions?: (project: ProjectView) => void
   onNewProjectSession?: (project: ProjectView) => void
@@ -34,6 +52,16 @@ function stripFrontmatter(raw: string): string {
   if (!s.startsWith('---')) return s.trim()
   const m = s.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/)
   return (m ? s.slice(m[0].length) : s).trim()
+}
+
+function extractFrontmatterSummary(raw: string): string {
+  const s = raw.replace(/^\uFEFF/, '')
+  if (!s.startsWith('---')) return ''
+  const m = s.match(/^---\r?\n([\s\S]*?)\r?\n---/)
+  if (!m) return ''
+  const line = m[1]!.match(/^summary\s*:\s*(.+)$/m)
+  if (!line) return ''
+  return line[1]!.trim().replace(/^["']|["']$/g, '').trim()
 }
 
 function shortRoot(raw?: string | null): string {
@@ -62,6 +90,7 @@ export function BotInfoTab({
     project,
     projectSessionsCount = 0,
     pendingAcceptancesCount = 0,
+    modelConfig,
     onOpenAcceptance,
     onOpenProjectSessions,
     onNewProjectSession,
@@ -94,6 +123,7 @@ export function BotInfoTab({
   const [docLoading, setDocLoading] = useState(false)
   const [docMissing, setDocMissing] = useState(false)
   const [reloadSeq, setReloadSeq] = useState(0)
+  const [profileSummary, setProfileSummary] = useState('')
 
   const loadDoc = useCallback(async (path: string, cancelled: () => boolean) => {
     if (!liveOn) {
@@ -102,6 +132,9 @@ export function BotInfoTab({
         setDocBody(local ? stripFrontmatter(local) : '')
         setDocMissing(!local)
         setDocLoading(false)
+        if (profilePath && path === profilePath && local) {
+          setProfileSummary(extractFrontmatterSummary(local))
+        }
       }
       return
     }
@@ -110,9 +143,13 @@ export function BotInfoTab({
     try {
       const res = await hubClient.get<{ doc?: { body?: string } }>(`/api/v1/docs/${encodeDocPath(path)}`)
       if (cancelled()) return
-      const body = stripFrontmatter(res?.doc?.body ?? '')
+      const raw = res?.doc?.body ?? ''
+      const body = stripFrontmatter(raw)
       setDocBody(body)
       setDocMissing(!body)
+      if (profilePath && path === profilePath) {
+        setProfileSummary(extractFrontmatterSummary(raw))
+      }
     } catch {
       if (cancelled()) return
       setDocBody('')
@@ -120,7 +157,7 @@ export function BotInfoTab({
     } finally {
       if (!cancelled()) setDocLoading(false)
     }
-  }, [liveOn, documentBodies])
+  }, [liveOn, documentBodies, profilePath])
 
   useEffect(() => {
     let dead = false
@@ -135,12 +172,99 @@ export function BotInfoTab({
     return m
   }, [agent.model])
 
-  const cleanRole = useMemo(() => {
-    const r = (agent.role ?? '').trim()
-    const low = r.toLowerCase()
-    if (!r || low === 'bot' || low === 'server-bot' || low === 'super agent' || low === 'chief' || r === '项目管家' || r === '自定义 Bot') return ''
-    return r
-  }, [agent.role])
+  const cleanRole = useMemo(() => cleanBotDutyText(agent.role, agent), [agent])
+
+  // If the server did not supply a custom Bot's role string yet (e.g. older Hub), read `summary` from its profile doc.
+  useEffect(() => {
+    setProfileSummary('')
+    if (isChief || !profilePath || cleanRole || project?.description?.trim()) return
+    if (!liveOn) {
+      const local = documentBodies[profilePath] ?? documentBodies[`${profilePath}.md`]
+      if (local) setProfileSummary(extractFrontmatterSummary(local))
+      return
+    }
+    let dead = false
+    void hubClient.get<{ doc?: { body?: string } }>(`/api/v1/docs/${encodeDocPath(profilePath)}`)
+      .then((res) => {
+        if (!dead && res?.doc?.body) setProfileSummary(extractFrontmatterSummary(res.doc.body))
+      })
+      .catch(() => undefined)
+    return () => { dead = true }
+  }, [isChief, profilePath, cleanRole, project?.description, liveOn, documentBodies])
+
+  const resolvedRole = useMemo(() => {
+    if (isChief) return t('wb.info.chiefRole')
+    if (project) {
+      const desc = (project.description ?? '').trim()
+      if (desc) return desc
+      if (cleanRole) return cleanRole
+      if (profileSummary) return profileSummary
+      return t('wb.info.projectKeeperRole', { name: project.name })
+    }
+    return cleanRole || profileSummary
+  }, [isChief, project, cleanRole, profileSummary, t])
+
+  const selectedModel = useMemo(() => {
+    const m = (modelConfig?.model ?? modelConfig?.catalog?.model ?? agent.preferences?.model ?? cleanModel).trim()
+    const low = m.toLowerCase()
+    if (!m || low === 'agent' || low === 'default' || low === 'auto' || low === 'm') return ''
+    return m
+  }, [modelConfig?.model, modelConfig?.catalog?.model, agent.preferences?.model, cleanModel])
+
+  const modelOptions = useMemo(() => {
+    const list = modelConfig?.catalog?.models ?? []
+    if (list.length === 0) return []
+    const out = list.map((m) => {
+      const display = (m.name ?? '').trim()
+      const hasDistinctName = Boolean(display && display !== m.id)
+      return {
+        value: m.id,
+        label: hasDistinctName ? display : m.id,
+        ...(hasDistinctName ? { hint: m.id } : {}),
+      }
+    })
+    if (selectedModel && !list.some((m) => m.id === selectedModel)) {
+      out.unshift({ value: selectedModel, label: selectedModel })
+    }
+    return out
+  }, [modelConfig?.catalog?.models, selectedModel])
+
+  const modelEfforts = useMemo(
+    () => effortsOf(modelConfig?.catalog, selectedModel || undefined).filter((e) => Boolean(e.id)),
+    [modelConfig?.catalog, selectedModel],
+  )
+
+  const selectedEffort = useMemo(() => {
+    const raw = (modelConfig?.effort ?? '').trim()
+    if (raw && (modelEfforts.length === 0 || modelEfforts.some((e) => e.id === raw))) return raw
+    return effortOf(modelConfig?.catalog, selectedModel || undefined) ?? ''
+  }, [modelConfig?.effort, modelConfig?.catalog, selectedModel, modelEfforts])
+
+  const effortOptions = useMemo(() => {
+    if (modelEfforts.length === 0) return []
+    const out = modelEfforts.map((e) => ({
+      value: e.id,
+      label: formatEffortLabel(e, t),
+    }))
+    if (selectedEffort && !modelEfforts.some((e) => e.id === selectedEffort)) {
+      out.unshift({ value: selectedEffort, label: formatEffortLabel({ id: selectedEffort }, t) })
+    }
+    return out
+  }, [modelEfforts, selectedEffort, t])
+
+  const canSwitchModel = Boolean(modelConfig?.onConfigure && modelOptions.length > 0 && modelConfig.canSwitch !== false && !modelConfig.awaitingModel)
+  const controlsDisabled = Boolean(modelConfig?.disabled || modelConfig?.saving || !canSwitchModel)
+  const statusHint = modelConfig?.saving
+    ? t('wb.info.savingModel')
+    : modelConfig?.error
+      ? modelConfig.error
+      : (modelConfig?.disabled && modelConfig.disabledReason)
+        ? modelConfig.disabledReason
+        : (modelConfig?.canSwitch === false && modelConfig.disabledReason)
+          ? modelConfig.disabledReason
+          : ''
+
+  const showBotCard = Boolean(modelConfig || selectedModel || resolvedRole)
 
   const hasActions = pendingAcceptancesCount > 0 || Boolean(project)
   const deviceOnline = project ? project.deviceOnline !== false : true
@@ -267,21 +391,79 @@ export function BotInfoTab({
         </section>
       )}
 
-      {/* Bot Metadata (only non-empty real fields) */}
-      {(cleanModel || cleanRole) && (
+      {/* Bot Metadata & Independent Model / Effort Config */}
+      {showBotCard && (
         <section className="aa-botinfo-card" aria-label={t('wb.info.bot')}>
           <div className="aa-botinfo-sec-label">{t('wb.info.bot')}</div>
           <dl className="aa-botinfo-kv">
-            {cleanModel && (
+            {(modelConfig || selectedModel) && (
               <div className="aa-botinfo-row">
                 <dt>{t('wb.info.model')}</dt>
-                <dd className="aa-botinfo-mono clamp-1" title={cleanModel}>{cleanModel}</dd>
+                <dd data-testid="botinfo-model-field">
+                  {modelConfig?.awaitingModel ? (
+                    <span className="aa-botinfo-model-unset">
+                      <span>{t('chat.chief.modelNotSet')}</span>
+                      {modelConfig.onOpenModelSetup && (
+                        <button type="button" className="aa-botinfo-link" onClick={modelConfig.onOpenModelSetup}>
+                          {t('chat.chief.needModelCta')}
+                        </button>
+                      )}
+                    </span>
+                  ) : modelOptions.length > 0 && modelConfig?.onConfigure ? (
+                    <SelectField
+                      variant="compact"
+                      className="aa-botinfo-select"
+                      ariaLabel={t('wb.info.model')}
+                      sheetTitle={t('wb.info.model')}
+                      title={modelConfig.disabledReason || t('wb.info.model')}
+                      value={selectedModel}
+                      disabled={controlsDisabled}
+                      options={modelOptions}
+                      onChange={(nextModel) => {
+                        if (nextModel && nextModel !== selectedModel) {
+                          void modelConfig.onConfigure?.({ model: nextModel })
+                        }
+                      }}
+                    />
+                  ) : modelConfig?.loading ? (
+                    <span className="aa-botinfo-muted">
+                      {selectedModel ? `${selectedModel} · ` : ''}{t('cx.model.loading')}
+                    </span>
+                  ) : (
+                    <span className="aa-botinfo-mono clamp-1" title={selectedModel}>{selectedModel || '—'}</span>
+                  )}
+                </dd>
               </div>
             )}
-            {cleanRole && (
+            {effortOptions.length > 0 && modelConfig?.onConfigure && !modelConfig.awaitingModel && (
               <div className="aa-botinfo-row">
+                <dt>{t('wb.info.effort')}</dt>
+                <dd data-testid="botinfo-effort-field">
+                  <SelectField
+                    variant="compact"
+                    className="aa-botinfo-select"
+                    ariaLabel={t('wb.info.effort')}
+                    sheetTitle={t('wb.info.effort')}
+                    title={modelConfig.disabledReason || t('wb.info.effort')}
+                    value={selectedEffort}
+                    disabled={controlsDisabled}
+                    options={effortOptions}
+                    onChange={(nextEffort) => {
+                      if (nextEffort && nextEffort !== selectedEffort) {
+                        void modelConfig.onConfigure?.({ effort: nextEffort })
+                      }
+                    }}
+                  />
+                </dd>
+              </div>
+            )}
+            {statusHint && (
+              <div className="aa-botinfo-hint" role="status" aria-live="polite">{statusHint}</div>
+            )}
+            {resolvedRole && (
+              <div className="aa-botinfo-row is-top">
                 <dt>{t('wb.info.role')}</dt>
-                <dd>{cleanRole}</dd>
+                <dd data-testid="botinfo-role-value">{resolvedRole}</dd>
               </div>
             )}
           </dl>

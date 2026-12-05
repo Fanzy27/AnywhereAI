@@ -67,6 +67,7 @@ let cachedBundle: Promise<{
   I18nProvider: typeof import('../src/lib/i18n.tsx').I18nProvider
   MigrationConflictModal: typeof import('../src/features/devices/MigrationConflictModal.tsx').MigrationConflictModal
   migration: typeof import('../src/lib/migration.ts')
+  migrationHydrate: typeof import('../src/lib/migrationHydrate.ts')
   zhSettings: Record<string, string>
   enSettings: Record<string, string>
   zhLive: Record<string, string>
@@ -87,11 +88,12 @@ async function _loadBundle() {
         import { I18nProvider } from './src/lib/i18n.tsx'
         import { MigrationConflictModal } from './src/features/devices/MigrationConflictModal.tsx'
         import * as migration from './src/lib/migration.ts'
+        import * as migrationHydrate from './src/lib/migrationHydrate.ts'
         import zhSettings from './src/i18n/zh/settings.ts'
         import enSettings from './src/i18n/en/settings.ts'
         import zhLive from './src/i18n/zh/live.ts'
         import enLive from './src/i18n/en/live.ts'
-        export { React, renderToStaticMarkup, I18nProvider, MigrationConflictModal, migration, zhSettings, enSettings, zhLive, enLive }
+        export { React, renderToStaticMarkup, I18nProvider, MigrationConflictModal, migration, migrationHydrate, zhSettings, enSettings, zhLive, enLive }
       `,
       resolveDir: webRoot,
       loader: 'tsx',
@@ -268,4 +270,254 @@ test('MigrationConflictModal renders comparison cards, conflict chips, and all 3
   assert.match(html, /data-testid="migration-strategy-local_override"/)
   assert.match(html, /gpt-4\.1/)
   assert.match(html, /claude-sonnet-4/)
+  assert.ok(html.includes('mig-overlay-scrim'), 'MigrationConflictModal scrim must carry stacking class above SetupAgentModal')
+  assert.ok(html.includes('mig-overlay-dialog'), 'MigrationConflictModal dialog must carry stacking class above SetupAgentModal')
+
+  // Verify z-index hierarchy: MigrationConflictModal (92/93) > SetupAgentModal (90) and < Toasts (95)
+  const migCss = readFileSync(resolve(webRoot, 'src/features/devices/migration-conflict-modal.css'), 'utf8')
+  const settingsCss = readFileSync(resolve(webRoot, 'src/pages/settings/settings.css'), 'utf8')
+  const scrimZ = Number(/\.scrim\.mig-overlay-scrim\s*\{[^}]*z-index:\s*(\d+)/.exec(migCss)?.[1] || 0)
+  const dialogZ = Number(/mig-overlay-dialog\s*\{[^}]*z-index:\s*(\d+)/.exec(migCss)?.[1] || 0)
+  const setupBackdropZ = Number(/\.setup-modal-backdrop\s*\{[^}]*z-index:\s*(\d+)/.exec(settingsCss)?.[1] || 0)
+  assert.ok(scrimZ > setupBackdropZ, `mig-overlay-scrim z-index (${scrimZ}) must exceed setup-modal-backdrop (${setupBackdropZ})`)
+  assert.ok(dialogZ > scrimZ && dialogZ < 95, `mig-overlay-dialog z-index (${dialogZ}) must sit above scrim and below toasts (95)`)
+
+  // Already-connected post-switch modal renders "稍后处理" instead of destructive "取消"
+  const connectedHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(MigrationConflictModal, {
+        open: true,
+        inspection: { ...inspection, alreadyConnected: true },
+        onConfirm: () => {},
+        onCancel: () => {},
+      }),
+    ),
+  )
+  assert.ok(connectedHtml.includes('稍后处理'), 'Post-connect conflict modal should render "稍后处理" secondary action')
+
+  // Global PendingMigrationHost is mounted in App.tsx and SetupAgentModal coordinates ownership + Escape guard
+  const appSrc = readFileSync(resolve(webRoot, 'src/App.tsx'), 'utf8')
+  const modalSrc = readFileSync(resolve(webRoot, 'src/pages/settings/SetupAgentModal.tsx'), 'utf8')
+  assert.ok(appSrc.includes('<PendingMigrationHost />'), 'App.tsx must mount global PendingMigrationHost')
+  assert.ok(modalSrc.includes('setSetupModalOwnsMigration'), 'SetupAgentModal must coordinate ownership with PendingMigrationHost')
+  assert.ok(modalSrc.includes('!migrationModalVisible'), 'SetupAgentModal Escape handler must not close SetupAgentModal while MigrationConflictModal is open')
+})
+
+test('post-migration hydration populates devices, bots, projects, docs, and priority session histories with monotonic progress', async () => {
+  const { migrationHydrate } = await loadBundle()
+  const {
+    hydrateHubAfterMigration,
+    initialMigrationProgress,
+    mapBackendMigrationProgress,
+    needsAgentReadinessRetry,
+    selectPrioritySessionIdsForHydration,
+  } = migrationHydrate
+
+  // 1. Backend progress never claims 100% done before client hydration completes
+  const mappedDone = mapBackendMigrationProgress({
+    pendingJoinId: 'mig_sync_1',
+    step: 'done',
+    percent: 100,
+    messageKey: 'migration.progress.done',
+  })
+  assert.equal(mappedDone.step, 'sync_hub')
+  assert.ok(mappedDone.percent < 100, `backend done must hand off to sync_hub (<100%), got ${mappedDone.percent}`)
+  assert.equal(initialMigrationProgress('mig_sync_1', 'server_only', true).percent, 20)
+  assert.equal(initialMigrationProgress('mig_sync_1', 'merge', false).step, 'export')
+
+  // 2. Agent readiness check catches missing project keeper bot or awaitingModel Chief
+  const projectWithBot = {
+    id: 'prj_alpha',
+    name: 'Alpha',
+    slug: 'alpha',
+    description: '',
+    status: 'active' as const,
+    deviceId: 'dev_srv',
+    deviceName: 'Server',
+    deviceOnline: true,
+    rootPath: '/srv/alpha',
+    docPath: 'projects/alpha',
+    botAgentId: 'bot_alpha',
+    botDeviceId: 'dev_srv',
+    botSessionId: 'ses_keeper_old',
+    defaultAgentId: null,
+    defaultPermission: 'write' as const,
+    defaultModel: null,
+    defaultEffort: null,
+    routingHint: '',
+    autonomyMode: 'auto_low_risk' as const,
+    statusSummary: '',
+    statusMeta: {},
+    createdAt: 1,
+    updatedAt: 2,
+    archivedAt: null,
+    hasBot: true,
+  }
+  const chiefOnly = [
+    { id: 'chief', deviceId: 'dev_srv', deviceName: 'Server', deviceOnline: true, kind: 'super', name: 'Anywhere', state: 'ready' },
+  ]
+  const allAgentsReady = [
+    ...chiefOnly,
+    { id: 'bot_alpha', deviceId: 'dev_srv', deviceName: 'Server', deviceOnline: true, kind: 'server-bot', name: 'Alpha 小助手', projectId: 'prj_alpha', state: 'ready' },
+    { id: 'bot_writer', deviceId: 'dev_srv', deviceName: 'Server', deviceOnline: true, kind: 'server-bot', name: '写作助手', state: 'ready' },
+    { id: 'ag_monitor', deviceId: 'dev_srv', deviceName: 'Server', deviceOnline: true, kind: 'server-bot', name: '信息源Bot', state: 'ready' },
+  ]
+  assert.equal(needsAgentReadinessRetry(chiefOnly, [projectWithBot]), true, 'must retry when declared project bot is not yet in /agents')
+  assert.equal(needsAgentReadinessRetry(allAgentsReady, [projectWithBot]), false, 'must skip retry when Chief and all project bots are ready')
+
+  // 3. Priority selection picks Chief -> custom bots -> project keepers -> recent sessions, and flags missing keeper/bot sessions
+  const topPageSessions = [
+    { id: 'ses_chief', deviceId: 'dev_srv', agentId: 'chief', title: 'Chief', state: 'idle' as const, startedBy: 'user' as const, writes: true, createdAt: 100, lastAt: 500 },
+    { id: 'ses_cli_recent', deviceId: 'dev_mac', agentId: 'claude', title: 'Recent CLI', state: 'idle' as const, startedBy: 'user' as const, writes: true, createdAt: 200, lastAt: 900 },
+  ]
+  const preSel = selectPrioritySessionIdsForHydration({
+    agents: allAgentsReady,
+    projects: [projectWithBot],
+    sessions: topPageSessions,
+  })
+  assert.deepEqual(preSel.missingKeeperSessionIds, ['ses_keeper_old'])
+  assert.deepEqual(preSel.botsWithoutSession, [{ deviceId: 'dev_srv', agentId: 'bot_writer' }])
+
+  // 4. End-to-end hydrateHubAfterMigration retries agents once, fetches missing keeper/bot sessions,
+  //    writes all live caches, hydrates docs, preloads snapshots, and reports monotonic progress up to 100%
+  const targetHub = { url: 'https://remote.example.test', token: 'tok_remote_123456' }
+  let activeHub: { url: string; token: string } | null = { url: 'http://127.0.0.1:64768', token: 'tok_local_123456' }
+  let setHubCalls = 0
+  let catalogsInvalidated = 0
+  let agentFetchCount = 0
+  let docsHydrated = 0
+  const cached = new Map<string, unknown>()
+  const hydratedSnaps: string[] = []
+  const progressEvents: Array<{ step: string; percent: number; messageKey: string; messageParams?: Record<string, string | number> }> = []
+
+  const result = await hydrateHubAfterMigration({
+    hub: targetHub,
+    pendingJoinId: 'mig_sync_1',
+    hubSettleMs: 0,
+    agentRetryDelayMs: 0,
+    maxAgentRetries: 2,
+    onProgress: (evt) => progressEvents.push(evt),
+    deps: {
+      getHub: () => activeHub,
+      setHub: (cfg) => { setHubCalls++; activeHub = cfg },
+      hubKey: () => 'hk_remote',
+      stableHubKey: () => 'https://remote.example.test',
+      invalidateAllCatalogs: () => { catalogsInvalidated++ },
+      fetchDevices: async () => [
+        { id: 'dev_srv', name: 'Server', platform: 'linux', online: true },
+        { id: 'dev_ssh_1', name: 'GPU Relay', platform: 'linux', online: true },
+      ],
+      fetchAgents: async () => {
+        agentFetchCount++
+        // First response simulates bot still registering; second response has the real bot name
+        return agentFetchCount === 1 ? chiefOnly : allAgentsReady
+      },
+      fetchProjects: async () => [projectWithBot],
+      fetchSessions: async () => topPageSessions,
+      fetchSessionById: async (id) => (
+        id === 'ses_keeper_old'
+          ? { id: 'ses_keeper_old', deviceId: 'dev_srv', agentId: 'bot_alpha', title: 'Alpha Keeper', state: 'idle' as const, startedBy: 'user' as const, writes: true, createdAt: 50, lastAt: 400 }
+          : null
+      ),
+      fetchAgentLatestSession: async (_dev, aid) => (
+        aid === 'bot_writer'
+          ? { id: 'ses_bot_writer', deviceId: 'dev_srv', agentId: 'bot_writer', title: 'Writer Chat', state: 'idle' as const, startedBy: 'user' as const, writes: true, createdAt: 60, lastAt: 450 }
+          : null
+      ),
+      putCache: (k, v) => { cached.set(k, v) },
+      hydrateDocs: async () => { docsHydrated++; return 7 },
+      ensureSnapshot: async (_hk, sid) => { hydratedSnaps.push(sid) },
+      sleep: async () => {},
+    },
+  })
+
+  assert.equal(setHubCalls, 1)
+  assert.equal(catalogsInvalidated, 1)
+  assert.equal(agentFetchCount, 2, 'must retry /agents once until declared project keeper Bot appears')
+  assert.equal(docsHydrated, 1)
+  assert.equal(result.devicesCount, 2)
+  assert.equal(result.agentsCount, 4)
+  assert.equal(result.docsCount, 7)
+  assert.equal(result.sessionsCount, 4, 'must merge missing keeper + custom bot sessions into live sessions cache')
+  assert.equal(result.hydratedSessions, 4)
+  assert.equal(result.timedOut, false)
+
+  // Verify exact live cache keys match useLiveDevices / useLiveAgents / useLiveProjects / useLiveSessions
+  assert.equal((cached.get('live:hk_remote:devices') as unknown[]).length, 2)
+  assert.equal((cached.get('live:hk_remote:agents') as unknown[]).length, 4)
+  assert.equal((cached.get('live:hk_remote:projects:status=active&include_stats=true') as unknown[]).length, 1)
+  assert.equal((cached.get('live:hk_remote:projects:status=active') as unknown[]).length, 1)
+  assert.equal((cached.get('live:hk_remote:sessions') as unknown[]).length, 4)
+
+  // Chief, Writer Bot, Alpha Keeper, and Recent CLI must all be hydrated BEFORE done (100%)
+  assert.ok(hydratedSnaps.includes('ses_chief'))
+  assert.ok(hydratedSnaps.includes('ses_bot_writer'))
+  assert.ok(hydratedSnaps.includes('ses_keeper_old'))
+  assert.ok(hydratedSnaps.includes('ses_cli_recent'))
+
+  // Progress must be strictly non-decreasing and end at done (100%)
+  assert.ok(progressEvents.length >= 5)
+  for (let i = 1; i < progressEvents.length; i++) {
+    assert.ok(
+      progressEvents[i]!.percent >= progressEvents[i - 1]!.percent,
+      `progress must be monotonic: ${progressEvents[i - 1]!.percent} -> ${progressEvents[i]!.percent}`,
+    )
+  }
+  assert.equal(progressEvents[0]!.step, 'sync_hub')
+  assert.equal(progressEvents[progressEvents.length - 1]!.step, 'done')
+  assert.equal(progressEvents[progressEvents.length - 1]!.percent, 100)
+})
+
+test('MigrationConflictModal renders properly scaled 0..1 progress bar with interpolated sync counts', async () => {
+  const { React, renderToStaticMarkup, I18nProvider, MigrationConflictModal } = await loadBundle()
+
+  const inspection = {
+    pendingJoinId: 'mig_prog_1',
+    url: 'https://cloud.example.com',
+    scenario: 'both_have_data' as const,
+    needsChoice: true,
+    alreadyConnected: true,
+    supportsMigrationApi: true,
+    localLive: true,
+    localSummary: makeSummary(),
+    remoteSummary: makeSummary(),
+    preview: null,
+    localModel: null,
+  }
+  const html = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(MigrationConflictModal, {
+        open: true,
+        inspection,
+        busy: true,
+        progress: {
+          pendingJoinId: inspection.pendingJoinId,
+          step: 'sync_sessions',
+          percent: 88,
+          messageKey: 'migration.progress.syncSessionsCount',
+          messageParams: { done: 3, total: 10 },
+        },
+        onConfirm: () => {},
+        onCancel: () => {},
+      }),
+    ),
+  )
+
+  assert.ok(html.includes('data-testid="migration-progress"'), 'progress box must render while busy')
+  assert.ok(html.includes('aria-valuenow="88"'), `Progress bar aria-valuenow must be 88 (not 8800): ${html}`)
+  assert.ok(html.includes('width:88%'), `Progress bar fill width must be 88% (not 8800%): ${html}`)
+  assert.ok(html.includes('3/10'), 'Progress box must display interpolated {done}/{total} session count')
+  assert.ok(html.includes('88%'), 'Progress box must display percentage text')
+
+  // Guard invariants in PendingMigrationHost & useDesktopRemoteMigration so modal stays open during hydration
+  const hostSrc = readFileSync(resolve(webRoot, 'src/features/devices/PendingMigrationHost.tsx'), 'utf8')
+  const hookSrc = readFileSync(resolve(webRoot, 'src/features/devices/useDesktopRemoteMigration.ts'), 'utf8')
+  assert.ok(hostSrc.includes('if (busyRef.current && !next) return'), 'PendingMigrationHost must not close modal before client hydration finishes')
+  assert.ok(hostSrc.includes('hydrateHubAfterMigration'), 'PendingMigrationHost must await hydrateHubAfterMigration')
+  assert.ok(hookSrc.includes('if (busyRef.current) return'), 'useDesktopRemoteMigration.clearLocal must not close modal while hydrating')
+  assert.ok(hookSrc.includes('hydrateHubAfterMigration'), 'useDesktopRemoteMigration must await hydrateHubAfterMigration')
 })

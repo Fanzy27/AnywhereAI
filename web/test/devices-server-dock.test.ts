@@ -272,8 +272,9 @@ test('ServerModeDock renders cleanly in Local Mode and Remote Mode in zh & en wi
   for (const lang of ['zh', 'en'] as const) {
     mod.__setTestLang(lang)
 
-    // Local / Demo mode
+    // Local / Demo mode (unopened default -> expanded 3-line card)
     ensureDomStubs({ desktop: false, width: 1280 })
+    mod.setPrefs({ serverDockSeen: false })
     mod.clearHub()
     const localHtml = mod.renderToStaticMarkup(
       mod.React.createElement(
@@ -285,8 +286,30 @@ test('ServerModeDock renders cleanly in Local Mode and Remote Mode in zh & en wi
     assert.ok(!rawKeyPattern.test(localHtml), `Untranslated key in Local ServerModeDock (${lang})`)
     assert.ok(localHtml.includes('data-testid="server-mode-dock"'))
     assert.ok(localHtml.includes('data-mode="local"'))
-    assert.ok(localHtml.includes(lang === 'zh' ? '本机模式' : 'Local Mode'))
-    assert.ok(localHtml.includes(lang === 'zh' ? '部署服务器版' : 'Deploy Server Edition'))
+    assert.ok(localHtml.includes('data-dock-compact="false"'))
+    assert.ok(localHtml.includes(lang === 'zh' ? '本地版' : 'Local Edition'))
+    assert.ok(localHtml.includes(lang === 'zh' ? '推荐部署' : 'Recommended'))
+    assert.ok(localHtml.includes(lang === 'zh' ? '部署 7×24 服务器版' : 'Deploy 24/7 Server'))
+
+    // Local mode after user has opened the overlay once -> Variant B compact 1-line card
+    mod.setPrefs({ serverDockSeen: true })
+    const compactHtml = mod.renderToStaticMarkup(
+      mod.React.createElement(
+        mod.I18nProvider,
+        { lang },
+        mod.React.createElement(mod.ServerModeDock, { go: () => {} }),
+      ),
+    )
+    assert.ok(!rawKeyPattern.test(compactHtml), `Untranslated key in Compact Local ServerModeDock (${lang})`)
+    assert.ok(compactHtml.includes('data-testid="server-mode-dock"'))
+    assert.ok(compactHtml.includes('data-mode="local"'))
+    assert.ok(compactHtml.includes('data-dock-compact="true"'))
+    assert.ok(compactHtml.includes('is-local-compact'))
+    assert.ok(compactHtml.includes(lang === 'zh' ? '本地版' : 'Local Edition'))
+    assert.ok(compactHtml.includes(lang === 'zh' ? '部署 7×24' : 'Deploy 24/7'))
+    assert.equal(compactHtml.includes('server-dock-pill'), false, 'Compact card omits expanded badge pill')
+    assert.equal(compactHtml.includes('server-dock-sub'), false, 'Compact card omits expanded subtitle line')
+    mod.setPrefs({ serverDockSeen: false })
 
     // Remote 7x24 mode
     mod.setHub({ url: 'https://hub.example.com', token: 'tok_remote_123' })

@@ -31,7 +31,7 @@ import { CHAT_DOCK_W, CHAT_EXPANDED_MAX_W, CHAT_EXPANDED_MIN_W, CHAT_MORPH_START
 import { BotAvatar, BrandIcon, Button, ConfirmDialog, Dot, EmptyState, IconButton, Overlay, Skeleton, brandOfAgent, cx, isQuietCatAgent, platformIcon } from '../../ui'
 import { PaneErrorBoundary } from '../../ui/PaneErrorBoundary'
 import { useTodoLaunch } from '../../lib/todoSessions'
-import { ENGINES, PLATFORM_ENGINE } from '../../lib/agentAdapter'
+import { EFFORTS, ENGINES, PLATFORM_ENGINE, type Effort } from '../../lib/agentAdapter'
 import { chatToEvents, estimateTokens, foldEvents, markChiefKickoff, type UserAttachment } from '../../lib/agentEvents'
 import { CHIEF_SESSION, onPrefill, takePrefills } from '../../features/chat/prefill'
 import { useChatRuns, defaultPrefs } from '../../features/chat/useChatRuns'
@@ -61,8 +61,8 @@ import { selectSessionAcceptances } from '../../features/inspector/AcceptanceTab
 import { useExtractionInbox } from '../../lib/api/extraction'
 import { usePrefs, type SidebarStyle } from '../settings/prefs'
 import { QuickApiModal } from '../settings/QuickApiModal'
-import { chatListSessions, collectProjectBotIds, findLatestAgentSession, isBot, isBuiltinWorkerBot, isDeviceExecutionAgent, isProjectBotAgent, selectWarmSessionIds } from '../../features/chat/botUi'
-import { modelOf, useAgentCatalog } from '../../lib/api/catalog'
+import { chatListSessions, cleanBotDutyText, collectProjectBotIds, findLatestAgentSession, isBot, isBuiltinWorkerBot, isDeviceExecutionAgent, isProjectBotAgent, selectWarmSessionIds } from '../../features/chat/botUi'
+import { invalidateAgentCatalog, modelOf, useAgentCatalog } from '../../lib/api/catalog'
 import { findMatchingSlashCommand, isCompactSlashCommand, pickNonEmptyList } from '../../features/chat/slashCommands'
 import { executeSessionCommand, useAgentCommands, useSessionCommands } from '../../lib/api/commands'
 import { projectsApi } from '../../lib/api/projects'
@@ -2766,14 +2766,7 @@ export const SessionList = memo(function SessionList({
           ? 'is-working'
           : 'is-ok'
     const replyPreview = cleanBotPreview(latest?.lastPreview)
-    const customRole = !isChief && agent.role
-      ? (() => {
-          const r = agent.role.trim()
-          const low = r.toLowerCase()
-          if (!r || low === 'bot' || low === 'server-bot' || low === 'custom' || low === 'assistant' || r === '自定义 Bot') return ''
-          return r
-        })()
-      : ''
+    const customRole = !isChief ? cleanBotDutyText(agent.role, agent) : ''
     const subtitle = replyPreview || (awaitingModel ? t('chat.chief.sidebarNeedModel') : customRole)
     return (
       <button
@@ -4445,10 +4438,17 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   // "read-only" do not apply to it — it still switches model/effort through the same catalogue (§6.4).
   const isBotAgent = isBot(agent)
   const engine = !cli ? PLATFORM_ENGINE : ENGINES.find((e) => agent.name.toLowerCase().includes(e.command.split(' ')[0]) || e.models.some((m) => m.id === agent.model)) ?? ENGINES[0]
-  // Live model / effort: the device catalogue is the only source of options; the session meta is the current truth.
+  // Live model / effort: the device catalogue is the only source of options; the session meta & bot settings are the current truth.
   const catalog = useAgentCatalog(liveOn && agent.deviceId && deviceOnline && !awaitingChiefModel ? agent.id : undefined, agent.deviceId)
-  const liveModelValue = effectiveMeta?.model ?? session.model ?? (runtimeInfo?.k === 'info' ? runtimeInfo.model : undefined)
-  const liveEffortValue = effectiveMeta?.effort ?? session.effort ?? (runtimeInfo?.k === 'info' ? runtimeInfo.effort : undefined)
+  const sessionModelValue = effectiveMeta?.model ?? session.model
+  const liveModelValue = sessionModelValue ?? catalog.data?.model ?? agent.preferences?.model ?? (runtimeInfo?.k === 'info' ? runtimeInfo.model : undefined)
+  const catalogMatchesModel = !sessionModelValue || !catalog.data?.model || sessionModelValue === catalog.data.model
+  const prefMatchesModel = !sessionModelValue || !agent.preferences?.model || sessionModelValue === agent.preferences.model
+  const liveEffortValue = effectiveMeta?.effort
+    ?? session.effort
+    ?? (catalogMatchesModel ? catalog.data?.effort : undefined)
+    ?? (prefMatchesModel ? agent.preferences?.effort : undefined)
+    ?? (runtimeInfo?.k === 'info' && (!sessionModelValue || runtimeInfo.model === sessionModelValue) ? runtimeInfo.effort : undefined)
   const catalogWindow = liveOn ? modelOf(catalog.data, liveModelValue)?.contextWindow : undefined
   const window_ = catalogWindow ?? engine.models.find((m) => m.id === (prefs.model ?? engine.models[0].id))?.window ?? 200_000
   const hasRealUsage = tr.usage?.used !== undefined && (tr.usage.window ?? window_) > 0
@@ -4460,8 +4460,27 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     [hasRealUsage, tr.usage, window_, cli, estimatedUsageTokens],
   )
   const catalogNote = awaitingChiefModel ? t('chat.chief.needModelComposer') : !deviceOnline ? t('pick.offline') : catalog.loading ? t('cx.model.loading') : catalog.error ? errText(t, catalog.error.code) : catalog.data && !catalog.data.canSwitch ? t('cx.model.nextSession') : undefined
-  const configureSession = (patch: { model?: string; effort?: string; modeId?: string }) => {
-    if ((patch.model !== undefined || patch.effort !== undefined) && catalog.data && !catalog.data.canSwitch) {
+  const [configuringModel, setConfiguringModel] = useState(false)
+  useEffect(() => { setConfiguringModel(false) }, [sid])
+  const configureSession = useCallback(async (patch: { model?: string; effort?: string; modeId?: string }) => {
+    const isModelOrEffort = patch.model !== undefined || patch.effort !== undefined
+    if (!liveOn) {
+      if (isModelOrEffort) {
+        runs.setPrefs(
+          sid,
+          !!session.writes,
+          {
+            ...(patch.model !== undefined ? { model: patch.model } : {}),
+            ...(patch.effort !== undefined ? { effort: patch.effort as Effort } : {}),
+          },
+          agent.id,
+        )
+      }
+      return
+    }
+    if (!online) { toast(t('chat.netOffline', { name: agent.name }), { tone: 'danger' }); return }
+    if (agentDeviceOffline) { toast(errText(t, 'E_DEVICE_OFFLINE'), { tone: 'danger' }); return }
+    if (isModelOrEffort && catalog.data && !catalog.data.canSwitch) {
       if (agent.deviceId) {
         const target = patch.model !== undefined ? catalog.data.models.find((m) => m.id === patch.model) : undefined
         const dropStaleEffort = patch.model !== undefined && patch.effort === undefined && Boolean(liveEffortValue)
@@ -4482,10 +4501,20 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       ...(dropStaleEffort ? { effort: null } : {}),
       ...(patch.modeId !== undefined ? { planMode: patch.modeId === 'plan' } : {}),
     }
-    void patchSession(sid, body)
-      .then(() => { if (patch.model !== undefined || patch.effort !== undefined) void catalog.refresh(); onSessionsChanged() })
-      .catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
-  }
+    if (isModelOrEffort) setConfiguringModel(true)
+    try {
+      await patchSession(sid, body)
+      if (isModelOrEffort) {
+        if (agent.deviceId) invalidateAgentCatalog(agent.id, agent.deviceId)
+        void catalog.refresh()
+      }
+      onSessionsChanged()
+    } catch (e) {
+      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+    } finally {
+      if (isModelOrEffort) setConfiguringModel(false)
+    }
+  }, [liveOn, runs, sid, session.writes, agent.id, agent.name, agent.deviceId, online, agentDeviceOffline, catalog, liveEffortValue, patchSession, onSessionsChanged, toast, t])
   const togglePlan = (next: boolean) => {
     if (!liveOn) { runs.setPrefs(sid, !!session.writes, { plan: next }, agent.id); return }
     if (!online) { toast(t('chat.netOffline', { name: agent.name }), { tone: 'danger' }); return }
@@ -4873,12 +4902,87 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       project: botProject,
       projectSessionsCount: botProjectSessionsCount,
       pendingAcceptancesCount,
+      modelConfig: {
+        model: liveOn ? liveModelValue : (prefs.model ?? engine.models[0]?.id),
+        effort: liveOn ? liveEffortValue : prefs.effort,
+        catalog: liveOn
+          ? (catalog.data
+            ? {
+                ...catalog.data,
+                model: liveModelValue ?? catalog.data.model,
+                effort: liveEffortValue ?? (catalogMatchesModel ? catalog.data.effort : undefined),
+              }
+            : undefined)
+          : {
+              agentId: agent.id,
+              models: engine.models.map((m) => ({
+                id: m.id,
+                name: m.name,
+                ...(engine.efforts ? { efforts: EFFORTS.map((id) => ({ id })) } : {}),
+              })),
+              model: prefs.model ?? engine.models[0]?.id,
+              ...(engine.efforts ? { effort: prefs.effort } : {}),
+              canSwitch: true,
+              source: 'static' as const,
+            },
+        loading: liveOn && catalog.loading && !catalog.data,
+        saving: configuringModel,
+        error: liveOn && catalog.error ? errText(t, catalog.error.code) : undefined,
+        canSwitch: liveOn ? (catalog.data?.canSwitch ?? true) : true,
+        disabled: liveOn
+          ? (awaitingChiefModel || !online || offline || foregroundBusy || configuringModel)
+          : foregroundBusy,
+        disabledReason: liveOn
+          ? (awaitingChiefModel
+            ? t('chat.chief.needModelComposer')
+            : !online
+              ? t('chat.netOffline', { name: agent.name })
+              : offline
+                ? t('pick.offline')
+                : foregroundBusy
+                  ? t('wb.info.switchWhenIdle')
+                  : catalog.data && !catalog.data.canSwitch
+                    ? t('cx.model.nextSession')
+                    : undefined)
+          : (foregroundBusy ? t('wb.info.switchWhenIdle') : undefined),
+        awaitingModel: awaitingChiefModel,
+        onOpenModelSetup: awaitingChiefModel ? handleChiefModelSetup : undefined,
+        onConfigure: configureSession,
+      },
       onOpenAcceptance: () => inspector.openAcceptance(),
       onOpenProjectSessions,
       onNewProjectSession,
       onOpenProjectSettings,
     }),
-    [agent, isAnywhereSession, botProject, botProjectSessionsCount, pendingAcceptancesCount, inspector.openAcceptance, onOpenProjectSessions, onNewProjectSession, onOpenProjectSettings],
+    [
+      agent,
+      isAnywhereSession,
+      botProject,
+      botProjectSessionsCount,
+      pendingAcceptancesCount,
+      liveOn,
+      liveModelValue,
+      liveEffortValue,
+      prefs.model,
+      prefs.effort,
+      engine,
+      catalog.data,
+      catalog.loading,
+      catalog.error,
+      catalogMatchesModel,
+      configuringModel,
+      awaitingChiefModel,
+      online,
+      offline,
+      foregroundBusy,
+      t,
+      handleChiefModelSetup,
+      configureSession,
+      inspector.openAcceptance,
+      onOpenProjectSessions,
+      onNewProjectSession,
+      onOpenProjectSettings,
+    ],
   )
   const showDesktopBotPill = !phone && (isBotAgent || Boolean(botProject))
   const [narrowBotInfoOpen, setNarrowBotInfoOpen] = useState(false)

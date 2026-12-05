@@ -1,8 +1,11 @@
 /**
  * Permanent bottom-left Server Mode Dock for the Desktop Chat sidebar:
  * - Local Mode (loopback hub / `prefs.setup.mode === 'local'` / demo mode):
- *   Renders an inviting upgrade card (`● 本机模式 · 推荐升级 · 部署服务器版 · 获取你的 7×24 小时全设备助手 →`).
- *   Clicking opens a concise Upgrade Overlay explaining 3 key benefits (合盖不掉线 / 多电脑协同 / 手机随时拍板)
+ *   Before the user has opened it once (`!prefs.serverDockSeen`), renders an inviting card
+ *   (`● 本地版 · 推荐部署 · 部署 7×24 服务器版 · 合盖不掉线 · 手机与多电脑同步 →`).
+ *   Once clicked/opened (`prefs.serverDockSeen === true`), persists and collapses into a sleek 1-line
+ *   compact card (`● 本地版 | 部署 7×24 ›`).
+ *   Clicking either state opens a concise Deploy Overlay explaining 3 key benefits (合盖不掉线 / 多电脑协同 / 手机随时拍板)
  *   with 3 real actions: (1) AI Assistant 1-click deploy (`SetupAgentModal` / `#/settings/server`),
  *   (2) Connect existing server via connection code (`exchangeConnectionCode` / `bridge.joinRemote`),
  *   (3) Copy one-line `install-server.sh` command.
@@ -11,7 +14,9 @@
  */
 import { useEffect, useState, type JSX } from 'react'
 import {
+  AlertTriangle,
   ArrowRight,
+  ChevronRight,
   ClipboardPaste,
   Cloud,
   Laptop,
@@ -27,11 +32,11 @@ import { AutoGrowTextarea, Button, Overlay, Pill } from '../../ui'
 import type { PageId } from '../../lib/router'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
-import { setHub, useDemoMode, useHub, type HubConfig } from '../../lib/api'
+import { getHub, setHub, useDemoMode, useHub, type HubConfig } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { invalidateAllCatalogs } from '../../lib/api/catalog'
 import { exchangeConnectionCode, isLoopbackUrl, parseConnectionCode } from '../../lib/api/join'
-import { checkServer, resolveDesktopModelConfigured, setupValue, subscribeDesktopModelConfigured } from '../../lib/setup'
+import { checkServer, resolveDesktopModelConfigured, setupValue, subscribeDesktopModelConfigured, type MigrationInspectionResult } from '../../lib/setup'
 import { copyText, readClipboardText } from '../../lib/clipboard'
 import { docSync } from '../live/docSync'
 import { errText } from '../live/errors'
@@ -39,7 +44,9 @@ import { getPrefs, setPrefs, usePrefs } from '../../pages/settings/prefs'
 import { QuickApiModal } from '../../pages/settings/QuickApiModal'
 import { SetupAgentModal } from '../../pages/settings/SetupAgentModal'
 import { formatMigrationReportToast } from '../../lib/migration'
+import { isSameHubConfig } from '../../lib/migrationHydrate'
 import { MigrationConflictModal } from './MigrationConflictModal'
+import { reopenPendingMigrationModal } from './PendingMigrationHost'
 import { useDesktopRemoteMigration } from './useDesktopRemoteMigration'
 import './devices-agents-modal.css'
 
@@ -114,6 +121,7 @@ export function ServerModeDock({ go, onOpenDevicesAdd, onModeChange }: ServerMod
   const [desktopMode, setDesktopMode] = useState<'local' | 'remote' | undefined>(undefined)
   const [desktopServerUrl, setDesktopServerUrl] = useState<string | undefined>(undefined)
   const [desktopModelReady, setDesktopModelReady] = useState(false)
+  const [pendingMigration, setPendingMigration] = useState<MigrationInspectionResult | null>(null)
 
   const [upgradeOpen, setUpgradeOpen] = useState(false)
   const [connectOpen, setConnectOpen] = useState(false)
@@ -136,14 +144,26 @@ export function ServerModeDock({ go, onOpenDevicesAdd, onModeChange }: ServerMod
   useEffect(() => {
     if (!bridge) return
     let alive = true
-    void bridge.status().then((r) => {
-      if (!alive || !r.ok) return
-      setDesktopMode(r.value.mode)
-      setDesktopServerUrl(r.value.serverUrl)
-      setDesktopModelReady(Boolean(r.value.model?.configured))
-    }).catch(() => undefined)
-    return () => { alive = false }
-  }, [bridge, hub?.url, upgradeOpen])
+    const refreshStatus = () => {
+      void bridge.status().then((r) => {
+        if (!alive || !r.ok) return
+        setDesktopMode(r.value.mode)
+        setDesktopServerUrl(r.value.serverUrl)
+        setDesktopModelReady(Boolean(r.value.model?.configured))
+        setPendingMigration(r.value.pendingMigration ?? null)
+      }).catch(() => undefined)
+    }
+    refreshStatus()
+    const offPending = bridge.onPendingMigrationChanged?.((next) => {
+      if (!alive) return
+      setPendingMigration(next ?? null)
+      refreshStatus()
+    })
+    return () => {
+      alive = false
+      offPending?.()
+    }
+  }, [bridge, hub?.url, hub?.token, prefs.setup.mode, upgradeOpen, setupAgentOpen])
 
   const modeInfo = detectServerDockMode({
     hub,
@@ -190,11 +210,14 @@ export function ServerModeDock({ go, onOpenDevicesAdd, onModeChange }: ServerMod
     nextHub: HubConfig,
     targetUrl: string,
     report?: import('../../lib/setup').MigrationReport | null,
+    alreadyHydrated = false,
   ) => {
     const checked = await checkServer(nextHub)
-    docSync.reset()
-    setHub(checked.hub)
-    invalidateAllCatalogs()
+    if (!alreadyHydrated || !isSameHubConfig(getHub(), checked.hub)) {
+      docSync.reset()
+      setHub(checked.hub)
+      invalidateAllCatalogs()
+    }
     const cur = getPrefs()
     const cleanUrl = isLoopbackUrl(targetUrl) ? '' : targetUrl
     setPrefs({ setup: { ...cur.setup, mode: 'remote', serverUrl: cleanUrl } })
@@ -209,7 +232,7 @@ export function ServerModeDock({ go, onOpenDevicesAdd, onModeChange }: ServerMod
   const migration = useDesktopRemoteMigration({
     bridge,
     onCompleted: async (res) => {
-      await finalizeRemoteHub(res.hub, res.url, res.report)
+      await finalizeRemoteHub(res.hub, res.url, res.report, Boolean(res.hydrated))
     },
   })
 
@@ -255,7 +278,7 @@ export function ServerModeDock({ go, onOpenDevicesAdd, onModeChange }: ServerMod
       setHub(checked.hub)
       invalidateAllCatalogs()
       const cur = getPrefs()
-      setPrefs({ setup: { ...cur.setup, mode: 'local', serverUrl: '' } })
+      setPrefs({ setup: { ...cur.setup, mode: 'local', serverUrl: '' }, serverDockSeen: true })
       setDesktopMode('local')
       setDesktopServerUrl(undefined)
       setUpgradeOpen(false)
@@ -268,57 +291,95 @@ export function ServerModeDock({ go, onOpenDevicesAdd, onModeChange }: ServerMod
     }
   }
 
+  const openServerOverlay = () => {
+    setConnectError('')
+    setUpgradeOpen(true)
+    if (!prefs.serverDockSeen) {
+      setPrefs({ serverDockSeen: true })
+    }
+  }
+
   return (
     <>
       <div className="server-dock-wrap">
         {modeInfo.kind === 'local' ? (
-          <button
-            type="button"
-            className="server-dock-card is-local"
-            data-testid="server-mode-dock"
-            data-mode="local"
-            onClick={() => {
-              setConnectError('')
-              setUpgradeOpen(true)
-            }}
-          >
-            <span className="server-dock-top">
-              <span className="server-dock-status">
+          prefs.serverDockSeen ? (
+            <button
+              type="button"
+              className="server-dock-card is-local is-local-compact"
+              data-testid="server-mode-dock"
+              data-mode="local"
+              data-dock-compact="true"
+              title={`${t('serverDock.localBadge')} · ${t('serverDock.upgradeTitle')}`}
+              onClick={openServerOverlay}
+            >
+              <span className="server-dock-compact-lead">
                 <span className="server-dock-dot" aria-hidden />
-                <span>{t('serverDock.localBadge')}</span>
+                <span className="server-dock-compact-title">{t('serverDock.localBadge')}</span>
               </span>
-              <span className="server-dock-pill">{t('serverDock.upgradeBadge')}</span>
-            </span>
-            <span className="server-dock-cta">
-              <span className="server-dock-cta-lead">
-                <Cloud size={14} strokeWidth={1.85} aria-hidden />
-                <span>{t('serverDock.upgradeTitle')}</span>
+              <span className="server-dock-compact-cta">
+                <span>{t('serverDock.compactCta')}</span>
+                <ChevronRight size={12} strokeWidth={2} className="server-dock-compact-chev" aria-hidden />
               </span>
-              <ArrowRight size={14} className="server-dock-cta-arrow" aria-hidden />
-            </span>
-            <span className="server-dock-sub">{t('serverDock.upgradeSub')}</span>
-          </button>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="server-dock-card is-local"
+              data-testid="server-mode-dock"
+              data-mode="local"
+              data-dock-compact="false"
+              onClick={openServerOverlay}
+            >
+              <span className="server-dock-top">
+                <span className="server-dock-status">
+                  <span className="server-dock-dot" aria-hidden />
+                  <span>{t('serverDock.localBadge')}</span>
+                </span>
+                <span className="server-dock-pill">{t('serverDock.upgradeBadge')}</span>
+              </span>
+              <span className="server-dock-cta">
+                <span className="server-dock-cta-lead">
+                  <Cloud size={14} strokeWidth={1.85} aria-hidden />
+                  <span>{t('serverDock.upgradeTitle')}</span>
+                </span>
+                <ArrowRight size={14} className="server-dock-cta-arrow" aria-hidden />
+              </span>
+              <span className="server-dock-sub">{t('serverDock.upgradeSub')}</span>
+            </button>
+          )
         ) : (
-          <button
-            type="button"
-            className="server-dock-card is-remote"
-            data-testid="server-mode-dock"
-            data-mode="remote"
-            title={modeInfo.hostLabel ? `${t('serverDock.remoteTitle')} · ${modeInfo.hostLabel}` : t('serverDock.remoteTitle')}
-            onClick={() => {
-              setConnectError('')
-              setUpgradeOpen(true)
-            }}
-          >
-            <span className="server-dock-dot" aria-hidden />
-            <span className="server-dock-remote-copy">
-              <span className="server-dock-remote-title">{t('serverDock.remoteTitle')}</span>
-              <span className="server-dock-remote-host">
-                {modeInfo.hostLabel || t('serverDock.remoteSub')}
+          <>
+            <button
+              type="button"
+              className="server-dock-card is-remote"
+              data-testid="server-mode-dock"
+              data-mode="remote"
+              title={modeInfo.hostLabel ? `${t('serverDock.remoteTitle')} · ${modeInfo.hostLabel}` : t('serverDock.remoteTitle')}
+              onClick={openServerOverlay}
+            >
+              <span className="server-dock-dot" aria-hidden />
+              <span className="server-dock-remote-copy">
+                <span className="server-dock-remote-title">{t('serverDock.remoteTitle')}</span>
+                <span className="server-dock-remote-host">
+                  {modeInfo.hostLabel || t('serverDock.remoteSub')}
+                </span>
               </span>
-            </span>
-            <span className="server-dock-manage">{t('serverDock.manage')}</span>
-          </button>
+              <span className="server-dock-manage">{t('serverDock.manage')}</span>
+            </button>
+            {pendingMigration && (
+              <button
+                type="button"
+                className="server-dock-mig-alert"
+                data-testid="server-dock-pending-migration"
+                onClick={() => reopenPendingMigrationModal()}
+              >
+                <AlertTriangle size={12} aria-hidden />
+                <span className="grow">{t('migration.dock.pendingBadge')}</span>
+                <span className="server-dock-mig-cta">{t('migration.dock.resolveBtn')}</span>
+              </button>
+            )}
+          </>
         )}
       </div>
 
@@ -538,9 +599,11 @@ export function ServerModeDock({ go, onOpenDevicesAdd, onModeChange }: ServerMod
             onConnected={async (nextHub, nextMode, nextRemoteUrl) => {
               try {
                 const checked = await checkServer(nextHub)
-                docSync.reset()
-                setHub(checked.hub)
-                invalidateAllCatalogs()
+                if (!isSameHubConfig(getHub(), checked.hub)) {
+                  docSync.reset()
+                  setHub(checked.hub)
+                  invalidateAllCatalogs()
+                }
                 const cleanUrl = nextRemoteUrl && !isLoopbackUrl(nextRemoteUrl) ? nextRemoteUrl : ''
                 const cur = getPrefs()
                 setPrefs({ setup: { ...cur.setup, mode: nextMode, serverUrl: cleanUrl } })

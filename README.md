@@ -8,6 +8,8 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-171717?style=flat-square" alt="License: Apache 2.0" /></a>
   <img src="https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-525252?style=flat-square" alt="Desktop: macOS, Windows, Linux" />
   <img src="https://img.shields.io/badge/iOS%20%7C%20Android-d97757?style=flat-square" alt="Mobile: iOS, Android" />
+  <a href="https://discord.gg/K8H5nMB7Vq"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Join Discord" /></a>
+  <a href="https://applink.feishu.cn/client/chat/chatter/add_by_link?link_token=021tb9cf-567f-49c0-894f-10ft1lheeuq2"><img src="https://img.shields.io/badge/%E9%A3%9E%E4%B9%A6-Feishu%20Group-3370FF?style=flat-square" alt="Join Feishu Group" /></a>
 </p>
 
 <p align="center">
@@ -345,7 +347,10 @@ AnywhereAI started from scratching our own itch — and no single person's workf
 
 Open an issue in **[GitHub Issues](https://github.com/Fanzy27/AnywhereAI/issues)** to share your workflow or ideas, or check **[CONTRIBUTING.md](CONTRIBUTING.md)** for repo layout, dev commands, and PR conventions.
 
-<!-- Community links: add Discord & domestic community invite/QR here once created -->
+### Join the community
+
+- **International (Discord)**: [Join our Discord server](https://discord.gg/K8H5nMB7Vq) — discuss workflows, UX ideas, self-hosting, and contributions.
+- **Chinese (Feishu / 飞书群)**: [Join the Feishu group](https://applink.feishu.cn/client/chat/chatter/add_by_link?link_token=021tb9cf-567f-49c0-894f-10ft1lheeuq2) — 中文交流、使用反馈与共建讨论。
 
 ---
 

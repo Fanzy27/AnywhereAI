@@ -13,6 +13,11 @@ import {
   type SetupBridge,
 } from '../../lib/setup'
 import { beginDesktopRemoteConnect } from '../../lib/migration'
+import {
+  hydrateHubAfterMigration,
+  initialMigrationProgress,
+  mapBackendMigrationProgress,
+} from '../../lib/migrationHydrate'
 import { errText } from '../live/errors'
 import { useT } from '../../lib/i18n'
 
@@ -21,6 +26,10 @@ export interface MigrationCompletedResult {
   url: string
   deviceId?: string
   report?: MigrationReport | null
+  chiefSync?: Record<string, unknown>
+  alreadyConnected?: boolean
+  /** True when live caches, docs, and priority session histories were already hydrated before completion. */
+  hydrated?: boolean
 }
 
 export interface UseDesktopRemoteMigrationOptions {
@@ -36,11 +45,20 @@ export function useDesktopRemoteMigration({ bridge, onCompleted }: UseDesktopRem
   const [error, setError] = useState('')
   const onCompletedRef = useRef(onCompleted)
   onCompletedRef.current = onCompleted
+  const busyRef = useRef(false)
+  const hydratingRef = useRef(false)
+  const aliveRef = useRef(true)
+
+  useEffect(() => {
+    aliveRef.current = true
+    return () => { aliveRef.current = false }
+  }, [])
 
   useEffect(() => {
     if (!bridge?.onMigrationProgress) return
     return bridge.onMigrationProgress((evt) => {
-      setProgress(evt)
+      if (hydratingRef.current) return
+      setProgress(mapBackendMigrationProgress(evt))
     })
   }, [bridge])
 
@@ -65,11 +83,13 @@ export function useDesktopRemoteMigration({ bridge, onCompleted }: UseDesktopRem
         openInspection(outcome.inspection)
         return { prompted: true }
       }
+      await hydrateHubAfterMigration({ hub: outcome.hub }).catch(() => undefined)
       const completed: MigrationCompletedResult = {
         hub: outcome.hub,
         url: input.url,
         ...(outcome.deviceId ? { deviceId: outcome.deviceId } : {}),
         ...(outcome.report !== undefined ? { report: outcome.report } : {}),
+        hydrated: true,
       }
       await onCompletedRef.current(completed)
       return { prompted: false, completed }
@@ -79,10 +99,12 @@ export function useDesktopRemoteMigration({ bridge, onCompleted }: UseDesktopRem
 
   const confirmPlan = useCallback(
     async (plan: MigrationPlan) => {
-      if (!bridge?.completeRemoteSwitch || !inspection || busy) return
+      if (!bridge?.completeRemoteSwitch || !inspection || busyRef.current) return
+      busyRef.current = true
+      hydratingRef.current = false
       setBusy(true)
       setError('')
-      setProgress({ pendingJoinId: inspection.pendingJoinId, step: 'export', percent: 10, messageKey: 'migration.progress.export' })
+      setProgress(initialMigrationProgress(inspection.pendingJoinId, plan.strategy, Boolean(inspection.alreadyConnected)))
       try {
         const res = await setupValue(
           bridge.completeRemoteSwitch({
@@ -90,16 +112,32 @@ export function useDesktopRemoteMigration({ bridge, onCompleted }: UseDesktopRem
             plan,
           }),
         )
+        hydratingRef.current = true
+        if (res.hub) {
+          await hydrateHubAfterMigration({
+            hub: res.hub,
+            pendingJoinId: inspection.pendingJoinId,
+            onProgress: (evt) => {
+              if (aliveRef.current) setProgress(evt)
+            },
+          })
+        }
         const completed: MigrationCompletedResult = {
           hub: res.hub,
           url: inspection.url,
           ...(res.deviceId ? { deviceId: res.deviceId } : {}),
           ...(res.report !== undefined ? { report: res.report } : {}),
+          ...(res.chiefSync ? { chiefSync: res.chiefSync } : {}),
+          ...(res.alreadyConnected ? { alreadyConnected: true } : {}),
+          hydrated: true,
         }
-        setInspection(null)
-        setProgress(null)
+        if (aliveRef.current) {
+          setInspection(null)
+          setProgress(null)
+        }
         await onCompletedRef.current(completed)
       } catch (e) {
+        if (!aliveRef.current) return
         const code = isApiError(e)
           ? e.code
           : e instanceof Error && /^E_[A-Z_]+$/.test(e.message)
@@ -107,14 +145,24 @@ export function useDesktopRemoteMigration({ bridge, onCompleted }: UseDesktopRem
             : 'E_NETWORK'
         setError(errText(t, code))
       } finally {
-        setBusy(false)
+        busyRef.current = false
+        hydratingRef.current = false
+        if (aliveRef.current) setBusy(false)
       }
     },
-    [bridge, inspection, busy, t],
+    [bridge, inspection, t],
   )
 
+  const clearLocal = useCallback(() => {
+    // Never close the migration modal prematurely while confirmPlan is finishing client hydration.
+    if (busyRef.current) return
+    setInspection(null)
+    setProgress(null)
+    setError('')
+  }, [])
+
   const cancel = useCallback(async () => {
-    if (busy) return
+    if (busyRef.current) return
     const pendingId = inspection?.pendingJoinId
     setInspection(null)
     setProgress(null)
@@ -122,7 +170,7 @@ export function useDesktopRemoteMigration({ bridge, onCompleted }: UseDesktopRem
     if (pendingId && bridge?.cancelPendingRemoteSwitch) {
       await bridge.cancelPendingRemoteSwitch({ pendingJoinId: pendingId }).catch(() => undefined)
     }
-  }, [bridge, inspection, busy])
+  }, [bridge, inspection])
 
   return {
     inspection,
@@ -134,5 +182,6 @@ export function useDesktopRemoteMigration({ bridge, onCompleted }: UseDesktopRem
     startRemoteConnect,
     confirmPlan,
     cancel,
+    clearLocal,
   }
 }

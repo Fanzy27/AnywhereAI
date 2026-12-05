@@ -239,6 +239,8 @@ export interface MigrationInspectionResult {
   url: string
   scenario: 'both_have_data' | 'local_only' | 'remote_only' | 'both_empty'
   needsChoice: boolean
+  /** True when Desktop is already connected to this remote server and only local-data migration choice remains pending. */
+  alreadyConnected?: boolean
   supportsMigrationApi: boolean
   localLive: boolean
   localSummary: HubDataSummary
@@ -293,9 +295,21 @@ export interface MigrationReport {
 }
 export interface MigrationProgressEvent {
   pendingJoinId: string
-  step: 'export' | 'apply' | 'assets' | 'switch' | 'connect' | 'model' | 'done'
+  step:
+    | 'export'
+    | 'apply'
+    | 'assets'
+    | 'switch'
+    | 'connect'
+    | 'relays'
+    | 'model'
+    | 'sync_hub'
+    | 'sync_docs'
+    | 'sync_sessions'
+    | 'done'
   percent: number
   messageKey: string
+  messageParams?: Record<string, string | number>
 }
 export interface VaultSyncState {
   state: string
@@ -354,6 +368,7 @@ export type BootstrapAgentEvent =
       type: 'migration_conflict_card'
       pendingJoinId: string
       url: string
+      alreadyConnected?: boolean
       inspection: MigrationInspectionResult
       clientCode?: string
       deepLink?: string
@@ -513,6 +528,7 @@ export interface SetupStatus {
   /** Public hub URL (remote mode target); absent in browser/local mode. */
   serverUrl?: string
   managedServer?: ManagedServerInfo
+  pendingMigration?: MigrationInspectionResult | null
   agents?: ScanAgent[]
   sshKeys?: string[]
   sshHosts?: SshHostEntry[]
@@ -551,14 +567,20 @@ export interface SetupBridge {
   joinRemote(input: { url: string; code: string; deviceName?: string; allowInsecureHttp?: boolean; modelPolicy?: ModelMigrationPolicy }): Promise<SetupResult<{ hub: HubConfig; deviceId: string }>>
   /** 切换至远程服务器前的只读数据对比探测（不中断本地模式，不提前启动 VaultReplica）。 */
   inspectMigration?(input: { url: string; code?: string; clientToken?: string; pairingCode?: string; deviceName?: string; allowInsecureHttp?: boolean }): Promise<SetupResult<MigrationInspectionResult>>
-  /** 按用户选择的迁移/冲突策略完成远程服务器切换。 */
-  completeRemoteSwitch?(input: { pendingJoinId: string; plan: MigrationPlan }): Promise<SetupResult<{ hub: HubConfig; deviceId?: string; report?: MigrationReport | null; chiefSync?: Record<string, unknown>; vaultBackupDir?: string }>>
-  /** 取消待执行的远程切换并回收临时配对设备。 */
-  cancelPendingRemoteSwitch?(input: { pendingJoinId: string }): Promise<SetupResult<{ canceled: true }>>
+  /** 立即连接至远程服务器；若本地存在历史数据则加密快照并持久化待解决迁移冲突。 */
+  connectRemoteWithMigrationCheck?(input: { url: string; code?: string; clientToken?: string; pairingCode?: string; deviceName?: string; allowInsecureHttp?: boolean; syncModelApi?: boolean }): Promise<SetupResult<{ hub: HubConfig; deviceId?: string; chiefSync?: Record<string, unknown>; vaultBackupDir?: string; pendingMigration?: MigrationInspectionResult | null }>>
+  /** 按用户选择的迁移/冲突策略完成远程服务器切换或提交已连接的待迁移冲突。 */
+  completeRemoteSwitch?(input: { pendingJoinId: string; plan: MigrationPlan }): Promise<SetupResult<{ hub: HubConfig; deviceId?: string; report?: MigrationReport | null; chiefSync?: Record<string, unknown>; vaultBackupDir?: string; alreadyConnected?: boolean }>>
+  /** 直接提交当前待处理的迁移策略。 */
+  resolvePendingMigration?(input: { pendingJoinId?: string; plan?: MigrationPlan } & Partial<MigrationPlan>): Promise<SetupResult<{ hub: HubConfig; deviceId?: string; report?: MigrationReport | null; chiefSync?: Record<string, unknown>; alreadyConnected?: boolean }>>
+  /** 取消待执行的远程切换并回收临时配对设备（已连接场景仅延后弹窗，不断开连接）。 */
+  cancelPendingRemoteSwitch?(input: { pendingJoinId: string }): Promise<SetupResult<{ canceled: boolean; deferred?: boolean; alreadyConnected?: boolean }>>
   /** 查询当前 VaultReplica 同步与冲突状态。 */
   vaultSyncStatus?(): Promise<SetupResult<VaultSyncState>>
   /** 订阅数据迁移实时进度。 */
   onMigrationProgress?(cb: (event: MigrationProgressEvent) => void): () => void
+  /** 订阅持久化待解决迁移冲突的变化（非空表示有待处理的本地数据迁移冲突，null 表示已解决）。 */
+  onPendingMigrationChanged?(cb: (pending: MigrationInspectionResult | null) => void): () => void
   /** 订阅 VaultReplica 同步状态变化。 */
   onVaultSyncState?(cb: (state: VaultSyncState) => void): () => void
   /** 只读探测远端服务器环境与将进行的变更（不修改服务器）。 */

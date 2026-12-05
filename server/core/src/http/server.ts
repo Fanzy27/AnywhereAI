@@ -642,20 +642,30 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
 
   app.get('/api/v1/agents', async (req) => {
     await clientAuth(req)
-    const [r, prefs] = await Promise.all([
+    const [r, prefs, orgSnap] = await Promise.all([
       hub.db.query<{ id: string; name: string; node_hello: { agents?: Record<string, unknown>[]; meta?: Record<string, unknown> } | null }>(`SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL`),
       hub.agentPreferences.listAll(),
+      hub.botOrg ? hub.botOrg.getOrgSnapshot().catch(() => undefined) : Promise.resolve(undefined),
     ])
     const prefByKey = new Map(prefs.map((p) => [`${p.deviceId}\u0000${p.agentId}`, p]))
+    const orgRoleById = new Map<string, string>()
+    for (const m of orgSnap?.members ?? []) {
+      const summary = m.summary?.trim() || m.roleLines?.[0]?.trim()
+      if (summary) orgRoleById.set(m.id, summary)
+    }
     return {
       agents: r.rows.flatMap((d) =>
         (d.node_hello?.agents ?? []).map((a) => {
           const aid = typeof a['id'] === 'string' ? a['id'] : ''
+          const kind = typeof a['kind'] === 'string' ? a['kind'] : ''
           const pref = aid ? prefByKey.get(`${d.id}\u0000${aid}`) : undefined
           const hasPref = Boolean(pref && (pref.permissionMode || pref.modeId || pref.model || pref.effort))
           const caps = a['capabilities'] && typeof a['capabilities'] === 'object' ? (a['capabilities'] as Partial<AgentCapabilities>) : undefined
+          const declaredRole = typeof a['role'] === 'string' && a['role'].trim() ? a['role'].trim() : undefined
+          const botRole = kind === 'server-bot' && aid ? (orgRoleById.get(aid) ?? declaredRole) : declaredRole
           return {
             ...a,
+            ...(botRole ? { role: botRole } : {}),
             delivery: deliveryCapabilitiesOf(caps),
             ...(pref?.permissionMode ? { defaultPermission: pref.permissionMode } : {}),
             ...(hasPref && pref ? {

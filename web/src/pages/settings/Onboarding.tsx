@@ -59,6 +59,7 @@ import { docSync } from '../../features/live/docSync'
 import { copyText, readClipboardText } from '../../lib/clipboard'
 import { AgentSetupChat, buildExternalAgentPrompt } from './AgentSetupChat'
 import { formatMigrationReportToast } from '../../lib/migration'
+import { isSameHubConfig } from '../../lib/migrationHydrate'
 import { MigrationConflictModal } from '../../features/devices/MigrationConflictModal'
 import { useDesktopRemoteMigration } from '../../features/devices/useDesktopRemoteMigration'
 import { ServerSetupGuide } from './ServerSetupGuide'
@@ -425,8 +426,10 @@ export default function Onboarding({
     bridge,
     onCompleted: async (res) => {
       const checked = await checkServer(res.hub)
-      docSync.reset()
-      setHub(checked.hub)
+      if (!res.hydrated || !isSameHubConfig(getHub(), checked.hub)) {
+        docSync.reset()
+        setHub(checked.hub)
+      }
       setToken(''); setCode(''); setJoinInput('')
       toast(formatMigrationReportToast(t, res.report), { tone: 'ok' })
       enterSetupStage('remote', checked, res.url)
@@ -1811,8 +1814,10 @@ export default function Onboarding({
         onConnected={async (nextHub, nextMode, nextRemoteUrl) => {
           try {
             const checked = await checkServer(nextHub)
-            docSync.reset()
-            setHub(checked.hub)
+            if (!isSameHubConfig(getHub(), checked.hub)) {
+              docSync.reset()
+              setHub(checked.hub)
+            }
             setMode(nextMode)
             setConnection(checked)
             const persistedUrl = nextMode === 'local'

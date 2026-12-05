@@ -180,3 +180,57 @@ export function selectWarmSessionIds(opts: {
   }
   return out
 }
+
+const GENERIC_BOT_ROLE_TOKENS: ReadonlySet<string> = new Set([
+  'bot',
+  'server-bot',
+  'super',
+  'super agent',
+  'chief',
+  'anywhereai bot',
+  'anywhereai super agent',
+  'anywhereai dsh',
+  'custom',
+  'assistant',
+  'project-bot',
+  '项目管家',
+  '自定义 bot',
+])
+
+const SYNTHETIC_RUNTIME_ROLE_RE = /\b(?:dsh|claude|codex|acp)\s+\d+\.\d+(?:\.\d+)?(?:-[a-z0-9.-]+)?\b/i
+
+/**
+ * Return a Bot's genuine human-readable duty/role text, or `''` if `raw` is empty, a generic platform marker,
+ * or a synthesized `<deviceName> <runtime> <version>` fallback string (e.g. `AnywhereAI Super Agent dsh 0.2.2-rc.1`).
+ */
+export function cleanBotDutyText(
+  raw: string | null | undefined,
+  agent?: Pick<Agent, 'deviceName' | 'runtime'>,
+): string {
+  const r = (raw ?? '').trim()
+  if (!r) return ''
+  const low = r.toLowerCase()
+  if (GENERIC_BOT_ROLE_TOKENS.has(low)) return ''
+  if (SYNTHETIC_RUNTIME_ROLE_RE.test(r)) return ''
+  const devName = (agent?.deviceName ?? '').trim().toLowerCase()
+  const rt = (agent?.runtime ?? '').trim().toLowerCase()
+  if (devName && (low === devName || (rt && low.startsWith(`${devName} ${rt}`)))) return ''
+  if (rt && (low === rt || low.startsWith(`${rt} `))) return ''
+  return r
+}
+
+const KNOWN_EFFORT_KEYS: ReadonlySet<string> = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+
+/** Localized label for a reasoning effort option (prefers i18n over vendor English names for standard levels). */
+export function formatEffortLabel(
+  effort: { id: string; name?: string },
+  t: (key: string) => string,
+): string {
+  const id = effort.id.trim().toLowerCase()
+  if (KNOWN_EFFORT_KEYS.has(id)) {
+    const key = `cx.effort.${id}`
+    const translated = t(key)
+    if (translated && translated !== key) return translated
+  }
+  return effort.name?.trim() || effort.id
+}

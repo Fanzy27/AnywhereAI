@@ -364,7 +364,7 @@ test('Bot sidebar and ServerModeDock SSR match WYSIWYG demo structure cleanly', 
           </I18nProvider>
         </StoreProvider>
       )
-      setHub({ url: 'https://<your-server>', token: 'tok_test_1234' })
+      setHub({ url: 'https://203.0.113.10', token: 'tok_test_1234' })
       let remoteDockHtml = ''
       try {
         remoteDockHtml = renderToStaticMarkup(
@@ -389,8 +389,8 @@ test('Bot sidebar and ServerModeDock SSR match WYSIWYG demo structure cleanly', 
   assert.ok(botsHtml.includes('~/data/AnywhereAI/platform'), 'Keeper row falls back to compact project root config when no reply preview exists')
   assert.ok(botsHtml.includes('data-bot-card="true"') && botsHtml.includes('chat-bot-tile is-chief'), 'Bot rows render enlarged icon-tile cards')
   assert.ok(botsHtml.includes('chat-bot-dot') && botsHtml.includes('chat-bot-progress-pill') && botsHtml.includes('项进展待看'), 'Bot cards show status dot and progress pill')
-  assert.ok(localDockHtml.includes('本机模式') && localDockHtml.includes('推荐升级') && localDockHtml.includes('部署服务器版') && localDockHtml.includes('获取你的 7×24 小时全设备助手'), 'Local ServerModeDock matches demo copy')
-  assert.ok(remoteDockHtml.includes('7×24 服务器版') && remoteDockHtml.includes('<your-server>') && remoteDockHtml.includes('管理'), 'Remote ServerModeDock renders clean non-truncating title + host + manage tag')
+  assert.ok(localDockHtml.includes('本地版') && localDockHtml.includes('推荐部署') && localDockHtml.includes('部署 7×24 服务器版') && localDockHtml.includes('合盖不掉线 · 手机与多电脑同步'), 'Local ServerModeDock matches demo copy')
+  assert.ok(remoteDockHtml.includes('7×24 服务器版') && remoteDockHtml.includes('203.0.113.10') && remoteDockHtml.includes('管理'), 'Remote ServerModeDock renders clean non-truncating title + host + manage tag')
 })
 
 test('BotInfoTab SSR renders concise Project/Bot metadata & Memory switcher cleanly, and sidebar CSS keeps blue strictly on active Send button', async () => {
@@ -452,4 +452,146 @@ test('BotInfoTab SSR renders concise Project/Bot metadata & Memory switcher clea
   const waAddBlock = chatCss.slice(chatCss.indexOf('.chat-wa-add-btn'), chatCss.indexOf('.chat-wa-body'))
   assert.equal(waAddBlock.includes('var(--accent)') || waAddBlock.includes('var(--info)'), false, 'Work Agents + 添加 button must not be blue')
   assert.ok(extCss.includes('.chat-submit.is-ready{background:linear-gradient(180deg,#3b82f6'), 'Active Send button uses tactile sapphire-blue gradient')
+})
+
+test('BotInfoTab hides synthetic runtime strings from role and renders interactive per-Bot model & effort switchers', async () => {
+  const mod = await loadInlineTsx<{
+    renderChief: () => string
+    renderCustom: () => string
+    mapChiefRole: () => string
+    cleanSynthetic: () => string
+  }>(`
+    import React from 'react'
+    import { renderToStaticMarkup } from 'react-dom/server'
+    import { BotInfoTab } from './src/features/inspector/BotInfoTab.tsx'
+    import { cleanBotDutyText } from './src/features/chat/botUi.ts'
+    import { mapAgent } from './src/lib/api/mappers.ts'
+    import { StoreProvider } from './src/lib/store.tsx'
+    import { I18nProvider } from './src/lib/i18n.tsx'
+
+    const catalog = {
+      agentId: 'chief',
+      models: [
+        {
+          id: 'deepseek-flash',
+          name: 'DeepSeek-V4.1-Flash',
+          efforts: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }, { id: 'max', name: 'Max' }],
+          defaultEffort: 'high',
+        },
+        {
+          id: 'deepseek-v4-pro',
+          name: 'DeepSeek-V4-Pro',
+          efforts: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }, { id: 'max', name: 'Max' }],
+          defaultEffort: 'high',
+        },
+      ],
+      model: 'deepseek-flash',
+      effort: 'high',
+      canSwitch: true,
+      source: 'runtime' as const,
+    }
+
+    export function mapChiefRole() {
+      const mapped = mapAgent({
+        id: 'chief',
+        deviceId: 'dev_srv',
+        deviceName: 'AnywhereAI Super Agent',
+        deviceOnline: true,
+        kind: 'super',
+        name: 'Anywhere',
+        state: 'ready',
+        engine: { runtime: 'dsh', version: '0.2.2-rc.1', model: 'deepseek-flash' },
+      })
+      return mapped.role
+    }
+
+    export function cleanSynthetic() {
+      return cleanBotDutyText('AnywhereAI Super Agent dsh 0.2.2-rc.1', { deviceName: 'AnywhereAI Super Agent', runtime: 'dsh' })
+    }
+
+    export function renderChief() {
+      const chiefAgent = {
+        id: 'dev_srv:chief',
+        name: 'Anywhere',
+        role: 'AnywhereAI Super Agent dsh 0.2.2-rc.1',
+        kind: 'super',
+        deviceId: 'dev_srv',
+        deviceName: 'AnywhereAI Super Agent',
+        runtime: 'dsh',
+        state: 'idle',
+        model: 'deepseek-flash',
+        tokensToday: 0,
+        docScope: { read: '*', write: '*' },
+      }
+      return renderToStaticMarkup(
+        <StoreProvider>
+          <I18nProvider lang="zh">
+            <BotInfoTab
+              ctx={{
+                agent: chiefAgent as never,
+                isChief: true,
+                modelConfig: {
+                  model: 'deepseek-flash',
+                  effort: 'high',
+                  catalog,
+                  canSwitch: true,
+                  onConfigure: () => {},
+                },
+              }}
+              go={() => {}}
+            />
+          </I18nProvider>
+        </StoreProvider>
+      )
+    }
+
+    export function renderCustom() {
+      const customAgent = {
+        id: 'dev_srv:bot_lit',
+        name: '论文助手',
+        role: '负责文献检索与论文精读',
+        kind: 'server-bot',
+        deviceId: 'dev_srv',
+        deviceName: 'AnywhereAI Super Agent',
+        runtime: 'dsh',
+        state: 'idle',
+        model: 'deepseek-v4-pro',
+        tokensToday: 0,
+        docScope: { read: '*', write: '*' },
+      }
+      return renderToStaticMarkup(
+        <StoreProvider>
+          <I18nProvider lang="zh">
+            <BotInfoTab
+              ctx={{
+                agent: customAgent as never,
+                isChief: false,
+                modelConfig: {
+                  model: 'deepseek-v4-pro',
+                  effort: 'max',
+                  catalog: { ...catalog, agentId: 'bot_lit', model: 'deepseek-v4-pro', effort: 'max' },
+                  canSwitch: true,
+                  onConfigure: () => {},
+                },
+              }}
+              go={() => {}}
+            />
+          </I18nProvider>
+        </StoreProvider>
+      )
+    }
+  `)
+
+  assert.equal(mod.mapChiefRole(), '', 'mapAgent must not synthesize runtime string into Bot role')
+  assert.equal(mod.cleanSynthetic(), '', 'cleanBotDutyText filters out synthetic runtime version string')
+
+  const chiefHtml = mod.renderChief()
+  assert.equal(chiefHtml.includes('AnywhereAI Super Agent dsh 0.2.2-rc.1'), false, 'synthetic runtime string never leaks into Chief role')
+  assert.ok(chiefHtml.includes('个人总管 · 统筹全部项目、派活执行与日常事务'), 'Chief shows real human-readable duty')
+  assert.ok(chiefHtml.includes('data-testid="botinfo-model-field"') && chiefHtml.includes('DeepSeek-V4.1-Flash'), 'Chief renders switchable model picker')
+  assert.ok(chiefHtml.includes('data-testid="botinfo-effort-field"') && chiefHtml.includes('思考强度') && chiefHtml.includes('高'), 'Chief renders localized Chinese thinking effort picker')
+
+  const customHtml = mod.renderCustom()
+  assert.ok(customHtml.includes('负责文献检索与论文精读'), 'Custom Bot displays its genuine duty')
+  assert.ok(customHtml.includes('DeepSeek-V4-Pro') && customHtml.includes('最大'), 'Custom Bot renders its own independent model and effort')
 })

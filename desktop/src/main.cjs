@@ -868,6 +868,9 @@ function startDesktopShell() {
     onMigrationProgress: (evt) => {
       try { win?.webContents?.send('aa:setup:migration-progress', evt) } catch { /* window closed */ }
     },
+    onPendingMigrationChanged: (evt) => {
+      try { win?.webContents?.send('aa:setup:pending-migration-changed', evt) } catch { /* window closed */ }
+    },
     onVaultSyncState: (evt) => {
       try { win?.webContents?.send('aa:setup:vault-sync-state', evt) } catch { /* window closed */ }
     },
@@ -965,7 +968,7 @@ function startDesktopShell() {
       return out
     },
   })
-  for (const method of ['status', 'disconnect', 'startLocal', 'connectRemote', 'scanAgents', 'scanSshHosts', 'configureModel', 'syncModelToServer', 'listModels', 'enableAgents', 'openAssistant', 'disconnectAgent', 'joinRemote', 'inspectMigration', 'completeRemoteSwitch', 'cancelPendingRemoteSwitch', 'vaultSyncStatus', 'probeServer', 'provisionServer', 'listCustomAcp', 'saveCustomAcp', 'deleteCustomAcp', 'getInteropPrefs', 'setInteropPrefs']) {
+  for (const method of ['status', 'disconnect', 'startLocal', 'connectRemote', 'scanAgents', 'scanSshHosts', 'configureModel', 'syncModelToServer', 'listModels', 'enableAgents', 'openAssistant', 'disconnectAgent', 'joinRemote', 'inspectMigration', 'connectRemoteWithMigrationCheck', 'completeRemoteSwitch', 'resolvePendingMigration', 'cancelPendingRemoteSwitch', 'vaultSyncStatus', 'probeServer', 'provisionServer', 'listCustomAcp', 'saveCustomAcp', 'deleteCustomAcp', 'getInteropPrefs', 'setInteropPrefs']) {
     ipcMain.handle('aa:setup:' + method, async (e, input) => {
       trusted(e)
       try {

@@ -1,6 +1,14 @@
 /* Local -> Remote Server Data & Chief Migration Choice Modal.
  * Pure semantic design tokens (zero hardcoded colors/rgba) so light, warm-paper, and dark themes match. */
 
+/* Stack above SetupAgentModal / Onboarding assistant backdrops (z-index: 90) and below Toasts (z-index: 95). */
+.scrim.mig-overlay-scrim {
+  z-index: 92;
+}
+:is(.modal, .sheet).mig-overlay-dialog {
+  z-index: 93;
+}
+
 .mig-root {
   display: flex;
   flex-direction: column;
@@ -338,19 +346,54 @@
 .mig-progress-box {
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  padding: 10px 12px;
+  gap: 8px;
+  padding: 11px 13px;
   border-radius: 10px;
   border: 1px solid var(--line);
   background: var(--surface-2);
+}
+
+.mig-progress-box.is-done {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--line));
 }
 
 .mig-progress-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 12px;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.mig-progress-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-weight: 500;
+}
+
+.mig-progress-pct {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
   color: var(--text-2);
+}
+
+.mig-progress-spin {
+  flex: none;
+  color: var(--accent);
+  animation: migSpin 0.9s linear infinite;
+}
+
+.mig-progress-icon-ok {
+  flex: none;
+  color: var(--ok);
+}
+
+@keyframes migSpin {
+  to { transform: rotate(360deg); }
 }
 
 .mig-footer {

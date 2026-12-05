@@ -2830,15 +2830,25 @@ button.settings-dev-head:hover { background: var(--surface-2); }
 .server-progress-box.is-done .server-progress-fill {
   background: var(--ok, #266b44);
 }
-.server-progress-box.is-paused,
+.server-progress-box.is-paused {
+  border-color: var(--line);
+  background: var(--surface-2);
+}
+.server-progress-box.is-paused svg {
+  color: var(--text-3);
+}
+.server-progress-box.is-paused .bs-progress-label {
+  color: var(--text-2);
+}
+.server-progress-box.is-paused .server-progress-fill {
+  background: var(--text-3);
+}
 .server-progress-box.is-error {
   border-color: color-mix(in srgb, var(--warn, #b45309) 42%, var(--line));
 }
-.server-progress-box.is-paused svg,
 .server-progress-box.is-error svg {
   color: var(--warn, #b45309);
 }
-.server-progress-box.is-paused .server-progress-fill,
 .server-progress-box.is-error .server-progress-fill {
   background: var(--warn, #b45309);
 }

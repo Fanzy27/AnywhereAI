@@ -27,6 +27,7 @@ import { useBreakpoint, useMedia } from '../../lib/router'
 import { useStore } from '../../lib/store'
 import { EFFORTS, PERMISSIONS, ENGINES, PLATFORM_ENGINE, type Effort, type PermissionMode } from '../../lib/agentAdapter'
 import { effortOf, effortsOf, type AgentCatalog } from '../../lib/api/catalog'
+import { formatEffortLabel } from './botUi'
 import {
   compressImageIfNeeded,
   extractFilesFromDataTransfer,
@@ -1202,7 +1203,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const efforts = effortsOf(catalog, liveModel).filter((x) => !!x.id)
   const effortValue = effortOf(catalog, liveModel)
   const canSwitch = catalog?.canSwitch ?? true
-  const effortLabel = (x: { id: string; name?: string }) => x.name ?? ((EFFORTS as string[]).includes(x.id) ? t(`cx.effort.${x.id}`) : x.id)
+  const effortLabel = (x: { id: string; name?: string }) => formatEffortLabel(x, t)
   const modelSelect = runtime && catalog && catalog.models.length > 0 ? (
     <SelectField
       variant="inline"

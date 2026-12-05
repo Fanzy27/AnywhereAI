@@ -12,6 +12,7 @@ import { useStore } from './lib/store'
 import { subscribeWorkerDrawer } from './lib/api/reports'
 import { isNativeApp, kind } from './lib/native'
 import { subscribePendingConnectCode } from './lib/api/join'
+import { PendingMigrationHost } from './features/devices/PendingMigrationHost'
 
 const FirstRun = lazy(() => import('./pages/settings/Onboarding'))
 const MobileFirstRun = lazy(() => import('./pages/settings/MobileOnboarding').then((m) => ({ default: m.MobileOnboarding })))
@@ -146,7 +147,7 @@ export function App() {
     const phoneShell = typeof window !== 'undefined' && (Boolean(window.Capacitor?.isNativePlatform?.()) || (typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) && !window.aaNative))
     if (phoneShell) return <><Suspense fallback={<div className="first-run-paused" aria-busy="true">AnywhereAI</div>}><MobileFirstRun go={go} /></Suspense><OnboardingToasts /></>
     if (setupPaused) return <div className="first-run-paused"><h1>{t('first.paused')}</h1><p>{t('first.paused.sub')}</p><Button variant="primary" onClick={() => setSetupPaused(false)}>{t('first.continue')}</Button></div>
-    return <><Suspense fallback={<div className="first-run-paused" aria-busy="true">AnywhereAI</div>}><FirstRun go={go} onPause={() => setSetupPaused(true)} /></Suspense><OnboardingToasts /></>
+    return <><Suspense fallback={<div className="first-run-paused" aria-busy="true">AnywhereAI</div>}><FirstRun go={go} onPause={() => setSetupPaused(true)} /></Suspense><PendingMigrationHost /><OnboardingToasts /></>
   }
   return (
     <>
@@ -155,6 +156,7 @@ export function App() {
           <PageSlot key={slot.key} slot={slot} active={slot.page === route.page} routeParam={route.param} go={go} />
         ))}
       </Shell>
+      <PendingMigrationHost />
       <ReportWorkerDrawerHost go={go} />
     </>
   )

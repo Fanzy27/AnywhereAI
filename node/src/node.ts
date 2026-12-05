@@ -110,7 +110,7 @@ export interface TerminalController {
   closeAll(): Promise<void>
 }
 
-export interface AgentEntry { id: string; adapter: AgentAdapter; name?: string; kind?: string; model?: string; loginHint?: string; defaultPermission?: 'read' | 'write' | 'full'; /** Server runtimes can emit independently of user sends. Restore their observer on startup. */ eagerResume?: boolean }
+export interface AgentEntry { id: string; adapter: AgentAdapter; name?: string; role?: string; kind?: string; model?: string; loginHint?: string; defaultPermission?: 'read' | 'write' | 'full'; /** Server runtimes can emit independently of user sends. Restore their observer on startup. */ eagerResume?: boolean }
 
 export interface DeviceTool { decl: ToolDecl; run: (args: Record<string, unknown>) => Promise<unknown> }
 
@@ -129,7 +129,7 @@ export interface DeviceBotHost {
     color?: string
     projectMeta?: ParamsOf<'node.bot.create'>['projectMeta']
   }): Promise<{
-    agent: { id: string; name: string; kind: string; model?: string; eagerResume?: boolean; adapter: AgentAdapter }
+    agent: { id: string; name: string; role?: string; kind: string; model?: string; eagerResume?: boolean; adapter: AgentAdapter }
   }>
   /** Remove one Bot from the runtime (its conversations are the hub's timeline, archived by the hub). */
   delete?(input: { agentId: string }): Promise<{ deleted: boolean }>
@@ -557,6 +557,7 @@ export class DeviceNode {
     const loginHint = defaultLoginHintForAgent(a)
     return {
       id: a.id, kind: a.kind ?? 'cli', name: a.name ?? a.id,
+      ...(a.role ? { role: a.role } : {}),
       engine: { runtime: a.adapter.kind, ...(engineModel ? { model: engineModel } : {}), ...('version' in d && d.version ? { version: d.version } : {}) },
       state: d.found ? (d.signedIn === 'no' ? 'needs_login' : 'ready') : 'unavailable',
       ...(loginHint ? { loginHint } : {}),
@@ -805,7 +806,20 @@ export class DeviceNode {
           const prev = prevById.get(a.id)
           if (prev && !(opts.onlyIds?.has(a.id))) {
             const nextName = a.name ?? a.id
-            return prev.name === nextName ? prev : { ...prev, name: nextName }
+            const nextRole = a.role
+            const nextModel = a.model !== undefined ? a.model : prev.engine.model
+            const nameChanged = prev.name !== nextName
+            const roleChanged = prev.role !== nextRole
+            const modelChanged = a.model !== undefined && prev.engine.model !== nextModel
+            if (!nameChanged && !roleChanged && !modelChanged) return prev
+            const updated: AgentDecl = {
+              ...prev,
+              name: nextName,
+              ...(modelChanged ? { engine: { ...prev.engine, model: nextModel } } : {}),
+            }
+            if (nextRole) updated.role = nextRole
+            else delete updated.role
+            return updated
           }
           return this.declareAgent(a)
         }),
@@ -1932,6 +1946,20 @@ export class DeviceNode {
     }
     this.catalogCache.delete(agentId)
     writeFileAtomic(this.appliedPrefsFile, JSON.stringify({ version: 1, applied: Object.fromEntries(this.applied) }))
+    if (nextModel !== undefined) {
+      let declChanged = false
+      this.agentDecls = this.agentDecls.map((d) => {
+        if (d.id !== agentId || d.engine.model === nextModel) return d
+        declChanged = true
+        return { ...d, engine: { ...d.engine, model: nextModel } }
+      })
+      if (declChanged) {
+        this.revision++
+        if (this.link.state() === 'online') {
+          void this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
+        }
+      }
+    }
   }
 
   // ── lifecycle ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -3354,6 +3382,7 @@ export class DeviceNode {
       if (this.o.agents.some((a) => a.id === created.agent.id)) throw new ProtocolError('E_CONFLICT', 'an agent with this id already exists', { agentId: created.agent.id } as never)
       this.o.agents.push({
         id: created.agent.id, adapter: created.agent.adapter, name: created.agent.name, kind: created.agent.kind,
+        ...(created.agent.role !== undefined ? { role: created.agent.role } : {}),
         ...(created.agent.model !== undefined ? { model: created.agent.model } : {}),
         ...(created.agent.eagerResume !== undefined ? { eagerResume: created.agent.eagerResume } : {}),
       })

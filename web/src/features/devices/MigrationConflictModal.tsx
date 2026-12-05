@@ -4,8 +4,8 @@
  * explains why Chief live timelines are archived + memory-handed-off rather than stitched,
  * and lets the user choose strategy, document conflict handling, Chief handoff, and model policy.
  */
-import { useEffect, useState, type JSX } from 'react'
-import { AlertTriangle, Bot, Cloud, FileText, Laptop, ShieldAlert, Sliders } from 'lucide-react'
+import { useEffect, useRef, useState, type JSX } from 'react'
+import { AlertTriangle, Bot, CheckCircle2, Cloud, FileText, Laptop, Loader2, ShieldAlert, Sliders } from 'lucide-react'
 import { Button, Overlay, Pill, Progress } from '../../ui'
 import { useT } from '../../lib/i18n'
 import type {
@@ -69,6 +69,7 @@ export function MigrationConflictModal({
   const [modelPolicy, setModelPolicy] = useState<ModelMigrationPolicy>('if_unconfigured')
   const [categories, setCategories] = useState<MigrationCategories>({ ...ALL_MIGRATION_CATEGORIES })
   const [overrideConfirmed, setOverrideConfirmed] = useState(false)
+  const progressBoxRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     if (!inspection) return
@@ -80,6 +81,12 @@ export function MigrationConflictModal({
     setCategories(def.categories ? { ...def.categories } : { ...ALL_MIGRATION_CATEGORIES })
     setOverrideConfirmed(false)
   }, [inspection?.pendingJoinId])
+
+  useEffect(() => {
+    if (busy) {
+      progressBoxRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
+    }
+  }, [busy])
 
   if (!open || !inspection) return null
 
@@ -135,6 +142,8 @@ export function MigrationConflictModal({
       onClose={() => { if (!busy) void onCancel() }}
       title={t(isConflictScenario ? 'migration.modal.titleConflict' : 'migration.modal.titleLocalOnly')}
       wide
+      className="mig-overlay-dialog"
+      scrimClassName="mig-overlay-scrim"
     >
       <div className="mig-root" data-testid="migration-conflict-modal" data-scenario={scenario}>
         <p className="mig-lead">
@@ -523,16 +532,34 @@ export function MigrationConflictModal({
           )}
         </div>
 
-        {/* Live progress during migration */}
-        {busy && (
-          <div className="mig-progress-box" data-testid="migration-progress">
-            <div className="mig-progress-head">
-              <span>{t(progress?.messageKey || 'migration.progress.export')}</span>
-              <span>{progress?.percent ?? 15}%</span>
+        {/* Live progress during migration & client sync */}
+        {busy && (() => {
+          const pct = Math.max(0, Math.min(100, Math.round(progress?.percent ?? 15)))
+          const done = pct >= 100
+          return (
+            <div
+              ref={progressBoxRef}
+              className={`mig-progress-box${done ? ' is-done' : ''}`}
+              role="status"
+              aria-live="polite"
+              data-testid="migration-progress"
+              data-step={progress?.step ?? 'export'}
+            >
+              <div className="mig-progress-head">
+                <span className="mig-progress-label">
+                  {done ? (
+                    <CheckCircle2 size={14} className="mig-progress-icon-ok" aria-hidden />
+                  ) : (
+                    <Loader2 size={14} className="mig-progress-spin" aria-hidden />
+                  )}
+                  <span>{t(progress?.messageKey || 'migration.progress.export', progress?.messageParams)}</span>
+                </span>
+                <span className="mig-progress-pct">{pct}%</span>
+              </div>
+              <Progress value={pct / 100} tone={done ? 'ok' : undefined} />
             </div>
-            <Progress value={progress?.percent ?? 15} />
-          </div>
-        )}
+          )
+        })()}
 
         {error && (
           <p className="settings-err" role="alert" style={{ margin: 0 }}>
@@ -544,7 +571,7 @@ export function MigrationConflictModal({
           <span className="mig-footer-note">{t('migration.footer.localSafeNote')}</span>
           <div className="mig-footer-actions">
             <Button variant="ghost" size="sm" disabled={busy} onClick={() => void onCancel()}>
-              {t('common.cancel')}
+              {inspection.alreadyConnected ? t('migration.action.decideLater') : t('common.cancel')}
             </Button>
             <Button
               variant={strategy === 'local_override' ? 'danger' : 'primary'}

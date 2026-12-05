@@ -277,3 +277,51 @@ test('ensureDeviceSession reopens a lost worker session AS a worker, never as th
     assert.notEqual(mainSessionId, workerId)
   } finally { host.device.handlers.delete('node.session.send') }
 })
+
+test('per-Bot model/effort config stays independent, invalidates cached catalog, and /agents returns real Bot role', async () => {
+  host.nextBotId = 'bot-cfg-a'
+  const a = await env.http('POST', '/api/v1/bots', {
+    body: { name: 'Model Bot A', role: '文献检索与综述', model: 'm1', effort: 'low' },
+  })
+  assert.equal(a.status, 201, JSON.stringify(a.body))
+  assert.equal(a.body.session.model, 'm1')
+  assert.equal(a.body.session.effort, 'low')
+
+  host.nextBotId = 'bot-cfg-b'
+  const b = await env.http('POST', '/api/v1/bots', {
+    body: { name: 'Model Bot B', role: '代码与架构评审', model: 'm2', effort: 'high' },
+  })
+  assert.equal(b.status, 201, JSON.stringify(b.body))
+  assert.equal(b.body.session.model, 'm2')
+  assert.equal(b.body.session.effort, 'high')
+
+  // Warm the Hub catalog cache for bot-cfg-a, then switch its model/effort via PATCH /sessions/:id.
+  const catCountBefore = host.catalogs.length
+  const cat1 = await env.http('GET', `/api/v1/agents/bot-cfg-a/catalog`, { query: { deviceId: host.deviceId } })
+  assert.equal(cat1.status, 200)
+  assert.equal(host.catalogs.length, catCountBefore + 1)
+
+  const patchA = await env.http('PATCH', `/api/v1/sessions/${a.body.session.id}`, {
+    body: { model: 'm2', effort: 'max' },
+  })
+  assert.equal(patchA.status, 200, JSON.stringify(patchA.body))
+  assert.equal(patchA.body.session.model, 'm2')
+  assert.equal(patchA.body.session.effort, 'max')
+
+  // Cache for bot-cfg-a must be invalidated immediately so the next catalog read queries the device fresh.
+  const cat2 = await env.http('GET', `/api/v1/agents/bot-cfg-a/catalog`, { query: { deviceId: host.deviceId } })
+  assert.equal(cat2.status, 200)
+  assert.equal(host.catalogs.length, catCountBefore + 2, 'PATCH session model/effort must invalidate Hub catalog cache')
+
+  // Verify /agents reports each Bot's own persisted preferences AND genuine Bot role (not empty/runtime fallback).
+  const agentsRes = await env.http('GET', '/api/v1/agents')
+  assert.equal(agentsRes.status, 200)
+  const agentA = agentsRes.body.agents.find((x: any) => x.id === 'bot-cfg-a')
+  const agentB = agentsRes.body.agents.find((x: any) => x.id === 'bot-cfg-b')
+  assert.equal(agentA?.preferences?.model, 'm2')
+  assert.equal(agentA?.preferences?.effort, 'max')
+  assert.equal(agentB?.preferences?.model, 'm2')
+  assert.equal(agentB?.preferences?.effort, 'high', 'changing Bot A must not affect Bot B effort')
+  assert.equal(agentA?.role, '文献检索与综述')
+  assert.equal(agentB?.role, '代码与架构评审')
+})

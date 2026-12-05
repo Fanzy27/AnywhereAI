@@ -44,7 +44,7 @@ import {
   type ServerProvisionResult,
   type SshHostEntry,
 } from '../../lib/setup'
-import { setHub, useHub, type HubConfig } from '../../lib/api'
+import { getHub, setHub, useHub, type HubConfig } from '../../lib/api'
 import { errText } from '../../features/live/errors'
 import { CHIEF_SESSION, prefillDraft } from '../../features/chat/prefill'
 import { ServerSetupGuide } from './ServerSetupGuide'
@@ -52,6 +52,7 @@ import { QuickApiModal } from './QuickApiModal'
 import { SetupAgentModal } from './SetupAgentModal'
 import type { BootstrapAgentMode } from '../../lib/setup'
 import { formatMigrationReportToast } from '../../lib/migration'
+import { isSameHubConfig } from '../../lib/migrationHydrate'
 import { MigrationConflictModal } from '../../features/devices/MigrationConflictModal'
 import { useDesktopRemoteMigration } from '../../features/devices/useDesktopRemoteMigration'
 
@@ -475,7 +476,9 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
     bridge,
     onCompleted: async (res) => {
       const checked = await checkServer(res.hub)
-      setHub(checked.hub)
+      if (!res.hydrated || !isSameHubConfig(getHub(), checked.hub)) {
+        setHub(checked.hub)
+      }
       setVerifiedInfo({
         url: res.url,
         devices: checked.devices,
@@ -669,7 +672,9 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
         onConnected={async (nextHub) => {
           try {
             const checked = await checkServer(nextHub)
-            setHub(checked.hub)
+            if (!isSameHubConfig(getHub(), checked.hub)) {
+              setHub(checked.hub)
+            }
             setVerifiedInfo({
               url: checked.hub.url,
               devices: checked.devices,

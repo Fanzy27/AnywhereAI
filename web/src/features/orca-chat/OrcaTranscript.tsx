@@ -627,7 +627,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   const railTimer = useRef<number | null>(null)
 
   const [collapsedTurns, setCollapsedTurns] = useState<Set<number>>(() => new Set())
-  const [expandedTurns, setExpandedTurns] = useState<Set<number>>(() => new Set())
+  const [expandedTurns, setExpandedTurns] = useState<Set<string>>(() => new Set())
   const prevCount = useRef(nodes.length)
   const prevFirstId = useRef<string | undefined>(nodes[0]?.id)
   const prevLastId = useRef<string | undefined>(nodes[nodes.length - 1]?.id)
@@ -803,20 +803,6 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   const turnsRef = useRef(turns); turnsRef.current = turns
   const chiefRef = useRef(chiefSession); chiefRef.current = chiefSession
   const turnKey = (turn: number): number => turns[turn]?.startedAt ?? -turn
-  // Bot sessions (`chiefSession`): work process drawers stay collapsed by default BOTH while running and after completion;
-  // clicking the drawer header expands/collapses on demand. Non-Bot Work Agents keep their own `collapsedTurns` behavior untouched.
-  const isTurnCollapsed = (turn: number): boolean =>
-    chiefSession ? !expandedTurns.has(turnKey(turn)) : collapsedTurns.has(turnKey(turn))
-
-  const toggleTurn = useCallback((turn: number): void => {
-    const curTurns = turnsRef.current
-    const k = curTurns[turn]?.startedAt ?? -turn
-    if (chiefRef.current) {
-      setExpandedTurns((prev) => { const next = new Set(prev); next.has(k) ? next.delete(k) : next.add(k); return next })
-    } else {
-      setCollapsedTurns((prev) => { const next = new Set(prev); next.has(k) ? next.delete(k) : next.add(k); return next })
-    }
-  }, [])
 
   const showPendingBubble = Boolean(pendingSend && (pendingSend.showBubble ?? true))
   const showPendingHeader = Boolean(pendingSend && (pendingSend.showHeader ?? !running))
@@ -839,6 +825,36 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     }
     return map
   }, [blocks, turns, running, showPendingHeader, pendingTurn])
+
+  // Bot sessions (`chiefSession`): key drawer expansion by each turn's permanent first block key so expanding mid-turn
+  // stays open across turn completion and later sends (even when optimistic `sendMark.at` clamping releases on older turns).
+  const botTurnAnchors = useMemo(() => {
+    const map = new Map<number, string>()
+    if (!chiefSession) return map
+    for (const [b, tNo] of headers) {
+      if (!map.has(tNo)) map.set(tNo, b.key)
+    }
+    return map
+  }, [chiefSession, headers])
+  const botTurnAnchorsRef = useRef(botTurnAnchors); botTurnAnchorsRef.current = botTurnAnchors
+  // Bot sessions (`chiefSession`): work process drawers stay collapsed by default BOTH while running and after completion;
+  // clicking the drawer header expands/collapses on demand. Non-Bot Work Agents keep their own `collapsedTurns` behavior untouched.
+  const isTurnCollapsed = (turn: number): boolean => {
+    if (!chiefSession) return collapsedTurns.has(turnKey(turn))
+    const k = botTurnAnchors.get(turn) ?? String(turns[turn]?.startedAt ?? -turn)
+    return !expandedTurns.has(k)
+  }
+
+  const toggleTurn = useCallback((turn: number): void => {
+    const curTurns = turnsRef.current
+    if (chiefRef.current) {
+      const k = botTurnAnchorsRef.current.get(turn) ?? String(curTurns[turn]?.startedAt ?? -turn)
+      setExpandedTurns((prev) => { const next = new Set(prev); next.has(k) ? next.delete(k) : next.add(k); return next })
+    } else {
+      const k = curTurns[turn]?.startedAt ?? -turn
+      setCollapsedTurns((prev) => { const next = new Set(prev); next.has(k) ? next.delete(k) : next.add(k); return next })
+    }
+  }, [])
 
   // Super Agent: each turn stays in one bubble (process header + reply together); only turnless assistant rows split on a long pause.
   const renderGroups = useMemo(() => {
@@ -878,6 +894,13 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     }
     return -1
   }, [showPendingHeader, pendingTurn, renderGroups, headers])
+
+  // Bot sessions (`chiefSession`): hand off from the non-interactive optimistic `<PendingWorkHeader>` straight to
+  // `.cx-bot-turn`'s interactive Plan B drawer header as soon as the live turn produces its first block (so live
+  // step headlines + expandable drawer chevron work immediately mid-turn, while preserving `sendMark.at` timer).
+  const botTakesOverPendingHeader = chiefSession
+    && pendingHeaderGroupIndex >= 0
+    && turnOfBlock(renderGroups[pendingHeaderGroupIndex]![0]!) !== undefined
 
   const lastBlock = blocks[blocks.length - 1]
 
@@ -1595,8 +1618,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       const h = headers.get(b)
       if (h !== undefined) { rawHTurn = h; break }
     }
-    const suppressPendingHeader = showPendingHeader && pendingTurn !== undefined && gi === pendingHeaderGroupIndex && rawHTurn === pendingTurn
-    const hTurn = suppressPendingHeader ? undefined : rawHTurn
+    const hTurn = rawHTurn
     const turnMeta = (rawHTurn !== undefined ? turns[rawHTurn] : undefined) ?? turns[turn]
     const collapsed = isTurnCollapsed(turn)
 
@@ -1726,7 +1748,8 @@ export const OrcaTranscript = memo(function OrcaTranscript({
 
   // Render ONE unified `.chat-msgs` child list so `<PendingWorkHeader>` keeps the exact same parent, key, and DOM
   // node across draft loading → user echo → turn start → first live output (zero unmount, zero spinner/timer reset).
-  const pendingHeaderEl = showPendingHeader && pendingSend ? (
+  // For Bot sessions, hand off to `.cx-bot-turn`'s interactive drawer header once turn blocks arrive (`botTakesOverPendingHeader`).
+  const pendingHeaderEl = showPendingHeader && pendingSend && !botTakesOverPendingHeader ? (
     <PendingWorkHeader
       key={`pending-work:${pendingSend.at}`}
       at={pendingSend.at}

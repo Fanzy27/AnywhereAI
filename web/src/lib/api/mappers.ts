@@ -120,7 +120,9 @@ export function deriveAgentDelivery(a: Pick<HubAgent, 'capabilities' | 'delivery
 export function mapAgent(a: HubAgent): Agent {
   const rt = a.engine?.runtime ?? 'agent'
   const kind: Agent['kind'] = a.kind === 'device-bot' ? 'device-bot' : a.kind === 'external' ? 'external' : a.kind === 'server-bot' ? 'server-bot' : a.kind === 'super' ? 'super' : 'cli'
-  const fallbackRole = [a.deviceName, rt, a.engine?.version].filter(Boolean).join(' ')
+  // Bots show their genuine duty/role (never a synthesized `<deviceName> <runtime> <version>` string).
+  const isBotKind = kind === 'super' || kind === 'server-bot'
+  const fallbackRole = isBotKind ? '' : [a.deviceName, rt, a.engine?.version].filter(Boolean).join(' ')
   const preferences = parseAgentPreferences(a.preferences)
   const defaultPermission = preferences?.permissionMode ?? a.defaultPermission
   const delivery = (a.delivery || a.capabilities) ? deriveAgentDelivery(a) : undefined

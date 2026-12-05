@@ -88,6 +88,8 @@ export interface Prefs {
   onboardingDone: boolean
   /** Whether the post-setup starter checklist / guide has been completed or dismissed. */
   guideDone: boolean
+  /** Whether the user has opened the bottom-left local ServerModeDock overlay once (collapses it into a 1-line strip). */
+  serverDockSeen: boolean
   /** Lightweight progress flags for the non-blocking Chief starter checklist. */
   starterSteps: {
     chat?: boolean
@@ -168,6 +170,7 @@ export const defaults: Prefs = {
   archiveCleared: false,
   onboardingDone: false,
   guideDone: false,
+  serverDockSeen: false,
   starterSteps: {},
   setup: {
     version: 4,
@@ -217,6 +220,7 @@ const load = (): Prefs => {
     const raw = JSON.parse(readPrefs() || '{}') as Partial<Prefs>
     const p = { ...defaults, ...raw } as Prefs
     p.guideDone = typeof raw.guideDone === 'boolean' ? raw.guideDone : Boolean(p.onboardingDone)
+    p.serverDockSeen = typeof raw.serverDockSeen === 'boolean' ? raw.serverDockSeen : false
     p.starterSteps = migrateStarterSteps(raw.starterSteps)
     p.setup = { ...defaults.setup, ...p.setup }
     if (!Number.isInteger(p.setup.step) || p.setup.step < 1 || p.setup.step > 6) p.setup.step = 1

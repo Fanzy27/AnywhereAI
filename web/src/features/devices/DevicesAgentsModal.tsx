@@ -94,6 +94,8 @@ export interface DeviceWorkAgentGroup {
   device: Device
   isLocal: boolean
   isSshRelay: boolean
+  sshHost?: string
+  sshUser?: string
   sshLabel?: string
   relay?: SshRelayStatus
   agents: Agent[]
@@ -156,6 +158,8 @@ export function buildDeviceWorkAgentGroups(opts: {
       device: d,
       isLocal: Boolean(opts.localDeviceId && d.id === opts.localDeviceId),
       isSshRelay,
+      sshHost,
+      sshUser,
       sshLabel,
       relay,
       agents: devAgents,
@@ -214,6 +218,7 @@ function DevicesAgentsModalBody({
   const [scanning, setScanning] = useState(false)
   const [relays, setRelays] = useState<SshRelayStatus[]>([])
   const [busyId, setBusyId] = useState<string | null>(null)
+  const [reconnectingDevId, setReconnectingDevId] = useState<string | null>(null)
   const [showMissing, setShowMissing] = useState(false)
 
   // Nested modals
@@ -274,6 +279,46 @@ function DevicesAgentsModalBody({
     void refreshRelays()
     return () => { alive = false }
   }, [open, scanLocal, refreshRelays])
+
+  const handleReconnectSshGroup = async (group: DeviceWorkAgentGroup) => {
+    if (!window.aaRemote || reconnectingDevId) return
+    setReconnectingDevId(group.device.id)
+    try {
+      let targetRelayId = group.relay?.id
+      if (!targetRelayId && group.sshHost) {
+        const agentIds = [
+          ...new Set(
+            group.agents
+              .map((a) => (a.deviceId ? wireAgentId(a.deviceId, a.id) : a.id))
+              .filter((id) => Boolean(id) && id !== 'dsh'),
+          ),
+        ]
+        const added = await setupValue(
+          window.aaRemote.add({
+            displayName: group.device.name || group.sshHost,
+            host: group.sshHost,
+            ...(group.sshUser ? { user: group.sshUser } : {}),
+            agents: agentIds.length > 0 ? agentIds : ['claude', 'codex'],
+            autoConnect: true,
+          }),
+        )
+        targetRelayId = added.id
+      }
+      if (!targetRelayId) return
+      await setupValue(window.aaRemote.connect({ id: targetRelayId }))
+      await Promise.all([
+        refreshRelays(),
+        liveOn ? liveDevices.refresh({ coalesceMs: 0 }).catch(() => undefined) : Promise.resolve(),
+        liveOn ? liveAgents.refresh({ coalesceMs: 0 }).catch(() => undefined) : Promise.resolve(),
+      ])
+      onAgentsChanged?.()
+      store.toast(t('settings.relay.connected', { name: group.device.name }), { tone: 'ok' })
+    } catch (e) {
+      store.toast(e instanceof Error ? e.message : t('settings.relay.connectFailed'), { tone: 'danger' })
+    } finally {
+      setReconnectingDevId(null)
+    }
+  }
 
   const handleRescanAll = async () => {
     setScanning(true)
@@ -613,19 +658,36 @@ function DevicesAgentsModalBody({
                               </div>
                             </div>
                           </div>
-                          {group.relay && (
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              icon={SlidersHorizontal}
-                              onClick={() => {
-                                setEditingRelay(group.relay!)
-                                setSshModalOpen(true)
-                              }}
-                            >
-                              {t('settings.relay.manageAgents')}
-                            </Button>
-                          )}
+                          <div className="row gap-2 wrap" style={{ flexShrink: 0 }}>
+                            {isDesktop && window.aaRemote && group.isSshRelay && !devOnline && (group.relay || group.sshHost) && (
+                              <Button
+                                size="sm"
+                                variant="primary"
+                                icon={PlugZap}
+                                disabled={reconnectingDevId === group.device.id}
+                                onClick={() => void handleReconnectSshGroup(group)}
+                              >
+                                {reconnectingDevId === group.device.id
+                                  ? t('settings.relay.connecting')
+                                  : group.relay
+                                    ? t('settings.relay.reconnect')
+                                    : t('settings.relay.connectHere')}
+                              </Button>
+                            )}
+                            {group.relay && (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                icon={SlidersHorizontal}
+                                onClick={() => {
+                                  setEditingRelay(group.relay!)
+                                  setSshModalOpen(true)
+                                }}
+                              >
+                                {t('settings.relay.manageAgents')}
+                              </Button>
+                            )}
+                          </div>
                         </div>
 
                         <div className="dam-agent-list">

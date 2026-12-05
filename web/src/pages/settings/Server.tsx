@@ -30,7 +30,7 @@ import { useStore } from '../../lib/store'
 import { AutoGrowTextarea, Button, Overlay, Pill, ScanCodeButton, cx } from '../../ui'
 import { useBreakpoint, type PageId } from '../../lib/router'
 import { useT } from '../../lib/i18n'
-import { clearHub, hubClient, normalizeHubUrl, setHub, useHub, type HubConfig } from '../../lib/api'
+import { clearHub, getHub, hubClient, normalizeHubUrl, setHub, useHub, type HubConfig } from '../../lib/api'
 import { invalidateAllCatalogs } from '../../lib/api/catalog'
 import { HubClient, isApiError } from '../../lib/api/client'
 import { errText } from '../../features/live/errors'
@@ -44,6 +44,7 @@ import {
 } from '../../lib/api/join'
 import { checkServer, resolveDesktopModelConfigured, setupValue, subscribeDesktopModelConfigured, type BootstrapAgentMode, type VaultSyncState } from '../../lib/setup'
 import { formatMigrationReportToast } from '../../lib/migration'
+import { isSameHubConfig } from '../../lib/migrationHydrate'
 import { MigrationConflictModal } from '../../features/devices/MigrationConflictModal'
 import { useDesktopRemoteMigration } from '../../features/devices/useDesktopRemoteMigration'
 import { isNativeApp } from '../../lib/native'
@@ -52,6 +53,7 @@ import { AgentSetupChat, buildExternalAgentPrompt } from './AgentSetupChat'
 import { ServerSetupGuide } from './ServerSetupGuide'
 import { QuickApiModal } from './QuickApiModal'
 import { SetupAgentModal } from './SetupAgentModal'
+import { getPrefs, setPrefs } from './prefs'
 import { resolveMobileFallbackUrl, validateMobileTargetUrl } from './MobileOnboarding'
 
 const INSTALL_ONE_LINER = 'curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh | sudo bash'
@@ -343,11 +345,14 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
     nextHub: HubConfig,
     remoteUrl: string,
     report?: import('../../lib/setup').MigrationReport | null,
+    alreadyHydrated = false,
   ) => {
     const checked = await checkServer(nextHub)
-    docSync.reset()
-    setHub(checked.hub)
-    invalidateAllCatalogs()
+    if (!alreadyHydrated || !isSameHubConfig(getHub(), checked.hub)) {
+      docSync.reset()
+      setHub(checked.hub)
+      invalidateAllCatalogs()
+    }
     if (!isLoopbackUrl(remoteUrl)) setPublicUrl(remoteUrl)
     setJoinCode('')
     setToken('')
@@ -362,7 +367,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
   const migration = useDesktopRemoteMigration({
     bridge,
     onCompleted: async (res) => {
-      await finalizeRemoteConnect(res.hub, res.url, res.report)
+      await finalizeRemoteConnect(res.hub, res.url, res.report, Boolean(res.hydrated))
     },
   })
 
@@ -1131,17 +1136,18 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
         engine={agentEngine}
         cliId={agentCliId}
         onClose={() => setAgentModalOpen(false)}
-        onConnected={(nextHub, _nextMode, remoteServerUrl) => {
-          docSync.reset()
-          setHub(nextHub)
-          invalidateAllCatalogs()
-          if (remoteServerUrl && !isLoopbackUrl(remoteServerUrl)) {
-            setPublicUrl(remoteServerUrl)
-          } else if (!isLoopbackUrl(nextHub.url)) {
-            setPublicUrl(nextHub.url)
-          } else {
-            setPublicUrl(undefined)
+        onConnected={(nextHub, nextMode, remoteServerUrl) => {
+          if (!isSameHubConfig(getHub(), nextHub)) {
+            docSync.reset()
+            setHub(nextHub)
+            invalidateAllCatalogs()
           }
+          const resolvedUrl = remoteServerUrl && !isLoopbackUrl(remoteServerUrl)
+            ? remoteServerUrl
+            : (!isLoopbackUrl(nextHub.url) ? nextHub.url : undefined)
+          setPublicUrl(resolvedUrl)
+          const cur = getPrefs()
+          setPrefs({ setup: { ...cur.setup, mode: nextMode, serverUrl: nextMode === 'remote' ? (resolvedUrl || '') : '' } })
           toast(t('live.server.join.ok'), { tone: 'ok' })
         }}
       />

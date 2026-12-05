@@ -127,6 +127,8 @@ async function _loadBundle() {
           computeResizedModalBox,
           computeMovedModalBox,
           computeExpandedModalBox,
+          settleSetupProgressOnIdle,
+          resolveSetupProgressDisplay,
         } from './src/pages/settings/SetupAgentModal'
         import Onboarding from './src/pages/settings/Onboarding'
         import { MobileOnboarding, resolveMobileFallbackUrl, validateMobileTargetUrl } from './src/pages/settings/MobileOnboarding'
@@ -151,6 +153,8 @@ async function _loadBundle() {
           computeResizedModalBox,
           computeMovedModalBox,
           computeExpandedModalBox,
+          settleSetupProgressOnIdle,
+          resolveSetupProgressDisplay,
           buildBundledDshPrompt,
           buildExternalAgentPrompt,
           getInstallFailureSuggestions,
@@ -274,6 +278,9 @@ test('Desktop, Web, and Mobile onboarding & server setup guidance render cleanly
       'setupAgent.toolAborted',
       'setupAgent.progressPaused',
       'setupAgent.progressInterrupted',
+      'setupAgent.progressWaitingInput',
+      'setupAgent.progressStandby',
+      'setupAgent.progressError',
       'setupAgent.progressDismiss',
       'setupAgent.expand',
       'setupAgent.restore',
@@ -556,4 +563,88 @@ test('mobile pairing helpers reject loopback 127.0.0.1/localhost URLs, never fal
     assert.ok(typeof mod.zh[key] === 'string' && mod.zh[key].length > 0, `zh missing ${key}`)
     assert.ok(typeof mod.en[key] === 'string' && mod.en[key].length > 0, `en missing ${key}`)
   }
+})
+
+test('SetupAgentModal progress display pauses when agent stops waiting for user and never spins while idle', async () => {
+  const mod = await loadBundle()
+
+  const runningProbe = {
+    phase: 'ssh' as const,
+    step: 1,
+    totalSteps: 5,
+    percent: 8,
+    status: 'running' as const,
+    label: '正在 SSH 只读预检服务器 203.0.113.10...',
+  }
+
+  // Actively working turn keeps running spinner & live label
+  assert.deepEqual(mod.resolveSetupProgressDisplay(runningProbe, true), runningProbe)
+
+  // Agent stops to ask user (thinking = false): must pause and clear stale "正在…" running label
+  const idlePaused = mod.resolveSetupProgressDisplay(runningProbe, false)
+  assert.equal(idlePaused?.status, 'paused')
+  assert.equal(idlePaused?.percent, 8)
+  assert.equal(idlePaused?.label, undefined)
+  assert.equal(idlePaused?.messageKey, 'setupAgent.progressWaitingInput')
+
+  // Once user replies and thinking resumes before next progress update, stay paused (no premature spin) with standby wording
+  const resumedStandby = mod.resolveSetupProgressDisplay(idlePaused, true)
+  assert.equal(resumedStandby?.status, 'paused')
+  assert.equal(resumedStandby?.messageKey, 'setupAgent.progressStandby')
+
+  // Agent's explicit custom paused label is preserved when idle
+  const customPaused = {
+    phase: 'ssh' as const,
+    step: 1,
+    totalSteps: 5,
+    percent: 15,
+    status: 'paused' as const,
+    label: '预检完成，等待确认安装方案',
+  }
+  assert.deepEqual(mod.resolveSetupProgressDisplay(customPaused, false), customPaused)
+
+  // Interrupted & explicit error states stay preserved while idle
+  const interrupted = {
+    phase: 'install' as const,
+    step: 3,
+    totalSteps: 5,
+    percent: 65,
+    status: 'paused' as const,
+    messageKey: 'setupAgent.progressInterrupted',
+  }
+  assert.deepEqual(mod.resolveSetupProgressDisplay(interrupted, false), interrupted)
+
+  const hardErr = {
+    phase: 'download' as const,
+    step: 2,
+    totalSteps: 5,
+    percent: 40,
+    status: 'error' as const,
+    messageKey: 'setupAgent.progressError',
+  }
+  assert.deepEqual(mod.resolveSetupProgressDisplay(hardErr, false), hardErr)
+
+  // Active-worded installer failure ("助手正在排查…") settles to waiting-for-input once idle
+  const activeErr = {
+    phase: 'download' as const,
+    step: 2,
+    totalSteps: 5,
+    percent: 25,
+    status: 'error' as const,
+    messageKey: 'setupAgent.progressPaused',
+  }
+  assert.equal(mod.settleSetupProgressOnIdle(activeErr)?.status, 'paused')
+  assert.equal(mod.settleSetupProgressOnIdle(activeErr)?.messageKey, 'setupAgent.progressWaitingInput')
+
+  // Running at 100% settles cleanly to done
+  const running100 = {
+    phase: 'verify' as const,
+    step: 5,
+    totalSteps: 5,
+    percent: 100,
+    status: 'running' as const,
+    label: '正在收尾…',
+  }
+  assert.equal(mod.settleSetupProgressOnIdle(running100)?.status, 'done')
+  assert.equal(mod.settleSetupProgressOnIdle(running100)?.messageKey, 'setup.agentSetup.progressDone')
 })

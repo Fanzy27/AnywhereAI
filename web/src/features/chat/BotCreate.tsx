@@ -28,6 +28,7 @@ import { errText } from '../live/errors'
 import { getMcpStore, useMcpServers } from '../mcp/mcpStore'
 import { BotMcpBindingPicker } from '../../components/mcp/BotMcpBindingPicker'
 import { setupValue, type ScanAgent } from '../../lib/setup'
+import { formatEffortLabel } from './botUi'
 import { SshRelayForm } from './SshRelayForm'
 import type { ImportSessionLaunchOpts } from './ImportSession'
 import './chat-ext.css'
@@ -71,7 +72,7 @@ export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
   // Contract §6.1 pins this to the built-in Bot's catalogue; with no hub the hook is inert (no request, no seats).
   const chiefAgent = agents.data.find((agent) => agent.kind === 'super')
   const chiefDeviceId = chiefAgent && chiefAgent.state !== 'offline' ? (chiefAgent.deviceId ?? null) : null
-  const catalog = useAgentCatalog(open && chiefDeviceId ? 'chief' : undefined, open && chiefDeviceId ? chiefDeviceId : null)
+  const catalog = useAgentCatalog(open && chiefDeviceId && chiefAgent ? chiefAgent.id : undefined, open && chiefDeviceId ? chiefDeviceId : null)
   const models = catalog.data?.models ?? []
   const efforts = useMemo(() => effortsOf(catalog.data, model || undefined), [catalog.data, model])
 
@@ -229,7 +230,7 @@ export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
                       sheetTitle={t('chat.bot.effort')}
                       options={[
                         { value: '', label: t('chat.bot.inherit') },
-                        ...efforts.map((x) => ({ value: x.id, label: x.name ?? x.id })),
+                        ...efforts.map((x) => ({ value: x.id, label: formatEffortLabel(x, t) })),
                       ]}
                       onChange={setEffort}
                     />

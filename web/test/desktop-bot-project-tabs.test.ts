@@ -314,7 +314,7 @@ test('Desktop SessionList SSR renders 2-tab [Bot | 项目], default-collapsed Wo
   assert.ok(botsHtml.includes('data-work-agents-open="false"'), 'Work Agents defaults collapsed')
   assert.ok(botsHtml.includes('1 就绪') && botsHtml.includes('chat-wa-warn-dot') && botsHtml.includes('+ 添加'))
   assert.equal(botsHtml.includes('data-testid="work-agents-body"'), false, 'collapsed Work Agents hides device list')
-  assert.ok(botsHtml.includes('data-testid="chat-sidebar-footer"') && botsHtml.includes('本机模式'), 'ServerModeDock pinned at bottom')
+  assert.ok(botsHtml.includes('data-testid="chat-sidebar-footer"') && botsHtml.includes('本地版'), 'ServerModeDock pinned at bottom')
 
   // 2) Bot tab with Work Agents expanded
   const waOpenHtml = ui.renderBotsWorkAgentsOpen()

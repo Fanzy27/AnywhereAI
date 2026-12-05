@@ -997,3 +997,493 @@ test("BootstrapAgent connect_client_and_sync refuses loopback 127.0.0.1 by defau
   assert.equal(cardTunnel.clientCode, "", "Loopback connected_card must strip clientCode so mobile QR is never shown");
   assert.equal(cardTunnel.deepLink, "");
 });
+
+test("BootstrapAgent: auto-pauses running progress bar when agent stops to ask the user or hits an error, and preserves explicit paused labels", async () => {
+  const baseSetup = {
+    getModelConfigInternal: () => ({
+      protocol: "openai",
+      url: "https://mock-llm.local/v1",
+      key: "sk-test",
+      model: "deepseek-chat",
+    }),
+    status: async () => ({ mode: undefined, sshHosts: [], sshKeys: [], model: { configured: true, model: "deepseek-chat" } }),
+    probeServer: async () => ({
+      ok: true,
+      system: { distro: "Ubuntu 24.04", arch: "x86_64" },
+      existingInstall: { installed: false },
+    }),
+    provisionServer: async (_input, opts = {}) => {
+      opts.onProgress?.({ phase: "download", step: 2, totalSteps: 5, percent: 25, messageKey: "setup.agentSetup.progressDownload" });
+      const err = new Error("E_INSTALL_DOWNLOAD");
+      err.code = "E_INSTALL_DOWNLOAD";
+      err.phase = "download";
+      throw err;
+    },
+  };
+
+  const makeReply = (content, toolCall, id = "tc_1") => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      choices: [{
+        message: {
+          content,
+          ...(toolCall ? {
+            tool_calls: [{
+              id,
+              type: "function",
+              function: { name: toolCall.name, arguments: JSON.stringify(toolCall.args || {}) },
+            }],
+          } : {}),
+        },
+      }],
+    }),
+  });
+
+  // Case 1: Agent updates progress to 8% running, runs probe_server, then stops to ask user for confirmation
+  {
+    const events = [];
+    let step = 0;
+    let idleCount = 0;
+    let firstIdleResolve;
+    let secondIdleResolve;
+    const firstIdle = new Promise((r) => { firstIdleResolve = r; });
+    const secondIdle = new Promise((r) => { secondIdleResolve = r; });
+
+    const mgr = createBootstrapAgentManager({
+      setup: baseSetup,
+      fetchImpl: async () => {
+        step++;
+        if (step === 1) {
+          return makeReply(null, {
+            name: "update_setup_progress",
+            args: { percent: 8, phase: "ssh", label: "正在 SSH 只读预检服务器 203.0.113.10...", logLine: "probe_server root@203.0.113.10:22" },
+          }, "tc_p1");
+        }
+        if (step === 2) {
+          return makeReply(null, { name: "probe_server", args: { host: "203.0.113.10", user: "root" } }, "tc_p2");
+        }
+        if (step === 3) {
+          return makeReply("已完成服务器只读预检，确认开始安装吗？");
+        }
+        if (step === 4) {
+          return makeReply(null, {
+            name: "update_setup_progress",
+            args: { percent: 35, phase: "download", label: "正在下载离线安装包…" },
+          }, "tc_p3");
+        }
+        return makeReply("正在准备下一步安装，请问目标域名是什么？");
+      },
+      emitEvent: (evt) => {
+        events.push(evt);
+        if (evt.type === "thinking" && evt.active === false) {
+          idleCount++;
+          if (idleCount === 1) firstIdleResolve();
+          if (idleCount === 2) secondIdleResolve();
+        }
+      },
+    });
+
+    const { sessionId } = await mgr.start({ mode: "install-remote", lang: "zh", engine: "api" });
+    await firstIdle;
+
+    const firstIdleIdx = events.findIndex((e) => e.type === "thinking" && e.active === false);
+    const turn1Progress = events.slice(0, firstIdleIdx).filter((e) => e.type === "progress");
+    assert.equal(turn1Progress.length, 2, "Should emit initial running progress and auto-pause before thinking=false");
+    assert.equal(turn1Progress[0].status, "running");
+    assert.equal(turn1Progress[0].percent, 8);
+    assert.equal(turn1Progress[1].status, "paused");
+    assert.equal(turn1Progress[1].percent, 8);
+    assert.equal(turn1Progress[1].messageKey, "setupAgent.progressWaitingInput");
+    assert.equal(turn1Progress[1].label, undefined, "Auto-pause must clear stale '正在…' running label");
+    assert.equal(turn1Progress[1].resetLogs, true, "Auto-pause must clear stale running command log");
+
+    // Follow-up user reply ("确认开始"): progress resumes to running (35%) and auto-pauses again if agent asks another question
+    await mgr.send({ sessionId, text: "确认开始" });
+    await secondIdle;
+    const turn2Progress = events.slice(firstIdleIdx + 1).filter((e) => e.type === "progress");
+    assert.equal(turn2Progress.length, 2);
+    assert.equal(turn2Progress[0].status, "running");
+    assert.equal(turn2Progress[0].percent, 35);
+    assert.equal(turn2Progress[1].status, "paused");
+    assert.equal(turn2Progress[1].percent, 35);
+    assert.equal(turn2Progress[1].messageKey, "setupAgent.progressWaitingInput");
+
+    // Case 1b: Agent explicitly sets a custom paused label before stopping — must be preserved!
+    const mgr2Events = [];
+    let s2Step = 0;
+    let s2IdleResolve;
+    const s2Idle = new Promise((r) => { s2IdleResolve = r; });
+    const mgr2 = createBootstrapAgentManager({
+      setup: baseSetup,
+      fetchImpl: async () => {
+        s2Step++;
+        if (s2Step === 1) {
+          return makeReply(null, {
+            name: "update_setup_progress",
+            args: { percent: 15, phase: "ssh", status: "paused", label: "预检完成，等待你确认安装方案" },
+          }, "tc_custom_pause");
+        }
+        return makeReply("请确认是否使用 --behind-nginx 模式。");
+      },
+      emitEvent: (evt) => {
+        mgr2Events.push(evt);
+        if (evt.type === "thinking" && evt.active === false) s2IdleResolve();
+      },
+    });
+    const s2 = await mgr2.start({ mode: "install-remote", lang: "zh", engine: "api" });
+    await s2Idle;
+    const s2Progress = mgr2Events.filter((e) => e.type === "progress");
+    assert.equal(s2Progress.length, 1, "Explicit agent paused status must not be overwritten on turn end");
+    assert.equal(s2Progress[0].status, "paused");
+    assert.equal(s2Progress[0].label, "预检完成，等待你确认安装方案");
+
+    await mgr2.close({ sessionId: s2.sessionId });
+    await mgr.close({ sessionId });
+  }
+
+  // Case 2: install_remote_server fails (sets active-worded progressPaused) and agent stops to ask user
+  {
+    const events = [];
+    let step = 0;
+    let idleResolve;
+    const idle = new Promise((r) => { idleResolve = r; });
+
+    const mgr = createBootstrapAgentManager({
+      setup: baseSetup,
+      fetchImpl: async () => {
+        step++;
+        if (step === 1) {
+          return makeReply(null, { name: "install_remote_server", args: { host: "203.0.113.10", user: "root" } }, "tc_fail_1");
+        }
+        return makeReply("下载安装包失败，请问要改用镜像源还是本机上传？");
+      },
+      emitEvent: (evt) => {
+        events.push(evt);
+        if (evt.type === "thinking" && evt.active === false) idleResolve();
+      },
+    });
+
+    const { sessionId } = await mgr.start({ mode: "install-remote", lang: "zh", engine: "api" });
+    await idle;
+
+    const prog = events.filter((e) => e.type === "progress");
+    assert.ok(prog.some((e) => e.status === "error" && e.messageKey === "setupAgent.progressPaused"));
+    const lastProg = prog[prog.length - 1];
+    assert.equal(lastProg.status, "paused");
+    assert.equal(lastProg.messageKey, "setupAgent.progressWaitingInput");
+
+    await mgr.close({ sessionId });
+  }
+
+  // Case 3: Unexpected LLM API error while progress is running must transition progress to error (not keep spinning)
+  {
+    const events = [];
+    let step = 0;
+    let idleResolve;
+    const idle = new Promise((r) => { idleResolve = r; });
+
+    const mgr = createBootstrapAgentManager({
+      setup: baseSetup,
+      fetchImpl: async () => {
+        step++;
+        if (step === 1) {
+          return makeReply(null, {
+            name: "update_setup_progress",
+            args: { percent: 40, phase: "download", label: "正在上传离线包…" },
+          }, "tc_err_1");
+        }
+        return { ok: false, status: 500, text: async () => "Internal gateway error" };
+      },
+      emitEvent: (evt) => {
+        events.push(evt);
+        if (evt.type === "thinking" && evt.active === false) idleResolve();
+      },
+    });
+
+    const { sessionId } = await mgr.start({ mode: "install-remote", lang: "zh", engine: "api" });
+    await idle;
+
+    const prog = events.filter((e) => e.type === "progress");
+    assert.equal(prog[prog.length - 1]?.status, "error");
+    assert.equal(prog[prog.length - 1]?.percent, 40);
+    assert.equal(prog[prog.length - 1]?.messageKey, "setupAgent.progressError");
+    assert.ok(events.some((e) => e.type === "error"));
+
+    await mgr.close({ sessionId });
+  }
+});
+
+test("BootstrapAgent: survives >20 tool steps, never silently stops on step limit or empty model responses, and falls back from 8192 to 4096 tokens", async () => {
+  const baseSetup = (protocol = "openai") => ({
+    getModelConfigInternal: () => ({
+      protocol,
+      url: "https://mock-llm.local/v1",
+      key: "sk-test",
+      model: protocol === "anthropic" ? "claude-sonnet-4-5" : "deepseek-chat",
+    }),
+    status: async () => ({ mode: undefined, sshHosts: [], sshKeys: [] }),
+    runSshCommand: async ({ command }) => ({ ok: true, exitCode: 0, target: "root@203.0.113.10", stdout: `ok:${command}`, stderr: "", truncated: false }),
+  });
+
+  // Case 1: 24 real SSH steps + 3 update_setup_progress steps (would have silently died at step 20 before) complete in one turn
+  {
+    const events = [];
+    let call = 0;
+    let doneResolve;
+    const done = new Promise((r) => { doneResolve = r; });
+
+    const mgr = createBootstrapAgentManager({
+      setup: baseSetup("openai"),
+      emptyRetryDelayMs: 0,
+      fetchImpl: async (_url, opts) => {
+        const body = JSON.parse(String(opts.body || "{}"));
+        assert.equal(body.max_tokens, 8192, "Default OpenAI max_tokens should be raised to 8192");
+        call++;
+        if (call === 1 || call === 10 || call === 20) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              choices: [{
+                finish_reason: "tool_calls",
+                message: {
+                  content: null,
+                  tool_calls: [{ id: `tc_prog_${call}`, type: "function", function: { name: "update_setup_progress", arguments: JSON.stringify({ percent: call * 3, label: `步骤 ${call}` }) } }],
+                },
+              }],
+            }),
+          };
+        }
+        if (call <= 27) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              choices: [{
+                finish_reason: "tool_calls",
+                message: {
+                  content: null,
+                  tool_calls: [{ id: `tc_ssh_${call}`, type: "function", function: { name: "run_ssh_command", arguments: JSON.stringify({ host: "203.0.113.10", user: "root", command: `step_${call}` }) } }],
+                },
+              }],
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{
+              finish_reason: "stop",
+              // Also verify array content parts extraction on OpenAI-compatible gateways
+              message: { content: [{ type: "text", text: "全部 24 步 SSH 排障与配置已顺利完成！" }] },
+            }],
+          }),
+        };
+      },
+      emitEvent: (evt) => {
+        events.push(evt);
+        if (evt.type === "thinking" && evt.active === false) doneResolve();
+      },
+    });
+
+    const { sessionId } = await mgr.start({ mode: "install-remote", lang: "zh", engine: "api" });
+    await done;
+    await mgr.close({ sessionId });
+
+    assert.equal(call, 28);
+    assert.ok(events.some((e) => e.type === "assistant_message" && e.text.includes("全部 24 步")));
+  }
+
+  // Case 2: Hitting maxSteps emits a clear visible pause explanation, pauses progress bar, and preserves valid history for follow-up "继续"
+  for (const protocol of ["anthropic", "openai"]) {
+    const events = [];
+    const seenBodies = [];
+    let call = 0;
+    let idleCount = 0;
+    let firstIdleResolve;
+    let secondIdleResolve;
+    const firstIdle = new Promise((r) => { firstIdleResolve = r; });
+    const secondIdle = new Promise((r) => { secondIdleResolve = r; });
+
+    const mgr = createBootstrapAgentManager({
+      setup: baseSetup(protocol),
+      maxSteps: 2,
+      emptyRetryDelayMs: 0,
+      fetchImpl: async (_url, opts) => {
+        seenBodies.push(JSON.parse(String(opts.body || "{}")));
+        call++;
+        if (call <= 2) {
+          if (protocol === "anthropic") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                stop_reason: "tool_use",
+                content: [
+                  { type: "tool_use", id: `tu_lim_${call}`, name: "run_ssh_command", input: { host: "203.0.113.10", user: "root", command: `cmd_${call}` } },
+                ],
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              choices: [{
+                finish_reason: "tool_calls",
+                message: {
+                  content: null,
+                  tool_calls: [{ id: `tc_lim_${call}`, type: "function", function: { name: "run_ssh_command", arguments: JSON.stringify({ host: "203.0.113.10", user: "root", command: `cmd_${call}` }) } }],
+                },
+              }],
+            }),
+          };
+        }
+        if (protocol === "anthropic") {
+          return { ok: true, status: 200, json: async () => ({ stop_reason: "end_turn", content: [{ type: "text", text: "已接着完成剩余步骤！" }] }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ choices: [{ finish_reason: "stop", message: { content: "已接着完成剩余步骤！" } }] }) };
+      },
+      emitEvent: (evt) => {
+        events.push(evt);
+        if (evt.type === "thinking" && evt.active === false) {
+          idleCount++;
+          if (idleCount === 1) firstIdleResolve();
+          if (idleCount === 2) secondIdleResolve();
+        }
+      },
+    });
+
+    const { sessionId } = await mgr.start({ mode: "install-remote", lang: "zh", engine: "api" });
+    await firstIdle;
+
+    const pauseMsg = events.find((e) => e.type === "assistant_message" && e.text.includes("连续执行 2 步"));
+    assert.ok(pauseMsg, `${protocol}: hitting maxSteps must emit an explicit pause explanation instead of stopping silently`);
+
+    await mgr.send({ sessionId, text: "继续" });
+    await secondIdle;
+    await mgr.close({ sessionId });
+
+    const followMsgs = seenBodies[seenBodies.length - 1].messages.filter((m) => m.role !== "system");
+    assert.equal(followMsgs[followMsgs.length - 1].role, "user");
+    assert.equal(followMsgs[followMsgs.length - 2].role, "assistant", `${protocol}: history must have assistant pause note before follow-up user reply`);
+    assert.ok(events.some((e) => e.type === "assistant_message" && e.text === "已接着完成剩余步骤！"));
+  }
+
+  // Case 3: Transient empty response retries automatically; persistent empty truncated response emits visible explanation instead of stopping silently
+  {
+    const events = [];
+    let call = 0;
+    let idleCount = 0;
+    let firstIdleResolve;
+    let secondIdleResolve;
+    const firstIdle = new Promise((r) => { firstIdleResolve = r; });
+    const secondIdle = new Promise((r) => { secondIdleResolve = r; });
+
+    const mgr = createBootstrapAgentManager({
+      setup: baseSetup("openai"),
+      emptyRetryDelayMs: 0,
+      fetchImpl: async () => {
+        call++;
+        // Step 1: run a tool
+        if (call === 1) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              choices: [{
+                finish_reason: "tool_calls",
+                message: {
+                  content: null,
+                  tool_calls: [{ id: "tc_e1", type: "function", function: { name: "run_ssh_command", arguments: JSON.stringify({ host: "203.0.113.10", user: "root", command: "nginx -t" }) } }],
+                },
+              }],
+            }),
+          };
+        }
+        // Step 2: transient empty response -> should auto-retry cleanly!
+        if (call === 2) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ choices: [{ finish_reason: "stop", message: { content: "" } }] }),
+          };
+        }
+        // Step 3: retry succeeds!
+        if (call === 3) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ choices: [{ finish_reason: "stop", message: { content: "nginx 校验通过，准备重载！" } }] }),
+          };
+        }
+        // Turn 2: persistent empty length-truncated responses -> must emit clear explanation after retries
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ choices: [{ finish_reason: "length", message: { content: null } }] }),
+        };
+      },
+      emitEvent: (evt) => {
+        events.push(evt);
+        if (evt.type === "thinking" && evt.active === false) {
+          idleCount++;
+          if (idleCount === 1) firstIdleResolve();
+          if (idleCount === 2) secondIdleResolve();
+        }
+      },
+    });
+
+    const { sessionId } = await mgr.start({ mode: "install-remote", lang: "zh", engine: "api" });
+    await firstIdle;
+    assert.equal(call, 3, "Single transient empty response must retry automatically in the same turn");
+    assert.ok(events.some((e) => e.type === "assistant_message" && e.text === "nginx 校验通过，准备重载！"));
+
+    await mgr.send({ sessionId, text: "继续重载" });
+    await secondIdle;
+    await mgr.close({ sessionId });
+
+    assert.equal(call, 6, "Persistent empty response must try 1 + 2 retries before pausing");
+    assert.ok(
+      events.some((e) => e.type === "assistant_message" && e.text.includes("长度上限")),
+      "Persistent empty truncated response must emit visible pause notice instead of silent halt",
+    );
+  }
+
+  // Case 4: Legacy gateway rejecting max_tokens=8192 with 400 automatically falls back to 4096
+  for (const protocol of ["anthropic", "openai"]) {
+    const requestedMaxTokens = [];
+    const events = [];
+    let doneResolve;
+    const done = new Promise((r) => { doneResolve = r; });
+
+    const mgr = createBootstrapAgentManager({
+      setup: baseSetup(protocol),
+      emptyRetryDelayMs: 0,
+      fetchImpl: async (_url, opts) => {
+        const body = JSON.parse(String(opts.body || "{}"));
+        requestedMaxTokens.push(body.max_tokens ?? body.max_completion_tokens);
+        if ((body.max_tokens ?? 0) > 4096) {
+          return { ok: false, status: 400, text: async () => "max_tokens: 8192 exceeds model limit 4096" };
+        }
+        if (protocol === "anthropic") {
+          return { ok: true, status: 200, json: async () => ({ stop_reason: "end_turn", content: [{ type: "text", text: "ok-4096" }] }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ choices: [{ finish_reason: "stop", message: { content: "ok-4096" } }] }) };
+      },
+      emitEvent: (evt) => {
+        events.push(evt);
+        if (evt.type === "thinking" && evt.active === false) doneResolve();
+      },
+    });
+
+    const { sessionId } = await mgr.start({ mode: "install-remote", lang: "zh", engine: "api" });
+    await done;
+    await mgr.close({ sessionId });
+
+    assert.deepEqual(requestedMaxTokens, [8192, 4096], `${protocol}: must fallback from 8192 to 4096 on max_tokens 400`);
+    assert.ok(events.some((e) => e.type === "assistant_message" && e.text === "ok-4096"));
+  }
+});

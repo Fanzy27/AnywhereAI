@@ -1167,3 +1167,61 @@ child.on('exit', (code, sig) => process.exit(code ?? (sig ? 1 : 0)))
     rmSync(env.base, { recursive: true, force: true })
   }
 })
+
+test('SshRelayManager.connectAuto reconnects and re-pairs active relays when Hub URL switches (Local -> Remote migration)', async () => {
+  const env = createFakeSshEnv()
+  const hubLocal = await FakeHub.start()
+  const hubRemote = await FakeHub.start()
+  hubLocal.pairCodes.add('PAIR-SWITCH-1')
+  hubRemote.pairCodes.add('PAIR-SWITCH-2')
+  let currentHubUrl = hubLocal.url
+  const pairRequests: Array<{ hubUrl: string; name: string }> = []
+  let mgr: SshRelayManager | undefined
+  try {
+    mgr = new SshRelayManager({
+      stateDir: join(env.base, 'relay-hub-switch'),
+      appVersion: '0.1.0-test',
+      getHubUrl: () => currentHubUrl,
+      getLocalDeviceId: () => 'dev_local_mac',
+      requestPairingCode: async (name) => {
+        pairRequests.push({ hubUrl: currentHubUrl, name })
+        return `PAIR-SWITCH-${String(pairRequests.length)}`
+      },
+      sshBinary: env.fakeSsh,
+      disableControlMaster: true,
+      autoConnectRetryBaseMs: 0,
+    })
+
+    // 1. Relay starts online on Local Hub
+    const relay = mgr.add({
+      displayName: 'gpu-box',
+      host: 'gpu-box',
+      user: 'alice',
+      agents: ['claude'],
+      autoConnect: true,
+    })
+    await mgr.connectAuto()
+    assert.equal(mgr.list().find((x) => x.id === relay.id)?.state, 'online')
+    assert.equal(hubLocal.hellos.length, 1, 'relay should have connected to local hub first')
+    assert.equal(hubRemote.hellos.length, 0)
+
+    // 2. Hub switches to Remote Hub WITHOUT manual stopAll(): connectAuto must detect stale hubUrl,
+    //    tear down the old relay link, re-pair to hubRemote, and bring it online on hubRemote.
+    currentHubUrl = hubRemote.url
+    await mgr.connectAuto()
+    assert.equal(mgr.list().find((x) => x.id === relay.id)?.state, 'online')
+    assert.equal(hubRemote.hellos.length, 1, 'relay must reconnect and send node.hello to the new remote hub')
+    assert.equal(pairRequests.length, 2, 'switching hubs must request a fresh pairing code for the new hub')
+    assert.equal(pairRequests[1]?.hubUrl, hubRemote.url)
+
+    // 3. Subsequent connectAuto on the SAME remote hub must reuse the online relay without re-pairing
+    await mgr.connectAuto()
+    assert.equal(pairRequests.length, 2, 'connectAuto on same hub must not re-pair an already online relay')
+    assert.equal(mgr.list().find((x) => x.id === relay.id)?.state, 'online')
+  } finally {
+    await mgr?.stopAll().catch(() => undefined)
+    await hubLocal.close()
+    await hubRemote.close()
+    rmSync(env.base, { recursive: true, force: true })
+  }
+})

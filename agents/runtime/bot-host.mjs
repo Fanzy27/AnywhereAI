@@ -55,18 +55,119 @@ export function bareModel(provider, ref) {
 }
 
 /**
+ * Extract the human-readable duty/brief line of a Bot (`bot.brief`, else `职责：...` from `bot.instructions`).
+ * Never returns internal platform marker strings such as `DEFAULT_BOT_ROLE`.
+ */
+export function extractBotDuty(bot) {
+  if (!bot || typeof bot !== 'object') return undefined
+  const brief = typeof bot.brief === 'string' ? bot.brief.trim() : ''
+  if (brief !== '' && brief !== DEFAULT_BOT_ROLE) return brief
+  const instructions = typeof bot.instructions === 'string' ? bot.instructions : ''
+  const match = /^职责：(.+)$/m.exec(instructions)
+  const duty = match?.[1]?.trim() ?? ''
+  return duty !== '' ? duty : undefined
+}
+
+/**
+ * Build the authoritative runtime model catalogue for a DSH host by combining live `ctx.get('llm')`
+ * provider metadata (real models, context windows, and `reasoning.efforts` / `defaultEffort`) with
+ * pre-boot HTTP discovery (`discovered.models`). Never invents models or effort levels.
+ */
+export async function resolveRuntimeModelCatalog({ llm, provider, discovered, fallbackModel } = {}) {
+  const discoveredModels = Array.isArray(discovered?.models) ? discovered.models : []
+  const discoveredById = new Map(discoveredModels.map((m) => [String(m.id), m]))
+  let liveListed = []
+  if (llm && typeof llm.listModels === 'function' && typeof provider === 'string' && provider !== '') {
+    try {
+      const rows = await llm.listModels(provider)
+      if (Array.isArray(rows)) liveListed = rows.filter((m) => m && typeof m.id === 'string' && m.id.trim() !== '')
+    } catch { /* fall back to discovered models */ }
+  }
+  const orderedIds = []
+  const seen = new Set()
+  const liveById = new Map()
+  for (const m of liveListed) liveById.set(String(m.id), m)
+  const pushId = (id) => {
+    const clean = typeof id === 'string' ? id.trim() : ''
+    if (!clean || seen.has(clean)) return
+    seen.add(clean)
+    orderedIds.push(clean)
+  }
+  // When the live DSH LLM service returned a non-empty list, those entries are the exact models `ds-bot`
+  // `resolveModel()` accepts; keep configured/discovered ordering first, then append remaining live models.
+  if (liveListed.length > 0) {
+    if (fallbackModel && liveById.has(fallbackModel)) pushId(fallbackModel)
+    for (const m of discoveredModels) {
+      if (liveById.has(String(m.id))) pushId(String(m.id))
+    }
+    for (const m of liveListed) pushId(String(m.id))
+  } else {
+    for (const m of discoveredModels) pushId(String(m.id))
+    if (orderedIds.length === 0 && fallbackModel) pushId(fallbackModel)
+  }
+
+  const enriched = await Promise.all(orderedIds.map(async (id) => {
+    const disc = discoveredById.get(id)
+    const live = liveById.get(id)
+    let info
+    if (llm && typeof llm.resolveModelInfo === 'function' && typeof provider === 'string' && provider !== '') {
+      try { info = await llm.resolveModelInfo(provider, id) } catch { info = undefined }
+    }
+    const name = (typeof info?.name === 'string' && info.name.trim())
+      || (typeof live?.name === 'string' && live.name.trim())
+      || (typeof disc?.name === 'string' && disc.name.trim())
+      || id
+    const rawCw = info?.context?.contextWindow ?? live?.contextWindow ?? disc?.contextWindow
+    const contextWindow = Number.isFinite(rawCw) && rawCw > 0 ? Math.round(rawCw) : undefined
+    const liveEfforts = Array.isArray(info?.reasoning?.efforts)
+      ? info.reasoning.efforts
+          .filter((e) => e && typeof e.id === 'string' && e.id.trim() !== '')
+          .map((e) => ({ id: String(e.id), name: String(e.name ?? e.id) }))
+      : []
+    const discEfforts = Array.isArray(disc?.efforts)
+      ? disc.efforts
+          .filter((e) => e && typeof e.id === 'string' && e.id.trim() !== '')
+          .map((e) => ({ id: String(e.id), name: String(e.name ?? e.id) }))
+      : []
+    const efforts = liveEfforts.length > 0 ? liveEfforts : discEfforts
+    const rawDefaultEffort = info?.reasoning?.defaultEffort ?? disc?.defaultEffort
+    const defaultEffort = typeof rawDefaultEffort === 'string' && rawDefaultEffort.trim() !== ''
+      ? rawDefaultEffort.trim()
+      : undefined
+    return {
+      id,
+      name,
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(efforts.length > 0 ? { efforts } : {}),
+      ...(defaultEffort !== undefined ? { defaultEffort } : {}),
+    }
+  }))
+
+  return {
+    models: enriched,
+    source: liveListed.length > 0 ? 'runtime' : (discovered?.source === 'runtime' ? 'runtime' : 'static'),
+  }
+}
+
+/**
  * Migrate a persisted Bot's provider-qualified model ref when the host switches providers (e.g. `anywhere-user/deepseek-flash`
- * -> `deepseek-official/deepseek-flash`, or vice versa). Returns `undefined` when already on the active provider.
+ * -> `deepseek-official/deepseek-flash`, or vice versa) or when its old model is no longer in `availableModels`.
+ * Returns `undefined` when already on the active provider with a valid model (preserving per-Bot overrides).
  */
 export function reconcileBotModelRef({ currentModel, provider, defaultModel, availableModels } = {}) {
   if (typeof provider !== 'string' || provider === '') return undefined
   const cur = typeof currentModel === 'string' ? currentModel.trim() : ''
-  if (cur.startsWith(provider + '/')) return undefined
-  const slashIdx = cur.indexOf('/')
-  const bare = slashIdx >= 0 ? cur.slice(slashIdx + 1).trim() : cur
   const known = Array.isArray(availableModels)
     ? new Set(availableModels.map((m) => (typeof m === 'string' ? m : String(m?.id ?? ''))).filter(Boolean))
     : undefined
+  if (cur.startsWith(provider + '/')) {
+    const bare = cur.slice(provider.length + 1).trim()
+    if (bare !== '' && (!known || known.size === 0 || known.has(bare))) return undefined
+    const fallback = typeof defaultModel === 'string' && defaultModel !== '' ? defaultModel : undefined
+    return fallback ? modelRef(provider, fallback) : undefined
+  }
+  const slashIdx = cur.indexOf('/')
+  const bare = slashIdx >= 0 ? cur.slice(slashIdx + 1).trim() : cur
   const targetModel = bare !== '' && (!known || known.size === 0 || known.has(bare))
     ? bare
     : (typeof defaultModel === 'string' && defaultModel !== '' ? defaultModel : undefined)
@@ -135,24 +236,29 @@ export function selectBot({ bots, chief, binding, botId, engineRef } = {}) {
  */
 export async function resolveOpenBot({ api, p = {}, chief, role = 'chief', needsState = false, provider = '', defaultModel, platformInstructions = '' }) {
   let bot = chief
-  if (!needsState) return bot
-  const state = await api('state', { locale: 'zh' })
-  const bots = botList(state?.bots)
-  const explicit = p.botId !== undefined || p.engineRef !== undefined
-  const named = (p.botId !== undefined ? botByRef(bots, p.botId) : undefined) ?? (p.engineRef !== undefined ? botByRef(bots, p.engineRef) : undefined)
   let hasSettings = false
-  if (named !== undefined) { bot = named; hasSettings = true }
-  // An explicit ref that names no live Bot keeps the Chief: creating a Bot for a stale ref would
-  // silently spawn a bot nobody asked for.
-  else if (!explicit || role !== 'chief') {
-    bot = await api('create-bot', {
-      name: p.title || 'AnywhereAI DSH',
-      role: 'Device Agent',
-      model: modelRef(provider, p.model ?? defaultModel),
-      ...(p.effort ? { effort: p.effort } : {}),
-      instructions: platformInstructions,
-      workDir: p.cwd,
-    })
+  if (needsState) {
+    const state = await api('state', { locale: 'zh' })
+    const bots = botList(state?.bots)
+    const explicit = p.botId !== undefined || p.engineRef !== undefined
+    const named = (p.botId !== undefined ? botByRef(bots, p.botId) : undefined) ?? (p.engineRef !== undefined ? botByRef(bots, p.engineRef) : undefined)
+    if (named !== undefined) { bot = named; hasSettings = true }
+    // An explicit ref that names no live Bot keeps the Chief: creating a Bot for a stale ref would
+    // silently spawn a bot nobody asked for.
+    else if (!explicit || role !== 'chief') {
+      bot = await api('create-bot', {
+        name: p.title || 'AnywhereAI DSH',
+        role: 'Device Agent',
+        model: modelRef(provider, p.model ?? defaultModel),
+        ...(p.effort ? { effort: p.effort } : {}),
+        instructions: platformInstructions,
+        workDir: p.cwd,
+      })
+      hasSettings = true
+    }
+  } else if (bot !== undefined && (p.model !== undefined || p.effort !== undefined)) {
+    // Even when binding directly to Chief without fetching full state, honor explicit per-Bot model/effort
+    // carried by the platform session (e.g. restored after a host restart).
     hasSettings = true
   }
   // A model/effort change is a Bot-setting change: DS-Bot resolves the level against that model's own catalogue.
@@ -437,18 +543,19 @@ export function makeCreateBot({
     onAfterCreate?.(bot, createIntent)
     await mountTools(bot, projectMeta)
     void refresh()
-    return { botId: bot.id, agentId: bot.id, name: bot.name, model: bareModel(provider, bot.model), effort: bot.effort, sessionId: bot.sessionId ?? bot.id }
+    const duty = extractBotDuty(bot) ?? (typeof input.role === 'string' && input.role.trim() !== '' ? input.role.trim() : undefined)
+    return { botId: bot.id, agentId: bot.id, name: bot.name, ...(duty !== undefined ? { role: duty } : {}), model: bareModel(provider, bot.model), effort: bot.effort, sessionId: bot.sessionId ?? bot.id }
   }
 }
 
 /**
- * Which `server-bot` agents the DS-Bot Bot list is missing, and which known ones were renamed.
- * The Chief is already declared by the host, so it is never duplicated here.
+ * Which `server-bot` agents the DS-Bot Bot list is missing, and which known ones were renamed or had their
+ * duty/model updated. The Chief is already declared by the host, so it is never duplicated here.
  */
-export function planBotAgentSync({ agents, bots, chiefName = CHIEF_BOT_NAME }) {
+export function planBotAgentSync({ agents, bots, chiefName = CHIEF_BOT_NAME, normalizeModel }) {
   const known = new Map((agents ?? []).map(agent => [agent.id, agent]))
   const seen = new Set()
-  const add = [], rename = []
+  const add = [], rename = [], update = []
   for (const bot of botList(bots)) {
     const id = typeof bot.id === 'string' ? bot.id : ''
     // Only platform Bots are advertised as agents. DS-Bot also holds other bots (device-agent helpers created by the
@@ -457,11 +564,26 @@ export function planBotAgentSync({ agents, bots, chiefName = CHIEF_BOT_NAME }) {
     seen.add(id)
     const name = typeof bot.name === 'string' && bot.name !== '' ? bot.name : id
     const model = typeof bot.model === 'string' && bot.model !== '' ? bot.model : undefined
+    const role = extractBotDuty(bot)
+    const normalizedModel = typeof normalizeModel === 'function' ? normalizeModel(model) : model
     const agent = known.get(id)
-    if (agent === undefined) add.push({ id, name, ...(model !== undefined ? { model } : {}) })
-    else if (agent.name !== name) rename.push({ agent, name })
+    if (agent === undefined) {
+      add.push({ id, name, ...(model !== undefined ? { model } : {}), ...(role !== undefined ? { role } : {}) })
+    } else {
+      if (agent.name !== name) rename.push({ agent, name })
+      const roleDiff = role !== undefined && agent.role !== role
+      const modelDiff = normalizedModel !== undefined && agent.model !== normalizedModel
+      if (agent.name !== name || roleDiff || modelDiff) {
+        update.push({
+          agent,
+          name,
+          ...(role !== undefined ? { role } : {}),
+          ...(normalizedModel !== undefined ? { model: normalizedModel } : {}),
+        })
+      }
+    }
   }
-  return { add, rename }
+  return { add, rename, update }
 }
 
 /**
@@ -774,8 +896,14 @@ export async function provisionProjectBotToken(opts = {}) {
  * so the caller only refreshes node.hello when a Bot was added or renamed (a repeated snapshot is a
  * no-op: no duplicate agents, no refresh storm).
  */
-export function runBotAgentSync({ agents, bots, addAgent, renameAgent, chiefName = CHIEF_BOT_NAME }) {
-  const { add, rename } = planBotAgentSync({ agents, bots, chiefName })
+export function runBotAgentSync({ agents, bots, addAgent, renameAgent, updateAgent, normalizeModel, chiefName = CHIEF_BOT_NAME }) {
+  const { add, rename, update } = planBotAgentSync({ agents, bots, chiefName, normalizeModel })
+  if (typeof updateAgent === 'function') {
+    if (add.length === 0 && update.length === 0) return false
+    for (const spec of add) agents.push(addAgent(spec))
+    for (const change of update) updateAgent(change.agent, change)
+    return true
+  }
   if (add.length === 0 && rename.length === 0) return false
   for (const spec of add) agents.push(addAgent(spec))
   for (const change of rename) renameAgent(change.agent, change.name)

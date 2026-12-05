@@ -162,7 +162,7 @@ adapter = createDshAdapter({channel,DraftEmitter,model,role:process.env.AA_DSH_R
 // Every non-Chief Bot is its own DSH agent: one adapter pinned to that Bot id over the same host process.
 // Enable eagerResume so permanent Project Bot sessions restore their event observer on startup and background wakes
 // never overflow the 512-frame `unrouted` buffer before the user opens the session.
-const serverBotAgent = ({ id, name, model: botModel }) => ({ id, name, kind: 'server-bot', eagerResume: true, ...(botModel ? { model: botModel } : {}), adapter: createDshAdapter({ channel, DraftEmitter, model: botModel || model, role: 'chief', fixedBotId: id, forkSupported: false, observeVault, catalog }) })
+const serverBotAgent = ({ id, name, role: botRole, model: botModel }) => ({ id, name, kind: 'server-bot', eagerResume: true, ...(botRole ? { role: botRole } : {}), ...(botModel ? { model: botModel } : {}), adapter: createDshAdapter({ channel, DraftEmitter, model: botModel || model, role: 'chief', fixedBotId: id, forkSupported: false, observeVault, catalog }) })
 // The hub's `node.bot.create` path: DS-Bot creates (and persists) the Bot, the host pins the platform
 // tools on it and answers with its identity; the node declares that identity as a `server-bot` agent.
 // A create in flight is held out of the runtime-state mirror: node.bot.create declares it itself, so
@@ -182,7 +182,7 @@ const botHost = isChief ? {
     if (typeof input?.name === 'string' && input.name !== '') pendingBotNames.add(input.name)
     try {
       const r = await channel.request('bot.create', input)
-      return { agent: serverBotAgent({ id: r.agentId, name: r.name, model: r.model ?? model }) }
+      return { agent: serverBotAgent({ id: r.agentId, name: r.name, ...(r.role ? { role: r.role } : {}), model: r.model ?? model }) }
     } catch (error) {
       // Keep the runtime's platform-known code/message/details (E_CONFLICT for duplicate Bot name, E_VALIDATION for DS-Bot refusal):
       // the hub turns it into the right HTTP status and the UI explains the real reason instead of a generic conflict/failure.
@@ -210,7 +210,18 @@ const refreshAgents = async () => {
 let botSyncTimer, pendingBots, botSyncBooted = false, nodeStarted = false, botsDirtyDuringStart = false
 const applyBots = bots => {
   const visible = pendingBotNames.size === 0 ? botList(bots) : botList(bots).filter(bot => !pendingBotNames.has(bot.name))
-  let changed = runBotAgentSync({ agents, bots: visible, addAgent: spec => serverBotAgent({ id: spec.id, name: spec.name, model: spec.model ? (bareModel(provider.provider, spec.model) ?? model) : model }), renameAgent: (agent, name) => { agent.name = name } })
+  const normalizeBotModel = raw => (raw ? (bareModel(provider.provider, raw) ?? model) : model)
+  let changed = runBotAgentSync({
+    agents,
+    bots: visible,
+    normalizeModel: normalizeBotModel,
+    addAgent: spec => serverBotAgent({ id: spec.id, name: spec.name, ...(spec.role ? { role: spec.role } : {}), model: normalizeBotModel(spec.model) }),
+    updateAgent: (agent, change) => {
+      agent.name = change.name
+      if (change.role !== undefined) agent.role = change.role
+      if (change.model !== undefined) agent.model = change.model
+    },
+  })
   // A Bot deleted on the runtime must leave the declaration too (add/rename alone would keep a ghost agent).
   if (removeMissingBotAgents({ agents, bots: visible })) changed = true
   if (changed) {

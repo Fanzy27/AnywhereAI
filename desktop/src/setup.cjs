@@ -4,7 +4,7 @@ const path = require("node:path"),
   fs = require("node:fs"),
   http = require("node:http"),
   https = require("node:https");
-const { randomBytes, createHash } = require("node:crypto"),
+const { randomBytes, createHash, createCipheriv, createDecipheriv } = require("node:crypto"),
   { pathToFileURL } = require("node:url");
 const { nodeDist, loadNodePackage } = require("./dsh-host.cjs");
 const { createCoreProcess } = require("./core-process.cjs");
@@ -137,7 +137,7 @@ const stripBuiltinDsh = (ids) =>
 const hasLegacyDshIds = (ids) =>
   Array.isArray(ids) && ids.some((id) => typeof id !== "string" || id.trim() !== id || isBuiltinDshAgentId(id));
 
-function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager, dev = false, devUrl, devOrigin, onProvisionProgress, onMigrationProgress, onVaultSyncState, onSecretsChanged, onAgentsUpdated, onLocalCoreReady, onLocalCoreState, machineFingerprint, agentScanTtlMs = 60_000, shutdownStepTimeoutMs = 2_500, scanAgentsImpl, utilityProcess }) {
+function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager, dev = false, devUrl, devOrigin, onProvisionProgress, onMigrationProgress, onPendingMigrationChanged, onVaultSyncState, onSecretsChanged, onAgentsUpdated, onLocalCoreReady, onLocalCoreState, machineFingerprint, agentScanTtlMs = 60_000, shutdownStepTimeoutMs = 2_500, scanAgentsImpl, utilityProcess }) {
   const allowedDevOrigin = resolveDevOrigin({ dev, devUrl, devOrigin });
   const dir = app.getPath("userData"),
     file = path.join(dir, "setup-secrets.bin");
@@ -269,6 +269,137 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
   const notifySecretsChanged = () => {
     try { onSecretsChanged?.(); } catch { /* best effort */ }
   };
+  const toPublicPendingMigration = (pm) => {
+    if (!pm || typeof pm !== "object") return null;
+    return {
+      pendingJoinId: pm.pendingJoinId,
+      url: pm.url,
+      scenario: pm.scenario,
+      needsChoice: true,
+      alreadyConnected: true,
+      supportsMigrationApi: Boolean(pm.supportsMigrationApi),
+      localLive: Boolean(pm.localLive),
+      localSummary: pm.localSummary,
+      remoteSummary: pm.remoteSummary,
+      preview: pm.preview ?? null,
+      localModel: pm.localModel ?? null,
+    };
+  };
+  const notifyPendingMigrationChanged = () => {
+    try {
+      const pub = data.mode === "remote" && data.pendingMigration ? toPublicPendingMigration(data.pendingMigration) : null;
+      onPendingMigrationChanged?.(pub);
+    } catch { /* best effort */ }
+  };
+  const encryptStagedBuffer = (buf, key) => {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", key, iv);
+    const enc = Buffer.concat([cipher.update(buf), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return Buffer.concat([iv, tag, enc]);
+  };
+  const decryptStagedBuffer = (raw, keyHex) => {
+    const key = Buffer.from(String(keyHex || ""), "hex");
+    if (key.length !== 32 || raw.length < 28) throw new Error("E_MIGRATION_STAGE_CORRUPT");
+    const iv = raw.subarray(0, 12);
+    const tag = raw.subarray(12, 28);
+    const body = raw.subarray(28);
+    const decipher = createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(body), decipher.final()]);
+  };
+  const clearStagedPendingMigration = ({ saveNow = true, notify = true } = {}) => {
+    const prev = data.pendingMigration;
+    if (!prev) return;
+    if (prev.stagedDir) {
+      try { fs.rmSync(prev.stagedDir, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+    delete data.pendingMigration;
+    if (saveNow) save();
+    if (notify) notifyPendingMigrationChanged();
+  };
+  async function stageLocalSnapshotForPendingMigration({ pendingId, localBase, localToken, sourceLabel }) {
+    if (!localBase || !localToken) return null;
+    const expRes = await fetch(localBase + "/api/v1/migration/export", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer " + localToken,
+        "content-type": "application/json",
+        accept: "application/json",
+      },
+      body: JSON.stringify({
+        includeSecrets: true,
+        includeInlineAssets: true,
+        sourceLabel,
+      }),
+      signal: AbortSignal.timeout(60000),
+      redirect: "error",
+    });
+    const expJson = await expRes.json().catch(() => null);
+    if (!expRes.ok || !expJson?.bundle) return null;
+    const key = randomBytes(32);
+    const stagedDir = path.join(dir, "pending-migrations", pendingId);
+    fs.mkdirSync(stagedDir, { recursive: true, mode: 0o700 });
+    const bundleFile = path.join(stagedDir, "bundle.enc");
+    fs.writeFileSync(bundleFile, encryptStagedBuffer(Buffer.from(JSON.stringify(expJson.bundle), "utf8"), key), { mode: 0o600 });
+    const assetFiles = [];
+    const omitted = Array.isArray(expJson.bundle.assets)
+      ? expJson.bundle.assets.filter((a) => a && !a.dataBase64 && a.path)
+      : [];
+    if (omitted.length > 0) {
+      const assetsDir = path.join(stagedDir, "assets");
+      fs.mkdirSync(assetsDir, { recursive: true, mode: 0o700 });
+      const lBase = String(localBase).replace(/\/+$/, "");
+      for (let i = 0; i < omitted.length; i++) {
+        const a = omitted[i];
+        try {
+          const encoded = a.path.split("/").map((s) => encodeURIComponent(s)).join("/");
+          const dl = await fetch(`${lBase}/api/v1/docs/assets/${encoded}`, {
+            headers: { authorization: "Bearer " + localToken },
+            signal: AbortSignal.timeout(30_000),
+          });
+          if (!dl.ok) continue;
+          const rawBuf = Buffer.from(await dl.arrayBuffer());
+          const outFile = path.join(assetsDir, `${i}.enc`);
+          fs.writeFileSync(outFile, encryptStagedBuffer(rawBuf, key), { mode: 0o600 });
+          assetFiles.push({ path: a.path, mediaType: a.mediaType || "application/octet-stream", file: outFile });
+        } catch {
+          /* non-fatal per-asset failure */
+        }
+      }
+    }
+    return {
+      stagedDir,
+      bundleFile,
+      encKeyHex: key.toString("hex"),
+      assetFiles,
+    };
+  }
+  async function uploadStagedAssets(assetFiles, encKeyHex, remoteUrl, remoteToken) {
+    if (!Array.isArray(assetFiles) || assetFiles.length === 0 || !remoteUrl || !remoteToken) return 0;
+    const rBase = String(remoteUrl).replace(/\/+$/, "");
+    let uploaded = 0;
+    for (const item of assetFiles) {
+      try {
+        if (!item?.file || !item?.path || !fs.existsSync(item.file)) continue;
+        const buf = decryptStagedBuffer(fs.readFileSync(item.file), encKeyHex);
+        const up = await fetch(`${rBase}/api/v1/docs/assets`, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer " + remoteToken,
+            "content-type": item.mediaType || "application/octet-stream",
+            "x-asset-path": encodeURIComponent(item.path),
+          },
+          body: buf,
+          signal: AbortSignal.timeout(60_000),
+        });
+        if (up.ok) uploaded++;
+      } catch {
+        /* non-fatal per-asset failure */
+      }
+    }
+    return uploaded;
+  }
   const secretStore = {
     get: (k) => {
       load();
@@ -771,7 +902,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       model: m.model,
     };
   }
-  function makeLocalServerBotAgent(dsh, { id, name, model: botModel }) {
+  function makeLocalServerBotAgent(dsh, { id, name, role: botRole, model: botModel }) {
     const effectiveModel = botModel || data.model?.model;
     const catalog = makeLocalCatalog();
     return {
@@ -779,6 +910,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       name: name || id,
       kind: "server-bot",
       eagerResume: true,
+      ...(botRole ? { role: botRole } : {}),
       ...(effectiveModel ? { model: effectiveModel } : {}),
       adapter: dsh.mod.createDshAdapter({
         channel: dsh.channel,
@@ -836,6 +968,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
             agent: makeLocalServerBotAgent(dsh, {
               id: r.agentId,
               name: r.name,
+              ...(r.role ? { role: r.role } : {}),
               model: r.model ?? data.model?.model,
             }),
           };
@@ -966,15 +1099,22 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       const dsh = dshAdapter;
       const list = botHostMod.botList(bots);
       const visible = pendingBotNames.size === 0 ? list : list.filter((bot) => !pendingBotNames.has(bot.name));
+      const normalizeLocalModel = (raw) => (raw ? (botHostMod.bareModel(dsh.providerName || 'user-configured', raw) ?? data.model?.model) : data.model?.model);
       let changed = botHostMod.runBotAgentSync({
         agents: currentAdapters,
         bots: visible,
+        normalizeModel: normalizeLocalModel,
         addAgent: (spec) => makeLocalServerBotAgent(dsh, {
           id: spec.id,
           name: spec.name,
-          model: spec.model ? (botHostMod.bareModel(dsh.providerName || 'user-configured', spec.model) ?? data.model?.model) : data.model?.model,
+          ...(spec.role ? { role: spec.role } : {}),
+          model: normalizeLocalModel(spec.model),
         }),
-        renameAgent: (agent, name) => { agent.name = name; },
+        updateAgent: (agent, change) => {
+          agent.name = change.name;
+          if (change.role !== undefined) agent.role = change.role;
+          if (change.model !== undefined) agent.model = change.model;
+        },
       });
       if (botHostMod.removeMissingBotAgents({ agents: currentAdapters, bots: visible })) changed = true;
       if (changed) {
@@ -1005,9 +1145,11 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       const prevMode = data.mode;
       const prevTarget = data.target;
       if (data.mode === "remote") {
-        // Stop remote manager + VaultReplica BEFORE parking the remote vault replica and starting local Core.
+        // Stop remote manager + SSH relays + VaultReplica BEFORE parking the remote vault replica and starting local Core.
+        await stopRelayManager();
         await stopManager();
         if (disposed) throw new Error("E_ABORTED");
+        clearStagedPendingMigration({ saveNow: false });
         delete data.clientToken;
         delete data.device;
         delete data.agentToken;
@@ -1174,7 +1316,11 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       await waitOnline(manager);
       await replayCachedMcpSync(manager);
       if (!disposed) {
-        void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+        if (prevMode === "remote") {
+          await reconnectSshRelaysBounded({ timeoutMs: 10_000 });
+        } else {
+          void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+        }
       }
       return { hub: hub(), deviceId: data.device?.deviceId };
     })().finally(() => {
@@ -1293,6 +1439,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     const manager = await getManager();
     const st = manager.status?.();
     if (urlChanged || hadLegacyDsh || st?.state !== "online") {
+      if (urlChanged) await stopRelayManager();
       await stopManager();
       currentAdapters = await adapters();
       if (urlChanged) {
@@ -1309,7 +1456,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
         );
       }
     }
-    void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+    await reconnectSshRelaysBounded({ timeoutMs: 10_000 });
     return { hub: hub(), deviceId: existingDeviceId, reused: true };
   }
   async function remote(input) {
@@ -1332,6 +1479,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       prevHubEnv = managerEnv.AA_HUB_URL,
       prevDeviceId = data.device?.deviceId;
     const manager = await getManager();
+    await stopRelayManager();
     await stopManager();
     if (core) {
       await core.stop();
@@ -1379,7 +1527,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       });
       await manager.start();
       await waitOnline(manager);
-      void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+      await reconnectSshRelaysBounded({ timeoutMs: 12_000 });
     } else {
       if (switchingServer) {
         credentials.clear();
@@ -1411,7 +1559,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
         }
         await manager.start();
         await waitOnline(manager);
-        void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+        await reconnectSshRelaysBounded({ timeoutMs: 12_000 });
       }
     }
     void applyModelPolicy(input?.modelPolicy || "if_unconfigured").catch(() => undefined);
@@ -1503,6 +1651,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       prevTarget = data.target,
       prevDeviceId = data.device?.deviceId;
     const manager = await getManager();
+    await stopRelayManager();
     await stopManager();
     if (core) { await core.stop(); await pg.stop(); core = pg = undefined; }
     if (!sameServerHost(prevTarget, url)) credentials.clear();
@@ -1541,7 +1690,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
         `HTTP pairing succeeded (deviceId=${body.deviceId}; credentials saved — do NOT retry the consumed code), but the WebSocket link (${wsUrl(url)}) did not come online. If behind nginx/proxy, verify proxy_http_version 1.1 + Upgrade + Connection "upgrade" headers.`,
       );
     }
-    void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+    await reconnectSshRelaysBounded({ timeoutMs: 12_000 });
     void applyModelPolicy(input?.modelPolicy || "if_unconfigured").catch(() => undefined);
     return { hub: hub(), deviceId: body.deviceId };
   }
@@ -1805,125 +1954,14 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
         : null,
     };
   }
-  /**
-   * Execute the user's chosen migration strategy and switch Desktop cleanly to the target Remote Server.
-   */
-  async function completeRemoteSwitch(input) {
-    load();
-    pruneExpiredPendingSwitches();
-    const pendingId = typeof input?.pendingJoinId === "string" ? input.pendingJoinId.trim() : "";
-    const pending = pendingSwitches.get(pendingId);
-    if (!pending) throw makeSetupError("E_MIGRATION_EXPIRED", "Migration session expired; please reconnect.");
-
-    const plan = input?.plan && typeof input.plan === "object" ? input.plan : {};
-    const strategy = ["server_only", "merge", "local_override"].includes(plan.strategy) ? plan.strategy : "server_only";
-    const docConflictPolicy = ["keep_both", "merge3", "prefer_server", "prefer_local"].includes(plan.docConflictPolicy)
-      ? plan.docConflictPolicy
-      : "keep_both";
-    const chiefPolicy = ["keep_server_handoff", "keep_server_archive_only", "replace_with_local_handoff", "discard_local"].includes(plan.chiefPolicy)
-      ? plan.chiefPolicy
-      : strategy === "server_only"
-        ? "discard_local"
-        : strategy === "local_override"
-          ? "replace_with_local_handoff"
-          : "keep_server_handoff";
-    const modelPolicy = ["keep_server", "use_local", "if_unconfigured"].includes(plan.modelPolicy)
-      ? plan.modelPolicy
-      : "if_unconfigured";
-    const categories = plan.categories && typeof plan.categories === "object" ? plan.categories : undefined;
-    const sourceLabel = (require("node:os").hostname() || "本机版").slice(0, 80);
-
-    const emitProgress = (step, percent, messageKey) => {
-      try {
-        onMigrationProgress?.({ pendingJoinId: pendingId, step, percent, messageKey });
-      } catch { /* ignore */ }
-    };
-
-    let report = null;
-    const localBase = data.mode === "local" ? (target || data.target) : undefined;
-    const localToken = data.adminToken || data.clientToken;
-
-    // 1. Export & apply local data BEFORE stopping local Core (only when user opted to merge or override).
-    if (strategy !== "server_only" && localBase && localToken) {
-      emitProgress("export", 20, "migration.progress.export");
-      const expRes = await fetch(localBase + "/api/v1/migration/export", {
-        method: "POST",
-        headers: {
-          authorization: "Bearer " + localToken,
-          "content-type": "application/json",
-          accept: "application/json",
-        },
-        body: JSON.stringify({
-          includeSecrets: true,
-          includeInlineAssets: true,
-          sourceLabel,
-        }),
-        signal: AbortSignal.timeout(60000),
-        redirect: "error",
-      });
-      const expJson = await expRes.json().catch(() => null);
-      if (!expRes.ok || !expJson?.bundle) {
-        throw makeSetupError(
-          expJson?.error?.code || "E_MIGRATION_EXPORT_FAILED",
-          expJson?.error?.message || `Local export failed (HTTP ${expRes.status})`,
-        );
-      }
-
-      emitProgress("apply", 50, "migration.progress.apply");
-      const applyOptions = {
-        strategy,
-        docConflictPolicy,
-        chiefPolicy,
-        modelPolicy,
-        ...(categories ? { categories } : {}),
-        ...(pending.deviceId ? { targetDeviceId: pending.deviceId } : {}),
-        archiveRemoteOnlyDocsOnOverride: plan.archiveRemoteOnlyDocsOnOverride !== false,
-        createBackup: plan.createBackup !== false,
-        sourceLabel,
-      };
-      if (pending.supportsMigrationApi) {
-        const appRes = await fetch(pending.url + "/api/v1/migration/apply", {
-          method: "POST",
-          headers: {
-            authorization: "Bearer " + pending.clientToken,
-            "content-type": "application/json",
-            accept: "application/json",
-          },
-          body: JSON.stringify({ bundle: expJson.bundle, options: applyOptions }),
-          signal: AbortSignal.timeout(120000),
-          redirect: "error",
-        });
-        const appJson = await appRes.json().catch(() => null);
-        if (!appRes.ok || !appJson?.report) {
-          throw makeSetupError(
-            appJson?.error?.code || "E_MIGRATION_APPLY_FAILED",
-            appJson?.error?.message || `Remote migration apply failed (HTTP ${appRes.status})`,
-          );
-        }
-        report = appJson.report;
-      } else {
-        report = await applyMigrationLegacyFallback(expJson.bundle, applyOptions, pending.url, pending.clientToken);
-      }
-
-      emitProgress("assets", 70, "migration.progress.assets");
-      const extraAssets = await syncOmittedAssets(expJson.bundle.assets, {
-        localTarget: localBase,
-        localToken,
-        remoteUrl: pending.url,
-        remoteToken: pending.clientToken,
-      });
-      if (report?.docs && extraAssets > 0) {
-        report.docs.assetsImported = (report.docs.assetsImported || 0) + extraAssets;
-      }
-    }
-
-    // 2. Cut over Desktop to the Remote Hub cleanly (park local Vault first so VaultReplica starts clean).
+  async function cutOverToRemoteHub(pending, emitProgress = () => {}) {
     emitProgress("switch", 82, "migration.progress.switch");
     await startGateway();
     const prevMode = data.mode,
       prevTarget = data.target,
       prevDeviceId = data.device?.deviceId;
     const manager = await getManager();
+    await stopRelayManager();
     await stopManager();
     if (core) {
       await core.stop();
@@ -2015,7 +2053,313 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       }
     }
 
-    void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+    if (data.clientToken && origin) {
+      const nextHubJson = JSON.stringify(hub());
+      if (data.browser?.["aa.hub"] !== nextHubJson) {
+        data.browser = { ...data.browser, "aa.hub": nextHubJson };
+        save();
+        notifySecretsChanged();
+      }
+    }
+    await reconnectSshRelaysBounded({ timeoutMs: 15_000, emitProgress, percent: 93 });
+    return vaultSwitch;
+  }
+
+  /**
+   * Connect Desktop to the target Remote Server immediately.
+   * When Local Edition holds existing data, exports & encrypts a complete local migration snapshot
+   * BEFORE stopping local Core, switches Desktop cleanly to Remote Mode right away, and persists
+   * `data.pendingMigration` so the conflict dialog pops up immediately and survives closing the setup
+   * modal or restarting the app until resolved.
+   */
+  async function connectRemoteWithMigrationCheck(input) {
+    const inspected = await inspectMigration(input);
+    const pendingId = inspected.pendingJoinId;
+    const pending = pendingSwitches.get(pendingId);
+    if (!pending) throw makeSetupError("E_MIGRATION_EXPIRED", "Migration session expired; please reconnect.");
+
+    const initialModelPolicy = input?.syncModelApi === false ? "keep_server" : "if_unconfigured";
+    if (!inspected.needsChoice) {
+      const done = await completeRemoteSwitch({
+        pendingJoinId: pendingId,
+        plan: {
+          strategy: "server_only",
+          docConflictPolicy: "keep_both",
+          chiefPolicy: "discard_local",
+          modelPolicy: initialModelPolicy,
+        },
+      });
+      return { ...done, pendingMigration: null };
+    }
+
+    const sourceLabel = (require("node:os").hostname() || "本机版").slice(0, 80);
+    const localBase = data.mode === "local" ? (target || data.target) : undefined;
+    const localToken = data.adminToken || data.clientToken;
+    let staged = null;
+    if (pending.localLive && localBase && localToken) {
+      try {
+        staged = await stageLocalSnapshotForPendingMigration({
+          pendingId,
+          localBase,
+          localToken,
+          sourceLabel,
+        });
+      } catch {
+        staged = null;
+      }
+    }
+
+    const vaultSwitch = await cutOverToRemoteHub(pending);
+    pendingSwitches.delete(pendingId);
+
+    // Replace any older unresolved pending migration snapshot before saving the new one.
+    clearStagedPendingMigration({ saveNow: false, notify: false });
+    data.pendingMigration = {
+      pendingJoinId: pendingId,
+      url: inspected.url,
+      scenario: inspected.scenario,
+      needsChoice: true,
+      alreadyConnected: true,
+      supportsMigrationApi: inspected.supportsMigrationApi,
+      localLive: inspected.localLive,
+      localSummary: inspected.localSummary,
+      remoteSummary: inspected.remoteSummary,
+      preview: inspected.preview ?? null,
+      localModel: inspected.localModel ?? null,
+      targetDeviceId: pending.deviceId || data.device?.deviceId || null,
+      ...(staged ? {
+        stagedDir: staged.stagedDir,
+        bundleFile: staged.bundleFile,
+        encKeyHex: staged.encKeyHex,
+        assetFiles: staged.assetFiles,
+      } : {}),
+      createdAt: Date.now(),
+    };
+    save();
+
+    const chiefSync = await applyModelPolicy(initialModelPolicy).catch((err) => ({
+      synced: false,
+      error: err instanceof Error ? err.message : "E_NETWORK",
+    }));
+
+    notifyPendingMigrationChanged();
+    return {
+      hub: hub(),
+      deviceId: data.device?.deviceId,
+      chiefSync,
+      ...(vaultSwitch?.backupDir ? { vaultBackupDir: vaultSwitch.backupDir } : {}),
+      pendingMigration: toPublicPendingMigration(data.pendingMigration),
+    };
+  }
+
+  /**
+   * Execute the user's chosen migration strategy.
+   * Supports BOTH:
+   * - Pre-switch pending joins (`pendingSwitches` from `inspectMigration`): exports local data,
+   *   applies to remote, cuts over Desktop to Remote Mode, and applies modelPolicy.
+   * - Post-switch persisted pending migrations (`data.pendingMigration` from `connectRemoteWithMigrationCheck`):
+   *   Desktop is ALREADY connected in Remote Mode; applies the staged encrypted local snapshot
+   *   (or discards it for `server_only`), applies modelPolicy, and clears `data.pendingMigration`.
+   */
+  async function completeRemoteSwitch(input) {
+    load();
+    pruneExpiredPendingSwitches();
+    const pendingId = typeof input?.pendingJoinId === "string" ? input.pendingJoinId.trim() : "";
+    const pending = pendingSwitches.get(pendingId);
+    const persisted = !pending && data.pendingMigration && (!pendingId || data.pendingMigration.pendingJoinId === pendingId)
+      ? data.pendingMigration
+      : null;
+    if (!pending && !persisted) {
+      throw makeSetupError("E_MIGRATION_EXPIRED", "Migration session expired; please reconnect.");
+    }
+
+    const effectiveId = pending ? pendingId : persisted.pendingJoinId;
+    const plan = input?.plan && typeof input.plan === "object" ? input.plan : {};
+    const strategy = ["server_only", "merge", "local_override"].includes(plan.strategy) ? plan.strategy : "server_only";
+    const docConflictPolicy = ["keep_both", "merge3", "prefer_server", "prefer_local"].includes(plan.docConflictPolicy)
+      ? plan.docConflictPolicy
+      : "keep_both";
+    const chiefPolicy = ["keep_server_handoff", "keep_server_archive_only", "replace_with_local_handoff", "discard_local"].includes(plan.chiefPolicy)
+      ? plan.chiefPolicy
+      : strategy === "server_only"
+        ? "discard_local"
+        : strategy === "local_override"
+          ? "replace_with_local_handoff"
+          : "keep_server_handoff";
+    const modelPolicy = ["keep_server", "use_local", "if_unconfigured"].includes(plan.modelPolicy)
+      ? plan.modelPolicy
+      : "if_unconfigured";
+    const categories = plan.categories && typeof plan.categories === "object" ? plan.categories : undefined;
+    const sourceLabel = (require("node:os").hostname() || "本机版").slice(0, 80);
+
+    const emitProgress = (step, percent, messageKey) => {
+      try {
+        onMigrationProgress?.({ pendingJoinId: effectiveId, step, percent, messageKey });
+      } catch { /* ignore */ }
+    };
+
+    // Post-switch resolution path: Desktop is ALREADY connected to the remote server.
+    if (persisted) {
+      let report = null;
+      const remoteUrl = data.target || persisted.url;
+      const remoteToken = data.clientToken;
+      if (strategy !== "server_only") {
+        emitProgress("export", 20, "migration.progress.export");
+        let bundle = null;
+        if (persisted.bundleFile && persisted.encKeyHex && fs.existsSync(persisted.bundleFile)) {
+          try {
+            const raw = decryptStagedBuffer(fs.readFileSync(persisted.bundleFile), persisted.encKeyHex);
+            bundle = JSON.parse(raw.toString("utf8"));
+          } catch (err) {
+            throw makeSetupError(
+              "E_MIGRATION_EXPORT_FAILED",
+              `Failed to read staged local migration snapshot: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+        if (bundle && remoteUrl && remoteToken) {
+          emitProgress("apply", 50, "migration.progress.apply");
+          const applyOptions = {
+            strategy,
+            docConflictPolicy,
+            chiefPolicy,
+            modelPolicy,
+            ...(categories ? { categories } : {}),
+            ...(persisted.targetDeviceId || data.device?.deviceId ? { targetDeviceId: persisted.targetDeviceId || data.device?.deviceId } : {}),
+            archiveRemoteOnlyDocsOnOverride: plan.archiveRemoteOnlyDocsOnOverride !== false,
+            createBackup: plan.createBackup !== false,
+            sourceLabel,
+          };
+          if (persisted.supportsMigrationApi) {
+            const appRes = await fetch(remoteUrl + "/api/v1/migration/apply", {
+              method: "POST",
+              headers: {
+                authorization: "Bearer " + remoteToken,
+                "content-type": "application/json",
+                accept: "application/json",
+              },
+              body: JSON.stringify({ bundle, options: applyOptions }),
+              signal: AbortSignal.timeout(120000),
+              redirect: "error",
+            });
+            const appJson = await appRes.json().catch(() => null);
+            if (!appRes.ok || !appJson?.report) {
+              throw makeSetupError(
+                appJson?.error?.code || "E_MIGRATION_APPLY_FAILED",
+                appJson?.error?.message || `Remote migration apply failed (HTTP ${appRes.status})`,
+              );
+            }
+            report = appJson.report;
+          } else {
+            report = await applyMigrationLegacyFallback(bundle, applyOptions, remoteUrl, remoteToken);
+          }
+          emitProgress("assets", 70, "migration.progress.assets");
+          const extraAssets = await uploadStagedAssets(persisted.assetFiles, persisted.encKeyHex, remoteUrl, remoteToken);
+          if (report?.docs && extraAssets > 0) {
+            report.docs.assetsImported = (report.docs.assetsImported || 0) + extraAssets;
+          }
+        }
+      }
+
+      await reconnectSshRelaysBounded({ timeoutMs: 15_000, emitProgress, percent: 85 });
+
+      emitProgress("model", 95, "migration.progress.model");
+      const chiefSync = await applyModelPolicy(modelPolicy).catch((err) => ({
+        synced: false,
+        error: err instanceof Error ? err.message : "E_NETWORK",
+      }));
+
+      clearStagedPendingMigration({ saveNow: true });
+      emitProgress("done", 100, "migration.progress.done");
+      return {
+        hub: hub(),
+        deviceId: data.device?.deviceId,
+        report,
+        chiefSync,
+        alreadyConnected: true,
+      };
+    }
+
+    let report = null;
+    const localBase = data.mode === "local" ? (target || data.target) : undefined;
+    const localToken = data.adminToken || data.clientToken;
+
+    // 1. Export & apply local data BEFORE stopping local Core (only when user opted to merge or override).
+    if (strategy !== "server_only" && localBase && localToken) {
+      emitProgress("export", 20, "migration.progress.export");
+      const expRes = await fetch(localBase + "/api/v1/migration/export", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer " + localToken,
+          "content-type": "application/json",
+          accept: "application/json",
+        },
+        body: JSON.stringify({
+          includeSecrets: true,
+          includeInlineAssets: true,
+          sourceLabel,
+        }),
+        signal: AbortSignal.timeout(60000),
+        redirect: "error",
+      });
+      const expJson = await expRes.json().catch(() => null);
+      if (!expRes.ok || !expJson?.bundle) {
+        throw makeSetupError(
+          expJson?.error?.code || "E_MIGRATION_EXPORT_FAILED",
+          expJson?.error?.message || `Local export failed (HTTP ${expRes.status})`,
+        );
+      }
+
+      emitProgress("apply", 50, "migration.progress.apply");
+      const applyOptions = {
+        strategy,
+        docConflictPolicy,
+        chiefPolicy,
+        modelPolicy,
+        ...(categories ? { categories } : {}),
+        ...(pending.deviceId ? { targetDeviceId: pending.deviceId } : {}),
+        archiveRemoteOnlyDocsOnOverride: plan.archiveRemoteOnlyDocsOnOverride !== false,
+        createBackup: plan.createBackup !== false,
+        sourceLabel,
+      };
+      if (pending.supportsMigrationApi) {
+        const appRes = await fetch(pending.url + "/api/v1/migration/apply", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer " + pending.clientToken,
+            "content-type": "application/json",
+            accept: "application/json",
+          },
+          body: JSON.stringify({ bundle: expJson.bundle, options: applyOptions }),
+          signal: AbortSignal.timeout(120000),
+          redirect: "error",
+        });
+        const appJson = await appRes.json().catch(() => null);
+        if (!appRes.ok || !appJson?.report) {
+          throw makeSetupError(
+            appJson?.error?.code || "E_MIGRATION_APPLY_FAILED",
+            appJson?.error?.message || `Remote migration apply failed (HTTP ${appRes.status})`,
+          );
+        }
+        report = appJson.report;
+      } else {
+        report = await applyMigrationLegacyFallback(expJson.bundle, applyOptions, pending.url, pending.clientToken);
+      }
+
+      emitProgress("assets", 70, "migration.progress.assets");
+      const extraAssets = await syncOmittedAssets(expJson.bundle.assets, {
+        localTarget: localBase,
+        localToken,
+        remoteUrl: pending.url,
+        remoteToken: pending.clientToken,
+      });
+      if (report?.docs && extraAssets > 0) {
+        report.docs.assetsImported = (report.docs.assetsImported || 0) + extraAssets;
+      }
+    }
+
+    // 2. Cut over Desktop to the Remote Hub cleanly (park local Vault first so VaultReplica starts clean).
+    const vaultSwitch = await cutOverToRemoteHub(pending, emitProgress);
 
     emitProgress("model", 95, "migration.progress.model");
     const chiefSync = await applyModelPolicy(modelPolicy).catch((err) => ({
@@ -2024,6 +2368,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     }));
 
     pendingSwitches.delete(pendingId);
+    clearStagedPendingMigration({ saveNow: true });
     emitProgress("done", 100, "migration.progress.done");
     return {
       hub: hub(),
@@ -2033,10 +2378,39 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       ...(vaultSwitch?.backupDir ? { vaultBackupDir: vaultSwitch.backupDir } : {}),
     };
   }
+  async function resolvePendingMigration(input) {
+    load();
+    const pendingJoinId = typeof input?.pendingJoinId === "string" && input.pendingJoinId.trim()
+      ? input.pendingJoinId.trim()
+      : (data.pendingMigration?.pendingJoinId || "");
+    if (!pendingJoinId) {
+      throw makeSetupError("E_MIGRATION_EXPIRED", "No pending migration conflict to resolve.");
+    }
+    const plan = input?.plan && typeof input.plan === "object"
+      ? input.plan
+      : {
+          strategy: input?.strategy,
+          docConflictPolicy: input?.docConflictPolicy,
+          chiefPolicy: input?.chiefPolicy,
+          modelPolicy: input?.modelPolicy,
+          categories: input?.categories,
+          archiveRemoteOnlyDocsOnOverride: input?.archiveRemoteOnlyDocsOnOverride,
+          createBackup: input?.createBackup,
+        };
+    return completeRemoteSwitch({ pendingJoinId, plan });
+  }
   async function cancelPendingRemoteSwitch(input) {
+    load();
     const pendingId = typeof input?.pendingJoinId === "string" ? input.pendingJoinId.trim() : "";
     const pending = pendingSwitches.get(pendingId);
-    if (!pending) return { canceled: true };
+    if (!pending) {
+      if (data.pendingMigration && (!pendingId || data.pendingMigration.pendingJoinId === pendingId)) {
+        // Desktop is already connected to the remote server; closing/deferring the modal must NOT disconnect
+        // or drop the staged local snapshot. Keep it persisted until the user chooses a strategy.
+        return { canceled: false, deferred: true, alreadyConnected: true };
+      }
+      return { canceled: true };
+    }
     pendingSwitches.delete(pendingId);
     if (pending.authKind === "join" && pending.deviceId && pending.clientToken) {
       await request(
@@ -2236,7 +2610,14 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
             clearTimeout(onlineWaitTimer);
           }
           if (!disposed) {
-            void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+            void adoptOfflineHubSshRelays()
+              .catch(() => undefined)
+              .then(() => {
+                if (!disposed && hasAutoConnectSshRelays()) {
+                  return getRelayManager().then((rm) => rm.connectAuto());
+                }
+              })
+              .catch(() => undefined);
           }
         }
         if (!disposed && data.model?.url && data.model?.model && data.clientToken) {
@@ -2271,6 +2652,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
         sshKeys: listSshKeys(),
         sshHosts: listSshHosts(),
         ...(data.managedServer ? { managedServer: data.managedServer } : {}),
+        ...(data.mode === "remote" && data.pendingMigration ? { pendingMigration: toPublicPendingMigration(data.pendingMigration) } : {}),
         ...(data.clientToken ? { hub: hub() } : {}),
         model: data.model
           ? {
@@ -2800,7 +3182,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
           const bare = dsh.botHostMod?.bareModel
             ? (dsh.botHostMod.bareModel(providerName, b.model) ?? data.model.model)
             : (b.model || data.model.model);
-          result.push(makeLocalServerBotAgent(dsh, { id: b.id, name: b.name || b.id, model: bare }));
+          result.push(makeLocalServerBotAgent(dsh, { id: b.id, name: b.name || b.id, ...(b.brief ? { role: b.brief } : {}), model: bare }));
         }
         dsh.syncReady = true;
       }
@@ -3142,6 +3524,165 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     });
     return relayManager;
   }
+  async function stopRelayManager() {
+    if (!relayManager) return;
+    try {
+      await relayManager.stopAll?.();
+    } catch { /* best-effort */ }
+  }
+  function hasAutoConnectSshRelays() {
+    if (relayManager) {
+      try {
+        const list = relayManager.list?.();
+        if (Array.isArray(list)) return list.some((r) => r && r.autoConnect === true);
+      } catch { /* ignore */ }
+    }
+    try {
+      const cfgPath = path.join(dir, "ssh-relays", "ssh-relays.json");
+      if (!fs.existsSync(cfgPath)) return false;
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+      return Array.isArray(parsed?.relays) && parsed.relays.some((r) => r && r.autoConnect === true);
+    } catch {
+      return false;
+    }
+  }
+  /**
+   * When a fresh Desktop (or a new machine / clean userData) connects to an existing Remote Server,
+   * automatically discover offline `ssh-relay` devices already registered on the Hub whose `meta.sshHost`
+   * matches a configured host in this computer's `~/.ssh/config`, and seed them into `SshRelayManager`
+   * so `connectAuto()` reconnects them and the Hub seamlessly adopts their projects & sessions.
+   */
+  async function adoptOfflineHubSshRelays() {
+    if (disposed) return { adopted: 0 };
+    load();
+    const base = target || data.target;
+    const tok = hubAuthToken();
+    if (data.mode !== "remote" || !base || !tok) return { adopted: 0 };
+    const sshHosts = listSshHosts();
+    if (!Array.isArray(sshHosts) || sshHosts.length === 0) return { adopted: 0 };
+
+    let res;
+    try {
+      res = await request(base, "/api/v1/devices", null, tok);
+    } catch {
+      return { adopted: 0 };
+    }
+    const list = Array.isArray(res?.devices) ? res.devices : [];
+    const offlineRelays = list.filter((d) =>
+      d
+      && d.revoked !== true
+      && d.online !== true
+      && d.meta?.transport === "ssh-relay"
+      && typeof d.meta?.sshHost === "string"
+      && d.meta.sshHost.trim().length > 0,
+    );
+    if (offlineRelays.length === 0) return { adopted: 0 };
+
+    const findSshEntry = (sshHost) => {
+      const want = sshHost.trim().toLowerCase();
+      return (
+        sshHosts.find((h) => typeof h?.alias === "string" && h.alias.trim().toLowerCase() === want)
+        || sshHosts.find((h) => typeof h?.hostName === "string" && h.hostName.trim().toLowerCase() === want)
+      );
+    };
+
+    const candidates = [];
+    for (const d of offlineRelays) {
+      const sshHost = d.meta.sshHost.trim();
+      const matched = findSshEntry(sshHost);
+      if (!matched) continue;
+      candidates.push({ device: d, sshHost, matched });
+    }
+    if (candidates.length === 0) return { adopted: 0 };
+
+    const rm = await getRelayManager();
+    const existing = rm.list?.() ?? [];
+    let adopted = 0;
+    for (const { device: d, sshHost, matched } of candidates) {
+      const remoteHostname = typeof d.meta?.remoteHostname === "string" ? d.meta.remoteHostname.trim().toLowerCase() : "";
+      const remoteHome = typeof d.meta?.remoteHome === "string" ? d.meta.remoteHome.trim() : "";
+      const sshUser = typeof d.meta?.sshUser === "string" && d.meta.sshUser.trim()
+        ? d.meta.sshUser.trim()
+        : (typeof matched.user === "string" && matched.user.trim() ? matched.user.trim() : undefined);
+
+      const alreadyExists = existing.some((p) => {
+        if (!p) return false;
+        if (p.deviceId && p.deviceId === d.id) return true;
+        const pHost = typeof p.host === "string" ? p.host.trim().toLowerCase() : "";
+        const pUser = typeof p.user === "string" ? p.user.trim() : "";
+        if (pHost && pHost === sshHost.toLowerCase() && (!pUser || !sshUser || pUser === sshUser)) return true;
+        const pRemoteHost = typeof p.lastProbe?.hostname === "string" ? p.lastProbe.hostname.trim().toLowerCase() : "";
+        const pRemoteHome = typeof p.lastProbe?.home === "string" ? p.lastProbe.home.trim() : "";
+        if (remoteHostname && pRemoteHost && remoteHostname === pRemoteHost && (!remoteHome || !pRemoteHome || remoteHome === pRemoteHome)) {
+          return true;
+        }
+        return false;
+      });
+      if (alreadyExists) continue;
+
+      const rawAgents = Array.isArray(d.agents)
+        ? d.agents
+            .filter((a) => a && typeof a.id === "string" && a.id.trim() && a.id !== "dsh" && a.kind !== "super" && a.kind !== "server-bot")
+            .map((a) => a.id.trim())
+        : [];
+      const agents = [...new Set(rawAgents)];
+      const effectiveAgents = agents.length > 0 ? agents : ["claude", "codex"];
+      try {
+        const added = rm.add({
+          displayName: (typeof d.name === "string" && d.name.trim()) ? d.name.trim() : sshHost,
+          host: sshHost,
+          ...(sshUser ? { user: sshUser } : {}),
+          ...(typeof matched.port === "number" && matched.port > 0 ? { port: matched.port } : {}),
+          agents: effectiveAgents,
+          autoConnect: true,
+        });
+        existing.push(added);
+        adopted++;
+      } catch {
+        /* ignore invalid host entry */
+      }
+    }
+    return { adopted };
+  }
+  async function reconnectSshRelaysBounded({ timeoutMs = 15_000, emitProgress, percent = 85 } = {}) {
+    if (disposed) {
+      return { attempted: false, total: 0, online: 0 };
+    }
+    if (data.mode === "remote") {
+      await adoptOfflineHubSshRelays().catch(() => undefined);
+    }
+    if (disposed || !hasAutoConnectSshRelays()) {
+      return { attempted: false, total: 0, online: 0 };
+    }
+    let timer;
+    try {
+      const rm = await getRelayManager();
+      const before = rm.list?.() ?? [];
+      const autoBefore = before.filter((r) => r && r.autoConnect === true);
+      const anyNeedsConnect = autoBefore.length === 0 || autoBefore.some((r) => r.state !== "online");
+      if (anyNeedsConnect) {
+        try { emitProgress?.("relays", percent, "migration.progress.relays"); } catch { /* ignore */ }
+      }
+      await Promise.race([
+        rm.connectAuto().catch(() => undefined),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      const after = rm.list?.() ?? [];
+      const autoAfter = after.filter((r) => r && r.autoConnect === true);
+      return {
+        attempted: true,
+        total: autoAfter.length,
+        online: autoAfter.filter((r) => r.state === "online").length,
+      };
+    } catch {
+      return { attempted: true, total: 0, online: 0 };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   const remoteBridge = {
     list: async () => (await getRelayManager()).list(),
     probe: async (input) => (await getRelayManager()).probe(input),
@@ -3229,6 +3770,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     delete data.agentToken;
     delete data.device;
     delete data.managedServer;
+    clearStagedPendingMigration({ saveNow: false });
     if (data.browser && "aa.hub" in data.browser) {
       delete data.browser["aa.hub"];
     }
@@ -3319,7 +3861,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     dshWeb: () => ({ url: dshWebUrl }),
     joinRemote,
     inspectMigration,
+    connectRemoteWithMigrationCheck,
     completeRemoteSwitch,
+    resolvePendingMigration,
     cancelPendingRemoteSwitch,
     vaultSyncStatus,
     probeServer,
