@@ -348,7 +348,7 @@ AnywhereAI 最初是为了解决我自己的日常痛点写出来的，但每个
 - **平台还撑不住你的工作流**：如果你常用的信息源、Coding Agent、笔记/日历工具还没接上，或者觉得项目和上下文的组织方式不顺手，欢迎把你真实的工作流告诉我们，一起补齐或直接参与改造。
 - **生态扩展、文档与工程共建**：新的信息源桥接、Agent 适配、起步模板、部署脚本、Bug 修复与双语文档完善，改动大小都很欢迎。
 
-有任何想法、使用痛点或建议，直接到 **[GitHub Issues](https://github.com/Fanzy27/AnywhereAI/issues)** 聊聊；准备动手提 PR 的朋友，可以先看 **[CONTRIBUTING.md](CONTRIBUTING.md)** 里的目录结构与本地开发说明。
+有任何想法、使用痛点或建议，直接到 **[GitHub Issues](https://github.com/Fanzy27/AnywhereAI/issues)** 聊聊；准备动手提 PR 的朋友，请先阅读 **[CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)**（[English](CONTRIBUTING.md)）里的目录结构、本地验证、PR 评审与合并规范；安全漏洞请按 **[SECURITY.md](SECURITY.md)** 私密上报。
 
 ### 加入交流社群
 

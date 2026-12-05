@@ -1,0 +1,71 @@
+name: Bug Report
+description: Report a crash, sync issue, UI glitch, or unexpected behavior
+title: "bug(<scope>): "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug!
+        **Security vulnerabilities:** Please do NOT report them here — use [GitHub Security Advisories](https://github.com/Fanzy27/AnywhereAI/security/advisories/new) privately instead.
+        Please search existing issues first to avoid duplicates.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - Core Hub (server/core)
+        - Device Node / Adapters / SSH Relay (node/)
+        - Server Bots / Chief / Monitor (agents/)
+        - Web UI / PWA (web/)
+        - Desktop App (desktop/)
+        - Mobile App iOS / Android (mobile/)
+        - Sources / Bridges / Calendar Sync
+        - Installer / Self-Hosting (ops/)
+        - Docs / Starter Packs
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: AnywhereAI Version / Commit SHA
+      placeholder: "e.g. v0.1.0 or commit abc1234"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment (OS, Deployment Mode, Node Version)
+      placeholder: "e.g. macOS 15.2 (arm64), Remote Ubuntu 24.04 server, Node 24.x"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly, including expected vs. actual behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Screenshots (Sanitized)
+      description: Paste relevant logs or attach screenshots. Please redact API keys, bearer tokens, private IPs, and personal paths.
+      render: shell

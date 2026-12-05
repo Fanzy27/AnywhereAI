@@ -1,0 +1,17 @@
+blank_issues_enabled: true
+contact_links:
+  - name: "Report a Security Vulnerability (Private)"
+    url: https://github.com/Fanzy27/AnywhereAI/security/advisories/new
+    about: Report vulnerabilities privately via GitHub Security Advisories — never open a public issue.
+  - name: "GitHub Discussions"
+    url: https://github.com/Fanzy27/AnywhereAI/discussions
+    about: Architecture ideas, Q&A, and sharing custom skills or bridges.
+  - name: "Discord Community (EN)"
+    url: https://discord.gg/K8H5nMB7Vq
+    about: Real-time community chat, self-hosting tips, and international contributors.
+  - name: "Feishu Community Group (中文飞书群)"
+    url: https://applink.feishu.cn/client/chat/chatter/add_by_link?link_token=021tb9cf-567f-49c0-894f-10ft1lheeuq2
+    about: 中文交流、使用反馈与共建讨论。
+  - name: "Contributing Guide"
+    url: https://github.com/Fanzy27/AnywhereAI/blob/main/CONTRIBUTING.md
+    about: Read repository conventions, verification commands, and PR review guidelines.

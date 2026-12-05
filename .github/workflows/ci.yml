@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workspaces:
+    name: Workspaces (build, typecheck, protocol/docs/agents/bridges)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install, build & typecheck workspaces
+        run: |
+          npm ci
+          npm run build
+          npm run typecheck
+          (cd agents && npm run build && npm run typecheck)
+
+      - name: Run protocol, docs, agents & bridges tests
+        run: |
+          npm --prefix packages/protocol test
+          npm --prefix packages/docs test
+          (cd agents && npm test)
+          node --test bridges/test/*.test.mjs
+
+  web:
+    name: Web (i18n, presets, guides, unit tests & build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+
+      - name: Build shared workspaces
+        run: |
+          npm ci
+          npm run build
+
+      - name: Verify web checks, unit tests & production build
+        working-directory: web
+        run: |
+          npm ci
+          npm run check:i18n
+          npm run check:guides
+          npm run check:presets
+          npm test
+          npm run build
+
+  desktop-and-ops:
+    name: Desktop unit tests & installer syntax
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+
+      - name: Build shared workspaces & run desktop unit tests
+        run: |
+          npm ci
+          npm run build
+          (cd desktop && npm ci && npm test)
+
+      - name: Validate server installer syntax
+        run: |
+          bash -n ops/install-server.sh
+          bash ops/install-server.sh --dry-run --print-json >/dev/null
+
+  hygiene:
+    name: Privacy & secret diff guard
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan added lines for obvious secrets or private machine paths
+        run: |
+          set -euo pipefail
+          DIFF=$(git diff --unified=0 "origin/${{ github.base_ref }}...HEAD" -- . ':!*.test.*' ':!package-lock.json' ':!*/package-lock.json' | grep -E '^\+[^+]' || true)
+          if printf '%s\n' "$DIFF" | grep -Eq 'sk-(proj|ant|live)-[A-Za-z0-9_-]{24,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}'; then
+            echo "::error::Potential real API key or access token detected in PR diff. Use clearly fake test values instead."
+            exit 1
+          fi
+          echo "PR hygiene check passed."

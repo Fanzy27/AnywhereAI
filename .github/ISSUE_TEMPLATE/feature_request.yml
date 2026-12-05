@@ -1,0 +1,48 @@
+name: Feature Request / Workflow Proposal
+description: Propose a new feature, workflow improvement, connector, or adapter
+title: "feat(<scope>): "
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        We'd love to hear how AnywhereAI can better fit your workflow!
+        Please search existing Issues and Discussions first to see if a similar proposal already exists.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Workflow Pain Point
+      description: What are you trying to accomplish today, and where does AnywhereAI fall short?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the behavior, UI/UX, or API you have in mind.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Preferred Extension Layer
+      description: See CONTRIBUTING.md for guidance on Skills/Bridges vs. In-Tree Core features.
+      options:
+        - Core Platform / UI / UX
+        - External Source Bridge or Skill
+        - ACP / CLI Agent Adapter
+        - MCP Integration
+        - Mobile / Desktop Native Capability
+        - Not sure yet
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: willingness
+    attributes:
+      label: Contribution Interest
+      options:
+        - label: I would be interested in submitting a PR if this design is approved

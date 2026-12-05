@@ -345,7 +345,7 @@ AnywhereAI started from scratching our own itch — and no single person's workf
 - **Your workflow isn't supported yet**: Missing an information source, coding agent, calendar/notes tool, or a better way to carry context across your projects? Tell us how you actually work — even a short description of where AnywhereAI falls short helps shape the platform.
 - **Connectors, skills, starter packs &amp; engineering**: New source bridges, ACP agent adapters, MCP integrations, starter templates, deployment fixes, and docs improvements of any size.
 
-Open an issue in **[GitHub Issues](https://github.com/Fanzy27/AnywhereAI/issues)** to share your workflow or ideas, or check **[CONTRIBUTING.md](CONTRIBUTING.md)** for repo layout, dev commands, and PR conventions.
+Open an issue in **[GitHub Issues](https://github.com/Fanzy27/AnywhereAI/issues)** to share your workflow or ideas, or read **[CONTRIBUTING.md](CONTRIBUTING.md)** for repo layout, dev commands, PR review rules, and governance. For security vulnerabilities, please follow **[SECURITY.md](SECURITY.md)**.
 
 ### Join the community
 

@@ -1,0 +1,27 @@
+# Code Owners for AnywhereAI
+# GitHub automatically requests review from matching owners on pull requests.
+# Last matching rule wins. Add module maintainers here as the core team grows.
+
+# Default owner across the repository
+*                                       @Fanzy27
+
+# Supply-chain, CI/CD, installers & governance (mandatory maintainer review)
+/.github/                               @Fanzy27
+/ops/                                   @Fanzy27
+/scripts/                               @Fanzy27
+/SECURITY.md                            @Fanzy27
+/LICENSE                                @Fanzy27
+/NOTICE                                 @Fanzy27
+/LICENSES/                              @Fanzy27
+package.json                            @Fanzy27
+package-lock.json                       @Fanzy27
+
+# Security-critical runtime boundaries
+/server/core/src/auth/                  @Fanzy27
+/server/core/src/mcp/                   @Fanzy27
+/server/core/src/docs/                  @Fanzy27
+/server/core/migrations/                @Fanzy27
+/node/src/remote/                       @Fanzy27
+/agents/runtime/                        @Fanzy27
+/desktop/src/preload.cjs                @Fanzy27
+/desktop/src/csp.cjs                    @Fanzy27
