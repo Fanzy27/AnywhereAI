@@ -3,7 +3,7 @@ import type { CalEvent, DocNode, TodoItem } from './types.ts'
 import { parseTodos } from './mdTodos.ts'
 import { parseEvents } from './mdEvents.ts'
 import { parseTodoDetailDoc } from './todoDetail.ts'
-import { nearestProjectOf, projectAncestorsOf } from './docTree.ts'
+import { nearestProjectOf, projectAncestorsOf, projectDirOf } from './docTree.ts'
 import { extractHtmlTitle, isHtmlDocPath } from './htmlDoc.ts'
 
 export interface DocInfo { path: string; type?: string; title?: string }
@@ -11,8 +11,13 @@ const flat = (nodes: DocNode[]): DocNode[] => nodes.flatMap((n) => [n, ...(n.chi
 
 const bodyType = (path: string, md: string | undefined): string | undefined =>
   isHtmlDocPath(path) ? 'html' : md?.match(/^\uFEFF?---\r?\n[\s\S]*?^type:\s*["']?([\w-]+)["']?/m)?.[1]
-const bodyTitle = (path: string, md: string | undefined): string | undefined =>
-  isHtmlDocPath(path) ? extractHtmlTitle(md, path) : (md?.match(/^#\s+(.+?)\s*$/m)?.[1] ?? path.split('/').pop())
+const bodyTitle = (path: string, md: string | undefined): string | undefined => {
+  if (isHtmlDocPath(path)) return extractHtmlTitle(md, path)
+  const h1 = md?.match(/^#\s+(.+?)\s*$/m)?.[1]
+  if (h1) return h1
+  const clean = path.endsWith('/index') ? path.slice(0, -'/index'.length) : path
+  return clean.split('/').pop()
+}
 
 /** Paths in tree order, then any body without a tree node (user notes, docs created by agents). */
 export function docOrder(tree: DocNode[], bodyPaths: string[]): DocInfo[] {
@@ -85,8 +90,8 @@ export function buildIndex(docs: DocInfo[], bodyOf: (path: string) => string | u
     titleByPath.set(d.path, title)
     if (type === 'project') {
       projectPathByTitle.set(title.toLowerCase(), d.path)
-      const norm = normalizeDocPath(d.path)
-      const segs = norm.split('/')
+      const normDir = projectDirOf(d.path)
+      const segs = normDir.split('/').filter(Boolean)
       const slug = (segs[segs.length - 1] ?? '').toLowerCase()
       if (slug) {
         const isTopLevel = segs.length === 2 && segs[0] === 'projects'
@@ -94,11 +99,11 @@ export function buildIndex(docs: DocInfo[], bodyOf: (path: string) => string | u
         if (!prev) {
           projectPathBySlug.set(slug, d.path)
         } else if (isTopLevel) {
-          // Canonical top-level `projects/<slug>` wins over nested sub-projects sharing a basename
+          // Canonical top-level `projects/<slug>/index` or legacy `projects/<slug>` wins over nested sub-projects sharing a basename
           projectPathBySlug.set(slug, d.path)
           slugAmbiguous.delete(slug)
         } else {
-          const prevSegs = normalizeDocPath(prev).split('/')
+          const prevSegs = projectDirOf(prev).split('/').filter(Boolean)
           const prevIsTopLevel = prevSegs.length === 2 && prevSegs[0] === 'projects'
           if (!prevIsTopLevel) slugAmbiguous.add(slug)
         }
@@ -126,6 +131,8 @@ export function buildIndex(docs: DocInfo[], bodyOf: (path: string) => string | u
         const lowerProj = rawProj.toLowerCase()
         if (ownProjectPath && titleByPath.get(ownProjectPath) === rawProj) projPath = ownProjectPath
         else if (typeByPath.get(normProj) === 'project') projPath = normProj
+        else if (typeByPath.get(`${normProj}/index`) === 'project') projPath = `${normProj}/index`
+        else if (typeByPath.get(`projects/${lowerProj}/index`) === 'project') projPath = `projects/${lowerProj}/index`
         else if (typeByPath.get(`projects/${lowerProj}`) === 'project') projPath = `projects/${lowerProj}`
         else if (projectPathByTitle.has(lowerProj)) projPath = projectPathByTitle.get(lowerProj)
         else if (!slugAmbiguous.has(lowerProj)) projPath = projectPathBySlug.get(lowerProj)

@@ -108,8 +108,10 @@ contextBridge.exposeInMainWorld('aaSessionLog', {
   drop: (space, id) => call('aa:sessionlog:drop', { space: String(space), id: String(id) }),
 })
 contextBridge.exposeInMainWorld('aaSetup', {
-  ...Object.fromEntries(['status','disconnect','startLocal','connectRemote','scanAgents','scanSshHosts','configureModel','syncModelToServer','listModels','enableAgents','openAssistant','disconnectAgent','joinRemote','probeServer','provisionServer','pickSshKeyFile','bootstrapStart','bootstrapSend','bootstrapStop','bootstrapSubmitSecret','bootstrapConfirm','bootstrapClose','listCustomAcp','saveCustomAcp','deleteCustomAcp','getInteropPrefs','setInteropPrefs'].map(method => [method, input => call('aa:setup:' + method, input)])),
+  ...Object.fromEntries(['status','disconnect','startLocal','connectRemote','scanAgents','scanSshHosts','configureModel','syncModelToServer','listModels','enableAgents','openAssistant','disconnectAgent','joinRemote','inspectMigration','completeRemoteSwitch','cancelPendingRemoteSwitch','vaultSyncStatus','probeServer','provisionServer','pickSshKeyFile','bootstrapStart','bootstrapSend','bootstrapStop','bootstrapSubmitSecret','bootstrapConfirm','bootstrapClose','listCustomAcp','saveCustomAcp','deleteCustomAcp','getInteropPrefs','setInteropPrefs'].map(method => [method, input => call('aa:setup:' + method, input)])),
   onProvisionProgress: (cb) => sub('aa:setup:provision-progress', cb),
+  onMigrationProgress: (cb) => sub('aa:setup:migration-progress', cb),
+  onVaultSyncState: (cb) => sub('aa:setup:vault-sync-state', cb),
   onBootstrapEvent: (cb) => sub('aa:setup:bootstrap-event', cb),
   onAgentsUpdated: (cb) => sub('aa:setup:agents-updated', cb),
 })
@@ -161,6 +163,7 @@ contextBridge.exposeInMainWorld('aaPendingSeen', {
 
 let cachedPrefs
 let hasCachedPrefs = false
+let cachedSystemLocales = null
 contextBridge.exposeInMainWorld('aaPreferences', {
   get: () => {
     if (hasCachedPrefs) return cachedPrefs
@@ -175,6 +178,12 @@ contextBridge.exposeInMainWorld('aaPreferences', {
       hasCachedPrefs = true
     }
     return ok
+  },
+  systemLocales: () => {
+    if (Array.isArray(cachedSystemLocales)) return cachedSystemLocales
+    const res = ipcRenderer.sendSync('aa:prefs:system-locales')
+    cachedSystemLocales = Array.isArray(res) ? res.filter((x) => typeof x === 'string') : []
+    return cachedSystemLocales
   },
 })
 

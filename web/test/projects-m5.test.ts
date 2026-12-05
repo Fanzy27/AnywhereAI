@@ -914,7 +914,7 @@ test('SSR Docs AboutPanel, Console AgentRow/AgentDetail/ReassignList & Store-bac
   const consoleHtml = mod.renderConsole()
   assert.ok(consoleHtml.includes('项目管家 · AnywhereAI'), `Console labels Project Bot cleanly; got: ${consoleHtml.slice(0, 500)}`)
   assert.ok(consoleHtml.includes('仅本项目 · MacBook Pro · /Users/x/AnywhereAI'), 'Console shows device/root isolation badge')
-  assert.ok(consoleHtml.includes('projects/anywhereai.md/**'), 'Console replaces * scope with real project docPath')
+  assert.ok(consoleHtml.includes('projects/anywhereai/**'), 'Console replaces * scope with normalized project dir scope')
   // ReassignList rendered no Project Bot ('AnywhereAI' / 'Bot X' inside .console-pick is excluded)
   const pickSlice = consoleHtml.split('class="list console-pick"')[1] ?? ''
   assert.equal(pickSlice.includes('Bot X'), false, 'ReassignList excludes Project Bots')

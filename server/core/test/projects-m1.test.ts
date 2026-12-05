@@ -514,19 +514,19 @@ describe('projects M1: migration, CRUD, attribution, execution lock, bot & board
       })
       assert.equal(enable1.status, 200, JSON.stringify(enable1.body))
       assert.equal(enable1.body.project.hasBot, true)
-      assert.equal(enable1.body.project.docPath, 'projects/proj-one')
+      assert.equal(enable1.body.project.docPath, 'projects/proj-one/index')
       const bot1Id = enable1.body.project.botAgentId as string
       const bot1SessionId = enable1.body.project.botSessionId as string
 
       // Verify template doc written to DB & AA_VAULT disk (and instantiates zero placeholder todos)
-      const docGet = await env.http('GET', '/api/v1/docs/projects/proj-one')
+      const docGet = await env.http('GET', '/api/v1/docs/projects/proj-one/index')
       assert.equal(docGet.status, 200)
       assert.ok(docGet.body.doc.body.includes('type: project'))
       assert.ok(!docGet.body.doc.body.includes('第一项具体任务'), 'project template must not create placeholder todo')
       assert.ok(!/^\s*[-*+]\s+\[[ xX]\]\s+/m.test(docGet.body.doc.body), 'project template must not contain real checkbox lines')
       let diskDoc = ''
       await waitFor(async () => {
-        diskDoc = await readFile(join(vaultDir, 'projects/proj-one.md'), 'utf8').catch(() => '')
+        diskDoc = await readFile(join(vaultDir, 'projects/proj-one/index.md'), 'utf8').catch(() => '')
         return diskDoc.includes('# Proj One')
       })
       assert.ok(diskDoc.includes('# Proj One'))
@@ -669,7 +669,7 @@ describe('projects M1: migration, CRUD, attribution, execution lock, bot & board
 
       // Re-bind doc then cleanly disable Bot: preserves docPath and child session, revokes botToken
       await env.http('POST', `/api/v1/projects/${prj1.id}/bot`, {
-        body: { enabled: true, docMode: 'existing', docPath: 'projects/proj-one' },
+        body: { enabled: true, docMode: 'existing', docPath: 'projects/proj-one/index' },
       })
       const disableRes = await env.http('POST', `/api/v1/projects/${prj1.id}/bot`, {
         body: { enabled: false },
@@ -677,7 +677,7 @@ describe('projects M1: migration, CRUD, attribution, execution lock, bot & board
       assert.equal(disableRes.status, 200)
       assert.equal(disableRes.body.project.hasBot, false)
       assert.equal(disableRes.body.project.botAgentId, null)
-      assert.equal(disableRes.body.project.docPath, 'projects/proj-one')
+      assert.equal(disableRes.body.project.docPath, 'projects/proj-one/index')
       assert.ok(deletedBots.includes(bot1Id))
       assert.equal((await env.store.getMeta(childSession.id))?.projectId, prj1.id)
 

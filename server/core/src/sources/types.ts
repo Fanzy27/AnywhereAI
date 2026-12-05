@@ -301,7 +301,7 @@ export function inferProvider(
 ): SourceProviderType {
   if (provider) return provider
   if (connectionMode === 'bridge') return 'external_bridge'
-  if (connectionMode === 'local_device') return kind === 'wechat' ? 'wechat_weflow' : 'local_file'
+  if (connectionMode === 'local_device') return 'local_file'
   if (connectionMode === 'cloud') {
     switch (kind) {
       case 'wechat': return 'wechat_clawbot'

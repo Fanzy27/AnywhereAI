@@ -167,10 +167,10 @@ export const PhoneChatList = memo(function PhoneChatList({
     const devLabel = agentDeviceLabel(a, devices)
     const shortName = a.name.split(' · ').pop() || a.name
     const isRunning = !offline && runningAgent(a)
-    const isWaiting = !offline && waitingAgent(a)
+    const isWaiting = !offline && (waitingAgent(a) || Boolean(a.awaitingModel))
     return (
       <button key={a.id} type="button" role="listitem" className="ph-agent" data-running={isRunning ? 'true' : undefined} onPointerDown={() => onPrefetchAgent?.(a)} onClick={() => onPickAgent(a)}
-        aria-label={`${a.name}${devLabel ? ' · ' + devLabel : ''}${!bot ? ' · ' + t(`status.device.${devState}`) : ''}${isRunning ? ' · ' + t('chat.s.running') : ''}${isWaiting ? ' · ' + t('chat.s.waiting') : ''}`}>
+        aria-label={`${a.name}${devLabel ? ' · ' + devLabel : ''}${!bot ? ' · ' + t(`status.device.${devState}`) : ''}${a.awaitingModel ? ' · ' + t('status.agent.awaitingModel') : ''}${isRunning ? ' · ' + t('chat.s.running') : ''}${isWaiting && !a.awaitingModel ? ' · ' + t('chat.s.waiting') : ''}`}>
         <span className={cx('ph-avatar', agentTone(a), isRunning && 'is-running', isWaiting && !isRunning && 'is-waiting')}>
           <AgentGlyph agent={a} size={24} />
           <span className={cx('ph-presence', offline ? 'is-off' : isRunning ? (bot ? 'is-busy is-running' : 'is-running') : isWaiting ? 'is-busy' : 'is-on')} />

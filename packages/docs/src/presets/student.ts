@@ -34,12 +34,12 @@ const homeEn = md(
 )
 
 const courseGuideZh = md('---', 'type: guide', 'created: 2026-11-18', '---', '# courses/AGENTS.md · 课程规则', '',
-  '> 先读根 `AGENTS.md`。每门课一篇笔记放在 `courses/` 下（建议带 `summary` 与 `## 核心结论 / ## 易错点与总结 / ## 关联`），作业放在 `courses/assignments`。', '',
+  '> 先读根 `AGENTS.md`。每门课的笔记放在 `courses/notes/` 下（建议带 `summary` 与 `## 核心结论 / ## 易错点与总结 / ## 关联`），作业总表放在 `courses/assignments`，作业详情文档放在 `courses/tasks/`。', '',
   '- 作业截止日一定要用 `@due` 标记写成真实日期（括号内 YYYY-MM-DD）；不确定就问用户，不要猜。',
   '- 课表保留 `## 课表` 标题（首页嵌入依赖它），只改用户明确说了的课；不要删旧学期的内容。',
   '- 帮忙写作业时只做讲解、检查和整理，不替用户代写要提交的内容。')
 const courseGuideEn = md('---', 'type: guide', 'created: 2026-11-18', '---', '# courses/AGENTS.md · Course rules', '',
-  '> Read the root `AGENTS.md` first. One note per course under `courses/` (prefer `summary` + `## Key takeaway / ## Pitfalls & review / ## Links`); assignments in `courses/assignments`.', '',
+  '> Read the root `AGENTS.md` first. Put per-course notes under `courses/notes/` (prefer `summary` + `## Key takeaway / ## Pitfalls & review / ## Links`), track assignments in `courses/assignments`, and put detailed assignment specs in `courses/tasks/`.', '',
   '- Write every assignment deadline in an `@due` tag as a real date (YYYY-MM-DD in the parentheses); ask when unsure, never guess.',
   '- Keep the `## Timetable` heading (home embed depends on it); change only the classes the user named; never delete earlier terms.',
   '- When helping with homework explain, check and organise; do not write the work the user must hand in.')
@@ -70,6 +70,9 @@ export const student: PackDef = {
     { path: 'courses/AGENTS.md', type: 'guide', title: { zh: 'AGENTS.md', en: 'AGENTS.md' }, zone: 'system' },
     { path: 'courses/timetable', type: 'note', title: { zh: '课表', en: 'Timetable' } },
     { path: 'courses/assignments', type: 'tasks', title: { zh: '作业', en: 'Assignments' } },
+    { path: 'courses/notes', type: 'folder', title: { zh: '课程笔记', en: 'Course Notes' } },
+    { path: 'courses/tasks', type: 'folder', title: { zh: '作业详情', en: 'Assignment Details' } },
+    { path: 'projects', type: 'folder', title: { zh: '项目', en: 'Projects' } },
     ...lf.tree,
     ...jr.tree,
   ],

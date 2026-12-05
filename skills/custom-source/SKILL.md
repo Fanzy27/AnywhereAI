@@ -33,8 +33,7 @@ AnywhereAI 将 **「数据采集」** 与 **「AI 监控分析」** 彻底解耦
 | Gmail / Outlook / IMAP / 飞书 / Slack / Discord / Telegram / 微信 ClawBot | 内置云端 24h 连接器 | 引导到界面「信息源 → 添加信息源」，无需写脚本 |
 | **本地文件 / 目录持续产出**（会议转写、Markdown/TXT 笔记、第三方工具导出的 `.json`/`.md` 目录） | 建自定义源 + 零依赖通用目录桥 `bridges/folder-bridge.mjs`（或单文件 `bridges/source-feed.mjs`） | 自动扫描 `.md`/`.txt`/`.json`、按标题/段落分段、SHA-256 改稿版本化防 `409` |
 | **上游支持 Webhook / 回调 / 自动化推送**（n8n、Zapier、Make、企业机器人、GitHub/Jira、快捷指令、带转发能力的第三方聊天桥） | 建自定义源 + 直接 `POST /api/v1/ingest/push`（若载荷字段不同，加极简本地转发脚本） | 最小载荷只需 `{"text":"..."}`，兼容字段别名与 `?dryRun=true` |
-| **上游提供本地/远端查询 API、CLI 或数据库**（钉钉、企微、iMessage、QQ、WhatsApp、各类自备微信桥接工具、内部 IM） | 建对应 `kind` 自定义源 + 轻量定时轮询脚本（按第 4 节通用规范） | 走标准 4 步循环：`config` → `catalog` → 本地过滤 + `push`/`events` → `heartbeat` |
-| **可选参考案例：已配置好的 WeFlow（`127.0.0.1:5031`）** | 桌面端本机同步或 `bridges/weflow-bridge.mjs` | 仅作合规边界与多会话轮询的参考实现；WeFlow 为 CC BY-NC-SA 4.0，AnywhereAI 不内置微信解密 |
+| **上游提供本地/远端查询 API、CLI 或数据库**（钉钉、企微、iMessage、QQ、WhatsApp、内部 IM，或自备第三方微信工具如 WeFlow 等） | 建对应 `kind` 自定义源 + 轻量定时轮询脚本（按第 4 节通用规范） | 走标准 4 步循环：`config` → `catalog` → 本地过滤 + `push`/`events` → `heartbeat` |
 | 服务器定时抓**公开网页/接口**按阈值自唤醒（如机票降价） | 使用 `scheduled-wake` 技能（`watcher`） | 属于公开轮询提醒，不属于信息源监控 |
 
 ---
@@ -159,14 +158,6 @@ AA_SOURCE_CONFIG_FILE=~/.config/anywhereai/source.json \
   - 仅通过 `EnvironmentVariables` 传入配置文件路径（如 `AA_SOURCE_CONFIG_FILE=/Users/<you>/.config/anywhereai/<name>.json`），**不要把明文令牌写进 plist 或命令行参数**；
   - 将 stdout/stderr 指向 `~/.anywhereai/logs/bridge-<name>.log`，用 `launchctl bootstrap gui/$(id -u) <plist>` 加载。
 - **Linux（`systemd --user`）**：在 `~/.config/systemd/user/anywhereai-bridge-<name>.service` 配置 `Restart=always`、`RestartSec=10`、`EnvironmentFile=%h/.config/anywhereai/<name>.env`（`chmod 600`），用 `systemctl --user enable --now` 启动。
-
-### 5. 可选参考实现：WeFlow 独立命令行桥（合规边界案例）
-仓库自带的 `bridges/weflow-bridge.mjs` 可作为「多会话游标 + 错误心跳 + 回环隔离」的参考实现；若用户已自行安装配置好 WeFlow（CC BY-NC-SA 4.0）并开启 `127.0.0.1:5031` API 与 Token，可直接运行：
-```bash
-AA_SOURCE_CONFIG_FILE=~/.config/anywhereai/wechat-source.json \
-WEFLOW_API_TOKEN=<WeFlow_API_Token> \
-  node bridges/weflow-bridge.mjs --weflow-url http://127.0.0.1:5031 --state ~/.config/anywhereai/weflow-state.json --once
-```
 
 ---
 

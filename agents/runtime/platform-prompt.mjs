@@ -250,6 +250,7 @@ export function projectBotContract(vault, projectMeta = {}) {
     : (typeof projectMeta?.deviceId === 'string' && projectMeta.deviceId.trim() !== '' ? projectMeta.deviceId.trim() : '绑定设备')
   const rootPath = typeof projectMeta?.rootPath === 'string' && projectMeta.rootPath.trim() !== '' ? projectMeta.rootPath.trim() : '（项目工作目录）'
   const rawDocPath = normalizeProjectDocPath(projectMeta?.docPath)
+  const rawDocDir = rawDocPath ? (rawDocPath.endsWith('/index') ? rawDocPath.slice(0, -'/index'.length) : rawDocPath) : null
   const rawConfigDocPath = normalizeProjectDocPath(projectMeta?.configDocPath)
     ?? (rawDocPath ? `${rawDocPath}/config` : (slug ? `projects/${slug}/config` : null))
   const autonomyMode = typeof projectMeta?.autonomyMode === 'string' && projectMeta.autonomyMode.trim() !== ''
@@ -300,7 +301,7 @@ ${delegationBoundaryRule('project-bot')}
 
 ## 2. 文档、待办与跨设备文件
 - **本机文件与 Vault（${v}）**：可用原生 \`read\`/\`read_image\`/\`glob\`/\`grep\`/\`write\`/\`edit\`/\`apply_patch\` 读写本机路径。用原生工具写 Vault Markdown 前必须先完整读完根 \`AGENTS.md\` + 目标目录链中实际存在的 \`AGENTS.md\`（不存在则勿盲读）+ 目标文档全文，校验报错必须在当轮改对。
-- **项目文档与待办**：${rawDocPath !== null ? `已绑定 \`[[${rawDocPath}]]\`（\`${rawDocPath}.md\` 及 \`${rawDocPath}/**\`），日常日志、下一步与详情页沉淀于此；**新增项目待办一律直接调用 \`mcp__anywhere__todo_add\`（服务端落盘，无需先读 \`AGENTS.md\`）**（由系统分配 \`td_xxx\` 编号并可自动生成或关联 \`detail_doc\`；已有无编号待办也可按原标题调 \`todo_add\` 原地补号，避免手写裸 \`- [ ]\` 行导致验收卡无法自动勾选）。` : `当前未绑定项目文档；**新增本项目待办一律直接调用 \`mcp__anywhere__todo_add\`（服务端落盘，无需先读 \`AGENTS.md\`）**（自动追加到 \`inbox/tasks.md\` 的 \`## 待办\`、附 \`@project(${slug || '当前项目'})\` 标记并分配 \`td_xxx\` 编号；带复杂要求传 \`notes\`/\`acceptance\` 自动建详情页，待办行仅保留 ≤25 字短标题）。`}
+- **项目文档与待办**：${rawDocPath !== null ? `已绑定 \`[[${rawDocPath}]]\`（\`${rawDocPath}.md\` 及 \`${rawDocDir}/**\`，待办详情自动归入 \`${rawDocDir}/tasks/\`），日常日志、下一步与详情页沉淀于此；**新增项目待办一律直接调用 \`mcp__anywhere__todo_add\`（服务端落盘，无需先读 \`AGENTS.md\`）**（由系统分配 \`td_xxx\` 编号并可自动生成或关联 \`detail_doc\`；已有无编号待办也可按原标题调 \`todo_add\` 原地补号，避免手写裸 \`- [ ]\` 行导致验收卡无法自动勾选）。` : `当前未绑定项目文档；**新增本项目待办一律直接调用 \`mcp__anywhere__todo_add\`（服务端落盘，无需先读 \`AGENTS.md\`）**（自动追加到 \`inbox/tasks.md\` 的 \`## 待办\`、附 \`@project(${slug || '当前项目'})\` 标记并分配 \`td_xxx\` 编号；带复杂要求传 \`notes\`/\`acceptance\` 自动建详情页，待办行仅保留 ≤25 字短标题）。`}
 - **派单前默认建待办铁律**：凡接到需要派发执行会话完成的实质性任务（调研、写报告、改码、跑实验、排查修复等，有交付目标；纯只读快查/临时答疑除外），若项目文档尚无对应待办，**派单前必须先调用 \`mcp__anywhere__todo_add\` 登记待办并写明 \`acceptance\` 验收条件**，再传返回的 \`todo_id: "td_xxx"\` 调 \`agent_send\` 启动。
 ${TODO_COMPLETION_INVARIANT}
 - **远端设备文件**：对绑定设备 **${deviceLabel}** 可用 \`device_list\` 查看声明工具、\`device_call\` 调用 \`fs.list\`/\`fs.read\`/\`fs.write\`（\`device\` 可省略）；深度读码/改码/跑测试仍派给执行 Agent。
@@ -535,8 +536,9 @@ export function buildBotKickoffPrompt(role, meta = {}, opts = {}) {
       : (typeof meta?.deviceId === 'string' && meta.deviceId.trim() !== '' ? meta.deviceId.trim() : '绑定设备')
     const rootPath = typeof meta?.rootPath === 'string' && meta.rootPath.trim() !== '' ? meta.rootPath.trim() : ''
     const docPath = normalizeProjectDocPath(meta?.docPath)
+    const docDir = docPath ? (docPath.endsWith('/index') ? docPath.slice(0, -'/index'.length) : docPath) : null
     const configDocPath = normalizeProjectDocPath(meta?.configDocPath)
-      ?? (docPath ? `${docPath}/config` : (slug ? `projects/${slug}/config` : null))
+      ?? (docDir ? `${docDir}/config` : (slug ? `projects/${slug}/config` : null))
     const defaultAgentId = typeof meta?.defaultAgentId === 'string' && meta.defaultAgentId.trim() !== '' ? meta.defaultAgentId.trim() : ''
     const defaultAgentName = typeof meta?.defaultAgentName === 'string' && meta.defaultAgentName.trim() !== '' ? meta.defaultAgentName.trim() : ''
     const agentSummary = defaultAgentName || defaultAgentId || '自动选择（未固定特定执行助手）'

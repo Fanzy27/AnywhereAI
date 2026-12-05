@@ -1,0 +1,375 @@
+/* Local -> Remote Server Data & Chief Migration Choice Modal.
+ * Pure semantic design tokens (zero hardcoded colors/rgba) so light, warm-paper, and dark themes match. */
+
+.mig-root {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.mig-lead {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+
+.mig-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 640px) {
+  .mig-compare-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.mig-side-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface-card);
+}
+
+.mig-side-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mig-side-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.mig-side-host {
+  font-size: 11.5px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 180px;
+}
+
+.mig-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 10px;
+}
+
+.mig-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.mig-stat-label {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.mig-stat-val {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.mig-conflict-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.mig-conflict-banner-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.mig-conflict-paths {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.mig-conflict-path-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  background: var(--surface-card);
+  color: var(--text-2);
+  border: 1px solid var(--line);
+}
+
+.mig-strategy-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mig-strategy-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 13px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface-card);
+  cursor: pointer;
+  transition: border-color var(--t-micro), background var(--t-micro);
+}
+
+.mig-strategy-card:hover {
+  border-color: var(--line-strong);
+}
+
+.mig-strategy-card.is-selected {
+  border-color: var(--accent);
+  background: var(--surface-float);
+}
+
+.mig-strategy-card.is-danger.is-selected {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.mig-strategy-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.mig-radio {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  border-radius: 50%;
+  border: 1.5px solid var(--line-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  background: var(--surface-card);
+}
+
+.mig-strategy-card.is-selected .mig-radio {
+  border-color: var(--accent);
+}
+
+.mig-strategy-card.is-danger.is-selected .mig-radio {
+  border-color: var(--danger);
+}
+
+.mig-radio-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.mig-strategy-card.is-danger.is-selected .mig-radio-dot {
+  background: var(--danger);
+}
+
+.mig-strategy-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+}
+
+.mig-strategy-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.mig-strategy-title {
+  font-size: 13.5px;
+  color: var(--text);
+}
+
+.mig-strategy-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+
+.mig-subpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 2px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line-inner);
+  background: var(--surface-2);
+}
+
+.mig-subblock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mig-subblock-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.mig-subblock-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-3);
+}
+
+.mig-choice-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mig-choice-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-card);
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--text);
+  transition: border-color var(--t-micro);
+}
+
+.mig-choice-row:hover {
+  border-color: var(--line-strong);
+}
+
+.mig-choice-row.is-active {
+  border-color: var(--accent);
+}
+
+.mig-choice-row input {
+  margin-top: 2px;
+  flex: none;
+}
+
+.mig-choice-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mig-choice-sub {
+  font-size: 11.5px;
+  color: var(--text-3);
+  line-height: 1.4;
+}
+
+.mig-cat-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+@media (max-width: 560px) {
+  .mig-cat-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.mig-cat-check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-card);
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.mig-danger-confirm {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--danger);
+  background: var(--surface-card);
+  font-size: 12px;
+  color: var(--danger);
+  cursor: pointer;
+}
+
+.mig-danger-confirm input {
+  margin-top: 2px;
+}
+
+.mig-progress-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+}
+
+.mig-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.mig-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px solid var(--line-inner);
+}
+
+.mig-footer-note {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.mig-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}

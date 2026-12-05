@@ -138,7 +138,13 @@ test('modelGateways helpers validate URLs, detect presets, filter non-chat model
   assert.equal(mod.isValidGatewayUrl('not-a-url'), false)
   assert.equal(mod.normGatewayUrl('https://api.deepseek.com/v1/chat/completions/'), 'https://api.deepseek.com/v1')
 
-  // Preset detection
+  // Preset defaults & detection (DeepSeek defaults to official Anthropic Messages endpoint; legacy OpenAI /v1 still maps to deepseek)
+  const dsPreset = mod.GATEWAY_PRESETS.find((p: { id: string }) => p.id === 'deepseek')
+  assert.equal(dsPreset.protocol, 'anthropic')
+  assert.equal(dsPreset.url, 'https://api.deepseek.com/anthropic')
+  assert.equal(mod.detectPresetForUrl('https://api.deepseek.com/anthropic', 'anthropic'), 'deepseek')
+  assert.equal(mod.detectPresetForUrl('https://api.deepseek.com/anthropic/v1', 'anthropic'), 'deepseek')
+  assert.equal(mod.detectPresetForUrl('https://api.deepseek.com', 'anthropic'), 'deepseek')
   assert.equal(mod.detectPresetForUrl('https://api.deepseek.com/v1', 'openai'), 'deepseek')
   assert.equal(mod.detectPresetForUrl('https://api.deepseek.com', 'openai'), 'deepseek')
   assert.equal(mod.detectPresetForUrl('https://api.anthropic.com/v1', 'anthropic'), 'anthropic')
@@ -147,7 +153,16 @@ test('modelGateways helpers validate URLs, detect presets, filter non-chat model
   assert.equal(mod.detectPresetForUrl('https://generativelanguage.googleapis.com/v1beta/openai', 'openai'), 'gemini')
   assert.equal(mod.detectPresetForUrl('https://my-gateway.corp.example/v1', 'openai'), 'custom')
 
-  // DeepSeek small gateway -> auto-selects ALL real models (not just deepseek-chat!)
+  // DeepSeek small gateway -> auto-selects ALL real models (prefers deepseek-flash on V4 catalogs, deepseek-chat on legacy catalogs)
+  const dsV4Pick = mod.pickInitialGatewaySelection(
+    [{ id: 'deepseek-v4-pro' }, { id: 'deepseek-flash' }],
+    'deepseek',
+    [],
+    '',
+  )
+  assert.deepEqual(dsV4Pick.selected, ['deepseek-v4-pro', 'deepseek-flash'])
+  assert.equal(dsV4Pick.primary, 'deepseek-flash')
+
   const dsPick = mod.pickInitialGatewaySelection(
     [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }],
     'deepseek',

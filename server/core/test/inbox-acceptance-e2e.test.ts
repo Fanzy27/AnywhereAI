@@ -242,7 +242,7 @@ describe('Inbox Acceptance Cards & Standalone Proposals E2E', () => {
         ],
         result: '已按每分钟 30 次上线到本地分支，12 条登录与限流测试全部通过，改动说明已同步到项目文档。',
         session: 'ses_alpha_exec',
-        docs: ['projects/alpha', 'sealed/should-not-leak'],
+        docs: [alpha.docPath, 'sealed/should-not-leak'],
         request_id: 'acc-alpha-001',
       })
       assert.equal(createRes.ok, true, JSON.stringify(createRes))
@@ -279,7 +279,7 @@ describe('Inbox Acceptance Cards & Standalone Proposals E2E', () => {
       assert.equal(card.sessionTitle, '登录接口限流改造')
       assert.equal(card.ownerAgentId, alpha.botAgentId)
       assert.equal(card.ownerSessionId, alpha.botSessionId)
-      assert.deepEqual(card.docs.map((d: any) => d.path), ['projects/alpha'], 'sealed/ doc must be stripped')
+      assert.deepEqual(card.docs.map((d: any) => d.path), ['projects/alpha/index'], 'sealed/ doc must be stripped')
       assert.ok(card.docs[0].title, 'Vault doc title should be resolved automatically')
 
       // 6) Boot real AnywhereBridge wired to Chief & Alpha Project Bot sessions; when Alpha Bot wakes on user reply, it updates the card!
@@ -1247,7 +1247,7 @@ describe('Inbox Acceptance Cards & Standalone Proposals E2E', () => {
       assert.match(String(alphaAdd.todo_id), /^td_/)
       assert.equal(alphaAdd.doc_path, alpha.docPath)
       assert.equal(alphaAdd.project_id, alpha.id)
-      assert.ok(typeof alphaAdd.detail_doc === 'string' && alphaAdd.detail_doc.startsWith(`${alpha.docPath}/`))
+      assert.ok(typeof alphaAdd.detail_doc === 'string' && alphaAdd.detail_doc.startsWith('projects/alpha-ta/tasks/'), `expected projects/alpha-ta/tasks/*, got ${String(alphaAdd.detail_doc)}`)
       const alphaTodoId = alphaAdd.todo_id as string
 
       const alphaDocCreated = await env.http('GET', `/api/v1/docs/${alpha.docPath}`)
@@ -1313,7 +1313,7 @@ describe('Inbox Acceptance Cards & Standalone Proposals E2E', () => {
       assert.match(gammaLineDone, /^- \[x\] 未绑定项目待办自动勾选 /)
 
       // ── 3) Project Bot scope & cross-project guards ──
-      const betaDetailPath = `${beta.docPath}/secret-detail`
+      const betaDetailPath = 'projects/beta-ta/tasks/secret-detail'
       const commitBetaDetail = await env.http('POST', '/api/v1/docs/commit', {
         body: {
           session: 'ui',

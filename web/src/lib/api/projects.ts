@@ -188,15 +188,20 @@ export function resolveProjectDocDefault(opts: {
   availableDocs: readonly string[]
 }): { mode: ProjectDocMode; matchedPath: string | null; targetPath: string } {
   const normalizedDocs = new Set(opts.availableDocs.map(normalizeProjectDocPath).filter(Boolean))
-  const fallbackTarget = `projects/${opts.slug || 'project'}`
+  const safeSlug = opts.slug || 'project'
+  const folderTarget = `projects/${safeSlug}/index`
+  const legacyTarget = `projects/${safeSlug}`
   const explicit = opts.existingDocPath ? normalizeProjectDocPath(opts.existingDocPath) : ''
   if (explicit && normalizedDocs.has(explicit)) {
     return { mode: 'existing', matchedPath: explicit, targetPath: explicit }
   }
-  if (normalizedDocs.has(fallbackTarget)) {
-    return { mode: 'existing', matchedPath: fallbackTarget, targetPath: fallbackTarget }
+  if (normalizedDocs.has(folderTarget)) {
+    return { mode: 'existing', matchedPath: folderTarget, targetPath: folderTarget }
   }
-  return { mode: 'create_template', matchedPath: null, targetPath: explicit || fallbackTarget }
+  if (normalizedDocs.has(legacyTarget)) {
+    return { mode: 'existing', matchedPath: legacyTarget, targetPath: legacyTarget }
+  }
+  return { mode: 'create_template', matchedPath: null, targetPath: explicit || folderTarget }
 }
 
 /** Compute next `docPath` when the user switches 3-state Vault doc mode in `ProjectModal`. */
@@ -220,7 +225,7 @@ export function resolveDocPathOnModeSelect(opts: {
     }
     return normalizedDocs.values().next().value ?? ''
   }
-  return `projects/${opts.effectiveSlug || 'project'}`
+  return `projects/${opts.effectiveSlug || 'project'}/index`
 }
 
 export interface ProjectDetailResponse {

@@ -244,4 +244,7 @@ export default {
   "live.server.disconnectConfirm.ok": "Disconnect",
   "live.server.disconnectedToast": "Disconnected from server",
   "live.server.disconnecting": "Disconnecting…",
+  "live.err.E_MIGRATION_EXPIRED": "Migration confirmation session expired. Please reconnect to re-check.",
+  "live.err.E_MIGRATION_EXPORT_FAILED": "Failed to export local data. Your local connection and data remain untouched.",
+  "live.err.E_MIGRATION_APPLY_FAILED": "Failed to apply migration on the server. Your local data remains untouched.",
 } as Record<string, string>

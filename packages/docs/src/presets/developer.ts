@@ -35,11 +35,11 @@ const homeEn = md(
 )
 
 const knowledgeGuideZh = md('---', 'type: guide', 'created: 2026-11-18', '---', '# knowledge/AGENTS.md · 工程知识库规则', '',
-  '> 先读根 `AGENTS.md`。这里放跨项目复用的运行手册、排障指南与技术沉淀；单个项目的待办和架构决策请放 `projects/<项目>/`。', '',
+  '> 先读根 `AGENTS.md`。这里放跨项目复用的运行手册（`knowledge/runbook`）、架构笔记（`knowledge/architecture/`）与技术沉淀（`knowledge/notes/`）；单个项目的文档、待办详情和决策请放 `projects/<项目>/{index,docs/,tasks/,log,decisions}`。', '',
   '- 运行手册 `knowledge/runbook` 里的命令必须是真的跑过的；保留 `## 常用命令` 标题（首页嵌入依赖它），改命令前先问用户，不要凭记忆写。',
   '- 不要把密钥、token、内网地址写进任何文档。')
 const knowledgeGuideEn = md('---', 'type: guide', 'created: 2026-11-18', '---', '# knowledge/AGENTS.md · Engineering knowledge rules', '',
-  '> Read the root `AGENTS.md` first. Cross-project runbooks, troubleshooting guides, and technical notes live here; project-specific backlogs and decisions live under `projects/<project>/`.', '',
+  '> Read the root `AGENTS.md` first. Cross-project runbooks (`knowledge/runbook`), architecture notes (`knowledge/architecture/`), and tech notes (`knowledge/notes/`) live here; project-specific specs, task details, and decisions live under `projects/<project>/{index,docs/,tasks/,log,decisions}`.', '',
   '- Commands in `knowledge/runbook` must have actually been run; keep the `## Commands` heading (home embed depends on it) and ask before changing one.',
   '- Never put secrets, tokens or internal addresses in any document.')
 const runbookZh = md('---', 'type: note', 'created: 2026-11-18', 'summary: 验证过的构建、测试与部署常用命令，首页直接嵌入「常用命令」。', '---', '# 运行手册', '',
@@ -64,6 +64,8 @@ export const developer: PackDef = {
     { path: 'knowledge', type: 'folder', title: { zh: '知识库', en: 'Knowledge' } },
     { path: 'knowledge/AGENTS.md', type: 'guide', title: { zh: 'AGENTS.md', en: 'AGENTS.md' }, zone: 'system' },
     { path: 'knowledge/runbook', type: 'note', title: { zh: '运行手册', en: 'Runbook' } },
+    { path: 'knowledge/architecture', type: 'folder', title: { zh: '架构笔记', en: 'Architecture' } },
+    { path: 'knowledge/notes', type: 'folder', title: { zh: '技术沉淀', en: 'Tech Notes' } },
     ...lf.tree,
     ...jr.tree,
     ...pj.tree,

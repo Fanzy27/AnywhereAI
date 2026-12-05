@@ -26,10 +26,10 @@ export const GATEWAY_PRESETS: readonly GatewayPreset[] = [
   {
     id: 'deepseek',
     label: 'DeepSeek',
-    protocol: 'openai',
-    url: 'https://api.deepseek.com/v1',
+    protocol: 'anthropic',
+    url: 'https://api.deepseek.com/anthropic',
     keyPlaceholder: 'sk-...',
-    preferredModels: ['deepseek-chat', 'deepseek-reasoner'],
+    preferredModels: ['deepseek-flash', 'deepseek-v4-pro', 'deepseek-chat', 'deepseek-reasoner'],
   },
   {
     id: 'openai',
@@ -176,10 +176,11 @@ export function detectPresetForUrl(url: string, protocol: ModelInput['protocol']
     if (p.id === 'custom') continue
     const pNorm = canonicalGatewayKey(p.url, p.protocol).toLowerCase()
     if (norm === pNorm && p.protocol === protocol) return p.id
-    // Also match bare host without `/v1` (e.g. `https://api.anthropic.com/v1` -> anthropic, `https://api.deepseek.com` -> deepseek)
-    const strippedInput = norm.replace(/\/v\d+$/i, '')
-    const strippedPreset = pNorm.replace(/\/v\d+$/i, '')
-    if (strippedInput === strippedPreset && p.protocol === protocol) return p.id
+    // Also match bare host without `/v1` or `/anthropic` (e.g. `https://api.anthropic.com/v1` -> anthropic,
+    // and `https://api.deepseek.com` / `https://api.deepseek.com/v1` / `https://api.deepseek.com/anthropic` -> deepseek)
+    const strippedInput = norm.replace(/\/(anthropic|v\d+)$/i, '').replace(/\/v\d+$/i, '')
+    const strippedPreset = pNorm.replace(/\/(anthropic|v\d+)$/i, '').replace(/\/v\d+$/i, '')
+    if (strippedInput === strippedPreset && (p.protocol === protocol || p.id === 'deepseek')) return p.id
   }
   return 'custom'
 }

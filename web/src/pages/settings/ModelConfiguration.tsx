@@ -7,12 +7,13 @@
  *   and syncs immediately to both local DSH and remote 7×24 Chief.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { CloudDownload, Loader2, Star } from 'lucide-react'
-import { Check, Plus, Search, X } from '../../ui/icons'
+import { ArrowRight, CloudDownload, Eye, EyeOff, GitBranch, Layers, Loader2, Star } from 'lucide-react'
+import { Check, ChevronDown, Lock, Plus, Search, X } from '../../ui/icons'
+import { BrandIcon, type Brand } from '../../ui/brands'
 import { Button, Card, Pill, SelectField, cx } from '../../ui'
 import { createImeGuard, isImeEvent } from '../../ui/ime'
 import { useT } from '../../lib/i18n'
-import { setupValue, type GatewayModelEntry, type ModelInput } from '../../lib/setup'
+import { notifyDesktopModelConfigured, setupValue, type GatewayModelEntry, type ModelInput } from '../../lib/setup'
 import { invalidateAllCatalogs } from '../../lib/api/catalog'
 import { errText } from '../../features/live/errors'
 import { getPrefs, setPrefs } from './prefs'
@@ -29,11 +30,54 @@ import {
   type GatewayPreset,
 } from './modelGateways'
 
+const FEATURED_PRESET_IDS = new Set(['deepseek', 'openai', 'anthropic', 'gemini', 'moonshot'])
+const PRESET_BRAND_MAP: Record<string, Brand> = {
+  deepseek: 'deepseek',
+  openai: 'openai',
+  anthropic: 'anthropic',
+  gemini: 'gemini',
+  moonshot: 'kimi',
+  qwen: 'qwen',
+  zhipu: 'zhipu',
+}
+
+function PresetMark({ id, size = 13.5 }: { id: string; size?: number }) {
+  const brand = PRESET_BRAND_MAP[id]
+  if (brand) return <BrandIcon brand={brand} variant="mono" size={size} />
+  if (id === 'openrouter') return <GitBranch size={size} strokeWidth={1.9} aria-hidden />
+  if (id === 'siliconflow') return <Layers size={size} strokeWidth={1.9} aria-hidden />
+  return <Plus size={size} strokeWidth={2} aria-hidden />
+}
+
+function shortEndpointLabel(rawUrl: string): string {
+  const trimmed = rawUrl.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '')
+  return trimmed
+}
+
+function detectPresetForKeyPrefix(rawKey: string): GatewayPreset | null {
+  const k = rawKey.trim()
+  if (k.startsWith('sk-ant-')) return GATEWAY_PRESETS.find((p) => p.id === 'anthropic') ?? null
+  if (k.startsWith('AIza')) return GATEWAY_PRESETS.find((p) => p.id === 'gemini') ?? null
+  if (k.startsWith('sk-or-')) return GATEWAY_PRESETS.find((p) => p.id === 'openrouter') ?? null
+  if (k.startsWith('sk-proj-')) return GATEWAY_PRESETS.find((p) => p.id === 'openai') ?? null
+  return null
+}
+
 export interface ModelApiFormProps {
   /** HTML id prefix so Settings and Onboarding do not collide if kept alive. */
   idPrefix?: string
   /** Submit button variant (Onboarding can pass 'secondary' to honor one-primary-CTA-per-screen). */
   submitVariant?: 'primary' | 'secondary'
+  /** Minimal frameless mode for Desktop Onboarding Page 1 (progressive disclosure, zero filler copy). */
+  minimal?: boolean
+  /** Optional custom label for the primary submit button (used in minimal onboarding mode). */
+  submitLabel?: string
+  /** Optional skip / continue callback rendered quietly below the primary button in minimal mode. */
+  onSkip?: () => void
+  /** Optional label for the skip action. */
+  skipLabel?: string
+  /** Disable interactions when parent is busy. */
+  disabled?: boolean
   /** Called after verification succeeds and credentials + enabled model list are saved. */
   onConfigured?: (info: { latencyMs: number; model: string; models: string[] }) => void | Promise<void>
   /** Called when initial status load detects an already-configured model. */
@@ -42,16 +86,30 @@ export interface ModelApiFormProps {
 
 type ModelRow = { id: string; name?: string; source: 'gateway' | 'custom' }
 
-export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onConfigured, onStatusLoaded }: ModelApiFormProps) {
+export function ModelApiForm({
+  idPrefix = 'api',
+  submitVariant = 'primary',
+  minimal = false,
+  submitLabel,
+  onSkip,
+  skipLabel,
+  disabled = false,
+  onConfigured,
+  onStatusLoaded,
+}: ModelApiFormProps) {
   const t = useT()
   const bridge = window.aaSetup
 
-  const [protocol, setProtocol] = useState<ModelInput['protocol']>('anthropic')
+  const [protocol, setProtocol] = useState<ModelInput['protocol']>(() => (minimal ? GATEWAY_PRESETS[0].protocol : 'anthropic'))
   const [savedProtocol, setSavedProtocol] = useState<ModelInput['protocol'] | ''>('')
-  const [url, setUrl] = useState('')
+  const [url, setUrl] = useState(() => (minimal ? GATEWAY_PRESETS[0].url : ''))
   const [savedUrl, setSavedUrl] = useState('')
   const [key, setKey] = useState('')
+  const [showKey, setShowKey] = useState(false)
   const [configured, setConfigured] = useState(false)
+  const [editEndpoint, setEditEndpoint] = useState(false)
+  const [moreOpen, setMoreOpen] = useState(false)
+  const [modelsOpen, setModelsOpen] = useState(false)
 
   const [selected, setSelected] = useState<string[]>([])
   const [primaryModel, setPrimaryModel] = useState<string>('')
@@ -67,7 +125,9 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
   const [error, setError] = useState('')
 
   const fetchSeqRef = useRef(0)
+  const keyImeRef = useRef(createImeGuard())
   const customModelImeRef = useRef(createImeGuard())
+  const moreWrapRef = useRef<HTMLDivElement>(null)
   const lastFetchSigRef = useRef('')
   const lastFetchedUrlRef = useRef('')
   const lastFetchedProtoRef = useRef<ModelInput['protocol'] | ''>('')
@@ -77,8 +137,29 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
   primaryRef.current = primaryModel
 
   const activePresetId = useMemo(() => detectPresetForUrl(url, protocol), [url, protocol])
+  const activePreset = useMemo(
+    () => GATEWAY_PRESETS.find((p) => p.id === activePresetId) ?? GATEWAY_PRESETS[GATEWAY_PRESETS.length - 1],
+    [activePresetId],
+  )
   const presetRef = useRef(activePresetId)
   presetRef.current = activePresetId
+  const effectiveBusy = busy || disabled
+
+  useEffect(() => {
+    if (!moreOpen) return
+    const onPointerDown = (e: MouseEvent) => {
+      if (moreWrapRef.current && !moreWrapRef.current.contains(e.target as Node)) setMoreOpen(false)
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMoreOpen(false)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [moreOpen])
 
   useEffect(() => {
     if (!bridge) return
@@ -127,7 +208,10 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
   }
 
   const pickPreset = (p: GatewayPreset) => {
+    setMoreOpen(false)
+    setModelsOpen(false)
     if (p.id === 'custom') {
+      setEditEndpoint(true)
       setUrl('')
       setCustomModels([])
       setSelected([])
@@ -135,6 +219,7 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
       resetCatalog()
       return
     }
+    setEditEndpoint(false)
     const changed = !sameGatewayUrl(p.url, url, p.protocol) || p.protocol !== protocol
     setProtocol(p.protocol)
     setUrl(p.url)
@@ -342,6 +427,7 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
         setError(syncCode)
       }
       setPrefs({ providers: { ...getPrefs().providers, [protocol]: { url: effectiveUrl, keySet: true } } })
+      notifyDesktopModelConfigured({ configured: true, model: activeDefault, models: finalModels })
       await onConfigured?.({ latencyMs: r.latencyMs, model: activeDefault, models: finalModels })
     } catch (e) {
       setError(e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_MODEL_CONNECTION')
@@ -350,11 +436,377 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
     }
   }
 
-  const canFetch = Boolean(bridge?.listModels && urlValid && hasKey && !fetching && !busy)
-  const canSave = Boolean(bridge && urlValid && hasKey && (selected.length > 0 || parseCustomModelIds(customInput).length > 0) && !busy)
+  const canFetch = Boolean(bridge?.listModels && urlValid && hasKey && !fetching && !effectiveBusy)
+  const canSave = Boolean(bridge && urlValid && hasKey && (selected.length > 0 || parseCustomModelIds(customInput).length > 0) && !effectiveBusy)
   const urlPlaceholder = protocol === 'anthropic' ? 'https://api.anthropic.com' : 'https://api.openai.com/v1'
 
   if (!bridge) return <p className="onb-notice">{t('first.model.web')}</p>
+
+  if (minimal) {
+    const featuredPresets = GATEWAY_PRESETS.filter((p) => FEATURED_PRESET_IDS.has(p.id))
+    const otherPresets = GATEWAY_PRESETS.filter((p) => !FEATURED_PRESET_IDS.has(p.id))
+    const otherActive = !FEATURED_PRESET_IDS.has(activePresetId)
+    const showEndpointRow = editEndpoint || activePresetId === 'custom'
+    const shortUrl = shortEndpointLabel(url)
+    const showManualModelFallback = hasKey && urlValid && !fetching && catalog.length === 0 && (fetchInfo.kind !== 'idle' || !bridge.listModels)
+
+    return (
+      <div className="model-min-form">
+        {/* 1. Single-row featured providers + More popover */}
+        <div className="model-min-providers" role="group" aria-label={t('quickApi.provider')}>
+          {featuredPresets.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              disabled={effectiveBusy}
+              className={cx('model-min-chip', activePresetId === p.id && 'is-on')}
+              onClick={() => pickPreset(p)}
+            >
+              <PresetMark id={p.id} />
+              <span>{p.label}</span>
+            </button>
+          ))}
+          <div className="model-min-more-wrap" ref={moreWrapRef}>
+            <button
+              type="button"
+              disabled={effectiveBusy}
+              aria-expanded={moreOpen}
+              className={cx('model-min-chip', otherActive && 'is-on')}
+              onClick={() => setMoreOpen((v) => !v)}
+            >
+              {otherActive && <PresetMark id={activePresetId} />}
+              <span>{otherActive ? (activePresetId === 'custom' ? t('first.minimal.custom') : activePreset.label) : t('first.minimal.more')}</span>
+              <ChevronDown size={12} strokeWidth={2} aria-hidden />
+            </button>
+            {moreOpen && (
+              <div className="model-min-popover" role="menu">
+                {otherPresets.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={activePresetId === p.id}
+                    className={cx('model-min-popover-item', activePresetId === p.id && 'is-on')}
+                    onClick={() => pickPreset(p)}
+                  >
+                    <span className="model-min-popover-left">
+                      <PresetMark id={p.id} />
+                      <span>{p.id === 'custom' ? t('first.minimal.custom') : p.label}</span>
+                    </span>
+                    {activePresetId === p.id && <Check size={12} className="model-min-ok-ic" aria-hidden />}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* 2. Progressive endpoint / protocol row (only for Custom or when user clicks Endpoint) */}
+        {showEndpointRow && (
+          <div className="model-min-endpoint-grid">
+            <SelectField
+              id={`${idPrefix}-protocol`}
+              value={protocol}
+              disabled={effectiveBusy}
+              ariaLabel={t('first.model.protocol')}
+              sheetTitle={t('first.model.protocol')}
+              options={[
+                { value: 'openai', label: 'OpenAI' },
+                { value: 'anthropic', label: 'Anthropic' },
+              ]}
+              onChange={(v) => switchProtocol(v as ModelInput['protocol'])}
+            />
+            <input
+              id={`${idPrefix}-url`}
+              className="input model-min-url-input"
+              inputMode="url"
+              aria-label={t('settings.prov.url')}
+              placeholder={urlPlaceholder}
+              value={url}
+              disabled={effectiveBusy}
+              onChange={(e) => {
+                const nextUrl = e.target.value
+                setUrl(nextUrl)
+                lastFetchSigRef.current = ''
+                setResult(null)
+                setFetchInfo({ kind: 'idle' })
+                if (lastFetchedUrlRef.current && !sameGatewayUrl(nextUrl, lastFetchedUrlRef.current, protocol)) {
+                  setGatewayModels([])
+                }
+              }}
+            />
+          </div>
+        )}
+
+        {/* 3. API Key field + whisper-quiet metadata row */}
+        <div className="model-min-key-block">
+          <div className="model-min-key-wrap">
+            <input
+              id={`${idPrefix}-key`}
+              className={cx('input model-min-key-input', key && 'has-value')}
+              type={showKey ? 'text' : 'password'}
+              autoComplete="new-password"
+              aria-label={t('settings.prov.key')}
+              placeholder={canReuseSavedKey ? t('first.minimal.keySavedPh') : activePreset.keyPlaceholder}
+              value={key}
+              disabled={effectiveBusy}
+              onChange={(e) => {
+                const nextKey = e.target.value
+                setKey(nextKey)
+                lastFetchSigRef.current = ''
+                setResult(null)
+                setError('')
+                if (!editEndpoint && activePresetId !== 'custom') {
+                  const detected = detectPresetForKeyPrefix(nextKey)
+                  if (detected && detected.id !== activePresetId) {
+                    setProtocol(detected.protocol)
+                    setUrl(detected.url)
+                    setCustomModels([])
+                    setSelected([])
+                    setPrimaryModel('')
+                    setGatewayModels([])
+                    setFetchInfo({ kind: 'idle' })
+                  }
+                }
+              }}
+              onCompositionStart={(e) => keyImeRef.current.onCompositionStart(e.target)}
+              onCompositionEnd={() => keyImeRef.current.onCompositionEnd()}
+              onBlur={() => keyImeRef.current.reset()}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !keyImeRef.current.shouldIgnore(e) && !isImeEvent(e) && canSave) {
+                  e.preventDefault()
+                  void saveAndTest()
+                }
+              }}
+            />
+            {key && (
+              <button
+                type="button"
+                className="model-min-eye-btn"
+                aria-label={t(showKey ? 'first.minimal.hideKey' : 'first.minimal.showKey')}
+                onClick={() => setShowKey((v) => !v)}
+              >
+                {showKey ? <EyeOff size={14} aria-hidden /> : <Eye size={14} aria-hidden />}
+              </button>
+            )}
+          </div>
+
+          <div className="model-min-meta-row">
+            <span className="model-min-meta-left">
+              <Lock size={11} strokeWidth={1.9} aria-hidden />
+              <span>{t('first.minimal.keychain')}</span>
+              <span className="model-min-dot" aria-hidden>·</span>
+              <span className="model-min-host">{shortUrl || t('first.minimal.endpointUnset')}</span>
+            </span>
+            {activePresetId !== 'custom' && (
+              <button
+                type="button"
+                className="model-min-link"
+                disabled={effectiveBusy}
+                onClick={() => setEditEndpoint((v) => !v)}
+              >
+                {t(editEndpoint ? 'first.minimal.hideEndpoint' : 'first.minimal.editEndpoint')}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* 4. Progressive Model Disclosure (hidden until Key entered / models loaded) */}
+        {fetching && catalog.length === 0 && (
+          <div className="model-min-fetching" role="status">
+            <Loader2 size={13} className="spin" aria-hidden />
+            <span>{t('first.minimal.fetchingModels')}</span>
+          </div>
+        )}
+
+        {catalog.length > 0 && (
+          <div className="model-min-models">
+            <div className="model-min-models-head">
+              <div className="model-min-models-summary">
+                <Check size={13} className="model-min-ok-ic" aria-hidden />
+                <code>{primaryModel || selected[0] || catalog[0].id}</code>
+                {selected.length > 1 && <span className="model-min-more-count">+{selected.length - 1}</span>}
+              </div>
+              <button
+                type="button"
+                className="model-min-link is-strong"
+                aria-expanded={modelsOpen}
+                onClick={() => setModelsOpen((v) => !v)}
+              >
+                <span>{t(modelsOpen ? 'first.minimal.hideEndpoint' : 'first.minimal.selectModels')}</span>
+                <ChevronDown size={12} className={cx('model-min-chev', modelsOpen && 'is-open')} aria-hidden />
+              </button>
+            </div>
+
+            {modelsOpen && (
+              <div className="model-min-models-body">
+                {catalog.length > 6 && (
+                  <div className="model-picker-search">
+                    <Search size={13} aria-hidden />
+                    <input
+                      type="search"
+                      className="input model-min-search-input"
+                      value={search}
+                      placeholder={t('first.model.searchPh')}
+                      aria-label={t('first.model.searchPh')}
+                      onChange={(e) => setSearch(e.target.value)}
+                    />
+                  </div>
+                )}
+                <div className="model-min-models-list" role="group" aria-label={t('first.minimal.selectModels')}>
+                  {filtered.map((m) => {
+                    const isChecked = selected.includes(m.id)
+                    const isDefault = isChecked && primaryModel === m.id
+                    const limitReached = !isChecked && selected.length >= MAX_ENABLED_MODELS
+                    return (
+                      <div key={m.id} className={cx('model-min-model-row', isChecked && 'is-on')}>
+                        <label className="model-min-model-check">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            disabled={effectiveBusy || limitReached}
+                            onChange={() => toggleModel(m.id)}
+                          />
+                          <code>{m.id}</code>
+                        </label>
+                        <div className="row gap-1" style={{ flex: 'none' }}>
+                          {isChecked && (
+                            isDefault ? (
+                              <span className="model-min-default-tag">
+                                <Star size={10} fill="currentColor" aria-hidden />
+                                {t('first.model.defaultBadge')}
+                              </span>
+                            ) : (
+                              <button type="button" className="model-min-link" disabled={effectiveBusy} onClick={() => makeDefault(m.id)}>
+                                {t('first.model.defaultBadge')}
+                              </button>
+                            )
+                          )}
+                          {m.source === 'custom' && (
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              aria-label={t('common.delete')}
+                              disabled={effectiveBusy}
+                              onClick={() => removeCustomModel(m.id)}
+                            >
+                              <X size={12} aria-hidden />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })}
+                  {filtered.length === 0 && <p className="settings-hint" style={{ margin: '4px 6px' }}>{t('first.model.searchEmpty')}</p>}
+                </div>
+
+                <div className="model-min-custom-row">
+                  <input
+                    className="input model-min-custom-input"
+                    value={customInput}
+                    disabled={effectiveBusy}
+                    placeholder={t('first.minimal.modelIdPh')}
+                    aria-label={t('first.minimal.modelIdPh')}
+                    onChange={(e) => setCustomInput(e.target.value)}
+                    onCompositionStart={(e) => customModelImeRef.current.onCompositionStart(e.target)}
+                    onCompositionEnd={() => customModelImeRef.current.onCompositionEnd()}
+                    onBlur={() => customModelImeRef.current.reset()}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !customModelImeRef.current.shouldIgnore(e) && !isImeEvent(e)) {
+                        e.preventDefault()
+                        addCustomModel()
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="model-min-add-btn"
+                    disabled={effectiveBusy || !customInput.trim()}
+                    onClick={addCustomModel}
+                  >
+                    <Plus size={12} aria-hidden />
+                    <span>{t('first.minimal.addShort')}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {showManualModelFallback && (
+          <div className="model-min-fallback">
+            <div className="model-min-custom-row is-standalone">
+              <input
+                className="input model-min-custom-input"
+                value={customInput}
+                disabled={effectiveBusy}
+                placeholder={t('first.minimal.modelIdPh')}
+                aria-label={t('first.minimal.modelIdPh')}
+                onChange={(e) => setCustomInput(e.target.value)}
+                onCompositionStart={(e) => customModelImeRef.current.onCompositionStart(e.target)}
+                onCompositionEnd={() => customModelImeRef.current.onCompositionEnd()}
+                onBlur={() => customModelImeRef.current.reset()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !customModelImeRef.current.shouldIgnore(e) && !isImeEvent(e)) {
+                    e.preventDefault()
+                    addCustomModel()
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="model-min-add-btn"
+                disabled={effectiveBusy || !customInput.trim()}
+                onClick={addCustomModel}
+              >
+                <Plus size={12} aria-hidden />
+                <span>{t('first.minimal.addShort')}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {error && (
+          <p className="onb-result is-bad model-min-err" role="alert">
+            {error === 'E_SECURE_STORAGE_UNAVAILABLE'
+              ? t('first.error.keychain')
+              : error === 'E_NEED_MODEL'
+                ? t('first.model.needModel')
+                : t('first.error', { code: errText(t, error) })}
+          </p>
+        )}
+
+        {/* 5. Single Primary CTA + Quiet Skip */}
+        <div className="model-min-actions">
+          <Button
+            variant="primary"
+            size="lg"
+            block
+            className="model-min-submit"
+            disabled={!canSave}
+            onClick={() => void saveAndTest()}
+          >
+            {busy ? (
+              <>
+                <Loader2 size={15} className="spin" aria-hidden />
+                <span>{t('first.busy')}</span>
+              </>
+            ) : (
+              <>
+                <span>{submitLabel || t('first.minimal.verifyNext')}</span>
+                <ArrowRight size={15} aria-hidden />
+              </>
+            )}
+          </Button>
+          {onSkip && (
+            <button type="button" className="model-min-skip" disabled={effectiveBusy} onClick={onSkip}>
+              {skipLabel || t(configured ? 'first.minimal.nextStep' : 'first.minimal.skip')}
+            </button>
+          )}
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="stack gap-3">

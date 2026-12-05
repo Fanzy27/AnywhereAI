@@ -94,17 +94,23 @@ function InlineTreeInput({ value, placeholder, onChange, onCommit, onCancel }: {
   )
 }
 
-/* ---------- Feishu-style tree ---------- */
+/* ---------- Real-filesystem sidebar tree (folders are folders, documents are leaves) ---------- */
+export interface TreeRenameTarget {
+  path: string
+  isFolder: boolean
+}
+
 export interface TreeProps {
   nodes: DocNode[]
   current?: string
+  docPaths?: ReadonlySet<string>
   open: Set<string>
   toggle: (p: string) => void
   onOpen: (p: string) => void
   onContextMenu?: (e: React.MouseEvent, n: DocNode) => void
   onQuickCreate?: (n: DocNode) => void
   onQuickMenu?: (e: React.MouseEvent, n: DocNode) => void
-  renamingPath?: string | null
+  renamingTarget?: TreeRenameTarget | null
   renameValue?: string
   onRenameChange?: (v: string) => void
   onRenameCommit?: () => void
@@ -114,23 +120,23 @@ export interface TreeProps {
   onNewFolderChange?: (v: string) => void
   onNewFolderCommit?: () => void
   onNewFolderCancel?: () => void
-  onDropMove?: (srcPath: string, targetPath: string, pos: 'into' | 'before' | 'after') => void
+  onDropMove?: (srcPath: string, srcIsFolder: boolean, targetPath: string, targetIsFolder: boolean, pos: 'into' | 'before' | 'after') => void
   recentAgent: (n: DocNode) => boolean
   iconOf?: (n: DocNode) => LucideIcon | undefined
   ariaLabel?: string
 }
 
 export function Tree({
-  nodes, current, open, toggle, onOpen, onContextMenu, onQuickCreate, onQuickMenu,
-  renamingPath, renameValue = '', onRenameChange, onRenameCommit, onRenameCancel,
+  nodes, current, docPaths, open, toggle, onOpen, onContextMenu, onQuickCreate, onQuickMenu,
+  renamingTarget, renameValue = '', onRenameChange, onRenameCommit, onRenameCancel,
   creatingFolderIn, newFolderName = '', onNewFolderChange, onNewFolderCommit, onNewFolderCancel,
   onDropMove, recentAgent, iconOf, ariaLabel,
 }: TreeProps) {
   const t = useT()
   const visible = nodes.filter((n) => n.zone !== 'sealed')
-  const [dragging, setDragging] = useState<string | null>(null)
-  const [drop, setDrop] = useState<{ path: string; pos: 'into' | 'before' | 'after' } | null>(null)
-  const dragSrcRef = useRef<string | null>(null)
+  const [dragging, setDragging] = useState<{ path: string; isFolder: boolean } | null>(null)
+  const [drop, setDrop] = useState<{ key: string; pos: 'into' | 'before' | 'after' } | null>(null)
+  const dragSrcRef = useRef<{ path: string; isFolder: boolean } | null>(null)
   const expandTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
   useEffect(() => () => { if (expandTimer.current) clearTimeout(expandTimer.current) }, [])
@@ -142,31 +148,37 @@ export function Tree({
     if (expandTimer.current) { clearTimeout(expandTimer.current); expandTimer.current = undefined }
   }
 
+  const isBeingRenamed = (n: DocNode): boolean =>
+    Boolean(renamingTarget && renamingTarget.path === n.path && renamingTarget.isFolder === (n.type === 'folder'))
+
   const canDrag = (n: DocNode): boolean =>
-    Boolean(onDropMove) && !n.virtual && n.zone !== 'system' && !CORE_ROOT_LOCKED.has(n.path) && !n.path.startsWith('system/') && renamingPath !== n.path
+    Boolean(onDropMove) && !n.virtual && n.zone !== 'system' && !CORE_ROOT_LOCKED.has(n.path) && !n.path.startsWith('system/') && !isBeingRenamed(n)
 
   const canQuickAdd = (n: DocNode): boolean => {
+    // Real filesystem: only directories can have files created inside them
+    if (n.type !== 'folder') return false
     if (!onQuickCreate || n.virtual || n.zone === 'system' || n.path === 'system' || n.path.startsWith('system/')) return false
     if (n.path === 'memory' || n.path === 'calendar' || n.path.startsWith('calendar/') || n.path.startsWith('journal/')) return false
-    if (n.type !== 'folder' && n.path.split('/').length >= 5) return false
     return true
   }
 
-  const canDropInto = (src: string, target: DocNode): boolean => {
+  const canDropInto = (src: { path: string; isFolder: boolean }, target: DocNode): boolean => {
+    // Real filesystem: only directories accept items dropped into them
+    if (target.type !== 'folder') return false
     if (target.virtual || target.zone === 'system' || target.path === 'system' || target.path.startsWith('system/')) return false
     if (target.path === 'memory' || target.path === 'calendar' || target.path.startsWith('calendar/') || target.path.startsWith('journal/')) return false
-    if (target.path === src || target.path.startsWith(src + '/')) return false
+    if (src.isFolder && (target.path === src.path || target.path.startsWith(src.path + '/'))) return false
     return true
   }
 
-  const hasAgent = (n: DocNode): boolean => recentAgent(n) || !!n.children?.some(hasAgent)
+  const hasAgent = (n: DocNode): boolean => recentAgent(n) || (n.type === 'folder' && !!n.children?.some(hasAgent))
 
   const newFolderRow = (depth: number): ReactNode => (
     <li key="__new_folder__" role="none">
       <div className="docs-trow is-inline-edit" style={{ ['--depth' as string]: depth }}>
         <span className="docs-tchev docs-tchev-0" aria-hidden />
         <span className="docs-tlabel-in">
-          <Folder size={15} strokeWidth={1.75} aria-hidden />
+          <Folder size={14} strokeWidth={1.8} aria-hidden />
           <InlineTreeInput
             value={newFolderName}
             placeholder={t('docs.tree.newFolderPh')}
@@ -181,19 +193,24 @@ export function Tree({
 
   const row = (n: DocNode, depth: number): ReactNode => {
     const isFolder = n.type === 'folder'
-    const kids = (n.children ?? []).filter((c) => c.zone !== 'sealed')
-    const creatingHere = creatingFolderIn === n.path
-    const hasKids = kids.length > 0 || creatingHere
-    const expanded = open.has(n.path) || creatingHere
-    const isRenaming = renamingPath === n.path
+    const nodeKey = `${isFolder ? 'd' : 'f'}:${n.path}`
+    const kids = isFolder ? (n.children ?? []).filter((c) => c.zone !== 'sealed') : []
+    const creatingHere = isFolder && creatingFolderIn === n.path
+    const hasKids = isFolder && (kids.length > 0 || creatingHere)
+    const expanded = isFolder && (open.has(n.path) || creatingHere)
+    const isRenaming = isBeingRenamed(n)
     const Ic = isFolder ? (iconOf?.(n) ?? (expanded ? FolderOpen : Folder)) : (iconOf?.(n) ?? typeIcon(n.type))
     const dot = isFolder ? (!expanded && hasAgent(n)) : recentAgent(n)
-    const isDropHere = drop?.path === n.path ? drop.pos : null
+    const isDropHere = drop?.key === nodeKey ? drop.pos : null
     const draggable = canDrag(n)
+    const isCur = current === n.path && (!isFolder || !docPaths?.has(n.path))
+    const isDraggingThis = Boolean(dragging && dragging.path === n.path && dragging.isFolder === isFolder)
 
     const onDragOver = (e: React.DragEvent<HTMLDivElement>) => {
       const src = dragSrcRef.current
-      if (!onDropMove || !src || src === n.path || n.path.startsWith(src + '/')) return
+      if (!onDropMove || !src) return
+      if (src.path === n.path && src.isFolder === isFolder) return
+      if (src.isFolder && n.path.startsWith(src.path + '/')) return
       if (n.zone === 'system' || n.path === 'system' || n.path.startsWith('system/') || n.virtual) return
       e.preventDefault()
       e.stopPropagation()
@@ -201,13 +218,16 @@ export function Tree({
       const rect = e.currentTarget.getBoundingClientRect()
       const ratio = (e.clientY - rect.top) / Math.max(1, rect.height)
       let pos: 'into' | 'before' | 'after'
-      if (ratio < 0.25 && !CORE_ROOT_LOCKED.has(n.path)) pos = 'before'
-      else if (ratio > 0.75 && !CORE_ROOT_LOCKED.has(n.path)) pos = 'after'
-      else if (canDropInto(src, n)) pos = 'into'
-      else pos = ratio < 0.5 ? 'before' : 'after'
+      if (canDropInto(src, n) && (ratio >= 0.22 && ratio <= 0.78 || CORE_ROOT_LOCKED.has(n.path))) {
+        pos = 'into'
+      } else if (ratio < 0.5) {
+        pos = 'before'
+      } else {
+        pos = 'after'
+      }
 
-      setDrop((prev) => (prev?.path === n.path && prev.pos === pos ? prev : { path: n.path, pos }))
-      if (pos === 'into' && (isFolder || kids.length > 0) && !expanded) {
+      setDrop((prev) => (prev?.key === nodeKey && prev.pos === pos ? prev : { key: nodeKey, pos }))
+      if (pos === 'into' && isFolder && !expanded) {
         if (!expandTimer.current) {
           expandTimer.current = setTimeout(() => {
             expandTimer.current = undefined
@@ -223,10 +243,13 @@ export function Tree({
     const onDrop = (e: React.DragEvent<HTMLDivElement>) => {
       e.preventDefault()
       e.stopPropagation()
-      const src = dragSrcRef.current || e.dataTransfer.getData('text/plain')
-      const pos = drop?.path === n.path ? drop.pos : 'into'
+      const src = dragSrcRef.current ?? (e.dataTransfer.getData('text/plain') ? { path: e.dataTransfer.getData('text/plain'), isFolder: false } : null)
+      const pos = drop?.key === nodeKey ? drop.pos : (isFolder ? 'into' : 'after')
       clearDrag()
-      if (src && src !== n.path && !n.path.startsWith(src + '/')) onDropMove?.(src, n.path, pos)
+      if (!src) return
+      if (src.path === n.path && src.isFolder === isFolder) return
+      if (src.isFolder && n.path.startsWith(src.path + '/')) return
+      onDropMove?.(src.path, src.isFolder, n.path, isFolder, isFolder ? pos : (pos === 'into' ? 'after' : pos))
     }
 
     return (
@@ -234,20 +257,23 @@ export function Tree({
         <div
           className={cx(
             'docs-trow',
-            current === n.path && 'is-cur',
+            isFolder && 'is-folder',
+            isCur && 'is-cur',
             isRenaming && 'is-inline-edit',
-            dragging === n.path && 'is-dragging',
+            isDraggingThis && 'is-dragging',
             isDropHere === 'into' && 'is-drop-into',
             isDropHere === 'before' && 'is-drop-before',
             isDropHere === 'after' && 'is-drop-after',
           )}
           style={{ ['--depth' as string]: depth }}
           data-tree-path={n.path}
+          data-tree-kind={isFolder ? 'folder' : 'doc'}
           draggable={draggable}
           onDragStart={(e) => {
             if (!draggable) return
-            dragSrcRef.current = n.path
-            setDragging(n.path)
+            const payload = { path: n.path, isFolder }
+            dragSrcRef.current = payload
+            setDragging(payload)
             e.dataTransfer.effectAllowed = 'move'
             e.dataTransfer.setData('text/plain', n.path)
           }}
@@ -255,23 +281,23 @@ export function Tree({
           onDragOver={onDragOver}
           onDragLeave={(e) => {
             if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-              setDrop((prev) => (prev?.path === n.path ? null : prev))
+              setDrop((prev) => (prev?.key === nodeKey ? null : prev))
               if (expandTimer.current) { clearTimeout(expandTimer.current); expandTimer.current = undefined }
             }
           }}
           onDrop={onDrop}
           onContextMenu={onContextMenu && !n.virtual ? (e) => { e.preventDefault(); e.stopPropagation(); onContextMenu(e, n) } : undefined}
         >
-          {hasKids ? (
-            <button type="button" className="docs-tchev" onClick={(e) => { e.stopPropagation(); toggle(n.path) }}
+          {isFolder ? (
+            <button type="button" className={cx('docs-tchev', !hasKids && 'is-empty')} onClick={(e) => { e.stopPropagation(); toggle(n.path) }}
               aria-label={t(expanded ? 'docs.tree.collapse' : 'docs.tree.expand', { name: n.title })} aria-expanded={expanded}>
-              {expanded ? <ChevronDown size={13} aria-hidden /> : <ChevronRight size={13} aria-hidden />}
+              {expanded ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}
             </button>
           ) : <span className="docs-tchev docs-tchev-0" aria-hidden />}
 
           {isRenaming ? (
             <span className="docs-tlabel-in">
-              <Ic size={15} strokeWidth={1.75} aria-hidden />
+              <Ic size={14} strokeWidth={1.8} aria-hidden />
               <InlineTreeInput
                 value={renameValue}
                 placeholder={t('docs.tree.renamePh')}
@@ -281,21 +307,16 @@ export function Tree({
               />
             </span>
           ) : (
-            <button type="button" className="docs-tlabel" role="treeitem" aria-selected={current === n.path}
-              aria-current={current === n.path ? 'page' : undefined} aria-expanded={hasKids ? expanded : undefined}
+            <button type="button" className="docs-tlabel" role="treeitem" aria-selected={isCur}
+              aria-current={isCur ? 'page' : undefined} aria-expanded={isFolder ? expanded : undefined}
               onClick={() => {
-                if (n.virtual) { toggle(n.path); return }
-                if (isFolder) {
-                  if (current === n.path) toggle(n.path)
-                  else { if (!expanded) toggle(n.path); onOpen(n.path) }
-                } else {
-                  onOpen(n.path)
-                }
+                if (isFolder) { toggle(n.path); return }
+                onOpen(n.path)
               }}>
-              <Ic size={15} strokeWidth={1.75} aria-hidden />
+              <Ic size={14} strokeWidth={1.8} aria-hidden />
               <span className="clamp-1">{n.title}</span>
               <ZoneMark zone={n.zone} />
-              {dot && <span className="docs-adot" role="img" aria-label={t('docs.tree.agentDot')}>•</span>}
+              {dot && <span className="docs-adot" role="img" aria-label={t('docs.tree.agentDot')} />}
             </button>
           )}
 
@@ -303,8 +324,8 @@ export function Tree({
             <span className="docs-tact" onClick={(e) => e.stopPropagation()}>
               {canQuickAdd(n) && (
                 <button type="button" className="docs-tact-btn"
-                  title={isFolder ? t('docs.tree.quickNew', { name: n.title }) : t('docs.tree.quickNewChild', { name: n.title })}
-                  aria-label={isFolder ? t('docs.tree.quickNew', { name: n.title }) : t('docs.tree.quickNewChild', { name: n.title })}
+                  title={t('docs.tree.quickNew', { name: n.title })}
+                  aria-label={t('docs.tree.quickNew', { name: n.title })}
                   onClick={(e) => { e.stopPropagation(); onQuickCreate?.(n) }}>
                   <Plus size={13} aria-hidden />
                 </button>
@@ -320,7 +341,7 @@ export function Tree({
           )}
         </div>
 
-        {hasKids && expanded && (
+        {isFolder && hasKids && expanded && (
           <ul role="group" className="docs-tlist docs-tgroup" style={{ ['--depth' as string]: depth }}>
             {creatingHere && newFolderRow(depth + 1)}
             {kids.map((c) => row(c, depth + 1))}
@@ -684,17 +705,23 @@ export function AboutPanel({ node, body = '', zone, backlinks, revs, access, onA
   return (
     <div className="stack gap-4 docs-about-in">
       {!hideTitle && (
-        <div className="docs-about-tabs">
-          <Segmented<'outline' | 'links' | 'info'>
-            label={t('docs.about.title')}
-            value={tab}
-            onChange={setTab}
-            options={[
-              { value: 'outline', label: t('docs.about.tabOutline') },
-              { value: 'links', label: backlinks.length > 0 ? t('docs.about.tabLinksCount', { n: backlinks.length }) : t('docs.about.tabLinks') },
-              { value: 'info', label: t('docs.about.tabHistory') },
-            ]}
-          />
+        <div className="docs-rtabs" role="tablist" aria-label={t('docs.about.title')}>
+          {([
+            ['outline', t('docs.about.tabOutline')],
+            ['links', backlinks.length > 0 ? t('docs.about.tabLinksCount', { n: backlinks.length }) : t('docs.about.tabLinks')],
+            ['info', t('docs.about.tabHistory')],
+          ] as const).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={tab === key}
+              className={cx('docs-rtab', tab === key && 'is-active')}
+              onClick={() => setTab(key)}
+            >
+              {label}
+            </button>
+          ))}
         </div>
       )}
 

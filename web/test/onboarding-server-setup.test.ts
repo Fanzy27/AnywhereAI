@@ -285,18 +285,28 @@ test('Desktop, Web, and Mobile onboarding & server setup guidance render cleanly
       assert.ok(mod.en[k] && mod.en[k].trim().length > 0, `Missing en key: ${k}`)
     }
 
-    // Desktop Onboarding auto-local 1-step setup keeps Model API + local Work Agents + quiet remote links (never calls Local Edition a "trial")
+    // Desktop Onboarding auto-local 2-page minimal flow (Page 1: Model API -> Page 2: Work Agents) + quiet remote links (never calls Local Edition a "trial")
     mod.setPrefs({ onboardingDone: false, setup: { version: 4, step: 1, mode: 'local', serverUrl: '', selectedAgents: [], documentTypes: ['project', 'daily'], dailyEnabled: true, dailyTime: '22:30' } })
     const onbHtml = renderWithProviders(lang, mod.React.createElement(mod.Onboarding, { go: () => {} }))
-    assert.ok(!rawKeyPattern.test(onbHtml), `Untranslated key in Desktop Onboarding (${lang})`)
-    assert.ok(!/\b(first\.landing\.|first\.deploy\.|first\.localSheet\.|first\.cliSheet\.|first\.quickSetup\.)/.test(onbHtml), `Untranslated onboarding key in Desktop Onboarding (${lang})`)
-    assert.ok(onbHtml.includes('data-testid="desktop-quick-setup"'), 'Desktop Onboarding must open directly into 1-step auto-local setup')
-    assert.ok(onbHtml.includes('data-testid="onb-model-api-card"'), 'Desktop Onboarding must keep Model API configuration first-class')
-    assert.ok(onbHtml.includes('data-testid="onb-local-agents-card"'), 'Desktop Onboarding must show auto-detected local Work Agents')
-    assert.ok(onbHtml.includes(lang === 'zh' ? '完成配置，进入对话' : 'Finish &amp; open Chat'))
-    assert.ok(onbHtml.includes(lang === 'zh' ? '连接已有服务端' : 'Connect existing server'))
-    assert.ok(onbHtml.includes(lang === 'zh' ? '部署 7×24 远程服务器' : 'Deploy 24/7 remote server'))
+    assert.ok(!rawKeyPattern.test(onbHtml), `Untranslated key in Desktop Onboarding Page 1 (${lang})`)
+    assert.ok(!/\b(first\.landing\.|first\.deploy\.|first\.localSheet\.|first\.cliSheet\.|first\.quickSetup\.|first\.minimal\.)/.test(onbHtml), `Untranslated onboarding key in Desktop Onboarding Page 1 (${lang})`)
+    assert.ok(onbHtml.includes('data-testid="desktop-quick-setup"'), 'Desktop Onboarding must open directly into minimal auto-local setup')
+    assert.ok(onbHtml.includes('data-testid="onb-model-api-card"'), 'Desktop Onboarding Page 1 must show minimal Model API step')
+    assert.ok(!onbHtml.includes('data-testid="onb-local-agents-card"'), 'Desktop Onboarding Page 1 should not crowd Work Agents onto the Model step')
+    assert.ok(onbHtml.includes(lang === 'zh' ? '配置模型' : 'Model API'))
+    assert.ok(onbHtml.includes(lang === 'zh' ? '验证并继续' : 'Verify &amp; continue'))
+    assert.ok(onbHtml.includes(lang === 'zh' ? '连接服务端' : 'Connect server'))
+    assert.ok(onbHtml.includes(lang === 'zh' ? '部署 7×24 服务器' : 'Deploy 24/7 server'))
     assert.ok(!onbHtml.includes(lang === 'zh' ? '在本机试试' : 'Try locally'))
+
+    // Desktop Onboarding Page 2: Local Work Agents
+    const onbPage2Html = renderWithProviders(lang, mod.React.createElement(mod.Onboarding, { go: () => {}, initialDesktopStep: 1 }))
+    assert.ok(!rawKeyPattern.test(onbPage2Html), `Untranslated key in Desktop Onboarding Page 2 (${lang})`)
+    assert.ok(!/\b(first\.landing\.|first\.deploy\.|first\.localSheet\.|first\.cliSheet\.|first\.quickSetup\.|first\.minimal\.)/.test(onbPage2Html), `Untranslated onboarding key in Desktop Onboarding Page 2 (${lang})`)
+    assert.ok(onbPage2Html.includes('data-testid="onb-local-agents-card"'), 'Desktop Onboarding Page 2 must show Work Agents step')
+    assert.ok(onbPage2Html.includes('data-testid="onb-enter-chat"'), 'Desktop Onboarding Page 2 must show Open Chat CTA')
+    assert.ok(onbPage2Html.includes(lang === 'zh' ? '接入 Work Agent' : 'Work Agents'))
+    assert.ok(onbPage2Html.includes(lang === 'zh' ? '进入对话' : 'Open Chat'))
 
     // Web (non-desktop) Onboarding preserves landing connect screen
     ensureDomStubs(false)

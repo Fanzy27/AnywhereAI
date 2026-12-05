@@ -20,7 +20,6 @@ import {
   buildQuickPushNode,
   buildQuickPushPython,
   buildSourceConfigJson,
-  buildWeflowCliCommand,
   detectImapPresetFromEmail,
   diagnoseConnectorError,
   guideHeaderKey,
@@ -261,7 +260,6 @@ test('REGRESSION S2: copyable curl/Python/Node snippets include targetId for sel
   const cfg = JSON.parse(buildSourceConfigJson({ hubUrl: 'https://hub.example.invalid///', sourceId: 'src_9', token: 'tok', kind: 'meeting' }))
   assert.equal(cfg.hubUrl, 'https://hub.example.invalid')
   assert.equal(cfg.format, 'normalized')
-  assert.ok(buildWeflowCliCommand().includes('bridges/weflow-bridge.mjs'))
   assert.ok(buildFolderBridgeCommand('./cfg.json', 'webhook').includes('--subject-kind feed'))
 })
 
@@ -968,7 +966,7 @@ test('Sources, Extraction & Autonomy i18n completeness: every static and dynamic
       assert.ok(zh[step.textKey] && en[step.textKey])
     }
   }
-  for (const prov of ['imap', 'feishu_app', 'slack_socket', 'discord_bot', 'telegram_bot', 'wechat_weflow'] as const) {
+  for (const prov of ['imap', 'feishu_app', 'slack_socket', 'discord_bot', 'telegram_bot'] as const) {
     assert.ok(zh[secretUpdateLabelKey(prov)] && en[secretUpdateLabelKey(prov)])
   }
   assert.equal(isLegacyOAuthProvider('gmail_oauth'), true)

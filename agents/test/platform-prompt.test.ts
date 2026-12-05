@@ -43,7 +43,6 @@ test('chief contract is compact, authoritative, and aligned with the refined 28-
   // Shared Markdown skill bodies must stay out of base system prompt (loaded on demand only!)
   assert.ok(!text.includes('ctx.http.getJson'), 'base system prompt must NOT embed full scheduled-wake skill body')
   assert.ok(!text.includes('api.example-flights.com'), 'base system prompt must NOT embed worked examples from skill')
-  assert.ok(!text.includes('bridges/weflow-bridge.mjs'), 'base system prompt must NOT embed full custom-source skill body')
   assert.ok(!text.includes('bridges/folder-bridge.mjs'), 'base system prompt must NOT embed full custom-source skill body')
 
   // Verify on-demand shared Markdown skill sync & non-destructive device public dir behavior
@@ -67,7 +66,6 @@ test('chief contract is compact, authoritative, and aligned with the refined 28-
   assert.ok(fullCustomSourceSkill.includes('mcp__anywhere__custom_source'), 'loaded custom-source skill must document custom_source tool')
   assert.ok(fullCustomSourceSkill.includes('/api/v1/ingest/push'), 'loaded custom-source skill must document /api/v1/ingest/push')
   assert.ok(fullCustomSourceSkill.includes('bridges/folder-bridge.mjs'), 'loaded custom-source skill must document universal folder-bridge.mjs for meetings/notes')
-  assert.ok(fullCustomSourceSkill.includes('bridges/weflow-bridge.mjs'), 'loaded custom-source skill must include WeFlow as a compliance example')
   assert.ok(fullCustomSourceSkill.includes('https://github.com/Fanzy27/AnywhereAI/blob/main/docs/guide/custom-sources.zh-CN.md'), 'loaded custom-source skill must include GitHub guide link')
 
   const tmpRoot = mkdtempSync(join(tmpdir(), 'aa-shared-skills-'))

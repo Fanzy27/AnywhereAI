@@ -30,6 +30,15 @@ const {
   listGatewayModels,
   verifyGatewayModel,
 } = require('./model-gateway.cjs');
+const {
+  prepareVaultForHubSwitch,
+  hasAnyUserVaultFiles,
+  emptyHubSummary,
+  inspectHubSummary,
+  buildLegacyPreview,
+  applyMigrationLegacyFallback,
+  syncOmittedAssets,
+} = require('./migration.cjs');
 function resolveDefaultMachineFingerprint() {
   if (
     process.env.AA_SHELL_DATA ||
@@ -128,7 +137,7 @@ const stripBuiltinDsh = (ids) =>
 const hasLegacyDshIds = (ids) =>
   Array.isArray(ids) && ids.some((id) => typeof id !== "string" || id.trim() !== id || isBuiltinDshAgentId(id));
 
-function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager, dev = false, devUrl, devOrigin, onProvisionProgress, onSecretsChanged, onAgentsUpdated, onLocalCoreReady, onLocalCoreState, machineFingerprint, agentScanTtlMs = 60_000, shutdownStepTimeoutMs = 2_500, scanAgentsImpl, utilityProcess }) {
+function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager, dev = false, devUrl, devOrigin, onProvisionProgress, onMigrationProgress, onVaultSyncState, onSecretsChanged, onAgentsUpdated, onLocalCoreReady, onLocalCoreState, machineFingerprint, agentScanTtlMs = 60_000, shutdownStepTimeoutMs = 2_500, scanAgentsImpl, utilityProcess }) {
   const allowedDevOrigin = resolveDevOrigin({ dev, devUrl, devOrigin });
   const dir = app.getPath("userData"),
     file = path.join(dir, "setup-secrets.bin");
@@ -189,8 +198,25 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     adaptersRestored = false,
     restoreAdaptersTask = null,
     shutdownPromise = null,
-    disposed = false;
+    disposed = false,
+    lastVaultSyncState = { state: "stopped", documents: 0, conflicts: 0, conflictPaths: [] };
+  const pendingSwitches = new Map();
+  const PENDING_SWITCH_TTL_MS = 15 * 60_000;
   const pendingBotNames = new Set();
+  function safePrepareVaultSwitch(manager, opts) {
+    try {
+      if (typeof manager?.storage?.resolve !== "function") return { switched: false };
+      const loc = manager.storage.resolve();
+      if (!loc?.vault?.path || !loc?.home?.path) return { switched: false };
+      return prepareVaultForHubSwitch({
+        vaultDir: loc.vault.path,
+        homeDir: loc.home.path,
+        ...opts,
+      });
+    } catch {
+      return { switched: false };
+    }
+  }
   const restHttpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 15_000, maxSockets: 32, maxFreeSockets: 16 });
   const restHttpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 15_000, maxSockets: 32, maxFreeSockets: 16 });
   const available = () => {
@@ -821,6 +847,78 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       },
     };
   }
+  function makeStandbyChiefAdapter(DraftEmitter) {
+    const standbyReply =
+      "总管 Anywhere 已激活待命，请先配置模型 API 网关与模型。\n\n请在当前页面点击「配置网关与模型」，或前往「设置 › Agent 与模型」保存模型 API 后即可开始对话。";
+    return {
+      kind: "dsh",
+      async detect() {
+        return { found: true, signedIn: "yes" };
+      },
+      async listModels() {
+        return [];
+      },
+      async catalog() {
+        return { models: [], canSwitch: false, source: "static" };
+      },
+      defaultModel() {
+        return undefined;
+      },
+      capabilities() {
+        return {
+          fork: "none",
+          ask: [],
+          steer: false,
+          queue: { supported: false, durable: false, unifiedWakes: false },
+          withdraw: false,
+          discover: false,
+          resume: true,
+          transport: "rpc",
+          awaitingModel: true,
+        };
+      },
+      async open(opts) {
+        const emitter = new DraftEmitter(opts.sessionId);
+        let closed = false;
+        const ref = opts.engineRef;
+        return {
+          sessionId: opts.sessionId,
+          engineRef: () => ref,
+          whenEngineRef: async () => ref,
+          state: () => (closed ? "closed" : "idle"),
+          canSteer: () => false,
+          activeTasks: () => 0,
+          pendingRequests: () => 0,
+          onEvent: (cb) => emitter.onEvent(cb),
+          async prompt(inputId, text, origin) {
+            if (closed) throw new Error("Standby Chief session is closed");
+            emitter.emit({
+              kind: "user_message",
+              input: text,
+              inputId,
+              evidence: "acknowledged",
+              ...(origin ? { origin } : {}),
+            });
+            emitter.emit({ kind: "turn_started" });
+            emitter.emit({
+              kind: "text_delta",
+              messageId: `standby_${inputId}`,
+              text: standbyReply,
+            });
+            emitter.emit({ kind: "turn_ended", outcome: { kind: "completed" } });
+          },
+          async cancel() {},
+          async answer() {
+            return false;
+          },
+          async close() {
+            closed = true;
+          },
+        };
+      },
+      async dispose() {},
+    };
+  }
   async function makeDshAdapter() {
     if (!data.model) throw new Error('E_MODEL_REQUIRED');
     if (!fs.existsSync(runtimeEntry())) throw new Error('E_DSH_RUNTIME_MISSING');
@@ -904,7 +1002,12 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     if (starting) return starting;
     starting = (async () => {
       load();
+      const prevMode = data.mode;
+      const prevTarget = data.target;
       if (data.mode === "remote") {
+        // Stop remote manager + VaultReplica BEFORE parking the remote vault replica and starting local Core.
+        await stopManager();
+        if (disposed) throw new Error("E_ABORTED");
         delete data.clientToken;
         delete data.device;
         delete data.agentToken;
@@ -912,7 +1015,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       }
       if (core) {
         target = data.target;
-        if (data.model && !dshAdapter) {
+        const hasLocalChief = currentAdapters.some((a) => a && a.id === "dsh" && a.kind === "super");
+        if ((data.model && !dshAdapter) || (!data.model && dshAvailable() && !hasLocalChief)) {
           await stopManager();
           if (disposed) throw new Error("E_ABORTED");
           currentAdapters = await adapters();
@@ -943,6 +1047,14 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       const manager = await getManager(),
         base = path.join(manager.storage.resolve().home.path, "core");
       if (disposed) throw new Error("E_ABORTED");
+      // Park remote Vault replica cache & restore local Vault cache before local Core starts mirroring `~/AnywhereAI/Vault`.
+      safePrepareVaultSwitch(manager, {
+        prevMode,
+        prevHubUrl: prevTarget,
+        nextMode: "local",
+        nextHubUrl: null,
+        preserveLocalBackup: false,
+      });
       if (coreProcess) {
         const started = await coreProcess.start({
           root,
@@ -1042,7 +1154,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       if (disposed) throw new Error("E_ABORTED");
       await syncDigestGateway();
       if (disposed) throw new Error("E_ABORTED");
-      if (data.model || !adaptersRestored) {
+      const hasLocalChief = currentAdapters.some((a) => a && a.id === "dsh" && a.kind === "super");
+      if (data.model || !adaptersRestored || (dshAvailable() && !hasLocalChief)) {
         currentAdapters = await adapters();
         adaptersRestored = true;
       }
@@ -1257,6 +1370,13 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
         prevTarget,
         prevMode,
       });
+      safePrepareVaultSwitch(manager, {
+        prevMode,
+        prevHubUrl: prevTarget,
+        nextMode: "remote",
+        nextHubUrl: url,
+        preserveLocalBackup: true,
+      });
       await manager.start();
       await waitOnline(manager);
       void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
@@ -1274,6 +1394,13 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       target = url;
       managerEnv.AA_HUB_URL = wsUrl(url);
       currentAdapters = await adapters();
+      safePrepareVaultSwitch(manager, {
+        prevMode,
+        prevHubUrl: prevTarget,
+        nextMode: "remote",
+        nextHubUrl: url,
+        preserveLocalBackup: true,
+      });
       if (data.device) {
         if (prevTarget !== url) {
           await manager.adoptDevice({
@@ -1287,7 +1414,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
         void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
       }
     }
-    void syncModelToServer().catch(() => undefined);
+    void applyModelPolicy(input?.modelPolicy || "if_unconfigured").catch(() => undefined);
     return { hub: hub(), deviceId: data.device?.deviceId };
   }
   /**
@@ -1397,6 +1524,13 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       prevTarget,
       prevMode,
     });
+    safePrepareVaultSwitch(manager, {
+      prevMode,
+      prevHubUrl: prevTarget,
+      nextMode: "remote",
+      nextHubUrl: url,
+      preserveLocalBackup: true,
+    });
     await manager.start();
     try {
       await waitOnline(manager);
@@ -1408,8 +1542,521 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       );
     }
     void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
-    void syncModelToServer().catch(() => undefined);
+    void applyModelPolicy(input?.modelPolicy || "if_unconfigured").catch(() => undefined);
     return { hub: hub(), deviceId: body.deviceId };
+  }
+  function pruneExpiredPendingSwitches() {
+    const now = Date.now();
+    for (const [id, entry] of pendingSwitches.entries()) {
+      if (now - entry.createdAt > PENDING_SWITCH_TTL_MS) {
+        pendingSwitches.delete(id);
+      }
+    }
+  }
+  async function applyModelPolicy(policy = "if_unconfigured") {
+    load();
+    if (!data.model?.url || !data.model?.protocol || !data.model?.model) {
+      return { synced: false, reason: "no_local_model" };
+    }
+    if (policy === "keep_server") {
+      return { synced: false, reason: "kept_server" };
+    }
+    if (policy === "if_unconfigured") {
+      const st = await getChiefModelStatus().catch(() => null);
+      if (st?.ok && st.configured === true) {
+        return { synced: false, reason: "server_already_configured", chief: st };
+      }
+    }
+    return syncModelToServer();
+  }
+  /**
+   * Read-only pre-flight inspection BEFORE switching Desktop from Local Edition to a Remote Server:
+   * - Exchanges a one-time connection code (or verifies clientToken) into an in-memory pending session
+   *   WITHOUT stopping local Core, WITHOUT mutating `data.mode`, and WITHOUT starting `VaultReplica`.
+   * - Compares Local Hub vs Remote Hub data summaries, document conflicts, Chief history, and Model API.
+   * - Caller then passes `pendingJoinId` + user's chosen `plan` to `completeRemoteSwitch()` (or calls
+   *   `cancelPendingRemoteSwitch()` to cleanly abort and revoke the temporary pairing).
+   */
+  async function inspectMigration(input) {
+    load();
+    pruneExpiredPendingSwitches();
+    const url = validateUrl(input?.url, { allowInsecureHttp: input?.allowInsecureHttp === true });
+    const hasCode = typeof input?.code === "string" && input.code.trim().length > 0;
+    const hasToken = typeof input?.clientToken === "string" && input.clientToken.trim().length >= 16;
+    if (!hasCode && !hasToken) throw new Error("E_VALIDATION");
+
+    let authKind = "token";
+    let remoteClientToken = hasToken ? input.clientToken.trim() : "";
+    let joinedDeviceId;
+    let joinedDeviceToken;
+    const pairingCode = typeof input?.pairingCode === "string" && input.pairingCode.trim() ? input.pairingCode.trim() : undefined;
+
+    if (hasCode) {
+      authKind = "join";
+      const code = input.code.trim();
+      if (!/^[A-Za-z0-9-]{4,64}$/.test(code)) throw new Error("E_VALIDATION");
+      // Preflight /healthz BEFORE consuming one-time pairing code.
+      let healthRes;
+      try {
+        healthRes = await fetch(url + "/healthz", {
+          method: "GET",
+          headers: { accept: "application/json" },
+          signal: AbortSignal.timeout(10000),
+          redirect: "error",
+        });
+      } catch (err) {
+        throw makeSetupError(
+          "E_CONNECTION_FAILED",
+          `Cannot reach ${url}/healthz: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      const healthBody = await healthRes.json().catch(() => null);
+      if (!healthRes.ok || !healthBody || healthBody.ok !== true) {
+        throw makeSetupError(
+          "E_CONNECTION_FAILED",
+          `HTTP ${healthRes.status} from ${url}/healthz`,
+          { status: healthRes.status },
+        );
+      }
+      const platform = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
+      let response;
+      try {
+        response = await fetch(url + "/api/v1/join", {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json" },
+          body: JSON.stringify({
+            code,
+            deviceName: (input.deviceName ? String(input.deviceName) : require("node:os").hostname()).slice(0, 120),
+            platform,
+            appVersion: app.getVersion(),
+          }),
+          signal: AbortSignal.timeout(15000),
+          redirect: "error",
+        });
+      } catch (err) {
+        throw makeSetupError(
+          "E_CONNECTION_FAILED",
+          `Network error calling ${url}/api/v1/join: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      const body = await response.json().catch(() => null);
+      if (!response.ok) {
+        if (body?.error?.code && /^E_[A-Z_]+$/.test(body.error.code)) {
+          throw makeSetupError(body.error.code, body.error.message || body.error.code, { status: response.status });
+        }
+        if (response.status >= 500 || response.status === 404 || !body) {
+          throw makeSetupError("E_CONNECTION_FAILED", `HTTP ${response.status} from ${url}/api/v1/join`, { status: response.status });
+        }
+        throw makeSetupError("E_PAIRING_INVALID", `HTTP ${response.status} pairing rejected`, { status: response.status });
+      }
+      if (body?.role !== "device" || typeof body?.deviceToken !== "string" || typeof body?.clientToken !== "string") {
+        throw makeSetupError(
+          "E_PAIRING_INVALID",
+          body?.role === "client"
+            ? "This is a mobile (client) code; desktop pairing requires a device code (mint via `sudo anywhereai-code desktop`)."
+            : "Pairing code did not return desktop device + client tokens.",
+        );
+      }
+      joinedDeviceId = body.deviceId;
+      joinedDeviceToken = body.deviceToken;
+      remoteClientToken = body.clientToken;
+    } else {
+      await request(url, "/api/v1/devices", null, remoteClientToken);
+      await request(
+        url,
+        "/api/v1/docs/approvals",
+        { session: "ui", items: [{ path: "system/home", body: null }] },
+        remoteClientToken,
+      );
+    }
+
+    const remoteInfo = await inspectHubSummary(url, remoteClientToken);
+    const remoteSummary = remoteInfo.summary;
+    const supportsMigrationApi = remoteInfo.supportsMigrationApi;
+
+    let localSummary = emptyHubSummary("hub_local_empty");
+    let localLive = false;
+    let preview = null;
+    const localToken = data.adminToken || data.clientToken;
+    const localBase = data.mode === "local" ? (target || data.target) : undefined;
+
+    if (localBase && localToken) {
+      try {
+        const localInfo = await inspectHubSummary(localBase, localToken);
+        localSummary = localInfo.summary;
+        localLive = true;
+      } catch {
+        localLive = false;
+      }
+    }
+    if (!localLive && (!data.mode || data.mode === "local")) {
+      // Disconnected or offline-local desktop with leftover local vault files: check without booting embedded PG.
+      try {
+        const mgr = await getManager();
+        const loc = typeof mgr?.storage?.resolve === "function" ? mgr.storage.resolve() : null;
+        if (loc?.vault?.path && hasAnyUserVaultFiles(loc.vault.path)) {
+          localSummary.hasUserData = true;
+          localSummary.docs.userDocs = 1;
+        }
+      } catch { /* non-fatal */ }
+    }
+
+    // Surface locally configured Model API even when Local Edition hasn't written a `chief_model_config` row.
+    if (data.model?.model && !localSummary.chief.modelConfigured) {
+      localSummary.chief.modelConfigured = true;
+      localSummary.chief.modelName = data.model.model;
+      localSummary.chief.protocol = data.model.protocol || null;
+    }
+
+    if (localLive && localBase && localSummary.hasUserData) {
+      try {
+        const expRes = await fetch(localBase + "/api/v1/migration/export", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer " + localToken,
+            "content-type": "application/json",
+            accept: "application/json",
+          },
+          body: JSON.stringify({
+            includeSecrets: false,
+            includeInlineAssets: false,
+            sourceLabel: (require("node:os").hostname() || "本机版").slice(0, 80),
+          }),
+          signal: AbortSignal.timeout(30000),
+          redirect: "error",
+        });
+        const expJson = await expRes.json().catch(() => null);
+        if (expRes.ok && expJson?.bundle) {
+          if (data.model?.model && !expJson.bundle.modelMeta?.configured) {
+            expJson.bundle.modelMeta = {
+              configured: true,
+              protocol: data.model.protocol,
+              primaryModel: data.model.model,
+              models: Array.isArray(data.model.models) ? data.model.models : [data.model.model],
+            };
+          }
+          if (supportsMigrationApi) {
+            const prevRes = await fetch(url + "/api/v1/migration/preview", {
+              method: "POST",
+              headers: {
+                authorization: "Bearer " + remoteClientToken,
+                "content-type": "application/json",
+                accept: "application/json",
+              },
+              body: JSON.stringify({ bundle: expJson.bundle }),
+              signal: AbortSignal.timeout(30000),
+              redirect: "error",
+            });
+            const prevJson = await prevRes.json().catch(() => null);
+            if (prevRes.ok && prevJson?.preview) {
+              preview = prevJson.preview;
+            }
+          }
+          if (!preview) {
+            preview = await buildLegacyPreview(expJson.bundle, url, remoteClientToken, remoteSummary);
+          }
+        }
+      } catch {
+        // Preview is advisory; summary comparison still works even if preview fails.
+      }
+    }
+
+    const localHasData = Boolean(localSummary.hasUserData);
+    const remoteHasData = Boolean(remoteSummary.hasUserData);
+    const scenario =
+      localHasData && remoteHasData
+        ? "both_have_data"
+        : localHasData
+          ? "local_only"
+          : remoteHasData
+            ? "remote_only"
+            : "both_empty";
+    const needsChoice = localHasData;
+
+    const pendingJoinId = "mig_" + randomBytes(12).toString("hex");
+    pendingSwitches.set(pendingJoinId, {
+      id: pendingJoinId,
+      url,
+      allowInsecureHttp: input?.allowInsecureHttp === true,
+      authKind,
+      clientToken: remoteClientToken,
+      ...(joinedDeviceId ? { deviceId: joinedDeviceId } : {}),
+      ...(joinedDeviceToken ? { deviceToken: joinedDeviceToken } : {}),
+      ...(pairingCode ? { pairingCode } : {}),
+      supportsMigrationApi,
+      localLive,
+      localSummary,
+      remoteSummary,
+      createdAt: Date.now(),
+    });
+
+    return {
+      pendingJoinId,
+      url,
+      scenario,
+      needsChoice,
+      supportsMigrationApi,
+      localLive,
+      localSummary,
+      remoteSummary,
+      preview,
+      localModel: data.model
+        ? { protocol: data.model.protocol, model: data.model.model, url: data.model.url }
+        : null,
+    };
+  }
+  /**
+   * Execute the user's chosen migration strategy and switch Desktop cleanly to the target Remote Server.
+   */
+  async function completeRemoteSwitch(input) {
+    load();
+    pruneExpiredPendingSwitches();
+    const pendingId = typeof input?.pendingJoinId === "string" ? input.pendingJoinId.trim() : "";
+    const pending = pendingSwitches.get(pendingId);
+    if (!pending) throw makeSetupError("E_MIGRATION_EXPIRED", "Migration session expired; please reconnect.");
+
+    const plan = input?.plan && typeof input.plan === "object" ? input.plan : {};
+    const strategy = ["server_only", "merge", "local_override"].includes(plan.strategy) ? plan.strategy : "server_only";
+    const docConflictPolicy = ["keep_both", "merge3", "prefer_server", "prefer_local"].includes(plan.docConflictPolicy)
+      ? plan.docConflictPolicy
+      : "keep_both";
+    const chiefPolicy = ["keep_server_handoff", "keep_server_archive_only", "replace_with_local_handoff", "discard_local"].includes(plan.chiefPolicy)
+      ? plan.chiefPolicy
+      : strategy === "server_only"
+        ? "discard_local"
+        : strategy === "local_override"
+          ? "replace_with_local_handoff"
+          : "keep_server_handoff";
+    const modelPolicy = ["keep_server", "use_local", "if_unconfigured"].includes(plan.modelPolicy)
+      ? plan.modelPolicy
+      : "if_unconfigured";
+    const categories = plan.categories && typeof plan.categories === "object" ? plan.categories : undefined;
+    const sourceLabel = (require("node:os").hostname() || "本机版").slice(0, 80);
+
+    const emitProgress = (step, percent, messageKey) => {
+      try {
+        onMigrationProgress?.({ pendingJoinId: pendingId, step, percent, messageKey });
+      } catch { /* ignore */ }
+    };
+
+    let report = null;
+    const localBase = data.mode === "local" ? (target || data.target) : undefined;
+    const localToken = data.adminToken || data.clientToken;
+
+    // 1. Export & apply local data BEFORE stopping local Core (only when user opted to merge or override).
+    if (strategy !== "server_only" && localBase && localToken) {
+      emitProgress("export", 20, "migration.progress.export");
+      const expRes = await fetch(localBase + "/api/v1/migration/export", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer " + localToken,
+          "content-type": "application/json",
+          accept: "application/json",
+        },
+        body: JSON.stringify({
+          includeSecrets: true,
+          includeInlineAssets: true,
+          sourceLabel,
+        }),
+        signal: AbortSignal.timeout(60000),
+        redirect: "error",
+      });
+      const expJson = await expRes.json().catch(() => null);
+      if (!expRes.ok || !expJson?.bundle) {
+        throw makeSetupError(
+          expJson?.error?.code || "E_MIGRATION_EXPORT_FAILED",
+          expJson?.error?.message || `Local export failed (HTTP ${expRes.status})`,
+        );
+      }
+
+      emitProgress("apply", 50, "migration.progress.apply");
+      const applyOptions = {
+        strategy,
+        docConflictPolicy,
+        chiefPolicy,
+        modelPolicy,
+        ...(categories ? { categories } : {}),
+        ...(pending.deviceId ? { targetDeviceId: pending.deviceId } : {}),
+        archiveRemoteOnlyDocsOnOverride: plan.archiveRemoteOnlyDocsOnOverride !== false,
+        createBackup: plan.createBackup !== false,
+        sourceLabel,
+      };
+      if (pending.supportsMigrationApi) {
+        const appRes = await fetch(pending.url + "/api/v1/migration/apply", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer " + pending.clientToken,
+            "content-type": "application/json",
+            accept: "application/json",
+          },
+          body: JSON.stringify({ bundle: expJson.bundle, options: applyOptions }),
+          signal: AbortSignal.timeout(120000),
+          redirect: "error",
+        });
+        const appJson = await appRes.json().catch(() => null);
+        if (!appRes.ok || !appJson?.report) {
+          throw makeSetupError(
+            appJson?.error?.code || "E_MIGRATION_APPLY_FAILED",
+            appJson?.error?.message || `Remote migration apply failed (HTTP ${appRes.status})`,
+          );
+        }
+        report = appJson.report;
+      } else {
+        report = await applyMigrationLegacyFallback(expJson.bundle, applyOptions, pending.url, pending.clientToken);
+      }
+
+      emitProgress("assets", 70, "migration.progress.assets");
+      const extraAssets = await syncOmittedAssets(expJson.bundle.assets, {
+        localTarget: localBase,
+        localToken,
+        remoteUrl: pending.url,
+        remoteToken: pending.clientToken,
+      });
+      if (report?.docs && extraAssets > 0) {
+        report.docs.assetsImported = (report.docs.assetsImported || 0) + extraAssets;
+      }
+    }
+
+    // 2. Cut over Desktop to the Remote Hub cleanly (park local Vault first so VaultReplica starts clean).
+    emitProgress("switch", 82, "migration.progress.switch");
+    await startGateway();
+    const prevMode = data.mode,
+      prevTarget = data.target,
+      prevDeviceId = data.device?.deviceId;
+    const manager = await getManager();
+    await stopManager();
+    if (core) {
+      await core.stop();
+      await pg.stop();
+      core = pg = undefined;
+    }
+
+    const vaultSwitch = safePrepareVaultSwitch(manager, {
+      prevMode,
+      prevHubUrl: prevTarget,
+      nextMode: "remote",
+      nextHubUrl: pending.url,
+      preserveLocalBackup: true,
+    });
+
+    if (pending.authKind === "join") {
+      if (!sameServerHost(prevTarget, pending.url)) credentials.clear();
+      data.mode = "remote";
+      data.target = pending.url;
+      data.clientToken = pending.clientToken;
+      data.device = { deviceId: pending.deviceId, deviceToken: pending.deviceToken, hubUrl: wsUrl(pending.url) };
+      if (hasLegacyDshIds(data.agentIds)) data.agentIds = stripBuiltinDsh(data.agentIds);
+      save();
+      target = pending.url;
+      managerEnv.AA_HUB_URL = wsUrl(pending.url);
+      currentAdapters = await adapters();
+      await manager.adoptDevice({ hubUrl: wsUrl(pending.url), deviceId: pending.deviceId, deviceToken: pending.deviceToken });
+      await revokeSupersededDevices(pending.url, pending.clientToken, {
+        keepDeviceId: pending.deviceId,
+        prevDeviceId,
+        prevTarget,
+        prevMode,
+      });
+      emitProgress("connect", 90, "migration.progress.connect");
+      await manager.start();
+      try {
+        await waitOnline(manager);
+      } catch (err) {
+        const code = err?.code || (err?.message && /^E_[A-Z_]+$/.test(err.message) ? err.message : "E_DEVICE_OFFLINE");
+        throw makeSetupError(
+          code,
+          `Migration finished and pairing succeeded (deviceId=${pending.deviceId}), but the WebSocket link (${wsUrl(pending.url)}) did not come online.`,
+        );
+      }
+    } else {
+      const switchingServer = !sameServerHost(prevTarget, pending.url);
+      if (pending.pairingCode) {
+        managerEnv.AA_HUB_URL = wsUrl(pending.url);
+        currentAdapters = await adapters();
+        const paired = await manager.pair({ code: pending.pairingCode, hubUrl: wsUrl(pending.url) });
+        load();
+        data.mode = "remote";
+        data.target = pending.url;
+        data.clientToken = pending.clientToken;
+        if (hasLegacyDshIds(data.agentIds)) data.agentIds = stripBuiltinDsh(data.agentIds);
+        save();
+        target = pending.url;
+        await revokeSupersededDevices(pending.url, pending.clientToken, {
+          keepDeviceId: paired?.deviceId || data.device?.deviceId,
+          prevDeviceId,
+          prevTarget,
+          prevMode,
+        });
+        emitProgress("connect", 90, "migration.progress.connect");
+        await manager.start();
+        await waitOnline(manager);
+      } else {
+        if (switchingServer) credentials.clear();
+        data.mode = "remote";
+        data.target = pending.url;
+        data.clientToken = pending.clientToken;
+        if (hasLegacyDshIds(data.agentIds)) data.agentIds = stripBuiltinDsh(data.agentIds);
+        save();
+        target = pending.url;
+        managerEnv.AA_HUB_URL = wsUrl(pending.url);
+        currentAdapters = await adapters();
+        if (data.device) {
+          if (prevTarget !== pending.url) {
+            await manager.adoptDevice({
+              hubUrl: wsUrl(pending.url),
+              deviceId: data.device.deviceId,
+              deviceToken: data.device.deviceToken,
+            });
+          }
+          emitProgress("connect", 90, "migration.progress.connect");
+          await manager.start();
+          await waitOnline(manager);
+        }
+      }
+    }
+
+    void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+
+    emitProgress("model", 95, "migration.progress.model");
+    const chiefSync = await applyModelPolicy(modelPolicy).catch((err) => ({
+      synced: false,
+      error: err instanceof Error ? err.message : "E_NETWORK",
+    }));
+
+    pendingSwitches.delete(pendingId);
+    emitProgress("done", 100, "migration.progress.done");
+    return {
+      hub: hub(),
+      deviceId: data.device?.deviceId,
+      report,
+      chiefSync,
+      ...(vaultSwitch?.backupDir ? { vaultBackupDir: vaultSwitch.backupDir } : {}),
+    };
+  }
+  async function cancelPendingRemoteSwitch(input) {
+    const pendingId = typeof input?.pendingJoinId === "string" ? input.pendingJoinId.trim() : "";
+    const pending = pendingSwitches.get(pendingId);
+    if (!pending) return { canceled: true };
+    pendingSwitches.delete(pendingId);
+    if (pending.authKind === "join" && pending.deviceId && pending.clientToken) {
+      await request(
+        pending.url,
+        `/api/v1/devices/${encodeURIComponent(pending.deviceId)}/revoke`,
+        {},
+        pending.clientToken,
+      ).catch(() => undefined);
+    }
+    return { canceled: true };
+  }
+  async function vaultSyncStatus() {
+    try {
+      if (typeof hasManager === "function" && !hasManager()) return lastVaultSyncState;
+      const mgr = await getManager();
+      if (typeof mgr?.vaultSyncStatus === "function") {
+        lastVaultSyncState = mgr.vaultSyncStatus();
+      }
+    } catch { /* ignore */ }
+    return lastVaultSyncState;
   }
   /**
    * 首次配置引导：只读探测服务器环境（系统/架构/内存/磁盘/sudo/已有安装/防火墙/主机指纹），不改动任何远程文件。
@@ -2111,9 +2758,10 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
   async function adapters() {
     if (disposed) return [];
     load();
-    const wantDsh = data.mode === "local" && Boolean(data.model) && Boolean(target) && dshAvailable();
+    const wantChief = data.mode === "local" && dshAvailable();
+    const wantDsh = wantChief && Boolean(data.model) && Boolean(target);
     const selectedIds = stripBuiltinDsh(data.agentIds);
-    if (!wantDsh && selectedIds.length === 0) {
+    if (!wantChief && selectedIds.length === 0) {
       return [];
     }
     for (const id of ["codex", "claude", "dsh"])
@@ -2156,6 +2804,16 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
         }
         dsh.syncReady = true;
       }
+    } else if (wantChief && typeof mod.DraftEmitter === "function") {
+      // Local Edition without a configured Model API still activates Chief (`Anywhere`) in standby mode
+      // so the Bot sidebar and default chat surface Chief immediately and prompt gateway & model setup.
+      result.push({
+        id: "dsh",
+        name: "Anywhere",
+        kind: "super",
+        eagerResume: false,
+        adapter: makeStandbyChiefAdapter(mod.DraftEmitter),
+      });
     }
     const customSpecs = safeCustomAcpSpecs(mod);
     for (const id of selectedIds) {
@@ -2660,6 +3318,10 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     openAssistant,
     dshWeb: () => ({ url: dshWebUrl }),
     joinRemote,
+    inspectMigration,
+    completeRemoteSwitch,
+    cancelPendingRemoteSwitch,
+    vaultSyncStatus,
     probeServer,
     provisionServer,
     diagnoseServer,
@@ -2710,7 +3372,14 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     managerEnv,
     // Local mode: Core mirrors the vault directory itself; running the replica on the same directory as well let it
     // replay a previous remote hub's baseline and delete files the local Core never imported (2026-12-04).
-    vaultSync: { enabled: () => { load(); return data.mode !== "local"; }, clientToken: () => { load(); return data.clientToken; } },
+    vaultSync: {
+      enabled: () => { load(); return data.mode !== "local"; },
+      clientToken: () => { load(); return data.clientToken; },
+      onState: (s) => {
+        lastVaultSyncState = s;
+        try { onVaultSyncState?.(s); } catch { /* best effort */ }
+      },
+    },
     configuredAgents: () => currentAdapters,
     botHost: () => localBotHost(),
     onMcpSync: async (payload) => {

@@ -42,7 +42,10 @@ import {
   subscribePendingConnectCode,
   isLoopbackUrl,
 } from '../../lib/api/join'
-import { checkServer, setupValue, type BootstrapAgentMode } from '../../lib/setup'
+import { checkServer, resolveDesktopModelConfigured, setupValue, subscribeDesktopModelConfigured, type BootstrapAgentMode, type VaultSyncState } from '../../lib/setup'
+import { formatMigrationReportToast } from '../../lib/migration'
+import { MigrationConflictModal } from '../../features/devices/MigrationConflictModal'
+import { useDesktopRemoteMigration } from '../../features/devices/useDesktopRemoteMigration'
 import { isNativeApp } from '../../lib/native'
 import { copyText, readClipboardText } from '../../lib/clipboard'
 import { AgentSetupChat, buildExternalAgentPrompt } from './AgentSetupChat'
@@ -151,6 +154,16 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
     return () => { alive = false }
   }, [hub?.url, hub?.token])
 
+  useEffect(() => {
+    return subscribeDesktopModelConfigured((info) => {
+      if (info.configured) {
+        setDesktopModelReady(true)
+        if (Array.isArray(info.models) && info.models.length > 0) setDesktopModelCount(info.models.length)
+        else setDesktopModelCount((c) => Math.max(c, 1))
+      }
+    })
+  }, [])
+
   useEffect(() => () => abort.current?.abort(), [])
 
   const loadBrowser = async () => {
@@ -169,14 +182,16 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
     setSheet('connect')
   }
 
-  const launchBootstrapAgent = (mode: BootstrapAgentMode) => {
+  const launchBootstrapAgent = async (mode: BootstrapAgentMode) => {
     setAgentModalMode(mode)
     setSheet(null)
     if (!bridge?.bootstrapStart) {
       setSheet('deploy-ssh')
       return
     }
-    if (desktopModelReady) {
+    const ready = await resolveDesktopModelConfigured(bridge, desktopModelReady)
+    if (ready) {
+      setDesktopModelReady(true)
       setAgentEngine('api')
       setAgentModalOpen(true)
     } else {
@@ -307,6 +322,49 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
   const canConnectCode = joinCode.trim() !== ''
 
   const [lastErrorCode, setLastErrorCode] = useState('')
+  const [vaultSyncState, setVaultSyncState] = useState<VaultSyncState | null>(null)
+
+  useEffect(() => {
+    if (!bridge) return
+    let alive = true
+    void bridge.vaultSyncStatus?.().then((res) => {
+      if (alive && res?.ok) setVaultSyncState(res.value)
+    }).catch(() => undefined)
+    const off = bridge.onVaultSyncState?.((st) => {
+      if (alive) setVaultSyncState(st)
+    })
+    return () => {
+      alive = false
+      off?.()
+    }
+  }, [bridge, hub?.url])
+
+  const finalizeRemoteConnect = async (
+    nextHub: HubConfig,
+    remoteUrl: string,
+    report?: import('../../lib/setup').MigrationReport | null,
+  ) => {
+    const checked = await checkServer(nextHub)
+    docSync.reset()
+    setHub(checked.hub)
+    invalidateAllCatalogs()
+    if (!isLoopbackUrl(remoteUrl)) setPublicUrl(remoteUrl)
+    setJoinCode('')
+    setToken('')
+    setPairingCode('')
+    setConnectError('')
+    setLastErrorCode('')
+    setSheet(null)
+    setCheck({ kind: 'ok', devices: checked.devices, latencyMs: checked.latencyMs })
+    toast(formatMigrationReportToast(t, report), { tone: 'ok' })
+  }
+
+  const migration = useDesktopRemoteMigration({
+    bridge,
+    onCompleted: async (res) => {
+      await finalizeRemoteConnect(res.hub, res.url, res.report)
+    },
+  })
 
   const connectWithCode = async (overrideCode?: string) => {
     const raw = (overrideCode ?? joinCode).trim()
@@ -347,30 +405,18 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
     }
     setConnectBusy(true)
     try {
-      let nextHub: HubConfig
-      if (bridge?.joinRemote) {
-        const r = await setupValue(bridge.joinRemote({
+      if (bridge) {
+        await migration.startRemoteConnect({
           url: parsed.url,
           code: parsed.code,
           deviceName: joinName.trim() || undefined,
           ...(allowInsecureHttp ? { allowInsecureHttp: true } : {}),
-        }))
-        nextHub = r.hub
+        })
       } else {
         const r = await exchangeConnectionCode(parsed, { deviceName: joinName.trim() || undefined, appVersion: '0.1.0' })
-        nextHub = { url: parsed.url, token: r.clientToken ?? r.deviceToken }
+        const nextHub: HubConfig = { url: parsed.url, token: r.clientToken ?? r.deviceToken }
+        await finalizeRemoteConnect(nextHub, parsed.url)
       }
-      const checked = await checkServer(nextHub)
-      docSync.reset()
-      setHub(checked.hub)
-      invalidateAllCatalogs()
-      if (!isLoopbackUrl(parsed.url)) setPublicUrl(parsed.url)
-      setJoinCode('')
-      setConnectError('')
-      setLastErrorCode('')
-      setSheet(null)
-      setCheck({ kind: 'ok', devices: checked.devices, latencyMs: checked.latencyMs })
-      toast(t('live.server.join.ok'), { tone: 'ok' })
     } catch (e) {
       const err = formatErr(e)
       setLastErrorCode(err.code)
@@ -395,30 +441,16 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
     }
     setConnectBusy(true)
     try {
-      let nextHub: HubConfig
-      if (bridge?.connectRemote) {
-        const r = await setupValue(bridge.connectRemote({
+      if (bridge) {
+        await migration.startRemoteConnect({
           url: normalized,
           clientToken: token.trim(),
           ...(pairingCode.trim() ? { pairingCode: pairingCode.trim() } : {}),
           ...(allowInsecureHttp ? { allowInsecureHttp: true } : {}),
-        }))
-        nextHub = r.hub
+        })
       } else {
-        nextHub = { url: normalized, token: token.trim() }
+        await finalizeRemoteConnect({ url: normalized, token: token.trim() }, normalized)
       }
-      const checked = await checkServer(nextHub)
-      docSync.reset()
-      setHub(checked.hub)
-      invalidateAllCatalogs()
-      if (!isLoopbackUrl(normalized)) setPublicUrl(normalized)
-      setToken('')
-      setPairingCode('')
-      setConnectError('')
-      setLastErrorCode('')
-      setSheet(null)
-      setCheck({ kind: 'ok', devices: checked.devices, latencyMs: checked.latencyMs })
-      toast(t('live.server.join.ok'), { tone: 'ok' })
     } catch (e) {
       const err = formatErr(e)
       setLastErrorCode(err.code)
@@ -527,6 +559,16 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
               </>
             )}
             {check.kind === 'fail' && <span>{t(check.step === 'health' ? 'live.server.test.health' : 'live.server.test.auth')} — {errText(t, check.code)}</span>}
+          </div>
+        )}
+        {hub && vaultSyncState && vaultSyncState.conflicts > 0 && (
+          <div className="mig-conflict-banner" role="alert" data-testid="vault-sync-conflict-banner">
+            <span>
+              {t('vaultSync.conflictBanner', {
+                count: vaultSyncState.conflicts,
+                paths: (vaultSyncState.conflictPaths ?? []).slice(0, 4).join(', '),
+              })}
+            </span>
           </div>
         )}
         {hub && <p className="settings-hint">{t('live.server.note')}</p>}
@@ -1102,6 +1144,15 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
           }
           toast(t('live.server.join.ok'), { tone: 'ok' })
         }}
+      />
+      <MigrationConflictModal
+        open={migration.open}
+        inspection={migration.inspection}
+        busy={migration.busy}
+        progress={migration.progress}
+        error={migration.error}
+        onConfirm={migration.confirmPlan}
+        onCancel={migration.cancel}
       />
     </div>
   )

@@ -244,4 +244,7 @@ export default {
   "live.server.disconnectConfirm.ok": "确认断开",
   "live.server.disconnectedToast": "已断开服务器连接",
   "live.server.disconnecting": "正在断开…",
+  "live.err.E_MIGRATION_EXPIRED": "迁移确认会话已过期，请重新点击连接进行检测。",
+  "live.err.E_MIGRATION_EXPORT_FAILED": "导出本机数据时失败，当前本机连接与数据未被修改。",
+  "live.err.E_MIGRATION_APPLY_FAILED": "向服务器合并数据时失败，当前本机数据保持原样。",
 } as Record<string, string>

@@ -215,10 +215,10 @@ test('Chief MCP custom_source tool manages bridge sources end-to-end and enforce
   assert.equal(manualRes.status, 201)
   const manualId = manualRes.body.source.id as string
 
-  // 1) Chief creates a WeFlow custom bridge source
+  // 1) Chief creates a WeChat custom bridge source
   const created = await mcpCall(chiefToken, 'custom_source', {
     action: 'create',
-    name: '微信 WeFlow 独立桥',
+    name: '微信外部推送桥',
     kind: 'wechat',
     mode: 'all',
     cloud_analysis: true,

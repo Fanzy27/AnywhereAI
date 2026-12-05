@@ -25,6 +25,7 @@ import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
 import { docBackend } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { isPathWithinRoot, normalizeProjectDocPath, pickDeepestProject, tryNormalizeProjectPath } from '../../lib/api/projects'
+import { projectDirOf } from '../../lib/docTree'
 import { wireAgentId } from '../../lib/api/mappers'
 import { collectProjectBotIds, isDeviceExecutionAgent } from '../chat/botUi'
 import { permissionEngineOf, permissionView } from '../chat/permissionLabel'
@@ -336,7 +337,8 @@ export function CandidateCard({ candidate, onChanged, emphasized, stickyDock, se
       if (p.status === 'archived') return false
       if (normTarget && p.docPath) {
         const np = normalizeProjectDocPath(p.docPath)
-        if (np && (normTarget === np || normTarget.startsWith(np + '/'))) return true
+        const nd = np ? projectDirOf(np) : ''
+        if (np && (normTarget === np || normTarget === nd || (nd && normTarget.startsWith(nd + '/')))) return true
       }
       if (tag && (p.slug === tag || p.id === tag || p.name.toLowerCase() === tag.toLowerCase())) return true
       return false

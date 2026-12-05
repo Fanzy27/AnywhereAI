@@ -8,6 +8,7 @@ import { Image as ImageIcon, ImageOff, RefreshCw, Undo2 } from 'lucide-react'
 import { Check, FileText, Info, AiMark, Pencil, Plus, TriangleAlert } from '../../ui/icons'
 import type { TodoItem } from '../../data/types'
 import { NOW, ymd } from '../../lib/clock'
+import { projectDirOf } from '../../lib/docTree'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
@@ -591,9 +592,10 @@ export function QueryBlock({ text, ctx, maxItems }: { text: string; ctx?: MdCtx;
     if (rawTarget === '*') return Boolean(x.projectPath || x.project?.trim())
     const targetPath = rawTarget === 'self' ? ctx?.docPath : (rawTarget.includes('/') ? rawTarget : ctx?.resolve(rawTarget)?.path)
     if (targetPath) {
-      if (x.projectPath === targetPath) return true
+      const targetDir = projectDirOf(targetPath)
+      if (x.projectPath === targetPath || (targetDir && x.projectPath === `${targetDir}/index`)) return true
       if (scope === 'subtree' && x.projectAncestors?.includes(targetPath)) return true
-      if (scope === 'subtree' && x.doc?.path && (x.doc.path === targetPath || x.doc.path.startsWith(targetPath + '/'))) return true
+      if (scope === 'subtree' && x.doc?.path && (x.doc.path === targetPath || x.doc.path === targetDir || (targetDir && x.doc.path.startsWith(targetDir + '/')))) return true
       if (rawTarget === 'self') return false
     }
     return x.project === rawTarget

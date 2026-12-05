@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 // @ts-expect-error production runtime is plain ESM
-import { ANYWHERE_MCP_TOOL, BLOCKED_DS_BOT_SKILLS, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, PROJECT_BOT_BRIEF, PROJECT_BOT_ROLE, REPORTER_BOT_NAME, applyBotContractSection, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools, ensureMonitorBot, ensureReporterBot, fetchBotOrg, fetchProjectBots, installBlockedSkillsFilter, installBotKickoffInterceptor, installBotRuntimeMessageFilter, installCompactionPromptSanitizer, isAfterUserKickoffMessage, isBotKickoffMessage, isBotProfileUpdateMessage, isLegacyChiefInstructions, isProjectBot, isSilentBotReplyMessage, isSilentNoReplyText, makeCreateBot, normalizeBotNameKey, planBotAgentSync, provisionProjectBot, provisionProjectBotToken, reconcileSubordinateBotInstructions, rememberClosedBinding, removeMissingBotAgents, resolveOpenBot, runBotAgentSync, sanitizeRuntimeBridgeText, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot, shouldUseReporterWorker } from '../runtime/bot-host.mjs'
+import { ANYWHERE_MCP_TOOL, BLOCKED_DS_BOT_SKILLS, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, PROJECT_BOT_BRIEF, PROJECT_BOT_ROLE, REPORTER_BOT_NAME, applyBotContractSection, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools, ensureMonitorBot, ensureReporterBot, fetchBotOrg, fetchProjectBots, installBlockedSkillsFilter, installBotKickoffInterceptor, installBotRuntimeMessageFilter, installCompactionPromptSanitizer, isAfterUserKickoffMessage, isBotKickoffMessage, isBotProfileUpdateMessage, isLegacyChiefInstructions, isProjectBot, isSilentBotReplyMessage, isSilentNoReplyText, makeCreateBot, normalizeBotNameKey, planBotAgentSync, provisionProjectBot, provisionProjectBotToken, reconcileBotModelRef, reconcileSubordinateBotInstructions, rememberClosedBinding, removeMissingBotAgents, resolveOpenBot, runBotAgentSync, sanitizeRuntimeBridgeText, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot, shouldUseReporterWorker } from '../runtime/bot-host.mjs'
 // @ts-expect-error production runtime is plain ESM
 import { MONITOR_MCP_TOOL } from '../runtime/monitor-policy.mjs'
 // @ts-expect-error production runtime is plain ESM
@@ -1196,6 +1196,21 @@ test('P1-6: installBotRuntimeMessageFilter absorbs silent [NO_REPLY] / [PASS] bo
   assert.equal(res2.messages[0].id, 'm_real_1')
   assert.deepEqual(discarded, [{ agentId: 'chief-1', id: 'm_silent_1' }])
 })
+
+test('reconcileBotModelRef migrates stale provider prefixes while preserving valid per-bot models', () => {
+  const models = [{ id: 'deepseek-flash' }, { id: 'deepseek-v4-pro' }]
+  // Already on the active provider -> no-op
+  assert.equal(reconcileBotModelRef({ currentModel: 'deepseek-official/deepseek-flash', provider: 'deepseek-official', defaultModel: 'deepseek-flash', availableModels: models }), undefined)
+  // Stale provider with model present in active catalog -> preserves per-bot choice
+  assert.equal(reconcileBotModelRef({ currentModel: 'anywhere-user/deepseek-v4-pro', provider: 'deepseek-official', defaultModel: 'deepseek-flash', availableModels: models }), 'deepseek-official/deepseek-v4-pro')
+  // Stale provider with model absent in active catalog -> falls back to defaultModel
+  assert.equal(reconcileBotModelRef({ currentModel: 'anywhere-user/gpt-5', provider: 'deepseek-official', defaultModel: 'deepseek-flash', availableModels: models }), 'deepseek-official/deepseek-flash')
+  // Missing model -> assigns defaultModel
+  assert.equal(reconcileBotModelRef({ currentModel: '', provider: 'deepseek-official', defaultModel: 'deepseek-flash', availableModels: models }), 'deepseek-official/deepseek-flash')
+  // Symmetric migration back to anywhere-user
+  assert.equal(reconcileBotModelRef({ currentModel: 'deepseek-official/deepseek-flash', provider: 'anywhere-user', defaultModel: 'claude-sonnet-4-5', availableModels: [{ id: 'claude-sonnet-4-5' }] }), 'anywhere-user/claude-sonnet-4-5')
+})
+
 
 
 

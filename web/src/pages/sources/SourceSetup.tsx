@@ -9,7 +9,6 @@ import { AiMark, MessageCircle, Mic, X } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
 import {
   sourcesApi,
-  type DeviceSummary,
   type ImapPreset,
   type ImportResult,
   type InfoSource,
@@ -65,9 +64,9 @@ export function defaultProviderFor(kind: SourceKind): SourceProvider {
   }
 }
 
-/** Filter out callback-based OAuth providers defensively so even older servers never expose them in the setup wizard. */
+/** Filter out legacy callback-OAuth and removed per-tool providers defensively so older servers never expose them in the wizard. */
 function filterDirectProviders(list: ProviderOption[]): ProviderOption[] {
-  return list.filter((p) => !p.oauthProvider && !p.id.endsWith('_oauth'))
+  return list.filter((p) => !p.oauthProvider && !p.id.endsWith('_oauth') && p.id !== 'wechat_weflow')
 }
 
 /** Minimal offline/loading fallback so clicking a card before /providers resolves still opens all steps cleanly. */
@@ -121,28 +120,17 @@ const FALLBACK_PROVIDERS: Record<string, ProviderOption[]> = {
       labelEn: 'WeChat ClawBot Official QR (Cloud 24/7)',
       summaryZh: '扫码绑定微信官方 ClawBot 通道，云端 24 小时接收你发给机器人或转发的消息与语音。',
       summaryEn: 'Scan QR in-app to connect the official ClawBot channel 24/7 in the cloud.',
-      scopeNoteZh: '仅限与 ClawBot 的对话与主动转发消息；完整私聊/群聊请选择 WeFlow 本机同步。',
-      scopeNoteEn: 'Official 1:1 bot and forwarded messages only; pair with WeFlow for full chat history.',
-    },
-    {
-      id: 'wechat_weflow',
-      placement: 'local_device',
-      connectionMode: 'local_device',
-      labelZh: 'WeFlow 本机同步（完整私聊 / 群聊）',
-      labelEn: 'WeFlow Local Sync (Full DMs & Groups)',
-      summaryZh: '通过本机运行的开源工具 WeFlow (127.0.0.1:5031) 实时同步所选联系人与群聊。',
-      summaryEn: 'Connect to locally running WeFlow (127.0.0.1:5031) for full DM & group history.',
-      scopeNoteZh: '仅在本机在线时同步，离线时不报错并在重新上线后自动补拉。',
-      scopeNoteEn: 'Syncs while the paired desktop is online and catches up automatically after reconnect.',
+      scopeNoteZh: '仅限与 ClawBot 的对话与主动转发消息；其他聊天记录可通过「其他工具自动推送」接入。',
+      scopeNoteEn: 'Official 1:1 bot and forwarded messages only; use “Push from external app” for other tools.',
     },
     {
       id: 'external_bridge',
       placement: 'bridge',
       connectionMode: 'bridge',
-      labelZh: '通用外部桥 / 自定义推送（标准接口）',
-      labelEn: 'Generic External Bridge / Custom Push (Open API)',
-      summaryZh: '获取一次性来源令牌，通过标准 /api/v1/ingest/* 开放接口对接任意自备桥接工具或本地脚本。',
-      summaryEn: 'Issue a scoped source token to push events from any self-configured bridge or local script via the open /api/v1/ingest/* API.',
+      labelZh: '其他工具自动推送（通用开放接口）',
+      labelEn: 'Push from external app (Open API)',
+      summaryZh: '获取一次性来源令牌，通过标准 /api/v1/ingest/* 开放接口对接任意自备桥接工具或脚本（例如 WeFlow 等）。',
+      summaryEn: 'Issue a scoped source token to push events from any self-configured tool, bridge, or script (e.g. WeFlow) via /api/v1/ingest/*.',
       scopeNoteZh: '支持自动发现会话与白名单过滤；不绑定特定第三方软件。',
       scopeNoteEn: 'Supports auto-discovery and whitelist filtering without tying to a specific third-party app.',
     },
@@ -152,8 +140,8 @@ const FALLBACK_PROVIDERS: Record<string, ProviderOption[]> = {
       connectionMode: 'file',
       labelZh: 'ChatLab / JSON 导出文件手动导入',
       labelEn: 'ChatLab / JSON File Import',
-      summaryZh: '上传 WeFlow 或其他工具导出的 ChatLab JSON 文件手动归档补录。',
-      summaryEn: 'Upload ChatLab JSON exports on demand without running a background service.',
+      summaryZh: '上传导出的 ChatLab / JSON 文件手动归档补录。',
+      summaryEn: 'Upload ChatLab / JSON exports on demand without running a background service.',
       scopeNoteZh: '适合按周或按月手动归档重要聊天记录。',
       scopeNoteEn: 'Best for periodic manual archives.',
     },
@@ -259,7 +247,6 @@ export function SourceSetup({
     platforms: PlatformCapability[]
     imapPresets: ImapPreset[]
   } | null>(null)
-  const [devices, setDevices] = useState<DeviceSummary[]>([])
   const [activeKind, setActiveKind] = useState<SourceKind | null>(null)
   const [category, setCategory] = useState<CatalogCategory>('all')
   const [query, setQuery] = useState('')
@@ -269,10 +256,7 @@ export function SourceSetup({
     alive.current = true
     void (async () => {
       try {
-        const [prov, devs] = await Promise.all([
-          sourcesApi.providers(),
-          sourcesApi.devices().catch(() => ({ devices: [] })),
-        ])
+        const prov = await sourcesApi.providers()
         if (!alive.current) return
         if (Array.isArray(prov?.platforms)) {
           setCatalog({
@@ -280,7 +264,6 @@ export function SourceSetup({
             imapPresets: Array.isArray(prov.imapPresets) ? prov.imapPresets : [],
           })
         }
-        setDevices(Array.isArray(devs?.devices) ? devs.devices : [])
       } catch {
         // Fallback smoothly using FALLBACK_PROVIDERS
       }
@@ -508,7 +491,6 @@ export function SourceSetup({
           sources={sources}
           platformMeta={resolvePlatformMeta(activeKind)}
           imapPresets={catalog?.imapPresets ?? []}
-          devices={devices}
           onAskChief={onAskChief}
           onClose={() => setActiveKind(null)}
           onCreated={async (source, token, results) => {

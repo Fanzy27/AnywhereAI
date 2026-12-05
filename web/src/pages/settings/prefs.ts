@@ -149,7 +149,7 @@ export const defaults: Prefs = {
   models: {},
   budgets: {},
   providers: {
-    deepseek: { url: 'https://api.deepseek.com', keySet: false },
+    deepseek: { url: 'https://api.deepseek.com/anthropic', keySet: false },
     anthropic: { url: 'https://api.anthropic.com', keySet: false },
     openai: { url: 'https://api.openai.com/v1', keySet: false },
     ccgw: { url: '', keySet: false },
@@ -202,7 +202,15 @@ export function migrateStarterSteps(rawStarter: unknown): Prefs['starterSteps'] 
 }
 
 const KEY = 'aa.settings.v1'
-declare global {interface Window {aaPreferences?: {get(): string|null;set(v:string):boolean}}}
+declare global {
+  interface Window {
+    aaPreferences?: {
+      get(): string | null
+      set(v: string): boolean
+      systemLocales?: () => string[]
+    }
+  }
+}
 const readPrefs = () => window.aaPreferences ? window.aaPreferences.get() : localStorage.getItem(KEY)
 const load = (): Prefs => {
   try {

@@ -410,17 +410,17 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(removedCall.code, 'E_UNSUPPORTED_METHOD')
 
       // 2) Native Vault commit of a plain `- [ ]` todo line auto-assigns a deterministic todo ID and preserves markers
-      const docInit = (await env.http('GET', '/api/v1/docs/projects/bound-app')).body.doc
+      const docInit = (await env.http('GET', '/api/v1/docs/projects/bound-app/index')).body.doc
       const withTodo = String(docInit.body).replace(/(## 待办\s*\n)/, `$1- [ ] Add streaming metrics @prio(high) <!-- from:project-bot:${prjBound.id} -->\n`)
       const commitRes = await env.http('POST', '/api/v1/docs/commit', {
-        body: { session: 'ui', lang: 'zh', description: 'native todo', writes: [{ path: 'projects/bound-app', body: withTodo, base_revision: docInit.revision }] },
+        body: { session: 'ui', lang: 'zh', description: 'native todo', writes: [{ path: 'projects/bound-app/index', body: withTodo, base_revision: docInit.revision }] },
       })
       assert.equal(commitRes.status, 200, JSON.stringify(commitRes.body))
-      const afterDoc = (await env.http('GET', '/api/v1/docs/projects/bound-app')).body.doc
-      const parsed = parseTodos('projects/bound-app', afterDoc.body, { defaultProject: 'bound-app' })
+      const afterDoc = (await env.http('GET', '/api/v1/docs/projects/bound-app/index')).body.doc
+      const parsed = parseTodos('projects/bound-app/index', afterDoc.body, { defaultProject: 'bound-app' })
       const added = parsed.find((t) => t.text === 'Add streaming metrics')
       assert.ok(added && (added.id.startsWith('td_') || added.id.startsWith('md_')), `expected deterministic todo id, got ${JSON.stringify(added)}`)
-      const patched = applyTodoPatch(afterDoc.body, added!.id, { done: true, state: 'done' }, { docPath: 'projects/bound-app' })
+      const patched = applyTodoPatch(afterDoc.body, added!.id, { done: true, state: 'done' }, { docPath: 'projects/bound-app/index' })
       assert.ok(patched.includes(`<!-- from:project-bot:${prjBound.id} -->`))
 
       dev1.close()
@@ -1264,11 +1264,11 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
 
       await env.http('PUT', `/api/v1/devices/${p1.deviceId}/chief-tier`, { body: { tier: 'act' } })
 
-      // Fix 7: todo_launch project device / root_path / offline lock (via projects/<slug> doc AND @project(<slug>))
-      const projDoc = (await env.http('GET', '/api/v1/docs/projects/m1proj')).body.doc
+      // Fix 7: todo_launch project device / root_path / offline lock (via projects/<slug>/index doc AND @project(<slug>))
+      const projDoc = (await env.http('GET', '/api/v1/docs/projects/m1proj/index')).body.doc
       const projTodoBody = projDoc.body.trimEnd() + '\n- [ ] Bound proj todo <!-- todo:td_r3_proj -->\n'
       const cProjDoc = await env.http('POST', '/api/v1/docs/commit', {
-        body: { session: 'ui', lang: 'zh', description: 'add proj todo', writes: [{ path: 'projects/m1proj', body: projTodoBody, base_revision: projDoc.revision }] },
+        body: { session: 'ui', lang: 'zh', description: 'add proj todo', writes: [{ path: 'projects/m1proj/index', body: projTodoBody, base_revision: projDoc.revision }] },
       })
       assert.equal(cProjDoc.status, 200, JSON.stringify(cProjDoc.body))
 
@@ -1290,7 +1290,7 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       // Cross-device rejected
       const tlCrossDev = await mcpCall(env, chiefToken, 'agent_send', {
         todo_id: 'td_r3_proj',
-        doc_path: 'projects/m1proj',
+        doc_path: 'projects/m1proj/index',
         agent: 'claude',
         device: p2.deviceId,
         cwd: '/work/r3-m1',
@@ -1310,7 +1310,7 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       // Out-of-root cwd rejected
       const tlBadCwd = await mcpCall(env, chiefToken, 'agent_send', {
         todo_id: 'td_r3_proj',
-        doc_path: 'projects/m1proj',
+        doc_path: 'projects/m1proj/index',
         agent: 'claude',
         device: p1.deviceId,
         cwd: '/work/outside',
@@ -1321,7 +1321,7 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       // Managed Project todo launch without bypass_project_bot_reason is blocked with E_FORBIDDEN
       const tlManagedBlocked = await mcpCall(env, chiefToken, 'agent_send', {
         todo_id: 'td_r3_proj',
-        doc_path: 'projects/m1proj',
+        doc_path: 'projects/m1proj/index',
         agent: 'claude',
         device: p1.deviceId,
         cwd: '/work/r3-m1/sub',
@@ -1334,7 +1334,7 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       // Valid bound launch with explicit user-named executor exemption succeeds, attaches projectId, and records audit_log exemption
       const tlOkProj = await mcpCall(env, chiefToken, 'agent_send', {
         todo_id: 'td_r3_proj',
-        doc_path: 'projects/m1proj',
+        doc_path: 'projects/m1proj/index',
         agent: 'claude',
         device: p1.deviceId,
         cwd: '/work/r3-m1/sub',
@@ -1832,13 +1832,13 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.ok(botCreateParams?.projectMeta, 'node.bot.create must receive projectMeta')
       assert.equal(botCreateParams.projectMeta.projectId, prj.id)
       assert.equal(botCreateParams.projectMeta.rootPath, '/work/fs-demo')
-      assert.equal(botCreateParams.projectMeta.docPath, 'projects/fs-demo')
+      assert.equal(botCreateParams.projectMeta.docPath, 'projects/fs-demo/index')
       assert.equal(botCreateParams.projectMeta.description, '验证项目管家初始化配置同步')
       assert.equal(botCreateParams.projectMeta.defaultAgentId, 'claude')
       assert.ok(typeof botCreateParams.projectMeta.defaultAgentName === 'string' && botCreateParams.projectMeta.defaultAgentName.length > 0)
       assert.deepEqual(preOpenSnapshot, {
         botAgentId: 'bot_fs_1',
-        docPath: 'projects/fs-demo',
+        docPath: 'projects/fs-demo/index',
         policyCount: PROJECT_BOT_TOOLS.length,
       })
 

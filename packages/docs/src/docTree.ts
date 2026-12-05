@@ -226,16 +226,38 @@ export function projectStatusRank(status: string | undefined): number {
   return 2
 }
 
+/**
+ * Directory prefix representing a project's home folder.
+ * - Folder-based project `projects/alpha/index` -> `projects/alpha`
+ * - Legacy flat project `projects/alpha` -> `projects/alpha`
+ * - Nested folder-based sub-project `projects/alpha/sub/index` -> `projects/alpha/sub`
+ */
+export function projectDirOf(docPath: string): string {
+  const norm = docPath
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/\.md$/i, '')
+  if (!norm) return ''
+  return norm.endsWith('/index') ? norm.slice(0, -'/index'.length) : norm
+}
+
 type TypeLookup = ReadonlyMap<string, string> | ((path: string) => string | undefined)
 const lookupType = (t: TypeLookup, path: string): string | undefined => (typeof t === 'function' ? t(path) : t.get(path))
 
-/** All ancestor paths above `path` whose document type is `'project'`, ordered nearest-first. */
+/** All ancestor paths above `path` whose document type is `'project'`, ordered nearest-first. Supports both folder-based (`projects/<slug>/index`) and legacy flat (`projects/<slug>`) projects. */
 export function projectAncestorsOf(path: string, typeByPath: TypeLookup): string[] {
   const out: string[] = []
+  const selfIsProject = lookupType(typeByPath, path) === 'project'
   let p = path
   while (p.includes('/')) {
     p = p.slice(0, p.lastIndexOf('/'))
-    if (lookupType(typeByPath, p) === 'project') out.push(p)
+    const folderIndex = `${p}/index`
+    if (folderIndex !== path && lookupType(typeByPath, folderIndex) === 'project') {
+      out.push(folderIndex)
+    } else if (!(selfIsProject && path === folderIndex) && lookupType(typeByPath, p) === 'project') {
+      out.push(p)
+    }
   }
   return out
 }
@@ -298,8 +320,11 @@ export function buildProjectTree<T extends { path: string; type: string; status?
   const rawParent = new Map<string, string | undefined>()
   for (const [path, node] of nodeByPath) {
     const explicit = normProjectRef(node.doc.parent)
+    const explicitIndex = explicit ? `${explicit}/index` : undefined
     if (explicit && explicit !== path && nodeByPath.has(explicit)) {
       rawParent.set(path, explicit)
+    } else if (explicitIndex && explicitIndex !== path && nodeByPath.has(explicitIndex)) {
+      rawParent.set(path, explicitIndex)
     } else {
       const pathAnc = projectAncestorsOf(path, typeByPath)[0]
       rawParent.set(path, pathAnc && pathAnc !== path && nodeByPath.has(pathAnc) ? pathAnc : undefined)

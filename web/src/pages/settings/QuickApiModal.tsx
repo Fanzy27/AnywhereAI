@@ -14,7 +14,7 @@ import { AiMark, Check, Plus, Search, X } from '../../ui/icons'
 import { Button, Pill, cx } from '../../ui'
 import { createImeGuard, isImeEvent } from '../../ui/ime'
 import { useT } from '../../lib/i18n'
-import { setupValue, type GatewayModelEntry, type ModelInput, type ScanAgent } from '../../lib/setup'
+import { notifyDesktopModelConfigured, setupValue, type GatewayModelEntry, type ModelInput, type ScanAgent } from '../../lib/setup'
 import { invalidateAllCatalogs } from '../../lib/api/catalog'
 import { errText } from '../../features/live/errors'
 import { getPrefs, setPrefs } from './prefs'
@@ -29,21 +29,25 @@ import {
   pickInitialGatewaySelection,
   type GatewayPreset,
 } from './modelGateways'
+import './settings.css'
 
 export interface QuickApiModalProps {
   open: boolean
   onClose: () => void
   onReadyApi: (info: { model: string; models: string[]; latencyMs: number }) => void
   onUseLocalCli?: (cliId: 'claude' | 'codex') => void
+  title?: string
+  subtitle?: string
+  submitLabel?: string
 }
 
 type ModelRow = { id: string; name?: string; source: 'gateway' | 'custom' }
 
-export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli }: QuickApiModalProps) {
+export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title, subtitle, submitLabel }: QuickApiModalProps) {
   const t = useT()
   const bridge = window.aaSetup
   const [presetId, setPresetId] = useState<string>('deepseek')
-  const [protocol, setProtocol] = useState<ModelInput['protocol']>('openai')
+  const [protocol, setProtocol] = useState<ModelInput['protocol']>(GATEWAY_PRESETS[0].protocol)
   const [url, setUrl] = useState(GATEWAY_PRESETS[0].url)
   const [savedUrl, setSavedUrl] = useState('')
   const [configured, setConfigured] = useState(false)
@@ -103,12 +107,16 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli }: Quic
     const setupExt = bridge as typeof bridge & {
       onAgentsUpdated?: (cb: (evt: { agents?: ScanAgent[]; scannedAt?: number | null; scanning?: boolean }) => void) => () => void
     }
-    const unsubAgents = setupExt.onAgentsUpdated?.((evt) => {
-      if (Array.isArray(evt?.agents)) applyScannedAgents(evt.agents)
-    })
-    void setupValue(bridge.scanAgents())
-      .then(applyScannedAgents)
-      .catch(() => undefined)
+    const unsubAgents = onUseLocalCli
+      ? setupExt.onAgentsUpdated?.((evt) => {
+          if (Array.isArray(evt?.agents)) applyScannedAgents(evt.agents)
+        })
+      : undefined
+    if (onUseLocalCli) {
+      void setupValue(bridge.scanAgents())
+        .then(applyScannedAgents)
+        .catch(() => undefined)
+    }
     void setupValue(bridge.status())
       .then((s) => {
         if (!live) return
@@ -371,6 +379,7 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli }: Quic
       setKey('')
       setConfigured(true)
       setSavedUrl(effectiveUrl)
+      notifyDesktopModelConfigured({ configured: true, model: activeDefault, models: finalModels })
       onReadyApi({ model: activeDefault, models: finalModels, latencyMs: r.latencyMs })
     } catch (e) {
       const code = e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_MODEL_CONNECTION'
@@ -386,12 +395,16 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli }: Quic
     bridge && urlValid && hasKey && (selected.length > 0 || parseCustomModelIds(customInput).length > 0) && !busy,
   )
 
+  const modalTitle = title ?? t('quickApi.title')
+  const modalSub = subtitle ?? t('quickApi.sub')
+  const modalSubmit = submitLabel ?? t('quickApi.submit')
+
   const modal = (
     <div
       className="setup-modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label={t('quickApi.title')}
+      aria-label={modalTitle}
       onMouseDown={(e) => { if (e.target === e.currentTarget && !busy) onClose() }}
     >
       <div className="setup-modal-card is-quick-api">
@@ -399,8 +412,8 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli }: Quic
           <div className="row gap-2 grow" style={{ alignItems: 'center', minWidth: 0 }}>
             <span className="agent-setup-hero-mark" aria-hidden><AiMark size={16} strokeWidth={2} /></span>
             <div className="stack" style={{ minWidth: 0 }}>
-              <strong>{t('quickApi.title')}</strong>
-              <span className="settings-hint">{t('quickApi.sub')}</span>
+              <strong>{modalTitle}</strong>
+              <span className="settings-hint">{modalSub}</span>
             </div>
           </div>
           <button type="button" className="icon-btn" aria-label={t('common.close')} onClick={onClose} disabled={busy}>
@@ -657,7 +670,7 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli }: Quic
           <div className="row between gap-2 wrap" style={{ alignItems: 'center', marginTop: 4 }}>
             <span className="settings-hint">{t('quickApi.reuseNote')}</span>
             <Button variant="primary" icon={Sparkles} disabled={!canSubmit} onClick={() => void submit()}>
-              {busy ? t('first.busy') : t('quickApi.submit')}
+              {busy ? t('first.busy') : modalSubmit}
             </Button>
           </div>
 

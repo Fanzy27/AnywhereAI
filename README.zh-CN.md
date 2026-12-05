@@ -109,7 +109,7 @@ https://github.com/user-attachments/assets/4a9ffe20-a762-47e8-b35b-cef1fa9300eb
   <kbd><img src="web/src/ui/brands/slack-color.svg" alt="" width="15" valign="middle" /> Slack</kbd> &nbsp;
   <kbd><img src="web/src/ui/brands/discord.svg" alt="" width="15" valign="middle" /> Discord</kbd> &nbsp;
   <kbd><img src="web/src/ui/brands/telegram.svg" alt="" width="15" valign="middle" /> Telegram</kbd> &nbsp;
-  <kbd><img src="web/src/ui/brands/wechat.svg" alt="" width="15" valign="middle" /> 微信（ClawBot / WeFlow）</kbd> &nbsp;
+  <kbd><img src="web/src/ui/brands/wechat.svg" alt="" width="15" valign="middle" /> 微信（ClawBot / 开放推送）</kbd> &nbsp;
   <kbd>CalDAV / ICS 日历</kbd> &nbsp;
   <kbd>本地会议纪要 / Markdown 文件夹</kbd> &nbsp;
   <kbd>自定义信息源 API / 任意聊天平台 / Webhook</kbd>
@@ -332,15 +332,27 @@ cd AnywhereAI/web && npm install && npm run dev
 | **[系统架构与安全设计](docs/guide/architecture.md)** | 拓扑、写入管线、审批机制与权限边界 |
 | **[构建与打包说明](BUILD.md)** | 桌面端打包公证、移动端正式打包说明 |
 | **[移动端说明（Android / iOS）](mobile/README.md)** | Android APK、iOS 构建与扫码配对 |
-| **[CLI 桥接](bridges/README.md)** | 零依赖 `folder-bridge.mjs`、`source-feed.mjs` 与 `weflow-bridge.mjs` |
+| **[CLI 桥接](bridges/README.md)** | 零依赖通用 `folder-bridge.mjs` 与 `source-feed.mjs` |
 
 > 目前各篇进阶指南为英文版。
 
 ---
 
-## 参与贡献与开源协议
+## Build Together · 一起共建
 
-欢迎通过 [Issues](https://github.com/Fanzy27/AnywhereAI/issues) 反馈问题、提建议或提交 PR，开发与测试说明见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+AnywhereAI 最初是为了解决我自己的日常痛点写出来的，但每个人的工作习惯和工具链都不一样，一个人很难覆盖所有场景。无论你擅长什么方向，都非常欢迎一起来打磨这个平台：
+
+- **UI / UX 与交互体验优化**：桌面端或手机端有觉得别扭的交互、排版细节或视觉想法，欢迎直接提建议、给草图或者提前端 PR。
+- **平台还撑不住你的工作流**：如果你常用的信息源、Coding Agent、笔记/日历工具还没接上，或者觉得项目和上下文的组织方式不顺手，欢迎把你真实的工作流告诉我们，一起补齐或直接参与改造。
+- **生态扩展、文档与工程共建**：新的信息源桥接、Agent 适配、起步模板、部署脚本、Bug 修复与双语文档完善，改动大小都很欢迎。
+
+有任何想法、使用痛点或建议，直接到 **[GitHub Issues](https://github.com/Fanzy27/AnywhereAI/issues)** 聊聊；准备动手提 PR 的朋友，可以先看 **[CONTRIBUTING.md](CONTRIBUTING.md)** 里的目录结构与本地开发说明。
+
+<!-- 社群入口：建好国内外社群后可在此补充邀请链接或二维码 -->
+
+---
+
+## 开源协议与致谢
 
 AnywhereAI 的设计与实现受益于 **Orca**、**DeepSeek Harness (DSH)**、**DS-Bot**、**Agents Anywhere** 与 **OAR** 等开源项目，完整第三方声明见 [NOTICE](NOTICE)。本项目基于 **[Apache License 2.0](LICENSE)** 开源。
 

@@ -36,7 +36,9 @@ import { isApiError } from '../../lib/api/client'
 import {
   SetupActionError,
   checkServer,
+  resolveDesktopModelConfigured,
   setupValue,
+  subscribeDesktopModelConfigured,
   type ServerProbeResult,
   type ServerProvisionProgress,
   type ServerProvisionResult,
@@ -49,6 +51,9 @@ import { ServerSetupGuide } from './ServerSetupGuide'
 import { QuickApiModal } from './QuickApiModal'
 import { SetupAgentModal } from './SetupAgentModal'
 import type { BootstrapAgentMode } from '../../lib/setup'
+import { formatMigrationReportToast } from '../../lib/migration'
+import { MigrationConflictModal } from '../../features/devices/MigrationConflictModal'
+import { useDesktopRemoteMigration } from '../../features/devices/useDesktopRemoteMigration'
 
 export type SshAuthMode = 'password' | 'keyFile' | 'keyPaste' | 'alias'
 
@@ -232,6 +237,12 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
   const [connectingUrl, setConnectingUrl] = useState(false)
   const [verifiedInfo, setVerifiedInfo] = useState<{ url: string; devices: number; documents: number; latencyMs: number } | null>(null)
 
+  useEffect(() => {
+    return subscribeDesktopModelConfigured((info) => {
+      if (info.configured) setModelConfigured(true)
+    })
+  }, [])
+
   // Clear ephemeral secrets when unmounting.
   useEffect(() => () => {
     setPassword('')
@@ -354,7 +365,9 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
     // without falling back to legacy openAssistant/local-DSH).
     if (bridge?.bootstrapStart) {
       setSetupErrorContext(errContext || undefined)
-      if (modelConfigured) {
+      const ready = await resolveDesktopModelConfigured(bridge, Boolean(modelConfigured))
+      if (ready) {
+        setModelConfigured(true)
         setSetupEngine('api')
         setSetupAgentOpen(true)
       } else {
@@ -458,34 +471,40 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
     }
   }
 
+  const migration = useDesktopRemoteMigration({
+    bridge,
+    onCompleted: async (res) => {
+      const checked = await checkServer(res.hub)
+      setHub(checked.hub)
+      setVerifiedInfo({
+        url: res.url,
+        devices: checked.devices,
+        documents: checked.documents,
+        latencyMs: checked.latencyMs,
+      })
+      toast(formatMigrationReportToast(t, res.report), { tone: 'ok' })
+      await onConnected?.(checked.hub, {
+        devices: checked.devices,
+        documents: checked.documents,
+        latencyMs: checked.latencyMs,
+      }, res.url)
+    },
+  })
+
   const connectAfterInstall = async (
     targetUrl: string,
     deviceCode: string,
     allowInsecureHttp = false,
   ) => {
-    if (!bridge?.joinRemote) return
+    if (!bridge) return
     setConnectingUrl(true)
     setFailure(null)
     try {
-      const joined = await setupValue(bridge.joinRemote({
+      await migration.startRemoteConnect({
         url: targetUrl,
         code: deviceCode,
         allowInsecureHttp,
-      }))
-      const checked = await checkServer(joined.hub)
-      setHub(checked.hub)
-      setVerifiedInfo({
-        url: targetUrl,
-        devices: checked.devices,
-        documents: checked.documents,
-        latencyMs: checked.latencyMs,
       })
-      toast(t('live.server.join.ok'), { tone: 'ok' })
-      await onConnected?.(checked.hub, {
-        devices: checked.devices,
-        documents: checked.documents,
-        latencyMs: checked.latencyMs,
-      }, targetUrl)
     } catch (e) {
       setFailure(extractFailure(e, 'E_NETWORK'))
     } finally {
@@ -1320,6 +1339,15 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
           </div>
         </details>
       )}
+      <MigrationConflictModal
+        open={migration.open}
+        inspection={migration.inspection}
+        busy={migration.busy}
+        progress={migration.progress}
+        error={migration.error}
+        onConfirm={migration.confirmPlan}
+        onCancel={migration.cancel}
+      />
     </div>
   )
 }

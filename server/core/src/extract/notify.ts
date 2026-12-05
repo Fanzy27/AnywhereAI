@@ -4,6 +4,7 @@
  * documents for full context first, then decides whether to delegate to a Managed Project Bot, add a todo,
  * execute directly, or propose delegating to another agent.
  */
+import { projectDirOf } from '@anywhereai/docs'
 import type { Candidate, CandidateKind, PolicyLevel, TaskUrgency } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { ChiefEvents } from '../chief/events.ts'
@@ -202,8 +203,9 @@ export async function maybeEmitPendingPatchHandoff(
     if (!path) return undefined
     const norm = path.trim().replace(/^(?:\.\/|\/)+/, '').replace(/\.md$/i, '')
     return managedRows
-      .filter((p) => norm === p.doc_path || norm.startsWith(p.doc_path + '/'))
-      .sort((a, b) => b.doc_path.length - a.doc_path.length)[0]
+      .map((p) => ({ p, dir: projectDirOf(p.doc_path) }))
+      .filter(({ p, dir }) => norm === p.doc_path || norm === dir || (dir !== '' && norm.startsWith(dir + '/')))
+      .sort((a, b) => b.dir.length - a.dir.length)[0]?.p
   }
 
   const eligible: Array<{

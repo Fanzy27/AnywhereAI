@@ -170,11 +170,11 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   const isChiefOnline = async (): Promise<boolean> => {
     const onlineIds = hub.onlineDevices
     if (onlineIds.length === 0) return false
-    const rows = (await hub.db.query<{ id: string; node_hello: { agents?: { kind?: string }[] } | null }>(
+    const rows = (await hub.db.query<{ id: string; node_hello: { agents?: { kind?: string; capabilities?: { awaitingModel?: boolean } }[] } | null }>(
       `SELECT id, node_hello FROM devices WHERE revoked_at IS NULL AND id = ANY($1::text[])`,
       [onlineIds],
     )).rows
-    return rows.some((r) => (r.node_hello?.agents ?? []).some((a) => a.kind === 'super'))
+    return rows.some((r) => (r.node_hello?.agents ?? []).some((a) => a.kind === 'super' && a.capabilities?.awaitingModel !== true))
   }
   app.get('/api/v1/server/chief-model', async (req) => {
     await userAuth(req)

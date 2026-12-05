@@ -54,6 +54,26 @@ export function bareModel(provider, ref) {
   return ref.startsWith(provider + '/') ? ref.slice(provider.length + 1) : ref
 }
 
+/**
+ * Migrate a persisted Bot's provider-qualified model ref when the host switches providers (e.g. `anywhere-user/deepseek-flash`
+ * -> `deepseek-official/deepseek-flash`, or vice versa). Returns `undefined` when already on the active provider.
+ */
+export function reconcileBotModelRef({ currentModel, provider, defaultModel, availableModels } = {}) {
+  if (typeof provider !== 'string' || provider === '') return undefined
+  const cur = typeof currentModel === 'string' ? currentModel.trim() : ''
+  if (cur.startsWith(provider + '/')) return undefined
+  const slashIdx = cur.indexOf('/')
+  const bare = slashIdx >= 0 ? cur.slice(slashIdx + 1).trim() : cur
+  const known = Array.isArray(availableModels)
+    ? new Set(availableModels.map((m) => (typeof m === 'string' ? m : String(m?.id ?? ''))).filter(Boolean))
+    : undefined
+  const targetModel = bare !== '' && (!known || known.size === 0 || known.has(bare))
+    ? bare
+    : (typeof defaultModel === 'string' && defaultModel !== '' ? defaultModel : undefined)
+  if (!targetModel) return undefined
+  return modelRef(provider, targetModel)
+}
+
 /** Both DS-Bot state shapes are valid here: the view's array and the stored id -> Bot map. */
 export function botList(bots) {
   if (Array.isArray(bots)) return bots.filter(bot => bot !== null && typeof bot === 'object')

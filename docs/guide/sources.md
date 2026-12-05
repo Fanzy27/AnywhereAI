@@ -11,8 +11,8 @@ Core principle: **run in the cloud 24/7 whenever an official API allows it; fall
 | Placement | Where It Runs | Online Behavior | Supported Platforms |
 | --- | --- | --- | --- |
 | **`cloud`** | AnywhereAI Core Server | **7×24 always-on** — works even when your laptop is closed | Gmail, Outlook / M365, IMAP Email, Feishu / Lark, Slack, Discord, Telegram, WeChat ClawBot, External Calendars (ICS / CalDAV / Feishu) |
-| **`local_device`** | Desktop App built-in `DeviceNode` | Runs while your computer is awake; gracefully marks `device_offline` when asleep and **automatically catches up from its last cursor** on wake | WeChat via local open-source **WeFlow** (strictly `127.0.0.1` loopback only) |
-| **`bridge`** | Zero-dependency standalone Node 24 CLI (`bridges/`) | Pushes filtered events over `anywhere.sources/1` HTTP | Local meeting notes / Markdown / TXT folders (`bridges/folder-bridge.mjs`), any chat platform (DingTalk, WeCom, WhatsApp, QQ, macOS iMessage, internal IM), webhooks/scripts, JSON feed watcher (`bridges/source-feed.mjs`), or headless WeFlow (`bridges/weflow-bridge.mjs`) |
+| **`local_device`** | Desktop App built-in `DeviceNode` | Runs while your computer is awake; gracefully marks `device_offline` when asleep | Local device file sources |
+| **`bridge`** | Zero-dependency standalone Node 24 CLI (`bridges/`) or your own script | Pushes filtered events over `anywhere.sources/1` HTTP | Local meeting notes / Markdown / TXT folders (`bridges/folder-bridge.mjs`), JSON feed watcher (`bridges/source-feed.mjs`), or any chat platform / external tool (DingTalk, WeCom, WhatsApp, QQ, macOS iMessage, internal IM, third-party WeChat tools such as WeFlow) via `POST /api/v1/ingest/push` |
 | **`manual`** | Direct browser / app import | On-demand import | `.md` / `.txt` meeting notes & transcripts (auto-chunked), normalized JSON, ChatLab JSON exports, Quick Capture |
 
 ---
@@ -29,7 +29,7 @@ Core principle: **run in the cloud 24/7 whenever an official API allows it; fall
 | **Discord** | Cloud 24/7 | Official Bot OAuth2 install popup + Gateway | Official Bot API only (no ToS-violating self-bots); explicit channel scope |
 | **Telegram** | Cloud 24/7 | Official `@BotFather` Bot Token (`getUpdates` long polling) | Supports group monitoring and forwarded messages with original sender attribution |
 | **WeChat (Path A: ClawBot)** | Cloud 24/7 | Official WeChat QR code login (iLink API) | Zero third-party install; forward any chat, voice, or file to ClawBot for 24/7 ingestion |
-| **WeChat (Path B: Custom Bridge / Local WeFlow)** | Bridge / Local Device | Generic External Bridge (`POST /api/v1/ingest/push`) for any self-configured tool, or optional local WeFlow (`127.0.0.1:5031`) | Tool-agnostic open API; AnywhereAI never bundles decryption or per-tool extractors |
+| **WeChat (Path B: External Push)** | Bridge | Generic External Bridge (`POST /api/v1/ingest/push`) for any self-configured tool (e.g. WeFlow, custom bridges, scripts) | Tool-agnostic open API; AnywhereAI never bundles decryption or per-tool adapters |
 | **Calendars** | Cloud 24/7 | Feishu Calendar v4 · CalDAV (`If-Match` / `412` conflict cards) · ICS (`304` + RRULE) | Two-way sync with SSRF/loopback protection |
 
 > **Explicit Scope Mandatory**: You cannot enable a source without selecting which exact contacts, groups, channels, or folders to monitor. Scope filtering is enforced **server-side** in Core so unselected messages are never stored or analyzed.

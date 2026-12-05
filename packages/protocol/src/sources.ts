@@ -1,7 +1,6 @@
 /**
  * Local-device information source wire schemas (`node.source.*` and `core.source.push`). Own work.
- * Used when a source cannot be polled from the cloud (e.g. WeFlow on local 127.0.0.1:5031, or local export files)
- * and runs inside the user's DeviceNode over the existing authenticated WebSocket link.
+ * Used for device-local file sources running inside the user's DeviceNode over the authenticated WebSocket link.
  */
 import { z } from 'zod'
 import { looseObject, Id, JsonObject } from './common.ts'

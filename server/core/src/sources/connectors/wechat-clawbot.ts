@@ -4,7 +4,7 @@
  * encrypts and persists the bot_token, and runs a 24/7 cloud `getupdates` long-poll loop.
  *
  * Scope note: Official 1:1 personal ClawBot channel (direct notes, voice-to-text, files, forwarded messages).
- * Does not access ordinary WeChat groups or other contacts' DMs (use the WeFlow local connector for that).
+ * Does not access ordinary WeChat groups or other contacts' DMs (use the generic open ingest API for custom third-party tools).
  */
 import { randomBytes, createHash } from 'node:crypto'
 import { ProtocolError } from '@anywhereai/protocol'

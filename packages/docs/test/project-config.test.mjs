@@ -11,10 +11,13 @@ import {
 
 test('projectConfigDocPath derives clean vault-relative config paths with or without docPath', () => {
   assert.equal(projectConfigDocPath('projects/anywhere-ai', 'anywhere-ai'), 'projects/anywhere-ai/config')
+  assert.equal(projectConfigDocPath('projects/anywhere-ai/index', 'anywhere-ai'), 'projects/anywhere-ai/config')
+  assert.equal(projectConfigDocPath('projects/anywhere-ai/index.md', 'anywhere-ai'), 'projects/anywhere-ai/config')
   assert.equal(projectConfigDocPath('projects/anywhere-ai.md', 'anywhere-ai'), 'projects/anywhere-ai/config')
   assert.equal(projectConfigDocPath('projects/anywhere-ai/config', 'anywhere-ai'), 'projects/anywhere-ai/config')
   assert.equal(projectConfigDocPath(null, 'anywhere-ai'), 'projects/anywhere-ai/config')
   assert.equal(projectConfigDocPath('projects/parent/sub', 'nested-sub'), 'projects/parent/sub/config')
+  assert.equal(projectConfigDocPath('projects/parent/sub/index', 'nested-sub'), 'projects/parent/sub/config')
   assert.equal(docRoleOf('project-config'), 'subdoc')
 })
 

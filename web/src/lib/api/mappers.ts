@@ -29,7 +29,7 @@ export interface HubDeviceMeta {
   remoteHome?: string
   [k: string]: unknown
 }
-export interface HubAgent { id: string; deviceId: string; deviceName: string; deviceOnline: boolean; deviceMeta?: HubDeviceMeta; kind: string; name?: string; role?: string; projectId?: string; state: string; loginHint?: string; defaultPermission?: 'read' | 'write' | 'full'; preferences?: AgentPreferences; engine?: { runtime?: string; version?: string; model?: string }; capabilities?: { fork?: 'native' | 'snapshot' | 'none'; ask?: AskMode[]; compact?: boolean; steer?: boolean; queue?: { supported?: boolean; durable?: boolean }; commands?: boolean; skills?: boolean; planMode?: boolean }; delivery?: AgentDeliveryCapabilities }
+export interface HubAgent { id: string; deviceId: string; deviceName: string; deviceOnline: boolean; deviceMeta?: HubDeviceMeta; kind: string; name?: string; role?: string; projectId?: string; state: string; loginHint?: string; defaultPermission?: 'read' | 'write' | 'full'; preferences?: AgentPreferences; engine?: { runtime?: string; version?: string; model?: string }; capabilities?: { fork?: 'native' | 'snapshot' | 'none'; ask?: AskMode[]; compact?: boolean; steer?: boolean; queue?: { supported?: boolean; durable?: boolean }; commands?: boolean; skills?: boolean; planMode?: boolean; awaitingModel?: boolean }; delivery?: AgentDeliveryCapabilities }
 /** `presence` / `tools` / `meta` are what the device declared in `node.hello` (GET /devices passes them through). */
 export interface HubDevice { id: string; name: string; platform: string; createdAt: number; revoked: boolean; online: boolean; role?: 'device' | 'client'; clientKind?: string; lastUsedAt?: number; presence?: { state?: string; lastActivityAt?: number; focusApp?: string; battery?: number; active?: boolean } | null; tools?: { name?: string; tier?: string; description?: string }[]; agents: unknown[]; meta?: HubDeviceMeta }
 
@@ -145,6 +145,7 @@ export function mapAgent(a: HubAgent): Agent {
     ...(a.capabilities?.commands !== undefined ? { commands: a.capabilities.commands } : {}),
     ...(a.capabilities?.skills !== undefined ? { skills: a.capabilities.skills } : {}),
     ...(a.capabilities?.planMode !== undefined ? { planMode: a.capabilities.planMode } : {}),
+    ...(a.capabilities?.awaitingModel === true ? { awaitingModel: true } : {}),
   }
 }
 

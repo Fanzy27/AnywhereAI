@@ -505,8 +505,9 @@ const TODO_DETAIL_BANNER_RE = /^>\s*(?:所属待办清单|Parent list)[：:]/m
 const TODO_DETAIL_SLUG_RE = /(?:^todo[-_]|-(?:td|cand)[a-z0-9]{2,}$)/i
 
 /**
- * Return true when a document is a companion todo-detail note (`inbox/tasks/<slug>` or a `projects/<...>/<slug>`
- * detail note created for a todo item) rather than a durable knowledge/project/structure document.
+ * Return true when a document is a companion todo-detail note (`inbox/task-details/<slug>`,
+ * `projects/<...>/tasks/<slug>`, or legacy `inbox/tasks/<slug>` / `projects/<...>/<slug>` detail note)
+ * rather than a durable knowledge/project/structure document.
  * Used to keep `memory.md`'s Vault Atlas and L0 `vault-overview` compact and free of todo-detail noise.
  */
 export function isTodoDetailDoc(input: {
@@ -516,11 +517,14 @@ export function isTodoDetailDoc(input: {
   headings?: readonly string[] | undefined
 }): boolean {
   const norm = input.path.replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '')
-  if (norm.startsWith('inbox/tasks/')) return true
+  const base = norm.split('/').pop() ?? ''
+  if (base === 'AGENTS' || base === '_module') return false
+  if (norm.startsWith('inbox/task-details/') || norm.startsWith('inbox/tasks/')) return true
   if (input.type && input.type !== 'note') return false
+  if (/\/task-details\/.+/.test(norm)) return true
+  if (/^projects\/.+\/tasks\/.+/.test(norm)) return true
   if (input.head && TODO_DETAIL_BANNER_RE.test(input.head)) return true
   if (norm.startsWith('projects/')) {
-    const base = norm.split('/').pop() ?? ''
     if (TODO_DETAIL_SLUG_RE.test(base)) return true
     if (Array.isArray(input.headings) && input.headings.length > 0) {
       const hs = new Set(input.headings.map((h) => h.trim().toLowerCase()))

@@ -16,6 +16,7 @@ import { Button, Dot, IconButton, cx, platformIcon } from '../../ui'
 import { hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { projectsApi } from '../../lib/api/projects'
+import { projectConfigDocPath } from '../../lib/projectConfig'
 import { errText } from '../live/errors'
 import { useLiveProjectBoard } from '../live/useLive'
 import { sessionTitle } from '../chat/sessionTitle'
@@ -503,7 +504,7 @@ export function ProjectInspector({
               <button
                 type="button"
                 className="prj-insp-edit-btn"
-                onClick={() => go('docs', liveProject.configDocPath || `${liveProject.docPath || `projects/${liveProject.slug}`}/config`)}
+                onClick={() => go('docs', liveProject.configDocPath || projectConfigDocPath(liveProject.docPath, liveProject.slug))}
               >
                 {t('projects.modal.openConfigDoc')}
               </button>

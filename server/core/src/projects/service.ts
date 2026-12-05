@@ -21,6 +21,7 @@ import {
 import {
   parseProjectConfigDoc,
   projectConfigDocPath,
+  projectDirOf,
   renderProjectConfigDoc,
   renderProjectTemplateDoc,
 } from '@anywhereai/docs'
@@ -597,10 +598,17 @@ export class ProjectsService {
       }
       initialDocPath = input.docMode === 'none' ? null : normalizedDoc
     } else if (input.docMode === 'existing') {
-      const candidate = `projects/${slug}`
-      const doc = (await this.db.query<{ path: string }>(`SELECT path FROM documents WHERE path=$1`, [candidate])).rows[0]
-      if (!doc) throw new ProtocolError('E_DOC_NOT_FOUND', 'project document not found', { docPath: candidate })
-      initialDocPath = candidate
+      const candidates = [`projects/${slug}/index`, `projects/${slug}`] as const
+      let found: string | undefined
+      for (const candidate of candidates) {
+        const doc = (await this.db.query<{ path: string }>(`SELECT path FROM documents WHERE path=$1`, [candidate])).rows[0]
+        if (doc) {
+          found = doc.path
+          break
+        }
+      }
+      if (!found) throw new ProtocolError('E_DOC_NOT_FOUND', 'project document not found', { docPath: candidates[0] })
+      initialDocPath = found
     }
 
     const id = newId('prj')
@@ -956,7 +964,7 @@ export class ProjectsService {
         effectiveMode = hit ? 'existing' : 'create_template'
         if (hit) matchedExistingPath = hit.path
       } else {
-        const candidates = [cur.doc_path, `projects/${cur.slug}`].filter((x): x is string => Boolean(x))
+        const candidates = [cur.doc_path, `projects/${cur.slug}/index`, `projects/${cur.slug}`].filter((x): x is string => Boolean(x))
         for (const c of candidates) {
           const hit = (await this.db.query<{ path: string }>(`SELECT path FROM documents WHERE path=$1`, [c])).rows[0]
           if (hit) {
@@ -972,16 +980,31 @@ export class ProjectsService {
     if (effectiveMode === 'none') {
       resolvedDocPath = null
     } else if (effectiveMode === 'existing') {
-      const rawCandidate = body.docPath ?? matchedExistingPath ?? cur.doc_path ?? `projects/${cur.slug}`
-      if (!rawCandidate) throw new ProtocolError('E_VALIDATION', 'docPath is required for existing docMode')
-      const candidate = normalizeDocPathInput(rawCandidate)
-      const hit = (await this.db.query<{ path: string }>(`SELECT path FROM documents WHERE path=$1`, [candidate])).rows[0]
-      if (!hit) {
-        throw new ProtocolError('E_DOC_NOT_FOUND', 'project document not found', { docPath: candidate })
+      const explicitCandidate = body.docPath ?? matchedExistingPath ?? cur.doc_path
+      if (explicitCandidate) {
+        const candidate = normalizeDocPathInput(explicitCandidate)
+        const hit = (await this.db.query<{ path: string }>(`SELECT path FROM documents WHERE path=$1`, [candidate])).rows[0]
+        if (!hit) {
+          throw new ProtocolError('E_DOC_NOT_FOUND', 'project document not found', { docPath: candidate })
+        }
+        resolvedDocPath = candidate
+      } else {
+        const fallbacks = [`projects/${cur.slug}/index`, `projects/${cur.slug}`] as const
+        let found: string | undefined
+        for (const c of fallbacks) {
+          const hit = (await this.db.query<{ path: string }>(`SELECT path FROM documents WHERE path=$1`, [c])).rows[0]
+          if (hit) {
+            found = hit.path
+            break
+          }
+        }
+        if (!found) {
+          throw new ProtocolError('E_DOC_NOT_FOUND', 'project document not found', { docPath: fallbacks[0] })
+        }
+        resolvedDocPath = found
       }
-      resolvedDocPath = candidate
     } else if (effectiveMode === 'create_template') {
-      const rawCandidate = body.docPath ?? cur.doc_path ?? `projects/${cur.slug}`
+      const rawCandidate = body.docPath ?? cur.doc_path ?? `projects/${cur.slug}/index`
       const candidate = normalizeDocPathInput(rawCandidate)
       const existing = (await this.db.query<{ path: string }>(`SELECT path FROM documents WHERE path=$1`, [candidate])).rows[0]
       if (!existing) {
@@ -989,6 +1012,13 @@ export class ProjectsService {
         if (slashIdx > 0) {
           const folder = candidate.slice(0, slashIdx)
           await createFolder(this.db, folder, this.now)
+        }
+        if (candidate.endsWith('/index')) {
+          const projDir = projectDirOf(candidate)
+          if (projDir) {
+            await createFolder(this.db, `${projDir}/tasks`, this.now)
+            await createFolder(this.db, `${projDir}/docs`, this.now)
+          }
         }
         const tplBody = renderProjectTemplateBody(cur.name, now)
         const res = await commit(

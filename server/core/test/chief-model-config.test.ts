@@ -180,4 +180,70 @@ describe('chief remote model config sync', () => {
       await env.close()
     }
   })
+
+  test('standby local Chief (capabilities.awaitingModel = true) is advertised on /api/v1/agents while chiefOnline stays false until activated', async () => {
+    const env = await makeEnv()
+    const localPaired = await env.pairDevice('local-mac', 'device', 'full')
+    const localDev = new TestDevice(env, localPaired.token, 'local-mac')
+    localDev.agents = [{
+      id: 'dsh',
+      name: 'Anywhere',
+      kind: 'super',
+      engine: { runtime: 'dsh' },
+      state: 'ready',
+      capabilities: {
+        fork: 'none',
+        ask: [],
+        steer: false,
+        queue: { supported: false, durable: false, unifiedWakes: false },
+        withdraw: false,
+        discover: false,
+        resume: true,
+        transport: 'rpc',
+        awaitingModel: true,
+      },
+    }]
+    try {
+      await localDev.connect()
+
+      const agentsRes = await env.http('GET', '/api/v1/agents', { token: ADMIN })
+      assert.equal(agentsRes.status, 200)
+      const superDecl = agentsRes.body.agents.find((a: { kind?: string }) => a.kind === 'super')
+      assert.ok(superDecl, 'standby Chief must appear in /api/v1/agents')
+      assert.equal(superDecl.capabilities?.awaitingModel, true)
+
+      const standbyStatus = await env.http('GET', '/api/v1/server/chief-model', { token: ADMIN })
+      assert.equal(standbyStatus.status, 200)
+      assert.equal(standbyStatus.body.chiefOnline, false, 'standby Chief awaiting model must not report chiefOnline=true')
+
+      // Once Model API is configured and Chief reconnects without awaitingModel, chiefOnline becomes true.
+      localDev.agents = [{
+        id: 'dsh',
+        name: 'Anywhere',
+        kind: 'super',
+        engine: { runtime: 'dsh', model: 'deepseek-chat' },
+        state: 'ready',
+        capabilities: {
+          fork: 'none',
+          ask: ['digest'],
+          steer: true,
+          queue: { supported: true, durable: true, unifiedWakes: true },
+          withdraw: true,
+          discover: false,
+          resume: true,
+          transport: 'rpc',
+        },
+      }]
+      localDev.close()
+      await localDev.closed
+      await localDev.connect({ revision: 2 })
+
+      const activeStatus = await env.http('GET', '/api/v1/server/chief-model', { token: ADMIN })
+      assert.equal(activeStatus.status, 200)
+      assert.equal(activeStatus.body.chiefOnline, true)
+    } finally {
+      localDev.close()
+      await env.close()
+    }
+  })
 })

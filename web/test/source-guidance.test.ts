@@ -12,7 +12,6 @@ import {
   buildQuickPushNode,
   buildQuickPushPython,
   buildSourceConfigJson,
-  buildWeflowCliCommand,
   customSourcesDocUrl,
   detectImapPresetFromEmail,
   diagnoseConnectorError,
@@ -44,7 +43,6 @@ test('sourceGuidance detects email presets and defaults mail/bot sources to all-
   assert.equal(supportsAllMode('telegram', 'telegram_bot'), true)
   assert.equal(supportsAllMode('webhook', 'external_bridge'), true)
   assert.equal(supportsAllMode('webhook'), true)
-  assert.equal(supportsAllMode('wechat', 'wechat_weflow'), false)
   assert.equal(supportsAllMode('feishu', 'feishu_app'), false)
   assert.equal(supportsAllMode('slack', 'slack_oauth'), false)
 
@@ -97,7 +95,6 @@ test('sourceGuidance exposes direct official links and valid i18n keys for all p
     const pwLabel = imapPasswordLabelKey(preset)
     assert.ok(zh[pwLabel] && en[pwLabel], `missing password label for imap/${preset}`)
   }
-  checkSteps(providerGuideSteps('wechat_weflow'))
   checkSteps(providerGuideSteps('feishu_app', { feishuRegion: 'feishu' }))
   checkSteps(providerGuideSteps('feishu_app', { feishuRegion: 'lark' }))
   checkSteps(providerGuideSteps('telegram_bot'))
@@ -105,14 +102,14 @@ test('sourceGuidance exposes direct official links and valid i18n keys for all p
   checkSteps(providerGuideSteps('discord_bot'))
   checkSteps(providerGuideSteps('external_bridge'))
 
-  for (const prov of ['wechat_weflow', 'feishu_app', 'telegram_bot', 'slack_socket', 'discord_bot', 'external_bridge'] as const) {
+  for (const prov of ['feishu_app', 'telegram_bot', 'slack_socket', 'discord_bot', 'external_bridge'] as const) {
     const head = guideHeaderKey(prov)
     assert.ok(head && zh[head] && en[head], `missing guide head for ${prov}`)
   }
   const larkHead = guideHeaderKey('feishu_app', { feishuRegion: 'lark' })
   assert.ok(larkHead && zh[larkHead] && en[larkHead], 'missing guide head for lark')
 
-  for (const prov of ['imap', 'feishu_app', 'slack_socket', 'discord_bot', 'telegram_bot', 'wechat_weflow'] as const) {
+  for (const prov of ['imap', 'feishu_app', 'slack_socket', 'discord_bot', 'telegram_bot'] as const) {
     const secKey = secretUpdateLabelKey(prov)
     assert.ok(zh[secKey] && en[secKey], `missing secretUpdateLabelKey for ${prov}`)
   }
@@ -143,7 +140,6 @@ test('sourceGuidance exposes direct official links and valid i18n keys for all p
     diagnoseConnectorError({ provider: 'imap', imapPresetId: 'gmail', errorCode: 'E_CONNECTOR_UNAVAILABLE' }),
     diagnoseConnectorError({ provider: 'imap', imapPresetId: 'qq', errorCode: 'E_CONNECTOR_AUTH' }),
     diagnoseConnectorError({ provider: 'imap', imapPresetId: 'icloud', errorCode: 'E_CONNECTOR_AUTH' }),
-    diagnoseConnectorError({ provider: 'wechat_weflow', errorCode: 'E_DEVICE_OFFLINE' }),
     diagnoseConnectorError({ provider: 'telegram_bot', errorCode: 'E_CONNECTOR_CONFIG' }),
     diagnoseConnectorError({ provider: 'discord_bot', errorCode: 'E_CONNECTOR_AUTH' }),
     diagnoseConnectorError({ provider: 'slack_socket', errorCode: 'E_CONNECTOR_AUTH' }),
@@ -160,7 +156,6 @@ test('custom source guidance builds copy-ready snippets, GitHub doc URLs, comple
 
   assert.equal(customSourcesDocUrl('zh'), 'https://github.com/Fanzy27/AnywhereAI/blob/main/docs/guide/custom-sources.zh-CN.md')
   assert.equal(customSourcesDocUrl('en'), 'https://github.com/Fanzy27/AnywhereAI/blob/main/docs/guide/custom-sources.md')
-  assert.equal(customSourcesDocUrl('zh', 'weflow'), 'https://github.com/Fanzy27/AnywhereAI/blob/main/docs/guide/custom-sources.zh-CN.md#weflow')
 
   const curlZh = buildQuickPushCurl({ hubUrl: 'https://hub.example.invalid/', token: 'aai_demo', lang: 'zh', sampleSubjectId: 'feed:ops' })
   assert.ok(curlZh.includes('https://hub.example.invalid/api/v1/ingest/push'))
@@ -179,8 +174,6 @@ test('custom source guidance builds copy-ready snippets, GitHub doc URLs, comple
   assert.equal(cfg.hubUrl, 'https://hub.example.invalid')
   assert.equal(cfg.format, 'chatlab')
 
-  assert.ok(buildWeflowCliCommand().includes('AA_SOURCE_CONFIG_FILE=./anywhereai-source.json'))
-  assert.ok(buildWeflowCliCommand().includes('bridges/weflow-bridge.mjs'))
   assert.ok(buildFolderBridgeCommand('./anywhereai-source.json', 'meeting').includes('bridges/folder-bridge.mjs'))
   assert.ok(buildFolderBridgeCommand('./anywhereai-source.json', 'meeting').includes('--kind meeting'))
 
@@ -198,8 +191,8 @@ test('custom source guidance builds copy-ready snippets, GitHub doc URLs, comple
     'sources.custom.testPushBtn',
     'sources.custom.ep.push',
     'sources.custom.ex.meeting',
+    'sources.custom.ex.im',
     'sources.custom.folderHint',
-    'sources.custom.weflowCompliance',
   ]) {
     assert.ok(zh[key], `missing zh key ${key}`)
     assert.ok(en[key], `missing en key ${key}`)

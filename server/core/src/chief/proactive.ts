@@ -1,5 +1,5 @@
 /** Core-side proactive scheduler (P0-3): scans reminders and due/overdue Markdown todos, enqueues durable wakes. */
-import { isTemplatePlaceholderText, parseTodos, parseEvents, type CalEvent } from '@anywhereai/docs'
+import { isTemplatePlaceholderText, parseTodos, parseEvents, projectDirOf, type CalEvent } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { ChiefWakes } from './wakes.ts'
@@ -106,13 +106,14 @@ function resolveCalendarLinkedDocs(ev: CalEvent, docs: Array<{ path: string; bod
   const wikilinks = [...ev.title.matchAll(/\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/g)].map((m) => m[1]!.trim())
 
   if (ev.project) {
-    const needle = ev.project.trim().toLowerCase()
-    const exact = docs.find((d) => d.path === `projects/${ev.project!.trim()}` || d.path.toLowerCase() === needle)
+    const rawP = ev.project.trim()
+    const needle = rawP.toLowerCase()
+    const exact = docs.find((d) => d.path === `projects/${rawP}/index` || d.path === `projects/${rawP}` || d.path.toLowerCase() === needle)
     if (exact) addDoc(exact, 'project')
     else {
       const hit = docs.find((d) => {
         if (!d.path.startsWith('projects/')) return false
-        const slug = (d.path.split('/').pop() ?? '').toLowerCase()
+        const slug = (projectDirOf(d.path).split('/').pop() ?? '').toLowerCase()
         const t = docTitle(d.path, d.body).toLowerCase()
         const s = (fmValue(d.body, 'summary') ?? '').toLowerCase()
         return slug === needle || t === needle || t.includes(needle) || s.includes(needle)

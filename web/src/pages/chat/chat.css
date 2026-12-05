@@ -784,6 +784,8 @@
  * Matches approved WYSIWYG desktop design in both light and dark themes.
  * ============================================================================ */
 .chat-tab-bar {
+  position: relative;
+  z-index: 20;
   flex: none;
   display: flex;
   align-items: center;
@@ -832,11 +834,9 @@
   outline-offset: 1px;
 }
 .chat-create-menu {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  z-index: 40;
-  width: 218px;
+  position: fixed;
+  z-index: 60;
+  width: min(218px, calc(100vw - 16px));
   padding: 5px;
   border-radius: 12px;
   border: 1px solid var(--line-strong);
@@ -1873,6 +1873,24 @@
   overflow: hidden;
 }
 
+/* Fold empty-state Bot creation hint cleanly out as sidebar collapses into icon dock */
+.chat-list[data-dock-enabled="on"] .chat-bots-empty-hint {
+  opacity: var(--chat-dock-text-o, 1);
+  transform: translateX(calc(-10px * (1 - var(--chat-dock-text-o, 1))));
+}
+.chat-list[data-dock-morph="on"] .chat-bots-empty-hint {
+  max-height: calc(72px * var(--chat-dock-text-o, 1));
+  margin-top: calc(2px * var(--chat-dock-text-o, 1));
+  padding-top: calc(8px * var(--chat-dock-text-o, 1));
+  padding-bottom: calc(8px * var(--chat-dock-text-o, 1));
+  border-color: color-mix(in srgb, var(--line) calc(var(--chat-dock-text-o, 1) * 100%), transparent);
+  overflow: hidden;
+  pointer-events: none;
+}
+.chat-list[data-dock-mode="on"] .chat-bots-empty-hint {
+  display: none;
+}
+
 /* Fold Work Agents drawer cleanly out as sidebar narrows (surfaced inside bottom hub popover) */
 .chat-list[data-dock-enabled="on"] .chat-wa-section {
   opacity: var(--chat-dock-exp-foot-o, 1);
@@ -2231,4 +2249,52 @@
 @media (prefers-reduced-motion: reduce) {
   .chat-dock-popover,
   .chat-dock-tooltip { animation: none; }
+}
+
+/* Chief standby gateway & model setup prompt inside the conversation empty state */
+.chat-chief-setup {
+  margin: auto;
+  max-width: 440px;
+  padding: 28px 24px;
+  border-radius: 18px;
+  border: 1px solid var(--line);
+  background: var(--surface-card);
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+}
+.chat-chief-setup-mark {
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.chat-chief-setup-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text);
+}
+.chat-chief-setup-body {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-2);
+}
+.chat-chief-setup-actions {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
 }

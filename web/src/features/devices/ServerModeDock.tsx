@@ -31,13 +31,16 @@ import { setHub, useDemoMode, useHub, type HubConfig } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { invalidateAllCatalogs } from '../../lib/api/catalog'
 import { exchangeConnectionCode, isLoopbackUrl, parseConnectionCode } from '../../lib/api/join'
-import { checkServer, setupValue } from '../../lib/setup'
+import { checkServer, resolveDesktopModelConfigured, setupValue, subscribeDesktopModelConfigured } from '../../lib/setup'
 import { copyText, readClipboardText } from '../../lib/clipboard'
 import { docSync } from '../live/docSync'
 import { errText } from '../live/errors'
 import { getPrefs, setPrefs, usePrefs } from '../../pages/settings/prefs'
 import { QuickApiModal } from '../../pages/settings/QuickApiModal'
 import { SetupAgentModal } from '../../pages/settings/SetupAgentModal'
+import { formatMigrationReportToast } from '../../lib/migration'
+import { MigrationConflictModal } from './MigrationConflictModal'
+import { useDesktopRemoteMigration } from './useDesktopRemoteMigration'
 import './devices-agents-modal.css'
 
 const INSTALL_ONE_LINER = 'curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh | sudo bash'
@@ -125,6 +128,12 @@ export function ServerModeDock({ go, onOpenDevicesAdd, onModeChange }: ServerMod
   const [setupAgentCliId, setSetupAgentCliId] = useState<'claude' | 'codex'>('claude')
 
   useEffect(() => {
+    return subscribeDesktopModelConfigured((info) => {
+      if (info.configured) setDesktopModelReady(true)
+    })
+  }, [])
+
+  useEffect(() => {
     if (!bridge) return
     let alive = true
     void bridge.status().then((r) => {
@@ -134,7 +143,7 @@ export function ServerModeDock({ go, onOpenDevicesAdd, onModeChange }: ServerMod
       setDesktopModelReady(Boolean(r.value.model?.configured))
     }).catch(() => undefined)
     return () => { alive = false }
-  }, [bridge, hub?.url])
+  }, [bridge, hub?.url, upgradeOpen])
 
   const modeInfo = detectServerDockMode({
     hub,
@@ -150,10 +159,12 @@ export function ServerModeDock({ go, onOpenDevicesAdd, onModeChange }: ServerMod
     onModeChange?.(modeInfo)
   }, [onModeChange, modeInfo.kind, modeInfo.hostLabel])
 
-  const launchAiDeploy = () => {
+  const launchAiDeploy = async () => {
     setUpgradeOpen(false)
     if (bridge?.bootstrapStart) {
-      if (desktopModelReady) {
+      const ready = await resolveDesktopModelConfigured(bridge, desktopModelReady)
+      if (ready) {
+        setDesktopModelReady(true)
         setSetupAgentEngine('api')
         setSetupAgentOpen(true)
       } else {
@@ -175,6 +186,33 @@ export function ServerModeDock({ go, onOpenDevicesAdd, onModeChange }: ServerMod
     toast(t(res.reason === 'empty' ? 'scan.pasteEmpty' : 'scan.pasteDenied'))
   }
 
+  const finalizeRemoteHub = async (
+    nextHub: HubConfig,
+    targetUrl: string,
+    report?: import('../../lib/setup').MigrationReport | null,
+  ) => {
+    const checked = await checkServer(nextHub)
+    docSync.reset()
+    setHub(checked.hub)
+    invalidateAllCatalogs()
+    const cur = getPrefs()
+    const cleanUrl = isLoopbackUrl(targetUrl) ? '' : targetUrl
+    setPrefs({ setup: { ...cur.setup, mode: 'remote', serverUrl: cleanUrl } })
+    setDesktopMode('remote')
+    setDesktopServerUrl(cleanUrl || undefined)
+    setJoinCode('')
+    setConnectOpen(false)
+    setUpgradeOpen(false)
+    toast(formatMigrationReportToast(t, report), { tone: 'ok' })
+  }
+
+  const migration = useDesktopRemoteMigration({
+    bridge,
+    onCompleted: async (res) => {
+      await finalizeRemoteHub(res.hub, res.url, res.report)
+    },
+  })
+
   const handleConnectCode = async () => {
     const raw = joinCode.trim()
     if (!raw || connectBusy) return
@@ -186,26 +224,13 @@ export function ServerModeDock({ go, onOpenDevicesAdd, onModeChange }: ServerMod
     }
     setConnectBusy(true)
     try {
-      let nextHub: HubConfig
-      if (bridge?.joinRemote) {
-        nextHub = (await setupValue(bridge.joinRemote({ url: parsed.url, code: parsed.code }))).hub
+      if (bridge) {
+        await migration.startRemoteConnect({ url: parsed.url, code: parsed.code })
       } else {
         const joined = await exchangeConnectionCode(parsed, { appVersion: '0.1.0' })
-        nextHub = { url: parsed.url, token: joined.clientToken ?? joined.deviceToken }
+        const nextHub: HubConfig = { url: parsed.url, token: joined.clientToken ?? joined.deviceToken }
+        await finalizeRemoteHub(nextHub, parsed.url)
       }
-      const checked = await checkServer(nextHub)
-      docSync.reset()
-      setHub(checked.hub)
-      invalidateAllCatalogs()
-      const cur = getPrefs()
-      const cleanUrl = isLoopbackUrl(parsed.url) ? '' : parsed.url
-      setPrefs({ setup: { ...cur.setup, mode: 'remote', serverUrl: cleanUrl } })
-      setDesktopMode('remote')
-      setDesktopServerUrl(cleanUrl || undefined)
-      setJoinCode('')
-      setConnectOpen(false)
-      setUpgradeOpen(false)
-      toast(t('live.server.join.ok'), { tone: 'ok' })
     } catch (e) {
       const code = isApiError(e) ? e.code : (e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_NETWORK')
       setConnectError(code === 'E_CONNECTION_CODE' ? t('first.join.invalid') : errText(t, code))
@@ -527,6 +552,15 @@ export function ServerModeDock({ go, onOpenDevicesAdd, onModeChange }: ServerMod
                 toast(errText(t, code), { tone: 'danger' })
               }
             }}
+          />
+          <MigrationConflictModal
+            open={migration.open}
+            inspection={migration.inspection}
+            busy={migration.busy}
+            progress={migration.progress}
+            error={migration.error}
+            onConfirm={migration.confirmPlan}
+            onCancel={migration.cancel}
           />
         </>
       )}

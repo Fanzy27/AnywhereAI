@@ -1,5 +1,6 @@
-// Pieces several packs share: the sharded journal seed, memory atlas seed, and a nested project skeleton (owner `projects/<id>.md` + `projects/<id>/…`).
-// Layout rules: docs/custom-modules.md §5 (owner/children) and §6 (shards). The per-directory rules live in the resident
+// Pieces several packs share: the sharded journal seed, memory atlas seed, and a pure folder-based project skeleton
+// (`projects/<id>/index.md` + `log.md`, `decisions.md`, `docs/`, `tasks/`).
+// Layout rules: docs/custom-modules.md §5 and §6 (shards). The per-directory rules live in the resident
 // guides `journal/AGENTS.md` and `projects/AGENTS.md` (guideSeeds.ts), which every pack already owns — packs do not repeat them.
 import { journalPathOf, newJournalDoc } from '../shard.ts'
 import { MEMORY_PATH, renderMemorySeedDoc } from '../docSchemas.ts'
@@ -164,9 +165,15 @@ export function journalSeed(): Part {
   }
 }
 
-/** A project that owns a directory: `projects/<id>.md` (type project) with `log` and `decisions` below `projects/<id>/`. */
-export function projectSeed(id: string, title: L10n, goal: L10n): Part {
+/** Pure folder-based project skeleton: `projects/<id>/index.md` (`type: project`) plus `log`, `decisions`, `docs/`, `tasks/`, and optional domain subfolders. */
+export function projectSeed(
+  id: string,
+  title: L10n,
+  goal: L10n,
+  opts: { extraFolders?: ReadonlyArray<{ slug: string; zh: string; en: string }> } = {},
+): Part {
   const base = `projects/${id}`
+  const indexPath = `${base}/index`
   const proj = (lang: 'zh' | 'en') => {
     const zh = lang === 'zh'
     return md('---', 'type: project', `created: ${SEED_DATE}`, 'status: active', 'summary: ', '---', `# ${title[lang]}`, '',
@@ -200,10 +207,16 @@ export function projectSeed(id: string, title: L10n, goal: L10n): Part {
   )
   const L = (f: (l: 'zh' | 'en') => string): L10n => ({ zh: f('zh'), en: f('en') })
   return {
-    tree: [folder('projects', '项目', 'Projects'),
-      { path: base, type: 'project', title },
+    tree: [
+      folder('projects', '项目', 'Projects'),
+      folder(base, title.zh, title.en),
+      { path: indexPath, type: 'project', title },
       { path: `${base}/log`, type: 'project-log', title: { zh: `${title.zh} - 日志`, en: `${title.en} – Log` } },
-      { path: `${base}/decisions`, type: 'project-decisions', title: { zh: `${title.zh} - 决策`, en: `${title.en} – Decisions` } }],
-    docs: { [base]: L(proj), [`${base}/log`]: L(log), [`${base}/decisions`]: L(dec) },
+      { path: `${base}/decisions`, type: 'project-decisions', title: { zh: `${title.zh} - 决策`, en: `${title.en} – Decisions` } },
+      folder(`${base}/docs`, '项目文档', 'Docs'),
+      folder(`${base}/tasks`, '待办详情', 'Task details'),
+      ...(opts.extraFolders ?? []).map((f) => folder(`${base}/${f.slug}`, f.zh, f.en)),
+    ],
+    docs: { [indexPath]: L(proj), [`${base}/log`]: L(log), [`${base}/decisions`]: L(dec) },
   }
 }

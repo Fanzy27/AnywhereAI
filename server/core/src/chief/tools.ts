@@ -16,7 +16,7 @@ import {
 } from '@anywhereai/protocol'
 import {
   parseTodos, applyTodoPatch, appendTodo, validateTodos, TODO_SECTION, isRealDate, todoDetailOwnerDir, todoDetailPath, serializeTodoDetailDoc,
-  PACK_IDS, packById, packList, diffAgainstPack, resetPlan, needsConfirm, projectConfigDocPath,
+  PACK_IDS, packById, packList, diffAgainstPack, resetPlan, needsConfirm, projectConfigDocPath, projectDirOf,
   isHtmlDocPath, extractHtmlTitle,
   type PackId, type ResetScope, type TodoItem,
 } from '@anywhereai/docs'
@@ -1913,9 +1913,13 @@ export class ToolRouter {
     }
     if (cleanDoc) {
       const matched = rows
-        .map((p) => ({ p, normP: p.doc_path ? p.doc_path.trim().replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '') : '' }))
-        .filter(({ normP }) => normP !== '' && (cleanDoc === normP || cleanDoc.startsWith(normP + '/')))
-        .sort((a, b) => (b.normP.length - a.normP.length) || a.p.id.localeCompare(b.p.id))[0]?.p
+        .map((p) => {
+          const normP = p.doc_path ? p.doc_path.trim().replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '') : ''
+          const normDir = normP ? projectDirOf(normP) : ''
+          return { p, normP, normDir }
+        })
+        .filter(({ normP, normDir }) => normP !== '' && (cleanDoc === normP || cleanDoc === normDir || cleanDoc.startsWith(normDir + '/')))
+        .sort((a, b) => (b.normDir.length - a.normDir.length) || a.p.id.localeCompare(b.p.id))[0]?.p
       if (matched) return matched
     }
     return undefined
@@ -6316,9 +6320,13 @@ export class ToolRouter {
       const normTodoDoc = normDoc(doc.path)
       const byDoc = !bySlugOrId && normTodoDoc
         ? projCandidates
-            .map((p) => ({ p, normP: p.doc_path ? normDoc(p.doc_path) : '' }))
-            .filter(({ normP }) => normP !== '' && (normTodoDoc === normP || normTodoDoc.startsWith(normP + '/')))
-            .sort((x, y) => (y.normP.length - x.normP.length) || x.p.id.localeCompare(y.p.id))[0]?.p
+            .map((p) => {
+              const normP = p.doc_path ? normDoc(p.doc_path) : ''
+              const normDir = normP ? projectDirOf(normP) : ''
+              return { p, normP, normDir }
+            })
+            .filter(({ normP, normDir }) => normP !== '' && (normTodoDoc === normP || normTodoDoc === normDir || normTodoDoc.startsWith(normDir + '/')))
+            .sort((x, y) => (y.normDir.length - x.normDir.length) || x.p.id.localeCompare(y.p.id))[0]?.p
         : undefined
       const byName = !bySlugOrId && !byDoc && projectTag
         ? projCandidates.find((p) => p.name.trim().toLowerCase() === projectTag!.toLowerCase())
@@ -7380,6 +7388,7 @@ export class ToolRouter {
 
         const isBound = Boolean(proj && proj.doc_path !== null)
         const boundRoot = isBound && proj?.doc_path ? cleanVaultPath(proj.doc_path, 'project.doc_path') : undefined
+        const boundDir = boundRoot ? projectDirOf(boundRoot) : undefined
         let targetPath: string
         if (proj) {
           const defaultTarget = boundRoot ?? 'inbox/tasks'
@@ -7389,7 +7398,7 @@ export class ToolRouter {
               throw new ProtocolError('E_FORBIDDEN', 'target document path is forbidden', { path: reqDoc })
             }
             if (isBound && boundRoot !== undefined) {
-              if (reqDoc !== boundRoot && !reqDoc.startsWith(boundRoot + '/')) {
+              if (reqDoc !== boundRoot && !(boundDir && reqDoc.startsWith(boundDir + '/'))) {
                 throw new ProtocolError('E_FORBIDDEN', `doc_path "${reqDoc}" is outside project "${proj.slug}" scope ("${boundRoot}")`, {
                   projectId: proj.id,
                   projectSlug: proj.slug,
@@ -7458,8 +7467,10 @@ export class ToolRouter {
             throw new ProtocolError('E_FORBIDDEN', 'detail_doc path is forbidden', { path: reqDetail })
           }
           if (scope) {
-            const allowedPrefix = boundRoot !== undefined ? `${boundRoot}/` : 'inbox/tasks/'
-            if (!reqDetail.startsWith(allowedPrefix)) {
+            const allowed = boundDir !== undefined
+              ? reqDetail.startsWith(`${boundDir}/`)
+              : (reqDetail.startsWith('inbox/task-details/') || reqDetail.startsWith('inbox/tasks/'))
+            if (!allowed) {
               throw new ProtocolError('E_FORBIDDEN', `detail_doc "${reqDetail}" is outside project "${scope.slug}" scope`, {
                 projectId: scope.projectId,
                 projectSlug: scope.slug,
@@ -7647,8 +7658,10 @@ export class ToolRouter {
             if (explicitDetailDoc) {
               detailPath = explicitDetailDoc
             } else if (wantsDetail) {
-              const detailAnchor = boundRoot ?? targetPath
-              const ownerDir = isBound && detailAnchor.split('/').length <= 5 ? detailAnchor : todoDetailOwnerDir(detailAnchor)
+              const detailAnchor = boundDir ?? targetPath
+              const ownerDir = isBound && boundDir && boundDir.split('/').length <= 5
+                ? (boundDir.endsWith('/tasks') ? boundDir : `${boundDir}/tasks`)
+                : todoDetailOwnerDir(detailAnchor)
               await createFolder(this.hub.db, ownerDir, this.now)
               const existingDocs = (await this.hub.db.query<{ path: string }>(
                 `SELECT path FROM documents WHERE path LIKE $1`,

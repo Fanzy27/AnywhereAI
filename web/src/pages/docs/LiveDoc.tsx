@@ -27,6 +27,13 @@ export const DEBOUNCE_MS = 800
 /** Block kinds whose lines may carry machine comments that the textarea hides. Code is shown verbatim. */
 const HIDES = new Set(['p', 'li', 'list', 'quote', 'table', 'image', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'])
 
+export interface LiveDocStatusInfo {
+  shown: string
+  text: string
+  tone: 'ok' | 'busy' | 'warn'
+  onAction?: () => void
+}
+
 export interface LiveDocHandle {
   insertImages: (files: File[]) => Promise<void>
 }
@@ -152,6 +159,9 @@ export interface LiveDocProps {
   templateBar?: ReactNode
   /** Keep-alive page visibility: flushes pending debounced edits when leaving the Docs tab. */
   pageActive?: boolean
+  /** Mirror live save status to parent toolbar (hides floating inline badge when `hideInlineStatus` is true). */
+  onStatusChange?: (info: LiveDocStatusInfo | null) => void
+  hideInlineStatus?: boolean
 }
 
 function imageAltFromFile(file: File): string {
@@ -160,7 +170,7 @@ function imageAltFromFile(file: File): string {
 }
 
 export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc({
-  path, body, ctx, onSave, readOnly, source, live, autoFocusTitle, onTitleCommit, onMoveExpected, afterH1, templateBar, pageActive = true,
+  path, body, ctx, onSave, readOnly, source, live, autoFocusTitle, onTitleCommit, onMoveExpected, afterH1, templateBar, pageActive = true, onStatusChange, hideInlineStatus,
 }, ref) {
   const t = useT()
   const { toast } = useStore()
@@ -782,9 +792,23 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     : shown === 'invalid'
       ? t('docs.live.invalid', { n: issues.length })
       : t(`docs.live.${shown}`)
-  const statusTone = shown === 'invalid' || shown === 'conflict' || shown === 'unsynced' ? 'warn' : shown === 'uploading' || shown === 'pending' || shown === 'syncing' ? 'busy' : 'ok'
+  const statusTone: 'ok' | 'busy' | 'warn' = shown === 'invalid' || shown === 'conflict' || shown === 'unsynced' ? 'warn' : shown === 'uploading' || shown === 'pending' || shown === 'syncing' ? 'busy' : 'ok'
   const statusIcon = statusTone === 'warn' ? <AlertTriangle size={12} aria-hidden /> : statusTone === 'busy' ? <Loader2 size={12} className="spin" aria-hidden /> : <Check size={12} aria-hidden />
-  const statusEl = !readOnly && (shown === 'unsynced'
+  const onStatusChangeRef = useRef(onStatusChange)
+  onStatusChangeRef.current = onStatusChange
+  useEffect(() => {
+    const cb = onStatusChangeRef.current
+    if (!cb) return
+    if (readOnly) { cb(null); return }
+    cb({
+      shown,
+      text: statusText,
+      tone: statusTone,
+      ...(shown === 'unsynced' ? { onAction: () => { void docSync.reopenConflicts() } } : {}),
+    })
+  }, [readOnly, shown, statusText, statusTone])
+  useEffect(() => () => { onStatusChangeRef.current?.(null) }, [])
+  const statusEl = !readOnly && !hideInlineStatus && (shown === 'unsynced'
     ? <button type="button" className="docs-live-status is-warn" data-status={shown} onClick={() => { void docSync.reopenConflicts() }}>{statusIcon}<span>{statusText}</span></button>
     : <div className={cx('docs-live-status', `is-${statusTone}`)} role="status" aria-live="polite" data-status={shown}>{statusIcon}<span>{statusText}</span></div>)
   const issueList = status === 'invalid' && issues.length > 0 && (

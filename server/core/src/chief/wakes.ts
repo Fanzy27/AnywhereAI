@@ -81,6 +81,7 @@ const WAKE_KINDS: Record<string, { priority: number; wake: boolean }> = {
   todo_due: { priority: 75, wake: true },
   calendar_soon: { priority: 70, wake: true },
   daily_digest: { priority: 60, wake: true },
+  migration_handoff: { priority: 78, wake: true },
 }
 
 /** Which emitted Chief event becomes a durable wake. Unknown kinds stay board-only. */
@@ -178,6 +179,7 @@ export const QUIET_KIND_LABELS: Record<string, string> = {
   task_failed: '任务失败',
   approval_waiting: '待你确认',
   agent_stuck: 'Agent 卡住',
+  migration_handoff: '本机版迁移交接',
   task_stall: '任务无进展',
   project_escalation: '项目管家上抛',
   reminder_due: '定时提醒',

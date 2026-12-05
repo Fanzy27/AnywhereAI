@@ -169,6 +169,13 @@ export function packList(lang: Lang, current?: string) {
 /** Top-level folders a pack adds (for the picker preview). */
 export const packFolders = (pack: PackDef): string[] => pack.tree.filter((n) => n.type === 'folder' && !n.path.includes('/')).map((n) => n.path)
 
+/** All folder paths (top-level and nested, shallow-first) declared by a pack's tree skeleton. */
+export const packAllFolders = (pack: PackDef): string[] =>
+  pack.tree
+    .filter((n) => n.type === 'folder')
+    .map((n) => n.path)
+    .sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b))
+
 /* ---------------------------------------------------------------- tree nodes */
 
 const flat = (nodes: DocNode[]): DocNode[] => nodes.flatMap((n) => [n, ...(n.children ? flat(n.children) : [])])

@@ -60,6 +60,8 @@ export interface Agent {
   needsLogin?: boolean
   /** Non-secret sign-in instruction reported by the device CLI (e.g. `Run cursor-agent login in terminal`). */
   loginHint?: string
+  /** True when the built-in Super Agent is active in standby mode waiting for a Model API gateway & model. */
+  awaitingModel?: boolean
 }
 
 export type TaskState = 'queued' | 'running' | 'paused' | 'manual' | 'waiting_user' | 'waiting_device' | 'review' | 'done' | 'failed' | 'cancelled'

@@ -523,6 +523,7 @@ function startDesktopShell() {
   const { registerLocalSpeechIpc } = require('./local-speech.cjs')
   const { createDesktopPetManager } = require('./desktop-pet.cjs')
   const { createTrayPopoverManager } = require('./tray-popover.cjs')
+  const { getDesktopSystemLocales, resolveDesktopInitialLang } = require('./locale.cjs')
 
   // The UI keeps polling the hub's waiting list while the window is hidden/minimised (that is when a reminder matters).
   // Chromium throttles background timers and backgrounds occluded renderers by default — turn both off for this shell.
@@ -864,6 +865,12 @@ function startDesktopShell() {
     onProvisionProgress: (evt) => {
       try { win?.webContents?.send('aa:setup:provision-progress', evt) } catch { /* window closed */ }
     },
+    onMigrationProgress: (evt) => {
+      try { win?.webContents?.send('aa:setup:migration-progress', evt) } catch { /* window closed */ }
+    },
+    onVaultSyncState: (evt) => {
+      try { win?.webContents?.send('aa:setup:vault-sync-state', evt) } catch { /* window closed */ }
+    },
     onSecretsChanged: () => {
       try { win?.webContents?.send('aa:secrets:changed') } catch { /* window closed */ }
     },
@@ -902,6 +909,8 @@ function startDesktopShell() {
   require('./session-log.cjs').registerSessionLogIpc({ app, ipcMain, trusted })
   // Device-local SenseVoice speech-to-text (audio never leaves this computer).
   const localSpeech = registerLocalSpeechIpc({ app, ipcMain, dialog, shell, trusted, getWindow: () => win, systemPreferences })
+  const prefsStore = createAsyncJsonStore(() => path.join(app.getPath('userData'), 'preferences.json'), 100000)
+  const initialDesktopLang = resolveDesktopInitialLang({ app, rawPrefs: prefsStore.get() })
   // Always-on-top transparent Quiet Cat desktop pet (1+2 hybrid edge docking + Scheme B Spotlight & persistent alert card).
   desktopPet = createDesktopPetManager({
     app,
@@ -920,6 +929,7 @@ function startDesktopShell() {
     showWindow,
     capture,
     onConfigChange: () => { trayPopover?.handlePetConfigChange?.() },
+    initialLang: initialDesktopLang,
   })
   // macOS menu bar (tray) icon badge, anchored arrival alert box, and quick-toggle popover (auto-paused when Desktop Pet is ON).
   trayPopover = createTrayPopoverManager({
@@ -941,6 +951,7 @@ function startDesktopShell() {
     loadBuildImage,
     shortcut: SHORTCUT,
     getShortcut: () => shortcutManager.current(),
+    initialLang: initialDesktopLang,
   })
   // Streaming file downloads into ~/Downloads with integrity check + reveal/open (strictly scoped to Hub/gateway URLs).
   require('./downloads.cjs').registerDownloadIpc({
@@ -954,7 +965,7 @@ function startDesktopShell() {
       return out
     },
   })
-  for (const method of ['status', 'disconnect', 'startLocal', 'connectRemote', 'scanAgents', 'scanSshHosts', 'configureModel', 'syncModelToServer', 'listModels', 'enableAgents', 'openAssistant', 'disconnectAgent', 'joinRemote', 'probeServer', 'provisionServer', 'listCustomAcp', 'saveCustomAcp', 'deleteCustomAcp', 'getInteropPrefs', 'setInteropPrefs']) {
+  for (const method of ['status', 'disconnect', 'startLocal', 'connectRemote', 'scanAgents', 'scanSshHosts', 'configureModel', 'syncModelToServer', 'listModels', 'enableAgents', 'openAssistant', 'disconnectAgent', 'joinRemote', 'inspectMigration', 'completeRemoteSwitch', 'cancelPendingRemoteSwitch', 'vaultSyncStatus', 'probeServer', 'provisionServer', 'listCustomAcp', 'saveCustomAcp', 'deleteCustomAcp', 'getInteropPrefs', 'setInteropPrefs']) {
     ipcMain.handle('aa:setup:' + method, async (e, input) => {
       trusted(e)
       try {
@@ -1013,13 +1024,28 @@ function startDesktopShell() {
   for (const method of ['get', 'set', 'remove']) ipcMain.on('aa:secrets:' + method, (e, ...args) => { try { trusted(e); e.returnValue = {ok:true,value:setup.secretStore[method](...args)} } catch { e.returnValue = {ok:false} } })
 
   const pendingSeenStore = createAsyncJsonStore(() => path.join(app.getPath('userData'), 'pending-seen.json'), 200000)
-  const prefsStore = createAsyncJsonStore(() => path.join(app.getPath('userData'), 'preferences.json'), 100000)
   ipcMain.on('aa:pending-seen:get', (e) => { try { trusted(e); e.returnValue = pendingSeenStore.get() } catch { e.returnValue = null } })
   ipcMain.on('aa:pending-seen:set', (e, value) => { try { trusted(e); e.returnValue = pendingSeenStore.set(value) } catch { e.returnValue = false } })
 
   // Installation preferences survive changing loopback ports; only the fixed non-secret settings key is allowed.
   ipcMain.on('aa:prefs:get', (e) => { try { trusted(e); e.returnValue = prefsStore.get() } catch { e.returnValue = null } })
-  ipcMain.on('aa:prefs:set', (e, value) => { try { trusted(e); e.returnValue = prefsStore.set(value) } catch { e.returnValue = false } })
+  ipcMain.on('aa:prefs:set', (e, value) => {
+    try {
+      trusted(e)
+      const ok = prefsStore.set(value)
+      if (ok && typeof value === 'string') {
+        try {
+          const parsed = JSON.parse(value)
+          if (parsed && (parsed.lang === 'zh' || parsed.lang === 'en')) {
+            desktopPet?.setLang?.(parsed.lang)
+            trayPopover?.setLang?.(parsed.lang)
+          }
+        } catch { /* ignore */ }
+      }
+      e.returnValue = ok
+    } catch { e.returnValue = false }
+  })
+  ipcMain.on('aa:prefs:system-locales', (e) => { try { trusted(e); e.returnValue = getDesktopSystemLocales(app) } catch { e.returnValue = [] } })
 
   // ---------- app menu (gives macOS the standard Edit/Window commands so copy/paste/⌘Q work) ----------
   function buildMenu() {

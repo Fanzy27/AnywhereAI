@@ -472,7 +472,12 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
                 <span className="grow stack">
                   <span className="row gap-2 wrap"><span className="clamp-1">{a.name}</span><span className="settings-hint">{t(row.kindKey)}</span></span>
                   <span className="row gap-2 wrap settings-hint">
-                    {a.needsLogin ? (
+                    {a.awaitingModel ? (
+                      <span className="row gap-2" style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-2)' }}>
+                        <Dot state="blocked" />
+                        {t('status.agent.awaitingModel')}
+                      </span>
+                    ) : a.needsLogin ? (
                       <span className="row gap-2" style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-2)' }}>
                         <Dot state="blocked" />
                         {t('status.agent.needsLogin')}

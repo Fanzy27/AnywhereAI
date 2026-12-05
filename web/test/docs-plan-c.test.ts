@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { build } from 'esbuild'
 import {
   MAX_DOCS_TABS,
   openDocInWorkspace,
@@ -266,4 +267,135 @@ test('Docs Plan C invariants: default-collapsed Properties, default-closed right
   assert.ok(liveDocSrc.includes('docs-format-bar'), 'LiveDoc must render floating selection format toolbar')
   assert.ok(liveDocSrc.includes('docs-block-menu'), 'LiveDoc must render block insert menu')
   assert.ok(mdSrc.includes('docs-block-plus'), 'MdBlocks must render block-hover + button')
+})
+
+async function loadRealFsTree() {
+  const out = await build({
+    entryPoints: [resolve(webRoot, 'src/pages/docs/realFsTree.ts')],
+    bundle: true,
+    format: 'esm',
+    write: false,
+    platform: 'node',
+    logLevel: 'silent',
+  })
+  return import('data:text/javascript;base64,' + Buffer.from(out.outputFiles[0]!.text).toString('base64')) as Promise<
+    typeof import('../src/pages/docs/realFsTree.ts')
+  >
+}
+
+test('realFsTree: documents are strictly leaves and never swallow same-named directories', async () => {
+  const { buildRealFilesystemTree } = await loadRealFsTree()
+
+  // Simulate legacy store tree where a document node already had children attached to it
+  const legacyBase = [
+    {
+      id: 'd_projects',
+      title: '项目',
+      path: 'projects',
+      type: 'folder',
+      zone: 'open' as const,
+      children: [
+        {
+          id: 'd_anywhere',
+          title: 'AnywhereAI',
+          path: 'projects/AnywhereAI',
+          type: 'project',
+          zone: 'open' as const,
+          children: [
+            {
+              id: 'd_sub_dir',
+              title: 'anywhereai-workspace',
+              path: 'projects/AnywhereAI/anywhereai-workspace',
+              type: 'folder',
+              zone: 'open' as const,
+              children: [
+                {
+                  id: 'd_nested_note',
+                  title: 'Design Notes',
+                  path: 'projects/AnywhereAI/anywhereai-workspace/design',
+                  type: 'note',
+                  zone: 'open' as const,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  ]
+
+  const bodies: Record<string, string> = {
+    'projects/AnywhereAI': '---\ntype: project\n---\n# AnywhereAI\n',
+    'projects/AnywhereAI/anywhereai-workspace/design': '---\ntype: note\n---\n# Design Notes\n',
+    'projects/zeta': '---\ntype: note\norder: 1\n---\n# Zeta\n',
+    'projects/alpha': '---\ntype: note\norder: 2\n---\n# Alpha\n',
+  }
+
+  const tree = buildRealFilesystemTree(
+    legacyBase,
+    Object.keys(bodies),
+    ['projects/AnywhereAI/empty-sub'],
+    (p) => bodies[p],
+    'zh',
+    {
+      orderOf: (p) => (p === 'projects/zeta' ? 1 : p === 'projects/alpha' ? 2 : undefined),
+    },
+  )
+
+  const projects = tree.find((n) => n.path === 'projects')
+  assert.ok(projects && projects.type === 'folder')
+  const kids = projects.children ?? []
+
+  // Folder `projects/AnywhereAI/` and document `projects/AnywhereAI.md` MUST coexist as separate siblings, folders first!
+  const dirNode = kids.find((n) => n.path === 'projects/AnywhereAI' && n.type === 'folder')
+  const docNode = kids.find((n) => n.path === 'projects/AnywhereAI' && n.type !== 'folder')
+  assert.ok(dirNode, 'real directory projects/AnywhereAI/ must exist as a folder node')
+  assert.ok(docNode, 'document projects/AnywhereAI.md must exist as a leaf doc node')
+  assert.equal(docNode.children, undefined, 'document node must NEVER carry children')
+  assert.equal(kids[0], dirNode, 'folders must sort before files like a real filesystem')
+
+  // Verify the directory holds the nested subfolder + empty subfolder
+  const dirChildPaths = (dirNode.children ?? []).map((c) => c.path)
+  assert.deepEqual(dirChildPaths, [
+    'projects/AnywhereAI/anywhereai-workspace',
+    'projects/AnywhereAI/empty-sub',
+  ])
+
+  // Verify order frontmatter still sorts documents among documents after folders
+  const docKids = kids.filter((n) => n.type !== 'folder').map((n) => n.path)
+  assert.deepEqual(docKids, ['projects/zeta', 'projects/alpha', 'projects/AnywhereAI'])
+
+  // Global invariant: NO non-folder node anywhere in the tree has children
+  const checkLeaves = (nodes: typeof tree) => {
+    for (const n of nodes) {
+      if (n.type !== 'folder') assert.equal(n.children, undefined, `doc ${n.path} must not have children`)
+      if (n.children) checkLeaves(n.children)
+    }
+  }
+  checkLeaves(tree)
+})
+
+test('Docs real-filesystem & Plan C visual alignment invariants', () => {
+  const partsSrc = readSrc('src/pages/docs/parts.tsx')
+  const indexSrc = readSrc('src/pages/docs/index.tsx')
+  const cssSrc = readSrc('src/pages/docs/docs.css')
+
+  // Real filesystem enforcement in Tree & Docs page
+  assert.ok(partsSrc.includes("if (n.type !== 'folder') return false"), 'Tree canQuickAdd must only allow folders')
+  assert.ok(partsSrc.includes("if (target.type !== 'folder') return false"), 'Tree canDropInto must only allow folders')
+  assert.ok(indexSrc.includes('buildRealFilesystemTree('), 'Docs page must use buildRealFilesystemTree')
+  assert.ok(!indexSrc.includes('subProjectsBar'), 'Docs page must not render document-as-folder subProjectsBar')
+  assert.ok(!indexSrc.includes('docs-side-bar'), 'Extra legacy sidebar strip must be removed')
+
+  // Plan C demo visual alignment: wikilink pills, callout cards, circular checkboxes, toolbar sync pill, 30px H1 parity
+  assert.ok(cssSrc.includes('.docs-wl { display: inline; padding: 1.5px 6.5px; border-radius: 5.5px; background: var(--info-soft);'), 'Wikilinks must render as soft blue pills')
+  assert.ok(cssSrc.includes('.docs-callout { padding: 12px 15px; border-radius: 11px;'), 'Callouts must render as rounded cards')
+  assert.ok(cssSrc.includes('border-radius: 50%; border: 1.5px solid var(--line-strong);'), 'Task checkboxes must be circular')
+  assert.ok(cssSrc.includes('.docs-h1 { font-size: 30px;') && cssSrc.includes('.docs-live-ta.k-h1 { font-size: 30px;'), 'H1 preview and live editor must match at 30px')
+  assert.ok(indexSrc.includes('docs-tb-sync'), 'Desktop toolbar must render sleek live sync status pill')
+  assert.ok(partsSrc.includes('docs-rtabs'), 'Right inspector must use floating Plan C tabs')
+
+  // Clean workspace sidebar: system/runtime dirs tucked into footer, folder-based projects matched via projectDirOf
+  assert.ok(indexSrc.includes("const FOOTER_ROOTS = new Set(['memory', 'bots', 'calendar', 'system'])"), 'Sidebar footer must tuck memory, bots, calendar, and system away from main creative workspace tree')
+  assert.ok(indexSrc.includes('projectDirOf(np)'), 'Docs page project matching must support folder-based projects (projects/<slug>/index)')
 })

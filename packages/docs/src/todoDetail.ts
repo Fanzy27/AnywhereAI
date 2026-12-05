@@ -1,8 +1,10 @@
-// Companion Markdown detail documents for todos: path convention (owner rule: `inbox/tasks/<slug>` or `projects/<id>/<slug>`),
+// Companion Markdown detail documents for todos: path convention (dedicated subdirectories:
+// `inbox/task-details/<slug>`, `projects/<id>/tasks/<slug>`, `<dir>/tasks/<slug>`),
 // inline `[[path|详情]]` wikilink extraction/injection on `- [ ]` lines, and clean two-way Markdown <-> TodoItem detail sync.
 // Pure module (no React, Node-runnable).
 import type { Lang, SourceRef, TodoItem } from './types.ts'
 import { findTags, hash36 } from './mdCore.ts'
+import { projectDirOf } from './docTree.ts'
 
 const DETAIL_LABELS_RE = /^(?:详情|详细|详细说明|详细文档|详情文档|details?)$/i
 const DETAIL_BADGE_RE = /[（(]?\s*\[\[([^\]|\n#]+?)(?:\.md)?(?:#[^\]|\n]*)?\|\s*(详情|详细|详细说明|详细文档|详情文档|[Dd]etails?)\s*\]\]\s*[）)]?/g
@@ -70,13 +72,33 @@ export function injectDetailWikilink(content: string, detailDoc: string | undefi
   return `${head} ${badge} ${tail}`.trim()
 }
 
-/** Owner directory for a todo's detail doc: `inbox/tasks` -> `inbox/tasks`, `projects/alpha` -> `projects/alpha` (capped at 2 segments so MAX_OWNER_DEPTH holds). */
+/**
+ * Dedicated subdirectory for a todo's detail doc (never collides with a document path):
+ * - `inbox/*` / `journal/*` / root docs -> `inbox/task-details`
+ * - `projects/<slug>` or `projects/<slug>/index` or `projects/<slug>/*` -> `projects/<slug>/tasks`
+ * - nested folder-based project `projects/<slug>/sub/index` -> `projects/<slug>/sub/tasks`
+ * - other directories (e.g. `courses/assignments`, `life/routines`) -> `<dir>/tasks`
+ */
 export function todoDetailOwnerDir(todoDocPath: string): string {
   const cleanPath = normDocRef(todoDocPath || 'inbox/tasks')
   const parts = cleanPath.split('/').filter(Boolean)
-  if (parts.length === 0) return 'inbox/tasks'
-  if (parts.length <= 2) return parts.join('/')
-  return parts.slice(0, 2).join('/')
+  if (parts.length === 0) return 'inbox/task-details'
+  const root = parts[0]!
+  if (root === 'inbox' || root === 'journal') return 'inbox/task-details'
+  if (root === 'projects') {
+    if (parts.length === 1) return 'projects/tasks'
+    if (cleanPath.endsWith('/index') && parts.length <= 5) {
+      const dir = projectDirOf(cleanPath)
+      return dir.endsWith('/tasks') ? dir : `${dir}/tasks`
+    }
+    return `${parts.slice(0, 2).join('/')}/tasks`
+  }
+  if (parts.length === 1) return 'inbox/task-details'
+  if (cleanPath.endsWith('/index') && parts.length <= 5) {
+    const dir = projectDirOf(cleanPath)
+    return dir.endsWith('/tasks') ? dir : `${dir}/tasks`
+  }
+  return `${root}/tasks`
 }
 
 /** Deterministic,AGENTS.md-compliant lowercase kebab-case path `<ownerDir>/<slug>` for a todo's detail Markdown document. */

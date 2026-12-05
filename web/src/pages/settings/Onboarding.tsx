@@ -1,11 +1,11 @@
 /**
  * First-run onboarding wizard:
- * - Desktop (`Boolean(window.aaSetup)`): Auto-Local 1-Step First-Run:
+ * - Desktop (`Boolean(window.aaSetup)`): Auto-Local 2-Page Minimalist Flow (Scheme A · 静猫素纸):
  *   - Automatically boots Local Edition (`bridge.startLocal()` -> `checkServer` -> `setHub` -> scan & auto-select local Work Agents)
- *     when no remote hub is connected yet, moving smoothly straight into a clean 1-step setup screen.
- *   - Keeps Model API configuration (`ModelApiForm`) first-class (Chief & Project Keepers cannot reuse Claude Code / Codex CLI logins)
- *     alongside auto-detected local Work Agent checkboxes.
- *   - Includes a quiet secondary footer strip ("连接已有服务端 / 部署 7×24 远程服务器") opening the existing connect/deploy sheets.
+ *     when no remote hub is connected yet.
+ *   - Page 1 (`model`): Frameless Quiet-Cat screen with minimal `ModelApiForm` (featured providers, hidden endpoint/protocol, progressive model disclosure, single CTA + skip).
+ *   - Page 2 (`agents`): Frameless hairline list of detected local Work Agents with toggles, collapsible uninstalled list, rescan, Back + Open Chat.
+ *   - Quiet bottom footer ("连接服务端 · 部署 7×24 服务器") opens the existing connect/deploy sheets.
  *   - Finishing initializes starter docs (if empty), sets `onboardingDone: true, guideDone: false`, and enters `'chat'` directly.
  * - Web (non-desktop): Preserves the Airy Quiet-Cat Landing (`connect`) -> Appearance (`look`) -> Daily & Starter Workspace (`workspace`).
  */
@@ -19,6 +19,7 @@ import {
   HelpCircle,
   Info,
   Link2,
+  Loader2,
   MessageSquare,
   Palette,
   Power,
@@ -27,7 +28,8 @@ import {
   Terminal,
   WifiOff,
 } from 'lucide-react'
-import { AiMark, Check, Copy, Laptop, Plug, RefreshCw, X } from '../../ui/icons'
+import { AiMark, Check, ChevronDown, Copy, Laptop, Plug, RefreshCw, X } from '../../ui/icons'
+import { BrandIcon, brandOfAgent } from '../../ui/brands'
 import { AutoGrowTextarea, Button, Overlay, Pill, ScanCodeButton, Switch, TimeField, cx } from '../../ui'
 import { useBreakpoint, type PageId } from '../../lib/router'
 import { useT } from '../../lib/i18n'
@@ -38,7 +40,9 @@ import { getHub, setHub, HubClient, isApiError, type HubConfig } from '../../lib
 import {
   checkServer,
   initializeDocuments,
+  resolveDesktopModelConfigured,
   setupValue,
+  subscribeDesktopModelConfigured,
   type BootstrapAgentMode,
   type ScanAgent,
   type SetupResult,
@@ -54,11 +58,14 @@ import { errText } from '../../features/live/errors'
 import { docSync } from '../../features/live/docSync'
 import { copyText, readClipboardText } from '../../lib/clipboard'
 import { AgentSetupChat, buildExternalAgentPrompt } from './AgentSetupChat'
+import { formatMigrationReportToast } from '../../lib/migration'
+import { MigrationConflictModal } from '../../features/devices/MigrationConflictModal'
+import { useDesktopRemoteMigration } from '../../features/devices/useDesktopRemoteMigration'
 import { ServerSetupGuide } from './ServerSetupGuide'
 import { ModelApiForm } from './ModelConfiguration'
 import { QuickApiModal } from './QuickApiModal'
 import { SetupAgentModal } from './SetupAgentModal'
-import { AccentSwatchPicker, DAILY_TIME_PRESETS, MobileLayoutPreview, MobileLayoutStylePicker, ThemeModePicker } from './lookControls'
+import { AccentSwatchPicker, DAILY_TIME_PRESETS, LangQuickSwitch, MobileLayoutPreview, MobileLayoutStylePicker, ThemeModePicker } from './lookControls'
 import './settings.css'
 
 const AssistantChat = lazy(() => import('../chat'))
@@ -68,7 +75,7 @@ const INSTALL_ONE_LINER = 'curl -fsSL https://github.com/Fanzy27/AnywhereAI/rele
 export type OnboardingScenario = 'install' | 'connect' | 'local'
 type ConnectMethod = 'code' | 'manual'
 type ActiveSheet = null | 'look' | 'deploy' | 'deploy-ssh' | 'cli' | 'connect' | 'local' | 'guide'
-type SetupStepId = 'ai' | 'look' | 'workspace'
+type SetupStepId = 'model' | 'agents' | 'look' | 'workspace'
 
 const errorCode = (e: unknown) => isApiError(e) ? e.code : e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_SETUP_FAILED'
 const resolveConnectFallbackUrl = (
@@ -97,7 +104,16 @@ const defaultDeviceName = (lang: 'zh' | 'en') => {
   return lang === 'zh' ? '我的电脑' : 'My computer'
 }
 
-export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: string) => void; onPause?: () => void }) {
+export default function Onboarding({
+  go,
+  onPause,
+  initialDesktopStep = 0,
+}: {
+  go: (p: PageId, param?: string) => void
+  onPause?: () => void
+  /** Optional initial step index for desktop 2-page onboarding (0 = Model, 1 = Work Agents). */
+  initialDesktopStep?: 0 | 1
+}) {
   const t = useT()
   const { toast, lang, setLang, theme, setTheme, accent, setAccent } = useStore()
   const p = usePrefs()
@@ -107,11 +123,11 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
   const showMobileLayoutInSetup = !desktop || bp === 'phone'
 
   const setupSteps: SetupStepId[] = useMemo(
-    () => (desktop ? ['ai'] : ['look', 'workspace']),
+    () => (desktop ? ['model', 'agents'] : ['look', 'workspace']),
     [desktop],
   )
   const [stage, setStage] = useState<'connect' | 'setup'>(() => (desktop ? 'setup' : 'connect'))
-  const [setupIdx, setSetupIdx] = useState(0)
+  const [setupIdx, setSetupIdx] = useState<number>(() => (desktop ? initialDesktopStep : 0))
   const safeSetupIdx = Math.min(setupIdx, setupSteps.length - 1)
   const setupStepId: SetupStepId = setupSteps[safeSetupIdx] ?? setupSteps[0]
   const [sheet, setSheet] = useState<ActiveSheet>(null)
@@ -145,11 +161,11 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
   const [modelSummary, setModelSummary] = useState('')
   const [modelSaved, setModelSaved] = useState(false)
   const [modelResult, setModelResult] = useState<number | null>(null)
-  const [modelExpanded, setModelExpanded] = useState(false)
 
   const [agents, setAgents] = useState<ScanAgent[]>([])
   const [scanningAgents, setScanningAgents] = useState(false)
   const [agentsEnabled, setAgentsEnabled] = useState(false)
+  const [missingAgentsOpen, setMissingAgentsOpen] = useState(false)
 
   const [dailyEnabled, setDailyEnabled] = useState(p.setup.dailyEnabled)
   const [dailyTime, setDailyTime] = useState(p.setup.dailyTime || '22:30')
@@ -363,14 +379,28 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     }
   }
   useEffect(() => {
-    if (stage === 'setup' && setupStepId === 'ai' && desktop) void scan()
+    if (stage === 'setup' && desktop && (setupStepId === 'model' || setupStepId === 'agents')) void scan()
   }, [stage, setupStepId, desktop]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const launchAiAssistant = (nextAgentMode: BootstrapAgentMode) => {
+  useEffect(() => {
+    return subscribeDesktopModelConfigured((info) => {
+      if (info.configured) {
+        setModelSaved(true)
+        if (info.model) {
+          const list = info.models?.length ? info.models : [info.model]
+          setModelSummary(list.length > 1 ? `${info.model} (+${list.length - 1})` : info.model)
+        }
+      }
+    })
+  }, [])
+
+  const launchAiAssistant = async (nextAgentMode: BootstrapAgentMode) => {
     setSetupAgentMode(nextAgentMode)
     pendingSetupTargetRef.current = null
     setSheet(null)
-    if (modelSaved) {
+    const ready = await resolveDesktopModelConfigured(bridge, modelSaved)
+    if (ready) {
+      setModelSaved(true)
       setSetupAgentEngine('api')
       setSetupAgentOpen(true)
     } else {
@@ -391,6 +421,18 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     joinInputRef.current?.focus()
   }
 
+  const migration = useDesktopRemoteMigration({
+    bridge,
+    onCompleted: async (res) => {
+      const checked = await checkServer(res.hub)
+      docSync.reset()
+      setHub(checked.hub)
+      setToken(''); setCode(''); setJoinInput('')
+      toast(formatMigrationReportToast(t, res.report), { tone: 'ok' })
+      enterSetupStage('remote', checked, res.url)
+    },
+  })
+
   const connectExisting = () => act(async () => {
     let hub: HubConfig
     let nextRemoteUrl = ''
@@ -406,13 +448,13 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
       if (parsed === null) throw new Error('E_CONNECTION_CODE')
       nextRemoteUrl = parsed.url
       if (bridge) {
-        if (!bridge.joinRemote) throw new Error('E_DESKTOP_REQUIRED')
-        hub = (await setupValue(bridge.joinRemote({
+        await migration.startRemoteConnect({
           url: parsed.url,
           code: parsed.code,
           deviceName: deviceName.trim() || undefined,
           ...(allowInsecureHttp ? { allowInsecureHttp: true } : {}),
-        }))).hub
+        })
+        return
       } else {
         const joined = await exchangeConnectionCode(parsed, { deviceName: deviceName.trim() || undefined, appVersion: '0.1.0' })
         hub = { url: parsed.url, token: joined.clientToken ?? joined.deviceToken }
@@ -422,12 +464,13 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
       if (!candidate.url || !candidate.token) throw new Error('E_VALIDATION')
       nextRemoteUrl = candidate.url
       if (bridge) {
-        hub = (await setupValue(bridge.connectRemote({
+        await migration.startRemoteConnect({
           url: candidate.url,
           clientToken: candidate.token,
           ...(code.trim() ? { pairingCode: code.trim() } : {}),
           ...(allowInsecureHttp ? { allowInsecureHttp: true } : {}),
-        }))).hub
+        })
+        return
       } else {
         hub = candidate
       }
@@ -453,6 +496,10 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     setModelSaved(true)
     setModelSummary(info.models.length > 1 ? `${info.model} (+${info.models.length - 1})` : info.model)
     patch({ modelDeferred: false })
+    if (desktop) {
+      setSetupIdx(1)
+      setError('')
+    }
     if (!bridge) return
     try {
       const status = await setupValue(bridge.status())
@@ -519,23 +566,9 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     go(bp === 'phone' && cur.mobileLayoutStyle === 'roster' ? 'today' : 'chat')
   })
 
-  const proceedFromAi = () => act(async () => {
-    if (bridge && selectedInstalledIds.length > 0 && !agentsEnabled) {
-      await setupValue(bridge.enableAgents({ ids: selectedInstalledIds }))
-      setAgentsEnabled(true)
-      patch({ agentsDeferred: false })
-    } else if (!selectedInstalledIds.length) {
-      patch({ agentsDeferred: true })
-    }
+  const skipModelStep = () => {
     if (!modelSaved && modelResult === null) patch({ modelDeferred: true })
-    setSetupIdx((i) => Math.min(i + 1, setupSteps.length - 1))
-    setError('')
-  })
-
-  const skipAi = () => {
-    if (!modelSaved && modelResult === null) patch({ modelDeferred: true })
-    if (!agentsEnabled) patch({ agentsDeferred: true })
-    setSetupIdx((i) => Math.min(i + 1, setupSteps.length - 1))
+    setSetupIdx(1)
     setError('')
   }
 
@@ -584,13 +617,16 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
         ))
     : ''
 
-  const showModelForm = modelExpanded || !modelSaved
-
   const setupStepMeta: Record<SetupStepId, { label: string; title: string; sub: string }> = {
-    ai: {
-      label: 'first.step.ai',
-      title: 'first.quickSetup.title',
-      sub: mode === 'remote' ? 'first.quickSetup.subRemote' : 'first.quickSetup.sub',
+    model: {
+      label: 'first.minimal.stepModel',
+      title: 'first.minimal.modelTitle',
+      sub: '',
+    },
+    agents: {
+      label: 'first.minimal.stepAgents',
+      title: 'first.minimal.agentsTitle',
+      sub: '',
     },
     look: {
       label: 'first.step.look',
@@ -604,8 +640,10 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     },
   }
 
+  const isDesktopMinimal = !paused && stage === 'setup' && desktop
+
   return (
-    <div className={cx('onb', stage === 'connect' && !paused && 'is-landing')} ref={root} role="dialog" aria-modal="true" aria-label={t('onboarding.title')}>
+    <div className={cx('onb', stage === 'connect' && !paused && 'is-landing', isDesktopMinimal && 'is-desktop-minimal')} ref={root} role="dialog" aria-modal="true" aria-label={t('onboarding.title')}>
       {/* ================= PAUSED STATE ================= */}
       {paused && (
         <main className="onb-main">
@@ -633,6 +671,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
         <div className="desktop-onb-shell">
           <header className="desktop-onb-top">
             <div className="mobile-top-actions">
+              <LangQuickSwitch value={lang} onChange={setLang} disabled={busy} variant="pill" />
               <button
                 type="button"
                 className="mobile-util-pill"
@@ -774,21 +813,317 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
         </div>
       )}
 
-      {/* ================= STAGE 2: CALM MULTI-STEP POST-CONNECT SETUP ================= */}
-      {!paused && stage === 'setup' && (
+      {/* ================= STAGE 2A: DESKTOP MINIMAL 2-PAGE SETUP (SCHEME A) ================= */}
+      {!paused && stage === 'setup' && desktop && (
+        <div className="onb-min-shell" data-testid="desktop-quick-setup">
+          <header className="onb-min-top">
+            <div className="onb-min-top-left">
+              {connection ? (
+                <span className="onb-min-status">
+                  <span className="dot dot-ok" aria-hidden />
+                  <span>{mode === 'local' ? t('first.minimal.localBadge') : connectionBadgeLabel}</span>
+                </span>
+              ) : localBootState === 'starting' ? (
+                <span className="onb-min-status">
+                  <Loader2 size={12} className="spin" aria-hidden />
+                  <span>{t('first.minimal.localStarting')}</span>
+                </span>
+              ) : localBootState === 'error' ? (
+                <span className="onb-min-status is-err">
+                  <span className="dot dot-danger" aria-hidden />
+                  <span>{t('first.minimal.localError')}</span>
+                </span>
+              ) : (
+                <span className="onb-min-status">
+                  <span className="dot dot-ok" aria-hidden />
+                  <span>{t('first.minimal.localBadge')}</span>
+                </span>
+              )}
+            </div>
+
+            <nav className="onb-min-steps" aria-label={t('onboarding.step', { n: safeSetupIdx + 1, m: setupSteps.length })}>
+              <button
+                type="button"
+                disabled={busy}
+                className={cx('onb-min-step', setupStepId === 'model' && 'is-active', setupStepId === 'agents' && modelSaved && 'is-done')}
+                onClick={() => { setSetupIdx(0); setError('') }}
+              >
+                <span className="onb-min-step-num">
+                  {setupStepId === 'agents' && modelSaved ? <Check size={10} strokeWidth={2.8} aria-hidden /> : '1'}
+                </span>
+                <span>{t('first.minimal.stepModel')}</span>
+              </button>
+              <span className="onb-min-step-line" aria-hidden />
+              <button
+                type="button"
+                disabled={busy}
+                className={cx('onb-min-step', setupStepId === 'agents' && 'is-active')}
+                onClick={() => { setSetupIdx(1); setError('') }}
+              >
+                <span className="onb-min-step-num">2</span>
+                <span>{t('first.minimal.stepAgents')}</span>
+              </button>
+            </nav>
+
+            <div className="onb-min-top-right">
+              <LangQuickSwitch value={lang} onChange={setLang} disabled={busy} variant="minimal" />
+              <button
+                type="button"
+                className="onb-min-top-btn is-icon"
+                disabled={busy}
+                aria-label={t('mobileSetup.lookTitle')}
+                title={t('mobileSetup.look')}
+                onClick={() => setSheet('look')}
+              >
+                <Palette size={14} strokeWidth={1.85} aria-hidden />
+              </button>
+              <button
+                type="button"
+                className="onb-min-top-btn"
+                disabled={busy}
+                onClick={handleCloseOrPause}
+              >
+                {p.onboardingDone && <X size={13} strokeWidth={2} aria-hidden />}
+                <span>{t(p.onboardingDone ? 'first.close' : 'first.minimal.later')}</span>
+              </button>
+            </div>
+          </header>
+
+          <main className="onb-min-main">
+            <div className="onb-min-col">
+              {localBootState === 'error' && !connection && (
+                <div className="onb-min-alert" role="alert">
+                  <span>{humanError(localBootError || 'E_SETUP_FAILED')}</span>
+                  <Button size="sm" variant="secondary" disabled={busy} onClick={() => void startAutoLocal().catch(() => undefined)}>
+                    {t('first.quickSetup.retryLocal')}
+                  </Button>
+                </div>
+              )}
+
+              {/* ---------- Page 1: Model API ---------- */}
+              {setupStepId === 'model' && (
+                <section className="onb-min-page" aria-labelledby="onb-h" data-testid="onb-model-api-card">
+                  <div className="onb-min-hero">
+                    <div className="onb-min-cat" aria-hidden>
+                      <span className="onb-min-cat-halo" />
+                      <AiMark size={27} />
+                    </div>
+                    <h1 id="onb-h" ref={head} tabIndex={-1} className="onb-min-title">
+                      {t('first.minimal.modelTitle')}
+                    </h1>
+                  </div>
+
+                  <ModelApiForm
+                    minimal
+                    idPrefix="setup-api"
+                    disabled={busy}
+                    onStatusLoaded={(s) => {
+                      if (s.configured) {
+                        setModelSaved(true)
+                        setModelSummary(s.models.length > 1 ? `${s.model} (+${s.models.length - 1})` : s.model)
+                      }
+                    }}
+                    onConfigured={handleModelConfigured}
+                    onSkip={skipModelStep}
+                  />
+                </section>
+              )}
+
+              {/* ---------- Page 2: Local Work Agents ---------- */}
+              {setupStepId === 'agents' && (
+                <section className="onb-min-page" aria-labelledby="onb-h" data-testid="onb-local-agents-card">
+                  <div className="onb-min-hero">
+                    {modelSaved && modelSummary ? (
+                      <button
+                        type="button"
+                        className="onb-min-model-pill"
+                        onClick={() => { setSetupIdx(0); setError('') }}
+                      >
+                        <Check size={12} aria-hidden />
+                        <code>{modelSummary}</code>
+                      </button>
+                    ) : (
+                      <div className="onb-min-cat" aria-hidden>
+                        <span className="onb-min-cat-halo" />
+                        <AiMark size={27} />
+                      </div>
+                    )}
+                    <h1 id="onb-h" ref={head} tabIndex={-1} className="onb-min-title">
+                      {t('first.minimal.agentsTitle')}
+                    </h1>
+                  </div>
+
+                  <div className="onb-min-agents-wrap">
+                    <div className="onb-min-agents-list">
+                      {scanningAgents && agents.length === 0 ? (
+                        <div className="onb-min-agents-empty" role="status">
+                          <span className="onb-min-scanning">
+                            <Loader2 size={13} className="spin" aria-hidden />
+                            <span>{t('first.minimal.scanning')}</span>
+                          </span>
+                        </div>
+                      ) : installedAgents.length > 0 ? (
+                        installedAgents.map((a) => {
+                          const checked = p.setup.selectedAgents.includes(a.id)
+                          const brand = brandOfAgent(a)
+                          return (
+                            <div key={a.id} className="onb-min-agent-row">
+                              <div className="onb-min-agent-left">
+                                <span className="onb-min-agent-ic" aria-hidden>
+                                  {brand ? <BrandIcon brand={brand} variant="mono" size={16} /> : <Terminal size={15} />}
+                                </span>
+                                <div className="onb-min-agent-meta">
+                                  <span className="onb-min-agent-name">{a.name}</span>
+                                  {a.version && <span className="onb-min-agent-ver">{a.version}</span>}
+                                </div>
+                              </div>
+                              <Switch
+                                checked={checked}
+                                label={a.name}
+                                onChange={(next) => {
+                                  if (busy) return
+                                  setAgentsEnabled(false)
+                                  patch({
+                                    selectedAgents: next
+                                      ? [...new Set([...p.setup.selectedAgents, a.id])]
+                                      : p.setup.selectedAgents.filter((id) => id !== a.id),
+                                  })
+                                }}
+                              />
+                            </div>
+                          )
+                        })
+                      ) : (
+                        <div className="onb-min-agents-empty">
+                          <span>{t('first.minimal.noAgents')}</span>
+                          <button
+                            type="button"
+                            className="model-min-link is-strong"
+                            disabled={busy || scanningAgents}
+                            onClick={() => void scan(true)}
+                          >
+                            {scanningAgents ? <Loader2 size={12} className="spin" aria-hidden /> : <RefreshCw size={12} aria-hidden />}
+                            <span>{t('first.agents.scan')}</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {(missingAgents.length > 0 || installedAgents.length > 0) && (
+                      <div className="onb-min-agents-util">
+                        {missingAgents.length > 0 ? (
+                          <button
+                            type="button"
+                            className="model-min-link"
+                            aria-expanded={missingAgentsOpen}
+                            onClick={() => setMissingAgentsOpen((v) => !v)}
+                          >
+                            <span>{t('first.minimal.notInstalledCount', { n: missingAgents.length })}</span>
+                            <ChevronDown size={11.5} className={cx('model-min-chev', missingAgentsOpen && 'is-open')} aria-hidden />
+                          </button>
+                        ) : <span />}
+
+                        {installedAgents.length > 0 && (
+                          <button
+                            type="button"
+                            className="model-min-link"
+                            disabled={busy || scanningAgents}
+                            onClick={() => void scan(true)}
+                          >
+                            {scanningAgents ? <Loader2 size={12} className="spin" aria-hidden /> : <RefreshCw size={12} aria-hidden />}
+                            <span>{t('first.agents.scan')}</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {missingAgentsOpen && missingAgents.length > 0 && (
+                      <div className="onb-min-missing">
+                        {missingAgents.map((a) => {
+                          const brand = brandOfAgent(a)
+                          return (
+                            <span key={a.id} className="onb-min-missing-chip">
+                              {brand ? <BrandIcon brand={brand} variant="mono" size={12} /> : <Terminal size={12} aria-hidden />}
+                              <span>{a.name}</span>
+                            </span>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {error && <p className="onb-result is-bad model-min-err" role="alert">{humanError(error)}</p>}
+
+                  <div className="onb-min-agent-actions">
+                    <Button
+                      variant="secondary"
+                      size="lg"
+                      icon={ArrowLeft}
+                      className="onb-min-back-btn"
+                      disabled={busy}
+                      onClick={() => { setSetupIdx(0); setError('') }}
+                    >
+                      {t('onboarding.back')}
+                    </Button>
+                    <Button
+                      variant="primary"
+                      size="lg"
+                      className="model-min-submit grow"
+                      data-testid="onb-enter-chat"
+                      disabled={busy}
+                      onClick={() => void finishAndEnter()}
+                    >
+                      {busy ? (
+                        <>
+                          <Loader2 size={15} className="spin" aria-hidden />
+                          <span>{t('first.busy')}</span>
+                        </>
+                      ) : (
+                        <>
+                          <span>{t('first.minimal.enterChat')}</span>
+                          <ArrowRight size={15} aria-hidden />
+                        </>
+                      )}
+                    </Button>
+                  </div>
+                </section>
+              )}
+            </div>
+          </main>
+
+          <footer className="onb-min-foot" data-testid="onb-remote-footer">
+            <button
+              type="button"
+              className="model-min-link"
+              disabled={busy}
+              onClick={() => { setError(''); setSheet('connect') }}
+            >
+              {t('first.minimal.connectLink')}
+            </button>
+            <span className="onb-min-foot-dot" aria-hidden>·</span>
+            <button
+              type="button"
+              className="model-min-link"
+              disabled={busy}
+              onClick={() => { setError(''); setSheet('deploy') }}
+            >
+              {t('first.minimal.deployLink')}
+            </button>
+          </footer>
+        </div>
+      )}
+
+      {/* ================= STAGE 2B: WEB MULTI-STEP POST-CONNECT SETUP ================= */}
+      {!paused && stage === 'setup' && !desktop && (
         <>
           <div className="onb-top-bar">
             <header className="onb-top">
               <div className="row gap-2" style={{ alignItems: 'center' }}>
                 <span className="onb-brand-mark" aria-hidden><AiMark size={15} strokeWidth={2} /></span>
                 <strong className="onb-brand">AnywhereAI</strong>
-                {connection ? (
+                {connection && (
                   <Pill tone="ok">{mode === 'local' ? t('first.quickSetup.localReady') : connectionBadgeLabel}</Pill>
-                ) : desktop && localBootState === 'starting' ? (
-                  <Pill>{t('first.quickSetup.localStarting')}</Pill>
-                ) : desktop && localBootState === 'error' ? (
-                  <Pill tone="danger">{t('first.quickSetup.localError')}</Pill>
-                ) : null}
+                )}
               </div>
 
               {setupSteps.length > 1 && (
@@ -813,18 +1148,14 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
               )}
 
               <div className="row gap-2" style={{ alignItems: 'center' }}>
-                {(!showMobileLayoutInSetup || desktop) && (
+                {!showMobileLayoutInSetup && (
                   <Button variant="ghost" size="sm" icon={Palette} disabled={busy} onClick={() => setSheet('look')}>
                     {t('mobileSetup.look')}
                   </Button>
                 )}
-                {desktop ? (
-                  <Button variant="ghost" size="sm" icon={HelpCircle} disabled={busy} aria-label={t('first.landing.helpAria')} onClick={() => setSheet('guide')} />
-                ) : (
-                  <Button variant="ghost" size="sm" disabled={busy} onClick={() => { setStage('connect'); setError('') }}>
-                    {t('first.setup.switchServer')}
-                  </Button>
-                )}
+                <Button variant="ghost" size="sm" disabled={busy} onClick={() => { setStage('connect'); setError('') }}>
+                  {t('first.setup.switchServer')}
+                </Button>
                 <Button variant="ghost" size="sm" icon={p.onboardingDone ? X : undefined} disabled={busy} onClick={handleCloseOrPause}>
                   {t(p.onboardingDone ? 'first.close' : 'first.pause')}
                 </Button>
@@ -842,124 +1173,6 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                       <p className="muted onb-sub">{t(setupStepMeta[setupStepId].sub)}</p>
                     </div>
                   </div>
-
-                  {/* ---------- Desktop 1-Step Auto-Local Setup: Model API + Local Work Agents ---------- */}
-                  {setupStepId === 'ai' && desktop && (
-                    <div className="stack gap-4" data-testid="desktop-quick-setup">
-                      {localBootState === 'error' && !connection && (
-                        <div className="onb-info-callout" role="alert">
-                          <Info size={15} aria-hidden />
-                          <div className="row between gap-2 wrap grow" style={{ alignItems: 'center' }}>
-                            <span className="settings-hint">
-                              {humanError(localBootError || 'E_SETUP_FAILED')}
-                            </span>
-                            <Button size="sm" variant="secondary" disabled={busy} onClick={() => void startAutoLocal().catch(() => undefined)}>
-                              {t('first.quickSetup.retryLocal')}
-                            </Button>
-                          </div>
-                        </div>
-                      )}
-
-                      {/* Model API card (first-class — cannot reuse Claude Code / Codex CLI logins) */}
-                      <div className="onb-server-card stack gap-3" data-testid="onb-model-api-card">
-                        <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
-                          <div className="stack gap-1 grow">
-                            <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
-                              <strong>{t('first.model.title')}</strong>
-                              {modelSaved && <Pill tone="ok">{modelSummary || t('settings.prov.status.ok')}</Pill>}
-                            </div>
-                            <span className="settings-hint">
-                              {t(mode === 'remote' ? 'first.ai.modelSubRemote' : 'first.quickSetup.apiRequiredNote')}
-                            </span>
-                          </div>
-                          {modelSaved ? (
-                            <Button size="sm" variant="ghost" onClick={() => setModelExpanded((v) => !v)}>
-                              {t(modelExpanded ? 'first.ai.collapse' : 'first.ai.editModel')}
-                            </Button>
-                          ) : !showModelForm ? (
-                            <Button size="sm" variant="secondary" onClick={() => setModelExpanded(true)}>
-                              {t('first.ai.expandModel')}
-                            </Button>
-                          ) : null}
-                        </div>
-
-                        {showModelForm && (
-                          <ModelApiForm
-                            idPrefix="setup-api"
-                            submitVariant="secondary"
-                            onStatusLoaded={(s) => {
-                              if (s.configured) {
-                                setModelSaved(true)
-                                setModelSummary(s.models.length > 1 ? `${s.model} (+${s.models.length - 1})` : s.model)
-                              }
-                            }}
-                            onConfigured={handleModelConfigured}
-                          />
-                        )}
-                      </div>
-
-                      {/* Scanned local CLI tools */}
-                      <div className="onb-server-card stack gap-3" data-testid="onb-local-agents-card">
-                        <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
-                          <div className="stack gap-1">
-                            <strong>{t('first.agents.title')}</strong>
-                            <span className="settings-hint">{t('first.ai.agentsSub')}</span>
-                          </div>
-                          <Button size="sm" variant="ghost" icon={RefreshCw} disabled={busy || scanningAgents} onClick={() => void scan(true)}>
-                            {t('first.agents.scan')}
-                          </Button>
-                        </div>
-
-                        {scanningAgents && agents.length === 0 ? (
-                          <p className="settings-hint">{t('common.loading')}</p>
-                        ) : installedAgents.length > 0 ? (
-                          <div className="onb-packs">
-                            {installedAgents.map((a) => (
-                              <label key={a.id} className={cx('onb-agent', p.setup.selectedAgents.includes(a.id) && 'is-on')}>
-                                <input
-                                  type="checkbox"
-                                  disabled={busy}
-                                  checked={p.setup.selectedAgents.includes(a.id)}
-                                  onChange={(e) => {
-                                    setAgentsEnabled(false)
-                                    patch({ selectedAgents: e.target.checked ? [...p.setup.selectedAgents, a.id] : p.setup.selectedAgents.filter((id) => id !== a.id) })
-                                  }}
-                                />
-                                <span className="grow stack">
-                                  <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
-                                    <strong>{a.name}</strong>
-                                    <Pill tone="ok">{a.version || t('first.agents.detected')}</Pill>
-                                  </span>
-                                  {a.path && <code>{a.path}</code>}
-                                </span>
-                              </label>
-                            ))}
-                          </div>
-                        ) : (
-                          <p className="settings-hint">{t('first.ai.noCliFound')}</p>
-                        )}
-
-                        {selectedInstalledIds.length > 0 && (
-                          <p className="settings-hint">
-                            {agentsEnabled
-                              ? t('first.agents.connected', { n: selectedInstalledIds.length })
-                              : t('first.ai.autoEnableHint', { n: selectedInstalledIds.length })}
-                          </p>
-                        )}
-
-                        {missingAgents.length > 0 && (
-                          <details className="agent-setup-help">
-                            <summary className="settings-hint">{t('first.ai.otherClis', { n: missingAgents.length })}</summary>
-                            <div className="onb-missing-list">
-                              {missingAgents.map((a) => (
-                                <span key={a.id} className="onb-missing-chip">{a.name} · {t('first.agents.install')}</span>
-                              ))}
-                            </div>
-                          </details>
-                        )}
-                      </div>
-                    </div>
-                  )}
 
                   {/* ---------- Setup Step 2: Appearance & Language ---------- */}
                   {setupStepId === 'look' && (
@@ -1138,97 +1351,37 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
               </div>
 
               <footer className="onb-foot">
-                {desktop && setupStepId === 'ai' ? (
-                  <>
-                    <Button
-                      key="desktop-enter"
-                      variant="primary"
-                      size="lg"
-                      className="onb-main-btn"
-                      data-testid="onb-enter-chat"
-                      disabled={busy}
-                      onClick={() => void finishAndEnter()}
-                    >
-                      {t(busy ? 'first.busy' : 'first.quickSetup.enterBtn')}
+                <Button
+                  key={setupStepId}
+                  variant="primary"
+                  size="lg"
+                  className="onb-main-btn"
+                  disabled={busy || (setupStepId === 'workspace' && !connection)}
+                  onClick={() => {
+                    if (setupStepId === 'workspace') { void finishAndEnter(); return }
+                    setSetupIdx(Math.min(safeSetupIdx + 1, setupSteps.length - 1))
+                    setError('')
+                  }}
+                >
+                  {t(
+                    busy
+                      ? 'first.busy'
+                      : setupStepId === 'workspace'
+                        ? 'first.personalize.saveEnter'
+                        : 'onboarding.next',
+                  )}
+                </Button>
+                <div className="onb-sec">
+                  {safeSetupIdx > 0 ? (
+                    <Button variant="ghost" size="lg" icon={ArrowLeft} disabled={busy} onClick={() => { setSetupIdx(Math.max(0, safeSetupIdx - 1)); setError('') }}>
+                      {t('onboarding.back')}
                     </Button>
-                    {!modelSaved && modelResult === null && (
-                      <div className="onb-sec" style={{ justifyContent: 'center' }}>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={busy}
-                          onClick={() => void finishAndEnter({ deferModel: true })}
-                        >
-                          {t('first.quickSetup.skipEnter')}
-                        </Button>
-                      </div>
-                    )}
-                    <div className="onb-remote-footer" data-testid="onb-remote-footer">
-                      <span className="settings-hint">{t('first.quickSetup.remoteFooterLabel')}</span>
-                      <div className="onb-remote-links">
-                        <button
-                          type="button"
-                          className="onb-remote-link"
-                          disabled={busy}
-                          onClick={() => { setError(''); setSheet('connect') }}
-                        >
-                          <Link2 size={13} aria-hidden />
-                          <span>{t('first.quickSetup.connectLink')}</span>
-                        </button>
-                        <span className="onb-remote-sep" aria-hidden>·</span>
-                        <button
-                          type="button"
-                          className="onb-remote-link"
-                          disabled={busy}
-                          onClick={() => { setError(''); setSheet('deploy') }}
-                        >
-                          <ServerCog size={13} aria-hidden />
-                          <span>{t('first.quickSetup.deployLink')}</span>
-                        </button>
-                      </div>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <Button
-                      key={setupStepId}
-                      variant="primary"
-                      size="lg"
-                      className="onb-main-btn"
-                      disabled={busy || (setupStepId === 'workspace' && !connection)}
-                      onClick={() => {
-                        if (setupStepId === 'ai') { void proceedFromAi(); return }
-                        if (setupStepId === 'workspace') { void finishAndEnter(); return }
-                        setSetupIdx(Math.min(safeSetupIdx + 1, setupSteps.length - 1))
-                        setError('')
-                      }}
-                    >
-                      {t(
-                        busy
-                          ? 'first.busy'
-                          : setupStepId === 'workspace'
-                            ? 'first.personalize.saveEnter'
-                            : 'onboarding.next',
-                      )}
+                  ) : (
+                    <Button variant="ghost" size="lg" icon={ArrowLeft} disabled={busy} onClick={() => { setStage('connect'); setError('') }}>
+                      {t('first.setup.backConnect')}
                     </Button>
-                    <div className="onb-sec">
-                      {safeSetupIdx > 0 ? (
-                        <Button variant="ghost" size="lg" icon={ArrowLeft} disabled={busy} onClick={() => { setSetupIdx(Math.max(0, safeSetupIdx - 1)); setError('') }}>
-                          {t('onboarding.back')}
-                        </Button>
-                      ) : (
-                        <Button variant="ghost" size="lg" icon={ArrowLeft} disabled={busy} onClick={() => { setStage('connect'); setError('') }}>
-                          {t('first.setup.backConnect')}
-                        </Button>
-                      )}
-                      {setupStepId === 'ai' && (
-                        <Button variant="ghost" disabled={busy} onClick={skipAi}>
-                          {t('onboarding.later')}
-                        </Button>
-                      )}
-                    </div>
-                  </>
-                )}
+                  )}
+                </div>
               </footer>
             </div>
           </main>
@@ -1695,6 +1848,15 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
           </Suspense>
         </section>
       )}
+      <MigrationConflictModal
+        open={migration.open}
+        inspection={migration.inspection}
+        busy={migration.busy}
+        progress={migration.progress}
+        error={migration.error}
+        onConfirm={migration.confirmPlan}
+        onCancel={migration.cancel}
+      />
     </div>
   )
 }

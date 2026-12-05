@@ -125,6 +125,7 @@ test('every pack includes life/ category and scope="missing" non-destructively b
   delete existing['life/routines']
   delete existing['journal/2026/11/2026-11-18']
   delete existing['projects/first-paper']
+  delete existing['projects/first-paper/index']
   delete existing['projects/first-paper/log']
   delete existing['projects/first-paper/decisions']
   existing['journal/2026/11/2026-11-29'] = '---\ntype: daily\ncreated: 2026-11-29\n---\n# 2026-11-29\n\n## 今日重点\n- real\n\n## 记录\nreal\n'

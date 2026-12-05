@@ -40,7 +40,6 @@ import {
   buildQuickPushNode,
   buildQuickPushPython,
   buildSourceConfigJson,
-  buildWeflowCliCommand,
   canResumeSourceScope,
   canSaveMonitoringScope,
   customSourcesDocUrl,
@@ -558,7 +557,6 @@ function SourceDetails({
       telegram_bot: { botToken: trimmed },
       slack_socket: { botToken: trimmed },
       discord_bot: { botToken: trimmed },
-      wechat_weflow: { apiToken: trimmed },
     }
     const patchSecret = secretMap[source.provider ?? '']
     if (!patchSecret) return
@@ -659,7 +657,7 @@ function SourceDetails({
   const canSync = placement === 'cloud' || placement === 'local_device'
   const supportsSecretUpdate = Boolean(
     source.provider &&
-      ['feishu_app', 'imap', 'telegram_bot', 'slack_socket', 'discord_bot', 'wechat_weflow'].includes(source.provider),
+      ['feishu_app', 'imap', 'telegram_bot', 'slack_socket', 'discord_bot'].includes(source.provider),
   )
 
   return (
@@ -990,17 +988,17 @@ function SourceDetails({
           {placement === 'local_device' && (
             <div className="sources-panel-card">
               <div className="sources-field" style={{ margin: 0 }}>
-                <span>{t('sources.weflow.deviceLabel')}</span>
+                <span>{t('sources.device.label')}</span>
                 <SelectField
                   value={selectedDeviceId}
-                  ariaLabel={t('sources.weflow.deviceLabel')}
-                  sheetTitle={t('sources.weflow.deviceLabel')}
+                  ariaLabel={t('sources.device.label')}
+                  sheetTitle={t('sources.device.label')}
                   options={[
                     { value: '', label: '—' },
                     ...devices.map((d) => ({
                       value: d.id,
                       label: d.name,
-                      meta: t(d.online ? 'sources.weflow.deviceOnline' : 'sources.weflow.deviceOffline'),
+                      meta: t(d.online ? 'sources.device.online' : 'sources.device.offline'),
                     })),
                   ]}
                   onChange={(nextDev) => {
@@ -1012,10 +1010,6 @@ function SourceDetails({
                   }}
                 />
               </div>
-              <details className="sources-collapse">
-                <summary>{t('sources.weflow.cliFallbackTitle')}</summary>
-                <code className="sources-cmd">{t('sources.weflow.cliFallbackCmd')}</code>
-              </details>
             </div>
           )}
 
@@ -1556,12 +1550,7 @@ function CredentialDialog({
           ))}
         </div>
         <pre className="sources-token">{activeSnippet}</pre>
-        {snippetTab === 'config' && value.source.kind === 'wechat' ? (
-          <div className="sources-weflow-cli-hint">
-            <p className="sources-calm-note">{t('sources.custom.weflowHint')}</p>
-            <code className="sources-cmd">{buildWeflowCliCommand()}</code>
-          </div>
-        ) : snippetTab === 'config' ? (
+        {snippetTab === 'config' ? (
           <div className="sources-weflow-cli-hint">
             <p className="sources-calm-note">{t('sources.custom.folderHint')}</p>
             <code className="sources-cmd">{buildFolderBridgeCommand('./anywhereai-source.json', value.source.kind)}</code>

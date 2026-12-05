@@ -1,7 +1,6 @@
 /**
  * End-to-end integration tests for all 6 cloud connectors (WeChat ClawBot, Feishu, IMAP/Gmail,
- * Telegram, Slack, Discord) + WeFlow local-device dual-placement sync (real DeviceNode WS + PG16).
- * Uses local mock protocol servers only; no external network or real user accounts.
+ * Telegram, Slack, Discord) using local mock protocol servers only; no external network or real user accounts.
  */
 import { before, after, test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -11,13 +10,9 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WebSocketServer } from 'ws'
-import { makeEnv, stopShared, TestDevice, nodeHello, type Env } from './helpers.ts'
+import { makeEnv, stopShared, type Env } from './helpers.ts'
 import { encodeFeishuFrame, decodeFeishuFrame } from '../src/sources/connectors/feishu.ts'
 import { decodeImapUtf7, decodeRfc2047, parseRfc822 } from '../src/sources/connectors/imap.ts'
-import { probeWeFlow, syncWeFlow } from '../../../node/src/sources/weflow.ts'
-import { LocalSourceManager } from '../../../node/src/sources/manager.ts'
-// @ts-ignore standalone ESM bridge
-import { runWeFlowSyncCycle } from '../../../bridges/weflow-bridge.mjs'
 
 let env: Env
 let temp: string
@@ -59,8 +54,8 @@ test('provider capability catalogue exposes non-callback cloud options, dual WeC
   const wechat = platforms.find((p) => p.kind === 'wechat')
   assert.ok(wechat)
   assert.ok(wechat.providers.some((p) => p.id === 'wechat_clawbot' && p.placement === 'cloud'))
-  assert.ok(wechat.providers.some((p) => p.id === 'wechat_weflow' && p.placement === 'local_device'))
   assert.ok(wechat.providers.some((p) => p.id === 'external_bridge' && p.placement === 'bridge'))
+  assert.equal(wechat.providers.some((p) => p.id === 'wechat_weflow'), false, 'dedicated WeFlow provider must not be advertised')
   for (const k of ['feishu', 'email', 'telegram', 'slack', 'discord']) {
     assert.ok(platforms.some((p) => p.kind === k), `missing platform ${k}`)
   }
@@ -828,123 +823,3 @@ test('Telegram, Slack Socket Mode, and Discord Gateway connectors ingest real-ti
   }
 })
 
-test('WeFlow local-device dual placement: probe, live watch push, device_offline state, reconnect catch-up & standalone CLI bridge', async () => {
-  const nowSec = Math.floor(Date.now() / 1000)
-  const wfMessages: Array<Record<string, unknown>> = [
-    { serverId: '5001', createTime: nowSec - 120, isSend: false, senderName: 'Wei', parsedContent: 'Initial WeFlow message' },
-  ]
-  const wf = await listenHttp((req, res) => {
-    if (req.headers.authorization !== 'Bearer wf_local_tok') {
-      res.writeHead(401)
-      res.end()
-      return
-    }
-    const u = new URL(req.url || '/', 'http://127.0.0.1')
-    if (u.pathname === '/api/v1/health') {
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ status: 'ok', version: '2.0.1' }))
-    } else if (u.pathname === '/api/v1/sessions') {
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ sessions: [{ talker: 'team@chatroom', displayName: 'Team Group', isGroup: true }] }))
-    } else if (u.pathname === '/api/v1/messages') {
-      const start = Number(u.searchParams.get('start') || 0)
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ messages: wfMessages.filter((m) => Number(m.createTime) >= start) }))
-    } else if (u.pathname === '/api/v1/push/messages') {
-      res.writeHead(404)
-      res.end()
-    } else {
-      res.writeHead(404)
-      res.end()
-    }
-  })
-
-  const paired = await env.pairDevice('macbook-weflow', 'device', 'full')
-  const wireLocalDevice = async () => {
-    const dev = new TestDevice(env, paired.token, 'macbook-weflow')
-    let online = true
-    const localMgr = new LocalSourceManager({
-      isOnline: () => online,
-      push: (params) => dev.rpc('core.source.push', params),
-    })
-    dev.handlers.set('node.source.probe', (p) => probeWeFlow(p.config, p.secret))
-    dev.handlers.set('node.source.sync', (p) => syncWeFlow(p))
-    dev.handlers.set('node.source.watch', (p) => ({ watching: localMgr.setWatches(p.sources) }))
-    await dev.connect()
-    return {
-      dev,
-      stop: () => { online = false; localMgr.stop(); dev.close() },
-    }
-  }
-
-  let conn = await wireLocalDevice()
-  try {
-    // 1) Probe local WeFlow via Hub -> Device WS
-    const probe = await env.http('POST', '/api/v1/sources/connectors/test', {
-      body: {
-        provider: 'wechat_weflow',
-        deviceId: paired.deviceId,
-        config: { baseUrl: wf.url },
-        secret: { apiToken: 'wf_local_tok' },
-      },
-    })
-    assert.equal(probe.status, 200)
-    assert.equal(probe.body.ok, true)
-    assert.equal(probe.body.subjects[0].id, 'wechat:group:team@chatroom')
-
-    // 2) Create local_device WeFlow source -> Core pushes `node.source.watch` -> Device pulls & pushes via `core.source.push`
-    const created = await env.http('POST', '/api/v1/sources', {
-      body: {
-        kind: 'wechat',
-        name: 'WeFlow Local',
-        connectionMode: 'local_device',
-        placement: 'local_device',
-        provider: 'wechat_weflow',
-        deviceId: paired.deviceId,
-        connectorConfig: { baseUrl: wf.url, initialLookbackHours: 24 * 30, disableSse: true, pollIntervalMs: 60_000 },
-        connectorSecret: { apiToken: 'wf_local_tok' },
-        monitoring: {
-          mode: 'selected',
-          targets: [{ id: 'wechat:group:team@chatroom', kind: 'group', label: 'Team Group', enabled: true, note: '' }],
-        },
-      },
-    })
-    assert.equal(created.status, 201)
-    const srcId = created.body.source.id as string
-    const sourceToken = created.body.token as string
-
-    await waitFor(async () => (await env.http('GET', `/api/v1/sources/${srcId}/events`)).body.events.length === 1)
-
-    // 3) Device goes offline -> source state cleanly shows `device_offline` (not error!)
-    conn.stop()
-    await waitFor(async () => {
-      const list = await env.http('GET', '/api/v1/sources')
-      const s = list.body.sources.find((x: { id: string }) => x.id === srcId)
-      return s?.state === 'device_offline' && s?.deviceOnline === false
-    })
-
-    // 4) New message arrives while device is offline -> device reconnects -> Hub auto-pushes watch -> automatic catch-up!
-    wfMessages.push({ serverId: '5002', createTime: nowSec - 30, isSend: false, senderName: 'Wei', parsedContent: 'Message sent while Mac slept' })
-    conn = await wireLocalDevice()
-    await waitFor(async () => (await env.http('GET', `/api/v1/sources/${srcId}/events`)).body.events.length === 2)
-    const evs = await env.http('GET', `/api/v1/sources/${srcId}/events`)
-    assert.ok(evs.body.events.some((e: { text: string }) => e.text === 'Message sent while Mac slept'))
-
-    // 5) Standalone CLI bridge (`bridges/weflow-bridge.mjs`) also works against standard `/api/v1/ingest/*`
-    wfMessages.push({ serverId: '5003', createTime: nowSec + 5, isSend: true, parsedContent: 'Synced by standalone CLI bridge' })
-    const bridgeRes = await runWeFlowSyncCycle({
-      baseUrl: env.base,
-      sourceToken,
-      weflowUrl: wf.url,
-      weflowToken: 'wf_local_tok',
-      cursors: { 'wechat:group:team@chatroom': String(nowSec) },
-    })
-    assert.equal(bridgeRes.accepted, 1)
-
-    await env.http('DELETE', `/api/v1/sources/${srcId}`)
-  } finally {
-    conn.stop()
-    wf.server.closeAllConnections?.()
-    await new Promise<void>((r) => wf.server.close(() => r()))
-  }
-})

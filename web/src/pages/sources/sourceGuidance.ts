@@ -20,9 +20,8 @@ export const CUSTOM_SOURCES_DOCS_ZH =
 export const CUSTOM_SOURCES_DOCS_EN =
   'https://github.com/Fanzy27/AnywhereAI/blob/main/docs/guide/custom-sources.md'
 
-export function customSourcesDocUrl(lang: 'zh' | 'en', anchor?: 'weflow'): string {
-  const base = lang === 'zh' ? CUSTOM_SOURCES_DOCS_ZH : CUSTOM_SOURCES_DOCS_EN
-  return anchor ? `${base}#${anchor}` : base
+export function customSourcesDocUrl(lang: 'zh' | 'en'): string {
+  return lang === 'zh' ? CUSTOM_SOURCES_DOCS_ZH : CUSTOM_SOURCES_DOCS_EN
 }
 
 export function buildSourceConfigJson(opts: {
@@ -143,10 +142,6 @@ export function buildQuickPushNode(opts: {
     '})',
     'console.log(await res.json())',
   ].join('\n')
-}
-
-export function buildWeflowCliCommand(configPath = './anywhereai-source.json'): string {
-  return `AA_SOURCE_CONFIG_FILE=${configPath} node bridges/weflow-bridge.mjs --weflow-url http://127.0.0.1:5031`
 }
 
 export function buildFolderBridgeCommand(
@@ -284,7 +279,6 @@ export function secretUpdateLabelKey(provider?: string): string {
     case 'slack_socket': return 'sources.updateSecret.slack_socket'
     case 'discord_bot': return 'sources.updateSecret.discord_bot'
     case 'telegram_bot': return 'sources.updateSecret.telegram_bot'
-    case 'wechat_weflow': return 'sources.updateSecret.wechat_weflow'
     default: return 'sources.updateSecret'
   }
 }
@@ -306,8 +300,6 @@ export function guideHeaderKey(
       return 'sources.guideHead.discord_bot'
     case 'telegram_bot':
       return 'sources.guideHead.telegram_bot'
-    case 'wechat_weflow':
-      return 'sources.guideHead.wechat_weflow'
     case 'external_bridge':
       return 'sources.guideHead.external_bridge'
     default:
@@ -385,15 +377,6 @@ export function providerGuideSteps(
   switch (provider) {
     case 'imap':
       return imapPresetSteps(opts?.imapPresetId ?? 'gmail')
-    case 'wechat_weflow':
-      return [
-        {
-          textKey: 'sources.simple.weflow.s1',
-          link: { url: 'https://github.com/hicccc77/WeFlow', labelKey: 'sources.simple.weflow.linkRepo' },
-        },
-        { textKey: 'sources.simple.weflow.s2' },
-        { textKey: 'sources.simple.weflow.s3' },
-      ]
     case 'feishu_app':
       return [
         {
@@ -569,10 +552,6 @@ export function diagnoseConnectorError(opts: {
     if (opts.imapPresetId === 'gmail' || detail.includes('timeout') || detail.includes('connect')) {
       return opts.imapPresetId === 'gmail' ? 'sources.testHint.gmailNet' : 'sources.testHint.imapNet'
     }
-  }
-  if (opts.provider === 'wechat_weflow') {
-    if (code === 'E_DEVICE_OFFLINE') return 'sources.testHint.weflowOffline'
-    return 'sources.testHint.weflowApi'
   }
   if (opts.provider === 'feishu_app') {
     return 'sources.testHint.feishuApp'

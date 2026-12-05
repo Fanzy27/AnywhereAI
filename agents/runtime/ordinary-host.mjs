@@ -12,7 +12,7 @@ import { setApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
 import * as bridge from '@anywhereai/agents'
 import { NativeRequests } from './native-requests.mjs'
 import { buildSubagentPromptRequest, mapSubagentDescendants, subagentHostError } from './subagent-mapping.mjs'
-import { providerConfig } from './provider.mjs'
+import { providerConfig, webSearchPatchEntries } from './provider.mjs'
 import { discoverProviderModels } from './models.mjs'
 import { installVaultObserver } from './vault-observer.mjs'
 import { platformContract } from './platform-prompt.mjs'
@@ -108,6 +108,7 @@ try {
     {id:'agent-default-model',name:'@deepseek-ai/dsh-agent-default-model',config:{provider,model}},
     {id:'tool-present',name:'@deepseek-ai/dsh-tool-present'},
     {id:'ui-sidebar-browser',disabled:false},
+    ...webSearchPatchEntries(process.env),
     providerPlugin,
   ]),{mode:0o600})
   stage='run-profile'

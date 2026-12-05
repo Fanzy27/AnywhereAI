@@ -4,7 +4,8 @@
  */
 import { join } from 'node:path'
 import { hostname } from 'node:os'
-import { mkdirSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { ProtocolError,type DeviceInfo,type ParamsOf } from '@anywhereai/protocol'
 import { DeviceNode, type DeviceNodeOptions } from './node.ts'
@@ -14,7 +15,7 @@ import { fileTokenStore } from './link/token-store.ts'
 import { createClaudeAdapter } from './adapters/claude.ts'
 import type { StoredCredentials, TokenStore } from './link/token-store.ts'
 import { createCodexAdapter } from './adapters/codex.ts'
-import { VaultReplica } from './vault-replica.ts'
+import { VaultReplica, type VaultReplicaStateSummary } from './vault-replica.ts'
 import { DshHost, type DshHostOptions } from './dsh/host.ts'
 import { readJsonFile, writeFileAtomic } from './fsutil.ts'
 import { readLocationsFile } from './locations/store.ts'
@@ -23,6 +24,43 @@ import { DiscoveryBaselineStore } from './discovery/baseline.ts'
 export const PairInputSchema = z.object({ code: z.string().min(8).max(512), hubUrl: z.string().url().max(2048).optional() })
 const HubFile = z.object({ hubUrl: z.string() })
 const isWs = (u: string): boolean => /^wss?:\/\//.test(u)
+
+const LEGACY_PER_HUB_FILES = [
+  'sessions.json',
+  'outbox.jsonl',
+  'vault-replica.json',
+  'discovery-baseline.json',
+  'leases.json',
+  'lineage.json',
+  'digest.jsonl',
+  'workspaces.json',
+  'agent-prefs.json',
+  'device.json',
+] as const
+
+/**
+ * Deterministic per-Hub state namespace key:
+ * - Loopback hubs (Desktop Local Edition, whose port varies across restarts) share `'local'`.
+ * - Remote hubs get `'remote-<sha256(normalizedOriginAndPath).slice(0,16)>'` so switching between
+ *   Local Edition and Remote Server (or Server A ↔ Server B) never leaks `sessions.json`, `outbox.jsonl`,
+ *   `vault-replica.json`, `leases.json`, or `discovery-baseline.json` across hubs.
+ */
+export function hubNamespaceKey(rawUrl: string | undefined): string {
+  const s = (rawUrl ?? '').trim()
+  if (!s) return 'default'
+  try {
+    const u = new URL(s)
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    if (host === '127.0.0.1' || host === 'localhost' || host === '::1') return 'local'
+    const proto = u.protocol === 'wss:' ? 'https:' : u.protocol === 'ws:' ? 'http:' : u.protocol
+    const port = u.port && !((proto === 'http:' && u.port === '80') || (proto === 'https:' && u.port === '443')) ? ':' + u.port : ''
+    const basePath = u.pathname.replace(/\/api\/v1\/link\/?$/i, '').replace(/\/+$/, '')
+    const canonical = `${proto}//${host}${port}${basePath}`
+    return 'remote-' + createHash('sha256').update(canonical).digest('hex').slice(0, 16)
+  } catch {
+    return 'remote-' + createHash('sha256').update(s).digest('hex').slice(0, 16)
+  }
+}
 
 export interface ManagerOptions {
   userDataDir: string
@@ -54,7 +92,7 @@ export interface ManagerOptions {
   /** Ordinary Markdown library replica. Only token getters cross this seam. */
   /** `enabled` returning false skips the replica: in desktop local mode Core itself mirrors the same vault directory,
    * and a second mirror bootstrapped from another hub's state would delete files that Core never imported. */
-  vaultSync?: { enabled?:()=>boolean; clientToken?:()=>string|undefined; canUpload?:(path:string)=>boolean; onState?: (s:{state:string;documents:number;conflicts:number;error?:string})=>void }
+  vaultSync?: { enabled?:()=>boolean; clientToken?:()=>string|undefined; canUpload?:(path:string)=>boolean; onState?: (s:VaultReplicaStateSummary)=>void }
 }
 
 export interface DeviceStatus { state: string; paired: boolean; deviceId?: string; hubUrl?: string; dsh: { available: boolean; state: string }; node: boolean }
@@ -65,12 +103,40 @@ export function createDeviceManager(o: ManagerOptions) {
   let dsh: DshHost | undefined
   let replica: VaultReplica | undefined
   let replicaStarting: Promise<void> | undefined
+  let lastVaultState: VaultReplicaStateSummary = { state: 'stopped', documents: 0, conflicts: 0, conflictPaths: [] }
   let revoked = false
-  const stateDir = (): string => { const d = join(storage.resolve().home.path, 'node'); mkdirSync(d, { recursive: true }); return d }
-  const tokenFile = (): string => join(stateDir(), 'device-token.json')
+  const baseStateDir = (): string => { const d = join(storage.resolve().home.path, 'node'); mkdirSync(d, { recursive: true, mode: 0o700 }); return d }
+  const tokenFile = (): string => join(baseStateDir(), 'device-token.json')
   const credentials = (): TokenStore => o.credentialStore ?? fileTokenStore(tokenFile())
-  const hubFile = (): string => join(stateDir(), 'hub.json')
-  const hubUrl = (): string | undefined => o.env?.AA_HUB_URL ?? HubFile.safeParse(readJsonFile(hubFile())).data?.hubUrl
+  const hubFile = (): string => join(baseStateDir(), 'hub.json')
+  const persistedHubUrl = (): string | undefined => HubFile.safeParse(readJsonFile(hubFile())).data?.hubUrl
+  const hubUrl = (): string | undefined => o.env?.AA_HUB_URL ?? persistedHubUrl()
+  /** Resolve the isolated per-hub runtime state directory, safely seeding legacy flat files ONLY for the matching hub. */
+  const hubStateDir = (url?: string): string => {
+    const root = baseStateDir()
+    const resolvedUrl = url ?? hubUrl()
+    const key = hubNamespaceKey(resolvedUrl)
+    const dir = join(root, 'hubs', key)
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const marker = join(dir, '.hub-isolated-v1')
+    if (!existsSync(marker)) {
+      const legacyOwnerUrl = persistedHubUrl()
+      const canSeedLegacy = Boolean(legacyOwnerUrl) && hubNamespaceKey(legacyOwnerUrl) === key
+      if (canSeedLegacy) {
+        for (const name of LEGACY_PER_HUB_FILES) {
+          const src = join(root, name)
+          const dst = join(dir, name)
+          if (existsSync(src) && !existsSync(dst)) {
+            try { copyFileSync(src, dst) } catch { /* best-effort seed */ }
+          }
+        }
+      }
+      try {
+        writeFileSync(marker, JSON.stringify({ key, hubUrl: resolvedUrl ?? null, seededFromLegacy: canSeedLegacy, at: Date.now() }) + '\n', { mode: 0o600 })
+      } catch { /* ignore */ }
+    }
+    return dir
+  }
 
   function build(url: string): DeviceNode {
     revoked = false
@@ -87,7 +153,7 @@ export function createDeviceManager(o: ManagerOptions) {
     const extraCapabilities = typeof o.capabilities === 'function' ? o.capabilities() : o.capabilities
     const capabilities = [...new Set([...(o.dsh ? ['dsh-host'] : []), ...(extraCapabilities ?? [])])]
     return new DeviceNode({
-      hubUrl: url, stateDir: stateDir(), locations, homeDir, store: credentials(), device, agents,
+      hubUrl: url, stateDir: hubStateDir(url), locations, homeDir, store: credentials(), device, agents,
       // The desktop device node is the only place the Super Agent can touch this computer: it declares the minimum
       // read/act tool set here (the hub still checks the declaration and the node re-validates every path).
       tools: buildDeviceTools({ locations, homeDir, ...(o.env ? { env: o.env } : {}) }),
@@ -161,13 +227,16 @@ export function createDeviceManager(o: ManagerOptions) {
         base.hash = ''
         const created = new VaultReplica({
           root: l.vault.path,
-          stateDir: stateDir(),
+          stateDir: hubStateDir(url),
           hubUrl: base.toString().replace(/\/$/, ''),
           token: () => credentials().load()?.deviceToken,
           clientToken: o.vaultSync.clientToken,
           isAgentActive: () => node?.hasActiveAgentWork() ?? false,
           canUpload: o.vaultSync.canUpload,
-          onState: o.vaultSync.onState,
+          onState: (s) => {
+            lastVaultState = s
+            o.vaultSync?.onState?.(s)
+          },
         })
         replica = created
         const starting = created.start()
@@ -230,9 +299,27 @@ export function createDeviceManager(o: ManagerOptions) {
     /** Forget an agent's discovery baseline watermark on disconnect so reconnecting does not auto-import sessions created while disconnected. */
     resetDiscoveryAgent(agentId: string): boolean {
       if (!agentId) return false
-      if (node !== undefined) return node.discoveryBaseline.resetAgent(agentId)
-      return new DiscoveryBaselineStore(join(stateDir(), 'discovery-baseline.json')).resetAgent(agentId)
+      let changed = false
+      if (node !== undefined) {
+        if (node.discoveryBaseline.resetAgent(agentId)) changed = true
+      } else {
+        const activeUrl = hubUrl()
+        if (activeUrl) {
+          const perHubPath = join(hubStateDir(activeUrl), 'discovery-baseline.json')
+          if (existsSync(perHubPath) && new DiscoveryBaselineStore(perHubPath).resetAgent(agentId)) changed = true
+        }
+      }
+      const legacyPath = join(baseStateDir(), 'discovery-baseline.json')
+      if (existsSync(legacyPath) && new DiscoveryBaselineStore(legacyPath).resetAgent(agentId)) changed = true
+      return changed
     },
+    vaultSyncStatus(): VaultReplicaStateSummary {
+      return replica ? replica.stateSummary() : lastVaultState
+    },
+    vaultSyncDiagnostics() {
+      return replica ? replica.diagnostics() : {}
+    },
+    hubStateDir,
     locationsFile: () => readLocationsFile(o.userDataDir),
   }
 }

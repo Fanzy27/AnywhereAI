@@ -2,11 +2,11 @@
  * Shared appearance & daily-digest controls reused across First-Run Onboarding,
  * Mobile Onboarding, and Settings (Appearance / DailyDigest) so every place stays consistent.
  */
-import { ArrowUp, ChevronDown, Home, Inbox, MessageCircle, Mic, Monitor, Moon, MoreHorizontal, Plus, Sun, Terminal } from 'lucide-react'
+import { ArrowUp, ChevronDown, Globe, Home, Inbox, MessageCircle, Mic, Monitor, Moon, MoreHorizontal, Plus, Sun, Terminal } from 'lucide-react'
 import { AiMark, Check } from '../../ui/icons'
 import { cx } from '../../ui'
 import { useT } from '../../lib/i18n'
-import type { AccentId, ThemePref } from '../../data/types'
+import type { AccentId, Lang, ThemePref } from '../../data/types'
 import type { MobileInboxStyle, MobileLayoutStyle, SidebarStyle } from './prefs'
 
 export interface AccentSwatch {
@@ -31,6 +31,54 @@ export const DAILY_TIME_PRESETS: readonly { time: string; labelKey: string }[] =
   { time: '22:30', labelKey: 'first.daily.preset.2230' },
   { time: '23:00', labelKey: 'first.daily.preset.2300' },
 ]
+
+/**
+ * Compact direct language switch (`中文 / EN`) shown in onboarding headers so first-run users
+ * can switch UI language in one click without hunting inside the Appearance sheet.
+ */
+export function LangQuickSwitch({
+  value,
+  onChange,
+  disabled = false,
+  variant = 'minimal',
+}: {
+  value: Lang
+  onChange: (v: Lang) => void
+  disabled?: boolean
+  variant?: 'minimal' | 'pill'
+}) {
+  const t = useT()
+  return (
+    <div
+      className={cx('onb-lang-switch', `is-${variant}`)}
+      role="group"
+      aria-label={t('onboarding.s1.lang')}
+      data-testid="onboarding-lang-switch"
+    >
+      <Globe size={variant === 'pill' ? 14 : 13} strokeWidth={1.85} className="onb-lang-switch-ic" aria-hidden />
+      {([
+        { id: 'zh', label: '中文', ariaLabel: '简体中文' },
+        { id: 'en', label: 'EN', ariaLabel: 'English' },
+      ] as const).map((opt) => {
+        const active = value === opt.id
+        return (
+          <button
+            key={opt.id}
+            type="button"
+            disabled={disabled}
+            aria-pressed={active}
+            aria-label={opt.ariaLabel}
+            data-lang-opt={opt.id}
+            className={cx('onb-lang-switch-btn', active && 'is-on')}
+            onClick={() => onChange(opt.id)}
+          >
+            {opt.label}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
 
 export function AccentSwatchPicker({
   value,

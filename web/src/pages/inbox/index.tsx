@@ -31,6 +31,7 @@ import {
   type Acceptance, type AcceptanceDocLink, type AcceptanceFileLink, type AcceptanceImage, type Candidate, type CandidateBatchItemResult, type CompletedInboxItem, type Proposal, type SessionConfirmation,
 } from '../../lib/api/extraction'
 import { normalizeProjectDocPath } from '../../lib/api/projects'
+import { projectDirOf } from '../../lib/docTree'
 import { isHtmlDocPath } from '../docs/docMedia'
 import { usePrefs } from '../settings/prefs'
 import { MobileInboxView } from './MobileInboxView'
@@ -1533,7 +1534,8 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
           if (p.status === 'archived') return false
           if (normTarget && p.docPath) {
             const np = normalizeProjectDocPath(p.docPath)
-            if (np && (normTarget === np || normTarget.startsWith(np + '/'))) return true
+            const nd = np ? projectDirOf(np) : ''
+            if (np && (normTarget === np || normTarget === nd || (nd && normTarget.startsWith(nd + '/')))) return true
           }
           if (tag && (p.slug === tag || p.id === tag || p.name.toLowerCase() === tag.toLowerCase())) return true
           return false

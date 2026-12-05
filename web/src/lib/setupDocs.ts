@@ -1,5 +1,5 @@
 /** First-run document initialization. Own work: reuses starter packs and the single HTTP commit pipeline. */
-import { packDocs, packById, type PackId, type ResetPlan } from './presets'
+import { packAllFolders, packDocs, packById, type PackId, type ResetPlan } from './presets'
 import { MEMORY_PATH, renderMemorySeedDoc } from '../../../packages/docs/src/docSchemas.ts'
 import { BOT_GUIDE_PATH, BOT_ORG_PATH, CHIEF_MEMORY_PATH } from '../../../packages/docs/src/botOrg.ts'
 import { HubClient, ApiError, errorFromResponse } from './api/client'
@@ -44,7 +44,7 @@ export function setupDocuments(pack: PackId, lang: 'zh' | 'en', now = new Date()
   const zh = lang === 'zh'
   const extraBodies: Record<string, { path: string; body: string }> = {
     project: {
-      path: 'projects/start',
+      path: 'projects/start/index',
       body: ['---', 'type: project', `created: ${day}`, 'status: active', 'summary: ', '---', `# ${zh ? '第一个项目' : 'First project'}`, '',
         `## ${zh ? '目标' : 'Goal'}`, '',
         `## ${zh ? '关键思路与难点' : 'Key ideas & challenges'}`, '',
@@ -138,6 +138,17 @@ export async function initializeSetupDocs(pack: PackId, lang: 'zh' | 'en', clien
       throw errorFromResponse(result.status, result.json)
     }
     created = body.revisions?.length ?? 0
+  }
+  // Best-effort: materialize organized starter pack subdirectories (e.g. projects/<id>/tasks, knowledge/papers, inbox/task-details)
+  const packDef = packById(pack)
+  const wantedFolders = new Set<string>(packDef ? packAllFolders(packDef) : [])
+  wantedFolders.add('inbox/task-details')
+  if (wanted.some((d) => d.path === 'projects/start/index')) {
+    wantedFolders.add('projects/start/docs')
+    wantedFolders.add('projects/start/tasks')
+  }
+  for (const folderPath of [...wantedFolders].sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b))) {
+    await backend.createFolder(folderPath).catch(() => undefined)
   }
   // Read the actual committed revisions and any preserved documents, rather than presenting the preview as saved.
   const documents: RemoteDoc[] = []

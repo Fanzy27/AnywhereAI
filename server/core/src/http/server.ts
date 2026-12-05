@@ -52,6 +52,8 @@ import { registerProjectRoutes } from '../projects/routes.ts'
 import { ProjectsService } from '../projects/service.ts'
 import { registerSpeechRoutes } from '../speech/routes.ts'
 import { HubSpeechService } from '../speech/service.ts'
+import { MigrationService } from '../migration/service.ts'
+import { registerMigrationRoutes } from '../migration/routes.ts'
 import { GlobalSearchQuery, runGlobalSearch } from '../search/global.ts'
 import { queryDailyTokenUsage } from '../analytics/token-usage.ts'
 import { BuiltinBotKeySchema, BuiltinBotRulePatchSchema, BuiltinBotRulesService } from '../bots/builtin-rules.ts'
@@ -2034,6 +2036,8 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
   const projectSvc = projects ?? hub.projects ?? new ProjectsService({ db: hub.db, hub, cfg, log, tokenize })
   hub.projects = projectSvc
   registerProjectRoutes(app, { hub, projects: projectSvc, rest })
+  const migrationSvc = new MigrationService({ db: hub.db, hub, cfg, log, ...(chief ? { chief } : {}), ...(tokenize ? { tokenize } : {}), now: nowFn })
+  registerMigrationRoutes(app, { hub, service: migrationSvc, clientAuth })
   if (speech) await registerSpeechRoutes(app, { service: speech, clientAuth })
 
   // anyAuth is exported for future endpoints that accept device tokens too

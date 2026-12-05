@@ -432,13 +432,20 @@ test('path normalization, deepest-prefix matching, 3-state doc binding, and work
   assert.equal(docMatch.mode, 'existing')
   assert.equal(docMatch.matchedPath, 'projects/anywhere-ai')
 
+  const docFolderMatch = proj.resolveProjectDocDefault({
+    slug: 'anywhere-ai',
+    availableDocs: ['projects/anywhere-ai/index', 'projects/other'],
+  })
+  assert.equal(docFolderMatch.mode, 'existing')
+  assert.equal(docFolderMatch.matchedPath, 'projects/anywhere-ai/index')
+
   const docTemplate = proj.resolveProjectDocDefault({
     slug: 'new-proj',
     availableDocs: ['projects/other'],
   })
   assert.equal(docTemplate.mode, 'create_template')
   assert.equal(docTemplate.matchedPath, null)
-  assert.equal(docTemplate.targetPath, 'projects/new-proj')
+  assert.equal(docTemplate.targetPath, 'projects/new-proj/index')
 
   const locked = ws.filterLockedWorkspaces(
     [
@@ -593,7 +600,7 @@ test('Switch inside <form> renders type="button", ProjectModal doc modes switch 
       matchedDocPath: null,
       availableDocs: ['projects/other'],
     }),
-    'projects/side-tool',
+    'projects/side-tool/index',
   )
   assert.equal(
     proj.resolveDocPathOnModeSelect({

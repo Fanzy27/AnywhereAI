@@ -24,6 +24,8 @@ import {
 import type { HubConfig } from '../../lib/api'
 import { isLoopbackUrl, isPlainHttpUrl } from '../../lib/api/join'
 import { errText } from '../../features/live/errors'
+import { MigrationConflictModal } from '../../features/devices/MigrationConflictModal'
+import { useDesktopRemoteMigration } from '../../features/devices/useDesktopRemoteMigration'
 
 interface SetupProgressState {
   phase: ServerProvisionProgress['phase'] | 'done'
@@ -399,6 +401,21 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
   const [installLogs, setInstallLogs] = useState<string[]>([])
   const [input, setInput] = useState('')
   const [connectedResult, setConnectedResult] = useState<{ hub?: HubConfig; mode: 'remote' | 'local' } | null>(null)
+  const pendingMigCardRef = useRef<{
+    url: string
+    clientCode?: string
+    deepLink?: string
+    tlsMode?: string
+    serviceManager?: 'systemd' | 'supervisor'
+    containerType?: 'none' | 'docker' | 'podman' | 'wsl' | 'container'
+    isIntranet?: boolean
+    listenHost?: string
+    listenPort?: number
+    manageCommand?: string
+    logPath?: string
+    codeCommand?: string
+    notices?: string[]
+  } | null>(null)
   const [modalBox, setModalBox] = useState<ModalBox | null>(null)
   const [expanded, setExpanded] = useState(false)
   const [dragging, setDragging] = useState(false)
@@ -414,6 +431,43 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
   onConnectedRef.current = onConnected
   const seqRef = useRef(0)
   const nextId = () => `bsi_${++seqRef.current}`
+
+  const migration = useDesktopRemoteMigration({
+    bridge,
+    onCompleted: async (res) => {
+      const meta = pendingMigCardRef.current
+      pendingMigCardRef.current = null
+      setInstallProgress((p) => (
+        p && (p.percent < 100 || p.status !== 'done')
+          ? { ...p, phase: 'done', step: 5, percent: 100, status: 'done', label: undefined, messageKey: 'setup.agentSetup.progressDone' }
+          : p
+      ))
+      setInstallLogs([])
+      setConnectedResult({ hub: res.hub, mode: 'remote' })
+      setFeed((prev) => [...prev, {
+        id: nextId(),
+        kind: 'connected',
+        mode: 'remote',
+        url: meta?.url || res.url,
+        hub: res.hub,
+        clientCode: meta?.clientCode,
+        deepLink: meta?.deepLink,
+        tlsMode: meta?.tlsMode,
+        serviceManager: meta?.serviceManager,
+        containerType: meta?.containerType,
+        isIntranet: meta?.isIntranet,
+        listenHost: meta?.listenHost,
+        listenPort: meta?.listenPort,
+        manageCommand: meta?.manageCommand,
+        logPath: meta?.logPath,
+        codeCommand: meta?.codeCommand,
+        notices: meta?.notices,
+      }])
+      await onConnectedRef.current?.(res.hub, 'remote', meta?.url || res.url)
+    },
+  })
+  const openMigrationRef = useRef(migration.openInspection)
+  openMigrationRef.current = migration.openInspection
 
   useEffect(() => {
     if (!open) {
@@ -659,6 +713,23 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
         if (evt.hub) {
           void onConnectedRef.current?.(evt.hub, evt.mode, evt.url)
         }
+      } else if (evt.type === 'migration_conflict_card') {
+        pendingMigCardRef.current = {
+          url: evt.url,
+          clientCode: evt.clientCode,
+          deepLink: evt.deepLink,
+          tlsMode: evt.tlsMode,
+          serviceManager: evt.serviceManager,
+          containerType: evt.containerType,
+          isIntranet: evt.isIntranet,
+          listenHost: evt.listenHost,
+          listenPort: evt.listenPort,
+          manageCommand: evt.manageCommand,
+          logPath: evt.logPath,
+          codeCommand: evt.codeCommand,
+          notices: evt.notices,
+        }
+        openMigrationRef.current(evt.inspection)
       } else if (evt.type === 'error') {
         setStopping(false)
         setFeed((prev) => [...prev, { id: nextId(), kind: 'error', text: evt.message }])
@@ -1013,6 +1084,15 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
           )}
         </footer>
       </div>
+      <MigrationConflictModal
+        open={migration.open}
+        inspection={migration.inspection}
+        busy={migration.busy}
+        progress={migration.progress}
+        error={migration.error}
+        onConfirm={migration.confirmPlan}
+        onCancel={migration.cancel}
+      />
     </div>
   )
 

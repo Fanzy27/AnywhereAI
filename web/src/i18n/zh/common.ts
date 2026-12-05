@@ -48,6 +48,7 @@ export default {
   "status.agent.waiting_user": "等你处理",
   "status.agent.blocked": "已阻塞",
   "status.agent.needsLogin": "未登录",
+  "status.agent.awaitingModel": "待配置模型",
   "status.agent.offline": "离线",
   "status.device.online": "在线",
   "status.device.intermittent": "间歇在线",

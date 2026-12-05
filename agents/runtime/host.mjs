@@ -11,13 +11,13 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import * as mcpClient from '@deepseek-ai/dsh-mcp-client'
 import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import { pendingFromState, questionAnswer } from './requests.mjs'
-import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, REPORTER_BOT_NAME, bareModel as bareModelOf, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools as mountBotTools, ensureMonitorBot, ensureReporterBot, fetchBotOrg, fetchProjectBots, installBlockedSkillsFilter, installBotKickoffInterceptor, installBotRuntimeMessageFilter, installCompactionPromptSanitizer, isLegacyChiefInstructions, isMonitorBotBrief, isMonitorBotName, isProjectBot, isReporterBotBrief, isReporterBotName, makeCreateBot, normalizeBotNameKey, provisionMonitorBotToken, provisionProjectBotToken, provisionReporterBotToken, reconcileSubordinateBotInstructions, rememberClosedBinding, resolveOpenBot, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot, shouldUseReporterWorker } from './bot-host.mjs'
+import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, REPORTER_BOT_NAME, bareModel as bareModelOf, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools as mountBotTools, ensureMonitorBot, ensureReporterBot, fetchBotOrg, fetchProjectBots, installBlockedSkillsFilter, installBotKickoffInterceptor, installBotRuntimeMessageFilter, installCompactionPromptSanitizer, isLegacyChiefInstructions, isMonitorBotBrief, isMonitorBotName, isProjectBot, isReporterBotBrief, isReporterBotName, makeCreateBot, normalizeBotNameKey, provisionMonitorBotToken, provisionProjectBotToken, provisionReporterBotToken, reconcileBotModelRef, reconcileSubordinateBotInstructions, rememberClosedBinding, resolveOpenBot, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot, shouldUseReporterWorker } from './bot-host.mjs'
 import { MONITOR_MCP_TOOL, enforceMonitorReadOnly } from './monitor-policy.mjs'
 import { REPORTER_MCP_TOOL, enforceReporterPolicy } from './reporter-policy.mjs'
 import { enforceProjectBotPolicy } from './project-bot-policy.mjs'
 import { enforceChiefPolicy, enforceSubordinateBotPolicy, resolveBrowserPluginConfig } from './policy-core.mjs'
 import { buildSubagentPromptRequest, mapSubagentDescendants, subagentHostError } from './subagent-mapping.mjs'
-import { providerConfig } from './provider.mjs'
+import { providerConfig, webSearchPatchEntries } from './provider.mjs'
 import { discoverProviderModels } from './models.mjs'
 import { installVaultObserver } from './vault-observer.mjs'
 import { BOT_KICKOFF_SOURCE_KIND, BOT_UPDATE_SOURCE_KIND, buildBotKickoffPrompt, buildBotProfileUpdatePrompt, platformContract, projectBotContract, roleInstructions } from './platform-prompt.mjs'
@@ -105,6 +105,7 @@ if (role === 'agent') {
     {id:'tool-present',name:'@deepseek-ai/dsh-tool-present'},
     {id:'ui-sidebar-browser',disabled:false},
     {id:'bot',name:'ds-bot',config:{commandShield:false,memory:false,learning:false,...(browserCfg.plugin?{browserPlugin:browserCfg.plugin,browserHeadless:browserCfg.headless,playwrightUrl:playwrightWrapperUrl,...(explicitBrowserExe?{browserExecutablePath:explicitBrowserExe}:{})}:{})}},
+    ...webSearchPatchEntries(process.env),
     providerPlugin,
   ]),{mode:0o600})
   bootStage='run-profile'
@@ -666,19 +667,34 @@ if (role === 'agent') {
       if(monitor||reporter)rememberBuiltinWorkerBot(bot)
       const projectBot=!isChiefBot&&!monitor&&!reporter&&isProjectBot(bot,projectBotsByAgentId)
       const customSubordinate=!isChiefBot&&!monitor&&!reporter&&!projectBot
+      const migratedModel=reconcileBotModelRef({currentModel:bot.model,provider,defaultModel:model,availableModels:discovered.models})
       if(customSubordinate){
+        const botPatch={}
+        if(migratedModel!==undefined)botPatch.model=migratedModel
         if(!vaultConfigured.has(bot.id)||isLegacyChiefInstructions(bot.instructions)){
           const subBase=roleInstructions('subordinate-bot',vault,buildBotOrgPromptMeta(bot,'custom'))
           const reconciled=reconcileSubordinateBotInstructions(bot.instructions,subBase,{role:bot.brief})
-          if(reconciled.changed){markInternalBotUpdate(bot);await api('update-bot',{id:bot.id,instructions:reconciled.instructions})}
+          if(reconciled.changed)botPatch.instructions=reconciled.instructions
           vaultConfigured.add(bot.id)
+        }
+        if(Object.keys(botPatch).length>0){
+          markInternalBotUpdate(bot)
+          await api('update-bot',{id:bot.id,...botPatch})
+          Object.assign(bot,botPatch)
         }
         await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_SUBORDINATE_BOT_TOOLS'}))
       }else{
+        const botPatch={}
+        if(migratedModel!==undefined)botPatch.model=migratedModel
         if(!vaultConfigured.has(bot.id)){
           const targetInstructions=monitor?monitorInstructions:reporter?reporterInstructions:projectBot?roleInstructions('project-bot',vault,projectBotsByAgentId.get(bot.id)):instructions
-          if(!String(bot.instructions??'').includes(vault)){markInternalBotUpdate(bot);await api('update-bot',{id:bot.id,instructions:String(bot.instructions??'')+'\n'+targetInstructions})}
+          if(!String(bot.instructions??'').includes(vault))botPatch.instructions=String(bot.instructions??'')+'\n'+targetInstructions
           vaultConfigured.add(bot.id)
+        }
+        if(Object.keys(botPatch).length>0){
+          markInternalBotUpdate(bot)
+          await api('update-bot',{id:bot.id,...botPatch})
+          Object.assign(bot,botPatch)
         }
         if(monitor){
           await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_MONITOR_POLICY'}))

@@ -128,6 +128,30 @@ test('slim Vault Atlas & vaultOverview omit inbox/tasks/* and project todo-detai
       '四段航程。',
     ].join('\n'))
 
+    await write('inbox/task-details/hotel-td8888', [
+      '---',
+      'type: note',
+      'created: 2026-12-01',
+      'summary: 酒店预订详情',
+      '---',
+      '# 订酒店',
+      '',
+      '## 背景与说明',
+      '靠近考场。',
+    ].join('\n'))
+
+    await write('projects/alpha/tasks/clean-sub', [
+      '---',
+      'type: note',
+      'created: 2026-12-01',
+      'summary: 新版任务子目录详情',
+      '---',
+      '# 新版任务子目录详情',
+      '',
+      '## 背景与说明',
+      '放在 projects/alpha/tasks/ 下。',
+    ].join('\n'))
+
     const synced = await syncMemoryAtlas(deps, { createIfMissing: true })
     assert.equal(synced.ok, true)
     const mem = await getDoc(env.db, MEMORY_PATH)
@@ -137,14 +161,18 @@ test('slim Vault Atlas & vaultOverview omit inbox/tasks/* and project todo-detai
     assert.ok(mem.body.includes('[[projects/alpha/architecture-note|架构笔记]]'), 'regular knowledge note stays in atlas')
     assert.ok(!mem.body.includes('projects/alpha/todo-td1234'), 'todo-td* detail doc must NOT bloat memory.md')
     assert.ok(!mem.body.includes('projects/alpha/ask-side-question'), 'banner-marked todo detail doc must NOT bloat memory.md')
-    assert.ok(!mem.body.includes('inbox/tasks/flight-td9999'), 'inbox/tasks/* detail doc must NOT bloat memory.md')
-    assert.ok(mem.body.includes('另 2 篇子文档/待办详情'), 'omitted subdoc count is summarized compactly')
+    assert.ok(!mem.body.includes('projects/alpha/tasks/clean-sub'), 'projects/*/tasks/* detail doc must NOT bloat memory.md')
+    assert.ok(!mem.body.includes('inbox/tasks/flight-td9999'), 'legacy inbox/tasks/* detail doc must NOT bloat memory.md')
+    assert.ok(!mem.body.includes('inbox/task-details/hotel-td8888'), 'inbox/task-details/* detail doc must NOT bloat memory.md')
+    assert.ok(mem.body.includes('另 3 篇子文档/待办详情'), 'omitted subdoc count is summarized compactly')
     assert.ok(!mem.body.includes('- 章节:'), 'redundant project headings line is dropped')
 
     const overview = await buildVaultOverview(env.db, { maxChars: 2_400, compact: true })
     assert.ok(overview.text.includes('projects/alpha'))
     assert.ok(!overview.text.includes('projects/alpha/todo-td1234'), 'vaultOverview omits project todo-detail docs')
-    assert.ok(!overview.text.includes('inbox/tasks/flight-td9999'), 'vaultOverview omits inbox/tasks/* detail docs')
+    assert.ok(!overview.text.includes('projects/alpha/tasks/clean-sub'), 'vaultOverview omits projects/*/tasks/* detail docs')
+    assert.ok(!overview.text.includes('inbox/tasks/flight-td9999'), 'vaultOverview omits legacy inbox/tasks/* detail docs')
+    assert.ok(!overview.text.includes('inbox/task-details/hotel-td8888'), 'vaultOverview omits inbox/task-details/* detail docs')
   } finally {
     await env.close()
   }

@@ -116,6 +116,194 @@ export interface ManagedServerInfo {
 }
 export type BootstrapAgentMode = 'install-remote' | 'manage-server' | 'setup-local'
 export type BootstrapProgressStatus = 'running' | 'done' | 'error' | 'paused'
+export type MigrationStrategy = 'server_only' | 'merge' | 'local_override'
+export type DocConflictPolicy = 'keep_both' | 'merge3' | 'prefer_server' | 'prefer_local'
+export type ChiefMigrationPolicy =
+  | 'keep_server_handoff'
+  | 'keep_server_archive_only'
+  | 'replace_with_local_handoff'
+  | 'discard_local'
+export type ModelMigrationPolicy = 'keep_server' | 'use_local' | 'if_unconfigured'
+export interface MigrationCategories {
+  docs: boolean
+  projects: boolean
+  tasks: boolean
+  sources: boolean
+  rules: boolean
+  watchers: boolean
+  reminders: boolean
+  mcp: boolean
+  settings: boolean
+}
+export interface MigrationPlan {
+  strategy: MigrationStrategy
+  docConflictPolicy: DocConflictPolicy
+  chiefPolicy: ChiefMigrationPolicy
+  modelPolicy: ModelMigrationPolicy
+  categories?: MigrationCategories
+  archiveRemoteOnlyDocsOnOverride?: boolean
+  createBackup?: boolean
+}
+export interface HubDataSummary {
+  version: 1
+  hubId: string
+  generatedAt: number
+  hasUserData: boolean
+  docs: {
+    total: number
+    userDocs: number
+    memoryDocs: number
+    folders: number
+    assets: number
+    lastUpdatedAt: number | null
+    samplePaths: string[]
+  }
+  chief: {
+    hasSession: boolean
+    sessionCount: number
+    turnCount: number
+    messageCount: number
+    lastAt: number | null
+    memoryChars: number
+    modelConfigured: boolean
+    modelName: string | null
+    protocol: string | null
+    subordinateBotsCount: number
+    subordinateBotNames: string[]
+  }
+  sessions: {
+    total: number
+    chiefSessions: number
+    botSessions: number
+    cliSessions: number
+    archivedSessions: number
+    lastAt: number | null
+  }
+  structured: {
+    projects: number
+    tasks: number
+    sources: number
+    rules: number
+    watchers: number
+    reminders: number
+    mcpServers: number
+    builtinBotRules: number
+    calendarAccounts: number
+  }
+  recentActivityAt: number | null
+}
+export interface MigrationDocConflictPreview {
+  path: string
+  localUpdatedAt: number
+  remoteUpdatedAt: number
+  localSize: number
+  remoteSize: number
+  canAutoMerge3: boolean
+  isMemoryDoc: boolean
+  isSystemDoc: boolean
+}
+export interface MigrationPreview {
+  docs: {
+    localOnly: string[]
+    remoteOnly: string[]
+    identical: string[]
+    conflicts: MigrationDocConflictPreview[]
+  }
+  assets: { localOnly: number; conflicts: number; identical: number }
+  projects: { localOnly: string[]; overlapping: string[] }
+  tasks: { localOnly: number; overlapping: number }
+  sources: { localOnly: string[]; overlapping: string[] }
+  rules: { localOnly: number; overlapping: number }
+  watchers: { localOnly: number; overlapping: number }
+  reminders: { localOnly: number; overlapping: number }
+  mcpServers: { localOnly: string[]; overlapping: string[] }
+  chief: {
+    localTurns: number
+    localMessages: number
+    localLastAt: number | null
+    remoteTurns: number
+    remoteMessages: number
+    remoteLastAt: number | null
+    hasConflict: boolean
+  }
+  model: {
+    localConfigured: boolean
+    localModel?: string
+    remoteConfigured: boolean
+    remoteModel?: string
+    differs: boolean
+  }
+}
+export interface MigrationInspectionResult {
+  pendingJoinId: string
+  url: string
+  scenario: 'both_have_data' | 'local_only' | 'remote_only' | 'both_empty'
+  needsChoice: boolean
+  supportsMigrationApi: boolean
+  localLive: boolean
+  localSummary: HubDataSummary
+  remoteSummary: HubDataSummary
+  preview: MigrationPreview | null
+  localModel: { protocol: string; model: string; url: string } | null
+}
+export interface MigrationReport {
+  ok: true
+  strategy: MigrationStrategy
+  docConflictPolicy: DocConflictPolicy
+  chiefPolicy: ChiefMigrationPolicy
+  appliedAt: number
+  backupFile?: string
+  docs: {
+    imported: number
+    updated: number
+    merged: number
+    conflictCopies: Array<{ originalPath: string; copyPath: string }>
+    archivedRemoteOnly: number
+    skipped: number
+    failed: Array<{ path: string; code: string }>
+    foldersCreated: number
+    assetsImported: number
+  }
+  chief: {
+    archivedSessionIds: string[]
+    handoffDocPath?: string
+    serverMemoryBackupPath?: string
+    memoryMerged: boolean
+    wakeEnqueued: boolean
+    wakeId?: number
+  }
+  structured: {
+    projectsImported: number
+    projectsSkipped: number
+    tasksImported: number
+    tasksSkipped: number
+    sourcesImported: number
+    sourcesSkipped: number
+    rulesImported: number
+    rulesSkipped: number
+    watchersImported: number
+    watchersSkipped: number
+    remindersImported: number
+    remindersSkipped: number
+    mcpImported: number
+    mcpSkipped: number
+    settingsUpdated: boolean
+  }
+  warnings: string[]
+}
+export interface MigrationProgressEvent {
+  pendingJoinId: string
+  step: 'export' | 'apply' | 'assets' | 'switch' | 'connect' | 'model' | 'done'
+  percent: number
+  messageKey: string
+}
+export interface VaultSyncState {
+  state: string
+  documents: number
+  conflicts: number
+  conflictPaths?: string[]
+  error?: string
+}
 export type BootstrapAgentEvent =
   | { sessionId: string; type: 'thinking'; active: boolean }
   | { sessionId: string; type: 'assistant_message'; text: string }
@@ -151,6 +339,25 @@ export type BootstrapAgentEvent =
       chiefSynced?: boolean
       chiefOnline?: boolean
       chiefStatus?: 'online' | 'activating' | 'awaiting_model' | 'sync_failed'
+      serviceManager?: 'systemd' | 'supervisor'
+      containerType?: 'none' | 'docker' | 'podman' | 'wsl' | 'container'
+      isIntranet?: boolean
+      listenHost?: string
+      listenPort?: number
+      manageCommand?: string
+      logPath?: string
+      codeCommand?: string
+      notices?: string[]
+    }
+  | {
+      sessionId: string
+      type: 'migration_conflict_card'
+      pendingJoinId: string
+      url: string
+      inspection: MigrationInspectionResult
+      clientCode?: string
+      deepLink?: string
+      tlsMode?: string
       serviceManager?: 'systemd' | 'supervisor'
       containerType?: 'none' | 'docker' | 'podman' | 'wsl' | 'container'
       isIntranet?: boolean
@@ -318,7 +525,7 @@ export interface SetupBridge {
   /** Fully disconnect desktop from current local/remote server (stops node/core & clears saved hub credentials while preserving saved Model API). */
   disconnect?(): Promise<SetupResult<{ disconnected: true }>>
   startLocal(): Promise<SetupResult<{ hub: HubConfig; deviceId?: string }>>
-  connectRemote(input: { url: string; clientToken: string; pairingCode?: string; allowInsecureHttp?: boolean }): Promise<SetupResult<{ hub: HubConfig; deviceId?: string }>>
+  connectRemote(input: { url: string; clientToken: string; pairingCode?: string; allowInsecureHttp?: boolean; modelPolicy?: ModelMigrationPolicy }): Promise<SetupResult<{ hub: HubConfig; deviceId?: string }>>
   scanAgents(): Promise<SetupResult<ScanAgent[]>>
   scanSshHosts?(): Promise<SetupResult<SshHostEntry[]>>
   configureModel(input: ModelInput): Promise<SetupResult<{ latencyMs: number; models?: string[]; wireApi?: string; url?: string }>>
@@ -341,7 +548,19 @@ export interface SetupBridge {
   getInteropPrefs?(): Promise<SetupResult<InteropPrefs>>
   setInteropPrefs?(input: { autoSync?: boolean; mirrorCodexToDesktop?: boolean }): Promise<SetupResult<InteropPrefs>>
   /** 连接码加入服务器：换 device/client token 并启动设备节点（桌面）。 */
-  joinRemote(input: { url: string; code: string; deviceName?: string; allowInsecureHttp?: boolean }): Promise<SetupResult<{ hub: HubConfig; deviceId: string }>>
+  joinRemote(input: { url: string; code: string; deviceName?: string; allowInsecureHttp?: boolean; modelPolicy?: ModelMigrationPolicy }): Promise<SetupResult<{ hub: HubConfig; deviceId: string }>>
+  /** 切换至远程服务器前的只读数据对比探测（不中断本地模式，不提前启动 VaultReplica）。 */
+  inspectMigration?(input: { url: string; code?: string; clientToken?: string; pairingCode?: string; deviceName?: string; allowInsecureHttp?: boolean }): Promise<SetupResult<MigrationInspectionResult>>
+  /** 按用户选择的迁移/冲突策略完成远程服务器切换。 */
+  completeRemoteSwitch?(input: { pendingJoinId: string; plan: MigrationPlan }): Promise<SetupResult<{ hub: HubConfig; deviceId?: string; report?: MigrationReport | null; chiefSync?: Record<string, unknown>; vaultBackupDir?: string }>>
+  /** 取消待执行的远程切换并回收临时配对设备。 */
+  cancelPendingRemoteSwitch?(input: { pendingJoinId: string }): Promise<SetupResult<{ canceled: true }>>
+  /** 查询当前 VaultReplica 同步与冲突状态。 */
+  vaultSyncStatus?(): Promise<SetupResult<VaultSyncState>>
+  /** 订阅数据迁移实时进度。 */
+  onMigrationProgress?(cb: (event: MigrationProgressEvent) => void): () => void
+  /** 订阅 VaultReplica 同步状态变化。 */
+  onVaultSyncState?(cb: (state: VaultSyncState) => void): () => void
   /** 只读探测远端服务器环境与将进行的变更（不修改服务器）。 */
   probeServer?(input: ServerSshAuthInput): Promise<SetupResult<ServerProbeResult>>
   /** 让 Agent/引导经 SSH 安装服务器并返回安装卡（URL + 两个连接码 + 验通结果）。需 confirmed: true。 */
@@ -403,4 +622,47 @@ export function starterDocuments(pack: PackId, lang: Lang, selectedTypes: readon
 export async function initializeDocuments(hub: HubConfig, pack: PackId, lang: Lang, types: readonly string[]) {
   const result = await initializeSetupDocs(pack, lang, new HubClient({ hub: () => hub, retries: 0 }), new Date(), types)
   return { existing: result.preserved > 0, ...result }
+}
+
+export interface DesktopModelSignal {
+  configured: boolean
+  model?: string
+  models?: string[]
+}
+
+const desktopModelListeners = new Set<(info: DesktopModelSignal) => void>()
+
+/** Broadcast desktop Model API updates across all kept-alive views (ServerModeDock, Settings › Server, Onboarding, etc.). */
+export function notifyDesktopModelConfigured(info: DesktopModelSignal): void {
+  for (const cb of desktopModelListeners) {
+    try { cb(info) } catch { /* ignore subscriber error */ }
+  }
+}
+
+export function subscribeDesktopModelConfigured(cb: (info: DesktopModelSignal) => void): () => void {
+  desktopModelListeners.add(cb)
+  return () => { desktopModelListeners.delete(cb) }
+}
+
+/**
+ * Authoritative check before launching the Bootstrap Setup Agent:
+ * reuses cached `true` immediately; when cached state is `false`, queries `bridge.status()` live
+ * so kept-alive panels never re-prompt QuickApiModal after a Model API was already configured elsewhere.
+ */
+export async function resolveDesktopModelConfigured(
+  bridge: Pick<SetupBridge, 'status'> | undefined,
+  cached: boolean,
+): Promise<boolean> {
+  if (cached) return true
+  if (!bridge) return false
+  try {
+    const res = await bridge.status()
+    if (res.ok && res.value.model?.configured) {
+      const m = res.value.model
+      const models = Array.isArray(m.models) && m.models.length ? m.models : (m.model ? [m.model] : [])
+      notifyDesktopModelConfigured({ configured: true, model: m.model, models })
+      return true
+    }
+  } catch { /* fall back to cached false */ }
+  return false
 }

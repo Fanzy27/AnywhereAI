@@ -100,6 +100,11 @@ test('Desktop merged single-rail icon dock wiring preserves Shell rail merge, al
   assert.ok(chatSrc.includes('data-testid="chat-dock-bots-overlay"'), 'collapsing from Projects tab reveals all Bot icons')
   assert.ok(chatSrc.includes('data-testid="chat-dock-hub-btn"'), 'merged dock surfaces bottom hub button for pages & Work Agents')
   assert.ok(chatCss.includes('.chat-list[data-dock-enabled="on"]'), 'chat.css implements continuous CSS-var dock morph')
+  assert.match(chatCss, /\.chat-tab-bar\s*\{[^}]*position:\s*relative;[^}]*z-index:\s*\d+/s, '.chat-tab-bar establishes stacking layer above .chat-sessions-scroll')
+  assert.match(chatCss, /\.chat-create-menu\s*\{[^}]*position:\s*fixed;[^}]*z-index:\s*60/s, '.chat-create-menu floats above sidebar content via fixed portal positioning')
+  assert.ok(chatSrc.includes('createMenuPopoverRef') && chatSrc.includes('data-testid="bots-create-menu"'), 'bots create menu portals cleanly to document.body above sidebar list')
+  assert.match(chatCss, /\.chat-list\[data-dock-morph="on"\]\s+\.chat-bots-empty-hint\s*\{[^}]*overflow:\s*hidden/s, 'empty Bot hint collapses smoothly during dock morph')
+  assert.match(chatCss, /\.chat-list\[data-dock-mode="on"\]\s+\.chat-bots-empty-hint\s*\{[^}]*display:\s*none/s, 'empty Bot hint is hidden in collapsed 68px icon dock')
 
   const dockKeys = Object.keys(zhChat).filter((k) => k.startsWith('chat.dock.'))
   assert.ok(dockKeys.length >= 6, 'chat.dock.* i18n keys added')

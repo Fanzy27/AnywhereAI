@@ -86,6 +86,8 @@ export const AgentCapabilitiesSchema = looseObject({
   commands: z.boolean().optional(),
   skills: z.boolean().optional(),
   planMode: z.boolean().optional(),
+  /** True when the built-in Super Agent is active in standby mode waiting for a Model API gateway & model to be configured. */
+  awaitingModel: z.boolean().optional(),
 })
 export type AgentCapabilities = z.infer<typeof AgentCapabilitiesSchema>
 

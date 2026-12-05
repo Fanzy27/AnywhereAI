@@ -37,11 +37,12 @@ test('an unreachable provider degrades to the configured single model (never an 
 })
 
 test('the plugin config can serve every advertised model and carries the effort metadata', async () => {
+  const gatewayEnv = { ...ENV, AA_MODEL_BASE_URL: 'https://gateway.example.invalid/anthropic' }
   const models = [
     { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash', contextWindow: 1000, maxTokens: 100, input: ['text'], efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }], defaultEffort: 'high' },
     { id: 'deepseek-v4-pro', name: 'Pro' },
   ]
-  const cfg = providerConfig(ENV, models)
+  const cfg = providerConfig(gatewayEnv, models)
   assert.equal(cfg.model, 'deepseek-flash')
   const list = cfg.plugin.config.providers['anywhere-user'].models
   assert.deepEqual(list.map((m: { id: string }) => m.id), ['deepseek-flash', 'deepseek-v4-pro'])
@@ -51,7 +52,7 @@ test('the plugin config can serve every advertised model and carries the effort 
   assert.equal(list[0].contextWindow, 1000)
   assert.equal(list[0].maxTokens, 100)
   // No catalogue => the configured model only, with no invented effort levels.
-  const bare = providerConfig(ENV).plugin.config.providers['anywhere-user'].models
+  const bare = providerConfig(gatewayEnv).plugin.config.providers['anywhere-user'].models
   assert.deepEqual(bare.map((m: { id: string }) => m.id), ['deepseek-flash'])
   assert.equal(bare[0].reasoningEfforts, undefined)
 })

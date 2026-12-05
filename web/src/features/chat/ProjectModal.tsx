@@ -19,6 +19,7 @@ import type {
 import type { AgentModeDecl } from '../../lib/api/protocol'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
+import { projectConfigDocPath } from '../../lib/projectConfig'
 import { hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { effortsOf, useAgentCatalog } from '../../lib/api/catalog'
@@ -164,7 +165,11 @@ export function ProjectModal({
   const vaultProjectDocs = useMemo(() => {
     const set = new Set<string>()
     const isSelectableMainDoc = (norm: string) =>
-      norm.startsWith('projects/') && norm !== 'projects/AGENTS' && !norm.endsWith('/config')
+      norm.startsWith('projects/')
+      && norm !== 'projects/AGENTS'
+      && !norm.endsWith('/config')
+      && !norm.includes('/tasks/')
+      && !norm.includes('/task-details/')
     for (const key of Object.keys(documentBodies)) {
       const norm = normalizeProjectDocPath(key)
       if (isSelectableMainDoc(norm)) set.add(norm)
@@ -249,7 +254,7 @@ export function ProjectModal({
     setDefaultAgentId('')
     setDocModeTouched(false)
     setDocMode('create_template')
-    setDocPath(derivedName ? `projects/${slugifyProjectName(derivedName)}` : '')
+    setDocPath(derivedName ? `projects/${slugifyProjectName(derivedName)}/index` : '')
     setAvatar(suggestBotAvatar(derivedName, '', takenAvatars))
     setAvatarTouched(false)
     setAutonomyMode('auto_low_risk')
@@ -320,7 +325,7 @@ export function ProjectModal({
 
   useEffect(() => {
     if (!open || mode !== 'create' || docMode !== 'create_template') return
-    setDocPath(`projects/${effectiveSlug}`)
+    setDocPath(`projects/${effectiveSlug}/index`)
   }, [open, mode, docMode, effectiveSlug])
 
   const plainDocOptions = useMemo(() => {
@@ -674,7 +679,7 @@ export function ProjectModal({
     : docMode === 'none'
       ? t('projects.modal.summaryKeeperNoDoc', { bot: resolvedBotDisplayName })
       : docMode === 'existing'
-        ? t('projects.modal.summaryKeeperExisting', { bot: resolvedBotDisplayName, doc: `${(docPath || docDefault.matchedPath || `projects/${effectiveSlug}`)}.md` })
+        ? t('projects.modal.summaryKeeperExisting', { bot: resolvedBotDisplayName, doc: `${(docPath || docDefault.matchedPath || `projects/${effectiveSlug}/index`)}.md` })
         : t('projects.modal.summaryKeeperTemplate', { bot: resolvedBotDisplayName })
 
   const agentAndModelSection = deviceId ? (
@@ -928,7 +933,7 @@ export function ProjectModal({
 
             {docMode === 'create_template' && (
               <div className="prj-doc-detail">
-                <span className="prj-mono">{(docPath || `projects/${effectiveSlug}`)}.md</span>
+                <span className="prj-mono">{(docPath || `projects/${effectiveSlug}/index`)}.md</span>
                 <span className="prj-doc-badge is-agent">{t('projects.modal.docTemplateHint')}</span>
               </div>
             )}
@@ -990,7 +995,7 @@ export function ProjectModal({
             <span>
               {docMode === 'none'
                 ? t('projects.modal.shieldUnbound', { device: deviceName, autonomy: t(`projects.autonomy.${autonomyMode}`) })
-                : t('projects.modal.shieldBound', { device: deviceName, doc: effectiveDocPath ?? `projects/${effectiveSlug}`, autonomy: t(`projects.autonomy.${autonomyMode}`) })}
+                : t('projects.modal.shieldBound', { device: deviceName, doc: effectiveDocPath ?? `projects/${effectiveSlug}/index`, autonomy: t(`projects.autonomy.${autonomyMode}`) })}
             </span>
           </div>
         </div>
@@ -1110,7 +1115,7 @@ export function ProjectModal({
             <div className="prj-doc-detail">
               <FileText size={13} aria-hidden />
               <span className="prj-mono grow">
-                {(project.configDocPath || `${project.docPath || `projects/${project.slug}`}/config`)}.md
+                {(project.configDocPath || projectConfigDocPath(project.docPath, project.slug))}.md
               </span>
               {onOpenDoc && (
                 <Button
@@ -1118,7 +1123,7 @@ export function ProjectModal({
                   size="sm"
                   variant="ghost"
                   disabled={busy}
-                  onClick={() => onOpenDoc(project.configDocPath || `${project.docPath || `projects/${project.slug}`}/config`)}
+                  onClick={() => onOpenDoc(project.configDocPath || projectConfigDocPath(project.docPath, project.slug))}
                 >
                   {t('projects.modal.openConfigDoc')}
                 </Button>

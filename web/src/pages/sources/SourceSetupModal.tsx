@@ -14,7 +14,6 @@ import {
   EyeOff,
   FileUp,
   PlugZap,
-  ShieldAlert,
   ShieldCheck,
 } from 'lucide-react'
 import { AiMark, Check, Copy, Lock, MessageCircle, RefreshCw } from '../../ui/icons'
@@ -26,7 +25,6 @@ import { copyText } from '../../lib/clipboard'
 import {
   sourcesApi,
   type CreateSourceInput,
-  type DeviceSummary,
   type ImapPreset,
   type ImportResult,
   type InfoSource,
@@ -152,7 +150,6 @@ export function SourceSetupModal({
   sources,
   platformMeta,
   imapPresets,
-  devices,
   onAskChief,
   onClose,
   onCreated,
@@ -161,7 +158,6 @@ export function SourceSetupModal({
   sources: InfoSource[]
   platformMeta?: PlatformCapability
   imapPresets: ImapPreset[]
-  devices: DeviceSummary[]
   onAskChief?: (prompt: string) => void
   onClose(): void
   onCreated(source: InfoSource, token: string, results?: ImportResult): Promise<void>
@@ -190,12 +186,6 @@ export function SourceSetupModal({
 
   // Connector-specific state
   const [clawbotClaim, setClawbotClaim] = useState<ClawbotConfirmedPayload | null>(null)
-  const [weflowDeviceId, setWeflowDeviceId] = useState(() => {
-    const online = devices.find((d) => d.online) ?? devices[0]
-    return online?.id ?? ''
-  })
-  const [weflowUrl, setWeflowUrl] = useState('http://127.0.0.1:5031')
-  const [weflowToken, setWeflowToken] = useState('')
 
   const [feishuRegion, setFeishuRegion] = useState<'feishu' | 'lark'>('feishu')
   const [feishuAppId, setFeishuAppId] = useState('')
@@ -251,13 +241,6 @@ export function SourceSetupModal({
       }
     }
   }, [testResult])
-
-  useEffect(() => {
-    if (!weflowDeviceId && devices.length > 0) {
-      const online = devices.find((d) => d.online) ?? devices[0]
-      if (online) setWeflowDeviceId(online.id)
-    }
-  }, [devices, weflowDeviceId])
 
   const safeStepIdx = Math.min(stepIdx, steps.length - 1)
   const currentStep = steps[safeStepIdx]
@@ -316,14 +299,6 @@ export function SourceSetupModal({
           connectionMode: 'cloud',
           connectorConfig: {},
           connectorSecret: clawbotClaim?.claimToken ? { clawbotClaimToken: clawbotClaim.claimToken } : undefined,
-        }
-      case 'wechat_weflow':
-        return {
-          placement: 'local_device',
-          connectionMode: 'local_device',
-          deviceId: weflowDeviceId || undefined,
-          connectorConfig: { baseUrl: weflowUrl.trim() || 'http://127.0.0.1:5031' },
-          connectorSecret: weflowToken.trim() ? { apiToken: weflowToken.trim() } : undefined,
         }
       case 'feishu_app':
         return {
@@ -537,18 +512,15 @@ export function SourceSetupModal({
     const base =
       provider === 'wechat_clawbot'
         ? (lang === 'zh' ? '微信' : 'WeChat')
-        : provider === 'wechat_weflow'
-          ? (lang === 'zh' ? '微信 (WeFlow)' : 'WeChat (WeFlow)')
-          : provider === 'imap'
-            ? mailBase
-            : cleanKindTitle(kind, t('sources.kind.' + kind), lang)
+        : provider === 'imap'
+          ? mailBase
+          : cleanKindTitle(kind, t('sources.kind.' + kind), lang)
     if (account.trim()) return account.trim()
     const count = sources.filter((s) => s.kind === kind).length
     return count ? `${base} ${count + 1}` : base
   }
 
   const supportsTest =
-    provider === 'wechat_weflow' ||
     provider === 'feishu_app' ||
     provider === 'imap' ||
     provider === 'telegram_bot' ||
@@ -557,7 +529,6 @@ export function SourceSetupModal({
 
   const connectReady = (() => {
     if (provider === 'wechat_clawbot') return Boolean(clawbotClaim?.claimToken)
-    if (provider === 'wechat_weflow') return Boolean(weflowDeviceId)
     if (provider === 'feishu_app') return Boolean((feishuAppId.trim() && feishuAppSecret.trim()) || feishuUserToken.trim())
     if (provider === 'imap') return Boolean(imapHost.trim() && imapUser.trim() && imapPass.trim())
     if (provider === 'telegram_bot') return Boolean(tgToken.trim())
@@ -570,7 +541,6 @@ export function SourceSetupModal({
   const connectBlockHint = (() => {
     if (connectReady) return ''
     if (provider === 'wechat_clawbot') return t('sources.wizard.hint.clawbot')
-    if (provider === 'wechat_weflow') return t('sources.wizard.hint.weflow')
     if (provider === 'file_import') return t('sources.wizard.hint.files')
     return t('sources.wizard.hint.credentials')
   })()
@@ -657,23 +627,21 @@ export function SourceSetupModal({
   const connectHeading =
     provider === 'wechat_clawbot'
       ? t('sources.simple.head.clawbot')
-      : provider === 'wechat_weflow'
-        ? t('sources.simple.head.weflow')
-        : provider === 'imap'
-          ? t('sources.simple.head.imap')
-          : provider === 'feishu_app'
-            ? t('sources.simple.head.feishuApp')
-            : provider === 'slack_socket'
-              ? t('sources.simple.head.slackToken')
-              : provider === 'discord_bot'
-                ? t('sources.simple.head.discordBot')
-                : provider === 'telegram_bot'
-                  ? t('sources.simple.head.telegramBot')
-                  : provider === 'file_import'
-                    ? t('sources.simple.head.file')
-                    : provider === 'external_bridge'
-                      ? t('sources.simple.head.bridge')
-                      : t('sources.simple.head.token')
+      : provider === 'imap'
+        ? t('sources.simple.head.imap')
+        : provider === 'feishu_app'
+          ? t('sources.simple.head.feishuApp')
+          : provider === 'slack_socket'
+            ? t('sources.simple.head.slackToken')
+            : provider === 'discord_bot'
+              ? t('sources.simple.head.discordBot')
+              : provider === 'telegram_bot'
+                ? t('sources.simple.head.telegramBot')
+                : provider === 'file_import'
+                  ? t('sources.simple.head.file')
+                  : provider === 'external_bridge'
+                    ? t('sources.simple.head.bridge')
+                    : t('sources.simple.head.token')
 
   const footerHint = (() => {
     if (currentStep === 'connect') {
@@ -693,8 +661,8 @@ export function SourceSetupModal({
   const guideHead = guideHeaderKey(provider, { imapPresetId, feishuRegion })
   const canSkipFailedTest =
     Boolean(testResult && !testResult.ok) &&
-    ((provider === 'wechat_weflow' && testResult?.errorCode === 'E_DEVICE_OFFLINE') ||
-      (isMail && testResult?.errorCode !== 'E_CONNECTOR_AUTH'))
+    isMail &&
+    testResult?.errorCode !== 'E_CONNECTOR_AUTH'
 
   const handleCopyChip = (val: string) => {
     void copyText(val).then((ok) =>
@@ -887,97 +855,6 @@ export function SourceSetupModal({
                       <span>{t('sources.wizard.authReady')}</span>
                     </div>
                   )}
-                </div>
-              )}
-
-              {/* WeChat WeFlow Local Sync */}
-              {provider === 'wechat_weflow' && (
-                <div className="sources-provider-panel">
-                  {renderGuideBox(guideSteps, guideHead)}
-
-                  <div className="sources-field">
-                    <span>{t('sources.weflow.deviceLabel')}</span>
-                    {devices.length === 0 ? (
-                      <p className="sources-warn-note">{t('sources.weflow.noDevice')}</p>
-                    ) : (
-                      <SelectField
-                        value={weflowDeviceId}
-                        ariaLabel={t('sources.weflow.deviceLabel')}
-                        sheetTitle={t('sources.weflow.deviceLabel')}
-                        options={devices.map((d) => ({
-                          value: d.id,
-                          label: d.name,
-                          meta: t(d.online ? 'sources.weflow.deviceOnline' : 'sources.weflow.deviceOffline'),
-                        }))}
-                        onChange={(v) => {
-                          setWeflowDeviceId(v)
-                          clearTest()
-                        }}
-                      />
-                    )}
-                  </div>
-
-                  <p className="sources-calm-note">{t('sources.simple.weflow.offlineTip')}</p>
-                  <p className="sources-calm-note">{t('sources.custom.weflowCompliance')}</p>
-                  <div className="sources-custom-callout-actions">
-                    <a
-                      className="sources-guide-link"
-                      href={customSourcesDocUrl(lang, 'weflow')}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      <BookOpen size={13} aria-hidden />
-                      <span>{t('sources.custom.weflowDocsBtn')}</span>
-                      <ExternalLink size={12} aria-hidden />
-                    </a>
-                    {onAskChief && (
-                      <Button
-                        variant="ghost"
-                        icon={AiMark}
-                        onClick={() => {
-                          onClose()
-                          onAskChief(t('sources.custom.askChiefWeflow'))
-                        }}
-                      >
-                        {t('sources.custom.askChiefWeflowBtn')}
-                      </Button>
-                    )}
-                  </div>
-
-                  <details className="sources-collapse">
-                    <summary>{t('sources.simple.advanced')}</summary>
-                    <div className="sources-collapse-body">
-                      <div className="sources-form-row">
-                        <label className="sources-field">
-                          {t('sources.weflow.urlLabel')}
-                          <input
-                            className="input"
-                            value={weflowUrl}
-                            onChange={(e) => {
-                              setWeflowUrl(e.target.value)
-                              clearTest()
-                            }}
-                            placeholder="http://127.0.0.1:5031"
-                          />
-                        </label>
-                        <label className="sources-field">
-                          {t('sources.weflow.tokenLabel')}
-                          <SecretInput
-                            value={weflowToken}
-                            onChange={(v) => {
-                              setWeflowToken(v)
-                              clearTest()
-                            }}
-                            placeholder="Bearer token"
-                          />
-                        </label>
-                      </div>
-                      <p className="sources-license-note">
-                        <ShieldAlert size={13} /> {t('sources.weflow')}
-                      </p>
-                      <code className="sources-cmd">{t('sources.weflow.cliFallbackCmd')}</code>
-                    </div>
-                  </details>
                 </div>
               )}
 
@@ -1345,7 +1222,6 @@ export function SourceSetupModal({
                       <li>{t('sources.custom.ex.meeting')}</li>
                       <li>{t('sources.custom.ex.im')}</li>
                       <li>{t('sources.custom.ex.auto')}</li>
-                      <li>{t('sources.custom.ex.weflow')}</li>
                     </ul>
                   </details>
                 </div>

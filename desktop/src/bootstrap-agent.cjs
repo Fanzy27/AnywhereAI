@@ -1123,7 +1123,64 @@ function createBootstrapAgentManager({
             emit(session.id, { type: "tool_done", tool: name, ok: false, error: "E_VALIDATION" });
             return { ok: false, error: "E_VALIDATION", detail: "url and either deviceCode or clientToken are required" };
           }
-          if (deviceCode) {
+          if (typeof setup.inspectMigration === "function" && typeof setup.completeRemoteSwitch === "function") {
+            const inspection = await raceWithAbort(
+              setup.inspectMigration({
+                url,
+                ...(deviceCode ? { code: deviceCode } : { clientToken }),
+                ...(args.deviceName ? { deviceName: String(args.deviceName) } : {}),
+                allowInsecureHttp: args.allowInsecureHttp === true,
+              }),
+              signal,
+            );
+            if (inspection?.needsChoice) {
+              const meta = session.lastInstallMeta || {};
+              const safeClientCode = loopbackUrl ? "" : (typeof args.clientCode === "string" ? args.clientCode : "");
+              const deepLink = safeClientCode ? `anywhereai://join?url=${encodeURIComponent(url)}&code=${encodeURIComponent(safeClientCode)}` : undefined;
+              emit(session.id, {
+                type: "migration_conflict_card",
+                pendingJoinId: inspection.pendingJoinId,
+                url,
+                inspection,
+                ...(safeClientCode ? { clientCode: safeClientCode } : {}),
+                ...(deepLink ? { deepLink } : {}),
+                ...(meta.tlsMode ? { tlsMode: meta.tlsMode } : {}),
+                ...(meta.serviceManager ? { serviceManager: meta.serviceManager } : {}),
+                ...(meta.containerType ? { containerType: meta.containerType } : {}),
+                ...(typeof meta.isIntranet === "boolean" ? { isIntranet: meta.isIntranet } : {}),
+                ...(meta.listenHost ? { listenHost: meta.listenHost } : {}),
+                ...(typeof meta.listenPort === "number" ? { listenPort: meta.listenPort } : {}),
+                ...(meta.manageCommand ? { manageCommand: meta.manageCommand } : {}),
+                ...(meta.logPath ? { logPath: meta.logPath } : {}),
+                ...(meta.codeCommand ? { codeCommand: meta.codeCommand } : {}),
+                ...(Array.isArray(meta.notices) && meta.notices.length ? { notices: meta.notices } : {}),
+              });
+              emit(session.id, { type: "tool_done", tool: name, ok: true, summary: `migration_choice:${inspection.scenario}` });
+              return {
+                ok: true,
+                pendingMigrationChoice: true,
+                pendingJoinId: inspection.pendingJoinId,
+                scenario: inspection.scenario,
+                url,
+                message:
+                  inspection.scenario === "both_have_data"
+                    ? "Both Local Edition and the remote server contain existing data/Chief history. The interactive migration & conflict choice dialog has been shown to the user—wait for them to pick a strategy (Keep Server / Merge + Chief Handoff / Override with Local) before proceeding."
+                    : "Local Edition has existing data while the remote server is empty. The migration choice dialog has been shown to the user so they can decide whether to migrate local data and hand off Chief memory to the new server.",
+              };
+            }
+            joined = await raceWithAbort(
+              setup.completeRemoteSwitch({
+                pendingJoinId: inspection.pendingJoinId,
+                plan: {
+                  strategy: "server_only",
+                  docConflictPolicy: "keep_both",
+                  chiefPolicy: "discard_local",
+                  modelPolicy: args.syncModelApi === false ? "keep_server" : "if_unconfigured",
+                },
+              }),
+              signal,
+            );
+          } else if (deviceCode) {
             joined = await raceWithAbort(
               setup.joinRemote({
                 url,
@@ -1151,25 +1208,32 @@ function createBootstrapAgentManager({
         let chiefSyncHttpStatus = 0;
         let chiefSyncReason = "";
         if (args.syncModelApi !== false) {
-          const syncRes = await raceWithAbort(
-            setup.syncModelToServer().catch((err) => ({
-              synced: false,
-              error: err instanceof Error ? err.message : "E_NETWORK",
-            })),
-            signal,
-          );
+          const syncRes = joined?.chiefSync
+            ? joined.chiefSync
+            : await raceWithAbort(
+                setup.syncModelToServer().catch((err) => ({
+                  synced: false,
+                  error: err instanceof Error ? err.message : "E_NETWORK",
+                })),
+                signal,
+              );
           chiefSynced = Boolean(syncRes?.synced);
           chiefOnline = Boolean(syncRes?.chief?.chiefOnline);
           chiefConfigured = Boolean(syncRes?.chief?.configured || chiefSynced);
           chiefSyncReason = typeof syncRes?.reason === "string" ? syncRes.reason : "";
-          if (!chiefSynced && chiefSyncReason !== "not_ready") {
+          const benignSkip =
+            chiefSyncReason === "not_ready" ||
+            chiefSyncReason === "no_local_model" ||
+            chiefSyncReason === "server_already_configured" ||
+            chiefSyncReason === "kept_server";
+          if (!chiefSynced && !benignSkip) {
             chiefSyncError = typeof syncRes?.detail === "string" && syncRes.detail
               ? `${syncRes?.error || "E_SYNC_FAILED"}: ${syncRes.detail}`
               : String(syncRes?.error || "E_SYNC_FAILED");
             chiefSyncHttpStatus = Number(syncRes?.status) || 0;
           }
           // After syncing model API, actively verify Chief wakes up and connects to the hub (don't blindly declare success).
-          if (chiefSynced && !chiefOnline && typeof setup.getChiefModelStatus === "function" && chiefOnlinePollMs > 0) {
+          if ((chiefSynced || chiefConfigured) && !chiefOnline && typeof setup.getChiefModelStatus === "function" && chiefOnlinePollMs > 0) {
             const deadline = Date.now() + chiefOnlinePollMs;
             while (Date.now() < deadline && !signal?.aborted) {
               await raceWithAbort(new Promise((r) => setTimeout(r, Math.max(1, chiefOnlineIntervalMs))), signal).catch(() => {});
@@ -1186,7 +1250,7 @@ function createBootstrapAgentManager({
                 }
               }
             }
-          } else if (!chiefSynced && chiefSyncReason === "not_ready" && typeof setup.getChiefModelStatus === "function") {
+          } else if (!chiefSynced && benignSkip && typeof setup.getChiefModelStatus === "function") {
             const st = await raceWithAbort(
               setup.getChiefModelStatus().catch(() => null),
               signal,

@@ -42,7 +42,7 @@ import { checkServer, initializeDocuments } from '../../lib/setup'
 import { errText } from '../../features/live/errors'
 import { docSync } from '../../features/live/docSync'
 import { getPrefs, setPrefs, usePrefs } from './prefs'
-import { AccentSwatchPicker, DAILY_TIME_PRESETS, MobileLayoutPreview, MobileLayoutStylePicker, ThemeModePicker } from './lookControls'
+import { AccentSwatchPicker, DAILY_TIME_PRESETS, LangQuickSwitch, MobileLayoutPreview, MobileLayoutStylePicker, ThemeModePicker } from './lookControls'
 import { ServerSetupGuide } from './ServerSetupGuide'
 import './settings.css'
 
@@ -322,6 +322,7 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today' | 'chat')
             {/* Top utility bar: quiet appearance & guide triggers (zero clutter on main canvas) */}
             <header className="mobile-top">
               <div className="mobile-top-actions">
+                <LangQuickSwitch value={lang} onChange={setLang} disabled={busy} variant="pill" />
                 <button
                   type="button"
                   className="mobile-util-pill"
@@ -718,6 +719,7 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today' | 'chat')
           <div className="mobile-daily-stage">
             <header className="mobile-top">
               <div className="mobile-top-actions">
+                <LangQuickSwitch value={lang} onChange={setLang} disabled={busy} variant="pill" />
                 {onClose && (
                   <button type="button" className="mobile-util-icon" aria-label={t('common.close')} onClick={onClose}>
                     <X size={17} aria-hidden />

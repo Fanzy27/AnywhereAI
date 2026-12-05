@@ -60,7 +60,7 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-  IN["Cloud 24h / Local WeFlow / Bridges"] --> ING["Core Ingest API\n(Server-Side Scope Filter)"]
+  IN["Cloud 24h / Custom Bridges"] --> ING["Core Ingest API\n(Server-Side Scope Filter)"]
   ING --> WIN["Windowing\n(10m quiet / 50 msgs)"]
   WIN --> MON["Read-Only Monitor Bot\n(Isolated Worker Session)"]
   MON --> T1["doc_patch / todo\n→ L1/L2/L3 Policy → commit()"]
@@ -78,11 +78,11 @@ flowchart LR
 | `packages/docs/` | `@anywhereai/docs` | Shared Markdown engine: parsers, 5-layer validators, sharding, `AGENTS.md` guide chains, starter packs, Obsidian importer, RFC 5545 ICS/RRULE |
 | `server/core/` | `@anywhereai/core` | Personal Hub server (TypeScript + Fastify + Postgres 16 / `pgvector`): auth & pairing, durable timeline & SSE replay, `commit()` pipeline, MCP registry & relay, cloud source connectors, calendar sync, Web Push, content-addressed attachments |
 | `agents/` | `@anywhereai/agents` | Server-side agent runtime & `anywhere-bridge` plugin: mounts Hub MCP, injects ETag-cached live board & vault overview, enforces read-only Monitor Bot and scoped Project Bot policies |
-| `node/` | `@anywhereai/node` | Device Node runtime: outbound WSS hub link, Claude SDK/CLI adapter, pooled Codex app-server, 28+ ACP CLI dialects, POSIX process supervisor, SSH relay transport, directory write leases, local WeFlow monitor, workspace files & PTY terminal |
+| `node/` | `@anywhereai/node` | Device Node runtime: outbound WSS hub link, Claude SDK/CLI adapter, pooled Codex app-server, 28+ ACP CLI dialects, POSIX process supervisor, SSH relay transport, directory write leases, local source manager, workspace files & PTY terminal |
 | `web/` | `anywhereai-web` | Multi-platform UI (Vite + React 19 + TypeScript): Alabaster Atelier desktop/tablet/mobile SPA, Orca-inspired virtualized chat engine, LiveDoc editor, Inspector workbench, VAPID Web Push service worker |
 | `desktop/` | `anywhereai-desktop` | Electron 44 desktop shell (macOS / Windows / Linux): slim titlebar, tray, global Quick Capture hotkey, OS keychain (`safeStorage`), bundled Device Node, embedded browser view |
 | `mobile/` | Capacitor shell | Native Android & iOS companion wrapping `web/dist` with local scheduled notifications, native QR pairing, keyboard viewport handling, and deep links |
-| `bridges/` | Zero-dependency CLI bridges | Standalone Node 24 bridges (`source-feed.mjs`, `weflow-bridge.mjs`) for headless or non-desktop setups |
+| `bridges/` | Zero-dependency CLI bridges | Standalone Node 24 universal bridges (`folder-bridge.mjs`, `source-feed.mjs`) for local folders and JSON exports |
 | `ops/` | Self-hosting & release scripts | `install-server.sh`, `nginx-anywhereai.conf`, systemd units, `build-release.mjs`, analytics export |
 
 ---
@@ -106,4 +106,4 @@ AnywhereAI is designed for **high autonomy with high human control**:
 ### Secrets & Transport Hardening
 - **AES-256-GCM SecretVault**: All OAuth2 tokens, IMAP app passwords, MCP credentials, and connector secrets are encrypted at rest in Postgres using random IVs and authentication tags.
 - **Zero Browser Token Exposure**: OAuth2 PKCE flows exchange codes server-side and return only short-lived opaque claim tokens; Desktop stores client tokens in the OS Keychain via Electron `safeStorage`.
-- **SSRF & Content Protections**: Web Push endpoints, MCP HTTP servers, external calendar URLs, and local WeFlow connectors enforce strict SSRF/loopback guards; uploaded attachments are SHA-256 content-addressed and served with `nosniff` and strict CSP headers.
+- **SSRF & Content Protections**: Web Push endpoints, MCP HTTP servers, and external calendar URLs enforce strict SSRF/loopback guards; uploaded attachments are SHA-256 content-addressed and served with `nosniff` and strict CSP headers.

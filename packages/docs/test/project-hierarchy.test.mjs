@@ -10,6 +10,7 @@ import {
   latestSubtreeUpdatedAt,
   nearestProjectOf,
   projectAncestorsOf,
+  projectDirOf,
   shapeTree,
 } from '../src/docTree.ts'
 import { withBodyNodes, withFolderNodes } from '../src/allFiles.ts'
@@ -163,4 +164,57 @@ test('docRoleOf classifies document types into entity, subdoc, temporal, and met
   assert.equal(docRoleOf('daily'), 'temporal')
   assert.equal(docRoleOf('memory'), 'meta')
   assert.equal(docRoleOf('guide'), 'meta')
+})
+
+test('folder-based projects (projects/<slug>/index) nest cleanly, resolve @project(slug), and coexist with legacy flat projects', () => {
+  assert.equal(projectDirOf('projects/alpha/index'), 'projects/alpha')
+  assert.equal(projectDirOf('projects/alpha/index.md'), 'projects/alpha')
+  assert.equal(projectDirOf('projects/alpha'), 'projects/alpha')
+  assert.equal(projectDirOf('projects/alpha/sub/index'), 'projects/alpha/sub')
+
+  const items = [
+    { path: 'projects/alpha/index', type: 'project', updatedAt: '2026-11-20T10:00:00' },
+    { path: 'projects/alpha/log', type: 'project-log', updatedAt: '2026-11-28T10:00:00' },
+    { path: 'projects/alpha/tasks/fix-bug', type: 'note', updatedAt: '2026-11-26T10:00:00' },
+    { path: 'projects/alpha/docs/spec', type: 'note', updatedAt: '2026-11-24T10:00:00' },
+    { path: 'projects/alpha/sub/index', type: 'project', updatedAt: '2026-11-25T10:00:00' },
+    { path: 'projects/alpha/sub/tasks/sub-task', type: 'note', updatedAt: '2026-11-27T10:00:00' },
+    { path: 'projects/legacy', type: 'project', updatedAt: '2026-11-19T10:00:00' },
+  ]
+  const typeByPath = new Map(items.map((x) => [x.path, x.type]))
+
+  assert.equal(isTopLevelProject('projects/alpha/index', typeByPath), true)
+  assert.equal(isTopLevelProject('projects/alpha/sub/index', typeByPath), false)
+  assert.equal(isTopLevelProject('projects/legacy', typeByPath), true)
+  assert.deepEqual(projectAncestorsOf('projects/alpha/sub/tasks/sub-task', typeByPath), ['projects/alpha/sub/index', 'projects/alpha/index'])
+  assert.equal(nearestProjectOf('projects/alpha/tasks/fix-bug', typeByPath), 'projects/alpha/index')
+  assert.equal(nearestProjectOf('projects/alpha/docs/spec', typeByPath), 'projects/alpha/index')
+
+  const tree = buildProjectTree(items)
+  assert.deepEqual(tree.map((n) => n.doc.path), ['projects/alpha/index', 'projects/legacy'])
+  assert.equal(tree[0].subprojects[0].doc.path, 'projects/alpha/sub/index')
+  assert.deepEqual(
+    tree[0].subdocs.map((d) => d.path).sort(),
+    ['projects/alpha/docs/spec', 'projects/alpha/log', 'projects/alpha/tasks/fix-bug'],
+  )
+
+  const docs = [
+    { path: 'projects/alpha/index', title: 'Alpha 项目', type: 'project' },
+    { path: 'projects/alpha/sub/index', title: 'Alpha 子项目', type: 'project' },
+    { path: 'projects/alpha/log', title: 'Alpha 日志', type: 'project-log' },
+    { path: 'inbox/tasks', title: '待办', type: 'tasks' },
+  ]
+  const bodies = {
+    'projects/alpha/index': '---\ntype: project\ncreated: 2026-11-20\n---\n# Alpha 项目\n\n## 待办\n- [ ] 主任务\n',
+    'projects/alpha/sub/index': '---\ntype: project\ncreated: 2026-11-21\n---\n# Alpha 子项目\n\n## 待办\n- [ ] 子任务\n',
+    'projects/alpha/log': '---\ntype: project-log\ncreated: 2026-11-22\n---\n# Alpha 日志\n\n## 日志\n- [ ] 日志待办\n',
+    'inbox/tasks': '---\ntype: tasks\ncreated: 2026-11-25\n---\n# 待办\n- [ ] 收件箱关联 @project(alpha) <!-- todo:td_folder_slug -->\n- [ ] 目录路径关联 @project(projects/alpha) <!-- todo:td_folder_dir -->\n',
+  }
+  const idx = buildIndex(docs, (p) => bodies[p])
+  assert.equal(idx.todos.find((t) => t.text === '主任务')?.projectPath, 'projects/alpha/index')
+  assert.equal(idx.todos.find((t) => t.text === '子任务')?.projectPath, 'projects/alpha/sub/index')
+  assert.deepEqual(idx.todos.find((t) => t.text === '子任务')?.projectAncestors, ['projects/alpha/index'])
+  assert.equal(idx.todos.find((t) => t.text === '日志待办')?.projectPath, 'projects/alpha/index')
+  assert.equal(idx.todos.find((t) => t.id === 'td_folder_slug')?.projectPath, 'projects/alpha/index')
+  assert.equal(idx.todos.find((t) => t.id === 'td_folder_dir')?.projectPath, 'projects/alpha/index')
 })

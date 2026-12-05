@@ -905,6 +905,7 @@ function createDesktopPetManager({
   showWindow,
   capture,
   onConfigChange,
+  initialLang,
 }) {
   const MAC = process.platform === 'darwin'
   const petStateFile = () => path.join(app.getPath('userData'), 'pet-state.json')
@@ -938,7 +939,9 @@ function createDesktopPetManager({
   let petWin = null
   let snipWin = null
   let viewMode = 'idle' // 'idle' | 'alert' | 'panel'
-  let lastSnapshot = sanitizePetSnapshot({})
+  let lastSnapshot = sanitizePetSnapshot({
+    ...(initialLang === 'en' || initialLang === 'zh' ? { lang: initialLang } : {}),
+  })
   let dragOffset = null
   let lastLayout = null
   let isInteractive = true
@@ -1902,6 +1905,12 @@ function createDesktopPetManager({
     toggle: () => configure({ enabled: !config.enabled }),
     ensureOnTop: () => pinPetOnTop({ showIfHidden: true }),
     syncMainWindowFocus,
+    setLang: (nextLang) => {
+      if (nextLang !== 'zh' && nextLang !== 'en') return
+      if (lastSnapshot.lang === nextLang) return
+      lastSnapshot = { ...lastSnapshot, lang: nextLang }
+      pushSnapshotToPet()
+    },
     resetPosition,
     startIfEnabled,
     shutdown: () => {

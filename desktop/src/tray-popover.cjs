@@ -373,6 +373,7 @@ function createTrayPopoverManager({
   loadBuildImage,
   shortcut,
   getShortcut,
+  initialLang,
 }) {
   const configFile = () => path.join(app.getPath('userData'), 'menubar-notify.json')
 
@@ -408,7 +409,9 @@ function createTrayPopoverManager({
   let alertHovering = false
   let lastShownArrivalSeq = 0
   let activeArrival = null // { seq, items } | null
-  let latestSync = sanitizeTraySyncPayload({})
+  let latestSync = sanitizeTraySyncPayload({
+    ...(initialLang === 'en' || initialLang === 'zh' ? { lang: initialLang } : {}),
+  })
   let hasSyncedReminders = false
   let fallbackBadgeCount = 0
 
@@ -979,6 +982,12 @@ function createTrayPopoverManager({
     setEnabled,
     setFallbackBadge,
     syncReminders,
+    setLang: (nextLang) => {
+      if (nextLang !== 'zh' && nextLang !== 'en') return
+      if (latestSync.lang === nextLang) return
+      latestSync = { ...latestSync, lang: nextLang }
+      pushStateToTrayWindow()
+    },
     handlePetConfigChange,
     togglePopover,
     hideWindow,

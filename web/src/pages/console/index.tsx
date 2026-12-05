@@ -20,6 +20,7 @@ import { wireAgentId } from '../../lib/api/mappers'
 import { useLiveProjects } from '../../features/live/useLive'
 import { collectProjectBotIds, isBuiltinWorkerBot, isProjectBotAgent } from '../../features/chat/botUi'
 import { useStore } from '../../lib/store'
+import { projectDirOf } from '../../lib/docTree'
 import { useLang, useT } from '../../lib/i18n'
 import { useActivePage } from '../../lib/active'
 import { NOW, localIso } from '../../data/mock'
@@ -322,8 +323,9 @@ export function AgentDetail({ agent: a, project, onClose, go, onPause, panel }: 
   const dev = devices.find((d) => d.id === (project?.deviceId ?? a.deviceId))
   const displayName = project ? t('projects.console.keeperTitle', { name: project.name }) : a.name
   const roleLabel = project ? t('projects.sidebar.keeper') : a.role
-  const readScope = project ? (project.docPath ? `${project.docPath}/**` : t('projects.console.docUnboundScope')) : a.docScope.read
-  const writeScope = project ? (project.docPath ? `${project.docPath}/**` : t('projects.console.docUnboundScope')) : a.docScope.write
+  const docScopeLabel = project?.docPath ? `${projectDirOf(project.docPath) || project.docPath}/**` : t('projects.console.docUnboundScope')
+  const readScope = project ? docScopeLabel : a.docScope.read
+  const writeScope = project ? docScopeLabel : a.docScope.write
   const steps = live ? [] : (activity(lang)[a.id] ?? []).slice(0, 5)
   const counts = dev ? TIERS.map((k) => ({ k, n: dev.tools.filter((x) => x.tier === k).length })).filter((x) => x.n) : []
   const isolationText = project

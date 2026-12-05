@@ -75,7 +75,7 @@ See [Markdown Vault & Starter Packs](documents.md) for full details.
 Turn passive chat noise into structured clarity without copy-pasting:
 
 - **24/7 Cloud Connectors**: Gmail & Outlook (OAuth2 PKCE, strictly read-only), universal IMAP presets, Feishu / Lark, Slack, Discord, Telegram, and WeChat ClawBot (QR login).
-- **Local Device & Bridges**: Local WeChat monitoring via user-managed WeFlow (`127.0.0.1` loopback only), zero-dependency CLI bridges (`source-feed`, `weflow-bridge`), SMS forwarders, and manual file imports.
+- **Universal Open Ingest & Bridges**: Zero-dependency CLI bridges (`folder-bridge`, `source-feed`), open HTTP push (`POST /api/v1/ingest/push`) for any external tool or script (e.g. WeFlow, DingTalk, iMessage, webhooks), and manual file imports.
 - **Read-Only Monitor Bot**: Windows incoming messages (10 min silence / 50 messages) in isolated worker sessions, reads your Vault strictly read-only, extracts tasks/notes/events, and escalates complex work to Chief.
 
 See [Information Sources & Monitoring](sources.md) for the complete platform matrix.

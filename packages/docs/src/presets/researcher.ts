@@ -5,7 +5,12 @@ import { LIFE_NAV_ENTRY, journalSeed, lifeSeed, memorySeed, projectSeed } from '
 const jr = journalSeed()
 const lf = lifeSeed()
 const mem = memorySeed()
-const pj = projectSeed('first-paper', { zh: '我的第一篇论文', en: 'My first paper' }, { zh: '写清这篇论文要回答的问题和截止日期。', en: 'State the question this paper answers and its deadline.' })
+const pj = projectSeed(
+  'first-paper',
+  { zh: '我的第一篇论文', en: 'My first paper' },
+  { zh: '写清这篇论文要回答的问题和截止日期。', en: 'State the question this paper answers and its deadline.' },
+  { extraFolders: [{ slug: 'experiments', zh: '实验记录', en: 'Experiments' }] },
+)
 
 const homeZh = md(
   '---', 'type: workbench', 'created: 2026-11-18', 'density: normal', 'accent: cool', 'cards: bordered', 'greeting: true', '---', '',
@@ -43,11 +48,11 @@ const knowledgeGuideEn = md('---', 'type: guide', 'created: 2026-11-18', '---', 
   '- Never invent citations, page numbers or numbers; if unsure write “to verify” and ask the user.',
   '- In `knowledge/reading-list` only add or remove entries; keep the `## Reading` / `## Queue` headings (home embed depends on them).')
 const readingZh = md('---', 'type: note', 'created: 2026-11-18', 'summary: 当前在读与待读论文清单，首页直接嵌入「在读」小节。', '---', '# 阅读清单', '',
-  '## 在读', '> 在这里列出正在读的论文，一行一篇，可附与哪个课题相关（如 `[[projects/first-paper]]`）。', '',
+  '## 在读', '> 在这里列出正在读的论文，一行一篇，可附与哪个课题相关（如 `[[projects/first-paper/index]]`）。', '',
   '## 待读', '> 之后要读的论文放这里。', '',
   '## 已读归档', '> 读完并整理成 `knowledge/papers/` 笔记后移到这里并留双链。')
 const readingEn = md('---', 'type: note', 'created: 2026-11-18', 'summary: Active and queued reading list; the Reading section is embedded on Home.', '---', '# Reading list', '',
-  '## Reading', '> List the papers you are reading now, one per line, optionally linked to a project (e.g. `[[projects/first-paper]]`).', '',
+  '## Reading', '> List the papers you are reading now, one per line, optionally linked to a project (e.g. `[[projects/first-paper/index]]`).', '',
   '## Queue', '> Papers for later go here.', '',
   '## Done', '> Move finished papers here with a wikilink to their `knowledge/papers/` note.')
 
@@ -66,6 +71,8 @@ export const researcher: PackDef = {
     { path: 'knowledge', type: 'folder', title: { zh: '知识库', en: 'Knowledge' } },
     { path: 'knowledge/AGENTS.md', type: 'guide', title: { zh: 'AGENTS.md', en: 'AGENTS.md' }, zone: 'system' },
     { path: 'knowledge/reading-list', type: 'note', title: { zh: '阅读清单', en: 'Reading list' } },
+    { path: 'knowledge/papers', type: 'folder', title: { zh: '论文笔记', en: 'Papers' } },
+    { path: 'knowledge/notes', type: 'folder', title: { zh: '领域笔记', en: 'Domain Notes' } },
     ...lf.tree,
     ...jr.tree,
     ...pj.tree,

@@ -109,7 +109,7 @@ Connect the channels where commitments, schedules, and project requests actually
   <kbd><img src="web/src/ui/brands/slack-color.svg" alt="" width="15" valign="middle" /> Slack</kbd> &nbsp;
   <kbd><img src="web/src/ui/brands/discord.svg" alt="" width="15" valign="middle" /> Discord</kbd> &nbsp;
   <kbd><img src="web/src/ui/brands/telegram.svg" alt="" width="15" valign="middle" /> Telegram</kbd> &nbsp;
-  <kbd><img src="web/src/ui/brands/wechat.svg" alt="" width="15" valign="middle" /> WeChat (ClawBot / WeFlow)</kbd> &nbsp;
+  <kbd><img src="web/src/ui/brands/wechat.svg" alt="" width="15" valign="middle" /> WeChat (ClawBot / Open Push)</kbd> &nbsp;
   <kbd>CalDAV / ICS</kbd> &nbsp;
   <kbd>Meeting Notes &amp; Markdown Folders</kbd> &nbsp;
   <kbd>Custom Ingest API / Any Chat / Webhooks</kbd>
@@ -331,13 +331,25 @@ See [Architecture &amp; Security →](docs/guide/architecture.md) for the `commi
 | **[Architecture &amp; Security](docs/guide/architecture.md)** | Server/client topology, write pipeline, approval boundaries |
 | **[Desktop &amp; Mobile Builds](BUILD.md)** | Electron packaging, macOS notarization, native mobile builds |
 | **[Mobile App (Android / iOS)](mobile/README.md)** | Android APK, iOS native build, QR pairing |
-| **[CLI Bridges](bridges/README.md)** | Standalone `folder-bridge.mjs`, `source-feed.mjs`, and `weflow-bridge.mjs` setup |
+| **[CLI Bridges](bridges/README.md)** | Standalone universal `folder-bridge.mjs` and `source-feed.mjs` setup |
 
 ---
 
-## Contributing &amp; license
+## Build together
 
-Bug reports, ideas, and pull requests are welcome in [Issues](https://github.com/Fanzy27/AnywhereAI/issues). See [CONTRIBUTING.md](CONTRIBUTING.md) for repo layout, build commands, and bilingual checks.
+AnywhereAI started from scratching our own itch — and no single person's workflow covers everyone's. We'd love to build this together with people from all backgrounds:
+
+- **UI / UX &amp; interaction craft**: Spot an awkward layout, clunky flow, or visual detail on desktop or mobile? Design feedback, mockups, and frontend PRs are always welcome.
+- **Your workflow isn't supported yet**: Missing an information source, coding agent, calendar/notes tool, or a better way to carry context across your projects? Tell us how you actually work — even a short description of where AnywhereAI falls short helps shape the platform.
+- **Connectors, skills, starter packs &amp; engineering**: New source bridges, ACP agent adapters, MCP integrations, starter templates, deployment fixes, and docs improvements of any size.
+
+Open an issue in **[GitHub Issues](https://github.com/Fanzy27/AnywhereAI/issues)** to share your workflow or ideas, or check **[CONTRIBUTING.md](CONTRIBUTING.md)** for repo layout, dev commands, and PR conventions.
+
+<!-- Community links: add Discord & domestic community invite/QR here once created -->
+
+---
+
+## License &amp; acknowledgments
 
 AnywhereAI builds on and draws inspiration from **Orca**, **DeepSeek Harness (DSH)**, **DS-Bot**, **Agents Anywhere**, and **OAR**. See [NOTICE](NOTICE) for full third-party attributions and licenses. Licensed under the **[Apache License 2.0](LICENSE)**.
 

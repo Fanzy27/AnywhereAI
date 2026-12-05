@@ -48,6 +48,7 @@ export default {
   "status.agent.waiting_user": "Waiting on you",
   "status.agent.blocked": "Blocked",
   "status.agent.needsLogin": "Sign-in needed",
+  "status.agent.awaitingModel": "Model required",
   "status.agent.offline": "Offline",
   "status.device.online": "Online",
   "status.device.intermittent": "Intermittent",

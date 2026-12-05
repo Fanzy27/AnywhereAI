@@ -1,7 +1,8 @@
 // Pure Markdown render / parse / validate helpers for `type: project-config` documents.
 // Bidirectional source of truth alongside the `projects` DB table: humans and the Project Bot
-// can edit `projects/<slug>/config.md` (or `<docPath>/config.md`) directly, and UI/API edits
+// can edit `projects/<slug>/config.md` (or `<projectDir>/config.md`) directly, and UI/API edits
 // re-render the structured frontmatter + managed sections while preserving extra user sections.
+import { projectDirOf } from './docTree.ts'
 
 export type ProjectConfigIssueCode = 'E_PROJ_CFG_VALUE'
 
@@ -66,14 +67,16 @@ const PLACEHOLDER_ROUTING = '_（可选。填写后拥有最高优先级，例�
 const PLACEHOLDER_DESC = '_（可选。补充项目背景、技术栈或工作范围说明。）_'
 const PLACEHOLDER_LINE_RE = /^_[（(].+[）)]_$/
 
-/** Canonical vault doc path (no `.md`) for a project's Markdown config document. */
+/** Canonical vault doc path (no `.md`) for a project's Markdown config document. Strips `/config` and folder-project `/index`. */
 export function projectConfigDocPath(docPath: string | null | undefined, slug: string): string {
-  const norm = (docPath ?? '')
-    .trim()
-    .replace(/\\/g, '/')
-    .replace(/^\/+|\/+$/g, '')
-    .replace(/\.md$/i, '')
-    .replace(/\/config$/i, '')
+  const norm = projectDirOf(
+    (docPath ?? '')
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/^\/+|\/+$/g, '')
+      .replace(/\.md$/i, '')
+      .replace(/\/config$/i, ''),
+  )
   if (norm) return `${norm}/config`
   const safeSlug = slug.trim().replace(/^\/+|\/+$/g, '') || 'project'
   return `projects/${safeSlug}/config`

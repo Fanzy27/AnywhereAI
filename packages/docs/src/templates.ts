@@ -287,9 +287,11 @@ const KNOWN_PLACEHOLDER_TEXTS = new Set([
   'one-line core contribution.',
   // Starter-pack embed & note guidance lines (zh + en, both current blockquote & historical bullet forms)
   '在这里列出正在读的论文，一行一篇，可附与哪个课题相关（如 [[projects/first-paper]]）。',
+  '在这里列出正在读的论文，一行一篇，可附与哪个课题相关（如 [[projects/first-paper/index]]）。',
   '之后要读的论文放这里。',
   '读完并整理成 knowledge/papers/ 笔记后移到这里并留双链。',
   'list the papers you are reading now, one per line, optionally linked to a project (e.g. [[projects/first-paper]]).',
+  'list the papers you are reading now, one per line, optionally linked to a project (e.g. [[projects/first-paper/index]]).',
   'papers for later go here.',
   'move finished papers here with a wikilink to their knowledge/papers/ note.',
   '构建、测试、部署的命令写在这里，一行一条，附一句用途。',

@@ -18,7 +18,7 @@ AnywhereAI completely decouples **data collection** from **AI monitoring and tri
 | Use Case | Typical Data | Recommended Path |
 | --- | --- | --- |
 | **Saved meeting notes / transcripts / local notes** | `.md` / `.txt` / `.json` from Zoom, Otter, Granola, Feishu Minutes, Tencent Meeting, Whisper, Obsidian | Upload `.md`/`.txt` directly in the UI, or run the zero-dependency `bridges/folder-bridge.mjs` watcher |
-| **Any chat platform or self-hosted bridge** | DingTalk, WeCom, iMessage, QQ, WhatsApp, internal IM, any self-configured personal WeChat bridge/exporter | Pick the simplest universal pattern: direct webhook push, lightweight incremental polling script (`POST /api/v1/ingest/push`), or folder watcher |
+| **Any chat platform or self-hosted tool** | DingTalk, WeCom, iMessage, QQ, WhatsApp, internal IM, third-party WeChat tools (e.g. WeFlow) | Pick the simplest universal pattern: direct webhook push, lightweight incremental polling script (`POST /api/v1/ingest/push`), or folder watcher |
 | **Automation & arbitrary feeds** | n8n, Zapier, Make, Apple Shortcuts, GitHub/Jira webhooks, RSS, arXiv, alerts | One HTTP POST step to `/api/v1/ingest/push`—minimum payload is `{"text":"..."}` |
 
 > **Compliance boundary**: For platforms without official APIs or governed by non-commercial licenses / OS privacy controls (e.g. personal WeChat, macOS iMessage `chat.db`, enterprise full chat archives), AnywhereAI **never bundles decryption or access-bypass code**. Connect only data you are authorized to access via the standard open ingest API.
@@ -43,7 +43,7 @@ Just ask Chief or a local device agent:
 
 ## 3. 30-Second Quick Start: One HTTP Request
 
-1. Open **Sources → Add source**, choose **Generic External Bridge / Custom Push** directly under **WeChat**, **Feishu**, or **Meeting Notes**, or pick **Generic Webhook / Bridge**;
+1. Open **Sources → Add source**, choose **Push from external app** directly under **WeChat**, **Feishu**, or **Meeting Notes**, or pick **Generic Webhook / Bridge**;
 2. Keep **Accept all pushed messages & auto-discover categories** checked and finish setup to receive:
    - Push URL: `https://<your-hub>/api/v1/ingest/push`
    - Scoped one-time write token (`aai_...`)
@@ -144,19 +144,7 @@ Once `--once` or `?dryRun=true` passes, register your script with your OS user s
 - **Linux (`systemd --user`)**: create `~/.config/systemd/user/anywhereai-custom-bridge.service` with `Restart=always`, `RestartSec=10`, and `EnvironmentFile=%h/.config/anywhereai/source.env` (`chmod 600`), then run `systemctl --user enable --now anywhereai-custom-bridge.service`.
 - For laptops that sleep overnight, raise `stale_after_minutes` to `1440` (24h) or higher to avoid false stale alerts.
 
-<a id="weflow"></a>
-
-### Optional Reference Example: Personal WeChat via WeFlow
-Personal WeChat has no official history API, and community tools vary widely in protocols and licenses. AnywhereAI **never bundles WeChat decryption code and does not maintain bespoke adapters for every third-party WeChat tool**—connect any authorized tool via **Sources → Add source → WeChat → Generic External Bridge / Custom Push** using the open API above.
-
-As an optional compliance and implementation reference (multi-chat cursors, quote parsing, error heartbeats), AnywhereAI includes support for independently installed [WeFlow](https://github.com/hicccc77/WeFlow) (**CC BY-NC-SA 4.0**, non-commercial; 5.0+ requires user-supplied database components) when **Settings → API Service (`127.0.0.1:5031`) + API Token** is enabled:
-1. **Desktop Local Sync**: **Sources → Add source → WeChat → WeFlow Local Sync** (pick the paired computer and enter the API Token);
-2. **Standalone CLI bridge**:
-   ```bash
-   AA_SOURCE_CONFIG_FILE=./anywhereai-source.json \
-   WEFLOW_API_TOKEN=<YOUR_WEFLOW_TOKEN> \
-     node bridges/weflow-bridge.mjs --weflow-url http://127.0.0.1:5031 --state ~/.anywhereai-weflow.json
-   ```
+> **Platforms without official APIs (e.g. personal WeChat)**: AnywhereAI **never bundles decryption code and does not maintain bespoke adapters for individual third-party tools such as WeFlow**. If you independently run an authorized external tool (e.g. WeFlow or your own bridge/script), choose **Sources → Add source → WeChat → Push from external app** to get a scoped token and push via the universal open API above.
 
 ---
 

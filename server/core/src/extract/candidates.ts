@@ -12,6 +12,7 @@ import {
 } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import { commit } from '../docs/commit.ts'
+import { createFolder } from '../docs/folders.ts'
 import type { DocEventSink } from '../docs/types.ts'
 import { AGENT_VISIBLE_DOC_SQL, getDoc } from '../docs/query.ts'
 import type { Tokenizer } from '../docs/tokenize.ts'
@@ -521,6 +522,10 @@ async function applyCandidateCore(deps: ApplyDeps, row: CandidateRow, opts?: App
         created: new Date(now()).toISOString().slice(0, 10),
         existingBody: existingDetail?.body,
       })
+      const detailSlash = detailDoc.lastIndexOf('/')
+      if (detailSlash > 0) {
+        await createFolder(deps.db, detailDoc.slice(0, detailSlash), now)
+      }
       extraWrites.push({ path: detailDoc, body: detailBody, base_revision: existingDetail?.revision ?? 0 })
       detailWritten = true
     }

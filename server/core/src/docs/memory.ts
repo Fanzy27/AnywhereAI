@@ -138,7 +138,7 @@ export function buildVaultAtlasMarkdown(
     }
   }
 
-  // 4. Knowledge / Literature / Areas / Custom directories (excludes project trees & todo-detail docs like inbox/tasks/*)
+  // 4. Knowledge / Literature / Areas / Custom directories (excludes project trees & todo-detail docs like inbox/task-details/* or legacy inbox/tasks/*)
   const otherGroups = new Map<string, StructureDoc[]>()
   for (const d of contentDocs) {
     if (
@@ -148,6 +148,7 @@ export function buildVaultAtlasMarkdown(
       || d.zone === 'journal'
       || d.path.startsWith('calendar/')
       || d.path === 'inbox/tasks'
+      || d.path.startsWith('inbox/task-details/')
       || d.path.startsWith('inbox/tasks/')
     ) continue
     const slash = d.path.indexOf('/')

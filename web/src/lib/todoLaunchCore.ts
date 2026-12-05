@@ -2,6 +2,7 @@
 // lib/todoSessions.ts wraps this in the `useTodoLaunch()` hook; lib/store.tsx uses it inside the launch actions.
 import type { Agent, Device, ProjectView, Session, SessionState, TodoApproval, TodoItem, TodoLaunchMode, TodoState } from '../data/types'
 import { isPathWithinRoot, normalizeProjectDocPath, pickDeepestProject, sameWorkspacePath } from './api/projects'
+import { projectDirOf } from './docTree'
 import { uiAgentId, wireAgentId } from './api/mappers'
 import { collectProjectBotIds, isBuiltinWorkerBot, isDeviceExecutionAgent, isProjectBotAgent } from '../features/chat/botUi'
 
@@ -90,7 +91,8 @@ function isDocPathMatch(docPath: string, projectDocPath: string): boolean {
   const d = normalizeProjectDocPath(docPath)
   const p = normalizeProjectDocPath(projectDocPath)
   if (!d || !p) return false
-  return d === p || d.startsWith(p + '/')
+  const dir = projectDirOf(p)
+  return d === p || d === dir || (dir !== '' && d.startsWith(dir + '/'))
 }
 
 /**
@@ -121,8 +123,9 @@ export function resolveTodoProject(projects: readonly ProjectView[], todo: TodoI
       if (!p.docPath) continue
       const normP = normalizeProjectDocPath(p.docPath)
       if (!normP || !isDocPathMatch(dp, normP)) continue
-      if (!best || normP.length > best.len || (normP.length === best.len && p.id < best.project.id)) {
-        best = { project: p, len: normP.length }
+      const score = projectDirOf(normP).length || normP.length
+      if (!best || score > best.len || (score === best.len && p.id < best.project.id)) {
+        best = { project: p, len: score }
       }
     }
     if (best) return best.project

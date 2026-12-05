@@ -5,6 +5,7 @@
  *  Device presence is NOT a wake event (bugfix-contract §3.8): it lives in `device_presence` and is read on demand by the board / `device_list`, so a
  *  flapping laptop never starts a model turn or lands a user-visible message in the Chief's conversation.
  */
+import { projectDirOf } from '@anywhereai/docs'
 import type { Hub } from '../hub/hub.ts'
 import type { Config } from '../config.ts'
 import type { Log } from '../util/logger.ts'
@@ -180,8 +181,12 @@ export class ChiefService {
         aliases.add(projRow.name)
         if (projRow.doc_path) {
           aliases.add(projRow.doc_path)
-          const tail = projRow.doc_path.split('/').pop()
-          if (tail) aliases.add(tail)
+          const dir = projectDirOf(projRow.doc_path)
+          if (dir) {
+            aliases.add(dir)
+            const tail = dir.split('/').pop()
+            if (tail) aliases.add(tail)
+          }
         }
       }
     } catch { /* ignore lookup errors; keep raw metadata */ }

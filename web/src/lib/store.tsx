@@ -6,6 +6,7 @@ import type { Lang, ThemePref, AccentId, InboxItem, CalEvent, DocNode, Task, Ses
 import { ACCENT_IDS, applyAccent, getPrefs, setPrefs } from '../pages/settings/prefs'
 import { buildFirstPrompt, deriveTodoState, resolveLaunchPreview, todoSessionTitle, todoStateOf, TODO_ACTIVE, type LaunchOptions, type LaunchResult } from './todoLaunchCore'
 import { I18nProvider, translate } from './i18n'
+import { resolveInitialLang } from './locale'
 import { BODIES } from '../pages/docs/data'
 import { appendTodo, applyTodoPatch, removeTodo } from './mdTodos'
 import { serializeTodoDetailDoc, todoDetailPath } from './todoDetail'
@@ -262,15 +263,7 @@ export function useStoreSelector<T>(select: (s: Store) => T, equal?: (a: T, b: T
   return useStoreBoxSelector(useStoreBox(), select, equal)
 }
 
-const initialLang = (): Lang => {
-  const q = new URLSearchParams(window.location.search).get('lang')
-  if (q === 'en' || q === 'zh') return q
-  const pref = getPrefs().lang
-  if (pref === 'en' || pref === 'zh') return pref
-  const saved = localStorage.getItem('aa.lang')
-  if (saved === 'en' || saved === 'zh') return saved
-  return navigator.language.startsWith('zh') ? 'zh' : 'en'
-}
+const initialLang = (): Lang => resolveInitialLang()
 const initialTheme = (): ThemePref => {
   const q = new URLSearchParams(window.location.search).get('theme')
   if (q === 'light' || q === 'dark' || q === 'system') return q

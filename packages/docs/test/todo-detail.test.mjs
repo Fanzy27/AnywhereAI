@@ -5,10 +5,12 @@ import {
   buildIndex,
   extractTodoWikilinks,
   injectDetailWikilink,
+  isTodoDetailDoc,
   parseTodoDetailDoc,
   parseTodos,
   serializeTodo,
   serializeTodoDetailDoc,
+  todoDetailOwnerDir,
   todoDetailPath,
   validate,
 } from '../src/index.ts'
@@ -45,7 +47,7 @@ test('injectDetailWikilink places [[path|详情]] before @tags and avoids duplic
 
 test('companion detail Markdown doc validates cleanly, preserves extra sections on update, and hydrates buildIndex', () => {
   const path = todoDetailPath('inbox/tasks', '整理实验表格 desktop', 'md_abc123')
-  assert.match(path, /^inbox\/tasks\/desktop-[a-z0-9]+$/)
+  assert.match(path, /^inbox\/task-details\/desktop-[a-z0-9]+$/)
 
   const detailMd = serializeTodoDetailDoc({
     title: '整理实验表格 desktop',
@@ -102,4 +104,26 @@ test('companion detail Markdown doc validates cleanly, preserves extra sections 
   const patched = applyTodoPatch(plainTasks, parsedPlain.id, { detailDoc: 'inbox/tasks/todo-1234', priority: 'high' }, { docPath: 'inbox/tasks' })
   assert.ok(patched.includes('- [ ] 新任务 [[inbox/tasks/todo-1234|详情]] @prio(high)'))
   assert.ok(serializeTodo({ id: 't9', text: '测试', done: false, by: 'human', detailDoc: 'inbox/tasks/t9' }).includes('[[inbox/tasks/t9|详情]]'))
+})
+
+test('todoDetailOwnerDir & isTodoDetailDoc route detail docs to dedicated subdirs while staying compatible with legacy paths', () => {
+  assert.equal(todoDetailOwnerDir('inbox/tasks'), 'inbox/task-details')
+  assert.equal(todoDetailOwnerDir('journal/2026/12/2026-12-05'), 'inbox/task-details')
+  assert.equal(todoDetailOwnerDir('projects/alpha/index'), 'projects/alpha/tasks')
+  assert.equal(todoDetailOwnerDir('projects/alpha'), 'projects/alpha/tasks')
+  assert.equal(todoDetailOwnerDir('projects/alpha/log'), 'projects/alpha/tasks')
+  assert.equal(todoDetailOwnerDir('projects/alpha/sub/index'), 'projects/alpha/sub/tasks')
+  assert.equal(todoDetailOwnerDir('courses/assignments'), 'courses/tasks')
+
+  assert.match(todoDetailPath('projects/alpha/index', 'Benchmark latency', 'td_123456'), /^projects\/alpha\/tasks\/benchmark-latency-/)
+  assert.match(todoDetailPath('projects/alpha', 'Benchmark latency', 'td_123456'), /^projects\/alpha\/tasks\/benchmark-latency-/)
+
+  assert.equal(isTodoDetailDoc({ path: 'inbox/task-details/flight-123', type: 'note' }), true)
+  assert.equal(isTodoDetailDoc({ path: 'inbox/tasks/flight-123', type: 'note' }), true)
+  assert.equal(isTodoDetailDoc({ path: 'projects/alpha/tasks/fix-bug', type: 'note' }), true)
+  assert.equal(isTodoDetailDoc({ path: 'projects/alpha/sub/tasks/fix-bug', type: 'note' }), true)
+  assert.equal(isTodoDetailDoc({ path: 'projects/alpha/todo-legacy', type: 'note' }), true)
+  assert.equal(isTodoDetailDoc({ path: 'projects/alpha/index', type: 'project' }), false)
+  assert.equal(isTodoDetailDoc({ path: 'projects/alpha/docs/spec', type: 'note' }), false)
+  assert.equal(isTodoDetailDoc({ path: 'projects/alpha/tasks/AGENTS', type: 'guide' }), false)
 })
