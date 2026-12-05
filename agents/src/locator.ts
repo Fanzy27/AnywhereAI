@@ -130,7 +130,7 @@ function parseTeamState(state: StateFile, chiefName: string): ParsedTeamState {
   return { chiefIds, agentToSessions, sessionToAgent, projectBotSessions, workerBotSessions }
 }
 
-/** Reads state.json on demand, re-parsing only when mtime/size changed. Never writes. */
+/** Reads state.json on demand, re-parsing only when inode/mtime/ctime/size changed. Never writes. */
 export class StateJsonLocator implements ChiefLocator {
   private readonly path: string
   private readonly chiefName: string
@@ -151,7 +151,7 @@ export class StateJsonLocator implements ChiefLocator {
   private refresh(): ParsedTeamState {
     try {
       const stat = statSync(this.path)
-      const stamp = `${stat.mtimeMs}:${stat.size}`
+      const stamp = `${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`
       if (stamp !== this.stamp) {
         this.parsed = parseTeamState(JSON.parse(readFileSync(this.path, 'utf8')) as StateFile, this.chiefName)
         this.stamp = stamp
