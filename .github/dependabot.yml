@@ -9,20 +9,8 @@ updates:
         patterns:
           - "*"
 
-  - package-ecosystem: "npm"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
-    ignore:
-      - dependency-name: "*"
-        update-types: ["version-update:semver-major"]
-    groups:
-      minor-and-patch:
-        update-types:
-          - "minor"
-          - "patch"
-
+  # Note: root workspace ("/") npm updates are managed manually so `desktop/runtime-package-lock.json`
+  # stays in lockstep (`node desktop/scripts/runtime.mjs --lock`).
   - package-ecosystem: "npm"
     directory: "/web"
     schedule:
@@ -31,6 +19,7 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+      - dependency-name: "@deepseek-ai/*"
     groups:
       web-minor-and-patch:
         update-types:
