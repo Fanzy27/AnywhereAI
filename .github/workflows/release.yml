@@ -154,7 +154,7 @@ jobs:
           fi
           if [ -n "${CSC_LINK:-}" ]; then
             echo "Building Developer ID signed macOS installer (afterSign will notarize & staple .app)..."
-            node scripts/dist.mjs --mac --${{ matrix.arch }} --skip-web
+            node scripts/dist.mjs --mac --${{ matrix.arch }} --skip-web -c.mac.notarize=false
           else
             echo "MAC_CSC_LINK not set; building ad-hoc signed unsigned macOS installer..."
             node scripts/dist.mjs --mac --${{ matrix.arch }} --unsigned --skip-web
@@ -173,8 +173,53 @@ jobs:
           OUT_DMG="../release-artifacts/AnywhereAI-mac-${{ matrix.arch }}.dmg"
           cp "${DMGS[0]}" "$OUT_DMG"
 
-          # Notarize and staple the .dmg container itself when signed + credentials available
+          # Sign, notarize, and staple the .dmg container itself when signed + credentials available
           if [ -n "${CSC_LINK:-}" ]; then
+            # electron-builder deletes its ephemeral keychain on exit, so import the Developer ID cert
+            # into a short-lived keychain to sign the .dmg container before notarization.
+            DMG_KEYCHAIN="$RUNNER_TEMP/mac-dmg-sign.keychain-db"
+            DMG_KEYCHAIN_PASS="aa-dmg-temp-$(date +%s)"
+            DMG_P12="$RUNNER_TEMP/mac-dmg-sign.p12"
+            DMG_G2_CER="$RUNNER_TEMP/DeveloperIDG2CA.cer"
+            cleanup_dmg_keychain() {
+              rm -f "$DMG_P12" "$DMG_G2_CER"
+              security delete-keychain "$DMG_KEYCHAIN" 2>/dev/null || true
+            }
+            trap cleanup_dmg_keychain EXIT
+            security create-keychain -p "$DMG_KEYCHAIN_PASS" "$DMG_KEYCHAIN"
+            security set-keychain-settings -lut 21600 "$DMG_KEYCHAIN"
+            security unlock-keychain -p "$DMG_KEYCHAIN_PASS" "$DMG_KEYCHAIN"
+            printf '%s' "$CSC_LINK" | sed 's/^data:[^,]*,//' | tr -d '\r\n ' | base64 --decode > "$DMG_P12"
+            chmod 600 "$DMG_P12"
+            security import "$DMG_P12" -k "$DMG_KEYCHAIN" -P "${CSC_KEY_PASSWORD:-}" -A -t cert -f pkcs12
+            security list-keychains -d user -s "$DMG_KEYCHAIN" login.keychain-db
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$DMG_KEYCHAIN_PASS" "$DMG_KEYCHAIN"
+            DMG_SIGN_SHA1=$({ security find-identity -v -p codesigning "$DMG_KEYCHAIN" | grep "Developer ID Application" | head -n 1 | sed -E 's/.*\) ([0-9A-F]+) .*/\1/'; } || true)
+            if [ -z "$DMG_SIGN_SHA1" ]; then
+              curl -fsSL https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "$DMG_G2_CER"
+              security import "$DMG_G2_CER" -k "$DMG_KEYCHAIN" -A -t cert -f der || true
+              DMG_SIGN_SHA1=$({ security find-identity -v -p codesigning "$DMG_KEYCHAIN" | grep "Developer ID Application" | head -n 1 | sed -E 's/.*\) ([0-9A-F]+) .*/\1/'; } || true)
+            fi
+            if [ -z "$DMG_SIGN_SHA1" ]; then
+              echo "Failed to resolve Developer ID Application identity for .dmg signing" >&2
+              security find-identity -p codesigning "$DMG_KEYCHAIN" || true
+              exit 1
+            fi
+            echo "Signing .dmg container with Developer ID ($DMG_SIGN_SHA1)..."
+            for attempt in 1 2 3; do
+              if codesign --force --sign "$DMG_SIGN_SHA1" --timestamp --keychain "$DMG_KEYCHAIN" "$OUT_DMG"; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                echo "codesign failed for $OUT_DMG after 3 attempts" >&2
+                exit 1
+              fi
+              sleep $((attempt * 2))
+            done
+            codesign --verify --verbose=2 "$OUT_DMG"
+            cleanup_dmg_keychain
+            trap - EXIT
+
             if [ -n "$P8_PATH" ]; then
               echo "Notarizing and stapling .dmg via App Store Connect API Key..."
               xcrun notarytool submit "$OUT_DMG" \
@@ -184,6 +229,7 @@ jobs:
                 --wait
               xcrun stapler staple "$OUT_DMG"
               xcrun stapler validate "$OUT_DMG"
+              spctl -a -t open --context context:primary-signature -v "$OUT_DMG"
             elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
               echo "Notarizing and stapling .dmg via Apple ID..."
               xcrun notarytool submit "$OUT_DMG" \
@@ -193,6 +239,7 @@ jobs:
                 --wait
               xcrun stapler staple "$OUT_DMG"
               xcrun stapler validate "$OUT_DMG"
+              spctl -a -t open --context context:primary-signature -v "$OUT_DMG"
             fi
           fi
 

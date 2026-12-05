@@ -41,6 +41,11 @@ jobs:
           (cd agents && npm test)
           node --test bridges/test/*.test.mjs
 
+      - name: Validate server installer syntax
+        run: |
+          bash -n ops/install-server.sh
+          bash ops/install-server.sh --dry-run --print-json >/dev/null
+
   web:
     name: Web (i18n, presets, guides, unit tests & build)
     runs-on: ubuntu-latest
@@ -72,9 +77,9 @@ jobs:
           npm test
           npm run build
 
-  desktop-and-ops:
-    name: Desktop unit tests & installer syntax
-    runs-on: ubuntu-latest
+  desktop:
+    name: Desktop unit tests (macOS)
+    runs-on: macos-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -87,17 +92,14 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             desktop/package-lock.json
+            desktop/runtime-package-lock.json
 
-      - name: Build shared workspaces & run desktop unit tests
+      - name: Build workspaces, desktop runtime & run desktop unit tests
         run: |
           npm ci
           npm run build
-          (cd desktop && npm ci && npm test)
-
-      - name: Validate server installer syntax
-        run: |
-          bash -n ops/install-server.sh
-          bash ops/install-server.sh --dry-run --print-json >/dev/null
+          (cd agents && npm run build)
+          (cd desktop && npm ci && node scripts/runtime.mjs && npm test)
 
   hygiene:
     name: Privacy & secret diff guard
