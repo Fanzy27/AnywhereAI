@@ -10,6 +10,7 @@
   <img src="https://img.shields.io/badge/iOS%20%7C%20Android-d97757?style=flat-square" alt="移动端：iOS、Android" />
   <a href="https://applink.feishu.cn/client/chat/chatter/add_by_link?link_token=021tb9cf-567f-49c0-894f-10ft1lheeuq2"><img src="https://img.shields.io/badge/%E9%A3%9E%E4%B9%A6%E7%BE%A4-%E7%82%B9%E5%87%BB%E5%8A%A0%E5%85%A5-3370FF?style=flat-square" alt="加入飞书交流群" /></a>
   <a href="https://discord.gg/K8H5nMB7Vq"><img src="https://img.shields.io/badge/Discord-%E5%8A%A0%E5%85%A5%E7%A4%BE%E7%BE%A4-5865F2?style=flat-square&logo=discord&logoColor=white" alt="加入 Discord 社群" /></a>
+  <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX%20DO-%E7%A4%BE%E5%8C%BA%E5%8F%8B%E9%93%BE-1f2937?style=flat-square&logo=linux&logoColor=white" alt="LINUX DO 社区友链" /></a>
 </p>
 
 <p align="center">
