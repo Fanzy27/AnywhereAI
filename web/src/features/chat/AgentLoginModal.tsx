@@ -220,7 +220,7 @@ export function AgentLoginModal({
     }
   }, [open, mode, deviceId, attempt])
 
-  // Remote device PTY via Hub `/api/v1/devices/:id/terminals` (works over SSH `ssh -tt` relays such as remote-box)
+  // Remote device PTY via Hub `/api/v1/devices/:id/terminals` (works over SSH `ssh -tt` relays such as remote Linux servers)
   useEffect(() => {
     if (!open || mode !== 'remote' || !hostRef.current || !deviceId) return
     let closed = false

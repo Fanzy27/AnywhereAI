@@ -214,7 +214,7 @@ test('protocol usage events fold into TranscriptFolder.usage and Composer/ModelP
   assert.deepEqual(res.codexUsage, { used: 120_000, window: 258_400 })
   assert.deepEqual(res.claudeUsage, { used: 61_500, window: 1_000_000 })
 
-  // RemoteBox Antigravity with empty model & empty models still renders interactive trigger pill with context usage
+  // Remote-box Antigravity with empty model & empty models still renders interactive trigger pill with context usage
   assert.ok(res.emptyModelHtml.includes('cx-mp-trigger'), 'ModelPopover must not return null when hasUsage is true')
   assert.ok(res.emptyModelHtml.includes('~12.4K / 200K'), `expected estimated context summary, got: ${res.emptyModelHtml}`)
   assert.ok(!res.emptyModelHtml.includes('disabled=""'), 'trigger button must stay interactive so user can inspect Context submenu')

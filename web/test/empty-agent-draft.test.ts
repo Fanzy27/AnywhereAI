@@ -451,7 +451,7 @@ test('DraftSession Plan A renders interactive agent switcher and unlocked worksp
     ]
     const projects = [
       { id: 'prj_a', name: 'AnywhereAI', slug: 'anywhereai', deviceId: 'dev_mac', rootPath: '/work/AnywhereAI', status: 'active', hasBot: true, docMode: 'none' },
-      { id: 'prj_b', name: 'demo_project', slug: 'skill', deviceId: 'dev_mac', rootPath: '/work/demo_project', status: 'active', hasBot: true, docMode: 'none' },
+      { id: 'prj_b', name: 'demo_project', slug: 'demo', deviceId: 'dev_mac', rootPath: '/work/demo_project', status: 'active', hasBot: true, docMode: 'none' },
     ]
     const noop = () => {}
 

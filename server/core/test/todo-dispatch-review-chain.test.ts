@@ -168,7 +168,7 @@ describe('Todo -> Dispatch -> Receipt -> Acceptance chain', () => {
         description: 'seed project doc',
         writes: [{
           path: 'projects/demo-research',
-          body: '---\ntype: project\ncreated: 2026-12-04\n---\n# 专题调研\n\n## 目标\n调研大模型 专题技术方案。\n\n## 下一步\n- 调研五级谱系\n\n## 待办\n\n## 近期日志\n- 2026-12-04：立项\n',
+          body: '---\ntype: project\ncreated: 2026-12-04\n---\n# 专题调研\n\n## 目标\n调研测试专题方案。\n\n## 下一步\n- 调研五级谱系\n\n## 待办\n\n## 近期日志\n- 2026-12-04：立项\n',
           base_revision: 0,
         }],
       }, { db: env.db, now: () => clock })
@@ -186,8 +186,8 @@ describe('Todo -> Dispatch -> Receipt -> Acceptance chain', () => {
           sessionId: 'ses_hist_1',
           turn: 0,
           queryOrigin: 'chief',
-          queryText: '摸排蒸馏文献',
-          replyText: '结论：MethodA/MethodB 适合 L3 离线内化，已记录在 notes/method-a.md。',
+          queryText: '摸排专题文献',
+          replyText: '结论：MethodA/MethodB 适合 L3 离线方案，已记录在 notes/method-a.md。',
           replyLen: 35,
           replyTruncated: false,
           outcome: 'done',
@@ -214,8 +214,8 @@ describe('Todo -> Dispatch -> Receipt -> Acceptance chain', () => {
 
       // 1) Project Bot creates a todo first
       const added = await mcpCall(env, botTok, 'todo_add', {
-        text: '大模型 专题技术方案领域调研',
-        acceptance: ['给出五级内化谱系', '含引用来源索引'],
+        text: '测试专题领域调研',
+        acceptance: ['给出五级分类谱系', '含引用来源索引'],
         request_id: 'req-add-1',
       })
       assert.equal(added.ok, true, JSON.stringify(added))
@@ -226,8 +226,8 @@ describe('Todo -> Dispatch -> Receipt -> Acceptance chain', () => {
       const launched = await mcpCall(env, botTok, 'agent_send', {
         todo_id: todoId,
         session: 'new',
-        title: '专题调研深度调研',
-        message: '请结合历史摸排完成大模型 专题技术方案领域调研，输出调研报告。',
+        title: '专题深度调研',
+        message: '请结合历史摸排完成测试专题领域调研，输出调研报告。',
         when: 'when_idle',
         reuse_sessions: ['ses_hist_1'],
         attachments: [attId],
@@ -241,7 +241,7 @@ describe('Todo -> Dispatch -> Receipt -> Acceptance chain', () => {
       assert.equal(launched.attachments?.[0]?.id, attId, 'attachment metadata must be returned')
 
       const openCall = workH.opens.at(-1)
-      assert.equal(openCall?.title, '专题调研深度调研', 'explicit title must be forwarded to openSession')
+      assert.equal(openCall?.title, '专题深度调研', 'explicit title must be forwarded to openSession')
       const sendCall = workH.sends.at(-1)
       assert.equal(sendCall?.sessionId, launched.session_id)
       assert.equal(sendCall?.attachments?.[0]?.id, attId, 'attachments must be forwarded to node.session.send')

@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "AnywhereAI wire protocol: Zod schemas (single source of types), error codes, version handshake, OAR event mapping.",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "sideEffects": false,
   "engines": { "node": ">=24.9" },

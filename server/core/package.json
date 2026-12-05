@@ -2,6 +2,7 @@
   "name": "@anywhereai/core",
   "version": "0.1.0",
   "private": true,
+  "license": "Apache-2.0",
   "description": "AnywhereAI hub: devices, pairing/auth, session timeline store (seq/snapshot/catch-up), device WebSocket link, client REST + SSE API.",
   "type": "module",
   "engines": {

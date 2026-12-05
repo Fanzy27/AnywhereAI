@@ -20,7 +20,7 @@ test('memory.md auto-maintains Vault Atlas, preserves curated personal memory by
       'type: project',
       'created: 2026-11-27',
       'status: 进行中',
-      'summary: 个人部署 agent 场景下用少量经验数据与 KT 框架持续强化学习',
+      'summary: 个人部署 agent 场景下用少量经验数据与 AcmeTrain 框架持续强化学习',
       '---',
       '# 数据高效的 RL',
       '',
@@ -65,10 +65,10 @@ test('memory.md auto-maintains Vault Atlas, preserves curated personal memory by
     assert.equal(r2.ok, true)
     assert.equal(r2.updated, false)
 
-    // 3. Human/agent curates personal memory (e.g. clarifying domain acronym KT)
+    // 3. Human/agent curates personal memory (e.g. clarifying domain acronym AcmeTrain)
     const curatedBody = mem1.body
       .replace('- 身份与方向：', '- 身份与方向：软件工程师，研究方向为 Agent 系统与数据高效 RL')
-      .replace('- 专有术语与缩写（如内部框架名、项目简称，写清全称与含义，避免 Agent 误判）：', '- AcmeTrain：内部轻量强化学习训练框架（非知识追踪）')
+      .replace('- 专有术语与缩写（如内部框架名、项目简称，写清全称与含义，避免 Agent 误判）：', '- AcmeTrain：轻量强化学习训练框架（非知识追踪）')
     await write(MEMORY_PATH, curatedBody)
     const revAfterHuman = (await getDoc(env.db, MEMORY_PATH))!.revision
 
@@ -86,13 +86,13 @@ test('memory.md auto-maintains Vault Atlas, preserves curated personal memory by
     assert.ok(mem2)
     assert.ok(mem2.revision > revAfterHuman, 'atlas refreshed after new paper doc')
     assert.ok(mem2.body.includes('软件工程师，研究方向为 Agent 系统与数据高效 RL'), 'curated identity preserved')
-    assert.ok(mem2.body.includes('AcmeTrain：内部轻量强化学习训练框架（非知识追踪）'), 'curated glossary preserved')
+    assert.ok(mem2.body.includes('AcmeTrain：轻量强化学习训练框架（非知识追踪）'), 'curated glossary preserved')
     assert.ok(mem2.body.includes('[[research/papers/paper-alpha|Paper-Alpha]]'), 'new paper appears in atlas')
 
     // 5. buildVaultOverview injects curated personal memory and excludes memory from generic doc list
     const overview = await buildVaultOverview(env.db, { vaultPath: '/srv/vault' })
     assert.ok(overview.text.includes('用户长期记忆（来自 memory.md）'))
-    assert.ok(overview.text.includes('AcmeTrain：内部轻量强化学习训练框架'))
+    assert.ok(overview.text.includes('AcmeTrain：轻量强化学习训练框架'))
     assert.ok(!overview.text.includes('- memory · memory'), 'memory doc itself should not duplicate in generic doc list')
 
     // 6. HTTP endpoint POST /api/v1/docs/memory/refresh works

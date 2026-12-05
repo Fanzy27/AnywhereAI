@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "AnywhereAI device node: hub link, agent adapters, session discovery, write leases, DSH host, data locations.",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "engines": {
     "node": ">=24.9"

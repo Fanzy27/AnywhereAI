@@ -1332,7 +1332,7 @@ test('sameWorkspacePath, workspaceRows, filterLockedWorkspaces, resolveDocPathOn
   assert.deepEqual(uiMod.splitDirInput('/', '/Users/alice'), { dir: '/', filter: '', targetPath: '/' })
   assert.deepEqual(uiMod.splitDirInput('/workspace/', '/Users/alice'), { dir: '/workspace', filter: '', targetPath: '/workspace' })
   assert.deepEqual(uiMod.splitDirInput('/workspace/An', '/Users/alice'), { dir: '/workspace', filter: 'An', targetPath: '/workspace/An' })
-  assert.deepEqual(uiMod.splitDirInput('/workspace', '/Users/alice'), { dir: '/', filter: 'agentdrive', targetPath: '/workspace' })
+  assert.deepEqual(uiMod.splitDirInput('/workspace', '/Users/alice'), { dir: '/', filter: 'workspace', targetPath: '/workspace' })
   assert.deepEqual(uiMod.splitDirInput('~/', '/Users/alice'), { dir: '/Users/alice', filter: '', targetPath: '/Users/alice' })
   assert.deepEqual(uiMod.splitDirInput('C:\\Work\\Ap'), { dir: 'C:\\Work', filter: 'Ap', targetPath: 'C:\\Work\\Ap' })
   assert.deepEqual(uiMod.splitDirInput('\\\\server\\share'), { dir: '\\\\server\\share', filter: '', targetPath: '\\\\server\\share' })
@@ -1377,7 +1377,7 @@ test('sameWorkspacePath, workspaceRows, filterLockedWorkspaces, resolveDocPathOn
     listing: {
       path: '/workspace',
       parent: '/',
-      crumbs: [{ name: '/', path: '/' }, { name: 'agentdrive', path: '/workspace' }],
+      crumbs: [{ name: '/', path: '/' }, { name: 'workspace', path: '/workspace' }],
       entries: [
         { name: '.cache', path: '/workspace/.cache', hidden: true },
         { name: 'AnyApp', path: '/workspace/AnyApp' },
@@ -1396,7 +1396,7 @@ test('sameWorkspacePath, workspaceRows, filterLockedWorkspaces, resolveDocPathOn
     listing: {
       path: '/',
       crumbs: [{ name: '/', path: '/' }],
-      entries: [{ name: 'agentdrive', path: '/workspace' }, { name: 'Users', path: '/Users' }],
+      entries: [{ name: 'workspace', path: '/workspace' }, { name: 'Users', path: '/Users' }],
     },
   })
   assert.match(dirRootHtml, /class="aa-dir-path-input"[^>]*value="\/"/)

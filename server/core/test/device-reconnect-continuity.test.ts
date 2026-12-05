@@ -18,7 +18,7 @@ test('deviceIdentityKeys derives strong keys for ssh-relay, machineFingerprint, 
     ...plain,
     meta: {
       transport: 'ssh-relay',
-      sshHost: 'remote-box',
+      sshHost: 'remote-box-alice',
       sshUser: 'alice',
       remoteHostname: 'remote-host-01',
       remoteHome: '/home/alice',
@@ -26,7 +26,7 @@ test('deviceIdentityKeys derives strong keys for ssh-relay, machineFingerprint, 
   }
   assert.deepEqual(deviceIdentityKeys(relay), [
     'ssh-host:remote-host-01::/home/alice',
-    'ssh-target:remote-box::alice',
+    'ssh-target:remote-box-alice::alice',
   ])
 
   const chief: NodeHello = {
@@ -48,22 +48,22 @@ test('SSH remote device re-added under a new deviceId automatically adopts proje
   const sse = await openSse(env.base + '/api/v1/client/events', clientToken)
 
   try {
-    // 1) Initial remote-box SSH relay pairs and hosts a project + session with engineRef + agent preferences.
-    const oldPair = await env.pairDevice('remote-box', 'device')
-    const oldDev = new TestDevice(env, oldPair.token, 'remote-box')
+    // 1) Initial remote SSH relay pairs and hosts a project + session with engineRef + agent preferences.
+    const oldPair = await env.pairDevice('remote-box-alice', 'device')
+    const oldDev = new TestDevice(env, oldPair.token, 'remote-box-alice')
     oldDev.meta = {
       transport: 'ssh-relay',
-      sshHost: 'remote-box',
+      sshHost: 'remote-box-alice',
       sshUser: 'alice',
-      remoteHostname: 'remote-box-box-01',
+      remoteHostname: 'remote-box-01',
       remoteHome: '/home/alice',
     }
     await oldDev.connect()
     await waitFor(() => env.hub.isOnline(oldPair.deviceId), 3000)
 
-    await oldDev.upsertSession('ses_remote-box_hist', {
+    await oldDev.upsertSession('ses_remote_hist', {
       agentId: 'agent-1',
-      title: 'RemoteBox Historical Session',
+      title: 'Remote Historical Session',
       cwd: '/home/alice/projects/demo',
       engineRef: 'eng_claude_999',
       state: 'idle',
@@ -81,19 +81,19 @@ test('SSH remote device re-added under a new deviceId automatically adopts proje
       [oldPair.deviceId, 'agent-1', Date.now()],
     )
 
-    // 2) Old remote-box disconnects (and even gets revoked, simulating deleting and re-adding the SSH relay).
+    // 2) Old remote relay disconnects (and even gets revoked, simulating deleting and re-adding the SSH relay).
     oldDev.close()
     await waitFor(() => !env.hub.isOnline(oldPair.deviceId), 3000)
     await env.auth.revokeDevice({ kind: 'admin' }, oldPair.deviceId, 'user_removed_old_relay')
 
-    // 3) User re-adds the SAME remote host under a new deviceId (even with a different alias `remote-box`).
-    const newPair = await env.pairDevice('remote-box', 'device')
-    const newDev = new TestDevice(env, newPair.token, 'remote-box')
+    // 3) User re-adds the SAME remote host under a new deviceId (even with a different alias `my-server`).
+    const newPair = await env.pairDevice('my-server', 'device')
+    const newDev = new TestDevice(env, newPair.token, 'my-server')
     newDev.meta = {
       transport: 'ssh-relay',
-      sshHost: 'remote-box',
+      sshHost: 'my-server',
       sshUser: 'alice',
-      remoteHostname: 'remote-box-box-01',
+      remoteHostname: 'remote-box-01',
       remoteHome: '/home/alice',
     }
     const openedPayloads: any[] = []
@@ -113,7 +113,7 @@ test('SSH remote device re-added under a new deviceId automatically adopts proje
         session: {
           id: p.sessionId,
           agentId: p.agentId,
-          title: p.title ?? 'RemoteBox Historical Session',
+          title: p.title ?? 'Remote Historical Session',
           cwd: p.cwd,
           engineRef: p.engineRef,
           state: 'idle',
@@ -129,11 +129,11 @@ test('SSH remote device re-added under a new deviceId automatically adopts proje
     assert.ok(Array.isArray(helloRes.cursors), 'hello returns cursors after adoption')
 
     // Verify DB ownership migrated atomically to newPair.deviceId.
-    const sessRow = (await env.db.query<{ device_id: string }>(`SELECT device_id FROM sessions WHERE id=$1`, ['ses_remote-box_hist'])).rows[0]
-    assert.equal(sessRow?.device_id, newPair.deviceId, 'historical session must now belong to the reconnected remote-box device')
+    const sessRow = (await env.db.query<{ device_id: string }>(`SELECT device_id FROM sessions WHERE id=$1`, ['ses_remote_hist'])).rows[0]
+    assert.equal(sessRow?.device_id, newPair.deviceId, 'historical session must now belong to the reconnected remote device')
 
     const projRow = (await env.db.query<{ device_id: string }>(`SELECT device_id FROM projects WHERE id=$1`, ['prj_dc_1'])).rows[0]
-    assert.equal(projRow?.device_id, newPair.deviceId, 'project must now belong to the reconnected remote-box device')
+    assert.equal(projRow?.device_id, newPair.deviceId, 'project must now belong to the reconnected remote device')
 
     const prefRow = (await env.db.query<{ device_id: string; model: string }>(`SELECT device_id, model FROM agent_preferences WHERE agent_id='agent-1'`)).rows
     assert.equal(prefRow.length, 1)
@@ -144,7 +144,7 @@ test('SSH remote device re-added under a new deviceId automatically adopts proje
     await waitFor(() => sse.msgs.some((m) => m.type === 'project_updated' && m.projectId === 'prj_dc_1'), 3000)
 
     // 4) Sending a message to the historical session seamlessly re-opens it via engineRef on the NEW device!
-    const sendRes = await env.http('POST', '/api/v1/sessions/ses_remote-box_hist/messages', {
+    const sendRes = await env.http('POST', '/api/v1/sessions/ses_remote_hist/messages', {
       token: clientToken,
       body: { text: 'continue where we left off', clientMessageId: 'cm_resume_1' },
     })

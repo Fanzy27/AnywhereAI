@@ -3,6 +3,7 @@
   "productName": "AnywhereAI",
   "version": "0.1.0",
   "private": true,
+  "license": "Apache-2.0",
   "description": "AnywhereAI desktop shell (Electron) for macOS, Windows and Linux",
   "homepage": "https://github.com/Fanzy27/AnywhereAI",
   "author": {

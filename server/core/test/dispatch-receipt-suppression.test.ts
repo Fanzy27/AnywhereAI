@@ -131,8 +131,8 @@ describe('dispatch receipt suppression on requester-initiated stop/archive', () 
       await hostDev.upsertSession('se_chief', { agentId: 'chief', title: 'Anywhere' })
 
       const task = await env.core.chief.tasks.create('chief', {
-        title: '专题调研调研',
-        goal: '调研大模型领域 专题技术方案',
+        title: '专题方案调研',
+        goal: '调研测试专题技术方案',
         agentId: 'antigravity',
         deviceId: pairedWork.deviceId,
         origin: 'chief',
@@ -143,7 +143,7 @@ describe('dispatch receipt suppression on requester-initiated stop/archive', () 
         agent: 'antigravity',
         device: pairedWork.deviceId,
         task: task.id,
-        message: '调研 专题技术方案（宽口径）',
+        message: '调研专题技术方案（宽口径）',
         request_id: 'req-research-1',
       })
       assert.equal(send1.ok, true, JSON.stringify(send1))
@@ -152,7 +152,7 @@ describe('dispatch receipt suppression on requester-initiated stop/archive', () 
 
       // Turn 1 starts running
       await workDev.append(sid, [
-        ev(sid, 'user_message', 1, { input: '调研 专题技术方案（宽口径）', inputId: input1, evidence: 'acknowledged', origin: { kind: 'automation', source: 'chief' } }),
+        ev(sid, 'user_message', 1, { input: '调研专题技术方案（宽口径）', inputId: input1, evidence: 'acknowledged', origin: { kind: 'automation', source: 'chief' } }),
         ev(sid, 'turn_started', 2),
       ])
 

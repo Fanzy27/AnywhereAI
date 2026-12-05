@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "AnywhereAI agents runtime side: the anywhere-bridge DSH plugin that connects the Super Agent (Chief, a dsh + ds-bot process) to the hub.",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "engines": { "node": ">=24.9", "dsh": ">=0.2.2-rc.1 <0.3.0" },
   "main": "./dist/plugin.js",
