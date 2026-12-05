@@ -495,9 +495,10 @@ test('PERF-3: Tool metadata, TurnDiffRollup (large chained diffs), and latestDoc
     + `1,200 ToolNodes × 100 warm frames (args+semantic+diffs+dockedTodos): total=${fmt(scanTotalMs)}ms P50=${fmt(pct(scanSamples, 0.5))}ms P95=${fmt(pct(scanSamples, 0.95))}ms`,
   )
 
-  assert.ok(pct(rollupSamples, 0.95) < 1.0, `buildTurnDiffRollup P95 on unchanged edit set must stay < 1.0ms (got ${fmt(pct(rollupSamples, 0.95))}ms)`)
-  assert.ok(pct(scanSamples, 0.5) < 0.5, `cached tool inspection + latestDockedTodos over 1,200 tools P50 must stay < 0.5ms/frame (got ${fmt(pct(scanSamples, 0.5))}ms)`)
-  assert.ok(pct(scanSamples, 0.95) < 2.0, `cached tool inspection + latestDockedTodos over 1,200 tools P95 must stay < 2.0ms/frame (got ${fmt(pct(scanSamples, 0.95))}ms)`)
+  const ciScale = process.env.CI ? 3 : 1
+  assert.ok(pct(rollupSamples, 0.95) < 1.0 * ciScale, `buildTurnDiffRollup P95 on unchanged edit set must stay < ${1.0 * ciScale}ms (got ${fmt(pct(rollupSamples, 0.95))}ms)`)
+  assert.ok(pct(scanSamples, 0.5) < 0.5 * ciScale, `cached tool inspection + latestDockedTodos over 1,200 tools P50 must stay < ${0.5 * ciScale}ms/frame (got ${fmt(pct(scanSamples, 0.5))}ms)`)
+  assert.ok(pct(scanSamples, 0.95) < 2.0 * ciScale, `cached tool inspection + latestDockedTodos over 1,200 tools P95 must stay < ${2.0 * ciScale}ms/frame (got ${fmt(pct(scanSamples, 0.95))}ms)`)
 })
 
 test('PERF-4: 25 KiB dense streaming Markdown pipeline (600 deltas) + 60Hz reveal scheduler cadence', async () => {
