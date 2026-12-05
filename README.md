@@ -38,7 +38,7 @@
 
 <!-- Native 1080p promo trailer with audio (source: docs/assets/readme/videos/hero-loop-en.mp4; silent WebP fallback: docs/assets/readme/demos/hero-loop-en.webp) -->
 
-https://github.com/user-attachments/assets/5ba3d5aa-dc19-43a7-b425-f1edfdfe70cd
+https://github.com/user-attachments/assets/cfef90dd-d229-4018-9145-4700ccd86a98
 
 <p align="center">
   <sub>42-second 1080p promo trailer · unmute in the bottom-right corner for sound</sub>

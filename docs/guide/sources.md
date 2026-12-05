@@ -29,7 +29,7 @@ Core principle: **run in the cloud 24/7 whenever an official API allows it; fall
 | **Discord** | Cloud 24/7 | Official Bot OAuth2 install popup + Gateway | Official Bot API only (no ToS-violating self-bots); explicit channel scope |
 | **Telegram** | Cloud 24/7 | Official `@BotFather` Bot Token (`getUpdates` long polling) | Supports group monitoring and forwarded messages with original sender attribution |
 | **WeChat (Path A: ClawBot)** | Cloud 24/7 | Official WeChat QR code login (iLink API) | Zero third-party install; forward any chat, voice, or file to ClawBot for 24/7 ingestion |
-| **WeChat (Path B: Local WeFlow)** | Local Device / Bridge | User-installed open-source WeFlow (`http://127.0.0.1:5031` HTTP/SSE) | AnywhereAI never embeds WeFlow or touches WeChat databases directly; strictly loopback-only |
+| **WeChat (Path B: Custom Bridge / Local WeFlow)** | Bridge / Local Device | Generic External Bridge (`POST /api/v1/ingest/push`) for any self-configured tool, or optional local WeFlow (`127.0.0.1:5031`) | Tool-agnostic open API; AnywhereAI never bundles decryption or per-tool extractors |
 | **Calendars** | Cloud 24/7 | Feishu Calendar v4 · CalDAV (`If-Match` / `412` conflict cards) · ICS (`304` + RRULE) | Two-way sync with SSRF/loopback protection |
 
 > **Explicit Scope Mandatory**: You cannot enable a source without selecting which exact contacts, groups, channels, or folders to monitor. Scope filtering is enforced **server-side** in Core so unselected messages are never stored or analyzed.

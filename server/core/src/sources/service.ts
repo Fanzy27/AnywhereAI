@@ -672,6 +672,7 @@ export class SourcesService {
       move('actor', 'sender')
       move('conversation', 'channel', 'chat')
       move('externalId', 'id')
+      move('occurredAt', 'timestamp')
 
       const parsed = PushEventItem.safeParse(obj)
       if (!parsed.success) {

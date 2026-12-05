@@ -428,7 +428,7 @@ function normalizeToolArgs(name: string, rawArgs: unknown): unknown {
   } else if (name === 'custom_source') {
     const paramKeys = [
       'name', 'kind', 'mode', 'targets', 'cloud_analysis', 'retention_days',
-      'stale_after_minutes', 'text', 'actor', 'conversation', 'subject_id', 'dry_run',
+      'stale_after_minutes', 'text', 'actor', 'conversation', 'title', 'event_kind', 'subject_id', 'dry_run',
     ]
     const baseParams = (a['params'] && typeof a['params'] === 'object' && !Array.isArray(a['params']))
       ? { ...(a['params'] as Record<string, unknown>) }

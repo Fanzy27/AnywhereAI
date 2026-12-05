@@ -1,8 +1,10 @@
 # 外置信息源桥接工具（`bridges/`）
 
-本目录提供零外部依赖（独立 Node 24+）的通用外部信息源桥接脚本，全部基于 AnywhereAI 开放摄入协议（`anywhere.sources/1`），与内置云端连接器共享同一套 AI 分窗、监控员整理、分级审批与总管联动管线。
+AnywhereAI 坚持**通用开放接口优先**：平台不为每一种第三方聊天软件或私有工具单独维护专用桥，而是提供稳定的开放摄入协议（`anywhere.sources/1`），让用户或本机 Agent 直接对接任意数据源。
 
-完整双语用户指南见：[自定义信息源接入指南（中文）](../docs/guide/custom-sources.zh-CN.md) / [Custom Sources Guide (EN)](../docs/guide/custom-sources.md)。
+本目录仅保留零外部依赖（独立 Node 24+）的通用文件/目录桥与一份参考实现，全部接入同一套 AI 分窗、监控员整理、分级审批与总管联动管线。
+
+完整双语用户指南（含自写桥接器的增量游标规范与 `launchd`/`systemd` 常驻指南）见：[自定义信息源接入指南（中文）](../docs/guide/custom-sources.zh-CN.md) / [Custom Sources Guide (EN)](../docs/guide/custom-sources.md)。
 面向 Agent 的设备公共纯 Markdown 技能见：[`skills/custom-source/SKILL.md`](../skills/custom-source/SKILL.md)（运行时同步至每台设备的 `~/.anywhereai/skills/custom-source/SKILL.md`）。
 
 ---
@@ -68,9 +70,9 @@ AA_SOURCE_CONFIG_FILE=./anywhereai-source.json \
 
 ---
 
-## 3. WeFlow 独立 CLI 桥：`bridges/weflow-bridge.mjs`（微信合规参考场景）
+## 3. 可选参考实现：`bridges/weflow-bridge.mjs`（多会话轮询 & 合规参考）
 
-在未安装 AnywhereAI 桌面端的机器上，如你已自行安装配置好第三方开源工具 WeFlow（CC BY-NC-SA 4.0，详见 [核查记录](../docs/backend/weflow-integration-audit.md)）并开启本机回环 HTTP API（`127.0.0.1:5031`）与 API Token，可用此桥同步所选会话：
+本脚本既可用于已自行配置好 WeFlow（CC BY-NC-SA 4.0，详见 [核查记录](../docs/backend/weflow-integration-audit.md)）并开启 `127.0.0.1:5031` API 的电脑，也可作为自写任意多会话轮询桥的工程参考（展示了回环隔离、游标原子推进、引用解析与错误心跳上报）：
 
 ```sh
 AA_SOURCE_CONFIG_FILE=./anywhereai-source.json \

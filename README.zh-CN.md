@@ -38,7 +38,7 @@
 
 <!-- 原生 1080p 带声宣传片（源文件：docs/assets/readme/videos/hero-loop-zh.mp4，无声动图备选：docs/assets/readme/demos/hero-loop-zh.webp） -->
 
-https://github.com/user-attachments/assets/1c5d83ca-a996-42db-a242-9e21b03df0a8
+https://github.com/user-attachments/assets/4a9ffe20-a762-47e8-b35b-cef1fa9300eb
 
 <p align="center">
   <sub>42 秒 1080p 宣传片 · 点击播放器右下角可开启声音</sub>

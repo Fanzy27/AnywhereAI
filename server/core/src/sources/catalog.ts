@@ -224,6 +224,18 @@ export const PLATFORM_CAPABILITIES: readonly PlatformCapability[] = [
         docsUrl: 'https://github.com/hicccc77/WeFlow',
       },
       {
+        id: 'external_bridge',
+        placement: 'bridge',
+        connectionMode: 'bridge',
+        labelZh: '通用外部桥 / 自定义推送（标准接口）',
+        labelEn: 'Generic External Bridge / Custom Push (Open API)',
+        summaryZh: '获取一次性来源令牌，通过标准 /api/v1/ingest/* 开放接口对接你自己配置的任意第三方桥接工具或本地脚本（不限定具体软件）。',
+        summaryEn: 'Issue a scoped source token to push events from any self-configured third-party bridge or local script via the open /api/v1/ingest/* API.',
+        scopeNoteZh: '支持自动发现会话与白名单过滤；AnywhereAI 不为单个第三方微信工具内置专用适配或解密，由你在合法授权范围内通过通用接口接入。',
+        scopeNoteEn: 'Supports auto-discovery and whitelist filtering; AnywhereAI stays tool-agnostic and never bundles decryption—connect any authorized stream via the open API.',
+        docsUrl: 'https://github.com/Fanzy27/AnywhereAI/blob/main/docs/guide/custom-sources.md',
+      },
+      {
         id: 'file_import',
         placement: 'manual',
         connectionMode: 'file',

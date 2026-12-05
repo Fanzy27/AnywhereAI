@@ -11,7 +11,7 @@
 ## 1. 状态行（每次提交前更新）
 
 - **最后更新**：2026-12-05
-- **阶段**：完成 PR #13（今日日程右键取消）与 PR #14（全仓性能扫描、两轮优化、桌面本地中枢 `utilityProcess` 与文档历史反向差异压缩，迁移顺延为 `0073`–`0075`）合入及跨分支兼容修复；叠加本地 Vault 长期记忆重构（`0072`）、日报篇幅硬上限收紧、退役 `evening_brief`（`0071`）与多端 UI/桌面/SSH 更新；全仓构建、类型检查与测试全部通过（0 失败）。
+- **阶段**：更新中英文 README 首屏 42 秒 1080p 带声宣传片（同步今日最新双栏今日工作台 / 暗色工作台 / 收件箱 / 文档库 UI 并上传更新 GitHub 原生视频附件链接），并新增微信/外部源「通用外部桥 / 自定义推送」标准开放接口选项、文档与技能指引。
 - **一句话**：功能见 `README.md`；架构与决策见 `docs/backend/architecture.md`；开发联调与发布规范见 `docs/DEV_TESTING_WORKFLOW.md`。
 
 ## 2. 仓库结构
@@ -136,7 +136,8 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
-| 2026-12-05 | （本次） | 修复 PR #13/#14 合入后跨分支回归并完成全仓验证：`web/test/in-chat-acceptance-and-dispatch.test.ts` 适配 PR #14 `fileSessionStore` 防抖落盘（补调 `flushInspectorFilesPersistence`）与 Node 24 全局 `navigator`（固定 `zh-CN`）；`web/src/features/chat/chat-ext.css`（`.cx-plus-menu`）与 `web/src/pages/docs/docs.css` 去除硬编码 `rgba(...)` 改为 CSS 变量并恢复 M5 注释标记。验证：6 包 `typecheck` + `build` 0 错，`docs` 182/182、`protocol` 256/256、`agents` 247/247、`desktop` 171/171、`web` `check:i18n` + `check:presets` + 496/496、`server/core` 关联 16 套 117/117、`node` 关键 6 套 26/26 全部通过（0 失败）。 |
+| 2026-12-05 | （本次） | 更新中英文 README 首屏宣传片与通用外部桥接信息源支持：1）基于最新 `web/dist` 重录并重渲 42 秒 1080p 30fps 带声宣传片 `docs/assets/readme/videos/hero-loop-{zh,en}.mp4` 与无残影动图 `hero-loop-{zh,en}.{webp,poster.jpg}`，校准 `scripts/readme-demos/render-hero-promo.mjs` 新版双栏今日工作台/暗色工作台输入框高亮与收件箱胶囊验收点击坐标，上传至 GitHub `user-attachments` 并更新 `README.md` 与 `README.zh-CN.md` 首屏原生视频链接；2）在 `server/core/src/sources/{catalog,service}.ts`、`server/core/src/chief/tools.ts`、`web/src/pages/sources/{SourceSetup,index}.tsx` 新增「通用外部桥 / 自定义推送（`external_bridge`）」与 `timestamp` 字段兼容，并同步更新 `docs/guide/custom-sources*.md`、`docs/guide/sources.md`、`bridges/README.md`、`skills/custom-source/SKILL.md` 及关联测试。 |
+| 2026-12-05 | 204a1b5 | 修复 PR #13/#14 合入后跨分支回归并完成全仓验证：`web/test/in-chat-acceptance-and-dispatch.test.ts` 适配 PR #14 `fileSessionStore` 防抖落盘（补调 `flushInspectorFilesPersistence`）与 Node 24 全局 `navigator`（固定 `zh-CN`）；`web/src/features/chat/chat-ext.css`（`.cx-plus-menu`）与 `web/src/pages/docs/docs.css` 去除硬编码 `rgba(...)` 改为 CSS 变量并恢复 M5 注释标记。验证：6 包 `typecheck` + `build` 0 错，`docs` 182/182、`protocol` 256/256、`agents` 247/247、`desktop` 171/171、`web` `check:i18n` + `check:presets` + 496/496、`server/core` 关联 16 套 117/117、`node` 关键 6 套 26/26 全部通过（0 失败）。 |
 | 2026-12-05 | 82a3ca5 | 合并 PR #14（`perf/full-scan-2026-12-04`）并将冲突的 3 项性能/历史迁移顺延编号为 `0073_perf_hot_path_indexes.sql`、`0074_session_append_hot_path.sql`、`0075_document_history_delta.sql`（保留本地 `0071_retire_evening_brief.sql` 与 `0072_memory_distill_state.sql`），同时合并 `useInspector.ts`、`useLive.ts` 与 `cache.ts` 的 `persistKey`/多 tab 与 `useSharedFeed`/`sameJsonValue` 优化。 |
 | 2026-12-05 | a12631f | 合并 PR #13（`feat/today-schedule-context-cancel`）：首页“今日日程”条目支持右键“取消日程”，复用日历取消确认、同步说明与撤销提示。 |
 | 2026-12-05 | 036a7bc | 落地 Vault 长期记忆重设计（套餐 1）、日报篇幅硬上限收紧及本地多端 UI/桌面/SSH 更新（159 文件）：1）**记忆机制与日报收紧（`packages/docs` / `server/core` / `agents`）**：精简 `memory.md` Vault Atlas 与 L0 `vault-overview`（剔除 `inbox/tasks/*` 与待办详情文档）；新增 `GET /api/v1/chief/bot-memory`（ETag/304）与 `BotMemoryInjector` 为总管/项目 Bot/自定义下属 Bot 首步注入长期记忆并在变更或 `compaction/end` 后自动重载（UI 隐藏 `anywhere-memory`）；新增 `0072_memory_distill_state.sql` 与 `NightlyMemoryDistiller`（每日自动清理过期 `[until: YYYY-MM-DD]`、尊重 `<!-- pin -->`、低成本模型蒸馏并防密钥泄露、`POST /api/v1/docs/memory/distill`）；在 `platform-prompt.mjs` 新增主动记忆触发条件与日报正文 800–1,500 字（硬上限 2,000 字、清淡日 300–600 字）约束并同步到 `reports/prompts.ts` 与 `digest/daily.ts`；2）**本地业务与多端 UI 更新**：新增 `0071_retire_evening_brief.sql` 退役冗余晚报、`node/src/remote/ssh-relay-manager.ts` 增强、桌面宠物/启动设置更新以及 Web 导航/收件箱/文档/对话 Dock/设备弹窗与工作台重构。验证：`docs` 182/182、`agents` 247/247、`node` 369P+1S、`web` `vite build` + 全量单测、`desktop` 全量单测及 `server/core` 关联 8 套 76/76 全部通过（0 失败）。 |

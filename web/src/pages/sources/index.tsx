@@ -1556,7 +1556,7 @@ function CredentialDialog({
           ))}
         </div>
         <pre className="sources-token">{activeSnippet}</pre>
-        {value.source.kind === 'wechat' ? (
+        {snippetTab === 'config' && value.source.kind === 'wechat' ? (
           <div className="sources-weflow-cli-hint">
             <p className="sources-calm-note">{t('sources.custom.weflowHint')}</p>
             <code className="sources-cmd">{buildWeflowCliCommand()}</code>

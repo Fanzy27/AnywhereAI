@@ -60,6 +60,7 @@ test('provider capability catalogue exposes non-callback cloud options, dual WeC
   assert.ok(wechat)
   assert.ok(wechat.providers.some((p) => p.id === 'wechat_clawbot' && p.placement === 'cloud'))
   assert.ok(wechat.providers.some((p) => p.id === 'wechat_weflow' && p.placement === 'local_device'))
+  assert.ok(wechat.providers.some((p) => p.id === 'external_bridge' && p.placement === 'bridge'))
   for (const k of ['feishu', 'email', 'telegram', 'slack', 'discord']) {
     assert.ok(platforms.some((p) => p.kind === k), `missing platform ${k}`)
   }

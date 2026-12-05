@@ -127,18 +127,22 @@ test('external_bridge supports mode="all", enriched /ingest/config, ergonomic /i
   assert.equal(cat.status, 200)
   assert.ok(cat.body.subjects.some((s: { id: string }) => s.id === 'feed:Release Room'))
 
-  // 5) Batch push works with mixed defaults
+  // 5) Batch push works with mixed defaults (including `timestamp` alias for `occurredAt`)
   const batch = await env.http('POST', '/api/v1/ingest/push', {
     token,
     body: {
       events: [
-        { text: 'Batch item 1', conversation: 'Team A' },
+        { text: 'Batch item 1', conversation: 'Team A', timestamp: 1764720600 },
         { text: 'Batch item 2', kind: 'note', title: 'Daily Digest', occurredAt: '2026-12-03T10:00:00+08:00' },
       ],
     },
   })
   assert.equal(batch.status, 200)
   assert.equal(batch.body.accepted, 2)
+  const storedEvents = await env.http('GET', `/api/v1/sources/${sourceId}/events`)
+  const batchItem1 = storedEvents.body.events.find((e: { text: string }) => e.text === 'Batch item 1')
+  assert.ok(batchItem1)
+  assert.equal(batchItem1.occurredAt, new Date(1764720600 * 1000).toISOString())
 
   // 6) Client test-push endpoint works for write clients, forbidden for read clients
   assert.equal((await env.http('POST', `/api/v1/sources/${sourceId}/test-push`, { token: readToken, body: {} })).status, 403)
@@ -257,6 +261,21 @@ test('Chief MCP custom_source tool manages bridge sources end-to-end and enforce
   })
   assert.equal(livePush.ok, true)
   assert.equal(livePush.accepted, 1)
+
+  // Flat `title` and `event_kind` args on custom_source test_push are hoisted cleanly into params
+  const flatMeetingPush = await mcpCall(chiefToken, 'custom_source', {
+    action: 'test_push',
+    id: bridgeId,
+    title: '扁平参数周会纪要',
+    event_kind: 'meeting',
+    text: '决议：通用接口测试通过。',
+  })
+  assert.equal(flatMeetingPush.ok, true)
+  assert.equal(flatMeetingPush.accepted, 1)
+  const flatEvs = await env.http('GET', `/api/v1/sources/${bridgeId}/events`)
+  const storedMeeting = flatEvs.body.events.find((e: { title: string }) => e.title === '扁平参数周会纪要')
+  assert.ok(storedMeeting, `expected flat title to be preserved, got ${JSON.stringify(flatEvs.body.events)}`)
+  assert.equal(storedMeeting.kind, 'meeting')
 
   // 4) Get returns discovered catalog
   const detail = await mcpCall(chiefToken, 'custom_source', { action: 'get', id: bridgeId })

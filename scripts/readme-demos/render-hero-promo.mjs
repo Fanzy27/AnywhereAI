@@ -544,14 +544,14 @@ function buildStageHtml() {
       <path id="w-s3" d="M 314 614 C 348 614, 348 540, 374 540" fill="none" stroke="#c8c1b5" stroke-width="2.4" />
       <path id="w-s4" d="M 314 712 C 348 712, 348 552, 374 552" fill="none" stroke="#c8c1b5" stroke-width="2.4" />
 
-      <!-- Funnel -> Calendar direct (clean high blue arch with zero overlap!) -->
-      <path id="w-cal" d="M 452 446 C 460 286, 860 264, 1118 322" fill="none" stroke="#2e5f7a" stroke-width="2.8" stroke-dasharray="8 6" />
+      <!-- Funnel -> Calendar direct (clean high blue arch into new Today right-column calendar!) -->
+      <path id="w-cal" d="M 452 446 C 460 286, 860 264, 1086 355" fill="none" stroke="#2e5f7a" stroke-width="2.8" stroke-dasharray="8 6" />
       <!-- Funnel -> Chief (terracotta) -->
       <path id="w-chief" d="M 530 528 L 644 528" fill="none" stroke="#d97757" stroke-width="3.4" />
       <!-- Chief -> Project Bot (plum) -->
       <path id="w-bot" d="M 816 588 L 816 690" fill="none" stroke="#6855a6" stroke-width="3.4" />
       <!-- Project Bot -> Today Preview (sage green) -->
-      <path id="w-out" d="M 988 784 C 1055 784, 1068 656, 1118 656" fill="none" stroke="#266b44" stroke-width="3.2" />
+      <path id="w-out" d="M 988 784 C 1044 784, 1052 676, 1086 676" fill="none" stroke="#266b44" stroke-width="3.2" />
 
       <!-- Animated glowing pulses -->
       <circle id="p-s1" cx="314" cy="418" r="7" fill="#d97757" filter="url(#glowSoft)" opacity="0" />
@@ -626,14 +626,14 @@ function buildStageHtml() {
       ${ICO.flask} ${T('交叉实验 · Paper-A', 'Cross-Exp · Paper-A')}
     </div>
 
-    <!-- Right Preview: Real Latest Today UI! -->
-    <div id="a2-today" class="mac-win" style="position:absolute;left:1120px;top:248px;width:724px;height:698px">
+    <!-- Right Preview: Real Latest 2-Column Bento Today UI (exact 1320:820 aspect -> ZERO left/right cropping!) -->
+    <div id="a2-today" class="mac-win" style="position:absolute;left:1084px;top:316px;width:776px;height:514px">
       <div class="mac-bar">
         <span class="tl" style="background:#ff5f57"></span><span class="tl" style="background:#febc2e"></span><span class="tl" style="background:#28c840"></span>
         <span class="mac-title">AnywhereAI — ${T('今日工作台', 'Today')}</span>
       </div>
-      <div class="mac-body" style="height:666px">
-        <img src="${uiImg('ui-today-light.png')}" style="object-position: 42% top; transform: scale(1.06); transform-origin: top center;" />
+      <div class="mac-body" style="height:482px">
+        <img src="${uiImg('ui-today-light.png')}" style="object-fit:fill" />
       </div>
     </div>
   </section>
@@ -699,9 +699,9 @@ function buildStageHtml() {
       ${ICO.sparkles} ${T('新版多标签工作台 · Diff · 文件 · 终端', 'New Multi-Tab Inspector · Diff · Files')}
     </div>
 
-    <!-- Spotlight Callout 2: NEW Compact Composer Bar (hugs exact rounded box!) -->
-    <div id="a3-ring-2" class="callout-ring" style="left:806px;top:926px;width:648px;height:82px;border-color:#6bc48c;box-shadow:0 0 0 6px rgba(107,196,140,0.16),0 0 36px rgba(107,196,140,0.32);opacity:0"></div>
-    <div id="a3-pill-2" class="callout-pill" style="left:886px;top:856px;border-color:rgba(107,196,140,0.7);opacity:0">
+    <!-- Spotlight Callout 2: NEW Compact Composer Bar (aligned cleanly with updated wider left sidebar!) -->
+    <div id="a3-ring-2" class="callout-ring" style="left:842px;top:926px;width:616px;height:82px;border-color:#6bc48c;box-shadow:0 0 0 6px rgba(107,196,140,0.16),0 0 36px rgba(107,196,140,0.32);opacity:0"></div>
+    <div id="a3-pill-2" class="callout-pill" style="left:904px;top:856px;border-color:rgba(107,196,140,0.7);opacity:0">
       ${ICO.sliders} ${T('原生模型 · 权限模式 · 一键切换', 'Native Models · Permission Modes')}
     </div>
   </section>
@@ -729,9 +729,9 @@ function buildStageHtml() {
       </div>
     </div>
 
-    <!-- Animated Cursor + Click Ripple calibrated right on the black Accept button (576, 974) -->
+    <!-- Animated Cursor + Click Ripple calibrated dead-center on the updated pill Accept button (596, 968) -->
     <div id="a4-cursor" class="cursor-dot" style="left:820px;top:740px;opacity:0"></div>
-    <div id="a4-ring" class="click-ring" style="left:576px;top:974px"></div>
+    <div id="a4-ring" class="click-ring" style="left:596px;top:968px"></div>
     <div id="a4-toast" class="approve-toast" style="left:416px;top:852px;opacity:0">
       ${ICO.check} ${T('验收通过 · 待办自动完成 · 同步文档库', 'Approved · To-do completed · Synced to Vault')}
     </div>
@@ -1044,14 +1044,14 @@ function buildStageHtml() {
       $('a4-img-html').style.opacity = htmlShow.toFixed(4);
       $('a4-img-html').style.transform = \`scale(\${lerp(0.97, 1.0, htmlShow)})\`;
 
-      // Cursor lands cleanly on center of the black Accept button (576, 974)
+      // Cursor lands dead-center on the updated pill Accept button (596, 968)
       const curIn = easeOutCubic(prog(t, 27.7, 28.05));
       const curMove = easeInOutCubic(prog(t, 27.75, 28.35));
       const press = prog(t, 28.38, 28.55) * (1 - prog(t, 28.55, 28.75));
       const curOut = 1 - easeOutCubic(prog(t, 29.05, 29.45));
       $('a4-cursor').style.opacity = (curIn * curOut).toFixed(4);
-      $('a4-cursor').style.left = lerp(800, 576, curMove).toFixed(1) + 'px';
-      $('a4-cursor').style.top = lerp(760, 974, curMove).toFixed(1) + 'px';
+      $('a4-cursor').style.left = lerp(800, 596, curMove).toFixed(1) + 'px';
+      $('a4-cursor').style.top = lerp(760, 968, curMove).toFixed(1) + 'px';
       $('a4-cursor').style.transform = \`scale(\${lerp(1, 0.72, press).toFixed(3)})\`;
 
       const rP = prog(t, 28.45, 29.25);

@@ -136,6 +136,17 @@ const FALLBACK_PROVIDERS: Record<string, ProviderOption[]> = {
       scopeNoteEn: 'Syncs while the paired desktop is online and catches up automatically after reconnect.',
     },
     {
+      id: 'external_bridge',
+      placement: 'bridge',
+      connectionMode: 'bridge',
+      labelZh: '通用外部桥 / 自定义推送（标准接口）',
+      labelEn: 'Generic External Bridge / Custom Push (Open API)',
+      summaryZh: '获取一次性来源令牌，通过标准 /api/v1/ingest/* 开放接口对接任意自备桥接工具或本地脚本。',
+      summaryEn: 'Issue a scoped source token to push events from any self-configured bridge or local script via the open /api/v1/ingest/* API.',
+      scopeNoteZh: '支持自动发现会话与白名单过滤；不绑定特定第三方软件。',
+      scopeNoteEn: 'Supports auto-discovery and whitelist filtering without tying to a specific third-party app.',
+    },
+    {
       id: 'file_import',
       placement: 'manual',
       connectionMode: 'file',
