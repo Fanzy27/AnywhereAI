@@ -64,6 +64,8 @@ export const SessionOpenParamsSchema = looseObject({
   /** Initial plan mode / agent mode selection. */
   planMode: z.boolean().optional(),
   modeId: z.string().min(1).max(120).optional(),
+  /** Known completed turn count on the hub when reopening/resuming an existing session (seeds device turn ordinals). */
+  turnCount: z.number().int().min(0).optional(),
 })
 export const SessionOpenResultSchema = looseObject({ session: SessionMetaSchema, engineRef: z.string().max(500).optional() })
 

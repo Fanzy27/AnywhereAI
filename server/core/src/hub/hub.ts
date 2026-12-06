@@ -926,6 +926,20 @@ export class Hub {
       }
       if (listed.sessions.some((x) => x.id === s.id)) return
     }
+    const digestNextTurn = (await this.db.query<{ next_turn: number | null }>(
+      `SELECT MAX(
+                GREATEST(
+                  turn,
+                  CASE WHEN turn = 0 AND (turn_ref->>'compacted') = 'true'
+                       THEN COALESCE((turn_ref->>'toTurn')::int, 0)
+                       ELSE turn END
+                )
+              ) + 1 AS next_turn
+         FROM session_digest_entry
+        WHERE session_id=$1`,
+      [s.id],
+    )).rows[0]?.next_turn ?? 0
+    const knownTurnCount = Math.max(Number(s.turn_count) || 0, Number(digestNextTurn) || 0)
     const permissionMode = s.permission_mode ?? (s.started_by === 'device' ? 'write' : s.writes ? 'write' : 'read')
     const openPayload = {
       agentId: s.agent_id, mode: (s.engine_ref ? 'resume' : 'new') as 'resume' | 'new', sessionId: s.id, writes: permissionMode !== 'read', permissionMode,
@@ -933,6 +947,7 @@ export class Hub {
       ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}),
       ...(typeof s.plan_mode === 'boolean' ? { planMode: s.plan_mode } : {}),
       ...(s.mode_id ? { modeId: s.mode_id } : {}),
+      ...(knownTurnCount > 0 ? { turnCount: knownTurnCount } : {}),
       // A worker session must be re-opened as a worker: falling back to the Bot's permanent conversation would mix the
       // window content into the monitor bot's main chat.
       ...(s.worker === true ? { worker: true } : {}),

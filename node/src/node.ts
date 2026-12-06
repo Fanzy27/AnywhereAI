@@ -487,6 +487,8 @@ export class DeviceNode {
   private readonly _seenMcpRevisions = new Set<string>()
   private _mcpSyncQueue: Promise<void> = Promise.resolve()
   private terminalCloseTimer: NodeJS.Timeout | undefined
+  /** Per-session root `turn_ended` watermark observed across `importSessionHistory` pages so resumed imports never reset turn ordinals to 0. */
+  private readonly importedTurnWatermarks = new Map<string, { lastSeq: number; count: number }>()
 
   constructor(o: DeviceNodeOptions) {
     this.o = o
@@ -528,6 +530,13 @@ export class DeviceNode {
       // A node's own revision restarts at 1 per process; adopt the hub's watermark so a later hello update (a new Bot,
       // a capability change) is not silently dropped as stale by the hub's monotonic `node_rev` gate.
       onHello: (res) => { if (typeof res.nodeRevision === 'number' && res.nodeRevision >= this.revision) this.revision = res.nodeRevision + 1 },
+      onCursors: (cursors) => {
+        for (const c of cursors) {
+          if (typeof c.turnCount === 'number' && c.turnCount > 0) {
+            this.digest.seedTurnCount(c.sessionId, c.turnCount)
+          }
+        }
+      },
       onOutboxDrained: (sessionIds) => {
         this.link.notify('core.outbox.drained', { sessionIds: sessionIds.slice(0, 500), at: Date.now() })
       },
@@ -1237,6 +1246,30 @@ export class DeviceNode {
       // Record the session's real `lastAt` ONLY once this session is ALREADY owned in `this.recs` (never on a
       // speculative page-1 read before `node.session.open` succeeds) and ONLY after reaching EOF while idle.
       const ownedRec = this.recs.get(p.sessionId)
+      let importTracker = this.importedTurnWatermarks.get(p.sessionId)
+      if (!importTracker) {
+        importTracker = { lastSeq: -1, count: 0 }
+        this.importedTurnWatermarks.set(p.sessionId, importTracker)
+      }
+      for (const ev of batch.events) {
+        if (ev.kind !== 'turn_ended') continue
+        const pathLen = Array.isArray(ev.agentPath) ? ev.agentPath.length : 0
+        if (pathLen > 0) continue
+        const explicitTurn = (ev as { turn?: unknown }).turn
+        if (typeof explicitTurn === 'number' && Number.isFinite(explicitTurn) && explicitTurn >= 0) {
+          this.digest.seedTurnCount(p.sessionId, Math.trunc(explicitTurn) + 1)
+        }
+        const srcSeq = ev.source?.seq
+        if (typeof srcSeq === 'number' && srcSeq > importTracker.lastSeq) {
+          importTracker.lastSeq = srcSeq
+          importTracker.count += 1
+        } else if (srcSeq === undefined) {
+          importTracker.count += 1
+        }
+      }
+      if (importTracker.count > 0) {
+        this.digest.seedTurnCount(p.sessionId, importTracker.count)
+      }
       if (ownedRec && ownedRec.meta.startedBy === 'device' && ownedRec.meta.state !== 'archived') {
         if (!batch.hasMore && batch.inProgress !== true && batch.workingMode !== 'monitoring') {
           if (batch.lastAt !== undefined) {
@@ -3856,6 +3889,9 @@ export class DeviceNode {
       }
       const r = existing ?? this.newRec(meta, agent)
       this.recs.set(id, r)
+      if (typeof p.turnCount === 'number' && p.turnCount > 0) {
+        this.digest.seedTurnCount(id, p.turnCount)
+      }
       // An explicit model/effort/mode on open is applied like every other launch option: an already-open engine session is
       // reopened at this boundary if model/effort/mode changed.
       if (existing !== undefined && r.session !== undefined && (

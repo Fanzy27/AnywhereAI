@@ -92,6 +92,17 @@ export class DigestLedger {
 
   forSession(sessionId: string): LedgerEntry[] { return this.entries.filter((e) => e.sessionId === sessionId) }
   turnCount(sessionId: string): number { return (this.turns.get(sessionId) ?? -1) + 1 }
+  /**
+   * Monotonically seed the minimum next turn ordinal for `sessionId` (e.g. from Hub hello cursors,
+   * `node.session.open`, or history import) so a reconnected/re-paired node with an empty or lagging
+   * local `digest.jsonl` never resets `turn_ended.turn` back to `0`.
+   */
+  seedTurnCount(sessionId: string, turnCount: number): void {
+    if (!Number.isFinite(turnCount) || turnCount <= 0) return
+    const minLastTurn = Math.trunc(turnCount) - 1
+    const cur = this.turns.get(sessionId) ?? -1
+    if (minLastTurn > cur) this.turns.set(sessionId, minLastTurn)
+  }
   lastSeq(): number { return this.nextSeq - 1 }
 
   /** Entries with `seq > sinceSeq`, oldest first. `throughSeq` is the cursor to send next time (unchanged when nothing is new). */

@@ -66,6 +66,8 @@ export const SessionCursorSchema = looseObject({
   sessionId: Id,
   lastSeq: Seq,
   lastSource: looseObject({ streamId: Id.optional(), seq: Seq, index: z.number().int().min(0).optional() }).optional(),
+  /** Number of completed turns the hub already holds for this session (additive; seeds device turn ordinals after reconnect/adoption). */
+  turnCount: z.number().int().min(0).optional(),
 })
 
 /** `core.hello` — first request on an authenticated connection. Carries the device token and the `NodeHello` declaration. */

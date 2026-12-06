@@ -527,6 +527,23 @@ export class DigestService {
     return base
   }
 
+  private async nextAvailableTurn(sessionId: string): Promise<number> {
+    const r = (await this.d.db.query<{ next_turn: number | null }>(
+      `SELECT MAX(
+                GREATEST(
+                  turn,
+                  CASE WHEN turn = 0 AND (turn_ref->>'compacted') = 'true'
+                       THEN COALESCE((turn_ref->>'toTurn')::int, 0)
+                       ELSE turn END
+                )
+              ) + 1 AS next_turn
+         FROM session_digest_entry
+        WHERE session_id=$1`,
+      [sessionId],
+    )).rows[0]
+    return r?.next_turn ?? 0
+  }
+
   private async insertEntry(sessionId: string, e: BuiltEntry): Promise<boolean> {
     const r = await this.d.db.query(
       `INSERT INTO session_digest_entry (session_id, turn, turn_ref, query_origin, query_text, query_summary, reply_text, reply_summary, reply_len, reply_truncated, outcome,
@@ -561,8 +578,7 @@ export class DigestService {
       await this.upsertHead(sessionId, { clearLive: true })
       return
     }
-    const ordinal = ((await this.d.db.query<{ n: number }>(
-      `SELECT count(*)::int AS n FROM session_digest_entry WHERE session_id=$1`, [sessionId])).rows[0]?.n ?? 0)
+    const ordinal = await this.nextAvailableTurn(sessionId)
     const entry = await this.build(s.privacy, {
       turn: ordinal,
       source: 'live',
@@ -614,14 +630,69 @@ export class DigestService {
     }
     const f = fold.result()
     if (!f || !f.hasContent) { this.stats.skipped++; await this.upsertHead(sessionId, { clearLive: true }); return }
-    const ordinal = f.explicitTurn ?? ((await this.d.db.query<{ n: number }>(
-      `SELECT count(*)::int AS n FROM session_events WHERE session_id=$1 AND kind='turn_ended' AND agent_path='[]'::jsonb AND seq <= $2`, [sessionId, endSeq])).rows[0]?.n ?? 1) - 1
+    // Idempotency guard: if this exact live `turn_ended` event (`endSeq`) was already captured, treat as duplicate.
+    const alreadyCaptured = (await this.d.db.query<{ turn: number }>(
+      `SELECT turn FROM session_digest_entry WHERE session_id=$1 AND source='live' AND (turn_ref->>'toSeq')=$2::text LIMIT 1`,
+      [sessionId, String(endSeq)],
+    )).rows[0]
+    if (alreadyCaptured) {
+      this.stats.duplicates++
+      await this.upsertHead(sessionId, { lastTurnAt: f.endedAt ?? this.now(), lastEventSeq: endSeq, clearLive: true })
+      return
+    }
+    const prefixRow = (await this.d.db.query<{ turn_ref: unknown }>(
+      `SELECT turn_ref FROM session_digest_entry WHERE session_id=$1 AND turn=0`,
+      [sessionId],
+    )).rows[0]
+    const compactedThroughTurn = parseCompactedTurnRef(prefixRow?.turn_ref)?.toTurn ?? -1
+    let ordinal: number
+    let skipAsDuplicate = false
+    if (f.explicitTurn !== undefined) {
+      ordinal = f.explicitTurn
+      if (ordinal <= compactedThroughTurn) {
+        if (f.hasUserQuery) {
+          const prevExplicit = ordinal
+          ordinal = await this.nextAvailableTurn(sessionId)
+          this.d.log.warn({ sessionId, explicitTurn: prevExplicit, allocatedTurn: ordinal, compactedThroughTurn }, 'reallocated explicit turn colliding with compacted prefix')
+        } else {
+          skipAsDuplicate = true
+        }
+      } else {
+        const existing = (await this.d.db.query<{ source: string; turn_ref: unknown; query_text: string | null; ended_at: number | null }>(
+          `SELECT source, turn_ref, query_text, ended_at FROM session_digest_entry WHERE session_id=$1 AND turn=$2`,
+          [sessionId, ordinal],
+        )).rows[0]
+        if (existing) {
+          if (!f.hasUserQuery) {
+            // Replay of a turn without a fresh user query preserves first-capture-wins deduplication.
+            skipAsDuplicate = true
+          } else {
+            const isCompacted = ordinal === 0 && parseCompactedTurnRef(existing.turn_ref) !== undefined
+            const samePushOrPull = !isCompacted
+              && (existing.source === 'push' || existing.source === 'pull')
+              && (s.privacy !== 'normal' || (existing.query_text ?? '').trim() === (f.queryText ?? '').trim())
+              && (existing.ended_at === null || f.endedAt === undefined || Math.abs(Number(existing.ended_at) - f.endedAt) < 60_000)
+            if (samePushOrPull) {
+              skipAsDuplicate = true
+            } else {
+              // Stale explicit turn (e.g. reconnected/adopted device with fresh local digest.jsonl):
+              // reallocate monotonically instead of dropping the genuine turn and its dispatch receipts.
+              const prevExplicit = ordinal
+              ordinal = await this.nextAvailableTurn(sessionId)
+              this.d.log.warn({ sessionId, explicitTurn: prevExplicit, allocatedTurn: ordinal, existingSource: existing.source }, 'reallocated colliding explicit turn ordinal')
+            }
+          }
+        }
+      }
+    } else {
+      ordinal = await this.nextAvailableTurn(sessionId)
+    }
     const entry = await this.build(s.privacy, {
       turn: ordinal, source: 'live', queryOrigin: f.queryOrigin, queryText: f.queryText, replyText: f.reply?.text ?? '', replyLen: f.reply?.len ?? 0, replyTruncated: f.reply?.truncated ?? false,
       outcome: f.outcome, filesTouched: f.files.total > 0 ? f.files : undefined, toolsUsed: Object.keys(f.toolsUsed).length > 0 ? f.toolsUsed : undefined,
       startedAt: f.startedAt, endedAt: f.endedAt, turnRef: Object.fromEntries(Object.entries(f.turnRef).filter(([, v]) => v !== undefined)),
     })
-    const inserted = await this.insertEntry(sessionId, entry)
+    const inserted = skipAsDuplicate ? false : await this.insertEntry(sessionId, entry)
     if (entry.degraded) this.stats.degraded++
     if (inserted) await this.compactSessionEntries(sessionId, s.privacy)
     const summaries = s.privacy === 'normal' ? await this.computeRollingAndBrief(sessionId) : {}
@@ -973,6 +1044,7 @@ export class DigestService {
 
     let fold = new TurnFold()
     let completedTurns = 0
+    let lastAssignedOrdinal = -1
     let afterSeq = 0
     let lastSeq = 0
     let scanned = 0
@@ -1023,7 +1095,11 @@ export class DigestService {
         if (r.kind === 'turn_ended') {
           const f = fold.result()
           fold = new TurnFold()
-          const ordinal = f?.explicitTurn ?? completedTurns
+          const minOrdinal = lastAssignedOrdinal + 1
+          const ordinal = f?.explicitTurn !== undefined && f.explicitTurn >= minOrdinal
+            ? f.explicitTurn
+            : Math.max(completedTurns, minOrdinal)
+          lastAssignedOrdinal = ordinal
           completedTurns++
           if (f && f.hasContent) await persistTurn(ordinal, f)
         }

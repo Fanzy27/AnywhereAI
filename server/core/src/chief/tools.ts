@@ -183,7 +183,7 @@ const snake = (v: unknown): unknown => {
 const stable = (v: unknown): string => JSON.stringify(v, (_k, x: unknown) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.entries(x as object).sort(([a], [b]) => (a < b ? -1 : 1))) : x))
 const hashOf = (v: unknown): string => createHash('sha256').update(stable(v)).digest('hex')
 
-/** Shrink a result under `max` bytes: repeatedly halve the largest array; flag `truncated`. */
+/** Shrink a result under `max` bytes: repeatedly halve the largest multi-element array, then cap long strings; flag `truncated`. */
 export function capResult<T extends Record<string, unknown>>(res: T, max: number = LIMITS.chief.toolResultBytes): T & { truncated?: true } {
   const size = (): number => Buffer.byteLength(JSON.stringify(res))
   let out: Record<string, unknown> = res
@@ -192,8 +192,12 @@ export function capResult<T extends Record<string, unknown>>(res: T, max: number
     const walk = (o: unknown): void => {
       if (!o || typeof o !== 'object') return
       for (const [k, v] of Object.entries(o as Record<string, unknown>)) {
-        if (Array.isArray(v)) { if (v.length > 0 && (!best || JSON.stringify(v).length > JSON.stringify(best.arr).length)) best = { arr: v, owner: o as Record<string, unknown>, key: k }; for (const x of v) walk(x) }
-        else walk(v)
+        if (Array.isArray(v)) {
+          // Never slice a 1-element array down to `[]` (e.g. `session_read(tail=1)` with a long reply):
+          // leave single-element arrays intact so the string-truncation pass trims their long fields instead.
+          if (v.length > 1 && (!best || JSON.stringify(v).length > JSON.stringify(best.arr).length)) best = { arr: v, owner: o as Record<string, unknown>, key: k }
+          for (const x of v) walk(x)
+        } else walk(v)
       }
     }
     walk(out)
@@ -201,10 +205,21 @@ export function capResult<T extends Record<string, unknown>>(res: T, max: number
     best.owner[best.key] = best.arr.slice(0, Math.floor(best.arr.length / 2))
     out['truncated'] = true
   }
-  if (size() > max) {                                       // last resort: long strings
-    const strCap = Math.max(600, Math.floor(max / 6))
-    const cut = (o: unknown): void => { if (o && typeof o === 'object') for (const [k, v] of Object.entries(o as Record<string, unknown>)) { if (typeof v === 'string' && v.length > strCap) (o as Record<string, unknown>)[k] = v.slice(0, strCap) + '…'; else cut(v) } }
-    cut(out); out['truncated'] = true
+  if (size() > max) {                                       // last resort: long strings (shrink progressively for dense multi-byte UTF-8)
+    let strCap = Math.max(600, Math.floor(max / 6))
+    const cut = (o: unknown, limit: number): void => {
+      if (!o || typeof o !== 'object') return
+      for (const [k, v] of Object.entries(o as Record<string, unknown>)) {
+        if (typeof v === 'string' && v.length > limit) (o as Record<string, unknown>)[k] = v.slice(0, limit) + '…'
+        else cut(v, limit)
+      }
+    }
+    for (let pass = 0; pass < 6 && size() > max; pass++) {
+      cut(out, strCap)
+      if (strCap <= 200) break
+      strCap = Math.max(200, Math.floor(strCap / 2))
+    }
+    out['truncated'] = true
   }
   return out as T & { truncated?: true }
 }

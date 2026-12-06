@@ -8,6 +8,8 @@ import { makeEnv, TestDevice, ev, waitFor, type Env } from './helpers.ts'
 import { SummaryWorker, truncateText, headTail, safeSlice } from '../src/digest/summarize.ts'
 import { segmentMixed } from '../src/digest/service.ts'
 import { TurnFold } from '../src/digest/capture.ts'
+import { loadSessionTurns } from '../src/digest/session-explorer.ts'
+import { capResult } from '../src/chief/tools.ts'
 
 let env: Env, dev: TestDevice, devId: string, other: TestDevice, otherId: string, clientToken: string
 let src = 0
@@ -789,4 +791,46 @@ test('hybrid vector + FTS RRF search recalls semantically similar sessions with 
   } finally {
     await hybEnv.close()
   }
+})
+
+test('stale colliding explicitTurn on a genuine new turn reallocates monotonically, updates cursorsFor turnCount, keeps loadSessionTurns monotonic, and capResult never empties 1-element arrays', async () => {
+  const sid = await newSession({ title: 'Adopted session' })
+  // Two normal turns: 0 and 1
+  await run(sid, turnEvents(sid, { query: 'first task', final: 'first reply', turn: 0 }))
+  await run(sid, turnEvents(sid, { query: 'second task', final: 'second reply', turn: 1 }))
+  assert.deepEqual((await rows(sid)).map((x) => x.turn), [0, 1])
+
+  // cursorsFor must expose turnCount = 2 so a reconnected/adopted device can seed its DigestLedger watermark.
+  const cursors = await env.store.cursorsFor(devId)
+  const cur = cursors.find((c) => c.sessionId === sid)
+  assert.equal(cur?.turnCount, 2)
+
+  // Simulate an older or freshly-adopted device whose local digest.jsonl was empty and therefore emits turn=0
+  // for a brand-new user turn (distinct user_message + distinct endSeq).
+  await run(sid, turnEvents(sid, { query: 'third task after reconnect', final: 'third reply after reconnect', turn: 0 }))
+  const after = await rows(sid)
+  assert.deepEqual(after.map((x) => x.turn), [0, 1, 2], 'colliding explicit turn on a new user turn must reallocate instead of dropping')
+  assert.equal(after[2].reply_text, 'third reply after reconnect')
+  assert.equal((await env.store.cursorsFor(devId)).find((c) => c.sessionId === sid)?.turnCount, 3)
+
+  // loadSessionTurns must also normalize historical colliding explicitTurn values into strictly monotonic ordinals.
+  const explored = await loadSessionTurns(env.db, sid)
+  assert.deepEqual(explored.turns.map((t) => t.turn), [0, 1, 2])
+  assert.equal(explored.turns[2]!.reply, 'third reply after reconnect')
+
+  // capResult must never wipe a 1-element array (e.g. session_read(tail=1) with a large CJK reply) down to [].
+  const largeSingleTurn = {
+    session_id: sid,
+    total_turns: 3,
+    turns: [{
+      turn: 2,
+      query: '请给出完整实验说明。'.repeat(200),
+      reply: '实验配置与集群启动步骤详解：'.repeat(2_000),
+    }],
+  }
+  const capped = capResult(largeSingleTurn, 8_192)
+  assert.equal(capped.truncated, true)
+  assert.equal(capped.turns.length, 1, '1-element turns array must never be truncated to []')
+  assert.ok(capped.turns[0]!.reply.length > 0, 'single turn reply must retain truncated content')
+  assert.ok(Buffer.byteLength(JSON.stringify(capped)) <= 8_192, 'capped payload must still obey byte limit')
 })
