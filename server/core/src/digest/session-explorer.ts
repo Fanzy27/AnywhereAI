@@ -187,7 +187,7 @@ function closeActiveBlock(b: TurnBuilder): void {
   b.blocks.push(blk)
 }
 
-function finalizeTurn(b: TurnBuilder, ordinal: number, outcome: string, endEvent?: RawEventRow): ExploredTurn {
+function finalizeTurn(b: TurnBuilder, ordinal: number, outcome: string, endEvent?: RawEventRow, minTurn = 0): ExploredTurn {
   closeActiveBlock(b)
   let lastFinalish: ActiveBlock | undefined
   let lastAny: ActiveBlock | undefined
@@ -221,8 +221,11 @@ function finalizeTurn(b: TurnBuilder, ordinal: number, outcome: string, endEvent
   const hasError = outcome === 'failed' || outcome === 'stopped' || outcome === 'interrupted'
     || toolCalls.some((tc) => tc.isError)
     || subagents.some((s) => s.hasError)
+  const turn = b.explicitTurn !== undefined && b.explicitTurn >= minTurn
+    ? b.explicitTurn
+    : Math.max(ordinal, minTurn)
   return {
-    turn: b.explicitTurn ?? ordinal,
+    turn,
     fromSeq: b.fromSeq,
     toSeq: endEvent?.seq ?? b.toSeq,
     startedAt: b.startedAt,
@@ -246,6 +249,7 @@ function finalizeTurn(b: TurnBuilder, ordinal: number, outcome: string, endEvent
 /** Reconstruct complete per-turn records from `session_events`, falling back to `session_digest_entry` if empty. */
 export async function loadSessionTurns(db: Db, sessionId: string): Promise<LoadedSessionTurns> {
   const turns: ExploredTurn[] = []
+  const nextMinTurn = (): number => (turns.length > 0 ? turns[turns.length - 1]!.turn + 1 : 0)
   let b = newTurnBuilder()
   let afterSeq = 0
   let totalRead = 0
@@ -300,7 +304,7 @@ export async function loadSessionTurns(db: Db, sessionId: string): Promise<Loade
           if (typeof p['input'] === 'string' && nativeQuestionReply(p['input'])) break
           if (b.hasContent && (b.blocks.length > 0 || b.toolCount > 0)) {
             // Unclosed previous turn before a new user message
-            turns.push(finalizeTurn(b, endedCount, 'interrupted'))
+            turns.push(finalizeTurn(b, endedCount, 'interrupted', undefined, nextMinTurn()))
             endedCount++
             b = newTurnBuilder()
             b.fromSeq = row.seq
@@ -474,7 +478,7 @@ export async function loadSessionTurns(db: Db, sessionId: string): Promise<Loade
           if (b.hasContent) {
             const outKind = (p['outcome'] as { kind?: string } | undefined)?.kind
             const outcome = outKind === 'aborted' ? (b.released ? 'interrupted' : 'stopped') : outKind === 'failed' ? 'failed' : 'done'
-            turns.push(finalizeTurn(b, endedCount, outcome, row))
+            turns.push(finalizeTurn(b, endedCount, outcome, row, nextMinTurn()))
             endedCount++
           }
           b = newTurnBuilder()
@@ -489,7 +493,7 @@ export async function loadSessionTurns(db: Db, sessionId: string): Promise<Loade
   }
 
   if (b.hasContent) {
-    turns.push(finalizeTurn(b, endedCount, 'running'))
+    turns.push(finalizeTurn(b, endedCount, 'running', undefined, nextMinTurn()))
   }
 
   if (turns.length > 0) {

@@ -431,10 +431,40 @@ export class SessionStore {
   }
 
   /** Resume cursors the device needs after `core.hello` (what the hub already holds). */
-  async cursorsFor(deviceId: string, max = 5_000): Promise<{ sessionId: string; lastSeq: number; lastSource?: NonNullable<SessionRow['last_source']> }[]> {
-    const r = await this.db.query<{ id: string; last_seq: number; last_source: SessionRow['last_source'] }>(
-      `SELECT id, last_seq, last_source FROM sessions WHERE device_id=$1 AND state <> 'archived' ORDER BY last_at DESC LIMIT $2`, [deviceId, max])
-    return r.rows.map((x) => (x.last_source ? { sessionId: x.id, lastSeq: x.last_seq, lastSource: x.last_source } : { sessionId: x.id, lastSeq: x.last_seq }))
+  async cursorsFor(deviceId: string, max = 5_000): Promise<{ sessionId: string; lastSeq: number; lastSource?: NonNullable<SessionRow['last_source']>; turnCount?: number }[]> {
+    const r = await this.db.query<{ id: string; last_seq: number; last_source: SessionRow['last_source']; turn_count: number }>(
+      `SELECT s.id,
+              s.last_seq,
+              s.last_source,
+              GREATEST(
+                COALESCE(s.turn_count, 0),
+                COALESCE(d.next_turn, 0)
+              )::int AS turn_count
+         FROM sessions s
+         LEFT JOIN (
+           SELECT session_id,
+                  MAX(
+                    GREATEST(
+                      turn,
+                      CASE WHEN turn = 0 AND (turn_ref->>'compacted') = 'true'
+                           THEN COALESCE((turn_ref->>'toTurn')::int, 0)
+                           ELSE turn END
+                    )
+                  ) + 1 AS next_turn
+             FROM session_digest_entry
+            GROUP BY session_id
+         ) d ON d.session_id = s.id
+        WHERE s.device_id=$1 AND s.state <> 'archived'
+        ORDER BY s.last_at DESC
+        LIMIT $2`,
+      [deviceId, max],
+    )
+    return r.rows.map((x) => ({
+      sessionId: x.id,
+      lastSeq: x.last_seq,
+      ...(x.last_source ? { lastSource: x.last_source } : {}),
+      ...(x.turn_count > 0 ? { turnCount: x.turn_count } : {}),
+    }))
   }
 
   async archive(sessionId: string): Promise<SessionMeta> {

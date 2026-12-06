@@ -206,6 +206,7 @@ export class Hub {
   readonly startedAt = Date.now()
   private readonly offlineSince = new Map<string, number>()
   private readonly onlineListeners = new Set<(deviceId: string, online: boolean) => void>()
+  private readonly reconnectListeners = new Set<(deviceId: string) => void>()
   private shuttingDown = false
   private readonly presenceJobs = new Set<Promise<unknown>>()
   /** 60 s cache of `node.agent.catalog` (bugfix-contract §3.1); keyed by device+agent. */
@@ -352,8 +353,11 @@ export class Hub {
   }
   emitDeviceOnline(link: DeviceLink, deviceId: string): void {
     if (this.shuttingDown || !link.isOpen || this.links.get(deviceId) !== link) return
-    if (this.recoveredGraceLinks.delete(link)) return
-    this.fireOnline(deviceId, true)
+    const recoveredWithinGrace = this.recoveredGraceLinks.delete(link)
+    if (!recoveredWithinGrace) {
+      this.fireOnline(deviceId, true)
+    }
+    this.fireReconnect(deviceId)
   }
   detach(link: DeviceLink, opts: { immediate?: boolean } = {}): void {
     const id = link.deviceId
@@ -395,10 +399,16 @@ export class Hub {
   }
   /** Subscribe to device online/offline transitions (a replaced link does not count as offline). */
   onOnlineChange(fn: (deviceId: string, online: boolean) => void): () => void { this.onlineListeners.add(fn); return () => this.onlineListeners.delete(fn) }
+  /** Subscribe to every successful device `core.hello` (including short grace-window recoveries that suppress UI presence flaps). */
+  onDeviceReconnect(fn: (deviceId: string) => void): () => void { this.reconnectListeners.add(fn); return () => this.reconnectListeners.delete(fn) }
   private fireOnline(deviceId: string, online: boolean): void {
     if (this.shuttingDown) return
     this.fanout.publishGlobal({ type: 'device_presence', deviceId, online, at: Date.now() })
     for (const l of this.onlineListeners) { try { l(deviceId, online) } catch (e) { this.log.error({ err: (e as Error).message }, 'online listener failed') } }
+  }
+  private fireReconnect(deviceId: string): void {
+    if (this.shuttingDown) return
+    for (const l of this.reconnectListeners) { try { l(deviceId) } catch (e) { this.log.error({ err: (e as Error).message }, 'reconnect listener failed') } }
   }
   /** Since when the device has been offline (epoch ms); undefined while online or within transient reconnect grace. */
   offlineSinceOf(deviceId: string): number | undefined { return this.isOnlineOrReconnecting(deviceId) ? undefined : (this.offlineSince.get(deviceId) ?? this.startedAt) }
@@ -926,6 +936,20 @@ export class Hub {
       }
       if (listed.sessions.some((x) => x.id === s.id)) return
     }
+    const digestNextTurn = (await this.db.query<{ next_turn: number | null }>(
+      `SELECT MAX(
+                GREATEST(
+                  turn,
+                  CASE WHEN turn = 0 AND (turn_ref->>'compacted') = 'true'
+                       THEN COALESCE((turn_ref->>'toTurn')::int, 0)
+                       ELSE turn END
+                )
+              ) + 1 AS next_turn
+         FROM session_digest_entry
+        WHERE session_id=$1`,
+      [s.id],
+    )).rows[0]?.next_turn ?? 0
+    const knownTurnCount = Math.max(Number(s.turn_count) || 0, Number(digestNextTurn) || 0)
     const permissionMode = s.permission_mode ?? (s.started_by === 'device' ? 'write' : s.writes ? 'write' : 'read')
     const openPayload = {
       agentId: s.agent_id, mode: (s.engine_ref ? 'resume' : 'new') as 'resume' | 'new', sessionId: s.id, writes: permissionMode !== 'read', permissionMode,
@@ -933,6 +957,7 @@ export class Hub {
       ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}),
       ...(typeof s.plan_mode === 'boolean' ? { planMode: s.plan_mode } : {}),
       ...(s.mode_id ? { modeId: s.mode_id } : {}),
+      ...(knownTurnCount > 0 ? { turnCount: knownTurnCount } : {}),
       // A worker session must be re-opened as a worker: falling back to the Bot's permanent conversation would mix the
       // window content into the monitor bot's main chat.
       ...(s.worker === true ? { worker: true } : {}),
@@ -3461,7 +3486,7 @@ export class Hub {
    */
   async reconcileStaleSession(
     sessionId: string,
-    opts: { offlineStaleMs?: number; legacyOnlineStaleMs?: number; now?: number } = {},
+    opts: { offlineStaleMs?: number; legacyOnlineStaleMs?: number; finalizeOfflineDevices?: boolean; now?: number } = {},
   ): Promise<boolean> {
     if (this.shuttingDown) return false
     const now = opts.now ?? Date.now()
@@ -3478,6 +3503,15 @@ export class Hub {
       })
       const after = await this.store.getRow(sessionId)
       return !after || (after.state !== 'running' && after.state !== 'waiting_user')
+    }
+    if (row.device_id !== null && opts.finalizeOfflineDevices !== true) {
+      const dev = (await this.db.query<{ revoked_at: number | string | null }>(
+        `SELECT revoked_at FROM devices WHERE id=$1`,
+        [row.device_id],
+      )).rows[0]
+      // A healthy paired device that is merely offline may still be running the turn locally or holding its
+      // completion in `outbox.jsonl`. Preserve Hub state until reconnect unless the device is revoked/missing.
+      if (dev && dev.revoked_at === null) return false
     }
     const offSince = row.device_id ? this.offlineSinceOf(row.device_id) : undefined
     const staleThreshold = row.device_id === null ? 15 * 60_000 : offlineStaleMs
@@ -3505,13 +3539,15 @@ export class Hub {
   /**
    * Periodic & startup self-healing sweep across ALL stuck `running`/`waiting_user` sessions in Postgres:
    * - Online devices (silent >= `onlineIdleMs`, default 2 min): queries `node.sessions.status` to recover completions or mark crashes.
-   * - Offline devices / orphan sessions (silent & offline >= `offlineStaleMs`, default 60 min): heals historical stuck sessions cleanly.
+   * - Orphan sessions (`device_id IS NULL`) or revoked devices (silent & offline >= `offlineStaleMs`, default 60 min): heals historical stuck sessions cleanly.
+   * - Active paired devices that are merely offline are preserved so running turns can finish locally and resync on reconnect (unless `finalizeOfflineDevices: true` is explicitly passed).
    */
   async reconcileStaleSessions(opts: {
     onlineIdleMs?: number
     offlineStaleMs?: number
     legacyOnlineStaleMs?: number
     startupOnlyOffline?: boolean
+    finalizeOfflineDevices?: boolean
     now?: number
   } = {}): Promise<number> {
     if (this.shuttingDown) return 0
@@ -3520,12 +3556,15 @@ export class Hub {
     const offlineStaleMs = opts.offlineStaleMs ?? 60 * 60_000
     const legacyOnlineStaleMs = opts.legacyOnlineStaleMs ?? 4 * 60 * 60_000
     const rows = (await this.db.query<{
-      id: string; device_id: string | null; last_at: number; state: string
+      id: string; device_id: string | null; last_at: number; state: string; dev_exists: boolean; device_revoked_at: number | string | null
     }>(
-      `SELECT id, device_id, last_at, state
-         FROM sessions
-        WHERE state IN ('running','waiting_user') AND state <> 'archived'
-        ORDER BY last_at ASC
+      `SELECT s.id, s.device_id, s.last_at, s.state,
+              (d.id IS NOT NULL) AS dev_exists,
+              d.revoked_at AS device_revoked_at
+         FROM sessions s
+         LEFT JOIN devices d ON d.id = s.device_id
+        WHERE s.state IN ('running','waiting_user') AND s.state <> 'archived'
+        ORDER BY s.last_at ASC
         LIMIT 200`,
     )).rows
     if (rows.length === 0) return 0
@@ -3543,8 +3582,11 @@ export class Hub {
         }
         continue
       }
-      // Offline device or orphan session without device: reconcile once both session inactivity and persisted offline
-      // duration exceed threshold (so a brief Core restart waits for the device to reconnect and recover final replies).
+      // Preserve sessions belonging to healthy (non-revoked) offline paired devices so unstable networks never
+      // prematurely abort work that is still running or awaiting outbox flush on the device.
+      const isRevokedOrMissingDevice = r.device_id === null || !r.dev_exists || r.device_revoked_at !== null
+      if (!isRevokedOrMissingDevice && opts.finalizeOfflineDevices !== true) continue
+      // Orphan session or revoked device: reconcile once both inactivity and offline duration exceed threshold.
       const staleThreshold = r.device_id === null ? 15 * 60_000 : offlineStaleMs
       const offSince = r.device_id ? this.offlineSince.get(r.device_id) : undefined
       const offlineLongEnough = r.device_id === null

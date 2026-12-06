@@ -4,7 +4,7 @@
  *
  * Strict compliance & security invariants:
  *  - NEVER uses SSH port forwarding (`-L`, `-R`, `-D`, `-W`, LocalForward, RemoteForward, DynamicForward).
- *  - ALWAYS passes `-o BatchMode=yes -o ClearAllForwardings=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3`.
+ *  - ALWAYS passes `-o BatchMode=yes -o ClearAllForwardings=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=12`.
  *  - NEVER reads or logs SSH private key contents or stores plaintext passwords.
  *  - Strictly validates every host/user/port/path parameter (rejects leading `-`, whitespace, NUL, control chars).
  *  - Requires ZERO daemon, Node.js, or port installation on the remote host.
@@ -157,7 +157,7 @@ export function buildSshBaseArgs(target: SshTargetConfig, opts: { tty?: boolean;
     '-o', 'ClearAllForwardings=yes',
     '-o', `ConnectTimeout=${String(opts.connectTimeoutSec ?? 10)}`,
     '-o', 'ServerAliveInterval=15',
-    '-o', 'ServerAliveCountMax=3',
+    '-o', 'ServerAliveCountMax=12',
   ]
   if (clean.sshConfigPath) args.push('-F', clean.sshConfigPath)
   if (clean.port !== undefined) args.push('-p', String(clean.port))

@@ -31,9 +31,11 @@ function makeFakeManager(initialState = "stopped") {
   const calls = [];
   return {
     calls,
-    status: () => ({ state }),
+    setState: (next) => { state = next; },
+    status: () => ({ state, node: state !== "stopped" }),
     stop: async () => { calls.push("stop"); state = "stopped"; },
     start: async () => { calls.push("start"); state = "online"; },
+    wake: () => { calls.push("wake"); state = "online"; },
     adoptDevice: async (input) => { calls.push({ op: "adoptDevice", ...input }); },
     pair: async (input) => { calls.push({ op: "pair", ...input }); return { deviceId: "dev_paired_new", deviceToken: "tok_new" }; },
     resetDiscoveryAgent: () => {},
@@ -215,6 +217,16 @@ test("joinRemote revokes superseded same-server device and same-machine offline 
   assert.equal(reused.reused, true);
   assert.equal(reused.deviceId, "dev_joined_1");
   assert.equal(joinSeq, 1, "reuseConnectedRemote must not trigger a second /api/v1/join");
+
+  // During a transient disconnect (`backoff` with active node), reuseConnectedRemote() must wake the existing
+  // DeviceNode instead of calling stop() so running local sessions continue uninterrupted.
+  mgr.calls.length = 0;
+  mgr.setState("backoff");
+  const woken = await rt.reuseConnectedRemote({ url: baseUrl });
+  assert.ok(woken);
+  assert.equal(woken.reused, true);
+  assert.ok(mgr.calls.includes("wake"), "reuseConnectedRemote must wake an existing reconnecting manager");
+  assert.ok(!mgr.calls.includes("stop"), "reuseConnectedRemote must NOT stop an active manager during transient backoff");
 
   // If dev_joined_1 is later revoked on the Hub, reuseConnectedRemote() returns null so fresh pairing can proceed.
   hubDevices.find((d) => d.id === "dev_joined_1").revoked = true;
