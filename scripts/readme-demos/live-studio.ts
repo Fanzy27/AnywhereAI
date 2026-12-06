@@ -428,6 +428,35 @@ async function main() {
     })
 
     // MacBook Pro node: Claude Code, Cursor, Antigravity, DeepSeek Harness (DSH)
+    // Includes full virtual file RPC handlers so the Scheme-B multi-tab Workspace Inspector works live!
+    const VIRTUAL_FILES: Record<string, string> = {
+      '/Users/dev/code/paper-a/run_cross.sh': [
+        '#!/usr/bin/env bash',
+        'set -euo pipefail',
+        '',
+        'SAMPLES=200',
+        'WANDB_MODE=disabled',
+        'SEED=42',
+        '',
+        'python eval/runner.py \\',
+        '  --config configs/cross.yaml \\',
+        '  --samples "$SAMPLES" \\',
+        '  --seed "$SEED" \\',
+        '  --report projects/paper-a/cross-exp-report.html',
+      ].join('\n'),
+      '/Users/dev/code/paper-a/configs/cross.yaml': [
+        'experiment: paper-a-cross-v2',
+        'seed: 42',
+        'splits:',
+        '  - long_horizon',
+        '  - multi_file_edit',
+        '  - regression_fix',
+        '  - tool_recovery',
+        'latency_budget_ms: 1500',
+      ].join('\n'),
+      '/Users/dev/code/paper-a/README.md': '# Paper-A\n\nCross-experiment evaluation suite.\n',
+    }
+    const nowFileMs = Date.now()
     const macNode = await SimDevice.connect(corePort)
     devices.push(macNode)
     const macFiles = [
@@ -443,6 +472,60 @@ async function main() {
       parent: '/Users/dev/code',
       entries: macFiles,
     }))
+    macNode.handlers.set('node.file.list', (p: any) => {
+      const dirPath = p.path ?? '/Users/dev/code/paper-a'
+      if (dirPath.endsWith('/configs')) {
+        return { path: dirPath, entries: [{ name: 'cross.yaml', kind: 'file', size: 186, mtimeMs: nowFileMs }], truncated: false }
+      }
+      if (dirPath.endsWith('/eval')) {
+        return {
+          path: dirPath,
+          entries: [
+            { name: 'runner.py', kind: 'file', size: 4210, mtimeMs: nowFileMs },
+            { name: 'metrics.py', kind: 'file', size: 2180, mtimeMs: nowFileMs },
+          ],
+          truncated: false,
+        }
+      }
+      return {
+        path: dirPath,
+        entries: [
+          { name: 'configs', kind: 'dir', mtimeMs: nowFileMs },
+          { name: 'eval', kind: 'dir', mtimeMs: nowFileMs },
+          { name: 'tests', kind: 'dir', mtimeMs: nowFileMs },
+          { name: 'run_cross.sh', kind: 'file', size: VIRTUAL_FILES['/Users/dev/code/paper-a/run_cross.sh'].length, mtimeMs: nowFileMs },
+          { name: 'README.md', kind: 'file', size: VIRTUAL_FILES['/Users/dev/code/paper-a/README.md'].length, mtimeMs: nowFileMs },
+        ],
+        truncated: false,
+      }
+    })
+    macNode.handlers.set('node.file.stat', (p: any) => {
+      const fpath = p.path?.startsWith('/') ? p.path : `/Users/dev/code/paper-a/${p.path}`
+      const text = VIRTUAL_FILES[fpath] ?? VIRTUAL_FILES['/Users/dev/code/paper-a/run_cross.sh']
+      return { path: fpath, kind: 'file', size: Buffer.byteLength(text, 'utf8'), mtimeMs: nowFileMs, mimeType: 'text/plain' }
+    })
+    macNode.handlers.set('node.file.read', (p: any) => {
+      const fpath = p.path?.startsWith('/') ? p.path : `/Users/dev/code/paper-a/${p.path}`
+      const text = VIRTUAL_FILES[fpath] ?? VIRTUAL_FILES['/Users/dev/code/paper-a/run_cross.sh']
+      return { path: fpath, text, bytes: Buffer.byteLength(text, 'utf8'), truncated: false }
+    })
+    macNode.handlers.set('node.file.read_chunk', (p: any) => {
+      const fpath = p.path?.startsWith('/') ? p.path : `/Users/dev/code/paper-a/${p.path}`
+      const buf = Buffer.from(VIRTUAL_FILES[fpath] ?? VIRTUAL_FILES['/Users/dev/code/paper-a/run_cross.sh'], 'utf8')
+      const off = p.offset ?? 0
+      const len = p.length ?? 65536
+      const slice = buf.subarray(off, off + len)
+      return {
+        path: fpath,
+        offset: off,
+        bytesRead: slice.length,
+        size: buf.length,
+        mtimeMs: nowFileMs,
+        eof: off + slice.length >= buf.length,
+        contentBase64: slice.toString('base64'),
+      }
+    })
+    macNode.handlers.set('node.subagent.list', () => ({ supported: false, subagents: [] }))
     macNode.handlers.set('node.agent.catalog', (p: any) => {
       if (p.agentId === 'ag_mac_claude') {
         return {
@@ -893,7 +976,7 @@ async function main() {
     const feishuTarget = { id: 'grp_paper_a', kind: 'group' as const, label: L('论文推进群', 'Paper-A Group') }
     const clinicTarget = { id: 'sms_clinic', kind: 'person' as const, label: L('仁和口腔诊所', 'City Dental Clinic') }
     await createSrc(L('Gmail 邮箱（只读）', 'Gmail (Read-only)'), 'email', { id: 'mb_inbox', kind: 'mailbox', label: 'Inbox' }).catch(() => {})
-    await createSrc(L('微信 · 实验室群（WeFlow）', 'WeChat · Lab Group (WeFlow)'), 'wechat', { id: 'wx_lab', kind: 'group', label: L('实验室群', 'Lab Group') }).catch(() => {})
+    await createSrc(L('微信 · 实验室群（ClawBot）', 'WeChat · Lab Group (ClawBot)'), 'wechat', { id: 'wx_lab', kind: 'group', label: L('实验室群', 'Lab Group') }).catch(() => {})
     const srcClinic = await createSrc(L('短信 · 口腔诊所', 'SMS · Dental Clinic'), 'webhook', clinicTarget)
     const srcFeishu = await createSrc(L('飞书 · 论文推进群', 'Feishu · Paper-A Group'), 'feishu', feishuTarget)
 
@@ -1140,9 +1223,18 @@ async function main() {
       await dLight.waitForTimeout(750)
     }
 
-    // Save clean static screenshots (no cursor/caption!)
+    // Save clean static screenshots (no cursor/caption, dismiss transient notification toasts!)
+    const dismissToast = async (p: Page) => {
+      const toastBtn = p.locator(`button:visible:has-text("${L('标为已读', 'Mark read')}"), .notif-toast button:visible, [class*="toast"] button:visible`).first()
+      if (await toastBtn.count()) {
+        await toastBtn.click({ timeout: 1500 }).catch(() => {})
+        await p.waitForTimeout(350)
+      }
+    }
+
     await dLight.evaluate(() => { location.hash = '#/today' })
-    await dLight.waitForTimeout(900)
+    await dLight.waitForTimeout(1000)
+    await dismissToast(dLight)
     await dLight.screenshot({ path: path.join(FRAME_ROOT, 'shot-today-light.jpg'), type: 'jpeg', quality: 92 })
 
     await dLight.evaluate(() => { location.hash = '#/calendar' })
@@ -1215,27 +1307,31 @@ async function main() {
 
     // --- CLIP 1: Tiered Routing & Centralized Inbox Acceptance ---
     await dLight.evaluate(() => { location.hash = '#/chat/ses_pbot_pa' })
-    await dLight.waitForTimeout(800)
+    // Let the previous clip's "Approved — the document is updated" toast auto-dismiss cleanly before starting
+    await dLight.waitForTimeout(4200)
     await recordClip(dLight, 'routing-and-acceptance', 'light', L('推进具体项目时，只跟专属项目管家说清目标', 'For focused projects, just tell your Project Bot the goal'), async () => {
-      await dLight.waitForTimeout(2400)
+      await dLight.waitForTimeout(2200)
       await setCaption(dLight, L('管家自动检索历史会话、搬运上下文，派给本机 Agent 执行', 'It searches past sessions, carries context forward, and dispatches'))
       await dLight.evaluate(() => { location.hash = '#/chat/ses_mac_cc_cross' })
-      await dLight.waitForTimeout(2500)
+      await dLight.waitForTimeout(2400)
       await setCaption(dLight, L('任务做完带着 HTML 报告与图表送进收件箱，不用翻窗口', 'Finished work arrives in Inbox with HTML reports and charts'))
       await dLight.evaluate(() => { location.hash = '#/inbox' })
-      await dLight.waitForTimeout(700)
+      await dLight.waitForTimeout(800)
       if (await dLight.locator(accRowSel).count()) {
         await clickAt(dLight, accRowSel)
-        await dLight.waitForTimeout(1200)
+        await dLight.waitForTimeout(1100)
       }
       // Click the HTML deliverable pill so the real sandboxed HTML report previews right inside Inbox!
-      const htmlPill = `main button:has-text("${L('交叉实验验证报告', 'Cross-Experiment Report')}"), main button:has-text("HTML")`
+      const htmlPill = `button:visible:has-text("(HTML)"), button:visible:has-text("${L('交叉实验验证报告 (HTML)', 'Cross-Experiment Report (HTML)')}")`
       if (await dLight.locator(htmlPill).count()) {
         await clickAt(dLight, htmlPill)
-        await dLight.waitForTimeout(2300)
+        await dLight.waitForTimeout(2400)
+        // Close the HTML preview modal cleanly before clicking Accept on the Inbox card
+        await dLight.keyboard.press('Escape').catch(() => {})
+        await dLight.waitForTimeout(450)
       }
       await setCaption(dLight, L('原地预览确认无误后点击「接受通过」，待办自动勾选完成', 'Preview inline and click Accept — the linked to-do auto-completes'))
-      const approveBtn = `main button.btn-primary:has-text("${L('接受通过', 'Accept')}"), main button.btn-primary:has-text("${L('通过', 'Approve')}"), main button.btn-primary:visible`
+      const approveBtn = `button.btn-primary:visible:has-text("${L('接受通过', 'Accept')}"), button.btn-primary:visible:has-text("${L('通过', 'Approve')}"), main button.btn-primary:visible`
       await clickAt(dLight, approveBtn)
       await dLight.waitForTimeout(1700)
     })
@@ -1243,45 +1339,38 @@ async function main() {
     await dLightCtx.close()
 
     // =========================================================================
-    // B. DESKTOP DARK SESSION: Clip 3 (Multi-Agent & Multi-Device + Inspector)
+    // B. DESKTOP DARK SESSION: Clip 3 (Multi-Agent & Multi-Device + Scheme-B Inspector)
     // =========================================================================
     const { ctx: dDarkCtx, page: dDark } = await openAppPage({ width: 1440, height: 846, dpr: 2, theme: 'dark' })
     await dDark.evaluate(() => { location.hash = '#/chat/ses_mac_cc_cross' })
-    await dDark.waitForTimeout(1400)
+    await dDark.waitForTimeout(1500)
+    await dismissToast(dDark)
 
-    // Expand both devices in the left sidebar so all 6 tested Work Agents & brand icons are visibly displayed!
-    for (const devLabel of [L('我的 MacBook Pro', 'My MacBook Pro'), L('办公室 Windows', 'Office Windows')]) {
-      const devBtn = dDark.locator(`aside button:has-text("${devLabel}"), .chat-side button:has-text("${devLabel}"), [class*="side"] :text("${devLabel}")`).first()
-      if (await devBtn.count()) {
-        await devBtn.click().catch(() => {})
-        await dDark.waitForTimeout(350)
-      }
-    }
-    // Expand the file diff rollup (+3 -3) so the real diff is visible
-    const diffRow = dDark.locator(`main button:has-text("${L('个文件改动', 'file')}"), main :text("+3")`).first()
-    if (await diffRow.count()) {
-      await diffRow.click().catch(() => {})
-      await dDark.waitForTimeout(450)
-    }
-
-    // Save crisp dark chat screenshot with expanded 6 Work Agents + real diff!
-    await dDark.screenshot({ path: path.join(FRAME_ROOT, 'shot-chat-dark.jpg'), type: 'jpeg', quality: 92 })
-
+    // Record Clip 3 starting cleanly with Inspector closed, then smoothly opening Scheme-B multi-tab Inspector!
+    const diffBtnSel = `button:visible:has-text("${L('个文件改动', 'file changed')}"), button:visible:has-text("+3")`
     await recordClip(dDark, 'multi-agent-devices', 'dark', L('把多台电脑上的主力 Agent 收进同一个界面统一使用与调度', 'Use and dispatch your agents across machines from one place'), async () => {
-      await dDark.waitForTimeout(2300)
+      await dDark.waitForTimeout(2200)
       await setCaption(dDark, L('保留原生模型、思考强度与权限模式，并附右侧文件/终端检查器', 'Native model, effort, and permission controls plus a side Inspector'))
-      // Open right-side inspector toggle if present
-      const inspBtn = 'button[aria-label*="Inspector"], button[aria-label*="检查"], button[title*="Inspector"], button[title*="检查"], .chat-top-tools button:last-child'
-      if (await dDark.locator(inspBtn).count()) {
-        await clickAt(dDark, inspBtn)
+      if (await dDark.locator(diffBtnSel).count()) {
+        await clickAt(dDark, diffBtnSel)
+        await dDark.waitForTimeout(750)
+        const collapsedDiff = dDark.locator('[data-testid="inspector-changes"] button[aria-expanded="false"]').first()
+        if (await collapsedDiff.count()) {
+          await collapsedDiff.click({ timeout: 2500 }).catch(() => {})
+        }
         await dDark.waitForTimeout(2100)
       }
       await setCaption(dDark, L('跨电脑无缝切换：MacBook 上的 Claude Code 与办公室 PC 的 Codex', 'Switch seamlessly between MacBook Claude Code and Office PC Codex'))
       await dDark.evaluate(() => { location.hash = '#/chat/ses_pc_codex_base' })
-      await dDark.waitForTimeout(2100)
+      await dDark.waitForTimeout(2200)
       await dDark.evaluate(() => { location.hash = '#/chat/ses_mac_cc_cross' })
       await dDark.waitForTimeout(2000)
     })
+
+    // Save crisp dark chat screenshot with Scheme-B Workspace Inspector + colored diff open (cursor hidden)
+    await hideCursor(dDark)
+    await dDark.waitForTimeout(350)
+    await dDark.screenshot({ path: path.join(FRAME_ROOT, 'shot-chat-dark.jpg'), type: 'jpeg', quality: 92 })
     await dDarkCtx.close()
 
     // =========================================================================
@@ -1589,7 +1678,10 @@ async function main() {
         fs.copyFileSync(pSrc, path.join(DEMOS_OUT, `${clip}-${lang}.poster.jpg`))
       }
     }
-    fs.copyFileSync(path.join(FRAME_ROOT, 'shot-inbox-light.jpg'), path.join(DEMOS_OUT, `hero-loop-${lang}.poster.jpg`))
+    // Preserve the newer audio hero promo poster generated by render-hero-promo.mjs unless --with-hero is passed.
+    if (process.argv.includes('--with-hero')) {
+      fs.copyFileSync(path.join(FRAME_ROOT, 'shot-inbox-light.jpg'), path.join(DEMOS_OUT, `hero-loop-${lang}.poster.jpg`))
+    }
 
     console.log(`[studio:${lang}] capture complete! Frames in ${FRAME_ROOT}`)
   } finally {

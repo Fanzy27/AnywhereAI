@@ -216,6 +216,11 @@ def make_clip_mp4(frames: list[tuple[Path, float, str]], list_path: Path, out_mp
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--lang", choices=["zh", "en"], required=True)
+    ap.add_argument(
+        "--demos-only",
+        action="store_true",
+        help="Only encode the 4 section micro-demo WebPs and posters (preserve hero-loop-{lang}.mp4/.webp).",
+    )
     args = ap.parse_args()
     lang = args.lang
     frame_root = Path(tempfile.gettempdir()) / "aa-studio-frames" / lang
@@ -240,6 +245,10 @@ def main() -> None:
             poster_idx = min(len(comp_frames) - 1, int(len(comp_frames) * 0.48))
             Image.open(comp_frames[poster_idx][0]).save(DEMOS_OUT / f"{clip}-{lang}.poster.jpg", "JPEG", quality=91)
             save_clean_webp([(p, d) for p, d, _ in comp_frames], DEMOS_OUT / f"{clip}-{lang}.webp", width=w, quality=q, min_step_ms=90)
+
+    if args.demos_only:
+        print(f"[encode:{lang}] --demos-only: skipped hero-loop-{lang}.mp4/.webp.")
+        return
 
     print(f"[encode:{lang}] stitching 35s H.264 promo MP4 + clean zero-artifact hero WebP loop...")
     segments: list[tuple[Path, float]] = []
