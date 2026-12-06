@@ -220,3 +220,51 @@ test('digest ledger seedTurnCount and node.session.open/cursors turnCount preven
     await finish(s)
   }
 })
+
+test('offline session metadata updates and presence transitions resync automatically on reconnect without interrupting the session', async () => {
+  const s = await setup()
+  try {
+    await s.hub.call('node.session.open', {
+      agentId: 'codex-1',
+      mode: 'new',
+      cwd: s.cwd('meta-sync'),
+      writes: false,
+      sessionId: 'S-OFFLINE-META',
+    })
+    const upsertsBefore = s.hub.upserts.length
+    const presBefore = s.hub.notifications.filter((n) => n.method === 'core.presence.update').length
+
+    // Drop the Hub link temporarily and simulate an offline engine title update while disconnected.
+    s.hub.holdNextHello = true
+    s.node.link.forceDisconnect()
+    await waitFor(() => s.node.link.state() !== 'online', 3_000, 'link leaves online')
+
+    const recs = (s.node as unknown as { recs: Map<string, any>; onAdapterEvent: (r: any, d: any) => void }).recs
+    const rec = recs.get('S-OFFLINE-META')
+    assert.ok(rec)
+    ;(s.node as unknown as { onAdapterEvent: (r: any, d: any) => void }).onAdapterEvent(rec, {
+      sessionId: 'S-OFFLINE-META',
+      agentPath: [],
+      kind: 'session_title',
+      title: 'Offline Refined Title',
+    })
+    assert.equal(rec.meta.title, 'Offline Refined Title')
+
+    // Allow reconnect to succeed: dirty session metadata and current presence must resync automatically.
+    s.hub.holdNextHello = false
+    s.node.wake()
+    await waitFor(() => s.node.link.state() === 'online', 5_000, 'link back online')
+    await waitFor(
+      () => s.hub.upserts.slice(upsertsBefore).some((u) => u['id'] === 'S-OFFLINE-META' && u['title'] === 'Offline Refined Title'),
+      5_000,
+      'dirty session metadata resynced via core.session.upsert after reconnect',
+    )
+    await waitFor(
+      () => s.hub.notifications.filter((n) => n.method === 'core.presence.update').length > presBefore,
+      5_000,
+      'presence republished after reconnect',
+    )
+  } finally {
+    await finish(s)
+  }
+})

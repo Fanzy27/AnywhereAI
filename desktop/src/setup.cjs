@@ -1438,7 +1438,20 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     managerEnv.AA_HUB_URL = wsUrl(url);
     const manager = await getManager();
     const st = manager.status?.();
-    if (urlChanged || hadLegacyDsh || st?.state !== "online") {
+    const canWakeExisting = !urlChanged && !hadLegacyDsh && st?.node === true && (st.state === "backoff" || st.state === "connecting");
+    if (canWakeExisting) {
+      // Transient link disconnect: wake the existing DeviceNode in place instead of stopping it so running local sessions continue uninterrupted.
+      manager.wake?.();
+      try {
+        await waitOnline(manager);
+      } catch (err) {
+        const code = err?.code || (err?.message && /^E_[A-Z_]+$/.test(err.message) ? err.message : "E_DEVICE_OFFLINE");
+        throw makeSetupError(
+          code,
+          `Existing device pairing is valid (deviceId=${existingDeviceId}), but the WebSocket link (${wsUrl(url)}) did not come online. If behind nginx/proxy, verify proxy_http_version 1.1 + Upgrade + Connection "upgrade" headers.`,
+        );
+      }
+    } else if (urlChanged || hadLegacyDsh || st?.state !== "online") {
       if (urlChanged) await stopRelayManager();
       await stopManager();
       currentAdapters = await adapters();

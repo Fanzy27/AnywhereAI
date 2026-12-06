@@ -108,6 +108,7 @@ const NON_RETRYABLE_AUTO_ERRORS = new Set([
 interface ActiveRelay {
   profileId: string
   hubUrl: string
+  configKey: string
   transport: SshTransport
   node: DeviceNode
   state: 'connecting' | 'online' | 'error'
@@ -575,6 +576,20 @@ export class SshRelayManager {
     }
   }
 
+  private configKeyFor(profile: SshRelayProfile, customSpecs: readonly CustomAcpAgentConfig[]): string {
+    return JSON.stringify({
+      displayName: profile.displayName,
+      host: profile.host,
+      user: profile.user ?? '',
+      port: profile.port ?? 22,
+      identityFile: profile.identityFile ?? '',
+      sshConfigPath: profile.sshConfigPath ?? '',
+      agents: [...profile.agents].sort(),
+      autoSync: this.o.getAutoSync?.() === true,
+      customSpecs: customSpecs.map((s) => ({ id: s.id, command: s.command, args: s.args ?? [] })).sort((a, b) => a.id.localeCompare(b.id)),
+    })
+  }
+
   private async connectInternal(id: string, gen: number): Promise<SshRelayStatus> {
     const isStale = () => this.connectGen.get(id) !== gen || !this.profiles.some((p) => p.id === id)
     const profile = this.profiles.find((p) => p.id === id)
@@ -584,6 +599,36 @@ export class SshRelayManager {
       throw Object.assign(new Error('Desktop device must be connected to a Hub before connecting a remote SSH relay'), { code: 'E_VALIDATION' })
     }
 
+    const customSpecs = this.o.getCustomAcpSpecs?.() ?? []
+    const configKey = this.configKeyFor(profile, customSpecs)
+    const existing = this.active.get(id)
+    if (existing) {
+      const linkState = existing.node.link.state()
+      const canReuse = existing.hubUrl === hubUrl
+        && existing.configKey === configKey
+        && existing.state !== 'error'
+        && linkState !== 'stopped'
+        && linkState !== 'revoked'
+      if (canReuse) {
+        // Preserve running remote sessions across transient disconnects or repeated connect() calls:
+        // wake the existing DeviceNode link instead of tearing it down with `stopActive()`.
+        existing.node.wake()
+        const onlineDeadline = Date.now() + 5_000
+        while (!isStale() && this.active.get(id) === existing && existing.node.link.state() !== 'online' && existing.node.link.state() !== 'revoked' && Date.now() < onlineDeadline) {
+          await new Promise((r) => setTimeout(r, 25))
+        }
+        if (this.active.get(id) === existing) {
+          const curState = existing.node.link.state()
+          if (curState === 'revoked') {
+            await this.purgeProfileLocal(profile.id, 'revoked_during_reconnect', existing)
+            throw Object.assign(new Error(`Remote relay device "${profile.displayName}" was revoked`), { code: 'E_TOKEN_REVOKED' })
+          }
+          existing.state = curState === 'online' ? 'online' : 'connecting'
+        }
+        return this.list().find((x) => x.id === id) ?? { ...profile, state: 'disconnected' }
+      }
+    }
+
     // Disconnect any previous instance cleanly first
     await this.stopActive(id)
     if (isStale()) {
@@ -591,7 +636,6 @@ export class SshRelayManager {
     }
 
     const transport = new SshTransport(this.toTarget(profile))
-    const customSpecs = this.o.getCustomAcpSpecs?.() ?? []
     const probed = await transport.probeHost(customSpecs)
     if (isStale()) {
       await transport.closeControlMaster().catch(() => undefined)
@@ -696,7 +740,7 @@ export class SshRelayManager {
       return this.list().find((x) => x.id === id) ?? { ...profile, state: 'disconnected' }
     }
 
-    entry = { profileId: profile.id, hubUrl, transport, node, state: 'connecting' }
+    entry = { profileId: profile.id, hubUrl, configKey, transport, node, state: 'connecting' }
     this.active.set(profile.id, entry)
 
     try {
@@ -930,6 +974,9 @@ export class SshRelayManager {
             if (cur) inFlightTasks.push(cur.task)
             continue
           } else {
+            // Active relay link is transiently reconnecting (`backoff` / `connecting` / `idle`):
+            // wake it in place without stopping its DeviceNode so running remote sessions continue uninterrupted.
+            act.node.wake()
             continue
           }
         } else if (this.isConnectingCurrent(p.id)) {

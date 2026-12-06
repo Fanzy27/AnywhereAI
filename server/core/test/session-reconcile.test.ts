@@ -242,7 +242,7 @@ test('session terminal reconciliation: fast restart, reconnect recovery (normal 
     assert.equal(stuckCount, 1)
     assert.deepEqual(stuckEvs.map((e) => e.sessionId), [stillAliveSid])
 
-    // ── 3) Historical 0-turn stuck session on a long-offline device (> 494 min) healed by startup/periodic offline sweep ──
+    // ── 3) Offline paired device is preserved across offline sweeps; only revoked/orphan devices are auto-finalized ──
     const offDev = await env.pairDevice('offline-mac')
     const zeroTurnSid = 'ses_zero_turn_494m'
     const t494 = Date.now() - 494 * 60_000
@@ -258,6 +258,14 @@ test('session terminal reconciliation: fast restart, reconnect recovery (normal 
     )
     await env.hub.loadPresence()
 
+    // Healthy (non-revoked) offline device must NOT be prematurely aborted so local work can finish and resync on reconnect.
+    const healedWhilePaired = await env.hub.reconcileStaleSessions({ startupOnlyOffline: true })
+    assert.equal(healedWhilePaired, 0)
+    assert.equal(await env.hub.reconcileStaleSession(zeroTurnSid), false)
+    assert.equal((await env.store.getRow(zeroTurnSid))?.state, 'running')
+
+    // Once the device is revoked (cannot reconnect), offline sweep heals the stale session cleanly.
+    await env.auth.revokeDevice({ kind: 'admin' }, offDev.deviceId, 'test_revoked')
     const healed = await env.hub.reconcileStaleSessions({ startupOnlyOffline: true })
     assert.ok(healed >= 1)
     const zeroAfter = await env.store.getRow(zeroTurnSid)

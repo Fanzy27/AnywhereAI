@@ -1225,3 +1225,67 @@ test('SshRelayManager.connectAuto reconnects and re-pairs active relays when Hub
     rmSync(env.base, { recursive: true, force: true })
   }
 })
+
+test('SshRelayManager.connect and connectAuto wake active relays in place without stopping DeviceNode, and buildSshBaseArgs uses 3-min keepalive', async () => {
+  const args = buildSshBaseArgs({ id: 'ka', displayName: 'ka', host: 'example-host', disableControlMaster: true })
+  assert.ok(args.includes('ServerAliveInterval=15'))
+  assert.ok(args.includes('ServerAliveCountMax=12'), 'SSH transport must tolerate ~3 min transient network blips')
+
+  const env = createFakeSshEnv()
+  const hub = await FakeHub.start()
+  hub.pairCodes.add('PAIR-KEEP-1')
+  let mgr: SshRelayManager | undefined
+  try {
+    mgr = new SshRelayManager({
+      stateDir: join(env.base, 'relay-keepalive'),
+      appVersion: '0.1.0-test',
+      getHubUrl: () => hub.url,
+      getLocalDeviceId: () => 'dev_local_mac',
+      requestPairingCode: async () => 'PAIR-KEEP-1',
+      sshBinary: env.fakeSsh,
+      disableControlMaster: true,
+      autoConnectRetryBaseMs: 0,
+    })
+
+    const relay = mgr.add({
+      displayName: 'keepalive-box',
+      host: 'keepalive-box',
+      user: 'alice',
+      agents: ['claude'],
+      autoConnect: true,
+    })
+    await mgr.connect(relay.id)
+    assert.equal(mgr.list().find((x) => x.id === relay.id)?.state, 'online')
+
+    const activeMap = (mgr as unknown as { active: Map<string, { node: { stop: () => Promise<void>; wake: () => void; link: { forceDisconnect: () => void; state: () => string } } }> }).active
+    const entry = activeMap.get(relay.id)
+    assert.ok(entry, 'active relay entry must exist')
+    let stopCalls = 0
+    let wakeCalls = 0
+    const origStop = entry.node.stop.bind(entry.node)
+    const origWake = entry.node.wake.bind(entry.node)
+    entry.node.stop = async () => { stopCalls++; return origStop() }
+    entry.node.wake = () => { wakeCalls++; return origWake() }
+
+    // 1. Calling connect(id) while already online with identical config must wake/reuse without stopping DeviceNode.
+    await mgr.connect(relay.id)
+    assert.equal(stopCalls, 0, 'connect(id) on unchanged active relay must NOT stop DeviceNode or abort running sessions')
+    assert.equal(wakeCalls, 1)
+    assert.equal(activeMap.get(relay.id), entry, 'must preserve the exact same DeviceNode instance')
+
+    // 2. Simulate a transient WebSocket drop (`backoff`) and trigger both connectAuto() and connect(id):
+    //    both must wake the existing DeviceNode in place rather than tearing it down.
+    entry.node.link.forceDisconnect()
+    await waitFor(() => entry.node.link.state() === 'backoff' || entry.node.link.state() === 'connecting' || entry.node.link.state() === 'online', 2_000, 'link transitions after disconnect')
+    await mgr.connectAuto()
+    await mgr.connect(relay.id)
+    await waitFor(() => entry.node.link.state() === 'online', 5_000, 'reused relay recovers online')
+    assert.equal(stopCalls, 0, 'transient disconnect reconnect must NEVER stop active DeviceNode')
+    assert.equal(activeMap.get(relay.id), entry)
+    assert.ok(wakeCalls >= 2)
+  } finally {
+    await mgr?.stopAll().catch(() => undefined)
+    await hub.close()
+    rmSync(env.base, { recursive: true, force: true })
+  }
+})

@@ -113,6 +113,14 @@ export class ChiefService {
     })
     this.offs.push(this.digest.attach())
     this.offs.push(this.hub.store.addListener({ onMeta: (m) => this.onMeta(m.id, m.state, m.privacy ?? 'normal', m.title, m.kind, m.agentId, m.queued, m.worker) }))
+    this.offs.push(this.hub.onDeviceReconnect(() => {
+      this.wakeDispatcher.kick()
+      const job = recoverDispatches(this.hub, this.events, this.ledger).catch((err: unknown) => {
+        this.log.warn({ err: (err as Error).message }, 'reconnect dispatch recovery failed')
+      })
+      this.receiptJobs.add(job)
+      void job.finally(() => this.receiptJobs.delete(job))
+    }))
     this.offs.push(this.hub.onOnlineChange((id, online) => {
       if (!online) return
       // One catch-up job per device: a flapping link marks the running job for one more pass instead of starting
@@ -275,6 +283,8 @@ export class ChiefService {
           }
         }
         await Promise.all(Array.from({ length: Math.min(DEVICE_CATCHUP_CONCURRENCY, sessions.length) }, worker))
+        await recoverDispatches(this.hub, this.events, this.ledger)
+        this.wakeDispatcher.kick()
       }
     } catch (err) { this.log.error({ err: (err as Error).message }, 'chief onDevice failed') }
   }
