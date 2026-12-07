@@ -1,42 +1,125 @@
 {
   "name": "@anywhereai/docs",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "AnywhereAI document logic: workbench/nav/todo/event parse+serialize+validate, shard paths, guide chain (E_GUIDE_UNREAD), doc tree, approval rules, all-files, validator, guide seeds. Pure, React-free.",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
   "sideEffects": false,
-  "engines": { "node": ">=24.9" },
-  "files": ["dist", "src"],
+  "engines": {
+    "node": ">=24.9"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
-    "./types": { "types": "./dist/types.d.ts", "default": "./dist/types.js" },
-    "./workbench": { "types": "./dist/workbench.d.ts", "default": "./dist/workbench.js" },
-    "./workbenchDoc": { "types": "./dist/workbenchDoc.d.ts", "default": "./dist/workbenchDoc.js" },
-    "./navDoc": { "types": "./dist/navDoc.d.ts", "default": "./dist/navDoc.js" },
-    "./mdCore": { "types": "./dist/mdCore.d.ts", "default": "./dist/mdCore.js" },
-    "./merge3": { "types": "./dist/merge3.d.ts", "default": "./dist/merge3.js" },
-    "./todoDetail": { "types": "./dist/todoDetail.d.ts", "default": "./dist/todoDetail.js" },
-    "./mdTodos": { "types": "./dist/mdTodos.d.ts", "default": "./dist/mdTodos.js" },
-    "./mdEvents": { "types": "./dist/mdEvents.d.ts", "default": "./dist/mdEvents.js" },
-    "./mdIndex": { "types": "./dist/mdIndex.d.ts", "default": "./dist/mdIndex.js" },
-    "./shard": { "types": "./dist/shard.d.ts", "default": "./dist/shard.js" },
-    "./guides": { "types": "./dist/guides.d.ts", "default": "./dist/guides.js" },
-    "./guideSeeds": { "types": "./dist/guideSeeds.d.ts", "default": "./dist/guideSeeds.js" },
-    "./docTree": { "types": "./dist/docTree.d.ts", "default": "./dist/docTree.js" },
-    "./approval": { "types": "./dist/approval.d.ts", "default": "./dist/approval.js" },
-    "./allFiles": { "types": "./dist/allFiles.d.ts", "default": "./dist/allFiles.js" },
-    "./validate": { "types": "./dist/validate.d.ts", "default": "./dist/validate.js" },
-    "./projectConfig": { "types": "./dist/projectConfig.d.ts", "default": "./dist/projectConfig.js" },
-    "./botOrg": { "types": "./dist/botOrg.d.ts", "default": "./dist/botOrg.js" },
-    "./docSchemas": { "types": "./dist/docSchemas.d.ts", "default": "./dist/docSchemas.js" },
-    "./presets": { "types": "./dist/presets.d.ts", "default": "./dist/presets.js" },
-    "./obsidian": { "types": "./dist/obsidian.d.ts", "default": "./dist/obsidian.js" },
-    "./ics": { "types": "./dist/ics.d.ts", "default": "./dist/ics.js" },
-    "./htmlDoc": { "types": "./dist/htmlDoc.d.ts", "default": "./dist/htmlDoc.js" },
-    "./templates": { "types": "./dist/templates.d.ts", "default": "./dist/templates.js" },
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./types": {
+      "types": "./dist/types.d.ts",
+      "default": "./dist/types.js"
+    },
+    "./workbench": {
+      "types": "./dist/workbench.d.ts",
+      "default": "./dist/workbench.js"
+    },
+    "./workbenchDoc": {
+      "types": "./dist/workbenchDoc.d.ts",
+      "default": "./dist/workbenchDoc.js"
+    },
+    "./navDoc": {
+      "types": "./dist/navDoc.d.ts",
+      "default": "./dist/navDoc.js"
+    },
+    "./mdCore": {
+      "types": "./dist/mdCore.d.ts",
+      "default": "./dist/mdCore.js"
+    },
+    "./merge3": {
+      "types": "./dist/merge3.d.ts",
+      "default": "./dist/merge3.js"
+    },
+    "./todoDetail": {
+      "types": "./dist/todoDetail.d.ts",
+      "default": "./dist/todoDetail.js"
+    },
+    "./mdTodos": {
+      "types": "./dist/mdTodos.d.ts",
+      "default": "./dist/mdTodos.js"
+    },
+    "./mdEvents": {
+      "types": "./dist/mdEvents.d.ts",
+      "default": "./dist/mdEvents.js"
+    },
+    "./mdIndex": {
+      "types": "./dist/mdIndex.d.ts",
+      "default": "./dist/mdIndex.js"
+    },
+    "./shard": {
+      "types": "./dist/shard.d.ts",
+      "default": "./dist/shard.js"
+    },
+    "./guides": {
+      "types": "./dist/guides.d.ts",
+      "default": "./dist/guides.js"
+    },
+    "./guideSeeds": {
+      "types": "./dist/guideSeeds.d.ts",
+      "default": "./dist/guideSeeds.js"
+    },
+    "./docTree": {
+      "types": "./dist/docTree.d.ts",
+      "default": "./dist/docTree.js"
+    },
+    "./approval": {
+      "types": "./dist/approval.d.ts",
+      "default": "./dist/approval.js"
+    },
+    "./allFiles": {
+      "types": "./dist/allFiles.d.ts",
+      "default": "./dist/allFiles.js"
+    },
+    "./validate": {
+      "types": "./dist/validate.d.ts",
+      "default": "./dist/validate.js"
+    },
+    "./projectConfig": {
+      "types": "./dist/projectConfig.d.ts",
+      "default": "./dist/projectConfig.js"
+    },
+    "./botOrg": {
+      "types": "./dist/botOrg.d.ts",
+      "default": "./dist/botOrg.js"
+    },
+    "./docSchemas": {
+      "types": "./dist/docSchemas.d.ts",
+      "default": "./dist/docSchemas.js"
+    },
+    "./presets": {
+      "types": "./dist/presets.d.ts",
+      "default": "./dist/presets.js"
+    },
+    "./obsidian": {
+      "types": "./dist/obsidian.d.ts",
+      "default": "./dist/obsidian.js"
+    },
+    "./ics": {
+      "types": "./dist/ics.d.ts",
+      "default": "./dist/ics.js"
+    },
+    "./htmlDoc": {
+      "types": "./dist/htmlDoc.d.ts",
+      "default": "./dist/htmlDoc.js"
+    },
+    "./templates": {
+      "types": "./dist/templates.d.ts",
+      "default": "./dist/templates.js"
+    },
     "./package.json": "./package.json"
   },
   "scripts": {

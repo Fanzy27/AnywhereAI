@@ -1,6 +1,15 @@
-## AnywhereAI v0.1.0
+## AnywhereAI v0.1.1
 
 Personal, self-hosted AI chief of staff for work and life — across macOS, Windows, Linux, Android, iOS, and 24/7 Linux servers.
+
+---
+
+### What's New in v0.1.1 / 更新内容
+
+- **Linux Server Vault Stability ([#18](https://github.com/Fanzy27/AnywhereAI/issues/18), [#20](https://github.com/Fanzy27/AnywhereAI/pull/20))**: Replaced Node's Linux `fs.watch(..., { recursive: true })` with a safe per-directory watcher in `MarkdownVault` that skips hidden/temp directories and symlinks and ignores transient `EACCES`/`ENOENT` errors — eliminating unexpected `anywhereai-core` crashes during cross-user atomic Vault writes.
+- **Vault Observation Retry & Chat Notice Hygiene ([#19](https://github.com/Fanzy27/AnywhereAI/issues/19), [#20](https://github.com/Fanzy27/AnywhereAI/pull/20))**: Added bounded exponential-backoff retries on transient `core.vault.observe` disconnects, stopped spamming red sync banners into chat for read-only/synchronous tool observations, and clarified `cx.notice.vaultSync` copy.
+- **Reconnect Receipt Delivery & Session Continuity ([#13](https://github.com/Fanzy27/AnywhereAI/issues/13), [#14](https://github.com/Fanzy27/AnywhereAI/issues/14), [#15](https://github.com/Fanzy27/AnywhereAI/pull/15))**: Fixed turn-ordinal collisions after device reconnects so automatic dispatch receipts reliably wake Chief/Project Bots; preserved running device sessions across transient network/SSH drops and automatically resynced state upon reconnect.
+- **Local `dsh` CLI Execution Agent (`dsh-acp`) ([#17](https://github.com/Fanzy27/AnywhereAI/pull/17))**: Added support for discovering and running a locally installed `dsh` CLI (`dsh acp`) as a native execution agent alongside Claude Code, Codex, Cursor, and Antigravity.
 
 ---
 
@@ -18,7 +27,7 @@ Personal, self-hosted AI chief of staff for work and life — across macOS, Wind
 
 ---
 
-### 1-Line 24/7 Linux Server Install / 一键部署 7×24 服务端
+### 1-Line 24/7 Linux Server Install & Upgrade / 一键部署或升级 7×24 服务端
 
 ```bash
 # Public VPS without a domain (auto-issues trusted Let's Encrypt shortlived IP HTTPS for mobile & desktop):
@@ -28,18 +37,13 @@ curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/instal
 curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh \
   | sudo bash -s -- --domain hub.example.com --email you@example.com
 
+# Behind Nginx reverse proxy:
+curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh \
+  | sudo bash -s -- --behind-nginx
+
 # Behind NAT / firewall blocking ports 80/443 (Tailscale HTTPS):
 curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh \
   | sudo bash -s -- --tunnel tailscale
 ```
-
----
-
-### Highlights / 核心亮点
-
-- **Zero-CLI Onboarding & Conversational Setup Agent**: Download the desktop app, choose **Remote 24/7 Server**, **Connect Existing Server**, or **Local All-in-One Mode**, and let the built-in AI assistant configure your server through natural chat (with native zero-LLM secure credential cards for SSH passwords/keys).
-- **Zero-Domain Phone-Ready HTTPS**: `install-server.sh` installs Core + Web + 24/7 Chief together and automatically issues Let's Encrypt public-IP HTTPS with 6-hour auto-renewal so mobile clients work immediately without buying a domain or configuring Tailscale.
-- **One-Time Model API Sync**: Configure your Model API once in the client (or reuse your signed-in local Claude Code / Codex) and it encrypts & hot-syncs directly to your remote 24/7 Chief — no manual `.env` editing.
-- **Agent-Native Installation**: Hand the GitHub repo URL to Claude Code, Codex, Cursor, or Antigravity (see [`docs/AGENT_INSTALL.md`](docs/AGENT_INSTALL.md)) and it will confirm Local vs Remote mode, install from Releases, verify health, and trigger 1-click pairing via `anywhereai://connect?...`.
 
 SHA-256 checksums for all artifacts are published in `SHA256SUMS.txt`.

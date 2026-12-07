@@ -1,9 +1,13 @@
 {
   "name": "@anywhereai/e2e",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
-  "engines": { "node": ">=24.9" },
-  "scripts": { "smoke": "node --experimental-strip-types smoke.mjs" }
+  "engines": {
+    "node": ">=24.9"
+  },
+  "scripts": {
+    "smoke": "node --experimental-strip-types smoke.mjs"
+  }
 }
