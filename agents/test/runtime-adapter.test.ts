@@ -1017,3 +1017,106 @@ test('snapshot coalesces concurrent state requests across adapters, retries once
   assert.equal(brokenEvents.filter((e) => e.kind === 'notice' && (e as any).code === 'E_DSH_PENDING_SYNC').length, 1)
   await brokenAdapter.dispose()
 })
+
+test('vault-observation retries transient Core disconnects and avoids spamming E_DSH_VAULT_SYNC in chat (Issue #19)', async () => {
+  const mkHarness = (observeVault: (p: any) => Promise<any>) => {
+    let observer: (m: unknown) => void = () => {}
+    const sent: any[] = []
+    const channel = {
+      ready: Promise.resolve({}),
+      onMessage(cb: (m: unknown) => void) { observer = cb; return () => {} },
+      send(msg: any) { sent.push(msg); return true },
+      async request(method: string) {
+        if (method === 'open') return { engineRef: 'native:chief' }
+        if (method === 'state') return { questions: {}, work: { approvals: [] } }
+        return true
+      },
+      async dispose() {},
+    }
+    const a = createDshAdapter({ channel, DraftEmitter, role: 'chief', observeVault, vaultObserveRetryDelaysMs: [5, 10] })
+    return { a, sent, fire: (msg: any) => observer(msg) }
+  }
+
+  // 1) Transient disconnect (E_OUTCOME_UNKNOWN -> E_DEVICE_OFFLINE -> ok) succeeds transparently with zero chat notices
+  let attempts1 = 0
+  const h1 = mkHarness(async () => {
+    attempts1++
+    if (attempts1 === 1) throw Object.assign(new Error('connection lost'), { code: 'E_OUTCOME_UNKNOWN' })
+    if (attempts1 === 2) throw Object.assign(new Error('not connected'), { code: 'E_DEVICE_OFFLINE' })
+    return { accepted: 1, results: [{ ok: true, revisions: [{ path: 'inbox/tasks', revision: 3 }] }] }
+  })
+  const s1 = await h1.a.open({ sessionId: 'chief-retry-ok', cwd: '/tmp/v' })
+  const drafts1: SessionEventDraft[] = []
+  s1.onEvent((e: SessionEventDraft) => drafts1.push(e))
+  h1.fire({ type: 'vault-observation', requestId: 'req-ok', id: 'native:chief', reads: [], writes: [{ path: 'inbox/tasks', body: '# ok' }] })
+  await new Promise((r) => setTimeout(r, 60))
+  assert.equal(attempts1, 3)
+  assert.equal(h1.sent.length, 1)
+  assert.equal(h1.sent[0].ok, true)
+  assert.equal(h1.sent[0].requestId, 'req-ok')
+  assert.equal(drafts1.some((d) => d.kind === 'notice' && (d as any).code === 'E_DSH_VAULT_SYNC'), false)
+  await h1.a.dispose()
+
+  // 2) Exhausted retries on synchronous requestId write report back to tool call without emitting chat notice
+  let attempts2 = 0
+  const h2 = mkHarness(async () => {
+    attempts2++
+    throw Object.assign(new Error('not connected'), { code: 'E_DEVICE_OFFLINE' })
+  })
+  const s2 = await h2.a.open({ sessionId: 'chief-retry-fail', cwd: '/tmp/v' })
+  const drafts2: SessionEventDraft[] = []
+  s2.onEvent((e: SessionEventDraft) => drafts2.push(e))
+  h2.fire({ type: 'vault-observation', requestId: 'req-fail', id: 'native:chief', reads: [], writes: [{ path: 'inbox/tasks', body: '# x' }] })
+  await new Promise((r) => setTimeout(r, 60))
+  assert.equal(attempts2, 3, 'initial attempt + 2 configured retries')
+  assert.equal(h2.sent.length, 1)
+  assert.equal(h2.sent[0].ok, false)
+  assert.equal(h2.sent[0].code, 'E_DEVICE_OFFLINE')
+  assert.match(h2.sent[0].feedback, /本地磁盘文件已写入/)
+  assert.equal(drafts2.some((d) => d.kind === 'notice' && (d as any).code === 'E_DSH_VAULT_SYNC'), false, 'synchronous tool call must not spam red vault sync banner in chat')
+  await h2.a.dispose()
+
+  // 3) Read-only observation failure never emits E_DSH_VAULT_SYNC in chat
+  const h3 = mkHarness(async () => {
+    throw Object.assign(new Error('not connected'), { code: 'E_DEVICE_OFFLINE' })
+  })
+  const s3 = await h3.a.open({ sessionId: 'chief-read-fail', cwd: '/tmp/v' })
+  const drafts3: SessionEventDraft[] = []
+  s3.onEvent((e: SessionEventDraft) => drafts3.push(e))
+  h3.fire({ type: 'vault-observation', requestId: 'req-read', id: 'native:chief', reads: [{ path: 'AGENTS.md', body: '# rules' }], writes: [] })
+  await new Promise((r) => setTimeout(r, 60))
+  assert.equal(h3.sent.length, 1)
+  assert.equal(h3.sent[0].ok, true)
+  assert.equal(h3.sent[0].syncError, 'E_DEVICE_OFFLINE')
+  assert.equal(drafts3.some((d) => d.kind === 'notice' && (d as any).code === 'E_DSH_VAULT_SYNC'), false)
+  await h3.a.dispose()
+
+  // 4) Non-transient error (E_FORBIDDEN) fails immediately without retrying
+  let attempts4 = 0
+  const h4 = mkHarness(async () => {
+    attempts4++
+    throw Object.assign(new Error('forbidden'), { code: 'E_FORBIDDEN' })
+  })
+  const s4 = await h4.a.open({ sessionId: 'chief-forbid', cwd: '/tmp/v' })
+  h4.fire({ type: 'vault-observation', requestId: 'req-forbid', id: 'native:chief', reads: [], writes: [{ path: 'inbox/tasks', body: '# x' }] })
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(attempts4, 1, 'non-transient errors must not be retried')
+  assert.equal(h4.sent[0].ok, false)
+  assert.equal(h4.sent[0].code, 'E_FORBIDDEN')
+  await h4.a.dispose()
+
+  // 5) Asynchronous fallback write (no requestId) retries and only emits E_DSH_VAULT_SYNC once retries are exhausted
+  let attempts5 = 0
+  const h5 = mkHarness(async () => {
+    attempts5++
+    throw Object.assign(new Error('connection lost'), { code: 'E_OUTCOME_UNKNOWN' })
+  })
+  const s5 = await h5.a.open({ sessionId: 'chief-async-fail', cwd: '/tmp/v' })
+  const drafts5: SessionEventDraft[] = []
+  s5.onEvent((e: SessionEventDraft) => drafts5.push(e))
+  h5.fire({ type: 'vault-observation', id: 'native:chief', reads: [], writes: [{ path: 'inbox/tasks', body: '# x' }] })
+  await new Promise((r) => setTimeout(r, 60))
+  assert.equal(attempts5, 3)
+  assert.equal(drafts5.filter((d) => d.kind === 'notice' && (d as any).code === 'E_DSH_VAULT_SYNC').length, 1)
+  await h5.a.dispose()
+})

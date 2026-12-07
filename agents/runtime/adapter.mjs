@@ -143,8 +143,61 @@ export function formatVaultValidationFeedback(results) {
   return lines.join('\n')
 }
 
-export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',role='chief',observeVault,catalog,fixedBotId,forkSupported=false}) {
+const TRANSIENT_VAULT_OBSERVE_CODES = new Set([
+  'E_DEVICE_OFFLINE',
+  'E_OUTCOME_UNKNOWN',
+  'E_TIMEOUT',
+  'E_NETWORK',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+])
+const DEFAULT_VAULT_WRITE_RETRY_DELAYS_MS = [300, 600, 1000, 1500, 2000, 2500, 2500]
+const DEFAULT_VAULT_READ_RETRY_DELAYS_MS = [250, 500, 1000]
+
+function vaultObserveErrorCode(error) {
+  if (typeof error?.code === 'string' && error.code) return error.code
+  if (typeof error?.cause?.code === 'string' && error.cause.code) return error.cause.code
+  if (typeof error?.message === 'string' && error.message) return error.message.slice(0, 120)
+  return 'E_NETWORK'
+}
+
+function isTransientVaultObserveError(error) {
+  const code = typeof error?.code === 'string' ? error.code : typeof error?.cause?.code === 'string' ? error.cause.code : ''
+  if (code && TRANSIENT_VAULT_OBSERVE_CODES.has(code)) return true
+  const msg = typeof error?.message === 'string' ? error.message.toLowerCase() : ''
+  return !code && (msg.includes('fetch failed') || msg.includes('not connected') || msg.includes('connection lost') || msg.includes('socket') || msg.includes('timed out'))
+}
+
+export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',role='chief',observeVault,catalog,fixedBotId,forkSupported=false,vaultObserveRetryDelaysMs}) {
   const sessions=new Map(),opening=new Map(),routes=new Map(),runs=new Set(),unrouted=new Map(),botTasks=new Map()
+  let disposed=false
+  const observeVaultWithRetry=async(payload,hasWrites,session)=>{
+    const delays=Array.isArray(vaultObserveRetryDelaysMs)
+      ? vaultObserveRetryDelaysMs
+      : hasWrites
+        ? DEFAULT_VAULT_WRITE_RETRY_DELAYS_MS
+        : DEFAULT_VAULT_READ_RETRY_DELAYS_MS
+    let attempt=0
+    while(true){
+      try{
+        return await observeVault(payload)
+      }catch(error){
+        if(disposed||session?.closed||!isTransientVaultObserveError(error)||attempt>=delays.length){
+          throw error
+        }
+        const delayMs=delays[attempt++]
+        await new Promise((resolve)=>{
+          const t=setTimeout(resolve,delayMs)
+          t.unref?.()
+        })
+        if(disposed||session?.closed)throw error
+      }
+    }
+  }
   // A server Bot's adapter speaks for exactly one Bot: every command pins that Bot id so the host never
   // falls back to the platform session's current binding (a restarted host may not have it yet).
   const botParam=fixedBotId===undefined?{}:{botId:fixedBotId}
@@ -218,7 +271,8 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
         }
       }
       if(!observeVault){replySync({ok:true});return}
-      void observeVault({sessionId:s.sessionId,reads:message.reads,writes:message.writes}).then(result=>{
+      const hasWrites=Array.isArray(message.writes)&&message.writes.length>0
+      void observeVaultWithRetry({sessionId:s.sessionId,reads:message.reads,writes:message.writes},hasWrites,s).then(result=>{
         const resultsList=Array.isArray(result?.results)?result.results:[]
         const failed=resultsList.filter(r=>r&&!r.ok)
         if(failed.length===0){
@@ -257,19 +311,24 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
         }
         s.emitter.emit({kind:'notice',tone:'error',code:'E_DSH_DOC_VALIDATION',...(paths?{text:paths}:{})})
       }).catch((error)=>{
-        const detail=typeof error?.code==='string'?error.code:(typeof error?.message==='string'?error.message.slice(0,120):'E_NETWORK')
+        const detail=vaultObserveErrorCode(error)
         console.error('E_DSH_VAULT_SYNC',detail)
-        const hasWrites=Array.isArray(message.writes)&&message.writes.length>0
         if(hasWrites&&typeof message.requestId==='string'){
+          // Synchronous in-tool observation (`tools/post-execute`): report the transport failure directly to the
+          // active tool call so the model can handle it without spamming misleading sync banners in chat.
           replySync({
             ok:false,
             code:detail,
             paths:message.writes.map(w=>w?.path).filter(p=>typeof p==='string'&&p),
-            feedback:`[Anywhere 文档同步失败] 本次 Vault 文档写入未能同步到文档库（${detail}），尚未生效，请重试或检查连接状态。`,
+            feedback:`[Anywhere 文档库入库校验暂不可用] 本地磁盘文件已写入，但多次重试后仍未能连接服务端文档库完成校验入库（${detail}），请稍后复查文档内容或重试。`,
             syncError:detail,
           })
-        }else{
+          return
+        }
+        if(!hasWrites){
+          // Read-only receipt observation failure must not inject a red sync banner into user chat.
           replySync({ok:true,syncError:detail})
+          return
         }
         s.emitter.emit({kind:'notice',tone:'error',code:'E_DSH_VAULT_SYNC',text:detail})
       })
@@ -624,7 +683,7 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
       }
       return r??{}
     },
-    async dispose(){off();for(const s of sessions.values()){s.closed=true;s.clearPromptPending?.()}await channel.dispose()},
+    async dispose(){disposed=true;off();for(const s of sessions.values()){s.closed=true;s.clearPromptPending?.()}await channel.dispose()},
     routeMessage,
     setVaultObserver(callback){observeVault=callback},
   }

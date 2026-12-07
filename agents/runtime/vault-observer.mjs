@@ -292,7 +292,7 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
   if(inspected.writeHits.length>0){
     const payload={id:exec.agent.id,reads:[],writes:stripWriteMeta(inspected.writeHits)}
     if(typeof requestObserve==='function'){
-      const obs=await requestObserve(payload,12000).catch(()=>({
+      const obs=await requestObserve(payload,15000).catch(()=>({
         ok:false,
         code:'E_VAULT_SYNC',
         paths:inspected.writeHits.map(w=>w.path),
