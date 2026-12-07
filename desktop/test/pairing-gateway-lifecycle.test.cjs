@@ -172,25 +172,29 @@ async function startIsolatedCore({ port, rootDir }) {
   return { baseUrl, wsUrl, adminToken, api, stop };
 }
 
-test("built-in dsh protection blocks custom ACP dsh binaries, symlinks, PATH lookups, case variants, stale agentIds, and device-node non-super entries", async (t) => {
+test("built-in dsh protection blocks ds-bot & bundled runtime paths/symlinks, reserved IDs, stale agentIds, and device-node non-super dsh entries while allowing local user dsh CLI", async (t) => {
   const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aa-dsh-hardening-")));
   const userDataDir = path.join(tmpDir, "userdata");
   const fakeHome = path.join(tmpDir, "home");
   const fakeBinDir = path.join(tmpDir, "bin");
+  const bundledBinDir = path.join(tmpDir, "runtime", "node_modules", ".bin");
   fs.mkdirSync(userDataDir, { recursive: true });
   fs.mkdirSync(fakeHome, { recursive: true });
   fs.mkdirSync(fakeBinDir, { recursive: true });
+  fs.mkdirSync(bundledBinDir, { recursive: true });
   const webIndex = path.join(tmpDir, "index.html");
   fs.writeFileSync(webIndex, "<!doctype html><html></html>");
 
-  // Create fake `dsh` binary and symlinks pointing to `dsh` / `ds-bot`
-  const realDsh = path.join(fakeBinDir, "dsh");
+  // Create user-installed `dsh`, bundled runtime `dsh`, `ds-bot`, and symlinks
+  const realUserDsh = path.join(fakeBinDir, "dsh");
+  const realBundledDsh = path.join(bundledBinDir, "dsh");
   const realDsBot = path.join(fakeBinDir, "ds-bot");
-  const symlinkToDsh = path.join(fakeBinDir, "innocent-cli");
+  const symlinkToBundledDsh = path.join(fakeBinDir, "innocent-bundled-cli");
   const symlinkToDsBot = path.join(fakeBinDir, "my-helper");
-  fs.writeFileSync(realDsh, "#!/bin/sh\necho 0.2.2\n", { mode: 0o755 });
+  fs.writeFileSync(realUserDsh, "#!/bin/sh\necho 0.2.2\n", { mode: 0o755 });
+  fs.writeFileSync(realBundledDsh, "#!/bin/sh\necho 0.2.2\n", { mode: 0o755 });
   fs.writeFileSync(realDsBot, "#!/bin/sh\necho 0.3.8\n", { mode: 0o755 });
-  fs.symlinkSync(realDsh, symlinkToDsh);
+  fs.symlinkSync(realBundledDsh, symlinkToBundledDsh);
   fs.symlinkSync(realDsBot, symlinkToDsBot);
 
   const prevPath = process.env.PATH;
@@ -211,29 +215,47 @@ test("built-in dsh protection blocks custom ACP dsh binaries, symlinks, PATH loo
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  // 1. saveCustomAcp must reject ALL dsh/ds-bot command variants (bare name, abs path, case variant, .exe, symlink, PATH-resolved symlink!)
+  // 1a. saveCustomAcp must reject reserved IDs (`dsh`, `DSH`, `ds-bot`, `dsh-acp`)
+  for (const badId of ["dsh", "DSH", "ds-bot", "dsh-acp"]) {
+    await assert.rejects(
+      rt.saveCustomAcp({ id: badId, name: "Reserved", command: realUserDsh, args: ["--profile", "acp"] }),
+      (err) => err?.message === "E_VALIDATION" || err?.code === "E_VALIDATION",
+      `saveCustomAcp MUST reject reserved id: ${badId}`,
+    );
+  }
+
+  // 1b. saveCustomAcp must reject ALL ds-bot and bundled runtime command variants (bare, abs path, symlink, PATH-resolved symlink!)
   for (const badCmd of [
-    "dsh",
-    "DSH",
     "ds-bot",
-    "dsh.exe",
-    "dsh.cmd",
-    realDsh,
+    "DS-BOT",
+    "ds-bot.exe",
+    "ds-bot.cmd",
     realDsBot,
-    symlinkToDsh,
+    realBundledDsh,
+    symlinkToBundledDsh,
     symlinkToDsBot,
-    "innocent-cli", // resolves via PATH to symlink -> dsh!
-    "my-helper",    // resolves via PATH to symlink -> ds-bot!
+    "innocent-bundled-cli", // resolves via PATH to symlink -> bundled runtime dsh!
+    "my-helper",            // resolves via PATH to symlink -> ds-bot!
   ]) {
     await assert.rejects(
       rt.saveCustomAcp({ id: "custom-wrapper", name: "Wrapper", command: badCmd, args: [] }),
       (err) => err?.message === "E_VALIDATION" || err?.code === "E_VALIDATION",
-      `saveCustomAcp MUST reject built-in dsh command variant: ${badCmd}`,
+      `saveCustomAcp MUST reject built-in ds-bot/bundled dsh command variant: ${badCmd}`,
     );
   }
 
+  // 1c. saveCustomAcp allows a user-installed standalone `dsh` CLI under a non-reserved custom id (issue #16)
+  const savedUserDsh = await rt.saveCustomAcp({
+    id: "user-dsh-custom",
+    name: "User DSH",
+    command: realUserDsh,
+    args: ["--profile", "acp"],
+  });
+  assert.ok(savedUserDsh.customAcpAgents.some((a) => a.id === "user-dsh-custom" && a.command === realUserDsh));
+
   // 2. Tampered / legacy setup-secrets.bin containing case-variant agentIds ("DSH", " dsh "), unknown ids ("ghost-cli"),
-  //    or a customAcpAgents entry pointing to dsh/symlink MUST NEVER expose dsh in scanAgents() or fall through to Codex in adapters()!
+  //    or a customAcpAgents entry pointing to bundled runtime / ds-bot symlink MUST NEVER expose reserved dsh or tampered entries
+  //    in scanAgents() or fall through to Codex in adapters()!
   const secretsFile = path.join(userDataDir, "setup-secrets.bin");
   fs.writeFileSync(
     secretsFile,
@@ -245,35 +267,46 @@ test("built-in dsh protection blocks custom ACP dsh binaries, symlinks, PATH loo
         device: { deviceId: "dev_1", deviceToken: "aat_dev_1", hubUrl: "wss://hub.example.test/api/v1/link" },
         agentIds: ["dsh", "DSH", " dsh ", "ds-bot", "sneaky-dsh", "unknown-deleted-agent"],
         customAcpAgents: [
-          { id: "sneaky-dsh", name: "Sneaky", command: symlinkToDsh, args: [] },
+          { id: "sneaky-dsh", name: "Sneaky", command: symlinkToBundledDsh, args: [] },
         ],
       }),
       "utf8",
     ),
   );
 
-  const scanned = await rt.scanAgents();
-  assert.equal(scanned.some((a) => /dsh|ds-bot/i.test(a.id) || a.id === "sneaky-dsh"), false, "scanAgents must filter out tampered custom ACP entries pointing to dsh");
+  const scanned = await rt.scanAgents({ force: true });
+  assert.equal(
+    scanned.some((a) => /^dsh$|^ds-bot$/i.test(a.id) || a.id === "sneaky-dsh"),
+    false,
+    "scanAgents must never expose reserved dsh/ds-bot or tampered custom ACP entries pointing to bundled runtime",
+  );
+  assert.equal(
+    scanned.some((a) => a.id === "dsh-acp" && a.installed === true && a.path === realUserDsh),
+    true,
+    "scanAgents must detect user-installed local dsh via built-in dsh-acp dialect",
+  );
 
   await rt.restoreAdapters();
   assert.deepEqual(
     rt.configuredAgents(),
     [],
-    "adapters() must NEVER register case-variant DSH, symlinked custom ACP dsh, or fall through to Codex for unknown agentIds",
+    "adapters() must NEVER register case-variant DSH, bundled-runtime custom ACP dsh, or fall through to Codex for unknown agentIds",
   );
 
   // 3. enableAgents strips case-variant DSH cleanly instead of failing or registering
   await rt.enableAgents({ ids: ["dsh", "DSH", " dsh "] });
   assert.deepEqual(rt.configuredAgents(), []);
 
-  // 4. device-node.cjs defense-in-depth: strips non-super dsh entries while keeping Local Edition kind:'super' dsh
+  // 4. device-node.cjs defense-in-depth: strips non-super dsh entries while keeping Local Edition kind:'super' dsh and built-in dsh-acp
   const fakeIpcMain = { handle: () => {} };
   const fakeSuperAdapter = { kind: "dsh", detect: async () => ({ found: true }), listModels: async () => [], capabilities: () => ({}), dispose: async () => {}, open: async () => {} };
   const fakeCliAdapter = { kind: "dsh", detect: async () => ({ found: true }), listModels: async () => [], capabilities: () => ({}), dispose: async () => {}, open: async () => {} };
+  const fakeAcpAdapter = { kind: "acp:dsh-acp", detect: async () => ({ found: true }), listModels: async () => [], capabilities: () => ({}), dispose: async () => {}, open: async () => {} };
   let configuredList = [
     { id: "dsh", name: "Bogus CLI DSH", kind: "cli", adapter: fakeCliAdapter },
     { id: "DSH", name: "Uppercase DSH", adapter: fakeCliAdapter },
     { id: "dsh", name: "Anywhere", kind: "super", adapter: fakeSuperAdapter },
+    { id: "dsh-acp", name: "DeepSeek Harness", kind: "cli", adapter: fakeAcpAdapter },
   ];
   const deviceIpc = registerDeviceIpc({
     app: makeFakeApp(userDataDir, fakeHome),
@@ -295,7 +328,7 @@ test("built-in dsh protection blocks custom ACP dsh binaries, symlinks, PATH loo
   const { sanitizeConfiguredAgents } = require("../src/device-node.cjs");
   assert.equal(typeof sanitizeConfiguredAgents, "function");
   const sanitized = sanitizeConfiguredAgents(configuredList);
-  assert.deepEqual(sanitized.map((a) => `${a.id}:${a.kind}`), ["dsh:super"]);
+  assert.deepEqual(sanitized.map((a) => `${a.id}:${a.kind}`), ["dsh:super", "dsh-acp:cli"]);
   await deviceIpc.shutdown();
 });
 

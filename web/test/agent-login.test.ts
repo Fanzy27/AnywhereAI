@@ -66,7 +66,7 @@ test('mapAgent propagates needsLogin & loginHint cleanly and clears needsLogin w
 })
 
 test('buildLoginTerminalCommand generates accurate commands and interaction modes across CLIs', async () => {
-  const { buildLoginTerminalCommand } = await loadTs('../src/features/chat/terminalHandoff.ts')
+  const { buildLoginTerminalCommand, buildResumeTerminalCommand } = await loadTs('../src/features/chat/terminalHandoff.ts')
 
   assert.deepEqual(buildLoginTerminalCommand('dev_1:cursor', 'acp:cursor'), {
     agent: 'cursor',
@@ -94,6 +94,17 @@ test('buildLoginTerminalCommand generates accurate commands and interaction mode
     command: 'codex login',
     mode: 'browser_oauth',
   })
+  assert.deepEqual(buildLoginTerminalCommand('dev_1:dsh-acp', 'acp:dsh-acp'), {
+    agent: 'dsh-acp',
+    command: 'dsh',
+    mode: 'cli_prompt',
+  })
+  assert.deepEqual(buildResumeTerminalCommand({ agentId: 'dev_1:dsh-acp', cwd: '/srv/project' }), {
+    agent: 'dsh-acp',
+    command: "cd '/srv/project' && dsh",
+    label: 'Open DeepSeek Harness CLI',
+  })
+  assert.equal(buildResumeTerminalCommand({ agentId: 'dev_1:dsh', cwd: '/srv/project' }), null)
   // Custom ACP extracts backticked command without executing arbitrary prose
   assert.deepEqual(buildLoginTerminalCommand('dev_1:custom-bot', 'acp:custom-bot', 'Run `my-cli auth` in terminal'), {
     agent: 'custom-bot',

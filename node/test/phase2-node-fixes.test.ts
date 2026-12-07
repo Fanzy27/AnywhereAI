@@ -122,7 +122,7 @@ test('KI-06: discoverDeviceSkills & ensureSharedSkillsDir strip UTF-8 BOM in fro
   }
 })
 
-test('DO-1.2: validateCustomAcpAgent blocks ds-bot id and dsh/ds-bot commands via basename, ext, symlink, and PATH realpathSync', () => {
+test('DO-1.2: validateCustomAcpAgent reserves dsh/ds-bot/dsh-acp IDs and blocks ds-bot & bundled runtime paths while allowing user-installed dsh CLI', () => {
   const root = makeTempDir('do12-acp-')
   const origPath = process.env['PATH']
   try {
@@ -134,73 +134,89 @@ test('DO-1.2: validateCustomAcpAgent blocks ds-bot id and dsh/ds-bot commands vi
       )
     }
 
-    // 1. Reserved IDs
+    // 1. Reserved built-in IDs remain strictly blocked
     expectValidationErr({ id: 'ds-bot', name: 'DS Bot', command: 'my-cli', args: [] }, 'reserved id ds-bot')
     expectValidationErr({ id: 'DS-BOT', name: 'DS Bot Upper', command: 'my-cli', args: [] }, 'reserved id DS-BOT')
     expectValidationErr({ id: 'dsh', name: 'DSH', command: 'my-cli', args: [] }, 'reserved id dsh')
+    expectValidationErr({ id: 'dsh-acp', name: 'DSH ACP', command: 'my-cli', args: [] }, 'reserved built-in ACP id dsh-acp')
 
-    // 2. Direct basenames, Windows/Unix extensions, and paths
+    // 2. Internal ds-bot command basenames, extensions, paths, and AnywhereAI bundled runtime paths remain blocked
     for (const cmd of [
-      'dsh',
       'ds-bot',
-      'DSH.EXE',
       'ds-bot.cmd',
-      'dsh.bat',
-      'dsh.com',
-      'dsh.sh',
-      'dsh.mjs',
       'ds-bot.cjs',
-      '/usr/local/bin/dsh',
       '/opt/app/ds-bot.mjs',
       'C:\\Program Files\\AnywhereAI\\ds-bot.exe',
-      './dsh.sh',
+      '/app/resources/runtime/node_modules/@deepseek-ai/dsh-acp/bin/dsh',
+      '/app/desktop/runtime/node_modules/.bin/dsh',
+      '/var/lib/anywhereai/dsh-runtime/dsh',
+      '/opt/anywhereai/current/dsh',
+      '/app/runtime/host.mjs',
     ]) {
       expectValidationErr({ id: 'custom-agent', name: 'Custom', command: cmd, args: [] }, `command=${cmd}`)
     }
 
-    // 3. Explicit symlink path resolving via realpathSync to dsh / ds-bot
+    // 3. Explicit symlink path resolving via realpathSync to ds-bot or bundled runtime remains blocked
     const binDir = join(root, 'bin')
+    const bundledBinDir = join(root, 'runtime', 'node_modules', '.bin')
     mkdirSync(binDir, { recursive: true })
-    const realDsh = join(binDir, 'dsh')
+    mkdirSync(bundledBinDir, { recursive: true })
+    const realUserDsh = join(binDir, 'dsh')
+    const realBundledDsh = join(bundledBinDir, 'dsh')
     const realDsBot = join(binDir, 'ds-bot.mjs')
     const realSafe = join(binDir, 'legit-acp')
-    for (const f of [realDsh, realDsBot, realSafe]) {
+    for (const f of [realUserDsh, realBundledDsh, realDsBot, realSafe]) {
       writeFileSync(f, '#!/bin/sh\nexit 0\n', 'utf8')
       chmodSync(f, 0o755)
     }
-    const symToDsh = join(binDir, 'my-wrapper-a')
+    const symToBundledDsh = join(binDir, 'my-bundled-wrapper')
     const symToDsBot = join(binDir, 'my-wrapper-b')
-    symlinkSync(realDsh, symToDsh)
+    const symToUserDsh = join(binDir, 'my-user-dsh')
+    symlinkSync(realBundledDsh, symToBundledDsh)
     symlinkSync(realDsBot, symToDsBot)
+    symlinkSync(realUserDsh, symToUserDsh)
 
     expectValidationErr(
-      { id: 'custom-sym-1', name: 'Symlink to dsh', command: symToDsh, args: [] },
-      'explicit symlink to dsh',
+      { id: 'custom-sym-1', name: 'Symlink to bundled dsh', command: symToBundledDsh, args: [] },
+      'explicit symlink to bundled dsh',
     )
     expectValidationErr(
       { id: 'custom-sym-2', name: 'Symlink to ds-bot.mjs', command: symToDsBot, args: [] },
       'explicit symlink to ds-bot.mjs',
     )
 
-    // 4. Bare command resolved via process.env.PATH -> realpathSync -> dsh/ds-bot
+    // 4. Bare command resolved via process.env.PATH -> realpathSync -> ds-bot / bundled dsh remains blocked
     process.env['PATH'] = `${binDir}${delimiter}${origPath ?? ''}`
     expectValidationErr(
-      { id: 'custom-path-1', name: 'PATH alias to dsh', command: 'my-wrapper-a', args: [] },
-      'process.env.PATH alias to dsh',
+      { id: 'custom-path-1', name: 'PATH alias to bundled dsh', command: 'my-bundled-wrapper', args: [] },
+      'process.env.PATH alias to bundled dsh',
     )
     expectValidationErr(
       { id: 'custom-path-2', name: 'PATH alias to ds-bot', command: 'my-wrapper-b', args: [] },
       'process.env.PATH alias to ds-bot',
     )
 
-    // 5. Bare command resolved via custom agent env.PATH -> realpathSync -> dsh
+    // 5. Bare command resolved via custom agent env.PATH -> realpathSync -> bundled dsh remains blocked
     process.env['PATH'] = origPath ?? ''
     expectValidationErr(
-      { id: 'custom-env-path', name: 'Custom env PATH alias', command: 'my-wrapper-a', args: [], env: { PATH: binDir } },
-      'custom env.PATH alias to dsh',
+      { id: 'custom-env-path', name: 'Custom env PATH alias', command: 'my-bundled-wrapper', args: [], env: { PATH: binDir } },
+      'custom env.PATH alias to bundled dsh',
     )
 
-    // 6. Legitimate non-dsh command still passes cleanly
+    // 6. User-installed standalone dsh CLI is allowed under a non-reserved custom ACP id (issue #16)
+    for (const userCmd of ['dsh', 'DSH.EXE', '/usr/local/bin/dsh', realUserDsh, symToUserDsh]) {
+      const ok = validateCustomAcpAgent({
+        id: 'local-dsh-worker',
+        name: 'Local DeepSeek Harness',
+        command: userCmd,
+        args: ['--profile', 'acp'],
+      })
+      assert.equal(ok.id, 'local-dsh-worker')
+      assert.equal(ok.command, userCmd)
+      assert.deepEqual(ok.args, ['--profile', 'acp'])
+    }
+
+    // 7. Legitimate non-dsh command still passes cleanly
     const clean = validateCustomAcpAgent({
       id: 'legit-custom',
       name: 'Legit ACP',

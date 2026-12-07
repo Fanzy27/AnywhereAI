@@ -15,7 +15,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
-import { ACP_LAUNCH_SPECS, commandsForAcpSpec, specFromCustomAcp, type CustomAcpAgentConfig } from '../adapters/acp-dialects.ts'
+import { ACP_LAUNCH_SPECS, commandsForAcpSpec, isBundledDshRuntimePath, specFromCustomAcp, type CustomAcpAgentConfig } from '../adapters/acp-dialects.ts'
 import type { RemoteExecResult, RemoteSpawnTransport } from '../adapters/types.ts'
 
 export interface SshTargetConfig {
@@ -174,7 +174,7 @@ export function buildSshBaseArgs(target: SshTargetConfig, opts: { tty?: boolean;
 }
 
 const REMOTE_AGENT_BIN_DIRS =
-  '$HOME/.local/bin:$HOME/.gemini/bin:$HOME/.gemini/antigravity/bin:$HOME/.antigravity/antigravity/bin:$HOME/Library/Application Support/Antigravity/bin:$HOME/.claude/local:$HOME/.claude/bin:$HOME/.codex/bin:$HOME/.opencode/bin:$HOME/.kimi-code/bin:$HOME/.kimi/bin:$HOME/.kilo/bin:$HOME/.grok/bin:$HOME/.mimocode/bin:$HOME/.hermes/bin:$HOME/.cursor/bin:/Applications/Cursor.app/Contents/Resources/app/bin:$HOME/.codebuddy/bin:$HOME/.qwen/bin:$HOME/.goose/bin:$HOME/.kiro/bin:$HOME/.cline/bin:$HOME/.factory/bin:$HOME/.omp/bin:$HOME/.augment/bin:$HOME/.qoder/bin:$HOME/.local/share/devin/cli/_versions/current/bin:$HOME/.volta/bin:$HOME/.bun/bin:$HOME/.npm/node_modules/bin:$HOME/.npm/bin:$HOME/.npm-global/bin:$HOME/.local/share/pnpm:$HOME/Library/pnpm:$HOME/.yarn/bin:$HOME/.config/yarn/global/node_modules/.bin:$HOME/.fnm/aliases/default/bin:$HOME/.local/share/fnm/aliases/default/bin:$HOME/.asdf/shims:$HOME/.local/share/mise/shims:$HOME/.pyenv/shims:$HOME/.cargo/bin:$HOME/go/bin:$HOME/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin'
+  '$HOME/.local/bin:$HOME/.dsh/bin:$HOME/.gemini/bin:$HOME/.gemini/antigravity/bin:$HOME/.antigravity/antigravity/bin:$HOME/Library/Application Support/Antigravity/bin:$HOME/.claude/local:$HOME/.claude/bin:$HOME/.codex/bin:$HOME/.opencode/bin:$HOME/.kimi-code/bin:$HOME/.kimi/bin:$HOME/.kilo/bin:$HOME/.grok/bin:$HOME/.mimocode/bin:$HOME/.hermes/bin:$HOME/.cursor/bin:/Applications/Cursor.app/Contents/Resources/app/bin:$HOME/.codebuddy/bin:$HOME/.qwen/bin:$HOME/.goose/bin:$HOME/.kiro/bin:$HOME/.cline/bin:$HOME/.factory/bin:$HOME/.omp/bin:$HOME/.augment/bin:$HOME/.qoder/bin:$HOME/.local/share/devin/cli/_versions/current/bin:$HOME/.volta/bin:$HOME/.bun/bin:$HOME/.npm/node_modules/bin:$HOME/.npm/bin:$HOME/.npm-global/bin:$HOME/.local/share/pnpm:$HOME/Library/pnpm:$HOME/.yarn/bin:$HOME/.config/yarn/global/node_modules/.bin:$HOME/.fnm/aliases/default/bin:$HOME/.local/share/fnm/aliases/default/bin:$HOME/.asdf/shims:$HOME/.local/share/mise/shims:$HOME/.pyenv/shims:$HOME/.cargo/bin:$HOME/go/bin:$HOME/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin'
 
 const REMOTE_PATH_PREAMBLE =
   `export PATH="${REMOTE_AGENT_BIN_DIRS}:$PATH"; for _aa_d in "$HOME"/.nvm/versions/node/*/bin; do [ -d "$_aa_d" ] && PATH="$_aa_d:$PATH"; done; export PATH`
@@ -428,6 +428,7 @@ export class SshTransport implements RemoteSpawnTransport {
       } else if (parts[0] === 'AGENT' && parts[1] && parts[2]) {
         const ver = parts[3]?.trim().slice(0, 200)
         const binPath = parts[2].trim()
+        if (parts[1] === 'dsh-acp' && isBundledDshRuntimePath(binPath)) continue
         foundById.set(parts[1], { path: binPath, ...(ver ? { version: ver } : {}) })
         const dir = binPath.includes('/') ? binPath.slice(0, binPath.lastIndexOf('/')) : ''
         if (dir.startsWith('/')) learnedDirs.add(dir)
