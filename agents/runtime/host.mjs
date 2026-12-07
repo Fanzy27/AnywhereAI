@@ -70,7 +70,7 @@ const vault=process.env.AA_VAULT || join(process.env.AA_HOME || process.env.DSH_
 const ownSessionIds=[],bindings=new Map(),requests=new Map(),childParents=new Map(),vaultConfigured=new Set(),pendingObserve=new Map()
 let runningApp, bootStage = 'profile'
 const emit=message=>{if(process.connected)process.send(message)}
-const requestObserve=(payload,timeoutMs=12000)=>{
+const requestObserve=(payload,timeoutMs=15000)=>{
   if(!process.connected)return Promise.resolve({ok:true,skipped:true})
   const requestId=randomUUID()
   return new Promise(resolve=>{

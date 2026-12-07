@@ -209,7 +209,7 @@ export default {
   "cx.notice.overflow": "上下文已满",
   "cx.notice.stopped": "已停止",
   "cx.notice.docValidation": "文档格式未通过校验，Anywhere 正在自动修正",
-  "cx.notice.vaultSync": "文档库同步暂时中断，请稍后重试",
+  "cx.notice.vaultSync": "服务端文档库连接暂时中断，请稍后重试",
   "cx.notice.pendingSync": "待处理请求同步异常，请稍后刷新查看",
   "cx.notice.restarted": "助手服务已重新启动，正在恢复会话",
   "cx.notice.runtimeExited": "设备侧执行进程已异常退出，本轮已自动收尾（无收尾回复）",

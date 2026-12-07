@@ -209,7 +209,7 @@ export default {
   "cx.notice.overflow": "Context is full",
   "cx.notice.stopped": "Stopped",
   "cx.notice.docValidation": "Document check failed — Anywhere is fixing it automatically",
-  "cx.notice.vaultSync": "Vault sync was interrupted — please try again shortly",
+  "cx.notice.vaultSync": "Server vault connection was briefly interrupted — please try again shortly",
   "cx.notice.pendingSync": "Could not refresh pending requests — please reload",
   "cx.notice.restarted": "Assistant service restarted — resuming session",
   "cx.notice.runtimeExited": "Device runtime process exited unexpectedly — turn settled with no final reply",

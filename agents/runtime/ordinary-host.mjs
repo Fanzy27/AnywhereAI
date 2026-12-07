@@ -78,7 +78,7 @@ const workspaceRoot = canonicalizePath(process.cwd())
 const vault = canonicalizePath(process.env.AA_VAULT || join(process.env.AA_HOME || process.env.DSH_HOME || process.cwd(), 'vault'))
 const emit=message=>{if(process.connected)process.send(message)}
 const bindings=new Map(),owned=new Set(),childParents=new Map(),selections=new Map(),pendingObserve=new Map()
-const requestObserve=(payload,timeoutMs=12000)=>{
+const requestObserve=(payload,timeoutMs=15000)=>{
   if(!process.connected)return Promise.resolve({ok:true,skipped:true})
   const requestId=randomUUID()
   return new Promise(resolve=>{
