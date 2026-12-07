@@ -60,6 +60,10 @@ export function buildResumeTerminalCommand(input: TerminalHandoffInput): Termina
       cliCmd = ref ? `codex resume ${shellQuote(ref)}` : 'codex'
       label = ref ? 'Resume in Codex CLI' : 'Open Codex CLI'
       break
+    case 'dsh-acp':
+      cliCmd = 'dsh'
+      label = 'Open DeepSeek Harness CLI'
+      break
     case 'gemini':
       cliCmd = ref ? `gemini --resume ${shellQuote(ref)}` : 'gemini'
       label = ref ? 'Resume in Gemini CLI' : 'Open Gemini CLI'
@@ -174,6 +178,8 @@ export function buildLoginTerminalCommand(
       case 'codex':
       case 'codex-acp':
         return { agent: id, command: 'codex login', mode: 'browser_oauth' }
+      case 'dsh-acp':
+        return { agent: id, command: 'dsh', mode: 'cli_prompt' }
       case 'antigravity':
         return { agent: id, command: 'agy acp --login', mode: 'browser_oauth' }
       case 'cursor':

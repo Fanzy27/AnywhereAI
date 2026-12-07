@@ -105,6 +105,39 @@ test("scanAgents, configureModel, enableAgents, and remote adapters never expose
 
   // 4. nodeMeta exposes machineFingerprint cleanly
   assert.deepEqual(rt.nodeMeta(), { machineFingerprint: "fp-test-mac-1" });
+
+  // 5. Custom ACP: reserved IDs (`dsh`, `ds-bot`) and bundled runtime paths stay blocked,
+  //    while a user's standalone local `dsh` CLI can be registered under a custom id (issue #16).
+  await assert.rejects(
+    () => rt.saveCustomAcp({ id: "dsh", name: "Shadow", command: "dsh", args: ["--profile", "acp"] }),
+    (err) => err?.code === "E_VALIDATION",
+  );
+  await assert.rejects(
+    () => rt.saveCustomAcp({ id: "ds-bot", name: "Shadow", command: "dsh", args: ["--profile", "acp"] }),
+    (err) => err?.code === "E_VALIDATION",
+  );
+  await assert.rejects(
+    () => rt.saveCustomAcp({ id: "bad-ds-bot", name: "Bad", command: "ds-bot", args: [] }),
+    (err) => err?.code === "E_VALIDATION",
+  );
+  await assert.rejects(
+    () => rt.saveCustomAcp({ id: "bad-bundled", name: "Bad", command: "/app/resources/runtime/node_modules/@deepseek-ai/dsh-acp/bin/dsh", args: [] }),
+    (err) => err?.code === "E_VALIDATION",
+  );
+  const savedCustom = await rt.saveCustomAcp({
+    id: "local-dsh-custom",
+    name: "Local DSH",
+    command: "dsh",
+    args: ["--profile", "acp"],
+  });
+  assert.ok(
+    savedCustom.customAcpAgents.some((a) => a.id === "local-dsh-custom" && a.command === "dsh"),
+    "user-installed local dsh CLI must be allowed as a custom ACP agent under a non-reserved id",
+  );
+  assert.ok(
+    savedCustom.agents.some((a) => a.id === "dsh-acp" && a.transport === "acp"),
+    "built-in dsh-acp dialect must be exposed in scanAgents without exposing reserved id 'dsh'",
+  );
 });
 
 test("joinRemote revokes superseded same-server device and same-machine offline duplicates while protecting super/relay/other devices", async (t) => {

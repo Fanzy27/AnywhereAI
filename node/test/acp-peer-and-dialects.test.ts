@@ -1,14 +1,14 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { PassThrough } from 'node:stream'
-import { mkdtempSync, writeFileSync, chmodSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import type { SessionEventDraft } from '@anywhereai/protocol'
 import { AcpJsonRpcPeer } from '../src/adapters/acp-peer.ts'
 import { ACP_LAUNCH_SPECS, getAcpAgentSpec } from '../src/adapters/acp-dialects.ts'
 import { createAcpAdapter, createDialectAcpAdapter } from '../src/adapters/acp.ts'
-import { isKnownAgentId } from '../src/adapters/registry.ts'
+import { createRegisteredAdapter, isKnownAgentId, resolveAcpExecutable } from '../src/adapters/registry.ts'
 
 test('AcpJsonRpcPeer: oversized response rejects only that request and keeps peer alive', async () => {
   const fromAgent = new PassThrough()
@@ -190,4 +190,170 @@ test('createAcpAdapter remains backward compatible with custom LaunchSpec', asyn
   const d = await adapter.detect()
   assert.equal(d.found, false)
   await adapter.dispose()
+})
+
+test('dsh-acp built-in dialect launches `dsh --profile acp`, flattens grouped model configOptions, supports session/resume, and ignores bundled runtime paths', async () => {
+  const spec = getAcpAgentSpec('dsh-acp')
+  assert.ok(spec, 'dsh-acp must be registered in ACP_LAUNCH_SPECS')
+  assert.equal(spec.command, 'dsh')
+  assert.deepEqual(spec.args({}), ['--profile', 'acp'])
+  assert.equal(isKnownAgentId('dsh-acp'), true)
+  assert.throws(() => createRegisteredAdapter('dsh'), /reserved.*dsh-acp/i)
+
+  const dir = mkdtempSync(join(tmpdir(), 'aa-dsh-acp-'))
+  const bundledBin = join(dir, 'runtime', 'node_modules', '.bin')
+  const userBin = join(dir, 'user-bin')
+  mkdirSync(bundledBin, { recursive: true })
+  mkdirSync(userBin, { recursive: true })
+  const fakeBundledDsh = join(bundledBin, 'dsh')
+  const fakeUserDsh = join(userBin, 'dsh')
+
+  const fakeDshScript = `#!/usr/bin/env node
+import { createInterface } from 'node:readline'
+if (process.argv.includes('--version')) {
+  process.stdout.write('0.2.2-rc.5\\n')
+  process.exit(0)
+}
+const hasProfileAcp = process.argv.includes('--profile') && process.argv.includes('acp')
+if (!hasProfileAcp) {
+  process.stderr.write('expected --profile acp\\n')
+  process.exit(2)
+}
+const rl = createInterface({ input: process.stdin })
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n')
+const groupedConfig = (currentModel, currentEffort) => ([
+  {
+    id: 'model',
+    name: 'Model',
+    category: 'model',
+    type: 'select',
+    currentValue: currentModel,
+    options: [
+      {
+        group: 'deepseek-official',
+        name: 'DeepSeek',
+        options: [
+          { value: JSON.stringify(['deepseek-official', 'deepseek-v4-flash']), name: 'DeepSeek V4 Flash' },
+          { value: JSON.stringify(['deepseek-official', 'deepseek-reasoner']), name: 'DeepSeek Reasoner' },
+        ],
+      },
+      {
+        group: 'openai',
+        name: 'OpenAI',
+        options: [
+          { value: JSON.stringify(['openai', 'gpt-5']), name: 'GPT-5' },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'reasoning_effort',
+    name: 'Reasoning effort',
+    category: 'thought_level',
+    type: 'select',
+    currentValue: currentEffort,
+    options: [
+      { value: '', name: 'Provider default' },
+      { value: 'low', name: 'Low' },
+      { value: 'high', name: 'High' },
+    ],
+  },
+])
+let curModel = JSON.stringify(['deepseek-official', 'deepseek-v4-flash'])
+let curEffort = 'low'
+let seq = 0
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  const m = JSON.parse(line)
+  if (m.method === 'initialize') {
+    send({
+      jsonrpc: '2.0', id: m.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'deepseek-harness-acp', version: '0.2.2-rc.5' },
+        agentCapabilities: {
+          mcpCapabilities: { http: true },
+          promptCapabilities: { image: false, audio: false, embeddedContext: false },
+          sessionCapabilities: { close: {}, list: {}, resume: {} },
+        },
+        authMethods: [],
+      },
+    })
+  } else if (m.method === 'session/list') {
+    send({ jsonrpc: '2.0', id: m.id, result: { sessions: [] } })
+  } else if (m.method === 'session/new') {
+    seq += 1
+    send({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'dsh-sess-' + seq, configOptions: groupedConfig(curModel, curEffort) } })
+  } else if (m.method === 'session/resume') {
+    send({ jsonrpc: '2.0', id: m.id, result: { configOptions: groupedConfig(curModel, curEffort) } })
+  } else if (m.method === 'session/set_config_option') {
+    if (m.params.configId === 'model') curModel = m.params.value
+    if (m.params.configId === 'reasoning_effort') curEffort = m.params.value
+    send({ jsonrpc: '2.0', id: m.id, result: { configOptions: groupedConfig(curModel, curEffort) } })
+  } else if (m.method === 'session/prompt') {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: m.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'dsh-acp-ok:' + curModel + ':' + curEffort } } } })
+    send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } })
+  } else if (m.method === 'session/close') {
+    send({ jsonrpc: '2.0', id: m.id, result: {} })
+  }
+})
+`
+  writeFileSync(fakeBundledDsh, fakeDshScript, 'utf8')
+  writeFileSync(fakeUserDsh, fakeDshScript, 'utf8')
+  chmodSync(fakeBundledDsh, 0o755)
+  chmodSync(fakeUserDsh, 0o755)
+
+  const adapter = createRegisteredAdapter('dsh-acp', { command: fakeUserDsh })
+  try {
+    // resolveAcpExecutable must ignore AnywhereAI's own bundled runtime path even if it appears earlier on PATH.
+    assert.equal(
+      resolveAcpExecutable(spec, { homeDir: dir, searchPath: bundledBin, includeShellPath: false }),
+      undefined,
+      'must ignore bundled runtime dsh path',
+    )
+    const foundUser = resolveAcpExecutable(spec, {
+      homeDir: dir,
+      searchPath: `${bundledBin}${delimiter}${userBin}`,
+      includeShellPath: false,
+    })
+    assert.equal(foundUser?.path, fakeUserDsh)
+
+    // Catalog discovery must flatten grouped model options AND surface reasoning_effort choices.
+    const cat = await adapter.catalog!()
+    assert.equal(cat.models.length, 3, `expected 3 flattened grouped models, got ${JSON.stringify(cat.models)}`)
+    assert.equal(cat.models[0]?.id, JSON.stringify(['deepseek-official', 'deepseek-v4-flash']))
+    assert.equal(cat.models[0]?.name, 'DeepSeek V4 Flash')
+    assert.equal(cat.models[2]?.name, 'OpenAI / GPT-5')
+    assert.ok((cat.models[0]?.efforts ?? []).includes('low'))
+    assert.ok((cat.models[0]?.efforts ?? []).includes('high'))
+
+    // Session open + model/effort selection + prompt + resume works end-to-end.
+    const s1 = await adapter.open({
+      sessionId: 'ses-dsh-1',
+      cwd: dir,
+      mode: 'full',
+      model: JSON.stringify(['openai', 'gpt-5']),
+      effort: 'high',
+    })
+    const events: SessionEventDraft[] = []
+    s1.onEvent((e) => events.push(e))
+    await s1.prompt('in-dsh-1', 'hello dsh', { kind: 'user', source: 'web' })
+    const deadline = Date.now() + 5_000
+    while (!events.some((e) => e.kind === 'turn_ended') && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    const reply = events.filter((e) => e.kind === 'text_delta').map((e) => e.text).join('')
+    assert.match(reply, /dsh-acp-ok:\["openai","gpt-5"\]:high/)
+    const ref = s1.engineRef()
+    assert.ok(ref, 'dsh-acp session must expose engineRef')
+    await s1.close()
+
+    // Reopen via session/resume
+    const s2 = await adapter.open({ sessionId: 'ses-dsh-1', cwd: dir, mode: 'full', engineRef: ref })
+    assert.equal(s2.engineRef(), ref)
+    await s2.close()
+  } finally {
+    await adapter.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

@@ -1305,11 +1305,33 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     interop: { exportToDesktop: 'native', importFromDesktop: true, storeLabel: 'Codex' },
     dialect: GENERIC_RESUMABLE_DIALECT,
   },
+  {
+    id: 'dsh-acp',
+    name: 'DeepSeek Harness',
+    command: 'dsh',
+    args: () => ['--profile', 'acp'],
+    installDirs: (h) => [
+      join(h, '.local', 'bin'),
+      join(h, '.dsh', 'bin'),
+      ...(process.platform === 'win32'
+        ? [
+            ...windowsLocalAppDataBinDirectories(h, 'DeepSeek Harness'),
+            ...windowsLocalAppDataBinDirectories(h, 'DSH'),
+          ]
+        : []),
+    ],
+    modelDiscovery: 'initialize',
+    fallbackSessionDiscovery: true,
+    loginHint: 'Configure a model provider in DeepSeek Harness (`dsh`)',
+    installHint: 'Install DeepSeek Harness CLI (`dsh` >= 0.2.1-rc.5) and ensure `dsh` is on PATH',
+    interop: { exportToDesktop: 'cli_only', importFromDesktop: true, storeLabel: 'DeepSeek Harness' },
+    dialect: GENERIC_RESUMABLE_DIALECT,
+  },
 ] as const
 
 const BY_ID = new Map<string, AcpAgentSpec>(ACP_LAUNCH_SPECS.map((s) => [s.id, s]))
 
-const BUILTIN_DSH_NAMES = new Set(['dsh', 'ds-bot'])
+const INTERNAL_BOT_COMMAND_NAMES = new Set(['ds-bot'])
 const RESERVED_CUSTOM_IDS = new Set(['dsh', 'ds-bot', 'claude', 'codex', 'chief', 'super'])
 const CUSTOM_ID_RE = /^[a-z0-9][a-z0-9_-]{1,39}$/
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/
@@ -1322,10 +1344,25 @@ function baseExecutableName(rawCmd: string): string {
   return base.replace(/\.(exe|cmd|bat|com|sh|mjs|cjs)$/i, '')
 }
 
-function isBuiltinDshCommand(rawCmd: string, env?: Readonly<Record<string, string>>): boolean {
+/** True when a path points inside AnywhereAI's own bundled internal DSH runtime (never a user's standalone CLI). */
+export function isBundledDshRuntimePath(rawPath: string): boolean {
+  const norm = rawPath.trim().replace(/\\/g, '/').toLowerCase()
+  if (!norm) return false
+  if (norm.includes('/dsh-runtime/')) return true
+  if (norm.includes('/runtime/node_modules/@deepseek-ai/dsh')) return true
+  if (norm.includes('/runtime/node_modules/.bin/dsh')) return true
+  if (norm.includes('/opt/anywhereai/') && (norm.endsWith('/host.mjs') || /\/dsh(\.(exe|cmd|bat|com|sh|mjs|cjs))?$/.test(norm))) {
+    return true
+  }
+  if (norm.endsWith('/runtime/host.mjs') || norm.endsWith('/runtime/src/host.mjs')) return true
+  return false
+}
+
+function isBundledDshRuntimeCommand(rawCmd: string, env?: Readonly<Record<string, string>>): boolean {
   const cmd = rawCmd.trim()
   if (!cmd) return false
-  if (BUILTIN_DSH_NAMES.has(baseExecutableName(cmd))) return true
+  if (INTERNAL_BOT_COMMAND_NAMES.has(baseExecutableName(cmd))) return true
+  if (isBundledDshRuntimePath(cmd)) return true
   const expanded = cmd === '~'
     ? homedir()
     : (cmd.startsWith('~/') || cmd.startsWith('~\\'))
@@ -1344,10 +1381,10 @@ function isBuiltinDshCommand(rawCmd: string, env?: Readonly<Record<string, strin
     }
   }
   for (const cand of candidates) {
-    if (BUILTIN_DSH_NAMES.has(baseExecutableName(cand))) return true
+    if (INTERNAL_BOT_COMMAND_NAMES.has(baseExecutableName(cand)) || isBundledDshRuntimePath(cand)) return true
     try {
       const real = realpathSync(cand)
-      if (BUILTIN_DSH_NAMES.has(baseExecutableName(real))) return true
+      if (INTERNAL_BOT_COMMAND_NAMES.has(baseExecutableName(real)) || isBundledDshRuntimePath(real)) return true
     } catch { /* missing or unreadable target */ }
   }
   return false
@@ -1396,7 +1433,7 @@ export function validateCustomAcpAgent(raw: unknown): CustomAcpAgentConfig {
       env[k] = v
     }
   }
-  if (isBuiltinDshCommand(command, env)) {
+  if (isBundledDshRuntimeCommand(command, env)) {
     throw Object.assign(new Error('Built-in DSH runtime cannot be registered as a custom ACP agent'), { code: 'E_VALIDATION' })
   }
   const loginHint = typeof r['loginHint'] === 'string' && r['loginHint'].trim()

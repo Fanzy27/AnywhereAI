@@ -42,6 +42,7 @@ import {
   commandsForAcpSpec,
   getAcpAgentSpec,
   extraSearchDirsForAcp,
+  isBundledDshRuntimePath,
   parseLineModelListing,
   probeAcpAuthStatus,
   specFromCustomAcp,
@@ -287,25 +288,49 @@ interface ConfigOption {
   options?: Array<{ value: string; name?: string }>
 }
 
+function flattenSelectOptions(raw: unknown): Array<{ value: string; name?: string }> {
+  if (!Array.isArray(raw)) return []
+  const items = raw.filter(isRec)
+  const nonEmptyGroups = items.filter((x) => Array.isArray(x['options']) && x['options'].some((c) => isRec(c) && typeof c['value'] === 'string'))
+  const includeGroupPrefix = nonEmptyGroups.length > 1
+  const out: Array<{ value: string; name?: string }> = []
+  for (const x of items) {
+    if (typeof x['value'] === 'string') {
+      out.push({ value: x['value'], ...(typeof x['name'] === 'string' ? { name: x['name'] } : {}) })
+      continue
+    }
+    // Standard ACP `SessionConfigSelectGroup`: `{ group, name, options: [{ value, name }] }` (e.g. `dsh --profile acp`).
+    if (Array.isArray(x['options'])) {
+      const groupName = typeof x['name'] === 'string' && x['name'].trim() !== ''
+        ? x['name'].trim()
+        : (typeof x['group'] === 'string' && x['group'].trim() !== '' ? x['group'].trim() : undefined)
+      for (const child of x['options']) {
+        if (!isRec(child) || typeof child['value'] !== 'string') continue
+        const rawChildName = typeof child['name'] === 'string' && child['name'].trim() !== '' ? child['name'].trim() : undefined
+        const displayName = rawChildName
+          ? (includeGroupPrefix && groupName && !rawChildName.toLowerCase().startsWith(groupName.toLowerCase())
+            ? `${groupName} / ${rawChildName}`
+            : rawChildName)
+          : undefined
+        out.push({ value: child['value'], ...(displayName ? { name: displayName } : {}) })
+      }
+    }
+  }
+  return out
+}
+
 function configOptionsOf(raw: unknown): ConfigOption[] {
   return Array.isArray(raw)
     ? raw.filter(isRec).flatMap((o) => {
         const id = typeof o['id'] === 'string' ? o['id'] : undefined
         if (id === undefined) return []
+        const flattened = Array.isArray(o['options']) ? flattenSelectOptions(o['options']) : undefined
         return [{
           id,
           ...(typeof o['category'] === 'string' ? { category: o['category'] } : {}),
           ...(typeof o['name'] === 'string' ? { name: o['name'] } : {}),
           ...(typeof o['currentValue'] === 'string' ? { currentValue: o['currentValue'] } : {}),
-          ...(Array.isArray(o['options'])
-            ? {
-                options: o['options']
-                  .filter(isRec)
-                  .flatMap((x) => (typeof x['value'] === 'string'
-                    ? [{ value: x['value'], ...(typeof x['name'] === 'string' ? { name: x['name'] } : {}) }]
-                    : [])),
-              }
-            : {}),
+          ...(flattened !== undefined ? { options: flattened } : {}),
         }]
       })
     : []
@@ -786,8 +811,11 @@ function resolveLocalAcpBinary(command: string, options: AcpAdapterOptions): str
     ? [...(options.extraSearchDirs ?? []), ...extraSearchDirsForAcp(options.agentSpec)]
     : (options.extraSearchDirs ?? [])
   const searchPath = process.env['PATH'] ?? process.env['Path'] ?? ''
+  const exclude = options.dialectId === 'dsh-acp' || options.agentSpec?.id === 'dsh-acp'
+    ? isBundledDshRuntimePath
+    : undefined
   for (const cmd of candidateCommandsForAcp(command, options.agentSpec)) {
-    const bin = findExecutable(cmd, searchPath, dirs)
+    const bin = findExecutable(cmd, searchPath, dirs, exclude)
     if (bin !== undefined) return bin
   }
   return undefined
@@ -795,9 +823,10 @@ function resolveLocalAcpBinary(command: string, options: AcpAdapterOptions): str
 
 async function resolveRemoteAcpBinary(command: string, options: AcpAdapterOptions): Promise<string | undefined> {
   if (!options.remote) return undefined
+  const isDshAcp = options.dialectId === 'dsh-acp' || options.agentSpec?.id === 'dsh-acp'
   for (const cmd of candidateCommandsForAcp(command, options.agentSpec)) {
     const bin = await options.remote.which(cmd, options.extraSearchDirs ?? [])
-    if (bin) return bin
+    if (bin && (!isDshAcp || !isBundledDshRuntimePath(bin))) return bin
   }
   return undefined
 }

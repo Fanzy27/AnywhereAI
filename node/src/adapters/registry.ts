@@ -9,6 +9,7 @@ import {
   commandsForAcpSpec,
   extraSearchDirsForAcp,
   getAcpAgentSpec,
+  isBundledDshRuntimePath,
   probeAcpAuthStatus,
   specFromCustomAcp,
   type AcpAgentSpec,
@@ -53,9 +54,12 @@ export function resolveAcpExecutable(
   const home = opts.homeDir ?? homedir()
   const searchPath = opts.searchPath ?? (process.env['PATH'] ?? process.env['Path'] ?? '')
   const extraDirs = extraSearchDirsForAcp(spec, home, { includeShellPath: opts.includeShellPath ?? true })
+  const exclude = spec.id === 'dsh-acp' ? isBundledDshRuntimePath : undefined
   for (const cmd of commandsForAcpSpec(spec)) {
-    const bin = findExecutable(cmd, searchPath, extraDirs)
-    if (bin !== undefined) return { command: cmd, path: bin }
+    const bin = findExecutable(cmd, searchPath, extraDirs, exclude)
+    if (bin !== undefined) {
+      return { command: cmd, path: bin }
+    }
   }
   return undefined
 }
@@ -169,6 +173,9 @@ export function createRegisteredAdapter(
         ...(opts.remote ? { remote: opts.remote } : {}),
       },
     )
+  }
+  if (id === 'dsh') {
+    throw new Error("Agent id 'dsh' is reserved for the built-in DSH Super Agent host; use 'dsh-acp' for a locally installed DeepSeek Harness CLI")
   }
   if (getAcpAgentSpec(id, opts.customSpecs)) {
     return createDialectAcpAdapter(id, opts)

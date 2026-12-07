@@ -98,6 +98,7 @@ function sameServerHost(a, b) {
 }
 
 const BUILTIN_DSH_NAMES = new Set(["dsh", "ds-bot"]);
+const INTERNAL_BOT_COMMAND_NAMES = new Set(["ds-bot"]);
 function baseExecutableName(rawCmd) {
   const s = String(rawCmd ?? "").trim();
   if (!s) return "";
@@ -110,10 +111,22 @@ function isBuiltinDshAgentId(id) {
   if (!norm) return false;
   return BUILTIN_DSH_NAMES.has(norm) || BUILTIN_DSH_NAMES.has(baseExecutableName(norm));
 }
+function isBundledDshRuntimePath(rawPath) {
+  const norm = String(rawPath ?? "").trim().replace(/\\/g, "/").toLowerCase();
+  if (!norm) return false;
+  if (norm.includes("/dsh-runtime/")) return true;
+  if (norm.includes("/runtime/node_modules/@deepseek-ai/dsh")) return true;
+  if (norm.includes("/runtime/node_modules/.bin/dsh")) return true;
+  if (norm.includes("/opt/anywhereai/") && (norm.endsWith("/host.mjs") || /\/dsh(\.(exe|cmd|bat|com|sh|mjs|cjs))?$/.test(norm))) {
+    return true;
+  }
+  if (norm.endsWith("/runtime/host.mjs") || norm.endsWith("/runtime/src/host.mjs")) return true;
+  return false;
+}
 function isBuiltinDshCommand(rawCmd, mod, searchDirs) {
   const cmd = String(rawCmd ?? "").trim();
   if (!cmd) return false;
-  if (BUILTIN_DSH_NAMES.has(baseExecutableName(cmd))) return true;
+  if (INTERNAL_BOT_COMMAND_NAMES.has(baseExecutableName(cmd)) || isBundledDshRuntimePath(cmd)) return true;
   const candidates = [];
   if (path.isAbsolute(cmd) || /[\\/]/.test(cmd)) {
     candidates.push(cmd);
@@ -122,10 +135,10 @@ function isBuiltinDshCommand(rawCmd, mod, searchDirs) {
     if (found) candidates.push(found);
   }
   for (const cand of candidates) {
-    if (BUILTIN_DSH_NAMES.has(baseExecutableName(cand))) return true;
+    if (INTERNAL_BOT_COMMAND_NAMES.has(baseExecutableName(cand)) || isBundledDshRuntimePath(cand)) return true;
     try {
       const real = fs.realpathSync(cand);
-      if (BUILTIN_DSH_NAMES.has(baseExecutableName(real))) return true;
+      if (INTERNAL_BOT_COMMAND_NAMES.has(baseExecutableName(real)) || isBundledDshRuntimePath(real)) return true;
     } catch { /* missing or unreadable target */ }
   }
   return false;

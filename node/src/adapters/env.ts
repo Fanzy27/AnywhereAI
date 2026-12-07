@@ -8,7 +8,7 @@
  * when the desktop app starts with a sparse GUI PATH.
  */
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
-import { accessSync, constants as fsConstants, existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { accessSync, constants as fsConstants, existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, delimiter, dirname, join, win32 } from 'node:path'
 
@@ -424,11 +424,21 @@ export function findExecutable(
   name: string,
   searchPath?: string,
   extraDirs: readonly string[] = [],
+  exclude?: (candidate: string) => boolean,
 ): string | undefined {
   if (!name) return undefined
+  const isExcluded = (p: string): boolean => {
+    if (!exclude) return false
+    if (exclude(p)) return true
+    try {
+      const real = realpathSync(p)
+      if (real !== p && exclude(real)) return true
+    } catch { /* ignore */ }
+    return false
+  }
   const expanded = expandTilde(name)
   if (expanded.includes('/') || expanded.includes('\\')) {
-    return isExecutableFile(expanded) ? expanded : undefined
+    return isExecutableFile(expanded) && !isExcluded(expanded) ? expanded : undefined
   }
   const dirs = searchPath === undefined
     ? getSearchDirs(homedir(), { extraDirs, includeShellPath: true, existingOnly: false })
@@ -437,7 +447,7 @@ export function findExecutable(
   for (const dir of dirs) {
     for (const ext of exts) {
       const p = join(dir, name + ext)
-      if (isExecutableFile(p)) return p
+      if (isExecutableFile(p) && !isExcluded(p)) return p
     }
   }
   return undefined
