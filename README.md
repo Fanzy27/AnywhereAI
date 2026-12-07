@@ -10,6 +10,7 @@
   <img src="https://img.shields.io/badge/iOS%20%7C%20Android-d97757?style=flat-square" alt="Mobile: iOS, Android" />
   <a href="https://discord.gg/K8H5nMB7Vq"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Join Discord" /></a>
   <a href="https://applink.feishu.cn/client/chat/chatter/add_by_link?link_token=021tb9cf-567f-49c0-894f-10ft1lheeuq2"><img src="https://img.shields.io/badge/%E9%A3%9E%E4%B9%A6-Feishu%20Group-3370FF?style=flat-square" alt="Join Feishu Group" /></a>
+  <a href="#join-the-community"><img src="https://img.shields.io/badge/WeChat-Group-07C160?style=flat-square&logo=wechat&logoColor=white" alt="Join WeChat Group" /></a>
   <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX%20DO-Community-1f2937?style=flat-square&logo=linux&logoColor=white" alt="LINUX DO Community" /></a>
 </p>
 
@@ -352,6 +353,11 @@ Open an issue in **[GitHub Issues](https://github.com/Fanzy27/AnywhereAI/issues)
 
 - **International (Discord)**: [Join our Discord server](https://discord.gg/K8H5nMB7Vq) — discuss workflows, UX ideas, self-hosting, and contributions.
 - **Chinese (Feishu / 飞书群)**: [Join the Feishu group](https://applink.feishu.cn/client/chat/chatter/add_by_link?link_token=021tb9cf-567f-49c0-894f-10ft1lheeuq2) — 中文交流、使用反馈与共建讨论。
+- **Chinese (WeChat / 微信群)**: Scan the QR code below to add the maintainer on WeChat (note `AnywhereAI`) for an invite to the WeChat group.
+
+<p>
+  <img src="docs/assets/readme/wechat-community-qr.png" alt="WeChat QR code — add on WeChat with note AnywhereAI to join the community group" width="180" />
+</p>
 
 ---
 
