@@ -2,7 +2,7 @@
  * Accepted content is mirrored atomically; unaccepted edits stay on disk with
  * structured diagnostics. Filesystem events never acquire human permissions. */
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { constants,watch,type FSWatcher } from 'node:fs'
+import { constants } from 'node:fs'
 import { mkdir,readFile,writeFile,rename,unlink,rmdir,readdir,lstat,open,realpath,chmod } from 'node:fs/promises'
 import { resolve,join,dirname,relative,isAbsolute,sep } from 'node:path'
 import { createHash,randomUUID } from 'node:crypto'
@@ -19,6 +19,7 @@ import { getDoc } from './query.ts'
 import { readRevisionBody } from './history.ts'
 import { markGuideRead } from './guides.ts'
 import { DocPath,type CommitResult } from './types.ts'
+import { startVaultWatcher,type VaultWatcherHandle } from './vault-watch.ts'
 
 const hash=(s:string)=>createHash('sha256').update(s).digest('hex')
 const UTF8_FATAL = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
@@ -34,7 +35,6 @@ const WATCH_DEBOUNCE_MS = 80
 const POLL_WATCHED = { minMs: 2_000, maxMs: 10_000 }
 const POLL_UNWATCHED = { minMs: 500, maxMs: 2_000 }
 const ASSET_MISS_TTL_MS = 5_000
-const ignoredFsEvent=(name:string|null):boolean=>name!==null&&name.split(/[\\/]/).some(seg=>seg.startsWith('.')||seg.startsWith('~$'))
 const statStamp=(st:{ino:bigint;size:bigint;mtimeNs:bigint;ctimeNs:bigint}):string=>`${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`
 /** Guard against coarse-granularity filesystems (1ms/1s mtime) for racily clean rapid edits. */
 const isStampTrustworthy=(st:{mtimeNs:bigint},nowMs:number):boolean=>{
@@ -80,7 +80,7 @@ export class MarkdownVault {
   private knownDbFolders=new Set<string>()
   private foldersLoaded=false
   private timer:ReturnType<typeof setTimeout>|undefined
-  private watcher:FSWatcher|undefined
+  private watcher:VaultWatcherHandle|undefined
   /** Bumped on every relevant fs event; lets negative caches know the tree may have changed. */
   private fsEventGen=0
   /** Bumped on every state mutation; a scan that leaves it unchanged found nothing. */
@@ -141,31 +141,32 @@ export class MarkdownVault {
     await this.scan()
     if(!stateExisted)await this.persist(true)
     else await this.atomic(join(this.root,'.anywhereai-vault-errors.json'),JSON.stringify([...this.issues.values()],null,2),new Set<string>([this.root]),true)
-    this.startWatcher()
+    await this.startWatcher()
     this.schedulePoll()
   }
-  private startWatcher():void{
-    try{
-      const w=watch(this.root,{recursive:true,persistent:false},(_ev,name)=>{
+  private async startWatcher():Promise<void>{
+    const handle=await startVaultWatcher(this.root,{
+      onChange:()=>{
         if(this.closing)return
-        const n=typeof name==='string'?name:name===null||name===undefined?null:String(name)
-        if(ignoredFsEvent(n))return
         this.fsEventGen++
         this.idleScans=0
         this.armScan(WATCH_DEBOUNCE_MS)
-      })
-      w.on('error',e=>{
-        this.log.warn({code:'E_VAULT_WATCH',error:e instanceof Error?e.name:'Error'},'Markdown workspace watcher failed; falling back to polling')
-        try{w.close()}catch{/* already closed */}
-        if(this.watcher===w)this.watcher=undefined
-        this.idleScans=0
-        this.armScan(0)
-      })
-      this.watcher=w
-    }catch(e){
-      this.watcher=undefined
-      this.log.warn({code:'E_VAULT_WATCH',error:e instanceof Error?e.name:'Error'},'recursive fs.watch unavailable; polling the Markdown workspace')
+      },
+      onFallback:(e)=>{
+        const wasActive=this.watcher!==undefined
+        this.watcher=undefined
+        this.log.warn({code:'E_VAULT_WATCH',error:e instanceof Error?e.name:'Error'},wasActive?'Markdown workspace watcher failed; falling back to polling':'filesystem watcher unavailable; polling the Markdown workspace')
+        if(wasActive){
+          this.idleScans=0
+          this.armScan(0)
+        }
+      },
+    })
+    if(this.closing){
+      handle?.close()
+      return
     }
+    this.watcher=handle
   }
   private pollDelay():number{
     const p=this.watcher?POLL_WATCHED:POLL_UNWATCHED
@@ -658,7 +659,12 @@ export class MarkdownVault {
         const readFailed=new Set<string>()
 
         const walk=async(dir:string):Promise<void>=>{
-          const entries=await readdir(dir,{withFileTypes:true})
+          let entries
+          try{entries=await readdir(dir,{withFileTypes:true})}catch(e){
+            const code=(e as NodeJS.ErrnoException).code
+            if(dir!==this.root&&(code==='ENOENT'||code==='EACCES'||code==='EPERM'||code==='ENOTDIR'))return
+            throw e
+          }
           const subdirs:string[]=[]
           const docTasks:{path:string;file:string}[]=[]
           for(const ent of entries){
@@ -725,6 +731,7 @@ export class MarkdownVault {
         }
 
         await walk(this.root)
+        this.watcher?.reconcileDirs(checkedDirs)
 
         if(this.assetStore&&diskAssets.size>0){
           for(const [rel,file]of diskAssets){
