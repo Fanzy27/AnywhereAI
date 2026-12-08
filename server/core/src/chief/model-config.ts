@@ -20,8 +20,18 @@ export interface PublicChiefModelConfig {
   primaryModel: string | null
   models: string[]
   hasApiKey: boolean
+  apiKeyHint: string | null
   updatedAt: number
   chiefOnline: boolean
+}
+
+/** Non-sensitive masked preview of an API key (e.g. `sk-...a8f2`), safe to return to authenticated UI clients. */
+export function maskApiKey(raw: string | null | undefined): string | null {
+  const s = typeof raw === 'string' ? raw.trim() : ''
+  if (!s) return null
+  if (s.length >= 12) return `${s.slice(0, 3)}...${s.slice(-4)}`
+  if (s.length >= 6) return `••••${s.slice(-2)}`
+  return '••••'
 }
 
 export interface RuntimeChiefModelConfig {
@@ -190,9 +200,35 @@ export class ChiefModelConfigStore {
       primaryModel: rt.primaryModel || null,
       models: rt.models,
       hasApiKey: rt.apiKey !== '',
+      apiKeyHint: maskApiKey(rt.apiKey),
       updatedAt: rt.updatedAt,
       chiefOnline,
     }
+  }
+
+  /**
+   * Resolve the API key for gateway discovery/test requests: uses `providedApiKey` when non-empty,
+   * otherwise safely reuses the encrypted stored key ONLY when `baseUrl` matches the stored gateway URL.
+   */
+  async resolveApiKeyForUrl(protocol: ChiefModelProtocol, rawBaseUrl: string, providedApiKey?: string): Promise<{ baseUrl: string; apiKey: string }> {
+    const baseUrl = normalizeUrl(rawBaseUrl, protocol)
+    if (!baseUrl) throw new ProtocolError('E_VALIDATION', 'baseUrl is required')
+    const rawKey = typeof providedApiKey === 'string' ? providedApiKey.trim() : ''
+    if (rawKey) {
+      if (rawKey.length < 4 || rawKey.length > 1000) {
+        throw new ProtocolError('E_VALIDATION', 'invalid API key length')
+      }
+      return { baseUrl, apiKey: rawKey }
+    }
+    const rt = await this.getRuntime()
+    let storedNorm = rt.baseUrl
+    if (rt.baseUrl) {
+      try { storedNorm = normalizeUrl(rt.baseUrl, protocol) } catch { storedNorm = rt.baseUrl }
+    }
+    if (rt.apiKey && storedNorm && storedNorm === baseUrl) {
+      return { baseUrl, apiKey: rt.apiKey }
+    }
+    throw new ProtocolError('E_VALIDATION', 'apiKey is required when testing a new model gateway')
   }
 
   async update(input: ChiefModelUpdateInput, chiefOnline: boolean): Promise<PublicChiefModelConfig> {

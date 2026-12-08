@@ -92,6 +92,14 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
       LIMIT 100`)).rows
   const tasks = (await db.query<{ id: string; title: string; state: string; session_ids: string[] | null; proposal_id: string | null }>(
     `SELECT id, title, state, session_ids, proposal_id FROM tasks WHERE state NOT IN ('done','cancelled','failed') ORDER BY updated_at DESC, id LIMIT 30`)).rows
+  const pendingCards = (await db.query<{
+    id: string; card_kind: string | null; turn_state: string | null; title: string | null; session_id: string | null; linked_todos: unknown; owner_agent_id: string | null
+  }>(
+    `SELECT id, card_kind, turn_state, title, session_id, linked_todos, owner_agent_id
+       FROM acceptances
+      WHERE status = 'pending'
+      ORDER BY (turn_state IN ('waiting_agent', 'stale_no_reply')) DESC, updated_at DESC, id ASC
+      LIMIT 8`)).rows
   // Durable delivery summaries survive the in-memory wake feed's restart gap (excluding archived sessions).
   const deliveries = (await db.query<{request_id:string;agent_id:string;session_id:string;session_privacy:string|null;completion:{outcome:string;replySummary?:string;privacy?:string}}>(
     `SELECT r.request_id,r.agent_id,r.session_id,s.privacy AS session_privacy,r.completion
@@ -137,6 +145,20 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
       : t.state
     return `${t.id} ${stateLabel} "${truncateText(t.title, 28)}"`
   }).join('; ')}${tasks.length > 8 ? ' …' : ''}` : 'open tasks: none')
+  if (pendingCards.length > 0) {
+    head.push(`pending inbox cards(${String(pendingCards.length)}): ${pendingCards.slice(0, 6).map((c) => {
+      const kind = c.card_kind === 'blocker' ? 'blocker' : 'acceptance'
+      const ts = c.turn_state ?? 'needs_user'
+      const todos = Array.isArray(c.linked_todos)
+        ? c.linked_todos
+            .map((t) => (t && typeof t === 'object' ? (t as { todoId?: unknown }).todoId : undefined))
+            .filter((tid): tid is string => typeof tid === 'string' && tid !== '')
+        : []
+      const todoTag = todos.length > 0 ? ` todo=${todos.slice(0, 2).join(',')}` : ''
+      const sessTag = c.session_id ? ` ses=${c.session_id}` : ''
+      return `${c.id} [${kind}/${ts}] "${truncateText((c.title ?? c.id).trim(), 28)}"${todoTag}${sessTag}`
+    }).join('; ')}${pendingCards.length > 6 ? ' …' : ''}`)
+  }
   if(deliveries.length) head.push(`recent deliveries: ${deliveries.map(r=>`${r.request_id} ${r.agent_id}→${r.session_id} ${r.completion.outcome}${(r.session_privacy??r.completion.privacy)==='normal'&&r.completion.privacy==='normal'&&r.completion.replySummary?' '+truncateText(r.completion.replySummary,60):''}`).join('; ')}`)
   // Durable one-way notices from the monitor bot and Project Bot escalations; show newest first so
   // older unread notices can never starve fresh escalations behind LIMIT 5.

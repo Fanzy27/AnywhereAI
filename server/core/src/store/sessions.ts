@@ -38,7 +38,7 @@ export interface SessionListFilter { deviceId?: string | undefined; agentId?: st
 
 const SESSION_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
   no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_read_at, last_turn_reason, last_preview,
-  plan_mode, mode_id, available_modes, commands, project_id, project_pin, working_mode, background_tasks`
+  plan_mode, mode_id, available_modes, commands, project_id, project_pin, working_mode, background_tasks, bot_id, execution_mode, executor_kind, rebound_at`
 
 /**
  * Columns the per-batch append needs. The slash-command / mode catalogs (often 10–30 KB of JSONB) and the queue are left
@@ -47,7 +47,7 @@ const SESSION_COLS = `id, agent_id, device_id, title, title_source, model, effor
  */
 const APPEND_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
   no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue_revision, created_at, last_at, last_read_at, last_turn_reason, last_preview,
-  plan_mode, mode_id, project_id, project_pin, working_mode, background_tasks`
+  plan_mode, mode_id, project_id, project_pin, working_mode, background_tasks, bot_id, execution_mode, executor_kind, rebound_at`
 
 /** Streaming kinds whose batches may leave the indexed `last_at` untouched for up to LAST_AT_COALESCE_MS (so the row update can be HOT). */
 const STREAMING_KINDS = new Set(['text_delta', 'tool_call_input_delta'])
@@ -479,6 +479,19 @@ export class SessionStore {
     return meta
   }
 
+  /** Restore an archived non-worker session back to `idle` (device session re-opens lazily on next send). */
+  async unarchive(sessionId: string): Promise<SessionMeta> {
+    const meta = await this.lanes.run(sessionId, () => this.db.tx(async (c) => {
+      const r = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
+      if (!r) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
+      if (r.state !== 'archived') return rowToMeta(r)
+      await c.query(`UPDATE sessions SET state='idle', turn_active=false, working_mode=NULL, last_at=GREATEST(last_at, $2) WHERE id=$1`, [sessionId, this.now()])
+      return rowToMeta((await this.getRow(sessionId, c)) as SessionRow)
+    }))
+    this.emit('onMeta', meta)
+    return meta
+  }
+
   /** Drop the write lease mirror of a session (device released it) and clear `writes`. */
   async releaseWrites(sessionId: string, reason: string): Promise<SessionMeta> {
     const meta = await this.lanes.run(sessionId, () => this.db.tx(async (c) => {
@@ -900,6 +913,84 @@ export class SessionStore {
   }
 
   queueOf(r: SessionRow): SessionQueueState { return { sessionId: r.id, revision: r.queue_revision, items: r.queue as SessionQueueState['items'] } }
+
+  /**
+   * Losslessly rebind an existing session to a new `(deviceId, agentId, executionMode, executorKind, engineRef)`
+   * without touching its `id`, `session_events` timeline, `last_seq`, `reset_seq`, `turn_count`, `queue`,
+   * `queued_count`, `title`, or `last_preview`. Resets `queue_revision` to 0 when the hosting device changes
+   * so the newly bound device's fresh `SessionQueue` revisions are accepted cleanly.
+   */
+  async rebindSession(
+    sessionId: string,
+    target: {
+      deviceId: string | null
+      agentId: string
+      botId: string
+      executionMode: 'server' | 'local'
+      executorKind: 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp' | 'custom'
+      engineRef: string | null
+      reboundAt?: number | undefined
+      noticeText?: string | undefined
+    },
+  ): Promise<{ meta: SessionMeta; previous: { deviceId: string | null; agentId: string; engineRef: string | null; lastSeq: number; turnCount: number; queue: SessionQueueState['items'] } }> {
+    const reboundAt = target.reboundAt ?? this.now()
+    const out = await this.lanes.run(sessionId, () => this.db.tx(async (c) => {
+      const cur = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
+      if (!cur) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
+      if (cur.state === 'archived') throw new ProtocolError('E_CONFLICT', 'cannot rebind an archived session')
+      const deviceChanged = cur.device_id !== target.deviceId
+      await c.query(`UPDATE leases SET released_at=$2, release_reason='rebound' WHERE session_id=$1 AND released_at IS NULL`, [sessionId, reboundAt])
+      const nextState = cur.queued_count > 0 ? 'queued' : 'idle'
+      const nextQueueRev = deviceChanged ? 0 : cur.queue_revision
+      const updated = (await c.query<SessionRow>(
+        `UPDATE sessions
+            SET device_id = $2,
+                agent_id = $3,
+                engine_ref = $4,
+                bot_id = $5,
+                execution_mode = $6,
+                executor_kind = $7,
+                rebound_at = $8,
+                state = $9,
+                turn_active = false,
+                writes = false,
+                queue_revision = $10,
+                last_at = GREATEST(last_at, $8)
+          WHERE id = $1
+         RETURNING ${SESSION_COLS}`,
+        [sessionId, target.deviceId, target.agentId, target.engineRef, target.botId, target.executionMode, target.executorKind, reboundAt, nextState, nextQueueRev],
+      )).rows[0]!
+      await c.query(
+        `UPDATE session_digest_head SET device_id = $2, agent_id = $3 WHERE session_id = $1`,
+        [sessionId, target.deviceId, target.agentId],
+      )
+      return {
+        meta: rowToMeta(updated),
+        previous: {
+          deviceId: cur.device_id,
+          agentId: cur.agent_id,
+          engineRef: cur.engine_ref,
+          lastSeq: Number(cur.last_seq),
+          turnCount: Number(cur.turn_count),
+          queue: (cur.queue ?? []) as SessionQueueState['items'],
+        },
+      }
+    }))
+    this.emit('onMeta', out.meta)
+    if (target.noticeText) {
+      await this.append(null, sessionId, [{
+        sessionId,
+        agentPath: [],
+        kind: 'notice',
+        tone: 'info',
+        text: target.noticeText,
+        receivedAt: reboundAt,
+      }]).catch((err: unknown) => {
+        this.log.warn({ sessionId, err: err instanceof Error ? err.message : String(err) }, 'rebind notice append failed')
+      })
+    }
+    return out
+  }
 
   // ── reads ─────────────────────────────────────────────────────────────────────────────────────────────────────
   private readTx<T>(fn: (c: Tx) => Promise<T>): Promise<T> { return this.db.tx(fn, { isolation: 'REPEATABLE READ', readOnly: true }) }

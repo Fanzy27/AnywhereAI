@@ -318,12 +318,17 @@ export class WakeDispatcher {
     })()
   }
 
-  /** Targets currently managed by direct Hub->DeviceNode delivery (excluded from legacy `/wakes/next` polls). */
+  /** Targets currently managed by direct Hub->DeviceNode delivery or Routine Webhook External Bot wakeup (excluded from legacy `/wakes/next` polls). */
   async managedTargets(): Promise<{ excludeGlobal: boolean; excludeAgentIds: string[] }> {
-    const targets = await this.resolveOnlineTargets()
+    const [targets, externalTargets] = await Promise.all([
+      this.resolveOnlineTargets(),
+      this.hub.externalBots ? this.hub.externalBots.listRoutineWebhookTargets().catch(() => []) : Promise.resolve([]),
+    ])
+    const externalChief = externalTargets.some((t) => t.botId === 'chief')
+    const externalBotIds = externalTargets.filter((t) => t.botId !== 'chief').map((t) => t.botId)
     return {
-      excludeGlobal: targets.superTarget !== undefined,
-      excludeAgentIds: targets.botTargets.map((b) => b.agentId),
+      excludeGlobal: targets.superTarget !== undefined || externalChief,
+      excludeAgentIds: [...new Set([...targets.botTargets.map((b) => b.agentId), ...externalBotIds])],
     }
   }
 
@@ -361,15 +366,68 @@ export class WakeDispatcher {
     if (onlineDevs.length === 0) return { botTargets: [] }
 
     const superCandidates: Array<{ deviceId: string; agentId: string }> = []
-    const botCandidates: Array<{ deviceId: string; agentId: string }> = []
+    const botCandidates: Array<{ deviceId: string; agentId: string; sessionId?: string }> = []
+    let registrySuperTarget: { deviceId: string; agentId: string; sessionId: string } | undefined
+
+    // Server-side Bot Registry is the authoritative routing table when populated:
+    // supports both server-hosted DSH bots and local-mode (DSH or CLI/ACP) bots seamlessly.
+    const suppressedByRegistry = new Set<string>()
+    if (this.hub.botRegistry) {
+      const regBots = await this.hub.botRegistry.listBots({ includeDeleted: false }).catch(() => [])
+      const onlineDevMap = new Map(onlineDevs.map((d) => [d.id, d.node_hello]))
+      for (const b of regBots) {
+        if (b.status !== 'active' || b.executorKind === 'external-mcp') {
+          suppressedByRegistry.add(b.id)
+          continue
+        }
+        // Hold wakes safely pending while this Bot's executor circuit breaker is open (replayed after fallback/reset!).
+        if (b.runtimeHealth === 'circuit_open' || b.circuitBreaker?.open === true) {
+          suppressedByRegistry.add(b.id)
+          continue
+        }
+        if (b.hostDeviceId && !this.hub.isOnline(b.hostDeviceId)) {
+          // Bot is explicitly bound to a currently offline device; do not misroute to another host!
+          suppressedByRegistry.add(b.id)
+          continue
+        }
+        if (!b.hostDeviceId || !this.hub.isOnline(b.hostDeviceId)) continue
+        const hello = onlineDevMap.get(b.hostDeviceId)
+        const targetAgent = b.hostAgentId ?? b.id
+        const decl = hello?.agents?.find((a) => a.id === targetAgent)
+        const hostUnifiedWakes = hello?.agents?.some((a) => a.kind === 'super' && a.capabilities?.queue?.unifiedWakes === true) === true
+        const supportsPushQueue = b.executorKind === 'dsh-builtin'
+          ? (decl ? decl.capabilities?.queue?.unifiedWakes === true : hostUnifiedWakes)
+          : (decl?.capabilities?.queue?.supported !== false && b.declaredCapabilities?.wakeTransport !== 'wake_poll')
+        if (!supportsPushQueue) {
+          suppressedByRegistry.add(b.id)
+          continue
+        }
+        if (b.id === 'chief') {
+          if (b.primarySessionId) {
+            registrySuperTarget = { deviceId: b.hostDeviceId, agentId: targetAgent, sessionId: b.primarySessionId }
+          } else {
+            superCandidates.push({ deviceId: b.hostDeviceId, agentId: targetAgent })
+          }
+        } else {
+          botCandidates.push({
+            deviceId: b.hostDeviceId,
+            agentId: b.id,
+            ...(b.primarySessionId ? { sessionId: b.primarySessionId } : {}),
+          })
+        }
+      }
+    }
+
     for (const dev of onlineDevs) {
       for (const ag of dev.node_hello?.agents ?? []) {
         if (ag.capabilities?.queue?.unifiedWakes !== true) continue
+        const regId = ag.kind === 'super' ? 'chief' : ag.id
+        if (suppressedByRegistry.has(regId)) continue
         if (ag.kind === 'super') superCandidates.push({ deviceId: dev.id, agentId: ag.id })
         else if (ag.kind === 'server-bot') botCandidates.push({ deviceId: dev.id, agentId: ag.id })
       }
     }
-    if (superCandidates.length === 0 && botCandidates.length === 0) return { botTargets: [] }
+    if (!registrySuperTarget && superCandidates.length === 0 && botCandidates.length === 0) return { botTargets: [] }
 
     const onlineDeviceIds = [...new Set(onlineDevs.map((d) => d.id))]
     const [sessionsRes, projectBotsRes] = await Promise.all([
@@ -408,12 +466,14 @@ export class WakeDispatcher {
       if (!projectBotByKey.has(k)) projectBotByKey.set(k, pb.id)
     }
 
-    let superTarget: { deviceId: string; agentId: string; sessionId: string } | undefined
-    for (const cand of superCandidates) {
-      const sid = byKey.get(`${cand.deviceId}\u0000${cand.agentId}`)
-      if (sid !== undefined) {
-        superTarget = { ...cand, sessionId: sid }
-        break
+    let superTarget: { deviceId: string; agentId: string; sessionId: string } | undefined = registrySuperTarget
+    if (!superTarget) {
+      for (const cand of superCandidates) {
+        const sid = byKey.get(`${cand.deviceId}\u0000${cand.agentId}`)
+        if (sid !== undefined) {
+          superTarget = { ...cand, sessionId: sid }
+          break
+        }
       }
     }
 
@@ -422,10 +482,10 @@ export class WakeDispatcher {
     for (const cand of botCandidates) {
       if (seenBotAgents.has(cand.agentId)) continue
       const k = `${cand.deviceId}\u0000${cand.agentId}`
-      const sid = projectBotByKey.get(k) ?? byKey.get(k)
+      const sid = cand.sessionId ?? projectBotByKey.get(k) ?? byKey.get(k)
       if (sid !== undefined) {
         seenBotAgents.add(cand.agentId)
-        botTargets.push({ ...cand, sessionId: sid })
+        botTargets.push({ deviceId: cand.deviceId, agentId: cand.agentId, sessionId: sid })
       }
     }
 
@@ -437,8 +497,11 @@ export class WakeDispatcher {
     // Idle fast path: the 2 s fallback tick must not resolve every online target (devices, sessions, hello JSON)
     // when nothing is due. Enqueues still kick the dispatcher directly.
     if (!(await this.wakes.hasDue())) return
-    const targets = await this.resolveOnlineTargets()
-    if (!targets.superTarget && targets.botTargets.length === 0) return
+    const [targets, externalTargets] = await Promise.all([
+      this.resolveOnlineTargets(),
+      this.hub.externalBots ? this.hub.externalBots.listRoutineWebhookTargets().catch(() => []) : Promise.resolve([]),
+    ])
+    if (!targets.superTarget && targets.botTargets.length === 0 && externalTargets.length === 0) return
 
     const MAX_PER_DRAIN = 24
     let dispatched = 0
@@ -486,6 +549,25 @@ export class WakeDispatcher {
         }
       }
 
+      // External Bot (Routine Webhook + Remote MCP) wake routing: serialized per Bot so sleeping executors
+      // are never concurrently hammered; wake is ONLY acked after Remote MCP `external_task_complete`.
+      if (this.hub.externalBots) {
+        for (const ext of externalTargets) {
+          if (dispatched >= MAX_PER_DRAIN || this.stopped) break
+          if (await this.hub.externalBots.hasActiveJob(ext.botId)) continue
+          const targetAgentId = ext.botId === 'chief' ? null : ext.botId
+          const wake = await this.wakes.claim({ targetAgentId, allowSessionBusy: true, orderBy: 'fifo' })
+          if (wake) {
+            progressed = true
+            dispatched++
+            const job = await this.hub.externalBots.enqueueForWake(ext.botId, ext.sessionId, wake)
+            if (!job) {
+              await this.wakes.deferBusy(wake.id, 5_000)
+            }
+          }
+        }
+      }
+
       if (!progressed) break
     }
   }
@@ -527,7 +609,7 @@ export class WakeDispatcher {
       const detailsCode = err instanceof ProtocolError && err.details && typeof err.details === 'object'
         ? (err.details as Record<string, unknown>)['code']
         : undefined
-      if (code === 'E_DEVICE_OFFLINE' || detailsCode === 'queue_full') {
+      if (code === 'E_DEVICE_OFFLINE' || code === 'E_BOT_CIRCUIT_OPEN' || detailsCode === 'queue_full') {
         await this.wakes.deferBusy(wake.id, 5_000)
         return
       }
@@ -545,13 +627,19 @@ export class WakeDispatcher {
     const originSource = distinctKinds.length === 1 ? wakeOriginSource(batch[0]!) : 'wake:coordination_batch'
     const origin = { kind: 'automation' as const, source: originSource }
     const header = `[后台协作汇总（共 ${String(batch.length)} 条）]\n以下 ${String(batch.length)} 条后台协作事件已合并送达，请一次性综合处理，切勿逐条重复回复用户：`
-    const budgetPerItem = Math.max(400, Math.floor((22_500 - header.length - CHIEF_SILENT_ABSORB_HINT.length) / batch.length))
+    const hasActionableReviewWake = batch.some(
+      (w) => w.kind === 'task_review'
+        || w.kind === 'acceptance_decided'
+        || (w.kind === 'turn_done' && w.text.includes('[收口提醒]')),
+    )
+    const silentTail = hasActionableReviewWake ? '' : CHIEF_SILENT_ABSORB_HINT
+    const budgetPerItem = Math.max(400, Math.floor((22_500 - header.length - silentTail.length) / batch.length))
     const sections = batch.map((w, idx) => {
       const label = QUIET_KIND_LABELS[w.kind] ?? w.kind
       const body = w.text.length > budgetPerItem ? `${w.text.slice(0, Math.max(120, budgetPerItem - 1)).trimEnd()}…` : w.text
       return `### ${String(idx + 1)}. 【${label}】\n${body}`
     })
-    const text = `${header}\n\n${sections.join('\n\n')}${CHIEF_SILENT_ABSORB_HINT}`.slice(0, 24_000)
+    const text = `${header}\n\n${sections.join('\n\n')}${silentTail}`.slice(0, 24_000)
     const previews = batch.map((w) => formatWakeQueuePreview(w)).filter(Boolean)
     const preview = `后台协作汇总（${String(batch.length)} 条）：${previews.slice(0, 2).join('；')}`.slice(0, 180)
     const allHidden = batch.every((w) => w.hidden === true)
@@ -602,7 +690,7 @@ export class WakeDispatcher {
       const detailsCode = err instanceof ProtocolError && err.details && typeof err.details === 'object'
         ? (err.details as Record<string, unknown>)['code']
         : undefined
-      if (code === 'E_DEVICE_OFFLINE' || detailsCode === 'queue_full') {
+      if (code === 'E_DEVICE_OFFLINE' || code === 'E_BOT_CIRCUIT_OPEN' || detailsCode === 'queue_full') {
         for (const w of batch) await this.wakes.deferBusy(w.id, 5_000)
         return
       }

@@ -26,7 +26,7 @@ export interface Env {
   close(): Promise<void>
 }
 
-export async function makeEnv(over: Record<string, string> = {}, boot: { docNow?: () => number; tokenizer?: false; summarizer?: import('../src/digest/summarize.ts').Summarizer; chiefNow?: () => number; embedder?: import('../src/docs/embeddings.ts').EmbeddingClient; llmFetch?: typeof fetch; watcherFetch?: import('../src/chief/watchers.ts').SafeFetchImpl; allowLoopbackWatchers?: boolean } = {}): Promise<Env> {
+export async function makeEnv(over: Record<string, string> = {}, boot: { docNow?: () => number; tokenizer?: false; summarizer?: import('../src/digest/summarize.ts').Summarizer; chiefNow?: () => number; embedder?: import('../src/docs/embeddings.ts').EmbeddingClient; llmFetch?: typeof fetch; watcherFetch?: import('../src/chief/watchers.ts').SafeFetchImpl; allowLoopbackWatchers?: boolean; externalWebhookFetch?: typeof fetch; allowLoopbackExternalWebhooks?: boolean; externalSweepIntervalMs?: number } = {}): Promise<Env> {
   let url = process.env['AA_TEST_PG_URL']
   if (!url) { sharedPg ??= await startEmbedded(); url = sharedPg.url }
   const dbUrl = await createDatabase(url, 't' + randomBytes(5).toString('hex'))

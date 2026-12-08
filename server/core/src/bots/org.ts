@@ -80,6 +80,8 @@ export interface EnsureBotInput {
   projectSlug?: string | undefined
   projectName?: string | undefined
   defaultReportsTo?: string | undefined
+  /** When true, explicitly updates an existing member's `reports_to` in `bots/org.md` (used by server API edits). */
+  forceReportsTo?: boolean | undefined
 }
 
 export interface BotOrgDeps {
@@ -128,6 +130,9 @@ export class BotOrgService {
       if (this.stopped) return
       if (paths.some((p) => p === BOT_ORG_PATH || p.startsWith(`${BOTS_DIR}/`))) {
         this.cachedSnapshot = undefined
+        if (paths.includes(BOT_ORG_PATH) && this.d.hub.botRegistry) {
+          void this.getOrgSnapshot().then((snap) => this.d.hub.botRegistry?.mirrorFromBotOrg(snap)).catch(() => undefined)
+        }
       }
     })
     if (this.autoCreate) {
@@ -230,7 +235,7 @@ export class BotOrgService {
   }
 
   private async collectLiveBots(): Promise<Array<LiveBotOrgInput & { role?: string; projectName?: string }>> {
-    const [devRows, projRows, monitorBot, reporterBot] = await Promise.all([
+    const [devRows, projRows, monitorBot, reporterBot, regBots] = await Promise.all([
       this.d.db.query<{ node_hello: NodeHello | null }>(
         `SELECT node_hello FROM devices WHERE revoked_at IS NULL AND node_hello IS NOT NULL`,
       ),
@@ -239,8 +244,10 @@ export class BotOrgService {
       ),
       resolveMonitorBot(this.d.db, this.d.hub, this.d.cfg).catch(() => null),
       resolveReporterBot(this.d.db, this.d.hub, this.d.cfg).catch(() => null),
+      this.d.hub.botRegistry ? this.d.hub.botRegistry.listBots({ includeDeleted: false }).catch(() => []) : Promise.resolve([]),
     ])
 
+    const regById = new Map(regBots.map((b) => [b.id, b]))
     const projectByBotId = new Map<string, { slug: string; name: string }>()
     for (const p of projRows.rows) {
       projectByBotId.set(p.bot_agent_id, { slug: p.slug, name: p.name })
@@ -253,9 +260,10 @@ export class BotOrgService {
         if (a.kind !== 'server-bot') continue
         const id = a.id.trim()
         if (!id || id === CHIEF_BOT_ID) continue
+        const reg = regById.get(id)
         const proj = projectByBotId.get(id)
-        const isMonitor = id === monitorBot?.agentId || isBuiltinMonitorBotName(a.name)
-        const isReporter = id === reporterBot?.agentId || isBuiltinReporterBotName(a.name)
+        const isMonitor = id === monitorBot?.agentId || isBuiltinMonitorBotName(reg?.name ?? a.name)
+        const isReporter = id === reporterBot?.agentId || isBuiltinReporterBotName(reg?.name ?? a.name)
         const kind: BotOrgKind = proj
           ? 'project-bot'
           : isMonitor
@@ -263,10 +271,11 @@ export class BotOrgService {
             : isReporter
               ? 'reporter'
               : 'custom'
-        const declaredRole = typeof a.role === 'string' && a.role.trim() !== '' ? a.role.trim() : undefined
+        const declaredRole = (typeof reg?.role === 'string' && reg.role.trim() !== '' ? reg.role.trim() : undefined)
+          ?? (typeof a.role === 'string' && a.role.trim() !== '' ? a.role.trim() : undefined)
         byId.set(id, {
           id,
-          name: a.name || id,
+          name: reg?.name || a.name || id,
           kind,
           ...(declaredRole ? { role: declaredRole } : {}),
           ...(proj ? { projectSlug: proj.slug, projectName: proj.name } : {}),
@@ -277,10 +286,12 @@ export class BotOrgService {
     // Also include active projects whose bot_agent_id might not have re-announced node_hello yet
     for (const [botId, proj] of projectByBotId) {
       if (!byId.has(botId)) {
+        const reg = regById.get(botId)
         byId.set(botId, {
           id: botId,
-          name: `${proj.name} 管家`,
+          name: reg?.name || `${proj.name} 管家`,
           kind: 'project-bot',
+          ...(reg?.role ? { role: reg.role } : {}),
           projectSlug: proj.slug,
           projectName: proj.name,
         })
@@ -335,7 +346,10 @@ export class BotOrgService {
         ...(input.defaultReportsTo ? { defaultReportsTo: input.defaultReportsTo } : {}),
       })
 
-      const reconciled = reconcileBotOrgMembers(existingMembers, [...mergedLive.values()])
+      const effectiveExisting = input.forceReportsTo && input.defaultReportsTo
+        ? existingMembers.map((m) => (m.id === id ? { ...m, reportsTo: input.defaultReportsTo! } : m))
+        : existingMembers
+      const reconciled = reconcileBotOrgMembers(effectiveExisting, [...mergedLive.values()])
       const member = reconciled.find((m) => m.id === id)
       const supervisorId = member?.reportsTo || CHIEF_BOT_ID
       const supervisorName = supervisorId === CHIEF_BOT_ID
@@ -527,7 +541,7 @@ export class BotOrgService {
     const [orgDoc, profileDocs, liveBots] = await Promise.all([
       this.readDoc(BOT_ORG_PATH),
       this.d.db.query<{ path: string; body: string }>(
-        `SELECT path, body FROM documents WHERE path LIKE 'bots/%/profile'`,
+        `SELECT path, body FROM documents WHERE path LIKE 'bots/%/profile' AND agent_access <> 'none'`,
       ),
       this.collectLiveBots().catch(() => []),
     ])

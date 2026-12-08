@@ -126,9 +126,28 @@ export function wakeForEvent(ev: ChiefEvent): EnqueueInput | undefined {
         ? `${ev.kind}:request:${details['requestId']}`
         : `${ev.kind}:${ev.sessionId ?? 'unknown'}:${ev.id}`
   const reply = typeof ev.replySummary === 'string' ? `｜${ev.replySummary}` : ''
+  const htmlDeliverables = Array.isArray(details['htmlDeliverables'])
+    ? (details['htmlDeliverables'] as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim() !== '').slice(0, 6)
+    : []
+  const deliverableFiles = Array.isArray(details['deliverableFiles'])
+    ? (details['deliverableFiles'] as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim() !== '').slice(0, 8)
+    : []
+  const deliverableNote = htmlDeliverables.length > 0
+    ? `\n\n[可交互 HTML 交付物] 本轮已产出可交互页面：${htmlDeliverables.join('、')}。发收件箱验收卡时必须直接把该 .html 文件附在 review_request(files=[...])（或写入 Vault 附在 docs），让用户在收件箱内直接交互预览，严禁用静态截图（images）代替可交互 HTML！`
+    : (deliverableFiles.length > 0
+        ? `\n\n[本轮非源码产物] ${deliverableFiles.join('、')}（验收发卡时可按需附在 review_request(files=[...])）。`
+        : '')
   let reviewHint = ''
   if (ev.kind === 'task_review') {
-    reviewHint = ' 请核对结果后用 review_request 工具给用户收件箱发验收卡；不要让用户直接看到内部摘要。'
+    const existingCardId = typeof details['pendingCardId'] === 'string' && details['pendingCardId'].trim() !== ''
+      ? details['pendingCardId'].trim()
+      : undefined
+    const boundTodoId = typeof details['todoId'] === 'string' && details['todoId'].trim() !== ''
+      ? details['todoId'].trim()
+      : undefined
+    reviewHint = existingCardId
+      ? ` 请核对结果后直接调用 review_request(card="${existingCardId}", reply="...", result="...") 在原验收卡上原地更新（若有可交互 .html 原型/报告须附在 files，勿仅发截图替代），严禁另开第二张验收卡；不要让用户直接看到内部摘要。`
+      : ` 请核对结果：确认交付物或结论达到验收条件后，再用 review_request(${boundTodoId ? `todo="${boundTodoId}", ` : ''}...) 给用户收件箱发验收卡（若有可交互 .html 原型/报告须原样附在 files，勿用截图代替；若已有未结卡请传原 card="acc_xxx" 原地更新，严禁另开新卡）；不要让用户直接看到内部摘要。`
   } else if (
     ev.kind === 'turn_done'
     && details['outcome'] === 'done'
@@ -138,13 +157,28 @@ export function wakeForEvent(ev: ChiefEvent): EnqueueInput | undefined {
     const boundTodoId = typeof details['todoId'] === 'string' && details['todoId'].trim() !== ''
       ? details['todoId'].trim()
       : undefined
-    reviewHint = boundTodoId
-      ? `\n\n[收口提醒] 本次派单关联待办 ${boundTodoId}。核对执行结果无误后，若已产出交付物或达到验收条件，请立即调用 review_request(todo="${boundTodoId}", ...) 向收件箱发验收卡（附报告/文档/非源码文件；若该待办已有未结验收卡则传原 card="acc_xxx" 原地更新），严禁仅在聊天里口头交付或直接勾选待办。`
-      : '\n\n[收口提醒] 请核对本次执行结果：若已产出报告、文档、代码改动或明确结论需要向用户交付，必须调用 review_request 向收件箱发验收卡（附交付物；如有对应待办请绑定 todo="td_xxx"，有 todo_add 权限且漏建待办时可先补登记再绑定），严禁仅在聊天里口头交付；若仅为中间排查或纯只读查询则按需继续推进或简短汇报。'
+    const pendingCardId = typeof details['pendingCardId'] === 'string' && details['pendingCardId'].trim() !== ''
+      ? details['pendingCardId'].trim()
+      : undefined
+    const pendingCardTitle = typeof details['pendingCardTitle'] === 'string' && details['pendingCardTitle'].trim() !== ''
+      ? details['pendingCardTitle'].trim()
+      : undefined
+    const pendingCardKind = typeof details['pendingCardKind'] === 'string' ? details['pendingCardKind'] : 'acceptance'
+    if (pendingCardId) {
+      const titleTag = pendingCardTitle ? `（${pendingCardTitle}）` : ''
+      const todoTag = boundTodoId ? `，关联待办 ${boundTodoId}` : ''
+      reviewHint = pendingCardKind === 'blocker'
+        ? `\n\n[收口提醒] 本次派单关联未结阻塞卡 card="${pendingCardId}"${titleTag}。核对执行结果无误后，请直接调用 inbox_request(card="${pendingCardId}", reply="...", ...) 在原卡上回复更新，严禁另开新卡；若仍需继续执行则直接推进，严禁向原卡发纯进度占位回复。`
+        : `\n\n[收口提醒] 本次派单关联已有未结验收卡 card="${pendingCardId}"${titleTag}${todoTag}。核对执行结果无误后，若已达到交付/返工要求，请**直接调用 review_request(card="${pendingCardId}", reply="...", result="...", ...) 在原卡上回复并更新交付物（可交互 .html 原型/报告须原样附在 files，勿用截图替代），严禁另开第二张验收卡**，也严禁仅在聊天里口头交付或直接勾选待办；若仍需继续派单执行，则直接继续推进，严禁向原卡发「处理中/已派单」类进度占位回复。`
+    } else if (boundTodoId) {
+      reviewHint = `\n\n[收口提醒] 本次派单关联待办 ${boundTodoId}。核对执行结果无误后，若已产出交付物或达到验收条件，请立即调用 review_request(todo="${boundTodoId}", ...) 向收件箱发验收卡（附报告/文档/非源码文件；若产出可交互 .html 原型/演示/报告必须直接附在 files，勿仅发截图替代；若看板上该待办已有未结验收卡则传原 card="acc_xxx" 原地更新，严禁另开新卡），严禁仅在聊天里口头交付或直接勾选待办；若仅是中间排查步骤尚未完工，请继续推进、不要提前发验收卡。`
+    } else {
+      reviewHint = '\n\n[收口提醒] 请核对本次执行结果：若已产出报告、文档、可交互 HTML 原型、代码改动或明确结论达到交付条件，必须调用 review_request 向收件箱发验收卡（可交互 .html 须直接附在 files，勿用截图替代；先核对看板上是否已有未结原卡，若有必须传 card="acc_xxx" 原地更新、严禁另开新卡；新卡请附交付物并绑定对应待办 todo="td_xxx"，有 todo_add 权限且漏建待办时可先补登记再绑定），严禁仅在聊天里口头交付；若仅为中间排查、未完工步骤或纯只读查询，请不要提前发验收卡，按需继续推进或简短汇报。'
+    }
   }
   return {
     kind: ev.kind, priority, dedupeKey,
-    text: `${ev.summary}${reply}${reviewHint}`.slice(0, 24_000),
+    text: `${ev.summary}${reply}${deliverableNote}${reviewHint}`.slice(0, 24_000),
     payload: { eventId: ev.id, sessionId: ev.sessionId ?? null, deviceId: ev.deviceId ?? null, taskId: ev.taskId ?? null, ...details },
     ...(targetAgentId !== undefined ? { targetAgentId } : {}),
   }

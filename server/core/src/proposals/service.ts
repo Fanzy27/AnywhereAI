@@ -23,12 +23,13 @@ import {
   type EvidenceRef,
   type InboxCardKind,
   type InboxInputOption,
+  type NodeHello,
   type Proposal,
   type SideEffect,
 } from '@anywhereai/protocol'
 import type { Db, Tx } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
-import type { Hub } from '../hub/hub.ts'
+import { deviceIdentityKeys, type Hub } from '../hub/hub.ts'
 import type { ChiefEvents } from '../chief/events.ts'
 import {
   ACCEPTANCE_REPLY_TIMEOUT_DEFAULT_HOURS,
@@ -823,14 +824,19 @@ function normalizeSafeHttpUrl(raw: string): string | undefined {
   }
 }
 
-function normalizeFileLinks(raw: unknown, deviceNames?: ReadonlyMap<string, string>): AcceptanceFileLink[] {
+function normalizeFileLinks(
+  raw: unknown,
+  deviceNames?: ReadonlyMap<string, string>,
+  deviceRedirects?: ReadonlyMap<string, string>,
+): AcceptanceFileLink[] {
   if (!Array.isArray(raw)) return []
   const out: AcceptanceFileLink[] = []
   const seen = new Set<string>()
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue
     const o = item as Record<string, unknown>
-    const rawDeviceId = typeof o['deviceId'] === 'string' ? o['deviceId'].trim().slice(0, 120) : ''
+    const storedDeviceId = typeof o['deviceId'] === 'string' ? o['deviceId'].trim().slice(0, 120) : ''
+    const rawDeviceId = storedDeviceId ? (deviceRedirects?.get(storedDeviceId) ?? storedDeviceId) : ''
     const rawPath = typeof o['path'] === 'string' ? o['path'].trim().slice(0, 4_000) : ''
     const hasDevice = Boolean(rawDeviceId && isValidDeviceFilePath(rawPath))
     const attachmentId = typeof o['attachmentId'] === 'string' && o['attachmentId'].trim() !== '' ? o['attachmentId'].trim().slice(0, 120) : undefined
@@ -838,7 +844,7 @@ function normalizeFileLinks(raw: unknown, deviceNames?: ReadonlyMap<string, stri
     const key = hasDevice ? `dev:${rawDeviceId}\u0000${rawPath}` : `att:${attachmentId!}`
     if (seen.has(key)) continue
     seen.add(key)
-    const liveName = hasDevice ? deviceNames?.get(rawDeviceId) : undefined
+    const liveName = hasDevice ? (deviceNames?.get(rawDeviceId) ?? deviceNames?.get(storedDeviceId)) : undefined
     const storedName = typeof o['deviceName'] === 'string' && o['deviceName'].trim() !== '' ? o['deviceName'].trim().slice(0, 200) : undefined
     const deviceName = hasDevice ? (liveName && liveName.trim() !== '' ? liveName.trim().slice(0, 200) : storedName) : undefined
     const name = typeof o['name'] === 'string' && o['name'].trim() !== '' ? o['name'].trim().slice(0, 500) : undefined
@@ -891,14 +897,19 @@ function normalizeUrlLinks(raw: unknown): AcceptanceUrlLink[] {
   return out
 }
 
-function normalizeImages(raw: unknown, deviceNames?: ReadonlyMap<string, string>): AcceptanceImage[] {
+function normalizeImages(
+  raw: unknown,
+  deviceNames?: ReadonlyMap<string, string>,
+  deviceRedirects?: ReadonlyMap<string, string>,
+): AcceptanceImage[] {
   if (!Array.isArray(raw)) return []
   const out: AcceptanceImage[] = []
   const seen = new Set<string>()
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue
     const o = item as Record<string, unknown>
-    const deviceId = typeof o['deviceId'] === 'string' && o['deviceId'].trim() !== '' ? o['deviceId'].trim().slice(0, 120) : undefined
+    const storedDeviceId = typeof o['deviceId'] === 'string' && o['deviceId'].trim() !== '' ? o['deviceId'].trim().slice(0, 120) : undefined
+    const deviceId = storedDeviceId ? (deviceRedirects?.get(storedDeviceId) ?? storedDeviceId) : undefined
     const rawPath = typeof o['path'] === 'string' ? o['path'].trim().slice(0, 4_000) : ''
     const path = rawPath && isValidDeviceFilePath(rawPath) ? rawPath : undefined
     const attachmentId = typeof o['attachmentId'] === 'string' && o['attachmentId'].trim() !== '' ? o['attachmentId'].trim().slice(0, 120) : undefined
@@ -908,7 +919,7 @@ function normalizeImages(raw: unknown, deviceNames?: ReadonlyMap<string, string>
     const key = hasDevice ? `dev:${deviceId!}\u0000${path!}` : attachmentId ? `att:${attachmentId}` : `url:${url!}`
     if (seen.has(key)) continue
     seen.add(key)
-    const liveName = hasDevice && deviceId ? deviceNames?.get(deviceId) : undefined
+    const liveName = hasDevice && deviceId ? (deviceNames?.get(deviceId) ?? (storedDeviceId ? deviceNames?.get(storedDeviceId) : undefined)) : undefined
     const storedName = typeof o['deviceName'] === 'string' && o['deviceName'].trim() !== '' ? o['deviceName'].trim().slice(0, 200) : undefined
     const deviceName = hasDevice ? (liveName && liveName.trim() !== '' ? liveName.trim().slice(0, 200) : storedName) : undefined
     const title = typeof o['title'] === 'string' && o['title'].trim() !== '' ? o['title'].trim().slice(0, 200) : undefined
@@ -928,7 +939,10 @@ function normalizeImages(raw: unknown, deviceNames?: ReadonlyMap<string, string>
   return out
 }
 
-async function resolveDeviceNamesForAcceptances(db: Db, rows: readonly AcceptanceRow[]): Promise<Map<string, string>> {
+async function resolveDevicesForAcceptances(
+  db: Db,
+  rows: readonly AcceptanceRow[],
+): Promise<{ names: Map<string, string>; redirects: Map<string, string> }> {
   const ids = new Set<string>()
   for (const r of rows) {
     for (const arr of [r.files, r.images]) {
@@ -941,16 +955,49 @@ async function resolveDeviceNamesForAcceptances(db: Db, rows: readonly Acceptanc
       }
     }
   }
-  const map = new Map<string, string>()
-  if (ids.size === 0) return map
-  const res = await db.query<{ id: string; name: string }>(`SELECT id, name FROM devices WHERE id = ANY($1::text[])`, [[...ids]])
+  const names = new Map<string, string>()
+  const redirects = new Map<string, string>()
+  if (ids.size === 0) return { names, redirects }
+  const res = await db.query<{ id: string; name: string; revoked_at: number | string | null; node_hello: NodeHello | null }>(
+    `SELECT id, name, revoked_at, node_hello FROM devices WHERE id = ANY($1::text[])`,
+    [[...ids]],
+  )
+  const revokedWithHello: Array<{ id: string; node: NodeHello }> = []
   for (const d of res.rows) {
-    if (d.name && d.name.trim() !== '') map.set(d.id, d.name.trim())
+    if (d.name && d.name.trim() !== '') names.set(d.id, d.name.trim())
+    if (d.revoked_at !== null && d.node_hello) revokedWithHello.push({ id: d.id, node: d.node_hello })
   }
-  return map
+  if (revokedWithHello.length > 0) {
+    const activeRows = (await db.query<{ id: string; name: string; node_hello: NodeHello | null }>(
+      `SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL AND node_hello IS NOT NULL ORDER BY created_at DESC, id DESC`,
+    )).rows
+    for (const old of revokedWithHello) {
+      const oldKeys = deviceIdentityKeys(old.node)
+      if (oldKeys.length === 0) continue
+      const oldKeySet = new Set(oldKeys)
+      const oldIsSuper = Array.isArray(old.node.agents) && old.node.agents.some((a) => a && a.kind === 'super')
+      const successor = activeRows.find((cand) => {
+        if (!cand.node_hello) return false
+        const candIsSuper = Array.isArray(cand.node_hello.agents) && cand.node_hello.agents.some((a) => a && a.kind === 'super')
+        if (candIsSuper !== oldIsSuper) return false
+        return deviceIdentityKeys(cand.node_hello).some((k) => oldKeySet.has(k))
+      })
+      if (successor) {
+        redirects.set(old.id, successor.id)
+        if (successor.name && successor.name.trim() !== '') {
+          names.set(successor.id, successor.name.trim())
+        }
+      }
+    }
+  }
+  return { names, redirects }
 }
 
-export function acceptanceView(r: AcceptanceRow, deviceNames?: ReadonlyMap<string, string>): Acceptance {
+export function acceptanceView(
+  r: AcceptanceRow,
+  deviceNames?: ReadonlyMap<string, string>,
+  deviceRedirects?: ReadonlyMap<string, string>,
+): Acceptance {
   const cardKind: InboxCardKind = r.card_kind === 'blocker' ? 'blocker' : 'acceptance'
   const blockerKind: BlockerKind | undefined =
     r.blocker_kind === 'credential' || r.blocker_kind === 'permission' || r.blocker_kind === 'decision' || r.blocker_kind === 'input'
@@ -970,9 +1017,9 @@ export function acceptanceView(r: AcceptanceRow, deviceNames?: ReadonlyMap<strin
     ? (r.sess_title && r.sess_title.trim() !== '' ? r.sess_title.trim() : undefined)
     : undefined
   const docs = normalizeDocLinks(r.docs)
-  const files = normalizeFileLinks(r.files, deviceNames)
+  const files = normalizeFileLinks(r.files, deviceNames, deviceRedirects)
   const links = normalizeUrlLinks(r.links)
-  const images = normalizeImages(r.images, deviceNames)
+  const images = normalizeImages(r.images, deviceNames, deviceRedirects)
   const todos = normalizeTodoLinks(r.linked_todos)
   const completedTodos = normalizeCompletedTodos(r.completed_todos)
   const ownerAgentId = r.owner_agent_id ?? r.prop_target?.botAgentId ?? undefined
@@ -1059,8 +1106,8 @@ const ACCEPTANCE_SELECT = `
 export async function getAcceptanceView(db: Db, id: string): Promise<Acceptance | undefined> {
   const row = (await db.query<AcceptanceRow>(`${ACCEPTANCE_SELECT} WHERE a.id = $1`, [id])).rows[0]
   if (!row) return undefined
-  const names = await resolveDeviceNamesForAcceptances(db, [row])
-  return acceptanceView(row, names)
+  const { names, redirects } = await resolveDevicesForAcceptances(db, [row])
+  return acceptanceView(row, names, redirects)
 }
 
 export interface CreateAcceptanceInput {
@@ -1108,11 +1155,243 @@ function normalizeAcceptanceDocPath(raw: string): string {
   return sanitizeVaultDocPath(raw) ?? ''
 }
 
-async function lockAcceptanceTodos(tx: Tx, todos: AcceptanceTodoLink[]): Promise<void> {
-  const keys = [...new Set(todos.map((t) => `${normalizeAcceptanceDocPath(t.docPath)}#${t.todoId}`))].sort()
-  for (const key of keys) {
-    await tx.query(`SELECT pg_advisory_xact_lock(hashtext('acc_todo:' || $1)::bigint)`, [key])
+const PROGRESS_SUBSTANTIVE_RE = /(已完成|已改完|已修改|已补齐|已补全|已修复|已解决|已落地|已更新(文档|报告|代码|指标|结论)|已写入|压测结果|实测结果|实测数据|测得|测试通过|单测通过|回归通过|全部通过|结论如下|结论是|核心结论|原因是|根因是|排查结果|答案是|具体如下|报告见|见文档|P99|RPS|QPS|吞吐[：:\s]*\d|延迟[：:\s]*\d|\b(completed|finished|fixed|resolved|verified|passed|benchmark results?|conclusion|root cause|answer is|latency)\b)/i
+const PROGRESS_PURE_ACK_RE = /^(收到|好的|好哒|明白|了解|知道了|好嘞|行|没问题|遵命|ok|okay|got it|noted|ack|acknowledged|roger|sure|will do|on it)[，,。.！!~～\s]*((我|这边)?(马上|立刻|现在|这就|先|稍后)?(去|来)?(安排|去)?(看|查|处理|跟进|安排|执行|核对|确认|排查|处理一下|看看|改一下|跑一下)|(i'?ll\s+)?(will do|on it|working on it|handling it|looking into it|check(ing)? it|take a look))?[，,。.！!~～\s]*$/i
+const PROGRESS_DISPATCH_PLACEHOLDER_RE = /(已派发|已派给|已派出|已安排|已下达|已转发|已交给|已交由|已分配给|已让.{1,24}(执行|处理|补跑|修改|排查|重跑|跟进|跑|改)|正在(处理|排查|执行|跑|补跑|修改|核查|分析|跟进|推进)|处理中|执行中|排查中|补跑中|推进中|仍在跑|已在跑|跑完后|完成后|等(结果|执行|回执|压测|跑完|完成)(回来|回传)?后|稍后(再)?(更新|回复|补)|有(新)?结果(后|再)(更新|同步|告知|补)|验收卡保持待验收|仍在原验收卡上跟您确认|\b(dispatched|delegated to|assigned to|sent to|working on it|in progress|currently running|will update (once|when|after))\b)/i
+const USER_QUESTION_INTENT_RE = /(请确认|请提供|请选择|请问|需要你|你希望|你想|是否需要|能否提供|选哪|哪一个|哪项|\b(which|could you|please confirm|please provide|please choose|would you like)\b)/i
+
+/**
+ * Detect pure acknowledgement or "just dispatched / in-progress, will update later" placeholder replies
+ * that add zero new deliverables, conclusions, or blocking user questions — posting these onto a pending
+ * inbox card silently flips `waiting_agent` back to `needs_user` ("已回复") and misleads the user.
+ */
+export function classifyProgressOnlyCardReply(text: string): { isProgressOnly: boolean; matched?: 'empty' | 'pure_ack' | 'dispatch_or_progress_placeholder' } {
+  const clean = text.replace(/\s+/g, ' ').trim()
+  if (!clean) return { isProgressOnly: true, matched: 'empty' }
+  if (clean.length <= 48 && PROGRESS_PURE_ACK_RE.test(clean)) {
+    return { isProgressOnly: true, matched: 'pure_ack' }
   }
+  if (PROGRESS_DISPATCH_PLACEHOLDER_RE.test(clean) && !PROGRESS_SUBSTANTIVE_RE.test(clean)) {
+    const hasQuestion = (clean.includes('?') || clean.includes('？')) && USER_QUESTION_INTENT_RE.test(clean)
+    if (!hasQuestion) {
+      return { isProgressOnly: true, matched: 'dispatch_or_progress_placeholder' }
+    }
+  }
+  return { isProgressOnly: false }
+}
+
+/** Detect a premature new-card result that only states a task was dispatched / is still running. */
+export function isPrematureInFlightResult(text: string): boolean {
+  const res = classifyProgressOnlyCardReply(text)
+  return res.isProgressOnly
+}
+
+function normalizeTitleForOverlap(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/^待验收[:：\s-]*/i, '')
+    .replace(/[\s\-_—–·.,，。:：;；()（）[\]【】《》'"`!?！？/\\]+/g, '')
+}
+
+function titleOverlapScore(a: string, b: string): number {
+  const na = normalizeTitleForOverlap(a)
+  const nb = normalizeTitleForOverlap(b)
+  if (!na || !nb) return 0
+  if (na === nb) return 1
+  const shorter = na.length <= nb.length ? na : nb
+  const longer = na.length <= nb.length ? nb : na
+  if (shorter.length >= 4 && longer.includes(shorter)) return 1
+  if (na.length < 2 || nb.length < 2) return 0
+  const gramsA = new Map<string, number>()
+  for (let i = 0; i < na.length - 1; i++) {
+    const g = na.slice(i, i + 2)
+    gramsA.set(g, (gramsA.get(g) ?? 0) + 1)
+  }
+  let inter = 0
+  for (let i = 0; i < nb.length - 1; i++) {
+    const g = nb.slice(i, i + 2)
+    const cnt = gramsA.get(g) ?? 0
+    if (cnt > 0) {
+      inter++
+      gramsA.set(g, cnt - 1)
+    }
+  }
+  return (2 * inter) / ((na.length - 1) + (nb.length - 1))
+}
+
+export interface InFlightDispatchHit {
+  actor: string
+  requestId: string
+  sessionId: string
+  agentId: string
+  taskId: string | null
+  projectId: string | null
+  createdAt: number
+  matchKind: 'session' | 'task' | 'todo' | 'actor_project'
+}
+
+/**
+ * Find active in-flight execution dispatches (`agent_dispatch_receipts` not yet completed/suppressed)
+ * matching a card's scope (`sessionId`, `taskId`, `todoIds`, or optionally same `actor` + `projectId` since `sinceMs`).
+ */
+export async function findActiveInFlightDispatchesForCard(
+  q: Pick<Db, 'query'>,
+  opts: {
+    sessionId?: string | null | undefined
+    taskId?: string | null | undefined
+    todoIds?: readonly string[] | undefined
+    actor?: string | null | undefined
+    projectId?: string | null | undefined
+    sinceMs?: number | null | undefined
+    includeActorProjectScope?: boolean | undefined
+  },
+): Promise<InFlightDispatchHit[]> {
+  const todoIds = [...new Set((opts.todoIds ?? []).map((t) => t.trim()).filter(Boolean))]
+  const since = typeof opts.sinceMs === 'number' && Number.isFinite(opts.sinceMs) ? opts.sinceMs : null
+  const clauses: string[] = []
+  const params: unknown[] = []
+  const addParam = (v: unknown): string => {
+    params.push(v)
+    return `$${String(params.length)}`
+  }
+  const sinceCond = since !== null ? ` AND r.created_at >= ${addParam(since)}` : ''
+
+  const sessionParam = opts.sessionId ? addParam(opts.sessionId) : null
+  if (sessionParam) clauses.push(`r.session_id = ${sessionParam}`)
+
+  const taskParam = opts.taskId ? addParam(opts.taskId) : null
+  if (taskParam) clauses.push(`r.task_id = ${taskParam}`)
+
+  const todoParam = todoIds.length > 0 ? addParam(todoIds) : null
+  if (todoParam) {
+    clauses.push(`EXISTS (SELECT 1 FROM message_ledger l WHERE l.id = r.intent_id AND l.details->>'todo_id' = ANY(${todoParam}::text[]))`)
+  }
+
+  let actorParam: string | null = null
+  let projectParam: string | null = null
+  if (opts.includeActorProjectScope === true && opts.actor && since !== null) {
+    actorParam = addParam(opts.actor)
+    if (opts.projectId) {
+      projectParam = addParam(opts.projectId)
+      clauses.push(`(r.actor = ${actorParam} AND r.project_id = ${projectParam})`)
+    } else {
+      clauses.push(`(r.actor = ${actorParam} AND r.project_id IS NULL)`)
+    }
+  }
+
+  if (clauses.length === 0) return []
+
+  const rows = (await q.query<{
+    actor: string
+    request_id: string
+    session_id: string
+    agent_id: string
+    task_id: string | null
+    project_id: string | null
+    created_at: number
+    matched_todo: boolean
+  }>(
+    `SELECT r.actor, r.request_id, r.session_id, r.agent_id, r.task_id, r.project_id, r.created_at,
+            ${todoParam ? `EXISTS (SELECT 1 FROM message_ledger l WHERE l.id = r.intent_id AND l.details->>'todo_id' = ANY(${todoParam}::text[]))` : 'false'} AS matched_todo
+       FROM agent_dispatch_receipts r
+      WHERE r.completed_at IS NULL
+        AND r.suppressed_at IS NULL${sinceCond}
+        AND (${clauses.join(' OR ')})
+      ORDER BY r.created_at DESC
+      LIMIT 5`,
+    params,
+  )).rows
+
+  return rows.map((r) => {
+    const matchKind: InFlightDispatchHit['matchKind'] =
+      opts.sessionId && r.session_id === opts.sessionId
+        ? 'session'
+        : opts.taskId && r.task_id === opts.taskId
+          ? 'task'
+          : r.matched_todo
+            ? 'todo'
+            : 'actor_project'
+    return {
+      actor: r.actor,
+      requestId: r.request_id,
+      sessionId: r.session_id,
+      agentId: r.agent_id,
+      taskId: r.task_id,
+      projectId: r.project_id,
+      createdAt: Number(r.created_at),
+      matchKind,
+    }
+  })
+}
+
+async function lockAcceptanceCreateKeys(
+  tx: Tx,
+  opts: {
+    todos: AcceptanceTodoLink[]
+    taskId?: string | null | undefined
+    sessionId?: string | null | undefined
+    ownerAgentId?: string | null | undefined
+    projectId?: string | null | undefined
+  },
+): Promise<void> {
+  const keys = new Set<string>()
+  for (const t of opts.todos) {
+    keys.add(`acc_todo:${normalizeAcceptanceDocPath(t.docPath)}#${t.todoId}`)
+  }
+  if (opts.taskId) keys.add(`acc_task:${opts.taskId}`)
+  if (opts.sessionId) keys.add(`acc_session:${opts.sessionId}`)
+  keys.add(`acc_owner:${opts.ownerAgentId ?? 'chief'}:${opts.projectId ?? 'global'}`)
+  for (const key of [...keys].sort()) {
+    await tx.query(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, [key])
+  }
+}
+
+async function lockAcceptanceTodos(tx: Tx, todos: AcceptanceTodoLink[]): Promise<void> {
+  const keys = [...new Set(todos.map((t) => `acc_todo:${normalizeAcceptanceDocPath(t.docPath)}#${t.todoId}`))].sort()
+  for (const key of keys) {
+    await tx.query(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, [key])
+  }
+}
+
+function throwPendingScopeAcceptanceConflict(
+  reason: 'task_already_has_pending_acceptance' | 'session_already_has_pending_acceptance' | 'waiting_card_requires_inplace_reply',
+  existing: {
+    id: string
+    title: string | null
+    owner_agent_id: string | null
+    owner_name: string | null
+    project_id: string | null
+    turn_state?: string | null
+  },
+  extra: Record<string, unknown>,
+  caller?: { ownerAgentId?: string | null | undefined; isProjectBot?: boolean | undefined },
+): never {
+  const titlePart = existing.title ? `（${existing.title}）` : ''
+  const ownerLabel = existing.owner_name?.trim() || existing.owner_agent_id || '其他发起方'
+  const blockedByForeignOwner = caller?.isProjectBot === true && existing.owner_agent_id !== (caller.ownerAgentId ?? null)
+  const scopeDesc = reason === 'task_already_has_pending_acceptance'
+    ? '该任务'
+    : reason === 'session_already_has_pending_acceptance'
+      ? '该执行会话'
+      : '同一事项（已有等待回复的原验收卡）'
+  const message = blockedByForeignOwner
+    ? `${scopeDesc}已有由 ${ownerLabel} 发起的未结验收卡 "${existing.id}"${titlePart}，不能新开第二张卡。`
+    : `${scopeDesc}已有未结验收卡 "${existing.id}"${titlePart}，严禁为同一事项另开第二张验收卡，请在原卡上回复更新。`
+  const hint = blockedByForeignOwner
+    ? `请勿另开第二张验收卡；该未结卡 "${existing.id}" 由 ${ownerLabel} 发起，请由原发起方调用 review_request(card="${existing.id}", reply="...") 原地更新，或待用户结单后再发新卡。`
+    : `请直接调用 review_request(card="${existing.id}", reply="<最新实质回复/更新>", result="<最新交付摘要>") 在原卡上原地更新，严禁另开新卡。`
+  throw new ProtocolError('E_CONFLICT', message, {
+    reason,
+    existing_card_id: existing.id,
+    existing_card_title: existing.title,
+    existing_owner_agent_id: existing.owner_agent_id,
+    existing_owner_name: existing.owner_name,
+    existing_project_id: existing.project_id,
+    ...(existing.turn_state ? { existing_turn_state: existing.turn_state } : {}),
+    can_update_existing: !blockedByForeignOwner,
+    ...extra,
+    hint,
+  })
 }
 
 /** Find existing pending acceptance cards that already bind any of `todos` (excluding `excludeAcceptanceId` if given). */
@@ -1290,19 +1569,95 @@ export async function createAcceptance(
 
   let insertedId: string | undefined
   let replayedId: string | undefined
-  if (cardKind === 'acceptance' && todos.length > 0) {
+  if (cardKind === 'acceptance') {
     const txRes = await db.tx(async (tx) => {
-      await lockAcceptanceTodos(tx, todos)
+      await lockAcceptanceCreateKeys(tx, {
+        todos,
+        taskId: input.taskId ?? null,
+        sessionId: input.sessionId ?? null,
+        ownerAgentId: input.ownerAgentId ?? null,
+        projectId: input.projectId ?? null,
+      })
       if (idemp !== null) {
         const existing = (await tx.query<{ id: string }>(`SELECT id FROM acceptances WHERE idempotency_key = $1`, [idemp])).rows[0]
         if (existing) return { insertedId: undefined, replayedId: existing.id }
       }
-      const conflicts = await findPendingTodoAcceptanceConflicts(tx, todos)
-      if (conflicts.length > 0) {
-        throwPendingTodoAcceptanceConflict(conflicts, {
-          ownerAgentId: input.ownerAgentId ?? null,
-          isProjectBot: opts?.isProjectBot === true,
+      const caller = {
+        ownerAgentId: input.ownerAgentId ?? null,
+        isProjectBot: opts?.isProjectBot === true,
+      }
+      // 1) Todo 1-to-1 invariant (cross-role)
+      if (todos.length > 0) {
+        const conflicts = await findPendingTodoAcceptanceConflicts(tx, todos)
+        if (conflicts.length > 0) {
+          throwPendingTodoAcceptanceConflict(conflicts, caller)
+        }
+      }
+      // 2) Task 1-to-1 invariant (same tk_* cannot hold 2 pending acceptance cards)
+      if (input.taskId) {
+        const taskConflict = (await tx.query<{
+          id: string; title: string | null; owner_agent_id: string | null; owner_name: string | null; project_id: string | null; turn_state: string | null
+        }>(
+          `SELECT id, title, owner_agent_id, owner_name, project_id, turn_state
+             FROM acceptances
+            WHERE status = 'pending' AND card_kind = 'acceptance' AND task_id = $1
+            ORDER BY created_at ASC, id ASC LIMIT 1`,
+          [input.taskId],
+        )).rows[0]
+        if (taskConflict) {
+          throwPendingScopeAcceptanceConflict('task_already_has_pending_acceptance', taskConflict, { task_id: input.taskId }, caller)
+        }
+      }
+      // 3) Session pending-card guard (closes bypass where Bot omits `todo` when following up on the same session)
+      if (input.sessionId) {
+        const sessCards = (await tx.query<{
+          id: string; title: string | null; owner_agent_id: string | null; owner_name: string | null; project_id: string | null; turn_state: string | null; linked_todos: unknown
+        }>(
+          `SELECT id, title, owner_agent_id, owner_name, project_id, turn_state, linked_todos
+             FROM acceptances
+            WHERE status = 'pending' AND card_kind = 'acceptance' AND session_id = $1
+            ORDER BY (turn_state IN ('waiting_agent', 'stale_no_reply')) DESC, created_at ASC, id ASC`,
+          [input.sessionId],
+        )).rows
+        const sessConflict = sessCards.find((r) => {
+          const waitingOnAgent = r.turn_state === 'waiting_agent' || r.turn_state === 'stale_no_reply'
+          if (waitingOnAgent) return true
+          const existingTodos = normalizeTodoLinks(r.linked_todos)
+          // Allow two concurrent cards on the same long-lived session ONLY if both explicitly bind disjoint todos.
+          return existingTodos.length === 0 || todos.length === 0
         })
+        if (sessConflict) {
+          throwPendingScopeAcceptanceConflict('session_already_has_pending_acceptance', sessConflict, { session_id: input.sessionId }, caller)
+        }
+      }
+      // 4) Waiting-agent overlap guard (closes bypass where Bot omits card, todo, session, AND task while replying to a waiting card)
+      if (todos.length === 0 && !input.sessionId && !input.taskId) {
+        const waitingCards = (await tx.query<{
+          id: string; title: string | null; owner_agent_id: string | null; owner_name: string | null; project_id: string | null; turn_state: string | null; files: unknown
+        }>(
+          `SELECT id, title, owner_agent_id, owner_name, project_id, turn_state, files
+             FROM acceptances
+            WHERE status = 'pending'
+              AND card_kind = 'acceptance'
+              AND turn_state IN ('waiting_agent', 'stale_no_reply')
+              AND owner_agent_id IS NOT DISTINCT FROM $1
+              AND project_id IS NOT DISTINCT FROM $2
+            ORDER BY updated_at DESC, id ASC
+            LIMIT 10`,
+          [input.ownerAgentId ?? null, input.projectId ?? null],
+        )).rows
+        const newFilePaths = new Set(files.map((f) => f.path).filter((p): p is string => typeof p === 'string' && p !== ''))
+        const overlapConflict = waitingCards.find((r) => {
+          if (r.title && titleOverlapScore(r.title, title) >= 0.35) return true
+          if (newFilePaths.size > 0) {
+            const existingFiles = normalizeFileLinks(r.files)
+            if (existingFiles.some((f) => typeof f.path === 'string' && newFilePaths.has(f.path))) return true
+          }
+          return false
+        })
+        if (overlapConflict) {
+          throwPendingScopeAcceptanceConflict('waiting_card_requires_inplace_reply', overlapConflict, {}, caller)
+        }
       }
       const r = await tx.query<{ id: string }>(insertSql, insertParams)
       return { insertedId: r.rows[0]?.id, replayedId: undefined }
@@ -1507,6 +1862,13 @@ export async function sweepAcceptances(deps: DispatchDeps, now = Date.now()): Pr
         ownerName = `${proj.name} 管家`
       }
     }
+    if (p.task_id) {
+      const existingForTask = (await deps.db.query<{ id: string }>(
+        `SELECT id FROM acceptances WHERE task_id = $1 AND status = 'pending' AND card_kind = 'acceptance' LIMIT 1`,
+        [p.task_id],
+      )).rows[0]
+      if (existingForTask) continue
+    }
     const accId = newId('acc')
     const r = await deps.db.query(
       `INSERT INTO acceptances(
@@ -1658,10 +2020,10 @@ export async function enqueueAcceptanceActionWake(
         ? `[用户在收件箱取消了阻塞请求 · card=${acc.id}]`
         : `[用户在收件箱回复了阻塞请求 · card=${acc.id}]`
     : action === 'accept'
-      ? `[用户在收件箱验收通过 · acceptance=${acc.id}]`
+      ? `[用户在收件箱验收通过 · card=${acc.id}]`
       : action === 'reject'
-        ? `[用户在收件箱驳回了验收 · acceptance=${acc.id}]`
-        : `[用户在收件箱回复了待验收事项 · acceptance=${acc.id}]`
+        ? `[用户在收件箱驳回了验收 · card=${acc.id}]`
+        : `[用户在收件箱回复了待验收事项 · card=${acc.id}]`
   const actionLabel = isBlocker
     ? action === 'accept'
       ? '已处理 / 已提交回复（可继续执行）'
@@ -1727,7 +2089,11 @@ export async function enqueueAcceptanceActionWake(
       lines.push('用户暂不处理该阻塞请求，请暂停依赖此条件的步骤并向用户简短确认后续安排。')
     } else {
       lines.push(`用户追问/回复：${replyContent}`)
-      lines.push(`请直接解答用户的疑问，并调用 inbox_request(card="${acc.id}", reply="你的回复", ...) 更新原卡片内容，让用户在收件箱直接看到你的回应。`)
+      lines.push(
+        `【回复原阻塞卡的严格规则（card="${acc.id}"）】`
+        + `① 若你能直接回答用户疑问（无需派单等待执行），请调用 inbox_request(card="${acc.id}", reply="实质答复", ...) 原地更新原卡；`
+        + `② 若需派单执行/排查后再答复，请先派单，严禁在刚派单后调用 inbox_request 发「收到/已派发/正在处理」类纯进度回复（会把原卡从「等待处理」误翻成「已回复」并取消超时提醒）；请保持原卡等待态直接结束本轮，待执行完成后再携真实结果传 card="${acc.id}" 原地更新，严禁另开新卡。`,
+      )
     }
   } else if (action === 'accept') {
     if (opts.completedTodos && opts.completedTodos.length > 0) {
@@ -1740,7 +2106,11 @@ export async function enqueueAcceptanceActionWake(
     lines.push('请根据用户驳回意见及时回应并跟进返工、派单修复或向用户澄清；完成后可再次调用 review_request 发起新的验收卡（关联同一待办）。')
   } else {
     lines.push(`用户回复内容：${replyContent}`)
-    lines.push(`请针对用户的回复给出清晰回应，并务必调用 review_request(acceptance="${acc.id}", reply="你的回复", ...) 更新原验收卡内容与回复记录，让用户在收件箱直接收到你的回应。`)
+    lines.push(
+      `【处理用户回复的严格规则（原验收卡 card="${acc.id}"）】`
+      + `① 若能基于已有信息直接回答或澄清（无需派单返工），请调用 review_request(card="${acc.id}", reply="实质答复", ...) 原地更新原卡；`
+      + `② 若用户要求补改动、补跑测试、调整阈值或进一步执行，请直接派单推进，**严禁在刚派单后立即调用 review_request 向原卡发「收到/已派发/正在处理/跑完再更新」类纯进度回复**（这类回复会立刻把原卡状态从「等待处理」误翻回「已回复」误导用户，并销毁超时未回复提醒）；请保持原卡等待态直接结束本轮，待执行回执完成后再携真实新结果与交付物调用 review_request(card="${acc.id}", reply="...", result="...", ...) 原地更新原卡，**严禁为同一事项另开第二张验收卡**。`,
+    )
   }
 
   const dedupeKey = action === 'reply'
@@ -2060,8 +2430,8 @@ export async function listAcceptances(db: Db, f: { status?: string | undefined; 
   if (f.status !== undefined) { args.push(f.status); where = `WHERE a.status = $${String(args.length)}` }
   args.push(Math.min(Math.max(f.limit, 1), 100))
   const rows = (await db.query<AcceptanceRow>(`${ACCEPTANCE_SELECT} ${where} ORDER BY COALESCE(a.updated_at, a.created_at) DESC, a.created_at DESC LIMIT $${String(args.length)}`, args)).rows
-  const names = await resolveDeviceNamesForAcceptances(db, rows)
-  return rows.map((r) => acceptanceView(r, names))
+  const { names, redirects } = await resolveDevicesForAcceptances(db, rows)
+  return rows.map((r) => acceptanceView(r, names, redirects))
 }
 
 /** Decided delivery acceptances and agent-initiated blocker cards for the Inbox Completed archive. */
@@ -2074,7 +2444,7 @@ export async function listCompletedAcceptances(db: Db, limit = 50): Promise<Acce
       LIMIT $1`,
     [lim],
   )).rows
-  const names = await resolveDeviceNamesForAcceptances(db, rows)
-  return rows.map((r) => acceptanceView(r, names))
+  const { names, redirects } = await resolveDevicesForAcceptances(db, rows)
+  return rows.map((r) => acceptanceView(r, names, redirects))
 }
 

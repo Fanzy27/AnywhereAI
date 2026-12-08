@@ -24,6 +24,10 @@ export interface SessionRow {
   project_pin?: 'auto' | 'manual' | 'detached'
   working_mode?: WorkingMode | null
   background_tasks?: BackgroundTaskSummary[] | null
+  bot_id?: string | null
+  execution_mode?: 'server' | 'local' | null
+  executor_kind?: 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp' | 'custom' | null
+  rebound_at?: number | null
 }
 
 export function rowToMeta(r: SessionRow): SessionMeta {
@@ -50,6 +54,10 @@ export function rowToMeta(r: SessionRow): SessionMeta {
   if (Array.isArray(r.commands)) m.commands = r.commands
   if (r.working_mode === 'monitoring') m.workingMode = 'monitoring'
   if (Array.isArray(r.background_tasks) && r.background_tasks.length > 0) m.backgroundTasks = r.background_tasks
+  if (r.bot_id !== undefined && r.bot_id !== null) m.botId = r.bot_id
+  if (r.execution_mode === 'server' || r.execution_mode === 'local') m.executionMode = r.execution_mode
+  if (r.executor_kind) m.executorKind = r.executor_kind
+  if (typeof r.rebound_at === 'number' && r.rebound_at > 0) m.reboundAt = Number(r.rebound_at)
   return m
 }
 

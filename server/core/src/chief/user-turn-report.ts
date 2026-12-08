@@ -370,6 +370,10 @@ export function formatUserTurnReportText(input: {
   if (input.filesTouched && input.filesTouched.length > 0) {
     const shown = input.filesTouched.slice(0, 8)
     lines.push(`涉及文件：${shown.join('、')}${input.filesTouched.length > shown.length ? ` 等 ${String(input.filesTouched.length)} 个` : ''}`)
+    const htmlPaths = input.filesTouched.filter((p) => /\.html?$/i.test(p) && !/(?:^|[\\/])(?:node_modules|dist|test|tests)(?:[\\/]|$)/i.test(p)).slice(0, 4)
+    if (htmlPaths.length > 0) {
+      lines.push(`可交互 HTML 产物：${htmlPaths.join('、')}（若发收件箱验收卡请直接附在 review_request(files=[...])，勿仅发截图替代）`)
+    }
   } else if (input.reply === '(无文本回复)' && input.toolsUsed && Object.keys(input.toolsUsed).length > 0) {
     const tools = Object.entries(input.toolsUsed).slice(0, 6).map(([k, v]) => `${k}×${String(v)}`).join('、')
     lines.push(`回合工具调用：${tools}`)

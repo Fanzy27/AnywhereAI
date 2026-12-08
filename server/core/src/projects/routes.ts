@@ -73,6 +73,15 @@ export function registerProjectRoutes(app: FastifyInstance, d: ProjectRoutesDeps
     if (p.kind === 'token' && p.role !== 'client') {
       throw new ProtocolError('E_FORBIDDEN', 'a client, agent, or admin token is required')
     }
+    if (
+      p.kind === 'token' &&
+      p.agent === true &&
+      p.projectId === undefined &&
+      p.botKind !== 'chief' &&
+      (p.agentId !== undefined || p.botKind !== undefined)
+    ) {
+      throw new ProtocolError('E_FORBIDDEN', 'sub-bot token cannot access project board directly')
+    }
     return p
   }
 

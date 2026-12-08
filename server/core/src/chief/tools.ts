@@ -33,11 +33,13 @@ import { MessageLedger, ledgerText, type LedgerCtx } from './ledger.ts'
 import { TaskService, TERMINAL } from './tasks.ts'
 import type { ChiefEvents } from './events.ts'
 import {
+  extractTurnDeliverablePaths,
   finalizeSuppressedDispatchesAfterStop,
   restoreSuppressedDispatches,
   suppressDispatchesForStop,
   type SuppressReceiptsOwner,
 } from './receipts.ts'
+import { BLOCKED_ATTACHMENT_MIMES, normalizeMime } from '../attachments/store.ts'
 import {
   buildChiefBoard,
   buildMonitorSessionContext,
@@ -56,7 +58,14 @@ import { resolveReporterBot } from '../reports/runner.ts'
 import { loadStructure, vaultOverviewText, buildVaultOverview, pickTodoDoc, zoneOf } from '../extract/structure.ts'
 import { findSimilarDocs } from '../extract/dedupe.ts'
 import { completeWindow, windowEvents } from '../extract/windows.ts'
-import { createAcceptance, createProposal, updateAcceptance } from '../proposals/service.ts'
+import {
+  createAcceptance,
+  createProposal,
+  updateAcceptance,
+  classifyProgressOnlyCardReply,
+  isPrematureInFlightResult,
+  findActiveInFlightDispatchesForCard,
+} from '../proposals/service.ts'
 import { catalogOptions, resolveModelEffort } from '../proposals/model-select.ts'
 import {
   ProposalTarget, ProposalRisk, SideEffectKind, isSourceCodeFilePath, fileMimeTypeForPath,
@@ -84,7 +93,6 @@ import {
 
 import type { BrowserService } from '../browser/service.ts'
 export interface ToolDeps { hub: Hub; cfg: Config; digest: DigestService; ledger: MessageLedger; tasks: TaskService; events: ChiefEvents; browser: BrowserService; now?: () => number; tokenize?: ((t: string) => string) | undefined; flushWakes?: (() => Promise<void>) | undefined }
-export interface ToolCallMeta { callerBotId?: string | undefined }
 export interface ToolInfo { name: string; description: string; inputSchema: Record<string, unknown>; tier: 'none' | 'read' | 'act' }
 export type ToolOutcome = ({ ok: true } & Record<string, unknown>) | AgentToolError
 
@@ -142,8 +150,8 @@ const CandidateInputItem = z.object({
 /** Device tool tier -> the permission the Chief needs to call it (`never` tools are listed but can never run). */
 const requiredTier = (t: ToolDecl['tier']): PermissionTier | 'never' => (t === 'read' ? 'read' : t === 'never' ? 'never' : 'act')
 
-interface DevRow { id: string; name: string; node_hello: { agents?: AgentDecl[]; tools?: ToolDecl[] } | null }
-interface Ctx { actor: string; principal: Principal; tool: string; callerBotId?: string | undefined }
+interface DevRow { id: string; name: string; revoked_at?: number | string | null; node_hello: { agents?: AgentDecl[]; tools?: ToolDecl[] } | null }
+interface Ctx { actor: string; principal: Principal; tool: string }
 interface ProjectScope {
   projectId: string
   name: string
@@ -496,7 +504,7 @@ const CardFilesSchema = z.array(z.union([
     mime_type: z.string().trim().max(120).optional(),
     stage_to_hub: z.boolean().optional(),
   }).strict(),
-])).max(30).optional().describe('Deliverable/reference files on devices or Hub attachments (<=100 MiB; stage_to_hub=true caches a Hub copy; never source code)')
+])).max(30).optional().describe('Deliverable/reference files on devices or Hub attachments (<=100 MiB; stage_to_hub=true caches a Hub copy, including interactive .html prototypes/reports which render interactively in Inbox; never source code)')
 const CardLinksSchema = z.array(z.union([
   z.string().trim().min(1).max(4_000),
   z.object({ url: z.string().trim().min(1).max(4_000), title: z.string().trim().max(200).optional(), description: z.string().trim().max(500).optional() }).strict(),
@@ -512,7 +520,7 @@ const CardImagesSchema = z.array(z.union([
     caption: z.string().trim().max(500).optional(),
     mime_type: z.string().trim().max(120).optional(),
   }).strict(),
-])).max(20).optional().describe('Screenshots/images for inline preview (device+path, attachment_id, or url)')
+])).max(20).optional().describe('Static screenshots/images for inline preview (never substitute screenshots for an interactive .html deliverable—attach the .html in `files` instead)')
 
 export class ToolRouter {
   private readonly d: ToolDeps
@@ -590,29 +598,30 @@ export class ToolRouter {
           limit: z.number().int().min(1).max(100).default(15),
           cursor: z.number().int().min(0).optional(),
         }), (c, a) => this.sessionGrepCall(c, a), DRILLDOWN_CAP),
-      t('agent_send', 'Dispatch to existing or new session (QUEUE-ONLY; agent_stop to interrupt; use agent_ask for read-only questions). For deliverable tasks, call todo_add first and pass todo_id ("td_*", works with session="new" or existing ID). Check session_list(query=...) before session="new". Give goal, context, constraints, criteria ONLY (never prescribe implementation steps). Managed Projects need project_dispatch unless user named executor (bypass_project_bot_reason).', 'act',
+      t('agent_send', 'Dispatch to existing/new session (QUEUE-ONLY; agent_stop to interrupt; use agent_ask for read-only questions). Call todo_add first + pass todo_id for deliverable tasks (no_todo_reason for read-only/rework). Check session_list(query=...) before session="new". Never post a progress reply on a pending card right after dispatch—wait for receipt. Give goal/context/constraints/criteria only (never prescribe implementation steps). Managed Projects need project_dispatch.', 'act',
         z.object({
           ...Opt,
           ...ModelPick,
           session: z.string().min(1).max(200).optional().describe("Existing session id, or 'new'"),
-          message: z.string().min(1).max(20_000).optional().describe('Task prompt to send (required unless open_only=true or todo_id auto-prompt)'),
-          open_only: z.boolean().default(false).describe('If true, only open/resume/attach the session without delivering a prompt'),
-          open_mode: z.enum(['new', 'resume', 'attach']).optional().describe('Used with open_only=true or todo_id (auto-attach if session ID given)'),
-          engine_ref: z.string().max(500).optional().describe('Engine reference for open_mode=resume|attach'),
+          message: z.string().min(1).max(20_000).optional().describe('Task prompt (required unless open_only=true or todo_id auto-prompt)'),
+          open_only: z.boolean().default(false).describe('Only open/resume/attach without sending prompt'),
+          open_mode: z.enum(['new', 'resume', 'attach']).optional().describe('With open_only=true or todo_id'),
+          engine_ref: z.string().max(500).optional().describe('Engine ref for resume|attach'),
           cwd: z.string().min(1).max(4096).optional(),
           title: z.string().max(500).optional(),
           ...PermissionPick,
-          task: Id.optional().describe('Optional existing Core tk_* task ID only (never pass td_* or titles)'),
-          todo_id: z.string().min(1).max(100).optional().describe('Optional Vault td_* todo ID to launch & atomically bind to this session'),
-          doc_path: z.string().max(400).optional().describe('Optional Vault doc path hint when todo_id is set'),
+          task: Id.optional().describe('Existing Core tk_* task ID only'),
+          todo_id: z.string().min(1).max(100).optional().describe('Vault td_* todo ID (call todo_add first for deliverable tasks)'),
+          no_todo_reason: z.string().trim().min(1).max(300).optional().describe('Reason when omitting todo_id (read-only/rework)'),
+          doc_path: z.string().max(400).optional().describe('Optional Vault doc path hint'),
           when: z.enum(['after_turn', 'when_idle']).default('after_turn'),
-          reuse_sessions: z.array(Id).max(5).optional().describe('Historical session IDs whose exploration summaries should be attached to a new session'),
+          reuse_sessions: z.array(Id).max(5).optional().describe('Historical session IDs to attach'),
           auto_reuse_context: z.boolean().optional(),
           reply_to: z.enum(['chief', 'bot', 'user']).optional(),
           from_session: Id.optional(),
           ...OutboundAttachmentsPick,
           ...BypassProjectBotPick,
-          request_id: RequestId.optional().describe('Idempotency key (required when delivering a message)'),
+          request_id: RequestId.optional().describe('Idempotency key'),
         }), (c, a) => this.agentSendEntry(c, a)),
       t('agent_ask', 'Read-only side-channel question (旁路提问) to an existing/running session without interrupting or taking a write lease. Worker sessions refused. Always check `model_asked`/`mode_used`/`degraded`: when `model_asked === false` (`mode_used === "digest"`), only past turn digests were returned (in-flight work invisible)—disclose the degradation honestly and never present digest text as a live reply.', 'read',
         z.object({
@@ -639,30 +648,30 @@ export class ToolRouter {
         (c, a) => this.taskCancelCall(c, a)),
       t('session_archive', 'Archive a session (user-started sessions require inbox confirmation).', 'act',
         z.object({ session: Id, request_id: RequestId.optional() }), (c, a) => this.sessionArchive(c, a)),
-      t('review_request', 'REQUIRED to deliver substantive task results/artifacts or complete todos (NEVER chat-only). Updates MUST pass `card` (acc_*) + `reply` in place—NEVER open a second card before accept/reject. Bind `todo` (td_*) by default (todo_add first if missed; max 1 pending card/todo). Attach `docs`/`files`/`links`/`images`.', 'act',
+      t('review_request', 'REQUIRED ONLY AFTER substantive task completion (NEVER while dispatch is in-flight). Updates MUST pass `card` (acc_*) + substantive `reply`—NEVER pass `reply` without `card`, NEVER open a 2nd card before accept/reject, and NEVER post progress/dispatch stubs ("收到/已派单/处理中") onto a waiting card. Bind `todo` (td_*) by default (max 1 pending card per todo/session/task). Attach `docs`/`files`/`links`/`images` (always attach interactive `.html` prototypes/reports in `files` or Vault `docs` for interactive Inbox preview—never replace them with static screenshots).', 'act',
         z.object({
-          card: Id.optional().describe('Existing pending card ID (acc_*) — required for updates/replies in place'),
-          reply: z.string().trim().min(1).max(4_000).optional().describe('Conversational reply in the card thread'),
+          card: Id.optional().describe('Existing pending card ID (acc_*) — required with `reply` or updates'),
+          reply: z.string().trim().min(1).max(4_000).optional().describe('Substantive reply on existing card (requires `card`; no progress stubs)'),
           todo: z.union([
             Id,
             z.array(z.union([Id, z.object({ id: Id, doc_path: z.string().trim().min(1).max(400).optional() }).strict()])).max(20),
-          ]).optional().describe('Vault todo ID (td_*) or list (bind by default; max 1 pending card/todo; auto-done on accept)'),
-          title: z.string().trim().min(1).max(300).optional().describe('Plain-language title (required on new card)'),
-          context: z.string().trim().min(1).max(8_000).optional().describe('Background, goal, and what was done'),
-          criteria: z.array(z.string().trim().min(1).max(1_000)).max(30).optional().describe('Checkable acceptance criteria'),
-          result: z.string().trim().min(1).max(8_000).optional().describe('Delivery & verification summary (required on new card)'),
-          project: Id.optional().describe('Project ID or slug (auto-locked for Project Bots)'),
+          ]).optional().describe('Vault td_* todo ID(s) (auto-done on accept; max 1 pending card/todo)'),
+          title: z.string().trim().min(1).max(300).optional().describe('Plain title (required on new card)'),
+          context: z.string().trim().min(1).max(8_000).optional().describe('Background and goal'),
+          criteria: z.array(z.string().trim().min(1).max(1_000)).max(30).optional().describe('Acceptance criteria'),
+          result: z.string().trim().min(1).max(8_000).optional().describe('Completed delivery summary (required on new card; no in-flight stubs)'),
+          project: Id.optional().describe('Project ID or slug'),
           session: Id.optional().describe('Related session ID (ses_*)'),
-          device: Id.optional().describe('Default device ID for shorthand files/images'),
+          device: Id.optional().describe('Default device ID for files/images'),
           docs: CardDocsSchema,
           files: CardFilesSchema,
           links: CardLinksSchema,
           images: CardImagesSchema,
           evidence: z.array(z.union([z.number().int(), z.string().max(2_000)])).max(50).optional(),
-          task: Id.optional().describe('Optional existing Core tk_* task ID'),
+          task: Id.optional().describe('Optional Core tk_* task ID'),
           request_id: RequestId.optional(),
         }), (c, a) => this.reviewRequestEntry(c, a)),
-      t('inbox_request', 'Send a durable blocker / user-input card to the user inbox (missing credential/config, permission, decision, or input). NEVER write secret values into card text; set `sensitive: true` for masked user input. User submission automatically wakes you to resume. Pass `card` (acc_*) + `reply` to respond to follow-ups in place.', 'act',
+      t('inbox_request', 'Send a blocker/user-input card (credential/permission/decision/input; set `sensitive: true` for secrets). Updates MUST pass `card` (acc_*) + substantive `reply`—NEVER pass `reply` without `card` or post progress/dispatch stubs while work is running.', 'act',
         z.object({
           card: Id.optional().describe('Existing pending card ID (acc_*) to reply to / update in place'),
           kind: z.enum(['credential', 'permission', 'decision', 'input']).default('input'),
@@ -704,8 +713,8 @@ export class ToolRouter {
         z.object({}), (c) => this.board(c)),
       t('device_list', 'List accessible paired devices (Project Bots: bound + host) with online state, presence, agents, and declared tools (e.g. fs.list/read/write).', 'read',
         z.object({ ...Opt }), (c, a) => this.deviceList(c, a)),
-      t('device_call', 'Call a declared device tool (e.g. fs.list/read/write; prefer native tools locally). Project Bots omit device to target bound device.', 'act',
-        z.object({ device: Id.optional(), tool: z.string().min(1).max(100), args: z.record(z.string(), z.unknown()).optional(), request_id: RequestId.optional() }), (c, a) => this.deviceCall(c, a)),
+      t('device_call', 'Call a declared device tool (e.g. fs.list/read/write; fs.read supports optional offset + maxBytes for large files; prefer native tools locally). Project Bots omit device to target bound device.', 'act',
+        z.object({ device: Id.optional(), tool: z.string().min(1).max(100), args: z.record(z.string(), z.unknown()).optional(), request_id: RequestId.optional() }), (c, a) => this.deviceCall(c, a), DRILLDOWN_CAP),
 
       // ── information-source monitoring (监控员 bot + Anywhere assessment) ───────────────────────────────────
       // Both Super Agent and Monitor Bot read the local Vault with native read/glob/grep tools (Monitor Bot is strictly
@@ -1401,26 +1410,26 @@ export class ToolRouter {
     return { ...info, inputSchema: schema }
   }
 
-  private customSubordinateBotIdOf(principal: Principal, meta?: { callerBotId?: string }): string | undefined {
-    const isChiefOrAdmin = principal.kind === 'admin'
-      || (principal.kind === 'token' && principal.agentId === undefined && principal.projectId === undefined)
-    if (!isChiefOrAdmin) return undefined
-    const raw = typeof meta?.callerBotId === 'string' ? meta.callerBotId.trim() : ''
-    if (!raw || raw === 'chief') return undefined
-    return raw
+  /** Cryptographic custom/external subordinate bot identity derived strictly from the verified bearer token. */
+  private customSubordinateBotIdOf(principal: Principal): string | undefined {
+    if (principal.kind !== 'token' || principal.agent !== true) return undefined
+    if (principal.botKind === 'custom' || principal.botKind === 'external') {
+      return principal.agentId
+    }
+    return undefined
   }
 
   private callerAgentIdOf(c: Ctx): string | undefined {
     if (c.principal.kind === 'token' && c.principal.agentId !== undefined) return c.principal.agentId
-    return this.customSubordinateBotIdOf(c.principal, c)
+    return this.customSubordinateBotIdOf(c.principal)
   }
 
-  /** Tools visible to this caller (strict per-role whitelists):
-   * - Built-in Chief (no agentId, no subordinate callerBotId): `CHIEF_TOOL_SET` (25 tools; excludes worker-only tools).
-   * - Custom subordinate Bot (via `x-anywhere-bot-id`): `CUSTOM_BOT_DEFAULT_TOOL_SET` (11 tools + conditional `project_dispatch`).
+  /** Tools visible to this caller (strict per-role whitelists, bound cryptographically to bearer token):
+   * - Built-in Chief (`botKind === 'chief'` or admin): `CHIEF_TOOL_SET` (excludes worker-only tools).
+   * - Custom/External subordinate Bot (`botKind === 'custom' | 'external'`): `CUSTOM_BOT_DEFAULT_TOOL_SET` (11 tools + conditional `project_dispatch`).
    * - Bound Bot (Monitor / Reporter / Project Bot): explicit `agent_tool_policies` rows (fail closed). */
-  async listFor(principal: Principal, meta?: ToolCallMeta): Promise<ToolInfo[]> {
-    const customBotId = this.customSubordinateBotIdOf(principal, meta)
+  async listFor(principal: Principal): Promise<ToolInfo[]> {
+    const customBotId = this.customSubordinateBotIdOf(principal)
     if (customBotId !== undefined) {
       const supervisedProjects = await this.hub.botOrg?.supervisedProjectBotIds(customBotId).catch(() => []) ?? []
       return this.list()
@@ -1454,8 +1463,8 @@ export class ToolRouter {
       .map((info) => this.customizeToolForScope(info, scope))
   }
 
-  private async toolAllowed(principal: Principal, name: string, meta?: ToolCallMeta): Promise<boolean> {
-    const customBotId = this.customSubordinateBotIdOf(principal, meta)
+  private async toolAllowed(principal: Principal, name: string): Promise<boolean> {
+    const customBotId = this.customSubordinateBotIdOf(principal)
     if (customBotId !== undefined) {
       if (CUSTOM_BOT_DEFAULT_TOOL_SET.has(name)) return true
       if (name === 'project_dispatch') {
@@ -1475,11 +1484,11 @@ export class ToolRouter {
   }
 
   /** Run one tool call. Never throws: every failure is a structured error. */
-  async call(name: string, rawArgs: unknown, principal: Principal, meta?: ToolCallMeta): Promise<ToolOutcome> {
+  async call(name: string, rawArgs: unknown, principal: Principal): Promise<ToolOutcome> {
     const def = this.defs.find((x) => x.name === name)
     const actor = principal.kind === 'admin' ? 'admin' : principal.tokenId
     if (!def) return toToolError(new ProtocolError('E_UNSUPPORTED_METHOD', `unknown tool ${name}`))
-    const customBotId = this.customSubordinateBotIdOf(principal, meta)
+    const customBotId = this.customSubordinateBotIdOf(principal)
     if (principal.kind === 'token' && principal.projectId !== undefined) {
       if (!PROJECT_BOT_TOOL_SET.has(name)) {
         return toToolError(new ProtocolError('E_FORBIDDEN', `tool ${name} is forbidden for project bots`))
@@ -1489,21 +1498,18 @@ export class ToolRouter {
       } catch (e) {
         return toToolError(e)
       }
-      if (!(await this.toolAllowed(principal, name, meta))) {
+      if (!(await this.toolAllowed(principal, name))) {
         return toToolError(new ProtocolError('E_FORBIDDEN', `tool ${name} is not granted to this project bot`))
       }
     } else if (customBotId !== undefined) {
-      if (!(await this.toolAllowed(principal, name, meta))) {
+      if (!(await this.toolAllowed(principal, name))) {
         return toToolError(new ProtocolError('E_FORBIDDEN', `tool ${name} is restricted to Chief/admin callers`, { callerBotId: customBotId }))
       }
-    } else if (!(await this.toolAllowed(principal, name, meta))) {
+    } else if (!(await this.toolAllowed(principal, name))) {
       const isChiefCaller = principal.kind === 'token' && principal.agentId === undefined
       return toToolError(new ProtocolError(isChiefCaller ? 'E_FORBIDDEN' : 'E_TOOL_NOT_DECLARED', `tool ${name} is not granted to this ${isChiefCaller ? 'role' : 'bot'}`))
     }
-    const callerBotId = principal.kind === 'admin' || (principal.kind === 'token' && principal.agentId === undefined && principal.projectId === undefined)
-      ? meta?.callerBotId
-      : undefined
-    const ctx: Ctx = { actor, principal, tool: name, ...(callerBotId !== undefined ? { callerBotId } : {}) }
+    const ctx: Ctx = { actor, principal, tool: name }
     let status = 'ok'
     let target: string | null = null
     const startedAt = this.now()
@@ -1534,14 +1540,17 @@ export class ToolRouter {
       return toToolError(e)
     } finally {
       // per-call audit (actor, tool, outcome; never the message text)
-      await this.hub.auth.audit(principal, `chief.${name}`, target ? 'chief_target' : null, target, { status }).catch(() => undefined)
       const botAgentId = principal.kind === 'token' ? principal.agentId : undefined
-      const isProjectBot = principal.kind === 'token' && principal.projectId !== undefined
+      const botKind = principal.kind === 'token' ? principal.botKind : undefined
+      await this.hub.auth.audit(principal, `chief.${name}`, target ? 'chief_target' : null, target, { status, ...(botAgentId ? { agentId: botAgentId } : {}), ...(botKind ? { botKind } : {}) }).catch(() => undefined)
+      const isProjectBot = principal.kind === 'token' && (principal.projectId !== undefined || botKind === 'project')
       const actorKind = isProjectBot || customBotId !== undefined ? 'agent'
-        : botAgentId === undefined ? 'chief'
-          : botAgentId === this.d.cfg.AA_MONITOR_AGENT_ID ? 'monitor'
-            : botAgentId === this.d.cfg.AA_REPORTER_AGENT_ID ? 'reporter'
-              : 'chief'
+        : botKind === 'monitor' ? 'monitor'
+          : botKind === 'reporter' ? 'reporter'
+            : botAgentId === undefined ? 'chief'
+              : botAgentId === this.d.cfg.AA_MONITOR_AGENT_ID ? 'monitor'
+                : botAgentId === this.d.cfg.AA_REPORTER_AGENT_ID ? 'reporter'
+                  : 'chief'
       this.hub.analytics?.recordChiefToolCall({
         tool: name,
         actor,
@@ -1652,18 +1661,19 @@ export class ToolRouter {
     }
   }
 
-  private assertChiefOnly(principal: Principal, what: string, meta?: { callerBotId?: string }): void {
+  private assertChiefOnly(principal: Principal, what: string): void {
     if (
-      (principal.kind === 'token' && (principal.projectId !== undefined || principal.agentId !== undefined))
-      || this.customSubordinateBotIdOf(principal, meta) !== undefined
+      (principal.kind === 'token' && (principal.projectId !== undefined || principal.agentId !== undefined || (principal.botKind !== undefined && principal.botKind !== 'chief')))
+      || this.customSubordinateBotIdOf(principal) !== undefined
     ) {
       throw new ProtocolError('E_FORBIDDEN', `${what} is restricted to Chief/admin callers`)
     }
   }
 
-  /** True when the caller is a non-project bound bot (e.g. Monitor Bot, or any agent token outside Chief/Project Bot). */
+  /** True when the caller is a built-in worker bot (Monitor or Reporter). Never matches Custom/External/Project/Chief bots. */
   private isMonitorCaller(principal: Principal): boolean {
-    return principal.kind === 'token' && principal.agent === true && principal.projectId === undefined && principal.agentId !== undefined
+    if (principal.kind !== 'token' || principal.agent !== true || principal.projectId !== undefined || principal.agentId === undefined) return false
+    return principal.botKind === 'monitor' || principal.botKind === 'reporter' || principal.botKind === undefined
   }
 
   private async monitorExcludedAgents(principal?: Principal): Promise<string[]> {
@@ -2315,7 +2325,7 @@ export class ToolRouter {
     return (await this.hub.db.query<DevRow>(`SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at, id`)).rows
   }
   private async deviceOf(id: string | null): Promise<DevRow | undefined> {
-    return id ? (await this.hub.db.query<DevRow>(`SELECT id, name, node_hello FROM devices WHERE id=$1`, [id])).rows[0] : undefined
+    return id ? (await this.hub.db.query<DevRow>(`SELECT id, name, revoked_at, node_hello FROM devices WHERE id=$1`, [id])).rows[0] : undefined
   }
   private receipt(d: DevRow | undefined, id: string | null): JsonValue { return DEVICE_RECEIPT(id, d?.name, id ? this.hub.isOnline(id) : false) }
 
@@ -2981,8 +2991,8 @@ export class ToolRouter {
 
   private async board(c: Ctx): Promise<Record<string, unknown>> {
     const isChiefCaller = (c.principal.kind === 'admin'
-      || (c.principal.kind === 'token' && c.principal.agentId === undefined && c.principal.projectId === undefined))
-      && this.customSubordinateBotIdOf(c.principal, c) === undefined
+      || (c.principal.kind === 'token' && c.principal.agentId === undefined && c.principal.projectId === undefined && (c.principal.botKind === undefined || c.principal.botKind === 'chief')))
+      && this.customSubordinateBotIdOf(c.principal) === undefined
     const b = await buildChiefBoard(this.hub.db, { maxChars: this.d.cfg.AA_CHIEF_BOARD_CHARS, now: this.now(), isOnline: (id) => this.hub.isOnline(id), offlineSince: (id) => this.hub.offlineSinceOf(id), markRead: isChiefCaller })
     const boardBytes = Buffer.byteLength(b.text)
     const vaultBudget = Math.max(400, Math.min(1_000, Math.floor((LIMITS.chief.toolResultBytes - boardBytes - 1_500) / 3)))
@@ -3084,7 +3094,7 @@ export class ToolRouter {
     agent?: string; device?: string; model?: string; effort?: string; session?: string; message?: string
     open_only?: boolean; open_mode?: 'new' | 'resume' | 'attach'; engine_ref?: string
     cwd?: string; title?: string; permission?: 'read' | 'write' | 'full'; mode_id?: string
-    task?: string; todo_id?: string; doc_path?: string; when?: 'after_turn' | 'when_idle'
+    task?: string; todo_id?: string; no_todo_reason?: string; doc_path?: string; when?: 'after_turn' | 'when_idle'
     reuse_sessions?: string[]; auto_reuse_context?: boolean; reply_to?: 'chief' | 'bot' | 'user'
     from_session?: string; attachments?: OutboundAttachmentInput[]; bypass_project_bot_reason?: string; request_id?: string
   }): Promise<Record<string, unknown>> {
@@ -3148,6 +3158,7 @@ export class ToolRouter {
       ...(a.permission !== undefined ? { permission: a.permission } : {}),
       ...(a.mode_id !== undefined ? { mode_id: a.mode_id } : {}),
       ...(a.task !== undefined ? { task: a.task } : {}),
+      ...(a.no_todo_reason !== undefined ? { no_todo_reason: a.no_todo_reason } : {}),
       ...(a.when !== undefined ? { when: a.when } : {}),
       ...(a.reuse_sessions !== undefined ? { reuse_sessions: a.reuse_sessions } : {}),
       ...(a.auto_reuse_context !== undefined ? { auto_reuse_context: a.auto_reuse_context } : {}),
@@ -3366,7 +3377,7 @@ export class ToolRouter {
     time?: string; repeat?: 'daily' | 'weekly' | 'once' | 'interval'; weekdays?: number[]; date?: string; cron?: string
     enabled?: boolean; quiet?: boolean; priority?: number
   }): Promise<Record<string, unknown>> {
-    this.assertChiefOnly(c.principal, 'schedule', c)
+    this.assertChiefOnly(c.principal, 'schedule')
     if (!this.hub.rules) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'schedule rules are not configured')
     const tz = (await this.hub.proactivity?.get().catch(() => undefined))?.timezone ?? 'Asia/Shanghai'
 
@@ -3471,7 +3482,7 @@ export class ToolRouter {
     config?: Record<string, unknown>; issue_trigger_token?: boolean
     dry_run?: boolean; limit?: number
   }): Promise<Record<string, unknown>> {
-    this.assertChiefOnly(c.principal, 'watcher', c)
+    this.assertChiefOnly(c.principal, 'watcher')
     if (!this.hub.watchers) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'watchers are not configured')
 
     const formatWatcher = (w: Awaited<ReturnType<NonNullable<Hub['watchers']>['list']>>[number]) => ({
@@ -3566,7 +3577,7 @@ export class ToolRouter {
     id?: string
     params?: Record<string, unknown>
   }): Promise<Record<string, unknown>> {
-    this.assertChiefOnly(c.principal, 'custom_source', c)
+    this.assertChiefOnly(c.principal, 'custom_source')
     const paramsSchema = z.object({
       name: z.string().trim().min(1).max(200).optional(),
       kind: z.enum(['webhook', 'wechat', 'feishu', 'meeting', 'dingtalk', 'wecom', 'qq', 'whatsapp', 'imessage']).optional(),
@@ -3809,8 +3820,12 @@ export class ToolRouter {
   // ── device tools (bugfix-contract §3.9) ───────────────────────────────────────────────────────────────────
   private async deviceList(c: Ctx, a: { agent?: string; device?: string }): Promise<Record<string, unknown>> {
     const scope = await this.requireProjectScope(c.principal)
+    let filterDeviceId = a.device
     if (scope && a.device) {
-      this.resolveDeviceTarget(scope, a)
+      filterDeviceId = await this.resolveDeviceTarget(scope, a)
+    } else if (a.device) {
+      const succ = await this.hub.resolveSupersededDeviceId(a.device)
+      if (succ) filterDeviceId = succ
     }
     const allowedIds = scope
       ? new Set([scope.deviceId, ...(scope.botDeviceId ? [scope.botDeviceId] : [])])
@@ -3819,7 +3834,7 @@ export class ToolRouter {
     const out: Record<string, unknown>[] = []
     for (const dev of await this.devices()) {
       if (allowedIds && !allowedIds.has(dev.id)) continue
-      if (a.device && dev.id !== a.device) continue
+      if (filterDeviceId && dev.id !== filterDeviceId) continue
       const online = this.hub.isOnline(dev.id)
       const devTier = scope ? await this.effectiveTier(dev.id, undefined, scope.autonomyMode) : await this.tierOf(dev.id)
       if (!tierAtLeast(devTier, 'read')) continue
@@ -3843,20 +3858,22 @@ export class ToolRouter {
     return { devices: out }
   }
 
-  private resolveDeviceTarget(scope: ProjectScope | undefined, a: { device?: string; deviceId?: string }): string {
+  private async resolveDeviceTarget(scope: ProjectScope | undefined, a: { device?: string; deviceId?: string }): Promise<string> {
     const requested = (a.device ?? a.deviceId)?.trim()
     if (scope) {
       const target = requested || scope.deviceId
-      const allowed = target === scope.deviceId || (scope.botDeviceId !== null && target === scope.botDeviceId)
-      if (!allowed) {
-        throw new ProtocolError('E_FORBIDDEN', 'project bot can only access its bound project device or host device', {
-          projectId: scope.projectId,
-          deviceId: target,
-          boundDeviceId: scope.deviceId,
-          ...(scope.botDeviceId ? { hostDeviceId: scope.botDeviceId } : {}),
-        })
-      }
-      return target
+      const isAllowedId = (id: string) => id === scope.deviceId || (scope.botDeviceId !== null && id === scope.botDeviceId)
+      if (isAllowedId(target)) return target
+      // Allow a stale superseded deviceId ONLY if its active same-identity successor is already inside this project's scope.
+      const successor = await this.hub.resolveSupersededDeviceId(target)
+      if (successor && isAllowedId(successor)) return successor
+      throw new ProtocolError('E_FORBIDDEN', 'project bot can only access its bound project device or host device', {
+        reason: 'device_scope_forbidden',
+        projectId: scope.projectId,
+        deviceId: target,
+        boundDeviceId: scope.deviceId,
+        ...(scope.botDeviceId ? { hostDeviceId: scope.botDeviceId } : {}),
+      })
     }
     if (!requested) {
       throw new ProtocolError('E_VALIDATION', 'device (or deviceId) is required')
@@ -3864,11 +3881,29 @@ export class ToolRouter {
     return requested
   }
 
+  private async resolveActiveDevice(targetDevId: string): Promise<DevRow> {
+    const dev = await this.deviceOf(targetDevId)
+    if (!dev) {
+      throw new ProtocolError('E_NOT_FOUND', 'device not found', { deviceId: targetDevId, reason: 'device_not_found' })
+    }
+    if (dev.revoked_at !== null && dev.revoked_at !== undefined) {
+      const successor = await this.hub.resolveSupersededDeviceId(dev.id)
+      if (!successor) {
+        throw new ProtocolError('E_FORBIDDEN', 'device is revoked', { deviceId: dev.id, reason: 'device_revoked' })
+      }
+      const next = await this.deviceOf(successor)
+      if (!next || (next.revoked_at !== null && next.revoked_at !== undefined)) {
+        throw new ProtocolError('E_FORBIDDEN', 'device is revoked', { deviceId: dev.id, reason: 'device_revoked' })
+      }
+      return next
+    }
+    return dev
+  }
+
   private async deviceTools(c: Ctx, a: { device?: string; deviceId?: string }): Promise<Record<string, unknown>> {
     const scope = await this.requireProjectScope(c.principal)
-    const targetDevId = this.resolveDeviceTarget(scope, a)
-    const dev = await this.deviceOf(targetDevId)
-    if (!dev) throw new ProtocolError('E_NOT_FOUND', 'device not found')
+    const targetDevId = await this.resolveDeviceTarget(scope, a)
+    const dev = await this.resolveActiveDevice(targetDevId)
     await this.needTier(dev.id, 'read', 'listing device tools')
     return {
       device: this.receipt(dev, dev.id), online: this.hub.isOnline(dev.id),
@@ -3879,17 +3914,26 @@ export class ToolRouter {
   private async deviceCall(c: Ctx, a: { device?: string; deviceId?: string; tool: string; args?: Record<string, unknown>; request_id?: string }): Promise<Record<string, unknown>> {
     return this.idem(c, a.request_id, a, async () => {
       const scope = await this.requireProjectScope(c.principal)
-      const targetDevId = this.resolveDeviceTarget(scope, a)
-      const dev = await this.deviceOf(targetDevId)
-      if (!dev) throw new ProtocolError('E_NOT_FOUND', 'device not found')
+      const targetDevId = await this.resolveDeviceTarget(scope, a)
+      const dev = await this.resolveActiveDevice(targetDevId)
       const decl = (dev.node_hello?.tools ?? []).find((t) => t.name === a.tool)
       if (!decl) throw new ProtocolError('E_TOOL_NOT_DECLARED', `the device did not declare the tool "${a.tool}"`, { deviceId: dev.id, tool: a.tool })
       const need = requiredTier(decl.tier)
       if (need === 'never') throw new ProtocolError('E_FORBIDDEN', `the tool "${a.tool}" is declared as never callable`, { deviceId: dev.id, tool: a.tool })
       await this.needEffectiveTier(scope, dev.id, need, `calling the device tool "${a.tool}"`)
-      if (!this.hub.isOnline(dev.id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: dev.id })
+      await this.hub.ensureDeviceOnline(dev.id)
+      const callArgs: Record<string, JsonValue> = { ...((a.args ?? {}) as Record<string, JsonValue>) }
+      // Bound single-call fs.read chunks safely inside DRILLDOWN_CAP so callers receive clean UTF-8 pages + `nextOffset`
+      // instead of blind string chopping from `capResult`.
+      if (a.tool === 'fs.read') {
+        const FS_READ_PAGE_CAP = 20_000
+        const reqMax = typeof callArgs['maxBytes'] === 'number' && Number.isSafeInteger(callArgs['maxBytes'])
+          ? callArgs['maxBytes']
+          : FS_READ_PAGE_CAP
+        callArgs['maxBytes'] = Math.min(Math.max(1, reqMax), FS_READ_PAGE_CAP)
+      }
       const requestId = `dev-${createHash('sha256').update(c.actor + '\0' + (a.request_id ?? '') + '\0' + this.now().toString()).digest('hex').slice(0, 24)}`
-      const r = await this.hub.callDevice(dev.id, 'node.tool.call', { tool: a.tool, args: (a.args ?? {}) as Record<string, JsonValue>, requestId }, 60_000)
+      const r = await this.hub.callDevice(dev.id, 'node.tool.call', { tool: a.tool, args: callArgs, requestId }, 60_000)
       // explicit audit of the side effect (the generic per-call audit only knows the tool name)
       await this.hub.auth.audit(c.principal, 'chief.device_call', 'device', dev.id, { tool: a.tool, tier: decl.tier, required_permission: need, status: 'ok' }).catch(() => undefined)
       return { device: this.receipt(dev, dev.id), tool: a.tool, tier: decl.tier, result: (r.result ?? null) as JsonValue }
@@ -4116,16 +4160,20 @@ export class ToolRouter {
     }
     const fileName = opts.name || cleanPath.split(/[\\/]/).filter(Boolean).pop() || 'attachment'
     const inferredMime = opts.mediaType || (statRes.mimeType && statRes.mimeType !== 'application/octet-stream' ? statRes.mimeType : fileMimeTypeForPath(cleanPath))
+    const normalizedMime = normalizeMime(inferredMime)
+    // Security: never store XSS-capable MIME types (text/html, image/svg+xml, xhtml) directly as active MIME on `/api/v1/attachments/:id`;
+    // persist them safely as `application/octet-stream` (served with `attachment` + `nosniff` + `CSP: default-src 'none'`), while Inbox renders them in the isolated HTML sandbox.
+    const storageMime = BLOCKED_ATTACHMENT_MIMES.has(normalizedMime) ? 'application/octet-stream' : inferredMime
     return store.saveStream({
       stream,
       expectedBytes: statRes.size,
       name: fileName,
-      ...(inferredMime && inferredMime !== 'application/octet-stream' ? { mediaType: inferredMime } : {}),
+      ...(storageMime && storageMime !== 'application/octet-stream' ? { mediaType: storageMime } : {}),
       createdBy: opts.actor,
     })
   }
 
-  private async agentSend(c: Ctx, a: { agent?: string; device?: string; model?: string; effort?: string; session?: string; message: string; cwd?: string; title?: string; writes?: boolean; permission?: 'read' | 'write' | 'full'; mode_id?: string; task?: string; when?: 'after_turn' | 'when_idle'; reuse_sessions?: string[]; auto_reuse_context?: boolean; reply_to?: 'chief' | 'bot' | 'user'; from_session?: string; attachments?: OutboundAttachmentInput[]; bypass_project_bot_reason?: string; request_id: string }): Promise<Record<string, unknown>> {
+  private async agentSend(c: Ctx, a: { agent?: string; device?: string; model?: string; effort?: string; session?: string; message: string; cwd?: string; title?: string; writes?: boolean; permission?: 'read' | 'write' | 'full'; mode_id?: string; task?: string; no_todo_reason?: string; when?: 'after_turn' | 'when_idle'; reuse_sessions?: string[]; auto_reuse_context?: boolean; reply_to?: 'chief' | 'bot' | 'user'; from_session?: string; attachments?: OutboundAttachmentInput[]; bypass_project_bot_reason?: string; request_id: string }): Promise<Record<string, unknown>> {
     // `permission` is the explicit tier; when neither `permission` nor `writes` is passed, new sessions inherit project / global ('full') defaults.
     // `agent_send` is strictly queue-only (after_turn | when_idle) and NEVER interrupts an active turn.
     const effectiveWhen: 'after_turn' | 'when_idle' = a.when === 'when_idle' ? 'when_idle' : 'after_turn'
@@ -4133,7 +4181,7 @@ export class ToolRouter {
     if (a.permission !== undefined) a = { ...a, writes: a.permission !== 'read' }
     return this.idem(c, a.request_id, a, async () => {
       const scope = await this.requireProjectScope(c.principal)
-      const customBotId = !scope ? this.customSubordinateBotIdOf(c.principal, c) : undefined
+      const customBotId = !scope ? this.customSubordinateBotIdOf(c.principal) : undefined
       const replyTo: 'chief' | 'bot' | 'user' = a.reply_to ?? (scope || customBotId ? 'bot' : 'chief')
       if (scope) {
         if (replyTo === 'chief') {
@@ -4148,6 +4196,11 @@ export class ToolRouter {
             boundDeviceId: scope.deviceId,
           })
         }
+      }
+      if (customBotId && replyTo === 'chief') {
+        throw new ProtocolError('E_FORBIDDEN', 'subordinate bot cannot send with reply_to="chief"; use reply_to="bot" or notify_anywhere', {
+          callerBotId: customBotId,
+        })
       }
 
       let fromSession = a.from_session ?? (scope ? (scope.botSessionId ?? undefined) : undefined)
@@ -4172,6 +4225,12 @@ export class ToolRouter {
           throw new ProtocolError('E_FORBIDDEN', 'from_session must belong to this project', {
             fromSession,
             projectId: scope.projectId,
+          })
+        }
+        if (customBotId && origin.agent_id !== customBotId) {
+          throw new ProtocolError('E_FORBIDDEN', 'from_session must belong to the calling bot', {
+            fromSession,
+            callerBotId: customBotId,
           })
         }
         this.noPrivate(origin, 'dispatch receipts')
@@ -4335,13 +4394,15 @@ export class ToolRouter {
         scope,
         ownerAgentId: scope?.botAgentId ?? null,
       })
-      const lc: LedgerCtx = { actor: c.actor, tool: 'agent_send', sessionId: sess?.id, agentId, deviceId: deviceId ?? undefined, requestId: a.request_id, taskId: a.task, fromSession }
+      const effectiveTaskId = a.task ?? sess?.task_id ?? null
+      const lc: LedgerCtx = { actor: c.actor, tool: 'agent_send', sessionId: sess?.id, agentId, deviceId: deviceId ?? undefined, requestId: a.request_id, taskId: effectiveTaskId ?? undefined, fromSession }
       const intent = await this.d.ledger.intent(lc, a.message, {
         when: effectiveWhen,
         mode: 'queue',
         reply_to: replyTo,
         new_session: !sess,
         writes: sess ? sess.writes : effectiveNewWrites,
+        ...(a.no_todo_reason ? { no_todo_reason: a.no_todo_reason } : {}),
         ...(resolvedAttachments.length > 0 ? { attachment_ids: resolvedAttachments.map((x) => x.id) } : {}),
         ...(receiptProjectId ? { project_id: receiptProjectId } : {}),
         dispatch_depth: dispatchDepth,
@@ -4377,13 +4438,14 @@ export class ToolRouter {
           lc.sessionId = sess.id
         }
         if (a.task && sess.task_id === null) await this.hub.db.query(`UPDATE sessions SET task_id=$2 WHERE id=$1 AND task_id IS NULL`, [sess.id, a.task])
+        const finalTaskId = a.task ?? sess.task_id ?? null
         const cmid = 'chief:' + createHash('sha256').update(c.actor + '\0' + a.request_id).digest('hex').slice(0, 40)
         const inputId = '00000000-0000-4000-8000-' + createHash('sha256').update(cmid).digest('hex').slice(0,12)
         const finalProjectId = receiptProjectId ?? sess.project_id ?? null
         await this.hub.db.query(
           `INSERT INTO agent_dispatch_receipts(actor,request_id,session_id,input_id,from_session,reply_to,project_id,dispatch_depth,agent_id,device_id,task_id,intent_id,created_at)
            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT DO NOTHING`,
-          [c.actor, a.request_id, sess.id, inputId, fromSession ?? null, replyTo, finalProjectId, dispatchDepth, agentId, deviceId, a.task ?? null, intent, this.now()],
+          [c.actor, a.request_id, sess.id, inputId, fromSession ?? null, replyTo, finalProjectId, dispatchDepth, agentId, deviceId, finalTaskId, intent, this.now()],
         )
         let outboundText = a.message
         let reusedContextSessions: RelatedProjectSession[] = []
@@ -4459,6 +4521,16 @@ export class ToolRouter {
           })
           hints.push(`exemption recorded for Managed Project "${managedProj.name}" (${managedProj.id} / ${managedProj.slug}); do NOT also call project_dispatch for this request to avoid double-dispatch.`)
         }
+        const linkedPendingCard = await this.findLinkedPendingCardForDispatch({
+          sessionId: sess.id,
+          taskId: finalTaskId,
+          projectId: finalProjectId,
+        })
+        if (linkedPendingCard) {
+          hints.push(`该会话/任务已关联未结收件箱卡片 card="${linkedPendingCard.id}"（状态：${linkedPendingCard.turnState}）。严禁在本轮刚派单后调用 review_request/inbox_request 发「收到/已派发/正在处理」类进度回复（会误把原卡状态翻成「已回复」）；请直接结束本轮，待执行回执完成后再携真实新结果传 card="${linkedPendingCard.id}" 原地更新原卡。`)
+        } else if (!finalTaskId && !a.no_todo_reason && (sess.writes || effectiveNewWrites) && (scope !== undefined || customBotId === undefined)) {
+          hints.push('本次派单未绑定待办 (todo_id)。若属需要交付验收的实质性任务，建议先/补调 todo_add 登记待办并在验收时传 review_request(todo="td_xxx", ...)；若仅为纯只读快查或无需交付，下次可传 no_todo_reason 说明。')
+        }
         const combinedHint = hints.length > 0 ? hints.join(' ') : undefined
         const resolvedMode: DeliveryMode = 'queue'
         const suggestedContinue = reusedContextSessions
@@ -4468,6 +4540,8 @@ export class ToolRouter {
           session_id: sess.id, input_id: res.inputId, queued: res.queued, landed: res.landed, mode: resolvedMode,
           delivery_capabilities: snake(deliveryCaps) as JsonValue,
           ledger_id: intent, delivered_ledger_id: delivered, new_session: created, reply_to: replyTo, dispatch_depth: dispatchDepth, when: effectiveWhen,
+          ...(linkedPendingCard ? { linked_pending_card: linkedPendingCard } : {}),
+          ...(!finalTaskId && !linkedPendingCard && !a.no_todo_reason ? { todo_linked: false } : {}),
           ...(reusedContextSessions.length > 0 ? {
             context_attached: outboundText !== a.message,
             reused_context_sessions: reusedContextSessions.map((m) => ({
@@ -4757,7 +4831,7 @@ export class ToolRouter {
         botSessionId: scope.botSessionId,
       }
     }
-    const customBotId = this.customSubordinateBotIdOf(c.principal, c)
+    const customBotId = this.customSubordinateBotIdOf(c.principal)
     if (customBotId) return { kind: 'custom_bot', actor: c.actor, botAgentId: customBotId }
     return { kind: 'chief', actor: c.actor }
   }
@@ -4833,7 +4907,7 @@ export class ToolRouter {
         }
       }
       await this.needEffectiveTier(scope, dev.id, 'act', 'opening a session', targetAgent)
-      const customBotId = !scope ? this.customSubordinateBotIdOf(c.principal, c) : undefined
+      const customBotId = !scope ? this.customSubordinateBotIdOf(c.principal) : undefined
       const managedProj = !scope
         ? await this.findManagedProjectForDirectDispatch({ deviceId: dev.id, cwd: targetCwd, agentId: targetAgent, decl })
         : undefined
@@ -4991,7 +5065,7 @@ export class ToolRouter {
     return this.idem(c, a.request_id, a, async () => {
       let deviceId: string | undefined
       if (a.agent) { const r = await this.resolveAgent(a.agent, a.device); deviceId = r.dev.id }
-      const customBotId = this.customSubordinateBotIdOf(c.principal, c)
+      const customBotId = this.customSubordinateBotIdOf(c.principal)
       const origin = c.principal.kind === 'token' && c.principal.agent === true
         ? (c.principal.agentId === undefined && customBotId === undefined ? 'chief' as const : 'bot' as const)
         : 'user' as const
@@ -5172,7 +5246,7 @@ export class ToolRouter {
       }
       return { ownerAgentId: scope.botAgentId, ownerSessionId: scope.botSessionId, ownerName: botName.slice(0, 200) }
     }
-    const candidateBotId = c.callerBotId
+    const candidateBotId = this.customSubordinateBotIdOf(c.principal)
     if (candidateBotId && candidateBotId !== 'chief' && candidateBotId !== this.d.cfg.AA_MONITOR_AGENT_ID && candidateBotId !== this.d.cfg.AA_REPORTER_AGENT_ID) {
       const devRows = (await this.hub.db.query<{ node_hello: { agents?: Array<{ id: string; name?: string; kind?: string }> } | null }>(
         `SELECT node_hello FROM devices WHERE revoked_at IS NULL`,
@@ -5308,29 +5382,34 @@ export class ToolRouter {
     cache: Map<string, { id: string; name: string }>,
     field: string,
   ): Promise<{ id: string; name: string }> {
-    const deviceId = (requestedDeviceId ?? defaultDeviceId ?? scope?.deviceId)?.trim()
-    if (!deviceId) {
+    const rawDeviceId = (requestedDeviceId ?? defaultDeviceId ?? scope?.deviceId)?.trim()
+    if (!rawDeviceId) {
       throw new ProtocolError('E_VALIDATION', `${field} requires a device ID (pass device on the item, top-level device, or a project/session with a device)`, { field })
     }
+    let deviceId = rawDeviceId
     if (scope) {
-      const allowed = deviceId === scope.deviceId || (scope.botDeviceId !== null && deviceId === scope.botDeviceId)
-      if (!allowed) {
-        throw new ProtocolError('E_FORBIDDEN', 'project bot can only attach files from its bound project device or host device', {
-          projectId: scope.projectId,
-          deviceId,
-          boundDeviceId: scope.deviceId,
-        })
+      const isAllowedId = (id: string) => id === scope.deviceId || (scope.botDeviceId !== null && id === scope.botDeviceId)
+      if (!isAllowedId(deviceId)) {
+        const successor = await this.hub.resolveSupersededDeviceId(deviceId)
+        if (successor && isAllowedId(successor)) {
+          deviceId = successor
+        } else {
+          throw new ProtocolError('E_FORBIDDEN', 'project bot can only attach files from its bound project device or host device', {
+            reason: 'device_scope_forbidden',
+            projectId: scope.projectId,
+            deviceId,
+            boundDeviceId: scope.deviceId,
+          })
+        }
       }
     }
     const cached = cache.get(deviceId)
     if (cached) return cached
-    const dev = await this.deviceOf(deviceId)
-    if (!dev) {
-      throw new ProtocolError('E_NOT_FOUND', `device "${deviceId}" not found or revoked`, { deviceId, field })
-    }
+    const dev = await this.resolveActiveDevice(deviceId)
     await this.needTier(dev.id, 'read', 'linking device files on acceptance card', ownerAgentId ?? undefined)
     const entry = { id: dev.id, name: dev.name }
-    cache.set(deviceId, entry)
+    cache.set(rawDeviceId, entry)
+    cache.set(dev.id, entry)
     return entry
   }
 
@@ -5409,7 +5488,7 @@ export class ToolRouter {
         size = saved.size
         sha256 = saved.sha256
         resolvedName = saved.name
-        resolvedMime = rawMime || saved.mediaType
+        resolvedMime = rawMime || (saved.mediaType !== 'application/octet-stream' ? saved.mediaType : fileMimeTypeForPath(cleanPath))
       } else if (this.hub.isOnline(dev.id)) {
         // Best-effort stat to surface exact size in UI and warn early if exceeding the 100 MiB download ceiling.
         const st = await this.hub.statDeviceFile(dev.id, cleanPath).catch(() => undefined)
@@ -5531,6 +5610,272 @@ export class ToolRouter {
     return out
   }
 
+  /**
+   * Detect interactive `.html`/`.htm` deliverables produced and explicitly referenced in the linked session's
+   * latest turns when a Bot forgot to include them in `review_request(files=[...])` (e.g. only attached screenshots).
+   * Verifies device access & file existence before auto-attaching so Inbox always receives the live interactive page.
+   */
+  private async discoverMissingSessionHtmlFiles(opts: {
+    sessionId: string | null | undefined
+    defaultDeviceId: string | undefined
+    scope: ProjectScope | undefined
+    ownerAgentId: string | null
+    existingFiles: readonly AcceptanceFileLink[]
+    existingDocs: readonly AcceptanceDocLink[]
+  }): Promise<{ autoAttached: AcceptanceFileLink[]; paths: string[] }> {
+    if (!opts.sessionId) return { autoAttached: [], paths: [] }
+    const hasHtmlAlready =
+      opts.existingFiles.some((f) => /\.html?$/i.test(f.path ?? f.name ?? ''))
+      || opts.existingDocs.some((d) => isHtmlDocPath(d.path))
+    if (hasHtmlAlready) return { autoAttached: [], paths: [] }
+
+    const sessRow = (await this.hub.db.query<{ device_id: string | null; cwd: string | null; privacy: string }>(
+      `SELECT device_id, cwd, privacy FROM sessions WHERE id = $1 LIMIT 1`,
+      [opts.sessionId],
+    )).rows[0]
+    if (!sessRow || sessRow.privacy !== 'normal') return { autoAttached: [], paths: [] }
+
+    const entries = (await this.hub.db.query<{ files_touched: { paths?: string[] } | null; reply_text: string | null; reply_summary: string | null }>(
+      `SELECT files_touched, reply_text, reply_summary
+         FROM session_digest_entry
+        WHERE session_id = $1 AND outcome = 'done'
+        ORDER BY turn DESC
+        LIMIT 2`,
+      [opts.sessionId],
+    )).rows
+    if (entries.length === 0) return { autoAttached: [], paths: [] }
+
+    const candidatePaths: string[] = []
+    const seenPath = new Set<string>()
+    const cwdBase = sessRow.cwd?.trim().replace(/[\\/]+$/, '') || ''
+    const resolveAbs = (p: string): string => {
+      const trimmed = p.trim()
+      if (!trimmed) return ''
+      if (trimmed.startsWith('/') || trimmed.startsWith('~/') || /^[A-Za-z]:[\\/]/.test(trimmed)) return trimmed
+      if (cwdBase) return `${cwdBase}/${trimmed.replace(/^(?:\.\/)+/, '')}`
+      return ''
+    }
+
+    for (const entry of entries) {
+      const replyText = (entry.reply_text && entry.reply_text.trim() !== '' ? entry.reply_text : entry.reply_summary) ?? ''
+      const touchedPaths = Array.isArray(entry.files_touched?.paths) ? entry.files_touched!.paths! : []
+      const fromReply = extractTurnDeliverablePaths(undefined, replyText).htmlDeliverables
+      const fromTouched = extractTurnDeliverablePaths(touchedPaths, undefined).htmlDeliverables
+
+      // 1) Explicit local `.html` paths linked/mentioned in the agent's final reply.
+      for (const p of fromReply) {
+        const abs = resolveAbs(p)
+        if (abs && !seenPath.has(abs)) {
+          seenPath.add(abs)
+          candidatePaths.push(abs)
+        }
+      }
+      // 2) `.html` files created/edited in the turn whose basename or path is referenced in the agent's reply.
+      for (const p of fromTouched) {
+        const base = p.split(/[\\/]/).pop() ?? ''
+        if (!base) continue
+        if (replyText.includes(base) || replyText.includes(p)) {
+          const abs = resolveAbs(p)
+          if (abs && !seenPath.has(abs)) {
+            seenPath.add(abs)
+            candidatePaths.push(abs)
+          }
+        }
+      }
+    }
+    if (candidatePaths.length === 0) return { autoAttached: [], paths: [] }
+
+    const targetDevId = sessRow.device_id ?? opts.defaultDeviceId
+    if (!targetDevId) return { autoAttached: [], paths: [] }
+    const deviceCache = new Map<string, { id: string; name: string }>()
+    let dev: { id: string; name: string }
+    try {
+      dev = await this.resolveReviewDevice(targetDevId, opts.defaultDeviceId, opts.scope, opts.ownerAgentId, deviceCache, 'files[].device')
+    } catch {
+      return { autoAttached: [], paths: [] }
+    }
+
+    const online = this.hub.isOnline(dev.id)
+    const autoAttached: AcceptanceFileLink[] = []
+    const paths: string[] = []
+    for (const rawPath of candidatePaths.slice(0, 3)) {
+      let cleanPath: string
+      try {
+        cleanPath = this.assertReviewDevicePath(rawPath, 'files[].path')
+      } catch {
+        continue
+      }
+      let size: number | undefined
+      if (online) {
+        const st = await this.hub.statDeviceFile(dev.id, cleanPath).catch(() => undefined)
+        if (!st || st.kind !== 'file' || st.size <= 0 || st.size > FILE_DOWNLOAD_MAX_BYTES) continue
+        size = st.size
+      }
+      const name = cleanPath.split(/[\\/]/).filter(Boolean).pop() || 'index.html'
+      autoAttached.push({
+        deviceId: dev.id,
+        deviceName: dev.name,
+        path: cleanPath,
+        name,
+        ...(size !== undefined ? { size } : {}),
+        mimeType: fileMimeTypeForPath(cleanPath),
+      })
+      paths.push(cleanPath)
+    }
+    return { autoAttached, paths }
+  }
+
+  private async findLinkedPendingCardForDispatch(opts: {
+    sessionId?: string | null | undefined
+    taskId?: string | null | undefined
+    todoId?: string | null | undefined
+    projectId?: string | null | undefined
+  }): Promise<{ id: string; title: string; cardKind: string; turnState: string } | undefined> {
+    const clauses: string[] = []
+    const params: unknown[] = []
+    const add = (v: unknown): string => {
+      params.push(v)
+      return `$${String(params.length)}`
+    }
+    if (opts.sessionId) clauses.push(`session_id = ${add(opts.sessionId)}`)
+    if (opts.taskId) clauses.push(`task_id = ${add(opts.taskId)}`)
+    if (opts.todoId) {
+      const p = add(opts.todoId)
+      clauses.push(`EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(linked_todos, '[]'::jsonb)) elem WHERE elem->>'todoId' = ${p})`)
+    }
+    if (clauses.length === 0) return undefined
+    const row = (await this.hub.db.query<{ id: string; title: string | null; card_kind: string; turn_state: string }>(
+      `SELECT id, title, card_kind, turn_state
+         FROM acceptances
+        WHERE status = 'pending'
+          AND (${clauses.join(' OR ')})
+        ORDER BY (turn_state IN ('waiting_agent', 'stale_no_reply')) DESC, updated_at DESC, id ASC
+        LIMIT 1`,
+      params,
+    )).rows[0]
+    if (!row) return undefined
+    return {
+      id: row.id,
+      title: row.title ?? row.id,
+      cardKind: row.card_kind ?? 'acceptance',
+      turnState: row.turn_state ?? 'needs_user',
+    }
+  }
+
+  private async listCallerPendingCards(opts: {
+    ownerAgentId: string | null
+    projectId?: string | null | undefined
+    cardKind?: 'acceptance' | 'blocker' | undefined
+  }): Promise<Array<{ card_id: string; title: string; card_kind: string; turn_state: string; session_id: string | null }>> {
+    const params: unknown[] = [opts.ownerAgentId]
+    const where = [`status = 'pending'`, `owner_agent_id IS NOT DISTINCT FROM $1`]
+    if (opts.projectId) {
+      params.push(opts.projectId)
+      where.push(`project_id = $${String(params.length)}`)
+    }
+    if (opts.cardKind) {
+      params.push(opts.cardKind)
+      where.push(`card_kind = $${String(params.length)}`)
+    }
+    const rows = (await this.hub.db.query<{ id: string; title: string | null; card_kind: string; turn_state: string; session_id: string | null }>(
+      `SELECT id, title, card_kind, turn_state, session_id
+         FROM acceptances
+        WHERE ${where.join(' AND ')}
+        ORDER BY (turn_state IN ('waiting_agent', 'stale_no_reply')) DESC, updated_at DESC, id ASC
+        LIMIT 5`,
+      params,
+    )).rows
+    return rows.map((r) => ({
+      card_id: r.id,
+      title: r.title ?? r.id,
+      card_kind: r.card_kind ?? 'acceptance',
+      turn_state: r.turn_state ?? 'needs_user',
+      session_id: r.session_id,
+    }))
+  }
+
+  private async assertCardUpdateSubstantiveAndIdle(opts: {
+    actor: string
+    existing: {
+      id: string
+      card_kind: string | null
+      turn_state: string | null
+      user_replied_at: number | null
+      project_id: string | null
+      session_id: string | null
+      task_id: string | null
+      linked_todos: unknown
+    }
+    replyText: string | undefined
+    summaryText: string | undefined
+    hasNewDeliverables: boolean
+    hasNewUserAsk: boolean
+    hasNewCriteria: boolean
+  }): Promise<void> {
+    if (opts.existing.turn_state !== 'waiting_agent') return
+    if (opts.hasNewDeliverables || opts.hasNewUserAsk) return
+    const checkText = [opts.replyText, opts.summaryText].filter((x): x is string => typeof x === 'string' && x.trim() !== '').join('\n').trim()
+    const progressCheck = checkText !== '' ? classifyProgressOnlyCardReply(checkText) : { isProgressOnly: false as const }
+
+    // 1) Server-state hard guard: if a rework dispatch launched after `user_replied_at` is still in-flight,
+    //    reject flipping `waiting_agent` back to `needs_user` ("已回复").
+    if (opts.existing.user_replied_at !== null) {
+      const linkedTodoIds = Array.isArray(opts.existing.linked_todos)
+        ? opts.existing.linked_todos
+            .map((t) => (t && typeof t === 'object' ? (t as { todoId?: unknown }).todoId : undefined))
+            .filter((id): id is string => typeof id === 'string' && id.trim() !== '')
+        : []
+      const inFlight = await findActiveInFlightDispatchesForCard(this.hub.db, {
+        sessionId: opts.existing.session_id,
+        taskId: opts.existing.task_id,
+        todoIds: linkedTodoIds,
+        actor: opts.actor,
+        projectId: opts.existing.project_id,
+        sinceMs: Number(opts.existing.user_replied_at),
+        includeActorProjectScope: true,
+      })
+      const directHits = inFlight.filter((d) => d.matchKind !== 'actor_project')
+      const blockByInFlight = directHits.length > 0 || (inFlight.length > 0 && progressCheck.isProgressOnly)
+      if (blockByInFlight) {
+        const hits = directHits.length > 0 ? directHits : inFlight
+        const toolName = opts.existing.card_kind === 'blocker' ? 'inbox_request' : 'review_request'
+        throw new ProtocolError(
+          'E_CONFLICT',
+          `原卡 "${opts.existing.id}" 关联的执行派单尚在进行中，严禁在刚派单后立即回复进度占位语（会把卡片状态从「等待处理」误翻成「已回复」并取消超时提醒）。请保持原卡等待态直接结束本轮，待执行回执完成后再携真实结果调用 ${toolName}(card="${opts.existing.id}", reply="...", ...) 原地更新。`,
+          {
+            reason: 'dispatch_in_flight_no_progress_reply',
+            card_id: opts.existing.id,
+            turn_state: opts.existing.turn_state,
+            in_flight_dispatches: hits.map((d) => ({
+              request_id: d.requestId,
+              session_id: d.sessionId,
+              agent_id: d.agentId,
+              task_id: d.taskId,
+              match_kind: d.matchKind,
+            })),
+            hint: `无需现在回复原卡 "${opts.existing.id}"；请直接结束本轮等待执行回执，完成后再调用 ${toolName}(card="${opts.existing.id}", reply="<最新结果>", ...) 原地更新。`,
+          },
+        )
+      }
+    }
+
+    // 2) Content-level hard guard: even without a tracked receipt, block pure ack / "dispatched / in-progress" stubs.
+    if (!opts.hasNewCriteria && progressCheck.isProgressOnly) {
+      const toolName = opts.existing.card_kind === 'blocker' ? 'inbox_request' : 'review_request'
+      throw new ProtocolError(
+        'E_CONFLICT',
+        `不能向等待处理的卡片 "${opts.existing.id}" 发送「收到/已派发/正在处理」类纯进度占位回复（会把卡片状态误改为「已回复」误导用户）。请保持原卡等待态，待有实质答复或交付物后再调用 ${toolName}(card="${opts.existing.id}", reply="...", ...) 原地更新。`,
+        {
+          reason: 'progress_only_reply_blocked',
+          card_id: opts.existing.id,
+          turn_state: opts.existing.turn_state,
+          matched: progressCheck.matched ?? 'progress_placeholder',
+          hint: `请勿发送纯进度占位回复；若正在派单或执行中请直接结束本轮，待完成后携真实结论或交付物再调用 ${toolName}(card="${opts.existing.id}", ...)。`,
+        },
+      )
+    }
+  }
+
   private async reviewRequest(c: Ctx, a: {
     acceptance?: string
     reply?: string
@@ -5579,10 +5924,45 @@ export class ToolRouter {
     const docs = await this.resolveReviewDocs(mergedDocsInput, undefined)
     const links = a.links !== undefined ? this.resolveReviewLinks(a.links) : undefined
 
+    // Hard block: passing `reply` without `card` would silently drop the reply and create a duplicate card!
+    if (a.acceptance === undefined && rawReply !== undefined) {
+      const pendingCards = await this.listCallerPendingCards({
+        ownerAgentId: owner.ownerAgentId,
+        projectId: scope?.projectId ?? null,
+        cardKind: 'acceptance',
+      })
+      const firstId = pendingCards[0]?.card_id
+      throw new ProtocolError(
+        'E_VALIDATION',
+        '传入 reply 回复跟进时必须同时传原卡 ID `card="acc_xxx"`，严禁省略 card 另开新验收卡。',
+        {
+          reason: 'reply_requires_existing_card',
+          pending_cards: pendingCards,
+          hint: firstId
+            ? `请传 card="${firstId}"（或对应未结原卡 ID）与 reply 原地更新，例如 review_request(card="${firstId}", reply="...", result="...")。`
+            : '若要原地回复已有未结验收卡，请同时传 card="acc_xxx"；若要发起全新验收卡请移除 reply 参数。',
+        },
+      )
+    }
+
     // Update mode: reply to user's follow-up and/or refresh an existing pending acceptance card in place
     if (a.acceptance !== undefined) {
-      const existing = (await this.hub.db.query<{ id: string; status: string; owner_agent_id: string | null; project_id: string | null; session_id: string | null }>(
-        `SELECT id, status, owner_agent_id, project_id, session_id FROM acceptances WHERE id=$1`,
+      const existing = (await this.hub.db.query<{
+        id: string
+        status: string
+        card_kind: string | null
+        turn_state: string | null
+        user_replied_at: number | null
+        owner_agent_id: string | null
+        project_id: string | null
+        session_id: string | null
+        task_id: string | null
+        linked_todos: unknown
+        files: unknown
+        docs: unknown
+      }>(
+        `SELECT id, status, card_kind, turn_state, user_replied_at, owner_agent_id, project_id, session_id, task_id, linked_todos, files, docs
+           FROM acceptances WHERE id=$1`,
         [a.acceptance],
       )).rows[0]
       if (!existing) throw new ProtocolError('E_NOT_FOUND', 'acceptance card not found')
@@ -5613,14 +5993,42 @@ export class ToolRouter {
       const resolvedImages = a.images !== undefined
         ? await this.resolveReviewImages(a.images, { defaultDeviceId: updateDefaultDevice, scope, ownerAgentId: owner.ownerAgentId })
         : undefined
+      const prevCardFiles: AcceptanceFileLink[] = Array.isArray(existing.files) ? (existing.files as AcceptanceFileLink[]) : []
+      const prevCardDocs: AcceptanceDocLink[] = Array.isArray(existing.docs) ? (existing.docs as AcceptanceDocLink[]) : []
+      const effectiveUpdateSessionId = rawSessionId ?? existing.session_id
+      const mergedUpdateFilesBase = resolvedFiles !== undefined ? resolvedFiles.files : prevCardFiles
+      const autoHtmlUpdate = await this.discoverMissingSessionHtmlFiles({
+        sessionId: effectiveUpdateSessionId,
+        defaultDeviceId: updateDefaultDevice,
+        scope,
+        ownerAgentId: owner.ownerAgentId,
+        existingFiles: mergedUpdateFilesBase,
+        existingDocs: docs.length > 0 ? docs : prevCardDocs,
+      })
+      const finalUpdateFiles = autoHtmlUpdate.autoAttached.length > 0
+        ? [...mergedUpdateFilesBase, ...autoHtmlUpdate.autoAttached]
+        : (resolvedFiles !== undefined ? resolvedFiles.files : undefined)
 
       if (
         rawReply === undefined && rawResult === '' && rawTitle === undefined && rawContext === undefined
         && rawCriteria === undefined && docs.length === 0 && rawSessionId === undefined && resolvedTodos.todos.length === 0
-        && resolvedFiles === undefined && links === undefined && resolvedImages === undefined
+        && finalUpdateFiles === undefined && links === undefined && resolvedImages === undefined
       ) {
         throw new ProtocolError('E_VALIDATION', 'provide at least one of reply, result, title, context, criteria, docs, files, links, images, session, or todo when updating a card')
       }
+      await this.assertCardUpdateSubstantiveAndIdle({
+        actor: c.actor,
+        existing,
+        replyText: rawReply,
+        summaryText: rawResult !== '' ? rawResult : undefined,
+        hasNewDeliverables:
+          docs.length > 0
+          || (finalUpdateFiles !== undefined && finalUpdateFiles.length > 0)
+          || (links !== undefined && links.length > 0)
+          || (resolvedImages !== undefined && resolvedImages.length > 0),
+        hasNewUserAsk: false,
+        hasNewCriteria: rawCriteria !== undefined && rawCriteria.length > 0,
+      })
       const updated = await updateAcceptance(
         this.hub.db,
         a.acceptance,
@@ -5631,7 +6039,7 @@ export class ToolRouter {
           ...(rawResult !== '' ? { summary: rawResult } : {}),
           ...(rawReply !== undefined ? { agentReply: rawReply } : (rawResult !== '' ? { agentReply: rawResult } : {})),
           ...(docs.length > 0 ? { docs } : {}),
-          ...(resolvedFiles !== undefined ? { files: resolvedFiles.files } : {}),
+          ...(finalUpdateFiles !== undefined ? { files: finalUpdateFiles } : {}),
           ...(links !== undefined ? { links } : {}),
           ...(resolvedImages !== undefined ? { images: resolvedImages } : {}),
           ...(resolvedTodos.todos.length > 0 ? { todos: resolvedTodos.todos } : {}),
@@ -5646,12 +6054,16 @@ export class ToolRouter {
           ? [`Source code files are not recommended as acceptance deliverables: ${resolvedFiles.codeFilePaths.join(', ')}`]
           : []),
         ...(resolvedFiles?.oversizedWarnings ?? []),
+        ...(autoHtmlUpdate.paths.length > 0
+          ? [`Auto-attached interactive HTML deliverable(s) from the linked session to Inbox files: ${autoHtmlUpdate.paths.join(', ')}. Always pass interactive .html deliverables directly in \`files\` instead of substituting static screenshots.`]
+          : []),
       ]
       const warnings = warnList.length > 0 ? warnList : undefined
       return {
         acceptance_id: updated.id,
         acceptance: updated,
         updated: true,
+        ...(autoHtmlUpdate.paths.length > 0 ? { auto_attached_html_files: autoHtmlUpdate.paths } : {}),
         ...(warnings ? { warnings } : {}),
       }
     }
@@ -5686,6 +6098,7 @@ export class ToolRouter {
     let sessionId: string | null = null
     let sessionProjectId: string | null = null
     let sessionDeviceId: string | undefined
+    let sessionTaskId: string | null = null
     const chosenSid = rawSessionId ?? task?.sessionIds?.[0]
     if (chosenSid !== undefined) {
       const sess = await this.session(chosenSid)
@@ -5695,7 +6108,9 @@ export class ToolRouter {
       sessionId = sess.id
       sessionProjectId = sess.project_id ?? null
       sessionDeviceId = sess.device_id ?? undefined
+      sessionTaskId = sess.task_id ?? null
     }
+    const effectiveTaskId: string | null = task?.id ?? sessionTaskId
 
     // Resolve & validate project link
     let projectId: string | null = null
@@ -5723,6 +6138,101 @@ export class ToolRouter {
     const defaultDeviceId = explicitDefaultDevice ?? scope?.deviceId ?? sessionDeviceId ?? projectDeviceId ?? task?.deviceId ?? undefined
     const resolvedFiles = await this.resolveReviewFiles(a.files, { defaultDeviceId, scope, ownerAgentId: owner.ownerAgentId })
     const resolvedImages = await this.resolveReviewImages(a.images, { defaultDeviceId, scope, ownerAgentId: owner.ownerAgentId })
+    const autoHtmlCreate = await this.discoverMissingSessionHtmlFiles({
+      sessionId,
+      defaultDeviceId,
+      scope,
+      ownerAgentId: owner.ownerAgentId,
+      existingFiles: resolvedFiles.files,
+      existingDocs: docs,
+    })
+    const finalCreateFiles = autoHtmlCreate.autoAttached.length > 0
+      ? [...resolvedFiles.files, ...autoHtmlCreate.autoAttached]
+      : resolvedFiles.files
+
+    // Hard block premature new acceptance card when linked execution dispatch is still in-flight!
+    const linkedTodoIdsForCheck = resolvedTodos.todos.map((t) => t.todoId)
+    if (linkedTodoIdsForCheck.length === 0 && (sessionId || effectiveTaskId)) {
+      const inferredTodo = (await this.hub.db.query<{ todo_id: string | null }>(
+        `SELECT details->>'todo_id' AS todo_id
+           FROM message_ledger
+          WHERE details ? 'todo_id'
+            AND (($1::text IS NOT NULL AND session_id = $1) OR ($2::text IS NOT NULL AND task_id = $2))
+          ORDER BY id DESC LIMIT 1`,
+        [sessionId, effectiveTaskId],
+      )).rows[0]
+      if (typeof inferredTodo?.todo_id === 'string' && inferredTodo.todo_id.trim() !== '') {
+        linkedTodoIdsForCheck.push(inferredTodo.todo_id.trim())
+        // Also ensure omitting `todo` cannot bypass an existing pending card bound to that inferred todo!
+        const existingForInferred = (await this.hub.db.query<{
+          id: string; title: string | null; owner_agent_id: string | null; owner_name: string | null; project_id: string | null
+        }>(
+          `SELECT a.id, a.title, a.owner_agent_id, a.owner_name, a.project_id
+             FROM acceptances a,
+                  LATERAL jsonb_array_elements(COALESCE(a.linked_todos, '[]'::jsonb)) AS elem
+            WHERE a.status = 'pending' AND a.card_kind = 'acceptance' AND elem->>'todoId' = $1
+            ORDER BY a.created_at ASC, a.id ASC LIMIT 1`,
+          [inferredTodo.todo_id.trim()],
+        )).rows[0]
+        if (existingForInferred) {
+          const blockedByForeign = Boolean(scope) && existingForInferred.owner_agent_id !== owner.ownerAgentId
+          throw new ProtocolError(
+            'E_CONFLICT',
+            `该会话/任务关联的待办 "${inferredTodo.todo_id.trim()}" 已有未结验收卡 "${existingForInferred.id}"${existingForInferred.title ? `（${existingForInferred.title}）` : ''}，严禁新开第二张验收卡。`,
+            {
+              reason: 'todo_already_has_pending_acceptance',
+              existing_card_id: existingForInferred.id,
+              existing_card_title: existingForInferred.title,
+              existing_owner_agent_id: existingForInferred.owner_agent_id,
+              existing_owner_name: existingForInferred.owner_name,
+              existing_project_id: existingForInferred.project_id,
+              todo_id: inferredTodo.todo_id.trim(),
+              can_update_existing: !blockedByForeign,
+              hint: blockedByForeign
+                ? `请勿新开第二张验收卡；该未结卡 "${existingForInferred.id}" 由原发起方负责，请由原发起方更新或等待结单。`
+                : `请直接调用 review_request(card="${existingForInferred.id}", reply="...", result="...") 在原卡上原地更新，严禁另开新卡。`,
+            },
+          )
+        }
+      }
+    }
+    const inFlightForNew = await findActiveInFlightDispatchesForCard(this.hub.db, {
+      sessionId,
+      taskId: effectiveTaskId,
+      todoIds: linkedTodoIdsForCheck,
+      includeActorProjectScope: false,
+    })
+    if (inFlightForNew.length > 0) {
+      throw new ProtocolError(
+        'E_CONFLICT',
+        '关联的执行派单尚在进行中，严禁在执行完成前提前发验收卡；请等执行回执完成并核对交付物后再调用 review_request。',
+        {
+          reason: 'dispatch_in_flight_premature_review',
+          in_flight_dispatches: inFlightForNew.map((d) => ({
+            request_id: d.requestId,
+            session_id: d.sessionId,
+            agent_id: d.agentId,
+            task_id: d.taskId,
+            match_kind: d.matchKind,
+          })),
+          hint: '请先结束本轮等待执行会话完成回执，确认结果与交付物就绪后再调用 review_request 发验收卡。',
+        },
+      )
+    }
+    const hasAttachedArtifacts =
+      finalCreateFiles.length > 0
+      || (links !== undefined && links.length > 0)
+      || resolvedImages.length > 0
+    if (!hasAttachedArtifacts && isPrematureInFlightResult(rawResult)) {
+      throw new ProtocolError(
+        'E_VALIDATION',
+        '验收卡 result 不能是「已派发/正在执行/完成后更新」类未完工占位语；请等执行完成产出真实交付物或结论后再发验收卡。',
+        {
+          reason: 'premature_in_flight_review_blocked',
+          hint: '若任务仍在执行中请不要提前发验收卡；待执行完成并核对结果后再调用 review_request 附真实结论或交付物。',
+        },
+      )
+    }
 
     const title = (rawTitle || task?.title?.trim() || resolvedTodos.todos[0]?.text?.trim() || '').slice(0, 300)
     if (!title) {
@@ -5742,11 +6252,11 @@ export class ToolRouter {
         context,
         criteria,
         evidence: a.evidence,
-        taskId: task?.id ?? null,
+        taskId: effectiveTaskId,
         projectId,
         sessionId,
         docs,
-        files: resolvedFiles.files,
+        files: finalCreateFiles,
         links: links ?? [],
         images: resolvedImages,
         todos: resolvedTodos.todos,
@@ -5776,6 +6286,9 @@ export class ToolRouter {
         ? [`Source code files are not recommended as acceptance deliverables: ${resolvedFiles.codeFilePaths.join(', ')}`]
         : []),
       ...resolvedFiles.oversizedWarnings,
+      ...(autoHtmlCreate.paths.length > 0
+        ? [`Auto-attached interactive HTML deliverable(s) from the linked session to Inbox files: ${autoHtmlCreate.paths.join(', ')}. Always pass interactive .html deliverables directly in \`files\` instead of substituting static screenshots.`]
+        : []),
     ]
     const warnings = warnList.length > 0 ? warnList : undefined
     const hint = resolvedTodos.todos.length > 0
@@ -5787,6 +6300,7 @@ export class ToolRouter {
       acceptance,
       created,
       ...(resolvedTodos.todos.length > 0 ? { linked_todos: resolvedTodos.todos } : {}),
+      ...(autoHtmlCreate.paths.length > 0 ? { auto_attached_html_files: autoHtmlCreate.paths } : {}),
       hint,
       ...(warnings ? { warnings } : {}),
       ...(task ? { task: task.id, state: task.state } : {}),
@@ -5848,10 +6362,43 @@ export class ToolRouter {
         }).filter((o) => o.label !== '')
       : undefined
 
+    // Hard block: passing `reply` without `card` on inbox_request must NOT open a duplicate blocker card!
+    if (existingId === undefined && rawReply !== undefined) {
+      const pendingCards = await this.listCallerPendingCards({
+        ownerAgentId: owner.ownerAgentId,
+        projectId: scope?.projectId ?? null,
+        cardKind: 'blocker',
+      })
+      const firstId = pendingCards[0]?.card_id
+      throw new ProtocolError(
+        'E_VALIDATION',
+        '传入 reply 回复追问时必须同时传原卡 ID `card="acc_xxx"`，严禁省略 card 另开新阻塞卡。',
+        {
+          reason: 'reply_requires_existing_card',
+          pending_cards: pendingCards,
+          hint: firstId
+            ? `请传 card="${firstId}" 与 reply 原地更新，例如 inbox_request(card="${firstId}", reply="...")。`
+            : '若要原地回复已有未结阻塞卡，请同时传 card="acc_xxx"；若要发起全新阻塞请求请移除 reply 参数。',
+        },
+      )
+    }
+
     // Update mode: reply to user follow-up and/or refresh an existing pending blocker card
     if (existingId !== undefined) {
-      const existing = (await this.hub.db.query<{ id: string; status: string; owner_agent_id: string | null; project_id: string | null; session_id: string | null }>(
-        `SELECT id, status, owner_agent_id, project_id, session_id FROM acceptances WHERE id=$1`,
+      const existing = (await this.hub.db.query<{
+        id: string
+        status: string
+        card_kind: string | null
+        turn_state: string | null
+        user_replied_at: number | null
+        owner_agent_id: string | null
+        project_id: string | null
+        session_id: string | null
+        task_id: string | null
+        linked_todos: unknown
+      }>(
+        `SELECT id, status, card_kind, turn_state, user_replied_at, owner_agent_id, project_id, session_id, task_id, linked_todos
+           FROM acceptances WHERE id=$1`,
         [existingId],
       )).rows[0]
       if (!existing) throw new ProtocolError('E_NOT_FOUND', 'inbox request card not found')
@@ -5891,6 +6438,19 @@ export class ToolRouter {
       ) {
         throw new ProtocolError('E_VALIDATION', 'provide at least one of reply, title, context, action_needed, usage, options, docs, files, links, images, or session when updating a card')
       }
+      await this.assertCardUpdateSubstantiveAndIdle({
+        actor: c.actor,
+        existing,
+        replyText: rawReply,
+        summaryText: rawUsage,
+        hasNewDeliverables:
+          docs.length > 0
+          || (resolvedFiles !== undefined && resolvedFiles.files.length > 0)
+          || (links !== undefined && links.length > 0)
+          || (resolvedImages !== undefined && resolvedImages.length > 0),
+        hasNewUserAsk: rawActionNeeded !== undefined || (options !== undefined && options.length > 0),
+        hasNewCriteria: false,
+      })
       const updated = await updateAcceptance(
         this.hub.db,
         existingId,
@@ -6025,15 +6585,21 @@ export class ToolRouter {
   }
 
   // ── starter packs ─────────────────────────────────────────────────────────────────────────────────────────
-  private async loadVaultDocsMap(): Promise<{ bodies: Record<string, string>; revisions: Map<string, number> }> {
-    const rows = (await this.hub.db.query<{ path: string; body: string; revision: number }>(`SELECT path, body, revision FROM documents`)).rows
+  private async loadVaultDocsMap(): Promise<{ bodies: Record<string, string>; revisions: Map<string, number>; access: Map<string, string> }> {
+    const rows = (await this.hub.db.query<{ path: string; body: string; revision: number; agent_access: string }>(
+      `SELECT path, body, revision, agent_access
+         FROM documents
+        WHERE ${AGENT_VISIBLE_DOC_SQL}`,
+    )).rows
     const bodies: Record<string, string> = {}
     const revisions = new Map<string, number>()
+    const access = new Map<string, string>()
     for (const r of rows) {
       bodies[r.path] = r.body
       revisions.set(r.path, r.revision)
+      access.set(r.path, r.agent_access)
     }
-    return { bodies, revisions }
+    return { bodies, revisions, access }
   }
 
   private static parsePackFromFrontmatter(body: string | undefined): PackId | undefined {
@@ -6153,7 +6719,7 @@ export class ToolRouter {
     request_id?: string
   }): Promise<Record<string, unknown>> {
     return this.idem(c, a.request_id, a, async () => {
-      const [{ bodies, revisions }, persistedPack] = await Promise.all([this.loadVaultDocsMap(), this.readPersistedPackId()])
+      const [{ bodies, revisions, access }, persistedPack] = await Promise.all([this.loadVaultDocsMap(), this.readPersistedPackId()])
       const currentPack = this.inferCurrentPack(bodies, persistedPack)
       const targetPack = a.pack ?? currentPack
       if (!packById(targetPack)) throw new ProtocolError('E_PACK_UNKNOWN', `unknown starter pack: ${targetPack}`, { pack: targetPack, known: [...PACK_IDS] })
@@ -6162,6 +6728,18 @@ export class ToolRouter {
         throw new ProtocolError('E_PACK_SCOPE', `switching from "${currentPack}" to "${resolvedTargetPack}" requires scope="all-pack-docs"`, { current: currentPack, target: resolvedTargetPack, scope: a.scope })
       }
       const plan = resetPlan(resolvedTargetPack, a.scope, bodies, a.lang, { overwriteStarter: a.overwrite_starter })
+      // Never allow pack_reset to overwrite documents explicitly marked read-only/hidden by the user.
+      const restrictedHits = (await this.hub.db.query<{ path: string; agent_access: string }>(
+        `SELECT path, agent_access FROM documents WHERE path = ANY($1::text[]) AND agent_access <> 'open'`,
+        [plan.writes.map((w) => w.path)],
+      )).rows
+      if (restrictedHits.length > 0 && a.confirm) {
+        const restrictedSet = new Set(restrictedHits.map((r) => r.path))
+        const blocked = plan.writes.filter((w) => restrictedSet.has(w.path) && access.get(w.path) !== 'open')
+        if (blocked.length > 0) {
+          throw new ProtocolError('E_FORBIDDEN', `pack_reset cannot overwrite restricted document(s): ${blocked.map((w) => w.path).join(', ')}`)
+        }
+      }
       if (!a.confirm) {
         return {
           dry_run: true,
@@ -6210,19 +6788,22 @@ export class ToolRouter {
   }
 
   // ── markdown todo lifecycle & session binding ─────────────────────────────────────────────────────────────
-  private async locateTodo(todoId: string, docPath?: string): Promise<{ doc: { path: string; body: string; lang: 'zh' | 'en'; revision: number }; todo: TodoItem }> {
+  private async locateTodo(todoId: string, docPath?: string): Promise<{ doc: { path: string; body: string; lang: 'zh' | 'en'; revision: number; agent_access: string }; todo: TodoItem }> {
     if (docPath !== undefined) {
+      const lp = docPath.toLowerCase()
+      if (lp === 'sealed' || lp.startsWith('sealed/')) {
+        throw new ProtocolError('E_TODO_NOT_FOUND', `todo document "${docPath}" not found`, { todoId, docPath })
+      }
       const doc = await getDoc(this.hub.db, docPath)
-      if (!doc) throw new ProtocolError('E_TODO_NOT_FOUND', `todo document "${docPath}" not found`, { todoId, docPath })
-      if (doc.path === 'sealed' || doc.path.startsWith('sealed/') || doc.agent_access === 'none') {
-        throw new ProtocolError('E_FORBIDDEN', `todo document "${docPath}" is not accessible to agents`, { todoId, docPath })
+      if (!doc || doc.agent_access === 'none') {
+        throw new ProtocolError('E_TODO_NOT_FOUND', `todo document "${docPath}" not found`, { todoId, docPath })
       }
       const hit = parseTodos(doc.path, doc.body).find((t) => t.id === todoId)
       if (!hit) throw new ProtocolError('E_TODO_NOT_FOUND', `todo "${todoId}" not found in "${docPath}"`, { todoId, docPath })
-      return { doc: { path: doc.path, body: doc.body, lang: doc.lang, revision: doc.revision }, todo: hit }
+      return { doc: { path: doc.path, body: doc.body, lang: doc.lang, revision: doc.revision, agent_access: doc.agent_access ?? 'open' }, todo: hit }
     }
-    const rows = (await this.hub.db.query<{ path: string; body: string; lang: 'zh' | 'en'; revision: number }>(
-      `SELECT path, body, lang, revision FROM documents WHERE body LIKE '%- [%' AND ${AGENT_VISIBLE_DOC_SQL} ORDER BY updated_at DESC, path LIMIT 500`,
+    const rows = (await this.hub.db.query<{ path: string; body: string; lang: 'zh' | 'en'; revision: number; agent_access: string }>(
+      `SELECT path, body, lang, revision, agent_access FROM documents WHERE body LIKE '%- [%' AND ${AGENT_VISIBLE_DOC_SQL} ORDER BY updated_at DESC, path LIMIT 500`,
     )).rows
     for (const r of rows) {
       const hit = parseTodos(r.path, r.body).find((t) => t.id === todoId)
@@ -6466,7 +7047,7 @@ export class ToolRouter {
           deviceId: proj.device_id,
         })
       }
-      const customBotId = !scope ? this.customSubordinateBotIdOf(c.principal, c) : undefined
+      const customBotId = !scope ? this.customSubordinateBotIdOf(c.principal) : undefined
       const managedProj = !scope && proj && proj.bot_agent_id !== null && agentId !== proj.bot_agent_id
         ? { id: proj.id, name: proj.name, slug: proj.slug, bot_agent_id: proj.bot_agent_id, bot_session_id: proj.bot_session_id }
         : undefined
@@ -6520,6 +7101,11 @@ export class ToolRouter {
           projectId: scope.projectId,
         })
       }
+      if (customBotId && replyTo === 'chief') {
+        throw new ProtocolError('E_FORBIDDEN', 'subordinate bot cannot send with reply_to="chief"; use reply_to="bot" or notify_anywhere', {
+          callerBotId: customBotId,
+        })
+      }
       let fromSession: string | undefined = a.from_session ?? (scope?.botSessionId ?? undefined)
       if (!fromSession && customBotId && replyTo === 'bot') {
         const own = (await this.hub.db.query<{ id: string }>(
@@ -6547,6 +7133,12 @@ export class ToolRouter {
           throw new ProtocolError('E_FORBIDDEN', 'from_session must belong to this project', {
             fromSession,
             projectId: scope.projectId,
+          })
+        }
+        if (customBotId && origin.agent_id !== customBotId) {
+          throw new ProtocolError('E_FORBIDDEN', 'from_session must belong to the calling bot', {
+            fromSession,
+            callerBotId: customBotId,
           })
         }
         this.noPrivate(origin, 'dispatch receipts')
@@ -6716,8 +7308,11 @@ export class ToolRouter {
         let committed: Awaited<ReturnType<typeof commit>> | undefined
         for (let attempt = 0; attempt < 5; attempt++) {
           const latestDoc = attempt === 0 ? doc : await getDoc(this.hub.db, doc.path)
-          if (!latestDoc) {
+          if (!latestDoc || latestDoc.agent_access === 'none') {
             throw new ProtocolError('E_DOC_NOT_FOUND', `todo document "${doc.path}" no longer exists`, { path: doc.path, todoId: todo.id })
+          }
+          if (latestDoc.agent_access !== 'open' || forbiddenTarget(latestDoc.path) !== undefined) {
+            throw new ProtocolError('E_FORBIDDEN', `todo document "${doc.path}" is read-only or locked against agent updates`, { path: doc.path, todoId: todo.id })
           }
           const latestTodo = attempt === 0 ? todo : parseTodos(latestDoc.path, latestDoc.body).find((t) => t.id === todo.id)
           if (!latestTodo) {
@@ -6777,6 +7372,15 @@ export class ToolRouter {
             })
           : undefined
 
+        const linkedPendingCard = await this.findLinkedPendingCardForDispatch({
+          sessionId,
+          taskId: task.id,
+          todoId: todo.id,
+          projectId: proj?.id ?? scope?.projectId ?? null,
+        })
+        const launchHint = linkedPendingCard
+          ? `该待办/会话已关联未结收件箱卡片 card="${linkedPendingCard.id}"（状态：${linkedPendingCard.turnState}）。严禁在本轮刚派单后调用 review_request/inbox_request 发「收到/已派发/正在处理」类进度回复（会误把状态翻成「已回复」）；请直接结束本轮，待执行回执完成后再携真实新结果传 card="${linkedPendingCard.id}" 原地更新原卡。`
+          : undefined
         const suggestedContinue = reusedContextSessions
           .filter((m) => m.recommendedAction === 'continue_session')
           .map((m) => ({ id: m.id, title: m.title, agent_id: m.agentId, state: m.state, files_touched: m.filesTouched.slice(0, 6) }))
@@ -6792,6 +7396,8 @@ export class ToolRouter {
           when: effectiveWhen,
           queued: delivered.queued,
           landed: delivered.landed,
+          ...(linkedPendingCard ? { linked_pending_card: linkedPendingCard } : {}),
+          ...(launchHint ? { hint: launchHint } : {}),
           ...(reusedContextSessions.length > 0 ? {
             context_attached: outboundText !== promptText,
             reused_context_sessions: reusedContextSessions.map((m) => ({
@@ -6967,7 +7573,7 @@ export class ToolRouter {
     }
 
     // Chief/admin (or Custom Subordinate Bot) proposal flow
-    const customBotId = this.customSubordinateBotIdOf(c.principal, c)
+    const customBotId = this.customSubordinateBotIdOf(c.principal)
     let row: CandidateRow | undefined
     if (typeof a['candidate'] === 'string' && a['candidate'].trim() !== '') {
       if (customBotId !== undefined) {
@@ -7510,7 +8116,7 @@ export class ToolRouter {
             }
           }
           const existingDetail = await getDoc(this.hub.db, reqDetail)
-          if (!existingDetail) {
+          if (!existingDetail || existingDetail.agent_access === 'none') {
             throw new ProtocolError('E_DOC_NOT_FOUND', `detail document "${reqDetail}" not found`, { path: reqDetail })
           }
           explicitDetailDoc = reqDetail
@@ -7559,7 +8165,10 @@ export class ToolRouter {
 
         for (let attempt = 0; attempt < MAX_TODO_COMMIT_ATTEMPTS; attempt++) {
           const doc = await getDoc(this.hub.db, targetPath)
-          if ((isBound || targetPath !== 'inbox/tasks') && !doc) {
+          if ((isBound || targetPath !== 'inbox/tasks') && (!doc || doc.agent_access === 'none')) {
+            throw new ProtocolError('E_DOC_NOT_FOUND', `target document "${targetPath}" not found`, { path: targetPath })
+          }
+          if (doc && doc.agent_access === 'none') {
             throw new ProtocolError('E_DOC_NOT_FOUND', `target document "${targetPath}" not found`, { path: targetPath })
           }
           if (doc && doc.agent_access !== undefined && doc.agent_access !== 'open') {
@@ -8024,9 +8633,9 @@ export class ToolRouter {
   }
 
   private async projectDispatchCall(c: Ctx, a: { project?: string; project_id?: string; goal: string; done_when: string[]; context?: string; task?: string; candidate?: string; candidates?: string[]; reply_to: 'chief' | 'user' | 'none'; attachments?: OutboundAttachmentInput[]; permission?: 'read' | 'write' | 'full'; mode_id?: string; request_id: string }): Promise<Record<string, unknown>> {
-    const customBotId = this.customSubordinateBotIdOf(c.principal, c)
+    const customBotId = this.customSubordinateBotIdOf(c.principal)
     if (customBotId === undefined) {
-      this.assertChiefOnly(c.principal, 'project_dispatch', c)
+      this.assertChiefOnly(c.principal, 'project_dispatch')
     }
     return this.idem(c, a.request_id, a, async () => {
       const projectId = await this.resolveTargetProjectId(undefined, a)
@@ -8082,8 +8691,15 @@ export class ToolRouter {
         candRows.push(crow)
       }
 
+      const effectiveReplyTo: 'chief' | 'bot' | 'user' | 'none' = customBotId !== undefined && a.reply_to === 'chief' ? 'bot' : a.reply_to
       let fromSession: string | undefined
-      if (a.reply_to === 'chief') {
+      if (customBotId !== undefined && effectiveReplyTo === 'bot') {
+        const own = (await this.hub.db.query<{ id: string }>(
+          `SELECT id FROM sessions WHERE agent_id=$1 AND state<>'archived' AND privacy='normal' AND worker=false ORDER BY last_at DESC LIMIT 1`,
+          [customBotId],
+        )).rows[0]
+        if (own) fromSession = own.id
+      } else if (effectiveReplyTo === 'chief') {
         const chiefs = (await this.hub.db.query<{ id: string }>(
           `SELECT s.id FROM sessions s JOIN devices d ON d.id=s.device_id
             WHERE s.state<>'archived' AND s.privacy='normal'
@@ -8201,11 +8817,11 @@ export class ToolRouter {
       try {
         const cmid = 'chief:prj:' + createHash('sha256').update(c.actor + '\0' + a.request_id).digest('hex').slice(0, 36)
         const inputId = '00000000-0000-4000-8000-' + createHash('sha256').update(cmid).digest('hex').slice(0, 12)
-        if (a.reply_to !== 'none') {
+        if (effectiveReplyTo !== 'none') {
           await this.hub.db.query(
             `INSERT INTO agent_dispatch_receipts(actor,request_id,session_id,input_id,from_session,reply_to,project_id,dispatch_depth,agent_id,device_id,task_id,intent_id,created_at)
              VALUES($1,$2,$3,$4,$5,$6,$7,1,$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING`,
-            [c.actor, a.request_id, botSessionId, inputId, fromSession ?? null, a.reply_to, proj.id, botAgentId, proj.bot_device_id ?? proj.device_id, a.task ?? null, intent, this.now()],
+            [c.actor, a.request_id, botSessionId, inputId, fromSession ?? null, effectiveReplyTo, proj.id, botAgentId, proj.bot_device_id ?? proj.device_id, a.task ?? null, intent, this.now()],
           )
         }
         const dispatchPreview = `[${proj.name}] ${a.goal.replace(/\s+/g, ' ').trim()}`.slice(0, 180)

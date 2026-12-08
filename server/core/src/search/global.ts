@@ -11,7 +11,7 @@ import type { SourceHealthState } from '../sources/types.ts'
 import { SourcesService } from '../sources/service.ts'
 import type { Hub } from '../hub/hub.ts'
 import type { Config } from '../config.ts'
-import { searchDocs, type DegradedReason } from '../docs/query.ts'
+import { findFirstMatchLine, searchDocs, type DegradedReason } from '../docs/query.ts'
 import type { EmbeddingClient } from '../docs/embeddings.ts'
 import type { Tokenizer } from '../docs/tokenize.ts'
 import { scrubText } from '../digest/scrub.ts'
@@ -39,6 +39,7 @@ export interface GlobalSearchDocHit {
   revision: number
   lang: 'zh' | 'en'
   snippet: string
+  line?: number
   score: number
   matchedBy?: ('vector' | 'fts' | 'substring')[]
   updatedAt: number
@@ -118,6 +119,7 @@ export interface GlobalSearchResponse {
   query: string
   docsMode: 'hybrid' | 'fts' | 'substring'
   docsDegradedReason?: DegradedReason
+  partialErrors?: GlobalSearchType[]
   docs: GlobalSearchDocHit[]
   sessions: GlobalSearchSessionHit[]
   tasks: GlobalSearchTaskHit[]
@@ -286,6 +288,7 @@ export async function runGlobalSearch(
       const body = meta?.body ?? ''
       const zone = docZoneOf(h.path, body)
       const isSealed = zone === 'sealed' || isSealedPath(h.path) || meta?.agent_access === 'none'
+      const line = isSealed || isHtmlDocPath(h.path) ? undefined : (h.line ?? findFirstMatchLine(body, q))
       return {
         path: h.path,
         title: docTitleOf(h.path, body),
@@ -294,6 +297,7 @@ export async function runGlobalSearch(
         revision: h.revision,
         lang: h.lang,
         snippet: isSealed ? '' : h.snippet,
+        ...(line !== undefined ? { line } : {}),
         score: h.score ?? h.rank,
         ...(h.matchedBy ? { matchedBy: h.matchedBy } : {}),
         updatedAt: meta ? Number(meta.updated_at) : 0,
@@ -632,20 +636,38 @@ export async function runGlobalSearch(
     }))
   }
 
+  const partialErrors: GlobalSearchType[] = []
+  let firstError: unknown
+  const runBucket = async <T>(type: GlobalSearchType, fn: () => Promise<T>, fallback: T): Promise<T> => {
+    if (!types.has(type)) return fallback
+    try {
+      return await fn()
+    } catch (err) {
+      partialErrors.push(type)
+      if (firstError === undefined) firstError = err
+      return fallback
+    }
+  }
+
   const [{ docsMode, docsDegradedReason, docs }, sessions, tasks, todos, events, sources, projects] = await Promise.all([
-    searchDocsBucket(),
-    searchSessionsBucket(),
-    searchTasksBucket(),
-    searchTodosBucket(),
-    searchEventsBucket(),
-    searchSourcesBucket(),
-    searchProjectsBucket(),
+    runBucket('doc', searchDocsBucket, { docsMode: 'fts' as const, docsDegradedReason: undefined, docs: [] }),
+    runBucket('session', searchSessionsBucket, []),
+    runBucket('task', searchTasksBucket, []),
+    runBucket('todo', searchTodosBucket, []),
+    runBucket('event', searchEventsBucket, []),
+    runBucket('source', searchSourcesBucket, []),
+    runBucket('project', searchProjectsBucket, []),
   ])
+
+  if (partialErrors.length >= types.size && firstError !== undefined) {
+    throw firstError
+  }
 
   return {
     query: q,
     docsMode,
     ...(docsDegradedReason ? { docsDegradedReason } : {}),
+    ...(partialErrors.length > 0 ? { partialErrors } : {}),
     docs,
     sessions,
     tasks,

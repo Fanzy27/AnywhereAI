@@ -4,7 +4,9 @@
  *  flight) is recorded as `unknown` and is NEVER re-sent automatically (dev-standards §4.7) - the caller must verify and use a new clientMessageId.
  */
 import { randomUUID, createHash } from 'node:crypto'
-import { ProtocolError, QUEUE_LIMIT, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, isBuiltinMonitorBotName, isBuiltinReporterBotName, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, isUserQueueOrigin, type AgentDeliveryCapabilities, type AskMode, type DeliveryMode, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
+import { ProtocolError, QUEUE_LIMIT, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, isBuiltinMonitorBotName, isBuiltinReporterBotName, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, isUserQueueOrigin, type AgentDeliveryCapabilities, type AskMode, type BotExecutionMode, type BotRegistryRecord, type BotSwitchModeRequest, type BotSwitchModeResult, type DeliveryMode, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
+import { executeBotFallbackToDefault, executeBotModeSwitch, replayPendingRebindQueuesForDevice } from '../bots/switch.ts'
+import { expectedMemoryToolsForKind } from '../bots/memory-mcp.ts'
 import type { DigestService } from '../digest/service.ts'
 import { truncateText } from '../digest/summarize.ts'
 import { scrubText } from '../digest/scrub.ts'
@@ -223,6 +225,8 @@ export class Hub {
   private readonly reconcileInFlight = new Map<string, Promise<boolean>>()
   /** Delayed follow-up timers after connect when a device still had pending outbox items. */
   private readonly connectReconcileTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /** Per-device sessions deferred on connect (`pendingOutboxSessions`) awaiting `core.outbox.drained` before reconciliation. */
+  private readonly pendingOutboxReconcile = new Map<string, Set<string>>()
   /** Digest store (core.digest.push + imported session summary extraction); set by boot, undefined in unit setups that do not need it. */
   digest: {
     push(deviceId: string, p: ParamsOf<'core.digest.push'>): Promise<number>
@@ -243,6 +247,18 @@ export class Hub {
   docAssets: import('../docs/assets.ts').DocAssetStore | undefined
   /** File-based Bot org hierarchy, self-maintained nameplates & per-bot long-term memory; set by boot. */
   botOrg: import('../bots/org.ts').BotOrgService | undefined
+  /** Server-side Bot Registry (SSOT for Bot identity, permissions, memory, org, execution mode). */
+  botRegistry: import('../bots/registry.ts').BotRegistryService | undefined
+  /** Unified server-side pre-turn capability injection layer & receipt/drift tracker. */
+  botInjection: import('../bots/injection.ts').BotInjectionService | undefined
+  /** External Bot integration service (Routine Webhook wakeup + Unified Remote MCP callback). */
+  externalBots: import('../bots/external.ts').ExternalBotService | undefined
+  /** Per-session incremental injection hash cache for non-DSH executors (local CLI/ACP). */
+  private readonly hubInjectionState = new Map<string, { contractHash?: string | undefined; sectionHashes: Record<string, string> }>()
+  /** In-memory cache of active per-Bot isolated executor bearer tokens (`claude`/`codex`/`antigravity`), revoked on switch or delete. */
+  private readonly executorBotTokens = new Map<string, { token: string; tokenId: string; deviceId: string; engine: 'claude' | 'codex' | 'antigravity' }>()
+  /** Optional hook set by boot to kick the wake dispatcher when a Bot recovers from circuit_open or switches host. */
+  onBotExecutorRecovered: ((botId: string) => void) | undefined
   /** User-configured custom prompt rules for built-in background bots (monitor / reporter). */
   builtinBotRules: import('../bots/builtin-rules.ts').BuiltinBotRulesService | undefined
   /** Durable reminders (reminders round 2026-11-23); set by boot. */
@@ -301,6 +317,25 @@ export class Hub {
     d.store.addListener({
       onEvents: (c) => {
         for (const e of c.events) d.fanout.publish(c.sessionId, { type: 'event', event: e })
+        // Detect mid-run auth expiration or process crash/disconnect on non-DSH Bot executors and trip circuit breaker!
+        if (this.botRegistry && c.meta.worker !== true && c.meta.kind !== 'ask-fork') {
+          for (const e of c.events) {
+            if (Array.isArray(e.agentPath) && e.agentPath.length > 0) continue
+            if (e.kind === 'turn_ended' && e.outcome.kind === 'failed') {
+              const fc = e.outcome.failure
+              const reason = e.outcome.reason || `turn failed (${fc})`
+              if (fc === 'auth' || fc === 'runtime_exited') {
+                const causeCode = fc === 'auth' ? 'E_UNAUTHENTICATED' : 'E_RUNTIME_EXITED'
+                void this.handleBotSessionRuntimeEventFailure(c.sessionId, causeCode, reason).catch(() => undefined)
+                break
+              }
+            } else if (e.kind === 'exited' && (e.code !== 0 || (typeof e.reason === 'string' && e.reason.trim() !== ''))) {
+              const reason = e.reason?.trim() || `executor process exited (${String(e.code ?? 'signal')})`
+              void this.handleBotSessionRuntimeEventFailure(c.sessionId, 'E_RUNTIME_EXITED', reason).catch(() => undefined)
+              break
+            }
+          }
+        }
         if (!this.push || c.meta.worker === true || c.meta.kind === 'ask-fork') return
         for (const e of c.events) {
           if (e.kind !== 'app_request' || e.requestKind === 'service') continue
@@ -392,10 +427,16 @@ export class Hub {
       clearTimeout(reconTimer)
       this.connectReconcileTimers.delete(deviceId)
     }
+    this.pendingOutboxReconcile.delete(deviceId)
     this.presence.set(deviceId, { state: 'offline' })
     this.offlineSince.set(deviceId, since)
     this.savePresence(deviceId, 'offline', since)
     this.fireOnline(deviceId, false)
+    if (this.botRegistry && !this.shuttingDown) {
+      void this.handleDeviceOfflineForRunningBots(deviceId).catch((err: unknown) => {
+        this.log.warn({ deviceId, err: err instanceof Error ? err.message : String(err) }, 'failed to trip circuit breaker for disconnected Bot executor sessions')
+      })
+    }
   }
   /** Subscribe to device online/offline transitions (a replaced link does not count as offline). */
   onOnlineChange(fn: (deviceId: string, online: boolean) => void): () => void { this.onlineListeners.add(fn); return () => this.onlineListeners.delete(fn) }
@@ -405,6 +446,11 @@ export class Hub {
     if (this.shuttingDown) return
     this.fanout.publishGlobal({ type: 'device_presence', deviceId, online, at: Date.now() })
     for (const l of this.onlineListeners) { try { l(deviceId, online) } catch (e) { this.log.error({ err: (e as Error).message }, 'online listener failed') } }
+    if (online && this.botRegistry) {
+      void replayPendingRebindQueuesForDevice(this, deviceId).catch((err: unknown) => {
+        this.log.warn({ deviceId, err: err instanceof Error ? err.message : String(err) }, 'pending rebind queue replay failed')
+      })
+    }
   }
   private fireReconnect(deviceId: string): void {
     if (this.shuttingDown) return
@@ -441,7 +487,7 @@ export class Hub {
   async ensureDeviceOnline(deviceId: string, maxWaitMs?: number): Promise<void> {
     if (this.isOnline(deviceId)) return
     if (this.offlineGrace.has(deviceId) && await this.waitForDevice(deviceId, maxWaitMs)) return
-    throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId })
+    throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId, reason: 'device_offline' })
   }
   get onlineDevices(): string[] { return [...this.links.keys()] }
   linkOrigin(deviceId: string): string | undefined { return this.links.get(deviceId)?.upgradeOrigin }
@@ -537,7 +583,10 @@ export class Hub {
     }
     const apply = opts.force === true ? 'TRUE' : '$3 >= node_rev'
     const r = await this.db.query<{ node_rev: number }>(
-      `UPDATE devices SET node_hello = CASE WHEN ${apply} THEN $2::jsonb ELSE node_hello END, node_rev = GREATEST(node_rev, $3), name = CASE WHEN ${apply} THEN $4 ELSE name END
+      `UPDATE devices
+          SET node_hello = CASE WHEN ${apply} THEN $2::jsonb ELSE node_hello END,
+              node_rev = GREATEST(node_rev, $3),
+              name = CASE WHEN ${apply} AND NOT COALESCE((info->>'customName')::boolean, false) THEN $4 ELSE name END
         WHERE id=$1 AND revoked_at IS NULL RETURNING node_rev`, [deviceId, JSON.stringify(node), node.revision, node.device.name])
     if (!r.rows[0]) throw new ProtocolError('E_TOKEN_REVOKED', 'device was revoked')
     if (opts.force === true) {
@@ -561,7 +610,86 @@ export class Hub {
     if (this.botOrg && node.agents.some((a) => a.kind === 'server-bot')) {
       void this.botOrg.reconcileFromRuntime({ createIfMissing: this.vault !== undefined }).catch(() => undefined)
     }
+    if (this.botRegistry && node.agents.some((a) => a.kind === 'super' || a.kind === 'server-bot')) {
+      void this.botRegistry.mirrorFromNodeHello(deviceId, node).catch(() => undefined)
+    }
     return r.rows[0].node_rev
+  }
+
+  /**
+   * Resolve a revoked/superseded `deviceId` to the currently active (non-revoked) device that shares its strong
+   * hardware/SSH identity (`deviceIdentityKeys` + same `isSuper` role).
+   *
+   * Security invariants:
+   *  - Never matches by display name alone (requires strong `deviceIdentityKeys`).
+   *  - Never returns another revoked device.
+   *  - Returns `undefined` if the device was revoked without an active same-identity replacement, so revoked devices
+   *    remain strictly denied.
+   */
+  async resolveSupersededDeviceId(
+    deviceId: string,
+    knownNodeHello?: NodeHello | null,
+  ): Promise<string | undefined> {
+    let oldNode = knownNodeHello
+    if (oldNode === undefined) {
+      const row = (await this.db.query<{ revoked_at: number | string | null; node_hello: NodeHello | null }>(
+        `SELECT revoked_at, node_hello FROM devices WHERE id = $1`,
+        [deviceId],
+      )).rows[0]
+      if (!row || row.revoked_at === null) return undefined
+      oldNode = row.node_hello
+    }
+    const oldKeys = deviceIdentityKeys(oldNode)
+    if (oldKeys.length === 0) return undefined
+    const oldKeySet = new Set(oldKeys)
+    const oldIsSuper = Array.isArray(oldNode?.agents) && oldNode.agents.some((a) => a && a.kind === 'super')
+
+    const activeRows = (await this.db.query<{ id: string; node_hello: NodeHello | null }>(
+      `SELECT id, node_hello FROM devices
+        WHERE id <> $1 AND revoked_at IS NULL AND node_hello IS NOT NULL
+        ORDER BY created_at DESC, id DESC`,
+      [deviceId],
+    )).rows
+
+    const matches: string[] = []
+    for (const row of activeRows) {
+      const candNode = row.node_hello
+      if (!candNode) continue
+      const candIsSuper = Array.isArray(candNode.agents) && candNode.agents.some((a) => a && a.kind === 'super')
+      if (candIsSuper !== oldIsSuper) continue
+      if (deviceIdentityKeys(candNode).some((k) => oldKeySet.has(k))) {
+        matches.push(row.id)
+      }
+    }
+    if (matches.length === 0) return undefined
+    return matches.find((id) => this.isOnline(id)) ?? matches[0]
+  }
+
+  /**
+   * Startup self-heal: re-run idempotent device identity adoption for every active (non-revoked) device so historical
+   * dangling references (`acceptances.files`/`images`, `proposals.target`, `bots.host_device_id`, Vault `config.md`)
+   * left behind by prior re-pairings heal immediately on boot without waiting for the next reconnect.
+   */
+  async reconcileSupersededDevicesOnStartup(): Promise<{ adopted: number; acceptancesUpdated: number }> {
+    const active = (await this.db.query<{ id: string; node_hello: NodeHello | null }>(
+      `SELECT id, node_hello FROM devices
+        WHERE revoked_at IS NULL AND node_hello IS NOT NULL
+        ORDER BY created_at DESC, id DESC`,
+    )).rows
+    let adopted = 0
+    let acceptancesUpdated = 0
+    for (const row of active) {
+      if (!row.node_hello) continue
+      const res = await this.adoptSupersededDevices(row.id, row.node_hello).catch((err: unknown) => {
+        this.log.warn({ deviceId: row.id, err: err instanceof Error ? err.message : String(err) }, 'startup superseded device reconciliation failed')
+        return undefined
+      })
+      if (res) {
+        adopted += res.adoptedDeviceIds.length
+        acceptancesUpdated += res.acceptancesUpdated
+      }
+    }
+    return { adopted, acceptancesUpdated }
   }
 
   /**
@@ -571,8 +699,9 @@ export class Hub {
    * (`transport='ssh-relay'` + `remoteHostname`/`remoteHome` or `sshHost`/`sshUser`), or the singleton
    * Super Agent reconnects under a NEW `deviceId` (e.g. after re-pairing, re-adding an SSH relay, or
    * restoring a backup), adopt all operational ownership (`projects`, `sessions`, `session_digest_head`,
-   * `tasks`, `reminders`, `information_sources`, `agent_preferences`, `agent_device_tiers`, `device_agent_tier`)
-   * from any OFFLINE/revoked superseded `deviceId` sharing that identity, and revoke stale un-revoked duplicates.
+   * `tasks`, `reminders`, `information_sources`, `acceptances`, `proposals`, `bots`, `agent_preferences`,
+   * `agent_device_tiers`, `device_agent_tier`) from any OFFLINE/revoked superseded `deviceId` sharing that
+   * identity, and revoke stale un-revoked duplicates.
    *
    * Safety invariants:
    *  - Never matches generic display names alone (requires strong identity keys).
@@ -584,20 +713,17 @@ export class Hub {
   async adoptSupersededDevices(
     deviceId: string,
     node: NodeHello,
-  ): Promise<{ adoptedDeviceIds: string[]; sessionsMoved: number; projectsMoved: number }> {
+  ): Promise<{ adoptedDeviceIds: string[]; sessionsMoved: number; projectsMoved: number; acceptancesUpdated: number }> {
     const targetKeys = deviceIdentityKeys(node)
     if (targetKeys.length === 0) {
-      return { adoptedDeviceIds: [], sessionsMoved: 0, projectsMoved: 0 }
+      return { adoptedDeviceIds: [], sessionsMoved: 0, projectsMoved: 0, acceptancesUpdated: 0 }
     }
     const targetKeySet = new Set(targetKeys)
     const isSuper = node.agents.some((a) => a.kind === 'super')
 
-    const rows = (await this.db.query<{ id: string; revoked_at: string | number | null; node_hello: NodeHello | null }>(
-      // A device already superseded by an earlier adoption holds nothing anymore (everything moved in that tx and a
-      // revoked device cannot gain new rows), so it is skipped instead of re-running ~16 statements per reconnect.
-      `SELECT id, revoked_at, node_hello FROM devices
-        WHERE id <> $1 AND node_hello IS NOT NULL
-          AND revoked_reason IS DISTINCT FROM 'superseded_by_reconnected_device'`,
+    const rows = (await this.db.query<{ id: string; revoked_at: string | number | null; revoked_reason: string | null; node_hello: NodeHello | null }>(
+      `SELECT id, revoked_at, revoked_reason, node_hello FROM devices
+        WHERE id <> $1 AND node_hello IS NOT NULL`,
       [deviceId],
     )).rows
 
@@ -605,20 +731,21 @@ export class Hub {
       if (this.links.has(row.id)) return false
       const candNode = row.node_hello
       if (!candNode) return false
-      const candIsSuper = Array.isArray(candNode.agents) && candNode.agents.some((a) => a.kind === 'super')
+      const candIsSuper = Array.isArray(candNode.agents) && candNode.agents.some((a) => a && a.kind === 'super')
       if (candIsSuper !== isSuper) return false
       const candKeys = deviceIdentityKeys(candNode)
       return candKeys.some((k) => targetKeySet.has(k))
     })
 
     if (candidates.length === 0) {
-      return { adoptedDeviceIds: [], sessionsMoved: 0, projectsMoved: 0 }
+      return { adoptedDeviceIds: [], sessionsMoved: 0, projectsMoved: 0, acceptancesUpdated: 0 }
     }
 
     const now = Date.now()
     const adoptedDeviceIds: string[] = []
     const movedProjectIds = new Set<string>()
     const movedSessionIds = new Set<string>()
+    let acceptancesUpdated = 0
 
     await this.db.tx(async (c) => {
       for (const cand of candidates) {
@@ -649,6 +776,62 @@ export class Hub {
         const rTask = await c.query(`UPDATE tasks SET device_id = $2 WHERE device_id = $1`, [oldId, deviceId])
         const rRem = await c.query(`UPDATE reminders SET device_id = $2 WHERE device_id = $1`, [oldId, deviceId])
         const rSrc = await c.query(`UPDATE information_sources SET device_id = $2 WHERE device_id = $1`, [oldId, deviceId])
+
+        // Migrate Inbox acceptance card file & image deliverables (JSONB arrays) referencing the superseded deviceId.
+        const rAccFiles = await c.query(
+          `UPDATE acceptances
+              SET files = COALESCE(
+                    (SELECT jsonb_agg(
+                       CASE
+                         WHEN jsonb_typeof(t.elem) = 'object' AND t.elem->>'deviceId' = $1
+                         THEN jsonb_set(t.elem, '{deviceId}', to_jsonb($2::text), false)
+                         ELSE t.elem
+                       END
+                       ORDER BY t.ord
+                     )
+                     FROM jsonb_array_elements(files) WITH ORDINALITY AS t(elem, ord)),
+                    '[]'::jsonb
+                  )
+            WHERE jsonb_typeof(files) = 'array'
+              AND EXISTS (
+                SELECT 1 FROM jsonb_array_elements(files) AS e
+                 WHERE jsonb_typeof(e) = 'object' AND e->>'deviceId' = $1
+              )`,
+          [oldId, deviceId],
+        )
+        const rAccImages = await c.query(
+          `UPDATE acceptances
+              SET images = COALESCE(
+                    (SELECT jsonb_agg(
+                       CASE
+                         WHEN jsonb_typeof(t.elem) = 'object' AND t.elem->>'deviceId' = $1
+                         THEN jsonb_set(t.elem, '{deviceId}', to_jsonb($2::text), false)
+                         ELSE t.elem
+                       END
+                       ORDER BY t.ord
+                     )
+                     FROM jsonb_array_elements(images) WITH ORDINALITY AS t(elem, ord)),
+                    '[]'::jsonb
+                  )
+            WHERE jsonb_typeof(images) = 'array'
+              AND EXISTS (
+                SELECT 1 FROM jsonb_array_elements(images) AS e
+                 WHERE jsonb_typeof(e) = 'object' AND e->>'deviceId' = $1
+              )`,
+          [oldId, deviceId],
+        )
+        const rPropTarget = await c.query(
+          `UPDATE proposals
+              SET target = jsonb_set(target, '{deviceId}', to_jsonb($2::text), false)
+            WHERE jsonb_typeof(target) = 'object'
+              AND target->>'deviceId' = $1`,
+          [oldId, deviceId],
+        )
+        const rBots = await c.query(
+          `UPDATE bots SET host_device_id = $2, updated_at = $3 WHERE host_device_id = $1`,
+          [oldId, deviceId, now],
+        )
+        acceptancesUpdated += (rAccFiles.rowCount ?? 0) + (rAccImages.rowCount ?? 0)
 
         const rPrefIns = await c.query(
           `INSERT INTO agent_preferences (device_id, agent_id, permission_mode, mode_id, model, effort, updated_at)
@@ -704,6 +887,10 @@ export class Hub {
           || (rTask.rowCount ?? 0) > 0
           || (rRem.rowCount ?? 0) > 0
           || (rSrc.rowCount ?? 0) > 0
+          || (rAccFiles.rowCount ?? 0) > 0
+          || (rAccImages.rowCount ?? 0) > 0
+          || (rPropTarget.rowCount ?? 0) > 0
+          || (rBots.rowCount ?? 0) > 0
           || (rPrefIns.rowCount ?? 0) > 0
           || (rPrefDel.rowCount ?? 0) > 0
           || (rTierIns.rowCount ?? 0) > 0
@@ -714,12 +901,17 @@ export class Hub {
       }
     })
 
+    // Keep Vault `projects/*/config.md` synchronized with active device_id even if the DB project row was adopted on an earlier version.
+    if (!this.shuttingDown && this.projects && (adoptedDeviceIds.length > 0 || movedProjectIds.size > 0)) {
+      await this.projects.syncConfigDocsForDevice(deviceId).catch(() => undefined)
+    }
+
     if (adoptedDeviceIds.length === 0) {
-      return { adoptedDeviceIds: [], sessionsMoved: 0, projectsMoved: 0 }
+      return { adoptedDeviceIds: [], sessionsMoved: 0, projectsMoved: 0, acceptancesUpdated: 0 }
     }
 
     this.log.info(
-      { deviceId, adoptedDeviceIds, sessionsMoved: movedSessionIds.size, projectsMoved: movedProjectIds.size },
+      { deviceId, adoptedDeviceIds, sessionsMoved: movedSessionIds.size, projectsMoved: movedProjectIds.size, acceptancesUpdated },
       'adopted superseded device identity on reconnect',
     )
 
@@ -756,6 +948,7 @@ export class Hub {
       adoptedDeviceIds,
       sessionsMoved: movedSessionIds.size,
       projectsMoved: movedProjectIds.size,
+      acceptancesUpdated,
     }
   }
 
@@ -804,6 +997,9 @@ export class Hub {
   async deliver(sessionId: string, input: DeliverInput): Promise<DeliverResult & { delivery: 'landed' | 'rejected' }> {
     const s = await this.store.require(sessionId)
     if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
+    if (s.bot_id && s.executor_kind === 'external-mcp' && this.externalBots) {
+      return await this.externalBots.deliverToSession(s, input)
+    }
     if (s.project_id) {
       const proj = (await this.db.query<{ device_id: string }>(`SELECT device_id FROM projects WHERE id=$1`, [s.project_id])).rows[0]
       if (proj && proj.device_id !== s.device_id) {
@@ -812,6 +1008,25 @@ export class Hub {
           expectedDeviceId: proj.device_id,
           deviceId: s.device_id,
         })
+      }
+    }
+    if (s.bot_id && this.botRegistry) {
+      const regBot = await this.botRegistry.getBot(s.bot_id)
+      if (regBot?.status === 'disabled') {
+        throw new ProtocolError('E_CONFLICT', 'bot is currently disabled; re-enable it before sending messages', {
+          reason: 'bot_disabled',
+          botId: regBot.id,
+        })
+      }
+      if (regBot && (regBot.runtimeHealth === 'circuit_open' || regBot.circuitBreaker?.open === true)) {
+        throw new ProtocolError(
+          'E_BOT_CIRCUIT_OPEN',
+          regBot.circuitBreaker?.reason ?? 'Bot executor circuit breaker is open due to capability loss or mid-run disconnect; switch back to the server default executor',
+          {
+            botId: regBot.id,
+            circuitBreaker: (regBot.circuitBreaker ?? { open: true, code: 'E_BOT_CIRCUIT_OPEN', reason: 'runtime capability loss', triggeredAt: Date.now(), fallbackAvailable: true }) as unknown as JsonValue,
+          },
+        )
       }
     }
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
@@ -851,9 +1066,17 @@ export class Hub {
     })).digest('hex')
     const now = Date.now()
 
-    // ledger: insert-or-read
+    // ledger: insert-or-read (store full delivery payload so queued items survive lossless server <-> local mode switches)
+    const deliveryPayload = {
+      text: input.text,
+      when: input.when,
+      ...(input.attachments ? { attachments: input.attachments } : {}),
+      ...(input.origin ? { origin: input.origin } : {}),
+      ...(input.preview !== undefined && input.preview.trim() !== '' ? { preview: input.preview.trim().slice(0, 400) } : {}),
+      ...(input.hidden === true ? { hidden: true } : {}),
+    }
     const ins = await this.db.query(
-      `INSERT INTO deliveries(session_id, client_message_id, input_id, params_hash, status, created_at, updated_at) VALUES ($1,$2,$3,$4,'sending',$5,$5) ON CONFLICT DO NOTHING`, [sessionId, cmid, inputId, ph, now])
+      `INSERT INTO deliveries(session_id, client_message_id, input_id, params_hash, status, payload, created_at, updated_at) VALUES ($1,$2,$3,$4,'sending',$5::jsonb,$6,$6) ON CONFLICT DO NOTHING`, [sessionId, cmid, inputId, ph, JSON.stringify(deliveryPayload), now])
     if ((ins.rowCount ?? 0) === 0) {
       const ex = (await this.db.query<{ input_id: string; params_hash: string; status: string; result: DeliverResult | null }>(`SELECT input_id, params_hash, status, result FROM deliveries WHERE session_id=$1 AND client_message_id=$2`, [sessionId, cmid])).rows[0]
       if (!ex) throw new ProtocolError('E_INTERNAL', 'delivery ledger race')
@@ -871,7 +1094,122 @@ export class Hub {
     }
 
     try {
+      // Batch 3 Rule #5: never silently deliver messages to a Bot whose executor circuit breaker is open or that is disabled!
+      if (s.bot_id && this.botRegistry) {
+        const regBot = await this.botRegistry.getBot(s.bot_id)
+        if (regBot?.status === 'disabled') {
+          await this.db.query(`UPDATE deliveries SET status='rejected', updated_at=$3 WHERE session_id=$1 AND client_message_id=$2`, [sessionId, cmid, Date.now()])
+          throw new ProtocolError('E_CONFLICT', 'bot is currently disabled; re-enable it before sending messages', {
+            reason: 'bot_disabled',
+            botId: regBot.id,
+          })
+        }
+        if (regBot && (regBot.runtimeHealth === 'circuit_open' || regBot.circuitBreaker?.open === true)) {
+          await this.db.query(`UPDATE deliveries SET status='rejected', updated_at=$3 WHERE session_id=$1 AND client_message_id=$2`, [sessionId, cmid, Date.now()])
+          throw new ProtocolError(
+            'E_BOT_CIRCUIT_OPEN',
+            regBot.circuitBreaker?.reason ?? 'Bot executor circuit breaker is open due to capability loss; switch back to the server default executor',
+            {
+              botId: regBot.id,
+              circuitBreaker: (regBot.circuitBreaker ?? { open: true, code: 'E_BOT_CIRCUIT_OPEN', reason: 'runtime capability loss', triggeredAt: Date.now(), fallbackAvailable: true }) as unknown as JsonValue,
+            },
+          )
+        }
+      }
+
+      let preparedReceiptId: string | undefined
+      let pendingInjectionState: { contractHash: string; sectionHashes: Record<string, string> } | undefined
+      if (s.bot_id && s.executor_kind && s.executor_kind !== 'dsh-builtin' && this.botInjection) {
+        const prevInj = this.hubInjectionState.get(sessionId) ?? { sectionHashes: {} }
+        const bundle = await this.botInjection.prepare(
+          s.bot_id,
+          {
+            sessionId,
+            turn: Number(s.turn_count) + 1,
+            executionMode: s.execution_mode ?? undefined,
+            executorKind: s.executor_kind,
+            clientState: {
+              ...(prevInj.contractHash ? { contractHash: prevInj.contractHash } : {}),
+              sectionHashes: prevInj.sectionHashes,
+            },
+          },
+          { kind: 'admin' },
+        )
+        preparedReceiptId = bundle.receiptId
+        const nextHashes: Record<string, string> = { ...prevInj.sectionHashes }
+        for (const delta of bundle.contextDeltas) nextHashes[delta.kind] = delta.hash
+        pendingInjectionState = { contractHash: bundle.contract.hash, sectionHashes: nextHashes }
+        const envelopeSections = [
+          ...(bundle.contract.changed ? [{ kind: 'contract', sourceKind: 'anywhere-contract', text: bundle.contract.text }] : []),
+          ...bundle.contextDeltas.map((d) => ({ kind: d.kind, sourceKind: d.sourceKind, text: d.text })),
+        ]
+        // Always attach `contextEnvelope` on every non-DSH turn (even when `sections` is empty on subsequent turns)
+        // so the executor ALWAYS executes pre-turn live capability introspection and submits a verifiable receipt!
+        params.contextEnvelope = {
+          receiptId: bundle.receiptId,
+          botId: bundle.botId,
+          bundleHash: bundle.bundleHash,
+          contractHash: bundle.contract.hash,
+          sections: envelopeSections,
+          expectedTools: bundle.toolSurface.allowedTools,
+          ...(bundle.toolSurface.expectedMemoryTools ? { expectedMemoryTools: bundle.toolSurface.expectedMemoryTools } : {}),
+        }
+      }
       const res = await this.sendToDevice(s, params)
+      let driftReport: import('@anywhereai/protocol').InjectionDriftReport | undefined
+      if (preparedReceiptId && s.bot_id && res.injectionAck && this.botInjection) {
+        driftReport = await this.botInjection.ack(
+          s.bot_id,
+          {
+            ...res.injectionAck,
+            sessionId,
+            ...(s.executor_kind ? { executorKind: s.executor_kind } : {}),
+            ...(s.execution_mode ? { executionMode: s.execution_mode } : {}),
+          },
+          { kind: 'admin' },
+          { tripBreakerOnCapabilityLoss: s.executor_kind === 'local-cli' || s.executor_kind === 'acp' },
+        ).catch((err: unknown) => {
+          this.log.warn({ sessionId, botId: s.bot_id, err: err instanceof Error ? err.message : String(err) }, 'hub-side injection ack failed')
+          return undefined
+        })
+      }
+      if (s.bot_id && (driftReport?.circuitTripped === true || (res.landed === 'rejected' && res.code === 'E_BOT_CIRCUIT_OPEN'))) {
+        // Ensure the crippled executor stops immediately while keeping queued messages intact for lossless fallback!
+        if (res.landed !== 'rejected' && s.device_id && this.isOnline(s.device_id)) {
+          await this.callDevice(s.device_id, 'node.session.stop', {
+            sessionId,
+            dropQueue: false,
+            reason: 'bot_circuit_breaker',
+          }).catch(() => undefined)
+        }
+        let breaker = driftReport?.circuitBreaker ?? null
+        if (!breaker && this.botRegistry) {
+          breaker = await this.botRegistry.tripCircuitBreaker(s.bot_id, {
+            code: 'E_BOT_CIRCUIT_OPEN',
+            reason: res.reason ?? driftReport?.summary ?? 'Bot executor lost mandatory capabilities at runtime',
+            ...(preparedReceiptId ? { receiptId: preparedReceiptId } : {}),
+          })
+        }
+        await this.store.append(null, sessionId, [{
+          sessionId,
+          agentPath: [],
+          kind: 'notice',
+          tone: 'error',
+          code: 'E_BOT_CIRCUIT_OPEN',
+          text: `执行器能力缺失已触发熔断：${breaker?.reason ?? driftReport?.summary ?? res.reason ?? 'MCP 工具或上下文注入校验失败'}。已停止本次执行以防降级为普通聊天，请点击「一键切回服务端默认执行器」无损恢复。`,
+          receivedAt: Date.now(),
+        }]).catch(() => undefined)
+        await this.db.query(`UPDATE deliveries SET status='rejected', result=$3, updated_at=$4 WHERE session_id=$1 AND client_message_id=$2`, [sessionId, cmid, JSON.stringify(res), Date.now()])
+        throw new ProtocolError('E_BOT_CIRCUIT_OPEN', breaker?.reason ?? driftReport?.summary ?? res.reason ?? 'Bot executor circuit breaker tripped', {
+          botId: s.bot_id,
+          ...(breaker ? { circuitBreaker: breaker as unknown as JsonValue } : {}),
+          ...(driftReport ? { driftReport: driftReport as unknown as JsonValue } : {}),
+        })
+      }
+      if (pendingInjectionState && res.landed !== 'rejected') {
+        this.hubInjectionState.set(sessionId, pendingInjectionState)
+        if (this.hubInjectionState.size > 2_000) this.hubInjectionState.clear()
+      }
       if (res.landed === 'rejected' && res.code === 'E_INTERRUPT_UNSUPPORTED') {
         await this.db.query(`UPDATE deliveries SET status='failed', updated_at=$3 WHERE session_id=$1 AND client_message_id=$2`, [sessionId, cmid, Date.now()])
         throw this.interruptUnsupportedError(s, decl, deliveryCaps, res.reason)
@@ -894,6 +1232,25 @@ export class Hub {
       const unknown = e instanceof ProtocolError && e.code === 'E_OUTCOME_UNKNOWN'
       // E_DEVICE_OFFLINE from callDevice/send => nothing was written => retryable; an explicit device error => not executed.
       await this.db.query(`UPDATE deliveries SET status=$3, updated_at=$4 WHERE session_id=$1 AND client_message_id=$2`, [sessionId, cmid, unknown ? 'unknown' : 'failed', Date.now()])
+      if (
+        s.bot_id
+        && (s.executor_kind === 'local-cli' || s.executor_kind === 'acp')
+        && e instanceof ProtocolError
+        && e.code !== 'E_BOT_CIRCUIT_OPEN'
+        && (
+          e.code === 'E_DEVICE_OFFLINE'
+          || e.code === 'E_OUTCOME_UNKNOWN'
+          || e.code === 'E_AGENT_UNAVAILABLE'
+          || e.code === 'E_UNAUTHENTICATED'
+          || e.code === 'E_CAPABILITY_UNSUPPORTED'
+        )
+      ) {
+        const detailStr = e.details ? JSON.stringify(e.details) : ''
+        const causeCode = e.code === 'E_CAPABILITY_UNSUPPORTED' && detailStr.includes('executor_not_authenticated')
+          ? 'E_UNAUTHENTICATED'
+          : e.code
+        await this.tripBotCircuitBreakerForRuntimeFailure(s.bot_id, sessionId, causeCode, e.message).catch(() => undefined)
+      }
       throw e
     }
   }
@@ -951,16 +1308,31 @@ export class Hub {
     )).rows[0]?.next_turn ?? 0
     const knownTurnCount = Math.max(Number(s.turn_count) || 0, Number(digestNextTurn) || 0)
     const permissionMode = s.permission_mode ?? (s.started_by === 'device' ? 'write' : s.writes ? 'write' : 'read')
+    const botRecord = s.bot_id && this.botRegistry
+      ? await this.botRegistry.getBot(s.bot_id).catch(() => undefined)
+      : undefined
+    const botRuntime = s.bot_id && (s.executor_kind === 'local-cli' || s.executor_kind === 'acp')
+      ? await this.buildBotRuntimeOpenConfig(s.bot_id, deviceId)
+      : undefined
+    // Never forward a previous executor's incompatible model/effort (e.g. DSH `dsh-default`) into a switched
+    // isolated CLI/ACP executor; use ONLY the model configured explicitly for that executor's auth profile.
+    const effectiveModel = botRuntime
+      ? botRuntime.providerAuth?.model
+      : (s.model ?? botRecord?.model ?? undefined)
+    const effectiveEffort = botRuntime
+      ? undefined
+      : (s.effort ?? botRecord?.effort ?? undefined)
     const openPayload = {
       agentId: s.agent_id, mode: (s.engine_ref ? 'resume' : 'new') as 'resume' | 'new', sessionId: s.id, writes: permissionMode !== 'read', permissionMode,
       ...(s.cwd ? { cwd: s.cwd } : {}), ...(s.title ? { title: s.title } : {}), ...(s.engine_ref ? { engineRef: s.engine_ref } : {}),
-      ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}),
+      ...(effectiveModel ? { model: effectiveModel } : {}), ...(effectiveEffort ? { effort: effectiveEffort } : {}),
       ...(typeof s.plan_mode === 'boolean' ? { planMode: s.plan_mode } : {}),
       ...(s.mode_id ? { modeId: s.mode_id } : {}),
       ...(knownTurnCount > 0 ? { turnCount: knownTurnCount } : {}),
       // A worker session must be re-opened as a worker: falling back to the Bot's permanent conversation would mix the
       // window content into the monitor bot's main chat.
       ...(s.worker === true ? { worker: true } : {}),
+      ...(botRuntime ? { botRuntime } : {}),
     }
     let res: ResultOf<'node.session.open'>
     try {
@@ -1208,6 +1580,10 @@ export class Hub {
       }
       const saved = await this.store.upsertSession(input.deviceId, meta, mirror, undefined, projectOverride)
       sessionPersisted = true
+      if (isSingleSessionKind(decl.kind) && input.worker !== true && this.botRegistry) {
+        const regId = decl.kind === 'super' ? 'chief' : input.agentId
+        await this.botRegistry.bindPrimarySession(regId, saved.id, input.deviceId, input.agentId).catch(() => undefined)
+      }
       if (input.persistPreferences === true && input.mode === 'new' && input.worker !== true) {
         const prefPatch: AgentPreferencePatch = {}
         const echoesProjectPerm = Boolean(lockedProject && callerExplicitPermissionMode === lockedProject.default_permission)
@@ -1392,6 +1768,17 @@ export class Hub {
       return null
     }
     const saved = await this.agentPreferences.upsert(deviceId, agentId, patch)
+    if (this.botRegistry && (patch.model !== undefined || patch.effort !== undefined)) {
+      const sets: string[] = ['updated_at = $2']
+      const vals: unknown[] = [agentId, saved.updatedAt]
+      let idx = 3
+      if (patch.model !== undefined) { sets.push(`model = $${idx++}`); vals.push(patch.model) }
+      if (patch.effort !== undefined) { sets.push(`effort = $${idx++}`); vals.push(patch.effort) }
+      await this.db.query(
+        `UPDATE bots SET ${sets.join(', ')} WHERE status <> 'deleted' AND id = $1`,
+        vals,
+      ).catch(() => undefined)
+    }
     this.fanout.publishGlobal({ type: 'agent_preferences_updated', deviceId, agentId, at: saved.updatedAt })
     return saved
   }
@@ -1458,16 +1845,36 @@ export class Hub {
    * instead of serving a stale catalogue (bugfix-contract §3.1).
    */
   async agentCatalog(agentId: string, deviceIdHint?: string, now = Date.now()): Promise<AgentCatalog> {
-    const deviceId = await this.resolveOnlineAgentDevice(agentId, deviceIdHint)
-    const key = `${deviceId}\u0000${agentId}`
+    let effectiveAgentId = agentId
+    let effectiveDeviceHint = deviceIdHint
+    const regBot = this.botRegistry
+      ? await this.botRegistry.getBot(agentId).catch(() => undefined)
+      : undefined
+    if (regBot && regBot.status !== 'deleted') {
+      if (regBot.hostAgentId) effectiveAgentId = regBot.hostAgentId
+      if (regBot.hostDeviceId) effectiveDeviceHint = regBot.hostDeviceId
+    }
+    const deviceId = await this.resolveOnlineAgentDevice(effectiveAgentId, effectiveDeviceHint)
+    const key = `${deviceId}\u0000${effectiveAgentId}`
     const cached = this.catalogs.get(key)
     const ttl = cached && cached.value.models.length === 0 ? 3_000 : 60_000
-    if (cached && now - cached.at < ttl) return cached.value
-    // A cold catalogue probe may have to start the engine (codex app-server, a wrapper that opens a tunnel): 30 s, and the
-    // RPC itself uses the same budget so the default 4 s node timeout cannot turn a slow start into "no models".
-    const value = await this.callDevice(deviceId, 'node.agent.catalog', { agentId }, 30_000)
-    this.catalogs.set(key, { at: now, value })
-    if (this.catalogs.size > 500) for (const [k, v] of this.catalogs) if (now - v.at >= 60_000) this.catalogs.delete(k)
+    let value: AgentCatalog
+    if (cached && now - cached.at < ttl) {
+      value = cached.value
+    } else {
+      // A cold catalogue probe may have to start the engine (codex app-server, a wrapper that opens a tunnel): 30 s, and the
+      // RPC itself uses the same budget so the default 4 s node timeout cannot turn a slow start into "no models".
+      value = await this.callDevice(deviceId, 'node.agent.catalog', { agentId: effectiveAgentId }, 30_000)
+      this.catalogs.set(key, { at: now, value })
+      if (this.catalogs.size > 500) for (const [k, v] of this.catalogs) if (now - v.at >= 60_000) this.catalogs.delete(k)
+    }
+    if (regBot && regBot.status !== 'deleted' && (regBot.model || regBot.effort)) {
+      return {
+        ...value,
+        ...(regBot.model ? { model: regBot.model } : {}),
+        ...(regBot.effort ? { effort: regBot.effort } : {}),
+      }
+    }
     return value
   }
 
@@ -3093,9 +3500,9 @@ export class Hub {
     opts: { skipSessionIds?: ReadonlySet<string> } = {},
   ): Promise<number> {
     const rows = (await this.db.query<{
-      id: string; started_by: string; engine_ref: string | null; state: string; working_mode: string | null; background_tasks: Array<{ taskId: string }> | null; pending_requests: string[]; last_at: number
+      id: string; started_by: string; engine_ref: string | null; state: string; working_mode: string | null; background_tasks: Array<{ taskId: string }> | null; pending_requests: string[]; last_at: number; bot_id: string | null; executor_kind: string | null
     }>(
-      `SELECT id, started_by, engine_ref, state, working_mode, background_tasks, pending_requests, last_at
+      `SELECT id, started_by, engine_ref, state, working_mode, background_tasks, pending_requests, last_at, bot_id, executor_kind
          FROM sessions
         WHERE device_id=$1
           AND (state IN ('running','waiting_user') OR working_mode IS NOT NULL OR jsonb_array_length(background_tasks) > 0)`,
@@ -3153,6 +3560,16 @@ export class Hub {
         await this.store.append(null, row.id, drafts)
         finalized++
         this.log.info({ sessionId: row.id, deviceId, reason }, 'finalized an interrupted turn after a runtime restart')
+        if (isTurnRunning && row.bot_id && (row.executor_kind === 'local-cli' || row.executor_kind === 'acp')) {
+          await this.tripBotCircuitBreakerForRuntimeFailure(
+            row.bot_id,
+            row.id,
+            reason === 'runtime_restarted' ? 'E_RUNTIME_RESTARTED' : 'E_DEVICE_OFFLINE',
+            reason === 'runtime_restarted'
+              ? `host device ${deviceId} runtime restarted mid-turn`
+              : `host device ${deviceId} disconnected mid-turn`,
+          ).catch(() => undefined)
+        }
       } catch (e) {
         this.log.warn({ sessionId: row.id, err: (e as Error).message }, 'could not finalize an interrupted turn')
       }
@@ -3458,19 +3875,33 @@ export class Hub {
   ): Promise<void> {
     if (this.shuttingDown || !this.isOnline(deviceId)) return
     const pendingSet = new Set(opts.pendingOutboxSessions ?? [])
+    const prevTimer = this.connectReconcileTimers.get(deviceId)
+    if (prevTimer) {
+      clearTimeout(prevTimer)
+      this.connectReconcileTimers.delete(deviceId)
+    }
+    if (pendingSet.size > 0) {
+      // Track deferred post-reconnect outbox sessions BEFORE awaiting the immediate probe so an early
+      // `core.outbox.drained` notification reconciles them cleanly without opening the door to live-stream probes.
+      this.pendingOutboxReconcile.set(deviceId, new Set(pendingSet))
+    } else {
+      this.pendingOutboxReconcile.delete(deviceId)
+    }
     await this.reconcileRunningSessionsForDevice(deviceId, {
       trigger: opts.bootChanged ? 'connect_new_boot' : 'connect_reconnect',
       ...(pendingSet.size > 0 ? { skipSessionIds: pendingSet } : {}),
     }).catch(() => 0)
 
-    if (pendingSet.size > 0 && !this.shuttingDown && this.isOnline(deviceId)) {
-      const prevTimer = this.connectReconcileTimers.get(deviceId)
-      if (prevTimer) clearTimeout(prevTimer)
+    const remainingPending = this.pendingOutboxReconcile.get(deviceId)
+    if (remainingPending && remainingPending.size > 0 && !this.shuttingDown && this.isOnline(deviceId)) {
       const timer = setTimeout(() => {
         this.connectReconcileTimers.delete(deviceId)
+        const leftover = this.pendingOutboxReconcile.get(deviceId)
+        this.pendingOutboxReconcile.delete(deviceId)
+        if (!leftover || leftover.size === 0) return
         void this.reconcileRunningSessionsForDevice(deviceId, {
           trigger: 'connect_outbox_followup',
-          sessionIds: [...pendingSet],
+          sessionIds: [...leftover],
         }).catch(() => 0)
       }, 3_500)
       timer.unref?.()
@@ -3478,6 +3909,34 @@ export class Hub {
     }
 
     await this.reconcileExternalSessionsOnConnect(deviceId)
+  }
+
+  /**
+   * Handle `core.outbox.drained` notifications from a device: only reconcile sessions that were actually
+   * deferred on connect (`pendingOutboxSessions`), ignoring normal online live-streaming outbox flushes
+   * (including from older nodes that emit `core.outbox.drained` on every batch).
+   */
+  async handleOutboxDrained(deviceId: string, sessionIds?: readonly string[]): Promise<number> {
+    if (this.shuttingDown || !this.isOnline(deviceId)) return 0
+    const pending = this.pendingOutboxReconcile.get(deviceId)
+    if (!pending || pending.size === 0) return 0
+    const matched = Array.isArray(sessionIds) && sessionIds.length > 0
+      ? [...new Set(sessionIds)].filter((id) => pending.has(id))
+      : [...pending]
+    if (matched.length === 0) return 0
+    for (const id of matched) pending.delete(id)
+    if (pending.size === 0) {
+      this.pendingOutboxReconcile.delete(deviceId)
+      const timer = this.connectReconcileTimers.get(deviceId)
+      if (timer) {
+        clearTimeout(timer)
+        this.connectReconcileTimers.delete(deviceId)
+      }
+    }
+    return this.reconcileRunningSessionsForDevice(deviceId, {
+      trigger: 'outbox_drained',
+      sessionIds: matched,
+    })
   }
 
   /**
@@ -3643,16 +4102,16 @@ export class Hub {
         botCwd && (resolvedPath === botCwd || resolvedPath.startsWith(`${botCwd}/`) || resolvedPath.startsWith(`${botCwd}\\`)),
       )
       if (!onBotHost) {
-        if (!this.isOnline(proj.device_id)) {
-          throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: proj.device_id })
-        }
-        return { deviceId: proj.device_id, path: resolvedPath }
+        const targetId = await this.resolveDeviceForRead(proj.device_id)
+        return { deviceId: targetId, path: resolvedPath }
       }
     }
     const deviceId = s.device_id
-    if (!deviceId) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-    await this.ensureDeviceOnline(deviceId)
-    return { deviceId, path: rawPath }
+    if (!deviceId) {
+      throw new ProtocolError('E_NOT_FOUND', 'session has no paired device', { reason: 'device_not_found' })
+    }
+    const targetId = await this.resolveDeviceForRead(deviceId)
+    return { deviceId: targetId, path: rawPath }
   }
   /** Validate lexical path rules before forwarding a read-only device file call (the device node re-validates + enforces OS/SSH permissions). */
   private assertDeviceReadPath(rawPath: string): string {
@@ -3675,65 +4134,77 @@ export class Hub {
     return trimmed
   }
 
-  /** Verify a paired device exists, is not revoked, and is currently online for read-only file preview. */
+  /**
+   * Verify a paired device exists, is not revoked (transparently following an already-superseded ID ONLY to an active
+   * non-revoked device with the exact same strong identity), and is currently online for read-only file preview.
+   */
   private async resolveDeviceForRead(deviceId: string): Promise<string> {
-    const row = (await this.db.query<{ id: string; revoked_at: number | null }>(
-      `SELECT id, revoked_at FROM devices WHERE id = $1`,
+    const row = (await this.db.query<{ id: string; revoked_at: number | string | null; node_hello: NodeHello | null }>(
+      `SELECT id, revoked_at, node_hello FROM devices WHERE id = $1`,
       [deviceId],
     )).rows[0]
-    if (!row) throw new ProtocolError('E_NOT_FOUND', 'device not found', { deviceId })
-    if (row.revoked_at !== null) throw new ProtocolError('E_FORBIDDEN', 'device is revoked', { deviceId })
-    if (!this.isOnline(deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId })
-    return row.id
+    if (!row) {
+      throw new ProtocolError('E_NOT_FOUND', 'device not found', { deviceId, reason: 'device_not_found' })
+    }
+    let targetId = row.id
+    if (row.revoked_at !== null) {
+      const successor = await this.resolveSupersededDeviceId(row.id, row.node_hello)
+      if (!successor) {
+        throw new ProtocolError('E_FORBIDDEN', 'device is revoked', { deviceId, reason: 'device_revoked' })
+      }
+      targetId = successor
+    }
+    await this.ensureDeviceOnline(targetId)
+    return targetId
   }
 
   /** Read one file directly from a paired device (read-only; subject to existing device path permissions). */
   async readDeviceFile(deviceId: string, path: string, maxBytes?: number): Promise<ResultOf<'node.file.read'>> {
     const devId = await this.resolveDeviceForRead(deviceId)
     const cleanPath = this.assertDeviceReadPath(path)
-    return this.callDevice(devId, 'node.file.read', { path: cleanPath, ...(maxBytes !== undefined ? { maxBytes } : {}) }, 15_000)
+    return this.callDevice(devId, 'node.file.read', { path: cleanPath, ...(maxBytes !== undefined ? { maxBytes } : {}) }, 25_000)
   }
 
   /** Stat one file or directory directly on a paired device (read-only; subject to existing device path permissions). */
   async statDeviceFile(deviceId: string, path: string): Promise<ResultOf<'node.file.stat'>> {
     const devId = await this.resolveDeviceForRead(deviceId)
     const cleanPath = this.assertDeviceReadPath(path)
-    return this.callDevice(devId, 'node.file.stat', { path: cleanPath }, 15_000)
+    return this.callDevice(devId, 'node.file.stat', { path: cleanPath }, 25_000)
   }
 
   /** Read one binary range `[offset, offset+length)` directly from a paired device as base64 (read-only). */
   async readDeviceFileChunk(deviceId: string, path: string, offset: number, length: number): Promise<ResultOf<'node.file.read_chunk'>> {
     const devId = await this.resolveDeviceForRead(deviceId)
     const cleanPath = this.assertDeviceReadPath(path)
-    return this.callDevice(devId, 'node.file.read_chunk', { path: cleanPath, offset, length }, 20_000)
+    return this.callDevice(devId, 'node.file.read_chunk', { path: cleanPath, offset, length }, 30_000)
   }
 
   /** List one directory directly on a paired device for the right-hand file explorer (read-only). */
   async listDeviceFiles(deviceId: string, path: string): Promise<ResultOf<'node.file.list'>> {
     const devId = await this.resolveDeviceForRead(deviceId)
     const cleanPath = path.trim() === '.' ? '~' : this.assertDeviceReadPath(path)
-    return this.callDevice(devId, 'node.file.list', { path: cleanPath }, 15_000)
+    return this.callDevice(devId, 'node.file.list', { path: cleanPath }, 25_000)
   }
 
   /** Read one file from the session's device (the device's workspace/home scopes apply). No retry ledger: read-only. */
   async readFile(sessionId: string, path: string, maxBytes?: number): Promise<ResultOf<'node.file.read'>> {
     const target = await this.resolveFileTarget(sessionId, path)
-    return this.callDevice(target.deviceId, 'node.file.read', { path: target.path, ...(maxBytes !== undefined ? { maxBytes } : {}) }, 15_000)
+    return this.callDevice(target.deviceId, 'node.file.read', { path: target.path, ...(maxBytes !== undefined ? { maxBytes } : {}) }, 25_000)
   }
   /** Stat one file or directory on the session's device (size, mtime, kind, MIME). Read-only. */
   async statFile(sessionId: string, path: string): Promise<ResultOf<'node.file.stat'>> {
     const target = await this.resolveFileTarget(sessionId, path)
-    return this.callDevice(target.deviceId, 'node.file.stat', { path: target.path }, 15_000)
+    return this.callDevice(target.deviceId, 'node.file.stat', { path: target.path }, 25_000)
   }
   /** Read one binary range `[offset, offset+length)` from the session's device as base64. Read-only. */
   async readFileChunk(sessionId: string, path: string, offset: number, length: number): Promise<ResultOf<'node.file.read_chunk'>> {
     const target = await this.resolveFileTarget(sessionId, path)
-    return this.callDevice(target.deviceId, 'node.file.read_chunk', { path: target.path, offset, length }, 20_000)
+    return this.callDevice(target.deviceId, 'node.file.read_chunk', { path: target.path, offset, length }, 30_000)
   }
   /** List one directory for the inspector's file picker. */
   async listFiles(sessionId: string, path: string): Promise<ResultOf<'node.file.list'>> {
     const target = await this.resolveFileTarget(sessionId, path)
-    return this.callDevice(target.deviceId, 'node.file.list', { path: target.path }, 15_000)
+    return this.callDevice(target.deviceId, 'node.file.list', { path: target.path }, 25_000)
   }
 
   // ── subagents (right-hand inspector panel, 2026-11-22 contract §1) ────────────────────────────────────────────
@@ -3782,17 +4253,357 @@ export class Hub {
       [deviceId, agentId])).rows[0]?.id
   }
 
+  clearSessionInjectionState(sessionId: string): void {
+    this.hubInjectionState.delete(sessionId)
+  }
+
+  /** Trip a non-DSH Bot's circuit breaker idempotently on mid-run disconnect, process crash, or auth expiration. */
+  private async tripBotCircuitBreakerForRuntimeFailure(
+    botId: string,
+    sessionId: string | null,
+    causeCode: string,
+    reason: string,
+  ): Promise<void> {
+    if (!this.botRegistry || this.shuttingDown) return
+    const bot = await this.botRegistry.getBot(botId).catch(() => undefined)
+    if (!bot || bot.status === 'deleted') return
+    if (bot.executorKind !== 'local-cli' && bot.executorKind !== 'acp') return
+    if (bot.runtimeHealth === 'circuit_open' || bot.circuitBreaker?.open === true) return
+
+    const fullReason = `${causeCode}: ${reason}`.slice(0, 900)
+    await this.botRegistry.tripCircuitBreaker(botId, {
+      code: 'E_BOT_CIRCUIT_OPEN',
+      reason: fullReason,
+    })
+    if (sessionId) {
+      const isAuth = causeCode === 'E_UNAUTHENTICATED'
+      const text = isAuth
+        ? `执行器认证已失效或过期（${fullReason}），已触发熔断并停止执行，防止静默降级。请重新完成登录/更新独立凭据，或点击「一键切回服务端默认执行器」无损恢复。`
+        : `执行器运行中断连或异常退出（${fullReason}），已触发熔断并停止执行。请点击「一键切回服务端默认执行器」无损恢复。`
+      await this.store.append(null, sessionId, [{
+        sessionId,
+        agentPath: [],
+        kind: 'notice',
+        tone: 'error',
+        code: 'E_BOT_CIRCUIT_OPEN',
+        text,
+        receivedAt: Date.now(),
+      }]).catch(() => undefined)
+    }
+  }
+
+  private async handleBotSessionRuntimeEventFailure(sessionId: string, causeCode: string, reason: string): Promise<void> {
+    const row = (await this.db.query<{ bot_id: string | null; executor_kind: string | null }>(
+      `SELECT bot_id, executor_kind FROM sessions WHERE id = $1 LIMIT 1`,
+      [sessionId],
+    )).rows[0]
+    if (!row?.bot_id) return
+    if (row.executor_kind !== 'local-cli' && row.executor_kind !== 'acp') return
+    await this.tripBotCircuitBreakerForRuntimeFailure(row.bot_id, sessionId, causeCode, reason)
+  }
+
   /**
-   * The one online device that can mint Bots: it advertises a `kind:'super'` agent (the runtime that hosts them). None =>
-   * E_NO_AGENT; several => E_DEVICE_AMBIGUOUS (the hub never guesses which runtime owns a new Bot).
+   * When a DeviceNode hosting active non-DSH (`local-cli` / `acp`) Bot sessions disconnects past grace,
+   * finalize the interrupted turns cleanly and trip each affected Bot's circuit breaker immediately so the user
+   * sees the one-click fallback banner instead of an infinite spinner or silent downgrade.
    */
-  private async botHostDevice(): Promise<string> {
-    const rows = (await this.db.query<{ id: string; name: string; node_hello: NodeHello | null }>(
-      `SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at, id`)).rows
+  private async handleDeviceOfflineForRunningBots(deviceId: string): Promise<void> {
+    if (this.isOnline(deviceId) || this.shuttingDown) return
+    const rows = (await this.db.query<{
+      id: string
+      bot_id: string
+      executor_kind: string
+      state: string
+      pending_requests: string[]
+      last_at: number
+    }>(
+      `SELECT id, bot_id, executor_kind, state, pending_requests, last_at
+         FROM sessions
+        WHERE device_id = $1
+          AND bot_id IS NOT NULL
+          AND executor_kind IN ('local-cli', 'acp')
+          AND state IN ('running', 'waiting_user')`,
+      [deviceId],
+    )).rows
+    for (const row of rows) {
+      const open = await this.inspectOpenRootTurn(row.id, Number(row.last_at) || Date.now()).catch(() => ({
+        openCalls: [] as Array<{ callId: string; startedAt: number }>,
+        hasReplyAfterLastTool: false,
+        lastEventAt: Number(row.last_at) || Date.now(),
+      }))
+      const endedAt = open.lastEventAt > 0 ? open.lastEventAt : (Number(row.last_at) || Date.now())
+      const drafts: SessionEventDraft[] = [
+        ...open.openCalls.map((c) => ({
+          sessionId: row.id,
+          agentPath: [],
+          kind: 'tool_call_ended' as const,
+          callId: c.callId,
+          result: 'failed' as const,
+          receivedAt: Math.max(endedAt, c.startedAt),
+        })),
+        { sessionId: row.id, agentPath: [], kind: 'turn_ended' as const, outcome: { kind: 'aborted' as const }, receivedAt: endedAt },
+        ...row.pending_requests.map((requestId) => ({
+          sessionId: row.id,
+          agentPath: [],
+          kind: 'app_request_cancelled' as const,
+          requestId,
+          receivedAt: endedAt,
+        })),
+      ]
+      await this.store.append(null, row.id, drafts).catch(() => undefined)
+      await this.tripBotCircuitBreakerForRuntimeFailure(
+        row.bot_id,
+        row.id,
+        'E_DEVICE_OFFLINE',
+        `host device ${deviceId} disconnected mid-turn`,
+      )
+    }
+  }
+
+  /** Mint or reuse this Bot's own independent revocable bearer token for isolated `claude`/`codex`/`antigravity` execution. */
+  async ensureExecutorBotToken(botId: string, deviceId: string, engine: 'claude' | 'codex' | 'antigravity'): Promise<string> {
+    const cached = this.executorBotTokens.get(botId)
+    if (cached && cached.deviceId === deviceId && cached.engine === engine) {
+      return cached.token
+    }
+    const bot = await this.botRegistry?.getBot(botId)
+    if (!bot || bot.status === 'deleted') {
+      throw new ProtocolError('E_NOT_FOUND', 'bot not found for executor token provisioning', { botId })
+    }
+    const issued = await this.auth.issueExecutorBotToken({
+      botId: bot.id,
+      botKind: bot.kind,
+      deviceId,
+      projectId: bot.projectId,
+      ...(cached ? { previousTokenId: cached.tokenId } : {}),
+    })
+    this.executorBotTokens.set(botId, { token: issued.token, tokenId: issued.tokenId, deviceId, engine })
+    return issued.token
+  }
+
+  /** Revoke any cached isolated executor token for `botId` (called on executor switch or Bot deletion). */
+  async revokeExecutorBotToken(botId: string, reason = 'executor_switched'): Promise<void> {
+    const cached = this.executorBotTokens.get(botId)
+    this.executorBotTokens.delete(botId)
+    if (cached) {
+      await this.auth.revokeTokenById(cached.tokenId, reason).catch(() => undefined)
+    }
+  }
+
+  /** Build isolated per-Bot `botRuntime` config for `node.session.open` on `claude` / `codex` / verified ACP (`antigravity`) executors. */
+  private async buildBotRuntimeOpenConfig(
+    botId: string,
+    deviceId: string,
+  ): Promise<NonNullable<ParamsOf<'node.session.open'>['botRuntime']> | undefined> {
+    if (!this.botRegistry) return undefined
+    const bot = await this.botRegistry.getBot(botId)
+    if (!bot || bot.status === 'deleted') return undefined
+    if (bot.runtimeHealth === 'circuit_open' || bot.circuitBreaker?.open === true) {
+      throw new ProtocolError('E_BOT_CIRCUIT_OPEN', bot.circuitBreaker?.reason ?? 'Bot executor circuit breaker is open', {
+        botId: bot.id,
+        circuitBreaker: (bot.circuitBreaker ?? { open: true, code: 'E_BOT_CIRCUIT_OPEN', reason: 'runtime capability loss', triggeredAt: Date.now(), fallbackAvailable: true }) as unknown as JsonValue,
+      })
+    }
+    const engine = bot.executorEngine
+    const isSupportedCli = bot.executorKind === 'local-cli' && (engine === 'claude' || engine === 'codex')
+    const isSupportedAcp = bot.executorKind === 'acp' && engine === 'antigravity'
+    if (!isSupportedCli && !isSupportedAcp) return undefined
+
+    const botToken = await this.ensureExecutorBotToken(bot.id, deviceId, engine)
+    const externalMcpServers: Array<{ slug: string; relayPath: string }> = []
+    if (bot.permissionProfile.canAccessMcpRelay) {
+      const rows = (await this.db.query<{ server_id: string; slug: string }>(
+        `SELECT s.id AS server_id, s.slug
+           FROM mcp_agent_bindings b
+           JOIN mcp_servers s ON s.id = b.server_id
+          WHERE b.agent_id = $1 AND b.enabled = true AND s.enabled = true
+          ORDER BY s.slug ASC, s.id ASC`,
+        [bot.id],
+      )).rows
+      for (const r of rows) {
+        externalMcpServers.push({ slug: r.slug, relayPath: `/api/v1/mcp/relay/${r.server_id}` })
+      }
+    }
+    const providerAuthRaw = await this.botRegistry.getDecryptedExecutorAuth(bot.id).catch(() => undefined)
+    const providerAuth = providerAuthRaw && providerAuthRaw.engine === engine
+      ? {
+          ...(providerAuthRaw.apiKey ? { apiKey: providerAuthRaw.apiKey } : {}),
+          ...(providerAuthRaw.authToken ? { authToken: providerAuthRaw.authToken } : {}),
+          ...(providerAuthRaw.baseUrl ? { baseUrl: providerAuthRaw.baseUrl } : {}),
+          ...(providerAuthRaw.model ? { model: providerAuthRaw.model } : {}),
+        }
+      : undefined
+
+    const expectedMemoryTools = [...expectedMemoryToolsForKind(bot.kind)]
+    const systemContract = [
+      `你是 AnywhereAI 受控 Bot "${bot.name}" (bot_id=${bot.id}, kind=${bot.kind})，当前运行在隔离执行器 (${engine}) 中。`,
+      bot.role ? `职责：${bot.role}` : '',
+      bot.instructions ? `附加说明：${bot.instructions.slice(0, 1500)}` : '',
+      `你只能通过挂载的 MCP 工具完成协作与记忆操作：Hub 工具在 anywhere MCP，长期记忆与受控文档在 anywhere-memory MCP (memory_read/memory_write/doc_list/doc_read/doc_write)。`,
+      `严禁访问宿主机本地文件或执行本地命令；派发实质执行任务前先 todo_add 再传 todo_id 调 agent_send；严禁直接把待办标为完成（必须完工后调用 review_request 发验收卡，未完工禁提前发卡）；已有未结卡必须传原 card="acc_xxx" 原地更新、严禁另开新卡；刚派单/处理中严禁向原卡发「收到/已派发/处理中」纯进度回复（会误翻成「已回复」）；无实质内容需回复用户时仅输出 [NO_REPLY]。`,
+    ].filter(Boolean).join('\n')
+
+    return {
+      botId: bot.id,
+      botKind: bot.kind,
+      executorEngine: engine,
+      botToken,
+      mcpPath: '/api/v1/mcp',
+      memoryMcpPath: `/api/v1/bots/${encodeURIComponent(bot.id)}/mcp`,
+      ...(externalMcpServers.length > 0 ? { externalMcpServers } : {}),
+      expectedTools: [...bot.permissionProfile.allowedTools],
+      expectedMemoryTools,
+      isolated: true,
+      strictMcp: true,
+      systemContract,
+      ...(providerAuth && Object.keys(providerAuth).length > 0 ? { providerAuth } : {}),
+    }
+  }
+
+  /** Losslessly switch a Bot's execution mode (`server` <-> `local`) or rebind its executor/device. */
+  async switchBotExecutionMode(
+    botId: string,
+    req: BotSwitchModeRequest,
+    switchedBy?: string | null,
+  ): Promise<BotSwitchModeResult> {
+    return this.openLanes.run(`bot-switch:${botId}`, () => executeBotModeSwitch(this, botId, req, switchedBy))
+  }
+
+  /**
+   * Synchronize authoritative Bot Registry edits (`PATCH /api/v1/bots/:agentId` or Project Keeper rename) into:
+   *  - `devices.node_hello` (so legacy readers & device agent lists reflect the new name/role/model immediately),
+   *  - primary session (`title`, `model`, `effort`),
+   *  - durable `agent_preferences` + catalog cache invalidation,
+   *  - live online session (`node.session.configure` best-effort when idle),
+   *  - hub-side pre-turn injection cache (so updated name/role/instructions apply on the very next turn).
+   */
+  async syncBotRuntimeAfterUpdate(
+    bot: BotRegistryRecord,
+    patch: {
+      name?: string | undefined
+      role?: string | null | undefined
+      instructions?: string | null | undefined
+      color?: string | null | undefined
+      model?: string | null | undefined
+      effort?: string | null | undefined
+      status?: string | undefined
+    },
+  ): Promise<void> {
+    // 1. Update cached `devices.node_hello` declarations on any non-revoked device advertising this Bot
+    if (patch.name !== undefined || patch.role !== undefined || patch.model !== undefined) {
+      const devRows = (await this.db.query<{ id: string; node_hello: NodeHello | null }>(
+        `SELECT id, node_hello FROM devices WHERE revoked_at IS NULL AND node_hello IS NOT NULL`,
+      )).rows
+      for (const row of devRows) {
+        const hello = row.node_hello
+        if (!hello || !Array.isArray(hello.agents)) continue
+        let changed = false
+        const nextAgents = hello.agents.map((a) => {
+          const match = bot.kind === 'chief'
+            ? a.kind === 'super'
+            : (a.kind === 'server-bot' && (a.id === bot.id || (bot.executorKind === 'dsh-builtin' && a.id === bot.hostAgentId)))
+          if (!match) return a
+          changed = true
+          const next: AgentDecl = {
+            ...a,
+            ...(patch.name !== undefined ? { name: bot.name } : {}),
+          }
+          if (patch.role !== undefined) {
+            if (bot.role && bot.role.trim() !== '') next.role = bot.role.trim()
+            else delete next.role
+          }
+          if (patch.model !== undefined && next.engine) {
+            if (bot.model) next.engine = { ...next.engine, model: bot.model }
+            else {
+              const { model: _drop, ...restEng } = next.engine
+              next.engine = restEng
+            }
+          }
+          return next
+        })
+        if (changed) {
+          await this.saveNodeHello(row.id, { ...hello, agents: nextAgents, revision: Math.max(hello.revision + 1, 1) }, { force: true }).catch(() => undefined)
+        }
+      }
+    }
+
+    // 2. Locate primary session (if any) and sync title / model / effort / injection cache
+    let primarySessionId = bot.primarySessionId ?? null
+    if (!primarySessionId) {
+      const found = (await this.db.query<{ id: string }>(
+        `SELECT id FROM sessions
+          WHERE (bot_id = $1 OR agent_id = $1 OR ($2::text IS NOT NULL AND agent_id = $2))
+            AND kind = 'normal' AND worker = false AND state <> 'archived'
+          ORDER BY created_at ASC, id ASC LIMIT 1`,
+        [bot.id, bot.hostAgentId ?? null],
+      )).rows[0]
+      primarySessionId = found?.id ?? null
+    }
+
+    if (patch.name !== undefined && primarySessionId) {
+      await this.store.patchTitle(primarySessionId, bot.name.slice(0, 80)).catch(() => undefined)
+    }
+
+    if (patch.name !== undefined || patch.role !== undefined || patch.instructions !== undefined) {
+      if (primarySessionId) this.clearSessionInjectionState(primarySessionId)
+    }
+
+    if (patch.model !== undefined || patch.effort !== undefined) {
+      const prefDeviceId = bot.hostDeviceId ?? null
+      const prefAgentId = bot.hostAgentId ?? bot.id
+      if (prefDeviceId) {
+        const prefPatch: AgentPreferencePatch = {
+          ...(patch.model !== undefined ? { model: bot.model ?? null } : {}),
+          ...(patch.effort !== undefined ? { effort: bot.effort ?? null } : {}),
+        }
+        await this.persistAgentPreferences(prefDeviceId, prefAgentId, prefPatch).catch(() => undefined)
+        this.catalogs.delete(`${prefDeviceId}\u0000${prefAgentId}`)
+        if (prefAgentId !== bot.id) this.catalogs.delete(`${prefDeviceId}\u0000${bot.id}`)
+      }
+      if (primarySessionId) {
+        await this.store.applyConfigure(primarySessionId, {
+          ...(patch.model !== undefined ? { model: bot.model ?? null } : {}),
+          ...(patch.effort !== undefined ? { effort: bot.effort ?? null } : {}),
+        }).catch(() => undefined)
+        const sRow = await this.store.getRow(primarySessionId).catch(() => undefined)
+        if (sRow?.device_id && sRow.state === 'idle' && this.isOnline(sRow.device_id)) {
+          await this.callDevice(sRow.device_id, 'node.session.configure', {
+            sessionId: primarySessionId,
+            ...(patch.model !== undefined ? { model: bot.model ?? null } : {}),
+            ...(patch.effort !== undefined ? { effort: bot.effort ?? null } : {}),
+          }).catch(() => undefined)
+        }
+      }
+    }
+  }
+
+  /** One-click lossless fallback back to the server default executor (`server` / `dsh-builtin`). */
+  async fallbackBotToDefault(
+    botId: string,
+    switchedBy?: string | null,
+    reason?: string,
+  ): Promise<BotSwitchModeResult> {
+    return this.openLanes.run(`bot-switch:${botId}`, () => executeBotFallbackToDefault(this, botId, switchedBy, reason))
+  }
+
+  /**
+   * Select an online Bot host device honoring the requested `executionMode` (`server` default | `local`).
+   * Coexists cleanly when both a `server-bot-host` and a `local-bot-host` are online simultaneously.
+   */
+  private async botHostDevice(opts: { executionMode?: BotExecutionMode } = {}): Promise<string> {
+    const rows = (await this.db.query<{ id: string; name: string; platform: string; node_hello: NodeHello | null }>(
+      `SELECT id, name, platform, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at, id`)).rows
     const candidates = rows.filter((r) => this.isOnline(r.id) && (r.node_hello?.agents ?? []).some((a) => a.kind === 'super'))
     if (candidates.length === 0) throw new ProtocolError('E_NO_AGENT', 'no online device can create Bots', { reason: 'no_bot_host' })
-    if (candidates.length > 1) throw new ProtocolError('E_DEVICE_AMBIGUOUS', 'several online devices can create Bots', { candidates: candidates.map((c) => ({ deviceId: c.id, deviceName: c.name })) })
-    return candidates[0]!.id
+    if (candidates.length === 1) return candidates[0]!.id
+    const wantMode = opts.executionMode ?? 'server'
+    const tagged = candidates.filter((c) => {
+      const rawCaps = (c.node_hello?.meta as Record<string, unknown> | undefined)?.['capabilities']
+      const caps = new Set(Array.isArray(rawCaps) ? rawCaps.filter((x): x is string => typeof x === 'string') : [])
+      return wantMode === 'server' ? caps.has('server-bot-host') : caps.has('local-bot-host')
+    })
+    if (tagged.length === 1) return tagged[0]!.id
+    throw new ProtocolError('E_DEVICE_AMBIGUOUS', 'several online devices can create Bots', { candidates: candidates.map((c) => ({ deviceId: c.id, deviceName: c.name })) })
   }
 
   /**
@@ -3823,7 +4634,8 @@ export class Hub {
     const trimmed = params.name.trim()
     if (isBuiltinMonitorBotName(trimmed)) throw new ProtocolError('E_CONFLICT', 'reserved monitor bot name')
     if (isBuiltinReporterBotName(trimmed)) throw new ProtocolError('E_CONFLICT', 'reserved reporter bot name')
-    const deviceId = await this.botHostDevice()
+    const defaultMode = await this.botRegistry?.getDefaultExecutionMode().catch(() => 'server' as const) ?? 'server'
+    const deviceId = await this.botHostDevice({ executionMode: defaultMode })
     const created = await this.callDevice(deviceId, 'node.bot.create', params)
     const declaredRole = typeof params.role === 'string' && params.role.trim() !== '' ? params.role.trim() : undefined
     const declaredAgent: AgentDecl = !created.agent.role && declaredRole
@@ -3832,6 +4644,30 @@ export class Hub {
     await this.rememberBotAgent(deviceId, declaredAgent)
     if (opts?.onBeforeOpen) {
       await opts.onBeforeOpen({ agent: declaredAgent, deviceId })
+    }
+    if (this.botRegistry) {
+      const hostDev = await this.auth.getDevice(deviceId)
+      const rawHostCaps = ((hostDev?.node_hello as NodeHello | null)?.meta as Record<string, unknown> | undefined)?.['capabilities']
+      const hostCaps = new Set(Array.isArray(rawHostCaps) ? rawHostCaps.filter((x): x is string => typeof x === 'string') : [])
+      const effectiveMode: BotExecutionMode = hostCaps.has('local-bot-host') ? 'local' : (hostCaps.has('server-bot-host') ? 'server' : defaultMode)
+      await this.botRegistry.upsertBot({
+        id: declaredAgent.id,
+        kind: params.projectMeta ? 'project' : 'custom',
+        name: params.name,
+        role: declaredRole ?? null,
+        instructions: params.instructions ?? null,
+        color: params.color ?? null,
+        projectId: params.projectMeta?.projectId ?? null,
+        executionMode: effectiveMode,
+        executorKind: 'dsh-builtin',
+        hostDeviceId: deviceId,
+        hostAgentId: declaredAgent.id,
+        model: params.model ?? declaredAgent.engine?.model ?? null,
+        effort: params.effort ?? null,
+        legacyMirrorSource: 'node.bot.create',
+      }).catch((err: unknown) => {
+        this.log.warn({ agentId: declaredAgent.id, err: err instanceof Error ? err.message : String(err) }, 'botRegistry.upsertBot failed')
+      })
     }
     if (this.botOrg) {
       await this.botOrg.ensureBot({
@@ -3860,6 +4696,9 @@ export class Hub {
       ...(params.effort !== undefined ? { effort: params.effort } : {}),
       ...(hasExplicitModelConfig ? { persistPreferences: true } : {}),
     })
+    if (this.botRegistry) {
+      await this.botRegistry.bindPrimarySession(declaredAgent.id, session.id, deviceId, declaredAgent.id).catch(() => undefined)
+    }
     return { agent: declaredAgent, session }
   }
 
@@ -3879,7 +4718,28 @@ export class Hub {
       const rows = (await this.db.query<{ id: string; node_hello: NodeHello | null }>(
         `SELECT id, node_hello FROM devices WHERE revoked_at IS NULL`)).rows
       const matches = rows.filter((r) => (r.node_hello?.agents ?? []).some((a) => a.id === params.agentId))
-      if (matches.length === 0) throw new ProtocolError('E_NOT_FOUND', 'unknown bot', { reason: 'bot_not_found', agentId: params.agentId })
+      if (matches.length === 0) {
+        // Handle server-registry-only / external bots that have no runtime `node_hello` declaration
+        const regBot = await this.botRegistry?.getBot(params.agentId)
+        if (regBot && regBot.status !== 'deleted') {
+          if (regBot.kind === 'chief') throw new ProtocolError('E_CONFLICT', 'the built-in chief cannot be deleted')
+          if (regBot.kind === 'monitor') throw new ProtocolError('E_CONFLICT', 'the built-in monitor bot cannot be deleted')
+          if (regBot.kind === 'reporter') throw new ProtocolError('E_CONFLICT', 'the built-in reporter bot cannot be deleted')
+          const regSessions = (await this.db.query<{ id: string }>(
+            `SELECT id FROM sessions WHERE (bot_id = $1 OR agent_id = $1) AND state <> 'archived'`,
+            [params.agentId],
+          )).rows
+          for (const row of regSessions) await this.store.archive(row.id).catch(() => undefined)
+          await this.mcp?.cleanupAgentBindings(params.agentId)
+          await this.externalBots?.onBotDeleted(params.agentId).catch(() => undefined)
+          await this.auth.revokeAgentTokens(params.agentId, 'bot_deleted')
+          await this.db.query(`DELETE FROM agent_tool_policies WHERE agent_id=$1`, [params.agentId]).catch(() => undefined)
+          if (this.botOrg) await this.botOrg.removeBot(params.agentId).catch(() => undefined)
+          await this.botRegistry!.markDeleted(params.agentId)
+          return { deleted: true }
+        }
+        throw new ProtocolError('E_NOT_FOUND', 'unknown bot', { reason: 'bot_not_found', agentId: params.agentId })
+      }
       if (matches.length > 1) throw new ProtocolError('E_DEVICE_AMBIGUOUS', 'several devices declare this bot', { candidates: matches.map((m) => m.id) })
       deviceId = matches[0]!.id
     }
@@ -3919,10 +4779,19 @@ export class Hub {
       await this.callDevice(deviceId, 'node.bot.delete', { agentId: params.agentId })
     }
     await this.mcp?.cleanupAgentBindings(params.agentId)
+    await this.externalBots?.onBotDeleted(params.agentId).catch(() => undefined)
+    await this.revokeExecutorBotToken(params.agentId, 'bot_deleted').catch(() => undefined)
+    await this.auth.revokeAgentTokens(params.agentId, 'bot_deleted')
+    await this.db.query(`DELETE FROM agent_tool_policies WHERE agent_id=$1`, [params.agentId]).catch(() => undefined)
     await this.saveNodeHello(deviceId, { ...hello!, agents: hello!.agents.filter((a) => a.id !== params.agentId), revision: Math.max(hello!.revision + 1, 1) }, { force: true })
     if (this.botOrg) {
       await this.botOrg.removeBot(params.agentId).catch((err: unknown) => {
         this.log.warn({ agentId: params.agentId, err: err instanceof Error ? err.message : String(err) }, 'botOrg.removeBot failed')
+      })
+    }
+    if (this.botRegistry) {
+      await this.botRegistry.markDeleted(params.agentId).catch((err: unknown) => {
+        this.log.warn({ agentId: params.agentId, err: err instanceof Error ? err.message : String(err) }, 'botRegistry.markDeleted failed')
       })
     }
     return { deleted: true }
@@ -3940,25 +4809,144 @@ export class Hub {
       projectByBot.set(pr.bot_agent_id, pr.id)
     }
     const conversations = new Map<string, string>()
-    for (const s of (await this.db.query<{ device_id: string; agent_id: string; id: string }>(
-      `SELECT DISTINCT ON (device_id, agent_id) device_id, agent_id, id FROM sessions WHERE kind='normal' AND worker=false AND state<>'archived' ORDER BY device_id, agent_id, created_at, id`)).rows) {
-      conversations.set(`${s.device_id}\u0000${s.agent_id}`, s.id)
+    const activeSessionIds = new Set<string>()
+    for (const s of (await this.db.query<{ device_id: string | null; agent_id: string; id: string }>(
+      `SELECT device_id, agent_id, id FROM sessions WHERE kind='normal' AND worker=false AND state<>'archived' ORDER BY created_at, id`)).rows) {
+      activeSessionIds.add(s.id)
+      if (s.device_id) {
+        const key = `${s.device_id}\u0000${s.agent_id}`
+        if (!conversations.has(key)) conversations.set(key, s.id)
+      }
     }
-    const out: Array<{ agent: AgentDecl & { deviceId: string; deviceName: string; deviceOnline: boolean; projectId?: string }; sessionId?: string; projectId?: string }> = []
-    for (const row of (await this.db.query<{ id: string; name: string; node_hello: NodeHello | null }>(
-      `SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at, id`)).rows) {
+    const regBots = this.botRegistry ? await this.botRegistry.listBots({ includeDeleted: false }).catch(() => []) : []
+    const regById = new Map(regBots.map((b) => [b.id, b]))
+    const out: Array<{
+      agent: AgentDecl & {
+        deviceId: string
+        deviceName: string
+        deviceOnline: boolean
+        projectId?: string
+        executionMode?: BotExecutionMode
+        executorKind?: string
+        executorEngine?: string | undefined
+        capabilityStatus?: string
+        runtimeHealth?: string | undefined
+        circuitBreaker?: unknown
+        memoryPath?: string
+        reportsTo?: string | null
+      }
+      sessionId?: string
+      projectId?: string
+      executionMode?: BotExecutionMode
+      executorKind?: string
+      executorEngine?: string | undefined
+      capabilityStatus?: string
+      runtimeHealth?: string | undefined
+      circuitBreaker?: unknown
+    }> = []
+    const allDevices = (await this.db.query<{ id: string; name: string; node_hello: NodeHello | null }>(
+      `SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at, id`)).rows
+    const devNameById = new Map(allDevices.map((d) => [d.id, d.name]))
+    const seenIds = new Set<string>()
+    for (const row of allDevices) {
       for (const agent of row.node_hello?.agents ?? []) {
         if (!isSingleSessionKind(agent.kind)) continue
-        const sessionId = conversations.get(`${row.id}\u0000${agent.id}`)
+        const regId = agent.kind === 'super' ? 'chief' : agent.id
+        if (seenIds.has(regId)) continue
+        const reg = regById.get(regId)
+        const regSid = reg?.primarySessionId && activeSessionIds.has(reg.primarySessionId) ? reg.primarySessionId : undefined
+        const sessionId = regSid ?? conversations.get(`${row.id}\u0000${agent.id}`)
         // A Bot without a conversation is a half-created runtime object (e.g. a failed create); it is not a platform Bot yet.
         if (sessionId === undefined && agent.kind !== 'super') continue
-        const projectId = projectByBot.get(agent.id)
+        const projectId = reg?.projectId ?? projectByBot.get(agent.id) ?? undefined
+        seenIds.add(regId)
+        const effDeviceId = reg?.hostDeviceId ?? row.id
+        const effDeviceName = devNameById.get(effDeviceId) ?? row.name
+        const effEngine = reg
+          ? {
+              ...(agent.engine ?? { runtime: reg.executorEngine ?? 'dsh' }),
+              ...(reg.executorEngine ? { runtime: reg.executorEngine } : {}),
+              ...(reg.model ? { model: reg.model } : {}),
+            }
+          : agent.engine
         out.push({
-          agent: { ...agent, deviceId: row.id, deviceName: row.name, deviceOnline: this.isOnline(row.id), ...(projectId ? { projectId } : {}) },
+          agent: {
+            ...agent,
+            ...(reg ? {
+              name: reg.name,
+              ...(reg.role !== null && reg.role !== undefined ? { role: reg.role } : {}),
+              engine: effEngine,
+            } : {}),
+            deviceId: effDeviceId,
+            deviceName: effDeviceName,
+            deviceOnline: this.isOnline(effDeviceId),
+            ...(projectId ? { projectId } : {}),
+            ...(reg ? {
+              executionMode: reg.executionMode,
+              executorKind: reg.executorKind,
+              executorEngine: reg.executorEngine,
+              capabilityStatus: reg.capabilityStatus,
+              runtimeHealth: reg.runtimeHealth,
+              circuitBreaker: reg.circuitBreaker,
+              memoryPath: reg.memoryPath,
+              reportsTo: reg.reportsTo,
+            } : {}),
+          },
           ...(sessionId !== undefined ? { sessionId } : {}),
           ...(projectId ? { projectId } : {}),
+          ...(reg ? {
+            executionMode: reg.executionMode,
+            executorKind: reg.executorKind,
+            executorEngine: reg.executorEngine,
+            capabilityStatus: reg.capabilityStatus,
+            runtimeHealth: reg.runtimeHealth,
+            circuitBreaker: reg.circuitBreaker,
+          } : {}),
         })
       }
+    }
+    for (const reg of regBots) {
+      const isConfiguredExternal = reg.executorKind === 'external-mcp' && Boolean(reg.externalConnector)
+      const regSid = reg.primarySessionId && activeSessionIds.has(reg.primarySessionId) ? reg.primarySessionId : undefined
+      if (seenIds.has(reg.id) || (reg.kind === 'external' && !isConfiguredExternal) || !regSid) continue
+      const devId = reg.hostDeviceId ?? ''
+      const extReady = isConfiguredExternal
+        && Boolean(reg.externalConnector?.mcpToken?.active)
+        && reg.externalConnector?.lastWakeState !== 'revoked'
+        && reg.runtimeHealth !== 'circuit_open'
+      const devOnline = isConfiguredExternal ? extReady : (devId ? this.isOnline(devId) : false)
+      const devRow = devId ? await this.auth.getDevice(devId) : undefined
+      out.push({
+        agent: {
+          id: reg.id,
+          name: reg.name,
+          kind: reg.kind === 'chief' ? 'super' : 'server-bot',
+          ...(reg.role ? { role: reg.role } : {}),
+          state: reg.runtimeHealth === 'circuit_open' ? 'unavailable' : (devOnline ? 'ready' : 'offline'),
+          engine: { runtime: reg.executorEngine ?? (isConfiguredExternal ? 'external' : 'dsh'), ...(reg.model ? { model: reg.model } : {}) },
+          capabilities: { fork: 'none', ask: ['digest'], steer: !isConfiguredExternal, queue: { supported: true, durable: isConfiguredExternal }, withdraw: !isConfiguredExternal, discover: false, mcpServers: true },
+          deviceId: devId,
+          deviceName: devRow?.name ?? (isConfiguredExternal ? '外部 Bot (Routine Webhook)' : (reg.executionMode === 'server' ? 'Server' : 'Local')),
+          deviceOnline: devOnline,
+          ...(reg.projectId ? { projectId: reg.projectId } : {}),
+          executionMode: reg.executionMode,
+          executorKind: reg.executorKind,
+          executorEngine: reg.executorEngine,
+          capabilityStatus: reg.capabilityStatus,
+          runtimeHealth: reg.runtimeHealth,
+          circuitBreaker: reg.circuitBreaker,
+          memoryPath: reg.memoryPath,
+          reportsTo: reg.reportsTo,
+        } as typeof out[number]['agent'],
+        sessionId: regSid,
+        ...(reg.projectId ? { projectId: reg.projectId } : {}),
+        executionMode: reg.executionMode,
+        executorKind: reg.executorKind,
+        executorEngine: reg.executorEngine,
+        capabilityStatus: reg.capabilityStatus,
+        runtimeHealth: reg.runtimeHealth,
+        circuitBreaker: reg.circuitBreaker,
+      })
     }
     return out
   }
@@ -4143,6 +5131,15 @@ export class Hub {
     await this.ensureDeviceOnline(s.device_id)
     const r = await this.callDevice(s.device_id, 'node.session.queue_edit', { sessionId, inputId, text })
     if (r.queue) await this.store.setQueue(s.device_id, r.queue).catch(() => false)
+    if (r.updated) {
+      await this.db.query(
+        `UPDATE deliveries
+            SET payload = jsonb_set(COALESCE(payload, '{}'::jsonb), '{text}', to_jsonb($3::text), true),
+                updated_at = $4
+          WHERE session_id = $1 AND input_id = $2`,
+        [sessionId, inputId, text, Date.now()],
+      ).catch(() => undefined)
+    }
     if (!r.updated) {
       if (r.code === 'not_cancellable') {
         throw new ProtocolError('E_FORBIDDEN', 'automatic queued messages cannot be edited', { code: 'not_cancellable', inputId })
@@ -4196,7 +5193,7 @@ export class Hub {
     const decl=(dev?.node_hello as NodeHello|undefined)?.agents.find(a=>a.id===s.agent_id)
     // A Bot (like the chief) has ONE permanent conversation: archiving it would strand the agent (bot-feature §4.3).
     // The one exception is a worker session: it is an extra conversation and MUST be archivable when its window ends.
-    if(decl!==undefined&&isSingleSessionKind(decl.kind)&&s.worker!==true)throw new ProtocolError('E_FORBIDDEN','Bot has one permanent conversation')
+    if(((decl!==undefined&&isSingleSessionKind(decl.kind))||Boolean(s.bot_id))&&s.worker!==true)throw new ProtocolError('E_FORBIDDEN','Bot has one permanent conversation')
     if (s.state === 'archived') return { archived: true }
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     let r: ResultOf<'node.session.archive'>
@@ -4231,6 +5228,19 @@ export class Hub {
       })
     }
     return { archived: r.archived }
+  }
+
+  /** Restore an archived non-worker session back to `idle`. Device session re-opens lazily on next send. */
+  async unarchiveSession(sessionId: string): Promise<{ session: SessionMeta }> {
+    const s = await this.store.require(sessionId)
+    if (s.worker === true || s.kind === 'ask-fork') {
+      throw new ProtocolError('E_FORBIDDEN', 'internal worker or fork sessions cannot be unarchived')
+    }
+    const meta = await this.store.unarchive(sessionId)
+    if (s.project_id) {
+      this.fanout.publishGlobal({ type: 'project_updated', projectId: s.project_id, at: Date.now() })
+    }
+    return { session: meta }
   }
 
   /**
@@ -4654,10 +5664,13 @@ export class Hub {
 export function deviceIdentityKeys(node: NodeHello | null | undefined): string[] {
   if (!node || typeof node !== 'object') return []
   const agents = Array.isArray(node.agents) ? node.agents : []
+  const meta = (node.meta && typeof node.meta === 'object' ? node.meta : undefined) as Record<string, unknown> | undefined
   if (agents.some((a) => a && a.kind === 'super')) {
+    const caps = Array.isArray(meta?.['capabilities']) ? new Set(meta['capabilities'] as string[]) : undefined
+    if (caps?.has('server-bot-host')) return ['super-agent:server']
+    if (caps?.has('local-bot-host')) return ['super-agent:local']
     return ['super-agent:singleton']
   }
-  const meta = (node.meta && typeof node.meta === 'object' ? node.meta : undefined) as Record<string, unknown> | undefined
   if (!meta) return []
   const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
   if (meta['transport'] === 'ssh-relay') {

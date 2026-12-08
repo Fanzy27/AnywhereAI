@@ -13,6 +13,7 @@ import { requireScope } from '../auth/service.ts'
 import type { RateLimiter } from '../util/ratelimit.ts'
 import type { ChiefService } from './service.ts'
 import { buildChiefBoard } from './board.ts'
+import { listHubGatewayModels, verifyHubGatewayModel } from './model-gateway.ts'
 import { buildVaultOverview } from '../extract/structure.ts'
 import { buildBotMemoryContext } from '../docs/memory.ts'
 import { MONITOR_BOT_NAME, MONITOR_BOT_TOOLS } from '../extract/worker.ts'
@@ -85,6 +86,17 @@ const ChiefModelConfigBody = z.object({
   primaryModel: z.string().min(1).max(200),
   models: z.array(z.string().max(200)).max(64).optional(),
 }).strict()
+const ChiefModelListBody = z.object({
+  protocol: z.enum(['openai', 'anthropic']),
+  baseUrl: z.string().min(1).max(500),
+  apiKey: z.string().max(1000).optional(),
+}).strict()
+const ChiefModelTestBody = z.object({
+  protocol: z.enum(['openai', 'anthropic']),
+  baseUrl: z.string().min(1).max(500),
+  apiKey: z.string().max(1000).optional(),
+  model: z.string().min(1).max(200),
+}).strict()
 const DigestTestBody = z.object({
   protocol: z.enum(['openai', 'anthropic']).optional(),
   baseUrl: z.string().max(500).optional(),
@@ -117,14 +129,31 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     return p
   }
   const assertNotProjectBot = (p: Principal, what: string): void => {
-    if (p.kind === 'token' && p.projectId !== undefined) {
+    if (p.kind === 'token' && (p.projectId !== undefined || p.botKind === 'project')) {
       throw new ProtocolError('E_FORBIDDEN', `project bot token cannot access ${what}`)
     }
   }
   const assertChiefRuntimeOnly = (p: Principal, what: string): void => {
     assertNotProjectBot(p, what)
-    if (p.kind === 'token' && p.agentId !== undefined) {
+    if (p.kind === 'token' && (p.agentId !== undefined || (p.botKind !== undefined && p.botKind !== 'chief'))) {
       throw new ProtocolError('E_FORBIDDEN', `sub-bot token cannot access ${what}`)
+    }
+  }
+  const assertDeclaredServerBotIfPresent = async (agentId: string, roleLabel: string): Promise<void> => {
+    const devRows = (
+      await hub.db.query<{ id: string; node_hello: { agents?: Array<{ id: string; kind?: string }> } | null }>(
+        `SELECT id, node_hello FROM devices WHERE revoked_at IS NULL`,
+      )
+    ).rows
+    for (const dev of devRows) {
+      const decl = dev.node_hello?.agents?.find((a) => a.id === agentId)
+      if (decl && decl.kind !== 'server-bot') {
+        throw new ProtocolError('E_FORBIDDEN', `non-bot agent cannot be provisioned as a ${roleLabel}`, {
+          agentId,
+          kind: decl.kind ?? 'unknown',
+          deviceId: dev.id,
+        })
+      }
     }
   }
 
@@ -179,6 +208,18 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   app.get('/api/v1/server/chief-model', async (req) => {
     await userAuth(req)
     return chief.modelConfig.getPublic(await isChiefOnline())
+  })
+  app.post('/api/v1/server/chief-model/models', async (req) => {
+    await userAuth(req, 'write')
+    const b = parse(ChiefModelListBody, req.body ?? {})
+    const { baseUrl, apiKey } = await chief.modelConfig.resolveApiKeyForUrl(b.protocol, b.baseUrl, b.apiKey)
+    return listHubGatewayModels({ protocol: b.protocol, baseUrl, apiKey })
+  })
+  app.post('/api/v1/server/chief-model/test', async (req) => {
+    await userAuth(req, 'write')
+    const b = parse(ChiefModelTestBody, req.body ?? {})
+    const { baseUrl, apiKey } = await chief.modelConfig.resolveApiKeyForUrl(b.protocol, b.baseUrl, b.apiKey)
+    return verifyHubGatewayModel({ protocol: b.protocol, baseUrl, apiKey, model: b.model })
   })
   app.put('/api/v1/server/chief-model', async (req) => {
     const p = await userAuth(req, 'write')
@@ -408,11 +449,9 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   // ── Monitor bot self-provisioning (Chief runtime boots 监控员 automatically with restricted MCP tools) ──
   app.post('/api/v1/chief/monitor-bot', async (req) => {
     const p = await chiefAuth(req)
-    if (p.kind === 'token' && (p.agentId !== undefined || p.projectId !== undefined)) {
-      throw new ProtocolError('E_FORBIDDEN', 'a sub-bot token cannot provision another bot')
-    }
+    assertChiefRuntimeOnly(p, 'provisioning monitor bot')
     const b = parse(z.object({ agentId: Id }), req.body ?? {})
-    if (b.agentId === 'chief' || b.agentId === 'ag_reporter' || (hub.cfg.AA_REPORTER_AGENT_ID !== 'auto' && b.agentId === hub.cfg.AA_REPORTER_AGENT_ID)) {
+    if (b.agentId === 'chief' || b.agentId === 'dsh' || b.agentId === 'ag_reporter' || (hub.cfg.AA_REPORTER_AGENT_ID !== 'auto' && b.agentId === hub.cfg.AA_REPORTER_AGENT_ID)) {
       throw new ProtocolError('E_FORBIDDEN', 'reserved system agent cannot be provisioned as monitor bot', { agentId: b.agentId })
     }
     const projCollision = (await hub.db.query<{ id: string }>(
@@ -422,6 +461,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     if (projCollision) {
       throw new ProtocolError('E_CONFLICT', 'agent is already bound to an active project bot', { agentId: b.agentId, projectId: projCollision.id })
     }
+    await assertDeclaredServerBotIfPresent(b.agentId, 'monitor bot')
     const now = Date.now()
     await hub.db.tx(async (c) => {
       await c.query(`DELETE FROM agent_tool_policies WHERE agent_id=$1`, [b.agentId])
@@ -430,18 +470,17 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       }
     })
     const issued = await hub.auth.issueMonitorBotToken(p, b.agentId)
-    await hub.auth.audit(p, 'monitor.provision', 'agent', b.agentId, { deviceId: issued.deviceId, tools: [...MONITOR_BOT_TOOLS] })
+    await hub.auth.audit(p, 'monitor.provision', 'agent', b.agentId, { deviceId: issued.deviceId, botKind: 'monitor', tools: [...MONITOR_BOT_TOOLS] })
     await hub.botOrg?.ensureBot({ id: b.agentId, name: MONITOR_BOT_NAME, kind: 'monitor' }).catch(() => undefined)
-    return { agentId: b.agentId, token: issued.token, tools: [...MONITOR_BOT_TOOLS] }
+    await hub.botRegistry?.upsertBot({ id: b.agentId, kind: 'monitor', name: MONITOR_BOT_NAME, role: '信息源整理 Bot', legacyMirrorSource: 'provision' }).catch(() => undefined)
+    return { agentId: b.agentId, botKind: 'monitor' as const, token: issued.token, tools: [...MONITOR_BOT_TOOLS] }
   })
   // ── Reporter bot self-provisioning (Chief runtime boots 报告员 automatically with restricted MCP tools) ──
   app.post('/api/v1/chief/reporter-bot', async (req) => {
     const p = await chiefAuth(req)
-    if (p.kind === 'token' && (p.agentId !== undefined || p.projectId !== undefined)) {
-      throw new ProtocolError('E_FORBIDDEN', 'a sub-bot token cannot provision another bot')
-    }
+    assertChiefRuntimeOnly(p, 'provisioning reporter bot')
     const b = parse(z.object({ agentId: Id }), req.body ?? {})
-    if (b.agentId === 'chief' || b.agentId === 'ag_monitor' || (hub.cfg.AA_MONITOR_AGENT_ID !== 'auto' && b.agentId === hub.cfg.AA_MONITOR_AGENT_ID)) {
+    if (b.agentId === 'chief' || b.agentId === 'dsh' || b.agentId === 'ag_monitor' || (hub.cfg.AA_MONITOR_AGENT_ID !== 'auto' && b.agentId === hub.cfg.AA_MONITOR_AGENT_ID)) {
       throw new ProtocolError('E_FORBIDDEN', 'reserved system agent cannot be provisioned as reporter bot', { agentId: b.agentId })
     }
     const projCollision = (await hub.db.query<{ id: string }>(
@@ -451,6 +490,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     if (projCollision) {
       throw new ProtocolError('E_CONFLICT', 'agent is already bound to an active project bot', { agentId: b.agentId, projectId: projCollision.id })
     }
+    await assertDeclaredServerBotIfPresent(b.agentId, 'reporter bot')
     const now = Date.now()
     await hub.db.tx(async (c) => {
       await c.query(`DELETE FROM agent_tool_policies WHERE agent_id=$1`, [b.agentId])
@@ -458,17 +498,76 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
         await c.query(`INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at) VALUES ($1,$2,true,$3)`, [b.agentId, tool, now])
       }
     })
-    const issued = await hub.auth.issueMonitorBotToken(p, b.agentId)
-    await hub.auth.audit(p, 'reporter.provision', 'agent', b.agentId, { deviceId: issued.deviceId, tools: [...REPORTER_BOT_TOOLS] })
+    const issued = await hub.auth.issueReporterBotToken(p, b.agentId)
+    await hub.auth.audit(p, 'reporter.provision', 'agent', b.agentId, { deviceId: issued.deviceId, botKind: 'reporter', tools: [...REPORTER_BOT_TOOLS] })
     await hub.botOrg?.ensureBot({ id: b.agentId, name: REPORTER_BOT_NAME, kind: 'reporter' }).catch(() => undefined)
-    return { agentId: b.agentId, token: issued.token, tools: [...REPORTER_BOT_TOOLS] }
+    await hub.botRegistry?.upsertBot({ id: b.agentId, kind: 'reporter', name: REPORTER_BOT_NAME, role: '定期简报 Bot', legacyMirrorSource: 'provision' }).catch(() => undefined)
+    return { agentId: b.agentId, botKind: 'reporter' as const, token: issued.token, tools: [...REPORTER_BOT_TOOLS] }
+  })
+  // ── Custom subordinate / external bot credential provisioning (independent revocable per-bot token) ──
+  app.post('/api/v1/chief/custom-bot', async (req) => {
+    const p = await chiefAuth(req)
+    assertChiefRuntimeOnly(p, 'provisioning custom bot')
+    const raw = (req.body ?? {}) as Record<string, unknown>
+    const b = parse(
+      z.object({
+        agentId: Id,
+        botKind: z.enum(['custom', 'external']).default('custom'),
+      }),
+      {
+        agentId: raw['agentId'] ?? raw['agent_id'],
+        ...(raw['botKind'] !== undefined || raw['bot_kind'] !== undefined
+          ? { botKind: raw['botKind'] ?? raw['bot_kind'] }
+          : {}),
+      },
+    )
+    const reservedBotIds = new Set<string>([
+      'chief',
+      'dsh',
+      'anywhere',
+      'ag_monitor',
+      'ag_reporter',
+      ...(hub.cfg.AA_MONITOR_AGENT_ID !== 'auto' ? [hub.cfg.AA_MONITOR_AGENT_ID] : []),
+      ...(hub.cfg.AA_REPORTER_AGENT_ID !== 'auto' ? [hub.cfg.AA_REPORTER_AGENT_ID] : []),
+    ])
+    if (reservedBotIds.has(b.agentId)) {
+      throw new ProtocolError('E_FORBIDDEN', 'reserved system agent cannot be provisioned as a custom bot', { agentId: b.agentId })
+    }
+    const projCollision = (await hub.db.query<{ id: string }>(
+      `SELECT id FROM projects WHERE bot_agent_id = $1 AND status <> 'archived' LIMIT 1`,
+      [b.agentId],
+    )).rows[0]
+    if (projCollision) {
+      throw new ProtocolError('E_CONFLICT', 'agent is already bound to an active project bot', { agentId: b.agentId, projectId: projCollision.id })
+    }
+    const activeMonitorOrReporter = (await hub.db.query<{ bot_kind: string }>(
+      `SELECT bot_kind FROM device_tokens WHERE agent_scope=true AND agent_id=$1 AND bot_kind IN ('monitor','reporter') AND revoked_at IS NULL LIMIT 1`,
+      [b.agentId],
+    )).rows[0]
+    if (activeMonitorOrReporter) {
+      throw new ProtocolError('E_CONFLICT', `agent is already provisioned as a ${activeMonitorOrReporter.bot_kind} bot`, { agentId: b.agentId })
+    }
+    await assertDeclaredServerBotIfPresent(b.agentId, 'custom bot')
+    const issued = b.botKind === 'external'
+      ? await hub.auth.issueExternalBotToken(p, { agentId: b.agentId })
+      : await hub.auth.issueCustomBotToken(p, { agentId: b.agentId })
+    await hub.auth.audit(p, 'custom_bot.provision', 'agent', b.agentId, { deviceId: issued.deviceId, botKind: b.botKind })
+    if (hub.botRegistry) {
+      const existingBot = await hub.botRegistry.getBot(b.agentId).catch(() => undefined)
+      await hub.botRegistry.upsertBot({
+        id: b.agentId,
+        kind: b.botKind,
+        name: existingBot?.name || b.agentId,
+        ...(b.botKind === 'external' ? { executorKind: 'external-mcp' } : {}),
+        legacyMirrorSource: 'provision',
+      }).catch(() => undefined)
+    }
+    return { agentId: b.agentId, botKind: b.botKind, token: issued.token }
   })
   // ── Project Bot self-provisioning (Chief runtime boots a Managed Project's Bot with project-scoped token & 14 tools) ──
   app.post('/api/v1/chief/project-bot', async (req) => {
     const p = await chiefAuth(req)
-    if (p.kind === 'token' && (p.agentId !== undefined || p.projectId !== undefined)) {
-      throw new ProtocolError('E_FORBIDDEN', 'a sub-bot token cannot provision another bot')
-    }
+    assertChiefRuntimeOnly(p, 'provisioning project bot')
     const raw = (req.body ?? {}) as Record<string, unknown>
     const normalizedBody = {
       agentId: raw['agentId'] ?? raw['agent_id'],
@@ -563,14 +662,22 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       deviceId: issued.deviceId,
       tools: [...PROJECT_BOT_TOOLS],
     })
+    if (hub.botRegistry) {
+      const existingBot = await hub.botRegistry.getBot(b.agentId).catch(() => undefined)
+      await hub.botRegistry.upsertBot({
+        id: b.agentId,
+        kind: 'project',
+        name: existingBot?.name || b.agentId,
+        role: existingBot?.role || '项目管家',
+        projectId: b.projectId,
+        legacyMirrorSource: 'provision',
+      }).catch(() => undefined)
+    }
     return { agentId: b.agentId, projectId: b.projectId, token: issued.token, tools: [...PROJECT_BOT_TOOLS] }
   })
   app.get('/api/v1/chief/project-bots', async (req) => {
     const p = await chiefAuth(req)
-    assertNotProjectBot(p, 'chief/project-bots')
-    if (p.kind === 'token' && p.agentId !== undefined) {
-      throw new ProtocolError('E_FORBIDDEN', 'sub-bot token cannot list project bots')
-    }
+    assertChiefRuntimeOnly(p, 'chief/project-bots')
     const rows = (
       await hub.db.query<{
         id: string
@@ -745,7 +852,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     const p = await hub.auth.authenticate(bearer(req), req.ip, { allowAgent: true })
     assertNotProjectBot(p, 'chief/wakes/retry')
     if (p.kind === 'token') {
-      if (p.role !== 'client' || p.agentId !== undefined) {
+      if (p.role !== 'client' || p.agentId !== undefined || (p.botKind !== undefined && p.botKind !== 'chief')) {
         throw new ProtocolError('E_FORBIDDEN', 'a client write token or chief/admin token is required')
       }
       if (p.agent !== true) requireScope(p, 'write', 'this operation')
@@ -858,14 +965,19 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     unsub = sub.unsubscribe
   })
 
-  // MCP: Streamable HTTP, stateless JSON responses (see chief/mcp.ts)
+  // MCP: Streamable HTTP, stateless JSON responses (see chief/mcp.ts).
+  // Bot identity is strictly bound to the bearer token (never derived from self-declared headers).
   app.post('/api/v1/mcp', async (req, reply) => {
     const p = await chiefAuth(req)
     const rawBotHeader = req.headers['x-anywhere-bot-id']
-    const callerBotId = typeof rawBotHeader === 'string' && rawBotHeader.trim() !== '' && rawBotHeader.trim().length <= 120
-      ? rawBotHeader.trim()
-      : undefined
-    const out = await chief.mcp.handle(req.body, p, callerBotId !== undefined ? { callerBotId } : undefined)
+    if (rawBotHeader !== undefined) {
+      const hdr = (Array.isArray(rawBotHeader) ? rawBotHeader[0] : rawBotHeader)?.trim() ?? ''
+      const expected = p.kind === 'token' && p.agentId !== undefined ? p.agentId : 'chief'
+      if (hdr !== '' && hdr !== expected) {
+        throw new ProtocolError('E_FORBIDDEN', 'x-anywhere-bot-id header cannot override token-bound bot identity')
+      }
+    }
+    const out = await chief.mcp.handle(req.body, p)
     void reply.status(out.status)
     if (out.body === undefined) return reply.send()
     return out.body

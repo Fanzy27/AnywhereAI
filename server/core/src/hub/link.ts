@@ -167,10 +167,7 @@ export class DeviceLink {
       this.hub.setPresence(did, (n.value.params as { presence: unknown }).presence)
     } else if (n.value.method === 'core.outbox.drained') {
       const p = n.value.params as { sessionIds?: string[] }
-      void this.hub.reconcileRunningSessionsForDevice(did, {
-        trigger: 'outbox_drained',
-        ...(Array.isArray(p.sessionIds) && p.sessionIds.length > 0 ? { sessionIds: p.sessionIds } : {}),
-      }).catch(() => 0)
+      void this.hub.handleOutboxDrained(did, p.sessionIds).catch(() => 0)
     }
   }
 

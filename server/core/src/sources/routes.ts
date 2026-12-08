@@ -207,6 +207,24 @@ export async function registerSourceRoutes(
     return mgr.testConnection(input)
   })
 
+  app.post('/api/v1/sources/:id/test', async (req) => {
+    await client(req, true)
+    const id = idOf(req)
+    const body = parse(
+      z.object({
+        deviceId: z.string().min(1).max(120).optional(),
+        config: z.record(z.string().max(64), z.unknown()).optional(),
+        secret: z.record(z.string().max(64), z.unknown()).optional(),
+      }).strict().default({}),
+      req.body ?? {},
+    )
+    return mgr.testSavedSource(id, {
+      ...(body.deviceId ? { deviceId: body.deviceId } : {}),
+      ...(body.config ? { config: body.config } : {}),
+      ...(body.secret ? { secret: body.secret } : {}),
+    })
+  })
+
   app.post('/api/v1/sources/connectors/wechat-clawbot/qr', async (req) => {
     await client(req, true)
     const body = parse(

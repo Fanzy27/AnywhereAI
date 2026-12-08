@@ -740,6 +740,48 @@ export class SourceConnectorManager {
     return connector.test(input.config ?? {}, input.secret ?? {}, this.fetchFn)
   }
 
+  /** Test an existing saved source using its stored encrypted secret (merged with any unsaved overrides). */
+  async testSavedSource(
+    sourceId: string,
+    overrides?: {
+      deviceId?: string
+      config?: Record<string, unknown>
+      secret?: Record<string, unknown>
+    },
+  ): Promise<ConnectorTestResult> {
+    const row = await this.service.getRow(sourceId)
+    const provider = row.provider
+    if (!provider) {
+      return {
+        ok: false,
+        subjects: [],
+        errorCode: 'E_CONNECTOR_CONFIG',
+        detail: 'This source does not use a testable connector.',
+      }
+    }
+    const storedConfig = (row.connector_config && typeof row.connector_config === 'object')
+      ? row.connector_config as Record<string, unknown>
+      : {}
+    const storedSecret = this.service.decryptSecret(row)
+    const overrideSecret: Record<string, unknown> = {}
+    if (overrides?.secret) {
+      for (const [k, v] of Object.entries(overrides.secret)) {
+        if (v === undefined || v === null) continue
+        if (typeof v === 'string' && v.trim() === '') continue
+        overrideSecret[k] = v
+      }
+    }
+    const mergedConfig = overrides?.config ? { ...storedConfig, ...overrides.config } : storedConfig
+    const mergedSecret = { ...storedSecret, ...overrideSecret }
+    const deviceId = overrides?.deviceId ?? row.device_id ?? undefined
+    return this.testConnection({
+      provider,
+      ...(deviceId ? { deviceId } : {}),
+      config: mergedConfig,
+      secret: mergedSecret,
+    })
+  }
+
   async syncNow(sourceId: string): Promise<{
     discovered: number
     accepted: number

@@ -13,9 +13,10 @@ import { FailureLimiter } from '../util/ratelimit.ts'
 import { newId, sha256hex, safeEqual, randomCode, normalizeCode, formatCode } from '../util/ids.ts'
 
 export type Role = 'device' | 'client'
+export type BotKind = 'chief' | 'monitor' | 'reporter' | 'project' | 'custom' | 'external'
 export type Principal =
   | { kind: 'admin' }
-  | { kind: 'token'; role: Role; deviceId: string; tokenId: string; scope: TokenScope; /** the Chief runtime's token: only usable where an endpoint opts in (`authenticate(..., {allowAgent:true})`) */ agent?: boolean; /** which server bot this agent token belongs to (null for the built-in Chief) */ agentId?: string; /** project this Project Bot token is hard-scoped to */ projectId?: string }
+  | { kind: 'token'; role: Role; deviceId: string; tokenId: string; scope: TokenScope; /** an agent-scope (Chief/Bot) token: only usable where an endpoint opts in (`authenticate(..., {allowAgent:true})`) */ agent?: boolean; /** which server/external bot this agent token belongs to (undefined for built-in Chief) */ agentId?: string; /** project this Project Bot token is hard-scoped to */ projectId?: string; /** explicit cryptographic bot kind bound to this token */ botKind?: BotKind }
 
 /** The admin token is always `full`. */
 export const scopeOf = (p: Principal): TokenScope => p.kind === 'admin' ? 'full' : p.scope
@@ -115,23 +116,30 @@ export class AuthService {
 
   // ── pairing ────────────────────────────────────────────────────────────────────────────────────────────────
   /** Issue a one-time pairing code. Authorisation (device/admin/client) is the caller's job. */
-  async createPairingCode(by: Principal, opts: { label?: string | undefined; ttlSeconds?: number | undefined; role?: Role | undefined; scope?: TokenScope | undefined; /** mint an agent-scope (Chief/Bot) token: `client` role, scope stays 'read' */ agent?: boolean | undefined; /** bind the agent token to a specific server bot */ agentId?: string | undefined }): Promise<{ pairingCode: string; expiresAt: number; scope: TokenScope; agent?: true; agentId?: string }> {
+  async createPairingCode(by: Principal, opts: { label?: string | undefined; ttlSeconds?: number | undefined; role?: Role | undefined; scope?: TokenScope | undefined; /** mint an agent-scope (Chief/Bot) token: `client` role, scope stays 'read' */ agent?: boolean | undefined; /** bind the agent token to a specific server or external bot */ agentId?: string | undefined; /** explicit bot kind for agent-scope tokens */ botKind?: BotKind | undefined }): Promise<{ pairingCode: string; expiresAt: number; scope: TokenScope; agent?: true; agentId?: string; botKind?: BotKind }> {
     requireScope(by, 'full', 'creating pairing codes')          // defence in depth: callers (HTTP, WS link) check too
     const agent = opts.agent === true
     if (agent && (opts.role ?? 'device') !== 'client') throw new ProtocolError('E_VALIDATION', 'an agent-scope token must have the client role')
     if (opts.agentId !== undefined && !agent) throw new ProtocolError('E_VALIDATION', 'agentId is only allowed on an agent-scope token')
+    if (opts.botKind !== undefined && !agent) throw new ProtocolError('E_VALIDATION', 'botKind is only allowed on an agent-scope token')
     if (opts.agentId !== undefined && (opts.agentId.length < 1 || opts.agentId.length > 200)) throw new ProtocolError('E_VALIDATION', 'invalid agentId')
+    if (opts.botKind === 'project') throw new ProtocolError('E_VALIDATION', 'project bot tokens must be provisioned via the project API')
+    if (opts.botKind === 'chief' && opts.agentId !== undefined) throw new ProtocolError('E_VALIDATION', 'chief token cannot bind an agentId')
+    if (opts.botKind !== undefined && opts.botKind !== 'chief' && opts.agentId === undefined) throw new ProtocolError('E_VALIDATION', 'non-chief botKind requires agentId')
+    const resolvedBotKind: BotKind | undefined = agent
+      ? (opts.botKind ?? (opts.agentId !== undefined ? 'monitor' : 'chief'))
+      : undefined
     const scope = agent ? 'read' : (opts.scope ?? DEFAULT_TOKEN_SCOPE)
     const ttl = Math.min(3_600, Math.max(30, opts.ttlSeconds ?? this.cfg.pairingCodeTtlSec))
     const code = randomCode(10)
     const t = this.now()
     const createdBy = by.kind === 'token' ? by.deviceId : null
     await this.db.query(
-      `INSERT INTO pairing_codes(id, hash, role, prefix, created_by, created_at, expires_at, label, scope, agent_scope, agent_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-      [newId('pc'), sha256hex(code), opts.role ?? 'device', code.slice(0, 4), createdBy, t, t + ttl * 1000, opts.label ?? null, scope, agent, opts.agentId ?? null],
+      `INSERT INTO pairing_codes(id, hash, role, prefix, created_by, created_at, expires_at, label, scope, agent_scope, agent_id, bot_kind) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+      [newId('pc'), sha256hex(code), opts.role ?? 'device', code.slice(0, 4), createdBy, t, t + ttl * 1000, opts.label ?? null, scope, agent, opts.agentId ?? null, resolvedBotKind ?? null],
     )
-    await this.audit(by, 'pairing.create', 'pairing_code', code.slice(0, 4), { role: opts.role ?? 'device', ttl, scope, ...(agent ? { agent: true } : {}) })
-    return { pairingCode: formatCode(code), expiresAt: t + ttl * 1000, scope, ...(agent ? { agent: true as const } : {}), ...(opts.agentId !== undefined ? { agentId: opts.agentId } : {}) }
+    await this.audit(by, 'pairing.create', 'pairing_code', code.slice(0, 4), { role: opts.role ?? 'device', ttl, scope, ...(agent ? { agent: true } : {}), ...(resolvedBotKind ? { botKind: resolvedBotKind } : {}) })
+    return { pairingCode: formatCode(code), expiresAt: t + ttl * 1000, scope, ...(agent ? { agent: true as const } : {}), ...(opts.agentId !== undefined ? { agentId: opts.agentId } : {}), ...(resolvedBotKind !== undefined ? { botKind: resolvedBotKind } : {}) }
   }
 
   /** Exchange a code for a device token. Single use is enforced by one atomic UPDATE. */
@@ -142,8 +150,8 @@ export class AuthService {
     const hash = sha256hex(normalizeCode(params.pairingCode))
     const t = this.now()
     const out = await this.db.tx(async (c) => {
-      const u = await c.query<{ role: Role; id: string; scope: TokenScope; agent_scope: boolean; agent_id: string | null }>(
-        `UPDATE pairing_codes SET used_at=$2 WHERE hash=$1 AND used_at IS NULL AND expires_at > $2 RETURNING role, id, scope, agent_scope, agent_id`, [hash, t])
+      const u = await c.query<{ role: Role; id: string; scope: TokenScope; agent_scope: boolean; agent_id: string | null; bot_kind: BotKind | null }>(
+        `UPDATE pairing_codes SET used_at=$2 WHERE hash=$1 AND used_at IS NULL AND expires_at > $2 RETURNING role, id, scope, agent_scope, agent_id, bot_kind`, [hash, t])
       const row = u.rows[0]
       if (!row) return null
       const deviceId = newId('dev')
@@ -153,7 +161,10 @@ export class AuthService {
       await c.query(`UPDATE pairing_codes SET used_by_device=$2 WHERE id=$1`, [row.id, deviceId])
       const tok = this.mintToken()
       const tokenId = newId('tok')
-      await c.query(`INSERT INTO device_tokens(id, device_id, role, hash, prefix, issued_at, scope, agent_scope, agent_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, [tokenId, deviceId, row.role, tok.hash, tok.prefix, t, row.scope, row.agent_scope, row.agent_id])
+      const resolvedBotKind: BotKind | null = row.agent_scope
+        ? (row.bot_kind ?? (row.agent_id !== null ? 'monitor' : 'chief'))
+        : null
+      await c.query(`INSERT INTO device_tokens(id, device_id, role, hash, prefix, issued_at, scope, agent_scope, agent_id, bot_kind) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [tokenId, deviceId, row.role, tok.hash, tok.prefix, t, row.scope, row.agent_scope, row.agent_id, resolvedBotKind])
       return { deviceId, tokenId, token: tok.raw, role: row.role, scope: row.scope }
     })
     if (!out) {
@@ -180,37 +191,160 @@ export class AuthService {
   }
 
   /**
-   * Issue or rotate an agent-scoped read token for an internal sub-bot (such as `监控员`).
-   * Attaches to the calling Chief's device (or an existing non-revoked device when called by admin) so no synthetic
-   * device row leaks into `/api/v1/devices`, and revokes older tokens for the same `agentId`.
+   * Issue or rotate an agent-scoped read token bound to `(agentId, botKind)` for any non-project bot
+   * (Monitor, Reporter, Custom Subordinate, or External Bot). Attaches to an existing non-revoked device so no
+   * synthetic device row leaks into `/api/v1/devices`, and revokes older active tokens for the same `agentId`.
    */
-  async issueMonitorBotToken(by: Principal, agentId: string): Promise<{ token: string; tokenId: string; deviceId: string }> {
+  async issueBotToken(
+    by: Principal,
+    opts: { agentId: string; botKind: Exclude<BotKind, 'chief' | 'project'>; deviceId?: string | undefined; tx?: Tx | undefined },
+    tx?: Tx,
+  ): Promise<{ token: string; tokenId: string; deviceId: string }> {
     const t = this.now()
     const tok = this.mintToken()
     const tokenId = newId('tok')
-    const deviceId = await this.db.tx(async (c) => {
-      let devId: string
-      if (by.kind === 'token') {
+    const run = async (c: Tx): Promise<string> => {
+      let devId: string | undefined
+      if (opts.deviceId) {
+        const hit = (await c.query<{ id: string }>(
+          `SELECT id FROM devices WHERE id=$1 AND revoked_at IS NULL`,
+          [opts.deviceId],
+        )).rows[0]
+        if (hit) devId = hit.id
+      }
+      if (!devId && by.kind === 'token') {
         devId = by.deviceId
-      } else {
+      }
+      if (!devId) {
         const existing = (await c.query<{ id: string }>(
-          `SELECT id FROM devices WHERE revoked_at IS NULL ORDER BY (node_hello IS NOT NULL) DESC, created_at ASC LIMIT 1`)).rows[0]
+          `SELECT id FROM devices WHERE revoked_at IS NULL ORDER BY (node_hello IS NOT NULL) DESC, created_at ASC LIMIT 1`,
+        )).rows[0]
         if (existing) {
           devId = existing.id
         } else {
-          devId = 'dev_monitor_internal'
+          devId = 'dev_bot_internal'
           await c.query(
-            `INSERT INTO devices(id, name, platform, info, created_at) VALUES ($1, 'Monitor Bot Internal', 'linux', '{"internal":true}', $2)
+            `INSERT INTO devices(id, name, platform, info, created_at) VALUES ($1, 'Bot Internal', 'linux', '{"internal":true}', $2)
                ON CONFLICT (id) DO UPDATE SET revoked_at=NULL, revoked_reason=NULL`,
-            [devId, t])
+            [devId, t],
+          )
         }
       }
       await c.query(
         `UPDATE device_tokens SET revoked_at=$2, revoked_reason='rotated' WHERE agent_scope=true AND agent_id=$1 AND revoked_at IS NULL`,
-        [agentId, t])
+        [opts.agentId, t],
+      )
       await c.query(
-        `INSERT INTO device_tokens(id, device_id, role, hash, prefix, issued_at, scope, agent_scope, agent_id) VALUES ($1,$2,'client',$3,$4,$5,'read',true,$6)`,
-        [tokenId, devId, tok.hash, tok.prefix, t, agentId])
+        `INSERT INTO device_tokens(id, device_id, role, hash, prefix, issued_at, scope, agent_scope, agent_id, bot_kind) VALUES ($1,$2,'client',$3,$4,$5,'read',true,$6,$7)`,
+        [tokenId, devId, tok.hash, tok.prefix, t, opts.agentId, opts.botKind],
+      )
+      return devId
+    }
+    const existingTx = tx ?? opts.tx
+    const deviceId = existingTx ? await run(existingTx) : await this.db.tx(run)
+    return { token: tok.raw, tokenId, deviceId }
+  }
+
+  /** Issue or rotate a Monitor Bot (`monitor`) token. */
+  async issueMonitorBotToken(by: Principal, agentId: string): Promise<{ token: string; tokenId: string; deviceId: string }> {
+    return this.issueBotToken(by, { agentId, botKind: 'monitor' })
+  }
+
+  /** Issue or rotate a Reporter Bot (`reporter`) token. */
+  async issueReporterBotToken(by: Principal, agentId: string): Promise<{ token: string; tokenId: string; deviceId: string }> {
+    return this.issueBotToken(by, { agentId, botKind: 'reporter' })
+  }
+
+  /** Issue or rotate a Custom Subordinate Bot (`custom`) token. */
+  async issueCustomBotToken(
+    by: Principal,
+    opts: { agentId: string; deviceId?: string | undefined; tx?: Tx | undefined },
+    tx?: Tx,
+  ): Promise<{ token: string; tokenId: string; deviceId: string }> {
+    return this.issueBotToken(by, { ...opts, botKind: 'custom' }, tx)
+  }
+
+  /** Issue or rotate an External Bot (`external`) token. */
+  async issueExternalBotToken(
+    by: Principal,
+    opts: { agentId: string; deviceId?: string | undefined; tx?: Tx | undefined },
+    tx?: Tx,
+  ): Promise<{ token: string; tokenId: string; deviceId: string }> {
+    return this.issueBotToken(by, { ...opts, botKind: 'external' }, tx)
+  }
+
+  /** Revoke every active agent-scoped token bound to a specific bot `agentId` (e.g. when deleting a Bot). */
+  async revokeAgentTokens(agentId: string, reason = 'bot_deleted'): Promise<number> {
+    const r = await this.db.query(
+      `UPDATE device_tokens SET revoked_at=$2, revoked_reason=$3 WHERE agent_scope=true AND agent_id=$1 AND revoked_at IS NULL`,
+      [agentId, this.now(), reason],
+    )
+    return r.rowCount ?? 0
+  }
+
+  /** Revoke one specific token by `tokenId` (e.g. when a Bot switches away from a previous isolated executor). */
+  async revokeTokenById(tokenId: string, reason = 'executor_switched'): Promise<boolean> {
+    const r = await this.db.query(
+      `UPDATE device_tokens SET revoked_at=$2, revoked_reason=$3 WHERE id=$1 AND revoked_at IS NULL`,
+      [tokenId, this.now(), reason],
+    )
+    return (r.rowCount ?? 0) > 0
+  }
+
+  /**
+   * Issue an independent revocable agent-scoped bearer token for a Bot's isolated executor (`claude` / `codex`).
+   * - Strictly preserves Batch 1 Gate 1: Chief gets `bot_kind='chief'` (`agent_id=null`), Project Bot gets
+   *   `bot_kind='project'` + `project_id`, Custom/Monitor/Reporter/External get `agent_id=botId` + `bot_kind`.
+   * - Only revokes `previousTokenId` when provided (never clobbers unrelated runtime tokens, while `revokeAgentTokens`
+   *   on Bot deletion still revokes EVERY active token for that Bot immediately).
+   */
+  async issueExecutorBotToken(opts: {
+    botId: string
+    botKind: BotKind
+    deviceId?: string | null | undefined
+    projectId?: string | null | undefined
+    previousTokenId?: string | undefined
+  }): Promise<{ token: string; tokenId: string; deviceId: string }> {
+    const t = this.now()
+    const tok = this.mintToken()
+    const tokenId = newId('tok')
+    const deviceId = await this.db.tx(async (c) => {
+      let devId: string | undefined
+      if (opts.deviceId) {
+        const hit = (await c.query<{ id: string }>(
+          `SELECT id FROM devices WHERE id=$1 AND revoked_at IS NULL`,
+          [opts.deviceId],
+        )).rows[0]
+        if (hit) devId = hit.id
+      }
+      if (!devId) {
+        const existing = (await c.query<{ id: string }>(
+          `SELECT id FROM devices WHERE revoked_at IS NULL ORDER BY (node_hello IS NOT NULL) DESC, created_at ASC LIMIT 1`,
+        )).rows[0]
+        if (existing) {
+          devId = existing.id
+        } else {
+          devId = 'dev_bot_internal'
+          await c.query(
+            `INSERT INTO devices(id, name, platform, info, created_at) VALUES ($1, 'Bot Internal', 'linux', '{"internal":true}', $2)
+               ON CONFLICT (id) DO UPDATE SET revoked_at=NULL, revoked_reason=NULL`,
+            [devId, t],
+          )
+        }
+      }
+      if (opts.previousTokenId) {
+        await c.query(
+          `UPDATE device_tokens SET revoked_at=$2, revoked_reason='executor_rotated' WHERE id=$1 AND revoked_at IS NULL`,
+          [opts.previousTokenId, t],
+        )
+      }
+      const agentIdCol = opts.botKind === 'chief' ? null : opts.botId
+      const projectIdCol = opts.botKind === 'project' ? (opts.projectId ?? null) : null
+      await c.query(
+        `INSERT INTO device_tokens(id, device_id, role, hash, prefix, issued_at, scope, agent_scope, agent_id, project_id, bot_kind)
+         VALUES ($1,$2,'client',$3,$4,$5,'read',true,$6,$7,$8)`,
+        [tokenId, devId, tok.hash, tok.prefix, t, agentIdCol, projectIdCol, opts.botKind],
+      )
       return devId
     })
     return { token: tok.raw, tokenId, deviceId }
@@ -262,8 +396,8 @@ export class AuthService {
         [opts.agentId, opts.projectId, t],
       )
       await c.query(
-        `INSERT INTO device_tokens(id, device_id, role, hash, prefix, issued_at, scope, agent_scope, agent_id, project_id)
-         VALUES ($1,$2,'client',$3,$4,$5,'read',true,$6,$7)`,
+        `INSERT INTO device_tokens(id, device_id, role, hash, prefix, issued_at, scope, agent_scope, agent_id, project_id, bot_kind)
+         VALUES ($1,$2,'client',$3,$4,$5,'read',true,$6,$7,'project')`,
         [tokenId, devId, tok.hash, tok.prefix, t, opts.agentId, opts.projectId],
       )
       return devId
@@ -294,22 +428,27 @@ export class AuthService {
     const h = sha256hex(secret)
     if (this.adminHash !== undefined && safeEqual(h, this.adminHash)) { this.failures.ok('auth:' + ip); return { kind: 'admin' } }
     if (this.dbAdminHash !== undefined && safeEqual(h, this.dbAdminHash)) { this.failures.ok('auth:' + ip); return { kind: 'admin' } }
-    const r = await this.db.query<{ id: string; device_id: string; role: Role; scope: TokenScope; agent_scope: boolean; agent_id: string | null; project_id: string | null; hash: string; expires_at: number | null; revoked_at: number | null; dev_revoked: number | null }>(
-      `SELECT t.id, t.device_id, t.role, t.scope, t.agent_scope, t.agent_id, t.project_id, t.hash, t.expires_at, t.revoked_at, d.revoked_at AS dev_revoked
+    const r = await this.db.query<{ id: string; device_id: string; role: Role; scope: TokenScope; agent_scope: boolean; agent_id: string | null; project_id: string | null; bot_kind: BotKind | null; hash: string; expires_at: number | null; revoked_at: number | null; dev_revoked: number | null }>(
+      `SELECT t.id, t.device_id, t.role, t.scope, t.agent_scope, t.agent_id, t.project_id, t.bot_kind, t.hash, t.expires_at, t.revoked_at, d.revoked_at AS dev_revoked
          FROM device_tokens t JOIN devices d ON d.id = t.device_id WHERE t.hash = $1`, [h])
     const row = r.rows[0]
     if (!row || !safeEqual(row.hash, h)) { this.failures.fail('auth:' + ip); throw new ProtocolError('E_UNAUTHENTICATED', 'invalid token') }
     if (row.revoked_at !== null || row.dev_revoked !== null) { this.failures.fail('auth:' + ip); throw new ProtocolError('E_TOKEN_REVOKED', 'token was revoked') }
     if (row.expires_at !== null && row.expires_at < this.now()) { this.failures.fail('auth:' + ip); throw new ProtocolError('E_UNAUTHENTICATED', 'token expired') }
     this.failures.ok('auth:' + ip)
+    const isAgent = row.agent_scope || row.project_id !== null
     // default-deny: an agent-scope (or project-scoped) token is only valid on endpoints that explicitly opt in
-    if ((row.agent_scope || row.project_id !== null) && opts.allowAgent !== true) throw new ProtocolError('E_FORBIDDEN', 'an agent token may only be used on the agent endpoints')
+    if (isAgent && opts.allowAgent !== true) throw new ProtocolError('E_FORBIDDEN', 'an agent token may only be used on the agent endpoints')
     this.touch(row.id)
+    const resolvedBotKind: BotKind | undefined = isAgent
+      ? (row.bot_kind ?? (row.project_id !== null ? 'project' : row.agent_id !== null ? 'monitor' : 'chief'))
+      : undefined
     return {
       kind: 'token', role: row.role, deviceId: row.device_id, tokenId: row.id, scope: row.scope,
-      ...(row.agent_scope || row.project_id !== null ? { agent: true } : {}),
+      ...(isAgent ? { agent: true } : {}),
       ...(row.agent_id !== null ? { agentId: row.agent_id } : {}),
       ...(row.project_id !== null ? { projectId: row.project_id } : {}),
+      ...(resolvedBotKind !== undefined ? { botKind: resolvedBotKind } : {}),
     }
   }
 
@@ -321,9 +460,29 @@ export class AuthService {
     this.db.query(`UPDATE device_tokens SET last_used_at=$2 WHERE id=$1`, [tokenId, t]).catch((e: Error) => this.log.warn({ err: e.message }, 'last_used update failed'))
   }
 
-  // ── devices / revoke ───────────────────────────────────────────────────────────────────────────────────────
+  // ── devices / rename / revoke ──────────────────────────────────────────────────────────────────────────────
   async getDevice(id: string): Promise<DeviceRow | undefined> {
     return (await this.db.query<DeviceRow>(`SELECT id, name, platform, revoked_at, created_at, node_hello, node_rev, info FROM devices WHERE id=$1`, [id])).rows[0]
+  }
+
+  /** Rename a non-revoked device and mark `info.customName=true` so future `node.hello` frames preserve the user's label. */
+  async renameDevice(by: Principal, deviceId: string, rawName: string): Promise<{ id: string; name: string }> {
+    const name = rawName.trim()
+    if (!name || name.length > 120) {
+      throw new ProtocolError('E_VALIDATION', 'device name must be 1..120 characters')
+    }
+    const r = await this.db.query<{ id: string; name: string }>(
+      `UPDATE devices
+          SET name = $2,
+              info = COALESCE(info, '{}'::jsonb) || '{"customName":true}'::jsonb
+        WHERE id = $1 AND revoked_at IS NULL
+        RETURNING id, name`,
+      [deviceId, name],
+    )
+    const row = r.rows[0]
+    if (!row) throw new ProtocolError('E_NOT_FOUND', 'device not found or revoked')
+    await this.audit(by, 'device.rename', 'device', deviceId, { name: row.name })
+    return row
   }
 
   /** Revoke every token of a device and notify listeners (the link layer closes live sockets with `node.auth.revoked`). */

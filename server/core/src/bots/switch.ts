@@ -1,0 +1,631 @@
+/**
+ * Lossless Bot Execution Mode Switching Protocol (`server <-> local` / executor rebind, Outcome 5). Own work.
+ *
+ * Keeps session identity (`ses_*`), full `session_events` timeline (`last_seq`), turn count, long-term memory
+ * (`bots/<id>/memory` & `memory`), open inbox cards (`acceptances`), pending durable wakes (`chief_wakes`),
+ * and queued messages (`sessions.queue` + `deliveries.payload`) on Core PostgreSQL.
+ * Switching ONLY rebinds the execution layer `(execution_mode, executor_kind, host_device_id, host_agent_id, engine_ref)`
+ * after passing the mandatory Capability Parity Gate (`evaluateCapabilityParity`).
+ */
+import { CHIEF_BOT_ID } from '@anywhereai/docs'
+import {
+  ProtocolError,
+  isExternalBotRoleAllowed,
+  type AgentDecl,
+  type BotSwitchModeRequest,
+  type BotSwitchModeResult,
+  type DeliverParams,
+  type JsonValue,
+  type NodeHello,
+} from '@anywhereai/protocol'
+import type { Hub } from '../hub/hub.ts'
+import type { SessionRow } from '../store/rows.ts'
+import { newId } from '../util/ids.ts'
+import { evaluateCapabilityParity, resolveAcpDialectId, resolveExecutorCapabilities, resolveExecutorEngine } from './capabilities.ts'
+import { inferExecutorKindForAgent } from './registry.ts'
+
+interface PreservedQueueEntry {
+  inputId: string
+  clientMessageId?: string | undefined
+  text: string
+  when: DeliverParams['when']
+  attachments?: DeliverParams['attachments'] | undefined
+  origin?: DeliverParams['origin'] | undefined
+  preview?: string | undefined
+  hidden?: boolean | undefined
+}
+
+async function loadPreservedQueueEntries(hub: Hub, sess: SessionRow): Promise<PreservedQueueEntry[]> {
+  const rawItems = Array.isArray(sess.queue) ? (sess.queue as Array<Record<string, unknown>>) : []
+  if (rawItems.length === 0) return []
+  const inputIds = rawItems
+    .map((x) => (typeof x['inputId'] === 'string' ? x['inputId'] : ''))
+    .filter(Boolean)
+  const payloadByInput = new Map<string, Record<string, unknown>>()
+  if (inputIds.length > 0) {
+    const rows = (await hub.db.query<{ input_id: string; payload: Record<string, unknown> | null }>(
+      `SELECT DISTINCT ON (input_id) input_id, payload
+         FROM deliveries
+        WHERE session_id = $1 AND input_id = ANY($2::text[]) AND payload IS NOT NULL
+        ORDER BY input_id, updated_at DESC`,
+      [sess.id, inputIds],
+    )).rows
+    for (const r of rows) {
+      if (r.payload) payloadByInput.set(r.input_id, r.payload)
+    }
+  }
+  const out: PreservedQueueEntry[] = []
+  for (const item of rawItems) {
+    const inputId = typeof item['inputId'] === 'string' ? item['inputId'] : ''
+    if (!inputId) continue
+    if (item['status'] === 'failed') continue
+    const stored = payloadByInput.get(inputId)
+    const text = typeof stored?.['text'] === 'string' && stored['text'].length > 0
+      ? stored['text']
+      : (typeof item['preview'] === 'string' ? item['preview'] : '')
+    const attachments = Array.isArray(stored?.['attachments'])
+      ? (stored['attachments'] as DeliverParams['attachments'])
+      : undefined
+    if (!text && (!attachments || attachments.length === 0)) continue
+    const origin = (stored?.['origin'] ?? item['origin']) as DeliverParams['origin'] | undefined
+    const preview = typeof stored?.['preview'] === 'string'
+      ? stored['preview']
+      : (typeof item['preview'] === 'string' ? item['preview'] : undefined)
+    const hidden = stored?.['hidden'] === true
+    const rawWhen = (stored?.['when'] ?? item['when']) as DeliverParams['when'] | undefined
+    out.push({
+      inputId,
+      ...(typeof item['clientMessageId'] === 'string' ? { clientMessageId: item['clientMessageId'] } : {}),
+      text,
+      when: rawWhen ?? 'after_turn',
+      ...(attachments ? { attachments } : {}),
+      ...(origin ? { origin } : {}),
+      ...(preview ? { preview } : {}),
+      ...(hidden ? { hidden: true } : {}),
+    })
+  }
+  return out
+}
+
+export async function replayReboundSessionQueue(
+  hub: Hub,
+  sessionId: string,
+  entries: readonly PreservedQueueEntry[],
+  switchId: string,
+): Promise<number> {
+  let replayed = 0
+  for (const item of entries) {
+    const replayCmid = `rebind:${switchId}:${item.inputId}`.slice(0, 180)
+    try {
+      const res = await hub.deliver(sessionId, {
+        text: item.text,
+        when: 'after_turn',
+        inputId: item.inputId,
+        clientMessageId: replayCmid,
+        ...(item.attachments ? { attachments: item.attachments } : {}),
+        ...(item.origin ? { origin: item.origin } : {}),
+        ...(item.preview ? { preview: item.preview } : {}),
+        ...(item.hidden === true ? { hidden: true } : {}),
+      })
+      if (res.landed === 'prompt' || res.landed === 'queue' || res.landed === 'steer') {
+        replayed++
+      }
+    } catch (err) {
+      hub.log.warn({ sessionId, inputId: item.inputId, err: err instanceof Error ? err.message : String(err) }, 'failed to replay preserved queue item after mode switch')
+    }
+  }
+  return replayed
+}
+
+/**
+ * Automatically replay preserved queued inputs for any Bot sessions that were rebound to `deviceId`
+ * while `deviceId` was offline (`rebound_at IS NOT NULL AND queued_count > 0 AND queue_revision = 0`).
+ */
+export async function replayPendingRebindQueuesForDevice(hub: Hub, deviceId: string): Promise<number> {
+  if (!hub.isOnline(deviceId)) return 0
+  const rows = (await hub.db.query<{ id: string }>(
+    `SELECT id FROM sessions
+      WHERE device_id = $1
+        AND bot_id IS NOT NULL
+        AND rebound_at IS NOT NULL
+        AND queued_count > 0
+        AND queue_revision = 0
+        AND state <> 'archived'
+      ORDER BY rebound_at ASC, id ASC`,
+    [deviceId],
+  )).rows
+  let total = 0
+  for (const r of rows) {
+    const sess = await hub.store.getRow(r.id)
+    if (!sess || sess.device_id !== deviceId || sess.queued_count <= 0 || sess.queue_revision > 0) continue
+    const entries = await loadPreservedQueueEntries(hub, sess)
+    if (entries.length === 0) continue
+    await hub.ensureDeviceSession(sess.id, { forceOpen: true }).catch(() => undefined)
+    total += await replayReboundSessionQueue(hub, sess.id, entries, `reconnect_${String(sess.rebound_at ?? Date.now())}`)
+  }
+  return total
+}
+
+export async function executeBotModeSwitch(
+  hub: Hub,
+  botId: string,
+  req: BotSwitchModeRequest,
+  switchedBy?: string | null,
+): Promise<BotSwitchModeResult> {
+  const registry = hub.botRegistry
+  if (!registry) {
+    throw new ProtocolError('E_UNSUPPORTED_METHOD', 'bot registry is not initialized')
+  }
+
+  let bot = await registry.getBot(botId)
+  if (!bot && botId === CHIEF_BOT_ID) {
+    bot = await registry.ensureChiefRow()
+  }
+  if (!bot || bot.status === 'deleted') {
+    throw new ProtocolError('E_NOT_FOUND', 'bot not found in server registry', { botId })
+  }
+
+  const targetMode = req.executionMode
+  let targetDeviceId: string | null = req.targetDeviceId !== undefined ? req.targetDeviceId : null
+
+  if (req.targetDeviceId === undefined && req.executorKind !== 'external-mcp') {
+    const hosts = await registry.listHostingTargets()
+    const pool = targetMode === 'server' ? hosts.hosts.server : hosts.hosts.local
+    const onlineMatch = pool.find((h) => h.online)
+    if (onlineMatch) {
+      targetDeviceId = onlineMatch.deviceId
+    } else if (pool.length === 1) {
+      targetDeviceId = pool[0]!.deviceId
+    } else if (bot.hostDeviceId && targetMode === bot.executionMode) {
+      targetDeviceId = bot.hostDeviceId
+    } else {
+      throw new ProtocolError('E_NO_AGENT', `no ${targetMode} host device available for mode switch; pass targetDeviceId explicitly`, {
+        botId,
+        executionMode: targetMode,
+      })
+    }
+  }
+
+  let targetHello: NodeHello | null | undefined
+  if (targetDeviceId !== null) {
+    const dev = await hub.auth.getDevice(targetDeviceId)
+    if (!dev || dev.revoked_at !== null) {
+      throw new ProtocolError('E_NOT_FOUND', 'target device not found or revoked', { deviceId: targetDeviceId })
+    }
+    targetHello = dev.node_hello as NodeHello | null | undefined
+  }
+
+  const agents = targetHello?.agents ?? []
+  let targetAgentId: string
+  if (req.targetAgentId !== undefined && req.targetAgentId !== null) {
+    targetAgentId = req.targetAgentId
+  } else if (bot.kind === 'chief') {
+    const superAgent = agents.find((a) => a.kind === 'super')
+    targetAgentId = superAgent?.id ?? bot.hostAgentId ?? CHIEF_BOT_ID
+  } else if (agents.some((a) => a.id === bot.id)) {
+    targetAgentId = bot.id
+  } else if (agents.length === 1) {
+    targetAgentId = agents[0]!.id
+  } else {
+    targetAgentId = bot.hostAgentId ?? bot.id
+  }
+
+  const targetDecl: AgentDecl | undefined = agents.find((a) => a.id === targetAgentId)
+  if (targetDeviceId !== null && agents.length > 0 && !targetDecl && req.executorKind !== 'external-mcp') {
+    throw new ProtocolError('E_NO_AGENT', 'target agent is not declared on target device', {
+      deviceId: targetDeviceId,
+      agentId: targetAgentId,
+    })
+  }
+
+  const targetExecutorKind = req.executorKind
+    ?? (targetDeviceId === null ? 'external-mcp' : inferExecutorKindForAgent(targetDecl))
+
+  // Batch 3 External Bot Role Gate (Policy 2): ONLY custom/external, chief, and project manager roles are open.
+  if (targetExecutorKind === 'external-mcp' && !isExternalBotRoleAllowed(bot.kind)) {
+    throw new ProtocolError(
+      'E_EXTERNAL_ROLE_LOCKED',
+      `外部 Bot 首批仅开放自建 Bot、总管、项目管家三类角色；「${bot.kind === 'monitor' ? '监控' : '日报'}」类暂未开放，须待多并发无状态隔离与终态工具执行率实测达标后解锁`,
+      {
+        botId: bot.id,
+        botKind: bot.kind,
+        allowedRoles: ['chief', 'project', 'custom', 'external'],
+        lockedRoles: ['monitor', 'reporter'],
+      },
+    )
+  }
+
+  // Mandatory Capability Parity Gate BEFORE mutating any state!
+  const rawTargetCaps = (targetHello?.meta as Record<string, unknown> | undefined)?.['capabilities']
+  const targetDeviceCaps = Array.isArray(rawTargetCaps) ? rawTargetCaps.filter((x): x is string => typeof x === 'string') : undefined
+  const targetExecutorEngine = resolveExecutorEngine({
+    executorKind: targetExecutorKind,
+    agentDecl: targetDecl,
+    targetAgentId,
+  })
+  const hasIsolatedBotAuth = Boolean(bot.executorAuth?.configured && bot.executorAuth.engine === targetExecutorEngine)
+  let externalConnectorOverrides: Partial<import('@anywhereai/protocol').ExecutorCapabilityDeclaration> = {}
+  if (targetExecutorKind === 'external-mcp') {
+    const explicitWakePoll = req.declaredCapabilities?.wakeTransport === 'wake_poll'
+    if (!explicitWakePoll) {
+      const extConn = hub.externalBots
+        ? await hub.externalBots.getConnectorView(bot.id).catch(() => null)
+        : null
+      const configured = Boolean(extConn && extConn.triggerUrl)
+      const tokenActive = Boolean(extConn?.mcpToken?.active)
+      externalConnectorOverrides = {
+        wakeTransport: 'routine_webhook',
+        webhookConfigured: configured,
+        callbackReachable: true,
+        callbackVerified: Boolean(extConn?.verifiedAt),
+        authReady: tokenActive,
+        isolatedRuntime: true,
+        offlineCapable: configured && tokenActive,
+      }
+    }
+  }
+  const declared = resolveExecutorCapabilities({
+    executionMode: targetMode,
+    executorKind: targetExecutorKind,
+    agentDecl: targetDecl,
+    targetAgentId,
+    deviceCapabilities: targetDeviceCaps,
+    hasLocalVaultMirror: targetMode === 'server' && targetExecutorKind === 'dsh-builtin' ? Boolean(hub.cfg.AA_VAULT) : undefined,
+    overrides: {
+      ...(hasIsolatedBotAuth ? { authReady: true } : {}),
+      ...externalConnectorOverrides,
+      ...(req.declaredCapabilities ?? {}),
+    },
+  })
+  const parity = evaluateCapabilityParity({
+    botKind: bot.kind,
+    executionMode: targetMode,
+    executorKind: targetExecutorKind,
+    declared,
+    ...(targetExecutorKind === 'acp' ? { dialectId: resolveAcpDialectId(targetDecl, targetAgentId) } : {}),
+    allowedTools: bot.permissionProfile.allowedTools,
+    vaultWriteScope: bot.permissionProfile.vaultWriteScope,
+  })
+
+  if (parity.status === 'rejected') {
+    throw new ProtocolError('E_CAPABILITY_UNSUPPORTED', `cannot switch bot ${bot.id} to ${targetMode}/${targetExecutorKind} (${targetExecutorEngine}): required capabilities unsupported`, {
+      botId: bot.id,
+      executorEngine: targetExecutorEngine,
+      capabilityParity: parity as unknown as JsonValue,
+    })
+  }
+  if (parity.status === 'degraded' && req.allowDegraded !== true) {
+    throw new ProtocolError('E_CAPABILITY_DEGRADED', `switching bot ${bot.id} to ${targetMode}/${targetExecutorKind} (${targetExecutorEngine}) runs in degraded mode; pass allowDegraded=true to confirm`, {
+      botId: bot.id,
+      executorEngine: targetExecutorEngine,
+      capabilityParity: parity as unknown as JsonValue,
+    })
+  }
+
+  // Locate primary session to preserve
+  let sessionId = bot.primarySessionId ?? null
+  if (!sessionId) {
+    const found = (await hub.db.query<{ id: string }>(
+      `SELECT id FROM sessions
+        WHERE (bot_id = $1 OR agent_id = $1 OR ($2::text IS NOT NULL AND agent_id = $2))
+          AND kind = 'normal' AND worker = false AND state <> 'archived'
+        ORDER BY created_at ASC, id ASC LIMIT 1`,
+      [bot.id, bot.hostAgentId ?? null],
+    )).rows[0]
+    sessionId = found?.id ?? null
+  }
+
+  let sess: SessionRow | undefined
+  let preservedQueue: PreservedQueueEntry[] = []
+  if (sessionId) {
+    sess = await hub.store.getRow(sessionId)
+    if (sess && sess.state === 'archived') {
+      sessionId = null
+      sess = undefined
+    }
+  }
+
+  if (sess && (sess.state === 'running' || sess.state === 'waiting_user')) {
+    if (req.force !== true) {
+      throw new ProtocolError('E_CONFLICT', 'finish or stop the active turn before switching execution mode (or set force=true)', {
+        sessionId: sess.id,
+        state: sess.state,
+      })
+    }
+    if (sess.device_id && hub.isOnline(sess.device_id)) {
+      await hub.callDevice(sess.device_id, 'node.session.stop', {
+        sessionId: sess.id,
+        dropQueue: false,
+        reason: 'execution_mode_switch',
+      }).catch(() => undefined)
+    }
+  }
+
+  if (sess) {
+    preservedQueue = await loadPreservedQueueEntries(hub, sess)
+  }
+
+  const [accCountRes, wakeCountRes] = await Promise.all([
+    hub.db.query<{ n: string }>(
+      `SELECT count(*)::text AS n
+         FROM acceptances
+        WHERE status = 'pending'
+          AND (
+            ($1::text IS NOT NULL AND owner_session_id = $1)
+            OR ($2 = 'chief' AND owner_agent_id IS NULL)
+            OR owner_agent_id = $2
+          )`,
+      [sessionId, bot.id],
+    ),
+    hub.db.query<{ n: string }>(
+      `SELECT count(*)::text AS n
+         FROM chief_wakes
+        WHERE status IN ('pending', 'delivered')
+          AND (($1 = 'chief' AND target_agent_id IS NULL) OR target_agent_id = $1)`,
+      [bot.id],
+    ),
+  ])
+  const openAcceptancesCount = Number(accCountRes.rows[0]?.n ?? 0)
+  const pendingWakesCount = Number(wakeCountRes.rows[0]?.n ?? 0)
+
+  const now = Date.now()
+  const switchId = newId('sw')
+  const prevMode = bot.executionMode
+  const prevExecutorKind = bot.executorKind
+  const prevDeviceId = bot.hostDeviceId ?? sess?.device_id ?? null
+  const prevAgentId = bot.hostAgentId ?? sess?.agent_id ?? null
+  const prevEngineRef = sess?.engine_ref ?? null
+
+  const sameRuntime = prevDeviceId === targetDeviceId && prevExecutorKind === targetExecutorKind && prevAgentId === targetAgentId
+  const nextEngineRef = sameRuntime
+    ? prevEngineRef
+    : (targetExecutorKind === 'dsh-builtin' && bot.kind !== 'chief' ? targetAgentId : null)
+
+  let sessionRebound = false
+  let preservedLastSeq = Number(sess?.last_seq ?? 0)
+  let preservedTurnCount = Number(sess?.turn_count ?? 0)
+
+  if (sess) {
+    const rebound = await hub.store.rebindSession(sess.id, {
+      deviceId: targetDeviceId,
+      agentId: targetAgentId,
+      botId: bot.id,
+      executionMode: targetMode,
+      executorKind: targetExecutorKind,
+      engineRef: nextEngineRef,
+      reboundAt: now,
+      noticeText: `Execution mode switched: ${prevMode}/${prevExecutorKind} → ${targetMode}/${targetExecutorKind} (session history, memory, cards & queue preserved).`,
+    })
+    sessionRebound = true
+    preservedLastSeq = rebound.previous.lastSeq
+    preservedTurnCount = rebound.previous.turnCount
+    hub.clearSessionInjectionState(sess.id)
+  }
+
+  await hub.db.tx(async (c) => {
+    if (bot.kind === 'project' && bot.projectId && targetDeviceId !== null) {
+      await c.query(
+        `UPDATE projects SET bot_device_id = $2, updated_at = $3 WHERE id = $1`,
+        [bot.projectId, targetDeviceId, now],
+      )
+    }
+    // Re-home active sub-bot tokens onto the non-revoked targetDeviceId without touching bot_kind/agent_id/project_id/scope.
+    if (bot.kind !== 'chief' && targetDeviceId !== null) {
+      await c.query(
+        `UPDATE device_tokens SET device_id = $2 WHERE agent_scope = true AND agent_id = $1 AND revoked_at IS NULL`,
+        [bot.id, targetDeviceId],
+      )
+    }
+    await c.query(
+      `UPDATE bots
+          SET execution_mode = $2,
+              executor_kind = $3,
+              executor_engine = $4,
+              host_device_id = $5,
+              host_agent_id = $6,
+              primary_session_id = COALESCE($7, primary_session_id),
+              declared_capabilities = $8::jsonb,
+              capability_status = $9,
+              capability_report = $10::jsonb,
+              runtime_health = 'healthy',
+              circuit_breaker = NULL,
+              version = version + 1,
+              updated_at = $11
+        WHERE id = $1`,
+      [
+        bot.id,
+        targetMode,
+        targetExecutorKind,
+        targetExecutorEngine,
+        targetDeviceId,
+        targetAgentId,
+        sessionId,
+        JSON.stringify(declared),
+        parity.status,
+        JSON.stringify(parity),
+        now,
+      ],
+    )
+    await c.query(
+      `INSERT INTO bot_execution_switches(
+         id, bot_id, session_id, from_mode, to_mode, from_executor_kind, to_executor_kind,
+         from_device_id, to_device_id, from_agent_id, to_agent_id, from_engine_ref, to_engine_ref,
+         preserved_seq, preserved_queue_count, preserved_acceptances_count, capability_status,
+         reason, switched_by, switched_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
+      [
+        switchId,
+        bot.id,
+        sessionId,
+        prevMode,
+        targetMode,
+        prevExecutorKind,
+        targetExecutorKind,
+        prevDeviceId,
+        targetDeviceId,
+        prevAgentId,
+        targetAgentId,
+        prevEngineRef,
+        nextEngineRef,
+        preservedLastSeq,
+        preservedQueue.length,
+        openAcceptancesCount,
+        parity.status,
+        req.reason ?? null,
+        switchedBy ?? null,
+        now,
+      ],
+    )
+  })
+
+  // Revoke any previous isolated executor token when moving away from the previous device/executor (Batch 1 Gate 1).
+  if (!sameRuntime) {
+    await hub.revokeExecutorBotToken(bot.id, 'executor_switched').catch(() => undefined)
+    if (prevExecutorKind === 'external-mcp' && targetExecutorKind !== 'external-mcp') {
+      await hub.externalBots?.onSwitchedAway(bot.id, 'executor_switched').catch(() => undefined)
+    }
+  }
+
+  // Best-effort cleanup of old device's in-memory queue copies now that Core durably holds them.
+  if (sess && prevDeviceId && prevDeviceId !== targetDeviceId && hub.isOnline(prevDeviceId) && preservedQueue.length > 0) {
+    await hub.callDevice(prevDeviceId, 'node.session.stop', {
+      sessionId: sess.id,
+      dropQueue: true,
+      reason: 'rebound_to_new_executor',
+    }).catch(() => undefined)
+  }
+
+  let queueReplayed = 0
+  let queuePendingOffline = 0
+  if (sess && targetDeviceId && targetExecutorKind !== 'external-mcp') {
+    if (hub.isOnline(targetDeviceId)) {
+      await hub.ensureDeviceSession(sess.id, { forceOpen: true }).catch((err: unknown) => {
+        hub.log.warn({ sessionId: sess.id, targetDeviceId, err: err instanceof Error ? err.message : String(err) }, 'ensureDeviceSession after mode switch deferred until first send')
+      })
+      if (preservedQueue.length > 0) {
+        queueReplayed = await replayReboundSessionQueue(hub, sess.id, preservedQueue, switchId)
+      }
+    } else {
+      queuePendingOffline = preservedQueue.length
+    }
+  } else if (preservedQueue.length > 0) {
+    queuePendingOffline = preservedQueue.length
+  }
+
+  // Clear open breaker notification if the bot was previously in circuit_open state
+  if (bot.runtimeHealth === 'circuit_open' || bot.circuitBreaker?.open) {
+    hub.fanout.publishGlobal({
+      type: 'bot_circuit_breaker',
+      botId: bot.id,
+      open: false,
+      reason: `switched to ${targetMode}/${targetExecutorKind} (${targetExecutorEngine})`,
+      at: now,
+    })
+  }
+
+  hub.fanout.publishGlobal({
+    type: 'bot_registry_updated',
+    botId: bot.id,
+    executionMode: targetMode,
+    executorKind: targetExecutorKind,
+    executorEngine: targetExecutorEngine,
+    hostDeviceId: targetDeviceId,
+    at: now,
+  })
+
+  // Kick wake dispatcher so any wakes held while the previous executor was offline or circuit_open resume immediately!
+  hub.onBotExecutorRecovered?.(bot.id)
+
+  const updatedBot = (await registry.getBot(bot.id))!
+  return {
+    bot: updatedBot,
+    switchId,
+    sessionRebound,
+    sessionId,
+    preserved: {
+      lastSeq: preservedLastSeq,
+      turnCount: preservedTurnCount,
+      queueCount: preservedQueue.length,
+      openAcceptancesCount,
+      pendingWakesCount,
+      memoryPath: updatedBot.memoryPath,
+    },
+    queueReplayed,
+    queuePendingOffline,
+    capabilityParity: parity,
+  }
+}
+
+/**
+ * One-click fallback to the server default executor (`server` / `dsh-builtin`), used when a non-DSH
+ * executor (`claude` / `codex`) trips its runtime circuit breaker or when the user chooses to return
+ * to always-on server hosting. Preserves session history, memory, open inbox cards, pending wakes, and queue.
+ */
+export async function executeBotFallbackToDefault(
+  hub: Hub,
+  botId: string,
+  switchedBy?: string | null,
+  reason = 'one_click_fallback_to_server_default',
+): Promise<BotSwitchModeResult> {
+  const registry = hub.botRegistry
+  if (!registry) {
+    throw new ProtocolError('E_UNSUPPORTED_METHOD', 'bot registry is not initialized')
+  }
+  let bot = await registry.getBot(botId)
+  if (!bot && botId === CHIEF_BOT_ID) bot = await registry.ensureChiefRow()
+  if (!bot || bot.status === 'deleted') {
+    throw new ProtocolError('E_NOT_FOUND', 'bot not found in server registry', { botId })
+  }
+
+  const hosts = await registry.listHostingTargets()
+  const serverHost = hosts.hosts.server.find((h) => h.online) ?? hosts.hosts.server[0]
+  if (!serverHost) {
+    throw new ProtocolError('E_NO_AGENT', 'no server default host (dsh-builtin) is available for fallback', { botId })
+  }
+
+  let targetAgentId: string
+  if (bot.kind === 'chief') {
+    targetAgentId = serverHost.agents.find((a) => a.kind === 'super')?.id ?? CHIEF_BOT_ID
+  } else if (serverHost.agents.some((a) => a.id === bot.id)) {
+    targetAgentId = bot.id
+  } else if (serverHost.online) {
+    // Bot was originally created directly on a CLI executor without a DSH runtime object yet:
+    // provision a matching runtime Bot on the server host transparently so fallback always succeeds!
+    const created = await hub.callDevice(serverHost.deviceId, 'node.bot.create', {
+      name: bot.name,
+      ...(bot.role ? { role: bot.role } : {}),
+      ...(bot.instructions ? { instructions: bot.instructions } : {}),
+      ...(bot.color ? { color: bot.color } : {}),
+    }).catch(() => undefined)
+    if (created?.agent?.id) {
+      targetAgentId = created.agent.id
+      const dev = await hub.auth.getDevice(serverHost.deviceId)
+      const hello = dev?.node_hello as NodeHello | undefined
+      if (hello && !hello.agents.some((a) => a.id === created.agent.id)) {
+        await hub.saveNodeHello(serverHost.deviceId, {
+          ...hello,
+          agents: [...hello.agents, created.agent],
+          revision: Math.max(hello.revision + 1, 1),
+        }, { force: true })
+      }
+    } else {
+      targetAgentId = serverHost.agents.find((a) => a.kind === 'super')?.id ?? bot.id
+    }
+  } else {
+    targetAgentId = bot.id
+  }
+
+  return executeBotModeSwitch(
+    hub,
+    botId,
+    {
+      executionMode: 'server',
+      executorKind: 'dsh-builtin',
+      targetDeviceId: serverHost.deviceId,
+      targetAgentId,
+      force: true,
+      reason,
+    },
+    switchedBy,
+  )
+}

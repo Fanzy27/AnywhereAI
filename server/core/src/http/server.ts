@@ -57,11 +57,14 @@ import { registerMigrationRoutes } from '../migration/routes.ts'
 import { GlobalSearchQuery, runGlobalSearch } from '../search/global.ts'
 import { queryDailyTokenUsage } from '../analytics/token-usage.ts'
 import { BuiltinBotKeySchema, BuiltinBotRulePatchSchema, BuiltinBotRulesService } from '../bots/builtin-rules.ts'
+import { BotRegistryService } from '../bots/registry.ts'
+import { BotInjectionService } from '../bots/injection.ts'
+import { registerBotRoutes } from '../bots/routes.ts'
 
 const Limit = z.coerce.number().int().min(1).max(LIMITS.maxPageEvents)
 const IdParam = z.object({ id: Id })
 const DeleteBotQuery = z.object({ deviceId: Id.optional() })
-const PairingBody = z.object({ label: z.string().max(200).optional(), ttlSeconds: z.number().int().min(30).max(3_600).optional(), role: z.enum(['device', 'client']).default('device'), scope: TokenScopeSchema.default(DEFAULT_TOKEN_SCOPE), /** Chief runtime token: client role, read scope, valid only on /mcp and /chief/* */ agent: z.boolean().default(false), /** bind the agent token to a server bot (its tool policy then applies) */ agentId: z.string().min(1).max(200).optional() })
+const PairingBody = z.object({ label: z.string().max(200).optional(), ttlSeconds: z.number().int().min(30).max(3_600).optional(), role: z.enum(['device', 'client']).default('device'), scope: TokenScopeSchema.default(DEFAULT_TOKEN_SCOPE), /** Chief/Bot runtime token: client role, read scope, valid only on /mcp and /chief/* */ agent: z.boolean().default(false), /** bind the agent token to a specific server or external bot */ agentId: z.string().min(1).max(200).optional(), /** explicit bot kind for agent-scope tokens (chief/monitor/reporter/custom/external) */ botKind: z.enum(['chief', 'monitor', 'reporter', 'custom', 'external']).optional() })
 const MessageBody = z.object({
   text: LongText,
   when: DeliverWhenSchema.optional(),
@@ -211,7 +214,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     if (p.kind === 'token') {
       if (p.role !== 'client') throw new ProtocolError('E_FORBIDDEN', 'a client, chief agent, or admin token is required')
       if (p.agent === true) {
-        if (p.agentId !== undefined || p.projectId !== undefined) {
+        if (p.agentId !== undefined || p.projectId !== undefined || (p.botKind !== undefined && p.botKind !== 'chief')) {
           throw new ProtocolError('E_FORBIDDEN', 'subordinate or project bots cannot manage schedules or watchers')
         }
       } else if (need !== 'read') {
@@ -293,6 +296,12 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
   app.post('/api/v1/pair', async (req) => {
     rest.hit(req.ip)
     const out = await hub.auth.pair(parse(PairParamsSchema, req.body), req.ip)
+    hub.fanout.publishGlobal({
+      type: 'device_presence',
+      deviceId: out.deviceId,
+      online: out.role === 'device' ? hub.isOnlineOrReconnecting(out.deviceId) : false,
+      at: Date.now(),
+    })
     return out
   })
   app.post('/api/v1/pairing', async (req) => {
@@ -319,10 +328,18 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
       client: { kind: platform === 'ios' || platform === 'android' ? 'mobile' : 'web', version: b.appVersion ?? '0' },
     }, req.ip)
     // A computer needs the device token for its node link and a client token for the UI; a phone only needs the latter.
+    const emitPaired = () => hub.fanout.publishGlobal({
+      type: 'device_presence',
+      deviceId: out.deviceId,
+      online: out.role === 'device' ? hub.isOnlineOrReconnecting(out.deviceId) : false,
+      at: Date.now(),
+    })
     if (out.role === 'device') {
       const client = await hub.auth.issueTokenForDevice(out.deviceId, 'client', out.scope)
+      emitPaired()
       return { ...out, clientToken: client.token }
     }
+    emitPaired()
     return out
   })
 
@@ -396,6 +413,19 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
       limit: z.coerce.number().int().min(1).max(500).optional(),
     }), req.query ?? {})
     return hub.discoverExternalSessions(id, q)
+  })
+  app.patch('/api/v1/devices/:id', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    const b = parse(z.object({ name: z.string().trim().min(1).max(120) }).strict(), req.body ?? {})
+    const updated = await hub.auth.renameDevice(p, id, b.name)
+    hub.fanout.publishGlobal({
+      type: 'device_presence',
+      deviceId: id,
+      online: hub.isOnlineOrReconnecting(id),
+      at: Date.now(),
+    })
+    return { device: updated }
   })
   app.post('/api/v1/devices/:id/revoke', async (req) => {
     const p = await clientAuth(req, 'full')
@@ -642,49 +672,139 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
 
   app.get('/api/v1/agents', async (req) => {
     await clientAuth(req)
-    const [r, prefs, orgSnap] = await Promise.all([
-      hub.db.query<{ id: string; name: string; node_hello: { agents?: Record<string, unknown>[]; meta?: Record<string, unknown> } | null }>(`SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL`),
+    const [r, prefs, orgSnap, regBots] = await Promise.all([
+      hub.db.query<{ id: string; name: string; node_hello: { agents?: Record<string, unknown>[]; meta?: Record<string, unknown> } | null }>(`SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at, id`),
       hub.agentPreferences.listAll(),
       hub.botOrg ? hub.botOrg.getOrgSnapshot().catch(() => undefined) : Promise.resolve(undefined),
+      hub.botRegistry ? hub.botRegistry.listBots({ includeDeleted: false }).catch(() => []) : Promise.resolve([]),
     ])
     const prefByKey = new Map(prefs.map((p) => [`${p.deviceId}\u0000${p.agentId}`, p]))
+    const devRowById = new Map(r.rows.map((d) => [d.id, d]))
+    const regById = new Map(regBots.map((b) => [b.id, b]))
     const orgRoleById = new Map<string, string>()
     for (const m of orgSnap?.members ?? []) {
       const summary = m.summary?.trim() || m.roleLines?.[0]?.trim()
       if (summary) orgRoleById.set(m.id, summary)
     }
-    return {
-      agents: r.rows.flatMap((d) =>
-        (d.node_hello?.agents ?? []).map((a) => {
-          const aid = typeof a['id'] === 'string' ? a['id'] : ''
-          const kind = typeof a['kind'] === 'string' ? a['kind'] : ''
-          const pref = aid ? prefByKey.get(`${d.id}\u0000${aid}`) : undefined
-          const hasPref = Boolean(pref && (pref.permissionMode || pref.modeId || pref.model || pref.effort))
-          const caps = a['capabilities'] && typeof a['capabilities'] === 'object' ? (a['capabilities'] as Partial<AgentCapabilities>) : undefined
-          const declaredRole = typeof a['role'] === 'string' && a['role'].trim() ? a['role'].trim() : undefined
-          const botRole = kind === 'server-bot' && aid ? (orgRoleById.get(aid) ?? declaredRole) : declaredRole
-          return {
-            ...a,
-            ...(botRole ? { role: botRole } : {}),
-            delivery: deliveryCapabilitiesOf(caps),
-            ...(pref?.permissionMode ? { defaultPermission: pref.permissionMode } : {}),
-            ...(hasPref && pref ? {
-              preferences: {
-                ...(pref.permissionMode ? { permissionMode: pref.permissionMode } : {}),
-                ...(pref.modeId ? { modeId: pref.modeId } : {}),
-                ...(pref.model ? { model: pref.model } : {}),
-                ...(pref.effort ? { effort: pref.effort } : {}),
-                updatedAt: pref.updatedAt,
-              },
-            } : {}),
-            deviceId: d.id,
-            deviceName: d.name,
-            deviceOnline: hub.isOnlineOrReconnecting(d.id),
-            ...(d.node_hello?.meta ? { deviceMeta: d.node_hello.meta } : {}),
-          }
-        }),
-      ),
+    const seenBotIds = new Set<string>()
+    const out: Record<string, unknown>[] = []
+    for (const d of r.rows) {
+      for (const a of d.node_hello?.agents ?? []) {
+        const aid = typeof a['id'] === 'string' ? a['id'] : ''
+        const kind = typeof a['kind'] === 'string' ? a['kind'] : ''
+        const isBotKind = kind === 'super' || kind === 'server-bot'
+        const regId = kind === 'super' ? 'chief' : aid
+        const reg = isBotKind && regId ? regById.get(regId) : undefined
+        if (isBotKind && regId) {
+          if (seenBotIds.has(regId)) continue
+          seenBotIds.add(regId)
+        }
+        const effDeviceId = reg?.hostDeviceId ?? d.id
+        const effDeviceRow = devRowById.get(effDeviceId) ?? d
+        const effPrefAgentId = reg?.hostAgentId ?? aid
+        const pref = (effPrefAgentId ? prefByKey.get(`${effDeviceId}\u0000${effPrefAgentId}`) : undefined)
+          ?? (aid ? prefByKey.get(`${d.id}\u0000${aid}`) : undefined)
+        const mergedModel = reg?.model ?? pref?.model
+        const mergedEffort = reg?.effort ?? pref?.effort
+        const hasPref = Boolean(pref?.permissionMode || pref?.modeId || mergedModel || mergedEffort)
+        const caps = a['capabilities'] && typeof a['capabilities'] === 'object' ? (a['capabilities'] as Partial<AgentCapabilities>) : undefined
+        const declaredRole = typeof a['role'] === 'string' && a['role'].trim() ? a['role'].trim() : undefined
+        const botRole = reg
+          ? (reg.role !== null && reg.role !== undefined ? reg.role : (orgRoleById.get(aid) ?? declaredRole))
+          : (kind === 'server-bot' && aid ? (orgRoleById.get(aid) ?? declaredRole) : declaredRole)
+        const baseEngine = a['engine'] && typeof a['engine'] === 'object' ? (a['engine'] as Record<string, unknown>) : undefined
+        const mergedEngine = reg
+          ? {
+              ...(baseEngine ?? {}),
+              ...(reg.executorEngine ? { runtime: reg.executorEngine } : {}),
+              ...(reg.model ? { model: reg.model } : {}),
+            }
+          : baseEngine
+        out.push({
+          ...a,
+          ...(reg ? { name: reg.name } : {}),
+          ...(botRole !== undefined ? { role: botRole } : {}),
+          ...(reg?.instructions !== undefined && reg.instructions !== null ? { instructions: reg.instructions } : {}),
+          ...(reg?.color ? { color: reg.color } : {}),
+          ...(reg ? {
+            botId: reg.id,
+            botStatus: reg.status,
+            executionMode: reg.executionMode,
+            executorKind: reg.executorKind,
+            executorEngine: reg.executorEngine,
+            hostDeviceId: reg.hostDeviceId,
+            hostAgentId: reg.hostAgentId,
+            primarySessionId: reg.primarySessionId,
+            ...(reg.projectId ? { projectId: reg.projectId } : {}),
+            ...(reg.runtimeHealth ? { runtimeHealth: reg.runtimeHealth } : {}),
+            ...(reg.circuitBreaker ? { circuitBreaker: reg.circuitBreaker } : {}),
+          } : {}),
+          ...(mergedEngine ? { engine: mergedEngine } : {}),
+          ...(reg?.status === 'disabled' ? { state: 'offline' } : {}),
+          delivery: deliveryCapabilitiesOf(caps),
+          ...(pref?.permissionMode ? { defaultPermission: pref.permissionMode } : {}),
+          ...(hasPref ? {
+            preferences: {
+              ...(pref?.permissionMode ? { permissionMode: pref.permissionMode } : {}),
+              ...(pref?.modeId ? { modeId: pref.modeId } : {}),
+              ...(mergedModel ? { model: mergedModel } : {}),
+              ...(mergedEffort ? { effort: mergedEffort } : {}),
+              updatedAt: Math.max(pref?.updatedAt ?? 0, reg?.updatedAt ?? 0),
+            },
+          } : {}),
+          deviceId: effDeviceId,
+          deviceName: effDeviceRow.name,
+          deviceOnline: hub.isOnlineOrReconnecting(effDeviceId),
+          ...(effDeviceRow.node_hello?.meta ? { deviceMeta: effDeviceRow.node_hello.meta } : {}),
+        })
+      }
     }
+    // Include active server-registered non-external Bots whose declaration is not currently in any `node_hello`
+    for (const reg of regBots) {
+      if (seenBotIds.has(reg.id) || reg.kind === 'external' || !reg.primarySessionId) continue
+      const effDeviceId = reg.hostDeviceId ?? ''
+      const effDeviceRow = effDeviceId ? devRowById.get(effDeviceId) : undefined
+      const effOnline = effDeviceId ? hub.isOnlineOrReconnecting(effDeviceId) : false
+      const pref = effDeviceId ? prefByKey.get(`${effDeviceId}\u0000${reg.hostAgentId ?? reg.id}`) : undefined
+      const mergedModel = reg.model ?? pref?.model
+      const mergedEffort = reg.effort ?? pref?.effort
+      const hasPref = Boolean(mergedModel || mergedEffort)
+      out.push({
+        id: reg.id,
+        botId: reg.id,
+        name: reg.name,
+        kind: reg.kind === 'chief' ? 'super' : 'server-bot',
+        ...(reg.role !== null && reg.role !== undefined ? { role: reg.role } : {}),
+        ...(reg.instructions !== null && reg.instructions !== undefined ? { instructions: reg.instructions } : {}),
+        ...(reg.color ? { color: reg.color } : {}),
+        botStatus: reg.status,
+        executionMode: reg.executionMode,
+        executorKind: reg.executorKind,
+        executorEngine: reg.executorEngine,
+        hostDeviceId: reg.hostDeviceId,
+        hostAgentId: reg.hostAgentId,
+        primarySessionId: reg.primarySessionId,
+        ...(reg.projectId ? { projectId: reg.projectId } : {}),
+        ...(reg.runtimeHealth ? { runtimeHealth: reg.runtimeHealth } : {}),
+        ...(reg.circuitBreaker ? { circuitBreaker: reg.circuitBreaker } : {}),
+        state: reg.status === 'disabled' ? 'offline' : (reg.runtimeHealth === 'circuit_open' ? 'unavailable' : (effOnline ? 'ready' : 'offline')),
+        engine: { runtime: reg.executorEngine ?? 'dsh', ...(mergedModel ? { model: mergedModel } : {}) },
+        capabilities: { fork: 'none', ask: ['digest'], steer: true, queue: { supported: true, durable: false } },
+        delivery: deliveryCapabilitiesOf({ steer: true, ask: ['digest'], queue: { supported: true, durable: false } }),
+        ...(hasPref ? {
+          preferences: {
+            ...(mergedModel ? { model: mergedModel } : {}),
+            ...(mergedEffort ? { effort: mergedEffort } : {}),
+            updatedAt: reg.updatedAt,
+          },
+        } : {}),
+        deviceId: effDeviceId,
+        deviceName: effDeviceRow?.name ?? (reg.executionMode === 'server' ? 'Server' : 'Local'),
+        deviceOnline: effOnline,
+        ...(effDeviceRow?.node_hello?.meta ? { deviceMeta: effDeviceRow.node_hello.meta } : {}),
+      })
+    }
+    return { agents: out }
   })
 /** `?deviceId=` disambiguates agent ids, which are device-local (`codex` exists on several devices). */
 const CatalogQuery = z.object({ deviceId: Id.optional() })
@@ -1483,6 +1603,12 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     await hub.auth.audit(p, 'session.archive', 'session', id, {})
     return hub.archiveSession(id)
   })
+  app.post('/api/v1/sessions/:id/unarchive', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    await hub.auth.audit(p, 'session.unarchive', 'session', id, {})
+    return hub.unarchiveSession(id)
+  })
   app.post('/api/v1/sessions/:id/answers', async (req, reply) => {
     const p = await clientAuth(req, 'write')
     const { id } = parse(IdParam, req.params)
@@ -2011,7 +2137,14 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
   if (taskStore !== undefined) {
     await registerExtractRoutes(app, { hub, log, tasks: taskStore, ...(monitor !== undefined ? { worker: monitor } : {}), ...(tokenize ? { tokenize } : {}), ...(chief !== undefined ? { events: chief.events } : {}), emit: timelineSink(hub.store), now: nowFn })
   }
-  if (chief) await registerChiefRoutes(app, { hub, chief, rest })
+  if (chief) {
+    await registerChiefRoutes(app, { hub, chief, rest })
+    const botReg = hub.botRegistry ?? new BotRegistryService({ db: hub.db, hub, cfg, log, ...(chiefNow ? { now: chiefNow } : {}) })
+    hub.botRegistry = botReg
+    const botInj = hub.botInjection ?? new BotInjectionService({ db: hub.db, hub, cfg, log, registry: botReg, router: chief.router, ...(chiefNow ? { now: chiefNow } : {}) })
+    hub.botInjection = botInj
+    await registerBotRoutes(app, { hub, registry: botReg, injection: botInj, externalBots: hub.externalBots, rest, ...(tokenize ? { tokenize } : {}), ...(docNow ? { docNow } : {}) })
+  }
   if (hub.push) registerPushRoutes(app, { push: hub.push, clientAuth })
   if (hub.attachments) {
     app.get('/api/v1/attachments/settings', async (req) => {

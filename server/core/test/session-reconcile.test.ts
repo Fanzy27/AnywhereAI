@@ -487,3 +487,137 @@ test('PG-safe sanitization: core.events.append, upsertSession, and digest handle
     await env.close()
   }
 })
+
+test('core.outbox.drained only reconciles post-reconnect pendingOutboxSessions and never prematurely aborts live streaming turns', async () => {
+  const env = await makeEnv()
+  try {
+    const { deviceId, token } = await env.pairDevice('live-drain-dev')
+    const dev = new TestDevice(env, token, 'live-drain-dev')
+    let statusCalls: Array<{ sessionIds: string[] }> = []
+    dev.handlers.set('node.sessions.status', (p: any) => {
+      statusCalls.push({ sessionIds: (p.sessions as Array<{ sessionId: string }>).map((s) => s.sessionId) })
+      // Simulate an older/buggy runtime momentarily reporting idle mid-turn (the exact opsd-shift failure mode)
+      return {
+        statuses: (p.sessions as Array<{ sessionId: string }>).map((s) => ({
+          sessionId: s.sessionId,
+          state: 'idle',
+          source: 'runtime',
+          outcome: 'aborted',
+          reason: 'runtime_idle_without_turn_end',
+        })),
+      }
+    })
+    await dev.connect({ hello: false })
+    await dev.rpc('core.hello', {
+      protocolVersions: ['1.0'],
+      deviceToken: token,
+      client: { kind: 'node', version: '0' },
+      node: {
+        ...nodeHello('live-drain-dev', 1),
+        activeSessions: [],
+        pendingOutboxSessions: [],
+        meta: { bootId: 'boot-live-1' },
+      },
+    })
+
+    // 1) Newly created Project Bot kickoff turn streaming normally while online:
+    //    Even if an older node emits `core.outbox.drained` right after flushing text_delta (before turn_ended),
+    //    Hub MUST ignore it because this session was not in `pendingOutboxSessions`!
+    const liveSid = 'ses_opsd_shift_kickoff_1'
+    const t0 = Date.now()
+    await env.store.upsertSession(deviceId, { id: liveSid, agentId: 'agent-1', title: 'opsd-shift 管家', state: 'idle', startedBy: 'you', writes: false })
+    await dev.rpc('core.events.append', {
+      sessionId: liveSid,
+      events: [
+        { sessionId: liveSid, agentPath: [], kind: 'turn_started', receivedAt: t0, source: { streamId: 'st-kick', seq: 1, index: 0 } },
+        { sessionId: liveSid, agentPath: [], kind: 'reasoning', messageId: '1:a1', content: { kind: 'text', text: '核对项目配置。' }, receivedAt: t0 + 500, source: { streamId: 'st-kick', seq: 2, index: 0 } },
+        { sessionId: liveSid, agentPath: [], kind: 'text_delta', messageId: '1:a1', text: '当前一切就绪，等你直接交代任务。', receivedAt: t0 + 1800, source: { streamId: 'st-kick', seq: 3, index: 0 } },
+      ],
+    })
+    assert.equal((await env.store.getRow(liveSid))?.state, 'running')
+
+    // Send unsolicited live `core.outbox.drained` (simulating pre-fix DeviceNode live streaming)
+    dev.raw(JSON.stringify({ type: 'notification', method: 'core.outbox.drained', params: { sessionIds: [liveSid], at: t0 + 1810 } }))
+    await sleep(80)
+    assert.equal(statusCalls.length, 0, 'Hub must NOT probe node.sessions.status on normal live core.outbox.drained')
+    assert.equal((await env.store.getRow(liveSid))?.state, 'running', 'live kickoff turn must remain running until turn_ended')
+
+    // Real turn_ended(completed) arrives 200ms later -> settles cleanly as done with ZERO E_SESSION_RECONCILED!
+    await dev.rpc('core.events.append', {
+      sessionId: liveSid,
+      events: [
+        { sessionId: liveSid, agentPath: [], kind: 'turn_ended', outcome: { kind: 'completed' }, receivedAt: t0 + 2000, source: { streamId: 'st-kick', seq: 4, index: 0 } },
+      ],
+    })
+    const liveRow = await env.store.getRow(liveSid)
+    assert.equal(liveRow?.state, 'idle')
+    assert.equal(liveRow?.last_turn_reason, 'done')
+    const liveSnap = await env.store.snapshot(liveSid)
+    assert.equal(
+      liveSnap.events.some((e) => e.kind === 'notice' && (e as any).code === 'E_SESSION_RECONCILED'),
+      false,
+      'normally completed kickoff turn must never carry E_SESSION_RECONCILED',
+    )
+
+    // 2) Legitimate post-reconnect pendingOutboxSessions: when a session genuinely had offline backlog
+    //    declared in core.hello.node.pendingOutboxSessions and its turn died (no turn_ended in outbox),
+    //    core.outbox.drained STILL reconciles it accurately as E_SESSION_RECONCILED!
+    const deadSid = 'ses_reconnect_dead_1'
+    await env.store.upsertSession(deviceId, { id: deadSid, agentId: 'agent-1', title: 'Dead after reconnect', state: 'idle', startedBy: 'you', writes: false })
+    await env.store.append(deviceId, deadSid, [
+      { sessionId: deadSid, agentPath: [], kind: 'turn_started', receivedAt: t0 - 10_000 },
+      { sessionId: deadSid, agentPath: [], kind: 'tool_call_started', callId: 'tc-dead-1', tool: 'bash', receivedAt: t0 - 9_000 },
+    ] as never)
+    dev.close()
+    await sleep(60)
+
+    statusCalls = []
+    const dev2 = new TestDevice(env, token, 'live-drain-dev')
+    dev2.handlers.set('node.sessions.status', (p: any) => {
+      statusCalls.push({ sessionIds: (p.sessions as Array<{ sessionId: string }>).map((s) => s.sessionId) })
+      return {
+        statuses: (p.sessions as Array<{ sessionId: string }>).map((s) => ({
+          sessionId: s.sessionId,
+          state: 'missing',
+          source: 'none',
+          outcome: 'aborted',
+          reason: 'no_active_runtime',
+        })),
+      }
+    })
+    await dev2.connect({ hello: false })
+    await dev2.rpc('core.hello', {
+      protocolVersions: ['1.0'],
+      deviceToken: token,
+      client: { kind: 'node', version: '0' },
+      node: {
+        ...nodeHello('live-drain-dev', 2),
+        activeSessions: [],
+        pendingOutboxSessions: [deadSid],
+        meta: { bootId: 'boot-live-2' },
+      },
+    })
+    await sleep(60)
+    // Deferred during initial connect probe because it was in pendingOutboxSessions
+    assert.equal((await env.store.getRow(deadSid))?.state, 'running')
+    assert.equal(statusCalls.length, 0)
+
+    // Once outbox drains without delivering turn_ended, core.outbox.drained reconciles deadSid cleanly
+    dev2.raw(JSON.stringify({ type: 'notification', method: 'core.outbox.drained', params: { sessionIds: [deadSid], at: Date.now() } }))
+    const deadline = Date.now() + 3_000
+    while (Date.now() < deadline && (await env.store.getRow(deadSid))?.state === 'running') {
+      await sleep(30)
+    }
+    assert.equal(statusCalls.length, 1)
+    assert.deepEqual(statusCalls[0]?.sessionIds, [deadSid])
+    const deadRow = await env.store.getRow(deadSid)
+    assert.equal(deadRow?.state, 'idle')
+    assert.equal(deadRow?.last_turn_reason, 'cancelled')
+    const deadSnap = await env.store.snapshot(deadSid)
+    assert.ok(deadSnap.events.some((e) => e.kind === 'notice' && (e as any).code === 'E_SESSION_RECONCILED'))
+
+    dev2.close()
+  } finally {
+    await env.close()
+  }
+})

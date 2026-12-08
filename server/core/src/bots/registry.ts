@@ -1,0 +1,1645 @@
+/**
+ * Server-Side Bot Registry Service (`bots` table — Single Source of Truth, Outcome 1 & 2). Own work.
+ *
+ * Unifies Bot identity, permissions, memory ownership, org hierarchy, execution placement (`server` default | `local`),
+ * executor binding, and capability parity on Core PostgreSQL while maintaining dual-run mirror compatibility
+ * with legacy DS-Bot `state.json` (`devices.node_hello`) and Vault `bots/org.md`.
+ *
+ * Coexistence with Batch 1 security gates:
+ * - Never weakens cryptographic `device_tokens.bot_kind` enforcement on `/api/v1/mcp` or `/api/v1/chief/*`.
+ * - `canEditOrg` is ALWAYS `true` strictly for `kind === 'chief'` and `false` for every other Bot kind.
+ * - `monitor` and `reporter` ALWAYS have `canAccessMcpRelay: false` and strict read-only / journal-only write scopes.
+ * - Legacy `node_hello` mirroring NEVER resurrects deleted bots and NEVER overwrites server-authoritative
+ *   `reports_to`, `execution_mode`, or `permission_profile`.
+ */
+import {
+  CHIEF_BOT_ID,
+  CHIEF_BOT_NAME,
+  CHIEF_MEMORY_PATH,
+  botDirSegment,
+  botMemoryPath,
+  botProfilePath,
+  projectConfigDocPath,
+  projectDirOf,
+  type BotOrgKind,
+} from '@anywhereai/docs'
+import {
+  BATCH3_ENABLED_CLI_EXECUTORS,
+  CHIEF_TOOL_NAMES,
+  CUSTOM_BOT_DEFAULT_TOOL_NAMES,
+  DEFAULT_BOT_EXECUTION_MODE,
+  ENABLED_ACP_BOT_EXECUTORS,
+  EXTERNAL_BOT_ALLOWED_ROLES,
+  PROJECT_BOT_TOOLS,
+  ProtocolError,
+  isBuiltinMonitorBotName,
+  isBuiltinReporterBotName,
+  isEnabledAcpBotExecutor,
+  isExternalBotRoleAllowed,
+  type AgentDecl,
+  type BotCircuitBreakerState,
+  type BotExecutionMode,
+  type BotExecutorAuthSummary,
+  type BotExecutorEngine,
+  type BotExecutorKind,
+  type BotKind,
+  type BotMemoryScope,
+  type BotPermissionProfile,
+  type BotRegistryRecord,
+  type BotRuntimeHealthStatus,
+  type BotStatus,
+  type BotVaultWriteScope,
+  type CapabilityParityReport,
+  type CapabilityParityStatus,
+  type ExecutorCapabilityDeclaration,
+  type NodeHello,
+} from '@anywhereai/protocol'
+import type { Db, Tx } from '../db/pool.ts'
+import type { Config } from '../config.ts'
+import type { Log } from '../util/logger.ts'
+import type { Hub } from '../hub/hub.ts'
+import type { DocWriter } from '../docs/paths.ts'
+import { SecretVault } from '../sources/secrets.ts'
+import { MONITOR_BOT_NAME, MONITOR_BOT_TOOLS } from '../extract/worker.ts'
+import { REPORTER_BOT_NAME, REPORTER_BOT_TOOLS } from '../reports/runner.ts'
+import { evaluateCapabilityParity, resolveAcpDialectId, resolveExecutorCapabilities, resolveExecutorEngine } from './capabilities.ts'
+import type { BotOrgSnapshot } from './org.ts'
+
+export interface DecryptedBotExecutorAuth {
+  engine: 'claude' | 'codex' | 'antigravity'
+  mode: 'api_key' | 'gateway' | 'isolated_auth'
+  apiKey?: string | undefined
+  authToken?: string | undefined
+  baseUrl?: string | undefined
+  model?: string | undefined
+}
+
+export interface SetBotExecutorAuthInput {
+  engine: 'claude' | 'codex' | 'antigravity'
+  mode?: 'api_key' | 'gateway' | 'isolated_auth' | undefined
+  apiKey?: string | undefined
+  authToken?: string | undefined
+  baseUrl?: string | null | undefined
+  model?: string | null | undefined
+}
+
+export interface BotExecutorCandidate {
+  key: string
+  executionMode: BotExecutionMode
+  executorKind: BotExecutorKind
+  executorEngine: BotExecutorEngine
+  enabledInPhase: boolean
+  selectable: boolean
+  installed: boolean
+  online: boolean
+  authReady: boolean
+  offlineCapable: boolean
+  isolatedRuntime: boolean
+  deviceId: string | null
+  deviceName: string | null
+  agentId: string | null
+  label: string
+  agentState?: string | undefined
+  loginHint?: string | undefined
+  capabilityParity: CapabilityParityReport
+  isCurrent: boolean
+}
+
+export interface BotRegistryDeps {
+  db: Db
+  hub: Hub
+  cfg: Config
+  log: Log
+  vault?: SecretVault | undefined
+  now?: (() => number) | undefined
+}
+
+interface BotRow {
+  id: string
+  kind: BotKind
+  name: string
+  role: string | null
+  instructions: string | null
+  color: string | null
+  status: BotStatus
+  permission_profile: BotPermissionProfile | Record<string, unknown>
+  memory_path: string
+  profile_path: string | null
+  memory_scope: BotMemoryScope
+  reports_to: string | null
+  project_id: string | null
+  execution_mode: BotExecutionMode
+  executor_kind: BotExecutorKind
+  executor_engine: BotExecutorEngine | null
+  host_device_id: string | null
+  host_agent_id: string | null
+  primary_session_id: string | null
+  model: string | null
+  effort: string | null
+  declared_capabilities: Partial<ExecutorCapabilityDeclaration> | null
+  capability_status: CapabilityParityStatus
+  capability_report: CapabilityParityReport | null
+  runtime_health: BotRuntimeHealthStatus | null
+  circuit_breaker: BotCircuitBreakerState | null
+  executor_auth_meta: BotExecutorAuthSummary | null
+  legacy_mirror_source: string | null
+  legacy_mirror_at: number | null
+  version: number
+  created_at: number
+  updated_at: number
+  deleted_at: number | null
+}
+
+export interface UpsertBotInput {
+  id: string
+  kind: BotKind
+  name: string
+  role?: string | null | undefined
+  instructions?: string | null | undefined
+  color?: string | null | undefined
+  status?: BotStatus | undefined
+  reportsTo?: string | null | undefined
+  projectId?: string | null | undefined
+  executionMode?: BotExecutionMode | undefined
+  executorKind?: BotExecutorKind | undefined
+  executorEngine?: BotExecutorEngine | undefined
+  hostDeviceId?: string | null | undefined
+  hostAgentId?: string | null | undefined
+  primarySessionId?: string | null | undefined
+  model?: string | null | undefined
+  effort?: string | null | undefined
+  declaredCapabilities?: Partial<ExecutorCapabilityDeclaration> | undefined
+  legacyMirrorSource?: string | null | undefined
+}
+
+export interface UpdateBotPatch {
+  name?: string | undefined
+  role?: string | null | undefined
+  instructions?: string | null | undefined
+  color?: string | null | undefined
+  model?: string | null | undefined
+  effort?: string | null | undefined
+  reportsTo?: string | null | undefined
+  status?: Exclude<BotStatus, 'deleted'> | undefined
+}
+
+export interface HostBotExportItem {
+  id: string
+  kind: BotKind
+  name: string
+  role: string | null
+  instructions: string | null
+  color: string | null
+  status: BotStatus
+  memoryPath: string
+  profilePath: string | null
+  memoryScope: BotMemoryScope
+  reportsTo: string | null
+  supervisorName: string | null
+  subordinates: Array<{ id: string; name: string; kind: BotKind; profilePath: string | null }>
+  projectId: string | null
+  executionMode: BotExecutionMode
+  executorKind: BotExecutorKind
+  hostDeviceId: string | null
+  hostAgentId: string | null
+  primarySessionId: string | null
+  model: string | null
+  effort: string | null
+  permissionProfile: BotPermissionProfile
+  capabilityStatus: CapabilityParityStatus
+  version: number
+}
+
+export interface HostBotRegistryExport {
+  defaultExecutionMode: BotExecutionMode
+  generatedAt: number
+  bots: HostBotExportItem[]
+}
+
+const BOT_COLS = `id, kind, name, role, instructions, color, status, permission_profile, memory_path, profile_path, memory_scope,
+  reports_to, project_id, execution_mode, executor_kind, executor_engine, host_device_id, host_agent_id, primary_session_id,
+  model, effort, declared_capabilities, capability_status, capability_report, runtime_health, circuit_breaker, executor_auth_meta,
+  legacy_mirror_source, legacy_mirror_at, version, created_at, updated_at, deleted_at`
+
+function maskSecretHint(secret: string): string {
+  const s = secret.trim()
+  if (s.length <= 8) return '****'
+  return `${s.slice(0, 4)}...${s.slice(-4)}`
+}
+
+export function botKindToOrgKind(kind: BotKind): BotOrgKind | null {
+  switch (kind) {
+    case 'chief': return null
+    case 'project': return 'project-bot'
+    case 'monitor': return 'monitor'
+    case 'reporter': return 'reporter'
+    case 'custom':
+    case 'external':
+    default: return 'custom'
+  }
+}
+
+export function orgKindToBotKind(kind: BotOrgKind): Exclude<BotKind, 'chief'> {
+  switch (kind) {
+    case 'project-bot': return 'project'
+    case 'monitor': return 'monitor'
+    case 'reporter': return 'reporter'
+    case 'custom':
+    default: return 'custom'
+  }
+}
+
+export function defaultMemoryScopeForKind(kind: BotKind): BotMemoryScope {
+  switch (kind) {
+    case 'chief': return 'chief_full'
+    case 'project': return 'project_and_shared'
+    case 'monitor': return 'read_only'
+    case 'reporter':
+    case 'custom':
+    case 'external':
+    default: return 'own_and_shared'
+  }
+}
+
+export function inferExecutionModeFromDeviceHello(hello: NodeHello | null | undefined): BotExecutionMode {
+  const rawCaps = (hello?.meta as Record<string, unknown> | undefined)?.['capabilities']
+  const caps = new Set(Array.isArray(rawCaps) ? rawCaps.filter((x): x is string => typeof x === 'string') : [])
+  if (caps.has('server-bot-host')) return 'server'
+  if (caps.has('local-bot-host')) return 'local'
+  return DEFAULT_BOT_EXECUTION_MODE
+}
+
+export function inferExecutorKindForAgent(agent: AgentDecl | undefined): BotExecutorKind {
+  if (!agent) return 'dsh-builtin'
+  if (agent.kind === 'super' || agent.kind === 'server-bot') return 'dsh-builtin'
+  if (agent.capabilities?.transport === 'acp' || agent.engine?.runtime?.startsWith('acp:')) return 'acp'
+  return 'local-cli'
+}
+
+function rowToRecord(r: BotRow): BotRegistryRecord {
+  const rawPerm = (r.permission_profile ?? {}) as Partial<BotPermissionProfile>
+  const seg = botDirSegment(r.id)
+  const fallbackScope: BotVaultWriteScope = {
+    mode: r.kind === 'chief'
+      ? 'all_non_locked'
+      : r.kind === 'project'
+        ? 'project_scoped'
+        : r.kind === 'reporter'
+          ? 'journal_and_self'
+          : r.kind === 'monitor'
+            ? 'none'
+            : 'self_only',
+    ownPrefix: `bots/${seg}/`,
+    canEditOrg: r.kind === 'chief',
+  }
+  const permissionProfile: BotPermissionProfile = {
+    role: rawPerm.role ?? r.kind,
+    allowedTools: Array.isArray(rawPerm.allowedTools) ? rawPerm.allowedTools : [],
+    ...(Array.isArray(rawPerm.dynamicTools) ? { dynamicTools: rawPerm.dynamicTools } : {}),
+    vaultWriteScope: rawPerm.vaultWriteScope ?? fallbackScope,
+    canEditOrg: r.kind === 'chief',
+    canAccessMcpRelay: r.kind !== 'monitor' && r.kind !== 'reporter',
+    readOnly: r.kind === 'monitor',
+  }
+  return {
+    id: r.id,
+    kind: r.kind,
+    name: r.name,
+    role: r.role,
+    instructions: r.instructions,
+    color: r.color,
+    status: r.status,
+    permissionProfile,
+    memoryPath: r.memory_path,
+    profilePath: r.profile_path,
+    memoryScope: r.memory_scope,
+    reportsTo: r.reports_to,
+    projectId: r.project_id,
+    executionMode: r.execution_mode,
+    executorKind: r.executor_kind,
+    executorEngine: r.executor_engine ?? resolveExecutorEngine({ executorKind: r.executor_kind, targetAgentId: r.host_agent_id }),
+    hostDeviceId: r.host_device_id,
+    hostAgentId: r.host_agent_id,
+    primarySessionId: r.primary_session_id,
+    model: r.model,
+    effort: r.effort,
+    declaredCapabilities: r.declared_capabilities ?? {},
+    capabilityStatus: r.capability_status,
+    capabilityReport: r.capability_report,
+    runtimeHealth: r.runtime_health ?? 'healthy',
+    circuitBreaker: r.circuit_breaker ?? null,
+    executorAuth: r.executor_auth_meta ?? null,
+    legacyMirrorSource: r.legacy_mirror_source,
+    legacyMirrorAt: r.legacy_mirror_at !== null ? Number(r.legacy_mirror_at) : null,
+    version: Number(r.version),
+    createdAt: Number(r.created_at),
+    updatedAt: Number(r.updated_at),
+    deletedAt: r.deleted_at !== null ? Number(r.deleted_at) : null,
+  }
+}
+
+export class BotRegistryService {
+  private readonly db: Db
+  private readonly hub: Hub
+  private readonly cfg: Config
+  private readonly log: Log
+  private readonly vault: SecretVault
+  private readonly now: () => number
+
+  constructor(deps: BotRegistryDeps) {
+    this.db = deps.db
+    this.hub = deps.hub
+    this.cfg = deps.cfg
+    this.log = deps.log
+    this.vault = deps.vault ?? SecretVault.fromDataDir(deps.cfg.AA_DATA_DIR, deps.cfg.AA_SOURCE_SECRET_KEY)
+    this.now = deps.now ?? Date.now
+  }
+
+  /** Boot reconciliation: ensure Chief exists and mirror existing devices/projects/org into `bots`. */
+  async start(): Promise<void> {
+    await this.ensureChiefRow()
+    await this.reconcileFromExistingState().catch((err: unknown) => {
+      this.log.warn({ err: err instanceof Error ? err.message : String(err) }, 'initial bot registry reconciliation failed')
+    })
+  }
+
+  async getDefaultExecutionMode(): Promise<BotExecutionMode> {
+    const row = (await this.db.query<{ default_execution_mode: BotExecutionMode }>(
+      `SELECT default_execution_mode FROM bot_hosting_config WHERE id = 1`,
+    )).rows[0]
+    return row?.default_execution_mode === 'local' ? 'local' : DEFAULT_BOT_EXECUTION_MODE
+  }
+
+  async setDefaultExecutionMode(mode: BotExecutionMode, updatedBy?: string | null): Promise<BotExecutionMode> {
+    const t = this.now()
+    await this.db.query(
+      `INSERT INTO bot_hosting_config(id, default_execution_mode, updated_at, updated_by)
+       VALUES (1, $1, $2, $3)
+       ON CONFLICT (id) DO UPDATE SET default_execution_mode = EXCLUDED.default_execution_mode, updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by`,
+      [mode, t, updatedBy ?? null],
+    )
+    return mode
+  }
+
+  /** Compute server-authoritative permission profile for a Bot kind (strictly aligned with Batch 1 security gates). */
+  async computePermissionProfile(opts: {
+    id: string
+    kind: BotKind
+    projectId?: string | null | undefined
+  }): Promise<BotPermissionProfile> {
+    const seg = botDirSegment(opts.id)
+    const ownPrefix = `bots/${seg}/`
+    let projectDocPath: string | null = null
+    let projectDocDir: string | null = null
+    let projectConfigDocPathVal: string | null = null
+
+    if (opts.kind === 'project' && opts.projectId) {
+      const proj = (await this.db.query<{ slug: string; doc_path: string | null }>(
+        `SELECT slug, doc_path FROM projects WHERE id = $1 LIMIT 1`,
+        [opts.projectId],
+      )).rows[0]
+      if (proj) {
+        projectDocPath = proj.doc_path
+        projectDocDir = proj.doc_path ? (projectDirOf(proj.doc_path) ?? `projects/${proj.slug}`) : `projects/${proj.slug}`
+        projectConfigDocPathVal = projectConfigDocPath(proj.doc_path, proj.slug)
+      }
+    }
+
+    let allowedTools: string[] = []
+    let dynamicTools: string[] = []
+    let mode: BotVaultWriteScope['mode'] = 'self_only'
+
+    switch (opts.kind) {
+      case 'chief':
+        allowedTools = [...CHIEF_TOOL_NAMES]
+        mode = 'all_non_locked'
+        break
+      case 'project':
+        allowedTools = [...PROJECT_BOT_TOOLS]
+        mode = 'project_scoped'
+        break
+      case 'monitor':
+        allowedTools = [...MONITOR_BOT_TOOLS]
+        mode = 'none'
+        break
+      case 'reporter':
+        allowedTools = [...REPORTER_BOT_TOOLS]
+        mode = 'journal_and_self'
+        break
+      case 'custom':
+      case 'external': {
+        allowedTools = [...CUSTOM_BOT_DEFAULT_TOOL_NAMES]
+        const supervised = await this.hub.botOrg?.supervisedProjectBotIds(opts.id).catch(() => []) ?? []
+        if (supervised.length > 0) {
+          dynamicTools = ['project_dispatch']
+          allowedTools.push('project_dispatch')
+        }
+        mode = 'self_only'
+        break
+      }
+    }
+
+    return {
+      role: opts.kind,
+      allowedTools,
+      ...(dynamicTools.length > 0 ? { dynamicTools } : {}),
+      vaultWriteScope: {
+        mode,
+        ownPrefix,
+        ...(projectDocPath !== null ? { projectDocPath } : {}),
+        ...(projectDocDir !== null ? { projectDocDir } : {}),
+        ...(projectConfigDocPathVal !== null ? { projectConfigDocPath: projectConfigDocPathVal } : {}),
+        canEditOrg: opts.kind === 'chief',
+      },
+      canEditOrg: opts.kind === 'chief',
+      canAccessMcpRelay: opts.kind !== 'monitor' && opts.kind !== 'reporter',
+      readOnly: opts.kind === 'monitor',
+    }
+  }
+
+  /** Build exact `DocWriter` for Core's single `commit()` pipeline (Batch 1 Gate 2b compliant). */
+  async resolveDocWriter(botId: string): Promise<DocWriter | undefined> {
+    const bot = await this.getBot(botId)
+    if (!bot || bot.status === 'deleted') return undefined
+    switch (bot.kind) {
+      case 'chief':
+        return { role: 'chief', agentId: bot.id }
+      case 'monitor':
+        return { role: 'monitor', agentId: bot.id }
+      case 'reporter':
+        return { role: 'reporter', agentId: bot.id }
+      case 'project': {
+        const s = bot.permissionProfile.vaultWriteScope
+        return {
+          role: 'project_bot',
+          agentId: bot.id,
+          ...(s.projectDocPath ? { projectDocPath: s.projectDocPath } : {}),
+          ...(s.projectDocDir ? { projectDocDir: s.projectDocDir } : {}),
+          ...(s.projectConfigDocPath ? { projectConfigDocPath: s.projectConfigDocPath } : {}),
+        }
+      }
+      case 'custom':
+      case 'external':
+        return { role: 'custom_bot', agentId: bot.id }
+    }
+  }
+
+  async ensureChiefRow(): Promise<BotRegistryRecord> {
+    const existing = await this.getBot(CHIEF_BOT_ID)
+    if (existing) return existing
+    const perm = await this.computePermissionProfile({ id: CHIEF_BOT_ID, kind: 'chief' })
+    const defaultMode = await this.getDefaultExecutionMode()
+    const declared = resolveExecutorCapabilities({
+      executionMode: defaultMode,
+      executorKind: 'dsh-builtin',
+      hasLocalVaultMirror: Boolean(this.cfg.AA_VAULT),
+    })
+    const parity = evaluateCapabilityParity({
+      botKind: 'chief',
+      executionMode: defaultMode,
+      executorKind: 'dsh-builtin',
+      declared,
+      allowedTools: perm.allowedTools,
+      vaultWriteScope: perm.vaultWriteScope,
+      now: this.now(),
+    })
+    const t = this.now()
+    const res = await this.db.query<BotRow>(
+      `INSERT INTO bots(
+         id, kind, name, role, status, permission_profile, memory_path, profile_path, memory_scope,
+         reports_to, execution_mode, executor_kind, declared_capabilities, capability_status, capability_report,
+         version, created_at, updated_at
+       ) VALUES ($1,'chief',$2,'内置总管','active',$3::jsonb,$4,NULL,'chief_full',NULL,$5,'dsh-builtin',$6::jsonb,$7,$8::jsonb,1,$9,$9)
+       ON CONFLICT (id) DO UPDATE SET updated_at = bots.updated_at
+       RETURNING ${BOT_COLS}`,
+      [
+        CHIEF_BOT_ID,
+        CHIEF_BOT_NAME,
+        JSON.stringify(perm),
+        CHIEF_MEMORY_PATH,
+        defaultMode,
+        JSON.stringify(declared),
+        parity.status,
+        JSON.stringify(parity),
+        t,
+      ],
+    )
+    return rowToRecord(res.rows[0]!)
+  }
+
+  async getBot(id: string, q?: Tx): Promise<BotRegistryRecord | undefined> {
+    const res = q
+      ? await q.query<BotRow>(`SELECT ${BOT_COLS} FROM bots WHERE id = $1`, [id])
+      : await this.db.query<BotRow>(`SELECT ${BOT_COLS} FROM bots WHERE id = $1`, [id])
+    const row = res.rows[0]
+    if (!row) return undefined
+    const rec = rowToRecord(row)
+    if (!q && this.hub.externalBots) {
+      const conn = await this.hub.externalBots.getConnectorView(rec.id).catch(() => null)
+      if (conn) rec.externalConnector = conn
+    }
+    return rec
+  }
+
+  async listBots(filter: { includeDeleted?: boolean; executionMode?: BotExecutionMode; kind?: BotKind } = {}): Promise<BotRegistryRecord[]> {
+    const clauses: string[] = []
+    const params: unknown[] = []
+    if (filter.includeDeleted !== true) {
+      clauses.push(`status <> 'deleted'`)
+    }
+    if (filter.executionMode) {
+      params.push(filter.executionMode)
+      clauses.push(`execution_mode = $${params.length}`)
+    }
+    if (filter.kind) {
+      params.push(filter.kind)
+      clauses.push(`kind = $${params.length}`)
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
+    const rows = (await this.db.query<BotRow>(
+      `SELECT ${BOT_COLS} FROM bots ${where} ORDER BY (id = 'chief') DESC, created_at ASC, id ASC`,
+      params,
+    )).rows
+    const records = rows.map(rowToRecord)
+    if (records.length > 0 && this.hub.externalBots) {
+      const connMap = await this.hub.externalBots.getConnectorViewsForBots(records.map((r) => r.id)).catch(() => new Map())
+      for (const rec of records) {
+        const conn = connMap.get(rec.id)
+        if (conn) rec.externalConnector = conn
+      }
+    }
+    return records
+  }
+
+  /** Recompute & persist capability parity after external connector configuration, verification, or revocation. */
+  async refreshExternalCapabilityState(
+    botId: string,
+    overrides: Partial<ExecutorCapabilityDeclaration>,
+  ): Promise<BotRegistryRecord | undefined> {
+    const bot = await this.getBot(botId)
+    if (!bot || bot.status === 'deleted') return undefined
+    const declared = resolveExecutorCapabilities({
+      executionMode: bot.executionMode,
+      executorKind: bot.executorKind,
+      targetAgentId: bot.hostAgentId ?? bot.id,
+      overrides: {
+        ...(bot.declaredCapabilities ?? {}),
+        ...overrides,
+      },
+    })
+    const parity = evaluateCapabilityParity({
+      botKind: bot.kind,
+      executionMode: bot.executionMode,
+      executorKind: bot.executorKind,
+      declared,
+      allowedTools: bot.permissionProfile.allowedTools,
+      vaultWriteScope: bot.permissionProfile.vaultWriteScope,
+      now: this.now(),
+    })
+    const now = this.now()
+    await this.db.query(
+      `UPDATE bots
+          SET declared_capabilities = $2::jsonb,
+              capability_status = $3,
+              capability_report = $4::jsonb,
+              version = version + 1,
+              updated_at = $5
+        WHERE id = $1`,
+      [botId, JSON.stringify(declared), parity.status, JSON.stringify(parity), now],
+    )
+    this.hub.fanout.publishGlobal({
+      type: 'bot_registry_updated',
+      botId,
+      executionMode: bot.executionMode,
+      executorKind: bot.executorKind,
+      ...(bot.executorEngine ? { executorEngine: bot.executorEngine } : {}),
+      hostDeviceId: bot.hostDeviceId ?? null,
+      at: now,
+    })
+    return this.getBot(botId)
+  }
+
+  /**
+   * Authoritatively create or update a Bot in the server registry.
+   * Default `executionMode` falls back to `getDefaultExecutionMode()` (`'server'`).
+   */
+  async upsertBot(input: UpsertBotInput): Promise<BotRegistryRecord> {
+    const id = input.id.trim()
+    if (!id) throw new ProtocolError('E_VALIDATION', 'bot id is required')
+    const existing = await this.getBot(id)
+    const defaultMode = await this.getDefaultExecutionMode()
+    const executionMode = input.executionMode ?? existing?.executionMode ?? defaultMode
+    const executorKind = input.executorKind ?? existing?.executorKind ?? (input.kind === 'external' ? 'external-mcp' : 'dsh-builtin')
+    const projectId = input.projectId !== undefined ? input.projectId : (existing?.projectId ?? null)
+    const perm = await this.computePermissionProfile({ id, kind: input.kind, projectId })
+    const memoryPath = id === CHIEF_BOT_ID ? CHIEF_MEMORY_PATH : botMemoryPath(id)
+    const profilePath = id === CHIEF_BOT_ID ? null : (botProfilePath(id) ?? `bots/${botDirSegment(id)}/profile`)
+    const memoryScope = defaultMemoryScopeForKind(input.kind)
+
+    let reportsTo: string | null = id === CHIEF_BOT_ID
+      ? null
+      : (input.reportsTo !== undefined ? input.reportsTo : (existing?.reportsTo ?? CHIEF_BOT_ID))
+    if (reportsTo !== null) {
+      if (reportsTo === id) reportsTo = CHIEF_BOT_ID
+      const sup = await this.getBot(reportsTo)
+      if (!sup || sup.status === 'deleted') reportsTo = CHIEF_BOT_ID
+    }
+
+    const hostDeviceId = input.hostDeviceId !== undefined ? input.hostDeviceId : (existing?.hostDeviceId ?? null)
+    const hostAgentId = input.hostAgentId !== undefined ? input.hostAgentId : (existing?.hostAgentId ?? id)
+    const primarySessionId = input.primarySessionId !== undefined ? input.primarySessionId : (existing?.primarySessionId ?? null)
+
+    let agentDecl: AgentDecl | undefined
+    let deviceCaps: readonly string[] | undefined
+    if (hostDeviceId) {
+      const dev = await this.hub.auth.getDevice(hostDeviceId)
+      const hello = dev?.node_hello as NodeHello | null | undefined
+      agentDecl = hello?.agents?.find((a) => a.id === hostAgentId)
+      const rawCaps = (hello?.meta as Record<string, unknown> | undefined)?.['capabilities']
+      deviceCaps = Array.isArray(rawCaps) ? rawCaps.filter((x): x is string => typeof x === 'string') : undefined
+    }
+
+    const declared = resolveExecutorCapabilities({
+      executionMode,
+      executorKind,
+      agentDecl,
+      targetAgentId: hostAgentId,
+      deviceCapabilities: deviceCaps,
+      hasLocalVaultMirror: executionMode === 'server' ? Boolean(this.cfg.AA_VAULT) : undefined,
+      overrides: input.declaredCapabilities ?? existing?.declaredCapabilities,
+    })
+    const executorEngine = input.executorEngine ?? declared.executorEngine ?? resolveExecutorEngine({ executorKind, agentDecl, targetAgentId: hostAgentId })
+    const parity = evaluateCapabilityParity({
+      botKind: input.kind,
+      executionMode,
+      executorKind,
+      declared,
+      allowedTools: perm.allowedTools,
+      vaultWriteScope: perm.vaultWriteScope,
+      now: this.now(),
+    })
+    const t = this.now()
+    const status = input.status ?? (existing?.status === 'deleted' ? 'active' : existing?.status ?? 'active')
+
+    const res = await this.db.query<BotRow>(
+      `INSERT INTO bots(
+         id, kind, name, role, instructions, color, status, permission_profile, memory_path, profile_path, memory_scope,
+         reports_to, project_id, execution_mode, executor_kind, executor_engine, host_device_id, host_agent_id, primary_session_id,
+         model, effort, declared_capabilities, capability_status, capability_report,
+         legacy_mirror_source, legacy_mirror_at, version, created_at, updated_at, deleted_at
+       ) VALUES (
+         $1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,
+         $12,$13,$14,$15,$16,$17,$18,$19,
+         $20,$21,$22::jsonb,$23,$24::jsonb,
+         $25,$26,1,$27,$27,NULL
+       )
+       ON CONFLICT (id) DO UPDATE SET
+         kind = CASE
+           WHEN EXCLUDED.legacy_mirror_source = 'node_hello' AND bots.kind = 'project' AND EXCLUDED.kind = 'custom'
+             THEN bots.kind
+           ELSE EXCLUDED.kind
+         END,
+         name = EXCLUDED.name,
+         role = COALESCE(EXCLUDED.role, bots.role),
+         instructions = COALESCE(EXCLUDED.instructions, bots.instructions),
+         color = COALESCE(EXCLUDED.color, bots.color),
+         status = EXCLUDED.status,
+         permission_profile = CASE
+           WHEN EXCLUDED.legacy_mirror_source = 'node_hello' AND bots.kind = 'project' AND EXCLUDED.kind = 'custom'
+             THEN bots.permission_profile
+           ELSE EXCLUDED.permission_profile
+         END,
+         memory_path = EXCLUDED.memory_path,
+         profile_path = EXCLUDED.profile_path,
+         memory_scope = CASE
+           WHEN EXCLUDED.legacy_mirror_source = 'node_hello' AND bots.kind = 'project' AND EXCLUDED.kind = 'custom'
+             THEN bots.memory_scope
+           ELSE EXCLUDED.memory_scope
+         END,
+         reports_to = EXCLUDED.reports_to,
+         project_id = CASE
+           WHEN EXCLUDED.legacy_mirror_source = 'node_hello' AND bots.project_id IS NOT NULL AND EXCLUDED.project_id IS NULL
+             THEN bots.project_id
+           ELSE EXCLUDED.project_id
+         END,
+         execution_mode = EXCLUDED.execution_mode,
+         executor_kind = EXCLUDED.executor_kind,
+         executor_engine = EXCLUDED.executor_engine,
+         host_device_id = EXCLUDED.host_device_id,
+         host_agent_id = EXCLUDED.host_agent_id,
+         primary_session_id = COALESCE(EXCLUDED.primary_session_id, bots.primary_session_id),
+         model = COALESCE(EXCLUDED.model, bots.model),
+         effort = COALESCE(EXCLUDED.effort, bots.effort),
+         declared_capabilities = EXCLUDED.declared_capabilities,
+         capability_status = CASE
+           WHEN EXCLUDED.legacy_mirror_source = 'node_hello' AND bots.kind = 'project' AND EXCLUDED.kind = 'custom'
+             THEN bots.capability_status
+           ELSE EXCLUDED.capability_status
+         END,
+         capability_report = CASE
+           WHEN EXCLUDED.legacy_mirror_source = 'node_hello' AND bots.kind = 'project' AND EXCLUDED.kind = 'custom'
+             THEN bots.capability_report
+           ELSE EXCLUDED.capability_report
+         END,
+         legacy_mirror_source = CASE
+           WHEN EXCLUDED.legacy_mirror_source = 'node_hello' AND bots.legacy_mirror_source IN ('server_api', 'node.bot.create')
+             THEN bots.legacy_mirror_source
+           ELSE COALESCE(EXCLUDED.legacy_mirror_source, bots.legacy_mirror_source)
+         END,
+         legacy_mirror_at = COALESCE(EXCLUDED.legacy_mirror_at, bots.legacy_mirror_at),
+         version = bots.version + 1,
+         updated_at = EXCLUDED.updated_at,
+         deleted_at = CASE WHEN EXCLUDED.status = 'deleted' THEN EXCLUDED.updated_at ELSE NULL END
+       RETURNING ${BOT_COLS}`,
+      [
+        id,
+        input.kind,
+        input.name.trim() || id,
+        input.role !== undefined ? input.role : (existing?.role ?? null),
+        input.instructions !== undefined ? input.instructions : (existing?.instructions ?? null),
+        input.color !== undefined ? input.color : (existing?.color ?? null),
+        status,
+        JSON.stringify(perm),
+        memoryPath,
+        profilePath,
+        memoryScope,
+        reportsTo,
+        projectId,
+        executionMode,
+        executorKind,
+        executorEngine,
+        hostDeviceId,
+        hostAgentId,
+        primarySessionId,
+        input.model !== undefined ? input.model : (existing?.model ?? null),
+        input.effort !== undefined ? input.effort : (existing?.effort ?? null),
+        JSON.stringify(declared),
+        parity.status,
+        JSON.stringify(parity),
+        input.legacyMirrorSource ?? null,
+        input.legacyMirrorSource ? t : null,
+        t,
+      ],
+    )
+    const saved = rowToRecord(res.rows[0]!)
+    if (saved.primarySessionId) {
+      await this.db.query(
+        `UPDATE sessions SET bot_id = $2, execution_mode = $3, executor_kind = $4 WHERE id = $1`,
+        [saved.primarySessionId, saved.id, saved.executionMode, saved.executorKind],
+      ).catch(() => undefined)
+    }
+    return saved
+  }
+
+  /** Update server-authoritative metadata on a Bot (human/admin operation; validates org cycle safety). */
+  async updateBot(id: string, patch: UpdateBotPatch): Promise<BotRegistryRecord> {
+    let existing = await this.getBot(id)
+    if (!existing && id === CHIEF_BOT_ID) {
+      existing = await this.ensureChiefRow()
+    }
+    if (!existing || existing.status === 'deleted') {
+      throw new ProtocolError('E_NOT_FOUND', 'bot not found', { botId: id })
+    }
+    if (id === CHIEF_BOT_ID && patch.reportsTo !== undefined && patch.reportsTo !== null) {
+      throw new ProtocolError('E_VALIDATION', 'chief cannot report to another bot')
+    }
+    if (id === CHIEF_BOT_ID && patch.status === 'disabled') {
+      throw new ProtocolError('E_CONFLICT', 'the built-in chief cannot be disabled')
+    }
+    let nextReportsTo = existing.reportsTo
+    if (patch.reportsTo !== undefined && id !== CHIEF_BOT_ID) {
+      const targetSup = patch.reportsTo === null || patch.reportsTo.trim() === '' ? CHIEF_BOT_ID : patch.reportsTo.trim()
+      if (targetSup === id) throw new ProtocolError('E_VALIDATION', 'bot cannot report to itself')
+      const supRow = await this.getBot(targetSup)
+      if (!supRow || supRow.status === 'deleted') {
+        throw new ProtocolError('E_NOT_FOUND', 'supervisor bot not found', { reportsTo: targetSup })
+      }
+      // Prevent org hierarchy cycles
+      let cursor: string | null = supRow.reportsTo
+      const seen = new Set<string>([id, targetSup])
+      while (cursor && cursor !== CHIEF_BOT_ID) {
+        if (seen.has(cursor)) {
+          throw new ProtocolError('E_VALIDATION', 'org reporting hierarchy cycle detected', { botId: id, reportsTo: targetSup })
+        }
+        seen.add(cursor)
+        const cur = await this.getBot(cursor)
+        cursor = cur?.reportsTo ?? null
+      }
+      nextReportsTo = targetSup
+    }
+
+    const nextName = patch.name !== undefined ? (patch.name.trim() || existing.name) : existing.name
+    const t = this.now()
+    const res = await this.db.query<BotRow>(
+      `UPDATE bots
+          SET name = $2,
+              role = $3,
+              instructions = $4,
+              color = $5,
+              model = $6,
+              effort = $7,
+              reports_to = $8,
+              status = $9,
+              legacy_mirror_source = 'server_api',
+              version = version + 1,
+              updated_at = $10
+        WHERE id = $1
+       RETURNING ${BOT_COLS}`,
+      [
+        id,
+        nextName,
+        patch.role !== undefined ? patch.role : (existing.role ?? null),
+        patch.instructions !== undefined ? patch.instructions : (existing.instructions ?? null),
+        patch.color !== undefined ? patch.color : (existing.color ?? null),
+        patch.model !== undefined ? patch.model : (existing.model ?? null),
+        patch.effort !== undefined ? patch.effort : (existing.effort ?? null),
+        nextReportsTo,
+        patch.status ?? existing.status,
+        t,
+      ],
+    )
+    const updated = rowToRecord(res.rows[0]!)
+    // Propagate authoritative metadata changes to node_hello, primary session, preferences, injection state, and live runtime
+    await this.hub.syncBotRuntimeAfterUpdate?.(updated, patch).catch((err: unknown) => {
+      this.log.warn({ botId: updated.id, err: err instanceof Error ? err.message : String(err) }, 'syncBotRuntimeAfterUpdate failed')
+    })
+    // Mirror name / role / reporting relationship into Vault `bots/org.md` when updated via server API
+    if ((patch.name !== undefined || patch.role !== undefined || patch.reportsTo !== undefined) && this.hub.botOrg && id !== CHIEF_BOT_ID) {
+      const orgKind = botKindToOrgKind(updated.kind)
+      if (orgKind) {
+        let projectSlug: string | undefined
+        let projectName: string | undefined
+        if (updated.projectId) {
+          const pr = (await this.db.query<{ slug: string; name: string }>(
+            `SELECT slug, name FROM projects WHERE id = $1 LIMIT 1`,
+            [updated.projectId],
+          )).rows[0]
+          projectSlug = pr?.slug
+          projectName = pr?.name
+        }
+        await this.hub.botOrg.ensureBot({
+          id: updated.id,
+          name: updated.name,
+          kind: orgKind,
+          ...(updated.role ? { role: updated.role } : {}),
+          ...(projectSlug ? { projectSlug } : {}),
+          ...(projectName ? { projectName } : {}),
+          defaultReportsTo: nextReportsTo ?? CHIEF_BOT_ID,
+          ...(patch.reportsTo !== undefined ? { forceReportsTo: true } : {}),
+        }).catch(() => undefined)
+      }
+    }
+    this.hub.fanout.publishGlobal({
+      type: 'bot_registry_updated',
+      botId: updated.id,
+      executionMode: updated.executionMode,
+      executorKind: updated.executorKind,
+      ...(updated.executorEngine ? { executorEngine: updated.executorEngine } : {}),
+      hostDeviceId: updated.hostDeviceId,
+      at: t,
+    })
+    return updated
+  }
+
+  /** Soft-delete a Bot in the registry and reparent any direct subordinates back to `chief`. */
+  async markDeleted(id: string): Promise<void> {
+    if (id === CHIEF_BOT_ID) throw new ProtocolError('E_CONFLICT', 'the built-in chief cannot be deleted')
+    const t = this.now()
+    await this.db.tx(async (c) => {
+      await c.query(
+        `UPDATE bots SET reports_to = $2, version = version + 1, updated_at = $3 WHERE reports_to = $1 AND status <> 'deleted'`,
+        [id, CHIEF_BOT_ID, t],
+      )
+      await c.query(
+        `UPDATE bots SET status = 'deleted', deleted_at = $2, updated_at = $2, version = version + 1 WHERE id = $1`,
+        [id, t],
+      )
+    })
+  }
+
+  /** Attach or update a Bot's primary permanent session id (survives future device/executor rebinding). */
+  async bindPrimarySession(botId: string, sessionId: string, hostDeviceId?: string, hostAgentId?: string): Promise<void> {
+    const bot = await this.getBot(botId)
+    if (!bot) return
+    const t = this.now()
+    await this.db.query(
+      `UPDATE bots
+          SET primary_session_id = $2,
+              host_device_id = COALESCE($3, host_device_id),
+              host_agent_id = COALESCE($4, host_agent_id),
+              updated_at = $5
+        WHERE id = $1`,
+      [botId, sessionId, hostDeviceId ?? null, hostAgentId ?? null, t],
+    )
+    await this.db.query(
+      `UPDATE sessions SET bot_id = $2, execution_mode = $3, executor_kind = $4 WHERE id = $1`,
+      [sessionId, botId, bot.executionMode, bot.executorKind],
+    ).catch(() => undefined)
+  }
+
+  /**
+   * Dual-run mirror from legacy DS-Bot `node.hello` declarations into the server `bots` table.
+   * - Never resurrects a deleted bot (`status === 'deleted'`).
+   * - Never overwrites server-authoritative `execution_mode`, `reports_to`, or `permission_profile` on an existing row
+   *   that was already explicitly configured or switched to another device.
+   */
+  async mirrorFromNodeHello(deviceId: string, hello: NodeHello): Promise<void> {
+    const agents = hello.agents ?? []
+    const botAgents = agents.filter((a) => a.kind === 'super' || a.kind === 'server-bot')
+    if (botAgents.length === 0) return
+
+    const inferredMode = inferExecutionModeFromDeviceHello(hello)
+    const projRows = (await this.db.query<{ id: string; slug: string; name: string; bot_agent_id: string; bot_session_id: string | null }>(
+      `SELECT id, slug, name, bot_agent_id, bot_session_id FROM projects WHERE status <> 'archived' AND bot_agent_id IS NOT NULL`,
+    )).rows
+    const projByBot = new Map(projRows.map((p) => [p.bot_agent_id, p]))
+
+    const sessRows = (await this.db.query<{ id: string; agent_id: string }>(
+      `SELECT DISTINCT ON (agent_id) id, agent_id
+         FROM sessions
+        WHERE device_id = $1 AND kind = 'normal' AND worker = false AND state <> 'archived'
+        ORDER BY agent_id, created_at ASC, id ASC`,
+      [deviceId],
+    )).rows
+    const sessByAgent = new Map(sessRows.map((s) => [s.agent_id, s.id]))
+
+    for (const ag of botAgents) {
+      const botId = ag.kind === 'super' ? CHIEF_BOT_ID : ag.id.trim()
+      if (!botId) continue
+      const existing = await this.getBot(botId)
+      if (existing?.status === 'deleted') continue
+
+      const proj = projByBot.get(botId)
+      const isMonitor = botId === 'ag_monitor'
+        || (this.cfg.AA_MONITOR_AGENT_ID !== 'auto' && botId === this.cfg.AA_MONITOR_AGENT_ID)
+        || isBuiltinMonitorBotName(ag.name)
+      const isReporter = botId === 'ag_reporter'
+        || (this.cfg.AA_REPORTER_AGENT_ID !== 'auto' && botId === this.cfg.AA_REPORTER_AGENT_ID)
+        || isBuiltinReporterBotName(ag.name)
+
+      const kind: BotKind = botId === CHIEF_BOT_ID
+        ? 'chief'
+        : proj
+          ? 'project'
+          : isMonitor
+            ? 'monitor'
+            : isReporter
+              ? 'reporter'
+              : (existing?.kind ?? 'custom')
+
+      // Do not hijack a bot already explicitly switched to a DIFFERENT online host/execution mode!
+      const alreadyBoundElsewhere = Boolean(
+        existing?.hostDeviceId
+        && existing.hostDeviceId !== deviceId
+        && (existing.executionMode !== inferredMode || this.hub.isOnline(existing.hostDeviceId)),
+      )
+      if (alreadyBoundElsewhere) continue
+
+      const primarySessionId = proj?.bot_session_id ?? sessByAgent.get(ag.id) ?? existing?.primarySessionId ?? null
+      const preserveServerMeta = existing?.legacyMirrorSource === 'server_api'
+      await this.upsertBot({
+        id: botId,
+        kind,
+        // Never overwrite server-authoritative edits (`legacy_mirror_source === 'server_api'`) or Chief's name on device reconnect.
+        name: (preserveServerMeta || botId === CHIEF_BOT_ID) && existing?.name
+          ? existing.name
+          : (existing?.name && existing.name.trim() !== '' && existing.name !== botId
+              ? existing.name
+              : (ag.name || (isMonitor ? MONITOR_BOT_NAME : isReporter ? REPORTER_BOT_NAME : botId))),
+        role: existing?.role !== undefined && existing.role !== null
+          ? existing.role
+          : (typeof ag.role === 'string' && ag.role.trim() !== '' ? ag.role.trim() : null),
+        instructions: existing?.instructions ?? null,
+        color: existing?.color ?? null,
+        projectId: proj?.id ?? existing?.projectId ?? null,
+        executionMode: existing?.executionMode ?? inferredMode,
+        executorKind: existing?.executorKind ?? inferExecutorKindForAgent(ag),
+        hostDeviceId: existing?.hostDeviceId ?? deviceId,
+        hostAgentId: existing?.hostAgentId ?? ag.id,
+        primarySessionId,
+        model: preserveServerMeta
+          ? (existing?.model ?? null)
+          : (existing?.model ?? ag.engine?.model ?? null),
+        effort: existing?.effort ?? null,
+        legacyMirrorSource: preserveServerMeta ? 'server_api' : 'node_hello',
+      })
+    }
+  }
+
+  /** Sync org reporting hierarchy from Vault `bots/org.md` snapshot into `bots.reports_to` (dual-run compatibility). */
+  async mirrorFromBotOrg(snapshot: BotOrgSnapshot): Promise<void> {
+    const t = this.now()
+    for (const m of snapshot.members) {
+      const existing = await this.getBot(m.id)
+      if (!existing) {
+        const kind = orgKindToBotKind(m.kind)
+        await this.upsertBot({
+          id: m.id,
+          kind,
+          name: m.name,
+          reportsTo: m.reportsTo || CHIEF_BOT_ID,
+          legacyMirrorSource: 'bots/org',
+        }).catch(() => undefined)
+        continue
+      }
+      if (existing.status === 'deleted') continue
+      const targetSup = m.reportsTo || CHIEF_BOT_ID
+      if (existing.reportsTo !== targetSup && targetSup !== m.id) {
+        const supExists = await this.getBot(targetSup)
+        if (supExists && supExists.status !== 'deleted') {
+          const perm = await this.computePermissionProfile({ id: existing.id, kind: existing.kind, projectId: existing.projectId })
+          await this.db.query(
+            `UPDATE bots SET reports_to = $2, permission_profile = $3::jsonb, version = version + 1, updated_at = $4 WHERE id = $1`,
+            [existing.id, targetSup, JSON.stringify(perm), t],
+          )
+        }
+      }
+    }
+    // Refresh dynamic `project_dispatch` permission on any custom bots whose subordinates changed
+    const customs = await this.listBots({ kind: 'custom' })
+    for (const b of customs) {
+      const perm = await this.computePermissionProfile({ id: b.id, kind: b.kind, projectId: b.projectId })
+      if (JSON.stringify(perm.allowedTools) !== JSON.stringify(b.permissionProfile.allowedTools)) {
+        await this.db.query(
+          `UPDATE bots SET permission_profile = $2::jsonb, version = version + 1, updated_at = $3 WHERE id = $1`,
+          [b.id, JSON.stringify(perm), t],
+        )
+      }
+    }
+  }
+
+  /** Reconcile existing devices, projects, and `bots/org` into `bots` on boot. */
+  async reconcileFromExistingState(): Promise<void> {
+    await this.ensureChiefRow()
+    const devs = (await this.db.query<{ id: string; node_hello: NodeHello | null }>(
+      `SELECT id, node_hello FROM devices WHERE revoked_at IS NULL AND node_hello IS NOT NULL ORDER BY created_at ASC, id ASC`,
+    )).rows
+    for (const d of devs) {
+      if (d.node_hello) await this.mirrorFromNodeHello(d.id, d.node_hello)
+    }
+    // Also ensure active Managed Project Bots exist even if host hasn't reconnected yet
+    const projs = (await this.db.query<{
+      id: string; name: string; slug: string; bot_agent_id: string; bot_device_id: string | null; bot_session_id: string | null
+    }>(
+      `SELECT id, name, slug, bot_agent_id, bot_device_id, bot_session_id FROM projects WHERE status <> 'archived' AND bot_agent_id IS NOT NULL`,
+    )).rows
+    for (const p of projs) {
+      const existing = await this.getBot(p.bot_agent_id)
+      if (!existing || existing.status === 'deleted') {
+        await this.upsertBot({
+          id: p.bot_agent_id,
+          kind: 'project',
+          name: `${p.name} 管家`,
+          role: '项目管家',
+          projectId: p.id,
+          hostDeviceId: p.bot_device_id,
+          hostAgentId: p.bot_agent_id,
+          primarySessionId: p.bot_session_id,
+          legacyMirrorSource: 'projects',
+        })
+      }
+    }
+    if (this.hub.botOrg) {
+      const snap = await this.hub.botOrg.getOrgSnapshot().catch(() => undefined)
+      if (snap) await this.mirrorFromBotOrg(snap)
+    }
+  }
+
+  /**
+   * Export canonical server Bot Registry for built-in hosts (`GET /api/v1/chief/bot-registry`) and external runtimes.
+   */
+  async exportForHost(): Promise<HostBotRegistryExport> {
+    const [defaultExecutionMode, bots] = await Promise.all([
+      this.getDefaultExecutionMode(),
+      this.listBots({ includeDeleted: false }),
+    ])
+    const nameById = new Map<string, string>(bots.map((b) => [b.id, b.name]))
+    const subsBySupervisor = new Map<string, Array<{ id: string; name: string; kind: BotKind; profilePath: string | null }>>()
+    for (const b of bots) {
+      if (!b.reportsTo || b.kind === 'monitor' || b.kind === 'reporter') continue
+      const list = subsBySupervisor.get(b.reportsTo) ?? []
+      list.push({ id: b.id, name: b.name, kind: b.kind, profilePath: b.profilePath })
+      subsBySupervisor.set(b.reportsTo, list)
+    }
+    return {
+      defaultExecutionMode,
+      generatedAt: this.now(),
+      bots: bots.map((b) => ({
+        id: b.id,
+        kind: b.kind,
+        name: b.name,
+        role: b.role ?? null,
+        instructions: b.instructions ?? null,
+        color: b.color ?? null,
+        status: b.status,
+        memoryPath: b.memoryPath,
+        profilePath: b.profilePath,
+        memoryScope: b.memoryScope,
+        reportsTo: b.reportsTo,
+        supervisorName: b.reportsTo ? (nameById.get(b.reportsTo) ?? b.reportsTo) : null,
+        subordinates: subsBySupervisor.get(b.id) ?? [],
+        projectId: b.projectId ?? null,
+        executionMode: b.executionMode,
+        executorKind: b.executorKind,
+        hostDeviceId: b.hostDeviceId ?? null,
+        hostAgentId: b.hostAgentId ?? null,
+        primarySessionId: b.primarySessionId ?? null,
+        model: b.model ?? null,
+        effort: b.effort ?? null,
+        permissionProfile: b.permissionProfile,
+        capabilityStatus: b.capabilityStatus,
+        version: b.version,
+      })),
+    }
+  }
+
+  /** List recent execution mode switches for a Bot (most recent first). */
+  async listSwitches(botId: string, limit = 20): Promise<Array<Record<string, unknown>>> {
+    const rows = (await this.db.query<Record<string, unknown>>(
+      `SELECT id, bot_id, session_id, from_mode, to_mode, from_executor_kind, to_executor_kind,
+              from_device_id, to_device_id, from_agent_id, to_agent_id, from_engine_ref, to_engine_ref,
+              preserved_seq, preserved_queue_count, preserved_acceptances_count, capability_status,
+              reason, switched_by, switched_at
+         FROM bot_execution_switches
+        WHERE bot_id = $1
+        ORDER BY switched_at DESC
+        LIMIT $2`,
+      [botId, Math.max(1, Math.min(100, limit))],
+    )).rows
+    return rows.map((r) => ({
+      id: r['id'],
+      botId: r['bot_id'],
+      sessionId: r['session_id'],
+      fromMode: r['from_mode'],
+      toMode: r['to_mode'],
+      fromExecutorKind: r['from_executor_kind'],
+      toExecutorKind: r['to_executor_kind'],
+      fromDeviceId: r['from_device_id'],
+      toDeviceId: r['to_device_id'],
+      fromAgentId: r['from_agent_id'],
+      toAgentId: r['to_agent_id'],
+      fromEngineRef: r['from_engine_ref'],
+      toEngineRef: r['to_engine_ref'],
+      preservedSeq: Number(r['preserved_seq'] ?? 0),
+      preservedQueueCount: Number(r['preserved_queue_count'] ?? 0),
+      preservedAcceptancesCount: Number(r['preserved_acceptances_count'] ?? 0),
+      capabilityStatus: r['capability_status'],
+      reason: r['reason'],
+      switchedBy: r['switched_by'],
+      switchedAt: Number(r['switched_at'] ?? 0),
+    }))
+  }
+
+  /** Inspect available server and local hosting devices on the Hub. */
+  async listHostingTargets(): Promise<{
+    defaultExecutionMode: BotExecutionMode
+    hosts: {
+      server: Array<{ deviceId: string; name: string; online: boolean; agents: Array<{ id: string; name?: string; kind: string; executorKind: BotExecutorKind }> }>
+      local: Array<{ deviceId: string; name: string; online: boolean; agents: Array<{ id: string; name?: string; kind: string; executorKind: BotExecutorKind }> }>
+    }
+  }> {
+    const [defaultExecutionMode, devRows] = await Promise.all([
+      this.getDefaultExecutionMode(),
+      this.db.query<{ id: string; name: string; platform: string; node_hello: NodeHello | null }>(
+        `SELECT id, name, platform, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at ASC, id ASC`,
+      ),
+    ])
+    const server: Array<{ deviceId: string; name: string; online: boolean; agents: Array<{ id: string; name?: string; kind: string; executorKind: BotExecutorKind }> }> = []
+    const local: Array<{ deviceId: string; name: string; online: boolean; agents: Array<{ id: string; name?: string; kind: string; executorKind: BotExecutorKind }> }> = []
+    for (const d of devRows.rows) {
+      const hello = d.node_hello
+      if (!hello) continue
+      const rawCaps = (hello.meta as Record<string, unknown> | undefined)?.['capabilities']
+      const caps = new Set(Array.isArray(rawCaps) ? rawCaps.filter((x): x is string => typeof x === 'string') : [])
+      const agents = (hello.agents ?? []).map((a) => ({
+        id: a.id,
+        ...(a.name ? { name: a.name } : {}),
+        kind: a.kind,
+        executorKind: inferExecutorKindForAgent(a),
+      }))
+      const hasSuper = agents.some((a) => a.kind === 'super')
+      const entry = { deviceId: d.id, name: d.name, online: this.hub.isOnline(d.id), agents }
+      if (caps.has('server-bot-host') || (hasSuper && !caps.has('local-bot-host') && d.platform === 'linux')) {
+        server.push(entry)
+      } else {
+        local.push(entry)
+      }
+    }
+    return { defaultExecutionMode, hosts: { server, local } }
+  }
+
+  // ── Batch 3: Per-Bot Isolated Provider Credentials, Circuit Breaker, & Executor Catalog ─────────────────────
+
+  /** Store encrypted isolated provider credentials for a Bot (`claude` / `codex`). Never returned in plaintext. */
+  async setExecutorAuth(botId: string, input: SetBotExecutorAuthInput): Promise<BotExecutorAuthSummary> {
+    const bot = await this.getBot(botId)
+    if (!bot || bot.status === 'deleted') {
+      throw new ProtocolError('E_NOT_FOUND', 'bot not found', { botId })
+    }
+    const existing = await this.getDecryptedExecutorAuth(botId).catch(() => undefined)
+    const apiKey = input.apiKey !== undefined ? input.apiKey.trim() : existing?.apiKey
+    const authToken = input.authToken !== undefined ? input.authToken.trim() : existing?.authToken
+    const baseUrl = input.baseUrl === null ? undefined : (input.baseUrl !== undefined ? input.baseUrl.trim() : existing?.baseUrl)
+    const model = input.model === null ? undefined : (input.model !== undefined ? input.model.trim() : existing?.model)
+    if (!apiKey && !authToken) {
+      throw new ProtocolError('E_VALIDATION', 'apiKey or authToken is required to configure isolated Bot executor credentials')
+    }
+    const mode = input.mode ?? (baseUrl ? 'gateway' : 'api_key')
+    const now = this.now()
+    const secretPayload: DecryptedBotExecutorAuth = {
+      engine: input.engine,
+      mode,
+      ...(apiKey ? { apiKey } : {}),
+      ...(authToken ? { authToken } : {}),
+      ...(baseUrl ? { baseUrl } : {}),
+      ...(model ? { model } : {}),
+    }
+    const enc = this.vault.encryptJson(secretPayload as unknown as Record<string, unknown>)
+    const summary: BotExecutorAuthSummary = {
+      configured: true,
+      engine: input.engine,
+      mode,
+      baseUrl: baseUrl ?? null,
+      keyHint: maskSecretHint(apiKey ?? authToken ?? ''),
+      updatedAt: now,
+    }
+    await this.db.query(
+      `UPDATE bots SET executor_auth_enc = $2, executor_auth_meta = $3::jsonb, version = version + 1, updated_at = $4 WHERE id = $1`,
+      [botId, enc, JSON.stringify(summary), now],
+    )
+    this.hub.fanout.publishGlobal({ type: 'bot_registry_updated', botId, at: now })
+    return summary
+  }
+
+  /** Clear stored isolated provider credentials for a Bot. */
+  async clearExecutorAuth(botId: string): Promise<void> {
+    const bot = await this.getBot(botId)
+    if (!bot || bot.status === 'deleted') {
+      throw new ProtocolError('E_NOT_FOUND', 'bot not found', { botId })
+    }
+    const now = this.now()
+    await this.db.query(
+      `UPDATE bots SET executor_auth_enc = NULL, executor_auth_meta = NULL, version = version + 1, updated_at = $2 WHERE id = $1`,
+      [botId, now],
+    )
+    this.hub.fanout.publishGlobal({ type: 'bot_registry_updated', botId, at: now })
+  }
+
+  /** Internal Hub-only decryption of a Bot's isolated provider credentials (for `node.session.open.botRuntime`). */
+  async getDecryptedExecutorAuth(botId: string): Promise<DecryptedBotExecutorAuth | undefined> {
+    const row = (await this.db.query<{ executor_auth_enc: string | null }>(
+      `SELECT executor_auth_enc FROM bots WHERE id = $1 AND status <> 'deleted'`,
+      [botId],
+    )).rows[0]
+    if (!row?.executor_auth_enc) return undefined
+    try {
+      const parsed = this.vault.decryptJson(row.executor_auth_enc) as unknown as DecryptedBotExecutorAuth
+      if (!parsed || typeof parsed !== 'object') return undefined
+      return parsed
+    } catch (err) {
+      this.log.warn({ botId, err: err instanceof Error ? err.message : String(err) }, 'failed to decrypt bot executor auth')
+      return undefined
+    }
+  }
+
+  /** Trip a Bot's runtime circuit breaker immediately when capability loss or fatal injection drift occurs. */
+  async tripCircuitBreaker(
+    botId: string,
+    state: {
+      code: string
+      reason: string
+      receiptId?: string | undefined
+      missingTools?: string[] | undefined
+      missingMemoryTools?: string[] | undefined
+      unauthorizedExtraTools?: string[] | undefined
+      missingSections?: string[] | undefined
+      mcpServerErrors?: string[] | undefined
+      triggeredAt?: number | undefined
+      fallbackAvailable?: boolean | undefined
+    },
+  ): Promise<BotCircuitBreakerState> {
+    const now = state.triggeredAt ?? this.now()
+    const targets = await this.listHostingTargets().catch(() => undefined)
+    const fallbackAvailable = state.fallbackAvailable ?? Boolean(targets?.hosts.server.some((h) => h.online))
+    const fullState: BotCircuitBreakerState = {
+      open: true,
+      code: state.code,
+      reason: state.reason,
+      triggeredAt: now,
+      ...(state.receiptId ? { receiptId: state.receiptId } : {}),
+      ...(state.missingTools && state.missingTools.length > 0 ? { missingTools: state.missingTools } : {}),
+      ...(state.missingMemoryTools && state.missingMemoryTools.length > 0 ? { missingMemoryTools: state.missingMemoryTools } : {}),
+      ...(state.unauthorizedExtraTools && state.unauthorizedExtraTools.length > 0 ? { unauthorizedExtraTools: state.unauthorizedExtraTools } : {}),
+      ...(state.missingSections && state.missingSections.length > 0 ? { missingSections: state.missingSections } : {}),
+      ...(state.mcpServerErrors && state.mcpServerErrors.length > 0 ? { mcpServerErrors: state.mcpServerErrors } : {}),
+      fallbackAvailable,
+    }
+    await this.db.query(
+      `UPDATE bots SET runtime_health = 'circuit_open', circuit_breaker = $2::jsonb, version = version + 1, updated_at = $3 WHERE id = $1`,
+      [botId, JSON.stringify(fullState), now],
+    )
+    this.hub.fanout.publishGlobal({
+      type: 'bot_circuit_breaker',
+      botId,
+      open: true,
+      code: fullState.code,
+      reason: fullState.reason,
+      ...(fullState.receiptId ? { receiptId: fullState.receiptId } : {}),
+      at: now,
+    })
+    this.hub.fanout.publishGlobal({ type: 'bot_registry_updated', botId, at: now })
+    return fullState
+  }
+
+  /** Clear a Bot's open circuit breaker (called on one-click fallback, executor switch, or explicit operator reset). */
+  async clearCircuitBreaker(botId: string): Promise<void> {
+    const now = this.now()
+    await this.db.query(
+      `UPDATE bots SET runtime_health = 'healthy', circuit_breaker = NULL, version = version + 1, updated_at = $2 WHERE id = $1`,
+      [botId, now],
+    )
+    this.hub.fanout.publishGlobal({ type: 'bot_circuit_breaker', botId, open: false, at: now })
+    this.hub.fanout.publishGlobal({ type: 'bot_registry_updated', botId, at: now })
+  }
+
+  /**
+   * Build the truthful executor candidate catalog for `botId` across server & local hosts.
+   * Built-in `dsh-builtin`, verified CLI executors (`claude`, `codex`), empirically verified ACP dialects
+   * (`antigravity`), and role-gated `external-mcp` can be selectable ONLY when online, authenticated, and at
+   * full capability parity. Unverified or isolation-failing ACP dialects (e.g. `cursor`, `gemini`, `*-acp`)
+   * are surfaced explicitly as `enabledInPhase: false, selectable: false` with exact readable rejection reasons.
+   */
+  async listExecutorCandidates(botId: string): Promise<{
+    bot: BotRegistryRecord
+    defaultExecutionMode: BotExecutionMode
+    enabledCliExecutors: readonly string[]
+    enabledAcpExecutors: readonly string[]
+    externalBotAllowedRoles: readonly string[]
+    fallbackServerAvailable: boolean
+    candidates: BotExecutorCandidate[]
+  }> {
+    let bot = await this.getBot(botId)
+    if (!bot && botId === 'chief') bot = await this.ensureChiefRow()
+    if (!bot || bot.status === 'deleted') {
+      throw new ProtocolError('E_NOT_FOUND', 'bot not found', { botId })
+    }
+    const [defaultExecutionMode, devRows] = await Promise.all([
+      this.getDefaultExecutionMode(),
+      this.db.query<{ id: string; name: string; platform: string; node_hello: NodeHello | null }>(
+        `SELECT id, name, platform, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at ASC, id ASC`,
+      ),
+    ])
+
+    const candidates: BotExecutorCandidate[] = []
+    let fallbackServerAvailable = false
+    const seenCliEngines = new Set<string>()
+    const enabledSet = new Set<string>(BATCH3_ENABLED_CLI_EXECUTORS)
+
+    for (const d of devRows.rows) {
+      const hello = d.node_hello
+      if (!hello) continue
+      const online = this.hub.isOnline(d.id)
+      const rawCaps = (hello.meta as Record<string, unknown> | undefined)?.['capabilities']
+      const caps = Array.isArray(rawCaps) ? rawCaps.filter((x): x is string => typeof x === 'string') : []
+      const capSet = new Set(caps)
+      const agents = hello.agents ?? []
+      const hasSuper = agents.some((a) => a.kind === 'super')
+      const isServerHost = capSet.has('server-bot-host') || (hasSuper && !capSet.has('local-bot-host') && d.platform === 'linux')
+      const mode: BotExecutionMode = isServerHost ? 'server' : 'local'
+
+      // 1. Server / Local built-in DSH host candidate
+      const dshAgent = bot.kind === 'chief'
+        ? agents.find((a) => a.kind === 'super')
+        : (agents.find((a) => a.id === bot.id && a.kind === 'server-bot') ?? agents.find((a) => a.kind === 'super'))
+      if (dshAgent) {
+        if (isServerHost && online) fallbackServerAvailable = true
+        const targetAgentId = bot.kind === 'chief' ? dshAgent.id : (dshAgent.kind === 'server-bot' ? dshAgent.id : bot.id)
+        const declared = resolveExecutorCapabilities({
+          executionMode: mode,
+          executorKind: 'dsh-builtin',
+          agentDecl: dshAgent,
+          targetAgentId,
+          deviceCapabilities: caps,
+          hasLocalVaultMirror: isServerHost ? Boolean(this.cfg.AA_VAULT) : true,
+        })
+        const parity = evaluateCapabilityParity({
+          botKind: bot.kind,
+          executionMode: mode,
+          executorKind: 'dsh-builtin',
+          declared,
+          allowedTools: bot.permissionProfile.allowedTools,
+          vaultWriteScope: bot.permissionProfile.vaultWriteScope,
+          now: this.now(),
+        })
+        const isCurrent = bot.executorKind === 'dsh-builtin' && bot.executionMode === mode && bot.hostDeviceId === d.id
+        candidates.push({
+          key: `${mode}:dsh:${d.id}:${targetAgentId}`,
+          executionMode: mode,
+          executorKind: 'dsh-builtin',
+          executorEngine: 'dsh',
+          enabledInPhase: true,
+          selectable: online && parity.status !== 'rejected',
+          installed: true,
+          online,
+          authReady: declared.authReady !== false,
+          offlineCapable: declared.offlineCapable,
+          isolatedRuntime: true,
+          deviceId: d.id,
+          deviceName: d.name,
+          agentId: targetAgentId,
+          label: isServerHost ? `服务端默认执行器 (DSH · ${d.name})` : `本机内置执行器 (DSH · ${d.name})`,
+          agentState: dshAgent.state,
+          capabilityParity: parity,
+          isCurrent,
+        })
+      }
+
+      // 2. CLI & ACP agents declared on this device (opens `claude`/`codex` CLI + verified ACP dialects like `antigravity`; unverified/failed ACP dialects stay explicitly locked!)
+      for (const ag of agents) {
+        if (ag.kind === 'super' || ag.kind === 'server-bot') continue
+        const execKind = inferExecutorKindForAgent(ag)
+        const engine = resolveExecutorEngine({ executorKind: execKind, agentDecl: ag, targetAgentId: ag.id })
+        const dialectId = execKind === 'acp' ? resolveAcpDialectId(ag, ag.id) : undefined
+        const isEnabledCli = execKind === 'local-cli' && enabledSet.has(engine)
+        const isEnabledAcp = execKind === 'acp' && isEnabledAcpBotExecutor(engine)
+        const isEnabledExec = isEnabledCli || isEnabledAcp
+        if (isEnabledCli) seenCliEngines.add(`${mode}:${engine}`)
+        // Isolated Bot provider auth configured on Core makes a `needs_login` personal CLI ready in isolated mode!
+        const hasIsolatedBotAuth = Boolean(bot.executorAuth?.configured && bot.executorAuth.engine === engine)
+        const declared = resolveExecutorCapabilities({
+          executionMode: mode,
+          executorKind: execKind,
+          agentDecl: ag,
+          targetAgentId: ag.id,
+          deviceCapabilities: caps,
+          hasLocalVaultMirror: false,
+          overrides: hasIsolatedBotAuth ? { authReady: true } : undefined,
+        })
+        const parity = evaluateCapabilityParity({
+          botKind: bot.kind,
+          executionMode: mode,
+          executorKind: execKind,
+          declared,
+          ...(dialectId ? { dialectId } : {}),
+          allowedTools: bot.permissionProfile.allowedTools,
+          vaultWriteScope: bot.permissionProfile.vaultWriteScope,
+          now: this.now(),
+        })
+        const isCurrent = bot.executorKind === execKind
+          && bot.executionMode === mode
+          && bot.hostDeviceId === d.id
+          && bot.hostAgentId === ag.id
+        candidates.push({
+          key: `${mode}:${engine}:${d.id}:${ag.id}`,
+          executionMode: mode,
+          executorKind: execKind,
+          executorEngine: engine,
+          enabledInPhase: isEnabledExec,
+          selectable: isEnabledExec && online && parity.status === 'full',
+          installed: true,
+          online,
+          authReady: declared.authReady !== false,
+          offlineCapable: declared.offlineCapable,
+          isolatedRuntime: declared.isolatedRuntime === true,
+          deviceId: d.id,
+          deviceName: d.name,
+          agentId: ag.id,
+          label: `${ag.name || ag.id} (${mode === 'server' ? '服务端' : '本机'} · ${d.name})`,
+          agentState: ag.state,
+          ...(ag.loginHint ? { loginHint: ag.loginHint } : {}),
+          capabilityParity: parity,
+          isCurrent,
+        })
+      }
+    }
+
+    // Add explicit non-selectable placeholders if `claude` or `codex` is not detected on any device
+    for (const engine of BATCH3_ENABLED_CLI_EXECUTORS) {
+      if (!seenCliEngines.has(`server:${engine}`) && !seenCliEngines.has(`local:${engine}`)) {
+        const declared = resolveExecutorCapabilities({
+          executionMode: 'local',
+          executorKind: 'local-cli',
+          targetAgentId: engine,
+          overrides: {
+            executorEngine: engine,
+            mcpClient: false,
+            memoryMcpClient: false,
+            serverDocsApi: false,
+            localVaultMirror: false,
+            authReady: false,
+            isolatedRuntime: true,
+          },
+        })
+        const parity = evaluateCapabilityParity({
+          botKind: bot.kind,
+          executionMode: 'local',
+          executorKind: 'local-cli',
+          declared,
+          allowedTools: bot.permissionProfile.allowedTools,
+          vaultWriteScope: bot.permissionProfile.vaultWriteScope,
+          now: this.now(),
+        })
+        parity.rejectedReasons.unshift(`executor_not_installed: no online server or local device advertises "${engine}"`)
+        candidates.push({
+          key: `absent:${engine}`,
+          executionMode: 'local',
+          executorKind: 'local-cli',
+          executorEngine: engine,
+          enabledInPhase: true,
+          selectable: false,
+          installed: false,
+          online: false,
+          authReady: false,
+          offlineCapable: false,
+          isolatedRuntime: true,
+          deviceId: null,
+          deviceName: null,
+          agentId: engine,
+          label: engine === 'claude' ? 'Claude Code（未检测到设备）' : 'Codex（未检测到设备）',
+          capabilityParity: parity,
+          isCurrent: false,
+        })
+      }
+    }
+
+    // 3. External Bot (Routine Webhook Wakeup + Remote MCP Callback) candidate
+    // Role-gated: ONLY custom/external, chief, and project manager roles are open in Batch 3;
+    // monitor and reporter remain explicitly locked with transparent reason.
+    const externalRoleAllowed = isExternalBotRoleAllowed(bot.kind)
+    const extConn = this.hub.externalBots
+      ? await this.hub.externalBots.getConnectorView(bot.id).catch(() => null)
+      : null
+    const extConfigured = Boolean(extConn && extConn.triggerUrl)
+    const extTokenActive = Boolean(extConn?.mcpToken?.active)
+    const extDeclared = resolveExecutorCapabilities({
+      executionMode: 'server',
+      executorKind: 'external-mcp',
+      targetAgentId: bot.id,
+      overrides: {
+        executorEngine: 'external',
+        mcpClient: true,
+        memoryMcpClient: true,
+        serverDocsApi: true,
+        wakeTransport: 'routine_webhook',
+        webhookConfigured: extConfigured,
+        callbackReachable: true,
+        callbackVerified: Boolean(extConn?.verifiedAt),
+        authReady: extTokenActive,
+        isolatedRuntime: true,
+        offlineCapable: extConfigured && extTokenActive,
+      },
+    })
+    const extParity = evaluateCapabilityParity({
+      botKind: bot.kind,
+      executionMode: 'server',
+      executorKind: 'external-mcp',
+      declared: extDeclared,
+      allowedTools: bot.permissionProfile.allowedTools,
+      vaultWriteScope: bot.permissionProfile.vaultWriteScope,
+      now: this.now(),
+    })
+    const extProviderLabel = extConn?.provider === 'grok_bot'
+      ? 'Grok Bot'
+      : extConn?.provider === 'generic_mcp'
+        ? 'Generic Remote MCP'
+        : 'Routine Webhook + Remote MCP'
+    candidates.push({
+      key: `server:external:${bot.id}`,
+      executionMode: 'server',
+      executorKind: 'external-mcp',
+      executorEngine: 'external',
+      enabledInPhase: externalRoleAllowed,
+      selectable: externalRoleAllowed && extConfigured && extTokenActive && extParity.status === 'full',
+      installed: extConfigured,
+      online: extConfigured && extTokenActive && extConn?.lastWakeState !== 'revoked',
+      authReady: extTokenActive,
+      offlineCapable: extConfigured && extTokenActive,
+      isolatedRuntime: true,
+      deviceId: null,
+      deviceName: '平台服务端唤醒 · 远程 MCP 回连',
+      agentId: bot.id,
+      label: externalRoleAllowed
+        ? (extConfigured ? `外部 Bot (${extProviderLabel})` : '外部 Bot（未配置 Routine Webhook 与独立凭据）')
+        : '外部 Bot（本批未开放监控/日报角色）',
+      agentState: !externalRoleAllowed
+        ? 'locked'
+        : !extConfigured
+          ? 'unconfigured'
+          : !extTokenActive
+            ? 'needs_login'
+            : (extConn?.lastWakeState ?? 'ready'),
+      capabilityParity: extParity,
+      isCurrent: bot.executorKind === 'external-mcp',
+    })
+
+    return {
+      bot,
+      defaultExecutionMode,
+      enabledCliExecutors: BATCH3_ENABLED_CLI_EXECUTORS,
+      enabledAcpExecutors: ENABLED_ACP_BOT_EXECUTORS,
+      externalBotAllowedRoles: EXTERNAL_BOT_ALLOWED_ROLES,
+      fallbackServerAvailable,
+      candidates,
+    }
+  }
+}

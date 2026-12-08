@@ -1,6 +1,6 @@
 /** Own durable dispatch completion router. Completion + ledger commit atomically;
  * timeline delivery is replayable by its stable source key after a Core crash. */
-import { nativeQuestionReply } from '@anywhereai/protocol'
+import { isSourceCodeFilePath, nativeQuestionReply } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Hub } from '../hub/hub.ts'
 import type { SessionRow } from '../store/rows.ts'
@@ -45,8 +45,8 @@ export interface SuppressedReceiptHandle {
 /** Resolve receipt-suppression ownership for a stored actor identifier (used by confirmation approval routes). */
 export async function resolveSuppressOwnerForActor(db: Db, actor: string): Promise<SuppressReceiptsOwner> {
   if (actor === 'admin') return { kind: 'chief', actor }
-  const tok = (await db.query<{ agent_scope: boolean; agent_id: string | null; project_id: string | null }>(
-    `SELECT agent_scope, agent_id, project_id FROM device_tokens WHERE id = $1 LIMIT 1`,
+  const tok = (await db.query<{ agent_scope: boolean; agent_id: string | null; project_id: string | null; bot_kind: string | null }>(
+    `SELECT agent_scope, agent_id, project_id, bot_kind FROM device_tokens WHERE id = $1 LIMIT 1`,
     [actor],
   )).rows[0]
   if (!tok) return { kind: 'actor', actor }
@@ -64,7 +64,7 @@ export async function resolveSuppressOwnerForActor(db: Db, actor: string): Promi
     }
   }
   if (tok.agent_id) return { kind: 'custom_bot', actor, botAgentId: tok.agent_id }
-  if (tok.agent_scope) return { kind: 'chief', actor }
+  if (tok.agent_scope && (!tok.bot_kind || tok.bot_kind === 'chief')) return { kind: 'chief', actor }
   return { kind: 'actor', actor }
 }
 
@@ -356,6 +356,60 @@ export function describeFailure(e: Pick<EntryEvent, 'outcome' | 'outcomeDetail'>
   return { source, ...(cls ? { failureClass: cls } : {}), ...(reason ? { reason: reason.slice(0, 300) } : {}), label }
 }
 
+const HTML_DELIVERABLE_EXT_RE = /\.html?$/i
+const IGNORED_DELIVERABLE_SEGMENT_RE = /(?:^|[\\/])(?:node_modules|\.git|dist|build|__pycache__|\.venv|test|tests|__tests__)(?:[\\/]|$)|(?:^|[\\/])html-sandbox\.html$/i
+const INLINE_HTML_PATH_RE = /(?:file:\/\/(\/[^\s)"'`<>]+\.html?))|(?:^|[\s("'`(\[])((?:\/|~\/|[A-Za-z]:[\\/])[^\s)"'`<>|*?]+\.html?)(?=$|[\s)"'`.,;:!?\]])/gi
+
+/** Preserve both opening summary and closing deliverable references (e.g. "点开 index.html") when bounding receipt replies. */
+function boundReceiptReplySummary(text: string, maxChars = 1000): string {
+  if (text.length <= maxChars) return text
+  const sep = '\n…\n'
+  const avail = maxChars - sep.length
+  const headLen = Math.floor(avail * 0.62)
+  const tailLen = avail - headLen
+  return `${text.slice(0, headLen)}${sep}${text.slice(text.length - tailLen)}`
+}
+
+/** Extract non-source deliverable paths and interactive `.html` deliverables produced or explicitly linked in a turn. */
+export function extractTurnDeliverablePaths(
+  filesTouchedPaths: readonly string[] | undefined,
+  replyText?: string | null,
+): { deliverableFiles: string[]; htmlDeliverables: string[] } {
+  const deliverables: string[] = []
+  const htmlFiles: string[] = []
+  const seen = new Set<string>()
+  const push = (raw: string, requireHtml = false) => {
+    const clean = raw.trim().replace(/^file:\/\//i, '')
+    if (!clean || clean.length > 4_096 || seen.has(clean)) return
+    if (IGNORED_DELIVERABLE_SEGMENT_RE.test(clean)) return
+    const isHtml = HTML_DELIVERABLE_EXT_RE.test(clean)
+    if (requireHtml && !isHtml) return
+    if (!isHtml && isSourceCodeFilePath(clean)) return
+    seen.add(clean)
+    deliverables.push(clean)
+    if (isHtml) htmlFiles.push(clean)
+  }
+  for (const p of filesTouchedPaths ?? []) {
+    if (typeof p === 'string') push(p)
+  }
+  if (typeof replyText === 'string' && replyText.includes('.htm')) {
+    INLINE_HTML_PATH_RE.lastIndex = 0
+    let m: RegExpExecArray | null
+    while ((m = INLINE_HTML_PATH_RE.exec(replyText)) !== null) {
+      const hit = m[1] ?? m[2]
+      if (hit) {
+        let decoded = hit
+        try { decoded = decodeURIComponent(hit) } catch { /* keep raw */ }
+        push(decoded, true)
+      }
+    }
+  }
+  return {
+    deliverableFiles: deliverables.slice(0, 12),
+    htmlDeliverables: htmlFiles.slice(0, 8),
+  }
+}
+
 export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<number> {
   let queue=deliveries.get(hub); if (!queue) { queue=new KeyedQueue(); deliveries.set(hub,queue) }
   return queue.run('receipts', async () => {
@@ -385,16 +439,60 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
         }
       }
     }
-    if (!todoId && row.task_id) {
+    const effectiveTaskId = row.task_id ?? event.taskId ?? null
+    if (!todoId && effectiveTaskId) {
       const taskTodoRow = (await hub.db.query<{ todo_id: string | null }>(
         `SELECT details->>'todo_id' AS todo_id
            FROM message_ledger
           WHERE task_id = $1 AND details ? 'todo_id'
           ORDER BY id DESC LIMIT 1`,
-        [row.task_id],
+        [effectiveTaskId],
       )).rows[0]
       if (typeof taskTodoRow?.todo_id === 'string' && taskTodoRow.todo_id.trim() !== '') {
         todoId = taskTodoRow.todo_id.trim()
+      }
+    }
+    let pendingCardId: string | undefined
+    let pendingCardTitle: string | undefined
+    let pendingCardKind: string | undefined
+    let pendingCardTurnState: string | undefined
+    if (!isProposalDispatch && dispatchTool !== 'project_dispatch' && event.outcome === 'done') {
+      const cardClauses: string[] = [`session_id = $1`]
+      const cardParams: unknown[] = [event.sessionId]
+      if (effectiveTaskId) {
+        cardParams.push(effectiveTaskId)
+        cardClauses.push(`task_id = $${String(cardParams.length)}`)
+      }
+      if (todoId) {
+        cardParams.push(todoId)
+        cardClauses.push(`EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(linked_todos, '[]'::jsonb)) elem WHERE elem->>'todoId' = $${String(cardParams.length)})`)
+      }
+      const pendingCard = (await hub.db.query<{
+        id: string
+        title: string | null
+        card_kind: string | null
+        turn_state: string | null
+        linked_todos: unknown
+      }>(
+        `SELECT id, title, card_kind, turn_state, linked_todos
+           FROM acceptances
+          WHERE status = 'pending'
+            AND (${cardClauses.join(' OR ')})
+          ORDER BY (turn_state IN ('waiting_agent', 'stale_no_reply')) DESC, updated_at DESC, id ASC
+          LIMIT 1`,
+        cardParams,
+      )).rows[0]
+      if (pendingCard) {
+        pendingCardId = pendingCard.id
+        if (pendingCard.title?.trim()) pendingCardTitle = pendingCard.title.trim().slice(0, 120)
+        pendingCardKind = pendingCard.card_kind ?? 'acceptance'
+        pendingCardTurnState = pendingCard.turn_state ?? 'needs_user'
+        if (!todoId && Array.isArray(pendingCard.linked_todos)) {
+          const firstTodo = pendingCard.linked_todos.find(
+            (t): t is { todoId: string } => Boolean(t && typeof t === 'object' && typeof (t as { todoId?: unknown }).todoId === 'string' && ((t as { todoId: string }).todoId.trim() !== '')),
+          )
+          if (firstTodo) todoId = firstTodo.todoId.trim()
+        }
       }
     }
     if (!dispatchTool && !isProposalDispatch && row.project_id) {
@@ -450,19 +548,40 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
       )).rows[0]
       if (escHit) suppressedDuplicateOfEscalation = true
     }
+    let touchedPaths: string[] | undefined = Array.isArray(event.filesTouchedPaths) ? event.filesTouchedPaths : undefined
+    let fullReplyText: string | null = null
+    if (event.privacy === 'normal') {
+      const digestRow = (await hub.db.query<{ files_touched: { paths?: string[] } | null; reply_text: string | null }>(
+        `SELECT files_touched, reply_text FROM session_digest_entry WHERE session_id = $1 AND turn = $2 LIMIT 1`,
+        [event.sessionId, event.turn],
+      )).rows[0]
+      if ((!touchedPaths || touchedPaths.length === 0) && Array.isArray(digestRow?.files_touched?.paths)) {
+        touchedPaths = digestRow.files_touched.paths
+      }
+      fullReplyText = digestRow?.reply_text ?? null
+    }
+    const { deliverableFiles, htmlDeliverables } = event.privacy === 'normal'
+      ? extractTurnDeliverablePaths(touchedPaths, fullReplyText ?? text)
+      : { deliverableFiles: [], htmlDeliverables: [] }
     feed.emit({
       kind:'turn_done',
       sessionId:event.sessionId,
       ...(row.device_id?{deviceId:row.device_id}:{}),
       ...(row.task_id?{taskId:row.task_id}:{}),
       summary:`Delivery ${row.request_id} completed (${event.outcome})`,
-      replySummary:text.slice(0,1000),
+      replySummary:boundReceiptReplySummary(text, 1000),
       details:{
         requestId:row.request_id,
         intentId:row.intent_id,
         replyTo:row.reply_to,
         ...(dispatchTool?{dispatchTool}:{}),
         ...(todoId?{todoId}:{}),
+        ...(pendingCardId?{
+          pendingCardId,
+          ...(pendingCardTitle?{pendingCardTitle}:{}),
+          ...(pendingCardKind?{pendingCardKind}:{}),
+          ...(pendingCardTurnState?{pendingCardTurnState}:{}),
+        }:{}),
         ...(isProposalDispatch?{isProposal:true}:{}),
         ...(row.from_session?{recipientSessionId:row.from_session}:{}),
         ...(row.project_id?{projectId:row.project_id}:{}),
@@ -472,6 +591,8 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
         outcome:event.outcome,
         ...(fail?{failureSource:fail.source,...(fail.failureClass?{failure:fail.failureClass}:{})}:{}),
         ...(event.filesTouched?{filesTouched:event.filesTouched}:{}),
+        ...(deliverableFiles.length > 0 ? { deliverableFiles } : {}),
+        ...(htmlDeliverables.length > 0 ? { htmlDeliverables } : {}),
         ...(suppressedDuplicateOfEscalation ? { suppressedDuplicateOfEscalation: true } : {}),
         receipt: !suppressedDuplicateOfEscalation,
       },
@@ -485,7 +606,7 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
 /** Recovery never re-sends work. It matches each accepted input to its durable
  * digest turn window, then resumes only the completion notification. */
 export async function recoverDispatches(hub: Hub, feed: ChiefEvents, ledger: MessageLedger): Promise<void> {
-  const entries=(await hub.db.query<{event:EntryEvent}>(`SELECT DISTINCT jsonb_build_object('sessionId',e.session_id,'turn',e.turn,'outcome',e.outcome,'querySummary',e.query_summary,'replySummary',e.reply_summary,'endedAt',e.ended_at,'fromSeq',e.turn_ref->'fromSeq','toSeq',e.turn_ref->'toSeq','agentId',s.agent_id,'deviceId',s.device_id,'startedBy',s.started_by,'taskId',s.task_id,'privacy',s.privacy,'filesTouched',(e.files_touched->>'total')::int) AS event FROM agent_dispatch_receipts r JOIN session_digest_entry e ON e.session_id=r.session_id JOIN sessions s ON s.id=e.session_id WHERE r.completed_at IS NULL AND e.turn_ref->>'fromSeq' IS NOT NULL ORDER BY event`)).rows
+  const entries=(await hub.db.query<{event:EntryEvent}>(`SELECT DISTINCT jsonb_build_object('sessionId',e.session_id,'turn',e.turn,'outcome',e.outcome,'querySummary',e.query_summary,'replySummary',e.reply_summary,'endedAt',e.ended_at,'fromSeq',e.turn_ref->'fromSeq','toSeq',e.turn_ref->'toSeq','agentId',s.agent_id,'deviceId',s.device_id,'startedBy',s.started_by,'taskId',s.task_id,'privacy',s.privacy,'filesTouched',(e.files_touched->>'total')::int,'filesTouchedPaths',CASE WHEN s.privacy='normal' THEN e.files_touched->'paths' ELSE NULL END) AS event FROM agent_dispatch_receipts r JOIN session_digest_entry e ON e.session_id=r.session_id JOIN sessions s ON s.id=e.session_id WHERE r.completed_at IS NULL AND e.turn_ref->>'fromSeq' IS NOT NULL ORDER BY event`)).rows
   for(const {event} of entries) await completeDispatches(hub,event,feed,ledger)
   await deliverReceipts(hub,feed)
 }

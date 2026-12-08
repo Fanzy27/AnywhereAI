@@ -40,10 +40,13 @@ import { McpRelayService } from './mcp/relay.ts'
 import { McpSyncService } from './mcp/sync.ts'
 import { ProjectsService } from './projects/service.ts'
 import { BotOrgService } from './bots/org.ts'
+import { BotRegistryService } from './bots/registry.ts'
+import { BotInjectionService } from './bots/injection.ts'
+import { ExternalBotService } from './bots/external.ts'
 import { BuiltinBotRulesService } from './bots/builtin-rules.ts'
 import { HubSpeechService } from './speech/service.ts'
 
-export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; watchers: WatchersService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; botOrg: BotOrgService; builtinBotRules: BuiltinBotRulesService; speech: HubSpeechService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; memoryDistiller?: NightlyMemoryDistiller; docEmbedder?: DocEmbedder; stop(): Promise<void> }
+export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; watchers: WatchersService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; botOrg: BotOrgService; botRegistry: BotRegistryService; botInjection: BotInjectionService; externalBots: ExternalBotService; builtinBotRules: BuiltinBotRulesService; speech: HubSpeechService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; memoryDistiller?: NightlyMemoryDistiller; docEmbedder?: DocEmbedder; stop(): Promise<void> }
 
 /** Print the one-time setup token. Goes to the server log exactly once; nothing else ever logs it. */
 export function printSetupToken(log: Log, raw: string): void {
@@ -53,7 +56,7 @@ export function printSetupToken(log: Log, raw: string): void {
 }
 
 /** `tokenizer`: undefined = try nodejieba (optional dependency); `false` = none (simple tsvector + substring only). `docNow` = clock of the document write limiter (tests). */
-export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: boolean; tokenizer?: Tokenizer | false; docNow?: () => number; summarizer?: Summarizer; chiefNow?: () => number; embedder?: EmbeddingClient; llmFetch?: typeof fetch; watcherFetch?: SafeFetchImpl; allowLoopbackWatchers?: boolean } = {}): Promise<Core> {
+export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: boolean; tokenizer?: Tokenizer | false; docNow?: () => number; summarizer?: Summarizer; chiefNow?: () => number; embedder?: EmbeddingClient; llmFetch?: typeof fetch; watcherFetch?: SafeFetchImpl; allowLoopbackWatchers?: boolean; externalWebhookFetch?: typeof fetch; allowLoopbackExternalWebhooks?: boolean; externalSweepIntervalMs?: number } = {}): Promise<Core> {
   const mig = await runMigrations(db, { pgvector: cfg.AA_PGVECTOR })
   if (mig.deferred.length > 0) log.info({ deferred: mig.deferred }, 'conditional migrations not applied (AA_PGVECTOR is off)')
   const auth = new AuthService(db, log, { adminToken: cfg.AA_ADMIN_TOKEN, pairingCodeTtlSec: cfg.AA_PAIRING_TTL_SEC, serverVersion: PROTOCOL_VERSION, setupMaxFailures: cfg.AA_SETUP_MAX_FAILURES, setupLockSec: cfg.AA_SETUP_LOCK_SEC })
@@ -208,6 +211,34 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   )
   hub.botOrg = botOrg
   await botOrg.start()
+  const botRegistry = new BotRegistryService({ db, hub, cfg, log, vault: secretVault, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
+  hub.botRegistry = botRegistry
+  await botRegistry.start()
+  // Startup self-heal: reconcile historical superseded device references (acceptances, proposals, bots, config.md).
+  await hub.reconcileSupersededDevicesOnStartup().catch((err: unknown) => {
+    log.warn({ err: err instanceof Error ? err.message : String(err) }, 'startup superseded device reconciliation failed')
+  })
+  const botInjection = new BotInjectionService({ db, hub, cfg, log, registry: botRegistry, router: chief.router, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
+  hub.botInjection = botInjection
+  const externalBots = new ExternalBotService({
+    db,
+    hub,
+    cfg,
+    log,
+    registry: botRegistry,
+    injection: botInjection,
+    router: chief.router,
+    getHubBaseUrl: () => getHubBaseUrl(),
+    vault: secretVault,
+    ...(opts.chiefNow ? { now: opts.chiefNow } : {}),
+    ...(opts.externalWebhookFetch ? { fetchFn: opts.externalWebhookFetch } : {}),
+    ...(opts.allowLoopbackExternalWebhooks === true ? { allowLoopbackWebhooks: true } : {}),
+    ...(opts.externalSweepIntervalMs !== undefined ? { sweepIntervalMs: opts.externalSweepIntervalMs } : {}),
+    ...(tokenize ? { tokenize } : {}),
+    ...(opts.docNow ? { docNow: opts.docNow } : {}),
+  })
+  hub.externalBots = externalBots
+  hub.onBotExecutorRecovered = () => { chief.wakeDispatcher.kick(); externalBots.kick() }
   const builtinBotRules = new BuiltinBotRulesService({ db, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
   hub.builtinBotRules = builtinBotRules
   if (vault) {
@@ -220,6 +251,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   app = await buildServer({ hub, log, cfg, tokenize, docNow: opts.docNow, chiefNow: opts.chiefNow, chief, monitor, tasks: chief.tasks, embedder, projects, speech })
   proactive.start()
   monitor.start()
+  externalBots.start()
   await sources.start()
   calendarSync.start()
   analytics.start()
@@ -241,7 +273,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
     }
   }
   return {
-    db, auth, store, hub, chief, watchers, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, botOrg, builtinBotRules, speech, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, memoryDistiller, docEmbedder,
+    db, auth, store, hub, chief, watchers, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, botOrg, botRegistry, botInjection, externalBots, builtinBotRules, speech, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, memoryDistiller, docEmbedder,
     async stop() {
       if (stopped) return
       stopped = true
@@ -254,6 +286,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
       monitor.stop()
       maint.stop()
       docEmbedder.stop()
+      await withStopBudget(externalBots.stop(), 2_000)
       await withStopBudget(mcpRelay.close(), 2_000)
       await withStopBudget(calendarSync.stop(), 2_500)
       await withStopBudget(sources.stop(), 3_500)

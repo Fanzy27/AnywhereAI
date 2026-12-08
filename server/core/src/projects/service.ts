@@ -213,6 +213,43 @@ export class ProjectsService {
     return synced
   }
 
+  async syncConfigDocForProjectId(projectId: string): Promise<string | undefined> {
+    const row = (
+      await this.db.query<ProjectDbRow>(
+        `SELECT p.*, d.name AS device_name
+           FROM projects p
+           LEFT JOIN devices d ON d.id = p.device_id
+          WHERE p.id = $1 AND p.status <> 'archived'`,
+        [projectId],
+      )
+    ).rows[0]
+    if (!row) return undefined
+    return this.syncConfigDocFromProject(row)
+  }
+
+  async syncConfigDocsForDevice(deviceId: string): Promise<number> {
+    const rows = (
+      await this.db.query<ProjectDbRow>(
+        `SELECT p.*, d.name AS device_name
+           FROM projects p
+           LEFT JOIN devices d ON d.id = p.device_id
+          WHERE p.device_id = $1 AND p.status <> 'archived'
+          ORDER BY p.created_at ASC`,
+        [deviceId],
+      )
+    ).rows
+    let synced = 0
+    for (const row of rows) {
+      try {
+        await this.syncConfigDocFromProject(row)
+        synced++
+      } catch (err) {
+        this.log.warn({ projectId: row.id, deviceId, err: (err as Error).message }, 'project config doc sync after device adoption failed')
+      }
+    }
+    return synced
+  }
+
   async syncConfigDocFromProject(row: ProjectDbRow, previousConfigPath?: string): Promise<string> {
     const cfgPath = projectConfigDocPath(row.doc_path, row.slug)
     const slashIdx = cfgPath.lastIndexOf('/')
@@ -312,10 +349,23 @@ export class ProjectsService {
       const latest = parseProjectConfigDoc(latestDoc.body)
       if (!latest) return { synced: false }
 
+      // Determine whether the latest revision of config.md was committed by a human/system or by an agent.
+      // Security-sensitive fields (`root_path`, `default_permission`, `autonomy_mode`) are ONLY synced from human commits
+      // so neither a Project Bot nor any other agent can self-escalate autonomy, execution permission, or root path via Markdown.
+      const revMeta = (await this.db.query<{ source: string | null }>(
+        `SELECT ch.source
+           FROM document_revisions dr
+           JOIN changesets ch ON ch.id = dr.changeset_id
+          WHERE dr.path = $1 AND dr.revision = $2
+          LIMIT 1`,
+        [path, latestDoc.revision],
+      )).rows[0]
+      const allowPrivilegedFields = revMeta?.source === 'human'
+
       const patch: PatchProjectInput = {}
       if (latest.name && latest.name !== cur.name) patch.name = latest.name
       if (latest.status && latest.status !== cur.status) patch.status = latest.status
-      if (latest.rootPath) {
+      if (allowPrivilegedFields && latest.rootPath) {
         try {
           const nextRoot = normalizeProjectPath(latest.rootPath)
           if (nextRoot !== cur.root_path) patch.rootPath = nextRoot
@@ -344,13 +394,13 @@ export class ProjectsService {
       if (latest.defaultEffort !== undefined && latest.defaultEffort !== cur.default_effort) {
         patch.defaultEffort = latest.defaultEffort
       }
-      if (latest.defaultPermission !== undefined && latest.defaultPermission !== cur.default_permission) {
+      if (allowPrivilegedFields && latest.defaultPermission !== undefined && latest.defaultPermission !== cur.default_permission) {
         patch.defaultPermission = latest.defaultPermission
       }
       if (latest.defaultModeId !== undefined && latest.defaultModeId !== cur.default_mode_id) {
         patch.defaultModeId = latest.defaultModeId
       }
-      if (latest.autonomyMode !== undefined && latest.autonomyMode !== cur.autonomy_mode) {
+      if (allowPrivilegedFields && latest.autonomyMode !== undefined && latest.autonomyMode !== cur.autonomy_mode) {
         patch.autonomyMode = latest.autonomyMode
       }
       if (latest.hasRoutingSection && (latest.routingHint ?? '') !== cur.routing_hint) {
@@ -825,8 +875,13 @@ export class ProjectsService {
 
     if (rootPathChanged) {
       // Auto-pinned sessions follow the new code directory; manual pins are left as the user set them.
-      if (cur.status !== 'archived') await this.collectSessionsInternal(id, undefined, undefined, { emitEvent: false })
+      if (cur.status !== 'archived' || patch.status === 'active') {
+        await this.collectSessionsInternal(id, undefined, undefined, { emitEvent: false })
+      }
       await this.hub.auth.audit(principal, 'project.root_path', 'project', id, { from: cur.root_path, to: normalizeProjectPath(patch.rootPath!) })
+    } else if (cur.status === 'archived' && patch.status === 'active') {
+      // Restoring an archived project re-collects unattached sessions under its code directory.
+      await this.collectSessionsInternal(id, undefined, undefined, { emitEvent: false })
     }
     const row = await this.requireRow(id)
     if (!opts.skipConfigDocSync && row.status !== 'archived') {
@@ -1168,8 +1223,46 @@ export class ProjectsService {
             ...(botDeviceId ? { deviceId: botDeviceId } : {}),
           })
         }
-      } else if (body.botName && botSessionId) {
-        await this.hub.store.patchTitle(botSessionId, body.botName.slice(0, 80)).catch(() => undefined)
+      } else if ((body.botName || body.botColor) && botAgentId) {
+        const nextBotName = body.botName ? body.botName.slice(0, 80) : undefined
+        let syncedViaRegistry = false
+        if (this.hub.botRegistry) {
+          const existingReg = await this.hub.botRegistry.getBot(botAgentId).catch(() => undefined)
+          if (existingReg && existingReg.status !== 'deleted') {
+            await this.hub.botRegistry.updateBot(botAgentId, {
+              ...(nextBotName ? { name: nextBotName } : {}),
+              ...(body.botColor ? { color: body.botColor } : {}),
+            })
+            syncedViaRegistry = true
+          }
+        }
+        if (!syncedViaRegistry) {
+          if (nextBotName && botSessionId) {
+            await this.hub.store.patchTitle(botSessionId, nextBotName).catch(() => undefined)
+          }
+          if (nextBotName) {
+            const devRows = (await this.db.query<{ id: string; node_hello: NodeHello | null }>(
+              `SELECT id, node_hello FROM devices WHERE revoked_at IS NULL AND node_hello IS NOT NULL`,
+            )).rows
+            for (const dRow of devRows) {
+              const hello = dRow.node_hello
+              if (!hello?.agents?.some((a) => a.id === botAgentId)) continue
+              const nextAgents = hello.agents.map((a) => (a.id === botAgentId ? { ...a, name: nextBotName } : a))
+              await this.hub.saveNodeHello(dRow.id, { ...hello, agents: nextAgents, revision: Math.max(hello.revision + 1, 1) }, { force: true }).catch(() => undefined)
+            }
+            if (this.hub.botOrg) {
+              await this.hub.botOrg.ensureBot({
+                id: botAgentId,
+                name: nextBotName,
+                kind: 'project-bot',
+                role: '项目管家',
+                projectSlug: cur.slug,
+                projectName: cur.name,
+              }).catch(() => undefined)
+            }
+            this.hub.fanout.publishGlobal({ type: 'bot_registry_updated', botId: botAgentId, at: now })
+          }
+        }
       }
 
       const sets: string[] = [
@@ -1491,16 +1584,23 @@ export class ProjectsService {
   }
 
   async getBoard(id: string, principal: Principal): Promise<ProjectBoard> {
-    if (
-      principal.kind === 'token' &&
-      principal.agent === true &&
-      principal.projectId !== undefined &&
-      principal.projectId !== id
-    ) {
-      throw new ProtocolError('E_FORBIDDEN', 'project token cannot access another project board', {
-        tokenProjectId: principal.projectId,
-        requestedProjectId: id,
-      })
+    if (principal.kind === 'token' && principal.agent === true) {
+      if (principal.projectId !== undefined) {
+        if (principal.projectId !== id) {
+          throw new ProtocolError('E_FORBIDDEN', 'project token cannot access another project board', {
+            tokenProjectId: principal.projectId,
+            requestedProjectId: id,
+          })
+        }
+      } else if (principal.botKind === 'chief' || principal.botKind === 'monitor') {
+        // Chief and Monitor Bot (read-only MCP `project_board`) may inspect project boards.
+      } else if (principal.agentId !== undefined || principal.botKind !== undefined) {
+        throw new ProtocolError('E_FORBIDDEN', 'sub-bot token cannot access project board directly', {
+          ...(principal.agentId !== undefined ? { agentId: principal.agentId } : {}),
+          ...(principal.botKind !== undefined ? { botKind: principal.botKind } : {}),
+          requestedProjectId: id,
+        })
+      }
     }
 
     const row = await this.requireRow(id)
@@ -1601,6 +1701,44 @@ export class ProjectsService {
       })
     }
 
+    const pendingAccRows = (
+      await this.db.query<{
+        id: string
+        card_kind: string | null
+        turn_state: string | null
+        title: string | null
+        session_id: string | null
+        task_id: string | null
+        linked_todos: unknown
+      }>(
+        `SELECT id, card_kind, turn_state, title, session_id, task_id, linked_todos
+           FROM acceptances
+          WHERE project_id = $1 AND status = 'pending'
+          ORDER BY (turn_state IN ('waiting_agent', 'stale_no_reply')) DESC, updated_at DESC, id ASC
+          LIMIT 10`,
+        [id],
+      )
+    ).rows
+    const pendingAcceptances: NonNullable<ProjectBoard['pendingAcceptances']> = pendingAccRows.map((r) => {
+      const todoIds = Array.isArray(r.linked_todos)
+        ? r.linked_todos
+            .map((t) => (t && typeof t === 'object' ? (t as { todoId?: unknown }).todoId : undefined))
+            .filter((tid): tid is string => typeof tid === 'string' && tid.trim() !== '')
+        : []
+      const cardKind = r.card_kind === 'blocker' ? 'blocker' : 'acceptance'
+      const turnState =
+        r.turn_state === 'waiting_agent' || r.turn_state === 'stale_no_reply' ? r.turn_state : 'needs_user'
+      return {
+        id: r.id,
+        cardKind,
+        turnState,
+        title: truncateText((r.title ?? r.id).trim(), 80),
+        ...(r.session_id ? { sessionId: r.session_id } : {}),
+        ...(r.task_id ? { taskId: r.task_id } : {}),
+        ...(todoIds.length > 0 ? { todoIds } : {}),
+      }
+    })
+
     let docOverview: ProjectBoard['docOverview'] = { path: row.doc_path, exists: false }
     if (row.doc_path) {
       const doc = (
@@ -1611,9 +1749,10 @@ export class ProjectsService {
       ).rows[0]
       if (doc) {
         const isAgent = principal.kind === 'token' && principal.agent === true
-        const masked = isAgent && (doc.agent_access === 'none' || doc.path.startsWith('sealed/'))
+        const lp = doc.path.toLowerCase()
+        const masked = isAgent && (doc.agent_access === 'none' || lp === 'sealed' || lp.startsWith('sealed/'))
         if (masked) {
-          docOverview = { path: doc.path, exists: true, redacted: true }
+          docOverview = { path: row.doc_path, exists: false }
         } else {
           const openTodos = (doc.body.match(/^\s*-\s+\[\s\]\s+/gm) ?? []).length
           const fmMatch = /^summary:\s*(.+)$/m.exec(doc.body)
@@ -1636,6 +1775,7 @@ export class ProjectsService {
       agents,
       sessions,
       waitingApprovals,
+      pendingAcceptances,
       docOverview,
     }
   }
