@@ -81,6 +81,13 @@ export const ERROR_REGISTRY = {
   E_PACK_SCOPE: spec(400, false, 'own', 'Invalid pack reset scope or pack switch outside all-pack-docs.'),
   E_TODO_NOT_FOUND: spec(404, false, 'own', 'Todo item not found in vault documents.'),
   E_ALREADY_LAUNCHED: spec(409, false, 'own', 'Todo already has an active bound session.'),
+  E_CAPABILITY_UNSUPPORTED: spec(422, false, 'own', 'Target executor cannot satisfy mandatory Bot capabilities; refused instead of silently failing.'),
+  E_CAPABILITY_DEGRADED: spec(409, false, 'own', 'Target executor runs with degraded capabilities; explicit allowDegraded acknowledgement is required.'),
+  E_BOT_CIRCUIT_OPEN: spec(409, false, 'own', 'Bot executor circuit breaker is open after runtime capability loss or injection drift; switch back to the server default executor or repair and reset.'),
+  E_EXECUTOR_NOT_ENABLED: spec(422, false, 'own', 'Target executor dialect is not enabled for Bots in this release phase.'),
+  E_EXTERNAL_ROLE_LOCKED: spec(422, false, 'own', 'External Bot executor is locked for this Bot role in the current release batch (only custom, chief, and project manager roles are open).'),
+  E_EXTERNAL_WAKE_FAILED: spec(502, true, 'own', 'External Bot Routine Webhook wakeup request failed.'),
+  E_EXTERNAL_WAKE_TIMEOUT: spec(504, true, 'own', 'External Bot Routine Webhook wakeup timed out or the Bot did not call back via Remote MCP before the deadline.'),
 } as const satisfies Record<string, ErrorSpec>
 
 export type ErrorCode = keyof typeof ERROR_REGISTRY

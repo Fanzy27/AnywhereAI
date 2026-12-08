@@ -216,6 +216,15 @@ export const ProjectBoardSchema = looseObject({
     detail: z.string().optional(),
     askedAt: EpochMs,
   })),
+  pendingAcceptances: z.array(looseObject({
+    id: Id,
+    cardKind: z.enum(['acceptance', 'blocker']),
+    turnState: z.enum(['needs_user', 'waiting_agent', 'stale_no_reply']),
+    title: z.string(),
+    sessionId: Id.nullable().optional(),
+    taskId: Id.nullable().optional(),
+    todoIds: z.array(z.string()).optional(),
+  })).optional(),
   docOverview: looseObject({
     path: z.string().nullable(),
     exists: z.boolean(),

@@ -46,7 +46,7 @@ export function failureInfoOf(failure: string): FailureInfo {
 /** Classify a free-text provider error into a structured `FailureClass` so the UI can guide the user accurately. */
 export function classifyFailure(text: string): FailureClass {
   const s = text.toLowerCase()
-  if (/invalid api key|unauthorized|not logged in|authentication|auth required|401|credential|login required/.test(s)) return 'auth'
+  if (/invalid api key|api.?key.?not.?valid|api_key_invalid|unauthorized|unauthenticated|not logged in|authentication|auth required|401|credential|login required|token.?expired|token.?revoked/.test(s)) return 'auth'
   if (/billing|insufficient_quota|credit balance|payment required|402/.test(s)) return 'billing'
   if (/usage limit|quota exceeded|weekly limit|daily limit|reset at|resets at/.test(s)) return 'quota'
   if (/rate.?limit|too many requests|429/.test(s)) return 'rate_limited'

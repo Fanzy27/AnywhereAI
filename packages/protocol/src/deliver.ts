@@ -96,6 +96,20 @@ export const DeliverParamsSchema = looseObject({
   hidden: z.boolean().optional(),
   /** Idempotency of the outer call (same key + same params => one delivery). */
   clientMessageId: Id.optional(),
+  /** Optional server-computed pre-turn context envelope for non-DSH executors (local CLI/ACP/external) without polluting user-visible transcript. */
+  contextEnvelope: looseObject({
+    receiptId: Id,
+    botId: Id,
+    bundleHash: z.string().min(1).max(128),
+    contractHash: z.string().min(1).max(128),
+    sections: z.array(looseObject({
+      kind: z.string().min(1).max(64),
+      sourceKind: z.string().min(1).max(80),
+      text: z.string().max(40_000),
+    })).max(16),
+    expectedTools: z.array(z.string().min(1).max(120)).max(200).optional(),
+    expectedMemoryTools: z.array(z.string().min(1).max(120)).max(50).optional(),
+  }).optional(),
 })
 export type DeliverParams = z.infer<typeof DeliverParamsSchema>
 
@@ -124,6 +138,23 @@ export const DeliverResultSchema = looseObject({
   code: z.string().max(60).optional(),
   reason: z.string().max(4_000).optional(),
   ledgerId: Id.optional(),
+  /** Optional executor acknowledgement of an attached `contextEnvelope` for injection drift verification. */
+  injectionAck: looseObject({
+    receiptId: Id,
+    appliedBundleHash: z.string().min(1).max(128),
+    appliedContractHash: z.string().min(1).max(128),
+    appliedSections: z.array(z.string().max(64)).max(32),
+    mountedTools: z.array(z.string().max(120)).max(300),
+    mountedMemoryTools: z.array(z.string().max(120)).max(50).optional(),
+    mcpServerStatuses: z.array(looseObject({
+      name: z.string().min(1).max(120),
+      status: z.string().min(1).max(64),
+      error: z.string().max(1_000).optional(),
+      toolCount: z.number().int().min(0).optional(),
+    })).max(32).optional(),
+    isolated: z.boolean().optional(),
+    liveVerified: z.boolean().optional(),
+  }).optional(),
 })
 export type DeliverResult = z.infer<typeof DeliverResultSchema>
 

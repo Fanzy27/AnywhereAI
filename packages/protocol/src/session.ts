@@ -76,5 +76,13 @@ export const SessionMetaSchema = looseObject({
   workingMode: WorkingModeSchema.optional(),
   /** Active background tasks (monitors, shells, subagents, workflows) currently tracked for this session. */
   backgroundTasks: z.array(BackgroundTaskSummarySchema).max(64).optional(),
+  /** Owning server-registered Bot id when this session belongs to a Bot (survives device/executor rebinding). */
+  botId: Id.nullable().optional(),
+  /** Active execution placement (`server` default | `local`) for Bot sessions. */
+  executionMode: z.enum(['server', 'local']).optional(),
+  /** Bound executor runtime kind (`dsh-builtin` | `local-cli` | `acp` | `external-mcp` | `custom`). */
+  executorKind: z.enum(['dsh-builtin', 'local-cli', 'acp', 'external-mcp', 'custom']).optional(),
+  /** Timestamp of the most recent lossless execution-mode / executor rebind. */
+  reboundAt: EpochMs.nullable().optional(),
 })
 export type SessionMeta = z.infer<typeof SessionMetaSchema>

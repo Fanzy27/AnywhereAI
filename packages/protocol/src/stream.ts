@@ -4,6 +4,7 @@ import { looseObject, Id, Seq } from './common.ts'
 import { SessionEventSchema } from './events.ts'
 import { SessionMetaSchema } from './session.ts'
 import { SessionQueueStateSchema } from './deliver.ts'
+import { BotExecutorEngineSchema } from './bot-registry.ts'
 
 export const StreamMsgSchema = z.discriminatedUnion('type', [
   looseObject({ type: z.literal('event'), event: SessionEventSchema }),
@@ -31,5 +32,25 @@ export const StreamMsgSchema = z.discriminatedUnion('type', [
   looseObject({ type: z.literal('project_status_updated'), projectId: Id, statusSummary: z.string().max(2_000).optional(), at: z.number().int().optional() }),
   /** Per-agent persisted session defaults (permission / mode / model / effort) changed: clients refetch agents. */
   looseObject({ type: z.literal('agent_preferences_updated'), deviceId: Id, agentId: Id, at: z.number().int().optional() }),
+  /** Server-side Bot Registry or execution placement (`server` <-> `local`) changed: clients refetch bots. */
+  looseObject({
+    type: z.literal('bot_registry_updated'),
+    botId: Id,
+    executionMode: z.enum(['server', 'local']).optional(),
+    executorKind: z.enum(['dsh-builtin', 'local-cli', 'acp', 'external-mcp', 'custom']).optional(),
+    executorEngine: BotExecutorEngineSchema.optional(),
+    hostDeviceId: Id.nullable().optional(),
+    at: z.number().int().optional(),
+  }),
+  /** Runtime capability loss tripped or cleared a Bot's circuit breaker: clients show/clear breaker banner immediately. */
+  looseObject({
+    type: z.literal('bot_circuit_breaker'),
+    botId: Id,
+    open: z.boolean(),
+    code: z.string().max(64).optional(),
+    reason: z.string().max(1_000).optional(),
+    receiptId: Id.optional(),
+    at: z.number().int().optional(),
+  }),
 ])
 export type StreamMsg = z.infer<typeof StreamMsgSchema>

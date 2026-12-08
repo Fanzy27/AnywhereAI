@@ -7,6 +7,7 @@
 import { z } from 'zod'
 import { looseObject, Id, EpochMs, JsonObject, Seq } from './common.ts'
 import { WorkingModeSchema } from './background-tasks.ts'
+import { AgentModeDeclSchema } from './commands.ts'
 
 export const PlatformSchema = z.enum(['macos', 'windows', 'linux', 'android', 'ios', 'web'])
 export const DeviceStateSchema = z.enum(['online', 'intermittent', 'offline'])
@@ -109,6 +110,12 @@ export const AgentDeclSchema = looseObject({
   role: z.string().max(300).optional(),
   /** Non-secret sign-in instruction shown when `state === 'needs_login'` (e.g. `Run cursor-agent login in terminal`). */
   loginHint: z.string().max(300).optional(),
+  /** Optional terminal command to initiate interactive CLI sign-in (e.g. `agy acp --login`). */
+  loginCommand: z.string().max(500).optional(),
+  /** Optional terminal command template to resume a session (`{{sessionId}}` placeholder). */
+  resumeCommand: z.string().max(500).optional(),
+  /** Optional static native modes declared before a session opens. */
+  defaultModes: z.array(AgentModeDeclSchema).max(32).optional(),
   capabilities: AgentCapabilitiesSchema,
   defaultPermission: z.enum(['read','write','full']).optional(),
 })

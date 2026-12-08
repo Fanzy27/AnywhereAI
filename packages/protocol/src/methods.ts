@@ -36,6 +36,7 @@ import {
 } from './commands.ts'
 import { LIMITS } from './limits.ts'
 import { EventsAfterRequestSchema, EventsAfterResponseSchema } from './recovery.ts'
+import { BotKindSchema } from './bot-registry.ts'
 
 // ── event ingestion ────────────────────────────────────────────────────────────────────────────────────────────────
 /** Every appended draft MUST carry `source` so replays after a reconnect are de-duplicated by (streamId, source.seq, source.index). */
@@ -66,6 +67,30 @@ export const SessionOpenParamsSchema = looseObject({
   modeId: z.string().min(1).max(120).optional(),
   /** Known completed turn count on the hub when reopening/resuming an existing session (seeds device turn ordinals). */
   turnCount: z.number().int().min(0).optional(),
+  /** Isolated per-Bot executor runtime binding for non-DSH (`claude` / `codex` / verified ACP dialects) Bot sessions. Never persisted in session_events. */
+  botRuntime: looseObject({
+    botId: Id,
+    botKind: BotKindSchema,
+    executorEngine: z.enum(['claude', 'codex', 'antigravity']),
+    botToken: z.string().min(1).max(512),
+    mcpPath: z.string().min(1).max(500).default('/api/v1/mcp'),
+    memoryMcpPath: z.string().min(1).max(500),
+    externalMcpServers: z.array(looseObject({
+      slug: z.string().min(1).max(100),
+      relayPath: z.string().min(1).max(500),
+    })).max(50).optional(),
+    expectedTools: z.array(z.string().min(1).max(120)).max(200),
+    expectedMemoryTools: z.array(z.string().min(1).max(120)).max(50),
+    isolated: z.literal(true).default(true),
+    strictMcp: z.literal(true).default(true),
+    systemContract: z.string().max(40_000).optional(),
+    providerAuth: looseObject({
+      apiKey: z.string().min(1).max(2_000).optional(),
+      authToken: z.string().min(1).max(2_000).optional(),
+      baseUrl: z.string().min(1).max(500).optional(),
+      model: z.string().min(1).max(200).optional(),
+    }).optional(),
+  }).optional(),
 })
 export const SessionOpenResultSchema = looseObject({ session: SessionMetaSchema, engineRef: z.string().max(500).optional() })
 
