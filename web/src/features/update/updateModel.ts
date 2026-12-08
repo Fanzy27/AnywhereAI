@@ -1,0 +1,455 @@
+/**
+ * Pure cross-platform update model, semver comparator, paced reminder cadence state machine,
+ * release-notes parser, and Electron `window.aaUpdater` bridge types.
+ * Zero React dependencies so Node tests can verify every branch deterministically.
+ */
+
+export type UpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'up-to-date'
+  | 'available'
+  | 'downloading'
+  | 'verifying'
+  | 'downloaded'
+  | 'installing'
+  | 'error'
+
+export type UpdateMode = 'in-app' | 'remind'
+
+export interface UpdateProgress {
+  percent: number
+  receivedBytes: number
+  totalBytes: number
+  bytesPerSecond: number
+  source?: string
+}
+
+export interface UpdateError {
+  code: string
+  message: string
+  detail?: string
+}
+
+export interface JustUpdatedNotice {
+  fromVersion: string
+  toVersion: string
+  completedAt: number
+}
+
+export interface ReminderState {
+  skippedVersion: string | null
+  snoozeUntil: number
+  snoozeCount: number
+  shouldPrompt: boolean
+  isSkipped?: boolean
+}
+
+export interface ServerAssetRef {
+  filename: string
+  url: string
+  size?: number
+  sha256?: string | null
+}
+
+export interface ServerReleaseManifest {
+  version: string
+  tag: string
+  releaseNotes?: string
+  releaseUrl?: string
+  migrationCount?: number | null
+  latestMigration?: string | null
+  assets?: Partial<Record<'linux-x64' | 'linux-arm64', ServerAssetRef>>
+  upgradeScript?: ServerAssetRef | null
+}
+
+export interface UpdaterState {
+  phase: UpdatePhase
+  currentVersion: string
+  platform: string
+  arch: string
+  platformKey: string
+  mode: UpdateMode
+  canInstallInApp: boolean
+  inAppUnavailableReason: string | null
+  latestVersion: string | null
+  tag: string | null
+  publishedAt: string | null
+  releaseNotes: string
+  releaseUrl: string
+  downloadUrl: string | null
+  downloadFilename: string | null
+  downloadSize: number
+  downloadSha256: string | null
+  checkedAt: number | null
+  progress: UpdateProgress | null
+  error: UpdateError | null
+  justUpdated: JustUpdatedNotice | null
+  reminder: ReminderState
+  serverManifest: ServerReleaseManifest | null
+}
+
+export interface ServerUpgradeContext {
+  mode: 'local' | 'remote' | null
+  connected: boolean
+  serverUrl: string | null
+  managedServer: {
+    authMode?: 'alias' | 'keyFile' | 'keyPaste' | 'password'
+    sshAlias?: string
+    host?: string
+    user?: string
+    port?: number
+    keyPath?: string
+    url?: string
+  } | null
+  sshHosts: Array<{ alias: string; hostName: string; user?: string; port?: number; identityFile?: string }>
+  sshKeys: string[]
+  latestServerRelease: ServerReleaseManifest | null
+  latestVersion: string | null
+  upgrading: boolean
+}
+
+export interface ServerInspectResult {
+  ok: true
+  target: string
+  installed: boolean
+  os: string
+  arch: string
+  serverArch: 'linux-x64' | 'linux-arm64'
+  serviceManager: 'systemd' | 'supervisor'
+  currentVersion: string | null
+  latestVersion: string | null
+  tag: string | null
+  releaseNotes: string
+  releaseUrl: string
+  updateAvailable: boolean
+  alreadyUpToDate: boolean
+  dbMode: 'embedded' | 'external' | 'none'
+  diskFreeMb: number
+  pgDataMb: number
+  activeSessionsCount: number
+  backupCount: number
+  coreStatus: string
+  chiefStatus: string
+  hasChief: boolean
+  healthOk: boolean
+  currentMigrations: number
+  targetMigrationCount: number | null
+  hasNewMigrations: boolean
+  bundleAsset: ServerAssetRef | null
+}
+
+export interface ServerUpgradeProgressEvent {
+  phase: 'preflight' | 'download' | 'backup' | 'switch' | 'verify' | 'rollback' | 'done' | 'error' | 'log'
+  percent: number
+  message: string
+}
+
+export interface ServerUpgradeResult {
+  ok: boolean
+  fromVersion?: string
+  toVersion?: string
+  backedUp?: boolean
+  backupPath?: string
+  dbMode?: string
+  hasMigrations?: boolean
+  newMigrationsCount?: number
+  serviceManager?: string
+  chiefStatus?: string
+  code?: string
+  message?: string
+  detail?: string
+  rolledBack?: boolean
+  rollbackHealthy?: boolean
+  restoredVersion?: string
+  logTail?: string
+}
+
+export type UpdaterIpcResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; error: { code: string; message: string; detail?: string } }
+
+export interface ElectronUpdaterBridge {
+  getState(): Promise<UpdaterIpcResult<UpdaterState>>
+  check(opts?: { silent?: boolean; mirrorPrefix?: string }): Promise<UpdaterIpcResult<UpdaterState>>
+  download(opts?: { mirrorPrefix?: string }): Promise<UpdaterIpcResult<UpdaterState>>
+  cancelDownload(): Promise<UpdaterIpcResult<UpdaterState>>
+  installAndRestart(): Promise<UpdaterIpcResult<UpdaterState>>
+  dismissReminder(opts?: { action?: 'later' | 'skip' }): Promise<UpdaterIpcResult<UpdaterState>>
+  clearJustUpdated(): Promise<UpdaterIpcResult<UpdaterState>>
+  openDownload(opts?: { preferReleasePage?: boolean }): Promise<UpdaterIpcResult<{ opened: boolean; url: string | null }>>
+  onState(cb: (state: UpdaterState) => void): () => void
+  getServerContext(): Promise<UpdaterIpcResult<ServerUpgradeContext>>
+  inspectServer(input?: Record<string, unknown>): Promise<UpdaterIpcResult<ServerInspectResult>>
+  upgradeServer(input: Record<string, unknown>): Promise<UpdaterIpcResult<ServerUpgradeResult>>
+  cancelServerUpgrade(): Promise<UpdaterIpcResult<{ canceled: boolean }>>
+  onServerProgress(cb: (ev: ServerUpgradeProgressEvent) => void): () => void
+}
+
+declare global {
+  interface Window {
+    aaUpdater?: ElectronUpdaterBridge
+  }
+}
+
+export const GITHUB_REPO = 'Fanzy27/AnywhereAI'
+export const DEFAULT_RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`
+export const DEFAULT_MANIFEST_URL = `https://github.com/${GITHUB_REPO}/releases/latest/download/update-manifest.json`
+export const DEFAULT_GH_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`
+export const DEFAULT_MIRROR_FALLBACKS = ['https://ghfast.top/', 'https://gh-proxy.com/'] as const
+
+/** Rhythmic, non-nagging backoff cadence for remind-only platforms: 24h → 72h → 7d. */
+export const REMINDER_BACKOFF_MS = [
+  24 * 60 * 60 * 1000,
+  72 * 60 * 60 * 1000,
+  7 * 24 * 60 * 60 * 1000,
+] as const
+
+export interface ReminderPrefs {
+  skippedVersion?: string | null
+  snoozeUntil?: number
+  snoozeCount?: number
+  lastSnoozedVersion?: string | null
+}
+
+export interface ParsedSemver {
+  major: number
+  minor: number
+  patch: number
+  prerelease: Array<number | string>
+  raw: string
+}
+
+export function parseSemver(raw: string | null | undefined): ParsedSemver | null {
+  const s = String(raw ?? '').trim().replace(/^v/i, '')
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(s)
+  if (!m) return null
+  const prerelease = m[4]
+    ? m[4].split('.').map((p) => (/^\d+$/.test(p) ? Number(p) : p))
+    : []
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    prerelease,
+    raw: `${Number(m[1])}.${Number(m[2])}.${Number(m[3])}${m[4] ? '-' + m[4] : ''}`,
+  }
+}
+
+export function compareSemver(aRaw: string | null | undefined, bRaw: string | null | undefined): number {
+  const a = parseSemver(aRaw)
+  const b = parseSemver(bRaw)
+  if (!a || !b) return 0
+  if (a.major !== b.major) return a.major > b.major ? 1 : -1
+  if (a.minor !== b.minor) return a.minor > b.minor ? 1 : -1
+  if (a.patch !== b.patch) return a.patch > b.patch ? 1 : -1
+  if (a.prerelease.length === 0 && b.prerelease.length === 0) return 0
+  if (a.prerelease.length === 0) return 1
+  if (b.prerelease.length === 0) return -1
+  const len = Math.max(a.prerelease.length, b.prerelease.length)
+  for (let i = 0; i < len; i++) {
+    const ai = a.prerelease[i]
+    const bi = b.prerelease[i]
+    if (ai === undefined) return -1
+    if (bi === undefined) return 1
+    if (ai === bi) continue
+    const aNum = typeof ai === 'number'
+    const bNum = typeof bi === 'number'
+    if (aNum && bNum) return ai > bi ? 1 : -1
+    if (aNum !== bNum) return aNum ? -1 : 1
+    return String(ai).localeCompare(String(bi)) > 0 ? 1 : -1
+  }
+  return 0
+}
+
+export function isNewerVersion(candidate: string | null | undefined, current: string | null | undefined): boolean {
+  const c = parseSemver(candidate)
+  const cur = parseSemver(current)
+  if (!c || !cur) return false
+  return compareSemver(c.raw, cur.raw) > 0
+}
+
+export function evaluateReminderCadence(
+  prefs: ReminderPrefs | null | undefined,
+  latestVersion: string | null | undefined,
+  currentVersion: string | null | undefined,
+  nowMs = Date.now(),
+): ReminderState {
+  const skippedVersion = typeof prefs?.skippedVersion === 'string' && prefs.skippedVersion ? prefs.skippedVersion : null
+  const snoozeUntil = typeof prefs?.snoozeUntil === 'number' && Number.isFinite(prefs.snoozeUntil) ? prefs.snoozeUntil : 0
+  const snoozeCount = typeof prefs?.snoozeCount === 'number' && Number.isFinite(prefs.snoozeCount) ? Math.max(0, Math.floor(prefs.snoozeCount)) : 0
+
+  if (!latestVersion || !isNewerVersion(latestVersion, currentVersion)) {
+    return { skippedVersion, snoozeUntil: 0, snoozeCount: 0, shouldPrompt: false, isSkipped: false }
+  }
+  const isSkipped = Boolean(skippedVersion && compareSemver(latestVersion, skippedVersion) <= 0)
+  if (isSkipped) {
+    return { skippedVersion, snoozeUntil, snoozeCount, shouldPrompt: false, isSkipped: true }
+  }
+  return {
+    skippedVersion,
+    snoozeUntil,
+    snoozeCount,
+    shouldPrompt: snoozeUntil <= nowMs,
+    isSkipped: false,
+  }
+}
+
+export function nextSnoozePrefs(
+  prev: ReminderPrefs | null | undefined,
+  action: 'later' | 'skip',
+  latestVersion: string | null | undefined,
+  nowMs = Date.now(),
+): ReminderPrefs {
+  const base = prev ?? {}
+  if (action === 'skip' && latestVersion) {
+    return { ...base, skippedVersion: latestVersion, snoozeUntil: 0 }
+  }
+  const sameVersion = base.lastSnoozedVersion === latestVersion
+  const count = sameVersion ? (Number(base.snoozeCount) || 0) + 1 : 1
+  const idx = Math.min(count - 1, REMINDER_BACKOFF_MS.length - 1)
+  return {
+    ...base,
+    snoozeCount: count,
+    snoozeUntil: nowMs + REMINDER_BACKOFF_MS[idx]!,
+    lastSnoozedVersion: latestVersion ?? base.lastSnoozedVersion ?? null,
+  }
+}
+
+export interface NormalizedClientRelease {
+  version: string
+  tag: string
+  publishedAt: string | null
+  releaseNotes: string
+  releaseUrl: string
+  downloadUrl: string
+  downloadFilename: string | null
+  downloadSize: number
+}
+
+export function extractReleaseNotes(markdown: string, maxChars = 8_000): string {
+  const raw = String(markdown || '').replace(/\r\n/g, '\n').trim()
+  if (!raw) return ''
+  const cutRe = /\n---\s*\n+###\s+(?:Downloads|安装包下载|1-Line)/i
+  const m = cutRe.exec(raw)
+  const trimmed = (m ? raw.slice(0, m.index) : raw).trim()
+  return trimmed.length > maxChars ? `${trimmed.slice(0, maxChars).trimEnd()}\n…` : trimmed
+}
+
+export function normalizeClientRelease(raw: unknown, platformKey: string): NormalizedClientRelease | null {
+  if (!raw || typeof raw !== 'object') return null
+  const obj = raw as Record<string, unknown>
+
+  // Format 1: update-manifest.json
+  if (obj.schemaVersion === 1 && typeof obj.version === 'string' && obj.platforms && typeof obj.platforms === 'object') {
+    const parsed = parseSemver(obj.version)
+    if (!parsed) return null
+    const platforms = obj.platforms as Record<string, Record<string, unknown> | undefined>
+    const asset = platforms[platformKey]
+    const releaseUrl = typeof obj.releaseUrl === 'string' && obj.releaseUrl ? obj.releaseUrl : DEFAULT_RELEASES_PAGE_URL
+    const downloadUrl = typeof asset?.url === 'string' && asset.url ? asset.url : releaseUrl
+    return {
+      version: parsed.raw,
+      tag: typeof obj.tag === 'string' && obj.tag ? obj.tag : `v${parsed.raw}`,
+      publishedAt: typeof obj.publishedAt === 'string' ? obj.publishedAt : null,
+      releaseNotes: extractReleaseNotes(typeof obj.releaseNotes === 'string' ? obj.releaseNotes : ''),
+      releaseUrl,
+      downloadUrl,
+      downloadFilename: typeof asset?.filename === 'string' ? asset.filename : null,
+      downloadSize: typeof asset?.size === 'number' ? asset.size : 0,
+    }
+  }
+
+  // Format 2: GitHub Releases API JSON
+  if (typeof obj.tag_name === 'string' && Array.isArray(obj.assets)) {
+    const parsed = parseSemver(obj.tag_name)
+    if (!parsed) return null
+    const releaseUrl = typeof obj.html_url === 'string' && obj.html_url ? obj.html_url : DEFAULT_RELEASES_PAGE_URL
+    const assets = obj.assets as Array<{ name?: string; browser_download_url?: string; size?: number }>
+    const wantedName =
+      platformKey === 'android'
+        ? 'AnywhereAI-android.apk'
+        : platformKey === 'win32-x64'
+          ? 'AnywhereAI-win-x64.exe'
+          : platformKey === 'linux-x64-deb'
+            ? 'AnywhereAI-linux-x64.deb'
+            : null
+    const matched = wantedName ? assets.find((a) => a?.name === wantedName && typeof a.browser_download_url === 'string') : undefined
+    return {
+      version: parsed.raw,
+      tag: obj.tag_name,
+      publishedAt: typeof obj.published_at === 'string' ? obj.published_at : null,
+      releaseNotes: extractReleaseNotes(typeof obj.body === 'string' ? obj.body : ''),
+      releaseUrl,
+      downloadUrl: matched?.browser_download_url || releaseUrl,
+      downloadFilename: matched?.name || null,
+      downloadSize: typeof matched?.size === 'number' ? matched.size : 0,
+    }
+  }
+
+  return null
+}
+
+export type ReleaseNoteBlock =
+  | { kind: 'heading'; text: string }
+  | { kind: 'bullet'; lead?: string; text: string }
+  | { kind: 'paragraph'; text: string }
+
+/** Safe, dependency-free release-notes markdown parser (zero HTML injection). */
+export function parseReleaseNotesBlocks(markdown: string): ReleaseNoteBlock[] {
+  const lines = String(markdown || '').replace(/\r\n/g, '\n').split('\n')
+  const blocks: ReleaseNoteBlock[] = []
+  for (const rawLine of lines) {
+    const line = rawLine.trim()
+    if (!line || /^---+$/.test(line)) continue
+    // Strip markdown links `[label](url)` -> `label` cleanly
+    const cleanText = (s: string) =>
+      s
+        .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '$1')
+        .replace(/`([^`]+)`/g, '$1')
+        .replace(/\*\*([^*]+)\*\*/g, '$1')
+        .trim()
+    const h = /^#{1,4}\s+(.+)$/.exec(line)
+    if (h) {
+      const txt = cleanText(h[1]!)
+      if (txt) blocks.push({ kind: 'heading', text: txt })
+      continue
+    }
+    const b = /^[-*]\s+(.+)$/.exec(line)
+    if (b) {
+      const rawItem = b[1]!.trim()
+      const boldLead = /^\*\*([^*]+)\*\*\s*[:：—-]*\s*(.*)$/.exec(rawItem)
+      if (boldLead && boldLead[1]) {
+        blocks.push({ kind: 'bullet', lead: cleanText(boldLead[1]), text: cleanText(boldLead[2] || '') })
+      } else {
+        blocks.push({ kind: 'bullet', text: cleanText(rawItem) })
+      }
+      continue
+    }
+    const p = cleanText(line)
+    if (p) blocks.push({ kind: 'paragraph', text: p })
+  }
+  return blocks
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${Math.round(bytes)} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+export function formatSpeed(bytesPerSecond: number): string {
+  if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return ''
+  return `${formatBytes(bytesPerSecond)}/s`
+}
+
+export function hasVisibleUpdateBadge(st: Pick<UpdaterState, 'phase' | 'latestVersion' | 'currentVersion'>): boolean {
+  if (st.phase === 'downloading' || st.phase === 'verifying' || st.phase === 'downloaded' || st.phase === 'installing') {
+    return true
+  }
+  if (st.phase === 'available' || st.phase === 'error') {
+    return Boolean(st.latestVersion && isNewerVersion(st.latestVersion, st.currentVersion))
+  }
+  return false
+}

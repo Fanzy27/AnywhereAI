@@ -160,9 +160,9 @@ jobs:
             node scripts/dist.mjs --mac --${{ matrix.arch }} --unsigned --skip-web
           fi
           if [ "$HAS_NOTARY_CREDS" = "true" ]; then
-            node scripts/verify-package.mjs --arch ${{ matrix.arch }} --require-dmg --require-stapled
+            node scripts/verify-package.mjs --arch ${{ matrix.arch }} --require-dmg --require-zip --require-stapled
           else
-            node scripts/verify-package.mjs --arch ${{ matrix.arch }} --require-dmg
+            node scripts/verify-package.mjs --arch ${{ matrix.arch }} --require-dmg --require-zip
           fi
           mkdir -p ../release-artifacts
           DMGS=(dist/*.dmg)
@@ -172,6 +172,13 @@ jobs:
           fi
           OUT_DMG="../release-artifacts/AnywhereAI-mac-${{ matrix.arch }}.dmg"
           cp "${DMGS[0]}" "$OUT_DMG"
+          ZIPS=(dist/*.zip)
+          if [ "${#ZIPS[@]}" -eq 0 ]; then
+            echo "No .zip update archive produced in desktop/dist" >&2
+            exit 1
+          fi
+          OUT_ZIP="../release-artifacts/AnywhereAI-mac-${{ matrix.arch }}.zip"
+          cp "${ZIPS[0]}" "$OUT_ZIP"
 
           # Sign, notarize, and staple the .dmg container itself when signed + credentials available
           if [ -n "${CSC_LINK:-}" ]; then
@@ -243,11 +250,13 @@ jobs:
             fi
           fi
 
-      - name: Upload macOS artifact
+      - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
           name: desktop-mac-${{ matrix.arch }}
-          path: release-artifacts/AnywhereAI-mac-${{ matrix.arch }}.dmg
+          path: |
+            release-artifacts/AnywhereAI-mac-${{ matrix.arch }}.dmg
+            release-artifacts/AnywhereAI-mac-${{ matrix.arch }}.zip
 
   desktop-win:
     name: Desktop Windows (x64)
@@ -596,7 +605,7 @@ jobs:
           path: collected
           merge-multiple: true
 
-      - name: Assemble installer script and checksums
+      - name: Assemble installer scripts, update manifest, and checksums
         shell: bash
         run: |
           set -euo pipefail
@@ -604,13 +613,22 @@ jobs:
           mkdir -p collected
           cp ops/install-server.sh collected/install-server.sh
           chmod +x collected/install-server.sh
+          cp ops/upgrade-server.sh collected/upgrade-server.sh
+          chmod +x collected/upgrade-server.sh
           # Provide legacy alias aa-core.tgz pointing at linux-x64 unified server bundle for older desktop builds
           if [ -f collected/anywhereai-server-linux-x64.tar.gz ]; then
             cp collected/anywhereai-server-linux-x64.tar.gz collected/aa-core.tgz
           fi
+          node ops/build-update-manifest.mjs \
+            --dir collected \
+            --tag "${{ steps.tag.outputs.tag }}" \
+            --repo "${{ github.repository }}" \
+            --notes ops/release-notes.md \
+            --migrations server/core/migrations \
+            --out collected/update-manifest.json
           (
             cd collected
-            FILES=(AnywhereAI-* anywhereai-server-*.tar.gz install-server.sh)
+            FILES=(AnywhereAI-* anywhereai-server-*.tar.gz install-server.sh upgrade-server.sh update-manifest.json)
             if [ "${#FILES[@]}" -gt 0 ]; then
               sha256sum "${FILES[@]}" > SHA256SUMS.txt
             fi

@@ -16,6 +16,18 @@ const DEFAULT_SERVER_INSTALLER_URL =
   process.env.AA_SERVER_INSTALLER_URL ||
   `${RELEASE_BASE_URL}/install-server.sh`;
 
+const DEFAULT_SERVER_UPGRADER_URL =
+  process.env.AA_SERVER_UPGRADER_URL ||
+  `${RELEASE_BASE_URL}/upgrade-server.sh`;
+
+const DEFAULT_UPDATE_MANIFEST_URL =
+  process.env.AA_UPDATE_FEED_URL ||
+  `${RELEASE_BASE_URL}/update-manifest.json`;
+
+const DEFAULT_GITHUB_RELEASES_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
+const DEFAULT_RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
+const DEFAULT_IOS_TESTFLIGHT_URL = (process.env.AA_IOS_TESTFLIGHT_URL || "").trim();
+
 // Empty by default when passed to install-server.sh so the installer auto-selects linux-x64 vs linux-arm64
 // based on the target server's `uname -m`. Explicit AA_SERVER_BUNDLE_URL overrides auto-detection.
 const DEFAULT_SERVER_BUNDLE_URL =
@@ -39,13 +51,51 @@ function normalizeMirrorPrefix(raw) {
   return s.endsWith("/") ? s : `${s}/`;
 }
 
+/**
+ * Build ordered candidate download URLs for GitHub release assets, placing any explicit
+ * mirror first, then direct GitHub, then built-in fallback mirrors (non-GitHub URLs stay as-is).
+ */
+function buildMirrorCandidateUrls(rawUrl, opts = {}) {
+  const url = String(rawUrl ?? "").trim();
+  if (!url) return [];
+  const isGithubDownload =
+    /^https:\/\/(?:github\.com|raw\.githubusercontent\.com|objects\.githubusercontent\.com)\//i.test(
+      url,
+    );
+  if (!isGithubDownload) return [url];
+
+  const explicit = normalizeMirrorPrefix(opts.mirrorPrefix ?? DEFAULT_MIRROR_PREFIX);
+  const fallbacks = (Array.isArray(opts.mirrorFallbacks) ? opts.mirrorFallbacks : DEFAULT_MIRROR_FALLBACKS)
+    .map(normalizeMirrorPrefix)
+    .filter(Boolean);
+
+  const out = [];
+  const push = (u) => {
+    if (u && !out.includes(u)) out.push(u);
+  };
+  if (explicit) {
+    push(`${explicit}${url}`);
+    push(url);
+  } else {
+    push(url);
+    for (const m of fallbacks) push(`${m}${url}`);
+  }
+  return out;
+}
+
 module.exports = {
   GITHUB_REPO,
   RELEASE_TAG,
   RELEASE_BASE_URL,
   DEFAULT_SERVER_INSTALLER_URL,
+  DEFAULT_SERVER_UPGRADER_URL,
   DEFAULT_SERVER_BUNDLE_URL,
+  DEFAULT_UPDATE_MANIFEST_URL,
+  DEFAULT_GITHUB_RELEASES_API_URL,
+  DEFAULT_RELEASES_PAGE_URL,
+  DEFAULT_IOS_TESTFLIGHT_URL,
   DEFAULT_MIRROR_PREFIX,
   DEFAULT_MIRROR_FALLBACKS,
   normalizeMirrorPrefix,
+  buildMirrorCandidateUrls,
 };

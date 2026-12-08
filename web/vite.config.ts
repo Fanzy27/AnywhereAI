@@ -10,6 +10,14 @@ import { createScopePdfjsCssPlugin } from './scripts/pdfjs-css-scope'
 // proxy: opt-in (AA_HUB_PROXY=http://127.0.0.1:8787) so the browser talks to the hub same-origin in dev (the hub sets no CORS headers). Default: none.
 const hub = process.env.AA_HUB_PROXY
 const rootDir = fileURLToPath(new URL('.', import.meta.url))
+const appVersion = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf8')) as { version?: string }
+    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.1.2'
+  } catch {
+    return '0.1.2'
+  }
+})()
 const pdfjsRoot = resolve(rootDir, 'node_modules/pdfjs-dist')
 const PDFJS_ASSET_DIRS = ['cmaps', 'standard_fonts', 'wasm'] as const
 
@@ -64,6 +72,9 @@ function pdfjsAssetsPlugin(): Plugin {
 
 export default defineConfig({
   base: './',
+  define: {
+    __AA_APP_VERSION__: JSON.stringify(appVersion),
+  },
   plugins: [react(), pdfjsAssetsPlugin()],
   css: { postcss: { plugins: [createScopePdfjsCssPlugin()] } },
   resolve: { alias: { zod: fileURLToPath(new URL('./node_modules/zod', import.meta.url)) } },

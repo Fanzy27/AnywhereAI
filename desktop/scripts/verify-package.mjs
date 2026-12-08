@@ -93,6 +93,7 @@ export function verifyMacPackage(opts = {}) {
   const desktopDir = opts.desktopDir ?? fileURLToPath(new URL("../", import.meta.url));
   const distDir = opts.distDir ?? join(desktopDir, "dist");
   const requireDmg = opts.requireDmg === true;
+  const requireZip = opts.requireZip === true;
   const requireStapled = opts.requireStapled === true;
   const skipIconutil = opts.skipIconutil === true;
   const skipCodesign = opts.skipCodesign === true;
@@ -331,6 +332,37 @@ export function verifyMacPackage(opts = {}) {
     check("macOS .dmg artifact verified", dmgOk, dmgDetail);
   }
 
+  // 8. Verify .zip update archive if built (or required)
+  const zipCandidates = existsSync(distDir)
+    ? readdirSync(distDir)
+        .filter((f) => f.endsWith(".zip"))
+        .filter((f) => (arch === "arm64" ? f.includes("arm64") : !f.includes("arm64") || f.includes("x64")))
+        .sort((a, b) => {
+          const aVer = expectedVersion && a.includes(expectedVersion) ? 1 : 0;
+          const bVer = expectedVersion && b.includes(expectedVersion) ? 1 : 0;
+          return bVer - aVer || a.localeCompare(b);
+        })
+    : [];
+  if (zipCandidates.length > 0 || requireZip) {
+    const zipPath = zipCandidates[0] ? join(distDir, zipCandidates[0]) : join(distDir, `AnywhereAI-*-${arch}-mac.zip`);
+    let zipOk = false;
+    let zipDetail = "missing";
+    if (zipCandidates[0] && existsSync(zipPath) && statSync(zipPath).size > 0) {
+      try {
+        const listing = execFileSync("unzip", ["-l", zipPath], { encoding: "utf8", stdio: "pipe" });
+        if (listing.includes("AnywhereAI.app/Contents/Info.plist")) {
+          zipOk = true;
+          zipDetail = `${zipCandidates[0]} (${statSync(zipPath).size} bytes)`;
+        } else {
+          zipDetail = `${zipCandidates[0]} missing AnywhereAI.app/Contents/Info.plist`;
+        }
+      } catch (err) {
+        zipDetail = `unzip -l failed: ${err.stderr?.toString?.() || err.message}`;
+      }
+    }
+    check("macOS .zip update archive verified", zipOk, zipDetail);
+  }
+
   const ok = checks.every((c) => c.ok);
   return { ok, checks, arch, appPath };
 }
@@ -342,6 +374,7 @@ if (isDirectRun) {
   const argv = process.argv.slice(2);
   let arch = null;
   let requireDmg = false;
+  let requireZip = false;
   let requireStapled = false;
   let skipCodesign = false;
   for (let i = 0; i < argv.length; i++) {
@@ -351,13 +384,15 @@ if (isDirectRun) {
       arch = argv[i].slice("--arch=".length);
     } else if (argv[i] === "--require-dmg") {
       requireDmg = true;
+    } else if (argv[i] === "--require-zip") {
+      requireZip = true;
     } else if (argv[i] === "--require-stapled") {
       requireStapled = true;
     } else if (argv[i] === "--skip-codesign") {
       skipCodesign = true;
     }
   }
-  const result = verifyMacPackage({ arch, requireDmg, requireStapled, skipCodesign });
+  const result = verifyMacPackage({ arch, requireDmg, requireZip, requireStapled, skipCodesign });
   const passed = result.checks.filter((c) => c.ok).length;
   console.log(`\n${passed}/${result.checks.length} package checks passed`);
   process.exit(result.ok ? 0 : 1);

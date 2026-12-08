@@ -269,3 +269,30 @@ contextBridge.exposeInMainWorld('aaTray', {
   onState: (cb) => sub('aa:tray:state', cb),
   onCommand: (cb) => sub('aa:tray:command', cb),
 })
+
+// In-app Desktop Updater & Desktop-driven Server Auto-Upgrade bridge (strict allow-list, main-window origin only).
+contextBridge.exposeInMainWorld('aaUpdater', {
+  getState: () => call('aa:updater:state'),
+  check: (opts) => call('aa:updater:check', opts && typeof opts === 'object' ? {
+    silent: Boolean(opts.silent),
+    ...(typeof opts.mirrorPrefix === 'string' ? { mirrorPrefix: opts.mirrorPrefix.slice(0, 512) } : {}),
+  } : {}),
+  download: (opts) => call('aa:updater:download', opts && typeof opts === 'object' ? {
+    ...(typeof opts.mirrorPrefix === 'string' ? { mirrorPrefix: opts.mirrorPrefix.slice(0, 512) } : {}),
+  } : {}),
+  cancelDownload: () => call('aa:updater:cancel-download'),
+  installAndRestart: () => call('aa:updater:install'),
+  dismissReminder: (opts) => call('aa:updater:dismiss-reminder', opts && typeof opts === 'object' ? {
+    action: opts.action === 'skip' ? 'skip' : 'later',
+  } : { action: 'later' }),
+  clearJustUpdated: () => call('aa:updater:clear-just-updated'),
+  openDownload: (opts) => call('aa:updater:open-download', opts && typeof opts === 'object' ? {
+    preferReleasePage: Boolean(opts.preferReleasePage),
+  } : {}),
+  onState: (cb) => sub('aa:updater:state-changed', cb),
+  getServerContext: () => call('aa:updater:server-context'),
+  inspectServer: (input) => call('aa:updater:server-inspect', input && typeof input === 'object' ? input : {}),
+  upgradeServer: (input) => call('aa:updater:server-upgrade', input && typeof input === 'object' ? input : {}),
+  cancelServerUpgrade: () => call('aa:updater:server-cancel'),
+  onServerProgress: (cb) => sub('aa:updater:server-progress', cb),
+})
