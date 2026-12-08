@@ -1,7 +1,7 @@
 {
   "name": "anywhereai-desktop",
   "productName": "AnywhereAI",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "license": "Apache-2.0",
   "description": "AnywhereAI desktop shell (Electron) for macOS, Windows and Linux",
@@ -66,12 +66,17 @@
       {
         "from": "runtime",
         "to": "runtime"
+      },
+      {
+        "from": "../ops/upgrade-server.sh",
+        "to": "ops/upgrade-server.sh"
       }
     ],
     "mac": {
       "category": "public.app-category.productivity",
       "target": [
-        "dmg"
+        "dmg",
+        "zip"
       ],
       "sign": "scripts/sign-mac.cjs",
       "hardenedRuntime": true,
