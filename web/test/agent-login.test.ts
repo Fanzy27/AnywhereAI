@@ -30,11 +30,15 @@ test('mapAgent propagates needsLogin & loginHint cleanly and clears needsLogin w
     name: 'Cursor Agent',
     state: 'needs_login',
     loginHint: 'Run `cursor-agent login` in terminal',
+    loginCommand: 'cursor-agent login',
+    resumeCommand: 'cursor-agent --resume {{sessionId}}',
     engine: { runtime: 'acp:cursor', version: '2026.12.01' },
   })
   assert.equal(needsLogin.state, 'blocked')
   assert.equal(needsLogin.needsLogin, true)
   assert.equal(needsLogin.loginHint, 'Run `cursor-agent login` in terminal')
+  assert.equal(needsLogin.loginCommand, 'cursor-agent login')
+  assert.equal(needsLogin.resumeCommand, 'cursor-agent --resume {{sessionId}}')
 
   const ready = mapAgent({
     id: 'cursor',
@@ -116,4 +120,40 @@ test('buildLoginTerminalCommand generates accurate commands and interaction mode
     command: null,
     mode: 'cli_prompt',
   })
+  // Node/profile-declared loginCommand & resumeCommand take precedence (supports coexisting multi-version profiles)
+  assert.deepEqual(
+    buildLoginTerminalCommand('dev_1:antigravity-canary', 'acp:antigravity-canary', 'hint', '/opt/agy-canary/agy acp --login'),
+    {
+      agent: 'antigravity-canary',
+      command: '/opt/agy-canary/agy acp --login',
+      mode: 'browser_oauth',
+    },
+  )
+  assert.deepEqual(
+    buildResumeTerminalCommand({
+      agentId: 'dev_1:antigravity-canary',
+      agentName: 'Antigravity Canary',
+      engineRef: 'conv-123',
+      cwd: '/srv/repo',
+      resumeCommand: '/opt/agy-canary/agy --conversation {{sessionId}}',
+    }),
+    {
+      agent: 'antigravity-canary',
+      command: "cd '/srv/repo' && /opt/agy-canary/agy --conversation 'conv-123'",
+      label: 'Resume in Antigravity Canary',
+    },
+  )
+  assert.deepEqual(
+    buildResumeTerminalCommand({
+      agentId: 'dev_1:antigravity-canary',
+      agentName: 'Antigravity Canary',
+      cwd: '/srv/repo',
+      resumeCommand: '/opt/agy-canary/agy --conversation {{sessionId}}',
+    }),
+    {
+      agent: 'antigravity-canary',
+      command: "cd '/srv/repo' && /opt/agy-canary/agy",
+      label: 'Open Antigravity Canary',
+    },
+  )
 })

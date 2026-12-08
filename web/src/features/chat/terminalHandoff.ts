@@ -11,6 +11,10 @@ export interface TerminalHandoffInput {
   engineRef?: string | null
   /** Session working directory. */
   cwd?: string | null
+  /** Optional node-declared resume command template (supports `{{sessionId}}` placeholder). */
+  resumeCommand?: string | null
+  /** Optional display name used in the button label when rendering a profile-declared resume command. */
+  agentName?: string | null
 }
 
 export interface TerminalHandoffSpec {
@@ -45,6 +49,26 @@ export function buildResumeTerminalCommand(input: TerminalHandoffInput): Termina
   if (!agent || agent === 'dsh') return null
   const ref = input.engineRef?.trim() || undefined
   const cwd = input.cwd?.trim() || undefined
+
+  const customResume = input.resumeCommand?.trim()
+  if (customResume && !/[\r\n\0]/.test(customResume)) {
+    const hasPlaceholder = customResume.includes('{{sessionId}}')
+    let cliCmd: string
+    if (hasPlaceholder) {
+      if (ref) {
+        cliCmd = customResume.replaceAll('{{sessionId}}', shellQuote(ref))
+      } else {
+        // Without a session id, drop the resume flag/placeholder and launch the base CLI binary.
+        cliCmd = customResume.split(/\s+/)[0] || customResume
+      }
+    } else {
+      cliCmd = customResume
+    }
+    const displayName = input.agentName?.trim() || agent
+    const label = ref && hasPlaceholder ? `Resume in ${displayName}` : `Open ${displayName}`
+    const command = cwd ? `cd ${shellQuotePath(cwd)} && ${cliCmd}` : cliCmd
+    return { label, command, agent }
+  }
 
   let cliCmd: string | null = null
   let label = ''
@@ -164,10 +188,17 @@ export function buildLoginTerminalCommand(
   agentId: string,
   runtime?: string | null,
   loginHint?: string | null,
+  loginCommand?: string | null,
 ): TerminalLoginSpec {
   const fromId = normalizeAgentId(agentId)
   const fromRt = runtime ? normalizeAgentId(runtime.startsWith('acp:') ? runtime.slice(4) : runtime) : ''
   const key = fromId || fromRt
+
+  const declared = loginCommand?.trim()
+  if (declared && !/[\r\n\0]/.test(declared)) {
+    const mode: TerminalLoginSpec['mode'] = /--login|\blogin\b/i.test(declared) ? 'browser_oauth' : 'cli_prompt'
+    return { agent: key || 'agent', command: declared, mode }
+  }
 
   const resolve = (id: string): TerminalLoginSpec | null => {
     switch (id) {

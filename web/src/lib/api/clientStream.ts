@@ -99,12 +99,37 @@ export type AgentPreferencesUpdatedEvent = {
   at?: number
 }
 
+export type BotStreamEvent =
+  | {
+      type: 'bot_registry_updated'
+      botId: string
+      executionMode?: 'server' | 'local'
+      executorKind?: 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp' | 'custom'
+      executorEngine?: 'dsh' | 'claude' | 'codex' | 'antigravity' | 'external' | 'other'
+      capabilityStatus?: string
+      action?: string
+      at?: number
+    }
+  | {
+      type: 'bot_circuit_breaker'
+      botId: string
+      open: boolean
+      code?: string
+      reason?: string
+      receiptId?: string
+      missingTools?: string[]
+      missingMemoryTools?: string[]
+      mcpServerErrors?: string[]
+      at?: number
+    }
+
 type FrameListener = (frame: ClientFrame) => void
 type StateListener = (state: ClientStreamState, info: ClientStreamInfo) => void
 type PresenceListener = (frame: DevicePresenceFrame) => void
 type McpChangedListener = (ev: McpChangedEvent) => void
 type ProjectListener = (ev: ProjectStreamEvent) => void
 type AgentPreferencesListener = (ev: AgentPreferencesUpdatedEvent) => void
+type BotStreamListener = (ev: BotStreamEvent) => void
 export type ResetListener = (seq?: number) => void
 
 const FRAME_TYPES = [
@@ -121,6 +146,8 @@ const FRAME_TYPES = [
   'project_archived',
   'project_status_updated',
   'agent_preferences_updated',
+  'bot_registry_updated',
+  'bot_circuit_breaker',
   'closing',
 ] as const
 const CONNECT_TIMEOUT_MS = 12_000
@@ -207,6 +234,7 @@ export class ClientEventStream {
   private readonly mcpListeners = new Set<McpChangedListener>()
   private readonly projectListeners = new Set<ProjectListener>()
   private readonly agentPrefListeners = new Set<AgentPreferencesListener>()
+  private readonly botListeners = new Set<BotStreamListener>()
   private readonly resetListeners = new Set<ResetListener>()
   private readonly waiters: (() => void)[] = []
   private readonly openSse: typeof openFetchSse
@@ -579,6 +607,8 @@ export class ClientEventStream {
   subscribeProjects(fn: ProjectListener): () => void { this.projectListeners.add(fn); return () => { this.projectListeners.delete(fn) } }
   /** The hub says an agent's persisted session defaults (permission / mode / model / effort) changed. */
   subscribeAgentPreferences(fn: AgentPreferencesListener): () => void { this.agentPrefListeners.add(fn); return () => { this.agentPrefListeners.delete(fn) } }
+  /** The hub says a Bot's executor registry entry or runtime circuit breaker state changed. */
+  subscribeBots(fn: BotStreamListener): () => void { this.botListeners.add(fn); return () => { this.botListeners.delete(fn) } }
   /** Hub-wide `reset` (no `sessionId`) or `snapshot_required` arrived; listeners should realign caches via snapshots. */
   subscribeReset(fn: ResetListener): () => void { this.resetListeners.add(fn); return () => { this.resetListeners.delete(fn) } }
   onState(fn: StateListener): () => void { this.states.add(fn); return () => { this.states.delete(fn) } }
@@ -842,6 +872,36 @@ export class ClientEventStream {
         ...(typeof msg.at === 'number' ? { at: msg.at } : {}),
       }
       for (const fn of this.agentPrefListeners) { try { fn(ev) } catch { /* isolate bad listener */ } }
+      return
+    }
+    if (msg.type === 'bot_registry_updated') {
+      const ev: BotStreamEvent = {
+        type: 'bot_registry_updated',
+        botId: msg.botId,
+        ...(msg.executionMode ? { executionMode: msg.executionMode } : {}),
+        ...(msg.executorKind ? { executorKind: msg.executorKind } : {}),
+        ...(msg.executorEngine ? { executorEngine: msg.executorEngine } : {}),
+        ...(typeof msg.capabilityStatus === 'string' ? { capabilityStatus: msg.capabilityStatus } : {}),
+        ...(typeof msg.action === 'string' ? { action: msg.action } : {}),
+        ...(typeof msg.at === 'number' ? { at: msg.at } : {}),
+      }
+      for (const fn of this.botListeners) { try { fn(ev) } catch { /* isolate bad listener */ } }
+      return
+    }
+    if (msg.type === 'bot_circuit_breaker') {
+      const ev: BotStreamEvent = {
+        type: 'bot_circuit_breaker',
+        botId: msg.botId,
+        open: msg.open,
+        ...(typeof msg.code === 'string' ? { code: msg.code } : {}),
+        ...(typeof msg.reason === 'string' ? { reason: msg.reason } : {}),
+        ...(typeof msg.receiptId === 'string' ? { receiptId: msg.receiptId } : {}),
+        ...(Array.isArray(msg.missingTools) ? { missingTools: msg.missingTools } : {}),
+        ...(Array.isArray(msg.missingMemoryTools) ? { missingMemoryTools: msg.missingMemoryTools } : {}),
+        ...(Array.isArray(msg.mcpServerErrors) ? { mcpServerErrors: msg.mcpServerErrors } : {}),
+        ...(typeof msg.at === 'number' ? { at: msg.at } : {}),
+      }
+      for (const fn of this.botListeners) { try { fn(ev) } catch { /* isolate bad listener */ } }
       return
     }
     if (msg.type === 'subscribed') return

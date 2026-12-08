@@ -60,7 +60,7 @@ export function AgentLoginModal({
   const isReady = verifiedReady || (Boolean(agent) && !agent!.needsLogin && agent!.state !== 'blocked')
 
   const loginSpec = useMemo(
-    () => (agent ? buildLoginTerminalCommand(agent.id, agent.runtime, agent.loginHint) : null),
+    () => (agent ? buildLoginTerminalCommand(agent.id, agent.runtime, agent.loginHint, agent.loginCommand) : null),
     [agent],
   )
 
