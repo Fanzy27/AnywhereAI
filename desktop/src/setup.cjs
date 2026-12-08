@@ -882,13 +882,13 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
         "- **Chief missing from top-left after connecting & configuring Model API**:",
         "  1. Check `GET http://127.0.0.1:<port>/api/v1/server/chief-model` (with `AA_ADMIN_TOKEN`) and `journalctl -u anywhereai-chief -n 40` (or `/var/log/anywhereai/chief.log`).",
         "  2. **HTTP 500 `column \"revoked\" does not exist`**: Older `v0.1.0` core bug triggered whenever any device is online. Fix: upgrade with the latest `install-server.sh` (or replace `WHERE revoked = false` with `WHERE revoked_at IS NULL` in `/opt/anywhereai/current/packages/core/dist/chief/routes.js`, restart `anywhereai-core`, and re-sync Model API from Desktop).",
-        "  3. **Expired 1-hour `AA_PAIR_CODE` (`E_PAIRING_INVALID`)**: Older installs left a 1-hour `AA_PAIR_CODE` in `/etc/anywhereai/chief.env` instead of pre-exchanging `/var/lib/anywhereai-chief/node/device-token.json`. Fix: re-run latest `install-server.sh` (auto-provisions durable `device-token.json` and strips `AA_PAIR_CODE`), or exchange a fresh device pairing code into `/var/lib/anywhereai-chief/node/device-token.json` (`anywhereai-chief:anywhereai`, `0600`) and restart `anywhereai-chief`.",
+        "  3. **Expired 1-hour `AA_PAIR_CODE` (`E_PAIRING_INVALID`)**: Older installs left a 1-hour `AA_PAIR_CODE` in `/etc/anywhereai/chief.env` instead of pre-exchanging `/var/lib/anywhereai-chief/node/device-token.json`. Fix: re-run latest `install-server.sh` (auto-provisions durable `device-token.json` and strips `AA_PAIR_CODE`), or exchange a fresh device pairing code into `/var/lib/anywhereai-chief/node/device-token.json` (`anywhereai-chief:anywhereai-chief`, `0600`) and restart `anywhereai-chief`.",
         "  4. **Chief `203/EXEC` / `EACCES` (Node under `/root/.nvm` or `/home/...`)**: `anywhereai-chief.service` uses `ProtectHome=true` and runs as `anywhereai-chief`. Fix: re-run latest `install-server.sh` (avoids `/root` & `/home` Node and installs isolated runtime under `/opt/anywhereai/runtime/`).",
-        "  5. **Chief crashes with `dsh: host preparation failed: No usable native binding found for node-addon-require-builtin-linux-*-gnu`**: Older release bundles missed glibc native `optionalDependencies` (or musl hosts lack matching `.node`). Fix: upgrade with latest `install-server.sh` (fixed bundle + isolated self-heal), OR hot-install `node-addon-require-builtin-linux-<x64|arm64>-<gnu|musl>@<ver>` inside a clean `mktemp -d` via `/opt/anywhereai/runtime/node-*/bin/npm install --ignore-scripts --no-audit --no-fund` (never run `npm install` directly inside `/opt/anywhereai/current`), copy ONLY that package into `/opt/anywhereai/current/node_modules/`, `chown -R anywhereai:anywhereai`, and restart `anywhereai-chief`.",
+        "  5. **Chief crashes with `dsh: host preparation failed: No usable native binding found for node-addon-require-builtin-linux-*-gnu`**: Older release bundles missed glibc native `optionalDependencies` (or musl hosts lack matching `.node`). Fix: upgrade with latest `install-server.sh` (fixed bundle + isolated self-heal), OR hot-install `node-addon-require-builtin-linux-<x64|arm64>-<gnu|musl>@<ver>` inside a clean `mktemp -d` via `/opt/anywhereai/runtime/node-*/bin/npm install --ignore-scripts --no-audit --no-fund` (never run `npm install` directly inside `/opt/anywhereai/current`), copy ONLY that package into `/opt/anywhereai/current/node_modules/`, `chown -R root:root && chmod -R a+rX,go-w`, and restart `anywhereai-chief`.",
         "  6. **Chief healthy in `awaiting_model` standby**: User only connected local Claude Code / Codex CLI and never saved a Model API. Tell the user to configure a Model API once in Settings › Agents so it encrypt-syncs to server Chief.",
         "- **Existing Nginx/Caddy occupying 80/443**: Never stop production services without confirmation; pass `--behind-nginx` (writes `/etc/anywhereai/nginx-anywhereai.conf`). When editing an existing Nginx config: (1) back up `nginx.conf` first; (2) NEVER edit blocks via line-by-line `#` commenting (breaks brace nesting) — do whole-block replacement or a separate `conf.d/*.conf`; (3) check & remove stale `/etc/nginx/default.d/anywhereai-acme.conf` or conflicting `location` snippets; (4) `/api/` MUST set `proxy_http_version 1.1`, `Upgrade $http_upgrade`, `Connection \"upgrade\"`, `X-Forwarded-Proto $scheme`, `X-Forwarded-Host $host`, `proxy_buffering off`, `proxy_read_timeout 3600s`, `client_max_body_size 105m`, plus `= /healthz`; (5) always run `sudo nginx -t` before reload and verify existing services on that host still return HTTP 200.",
         "- **Connection error triage (`E_CONNECTION_FAILED` vs `E_DEVICE_OFFLINE` vs `E_PAIRING_INVALID`)**: Never spam one-time pairing codes against an unreachable port! Check `curl -i <URL>/healthz` first (`200 {\"ok\":true}`). `E_CONNECTION_FAILED` (502/503/404/timeout) means network/security-group/proxy is broken; `E_DEVICE_OFFLINE` means HTTP `/api/v1/join` already succeeded & consumed the code but WebSocket `/api/v1/link` failed (check Nginx WS `Upgrade`/`Connection` headers); `E_PAIRING_INVALID` means the code was genuinely used/expired or wrong role — mint once via `sudo anywhereai-code` or use `sudo anywhereai-code token`.",
-        "- **Low-RAM VPS (<1GB) OOM kills / Vault permissions**: Check `dmesg` / Chief logs for OOM (recommend 1–2GB swap); ensure `/var/lib/anywhereai/data/vault` is `2770 anywhereai:anywhereai` and `/var/lib/anywhereai-chief` is owned by `anywhereai-chief:anywhereai`.",
+        "- **Low-RAM VPS (<1GB) OOM kills / Vault permissions**: Check `dmesg` / Chief logs for OOM (recommend 1–2GB swap); ensure `/var/lib/anywhereai/vault` is `2770 anywhereai:anywhereai-vault`, `/var/lib/anywhereai-chief` is `700 anywhereai-chief:anywhereai-chief`, and `/etc/anywhereai/{core,chief}.env` are `600 root:root`.",
         "- **User has no `~/.ssh/config` entry**: completely fine — ask for their server IP/hostname, SSH username, port (default 22), and key path (or guide them to use the native password card / Direct SSH panel).",
         "- **Server already installed, user needs a fresh code or token**: run `sudo anywhereai-code` (or `sudo anywhereai-code token --json`) over SSH instead of reinstalling.",
         "- **Service not healthy / won't connect**: inspect read-only logs (`journalctl -u anywhereai-core -n 40` + `journalctl -u anywhereai-chief -n 40` on systemd, or `tail -n 40 /var/log/anywhereai/core.log /var/log/anywhereai/chief.log` + `/opt/anywhereai/bin/anywhereai-ctl status` on container supervisor), check `curl -fsS --noproxy '*' http://127.0.0.1:${PORT}/healthz`, check listening ports via `ss -tlnp`, and if in a container that restarted, start with `/opt/anywhereai/bin/anywhereai-ctl start`.",
@@ -1090,7 +1090,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     ensureServerSetupSkill(dshHome);
     const modelList = Array.isArray(m.models) && m.models.length ? m.models : [m.model];
     const wireProtocol = m.wireApi || (m.protocol === 'anthropic' ? 'anthropic-messages' : (/^https:\/\/api\.openai\.com(\/|$)/i.test(effectiveBaseUrl) ? 'openai-responses' : 'openai-completions'));
-    const env = { ...process.env, HOME: isolatedHome, DSH_HOME: dshHome, AA_HOME: root, AA_USER_HOME: app.getPath('home'), AA_SERVER_INSTALLER_URL: DEFAULT_SERVER_INSTALLER_URL, AA_SERVER_BUNDLE_URL: DEFAULT_SERVER_BUNDLE_URL, AA_VAULT: locations.vault.path, AA_DSH_ROLE: data.mode === 'local' ? 'chief' : 'agent', AA_DSH_INSTALL_ANCHOR: path.join(app.isPackaged ? path.join(process.resourcesPath, 'runtime') : path.join(__dirname, '..', 'runtime'), 'package.json'), ANYWHERE_HUB_URL: target, ...(data.mode === 'local' ? {ANYWHERE_AGENT_TOKEN:data.agentToken} : {}), AA_MODEL_PROVIDER: 'user-configured', AA_MODEL_PROTOCOL: wireProtocol, AA_MODEL_BASE_URL: effectiveBaseUrl, AA_MODEL_ID: m.model, AA_MODEL_LIST: modelList.join(','), AA_MODEL_KEY_ENV: 'AA_MODEL_API_KEY', AA_MODEL_API_KEY: m.key, ...(process.versions.electron ? {ELECTRON_RUN_AS_NODE:'1'} : {}) };
+    const env = { ...process.env, HOME: isolatedHome, DSH_HOME: dshHome, AA_HOME: root, AA_USER_HOME: app.getPath('home'), AA_SERVER_INSTALLER_URL: DEFAULT_SERVER_INSTALLER_URL, AA_SERVER_BUNDLE_URL: DEFAULT_SERVER_BUNDLE_URL, AA_VAULT: locations.vault.path, AA_DSH_ROLE: data.mode === 'local' ? 'chief' : 'agent', AA_HOST_ROLE: data.mode === 'local' ? 'local' : 'server', AA_DSH_INSTALL_ANCHOR: path.join(app.isPackaged ? path.join(process.resourcesPath, 'runtime') : path.join(__dirname, '..', 'runtime'), 'package.json'), ANYWHERE_HUB_URL: target, ...(data.mode === 'local' ? {ANYWHERE_AGENT_TOKEN:data.agentToken} : {}), AA_MODEL_PROVIDER: 'user-configured', AA_MODEL_PROTOCOL: wireProtocol, AA_MODEL_BASE_URL: effectiveBaseUrl, AA_MODEL_ID: m.model, AA_MODEL_LIST: modelList.join(','), AA_MODEL_KEY_ENV: 'AA_MODEL_API_KEY', AA_MODEL_API_KEY: m.key, ...(process.versions.electron ? {ELECTRON_RUN_AS_NODE:'1'} : {}) };
     delete env.AA_PAIR_CODE;
     if (data.mode !== 'local') delete env.ANYWHERE_AGENT_TOKEN;
     const child = require('node:child_process').fork(path.join(path.dirname(runtimeEntry()), 'host.mjs'), [], {cwd:locations.workspace.path,execPath:process.execPath,execArgv:['--expose-internals'],env,stdio:['ignore','pipe','pipe','ipc']});
@@ -2763,11 +2763,52 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     );
     if (signal?.aborted || disposed) return [];
     const customSpecs = safeCustomAcpSpecs(mod);
+    const agentProfiles = safeAgentProfiles(mod);
+    const extraStructuredProfiles = typeof mod.listCustomStructuredProfiles === 'function'
+      ? mod.listCustomStructuredProfiles(agentProfiles)
+      : [];
+    const extraStructuredCards = await Promise.all(
+      extraStructuredProfiles.map(async (sp) => {
+        const cmd = sp.command || sp.baseRuntime;
+        const bin = mod.findExecutable(cmd, "", localSearchDirs(mod));
+        if (!bin) {
+          return {
+            id: sp.id,
+            name: sp.name || sp.id,
+            command: cmd,
+            installed: false,
+            custom: true,
+            extends: sp.baseRuntime,
+            selected: (data.agentIds ?? []).includes(sp.id),
+            readiness: 'unavailable',
+            configured: false,
+          };
+        }
+        const p = await mod.probeVersion(bin).catch(() => ({ ok: false }));
+        return {
+          id: sp.id,
+          name: sp.name || sp.id,
+          command: cmd,
+          installed: Boolean(p.ok),
+          path: bin,
+          custom: true,
+          extends: sp.baseRuntime,
+          selected: (data.agentIds ?? []).includes(sp.id),
+          readiness: p.ok ? 'ready' : 'unavailable',
+          configured: Boolean(p.ok),
+          ...(sp.loginHint ? { loginHint: sp.loginHint } : {}),
+          ...(sp.loginCommand ? { loginCommand: sp.loginCommand } : {}),
+          ...(sp.resumeCommand ? { resumeCommand: sp.resumeCommand } : {}),
+          ...(p.version ? { version: p.version.slice(0, 200) } : {}),
+        };
+      }),
+    );
     const acpList = typeof mod.scanInstalledAcpAgents === 'function'
       ? await mod.scanInstalledAcpAgents({
           homeDir: app.getPath('home'),
           includeMissing: true,
           customSpecs,
+          profiles: agentProfiles,
         })
       : [];
     const acpCards = acpList.map((a) => ({
@@ -2783,7 +2824,10 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       ...(a.signedIn && a.signedIn !== 'unknown' ? { signedIn: a.signedIn } : {}),
       transport: 'acp',
       ...(a.custom ? { custom: true } : {}),
+      ...(a.extends ? { extends: a.extends } : {}),
       ...(a.loginHint ? { loginHint: a.loginHint } : {}),
+      ...(a.loginCommand ? { loginCommand: a.loginCommand } : {}),
+      ...(a.resumeCommand ? { resumeCommand: a.resumeCommand } : {}),
       ...(a.installHint ? { installHint: a.installHint } : {}),
       ...(a.interop ? { interop: a.interop } : {}),
       ...(a.version ? { version: a.version } : {}),
@@ -2793,6 +2837,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     // as a selectable local CLI/device agent.
     return [
       ...cli,
+      ...extraStructuredCards,
       ...acpCards,
     ];
   }
@@ -2854,6 +2899,22 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     if (raw.length === 0) return [];
     const dirs = localSearchDirs(mod);
     return raw.filter((c) => c && !isBuiltinDshAgentId(c.id) && !isBuiltinDshCommand(c.command, mod, dirs));
+  }
+  function safeAgentProfiles(mod) {
+    if (typeof mod.loadAgentProfilesFile !== "function") return [];
+    const home = app.getPath("home");
+    let aaHomeDir;
+    try {
+      const loc = typeof mod.readLocations === "function" ? mod.readLocations(dir) : undefined;
+      if (loc && typeof loc.home === "string" && loc.home.trim()) aaHomeDir = loc.home.trim();
+    } catch { /* fallback to default ~/.anywhereai */ }
+    const loaded = mod.loadAgentProfilesFile({
+      homeDir: home,
+      ...(aaHomeDir ? { aaHomeDir } : {}),
+      ...(mod.KNOWN_PROFILE_BASE_IDS ? { knownBaseIds: mod.KNOWN_PROFILE_BASE_IDS } : {}),
+    });
+    const dirs = localSearchDirs(mod);
+    return loaded.filter((p) => p && !isBuiltinDshAgentId(p.id) && (!p.command || !isBuiltinDshCommand(p.command, mod, dirs)));
   }
   function localSearchDirs(mod, preferred = []) {
     const home = app.getPath("home");
@@ -3224,12 +3285,27 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       });
     }
     const customSpecs = safeCustomAcpSpecs(mod);
+    const agentProfiles = safeAgentProfiles(mod);
     for (const id of selectedIds) {
-      // Generic ACP dialect agents (22+ built-in dialects + user-defined custom ACP agents).
-      const acpSpec = typeof mod.getAcpAgentSpec === 'function' ? mod.getAcpAgentSpec(id, customSpecs) : undefined;
+      // Generic ACP dialect agents (22+ built-in dialects, profile overrides/extensions, and custom ACP agents).
+      const acpSpec = typeof mod.getAcpAgentSpec === 'function' ? mod.getAcpAgentSpec(id, customSpecs, agentProfiles) : undefined;
       if (acpSpec && typeof mod.createDialectAcpAdapter === 'function') {
-        const adapter = mod.createDialectAcpAdapter(id, { customSpecs });
+        const adapter = mod.createDialectAcpAdapter(id, { customSpecs, profiles: agentProfiles });
         result.push({ id: acpSpec.id, name: acpSpec.name, adapter });
+        continue;
+      }
+      // Coexisting structured profiles extending `claude` or `codex` (e.g. `claude-canary`, `codex-beta` in agent-profiles.json).
+      const structuredProfile = typeof mod.resolveStructuredProfile === 'function'
+        ? mod.resolveStructuredProfile(id, agentProfiles)
+        : undefined;
+      if (structuredProfile && id !== 'claude' && id !== 'codex' && typeof mod.createRegisteredAdapter === 'function') {
+        const adapter = mod.createRegisteredAdapter(id, { profiles: agentProfiles });
+        result.push({
+          id: structuredProfile.id,
+          name: structuredProfile.name || structuredProfile.id,
+          adapter,
+          ...(structuredProfile.loginHint ? { loginHint: structuredProfile.loginHint } : {}),
+        });
         continue;
       }
       // Strict allow-list: never fall through to Codex for stale/unknown/tampered agent IDs.
@@ -3238,34 +3314,50 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       // Codex runs the user's own entrypoint verbatim (no copied CODEX_HOME, no -c overrides): the real CLI decides gateway,
       // model, model catalogue, auth and even its tunnel. Also use the user's real CODEX_HOME when a vendor Codex Desktop binary
       // already has a ready native config so sessions stay bidirectionally visible in Codex Desktop.
-      const launcher = id === 'codex' ? installedAgent(mod, id) : undefined;
+      const launcher = id === 'codex' ? (structuredProfile?.command || installedAgent(mod, id)) : undefined;
       if (id === 'codex' && launcher !== undefined) {
         const realHome = codexRealHome(launcher);
         const realConfig = nativeAgentConfig(app.getPath('home'), 'codex', { codexHome: realHome });
         if (isUserLauncher(launcher) || realConfig.ready) {
           fs.mkdirSync(path.join(dir, 'agents', 'home'), { recursive: true, mode: 0o700 });
-          const adapter = mod.createCodexAdapter({
-            command: launcher,
-            ...(!isUserLauncher(launcher) && realHome ? { env: { CODEX_HOME: realHome } } : {}),
-          });
+          const envObj = {
+            ...(!isUserLauncher(launcher) && realHome ? { CODEX_HOME: realHome } : {}),
+            ...(structuredProfile?.env ?? {}),
+          };
+          const adapter = structuredProfile && typeof mod.createRegisteredAdapter === 'function'
+            ? mod.createRegisteredAdapter('codex', {
+                command: launcher,
+                ...(Object.keys(envObj).length > 0 ? { env: envObj } : {}),
+                profiles: agentProfiles,
+              })
+            : mod.createCodexAdapter({
+                command: launcher,
+                ...(Object.keys(envObj).length > 0 ? { env: envObj } : {}),
+              });
           const detect = adapter.detect.bind(adapter);
           adapter.detect = async () => { const result = await detect(); return { ...result, signedIn: realConfig.ready || realConfig.configured ? 'yes' : 'unknown' }; };
-          result.push({ id: 'codex', name: 'Codex', adapter, realCli: launcher, realHome });
+          result.push({ id: 'codex', name: structuredProfile?.name || 'Codex', adapter, realCli: launcher, realHome });
           continue;
         }
       }
       // Claude: run the user's own CLI verbatim against their real ~/.claude (or $CLAUDE_CONFIG_DIR) whenever they already have
       // an OAuth login OR a ready ~/.claude/settings.json credential so sessions stay bidirectionally visible in Claude CLI/Desktop.
       if (id === 'claude') {
-        const launcher = installedAgent(mod, id);
+        const launcher = structuredProfile?.command || installedAgent(mod, id);
         if (launcher !== undefined) {
           const oauthReady = await claudeLoggedIn(launcher, mod);
           const nativeClaude = nativeAgentConfig(app.getPath('home'), 'claude');
           if (oauthReady || nativeClaude.ready || Boolean(process.env.CLAUDE_CONFIG_DIR)) {
-            const adapter = mod.createClaudeAdapter({ command: launcher });
+            const adapter = structuredProfile && typeof mod.createRegisteredAdapter === 'function'
+              ? mod.createRegisteredAdapter('claude', {
+                  command: launcher,
+                  ...(structuredProfile.env ? { env: structuredProfile.env } : {}),
+                  profiles: agentProfiles,
+                })
+              : mod.createClaudeAdapter({ command: launcher });
             const detect = adapter.detect.bind(adapter);
             adapter.detect = async () => ({ ...(await detect()), signedIn: 'yes' });
-            result.push({ id: 'claude', name: 'Claude Code', adapter, realCli: launcher });
+            result.push({ id: 'claude', name: structuredProfile?.name || 'Claude Code', adapter, realCli: launcher });
             continue;
           }
         }
@@ -3326,9 +3418,10 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     load();
     const mod = await loadNodePackage(nodeDist(process.resourcesPath, app.isPackaged));
     const customSpecs = safeCustomAcpSpecs(mod);
+    const agentProfiles = safeAgentProfiles(mod);
     const allowed = (id) =>
       ["claude", "codex"].includes(id) ||
-      (!isBuiltinDshAgentId(id) && typeof mod.isKnownAgentId === 'function' && mod.isKnownAgentId(id, customSpecs));
+      (!isBuiltinDshAgentId(id) && typeof mod.isKnownAgentId === 'function' && mod.isKnownAgentId(id, customSpecs, agentProfiles));
     if (!i || !Array.isArray(i.ids)) throw new Error("E_VALIDATION");
     // Silently drop legacy `'dsh'` selections (any case/whitespace) persisted by earlier builds:
     // DSH is the platform's built-in Super Agent, never a user-selected local CLI agent.
@@ -3497,6 +3590,10 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       getCustomAcpSpecs: () => {
         load();
         return safeCustomAcpSpecs(mod);
+      },
+      getAgentProfiles: () => {
+        load();
+        return safeAgentProfiles(mod);
       },
       getAutoSync: () => discoveryConfig().autoSync,
       requestPairingCode: async (deviceName) => {
@@ -3944,7 +4041,6 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     // replay a previous remote hub's baseline and delete files the local Core never imported (2026-12-04).
     vaultSync: {
       enabled: () => { load(); return data.mode !== "local"; },
-      clientToken: () => { load(); return data.clientToken; },
       onState: (s) => {
         lastVaultSyncState = s;
         try { onVaultSyncState?.(s); } catch { /* best effort */ }
@@ -3956,7 +4052,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       if (data.mode !== "local" || !dshAdapter?.channel || dshAdapter.channel.dead) return;
       await dshAdapter.channel.request("mcp.sync", payload);
     },
-    capabilities: () => (data.mode === "local" && dshAdapter?.channel && !dshAdapter.channel.dead ? ["chief", "dsh-host"] : []),
+    capabilities: () => (data.mode === "local" && dshAdapter?.channel && !dshAdapter.channel.dead ? ["chief", "dsh-host", "local-bot-host"] : []),
     restoreAdapters,
     forceTerminateChildren,
     beforeStorageMove: async (key) => {

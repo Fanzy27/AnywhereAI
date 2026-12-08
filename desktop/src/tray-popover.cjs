@@ -359,6 +359,9 @@ function createTrayPopoverManager({
   BrowserWindow,
   Menu,
   Tray,
+  clipboard,
+  openExternal,
+  buildContextMenuTemplate,
   nativeImage,
   nativeTheme,
   screen,
@@ -647,6 +650,21 @@ function createTrayPopoverManager({
     } catch { /* ignore */ }
     trayWin.webContents.on('will-navigate', (e) => e.preventDefault())
     trayWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+    if (Menu && typeof buildContextMenuTemplate === 'function') {
+      trayWin.webContents.on('context-menu', (_e, params) => {
+        const lang = (latestSync.lang || 'zh') === 'en' ? 'en' : 'zh'
+        const tpl = buildContextMenuTemplate(params, {
+          mac: MAC,
+          lang,
+          onCopyText: (txt) => { try { clipboard?.writeText?.(txt) } catch { /* ignore */ } },
+          onOpenLink: (url) => { openExternal?.(url) },
+          onCopyImage: () => { try { trayWin?.webContents?.copyImageAt?.(params.x, params.y) } catch { /* ignore */ } },
+        })
+        if (tpl.length > 0) {
+          try { Menu.buildFromTemplate(tpl).popup({ window: trayWin }) } catch { /* ignore */ }
+        }
+      })
+    }
     trayWin.webContents.on('before-input-event', (event, input) => {
       if (!input || input.type !== 'keyDown' || input.alt || input.shift) return
       const mod = MAC ? (input.meta && !input.control) : (input.control && !input.meta)
@@ -748,8 +766,10 @@ function createTrayPopoverManager({
         click: () => togglePet?.(),
       },
       { type: 'separator' },
-      { label: isEn ? 'Home' : '首页', click: () => showWindow('#/today') },
+      { label: isEn ? 'Chat' : '对话', click: () => showWindow('#/chat') },
       { label: isEn ? 'Inbox' : '收件箱', click: () => showWindow('#/inbox') },
+      { label: isEn ? 'Home' : '今日', click: () => showWindow('#/today') },
+      { label: isEn ? 'Docs' : '文档', click: () => showWindow('#/docs') },
       { label: isEn ? 'Console' : '控制台', click: () => showWindow('#/console') },
       { type: 'separator' },
       { label: isEn ? 'Quit' : '退出', click: () => { setImmediate(() => quitApp?.()) } },

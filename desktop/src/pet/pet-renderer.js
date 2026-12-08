@@ -61,6 +61,9 @@
       snipPermErr: '需要「屏幕录制」权限才能框选截图',
       openSettings: '前往设置 ↗',
       snipFail: '截图失败，请重试',
+      windowClosed: '主窗口尚未打开，点击唤起主窗口',
+      openMain: '打开主窗口',
+      actionFail: '操作未生效，请重试',
     },
     en: {
       mood: { idle: 'Watching', working: 'Working', thinking: 'Thinking', waiting: 'Needs you', done: 'Done', sleep: 'Quiet nap' },
@@ -106,6 +109,9 @@
       snipPermErr: 'Screen Recording permission required for capture',
       openSettings: 'Open Settings ↗',
       snipFail: 'Screen capture failed',
+      windowClosed: 'Main window is closed — open it to continue',
+      openMain: 'Open window',
+      actionFail: 'Action did not complete — please retry',
     },
   }
 
@@ -1023,7 +1029,13 @@
             syncKeepOpen()
             renderAttachmentTray()
           }
-          if (res?.message) showToast(res.message, { durationMs: 3600 })
+          if (res?.message) {
+            const isWinClosed = res.code === 'window_closed' || res.message === 'window_closed'
+            showToast(isWinClosed ? L().windowClosed : res.message, {
+              durationMs: 4200,
+              ...(isWinClosed ? { actionLabel: L().openMain, onAction: () => sendAction({ type: 'openMain' }) } : {}),
+            })
+          }
         }
       },
     })
@@ -1664,9 +1676,22 @@
       const id = toggleTodo.dataset.toggleTodo
       optimisticDoneTodos.add(id)
       renderPanel()
-      triggerTempAnim('done', 1400)
-      showToast(L().sentDone)
-      sendAction({ type: 'toggleTodo', id })
+      sendAction({ type: 'toggleTodo', id }, {
+        onDone: (res) => {
+          if (res?.ok) {
+            triggerTempAnim('done', 1400)
+            showToast(L().sentDone)
+          } else {
+            optimisticDoneTodos.delete(id)
+            renderPanel()
+            const isWinClosed = res?.code === 'window_closed' || res?.message === 'window_closed'
+            showToast(isWinClosed ? L().windowClosed : (res?.message || L().actionFail), {
+              durationMs: 4200,
+              ...(isWinClosed ? { actionLabel: L().openMain, onAction: () => sendAction({ type: 'openMain' }) } : {}),
+            })
+          }
+        },
+      })
       return
     }
 
@@ -1677,6 +1702,7 @@
       const optKind = panelAppr.dataset.optKind
       const decision = ['allow_once', 'allow_always', 'deny'].includes(optKind) ? optKind : undefined
       dismissedAlerts.add(item.id)
+      renderPanel()
       sendAction({
         type: 'answerPending',
         id: item.id,
@@ -1688,7 +1714,20 @@
         optionLabel: panelAppr.dataset.optLabel || '',
         questionId: item.questionId || '',
       }, {
-        onDone: (res) => { if (res?.ok) { triggerTempAnim('done', 1800); showToast(L().sentAnswer) } },
+        onDone: (res) => {
+          if (res?.ok) {
+            triggerTempAnim('done', 1800)
+            showToast(L().sentAnswer)
+          } else {
+            dismissedAlerts.delete(item.id)
+            renderPanel()
+            const isWinClosed = res?.code === 'window_closed' || res?.message === 'window_closed'
+            showToast(isWinClosed ? L().windowClosed : (res?.message || L().actionFail), {
+              durationMs: 4200,
+              ...(isWinClosed ? { actionLabel: L().openMain, onAction: () => sendAction({ type: 'openMain' }) } : {}),
+            })
+          }
+        },
       })
       return
     }
@@ -1724,9 +1763,21 @@
       const text = inp ? inp.value.trim() : ''
       if (!text) return
       inp.value = ''
-      triggerTempAnim('done', 1300)
-      showToast(L().sentTodo)
-      sendAction({ type: 'addTodo', text })
+      sendAction({ type: 'addTodo', text }, {
+        onDone: (res) => {
+          if (res?.ok) {
+            triggerTempAnim('done', 1300)
+            showToast(L().sentTodo)
+          } else {
+            if (inp && !inp.value) inp.value = text
+            const isWinClosed = res?.code === 'window_closed' || res?.message === 'window_closed'
+            showToast(isWinClosed ? L().windowClosed : (res?.message || L().actionFail), {
+              durationMs: 4200,
+              ...(isWinClosed ? { actionLabel: L().openMain, onAction: () => sendAction({ type: 'openMain' }) } : {}),
+            })
+          }
+        },
+      })
     }
   })
 

@@ -891,6 +891,7 @@ async function readClipboardAttachments({ clipboard, nativeImage } = {}) {
 function createDesktopPetManager({
   app,
   BrowserWindow,
+  Menu,
   screen,
   ipcMain,
   dialog,
@@ -900,6 +901,7 @@ function createDesktopPetManager({
   systemPreferences,
   shell,
   openExternal,
+  buildContextMenuTemplate,
   trusted,
   getMainWindow,
   showWindow,
@@ -1253,6 +1255,27 @@ function createDesktopPetManager({
 
     petWin.webContents.on('will-navigate', (e) => e.preventDefault())
     petWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+    if (Menu && typeof buildContextMenuTemplate === 'function') {
+      petWin.webContents.on('context-menu', (_e, params) => {
+        const lang = (lastSnapshot?.lang || initialLang || 'zh') === 'en' ? 'en' : 'zh'
+        const isEn = lang === 'en'
+        const base = buildContextMenuTemplate(params, {
+          mac: MAC,
+          lang,
+          onCopyText: (txt) => { try { clipboard?.writeText?.(txt) } catch { /* ignore */ } },
+          onOpenLink: (url) => { openExternal?.(url) },
+          onCopyImage: () => { try { petWin?.webContents?.copyImageAt?.(params.x, params.y) } catch { /* ignore */ } },
+        })
+        const petExtras = [
+          ...(base.length > 0 ? [{ type: 'separator' }] : []),
+          { label: isEn ? 'Open AnywhereAI' : '打开主窗口', click: () => showWindow?.() },
+          { label: isEn ? 'Hide Desktop Pet' : '隐藏灵猫桌宠', click: () => { setEnabled(false) } },
+        ]
+        try {
+          Menu.buildFromTemplate([...base, ...petExtras]).popup({ window: petWin })
+        } catch { /* ignore */ }
+      })
+    }
 
     // Intercept standard edit shortcuts so Cmd+V pastes screenshots/copied files cleanly AND plain text pastes work!
     petWin.webContents.on('before-input-event', (event, input) => {
@@ -1867,7 +1890,10 @@ function createDesktopPetManager({
     if (mainWin && !mainWin.isDestroyed()) {
       mainWin.webContents.send('aa:pet:action', action)
     } else if (petWin && !petWin.isDestroyed()) {
-      petWin.webContents.send('aa:pet-win:result', { reqId: action.reqId, ok: false, message: 'window_closed' })
+      const msg = lastSnapshot.lang === 'en'
+        ? 'Main window is not open. Click Open to wake AnywhereAI.'
+        : '主窗口尚未打开，请先唤起主窗口后再试'
+      petWin.webContents.send('aa:pet-win:result', { reqId: action.reqId, ok: false, code: 'window_closed', message: msg })
     }
   })
 

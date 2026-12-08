@@ -276,7 +276,137 @@ function isMacPasteShortcutInput(input, mac = MAC) {
   return input.code === 'KeyV' && !/^[a-z]$/i.test(key)
 }
 
-function buildEditableContextMenuTemplate(params, { mac = MAC } = {}) {
+function shouldHideMainWindowOnClose({ quitting = false, hasTray = false, platform = process.platform } = {}) {
+  if (quitting) return false
+  // SHELL-01: On macOS (and on Windows/Linux with tray), closing the main window hides it instead of destroying
+  // the renderer process, keeping SSE, menu-bar sync, background alerts, and Desktop Pet actions alive.
+  return platform === 'darwin' || Boolean(hasTray)
+}
+
+function buildAppMenuTemplate({ mac = MAC, lang = 'en', dev = false, actions = {} } = {}) {
+  const zh = lang === 'zh'
+  const L = zh
+    ? {
+        preferences: '偏好设置…',
+        file: '文件',
+        newChat: '新建对话',
+        quickCapture: '快速记录',
+        closeWindow: '关闭窗口',
+        edit: '编辑',
+        view: '视图',
+        toggleSidebar: '切换侧栏',
+        toggleInspector: '切换右侧工作台',
+        back: '后退',
+        forward: '前进',
+        reload: '重新加载',
+        fullscreen: '切换全屏',
+        zoomIn: '放大',
+        zoomOut: '缩小',
+        resetZoom: '实际大小',
+        devTools: '开发者工具',
+        window: '窗口',
+        minimize: '最小化',
+        zoom: '缩放',
+        front: '前置全部窗口',
+        help: '帮助',
+        shortcuts: '键盘快捷键速查',
+        quit: '退出 AnywhereAI',
+      }
+    : {
+        preferences: 'Settings…',
+        file: 'File',
+        newChat: 'New Conversation',
+        quickCapture: 'Quick Capture',
+        closeWindow: 'Close Window',
+        edit: 'Edit',
+        view: 'View',
+        toggleSidebar: 'Toggle Sidebar',
+        toggleInspector: 'Toggle Right Workbench',
+        back: 'Back',
+        forward: 'Forward',
+        reload: 'Reload',
+        fullscreen: 'Toggle Full Screen',
+        zoomIn: 'Zoom In',
+        zoomOut: 'Zoom Out',
+        resetZoom: 'Actual Size',
+        devTools: 'Toggle Developer Tools',
+        window: 'Window',
+        minimize: 'Minimize',
+        zoom: 'Zoom',
+        front: 'Bring All to Front',
+        help: 'Help',
+        shortcuts: 'Keyboard Shortcuts',
+        quit: 'Quit AnywhereAI',
+      }
+  return [
+    ...(mac
+      ? [
+          {
+            label: 'AnywhereAI',
+            submenu: [
+              { role: 'about' },
+              { type: 'separator' },
+              { label: L.preferences, accelerator: 'CommandOrControl+,', click: () => actions.openSettings?.() },
+              { type: 'separator' },
+              { role: 'services' },
+              { type: 'separator' },
+              { role: 'hide' },
+              { role: 'hideOthers' },
+              { role: 'unhide' },
+              { type: 'separator' },
+              { label: L.quit, role: 'quit' },
+            ],
+          },
+        ]
+      : []),
+    {
+      label: L.file,
+      submenu: [
+        { label: L.newChat, accelerator: 'CommandOrControl+N', click: () => actions.newConversation?.() },
+        { label: L.quickCapture, accelerator: 'CommandOrControl+J', click: () => actions.capture?.() },
+        ...(!mac ? [{ type: 'separator' }, { label: L.preferences, accelerator: 'CommandOrControl+,', click: () => actions.openSettings?.() }] : []),
+        { type: 'separator' },
+        mac
+          ? { label: L.closeWindow, accelerator: 'CommandOrControl+W', click: () => actions.closeWindow?.() }
+          : { label: L.quit, role: 'quit' },
+      ],
+    },
+    { label: L.edit, role: 'editMenu' },
+    {
+      label: L.view,
+      submenu: [
+        { label: L.toggleSidebar, accelerator: 'CommandOrControl+\\', click: () => actions.toggleSidebar?.() },
+        { label: L.toggleInspector, accelerator: 'CommandOrControl+Shift+B', click: () => actions.toggleInspector?.() },
+        { label: L.back, accelerator: 'CommandOrControl+[', click: () => actions.goBack?.() },
+        { label: L.forward, accelerator: 'CommandOrControl+]', click: () => actions.goForward?.() },
+        { type: 'separator' },
+        { label: L.reload, role: 'reload' },
+        { label: L.fullscreen, role: 'togglefullscreen' },
+        { label: L.zoomIn, role: 'zoomIn' },
+        { label: L.zoomOut, role: 'zoomOut' },
+        { label: L.resetZoom, role: 'resetZoom' },
+        ...(dev ? [{ label: L.devTools, role: 'toggleDevTools' }] : []),
+      ],
+    },
+    {
+      label: L.window,
+      submenu: [
+        { label: L.minimize, accelerator: 'CommandOrControl+M', click: () => actions.minimizeWindow?.() },
+        { label: L.zoom, role: 'zoom' },
+        ...(mac ? [{ type: 'separator' }, { label: L.front, role: 'front' }] : []),
+      ],
+    },
+    {
+      label: L.help,
+      role: 'help',
+      submenu: [
+        { label: L.shortcuts, accelerator: 'CommandOrControl+/', click: () => actions.openShortcuts?.() },
+      ],
+    },
+  ]
+}
+
+function buildEditableContextMenuTemplate(params, { mac = MAC, lang = 'en', onCopyText, onOpenLink, onCopyImage } = {}) {
   const editFlags = params?.editFlags || {}
   const hasSelection = typeof params?.selectionText === 'string' && params.selectionText.trim().length > 0
   if (params?.isEditable) {
@@ -289,10 +419,23 @@ function buildEditableContextMenuTemplate(params, { mac = MAC } = {}) {
       { role: 'selectAll', enabled: editFlags.canSelectAll !== false },
     ]
   }
+  const items = []
   if (hasSelection) {
-    return [{ role: 'copy', enabled: editFlags.canCopy !== false }]
+    items.push({ role: 'copy', enabled: editFlags.canCopy !== false })
   }
-  return []
+  const rawLink = typeof params?.linkURL === 'string' ? params.linkURL.trim() : ''
+  if (rawLink && /^(?:https?:|mailto:)/i.test(rawLink)) {
+    if (items.length) items.push({ type: 'separator' })
+    items.push(
+      { label: lang === 'zh' ? '复制链接地址' : 'Copy Link Address', click: () => onCopyText?.(rawLink) },
+      { label: lang === 'zh' ? '在浏览器中打开' : 'Open Link in Browser', click: () => onOpenLink?.(rawLink) },
+    )
+  }
+  if (params?.mediaType === 'image' && typeof onCopyImage === 'function') {
+    if (items.length) items.push({ type: 'separator' })
+    items.push({ label: lang === 'zh' ? '复制图片' : 'Copy Image', click: () => onCopyImage() })
+  }
+  return items
 }
 
 function createShortcutManager({ globalShortcut, onTrigger }) {
@@ -524,6 +667,8 @@ function startDesktopShell() {
   const { createDesktopPetManager } = require('./desktop-pet.cjs')
   const { createTrayPopoverManager } = require('./tray-popover.cjs')
   const { getDesktopSystemLocales, resolveDesktopInitialLang } = require('./locale.cjs')
+  const { createAppUpdater } = require('./updater.cjs')
+  const { createServerUpdater } = require('./server-updater.cjs')
 
   // The UI keeps polling the hub's waiting list while the window is hidden/minimised (that is when a reminder matters).
   // Chromium throttles background timers and backgrounds occluded renderers by default — turn both off for this shell.
@@ -719,9 +864,15 @@ function startDesktopShell() {
         try { win.webContents.paste() } catch { /* ignore */ }
       }
     })
-    // Standard editable context menu (Cut/Copy/Paste/Select All) when page code does not preventDefault().
+    // Standard editable + link/image context menu when page code does not preventDefault().
     win.webContents.on('context-menu', (_event, params) => {
-      const tpl = buildEditableContextMenuTemplate(params, { mac: MAC })
+      const tpl = buildEditableContextMenuTemplate(params, {
+        mac: MAC,
+        lang: currentMenuLang,
+        onCopyText: (text) => { try { clipboard.writeText(text) } catch { /* ignore */ } },
+        onOpenLink: (url) => openExternal(url),
+        onCopyImage: () => { try { win.webContents.copyImageAt(params.x, params.y) } catch { /* ignore */ } },
+      })
       if (!tpl.length) return
       try { Menu.buildFromTemplate(tpl).popup({ window: win }) } catch { /* ignore */ }
     })
@@ -738,8 +889,14 @@ function startDesktopShell() {
     // Full screen changes the traffic-light inset (it disappears), so the UI has to know.
     win.on('enter-full-screen', () => { saveState(true); win.webContents.send('aa:fullscreen', true); desktopPet?.ensureOnTop?.() })
     win.on('leave-full-screen', () => { saveState(true); win.webContents.send('aa:fullscreen', false); desktopPet?.ensureOnTop?.() })
-    // Close = hide to tray (the assistant keeps running); Quit from tray/menu really exits.
-    win.on('close', (e) => { flushStateSync(); if (!quitting && process.platform !== 'darwin' && trayPopover?.getTray?.()) { e.preventDefault(); win.hide() } })
+    // Close = hide (keep assistant, SSE, menu-bar & Desktop Pet alive); Quit from Cmd+Q / tray really exits.
+    win.on('close', (e) => {
+      flushStateSync()
+      if (shouldHideMainWindowOnClose({ quitting, hasTray: Boolean(trayPopover?.getTray?.()), platform: process.platform })) {
+        e.preventDefault()
+        win.hide()
+      }
+    })
     win.on('closed', () => { win = null; desktopPet?.syncMainWindowFocus?.({ immediateUnsuppress: true }) })
 
     if (DEV) win.loadURL(DEV_URL); else win.loadURL(uiOrigin)
@@ -918,6 +1075,7 @@ function startDesktopShell() {
   desktopPet = createDesktopPetManager({
     app,
     BrowserWindow,
+    Menu,
     screen,
     ipcMain,
     dialog,
@@ -927,6 +1085,7 @@ function startDesktopShell() {
     systemPreferences,
     shell,
     openExternal,
+    buildContextMenuTemplate: buildEditableContextMenuTemplate,
     trusted,
     getMainWindow: () => win,
     showWindow,
@@ -940,6 +1099,9 @@ function startDesktopShell() {
     BrowserWindow,
     Menu,
     Tray,
+    clipboard,
+    openExternal,
+    buildContextMenuTemplate: buildEditableContextMenuTemplate,
     nativeImage,
     nativeTheme,
     screen,
@@ -968,6 +1130,55 @@ function startDesktopShell() {
       return out
     },
   })
+  // In-app Desktop Updater & Desktop-driven Remote Server Auto-Upgrader (strict trusted main-window IPC).
+  const appUpdater = createAppUpdater({
+    app,
+    openExternal,
+    requestGracefulQuit: () => { quitting = true; app.quit() },
+    onStateChange: (st) => {
+      try { win?.webContents?.send('aa:updater:state-changed', st) } catch { /* window closed */ }
+    },
+  })
+  const serverUpdater = createServerUpdater({
+    app,
+    setup,
+    appUpdater,
+    onProgress: (evt) => {
+      try { win?.webContents?.send('aa:updater:server-progress', evt) } catch { /* window closed */ }
+    },
+  })
+  const handleUpdater = (channel, fn) => {
+    ipcMain.handle(channel, async (e, input) => {
+      trusted(e)
+      try {
+        return { ok: true, value: await fn(input) }
+      } catch (err) {
+        const code = typeof err?.code === 'string' && /^E_[A-Z0-9_]+$/.test(err.code)
+          ? err.code
+          : (/^E_[A-Z0-9_]+$/.test(String(err?.message || '')) ? String(err.message) : 'E_UPDATER_FAILED')
+        return {
+          ok: false,
+          error: {
+            code,
+            message: String(err?.message || 'Updater operation failed').slice(0, 300),
+            ...(typeof err?.detail === 'string' && err.detail ? { detail: err.detail.slice(0, 800) } : {}),
+          },
+        }
+      }
+    })
+  }
+  handleUpdater('aa:updater:state', () => appUpdater.getState())
+  handleUpdater('aa:updater:check', (opts) => appUpdater.check(opts))
+  handleUpdater('aa:updater:download', (opts) => appUpdater.download(opts))
+  handleUpdater('aa:updater:cancel-download', () => appUpdater.cancelDownload())
+  handleUpdater('aa:updater:install', () => appUpdater.installAndRestart())
+  handleUpdater('aa:updater:dismiss-reminder', (opts) => appUpdater.dismissReminder(opts))
+  handleUpdater('aa:updater:clear-just-updated', () => appUpdater.clearJustUpdated())
+  handleUpdater('aa:updater:open-download', (opts) => appUpdater.openDownload(opts))
+  handleUpdater('aa:updater:server-context', () => serverUpdater.getServerContext())
+  handleUpdater('aa:updater:server-inspect', (input) => serverUpdater.inspectServer(input))
+  handleUpdater('aa:updater:server-upgrade', (input) => serverUpdater.upgradeServer(input))
+  handleUpdater('aa:updater:server-cancel', () => serverUpdater.cancelUpgrade())
   for (const method of ['status', 'disconnect', 'startLocal', 'connectRemote', 'scanAgents', 'scanSshHosts', 'configureModel', 'syncModelToServer', 'listModels', 'enableAgents', 'openAssistant', 'disconnectAgent', 'joinRemote', 'inspectMigration', 'connectRemoteWithMigrationCheck', 'completeRemoteSwitch', 'resolvePendingMigration', 'cancelPendingRemoteSwitch', 'vaultSyncStatus', 'probeServer', 'provisionServer', 'listCustomAcp', 'saveCustomAcp', 'deleteCustomAcp', 'getInteropPrefs', 'setInteropPrefs']) {
     ipcMain.handle('aa:setup:' + method, async (e, input) => {
       trusted(e)
@@ -1042,6 +1253,10 @@ function startDesktopShell() {
           if (parsed && (parsed.lang === 'zh' || parsed.lang === 'en')) {
             desktopPet?.setLang?.(parsed.lang)
             trayPopover?.setLang?.(parsed.lang)
+            if (parsed.lang !== currentMenuLang) {
+              currentMenuLang = parsed.lang
+              buildMenu()
+            }
           }
         } catch { /* ignore */ }
       }
@@ -1050,31 +1265,49 @@ function startDesktopShell() {
   })
   ipcMain.on('aa:prefs:system-locales', (e) => { try { trusted(e); e.returnValue = getDesktopSystemLocales(app) } catch { e.returnValue = [] } })
 
-  // ---------- app menu (gives macOS the standard Edit/Window commands so copy/paste/⌘Q work) ----------
+  // ---------- app menu (bilingual macOS/Win/Linux standard menu + Cmd+, / Cmd+N / Cmd+\ / Cmd+[/]) ----------
+  let currentMenuLang = resolveDesktopInitialLang(prefsStore.get(), getDesktopSystemLocales(app))
   function buildMenu() {
     const mac = process.platform === 'darwin'
-    Menu.setApplicationMenu(Menu.buildFromTemplate([
-      ...(mac ? [{ role: 'appMenu' }] : []),
-      {
-        label: 'File',
-        submenu: [
-          { label: 'Quick capture', accelerator: 'CommandOrControl+J', click: capture },
-          mac
-            ? { label: 'Close Window', accelerator: 'CommandOrControl+W', click: () => { if (win && !win.isDestroyed()) win.close() } }
-            : { role: 'quit' },
-        ],
+    const tpl = buildAppMenuTemplate({
+      mac,
+      lang: currentMenuLang,
+      dev: DEV,
+      actions: {
+        openSettings: () => showWindow('#/settings'),
+        newConversation: () => showWindow('#/chat'),
+        capture,
+        closeWindow: () => { if (win && !win.isDestroyed()) win.close() },
+        minimizeWindow: () => { if (win && !win.isDestroyed()) win.minimize() },
+        toggleSidebar: () => {
+          if (win && !win.isDestroyed()) {
+            try { win.webContents.executeJavaScript("window.dispatchEvent(new CustomEvent('anywhereai:toggle-sidebar'))").catch(() => undefined) } catch { /* ignore */ }
+          }
+        },
+        toggleInspector: () => {
+          if (win && !win.isDestroyed()) {
+            try { win.webContents.executeJavaScript("window.dispatchEvent(new CustomEvent('anywhereai:toggle-inspector'))").catch(() => undefined) } catch { /* ignore */ }
+          }
+        },
+        openShortcuts: () => {
+          showWindow()
+          if (win && !win.isDestroyed()) {
+            try { win.webContents.executeJavaScript("window.dispatchEvent(new CustomEvent('anywhereai:open-shortcuts'))").catch(() => undefined) } catch { /* ignore */ }
+          }
+        },
+        goBack: () => {
+          if (win && !win.isDestroyed()) {
+            try { win.webContents.executeJavaScript('window.history.back()').catch(() => undefined) } catch { /* ignore */ }
+          }
+        },
+        goForward: () => {
+          if (win && !win.isDestroyed()) {
+            try { win.webContents.executeJavaScript('window.history.forward()').catch(() => undefined) } catch { /* ignore */ }
+          }
+        },
       },
-      { role: 'editMenu' },
-      { label: 'View', submenu: [{ role: 'reload' }, { role: 'togglefullscreen' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { role: 'resetZoom' }, ...(DEV ? [{ role: 'toggleDevTools' }] : [])] },
-      {
-        label: 'Window',
-        submenu: [
-          { label: 'Minimize', accelerator: 'CommandOrControl+M', click: () => { if (win && !win.isDestroyed()) win.minimize() } },
-          { role: 'zoom' },
-          ...(mac ? [{ type: 'separator' }, { role: 'front' }] : []),
-        ],
-      },
-    ]))
+    })
+    Menu.setApplicationMenu(Menu.buildFromTemplate(tpl))
   }
 
   // ---------- lifecycle ----------
@@ -1106,7 +1339,7 @@ function startDesktopShell() {
     // Tight CSP for the packaged UI: only own files, inline styles (React style props), data:/blob: images; preserve existing CSP & /api/ responses.
     if (!DEV) session.defaultSession.webRequest.onHeadersReceived((d, cb) => cb({ responseHeaders: applyPackagedUiCsp(d.responseHeaders, d.url) }))
     shortcutManager.register(SHORTCUT, [DEFAULT_CAPTURE_SHORTCUT, ...FALLBACK_CAPTURE_SHORTCUTS])
-    buildMenu(); createWindow(); createTray(); desktopPet.startIfEnabled()
+    buildMenu(); createWindow(); createTray(); desktopPet.startIfEnabled(); appUpdater.startAutoCheck()
     screen?.on?.('display-removed', rescueWindowBounds)
     screen?.on?.('display-metrics-changed', rescueWindowBounds)
     app.on('browser-window-blur', () => { setTimeout(() => desktopPet?.ensureOnTop?.(), 40) })
@@ -1166,6 +1399,7 @@ function startDesktopShell() {
       () => trayPopover?.shutdown?.(),
       () => desktopPet?.shutdown?.(),
       () => localSpeech.shutdown(),
+      () => appUpdater.stopAutoCheck(),
     ],
     asyncShutdown: () => setup.shutdown(),
     forceTerminate: () => setup.forceTerminateChildren?.(),
@@ -1207,5 +1441,7 @@ module.exports = {
   createAsyncJsonStore,
   createQuitCoordinator,
   isMacPasteShortcutInput,
+  shouldHideMainWindowOnClose,
+  buildAppMenuTemplate,
   buildEditableContextMenuTemplate,
 }
