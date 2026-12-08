@@ -13,7 +13,7 @@ import { Segmented, cx } from '../../ui'
 import { docSync } from '../../features/live/docSync'
 import { extractFilesFromDataTransfer, inferAttachmentMediaType, isImageFile } from '../../lib/api/attachments'
 import { fetchDocAssetDataUrl, uploadDocAsset } from '../../lib/api/docAssets'
-import { SandboxedHtmlFrame } from '../../features/inspector/viewers/SandboxedHtmlFrame'
+import { SandboxedHtmlFrame, type HtmlScrollHeadingTarget } from '../../features/inspector/viewers/SandboxedHtmlFrame'
 import { merge3 } from './liveEdit'
 import {
   extractHtmlTitle,
@@ -34,13 +34,14 @@ export interface HtmlDocViewProps {
   readOnly?: boolean
   live?: boolean
   phone?: boolean
+  scrollHeading?: HtmlScrollHeadingTarget | null
 }
 
 function escapeHtmlAttr(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
-export function HtmlDocView({ path, body, onSave, readOnly, live, phone }: HtmlDocViewProps) {
+export function HtmlDocView({ path, body, onSave, readOnly, live, phone, scrollHeading = null }: HtmlDocViewProps) {
   const t = useT()
   const { toast } = useStore()
   const [draft, setDraftState] = useState(body)
@@ -123,7 +124,7 @@ export function HtmlDocView({ path, body, onSave, readOnly, live, phone }: HtmlD
     if (merged === null) {
       baseRef.current = mine
       if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = undefined }
-      if (live) { docSync.holdConflict(path, mine, body); setStatus('conflict') } else { onSaveRef.current(mine); setStatus('saved') }
+      if (live) { docSync.holdConflict(path, mine, body, { baseBody: baseRef.current }); setStatus('conflict') } else { onSaveRef.current(mine); setStatus('saved') }
       return
     }
     baseRef.current = body
@@ -277,8 +278,8 @@ export function HtmlDocView({ path, body, onSave, readOnly, live, phone }: HtmlD
         )}
         <span className="grow" />
         {!readOnly && (
-          shown === 'unsynced' ? (
-            <button type="button" className="docs-html-status is-warn" onClick={() => { void docSync.reopenConflicts() }}>
+          shown === 'unsynced' || shown === 'conflict' ? (
+            <button type="button" className="docs-html-status is-warn" data-status={shown} title={t('docs.live.conflictHint')} onClick={() => { void docSync.reopenConflicts() }}>
               {statusIcon}<span>{statusText}</span>
             </button>
           ) : (
@@ -326,6 +327,7 @@ export function HtmlDocView({ path, body, onSave, readOnly, live, phone }: HtmlD
                 html={hardenedHtml}
                 title={docTitle}
                 allowScripts={hasScripts && allowScripts}
+                scrollHeading={scrollHeading}
                 className="docs-html-frame"
               />
             ) : (

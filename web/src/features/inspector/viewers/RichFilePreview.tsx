@@ -30,7 +30,7 @@ import { ImageViewer } from './ImageViewer'
 import { MediaViewer } from './MediaViewer'
 import { CsvViewer } from './CsvViewer'
 import { IpynbViewer } from './IpynbViewer'
-import { HtmlViewer } from './HtmlViewer'
+import { HtmlViewer, type ResolvedLocalTextFile } from './HtmlViewer'
 import { JsonViewer } from './JsonViewer'
 import { BinaryViewer, type BinaryDownloadState } from './BinaryViewer'
 
@@ -60,6 +60,8 @@ export interface RichFilePreviewProps {
   onOpenLinkedFile?: (req: { path: string; line?: number }) => void
   onOpenExternalUrl?: (url: string) => void
   resolveHtmlLocalImage?: (rawSrc: string) => Promise<string | null>
+  resolveHtmlLocalText?: (rawRef: string, baseDir?: string) => Promise<ResolvedLocalTextFile | null>
+  onShowSource?: () => void
 }
 
 function CodePreviewWithLine({
@@ -145,6 +147,8 @@ export const RichFilePreview = memo(function RichFilePreview({
   onOpenLinkedFile,
   onOpenExternalUrl,
   resolveHtmlLocalImage,
+  resolveHtmlLocalText,
+  onShowSource,
 }: RichFilePreviewProps) {
   const t = useT()
   const labels = useMemo(
@@ -236,7 +240,15 @@ export const RichFilePreview = memo(function RichFilePreview({
   }
 
   if (effectiveKind === 'html') {
-    return <HtmlViewer filePath={path} text={text} resolveLocalImage={resolveHtmlLocalImage} />
+    return (
+      <HtmlViewer
+        filePath={path}
+        text={text}
+        resolveLocalImage={resolveHtmlLocalImage}
+        resolveLocalText={resolveHtmlLocalText}
+        onShowSource={onShowSource}
+      />
+    )
   }
 
   if (effectiveKind === 'json') {

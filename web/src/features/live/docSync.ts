@@ -31,7 +31,16 @@ export function classify(localBody: string | undefined, hubBody: string | undefi
 }
 
 export type ConflictChoice = 'upload' | 'useServer' | 'copy'
-export interface ConflictEntry { path: string; kind: ConflictKind; hubBody: string | undefined; hubRevision: number }
+export interface ConflictEntry {
+  path: string
+  kind: ConflictKind
+  hubBody: string | undefined
+  hubRevision: number
+  localBody?: string
+  baseBody?: string
+  hubUpdatedAt?: number
+  hubAuthor?: string
+}
 export interface ConflictPlan { [path: string]: ConflictChoice }
 
 /** Resolve a plan of choices into concrete operations. Pure function (testable in live-api.mjs). */
@@ -243,7 +252,7 @@ export const docSync = {
     const b = docBackend()
     if (b.kind !== 'http' || revision <= (latest.get(path) ?? 0)) return
     const d = await b.get(path)
-    applyAccepted(path, d?.body, d?.revision ?? revision, changesetId)
+    applyAccepted(path, d?.body, d?.revision ?? revision, changesetId, undefined, { updatedAt: d?.updatedAt, author: d?.session })
   },
 
   /** Transaction-consistent library followed by its durable change log. */
@@ -255,7 +264,7 @@ export const docSync = {
     const present = new Set(snapshot.docs.map(d => d.path))
     const previous = new Set([...(host.paths?.() ?? []), ...revisions.keys(), ...state.unsynced])
     const batch: Array<{ path: string; body: string | undefined }> = []
-    for (const d of snapshot.docs) applyAccepted(d.path, d.body, d.revision, undefined, batch)
+    for (const d of snapshot.docs) applyAccepted(d.path, d.body, d.revision, undefined, batch, { updatedAt: d.updatedAt })
     for (const path of previous) if (!present.has(path)) applyAccepted(path, undefined, revisions.get(path) ?? 0, undefined, batch)
     if (batch.length > 0) {
       if (host.putLocalBatch) host.putLocalBatch(batch)
@@ -305,7 +314,7 @@ export const docSync = {
       const list = Array.isArray(r?.changes) ? r.changes : []
       for (const c of list) {
         if (c.change === 'delete' || c.change === 'revert') structural = true
-        applyAccepted(c.path, c.body ?? undefined, c.revision, c.changesetId, batch)
+        applyAccepted(c.path, c.body ?? undefined, c.revision, c.changesetId, batch, { updatedAt: c.updatedAt })
         if (c.seq > after) after = c.seq
       }
       if (list.length < CHANGES_PAGE) { complete = true; break }
@@ -383,7 +392,7 @@ export const docSync = {
           after: libraryCursor,
           onChange: (change: LibraryChange) => {
             if (epoch !== libraryEpoch) return
-            applyAccepted(change.path, change.body ?? undefined, change.revision, change.changesetId)
+            applyAccepted(change.path, change.body ?? undefined, change.revision, change.changesetId, undefined, { updatedAt: change.updatedAt })
             if (change.seq > libraryCursor) libraryCursor = change.seq
             if (libMeta) {
               const patch: Partial<LibraryMeta> = {}
@@ -511,7 +520,16 @@ export const docSync = {
               clearPath(op.path)
             } else {
               if (fresh) {
-                const updated: ConflictEntry = { path: op.path, kind: 'diverged', hubBody: fresh.body, hubRevision: fresh.revision }
+                const updated: ConflictEntry = {
+                  path: op.path,
+                  kind: 'diverged',
+                  hubBody: fresh.body,
+                  hubRevision: fresh.revision,
+                  localBody: localBody ?? undefined,
+                  baseBody: accepted.get(op.path)?.body,
+                  ...(fresh.updatedAt ? { hubUpdatedAt: fresh.updatedAt } : {}),
+                  ...(fresh.session ? { hubAuthor: fresh.session } : {}),
+                }
                 const newConflicts = [...(state.conflicts ?? []).filter((c) => c.path !== op.path), updated]
                 set({ conflicts: newConflicts })
               }
@@ -541,14 +559,23 @@ export const docSync = {
 
   /** The live editor had unsaved typing when the hub's version arrived and could not merge the two: keep the typed version locally
    *  (not committed) and raise the normal conflict dialog, so the person chooses upload / use server / keep a copy. */
-  holdConflict(path: string, localBody: string, hubBody: string | undefined): void {
+  holdConflict(path: string, localBody: string, hubBody: string | undefined, opts?: { baseBody?: string; hubUpdatedAt?: number; hubAuthor?: string }): void {
     const h = host
     if (docBackend().kind !== 'http' || !h) return
     drafts[path] = localBody
     h.putLocal(path, localBody)
     markUnsynced(path)
     persistUnsynced(state.unsynced)
-    const conflict: ConflictEntry = { path, kind: classify(localBody, hubBody), hubBody, hubRevision: hubBody === undefined ? 0 : revisions.get(path) ?? 0 }
+    const conflict: ConflictEntry = {
+      path,
+      kind: classify(localBody, hubBody),
+      hubBody,
+      hubRevision: hubBody === undefined ? 0 : revisions.get(path) ?? 0,
+      localBody,
+      baseBody: opts?.baseBody ?? accepted.get(path)?.body,
+      ...(opts?.hubUpdatedAt !== undefined ? { hubUpdatedAt: opts.hubUpdatedAt } : {}),
+      ...(opts?.hubAuthor ? { hubAuthor: opts.hubAuthor } : {}),
+    }
     set({ conflicts: [...(state.conflicts ?? []).filter((c) => c.path !== path), conflict] })
   },
   /** Update the locally held draft for a conflicted path (e.g. continued typing after clicking "Handle later")
@@ -564,9 +591,15 @@ export const docSync = {
     persistUnsynced(state.unsynced)
     if (state.conflicts?.some((c) => c.path === path)) {
       set({
-        conflicts: state.conflicts.map((c) => (c.path === path ? { ...c, kind: classify(localBody, c.hubBody) } : c)),
+        conflicts: state.conflicts.map((c) => (c.path === path ? { ...c, localBody, kind: classify(localBody, c.hubBody) } : c)),
       })
     }
+  },
+  /** Local draft body stored for a path, if any. */
+  localDraftOf: (path: string): string | undefined => {
+    const d = drafts[path]
+    if (typeof d === 'string') return d
+    return host?.bodyOf(path)
   },
   /** Whether `path` has an unresolved conflict (the live editor pauses autosave until it is settled). */
   hasConflict: (path: string): boolean => !!state.conflicts?.some((c) => c.path === path),
@@ -781,9 +814,46 @@ async function settle(b: DocBackend, path: string, body: string | null, lang: La
   const mine = r.issues.find((i) => i.path === path)?.issues ?? r.issues.flatMap((i) => i.issues)
   markUnsynced(path)
   if (r.code === 'E_APPROVAL_REQUIRED') { pendingApproval = { path, body, lang }; set({ approval: { path, body } }); return }
-  if (r.code === 'E_CONFLICT' && mine.some((i) => i.code === 'E_STALE_BASE')) { set({ stale: { path } }); return }
+  if (r.code === 'E_CONFLICT' && mine.some((i) => i.code === 'E_STALE_BASE')) {
+    // DOC-02: Fetch the latest hub version and surface a diff-capable ConflictDialog instead of forcing a blind overwrite.
+    try {
+      const fresh = await b.get(path)
+      if (fresh) {
+        if (normBody(fresh.body) === normBody(body ?? undefined)) {
+          latest.set(path, fresh.revision)
+          revisions.set(path, fresh.revision)
+          remember(path, fresh.body, fresh.revision)
+          dropDrafts([path])
+          set({
+            unsynced: state.unsynced.filter((x) => x !== path),
+            unsyncedConflicts: state.unsyncedConflicts.filter((x) => x !== path),
+            conflicts: state.conflicts?.filter((x) => x.path !== path) ?? null,
+          })
+          return
+        }
+        const conflict: ConflictEntry = {
+          path,
+          kind: classify(body ?? undefined, fresh.body),
+          hubBody: fresh.body,
+          hubRevision: fresh.revision,
+          localBody: body ?? undefined,
+          baseBody: accepted.get(path)?.body,
+          ...(fresh.updatedAt ? { hubUpdatedAt: fresh.updatedAt } : {}),
+          ...(fresh.session ? { hubAuthor: fresh.session } : {}),
+        }
+        set({
+          conflicts: [...(state.conflicts ?? []).filter((c) => c.path !== path), conflict],
+          unsyncedConflicts: [...new Set([...state.unsyncedConflicts, path])],
+        })
+        return
+      }
+    } catch {
+      // Fallback to stale reload prompt if remote fetch is unreachable.
+    }
+    set({ stale: { path } })
+    return
+  }
   set({ issues: { path, list: mine, code: r.code } })
-  void b
 }
 
 function markUnsynced(path: string): void {
@@ -804,10 +874,12 @@ function applyAccepted(
   revision: number,
   changesetId?: string,
   batch?: Array<{ path: string; body: string | undefined }>,
+  meta?: { updatedAt?: number; author?: string },
 ): void {
   const h = host
   if (!h || revision < (latest.get(path) ?? 0)) return
   const local = h.bodyOf(path)
+  const prevAccepted = accepted.get(path)?.body
   // The echo of an earlier save of ours, arriving after we already typed further: accepted history, not someone else's change.
   const own = pushed.get(path)
   const echo = own?.indexOf(body ?? null) ?? -1
@@ -822,7 +894,16 @@ function applyAccepted(
   if (normBody(local) !== normBody(body) && (state.unsynced.includes(path) || chains.has(path))) {
     // Keep the hub's accepted body in the persisted cache (the cursor moves past this change); the draft stays in drafts.
     remember(path, body, revision)
-    const conflict: ConflictEntry = { path, kind: classify(local, body), hubBody: body, hubRevision: body === undefined ? 0 : revision }
+    const conflict: ConflictEntry = {
+      path,
+      kind: classify(local, body),
+      hubBody: body,
+      hubRevision: body === undefined ? 0 : revision,
+      localBody: local,
+      baseBody: prevAccepted,
+      ...(meta?.updatedAt !== undefined ? { hubUpdatedAt: meta.updatedAt } : {}),
+      ...(meta?.author ? { hubAuthor: meta.author } : {}),
+    }
     set({ conflicts: [...(state.conflicts ?? []).filter(c => c.path !== path), conflict], unsyncedConflicts: [...new Set([...state.unsyncedConflicts, path])] })
     return
   }

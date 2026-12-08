@@ -60,8 +60,24 @@ export interface Agent {
   needsLogin?: boolean
   /** Non-secret sign-in instruction reported by the device CLI (e.g. `Run cursor-agent login in terminal`). */
   loginHint?: string
+  /** Optional terminal command to initiate interactive CLI sign-in (from agent spec / `agent-profiles.json`). */
+  loginCommand?: string
+  /** Optional terminal command template to resume a session (`{{sessionId}}` placeholder). */
+  resumeCommand?: string
   /** True when the built-in Super Agent is active in standby mode waiting for a Model API gateway & model. */
   awaitingModel?: boolean
+  /** Authoritative server Bot Registry metadata (present for super / server-bot agents). */
+  botId?: string
+  botStatus?: 'active' | 'disabled' | 'deleted'
+  instructions?: string
+  color?: string
+  executionMode?: 'server' | 'local'
+  executorKind?: 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp'
+  executorEngine?: 'dsh' | 'claude' | 'codex' | 'external' | 'other'
+  hostDeviceId?: string | null
+  hostAgentId?: string | null
+  primarySessionId?: string | null
+  runtimeHealth?: 'healthy' | 'degraded' | 'circuit_open'
 }
 
 export type TaskState = 'queued' | 'running' | 'paused' | 'manual' | 'waiting_user' | 'waiting_device' | 'review' | 'done' | 'failed' | 'cancelled'
@@ -154,6 +170,10 @@ export interface Session {
   /** Latest non-empty message preview (privacy='normal' only). */
   lastPreview?: string
   taskId?: string
+  /** Owning server Bot id when this session belongs to a Bot (survives device/executor rebinding). */
+  botId?: string | null
+  executionMode?: 'server' | 'local'
+  executorKind?: 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp' | 'custom'
   lastAt: string
   /** Cross-device read watermark from hub (epoch ms); synced across desktop & mobile clients. */
   lastReadAt?: number

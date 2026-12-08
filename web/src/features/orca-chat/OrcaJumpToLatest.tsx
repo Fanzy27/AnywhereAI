@@ -33,7 +33,7 @@ export const OrcaJumpToLatest = memo(function OrcaJumpToLatest({
       onClick={onJump}
     >
       <ArrowDown size={14} aria-hidden />
-      <span>{label}</span>
+      <span>{t('cx.jump')}</span>
       {unreadCount > 0 && <span className="orca-jump-badge">{unreadCount > 99 ? '99+' : unreadCount}</span>}
     </button>
   )

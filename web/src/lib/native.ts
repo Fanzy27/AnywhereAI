@@ -5,6 +5,8 @@
 //                                toggleMaximize, setTitleBarOverlay, notify, setBadge, onCapture, onNavigate, openExternal }
 //   Capacitor injects          window.Capacitor + plugins (LocalNotifications, Badge via app plugin) — loaded lazily by name.
 
+import { shouldSilenceInQuietHours, type QuietCategory, type QuietHoursConfig } from '../pages/settings/quietHours'
+
 type Kind = 'electron' | 'capacitor' | 'web'
 export interface TitleBarInfo {
   /** 'hiddenInset' = macOS traffic lights drawn inside the content; 'overlay' = Windows/Linux caption buttons on top. */
@@ -210,17 +212,47 @@ const SAFE_NOTIFICATION_HASH_RE = /^#\/(?!\/)[^\s\x00-\x1f\x7f\\]{0,480}$/
 const REMINDER_ID_MIN = 1000
 const REMINDER_ID_MAX = 1060
 
+let activeQuietHoursConfig: QuietHoursConfig | null = null
+
+/** NOTIF-01: Keep active quiet-hours policy synced across Desktop, Web, and Mobile local notifications. */
+export function setActiveQuietHours(cfg: QuietHoursConfig | null): void {
+  activeQuietHoursConfig = cfg
+}
+
+export function getActiveQuietHours(): QuietHoursConfig | null {
+  return activeQuietHoursConfig
+}
+
+/** SHELL-06: Trigger a subtle native haptic tick on Capacitor mobile (no-op on web/desktop). */
+export function triggerHaptic(style: 'light' | 'medium' = 'light'): void {
+  const h = cap('Haptics')
+  if (!h) return
+  try {
+    if (typeof h.impact === 'function') {
+      void Promise.resolve(h.impact({ style: style === 'medium' ? 'MEDIUM' : 'LIGHT' })).catch(() => undefined)
+    } else if (typeof h.selectionChanged === 'function') {
+      void Promise.resolve(h.selectionChanged()).catch(() => undefined)
+    }
+  } catch { /* ignore unsupported haptics */ }
+}
+
 /** Validate a notification click target hash (only safe in-app `#/...` routes). */
 export function sanitizeNativeNotificationHash(raw: unknown): string | undefined {
   return typeof raw === 'string' && SAFE_NOTIFICATION_HASH_RE.test(raw) ? raw : undefined
 }
 
-/** Show a notification now. Returns false if nothing could be shown (permission denied etc.). */
+/** Show a notification now. Returns false if silenced by quiet hours or if nothing could be shown. */
 export async function notifyNow(
   title: string,
   body: string,
-  opts?: { hash?: string; key?: string; tags?: readonly string[] },
+  opts?: { hash?: string; key?: string; tags?: readonly string[]; category?: QuietCategory; bypassQuietHours?: boolean; nowMs?: number },
 ): Promise<boolean> {
+  if (!opts?.bypassQuietHours && activeQuietHoursConfig) {
+    const category: QuietCategory = opts?.category ?? 'proactive'
+    if (shouldSilenceInQuietHours(activeQuietHoursConfig, category, opts?.nowMs ?? Date.now())) {
+      return false
+    }
+  }
   const safeHash = sanitizeNativeNotificationHash(opts?.hash)
   const cleanKey = typeof opts?.key === 'string' && opts.key.trim() ? opts.key.trim().slice(0, 180) : undefined
   const cleanTags = Array.isArray(opts?.tags)
@@ -605,20 +637,30 @@ export function registerBackHandler(handler: () => boolean): () => void {
   }
 }
 
+let phoneDirectChatRootActive = false
+
+/** SHELL-03: Inform Android Back routing when phone Scheme A (`direct`) is at its top-level keeper chat root. */
+export function setPhoneDirectChatRoot(active: boolean): void {
+  phoneDirectChatRootActive = active
+}
+
 /**
- * Pure structural Back target for phone routes (`null` means we are at the Home root and should minimize the app).
+ * Pure structural Back target for phone routes (`null` means we are at the Home/root and should minimize the app).
  * Prevents Android hardware/gesture Back from bouncing back into closed conversations or stale draft URLs via
  * raw `window.history.back()`.
  */
-export function resolvePhoneBackHash(hash: string): string | null {
+export function resolvePhoneBackHash(hash: string, opts?: { directChatRoot?: boolean }): string | null {
   const pathOnly = (hash || '').replace(/^#/, '').split('?')[0] ?? ''
   const segs = pathOnly.split('/').filter(Boolean)
   const page = segs[0] ?? 'today'
   const hasSub = segs.length > 1
-  if (page === 'chat') return hasSub ? '#/chat' : '#/today'
+  if (page === 'chat') {
+    if (opts?.directChatRoot) return null
+    return hasSub ? '#/chat' : '#/today'
+  }
   if (page === 'settings') return hasSub ? '#/settings' : '#/today'
   if (page === 'calendar' || page === 'sources' || page === 'console') return '#/settings'
-  if (page === 'docs') return hasSub ? '#/docs' : '#/today'
+  if (page === 'docs') return hasSub ? '#/docs' : '#/settings'
   if (page === 'inbox') return hasSub ? '#/inbox' : '#/today'
   if (page === 'today') return null
   return '#/today'
@@ -636,7 +678,7 @@ export function dispatchBackAction(minimize?: () => void): boolean {
     } catch { /* isolate handler */ }
   }
   if (typeof window !== 'undefined') {
-    const target = resolvePhoneBackHash(window.location.hash)
+    const target = resolvePhoneBackHash(window.location.hash, { directChatRoot: phoneDirectChatRootActive })
     if (target !== null) {
       window.location.replace(target)
       return true

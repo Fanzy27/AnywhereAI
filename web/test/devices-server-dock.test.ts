@@ -74,6 +74,10 @@ const makeViteShimPlugin = (): Plugin => ({
             devices: m.devices,
             agents: m.agents,
             sources: m.sources,
+            todos: m.todos,
+            events: m.events,
+            inbox: m.inbox,
+            docs: m.docs,
             documentBodies: {},
           }
         }
@@ -173,6 +177,8 @@ async function _loadBundle() {
         import SettingsPage, {
           COMMON_SETTINGS_IDS,
           ADVANCED_SETTINGS_IDS,
+          DESKTOP_SETTINGS_GROUPS,
+          filterSettingsSections,
           isAdvancedSettingsSection,
         } from './src/pages/settings/index'
         export {
@@ -193,6 +199,8 @@ async function _loadBundle() {
           SettingsPage,
           COMMON_SETTINGS_IDS,
           ADVANCED_SETTINGS_IDS,
+          DESKTOP_SETTINGS_GROUPS,
+          filterSettingsSections,
           isAdvancedSettingsSection,
         }
       `,
@@ -405,13 +413,13 @@ test('DevicesAgentsModal groups Work Agents by computer/SSH device, filters bots
   }
 })
 
-test('Layered Desktop Settings shows 5 common items + default-collapsed Advanced accordion that auto-expands on advanced routes', async () => {
+test('Desktop Settings renders searchable 3-group flat nav without blind-box fold and hides mobile-only widgets', async () => {
   const mod = await loadBundle()
 
   assert.deepEqual(mod.COMMON_SETTINGS_IDS, ['devices', 'agents', 'server', 'notifications', 'appearance'])
   assert.equal(mod.ADVANCED_SETTINGS_IDS.length, 11)
   const combined = new Set([...mod.COMMON_SETTINGS_IDS, ...mod.ADVANCED_SETTINGS_IDS])
-  assert.equal(combined.size, 16, 'Common + Advanced must cover all 16 settings sections without overlap')
+  assert.equal(combined.size, 16, 'Common + Advanced legacy exports must still cover all 16 settings sections')
 
   for (const id of mod.COMMON_SETTINGS_IDS) {
     assert.equal(mod.isAdvancedSettingsSection(id), false)
@@ -420,36 +428,39 @@ test('Layered Desktop Settings shows 5 common items + default-collapsed Advanced
     assert.equal(mod.isAdvancedSettingsSection(id), true)
   }
 
+  const desktopIds = mod.DESKTOP_SETTINGS_GROUPS.flatMap((g: { items: readonly string[] }) => [...g.items])
+  assert.equal(desktopIds.length, 15, 'Desktop flat nav covers 15 desktop sections (excludes mobile-only widgets)')
+  assert.ok(!desktopIds.includes('widgets'), 'Desktop nav hides mobile-only widgets item')
+  assert.ok(desktopIds.includes('mcp') && desktopIds.includes('autonomy') && desktopIds.includes('about'))
+
   ensureDomStubs({ desktop: false, width: 1280 })
   mod.clearHub()
   for (const lang of ['zh', 'en'] as const) {
     mod.__setTestLang(lang)
 
-    // Default / common route -> Advanced accordion collapsed by default
-    const commonHtml = mod.renderToStaticMarkup(
+    const html = mod.renderToStaticMarkup(
       mod.React.createElement(
         mod.I18nProvider,
         { lang },
         mod.React.createElement(mod.SettingsPage, { param: 'appearance', go: () => {} }),
       ),
     )
-    assert.ok(commonHtml.includes('data-testid="settings-common-group"'))
-    assert.ok(commonHtml.includes('data-testid="settings-advanced-toggle"'))
-    assert.ok(commonHtml.includes('aria-expanded="false"'), 'Advanced accordion must be collapsed by default on common settings')
-    assert.ok(!commonHtml.includes('data-testid="settings-advanced-list"'), 'Advanced items must stay folded when collapsed')
-    assert.ok(commonHtml.includes(lang === 'zh' ? '常用设置' : 'Common'))
-    assert.ok(commonHtml.includes(lang === 'zh' ? '高级设置' : 'Advanced'))
+    assert.ok(html.includes('data-testid="settings-nav-search"'), 'Desktop settings nav must render search box')
+    assert.ok(html.includes('data-testid="settings-group-connect"'))
+    assert.ok(html.includes('data-testid="settings-group-control"'))
+    assert.ok(html.includes('data-testid="settings-group-app"'))
+    assert.ok(html.includes('data-settings-sec="mcp"'), 'MCP must be directly visible without accordion')
+    assert.ok(html.includes('data-settings-sec="about"'), 'About must be directly visible without accordion')
+    assert.ok(!html.includes('data-settings-sec="widgets"'), 'Mobile-only widgets must not leak into desktop nav')
 
-    // Deep-linking directly to an advanced section -> Advanced accordion auto-expands
-    const advHtml = mod.renderToStaticMarkup(
+    // Deep-linking directly to widgets still renders cleanly even though hidden from desktop nav
+    const widgetsHtml = mod.renderToStaticMarkup(
       mod.React.createElement(
         mod.I18nProvider,
         { lang },
-        mod.React.createElement(mod.SettingsPage, { param: 'about', go: () => {} }),
+        mod.React.createElement(mod.SettingsPage, { param: 'widgets', go: () => {} }),
       ),
     )
-    assert.ok(advHtml.includes('aria-expanded="true"'), 'Advanced accordion must auto-expand when visiting an advanced section route')
-    assert.ok(advHtml.includes('data-testid="settings-advanced-list"'))
-    assert.ok(advHtml.includes('data-settings-sec="about"'))
+    assert.ok(widgetsHtml.includes('id="settings-title"'))
   }
 })

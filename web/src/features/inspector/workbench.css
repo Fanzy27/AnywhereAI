@@ -1996,6 +1996,57 @@
   background: var(--surface-3);
   color: var(--text);
 }
+.orca-html-diag {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--warn, #b45309) 28%, var(--line));
+  background: color-mix(in srgb, var(--warn, #b45309) 8%, var(--surface));
+  color: var(--text);
+  font-size: 11.5px;
+  line-height: 1.4;
+  flex: none;
+}
+.orca-html-diag-ic {
+  flex: none;
+  color: var(--warn, #b45309);
+}
+.orca-html-diag-msg {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-word;
+}
+.orca-html-diag-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.orca-html-diag-btn:hover { background: var(--surface-3); }
+.orca-html-diag-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.orca-html-diag-x:hover { background: var(--surface-3); color: var(--text); }
 .orca-html-stage {
   position: relative;
   display: flex;
@@ -3397,4 +3448,100 @@
 
 @media (prefers-reduced-motion: reduce) {
   .aa-ws-tab-dot.is-running { animation: none; }
+}
+
+/* ---- Batch 4 G2.3: Narrow desktop / tablet (<1100px) slide-over Inspector drawer ---- */
+.orca-drawer-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 64;
+  background: rgba(0, 0, 0, .28);
+  animation: fade-in 140ms ease;
+}
+.cx-inspector.is-drawer-overlay {
+  position: fixed !important;
+  top: var(--topstrip-h, 40px);
+  right: 0;
+  bottom: 0;
+  width: min(460px, 88vw) !important;
+  max-width: 88vw !important;
+  min-width: 300px;
+  z-index: 65;
+  margin: 0 !important;
+  border-radius: 12px 0 0 0 !important;
+  border-left: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-float, -12px 0 32px rgba(0, 0, 0, .22));
+  background: var(--surface);
+}
+.orca-drawer-bar {
+  border-bottom: 1px solid var(--line);
+}
+
+/* ---- Batch 4 G2.4: Terminal toolbar (Clear, Search, + New Terminal) ---- */
+.cx-terminal-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 3px 8px;
+  background: #1b1f26;
+  border-bottom: 1px solid rgba(255, 255, 255, .08);
+  color: #c5ccd8;
+}
+.cx-terminal-bar-spacer {
+  flex: 1 1 auto;
+}
+.cx-terminal-bar-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.cx-terminal-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #aeb7c6;
+  cursor: pointer;
+}
+.cx-terminal-tool-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, .1);
+  color: #ffffff;
+}
+.cx-terminal-tool-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.cx-terminal-search {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 6px;
+  height: 24px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, .08);
+}
+.cx-terminal-search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: #f0f3f8;
+  font: inherit;
+  font-size: 12px;
+}
+.cx-terminal-search-count {
+  flex: none;
+  font-size: 11px;
+  color: #9ba5b5;
+  font-variant-numeric: tabular-nums;
 }

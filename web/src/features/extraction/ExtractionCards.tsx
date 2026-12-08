@@ -7,7 +7,7 @@
  */
 import { Component, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ErrorInfo, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import { MarkdownDelegateProvider } from '@deepseek-ai/dsh-client-ui-primitives'
-import { CheckSquare, ExternalLink, FileCode2, FileText, Folder, Globe, Image as ImageIcon, Loader2, Lock, MessageSquare, Quote } from 'lucide-react'
+import { CheckSquare, Clock, ExternalLink, FileCode2, FileText, Folder, Globe, Image as ImageIcon, Loader2, Lock, MessageSquare, Pencil, Quote, RefreshCw } from 'lucide-react'
 import { ChevronDown } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -270,9 +270,11 @@ function cleanPreviewMarkdown(text: string): string {
   return trimmed
 }
 
-export function CandidateCard({ candidate, onChanged, emphasized, stickyDock, selection }: {
+export function CandidateCard({ candidate, onChanged, onOpenDoc, onSnooze, emphasized, stickyDock, selection }: {
   candidate: Candidate
   onChanged: () => Promise<void>
+  onOpenDoc?: (path: string) => void
+  onSnooze?: () => void
   emphasized?: boolean
   stickyDock?: boolean
   selection?: { eligible: boolean; checked: boolean; onToggle: () => void }
@@ -288,6 +290,13 @@ export function CandidateCard({ candidate, onChanged, emphasized, stickyDock, se
   const [ignoring, setIgnoring] = useState(false)
   const [reason, setReason] = useState('')
   const [showReasoning, setShowReasoning] = useState(false)
+  const [editing, setEditing] = useState(false)
+  const [editTodoText, setEditTodoText] = useState('')
+  const [editTodoDue, setEditTodoDue] = useState('')
+  const [editTodoPrio, setEditTodoPrio] = useState<'' | 'high' | 'medium' | 'low'>('')
+  const [editTodoProject, setEditTodoProject] = useState('')
+  const [editTargetPath, setEditTargetPath] = useState('')
+  const [editDocContent, setEditDocContent] = useState('')
   const detailReqRef = useRef(0)
 
   const loadDetail = async (): Promise<void> => {
@@ -305,7 +314,7 @@ export function CandidateCard({ candidate, onChanged, emphasized, stickyDock, se
   useEffect(() => {
     const req = ++detailReqRef.current
     setDetailLoading(true); setDetailError(null); setDetail(null)
-    setIgnoring(false); setReason(''); setError(null); setShowReasoning(false)
+    setIgnoring(false); setReason(''); setError(null); setShowReasoning(false); setEditing(false)
     void getCandidate(candidate.id)
       .then((d) => { if (req === detailReqRef.current) setDetail(d) })
       .catch((e: unknown) => { if (req === detailReqRef.current) setDetailError(errorCodeOf(e)) })
@@ -317,6 +326,50 @@ export function CandidateCard({ candidate, onChanged, emphasized, stickyDock, se
   const todo = todoPayloadOf(candidate.payload)
   const payloadKnown = doc !== undefined || todo !== undefined
   const target = doc?.target ?? todo?.target
+
+  const beginEdit = () => {
+    if (todo) {
+      setEditTodoText(todo.line.text)
+      setEditTodoDue(todo.line.due ?? '')
+      setEditTodoPrio(todo.line.prio ?? '')
+      setEditTodoProject(todo.line.project ?? '')
+      setEditTargetPath(todo.target.path)
+    } else if (doc) {
+      setEditTargetPath(doc.target.path)
+      setEditDocContent(doc.patch.text ?? '')
+    }
+    setEditing(true)
+  }
+
+  const buildEditedPayload = (): Record<string, unknown> | undefined => {
+    if (!editing) return undefined
+    const raw = (candidate.payload && typeof candidate.payload === 'object' ? candidate.payload : {}) as Record<string, unknown>
+    if (todo) {
+      const nextText = editTodoText.trim() || todo.line.text
+      const nextPath = editTargetPath.trim() || todo.target.path
+      return {
+        ...raw,
+        target: { ...todo.target, path: nextPath },
+        line: {
+          ...todo.line,
+          text: nextText,
+          ...(editTodoDue.trim() ? { due: editTodoDue.trim() } : { due: undefined }),
+          ...(editTodoPrio ? { prio: editTodoPrio } : { prio: undefined }),
+          ...(editTodoProject.trim() ? { project: editTodoProject.trim() } : { project: undefined }),
+        },
+      }
+    }
+    if (doc) {
+      const nextPath = editTargetPath.trim() || doc.target.path
+      const nextPatch = { ...doc.patch, text: editDocContent }
+      return {
+        ...raw,
+        target: { ...doc.target, path: nextPath },
+        patch: nextPatch,
+      }
+    }
+    return undefined
+  }
   const why = doc?.why ?? todo?.why ?? ''
   const tier = confidenceTier(Number.isFinite(candidate.confidence) ? candidate.confidence : 0)
   const hits = visibleDedupeHits(candidate.dedupe)
@@ -349,11 +402,16 @@ export function CandidateCard({ candidate, onChanged, emphasized, stickyDock, se
     if (busy || !payloadKnown) return
     setBusy('approve'); setError(null)
     try {
-      const res = await decideCandidate(candidate.id, { action: 'approve' })
+      const editedPayload = buildEditedPayload()
+      const res = await decideCandidate(candidate.id, {
+        action: 'approve',
+        ...(editedPayload ? { payload: editedPayload } : {}),
+      })
       if (!res.ok) {
         setError('E_CONFLICT')
         return
       }
+      setEditing(false)
       void docSync.hydrate()
       const cid = res.changesetId
       toast(t('inbox.extract.candidate.approved'), {
@@ -481,13 +539,68 @@ export function CandidateCard({ candidate, onChanged, emphasized, stickyDock, se
 
         {!hasPreview && target && (
           <p className="ext-target">
-            {target.section
-              ? t('inbox.extract.candidate.targetWithSection', { path: target.path, section: stripHeadingHashes(target.section) })
-              : t('inbox.extract.candidate.target', { path: target.path })}
+            {onOpenDoc ? (
+              <button type="button" className="ext-link" onClick={() => onOpenDoc(target.path)}>
+                {target.section
+                  ? t('inbox.extract.candidate.targetWithSection', { path: target.path, section: stripHeadingHashes(target.section) })
+                  : t('inbox.extract.candidate.target', { path: target.path })}
+              </button>
+            ) : (
+              target.section
+                ? t('inbox.extract.candidate.targetWithSection', { path: target.path, section: stripHeadingHashes(target.section) })
+                : t('inbox.extract.candidate.target', { path: target.path })
+            )}
           </p>
         )}
 
-        {todo && (
+        {editing && todo && (
+          <div className="ext-cand-edit" data-testid={`cand-edit-form-${candidate.id}`}>
+            <label className="field-label">{t('inbox.extract.candidate.editTodoText')}</label>
+            <input className="input" value={editTodoText} onChange={(e) => setEditTodoText(e.target.value)} />
+            <div className="ext-cand-edit-grid">
+              <div>
+                <label className="field-label">{t('todoDetail.due')}</label>
+                <input type="date" className="input" value={editTodoDue} onChange={(e) => setEditTodoDue(e.target.value)} />
+              </div>
+              <div>
+                <label className="field-label">{t('todoDetail.prio')}</label>
+                <SelectField
+                  value={editTodoPrio}
+                  ariaLabel={t('todoDetail.prio')}
+                  sheetTitle={t('todoDetail.prio')}
+                  options={[
+                    { value: '', label: t('todoLaunch.prio.none') },
+                    { value: 'high', label: t('todoLaunch.prio.high') },
+                    { value: 'medium', label: t('todoLaunch.prio.medium') },
+                    { value: 'low', label: t('todoLaunch.prio.low') },
+                  ]}
+                  onChange={(v) => setEditTodoPrio(v as '' | 'high' | 'medium' | 'low')}
+                />
+              </div>
+            </div>
+            <div className="ext-cand-edit-grid">
+              <div>
+                <label className="field-label">{t('inbox.extract.candidate.editProject')}</label>
+                <input className="input" value={editTodoProject} onChange={(e) => setEditTodoProject(e.target.value)} />
+              </div>
+              <div>
+                <label className="field-label">{t('inbox.extract.candidate.editPath')}</label>
+                <input className="input" value={editTargetPath} onChange={(e) => setEditTargetPath(e.target.value)} />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {editing && doc && (
+          <div className="ext-cand-edit" data-testid={`cand-edit-form-${candidate.id}`}>
+            <label className="field-label">{t('inbox.extract.candidate.editPath')}</label>
+            <input className="input" value={editTargetPath} onChange={(e) => setEditTargetPath(e.target.value)} />
+            <label className="field-label">{t('inbox.extract.candidate.editContent')}</label>
+            <AutoGrowTextarea className="input" minRows={3} value={editDocContent} onChange={(e) => setEditDocContent(e.target.value)} />
+          </div>
+        )}
+
+        {!editing && todo && (
           <div className="ext-todo-preview">
             <p className="ext-line">{t('inbox.extract.candidate.todoLine', { text: todo.line.text })}</p>
             {(todo.line.due || todo.line.prio || todo.line.project) && (
@@ -532,7 +645,7 @@ export function CandidateCard({ candidate, onChanged, emphasized, stickyDock, se
               : detail?.preview
                 ? <>
                     {detail.preview.staleness && <p className="ext-warn">{t('inbox.extract.candidate.stale', { detail: detail.preview.staleness })}</p>}
-                    <DiffView diff={detail.preview.diff} target={target} />
+                    <DiffView diff={detail.preview.diff} target={target} onOpenDoc={onOpenDoc} />
                   </>
                 : <p className="ext-faint">{t('inbox.extract.candidate.previewUnavailable')}</p>}
 
@@ -545,7 +658,23 @@ export function CandidateCard({ candidate, onChanged, emphasized, stickyDock, se
               : t('inbox.extract.candidate.needsReview')}
           </p>
         )}
-        {error && <p className="ext-error" role="alert">{t('inbox.extract.candidate.error', { error: errText(t, error) })}</p>}
+        {error && (
+          <p className="ext-error" role="alert">
+            <span>{t('inbox.extract.candidate.error', { error: errText(t, error) })}</span>
+            {(error === 'E_CONFLICT' || error === 'E_STALE_BASE') && (
+              <>
+                {' '}
+                <button
+                  type="button"
+                  className="ext-link"
+                  onClick={() => { setError(null); void loadDetail(); void onChanged() }}
+                >
+                  <RefreshCw size={12} aria-hidden /> {t('inbox.extract.candidate.refreshCard')}
+                </button>
+              </>
+            )}
+          </p>
+        )}
       </div>
 
       {stickyDock ? (
@@ -580,6 +709,24 @@ export function CandidateCard({ candidate, onChanged, emphasized, stickyDock, se
                 {t(isLowRiskAppend ? 'inbox.extract.candidate.lowRiskHint' : 'inbox.extract.candidate.docHint')}
               </span>
               <div className="ext-cand-dock-btns">
+                {payloadKnown && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="ext-pill-soft"
+                    icon={Pencil}
+                    disabled={busy !== null}
+                    data-cand-edit="true"
+                    onClick={() => (editing ? setEditing(false) : beginEdit())}
+                  >
+                    {editing ? t('common.cancel') : t('inbox.extract.candidate.edit')}
+                  </Button>
+                )}
+                {onSnooze && (
+                  <Button size="sm" variant="ghost" className="ext-pill-soft" icon={Clock} disabled={busy !== null} onClick={onSnooze}>
+                    {t('inbox.snooze.btn')}
+                  </Button>
+                )}
                 <Button size="sm" variant="ghost" className="ext-pill-soft" disabled={busy !== null} onClick={() => setIgnoring(true)}>
                   {t('inbox.extract.candidate.ignore')}
                 </Button>
@@ -589,7 +736,7 @@ export function CandidateCard({ candidate, onChanged, emphasized, stickyDock, se
                   </Button>
                 )}
                 <Button size="sm" variant={emphasized && candidate.status !== 'needs_review' ? 'primary' : 'secondary'} className="ext-pill-cta" disabled={busy !== null || !payloadKnown} onClick={() => void approve()}>
-                  {busy === 'approve' ? t('common.loading') : t('inbox.extract.candidate.approve')}
+                  {busy === 'approve' ? t('common.loading') : t(editing ? 'inbox.extract.candidate.approveEdited' : 'inbox.extract.candidate.approve')}
                 </Button>
               </div>
             </div>
@@ -614,8 +761,18 @@ export function CandidateCard({ candidate, onChanged, emphasized, stickyDock, se
             </Button>
           )}
           <Button size="sm" variant={emphasized && candidate.status !== 'needs_review' ? 'primary' : 'secondary'} disabled={busy !== null || !payloadKnown} onClick={() => void approve()}>
-            {busy === 'approve' ? t('common.loading') : t('inbox.extract.candidate.approve')}
+            {busy === 'approve' ? t('common.loading') : t(editing ? 'inbox.extract.candidate.approveEdited' : 'inbox.extract.candidate.approve')}
           </Button>
+          {payloadKnown && (
+            <Button size="sm" variant="ghost" icon={Pencil} disabled={busy !== null} data-cand-edit="true" onClick={() => (editing ? setEditing(false) : beginEdit())}>
+              {editing ? t('common.cancel') : t('inbox.extract.candidate.edit')}
+            </Button>
+          )}
+          {onSnooze && (
+            <Button size="sm" variant="ghost" icon={Clock} disabled={busy !== null} onClick={onSnooze}>
+              {t('inbox.snooze.btn')}
+            </Button>
+          )}
           <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setIgnoring(true)}>{t('inbox.extract.candidate.ignore')}</Button>
         </div>
       )}
@@ -712,10 +869,11 @@ export function FailedTaskCandidateCard({ candidate, onChanged, emphasized }: { 
   )
 }
 
-function DiffView({ diff, target }: { diff: CandidateDiff; target?: { path: string; section?: string } }) {
+function DiffView({ diff, target, onOpenDoc }: { diff: CandidateDiff; target?: { path: string; section?: string }; onOpenDoc?: (path: string) => void }) {
   const t = useT()
   const [rawMode, setRawMode] = useState(false)
-  const { rows, omitted } = diffRows(diff)
+  const [showAll, setShowAll] = useState(false)
+  const { rows, omitted } = diffRows(diff, showAll ? Number.MAX_SAFE_INTEGER : 12)
   if (rows.length === 0) return <p className="ext-faint">{t('inbox.extract.candidate.diffEmpty')}</p>
   const hasDeletes = rows.some((r) => r.kind === 'removed')
   const sectionLabel = stripHeadingHashes(target?.section)
@@ -726,7 +884,11 @@ function DiffView({ diff, target }: { diff: CandidateDiff; target?: { path: stri
           <FileText size={13} aria-hidden />
           {target ? (
             <span className="ext-diff-card-path">
-              <span>{target.path}</span>
+              {onOpenDoc ? (
+                <button type="button" className="ext-link" onClick={() => onOpenDoc(target.path)}>{target.path}</button>
+              ) : (
+                <span>{target.path}</span>
+              )}
               {sectionLabel && (
                 <>
                   <span className="ext-diff-card-sep" aria-hidden>›</span>
@@ -768,7 +930,11 @@ function DiffView({ diff, target }: { diff: CandidateDiff; target?: { path: stri
           {rows.map((r, i) => (
             <div key={i} className={r.kind === 'added' ? 'is-add' : 'is-del'}>{r.kind === 'added' ? '+' : '−'} {r.text}</div>
           ))}
-          {omitted > 0 && <div className="ext-more">{t('inbox.extract.candidate.moreLines', { n: omitted })}</div>}
+          {omitted > 0 && (
+            <button type="button" className="ext-more ext-more-btn" onClick={() => setShowAll(true)} data-expand="true">
+              {t('inbox.extract.candidate.moreLines', { n: omitted })}
+            </button>
+          )}
         </div>
       ) : (
         <div className="ext-diff-reader">
@@ -777,7 +943,11 @@ function DiffView({ diff, target }: { diff: CandidateDiff; target?: { path: stri
               <AcceptanceMarkdown text={cleanPreviewMarkdown(r.text)} compact />
             </div>
           ))}
-          {omitted > 0 && <div className="ext-diff-reader-more">{t('inbox.extract.candidate.moreLines', { n: omitted })}</div>}
+          {omitted > 0 && (
+            <button type="button" className="ext-diff-reader-more ext-more-btn" onClick={() => setShowAll(true)} data-expand="true">
+              {t('inbox.extract.candidate.moreLines', { n: omitted })}
+            </button>
+          )}
         </div>
       )}
     </div>
@@ -1193,6 +1363,9 @@ function TaskProposalCardBody({ proposal, onChanged, onDispatchFailed, emphasize
         <div className="ext-block">
           <p className="ext-warn" role="status">{t('inbox.extract.proposal.dispatchFailed', { code: dispatchFail })}</p>
           <div className="ext-actions">
+            <Button size="sm" variant="primary" icon={RefreshCw} disabled={busy !== null} onClick={() => { setDispatchFail(null); void approve() }}>
+              {busy === 'approve' ? t('common.loading') : t('inbox.extract.proposal.retryDispatch')}
+            </Button>
             <Button size="sm" variant="ghost" onClick={() => void onChanged()}>{t('inbox.extract.proposal.dispatchAck')}</Button>
           </div>
         </div>
@@ -1500,11 +1673,12 @@ export function AcceptanceCard({
   const isBlocker = acceptance.cardKind === 'blocker'
   const [expanded, setExpanded] = useState(false)
   const [contextExpanded, setContextExpanded] = useState(false)
-  const [linksOpen, setLinksOpen] = useState(false)
+  const [linksOpen, setLinksOpen] = useState(true)
   const [rejecting, setRejecting] = useState(false)
   const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null)
   const [note, setNote] = useState('')
   const [busy, setBusy] = useState<'accept' | 'reject' | 'reply' | null>(null)
+  const busyRef = useRef(false)
   const [error, setError] = useState<string | null>(null)
 
   const linkedProject = useMemo(
@@ -1597,7 +1771,7 @@ export function AcceptanceCard({
   )
 
   const decide = async (action: 'accept' | 'reject' | 'reply'): Promise<void> => {
-    if (busy) return
+    if (busy || busyRef.current) return
     const trimmed = note.trim()
     if (action === 'reply' && trimmed === '') {
       setError('E_VALIDATION_REPLY')
@@ -1607,6 +1781,7 @@ export function AcceptanceCard({
       setError('E_VALIDATION_BLOCKER')
       return
     }
+    busyRef.current = true
     setBusy(action); setError(null)
     try {
       const res = await decideAcceptance(acceptance.id, {
@@ -1626,7 +1801,25 @@ export function AcceptanceCard({
         )
       } else if (action === 'accept' && res.completedTodos && res.completedTodos.length > 0) {
         void docSync.hydrate()
-        toast(t('inbox.extract.acceptance.acceptedWithTodos', { n: res.completedTodos.length }), { tone: 'ok', groupKey: 'inbox:acceptance:accept' })
+        const cids = res.completedTodos.map((x) => x.changesetId).filter((x): x is string => Boolean(x))
+        toast(t('inbox.extract.acceptance.acceptedWithTodos', { n: res.completedTodos.length }), {
+          tone: 'ok',
+          groupKey: 'inbox:acceptance:accept',
+          ...(cids.length > 0
+            ? {
+                undo: () => {
+                  void (async () => {
+                    for (let i = cids.length - 1; i >= 0; i--) {
+                      await docBackend().revert(cids[i]!).catch(() => undefined)
+                    }
+                    void docSync.hydrate()
+                    await onChanged()
+                    toast(t('toast.undone'))
+                  })()
+                },
+              }
+            : {}),
+        })
       } else {
         toast(
           t(action === 'accept' ? 'inbox.extract.acceptance.accepted' : 'inbox.extract.acceptance.rejected'),
@@ -1637,7 +1830,7 @@ export function AcceptanceCard({
       if (action === 'reply' && mobileNewestFirst) {
         headerRef.current?.closest('.mob-inbox-det-body')?.scrollTo({ top: 0, behavior: 'smooth' })
       }
-    } catch (e) { setError(errorCodeOf(e)) } finally { setBusy(null) }
+    } catch (e) { setError(errorCodeOf(e)) } finally { busyRef.current = false; setBusy(null) }
   }
 
   const hasAttachments = orderedFiles.length > 0 || orderedHtmlDocs.length > 0 || orderedUrls.length > 0 || orderedImages.length > 0
@@ -1652,11 +1845,12 @@ export function AcceptanceCard({
         data-testid="acceptance-html-doc-item"
         data-doc-path={doc.path}
         title={doc.path}
-        className="ext-acc-att-chip"
+        className="ext-acc-att-chip is-html-interactive"
         onClick={() => (onPreviewDoc ? onPreviewDoc(doc) : onOpenDoc?.(doc.path))}
       >
         <FileCode2 size={14} aria-hidden />
         <span className="ext-acc-att-label">{label}</span>
+        <span className="ext-acc-att-badge">{t('inbox.extract.acceptance.interactivePreview')}</span>
       </button>
     )
   }
@@ -1667,6 +1861,7 @@ export function AcceptanceCard({
     const hasHubCopy = Boolean(f.attachmentId)
     const devOnline = hasHubCopy || (dev ? dev.state !== 'offline' : true)
     const displayPath = f.path || f.name || f.attachmentId || 'file'
+    const isHtmlFile = isHtmlDocPath(displayPath) || Boolean(f.mimeType && /^text\/html\b/i.test(f.mimeType))
     const fileKey = openFileKey({ path: displayPath, deviceId: f.deviceId, attachmentId: f.attachmentId })
     const isOpen = activeFileKey === fileKey
     const label = f.title?.trim() || f.name?.trim() || baseName(displayPath)
@@ -1686,13 +1881,15 @@ export function AcceptanceCard({
         data-file-path={f.path || undefined}
         data-device-id={f.deviceId || undefined}
         data-attachment-id={f.attachmentId || undefined}
+        data-html-interactive={isHtmlFile ? 'true' : undefined}
         aria-current={isOpen ? 'true' : undefined}
         title={tip}
-        className={cx('ext-acc-att-chip', isOpen && 'is-active', !devOnline && 'is-offline')}
+        className={cx('ext-acc-att-chip', isHtmlFile && 'is-html-interactive', isOpen && 'is-active', !devOnline && 'is-offline')}
         onClick={() => onOpenFile?.({ ...f, ...(f.deviceId ? { deviceName: devName } : {}) })}
       >
         <FileTypeIcon name={baseName(displayPath)} size={14} />
         <span className="ext-acc-att-label">{label}</span>
+        {isHtmlFile && <span className="ext-acc-att-badge">{t('inbox.extract.acceptance.interactivePreview')}</span>}
         {sizeLabel && <span className="ext-acc-att-size">{sizeLabel}</span>}
         {!devOnline && <span className="ext-acc-off-dot" title={t('inbox.extract.acceptance.deviceOffline')} aria-hidden />}
       </button>

@@ -19,7 +19,7 @@ export class ApiError extends Error {
 export const isApiError = (e: unknown): e is ApiError => e instanceof ApiError || (typeof e === 'object' && e !== null && (e as { name?: unknown }).name === 'ApiError' && typeof (e as { code?: unknown }).code === 'string')
 
 /** Mirror of ERROR_REGISTRY[*].retryable (packages/protocol/src/errors.ts); scripts/live-api.mjs cross-checks it against the registry. */
-export const RETRYABLE_CODES: ReadonlySet<string> = new Set(['E_RATE_LIMITED', 'E_DEVICE_OFFLINE', 'E_INTERNAL', 'E_TIMEOUT', 'E_AGENT_UNAVAILABLE', 'E_ASK_TIMEOUT', 'E_APPROVAL_REQUIRED', 'E_ANALYSIS_UNAVAILABLE', 'E_CONNECTOR_UNAVAILABLE', 'E_NETWORK'])
+export const RETRYABLE_CODES: ReadonlySet<string> = new Set(['E_RATE_LIMITED', 'E_DEVICE_OFFLINE', 'E_INTERNAL', 'E_TIMEOUT', 'E_AGENT_UNAVAILABLE', 'E_ASK_TIMEOUT', 'E_APPROVAL_REQUIRED', 'E_ANALYSIS_UNAVAILABLE', 'E_CONNECTOR_UNAVAILABLE', 'E_EXTERNAL_WAKE_FAILED', 'E_EXTERNAL_WAKE_TIMEOUT', 'E_NETWORK'])
 /**
  * Protocol error codes safe for automatic retry on an idempotent write (`idempotentRetry`).
  * Explicitly excludes `E_OUTCOME_UNKNOWN` (HTTP 502, `retryable: false`), all non-retryable

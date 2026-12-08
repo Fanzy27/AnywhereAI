@@ -20,6 +20,28 @@
     } catch (_) {}
   }
 
+  function scrollToHeading(id, index) {
+    try {
+      var target = (typeof id === 'string' && id) ? document.getElementById(id) : null;
+      if (!target && typeof index === 'number' && index >= 0) {
+        var list = document.querySelectorAll('h2, h3, h4');
+        target = list[index] || null;
+      }
+      if (!target) return;
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      var prevOutline = target.style.outline;
+      var prevOffset = target.style.outlineOffset;
+      target.style.outline = '2px solid rgba(194, 108, 66, 0.55)';
+      target.style.outlineOffset = '4px';
+      setTimeout(function () {
+        try {
+          target.style.outline = prevOutline;
+          target.style.outlineOffset = prevOffset;
+        } catch (_) {}
+      }, 1100);
+    } catch (_) {}
+  }
+
   function installZoomListener() {
     window.addEventListener('message', function (ev) {
       if (ev.source !== window.parent) return;
@@ -27,6 +49,8 @@
       if (!data || typeof data !== 'object' || data.sid !== sid) return;
       if (data.type === 'aa-html-sandbox:zoom') {
         applyZoom(data.zoom);
+      } else if (data.type === 'aa-html-sandbox:scroll-heading') {
+        scrollToHeading(data.id, data.index);
       }
     });
   }
@@ -74,10 +98,108 @@
     }, true);
   }
 
+  /**
+   * Build the tiny ephemeral bootstrap shim injected ahead of page scripts:
+   * 1. Provides strictly in-memory `localStorage` / `sessionStorage` / `document.cookie` and safe `history.pushState`/`replaceState`
+   *    inside the opaque `null`-origin sandbox so interactive prototypes never crash with `SecurityError` (zero persistence, zero `allow-same-origin`).
+   * 2. Captures runtime JS errors and CSP violations and reports concise diagnostics to `window.parent` so failures never appear as a mysterious blank screen.
+   */
+  function buildBootstrapShim(handshakeSid) {
+    var safeSid = JSON.stringify(String(handshakeSid || ''));
+    return '<script data-aa-sandbox-shim>(function(){' +
+      'var SID=' + safeSid + ';' +
+      'function mkStore(){var m=Object.create(null);return {' +
+        'get length(){return Object.keys(m).length;},' +
+        'key:function(i){var k=Object.keys(m);return (i>=0&&i<k.length)?k[i]:null;},' +
+        'getItem:function(k){k=String(k);return Object.prototype.hasOwnProperty.call(m,k)?m[k]:null;},' +
+        'setItem:function(k,v){m[String(k)]=String(v);},' +
+        'removeItem:function(k){delete m[String(k)];},' +
+        'clear:function(){m=Object.create(null);}' +
+      '};}' +
+      '["localStorage","sessionStorage"].forEach(function(p){' +
+        'try{void window[p];}catch(_){try{Object.defineProperty(window,p,{configurable:true,enumerable:true,value:mkStore()});}catch(__){}}' +
+      '});' +
+      'try{void document.cookie;}catch(_){' +
+        'var jar=Object.create(null);' +
+        'try{Object.defineProperty(document,"cookie",{configurable:true,enumerable:true,' +
+          'get:function(){return Object.keys(jar).map(function(k){return k+"="+jar[k];}).join("; ");},' +
+          'set:function(v){var s=String(v||"").split(";")[0]||"";var eq=s.indexOf("=");if(eq>0)jar[s.slice(0,eq).trim()]=s.slice(eq+1).trim();}' +
+        '});}catch(__){}' +
+      '}' +
+      'try{["pushState","replaceState"].forEach(function(fn){' +
+        'var orig=history&&history[fn];' +
+        'if(typeof orig==="function"){history[fn]=function(st,ti,u){try{return orig.call(history,st,ti,u);}catch(_){return undefined;}};}' +
+      '});}catch(_){}' +
+      'var errs=[],errSeen=Object.create(null),csp=[],cspSeen=Object.create(null),diagTimer=0;' +
+      'function isBodyEmpty(){' +
+        'try{' +
+          'var b=document.body;if(!b)return true;' +
+          'if((b.innerText||"").trim().length>0)return false;' +
+          'var els=b.querySelectorAll("svg,canvas,img,video,audio,input,button,select,textarea,table,hr");' +
+          'for(var i=0;i<els.length;i++){var r=els[i].getBoundingClientRect();if(r&&r.width>0&&r.height>0)return false;}' +
+          'return true;' +
+        '}catch(_){return false;}' +
+      '}' +
+      'function emitDiag(){' +
+        'diagTimer=0;' +
+        'try{window.parent.postMessage({type:"aa-html-sandbox:diagnostic",sid:SID,errors:errs.slice(0,8),cspBlocked:csp.slice(0,12),emptyBody:isBodyEmpty()},"*");}catch(_){}' +
+      '}' +
+      'function scheduleDiag(delay){if(diagTimer)clearTimeout(diagTimer);diagTimer=setTimeout(emitDiag,delay||80);}' +
+      'function pushErr(msg){var s=String(msg||"").trim().slice(0,260);if(!s||errSeen[s]||errs.length>=8)return;errSeen[s]=1;errs.push(s);scheduleDiag(80);}' +
+      'window.addEventListener("error",function(ev){' +
+        'if(ev&&ev.message){pushErr(ev.message);}else if(ev&&ev.target&&ev.target.tagName){' +
+          'var tag=String(ev.target.tagName||"").toLowerCase();var ref=ev.target.getAttribute&&(ev.target.getAttribute("src")||ev.target.getAttribute("href"))||"";' +
+          'if(ref&&(tag==="script"||tag==="link"))pushErr("Failed to load <"+tag+">: "+ref.slice(0,160));' +
+        '}' +
+      '},true);' +
+      'window.addEventListener("unhandledrejection",function(ev){' +
+        'var r=ev&&ev.reason;pushErr(r&&r.message?r.message:String(r||"Unhandled promise rejection"));' +
+      '});' +
+      'document.addEventListener("securitypolicyviolation",function(ev){' +
+        'var d=String((ev&&(ev.effectiveDirective||ev.violatedDirective))||"").slice(0,64);' +
+        'var u=String((ev&&ev.blockedURI)||"").slice(0,220);' +
+        'var k=d+"|"+u;if(!d||cspSeen[k]||csp.length>=12)return;cspSeen[k]=1;csp.push({directive:d,uri:u});scheduleDiag(80);' +
+      '});' +
+      'window.addEventListener("load",function(){scheduleDiag(180);});' +
+      'setTimeout(function(){if(errs.length>0||csp.length>0||isBodyEmpty())emitDiag();},450);' +
+    '})();<' + '/script>';
+  }
+
+  function injectBootstrapShim(html, shim) {
+    var headRe = /<head\b[^>]*>/i;
+    var skipRe = /<!--[\s\S]*?-->|<\s*(script|style|noscript|template)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi;
+    var last = 0;
+    var m;
+    while ((m = skipRe.exec(html)) !== null) {
+      var seg = html.slice(last, m.index);
+      var hit = headRe.exec(seg);
+      if (hit) {
+        var pos = last + hit.index + hit[0].length;
+        return html.slice(0, pos) + '\n' + shim + html.slice(pos);
+      }
+      last = m.index + m[0].length;
+    }
+    var tail = html.slice(last);
+    var tailHit = headRe.exec(tail);
+    if (tailHit) {
+      var tpos = last + tailHit.index + tailHit[0].length;
+      return html.slice(0, tpos) + '\n' + shim + html.slice(tpos);
+    }
+    return shim + html;
+  }
+
   window.addEventListener('message', function onInit(ev) {
     if (ev.source !== window.parent) return;
     var data = ev.data;
     if (!data || typeof data !== 'object' || data.sid !== sid) return;
+    if (data.type === 'aa-html-sandbox:ping') {
+      if (!rendered) {
+        try { window.parent.postMessage({ type: 'aa-html-sandbox:ready', sid: sid }, '*'); } catch (_) {}
+      } else {
+        try { window.parent.postMessage({ type: 'aa-html-sandbox:rendered', sid: sid }, '*'); } catch (_) {}
+      }
+      return;
+    }
     if (data.type === 'aa-html-sandbox:zoom') {
       applyZoom(data.zoom);
       return;
@@ -85,8 +207,9 @@
     if (data.type === 'aa-html-sandbox:render' && typeof data.html === 'string' && !rendered) {
       rendered = true;
       window.removeEventListener('message', onInit);
+      var prepared = injectBootstrapShim(data.html, buildBootstrapShim(sid));
       document.open();
-      document.write(data.html);
+      document.write(prepared);
       document.close();
       // `document.open()` clears window event listeners per HTML spec, so re-attach zoom & copy bridges afterwards.
       installZoomListener();

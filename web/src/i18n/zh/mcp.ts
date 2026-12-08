@@ -1,7 +1,7 @@
 // MCP servers management, OAuth 2.0 auth, connection probing, and Super Agent bindings.
 export default {
   "mcp.title": "MCP 服务",
-  "mcp.lead": "为总管（Anywhere）、你创建的 Bot 与项目管家接入外部工具与数据源。内置后台角色（信息源Bot、简报Bot）不会接入任何第三方 MCP 工具。",
+  "mcp.lead": "为总管（Anywhere）、你创建的自定义 Bot 与项目管家接入外部工具与数据源。内置后台角色（信息源 Bot、简报 Bot）不会接入任何第三方 MCP 工具。",
   "mcp.offline.title": "当前未连接服务器",
   "mcp.offline.body": "连接到 AnywhereAI 服务器后即可添加、授权与管理 MCP 服务。",
   "mcp.add": "添加 MCP 服务",
@@ -189,7 +189,7 @@ export default {
   "mcp.tools.testOk": "连接成功（{n} 个工具，{ms} ms）",
   "mcp.tools.testFail": "连接测试失败：{error}",
   "mcp.bindings.title": "助手绑定授权",
-  "mcp.bindings.sub": "选择可使用此 MCP 服务工具的总管、用户 Bot 或项目管家。内置信息源Bot 与简报Bot 已强制隔离，不会出现在此列表中。",
+  "mcp.bindings.sub": "选择可使用此 MCP 服务工具的总管、自定义 Bot 或项目管家。内置信息源 Bot 与简报 Bot 已强制隔离，不会出现在此列表中。",
   "mcp.bindings.enableAll": "全部启用",
   "mcp.bindings.disableAll": "全部关闭",
   "mcp.bindings.empty": "暂无可绑定的助手。",

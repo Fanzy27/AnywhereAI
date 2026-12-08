@@ -292,6 +292,10 @@ export function buildRealFilesystemTree(
     const rb = rootRank.get(b.path) ?? Number.MAX_SAFE_INTEGER
     if (ra !== rb) return ra - rb
     if (a.type !== b.type) return a.type === 'folder' ? -1 : 1
+    if (a.type !== 'folder' && b.type !== 'folder') {
+      if ((a.order === undefined) !== (b.order === undefined)) return a.order === undefined ? 1 : -1
+      if (a.order !== undefined && b.order !== undefined && a.order !== b.order) return a.order - b.order
+    }
     return NATURAL(a.path, b.path)
   })
   return finalized

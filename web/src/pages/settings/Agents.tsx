@@ -6,7 +6,7 @@
  *  - Session interoperability controls (auto-sync toggle + Codex Desktop ~/.codex mirror toggle with live path diagnostics)
  */
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Cloud, Download, PlugZap, Plus, RefreshCw, Server, Trash2, Terminal, ArrowLeftRight, ChevronDown } from 'lucide-react'
+import { Cloud, Cpu, Download, PlugZap, Plus, Power, RefreshCw, Server, Settings2, Trash2, Terminal, ArrowLeftRight, ChevronDown, UserCog } from 'lucide-react'
 import { Plug } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import type { Agent } from '../../data/types'
@@ -14,6 +14,7 @@ import { AgentTile, AutoGrowTextarea, BrandIcon, Button, Card, ConfirmDialog, Do
 import { Advanced } from './shared'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
+import { parseRouteQuery } from '../../lib/router'
 import {
   setupValue,
   type CustomAcpAgentConfig,
@@ -27,13 +28,25 @@ import { isApiError } from '../../lib/api/client'
 import { mcpWireAgentId } from '../../lib/api/mappers'
 import { isMcpEligibleBot } from '../../lib/api/mcp'
 import { useMonitor } from '../../lib/api/monitor'
-import { isBot, isBuiltinWorkerBot, isMonitorAgent, isReporterAgent } from '../../features/chat/botUi'
+import { collectProjectBotIds, isBot, isBuiltinWorkerBot, isMonitorAgent, isProjectBotAgent, isReporterAgent } from '../../features/chat/botUi'
+import { projectsApi } from '../../lib/api/projects'
 import { BuiltinBotRulesCard, BuiltinBotRulesModal, BuiltinBotRuleTriggerButton } from '../../features/bots/BuiltinBotRules'
+import { BotCircuitBreakerBanner } from '../../features/bots/BotCircuitBreakerBanner'
+import { BotExecutorModal } from '../../features/bots/BotExecutorModal'
+import { BotSettingsModal, type BotSettingsTab } from '../../features/bots/BotSettingsModal'
+import { BotCreate } from '../../features/chat/BotCreate'
+import {
+  executorEngineDisplayName,
+  isBotCircuitOpen,
+  listBotRegistry,
+  type BotRegistryRecordView,
+} from '../../lib/api/botExecutors'
+import { clientStream } from '../../lib/api/clientStream'
 import type { BuiltinBotKey } from '../../lib/api/builtinBotRules'
 import { AgentLoginModal } from '../../features/chat/AgentLoginModal'
 import { ImportSessionModal, type ImportSessionLaunchOpts } from '../../features/chat/ImportSession'
 import { SshRelayModal } from '../../features/chat/SshRelayForm'
-import { recheckAgentAuth, useLiveAgents, useLiveDevices, useLiveSessions } from '../../features/live/useLive'
+import { recheckAgentAuth, useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from '../../features/live/useLive'
 import { ensureSnapshot } from '../../features/live/sessionStore'
 import { errText } from '../../features/live/errors'
 import { useMcpEligibleAgents, useMcpStore } from '../../features/mcp/mcpStore'
@@ -45,23 +58,28 @@ import { PermissionModeTable } from './PermissionModeTable'
 export type AgentManageRowInfo =
   | { kindKey: string; action?: undefined }
   | { kindKey: string; action: 'delete' }
+  | { kindKey: string; action: 'projectKeeper'; projectId?: string }
   | { kindKey: string; action: 'disconnect'; scope: 'local'; engine: string }
   | { kindKey: string; action: 'disconnect'; scope: 'remote'; engine: string; relayId: string; relayName: string }
 
 export function classifyAgentManageRow(
-  a: Pick<Agent, 'id' | 'kind' | 'name' | 'deviceId'>,
+  a: Pick<Agent, 'id' | 'kind' | 'name' | 'deviceId'> & { role?: string; projectId?: string },
   ctx: {
     localDeviceId?: string
     monitorAgentId?: string | null
+    projectBotIds?: ReadonlySet<string>
+    projectId?: string
     relays?: readonly Pick<SshRelayStatus, 'id' | 'deviceId' | 'displayName'>[]
     rawDeviceMeta?: { transport?: string } | null
   },
 ): AgentManageRowInfo {
   if (a.kind === 'super') return { kindKey: 'settings.agents.kind.super' }
   if (a.kind === 'server-bot') {
-    return isBuiltinWorkerBot(a, ctx.monitorAgentId)
-      ? { kindKey: 'settings.agents.kind.serverBot' }
-      : { kindKey: 'settings.agents.kind.serverBot', action: 'delete' }
+    if (isBuiltinWorkerBot(a, ctx.monitorAgentId)) return { kindKey: 'settings.agents.kind.serverBot' }
+    if (isProjectBotAgent({ ...a, role: a.role ?? '' }, ctx.projectBotIds)) {
+      return { kindKey: 'settings.agents.kind.serverBot', action: 'projectKeeper', projectId: ctx.projectId ?? a.projectId }
+    }
+    return { kindKey: 'settings.agents.kind.serverBot', action: 'delete' }
   }
   const engine = mcpWireAgentId(a)
   const relay = a.deviceId ? ctx.relays?.find((r) => r.deviceId === a.deviceId) : undefined
@@ -96,20 +114,36 @@ export function isAgentManageRowMcpEligible(
   )
 }
 
-export function Agents({ go }: { go?: PageProps['go'] }) {
+export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) {
   const t = useT()
   const { toast } = useStore()
   const liveOn = useLiveMode()
   const hub = useHub()
   const liveAgents = useLiveAgents()
   const liveDevices = useLiveDevices()
+  const liveProjects = useLiveProjects({ status: 'all', includeStats: false })
   const liveSessions = useLiveSessions()
+  const projectBotIds = useMemo(() => collectProjectBotIds(liveProjects.data), [liveProjects.data])
+  const projectByBotAgent = useMemo(() => {
+    const map = new Map<string, (typeof liveProjects.data)[number]>()
+    for (const p of liveProjects.data) {
+      if (p.botAgentId) {
+        map.set(p.botAgentId, p)
+        if (p.botDeviceId) map.set(`${p.botDeviceId}:${p.botAgentId}`, p)
+      }
+    }
+    return map
+  }, [liveProjects.data])
   const monitorAgentId = useMonitor().data?.agentId ?? null
   const { agents: eligibleMcpAgents, refresh: refreshEligibleMcp } = useMcpEligibleAgents(monitorAgentId, liveOn)
   const botBindingsByAgent = useMcpStore((s) => s.botBindingsByAgent)
   const eligibleIdSet = useMemo(() => new Set(eligibleMcpAgents.map((x) => x.id)), [eligibleMcpAgents])
 
   const [mcpTarget, setMcpTarget] = useState<{ id: string; name: string } | null>(null)
+  const [execTarget, setExecTarget] = useState<{ id: string; name: string } | null>(null)
+  const [editBotTarget, setEditBotTarget] = useState<{ agent: Agent; initialTab: BotSettingsTab; project?: { id: string; name: string } | null } | null>(null)
+  const [botCreateOpen, setBotCreateOpen] = useState(false)
+  const [botRegistryMap, setBotRegistryMap] = useState<Record<string, BotRegistryRecordView>>({})
   const [ruleModalBot, setRuleModalBot] = useState<BuiltinBotKey | null>(null)
   const [loginTargetId, setLoginTargetId] = useState<string | null>(null)
   const [recheckBusyId, setRecheckBusyId] = useState<string | null>(null)
@@ -123,6 +157,7 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
   const [error, setError] = useState('')
   const [manageBusy, setManageBusy] = useState(false)
   const [botDeleteTarget, setBotDeleteTarget] = useState<{ id: string; name: string; deviceId?: string; agentId: string } | null>(null)
+  const [disableKeeperTarget, setDisableKeeperTarget] = useState<{ projectId: string; name: string } | null>(null)
   const [disconnectTarget, setDisconnectTarget] = useState<
     | { scope: 'local'; name: string; engine: string }
     | { scope: 'remote'; name: string; engine: string; relayId: string; relayName: string }
@@ -170,6 +205,27 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
       setRelays(await setupValue(window.aaRemote.list()))
     } catch { /* ignore */ }
   }, [])
+
+  const refreshBotRegistry = useCallback(async () => {
+    if (!liveOn) {
+      setBotRegistryMap({})
+      return
+    }
+    try {
+      const res = await listBotRegistry()
+      const next: Record<string, BotRegistryRecordView> = {}
+      for (const b of res.bots ?? []) next[b.id] = b
+      setBotRegistryMap(next)
+    } catch { /* older hub without bot registry */ }
+  }, [liveOn])
+
+  useEffect(() => {
+    void refreshBotRegistry()
+    if (!liveOn) return
+    return clientStream().subscribeBots(() => {
+      void refreshBotRegistry()
+    })
+  }, [liveOn, refreshBotRegistry])
 
   useEffect(() => {
     void refresh()
@@ -387,16 +443,49 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
 
   const rawDeviceById = useMemo(() => new Map(liveDevices.raw.map((d) => [d.id, d])), [liveDevices.raw])
 
-  const manageRow = (a: (typeof liveAgents.data)[number]) =>
-    classifyAgentManageRow(a, {
+  const confirmDisableKeeper = async () => {
+    const target = disableKeeperTarget
+    if (!target || manageBusy) return
+    setManageBusy(true)
+    try {
+      await projectsApi.configureBot(target.projectId, { enabled: false })
+      toast(t('chat.ctx.disableKeeperDone'), { tone: 'ok' })
+      setDisableKeeperTarget(null)
+      await Promise.all([liveProjects.refresh(), liveAgents.refresh(), liveSessions.refresh()])
+    } catch (e) {
+      toast(errText(t, isApiError(e) ? e.code : 'E_INTERNAL'), { tone: 'danger' })
+    } finally {
+      setManageBusy(false)
+    }
+  }
+
+  const manageRow = (a: (typeof liveAgents.data)[number]) => {
+    const rawId = mcpWireAgentId(a)
+    const ownerProject = (a.projectId ? liveProjects.data.find((p) => p.id === a.projectId) : undefined)
+      ?? projectByBotAgent.get(a.id)
+      ?? projectByBotAgent.get(rawId)
+    return classifyAgentManageRow(a, {
       localDeviceId,
       monitorAgentId,
+      projectBotIds,
+      projectId: ownerProject?.id,
       relays,
       rawDeviceMeta: a.deviceId ? rawDeviceById.get(a.deviceId)?.meta : undefined,
     })
+  }
 
   const hasLocalSetup = Boolean(window.aaSetup)
-  const [subTab, setSubTab] = useState<'connected' | 'model' | 'local'>(() => (liveOn ? 'connected' : 'model'))
+  const initialQueryTab = (() => {
+    const tab = parseRouteQuery(query).get('tab')
+    if (tab === 'model' || tab === 'connected' || (tab === 'local' && hasLocalSetup)) return tab
+    return null
+  })()
+  const [subTab, setSubTab] = useState<'connected' | 'model' | 'local'>(() => initialQueryTab ?? (liveOn ? 'connected' : 'model'))
+  useEffect(() => {
+    const tab = parseRouteQuery(query).get('tab')
+    if (tab === 'model' || tab === 'connected') setSubTab(tab)
+    else if (tab === 'local' && hasLocalSetup) setSubTab('local')
+  }, [query, hasLocalSetup])
   const activeSubTab = !hasLocalSetup && subTab === 'local' ? 'connected' : subTab
   const subTabOptions: { value: 'connected' | 'model' | 'local'; label: string }[] = [
     {
@@ -422,7 +511,7 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
 
       {activeSubTab === 'model' && (
         <>
-          <ModelConfiguration onConfigured={() => setDigestSyncTick((v) => v + 1)} />
+          <ModelConfiguration go={go} onConfigured={() => setDigestSyncTick((v) => v + 1)} />
           {liveOn && <DigestMemoryCard refreshKey={digestSyncTick} />}
         </>
       )}
@@ -436,6 +525,11 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
               {liveAgents.loading && <span className="settings-hint">{t('common.loading')}</span>}
             </div>
             <div className="row gap-2 wrap">
+              {go && (
+                <Button size="sm" variant="primary" icon={Plus} onClick={() => setBotCreateOpen(true)}>
+                  {t('chat.bots.createBotTitle')}
+                </Button>
+              )}
               <Button size="sm" variant="secondary" icon={Download} onClick={() => setImportOpen(true)}>
                 {t('settings.agents.importSessions')}
               </Button>
@@ -452,6 +546,9 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
           {liveAgents.data.map((a) => {
             const row = manageRow(a)
             const rawId = mcpWireAgentId(a)
+            const botRegId = a.kind === 'super' ? 'chief' : rawId
+            const botReg = isBot(a) ? botRegistryMap[botRegId] : undefined
+            const breakerOpen = isBotCircuitOpen(botReg)
             const mcpEligible = isAgentManageRowMcpEligible(a, eligibleIdSet, monitorAgentId)
             const builtinRuleKey: BuiltinBotKey | null = isMonitorAgent(a, monitorAgentId)
               ? 'monitor'
@@ -467,83 +564,160 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
               ? (askLive ? 'settings.agents.delivery.fullLive' : 'settings.agents.delivery.fullDigestOnly')
               : (askLive ? 'settings.agents.delivery.noInterruptLive' : 'settings.agents.delivery.noInterruptDigestOnly')
             return (
-              <div key={a.id} className="settings-agent-manage">
-                <AgentTile agent={a} />
-                <span className="grow stack">
-                  <span className="row gap-2 wrap"><span className="clamp-1">{a.name}</span><span className="settings-hint">{t(row.kindKey)}</span></span>
-                  <span className="row gap-2 wrap settings-hint">
-                    {a.awaitingModel ? (
-                      <span className="row gap-2" style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-2)' }}>
-                        <Dot state="blocked" />
-                        {t('status.agent.awaitingModel')}
-                      </span>
-                    ) : a.needsLogin ? (
-                      <span className="row gap-2" style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-2)' }}>
-                        <Dot state="blocked" />
-                        {t('status.agent.needsLogin')}
-                      </span>
-                    ) : isBot(a) || a.state === 'blocked'
-                      ? <StatusLabel state={a.state} kind="agent" />
-                      : <StatusLabel state={a.state === 'offline' ? 'offline' : deviceState} kind="device" />}
-                    {(a.deviceName ?? a.deviceId) ? <><span>·</span><span>{a.deviceName ?? a.deviceId}</span></> : null}
-                    {(a.delivery !== undefined || a.steer !== undefined || a.askModes !== undefined) && (
-                      <>
-                        <span>·</span>
-                        <span
-                          data-agent-delivery={supportsInterrupt ? 'interrupt,queue,ask' : 'queue,ask'}
-                          data-agent-ask-live={askLive ? 'true' : 'false'}
-                        >
-                          {t(deliveryKey)}
+              <div key={a.id} className="stack gap-2">
+                <div className="settings-agent-manage">
+                  <AgentTile agent={a} />
+                  <span className="grow stack">
+                    <span className="row gap-2 wrap">
+                      <span className="clamp-1">{a.name}</span>
+                      <span className="settings-hint">{t(row.kindKey)}</span>
+                      {botReg && (
+                        <Pill tone={breakerOpen ? 'danger' : botReg.executionMode === 'server' ? 'ok' : 'info'}>
+                          {botReg.executionMode === 'server' ? t('settings.botExec.mode.serverShort') : t('settings.botExec.mode.localShort')}
+                          {' · '}
+                          {executorEngineDisplayName(botReg.executorEngine, botReg.executorKind)}
+                        </Pill>
+                      )}
+                      {(botReg?.status === 'disabled' || a.botStatus === 'disabled') && (
+                        <Pill tone="warn">{t('botSettings.badge.disabled')}</Pill>
+                      )}
+                      {breakerOpen && <Pill tone="danger">{t('settings.botExec.badge.breakerOpen')}</Pill>}
+                    </span>
+                    <span className="row gap-2 wrap settings-hint">
+                      {a.awaitingModel ? (
+                        <span className="row gap-2" style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-2)' }}>
+                          <Dot state="blocked" />
+                          {t('status.agent.awaitingModel')}
                         </span>
-                      </>
+                      ) : a.needsLogin ? (
+                        <span className="row gap-2" style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-2)' }}>
+                          <Dot state="blocked" />
+                          {t('status.agent.needsLogin')}
+                        </span>
+                      ) : isBot(a) || a.state === 'blocked'
+                        ? <StatusLabel state={a.state} kind="agent" />
+                        : <StatusLabel state={a.state === 'offline' ? 'offline' : deviceState} kind="device" />}
+                      {(a.deviceName ?? a.deviceId) ? <><span>·</span><span>{a.deviceName ?? a.deviceId}</span></> : null}
+                      {(a.delivery !== undefined || a.steer !== undefined || a.askModes !== undefined) && (
+                        <>
+                          <span>·</span>
+                          <span
+                            data-agent-delivery={supportsInterrupt ? 'interrupt,queue,ask' : 'queue,ask'}
+                            data-agent-ask-live={askLive ? 'true' : 'false'}
+                          >
+                            {t(deliveryKey)}
+                          </span>
+                        </>
+                      )}
+                    </span>
+                    {a.needsLogin && a.loginHint && (
+                      <span className="settings-hint" style={{ fontSize: 12 }}>{a.loginHint}</span>
                     )}
                   </span>
-                  {a.needsLogin && a.loginHint && (
-                    <span className="settings-hint" style={{ fontSize: 12 }}>{a.loginHint}</span>
+                  {a.needsLogin && a.deviceId && deviceState !== 'offline' && (
+                    <>
+                      <Button variant="primary" size="sm" icon={Terminal} onClick={() => setLoginTargetId(a.id)}>
+                        {t('cx.login.openTerminal')}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        icon={RefreshCw}
+                        disabled={recheckBusyId === a.id}
+                        onClick={() => void handleRecheckConnectedAgent(a)}
+                      >
+                        {recheckBusyId === a.id ? t('cx.login.rechecking') : t('cx.login.recheck')}
+                      </Button>
+                    </>
                   )}
-                </span>
-                {a.needsLogin && a.deviceId && deviceState !== 'offline' && (
-                  <>
-                    <Button variant="primary" size="sm" icon={Terminal} onClick={() => setLoginTargetId(a.id)}>
-                      {t('cx.login.openTerminal')}
-                    </Button>
+                  {isBot(a) && !builtinRuleKey && (
                     <Button
                       variant="ghost"
                       size="sm"
-                      icon={RefreshCw}
-                      disabled={recheckBusyId === a.id}
-                      onClick={() => void handleRecheckConnectedAgent(a)}
+                      icon={UserCog}
+                      data-testid={`settings-bot-edit-btn-${botRegId}`}
+                      onClick={() => {
+                        const ownerProject = (a.projectId ? liveProjects.data.find((p) => p.id === a.projectId) : undefined)
+                          ?? projectByBotAgent.get(a.id)
+                          ?? projectByBotAgent.get(rawId)
+                        setEditBotTarget({
+                          agent: a,
+                          initialTab: 'general',
+                          project: ownerProject ? { id: ownerProject.id, name: ownerProject.name } : null,
+                        })
+                      }}
                     >
-                      {recheckBusyId === a.id ? t('cx.login.rechecking') : t('cx.login.recheck')}
+                      {t('botSettings.editBtn')}
                     </Button>
-                  </>
-                )}
-                {builtinRuleKey && (
-                  <BuiltinBotRuleTriggerButton
-                    botKey={builtinRuleKey}
-                    onClick={() => setRuleModalBot(builtinRuleKey)}
+                  )}
+                  {isBot(a) && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      icon={Cpu}
+                      data-testid={`settings-bot-executor-btn-${botRegId}`}
+                      onClick={() => setExecTarget({ id: botRegId, name: a.name })}
+                    >
+                      {t('settings.botExec.openBtn')}
+                    </Button>
+                  )}
+                  {builtinRuleKey && (
+                    <BuiltinBotRuleTriggerButton
+                      botKey={builtinRuleKey}
+                      onClick={() => setRuleModalBot(builtinRuleKey)}
+                    />
+                  )}
+                  {mcpEligible && (
+                    <Button variant="ghost" size="sm" icon={Plug} onClick={() => setMcpTarget({ id: rawId, name: a.name })}>
+                      {boundCount > 0 ? t('settings.agents.mcpCount', { n: boundCount }) : t('settings.agents.mcp')}
+                    </Button>
+                  )}
+                  {row.action === 'delete' && (
+                    <Button variant="danger" size="sm" icon={Trash2} disabled={manageBusy}
+                      onClick={() => setBotDeleteTarget({ id: a.id, name: a.name, ...(a.deviceId ? { deviceId: a.deviceId } : {}), agentId: rawId })}>
+                      {t('chat.bot.delete')}
+                    </Button>
+                  )}
+                  {row.action === 'projectKeeper' && (
+                    <>
+                      {go && row.projectId && (
+                        <Button variant="ghost" size="sm" icon={Settings2} onClick={() => go('chat', `prj~${row.projectId}`)}>
+                          {t('projects.menu.settings')}
+                        </Button>
+                      )}
+                      {row.projectId ? (
+                        <Button variant="ghost" size="sm" icon={Power} disabled={manageBusy}
+                          onClick={() => setDisableKeeperTarget({ projectId: row.projectId!, name: a.name })}>
+                          {t('chat.ctx.disableKeeper')}
+                        </Button>
+                      ) : (
+                        <Button variant="ghost" size="sm" disabled title={t('settings.agents.keeperManagedByProject')}>
+                          {t('settings.agents.keeperManagedByProjectShort')}
+                        </Button>
+                      )}
+                    </>
+                  )}
+                  {row.action === 'disconnect' && (
+                    <Button variant="ghost" size="sm" icon={PlugZap} disabled={manageBusy}
+                      onClick={() => setDisconnectTarget(
+                        row.scope === 'remote'
+                          ? { scope: 'remote', name: a.name, engine: row.engine, relayId: row.relayId, relayName: row.relayName }
+                          : { scope: 'local', name: a.name, engine: row.engine },
+                      )}>
+                      {t('chat.agent.disconnect')}
+                    </Button>
+                  )}
+                </div>
+                {breakerOpen && botReg && (
+                  <BotCircuitBreakerBanner
+                    bot={botReg}
+                    compact
+                    onFallbackDone={() => {
+                      void refreshBotRegistry()
+                      void liveAgents.refresh()
+                    }}
+                    onOpenExecutors={() => setExecTarget({ id: botRegId, name: a.name })}
                   />
-                )}
-                {mcpEligible && (
-                  <Button variant="ghost" size="sm" icon={Plug} onClick={() => setMcpTarget({ id: rawId, name: a.name })}>
-                    {boundCount > 0 ? t('settings.agents.mcpCount', { n: boundCount }) : t('settings.agents.mcp')}
-                  </Button>
-                )}
-                {row.action === 'delete' && (
-                  <Button variant="danger" size="sm" icon={Trash2} disabled={manageBusy}
-                    onClick={() => setBotDeleteTarget({ id: a.id, name: a.name, ...(a.deviceId ? { deviceId: a.deviceId } : {}), agentId: rawId })}>
-                    {t('chat.bot.delete')}
-                  </Button>
-                )}
-                {row.action === 'disconnect' && (
-                  <Button variant="ghost" size="sm" icon={PlugZap} disabled={manageBusy}
-                    onClick={() => setDisconnectTarget(
-                      row.scope === 'remote'
-                        ? { scope: 'remote', name: a.name, engine: row.engine, relayId: row.relayId, relayName: row.relayName }
-                        : { scope: 'local', name: a.name, engine: row.engine },
-                    )}>
-                    {t('chat.agent.disconnect')}
-                  </Button>
                 )}
               </div>
             )
@@ -839,6 +1013,15 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
           }}
         />
       )}
+      <ConfirmDialog
+        open={Boolean(disableKeeperTarget)}
+        danger
+        title={t('chat.ctx.disableKeeperTitle', { name: disableKeeperTarget?.name ?? '' })}
+        body={t('chat.ctx.disableKeeperBody')}
+        confirmLabel={t('chat.ctx.disableKeeper')}
+        onConfirm={() => void confirmDisableKeeper()}
+        onClose={() => { if (!manageBusy) setDisableKeeperTarget(null) }}
+      />
       <AgentLoginModal
         open={Boolean(loginTargetAgent)}
         agent={loginTargetAgent}
@@ -848,6 +1031,54 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
           await liveAgents.refresh().catch(() => undefined)
         }}
       />
+      {liveOn && (
+        <BotExecutorModal
+          open={Boolean(execTarget)}
+          botId={execTarget?.id ?? null}
+          botName={execTarget?.name ?? ''}
+          onClose={() => setExecTarget(null)}
+          onUpdated={() => {
+            void refreshBotRegistry()
+            void liveAgents.refresh()
+            void liveSessions.refresh()
+          }}
+        />
+      )}
+      {liveOn && (
+        <BotSettingsModal
+          open={Boolean(editBotTarget)}
+          agent={editBotTarget?.agent ?? null}
+          initialTab={editBotTarget?.initialTab ?? 'general'}
+          live={liveOn}
+          allAgents={liveAgents.data}
+          project={editBotTarget?.project ?? null}
+          onOpenProjectSettings={go ? (pid) => go('chat', `prj~${pid}`) : undefined}
+          onOpenMcpSettings={go ? () => go('settings', 'mcp') : undefined}
+          onClose={() => setEditBotTarget(null)}
+          onUpdated={async () => {
+            await Promise.all([
+              refreshBotRegistry(),
+              liveAgents.refresh(),
+              liveSessions.refresh(),
+              liveProjects.refresh(),
+            ]).catch(() => undefined)
+          }}
+        />
+      )}
+      {liveOn && go && (
+        <BotCreate
+          open={botCreateOpen}
+          onClose={() => setBotCreateOpen(false)}
+          go={go}
+          onCreated={async () => {
+            await Promise.all([
+              refreshBotRegistry(),
+              liveAgents.refresh(),
+              liveSessions.refresh(),
+            ]).catch(() => undefined)
+          }}
+        />
+      )}
     </div>
   )
 }

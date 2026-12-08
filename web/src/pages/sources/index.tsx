@@ -19,6 +19,8 @@ import {
   type SourceSubject,
 } from '../../lib/api/sources'
 import { AutoGrowTextarea, Button, ConfirmDialog, EmptyState, IconButton, Overlay, SelectField, Switch, cx } from '../../ui'
+import { SwipeBackLayer } from '../../ui/SwipeBackLayer'
+import { useBreakpoint } from '../../lib/router'
 import { displayLabel } from '../../lib/labels'
 import { copyText } from '../../lib/clipboard'
 import { SourceAnalysis } from '../../features/extraction/ExtractionAnalysis'
@@ -74,6 +76,8 @@ export default function Sources({ param, go }: PageProps) {
   const lang = useLang()
   const hub = useHub()
   const live = useLiveMode()
+  const bp = useBreakpoint()
+  const phone = bp === 'phone'
   const { toast, agents, sessions } = useStore()
   const askingRef = useRef(false)
   const [sources, setSources] = useState<InfoSource[]>([])
@@ -90,6 +94,12 @@ export default function Sources({ param, go }: PageProps) {
   const picked = useRef(false)
   const [panel, setPanel] = useState<'catalog' | 'details' | null>(null)
   const [openId, setOpenId] = useState<string | undefined>(param)
+  const [detailsDirty, setDetailsDirty] = useState(false)
+  const [pendingLeave, setPendingLeave] = useState<(() => void) | null>(null)
+  const guardLeave = (action: () => void) => {
+    if (detailsDirty) setPendingLeave(() => action)
+    else action()
+  }
 
   const refresh = useCallback(async (silent = false) => {
     if (!getHub()) return
@@ -212,6 +222,7 @@ export default function Sources({ param, go }: PageProps) {
   }
 
   return (
+    <SwipeBackLayer mode="inline" active={phone} onBack={() => go('settings')}>
     <div className="sources-page sources-workspace">
       <aside className="sources-sidebar" aria-label={t('sources.connected')}>
         <div className="sources-sidebar-head">
@@ -230,8 +241,11 @@ export default function Sources({ param, go }: PageProps) {
           variant={showCatalog ? 'primary' : 'secondary'}
           icon={Plus}
           onClick={() => {
-            setPanel('catalog')
-            setError('')
+            guardLeave(() => {
+              setDetailsDirty(false)
+              setPanel('catalog')
+              setError('')
+            })
           }}
         >
           {t('sources.add')}
@@ -260,9 +274,13 @@ export default function Sources({ param, go }: PageProps) {
                   !showCatalog && selected?.id === s.id ? 'page' : undefined
                 }
                 onClick={() => {
-                  setPanel('details')
-                  setOpenId(s.id)
-                  go('sources', s.id)
+                  if (!showCatalog && selected?.id === s.id) return
+                  guardLeave(() => {
+                    setDetailsDirty(false)
+                    setPanel('details')
+                    setOpenId(s.id)
+                    go('sources', s.id)
+                  })
                 }}
               >
                 <span className="sources-icon-tile" aria-hidden>
@@ -328,7 +346,9 @@ export default function Sources({ param, go }: PageProps) {
             onAskChief={(prompt) => void askChief(prompt)}
             onChanged={() => refresh(true)}
             onCredential={(token) => setCredential({ source: selected, token })}
+            onDirtyChange={setDetailsDirty}
             onDeleted={async () => {
+              setDetailsDirty(false)
               setOpenId(undefined)
               setPanel('catalog')
               await refresh(true)
@@ -346,7 +366,22 @@ export default function Sources({ param, go }: PageProps) {
         value={credential}
         onClose={() => setCredential(null)}
       />
+      <ConfirmDialog
+        open={pendingLeave !== null}
+        danger
+        title={t('common.unsavedTitle')}
+        body={t('common.unsavedBody')}
+        confirmLabel={t('common.unsavedDiscard')}
+        cancelLabel={t('common.unsavedStay')}
+        onConfirm={() => {
+          const fn = pendingLeave
+          setPendingLeave(null)
+          fn?.()
+        }}
+        onClose={() => setPendingLeave(null)}
+      />
     </div>
+    </SwipeBackLayer>
   )
 }
 
@@ -356,6 +391,7 @@ function SourceDetails({
   onAskChief,
   onChanged,
   onCredential,
+  onDirtyChange,
   onDeleted,
 }: {
   source: InfoSource
@@ -363,6 +399,7 @@ function SourceDetails({
   onAskChief(prompt: string): void
   onChanged(): Promise<void>
   onCredential(token: string): void
+  onDirtyChange?: (dirty: boolean) => void
   onDeleted(): Promise<void>
 }) {
   const t = useT()
@@ -393,9 +430,16 @@ function SourceDetails({
   const [devices, setDevices] = useState<DeviceSummary[]>([])
   const [selectedDeviceId, setSelectedDeviceId] = useState(source.deviceId ?? '')
   const [newSecret, setNewSecret] = useState('')
+  const [testingConn, setTestingConn] = useState(false)
+  const [connTestResult, setConnTestResult] = useState<{ ok: boolean; message: string } | null>(null)
   const [devApiOpen, setDevApiOpen] = useState(() =>
     isBridgeSource(source.kind, source.provider, source.placement),
   )
+
+  useEffect(() => {
+    onDirtyChange?.(dirty || newSecret.trim() !== '')
+  }, [dirty, newSecret, onDirtyChange])
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange])
 
   const legacyOAuth = isLegacyOAuthProvider(source.provider)
   const Icon = KIND_ICONS[source.kind] ?? MessageCircle
@@ -548,9 +592,9 @@ function SourceDetails({
       }
     })
 
-  const saveCredentialUpdate = async () => {
-    const trimmed = newSecret.trim()
-    if (!trimmed) return
+  const secretPatchOf = (raw: string): Record<string, string> | undefined => {
+    const trimmed = raw.trim()
+    if (!trimmed) return undefined
     const secretMap: Record<string, Record<string, string>> = {
       feishu_app: { appSecret: trimmed },
       imap: { password: trimmed },
@@ -558,12 +602,58 @@ function SourceDetails({
       slack_socket: { botToken: trimmed },
       discord_bot: { botToken: trimmed },
     }
-    const patchSecret = secretMap[source.provider ?? '']
+    return secretMap[source.provider ?? '']
+  }
+
+  const testSavedConnection = async () => {
+    setTestingConn(true)
+    setConnTestResult(null)
+    try {
+      const overrideSecret = secretPatchOf(newSecret)
+      const res = await sourcesApi.testSavedSource(
+        source.id,
+        overrideSecret ? { secret: overrideSecret } : undefined,
+      )
+      if (!valid()) return
+      if (res.ok) {
+        setConnTestResult({
+          ok: true,
+          message: t('sources.testSuccess', {
+            account: res.accountLabel || source.name,
+            count: res.subjects.length,
+          }),
+        })
+      } else {
+        setConnTestResult({
+          ok: false,
+          message: t('sources.testFailed', {
+            code: res.errorCode || 'E_ERROR',
+            detail: res.detail || res.errorCode || '—',
+          }),
+        })
+      }
+    } catch (e) {
+      if (!valid()) return
+      setConnTestResult({
+        ok: false,
+        message: t('sources.testFailed', {
+          code: isApiError(e) ? e.code : 'E_NETWORK',
+          detail: isApiError(e) ? e.message : String(e),
+        }),
+      })
+    } finally {
+      if (valid()) setTestingConn(false)
+    }
+  }
+
+  const saveCredentialUpdate = async () => {
+    const patchSecret = secretPatchOf(newSecret)
     if (!patchSecret) return
     await run(async () => {
       await sourcesApi.patch(source.id, { connectorSecret: patchSecret })
       if (valid()) {
         setNewSecret('')
+        setConnTestResult(null)
         await onChanged()
         toast(t('sources.credentialsSaved'), { tone: 'ok' })
       }
@@ -1023,8 +1113,13 @@ function SourceDetails({
                 <div className="sources-inline-input">
                   <SecretInput
                     value={newSecret}
-                    onChange={setNewSecret}
+                    onChange={(v) => { setNewSecret(v); setConnTestResult(null) }}
+                    hasSaved={source.hasSecret}
                     placeholder={source.hasSecret ? t('sources.secretUpdatePlaceholder') : ''}
+                    onTest={() => void testSavedConnection()}
+                    testing={testingConn}
+                    testResult={connTestResult}
+                    testId="source-secret-input"
                   />
                   <Button
                     variant="secondary"

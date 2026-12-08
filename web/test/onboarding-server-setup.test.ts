@@ -312,7 +312,7 @@ test('Desktop, Web, and Mobile onboarding & server setup guidance render cleanly
     assert.ok(!/\b(first\.landing\.|first\.deploy\.|first\.localSheet\.|first\.cliSheet\.|first\.quickSetup\.|first\.minimal\.)/.test(onbPage2Html), `Untranslated onboarding key in Desktop Onboarding Page 2 (${lang})`)
     assert.ok(onbPage2Html.includes('data-testid="onb-local-agents-card"'), 'Desktop Onboarding Page 2 must show Work Agents step')
     assert.ok(onbPage2Html.includes('data-testid="onb-enter-chat"'), 'Desktop Onboarding Page 2 must show Open Chat CTA')
-    assert.ok(onbPage2Html.includes(lang === 'zh' ? '接入 Work Agent' : 'Work Agents'))
+    assert.ok(onbPage2Html.includes(lang === 'zh' ? '接入执行引擎' : 'Work Agents'))
     assert.ok(onbPage2Html.includes(lang === 'zh' ? '进入对话' : 'Open Chat'))
 
     // Web (non-desktop) Onboarding preserves landing connect screen

@@ -48,7 +48,8 @@
 .docs-side-resizer::after { content: ''; position: absolute; top: 0; bottom: 0; left: 2px; width: 2px; background: transparent; transition: background var(--t-micro); }
 .docs-side-resizer:hover::after { background: color-mix(in srgb, var(--accent) 45%, transparent); }
 .docs-topsearch { display: flex; align-items: center; gap: var(--s2); padding: var(--s3) var(--s4); border-bottom: 1px solid var(--line); flex: none; background: var(--surface); }
-.docs-drawer { position: fixed; z-index: 61; top: 0; bottom: 0; left: 0; width: min(320px, 86vw); display: flex; flex-direction: column; background: var(--bg); border-right: 1px solid var(--line); box-shadow: var(--shadow-float); animation: fade-in var(--t-panel) var(--ease); }
+.docs-drawer-scrim { z-index: 84; }
+.docs-drawer { position: fixed; z-index: 85; top: 0; bottom: 0; left: 0; width: min(320px, 86vw); display: flex; flex-direction: column; background: var(--surface-float, var(--bg)); padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); border-right: 1px solid var(--line); box-shadow: var(--shadow-float); animation: fade-in var(--t-panel) var(--ease); }
 .docs-drawer-h { display: flex; align-items: center; gap: var(--s2); padding: var(--s3) var(--s4); border-bottom: 1px solid var(--line); }
 
 .docs-search { display: flex; align-items: center; gap: 6px; width: 100%; height: 30px; padding: 0 9px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-card); color: var(--text-3); transition: border-color var(--t-micro), box-shadow var(--t-micro); }
@@ -257,7 +258,7 @@ button.docs-wl:hover { background: color-mix(in srgb, var(--info) 18%, transpare
 .docs-query-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
 .docs-query-list li { display: flex; align-items: flex-start; gap: var(--s3); min-height: 40px; padding: 8px 0; border-top: 1px solid var(--line); }
 .docs-query-list li:first-child { border-top: 0; }
-.docs-query-list li > .check { margin-top: 3px; }
+.docs-query-list li > .check { width: 17px; height: 17px; border-radius: 50%; border-width: 1.5px; margin-top: 3px; }
 .docs-todo-body { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: flex-start; column-gap: var(--s3); row-gap: 6px; }
 .docs-todo-title { flex: 1 1 180px; min-width: 0; line-height: 1.5; overflow-wrap: anywhere; word-break: break-word; }
 .docs-todo-meta { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px var(--s2); flex: 0 1 auto; margin-left: auto; max-width: 100%; }
@@ -266,6 +267,20 @@ button.docs-wl:hover { background: color-mix(in srgb, var(--info) 18%, transpare
 
 .docs-all-todos { margin-top: 0; }
 .docs-all-todos-docsep { display: flex; align-items: center; gap: var(--s2); margin-top: var(--s2); padding-top: var(--s4); border-top: 1px solid var(--line); }
+.docs-all-todos-src-toggle {
+  display: inline-flex; align-items: center; gap: 8px; padding: 4px 8px; margin-left: -8px;
+  border: 0; border-radius: 6px; background: transparent; cursor: pointer; color: inherit;
+  transition: background var(--t-micro);
+}
+.docs-all-todos-src-toggle:hover { background: var(--surface-2); }
+.docs-all-todos-add {
+  display: flex; align-items: center; gap: 8px; margin-bottom: var(--s3); padding: 6px 10px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--surface);
+}
+.docs-all-todos-add-in { flex: 1; min-width: 0; border: 0; background: transparent; outline: none; font-size: var(--fs-sm); color: var(--text); }
+.docs-all-todos-add-date { height: 26px; padding: 0 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text-2); font-size: var(--fs-xs); }
+.docs-todo-title-btn { border: 0; background: transparent; padding: 0; margin: 0; text-align: left; color: inherit; font: inherit; cursor: pointer; }
+.docs-todo-title-btn:hover { color: var(--accent); }
 .docs-all-todos-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); margin-bottom: var(--s3); }
 .docs-all-todos-search { display: inline-flex; align-items: center; gap: var(--s2); padding: 0 var(--s3); height: 32px; min-width: 180px; flex: 1 1 180px; border: 1px solid transparent; border-radius: var(--r-pill); background: var(--surface-2); color: var(--text-2); transition: background var(--t-micro), border-color var(--t-micro), box-shadow var(--t-micro); }
 .docs-all-todos-search:focus-within { background: var(--surface); border-color: var(--line-strong); box-shadow: 0 0 0 3px var(--surface-3); }
@@ -1681,6 +1696,33 @@ button.docs-html-status { border: 0; background: none; font: inherit; font-size:
   background: var(--surface-2);
   color: var(--text-3);
 }
+@media (max-width: 719px), (pointer: coarse) {
+  .docs-start-kbd,
+  .docs-side-kbd,
+  .docs-qs-kbd,
+  .docs-block-menu-item kbd { display: none !important; }
+}
+@media (max-width: 719px) {
+  .docs-start-actions {
+    width: 100%;
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+  .docs-start-pill {
+    position: relative;
+    flex: 0 1 auto;
+    min-width: 0;
+    height: 36px;
+    padding: 0 10px;
+    gap: 5px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .docs-start-pill::after { content: ""; position: absolute; inset: -4px 0; }
+  .docs-start-pill > span { overflow: hidden; text-overflow: ellipsis; }
+  .docs-start-pill.is-icon { flex: none; width: 36px; min-width: 36px; padding: 0; }
+  .docs-start-more-wrap { flex: none; margin-left: auto; }
+}
 .docs-start-more-wrap { position: relative; }
 .docs-start-more-menu {
   position: absolute;
@@ -1982,4 +2024,395 @@ button.docs-html-status { border: 0; background: none; font: inherit; font-size:
   .docs-h1 { font-size: 24px; }
   .docs-start-row { width: 100%; margin: 0; padding: 10px 6px; }
 }
+
+/* ==========================================================================
+   UX Batch 2: LiveDoc Find/Replace, Slash/Wikilink Menus, Hit Flash,
+   History Diff/Restore, Search Active Row & Read-Only Anchors
+   ========================================================================== */
+.docs-ro-b {
+  position: relative;
+}
+
+.docs-live-status.is-clickable {
+  cursor: pointer;
+}
+.docs-live-status.is-clickable:hover {
+  filter: brightness(0.96);
+}
+
+.docs-hit.is-active {
+  background: var(--surface-2);
+}
+
+@keyframes docs-hit-pulse {
+  0% { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+  100% { background: transparent; }
+}
+.is-hit-flash {
+  border-radius: 8px;
+  outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  outline-offset: 2px;
+  animation: docs-hit-pulse 1.6s ease-out;
+}
+
+/* In-document Find & Replace bar (Cmd+F / Cmd+H) */
+.docs-findbar {
+  position: sticky;
+  top: 8px;
+  z-index: 28;
+  margin-left: auto;
+  margin-bottom: 12px;
+  width: min(420px, 100%);
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: var(--surface-card, var(--surface));
+  border: 1px solid var(--line-strong, var(--line));
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--text) 10%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.docs-findbar-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.docs-findbar-row.is-replace {
+  padding-left: 30px;
+}
+.docs-find-inp-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid transparent;
+}
+.docs-find-inp-wrap:focus-within {
+  background: var(--surface-input, var(--surface));
+  border-color: var(--line-strong, var(--line));
+}
+.docs-find-ic {
+  color: var(--text-3);
+  flex: none;
+}
+.docs-find-inp {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  font-family: var(--font);
+}
+.docs-find-inp.is-repl {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+.docs-find-count {
+  flex: none;
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.docs-find-btn {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.docs-find-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.docs-find-btn.is-on {
+  background: var(--accent-soft, var(--surface-3));
+  color: var(--accent, var(--text));
+}
+.docs-find-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.docs-find-act {
+  flex: none;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.docs-find-act:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.docs-find-act:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* Slash (`/`) & Wikilink (`[[`) inline popovers */
+.docs-slash-menu,
+.docs-wiki-menu {
+  animation: none;
+  background: var(--surface-float);
+}
+.docs-block-menu-item.is-active {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.docs-slash-empty {
+  padding: 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-3);
+}
+.docs-wiki-menu {
+  width: 264px;
+  max-height: 270px;
+  overflow-y: auto;
+}
+.docs-block-menu-item.is-wiki {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 7px 10px;
+}
+.docs-wiki-item-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--text);
+}
+.docs-wiki-item-path {
+  font-size: 11px;
+  color: var(--text-3);
+  width: 100%;
+  padding-left: 19px;
+}
+
+/* Revision history diff & restore actions */
+.docs-rev-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.docs-rev-btn {
+  padding: 2px 7px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 11px;
+  cursor: pointer;
+}
+.docs-rev-btn:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.docs-rev-detail {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.docs-rev-loading,
+.docs-rev-same {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  padding: 4px 2px;
+}
+.docs-rev-err {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 11.5px;
+}
+.docs-rev-restore-row {
+  display: flex;
+  justify-content: flex-end;
+}
+.docs-rev-restore {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line-strong, var(--line));
+  background: var(--surface);
+  color: var(--text);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.docs-rev-restore:hover:not(:disabled) {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+.docs-rev-restore:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+@media (max-width: 719px) {
+  .docs-findbar {
+    width: 100%;
+    padding: 8px;
+  }
+  .docs-find-inp {
+    font-size: 16px;
+  }
+  .docs-findbar-row.is-replace {
+    padding-left: 0;
+  }
+}
+
+/* ---- Batch 4: Mobile Docs tree drawer, touch insert bar, move modal, root drop zone ---- */
+.docs-phone-reader {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+}
+.docs-tree-root-drop {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin: 4px 8px 6px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1.5px dashed var(--line-strong);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12px;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+.docs-tree-root-drop.is-over,
+.docs-side-tree.is-root-drop-over .docs-tree-root-drop {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.docs-move-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 56vh;
+  overflow-y: auto;
+}
+.docs-move-opt {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.docs-move-opt:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+.docs-move-opt.is-cur,
+.docs-move-opt:disabled {
+  opacity: 0.58;
+  cursor: default;
+}
+
+.docs-touch-insert-bar {
+  display: none;
+}
+@media (max-width: 719px), (pointer: coarse) {
+  .docs-touch-insert-bar {
+    position: sticky;
+    bottom: 8px;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 14px;
+    padding: 6px 8px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    border-radius: 14px;
+    border: 1px solid var(--line-strong);
+    background: var(--surface-float, var(--surface-card));
+    box-shadow: var(--shadow-float);
+  }
+  .docs-touch-insert-bar::-webkit-scrollbar { display: none; }
+  .docs-touch-insert-btn {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 36px;
+    padding: 0 11px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .docs-touch-insert-btn:active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .docs-phone .docs-drawer {
+    width: min(86vw, 320px);
+    max-width: 320px;
+    z-index: 80;
+  }
+  .docs-phone .docs-topsearch {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 10px 6px;
+  }
+}
+
 

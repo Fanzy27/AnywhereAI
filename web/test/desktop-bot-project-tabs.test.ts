@@ -324,7 +324,7 @@ test('Desktop SessionList SSR renders 2-tab [Bot | 项目], default-collapsed Wo
   assert.ok(waOpenHtml.includes('data-work-agent-action="new"') && waOpenHtml.includes('新建 Claude Code 会话'))
   assert.equal(waOpenHtml.includes('data-work-agent-action="direct"'), false)
   assert.ok(waOpenHtml.includes('data-work-agent-action="login">登录<'))
-  assert.ok(waOpenHtml.includes('data-testid="work-agents-manage-btn"') && waOpenHtml.includes('+ 管理设备 / 添加更多 Agent'))
+  assert.ok(waOpenHtml.includes('data-testid="work-agents-manage-btn"') && waOpenHtml.includes('+ 管理设备 / 添加更多执行引擎'))
 
   // 3) Projects tab default
   const projHtml = ui.renderProjectsDefault()

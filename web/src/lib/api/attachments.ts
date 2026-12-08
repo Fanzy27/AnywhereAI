@@ -390,6 +390,41 @@ export async function fetchAttachmentBlobUrl(
   return req
 }
 
+/** Fetch raw attachment bytes with Bearer auth (used for sandboxed preview of Hub-hosted HTML/text/Markdown deliverables). */
+export async function fetchAttachmentBytes(
+  id: string,
+  opts: {
+    ref?: string
+    signal?: AbortSignal
+    maxBytes?: number
+    client?: { connection(): { url: string; token: string }; urlOf(path: string): string }
+  } = {},
+): Promise<{ bytes: Uint8Array; mimeType: string; size: number }> {
+  const client = opts.client ?? hubClient
+  const { token } = client.connection()
+  const path = opts.ref && opts.ref.startsWith('/api/v1/attachments/') ? opts.ref : `/api/v1/attachments/${encodeURIComponent(id)}`
+  const res = await fetch(client.urlOf(path), {
+    headers: { authorization: `Bearer ${token}` },
+    signal: opts.signal,
+    cache: 'no-store',
+  })
+  if (!res.ok) {
+    const json = await res.json().catch(() => null)
+    throw errorFromResponse(res.status, json)
+  }
+  const declaredLen = Number(res.headers.get('content-length') ?? '0')
+  if (opts.maxBytes && Number.isFinite(declaredLen) && declaredLen > opts.maxBytes) {
+    throw new ApiError('E_PAYLOAD_TOO_LARGE', `attachment exceeds ${String(opts.maxBytes)} byte preview cap`, 413)
+  }
+  const buf = await res.arrayBuffer()
+  if (opts.maxBytes && buf.byteLength > opts.maxBytes) {
+    throw new ApiError('E_PAYLOAD_TOO_LARGE', `attachment exceeds ${String(opts.maxBytes)} byte preview cap`, 413)
+  }
+  const bytes = new Uint8Array(buf)
+  const mimeType = res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream'
+  return { bytes, mimeType, size: bytes.byteLength }
+}
+
 /** Strip client-only UI fields (`preview`, `content`, `status`, `progress`, `error`) before sending over the wire. */
 export function toWireAttachments(list: readonly UserAttachment[]): InputAttachment[] {
   const out: InputAttachment[] = []

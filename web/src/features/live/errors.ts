@@ -60,6 +60,13 @@ export function errText(t: TFn, code: string, details?: unknown, message?: strin
     if (reason === 'attachment_not_found' || typeof d?.attachmentId === 'string' || /^attachment not found$/i.test(rawMsg)) {
       return t('live.err.notFound.attachment')
     }
+    if (
+      reason === 'file_not_found'
+      || (typeof d?.path === 'string' && d?.deviceId === undefined && d?.projectId === undefined)
+      || /^(?:remote )?(?:file|directory) does not exist$/i.test(rawMsg)
+    ) {
+      return t('live.err.file.notFound')
+    }
     if (reason === 'device_not_found' || typeof d?.deviceId === 'string' || /^device not found$/i.test(rawMsg)) {
       return t('live.err.notFound.device')
     }
@@ -91,6 +98,24 @@ export function errText(t: TFn, code: string, details?: unknown, message?: strin
   if (code === 'E_FORBIDDEN') {
     if (d?.code === 'not_cancellable') {
       return t('cx.queue.notCancellable')
+    }
+    if (reason === 'device_revoked' || /^device is revoked$/i.test(rawMsg)) {
+      return t('live.err.file.deviceRevoked')
+    }
+    if (
+      reason === 'sensitive_path'
+      || reason === 'sensitive_home_path'
+      || reason === 'sensitive_system_path'
+      || reason === 'runtime_state_path'
+      || reason === 'sealed_vault_path'
+    ) {
+      return t('live.err.file.sensitivePath')
+    }
+    if (reason === 'permission_denied' || /^(?:remote )?(?:file|directory )?permission denied$/i.test(rawMsg)) {
+      return t('live.err.file.permissionDenied')
+    }
+    if (reason === 'device_scope_forbidden' || reason === 'token_forbidden') {
+      return t('live.err.file.scopeForbidden')
     }
     if (reason === 'agent_other_device' || typeof d?.otherDeviceId === 'string') {
       return t('live.err.project.agentOtherDevice')
@@ -144,4 +169,55 @@ export function errText(t: TFn, code: string, details?: unknown, message?: strin
   const k = `live.err.${code}`
   const s = t(k)
   return s === k ? t('live.err.generic', { code }) : s
+}
+
+const SENSITIVE_PATH_REASONS = new Set([
+  'sensitive_path',
+  'sensitive_home_path',
+  'sensitive_system_path',
+  'runtime_state_path',
+  'sealed_vault_path',
+])
+
+/**
+ * Single-cause, user-facing error message for device/session file previews & directory reads.
+ * Explicitly separates device offline, device unpaired/removed, permission/path denial, and file not found
+ * so unrelated causes are never merged into one sentence.
+ */
+export function fileReadErrorText(t: TFn, code: string, details?: unknown, message?: string): string {
+  const d = details && typeof details === 'object' ? (details as Record<string, unknown>) : undefined
+  const reason = typeof d?.reason === 'string' ? d.reason : undefined
+  const rawMsg = typeof message === 'string' ? message.trim() : ''
+
+  if (code === 'E_FILE_UNREADABLE') {
+    return t('insp.files.unreadable')
+  }
+  if (code === 'E_DEVICE_OFFLINE') {
+    return t('live.err.file.deviceOffline')
+  }
+  if (code === 'E_NOT_FOUND') {
+    if (reason === 'device_not_found' || typeof d?.deviceId === 'string' || /^device not found$/i.test(rawMsg) || /^session has no paired device$/i.test(rawMsg)) {
+      return t('live.err.file.deviceNotPaired')
+    }
+    if (reason === 'attachment_not_found' || typeof d?.attachmentId === 'string') {
+      return t('live.err.notFound.attachment')
+    }
+    if (reason === 'file_not_found' || typeof d?.path === 'string' || /^(?:remote )?(?:file|directory) does not exist$/i.test(rawMsg)) {
+      return t('live.err.file.notFound')
+    }
+    return t('live.err.file.notFound')
+  }
+  if (code === 'E_FORBIDDEN') {
+    if (reason === 'device_revoked' || /^device is revoked$/i.test(rawMsg)) {
+      return t('live.err.file.deviceRevoked')
+    }
+    if (reason && SENSITIVE_PATH_REASONS.has(reason)) {
+      return t('live.err.file.sensitivePath')
+    }
+    if (reason === 'permission_denied' || /^(?:remote )?(?:file|directory )?permission denied$/i.test(rawMsg)) {
+      return t('live.err.file.permissionDenied')
+    }
+    return t('live.err.file.scopeForbidden')
+  }
+  return errText(t, code, details, message)
 }

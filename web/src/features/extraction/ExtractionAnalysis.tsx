@@ -194,9 +194,14 @@ export function SourceAnalysis({ sourceId, go }: { sourceId: string; go?: PagePr
       )}
 
       {!status.configured && (
-        <div className="sources-analysis-note">
+        <div className="sources-analysis-note stack gap-2">
           <strong>{t('sources.analysis.unconfigured.title')}</strong>
           <p>{t('sources.analysis.unconfigured.body')}</p>
+          <div>
+            <Button size="sm" variant="secondary" onClick={() => { window.location.hash = '#/settings/agents?tab=model' }} data-testid="sources-analysis-config-model">
+              {t('live.monitor.configureAgent')}
+            </Button>
+          </div>
         </div>
       )}
       {status.paused && <p className="sources-warning">{t('sources.analysis.paused')}</p>}

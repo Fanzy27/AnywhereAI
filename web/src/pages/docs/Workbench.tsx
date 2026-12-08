@@ -11,6 +11,8 @@ import { useLang, useT } from '../../lib/i18n'
 import { currentTime } from '../../lib/clock'
 import { relTime } from '../../lib/format'
 import { BrandIcon, cx } from '../../ui'
+import { useListLongPress } from '../../ui/useLongPress'
+import { formatShortcut } from '../../lib/platform'
 import { typeIcon } from './parts'
 import type { Flat } from './parts'
 
@@ -32,6 +34,8 @@ export function Workbench({
   onQuickSwitch,
   onImportObsidian,
   onUploadHtml,
+  onContextMenu,
+  onLongPress,
 }: {
   folders: WorkbenchFolder[]
   userFolders: WorkbenchFolder[]
@@ -45,12 +49,18 @@ export function Workbench({
   onQuickSwitch?: () => void
   onImportObsidian?: () => void
   onUploadHtml?: () => void
+  onContextMenu?: (e: React.MouseEvent, node: DocNode) => void
+  onLongPress?: (x: number, y: number, node: DocNode) => void
 }) {
   const t = useT()
   const lang = useLang()
   const [tab, setTab] = useState<'recent' | 'agent'>('recent')
   const [moreOpen, setMoreOpen] = useState(false)
   const moreRef = useRef<HTMLDivElement>(null)
+  const lpHandlers = useListLongPress<DocNode>(
+    (node, pt) => onLongPress?.(pt.x, pt.y, node),
+    { disabled: !onLongPress },
+  )
 
   useEffect(() => {
     if (!moreOpen) return
@@ -103,7 +113,7 @@ export function Workbench({
             <button type="button" className="docs-start-pill" onClick={onQuickSwitch}>
               <Search size={13} aria-hidden />
               <span>{t('docs.nav.quickSwitch')}</span>
-              <kbd className="docs-start-kbd">⌘O</kbd>
+              <kbd className="docs-start-kbd">{formatShortcut('Mod+O')}</kbd>
             </button>
           )}
           <div className="docs-start-more-wrap" ref={moreRef}>
@@ -156,7 +166,15 @@ export function Workbench({
               const m = metaOf(f)
               const crumb = f.trail.map((x) => x.title).join(' / ') || t('docs.wb.rootLevel')
               return (
-                <button key={f.node.path} type="button" className="docs-start-pin-card" onClick={() => onOpen(f.node.path)} title={f.node.path}>
+                <button
+                  key={f.node.path}
+                  type="button"
+                  className="docs-start-pin-card"
+                  onClick={() => onOpen(f.node.path)}
+                  onContextMenu={onContextMenu ? (e) => { e.preventDefault(); e.stopPropagation(); onContextMenu(e, f.node) } : undefined}
+                  title={f.node.path}
+                  {...(onLongPress ? lpHandlers.bind(f.node) : {})}
+                >
                   <span className="docs-start-pin-top">
                     <span className="clamp-1">{crumb}</span>
                     <span>{relTime(isoAgo(m.ago), lang)}</span>
@@ -207,7 +225,14 @@ export function Workbench({
             const crumb = f.trail.map((x) => x.title).join(' / ') || t('docs.wb.rootLevel')
             return (
               <li key={f.node.path}>
-                <button type="button" className="docs-start-row" onClick={() => onOpen(f.node.path)} title={f.node.path}>
+                <button
+                  type="button"
+                  className="docs-start-row"
+                  onClick={() => onOpen(f.node.path)}
+                  onContextMenu={onContextMenu ? (e) => { e.preventDefault(); e.stopPropagation(); onContextMenu(e, f.node) } : undefined}
+                  title={f.node.path}
+                  {...(onLongPress ? lpHandlers.bind(f.node) : {})}
+                >
                   <span className="docs-start-row-ic"><Ic size={14} aria-hidden /></span>
                   <span className="docs-start-row-main">
                     <span className="docs-start-row-title clamp-1">{f.node.title}</span>

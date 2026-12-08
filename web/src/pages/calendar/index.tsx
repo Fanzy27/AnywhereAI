@@ -4,8 +4,8 @@
  * The one question this screen answers: "What's on my plate in this period, and where does it clash?"
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { CalendarPlus, CalendarX2 } from 'lucide-react'
-import { AlertTriangle, CalendarDays, ChevronLeft, ChevronRight, RefreshCw, X } from '../../ui/icons'
+import { CalendarClock, CalendarPlus, CalendarX2, Copy, Pencil } from 'lucide-react'
+import { AlertTriangle, CalendarDays, Check, ChevronLeft, ChevronRight, RefreshCw, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { NOW } from '../../lib/clock'
 import { localIso } from '../../data/mock'
@@ -16,8 +16,9 @@ import { useBreakpoint } from '../../lib/router'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime, dayLabel } from '../../lib/format'
-import { Button, ConfirmDialog, Dot, EmptyState, IconButton, Overlay, Segmented, cx } from '../../ui'
-import { addDays, conflictMap, hm, mondayOf, onDay, parseStoreISO, sameDay, startOfDay, suggestSlot, toItem, type Item } from './cal-utils'
+import { Button, ConfirmDialog, ContextMenu, Dot, EmptyState, IconButton, Overlay, Segmented, cx, useListLongPress, type ContextMenuAnchor, type ContextMenuEntry } from '../../ui'
+import { SwipeBackLayer } from '../../ui/SwipeBackLayer'
+import { addDays, at, conflictMap, hm, mondayOf, onDay, parseStoreISO, sameDay, startOfDay, suggestSlot, toItem, type Item } from './cal-utils'
 import { openDailyDoc } from '../../lib/dailyDoc'
 import { DEFAULT_AGENT, PROVENANCE } from './data'
 import { MonthGrid, monthDays } from './MonthGrid'
@@ -31,7 +32,7 @@ import './calendar.css'
 
 type DeskView = CalendarDeskView
 type PhoneView = 'three' | 'agenda'
-type Side = null | { kind: 'event'; id: string; edit?: boolean } | { kind: 'create'; start: Date; end: Date } | { kind: 'sync' }
+type Side = null | { kind: 'event'; id: string; edit?: 'full' | 'reschedule' } | { kind: 'create'; start: Date; end: Date } | { kind: 'sync' }
 
 const range = (from: Date, n: number) => Array.from({ length: n }, (_, i) => addDays(from, i))
 
@@ -67,7 +68,21 @@ function CalendarPageInner({ param, go }: PageProps) {
   const [side, setSide] = useState<Side>(null)
   const [onlyPending, setOnlyPending] = useState(false)
   const [cancelId, setCancelId] = useState<string | null>(null)
+  const [evCtx, setEvCtx] = useState<{ item: Item; anchor: ContextMenuAnchor } | null>(null)
   const view: DeskView | PhoneView = phone ? phoneView : deskView
+
+  const projectOptions = useMemo(() => {
+    const names = new Set<string>()
+    const walk = (nodes: typeof docs) => {
+      for (const n of nodes) {
+        if (n.type === 'project' && n.title) names.add(n.title)
+        if (n.children) walk(n.children)
+      }
+    }
+    walk(docs)
+    for (const e of events) if (e.project) names.add(e.project)
+    return Array.from(names).sort()
+  }, [docs, events])
 
   /* ---------- data: shared store events ---------- */
   const items = useMemo(() => events.map(toItem), [events])
@@ -134,10 +149,58 @@ function CalendarPageInner({ param, go }: PageProps) {
   }
   const confirmItem = (it: Item) => patch(it.id, { status: 'confirmed' }, t('calendar.toast.confirmed', { title: it.title }), 'ok')
   const cancelItem = (it: Item) => { patch(it.id, { status: 'cancelled' }, t('calendar.toast.cancelled', { title: it.title })); setSide(null) }
+  const editItem = (id: string, v: FormValues) => {
+    const prev = items.find((item) => item.id === id)
+    if (!prev) return
+    const updated: Item = {
+      ...prev,
+      title: v.title,
+      start: v.start,
+      end: v.end,
+      allDay: v.allDay,
+      reminder: v.reminder && v.reminder !== 'none' ? v.reminder : undefined,
+      location: v.location,
+      people: v.people,
+      project: v.project,
+    }
+    const undo = saveItem(updated)
+    toast(t('calendar.toast.updated', { title: updated.title }), { tone: 'ok', undo: () => { if (undo) undo(); else restorePatch(id, prev) } })
+    if (!days.some((d) => sameDay(d, v.start))) setAnchor(startOfDay(v.start))
+    setSide({ kind: 'event', id })
+  }
+  const duplicateItem = (it: Item) => {
+    const copy: Item = {
+      ...it,
+      id: 'ev_new_' + Date.now(),
+      status: 'confirmed',
+      by: 'human',
+      local: true,
+      syncedTo: undefined,
+    }
+    const undo = saveItem(copy)
+    toast(t('calendar.toast.duplicated', { title: copy.title }), { tone: 'ok', undo: () => { if (undo) undo(); else saveItem({ ...copy, status: 'cancelled' }); setSide(null) } })
+    setSide({ kind: 'event', id: copy.id })
+  }
   const createItem = (v: FormValues) => {
-    const item: Item = { id: 'ev_new_' + Date.now(), title: v.title, start: v.start, end: v.end, allDay: v.allDay, status: 'confirmed', by: 'human', reminder: v.reminder, local: true }
-    saveItem(item)
-    toast(t('calendar.toast.created', { title: v.title, when: shortWhen(v.start) }), { tone: 'ok', undo: () => { saveItem({ ...item, status: 'cancelled' }); setSide(null) } })
+    const item: Item = {
+      id: 'ev_new_' + Date.now(),
+      title: v.title,
+      start: v.start,
+      end: v.end,
+      allDay: v.allDay,
+      status: 'confirmed',
+      by: 'human',
+      reminder: v.reminder && v.reminder !== 'none' ? v.reminder : undefined,
+      location: v.location,
+      people: v.people,
+      project: v.project,
+      local: true,
+    }
+    const undo = saveItem(item)
+    toast(t('calendar.toast.created', { title: v.title, when: shortWhen(v.start) }), {
+      tone: 'ok',
+      undo: () => { if (undo) undo(); else saveItem({ ...item, status: 'cancelled' }); setSide(null) },
+    })
     if (!days.some((d) => sameDay(d, v.start))) setAnchor(startOfDay(v.start))
     setSide({ kind: 'event', id: item.id })
   }
@@ -189,40 +252,96 @@ function CalendarPageInner({ param, go }: PageProps) {
       />
     )
   } else if (side?.kind === 'create') {
-    sideTitle = t('calendar.form.createTitle'); sideKey = `c${+side.start}`
-    sideBody = <EventForm key={sideKey} mode="create" initial={{ start: side.start, end: side.end, allDay: false }} onSubmit={createItem} onBack={() => setSide(null)} />
+    sideTitle = t('calendar.form.createTitle'); sideKey = `c${+side.start}-${+side.end}`
+    sideBody = <EventForm key={sideKey} mode="create" initial={{ start: side.start, end: side.end, allDay: false }} projectOptions={projectOptions} onSubmit={createItem} onBack={() => setSide(null)} />
   } else if (side?.kind === 'event' && selected) {
     const cs = conflicts.get(selected.id) ?? []
     const target = selected.status === 'pending' ? selected : cs.find((c) => c.status === 'pending') ?? selected
-    if (side.edit) {
+    if (side.edit === 'full') {
+      sideTitle = t('calendar.form.editTitle', { title: selected.title }); sideKey = `ed${selected.id}`
+      sideBody = <EventForm key={sideKey} mode="edit" initial={{
+        title: selected.title,
+        start: selected.start,
+        end: selected.end,
+        allDay: selected.allDay,
+        reminder: selected.reminder ?? 'none',
+        location: selected.location,
+        people: selected.people,
+        project: selected.project,
+      }} projectOptions={projectOptions} onSubmit={(v) => editItem(selected.id, v)} onBack={() => setSide({ kind: 'event', id: selected.id })} />
+    } else if (side.edit === 'reschedule') {
       sideTitle = t('calendar.form.rescheduleTitle', { title: selected.title }); sideKey = `r${selected.id}`
       sideBody = <EventForm key={sideKey} mode="reschedule" initial={{ start: selected.start, end: selected.end, allDay: selected.allDay }}
-        onSubmit={(v) => { moveTo(selected.id, v.start, v.end, 'form', v.allDay); setSide({ kind: 'event', id: selected.id }) }} onBack={() => setSide({ kind: 'event', id: selected.id })} />
+        onSubmit={(v) => { moveTo(selected.id, v.start, v.end, 'form', v.allDay); if (!days.some((d) => sameDay(d, v.start))) setAnchor(startOfDay(v.start)); setSide({ kind: 'event', id: selected.id }) }} onBack={() => setSide({ kind: 'event', id: selected.id })} />
     } else {
       sideTitle = selected.title; sideKey = `e${selected.id}`
       sideBody = <EventDetail key={sideKey} item={selected} conflicts={cs} suggestFor={target} suggestion={cs.length ? suggestSlot(target, live) : null} prov={provFor(selected)}
         docPath={findDocPath(docs, selected.project)} canKeys={desktop}
-        onConfirm={() => confirmItem(selected)} onReschedule={() => setSide({ kind: 'event', id: selected.id, edit: true })} onCancel={() => setCancelId(selected.id)}
+        onConfirm={() => confirmItem(selected)}
+        onEdit={() => setSide({ kind: 'event', id: selected.id, edit: 'full' })}
+        onReschedule={() => setSide({ kind: 'event', id: selected.id, edit: 'reschedule' })}
+        onDuplicate={() => duplicateItem(selected)}
+        onCancel={() => setCancelId(selected.id)}
         onSuggest={(d) => moveTo(target.id, d, new Date(+d + (+target.end - +target.start)), 'form')} onDoc={(p) => go('docs', p)} />
     }
   }
   const cancelTarget = items.find((i) => i.id === cancelId)
+
+  const openEvCtx = (item: Item, anchorPoint: ContextMenuAnchor) => setEvCtx({ item, anchor: anchorPoint })
+  const evCtxItems: ContextMenuEntry[] = evCtx ? [
+    {
+      id: 'edit',
+      label: t('calendar.act.edit'),
+      icon: <Pencil size={14} aria-hidden />,
+      onSelect: () => setSide({ kind: 'event', id: evCtx.item.id, edit: 'full' }),
+    },
+    {
+      id: 'reschedule',
+      label: t('calendar.act.reschedule'),
+      icon: <CalendarClock size={14} aria-hidden />,
+      onSelect: () => setSide({ kind: 'event', id: evCtx.item.id, edit: 'reschedule' }),
+    },
+    {
+      id: 'duplicate',
+      label: t('calendar.act.duplicate'),
+      icon: <Copy size={14} aria-hidden />,
+      onSelect: () => duplicateItem(evCtx.item),
+    },
+    ...(evCtx.item.status === 'pending' ? [{
+      id: 'confirm',
+      label: t('calendar.act.confirm'),
+      icon: <Check size={14} aria-hidden />,
+      onSelect: () => confirmItem(evCtx.item),
+    }] : []),
+    { kind: 'separator' as const },
+    {
+      id: 'cancel',
+      label: t('calendar.act.cancel'),
+      icon: <CalendarX2 size={14} aria-hidden />,
+      danger: true,
+      onSelect: () => setCancelId(evCtx.item.id),
+    },
+  ] : []
 
   /* ---------- body ---------- */
   const gridProps = { days, items: live, conflicts, selectedId: side?.kind === 'event' ? side.id : null, onlyPending }
   let body: ReactNode
   // The grid stays visible even with no events: clicking a date is the entry point to that day's journal note.
   if (view === 'month') {
-    body = <MonthGrid days={days} month={month} items={live} conflicts={conflicts} selectedId={gridProps.selectedId} onlyPending={onlyPending} onSelect={select} onDay={openDaily} />
+    body = <MonthGrid days={days} month={month} items={live} conflicts={conflicts} selectedId={gridProps.selectedId} onlyPending={onlyPending} onSelect={select} onDay={openDaily} onMore={(d) => { setAnchor(startOfDay(d)); setDeskView('day') }} onContextEvent={openEvCtx} />
   } else if (view === 'agenda') {
-    body = <Agenda days={days} items={onlyPending ? live.filter((i) => i.status === 'pending') : live} conflicts={conflicts} selectedId={gridProps.selectedId} onlyPending={onlyPending} onSelect={select} />
+    body = <Agenda days={days} items={onlyPending ? live.filter((i) => i.status === 'pending') : live} conflicts={conflicts} selectedId={gridProps.selectedId} onlyPending={onlyPending} onSelect={select} onContextEvent={openEvCtx} />
   } else {
     body = <TimeGrid {...gridProps} phone={phone} canDrag={!phone && bp === 'desktop'} onSelect={select}
-      onBlank={(d, m) => setSide({ kind: 'create', ...defaultSlot(d, m) })} onMove={moveTo}
-      onDayClick={view === 'week' && !phone ? openDaily : undefined} />
+      onBlank={(d, m) => setSide({ kind: 'create', ...defaultSlot(d, m) })}
+      onBlankRange={(d, sMin, eMin) => setSide({ kind: 'create', start: at(d, sMin), end: at(d, eMin) })}
+      onMove={moveTo}
+      onDayClick={view === 'week' && !phone ? openDaily : undefined}
+      onContextEvent={openEvCtx} />
   }
 
   return (
+    <SwipeBackLayer mode="inline" active={phone && !side} onBack={() => go('today')} className="calendar-swipe-wrap">
     <div className="page-full calendar-page">
       <header className="calendar-head">
         <div className="calendar-nav">
@@ -268,6 +387,13 @@ function CalendarPageInner({ param, go }: PageProps) {
         </div>
       )}
 
+      {!hasEvents && view !== 'agenda' && (
+        <div className="calendar-empty-bar" role="status" data-testid="cal-empty-bar">
+          <span className="muted">{onlyPending ? t('calendar.empty.pendingNone') : t('calendar.empty.title')}</span>
+          <Button size="sm" variant="ghost" icon={CalendarPlus} onClick={newSlot}>{t('calendar.new')}</Button>
+        </div>
+      )}
+
       <div className="calendar-main">
         <section className="calendar-view" aria-label={title}>{body}</section>
         {desktop && side && sideBody && (
@@ -281,16 +407,27 @@ function CalendarPageInner({ param, go }: PageProps) {
       {phone && !side && <Button className="calendar-fab" variant="primary" size="lg" icon={CalendarPlus} onClick={newSlot}>{t('calendar.new')}</Button>}
 
       {!desktop && side && sideBody && <Overlay key={sideKey} open title={sideTitle} onClose={() => setSide(null)}>{sideBody}</Overlay>}
+      <ContextMenu
+        open={Boolean(evCtx)}
+        anchor={evCtx?.anchor ?? null}
+        title={evCtx?.item.title}
+        items={evCtxItems}
+        onClose={() => setEvCtx(null)}
+      />
       <ConfirmDialog open={!!cancelTarget} danger title={t('calendar.cancel.title', { title: cancelTarget?.title ?? '' })}
         body={cancelTarget?.syncedTo ? t('calendar.cancel.bodySynced', { name: syncProviderName(cancelTarget.syncedTo, t) }) : t('calendar.cancel.body')}
         confirmLabel={t('calendar.cancel.confirm')} onClose={() => setCancelId(null)} onConfirm={() => cancelTarget && cancelItem(cancelTarget)} />
     </div>
+    </SwipeBackLayer>
   )
 }
 
 /* ---------- phone: agenda list, grouped by day (Miller: never a flat long list) ---------- */
-function Agenda({ days, items, conflicts, selectedId, onlyPending, onSelect }: { days: Date[]; items: Item[]; conflicts: Map<string, Item[]>; selectedId: string | null; onlyPending: boolean; onSelect: (id: string) => void }) {
+function Agenda({ days, items, conflicts, selectedId, onlyPending, onSelect, onContextEvent }: { days: Date[]; items: Item[]; conflicts: Map<string, Item[]>; selectedId: string | null; onlyPending: boolean; onSelect: (id: string) => void; onContextEvent?: (item: Item, anchor: ContextMenuAnchor) => void }) {
   const t = useT(); const lang = useLang()
+  const evLP = useListLongPress<Item>((ev, info) => {
+    onContextEvent?.(ev, { kind: 'point', x: info.x, y: info.y })
+  })
   const groups = days.map((d) => ({ d, list: items.filter((i) => onDay(i, d)).sort((a, b) => Number(b.allDay) - Number(a.allDay) || +a.start - +b.start) })).filter((g) => g.list.length)
   if (!groups.length) return <EmptyState icon={CalendarX2} title={t('calendar.empty.title')} body={onlyPending ? t('calendar.empty.pendingNone') : t('calendar.empty.body')} />
   return (
@@ -301,6 +438,12 @@ function Agenda({ days, items, conflicts, selectedId, onlyPending, onSelect }: {
           <div className="list">
             {list.map((it) => (
               <button key={it.id} className={cx('list-row', 'calendar-arow', it.status === 'pending' && 'is-pending', it.by === 'agent' && 'is-agent', conflicts.has(it.id) && 'is-conflict', selectedId === it.id && 'is-sel')} onClick={() => onSelect(it.id)}
+                onContextMenu={(e) => {
+                  if (!onContextEvent) return
+                  e.preventDefault(); e.stopPropagation()
+                  onContextEvent(it, { kind: 'point', x: e.clientX, y: e.clientY })
+                }}
+                {...(onContextEvent ? evLP.bind(it) : {})}
                 aria-label={t('calendar.ev.aria', { title: it.title, when: it.allDay ? t('calendar.allDay') : `${hm(it.start)}–${hm(it.end)}`, status: t(`calendar.status.${it.status}`) + (conflicts.has(it.id) ? ` · ${t('calendar.conflict')}` : '') })}>
                 <span className="calendar-atime">{it.allDay ? t('calendar.allDay') : <>{hm(it.start)}<br /><span className="faint">{hm(it.end)}</span></>}</span>
                 <span className="grow">

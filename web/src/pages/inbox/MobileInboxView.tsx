@@ -15,6 +15,7 @@ import {
   CheckCircle2,
   CheckSquare,
   ChevronUp,
+  Clock,
   FileText,
   Folder,
   HelpCircle,
@@ -24,13 +25,19 @@ import {
   Paperclip,
   Play,
   Scale,
+  Search,
   Terminal,
+  Trash2,
   Zap,
 } from 'lucide-react'
 import { Check, ChevronDown, ChevronLeft, ChevronRight, Inbox as InboxIcon, RefreshCw, X } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
-import { registerBackHandler } from '../../lib/native'
-import { Progress, Skeleton, cx } from '../../ui'
+import { registerBackHandler, triggerHaptic } from '../../lib/native'
+import { Progress, Skeleton, cx, useListLongPress } from '../../ui'
+import { SwipeBackLayer } from '../../ui/SwipeBackLayer'
+import { SwipeActionRow, type SwipeAction } from '../../ui/SwipeActionRow'
+import { PullToRefresh } from '../../ui/PullToRefresh'
+import { ShellNotificationBell } from '../../shell/ShellNotificationContext'
 import type { MobileInboxStyle } from '../settings/prefs'
 import { useMobileBackLayer } from './mobileBackStack'
 import {
@@ -78,8 +85,13 @@ export interface MobileInboxViewProps {
   pendingTasksNote?: { count: number; firstTitle?: string }
   onRefresh?: () => void
   refreshing?: boolean
+  onOpenSearch?: () => void
+  onToast?: (msg: string) => void
   batch?: MobileInboxBatchProps
   onQuickApprove?: (key: string) => Promise<void> | void
+  onQuickSnooze?: (key: string) => void
+  onQuickDismiss?: (key: string) => Promise<void> | void
+  onLongPressItem?: (item: MobileInboxCardItem) => void
   renderDetail: (key: string) => ReactNode
   openKey: string | null
   onOpenKeyChange: (key: string | null) => void
@@ -121,8 +133,13 @@ export function MobileInboxView({
   pendingTasksNote,
   onRefresh,
   refreshing,
+  onOpenSearch,
+  onToast,
   batch,
   onQuickApprove,
+  onQuickSnooze,
+  onQuickDismiss,
+  onLongPressItem,
   renderDetail,
   openKey,
   onOpenKeyChange,
@@ -140,6 +157,7 @@ export function MobileInboxView({
   const [sheetDragY, setSheetDragY] = useState(0)
   const dragStartYRef = useRef<number | null>(null)
   const detScrollRef = useRef<HTMLDivElement>(null)
+  const itemLP = useListLongPress<MobileInboxCardItem>((it) => onLongPressItem?.(it), { disabled: !onLongPressItem })
 
   const hasCompletedTab = completedItems !== undefined
   const completedList = useMemo(
@@ -324,6 +342,7 @@ export function MobileInboxView({
 
   const handleQuickApprove = async (key: string) => {
     if (!onQuickApprove || quickBusyKey) return
+    triggerHaptic('light')
     setQuickBusyKey(key)
     try {
       await onQuickApprove(key)
@@ -393,6 +412,7 @@ export function MobileInboxView({
     const checked = batch?.selectedKeys.has(it.key) ?? false
     const kindTone = it.waitingAgent ? 't-muted' : it.tone === 'terra' ? 't-terra' : it.tone === 'ok' ? 't-ok' : it.tone === 'agent' ? 't-agent' : 't-muted'
     const turnState = it.waitingAgent ? 'waiting_agent' : it.staleNoReply ? 'stale_no_reply' : 'needs_user'
+    const lp = itemLP.bind(it)
     return (
       <div key={it.key} id={`live-inbox-${it.key}`} className="mob-a-row-wrap">
         {batchMode && it.batchEligible && batch && (
@@ -413,6 +433,12 @@ export function MobileInboxView({
           className={cx('mob-a-row', it.blocking && !it.waitingAgent && 'is-blocking', it.waitingAgent && 'is-waiting')}
           data-mobile-inbox-item={it.key}
           data-turn-state={turnState}
+          onPointerDown={lp.onPointerDown}
+          onPointerMove={lp.onPointerMove}
+          onPointerUp={lp.onPointerUp}
+          onPointerCancel={lp.onPointerCancel}
+          onClickCapture={lp.onClickCapture}
+          onContextMenu={onLongPressItem ? (e) => { e.preventDefault(); e.stopPropagation(); onLongPressItem(it) } : undefined}
           onClick={() => openEntry(it.key)}
         >
           <div className="mob-a-top">
@@ -444,6 +470,39 @@ export function MobileInboxView({
     )
   }
 
+  const swipeActionsFor = (it: MobileInboxCardItem): SwipeAction[] => {
+    if (isCompletedView || batchMode || it.waitingAgent) return []
+    const out: SwipeAction[] = []
+    if (it.batchEligible && onQuickApprove) {
+      out.push({
+        id: 'approve',
+        label: t('swipe.approve'),
+        icon: <Check size={15} aria-hidden />,
+        tone: 'ok',
+        onSelect: () => { void handleQuickApprove(it.key) },
+      })
+    }
+    if (onQuickSnooze) {
+      out.push({
+        id: 'snooze',
+        label: t('swipe.snooze'),
+        icon: <Clock size={15} aria-hidden />,
+        tone: 'accent',
+        onSelect: () => onQuickSnooze(it.key),
+      })
+    }
+    if (it.batchEligible && onQuickDismiss) {
+      out.push({
+        id: 'dismiss',
+        label: t('swipe.dismiss'),
+        icon: <Trash2 size={15} aria-hidden />,
+        tone: 'danger',
+        onSelect: () => { void onQuickDismiss(it.key) },
+      })
+    }
+    return out
+  }
+
   /* ---------------- Scheme B (DEFAULT): Independent Light Cards (NO body summary line!) ---------------- */
   const renderLightCard = (it: MobileInboxCardItem) => {
     const checked = batch?.selectedKeys.has(it.key) ?? false
@@ -451,9 +510,11 @@ export function MobileInboxView({
     const turnState = it.waitingAgent ? 'waiting_agent' : it.staleNoReply ? 'stale_no_reply' : 'needs_user'
     const topRightMeta = it.projectName || ''
     const hasMetaFooter = Boolean(it.ownerName || it.filesCount || it.todosCount || it.dueText || (it.batchEligible && !batchMode && onQuickApprove))
+    const lp = itemLP.bind(it)
+    const swipeActs = swipeActionsFor(it)
     return (
+      <SwipeActionRow key={it.key} enabled={swipeActs.length > 0} actions={swipeActs}>
       <div
-        key={it.key}
         id={`live-inbox-${it.key}`}
         className={cx('mob-b-card', it.blocking && !it.waitingAgent && 'is-blocking', it.waitingAgent && 'is-waiting')}
         data-mobile-inbox-card={it.key}
@@ -479,6 +540,12 @@ export function MobileInboxView({
               className="mob-b-hit"
               data-mobile-inbox-item={it.key}
               data-turn-state={turnState}
+              onPointerDown={lp.onPointerDown}
+              onPointerMove={lp.onPointerMove}
+              onPointerUp={lp.onPointerUp}
+              onPointerCancel={lp.onPointerCancel}
+              onClickCapture={lp.onClickCapture}
+              onContextMenu={onLongPressItem ? (e) => { e.preventDefault(); e.stopPropagation(); onLongPressItem(it) } : undefined}
               onClick={() => openEntry(it.key)}
             >
               <div className="mob-b-top">
@@ -541,6 +608,7 @@ export function MobileInboxView({
           </div>
         </div>
       </div>
+      </SwipeActionRow>
     )
   }
 
@@ -552,6 +620,7 @@ export function MobileInboxView({
     const subText = it.waitingAgent
       ? (it.sourceDisplay || it.microSignal || '')
       : (it.microSignal || (groupMode === 'time' ? it.sourceDisplay : ''))
+    const lp = itemLP.bind(it)
     return (
       <div key={it.key} id={`live-inbox-${it.key}`} className="mob-c-row-wrap">
         {batchMode && it.batchEligible && batch && (
@@ -572,6 +641,12 @@ export function MobileInboxView({
           className={cx('mob-c-row', it.blocking && !it.waitingAgent && 'is-blocking', it.waitingAgent && 'is-waiting')}
           data-mobile-inbox-item={it.key}
           data-turn-state={turnState}
+          onPointerDown={lp.onPointerDown}
+          onPointerMove={lp.onPointerMove}
+          onPointerUp={lp.onPointerUp}
+          onPointerCancel={lp.onPointerCancel}
+          onClickCapture={lp.onClickCapture}
+          onContextMenu={onLongPressItem ? (e) => { e.preventDefault(); e.stopPropagation(); onLongPressItem(it) } : undefined}
           onClick={() => openEntry(it.key, { queueKeys: groupKeys, ctxLabel: groupLabel })}
         >
           <span className={cx('mob-c-prefix', prefixTone)}>
@@ -610,6 +685,7 @@ export function MobileInboxView({
       it.projectName || it.ownerName,
       it.microSignal,
     ].filter(Boolean).join(' · ')
+    const lp = itemLP.bind(it)
     return (
       <div key={it.key} id={`live-inbox-${it.key}`} className="mob-d-row-wrap">
         {batchMode && it.batchEligible && batch && (
@@ -630,6 +706,12 @@ export function MobileInboxView({
           className={cx('mob-d-row', it.waitingAgent && 'is-waiting')}
           data-mobile-inbox-item={it.key}
           data-turn-state={turnState}
+          onPointerDown={lp.onPointerDown}
+          onPointerMove={lp.onPointerMove}
+          onPointerUp={lp.onPointerUp}
+          onPointerCancel={lp.onPointerCancel}
+          onClickCapture={lp.onClickCapture}
+          onContextMenu={onLongPressItem ? (e) => { e.preventDefault(); e.stopPropagation(); onLongPressItem(it) } : undefined}
           onClick={() => openEntry(it.key)}
         >
           <span className={cx('mob-d-ring', ringTone)}><CardIcon name={it.icon} size={14} /></span>
@@ -723,6 +805,10 @@ export function MobileInboxView({
       else setSheetDragY(0)
       dragStartYRef.current = null
     }
+    const onSheetTouchCancel = () => {
+      setSheetDragY(0)
+      dragStartYRef.current = null
+    }
 
     const detailContent = (
       <div ref={detScrollRef} className="mob-inbox-det-body">
@@ -747,6 +833,7 @@ export function MobileInboxView({
               onTouchStart={onSheetTouchStart}
               onTouchMove={onSheetTouchMove}
               onTouchEnd={onSheetTouchEnd}
+              onTouchCancel={onSheetTouchCancel}
             >
               <div className="mob-sheet-grip" />
               <div className="mob-det-nav is-sheet">
@@ -784,12 +871,18 @@ export function MobileInboxView({
     }
 
     return createPortal(
-      <div
+      <SwipeBackLayer
+        mode="push"
+        pushKey={activeItem.key}
+        onBack={closeDetail}
         className="mob-inbox-push"
-        role="region"
-        aria-label={activeItem.title}
-        data-testid="mobile-inbox-push"
       >
+        <div
+          role="region"
+          aria-label={activeItem.title}
+          data-testid="mobile-inbox-push"
+          style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, width: '100%' }}
+        >
         <div className="mob-det-nav">
           <button type="button" className="mob-det-back" data-testid="mobile-inbox-close" onClick={closeDetail}>
             {style === 'focus'
@@ -824,13 +917,30 @@ export function MobileInboxView({
           </div>
         )}
         {detailContent}
-      </div>,
+        </div>
+      </SwipeBackLayer>,
       document.body,
     )
   })()
 
+  const handlePtrRefresh = useCallback(async () => {
+    if (onRefresh) {
+      await Promise.resolve(onRefresh())
+    } else {
+      await new Promise((r) => window.setTimeout(r, 200))
+    }
+    onToast?.(t('ptr.done'))
+  }, [onRefresh, onToast, t])
+
   /* ---------------- Main Mobile Screen ---------------- */
   return (
+    <PullToRefresh
+      enabled={!openKey}
+      onRefresh={handlePtrRefresh}
+      pullLabel={t('ptr.pull')}
+      releaseLabel={t('ptr.release')}
+      refreshingLabel={t('ptr.refreshing')}
+    >
     <div className={cx('mob-inbox', `is-style-${style}`)} data-mobile-inbox-style={style}>
       <header className="mob-head">
         <div className="mob-head-top">
@@ -880,6 +990,18 @@ export function MobileInboxView({
                 <RefreshCw size={15} strokeWidth={2} className={cx(refreshing && 'cx-spin')} aria-hidden />
               </button>
             )}
+            {onOpenSearch && (
+              <button
+                type="button"
+                className="mob-icon-btn"
+                data-testid="mobile-inbox-search-btn"
+                aria-label={t('shell.search')}
+                onClick={onOpenSearch}
+              >
+                <Search size={15} strokeWidth={2} aria-hidden />
+              </button>
+            )}
+            <ShellNotificationBell className="mob-icon-btn" />
           </div>
         </div>
 
@@ -1224,13 +1346,21 @@ export function MobileInboxView({
                 {focusSplit.urgent.length > 1 && <span className="mob-d-rail-hint">{t('inbox.mobile.swipeHint')}</span>}
               </div>
               <div className="mob-d-rail-scroll">
-                {focusSplit.urgent.map((it) => (
+                {focusSplit.urgent.map((it) => {
+                  const lp = itemLP.bind(it)
+                  return (
                   <button
                     key={it.key}
                     type="button"
                     className="mob-d-focus-card"
                     data-mobile-inbox-item={it.key}
                     data-turn-state={it.staleNoReply ? 'stale_no_reply' : 'needs_user'}
+                    onPointerDown={lp.onPointerDown}
+                    onPointerMove={lp.onPointerMove}
+                    onPointerUp={lp.onPointerUp}
+                    onPointerCancel={lp.onPointerCancel}
+                    onClickCapture={lp.onClickCapture}
+                    onContextMenu={onLongPressItem ? (e) => { e.preventDefault(); e.stopPropagation(); onLongPressItem(it) } : undefined}
                     onClick={() => openEntry(it.key, { queueKeys: focusSplit.urgent.map((x) => x.key) })}
                   >
                     <div className="mob-d-focus-top">
@@ -1254,7 +1384,8 @@ export function MobileInboxView({
                       </span>
                     </div>
                   </button>
-                ))}
+                  )
+                })}
               </div>
             </section>
           )}
@@ -1311,5 +1442,6 @@ export function MobileInboxView({
 
       {detailPortal}
     </div>
+    </PullToRefresh>
   )
 }

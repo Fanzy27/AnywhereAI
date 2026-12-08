@@ -15,7 +15,7 @@ export type VoiceDownloadSource = 'auto' | 'huggingface' | 'hf-mirror'
 export type VoiceLanguage = 'auto' | 'zh' | 'en' | 'yue' | 'ja' | 'ko'
 export type VoiceServiceId = 'sensevoice-int8' | 'device-native'
 export type DesktopPetScale = 'sm' | 'md' | 'lg'
-export type TodayDesktopView = 'focus' | 'calendar'
+export type TodayDesktopView = 'focus' | 'board' | 'calendar'
 export type CalendarDeskView = 'month' | 'week' | 'day'
 
 export interface DesktopPetPrefs {
@@ -56,7 +56,7 @@ export const VOICE_DOWNLOAD_SOURCES: readonly VoiceDownloadSource[] = ['auto', '
 export const VOICE_LANGUAGES: readonly VoiceLanguage[] = ['auto', 'zh', 'en', 'yue', 'ja', 'ko']
 export const VOICE_SERVICES: readonly VoiceServiceId[] = ['sensevoice-int8', 'device-native']
 export const DESKTOP_PET_SCALES: readonly DesktopPetScale[] = ['sm', 'md', 'lg']
-export const TODAY_DESKTOP_VIEWS: readonly TodayDesktopView[] = ['focus', 'calendar']
+export const TODAY_DESKTOP_VIEWS: readonly TodayDesktopView[] = ['focus', 'board', 'calendar']
 export const CALENDAR_DESK_VIEWS: readonly CalendarDeskView[] = ['month', 'week', 'day']
 
 export interface Prefs {
@@ -303,6 +303,8 @@ const flash = (id: string) => {
   window.clearTimeout(savedTimer)
   savedTimer = window.setTimeout(() => { savedId = null; savedSubs.forEach((f) => f()) }, 1600)
 }
+/** Flash the inline `<Saved id="..." />` indicator for server-backed settings mutations. */
+export const flashSaved = (id: string) => flash(id)
 export const useSaved = (id: string) =>
   useSyncExternalStore((f) => { savedSubs.add(f); return () => { savedSubs.delete(f) } }, () => savedId === id, () => savedId === id)
 

@@ -495,7 +495,7 @@ test('PhoneKeeperProfileSheet: scopes worker counts per project, restricts creat
   assert.match(projectIdleHtml, /2 个会话/)
   assert.doesNotMatch(projectIdleHtml, /87 个会话/)
   // Project keeper with 0 sessions shows empty state — NEVER global "87 个会话".
-  assert.match(projectEmptyHtml, /当前没有后台执行任务/)
+  assert.match(projectEmptyHtml, /当前没有后台任务|当前没有后台执行任务/)
   assert.doesNotMatch(projectEmptyHtml, /87 个会话/)
   // Project keeper with 1 running session shows "1 项运行中".
   assert.match(projectRunningHtml, /1 项运行中/)

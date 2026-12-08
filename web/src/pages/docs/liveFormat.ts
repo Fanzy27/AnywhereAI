@@ -3,7 +3,7 @@
  * Strictly emits plain standard Markdown — zero proprietary syntax.
  */
 
-export type InlineFormatKind = 'bold' | 'italic' | 'code' | 'wikilink'
+export type InlineFormatKind = 'bold' | 'italic' | 'strike' | 'code' | 'link' | 'wikilink'
 
 export interface SelectionResult {
   nextValue: string
@@ -11,9 +11,10 @@ export interface SelectionResult {
   nextEnd: number
 }
 
-const MARKERS: Record<InlineFormatKind, { open: string; close: string }> = {
+const MARKERS: Record<Exclude<InlineFormatKind, 'link'>, { open: string; close: string }> = {
   bold: { open: '**', close: '**' },
   italic: { open: '*', close: '*' },
+  strike: { open: '~~', close: '~~' },
   code: { open: '`', close: '`' },
   wikilink: { open: '[[', close: ']]' },
 }
@@ -22,6 +23,7 @@ const MARKERS: Record<InlineFormatKind, { open: string; close: string }> = {
  * Wraps or unwraps the selected range `[start, end]` in a Markdown textarea.
  * - If the selection is already surrounded by the marker (either inside or directly adjacent outside), unwraps cleanly.
  * - If selection is empty, inserts the marker pair with caret centered inside.
+ * - For `link`, wraps `[label](https://)` and selects the URL placeholder for immediate typing/pasting.
  */
 export function wrapMarkdownSelection(
   value: string,
@@ -31,8 +33,25 @@ export function wrapMarkdownSelection(
 ): SelectionResult {
   const start = Math.max(0, Math.min(rawStart, value.length))
   const end = Math.max(start, Math.min(rawEnd, value.length))
-  const { open, close } = MARKERS[kind]
   const sel = value.slice(start, end)
+
+  if (kind === 'link') {
+    if (/^https?:\/\/\S+$/i.test(sel.trim())) {
+      const url = sel.trim()
+      const nextValue = value.slice(0, start) + `[](${url})` + value.slice(end)
+      return { nextValue, nextStart: start + 1, nextEnd: start + 1 }
+    }
+    const urlPh = 'https://'
+    const inserted = `[${sel}](${urlPh})`
+    const nextValue = value.slice(0, start) + inserted + value.slice(end)
+    if (!sel) {
+      return { nextValue, nextStart: start + 1, nextEnd: start + 1 }
+    }
+    const urlStart = start + sel.length + 3
+    return { nextValue, nextStart: urlStart, nextEnd: urlStart + urlPh.length }
+  }
+
+  const { open, close } = MARKERS[kind]
 
   // Case 1: markers sit directly outside the selected range
   const before = value.slice(Math.max(0, start - open.length), start)
@@ -80,15 +99,28 @@ export interface BlockInsertPreset {
   caret: number
   /** Block kind passed to LiveDoc's active editor. */
   kind: string
+  /** Bilingual search keywords for `/` slash command filtering. */
+  keywords: readonly string[]
 }
 
 export const BLOCK_INSERT_PRESETS: readonly BlockInsertPreset[] = [
-  { id: 'h2', labelKey: 'docs.block.h2', shortcut: '##', text: '## ', caret: 3, kind: 'h2' },
-  { id: 'h3', labelKey: 'docs.block.h3', shortcut: '###', text: '### ', caret: 4, kind: 'h3' },
-  { id: 'todo', labelKey: 'docs.block.todo', shortcut: '[ ]', text: '- [ ] ', caret: 6, kind: 'li' },
-  { id: 'bullet', labelKey: 'docs.block.bullet', shortcut: '-', text: '- ', caret: 2, kind: 'li' },
-  { id: 'quote', labelKey: 'docs.block.quote', shortcut: '>', text: '> ', caret: 2, kind: 'quote' },
-  { id: 'code', labelKey: 'docs.block.code', shortcut: '```', text: '```\n\n```', caret: 4, kind: 'code' },
-  { id: 'table', labelKey: 'docs.block.table', shortcut: '| |', text: '| 列 1 | 列 2 |\n| --- | --- |\n|  |  |', caret: 2, kind: 'table' },
-  { id: 'divider', labelKey: 'docs.block.divider', shortcut: '---', text: '---', caret: 3, kind: 'p' },
+  { id: 'h2', labelKey: 'docs.block.h2', shortcut: '##', text: '## ', caret: 3, kind: 'h2', keywords: ['h2', 'heading', 'title', '标题', '二级标题'] },
+  { id: 'h3', labelKey: 'docs.block.h3', shortcut: '###', text: '### ', caret: 4, kind: 'h3', keywords: ['h3', 'subheading', '小标题', '三级标题'] },
+  { id: 'todo', labelKey: 'docs.block.todo', shortcut: '[ ]', text: '- [ ] ', caret: 6, kind: 'li', keywords: ['todo', 'task', 'checkbox', 'check', '待办', '任务'] },
+  { id: 'bullet', labelKey: 'docs.block.bullet', shortcut: '-', text: '- ', caret: 2, kind: 'li', keywords: ['bullet', 'list', 'ul', '列表', '无序列表'] },
+  { id: 'quote', labelKey: 'docs.block.quote', shortcut: '>', text: '> ', caret: 2, kind: 'quote', keywords: ['quote', 'callout', 'blockquote', '引用', '提示'] },
+  { id: 'code', labelKey: 'docs.block.code', shortcut: '```', text: '```\n\n```', caret: 4, kind: 'code', keywords: ['code', 'snippet', 'fence', '代码', '代码块'] },
+  { id: 'table', labelKey: 'docs.block.table', shortcut: '| |', text: '| 列 1 | 列 2 |\n| --- | --- |\n|  |  |', caret: 2, kind: 'table', keywords: ['table', 'grid', '表格'] },
+  { id: 'divider', labelKey: 'docs.block.divider', shortcut: '---', text: '---', caret: 3, kind: 'p', keywords: ['divider', 'hr', 'line', 'separator', '分割线'] },
 ]
+
+/** Filter `BLOCK_INSERT_PRESETS` by slash query (matches id, shortcut, localized label, or keywords). */
+export function filterSlashPresets(query: string, labelOf: (preset: BlockInsertPreset) => string): BlockInsertPreset[] {
+  const q = query.trim().toLowerCase()
+  if (!q) return [...BLOCK_INSERT_PRESETS]
+  return BLOCK_INSERT_PRESETS.filter((p) => {
+    if (p.id.includes(q) || p.shortcut.toLowerCase().includes(q)) return true
+    if (labelOf(p).toLowerCase().includes(q)) return true
+    return p.keywords.some((kw) => kw.toLowerCase().includes(q))
+  })
+}

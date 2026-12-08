@@ -29,6 +29,7 @@ import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState
 import { useWindowBarPanel, WindowBarContent } from '../../shell/WindowBar'
 import { useActivePage } from '../../lib/active'
 import { useT } from '../../lib/i18n'
+import { formatShortcut } from '../../lib/platform'
 import { IconButton, cx } from '../../ui'
 import type { PageProps } from '../../App'
 import type { AgentEvent } from '../../lib/agentEvents'
@@ -50,6 +51,7 @@ import {
 const TerminalTab = lazy(() => import('./TerminalTab').then((m) => ({ default: m.TerminalTab })))
 import { openFileKey, type InspectorStore, type InspectorTab } from './useInspector'
 import {
+  MAX_TERMINAL_TABS,
   MAX_WORKSPACE_TABS,
   addLauncherTab,
   canFileGoBack,
@@ -62,6 +64,7 @@ import {
   openChangesWorkspaceTab,
   openFileWorkspaceTab,
   openFilesHubWorkspaceTab,
+  openNewTerminalWorkspaceTab,
   openSingletonWorkspaceTab,
   pruneClosedFileFromWorkspaceTabs,
   pushFileTabEntry,
@@ -406,7 +409,7 @@ function WorkspaceLauncher({
             >
               <div className="aa-launcher-card-top">
                 <span className="aa-launcher-card-ic"><TerminalSquare size={15} strokeWidth={1.75} aria-hidden /></span>
-                <span className="aa-launcher-kbd">⌃`</span>
+                <span className="aa-launcher-kbd">{formatShortcut('Ctrl+`')}</span>
               </div>
               <div className="aa-launcher-card-title">{t('wb.tabs.terminal')}</div>
               <div className="aa-launcher-card-desc">{t('wb.ws.card.terminalDesc')}</div>
@@ -422,7 +425,7 @@ function WorkspaceLauncher({
             >
               <div className="aa-launcher-card-top">
                 <span className="aa-launcher-card-ic"><Globe size={15} strokeWidth={1.75} aria-hidden /></span>
-                <span className="aa-launcher-kbd">⌘T</span>
+                <span className="aa-launcher-kbd">{formatShortcut('Alt+T')}</span>
               </div>
               <div className="aa-launcher-card-title">{t('wb.tabs.browser')}</div>
               <div className="aa-launcher-card-desc">{t('wb.ws.card.browserDesc')}</div>
@@ -514,11 +517,14 @@ export const Inspector = memo(function Inspector({
   terminalSessionId,
   sessionEngineRef,
   agentId,
+  agentName,
+  agentResumeCommand,
   deviceId,
   cwd,
   events,
   tabs,
   fullscreenOverlay = false,
+  drawerMode = false,
   acceptanceCtx,
   botInfoCtx,
   pendingAcceptancesCount = 0,
@@ -532,6 +538,8 @@ export const Inspector = memo(function Inspector({
   engineRef?: string
   sessionEngineRef?: string
   agentId?: string
+  agentName?: string
+  agentResumeCommand?: string
   deviceId?: string
   cwd?: string
   events: AgentEvent[]
@@ -539,6 +547,8 @@ export const Inspector = memo(function Inspector({
   tabs?: readonly InspectorTab[]
   /** When true (Inbox right sidebar), expanding fills the entire viewport cleanly with an in-panel exit bar instead of merely widening inside the split pane. */
   fullscreenOverlay?: boolean
+  /** When true (narrow desktop/tablet 720px–1099px), renders as a right-edge overlay drawer with its own header bar and Esc dismissal. */
+  drawerMode?: boolean
   /** Context for the In-Chat Acceptance tab (session/project/super + jump to work session). */
   acceptanceCtx?: {
     sessionId?: string
@@ -555,10 +565,12 @@ export const Inspector = memo(function Inspector({
   const t = useT()
   const activePage = useActivePage()
   const panelRef = useRef<HTMLElement>(null)
+  const emptyPanelRef = useRef<HTMLElement>(null)
   const stripRef = useRef<HTMLDivElement>(null)
   const expanded = store.expanded
   const isViewportFullscreen = fullscreenOverlay && expanded && store.visible
-  useWindowBarPanel(panelRef, `${store.visible ? 1 : 0}:${expanded ? 1 : 0}`)
+  const isDrawerOverlay = drawerMode && store.visible
+  useWindowBarPanel(drawerMode ? emptyPanelRef : panelRef, `${store.visible && !drawerMode ? 1 : 0}:${expanded ? 1 : 0}`)
 
   const allowedTabs = useMemo(
     () => (tabs && tabs.length > 0 ? tabs : ALL_TABS),
@@ -776,21 +788,29 @@ export const Inspector = memo(function Inspector({
     setWsState((prev) => closeWorkspaceTab(prev, id))
   }, [])
 
-  // Global sidebar shortcuts when visible: Cmd/Ctrl+P -> Files Hub search, Cmd/Ctrl+T -> New Tab, Ctrl+` -> Terminal.
+  // Global sidebar shortcuts when visible: Cmd/Ctrl+P -> Files Hub search, Alt+T -> New Tab (never hijacks browser Cmd+T), Ctrl+` -> Terminal.
   useEffect(() => {
     if (!activePage || !store.visible) return
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null
+      if (event.key === 'Escape' && isDrawerOverlay) {
+        if (document.querySelector('[role=dialog]')) return
+        if (target?.closest('.cx-terminal-search, input, textarea')) return
+        event.preventDefault()
+        store.closePanel()
+        return
+      }
       if (target?.closest('input,textarea,[contenteditable=true]') || document.querySelector('[role=dialog]')) return
       if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey) {
         if (event.key.toLowerCase() === 'p' && allowFiles) {
           event.preventDefault()
           setWsState((prev) => openFilesHubWorkspaceTab(prev).state)
           setFilesSearchTick((n) => n + 1)
-        } else if (event.key.toLowerCase() === 't') {
-          event.preventDefault()
-          handleAddTab()
         }
+      }
+      if (event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey && event.key.toLowerCase() === 't') {
+        event.preventDefault()
+        handleAddTab()
       }
       if (event.ctrlKey && event.key === '`' && allowTerminal) {
         event.preventDefault()
@@ -799,7 +819,7 @@ export const Inspector = memo(function Inspector({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [activePage, store.visible, allowFiles, allowTerminal, handleAddTab, sessionId])
+  }, [activePage, store.visible, isDrawerOverlay, store, allowFiles, allowTerminal, handleAddTab, sessionId])
 
   useEffect(() => {
     if (!activePage || !isViewportFullscreen) return
@@ -855,6 +875,26 @@ export const Inspector = memo(function Inspector({
     })
   }, [sessionId, t])
 
+  const handleAddTerminalTab = useCallback(() => {
+    if (!allowTerminal) return
+    setWsState((prev) => {
+      const res = openNewTerminalWorkspaceTab(prev, sessionId)
+      if (res.terminalLimitReached) setLimitNotice(t('wb.term.maxTabs', { n: MAX_TERMINAL_TABS }))
+      else if (res.limitReached) setLimitNotice(t('wb.ws.tabLimit', { n: MAX_WORKSPACE_TABS }))
+      else setLimitNotice(null)
+      return res.state
+    })
+  }, [allowTerminal, sessionId, t])
+
+  const terminalTabs = useMemo(
+    () => wsState.tabs.filter((tab) => tab.kind === 'terminal'),
+    [wsState.tabs],
+  )
+  const browserTabs = useMemo(
+    () => wsState.tabs.filter((tab) => tab.kind === 'browser'),
+    [wsState.tabs],
+  )
+
   const tabMetaOf = (tab: WorkspaceTab): { label: string; title: string; badge?: number; live?: boolean } => {
     if (tab.kind === 'launcher') {
       const label = t('wb.ws.newTab')
@@ -876,7 +916,9 @@ export const Inspector = memo(function Inspector({
       return { label, title: label }
     }
     if (tab.kind === 'terminal') {
-      const label = t('wb.tabs.terminal')
+      const base = t('wb.tabs.terminal')
+      const idx = terminalTabs.findIndex((x) => x.id === tab.id)
+      const label = terminalTabs.length > 1 && idx >= 0 ? `${base} ${idx + 1}` : base
       return { label, title: label }
     }
     if (tab.kind === 'subagents') {
@@ -997,7 +1039,7 @@ export const Inspector = memo(function Inspector({
           className="aa-ws-tab-add"
           data-testid="workspace-new-tab"
           aria-label={t('wb.ws.addTab')}
-          title={`${t('wb.ws.addTab')} (⌘T)`}
+          title={`${t('wb.ws.addTab')} (${formatShortcut('Alt+T')})`}
           onClick={handleAddTab}
         >
           <Plus size={14} strokeWidth={1.9} aria-hidden />
@@ -1006,30 +1048,23 @@ export const Inspector = memo(function Inspector({
     </div>
   )
 
-  const terminalTabs = useMemo(
-    () => wsState.tabs.filter((tab) => tab.kind === 'terminal'),
-    [wsState.tabs],
-  )
-  const browserTabs = useMemo(
-    () => wsState.tabs.filter((tab) => tab.kind === 'browser'),
-    [wsState.tabs],
-  )
   const activeFileEntry = activeWsTab.kind === 'files' ? currentFileEntry(activeWsTab) : undefined
 
   return (
     <aside
       ref={panelRef}
-      className={cx('cx-inspector orca-sidebar', expanded && 'orca-sidebar-expanded', isViewportFullscreen && 'is-viewport-fullscreen')}
+      className={cx('cx-inspector orca-sidebar', expanded && 'orca-sidebar-expanded', isViewportFullscreen && 'is-viewport-fullscreen', isDrawerOverlay && 'is-drawer-overlay')}
       data-testid={store.visible ? 'inspector' : undefined}
       data-tab={activeInspectorTab}
       data-expanded={expanded ? 'true' : 'false'}
       data-fullscreen={isViewportFullscreen ? 'true' : 'false'}
+      data-drawer={isDrawerOverlay ? 'true' : 'false'}
       aria-label={t('insp.panel.label')}
       aria-hidden={!store.visible || undefined}
       inert={!store.visible}
       style={!store.visible ? { display: 'none' } : undefined}
     >
-      {store.visible && !isViewportFullscreen && (
+      {store.visible && !isViewportFullscreen && !isDrawerOverlay && (
         <>
           <WindowBarContent slot="panelTabs">
             {workspaceTabBar}
@@ -1048,17 +1083,17 @@ export const Inspector = memo(function Inspector({
         </>
       )}
 
-      {isViewportFullscreen && (
-        <header className="orca-fs-bar" data-testid="inspector-fullscreen-bar">
+      {(isViewportFullscreen || isDrawerOverlay) && (
+        <header className={cx('orca-fs-bar', isDrawerOverlay && 'orca-drawer-bar')} data-testid={isDrawerOverlay ? 'inspector-drawer-bar' : 'inspector-fullscreen-bar'}>
           <div className="orca-fs-tabs">{workspaceTabBar}</div>
           <IconButton
             className="strip-action orca-fs-exit"
             size={15}
-            icon={Minimize2}
-            label={t('wb.panel.exitFullscreen')}
-            aria-pressed={true}
-            data-testid="inspector-exit-fullscreen"
-            onClick={store.toggleExpanded}
+            icon={isDrawerOverlay ? X : Minimize2}
+            label={t(isDrawerOverlay ? 'common.close' : 'wb.panel.exitFullscreen')}
+            aria-pressed={isViewportFullscreen ? true : undefined}
+            data-testid={isDrawerOverlay ? 'inspector-drawer-close' : 'inspector-exit-fullscreen'}
+            onClick={isDrawerOverlay ? store.closePanel : store.toggleExpanded}
           />
         </header>
       )}
@@ -1187,8 +1222,12 @@ export const Inspector = memo(function Inspector({
                 deviceId={deviceId}
                 cwd={cwd}
                 agentId={agentId}
+                agentName={agentName}
+                agentResumeCommand={agentResumeCommand}
                 sessionEngineRef={sessionEngineRef}
                 visible={store.visible && isActive}
+                onNewTerminal={handleAddTerminalTab}
+                canAddTerminal={terminalTabs.length < MAX_TERMINAL_TABS && wsState.tabs.length < MAX_WORKSPACE_TABS}
               />
               </Suspense>
             </div>

@@ -6,10 +6,12 @@
  *  - One-time pairing codes (with QR), folded web/API tokens, and device revoke
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { KeyRound, ShieldOff, Server, Plug, Unplug, Trash2, RefreshCw, SlidersHorizontal } from 'lucide-react'
-import { ChevronDown, Copy, Laptop, Plus, Smartphone } from '../../ui/icons'
+import { AlertTriangle, CheckCircle2, KeyRound, Loader2, ShieldOff, Server, Plug, Unplug, Trash2, RefreshCw, SlidersHorizontal } from 'lucide-react'
+import { Check, ChevronDown, Copy, Laptop, Pencil, Plus, Smartphone, X } from '../../ui/icons'
+import type { PageProps } from '../../App'
 import { copyText } from '../../lib/clipboard'
-import { Button, Card, ConfirmDialog, DeviceTile, EmptyState, Overlay, Pill, QrCode, StatusLabel, cx } from '../../ui'
+import { Button, Card, ConfirmDialog, DeviceTile, EmptyState, Overlay, Pill, QrCode, Segmented, StatusLabel, cx } from '../../ui'
+import { createImeGuard, isImeEvent } from '../../ui/ime'
 import { useT, useLang } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { relTime } from '../../lib/format'
@@ -24,9 +26,12 @@ import {
 import { useLiveDevices } from '../../features/live/useLive'
 import { SshRelayModal } from '../../features/chat/SshRelayForm'
 import { errText } from '../../features/live/errors'
+import { useAppUpdate } from '../../features/update/useAppUpdate'
+import { isNewerVersion } from '../../features/update/updateModel'
 import type { Device } from '../../data/types'
 
 type Role = 'device' | 'client'
+type PairScope = 'full' | 'write' | 'read'
 const TIERS = new Set(['read', 'act', 'control', 'never'])
 
 const INTERNAL_DEVICE_IDS = new Set(['dev_monitor_internal', 'dev_project_bot_internal'])
@@ -42,9 +47,30 @@ export function classifyDevice(d: Device, raw: HubDevice | undefined): 'internal
   return 'token'
 }
 
-export function DevicesLive() {
+/** Partition SSH relays so those already represented as a live/paired device card are never rendered twice (SET-05). */
+export function partitionRelaysForDevices(
+  relays: readonly SshRelayStatus[],
+  realDeviceIds: ReadonlySet<string>,
+): {
+  matchedByDeviceId: Map<string, SshRelayStatus>
+  unmatchedRelays: SshRelayStatus[]
+} {
+  const matchedByDeviceId = new Map<string, SshRelayStatus>()
+  const unmatchedRelays: SshRelayStatus[] = []
+  for (const r of relays) {
+    if (r.deviceId && realDeviceIds.has(r.deviceId)) {
+      matchedByDeviceId.set(r.deviceId, r)
+    } else {
+      unmatchedRelays.push(r)
+    }
+  }
+  return { matchedByDeviceId, unmatchedRelays }
+}
+
+export function DevicesLive({ go }: { go?: PageProps['go'] } = {}) {
   const t = useT(), lang = useLang()
   const { toast } = useStore()
+  const { state: updateState } = useAppUpdate()
   const devs = useLiveDevices()
   const [pairOpen, setPairOpen] = useState(false)
   const [pairRole, setPairRole] = useState<Role>('device')
@@ -57,6 +83,10 @@ export function DevicesLive() {
   const [tokensOpen, setTokensOpen] = useState(false)
   const [relays, setRelays] = useState<SshRelayStatus[]>([])
   const [relayBusyId, setRelayBusyId] = useState<string | null>(null)
+  const [renamingId, setRenamingId] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [renameBusy, setRenameBusy] = useState(false)
+  const renameImeRef = useRef(createImeGuard())
 
   const refreshRelays = useCallback(async () => {
     if (!window.aaRemote) return
@@ -77,11 +107,6 @@ export function DevicesLive() {
     void refreshRelays()
   }, [devicesSig, refreshRelays])
 
-  const relayByDeviceId = useMemo(
-    () => new Map(relays.filter((r) => Boolean(r.deviceId)).map((r) => [r.deviceId!, r])),
-    [relays],
-  )
-
   useEffect(() => {
     if (!window.aaSetup) return
     let alive = true
@@ -95,6 +120,37 @@ export function DevicesLive() {
   const classified = devs.data.map((d) => ({ device: d, raw: rawById.get(d.id), kind: classifyDevice(d, rawById.get(d.id)) }))
   const realDevices = classified.filter((x) => x.kind === 'computer' || x.kind === 'mobile')
   const otherTokens = classified.filter((x) => x.kind === 'token')
+  const realDeviceIdSet = useMemo(() => new Set(realDevices.map((x) => x.device.id)), [realDevices])
+  const { matchedByDeviceId: relayByDeviceId, unmatchedRelays } = useMemo(
+    () => partitionRelaysForDevices(relays, realDeviceIdSet),
+    [relays, realDeviceIdSet],
+  )
+
+  const startRename = (d: Device) => {
+    setRenamingId(d.id)
+    setRenameDraft(d.name)
+  }
+
+  const commitRename = async (d: Device) => {
+    const trimmed = renameDraft.trim()
+    if (!trimmed || trimmed === d.name) {
+      setRenamingId(null)
+      return
+    }
+    if (renameBusy) return
+    setRenameBusy(true)
+    try {
+      await hubClient.patch(`/api/v1/devices/${encodeURIComponent(d.id)}`, { name: trimmed })
+      setRenamingId(null)
+      toast(t('settings.dev.renamed', { name: trimmed }), { tone: 'ok' })
+      await devs.refresh().catch(() => undefined)
+    } catch (e) {
+      const msg = isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_NETWORK')
+      toast(t('settings.dev.renameFailed', { error: msg }), { tone: 'danger' })
+    } finally {
+      setRenameBusy(false)
+    }
+  }
 
   const doRevoke = async (d: Device) => {
     if (revokingId) return
@@ -205,24 +261,104 @@ export function DevicesLive() {
         : realDevices.length === 0 ? <Card><EmptyState icon={Smartphone} title={t('settings.dev.empty.title')} body={t('settings.dev.empty.body')} action={<Button variant="primary" onClick={() => { setPairRole('device'); setPairOpen(true) }}>{t('settings.dev.pair')}</Button>} /></Card>
         : realDevices.map(({ device: d, raw, kind }) => {
           const isThisDevice = !!localDeviceId && d.id === localDeviceId
+          const deviceVersion =
+            (typeof raw?.appVersion === 'string' && raw.appVersion.trim() ? raw.appVersion.trim() : null)
+            ?? (typeof raw?.meta?.appVersion === 'string' && raw.meta.appVersion.trim() ? raw.meta.appVersion.trim() : null)
+            ?? (isThisDevice ? updateState.currentVersion : null)
+          const deviceOutdated = Boolean(
+            deviceVersion && updateState.latestVersion && isNewerVersion(updateState.latestVersion, deviceVersion),
+          )
           const matchedRelay = relayByDeviceId.get(d.id)
           const isSshRelay = Boolean(matchedRelay || raw?.meta?.transport === 'ssh-relay')
           const sshHost = matchedRelay?.host ?? (typeof raw?.meta?.sshHost === 'string' ? raw.meta.sshHost : undefined)
           const sshUser = matchedRelay?.user ?? (typeof raw?.meta?.sshUser === 'string' ? raw.meta.sshUser : undefined)
           const remoteHome = matchedRelay?.lastProbe?.home ?? (typeof raw?.meta?.remoteHome === 'string' ? raw.meta.remoteHome : undefined)
           const sshLabel = sshHost ? (sshUser ? `${sshUser}@${sshHost}` : sshHost) : undefined
-          const agentNames = agentsOf(d.id).map((a) => a.name ?? a.engine?.runtime ?? a.id).filter(Boolean)
+          const agentEntries = agentsOf(d.id)
+            .map((a) => ({ id: a.id ?? '', label: a.name ?? a.engine?.runtime ?? a.id ?? '' }))
+            .filter((x) => Boolean(x.label))
           const lastActivity = raw?.lastUsedAt ?? raw?.createdAt
+          const isRenaming = renamingId === d.id
+          const relayOnline = Boolean(matchedRelay && (matchedRelay.state === 'online' || matchedRelay.state === 'connecting'))
+          const diagCmd = isSshRelay && sshLabel
+            ? `ssh -T ${sshLabel} "which claude codex || true"`
+            : 'anywhereai node status'
           return (
             <Card key={d.id} className="settings-dev" pad={false}>
               <div className="settings-dev-head">
                 <DeviceTile platform={d.platform} size="lg" />
                 <span className="grow stack gap-1" style={{ minWidth: 0 }}>
                   <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
-                    <span className="settings-dev-name clamp-1">{d.name}</span>
+                    {isRenaming ? (
+                      <span className="settings-dev-rename-row">
+                        <input
+                          className="input settings-dev-rename-input"
+                          data-testid={`device-rename-input-${d.id}`}
+                          aria-label={t('settings.dev.rename')}
+                          placeholder={t('settings.dev.renamePh')}
+                          value={renameDraft}
+                          maxLength={120}
+                          autoFocus
+                          disabled={renameBusy}
+                          onChange={(e) => setRenameDraft(e.target.value)}
+                          onCompositionStart={(e) => renameImeRef.current.onCompositionStart(e.target)}
+                          onCompositionEnd={() => renameImeRef.current.onCompositionEnd()}
+                          onBlur={() => renameImeRef.current.reset()}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              e.preventDefault()
+                              setRenamingId(null)
+                            } else if (e.key === 'Enter' && !renameImeRef.current.shouldIgnore(e) && !isImeEvent(e)) {
+                              e.preventDefault()
+                              void commitRename(d)
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          aria-label={t('common.save')}
+                          disabled={renameBusy || !renameDraft.trim()}
+                          onClick={() => void commitRename(d)}
+                        >
+                          <Check size={14} aria-hidden />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          aria-label={t('common.cancel')}
+                          disabled={renameBusy}
+                          onClick={() => setRenamingId(null)}
+                        >
+                          <X size={14} aria-hidden />
+                        </button>
+                      </span>
+                    ) : (
+                      <>
+                        <span className="settings-dev-name clamp-1">{d.name}</span>
+                        <button
+                          type="button"
+                          className="icon-btn settings-dev-rename-btn"
+                          data-testid={`device-rename-btn-${d.id}`}
+                          aria-label={t('settings.dev.rename')}
+                          title={t('settings.dev.rename')}
+                          onClick={() => startRename(d)}
+                        >
+                          <Pencil size={13} aria-hidden />
+                        </button>
+                      </>
+                    )}
                     {isThisDevice && <Pill tone="accent">{t('settings.dev.thisDevice')}</Pill>}
                     {isSshRelay && <Pill tone="accent">{t('settings.relay.badge')}</Pill>}
+                    {matchedRelay && <Pill>{t(matchedRelay.autoConnect ? 'settings.relay.autoBadge' : 'settings.relay.manualBadge')}</Pill>}
                     {kind === 'mobile' && <Pill>{t('settings.dev.mobileBadge')}</Pill>}
+                    {deviceVersion && (
+                      <Pill tone={deviceOutdated ? 'warn' : undefined}>
+                        {deviceOutdated && updateState.latestVersion
+                          ? `${t('update.devices.versionBadge', { version: deviceVersion })} · ${t('update.devices.outdated', { version: updateState.latestVersion })}`
+                          : t('update.devices.versionBadge', { version: deviceVersion })}
+                      </Pill>
+                    )}
                   </span>
                   {kind === 'mobile' ? (
                     <span className="row gap-3 wrap settings-hint">
@@ -238,21 +374,71 @@ export function DevicesLive() {
                         <span>{t('live.dev.platform', { p: d.platform })}</span>
                         {sshLabel && <span>SSH: <code>{sshLabel}</code>{remoteHome ? ` (${remoteHome})` : ''}</span>}
                       </span>
-                      <span className="settings-hint">{t(isSshRelay ? 'settings.dev.remoteAgents' : 'settings.dev.agents')}：{agentNames.length ? agentNames.join(' · ') : t('live.dev.noAgents')}</span>
+                      <span className="row gap-1 wrap settings-hint" style={{ alignItems: 'center' }}>
+                        <span>{t(isSshRelay ? 'settings.dev.remoteAgents' : 'settings.dev.agents')}：</span>
+                        {agentEntries.length === 0 ? (
+                          <span>{t('live.dev.noAgents')}</span>
+                        ) : agentEntries.map((ag, idx) => (
+                          go ? (
+                            <button
+                              key={`${ag.id || ag.label}-${idx}`}
+                              type="button"
+                              className="settings-dev-agent-chip"
+                              title={t('settings.dev.manageAgent', { name: ag.label })}
+                              onClick={() => go('settings', 'agents')}
+                            >
+                              {ag.label}
+                            </button>
+                          ) : (
+                            <span key={`${ag.id || ag.label}-${idx}`} className="settings-dev-agent-chip is-static">{ag.label}</span>
+                          )
+                        ))}
+                      </span>
                       <DeviceLiveDetail raw={raw} />
+                      {d.state === 'offline' && (
+                        <div className="settings-dev-offline-diag" data-testid={`device-offline-diag-${d.id}`}>
+                          <div className="row gap-2" style={{ alignItems: 'center' }}>
+                            <AlertTriangle size={13} aria-hidden />
+                            <strong>{t('settings.dev.offlineDiagTitle')}</strong>
+                            {matchedRelay?.error && <span className="settings-err clamp-1">{matchedRelay.error}</span>}
+                          </div>
+                          <span className="settings-hint">
+                            {t(isSshRelay ? 'settings.dev.offlineDiagRelayHint' : 'settings.dev.offlineDiagHint')}
+                          </span>
+                          <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                            <code className="settings-dev-diag-cmd">{diagCmd}</code>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              icon={Copy}
+                              onClick={() => {
+                                void copyText(diagCmd).then((ok) =>
+                                  toast(t(ok ? 'settings.dev.reconnectCopied' : 'sources.copyFailed'), { tone: ok ? 'ok' : 'danger' }),
+                                )
+                              }}
+                            >
+                              {t('settings.dev.copyReconnect')}
+                            </Button>
+                          </div>
+                        </div>
+                      )}
                     </>
                   )}
                 </span>
                 <div className="row gap-2 wrap" style={{ flexShrink: 0 }}>
-                  {window.aaRemote && isSshRelay && d.state === 'offline' && matchedRelay && (
+                  {window.aaRemote && matchedRelay && (
                     <Button
-                      variant="primary"
+                      variant={relayOnline ? 'ghost' : 'primary'}
                       size="sm"
-                      icon={Plug}
+                      icon={relayOnline ? Unplug : Plug}
                       disabled={relayBusyId === matchedRelay.id}
                       onClick={() => void toggleRelay(matchedRelay)}
                     >
-                      {relayBusyId === matchedRelay.id ? t('settings.relay.connecting') : t('settings.relay.reconnect')}
+                      {relayBusyId === matchedRelay.id
+                        ? t('settings.relay.connecting')
+                        : relayOnline
+                          ? t('settings.relay.disconnect')
+                          : t('settings.relay.reconnect')}
                     </Button>
                   )}
                   {window.aaRemote && isSshRelay && d.state === 'offline' && !matchedRelay && sshHost && (
@@ -276,9 +462,14 @@ export function DevicesLive() {
                     </Button>
                   )}
                   {matchedRelay && (
-                    <Button variant="ghost" size="sm" icon={SlidersHorizontal} onClick={() => { setEditingRelay(matchedRelay); setRelayModalOpen(true) }}>
-                      {t('settings.relay.manageAgents')}
-                    </Button>
+                    <>
+                      <Button variant="ghost" size="sm" icon={SlidersHorizontal} onClick={() => { setEditingRelay(matchedRelay); setRelayModalOpen(true) }}>
+                        {t('settings.relay.manageAgents')}
+                      </Button>
+                      <Button variant="ghost" size="sm" icon={Trash2} disabled={relayBusyId === matchedRelay.id} onClick={() => setRemoveRelayTarget(matchedRelay)}>
+                        {t('common.delete')}
+                      </Button>
+                    </>
                   )}
                   <Button variant="danger" size="sm" icon={ShieldOff} disabled={revokingId === d.id} onClick={() => setRevoke(d)}>{t('settings.dev.revoke')}</Button>
                 </div>
@@ -287,8 +478,8 @@ export function DevicesLive() {
           )
         })}
 
-      {window.aaRemote && relays.length > 0 && (
-        <Card className="settings-card">
+      {window.aaRemote && unmatchedRelays.length > 0 && (
+        <Card className="settings-card" data-testid="unmatched-relays-card">
           <div className="row between gap-3">
             <div className="row gap-2" style={{ alignItems: 'center' }}>
               <Server size={16} aria-hidden />
@@ -298,7 +489,7 @@ export function DevicesLive() {
           </div>
           <p className="settings-hint">{t('settings.relay.sectionHint')}</p>
           <div className="stack gap-2">
-            {relays.map((r) => {
+            {unmatchedRelays.map((r) => {
               const busy = relayBusyId === r.id
               const online = r.state === 'online' || r.state === 'connecting'
               return (
@@ -372,7 +563,7 @@ export function DevicesLive() {
         </div>
       )}
 
-      <PairLive open={pairOpen} onClose={() => setPairOpen(false)} initialRole={pairRole} />
+      <PairLive open={pairOpen} onClose={() => setPairOpen(false)} initialRole={pairRole} liveDevices={devs.raw} />
       <SshRelayModal
         open={relayModalOpen}
         initialRelay={editingRelay}
@@ -431,15 +622,37 @@ function DeviceLiveDetail({ raw }: { raw: HubDevice | undefined }) {
   )
 }
 
-function PairLive({ open, onClose, initialRole }: { open: boolean; onClose: () => void; initialRole: Role }) {
+function PairLive({
+  open,
+  onClose,
+  initialRole,
+  liveDevices,
+}: {
+  open: boolean
+  onClose: () => void
+  initialRole: Role
+  liveDevices: HubDevice[]
+}) {
   const t = useT()
   const { toast } = useStore()
   const hub = useHub()
   const isDesktop = Boolean(window.aaSetup)
   const [publicUrl, setPublicUrl] = useState<string | undefined>(undefined)
   const [statusLoaded, setStatusLoaded] = useState(!isDesktop)
+  const [scope, setScope] = useState<PairScope>('full')
+  const [pairedDevice, setPairedDevice] = useState<{ name: string; platform: string } | null>(null)
+  const baselineIdsRef = useRef<Set<string> | null>(null)
+
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      baselineIdsRef.current = null
+      setPairedDevice(null)
+      setScope('full')
+      return
+    }
+    if (!baselineIdsRef.current) {
+      baselineIdsRef.current = new Set(liveDevices.filter((d) => !d.revoked).map((d) => d.id))
+    }
     let alive = true
     if (window.aaSetup) {
       setStatusLoaded(false)
@@ -451,7 +664,17 @@ function PairLive({ open, onClose, initialRole }: { open: boolean; onClose: () =
       setStatusLoaded(true)
     }
     return () => { alive = false }
-  }, [open])
+  }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // SSE-driven device list refresh: detect the newly paired device and celebrate automatically.
+  useEffect(() => {
+    if (!open || pairedDevice || !baselineIdsRef.current) return
+    const newlyPaired = liveDevices.find((d) => !d.revoked && !baselineIdsRef.current!.has(d.id))
+    if (newlyPaired) {
+      setPairedDevice({ name: newlyPaired.name || newlyPaired.id, platform: newlyPaired.platform || 'unknown' })
+    }
+  }, [open, pairedDevice, liveDevices])
+
   const role: Role = initialRole
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
@@ -459,14 +682,12 @@ function PairLive({ open, onClose, initialRole }: { open: boolean; onClose: () =
   const [now, setNow] = useState(Date.now())
   const createSeqRef = useRef(0)
   useEffect(() => { if (!code) return; const id = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(id) }, [code])
-  // Invalidate any in-flight code creation and clear stale state whenever modal closes or role changes.
-  useEffect(() => { createSeqRef.current += 1; setCode(null); setErr(null); setBusy(false) }, [open, role])
-  const create = async () => {
-    if (busy) return
+
+  const create = useCallback(async (targetScope: PairScope) => {
     const seq = ++createSeqRef.current
     setBusy(true); setErr(null)
     try {
-      const next = await hubClient.post<{ pairingCode: string; expiresAt: number; serverUrl?: string }>('/api/v1/pairing', { role, scope: 'full', ttlSeconds: 600 })
+      const next = await hubClient.post<{ pairingCode: string; expiresAt: number; serverUrl?: string }>('/api/v1/pairing', { role, scope: targetScope, ttlSeconds: 600 })
       if (seq !== createSeqRef.current) return
       setCode(next)
       setNow(Date.now())
@@ -476,7 +697,19 @@ function PairLive({ open, onClose, initialRole }: { open: boolean; onClose: () =
     } finally {
       if (seq === createSeqRef.current) setBusy(false)
     }
-  }
+  }, [role, t])
+
+  // Auto-generate pairing code immediately when modal opens or role/scope changes (SET-05).
+  useEffect(() => {
+    createSeqRef.current += 1
+    setCode(null)
+    setErr(null)
+    setBusy(false)
+    if (open && !pairedDevice) {
+      void create(scope)
+    }
+  }, [open, role, scope, pairedDevice, create])
+
   const copy = (value: string) => {
     void copyText(value).then((ok) => toast(t(ok ? 'serverSetup.copied' : 'sources.copyFailed'), { tone: ok ? 'ok' : 'danger' }))
   }
@@ -497,61 +730,99 @@ function PairLive({ open, onClose, initialRole }: { open: boolean; onClose: () =
   const isLoopback = !resolvingDesktopUrl && (!resolvedUrl || isLoopbackUrl(resolvedUrl))
   const isPlainHttp = !resolvingDesktopUrl && !isLoopback && isPlainHttpUrl(resolvedUrl)
   const payload = !expired && !resolvingDesktopUrl && !isLoopback && code ? `${resolvedUrl}|${code.pairingCode}` : ''
+
   return (
     <Overlay open={open} onClose={onClose} title={t(`live.pair.title.${role}`)}>
       <div className="stack gap-3">
-        {!code ? <>
-          <div className="pair-intro">
-            <span className="pair-intro-icon" aria-hidden>{role === 'device' ? <Laptop size={20} /> : <Smartphone size={20} />}</span>
-            <p className="settings-hint">{t(role === 'device' ? 'live.pair.scope.device.hint' : 'live.pair.scope.client.hint')}</p>
+        {pairedDevice ? (
+          <div className="pair-celebrate" data-testid="pair-live-success">
+            <CheckCircle2 size={36} className="pair-celebrate-icon" aria-hidden />
+            <h3>{t('settings.pair.pairedTitle')}</h3>
+            <p className="settings-hint">{t('settings.pair.pairedBody', { name: pairedDevice.name, platform: pairedDevice.platform })}</p>
+            <Button variant="primary" onClick={onClose}>{t('settings.pair.pairedDone')}</Button>
           </div>
-          {err && <p className="settings-err" role="alert">{err}</p>}
-          <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
-            <Button variant="ghost" onClick={onClose}>{t('common.cancel')}</Button>
-            <Button variant="primary" disabled={busy} onClick={() => void create()}>{t('live.pair.create')}</Button>
-          </div>
-        </> : <>
-          <div className="pair-success-head">
-            <span className="pair-success-dot" aria-hidden />
-            <b>{t('live.pair.successTitle')}</b>
-            <span className="settings-hint pair-timer">{left > 0 ? t('live.pair.expires', { m: Math.floor(left / 60), s: String(left % 60).padStart(2, '0') }) : t('live.pair.expired')}</span>
-          </div>
-          <p className="settings-hint">{t('live.pair.once')}</p>
-          <output className="pair-code">{code.pairingCode}</output>
-          {expired ? (
-            err ? <p className="settings-err" role="alert">{err}</p> : null
-          ) : resolvingDesktopUrl ? (
-            <div className="pair-qr-block">
-              <p className="settings-hint">{t('common.loading')}</p>
+        ) : (
+          <>
+            <div className="stack gap-1">
+              <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
+                <span className="field-label" style={{ margin: 0 }}>{t('settings.pair.scopeLabel')}</span>
+                <Segmented<PairScope>
+                  label={t('settings.pair.scopeLabel')}
+                  value={scope}
+                  onChange={setScope}
+                  options={[
+                    { value: 'full', label: t('settings.pair.scope.full') },
+                    { value: 'write', label: t('settings.pair.scope.write') },
+                    { value: 'read', label: t('settings.pair.scope.read') },
+                  ]}
+                />
+              </div>
+              <p className="settings-hint">{t(`settings.pair.scopeHint.${scope}`)}</p>
             </div>
-          ) : isLoopback ? (
-            <div className="server-probe-alert is-warn" role="alert">
-              <strong>{t('live.pair.loopbackTitle')}</strong>
-              <p className="settings-hint" style={{ margin: '4px 0 0' }}>{t('live.pair.loopbackBody', { url: resolvedUrl || '127.0.0.1' })}</p>
-            </div>
-          ) : payload ? (
-            <div className="pair-qr-block">
-              {role === 'client' && isPlainHttp && (
-                <div className="server-probe-alert is-warn" role="note" style={{ width: '100%' }}>
-                  <strong>{t('live.pair.httpMobileTitle')}</strong>
-                  <p className="settings-hint" style={{ margin: '4px 0 0' }}>{t('live.pair.httpMobileBody')}</p>
+            {!code ? (
+              <>
+                <div className="pair-intro">
+                  <span className="pair-intro-icon" aria-hidden>{busy ? <Loader2 size={20} className="spin" /> : role === 'device' ? <Laptop size={20} /> : <Smartphone size={20} />}</span>
+                  <p className="settings-hint">{busy ? t('settings.pair.generating') : t(role === 'device' ? 'live.pair.scope.device.hint' : 'live.pair.scope.client.hint')}</p>
                 </div>
-              )}
-              <QrCode value={payload} size={200} label={t('live.pair.qr')} />
-              <p className="settings-hint">{t(role === 'device' ? 'live.pair.instruction.device' : 'live.pair.instruction.client')}</p>
-              <code className="pair-link">{payload}</code>
-              <Button variant="ghost" size="sm" icon={Copy} onClick={() => copy(payload)}>{t('live.pair.copy.link')}</Button>
-            </div>
-          ) : null}
-          <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
-            {expired ? (
-              <Button variant="secondary" disabled={busy} onClick={() => void create()}>{t('live.pair.create')}</Button>
+                {err && <p className="settings-err" role="alert">{err}</p>}
+                <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
+                  <Button variant="ghost" onClick={onClose}>{t('common.cancel')}</Button>
+                  {!busy && <Button variant="primary" onClick={() => void create(scope)}>{t('live.pair.create')}</Button>}
+                </div>
+              </>
             ) : (
-              <Button variant="ghost" icon={Copy} onClick={() => copy(code.pairingCode)}>{t('live.pair.copy')}</Button>
+              <>
+                <div className="pair-success-head">
+                  <span className="pair-success-dot" aria-hidden />
+                  <b>{t('live.pair.successTitle')}</b>
+                  <span className="settings-hint pair-timer">{left > 0 ? t('live.pair.expires', { m: Math.floor(left / 60), s: String(left % 60).padStart(2, '0') }) : t('live.pair.expired')}</span>
+                </div>
+                <p className="settings-hint">{t('live.pair.once')}</p>
+                <output className="pair-code">{code.pairingCode}</output>
+                {expired ? (
+                  err ? <p className="settings-err" role="alert">{err}</p> : null
+                ) : resolvingDesktopUrl ? (
+                  <div className="pair-qr-block">
+                    <p className="settings-hint">{t('common.loading')}</p>
+                  </div>
+                ) : isLoopback ? (
+                  <div className="server-probe-alert is-warn" role="alert">
+                    <strong>{t('live.pair.loopbackTitle')}</strong>
+                    <p className="settings-hint" style={{ margin: '4px 0 0' }}>{t('live.pair.loopbackBody', { url: resolvedUrl || '127.0.0.1' })}</p>
+                  </div>
+                ) : payload ? (
+                  <div className="pair-qr-block">
+                    {role === 'client' && isPlainHttp && (
+                      <div className="server-probe-alert is-warn" role="note" style={{ width: '100%' }}>
+                        <strong>{t('live.pair.httpMobileTitle')}</strong>
+                        <p className="settings-hint" style={{ margin: '4px 0 0' }}>{t('live.pair.httpMobileBody')}</p>
+                      </div>
+                    )}
+                    <QrCode value={payload} size={200} label={t('live.pair.qr')} />
+                    <p className="settings-hint">{t(role === 'device' ? 'live.pair.instruction.device' : 'live.pair.instruction.client')}</p>
+                    <code className="pair-link">{payload}</code>
+                    <Button variant="ghost" size="sm" icon={Copy} onClick={() => copy(payload)}>{t('live.pair.copy.link')}</Button>
+                  </div>
+                ) : null}
+                {!expired && (
+                  <div className="pair-waiting-row">
+                    <Loader2 size={13} className="spin" aria-hidden />
+                    <span className="settings-hint">{t('settings.pair.waiting')}</span>
+                  </div>
+                )}
+                <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
+                  {expired ? (
+                    <Button variant="secondary" disabled={busy} onClick={() => void create(scope)}>{t('live.pair.create')}</Button>
+                  ) : (
+                    <Button variant="ghost" icon={Copy} onClick={() => copy(code.pairingCode)}>{t('live.pair.copy')}</Button>
+                  )}
+                  <Button variant="primary" onClick={onClose}>{t('common.close')}</Button>
+                </div>
+              </>
             )}
-            <Button variant="primary" onClick={onClose}>{t('common.close')}</Button>
-          </div>
-        </>}
+          </>
+        )}
       </div>
     </Overlay>
   )

@@ -12,10 +12,11 @@
  *      • Shell tools offer 1-click Terminal tab launch; web URLs open in the Browser tab.
  *  - Every row and group is `React.memo`-isolated on Copy-on-Write `TNode` references from `TranscriptFolder`.
  */
-import { Fragment, createContext, memo, useContext, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
-import { AlertCircle, Brain, CircleHelp, ExternalLink, FilePen, Layers, ListChecks, PanelRightOpen, TerminalSquare, Wrench } from 'lucide-react'
+import { Fragment, createContext, memo, useContext, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
+import { AlertCircle, Brain, Check, CircleHelp, Copy, ExternalLink, FilePen, Layers, ListChecks, PanelRightOpen, TerminalSquare, Wrench } from 'lucide-react'
 import { Bot, FileText, Globe, Search, Terminal } from '../../ui/icons'
 import { StateDot, TerminalBlock, ReadBlock, DiffBlock, JsonTree } from '@deepseek-ai/dsh-client-ui-primitives'
+import { copyText } from '../../lib/clipboard'
 import { OrcaDisclosureRow } from './OrcaDisclosureRow'
 import { countGroupActions, subagentCallOf, parseAgentStates, countSubagentStatuses, type SubagentRunStatus } from '../../../../packages/protocol/src/tool-semantics.ts'
 import { toolArgsOf, toolField, toolPartialField, toolHasArgs, toolSemantic, toolDiffs, toolTodos, type AgentGroupNode, type ToolNode, type TNode } from '../../lib/agentEvents'
@@ -96,6 +97,44 @@ function useToolLabels() {
     noExitCode: t('cx.tool.stopped'), running: t('cx.agent.running'), failed: t('cx.agent.failed'), done: t('cx.agent.done'), noOutput: t('cx.tool.noOutput'),
     window: (shown: number, total: number) => t('cx.tool.lines', { shown, total }),
   }), [t])
+}
+
+function InlineCopyButton({ text, label, copiedLabel, testId }: { text: string; label: string; copiedLabel: string; testId?: string }) {
+  const [copied, setCopied] = useState(false)
+  const timerRef = useRef<number | undefined>(undefined)
+  useEffect(() => () => window.clearTimeout(timerRef.current), [])
+  return (
+    <button
+      type="button"
+      className={cx('cx-tool-copy-btn', copied && 'is-copied')}
+      data-testid={testId}
+      aria-label={copied ? copiedLabel : label}
+      title={copied ? copiedLabel : label}
+      onClick={(e) => {
+        e.stopPropagation()
+        void copyText(text).then((ok) => {
+          if (!ok) return
+          setCopied(true)
+          window.clearTimeout(timerRef.current)
+          timerRef.current = window.setTimeout(() => setCopied(false), 1600)
+        })
+      }}
+    >
+      {copied ? <Check size={12} aria-hidden /> : <Copy size={12} aria-hidden />}
+      <span>{copied ? copiedLabel : label}</span>
+    </button>
+  )
+}
+
+function CopyablePre({ text, className, ariaLabel, copyLabel, copiedLabel }: { text: string; className?: string; ariaLabel?: string; copyLabel: string; copiedLabel: string }) {
+  return (
+    <div className="cx-out-wrap">
+      <div className="cx-out-actions">
+        <InlineCopyButton text={text} label={copyLabel} copiedLabel={copiedLabel} testId="tool-pre-copy" />
+      </div>
+      <pre className={cx('cx-out', className)} tabIndex={0} aria-label={ariaLabel}>{text}</pre>
+    </div>
+  )
 }
 
 export function UnknownRow({ name, anchorKey, groupIndex }: { name: string; anchorKey?: string; groupIndex?: number }) {
@@ -254,10 +293,27 @@ export function ToolDetails({ n, onOpenFile, onOpenSubagent }: { n: ToolNode } &
     const command = sem0.command ?? field('command', 'cmd') ?? partialCmd ?? n.title ?? (partial ? view.raw : undefined) ?? n.name
     return (
       <>
+        <div className="cx-term-copy-bar">
+          <InlineCopyButton
+            text={command}
+            label={t('cx.tool.copyCommand')}
+            copiedLabel={t('cx.copied')}
+            testId="tool-copy-command"
+          />
+          {n.output ? (
+            <InlineCopyButton
+              text={n.output}
+              label={t('cx.tool.copyOutput')}
+              copiedLabel={t('cx.copied')}
+              testId="tool-copy-output"
+            />
+          ) : null}
+        </div>
         <TerminalBlock
           command={command}
           cwd={field('cwd', 'workdir') ?? partialCwd}
           output={n.output}
+          copyText={n.output ? undefined : command}
           exitCode={n.exitCode}
           running={n.status === 'running'}
           runStateDot={false}
@@ -318,7 +374,7 @@ export function ToolDetails({ n, onOpenFile, onOpenSubagent }: { n: ToolNode } &
             <JsonTree
               data={view.args}
               label={t('cx.tool.input')}
-              copyable={false}
+              copyable={true}
               labels={{
                 copyValue: t('cx.copy'), copyJson: t('cx.copy'), copyPath: t('cx.copy'),
                 copyPrettyJson: t('cx.copy'), copyCompactJson: t('cx.copy'), copied: t('cx.copied'),
@@ -327,8 +383,12 @@ export function ToolDetails({ n, onOpenFile, onOpenSubagent }: { n: ToolNode } &
               }}
             />
           ) : null}
-          {!partial && !view.args && view.raw ? <pre className="cx-out" tabIndex={0}>{view.raw}</pre> : null}
-          {n.output && <pre className="cx-out" tabIndex={0}>{n.output}</pre>}
+          {!partial && !view.args && view.raw ? (
+            <CopyablePre text={view.raw} copyLabel={t('cx.tool.copyArgs')} copiedLabel={t('cx.copied')} />
+          ) : null}
+          {n.output && (
+            <CopyablePre text={n.output} copyLabel={t('cx.tool.copyOutput')} copiedLabel={t('cx.copied')} />
+          )}
           {n.name.startsWith('collab.wait') && (n.output === '{}' || n.output === '') && !partial ? (
             <p className="cx-inspector-note">{t('cx.tool.collab.empty')}</p>
           ) : null}

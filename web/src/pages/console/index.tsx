@@ -28,6 +28,7 @@ import { fmtTokens, relTime } from '../../lib/format'
 import { fetchDailyTokenUsage, formatTokenCount } from '../../lib/api/tokenUsage'
 import { useBreakpoint } from '../../lib/router'
 import { AgentTile, Button, ConfirmDialog, DeviceTile, Dot, EmptyState, IconButton, Overlay, Progress, SectionHeader, Segmented, StatusLabel, cx } from '../../ui'
+import { SwipeBackLayer } from '../../ui/SwipeBackLayer'
 import { activity, extraTasks } from './data'
 
 type View = 'agents' | 'devices' | 'tasks'
@@ -191,6 +192,7 @@ function ConsolePageInner({ param, go, embedded }: PageProps & { embedded?: bool
   }
 
   return (
+    <SwipeBackLayer mode="inline" active={bp === 'phone'} onBack={() => go('settings')}>
     <div className="split console-split">
       <div className="split-list">
         <div className="page">
@@ -200,6 +202,7 @@ function ConsolePageInner({ param, go, embedded }: PageProps & { embedded?: bool
       {desktop && detail && <aside className="split-detail panel" aria-label={t('console.detail.label')}>{detail}</aside>}
       {modals}
     </div>
+    </SwipeBackLayer>
   )
 }
 
@@ -301,7 +304,16 @@ export function AgentRow({ agent: a, project, selected, onOpen, go }: { agent: A
       </button>
       <div className="console-row-actions">
         {canStop(a) && (
-          <IconButton icon={Square} label={t('console.agent.stop', { name: displayName })} onClick={() => stopAgent(a.id)} />
+          <button
+            type="button"
+            className="btn btn-sm console-stop-btn"
+            aria-label={t('console.agent.stop', { name: displayName })}
+            title={t('console.agent.stop', { name: displayName })}
+            onClick={() => stopAgent(a.id)}
+          >
+            <Square size={9} fill="currentColor" strokeWidth={0} aria-hidden />
+            <span>{t('console.stopAction')}</span>
+          </button>
         )}
         <Button variant="ghost" size="sm" icon={MessageCircle} onClick={() => go('chat', project?.botSessionId || a.id)}>{t('console.agent.chat')}</Button>
       </div>

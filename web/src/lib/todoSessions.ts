@@ -5,7 +5,7 @@ import { useLiveMode } from './api'
 import { useLiveProjects } from '../features/live/useLive'
 import { useStore } from './store'
 import { useT } from './i18n'
-import { buildFirstPrompt, resolveLaunchPreview, todoStateOf, TODO_ACTIVE, TODO_LAUNCHABLE, type LaunchOptions, type LaunchPreview, type LaunchResult } from './todoLaunchCore'
+import { buildFirstPrompt, resolveLaunchPreview, resolveTodosForSession, todoStateOf, TODO_ACTIVE, TODO_LAUNCHABLE, type LaunchOptions, type LaunchPreview, type LaunchResult } from './todoLaunchCore'
 
 export * from './todoLaunchCore'
 
@@ -19,7 +19,7 @@ export function useTodoLaunch() {
   const liveProjects = useLiveProjects({ status: 'active', includeStats: false })
   const projects = live ? liveProjects.data : []
   const t = useT()
-  const { agents, devices, sessions, todos, launchTodo, launchTodoLive, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult } = store
+  const { agents, devices, sessions, todos, launchTodo, launchTodoLive, bindSession, unbindSession, syncTodoFromSession, markTodo, setTodoState, markResult } = store
   const ctx = useMemo(() => ({ agents, devices, sessions, todos, projects }), [agents, devices, sessions, todos, projects])
   const find = useCallback((todo: TodoItem | string) => typeof todo === 'string' ? todos.find((x) => x.id === todo) : todo, [todos])
 
@@ -33,13 +33,13 @@ export function useTodoLaunch() {
   /** Attach an existing session and (by default) post the todo context into it. */
   const attach = useCallback((todoId: string, sessionId: string, o: { sendContext?: boolean; startedBy?: 'you' | 'chief' } = {}) => launchTodo(todoId, { mode: 'attach', sessionId, ...o }), [launchTodo])
   const sessionsOf = useCallback((todo: TodoItem | string): Session[] => { const x = find(todo); return (x?.sessionIds ?? []).map((id) => sessions.find((s) => s.id === id)).filter((s): s is Session => !!s) }, [find, sessions])
-  const todosOf = useCallback((sessionId: string): TodoItem[] => todos.filter((x) => x.sessionIds?.includes(sessionId) && sessions.find((s) => s.id === sessionId)?.todoIds?.includes(x.id)), [todos, sessions])
+  const todosOf = useCallback((sessionId: string): TodoItem[] => resolveTodosForSession(todos, sessions, sessionId, live), [todos, sessions, live])
   const activeSessionOf = useCallback((todo: TodoItem | string) => { const x = find(todo); return x?.activeSessionId ? sessions.find((s) => s.id === x.activeSessionId) : undefined }, [find, sessions])
   const canLaunch = useCallback((todo: TodoItem) => TODO_LAUNCHABLE.includes(todoStateOf(todo)), [])
   const errorText = useCallback((code: string) => t('todoLaunch.err.' + code), [t])
   return {
     preview, previewPrompt, launch, launchLive, attach, unbind: unbindSession, bind: bindSession,
-    markDone: (id: string) => markTodo(id, 'done'), askReview: (id: string) => markTodo(id, 'review'), cancel: (id: string) => markTodo(id, 'cancelled'), block: (id: string, reason?: string) => markTodo(id, 'blocked', reason),
+    markDone: (id: string) => markTodo(id, 'done'), askReview: (id: string) => markTodo(id, 'review'), cancel: (id: string) => markTodo(id, 'cancelled'), block: (id: string, reason?: string) => markTodo(id, 'blocked', reason), setState: setTodoState,
     markResult, /** call with the session's new state when it changes outside the store (e.g. chat archive → 'archived') */ syncSession: (id: string, state?: SessionState) => syncTodoFromSession(id, state),
     sessionsOf, todosOf, activeSessionOf, canLaunch, errorText, stateOf: todoStateOf, isActive: (todo: TodoItem) => TODO_ACTIVE.includes(todoStateOf(todo)),
   }

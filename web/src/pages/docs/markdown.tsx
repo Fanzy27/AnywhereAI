@@ -434,7 +434,7 @@ function DocsImage({ src, alt, title, width, height, inline, editable, ctx }: {
 }
 
 /* ============================== inline ============================== */
-const INLINE_RE = /(`[^`\n]+`)|(\*\*(?:(?!\*\*).)+\*\*)|(!\[\[[^\]\n]+\]\])|(!\[[^\]\n]*\]\([^)\n]+\))|(\[\[[^\]\n]+\]\])|(\[[^\]\n]+\]\([^)\n]+\))|(@(?:due|prio|project|loc|with|remind)\([^)\n]*\))|(\*[^*\s][^*\n]*\*)/g
+const INLINE_RE = /(`[^`\n]+`)|(\*\*(?:(?!\*\*).)+\*\*)|(~~(?:(?!~~).)+~~)|(!\[\[[^\]\n]+\]\])|(!\[[^\]\n]*\]\([^)\n]+\))|(\[\[[^\]\n]+\]\])|(\[[^\]\n]+\]\([^)\n]+\))|(@(?:due|prio|project|loc|with|remind)\([^)\n]*\))|(\*[^*\s][^*\n]*\*)/g
 
 function resolveInternalHref(rawHref: string, ctx: MdCtx): { path: string; title: string } | null {
   const clean = rawHref.trim().replace(/^<|>$/g, '').split('#')[0]!.split('?')[0]!.trim()
@@ -461,7 +461,8 @@ export function Inline({ text, ctx }: { text: string; ctx: MdCtx }): ReactNode {
     const s = m[0]; const key = `${n++}`
     if (m[1]) parts.push(<code key={key} className="docs-code">{s.slice(1, -1)}</code>)
     else if (m[2]) parts.push(<strong key={key}><Inline text={s.slice(2, -2)} ctx={ctx} /></strong>)
-    else if (m[3]) {
+    else if (m[3]) parts.push(<del key={key}><Inline text={s.slice(2, -2)} ctx={ctx} /></del>)
+    else if (m[4]) {
       const spec = parseObsidianImageSpec(s.slice(3, -2))
       if (spec.target && isImageAssetPath(spec.target)) {
         parts.push(<DocsImage key={key} src={spec.target} alt={spec.alias ?? ''} width={spec.width} height={spec.height} inline ctx={ctx} />)
@@ -472,12 +473,12 @@ export function Inline({ text, ctx }: { text: string; ctx: MdCtx }): ReactNode {
           ? <button key={key} className="docs-wl" onClick={() => ctx.open(hit.path)}>{label}</button>
           : <span key={key} className="docs-wl docs-wl-missing" title={t('docs.wl.missing', { target: spec.target })}>{label}<span className="sr-only"> ({t('docs.wl.missing', { target: spec.target })})</span></span>)
       }
-    } else if (m[4]) {
+    } else if (m[5]) {
       const mm = s.match(/^!\[([^\]]*)\]\(([^)]+)\)$/)!
       const { alt, width, height } = parseAltSizeHint(mm[1] ?? '')
       const { src, title } = parseMdImageTarget(mm[2] ?? '')
       parts.push(<DocsImage key={key} src={src} alt={alt} title={title} width={width} height={height} inline ctx={ctx} />)
-    } else if (m[5]) {
+    } else if (m[6]) {
       const inner = s.slice(2, -2)
       const sepMatch = /\\?[|\uFF5C]/.exec(inner)
       const rawTarget = (sepMatch ? inner.slice(0, sepMatch.index) : inner).trim()
@@ -530,7 +531,7 @@ export function Inline({ text, ctx }: { text: string; ctx: MdCtx }): ReactNode {
           )
         }
       }
-    } else if (m[6]) {
+    } else if (m[7]) {
       const mm = s.match(/^\[([^\]]+)\]\(([^)]+)\)$/)!
       const href = mm[2].trim()
       if (/^https?:\/\//i.test(href)) {
@@ -541,7 +542,7 @@ export function Inline({ text, ctx }: { text: string; ctx: MdCtx }): ReactNode {
           ? <button key={key} className="docs-wl" onClick={() => ctx.open(hit.path)}>{mm[1]}</button>
           : <Fragment key={key}>{mm[1]}</Fragment>)
       }
-    } else if (m[7]) parts.push(<span key={key} className="docs-due">{s.slice(s.indexOf('(') + 1, -1)}</span>)
+    } else if (m[8]) parts.push(<span key={key} className="docs-due">{s.slice(s.indexOf('(') + 1, -1)}</span>)
     else parts.push(<em key={key}>{s.slice(1, -1)}</em>)
     last = idx + s.length
   }
@@ -720,7 +721,11 @@ export const MdBlocks = memo(function MdBlocks({ blocks, ctx, live }: { blocks: 
               {el}
             </div>
           )
-          : <Fragment key={b.from}>{el}</Fragment>
+          : (
+            <div key={b.from} className={cx('docs-ro-b', `is-${b.k}`)} data-from={b.from} data-to={b.to} data-kind={b.k === 'h' ? `h${b.level}` : b.k}>
+              {el}
+            </div>
+          )
       })}
     </>
   )
@@ -781,7 +786,7 @@ export const MdBlocks = memo(function MdBlocks({ blocks, ctx, live }: { blocks: 
                 </>
               )
               const liCls = cx('docs-li', `docs-d${it.depth}`, it.task && 'is-task')
-              const data: Record<string, string | number> = live ? { 'data-from': it.line, 'data-to': it.line, 'data-kind': 'li' } : {}
+              const data: Record<string, string | number> = { 'data-from': it.line, 'data-to': it.line, 'data-kind': 'li' }
               return it.mark
                 ? <AgentWrap key={it.line} as="li" mark={it.mark} from={it.line} to={it.line} ctx={ctx} className={liCls} data={data}>{inner}</AgentWrap>
                 : <li key={it.line} className={liCls} {...data}>{inner}</li>

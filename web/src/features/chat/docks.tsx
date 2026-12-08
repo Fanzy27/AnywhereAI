@@ -5,13 +5,15 @@
  * there is no second visual/interaction path here anymore.
  */
 import { useRef, useState } from 'react'
-import { ArrowRight } from 'lucide-react'
+import { ArrowRight, Unlink } from 'lucide-react'
 import { Check, ChevronDown, Lock, Pencil, Trash2 } from '../../ui/icons'
 import type { TodoItem } from '../../data/types'
+import type { PageProps } from '../../App'
 import { useT } from '../../lib/i18n'
+import { useStore } from '../../lib/store'
 import type { ApprovalDecision, ApprovalNode, QuestionNode } from '../../lib/agentEvents'
-import { useTodoLaunch } from '../../lib/todoSessions'
-import { TodoSessionChip } from '../todo-launch'
+import { deriveTodoState, useTodoLaunch } from '../../lib/todoSessions'
+import { TodoDetailSheet, TodoSessionChip } from '../todo-launch'
 import { Button, cx } from '../../ui'
 import type { QueuedMsg } from './useChatRuns'
 import { DecisionPanel, type DecisionHandlers, type DockUi } from './decisionCards'
@@ -204,29 +206,73 @@ export function QueueDock({ items, canSteer, supportsDirectSteer = true, onEdit,
 }
 
 /** Replaces the composer for sessions that cannot take a normal message right now. */
-export function ReadOnlyDock({ reason, actionLabel, onAction }: { reason: string; actionLabel: string; onAction: () => void }) {
-  return <div className="cx-readonly" role="status"><Lock size={14} aria-hidden /><span className="grow">{reason}</span><Button size="sm" onClick={onAction}>{actionLabel}</Button></div>
+export function ReadOnlyDock({ reason, actionLabel, onAction }: { reason: string; actionLabel?: string; onAction?: () => void }) {
+  return (
+    <div className="cx-readonly" role="status">
+      <Lock size={14} aria-hidden />
+      <span className="grow">{reason}</span>
+      {actionLabel && onAction && <Button size="sm" onClick={onAction}>{actionLabel}</Button>}
+    </div>
+  )
 }
 
-/** The todo(s) this session works on, with the two actions that close the loop. */
-export function TodoStrip({ todos, onOpenTodo }: { todos: TodoItem[]; onOpenTodo: () => void }) {
+/** The todo(s) this session works on, with live-derived state, detail inspection, and actions that close the loop. */
+export function TodoStrip({ todos, sessionId, onOpenTodo, go }: { todos: TodoItem[]; sessionId?: string; onOpenTodo: () => void; go?: PageProps['go'] }) {
   const t = useT()
   const tl = useTodoLaunch()
+  const { sessions } = useStore()
   const [open, setOpen] = useState(false)
+  const [detailTodoId, setDetailTodoId] = useState<string | null>(null)
   if (!todos.length) return null
   const shown = open ? todos : todos.slice(0, 1)
+  const detailTodo = detailTodoId ? todos.find((x) => x.id === detailTodoId) ?? null : null
+  const session = sessionId ? sessions.find((s) => s.id === sessionId) : undefined
   return (
     <div className="cx-todos" aria-label={t('cx.todo.label')}>
       {shown.map((td) => {
-        const st = tl.stateOf(td)
+        const base = tl.stateOf(td)
+        const bound = session ?? (td.activeSessionId ? sessions.find((s) => s.id === td.activeSessionId) : undefined)
+        const st = !bound
+          ? base
+          : bound.state === 'idle' && base === 'launching' && !bound.lastTurnReason
+            ? base
+            : deriveTodoState(bound.state, base)
+        const canDone = st === 'launching' || st === 'running' || st === 'waiting_user' || st === 'review' || st === 'blocked' || st === 'ready'
+        const canReview = st === 'launching' || st === 'running' || st === 'waiting_user' || st === 'ready'
         return <div key={td.id} className="cx-todo">
-          <button type="button" className="cx-todo-text clamp-1" onClick={onOpenTodo} title={td.text}>{td.text}</button>
+          <button
+            type="button"
+            className="cx-todo-text clamp-1"
+            onClick={() => { if (go) setDetailTodoId(td.id); else onOpenTodo() }}
+            title={td.text}
+          >
+            {td.text}
+          </button>
           <TodoSessionChip todo={td} />
-          {(st === 'running' || st === 'waiting_user' || st === 'review' || st === 'blocked') && <button type="button" className="cx-queue-btn" onClick={() => tl.markDone(td.id)}><Check size={13} aria-hidden />{t('cx.todo.done')}</button>}
-          {(st === 'running' || st === 'waiting_user') && <button type="button" className="cx-queue-btn" onClick={() => tl.askReview(td.id)}>{t('cx.todo.review')}</button>}
+          {canDone && <button type="button" className="cx-queue-btn" onClick={() => tl.markDone(td.id)}><Check size={13} aria-hidden />{t('cx.todo.done')}</button>}
+          {canReview && <button type="button" className="cx-queue-btn" onClick={() => tl.askReview(td.id)}>{t('cx.todo.review')}</button>}
+          {sessionId && (
+            <button
+              type="button"
+              className="cx-queue-btn"
+              onClick={() => tl.unbind(td.id, sessionId)}
+              title={t('todoLaunch.strip.unbind')}
+              aria-label={t('todoLaunch.strip.unbind')}
+            >
+              <Unlink size={12} aria-hidden />
+            </button>
+          )}
         </div>
       })}
       {todos.length > 1 && <button type="button" className="cx-queue-btn" onClick={() => setOpen(!open)}>{open ? t('cx.fold.less') : t('cx.todo.more', { n: todos.length - 1 })}</button>}
+      {detailTodo && go && (
+        <TodoDetailSheet
+          open={true}
+          todo={detailTodo}
+          onClose={() => setDetailTodoId(null)}
+          onOpenDoc={(path) => { setDetailTodoId(null); go('docs', path) }}
+        />
+      )}
     </div>
   )
 }

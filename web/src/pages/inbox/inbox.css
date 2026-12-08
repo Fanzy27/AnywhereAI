@@ -417,6 +417,7 @@
   display: flex; flex-direction: column; gap: 6px;
   animation: fade-in var(--t-panel) var(--ease);
 }
+.inbox-kbd-pop .kbd { display: inline-flex; align-items: center; justify-content: center; }
 .inbox-kbd-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--text-2); }
 .inbox-kbd-keys { display: inline-flex; align-items: center; gap: 3px; }
 @media (pointer: coarse) { .inbox-kbd-toggle { min-height: var(--tap); } }
@@ -818,6 +819,8 @@
   border: 0; background: var(--accent); color: var(--on-accent);
   font-size: 12px; font-weight: 600;
 }
+.mob-b-main:has(.mob-b-quick-ok) .mob-b-foot { padding-right: 74px; }
+.mob-b-main:has(.mob-b-quick-ok) .mob-b-hit { padding-bottom: 13px; }
 .mob-b-quick-ok:active:not(:disabled) { opacity: .82; }
 .mob-b-quick-ok:disabled { opacity: .5; }
 
@@ -1120,3 +1123,76 @@
 }
 .mob-c-card.is-waiting { margin-top: 4px; }
 .mob-d-feed-sec.is-waiting { margin-top: 8px; }
+
+/* Desktop queue row hover `⋯` trigger */
+.inbox-qrow-wrap { position: relative; }
+.inbox-qrow-more {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--surface-float);
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--t-micro), background var(--t-micro), color var(--t-micro);
+}
+.inbox-qrow-wrap:hover .inbox-qrow-more,
+.inbox-qrow-wrap:focus-within .inbox-qrow-more {
+  opacity: 1;
+}
+.inbox-qrow-more:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+/* Batch 3 Inbox upgrades (C1 / INB-05): search, sub-filters, type tag, timed snooze */
+.inbox-rail-tools { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+.inbox-search-wrap {
+  display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0; height: 28px; padding: 0 8px;
+  border-radius: 8px; background: var(--surface-2); border: 1px solid transparent; color: var(--text-3);
+  transition: border-color var(--t-micro), background var(--t-micro);
+}
+.inbox-search-wrap:focus-within { background: var(--surface); border-color: var(--line-strong); }
+.inbox-search-in { border: 0; background: transparent; outline: none; width: 100%; font-size: 12px; color: var(--text); }
+.inbox-search-in::placeholder { color: var(--text-3); }
+.inbox-search-clr {
+  border: 0; background: transparent; color: var(--text-3); width: 18px; height: 18px;
+  border-radius: 4px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+}
+.inbox-search-clr:hover { background: var(--surface-3); color: var(--text); }
+
+.inbox-snooze-pill {
+  display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 8px;
+  border-radius: 8px; border: 1px solid var(--line); background: var(--surface);
+  color: var(--text-2); font-size: 11.5px; cursor: pointer; flex: none; white-space: nowrap;
+  transition: background var(--t-micro), color var(--t-micro), border-color var(--t-micro);
+}
+.inbox-snooze-pill:hover { background: var(--surface-2); color: var(--text); }
+.inbox-snooze-pill.is-active { background: var(--surface-3); color: var(--text); border-color: var(--line-strong); }
+
+.inbox-subfilters { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-top: 5px; }
+.inbox-subpill {
+  height: 22px; padding: 0 8px; border-radius: var(--r-pill); border: 1px solid transparent;
+  background: transparent; color: var(--text-3); font-size: 11px; cursor: pointer;
+  transition: background var(--t-micro), color var(--t-micro);
+}
+.inbox-subpill:hover { background: var(--surface-2); color: var(--text-2); }
+.inbox-subpill.is-active { background: var(--surface-2); color: var(--text); border-color: var(--line); }
+
+.inbox-qrow-type-tag {
+  flex: none; font-size: 10.5px; padding: 0 5px; line-height: 17px; border-radius: 4px;
+  background: var(--surface-2); color: var(--text-2); border: 1px solid var(--line); white-space: nowrap;
+}
+.inbox-snooze-row {
+  display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+  border-radius: 9px; border: 1px solid var(--line); background: var(--surface);
+}
+.inbox-snooze-row-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }

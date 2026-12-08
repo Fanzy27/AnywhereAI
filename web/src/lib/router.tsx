@@ -2,20 +2,52 @@ import { useEffect, useState, useCallback } from 'react'
 
 export type PageId = 'today' | 'inbox' | 'chat' | 'calendar' | 'docs' | 'console' | 'sources' | 'settings'
 export const PAGES: PageId[] = ['chat', 'inbox', 'today', 'docs', 'calendar', 'sources', 'console', 'settings']
-export interface Route { page: PageId; param?: string }
-export interface GoOptions { replace?: boolean }
+export interface Route { page: PageId; param?: string; query?: string }
+export interface GoOptions { replace?: boolean; query?: Record<string, string | number | undefined> | string }
 
-const parse = (hash: string): Route => {
-  const pathOnly = hash.replace(/^#/, '').split('?')[0] ?? ''
+const safeDecodeParam = (raw: string): string => {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
+function serializeQuery(query?: GoOptions['query']): string {
+  if (!query) return ''
+  if (typeof query === 'string') return query.replace(/^\?/, '')
+  const sp = new URLSearchParams()
+  for (const [k, v] of Object.entries(query)) {
+    if (v === undefined || v === '') continue
+    sp.set(k, String(v))
+  }
+  return sp.toString()
+}
+
+export function parseRouteQuery(query?: string): URLSearchParams {
+  if (!query) return new URLSearchParams()
+  return new URLSearchParams(query.replace(/^\?/, ''))
+}
+
+export const parseHashRoute = (hash: string): Route => {
+  const raw = (hash || '').replace(/^#/, '')
+  const qIdx = raw.indexOf('?')
+  const pathOnly = qIdx >= 0 ? raw.slice(0, qIdx) : raw
+  const query = qIdx >= 0 && qIdx + 1 < raw.length ? raw.slice(qIdx + 1) : undefined
   const [, page, ...rest] = pathOnly.split('/')
   const p = (PAGES as string[]).includes(page) ? (page as PageId) : 'chat'
-  return { page: p, param: rest.length ? decodeURIComponent(rest.join('/')) : undefined }
+  const param = rest.length ? safeDecodeParam(rest.join('/')) : undefined
+  return query ? { page: p, param, query } : { page: p, param }
 }
-const href = (page: PageId, param?: string) => `#/${page}${param ? '/' + encodeURIComponent(param).replace(/%2F/g, '/') : ''}`
+const parse = parseHashRoute
+const href = (page: PageId, param?: string, query?: GoOptions['query']) => {
+  const qs = serializeQuery(query)
+  return `#/${page}${param ? '/' + encodeURIComponent(param).replace(/%2F/g, '/') : ''}${qs ? '?' + qs : ''}`
+}
 /** Same route? (keeps the in-app history from stacking duplicates) */
-const same = (a: Route, b: Route) => a.page === b.page && a.param === b.param
+const same = (a: Route, b: Route) => a.page === b.page && a.param === b.param && (a.query ?? '') === (b.query ?? '')
 
-/** Tiny hash router: #/inbox/in_2, #/docs/projects/paper-a */
+/** Tiny hash router: #/inbox/in_2, #/docs/projects/paper-a?line=42 */
 export function useRoute(): [Route, (page: PageId, param?: string, opts?: GoOptions) => void] {
   install()
   const [route, setRoute] = useState<Route>(() => parse(window.location.hash))
@@ -25,7 +57,7 @@ export function useRoute(): [Route, (page: PageId, param?: string, opts?: GoOpti
     return () => window.removeEventListener('hashchange', on)
   }, [])
   const go = useCallback((page: PageId, param?: string, opts?: GoOptions) => {
-    const target = href(page, param)
+    const target = href(page, param, opts?.query)
     if (opts?.replace) {
       replacing = true
       window.location.replace(target)
@@ -81,8 +113,16 @@ function install() {
   if (installed || typeof window === 'undefined') return
   installed = true
   seed(parse(window.location.hash))
-  window.addEventListener('popstate', () => { traversing = true })
-  window.addEventListener('hashchange', onHash)
+  let lastSeenHash = window.location.hash
+  window.addEventListener('popstate', () => {
+    // SHELL-04: Ignore same-hash synthetic popstate events (e.g. mobileBackStack layer unwinds) so `traversing` is not polluted.
+    if (window.location.hash === lastSeenHash) return
+    traversing = true
+  })
+  window.addEventListener('hashchange', () => {
+    lastSeenHash = window.location.hash
+    onHash()
+  })
 }
 
 /** Immediate prior route in the in-app history stack (used by phone back buttons to pop cleanly when matching). */

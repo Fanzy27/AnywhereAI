@@ -217,6 +217,20 @@ export function formatLocalYmd(d: Date): string {
 const WEEKDAYS_ZH = ['一', '二', '三', '四', '五', '六', '日']
 const WEEKDAYS_EN = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
 
+/** Compute local Monday-to-Sunday YYYY-MM-DD bounds and elapsed fraction (1/7..7/7) for `anchorDate` (zero UTC shift). */
+export function computeLocalWeekBounds(anchorDate: Date): { weekStart: string; weekEnd: string; progress: number } {
+  const dow = anchorDate.getDay() // 0=Sun..6=Sat
+  const offsetToMon = dow === 0 ? -6 : 1 - dow
+  const monIndex = dow === 0 ? 6 : dow - 1 // 0=Mon..6=Sun
+  const start = new Date(anchorDate.getFullYear(), anchorDate.getMonth(), anchorDate.getDate() + offsetToMon)
+  const end = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 6)
+  return {
+    weekStart: formatLocalYmd(start),
+    weekEnd: formatLocalYmd(end),
+    progress: (monIndex + 1) / 7,
+  }
+}
+
 /** Build a Monday-to-Sunday 7-day strip for the week containing `anchorDate`. */
 export function buildWeekStrip(anchorDate: Date, eventDates: ReadonlySet<string>, lang: Lang): WeekStripDay[] {
   const todayIso = formatLocalYmd(anchorDate)
@@ -244,13 +258,15 @@ export function truncateLines(text: string, maxLines: number): { text: string; t
   return { text: lines.slice(0, maxLines).join('\n'), truncated: true }
 }
 
-/** Resolve initial desktop Today view: explicit `#/today/calendar...` deep link wins; otherwise restore persisted preference. */
+/** Resolve initial desktop Today view: explicit `#/today/board` or `#/today/calendar...` deep link wins; otherwise restore persisted preference. */
 export function resolveInitialDesktopTodayView(
   param: string | undefined,
-  saved: 'focus' | 'calendar' | undefined,
-): 'focus' | 'calendar' {
+  saved: 'focus' | 'board' | 'calendar' | undefined,
+): 'focus' | 'board' | 'calendar' {
   if (param === 'calendar' || param?.startsWith('calendar/')) return 'calendar'
-  return saved === 'calendar' ? 'calendar' : 'focus'
+  if (param === 'board' || param?.startsWith('board/')) return 'board'
+  if (saved === 'calendar' || saved === 'board') return saved
+  return 'focus'
 }
 
 /**

@@ -3,9 +3,8 @@
  * Each widget answers one question and links out — none embeds raw markdown or auto-navigates.
  */
 import { useBreakpoint } from '../lib/router'
-import { createPortal } from 'react-dom'
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
-import { Bookmark, CalendarX2, Circle, Loader2, Plus, RotateCcw, Square, StopCircle } from 'lucide-react'
+import { useCallback, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
+import { Bookmark, CalendarX2, Check, Circle, ExternalLink, Loader2, MoreHorizontal, Plus, RotateCcw, Square, StopCircle, Trash2 } from 'lucide-react'
 import { ChevronLeft, ChevronRight as ChevronRightIc, AiMark, FileText, CalendarDays } from '../ui/icons'
 import type { PageProps } from '../App'
 import { numSetting, type WidgetId } from '../lib/workbench'
@@ -23,16 +22,18 @@ import { computeSilentSources, exportWeeklyDigest, useWeeklyDigest, type WeeklyS
 import { openDailyDoc } from '../lib/dailyDoc'
 import { useLang, useT } from '../lib/i18n'
 import { TodoSessionChip, TodoLaunchPopover, TodoDetailSheet } from '../features/todo-launch'
+import { buildTodoContextMenu } from '../features/todo-launch/todoContextMenu'
 import { BODIES } from '../pages/docs/data'
 import { parseFrontmatter } from '../pages/docs/validate'
 import { documentFiles } from '../features/DocumentHub'
 import { buildProjectTree, countSubtreeProjects, isClosedProjectStatus, isPausedProjectStatus, latestSubtreeUpdatedAt, orderFromBody, projectStatusRank } from '../lib/docTree'
 import { relTime, clock, dayLabel } from '../lib/format'
-import { ymd, NOW } from '../lib/clock'
-import type { Task, TodoItem } from '../data/types'
-import { AutoGrowTextarea, Button, Check_, ConfirmDialog, IconButton, Pill, Progress, SectionHeader, Skeleton, StatusLabel, cx } from '../ui'
+import { ymd, NOW, currentTime } from '../lib/clock'
+import type { CalEvent, Task, TodoItem } from '../data/types'
+import { AutoGrowTextarea, Button, Check_, ConfirmDialog, ContextMenu, IconButton, Pill, Progress, SectionHeader, Skeleton, StatusLabel, cx, useListLongPress, useLongPress, type ContextMenuAnchor, type ContextMenuEntry } from '../ui'
+import { SwipeActionRow } from '../ui/SwipeActionRow'
 import { createImeGuard, isImeEvent } from '../ui/ime'
-import { clampHomeLimit, formatCompactTodoDue, splitTodoDisplay } from '../pages/today/todayModel'
+import { clampHomeLimit, computeLocalWeekBounds, formatCompactTodoDue, splitTodoDisplay } from '../pages/today/todayModel'
 
 // ---- shared helpers --------------------------------------------------------
 
@@ -89,10 +90,12 @@ function WidgetShell({
 export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeader, onResetToday, railVariant }: WidgetProps) {
   const { events, putEvent, toast } = useStore()
   const t = useT(); const lang = useLang()
-  const [contextMenu, setContextMenu] = useState<{ id: string; x: number; y: number } | null>(null)
+  const [contextMenu, setContextMenu] = useState<{ event: CalEvent; anchor: ContextMenuAnchor } | null>(null)
   const [cancelTargetId, setCancelTargetId] = useState<string | null>(null)
-  const contextMenuRef = useRef<HTMLDivElement>(null)
-  const contextTriggerRef = useRef<HTMLElement | null>(null)
+  const scheduleLP = useListLongPress<CalEvent>((ev, info) => {
+    setCancelTargetId(null)
+    setContextMenu({ event: ev, anchor: { kind: 'point', x: info.x, y: info.y } })
+  })
   const today = ymd(0)
   const activeDay = selectedDate ?? today
   const days = numSetting('schedule', settings, 'days')
@@ -102,50 +105,58 @@ export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeade
   const matchingEvs = useMemo(
     () =>
       events
-        .filter((e) => e.status !== 'cancelled' && e.start.slice(0, 10) >= activeDay && e.start.slice(0, 10) <= lastDay)
+        .filter((e) => {
+          if (e.status === 'cancelled') return false
+          const sDay = e.start.slice(0, 10)
+          const eDay = (e.end || e.start).slice(0, 10)
+          return sDay <= lastDay && eDay >= activeDay
+        })
         .sort((a, b) => (selectedDate || days === 1)
           ? (a.allDay ? -1 : b.allDay ? 1 : a.start.localeCompare(b.start))
           : a.start.slice(0, 10).localeCompare(b.start.slice(0, 10)) || (a.allDay ? -1 : b.allDay ? 1 : a.start.localeCompare(b.start))),
     [events, activeDay, lastDay, days, selectedDate],
   )
-  const contextEvent = contextMenu ? matchingEvs.find((event) => event.id === contextMenu.id) : undefined
-  const contextMenuEventId = contextEvent?.id
   const cancelTarget = cancelTargetId ? events.find((event) => event.id === cancelTargetId && event.status !== 'cancelled') : undefined
-  const openContextMenu = useCallback((event: MouseEvent, id: string) => {
+  const openContextMenu = useCallback((event: MouseEvent, ev: CalEvent) => {
     event.preventDefault()
     event.stopPropagation()
-    contextTriggerRef.current = event.currentTarget as HTMLElement
-    const width = 198, height = 48
     setCancelTargetId(null)
-    setContextMenu({
-      id,
-      x: Math.max(8, Math.min(event.clientX + 4, window.innerWidth - width - 8)),
-      y: Math.max(8, Math.min(event.clientY + 4, window.innerHeight - height - 8)),
-    })
+    setContextMenu({ event: ev, anchor: { kind: 'point', x: event.clientX, y: event.clientY } })
   }, [])
 
-  useEffect(() => {
-    if (!contextMenu) return
-    const close = () => setContextMenu(null)
-    const outside = (event: PointerEvent) => {
-      if (!contextMenuRef.current?.contains(event.target as Node)) close()
+  const scheduleMenuItems = useMemo<ContextMenuEntry[]>(() => {
+    if (!contextMenu) return []
+    const ev = contextMenu.event
+    const out: ContextMenuEntry[] = [
+      {
+        id: 'open',
+        label: t('calendar.act.open'),
+        icon: <ExternalLink size={14} aria-hidden />,
+        onSelect: () => go('calendar', ev.id),
+      },
+    ]
+    if (ev.status === 'pending') {
+      out.push({
+        id: 'confirm',
+        label: t('calendar.act.confirm'),
+        icon: <Check size={14} aria-hidden />,
+        onSelect: () => {
+          const prev = ev
+          const undo = putEvent({ ...ev, status: 'confirmed' })
+          toast(t('calendar.toast.confirmed', { title: ev.title }), { tone: 'ok', undo: () => { if (undo) undo(); else putEvent(prev) } })
+        },
+      })
     }
-    const escape = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      event.preventDefault()
-      event.stopPropagation()
-      close()
-      contextTriggerRef.current?.focus()
-    }
-    document.addEventListener('pointerdown', outside)
-    document.addEventListener('keydown', escape)
-    window.addEventListener('resize', close)
-    return () => {
-      document.removeEventListener('pointerdown', outside)
-      document.removeEventListener('keydown', escape)
-      window.removeEventListener('resize', close)
-    }
-  }, [contextMenu])
+    out.push({ kind: 'separator' })
+    out.push({
+      id: 'cancel',
+      label: t('calendar.act.cancel'),
+      icon: <CalendarX2 size={14} aria-hidden />,
+      danger: true,
+      onSelect: () => setCancelTargetId(ev.id),
+    })
+    return out
+  }, [contextMenu, go, putEvent, t, toast])
 
   const allDay = matchingEvs.filter((e) => e.allDay)
   const allTimed = matchingEvs.filter((e) => !e.allDay)
@@ -190,7 +201,18 @@ export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeade
     >
       {allDay.length > 0 && (
         <div className="wb-sch-allday">
-          {allDay.slice(0, 3).map((e) => <span key={e.id} className="wb-sch-allday-ev" onContextMenu={(event) => openContextMenu(event, e.id)}>{!selectedDate && e.start.slice(0, 10) !== today && `${dayLabel(e.start, lang)} · `}{e.title}</span>)}
+          {allDay.slice(0, 3).map((e) => (
+            <button
+              key={e.id}
+              type="button"
+              className="wb-sch-allday-ev"
+              onClick={() => go('calendar', e.id)}
+              onContextMenu={(event) => openContextMenu(event, e)}
+              {...scheduleLP.bind(e)}
+            >
+              {!selectedDate && e.start.slice(0, 10) !== today && `${dayLabel(e.start, lang)} · `}{e.title}
+            </button>
+          ))}
         </div>
       )}
       {timed.length > 0 && (
@@ -204,6 +226,8 @@ export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeade
                     type="button"
                     className={cx('wb-sch-card', ongoing && 'is-ongoing', e.by === 'agent' && 'is-agent', e.status === 'pending' && 'is-pending')}
                     onClick={() => go('calendar', e.id)}
+                    onContextMenu={(event) => openContextMenu(event, e)}
+                    {...scheduleLP.bind(e)}
                   >
                     <span className="wb-sch-rail-track" aria-hidden>
                       <span className="wb-sch-rail-dot" />
@@ -230,7 +254,7 @@ export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeade
             }
             return (
               <li key={e.id}>
-                <button className="wb-sch-row" onClick={() => go('calendar', e.id)} onContextMenu={(event) => openContextMenu(event, e.id)}>
+                <button className="wb-sch-row" onClick={() => go('calendar', e.id)} onContextMenu={(event) => openContextMenu(event, e)} {...scheduleLP.bind(e)}>
                   <span className="wb-sch-time">{clock(e.start)}</span>
                   <span className={cx('wb-sch-dot', ongoing && 'wb-sch-dot-on')} aria-hidden />
                   <span className="wb-sch-title">
@@ -252,25 +276,13 @@ export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeade
         </button>
       )}
     </WidgetShell>
-    {contextMenu && contextMenuEventId && createPortal(
-      <div
-        ref={contextMenuRef}
-        className="wb-sch-ctxmenu"
-        style={{ left: contextMenu.x, top: contextMenu.y }}
-        role="menu"
-        aria-label={t('calendar.act.cancel')}
-        onPointerDown={(event) => event.stopPropagation()}
-        onContextMenu={(event) => event.preventDefault()}
-      >
-        <button type="button" role="menuitem" className="is-danger" autoFocus onClick={() => {
-          setCancelTargetId(contextMenuEventId)
-          setContextMenu(null)
-        }}>
-          <CalendarX2 size={14} aria-hidden />
-          {t('calendar.act.cancel')}
-        </button>
-      </div>, document.body,
-    )}
+    <ContextMenu
+      open={Boolean(contextMenu)}
+      anchor={contextMenu?.anchor ?? null}
+      title={contextMenu?.event.title}
+      items={scheduleMenuItems}
+      onClose={() => setContextMenu(null)}
+    />
     <ConfirmDialog
       open={Boolean(cancelTarget)}
       danger
@@ -295,7 +307,7 @@ export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeade
 // ---- WidgetTodos -----------------------------------------------------------
 
 export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader, weekFilter, onWeekFilterChange }: WidgetProps) {
-  const { todos, toggleTodo, addTodo, toast } = useStore()
+  const { todos, toggleTodo, addTodo, updateTodo, deleteTodo, toast } = useStore()
   const t = useT()
   const phone = useBreakpoint() === 'phone'
   const today = ymd(0)
@@ -306,6 +318,7 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
   // keep ids, not objects: after the detail sheet saves, the launch dialog must see the re-parsed todo (new notes/agent)
   const [launchingId, setLaunching] = useState<string | null>(null)
   const [detailId, setDetail] = useState<string | null>(null)
+  const [todoCtx, setTodoCtx] = useState<{ todo: TodoItem; anchor: ContextMenuAnchor } | null>(null)
   const [innerFilter, setInnerFilter] = useState<'all' | 'week'>('all')
   const filter = weekFilter ?? innerFilter
   const setFilter = (next: 'all' | 'week') => {
@@ -412,7 +425,21 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
         <p className="faint wb-empty">{t(showWeekFilter && filter === 'week' ? 'home.todos.emptyWeek' : 'home.todos.empty')}</p>
       ) : (
         <ul className="wb-todo-list">
-          {visible.map((todo) => <TodoRow key={todo.id} todo={todo} phone={phone} toggle={() => toggleTodo(todo.id)} onStart={() => setLaunching(todo.id)} onOpen={() => setDetail(todo.id)} onOpenSession={(id) => go('chat', id)} t={t} today={today} />)}
+          {visible.map((todo) => (
+            <TodoRow
+              key={todo.id}
+              todo={todo}
+              phone={phone}
+              toggle={() => toggleTodo(todo.id)}
+              onDelete={() => deleteTodo(todo.id)}
+              onStart={() => setLaunching(todo.id)}
+              onOpen={() => setDetail(todo.id)}
+              onOpenSession={(id) => go('chat', id)}
+              onOpenMenu={(anchor) => setTodoCtx({ todo, anchor })}
+              t={t}
+              today={today}
+            />
+          ))}
         </ul>
       )}
       {remaining > 0 && (
@@ -420,6 +447,28 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
           {t('home.todos.more', { n: remaining })} <ChevronRightIc size={14} aria-hidden />
         </button>
       )}
+      <ContextMenu
+        open={Boolean(todoCtx)}
+        anchor={todoCtx?.anchor ?? null}
+        title={todoCtx?.todo.text}
+        testId="ctx-menu-todo"
+        ariaLabel={todoCtx?.todo.text}
+        items={todoCtx ? buildTodoContextMenu(todoCtx.todo, {
+          t,
+          onToggle: (item) => toggleTodo(item.id),
+          onEditDetail: (item) => setDetail(item.id),
+          onLaunch: (item) => setLaunching(item.id),
+          onOpenSession: (sid) => go('chat', sid),
+          onSetDue: (item, due) => {
+            updateTodo(item.id, { due })
+            toast(t(due ? 'todo.toast.dueUpdated' : 'todo.toast.dueCleared'), { tone: 'ok' })
+          },
+          onOpenDoc: (path) => go('docs', path),
+          onDelete: (item) => deleteTodo(item.id),
+          onToast: toast,
+        }) : []}
+        onClose={() => setTodoCtx(null)}
+      />
       {launching && (
         <TodoLaunchPopover todo={launching} open onClose={() => setLaunching(null)} onLaunched={(r) => go('chat', r.sessionId)} />
       )}
@@ -430,17 +479,30 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
   )
 }
 
-function TodoRow({ todo, phone, toggle, onStart, onOpen, onOpenSession, t, today }: {
+function TodoRow({ todo, phone, toggle, onDelete, onStart, onOpen, onOpenSession, onOpenMenu, t, today }: {
   todo: TodoItem
   phone: boolean
   toggle: () => void
+  onDelete: () => void
   onStart: () => void
   onOpen: () => void
   onOpenSession: (id: string) => void
+  onOpenMenu: (anchor: ContextMenuAnchor) => void
   t: ReturnType<typeof useT>
   today: string
 }) {
   const lang = useLang()
+  const lp = useLongPress((info) => onOpenMenu({ kind: 'point', x: info.x, y: info.y }))
+  const handleCtx = (e: MouseEvent<HTMLLIElement>) => {
+    e.preventDefault()
+    e.stopPropagation()
+    onOpenMenu({ kind: 'point', x: e.clientX, y: e.clientY })
+  }
+  const openFromButton = (e: MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation()
+    const r = e.currentTarget.getBoundingClientRect()
+    onOpenMenu({ kind: 'rect', rect: { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height } })
+  }
   const overdue = !!todo.due && todo.due < today
   const due = todo.due ? new Date(todo.due + 'T00:00:00') : undefined
   const dateText = due ? due.toLocaleDateString(lang === 'zh' ? 'zh-CN' : 'en-US', {
@@ -459,18 +521,45 @@ function TodoRow({ todo, phone, toggle, onStart, onOpen, onOpenSession, t, today
 
   if (phone) {
     return (
-      <li className="wb-todo-row">
-        <Check_ checked={todo.done} onChange={toggle} label={t('today.tl.check', { text: todo.text })} />
-        <span className="wb-todo-text">
-          <button type="button" className="wb-todo-open" onClick={onOpen} aria-label={t('todoDetail.open', { text: todo.text })}>{todo.text}</button>
-          {hasDetail && <FileText size={12} className="wb-todo-detail-ic" aria-hidden />}
-          {todo.by === 'agent' && <AiMark size={12} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
-        </span>
-        <span className={cx('wb-todo-due', overdue && 'is-overdue')} title={todo.due ?? undefined}>
-          <CalendarDays size={12} aria-hidden />
-          {dueLabel}
-        </span>
-        <TodoSessionChip todo={todo} onStart={onStart} onOpenSession={onOpenSession} />
+      <li
+        className="wb-todo-row-wrap"
+        data-todo-id={todo.id}
+        onContextMenu={handleCtx}
+        {...lp}
+      >
+        <SwipeActionRow
+          enabled
+          actions={[
+            {
+              id: 'toggle',
+              label: t(todo.done ? 'swipe.reopen' : 'swipe.done'),
+              icon: <Check size={15} aria-hidden />,
+              tone: 'ok',
+              onSelect: toggle,
+            },
+            {
+              id: 'delete',
+              label: t('swipe.delete'),
+              icon: <Trash2 size={15} aria-hidden />,
+              tone: 'danger',
+              onSelect: onDelete,
+            },
+          ]}
+        >
+          <div className="wb-todo-row">
+            <Check_ checked={todo.done} onChange={toggle} label={t('today.tl.check', { text: todo.text })} />
+            <span className="wb-todo-text">
+              <button type="button" className="wb-todo-open" onClick={onOpen} aria-label={t('todoDetail.open', { text: todo.text })}>{todo.text}</button>
+              {hasDetail && <FileText size={12} className="wb-todo-detail-ic" aria-hidden />}
+              {todo.by === 'agent' && <AiMark size={12} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
+            </span>
+            <span className={cx('wb-todo-due', overdue && 'is-overdue')} title={todo.due ?? undefined}>
+              <CalendarDays size={12} aria-hidden />
+              {dueLabel}
+            </span>
+            <TodoSessionChip todo={todo} onStart={onStart} onOpenSession={onOpenSession} />
+          </div>
+        </SwipeActionRow>
       </li>
     )
   }
@@ -484,7 +573,11 @@ function TodoRow({ todo, phone, toggle, onStart, onOpen, onOpenSession, t, today
     : null
 
   return (
-    <li className="wb-todo-row is-desk">
+    <li
+      className="wb-todo-row is-desk"
+      data-todo-id={todo.id}
+      onContextMenu={handleCtx}
+    >
       <Check_ checked={todo.done} onChange={toggle} label={t('today.tl.check', { text: todo.text })} />
       <div className="wb-todo-main">
         <button
@@ -523,6 +616,16 @@ function TodoRow({ todo, phone, toggle, onStart, onOpen, onOpenSession, t, today
             {compactDue.label}
           </span>
         )}
+        <button
+          type="button"
+          className="wb-todo-more-btn"
+          data-testid={`todo-more-${todo.id}`}
+          aria-label={`${todo.text} · ${t('common.more')}`}
+          title={t('common.more')}
+          onClick={openFromButton}
+        >
+          <MoreHorizontal size={14} aria-hidden />
+        </button>
       </div>
     </li>
   )
@@ -1037,25 +1140,19 @@ export function WidgetCalendar({ go }: { go: PageProps['go'] }) {
 export function WidgetWeekStats({ go, hideHeader }: WidgetProps) {
   const { events, todos } = useStore()
   const t = useT()
+  const today = ymd(0)
 
-  const { weekStart, weekEnd } = useMemo(() => {
-    const d = new Date(NOW)
-    const dow = d.getDay()
-    const ws = new Date(d); ws.setDate(d.getDate() - dow); ws.setHours(0, 0, 0, 0)
-    const we = new Date(ws); we.setDate(ws.getDate() + 6); we.setHours(23, 59, 59, 999)
-    return { weekStart: ws.toISOString().slice(0, 10), weekEnd: we.toISOString().slice(0, 10) }
-  }, [])
+  const { weekStart, weekEnd, progress: weekProgress } = useMemo(
+    () => computeLocalWeekBounds(currentTime()),
+    [today],
+  )
 
   const weekEvs = events.filter(
-    (e) => e.status !== 'cancelled' && e.start.slice(0, 10) >= weekStart && e.start.slice(0, 10) <= weekEnd,
+    (e) => e.status !== 'cancelled' && e.start.slice(0, 10) <= weekEnd && (e.end || e.start).slice(0, 10) >= weekStart,
   )
   const weekTodos = todos.filter((x) => x.due && x.due >= weekStart && x.due <= weekEnd)
   const done = weekTodos.filter((x) => x.done).length
   const total = weekTodos.length
-
-  // progress: days elapsed / 7
-  const dayOfWeek = NOW.getDay()
-  const weekProgress = (dayOfWeek + 1) / 7
 
   return (
     <WidgetShell

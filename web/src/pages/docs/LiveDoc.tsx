@@ -7,17 +7,41 @@
 // device, an agent) is merged when the two edits touch different lines; otherwise docSync's normal conflict dialog takes over.
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Bold, Code2, Italic, Link2, Loader2 } from 'lucide-react'
-import { AlertTriangle, Check, X } from '../../ui/icons'
+import { Bold, ChevronDown, ChevronUp, Code2, ExternalLink, Heading2, ImagePlus, Italic, Link2, List, ListTodo, Loader2, Quote, Replace, Strikethrough } from 'lucide-react'
+import { AlertTriangle, Check, FileText, Plus, Search, X } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
+import { adaptShortcutText } from '../../lib/platform'
 import { useStore } from '../../lib/store'
-import { Button, cx } from '../../ui'
+import { Button, createImeGuard, cx } from '../../ui'
 import { docSync } from '../../features/live/docSync'
 import { extractFilesFromDataTransfer, inferAttachmentMediaType, isImageFile } from '../../lib/api/attachments'
 import { uploadDocAsset } from '../../lib/api/docAssets'
 import { bodyStart, MdBlocks, parseLines, type Block, type MdCtx } from './markdown'
-import { adjustLineForActive, caretFromRendered, isEmptyActiveBlock, isH1Line, isImeEnterGuard, joinHidden, merge3, newIssues, relocate, remapTails, splitHidden, splitListItem, stripEmptyCreated, toggleTaskLine } from './liveEdit'
-import { BLOCK_INSERT_PRESETS, wrapMarkdownSelection, type BlockInsertPreset, type InlineFormatKind } from './liveFormat'
+import {
+  adjustLineForActive,
+  caretFromRendered,
+  detectSlashTrigger,
+  detectWikilinkTrigger,
+  findDocumentMatches,
+  indentBlockLines,
+  isEmptyActiveBlock,
+  isH1Line,
+  isImeEnterGuard,
+  joinHidden,
+  merge3,
+  newIssues,
+  relocate,
+  remapTails,
+  replaceAllDocumentMatches,
+  replaceDocumentMatch,
+  splitHidden,
+  splitListItem,
+  stripBlockPrefix,
+  stripEmptyCreated,
+  toggleTaskLine,
+} from './liveEdit'
+import { BLOCK_INSERT_PRESETS, filterSlashPresets, wrapMarkdownSelection, type BlockInsertPreset, type InlineFormatKind } from './liveFormat'
+import { createDocUndoStack, type CaretRange } from './liveHistory'
 import { validate, type Issue } from './validate'
 
 import { isConcreteTargetPath } from '../../lib/api/docBackend'
@@ -26,6 +50,7 @@ export { isConcreteTargetPath }
 export const DEBOUNCE_MS = 800
 /** Block kinds whose lines may carry machine comments that the textarea hides. Code is shown verbatim. */
 const HIDES = new Set(['p', 'li', 'list', 'quote', 'table', 'image', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'])
+const DRAG_SELECT_THRESHOLD_PX = 4
 
 export interface LiveDocStatusInfo {
   shown: string
@@ -36,6 +61,17 @@ export interface LiveDocStatusInfo {
 
 export interface LiveDocHandle {
   insertImages: (files: File[]) => Promise<void>
+  scrollToLine: (line1Based: number, highlightQuery?: string) => void
+  openFind: (withReplace?: boolean) => void
+  undo: () => boolean
+  redo: () => boolean
+}
+
+export interface WikilinkDocCandidate {
+  path: string
+  title: string
+  crumb?: string
+  type?: string
 }
 
 export interface ActiveEdges {
@@ -121,19 +157,27 @@ function renderedBefore(root: HTMLElement, x: number, y: number): string | null 
   return range.toString()
 }
 
-/** Caret's top offset inside a textarea, measured with a mirror element (handles soft wraps). */
-function caretTop(ta: HTMLTextAreaElement): number {
+/** Measure a character offset's (left, top, lineHeight) inside a textarea using a mirror div (handles soft wraps). */
+function caretCoords(ta: HTMLTextAreaElement, offset = ta.selectionStart): { left: number; top: number; lineHeight: number } {
   const cs = getComputedStyle(ta)
+  const lh = parseFloat(cs.lineHeight) || (parseFloat(cs.fontSize) || 15) * 1.5
   const m = document.createElement('div')
   for (const p of ['fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'letterSpacing', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderLeftWidth', 'borderRightWidth', 'boxSizing', 'whiteSpace', 'wordBreak', 'overflowWrap', 'tabSize'] as const) m.style[p] = cs[p]
   m.style.position = 'absolute'; m.style.visibility = 'hidden'; m.style.left = '-9999px'; m.style.top = '0'
   m.style.width = ta.clientWidth + 'px'; m.style.whiteSpace = 'pre-wrap'
-  m.textContent = ta.value.slice(0, ta.selectionStart)
-  const mark = document.createElement('span'); mark.textContent = '​'; m.appendChild(mark)
+  const clamped = Math.max(0, Math.min(offset, ta.value.length))
+  m.textContent = ta.value.slice(0, clamped)
+  const mark = document.createElement('span'); mark.textContent = '\u200b'; m.appendChild(mark)
   document.body.appendChild(m)
+  const left = mark.offsetLeft
   const top = mark.offsetTop
   m.remove()
-  return top
+  return { left, top, lineHeight: lh }
+}
+
+/** Caret's top offset inside a textarea, measured with a mirror element (handles soft wraps). */
+function caretTop(ta: HTMLTextAreaElement): number {
+  return caretCoords(ta, ta.selectionStart).top
 }
 
 export interface LiveDocProps {
@@ -162,6 +206,16 @@ export interface LiveDocProps {
   /** Mirror live save status to parent toolbar (hides floating inline badge when `hideInlineStatus` is true). */
   onStatusChange?: (info: LiveDocStatusInfo | null) => void
   hideInlineStatus?: boolean
+  /** Candidate documents for `[[` wikilink autocomplete inside the block editor. */
+  wikilinkDocs?: WikilinkDocCandidate[]
+  /** Optional 1-based target line to scroll to and flash (e.g. from Cmd+K or sidebar search `?line=N`). */
+  targetLine?: number
+  /** Optional matched query associated with `targetLine`. */
+  targetQuery?: string
+  /** Monotonic trigger key so jumping to the same line twice still re-scrolls and flashes. */
+  targetNonce?: number
+  /** Optional callback to open image file picker from the touch block-insert toolbar. */
+  onPickImage?: () => void
 }
 
 function imageAltFromFile(file: File): string {
@@ -170,7 +224,7 @@ function imageAltFromFile(file: File): string {
 }
 
 export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc({
-  path, body, ctx, onSave, readOnly, source, live, autoFocusTitle, onTitleCommit, onMoveExpected, afterH1, templateBar, pageActive = true, onStatusChange, hideInlineStatus,
+  path, body, ctx, onSave, readOnly, source, live, autoFocusTitle, onTitleCommit, onMoveExpected, afterH1, templateBar, pageActive = true, onStatusChange, hideInlineStatus, wikilinkDocs, targetLine, targetQuery, targetNonce, onPickImage,
 }, ref) {
   const t = useT()
   const { toast } = useStore()
@@ -183,15 +237,29 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
   const [imgDragOver, setImgDragOver] = useState(false)
   const [kb, setKb] = useState(0)
   const [hasSelection, setHasSelection] = useState(false)
+  const [formatBarPos, setFormatBarPos] = useState<{ left: number; top: number } | null>(null)
   const [blockMenu, setBlockMenu] = useState<{ toLine: number; x: number; y: number } | null>(null)
+  // Slash (`/`) & Wikilink (`[[`) inline autocomplete popover state
+  const [slashState, setSlashState] = useState<{ start: number; end: number; query: string; x: number; y: number; idx: number } | null>(null)
+  const [wikiState, setWikiState] = useState<{ start: number; end: number; query: string; x: number; y: number; idx: number } | null>(null)
+  // In-document Find & Replace bar (`Cmd+F` / `Cmd+H`)
+  const [findOpen, setFindOpen] = useState(false)
+  const [replaceOpen, setReplaceOpen] = useState(false)
+  const [findQuery, setFindQuery] = useState('')
+  const [replaceValue, setReplaceValue] = useState('')
+  const [findCase, setFindCase] = useState(false)
+  const [findIdx, setFindIdx] = useState(0)
+
   const draftRef = useRef(body)
   /** the last body known to be in the store — what our pending edit is relative to */
   const baseRef = useRef(body)
   const activeRef = useRef<Active | null>(null)
   /** frozen text slices before/after the active block so typing doesn't split/re-parse the entire doc on every keystroke */
   const activeEdgesRef = useRef<{ hasBefore: boolean; before: string; hasAfter: boolean; after: string } | null>(null)
+  const undoStackRef = useRef(createDocUndoStack(body))
+  const undoPathRef = useRef(path)
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-  const caretReq = useRef<number | { start: number; end: number } | null>(null)
+  const caretReq = useRef<CaretRange | null>(null)
   const didAutoFocus = useRef(false)
   const mountedRef = useRef(true)
   const crlfRef = useRef(body.includes('\r\n'))
@@ -199,8 +267,11 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
   const lastCompEndRef = useRef(0)
   const pendingCompFlushRef = useRef(false)
   const heldConflictRef = useRef(false)
+  const pointerDownRef = useRef<{ x: number; y: number; el: HTMLElement | null; isEnd: boolean; explicitEdit: boolean } | null>(null)
   const rootRef = useRef<HTMLDivElement>(null)
   const taRef = useRef<HTMLTextAreaElement>(null)
+  const findInputRef = useRef<HTMLInputElement>(null)
+  const findImeRef = useRef(createImeGuard())
   const pathRef = useRef(path); pathRef.current = path
   const onSaveRef = useRef(onSave); onSaveRef.current = onSave
   const onTitleCommitRef = useRef(onTitleCommit); onTitleCommitRef.current = onTitleCommit
@@ -212,10 +283,35 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
   /** a write that did not reach the hub and is not retrying (failed, or a conflict set aside with "handle later") */
   const stuck = unsynced && !conflict && (status === 'saved' || (status === 'conflict' && heldConflictRef.current)) && !docSync.inFlight(path)
 
+  // Reset undo stack if the component is reused for a genuinely different document path (not an H1 rename).
+  if (undoPathRef.current !== path) {
+    undoPathRef.current = path
+    if (body !== draftRef.current) {
+      undoStackRef.current.reset(body)
+    }
+  }
+
   const setDraft = useCallback((next: string) => { draftRef.current = next; setDraftState(next) }, [])
   const setAct = useCallback((a: Active | null) => { activeRef.current = a; setActive(a) }, [])
   const captureActiveEdges = useCallback((ls: readonly string[], from: number, len: number) => {
     activeEdgesRef.current = computeActiveEdges(ls, from, len)
+  }, [])
+
+  const recordUndo = useCallback((opts: { forceNew?: boolean; coalesceKey?: string | null; activeFrom?: number | null; kind?: string; caret?: CaretRange | null } = {}) => {
+    const a = activeRef.current
+    const ta = taRef.current
+    const caret = opts.caret !== undefined
+      ? opts.caret
+      : (ta && a ? (ta.selectionStart === ta.selectionEnd ? ta.selectionStart : { start: ta.selectionStart, end: ta.selectionEnd }) : null)
+    undoStackRef.current.record(
+      {
+        body: draftRef.current,
+        activeFrom: opts.activeFrom !== undefined ? opts.activeFrom : (a?.from ?? null),
+        kind: opts.kind ?? a?.kind,
+        caret,
+      },
+      { forceNew: opts.forceNew, coalesceKey: opts.coalesceKey },
+    )
   }, [])
 
   /* ---------- saving ---------- */
@@ -250,10 +346,13 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     if (timer.current) clearTimeout(timer.current)
     timer.current = setTimeout(() => flush(false), DEBOUNCE_MS)
   }, [flush])
-  const change = useCallback((next: string, immediate = false) => {
+  const change = useCallback((next: string, immediate = false, undoOpts?: { forceNew?: boolean; coalesceKey?: string | null; skipUndo?: boolean }) => {
     setDraft(next)
+    if (!undoOpts?.skipUndo) {
+      recordUndo({ forceNew: undoOpts?.forceNew ?? true, coalesceKey: undoOpts?.coalesceKey ?? null })
+    }
     if (immediate) flush(true); else schedule()
-  }, [setDraft, flush, schedule])
+  }, [setDraft, recordUndo, flush, schedule])
 
   useEffect(() => {
     mountedRef.current = true
@@ -286,12 +385,13 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     if (body.includes('\r\n')) crlfRef.current = true
     if (body === baseRef.current || body === draftRef.current) { baseRef.current = body; return }
     const mine = draftRef.current
-    const merged = mine === baseRef.current ? body : merge3(baseRef.current, mine, body)
+    const prevBase = baseRef.current
+    const merged = mine === prevBase ? body : merge3(prevBase, mine, body)
     if (merged === null) {
       // both sides changed the same lines: keep what is on screen, let the person decide in the conflict dialog
       baseRef.current = mine
       if (timer.current) { clearTimeout(timer.current); timer.current = undefined }
-      if (live) { heldConflictRef.current = true; docSync.holdConflict(path, mine, body); setStatus('conflict') } else { onSaveRef.current(mine); setStatus('saved') }
+      if (live) { heldConflictRef.current = true; docSync.holdConflict(path, mine, body, { baseBody: prevBase }); setStatus('conflict') } else { onSaveRef.current(mine); setStatus('saved') }
       return
     }
     baseRef.current = body
@@ -309,6 +409,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
       }
     }
     setDraft(merged)
+    undoStackRef.current.syncExternal(merged, activeRef.current?.from ?? null, null)
     if (merged !== body) schedule(); else setStatus('saved')
   }, [body, live, path, setAct, setDraft, schedule, captureActiveEdges])
 
@@ -331,10 +432,12 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     return true
   }, [lines, start])
 
-  /** Start editing source lines [from, to]. `caret`: offset into the visible text, or 'end'. */
-  const open = useCallback((from: number, to: number, kind: string, caret: number | 'end' = 'end', created?: Active['created']) => {
+  /** Start editing source lines [from, to]. `caret`: offset into the visible text, or range, or 'end'. */
+  const open = useCallback((from: number, to: number, kind: string, caret: CaretRange | 'end' = 'end', created?: Active['created']) => {
     const ls = draftRef.current.split('\n')
-    const src = ls.slice(from, to + 1)
+    const clampedFrom = Math.max(0, Math.min(from, ls.length - 1))
+    const clampedTo = Math.max(clampedFrom, Math.min(to, ls.length - 1))
+    const src = ls.slice(clampedFrom, clampedTo + 1)
     const hide = HIDES.has(kind)
     const parts = src.map((rawLine) => {
       const l = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
@@ -342,14 +445,22 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     })
     const visible = parts.map((p) => p.text)
     const text = visible.join('\n')
-    caretReq.current = caret === 'end' ? text.length : Math.max(0, Math.min(caret, text.length))
-    captureActiveEdges(ls, from, src.length)
-    setAct({ from, len: src.length, origLen: src.length, lines: visible, tails: parts.map((p) => p.tail), kind, created })
+    if (caret === 'end') caretReq.current = text.length
+    else if (typeof caret === 'number') caretReq.current = Math.max(0, Math.min(caret, text.length))
+    else caretReq.current = { start: Math.max(0, Math.min(caret.start, text.length)), end: Math.max(0, Math.min(caret.end, text.length)) }
+    captureActiveEdges(ls, clampedFrom, src.length)
+    setSlashState(null)
+    setWikiState(null)
+    setAct({ from: clampedFrom, len: src.length, origLen: src.length, lines: visible, tails: parts.map((p) => p.tail), kind, created })
+    undoStackRef.current.updateCursor(clampedFrom, caretReq.current, kind)
   }, [setAct, captureActiveEdges])
 
   /** Stop editing. An editor this component inserted and that was left empty takes its lines back. Returns the line shift it caused. */
   const close = useCallback((): { at: number; shift: number } => {
     setHasSelection(false)
+    setFormatBarPos(null)
+    setSlashState(null)
+    setWikiState(null)
     const a = activeRef.current
     if (!a) return { at: 0, shift: 0 }
     activeEdgesRef.current = null
@@ -358,7 +469,8 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
       const ls = draftRef.current.split('\n')
       const n = a.created.n + a.len - 1
       ls.splice(a.created.at, n)
-      change(ls.join('\n'))
+      change(ls.join('\n'), false, { skipUndo: true })
+      undoStackRef.current.updateCursor(null, null)
       return { at: a.created.at, shift: -a.created.n }
     }
     setDraft(draftRef.current)
@@ -383,8 +495,45 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     }
   }, [source, close, flush])
 
+  /** Apply a document-level Undo/Redo snapshot cleanly, restoring active block & caret when applicable. */
+  const applySnapshot = useCallback((snap: { body: string; activeFrom: number | null; kind?: string; caret: CaretRange | null }) => {
+    setHasSelection(false)
+    setFormatBarPos(null)
+    setSlashState(null)
+    setWikiState(null)
+    activeEdgesRef.current = null
+    setAct(null)
+    setDraft(snap.body)
+    schedule()
+    if (!source && snap.activeFrom !== null) {
+      const ls = snap.body.split('\n')
+      const bStart = bodyStart(snap.body)
+      const parsed = unitsOf(parseLines(ls, bStart, Infinity))
+      const u = parsed.find((x) => snap.activeFrom! >= x.from && snap.activeFrom! <= x.to)
+      if (u) {
+        open(u.from, u.to, u.kind, snap.caret ?? 'end')
+      }
+    }
+  }, [setAct, setDraft, schedule, source, open])
+
+  const performUndo = useCallback((): boolean => {
+    if (readOnly) return false
+    const snap = undoStackRef.current.undo()
+    if (!snap) return false
+    applySnapshot(snap)
+    return true
+  }, [readOnly, applySnapshot])
+
+  const performRedo = useCallback((): boolean => {
+    if (readOnly) return false
+    const snap = undoStackRef.current.redo()
+    if (!snap) return false
+    applySnapshot(snap)
+    return true
+  }, [readOnly, applySnapshot])
+
   /** Replace the active editor's visible text (O(active block); leaves `pre`/`post` frozen until close). */
-  const edit = useCallback((value: string, caret?: number | { start: number; end: number }) => {
+  const edit = useCallback((value: string, caret?: CaretRange, opts?: { forceUndo?: boolean; skipUndo?: boolean }) => {
     const a = activeRef.current
     if (!a) return
     const next = value.replace(/\r\n?/g, '\n').split('\n')
@@ -411,9 +560,21 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
       draftRef.current = ls.join('\n')
     }
     if (caret !== undefined) caretReq.current = caret
-    setAct({ ...a, len: rawJoined.length, lines: next, tails })
+    const nextAct: Active = { ...a, len: rawJoined.length, lines: next, tails }
+    setAct(nextAct)
+    if (!opts?.skipUndo) {
+      const ta = taRef.current
+      const c = caret !== undefined ? caret : (ta ? ta.selectionStart : null)
+      recordUndo({
+        forceNew: opts?.forceUndo,
+        coalesceKey: `block:${a.from}`,
+        activeFrom: a.from,
+        kind: a.kind,
+        caret: c,
+      })
+    }
     schedule()
-  }, [setAct, schedule])
+  }, [setAct, recordUndo, schedule])
 
   /** Open a new block after line `after`, separated by blank lines so it stays its own block. */
   const openNewAfter = useCallback((after: number, text = '', caret?: number, kind = 'p') => {
@@ -427,9 +588,78 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     if (ls[at]?.trim()) add.push('')
     ls.splice(at, 0, ...add)
     setDraft(ls.join('\n'))
-    if (text) schedule()
+    if (text) {
+      recordUndo({ forceNew: true, activeFrom: line, kind, caret: caret ?? 0 })
+      schedule()
+    }
     open(line, line + textLines.length - 1, kind, caret ?? 0, { at, n: add.length })
-  }, [setDraft, schedule, open])
+  }, [setDraft, recordUndo, schedule, open])
+
+  /* ---------- scroll-to-line & hit flash (`?line=N`, Find bar) ---------- */
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const scrollToLine = useCallback((line1Based: number, _highlightQuery?: string) => {
+    const target0 = Math.max(0, Math.floor(line1Based) - 1)
+    if (source) {
+      const ta = taRef.current
+      if (!ta) return
+      const ls = draftRef.current.split('\n')
+      let offset = 0
+      for (let i = 0; i < Math.min(target0, ls.length); i++) offset += ls[i]!.length + 1
+      const lineLen = ls[target0]?.length ?? 0
+      ta.focus()
+      ta.setSelectionRange(offset, offset + lineLen)
+      const coords = caretCoords(ta, offset)
+      const sc = rootRef.current?.closest('.docs-center') as HTMLElement | null
+      if (sc) sc.scrollTop = Math.max(0, ta.offsetTop + coords.top - sc.clientHeight * 0.35)
+      return
+    }
+    const root = rootRef.current
+    if (!root) return
+    const candidates = Array.from(root.querySelectorAll<HTMLElement>('[data-from][data-to]'))
+    let best: HTMLElement | null = null
+    let bestSpan = Infinity
+    for (const el of candidates) {
+      const from = Number(el.dataset.from)
+      const to = Number(el.dataset.to)
+      if (!Number.isFinite(from) || !Number.isFinite(to)) continue
+      if (target0 >= from && target0 <= to) {
+        const span = to - from
+        if (span <= bestSpan) {
+          best = el
+          bestSpan = span
+        }
+      }
+    }
+    if (!best && candidates.length > 0) {
+      let nearestDist = Infinity
+      for (const el of candidates) {
+        const from = Number(el.dataset.from)
+        if (!Number.isFinite(from)) continue
+        const dist = Math.abs(from - target0)
+        if (dist < nearestDist) {
+          nearestDist = dist
+          best = el
+        }
+      }
+    }
+    if (!best) return
+    best.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    root.querySelectorAll('.is-hit-flash').forEach((n) => n.classList.remove('is-hit-flash'))
+    best.classList.add('is-hit-flash')
+    if (flashTimerRef.current) clearTimeout(flashTimerRef.current)
+    flashTimerRef.current = setTimeout(() => { best?.classList.remove('is-hit-flash') }, 1800)
+  }, [source])
+
+  useEffect(() => () => { if (flashTimerRef.current) clearTimeout(flashTimerRef.current) }, [])
+
+  // Trigger scrollToLine when parent supplies a `?line=N` target (including after doc mount/switch).
+  useEffect(() => {
+    if (!targetLine || targetLine < 1) return
+    const raf = requestAnimationFrame(() => {
+      scrollToLine(targetLine, targetQuery)
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [targetLine, targetQuery, targetNonce, path, scrollToLine])
 
   /* ---------- focus, caret, size, keyboard ---------- */
   const ensureVisible = useCallback(() => {
@@ -532,7 +762,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
       const suffix = en < cur.length && !cur.slice(en).startsWith('\n') ? '\n\n' : ''
       const next = cur.slice(0, s) + prefix + snippet + suffix + cur.slice(en)
       caretReq.current = s + prefix.length + snippet.length
-      change(next, true)
+      change(next, true, { forceNew: true })
       return
     }
 
@@ -545,17 +775,121 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
       const prefix = s > 0 && !val.slice(0, s).endsWith('\n') ? '\n\n' : ''
       const suffix = en < val.length && !val.slice(en).startsWith('\n') ? '\n\n' : ''
       const nextVal = val.slice(0, s) + prefix + snippet + suffix + val.slice(en)
-      edit(nextVal, s + prefix.length + snippet.length)
+      edit(nextVal, s + prefix.length + snippet.length, { forceUndo: true })
       close()
       return
     }
 
     const cur = draftRef.current
     const sep = !cur || cur.endsWith('\n\n') ? '' : cur.endsWith('\n') ? '\n' : '\n\n'
-    change(`${cur}${sep}${snippet}\n`, true)
+    change(`${cur}${sep}${snippet}\n`, true, { forceNew: true })
   }, [readOnly, path, source, toast, t, change, edit, close])
 
-  useImperativeHandle(ref, () => ({ insertImages }), [insertImages])
+  /* ---------- Find & Replace (`Cmd+F` / `Cmd+H`) ---------- */
+  const findMatches = useMemo(
+    () => (findOpen && findQuery ? findDocumentMatches(draft, findQuery, { caseSensitive: findCase }) : []),
+    [findOpen, findQuery, findCase, draft],
+  )
+  const safeFindIdx = findMatches.length > 0 ? ((findIdx % findMatches.length) + findMatches.length) % findMatches.length : 0
+
+  const openFind = useCallback((withReplace = false) => {
+    const selText = typeof window !== 'undefined' ? (window.getSelection()?.toString() ?? '').trim() : ''
+    const ta = taRef.current
+    const taSel = ta && ta.selectionStart !== ta.selectionEnd ? ta.value.slice(ta.selectionStart, ta.selectionEnd).trim() : ''
+    const seed = (taSel || selText).split('\n')[0] ?? ''
+    if (seed && seed.length <= 80) setFindQuery(seed)
+    setFindOpen(true)
+    if (withReplace && !readOnly) setReplaceOpen(true)
+    requestAnimationFrame(() => {
+      findInputRef.current?.focus()
+      findInputRef.current?.select()
+    })
+  }, [readOnly])
+
+  const stepFind = useCallback((dir: 1 | -1) => {
+    if (findMatches.length === 0) return
+    const nextIdx = (safeFindIdx + dir + findMatches.length) % findMatches.length
+    setFindIdx(nextIdx)
+    const match = findMatches[nextIdx]
+    if (match) scrollToLine(match.line + 1, findQuery)
+  }, [findMatches, safeFindIdx, scrollToLine, findQuery])
+
+  useEffect(() => {
+    if (!findOpen || !findQuery || findMatches.length === 0) return
+    const m = findMatches[Math.min(findIdx, findMatches.length - 1)]
+    if (m) scrollToLine(m.line + 1, findQuery)
+  }, [findOpen, findQuery, findCase]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const applyReplaceCurrent = useCallback(() => {
+    if (readOnly || findMatches.length === 0) return
+    const match = findMatches[safeFindIdx]
+    if (!match) return
+    if (activeRef.current) close()
+    const next = replaceDocumentMatch(draftRef.current, match, replaceValue)
+    change(next, true, { forceNew: true })
+  }, [readOnly, findMatches, safeFindIdx, close, replaceValue, change])
+
+  const applyReplaceAll = useCallback(() => {
+    if (readOnly || !findQuery) return
+    if (activeRef.current) close()
+    const { nextBody, count } = replaceAllDocumentMatches(draftRef.current, findQuery, replaceValue, { caseSensitive: findCase })
+    if (count === 0) return
+    change(nextBody, true, { forceNew: true })
+    toast(t('docs.find.replaced', { n: count }), { tone: 'ok' })
+  }, [readOnly, findQuery, close, replaceValue, findCase, change, toast, t])
+
+  // Global document-level shortcuts when Docs page is active: Cmd+Z / Cmd+Shift+Z (cross-block undo/redo) & Cmd+F / Cmd+H (Find & Replace).
+  useEffect(() => {
+    if (!pageActive) return
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.altKey) return
+      const mod = e.metaKey || e.ctrlKey
+      if (!mod) return
+      if (document.querySelector('.modal, .sheet, .docs-qs-dialog')) return
+      const target = e.target as HTMLElement | null
+      const inOwnTa = Boolean(target && taRef.current && target === taRef.current)
+      const inOtherInput = Boolean(target && !inOwnTa && target.closest('input, textarea, select, [contenteditable="true"]'))
+      const k = e.key.toLowerCase()
+
+      if (k === 'f' && !e.shiftKey) {
+        if (inOtherInput && target !== findInputRef.current) return
+        e.preventDefault()
+        openFind(false)
+        return
+      }
+      if (k === 'h' && !e.shiftKey && !readOnly) {
+        if (inOtherInput && target !== findInputRef.current) return
+        e.preventDefault()
+        openFind(true)
+        return
+      }
+      if (!readOnly && !source && !inOwnTa && !inOtherInput && !composingRef.current) {
+        if (k === 'z' && !e.shiftKey) {
+          if (undoStackRef.current.canUndo()) {
+            e.preventDefault()
+            performUndo()
+          }
+          return
+        }
+        if ((k === 'z' && e.shiftKey) || (k === 'y' && e.ctrlKey && !e.metaKey)) {
+          if (undoStackRef.current.canRedo()) {
+            e.preventDefault()
+            performRedo()
+          }
+        }
+      }
+    }
+    window.addEventListener('keydown', onGlobalKey)
+    return () => window.removeEventListener('keydown', onGlobalKey)
+  }, [pageActive, readOnly, source, openFind, performUndo, performRedo])
+
+  useImperativeHandle(ref, () => ({
+    insertImages,
+    scrollToLine,
+    openFind,
+    undo: performUndo,
+    redo: performRedo,
+  }), [insertImages, scrollToLine, openFind, performUndo, performRedo])
 
   const onPasteImages = useCallback((e: ReactClipboardEvent<HTMLElement>) => {
     if (readOnly) return
@@ -587,19 +921,44 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     void insertImages(files)
   }, [readOnly, insertImages])
 
-  /* ---------- pointer: tap a block to edit it ---------- */
+  /* ---------- pointer: click enters edit, drag-select (>4px) preserves reading selection for copy ---------- */
   const onMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (readOnly || e.button !== 0) return
     const target = e.target as HTMLElement
-    if (target.closest('textarea')) return
+    if (target.closest('textarea, .docs-findbar')) return
     const explicitEdit = Boolean(target.closest('[data-edit-block]'))
     // links, wikilinks, checkboxes, image lightbox button, agent popover: act on click unless [data-edit-block] was pressed
     if (!explicitEdit && target.closest('button, a, input, select, [role="checkbox"], .docs-abpop')) { if (activeRef.current) e.preventDefault(); return }
     const el = target.closest<HTMLElement>('[data-from]')
     if (el && rootRef.current?.contains(el)) {
+      if (explicitEdit) e.preventDefault()
+      pointerDownRef.current = { x: e.clientX, y: e.clientY, el, isEnd: false, explicitEdit }
+      return
+    }
+    if (target.closest('[data-end]')) {
       e.preventDefault()
-      const from = Number(el.dataset.from), to = Number(el.dataset.to), kind = el.dataset.kind ?? 'p'
-      const rendered = explicitEdit ? null : renderedBefore(el, e.clientX, e.clientY)
+      pointerDownRef.current = { x: e.clientX, y: e.clientY, el: null, isEnd: true, explicitEdit: false }
+    }
+  }
+
+  const onMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
+    const down = pointerDownRef.current
+    pointerDownRef.current = null
+    if (!down || readOnly || e.button !== 0) return
+
+    const dist = Math.hypot(e.clientX - down.x, e.clientY - down.y)
+    const sel = typeof window !== 'undefined' ? window.getSelection() : null
+    const hasDragSelection = Boolean(sel && !sel.isCollapsed && sel.toString().length > 0)
+
+    if (!down.explicitEdit && (dist > DRAG_SELECT_THRESHOLD_PX || hasDragSelection)) {
+      // User drag-selected text in reading mode: keep selection intact so Cmd+C works seamlessly.
+      if (activeRef.current) close()
+      return
+    }
+
+    if (down.el && rootRef.current?.contains(down.el)) {
+      const from = Number(down.el.dataset.from), to = Number(down.el.dataset.to), kind = down.el.dataset.kind ?? 'p'
+      const rendered = down.explicitEdit ? null : renderedBefore(down.el, e.clientX, e.clientY)
       const { at, shift } = close()
       const f = from >= at ? from + shift : from, tt = to >= at ? to + shift : to
       const src = draftRef.current.split('\n').slice(f, tt + 1)
@@ -607,17 +966,23 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
       open(f, tt, kind, rendered === null ? 'end' : caretFromRendered(visible, rendered))
       return
     }
-    if (target.closest('[data-end]')) {
-      e.preventDefault()
+
+    if (down.isEnd) {
       const a = activeRef.current
       if (a?.created && isEmpty(a)) return
       close()
       const ls = draftRef.current.split('\n')
       let last = ls.length - 1
-      while (last >= start && !ls[last].trim()) last--
+      while (last >= start && !ls[last]!.trim()) last--
       openNewAfter(Math.max(last, start - 1))
     }
   }
+
+  useEffect(() => {
+    const clearDown = () => { pointerDownRef.current = null }
+    window.addEventListener('mouseup', clearDown)
+    return () => window.removeEventListener('mouseup', clearDown)
+  }, [])
 
   const toggleTask = useCallback((line: number) => {
     const a = activeRef.current
@@ -627,21 +992,149 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
       captureActiveEdges(res.nextDraft.split('\n'), a.from, a.len)
       if (res.nextOrigLen !== null && a.origLen !== res.nextOrigLen) setAct({ ...a, origLen: res.nextOrigLen })
     }
-    change(res.nextDraft, true)
+    change(res.nextDraft, true, { forceNew: true })
   }, [change, captureActiveEdges, setAct])
 
+  /* ---------- floating format bar positioning & inline slash/wikilink triggers ---------- */
   const syncSelectionState = useCallback(() => {
     const ta = taRef.current
-    if (!ta || composingRef.current) { setHasSelection(false); return }
-    setHasSelection(ta.selectionStart !== ta.selectionEnd)
+    const a = activeRef.current
+    if (!ta || !a || composingRef.current) {
+      setHasSelection(false)
+      setFormatBarPos(null)
+      return
+    }
+    const selStart = ta.selectionStart
+    const selEnd = ta.selectionEnd
+    const hasSel = selStart !== selEnd
+    setHasSelection(hasSel)
+
+    if (hasSel && a.kind !== 'code' && a.kind !== 'query') {
+      const startC = caretCoords(ta, selStart)
+      const endC = caretCoords(ta, selEnd)
+      const barW = 246
+      const barH = 34
+      const midX = startC.top === endC.top ? (startC.left + endC.left) / 2 : startC.left + 40
+      const clampedLeft = Math.max(0, Math.min(midX - barW / 2, Math.max(0, ta.clientWidth - barW)))
+      const sc = rootRef.current?.closest('.docs-center') as HTMLElement | null
+      const taRect = ta.getBoundingClientRect()
+      const scTop = sc ? sc.getBoundingClientRect().top : 0
+      const roomAbove = taRect.top + startC.top - scTop
+      const top = roomAbove < barH + 12 ? endC.top + endC.lineHeight + 7 : startC.top - barH - 7
+      setFormatBarPos({ left: Math.round(clampedLeft), top: Math.round(top) })
+    } else {
+      setFormatBarPos(null)
+    }
+
+    if (hasSel || a.kind === 'code' || a.kind === 'query') {
+      setSlashState(null)
+      setWikiState(null)
+      return
+    }
+
+    const wiki = detectWikilinkTrigger(ta.value, selStart)
+    if (wiki) {
+      const c = caretCoords(ta, wiki.start)
+      const rect = ta.getBoundingClientRect()
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1200
+      const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+      const popW = 264
+      const popH = 260
+      const x = Math.max(8, Math.min(rect.left + c.left, vw - popW - 8))
+      const rawY = rect.top + c.top + c.lineHeight + 4
+      const y = rawY + popH > vh ? Math.max(8, rect.top + c.top - popH - 4) : rawY
+      setSlashState(null)
+      setWikiState((prev) => ({ ...wiki, x, y, idx: prev && prev.query === wiki.query ? prev.idx : 0 }))
+      return
+    }
+    setWikiState(null)
+
+    if (a.kind !== 'table') {
+      const slash = detectSlashTrigger(ta.value, selStart)
+      if (slash) {
+        const c = caretCoords(ta, slash.start)
+        const rect = ta.getBoundingClientRect()
+        const vw = typeof window !== 'undefined' ? window.innerWidth : 1200
+        const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+        const popW = 224
+        const popH = 280
+        const x = Math.max(8, Math.min(rect.left + c.left, vw - popW - 8))
+        const rawY = rect.top + c.top + c.lineHeight + 4
+        const y = rawY + popH > vh ? Math.max(8, rect.top + c.top - popH - 4) : rawY
+        setSlashState((prev) => ({ ...slash, x, y, idx: prev && prev.query === slash.query ? prev.idx : 0 }))
+        return
+      }
+    }
+    setSlashState(null)
   }, [])
+
+  const slashPresets = useMemo(
+    () => (slashState ? filterSlashPresets(slashState.query, (p) => t(p.labelKey)) : []),
+    [slashState, t],
+  )
+
+  const wikiCandidates = useMemo(() => {
+    if (!wikiState) return []
+    const q = wikiState.query.trim().toLowerCase()
+    const pool = wikilinkDocs ?? []
+    const scored: { doc: WikilinkDocCandidate; score: number }[] = []
+    for (const d of pool) {
+      if (d.path === path) continue
+      const title = d.title.toLowerCase()
+      const p = d.path.toLowerCase()
+      if (!q) {
+        scored.push({ doc: d, score: 1 })
+        continue
+      }
+      if (title === q) scored.push({ doc: d, score: 100 })
+      else if (title.startsWith(q)) scored.push({ doc: d, score: 80 })
+      else if (title.includes(q)) scored.push({ doc: d, score: 60 })
+      else if (p.includes(q)) scored.push({ doc: d, score: 40 })
+    }
+    scored.sort((a, b) => b.score - a.score)
+    return scored.slice(0, 8).map((x) => x.doc)
+  }, [wikiState, wikilinkDocs, path])
+
+  const applySlashPreset = useCallback((preset: BlockInsertPreset) => {
+    const st = slashState
+    const a = activeRef.current
+    const ta = taRef.current
+    setSlashState(null)
+    if (!st || !a || !ta) return
+    const before = ta.value.slice(0, st.start)
+    const after = ta.value.slice(st.end)
+    if (!before.trim() && !after.trim()) {
+      // Replacing an otherwise empty block directly converts it into the chosen preset block.
+      edit(preset.text, preset.caret, { forceUndo: true })
+      if (activeRef.current) setAct({ ...activeRef.current, kind: preset.kind })
+      return
+    }
+    // Otherwise trim the `/query` from current block and open the preset as a new block below.
+    const cleaned = (before + after).replace(/\s+$/, '')
+    edit(cleaned, cleaned.length, { forceUndo: true })
+    const curLen = activeRef.current?.len ?? a.len
+    openNewAfter(a.from + curLen - 1, preset.text, preset.caret, preset.kind)
+  }, [slashState, edit, setAct, openNewAfter])
+
+  const applyWikilink = useCallback((target: string) => {
+    const st = wikiState
+    const ta = taRef.current
+    setWikiState(null)
+    if (!st || !ta) return
+    const before = ta.value.slice(0, st.start)
+    const after = ta.value.slice(st.end)
+    const alreadyClosed = after.startsWith(']]')
+    const insert = alreadyClosed ? `[[${target}` : `[[${target}]]`
+    const nextCaret = st.start + insert.length + (alreadyClosed ? 2 : 0)
+    edit(before + insert + after, nextCaret, { forceUndo: true })
+  }, [wikiState, edit])
 
   const applyInlineFormat = useCallback((kind: InlineFormatKind) => {
     const ta = taRef.current
     const a = activeRef.current
     if (!ta || !a) return
     const res = wrapMarkdownSelection(ta.value, ta.selectionStart, ta.selectionEnd, kind)
-    edit(res.nextValue, { start: res.nextStart, end: res.nextEnd })
+    edit(res.nextValue, { start: res.nextStart, end: res.nextEnd }, { forceUndo: true })
     setHasSelection(res.nextStart !== res.nextEnd)
   }, [edit])
 
@@ -651,27 +1144,109 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     const ta = e.currentTarget
     if (!a) return
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); flush(true); return }
-    if ((e.metaKey || e.ctrlKey) && !e.altKey && a.kind !== 'code' && a.kind !== 'query') {
+    if ((e.metaKey || e.ctrlKey) && !e.altKey) {
       const k = e.key.toLowerCase()
-      if (k === 'b' || k === 'i' || k === 'e') {
+      if (k === 'z' && !e.shiftKey && !composingRef.current) {
+        if (undoStackRef.current.canUndo()) {
+          e.preventDefault()
+          e.stopPropagation()
+          performUndo()
+          return
+        }
+      }
+      if (((k === 'z' && e.shiftKey) || (k === 'y' && e.ctrlKey && !e.metaKey)) && !composingRef.current) {
+        if (undoStackRef.current.canRedo()) {
+          e.preventDefault()
+          e.stopPropagation()
+          performRedo()
+          return
+        }
+      }
+      if (a.kind !== 'code' && a.kind !== 'query') {
+        if (k === 'b' || k === 'i' || k === 'e') {
+          e.preventDefault()
+          applyInlineFormat(k === 'b' ? 'bold' : k === 'i' ? 'italic' : 'code')
+          return
+        }
+        if (k === 'x' && e.shiftKey) {
+          e.preventDefault()
+          applyInlineFormat('strike')
+          return
+        }
+        if (k === 'k' && e.shiftKey) {
+          e.preventDefault()
+          applyInlineFormat('link')
+          return
+        }
+      }
+    }
+
+    if (composingRef.current || isImeEnterGuard({ key: e.key, isComposing: e.nativeEvent.isComposing, keyCode: e.keyCode }, lastCompEndRef.current)) return
+
+    // Inline `/` slash menu keyboard handling
+    if (slashState && slashPresets.length > 0) {
+      if (e.key === 'Escape') { e.preventDefault(); setSlashState(null); return }
+      if (e.key === 'ArrowDown') { e.preventDefault(); setSlashState((s) => (s ? { ...s, idx: (s.idx + 1) % slashPresets.length } : null)); return }
+      if (e.key === 'ArrowUp') { e.preventDefault(); setSlashState((s) => (s ? { ...s, idx: (s.idx - 1 + slashPresets.length) % slashPresets.length } : null)); return }
+      if (e.key === 'Enter' || e.key === 'Tab') {
         e.preventDefault()
-        applyInlineFormat(k === 'b' ? 'bold' : k === 'i' ? 'italic' : 'code')
+        const picked = slashPresets[Math.min(slashState.idx, slashPresets.length - 1)]
+        if (picked) applySlashPreset(picked)
+        return
+      }
+    } else if (slashState && e.key === 'Escape') {
+      e.preventDefault()
+      setSlashState(null)
+      return
+    }
+
+    // Inline `[[` wikilink autocomplete keyboard handling
+    const wikiQueryTrim = wikiState?.query.trim() ?? ''
+    const wikiShowCreate = Boolean(wikiState && wikiQueryTrim && !wikiCandidates.some((d) => d.title.toLowerCase() === wikiQueryTrim.toLowerCase() || d.path.toLowerCase() === wikiQueryTrim.toLowerCase()))
+    const wikiTotal = wikiCandidates.length + (wikiShowCreate ? 1 : 0)
+    if (wikiState && wikiTotal > 0) {
+      if (e.key === 'Escape') { e.preventDefault(); setWikiState(null); return }
+      if (e.key === 'ArrowDown') { e.preventDefault(); setWikiState((s) => (s ? { ...s, idx: (s.idx + 1) % wikiTotal } : null)); return }
+      if (e.key === 'ArrowUp') { e.preventDefault(); setWikiState((s) => (s ? { ...s, idx: (s.idx - 1 + wikiTotal) % wikiTotal } : null)); return }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault()
+        const idx = Math.min(wikiState.idx, wikiTotal - 1)
+        if (idx < wikiCandidates.length) {
+          applyWikilink(wikiCandidates[idx]!.path)
+        } else if (wikiShowCreate) {
+          applyWikilink(wikiQueryTrim)
+        }
+        return
+      }
+    } else if (wikiState && e.key === 'Escape') {
+      e.preventDefault()
+      setWikiState(null)
+      return
+    }
+
+    if (e.key === 'Escape') { e.preventDefault(); setHasSelection(false); close(); ta.blur(); return }
+
+    // Tab / Shift+Tab indents or outdents list items and code blocks instead of stealing focus
+    if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey && (a.kind === 'li' || a.kind === 'list' || a.kind === 'code')) {
+      const indented = indentBlockLines(ta.value, ta.selectionStart, ta.selectionEnd, e.shiftKey, a.kind)
+      if (indented) {
+        e.preventDefault()
+        edit(indented.nextValue, { start: indented.nextStart, end: indented.nextEnd }, { forceUndo: true })
         return
       }
     }
-    if (e.key === 'Escape') { e.preventDefault(); setHasSelection(false); close(); ta.blur(); return }
-    if (composingRef.current || isImeEnterGuard({ key: e.key, isComposing: e.nativeEvent.isComposing, keyCode: e.keyCode }, lastCompEndRef.current)) return
+
     const v = ta.value, s = ta.selectionStart, en = ta.selectionEnd
     const collapsed = s === en
     const prevUnit = () => [...units].reverse().find((u) => u.to < a.from)
     const nextUnit = () => units.find((u) => u.from >= a.from + a.origLen)
-    if (e.key === 'Enter' && !e.shiftKey && collapsed) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && collapsed) {
       if (a.kind === 'li' && a.len === 1) {
         e.preventDefault()
         const r = splitListItem(v, s)
         if ('end' in r) {
           activeRef.current = { ...activeRef.current!, tails: [''] }
-          edit(r.end, r.end.length)
+          edit(r.end, r.end.length, { forceUndo: true })
           setAct({ ...activeRef.current!, kind: 'p', tails: [''] })
           return
         }
@@ -679,14 +1254,17 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
           const ls = draftRef.current.split('\n')
           ls.splice(a.from, 0, r.above)
           setAct(null); setDraft(ls.join('\n'))
+          recordUndo({ forceNew: true, activeFrom: a.from, kind: 'li', caret: r.above.length })
           open(a.from, a.from, 'li', r.above.length, { at: a.from, n: 1 })
           return
         }
-        edit(r.current)
+        edit(r.current, undefined, { skipUndo: true })
         const ls = draftRef.current.split('\n')
         const at = a.from + 1
         ls.splice(at, 0, r.next)
-        setDraft(ls.join('\n')); schedule()
+        setDraft(ls.join('\n'))
+        recordUndo({ forceNew: true, activeFrom: at, kind: 'li', caret: r.nextCaret })
+        schedule()
         open(at, at, 'li', r.nextCaret, { at, n: 1 })
         return
       }
@@ -694,7 +1272,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
         e.preventDefault()
         const rest = v.slice(s)
         const head = v.slice(0, s).replace(/\s+$/, '')
-        edit(head)
+        edit(head, undefined, { forceUndo: true })
         if (a.kind === 'h1') {
           flush(true)
           const committed = head.replace(/^#\s*/, '').trim()
@@ -704,30 +1282,86 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
         openNewAfter(a.from + curLen - 1, rest.replace(/^\s+/, ''))
         return
       }
+      if (a.kind === 'p') {
+        e.preventDefault()
+        const head = v.slice(0, s).replace(/\s+$/, '')
+        const rest = v.slice(s).replace(/^\s+/, '')
+        edit(head, undefined, { forceUndo: true })
+        if (activeRef.current?.created) {
+          setAct({ ...activeRef.current, created: undefined })
+        }
+        const curLen = activeRef.current?.len ?? a.len
+        openNewAfter(a.from + curLen - 1, rest, 0, 'p')
+        return
+      }
     }
     const edge = (which: 'first' | 'last') => {
       const cs = getComputedStyle(ta), lh = parseFloat(cs.lineHeight) || 24, y = caretTop(ta)
       return which === 'first' ? y < parseFloat(cs.paddingTop) + lh * 0.5 : y + lh * 1.5 > ta.scrollHeight - parseFloat(cs.paddingBottom)
     }
-    if (e.key === 'ArrowUp' && collapsed && edge('first')) {
+    if (e.key === 'ArrowUp' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && collapsed && edge('first')) {
       const u = prevUnit(); if (!u) return
       e.preventDefault(); const { at, shift } = close(); open(u.from >= at ? u.from + shift : u.from, u.to >= at ? u.to + shift : u.to, u.kind, 'end'); return
     }
-    if (e.key === 'ArrowDown' && collapsed && edge('last')) {
+    if (e.key === 'ArrowDown' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && collapsed && edge('last')) {
       const u = nextUnit(); if (!u) return
       e.preventDefault(); const { at, shift } = close(); open(u.from >= at ? u.from + shift : u.from, u.to >= at ? u.to + shift : u.to, u.kind, 0); return
     }
-    if (e.key === 'Backspace' && collapsed && s === 0 && v === '') {
-      const u = prevUnit(); if (!u) return
-      e.preventDefault()
-      if (a.created) { const { at, shift } = close(); open(u.from >= at ? u.from + shift : u.from, u.to >= at ? u.to + shift : u.to, u.kind, 'end'); return }
-      const ls = draftRef.current.split('\n')
-      let from = a.from, n = a.len
-      while (from > u.to + 1 && ls[from - 1] === '') { from--; n++ }
-      ls.splice(from, n)
-      setAct(null)
-      change(ls.join('\n'))
-      open(u.from, u.to, u.kind, 'end')
+    if (e.key === 'Backspace' && !e.metaKey && !e.ctrlKey && !e.altKey && collapsed && s === 0) {
+      if (v === '') {
+        const u = prevUnit(); if (!u) return
+        e.preventDefault()
+        if (a.created) { const { at, shift } = close(); open(u.from >= at ? u.from + shift : u.from, u.to >= at ? u.to + shift : u.to, u.kind, 'end'); return }
+        const ls = draftRef.current.split('\n')
+        let from = a.from, n = a.len
+        while (from > u.to + 1 && ls[from - 1] === '') { from--; n++ }
+        ls.splice(from, n)
+        setAct(null)
+        change(ls.join('\n'), false, { forceNew: true })
+        open(u.from, u.to, u.kind, 'end')
+        return
+      }
+      // Non-empty block at caret 0: first strip Markdown prefix (`## `, `> `, `- [ ] `, `- `), else merge plain paragraph into previous block.
+      if (a.kind !== 'p' && a.kind !== 'code' && a.kind !== 'query' && a.kind !== 'table' && a.len === 1) {
+        const stripped = stripBlockPrefix(v)
+        if (stripped) {
+          e.preventDefault()
+          if (a.kind === 'li') activeRef.current = { ...activeRef.current!, tails: [''] }
+          edit(stripped.stripped, 0, { forceUndo: true })
+          setAct({ ...activeRef.current!, kind: 'p', ...(a.kind === 'li' ? { tails: [''] } : {}) })
+          return
+        }
+      }
+      if (a.kind === 'p') {
+        const u = prevUnit()
+        if (u && (u.kind === 'p' || u.kind === 'li' || u.kind === 'quote' || /^h[1-6]$/.test(u.kind))) {
+          e.preventDefault()
+          const ls = draftRef.current.split('\n')
+          const prevRaw = ls[u.to] ?? ''
+          const prevHasCr = prevRaw.endsWith('\r')
+          const prevClean = prevHasCr ? prevRaw.slice(0, -1) : prevRaw
+          const prevParts = HIDES.has(u.kind) ? splitHidden(prevClean) : { text: prevClean, tail: '' }
+          const curFirst = a.lines[0] ?? ''
+          const curRest = a.lines.slice(1)
+          const joinOffset = prevParts.text.length
+          const mergedPrevLine = joinHidden(prevParts.text + curFirst, prevParts.tail)
+          ls[u.to] = prevHasCr ? mergedPrevLine + '\r' : mergedPrevLine
+          let delFrom = a.from
+          let delLen = a.len
+          while (delFrom > u.to + 1 && ls[delFrom - 1] === '') { delFrom--; delLen++ }
+          ls.splice(delFrom, delLen, ...curRest)
+          const newEnd = u.to + curRest.length
+          activeEdgesRef.current = null
+          setAct(null)
+          setDraft(ls.join('\n'))
+          recordUndo({ forceNew: true, activeFrom: u.from, kind: u.kind, caret: joinOffset })
+          schedule()
+          // Compute caret offset within full merged unit `u`
+          const prevVisBeforeLast = ls.slice(u.from, u.to).map((l) => (HIDES.has(u.kind) ? splitHidden(l.replace(/\r$/, '')).text : l.replace(/\r$/, ''))).join('\n')
+          const caretInMerged = (prevVisBeforeLast ? prevVisBeforeLast.length + 1 : 0) + joinOffset
+          open(u.from, newEnd, u.kind, caretInMerged)
+        }
+      }
     }
   }
 
@@ -768,6 +1402,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
   const onBlur = () => {
     // window switches keep focus on the textarea; only a real move elsewhere closes the editor
     setTimeout(() => {
+      if (pointerDownRef.current) return
       if (taRef.current && document.activeElement !== taRef.current) {
         setHasSelection(false)
         close()
@@ -783,6 +1418,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
       pendingCompFlushRef.current = false
       schedule()
     }
+    syncSelectionState()
   }
 
   /* ---------- render ---------- */
@@ -794,6 +1430,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
       : t(`docs.live.${shown}`)
   const statusTone: 'ok' | 'busy' | 'warn' = shown === 'invalid' || shown === 'conflict' || shown === 'unsynced' ? 'warn' : shown === 'uploading' || shown === 'pending' || shown === 'syncing' ? 'busy' : 'ok'
   const statusIcon = statusTone === 'warn' ? <AlertTriangle size={12} aria-hidden /> : statusTone === 'busy' ? <Loader2 size={12} className="spin" aria-hidden /> : <Check size={12} aria-hidden />
+  const canOpenConflictAction = shown === 'unsynced' || shown === 'conflict'
   const onStatusChangeRef = useRef(onStatusChange)
   onStatusChangeRef.current = onStatusChange
   useEffect(() => {
@@ -804,13 +1441,94 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
       shown,
       text: statusText,
       tone: statusTone,
-      ...(shown === 'unsynced' ? { onAction: () => { void docSync.reopenConflicts() } } : {}),
+      ...(canOpenConflictAction ? { onAction: () => { void docSync.reopenConflicts() } } : {}),
     })
-  }, [readOnly, shown, statusText, statusTone])
+  }, [readOnly, shown, statusText, statusTone, canOpenConflictAction])
   useEffect(() => () => { onStatusChangeRef.current?.(null) }, [])
-  const statusEl = !readOnly && !hideInlineStatus && (shown === 'unsynced'
-    ? <button type="button" className="docs-live-status is-warn" data-status={shown} onClick={() => { void docSync.reopenConflicts() }}>{statusIcon}<span>{statusText}</span></button>
+  const statusEl = !readOnly && !hideInlineStatus && (canOpenConflictAction
+    ? <button type="button" className="docs-live-status is-warn is-clickable" data-status={shown} title={t('docs.live.conflictHint')} onClick={() => { void docSync.reopenConflicts() }}>{statusIcon}<span>{statusText}</span></button>
     : <div className={cx('docs-live-status', `is-${statusTone}`)} role="status" aria-live="polite" data-status={shown}>{statusIcon}<span>{statusText}</span></div>)
+
+  const findBarEl = findOpen && (
+    <div className="docs-findbar" role="region" aria-label={t('docs.find.label')} data-testid="docs-find-bar">
+      <div className="docs-findbar-row">
+        {!readOnly && (
+          <button
+            type="button"
+            className={cx('docs-find-btn', replaceOpen && 'is-on')}
+            aria-label={t('docs.find.toggleReplace')}
+            title={t('docs.find.toggleReplace')}
+            onClick={() => setReplaceOpen((v) => !v)}
+          >
+            <Replace size={13} aria-hidden />
+          </button>
+        )}
+        <div className="docs-find-inp-wrap">
+          <Search size={13} className="docs-find-ic" aria-hidden />
+          <input
+            ref={findInputRef}
+            type="text"
+            className="docs-find-inp"
+            value={findQuery}
+            placeholder={t('docs.find.placeholder')}
+            aria-label={t('docs.find.placeholder')}
+            onChange={(e) => { setFindQuery(e.target.value); setFindIdx(0) }}
+            onCompositionStart={(e) => findImeRef.current.onCompositionStart(e.currentTarget)}
+            onCompositionEnd={() => findImeRef.current.onCompositionEnd()}
+            onKeyDown={(e) => {
+              if (findImeRef.current.shouldIgnore(e)) return
+              if (e.key === 'Escape') { e.preventDefault(); setFindOpen(false); return }
+              if (e.key === 'Enter') { e.preventDefault(); stepFind(e.shiftKey ? -1 : 1) }
+            }}
+          />
+          <span className="docs-find-count" aria-live="polite">
+            {findQuery ? (findMatches.length > 0 ? `${safeFindIdx + 1}/${findMatches.length}` : t('docs.find.noMatches')) : ''}
+          </span>
+        </div>
+        <button
+          type="button"
+          className={cx('docs-find-btn', findCase && 'is-on')}
+          aria-pressed={findCase}
+          title={t('docs.find.caseSensitive')}
+          onClick={() => setFindCase((c) => !c)}
+        >
+          Aa
+        </button>
+        <button type="button" className="docs-find-btn" disabled={findMatches.length === 0} title={t('docs.find.prev')} aria-label={t('docs.find.prev')} onClick={() => stepFind(-1)}>
+          <ChevronUp size={14} aria-hidden />
+        </button>
+        <button type="button" className="docs-find-btn" disabled={findMatches.length === 0} title={t('docs.find.next')} aria-label={t('docs.find.next')} onClick={() => stepFind(1)}>
+          <ChevronDown size={14} aria-hidden />
+        </button>
+        <button type="button" className="docs-find-btn" title={t('common.close')} aria-label={t('common.close')} onClick={() => setFindOpen(false)}>
+          <X size={14} aria-hidden />
+        </button>
+      </div>
+      {replaceOpen && !readOnly && (
+        <div className="docs-findbar-row is-replace">
+          <input
+            type="text"
+            className="docs-find-inp is-repl"
+            value={replaceValue}
+            placeholder={t('docs.find.replacePlaceholder')}
+            aria-label={t('docs.find.replacePlaceholder')}
+            onChange={(e) => setReplaceValue(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') { e.preventDefault(); setFindOpen(false) }
+              else if (e.key === 'Enter') { e.preventDefault(); applyReplaceCurrent() }
+            }}
+          />
+          <button type="button" className="docs-find-act" disabled={findMatches.length === 0} onClick={applyReplaceCurrent}>
+            {t('docs.find.replace')}
+          </button>
+          <button type="button" className="docs-find-act" disabled={findMatches.length === 0} onClick={applyReplaceAll}>
+            {t('docs.find.replaceAll')}
+          </button>
+        </div>
+      )}
+    </div>
+  )
+
   const issueList = status === 'invalid' && issues.length > 0 && (
     <ol className="docs-live-issues" aria-label={t('docs.err.head', { n: issues.length })}>
       {issues.map((i, k) => (
@@ -866,6 +1584,40 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     )
   })()
 
+  const touchInsertPreset = useCallback((kind: 'h2' | 'bullet' | 'todo' | 'wikilink' | 'code' | 'quote') => {
+    if (readOnly) return
+    const a = activeRef.current
+    const ta = taRef.current
+    if (kind === 'wikilink') {
+      if (a && ta) {
+        const startPos = ta.selectionStart
+        const endPos = ta.selectionEnd
+        const next = ta.value.slice(0, startPos) + '[[' + ta.value.slice(endPos)
+        edit(next, startPos + 2, { forceUndo: true })
+        requestAnimationFrame(syncSelectionState)
+        return
+      }
+      const ls = draftRef.current.split('\n')
+      let last = ls.length - 1
+      while (last >= start && !ls[last]!.trim()) last--
+      openNewAfter(Math.max(last, start - 1), '[[', 2, 'p')
+      requestAnimationFrame(syncSelectionState)
+      return
+    }
+    const preset = BLOCK_INSERT_PRESETS.find((p) => p.id === kind)
+    if (!preset) return
+    if (a) {
+      const insertAfter = a.from + a.len - 1
+      close()
+      openNewAfter(insertAfter, preset.text, preset.caret, preset.kind)
+      return
+    }
+    const ls = draftRef.current.split('\n')
+    let last = ls.length - 1
+    while (last >= start && !ls[last]!.trim()) last--
+    openNewAfter(Math.max(last, start - 1), preset.text, preset.caret, preset.kind)
+  }, [readOnly, edit, syncSelectionState, start, openNewAfter, close])
+
   const hooks = useMemo(() => (readOnly ? undefined : { onToggleTask: toggleTask, onOpenBlockMenu: openBlockMenuAt }), [readOnly, toggleTask, openBlockMenuAt])
 
   if (source && !readOnly) {
@@ -877,11 +1629,12 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
         onDragLeave={onDragLeaveImages}
         onDrop={onDropImages}
       >
+        {findBarEl}
         {statusEl}
         {warningBanner}
         {issueList}
         <textarea ref={taRef} className="docs-live-src" value={crlfRef.current ? draft.replace(/\r\n/g, '\n') : draft} spellCheck={false} aria-label={t('docs.ed.label')}
-          onChange={(e) => { const v = crlfRef.current ? e.target.value.replace(/\r?\n/g, '\r\n') : e.target.value; change(v); requestAnimationFrame(autosize) }}
+          onChange={(e) => { const v = crlfRef.current ? e.target.value.replace(/\r?\n/g, '\r\n') : e.target.value; change(v, false, { forceNew: false, coalesceKey: 'source' }); requestAnimationFrame(autosize) }}
           onCompositionStart={onCompositionStart}
           onCompositionEnd={onCompositionEnd}
           onPaste={onPasteImages}
@@ -889,7 +1642,47 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
           onBlur={() => flush(true)}
           onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); flush(true) } }}
           onSelect={ensureVisible} />
-        {kb > 0 && <div style={{ height: kb }} aria-hidden />}
+        {!readOnly && (
+        <div
+          className="docs-touch-insert-bar"
+          role="toolbar"
+          aria-label={t('docs.touch.insertBar')}
+          data-testid="docs-touch-insert-bar"
+          onMouseDown={(e) => e.preventDefault()}
+        >
+          <button type="button" className="docs-touch-insert-btn" onClick={() => touchInsertPreset('h2')}>
+            <Heading2 size={14} aria-hidden />
+            <span>{t('docs.touch.h2')}</span>
+          </button>
+          <button type="button" className="docs-touch-insert-btn" onClick={() => touchInsertPreset('bullet')}>
+            <List size={14} aria-hidden />
+            <span>{t('docs.touch.bullet')}</span>
+          </button>
+          <button type="button" className="docs-touch-insert-btn" onClick={() => touchInsertPreset('todo')}>
+            <ListTodo size={14} aria-hidden />
+            <span>{t('docs.touch.todo')}</span>
+          </button>
+          <button type="button" className="docs-touch-insert-btn" onClick={() => touchInsertPreset('wikilink')}>
+            <Link2 size={14} aria-hidden />
+            <span>{t('docs.touch.wikilink')}</span>
+          </button>
+          <button type="button" className="docs-touch-insert-btn" onClick={() => touchInsertPreset('code')}>
+            <Code2 size={14} aria-hidden />
+            <span>{t('docs.touch.code')}</span>
+          </button>
+          <button type="button" className="docs-touch-insert-btn" onClick={() => touchInsertPreset('quote')}>
+            <Quote size={14} aria-hidden />
+            <span>{t('docs.touch.quote')}</span>
+          </button>
+          {onPickImage && (
+            <button type="button" className="docs-touch-insert-btn" onClick={onPickImage}>
+              <ImagePlus size={14} aria-hidden />
+              <span>{t('docs.touch.image')}</span>
+            </button>
+          )}
+        </div>
+      )}
+      {kb > 0 && <div style={{ height: kb }} aria-hidden />}
       </div>
     )
   }
@@ -905,6 +1698,9 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     </div>
   ) : null
 
+  const wikiQueryTrim = wikiState?.query.trim() ?? ''
+  const wikiShowCreate = Boolean(wikiState && wikiQueryTrim && !wikiCandidates.some((d) => d.title.toLowerCase() === wikiQueryTrim.toLowerCase() || d.path.toLowerCase() === wikiQueryTrim.toLowerCase()))
+
   return (
     <div
       className={cx('docs-live', active && 'is-editing', readOnly && 'is-readonly', imgDragOver && 'is-img-drop')}
@@ -914,10 +1710,11 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
       onDragLeave={onDragLeaveImages}
       onDrop={onDropImages}
     >
+      {findBarEl}
       {statusEl}
       {warningBanner}
       {issueList}
-      <div className="docs-md" onMouseDown={onMouseDown}>
+      <div className="docs-md" onMouseDown={onMouseDown} onMouseUp={onMouseUp}>
         {leadPreIsH1 ? (
           <>
             <MdBlocks blocks={pre.slice(0, 1)} ctx={ctx} live={hooks} />
@@ -938,19 +1735,26 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
                 role="toolbar"
                 aria-label={t('docs.fmt.bar')}
                 data-testid="docs-format-bar"
+                style={formatBarPos ? { left: formatBarPos.left, top: formatBarPos.top, bottom: 'auto' } : undefined}
                 onMouseDown={(e) => { e.preventDefault(); e.stopPropagation() }}
               >
-                <button type="button" className="docs-fmt-btn" title={t('docs.fmt.bold')} aria-label={t('docs.fmt.bold')} onClick={() => applyInlineFormat('bold')}>
+                <button type="button" className="docs-fmt-btn" title={adaptShortcutText(t('docs.fmt.bold'))} aria-label={adaptShortcutText(t('docs.fmt.bold'))} onClick={() => applyInlineFormat('bold')}>
                   <Bold size={13} aria-hidden />
                 </button>
-                <button type="button" className="docs-fmt-btn" title={t('docs.fmt.italic')} aria-label={t('docs.fmt.italic')} onClick={() => applyInlineFormat('italic')}>
+                <button type="button" className="docs-fmt-btn" title={adaptShortcutText(t('docs.fmt.italic'))} aria-label={adaptShortcutText(t('docs.fmt.italic'))} onClick={() => applyInlineFormat('italic')}>
                   <Italic size={13} aria-hidden />
                 </button>
-                <button type="button" className="docs-fmt-btn" title={t('docs.fmt.code')} aria-label={t('docs.fmt.code')} onClick={() => applyInlineFormat('code')}>
+                <button type="button" className="docs-fmt-btn" title={adaptShortcutText(t('docs.fmt.strike'))} aria-label={adaptShortcutText(t('docs.fmt.strike'))} onClick={() => applyInlineFormat('strike')}>
+                  <Strikethrough size={13} aria-hidden />
+                </button>
+                <button type="button" className="docs-fmt-btn" title={adaptShortcutText(t('docs.fmt.code'))} aria-label={adaptShortcutText(t('docs.fmt.code'))} onClick={() => applyInlineFormat('code')}>
                   <Code2 size={13} aria-hidden />
                 </button>
                 <span className="docs-fmt-sep" aria-hidden />
-                <button type="button" className="docs-fmt-btn is-link" title={t('docs.fmt.wikilink')} aria-label={t('docs.fmt.wikilink')} onClick={() => applyInlineFormat('wikilink')}>
+                <button type="button" className="docs-fmt-btn" title={adaptShortcutText(t('docs.fmt.link'))} aria-label={adaptShortcutText(t('docs.fmt.link'))} onClick={() => applyInlineFormat('link')}>
+                  <ExternalLink size={13} aria-hidden />
+                </button>
+                <button type="button" className="docs-fmt-btn is-link" title={adaptShortcutText(t('docs.fmt.wikilink'))} aria-label={adaptShortcutText(t('docs.fmt.wikilink'))} onClick={() => applyInlineFormat('wikilink')}>
                   <Link2 size={13} aria-hidden />
                   <span>[[…]]</span>
                 </button>
@@ -958,8 +1762,11 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
             )}
             <textarea ref={taRef} className={cx('docs-live-ta', `k-${active.kind}`)} value={active.lines.join('\n')} rows={1} spellCheck={false}
               aria-label={t('docs.live.blockLabel')} autoCapitalize="sentences"
-              onChange={(e) => edit(e.target.value)} onKeyDown={onKeyDown} onBlur={onBlur}
-              onCompositionStart={onCompositionStart} onCompositionEnd={onCompositionEnd}
+              onChange={(e) => { edit(e.target.value); requestAnimationFrame(syncSelectionState) }}
+              onKeyDown={onKeyDown}
+              onBlur={onBlur}
+              onCompositionStart={onCompositionStart}
+              onCompositionEnd={onCompositionEnd}
               onSelect={() => { ensureVisible(); syncSelectionState() }}
               onMouseUp={syncSelectionState}
               onKeyUp={syncSelectionState}
@@ -1000,6 +1807,131 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
           ))}
         </div>,
         document.body,
+      )}
+      {slashState && typeof document !== 'undefined' && createPortal(
+        <div
+          className="docs-block-menu docs-slash-menu"
+          role="listbox"
+          aria-label={t('docs.slash.title')}
+          data-testid="docs-slash-menu"
+          style={{ left: slashState.x, top: slashState.y }}
+          onMouseDown={(e) => { e.preventDefault(); e.stopPropagation() }}
+        >
+          <div className="docs-block-menu-h">{t('docs.slash.title')}</div>
+          {slashPresets.length === 0 ? (
+            <div className="docs-slash-empty">{t('docs.slash.empty')}</div>
+          ) : (
+            slashPresets.map((preset, i) => {
+              const isAct = i === Math.min(slashState.idx, slashPresets.length - 1)
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  role="option"
+                  aria-selected={isAct}
+                  className={cx('docs-block-menu-item', isAct && 'is-active')}
+                  onMouseEnter={() => setSlashState((s) => (s ? { ...s, idx: i } : null))}
+                  onClick={() => applySlashPreset(preset)}
+                >
+                  <span>{t(preset.labelKey)}</span>
+                  <kbd>{preset.shortcut}</kbd>
+                </button>
+              )
+            })
+          )}
+        </div>,
+        document.body,
+      )}
+      {wikiState && typeof document !== 'undefined' && createPortal(
+        <div
+          className="docs-block-menu docs-wiki-menu"
+          role="listbox"
+          aria-label={t('docs.wikilink.title')}
+          data-testid="docs-wikilink-menu"
+          style={{ left: wikiState.x, top: wikiState.y }}
+          onMouseDown={(e) => { e.preventDefault(); e.stopPropagation() }}
+        >
+          <div className="docs-block-menu-h">{t('docs.wikilink.title')}</div>
+          {wikiCandidates.map((doc, i) => {
+            const isAct = i === wikiState.idx
+            return (
+              <button
+                key={doc.path}
+                type="button"
+                role="option"
+                aria-selected={isAct}
+                className={cx('docs-block-menu-item is-wiki', isAct && 'is-active')}
+                onMouseEnter={() => setWikiState((s) => (s ? { ...s, idx: i } : null))}
+                onClick={() => applyWikilink(doc.path)}
+              >
+                <span className="docs-wiki-item-main">
+                  <FileText size={13} aria-hidden />
+                  <span className="clamp-1">{doc.title}</span>
+                </span>
+                <span className="docs-wiki-item-path clamp-1">{doc.crumb || doc.path}</span>
+              </button>
+            )
+          })}
+          {wikiShowCreate && (
+            <button
+              type="button"
+              role="option"
+              aria-selected={wikiState.idx === wikiCandidates.length}
+              className={cx('docs-block-menu-item is-wiki is-create', wikiState.idx === wikiCandidates.length && 'is-active')}
+              onMouseEnter={() => setWikiState((s) => (s ? { ...s, idx: wikiCandidates.length } : null))}
+              onClick={() => applyWikilink(wikiQueryTrim)}
+            >
+              <span className="docs-wiki-item-main">
+                <Plus size={13} aria-hidden />
+                <span className="clamp-1">{t('docs.wikilink.create', { title: wikiQueryTrim })}</span>
+              </span>
+            </button>
+          )}
+          {wikiCandidates.length === 0 && !wikiShowCreate && (
+            <div className="docs-slash-empty">{t('docs.wikilink.empty')}</div>
+          )}
+        </div>,
+        document.body,
+      )}
+      {!readOnly && (
+        <div
+          className="docs-touch-insert-bar"
+          role="toolbar"
+          aria-label={t('docs.touch.insertBar')}
+          data-testid="docs-touch-insert-bar"
+          onMouseDown={(e) => e.preventDefault()}
+        >
+          <button type="button" className="docs-touch-insert-btn" onClick={() => touchInsertPreset('h2')}>
+            <Heading2 size={14} aria-hidden />
+            <span>{t('docs.touch.h2')}</span>
+          </button>
+          <button type="button" className="docs-touch-insert-btn" onClick={() => touchInsertPreset('bullet')}>
+            <List size={14} aria-hidden />
+            <span>{t('docs.touch.bullet')}</span>
+          </button>
+          <button type="button" className="docs-touch-insert-btn" onClick={() => touchInsertPreset('todo')}>
+            <ListTodo size={14} aria-hidden />
+            <span>{t('docs.touch.todo')}</span>
+          </button>
+          <button type="button" className="docs-touch-insert-btn" onClick={() => touchInsertPreset('wikilink')}>
+            <Link2 size={14} aria-hidden />
+            <span>{t('docs.touch.wikilink')}</span>
+          </button>
+          <button type="button" className="docs-touch-insert-btn" onClick={() => touchInsertPreset('code')}>
+            <Code2 size={14} aria-hidden />
+            <span>{t('docs.touch.code')}</span>
+          </button>
+          <button type="button" className="docs-touch-insert-btn" onClick={() => touchInsertPreset('quote')}>
+            <Quote size={14} aria-hidden />
+            <span>{t('docs.touch.quote')}</span>
+          </button>
+          {onPickImage && (
+            <button type="button" className="docs-touch-insert-btn" onClick={onPickImage}>
+              <ImagePlus size={14} aria-hidden />
+              <span>{t('docs.touch.image')}</span>
+            </button>
+          )}
+        </div>
       )}
       {kb > 0 && <div style={{ height: kb }} aria-hidden />}
     </div>

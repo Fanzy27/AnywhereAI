@@ -52,7 +52,7 @@ export function MonitorCard(): ReactElement {
           <p style={{ margin: 0 }}>{t(m.enabled ? 'sources.monitor.notConfigured' : 'sources.monitor.disabled')}</p>
           {!m.configured && (
             <div>
-              <Button size="sm" variant="secondary" onClick={() => { window.location.hash = '#/settings/agents' }}>
+              <Button size="sm" variant="secondary" onClick={() => { window.location.hash = '#/settings/agents?tab=model' }}>
                 {t('live.monitor.configureAgent')}
               </Button>
             </div>

@@ -342,7 +342,14 @@ export function useNotificationPush(opts: NotificationPushOptions = {}): number 
           if (n.kind === 'acceptance_stale' && ref.startsWith('#/inbox/')) {
             tags.push(`acc:${ref.slice('#/inbox/'.length)}`)
           }
-          void notifyNow(title, body, { hash, key, tags })
+          const category = n.kind === 'daily_report' || n.kind === 'weekly_report' || n.kind === 'monthly_report' || n.kind === 'brief'
+            ? 'reports'
+            : n.kind === 'approval_waiting' || n.kind === 'calendar_conflict'
+              ? 'approval'
+              : (typeof n.priority === 'number' && n.priority >= 2)
+                ? 'urgent'
+                : 'proactive'
+          void notifyNow(title, body, { hash, key, tags, category })
         }
       } catch { /* offline / hub gone: keep the last good unread count and retry next tick */ } finally {
         inFlight = false

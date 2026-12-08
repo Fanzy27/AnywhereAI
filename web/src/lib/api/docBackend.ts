@@ -13,7 +13,7 @@ export type AgentAccess = 'open' | 'read' | 'none'
 export interface DocIssue { code: string; line: number; params: Record<string, string | number>; expected: string; fix: string }
 export interface PathIssues { path: string; issues: DocIssue[] }
 export interface PathWarnings { path: string; warnings: DocIssue[] }
-export interface RemoteDoc { path: string; revision: number; body: string; lang: 'zh' | 'en'; updatedAt: number }
+export interface RemoteDoc { path: string; revision: number; body: string; lang: 'zh' | 'en'; updatedAt: number; session?: string }
 export type CommitOutcome =
   | { ok: true; changesetId: string; revisions: { path: string; revision: number }[]; warnings?: PathWarnings[]; local?: boolean }
   | { ok: false; code: string; issues: PathIssues[]; approvalPaths?: string[]; message?: string }
@@ -24,6 +24,7 @@ export interface DocSearchHit {
   revision: number
   lang: string
   rank: number
+  line?: number
   score?: number
   ftsRank?: number
   vectorScore?: number
@@ -147,7 +148,7 @@ export interface CommitRequest { path: string; body: string | null; baseRevision
 export interface DocBackend {
   readonly kind: 'local' | 'http'
   list(): Promise<{ path: string; revision: number; lang: 'zh' | 'en'; updatedAt: number; session?: string }[]>
-  get(path: string): Promise<RemoteDoc | null>
+  get(path: string, opts?: { revision?: number }): Promise<RemoteDoc | null>
   commit(req: CommitRequest): Promise<CommitOutcome>
   revert(changesetId: string): Promise<{ ok: true; changesetId: string } | { ok: false; code: string; message: string; paths?: string[] }>
   /** Mint a one-time approval token for exactly these (path, body) pairs (system/home, system/nav, …). */
@@ -275,6 +276,7 @@ export function parseSearchResponse(raw: unknown): DocSearchResponse {
       revision: num(item.revision) ?? 1,
       lang: str(item.lang) ?? 'zh',
       rank: num(item.rank) ?? 0,
+      ...(num(item.line) !== undefined && (num(item.line) ?? 0) >= 1 ? { line: Math.floor(num(item.line)!) } : {}),
       ...(num(item.score) !== undefined ? { score: num(item.score) } : {}),
       ...(num(item.ftsRank) !== undefined ? { ftsRank: num(item.ftsRank) } : {}),
       ...(num(item.vectorScore) !== undefined ? { vectorScore: num(item.vectorScore) } : {}),
@@ -515,11 +517,19 @@ export function createHttpBackend(client: HubClient): DocBackend {
       }
       return out
     },
-    async get(path) {
+    async get(path, opts) {
       try {
         const encoded = path.split('/').map((s) => encodeURIComponent(s)).join('/')
-        const r = await client.get<{ doc: { path: string; revision: number; body: string; lang: 'zh' | 'en'; updated_at: number } }>(`/api/v1/docs/${encoded}`)
-        return { path: r.doc.path, revision: r.doc.revision, body: r.doc.body, lang: r.doc.lang, updatedAt: r.doc.updated_at }
+        const query = opts?.revision !== undefined ? { revision: opts.revision } : undefined
+        const r = await client.get<{ doc: { path: string; revision: number; body: string; lang: 'zh' | 'en'; updated_at: number; session?: string } }>(`/api/v1/docs/${encoded}`, query ? { query } : undefined)
+        return {
+          path: r.doc.path,
+          revision: r.doc.revision,
+          body: r.doc.body,
+          lang: r.doc.lang,
+          updatedAt: r.doc.updated_at,
+          ...(typeof r.doc.session === 'string' && r.doc.session ? { session: r.doc.session } : {}),
+        }
       } catch (e) { if (e instanceof ApiError && (e.code === 'E_NOT_FOUND' || e.code === 'E_DOC_NOT_FOUND')) return null; throw e }
     },
     async commit(req) {

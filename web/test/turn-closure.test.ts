@@ -167,3 +167,65 @@ test('OrcaTranscript renders explicit closure footer for 0-summary finished turn
   assert.match(reconciledHtml, /本轮已异常中断（未收到收尾回复），状态已与设备同步/)
   assert.ok(!reconciledHtml.includes('>已停止<'), 'redundant generic stopped notice must collapse when E_SESSION_RECONCILED follows')
 })
+
+test('OrcaTranscript collapses generic stopped notice across hidden nodes and renders Bot kickoff vs reconciled turns cleanly', async () => {
+  const mod = await loadInlineTsx<{
+    renderBotCases: () => { botNormalHtml: string; botReconciledHiddenHtml: string }
+  }>(`
+    import React from 'react'
+    import { renderToStaticMarkup } from 'react-dom/server'
+    import { foldEvents } from './src/lib/agentEvents.ts'
+    import { OrcaTranscript } from './src/features/orca-chat/OrcaTranscript.tsx'
+    import { StoreProvider } from './src/lib/store'
+    import { I18nProvider } from './src/lib/i18n'
+
+    const botProps = {
+      running: false,
+      chiefSession: true,
+      loading: false,
+      empty: null,
+      canResult: false,
+      onResult: () => {},
+      go: () => {},
+    }
+
+    export function renderBotCases() {
+      const t0 = 1796058000000
+
+      // Normal completed Project Bot kickoff turn (1 reasoning step, 2s, normal closing reply)
+      const botNormalTx = foldEvents([
+        { t: 'turn.start', turn: 1, at: t0, seq: 1 },
+        { t: 'thought.delta', id: '1:a1', text: '整理 opsd-shift 项目配置。', at: t0 + 400, seq: 2 },
+        { t: 'text.delta', id: '1:a1', text: '项目管家已就位，当前一切就绪，等你直接交代任务。', at: t0 + 1800, seq: 3 },
+        { t: 'turn.end', turn: 1, reason: 'done', at: t0 + 2000, seq: 4 },
+      ])
+
+      // Truly interrupted Bot turn with a hidden non-goal info node sitting between turn.end(cancelled) and E_SESSION_RECONCILED
+      const botReconciledHiddenTx = foldEvents([
+        { t: 'turn.start', turn: 1, at: t0, seq: 1 },
+        { t: 'thought.delta', id: '1:a1', text: '检查仓库状态。', at: t0 + 400, seq: 2 },
+        { t: 'turn.end', turn: 1, reason: 'cancelled', at: t0 + 2000, seq: 3 },
+        { t: 'info', model: 'deepseek-chat', at: t0 + 2000, seq: 4 },
+        { t: 'notice', id: 'n_rec', tone: 'warn', code: 'E_SESSION_RECONCILED', text: 'no_active_runtime', at: t0 + 2000, seq: 5 },
+      ])
+
+      return {
+        botNormalHtml: renderToStaticMarkup(<StoreProvider><I18nProvider lang="zh"><OrcaTranscript {...botProps} nodes={botNormalTx.nodes} turns={botNormalTx.turns} /></I18nProvider></StoreProvider>),
+        botReconciledHiddenHtml: renderToStaticMarkup(<StoreProvider><I18nProvider lang="zh"><OrcaTranscript {...botProps} nodes={botReconciledHiddenTx.nodes} turns={botReconciledHiddenTx.turns} /></I18nProvider></StoreProvider>),
+      }
+    }
+  `)
+
+  const { botNormalHtml, botReconciledHiddenHtml } = mod.renderBotCases()
+
+  // Normal completed kickoff turn: shows 1 step / 2s and reply, with ZERO stopped/reconciled markers
+  assert.match(botNormalHtml, /完成了 1 个步骤/)
+  assert.match(botNormalHtml, /已工作 2 秒/)
+  assert.match(botNormalHtml, /当前一切就绪，等你直接交代任务。/)
+  assert.ok(!botNormalHtml.includes('已停止生成'), 'normal Bot kickoff must not show 已停止生成')
+  assert.ok(!botNormalHtml.includes('本轮已异常中断'), 'normal Bot kickoff must not show E_SESSION_RECONCILED')
+
+  // Truly interrupted Bot turn with hidden info node in between: shows ONE reconciled notice and collapses generic 已停止
+  assert.match(botReconciledHiddenHtml, /本轮已异常中断（未收到收尾回复），状态已与设备同步/)
+  assert.ok(!botReconciledHiddenHtml.includes('>已停止<'), 'generic stopped notice must collapse across hidden nodes when E_SESSION_RECONCILED follows')
+})

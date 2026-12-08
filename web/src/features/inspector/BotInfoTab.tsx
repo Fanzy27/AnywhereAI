@@ -4,7 +4,7 @@
  * Kept strictly minimal: real metadata, quick actions, and live Vault memory/profile viewer with zero filler copy.
  */
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { ExternalLink, FileText, Folder, Layers, PackageCheck, Plus, RefreshCw, Settings2 } from 'lucide-react'
+import { Cpu, ExternalLink, FileText, Folder, Layers, PackageCheck, Pencil, Plus, RefreshCw, Settings2 } from 'lucide-react'
 import { botMemoryPath, botProfilePath } from '../../../../packages/docs/src/botOrg'
 import type { Agent, ProjectView } from '../../data/types'
 import type { PageProps } from '../../App'
@@ -15,6 +15,8 @@ import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
 import { BotAvatar, BrandIcon, Dot, SelectField, cx } from '../../ui'
 import { cleanBotDutyText, formatEffortLabel } from '../chat/botUi'
+import { executorEngineDisplayName } from '../../lib/api/botExecutors'
+import type { BotSettingsTab } from '../bots/BotSettingsModal'
 import { Markdown } from '../../pages/docs/markdown'
 
 export interface BotModelConfigContext {
@@ -43,6 +45,7 @@ export interface BotInfoContext {
   onOpenProjectSessions?: (project: ProjectView) => void
   onNewProjectSession?: (project: ProjectView) => void
   onOpenProjectSettings?: (project: ProjectView) => void
+  onEditBot?: (tab?: BotSettingsTab) => void
 }
 
 type DocTab = 'memory' | 'global' | 'profile'
@@ -95,6 +98,7 @@ export function BotInfoTab({
     onOpenProjectSessions,
     onNewProjectSession,
     onOpenProjectSettings,
+    onEditBot,
   } = ctx
 
   const wireId = useMemo(() => {
@@ -283,6 +287,18 @@ export function BotInfoTab({
             <span>{t(`status.agent.${agent.state || 'idle'}`)}</span>
           </div>
         </div>
+        {onEditBot && (
+          <button
+            type="button"
+            className="aa-botinfo-icon-btn"
+            data-testid="botinfo-edit-bot"
+            aria-label={t('botSettings.editBtn')}
+            title={t('botSettings.editBtn')}
+            onClick={() => onEditBot('general')}
+          >
+            <Pencil size={13.5} strokeWidth={1.8} aria-hidden />
+          </button>
+        )}
         {project && onOpenProjectSettings && (
           <button
             type="button"
@@ -396,6 +412,39 @@ export function BotInfoTab({
         <section className="aa-botinfo-card" aria-label={t('wb.info.bot')}>
           <div className="aa-botinfo-sec-label">{t('wb.info.bot')}</div>
           <dl className="aa-botinfo-kv">
+            {liveOn && (
+              <div className="aa-botinfo-row">
+                <dt>{t('botSettings.tab.executor')}</dt>
+                <dd>
+                  {onEditBot ? (
+                    <button
+                      type="button"
+                      className="aa-botinfo-link"
+                      data-testid="botinfo-edit-executor"
+                      onClick={() => onEditBot('executor')}
+                    >
+                      <Cpu size={11.5} strokeWidth={1.8} aria-hidden />
+                      <span className="clamp-1">
+                        {(agent.executionMode ?? 'server') === 'server'
+                          ? t('settings.botExec.mode.serverShort')
+                          : t('settings.botExec.mode.localShort')}
+                        {' · '}
+                        {executorEngineDisplayName(agent.executorEngine, agent.executorKind)}
+                        {agent.deviceName ? ` · ${agent.deviceName}` : ''}
+                      </span>
+                    </button>
+                  ) : (
+                    <span className="clamp-1">
+                      {(agent.executionMode ?? 'server') === 'server'
+                        ? t('settings.botExec.mode.serverShort')
+                        : t('settings.botExec.mode.localShort')}
+                      {' · '}
+                      {executorEngineDisplayName(agent.executorEngine, agent.executorKind)}
+                    </span>
+                  )}
+                </dd>
+              </div>
+            )}
             {(modelConfig || selectedModel) && (
               <div className="aa-botinfo-row">
                 <dt>{t('wb.info.model')}</dt>

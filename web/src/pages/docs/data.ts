@@ -272,7 +272,7 @@ export const BODIES: Record<Lang, Record<string, string>> = seedMarkdown({ zh: {
 export const fallbackBody = (title: string, type: string, lang: Lang) =>
   doc('---', `type: ${type}`, 'created: 2026-11-18', '---', `# ${title}`, '', lang === 'zh' ? '这个文档还没有内容。' : 'This document is empty so far.')
 
-export interface Revision { by: string; agent: boolean; ago: number; summary: string; /** exact ISO timestamp for live data; demo data omits it and uses `ago`. */ at?: string; changesetId?: string }
+export interface Revision { by: string; agent: boolean; ago: number; summary: string; /** exact ISO timestamp for live data; demo data omits it and uses `ago`. */ at?: string; changesetId?: string; revision?: number; body?: string }
 const L = (lang: Lang, a: string, b: string) => (lang === 'zh' ? a : b)
 /** Demo revision history (minutes ago). The first entry is the latest. */
 export const revisions = (path: string, lang: Lang): Revision[] | null => {

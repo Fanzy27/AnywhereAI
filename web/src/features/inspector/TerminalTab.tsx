@@ -1,5 +1,6 @@
 /** Real device PTY view. xterm.js (MIT) renders raw ANSI; HTTP only transports the existing node WebSocket's output. */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ChevronDown, ChevronUp, Eraser, Plus, Search, X } from 'lucide-react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
@@ -10,6 +11,31 @@ import { bindXtermCopyShortcut, XTERM_SELECTION_THEME } from '../../lib/clipboar
 import { useT } from '../../lib/i18n'
 import { buildResumeTerminalCommand } from '../chat/terminalHandoff'
 
+export interface TerminalSearchMatch {
+  row: number
+  col: number
+  length: number
+}
+
+/** Pure xterm buffer search helper (case-insensitive) for unit testing and zero-dependency terminal search. */
+export function searchTerminalBuffer(lines: readonly string[], rawQuery: string): TerminalSearchMatch[] {
+  const q = rawQuery.trim().toLowerCase()
+  if (!q) return []
+  const out: TerminalSearchMatch[] = []
+  for (let row = 0; row < lines.length; row++) {
+    const line = lines[row]!.toLowerCase()
+    if (!line) continue
+    let pos = 0
+    while (true) {
+      const col = line.indexOf(q, pos)
+      if (col < 0) break
+      out.push({ row, col, length: q.length })
+      pos = col + q.length
+    }
+  }
+  return out
+}
+
 export interface TerminalTabProps {
   sessionId: string
   deviceId?: string
@@ -17,9 +43,14 @@ export interface TerminalTabProps {
   visible: boolean
   /** Optional agent id & native session ref for lossless Chat -> Terminal CLI handoff. */
   agentId?: string
+  agentName?: string
+  agentResumeCommand?: string
   sessionEngineRef?: string
+  /** Optional callback to open an additional independent terminal tab (multi-terminal). */
+  onNewTerminal?: () => void
+  canAddTerminal?: boolean
 }
-export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessionEngineRef }: TerminalTabProps) {
+export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, agentName, agentResumeCommand, sessionEngineRef, onNewTerminal, canAddTerminal = true }: TerminalTabProps) {
   const t = useT()
   const host = useRef<HTMLDivElement>(null)
   const terminal = useRef<Terminal | null>(null)
@@ -35,9 +66,14 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
   const [mode, setMode] = useState<'detecting' | 'local' | 'remote'>('detecting')
   const [resourceId, setResourceId] = useState<string | null>(null)
   const [handedOff, setHandedOff] = useState(false)
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchMatches, setSearchMatches] = useState<TerminalSearchMatch[]>([])
+  const [searchIdx, setSearchIdx] = useState(0)
+  const searchInputRef = useRef<HTMLInputElement>(null)
   const handoff = useMemo(
-    () => (agentId ? buildResumeTerminalCommand({ agentId, engineRef: sessionEngineRef, cwd }) : null),
-    [agentId, sessionEngineRef, cwd],
+    () => (agentId ? buildResumeTerminalCommand({ agentId, engineRef: sessionEngineRef, cwd, resumeCommand: agentResumeCommand, agentName }) : null),
+    [agentId, sessionEngineRef, cwd, agentResumeCommand, agentName],
   )
   const labels = useRef(t); labels.current = t
   useEffect(() => {
@@ -274,7 +310,134 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
     setHandedOff(true)
     terminal.current?.focus()
   }, [handoff])
-  return <div className="cx-terminal-tab" data-testid="terminal-tab" data-terminal-id={resourceId} data-status={status} style={{ height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column', background: '#14171c' }}>
+  const restartTerminal = useCallback(() => {
+    setError(null)
+    setHandedOff(false)
+    setAttempt((n) => n + 1)
+  }, [])
+  const clearTerminal = useCallback(() => {
+    terminal.current?.clear()
+    setSearchMatches([])
+    setSearchIdx(0)
+    terminal.current?.focus()
+  }, [])
+  const focusTerminalMatch = useCallback((match: TerminalSearchMatch | undefined) => {
+    const term = terminal.current
+    if (!term || !match) return
+    try {
+      term.scrollToLine(Math.max(0, match.row - 2))
+      term.select(match.col, match.row, match.length)
+    } catch { /* ignore out-of-range selection race */ }
+  }, [])
+  const runTerminalSearch = useCallback((query: string, jumpToEnd = true) => {
+    setSearchQuery(query)
+    const term = terminal.current
+    if (!term || !query.trim()) {
+      setSearchMatches([])
+      setSearchIdx(0)
+      term?.clearSelection()
+      return
+    }
+    const buf = term.buffer.active
+    const lines: string[] = []
+    for (let i = 0; i < buf.length; i++) {
+      lines.push(buf.getLine(i)?.translateToString(true) ?? '')
+    }
+    const found = searchTerminalBuffer(lines, query)
+    setSearchMatches(found)
+    const startIdx = jumpToEnd && found.length > 0 ? found.length - 1 : 0
+    setSearchIdx(startIdx)
+    focusTerminalMatch(found[startIdx])
+  }, [focusTerminalMatch])
+  const stepTerminalSearch = useCallback((delta: 1 | -1) => {
+    if (searchMatches.length === 0) return
+    const next = (searchIdx + delta + searchMatches.length) % searchMatches.length
+    setSearchIdx(next)
+    focusTerminalMatch(searchMatches[next])
+  }, [searchMatches, searchIdx, focusTerminalMatch])
+  const openTerminalSearch = useCallback(() => {
+    setSearchOpen(true)
+    requestAnimationFrame(() => {
+      searchInputRef.current?.focus()
+      searchInputRef.current?.select()
+    })
+  }, [])
+  const closeTerminalSearch = useCallback(() => {
+    setSearchOpen(false)
+    terminal.current?.clearSelection()
+    terminal.current?.focus()
+  }, [])
+  return <div
+    className="cx-terminal-tab"
+    data-testid="terminal-tab"
+    data-terminal-id={resourceId}
+    data-status={status}
+    tabIndex={status === 'exited' ? 0 : undefined}
+    onKeyDown={(e) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault()
+        e.stopPropagation()
+        openTerminalSearch()
+        return
+      }
+      if (status === 'exited' && !error && e.key === 'Enter') {
+        e.preventDefault()
+        restartTerminal()
+      }
+    }}
+    style={{ height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column', background: '#14171c' }}
+  >
+    <div className="cx-terminal-bar" data-testid="terminal-toolbar">
+      {searchOpen ? (
+        <div className="cx-terminal-search" role="search" aria-label={t('wb.term.search')}>
+          <Search size={12} aria-hidden />
+          <input
+            ref={searchInputRef}
+            type="search"
+            className="cx-terminal-search-input"
+            data-testid="terminal-search-input"
+            value={searchQuery}
+            placeholder={t('wb.term.searchPh')}
+            onChange={(e) => runTerminalSearch(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeTerminalSearch(); return }
+              if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); stepTerminalSearch(e.shiftKey ? -1 : 1) }
+            }}
+          />
+          <span className="cx-terminal-search-count" aria-live="polite">
+            {searchQuery.trim()
+              ? (searchMatches.length > 0 ? `${searchIdx + 1}/${searchMatches.length}` : t('wb.term.searchEmpty'))
+              : ''}
+          </span>
+          <button type="button" className="cx-terminal-tool-btn" disabled={searchMatches.length === 0} aria-label={t('chat.find.prev')} onClick={() => stepTerminalSearch(-1)}>
+            <ChevronUp size={13} aria-hidden />
+          </button>
+          <button type="button" className="cx-terminal-tool-btn" disabled={searchMatches.length === 0} aria-label={t('chat.find.next')} onClick={() => stepTerminalSearch(1)}>
+            <ChevronDown size={13} aria-hidden />
+          </button>
+          <button type="button" className="cx-terminal-tool-btn" aria-label={t('common.close')} onClick={closeTerminalSearch}>
+            <X size={13} aria-hidden />
+          </button>
+        </div>
+      ) : (
+        <span className="cx-terminal-bar-spacer" />
+      )}
+      <div className="cx-terminal-bar-acts">
+        {!searchOpen && (
+          <button type="button" className="cx-terminal-tool-btn" data-testid="terminal-search-btn" title={t('wb.term.search')} aria-label={t('wb.term.search')} onClick={openTerminalSearch}>
+            <Search size={13} aria-hidden />
+          </button>
+        )}
+        <button type="button" className="cx-terminal-tool-btn" data-testid="terminal-clear-btn" title={t('wb.term.clear')} aria-label={t('wb.term.clear')} onClick={clearTerminal}>
+          <Eraser size={13} aria-hidden />
+        </button>
+        {onNewTerminal && (
+          <button type="button" className="cx-terminal-tool-btn" data-testid="terminal-new-btn" disabled={!canAddTerminal} title={t('wb.term.newTab')} aria-label={t('wb.term.newTab')} onClick={onNewTerminal}>
+            <Plus size={13} aria-hidden />
+          </button>
+        )}
+      </div>
+    </div>
     {status === 'running' && handoff && !handedOff && (
       <div className="cx-terminal-handoff">
         <code className="cx-terminal-handoff-cmd" title={handoff.command}>{handoff.command}</code>
@@ -282,8 +445,18 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
       </div>
     )}
     {(status === 'opening' || status === 'error' || error) && <div className="cx-inspector-note" role={error ? 'alert' : 'status'}>
-      {error ? <span className="row gap-2" style={{ flexWrap: 'wrap' }}><span>{t('insp.terminal.error', { code: error })}{error === 'E_DEVICE_OFFLINE' ? ` · ${t('insp.terminal.hintOffline')}` : error === 'E_UNSUPPORTED_METHOD' ? ` · ${t('insp.terminal.hintUnsupported')}` : error === 'E_AGENT_UNAVAILABLE' ? ` · ${t('insp.terminal.hintUnavailable')}` : ''}</span><button type="button" className="cx-link-btn" onClick={() => { setError(null); setAttempt((n) => n + 1) }}>{t('insp.terminal.retry')}</button></span> : t('insp.terminal.opening')}
+      {error ? <span className="row gap-2" style={{ flexWrap: 'wrap' }}><span>{t('insp.terminal.error', { code: error })}{error === 'E_DEVICE_OFFLINE' ? ` · ${t('insp.terminal.hintOffline')}` : error === 'E_UNSUPPORTED_METHOD' ? ` · ${t('insp.terminal.hintUnsupported')}` : error === 'E_AGENT_UNAVAILABLE' ? ` · ${t('insp.terminal.hintUnavailable')}` : ''}</span><button type="button" className="cx-link-btn" onClick={restartTerminal}>{t('insp.terminal.retry')}</button></span> : t('insp.terminal.opening')}
     </div>}
+    {status === 'exited' && !error && (
+      <div className="cx-inspector-note" role="status" data-testid="terminal-exited-banner">
+        <span className="row gap-2" style={{ flexWrap: 'wrap', alignItems: 'center' }}>
+          <span>{t('wb.term.exitedHint')}</span>
+          <button type="button" className="cx-link-btn" data-testid="terminal-restart-btn" onClick={restartTerminal}>
+            {t('wb.term.restart')}
+          </button>
+        </span>
+      </div>
+    )}
     <div ref={host} aria-label={t('insp.terminal.label')} style={{ flex: 1, minHeight: 0, padding: '8px' }} />
   </div>
 }

@@ -4,24 +4,39 @@
  *   NEVER `allow-same-origin`) backed by `/html-sandbox.html` + strict CSP (`connect-src 'none'`, `img-src data: blob:`,
  *   `frame-src 'none'`, `object-src 'none'`, `form-action 'none'`), so scripts & controls work immediately while external network,
  *   parent DOM, credentials, and arbitrary local file reads are blocked.
+ * - Bundles sibling local `<link rel="stylesheet">`, `<script src>`, and transitive relative ES modules (`import ... from './...'`)
+ *   plus local images (`<img>` & CSS `url(...)`) so multi-file interactive prototypes (`index.html` + `styles.css` + `app.js`) render cleanly.
+ * - Surfaces actionable diagnostics when external CDN scripts/styles are blocked by the offline sandbox or when page scripts fail,
+ *   preventing mysterious silent blank screens.
  * - Uses in-place CSS viewport fullscreen (NO `createPortal` reparenting) so toggling fullscreen never unmounts or reloads the iframe.
  * - Caches resolved local image `data:` URLs across tab switches so reopening an HTML file renders in 0ms without re-fetching.
  * - Supports instant zero-reload zoom (`50%`–`200%`) via `postMessage`.
  */
-import { memo, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { Loader2, Maximize2, Minimize2, ShieldCheck, ShieldOff, ZoomIn, ZoomOut } from 'lucide-react'
+import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { AlertTriangle, Code2, Loader2, Maximize2, Minimize2, ShieldCheck, ShieldOff, X, ZoomIn, ZoomOut } from 'lucide-react'
 import { useT } from '../../../lib/i18n'
 import { cx } from '../../../ui'
+import { dirnameOfPath, resolveChatFilePath } from '../../chat/fileLinks'
 import { baseName } from '../model'
 import {
   extractHtmlTitle,
+  findHtmlExternalResourceRefs,
+  findHtmlInlineModuleImports,
   findHtmlLocalImgRefs,
+  findHtmlLocalScriptRefs,
+  findHtmlLocalStyleRefs,
+  findJsRelativeImports,
   hardenHtmlForSandbox,
   htmlHasScripts,
+  inlineHtmlLocalAssets,
+  rebaseCssRelativeUrls,
+  rewriteJsRelativeImports,
 } from '../../../pages/docs/docMedia'
-import { SandboxedHtmlFrame } from './SandboxedHtmlFrame'
+import { SandboxedHtmlFrame, type HtmlSandboxDiagnostic } from './SandboxedHtmlFrame'
 
 const MAX_INLINE_IMGS = 20
+const MAX_INLINE_TEXT_ASSETS = 24
+const MAX_INLINE_TEXT_TOTAL_BYTES = 2 * 1024 * 1024
 const MAX_IMG_CACHE = 80
 const ZOOM_STEPS = [0.5, 0.75, 0.9, 1, 1.15, 1.3, 1.5, 1.75, 2] as const
 
@@ -69,15 +84,165 @@ function stepZoom(cur: number, dir: -1 | 1): number {
   return ZOOM_STEPS[0]!
 }
 
+function stripQueryHash(raw: string): string {
+  return raw.split('#')[0]!.split('?')[0]!.trim()
+}
+
+function hostOfUrl(raw: string): string {
+  try {
+    return new URL(raw).host || raw
+  } catch {
+    return raw
+  }
+}
+
+function virtualModuleSpec(resolvedPath: string): string {
+  return `@aa-local/${resolvedPath.replace(/^\/+/, '')}`
+}
+
+export interface ResolvedLocalTextFile {
+  path: string
+  text: string
+}
+
+async function bundleLocalHtmlTextAssets(
+  html: string,
+  filePath: string,
+  resolveLocalText: (rawRef: string, baseDir?: string) => Promise<ResolvedLocalTextFile | null>,
+): Promise<{ html: string; missing: string[] }> {
+  const styleRefs = findHtmlLocalStyleRefs(html)
+  const scriptRefs = findHtmlLocalScriptRefs(html)
+  const inlineModImports = findHtmlInlineModuleImports(html)
+  if (styleRefs.length === 0 && scriptRefs.length === 0 && inlineModImports.length === 0) {
+    return { html, missing: [] }
+  }
+
+  const rootDir = dirnameOfPath(filePath)
+  const styles = new Map<string, string>()
+  const scripts = new Map<string, string>()
+  const moduleMap = new Map<string, string>()
+  const missing: string[] = []
+  let totalBytes = 0
+  let count = 0
+
+  const fetchTextBounded = async (rawRef: string, baseDir?: string): Promise<ResolvedLocalTextFile | null> => {
+    if (count >= MAX_INLINE_TEXT_ASSETS || totalBytes >= MAX_INLINE_TEXT_TOTAL_BYTES) return null
+    const clean = stripQueryHash(rawRef)
+    if (!clean) return null
+    const hit = await resolveLocalText(clean, baseDir).catch(() => null)
+    if (!hit) return null
+    if (totalBytes + hit.text.length > MAX_INLINE_TEXT_TOTAL_BYTES) return null
+    count += 1
+    totalBytes += hit.text.length
+    return hit
+  }
+
+  // 1) Resolve local `<link rel="stylesheet">` files and rebase their relative CSS `url(...)` paths to the HTML file's dir.
+  await Promise.all(
+    styleRefs.slice(0, MAX_INLINE_TEXT_ASSETS).map(async (rawHref) => {
+      const hit = await fetchTextBounded(rawHref, rootDir)
+      if (!hit) {
+        missing.push(rawHref)
+        return
+      }
+      const cssDir = dirnameOfPath(hit.path)
+      const rebased = cssDir && cssDir !== rootDir
+        ? rebaseCssRelativeUrls(hit.text, (rawUrl) => {
+            const cleanUrl = stripQueryHash(rawUrl)
+            if (!cleanUrl || cleanUrl.startsWith('/')) return rawUrl
+            return resolveChatFilePath(cleanUrl, { baseDir: cssDir }).path
+          })
+        : hit.text
+      styles.set(rawHref, rebased)
+    }),
+  )
+
+  // 2) Resolve local `<script src>` files (classic & ES modules) and BFS any transitive local ES module imports.
+  const visitedModules = new Set<string>()
+  const resolveModuleSpec = async (rawSpec: string, importerDir?: string): Promise<string | undefined> => {
+    const clean = stripQueryHash(rawSpec)
+    if (!clean) return undefined
+    const guessPath = resolveChatFilePath(clean, { baseDir: importerDir }).path
+    const vSpec = virtualModuleSpec(guessPath)
+    if (visitedModules.has(guessPath)) return vSpec
+    let hit = await fetchTextBounded(clean, importerDir)
+    if (!hit && !/\.[A-Za-z0-9]+$/.test(clean)) {
+      hit = await fetchTextBounded(`${clean}.js`, importerDir)
+    }
+    if (!hit) {
+      missing.push(rawSpec)
+      return undefined
+    }
+    const finalPath = hit.path
+    const finalSpec = virtualModuleSpec(finalPath)
+    if (visitedModules.has(finalPath)) return finalSpec
+    visitedModules.add(finalPath)
+    const modDir = dirnameOfPath(finalPath)
+    const childSpecs = findJsRelativeImports(hit.text)
+    const childMap = new Map<string, string>()
+    for (const child of childSpecs) {
+      const mapped = await resolveModuleSpec(child, modDir)
+      if (mapped) childMap.set(child, mapped)
+    }
+    const rewritten = childMap.size > 0
+      ? rewriteJsRelativeImports(hit.text, (s) => childMap.get(s))
+      : hit.text
+    moduleMap.set(finalSpec, rewritten)
+    return finalSpec
+  }
+
+  for (const ref of scriptRefs.slice(0, MAX_INLINE_TEXT_ASSETS)) {
+    const hit = await fetchTextBounded(ref.raw, rootDir)
+    if (!hit) {
+      missing.push(ref.raw)
+      continue
+    }
+    if (ref.isModule) {
+      const modDir = dirnameOfPath(hit.path)
+      const childSpecs = findJsRelativeImports(hit.text)
+      const childMap = new Map<string, string>()
+      for (const child of childSpecs) {
+        const mapped = await resolveModuleSpec(child, modDir)
+        if (mapped) childMap.set(child, mapped)
+      }
+      scripts.set(
+        ref.raw,
+        childMap.size > 0 ? rewriteJsRelativeImports(hit.text, (s) => childMap.get(s)) : hit.text,
+      )
+    } else {
+      scripts.set(ref.raw, hit.text)
+    }
+  }
+
+  // 3) Resolve relative imports referenced directly inside inline `<script type="module">` blocks.
+  const inlineMap = new Map<string, string>()
+  for (const spec of inlineModImports) {
+    const mapped = await resolveModuleSpec(spec, rootDir)
+    if (mapped) inlineMap.set(spec, mapped)
+  }
+
+  const assembled = inlineHtmlLocalAssets(html, {
+    styles,
+    scripts,
+    moduleMap,
+    ...(inlineMap.size > 0 ? { rewriteInlineModule: (s) => inlineMap.get(s) } : {}),
+  })
+  return { html: assembled, missing }
+}
+
 export const HtmlViewer = memo(function HtmlViewer({
   filePath,
   text,
   resolveLocalImage,
+  resolveLocalText,
+  onShowSource,
   extraActions,
 }: {
   filePath: string
   text: string
   resolveLocalImage?: (rawSrc: string) => Promise<string | null>
+  resolveLocalText?: (rawRef: string, baseDir?: string) => Promise<ResolvedLocalTextFile | null>
+  onShowSource?: () => void
   extraActions?: ReactNode
 }) {
   const t = useT()
@@ -85,10 +250,48 @@ export const HtmlViewer = memo(function HtmlViewer({
   const [allowScripts, setAllowScripts] = useState(true)
   const [fullscreen, setFullscreen] = useState(false)
   const [zoom, setZoom] = useState(1)
+  const [diag, setDiag] = useState<HtmlSandboxDiagnostic | null>(null)
+  const [diagDismissed, setDiagDismissed] = useState(false)
+
+  const needsLocalTextBundle = useMemo(
+    () =>
+      Boolean(resolveLocalText) && (
+        findHtmlLocalStyleRefs(text).length > 0
+        || findHtmlLocalScriptRefs(text).length > 0
+        || findHtmlInlineModuleImports(text).length > 0
+      ),
+    [text, resolveLocalText],
+  )
+  const [bundledHtml, setBundledHtml] = useState<string>(text)
+  const [textAssetsReady, setTextAssetsReady] = useState<boolean>(() => !needsLocalTextBundle)
+  const [missingLocalAssets, setMissingLocalAssets] = useState<string[]>([])
+
+  useEffect(() => {
+    setDiag(null)
+    setDiagDismissed(false)
+  }, [filePath, text, allowScripts])
+
+  useEffect(() => {
+    if (!resolveLocalText || !needsLocalTextBundle) {
+      setBundledHtml(text)
+      setMissingLocalAssets([])
+      setTextAssetsReady(true)
+      return
+    }
+    let cancelled = false
+    setTextAssetsReady(false)
+    void bundleLocalHtmlTextAssets(text, filePath, resolveLocalText).then((res) => {
+      if (cancelled) return
+      setBundledHtml(res.html)
+      setMissingLocalAssets(res.missing)
+      setTextAssetsReady(true)
+    })
+    return () => { cancelled = true }
+  }, [text, filePath, resolveLocalText, needsLocalTextBundle])
 
   const localRefs = useMemo(
-    () => (resolveLocalImage ? findHtmlLocalImgRefs(text, filePath).slice(0, MAX_INLINE_IMGS) : []),
-    [text, filePath, resolveLocalImage],
+    () => (resolveLocalImage && textAssetsReady ? findHtmlLocalImgRefs(bundledHtml, filePath).slice(0, MAX_INLINE_IMGS) : []),
+    [bundledHtml, filePath, resolveLocalImage, textAssetsReady],
   )
   const localRefKey = localRefs.join('\u0000')
 
@@ -120,6 +323,7 @@ export const HtmlViewer = memo(function HtmlViewer({
   }, [fullscreen])
 
   useEffect(() => {
+    if (!textAssetsReady) return
     if (!resolveLocalImage || localRefs.length === 0) {
       setResolvedImgs((prev) => (prev.size === 0 ? prev : new Map()))
       setImgsReady(true)
@@ -149,14 +353,57 @@ export const HtmlViewer = memo(function HtmlViewer({
       setImgsReady(true)
     })
     return () => { cancelled = true }
-  }, [localRefKey, filePath, resolveLocalImage]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [localRefKey, filePath, resolveLocalImage, textAssetsReady]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const hasScripts = useMemo(() => htmlHasScripts(text), [text])
-  const title = useMemo(() => extractHtmlTitle(text, filePath) || baseName(filePath), [text, filePath])
+  const hasScripts = useMemo(() => htmlHasScripts(bundledHtml), [bundledHtml])
+  const externalRefs = useMemo(() => findHtmlExternalResourceRefs(bundledHtml), [bundledHtml])
+  const title = useMemo(() => extractHtmlTitle(bundledHtml, filePath) || baseName(filePath), [bundledHtml, filePath])
   const hardenedHtml = useMemo(
-    () => hardenHtmlForSandbox(text, resolvedImgs),
-    [text, resolvedImgs],
+    () => hardenHtmlForSandbox(bundledHtml, resolvedImgs),
+    [bundledHtml, resolvedImgs],
   )
+  const ready = textAssetsReady && imgsReady
+
+  const handleDiagnostic = useCallback((next: HtmlSandboxDiagnostic) => {
+    setDiag(next)
+  }, [])
+
+  const diagnosticSummary = useMemo(() => {
+    if (diagDismissed) return null
+    const externalHosts = [...new Set([
+      ...externalRefs.map(hostOfUrl),
+      ...(diag?.cspBlocked ?? [])
+        .filter((b) => /^https?:\/\//i.test(b.uri) && (/script|style/i.test(b.directive)))
+        .map((b) => hostOfUrl(b.uri)),
+    ])]
+    const hasBlockedFrames = Boolean(diag?.cspBlocked.some((b) => /frame-src/i.test(b.directive)))
+    // A blocked external `<link>` (e.g. Google Fonts) shouldn't alarm the user if the page still rendered cleanly;
+    // real JS errors, failed `<script>` tags, or an empty body always trigger the diagnostic bar.
+    const runtimeErr = diag?.errors?.find((e) => !/^Failed to load <link>:/i.test(e))
+    const hasHardProblem = Boolean(
+      diag?.runnerFallback
+      || missingLocalAssets.length > 0
+      || (diag?.emptyBody && (externalHosts.length > 0 || hasBlockedFrames || runtimeErr))
+      || runtimeErr,
+    )
+    if (!hasHardProblem) return null
+    if (diag?.runnerFallback) {
+      return t('wb.html.diagRunnerFallback')
+    }
+    if (externalHosts.length > 0 && (diag?.emptyBody || runtimeErr)) {
+      return t('wb.html.diagExternalBlocked', { hosts: externalHosts.slice(0, 3).join(', ') })
+    }
+    if (missingLocalAssets.length > 0) {
+      return t('wb.html.diagMissingAssets', { assets: missingLocalAssets.slice(0, 3).join(', ') })
+    }
+    if (hasBlockedFrames && diag?.emptyBody) {
+      return t('wb.html.diagFrameBlocked')
+    }
+    if (runtimeErr) {
+      return t('wb.html.diagScriptError', { error: runtimeErr.slice(0, 140) })
+    }
+    return null
+  }, [diagDismissed, externalRefs, diag, missingLocalAssets, t])
 
   return (
     <div
@@ -228,14 +475,35 @@ export const HtmlViewer = memo(function HtmlViewer({
           {fullscreen ? <Minimize2 size={14} aria-hidden /> : <Maximize2 size={14} aria-hidden />}
         </button>
       </div>
+      {diagnosticSummary && (
+        <div className="orca-html-diag" role="status" data-testid="html-preview-diagnostic">
+          <AlertTriangle size={13} className="orca-html-diag-ic" aria-hidden />
+          <span className="orca-html-diag-msg">{diagnosticSummary}</span>
+          {onShowSource && (
+            <button type="button" className="orca-html-diag-btn" onClick={onShowSource}>
+              <Code2 size={12} aria-hidden />
+              <span>{t('wb.preview.showSource')}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="orca-html-diag-x"
+            onClick={() => setDiagDismissed(true)}
+            aria-label={t('common.close')}
+          >
+            <X size={12} aria-hidden />
+          </button>
+        </div>
+      )}
       <div className="orca-html-stage">
-        {imgsReady ? (
+        {ready ? (
           <SandboxedHtmlFrame
             docKey={filePath}
             html={hardenedHtml}
             title={title}
             allowScripts={allowScripts}
             zoom={zoom}
+            onDiagnostic={handleDiagnostic}
             className="orca-html-frame"
           />
         ) : (

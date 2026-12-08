@@ -228,6 +228,7 @@ export function useReminderAlerts(): void {
               hash: item.sessionId ? `#/chat/${encodeURIComponent(item.sessionId)}` : '#/today',
               key: `rem:${item.id}`,
               tags: [`rem:${item.id}`],
+              category: 'proactive',
             })
           }
           toast(t('reminders.notify.toast', { title: formatReminderPlainText(item.title, 120) || item.title }), { tone: 'default' })

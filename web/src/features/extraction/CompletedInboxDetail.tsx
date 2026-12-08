@@ -427,11 +427,15 @@ export function CompletedInboxDetail({
     const dev = targetObj.deviceId ? deviceById.get(targetObj.deviceId) : undefined
     const targetLine = target.mode === 'reuse'
       ? t('inbox.extract.proposal.targetReuse', { session: target.sessionShort ?? t('inbox.extract.proposal.unknownSession') })
-      : t('inbox.extract.proposal.targetNew', {
-          device: dev?.name ?? target.deviceId ?? t('inbox.extract.proposal.unknownDevice'),
-          agent: target.agentId ?? t('inbox.extract.proposal.unknownAgent'),
-          cwd: target.cwd ?? t('inbox.extract.proposal.unknownCwd'),
-        })
+      : target.mode === 'project_bot'
+        ? t('inbox.extract.proposal.targetProjectBot', {
+            project: proj?.name ?? targetObj.projectId ?? t('inbox.extract.proposal.unknownAgent'),
+          })
+        : t('inbox.extract.proposal.targetNew', {
+            device: dev?.name ?? target.deviceId ?? t('inbox.extract.proposal.unknownDevice'),
+            agent: target.agentId ?? t('inbox.extract.proposal.unknownAgent'),
+            cwd: target.cwd ?? t('inbox.extract.proposal.unknownCwd'),
+          })
     const noteText = p.rejectionReason?.trim() || p.decisionNote?.trim() || ''
 
     return (

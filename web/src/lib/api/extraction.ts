@@ -1233,6 +1233,20 @@ export async function listCandidates(query: CandidateQuery = {}): Promise<Candid
   return parseCandidateList(r)
 }
 
+export async function listProposals(query: { status?: string; limit?: number } = {}): Promise<Proposal[]> {
+  const r = await hubClient.get<unknown>('/api/v1/proposals', {
+    query: {
+      ...(query.status !== undefined ? { status: query.status } : {}),
+      ...(query.limit !== undefined ? { limit: query.limit } : {}),
+    },
+  })
+  const rows = Array.isArray(r) ? r : isObj(r) ? arr(r.proposals ?? r.items) : []
+  return rows.flatMap((x) => {
+    const p = parseProposal(x)
+    return p ? [p] : []
+  })
+}
+
 /** One candidate with the exact diff approval would produce (null preview = target cannot be previewed). */
 export async function getCandidate(id: string): Promise<CandidateDetail> {
   return parseCandidateDetail(await hubClient.get<unknown>(`/api/v1/candidates/${seg(id)}`))

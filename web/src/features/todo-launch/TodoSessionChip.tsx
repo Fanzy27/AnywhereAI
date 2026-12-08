@@ -14,11 +14,23 @@ import './todo-launch.css'
 export function TodoSessionChip({ todo, onOpenSession, onStart, className }: { todo: TodoItem; onOpenSession?: (sessionId: string) => void; onStart?: () => void; className?: string }) {
   const { sessions, agents } = useStore()
   const t = useT()
-  const session = todo.activeSessionId ? sessions.find((s) => s.id === todo.activeSessionId && s.state !== 'archived') : undefined
-  // live sessions move on without a doc write per turn: show the state the bound session implies
+  const activeSession = todo.activeSessionId ? sessions.find((s) => s.id === todo.activeSessionId && s.state !== 'archived') : undefined
+  // When dispatched to a Project Keeper (`activeSessionId` intentionally left unset so Keeper can spawn an execution session),
+  // surface the latest bound non-archived keeper/bound session chip when the todo is in `ready` / `launching` state.
   const base = todoStateOf(todo)
+  const fallbackSession = !activeSession && !todo.done && todo.sessionIds?.length && (base === 'ready' || base === 'launching')
+    ? [...todo.sessionIds].reverse().map((id) => sessions.find((s) => s.id === id && s.state !== 'archived')).find(Boolean)
+    : undefined
+  const session = activeSession ?? fallbackSession
+  // live sessions move on without a doc write per turn: show the state the bound session implies
   // a freshly opened live session is idle before its first turn: that is still "launching", not "review"
-  const state = !session ? base : session.state === 'idle' && base === 'launching' && !session.lastTurnReason ? base : deriveTodoState(session.state, base)
+  const state = !session
+    ? base
+    : !activeSession
+      ? (session.state === 'running' || session.state === 'waiting_user' ? deriveTodoState(session.state, base) : 'ready')
+      : session.state === 'idle' && base === 'launching' && !session.lastTurnReason
+        ? base
+        : deriveTodoState(session.state, base)
   if (!session) {
     if (!onStart || !TODO_LAUNCHABLE.includes(state) || state === 'cancelled') return null
     const label = todo.sessionIds?.length ? t('todoLaunch.reopen') : t('todoLaunch.start')

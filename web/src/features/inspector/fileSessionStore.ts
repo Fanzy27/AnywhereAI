@@ -26,6 +26,8 @@ export interface SessionFilesSnapshot {
 export interface SessionDirCacheEntry {
   entries: DirEntry[]
   error: string | null
+  errorDetails?: Record<string, unknown>
+  errorMessage?: string
   loading: boolean
 }
 

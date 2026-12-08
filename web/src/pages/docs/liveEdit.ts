@@ -137,7 +137,7 @@ export function syntaxPrefix(line: string): number {
   return 0
 }
 
-const INLINE_RE = /(`[^`\n]+`)|(\*\*(?:(?!\*\*).)+\*\*)|(!\[\[[^\]\n]+\]\])|(!\[[^\]\n]*\]\([^)\n]+\))|(\[\[[^\]\n]+\]\])|(\[[^\]\n]+\]\([^)\n]+\))|(@(?:due|prio|project|loc|with|remind)\([^)\n]*\))|(\*[^*\s][^*\n]*\*)/g
+const INLINE_RE = /(`[^`\n]+`)|(\*\*(?:(?!\*\*).)+\*\*)|(~~(?:(?!~~).)+~~)|(!\[\[[^\]\n]+\]\])|(!\[[^\]\n]*\]\([^)\n]+\))|(\[\[[^\]\n]+\]\])|(\[[^\]\n]+\]\([^)\n]+\))|(@(?:due|prio|project|loc|with|remind)\([^)\n]*\))|(\*[^*\s][^*\n]*\*)/g
 /** The text the renderer shows for a block's source (syntax removed, lines joined as by <br>), with the source offset of each character. */
 export function plainMap(source: string): { plain: string; at: number[] } {
   let plain = ''
@@ -152,12 +152,12 @@ export function plainMap(source: string): { plain: string; at: number[] } {
       keep(lineStart + last, lineStart + idx)
       let a = 0, b = tok.length
       if (m[1]) { a = 1; b = tok.length - 1 }
-      else if (m[2]) { a = 2; b = tok.length - 2 }
-      else if (m[3]) { const bar = tok.indexOf('|'); a = bar >= 0 ? bar + 1 : 3; b = tok.length - 2 }
-      else if (m[4]) { a = 2; b = tok.indexOf('](') }
-      else if (m[5]) { const bar = tok.indexOf('|'); a = bar >= 0 ? bar + 1 : 2; b = tok.length - 2 }
-      else if (m[6]) { a = 1; b = tok.indexOf('](') }
-      else if (m[7]) { a = tok.indexOf('(') + 1; b = tok.length - 1 }
+      else if (m[2] || m[3]) { a = 2; b = tok.length - 2 }
+      else if (m[4]) { const bar = tok.indexOf('|'); a = bar >= 0 ? bar + 1 : 3; b = tok.length - 2 }
+      else if (m[5]) { a = 2; b = tok.indexOf('](') }
+      else if (m[6]) { const bar = tok.indexOf('|'); a = bar >= 0 ? bar + 1 : 2; b = tok.length - 2 }
+      else if (m[7]) { a = 1; b = tok.indexOf('](') }
+      else if (m[8]) { a = tok.indexOf('(') + 1; b = tok.length - 1 }
       else { a = 1; b = tok.length - 1 }
       keep(lineStart + idx + a, lineStart + idx + b)
       last = idx + tok.length
@@ -214,4 +214,168 @@ export function newIssues<T extends { code: string; params: Record<string, strin
   const left = new Map<string, number>()
   for (const i of base) left.set(key(i), (left.get(key(i)) ?? 0) + 1)
   return draft.filter((i) => { const k = key(i); const n = left.get(k) ?? 0; if (n > 0) { left.set(k, n - 1); return false } return true })
+}
+
+/** Indent or outdent list items (`li`/`list`, clamped to depth 0..3 = 0..6 spaces) or code blocks (`code`, 2-space indent). */
+export function indentBlockLines(
+  value: string,
+  rawStart: number,
+  rawEnd: number,
+  outdent: boolean,
+  kind: string,
+): { nextValue: string; nextStart: number; nextEnd: number } | null {
+  if (kind !== 'li' && kind !== 'list' && kind !== 'code') return null
+  const start = Math.max(0, Math.min(rawStart, value.length))
+  const end = Math.max(start, Math.min(rawEnd, value.length))
+  const isList = kind === 'li' || kind === 'list'
+
+  // Single-caret Tab inside code inserts two spaces inline
+  if (!isList && !outdent && start === end) {
+    const nextValue = value.slice(0, start) + '  ' + value.slice(end)
+    return { nextValue, nextStart: start + 2, nextEnd: end + 2 }
+  }
+
+  const lines = value.split('\n')
+  const lineStarts: number[] = []
+  let acc = 0
+  for (const l of lines) {
+    lineStarts.push(acc)
+    acc += l.length + 1
+  }
+  const firstLine = lineStarts.reduce((best, pos, idx) => (pos <= start ? idx : best), 0)
+  const lastLine = lineStarts.reduce((best, pos, idx) => (pos <= end ? idx : best), 0)
+
+  let nextStart = start
+  let nextEnd = end
+  let changed = false
+
+  for (let i = firstLine; i <= lastLine; i++) {
+    const line = lines[i]!
+    const lineStart = lineStarts[i]!
+    if (outdent) {
+      const removed = line.startsWith('  ') ? 2 : (line.startsWith('\t') || line.startsWith(' ') ? 1 : 0)
+      if (removed === 0) continue
+      lines[i] = line.slice(removed)
+      changed = true
+      if (i === firstLine) nextStart = Math.max(lineStart, nextStart - removed)
+      nextEnd = Math.max(lineStart, nextEnd - removed)
+    } else {
+      if (isList) {
+        const leadSpaces = /^ */.exec(line)?.[0].length ?? 0
+        if (leadSpaces >= 6) continue
+      }
+      lines[i] = '  ' + line
+      changed = true
+      if (i === firstLine) nextStart += 2
+      nextEnd += 2
+    }
+  }
+
+  if (!changed) return { nextValue: value, nextStart: start, nextEnd: end }
+  return { nextValue: lines.join('\n'), nextStart, nextEnd }
+}
+
+/** Strip a Markdown structural prefix (`# `, `> `, `- [ ] `, `- `, `1. `) on Backspace at caret 0. */
+export function stripBlockPrefix(line: string): { stripped: string; removed: number } | null {
+  const pre = syntaxPrefix(line)
+  if (pre <= 0) return null
+  return { stripped: line.slice(pre), removed: pre }
+}
+
+/** Detect an active `/` slash-command trigger immediately before `caret` (line start or after whitespace). */
+export function detectSlashTrigger(value: string, caret: number): { start: number; end: number; query: string } | null {
+  if (caret <= 0 || caret > value.length) return null
+  const lineStart = value.lastIndexOf('\n', caret - 1) + 1
+  const before = value.slice(lineStart, caret)
+  const m = /(?:^|\s)\/([^\s/]{0,24})$/.exec(before)
+  if (!m) return null
+  const slashOffset = before.lastIndexOf('/')
+  if (slashOffset < 0) return null
+  return { start: lineStart + slashOffset, end: caret, query: m[1] ?? '' }
+}
+
+/** Detect an active unclosed `[[` wikilink trigger on the current line immediately before `caret`. */
+export function detectWikilinkTrigger(value: string, caret: number): { start: number; end: number; query: string } | null {
+  if (caret < 2 || caret > value.length) return null
+  const lineStart = value.lastIndexOf('\n', caret - 1) + 1
+  const before = value.slice(lineStart, caret)
+  const openIdx = before.lastIndexOf('[[')
+  if (openIdx < 0) return null
+  const query = before.slice(openIdx + 2)
+  if (query.includes(']]') || query.includes('[')) return null
+  return { start: lineStart + openIdx, end: caret, query }
+}
+
+export interface DocFindMatch {
+  /** 0-based line index in document body. */
+  line: number
+  /** 0-based column inside the line. */
+  col: number
+  /** Character offset in full document body. */
+  offset: number
+  length: number
+}
+
+/** Find all occurrences of `query` in `body` after YAML frontmatter (ignoring hidden machine comment tails). */
+export function findDocumentMatches(
+  body: string,
+  query: string,
+  opts: { caseSensitive?: boolean } = {},
+): DocFindMatch[] {
+  if (!body || !query) return []
+  const lines = body.split('\n')
+  let startLine = 0
+  if (lines[0]?.trim() === '---') {
+    for (let i = 1; i < lines.length; i++) {
+      if (lines[i]?.trim() === '---') {
+        startLine = i + 1
+        break
+      }
+    }
+  }
+  const needle = opts.caseSensitive ? query : query.toLowerCase()
+  const out: DocFindMatch[] = []
+  let offset = 0
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]!
+    const hasCr = raw.endsWith('\r')
+    const lineNoCr = hasCr ? raw.slice(0, -1) : raw
+    if (i >= startLine) {
+      const visible = splitHidden(lineNoCr).text
+      const hay = opts.caseSensitive ? visible : visible.toLowerCase()
+      let from = 0
+      while (from <= hay.length - needle.length) {
+        const idx = hay.indexOf(needle, from)
+        if (idx < 0) break
+        out.push({ line: i, col: idx, offset: offset + idx, length: query.length })
+        from = idx + Math.max(1, needle.length)
+      }
+    }
+    offset += raw.length + 1
+  }
+  return out
+}
+
+/** Replace one match returned by `findDocumentMatches`. */
+export function replaceDocumentMatch(body: string, match: DocFindMatch, replacement: string): string {
+  return body.slice(0, match.offset) + replacement + body.slice(match.offset + match.length)
+}
+
+/** Replace all matches of `query` outside YAML frontmatter and hidden machine comments. */
+export function replaceAllDocumentMatches(
+  body: string,
+  query: string,
+  replacement: string,
+  opts: { caseSensitive?: boolean } = {},
+): { nextBody: string; count: number } {
+  const matches = findDocumentMatches(body, query, opts)
+  if (matches.length === 0) return { nextBody: body, count: 0 }
+  let out = ''
+  let last = 0
+  for (const m of matches) {
+    out += body.slice(last, m.offset) + replacement
+    last = m.offset + m.length
+  }
+  out += body.slice(last)
+  return { nextBody: out, count: matches.length }
 }

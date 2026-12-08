@@ -113,7 +113,7 @@ export function botAgentIds(agents: readonly Pick<Agent, 'id' | 'kind'>[]): Set<
  * the Bot's agent row or Project Keeper row (one Bot = one conversation). Sessions whose agent is unknown are kept:
  * a missing agent row is no evidence of a Bot. Returns a shallow copy in every case, so callers may sort the result.
  */
-export function chatListSessions<T extends Pick<Session, 'agentId'>>(
+export function chatListSessions<T extends Pick<Session, 'agentId'> & Partial<Pick<Session, 'botId'>>>(
   sessions: readonly T[],
   agents: readonly Pick<Agent, 'id' | 'kind'>[],
   extraExcludedAgentIds?: ReadonlySet<string>,
@@ -122,32 +122,69 @@ export function chatListSessions<T extends Pick<Session, 'agentId'>>(
   if (extraExcludedAgentIds) {
     for (const id of extraExcludedAgentIds) bots.add(id)
   }
-  return bots.size ? sessions.filter((session) => !bots.has(session.agentId)) : sessions.slice()
+  return sessions.filter((session) => !session.botId && !bots.has(session.agentId))
 }
 
 /**
  * Find an agent's most recent non-archived conversation in the local session list so clicking Anywhere / any Bot
  * navigates in 0ms (same fast path as Project Keepers) instead of blocking on `POST /api/v1/sessions`.
- * For Bots (unique per hub/host), also accepts a legacy unprefixed wire `agentId` without ever risking
- * cross-device collisions on multi-device CLIs.
+ * Prefers server-authoritative `primarySessionId` and `session.botId` (survives executor/device rebinding)
+ * before falling back to `agentId`.
  */
-export function findLatestAgentSession<T extends Pick<Session, 'id' | 'agentId' | 'state' | 'lastAt'>>(
-  agent: Pick<Agent, 'id' | 'kind' | 'deviceId'>,
+export function findLatestAgentSession<T extends Pick<Session, 'id' | 'agentId' | 'state' | 'lastAt'> & Partial<Pick<Session, 'botId'>>>(
+  agent: Pick<Agent, 'id' | 'kind' | 'deviceId'> & Partial<Pick<Agent, 'botId' | 'primarySessionId'>>,
   sessions: readonly T[],
 ): T | undefined {
-  const botWireId = isBot(agent) && agent.deviceId ? wireAgentId(agent.deviceId, agent.id) : null
+  if (agent.primarySessionId) {
+    const primary = sessions.find((s) => s.id === agent.primarySessionId && s.state !== 'archived')
+    if (primary) return primary
+  }
+  const botWireId = isBot(agent)
+    ? (agent.botId ?? (agent.deviceId ? wireAgentId(agent.deviceId, agent.id) : agent.id))
+    : null
   const isSuper = agent.kind === 'super'
   let best: T | undefined
   for (const s of sessions) {
     if (s.state === 'archived') continue
     const matched =
-      s.agentId === agent.id
+      (botWireId !== null && s.botId === botWireId)
+      || (isSuper && s.botId === 'chief')
+      || (!s.botId && s.agentId === agent.id)
+      || (isBot(agent) && s.agentId === agent.id)
       || (botWireId !== null && !s.agentId.includes(':') && s.agentId === botWireId)
       || (isSuper && (s.agentId === 'chief' || s.agentId === 'ag_chief' || s.agentId.endsWith(':chief')))
     if (!matched) continue
     if (!best || s.lastAt.localeCompare(best.lastAt) > 0) best = s
   }
   return best
+}
+
+/**
+ * Resolve the owning UI `Agent` for a session.
+ * When a Bot has switched to a local CLI executor (`claude` / `codex`), `session.agentId` points at the
+ * underlying host CLI while `session.botId` preserves Bot ownership — match by `botId`/`primarySessionId` first.
+ */
+export function resolveSessionAgent<A extends Pick<Agent, 'id' | 'kind' | 'deviceId'> & Partial<Pick<Agent, 'botId' | 'primarySessionId'>>>(
+  session: (Pick<Session, 'id' | 'agentId'> & Partial<Pick<Session, 'botId'>>) | null | undefined,
+  agents: readonly A[],
+): A | undefined {
+  if (!session) return undefined
+  if (session.botId) {
+    const byBot = agents.find((a) => {
+      if (a.primarySessionId && a.primarySessionId === session.id) return true
+      if (a.botId && a.botId === session.botId) return true
+      if (session.botId === 'chief' && a.kind === 'super') return true
+      if (isBot(a)) {
+        const raw = a.deviceId ? wireAgentId(a.deviceId, a.id) : a.id
+        if (raw === session.botId) return true
+      }
+      return false
+    })
+    if (byBot) return byBot
+  }
+  const byPrimary = agents.find((a) => a.primarySessionId && a.primarySessionId === session.id)
+  if (byPrimary) return byPrimary
+  return agents.find((a) => a.id === session.agentId)
 }
 
 /**

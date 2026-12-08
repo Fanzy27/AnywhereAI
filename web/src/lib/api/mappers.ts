@@ -29,9 +29,9 @@ export interface HubDeviceMeta {
   remoteHome?: string
   [k: string]: unknown
 }
-export interface HubAgent { id: string; deviceId: string; deviceName: string; deviceOnline: boolean; deviceMeta?: HubDeviceMeta; kind: string; name?: string; role?: string; projectId?: string; state: string; loginHint?: string; defaultPermission?: 'read' | 'write' | 'full'; preferences?: AgentPreferences; engine?: { runtime?: string; version?: string; model?: string }; capabilities?: { fork?: 'native' | 'snapshot' | 'none'; ask?: AskMode[]; compact?: boolean; steer?: boolean; queue?: { supported?: boolean; durable?: boolean }; commands?: boolean; skills?: boolean; planMode?: boolean; awaitingModel?: boolean }; delivery?: AgentDeliveryCapabilities }
+export interface HubAgent { id: string; deviceId: string; deviceName: string; deviceOnline: boolean; deviceMeta?: HubDeviceMeta; kind: string; name?: string; role?: string; instructions?: string | null; color?: string | null; botId?: string; botStatus?: 'active' | 'disabled' | 'deleted'; executionMode?: 'server' | 'local'; executorKind?: 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp'; executorEngine?: 'dsh' | 'claude' | 'codex' | 'antigravity' | 'external' | 'other'; hostDeviceId?: string | null; hostAgentId?: string | null; primarySessionId?: string | null; runtimeHealth?: 'healthy' | 'degraded' | 'circuit_open'; projectId?: string; state: string; loginHint?: string; loginCommand?: string; resumeCommand?: string; defaultModes?: AgentModeDecl[]; defaultPermission?: 'read' | 'write' | 'full'; preferences?: AgentPreferences; engine?: { runtime?: string; version?: string; model?: string }; capabilities?: { fork?: 'native' | 'snapshot' | 'none'; ask?: AskMode[]; compact?: boolean; steer?: boolean; queue?: { supported?: boolean; durable?: boolean }; commands?: boolean; skills?: boolean; planMode?: boolean; awaitingModel?: boolean }; delivery?: AgentDeliveryCapabilities }
 /** `presence` / `tools` / `meta` are what the device declared in `node.hello` (GET /devices passes them through). */
-export interface HubDevice { id: string; name: string; platform: string; createdAt: number; revoked: boolean; online: boolean; role?: 'device' | 'client'; clientKind?: string; lastUsedAt?: number; presence?: { state?: string; lastActivityAt?: number; focusApp?: string; battery?: number; active?: boolean } | null; tools?: { name?: string; tier?: string; description?: string }[]; agents: unknown[]; meta?: HubDeviceMeta }
+export interface HubDevice { id: string; name: string; platform: string; createdAt: number; revoked: boolean; online: boolean; role?: 'device' | 'client'; clientKind?: string; appVersion?: string; lastUsedAt?: number; presence?: { state?: string; lastActivityAt?: number; focusApp?: string; battery?: number; active?: boolean } | null; tools?: { name?: string; tier?: string; description?: string }[]; agents: unknown[]; meta?: HubDeviceMeta }
 
 /** Session fields the hub owns that are not part of the demo `Session` shape (data/types.ts belongs to the chat track). */
 export type SessionTitleSource = 'default' | 'auto' | 'user' | 'engine'
@@ -133,6 +133,8 @@ export function mapAgent(a: HubAgent): Agent {
     state: a.deviceOnline === false ? 'offline' : (READINESS[a.state] ?? 'idle'),
     ...(a.deviceOnline !== false && a.state === 'needs_login' ? { needsLogin: true } : {}),
     ...(str(a.loginHint) ? { loginHint: str(a.loginHint)! } : {}),
+    ...(str(a.loginCommand) ? { loginCommand: str(a.loginCommand)! } : {}),
+    ...(str(a.resumeCommand) ? { resumeCommand: str(a.resumeCommand)! } : {}),
     ...(defaultPermission ? { defaultPermission } : {}),
     ...(preferences ? { preferences } : {}),
     // Engine id (`claude`, `codex`, `dsh`, `antigravity`, …): the key into the native permission-mode table.
@@ -148,6 +150,17 @@ export function mapAgent(a: HubAgent): Agent {
     ...(a.capabilities?.skills !== undefined ? { skills: a.capabilities.skills } : {}),
     ...(a.capabilities?.planMode !== undefined ? { planMode: a.capabilities.planMode } : {}),
     ...(a.capabilities?.awaitingModel === true ? { awaitingModel: true } : {}),
+    ...(str(a.botId) ? { botId: str(a.botId)! } : {}),
+    ...(a.botStatus ? { botStatus: a.botStatus } : {}),
+    ...(str(a.instructions) ? { instructions: str(a.instructions)! } : {}),
+    ...(str(a.color) ? { color: str(a.color)! } : {}),
+    ...(a.executionMode ? { executionMode: a.executionMode } : {}),
+    ...(a.executorKind ? { executorKind: a.executorKind } : {}),
+    ...(a.executorEngine ? { executorEngine: a.executorEngine } : {}),
+    ...(a.hostDeviceId !== undefined ? { hostDeviceId: a.hostDeviceId } : {}),
+    ...(a.hostAgentId !== undefined ? { hostAgentId: a.hostAgentId } : {}),
+    ...(a.primarySessionId !== undefined ? { primarySessionId: a.primarySessionId } : {}),
+    ...(a.runtimeHealth ? { runtimeHealth: a.runtimeHealth } : {}),
   }
 }
 
@@ -159,6 +172,9 @@ export function mapSession(s: SessionMeta): MappedSession {
     ...(s.projectId !== undefined ? { projectId: s.projectId } : {}),
     ...(s.projectPin ? { projectPin: s.projectPin } : {}),
     state: s.state, startedBy: s.startedBy, writes: s.writes, permissionMode: s.permissionMode ?? (s.writes ? 'write' : 'read'), ...(s.taskId ? { taskId: s.taskId } : {}),
+    ...(s.botId !== undefined ? { botId: s.botId } : {}),
+    ...(s.executionMode ? { executionMode: s.executionMode } : {}),
+    ...(s.executorKind ? { executorKind: s.executorKind } : {}),
     lastAt: iso(s.lastAt ?? s.createdAt),
     ...(typeof s.lastReadAt === 'number' && s.lastReadAt > 0 ? { lastReadAt: s.lastReadAt } : {}),
     ...(s.queued ? { queued: s.queued } : {}),

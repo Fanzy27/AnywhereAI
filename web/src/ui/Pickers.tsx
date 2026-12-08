@@ -25,6 +25,7 @@ import { Calendar, Clock } from 'lucide-react'
 import { Check, ChevronDown, ChevronLeft, ChevronRight, Search, X } from './icons'
 import { useLang, useT } from '../lib/i18n'
 import { createImeGuard, isImeEvent, type ImeGuard } from './ime'
+import { useSheetDragToClose } from './sheetDrag'
 
 const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(' ')
 
@@ -89,6 +90,7 @@ function PickerSurface({
   const panelRef = useRef<HTMLDivElement>(null)
   const [pos, setPos] = useState<CSSProperties | null>(null)
   const phone = usePhoneViewport()
+  const sheetDrag = useSheetDragToClose(open && phone, onClose)
 
   useNestedEscape(open, onClose)
 
@@ -162,17 +164,20 @@ function PickerSurface({
           aria-modal="true"
           aria-label={title || ariaLabel}
           className={cx('ui-picker-sheet', className)}
+          style={sheetDrag.sheetStyle}
           onClick={(e) => e.stopPropagation()}
         >
-          <div className="ui-picker-grip" aria-hidden />
-          {title && (
-            <div className="ui-picker-head">
-              <h4 className="ui-picker-title clamp-1">{title}</h4>
-              <button type="button" className="ui-picker-close" aria-label={t('common.close')} onClick={onClose}>
-                <X size={16} strokeWidth={1.85} aria-hidden />
-              </button>
-            </div>
-          )}
+          <div className="sheet-handle-zone" {...sheetDrag.handleProps}>
+            <div className="ui-picker-grip" aria-hidden />
+            {title && (
+              <div className="ui-picker-head">
+                <h4 className="ui-picker-title clamp-1">{title}</h4>
+                <button type="button" className="ui-picker-close" aria-label={t('common.close')} onClick={onClose}>
+                  <X size={16} strokeWidth={1.85} aria-hidden />
+                </button>
+              </div>
+            )}
+          </div>
           {children}
         </div>
       </>,

@@ -747,6 +747,21 @@
   transition: background var(--t-micro), border-color var(--t-micro), color var(--t-micro);
 }
 .ext-acc-att-chip:hover { background: var(--surface-3); border-color: var(--line-strong); text-decoration: none; }
+.ext-acc-att-chip.is-html-interactive {
+  border-color: color-mix(in srgb, var(--ok, #16a34a) 36%, var(--line));
+  background: color-mix(in srgb, var(--ok, #16a34a) 7%, var(--surface-2));
+}
+.ext-acc-att-chip.is-html-interactive:hover {
+  border-color: color-mix(in srgb, var(--ok, #16a34a) 55%, var(--line));
+  background: color-mix(in srgb, var(--ok, #16a34a) 12%, var(--surface-2));
+}
+.ext-acc-att-badge {
+  display: inline-flex; align-items: center;
+  height: 17px; padding: 0 6px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 500; line-height: 1; flex: none;
+  color: var(--ok, #15803d);
+  background: color-mix(in srgb, var(--ok, #16a34a) 14%, transparent);
+}
 .ext-acc-att-chip.is-active { background: var(--surface-card); border-color: var(--text-3); color: var(--text); }
 .ext-acc-att-chip.is-offline { opacity: .72; }
 .ext-acc-att-chip > svg { flex: none; color: var(--text-2); }
@@ -958,3 +973,16 @@
   .ext-route-tab { min-height: var(--tap); padding: 4px 12px; }
   .ext-cli-cwd { font-size: 16px; min-height: var(--tap); }
 }
+
+/* Batch 3 Candidate inline edit & expandable diff (INB-05) */
+.ext-cand-edit {
+  display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;
+  border-radius: 10px; border: 1px solid var(--line-strong); background: var(--surface-2);
+}
+.ext-cand-edit-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+@media (max-width: 719px) { .ext-cand-edit-grid { grid-template-columns: 1fr; } }
+.ext-more-btn {
+  display: block; width: 100%; text-align: left; border: 0; background: transparent;
+  cursor: pointer; font: inherit; transition: color var(--t-micro), background var(--t-micro);
+}
+.ext-more-btn:hover { color: var(--accent); background: var(--surface-2); }

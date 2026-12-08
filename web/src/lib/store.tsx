@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useLayoutEffect, use
 import { createStoreBox, useStoreBoxSelector, useTrackedStore, type StoreBox } from './storeTracked.ts'
 import { ensurePackNodes } from './presets'
 import { buildMock, localIso, NOW, type Mock } from '../data/mock'
-import type { Lang, ThemePref, AccentId, InboxItem, CalEvent, DocNode, Task, Session, SessionState, TodoItem, TodoState } from '../data/types'
+import type { Agent, Lang, ThemePref, AccentId, InboxItem, CalEvent, DocNode, Task, Session, SessionState, TodoItem, TodoState } from '../data/types'
 import { ACCENT_IDS, applyAccent, getPrefs, setPrefs } from '../pages/settings/prefs'
 import { buildFirstPrompt, deriveTodoState, resolveLaunchPreview, todoSessionTitle, todoStateOf, TODO_ACTIVE, type LaunchOptions, type LaunchResult } from './todoLaunchCore'
 import { I18nProvider, translate } from './i18n'
@@ -196,6 +196,16 @@ export interface StoreContextValue extends Mock {
   launchTodoLive: (todoId: string, opts?: LaunchOptions) => Promise<LaunchResult>
   /** Edit a todo's details (text, notes, acceptance, links, priority, due, assigned agent) and sync its companion detail Markdown doc. */
   updateTodo: (todoId: string, patch: TodoDetailsPatch) => boolean
+  /** Delete a todo line from its source Markdown document with an Undo toast. */
+  deleteTodo: (todoId: string) => boolean
+  /** Move a todo to any Kanban / lifecycle state (`open` / `ready` / `running` / `review` / `done` / `blocked` / `cancelled`). */
+  setTodoState: (todoId: string, nextState: TodoState) => boolean
+  /** Batch-update multiple todos (status/done/due/priority) in one Markdown transaction with an Undo toast. */
+  batchUpdateTodos: (todoIds: string[], patch: Partial<Pick<TodoItem, 'done' | 'state' | 'due' | 'priority'>>) => number
+  /** Batch-delete multiple todos in one Markdown transaction with a single Undo toast. */
+  batchDeleteTodos: (todoIds: string[]) => number
+  /** Demo-mode helper: update a mock agent's editable fields locally so Bot settings work in Demo mode too. */
+  updateDemoAgent: (agentId: string, patch: Partial<Pick<Agent, 'name' | 'role' | 'instructions' | 'model' | 'color' | 'botStatus' | 'state'>>) => void
   /** Ensure the todo has a companion Markdown detail document (`inbox/tasks/<slug>` or `projects/<id>/<slug>`) and link it via `[[path|详情]]`. */
   ensureTodoDetailDoc: (todoId: string, patch?: TodoDetailsPatch) => string | null
   bindSession: (todoId: string, sessionId: string) => boolean
@@ -216,7 +226,7 @@ export interface StoreContextValue extends Mock {
   addCapture: (text: string) => void
   /** The journal document of `date` (default: today) at its sharded path; created from the daily template when absent. Never builds the path by hand (lib/shard.ts). */
   ensureJournalDoc: (date?: string) => { path: string; created: boolean; undo: () => void }
-  putEvent: (event: CalEvent) => void
+  putEvent: (event: CalEvent) => (() => void) | null
   putTask: (task: Task) => void
   removeTask: (id: string) => void
   documentBodies: Record<string, string>
@@ -568,7 +578,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (from === to) return [{ path: from, update: (md) => applyEventPatch(md, prev.id, fullPatch(prev, ev), { docPath: from }), inverse: (md) => applyEventPatch(md, prev.id, fullPatch(ev, without(prev, 'doc') as CalEvent), { docPath: from }) }]
     return [{ path: from, update: (md) => removeEvent(md, prev.id, { docPath: from }), inverse: (md) => appendEvent(md, without(prev, 'doc') as CalEvent, { docPath: from }) }, add(to)]
   }, [])
-  const putEvent = useCallback((event: CalEvent) => { editDocs(eventEdits(liveIndex().events.find((e) => e.id === event.id), event)) }, [editDocs, eventEdits, liveIndex])
+  const putEvent = useCallback((event: CalEvent) => editDocs(eventEdits(liveIndex().events.find((e) => e.id === event.id), event)), [editDocs, eventEdits, liveIndex])
   const putTask = useCallback((task: Task) => setData((current) => ({ ...current, tasks: current.tasks.some((item) => item.id === task.id) ? current.tasks.map((item) => item.id === task.id ? task : item) : [...current.tasks, task] })), [])
   const removeTask = useCallback((id: string) => setData((current) => ({ ...current, tasks: current.tasks.filter((task) => task.id !== id) })), [])
   const [handledIds, setHandled] = useState<string[]>([])
@@ -815,6 +825,72 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const done = !todo.done
     editDocs([todoEdit(todo, { done, state: done ? 'done' : todo.sessionIds?.length ? 'ready' : 'open' })])
   }, [liveIndex, editDocs, todoEdit])
+  const deleteTodo = useCallback((todoId: string): boolean => {
+    const todo = liveIndex().todos.find((x) => x.id === todoId)
+    if (!todo) return false
+    const path = todo.doc?.path ?? INBOX_TASKS
+    const defaultProject = defaultProjectOf(docInfos().find((d) => d.path === path))
+    const saved = without(todo, 'doc')
+    const undo = editDocs([{
+      path,
+      update: (md) => removeTodo(md, todo.id, { docPath: path }),
+      inverse: (md) => appendTodo(md, saved, { defaultProject }),
+    }])
+    toast(tr('todo.toast.deleted'), undo ? { undo } : undefined)
+    return true
+  }, [liveIndex, docInfos, editDocs, toast, tr])
+  const setTodoState = useCallback((todoId: string, nextState: TodoState): boolean => {
+    const todo = liveIndex().todos.find((x) => x.id === todoId)
+    if (!todo) return false
+    const done = nextState === 'done'
+    const patch: Partial<TodoItem> = {
+      done,
+      state: nextState,
+      ...(nextState !== 'blocked' ? { blockedReason: undefined } : {}),
+    }
+    editDocs([todoEdit(todo, patch)])
+    return true
+  }, [liveIndex, editDocs, todoEdit])
+  const batchUpdateTodos = useCallback((todoIds: string[], patch: Partial<Pick<TodoItem, 'done' | 'state' | 'due' | 'priority'>>): number => {
+    const idSet = new Set(todoIds)
+    const matched = liveIndex().todos.filter((x) => idSet.has(x.id))
+    if (!matched.length) return 0
+    const normalizedPatch: Partial<TodoItem> = {
+      ...patch,
+      ...(patch.state !== undefined && patch.done === undefined ? { done: patch.state === 'done' } : {}),
+      ...(patch.done !== undefined && patch.state === undefined ? { state: patch.done ? 'done' : 'open' } : {}),
+    }
+    const undo = editDocs(matched.map((todo) => todoEdit(todo, normalizedPatch)))
+    if (undo) {
+      toast(tr('todo.board.batchUpdated', { n: matched.length }), { tone: 'ok', undo })
+    }
+    return matched.length
+  }, [liveIndex, editDocs, todoEdit, toast, tr])
+  const batchDeleteTodos = useCallback((todoIds: string[]): number => {
+    const idSet = new Set(todoIds)
+    const matched = liveIndex().todos.filter((x) => idSet.has(x.id))
+    if (!matched.length) return 0
+    const infos = docInfos()
+    const edits: DocEdit[] = matched.map((todo) => {
+      const path = todo.doc?.path ?? INBOX_TASKS
+      const defaultProject = defaultProjectOf(infos.find((d) => d.path === path))
+      const saved = without(todo, 'doc')
+      return {
+        path,
+        update: (md) => removeTodo(md, todo.id, { docPath: path }),
+        inverse: (md) => appendTodo(md, saved, { defaultProject }),
+      }
+    })
+    const undo = editDocs(edits)
+    toast(tr('todo.board.batchDeleted', { n: matched.length }), undo ? { undo } : undefined)
+    return matched.length
+  }, [liveIndex, docInfos, editDocs, toast, tr])
+  const updateDemoAgent = useCallback((agentId: string, patch: Partial<Pick<Agent, 'name' | 'role' | 'instructions' | 'model' | 'color' | 'botStatus' | 'state'>>) => {
+    setData((d) => ({
+      ...d,
+      agents: d.agents.map((a) => (a.id === agentId ? { ...a, ...patch } : a)),
+    }))
+  }, [])
   const undoSettled = useCallback((id: string) => { settledUndos.current.get(id)?.(); setData((d) => ({ ...d, settled: d.settled.map((s) => (s.id === id ? { ...s, undone: true } : s)) })); toast(tr('toast.undone')) }, [toast, tr])
   const [stopFlight, setStopFlight] = useState<StopFlightSnapshot>(() => ({
     stoppingAgentIds: new Set<string>(),
@@ -954,10 +1030,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     editDocs(edits)
   }, [liveIndex, todoEdit, editDocs])
   const syncTodoFromSession = useCallback((sessionId: string, state?: SessionState) => {
-    const st = state ?? dataRef.current.sessions.find((x) => x.id === sessionId)?.state ?? 'idle'
-    if (!dataRef.current.sessions.some((x) => x.id === sessionId)) return
-    setData((d) => settleSession(d, sessionId, st)); settleTodos(sessionId, st)
-  }, [settleSession, settleTodos])
+    const curSessions = liveRef.current ? liveSessions.data : dataRef.current.sessions
+    const st = state ?? curSessions.find((x) => x.id === sessionId)?.state ?? 'idle'
+    if (!curSessions.some((x) => x.id === sessionId)) return
+    if (!liveRef.current) setData((d) => settleSession(d, sessionId, st))
+    settleTodos(sessionId, st)
+  }, [liveSessions.data, settleSession, settleTodos])
 
   const launchTodo = useCallback((todoId: string, o: LaunchOptions = {}): LaunchResult => {
     if (!demoRef.current) { toast(langRef.current === 'zh' ? '请在对话页选择真实 Agent 发起会话' : 'Open a real agent session from Chat'); return {ok:false,code:'E_NO_AGENT'} }
@@ -1085,7 +1163,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (pv.project && !pv.isProjectBotTarget && pv.cwd && !isPathWithinRoot(pv.cwd, pv.project.rootPath)) {
       return { ok: false, code: 'E_LAUNCH_FAILED', detail: 'E_FORBIDDEN' }
     }
-    const text = o.prompt?.trim() || buildFirstPrompt(todo, tr, { cwd: pv.cwd, writes: pv.writes, ...(pv.budget ? { budget: pv.budget } : {}), mode })
+    const text = o.prompt?.trim() || buildFirstPrompt(todo, tr, {
+      cwd: pv.cwd,
+      writes: pv.writes,
+      ...(pv.budget ? { budget: pv.budget } : {}),
+      mode,
+      includeRef: Boolean(pv.isProjectBotTarget),
+    })
     launching.current.add(todoId)
     try {
       if (pv.isProjectBotTarget && pv.project) {
@@ -1096,9 +1180,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const sessionId = pv.project.botSessionId || (await openLiveSession({ deviceId: botDeviceId, agentId: botAgentId })).id
         const inputId = crypto.randomUUID()
         await hubClient.post(`/api/v1/sessions/${encodeURIComponent(sessionId)}/messages`, { text, when: 'after_turn', inputId, clientMessageId: `cm_${inputId}`, origin: { kind: 'user' } })
-        // Do NOT lock `todo.activeSessionId = botSessionId`, so the Project Bot can call `todo_launch` for an execution session.
+        // Record the keeper back-link in `sessionIds` + `state: 'ready'` WITHOUT locking `activeSessionId`,
+        // so the Project Bot can still call Core's `todo_launch` without triggering `E_ALREADY_LAUNCHED`.
+        const curState = todoStateOf(todo)
+        const undoRoute = editDocs([todoEdit(todo, {
+          done: false,
+          ...(curState === 'open' || curState === 'done' || curState === 'cancelled' ? { state: 'ready' as const } : {}),
+          blockedReason: undefined,
+          sessionIds: Array.from(new Set([...(todo.sessionIds ?? []), sessionId])),
+          launch: { ...todo.launch, agentId: botAgentId, deviceId: botDeviceId, cwd: pv.cwd || undefined, writes: pv.writes, approval: pv.approval },
+        })])
         void liveSessions.refresh()
-        toast(tr('todoLaunch.toast.routedKeeper', { agent: agent.name }), { tone: 'ok' })
+        toast(tr('todoLaunch.toast.routedKeeper', { agent: agent.name }), { tone: 'ok', ...(undoRoute ? { undo: undoRoute } : {}) })
         return { ok: true, sessionId, queued: false, mode: 'attach' }
       }
       const targetDeviceId = pv.project ? pv.project.deviceId : agent.deviceId!
@@ -1113,9 +1206,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         await hubClient.post(`/api/v1/sessions/${encodeURIComponent(sessionId)}/messages`, { text, when: target ? 'after_turn' : 'now', inputId, clientMessageId: `cm_${inputId}`, origin: { kind: 'user' } })
       }
       // the binding lives in the todo's machine comment; the session state is read live from the hub (no doc write per turn)
-      editDocs([todoEdit(todo, { done: false, state: 'launching', activeSessionId: sessionId, blockedReason: undefined, sessionIds: Array.from(new Set([...(todo.sessionIds ?? []), sessionId])), launch: { ...todo.launch, agentId: agent.id, deviceId: targetDeviceId, cwd: pv.cwd || undefined, writes: pv.writes, approval: pv.approval } })])
+      const undoLaunch = editDocs([todoEdit(todo, { done: false, state: 'launching', activeSessionId: sessionId, blockedReason: undefined, sessionIds: Array.from(new Set([...(todo.sessionIds ?? []), sessionId])), launch: { ...todo.launch, agentId: agent.id, deviceId: targetDeviceId, cwd: pv.cwd || undefined, writes: pv.writes, approval: pv.approval } })])
       void liveSessions.refresh()
-      toast(tr(mode === 'attach' ? 'todoLaunch.toast.attached' : 'todoLaunch.toast.started', { agent: agent.name }), { tone: 'ok' })
+      toast(tr(mode === 'attach' ? 'todoLaunch.toast.attached' : 'todoLaunch.toast.started', { agent: agent.name }), { tone: 'ok', ...(undoLaunch ? { undo: undoLaunch } : {}) })
       return { ok: true, sessionId, queued: false, mode }
     } catch (e) {
       const code = isApiError(e) ? e.code : 'E_NETWORK'
@@ -1127,19 +1220,33 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [liveIndex, liveSessions, liveAgents.data, liveDevices.data, liveProjects.data, tr, editDocs, todoEdit, toast])
 
   const bindSession = useCallback((todoId: string, sessionId: string) => {
-    const s = data.sessions.find((x) => x.id === sessionId), todo = liveIndex().todos.find((x) => x.id === todoId)
+    const curSessions = liveRef.current ? liveSessions.data : data.sessions
+    const s = curSessions.find((x) => x.id === sessionId), todo = liveIndex().todos.find((x) => x.id === todoId)
     if (!s || !todo || s.state === 'archived') return false
-    setData((d) => ({ ...d, sessions: d.sessions.map((x) => x.id === sessionId ? { ...x, todoIds: Array.from(new Set([...(x.todoIds ?? []), todoId])) } : x) }))
+    if (!liveRef.current) {
+      setData((d) => ({ ...d, sessions: d.sessions.map((x) => x.id === sessionId ? { ...x, todoIds: Array.from(new Set([...(x.todoIds ?? []), todoId])) } : x) }))
+    }
     editDocs([todoEdit(todo, { activeSessionId: sessionId, taskId: s.taskId ?? todo.taskId, sessionIds: Array.from(new Set([...(todo.sessionIds ?? []), sessionId])), state: s.state === 'idle' ? 'ready' : deriveTodoState(s.state, 'ready') })])
     toast(tr('todoLaunch.toast.bound'), { tone: 'ok' })
     return true
-  }, [data.sessions, liveIndex, editDocs, todoEdit, tr, toast])
+  }, [liveSessions.data, data.sessions, liveIndex, editDocs, todoEdit, tr, toast])
   const unbindSession = useCallback((todoId: string, sessionId?: string) => {
     const todo = liveIndex().todos.find((x) => x.id === todoId); const sid = sessionId ?? todo?.activeSessionId
     if (!todo || !sid) return
-    setData((d) => ({ ...d, sessions: d.sessions.map((x) => x.id === sid ? { ...x, todoIds: (x.todoIds ?? []).filter((id) => id !== todoId) } : x) }))
-    editDocs([todoEdit(todo, { activeSessionId: todo.activeSessionId === sid ? undefined : todo.activeSessionId, state: todo.activeSessionId === sid && TODO_ACTIVE.includes(todoStateOf(todo)) ? 'ready' : todo.state })])
-    toast(tr('todoLaunch.toast.unbound'))
+    if (!liveRef.current) {
+      setData((d) => ({ ...d, sessions: d.sessions.map((x) => x.id === sid ? { ...x, todoIds: (x.todoIds ?? []).filter((id) => id !== todoId) } : x) }))
+    }
+    const nextSessionIds = (todo.sessionIds ?? []).filter((id) => id !== sid)
+    const nextActive = todo.activeSessionId === sid ? undefined : todo.activeSessionId
+    const nextState = todo.activeSessionId === sid && TODO_ACTIVE.includes(todoStateOf(todo))
+      ? (nextSessionIds.length ? 'ready' : 'open')
+      : (!nextActive && nextSessionIds.length === 0 && todoStateOf(todo) === 'ready' ? 'open' : todo.state)
+    const undo = editDocs([todoEdit(todo, {
+      activeSessionId: nextActive,
+      sessionIds: nextSessionIds.length ? nextSessionIds : undefined,
+      state: nextState,
+    })])
+    toast(tr('todoLaunch.toast.unbound'), undo ? { undo } : undefined)
   }, [liveIndex, editDocs, todoEdit, tr, toast])
   const markTodo = useCallback((todoId: string, to: Extract<TodoState, 'done' | 'review' | 'cancelled' | 'blocked'>, reason?: string) => {
     const todo = liveIndex().todos.find((x) => x.id === todoId); if (!todo) return
@@ -1149,14 +1256,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const spawn: TodoItem | undefined = to === 'done' && todo.recur ? { ...without(todo, 'doc'), id: `${todoId}_r${Date.now().toString(36)}`, done: false, state: 'open', sessionIds: undefined, activeSessionId: undefined, taskId: undefined, resultSummary: undefined } : undefined
     editDocs([{ ...patch, update: (md) => { const next = patch.update(md); return spawn ? appendTodo(next, spawn, { defaultProject }) : next } }])
     if (to === 'done' && todo.resultSummary) {
-      const receipt = { id: `td_done_${todoId}`, kind: 'approval' as const, text: todo.resultSummary, docTitle: todo.project ?? tr('capture.inboxDoc'), docPath: INBOX_TASKS, at: localIso(clockNow()), by: data.agents.find((a) => a.id === data.sessions.find((x) => x.id === todo.activeSessionId)?.agentId)?.name ?? tr('common.you') }
+      const curAgents = liveRef.current ? liveAgents.data : data.agents
+      const curSessions = liveRef.current ? liveSessions.data : data.sessions
+      const receipt = { id: `td_done_${todoId}`, kind: 'approval' as const, text: todo.resultSummary, docTitle: todo.project ?? tr('capture.inboxDoc'), docPath: INBOX_TASKS, at: localIso(clockNow()), by: curAgents.find((a) => a.id === curSessions.find((x) => x.id === todo.activeSessionId)?.agentId)?.name ?? tr('common.you') }
       setData((d) => ({ ...d, settled: [receipt, ...d.settled] }))
     }
     if (to === 'review') toast(tr('todoLaunch.toast.review'))
-  }, [liveIndex, docInfos, editDocs, todoEdit, data.agents, data.sessions, tr, toast])
+  }, [liveIndex, docInfos, editDocs, todoEdit, liveAgents.data, liveSessions.data, data.agents, data.sessions, tr, toast])
   const markResult = useCallback((sessionId: string, msg: { id: string; text: string }, on = true) => {
     setData((d) => ({ ...d, chat: d.chat.map((m) => m.id === msg.id ? { ...m, result: on } : m) }))
-    editDocs(liveIndex().todos.filter((x) => x.activeSessionId === sessionId).map((x) => todoEdit(x, { resultSummary: on ? msg.text : undefined })))
+    editDocs(liveIndex().todos.filter((x) => x.activeSessionId === sessionId || x.sessionIds?.includes(sessionId)).map((x) => todoEdit(x, { resultSummary: on ? msg.text : undefined })))
   }, [liveIndex, editDocs, todoEdit])
 
   const visibleDocs = useMemo(() => {
@@ -1209,13 +1318,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [live, liveInbox.data, liveExtraction.data, tr])
   const value: Store = useMemo(() => ({
     ...data, docs: visibleDocs, ...(live ? {devices:liveDevices.data,agents:derivedLiveAgents,sessions:liveSessions.data,tasks:mergedLiveTasks,inbox:mergedLiveInbox,chat:[],sources:liveSources.data} : {}), todos, events, lang, setLang, theme, setTheme, accent, setAccent, inboxTotal, approve, reject, batchDecideDemo, snooze, answer, handledIds,
-    toggleTodo, addTodo, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, undoSettled, stopAgent, stopSession, stopAll,
+    toggleTodo, addTodo, launchTodo, launchTodoLive, updateTodo, deleteTodo, setTodoState, batchUpdateTodos, batchDeleteTodos, updateDemoAgent, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, undoSettled, stopAgent, stopSession, stopAll,
     stoppingAgentIds: stopFlight.stoppingAgentIds, stoppingSessionIds: stopFlight.stoppingSessionIds, stoppingAll: stopFlight.stoppingAll,
     addCapture, ensureJournalDoc, quietHours, setQuietHours,
     putEvent, putTask, removeTask, documentBodies, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, hydrateDocumentBody: putLocal, syncExternalFiles,
     autoApprove, setAutoApprove: (k, v) => setAuto((a) => ({ ...a, [k]: v })),
     commandOpen, setCommandOpen, captureOpen, setCaptureOpen, toasts, toast, dismissToast, online,
-  }), [live, online, visibleDocs, liveDevices.data,derivedLiveAgents,liveSessions.data,mergedLiveTasks,mergedLiveInbox,liveSources.data,data, todos, events, lang, setLang, theme, setTheme, accent, setAccent, inboxTotal, approve, reject, batchDecideDemo, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, stopFlight, addCapture, ensureJournalDoc, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, putLocal, syncExternalFiles])
+  }), [live, online, visibleDocs, liveDevices.data,derivedLiveAgents,liveSessions.data,mergedLiveTasks,mergedLiveInbox,liveSources.data,data, todos, events, lang, setLang, theme, setTheme, accent, setAccent, inboxTotal, approve, reject, batchDecideDemo, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, stopFlight, addCapture, ensureJournalDoc, launchTodo, launchTodoLive, updateTodo, deleteTodo, setTodoState, batchUpdateTodos, batchDeleteTodos, updateDemoAgent, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, putLocal, syncExternalFiles])
 
   const boxRef = useRef<StoreBox<Store> | null>(null)
   if (boxRef.current === null) boxRef.current = createStoreBox(value)

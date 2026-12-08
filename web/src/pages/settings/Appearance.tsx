@@ -2,6 +2,7 @@
 import { Button, Card, Segmented, Switch } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
+import { useMedia } from '../../lib/router'
 import type { Lang } from '../../data/types'
 import { electronPet } from '../../lib/desktopPet'
 import {
@@ -21,6 +22,7 @@ import { Row } from './shared'
 export function Appearance() {
   const t = useT()
   const { theme, setTheme, accent, setAccent, lang, setLang } = useStore()
+  const isPhone = useMedia('(max-width: 719px)')
   const p = usePrefs()
   const petBridge = electronPet()
 
@@ -47,27 +49,33 @@ export function Appearance() {
             onChange={(v) => { setAccent(v); setPrefs({}, 'accent') }}
           />
         </Row>
-        <Row label={t('settings.look.sidebarStyle')} hint={t('settings.look.sidebarStyle.hint')} savedId="sidebarStyle">
-          <SidebarStylePicker
-            label={t('settings.look.sidebarStyle')}
-            value={p.sidebarStyle}
-            onChange={(v) => { applySidebarStyle(v); setPrefs({ sidebarStyle: v }, 'sidebarStyle') }}
-          />
-        </Row>
-        <Row label={t('settings.look.mobileLayoutStyle')} hint={t('settings.look.mobileLayoutStyle.hint')} savedId="mobileLayoutStyle">
-          <MobileLayoutStylePicker
-            label={t('settings.look.mobileLayoutStyle')}
-            value={p.mobileLayoutStyle}
-            onChange={(v) => { applyMobileLayoutStyle(v); setPrefs({ mobileLayoutStyle: v }, 'mobileLayoutStyle') }}
-          />
-        </Row>
-        <Row label={t('settings.look.mobileInboxStyle')} hint={t('settings.look.mobileInboxStyle.hint')} savedId="mobileInboxStyle">
-          <MobileInboxStylePicker
-            label={t('settings.look.mobileInboxStyle')}
-            value={p.mobileInboxStyle}
-            onChange={(v) => { applyMobileInboxStyle(v); setPrefs({ mobileInboxStyle: v }, 'mobileInboxStyle') }}
-          />
-        </Row>
+        {!isPhone && (
+          <Row label={t('settings.look.sidebarStyle')} hint={t('settings.look.sidebarStyle.hint')} savedId="sidebarStyle">
+            <SidebarStylePicker
+              label={t('settings.look.sidebarStyle')}
+              value={p.sidebarStyle}
+              onChange={(v) => { applySidebarStyle(v); setPrefs({ sidebarStyle: v }, 'sidebarStyle') }}
+            />
+          </Row>
+        )}
+        {isPhone && (
+          <>
+            <Row label={t('settings.look.mobileLayoutStyle')} hint={t('settings.look.mobileLayoutStyle.hint')} savedId="mobileLayoutStyle">
+              <MobileLayoutStylePicker
+                label={t('settings.look.mobileLayoutStyle')}
+                value={p.mobileLayoutStyle}
+                onChange={(v) => { applyMobileLayoutStyle(v); setPrefs({ mobileLayoutStyle: v }, 'mobileLayoutStyle') }}
+              />
+            </Row>
+            <Row label={t('settings.look.mobileInboxStyle')} hint={t('settings.look.mobileInboxStyle.hint')} savedId="mobileInboxStyle">
+              <MobileInboxStylePicker
+                label={t('settings.look.mobileInboxStyle')}
+                value={p.mobileInboxStyle}
+                onChange={(v) => { applyMobileInboxStyle(v); setPrefs({ mobileInboxStyle: v }, 'mobileInboxStyle') }}
+              />
+            </Row>
+          </>
+        )}
         <Row label={t('settings.look.lang')} hint={t('settings.look.lang.hint')} savedId="lang">
           <Segmented<Lang> label={t('settings.look.lang')} value={lang}
             options={[{ value: 'zh', label: '中文' }, { value: 'en', label: 'English' }]}

@@ -70,6 +70,25 @@
 .console-meta { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s3); font-size: var(--fs-sm); color: var(--text-3); }
 .console-model { font-family: var(--mono); font-size: var(--fs-xs); }
 .console-row-actions { display: flex; align-items: center; gap: var(--s1); padding: var(--s2) var(--s1) 0 0; flex: none; }
+.console-stop-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: var(--r-pill);
+  background: var(--danger-soft);
+  border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent);
+  color: var(--danger);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  transition: background var(--t-micro), border-color var(--t-micro), color var(--t-micro);
+}
+.console-stop-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 18%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 46%, transparent);
+}
+.console-stop-btn svg { flex: none; }
 .console-list-narrow .console-row { flex-wrap: wrap; }
 .console-list-narrow .console-row-actions { padding: 0 0 var(--s2) calc(var(--s2) + 32px); }
 .console-row[data-state="working"] .dot-ok { animation: pulse-dot 2s ease-in-out infinite; }

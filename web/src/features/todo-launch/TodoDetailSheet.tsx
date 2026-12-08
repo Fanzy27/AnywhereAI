@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Compass, ExternalLink, Play } from 'lucide-react'
+import { Compass, ExternalLink, Play, Trash2 } from 'lucide-react'
 import { FileText, Plus, X } from '../../ui/icons'
 import type { DocNode, TodoItem } from '../../data/types'
 import { useStore } from '../../lib/store'
@@ -38,7 +38,7 @@ export function TodoDetailSheet({ todo, open, onClose, onStart, onOpenDoc }: {
   onOpenDoc?: (path: string) => void
 }) {
   const t = useT()
-  const { updateTodo, ensureTodoDetailDoc, agents, devices, docs, toast } = useStore()
+  const { updateTodo, deleteTodo, ensureTodoDetailDoc, agents, devices, docs, toast } = useStore()
   const monitorAgentId = useMonitor().data?.agentId ?? null
   const deviceLabel = (a: (typeof agents)[number]) => a.deviceName ?? (a.deviceId ? devices.find((d) => d.id === a.deviceId)?.name : undefined)
   const [text, setText] = useState(todo.text)
@@ -279,6 +279,19 @@ export function TodoDetailSheet({ todo, open, onClose, onStart, onOpenDoc }: {
         </div>
 
         <div className="tl-foot">
+          <Button
+            type="button"
+            variant="danger"
+            icon={Trash2}
+            style={{ marginRight: 'auto' }}
+            data-testid="todo-detail-delete-btn"
+            onClick={() => {
+              deleteTodo(todo.id)
+              onClose()
+            }}
+          >
+            {t('todo.ctx.delete')}
+          </Button>
           <Button type="button" variant="ghost" onClick={onClose}>{t('todoDetail.cancel')}</Button>
           {onStart && <Button type="button" variant="secondary" icon={Play} onClick={() => { save(); onClose(); onStart() }}>{t('todoDetail.saveStart')}</Button>}
           <Button type="submit" variant="primary">{t('todoDetail.save')}</Button>

@@ -299,9 +299,36 @@ export function resolveLaunchPreview(ctx: PreviewCtx, todo: TodoItem, o: Partial
   }
 }
 
+/**
+ * Resolve all todos linked to `sessionId`.
+ * In Live mode, Hub sessions do not carry a `todoIds` array (the Markdown vault is the source of truth),
+ * so match directly on `todo.activeSessionId` and `todo.sessionIds`.
+ * In Demo mode, honor `session.todoIds` when present while still matching `activeSessionId`.
+ */
+export function resolveTodosForSession(
+  todos: readonly TodoItem[],
+  sessions: readonly Session[],
+  sessionId: string,
+  live: boolean,
+): TodoItem[] {
+  if (!sessionId) return []
+  if (live) {
+    return todos.filter((x) => x.activeSessionId === sessionId || Boolean(x.sessionIds?.includes(sessionId)))
+  }
+  const sess = sessions.find((s) => s.id === sessionId)
+  if (!sess?.todoIds) {
+    return todos.filter((x) => x.activeSessionId === sessionId || Boolean(x.sessionIds?.includes(sessionId)))
+  }
+  return todos.filter((x) => x.activeSessionId === sessionId || (Boolean(x.sessionIds?.includes(sessionId)) && sess.todoIds!.includes(x.id)))
+}
+
 /** Todo → first prompt (docs/todo-sessions.md §5). Every section is skipped when empty; budget is omitted unless explicitly provided. */
-export function buildFirstPrompt(todo: TodoItem, t: T, opts: { cwd?: string; writes?: boolean; budget?: { minutes: number; tokensK: number }; mode?: TodoLaunchMode } = {}): string {
+export function buildFirstPrompt(todo: TodoItem, t: T, opts: { cwd?: string; writes?: boolean; budget?: { minutes: number; tokensK: number }; mode?: TodoLaunchMode; includeRef?: boolean } = {}): string {
   const out: string[] = [t('todoLaunch.prompt.todo', { text: todo.text })]
+  if (opts.includeRef) {
+    const refParts = [`todo_id=${todo.id}`, ...(todo.doc?.path ? [`doc=${todo.doc.path}`] : [])]
+    out.push(`[${refParts.join(' · ')}]`)
+  }
   if (todo.project) out.push(t('todoLaunch.prompt.project', { project: todo.project }))
   if (todo.due) out.push(t('todoLaunch.prompt.due', { due: todo.due }))
   if (todo.priority) out.push(t('todoLaunch.prompt.priority', { priority: t(`todoLaunch.prio.${todo.priority}`) }))

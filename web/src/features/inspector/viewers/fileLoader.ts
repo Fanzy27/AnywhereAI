@@ -66,7 +66,11 @@ export async function statSessionFile(
   target: FileApiTarget,
   path: string,
   signal?: AbortSignal,
-): Promise<{ supported: true; stat: SessionFileStat } | { supported: false } | { supported: true; error: string }> {
+): Promise<
+  | { supported: true; stat: SessionFileStat }
+  | { supported: false }
+  | { supported: true; error: string; errorDetails?: Record<string, unknown>; errorMessage?: string }
+> {
   try {
     const stat = await hubClient.get<SessionFileStat>(
       `${fileApiBase(target)}/stat`,
@@ -84,7 +88,13 @@ export async function statSessionFile(
       if (e.code === 'E_UNSUPPORTED_METHOD' || e.status === 405 || e.status === 501) {
         return { supported: false }
       }
-      return { supported: true, error: e.code }
+      const det = e.details && typeof e.details === 'object' ? (e.details as Record<string, unknown>) : undefined
+      return {
+        supported: true,
+        error: e.code,
+        ...(det ? { errorDetails: det } : {}),
+        ...(e.message ? { errorMessage: e.message } : {}),
+      }
     }
     return { supported: true, error: 'E_NETWORK' }
   }

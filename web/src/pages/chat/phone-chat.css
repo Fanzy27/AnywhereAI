@@ -288,19 +288,27 @@
 .app-phone .ph-push .cx-step [data-disclosure-header] { min-height: 36px; padding: 6px 4px; }
 .app-phone .ph-push .cx-turn-header { min-height: 36px; }
 .app-phone .ph-push .cx-turn-diffs { margin-top: 6px; padding: 6px 8px; border-radius: 12px; }
-/* Bot turns on phone: crisp Plan B two-tier bubble matching desktop, with clean cell contrast */
-.app-phone .ph-push .cx-bot-turn { max-width: 94%; overflow-wrap: anywhere; border-radius: 4px 16px 16px 16px; background: var(--ph-cell); border: .5px solid var(--ph-sep); box-shadow: none; }
-.app-phone .ph-push .cx-bot-turn .cx-bot-drawer { border-radius: 3.5px 15.5px 0 0; }
-.app-phone .ph-push .cx-bot-turn.is-drawer-only .cx-bot-drawer { border-radius: 3.5px 15.5px 15.5px 15.5px; }
-.app-phone .ph-push .cx-bot-turn .cx-bot-body { padding: 11px 13px 10px; background: var(--ph-cell); border-radius: 0 0 15.5px 15.5px; }
-.app-phone .ph-push .cx-bot-turn.is-body-only .cx-bot-body { border-radius: 3.5px 15.5px 15.5px 15.5px; }
+/* Bot turns on phone (both Scheme C `.ph-push` and Scheme A `.ph-direct-shell`): crisp Plan B two-tier bubble with strict containment */
+.app-phone :is(.ph-push, .ph-direct-shell) .cx-bot-turn { max-width: 94%; min-width: 0; box-sizing: border-box; overflow-wrap: anywhere; border-radius: 4px 16px 16px 16px; background: var(--ph-cell); border: .5px solid var(--ph-sep); box-shadow: none; }
+.app-phone :is(.ph-push, .ph-direct-shell) .cx-bot-turn .cx-bot-drawer { border-radius: 3.5px 15.5px 0 0; }
+.app-phone :is(.ph-push, .ph-direct-shell) .cx-bot-turn.is-drawer-only .cx-bot-drawer { border-radius: 3.5px 15.5px 15.5px 15.5px; }
+.app-phone :is(.ph-push, .ph-direct-shell) .cx-bot-turn .cx-bot-body { min-width: 0; max-width: 100%; box-sizing: border-box; padding: 11px 13px 10px; background: var(--ph-cell); border-radius: 0 0 15.5px 15.5px; }
+.app-phone :is(.ph-push, .ph-direct-shell) .cx-bot-turn.is-body-only .cx-bot-body { border-radius: 3.5px 15.5px 15.5px 15.5px; }
 .app-phone .page.chat .cx-bot-turn .chat-msg-agent .chat-text, .app-phone .page.chat .cx-bot-turn .chat-text { max-width: none; padding: 0; border-radius: 0; background: none; }
-.app-phone .ph-push .cx-bot-turn .pc, .app-phone .ph-push .cx-bot-turn .cx-step-body { background: var(--ph-cell); border: .5px solid var(--ph-sep); box-shadow: none; }
-:root[data-theme="dark"] .app-phone .ph-push .cx-bot-turn .pc,
-:root[data-theme="dark"] .app-phone .ph-push .cx-bot-turn .cx-step-body { background: var(--ph-cell); border: .5px solid var(--ph-sep); }
-.app-phone .ph-push .cx-bot-turn:has(.pc) { width: 100%; max-width: 100%; }
-.app-phone .ph-push .cx-bot-turn .chat-proposal, .app-phone .ph-push .cx-bot-turn .pc { box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0; margin-left: 0; margin-right: 0; }
-.app-phone .ph-push .cx-bot-turn .pc-actions { flex-wrap: wrap; }
+.app-phone :is(.ph-push, .ph-direct-shell) .cx-bot-turn .pc, .app-phone :is(.ph-push, .ph-direct-shell) .cx-bot-turn .cx-step-body { background: var(--ph-cell); border: .5px solid var(--ph-sep); box-shadow: none; }
+:root[data-theme="dark"] .app-phone :is(.ph-push, .ph-direct-shell) .cx-bot-turn .pc,
+:root[data-theme="dark"] .app-phone :is(.ph-push, .ph-direct-shell) .cx-bot-turn .cx-step-body { background: var(--ph-cell); border: .5px solid var(--ph-sep); }
+.app-phone :is(.ph-push, .ph-direct-shell) .cx-bot-turn:has(.pc),
+.app-phone :is(.ph-push, .ph-direct-shell) .cx-bot-turn:has(.cx-decision) { width: 100%; max-width: 100%; }
+.app-phone :is(.ph-push, .ph-direct-shell) .cx-bot-turn .chat-proposal,
+.app-phone :is(.ph-push, .ph-direct-shell) .cx-bot-turn .pc,
+.app-phone :is(.ph-push, .ph-direct-shell) .cx-bot-turn .cx-decision,
+.app-phone :is(.ph-push, .ph-direct-shell) .cx-bot-turn .cx-decision-panel { box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0; margin-left: 0; margin-right: 0; overflow: hidden; }
+.app-phone :is(.ph-push, .ph-direct-shell) .cx-bot-turn .pc { padding: 12px; }
+.app-phone :is(.ph-push, .ph-direct-shell) .cx-bot-turn .pc-actions { flex-wrap: wrap !important; gap: 6px 4px !important; }
+.app-phone :is(.ph-push, .ph-direct-shell) .cx-bot-turn .pc-actions .btn { min-width: 0; padding: 0 11px; }
+.app-phone :is(.ph-push, .ph-direct-shell) .cx-bot-turn .pc-actions .btn-ghost { padding: 0 8px; }
+.app-phone :is(.ph-push, .ph-direct-shell) .cx-bot-turn .pc-actions .pc-toggle { margin-left: auto; }
 
 /* ---------- vertical rhythm (phone) ----------
    One spacing scale for the transcript: 12px between messages / turns, 6–8px between parts of one message, time
@@ -308,6 +316,9 @@
    step rows, write receipts and the action row each added 30–60px of empty space. */
 .app-phone .ph-push .chat-msgs > * + * { margin-top: 12px; }
 .app-phone .ph-push .chat-msgs.is-virtual > .cx-vrow { padding-bottom: 12px; }
+.app-phone .ph-push .chat-msgs.is-virtual > .cx-vrow:has(> .cx-process-seat:empty:only-child),
+.app-phone .ph-push .chat-msgs.is-virtual > .cx-vrow:has(> .cx-response-seat:empty:only-child),
+.app-phone .ph-push .chat-msgs.is-virtual > .cx-vrow:has(> .cx-bot-turn.is-empty:only-child) { padding-bottom: 0; }
 .app-phone .ph-push .chat-msgs > .chat-time-break { margin: 14px 0 8px !important; }
 .app-phone .ph-push .chat-msgs > .chat-time-break + * { margin-top: 0 !important; }
 .app-phone .ph-push .chat-msgs > .chat-time-break:first-child { margin-top: 0 !important; }
@@ -327,10 +338,10 @@
 .app-phone .ph-push .chat-write .chat-doc-link { display: inline; min-height: 0 !important; padding: 10px 0; margin: -10px 0; }
 .app-phone .ph-push .chat-write .chat-write-ic { margin-top: 3px; }
 .app-phone .ph-push .chat-write .chat-undo { min-height: 32px !important; margin-top: -6px; }
-/* the approval card's actions fit on one row inside a bubble (no orphaned chevron row) */
-.app-phone .ph-push .pc-actions { flex-wrap: nowrap !important; gap: 2px !important; }
-.app-phone .ph-push .pc-actions .btn-ghost { padding: 0 8px; }
-.app-phone .ph-push .pc-actions .pc-toggle { margin-left: auto; }
+/* the approval card's actions wrap cleanly inside narrow phone bubbles instead of overflowing right edge */
+.app-phone :is(.ph-push, .ph-direct-shell) .pc-actions { flex-wrap: wrap !important; gap: 6px 4px !important; }
+.app-phone :is(.ph-push, .ph-direct-shell) .pc-actions .btn-ghost { padding: 0 8px; }
+.app-phone :is(.ph-push, .ph-direct-shell) .pc-actions .pc-toggle { margin-left: auto; }
 /* typing: the keyboard covers the home indicator, so the safe-area padding under the field would be an empty band.
    :focus-within also covers WKWebView builds where the visual-viewport check (kb-open) never fires. */
 .app-phone .ph-push .ph-composer.chat-composer:focus-within { padding-bottom: 8px !important; }
@@ -1294,4 +1305,19 @@
   text-align: center;
   font-size: 13.5px;
   color: var(--ph-gray);
+}
+.ph-archived-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  min-height: 36px;
+}
+.ph-archived-proj-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }

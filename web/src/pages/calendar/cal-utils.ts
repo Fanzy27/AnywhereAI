@@ -20,6 +20,7 @@ export interface Item {
   by: 'human' | 'agent' | 'sync'
   reminder?: string
   local?: boolean
+  conflictWith?: string
 }
 
 const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/
@@ -51,7 +52,26 @@ export const safeIsoFromMs = (ms: number | null | undefined): string | null => {
 export const toItem = (e: CalEvent): Item => ({
   id: e.id, title: e.title, start: parseStoreISO(e.start), end: parseStoreISO(e.end), allDay: !!e.allDay, status: e.status,
   project: e.project, people: e.people, location: e.location, syncedTo: e.syncedTo, by: e.by, reminder: e.reminder, local: e.local,
+  ...(e.conflictWith ? { conflictWith: e.conflictWith } : {}),
 })
+
+/** Parse comma / Chinese-comma separated attendees into a deduplicated trimmed array (or undefined if empty). */
+export function parsePeopleInput(raw: string): string[] | undefined {
+  const parts = raw
+    .split(/[,，、;；\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (!parts.length) return undefined
+  return Array.from(new Set(parts))
+}
+
+/** Clamp & snap a bottom-edge resize duration to 15-min increments within [15, 1440 - startMin]. */
+export function computeResizedDuration(startMin: number, origDurMin: number, deltaPx: number, gridHeightPx: number): number {
+  const safeHeight = Math.max(1, gridHeightPx)
+  const rawDur = origDurMin + (deltaPx / safeHeight) * 1440
+  const maxDur = Math.max(15, 1440 - startMin)
+  return Math.max(15, Math.min(maxDur, snap15(rawDur)))
+}
 
 export const DAY_MS = 86400000
 export const startOfDay = (d: Date) => { const x = new Date(d); x.setHours(0, 0, 0, 0); return x }

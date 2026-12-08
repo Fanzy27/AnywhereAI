@@ -16,6 +16,7 @@ import { WORKBENCH_PATH, defaultWorkbenchText, parseWorkbench } from '../../lib/
 import { CHIEF_SESSION, prefillDraft } from '../../features/chat/prefill'
 import { BODIES } from '../docs/data'
 import { PACKS, applyResetPlan, needsConfirm, packById, resetPlan, type PackId, type ResetScope } from '../../lib/presets'
+import { HomeLayoutEditor, filterActiveHomeCards } from '../today/HomeLayoutEditor'
 import { setPrefs, usePrefs } from './prefs'
 
 const settingsText = (s?: Record<string, unknown>) => { const kv = Object.entries(s ?? {}).map(([k, v]) => `${k}: ${v}`); return kv.length ? ` {${kv.join(', ')}}` : '' }
@@ -182,11 +183,16 @@ export function Home({ go }: { go: PageProps['go'] }) {
       </Card>
 
       <Card className="settings-card">
+        <SectionHeader title={t('home.customize.title')} sub={t('home.customize.sub')} />
+        <HomeLayoutEditor onOpenSource={() => go('docs', WORKBENCH_PATH)} />
+      </Card>
+
+      <Card className="settings-card">
         <SectionHeader title={t('settings.home.preview')} sub={t('settings.home.preview.hint')} />
         {parsed.errors.length > 0 && <p className="settings-hint settings-home-warn" role="status">{t('settings.home.invalid', { n: parsed.errors.length })}</p>}
         <div className="settings-home-cols">
-          <Column title={t('settings.home.main')} cards={parsed.layout.main} />
-          <Column title={t('settings.home.side')} cards={parsed.layout.side} />
+          <Column title={t('settings.home.main')} cards={filterActiveHomeCards(parsed.layout.main)} />
+          <Column title={t('settings.home.side')} cards={filterActiveHomeCards(parsed.layout.side)} />
         </div>
       </Card>
 

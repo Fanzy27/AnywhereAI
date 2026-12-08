@@ -12,7 +12,7 @@
 import { createElement, useEffect, useState, type ComponentType } from 'react'
 import { PAGES, type GoOptions, type PageId } from './router'
 
-export interface PageProps { param?: string; go: (p: PageId, param?: string, opts?: GoOptions) => void }
+export interface PageProps { param?: string; query?: string; go: (p: PageId, param?: string, opts?: GoOptions) => void }
 
 // Vite turns this into one dynamic chunk per page; `key` is the page id.
 const modules = import.meta.glob('../pages/*/index.tsx') as Record<string, () => Promise<{ default: ComponentType<PageProps> }>>

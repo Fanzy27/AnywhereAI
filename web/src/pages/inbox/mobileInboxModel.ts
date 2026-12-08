@@ -144,6 +144,20 @@ export function filterMobileInboxItems(
   return sortMobileInboxItems(base)
 }
 
+/** INB-02: Compute batch-eligible keys strictly from items visible in the active mobile tab & style. */
+export function computeMobileEligibleKeys(
+  items: readonly MobileInboxCardItem[],
+  style: MobileInboxStyle,
+  filter: MobileInboxFilterId,
+): string[] {
+  if (filter === 'completed') return []
+  const active = items.filter((it) => !it.waitingAgent && !it.completed)
+  const visible = (style === 'cards' || style === 'compact')
+    ? filterMobileInboxItems(active, filter)
+    : active
+  return visible.filter((it) => it.batchEligible).map((it) => it.key)
+}
+
 export function countMobileInboxFilters(items: readonly MobileInboxCardItem[]) {
   let decisions = 0
   let acceptances = 0

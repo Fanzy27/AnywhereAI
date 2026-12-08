@@ -8,6 +8,7 @@ import { onIdle } from './lib/cache'
 import { usePrefs } from './pages/settings/prefs'
 import { useT } from './lib/i18n'
 import { Button, Toasts } from './ui'
+import { PaneErrorBoundary } from './ui/PaneErrorBoundary'
 import { useStore } from './lib/store'
 import { subscribeWorkerDrawer } from './lib/api/reports'
 import { isNativeApp, kind } from './lib/native'
@@ -49,7 +50,7 @@ export type { PageProps }
  */
 const KEEP_ALIVE = 8
 
-interface Slot { page: PageId; param?: string; key: number; visited: number }
+interface Slot { page: PageId; param?: string; query?: string; key: number; visited: number }
 
 export function App() {
   const prefs = usePrefs()
@@ -70,7 +71,7 @@ export function App() {
     appliedPhoneLandingRef.current = true
     go('today', undefined, { replace: true })
   }, [bp, prefs.onboardingDone, prefs.mobileLayoutStyle, route.page, route.param, go])
-  const [slots, setSlots] = useState<Slot[]>(() => [{ page: route.page, param: route.param, key: 0, visited: ++tick.current }])
+  const [slots, setSlots] = useState<Slot[]>(() => [{ page: route.page, param: route.param, query: route.query, key: 0, visited: ++tick.current }])
   const lastParamByPageRef = useRef<Partial<Record<PageId, string>>>({})
   lastParamByPageRef.current[route.page] = route.param
 
@@ -106,8 +107,8 @@ export function App() {
       const now = ++tick.current
       // A param change (docs/<path>, chat/<id>) is a navigation inside the same page: keep the slot, hand it the new param.
       let next = cur
-        ? prev.map((s) => (s === cur ? { ...s, param: route.param, visited: now } : s))
-        : [...prev, { page: route.page, param: route.param, key: now, visited: now }]
+        ? prev.map((s) => (s === cur ? { ...s, param: route.param, query: route.query, visited: now } : s))
+        : [...prev, { page: route.page, param: route.param, query: route.query, key: now, visited: now }]
       if (next.length > KEEP_ALIVE) {
         const drop = [...next].filter((s) => s.page !== route.page).sort((a, b) => a.visited - b.visited).slice(0, next.length - KEEP_ALIVE)
         const gone = new Set(drop.map((s) => s.key))
@@ -115,7 +116,7 @@ export function App() {
       }
       return next
     })
-  }, [route.page, route.param])
+  }, [route.page, route.param, route.query])
 
   // Chunk prefetch: on desktop fetch all page chunks right after first paint so tab switches are instant;
   // on mobile/Capacitor or save-data connections, stagger into idle slices so WebView startup & first paint stay responsive.
@@ -150,30 +151,39 @@ export function App() {
     return <><Suspense fallback={<div className="first-run-paused" aria-busy="true">AnywhereAI</div>}><FirstRun go={go} onPause={() => setSetupPaused(true)} /></Suspense><PendingMigrationHost /><OnboardingToasts /></>
   }
   return (
-    <>
+    <PaneErrorBoundary
+      resetKey={`${route.page}:${route.param ?? ''}`}
+      title={t('common.errorBoundary.title')}
+      body={t('common.errorBoundary.body')}
+      retryLabel={t('common.retry')}
+      homeLabel={t('common.errorBoundary.goHome')}
+      onGoHome={() => go('today')}
+      copyLabel={t('common.errorBoundary.copySummary')}
+      copiedLabel={t('common.errorBoundary.copied')}
+    >
       <Shell page={route.page} param={route.param} go={go} onSelectPage={goNav}>
         {slots.map((slot) => (
-          <PageSlot key={slot.key} slot={slot} active={slot.page === route.page} routeParam={route.param} go={go} />
+          <PageSlot key={slot.key} slot={slot} active={slot.page === route.page} routeParam={route.param} routeQuery={route.query} go={go} />
         ))}
       </Shell>
       <PendingMigrationHost />
       <ReportWorkerDrawerHost go={go} />
-    </>
+    </PaneErrorBoundary>
   )
 }
 
-interface PageSlotProps { slot: Slot; active: boolean; routeParam?: string; go: PageProps['go'] }
+interface PageSlotProps { slot: Slot; active: boolean; routeParam?: string; routeQuery?: string; go: PageProps['go'] }
 
 /**
  * A route change only re-renders the two slots it concerns (the one leaving, the one entering). Without this, every
  * navigation re-rendered all kept-alive page trees — the second half of the switch latency.
  */
 function pageSlotEqual(a: PageSlotProps, b: PageSlotProps): boolean {
-  return a.active === b.active && a.routeParam === b.routeParam && a.go === b.go &&
-    a.slot.page === b.slot.page && a.slot.key === b.slot.key && a.slot.param === b.slot.param
+  return a.active === b.active && a.routeParam === b.routeParam && a.routeQuery === b.routeQuery && a.go === b.go &&
+    a.slot.page === b.slot.page && a.slot.key === b.slot.key && a.slot.param === b.slot.param && a.slot.query === b.slot.query
 }
 
-const PageSlot = memo(function PageSlot({ slot, active, routeParam, go }: PageSlotProps) {
+const PageSlot = memo(function PageSlot({ slot, active, routeParam, routeQuery, go }: PageSlotProps) {
   const Page = loadPage(slot.page)
   const ref = useRef<HTMLDivElement>(null)
   const t = useT()
@@ -208,7 +218,18 @@ const PageSlot = memo(function PageSlot({ slot, active, routeParam, go }: PageSl
       <PageActiveProvider value={active}>
         {largeTitle && <h1 className="phone-large-title">{t(largeTitle)}</h1>}
         <Suspense fallback={<SlotFallback />}>
-          <Page param={active ? routeParam : slot.param} go={go} />
+          <PaneErrorBoundary
+            resetKey={`${slot.page}:${active ? routeParam ?? '' : slot.param ?? ''}`}
+            title={t('common.errorBoundary.title')}
+            body={t('common.errorBoundary.body')}
+            retryLabel={t('common.retry')}
+            homeLabel={t('common.errorBoundary.goHome')}
+            onGoHome={() => go('today')}
+            copyLabel={t('common.errorBoundary.copySummary')}
+            copiedLabel={t('common.errorBoundary.copied')}
+          >
+            <Page param={active ? routeParam : slot.param} query={active ? routeQuery : slot.query} go={go} />
+          </PaneErrorBoundary>
         </Suspense>
       </PageActiveProvider>
     </div>

@@ -1,6 +1,6 @@
 // Building blocks for the docs page: Feishu-style tree, search, rows, outline+info panel, editor.
-import { forwardRef, useCallback, useDeferredValue, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from 'react'
-import { BookOpen, Briefcase, FileCode2, FileQuestion, FolderOpen, Heart, History, ListChecks, Loader2, MoreHorizontal, RefreshCw, ScrollText, Scale, SearchX, Undo2, UserRound, WifiOff, type LucideIcon } from 'lucide-react'
+import { forwardRef, useCallback, useDeferredValue, useEffect, useImperativeHandle, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react'
+import { BookOpen, Briefcase, FileCode2, FilePlus2, FileQuestion, FolderOpen, Heart, History, ListChecks, Loader2, MoreHorizontal, RefreshCw, RotateCcw, ScrollText, Scale, SearchX, Undo2, UserRound, WifiOff, type LucideIcon } from 'lucide-react'
 import { CalendarDays, ChevronDown, ChevronRight, FileText, Folder, Lock, Plus, Search, Settings, AiMark, X } from '../../ui/icons'
 import type { DocNode, ProjectView, Session } from '../../data/types'
 import { sessionTitle } from '../../features/chat/sessionTitle'
@@ -8,9 +8,12 @@ import { isNonNormalPrivacy } from '../../features/chat/sessionPreview'
 import { NOW } from '../../lib/clock'
 import { useLang, useT, type TFn } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
-import { Button, EmptyState, Kbd, Pill, Segmented, SelectField, cx } from '../../ui'
+import { Button, EmptyState, Kbd, Pill, Segmented, SelectField, createImeGuard, cx } from '../../ui'
+import { useListLongPress } from '../../ui/useLongPress'
+import { formatShortcut } from '../../lib/platform'
 import { Markdown, type MdCtx } from './markdown'
 import type { Revision } from './data'
+import { DocDiffView } from './DocDiffView'
 import { parseSnippetSegments, type AgentAccess, type DocSearchMode } from '../../lib/api/docBackend'
 import { useLiveMode } from '../../lib/api/hub'
 import { fetchReportWorkers, openWorkerDrawer, type ReportKind, type ReportWorkerSummary } from '../../lib/api/reports'
@@ -43,15 +46,38 @@ export function ZoneMark({ zone, size = 12 }: { zone: DocNode['zone']; size?: nu
 }
 
 /* ---------- search box ---------- */
-export const SearchBox = forwardRef<HTMLInputElement, { value: string; onChange: (v: string) => void }>(function SearchBox({ value, onChange }, ref) {
+export const SearchBox = forwardRef<HTMLInputElement, {
+  value: string
+  onChange: (v: string) => void
+  onNavigate?: (action: 'down' | 'up' | 'enter') => void
+}>(function SearchBox({ value, onChange, onNavigate }, ref) {
   const t = useT()
   const inner = useRef<HTMLInputElement>(null)
+  const imeRef = useRef(createImeGuard())
   useImperativeHandle(ref, () => inner.current!)
+  const handleKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (imeRef.current.shouldIgnore(e)) return
+    if (e.key === 'Escape') { onChange(''); inner.current?.blur(); return }
+    if (!value.trim() || !onNavigate) return
+    if (e.key === 'ArrowDown') { e.preventDefault(); onNavigate('down'); return }
+    if (e.key === 'ArrowUp') { e.preventDefault(); onNavigate('up'); return }
+    if (e.key === 'Enter') { e.preventDefault(); onNavigate('enter') }
+  }
   return (
     <div className="docs-search">
       <Search size={15} aria-hidden />
-      <input ref={inner} className="docs-search-in" type="search" value={value} placeholder={t('docs.search.ph')} aria-label={t('docs.search.label')} onChange={(e) => onChange(e.target.value)}
-        onKeyDown={(e) => { if (e.key === 'Escape') { onChange(''); inner.current?.blur() } }} />
+      <input
+        ref={inner}
+        className="docs-search-in"
+        type="search"
+        value={value}
+        placeholder={t('docs.search.ph')}
+        aria-label={t('docs.search.label')}
+        onChange={(e) => onChange(e.target.value)}
+        onCompositionStart={(e) => imeRef.current.onCompositionStart(e.currentTarget)}
+        onCompositionEnd={() => imeRef.current.onCompositionEnd()}
+        onKeyDown={handleKeyDown}
+      />
       {value ? <button className="docs-search-x" onClick={() => { onChange(''); inner.current?.focus() }} aria-label={t('docs.search.clear')}><X size={13} aria-hidden /></button> : <Kbd>/</Kbd>}
     </div>
   )
@@ -100,6 +126,25 @@ export interface TreeRenameTarget {
   isFolder: boolean
 }
 
+export const DOC_TREE_DRAG_MIME = 'application/x-anywhereai-doc-node'
+export interface DocTreeDragPayload { path: string; isFolder: boolean }
+
+export function parseDocTreeDragData(dt: DataTransfer | null | undefined, fallback: DocTreeDragPayload | null): DocTreeDragPayload | null {
+  if (fallback) return fallback
+  if (!dt) return null
+  try {
+    const raw = dt.getData(DOC_TREE_DRAG_MIME)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (parsed && typeof parsed.path === 'string' && typeof parsed.isFolder === 'boolean') {
+        return { path: parsed.path, isFolder: parsed.isFolder }
+      }
+    }
+  } catch { /* ignore */ }
+  const plain = dt.getData('text/plain')
+  return plain ? { path: plain, isFolder: false } : null
+}
+
 export interface TreeProps {
   nodes: DocNode[]
   current?: string
@@ -108,6 +153,7 @@ export interface TreeProps {
   toggle: (p: string) => void
   onOpen: (p: string) => void
   onContextMenu?: (e: React.MouseEvent, n: DocNode) => void
+  onLongPress?: (x: number, y: number, n: DocNode) => void
   onQuickCreate?: (n: DocNode) => void
   onQuickMenu?: (e: React.MouseEvent, n: DocNode) => void
   renamingTarget?: TreeRenameTarget | null
@@ -121,23 +167,32 @@ export interface TreeProps {
   onNewFolderCommit?: () => void
   onNewFolderCancel?: () => void
   onDropMove?: (srcPath: string, srcIsFolder: boolean, targetPath: string, targetIsFolder: boolean, pos: 'into' | 'before' | 'after') => void
+  /** Shared across mainTreeNodes & footerTreeNodes + root drop zone so cross-section dragging works seamlessly. */
+  sharedDragRef?: React.MutableRefObject<DocTreeDragPayload | null>
+  onDragStateChange?: (payload: DocTreeDragPayload | null) => void
   recentAgent: (n: DocNode) => boolean
   iconOf?: (n: DocNode) => LucideIcon | undefined
   ariaLabel?: string
 }
 
 export function Tree({
-  nodes, current, docPaths, open, toggle, onOpen, onContextMenu, onQuickCreate, onQuickMenu,
+  nodes, current, docPaths, open, toggle, onOpen, onContextMenu, onLongPress, onQuickCreate, onQuickMenu,
   renamingTarget, renameValue = '', onRenameChange, onRenameCommit, onRenameCancel,
   creatingFolderIn, newFolderName = '', onNewFolderChange, onNewFolderCommit, onNewFolderCancel,
-  onDropMove, recentAgent, iconOf, ariaLabel,
+  onDropMove, sharedDragRef, onDragStateChange, recentAgent, iconOf, ariaLabel,
 }: TreeProps) {
   const t = useT()
   const visible = nodes.filter((n) => n.zone !== 'sealed')
-  const [dragging, setDragging] = useState<{ path: string; isFolder: boolean } | null>(null)
+  const [dragging, setDragging] = useState<DocTreeDragPayload | null>(null)
   const [drop, setDrop] = useState<{ key: string; pos: 'into' | 'before' | 'after' } | null>(null)
-  const dragSrcRef = useRef<{ path: string; isFolder: boolean } | null>(null)
+  const localDragSrcRef = useRef<DocTreeDragPayload | null>(null)
+  const dragSrcRef = sharedDragRef ?? localDragSrcRef
   const expandTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+
+  const longPressHandlers = useListLongPress<DocNode>(
+    (n, pt) => { if (!n.virtual) onLongPress?.(pt.x, pt.y, n) },
+    { disabled: !onLongPress },
+  )
 
   useEffect(() => () => { if (expandTimer.current) clearTimeout(expandTimer.current) }, [])
 
@@ -145,6 +200,7 @@ export function Tree({
     dragSrcRef.current = null
     setDragging(null)
     setDrop(null)
+    onDragStateChange?.(null)
     if (expandTimer.current) { clearTimeout(expandTimer.current); expandTimer.current = undefined }
   }
 
@@ -243,7 +299,7 @@ export function Tree({
     const onDrop = (e: React.DragEvent<HTMLDivElement>) => {
       e.preventDefault()
       e.stopPropagation()
-      const src = dragSrcRef.current ?? (e.dataTransfer.getData('text/plain') ? { path: e.dataTransfer.getData('text/plain'), isFolder: false } : null)
+      const src = parseDocTreeDragData(e.dataTransfer, dragSrcRef.current)
       const pos = drop?.key === nodeKey ? drop.pos : (isFolder ? 'into' : 'after')
       clearDrag()
       if (!src) return
@@ -251,6 +307,8 @@ export function Tree({
       if (src.isFolder && n.path.startsWith(src.path + '/')) return
       onDropMove?.(src.path, src.isFolder, n.path, isFolder, isFolder ? pos : (pos === 'into' ? 'after' : pos))
     }
+
+    const rowLp = !n.virtual && !isRenaming && onLongPress ? longPressHandlers.bind(n) : {}
 
     return (
       <li key={n.id} role="none" className="docs-tnode">
@@ -274,7 +332,9 @@ export function Tree({
             const payload = { path: n.path, isFolder }
             dragSrcRef.current = payload
             setDragging(payload)
+            onDragStateChange?.(payload)
             e.dataTransfer.effectAllowed = 'move'
+            e.dataTransfer.setData(DOC_TREE_DRAG_MIME, JSON.stringify(payload))
             e.dataTransfer.setData('text/plain', n.path)
           }}
           onDragEnd={clearDrag}
@@ -287,6 +347,7 @@ export function Tree({
           }}
           onDrop={onDrop}
           onContextMenu={onContextMenu && !n.virtual ? (e) => { e.preventDefault(); e.stopPropagation(); onContextMenu(e, n) } : undefined}
+          {...rowLp}
         >
           {isFolder ? (
             <button type="button" className={cx('docs-tchev', !hasKids && 'is-empty')} onClick={(e) => { e.stopPropagation(); toggle(n.path) }}
@@ -404,16 +465,25 @@ export interface Hit {
   matchedBy?: ('vector' | 'fts' | 'substring')[]
   score?: number
 }
-export function SearchResults({ q, hits, mode, degradedReason, loading, onOpen, onClear }: {
+export function SearchResults({ q, hits, mode, degradedReason, loading, activeIdx = 0, onActiveIdxChange, onOpen, onClear }: {
   q: string
   hits: Hit[]
   mode?: DocSearchMode
   degradedReason?: string
   loading?: boolean
-  onOpen: (p: string) => void
+  activeIdx?: number
+  onActiveIdxChange?: (idx: number) => void
+  onOpen: (p: string, line?: number, query?: string) => void
   onClear: () => void
 }) {
   const t = useT()
+  const rowRefs = useRef<(HTMLButtonElement | null)[]>([])
+  const safeIdx = hits.length > 0 ? Math.max(0, Math.min(activeIdx, hits.length - 1)) : -1
+
+  useEffect(() => {
+    if (safeIdx >= 0) rowRefs.current[safeIdx]?.scrollIntoView({ block: 'nearest' })
+  }, [safeIdx])
+
   if (loading && !hits.length) {
     return <p className="faint docs-results-n" role="status" aria-live="polite">{t('docs.search.searching')}</p>
   }
@@ -433,18 +503,28 @@ export function SearchResults({ q, hits, mode, degradedReason, loading, onOpen, 
       {degradedReason && mode && mode !== 'hybrid' && (
         <p className="faint docs-search-degraded">{t('docs.search.mode.degraded')}</p>
       )}
-      <div className="list docs-flat">
-        {hits.map((h) => {
+      <div className="list docs-flat" role="listbox" aria-label={t('docs.search.label')}>
+        {hits.map((h, idx) => {
           const Ic = typeIcon(h.type)
           const segments = h.rawSnippet ? parseSnippetSegments(h.rawSnippet, q) : null
+          const active = idx === safeIdx
           return (
-            <button key={h.path} className="list-row docs-hit" onClick={() => onOpen(h.path)}>
+            <button
+              key={h.path}
+              ref={(el) => { rowRefs.current[idx] = el }}
+              type="button"
+              role="option"
+              aria-selected={active}
+              className={cx('list-row docs-hit', active && 'is-active')}
+              onMouseEnter={() => onActiveIdxChange?.(idx)}
+              onClick={() => onOpen(h.path, h.line, q.trim())}
+            >
               <span className="tile tile-md"><Ic size={18} strokeWidth={1.75} aria-hidden /></span>
               <span className="grow">
                 <span className="docs-row-t clamp-1">{mark(h.title)}<ZoneMark zone={h.zone} /></span>
                 {segments && segments.length > 0 ? (
                   <span className="docs-snip clamp-2">
-                    {segments.map((seg, idx) => (seg.hit ? <mark key={idx} className="docs-mark">{seg.text}</mark> : <span key={idx}>{seg.text}</span>))}
+                    {segments.map((seg, si) => (seg.hit ? <mark key={si} className="docs-mark">{seg.text}</mark> : <span key={si}>{seg.text}</span>))}
                   </span>
                 ) : h.snippet && (
                   <span className="docs-snip clamp-2">{h.snippet.pre}<mark className="docs-mark">{h.snippet.hit}</mark>{h.snippet.post}</span>
@@ -470,11 +550,13 @@ export function NotFound({
   reason = 'not_found',
   onHome,
   onRetry,
+  onCreate,
 }: {
   path: string
   reason?: NotFoundReason
   onHome: () => void
   onRetry?: () => void
+  onCreate?: () => void
 }) {
   const t = useT()
   if (reason === 'loading') {
@@ -508,8 +590,13 @@ export function NotFound({
       body={body}
       action={
         <div className="row gap-2 wrap" data-testid="docs-not-found" data-reason={reason}>
+          {reason === 'not_found' && onCreate && (
+            <Button variant="primary" icon={FilePlus2} onClick={onCreate} data-testid="docs-not-found-create">
+              {t('docs.notFound.create')}
+            </Button>
+          )}
           {onRetry && <Button variant="secondary" icon={RefreshCw} onClick={onRetry}>{t('docs.nf.retry')}</Button>}
-          <Button variant="primary" onClick={onHome}>{t('docs.nf.home')}</Button>
+          <Button variant={reason === 'not_found' && onCreate ? 'secondary' : 'primary'} onClick={onHome}>{t('docs.nf.home')}</Button>
         </div>
       }
     />
@@ -517,10 +604,10 @@ export function NotFound({
 }
 
 /* ---------- outline helper ---------- */
-export interface OutlineHeading { level: 2 | 3 | 4; text: string; line: number }
+export interface OutlineHeading { level: 2 | 3 | 4; text: string; line: number; id?: string }
 export function extractHeadings(body: string, path?: string): OutlineHeading[] {
   if (path && isHtmlDocPath(path)) {
-    return extractHtmlHeadings(body).map((h, idx) => ({ level: h.level, text: h.text, line: idx }))
+    return extractHtmlHeadings(body).map((h, idx) => ({ level: h.level, text: h.text, line: idx, id: h.id || `aa-heading-${idx}` }))
   }
   const lines = body.replace(/\r\n?/g, '\n').split('\n')
   let i = 0
@@ -566,23 +653,117 @@ function isReportLinkedDoc(node: DocNode): boolean {
   return node.path.startsWith('journal/') || node.path.startsWith('projects/')
 }
 
-function jumpToHeadingLine(line: number) {
-  const el = document.querySelector<HTMLElement>(`[data-heading-line="${line}"]`)
+export function jumpToHeadingLine(line: number, container?: HTMLElement | null) {
+  const scope: ParentNode = container ?? document
+  const el = scope.querySelector<HTMLElement>(`[data-heading-line="${line}"]`)
+    ?? scope.querySelector<HTMLElement>('.docs-live-ed')
   if (!el) return
   el.scrollIntoView({ behavior: 'smooth', block: 'start' })
   el.classList.add('is-flash')
   window.setTimeout(() => el.classList.remove('is-flash'), 900)
 }
 
-/* ---------- Feishu-style whisper-quiet floating TOC rail ---------- */
-export function FloatingToc({ body, path }: { body: string; path?: string }) {
-  const t = useT()
-  const headings = useMemo(() => extractHeadings(body, path), [body, path])
-  const [activeLine, setActiveLine] = useState<number | null>(null)
+/** Scoped IntersectionObserver + scroll fallback tracking the active Markdown heading inside `.docs-center`. */
+function useOutlineScrollSpy(
+  headings: OutlineHeading[],
+  scrollContainerRef?: RefObject<HTMLElement | null>,
+  enabled = true,
+): [number | null, (line: number | null) => void] {
+  const [activeLine, setActiveLine] = useState<number | null>(() => headings[0]?.line ?? null)
+  const lockedUntilRef = useRef(0)
 
   useEffect(() => {
     setActiveLine(headings[0]?.line ?? null)
-  }, [path, headings])
+  }, [headings])
+
+  const setManual = useCallback((line: number | null) => {
+    lockedUntilRef.current = Date.now() + 500
+    setActiveLine(line)
+  }, [])
+
+  useEffect(() => {
+    const root = scrollContainerRef?.current
+    if (!enabled || !root || headings.length === 0) return
+
+    const trackedLines = new Set(headings.map((h) => h.line))
+    const getTrackedNodes = () =>
+      Array.from(root.querySelectorAll<HTMLElement>('[data-heading-line]')).filter((el) =>
+        trackedLines.has(Number(el.dataset.headingLine)),
+      )
+
+    const resolveActiveByScroll = () => {
+      if (Date.now() < lockedUntilRef.current) return
+      const nodes = getTrackedNodes()
+      if (nodes.length === 0) return
+      const atBottom = root.scrollHeight > root.clientHeight + 2 && root.scrollTop + root.clientHeight >= root.scrollHeight - 4
+      if (atBottom) {
+        const lastLine = Number(nodes[nodes.length - 1]!.dataset.headingLine)
+        if (Number.isFinite(lastLine)) setActiveLine((cur) => (cur === lastLine ? cur : lastLine))
+        return
+      }
+      const rootTop = root.getBoundingClientRect().top
+      let bestLine = Number(nodes[0]!.dataset.headingLine)
+      for (const el of nodes) {
+        const relTop = el.getBoundingClientRect().top - rootTop
+        if (relTop <= 110) {
+          bestLine = Number(el.dataset.headingLine)
+        } else {
+          break
+        }
+      }
+      if (Number.isFinite(bestLine)) {
+        setActiveLine((cur) => (cur === bestLine ? cur : bestLine))
+      }
+    }
+
+    let io: IntersectionObserver | null = null
+    if (typeof IntersectionObserver !== 'undefined') {
+      io = new IntersectionObserver(
+        () => resolveActiveByScroll(),
+        { root, rootMargin: '-8% 0px -72% 0px', threshold: [0, 1] },
+      )
+      for (const el of getTrackedNodes()) {
+        io.observe(el)
+      }
+    }
+
+    let rafId = 0
+    const onScroll = () => {
+      if (rafId) return
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0
+        resolveActiveByScroll()
+      })
+    }
+    root.addEventListener('scroll', onScroll, { passive: true })
+    resolveActiveByScroll()
+
+    return () => {
+      io?.disconnect()
+      root.removeEventListener('scroll', onScroll)
+      if (rafId) window.cancelAnimationFrame(rafId)
+    }
+  }, [enabled, headings, scrollContainerRef])
+
+  return [activeLine, setManual]
+}
+
+/* ---------- Feishu-style whisper-quiet floating TOC rail ---------- */
+export function FloatingToc({
+  body,
+  path,
+  scrollContainerRef,
+  onJumpHeading,
+}: {
+  body: string
+  path?: string
+  scrollContainerRef?: RefObject<HTMLElement | null>
+  onJumpHeading?: (h: OutlineHeading) => void
+}) {
+  const t = useT()
+  const headings = useMemo(() => extractHeadings(body, path), [body, path])
+  const isHtml = Boolean(path && isHtmlDocPath(path))
+  const [activeLine, setActiveLine] = useOutlineScrollSpy(headings, scrollContainerRef, !isHtml)
 
   if (headings.length === 0) return null
 
@@ -606,7 +787,8 @@ export function FloatingToc({ body, path }: { body: string; path?: string }) {
                 className={cx('docs-outline-btn', activeLine === h.line && 'is-active')}
                 onClick={() => {
                   setActiveLine(h.line)
-                  jumpToHeadingLine(h.line)
+                  if (onJumpHeading) onJumpHeading(h)
+                  else jumpToHeadingLine(h.line, scrollContainerRef?.current)
                 }}
               >
                 <span className="clamp-1">{h.text}</span>
@@ -620,19 +802,94 @@ export function FloatingToc({ body, path }: { body: string; path?: string }) {
 }
 
 /* ---------- about + outline + backlinks panel (3-tab integrated drawer) ---------- */
-export function AboutPanel({ node, body = '', zone, backlinks, revs, access, onAccessChange, onOpen, hideTitle, linkedProject, projectSessions = [], onOpenSession, onRevertChangeset }: {
+export function AboutPanel({
+  node,
+  body = '',
+  zone,
+  backlinks,
+  revs,
+  access,
+  onAccessChange,
+  onOpen,
+  hideTitle,
+  linkedProject,
+  projectSessions = [],
+  onOpenSession,
+  onRevertChangeset,
+  onFetchRevisionBody,
+  onRestoreRevision,
+  canRestore = true,
+  scrollContainerRef,
+  onJumpHeading,
+}: {
   node: DocNode; body?: string; zone: DocNode['zone']; backlinks: Flat[]; revs: Revision[]; access?: AgentAccess; onAccessChange?: (a: AgentAccess) => void; onOpen: (p: string) => void; hideTitle?: boolean
   linkedProject?: ProjectView
   projectSessions?: Session[]
   onOpenSession?: (sessionId: string) => void
   onRevertChangeset?: (changesetId: string) => void
+  onFetchRevisionBody?: (rev: Revision) => Promise<string | null>
+  onRestoreRevision?: (body: string, rev: Revision) => Promise<void>
+  canRestore?: boolean
+  scrollContainerRef?: RefObject<HTMLElement | null>
+  onJumpHeading?: (h: OutlineHeading) => void
 }) {
   const t = useT(); const lang = useLang()
   const live = useLiveMode()
   const headings = useMemo(() => extractHeadings(body, node.path), [body, node.path])
+  const isHtml = isHtmlDocPath(node.path)
+  const [activeHeadingLine, setActiveHeadingLine] = useOutlineScrollSpy(headings, scrollContainerRef, !isHtml)
   const [tab, setTab] = useState<'outline' | 'links' | 'info'>(() => (headings.length > 0 ? 'outline' : 'info'))
   const authors = useMemo(() => { const seen = new Map<string, boolean>(); revs.forEach((r) => { if (!seen.has(r.by)) seen.set(r.by, r.agent) }); return [...seen.entries()].slice(0, 4) }, [revs])
   const [workers, setWorkers] = useState<ReportWorkerSummary[]>([])
+  const [openRevKey, setOpenRevKey] = useState<string | null>(null)
+  const [revBodies, setRevBodies] = useState<Record<string, { status: 'loading' | 'ready' | 'error'; body?: string }>>({})
+  const [restoringKey, setRestoringKey] = useState<string | null>(null)
+
+  useEffect(() => {
+    setOpenRevKey(null)
+    setRevBodies({})
+    setRestoringKey(null)
+  }, [node.path])
+
+  const loadRevBody = useCallback(async (key: string, r: Revision) => {
+    if (r.body !== undefined) {
+      setRevBodies((prev) => ({ ...prev, [key]: { status: 'ready', body: r.body } }))
+      return
+    }
+    if (!onFetchRevisionBody) {
+      setRevBodies((prev) => ({ ...prev, [key]: { status: 'error' } }))
+      return
+    }
+    setRevBodies((prev) => ({ ...prev, [key]: { status: 'loading' } }))
+    try {
+      const fetched = await onFetchRevisionBody(r)
+      if (fetched === null) {
+        setRevBodies((prev) => ({ ...prev, [key]: { status: 'error' } }))
+      } else {
+        setRevBodies((prev) => ({ ...prev, [key]: { status: 'ready', body: fetched } }))
+      }
+    } catch {
+      setRevBodies((prev) => ({ ...prev, [key]: { status: 'error' } }))
+    }
+  }, [onFetchRevisionBody])
+
+  const toggleRevCompare = (key: string, r: Revision) => {
+    if (openRevKey === key) {
+      setOpenRevKey(null)
+      return
+    }
+    setOpenRevKey(key)
+    const cached = revBodies[key]
+    if (!cached || cached.status === 'error') {
+      void loadRevBody(key, r)
+    }
+  }
+
+  const handleJump = (h: OutlineHeading) => {
+    setActiveHeadingLine(h.line)
+    if (onJumpHeading) onJumpHeading(h)
+    else jumpToHeadingLine(h.line, scrollContainerRef?.current)
+  }
 
   useEffect(() => {
     if (!live || !isReportLinkedDoc(node)) { setWorkers([]); return }
@@ -732,7 +989,7 @@ export function AboutPanel({ node, body = '', zone, backlinks, revs, access, onA
               <ul className="docs-outline-list">
                 {headings.map((h) => (
                   <li key={`${h.line}:${h.text}`} className={`docs-outline-l${h.level}`}>
-                    <button type="button" className="docs-outline-btn" onClick={() => jumpToHeadingLine(h.line)}>
+                    <button type="button" className={cx('docs-outline-btn', activeHeadingLine === h.line && 'is-active')} onClick={() => handleJump(h)}>
                       <span className="clamp-1">{h.text}</span>
                     </button>
                   </li>
@@ -756,7 +1013,7 @@ export function AboutPanel({ node, body = '', zone, backlinks, revs, access, onA
               <ul className="docs-outline-list docs-about-b">
                 {headings.map((h) => (
                   <li key={`${h.line}:${h.text}`} className={`docs-outline-l${h.level}`}>
-                    <button type="button" className="docs-outline-btn" onClick={() => jumpToHeadingLine(h.line)}>
+                    <button type="button" className={cx('docs-outline-btn', activeHeadingLine === h.line && 'is-active')} onClick={() => handleJump(h)}>
                       <span className="clamp-1">{h.text}</span>
                     </button>
                   </li>
@@ -822,19 +1079,86 @@ export function AboutPanel({ node, body = '', zone, backlinks, revs, access, onA
           <section aria-label={t('docs.about.history')}>
             <div className="eyebrow row gap-1"><History size={12} aria-hidden /> {t('docs.about.history')}</div>
             <ol className="docs-rev">
-              {revs.map((r, i) => (
-                <li key={i} className={cx(r.agent && 'is-agent')}>
-                  <span className="docs-rev-t"><span className={r.agent ? 'agent-mark' : 'muted'}>{r.by}</span> <span className="faint">· {relTime(r.at ?? isoAgo(r.ago), lang)}</span></span>
-                  <span className="docs-rev-s">
-                    <span>{r.summary}</span>
-                    {r.agent && r.changesetId && onRevertChangeset && (
-                      <button type="button" className="docs-rev-undo" onClick={() => onRevertChangeset(r.changesetId!)}>
-                        <Undo2 size={11} aria-hidden />{t('common.undo')}
-                      </button>
+              {revs.map((r, i) => {
+                const revKey = `${r.revision ?? 'idx'}:${i}:${r.changesetId ?? r.ago}`
+                const canInspect = r.body !== undefined || (r.revision !== undefined && Boolean(onFetchRevisionBody))
+                const isOpen = openRevKey === revKey
+                const state = revBodies[revKey]
+                const diffSame = state?.status === 'ready' && state.body === body
+                const revLabel = r.revision !== undefined ? t('docs.hist.versionLabel', { rev: r.revision }) : r.summary
+                return (
+                  <li key={revKey} className={cx(r.agent && 'is-agent')}>
+                    <span className="docs-rev-t"><span className={r.agent ? 'agent-mark' : 'muted'}>{r.by}</span> <span className="faint">· {relTime(r.at ?? isoAgo(r.ago), lang)}</span></span>
+                    <span className="docs-rev-s">
+                      <span>{r.summary}</span>
+                      <span className="docs-rev-acts">
+                        {canInspect && (
+                          <button
+                            type="button"
+                            className="docs-rev-btn"
+                            aria-expanded={isOpen}
+                            onClick={() => toggleRevCompare(revKey, r)}
+                          >
+                            {t(isOpen ? 'docs.hist.hideCompare' : 'docs.hist.compare')}
+                          </button>
+                        )}
+                        {i === 0 && r.agent && r.changesetId && onRevertChangeset && (
+                          <button type="button" className="docs-rev-undo" onClick={() => onRevertChangeset(r.changesetId!)}>
+                            <Undo2 size={11} aria-hidden />{t('common.undo')}
+                          </button>
+                        )}
+                      </span>
+                    </span>
+                    {isOpen && (
+                      <div className="docs-rev-detail">
+                        {state?.status === 'loading' && (
+                          <div className="docs-rev-loading"><Loader2 size={12} className="spin" aria-hidden /><span>{t('docs.hist.loadingBody')}</span></div>
+                        )}
+                        {state?.status === 'error' && (
+                          <div className="docs-rev-err">
+                            <span>{t('docs.hist.loadFailed')}</span>
+                            <button type="button" className="docs-rev-btn" onClick={() => { void loadRevBody(revKey, r) }}>{t('common.retry')}</button>
+                          </div>
+                        )}
+                        {state?.status === 'ready' && state.body !== undefined && (
+                          <>
+                            {diffSame ? (
+                              <div className="docs-rev-same">{t('docs.hist.noDiff')}</div>
+                            ) : (
+                              <>
+                                <DocDiffView
+                                  leftText={state.body}
+                                  rightText={body}
+                                  leftLabel={revLabel}
+                                  rightLabel={t('docs.hist.currentLabel')}
+                                  compact
+                                  maxHeight={200}
+                                />
+                                {canRestore && onRestoreRevision && (
+                                  <div className="docs-rev-restore-row">
+                                    <button
+                                      type="button"
+                                      className="docs-rev-restore"
+                                      disabled={restoringKey === revKey}
+                                      onClick={() => {
+                                        setRestoringKey(revKey)
+                                        void onRestoreRevision(state.body!, r).finally(() => setRestoringKey(null))
+                                      }}
+                                    >
+                                      <RotateCcw size={11} aria-hidden />
+                                      <span>{restoringKey === revKey ? t('docs.hist.restoring') : t('docs.hist.restore')}</span>
+                                    </button>
+                                  </div>
+                                )}
+                              </>
+                            )}
+                          </>
+                        )}
+                      </div>
                     )}
-                  </span>
-                </li>
-              ))}
+                  </li>
+                )
+              })}
             </ol>
           </section>
         </div>
@@ -936,7 +1260,7 @@ export function Editor({ phone, title, body, draft: draftProp, setDraft, attempt
       <div className="docs-edact">
         <span className="faint docs-edstat" aria-live="polite">{attempted && issues.length === 0 ? t('docs.ed.valid') : dirty ? t('docs.ed.dirty') : t('docs.ed.clean')}</span>
         <Button variant="ghost" onClick={() => onDiscard(flush())}>{t('docs.ed.discard')}</Button>
-        <Button variant="primary" onClick={save} disabled={!dirty}>{t('docs.ed.save')} <Kbd>⌘S</Kbd></Button>
+        <Button variant="primary" onClick={save} disabled={!dirty}>{t('docs.ed.save')} <Kbd>{formatShortcut('Mod+S')}</Kbd></Button>
       </div>
     </div>
   )

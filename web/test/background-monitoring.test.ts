@@ -701,7 +701,7 @@ describe('web background monitoring fold, session mapping & SSR UI', () => {
     // TurnHeader shows waiting status (NOT Completed / 已完成!)
     assert.match(html.headerWaiting, /Waiting on background tasks|等待后台任务中/)
     assert.doesNotMatch(html.headerWaiting, /Completed|已完成/)
-    assert.match(html.headerWaitingBgAgent, /Waiting on background subagent|等待后台子 Agent 完成/)
+    assert.match(html.headerWaitingBgAgent, /Waiting on background subagent|等待子智能体完成|等待后台子 Agent 完成/)
     assert.doesNotMatch(html.headerWaitingBgAgent, /Completed|已完成/)
 
     // Strip shows explicit waiting state + guaranteed manual-end button even when task.stoppable === false

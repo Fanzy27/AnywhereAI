@@ -22,6 +22,8 @@ import {
   type PermissionTier,
 } from '../../lib/api/autonomy'
 import { errText } from '../../features/live/errors'
+import { flashSaved } from './prefs'
+import { Saved } from './shared'
 
 const PRESETS: readonly PolicyPreset[] = ['conservative', 'daily', 'hands_off']
 const TIERS: readonly PermissionTier[] = ['none', 'read', 'act']
@@ -39,9 +41,29 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set())
   const busyKeysRef = useRef<Set<string>>(new Set())
   const [pendingHandsOff, setPendingHandsOff] = useState<AutonomySource | null>(null)
+  const [pendingActGrant, setPendingActGrant] = useState<
+    | { kind: 'device'; deviceId: string; deviceName: string }
+    | { kind: 'agent'; deviceId: string; deviceName: string; agentId: string; agentName: string }
+    | null
+  >(null)
   const [capDrafts, setCapDrafts] = useState<Record<string, string>>({})
   const [forbiddenHint, setForbiddenHint] = useState(false)
   const [subTab, setSubTab] = useState<'sources' | 'matrix'>('sources')
+  const [pendingSubTab, setPendingSubTab] = useState<'sources' | 'matrix' | null>(null)
+  const hasDirtyCaps = Boolean(
+    summary?.sources.some((s) => {
+      const draft = (capDrafts[s.sourceId] ?? String(s.policy.dailyCap)).trim()
+      return draft !== String(s.policy.dailyCap)
+    }),
+  )
+  const requestSubTab = (next: 'sources' | 'matrix') => {
+    if (next === subTab) return
+    if (subTab === 'sources' && hasDirtyCaps) {
+      setPendingSubTab(next)
+      return
+    }
+    setSubTab(next)
+  }
   const alive = useRef(true)
   const loadReqRef = useRef(0)
 
@@ -95,6 +117,7 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
         ? { ...prev, sources: prev.sources.map((s) => (s.sourceId === src.sourceId ? { ...s, policy: updated } : s)) }
         : prev)
       setCapDrafts((prev) => ({ ...prev, [src.sourceId]: String(updated.dailyCap) }))
+      flashSaved(`auto-src-${src.sourceId}`)
       toast(t('sources.analysis.policy.saved'), { tone: 'ok' })
     } catch (e) {
       if (alive.current) toast(t('sources.analysis.policy.saveFailed', { error: errText(t, errorCodeOf(e)) }), { tone: 'danger' })
@@ -131,6 +154,7 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
       setSummary((prev) => prev
         ? { ...prev, sources: prev.sources.map((s) => (s.sourceId === src.sourceId ? { ...s, policy: updated } : s)) }
         : prev)
+      flashSaved(`auto-src-${src.sourceId}`)
       toast(t('settings.auto.sources.capSaved'), { tone: 'ok' })
     } catch (e) {
       if (!alive.current) return
@@ -162,6 +186,7 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
             ),
           }
         : prev)
+      flashSaved(`auto-dev-${deviceId}`)
       toast(t('settings.auto.matrix.saved'), { tone: 'ok' })
     } catch (e) {
       if (!alive.current) return
@@ -199,6 +224,7 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
             ),
           }
         : prev)
+      flashSaved(`auto-ag-${deviceId}-${agentId}`)
       toast(t('settings.auto.matrix.saved'), { tone: 'ok' })
     } catch (e) {
       if (!alive.current) return
@@ -267,7 +293,7 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
         <Segmented<'sources' | 'matrix'>
           label={t('settings.auto.tabs')}
           value={subTab}
-          onChange={setSubTab}
+          onChange={requestSubTab}
           options={[
             { value: 'sources', label: t('settings.auto.tab.sources') },
             { value: 'matrix', label: t('settings.auto.tab.matrix') },
@@ -308,6 +334,7 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
                       <Pill>{src.kind}</Pill>
                       {src.paused && <Pill tone="warn">{t('settings.auto.sources.paused')}</Pill>}
                       {!src.cloudAnalysis && <Pill>{t('settings.auto.sources.cloudOff')}</Pill>}
+                      <Saved id={`auto-src-${src.sourceId}`} />
                     </div>
                     <div className="settings-hint">
                       {preset
@@ -370,6 +397,14 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
       {subTab === 'matrix' && (
       <Card className="settings-card" data-testid="autonomy-matrix">
         <SectionHeader title={t('settings.auto.matrix.title')} sub={t('settings.auto.matrix.sub')} />
+        <div className="settings-panel settings-hierarchy-box" data-testid="autonomy-hierarchy-card">
+          <div className="eyebrow">{t('settings.auto.hierarchy.title')}</div>
+          <ul className="settings-hierarchy-list">
+            <li>{t('settings.auto.hierarchy.step1')}</li>
+            <li>{t('settings.auto.hierarchy.step2')}</li>
+            <li>{t('settings.auto.hierarchy.step3')}</li>
+          </ul>
+        </div>
         {forbiddenHint && (
           <div className="settings-banner" role="alert">
             <p className="settings-err">{t('settings.auto.matrix.forbidden')}</p>
@@ -391,6 +426,7 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
                         <Pill tone={dev.online ? 'ok' : undefined}>
                           {t(dev.online ? 'settings.auto.matrix.online' : 'settings.auto.matrix.offline')}
                         </Pill>
+                        <Saved id={`auto-dev-${dev.deviceId}`} />
                       </div>
                     </div>
                     <div className="row gap-2" style={{ alignItems: 'center' }}>
@@ -402,7 +438,14 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
                         value={dev.chiefTier}
                         disabled={devBusy}
                         options={TIERS.map((tier) => ({ value: tier, label: t(`settings.auto.matrix.${tier}`) }))}
-                        onChange={(v) => void setDeviceTier(dev.deviceId, v as PermissionTier)}
+                        onChange={(v) => {
+                          const nextTier = v as PermissionTier
+                          if (nextTier === 'act' && dev.chiefTier !== 'act') {
+                            setPendingActGrant({ kind: 'device', deviceId: dev.deviceId, deviceName: dev.name })
+                            return
+                          }
+                          void setDeviceTier(dev.deviceId, nextTier)
+                        }}
                       />
                     </div>
                   </div>
@@ -423,6 +466,7 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
                                 <Pill tone={ag.inherited ? undefined : 'accent'}>
                                   {t(ag.inherited ? 'settings.auto.matrix.inheritedTag' : 'settings.auto.matrix.overrideTag')}
                                 </Pill>
+                                <Saved id={`auto-ag-${dev.deviceId}-${ag.agentId}`} />
                               </div>
                             </div>
                             <div className="settings-row-ctl">
@@ -435,7 +479,20 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
                                   { value: 'inherit', label: t('settings.auto.matrix.inherit', { tier: t(`settings.auto.matrix.${dev.chiefTier}`) }) },
                                   ...TIERS.map((tier) => ({ value: tier, label: t(`settings.auto.matrix.${tier}`) })),
                                 ]}
-                                onChange={(v) => void setAgentTier(dev.deviceId, ag.agentId, v as PermissionTier | 'inherit')}
+                                onChange={(v) => {
+                                  const nextPick = v as PermissionTier | 'inherit'
+                                  if (nextPick === 'act' && selectVal !== 'act') {
+                                    setPendingActGrant({
+                                      kind: 'agent',
+                                      deviceId: dev.deviceId,
+                                      deviceName: dev.name,
+                                      agentId: ag.agentId,
+                                      agentName: ag.name,
+                                    })
+                                    return
+                                  }
+                                  void setAgentTier(dev.deviceId, ag.agentId, nextPick)
+                                }}
                               />
                             </div>
                           </li>
@@ -494,6 +551,43 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
         confirmLabel={t('sources.analysis.policy.confirmCta')}
         onClose={() => setPendingHandsOff(null)}
         onConfirm={() => { if (pendingHandsOff) void saveSourcePreset(pendingHandsOff, 'hands_off') }}
+      />
+      <ConfirmDialog
+        open={pendingActGrant !== null}
+        danger
+        title={t('settings.auto.matrix.actConfirmTitle')}
+        body={
+          pendingActGrant?.kind === 'device'
+            ? t('settings.auto.matrix.actConfirmDeviceBody', { device: pendingActGrant.deviceName })
+            : pendingActGrant?.kind === 'agent'
+              ? t('settings.auto.matrix.actConfirmAgentBody', { agent: pendingActGrant.agentName, device: pendingActGrant.deviceName })
+              : ''
+        }
+        confirmLabel={t('settings.auto.matrix.actConfirmCta')}
+        onClose={() => setPendingActGrant(null)}
+        onConfirm={() => {
+          const g = pendingActGrant
+          setPendingActGrant(null)
+          if (!g) return
+          if (g.kind === 'device') void setDeviceTier(g.deviceId, 'act')
+          else void setAgentTier(g.deviceId, g.agentId, 'act')
+        }}
+      />
+      <ConfirmDialog
+        open={pendingSubTab !== null}
+        title={t('settings.unsaved.title')}
+        body={t('settings.unsaved.body')}
+        confirmLabel={t('settings.unsaved.discard')}
+        cancelLabel={t('settings.unsaved.stay')}
+        onClose={() => setPendingSubTab(null)}
+        onConfirm={() => {
+          const next = pendingSubTab
+          setPendingSubTab(null)
+          if (summary) {
+            setCapDrafts(Object.fromEntries(summary.sources.map((s) => [s.sourceId, String(s.policy.dailyCap)])))
+          }
+          if (next) setSubTab(next)
+        }}
       />
     </div>
   )

@@ -10,8 +10,6 @@ import {
   BookOpen,
   CheckCircle2,
   ExternalLink,
-  Eye,
-  EyeOff,
   FileUp,
   PlugZap,
   ShieldCheck,
@@ -36,7 +34,7 @@ import {
   type SourceProvider,
   type SourceSubject,
 } from '../../lib/api/sources'
-import { Button, Overlay, SelectField, Switch, cx } from '../../ui'
+import { Button, Overlay, SecretInput, SelectField, Switch, cx } from '../../ui'
 import { ClawbotQrCard, type ClawbotConfirmedPayload } from './ClawbotQrCard'
 import { TargetEditor, mergeTargets } from './TargetEditor'
 import { cleanKindTitle } from './sourceDisplay'
@@ -107,43 +105,8 @@ function simpleMethodCopy(t: TFn, lang: 'zh' | 'en', kind: SourceKind, opt: Prov
   }
 }
 
-/** Password/token input with an inline show/hide visibility toggle for verifying pasted credentials. */
-export function SecretInput({
-  value,
-  onChange,
-  placeholder,
-  autoComplete = 'off',
-}: {
-  value: string
-  onChange(next: string): void
-  placeholder?: string
-  autoComplete?: string
-}) {
-  const t = useT()
-  const [revealed, setRevealed] = useState(false)
-  return (
-    <div className="sources-secret-input-wrap">
-      <input
-        className="input sources-secret-input"
-        type={revealed ? 'text' : 'password'}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder={placeholder}
-        autoComplete={autoComplete}
-        spellCheck={false}
-      />
-      <button
-        type="button"
-        className="sources-secret-toggle"
-        aria-label={t(revealed ? 'sources.secret.hide' : 'sources.secret.show')}
-        title={t(revealed ? 'sources.secret.hide' : 'sources.secret.show')}
-        onClick={() => setRevealed((v) => !v)}
-      >
-        {revealed ? <EyeOff size={15} aria-hidden /> : <Eye size={15} aria-hidden />}
-      </button>
-    </div>
-  )
-}
+/** Re-export shared unified SecretInput (SET-04) so existing sources imports stay intact. */
+export { SecretInput }
 
 export function SourceSetupModal({
   kind,

@@ -176,7 +176,8 @@ export function useLiveAgents(): LiveList<Agent> {
     const stream = clientStream()
     const offPresence = stream.subscribePresence(() => { void refresh({ coalesceMs: 1_500 }) })
     const offPrefs = stream.subscribeAgentPreferences(() => { void refresh({ coalesceMs: 400 }) })
-    return () => { offPresence(); offPrefs() }
+    const offBots = stream.subscribeBots(() => { void refresh({ coalesceMs: 250 }) })
+    return () => { offPresence(); offPrefs(); offBots() }
   })
   return { ...l, data: useSharedMap(l.data, mappedAgents, mapAgent) }
 }
@@ -185,7 +186,14 @@ export interface RecheckAgentResult {
   deviceId: string
   agentId: string
   changed: boolean
-  agent?: { id: string; state: string; loginHint?: string }
+  agent?: {
+    id: string
+    state: string
+    loginHint?: string
+    loginCommand?: string
+    resumeCommand?: string
+    capabilities?: HubAgent['capabilities']
+  }
 }
 
 /** Trigger an immediate CLI sign-in / readiness re-probe on the agent's device and sync the agents cache. */
@@ -214,6 +222,9 @@ export async function recheckAgentAuth(agentId: string, deviceId?: string | null
           ...row,
           state: res.agent!.state,
           ...(res.agent!.loginHint ? { loginHint: res.agent!.loginHint } : {}),
+          ...(res.agent!.loginCommand ? { loginCommand: res.agent!.loginCommand } : {}),
+          ...(res.agent!.resumeCommand ? { resumeCommand: res.agent!.resumeCommand } : {}),
+          ...(res.agent!.capabilities ? { capabilities: res.agent!.capabilities } : {}),
         }
       })
       if (touched) put(key, next)
@@ -361,10 +372,11 @@ export function useLiveSessions(): LiveList<Session> {
       }
     })
     const offProjects = stream.subscribeProjects(schedule)
+    const offBots = stream.subscribeBots(schedule)
     const offPresence = stream.subscribePresence((frame) => {
       if (frame.online) schedule()
     })
-    return () => { offFrames(); offProjects(); offPresence(); if (due !== null) window.clearTimeout(due) }
+    return () => { offFrames(); offProjects(); offBots(); offPresence(); if (due !== null) window.clearTimeout(due) }
   })
   return { ...l, data: useSharedMap(l.data, mappedSessions, mapSession) }
 }
@@ -418,6 +430,7 @@ export function useLiveProjects(opts?: { status?: ProjectStatus | 'all'; deviceI
       due = window.setTimeout(() => { due = null; void refresh({ coalesceMs: 1_500 }) }, 200)
     }
     const offProjects = stream.subscribeProjects(schedule)
+    const offBots = stream.subscribeBots(schedule)
     const offPresence = stream.subscribePresence(schedule)
     const offFrames = stream.subscribe((frame) => {
       const m = frame.msg
@@ -430,6 +443,7 @@ export function useLiveProjects(opts?: { status?: ProjectStatus | 'all'; deviceI
     })
     return () => {
       offProjects()
+      offBots()
       offPresence()
       offFrames()
       if (due !== null) window.clearTimeout(due)
@@ -582,6 +596,25 @@ export interface LiveSession {
 const REVALIDATE_MS = 120_000
 const connOf = (s: ClientStreamState): ConnState => (s === 'idle' ? 'connecting' : s)
 
+/** CHAT-03: Module-scoped AnswerTracker cache keyed by hub + session so switching sessions preserves locks & idempotency keys. */
+const SESSION_ANSWER_TRACKER_LIMIT = 64
+const sessionAnswerTrackers = new Map<string, AnswerTracker>()
+export function getSessionAnswerTracker(scopeKey: string): AnswerTracker {
+  let tr = sessionAnswerTrackers.get(scopeKey)
+  if (tr) {
+    sessionAnswerTrackers.delete(scopeKey)
+    sessionAnswerTrackers.set(scopeKey, tr)
+    return tr
+  }
+  tr = new AnswerTracker()
+  sessionAnswerTrackers.set(scopeKey, tr)
+  if (sessionAnswerTrackers.size > SESSION_ANSWER_TRACKER_LIMIT) {
+    const oldest = sessionAnswerTrackers.keys().next().value
+    if (oldest !== undefined) sessionAnswerTrackers.delete(oldest)
+  }
+  return tr
+}
+
 /**
  * One session, read from the module cache so switching is local. The cache is kept current by the single mux
  * (`clientStream`, started by the chat page via `installLiveIngest`); this hook only pays a snapshot when the
@@ -596,7 +629,9 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
   const [conn, setConn] = useState<ConnState>(() => connOf(clientStream().state))
   const [lastLiveAt, setLastLiveAt] = useState<number | null>(() => clientStream().liveAt)
   const [error, setError] = useState<ApiError | null>(null)
-  const tracker = useRef(new AnswerTracker())
+  const trackerScopeKey = id ? `${hk || 'default'}::${id}` : '__none__'
+  const tracker = useRef<AnswerTracker>(getSessionAnswerTracker(trackerScopeKey))
+  tracker.current = getSessionAnswerTracker(trackerScopeKey)
   const [answerVer, bump] = useState(0)
 
   // Read the cache synchronously: a warm session paints on the first frame of the switch (no skeleton, no "connecting").

@@ -183,8 +183,10 @@ html { touch-action: manipulation; }
 .app-phone .phone-bar .strip-action { width: var(--tap); height: var(--tap); min-width: var(--tap); min-height: var(--tap); border-radius: 50%; color: var(--accent); background: none; }
 .app-phone .phone-bar .strip-action:active { opacity: .45; background: none; }
 .app-phone .phone-bar .strip-action svg { width: 22px; height: 22px; }
-.app-phone .phone-bar .strip-action.strip-notif { position: relative; min-width: var(--tap); min-height: 32px; height: 32px; width: auto; padding: 0 11px; border-radius: 999px; }
-.app-phone .phone-bar .strip-action.strip-notif::before { content: ""; position: absolute; inset: -10px -2px; }
+.app-phone .phone-bar .strip-action.strip-notif,
+.app-phone .phone-bar .strip-action.strip-notif.has-unread { position: relative; min-width: var(--tap); min-height: var(--tap); height: var(--tap); width: auto; padding: 0 11px; border-radius: 999px; }
+.app-phone .phone-bar .strip-action.strip-notif.has-unread { padding: 0 10px 0 9px; border-width: 1px; }
+.app-phone .phone-bar .strip-action.strip-notif::before { content: ""; position: absolute; inset: -4px -2px; }
 
 /* large title — crisp mobile header */
 .phone-large-title { margin: 0; padding: 2px 18px 6px; font-size: 24px; line-height: 1.18; font-weight: var(--fw-strong); letter-spacing: -.024em; color: var(--text); }
@@ -337,14 +339,17 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
 .app-phone .wb-sch-row:active { background: var(--surface-3); }
 .app-phone .wb-sch-time { font-size: 12.5px; text-align: left; color: var(--ph-gray); }
 .app-phone .wb-sch-title { font-size: 13.5px; font-weight: 400; }
-/* to-do rows: crisp compact 18px checkbox (44pt hit area via ::before), tight two-line meta */
+/* to-do rows: crisp compact 18px visual checkbox inside a true 44×44pt button box, tight two-line meta */
 .app-phone .wb-todo-add-in { min-height: 44px; padding: 10px 2px; border-bottom-color: var(--ph-sep); }
 .app-phone .wb-todo-add-in::placeholder { font-size: 13.5px; color: var(--ph-gray); }
-.app-phone .wb-todo-row { flex-wrap: wrap; row-gap: 3px; column-gap: 10px; min-height: 44px; padding: 8px 0; border-bottom-color: var(--ph-sep); }
-.app-phone .wb-todo-row > .check { flex: none; position: relative; width: 18px; height: 18px; border-radius: 5.5px; }
-.app-phone .wb-todo-row > .check::before { content: ""; position: absolute; inset: -13px; }
-.app-phone .wb-todo-open { position: relative; display: inline-flex; align-items: center; }
-.app-phone .wb-todo-open::after { content: ""; position: absolute; inset: -13px 0; }
+.app-phone .wb-todo-row { flex-wrap: wrap; row-gap: 2px; column-gap: 10px; min-height: 44px; padding: 4px 0; border-bottom-color: var(--ph-sep); align-items: flex-start; }
+.app-phone .wb-todo-row > .check { flex: none; position: relative; width: var(--tap); height: var(--tap); margin: 0 -13px -12px -13px; border: 0; border-radius: 0; background: transparent; display: inline-flex; align-items: center; justify-content: center; }
+.app-phone .wb-todo-row > .check::before { content: ""; position: absolute; left: 50%; top: 50%; width: 18px; height: 18px; transform: translate(-50%, -50%); border-radius: 5.5px; border: 1.4px solid var(--line-strong); background: var(--surface-input); transition: background-color var(--t-micro), border-color var(--t-micro); }
+.app-phone .wb-todo-row > .check[aria-checked="true"] { background: transparent; border-color: transparent; color: var(--on-accent); }
+.app-phone .wb-todo-row > .check[aria-checked="true"]::before { background: var(--accent); border-color: var(--accent); }
+.app-phone .wb-todo-row > .check svg { position: relative; z-index: 1; }
+.app-phone .wb-todo-open { position: relative; display: inline-flex; align-items: center; min-height: var(--tap); padding: 6px 0; text-align: left; }
+.app-phone .wb-todo-open::after { content: ""; position: absolute; inset: -2px 0; }
 .app-phone .wb-todo-text { flex: 1 1 calc(100% - 34px); min-width: 0; font-size: 13.5px; line-height: 1.4; font-weight: 400; }
 .app-phone .wb-todo-due { margin-left: 28px; font-size: 11.5px; }
 .app-phone .wb-todo-row .tl-chip, .app-phone .wb-todo-row .tl-start { max-width: calc(100% - 110px); min-height: 22px; font-size: 11px; }
@@ -397,8 +402,10 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
 .app-phone .pc-actions .pc-reject { color: var(--danger); }
 .app-phone .pc-toggle.is-icon { position: relative; flex: none; margin-left: auto; width: 34px; min-height: 34px; padding: 0; justify-content: center; border-radius: 999px; color: var(--ph-gray); }
 .app-phone .pc-toggle.is-icon::after { content: ""; position: absolute; inset: -5px; }
-.app-phone .mob-pill-btn, .app-phone .mob-chip-filter, .app-phone .mob-b-quick-ok { position: relative; min-height: 34px; min-width: 44px; }
-.app-phone .mob-pill-btn::after, .app-phone .mob-chip-filter::after, .app-phone .mob-b-quick-ok::after { content: ""; position: absolute; inset: -5px 0; }
+.app-phone .mob-pill-btn, .app-phone .mob-chip-filter { position: relative; min-height: 34px; min-width: 44px; }
+.app-phone .mob-pill-btn::after, .app-phone .mob-chip-filter::after { content: ""; position: absolute; inset: -5px 0; }
+.app-phone .mob-b-quick-ok { position: absolute; right: 12px; bottom: 9px; min-height: 30px; min-width: 52px; }
+.app-phone .mob-b-quick-ok::after { content: ""; position: absolute; inset: -7px -6px; }
 
 /* ---------- Docs workbench (mobile: compact sleek actions & directory list) ---------- */
 .app-phone .docs-workbench { gap: 14px; }
@@ -454,7 +461,7 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
 /* docs query / all-todos cards on phones: match Scheme C soft warm cards & crisp 18px checkboxes */
 .app-phone .docs-query { background: var(--ph-cell); border-color: var(--ph-card-border); border-radius: var(--ph-card-radius); box-shadow: var(--ph-card-shadow); }
 .app-phone .docs-query-list li { border-top-color: var(--ph-sep); }
-.app-phone .docs-query-list li > .check { width: 18px; height: 18px; border-radius: 5.5px; margin-top: 2px; }
+.app-phone .docs-query-list li > .check { width: 18px; height: 18px; border-radius: 50%; margin-top: 2px; }
 .app-phone .docs-query-list li > .check::before { inset: -12px; }
 .app-phone .docs-query-list .docs-todo-detail-btn { position: relative; width: 28px; height: 28px; margin-top: 0; }
 .app-phone .docs-query-list .docs-todo-detail-btn::after { content: ""; position: absolute; inset: -8px; }
@@ -495,3 +502,126 @@ html.kb-native .app-phone { transition: height .25s cubic-bezier(.17, .59, .4, .
    cover instead, as on Home */
 .app-phone.has-own-bar .page-slot:has(> .phone-large-title)::before { content: ""; position: sticky; top: 0; z-index: 5; display: block; height: var(--safe-top); background: var(--ph-canvas); }
 .app-phone.has-own-bar .page-slot > .phone-large-title { padding-top: 12px; }
+
+/* ---- Batch 4: Site-wide edge swipe-back, swipe-left quick actions, pull-to-refresh ---- */
+.swipe-back-inline {
+  position: relative;
+  min-height: 100%;
+  width: 100%;
+  will-change: transform;
+}
+.swipe-back-inline.is-edge-swiping {
+  box-shadow: -12px 0 32px rgba(0, 0, 0, .18);
+  background: var(--ph-canvas, var(--bg));
+}
+
+.swipe-row {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  border-radius: inherit;
+}
+.swipe-row-actions {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: stretch;
+  z-index: 1;
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 100ms ease;
+}
+.swipe-row.is-open > .swipe-row-actions {
+  visibility: visible;
+  opacity: 1;
+  pointer-events: auto;
+}
+.swipe-row-btn {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  border: 0;
+  padding: 0 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: #fff;
+  cursor: pointer;
+  min-height: 44px;
+  background: var(--ink-3);
+}
+.swipe-row-btn.tone-accent { background: var(--accent); color: var(--accent-ink, #fff); }
+.swipe-row-btn.tone-ok { background: var(--ok, #2c8a56); color: #fff; }
+.swipe-row-btn.tone-danger { background: var(--danger, #c44336); color: #fff; }
+.swipe-row-btn.tone-neutral { background: var(--ink-2, #555); color: #fff; }
+.swipe-row-ico { display: inline-flex; align-items: center; justify-content: center; }
+.swipe-row-content {
+  position: relative;
+  z-index: 2;
+  transition: transform .22s cubic-bezier(.32, .72, 0, 1);
+  will-change: transform;
+}
+.swipe-row.is-open > .swipe-row-content {
+  background: var(--surface-card, var(--surface));
+}
+.swipe-row.is-dragging .swipe-row-content {
+  transition: none;
+}
+
+.ptr-wrap {
+  position: relative;
+  width: 100%;
+  min-height: 100%;
+}
+.ptr-indicator {
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: height .2s ease;
+  pointer-events: none;
+}
+.ptr-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-2);
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--surface, var(--card));
+  border: 1px solid var(--line);
+}
+.ptr-arrow {
+  transition: transform .18s ease;
+}
+.ptr-arrow.is-flipped {
+  transform: rotate(180deg);
+}
+@keyframes ptrSpin { to { transform: rotate(360deg); } }
+.ptr-spin {
+  animation: ptrSpin .8s linear infinite;
+}
+
+/* Mobile topbar utility icons (bell / search) ensure >=44x44 touch target */
+.ph-top-util-btn {
+  min-width: 44px;
+  min-height: 44px;
+  width: 44px;
+  height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.ph-top-util-btn:active {
+  background: var(--fill-hover, rgba(0, 0, 0, .06));
+}

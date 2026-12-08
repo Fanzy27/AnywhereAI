@@ -37,7 +37,7 @@ import {
   getCachedFileContent, invalidateCachedFileContent, prefetchSessionFile, putCachedFileContent, statSessionFile,
   type DownloadProgress, type DownloadResult, type FileApiTarget,
 } from './viewers/fileLoader'
-import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
+import { fetchAttachmentBlobUrl, fetchAttachmentBytes } from '../../lib/api/attachments'
 import type { PdfRangeSource } from './viewers/PdfViewer'
 
 /** Stable empty input so a disabled inspector (phone, inbox without an acceptance) never re-derives anything. */
@@ -66,6 +66,8 @@ export interface OpenFile {
   description?: string
   loading?: boolean
   error?: string
+  errorDetails?: Record<string, unknown>
+  errorMessage?: string
   viewerKind?: ViewerKind
   mimeType?: string
   byteSize?: number
@@ -94,15 +96,17 @@ export interface DirEntry {
 
 export type DirListResult =
   | { ok: true; path: string; entries: DirEntry[]; truncated: boolean }
-  | { ok: false; error: string }
+  | { ok: false; error: string; errorDetails?: Record<string, unknown>; errorMessage?: string }
 
 export interface InspectorStore {
   /** Per-session in-memory cache key shared across Inspector tabs (null when no session is bound). */
   cacheKey: string | null
   /** Panel is mounted (wide viewport, not closed by the user). */
   visible: boolean
-  /** Viewport allows the panel at all (>= 1100px); the header toggle is hidden below this. */
+  /** Viewport allows the docked panel (>= 1100px). */
   wide: boolean
+  /** Narrow desktop / tablet viewport (720px–1099px): Inspector opens as a slide-over right drawer. */
+  drawerMode?: boolean
   hidden: boolean
   /** Fullscreen/expanded mode (panel is visible and hides the conversation area to use full width). */
   expanded: boolean
@@ -154,25 +158,35 @@ export interface InspectorStore {
   setActiveFile: (path: string | null) => void
   closeFile: (path: string) => void
   listDirectory: (path: string) => Promise<DirListResult>
+  /** Resolve the effective device or session target for read-only file fetches (used for HTML relative assets). */
+  resolveFileTarget?: (deviceId?: string) => { target: FileApiTarget | undefined; online: boolean }
   refresh: () => Promise<void>
 }
 
 export const INSPECTOR_STORAGE_KEY = 'aa.inspector.v1'
 export const INSPECTOR_MIN_WIDTH = 1100
+export const INSPECTOR_DRAWER_MIN_WIDTH = 720
 export const SUBAGENT_REFRESH_MS = 800
 
-function useWide(): boolean {
-  const query = `(min-width: ${INSPECTOR_MIN_WIDTH}px)`
-  const [wide, setWide] = useState(() => (typeof window === 'undefined' ? false : !window.matchMedia || window.matchMedia(query).matches))
+function useMediaMatches(query: string): boolean {
+  const [matches, setMatches] = useState(() => (typeof window === 'undefined' ? false : !window.matchMedia || window.matchMedia(query).matches))
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
     const media = window.matchMedia(query)
-    const update = () => setWide(media.matches)
+    const update = () => setMatches(media.matches)
     update()
     media.addEventListener?.('change', update)
     return () => media.removeEventListener?.('change', update)
   }, [query])
-  return wide
+  return matches
+}
+
+function useWide(): boolean {
+  return useMediaMatches(`(min-width: ${INSPECTOR_MIN_WIDTH}px)`)
+}
+
+function useDrawerCapable(): boolean {
+  return useMediaMatches(`(min-width: ${INSPECTOR_DRAWER_MIN_WIDTH}px) and (max-width: ${INSPECTOR_MIN_WIDTH - 1}px)`)
 }
 
 const normalizeEntry = (entry: SubagentEntry): SubagentEntry => ({
@@ -233,6 +247,19 @@ export function useInspector(options: {
   const defaultTab = normalizeInspectorTab(allowedTabs?.[0] ?? 'files', allowedTabs)
   const panelScope = `${storageKey}\u0000${panelSessionKey ?? ''}`
   const wide = useWide()
+  const drawerCapable = useDrawerCapable()
+  const drawerMode = !wide && drawerCapable
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const drawerModeRef = useRef(drawerMode)
+  drawerModeRef.current = drawerMode
+  const drawerOpenRef = useRef(drawerOpen)
+  drawerOpenRef.current = drawerOpen
+  useEffect(() => {
+    if (wide || !drawerCapable) setDrawerOpen(false)
+  }, [wide, drawerCapable])
+  useEffect(() => {
+    setDrawerOpen(false)
+  }, [panelScope])
   const [panelState, setPanelState] = useState<SessionInspectorState>(() =>
     readSessionInspectorState(storageKey, panelSessionKey, { hidden: defaultHidden, tab: defaultTab, allowedTabs }),
   )
@@ -315,6 +342,10 @@ export function useInspector(options: {
       tab: normalizeInspectorTab(raw.tab, allowedTabsRef.current),
       manual: raw.manual,
       expanded: raw.expanded,
+    }
+    if (drawerModeRef.current) {
+      if (!next.hidden) setDrawerOpen(true)
+      else setDrawerOpen(false)
     }
     panelStateRef.current = next
     writeSessionInspectorState(storageKeyRef.current, panelSessionKeyRef.current, next)
@@ -514,12 +545,32 @@ export function useInspector(options: {
     return { target: undefined, online: false }
   }, [effectiveFileSessionId, effectiveFileOnline, defaultDeviceId, deviceOnlineById])
 
-  const fetchLegacyFile = useCallback(async (target: FileApiTarget | undefined, online: boolean, path: string, signal?: AbortSignal): Promise<FileReadResult | undefined> => {
-    if (!target || !hub || !online) return undefined
+  const fetchLegacyFile = useCallback(async (
+    target: FileApiTarget | undefined,
+    online: boolean,
+    path: string,
+    signal?: AbortSignal,
+  ): Promise<
+    | { ok: true; data: FileReadResult }
+    | { ok: false; error: string; errorDetails?: Record<string, unknown>; errorMessage?: string }
+  > => {
+    if (!target || !hub || !online) {
+      return { ok: false, error: 'E_DEVICE_OFFLINE', errorDetails: { reason: 'device_offline' } }
+    }
     try {
-      return await hubClient.get<FileReadResult>(fileApiBase(target), { query: { path }, signal })
-    } catch {
-      return undefined
+      const data = await hubClient.get<FileReadResult>(fileApiBase(target), { query: { path }, signal })
+      return { ok: true, data }
+    } catch (e) {
+      if (isApiError(e)) {
+        const det = e.details && typeof e.details === 'object' ? (e.details as Record<string, unknown>) : undefined
+        return {
+          ok: false,
+          error: e.code,
+          ...(det ? { errorDetails: det } : {}),
+          ...(e.message ? { errorMessage: e.message } : {}),
+        }
+      }
+      return { ok: false, error: 'E_FILE_UNREADABLE' }
     }
   }, [hub])
 
@@ -599,6 +650,8 @@ export function useInspector(options: {
           source,
           loading: !exactCacheHit,
           error: undefined,
+          errorDetails: undefined,
+          errorMessage: undefined,
           viewerKind: cached?.viewerKind ?? prev?.viewerKind ?? initialClass.kind,
           mimeType: cached?.mimeType ?? opts?.mimeType ?? prev?.mimeType ?? initialClass.mimeType,
           byteSize: cached?.byteSize ?? opts?.byteSize ?? prev?.byteSize,
@@ -647,8 +700,8 @@ export function useInspector(options: {
     }
 
     void (async () => {
-      // Hub-hosted attachment file (when no device path is bound, OR source device is offline): render metadata/image
-      // directly from Hub attachment storage so installers and deliverables stay downloadable offline.
+      // Hub-hosted attachment file (when no device path is bound, OR source device is offline): render image or
+      // text/HTML/Markdown/JSON/CSV deliverables directly from Hub attachment storage so prototypes & reports stay previewable offline.
       if (reqAttachmentId && (!target || !online)) {
         if (!hub) {
           patchFile({ loading: false, eof: true, error: 'E_DEVICE_OFFLINE' })
@@ -662,6 +715,33 @@ export function useInspector(options: {
             return
           } catch { /* fall through to binary card with Download */ }
         }
+        if (TEXT_LIKE_PREVIEW_KINDS.has(initialClass.kind)) {
+          try {
+            const raw = await fetchAttachmentBytes(reqAttachmentId, { signal: ctl.signal, maxBytes: MAX_PREVIEW_TEXT_BYTES })
+            if (isStale()) return
+            if (!isBinaryBytes(raw.bytes)) {
+              const decoded = new TextDecoder('utf-8', { ignoreBOM: false }).decode(raw.bytes)
+              patchFile({
+                viewerKind: initialClass.kind,
+                mimeType: opts?.mimeType ?? initialClass.mimeType,
+                byteSize: raw.size,
+                text: decoded,
+                truncated: false,
+                loading: false,
+                eof: true,
+                error: undefined,
+              })
+              return
+            }
+          } catch (e) {
+            if (isStale()) return
+            if (isApiError(e) && e.code === 'E_PAYLOAD_TOO_LARGE') {
+              patchFile({ viewerKind: initialClass.kind, mimeType: opts?.mimeType ?? initialClass.mimeType, ...(opts?.byteSize !== undefined ? { byteSize: opts.byteSize } : {}), tooLarge: true, loading: false, eof: true, error: undefined })
+              return
+            }
+            /* fall through to binary card with Download */
+          }
+        }
         patchFile({
           viewerKind: 'binary',
           mimeType: opts?.mimeType ?? initialClass.mimeType,
@@ -673,7 +753,13 @@ export function useInspector(options: {
         return
       }
       if (!target || !hub || !online) {
-        patchFile({ loading: false, eof: true, ...(fallback ? { error: undefined } : { error: 'E_DEVICE_OFFLINE' }) })
+        patchFile({
+          loading: false,
+          eof: true,
+          ...(fallback
+            ? { error: undefined, errorDetails: undefined, errorMessage: undefined }
+            : { error: 'E_DEVICE_OFFLINE', errorDetails: { reason: 'device_offline' }, errorMessage: undefined }),
+        })
         return
       }
 
@@ -742,7 +828,7 @@ export function useInspector(options: {
         } catch (e) {
           if (isStale()) return
           if (isApiError(e)) {
-            const det = e.details && typeof e.details === 'object' ? e.details as { kind?: unknown; path?: unknown; size?: unknown } : undefined
+            const det = e.details && typeof e.details === 'object' ? e.details as Record<string, unknown> : undefined
             if (e.code === 'E_VALIDATION') {
               if (det?.kind === 'dir') {
                 openDirInstead(typeof det.path === 'string' && det.path ? det.path : path)
@@ -754,7 +840,13 @@ export function useInspector(options: {
                 openDirInstead(probe.stat.path || path)
                 return
               }
-              patchFile({ loading: false, eof: true, ...(fallback ? { error: undefined } : { error: e.code }) })
+              patchFile({
+                loading: false,
+                eof: true,
+                ...(fallback
+                  ? { error: undefined, errorDetails: undefined, errorMessage: undefined }
+                  : { error: e.code, errorDetails: det, errorMessage: e.message }),
+              })
               return
             }
             if (e.code === 'E_PAYLOAD_TOO_LARGE') {
@@ -762,15 +854,21 @@ export function useInspector(options: {
               const legacy = await fetchLegacyFile(target, online, path, ctl.signal)
               if (isStale()) return
               replaceBlob(undefined)
-              if (legacy) {
-                patchFile({ viewerKind: initialClass.kind, mimeType: initialClass.mimeType, byteSize: sz ?? legacy.bytes, text: legacy.text, truncated: true, loading: false, eof: true, error: undefined })
+              if (legacy.ok) {
+                patchFile({ viewerKind: initialClass.kind, mimeType: initialClass.mimeType, byteSize: sz ?? legacy.data.bytes, text: legacy.data.text, truncated: true, loading: false, eof: true, error: undefined, errorDetails: undefined, errorMessage: undefined })
               } else {
-                patchFile({ viewerKind: initialClass.kind, mimeType: initialClass.mimeType, byteSize: sz, tooLarge: true, loading: false, eof: true, error: undefined })
+                patchFile({ viewerKind: initialClass.kind, mimeType: initialClass.mimeType, byteSize: sz, tooLarge: true, loading: false, eof: true, error: undefined, errorDetails: undefined, errorMessage: undefined })
               }
               return
             }
             if (e.code === 'E_NOT_FOUND' || e.code === 'E_FORBIDDEN' || e.code === 'E_DEVICE_OFFLINE') {
-              patchFile({ loading: false, eof: true, ...(fallback ? { error: undefined } : { error: e.code }) })
+              patchFile({
+                loading: false,
+                eof: true,
+                ...(fallback
+                  ? { error: undefined, errorDetails: undefined, errorMessage: undefined }
+                  : { error: e.code, errorDetails: det, errorMessage: e.message }),
+              })
               return
             }
           }
@@ -795,7 +893,13 @@ export function useInspector(options: {
 
       if (statRes.supported) {
         if ('error' in statRes) {
-          patchFile({ loading: false, eof: true, ...(fallback ? { error: undefined } : { error: statRes.error }) })
+          patchFile({
+            loading: false,
+            eof: true,
+            ...(fallback
+              ? { error: undefined, errorDetails: undefined, errorMessage: undefined }
+              : { error: statRes.error, errorDetails: statRes.errorDetails, errorMessage: statRes.errorMessage }),
+          })
           return
         }
         const st = statRes.stat
@@ -849,7 +953,8 @@ export function useInspector(options: {
             })
           } catch (e) {
             if (!isStale()) {
-              patchFile({ viewerKind: 'pdf', mimeType, byteSize: st.size, loading: false, eof: true, error: isApiError(e) ? e.code : 'E_FILE_UNREADABLE' })
+              const det = isApiError(e) && e.details && typeof e.details === 'object' ? (e.details as Record<string, unknown>) : undefined
+              patchFile({ viewerKind: 'pdf', mimeType, byteSize: st.size, loading: false, eof: true, error: isApiError(e) ? e.code : 'E_FILE_UNREADABLE', errorDetails: det, errorMessage: isApiError(e) ? e.message : undefined })
             }
           }
           return
@@ -880,7 +985,8 @@ export function useInspector(options: {
             })
           } catch (e) {
             if (!isStale()) {
-              patchFile({ viewerKind: classified.kind, mimeType, byteSize: st.size, loading: false, eof: true, error: isApiError(e) ? e.code : 'E_FILE_UNREADABLE' })
+              const det = isApiError(e) && e.details && typeof e.details === 'object' ? (e.details as Record<string, unknown>) : undefined
+              patchFile({ viewerKind: classified.kind, mimeType, byteSize: st.size, loading: false, eof: true, error: isApiError(e) ? e.code : 'E_FILE_UNREADABLE', errorDetails: det, errorMessage: isApiError(e) ? e.message : undefined })
             }
           }
           return
@@ -898,10 +1004,10 @@ export function useInspector(options: {
           const legacy = await fetchLegacyFile(target, online, st.path || path, ctl.signal)
           if (isStale()) return
           replaceBlob(undefined)
-          if (legacy) {
-            patchFile({ viewerKind: classified.kind, mimeType, byteSize: st.size, text: legacy.text, truncated: true, loading: false, eof: true, error: undefined })
+          if (legacy.ok) {
+            patchFile({ viewerKind: classified.kind, mimeType, byteSize: st.size, text: legacy.data.text, truncated: true, loading: false, eof: true, error: undefined, errorDetails: undefined, errorMessage: undefined })
           } else {
-            patchFile({ viewerKind: classified.kind, mimeType, byteSize: st.size, tooLarge: true, loading: false, eof: true, error: undefined })
+            patchFile({ viewerKind: classified.kind, mimeType, byteSize: st.size, tooLarge: true, loading: false, eof: true, error: undefined, errorDetails: undefined, errorMessage: undefined })
           }
           return
         }
@@ -946,19 +1052,27 @@ export function useInspector(options: {
       // Fallback for older device nodes or stubbed QA servers without `/files/stat` + `/files/raw`.
       const result = await fetchLegacyFile(target, online, path, ctl.signal)
       if (isStale()) return
-      if (result === undefined) {
-        patchFile({ loading: false, eof: true, ...(fallback ? { error: undefined } : { error: 'E_FILE_UNREADABLE' }) })
+      if (!result.ok) {
+        patchFile({
+          loading: false,
+          eof: true,
+          ...(fallback
+            ? { error: undefined, errorDetails: undefined, errorMessage: undefined }
+            : { error: result.error, errorDetails: result.errorDetails, errorMessage: result.errorMessage }),
+        })
         return
       }
       patchFile({
         viewerKind: initialClass.kind,
         mimeType: initialClass.mimeType,
-        byteSize: result.bytes,
-        text: result.text,
-        truncated: result.truncated,
+        byteSize: result.data.bytes,
+        text: result.data.text,
+        truncated: result.data.truncated,
         eof: true,
         loading: false,
         error: undefined,
+        errorDetails: undefined,
+        errorMessage: undefined,
       })
     })()
   }, [resolveFileTarget, hub, fetchLegacyFile, openDirectory, commitFiles, commitPanelState])
@@ -1006,9 +1120,17 @@ export function useInspector(options: {
     }))
   }, [commitPanelState])
   const closePanel = useCallback(() => {
+    if (drawerModeRef.current) {
+      setDrawerOpen(false)
+      return
+    }
     commitPanelState((cur) => ({ ...cur, hidden: true, manual: true, expanded: false }))
   }, [commitPanelState])
   const togglePanel = useCallback(() => {
+    if (drawerModeRef.current) {
+      setDrawerOpen((v) => !v)
+      return
+    }
     commitPanelState((cur) => (
       cur.hidden
         ? { ...cur, hidden: false, manual: false }
@@ -1061,8 +1183,12 @@ export function useInspector(options: {
   }, [commitPanelState])
 
   const toggleInfo = useCallback(() => {
+    if (drawerModeRef.current && drawerOpenRef.current && panelStateRef.current.tab === 'info') {
+      setDrawerOpen(false)
+      return
+    }
     commitPanelState((cur) => {
-      if (!cur.hidden && cur.tab === 'info') {
+      if (!drawerModeRef.current && !cur.hidden && cur.tab === 'info') {
         return { ...cur, hidden: true, manual: true }
       }
       setInfoReq((n) => n + 1)
@@ -1206,20 +1332,30 @@ export function useInspector(options: {
         truncated: result.truncated === true,
       }
     } catch (e) {
-      return { ok: false, error: isApiError(e) ? e.code : 'E_NETWORK' }
+      if (isApiError(e)) {
+        const det = e.details && typeof e.details === 'object' ? (e.details as Record<string, unknown>) : undefined
+        return {
+          ok: false,
+          error: e.code,
+          ...(det ? { errorDetails: det } : {}),
+          ...(e.message ? { errorMessage: e.message } : {}),
+        }
+      }
+      return { ok: false, error: 'E_NETWORK' }
     }
   }, [resolveFileTarget, hub])
 
-  const hidden = panelState.hidden
+  const hidden = drawerMode ? !drawerOpen : panelState.hidden
   const tab = normalizeInspectorTab(panelState.tab, allowedTabs)
-  const visible = enabled && wide && !hidden
-  const expanded = visible && panelState.expanded
+  const visible = enabled && (wide ? !panelState.hidden : (drawerMode && drawerOpen))
+  const expanded = visible && panelState.expanded && wide
 
   // One stable object per data change so `memo(Inspector)` skips renders the parent causes for unrelated reasons.
   return useMemo(() => ({
     cacheKey: fileCacheKey,
     visible,
     wide,
+    drawerMode,
     hidden,
     expanded,
     tab,
@@ -1267,8 +1403,9 @@ export function useInspector(options: {
     setActiveFile,
     closeFile,
     listDirectory,
+    resolveFileTarget,
     refresh,
   }), [
-    fileCacheKey, visible, wide, hidden, expanded, tab, selectedId, activeDiffPath, pendingUrl, pendingDir, fileReq, diffReq, subagentReq, closedFileReq, terminalReq, files, activePath, presented, changes, subagents, supported, loading, error, openPanel, closePanel, togglePanel, setExpanded, toggleExpanded, setTab, selectSubagent, openSubagent, openDiff, openTerminal, openUrl, openDirectory, openFile, prefetchFile, openPresented, reloadFile, downloadFile, setActiveFile, closeFile, listDirectory, refresh,
+    fileCacheKey, visible, wide, drawerMode, hidden, expanded, tab, selectedId, activeDiffPath, activeAcceptanceId, pendingUrl, pendingDir, fileReq, diffReq, subagentReq, acceptanceReq, infoReq, closedFileReq, terminalReq, files, activePath, presented, changes, subagents, supported, loading, error, openPanel, closePanel, togglePanel, setExpanded, toggleExpanded, setTab, selectSubagent, openSubagent, selectAcceptance, openAcceptance, openInfo, toggleInfo, openDiff, openTerminal, openUrl, openDirectory, openFile, prefetchFile, openPresented, reloadFile, downloadFile, setActiveFile, closeFile, listDirectory, resolveFileTarget, refresh,
   ])
 }

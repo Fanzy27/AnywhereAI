@@ -72,7 +72,7 @@ export function nextFollowingEnd(intent: FollowIntent): boolean {
 
 export type ReaderGesture =
   | { kind: 'wheel'; deltaY: number; zoom: boolean }
-  | { kind: 'touch-drag' }
+  | { kind: 'touch-drag'; /** Positive when the finger pulls downward (scrolling viewport UP toward older history). */ deltaY?: number }
   | { kind: 'scrollbar-press' }
   | { kind: 'content-press' }
   | { kind: 'key'; key: string; shift?: boolean }
@@ -100,6 +100,9 @@ export function readerGestureLeavesEnd(gesture: ReaderGesture, geometry: ScrollG
     case 'scrollbar-press':
       return contentAbove
     case 'touch-drag':
+      // CHAT-02: Pulling finger downward by >4px (scrolling up to read older content) detaches immediately.
+      if (typeof gesture.deltaY === 'number' && gesture.deltaY > 4) return contentAbove
+      return awayFromEnd
     case 'content-press':
       return awayFromEnd
     case 'key': {

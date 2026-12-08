@@ -25,8 +25,10 @@ import { useLang, useT } from '../../lib/i18n'
 import { relTime, clock, dayLabel } from '../../lib/format'
 import { ymd } from '../../lib/clock'
 import { nativePlatform } from '../../lib/native'
-import { Button, Card, Dot, Pill, SectionHeader, Segmented, SelectField, Switch, cx } from '../../ui'
+import { Button, Card, ConfirmDialog, Dot, Pill, SectionHeader, Segmented, SelectField, Switch, cx } from '../../ui'
 import { Check } from '../../ui/icons'
+import { flashSaved } from './prefs'
+import { Saved } from './shared'
 import {
   WIDGET_CATEGORIES,
   buildWidgetSnapshot,
@@ -75,7 +77,6 @@ export function WidgetsSettings({ go }: { go: PageProps['go'] }) {
   const [refreshError, setRefreshError] = useState<{ code: string; message: string } | null>(null)
   const [pinFeedback, setPinFeedback] = useState<{ kind: WidgetCategory; result: WidgetPinResult } | null>(null)
   const [saving, setSaving] = useState(false)
-  const [justSaved, setJustSaved] = useState(false)
 
   // Keep draft aligned when external config changes and we're not editing wizard.
   useEffect(() => {
@@ -158,8 +159,7 @@ export function WidgetsSettings({ go }: { go: PageProps['go'] }) {
 
   const applyLivePatch = async (patch: Partial<WidgetConfig>) => {
     const next = saveWidgetConfig({ ...patch, configured: true, promptDismissed: true })
-    setJustSaved(true)
-    window.setTimeout(() => setJustSaved(false), 1600)
+    flashSaved('widgets-prefs')
     const nextSnap = buildWidgetSnapshot({
       todos,
       events,
@@ -256,7 +256,9 @@ export function WidgetsSettings({ go }: { go: PageProps['go'] }) {
     if (!ok) toast(t('settings.widgets.openOsSettingsFallback'))
   }
 
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false)
   const handleReset = async () => {
+    const prevSnapshot: WidgetConfig = { ...config }
     const fresh = resetWidgetConfig()
     setDraft(fresh)
     setWizardMode(true)
@@ -277,7 +279,31 @@ export function WidgetsSettings({ go }: { go: PageProps['go'] }) {
     })
     await syncWidgetToNative({ config: fresh, snapshot: freshSnap, hub })
     await reloadStatus(fresh)
-    toast(t('settings.widgets.resetDone'))
+    toast(t('settings.widgets.resetDone'), {
+      undo: () => {
+        void (async () => {
+          const restored = saveWidgetConfig(prevSnapshot)
+          setDraft(restored)
+          setWizardMode(!restored.configured)
+          const restoredSnap = buildWidgetSnapshot({
+            todos,
+            events,
+            inbox,
+            docs,
+            documentBodies,
+            config: restored,
+            live,
+            lang,
+            theme,
+            hubUrl: hub?.url,
+            source: 'app',
+          })
+          await syncWidgetToNative({ config: restored, snapshot: restoredSnap, hub })
+          await reloadStatus(restored)
+          toast(t('settings.widgets.restored'), { tone: 'ok' })
+        })()
+      },
+    })
   }
 
   const today = ymd(0)
@@ -858,11 +884,14 @@ export function WidgetsSettings({ go }: { go: PageProps['go'] }) {
       <Card>
         <SectionHeader
           title={t('settings.widgets.prefs.title')}
-          sub={justSaved ? t('settings.saved') : t('settings.widgets.prefs.sub')}
+          sub={t('settings.widgets.prefs.sub')}
           action={
-            <Button size="sm" variant="ghost" icon={SlidersHorizontal} onClick={() => { setDraft(config); setWizardMode(true) }}>
-              {t('settings.widgets.rerunWizard')}
-            </Button>
+            <div className="row gap-2" style={{ alignItems: 'center' }}>
+              <Saved id="widgets-prefs" />
+              <Button size="sm" variant="ghost" icon={SlidersHorizontal} onClick={() => { setDraft(config); setWizardMode(true) }}>
+                {t('settings.widgets.rerunWizard')}
+              </Button>
+            </div>
           }
         />
 
@@ -988,11 +1017,23 @@ export function WidgetsSettings({ go }: { go: PageProps['go'] }) {
         </div>
 
         <div className="row gap-2 wrap" style={{ marginTop: 12 }}>
-          <Button size="sm" variant="ghost" icon={RotateCcw} onClick={() => void handleReset()}>
+          <Button size="sm" variant="ghost" icon={RotateCcw} onClick={() => setResetConfirmOpen(true)}>
             {t('settings.widgets.resetBtn')}
           </Button>
         </div>
       </Card>
+      <ConfirmDialog
+        open={resetConfirmOpen}
+        danger
+        title={t('settings.widgets.resetConfirmTitle')}
+        body={t('settings.widgets.resetConfirmBody')}
+        confirmLabel={t('settings.widgets.resetConfirmCta')}
+        onClose={() => setResetConfirmOpen(false)}
+        onConfirm={() => {
+          setResetConfirmOpen(false)
+          void handleReset()
+        }}
+      />
     </div>
   )
 }

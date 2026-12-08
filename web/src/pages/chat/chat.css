@@ -1070,6 +1070,76 @@
   align-items: flex-start;
   padding: 8px 9px;
 }
+.chat-bot-row-wrap {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+}
+.chat-bot-row-wrap > .chat-agent-row {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.chat-bot-more-btn {
+  position: absolute;
+  top: 7px;
+  right: 6px;
+  z-index: 2;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 0;
+  background: var(--surface-card);
+  color: var(--text-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  pointer-events: none;
+  cursor: pointer;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--line) 80%, transparent);
+  transition: opacity var(--t-micro), background var(--t-micro), color var(--t-micro);
+}
+.chat-bot-row-wrap:hover .chat-bot-more-btn,
+.chat-bot-row-wrap:focus-within .chat-bot-more-btn,
+.chat-bot-row-wrap.is-menu-open .chat-bot-more-btn {
+  opacity: 1;
+  pointer-events: auto;
+}
+.chat-bot-more-btn:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+.chat-wa-row.is-menu-open .chat-wa-quick.is-new,
+.chat-session-item.is-menu-open .chat-session-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+.cx-steer-now-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: var(--r-pill);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--line));
+  background: color-mix(in srgb, var(--accent) 9%, var(--surface-card));
+  color: var(--accent);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--t-micro), border-color var(--t-micro);
+}
+.cx-steer-now-btn:hover {
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface-card));
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--line));
+}
+.ph-send.is-steer {
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface-2));
+  color: var(--accent);
+}
 .chat-list [data-bot-card="true"]::before {
   display: none;
 }
@@ -2297,4 +2367,77 @@
   align-items: center;
   justify-content: center;
   gap: 8px;
+}
+
+/* Archived projects footer in Projects tab */
+.chat-proj-archived {
+  margin-top: 6px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--line);
+}
+.chat-archived-proj-list {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.chat-archived-proj-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 3px 6px 3px 8px;
+  border-radius: 7px;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  transition: background var(--t-micro);
+}
+.chat-archived-proj-row:hover,
+.chat-archived-proj-row.is-menu-open {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.chat-archived-proj-name {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.chat-archived-restore-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface-card);
+  color: var(--text-2);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  flex: none;
+  transition: background var(--t-micro), color var(--t-micro), border-color var(--t-micro);
+}
+.chat-archived-restore-btn:hover {
+  background: var(--surface-float);
+  color: var(--text);
+  border-color: var(--line-strong);
+}
+
+/* ---- Batch 4 C2.1: Sidebar session -> project / ungrouped drag-and-drop ---- */
+.chat-session-item.is-dragging {
+  opacity: 0.48;
+}
+.chat-proj-item.is-drop-target {
+  outline: 1.5px dashed var(--accent);
+  outline-offset: -1px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+}
+.chat-proj-other.is-drop-target {
+  outline: 1.5px dashed var(--accent);
+  outline-offset: -1px;
+  border-radius: 10px;
+  background: var(--accent-soft);
 }

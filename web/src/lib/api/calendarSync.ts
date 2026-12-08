@@ -23,6 +23,7 @@ export interface CalendarConnection {
   rawProvider?: string
   name: string
   direction: CalSyncDirection
+  pushNewLocalEvents?: boolean
   status: CalSyncStatus
   paused: boolean
   /** ICS feed URL or CalDAV collection URL (never contains credentials). */
@@ -81,6 +82,7 @@ export interface CreateCalendarConnectionInput {
   calendarId?: string
   sourceId?: string
   direction?: CalSyncDirection
+  pushNewLocalEvents?: boolean
   timezone?: string
   pollIntervalSec?: number
   credentials?: {
@@ -100,9 +102,11 @@ export interface PatchCalendarConnectionInput {
   name?: string
   paused?: boolean
   direction?: CalSyncDirection
+  pushNewLocalEvents?: boolean
   pollIntervalSec?: number
-  url?: string
-  calendarId?: string
+  url?: string | null
+  calendarId?: string | null
+  sourceId?: string | null
   timezone?: string
   credentials?: CreateCalendarConnectionInput['credentials']
 }
@@ -187,6 +191,11 @@ export function parseCalendarAccount(raw: unknown): CalendarConnection | undefin
     ...(rawProvider ? { rawProvider } : {}),
     name,
     direction: directionOf(raw.direction),
+    ...(typeof raw.pushNewLocalEvents === 'boolean'
+      ? { pushNewLocalEvents: raw.pushNewLocalEvents }
+      : typeof raw.push_new_local_events === 'boolean'
+        ? { pushNewLocalEvents: raw.push_new_local_events }
+        : {}),
     status,
     paused,
     ...(url ? { url } : {}),
@@ -312,8 +321,10 @@ export const calendarSyncApi = {
     const raw = await hubClient.get<unknown>('/api/v1/calendar-sync/conflicts', { query: { status, limit: 50 } })
     return parseCalendarConflictList(raw)
   },
-  async resolveConflict(id: string, resolution: CalendarConflictResolution): Promise<void> {
-    await hubClient.post<unknown>(`/api/v1/calendar-sync/conflicts/${seg(id)}/resolve`, { resolution })
+  async resolveConflict(id: string, resolution: CalendarConflictResolution): Promise<{ changesetId?: string }> {
+    const raw = await hubClient.post<unknown>(`/api/v1/calendar-sync/conflicts/${seg(id)}/resolve`, { resolution })
+    const cid = isObj(raw) ? str(raw.changesetId) ?? str(raw.changeset_id) : undefined
+    return cid ? { changesetId: cid } : {}
   },
 }
 

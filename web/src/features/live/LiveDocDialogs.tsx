@@ -1,7 +1,13 @@
-/** Dialogs for the document write-through (docSync): validation issues, stale base (reload), approval for system/home|nav, and local-edit conflict on connect. Mounted once by the store provider. */
-import { useSyncExternalStore, useState } from 'react'
+/** Dialogs for the document write-through (docSync): validation issues, stale base (reload), approval for system/home|nav, and local-edit conflict on connect with inline Local vs Hub line-level diff (DOC-02). Mounted once by the store provider. */
+import { useEffect, useState, useSyncExternalStore } from 'react'
+import { ChevronDown, ChevronRight } from 'lucide-react'
 import { Button, ConfirmDialog, Overlay } from '../../ui'
-import { useT } from '../../lib/i18n'
+import { useLang, useT } from '../../lib/i18n'
+import { relTime } from '../../lib/format'
+import { docBackend } from '../../lib/api'
+import { useStore } from '../../lib/store'
+import { DocDiffView } from '../../pages/docs/DocDiffView'
+import { computeUnifiedDiff } from '../../pages/docs/docDiffModel'
 import { docSync, type ConflictChoice, type ConflictEntry, type ConflictErrorInfo } from './docSync'
 import { errText } from './errors'
 
@@ -41,12 +47,56 @@ export function LiveDocDialogs() {
   )
 }
 
-/** Per-document choice dialog shown when hub has a newer version of locally-edited docs. */
+function formatAuthorLabel(raw: string | undefined, t: ReturnType<typeof useT>): string | undefined {
+  if (!raw) return undefined
+  if (raw === 'ui') return t('common.you')
+  if (raw === 'vault-files') return 'Vault'
+  if (raw === 'extract') return t('docs.rev.extractor')
+  if (raw === 'agent:chief') return t('cmd.bot.chief')
+  if (raw.startsWith('agent:')) return t('projects.docs.botLabel')
+  return raw
+}
+
+/** Per-document choice dialog shown when hub has a newer version of locally-edited docs, with inline Local vs Hub diff. */
 function ConflictDialog({ entries, errors }: { entries: ConflictEntry[]; errors: Record<string, ConflictErrorInfo> }) {
   const t = useT()
+  const lang = useLang()
+  const { documentBodies } = useStore()
   const [choices, setChoices] = useState<Record<string, ConflictChoice>>({})
   const [applyAll, setApplyAll] = useState<ConflictChoice | null>(null)
   const [busy, setBusy] = useState(false)
+  const [openDiffs, setOpenDiffs] = useState<Record<string, boolean>>(() => (
+    entries.length === 1 && entries[0] ? { [entries[0].path]: true } : {}
+  ))
+  const [remoteMeta, setRemoteMeta] = useState<Record<string, { author?: string; updatedAt?: number }>>({})
+
+  // Best-effort metadata hydration (author + updatedAt) for entries that came from snapshot/SSE without session info.
+  useEffect(() => {
+    const b = docBackend()
+    if (b.kind !== 'http') return
+    const need = entries.filter((e) => !e.hubAuthor || !e.hubUpdatedAt).slice(0, 6)
+    if (need.length === 0) return
+    let cancelled = false
+    void Promise.all(
+      need.map(async (e) => {
+        try {
+          const doc = await b.get(e.path)
+          if (!doc) return null
+          return [e.path, { author: doc.session, updatedAt: doc.updatedAt }] as const
+        } catch {
+          return null
+        }
+      }),
+    ).then((rows) => {
+      if (cancelled) return
+      const next: Record<string, { author?: string; updatedAt?: number }> = {}
+      for (const row of rows) {
+        if (row) next[row[0]] = row[1]
+      }
+      if (Object.keys(next).length > 0) setRemoteMeta((prev) => ({ ...prev, ...next }))
+    })
+    return () => { cancelled = true }
+  }, [entries])
 
   const setChoice = (path: string, c: ConflictChoice) => setChoices((prev) => ({ ...prev, [path]: c }))
   const handleApplyAll = (c: ConflictChoice) => {
@@ -75,24 +125,96 @@ function ConflictDialog({ entries, errors }: { entries: ConflictEntry[]; errors:
 
   return (
     <Overlay open title={t('live.doc.conflict.title', { n: entries.length })} onClose={() => { if (!busy) docSync.dismissConflicts() }} wide>
-      <div className="stack gap-4">
+      <div className="stack gap-4" data-testid="doc-conflict-dialog">
         <p className="muted" style={{ fontSize: 'var(--fs-sm)' }}>{t('live.doc.conflict.sub')}</p>
-        <div className="row gap-2" style={{ flexWrap: 'wrap' }}>
-          <span style={{ fontSize: 'var(--fs-sm)' }}>{t('live.doc.conflict.applyAll')}</span>
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => handleApplyAll('upload')}>{t('live.doc.conflict.upload')}</Button>
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => handleApplyAll('useServer')}>{t('live.doc.conflict.useServer')}</Button>
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => handleApplyAll('copy')}>{t('live.doc.conflict.copy')}</Button>
-        </div>
-        <ol className="stack gap-3" style={{ listStyle: 'none', padding: 0 }}>
+        {entries.length > 1 && (
+          <div className="row gap-2" style={{ flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 'var(--fs-sm)' }}>{t('live.doc.conflict.applyAll')}</span>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => handleApplyAll('copy')}>{t('live.doc.conflict.copy')}</Button>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => handleApplyAll('upload')}>{t('live.doc.conflict.upload')}</Button>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => handleApplyAll('useServer')}>{t('live.doc.conflict.useServer')}</Button>
+          </div>
+        )}
+        <ol className="stack gap-3" style={{ listStyle: 'none', padding: 0, margin: 0 }}>
           {entries.map((e) => {
             const err = errors[e.path]
+            const localBody = e.localBody ?? docSync.localDraftOf(e.path) ?? documentBodies[e.path]
+            const hubBody = e.hubBody
+            const stats = computeUnifiedDiff(hubBody ?? '', localBody ?? '')
+            const meta = remoteMeta[e.path]
+            const author = formatAuthorLabel(e.hubAuthor ?? meta?.author, t)
+            const updatedAt = e.hubUpdatedAt ?? meta?.updatedAt
+            const diffExpanded = Boolean(openDiffs[e.path])
+
             return (
               <li key={e.path} className="stack gap-2" style={{ padding: '12px 14px', borderRadius: 14, background: 'var(--surface-2)' }}>
-                <code style={{ fontSize: 'var(--fs-sm)', fontWeight: 500 }}>{e.path}</code>
-                <div className="row gap-2" style={{ flexWrap: 'wrap' }}>
-                  <ChoiceBtn value="upload" disabled={busy} current={effectiveChoice(e.path) ?? null} label={t('live.doc.conflict.upload')} hint={t('live.doc.conflict.upload.hint')} onSelect={(v) => setChoice(e.path, v)} />
-                  <ChoiceBtn value="useServer" disabled={busy} current={effectiveChoice(e.path) ?? null} label={t('live.doc.conflict.useServer')} hint={t('live.doc.conflict.useServer.hint')} onSelect={(v) => setChoice(e.path, v)} />
-                  <ChoiceBtn value="copy" disabled={busy} current={effectiveChoice(e.path) ?? null} label={t('live.doc.conflict.copy')} hint={t('live.doc.conflict.copy.hint')} onSelect={(v) => setChoice(e.path, v)} />
+                <div className="row gap-2 wrap" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
+                  <code style={{ fontSize: 'var(--fs-sm)', fontWeight: 500 }}>{e.path}</code>
+                  <span className="faint row gap-2 wrap" style={{ fontSize: 'var(--fs-xs)' }}>
+                    {e.hubRevision > 0 && <span>{t('live.doc.conflict.metaRev', { rev: e.hubRevision })}</span>}
+                    {author && <span>· {t('live.doc.conflict.metaAuthor', { author })}</span>}
+                    {updatedAt ? <span>· {t('live.doc.conflict.metaTime', { time: relTime(new Date(updatedAt).toISOString(), lang) })}</span> : null}
+                    {stats.hasDiff && (
+                      <span className="docs-diff-inline-stat">
+                        +{stats.added} / -{stats.removed}
+                      </span>
+                    )}
+                  </span>
+                </div>
+
+                {hubBody === undefined && (
+                  <p className="muted" style={{ margin: 0, fontSize: 'var(--fs-xs)' }}>{t('live.doc.conflict.deletedOnHub')}</p>
+                )}
+                {localBody === undefined && (
+                  <p className="muted" style={{ margin: 0, fontSize: 'var(--fs-xs)' }}>{t('live.doc.conflict.deletedLocally')}</p>
+                )}
+
+                <button
+                  type="button"
+                  className="docs-conflict-diff-btn"
+                  aria-expanded={diffExpanded}
+                  onClick={() => setOpenDiffs((prev) => ({ ...prev, [e.path]: !prev[e.path] }))}
+                >
+                  {diffExpanded ? <ChevronDown size={13} aria-hidden /> : <ChevronRight size={13} aria-hidden />}
+                  <span>{t(diffExpanded ? 'live.doc.conflict.diffHide' : 'live.doc.conflict.diffShow')}</span>
+                </button>
+
+                {diffExpanded && (
+                  <DocDiffView
+                    leftText={hubBody ?? ''}
+                    rightText={localBody ?? ''}
+                    leftLabel={t('live.doc.conflict.hubLabel')}
+                    rightLabel={t('live.doc.conflict.localLabel')}
+                    maxHeight={260}
+                  />
+                )}
+
+                <div className="row gap-2" style={{ flexWrap: 'wrap', marginTop: 2 }}>
+                  <ChoiceBtn
+                    value="copy"
+                    disabled={busy}
+                    current={effectiveChoice(e.path) ?? null}
+                    label={t('live.doc.conflict.copy')}
+                    badge={t('live.doc.conflict.copy.recommended')}
+                    hint={t('live.doc.conflict.copy.hint')}
+                    onSelect={(v) => setChoice(e.path, v)}
+                  />
+                  <ChoiceBtn
+                    value="upload"
+                    disabled={busy}
+                    current={effectiveChoice(e.path) ?? null}
+                    label={t('live.doc.conflict.upload')}
+                    hint={t('live.doc.conflict.upload.hint')}
+                    onSelect={(v) => setChoice(e.path, v)}
+                  />
+                  <ChoiceBtn
+                    value="useServer"
+                    disabled={busy}
+                    current={effectiveChoice(e.path) ?? null}
+                    label={t('live.doc.conflict.useServer')}
+                    hint={t('live.doc.conflict.useServer.hint')}
+                    onSelect={(v) => setChoice(e.path, v)}
+                  />
                 </div>
                 {err && (
                   <div className="stack gap-1" style={{ marginTop: 4, padding: '9px 12px', borderRadius: 12, background: 'var(--danger-soft)', color: 'var(--danger)', fontSize: 'var(--fs-xs)' }}>
@@ -117,7 +239,7 @@ function ConflictDialog({ entries, errors }: { entries: ConflictEntry[]; errors:
   )
 }
 
-function ChoiceBtn({ value, current, disabled, label, hint, onSelect }: { value: ConflictChoice; current: ConflictChoice | null; disabled?: boolean; label: string; hint: string; onSelect: (v: ConflictChoice) => void }) {
+function ChoiceBtn({ value, current, disabled, label, badge, hint, onSelect }: { value: ConflictChoice; current: ConflictChoice | null; disabled?: boolean; label: string; badge?: string; hint: string; onSelect: (v: ConflictChoice) => void }) {
   const active = current === value
   return (
     <button
@@ -137,10 +259,18 @@ function ChoiceBtn({ value, current, disabled, label, hint, onSelect }: { value:
         opacity: disabled ? 0.5 : 1,
         fontSize: 'var(--fs-sm)',
         fontWeight: active ? 500 : 400,
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 6,
         transition: 'background var(--t-micro), color var(--t-micro)',
       }}
     >
-      {label}
+      <span>{label}</span>
+      {badge && (
+        <span style={{ fontSize: 10.5, opacity: active ? 0.9 : 0.72 }}>
+          ({badge})
+        </span>
+      )}
     </button>
   )
 }
@@ -167,4 +297,3 @@ export function UnsyncedBanner() {
     </div>
   )
 }
-

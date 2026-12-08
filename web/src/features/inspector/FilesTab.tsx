@@ -45,7 +45,7 @@ import {
   patchSessionInspectorUi, readSessionFileViewMode, readSessionInspectorUi, writeSessionFileViewMode,
   type FilePreviewMode,
 } from './fileSessionStore'
-import { errText } from '../live/errors'
+import { errText, fileReadErrorText } from '../live/errors'
 import { classifyFileKind, formatFileBytes, hasSourceToggle, isBinaryViewerKind } from './viewers/fileKind'
 import { fetchSessionFileBytes } from './viewers/fileLoader'
 import { RichFilePreview } from './viewers/RichFilePreview'
@@ -57,6 +57,7 @@ import { ChangesTab } from './ChangesTab'
 import type { FileHistoryEntry } from './workspaceTabs'
 
 const MAX_HTML_INLINE_IMG_BYTES = 4 * 1024 * 1024
+const MAX_HTML_INLINE_TEXT_BYTES = 2 * 1024 * 1024
 const WIDE_SPLIT_THRESHOLD_PX = 580
 
 function bytesToDataUrl(bytes: Uint8Array, mimeType: string): Promise<string | null> {
@@ -129,6 +130,8 @@ function FileCopyButton({ text }: { text: string }) {
 export interface DirCacheEntry {
   entries: DirEntry[]
   error: string | null
+  errorDetails?: Record<string, unknown>
+  errorMessage?: string
   loading: boolean
 }
 
@@ -142,6 +145,8 @@ export interface TreeRow {
   isExpanded: boolean
   isLoading: boolean
   error: string | null
+  errorDetails?: Record<string, unknown>
+  errorMessage?: string
 }
 
 /**
@@ -180,6 +185,8 @@ export function buildFileTreeRows(opts: {
             isExpanded: isDir && (expandedDirs.has(fullPath) || descendants.length > 0),
             isLoading: childState?.loading ?? false,
             error: childState?.error ?? null,
+            ...(childState?.errorDetails ? { errorDetails: childState.errorDetails } : {}),
+            ...(childState?.errorMessage ? { errorMessage: childState.errorMessage } : {}),
           })
           if (descendants.length > 0) matched.push(...descendants)
         }
@@ -207,6 +214,8 @@ export function buildFileTreeRows(opts: {
         isExpanded,
         isLoading: childState?.loading ?? false,
         error: childState?.error ?? null,
+        ...(childState?.errorDetails ? { errorDetails: childState.errorDetails } : {}),
+        ...(childState?.errorMessage ? { errorMessage: childState.errorMessage } : {}),
       })
       if (isExpanded) walk(fullPath, depth + 1)
     }
@@ -388,6 +397,13 @@ function useFilePreviewController(store: InspectorStore, file: OpenFile | undefi
     file && (file.text || file.blobUrl || file.pdfBytes || file.pdfRange || file.tooLarge || effectiveKind === 'binary'),
   )
 
+  const resolveHtmlTarget = useCallback(() => {
+    if (!file) return undefined
+    if (file.deviceId) return { kind: 'device' as const, deviceId: file.deviceId }
+    const resolved = store.resolveFileTarget?.(file.deviceId)
+    return resolved?.online ? resolved.target : undefined
+  }, [file?.deviceId, store])
+
   const resolveHtmlLocalImage = useMemo(() => {
     if (!file || effectiveKind !== 'html') return undefined
     const baseDir = dirnameOfPath(file.path)
@@ -395,11 +411,12 @@ function useFilePreviewController(store: InspectorStore, file: OpenFile | undefi
       if (rawSrc.startsWith('/api/v1/attachments/') || rawSrc.startsWith('/api/v1/docs/assets/')) {
         return fetchDocAssetDataUrl(rawSrc)
       }
-      if (file.deviceId) {
+      const target = resolveHtmlTarget()
+      if (target) {
         try {
           const clean = rawSrc.split('#')[0]!.split('?')[0]!.trim()
           const targetPath = resolveChatFilePath(clean, { baseDir }).path
-          const raw = await fetchSessionFileBytes({ kind: 'device', deviceId: file.deviceId }, targetPath)
+          const raw = await fetchSessionFileBytes(target, targetPath)
           const mime = (raw.mimeType && raw.mimeType !== 'application/octet-stream' ? raw.mimeType : imageMimeFromPath(targetPath)) ?? ''
           if (raw.size > 0 && raw.size <= MAX_HTML_INLINE_IMG_BYTES && mime.startsWith('image/') && mime !== 'image/svg+xml') {
             return await bytesToDataUrl(raw.bytes, mime)
@@ -410,7 +427,27 @@ function useFilePreviewController(store: InspectorStore, file: OpenFile | undefi
       }
       return fetchDocAssetDataUrl(rawSrc)
     }
-  }, [effectiveKind, file?.deviceId, file?.path])
+  }, [effectiveKind, file?.path, resolveHtmlTarget])
+
+  const resolveHtmlLocalText = useMemo(() => {
+    if (!file || effectiveKind !== 'html') return undefined
+    const defaultBaseDir = dirnameOfPath(file.path)
+    return async (rawRef: string, baseDir?: string) => {
+      const target = resolveHtmlTarget()
+      if (!target) return null
+      try {
+        const clean = rawRef.split('#')[0]!.split('?')[0]!.trim()
+        if (!clean) return null
+        const targetPath = resolveChatFilePath(clean, { baseDir: baseDir ?? defaultBaseDir }).path
+        const raw = await fetchSessionFileBytes(target, targetPath)
+        if (raw.size <= 0 || raw.size > MAX_HTML_INLINE_TEXT_BYTES) return null
+        const text = new TextDecoder('utf-8', { ignoreBOM: false }).decode(raw.bytes)
+        return { path: raw.resolvedPath || targetPath, text }
+      } catch {
+        return null
+      }
+    }
+  }, [effectiveKind, file?.path, resolveHtmlTarget])
 
   return {
     fileKey,
@@ -424,6 +461,7 @@ function useFilePreviewController(store: InspectorStore, file: OpenFile | undefi
     handleDownload,
     hasRenderablePayload,
     resolveHtmlLocalImage,
+    resolveHtmlLocalText,
   }
 }
 
@@ -541,7 +579,7 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
         )}
         {file.error && !ctrl.hasRenderablePayload && (
           <p className="orca-fe-preview-err" role="alert">
-            {file.error === 'E_FILE_UNREADABLE' ? t('insp.files.unreadable') : `${t('insp.files.unreadable')}（${errText(t, file.error)}）`}
+            {fileReadErrorText(t, file.error, file.errorDetails, file.errorMessage)}
           </p>
         )}
       </div>
@@ -575,6 +613,8 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
               })}
               onOpenExternalUrl={browserAvailable() ? store.openUrl : undefined}
               resolveHtmlLocalImage={ctrl.resolveHtmlLocalImage}
+              resolveHtmlLocalText={ctrl.resolveHtmlLocalText}
+              onShowSource={ctrl.canToggleSource ? () => { if (ctrl.viewMode !== 'source') ctrl.toggleViewMode() } : undefined}
             />
           )}
       </div>
@@ -728,7 +768,13 @@ export function FilesTab({
     }
     setDirCache((prev) => ({
       ...prev,
-      [target]: { entries: [], error: res.error, loading: false },
+      [target]: {
+        entries: [],
+        error: res.error,
+        ...(res.errorDetails ? { errorDetails: res.errorDetails } : {}),
+        ...(res.errorMessage ? { errorMessage: res.errorMessage } : {}),
+        loading: false,
+      },
     }))
   }, [])
 
@@ -1309,7 +1355,7 @@ export function FilesTab({
         )}
         {!rootCache?.loading && rootCache?.error && (
           <div className="orca-fe-tree-note is-error">
-            <span>{t('insp.files.browser.error', { code: rootCache.error })}</span>
+            <span>{t('insp.files.browser.error', { code: fileReadErrorText(t, rootCache.error, rootCache.errorDetails, rootCache.errorMessage) })}</span>
             <button type="button" className="orca-fe-retry" onClick={() => { void loadDir(rootPath) }}>
               {t('insp.terminal.retry')}
             </button>
@@ -1339,7 +1385,7 @@ export function FilesTab({
               status={resolveFileRowChangeStatus(changeByPath, rootPath, row)}
               isCurrent={row.kind !== 'dir' && entry.view === 'file' && (entry.path === row.path || activeFile?.path === row.path)}
               newTabLabel={newTabLabel}
-              errorText={row.kind === 'dir' && row.isExpanded && row.error ? t('insp.files.browser.error', { code: row.error }) : null}
+              errorText={row.kind === 'dir' && row.isExpanded && row.error ? t('insp.files.browser.error', { code: fileReadErrorText(t, row.error, row.errorDetails, row.errorMessage) }) : null}
               {...(measured ? { measureRef: treeVirtualizer.measureElement } : {})}
               onActivate={onRowActivate}
               onOpenNewTab={onRowOpenNewTab}
@@ -1825,9 +1871,7 @@ export function FilesTab({
                     )}
                     {activeFile.error && !ctrl.hasRenderablePayload && (
                       <p className="orca-fe-preview-err" role="alert">
-                        {activeFile.error === 'E_FILE_UNREADABLE'
-                          ? t('insp.files.unreadable')
-                          : `${t('insp.files.unreadable')}（${errText(t, activeFile.error)}）`}
+                        {fileReadErrorText(t, activeFile.error, activeFile.errorDetails, activeFile.errorMessage)}
                       </p>
                     )}
                   </div>
@@ -1865,6 +1909,8 @@ export function FilesTab({
                       }, false)}
                       onOpenExternalUrl={browserAvailable() ? store.openUrl : undefined}
                       resolveHtmlLocalImage={ctrl.resolveHtmlLocalImage}
+                      resolveHtmlLocalText={ctrl.resolveHtmlLocalText}
+                      onShowSource={ctrl.canToggleSource ? () => { if (ctrl.viewMode !== 'source') ctrl.toggleViewMode() } : undefined}
                     />
                   )}
                 </div>

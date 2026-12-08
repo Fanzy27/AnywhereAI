@@ -103,7 +103,42 @@ export function DraftSession({
   const catalog = useAgentCatalog(deviceOnline && agent.deviceId ? agent.id : undefined, agent.deviceId ?? undefined)
   const engine = useMemo(() => permissionEngineOf(agent), [agent])
 
-  const [draft, setDraft] = useState<Draft>({ text: initialText ?? '', attachments: initialAttachments ?? [] })
+  const draftStorageKey = `aa.draft-session.v1:${agent.id}:${lockedProject?.id ?? ''}`
+  const [draft, setDraft] = useState<Draft>(() => {
+    if (initialText || initialAttachments?.length) {
+      return { text: initialText ?? '', attachments: initialAttachments ?? [] }
+    }
+    try {
+      const savedText = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(draftStorageKey) : null
+      if (savedText) return { text: savedText, attachments: [] }
+    } catch { /* storage blocked */ }
+    return { text: '', attachments: [] }
+  })
+  const draftTextRef = useRef(draft.text)
+  draftTextRef.current = draft.text
+  const submittedRef = useRef(false)
+  const flushDraftSession = () => {
+    if (submittedRef.current) return
+    try {
+      if (typeof sessionStorage === 'undefined') return
+      const cur = draftTextRef.current
+      if (cur.trim()) sessionStorage.setItem(draftStorageKey, cur)
+      else sessionStorage.removeItem(draftStorageKey)
+    } catch { /* storage blocked */ }
+  }
+  useEffect(() => {
+    flushDraftSession()
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft.text, draftStorageKey])
+  useEffect(() => {
+    const onPageHide = () => flushDraftSession()
+    window.addEventListener('pagehide', onPageHide)
+    return () => {
+      window.removeEventListener('pagehide', onPageHide)
+      flushDraftSession()
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftStorageKey])
   const [cwd, setCwd] = useState<string | undefined>(initialCwd ?? lockedProject?.rootPath)
 
   const deviceProjects = useMemo(
@@ -338,6 +373,8 @@ export function DraftSession({
     const body = text.trim()
     if (!body && attachments.length === 0) return
     if (liveOn && !agent.deviceId) { toast(t('live.chat.noDevice'), { tone: 'danger' }); return }
+    submittedRef.current = true
+    try { if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(draftStorageKey) } catch { /* ignore */ }
     // No waiting here: the chat page opens the conversation immediately, so there is no intermediate "opening" screen.
     onStart(
       {
@@ -360,8 +397,8 @@ export function DraftSession({
   const [rechecking, setRechecking] = useState(false)
   const prevLoginNeededRef = useRef(loginNeeded)
   const loginSpec = useMemo(
-    () => buildLoginTerminalCommand(agent.id, agent.runtime, agent.loginHint),
-    [agent.id, agent.runtime, agent.loginHint],
+    () => buildLoginTerminalCommand(agent.id, agent.runtime, agent.loginHint, agent.loginCommand),
+    [agent.id, agent.runtime, agent.loginHint, agent.loginCommand],
   )
   const deviceLabel = device?.name ?? agent.deviceName ?? agent.deviceId ?? ''
 

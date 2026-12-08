@@ -92,6 +92,7 @@ export function usePendingNotifications(opts: { manageBadge?: boolean } = {}): n
         hash: `#/inbox/${encodeURIComponent(inboxItemKey(first))}`,
         key: firstKey,
         tags,
+        category: 'approval',
       })
     }
     // Record all newly observed requests so already-read items are also marked seen locally.
@@ -139,6 +140,7 @@ export function usePendingNotifications(opts: { manageBadge?: boolean } = {}): n
         hash: first.entityId ? `#/inbox/${encodeURIComponent(first.entityId)}` : '#/inbox',
         key: first.key,
         tags,
+        category: 'proactive',
       })
     }
     if (unreadConfs.length > 0) {
@@ -152,6 +154,7 @@ export function usePendingNotifications(opts: { manageBadge?: boolean } = {}): n
         hash: `#/inbox/${encodeURIComponent(first.id)}`,
         key: first.key,
         tags: unreadConfs.flatMap((c) => [c.key, `conf:${c.id}`]),
+        category: 'approval',
       })
     }
     const keys = [...fresh.map((n) => n.key), ...freshConfs.map((n) => n.key)]
@@ -184,6 +187,7 @@ export function usePendingNotifications(opts: { manageBadge?: boolean } = {}): n
         hash: `#/inbox/${encodeURIComponent(first.id)}`,
         key: `calsync:${first.id}`,
         tags: unreadUnseen.map((c) => `calsync:${c.id}`),
+        category: 'approval',
       })
     }
     seen.current = pruneSeen({ ...seen.current, ...Object.fromEntries(unseen.map((c) => [`calsync:${c.id}`, now])) }, now)

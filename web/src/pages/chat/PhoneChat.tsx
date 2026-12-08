@@ -8,15 +8,17 @@
  *  - PhonePush / PhoneConvBar / PhoneActionSheet: full-screen slide-in + edge-swipe back.
  * Desktop/tablet never render these.
  */
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ChevronRight, Cpu, Files, Folder, FolderPlus, Loader2 } from 'lucide-react'
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Archive, ChevronRight, Cpu, Files, Folder, FolderPlus, Loader2, Pin, PinOff } from 'lucide-react'
 import { Bot, ChevronLeft, Ellipsis, Plus, Search, Server, SquarePen, Terminal, X } from '../../ui/icons'
 import type { Agent, ProjectView, Session } from '../../data/types'
 import type { WorkingMode } from '../../lib/api/protocol'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { relTime } from '../../lib/format'
-import { BotAvatar, BrandIcon, Button, Skeleton, brandOfAgent, cx, isQuietCatAgent, resolveBotAvatar } from '../../ui'
+import { BotAvatar, BrandIcon, Button, Skeleton, brandOfAgent, cx, isQuietCatAgent, resolveBotAvatar, useListLongPress } from '../../ui'
+import { isInsideHScroll, SwipeBackLayer } from '../../ui/SwipeBackLayer'
+import { SwipeActionRow, type SwipeAction } from '../../ui/SwipeActionRow'
 import { isBot, isProjectBotAgent } from '../../features/chat/botUi'
 import { collectProjectKeepers, PHONE_KEEPER_PREVIEW_LIMIT, sliceProjectKeepers, type ProjectKeeperEntry } from '../../features/chat/projectSidebar'
 import { agentDeviceLabel, buildPhoneProjectActions, collectPhoneRunningSessions, computePhoneChatListModel, sortPhoneRailAgents, type PhoneFilterMode } from '../../features/chat/phoneProjects'
@@ -554,7 +556,11 @@ export function PhoneProjectDetail({
   deviceOnline,
   onBack,
   onPickSession,
+  onLongPressSession,
   onPrefetchSession,
+  pinnedIds,
+  onTogglePinSession,
+  onArchiveSession,
   onOpenBot,
   onNewSession,
   onEditProject,
@@ -571,7 +577,11 @@ export function PhoneProjectDetail({
   deviceOnline: boolean
   onBack: () => void
   onPickSession: (sessionId: string) => void
+  onLongPressSession?: (session: Session) => void
   onPrefetchSession?: (sessionId: string) => void
+  pinnedIds?: ReadonlySet<string>
+  onTogglePinSession?: (sessionId: string) => void
+  onArchiveSession?: (session: Session) => void
   onOpenBot: () => void
   onNewSession: () => void
   onEditProject: () => void
@@ -581,6 +591,7 @@ export function PhoneProjectDetail({
   const t = useT()
   const lang = useLang()
   const [sheet, setSheet] = useState(false)
+  const sessLP = useListLongPress<Session>((s) => onLongPressSession?.(s), { disabled: !onLongPressSession })
   const botRunning = botSession?.state === 'running' || botAgent?.state === 'working'
   const botWaiting = !botRunning && (botSession?.state === 'waiting_user' || (botSession?.pendingCount ?? 0) > 0)
 
@@ -669,9 +680,42 @@ export function PhoneProjectDetail({
               const subLine = isNonNormalPrivacy(s.privacy)
                 ? [a?.name, t('inbox.extract.confirm.privateTitle')].filter(Boolean).join(' · ')
                 : (a?.name || '')
+              const lp = sessLP.bind(s)
+              const isPinned = pinnedIds?.has(s.id) ?? false
+              const swipeActs: SwipeAction[] = []
+              if (onTogglePinSession) {
+                swipeActs.push({
+                  id: 'pin',
+                  label: t(isPinned ? 'swipe.unpin' : 'swipe.pin'),
+                  icon: isPinned ? <PinOff size={15} aria-hidden /> : <Pin size={15} aria-hidden />,
+                  tone: 'accent',
+                  onSelect: () => onTogglePinSession(s.id),
+                })
+              }
+              if (onArchiveSession && s.state !== 'archived') {
+                swipeActs.push({
+                  id: 'archive',
+                  label: t('swipe.archive'),
+                  icon: <Archive size={15} aria-hidden />,
+                  tone: 'danger',
+                  onSelect: () => onArchiveSession(s),
+                })
+              }
               return (
                 <li key={s.id}>
-                  <button type="button" className={cx('ph-proj-sess-row', running && 'is-running')} onPointerDown={() => onPrefetchSession?.(s.id)} onClick={() => onPickSession(s.id)}>
+                  <SwipeActionRow enabled={swipeActs.length > 0} actions={swipeActs}>
+                  <button
+                    type="button"
+                    className={cx('ph-proj-sess-row', running && 'is-running')}
+                    data-session={s.id}
+                    onPointerDown={(e) => { onPrefetchSession?.(s.id); lp.onPointerDown(e) }}
+                    onPointerMove={lp.onPointerMove}
+                    onPointerUp={lp.onPointerUp}
+                    onPointerCancel={lp.onPointerCancel}
+                    onClickCapture={lp.onClickCapture}
+                    onContextMenu={onLongPressSession ? (e) => { e.preventDefault(); e.stopPropagation(); onLongPressSession(s) } : undefined}
+                    onClick={() => onPickSession(s.id)}
+                  >
                     <span className="ph-proj-sess-dot" aria-hidden>
                       {waiting
                         ? <span className="ph-dot-terra" />
@@ -695,6 +739,7 @@ export function PhoneProjectDetail({
                       {subLine && <span className="ph-session-meta">{subLine}</span>}
                     </span>
                   </button>
+                  </SwipeActionRow>
                 </li>
               )
             })}
@@ -724,82 +769,13 @@ export function PhoneProjectDetail({
   )
 }
 
-/* ---------- pushed conversation layer with edge-swipe back ---------- */
+/* ---------- pushed conversation layer with edge-swipe back (delegates to shared SwipeBackLayer) ---------- */
 export function PhonePush({ children, onBack, pushKey }: { children: ReactNode; onBack: () => void; pushKey: string }) {
-  const ref = useRef<HTMLDivElement>(null)
-  const back = useRef(onBack)
-  back.current = onBack
-  // Slide in once per pushed page (not on every re-render of the same conversation).
-  useLayoutEffect(() => {
-    const el = ref.current
-    if (!el || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
-    el.classList.remove('is-entering'); void el.offsetWidth; el.classList.add('is-entering')
-    const done = () => el.classList.remove('is-entering')
-    el.addEventListener('animationend', done, { once: true })
-    return () => el.removeEventListener('animationend', done)
-  }, [pushKey])
-  useEffect(() => {
-    const el = ref.current
-    if (!el) return
-    let startX = 0, startY = 0, dx = 0, tracking = false, decided = false
-    const width = () => el.getBoundingClientRect().width || window.innerWidth
-    const set = (x: number, anim: boolean) => {
-      el.style.transition = anim ? 'transform .32s cubic-bezier(.32,.72,0,1)' : 'none'
-      el.style.transform = x > 0 ? `translate3d(${x}px,0,0)` : ''
-      el.parentElement?.style.setProperty('--ph-push-progress', String(Math.min(1, x / width())))
-    }
-    const isInsideHScroll = (target: EventTarget | null): boolean => {
-      let node = target instanceof HTMLElement ? target : null
-      while (node && node !== el) {
-        if (node.scrollWidth > node.clientWidth + 1) {
-          const ox = window.getComputedStyle(node).overflowX
-          if (ox === 'auto' || ox === 'scroll') return true
-        }
-        node = node.parentElement
-      }
-      return false
-    }
-    const start = (e: TouchEvent) => {
-      const p = e.touches[0]
-      if (!p || e.touches.length > 1 || p.clientX > 24 || isInsideHScroll(e.target)) return
-      startX = p.clientX; startY = p.clientY; dx = 0; tracking = true; decided = false
-    }
-    const move = (e: TouchEvent) => {
-      if (!tracking) return
-      const p = e.touches[0]; if (!p) return
-      const x = p.clientX - startX, y = p.clientY - startY
-      if (!decided) {
-        if (Math.abs(x) < 6 && Math.abs(y) < 6) return
-        decided = true
-        if (Math.abs(y) > Math.abs(x) || x < 0) { tracking = false; return }
-        el.classList.add('is-dragging')
-      }
-      dx = Math.max(0, x)
-      if (e.cancelable) e.preventDefault()
-      set(dx, false)
-    }
-    const end = () => {
-      if (!tracking) return
-      tracking = false
-      el.classList.remove('is-dragging')
-      if (!decided) return
-      if (dx > width() * 0.33) {
-        set(width(), true)
-        window.setTimeout(() => { back.current(); el.style.transform = ''; el.style.transition = ''; el.parentElement?.style.removeProperty('--ph-push-progress') }, 300)
-      } else set(0, true)
-    }
-    el.addEventListener('touchstart', start, { passive: true })
-    el.addEventListener('touchmove', move, { passive: false })
-    el.addEventListener('touchend', end)
-    el.addEventListener('touchcancel', end)
-    return () => {
-      el.removeEventListener('touchstart', start)
-      el.removeEventListener('touchmove', move)
-      el.removeEventListener('touchend', end)
-      el.removeEventListener('touchcancel', end)
-    }
-  }, [])
-  return <div ref={ref} className="ph-push">{children}</div>
+  return (
+    <SwipeBackLayer mode="push" pushKey={pushKey} onBack={onBack} shouldYield={isInsideHScroll}>
+      {children}
+    </SwipeBackLayer>
+  )
 }
 
 /* ---------- conversation navigation bar ---------- */

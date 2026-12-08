@@ -3,11 +3,12 @@
  * Groups: Connection & runtime (Server, Devices, Agents) · Rhythm & inputs (Notifications, Daily digest, Sources) · Workspace & app (Home, Appearance, Data & privacy, About).
  * `#/settings/onboarding` renders the first-run wizard as a full-screen layer.
  */
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Activity, BarChart3, CalendarClock, Compass, Cloud, Database, LayoutDashboard, LayoutGrid, Palette, ShieldCheck, type LucideIcon } from 'lucide-react'
-import { Bell, Bot, CalendarDays, ChevronDown, ChevronRight, FileText, Info, Mic, Plug, Radio, Search, Smartphone, AiMark, X } from '../../ui/icons'
+import { Bell, Bot, CalendarDays, ChevronRight, FileText, Info, Mic, Plug, Radio, Search, Smartphone, AiMark, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { cx } from '../../ui'
+import { SwipeBackLayer } from '../../ui/SwipeBackLayer'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { useBreakpoint } from '../../lib/router'
@@ -61,13 +62,54 @@ const ITEM_ICON: Record<SectionId, LucideIcon> = {
   about: Info,
 }
 
-/** Desktop layered navigation: 5 common everyday items always visible at top, 11 power-user items in a default-collapsed Advanced accordion. */
+/** Legacy exports kept for backward compatibility. */
 export const COMMON_SETTINGS_IDS: readonly SectionId[] = ['devices', 'agents', 'server', 'notifications', 'appearance']
 export const ADVANCED_SETTINGS_IDS: readonly SectionId[] = ['mcp', 'console', 'tokens', 'autonomy', 'daily', 'sources', 'home', 'widgets', 'voice', 'data', 'about']
 
 const ADVANCED_SETTINGS_SET: ReadonlySet<string> = new Set(ADVANCED_SETTINGS_IDS)
 export function isAdvancedSettingsSection(section?: string): boolean {
   return Boolean(section && ADVANCED_SETTINGS_SET.has(section))
+}
+
+/** Desktop 3-group flat scannable navigation (SET-03): eliminates blind-box 11-item fold and hides mobile-only `widgets`. */
+export const DESKTOP_SETTINGS_GROUPS: readonly { id: 'connect' | 'control' | 'app'; items: readonly SectionId[] }[] = [
+  { id: 'connect', items: ['devices', 'agents', 'mcp', 'sources', 'server'] },
+  { id: 'control', items: ['notifications', 'autonomy', 'console', 'tokens', 'daily', 'home'] },
+  { id: 'app', items: ['appearance', 'voice', 'data', 'about'] },
+]
+
+export const SETTINGS_SEARCH_KEYWORDS: Record<SectionId, string> = {
+  server: 'server hub url token deploy ssh connection 服务器 连接 令牌 部署 中枢',
+  devices: 'devices pair qr ssh relay computer phone rename offline 设备 配对 二维码 中转 电脑 手机 重命名',
+  agents: 'agents bot model api key claude codex dsh memory digest embedding acp 模型 密钥 智能体 管家 记忆 摘要',
+  mcp: 'mcp tools oauth server stdio http plugin 工具 插件 服务',
+  console: 'console status queue running jobs tasks 控制台 状态 任务 队列',
+  tokens: 'tokens usage cost billing quota stats 用量 消耗 账单 统计',
+  notifications: 'notifications quiet hours push briefs rules watchers alerts 通知 勿扰 安静时段 推送 简报 规则 提醒',
+  autonomy: 'autonomy permissions matrix device tier act read none policy 自主权 权限 矩阵 后台操作 策略',
+  daily: 'daily digest journal summary recap report 日报 复盘 每日汇总',
+  sources: 'sources gmail imap slack feishu discord telegram weflow feed 信息源 邮件 飞书 监听 桥接',
+  home: 'home layout widgets dashboard pack workbench 首页 工作台 布局 模板包 定制',
+  widgets: 'widgets ios android home screen 小组件 桌面组件 主屏幕',
+  voice: 'voice speech microphone whisper dictation 语音 输入 麦克风 转写',
+  appearance: 'appearance theme dark light accent font language sidebar 外观 主题 暗黑 浅色 配色 字体 语言',
+  data: 'data privacy storage retention attachments obsidian import sealed 数据 隐私 存储 保留 附件 导入 密封',
+  about: 'about version update changelog diagnostics license 关于 版本 更新 检查更新 诊断',
+}
+
+export function filterSettingsSections(
+  ids: readonly SectionId[],
+  rawQuery: string,
+  t: (k: string) => string,
+): SectionId[] {
+  const q = rawQuery.trim().toLowerCase()
+  if (!q) return [...ids]
+  return ids.filter((id) => {
+    const title = t(`settings.sec.${id}`).toLowerCase()
+    const sub = t(`settings.sec.${id}.sub`).toLowerCase()
+    const kw = (SETTINGS_SEARCH_KEYWORDS[id] ?? '').toLowerCase()
+    return id.includes(q) || title.includes(q) || sub.includes(q) || kw.includes(q)
+  })
 }
 
 const GROUPS: { id: string; items: { id: SectionId; icon: LucideIcon }[] }[] = [
@@ -83,10 +125,10 @@ const TILE: Record<SectionId, string> = {
   home: 't-blue', widgets: 't-indigo', voice: 't-blue', appearance: 't-gray', data: 't-slate', about: 't-gray',
 }
 const ALL = GROUPS.flatMap((g) => g.items.map((i) => i.id))
-const BODY: Record<SectionId, (go: PageProps['go']) => ReactNode> = {
+const BODY: Record<SectionId, (go: PageProps['go'], query?: string) => ReactNode> = {
   server: (go) => <Server go={go} />,
   devices: (go) => <DevicesSection go={go} />,
-  agents: (go) => <Agents go={go} />,
+  agents: (go, query) => <Agents go={go} query={query} />,
   mcp: (go) => <McpServers go={go} />,
   console: (go) => <ConsolePage embedded go={go} />,
   tokens: (go) => <TokenUsageSettings go={go} />,
@@ -103,7 +145,7 @@ const BODY: Record<SectionId, (go: PageProps['go']) => ReactNode> = {
 }
 
 /** Live mode renders the hub's real devices; offline mode shows an honest offline prompt (no fake mock devices). */
-function DevicesSection({ go }: { go: PageProps['go'] }) { return useLiveMode() ? <DevicesLive /> : <Devices go={go} /> }
+function DevicesSection({ go }: { go: PageProps['go'] }) { return useLiveMode() ? <DevicesLive go={go} /> : <Devices go={go} /> }
 
 function useSummaries(): Record<SectionId, string> {
   const t = useT()
@@ -136,7 +178,7 @@ function useSummaries(): Record<SectionId, string> {
   }
 }
 
-export default function Page({ param, go }: PageProps) {
+export default function Page({ param, query, go }: PageProps) {
   const { setCommandOpen } = useStore()
   const bp = useBreakpoint()
   const t = useT()
@@ -147,11 +189,13 @@ export default function Page({ param, go }: PageProps) {
   const widgetConfig = useWidgetConfig()
 
   const section: SectionId | undefined = (ALL as string[]).includes(param ?? '') ? (param as SectionId) : undefined
-  const isSectionAdvanced = isAdvancedSettingsSection(section)
-  const [advOpen, setAdvOpen] = useState<boolean>(isSectionAdvanced)
-  useEffect(() => {
-    if (isSectionAdvanced) setAdvOpen(true)
-  }, [isSectionAdvanced])
+  const [navQuery, setNavQuery] = useState('')
+  const desktopSectionIds = useMemo(() => DESKTOP_SETTINGS_GROUPS.flatMap((g) => g.items), [])
+  const filteredDesktopIds = useMemo(
+    () => filterSettingsSections(desktopSectionIds, navQuery, t),
+    [desktopSectionIds, navQuery, t],
+  )
+  const navFiltering = navQuery.trim().length > 0
 
   const phoneShell = typeof window !== 'undefined' && (Boolean(window.Capacitor?.isNativePlatform?.()) || (typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) && !window.aaNative))
   const closeWizard = prefs.onboardingDone ? () => go('settings') : undefined
@@ -188,44 +232,81 @@ export default function Page({ param, go }: PageProps) {
           <ChevronRight size={18} strokeWidth={2} aria-hidden className="ph-chev" />
         </button></li>
       )
-      const phoneGroups = GROUPS.map((g) => ({ ...g, items: g.items.filter((i) => i.id !== 'server' && i.id !== 'sources' && i.id !== 'console') })).filter((g) => g.items.length)
+      const phoneSummary = (id: SectionId): string | undefined => {
+        if (id === 'devices' || id === 'agents' || id === 'mcp' || id === 'notifications' || id === 'autonomy' || id === 'appearance' || id === 'widgets' || id === 'voice' || id === 'about') {
+          return sums[id]
+        }
+        return undefined
+      }
+      const rawPhoneGroups = GROUPS.map((g) => ({ ...g, items: g.items.filter((i) => i.id !== 'server' && i.id !== 'sources' && i.id !== 'console') })).filter((g) => g.items.length)
+      const phoneMatchSet = navFiltering
+        ? new Set(filterSettingsSections(rawPhoneGroups.flatMap((g) => g.items.map((i) => i.id)), navQuery, t))
+        : null
+      const phoneGroups = phoneMatchSet
+        ? rawPhoneGroups.map((g) => ({ ...g, items: g.items.filter((i) => phoneMatchSet.has(i.id)) })).filter((g) => g.items.length)
+        : rawPhoneGroups
       return (
         <div className="page settings ph-more">
-          <ul className="ph-group">
-            <li><button type="button" className="ph-row ph-hero" onClick={() => open('server')}>
-              <span className="ph-hero-mark" aria-hidden><AiMark size={38} strokeWidth={1.5} /></span>
-              <span className="ph-row-copy"><span className="ph-row-title">AnywhereAI</span><span className="ph-row-sub"><span className={cx('ph-status-dot', hubOn && 'is-on')} />{sums.server}</span></span>
-              <ChevronRight size={18} strokeWidth={2} aria-hidden className="ph-chev" />
-            </button></li>
-          </ul>
-          {!widgetConfig.configured && !widgetConfig.promptDismissed && (
-            <div className="wg-nudge" role="region" aria-label={t('settings.widgets.nudge.title')}>
-              <button type="button" className="wg-nudge-main" onClick={() => open('widgets')}>
-                <span className="ph-tile t-indigo" aria-hidden><LayoutGrid strokeWidth={2} /></span>
-                <span className="stack grow">
-                  <strong>{t('settings.widgets.nudge.title')}</strong>
-                  <span className="settings-hint">{t('settings.widgets.nudge.sub')}</span>
-                </span>
-                <ChevronRight size={18} strokeWidth={2} aria-hidden className="ph-chev" />
+          <div className="settings-nav-search is-phone">
+            <Search size={15} className="settings-nav-search-ic" aria-hidden />
+            <input
+              type="search"
+              className="settings-nav-search-input"
+              data-testid="settings-mobile-search"
+              value={navQuery}
+              placeholder={t('settings.nav.searchPh')}
+              aria-label={t('settings.nav.searchPh')}
+              onChange={(e) => setNavQuery(e.target.value)}
+            />
+            {navFiltering && (
+              <button type="button" className="settings-nav-search-clear" aria-label={t('settings.nav.clearSearch')} onClick={() => setNavQuery('')}>
+                <X size={14} aria-hidden />
               </button>
-              <button
-                type="button"
-                className="wg-nudge-close"
-                aria-label={t('common.close')}
-                onClick={() => saveWidgetConfig({ promptDismissed: true })}
-              >
-                <X size={15} aria-hidden />
-              </button>
-            </div>
+            )}
+          </div>
+          {!navFiltering && (
+            <>
+              <ul className="ph-group">
+                <li><button type="button" className="ph-row ph-hero" onClick={() => open('server')}>
+                  <span className="ph-hero-mark" aria-hidden><AiMark size={38} strokeWidth={1.5} /></span>
+                  <span className="ph-row-copy"><span className="ph-row-title">AnywhereAI</span><span className="ph-row-sub"><span className={cx('ph-status-dot', hubOn && 'is-on')} />{sums.server}</span></span>
+                  <ChevronRight size={18} strokeWidth={2} aria-hidden className="ph-chev" />
+                </button></li>
+              </ul>
+              {!widgetConfig.configured && !widgetConfig.promptDismissed && (
+                <div className="wg-nudge" role="region" aria-label={t('settings.widgets.nudge.title')}>
+                  <button type="button" className="wg-nudge-main" onClick={() => open('widgets')}>
+                    <span className="ph-tile t-indigo" aria-hidden><LayoutGrid strokeWidth={2} /></span>
+                    <span className="stack grow">
+                      <strong>{t('settings.widgets.nudge.title')}</strong>
+                      <span className="settings-hint">{t('settings.widgets.nudge.sub')}</span>
+                    </span>
+                    <ChevronRight size={18} strokeWidth={2} aria-hidden className="ph-chev" />
+                  </button>
+                  <button
+                    type="button"
+                    className="wg-nudge-close"
+                    aria-label={t('common.close')}
+                    onClick={() => saveWidgetConfig({ promptDismissed: true })}
+                  >
+                    <X size={15} aria-hidden />
+                  </button>
+                </div>
+              )}
+              <ul className="ph-group has-tiles">
+                {row('docs', FileText, 't-blue', t('nav.docs'), () => go('docs'))}
+                {row('calendar', CalendarDays, 't-red', t('nav.calendar'), () => go('calendar'))}
+                {row('command', Search, 't-gray', t('shell.search'), () => setCommandOpen(true))}
+                {row('sources', Radio, 't-teal', t('nav.sources'), () => go('sources'), sums.sources)}
+                {row('console', Activity, 't-orange', t('nav.console'), () => go('console'), sums.console)}
+              </ul>
+            </>
           )}
-          <ul className="ph-group has-tiles">
-            {row('docs', FileText, 't-blue', t('nav.docs'), () => go('docs'))}
-            {row('calendar', CalendarDays, 't-red', t('nav.calendar'), () => go('calendar'))}
-            {row('command', Search, 't-gray', t('shell.search'), () => setCommandOpen(true))}
-            {row('sources', Radio, 't-teal', t('nav.sources'), () => go('sources'), sums.sources)}
-            {row('console', Activity, 't-orange', t('nav.console'), () => go('console'))}
-          </ul>
-          {phoneGroups.map((g) => (
+          {phoneGroups.length === 0 ? (
+            <div className="settings-nav-empty">
+              <p className="settings-hint">{t('settings.nav.searchEmpty')}</p>
+            </div>
+          ) : phoneGroups.map((g) => (
             <section key={g.id} aria-labelledby={`settings-g-${g.id}`}>
               <h3 className="ph-sec" id={`settings-g-${g.id}`}>{t(`settings.group.${g.id}`)}</h3>
               <ul className="ph-group has-tiles">
@@ -235,14 +316,10 @@ export default function Page({ param, go }: PageProps) {
                   TILE[i.id],
                   t(`settings.sec.${i.id}`),
                   () => open(i.id),
-                  i.id === 'widgets'
-                    ? sums.widgets
-                    : i.id === 'voice'
-                      ? sums.voice
-                      : undefined,
+                  phoneSummary(i.id),
                 ))}
-                {g.id === 'app' && row('guide', Compass, 't-indigo', t('guide.entry.title'), startGuide)}
-                {g.id === 'app' && row('onboarding', AiMark, 't-violet', t(prefs.onboardingDone ? 'settings.onboard.redo' : 'settings.onboard.first'), () => go('settings', 'onboarding'))}
+                {!navFiltering && g.id === 'app' && row('guide', Compass, 't-indigo', t('guide.entry.title'), startGuide)}
+                {!navFiltering && g.id === 'app' && row('onboarding', AiMark, 't-violet', t(prefs.onboardingDone ? 'settings.onboard.redo' : 'settings.onboard.first'), () => go('settings', 'onboarding'))}
               </ul>
             </section>
           ))}
@@ -250,15 +327,17 @@ export default function Page({ param, go }: PageProps) {
       )
     }
     return (
-      <div className="page settings ph-sub">
-        <p className="muted settings-sub-lead">{t(`settings.sec.${section}.sub`)}</p>
-        <div className="settings-content">{BODY[section](go)}</div>
-      </div>
+      <SwipeBackLayer mode="inline" active onBack={() => go('settings')}>
+        <div className="page settings ph-sub">
+          <p className="muted settings-sub-lead">{t(`settings.sec.${section}.sub`)}</p>
+          <div className="settings-content">{BODY[section](go, query)}</div>
+        </div>
+      </SwipeBackLayer>
     )
   }
 
-  /* ---------- tablet / desktop: layered nav (Common + default-collapsed Advanced) + content ---------- */
-  const cur: SectionId = section ?? (hubOn ? 'notifications' : 'server')
+  /* ---------- tablet / desktop: searchable 3-group flat nav (SET-03) + content ---------- */
+  const cur: SectionId = section ?? (hubOn ? 'devices' : 'server')
   const renderNavItem = (id: SectionId) => {
     const Icon = ITEM_ICON[id]
     return (
@@ -273,35 +352,54 @@ export default function Page({ param, go }: PageProps) {
     <div className="page settings">
       <div className={cx('settings-shell', bp === 'tablet' && 'is-tablet')}>
         <nav className="settings-nav" aria-label={t('settings.nav')}>
-          {onboardCard}
-          <div className="settings-nav-group" data-testid="settings-common-group">
-            <div className="eyebrow settings-group-title">{t('settings.group.common')}</div>
-            {COMMON_SETTINGS_IDS.map(renderNavItem)}
-          </div>
-          <div className="settings-nav-group settings-adv-nav" data-testid="settings-advanced-group">
-            <button
-              type="button"
-              className="settings-adv-nav-toggle"
-              data-testid="settings-advanced-toggle"
-              aria-expanded={advOpen}
-              onClick={() => setAdvOpen((v) => !v)}
-            >
-              <span className="eyebrow">{t('settings.group.advanced')}</span>
-              <span className="settings-adv-nav-meta">
-                <span className="settings-adv-nav-count">{ADVANCED_SETTINGS_IDS.length}</span>
-                <ChevronDown size={15} strokeWidth={1.9} aria-hidden className={cx('settings-chev', advOpen && 'is-open')} />
-              </span>
-            </button>
-            {advOpen && (
-              <div className="settings-adv-nav-list" data-testid="settings-advanced-list">
-                {ADVANCED_SETTINGS_IDS.map(renderNavItem)}
-              </div>
+          <div className="settings-nav-search">
+            <Search size={14} className="settings-nav-search-ic" aria-hidden />
+            <input
+              type="search"
+              className="settings-nav-search-input"
+              data-testid="settings-nav-search"
+              value={navQuery}
+              placeholder={t('settings.nav.searchPh')}
+              aria-label={t('settings.nav.searchPh')}
+              onChange={(e) => setNavQuery(e.target.value)}
+            />
+            {navFiltering && (
+              <button
+                type="button"
+                className="settings-nav-search-clear"
+                aria-label={t('settings.nav.clearSearch')}
+                onClick={() => setNavQuery('')}
+              >
+                <X size={13} aria-hidden />
+              </button>
             )}
           </div>
+          {!navFiltering && onboardCard}
+          {navFiltering ? (
+            filteredDesktopIds.length > 0 ? (
+              <div className="settings-nav-group" data-testid="settings-search-results">
+                {filteredDesktopIds.map(renderNavItem)}
+              </div>
+            ) : (
+              <div className="settings-nav-empty" data-testid="settings-search-empty">
+                <p className="settings-hint">{t('settings.nav.searchEmpty')}</p>
+                <button type="button" className="settings-nav-clear-link" onClick={() => setNavQuery('')}>
+                  {t('settings.nav.clearSearch')}
+                </button>
+              </div>
+            )
+          ) : (
+            DESKTOP_SETTINGS_GROUPS.map((group) => (
+              <div key={group.id} className="settings-nav-group" data-testid={`settings-group-${group.id}`}>
+                <div className="eyebrow settings-group-title">{t(`settings.group.${group.id}`)}</div>
+                {group.items.map(renderNavItem)}
+              </div>
+            ))
+          )}
         </nav>
         <section className="settings-pane" aria-labelledby="settings-title">
           <header className="settings-pane-head"><h2 id="settings-title">{t(`settings.sec.${cur}`)}</h2><p className="muted">{t(`settings.sec.${cur}.sub`)}</p></header>
-          <div className="settings-content">{BODY[cur](go)}</div>
+          <div className="settings-content">{BODY[cur](go, query)}</div>
         </section>
       </div>
     </div>

@@ -803,3 +803,34 @@ export function pruneClosedFileFromWorkspaceTabs(state: WorkspaceTabsState, clos
   })
   return changed ? { ...state, tabs: nextTabs } : state
 }
+
+export const MAX_TERMINAL_TABS = 6
+
+/** Always opens a fresh Terminal tab (up to MAX_TERMINAL_TABS & MAX_WORKSPACE_TABS) for multi-terminal support (Batch 4 · G2.4). */
+export function openNewTerminalWorkspaceTab(
+  state: WorkspaceTabsState,
+  sessionId: string,
+): WorkspaceTabMutation & { terminalLimitReached?: boolean } {
+  const existingTerminals = state.tabs.filter((t) => t.kind === 'terminal').length
+  if (existingTerminals >= MAX_TERMINAL_TABS) {
+    return { state, terminalLimitReached: true }
+  }
+  const active = state.tabs.find((t) => t.id === state.activeId)
+  if (active?.kind === 'launcher') {
+    return convertTabTo(state, active.id, sessionId, { kind: 'terminal' })
+  }
+  if (state.tabs.length >= MAX_WORKSPACE_TABS) {
+    return { state, limitReached: true }
+  }
+  const nextSeq = state.seq + 1
+  const created = makeTerminalTab(nextSeq, sessionId)
+  return {
+    state: {
+      ...state,
+      tabs: [...state.tabs, created],
+      activeId: created.id,
+      seq: nextSeq,
+    },
+    createdId: created.id,
+  }
+}

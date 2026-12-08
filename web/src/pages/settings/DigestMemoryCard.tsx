@@ -5,10 +5,10 @@
  * - Test summary model connectivity live
  * - Toggle Hybrid Vector Retrieval (FTS + pgvector / built-in cosine RRF) ON/OFF and configure embedding model
  */
-import { useCallback, useEffect, useState } from 'react'
-import { ChevronDown, RefreshCw, Sparkles } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { ChevronDown, RefreshCw, RotateCcw, Sparkles } from 'lucide-react'
 import { Check } from '../../ui/icons'
-import { Button, Card, Pill, SelectField, cx } from '../../ui'
+import { Button, Card, Pill, SecretInput, SelectField, Switch, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { hubClient } from '../../lib/api'
@@ -20,11 +20,13 @@ interface PublicDigestAiSettings {
   llmProtocol: 'openai' | 'anthropic'
   llmBaseUrl: string | null
   llmHasApiKey: boolean
+  llmApiKeyHint?: string | null
   llmModel: string | null
   availableModels: string[]
   embeddingEnabled: boolean
   embeddingBaseUrl: string | null
   embeddingHasApiKey: boolean
+  embeddingApiKeyHint?: string | null
   embeddingModel: string | null
   embeddingConfigured: boolean
   vectorEngine: 'pgvector' | 'builtin'
@@ -150,6 +152,20 @@ export function DigestMemoryCard({ refreshKey = 0 }: { refreshKey?: number }) {
       ? CUSTOM_MODEL_SENTINEL
       : llmModel
 
+  const isDirty = useMemo(() => {
+    if (!settings) return false
+    if (llmApiKey.trim().length > 0 || embeddingApiKey.trim().length > 0) return true
+    return (
+      llmEnabled !== settings.llmEnabled
+      || llmProtocol !== settings.llmProtocol
+      || llmBaseUrl.trim() !== (settings.llmBaseUrl ?? '').trim()
+      || llmModel.trim() !== (settings.llmModel ?? '').trim()
+      || embeddingEnabled !== settings.embeddingEnabled
+      || embeddingBaseUrl.trim() !== (settings.embeddingBaseUrl ?? '').trim()
+      || embeddingModel.trim() !== (settings.embeddingModel ?? '').trim()
+    )
+  }, [embeddingApiKey, embeddingBaseUrl, embeddingEnabled, embeddingModel, llmApiKey, llmBaseUrl, llmEnabled, llmModel, llmProtocol, settings])
+
   return (
     <Card className="settings-card">
       <div className="stack gap-3">
@@ -179,21 +195,21 @@ export function DigestMemoryCard({ refreshKey = 0 }: { refreshKey?: number }) {
         <p className="settings-hint">{t('settings.digest.sub')}</p>
 
         {/* 1. Async LLM Summarizer */}
-        <label className="row between gap-3" style={{ alignItems: 'center', cursor: 'pointer' }}>
+        <div className="row between gap-3" style={{ alignItems: 'center' }}>
           <span className="grow stack gap-1">
             <span style={{ fontWeight: 500 }}>{t('settings.digest.llm.toggle')}</span>
             <span className="settings-hint">{t('settings.digest.llm.hint')}</span>
           </span>
-          <input
-            type="checkbox"
+          <Switch
             checked={llmEnabled}
             disabled={loading || saving}
-            onChange={(e) => {
-              setLlmEnabled(e.target.checked)
+            label={t('settings.digest.llm.toggle')}
+            onChange={(next) => {
+              setLlmEnabled(next)
               setTestInfo({ kind: 'idle' })
             }}
           />
-        </label>
+        </div>
 
         {llmEnabled && (
           <div className="settings-panel stack gap-3">
@@ -277,22 +293,22 @@ export function DigestMemoryCard({ refreshKey = 0 }: { refreshKey?: number }) {
                       />
                     </label>
                   </div>
-                  <label className="stack gap-1">
+                  <div className="stack gap-1">
                     <span className="field-label">
                       {t('settings.prov.key')}{' '}
                       <span className="settings-hint">
                         ({settings?.llmHasApiKey ? t('settings.prov.key.set') : t('settings.prov.key.unset')})
                       </span>
                     </span>
-                    <input
-                      className="input"
-                      type="password"
+                    <SecretInput
                       value={llmApiKey}
                       disabled={saving}
-                      onChange={(e) => setLlmApiKey(e.target.value)}
+                      hasSaved={Boolean(settings?.llmHasApiKey)}
+                      savedHint={settings?.llmApiKeyHint ?? null}
+                      onChange={setLlmApiKey}
                       placeholder={t('settings.prov.key.placeholder')}
                     />
-                  </label>
+                  </div>
                 </div>
               )}
             </div>
@@ -317,7 +333,7 @@ export function DigestMemoryCard({ refreshKey = 0 }: { refreshKey?: number }) {
         )}
 
         {/* 2. Hybrid Vector Retrieval */}
-        <label className="row between gap-3" style={{ alignItems: 'center', cursor: 'pointer', paddingTop: 4 }}>
+        <div className="row between gap-3" style={{ alignItems: 'center', paddingTop: 4 }}>
           <span className="grow stack gap-1">
             <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
               <span style={{ fontWeight: 500 }}>{t('settings.digest.embed.toggle')}</span>
@@ -329,13 +345,13 @@ export function DigestMemoryCard({ refreshKey = 0 }: { refreshKey?: number }) {
             </span>
             <span className="settings-hint">{t('settings.digest.embed.hint')}</span>
           </span>
-          <input
-            type="checkbox"
+          <Switch
             checked={embeddingEnabled}
             disabled={loading || saving}
-            onChange={(e) => setEmbeddingEnabled(e.target.checked)}
+            label={t('settings.digest.embed.toggle')}
+            onChange={setEmbeddingEnabled}
           />
-        </label>
+        </div>
 
         {embeddingEnabled && (
           <div className="settings-panel stack gap-3">
@@ -360,22 +376,22 @@ export function DigestMemoryCard({ refreshKey = 0 }: { refreshKey?: number }) {
                   placeholder={t('settings.digest.embed.urlPlaceholder')}
                 />
               </label>
-              <label className="stack gap-1">
+              <div className="stack gap-1">
                 <span className="field-label">
                   {t('settings.digest.embed.keyLabel')}{' '}
                   <span className="settings-hint">
                     ({settings?.embeddingHasApiKey ? t('settings.prov.key.set') : t('settings.prov.key.unset')})
                   </span>
                 </span>
-                <input
-                  className="input"
-                  type="password"
+                <SecretInput
                   value={embeddingApiKey}
                   disabled={saving}
-                  onChange={(e) => setEmbeddingApiKey(e.target.value)}
+                  hasSaved={Boolean(settings?.embeddingHasApiKey)}
+                  savedHint={settings?.embeddingApiKeyHint ?? null}
+                  onChange={setEmbeddingApiKey}
                   placeholder={t('settings.digest.embed.keyPlaceholder')}
                 />
-              </label>
+              </div>
             </div>
             <span className="settings-hint" style={{ fontSize: 12 }}>
               {t('settings.digest.embed.note')}
@@ -384,12 +400,22 @@ export function DigestMemoryCard({ refreshKey = 0 }: { refreshKey?: number }) {
         )}
 
         <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
-          <span className="settings-hint" style={{ fontSize: 12 }}>
-            {t('settings.digest.privacyNote')}
-          </span>
-          <Button variant="primary" disabled={loading || saving} onClick={() => void save()}>
-            {t(saving ? 'first.busy' : 'settings.digest.save')}
-          </Button>
+          <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+            {isDirty && <Pill tone="warn">{t('settings.digest.dirtyBadge')}</Pill>}
+            <span className="settings-hint" style={{ fontSize: 12 }}>
+              {t('settings.digest.privacyNote')}
+            </span>
+          </div>
+          <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+            {isDirty && settings && (
+              <Button size="sm" variant="ghost" icon={RotateCcw} disabled={saving} onClick={() => { applyServerState(settings); setTestInfo({ kind: 'idle' }) }}>
+                {t('settings.digest.resetBtn')}
+              </Button>
+            )}
+            <Button variant="primary" disabled={loading || saving} onClick={() => void save()}>
+              {t(saving ? 'first.busy' : 'settings.digest.save')}
+            </Button>
+          </div>
         </div>
       </div>
     </Card>

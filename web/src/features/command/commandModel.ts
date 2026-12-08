@@ -8,10 +8,27 @@ import type { PageId } from '../../lib/router'
 import { hubClient } from '../../lib/api'
 import type { HubClient } from '../../lib/api/client'
 import type { DocSearchMode } from '../../lib/api/docBackend'
-import { isBuiltinWorkerBot } from '../chat/botUi'
+import { cleanBotDutyText, collectProjectBotIds, findLatestAgentSession, isBot, isBuiltinWorkerBot, isProjectBotAgent } from '../chat/botUi'
 import { sessionTitle } from '../chat/sessionTitle'
 
-export type CommandGroup = 'nav' | 'action' | 'project' | 'session' | 'doc' | 'task' | 'todo' | 'event' | 'source'
+export type CommandGroup = 'nav' | 'action' | 'settings' | 'bot' | 'project' | 'session' | 'doc' | 'task' | 'todo' | 'event' | 'source'
+
+export type CommandScope = 'all' | 'doc' | 'session' | 'bot' | 'todo' | 'settings' | 'command'
+export const COMMAND_SCOPES: readonly CommandScope[] = ['all', 'doc', 'session', 'bot', 'todo', 'settings', 'command']
+
+/** Backend `/api/v1/search/global` `types` param for each UI scope (`null` = local-only, skip remote fetch). */
+export function remoteTypesForScope(scope: CommandScope): string[] | null {
+  switch (scope) {
+    case 'all': return []
+    case 'doc': return ['doc']
+    case 'session': return ['session']
+    case 'todo': return ['todo']
+    case 'bot':
+    case 'settings':
+    case 'command':
+      return null
+  }
+}
 
 export interface CommandItem {
   id: string
@@ -20,14 +37,16 @@ export interface CommandItem {
   subtitle?: string
   badge?: string
   snippet?: string
+  line?: number
   /** Higher score ranks earlier within group; `nav` exact match boosts `nav` to top. */
   score: number
   isArchived?: boolean
   sealed?: boolean
   /** Action payload consumed by `CommandPalette.tsx`. */
   exec:
-    | { kind: 'nav'; page: PageId; param?: string }
-    | { kind: 'action'; action: 'new_chat' | 'capture' | 'today_journal' | 'sync_calendars' | 'toggle_theme' | 'stop_all' }
+    | { kind: 'nav'; page: PageId; param?: string; query?: Record<string, string | number | undefined> }
+    | { kind: 'bot'; agentId: string; sessionId?: string; deviceId?: string }
+    | { kind: 'action'; action: 'new_chat' | 'capture' | 'today_journal' | 'sync_calendars' | 'toggle_theme' | 'stop_all' | 'create_doc' | 'ask_chief' | 'clear_scope' | 'shortcuts'; payload?: string }
 }
 
 export interface GlobalSearchDocHit {
@@ -38,6 +57,7 @@ export interface GlobalSearchDocHit {
   revision: number
   lang: 'zh' | 'en'
   snippet: string
+  line?: number
   score: number
   matchedBy?: ('vector' | 'fts' | 'substring')[]
   updatedAt: number
@@ -117,6 +137,7 @@ export interface GlobalSearchResponse {
   query: string
   docsMode: DocSearchMode
   docsDegradedReason?: string
+  partialErrors?: string[]
   docs: GlobalSearchDocHit[]
   sessions: GlobalSearchSessionHit[]
   tasks: GlobalSearchTaskHit[]
@@ -126,13 +147,14 @@ export interface GlobalSearchResponse {
   projects: GlobalSearchProjectHit[]
 }
 
-/** True while a CJK/IME composition is active or the browser emits keyCode 229. */
+/** True while a CJK/IME composition is active or the browser emits keyCode 229 / key === 'Process'. */
 export function isImeComposing(e: {
+  key?: string
   isComposing?: boolean
-  nativeEvent?: { isComposing?: boolean } | null
+  nativeEvent?: { isComposing?: boolean; keyCode?: number } | null
   keyCode?: number
 }): boolean {
-  return Boolean(e.isComposing || e.nativeEvent?.isComposing || e.keyCode === 229)
+  return Boolean(e.isComposing || e.nativeEvent?.isComposing || e.keyCode === 229 || e.nativeEvent?.keyCode === 229 || e.key === 'Process')
 }
 
 export interface ImeGuard {
@@ -239,6 +261,7 @@ export function parseGlobalSearchResponse(raw: unknown): GlobalSearchResponse {
       revision: num(item.revision) ?? 1,
       lang: item.lang === 'en' ? 'en' : 'zh',
       snippet: isSealed ? '' : (typeof item.snippet === 'string' ? item.snippet : ''),
+      ...(!isSealed && num(item.line) !== undefined && (num(item.line) ?? 0) >= 1 ? { line: Math.floor(num(item.line)!) } : {}),
       score: num(item.score) ?? 0,
       ...(matchedBy && matchedBy.length > 0 ? { matchedBy } : {}),
       updatedAt: num(item.updatedAt) ?? 0,
@@ -350,10 +373,15 @@ export function parseGlobalSearchResponse(raw: unknown): GlobalSearchResponse {
     })
   }
 
+  const partialErrors = Array.isArray(o.partialErrors)
+    ? o.partialErrors.filter((x): x is string => typeof x === 'string' && x.length > 0)
+    : undefined
+
   return {
     query: typeof o.query === 'string' ? o.query : '',
     docsMode,
     ...(docsDegradedReason ? { docsDegradedReason } : {}),
+    ...(partialErrors && partialErrors.length > 0 ? { partialErrors } : {}),
     docs,
     sessions,
     tasks,
@@ -377,9 +405,139 @@ export async function globalSearch(
       ...(opts.includeSealed !== undefined ? { includeSealed: opts.includeSealed ? 'true' : 'false' } : {}),
       ...(opts.types?.length ? { types: opts.types.join(',') } : {}),
     },
+    retries: 0,
+    timeoutMs: 8000,
     ...(opts.signal ? { signal: opts.signal } : {}),
   })
   return parseGlobalSearchResponse(raw)
+}
+
+export interface SettingsSubpageDef {
+  id: string
+  titleKey: string
+  subKey: string
+  aliases: string[]
+}
+
+/** Complete registry of all 16 settings subpages so Cmd+K can reach any setting in 2 seconds. */
+export const SETTINGS_SUBPAGE_DEFS: readonly SettingsSubpageDef[] = [
+  { id: 'devices', titleKey: 'settings.sec.devices', subKey: 'settings.sec.devices.sub', aliases: ['devices', 'device', 'pair', 'pairing', 'node', 'ssh', 'relay', '设备', '配对', '节点', '本机', '中继'] },
+  { id: 'agents', titleKey: 'settings.sec.agents', subKey: 'settings.sec.agents.sub', aliases: ['agents', 'models', 'llm', 'api key', 'apikey', 'provider', 'claude', 'codex', 'dsh', 'agent与模型', '模型', '执行器', '接口密钥'] },
+  { id: 'server', titleKey: 'settings.sec.server', subKey: 'settings.sec.server.sub', aliases: ['server', 'hub', 'connection', 'url', 'sync', '服务器', '中枢', '连接', '地址'] },
+  { id: 'notifications', titleKey: 'settings.sec.notifications', subKey: 'settings.sec.notifications.sub', aliases: ['notifications', 'push', 'web push', 'quiet hours', 'dnd', 'alert', 'proactivity', '通知', '推送', '安静时段', '免打扰', '主动唤醒', '提醒'] },
+  { id: 'appearance', titleKey: 'settings.sec.appearance', subKey: 'settings.sec.appearance.sub', aliases: ['appearance', 'theme', 'language', 'dark', 'light', 'locale', 'font', '外观', '语言', '主题', '浅色', '深色', '中文', '英文'] },
+  { id: 'mcp', titleKey: 'mcp.cmd.openMcp', subKey: 'mcp.cmd.openMcpSub', aliases: ['mcp', 'apps', 'integrations', 'connectors', 'plugins', 'tools', '应用', '插件', '连接', '工具', 'mcp服务'] },
+  { id: 'console', titleKey: 'settings.sec.console', subKey: 'settings.sec.console.sub', aliases: ['console', 'agent console', 'runtime', 'monitor', '控制台', '运行态', '监控'] },
+  { id: 'tokens', titleKey: 'settings.tokens.cmd.open', subKey: 'settings.tokens.cmd.openSub', aliases: ['token', 'tokens', 'usage', 'cost', 'analytics', 'quota', 'billing', '消耗', '用量', '统计', '每日', '费用', 'token消耗'] },
+  { id: 'autonomy', titleKey: 'settings.sec.autonomy', subKey: 'settings.sec.autonomy.sub', aliases: ['autonomy', 'permissions', 'approval', 'policy', 'tier', '自主权', '权限', '审批', '策略', '放行'] },
+  { id: 'daily', titleKey: 'settings.sec.daily', subKey: 'settings.sec.daily.sub', aliases: ['daily', 'digest', 'report', 'briefing', 'summary', '日报', '每日日报', '简报', '汇总'] },
+  { id: 'sources', titleKey: 'settings.sec.sources', subKey: 'settings.sec.sources.sub', aliases: ['sources', 'feeds', 'email', 'imap', 'feishu', 'slack', 'telegram', '信息源', '信源', '连接器', '邮件', '飞书'] },
+  { id: 'home', titleKey: 'settings.sec.home', subKey: 'settings.sec.home.sub', aliases: ['home', 'today layout', 'dashboard', 'widgets layout', '首页设置', '工作台布局', '定制首页', '首页布局'] },
+  { id: 'widgets', titleKey: 'settings.sec.widgets', subKey: 'settings.sec.widgets.sub', aliases: ['widgets', 'home screen', 'ios widget', 'android widget', '小组件', '桌面小组件'] },
+  { id: 'voice', titleKey: 'settings.sec.voice', subKey: 'settings.sec.voice.sub', aliases: ['voice', 'speech', 'stt', 'whisper', 'microphone', 'audio', '语音', '语音输入', '转写', '麦克风'] },
+  { id: 'data', titleKey: 'settings.sec.data', subKey: 'settings.sec.data.sub', aliases: ['data', 'privacy', 'storage', 'obsidian', 'import', 'export', 'retention', 'backup', '数据', '隐私', '存储', '导入', '清理', '备份'] },
+  { id: 'about', titleKey: 'settings.sec.about', subKey: 'settings.sec.about.sub', aliases: ['about', 'version', 'update', 'upgrade', 'license', 'changelog', '关于', '版本', '更新', '升级', '许可'] },
+]
+
+const RECENT_DOCS_KEY = 'aa.cmd.recentDocs.v1'
+const RECENT_QUERIES_KEY = 'aa.cmd.recentQueries.v1'
+const MAX_RECENT_DOCS = 30
+const MAX_RECENT_QUERIES = 6
+
+export interface StorageLike {
+  getItem(key: string): string | null
+  setItem(key: string, value: string): void
+}
+
+function defaultStorage(): StorageLike | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null
+  } catch {
+    return null
+  }
+}
+
+export function loadRecentDocVisits(storage: StorageLike | null = defaultStorage()): Record<string, number> {
+  if (!storage) return {}
+  try {
+    const raw = JSON.parse(storage.getItem(RECENT_DOCS_KEY) ?? '{}') as unknown
+    if (!isObj(raw)) return {}
+    const out: Record<string, number> = {}
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) out[k] = v
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+export function recordRecentDocVisit(path: string, now = Date.now(), storage: StorageLike | null = defaultStorage()): Record<string, number> {
+  if (!path) return loadRecentDocVisits(storage)
+  const map = loadRecentDocVisits(storage)
+  map[path] = now
+  const sorted = Object.entries(map).sort((a, b) => b[1] - a[1]).slice(0, MAX_RECENT_DOCS)
+  const next = Object.fromEntries(sorted)
+  try { storage?.setItem(RECENT_DOCS_KEY, JSON.stringify(next)) } catch { /* ignore quota */ }
+  return next
+}
+
+export function loadRecentSearches(storage: StorageLike | null = defaultStorage()): string[] {
+  if (!storage) return []
+  try {
+    const raw = JSON.parse(storage.getItem(RECENT_QUERIES_KEY) ?? '[]') as unknown
+    if (!Array.isArray(raw)) return []
+    return raw.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, MAX_RECENT_QUERIES)
+  } catch {
+    return []
+  }
+}
+
+export function recordRecentSearch(query: string, storage: StorageLike | null = defaultStorage()): string[] {
+  const trimmed = query.trim()
+  if (!trimmed) return loadRecentSearches(storage)
+  const lower = trimmed.toLowerCase()
+  const next = [trimmed, ...loadRecentSearches(storage).filter((q) => q.toLowerCase() !== lower)].slice(0, MAX_RECENT_QUERIES)
+  try { storage?.setItem(RECENT_QUERIES_KEY, JSON.stringify(next)) } catch { /* ignore quota */ }
+  return next
+}
+
+export function clearRecentSearches(storage: StorageLike | null = defaultStorage()): void {
+  try { storage?.setItem(RECENT_QUERIES_KEY, '[]') } catch { /* ignore */ }
+}
+
+/** Find 1-based line number of the first best match for `q` in a Markdown body (skipping frontmatter). */
+export function findLocalMatchLine(body: string, q: string): number | undefined {
+  const needle = q.trim().toLowerCase()
+  if (!body || !needle) return undefined
+  const lines = body.split(/\r?\n/)
+  let start = 0
+  if (lines[0]?.trim() === '---') {
+    for (let i = 1; i < lines.length; i++) {
+      if (lines[i]?.trim() === '---') {
+        start = i + 1
+        break
+      }
+    }
+  }
+  for (let i = start; i < lines.length; i++) {
+    if (lines[i]!.toLowerCase().includes(needle)) return i + 1
+  }
+  const tokens = [...new Set(needle.split(/[\s,;:()[\]{}"'`]+/).filter((t) => t.length > 0))].slice(0, 8)
+  if (tokens.length <= 1) return undefined
+  let bestLine: number | undefined
+  let bestCount = 0
+  for (let i = start; i < lines.length; i++) {
+    const low = lines[i]!.toLowerCase()
+    let count = 0
+    for (const tok of tokens) if (low.includes(tok)) count++
+    if (count > bestCount) {
+      bestCount = count
+      bestLine = i + 1
+      if (count === tokens.length) break
+    }
+  }
+  return bestLine
 }
 
 const NAV_DEFS: { page: PageId; aliases: string[] }[] = [
@@ -426,11 +584,13 @@ function extractBodySnippet(body: string, q: string): string | undefined {
 
 export interface CommandBuildInput {
   query: string
+  scope?: CommandScope
   lang: Lang
   t: TFn
   live: boolean
   docs: DocNode[]
   documentBodies: Record<string, string>
+  recentDocVisits?: Record<string, number>
   sessions: Session[]
   agents: Agent[]
   projects?: ProjectView[]
@@ -449,9 +609,20 @@ export interface CommandBuildResult {
   docsDegradedReason?: string
 }
 
+function docRecencyScore(d: DocNode, recentVisits?: Record<string, number>): number {
+  const visited = recentVisits?.[d.path]
+  if (visited && visited > 0) return visited
+  if (d.updatedAt) {
+    const ms = Date.parse(d.updatedAt)
+    if (Number.isFinite(ms)) return ms
+  }
+  return 0
+}
+
 export function buildCommandItems(input: CommandBuildInput): CommandBuildResult {
   const q = input.query.trim()
   const ql = q.toLowerCase()
+  const scope: CommandScope = input.scope ?? 'all'
   const { t } = input
   // Ignore stale remote search responses from an earlier query while the user is still typing.
   const remote =
@@ -459,53 +630,54 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
       ? input.remote
       : null
 
+  const allow = (group: CommandGroup): boolean => {
+    if (scope === 'all') return true
+    if (scope === 'doc') return group === 'doc'
+    if (scope === 'session') return group === 'session'
+    if (scope === 'bot') return group === 'bot'
+    if (scope === 'todo') return group === 'todo'
+    if (scope === 'settings') return group === 'settings'
+    if (scope === 'command') return group === 'action' || group === 'nav'
+    return true
+  }
+
   // 1. Navigation items
   const navItems: CommandItem[] = []
-  for (const def of NAV_DEFS) {
-    const label = t(`nav.${def.page}`)
-    const sc = scoreMatch(ql, [label, ...def.aliases])
-    if (ql && sc === 0) continue
-    navItems.push({
-      id: `nav:${def.page}`,
-      group: 'nav',
-      title: t('cmd.goto', { page: label }),
-      score: sc,
-      exec: { kind: 'nav', page: def.page },
-    })
+  if (allow('nav')) {
+    for (const def of NAV_DEFS) {
+      const label = t(`nav.${def.page}`)
+      const sc = scoreMatch(ql, [label, ...def.aliases])
+      if (ql && sc === 0) continue
+      navItems.push({
+        id: `nav:${def.page}`,
+        group: 'nav',
+        title: t('cmd.goto', { page: label }),
+        score: sc,
+        exec: { kind: 'nav', page: def.page },
+      })
+    }
+    navItems.sort((a, b) => b.score - a.score)
   }
-  const mcpLabel = t('mcp.cmd.openMcp')
-  const mcpScore = scoreMatch(ql, [
-    mcpLabel,
-    'mcp', 'apps', 'integrations', 'connectors', 'plugins', 'tools',
-    '应用', '插件', '连接', '工具', 'mcp服务',
-  ])
-  if (!ql || mcpScore > 0) {
-    navItems.push({
-      id: 'nav:settings:mcp',
-      group: 'nav',
-      title: t('cmd.goto', { page: mcpLabel }),
-      subtitle: t('mcp.cmd.openMcpSub'),
-      score: mcpScore,
-      exec: { kind: 'nav', page: 'settings', param: 'mcp' },
-    })
+
+  // 1.5 All 16 Settings subpages (always shown in `settings` scope; matched on any non-empty query in `all` scope)
+  const settingsItems: CommandItem[] = []
+  if (allow('settings') && (scope === 'settings' || Boolean(ql))) {
+    for (const sub of SETTINGS_SUBPAGE_DEFS) {
+      const label = t(sub.titleKey)
+      const subtitle = t(sub.subKey)
+      const sc = scoreMatch(ql, [label, subtitle, sub.id, ...sub.aliases])
+      if (ql && sc === 0) continue
+      settingsItems.push({
+        id: `nav:settings:${sub.id}`,
+        group: 'settings',
+        title: t('cmd.goto', { page: label }),
+        ...(subtitle && subtitle !== sub.subKey ? { subtitle } : {}),
+        score: sc,
+        exec: { kind: 'nav', page: 'settings', param: sub.id },
+      })
+    }
+    settingsItems.sort((a, b) => b.score - a.score)
   }
-  const tokensLabel = t('settings.tokens.cmd.open')
-  const tokensScore = scoreMatch(ql, [
-    tokensLabel,
-    'token', 'tokens', 'usage', 'cost', 'analytics', 'quota', 'billing',
-    '消耗', '用量', '统计', '每日', '费用', 'token消耗',
-  ])
-  if (!ql || tokensScore > 0) {
-    navItems.push({
-      id: 'nav:settings:tokens',
-      group: 'nav',
-      title: t('cmd.goto', { page: tokensLabel }),
-      subtitle: t('settings.tokens.cmd.openSub'),
-      score: tokensScore,
-      exec: { kind: 'nav', page: 'settings', param: 'tokens' },
-    })
-  }
-  navItems.sort((a, b) => b.score - a.score)
 
   // 2. Quick Actions
   const busyAgents = input.agents.filter((a) => a.state === 'working' || a.state === 'waiting_user')
@@ -565,6 +737,14 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
       visible: true,
     },
     {
+      id: 'action:shortcuts',
+      action: 'shortcuts',
+      title: t('cmd.action.shortcuts'),
+      subtitle: t('cmd.action.shortcutsSub'),
+      aliases: ['shortcuts', 'keyboard', 'hotkeys', 'cheatsheet', 'help', '快捷键', '键盘', '速查', '帮助'],
+      visible: true,
+    },
+    {
       id: 'action:stop-all',
       action: 'stop_all',
       title: t('cmd.stopAll'),
@@ -575,20 +755,74 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
   ]
 
   const actionItems: CommandItem[] = []
-  for (const a of actionDefs) {
-    if (!a.visible) continue
-    const sc = scoreMatch(ql, [a.title, a.subtitle, ...a.aliases])
-    if (ql && sc === 0) continue
-    actionItems.push({
-      id: a.id,
-      group: 'action',
-      title: a.title,
-      ...(a.subtitle ? { subtitle: a.subtitle } : {}),
-      score: sc,
-      exec: { kind: 'action', action: a.action },
-    })
+  if (allow('action')) {
+    for (const a of actionDefs) {
+      if (!a.visible) continue
+      const sc = scoreMatch(ql, [a.title, a.subtitle, ...a.aliases])
+      if (ql && sc === 0) continue
+      actionItems.push({
+        id: a.id,
+        group: 'action',
+        title: a.title,
+        ...(a.subtitle ? { subtitle: a.subtitle } : {}),
+        score: sc,
+        exec: { kind: 'action', action: a.action },
+      })
+    }
+    actionItems.sort((a, b) => b.score - a.score)
   }
-  actionItems.sort((a, b) => b.score - a.score)
+
+  // 2.2 Bots & Keepers (Chief, custom server-bots, project keepers)
+  const botItems: CommandItem[] = []
+  if (allow('bot')) {
+    const projectBotIds = collectProjectBotIds(input.projects ?? [])
+    const projectByBotId = new Map<string, ProjectView>()
+    for (const p of input.projects ?? []) {
+      if (p.botAgentId) projectByBotId.set(p.botAgentId, p)
+    }
+    const visibleBots = input.agents.filter((a) => !isBuiltinWorkerBot(a) && a.botStatus !== 'deleted' && isBot(a))
+    for (const bot of visibleBots) {
+      const isChief = bot.kind === 'super'
+      const isKeeper = isProjectBotAgent(bot, projectBotIds)
+      const duty = cleanBotDutyText(bot.role, bot)
+      const linkedProject = bot.projectId
+        ? (input.projects ?? []).find((p) => p.id === bot.projectId)
+        : projectByBotId.get(bot.id) ?? (bot.botId ? projectByBotId.get(bot.botId) : undefined)
+      const badge = isChief
+        ? t('cmd.bot.chief')
+        : isKeeper
+          ? t('cmd.bot.keeper')
+          : t('cmd.bot.custom')
+      const sc = scoreMatch(ql, [
+        bot.name,
+        duty,
+        linkedProject?.name,
+        bot.deviceName,
+        bot.model,
+        isChief ? 'chief 总管 助手' : isKeeper ? 'keeper 管家 project' : 'bot 助手',
+      ])
+      if (ql && sc === 0) continue
+      const latestSession = findLatestAgentSession(bot, input.sessions)
+      const sessionId = latestSession?.id ?? bot.primarySessionId ?? undefined
+      const subParts = [duty || linkedProject?.name, bot.deviceName].filter(Boolean)
+      botItems.push({
+        id: `bot:${bot.id}`,
+        group: 'bot',
+        title: bot.name,
+        ...(subParts.length ? { subtitle: subParts.join(' · ') } : {}),
+        badge,
+        score: sc + (isChief ? 2 : 0),
+        exec: {
+          kind: 'bot',
+          agentId: bot.id,
+          ...(sessionId ? { sessionId } : {}),
+          ...(bot.deviceId ? { deviceId: bot.deviceId } : {}),
+        },
+      })
+    }
+    botItems.sort((a, b) => b.score - a.score)
+  }
+  const cappedBotItems = botItems.slice(0, scope === 'bot' ? 20 : ql ? 6 : 4)
 
   // 2.5 Projects (local + remote merged by id)
   const localProjectById = new Map((input.projects ?? []).map((p) => [p.id, p]))
@@ -604,144 +838,186 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
     return `project:${pid}`
   }
 
-  for (const p of input.projects ?? []) {
-    if (p.status === 'archived') continue
-    const sc = scoreMatch(ql, [p.name, p.slug, p.rootPath, p.deviceName, p.statusSummary, p.description])
-    if (ql && sc === 0) continue
-    const subParts = [p.deviceName ?? p.deviceId, p.rootPath, p.statusSummary || undefined].filter(Boolean)
-    projectMap.set(p.id, {
-      id: `project:${p.id}`,
-      group: 'project',
-      title: p.name,
-      subtitle: subParts.join(' · '),
-      badge: p.hasBot ? t('projects.sidebar.keeper') : t('projects.cmd.plain'),
-      score: sc,
-      exec: { kind: 'nav', page: 'chat', param: projectNavParam(p.id, p.hasBot, p.botSessionId) },
-    })
-  }
-  if (remote?.projects) {
-    for (const r of remote.projects) {
-      if (r.status === 'archived') continue
-      const existing = projectMap.get(r.id)
-      const local = localProjectById.get(r.id)
-      const subParts = [r.deviceName ?? r.deviceId, r.rootPath, r.statusSummary || undefined].filter(Boolean)
-      projectMap.set(r.id, {
-        id: `project:${r.id}`,
+  if (allow('project')) {
+    for (const p of input.projects ?? []) {
+      if (p.status === 'archived') continue
+      const sc = scoreMatch(ql, [p.name, p.slug, p.rootPath, p.deviceName, p.statusSummary, p.description])
+      if (ql && sc === 0) continue
+      const subParts = [p.deviceName ?? p.deviceId, p.rootPath, p.statusSummary || undefined].filter(Boolean)
+      projectMap.set(p.id, {
+        id: `project:${p.id}`,
         group: 'project',
-        title: r.name,
+        title: p.name,
         subtitle: subParts.join(' · '),
-        badge: r.hasBot ? t('projects.sidebar.keeper') : t('projects.cmd.plain'),
-        score: Math.max(existing?.score ?? 0, 62),
-        exec: { kind: 'nav', page: 'chat', param: projectNavParam(r.id, r.hasBot, local?.botSessionId) },
+        badge: p.hasBot ? t('projects.sidebar.keeper') : t('projects.cmd.plain'),
+        score: sc,
+        exec: { kind: 'nav', page: 'chat', param: projectNavParam(p.id, p.hasBot, p.botSessionId) },
       })
+    }
+    if (remote?.projects) {
+      for (const r of remote.projects) {
+        if (r.status === 'archived') continue
+        const existing = projectMap.get(r.id)
+        const local = localProjectById.get(r.id)
+        const subParts = [r.deviceName ?? r.deviceId, r.rootPath, r.statusSummary || undefined].filter(Boolean)
+        projectMap.set(r.id, {
+          id: `project:${r.id}`,
+          group: 'project',
+          title: r.name,
+          subtitle: subParts.join(' · '),
+          badge: r.hasBot ? t('projects.sidebar.keeper') : t('projects.cmd.plain'),
+          score: Math.max(existing?.score ?? 0, 62),
+          exec: { kind: 'nav', page: 'chat', param: projectNavParam(r.id, r.hasBot, local?.botSessionId) },
+        })
+      }
     }
   }
   const projectItems = [...projectMap.values()].sort((a, b) => b.score - a.score).slice(0, ql ? 6 : 4)
 
-  // 3. Sessions (local + remote, with strict privacy !== 'normal' masking)
+  // 3. Sessions (local + remote, sorted by recency when query empty, with strict privacy !== 'normal' masking)
   const agentMap = new Map(input.agents.map((a) => [a.id, a]))
   const resolveAgentName = (uiOrRawId: string, deviceId?: string | null): string => {
     const uiId = deviceId && !uiOrRawId.includes(':') ? `${deviceId}:${uiOrRawId}` : uiOrRawId
     return agentMap.get(uiId)?.name ?? agentMap.get(uiOrRawId)?.name ?? uiOrRawId
   }
 
-  const sessionMap = new Map<string, CommandItem>()
-  for (const s of input.sessions) {
-    if (s.state === 'archived') continue
-    const ag = agentMap.get(s.agentId)
-    if (ag && isBuiltinWorkerBot(ag)) continue
-    if (s.agentId === 'ag_reporter') continue
-    const title = sessionTitle(s.title, t)
-    const agentName = ag?.name ?? s.agentId
-    const isPrivate = Boolean(s.privacy && s.privacy !== 'normal')
-    const preview = safeSessionPreview(s)
-    const cwd = safeSessionCwd(s)
-    const sc = scoreMatch(ql, isPrivate ? [title, agentName] : [title, agentName, cwd, preview])
-    if (ql && sc === 0) continue
-    const subParts = [agentName]
-    if (isPrivate) subParts.push(t('inbox.extract.confirm.privateTitle'))
-    else if (preview) subParts.push(preview)
-    else if (cwd) subParts.push(cwd)
-    sessionMap.set(s.id, {
-      id: `session:${s.id}`,
-      group: 'session',
-      title,
-      subtitle: subParts.join(' · '),
-      score: sc,
-      exec: { kind: 'nav', page: 'chat', param: s.id },
-    })
-  }
-
-  if (remote) {
-    for (const r of remote.sessions) {
-      const isPrivate = r.privacy !== 'normal'
-      const title = sessionTitle(r.title, t)
-      const agentName = resolveAgentName(r.agentId, r.deviceId)
-      const safePrev = isPrivate ? undefined : (r.lastPreview?.trim() || undefined)
-      const safeSnip = isPrivate ? undefined : (r.snippet?.trim() || undefined)
+  const sessionMap = new Map<string, CommandItem & { _lastAt?: string }>()
+  if (allow('session')) {
+    for (const s of input.sessions) {
+      if (s.state === 'archived') continue
+      const ag = agentMap.get(s.agentId)
+      if (ag && isBuiltinWorkerBot(ag)) continue
+      if (s.agentId === 'ag_reporter') continue
+      const title = sessionTitle(s.title, t)
+      const agentName = ag?.name ?? s.agentId
+      const isPrivate = Boolean(s.privacy && s.privacy !== 'normal')
+      const preview = safeSessionPreview(s)
+      const cwd = safeSessionCwd(s)
+      const sc = scoreMatch(ql, isPrivate ? [title, agentName] : [title, agentName, cwd, preview])
+      if (ql && sc === 0) continue
       const subParts = [agentName]
       if (isPrivate) subParts.push(t('inbox.extract.confirm.privateTitle'))
-      else if (safeSnip) subParts.push(safeSnip)
-      else if (safePrev) subParts.push(safePrev)
-      const existing = sessionMap.get(r.id)
-      sessionMap.set(r.id, {
-        id: `session:${r.id}`,
+      else if (preview) subParts.push(preview)
+      else if (cwd) subParts.push(cwd)
+      sessionMap.set(s.id, {
+        id: `session:${s.id}`,
         group: 'session',
         title,
         subtitle: subParts.join(' · '),
-        ...(safeSnip && !isPrivate ? { snippet: safeSnip } : {}),
-        ...(r.state === 'archived' ? { isArchived: true, badge: t('cmd.archived') } : {}),
-        score: Math.max(existing?.score ?? 0, 55),
-        exec: { kind: 'nav', page: 'chat', param: r.id },
+        score: sc,
+        exec: { kind: 'nav', page: 'chat', param: s.id },
+        _lastAt: s.lastAt ?? '',
       })
     }
-  }
-  const sessionItems = [...sessionMap.values()].sort((a, b) => b.score - a.score).slice(0, ql ? 8 : 5)
 
-  // 4. Docs (local + remote merged by path)
+    if (remote) {
+      for (const r of remote.sessions) {
+        const isPrivate = r.privacy !== 'normal'
+        const title = sessionTitle(r.title, t)
+        const agentName = resolveAgentName(r.agentId, r.deviceId)
+        const safePrev = isPrivate ? undefined : (r.lastPreview?.trim() || undefined)
+        const safeSnip = isPrivate ? undefined : (r.snippet?.trim() || undefined)
+        const subParts = [agentName]
+        if (isPrivate) subParts.push(t('inbox.extract.confirm.privateTitle'))
+        else if (safeSnip) subParts.push(safeSnip)
+        else if (safePrev) subParts.push(safePrev)
+        const existing = sessionMap.get(r.id)
+        sessionMap.set(r.id, {
+          id: `session:${r.id}`,
+          group: 'session',
+          title,
+          subtitle: subParts.join(' · '),
+          ...(safeSnip && !isPrivate ? { snippet: safeSnip } : {}),
+          ...(r.state === 'archived' ? { isArchived: true, badge: t('cmd.archived') } : {}),
+          score: Math.max(existing?.score ?? 0, 55),
+          exec: { kind: 'nav', page: 'chat', param: r.id },
+          _lastAt: r.lastAt ? new Date(r.lastAt).toISOString() : (existing?._lastAt ?? ''),
+        })
+      }
+    }
+  }
+  const sessionItems: CommandItem[] = [...sessionMap.values()]
+    .sort((a, b) => (b.score - a.score) || (b._lastAt ?? '').localeCompare(a._lastAt ?? ''))
+    .slice(0, scope === 'session' ? 14 : ql ? 8 : 5)
+    .map(({ _lastAt: _ignored, ...rest }) => rest)
+
+  // 4. Docs (local + remote merged by path; recency-sorted when empty; line-targeted when matched)
   const isSealedPath = (p?: string) => Boolean(p && /^sealed(\/|$)/i.test(p))
+  const isSystemPath = (p?: string) => Boolean(p && (p === 'system' || p.startsWith('system/') || p === 'AGENTS.md' || p.endsWith('/AGENTS.md')))
   const docFiles = flattenDocNodes(input.docs)
   const includeGuides = ql.includes('agents') || ql.includes('/')
-  const docMap = new Map<string, CommandItem>()
-  for (const d of docFiles) {
-    if (d.zone === 'sealed' || isSealedPath(d.path)) continue
-    if ((d.path === 'AGENTS.md' || d.path.endsWith('/AGENTS.md')) && !includeGuides) continue
-    const body = input.documentBodies[d.path] ?? ''
-    const sc = scoreMatch(ql, [d.title, d.path, ql ? extractBodySnippet(body, q) : undefined])
-    if (ql && sc === 0) continue
-    const snippet = ql ? extractBodySnippet(body, q) : undefined
-    docMap.set(d.path, {
-      id: `doc:${d.path}`,
-      group: 'doc',
-      title: d.title,
-      subtitle: d.path,
-      ...(snippet ? { snippet } : {}),
-      score: sc,
-      exec: { kind: 'nav', page: 'docs', param: d.path },
-    })
-  }
-  if (remote) {
-    for (const h of remote.docs) {
-      if ((h.path === 'AGENTS.md' || h.path.endsWith('/AGENTS.md')) && !includeGuides) continue
-      const existing = docMap.get(h.path)
-      const isSealed = h.sealed === true || h.zone === 'sealed' || isSealedPath(h.path)
-      docMap.set(h.path, {
-        id: `doc:${h.path}`,
+  const docMap = new Map<string, CommandItem & { _recency?: number; _isSystem?: boolean }>()
+  if (allow('doc')) {
+    for (const d of docFiles) {
+      if (d.zone === 'sealed' || isSealedPath(d.path)) continue
+      if ((d.path === 'AGENTS.md' || d.path.endsWith('/AGENTS.md')) && !includeGuides) continue
+      const body = input.documentBodies[d.path] ?? ''
+      const snippet = ql ? extractBodySnippet(body, q) : undefined
+      const sc = scoreMatch(ql, [d.title, d.path, snippet])
+      if (ql && sc === 0) continue
+      const hitLine = ql ? findLocalMatchLine(body, q) : undefined
+      const sub = hitLine ? `${d.path} · ${t('cmd.lineRef', { n: hitLine })}` : d.path
+      docMap.set(d.path, {
+        id: `doc:${d.path}`,
         group: 'doc',
-        title: h.title || existing?.title || h.path,
-        subtitle: h.path,
-        ...(!isSealed && h.snippet ? { snippet: h.snippet } : {}),
-        ...(isSealed ? { sealed: true, badge: t('cmd.sealed') } : {}),
-        score: Math.max(existing?.score ?? 0, 50 + Math.min(40, h.score * 20)),
-        exec: { kind: 'nav', page: 'docs', param: h.path },
+        title: d.title,
+        subtitle: sub,
+        ...(snippet ? { snippet } : {}),
+        ...(hitLine !== undefined ? { line: hitLine } : {}),
+        score: sc,
+        exec: {
+          kind: 'nav',
+          page: 'docs',
+          param: d.path,
+          ...(hitLine !== undefined || ql ? { query: { ...(hitLine !== undefined ? { line: hitLine } : {}), ...(ql ? { q } : {}) } } : {}),
+        },
+        _recency: docRecencyScore(d, input.recentDocVisits),
+        _isSystem: d.zone === 'system' || isSystemPath(d.path),
       })
     }
+    if (remote) {
+      for (const h of remote.docs) {
+        if ((h.path === 'AGENTS.md' || h.path.endsWith('/AGENTS.md')) && !includeGuides) continue
+        const existing = docMap.get(h.path)
+        const isSealed = h.sealed === true || h.zone === 'sealed' || isSealedPath(h.path)
+        const hitLine = !isSealed ? (h.line ?? existing?.line) : undefined
+        const sub = hitLine ? `${h.path} · ${t('cmd.lineRef', { n: hitLine })}` : h.path
+        docMap.set(h.path, {
+          id: `doc:${h.path}`,
+          group: 'doc',
+          title: h.title || existing?.title || h.path,
+          subtitle: sub,
+          ...(!isSealed && h.snippet ? { snippet: h.snippet } : {}),
+          ...(hitLine !== undefined ? { line: hitLine } : {}),
+          ...(isSealed ? { sealed: true, badge: t('cmd.sealed') } : {}),
+          score: Math.max(existing?.score ?? 0, 50 + Math.min(40, h.score * 20)),
+          exec: {
+            kind: 'nav',
+            page: 'docs',
+            param: h.path,
+            ...(!isSealed && (hitLine !== undefined || ql) ? { query: { ...(hitLine !== undefined ? { line: hitLine } : {}), ...(ql ? { q } : {}) } } : {}),
+          },
+          _recency: Math.max(existing?._recency ?? 0, h.updatedAt || 0),
+          _isSystem: h.zone === 'system' || isSystemPath(h.path),
+        })
+      }
+    }
   }
-  const docItems = [...docMap.values()].sort((a, b) => b.score - a.score).slice(0, ql ? 10 : 5)
+  const docItems: CommandItem[] = [...docMap.values()]
+    .sort((a, b) => {
+      if (ql) return (b.score - a.score) || ((b._recency ?? 0) - (a._recency ?? 0))
+      const aVisited = input.recentDocVisits?.[a.exec.kind === 'nav' ? (a.exec.param ?? '') : ''] ?? 0
+      const bVisited = input.recentDocVisits?.[b.exec.kind === 'nav' ? (b.exec.param ?? '') : ''] ?? 0
+      if (aVisited !== bVisited) return bVisited - aVisited
+      if (Boolean(a._isSystem) !== Boolean(b._isSystem)) return a._isSystem ? 1 : -1
+      return (b._recency ?? 0) - (a._recency ?? 0)
+    })
+    .slice(0, scope === 'doc' ? 14 : ql ? 10 : 6)
+    .map(({ _recency: _r, _isSystem: _s, ...rest }) => rest)
 
   // 5. Platform Tasks (when searching)
   const taskItems: CommandItem[] = []
-  if (ql && remote) {
+  if (allow('task') && ql && remote) {
     for (const tk of remote.tasks) {
       taskItems.push({
         id: `task:${tk.id}`,
@@ -756,43 +1032,59 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
     }
   }
 
-  // 6. Todos (local + remote deduped by id; never expose sealed/ todos)
+  // 6. Todos (local + remote deduped by id; never expose sealed/ todos; line-targeted!)
   const todoMap = new Map<string, CommandItem>()
-  if (ql) {
+  if (allow('todo') && (ql || scope === 'todo')) {
     for (const td of input.todos) {
       if (isSealedPath(td.doc?.path)) continue
+      if (!ql && td.done) continue
       const sc = scoreMatch(ql, [td.text, td.project, td.doc?.path, td.due])
-      if (sc === 0) continue
+      if (ql && sc === 0) continue
+      const docPath = td.doc?.path ?? 'inbox/tasks'
+      const line = td.doc?.line && td.doc.line >= 1 ? td.doc.line : undefined
       todoMap.set(td.id, {
         id: `todo:${td.id}`,
         group: 'todo',
         title: td.text,
-        subtitle: [td.project, td.due, td.doc?.path].filter(Boolean).join(' · ') || 'inbox/tasks',
+        subtitle: [td.project, td.due, docPath, line ? t('cmd.lineRef', { n: line }) : undefined].filter(Boolean).join(' · ') || 'inbox/tasks',
         ...(td.done ? { badge: t('common.done') } : {}),
+        ...(line !== undefined ? { line } : {}),
         score: sc + (td.done ? 0 : 10),
-        exec: { kind: 'nav', page: 'docs', param: td.doc?.path ?? 'inbox/tasks' },
+        exec: {
+          kind: 'nav',
+          page: 'docs',
+          param: docPath,
+          ...(line !== undefined || ql ? { query: { ...(line !== undefined ? { line } : {}), ...(ql ? { q } : {}) } } : {}),
+        },
       })
     }
-    if (remote) {
+    if (ql && remote) {
       for (const td of remote.todos) {
         if (todoMap.has(td.id) || isSealedPath(td.docPath)) continue
+        const line = td.line >= 1 ? td.line : undefined
         todoMap.set(td.id, {
           id: `todo:${td.id}`,
           group: 'todo',
           title: td.text,
-          subtitle: [td.project, td.due, td.docPath].filter(Boolean).join(' · '),
+          subtitle: [td.project, td.due, td.docPath, line ? t('cmd.lineRef', { n: line }) : undefined].filter(Boolean).join(' · '),
           ...(td.done ? { badge: t('common.done') } : {}),
+          ...(line !== undefined ? { line } : {}),
           score: 55 + (td.done ? 0 : 10),
-          exec: { kind: 'nav', page: 'docs', param: td.docPath },
+          exec: {
+            kind: 'nav',
+            page: 'docs',
+            param: td.docPath,
+            ...(line !== undefined || ql ? { query: { ...(line !== undefined ? { line } : {}), ...(ql ? { q } : {}) } } : {}),
+          },
         })
       }
     }
   }
-  const todoItems = [...todoMap.values()].sort((a, b) => b.score - a.score).slice(0, 6)
+  const todoItems = [...todoMap.values()].sort((a, b) => b.score - a.score).slice(0, scope === 'todo' ? 14 : 6)
 
   // 7. Calendar Events (local + remote deduped by id; never expose sealed/ events)
   const eventMap = new Map<string, CommandItem>()
-  if (ql) {
+  if (allow('event') && ql) {
     for (const ev of input.events) {
       if (ev.status === 'cancelled' || isSealedPath(ev.doc?.path)) continue
       const sc = scoreMatch(ql, [ev.title, ev.location, ev.project, ev.start])
@@ -824,7 +1116,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
 
   // 8. Information Sources (local + remote deduped by id, ALWAYS routing to `sources` page, never `/monitor`)
   const sourceMap = new Map<string, CommandItem>()
-  if (ql) {
+  if (allow('source') && ql) {
     for (const src of input.sources) {
       const sc = scoreMatch(ql, [src.name, src.kind, src.id])
       if (sc === 0) continue
@@ -858,14 +1150,16 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
   // Group ordering: when query strongly matches a navigation page (e.g. '日历' -> calendar), put `nav` first so Enter opens it immediately.
   const navTopScore = navItems[0]?.score ?? 0
   const groupOrder: CommandGroup[] = !ql
-    ? ['action', 'nav', 'project', 'session', 'doc']
+    ? ['action', 'nav', 'bot', 'project', 'session', 'doc', 'todo', 'settings']
     : navTopScore >= 80
-      ? ['nav', 'action', 'project', 'session', 'doc', 'task', 'todo', 'event', 'source']
-      : ['action', 'nav', 'project', 'session', 'doc', 'task', 'todo', 'event', 'source']
+      ? ['nav', 'settings', 'action', 'bot', 'project', 'session', 'doc', 'task', 'todo', 'event', 'source']
+      : ['action', 'nav', 'settings', 'bot', 'project', 'session', 'doc', 'task', 'todo', 'event', 'source']
 
   const buckets: Record<CommandGroup, CommandItem[]> = {
     action: actionItems,
     nav: navItems,
+    settings: settingsItems,
+    bot: cappedBotItems,
     project: projectItems,
     session: sessionItems,
     doc: docItems,

@@ -1,6 +1,6 @@
 import { useState } from 'react'
-import { ChevronDown, Lock } from '../../ui/icons'
-import { AutoGrowTextarea, Button, SelectField, cx } from '../../ui'
+import { ChevronDown } from '../../ui/icons'
+import { AutoGrowTextarea, Button, SecretInput, SelectField, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import type { McpAuthType, McpOAuthMode, McpSecretRowView, McpServerView, McpTransport } from '../../data/types'
 import {
@@ -552,25 +552,19 @@ export function McpServerForm({
                 </Button>
               )}
             </div>
-            <div className="mcp-secret-input-wrap">
-              <input
-                id={`${idPrefix}-ak-val`}
-                className="input"
-                type="password"
-                autoComplete="off"
-                value={draft.apiKeyValue}
-                disabled={disabled}
-                placeholder={
-                  isEdit && draft.apiKeyKeep && !destinationChanged && !draft.apiKeyReplacing
-                    ? t('mcp.form.secretSavedPh')
-                    : t('mcp.form.secretNewPh')
-                }
-                onChange={(e) => setField('apiKeyValue', e.target.value)}
-              />
-              {isEdit && draft.apiKeyKeep && !destinationChanged && !draft.apiKeyReplacing && !draft.apiKeyValue && (
-                <Lock size={14} className="mcp-secret-lock" aria-hidden />
-              )}
-            </div>
+            <SecretInput
+              id={`${idPrefix}-ak-val`}
+              autoComplete="off"
+              value={draft.apiKeyValue}
+              disabled={disabled}
+              hasSaved={Boolean(isEdit && draft.apiKeyKeep && !destinationChanged && !draft.apiKeyReplacing)}
+              placeholder={
+                isEdit && draft.apiKeyKeep && !destinationChanged && !draft.apiKeyReplacing
+                  ? t('mcp.form.secretSavedPh')
+                  : t('mcp.form.secretNewPh')
+              }
+              onChange={(val) => setField('apiKeyValue', val)}
+            />
             {isEdit && draft.apiKeyKeep && !destinationChanged && (
               <span className="field-hint">{t('mcp.form.secretSingleHint')}</span>
             )}
@@ -600,25 +594,19 @@ export function McpServerForm({
               </Button>
             )}
           </div>
-          <div className="mcp-secret-input-wrap">
-            <input
-              id={`${idPrefix}-bearer`}
-              className="input"
-              type="password"
-              autoComplete="off"
-              value={draft.bearerValue}
-              disabled={disabled}
-              placeholder={
-                isEdit && draft.bearerKeep && !destinationChanged && !draft.bearerReplacing
-                  ? t('mcp.form.secretSavedPh')
-                  : t('mcp.form.secretNewPh')
-              }
-              onChange={(e) => setField('bearerValue', e.target.value)}
-            />
-            {isEdit && draft.bearerKeep && !destinationChanged && !draft.bearerReplacing && !draft.bearerValue && (
-              <Lock size={14} className="mcp-secret-lock" aria-hidden />
-            )}
-          </div>
+          <SecretInput
+            id={`${idPrefix}-bearer`}
+            autoComplete="off"
+            value={draft.bearerValue}
+            disabled={disabled}
+            hasSaved={Boolean(isEdit && draft.bearerKeep && !destinationChanged && !draft.bearerReplacing)}
+            placeholder={
+              isEdit && draft.bearerKeep && !destinationChanged && !draft.bearerReplacing
+                ? t('mcp.form.secretSavedPh')
+                : t('mcp.form.secretNewPh')
+            }
+            onChange={(val) => setField('bearerValue', val)}
+          />
           {isEdit && draft.bearerKeep && !destinationChanged && (
             <span className="field-hint">{t('mcp.form.secretSingleHint')}</span>
           )}
@@ -678,21 +666,15 @@ export function McpServerForm({
                 </div>
                 <div className="mcp-field">
                   <label className="field-label" htmlFor={`${idPrefix}-csec`}>{t('mcp.form.clientSecret')}</label>
-                  <div className="mcp-secret-input-wrap">
-                    <input
-                      id={`${idPrefix}-csec`}
-                      className="input"
-                      type="password"
-                      autoComplete="off"
-                      value={draft.clientSecretValue}
-                      disabled={disabled}
-                      placeholder={isEdit && draft.clientSecretKeep && !destinationChanged ? t('mcp.form.secretSavedPh') : t('mcp.form.secretNewPh')}
-                      onChange={(e) => setField('clientSecretValue', e.target.value)}
-                    />
-                    {isEdit && draft.clientSecretKeep && !destinationChanged && !draft.clientSecretValue && (
-                      <Lock size={14} className="mcp-secret-lock" aria-hidden />
-                    )}
-                  </div>
+                  <SecretInput
+                    id={`${idPrefix}-csec`}
+                    autoComplete="off"
+                    value={draft.clientSecretValue}
+                    disabled={disabled}
+                    hasSaved={Boolean(isEdit && draft.clientSecretKeep && !destinationChanged)}
+                    placeholder={isEdit && draft.clientSecretKeep && !destinationChanged ? t('mcp.form.secretSavedPh') : t('mcp.form.secretNewPh')}
+                    onChange={(val) => setField('clientSecretValue', val)}
+                  />
                 </div>
                 <div className="mcp-field is-wide">
                   <label className="field-label" htmlFor={`${idPrefix}-scopes`}>{t('mcp.form.scopes')}</label>

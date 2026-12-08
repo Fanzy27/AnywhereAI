@@ -340,6 +340,14 @@ export const sourcesApi = {
     secret?: Record<string, unknown>
   }) =>
     hubClient.post<ConnectorTestResult>('/api/v1/sources/connectors/test', input),
+  testSavedSource: (
+    id: string,
+    overrides?: { deviceId?: string; config?: Record<string, unknown>; secret?: Record<string, unknown> },
+  ) =>
+    hubClient.post<ConnectorTestResult>(
+      '/api/v1/sources/' + encodeURIComponent(id) + '/test',
+      overrides ?? {},
+    ),
   startClawbotQr: (baseUrl?: string) =>
     hubClient.post<ClawbotQrStart>(
       '/api/v1/sources/connectors/wechat-clawbot/qr',

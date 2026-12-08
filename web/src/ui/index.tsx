@@ -5,14 +5,18 @@ import { Bot, Check, Laptop, Smartphone, X, Terminal, Server } from './icons'
 import type { AgentState, DeviceState, Platform, Agent } from '../data/types'
 import { useT } from '../lib/i18n'
 import { useActivePage } from '../lib/active'
+import { triggerHaptic } from '../lib/native'
 import { BrandIcon, brandOfAgent, PLATFORM_BRAND, type Brand } from './brands'
 import { BotAvatar } from './BotAvatar'
 import { isQuietCatAgent } from './bot-avatars'
 import { isImeEvent } from './ime'
+import { useSheetDragToClose } from './sheetDrag'
+export { useSheetDragToClose } from './sheetDrag'
 export { BrandIcon, brandIcon, brandOfAgent, BRAND_NAME, PLATFORM_BRAND, type Brand } from './brands'
 export { BotAvatar, BotCatIcon, BotAvatarPicker, useBotAvatarSpec } from './BotAvatar'
 export { isQuietCatAgent, resolveBotAvatar, saveBotAvatar, suggestBotAvatar, toneHex, BOT_CAT_POSES, BOT_DOT_TONES, BOT_DOT_TONE_MAP, BOT_USER_POSE_IDS, type BotAvatarSpec, type BotCatPoseId, type BotDotToneId } from './bot-avatars'
 export { createImeGuard, installGlobalImeTracker, isDirectImeEvent, isImeEvent, type ImeGuard, type ImeKeyboardEventLike, type ImeTargetLike } from './ime'
+export { ContextMenu, computeContextMenuPosition, normalizeContextMenuItems, type ContextMenuAnchor, type ContextMenuEntry, type ContextMenuProps } from './ContextMenu'
 
 const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(' ')
 export { cx }
@@ -86,11 +90,11 @@ export function Segmented<T extends string>({ value, options, onChange, label }:
     </div>
   )
 }
-export function Switch({ checked, onChange, label }: { checked: boolean; onChange: (v: boolean) => void; label: string }) {
-  return <button type="button" className="switch" role="switch" aria-checked={checked} aria-label={label} onClick={() => onChange(!checked)} />
+export function Switch({ checked, onChange, label, disabled }: { checked: boolean; onChange: (v: boolean) => void; label: string; disabled?: boolean }) {
+  return <button type="button" className="switch" role="switch" aria-checked={checked} aria-label={label} disabled={disabled} onClick={() => { if (disabled) return; triggerHaptic('light'); onChange(!checked) }} />
 }
 export function Check_({ checked, onChange, label }: { checked: boolean; onChange: () => void; label: string }) {
-  return <button className="check" role="checkbox" aria-checked={checked} aria-label={label} onClick={onChange}>{checked && <Check size={14} strokeWidth={3} aria-hidden />}</button>
+  return <button className="check" role="checkbox" aria-checked={checked} aria-label={label} onClick={() => { triggerHaptic('light'); onChange() }}>{checked && <Check size={14} strokeWidth={3} aria-hidden />}</button>
 }
 
 /* ---------- Progress / Skeleton / Empty ---------- */
@@ -194,21 +198,29 @@ export function Overlay({ open, onClose, title, headerActions, ariaLabel, childr
   useLockAndEsc(onClose, shown)
   useFocusTrap(ref, shown)
   const isPhone = useIsPhoneViewport()
-  if (!shown) return null
   const useSheet = phoneSheet && isPhone
+  const sheetDrag = useSheetDragToClose(shown && useSheet, onClose)
+  if (!shown) return null
   const desktopStyle = !useSheet
     ? wide
       ? { width: 'min(760px, calc(100vw - 32px))' }
       : compact
         ? { width: 'min(420px, calc(100vw - 32px))' }
         : undefined
-    : undefined
+    : sheetDrag.sheetStyle
   return createPortal(
     <>
       <div className={cx('scrim', scrimClassName)} onClick={onClose} />
       <div ref={ref} role="dialog" aria-modal="true" aria-label={typeof title === 'string' ? title : ariaLabel} tabIndex={-1} className={cx(useSheet ? 'sheet' : 'modal', title === undefined && 'is-headless', className)} style={desktopStyle}>
-        {useSheet && <div className="sheet-grip" />}
-        {title !== undefined && (
+        {useSheet && (
+          <div className="sheet-handle-zone" {...sheetDrag.handleProps}>
+            <div className="sheet-grip" />
+            {title !== undefined && (
+              <div className="sheet-head"><h3 className="grow clamp-1">{title}</h3>{headerActions}<IconButton icon={X} label={t('common.close')} onClick={onClose} /></div>
+            )}
+          </div>
+        )}
+        {!useSheet && title !== undefined && (
           <div className="sheet-head"><h3 className="grow clamp-1">{title}</h3>{headerActions}<IconButton icon={X} label={t('common.close')} onClick={onClose} /></div>
         )}
         <div className="sheet-body">{children}</div>
@@ -217,13 +229,13 @@ export function Overlay({ open, onClose, title, headerActions, ariaLabel, childr
 }
 
 /** Confirm dialog for destructive actions: states the consequence in plain words. */
-export function ConfirmDialog({ open, title, body, confirmLabel, onConfirm, onClose, danger }: { open: boolean; title: string; body: string; confirmLabel: string; onConfirm: () => void; onClose: () => void; danger?: boolean }) {
+export function ConfirmDialog({ open, title, body, confirmLabel, cancelLabel, onConfirm, onClose, danger }: { open: boolean; title: string; body: string; confirmLabel: string; cancelLabel?: string; onConfirm: () => void; onClose: () => void; danger?: boolean }) {
   const t = useT()
   return (
     <Overlay open={open} onClose={onClose} title={title} compact>
       <p className="confirm-body">{body}</p>
       <div className="confirm-actions">
-        <Button variant="ghost" onClick={onClose}>{t('common.cancel')}</Button>
+        <Button variant="ghost" onClick={onClose}>{cancelLabel ?? t('common.cancel')}</Button>
         <Button variant={danger ? 'danger' : 'primary'} data-autofocus onClick={() => { onConfirm(); onClose() }}>{confirmLabel}</Button>
       </div>
     </Overlay>
@@ -253,6 +265,8 @@ export function Toasts({ items, onDismiss }: { items: { id: number; text: string
 }
 export * from './QrCode'
 export * from './ScanCode'
+export * from './SecretInput'
+export * from './useLongPress'
 export {
   AutoGrowTextarea,
   DateField,

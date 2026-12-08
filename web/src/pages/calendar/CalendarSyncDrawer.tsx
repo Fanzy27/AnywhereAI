@@ -3,13 +3,13 @@
  * Rendered inside Calendar (`side.kind === 'sync'`) and never fakes syncs in demo/offline mode.
  */
 import { useEffect, useId, useState } from 'react'
-import { CloudOff } from 'lucide-react'
+import { CloudOff, Pencil } from 'lucide-react'
 import { AlertTriangle, CalendarDays, Globe, RefreshCw, Trash2 } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isApiError, type ApiError } from '../../lib/api/client'
 import { relTime } from '../../lib/format'
-import { BrandIcon, Button, Card, ConfirmDialog, Dot, EmptyState, IconButton, Segmented, SelectField, Switch, cx } from '../../ui'
+import { BrandIcon, Button, Card, ConfirmDialog, Dot, EmptyState, IconButton, SecretInput, Segmented, SelectField, Switch, cx } from '../../ui'
 import { docSync } from '../../features/live/docSync'
 import { errText } from '../../features/live/errors'
 import { sourcesApi, type InfoSource } from '../../lib/api/sources'
@@ -19,8 +19,9 @@ import {
   type CalSyncStatus,
   type CalendarConnection,
   type CalendarSyncConflict,
+  type PatchCalendarConnectionInput,
 } from '../../lib/api/calendarSync'
-import { buildCalendarSyncCreatePayload, safeIsoFromMs } from './cal-utils'
+import { buildCalendarSyncCreatePayload, isValidCalUrl, normalizeSyncUrl, safeIsoFromMs } from './cal-utils'
 import { CalendarConflictCard } from './CalendarConflictCard'
 
 type ProviderTab = 'ics' | 'caldav' | 'feishu'
@@ -172,6 +173,83 @@ export function CalendarSyncDrawer({
     }
   }
 
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [editName, setEditName] = useState('')
+  const [editUrl, setEditUrl] = useState('')
+  const [editCalendarId, setEditCalendarId] = useState('')
+  const [editDirection, setEditDirection] = useState<CalSyncDirection>('bidirectional')
+  const [editPushLocal, setEditPushLocal] = useState(false)
+  const [editInterval, setEditInterval] = useState(900)
+  const [editReuseSourceId, setEditReuseSourceId] = useState('')
+  const [editUser, setEditUser] = useState('')
+  const [editSecret, setEditSecret] = useState('')
+  const [editAppId, setEditAppId] = useState('')
+  const [editSaving, setEditSaving] = useState(false)
+  const [editErr, setEditErr] = useState<string | null>(null)
+
+  const startEdit = (acc: CalendarConnection) => {
+    setEditingId(acc.id)
+    setEditName(acc.name)
+    setEditUrl(acc.url ?? '')
+    setEditCalendarId(acc.calendarId ?? '')
+    setEditDirection(acc.direction)
+    setEditPushLocal(Boolean(acc.pushNewLocalEvents))
+    setEditInterval(acc.pollIntervalSec)
+    setEditReuseSourceId(acc.sourceId ?? '')
+    setEditUser('')
+    setEditSecret('')
+    setEditAppId('')
+    setEditErr(null)
+  }
+
+  const saveEdit = async (acc: CalendarConnection): Promise<void> => {
+    const cleanName = editName.trim()
+    if (!cleanName) { setEditErr(t('calendar.sync.errName')); return }
+    const patch: PatchCalendarConnectionInput = {
+      name: cleanName,
+      pollIntervalSec: editInterval,
+      ...(acc.provider !== 'ics' ? { direction: editDirection, pushNewLocalEvents: editPushLocal } : {}),
+    }
+    if (acc.provider === 'ics' || acc.provider === 'caldav') {
+      const normalized = normalizeSyncUrl(editUrl)
+      if (!isValidCalUrl(normalized)) { setEditErr(t('calendar.sync.errUrl')); return }
+      patch.url = normalized
+      if (acc.provider === 'ics' && editSecret.trim()) {
+        patch.credentials = { bearerToken: editSecret.trim() }
+      } else if (acc.provider === 'caldav' && (editUser.trim() || editSecret.trim())) {
+        patch.credentials = {
+          ...(editUser.trim() ? { username: editUser.trim() } : {}),
+          ...(editSecret.trim() ? { password: editSecret.trim() } : {}),
+        }
+      }
+    } else if (acc.provider === 'feishu' || acc.provider === 'lark') {
+      patch.calendarId = editCalendarId.trim() || null
+      if (editReuseSourceId) {
+        patch.sourceId = editReuseSourceId
+      } else if (acc.sourceId && !editReuseSourceId) {
+        patch.sourceId = null
+      }
+      if (!editReuseSourceId && (editAppId.trim() || editSecret.trim())) {
+        patch.credentials = {
+          ...(editAppId.trim() ? { appId: editAppId.trim() } : {}),
+          ...(editSecret.trim() ? { appSecret: editSecret.trim() } : {}),
+        }
+      }
+    }
+    setEditSaving(true)
+    setEditErr(null)
+    try {
+      await calendarSyncApi.patchConnection(acc.id, patch)
+      await onRefresh()
+      setEditingId(null)
+      toast(t('calendar.sync.editSaved'), { tone: 'ok' })
+    } catch (e) {
+      setEditErr(errText(t, isApiError(e) ? e.code : 'E_NETWORK'))
+    } finally {
+      setEditSaving(false)
+    }
+  }
+
   const confirmDelete = async (): Promise<void> => {
     const target = deleteTarget
     if (!target) return
@@ -259,11 +337,131 @@ export function CalendarSyncDrawer({
               )}
 
               <div className="row between gap-2">
-                <Button size="sm" variant="secondary" icon={RefreshCw} disabled={busy || acc.paused} onClick={() => void runSync(acc)}>
-                  {busy ? t('calendar.sync.syncing') : t('calendar.sync.now')}
-                </Button>
+                <div className="row gap-2">
+                  <Button size="sm" variant="secondary" icon={RefreshCw} disabled={busy || acc.paused} onClick={() => void runSync(acc)}>
+                    {busy ? t('calendar.sync.syncing') : t('calendar.sync.now')}
+                  </Button>
+                  <Button size="sm" variant="ghost" icon={Pencil} onClick={() => (editingId === acc.id ? setEditingId(null) : startEdit(acc))} data-testid={`cal-sync-edit-${acc.id}`}>
+                    {t('calendar.sync.edit')}
+                  </Button>
+                </div>
                 <IconButton icon={Trash2} label={t('calendar.sync.delete')} onClick={() => setDeleteTarget(acc)} />
               </div>
+
+              {editingId === acc.id && (
+                <form
+                  className="stack gap-2 cal-sync-edit-form"
+                  onSubmit={(e) => { e.preventDefault(); void saveEdit(acc) }}
+                  noValidate
+                >
+                  <div>
+                    <label className="field-label">{t('calendar.sync.name')}</label>
+                    <input className="input" value={editName} onChange={(e) => { setEditName(e.target.value); setEditErr(null) }} />
+                  </div>
+                  {(acc.provider === 'ics' || acc.provider === 'caldav') && (
+                    <div>
+                      <label className="field-label">{t('calendar.sync.url')}</label>
+                      <input type="url" className="input" value={editUrl} onChange={(e) => { setEditUrl(e.target.value); setEditErr(null) }} />
+                    </div>
+                  )}
+                  {acc.provider === 'ics' && (
+                    <div>
+                      <label className="field-label">{t('calendar.sync.bearer')}</label>
+                      <SecretInput value={editSecret} onChange={setEditSecret} hasSaved={acc.hasCredentials} placeholder={t('calendar.sync.keepCredsHint')} />
+                    </div>
+                  )}
+                  {acc.provider === 'caldav' && (
+                    <div className="cal-sync-pair">
+                      <div>
+                        <label className="field-label">{t('calendar.sync.username')}</label>
+                        <input className="input" value={editUser} onChange={(e) => setEditUser(e.target.value)} placeholder={t('calendar.sync.keepCredsHint')} />
+                      </div>
+                      <div>
+                        <label className="field-label">{t('calendar.sync.password')}</label>
+                        <SecretInput value={editSecret} onChange={setEditSecret} hasSaved={acc.hasCredentials} placeholder={t('calendar.sync.keepCredsHint')} />
+                      </div>
+                    </div>
+                  )}
+                  {(acc.provider === 'feishu' || acc.provider === 'lark') && (
+                    <>
+                      {feishuSources.length > 0 && (
+                        <div>
+                          <label className="field-label">{t('calendar.sync.reuseSource')}</label>
+                          <SelectField
+                            value={editReuseSourceId}
+                            ariaLabel={t('calendar.sync.reuseSource')}
+                            sheetTitle={t('calendar.sync.reuseSource')}
+                            options={[
+                              { value: '', label: t('calendar.sync.reuseNone') },
+                              ...feishuSources.map((s) => ({ value: s.id, label: s.name, hint: s.accountLabel || undefined })),
+                            ]}
+                            onChange={setEditReuseSourceId}
+                          />
+                        </div>
+                      )}
+                      {!editReuseSourceId && (
+                        <div className="cal-sync-pair">
+                          <div>
+                            <label className="field-label">{t('calendar.sync.appId')}</label>
+                            <input className="input" value={editAppId} onChange={(e) => setEditAppId(e.target.value)} placeholder={t('calendar.sync.keepCredsHint')} />
+                          </div>
+                          <div>
+                            <label className="field-label">{t('calendar.sync.appSecret')}</label>
+                            <SecretInput value={editSecret} onChange={setEditSecret} hasSaved={acc.hasCredentials} placeholder={t('calendar.sync.keepCredsHint')} />
+                          </div>
+                        </div>
+                      )}
+                      <div>
+                        <label className="field-label">{t('calendar.sync.calendarId')}</label>
+                        <input className="input" value={editCalendarId} onChange={(e) => setEditCalendarId(e.target.value)} />
+                      </div>
+                    </>
+                  )}
+                  <div className={cx(acc.provider === 'ics' ? '' : 'cal-sync-pair')}>
+                    {acc.provider !== 'ics' && (
+                      <div>
+                        <label className="field-label">{t('calendar.sync.dir.label')}</label>
+                        <SelectField
+                          value={editDirection}
+                          ariaLabel={t('calendar.sync.dir.label')}
+                          sheetTitle={t('calendar.sync.dir.label')}
+                          options={[
+                            { value: 'bidirectional', label: t('calendar.sync.dir.bidirectional') },
+                            { value: 'pull', label: t('calendar.sync.dir.pull') },
+                          ]}
+                          onChange={(v) => setEditDirection(v === 'pull' ? 'pull' : 'bidirectional')}
+                        />
+                      </div>
+                    )}
+                    <div>
+                      <label className="field-label">{t('calendar.sync.interval')}</label>
+                      <SelectField
+                        value={String(editInterval)}
+                        ariaLabel={t('calendar.sync.interval')}
+                        sheetTitle={t('calendar.sync.interval')}
+                        options={[
+                          { value: '300', label: t('calendar.sync.interval.5m') },
+                          { value: '900', label: t('calendar.sync.interval.15m') },
+                          { value: '1800', label: t('calendar.sync.interval.30m') },
+                          { value: '3600', label: t('calendar.sync.interval.1h') },
+                        ]}
+                        onChange={(v) => setEditInterval(Number(v) || 900)}
+                      />
+                    </div>
+                  </div>
+                  {acc.provider !== 'ics' && editDirection === 'bidirectional' && (
+                    <div className="row between gap-2">
+                      <span style={{ fontSize: 'var(--fs-xs)' }}>{t('calendar.sync.pushLocal')}</span>
+                      <Switch checked={editPushLocal} onChange={setEditPushLocal} label={t('calendar.sync.pushLocal')} />
+                    </div>
+                  )}
+                  {editErr && <div className="calendar-err" role="alert"><AlertTriangle size={14} aria-hidden /><span>{editErr}</span></div>}
+                  <div className="row gap-2">
+                    <Button type="submit" size="sm" variant="primary" disabled={editSaving}>{t('calendar.sync.editSave')}</Button>
+                    <Button type="button" size="sm" variant="ghost" onClick={() => setEditingId(null)}>{t('common.cancel')}</Button>
+                  </div>
+                </form>
+              )}
             </Card>
           )
         })}
@@ -311,13 +509,10 @@ export function CalendarSyncDrawer({
               </div>
               <div>
                 <label className="field-label" htmlFor={`${id}-ics-tok`}>{t('calendar.sync.bearer')}</label>
-                <input
+                <SecretInput
                   id={`${id}-ics-tok`}
-                  type="password"
-                  className="input"
                   value={bearerToken}
-                  onChange={(e) => setBearerToken(e.target.value)}
-                  autoComplete="off"
+                  onChange={setBearerToken}
                 />
               </div>
             </>
@@ -351,12 +546,10 @@ export function CalendarSyncDrawer({
                 </div>
                 <div>
                   <label className="field-label" htmlFor={`${id}-dav-pass`}>{t('calendar.sync.password')}</label>
-                  <input
+                  <SecretInput
                     id={`${id}-dav-pass`}
-                    type="password"
-                    className="input"
                     value={password}
-                    onChange={(e) => { setPassword(e.target.value); setFormErr(null) }}
+                    onChange={(v) => { setPassword(v); setFormErr(null) }}
                     autoComplete="new-password"
                   />
                 </div>
@@ -408,7 +601,7 @@ export function CalendarSyncDrawer({
                     </div>
                     <div>
                       <label className="field-label" htmlFor={`${id}-fs-appsec`}>{t('calendar.sync.appSecret')}</label>
-                      <input id={`${id}-fs-appsec`} type="password" className="input" value={appSecret} onChange={(e) => { setAppSecret(e.target.value); setFormErr(null) }} placeholder="••••••••" autoComplete="off" />
+                      <SecretInput id={`${id}-fs-appsec`} value={appSecret} onChange={(v) => { setAppSecret(v); setFormErr(null) }} placeholder="••••••••" />
                     </div>
                   </div>
                 </div>

@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { ArrowLeft, ArrowRight, type LucideIcon } from 'lucide-react'
 import { CalendarDays, ChevronLeft, Ellipsis, FileText, Inbox, MessageCircle, Search, Settings, Radio } from '../ui/icons'
-import { PAGES, useBreakpoint, useHistoryNav, type PageId } from '../lib/router'
+import { PAGES, useBreakpoint, useHistoryNav, type GoOptions, type PageId } from '../lib/router'
 import { prefetchPage } from '../lib/pagePreload'
 import { useStore } from '../lib/store'
 import { hubClient, useDemoMode, useLiveMode } from '../lib/api'
@@ -12,14 +12,19 @@ import { useWidgetSync } from '../lib/useWidgetSync'
 import { useDesktopPetSync } from '../lib/useDesktopPetSync'
 import { useT } from '../lib/i18n'
 import { AutoGrowTextarea, Badge, BrandIcon, Button, Kbd, Overlay, Toasts, createImeGuard, cx, isImeEvent, type ImeGuard } from '../ui'
-import { isFullscreen, kind, nativePlatform, onNativeCapture, onNativeKeyboard, onNativeNavigate, onNativeNotificationClick, scheduleReminders, setBadge, setStatusBarDark, type Reminder } from '../lib/native'
+import { isFullscreen, kind, nativePlatform, onNativeCapture, onNativeKeyboard, onNativeNavigate, onNativeNotificationClick, scheduleReminders, setActiveQuietHours, setBadge, setStatusBarDark, triggerHaptic, type Reminder } from '../lib/native'
+import { formatShortcut, isApplePlatform } from '../lib/platform'
+import { ShellNotificationProvider } from './ShellNotificationContext'
 import { DEFAULT_QUIET_CATEGORIES, detectLocalTimezone, normalizeQuietHours, shouldSilenceInQuietHours, type ProactivitySettingsView, type QuietHoursConfig } from '../pages/settings/quietHours'
 import { isWebPushSupported, syncExistingWebPushSubscription } from '../lib/webPush'
 import { NOW } from '../data/mock'
 import { CommandPalette } from '../features/command/CommandPalette'
 import { FeatureGuide } from '../features/guide/FeatureGuide'
+import { ShortcutsModal } from '../features/shortcuts/ShortcutsModal'
 import { useGuideState } from '../features/guide/guideModel'
 import { TopBarNotifications } from '../features/notifications/TopBarNotifications'
+import { GlobalConnectionBar } from '../features/live/GlobalConnectionBar'
+import { TopBarUpdateBadge } from '../features/update/TopBarUpdateBadge'
 import { useReminderCenter, type ReminderCenterController } from '../features/notifications/useReminderCenter'
 import { useDesktopTraySync } from '../features/notifications/useDesktopTraySync'
 import { useWindowBarHost, WindowBarProvider } from './WindowBar'
@@ -29,8 +34,30 @@ import { computeNativeKeyboardViewport, phoneBackOf, phoneHasLargeTitle, phoneIm
 
 export type NavGroup = 'core' | 'library' | 'system'
 
-const isApplePlatform = (): boolean =>
-  typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
+/** Scroll the currently active mobile page's primary scrollable area smoothly back to top. */
+export function scrollActivePhonePageToTop(): boolean {
+  if (typeof document === 'undefined') return false
+  const slot = document.querySelector<HTMLElement>('.page-slot[data-active="on"]')
+  if (!slot) return false
+  const candidates: HTMLElement[] = [
+    slot,
+    ...Array.from(slot.querySelectorAll<HTMLElement>('.scroll-y, .docs-center, .ph-chat-list, .mob-inbox-list, .wb-page')),
+  ]
+  let scrolled = false
+  for (const el of candidates) {
+    if (el.scrollTop > 2) {
+      el.scrollTo({ top: 0, behavior: 'smooth' })
+      scrolled = true
+    }
+  }
+  return scrolled
+}
+
+/** Determine whether a double-click on the desktop title strip hit empty draggable space (Linux maximize). */
+export function isStripEmptyDoubleClickTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false
+  return !target.closest('button, a, input, textarea, select, [role="button"], [role="tab"], [role="menuitem"], .no-drag')
+}
 
 const SAFE_SW_NAVIGATE_HASH_RE = /^#\/(?!\/)[^\s\x00-\x1f\x7f\\]{0,480}$/
 export function sanitizeSwNavigateHash(raw: unknown): string | null {
@@ -90,7 +117,7 @@ export const NAV: { id: PageId; icon: LucideIcon; primary: boolean; group: NavGr
 ]
 
 export function Shell({ page, param, go, onSelectPage, children, detail }: {
-  page: PageId; param?: string; go: (p: PageId, param?: string) => void; onSelectPage?: (p: PageId) => void
+  page: PageId; param?: string; go: (p: PageId, param?: string, opts?: GoOptions) => void; onSelectPage?: (p: PageId) => void
   children: ReactNode; detail?: ReactNode
 }) {
   const navGo = onSelectPage ?? go
@@ -112,8 +139,9 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   const pending = live ? livePending : demo ? inbox.length : 0
   const { events, todos, quietHours } = useStore()
   const [serverQuietCfg, setServerQuietCfg] = useState<QuietHoursConfig | null>(null)
+  // NOTIF-01: Pull server quiet-hours config on Desktop, Web, AND Mobile (not Capacitor-only).
   useEffect(() => {
-    if (!live || kind() !== 'capacitor') { setServerQuietCfg(null); return }
+    if (!live) { setServerQuietCfg(null); return }
     let cancelled = false
     const pull = () => {
       void hubClient.get<{ settings: ProactivitySettingsView | null }>('/api/v1/proactivity')
@@ -183,6 +211,7 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
       categories: DEFAULT_QUIET_CATEGORIES,
       onEnd: 'digest',
     }
+    setActiveQuietHours(quietCfg)
     const rem = buildScheduledReminders({
       events,
       todos,
@@ -231,24 +260,46 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
     }
   }, [])
 
+  const [shortcutsOpen, setShortcutsOpen] = useState(false)
+  useEffect(() => {
+    const onOpen = () => setShortcutsOpen(true)
+    window.addEventListener('anywhereai:open-shortcuts', onOpen)
+    return () => window.removeEventListener('anywhereai:open-shortcuts', onOpen)
+  }, [])
+
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
       if (isImeEvent(e)) return
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
+      const targetEl = e.target as HTMLElement | null
+      // SHELL-04: Never hijack keyboard input inside an integrated xterm terminal (Ctrl+K/Ctrl+J/etc.).
+      if (targetEl instanceof Element && targetEl.closest('.xterm')) return
+      const apple = isApplePlatform()
+      const primaryMod = apple ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey)
+      if (primaryMod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setCaptureOpen(false)
+        setShortcutsOpen(false)
         setCommandOpen(!commandOpenRef.current)
         return
       }
-      const tag = (e.target as HTMLElement)?.tagName
-      const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement)?.isContentEditable
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'j') {
+      if (primaryMod && !e.altKey && !e.shiftKey && e.key === '/') {
         e.preventDefault()
         setCommandOpen(false)
+        setCaptureOpen(false)
+        setShortcutsOpen((v) => !v)
+        return
+      }
+      const tag = targetEl?.tagName
+      const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(targetEl?.isContentEditable)
+      if (primaryMod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'j') {
+        e.preventDefault()
+        setCommandOpen(false)
+        setShortcutsOpen(false)
         setCaptureOpen(true)
       } else if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        // A sheet owns the keyboard while it is open: don't switch pages underneath it.
-        if (document.querySelector('[role="dialog"]')) return
+        // SHELL-04: Any open overlay, menu, sheet, or mobile pushed layer owns the keyboard — don't switch pages underneath it.
+        if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], .ctx-menu, .sheet, .mob-inbox-sheet, .ph-push')) return
+        if (e.key === '?') { e.preventDefault(); setShortcutsOpen((v) => !v); return }
         const idx = Number(e.key); if (idx >= 1 && idx <= 4) navGo(PAGES[idx - 1])
         if (e.key === 'c') { e.preventDefault(); setCaptureOpen(true) }
       }
@@ -269,9 +320,14 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   }, [inboxBadge.n, inboxBadge.tone])
 
   // All pages share the chrome; only the active page can fill its fixed control slots.
-  const shortcutHint = isApplePlatform() ? '⌘K' : 'Ctrl+K'
+  const shortcutHint = formatShortcut('Mod+K')
   const sidebarScope = sidebarScopeForPage(page, bp === 'desktop')
   const sidebarCollapsed = useSidebarCollapsed(sidebarScope)
+  useEffect(() => {
+    const onToggle = () => toggleSidebarCollapsed(sidebarScope)
+    window.addEventListener('anywhereai:toggle-sidebar', onToggle)
+    return () => window.removeEventListener('anywhereai:toggle-sidebar', onToggle)
+  }, [sidebarScope])
   const railCollapsed = sidebarScope === 'rail' && sidebarCollapsed
   const strip = (
     <TopStrip
@@ -293,19 +349,39 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   const keyboard = usePhoneKeyboard(bp === 'phone')
   const { mobileLayoutStyle } = usePrefs()
   const directPushed = usePhoneDirectPushed()
+  const notifCtxValue = useMemo(() => ({
+    center: reminderCenter,
+    go,
+    externalOverlayOpen: commandOpen || captureOpen || guideOpen,
+  }), [reminderCenter, go, commandOpen, captureOpen, guideOpen])
+
   if (bp === 'phone') {
     const immersive = phoneImmersive(page, param, { layout: mobileLayoutStyle, directPushed })
     const ownBar = !immersive && phoneOwnBar(page, param, { layout: mobileLayoutStyle })
     const directChatRoot = page === 'chat' && mobileLayoutStyle === 'direct' && !immersive
     const tab = phoneTabOf(page, mobileLayoutStyle)
     const primaryTabs = phoneTabsFor(mobileLayoutStyle)
+    const handlePhoneTabTap = (targetId: PageId, isActiveTab: boolean) => {
+      triggerHaptic('light')
+      if (isActiveTab) {
+        if (param || (targetId === 'settings' && page !== 'settings')) {
+          go(targetId)
+          return
+        }
+        scrollActivePhonePageToTop()
+        return
+      }
+      navGo(targetId)
+    }
     return (
+      <ShellNotificationProvider value={notifCtxValue}>
       <WindowBarProvider value={windowBar.value}><div className={cx('app app-phone', page === 'chat' && 'app-chat', immersive && 'is-immersive', ownBar && 'has-own-bar', directChatRoot && 'is-direct-chat', keyboard && 'kb-open')} data-page={page} data-mobile-layout={mobileLayoutStyle}>
         {!immersive && !ownBar ? (
           <PhoneTopBar
             page={page}
             param={param}
             go={go}
+            onOpenCommand={() => setCommandOpen(true)}
             refs={windowBar.refs}
             reminderCenter={reminderCenter}
             externalOverlayOpen={commandOpen || captureOpen || guideOpen}
@@ -321,18 +397,21 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
             floatingOnly
           />
         )}
+        <GlobalConnectionBar go={go} />
         <main className="main" id="main">{children}</main>
         {!immersive && <nav className="tabbar" aria-label={t('shell.nav')}>
-          {primaryTabs.map((id) => { const n = NAV.find((x) => x.id === id); if (!n) return null; const b = badgeOf(id); return <TabItem key={id} n={n} active={tab === id} go={navGo} label={t(phoneTabLabelKey(id))} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
-          {(() => { const b = badgeOf('settings'); return <TabItem n={MORE_TAB} active={tab === 'more'} go={() => navGo('settings')} label={t('nav.more')} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })()}
+          {primaryTabs.map((id) => { const n = NAV.find((x) => x.id === id); if (!n) return null; const b = badgeOf(id); const isAct = tab === id; return <TabItem key={id} n={n} active={isAct} go={() => handlePhoneTabTap(id, isAct)} label={t(phoneTabLabelKey(id))} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
+          {(() => { const b = badgeOf('settings'); const isAct = tab === 'more'; return <TabItem n={MORE_TAB} active={isAct} go={() => handlePhoneTabTap('settings', isAct)} label={t('nav.more')} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })()}
         </nav>}
-        <Overlays page={page} go={go} />
+        <Overlays page={page} go={go} shortcutsOpen={shortcutsOpen} onCloseShortcuts={() => setShortcutsOpen(false)} />
         <Toasts items={toasts} onDismiss={dismissToast} />
       </div></WindowBarProvider>
+      </ShellNotificationProvider>
     )
   }
 
   return (
+    <ShellNotificationProvider value={notifCtxValue}>
     <WindowBarProvider value={windowBar.value}><div className={cx('app app-compact', bp === 'desktop' && 'app-desktop', page === 'chat' && 'app-chat', railCollapsed && 'is-rail-collapsed')} data-page={page}>
       {strip}
       <aside className="sidebar" aria-label={t('shell.nav')}>
@@ -351,14 +430,16 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
         </nav>
       </aside>
       <div className="content">
+        <GlobalConnectionBar go={go} />
         <div className="body">
           <main className="main" id="main">{children}</main>
           {detail}
         </div>
       </div>
-      <Overlays page={page} go={go} />
+      <Overlays page={page} go={go} shortcutsOpen={shortcutsOpen} onCloseShortcuts={() => setShortcutsOpen(false)} />
       <Toasts items={toasts} onDismiss={dismissToast} />
     </div></WindowBarProvider>
+    </ShellNotificationProvider>
   )
 }
 
@@ -421,9 +502,9 @@ function TopStrip({
   const t = useT()
   const historyNav = useHistoryNav()
   const onDblClick = (e: React.MouseEvent) => {
-    // Only the empty strip background (not a button/input) maximises. macOS + Windows already do this natively for a
-    // drag region; asking again would cancel itself out, so we only nudge Linux.
-    if (e.target !== e.currentTarget) return
+    // Only empty draggable strip space (not interactive controls) maximises. macOS + Windows handle this natively;
+    // Linux gets an IPC nudge. Check closest interactive ancestor because strip-left/center/actions span the bar width.
+    if (!isStripEmptyDoubleClickTarget(e.target)) return
     if (window.aaNative?.platform === 'linux') window.aaNative.toggleMaximize?.()
   }
   return (
@@ -487,6 +568,12 @@ function TopStrip({
       <div className="strip-actions" role="group" aria-label={t('shell.pageActions')}>
         <div className="strip-slot strip-tools" ref={refs.tools} />
         <div className="strip-slot strip-primary" ref={refs.primary} />
+        {!phone && (
+          <TopBarUpdateBadge
+            panelWidth={panelWidth}
+            externalOverlayOpen={externalOverlayOpen}
+          />
+        )}
         {!phone && (
           <TopBarNotifications
             center={reminderCenter}
@@ -586,10 +673,11 @@ function usePhoneKeyboard(enabled: boolean): boolean {
  * button; a page can replace the title or put its own controls in the navigation / primary slots.
  */
 const MORE_TAB = { id: 'settings' as PageId, icon: Ellipsis, primary: false, group: 'system' as NavGroup }
-function PhoneTopBar({ page, param, go, refs, reminderCenter, externalOverlayOpen, suppressArrival = false }: {
+function PhoneTopBar({ page, param, go, onOpenCommand, refs, reminderCenter, externalOverlayOpen, suppressArrival = false }: {
   page: PageId
   param?: string
   go: (p: PageId, param?: string) => void
+  onOpenCommand: () => void
   refs: ReturnType<typeof useWindowBarHost>['refs']
   reminderCenter: ReminderCenterController
   externalOverlayOpen: boolean
@@ -622,6 +710,20 @@ function PhoneTopBar({ page, param, go, refs, reminderCenter, externalOverlayOpe
       <div className="phone-bar-side is-end" role="group" aria-label={t('shell.pageActions')}>
         <div className="strip-slot strip-tools" ref={refs.tools} />
         <div className="strip-slot strip-primary" ref={refs.primary} />
+        <button
+          type="button"
+          className="strip-action ph-top-util-btn"
+          data-testid="phone-topbar-search-btn"
+          aria-label={t('shell.search')}
+          onClick={onOpenCommand}
+        >
+          <Search size={16} strokeWidth={1.9} aria-hidden />
+        </button>
+        <TopBarUpdateBadge
+          panelWidth={0}
+          phone
+          externalOverlayOpen={externalOverlayOpen}
+        />
         <TopBarNotifications
           center={reminderCenter}
           go={go}
@@ -661,12 +763,13 @@ const TabItem = memo(function TabItem({ n, active, go, badgeN, badgeTone, badgeD
   )
 })
 
-function Overlays({ page, go }: { page: PageId; go: (p: PageId, param?: string) => void }) {
+function Overlays({ page, go, shortcutsOpen, onCloseShortcuts }: { page: PageId; go: (p: PageId, param?: string, opts?: GoOptions) => void; shortcutsOpen: boolean; onCloseShortcuts: () => void }) {
   return (
     <>
       <CaptureSheet />
       <CommandPalette go={go} />
       <FeatureGuide page={page} go={go} />
+      <ShortcutsModal open={shortcutsOpen} onClose={onCloseShortcuts} />
     </>
   )
 }
@@ -692,7 +795,7 @@ function CaptureSheet() {
     }
   }, [captureOpen])
   const hints = parseHint(text, t)
-  const submitShortcut = isApplePlatform() ? '⌘↵' : 'Ctrl+↵'
+  const submitShortcut = formatShortcut('Mod+Enter')
   const submit = () => {
     if (!text.trim()) return
     if (!live && !demo) {

@@ -128,7 +128,7 @@ test('Phase 1 Shell NAV removes standalone calendar, maps shortcuts 1-4 cleanly,
   assert.match(appSrc, /go\('today', undefined, \{ replace: true \}\)/)
 })
 
-test('Today merges Calendar via desktop/tablet Focus|Calendar switcher, lazy-loads Calendar, and removes desktop StarterChecklist', () => {
+test('Today merges Todo Board & Calendar via desktop/tablet Focus|Board|Calendar switcher, lazy-loads Calendar, and restores dismissible desktop StarterChecklist (TODAY-01)', () => {
   const todaySrc = readSrc('src/pages/today/index.tsx')
   const todayCss = readSrc('src/pages/today/today.css')
 
@@ -136,19 +136,20 @@ test('Today merges Calendar via desktop/tablet Focus|Calendar switcher, lazy-loa
   assert.match(todaySrc, /const EmbeddedCalendar = lazy\(\(\) => import\('\.\.\/calendar'\)\)/)
   assert.match(todaySrc, /<Suspense[\s\S]*<EmbeddedCalendar param=\{calendarParam\} go=\{go\} \/>/)
 
-  // Desktop switcher offers focus & calendar tabs
+  // Desktop switcher offers focus, board & calendar tabs
   assert.match(todaySrc, /data-testid="today-view-switcher"/)
   assert.match(todaySrc, /data-testid="today-view-focus"[\s\S]*t\('today\.view\.focus'\)/)
+  assert.match(todaySrc, /data-testid="today-view-board"[\s\S]*t\('today\.view\.board'\)/)
   assert.match(todaySrc, /data-testid="today-view-calendar"[\s\S]*t\('today\.view\.calendar'\)/)
 
   // Desktop openCal / go('calendar') switches to inline Calendar tab
   assert.match(todaySrc, /if \(targetPage === 'calendar'\) \{[\s\S]*setDesktopView\('calendar'\)/)
 
-  // Desktop Today no longer renders StarterChecklist (only phone branch may keep it)
+  // Batch 3 (TODAY-01): Desktop Focus restores dismissible StarterChecklist
   const desktopSplitIdx = todaySrc.indexOf('// ---- Desktop / Tablet layout')
   assert.ok(desktopSplitIdx > 0)
   const desktopSection = todaySrc.slice(desktopSplitIdx)
-  assert.equal(desktopSection.includes('<StarterChecklist'), false, 'desktop Today must not render StarterChecklist')
+  assert.equal(desktopSection.includes('<StarterChecklist'), true, 'desktop Today restores dismissible StarterChecklist (TODAY-01)')
 
   // CSS defines switcher and embedded calendar layout rules
   assert.match(todayCss, /\.wb-view-seg\b/)

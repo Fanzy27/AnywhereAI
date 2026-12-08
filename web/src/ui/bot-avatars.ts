@@ -119,10 +119,17 @@ function writeStored(map: StoredMap): void {
   } catch { /* ignore quota / private-mode errors */ }
 }
 
-/** Persist a user's chosen Quiet Cat Clan avatar under an agent id and/or bot name. */
-export function saveBotAvatar(keys: { id?: string | null; name?: string | null }, spec: BotAvatarSpec): void {
+/** Persist a user's chosen Quiet Cat Clan avatar under full id, bare wire id, and/or bot name. */
+export function saveBotAvatar(keys: { id?: string | null; botId?: string | null; name?: string | null }, spec: BotAvatarSpec): void {
   const map = readStored()
-  if (keys.id) map[`id:${keys.id}`] = spec
+  if (keys.id) {
+    map[`id:${keys.id}`] = spec
+    const colon = keys.id.indexOf(':')
+    if (colon > 0 && colon < keys.id.length - 1) {
+      map[`id:${keys.id.slice(colon + 1)}`] = spec
+    }
+  }
+  if (keys.botId) map[`id:${keys.botId}`] = spec
   const normName = (keys.name ?? '').trim().toLowerCase()
   if (normName) map[`name:${normName}`] = spec
   writeStored(map)
@@ -202,29 +209,44 @@ export function isQuietCatAgent(agent?: Partial<Pick<Agent, 'id' | 'name' | 'kin
   return agent.kind === 'server-bot' || agent.kind === 'device-bot'
 }
 
+function toneFromColorHex(color?: string | null): BotDotToneId | undefined {
+  const c = (color ?? '').trim().toLowerCase()
+  if (!c) return undefined
+  const hit = BOT_DOT_TONES.find((t) => t.color.toLowerCase() === c || t.darkColor.toLowerCase() === c || t.id === c)
+  return hit?.id
+}
+
 /** Resolve the Quiet Cat Clan pose + Morandi dot tone for any AnywhereAI agent. */
-export function resolveBotAvatar(agent?: Partial<Pick<Agent, 'id' | 'name' | 'role' | 'kind'>>): BotAvatarSpec {
+export function resolveBotAvatar(agent?: Partial<Pick<Agent, 'id' | 'botId' | 'color' | 'name' | 'role' | 'kind'>>): BotAvatarSpec {
   if (!agent || agent.kind === 'super' || /^anywhere$/i.test((agent.name ?? '').trim())) {
     return { pose: 'chief', tone: 'terra' }
   }
   const stored = readStored()
-  if (agent.id && stored[`id:${agent.id}`]) return stored[`id:${agent.id}`]
+  const serverTone = toneFromColorHex(agent.color)
+  const bareId = agent.botId
+    ?? (agent.id && agent.id.includes(':') ? agent.id.slice(agent.id.indexOf(':') + 1) : undefined)
+  const hit = (agent.id ? stored[`id:${agent.id}`] : undefined)
+    ?? (bareId ? stored[`id:${bareId}`] : undefined)
+    ?? ((agent.name ?? '').trim() ? stored[`name:${(agent.name ?? '').trim().toLowerCase()}`] : undefined)
+  if (hit) {
+    return serverTone && hit.tone !== serverTone ? { pose: hit.pose, tone: serverTone } : hit
+  }
   const normName = (agent.name ?? '').trim().toLowerCase()
-  if (normName && stored[`name:${normName}`]) return stored[`name:${normName}`]
 
   const text = `${agent.name ?? ''} ${agent.role ?? ''}`.trim()
   for (const [re, pose, tone] of ROLE_HINTS) {
     if (re.test(text)) {
       // Mix the tone deterministically by id if multiple bots match the same role keyword.
-      const idHash = agent.id ? hashStr(agent.id) : 0
+      const idHash = agent.id ? hashStr(bareId ?? agent.id) : 0
       const isBuiltin = /^(信息源bot|简报bot|监控员|报告员|提取员|研究助理|sourcebot|briefingbot|monitor|reporter|extractor|research aide)$/i.test((agent.name ?? '').trim())
-      return isBuiltin ? { pose, tone } : { pose, tone: AUTO_BOT_TONES[(AUTO_BOT_TONES.indexOf(tone) + (idHash % 3)) % AUTO_BOT_TONES.length] }
+      const resolvedTone = serverTone ?? (isBuiltin ? tone : AUTO_BOT_TONES[(AUTO_BOT_TONES.indexOf(tone) + (idHash % 3)) % AUTO_BOT_TONES.length])
+      return { pose, tone: resolvedTone }
     }
   }
-  const seed = hashStr(`${agent.id ?? ''}:${normName}`)
+  const seed = hashStr(`${bareId ?? agent.id ?? ''}:${normName}`)
   return {
     pose: BOT_USER_POSE_IDS[seed % BOT_USER_POSE_IDS.length],
-    tone: AUTO_BOT_TONES[(seed >> 4) % AUTO_BOT_TONES.length],
+    tone: serverTone ?? AUTO_BOT_TONES[(seed >> 4) % AUTO_BOT_TONES.length],
   }
 }
 

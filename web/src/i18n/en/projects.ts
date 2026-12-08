@@ -231,4 +231,8 @@ export default {
   "projects.sidebar.directNew": "+ Direct",
   "projects.sidebar.emptyTemp": "No direct or temporary sessions yet",
   "projects.sidebar.emptyProjects": "No projects yet — click + above to create one",
+  "projects.modal.rootPathChangedHint": "Changing the working directory re-matches local sessions under the new path while keeping manually assigned sessions intact.",
+  "projects.modal.restoredToast": "Restored project \"{name}\"",
+  "projects.archived.heading": "Archived projects ({n})",
+  "projects.archived.restore": "Restore project",
 } as Record<string, string>

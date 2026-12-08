@@ -1,11 +1,14 @@
 // Aggregated All Todos panel rendered in `inbox/tasks` so users see both loose tasks and project todos with interactive filters.
-import { Fragment, useMemo, useState } from 'react'
-import { Briefcase, FileText, ListChecks, RotateCcw, Search } from 'lucide-react'
+import { Fragment, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { Briefcase, Columns3, FileText, ListChecks, MoreHorizontal, Plus, RotateCcw, Search } from 'lucide-react'
 import type { TodoItem } from '../../data/types'
 import { ymd } from '../../lib/clock'
 import { useT } from '../../lib/i18n'
+import { useStore } from '../../lib/store'
+import { isImeEvent } from '../../ui/ime'
 import { TodoSessionChip } from '../../features/todo-launch/TodoSessionChip'
-import { Button, Check_, SelectField, cx } from '../../ui'
+import { buildTodoContextMenu } from '../../features/todo-launch/todoContextMenu'
+import { Button, Check_, ContextMenu, SelectField, cx, useListLongPress, type ContextMenuAnchor } from '../../ui'
 import { AiMark } from '../../ui/icons'
 import { Inline, type MdCtx } from './markdown'
 import {
@@ -17,18 +20,68 @@ import {
   type TodoStatusFilter,
 } from './allTodosModel'
 
+const ALL_TODOS_FILTER_KEY = 'aa_docs_all_todos_filter_v1'
+
+function loadAllTodosFilter(): AllTodosFilter {
+  try {
+    const raw = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(ALL_TODOS_FILTER_KEY) : null
+    if (!raw) return DEFAULT_ALL_TODOS_FILTER
+    const p = JSON.parse(raw) as Partial<AllTodosFilter>
+    return {
+      query: typeof p.query === 'string' ? p.query : '',
+      status: p.status === 'open' || p.status === 'done' || p.status === 'all' ? p.status : 'open',
+      project: typeof p.project === 'string' && p.project ? p.project : 'all',
+      due: p.due === 'all' || p.due === 'today' || p.due === 'week' || p.due === 'overdue' || p.due === 'undated' ? p.due : 'all',
+    }
+  } catch {
+    return DEFAULT_ALL_TODOS_FILTER
+  }
+}
+
 export function AllTodosPanel({
   todos,
   ctx,
   onToggle,
+  onOpenBoard,
 }: {
   todos: readonly TodoItem[]
   ctx: MdCtx
   onToggle: (id: string) => void
+  onOpenBoard?: () => void
 }) {
   const t = useT()
-  const [filter, setFilter] = useState<AllTodosFilter>(DEFAULT_ALL_TODOS_FILTER)
+  const { addTodo, updateTodo, deleteTodo, toast } = useStore()
+  const [filter, setFilter] = useState<AllTodosFilter>(loadAllTodosFilter)
+  const [draft, setDraft] = useState('')
+  const [draftDue, setDraftDue] = useState('')
+  const [todoCtx, setTodoCtx] = useState<{ todo: TodoItem; anchor: ContextMenuAnchor } | null>(null)
+  const todoLP = useListLongPress<TodoItem>((todo, info) => {
+    setTodoCtx({ todo, anchor: { kind: 'point', x: info.x, y: info.y } })
+  })
   const today = ymd(0)
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(ALL_TODOS_FILTER_KEY, JSON.stringify(filter))
+    } catch { /* ignore */ }
+  }, [filter])
+
+  const handleQuickAdd = (e: FormEvent) => {
+    e.preventDefault()
+    const text = draft.trim()
+    if (!text) return
+    const projOpt = filter.project !== 'all' && filter.project !== 'has_project' && filter.project !== 'no_project'
+      ? projects.find((p) => p.key === filter.project)
+      : undefined
+    addTodo({
+      text,
+      ...(draftDue ? { due: draftDue } : {}),
+      ...(projOpt ? { project: projOpt.label } : {}),
+    })
+    setDraft('')
+    setDraftDue('')
+    toast(t('home.todos.added'), { tone: 'ok' })
+  }
 
   const projects = useMemo(() => collectTodoProjects(todos), [todos])
   const list = useMemo(() => filterAllTodos(todos, filter, today), [todos, filter, today])
@@ -61,10 +114,42 @@ export function AllTodosPanel({
           <ListChecks size={13} aria-hidden />
           {t('docs.allTodos.title')}
         </span>
-        <span className="faint">
-          {t('docs.allTodos.count', { shown: list.length, open: totalOpen })}
-        </span>
+        <div className="row gap-2">
+          <span className="faint">
+            {t('docs.allTodos.count', { shown: list.length, open: totalOpen })}
+          </span>
+          {onOpenBoard && (
+            <Button size="sm" variant="ghost" icon={Columns3} onClick={onOpenBoard}>
+              {t('docs.allTodos.openBoard')}
+            </Button>
+          )}
+        </div>
       </div>
+
+      <form className="docs-all-todos-add" onSubmit={handleQuickAdd}>
+        <Plus size={14} className="faint" aria-hidden />
+        <input
+          type="text"
+          className="docs-all-todos-add-in"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && isImeEvent(e)) e.preventDefault()
+          }}
+          placeholder={t('todo.board.addPh')}
+          aria-label={t('todo.board.addPh')}
+        />
+        <input
+          type="date"
+          className="docs-all-todos-add-date"
+          value={draftDue}
+          onChange={(e) => setDraftDue(e.target.value)}
+          aria-label={t('todoDetail.due')}
+        />
+        <Button type="submit" size="sm" variant="primary" disabled={!draft.trim()}>
+          {t('home.todos.addBtn')}
+        </Button>
+      </form>
 
       <div className="docs-all-todos-filters">
         <div className="docs-all-todos-search">
@@ -145,12 +230,33 @@ export function AllTodosPanel({
             const hasActs = Boolean(ctx.onOpenTodoDetail || ctx.onStartTodo || ctx.onOpenTodoSession)
             const hasMeta = Boolean(projLabel || sourcePath || x.due || x.by === 'agent' || hasActs)
             const dueText = x.due ? (x.due.slice(0, 4) !== today.slice(0, 4) ? x.due : x.due.slice(5)) : undefined
+            const lp = todoLP.bind(x)
             return (
-              <li key={x.id} className="docs-todo-row">
+              <li
+                key={x.id}
+                className="docs-todo-row"
+                data-todo-id={x.id}
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setTodoCtx({ todo: x, anchor: { kind: 'point', x: e.clientX, y: e.clientY } })
+                }}
+                {...lp}
+              >
                 <Check_ checked={x.done} onChange={() => onToggle(x.id)} label={x.text} />
                 <div className="docs-todo-body">
                   <div className={cx('docs-todo-title', 'grow', x.done && 'docs-struck')}>
-                    <Inline text={x.text} ctx={ctx} />
+                    {ctx.onOpenTodoDetail ? (
+                      <button
+                        type="button"
+                        className="docs-todo-title-btn"
+                        onClick={() => ctx.onOpenTodoDetail!(x)}
+                      >
+                        <Inline text={x.text} ctx={ctx} />
+                      </button>
+                    ) : (
+                      <Inline text={x.text} ctx={ctx} />
+                    )}
                     {x.detailDoc && (
                       <> <button type="button" className="docs-wl docs-todo-link" onClick={() => ctx.open(x.detailDoc!)}>{t('todoDetail.detailLinkLabel')}</button></>
                     )}
@@ -215,6 +321,20 @@ export function AllTodosPanel({
                               className="docs-todo-chip"
                             />
                           )}
+                          <button
+                            type="button"
+                            className="docs-todo-detail-btn"
+                            data-testid={`docs-todo-more-${x.id}`}
+                            aria-label={`${x.text} · ${t('common.more')}`}
+                            title={t('common.more')}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              const r = e.currentTarget.getBoundingClientRect()
+                              setTodoCtx({ todo: x, anchor: { kind: 'rect', rect: { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height } } })
+                            }}
+                          >
+                            <MoreHorizontal size={13} aria-hidden />
+                          </button>
                         </span>
                       )}
                     </div>
@@ -225,6 +345,28 @@ export function AllTodosPanel({
           })}
         </ul>
       )}
+      <ContextMenu
+        open={Boolean(todoCtx)}
+        anchor={todoCtx?.anchor ?? null}
+        title={todoCtx?.todo.text}
+        testId="ctx-menu-todo"
+        ariaLabel={todoCtx?.todo.text}
+        items={todoCtx ? buildTodoContextMenu(todoCtx.todo, {
+          t,
+          onToggle: (item) => onToggle(item.id),
+          onEditDetail: ctx.onOpenTodoDetail,
+          onLaunch: ctx.onStartTodo,
+          onOpenSession: ctx.onOpenTodoSession,
+          onSetDue: (item, due) => {
+            updateTodo(item.id, { due })
+            toast(t(due ? 'todo.toast.dueUpdated' : 'todo.toast.dueCleared'), { tone: 'ok' })
+          },
+          onOpenDoc: ctx.open,
+          onDelete: (item) => deleteTodo(item.id),
+          onToast: toast,
+        }) : []}
+        onClose={() => setTodoCtx(null)}
+      />
     </section>
   )
 }

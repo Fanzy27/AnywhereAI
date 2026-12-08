@@ -7,12 +7,16 @@
  *   and syncs immediately to both local DSH and remote 7×24 Chief.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowRight, CloudDownload, Eye, EyeOff, GitBranch, Layers, Loader2, Star } from 'lucide-react'
+import { ArrowRight, Cloud, CloudDownload, GitBranch, Layers, Loader2, RotateCcw, Star } from 'lucide-react'
 import { Check, ChevronDown, Lock, Plus, Search, X } from '../../ui/icons'
 import { BrandIcon, type Brand } from '../../ui/brands'
-import { Button, Card, Pill, SelectField, cx } from '../../ui'
+import { Button, Card, Pill, SecretInput, SelectField, cx } from '../../ui'
+import type { SecretInputTestResult } from '../../ui/SecretInput'
 import { createImeGuard, isImeEvent } from '../../ui/ime'
+import type { PageProps } from '../../App'
 import { useT } from '../../lib/i18n'
+import { hubClient, useLiveMode } from '../../lib/api'
+import { isApiError } from '../../lib/api/client'
 import { notifyDesktopModelConfigured, setupValue, type GatewayModelEntry, type ModelInput } from '../../lib/setup'
 import { invalidateAllCatalogs } from '../../lib/api/catalog'
 import { errText } from '../../features/live/errors'
@@ -82,6 +86,21 @@ export interface ModelApiFormProps {
   onConfigured?: (info: { latencyMs: number; model: string; models: string[] }) => void | Promise<void>
   /** Called when initial status load detects an already-configured model. */
   onStatusLoaded?: (info: { configured: boolean; model: string; models: string[] }) => void
+  /** Optional navigator for offline fallback CTA on Web/Mobile. */
+  go?: PageProps['go']
+}
+
+interface HubChiefModelPublic {
+  configured: boolean
+  protocol: 'openai' | 'anthropic'
+  wireApi: 'anthropic-messages' | 'openai-responses' | 'openai-completions'
+  baseUrl: string | null
+  primaryModel: string | null
+  models: string[]
+  hasApiKey: boolean
+  apiKeyHint: string | null
+  updatedAt: number
+  chiefOnline: boolean
 }
 
 type ModelRow = { id: string; name?: string; source: 'gateway' | 'custom' }
@@ -96,16 +115,21 @@ export function ModelApiForm({
   disabled = false,
   onConfigured,
   onStatusLoaded,
+  go,
 }: ModelApiFormProps) {
   const t = useT()
   const bridge = window.aaSetup
+  const liveOn = useLiveMode()
+  const useRemoteHub = !bridge && liveOn
 
   const [protocol, setProtocol] = useState<ModelInput['protocol']>(() => (minimal ? GATEWAY_PRESETS[0].protocol : 'anthropic'))
   const [savedProtocol, setSavedProtocol] = useState<ModelInput['protocol'] | ''>('')
   const [url, setUrl] = useState(() => (minimal ? GATEWAY_PRESETS[0].url : ''))
   const [savedUrl, setSavedUrl] = useState('')
   const [key, setKey] = useState('')
-  const [showKey, setShowKey] = useState(false)
+  const [savedApiKeyHint, setSavedApiKeyHint] = useState<string | null>(null)
+  const [savedPrimaryModel, setSavedPrimaryModel] = useState('')
+  const [savedSelectedModels, setSavedSelectedModels] = useState<string[]>([])
   const [configured, setConfigured] = useState(false)
   const [editEndpoint, setEditEndpoint] = useState(false)
   const [moreOpen, setMoreOpen] = useState(false)
@@ -120,6 +144,8 @@ export function ModelApiForm({
 
   const [fetching, setFetching] = useState(false)
   const [fetchInfo, setFetchInfo] = useState<{ kind: 'idle' } | { kind: 'ok'; count: number } | { kind: 'fail'; reason: string }>({ kind: 'idle' })
+  const [testingKey, setTestingKey] = useState(false)
+  const [keyTestResult, setKeyTestResult] = useState<SecretInputTestResult | null>(null)
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<{ latencyMs: number; count: number; model: string } | null>(null)
   const [error, setError] = useState('')
@@ -162,28 +188,65 @@ export function ModelApiForm({
   }, [moreOpen])
 
   useEffect(() => {
-    if (!bridge) return
     let live = true
-    void setupValue(bridge.status()).then((s) => {
-      if (!live) return
-      if (s.model?.configured) {
-        const nextProto: ModelInput['protocol'] = s.model.protocol === 'openai' ? 'openai' : 'anthropic'
-        const savedModels = Array.isArray(s.model.models) && s.model.models.length ? s.model.models : [s.model.model]
-        setConfigured(true)
-        setProtocol(nextProto)
-        setSavedProtocol(nextProto)
-        setUrl(s.model.url)
-        setSavedUrl(s.model.url)
-        setPrimaryModel(s.model.model)
-        setSelected(savedModels.slice(0, MAX_ENABLED_MODELS))
-        setCustomModels(savedModels.slice(0, MAX_ENABLED_MODELS))
-        onStatusLoaded?.({ configured: true, model: s.model.model, models: savedModels })
-      } else {
-        onStatusLoaded?.({ configured: false, model: '', models: [] })
+    if (bridge) {
+      void setupValue(bridge.status()).then((s) => {
+        if (!live) return
+        if (s.model?.configured) {
+          const nextProto: ModelInput['protocol'] = s.model.protocol === 'openai' ? 'openai' : 'anthropic'
+          const savedModels = Array.isArray(s.model.models) && s.model.models.length ? s.model.models : [s.model.model]
+          const capped = savedModels.slice(0, MAX_ENABLED_MODELS)
+          setConfigured(true)
+          setProtocol(nextProto)
+          setSavedProtocol(nextProto)
+          setUrl(s.model.url)
+          setSavedUrl(s.model.url)
+          setPrimaryModel(s.model.model)
+          setSavedPrimaryModel(s.model.model)
+          setSelected(capped)
+          setSavedSelectedModels(capped)
+          setCustomModels(capped)
+          onStatusLoaded?.({ configured: true, model: s.model.model, models: savedModels })
+        } else {
+          onStatusLoaded?.({ configured: false, model: '', models: [] })
+        }
+      }).catch(() => undefined)
+      // Also fetch masked key hint from Hub if connected so users see `sk-...xxxx`.
+      if (liveOn) {
+        void hubClient.get<HubChiefModelPublic>('/api/v1/server/chief-model')
+          .then((cfg) => { if (live && cfg.apiKeyHint) setSavedApiKeyHint(cfg.apiKeyHint) })
+          .catch(() => undefined)
       }
-    }).catch(() => undefined)
+      return () => { live = false }
+    }
+    if (useRemoteHub) {
+      void hubClient.get<HubChiefModelPublic>('/api/v1/server/chief-model').then((cfg) => {
+        if (!live) return
+        if (cfg.configured && cfg.baseUrl && cfg.primaryModel) {
+          const nextProto: ModelInput['protocol'] = cfg.protocol === 'openai' ? 'openai' : 'anthropic'
+          const savedModels = Array.isArray(cfg.models) && cfg.models.length ? cfg.models : [cfg.primaryModel]
+          const capped = savedModels.slice(0, MAX_ENABLED_MODELS)
+          setConfigured(true)
+          setProtocol(nextProto)
+          setSavedProtocol(nextProto)
+          setUrl(cfg.baseUrl)
+          setSavedUrl(cfg.baseUrl)
+          setPrimaryModel(cfg.primaryModel)
+          setSavedPrimaryModel(cfg.primaryModel)
+          setSelected(capped)
+          setSavedSelectedModels(capped)
+          setCustomModels(capped)
+          setSavedApiKeyHint(cfg.apiKeyHint ?? null)
+          onStatusLoaded?.({ configured: true, model: cfg.primaryModel, models: savedModels })
+        } else {
+          setSavedApiKeyHint(cfg.apiKeyHint ?? null)
+          onStatusLoaded?.({ configured: false, model: '', models: [] })
+        }
+      }).catch(() => undefined)
+      return () => { live = false }
+    }
     return () => { live = false }
-  }, [bridge]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [bridge, liveOn, useRemoteHub]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const resetCatalog = () => {
     fetchSeqRef.current += 1
@@ -235,8 +298,10 @@ export function ModelApiForm({
   const hasKey = key.trim().length >= 8 || canReuseSavedKey
   const urlValid = isValidGatewayUrl(url)
 
+  const canListModels = Boolean(bridge?.listModels || useRemoteHub)
+
   const fetchGatewayModels = useCallback(async (force = false) => {
-    if (!bridge?.listModels) {
+    if (!canListModels) {
       if (force) setFetchInfo({ kind: 'fail', reason: errText(t, 'E_MODELS_UNSUPPORTED') })
       return
     }
@@ -253,11 +318,17 @@ export function ModelApiForm({
     setFetchInfo({ kind: 'idle' })
     setError('')
     try {
-      const r = await setupValue(bridge.listModels({
-        protocol,
-        url: cleanUrl,
-        ...(cleanKey ? { key: cleanKey } : {}),
-      }))
+      const r = bridge?.listModels
+        ? await setupValue(bridge.listModels({
+            protocol,
+            url: cleanUrl,
+            ...(cleanKey ? { key: cleanKey } : {}),
+          }))
+        : await hubClient.post<{ models: GatewayModelEntry[] }>('/api/v1/server/chief-model/models', {
+            protocol,
+            baseUrl: cleanUrl,
+            ...(cleanKey ? { apiKey: cleanKey } : {}),
+          }, { timeoutMs: 25_000 })
       if (seq !== fetchSeqRef.current) return
       setGatewayModels(r.models)
       setFetchInfo({ kind: 'ok', count: r.models.length })
@@ -280,21 +351,24 @@ export function ModelApiForm({
       setPrimaryModel(picked.primary)
     } catch (e) {
       if (seq !== fetchSeqRef.current) return
-      const code = e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_MODELS_UNSUPPORTED'
-      setFetchInfo({ kind: 'fail', reason: errText(t, code) })
+      const code = isApiError(e)
+        ? e.code
+        : (e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_MODELS_UNSUPPORTED')
+      const msg = isApiError(e) && e.message && code === 'E_MODEL_CONNECTION' ? e.message : errText(t, code)
+      setFetchInfo({ kind: 'fail', reason: msg })
     } finally {
       if (seq === fetchSeqRef.current) setFetching(false)
     }
-  }, [bridge, configured, key, protocol, savedProtocol, savedUrl, t, url])
+  }, [bridge, canListModels, configured, key, protocol, savedProtocol, savedUrl, t, url])
 
   // Auto-fetch supported models once URL + API key are available (or immediately on load for saved gateways).
   useEffect(() => {
-    if (!bridge?.listModels || !urlValid || !hasKey || busy) return
+    if (!canListModels || !urlValid || !hasKey || busy) return
     const timer = window.setTimeout(() => {
       void fetchGatewayModels(false)
     }, canReuseSavedKey && !key.trim() ? 80 : 450)
     return () => window.clearTimeout(timer)
-  }, [bridge, urlValid, hasKey, busy, canReuseSavedKey, protocol, url, key, fetchGatewayModels])
+  }, [canListModels, urlValid, hasKey, busy, canReuseSavedKey, protocol, url, key, fetchGatewayModels])
 
   // Only models fetched from the user's gateway or manually entered/saved by the user — never hardcoded presets.
   const catalog = useMemo<ModelRow[]>(() => {
@@ -386,8 +460,82 @@ export function ModelApiForm({
     setPrimaryModel('')
   }
 
+  const testKeyOnly = async () => {
+    if (testingKey || effectiveBusy || !urlValid || !hasKey) return
+    const cleanUrl = normGatewayUrl(url, protocol)
+    const cleanKey = key.trim()
+    const probeModel = primaryModel || selected[0] || parseCustomModelIds(customInput)[0] || catalog[0]?.id || ''
+    setTestingKey(true)
+    setKeyTestResult(null)
+    try {
+      const t0 = Date.now()
+      if (useRemoteHub) {
+        if (probeModel) {
+          const r = await hubClient.post<{ ok: true; latencyMs: number; wireApi: string }>('/api/v1/server/chief-model/test', {
+            protocol,
+            baseUrl: cleanUrl,
+            model: probeModel,
+            ...(cleanKey ? { apiKey: cleanKey } : {}),
+          }, { timeoutMs: 25_000 })
+          setKeyTestResult({ ok: true, message: t('settings.model.testOk', { ms: r.latencyMs }) })
+        } else {
+          const r = await hubClient.post<{ models: GatewayModelEntry[] }>('/api/v1/server/chief-model/models', {
+            protocol,
+            baseUrl: cleanUrl,
+            ...(cleanKey ? { apiKey: cleanKey } : {}),
+          }, { timeoutMs: 25_000 })
+          setGatewayModels(r.models)
+          setKeyTestResult({ ok: true, message: t('settings.model.testOk', { ms: Math.max(1, Date.now() - t0) }) })
+        }
+      } else if (bridge?.listModels) {
+        const r = await setupValue(bridge.listModels({
+          protocol,
+          url: cleanUrl,
+          ...(cleanKey ? { key: cleanKey } : {}),
+        }))
+        setGatewayModels(r.models)
+        setKeyTestResult({ ok: true, message: t('settings.model.testOk', { ms: Math.max(1, Date.now() - t0) }) })
+      }
+    } catch (e) {
+      const code = isApiError(e) ? e.code : (e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_MODEL_CONNECTION')
+      const msg = isApiError(e) && e.message ? e.message : errText(t, code)
+      setKeyTestResult({ ok: false, message: msg })
+    } finally {
+      setTestingKey(false)
+    }
+  }
+
+  const resetUnsaved = () => {
+    if (!configured) {
+      setKey('')
+      setCustomInput('')
+      setKeyTestResult(null)
+      setError('')
+      return
+    }
+    if (savedProtocol) setProtocol(savedProtocol)
+    setUrl(savedUrl)
+    setKey('')
+    setPrimaryModel(savedPrimaryModel)
+    setSelected(savedSelectedModels)
+    setCustomInput('')
+    setKeyTestResult(null)
+    setError('')
+    setResult(null)
+  }
+
+  const isDirty = useMemo(() => {
+    if (key.trim().length > 0 || customInput.trim().length > 0) return true
+    if (!configured) return false
+    if (savedProtocol && protocol !== savedProtocol) return true
+    if (savedUrl && !sameGatewayUrl(url, savedUrl, protocol)) return true
+    if (primaryModel !== savedPrimaryModel) return true
+    if (selected.length !== savedSelectedModels.length) return true
+    return selected.some((id, idx) => savedSelectedModels[idx] !== id)
+  }, [configured, customInput, key, primaryModel, protocol, savedPrimaryModel, savedProtocol, savedSelectedModels, savedUrl, selected, url])
+
   const saveAndTest = async () => {
-    if (!bridge) return
+    if (!bridge && !useRemoteHub) return
     const pendingCustom = parseCustomModelIds(customInput)
     let effectiveSelected = selected
     if (pendingCustom.length > 0) {
@@ -400,47 +548,99 @@ export function ModelApiForm({
     if (!activeDefault) { setError('E_NEED_MODEL'); return }
     const orderedModels = [activeDefault, ...effectiveSelected.filter((id) => id !== activeDefault)].slice(0, MAX_ENABLED_MODELS)
     const cleanUrl = normGatewayUrl(url, protocol)
-    setBusy(true); setError(''); setResult(null)
+    setBusy(true); setError(''); setResult(null); setKeyTestResult(null)
     try {
-      const r = await setupValue(bridge.configureModel({
-        protocol,
-        url: cleanUrl,
-        model: activeDefault,
-        models: orderedModels,
-        ...(key.trim() ? { key: key.trim() } : {}),
-      })) as { latencyMs: number; models?: string[]; wireApi?: string; url?: string; chiefSync?: { synced?: boolean; reason?: string; error?: string } }
-      const effectiveUrl = r.url || cleanUrl
-      const finalModels = Array.isArray(r.models) && r.models.length ? r.models : orderedModels
-      invalidateAllCatalogs()
-      setPrimaryModel(activeDefault)
-      setSelected(finalModels)
-      setConfigured(true)
-      setSavedProtocol(protocol)
-      setUrl(effectiveUrl)
-      setSavedUrl(effectiveUrl)
-      setKey('')
-      setResult({ latencyMs: r.latencyMs, count: finalModels.length, model: activeDefault })
-      if (r.chiefSync && r.chiefSync.synced === false && r.chiefSync.reason !== 'not_ready') {
-        const syncCode = typeof r.chiefSync.error === 'string' && /^E_[A-Z_]+$/.test(r.chiefSync.error)
-          ? r.chiefSync.error
-          : 'E_NETWORK'
-        setError(syncCode)
+      if (bridge) {
+        const r = await setupValue(bridge.configureModel({
+          protocol,
+          url: cleanUrl,
+          model: activeDefault,
+          models: orderedModels,
+          ...(key.trim() ? { key: key.trim() } : {}),
+        })) as { latencyMs: number; models?: string[]; wireApi?: string; url?: string; chiefSync?: { synced?: boolean; reason?: string; error?: string } }
+        const effectiveUrl = r.url || cleanUrl
+        const finalModels = Array.isArray(r.models) && r.models.length ? r.models : orderedModels
+        invalidateAllCatalogs()
+        setPrimaryModel(activeDefault)
+        setSavedPrimaryModel(activeDefault)
+        setSelected(finalModels)
+        setSavedSelectedModels(finalModels)
+        setConfigured(true)
+        setSavedProtocol(protocol)
+        setUrl(effectiveUrl)
+        setSavedUrl(effectiveUrl)
+        setKey('')
+        setResult({ latencyMs: r.latencyMs, count: finalModels.length, model: activeDefault })
+        if (r.chiefSync && r.chiefSync.synced === false && r.chiefSync.reason !== 'not_ready') {
+          const syncCode = typeof r.chiefSync.error === 'string' && /^E_[A-Z_]+$/.test(r.chiefSync.error)
+            ? r.chiefSync.error
+            : 'E_NETWORK'
+          setError(syncCode)
+        }
+        setPrefs({ providers: { ...getPrefs().providers, [protocol]: { url: effectiveUrl, keySet: true } } })
+        notifyDesktopModelConfigured({ configured: true, model: activeDefault, models: finalModels })
+        await onConfigured?.({ latencyMs: r.latencyMs, model: activeDefault, models: finalModels })
+      } else if (useRemoteHub) {
+        const verified = await hubClient.post<{ ok: true; latencyMs: number; wireApi: 'anthropic-messages' | 'openai-responses' | 'openai-completions'; effectiveUrl: string }>(
+          '/api/v1/server/chief-model/test',
+          {
+            protocol,
+            baseUrl: cleanUrl,
+            model: activeDefault,
+            ...(key.trim() ? { apiKey: key.trim() } : {}),
+          },
+          { timeoutMs: 25_000 },
+        )
+        const updated = await hubClient.put<HubChiefModelPublic>('/api/v1/server/chief-model', {
+          protocol,
+          wireApi: verified.wireApi,
+          baseUrl: verified.effectiveUrl || cleanUrl,
+          primaryModel: activeDefault,
+          models: orderedModels,
+          ...(key.trim() ? { apiKey: key.trim() } : {}),
+        }, { timeoutMs: 25_000 })
+        const effectiveUrl = updated.baseUrl || verified.effectiveUrl || cleanUrl
+        const finalModels = Array.isArray(updated.models) && updated.models.length ? updated.models : orderedModels
+        invalidateAllCatalogs()
+        setPrimaryModel(activeDefault)
+        setSavedPrimaryModel(activeDefault)
+        setSelected(finalModels)
+        setSavedSelectedModels(finalModels)
+        setConfigured(true)
+        setSavedProtocol(protocol)
+        setUrl(effectiveUrl)
+        setSavedUrl(effectiveUrl)
+        setSavedApiKeyHint(updated.apiKeyHint ?? savedApiKeyHint)
+        setKey('')
+        setResult({ latencyMs: verified.latencyMs, count: finalModels.length, model: activeDefault })
+        setPrefs({ providers: { ...getPrefs().providers, [protocol]: { url: effectiveUrl, keySet: true } } })
+        await onConfigured?.({ latencyMs: verified.latencyMs, model: activeDefault, models: finalModels })
       }
-      setPrefs({ providers: { ...getPrefs().providers, [protocol]: { url: effectiveUrl, keySet: true } } })
-      notifyDesktopModelConfigured({ configured: true, model: activeDefault, models: finalModels })
-      await onConfigured?.({ latencyMs: r.latencyMs, model: activeDefault, models: finalModels })
     } catch (e) {
-      setError(e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_MODEL_CONNECTION')
+      const code = isApiError(e)
+        ? e.code
+        : (e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_MODEL_CONNECTION')
+      setError(code)
     } finally {
       setBusy(false)
     }
   }
 
-  const canFetch = Boolean(bridge?.listModels && urlValid && hasKey && !fetching && !effectiveBusy)
-  const canSave = Boolean(bridge && urlValid && hasKey && (selected.length > 0 || parseCustomModelIds(customInput).length > 0) && !effectiveBusy)
+  const canFetch = Boolean(canListModels && urlValid && hasKey && !fetching && !effectiveBusy)
+  const canSave = Boolean((bridge || useRemoteHub) && urlValid && hasKey && (selected.length > 0 || parseCustomModelIds(customInput).length > 0) && !effectiveBusy)
   const urlPlaceholder = protocol === 'anthropic' ? 'https://api.anthropic.com' : 'https://api.openai.com/v1'
 
-  if (!bridge) return <p className="onb-notice">{t('first.model.web')}</p>
+  if (!bridge && !useRemoteHub) {
+    return (
+      <div className="settings-banner" data-testid="model-remote-offline">
+        <div className="grow stack gap-1">
+          <strong>{t('first.model.title')}</strong>
+          <p className="settings-hint">{t('settings.model.offlineHint')}</p>
+        </div>
+        {go && <Button size="sm" icon={Cloud} onClick={() => go('settings', 'server')}>{t('settings.notif.offline.action')}</Button>}
+      </div>
+    )
+  }
 
   if (minimal) {
     const featuredPresets = GATEWAY_PRESETS.filter((p) => FEATURED_PRESET_IDS.has(p.id))
@@ -448,7 +648,7 @@ export function ModelApiForm({
     const otherActive = !FEATURED_PRESET_IDS.has(activePresetId)
     const showEndpointRow = editEndpoint || activePresetId === 'custom'
     const shortUrl = shortEndpointLabel(url)
-    const showManualModelFallback = hasKey && urlValid && !fetching && catalog.length === 0 && (fetchInfo.kind !== 'idle' || !bridge.listModels)
+    const showManualModelFallback = hasKey && urlValid && !fetching && catalog.length === 0 && (fetchInfo.kind !== 'idle' || !canListModels)
 
     return (
       <div className="model-min-form">
@@ -540,56 +740,45 @@ export function ModelApiForm({
 
         {/* 3. API Key field + whisper-quiet metadata row */}
         <div className="model-min-key-block">
-          <div className="model-min-key-wrap">
-            <input
-              id={`${idPrefix}-key`}
-              className={cx('input model-min-key-input', key && 'has-value')}
-              type={showKey ? 'text' : 'password'}
-              autoComplete="new-password"
-              aria-label={t('settings.prov.key')}
-              placeholder={canReuseSavedKey ? t('first.minimal.keySavedPh') : activePreset.keyPlaceholder}
-              value={key}
-              disabled={effectiveBusy}
-              onChange={(e) => {
-                const nextKey = e.target.value
-                setKey(nextKey)
-                lastFetchSigRef.current = ''
-                setResult(null)
-                setError('')
-                if (!editEndpoint && activePresetId !== 'custom') {
-                  const detected = detectPresetForKeyPrefix(nextKey)
-                  if (detected && detected.id !== activePresetId) {
-                    setProtocol(detected.protocol)
-                    setUrl(detected.url)
-                    setCustomModels([])
-                    setSelected([])
-                    setPrimaryModel('')
-                    setGatewayModels([])
-                    setFetchInfo({ kind: 'idle' })
-                  }
+          <SecretInput
+            id={`${idPrefix}-key`}
+            inputClassName={cx('model-min-key-input', key && 'has-value')}
+            autoComplete="new-password"
+            ariaLabel={t('settings.prov.key')}
+            placeholder={canReuseSavedKey ? t('first.minimal.keySavedPh') : activePreset.keyPlaceholder}
+            value={key}
+            disabled={effectiveBusy}
+            hasSaved={canReuseSavedKey}
+            savedHint={savedApiKeyHint}
+            onChange={(nextKey) => {
+              setKey(nextKey)
+              lastFetchSigRef.current = ''
+              setResult(null)
+              setKeyTestResult(null)
+              setError('')
+              if (!editEndpoint && activePresetId !== 'custom') {
+                const detected = detectPresetForKeyPrefix(nextKey)
+                if (detected && detected.id !== activePresetId) {
+                  setProtocol(detected.protocol)
+                  setUrl(detected.url)
+                  setCustomModels([])
+                  setSelected([])
+                  setPrimaryModel('')
+                  setGatewayModels([])
+                  setFetchInfo({ kind: 'idle' })
                 }
-              }}
-              onCompositionStart={(e) => keyImeRef.current.onCompositionStart(e.target)}
-              onCompositionEnd={() => keyImeRef.current.onCompositionEnd()}
-              onBlur={() => keyImeRef.current.reset()}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !keyImeRef.current.shouldIgnore(e) && !isImeEvent(e) && canSave) {
-                  e.preventDefault()
-                  void saveAndTest()
-                }
-              }}
-            />
-            {key && (
-              <button
-                type="button"
-                className="model-min-eye-btn"
-                aria-label={t(showKey ? 'first.minimal.hideKey' : 'first.minimal.showKey')}
-                onClick={() => setShowKey((v) => !v)}
-              >
-                {showKey ? <EyeOff size={14} aria-hidden /> : <Eye size={14} aria-hidden />}
-              </button>
-            )}
-          </div>
+              }
+            }}
+            onCompositionStart={(e) => keyImeRef.current.onCompositionStart(e.target)}
+            onCompositionEnd={() => keyImeRef.current.onCompositionEnd()}
+            onBlur={() => keyImeRef.current.reset()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !keyImeRef.current.shouldIgnore(e) && !isImeEvent(e) && canSave) {
+                e.preventDefault()
+                void saveAndTest()
+              }
+            }}
+          />
 
           <div className="model-min-meta-row">
             <span className="model-min-meta-left">
@@ -866,19 +1055,25 @@ export function ModelApiForm({
         </div>
         <div className="is-wide">
           <label className="field-label" htmlFor={`${idPrefix}-key`}>{t('settings.prov.key')}</label>
-          <input
+          <SecretInput
             id={`${idPrefix}-key`}
-            className="input"
-            type="password"
+            testId={`${idPrefix}-secret`}
             autoComplete="new-password"
-            placeholder={t('settings.prov.key.placeholder')}
+            placeholder={canReuseSavedKey ? t('first.model.keyReuse') : t('settings.prov.key.placeholder')}
             value={key}
             disabled={busy}
-            onChange={(e) => {
-              setKey(e.target.value)
+            hasSaved={canReuseSavedKey}
+            savedHint={savedApiKeyHint}
+            onChange={(nextVal) => {
+              setKey(nextVal)
               lastFetchSigRef.current = ''
               setResult(null)
+              setKeyTestResult(null)
             }}
+            onTest={urlValid && hasKey ? () => void testKeyOnly() : undefined}
+            testing={testingKey}
+            testLabel={t('settings.model.testBtn')}
+            testResult={keyTestResult}
           />
           <p className="settings-hint">{canReuseSavedKey ? t('first.model.keyReuse') : t('settings.prov.key.unset')}</p>
         </div>
@@ -905,7 +1100,7 @@ export function ModelApiForm({
                   )}
                 </>
               )}
-              {bridge.listModels && (
+              {canListModels && (
                 <Button size="sm" variant="secondary" icon={fetching ? Loader2 : CloudDownload} disabled={!canFetch} onClick={() => void fetchGatewayModels(true)}>
                   {fetching ? t('first.model.fetching') : t('first.model.fetch')}
                 </Button>
@@ -1030,10 +1225,20 @@ export function ModelApiForm({
       </div>
 
       <div className="row gap-2 wrap between" style={{ alignItems: 'center' }}>
-        {configured && !result ? <span className="settings-hint">{t('first.model.saved')}</span> : <span />}
-        <Button variant={submitVariant} disabled={!canSave} onClick={() => void saveAndTest()}>
-          {t(busy ? 'first.busy' : 'first.model.test')}
-        </Button>
+        <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+          {isDirty && <Pill tone="warn">{t('settings.model.dirtyBadge')}</Pill>}
+          {!isDirty && configured && !result && <span className="settings-hint">{t('first.model.saved')}</span>}
+        </div>
+        <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+          {isDirty && (
+            <Button size="sm" variant="ghost" icon={RotateCcw} disabled={busy} onClick={resetUnsaved}>
+              {t('settings.model.resetBtn')}
+            </Button>
+          )}
+          <Button variant={submitVariant} disabled={!canSave} onClick={() => void saveAndTest()}>
+            {t(busy ? 'first.busy' : 'first.model.test')}
+          </Button>
+        </div>
       </div>
 
       {result && (
@@ -1055,22 +1260,32 @@ export function ModelApiForm({
   )
 }
 
-export function ModelConfiguration({ onConfigured }: { onConfigured?: () => void } = {}) {
+export function ModelConfiguration({ go, onConfigured }: { go?: PageProps['go']; onConfigured?: () => void } = {}) {
   const t = useT()
   const bridge = window.aaSetup
+  const liveOn = useLiveMode()
   const [configured, setConfigured] = useState(false)
+  const isRemote = !bridge && liveOn
 
   return (
-    <Card className="settings-card">
+    <Card className="settings-card" data-testid="model-config-card">
       <div className="stack gap-3">
         <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
-          <h3>{t('first.model.title')}</h3>
-          {bridge && <Pill tone={configured ? 'ok' : undefined}>{t(configured ? 'settings.prov.status.ok' : 'settings.prov.key.unset')}</Pill>}
+          <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+            <h3>{t('first.model.title')}</h3>
+            {(bridge || isRemote) && (
+              <Pill tone={isRemote ? 'accent' : undefined} data-testid="model-storage-mode">
+                {t(isRemote ? 'settings.model.mode.remoteHub' : 'settings.model.mode.localKeychain')}
+              </Pill>
+            )}
+          </div>
+          {(bridge || isRemote) && <Pill tone={configured ? 'ok' : undefined}>{t(configured ? 'settings.prov.status.ok' : 'settings.prov.key.unset')}</Pill>}
         </div>
-        <p className="settings-hint">{t('settings.model.sub')}</p>
-        <div className={bridge ? 'settings-panel' : undefined}>
+        <p className="settings-hint">{t(isRemote ? 'settings.model.remoteSub' : 'settings.model.sub')}</p>
+        <div className={bridge || isRemote ? 'settings-panel' : undefined}>
           <ModelApiForm
             idPrefix="settings-api"
+            go={go}
             onStatusLoaded={(s) => setConfigured(s.configured)}
             onConfigured={() => {
               setConfigured(true)

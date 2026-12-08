@@ -29,7 +29,78 @@
 /* layout */
 .settings-shell { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: var(--s8); align-items: start; }
 .settings-shell.is-tablet { grid-template-columns: 200px minmax(0, 1fr); gap: var(--s5); }
-.settings-nav { position: sticky; top: var(--s6); max-height: calc(100dvh - var(--strip-h, 36px) - var(--s8)); overflow-y: auto; display: flex; flex-direction: column; gap: var(--s4); }
+.settings-nav {
+  position: sticky;
+  top: var(--s6);
+  max-height: calc(100dvh - var(--strip-h, 36px) - var(--s8));
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s4);
+  padding: 0 6px var(--s12) 0;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+.settings-nav-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 var(--s2);
+  min-height: 34px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-3);
+}
+.settings-nav-search:focus-within {
+  border-color: var(--accent);
+  background: var(--surface-card);
+  color: var(--text);
+}
+.settings-nav-search.is-phone {
+  min-height: 40px;
+  margin-bottom: var(--s3);
+}
+.settings-nav-search-ic { flex: none; opacity: 0.75; }
+.settings-nav-search-input {
+  flex: 1 1 0;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: var(--fs-sm);
+  outline: none;
+  padding: 4px 0;
+}
+.settings-nav-search-input::placeholder { color: var(--text-3); }
+.settings-nav-search-clear {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  color: var(--text-3);
+}
+.settings-nav-search-clear:hover { background: var(--surface-3); color: var(--text); }
+.settings-nav-empty {
+  padding: var(--s4) var(--s3);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--s2);
+}
+.settings-nav-clear-link {
+  font-size: var(--fs-sm);
+  color: var(--accent);
+  padding: 0;
+}
+.settings-nav-clear-link:hover { text-decoration: underline; }
+.settings-nav::-webkit-scrollbar { width: 5px; }
+.settings-nav::-webkit-scrollbar-track { background: transparent; }
+.settings-nav::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 999px; }
 .settings-nav-group { display: flex; flex-direction: column; gap: 2px; }
 .settings-nav-item { display: flex; align-items: center; gap: var(--s3); min-height: 36px; padding: 0 var(--s3); border-radius: 8px; font-size: var(--fs-ui); color: var(--text); font-weight: 400; text-align: left; width: 100%; transition: background var(--t-micro), color var(--t-micro); }
 .settings-nav-item:hover { background: color-mix(in srgb, var(--text) 4.5%, transparent); color: var(--text); }
@@ -4138,6 +4209,51 @@ button.settings-dev-head:hover { background: var(--surface-2); }
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Batch 3: Autonomy hierarchy box, Device rename/agent chips/offline diagnostics, PairLive celebrate */
+.settings-hierarchy-box { display: flex; flex-direction: column; gap: var(--s2); }
+.settings-hierarchy-list { margin: 0; padding-left: 1.1em; display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-sm); color: var(--text-2); line-height: 1.45; }
+.settings-dev-rename-row { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; }
+.settings-dev-rename-input { min-height: 30px; padding: 2px 8px; width: 200px; max-width: 60vw; font-size: var(--fs-sm); }
+.settings-dev-rename-btn { width: 24px; height: 24px; color: var(--text-3); opacity: 0.72; }
+.settings-dev-rename-btn:hover { opacity: 1; color: var(--text); }
+.settings-dev-agent-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: var(--fs-xs);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-2);
+  transition: border-color var(--t-micro), color var(--t-micro), background var(--t-micro);
+}
+button.settings-dev-agent-chip:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft, var(--surface-3)); }
+.settings-dev-offline-diag {
+  margin-top: var(--s2);
+  padding: var(--s2) var(--s3);
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--warn) 35%, var(--line));
+  background: color-mix(in srgb, var(--warn) 7%, var(--surface-2));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: var(--fs-sm);
+}
+.settings-dev-diag-cmd {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--surface-card);
+  border: 1px solid var(--line);
+  color: var(--text);
+  word-break: break-all;
+}
+.pair-waiting-row { display: flex; align-items: center; gap: 6px; justify-content: center; padding: 4px 0; color: var(--text-3); }
+.pair-celebrate { display: flex; flex-direction: column; align-items: center; text-align: center; gap: var(--s3); padding: var(--s4) var(--s2); }
+.pair-celebrate h3 { margin: 0; }
+.pair-celebrate-icon { color: var(--ok); }
 
 
 

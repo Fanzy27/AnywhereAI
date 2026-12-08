@@ -1,12 +1,12 @@
 // Detail + create/reschedule form for the calendar page. Same content in the desktop side panel and the phone/tablet Overlay.
 import { useId, useState } from 'react'
-import { CalendarClock, Cloud, MapPin, UserRound, Users } from 'lucide-react'
+import { CalendarClock, Cloud, Copy, MapPin, Pencil, UserRound, Users } from 'lucide-react'
 import { AlertTriangle, Check, FileText, AiMark } from '../../ui/icons'
 import type { DocNode } from '../../data/types'
 import { NOW } from '../../lib/clock'
 import { useLang, useT } from '../../lib/i18n'
 import { Button, DateField, Dot, Kbd, SelectField, Switch, TimeField } from '../../ui'
-import { addDays, hm, pad, parseNL, startOfDay, ymdStr, type Item } from './cal-utils'
+import { addDays, hm, pad, parseNL, parsePeopleInput, sameDay, startOfDay, ymdStr, type Item } from './cal-utils'
 import { syncProviderName } from '../../lib/api/calendarSync'
 
 export const findDocPath = (docs: DocNode[], title?: string): string | undefined => {
@@ -19,14 +19,21 @@ export const findDocPath = (docs: DocNode[], title?: string): string | undefined
 
 export const whenText = (it: Item, loc: string, t: (k: string, p?: Record<string, string | number>) => string) => {
   const d = it.start.toLocaleDateString(loc, { month: 'long', day: 'numeric', weekday: 'short' })
-  return it.allDay ? `${d} · ${t('calendar.allDay')}` : `${d} · ${hm(it.start)}–${hm(it.end)}`
+  if (it.allDay) {
+    if (!sameDay(it.start, it.end)) {
+      const d2 = it.end.toLocaleDateString(loc, { month: 'long', day: 'numeric', weekday: 'short' })
+      return `${d} – ${d2} · ${t('calendar.allDay')}`
+    }
+    return `${d} · ${t('calendar.allDay')}`
+  }
+  return `${d} · ${hm(it.start)}–${hm(it.end)}`
 }
 
 export interface Provenance { agent?: string; when?: string; note?: string; viaSource?: string }
 
-export function EventDetail({ item, conflicts, suggestion, suggestFor, prov, docPath, canKeys, onConfirm, onReschedule, onCancel, onSuggest, onDoc }: {
+export function EventDetail({ item, conflicts, suggestion, suggestFor, prov, docPath, canKeys, onConfirm, onEdit, onReschedule, onDuplicate, onCancel, onSuggest, onDoc }: {
   item: Item; conflicts: Item[]; suggestion: Date | null; suggestFor: Item; prov: Provenance; docPath?: string; canKeys: boolean
-  onConfirm: () => void; onReschedule: () => void; onCancel: () => void; onSuggest: (d: Date) => void; onDoc: (path: string) => void
+  onConfirm: () => void; onEdit?: () => void; onReschedule: () => void; onDuplicate?: () => void; onCancel: () => void; onSuggest: (d: Date) => void; onDoc: (path: string) => void
 }) {
   const t = useT(); const lang = useLang(); const loc = lang === 'zh' ? 'zh-CN' : 'en-US'
   const pending = item.status === 'pending'
@@ -82,7 +89,9 @@ export function EventDetail({ item, conflicts, suggestion, suggestFor, prov, doc
 
       <div className="calendar-actions">
         {pending && <Button variant="primary" onClick={onConfirm} icon={Check} data-autofocus>{t('calendar.act.confirm')}</Button>}
+        {onEdit && <Button variant={pending ? 'secondary' : 'primary'} icon={Pencil} onClick={onEdit} data-testid="cal-detail-edit">{t('calendar.act.edit')}</Button>}
         <Button onClick={onReschedule}>{t('calendar.act.reschedule')}</Button>
+        {onDuplicate && <Button variant="ghost" icon={Copy} onClick={onDuplicate}>{t('calendar.act.duplicate')}</Button>}
         <Button variant="ghost" onClick={onCancel}>{t('calendar.act.cancel')}</Button>
       </div>
       {canKeys && <p className="field-hint"><Kbd>↑</Kbd> <Kbd>↓</Kbd> {t('calendar.keyHint')}</p>}
@@ -92,73 +101,144 @@ export function EventDetail({ item, conflicts, suggestion, suggestFor, prov, doc
 
 const addMin = (hmStr: string, min: number) => { const [h, m] = hmStr.split(':').map(Number); const t = Math.min(1439, h * 60 + m + min); return `${pad(Math.floor(t / 60))}:${pad(t % 60)}` }
 
-export interface FormValues { title: string; start: Date; end: Date; allDay: boolean; reminder: string }
+export interface FormValues {
+  title: string
+  start: Date
+  end: Date
+  allDay: boolean
+  reminder: string
+  location?: string
+  people?: string[]
+  project?: string
+}
 
-export function EventForm({ mode, initial, onSubmit, onBack }: {
-  mode: 'create' | 'reschedule'; initial: { title?: string; start: Date; end: Date; allDay: boolean; reminder?: string }
-  onSubmit: (v: FormValues) => void; onBack: () => void
+export function EventForm({ mode, initial, projectOptions = [], onSubmit, onBack }: {
+  mode: 'create' | 'edit' | 'reschedule'
+  initial: {
+    title?: string
+    start: Date
+    end: Date
+    allDay: boolean
+    reminder?: string
+    location?: string
+    people?: string[]
+    project?: string
+  }
+  projectOptions?: string[]
+  onSubmit: (v: FormValues) => void
+  onBack: () => void
 }) {
   const t = useT(); const lang = useLang(); const loc = lang === 'zh' ? 'zh-CN' : 'en-US'
   const id = useId()
+  const showFull = mode === 'create' || mode === 'edit'
   const [title, setTitle] = useState(initial.title ?? '')
   const [date, setDate] = useState(ymdStr(initial.start))
+  const [endDate, setEndDate] = useState(ymdStr(initial.end))
   const [startT, setStartT] = useState(hm(initial.start))
   const [endT, setEndT] = useState(hm(initial.end))
-  const [endTouched, setEndTouched] = useState(false)
+  const [endTouched, setEndTouched] = useState(mode !== 'create')
   const [allDay, setAllDay] = useState(initial.allDay)
-  const [reminder, setReminder] = useState(initial.reminder ?? '10m')
+  const [location, setLocation] = useState(initial.location ?? '')
+  const [peopleStr, setPeopleStr] = useState((initial.people ?? []).join(lang === 'zh' ? '、' : ', '))
+  const [project, setProject] = useState(initial.project ?? '')
+  const [reminder, setReminder] = useState(initial.reminder ?? (mode === 'create' ? '10m' : 'none'))
   const [error, setError] = useState<string | null>(null)
   const nl = mode === 'create' ? parseNL(title, NOW) : null
 
   const onTitle = (v: string) => {
     setTitle(v); setError(null)
+    if (mode !== 'create') return
     const p = parseNL(v, NOW)
-    if (p.date) setDate(ymdStr(p.date))
+    if (p.date) {
+      const y = ymdStr(p.date)
+      setDate(y)
+      setEndDate(y)
+    }
     if (p.h !== undefined) { const s = `${pad(p.h)}:${pad(p.m ?? 0)}`; setStartT(s); if (!endTouched) setEndT(addMin(s, 60)) }
   }
   const build = () => {
     const [y, mo, d] = date.split('-').map(Number)
     const day = new Date(y, mo - 1, d)
     if (Number.isNaN(+day)) return null
-    if (allDay) return { start: startOfDay(day), end: new Date(+startOfDay(day) + 86400000 - 60000) }
+    if (allDay) {
+      const [ey, emo, ed] = (endDate || date).split('-').map(Number)
+      const eDay = new Date(ey, emo - 1, ed)
+      if (Number.isNaN(+eDay) || +eDay < +day) return { start: startOfDay(day), end: new Date(+startOfDay(day) + 86400000 - 60000), badRange: !Number.isNaN(+eDay) && +eDay < +day }
+      return { start: startOfDay(day), end: new Date(+startOfDay(eDay) + 86400000 - 60000), badRange: false }
+    }
     const [sh, sm] = startT.split(':').map(Number), [eh, em] = endT.split(':').map(Number)
     const start = new Date(y, mo - 1, d, sh, sm), end = new Date(y, mo - 1, d, eh, em)
-    return { start, end }
+    return { start, end, badRange: false }
   }
   const submit = () => {
     const r = build()
     if (!r) return setError(t('calendar.form.errDate'))
-    if (mode === 'create' && !(nl?.found && nl.title ? nl.title : title.trim())) return setError(t('calendar.form.errTitle'))
-    if (!allDay && r.end <= r.start) return setError(t('calendar.form.errOrder'))
-    onSubmit({ title: nl?.found && nl.title ? nl.title : title.trim(), start: r.start, end: r.end, allDay, reminder })
+    const resolvedTitle = mode === 'create' && nl?.found && nl.title ? nl.title : title.trim()
+    if (showFull && !resolvedTitle) return setError(t('calendar.form.errTitle'))
+    if (r.badRange || (!allDay && r.end <= r.start)) return setError(t('calendar.form.errOrder'))
+    const cleanLoc = location.trim() || undefined
+    const cleanPeople = parsePeopleInput(peopleStr)
+    const cleanProj = project.trim() || undefined
+    onSubmit({
+      title: resolvedTitle || initial.title || '',
+      start: r.start,
+      end: r.end,
+      allDay,
+      reminder,
+      location: cleanLoc,
+      people: cleanPeople,
+      project: cleanProj,
+    })
   }
   const preview = build()
   const echo = nl?.found && preview ? `${preview.start.toLocaleDateString(loc, { month: 'long', day: 'numeric', weekday: 'short' })}${nl.h !== undefined ? ` ${startT}` : ''}` : ''
+  const projChoices = Array.from(new Set([...(project ? [project] : []), ...projectOptions]))
   return (
-    <form className="stack gap-4 calendar-form" onSubmit={(e) => { e.preventDefault(); submit() }} noValidate>
-      {mode === 'create' && (
+    <form className="stack gap-4 calendar-form" onSubmit={(e) => { e.preventDefault(); submit() }} noValidate data-testid={`cal-form-${mode}`}>
+      {showFull && (
         <div>
           <label className="field-label" htmlFor={`${id}-t`}>{t('calendar.form.title')}</label>
-          <input id={`${id}-t`} className="input" data-autofocus value={title} onChange={(e) => onTitle(e.target.value)} placeholder={t('calendar.form.titlePh')} autoComplete="off" />
-          <div className="field-hint calendar-echo" aria-live="polite">
-            {nl?.found ? <><AiMark size={12} aria-hidden /> {t('calendar.form.echo', { when: echo })}{nl.title ? ` · ${t('calendar.form.echoTitle', { title: nl.title })}` : ''}</> : t('calendar.form.nlHint')}
-          </div>
+          <input id={`${id}-t`} className="input" data-autofocus data-testid="cal-form-title" value={title} onChange={(e) => onTitle(e.target.value)} placeholder={t('calendar.form.titlePh')} autoComplete="off" />
+          {mode === 'create' && (
+            <div className="field-hint calendar-echo" aria-live="polite">
+              {nl?.found ? <><AiMark size={12} aria-hidden /> {t('calendar.form.echo', { when: echo })}{nl.title ? ` · ${t('calendar.form.echoTitle', { title: nl.title })}` : ''}</> : t('calendar.form.nlHint')}
+            </div>
+          )}
         </div>
       )}
       <div className="row gap-3 between">
         <label className="field-label" style={{ margin: 0 }} id={`${id}-ad`}>{t('calendar.form.allDay')}</label>
-        <Switch checked={allDay} onChange={setAllDay} label={t('calendar.form.allDay')} />
+        <Switch checked={allDay} onChange={(v) => { setAllDay(v); if (v && endDate < date) setEndDate(date) }} label={t('calendar.form.allDay')} />
       </div>
-      <div>
-        <label className="field-label" htmlFor={`${id}-d`}>{t('calendar.form.date')}</label>
-        <DateField
-          id={`${id}-d`}
-          value={date}
-          clearable={false}
-          ariaLabel={t('calendar.form.date')}
-          sheetTitle={t('calendar.form.date')}
-          onChange={(v) => { setDate(v); setError(null) }}
-        />
+      <div className={allDay ? 'calendar-timepair' : undefined}>
+        <div>
+          <label className="field-label" htmlFor={`${id}-d`}>{t('calendar.form.date')}</label>
+          <DateField
+            id={`${id}-d`}
+            value={date}
+            clearable={false}
+            ariaLabel={t('calendar.form.date')}
+            sheetTitle={t('calendar.form.date')}
+            onChange={(v) => {
+              setDate(v)
+              if (!allDay || endDate < v) setEndDate(v)
+              setError(null)
+            }}
+          />
+        </div>
+        {allDay && (
+          <div>
+            <label className="field-label" htmlFor={`${id}-ed`}>{t('calendar.form.endDate')}</label>
+            <DateField
+              id={`${id}-ed`}
+              value={endDate}
+              clearable={false}
+              ariaLabel={t('calendar.form.endDate')}
+              sheetTitle={t('calendar.form.endDate')}
+              onChange={(v) => { setEndDate(v); setError(null) }}
+            />
+          </div>
+        )}
       </div>
       {!allDay && (
         <div className="calendar-timepair">
@@ -186,22 +266,66 @@ export function EventForm({ mode, initial, onSubmit, onBack }: {
           </div>
         </div>
       )}
-      {mode === 'create' && (
-        <div>
-          <label className="field-label" htmlFor={`${id}-r`}>{t('calendar.form.reminder')}</label>
-          <SelectField
-            id={`${id}-r`}
-            value={reminder}
-            ariaLabel={t('calendar.form.reminder')}
-            sheetTitle={t('calendar.form.reminder')}
-            options={['none', 'start', '10m', '1h', '1d'].map((r) => ({ value: r, label: t(`calendar.rem.${r}`) }))}
-            onChange={setReminder}
-          />
-        </div>
+      {showFull && (
+        <>
+          <div>
+            <label className="field-label" htmlFor={`${id}-loc`}>{t('calendar.form.location')}</label>
+            <input
+              id={`${id}-loc`}
+              className="input"
+              data-testid="cal-form-location"
+              value={location}
+              onChange={(e) => setLocation(e.target.value)}
+              placeholder={t('calendar.form.locationPh')}
+              autoComplete="off"
+            />
+          </div>
+          <div>
+            <label className="field-label" htmlFor={`${id}-ppl`}>{t('calendar.form.people')}</label>
+            <input
+              id={`${id}-ppl`}
+              className="input"
+              data-testid="cal-form-people"
+              value={peopleStr}
+              onChange={(e) => setPeopleStr(e.target.value)}
+              placeholder={t('calendar.form.peoplePh')}
+              autoComplete="off"
+            />
+          </div>
+          {projChoices.length > 0 && (
+            <div>
+              <label className="field-label" htmlFor={`${id}-proj`}>{t('calendar.form.project')}</label>
+              <SelectField
+                id={`${id}-proj`}
+                value={project}
+                ariaLabel={t('calendar.form.project')}
+                sheetTitle={t('calendar.form.project')}
+                options={[
+                  { value: '', label: t('calendar.form.projectNone') },
+                  ...projChoices.map((p) => ({ value: p, label: p })),
+                ]}
+                onChange={setProject}
+              />
+            </div>
+          )}
+          <div>
+            <label className="field-label" htmlFor={`${id}-r`}>{t('calendar.form.reminder')}</label>
+            <SelectField
+              id={`${id}-r`}
+              value={reminder}
+              ariaLabel={t('calendar.form.reminder')}
+              sheetTitle={t('calendar.form.reminder')}
+              options={['none', 'start', '10m', '1h', '1d'].map((r) => ({ value: r, label: t(`calendar.rem.${r}`) }))}
+              onChange={setReminder}
+            />
+          </div>
+        </>
       )}
       {error && <div className="calendar-err" role="alert"><AlertTriangle size={14} aria-hidden /> {error}</div>}
       <div className="calendar-actions calendar-form-actions">
-        <Button variant="primary" type="submit">{mode === 'create' ? t('calendar.form.create') : t('calendar.form.reschedule')}</Button>
+        <Button variant="primary" type="submit" data-testid="cal-form-submit">
+          {mode === 'create' ? t('calendar.form.create') : mode === 'edit' ? t('calendar.form.save') : t('calendar.form.reschedule')}
+        </Button>
         <Button variant="ghost" type="button" onClick={onBack}>{t('calendar.form.back')}</Button>
       </div>
     </form>

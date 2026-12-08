@@ -40,7 +40,39 @@ export interface ProjectSidebarModel {
   pinnedSessions: Session[]
   restSessions: Session[]
   projectGroups: ProjectSidebarGroup[]
+  archivedProjects: ProjectView[]
   unassignedSessions: Session[]
+}
+
+/** Return archived projects sorted by most recently updated first. */
+export function selectArchivedProjects(projects: readonly ProjectView[]): ProjectView[] {
+  return projects
+    .filter((p) => p.status === 'archived')
+    .slice()
+    .sort((a, b) => b.updatedAt - a.updatedAt || a.name.localeCompare(b.name))
+}
+
+/**
+ * Determine whether a Work Agent can be disconnected from THIS desktop app:
+ * - Local machine CLI/device-bot (non-dsh) when `hasLocalDisconnect` is true and `agent.deviceId === localDeviceId`
+ * - SSH-relay agent when `hasRemoteDisconnect` is true and `relayDeviceIds.has(agent.deviceId)`
+ * Remote devices managed by other machines are NEVER offered a broken Disconnect button.
+ */
+export function canDisconnectWorkAgent(
+  agent: Pick<Agent, 'id' | 'kind' | 'deviceId'>,
+  ctx: {
+    localDeviceId?: string | null
+    hasLocalDisconnect?: boolean
+    relayDeviceIds?: ReadonlySet<string>
+    hasRemoteDisconnect?: boolean
+  },
+): 'local' | 'remote' | null {
+  if (isBot(agent) || !agent.deviceId) return null
+  if (agent.kind !== 'cli' && agent.kind !== 'device-bot') return null
+  const engine = wireAgentId(agent.deviceId, agent.id)
+  if (ctx.hasRemoteDisconnect && ctx.relayDeviceIds?.has(agent.deviceId)) return 'remote'
+  if (ctx.hasLocalDisconnect && ctx.localDeviceId && agent.deviceId === ctx.localDeviceId && engine !== 'dsh') return 'local'
+  return null
 }
 
 const byRecent = <T extends { lastAt: string }>(items: readonly T[]): T[] =>
@@ -152,6 +184,7 @@ export function computeProjectSidebarModel(opts: {
     pinnedSessions,
     restSessions: byRecent(restSessions),
     projectGroups,
+    archivedProjects: selectArchivedProjects(projects),
     unassignedSessions: byRecent(unassigned),
   }
 }

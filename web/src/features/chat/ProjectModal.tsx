@@ -533,6 +533,7 @@ export function ProjectModal({
       let updated = await projectsApi.patch(project.id, {
         name: cleanName,
         description: description.trim(),
+        ...(cleanRoot && cleanRoot !== project.rootPath ? { rootPath: cleanRoot } : {}),
         defaultAgentId: wireDefaultAgentId,
         defaultPermission,
         defaultModeId: effectiveDefaultModeId || null,
@@ -1194,25 +1195,28 @@ export function ProjectModal({
               <input
                 className="input prj-mono"
                 value={rootPath}
-                readOnly={mode === 'edit'}
                 disabled={busy}
                 placeholder="/Users/you/code/project"
                 aria-label={t('projects.modal.rootPath')}
+                data-testid="prj-root-path-input"
                 onChange={(e) => { rootPathTouchedRef.current = true; setRootPath(e.target.value) }}
               />
-              {mode === 'create' && (
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  icon={FolderOpen}
-                  disabled={!deviceId || busy}
-                  onClick={() => setBrowserOpen(true)}
-                >
-                  {t('projects.modal.browse')}
-                </Button>
-              )}
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                icon={FolderOpen}
+                disabled={!deviceId || busy}
+                onClick={() => setBrowserOpen(true)}
+              >
+                {t('projects.modal.browse')}
+              </Button>
             </div>
+            {mode === 'edit' && project && !sameWorkspacePath(rootPath, project.rootPath) && (
+              <span className="settings-hint" data-testid="prj-root-path-changed-hint">
+                {t('projects.modal.rootPathChangedHint')}
+              </span>
+            )}
           </div>
 
           {/* Name (+ Description in edit mode) */}

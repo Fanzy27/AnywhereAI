@@ -15,8 +15,8 @@ import { ObsidianImportModal } from '../../features/docs/ObsidianImportModal'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  ArrowLeft, ChevronDown, ChevronLeft, ChevronsDownUp, ChevronRight, Copy, Crosshair, Eye, FileCode2,
-  FilePlus2, FolderPlus, Home, ImagePlus, LayoutTemplate, PanelLeft, PanelLeftClose, PanelLeftOpen,
+  ArrowLeft, ChevronDown, ChevronLeft, ChevronsDownUp, ChevronRight, Copy, Crosshair, Download, Eye, FileCode2,
+  FilePlus2, FolderInput, FolderPlus, Home, ImagePlus, LayoutTemplate, MoreHorizontal, PanelLeft, PanelLeftClose, PanelLeftOpen,
   PanelRightClose, PanelRightOpen, Pin, PinOff, Undo2, Upload,
 } from 'lucide-react'
 import { CalendarDays, FileText, Folder, Info, Pencil, Plus, Search, Settings, AiMark, Trash2, X } from '../../ui/icons'
@@ -32,11 +32,29 @@ import { draftParamOf } from '../../features/chat/workspaces'
 import { localIso } from '../../data/mock'
 import { currentTime, ymd } from '../../lib/clock'
 import { openDailyDoc } from '../../lib/dailyDoc'
-import { useBreakpoint } from '../../lib/router'
+import { parseRouteQuery, useBreakpoint } from '../../lib/router'
+import { recordRecentDocVisit } from '../../features/command/commandModel'
+import type { HtmlScrollHeadingTarget } from '../../features/inspector/viewers/SandboxedHtmlFrame'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
 import { Button, ConfirmDialog, IconButton, Overlay, cx } from '../../ui'
+import { ContextMenu, type ContextMenuEntry } from '../../ui/ContextMenu'
+import { SwipeBackLayer } from '../../ui/SwipeBackLayer'
+import { PullToRefresh } from '../../ui/PullToRefresh'
+import { registerBackHandler } from '../../lib/native'
+import { adaptShortcutText, formatShortcut } from '../../lib/platform'
+import {
+  computeMinimalSiblingOrder,
+  downloadMarkdownFile,
+  exportMarkdownFilename,
+  loadFolderOrderMap,
+  popPhoneDocStack,
+  pushPhoneDocStack,
+  resolveEffectiveDocOrder,
+  saveFolderOrderMap,
+  type FolderOrderMap,
+} from './docsTreeOrder'
 import { DocumentHub, documentArea, type DocumentArea } from '../../features/DocumentHub'
 import { redirectPath } from '../../lib/shard'
 import { orderFromBody, projectDirOf } from '../../lib/docTree'
@@ -58,7 +76,7 @@ import { CHIEF_SESSION, prefillDraft } from '../../features/chat/prefill'
 import { AllFiles } from './AllFiles'
 import { AllTodosPanel } from './AllTodos'
 import { NAV_ICON_MAP } from './navIcons'
-import { AboutPanel, DocRow, Editor, FloatingToc, NotFound, SearchBox, SearchResults, Tree, ZoneMark, agoMin, flatten, isoAgo, typeIcon, typeLabel, type Flat, type Hit, type TreeRenameTarget } from './parts'
+import { AboutPanel, DocRow, Editor, FloatingToc, NotFound, SearchBox, SearchResults, Tree, ZoneMark, agoMin, flatten, isoAgo, jumpToHeadingLine, parseDocTreeDragData, typeIcon, typeLabel, type DocTreeDragPayload, type Flat, type Hit, type OutlineHeading, type TreeRenameTarget } from './parts'
 import { buildRealFilesystemTree } from './realFsTree'
 import { QuickSwitcher } from './QuickSwitcher'
 import {
@@ -204,10 +222,10 @@ export default function Page(props: PageProps) {
   return <DocsPageInner {...props} />
 }
 
-function DocsPageInner({ param, go }: PageProps) {
+function DocsPageInner({ param, query, go }: PageProps) {
   const live = useLiveMode()
   const onActive = useActivePage()          // keep-alive: hidden pages must not react to global keys
-  const { docs: baseDocs, todos, toggleTodo, toast, documentBodies: edits, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc } = useStore()
+  const { docs: baseDocs, todos, toggleTodo, toast, documentBodies: edits, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, setCommandOpen } = useStore()
   const liveProjects = useLiveProjects({ status: 'active', includeStats: true })
   const liveSessions = useLiveSessions()
   const liveAgents = useLiveAgents()
@@ -237,6 +255,15 @@ function DocsPageInner({ param, go }: PageProps) {
   const [creatingFolderIn, setCreatingFolderIn] = useState<string | null>(null)
   const [newFolderName, setNewFolderName] = useState('')
   const [deleteTarget, setDeleteTarget] = useState<{ node: DocNode; childCount: number } | null>(null)
+  const [moveTarget, setMoveTarget] = useState<DocNode | null>(null)
+  const [mobileRenameTarget, setMobileRenameTarget] = useState<DocNode | null>(null)
+  const [mobileRenameValue, setMobileRenameValue] = useState('')
+  const [folderOrderMap, setFolderOrderMap] = useState<FolderOrderMap>(() => loadFolderOrderMap())
+  const sharedTreeDragRef = useRef<DocTreeDragPayload | null>(null)
+  const [treeDragging, setTreeDragging] = useState<DocTreeDragPayload | null>(null)
+  const [rootDropOver, setRootDropOver] = useState(false)
+  const phoneDocStackRef = useRef<string[]>([])
+  const skipPhoneStackPushRef = useRef(false)
   const [justCreatedPath, setJustCreatedPath] = useState<string | null>(null)
   const [liveStatus, setLiveStatus] = useState<LiveDocStatusInfo | null>(null)
   const autoRenamePaths = useRef<Set<string>>(new Set())
@@ -266,8 +293,14 @@ function DocsPageInner({ param, go }: PageProps) {
     folders,
     (p) => edits[p] ?? (live ? {} : BODIES[lang])[p],
     lang,
-    { orderOf: (p) => orderFromBody(edits[p] ?? (live ? {} : BODIES[lang])[p]) },
-  ), [baseDocs, edits, folders, lang, live])
+    {
+      orderOf: (p) => resolveEffectiveDocOrder(
+        p,
+        folderOrderMap,
+        (x) => orderFromBody(edits[x] ?? (live ? {} : BODIES[lang])[x]),
+      ),
+    },
+  ), [baseDocs, edits, folders, lang, live, folderOrderMap])
 
   const navV = useMemo(() => navView(edits[NAV_PATH] ?? (live ? {} : BODIES[lang])[NAV_PATH]), [edits, lang, live])
   const navDocs = useMemo(() => {
@@ -283,11 +316,15 @@ function DocsPageInner({ param, go }: PageProps) {
   const fileRows = useMemo(() => allFileRows(docsShaped, navV), [docsShaped, navV])
 
   const [q, setQ] = useState('')
+  const [searchActiveIdx, setSearchActiveIdx] = useState(0)
   const [remoteSearch, setRemoteSearch] = useState<{ q: string; hits: Hit[]; mode: DocSearchMode; degradedReason?: string } | null>(null)
   const [searchLoading, setSearchLoading] = useState(false)
   const [obsidianImportOpen, setObsidianImportOpen] = useState(false)
   const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(null)
   const [metaEdits, setMetaEdits] = useState<Record<string, Meta>>({})
+  const [localHistory, setLocalHistory] = useState<Record<string, Revision[]>>({})
+  const [htmlScrollHeading, setHtmlScrollHeading] = useState<HtmlScrollHeadingTarget | null>(null)
+  const htmlScrollNonceRef = useRef(0)
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [editing, setEditing] = useState<string | null>(null)
   const [attempted, setAttempted] = useState(false)
@@ -372,26 +409,32 @@ function DocsPageInner({ param, go }: PageProps) {
             ? 'Vault'
             : r.session === 'extract'
               ? t('docs.rev.extractor')
-              : r.session.startsWith('agent:')
-                ? t('projects.docs.botLabel')
-                : r.session
+              : r.session === 'agent:chief'
+                ? t('cmd.bot.chief')
+                : r.session.startsWith('agent:')
+                  ? t('projects.docs.botLabel')
+                  : r.session
         return {
           by: who,
           agent,
           ago: Math.max(0, Math.floor((Date.now() - r.created_at) / 60_000)),
           at: new Date(r.created_at).toISOString(),
           summary: `${t(`docs.rev.change.${r.change_type}`)} · #${r.revision}`,
+          revision: r.revision,
           ...(r.changeset_id ? { changesetId: r.changeset_id } : {}),
         }
       })
     }
     const base = live ? null : revisions(f.node.path, lang)
+    const snapped = localHistory[f.node.path] ?? []
     const m = metaEdits[f.node.path]
-    const own: Revision[] = m ? [{ by: t('common.you'), agent: false, ago: m.ago, summary: t('docs.rev.edited') }] : []
+    const own: Revision[] = snapped.length > 0
+      ? snapped
+      : (m ? [{ by: t('common.you'), agent: false, ago: m.ago, summary: t('docs.rev.edited') }] : [])
     if (base) return [...own, ...base]
     const ago = agoMin(f.node.updatedAt)
     return [...own, { by: f.node.by === 'agent' ? t('common.agent') : t('common.you'), agent: f.node.by === 'agent', ago, summary: t('docs.rev.generic') }]
-  }, [lang, live, liveRevs, metaEdits, t])
+  }, [lang, live, liveRevs, localHistory, metaEdits, t])
 
   const metaOf = useCallback((f: Flat): Meta => {
     if (metaEdits[f.node.path]) return metaEdits[f.node.path]
@@ -427,7 +470,19 @@ function DocsPageInner({ param, go }: PageProps) {
     return byTitle && byTitle.node.type !== 'folder' ? { path: byTitle.node.path, title: byTitle.node.title } : null
   }, [byPath, files, resolveRedirect])
 
-  const openDoc = useCallback((p: string) => { setQ(''); setDrawer(false); go('docs', p) }, [go])
+  const openDoc = useCallback((p: string, line?: number, searchQ?: string) => {
+    setQ('')
+    setDrawer(false)
+    if (phone && !skipPhoneStackPushRef.current && curPathRef.current && p && !p.startsWith('@') && curPathRef.current !== p) {
+      phoneDocStackRef.current = pushPhoneDocStack(phoneDocStackRef.current, curPathRef.current, p)
+    }
+    skipPhoneStackPushRef.current = false
+    if (p && !p.startsWith('@')) recordRecentDocVisit(p)
+    const nextQuery = line || searchQ
+      ? { ...(line && line >= 1 ? { line } : {}), ...(searchQ ? { q: searchQ } : {}) }
+      : undefined
+    go('docs', p, nextQuery ? { query: nextQuery } : undefined)
+  }, [go, phone])
 
   const expandAncestors = useCallback((path: string) => {
     const parts = path.split('/')
@@ -476,6 +531,8 @@ function DocsPageInner({ param, go }: PageProps) {
   const curPath = cur?.node.path
   const curUpdated = cur?.node.updatedAt
   const curIsFolder = cur?.node.type === 'folder'
+  const curPathRef = useRef<string | undefined>(undefined)
+  curPathRef.current = curIsFolder ? undefined : curPath
 
   // Plan C: prune deleted paths from persisted tabs once docs load, remember active doc, and restore last doc on bare `/docs`.
   const visibleFilePathSet = useMemo(() => new Set(visibleFiles.map((f) => f.node.path)), [visibleFiles])
@@ -582,9 +639,76 @@ function DocsPageInner({ param, go }: PageProps) {
     }
   }, [live, curPath, t, toast])
 
+  const fetchRevisionBody = useCallback(async (path: string, rev: Revision): Promise<string | null> => {
+    if (rev.body !== undefined) return rev.body
+    if (!live || rev.revision === undefined) return null
+    const doc = await docBackend().get(path, { revision: rev.revision })
+    return doc?.body ?? null
+  }, [live])
+
+  const restoreRevision = useCallback(async (f: Flat, restoredBody: string, rev: Revision) => {
+    const prevBody = bodyOf(f)
+    try {
+      putDocumentBody(f.node.path, restoredBody, { updatedAt: localIso(currentTime()), by: 'human' })
+      setMetaEdits((m) => ({ ...m, [f.node.path]: { by: 'human', ago: 0 } }))
+      if (!live) {
+        setLocalHistory((prev) => {
+          const list = prev[f.node.path] ?? []
+          const nextRevNum = (list[0]?.revision ?? 1) + 1
+          return {
+            ...prev,
+            [f.node.path]: [
+              { by: t('common.you'), agent: false, ago: 0, at: currentTime().toISOString(), summary: `${t('docs.rev.edited')} · #${nextRevNum}`, revision: nextRevNum, body: prevBody },
+              ...list,
+            ].slice(0, 20),
+          }
+        })
+      }
+      const labelRev = rev.revision ?? 1
+      toast(t('docs.hist.restored', { rev: labelRev }), {
+        tone: 'ok',
+        undo: () => { putDocumentBody(f.node.path, prevBody, { updatedAt: localIso(currentTime()), by: 'human' }) },
+      })
+      if (live) {
+        const r = await hubClient.get<{ revisions: ApiRevision[] }>(`/api/v1/docs/revisions/${encodeURIComponent(f.node.path)}`, { query: { limit: 30 } }).catch(() => null)
+        if (r) setLiveRevs((m) => ({ ...m, [f.node.path]: r.revisions }))
+      }
+    } catch (e) {
+      const code = e instanceof Error && 'code' in e ? String((e as { code: unknown }).code) : 'E_NETWORK'
+      toast(t('docs.hist.restoreFailed', { reason: errText(t, code) }), { tone: 'danger' })
+    }
+  }, [bodyOf, live, putDocumentBody, t, toast])
+
+  const canCreateMissingPath = useCallback((rawPath: string): string | null => {
+    const clean = normalizeDocTarget(rawPath)
+    if (!clean) return null
+    if (clean === 'system' || clean.startsWith('system/') || clean === 'sealed' || clean.startsWith('sealed/') || isGuidePath(clean)) return null
+    return clean
+  }, [])
+
+  const createMissingDoc = useCallback((rawPath: string) => {
+    const clean = canCreateMissingPath(rawPath)
+    if (!clean) {
+      toast(t('docs.notFound.createFailed'), { tone: 'danger' })
+      return
+    }
+    const title = baseNameOf(clean).replace(/\.md$/i, '') || t('docs.untitled')
+    const body = `---\ntype: note\ncreated: ${ymd(0)}\n---\n# ${title}\n\n`
+    movedPathsRef.current.delete(clean)
+    deletedPathsRef.current.delete(clean)
+    editorKeyRef.current.set(clean, `new:${++editorKeySeqRef.current}`)
+    putDocumentBody(clean, body, { updatedAt: localIso(currentTime()), by: 'human' })
+    expandAncestors(clean)
+    toast(t('docs.notFound.created', { path: clean }), { tone: 'ok' })
+    go('docs', clean)
+  }, [canCreateMissingPath, expandAncestors, go, putDocumentBody, t, toast])
+
   // Auto-reveal active document in sidebar tree whenever selection changes
   useEffect(() => {
-    if (curPath) revealInTree(curPath)
+    if (curPath) {
+      revealInTree(curPath)
+      recordRecentDocVisit(curPath)
+    }
   }, [curPath, revealInTree])
 
   useEffect(() => {
@@ -894,7 +1018,7 @@ function DocsPageInner({ param, go }: PageProps) {
       }
     }
 
-    // 2. Sibling reorder for documents (persisted via frontmatter `order:`)
+    // 2. Sibling reorder (local folderOrder index supports both .md & .html; writes AT MOST 1 moved .md frontmatter)
     if ((pos === 'before' || pos === 'after') && !srcIsFolder) {
       const parentNode = desiredParent ? folderByPath.get(desiredParent)?.node : undefined
       const siblings = (parentNode ? (parentNode.children ?? []) : docsShaped)
@@ -904,20 +1028,166 @@ function DocsPageInner({ param, go }: PageProps) {
         const insertAt = pos === 'before' ? tgtIdx : tgtIdx + 1
         const ordered = [...siblings]
         ordered.splice(insertAt, 0, { ...src.node, path: currentSrcPath })
-        // Assign clean spaced order integers (10, 20, 30, ...) to Markdown siblings whose order needs adjustment
-        ordered.forEach((n, idx) => {
-          if (isHtmlDocPath(n.path)) return
-          const want = (idx + 1) * 10
-          const body = edits[n.path] ?? (live ? undefined : BODIES[lang][n.path])
-          if (!body) return
-          if (orderFromBody(body) !== want) {
-            putDocumentBody(n.path, setFrontmatterField(body, 'order', String(want)), { updatedAt: localIso(currentTime()), by: 'human' })
-          }
+        const entries = ordered.map((n) => {
+          const isHtml = isHtmlDocPath(n.path)
+          const b = edits[n.path] ?? (live ? undefined : BODIES[lang][n.path])
+          return { path: n.path, isHtml, frontmatterOrder: isHtml ? undefined : orderFromBody(b) }
         })
+        const { folderOrder, singleFrontmatterWrite } = computeMinimalSiblingOrder(entries, currentSrcPath)
+        setFolderOrderMap((prev) => {
+          const next = { ...prev, [desiredParent]: folderOrder }
+          saveFolderOrderMap(next)
+          return next
+        })
+        if (singleFrontmatterWrite) {
+          const body = edits[singleFrontmatterWrite.path] ?? (live ? undefined : BODIES[lang][singleFrontmatterWrite.path])
+          if (body) {
+            putDocumentBody(
+              singleFrontmatterWrite.path,
+              setFrontmatterField(body, 'order', String(singleFrontmatterWrite.order)),
+              { updatedAt: localIso(currentTime()), by: 'human' },
+            )
+          }
+        }
         if (desiredParent === srcParent) toast(t('docs.toast.reordered'))
       }
     }
   }, [folderByPath, docByPath, moveDoc, recordMovedPath, toast, t, expandAncestors, curPath, go, docsShaped, edits, live, lang, putDocumentBody])
+
+  const moveNodeToFolder = useCallback(async (node: DocNode, destFolder: string) => {
+    const isFolder = node.type === 'folder'
+    const srcParent = parentDirOf(node.path)
+    if (destFolder === srcParent) return
+    const base = baseNameOf(node.path)
+    const dest = destFolder ? `${destFolder}/${base}` : base
+    if (dest === node.path) return
+    if (isFolder && (destFolder === node.path || destFolder.startsWith(node.path + '/'))) return
+    if (live && !isFolder) await waitForDocIdle(node.path)
+    const res = await moveDoc(node.path, dest, isFolder ? 'folder' : 'doc')
+    if (!res.ok) {
+      toast(t('docs.toast.moveFail', { reason: res.message ?? res.code ?? 'error' }), { tone: 'danger' })
+      return
+    }
+    recordMovedPath(node.path, dest)
+    for (const m of res.moved ?? []) recordMovedPath(m.from, m.to)
+    const nLinks = res.updatedLinks?.length ?? 0
+    toast(nLinks > 0 ? t('docs.toast.movedLinks', { to: dest, n: nLinks }) : t('docs.toast.moved', { to: dest }), {
+      tone: 'ok',
+      ...(res.changesetId ? { undo: () => { void docSync.revert(res.changesetId!, '') } } : {}),
+    })
+    if (destFolder) expandAncestors(dest)
+    if (isFolder) {
+      if (curPath?.startsWith(node.path + '/')) go('docs', `${dest}${curPath.slice(node.path.length)}`)
+      else if (curPath === node.path && !docByPath.has(node.path)) go('docs', dest)
+    } else if (curPath === node.path) {
+      go('docs', dest)
+    }
+  }, [live, moveDoc, recordMovedPath, toast, t, expandAncestors, curPath, go, docByPath])
+
+  const handleDropToRoot = useCallback(async (payload: DocTreeDragPayload) => {
+    const src = payload.isFolder ? folderByPath.get(payload.path) : docByPath.get(payload.path)
+    if (!src) return
+    if (!parentDirOf(payload.path)) return
+    await moveNodeToFolder(src.node, '')
+  }, [folderByPath, docByPath, moveNodeToFolder])
+
+  const duplicateDoc = useCallback((node: DocNode) => {
+    setCtxMenu(null)
+    if (node.type === 'folder') return
+    const f = byPath.get(node.path)
+    if (!f) return
+    const body = bodyOf(f)
+    const parent = parentDirOf(node.path)
+    const htmlDoc = isHtmlDocPath(node.path)
+    const suffix = lang === 'zh' ? '副本' : 'Copy'
+    const copyTitle = `${node.title} ${suffix}`
+    const target = htmlDoc
+      ? uniqueHtmlPath(parent, `${copyTitle}.html`, takenPaths, 'page')
+      : uniqueDocPath(parent, copyTitle, takenPaths, 'note')
+    const nextBody = htmlDoc ? replaceHtmlTitle(body, copyTitle) : replaceH1(body, copyTitle)
+    putDocumentBody(target, nextBody, { updatedAt: localIso(currentTime()), by: 'human' })
+    toast(t('docs.toast.duplicated', { name: copyTitle }), { tone: 'ok' })
+    openDoc(target)
+  }, [byPath, bodyOf, lang, takenPaths, putDocumentBody, toast, t, openDoc])
+
+  const exportDoc = useCallback((node: DocNode) => {
+    setCtxMenu(null)
+    if (node.type === 'folder') return
+    const f = byPath.get(node.path)
+    if (!f) return
+    const body = bodyOf(f)
+    const filename = isHtmlDocPath(node.path)
+      ? (baseNameOf(node.path).endsWith('.htm') || baseNameOf(node.path).endsWith('.html') ? baseNameOf(node.path) : `${node.title}.html`)
+      : exportMarkdownFilename(node.path, node.title)
+    downloadMarkdownFile(filename, body)
+    toast(t('docs.toast.exported', { name: filename }), { tone: 'ok' })
+  }, [byPath, bodyOf, toast, t])
+
+  const handleRefreshDocs = useCallback(async () => {
+    if (live) {
+      await docSync.hydrate()
+    } else {
+      await new Promise((r) => window.setTimeout(r, 220))
+    }
+    toast(t('docs.ptr.done'), { tone: 'ok' })
+  }, [live, toast, t])
+
+  const startRenameSmart = useCallback((node: DocNode) => {
+    setCtxMenu(null)
+    if (phone && !drawer) {
+      setMobileRenameTarget(node)
+      setMobileRenameValue(node.type === 'folder' ? baseNameOf(node.path) : node.title)
+      return
+    }
+    startRename(node)
+  }, [phone, drawer, startRename])
+
+  const commitMobileRename = useCallback(async () => {
+    const node = mobileRenameTarget
+    const nextName = mobileRenameValue.trim()
+    setMobileRenameTarget(null)
+    setMobileRenameValue('')
+    if (!node || !nextName) return
+    const isFolder = node.type === 'folder'
+    const f = isFolder ? folderByPath.get(node.path) : docByPath.get(node.path)
+    if (!f) return
+    const parent = parentDirOf(node.path)
+    const htmlDoc = !isFolder && isHtmlDocPath(node.path)
+    const htmlExt = htmlDoc ? (/\.htm$/i.test(node.path) ? '.htm' : '.html') : ''
+    const displayTitle = htmlDoc ? nextName.replace(/\.html?$/i, '').trim() || nextName : nextName
+    const baseFallback = htmlDoc ? baseNameOf(node.path).replace(/\.html?$/i, '') : baseNameOf(node.path)
+    const seg = readableSegment(displayTitle, baseFallback) + htmlExt
+    const target = parent ? `${parent}/${seg}` : seg
+    if (isFolder) {
+      if (target === node.path) return
+      const res = await moveDoc(node.path, target, 'folder')
+      if (res.ok) {
+        recordMovedPath(node.path, target)
+        toast(t('docs.rename.done'), { tone: 'ok' })
+      } else {
+        toast(t('docs.toast.moveFail', { reason: res.message ?? res.code ?? 'error' }), { tone: 'danger' })
+      }
+      return
+    }
+    let finalPath = node.path
+    if (target !== node.path) {
+      if (live) await waitForDocIdle(node.path)
+      const res = await moveDoc(node.path, target, 'doc')
+      if (!res.ok) {
+        toast(t('docs.toast.moveFail', { reason: res.message ?? res.code ?? 'error' }), { tone: 'danger' })
+        return
+      }
+      finalPath = target
+      recordMovedPath(node.path, target)
+      toast(t('docs.rename.done'), { tone: 'ok' })
+    } else {
+      toast(t('docs.rename.done'), { tone: 'ok' })
+    }
+    const curB = edits[finalPath] ?? edits[node.path] ?? bodyOf(f)
+    const nextB = htmlDoc ? replaceHtmlTitle(curB, displayTitle) : replaceH1(curB, nextName)
+    if (nextB !== curB) putDocumentBody(finalPath, nextB, { updatedAt: localIso(currentTime()), by: 'human' })
+    if (curPath === node.path && finalPath !== node.path) go('docs', finalPath)
+  }, [mobileRenameTarget, mobileRenameValue, folderByPath, docByPath, moveDoc, recordMovedPath, toast, t, live, edits, bodyOf, putDocumentBody, curPath, go])
 
   /* ---------- open / create folder AGENTS.md rules ---------- */
   const openFolderRules = useCallback((folderPath: string) => {
@@ -1048,6 +1318,13 @@ function DocsPageInner({ param, go }: PageProps) {
       }
       const el = e.target as HTMLElement
       const typing = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable
+      if (e.key === 'F2' && !typing && !e.metaKey && !e.ctrlKey && !e.altKey && cur && !isGuidePath(cur.node.path) && cur.node.zone !== 'system' && !CORE_DIR_SET.has(cur.node.path)) {
+        e.preventDefault()
+        e.stopImmediatePropagation()
+        if (sideCollapsed) setSideCollapsed(false)
+        startRenameSmart(cur.node)
+        return
+      }
       if (e.key === '/' && !typing && !e.metaKey && !e.ctrlKey && !e.altKey && searchRef.current) {
         e.preventDefault(); e.stopImmediatePropagation()
         if (sideCollapsed) setSideCollapsed(false)
@@ -1056,13 +1333,29 @@ function DocsPageInner({ param, go }: PageProps) {
     }
     window.addEventListener('keydown', k, true)
     return () => window.removeEventListener('keydown', k, true)
-  }, [onActive, sideCollapsed, setSideCollapsed])
+  }, [onActive, sideCollapsed, setSideCollapsed, cur, startRenameSmart])
+
+  const parsedRouteQuery = useMemo(() => parseRouteQuery(query), [query])
+  const routeTargetLine = useMemo(() => {
+    const raw = parsedRouteQuery.get('line')
+    if (!raw) return undefined
+    const n = Number(raw)
+    return Number.isInteger(n) && n >= 1 ? n : undefined
+  }, [parsedRouteQuery])
+  const routeTargetQuery = parsedRouteQuery.get('q') ?? undefined
+  const targetNonceRef = useRef(0)
+  const routeTargetNonce = useMemo(() => {
+    if (!routeTargetLine) return 0
+    targetNonceRef.current += 1
+    return targetNonceRef.current
+  }, [param, query, routeTargetLine])
 
   useEffect(() => {
-    readRef.current?.scrollTo({ top: 0 })
+    if (!routeTargetLine) readRef.current?.scrollTo({ top: 0 })
     setQ('')
+    setHtmlScrollHeading(null)
     if (param) setSeen((s) => (s.has(param) ? s : new Set(s).add(param)))
-  }, [param])
+  }, [param, routeTargetLine])
   useEffect(() => {
     if (!drawer || !onActive) return
     const k = (e: KeyboardEvent) => { if (e.key === 'Escape') setDrawer(false) }
@@ -1128,6 +1421,7 @@ function DocsPageInner({ param, go }: PageProps) {
               zone,
               inTitle: title.toLowerCase().includes(trimmed.toLowerCase()),
               rawSnippet: h.snippet,
+              ...(h.line !== undefined ? { line: h.line } : {}),
               matchedBy: h.matchedBy,
               score: h.score ?? h.rank,
             }
@@ -1150,6 +1444,24 @@ function DocsPageInner({ param, go }: PageProps) {
   const trimmedQ = q.trim()
   const activeRemote = live && trimmedQ.length >= 2 && remoteSearch?.q === trimmedQ ? remoteSearch : null
   const hits = activeRemote ? activeRemote.hits : localHits
+
+  useEffect(() => {
+    setSearchActiveIdx(0)
+  }, [trimmedQ, hits.length])
+
+  const handleSearchNavigate = useCallback((action: 'down' | 'up' | 'enter') => {
+    if (hits.length === 0) return
+    if (action === 'down') {
+      setSearchActiveIdx((i) => (i + 1) % hits.length)
+      return
+    }
+    if (action === 'up') {
+      setSearchActiveIdx((i) => (i - 1 + hits.length) % hits.length)
+      return
+    }
+    const picked = hits[Math.max(0, Math.min(searchActiveIdx, hits.length - 1))]
+    if (picked) openDoc(picked.path, picked.line, trimmedQ)
+  }, [hits, searchActiveIdx, openDoc, trimmedQ])
 
   /* ---------- writes (undoable) ---------- */
   const writeBody = (f: Flat, next: string, msg: string, by: Meta['by'] = 'human') => {
@@ -1189,6 +1501,23 @@ function DocsPageInner({ param, go }: PageProps) {
       pendingMoveSavesRef.current.set(targetPath, next)
       return
     }
+    const prevBody = bodyOf(f)
+    if (!live && prevBody !== next) {
+      setLocalHistory((prev) => {
+        const list = prev[targetPath] ?? []
+        const last = list[0]
+        // Avoid pushing a duplicate snapshot if identical to the top entry.
+        if (last?.body === prevBody) return prev
+        const nextRevNum = (last?.revision ?? 0) + 1
+        return {
+          ...prev,
+          [targetPath]: [
+            { by: t('common.you'), agent: false, ago: 0, at: currentTime().toISOString(), summary: `${t('docs.rev.edited')} · #${nextRevNum}`, revision: nextRevNum, body: prevBody },
+            ...list,
+          ].slice(0, 20),
+        }
+      })
+    }
     putDocumentBody(targetPath, next, { updatedAt: localIso(currentTime()), by: 'human' })
     setMetaEdits((m) => ({ ...m, [targetPath]: { by: 'human', ago: 0 } }))
   }
@@ -1212,7 +1541,31 @@ function DocsPageInner({ param, go }: PageProps) {
   const previewCtx: MdCtx = { resolve, open: () => {}, docPath: cur?.node.path, onPreviewImage: (img) => setLightboxImage(img) }
   const toggle = (p: string) => setOpen((o) => { const n = new Set(o); if (n.has(p)) n.delete(p); else n.add(p); return n })
   const collapseAll = () => setOpen(new Set())
-  const home = useCallback(() => { setQ(''); setDrawer(false); go('docs', '@home') }, [go])
+  const home = useCallback(() => { phoneDocStackRef.current = []; setQ(''); setDrawer(false); go('docs', '@home') }, [go])
+
+  const phoneBack = useCallback(() => {
+    const { target, rest } = popPhoneDocStack(phoneDocStackRef.current)
+    phoneDocStackRef.current = rest
+    if (target && byPath.has(target)) {
+      skipPhoneStackPushRef.current = true
+      openDoc(target)
+      return
+    }
+    home()
+  }, [byPath, openDoc, home])
+
+  useEffect(() => {
+    if (!phone || !onActive) return
+    return registerBackHandler(() => {
+      if (moveTarget) { setMoveTarget(null); return true }
+      if (mobileRenameTarget) { setMobileRenameTarget(null); return true }
+      if (aboutSheet) { setAboutSheet(false); return true }
+      if (ctxMenu) { setCtxMenu(null); return true }
+      if (drawer) { setDrawer(false); return true }
+      if (cur && !q.trim()) { phoneBack(); return true }
+      return false
+    })
+  }, [phone, onActive, moveTarget, mobileRenameTarget, aboutSheet, ctxMenu, drawer, cur, q, phoneBack])
 
   const goHist = useCallback((delta: -1 | 1) => {
     const res = stepWorkspaceHistory(ws, delta)
@@ -1268,6 +1621,7 @@ function DocsPageInner({ param, go }: PageProps) {
     toggle,
     onOpen: openDoc,
     onContextMenu: openCtxMouse,
+    onLongPress: (x: number, y: number, n: DocNode) => openCtxAt(x, y, n),
     onQuickCreate: (n: DocNode) => createDocIn(n.path),
     onQuickMenu: openCtxBtn,
     renamingTarget,
@@ -1281,6 +1635,8 @@ function DocsPageInner({ param, go }: PageProps) {
     onNewFolderCommit: () => { void commitNewFolder() },
     onNewFolderCancel: () => { setCreatingFolderIn(null); setNewFolderName('') },
     onDropMove: (s: string, sf: boolean, tg: string, tf: boolean, pos: 'into' | 'before' | 'after') => { void handleDropMove(s, sf, tg, tf, pos) },
+    sharedDragRef: sharedTreeDragRef,
+    onDragStateChange: (p: DocTreeDragPayload | null) => { setTreeDragging(p); if (!p) setRootDropOver(false) },
     recentAgent,
     iconOf: navIcon,
   }
@@ -1317,10 +1673,36 @@ function DocsPageInner({ param, go }: PageProps) {
         >
           <Search size={14} aria-hidden />
           <span className="clamp-1 grow">{t('docs.nav.quickSwitch')}</span>
-          <kbd className="docs-side-kbd">⌘O</kbd>
+          <kbd className="docs-side-kbd">{formatShortcut('Mod+O')}</kbd>
         </button>
       </div>
-      <div className="docs-side-tree scroll-y">
+      <div
+        className={cx('docs-side-tree scroll-y', rootDropOver && 'is-root-drop-over')}
+        onDragOver={(e) => {
+          const src = sharedTreeDragRef.current
+          if (!src || !parentDirOf(src.path)) return
+          if (e.target === e.currentTarget || (e.target as HTMLElement)?.closest?.('.docs-tree-root-drop')) {
+            e.preventDefault()
+            e.dataTransfer.dropEffect = 'move'
+            if (!rootDropOver) setRootDropOver(true)
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setRootDropOver(false)
+        }}
+        onDrop={(e) => {
+          const src = parseDocTreeDragData(e.dataTransfer, sharedTreeDragRef.current)
+          if (!src || !parentDirOf(src.path)) return
+          if (e.target === e.currentTarget || (e.target as HTMLElement)?.closest?.('.docs-tree-root-drop')) {
+            e.preventDefault()
+            e.stopPropagation()
+            sharedTreeDragRef.current = null
+            setTreeDragging(null)
+            setRootDropOver(false)
+            void handleDropToRoot(src)
+          }
+        }}
+      >
         {pinnedFiles.length > 0 && (
           <div className="docs-side-pinned">
             <div className="docs-side-sec-h">{t('docs.nav.pinned')}</div>
@@ -1331,6 +1713,7 @@ function DocsPageInner({ param, go }: PageProps) {
                     type="button"
                     className={cx('docs-trow docs-pin-row', curPath === f.node.path && 'is-cur')}
                     onClick={() => openDoc(f.node.path)}
+                    onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); openCtxMouse(e, f.node) }}
                     title={f.node.path}
                   >
                     <Pin size={12} className="docs-pin-ic" aria-hidden />
@@ -1339,6 +1722,31 @@ function DocsPageInner({ param, go }: PageProps) {
                 </li>
               ))}
             </ul>
+          </div>
+        )}
+        {treeDragging && parentDirOf(treeDragging.path) !== '' && (
+          <div
+            className={cx('docs-tree-root-drop', rootDropOver && 'is-over')}
+            data-testid="docs-tree-root-drop"
+            onDragOver={(e) => {
+              e.preventDefault()
+              e.stopPropagation()
+              e.dataTransfer.dropEffect = 'move'
+              setRootDropOver(true)
+            }}
+            onDragLeave={() => setRootDropOver(false)}
+            onDrop={(e) => {
+              e.preventDefault()
+              e.stopPropagation()
+              const src = parseDocTreeDragData(e.dataTransfer, sharedTreeDragRef.current)
+              sharedTreeDragRef.current = null
+              setTreeDragging(null)
+              setRootDropOver(false)
+              if (src && parentDirOf(src.path)) void handleDropToRoot(src)
+            }}
+          >
+            <FolderInput size={13} aria-hidden />
+            <span>{t('docs.tree.dropRoot')}</span>
           </div>
         )}
         <div className="docs-side-sec-row">
@@ -1353,7 +1761,7 @@ function DocsPageInner({ param, go }: PageProps) {
               <ChevronsDownUp size={12} aria-hidden />
             </button>
             {desktop && (
-              <button type="button" className="docs-side-mini" title={t('docs.tree.hideSide')} aria-label={t('docs.tree.hideSide')} onClick={() => setSideCollapsed(true)}>
+              <button type="button" className="docs-side-mini" title={adaptShortcutText(t('docs.tree.hideSide'))} aria-label={adaptShortcutText(t('docs.tree.hideSide'))} onClick={() => setSideCollapsed(true)}>
                 <PanelLeftClose size={12} aria-hidden />
               </button>
             )}
@@ -1369,7 +1777,19 @@ function DocsPageInner({ param, go }: PageProps) {
       )}
     </div>
   )
-  const search = <SearchBox ref={searchRef} value={q} onChange={setQ} />
+  const search = <SearchBox ref={searchRef} value={q} onChange={setQ} onNavigate={handleSearchNavigate} />
+
+  const wikilinkCandidates = useMemo(
+    () => visibleFiles
+      .filter((f) => f.node.zone !== 'sealed' && !isGuidePath(f.node.path))
+      .map((f) => ({
+        path: f.node.path,
+        title: f.node.title,
+        crumb: f.trail.map((x) => x.title).join(' / ') || undefined,
+        type: f.node.type,
+      })),
+    [visibleFiles],
+  )
 
   /* ---------- workbench start page (Plan C) ---------- */
   const { workbenchFolders, workbenchUserFolders } = useMemo(() => {
@@ -1400,6 +1820,8 @@ function DocsPageInner({ param, go }: PageProps) {
       onQuickSwitch={() => setQsOpen(true)}
       onUploadHtml={() => triggerHtmlUpload(activeCreateDir())}
       onImportObsidian={() => setObsidianImportOpen(true)}
+      onContextMenu={openCtxMouse}
+      onLongPress={(x, y, node) => openCtxAt(x, y, node)}
     />
   )
 
@@ -1591,6 +2013,7 @@ function DocsPageInner({ param, go }: PageProps) {
     </div>
   )
 
+  const [showInboxSource, setShowInboxSource] = useState(false)
   const docView = (f: Flat) => {
     const latestAgentRev = live ? revsOf(f).find((r, idx) => idx === 0 && r.agent && r.changesetId) : undefined
     const showAllTodosFirst = f.node.path === 'inbox/tasks' && !sourceMode
@@ -1612,13 +2035,30 @@ function DocsPageInner({ param, go }: PageProps) {
             </Button>
           </div>
         )}
-        {showAllTodosFirst && <AllTodosPanel todos={todos} ctx={ctx} onToggle={toggleTodo} />}
+        {showAllTodosFirst && (
+          <AllTodosPanel
+            todos={todos}
+            ctx={ctx}
+            onToggle={toggleTodo}
+            onOpenBoard={() => go('today', 'board')}
+          />
+        )}
         {showAllTodosFirst && (
           <div className="docs-all-todos-docsep">
-            <span className="eyebrow">{t('docs.allTodos.sourceDoc')}</span>
+            <button
+              type="button"
+              className="docs-all-todos-src-toggle"
+              aria-expanded={showInboxSource}
+              onClick={() => setShowInboxSource((v) => !v)}
+              data-testid="docs-inbox-source-toggle"
+            >
+              <span className="eyebrow">{t('docs.allTodos.sourceDoc')}</span>
+              <span className="faint">{showInboxSource ? t('docs.allTodos.hideSource') : t('docs.allTodos.showSource')}</span>
+            </button>
           </div>
         )}
         {sourceMode && afterH1Content}
+        {(!showAllTodosFirst || showInboxSource) && (
         <LiveDoc
           ref={liveDocRef}
           key={editorKeyRef.current.get(f.node.path) ?? f.node.path}
@@ -1636,8 +2076,14 @@ function DocsPageInner({ param, go }: PageProps) {
           templateBar={templateBarFor(f)}
           onStatusChange={desktop ? setLiveStatus : undefined}
           hideInlineStatus={desktop}
+          wikilinkDocs={wikilinkCandidates}
+          targetLine={routeTargetLine}
+          targetQuery={routeTargetQuery}
+          targetNonce={routeTargetNonce}
+          onPickImage={() => imgInputRef.current?.click()}
           onSave={(next) => saveLive(f, next)}
         />
+        )}
       </article>
     )
   }
@@ -1689,8 +2135,8 @@ function DocsPageInner({ param, go }: PageProps) {
       <button
         type="button"
         className="docs-tab-add"
-        aria-label={t('docs.tabs.newOrSwitch')}
-        title={t('docs.tabs.newOrSwitch')}
+        aria-label={adaptShortcutText(t('docs.tabs.newOrSwitch'))}
+        title={adaptShortcutText(t('docs.tabs.newOrSwitch'))}
         onClick={() => setQsOpen(true)}
       >
         <Plus size={13} aria-hidden />
@@ -1701,7 +2147,7 @@ function DocsPageInner({ param, go }: PageProps) {
   const toolbar = (f?: Flat) => (
     <div className="docs-toolbar">
       {desktop && sideCollapsed && (
-        <IconButton icon={PanelLeftOpen} label={t('docs.tree.showSide')} onClick={() => setSideCollapsed(false)} />
+        <IconButton icon={PanelLeftOpen} label={adaptShortcutText(t('docs.tree.showSide'))} onClick={() => setSideCollapsed(false)} />
       )}
       {desktop && (
         <div className="docs-hist-btns">
@@ -1713,7 +2159,8 @@ function DocsPageInner({ param, go }: PageProps) {
           </button>
         </div>
       )}
-      {phone && f && <IconButton icon={ArrowLeft} label={t('docs.back')} onClick={home} />}
+      {phone && f && <IconButton icon={ArrowLeft} label={t('docs.back')} onClick={phoneBack} />}
+      {phone && <IconButton icon={PanelLeft} label={t('docs.tree.open')} data-testid="docs-mobile-tree-btn" onClick={() => setDrawer(true)} />}
       {f ? (
         phone
           ? <h2 className="docs-tb-title clamp-1 grow">{titleOf(f.node)}</h2>
@@ -1755,43 +2202,79 @@ function DocsPageInner({ param, go }: PageProps) {
         : <Button icon={Pencil} onClick={() => startEdit(f)}>{t('common.edit')}</Button>)}
       {f && isDoc && !isEditing && (desktop
         ? <IconButton icon={aboutOpen ? PanelRightClose : PanelRightOpen} label={t(aboutOpen ? 'docs.about.hide' : 'docs.about.show')} onClick={() => setAboutOpen((v) => !v)} aria-pressed={aboutOpen} />
-        : <IconButton icon={Info} label={t('docs.about.title')} onClick={() => setAboutSheet(true)} />)}
+        : phone
+          ? <IconButton icon={MoreHorizontal} label={t('docs.ctx.more')} data-testid="docs-mobile-more-btn" onClick={(e) => openCtxBtn(e, f.node)} />
+          : <IconButton icon={Info} label={t('docs.about.title')} onClick={() => setAboutSheet(true)} />)}
     </div>
   )
 
+  const handleJumpHeading = useCallback((h: OutlineHeading) => {
+    if (curIsHtml) {
+      htmlScrollNonceRef.current += 1
+      setHtmlScrollHeading({ id: h.id, index: h.line, nonce: htmlScrollNonceRef.current })
+      return
+    }
+    jumpToHeadingLine(h.line, readRef.current)
+  }, [curIsHtml])
+
   let center: ReactNode
-  if (q.trim()) center = <div className="docs-pad"><SearchResults q={q} hits={hits} mode={activeRemote?.mode} degradedReason={activeRemote?.degradedReason} loading={searchLoading} onOpen={openDoc} onClear={() => { setQ(''); searchRef.current?.focus() }} /></div>
+  if (q.trim()) center = <div className="docs-pad"><SearchResults q={q} hits={hits} mode={activeRemote?.mode} degradedReason={activeRemote?.degradedReason} loading={searchLoading} activeIdx={searchActiveIdx} onActiveIdxChange={setSearchActiveIdx} onOpen={openDoc} onClear={() => { setQ(''); searchRef.current?.focus() }} /></div>
   else if (showAll) center = <div className="docs-pad"><AllFiles rows={visibleFileRows} onOpen={openDoc} onBack={home} onAsk={(dir) => { prefillDraft(CHIEF_SESSION, t('docs.all.prefill', { dir })); go('chat', CHIEF_SESSION) }} /></div>
   else if (area) center = <div className="docs-pad">{areaView}</div>
   else if (param && !showHome && !cur) {
     const reason = deepLink && deepLink.path === resolvedParam ? deepLink.status : (live ? 'loading' : 'not_found')
-    center = <NotFound path={param} reason={reason === 'loaded' ? 'not_found' : reason} onHome={home} onRetry={reason === 'error' || reason === 'offline' ? () => setDeepLinkRetry((n) => n + 1) : undefined} />
+    const normReason = reason === 'loaded' ? 'not_found' : reason
+    const creatable = normReason === 'not_found' ? canCreateMissingPath(param) : null
+    center = (
+      <NotFound
+        path={param}
+        reason={normReason}
+        onHome={home}
+        onRetry={reason === 'error' || reason === 'offline' ? () => setDeepLinkRetry((n) => n + 1) : undefined}
+        onCreate={creatable ? () => createMissingDoc(creatable) : undefined}
+      />
+    )
   }
   else if (cur && isEditing) center = <Editor key={cur.node.path} phone={phone} title={cur.node.title} body={curBody} draft={draft} setDraft={(v) => setDrafts((d) => ({ ...d, [cur.node.path]: v }))} attempted={attempted} issues={issues} onSave={save}
     onDiscard={(latest) => (latest !== curBody ? setDiscardAsk(true) : discard())} ctx={previewCtx} dirty={draft !== curBody} />
-  else if (cur && isDoc && curIsHtml) center = <HtmlDocView key={cur.node.path} path={cur.node.path} body={curBody} live={live} phone={phone} readOnly={!liveEditable(cur)} onSave={(next) => saveLive(cur, next)} />
+  else if (cur && isDoc && curIsHtml) center = <HtmlDocView key={cur.node.path} path={cur.node.path} body={curBody} live={live} phone={phone} readOnly={!liveEditable(cur)} scrollHeading={htmlScrollHeading} onSave={(next) => saveLive(cur, next)} />
   else if (cur && isDoc) center = <div className="docs-pad docs-pad-doc">{docView(cur)}</div>
   else if (cur) center = <div className="docs-pad">{folderView}</div>
   else center = <div className="docs-pad">{homeView}</div>
 
   const showToolbar = (!q.trim() && !isEditing) && Boolean(cur || (desktop && sideCollapsed))
   const sideAbout = desktop && isDoc && aboutOpen && !isEditing && !q.trim() && cur
-  const showFloatingToc = desktop && isDoc && !aboutOpen && !isEditing && !sourceMode && !q.trim() && !curIsHtml && Boolean(cur)
+  const showFloatingToc = desktop && isDoc && !aboutOpen && !isEditing && !sourceMode && !q.trim() && Boolean(cur)
   const isHtmlCenter = Boolean(cur && isDoc && curIsHtml && !q.trim() && !isEditing && !showAll && !area)
 
-  // phone: list view = search + home; doc view = full-screen reader
+  // phone: list view = tree drawer + search + pull-to-refresh home; doc view = full-screen reader with swipe-back
   if (phone) {
     return (
       <div className="page-full docs-page docs-phone">
         {cur && !q.trim() ? (
-          <>
+          <SwipeBackLayer mode="inline" active={!isEditing} onBack={phoneBack} className="docs-phone-reader">
             {!isEditing && showToolbar && toolbar(cur)}
             <div className={cx('docs-center', isHtmlCenter && 'is-html')} ref={readRef}>{center}</div>
-          </>
+          </SwipeBackLayer>
         ) : (
           <>
-            <div className="docs-topsearch">{search}</div>
-            <div className={cx('docs-center', isHtmlCenter && 'is-html')} ref={readRef}>{center}</div>
+            <div className="docs-topsearch">
+              <IconButton icon={PanelLeft} label={t('docs.tree.open')} data-testid="docs-mobile-tree-btn" onClick={() => setDrawer(true)} />
+              {search}
+              <IconButton icon={Plus} label={t('docs.create.doc')} onClick={() => createDocIn(activeCreateDir())} />
+              <IconButton icon={Search} label={t('shell.search')} onClick={() => setCommandOpen(true)} />
+            </div>
+            <div className={cx('docs-center', isHtmlCenter && 'is-html')} ref={readRef}>
+              <PullToRefresh
+                enabled={!q.trim()}
+                onRefresh={handleRefreshDocs}
+                pullLabel={t('docs.ptr.pull')}
+                releaseLabel={t('docs.ptr.release')}
+                refreshingLabel={t('docs.ptr.refreshing')}
+              >
+                {center}
+              </PullToRefresh>
+            </div>
           </>
         )}
         {ctxMenu && ctxView()}
@@ -1819,11 +2302,29 @@ function DocsPageInner({ param, go }: PageProps) {
         {showToolbar && toolbar(cur)}
         <div className="docs-stage-wrap">
           <div className={cx('docs-center', isHtmlCenter && 'is-html', showFloatingToc && 'has-float-toc')} ref={readRef}>{center}</div>
-          {showFloatingToc && <FloatingToc body={curBody} path={cur!.node.path} />}
+          {showFloatingToc && <FloatingToc body={curBody} path={cur!.node.path} scrollContainerRef={readRef} onJumpHeading={handleJumpHeading} />}
           {sideAbout && (
             <aside className="docs-about" aria-label={t('docs.about.title')}>
               <div className="docs-about-scroll scroll-y">
-                <AboutPanel node={cur!.node} body={curBody} zone={cur!.node.zone} backlinks={backlinks} revs={revsOf(cur!)} access={accessOf(cur!)} onAccessChange={(a) => void setAccess(cur!, a)} onOpen={openDoc} linkedProject={matchedProject} projectSessions={matchedProjectSessions} onOpenSession={(sid) => go('chat', sid)} onRevertChangeset={(cid) => void revertRevision(cid)} />
+                <AboutPanel
+                  node={cur!.node}
+                  body={curBody}
+                  zone={cur!.node.zone}
+                  backlinks={backlinks}
+                  revs={revsOf(cur!)}
+                  access={accessOf(cur!)}
+                  onAccessChange={(a) => void setAccess(cur!, a)}
+                  onOpen={openDoc}
+                  linkedProject={matchedProject}
+                  projectSessions={matchedProjectSessions}
+                  onOpenSession={(sid) => go('chat', sid)}
+                  onRevertChangeset={(cid) => void revertRevision(cid)}
+                  onFetchRevisionBody={(rev) => fetchRevisionBody(cur!.node.path, rev)}
+                  onRestoreRevision={(restoredBody, rev) => restoreRevision(cur!, restoredBody, rev)}
+                  canRestore={liveEditable(cur!)}
+                  scrollContainerRef={readRef}
+                  onJumpHeading={handleJumpHeading}
+                />
               </div>
             </aside>
           )}
@@ -1842,14 +2343,65 @@ function DocsPageInner({ param, go }: PageProps) {
     const isSharded = node.path === 'calendar' || node.path.startsWith('calendar/') || node.path.startsWith('journal/')
     const canCreateInside = isFolder && !isSystem && !isSharded && node.path !== 'memory'
     const canRename = !isSystem && !isCoreRoot && !isGuidePath(node.path)
+    const canMove = !isSystem && !isCoreRoot && !isGuidePath(node.path)
     const canDelete = !isSystem && !isCoreRoot && !isGuidePath(node.path)
     const docFlat = !isFolder ? byPath.get(node.path) : undefined
     const fm = docFlat ? parseFrontmatter(bodyOf(docFlat)) : null
     const pinned = Boolean(fm && 'fields' in fm && fm.fields.pinned === 'true')
     const menuTemplates = DOC_TEMPLATES.filter((tpl) => tpl.id !== 'memory' && tpl.id !== 'guide' && tpl.id !== 'daily' && tpl.id !== 'blank')
 
+    if (phone) {
+      const sheetItems: ContextMenuEntry[] = []
+      if (canCreateInside) {
+        sheetItems.push({ id: 'new-doc', label: t('docs.create.doc'), icon: <FilePlus2 size={15} aria-hidden />, onSelect: () => { setDrawer(false); createDocIn(node.path) } })
+        if (node.path !== 'journal') {
+          sheetItems.push({ id: 'new-folder', label: t('docs.ctx.newSubfolder'), icon: <FolderPlus size={15} aria-hidden />, onSelect: () => startNewFolder(node.path) })
+        }
+        sheetItems.push({ kind: 'separator' })
+      }
+      if (!isFolder && curPath === node.path) {
+        sheetItems.push({ id: 'about', label: t('docs.about.title'), icon: <Info size={15} aria-hidden />, onSelect: () => { setCtxMenu(null); setAboutSheet(true) } })
+      }
+      if (canRename) {
+        sheetItems.push({ id: 'rename', label: t('docs.rename.action'), icon: <Pencil size={15} aria-hidden />, onSelect: () => startRenameSmart(node) })
+      }
+      if (canMove) {
+        sheetItems.push({ id: 'move', label: t('docs.ctx.moveTo'), icon: <FolderInput size={15} aria-hidden />, onSelect: () => { setCtxMenu(null); setMoveTarget(node) } })
+      }
+      if (!isFolder && !isSystem && !isHtmlDocPath(node.path)) {
+        sheetItems.push({ id: 'pin', label: t(pinned ? 'docs.ctx.unpin' : 'docs.ctx.pin'), icon: pinned ? <PinOff size={15} aria-hidden /> : <Pin size={15} aria-hidden />, onSelect: () => togglePinDoc(node) })
+      }
+      if (!isFolder) {
+        sheetItems.push({ id: 'copy-link', label: t('docs.ctx.copyLink'), icon: <Copy size={15} aria-hidden />, onSelect: () => copyWikilink(node) })
+        if (!isSystem) {
+          sheetItems.push({ id: 'duplicate', label: t('docs.ctx.duplicate'), icon: <FilePlus2 size={15} aria-hidden />, onSelect: () => duplicateDoc(node) })
+        }
+        sheetItems.push({ id: 'export', label: t('docs.ctx.exportMd'), icon: <Download size={15} aria-hidden />, onSelect: () => exportDoc(node) })
+      }
+      if (isFolder) {
+        sheetItems.push({ id: 'rules', label: t('docs.ctx.folderRules'), icon: <Settings size={15} aria-hidden />, onSelect: () => { setDrawer(false); openFolderRules(node.path) } })
+      }
+      if (canDelete) {
+        sheetItems.push({ kind: 'separator' })
+        sheetItems.push({ id: 'delete', label: isFolder ? t('docs.ctx.deleteFolder') : t('docs.delete.action'), icon: <Trash2 size={15} aria-hidden />, danger: true, onSelect: () => requestDelete(node) })
+      }
+      return (
+        <ContextMenu
+          open
+          anchor={{ kind: 'point', x: ctxMenu!.x, y: ctxMenu!.y }}
+          title={titleOf(node)}
+          mode="sheet"
+          items={sheetItems}
+          onClose={() => setCtxMenu(null)}
+        />
+      )
+    }
+
+    const menuLeft = Math.max(8, Math.min(ctxMenu!.x, window.innerWidth - 236))
+    const menuTop = Math.max(8, Math.min(ctxMenu!.y, window.innerHeight - (ctxMenu!.showTpl ? 460 : 380)))
+
     return createPortal((
-      <div className="docs-ctxmenu" style={{ left: ctxMenu!.x, top: ctxMenu!.y }} role="menu"
+      <div className="docs-ctxmenu" style={{ left: menuLeft, top: menuTop }} role="menu"
         onPointerDown={(e) => e.stopPropagation()} onContextMenu={(e) => e.preventDefault()}>
         {canCreateInside && (
           <>
@@ -1887,9 +2439,15 @@ function DocsPageInner({ param, go }: PageProps) {
           </>
         )}
         {canRename && (
-          <button role="menuitem" onClick={() => startRename(node)}>
+          <button role="menuitem" onClick={() => startRenameSmart(node)}>
             <Pencil size={14} aria-hidden />
             {t('docs.rename.action')}
+          </button>
+        )}
+        {canMove && (
+          <button role="menuitem" onClick={() => { setCtxMenu(null); setMoveTarget(node) }}>
+            <FolderInput size={14} aria-hidden />
+            {t('docs.ctx.moveTo')}
           </button>
         )}
         {!isFolder && !isSystem && !isHtmlDocPath(node.path) && (
@@ -1902,6 +2460,18 @@ function DocsPageInner({ param, go }: PageProps) {
           <button role="menuitem" onClick={() => copyWikilink(node)}>
             <Copy size={14} aria-hidden />
             {t('docs.ctx.copyLink')}
+          </button>
+        )}
+        {!isFolder && !isSystem && (
+          <button role="menuitem" onClick={() => duplicateDoc(node)}>
+            <FilePlus2 size={14} aria-hidden />
+            {t('docs.ctx.duplicate')}
+          </button>
+        )}
+        {!isFolder && (
+          <button role="menuitem" onClick={() => exportDoc(node)}>
+            <Download size={14} aria-hidden />
+            {t('docs.ctx.exportMd')}
           </button>
         )}
         {isFolder && (
@@ -1932,12 +2502,28 @@ function DocsPageInner({ param, go }: PageProps) {
           : t('docs.delete.bodyDoc', { name: deleteTarget.node.title })
       : ''
 
+    const moveDestinations = moveTarget ? (() => {
+      const isFolder = moveTarget.type === 'folder'
+      const curParent = parentDirOf(moveTarget.path)
+      const list: { path: string; label: string; current: boolean }[] = [
+        { path: '', label: t('docs.move.root'), current: curParent === '' },
+      ]
+      for (const f of folderByPath.values()) {
+        const n = f.node
+        if (n.virtual || n.zone === 'system' || n.zone === 'sealed') continue
+        if (n.path === 'system' || n.path.startsWith('system/') || n.path === 'memory' || n.path === 'calendar' || n.path.startsWith('calendar/') || n.path.startsWith('journal/')) continue
+        if (isFolder && (n.path === moveTarget.path || n.path.startsWith(moveTarget.path + '/'))) continue
+        list.push({ path: n.path, label: n.path, current: curParent === n.path })
+      }
+      return list
+    })() : []
+
     return (
       <>
-        {drawer && !desktop && !phone && (
+        {drawer && !desktop && createPortal(
           <>
-            <div className="scrim" onClick={() => setDrawer(false)} />
-            <aside className="docs-drawer" role="dialog" aria-modal="true" aria-label={t('docs.tree.label')}>
+            <div className="scrim docs-drawer-scrim" onClick={() => setDrawer(false)} />
+            <aside className="docs-drawer" role="dialog" aria-modal="true" aria-label={t('docs.tree.label')} data-testid="docs-tree-drawer">
               <div className="docs-drawer-h">
                 <h3 className="grow">{t('nav.docs')}</h3>
                 <IconButton icon={Plus} label={t('docs.create.doc')} onClick={() => { setDrawer(false); createDocIn(activeCreateDir()) }} />
@@ -1946,11 +2532,81 @@ function DocsPageInner({ param, go }: PageProps) {
               </div>
               {sidebarTrees}
             </aside>
-          </>
+          </>,
+          document.body,
+        )}
+        {moveTarget && (
+          <Overlay open title={t('docs.move.title')} onClose={() => setMoveTarget(null)}>
+            <div className="docs-move-list" role="listbox" aria-label={t('docs.move.title')}>
+              {moveDestinations.map((dest) => (
+                <button
+                  key={dest.path || '__root__'}
+                  type="button"
+                  role="option"
+                  aria-selected={dest.current}
+                  disabled={dest.current}
+                  className={cx('docs-move-opt', dest.current && 'is-cur')}
+                  onClick={() => {
+                    const targetNode = moveTarget
+                    setMoveTarget(null)
+                    void moveNodeToFolder(targetNode, dest.path)
+                  }}
+                >
+                  <Folder size={15} aria-hidden />
+                  <span className="clamp-1 grow">{dest.label}</span>
+                  {dest.current && <span className="faint">{t('docs.move.current')}</span>}
+                </button>
+              ))}
+              {moveDestinations.length === 0 && <p className="muted">{t('docs.move.empty')}</p>}
+            </div>
+          </Overlay>
+        )}
+        {mobileRenameTarget && (
+          <Overlay open title={t('docs.rename.action')} onClose={() => setMobileRenameTarget(null)}>
+            <form
+              className="stack gap-3"
+              onSubmit={(e) => {
+                e.preventDefault()
+                void commitMobileRename()
+              }}
+            >
+              <input
+                type="text"
+                className="input"
+                autoFocus
+                value={mobileRenameValue}
+                placeholder={t('docs.tree.renamePh')}
+                onChange={(e) => setMobileRenameValue(e.target.value)}
+              />
+              <div className="row gap-2 justify-end">
+                <Button variant="ghost" onClick={() => setMobileRenameTarget(null)}>{t('common.cancel')}</Button>
+                <Button variant="primary" type="submit" disabled={!mobileRenameValue.trim()}>{t('common.save')}</Button>
+              </div>
+            </form>
+          </Overlay>
         )}
         {aboutSheet && cur && isDoc && !desktop && (
           <Overlay open title={t('docs.about.title')} onClose={() => setAboutSheet(false)}>
-            <AboutPanel node={cur.node} body={curBody} zone={cur.node.zone} backlinks={backlinks} revs={revsOf(cur)} access={accessOf(cur)} onAccessChange={(a) => void setAccess(cur, a)} onOpen={(p) => { setAboutSheet(false); openDoc(p) }} hideTitle linkedProject={matchedProject} projectSessions={matchedProjectSessions} onOpenSession={(sid) => { setAboutSheet(false); go('chat', sid) }} onRevertChangeset={(cid) => void revertRevision(cid)} />
+            <AboutPanel
+              node={cur.node}
+              body={curBody}
+              zone={cur.node.zone}
+              backlinks={backlinks}
+              revs={revsOf(cur)}
+              access={accessOf(cur)}
+              onAccessChange={(a) => void setAccess(cur, a)}
+              onOpen={(p) => { setAboutSheet(false); openDoc(p) }}
+              hideTitle
+              linkedProject={matchedProject}
+              projectSessions={matchedProjectSessions}
+              onOpenSession={(sid) => { setAboutSheet(false); go('chat', sid) }}
+              onRevertChangeset={(cid) => void revertRevision(cid)}
+              onFetchRevisionBody={(rev) => fetchRevisionBody(cur.node.path, rev)}
+              onRestoreRevision={(restoredBody, rev) => restoreRevision(cur, restoredBody, rev)}
+              canRestore={liveEditable(cur)}
+              scrollContainerRef={readRef}
+              onJumpHeading={(h) => { setAboutSheet(false); handleJumpHeading(h) }}
+            />
           </Overlay>
         )}
         <ConfirmDialog open={!!sysAsk} title={t('docs.sys.askTitle')} body={t('docs.sys.askBody')} confirmLabel={t('docs.sys.askOk')} onClose={() => setSysAsk(null)}

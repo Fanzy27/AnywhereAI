@@ -1,5 +1,5 @@
-import { Lock, Plus, Trash2 } from '../../ui/icons'
-import { Button, IconButton } from '../../ui'
+import { Plus, Trash2 } from '../../ui/icons'
+import { Button, IconButton, SecretInput } from '../../ui'
 import { useT } from '../../lib/i18n'
 import type { McpSecretDraftRow } from '../../lib/api/mcp'
 import './mcp.css'
@@ -70,19 +70,15 @@ export function McpSecretRows({
                 aria-label={`${label} ${t('mcp.form.secretRowKey')}`}
                 onChange={(e) => updateRow(row.id, { key: e.target.value })}
               />
-              <div className="mcp-secret-input-wrap">
-                <input
-                  className="input"
-                  type="password"
-                  autoComplete="off"
-                  value={row.value}
-                  disabled={disabled}
-                  placeholder={isKept ? t('mcp.form.secretSavedPh') : t('mcp.form.secretNewPh')}
-                  aria-label={`${label} ${t('mcp.form.secretRowVal')}`}
-                  onChange={(e) => updateRow(row.id, { value: e.target.value, dirty: true })}
-                />
-                {isKept && <Lock size={14} className="mcp-secret-lock" aria-hidden />}
-              </div>
+              <SecretInput
+                autoComplete="off"
+                value={row.value}
+                disabled={disabled}
+                hasSaved={isKept}
+                placeholder={isKept ? t('mcp.form.secretSavedPh') : t('mcp.form.secretNewPh')}
+                ariaLabel={`${label} ${t('mcp.form.secretRowVal')}`}
+                onChange={(val) => updateRow(row.id, { value: val, dirty: true })}
+              />
               <IconButton
                 type="button"
                 icon={Trash2}

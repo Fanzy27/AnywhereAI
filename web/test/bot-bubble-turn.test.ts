@@ -123,6 +123,7 @@ test('Bot Plan B two-tier bubble stays default-collapsed across working/streamin
       botDone: string
       botPending: string
       botPendingEchoOnly: string
+      agentPendingEchoOnly: string
       agentWorking: string
       agentWorkingWithPending: string
       agentDone: string
@@ -205,6 +206,7 @@ test('Bot Plan B two-tier bubble stays default-collapsed across working/streamin
       botDone: renderTx(doneTx, { chief: true, running: false }),
       botPending: renderTx({ nodes: [], turns: {} } as never, { chief: true, running: false, pending: true }),
       botPendingEchoOnly: renderTx(echoOnlyTx, { chief: true, running: true, livePendingTurn: 1 }),
+      agentPendingEchoOnly: renderTx(echoOnlyTx, { chief: false, running: true, livePendingTurn: 1 }),
       agentWorking: renderTx(workingTx, { chief: false, running: true }),
       agentWorkingWithPending: renderTx(workingTx, { chief: false, running: true, livePendingTurn: 1 }),
       agentDone: renderTx(doneTx, { chief: false, running: false }),
@@ -255,8 +257,9 @@ test('Bot Plan B two-tier bubble stays default-collapsed across working/streamin
   // 5) Non-Bot Work Agent isolation: ZERO Bot bubble classes & process remains expanded by default (including with live pendingSend+pendingTurn!)
   assert.ok(!out.agentWorking.includes('cx-bot-turn') && !out.agentWorking.includes('cx-bot-drawer') && !out.agentWorking.includes('data-bot-drawer-head'), 'Work Agent working view never receives Bot bubble markup')
   assert.ok(out.agentWorking.includes('aria-expanded="true"'), 'Work Agent working process remains expanded by default')
-  assert.ok(out.agentWorkingWithPending.includes('data-pending-working=""') && !out.agentWorkingWithPending.includes('is-bot-pending'), 'Work Agent keeps non-Bot PendingWorkHeader during live send')
-  assert.ok(out.agentWorkingWithPending.includes('fetch_flights.py') && !out.agentWorkingWithPending.includes('cx-bot-turn'), 'Work Agent still renders live expanded process steps beneath PendingWorkHeader')
+  assert.ok(out.agentPendingEchoOnly.includes('data-pending-working=""') && !out.agentPendingEchoOnly.includes('is-bot-pending'), 'Before first turn block arrives, Work Agent keeps non-Bot PendingWorkHeader')
+  assert.ok(!out.agentWorkingWithPending.includes('data-pending-working') && out.agentWorkingWithPending.includes('data-turn-running="true"') && out.agentWorkingWithPending.includes('aria-expanded="true"'), 'Once live turn blocks arrive, Work Agent hands off to foldable TurnHeader with expand/collapse chevron')
+  assert.ok(out.agentWorkingWithPending.includes('fetch_flights.py') && !out.agentWorkingWithPending.includes('cx-bot-turn'), 'Work Agent still renders live expanded process steps beneath foldable TurnHeader')
   assert.ok(!out.agentDone.includes('cx-bot-turn') && !out.agentDone.includes('cx-bot-drawer') && !out.agentDone.includes('完成了 2 个步骤'), 'Work Agent completed view keeps original TurnHeader and flat layout')
   assert.ok(out.agentDone.includes('已完成，用时 2 分 42 秒'), 'Work Agent keeps original Completed TurnHeader text')
 })

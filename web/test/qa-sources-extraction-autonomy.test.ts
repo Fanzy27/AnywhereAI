@@ -504,7 +504,7 @@ test('REGRESSION E1/E2/E3/E4/E5: ExtractionCards, CompletedInboxDetail, Autonomy
   const autonomySrc = readFileSync(join(settingsDir, 'Autonomy.tsx'), 'utf8')
 
   // E1: CandidateCard.approve checks res.ok, hydrates docSync, and attaches Undo when changesetId present
-  assert.match(cardsSrc, /const res = await decideCandidate\(candidate\.id,\s*\{\s*action:\s*'approve'\s*\}\)/, 'CandidateCard.approve must inspect decideCandidate result')
+  assert.match(cardsSrc, /const res = await decideCandidate\(candidate\.id,\s*\{\s*action:\s*'approve'/, 'CandidateCard.approve must inspect decideCandidate result')
   assert.match(cardsSrc, /docBackend\(\)\.revert/, 'CandidateCard.approve must offer undo via docBackend().revert when changesetId is returned')
 
   // E1: CandidateCard.retry and FailedTaskCandidateCard.retry MUST check boolean return value of retryCandidate!

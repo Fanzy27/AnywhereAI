@@ -74,7 +74,7 @@ export function BotAvatar({
   className,
   style,
 }: {
-  agent?: Partial<Pick<Agent, 'id' | 'name' | 'role' | 'kind'>>
+  agent?: Partial<Pick<Agent, 'id' | 'botId' | 'color' | 'name' | 'role' | 'kind'>>
   size?: number | string
   mono?: boolean
   className?: string

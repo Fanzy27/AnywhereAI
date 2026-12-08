@@ -22,15 +22,19 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
+  type TouchEvent as ReactTouchEvent,
   type WheelEvent as ReactWheelEvent,
 } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { AlertCircle, CircleHelp, Loader2, ShieldQuestion } from 'lucide-react'
-import { Check, X } from '../../ui/icons'
+import { AlertCircle, ChevronDown, ChevronUp, CircleHelp, Loader2, ShieldQuestion } from 'lucide-react'
+import { Check, Search, X } from '../../ui/icons'
 import { MarkdownDelegateProvider, StateDot, type MarkdownFileMentions } from '@deepseek-ai/dsh-client-ui-primitives'
 import { OrcaDisclosureRow } from './OrcaDisclosureRow'
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
+import { useActivePage } from '../../lib/active'
+import { createImeGuard } from '../../ui/ime'
+import { findChatMatches, stepSearchIndex, type SearchableBlockLike } from './chatSearch'
 import {
   finalAnswerIds,
   isSilentNoReplyText,
@@ -340,6 +344,7 @@ interface RenderBlockProps {
   foldable: boolean
   collapsed: boolean
   tailId: string | undefined
+  keepBodyWhenCollapsed?: boolean
   flatBotTimeline?: boolean
   chiefSession: boolean
   running: boolean
@@ -364,7 +369,7 @@ interface RenderBlockProps {
 
 const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
   const t = useT()
-  const { b, headerTurn, turnMeta, closure, foldable, collapsed, tailId, flatBotTimeline, chiefSession, running, canResult, onResult, onForkMessage, onReplyMessage, onToggleTurn, onOpenFile, cwd, knownPaths, fileMentions, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl, onOpenWorkSession, onOpenAcceptance, sessions, go } = p
+  const { b, headerTurn, turnMeta, closure, foldable, collapsed, tailId, keepBodyWhenCollapsed, flatBotTimeline, chiefSession, running, canResult, onResult, onForkMessage, onReplyMessage, onToggleTurn, onOpenFile, cwd, knownPaths, fileMentions, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl, onOpenWorkSession, onOpenAcceptance, sessions, go } = p
 
   const header = headerTurn !== undefined && turnMeta !== undefined ? (
     <TurnHeader turn={headerTurn} meta={turnMeta} foldable={foldable} open={!collapsed} onToggle={() => onToggleTurn(headerTurn)} />
@@ -409,10 +414,11 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
     case 'user': return <UserMsg n={n} groupIndex={p.groupIndex} anchorKey={b.key} onOpenUrl={onOpenUrl} onOpenWorkSession={onOpenWorkSession} />
     case 'assistant': {
       const isTail = tailId === n.id
+      const showBody = !collapsed || isTail || keepBodyWhenCollapsed
       return (
         <div className="cx-response-seat" data-orca-key={b.key} data-orca-gidx={p.groupIndex}>
           {header}
-          {(!collapsed || isTail) && (
+          {showBody && (
             <AssistantMsg
               n={n}
               tail={isTail}
@@ -437,14 +443,34 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
     }
     case 'approval':
       if (n.state !== 'pending') {
-        return <div className="cx-step" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><div className="chat-line"><Check size={14} aria-hidden /><span className="cx-mono clamp-1">{n.action}</span><span className="faint">{t(`cx.approval.${n.state}`)}</span></div>{n.reply && <p className="cx-approval-reply"><span className="faint">{t('cx.approval.yourReply')}</span>{n.reply}</p>}</div>
+        const deniedOrExpired = n.state === 'deny' || n.state === 'expired'
+        return (
+          <div className="cx-step cx-approval-step" data-orca-key={b.key} data-orca-gidx={p.groupIndex} data-approval-state={n.state}>
+            {header}
+            <div className="chat-line cx-approval-line" data-approval-state={n.state}>
+              {deniedOrExpired ? <X size={14} aria-hidden /> : <Check size={14} aria-hidden />}
+              {n.action && <span className="cx-mono clamp-1 cx-approval-action" title={n.action}>{n.action}</span>}
+              <span className={cx('cx-approval-pill', `is-${n.state}`)}>{t(`cx.approval.${n.state}`)}</span>
+            </div>
+            {n.reply && <p className="cx-approval-reply"><span className="faint">{t('cx.approval.yourReply')}</span>{n.reply}</p>}
+          </div>
+        )
       }
-      return <div className="cx-step" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><div className="chat-line faint" data-decision-pending={n.id}><ShieldQuestion size={14} aria-hidden />{n.requestKind === 'unknown' ? t('cx.decision.inline.unknown') : t('cx.decision.inline.approval')}</div></div>
+      return (
+        <div className="cx-step cx-approval-step" data-orca-key={b.key} data-orca-gidx={p.groupIndex} data-approval-state="pending">
+          {header}
+          <div className="chat-line faint cx-approval-line is-pending" data-decision-pending={n.id}>
+            <ShieldQuestion size={14} aria-hidden />
+            <span className="cx-approval-pending-text">{n.requestKind === 'unknown' ? t('cx.decision.inline.unknown') : t('cx.decision.inline.approval')}</span>
+          </div>
+        </div>
+      )
     case 'question':
-      if (n.declined) return <div className="cx-step" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><div className="chat-line faint"><X size={14} aria-hidden />{t('cx.question.declined')}</div></div>
+      if (n.declined) return <div className="cx-step" data-orca-key={b.key} data-orca-gidx={p.groupIndex}>{header}<div className="chat-line faint"><X size={14} aria-hidden />{t('cx.question.declined')}</div></div>
       if (n.answers) {
         return (
           <div className="cx-question-record" data-orca-key={b.key} data-orca-gidx={p.groupIndex}>
+            {header}
             <OrcaDisclosureRow icon={<span className="orca-icon-pill is-edit" aria-hidden><StateDot state="done" /></span>} title={t('cx.question.completed')} open expandable={false} onToggle={() => {}}>
               {n.questions.map((q) => (
                 <div className="cx-question-reply" key={q.id}>
@@ -456,8 +482,8 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
           </div>
         )
       }
-      if (n.expired) return <div className="cx-step" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><div className="chat-line faint"><X size={14} aria-hidden />{t('cx.question.expired')}</div></div>
-      return <div className="cx-step" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><div className="chat-line faint" data-decision-pending={n.id}><CircleHelp size={14} aria-hidden />{t('cx.decision.inline.question')}</div></div>
+      if (n.expired) return <div className="cx-step" data-orca-key={b.key} data-orca-gidx={p.groupIndex}>{header}<div className="chat-line faint"><X size={14} aria-hidden />{t('cx.question.expired')}</div></div>
+      return <div className="cx-step" data-orca-key={b.key} data-orca-gidx={p.groupIndex}>{header}<div className="chat-line faint" data-decision-pending={n.id}><CircleHelp size={14} aria-hidden />{t('cx.decision.inline.question')}</div></div>
     case 'compaction':
       return <div className="cx-divider" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><span>{n.status === 'started' ? t('cx.compact.running') : n.status === 'done' ? t('cx.compact.done') : t('cx.compact.failed')}</span></div>
     case 'retry':
@@ -525,6 +551,8 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
   && a.foldable === b.foldable
   && a.collapsed === b.collapsed
   && a.tailId === b.tailId
+  && a.keepBodyWhenCollapsed === b.keepBodyWhenCollapsed
+  && a.flatBotTimeline === b.flatBotTimeline
   && a.chiefSession === b.chiefSession
   && a.running === b.running
   && a.canResult === b.canResult
@@ -626,7 +654,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   const [activeRailId, setActiveRailId] = useState<string | null>(null)
   const railTimer = useRef<number | null>(null)
 
-  const [collapsedTurns, setCollapsedTurns] = useState<Set<number>>(() => new Set())
+  const [collapsedTurns, setCollapsedTurns] = useState<Set<string>>(() => new Set())
   const [expandedTurns, setExpandedTurns] = useState<Set<string>>(() => new Set())
   const prevCount = useRef(nodes.length)
   const prevFirstId = useRef<string | undefined>(nodes[0]?.id)
@@ -681,10 +709,19 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       if (n.k === 'doc') continue
       if (n.k === 'info' && !n.goal) continue
       if (n.k === 'assistant' && isSilentNoReplyText(n.text)) continue
-      // Collapse a generic synthetic "Stopped" notice when an immediate reconciliation notice explains the reason.
+      // Collapse a generic synthetic "Stopped" notice when an immediate reconciliation notice explains the reason
+      // (skipping hidden nodes like `doc`, non-goal `info`, or silent `[NO_REPLY]` placeholders in between).
       if (n.k === 'notice' && n.tone === 'stopped') {
-        const next = nodes[i + 1]
-        if (next && next.k === 'notice' && next.code && SPECIFIC_RECONCILE_NOTICE_CODES.has(next.code)) continue
+        let nextVisible: TNode | undefined
+        for (let j = i + 1; j < nodes.length; j++) {
+          const cand = nodes[j]!
+          if (cand.k === 'doc') continue
+          if (cand.k === 'info' && !cand.goal) continue
+          if (cand.k === 'assistant' && isSilentNoReplyText(cand.text)) continue
+          nextVisible = cand
+          break
+        }
+        if (nextVisible && nextVisible.k === 'notice' && nextVisible.code && SPECIFIC_RECONCILE_NOTICE_CODES.has(nextVisible.code)) continue
       }
       if (isProcessNode(n)) {
         const last = raw[raw.length - 1]
@@ -716,7 +753,6 @@ export const OrcaTranscript = memo(function OrcaTranscript({
 
   const tails = useMemo(() => finalAnswerIds(nodes, turns), [nodes, turns])
   const liveTails = useMemo(() => {
-    if (!chiefSession) return new Map<number, string>()
     const turnAt: number[] = []
     let current = 0
     for (const n of nodes) {
@@ -736,7 +772,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       }
     }
     return out
-  }, [chiefSession, nodes, turns])
+  }, [nodes, turns])
   const silentTurns = useMemo(() => silentTurnNumbers(nodes, turns), [nodes, turns])
   const processTurns = useMemo(() => {
     const set = new Set<number>()
@@ -802,7 +838,6 @@ export const OrcaTranscript = memo(function OrcaTranscript({
 
   const turnsRef = useRef(turns); turnsRef.current = turns
   const chiefRef = useRef(chiefSession); chiefRef.current = chiefSession
-  const turnKey = (turn: number): number => turns[turn]?.startedAt ?? -turn
 
   const showPendingBubble = Boolean(pendingSend && (pendingSend.showBubble ?? true))
   const showPendingHeader = Boolean(pendingSend && (pendingSend.showHeader ?? !running))
@@ -826,39 +861,47 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     return map
   }, [blocks, turns, running, showPendingHeader, pendingTurn])
 
-  // Bot sessions (`chiefSession`): key drawer expansion by each turn's permanent first block key so expanding mid-turn
-  // stays open across turn completion and later sends (even when optimistic `sendMark.at` clamping releases on older turns).
-  const botTurnAnchors = useMemo(() => {
+  // Key turn fold state by each turn's permanent first block key so toggling mid-turn stays stable across
+  // turn completion and later sends (even when optimistic `sendMark.at` clamping releases on older turns).
+  const turnAnchors = useMemo(() => {
     const map = new Map<number, string>()
-    if (!chiefSession) return map
     for (const [b, tNo] of headers) {
       if (!map.has(tNo)) map.set(tNo, b.key)
     }
     return map
-  }, [chiefSession, headers])
-  const botTurnAnchorsRef = useRef(botTurnAnchors); botTurnAnchorsRef.current = botTurnAnchors
+  }, [headers])
+  const turnAnchorsRef = useRef(turnAnchors); turnAnchorsRef.current = turnAnchors
+  const collapsedTurnsRef = useRef(collapsedTurns); collapsedTurnsRef.current = collapsedTurns
+  const expandedTurnsRef = useRef(expandedTurns); expandedTurnsRef.current = expandedTurns
   // Bot sessions (`chiefSession`): work process drawers stay collapsed by default BOTH while running and after completion;
-  // clicking the drawer header expands/collapses on demand. Non-Bot Work Agents keep their own `collapsedTurns` behavior untouched.
-  const isTurnCollapsed = (turn: number): boolean => {
-    if (!chiefSession) return collapsedTurns.has(turnKey(turn))
-    const k = botTurnAnchors.get(turn) ?? String(turns[turn]?.startedAt ?? -turn)
-    return !expandedTurns.has(k)
-  }
-
-  const toggleTurn = useCallback((turn: number): void => {
-    const curTurns = turnsRef.current
-    if (chiefRef.current) {
-      const k = botTurnAnchorsRef.current.get(turn) ?? String(curTurns[turn]?.startedAt ?? -turn)
-      setExpandedTurns((prev) => { const next = new Set(prev); next.has(k) ? next.delete(k) : next.add(k); return next })
-    } else {
-      const k = curTurns[turn]?.startedAt ?? -turn
-      setCollapsedTurns((prev) => { const next = new Set(prev); next.has(k) ? next.delete(k) : next.add(k); return next })
-    }
-  }, [])
+  // clicking the drawer header expands/collapses on demand. Work Agents stay expanded by default and collapse on click.
+  const isTurnCollapsed = useCallback((turn: number): boolean => {
+    const k = turnAnchors.get(turn) ?? String(turns[turn]?.startedAt ?? -turn)
+    return chiefSession ? !expandedTurns.has(k) : collapsedTurns.has(k)
+  }, [chiefSession, collapsedTurns, expandedTurns, turnAnchors, turns])
 
   // Super Agent: each turn stays in one bubble (process header + reply together); only turnless assistant rows split on a long pause.
+  // Work Agents: omit blocks that collapse to empty seats (and settled whitespace-only assistant shells without header/closure)
+  // before virtualization so `@tanstack/react-virtual` never reserves ghost `.cx-vrow` padding or 96px/stale spacer height.
   const renderGroups = useMemo(() => {
-    if (!chiefSession) return blocks.map((b) => [b])
+    if (!chiefSession) {
+      const out: Block[][] = []
+      for (const b of blocks) {
+        if (!headers.has(b) && !turnClosures.has(b)) {
+          if (b.k === 'proc') {
+            const tNo = turnOfBlock(b)
+            if (tNo !== undefined && isTurnCollapsed(tNo)) continue
+          } else if (b.n.k === 'assistant') {
+            const n = b.n
+            const keepAnswer = tails.get(n.turn) === n.id || liveTails.get(n.turn) === n.id
+            if (isTurnCollapsed(n.turn) && !keepAnswer) continue
+            if (!n.streaming && !n.text.trim() && !n.card && !n.executedOn && !n.stopped) continue
+          }
+        }
+        out.push([b])
+      }
+      return out
+    }
     const out: Block[][] = []
     for (const b of blocks) {
       const isStandalone = b.k === 'node' && (b.n.k === 'user' || b.n.k === 'hub' || b.n.k === 'compaction' || b.n.k === 'session')
@@ -885,7 +928,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       }
     }
     return out
-  }, [blocks, chiefSession, turns])
+  }, [blocks, chiefSession, turns, headers, turnClosures, isTurnCollapsed, tails, liveTails])
 
   const pendingHeaderGroupIndex = useMemo(() => {
     if (!showPendingHeader || pendingTurn === undefined) return -1
@@ -895,12 +938,12 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     return -1
   }, [showPendingHeader, pendingTurn, renderGroups, headers])
 
-  // Bot sessions (`chiefSession`): hand off from the non-interactive optimistic `<PendingWorkHeader>` straight to
-  // `.cx-bot-turn`'s interactive Plan B drawer header as soon as the live turn produces its first block (so live
-  // step headlines + expandable drawer chevron work immediately mid-turn, while preserving `sendMark.at` timer).
-  const botTakesOverPendingHeader = chiefSession
-    && pendingHeaderGroupIndex >= 0
-    && turnOfBlock(renderGroups[pendingHeaderGroupIndex]![0]!) !== undefined
+  // Hand off from the non-interactive optimistic `<PendingWorkHeader>` straight to the real interactive,
+  // foldable `<TurnHeader>` as soon as the live turn produces its first block (for BOTH Bot and Work Agent
+  // sessions). `displayTurns` already clamps `startedAt`/`activeSince` to `sendMark.at`, so the elapsed timer
+  // continues seamlessly, mid-turn collapse works immediately, and virtualized scrolling can never teleport
+  // `<PendingWorkHeader>` to the bottom of the transcript when the turn's first block scrolls above viewport.
+  const turnTakesOverPendingHeader = pendingHeaderGroupIndex >= 0
 
   const lastBlock = blocks[blocks.length - 1]
 
@@ -957,7 +1000,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   if (!virtualModeRef.current && renderGroups.length > 160 && stick.current) {
     virtualModeRef.current = true
   }
-  const useVirtual = virtualModeRef.current && renderGroups.length > 80
+  const useVirtual = virtualModeRef.current && blocks.length > 80
   const virtualizer = useVirtualizer({
     enabled: useVirtual,
     count: useVirtual ? renderGroups.length : 0,
@@ -1004,6 +1047,25 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       jumpSettleFrame.current = 0
     }
   }, [])
+
+  const toggleTurn = useCallback((turn: number): void => {
+    const curTurns = turnsRef.current
+    const k = turnAnchorsRef.current.get(turn) ?? String(curTurns[turn]?.startedAt ?? -turn)
+    const willExpand = chiefRef.current
+      ? !expandedTurnsRef.current.has(k)
+      : collapsedTurnsRef.current.has(k)
+    cancelSnapBack()
+    cancelJumpToBottom()
+    // Expanding a collapsed turn inserts process rows below the clicked TurnHeader; detach auto-stick
+    // first so ResizeObserver does not immediately yank the viewport back to scrollHeight past them.
+    if (willExpand) stick.current = false
+    remember()
+    if (chiefRef.current) {
+      setExpandedTurns((prev) => { const next = new Set(prev); next.has(k) ? next.delete(k) : next.add(k); return next })
+    } else {
+      setCollapsedTurns((prev) => { const next = new Set(prev); next.has(k) ? next.delete(k) : next.add(k); return next })
+    }
+  }, [cancelJumpToBottom, cancelSnapBack, remember])
 
   const toBottom = useCallback((smooth = false) => {
     cancelSnapBack()
@@ -1129,8 +1191,10 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     }
   }, [cancelJumpToBottom, cancelSnapBack, hasMoreHistory, loadingHistory, loadOlderNow, onLoadOlder])
 
-  const onTouchStart = useCallback(() => {
+  const touchStartY = useRef<number | null>(null)
+  const onTouchStart = useCallback((e: ReactTouchEvent<HTMLDivElement>) => {
     touchActive.current = true
+    touchStartY.current = e.touches[0]?.clientY ?? null
     cancelJumpToBottom()
     const el = scroller.current
     if (!el) return
@@ -1143,8 +1207,23 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     }
   }, [cancelJumpToBottom, loadingHistory])
 
+  const onTouchMove = useCallback((e: ReactTouchEvent<HTMLDivElement>) => {
+    const startY = touchStartY.current
+    const curY = e.touches[0]?.clientY
+    if (startY === null || curY === undefined) return
+    const deltaY = curY - startY
+    const el = scroller.current
+    if (!el) return
+    if (stick.current && readerGestureLeavesEnd({ kind: 'touch-drag', deltaY }, geometryOf(el))) {
+      cancelJumpToBottom()
+      stick.current = false
+      setAway(true)
+    }
+  }, [cancelJumpToBottom])
+
   const onTouchEnd = useCallback(() => {
     touchActive.current = false
+    touchStartY.current = null
   }, [])
 
   const onKeyDown = useCallback((e: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -1289,8 +1368,8 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     }
     const loadJustFinished = prevLoadingHistory.current && !loadingHistory
     const tailPreservedGrowth = oldCount > 0 && renderGroups.length > oldCount && oldLastKey !== null && curLastKey === oldLastKey
-    const didPrepend = prependedCount > 0 || tailPreservedGrowth || (loadJustFinished && renderGroups.length > oldCount)
     const foldChanged = prevCollapsedTurns.current !== collapsedTurns || prevExpandedTurns.current !== expandedTurns
+    const didPrepend = !foldChanged && (prependedCount > 0 || tailPreservedGrowth || (loadJustFinished && renderGroups.length > oldCount))
 
     prevHeadKeys.current = curHeadKeys
     prevGroupCount.current = renderGroups.length
@@ -1405,6 +1484,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     }
 
     if (!loadingHistory && sc.scrollTop > 48) topLoadArmed.current = true
+    if (foldChanged) setAway(shouldShowJumpToLatest(stick.current, geometryOf(sc)))
     remember()
   }, [renderGroups, loadingHistory, collapsedTurns, expandedTurns, cancelSnapBack, progMarks, remember, useVirtual, virtualizer])
 
@@ -1414,11 +1494,11 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     if (!el || typeof ResizeObserver === 'undefined') return
     let frame = 0
     const ro = new ResizeObserver(() => {
-      if (stick.current) {
+      if (stick.current && !touchActive.current) {
         if (!frame) {
           frame = requestAnimationFrame(() => {
             frame = 0
-            if (stick.current) {
+            if (stick.current && !touchActive.current) {
               const s = scroller.current
               if (s) { progMarks.mark(Math.max(0, s.scrollHeight - s.clientHeight)); s.scrollTop = s.scrollHeight }
             }
@@ -1568,10 +1648,11 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     opts?: { suppressHeader?: boolean; flatBotTimeline?: boolean; forceExpanded?: boolean; suppressClosure?: boolean; answerTailId?: string },
   ) => {
     const rawHTurn = headers.get(b)
-    const suppressPendingHeader = showPendingHeader && pendingTurn !== undefined && gi === pendingHeaderGroupIndex && rawHTurn === pendingTurn
+    const suppressPendingHeader = !turnTakesOverPendingHeader && showPendingHeader && pendingTurn !== undefined && gi === pendingHeaderGroupIndex && rawHTurn === pendingTurn
     const hTurn = opts?.suppressHeader || suppressPendingHeader ? undefined : rawHTurn
-    const bTurn = b.k === 'proc' ? ('turn' in b.nodes[0]! ? b.nodes[0].turn : -1) : b.n.k === 'assistant' ? b.n.turn : -1
+    const bTurn = b.k === 'proc' ? (turnOfBlock(b) ?? -1) : b.n.k === 'assistant' ? b.n.turn : -1
     const metaTurn = rawHTurn ?? (bTurn >= 0 ? bTurn : undefined)
+    const isLiveTail = b.k === 'node' && b.n.k === 'assistant' && liveTails.get(b.n.turn) === b.n.id
     return (
       <RenderBlock
         key={b.key}
@@ -1584,6 +1665,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
         foldable={hTurn !== undefined ? processTurns.has(hTurn) : false}
         collapsed={opts?.forceExpanded ? false : (bTurn >= 0 ? isTurnCollapsed(bTurn) : false)}
         tailId={opts?.answerTailId ?? (b.k === 'node' && b.n.k === 'assistant' ? tails.get(b.n.turn) : undefined)}
+        keepBodyWhenCollapsed={isLiveTail}
         flatBotTimeline={opts?.flatBotTimeline}
         chiefSession={chiefSession}
         running={running}
@@ -1747,9 +1829,9 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   }
 
   // Render ONE unified `.chat-msgs` child list so `<PendingWorkHeader>` keeps the exact same parent, key, and DOM
-  // node across draft loading → user echo → turn start → first live output (zero unmount, zero spinner/timer reset).
-  // For Bot sessions, hand off to `.cx-bot-turn`'s interactive drawer header once turn blocks arrive (`botTakesOverPendingHeader`).
-  const pendingHeaderEl = showPendingHeader && pendingSend && !botTakesOverPendingHeader ? (
+  // node across draft loading → user echo → turn start, then hands off cleanly to the turn's interactive `<TurnHeader>`
+  // as soon as the live turn produces its first block (`turnTakesOverPendingHeader`).
+  const pendingHeaderEl = showPendingHeader && pendingSend && !turnTakesOverPendingHeader ? (
     <PendingWorkHeader
       key={`pending-work:${pendingSend.at}`}
       at={pendingSend.at}
@@ -1757,6 +1839,76 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       bot={chiefSession}
     />
   ) : null
+
+  const activePage = useActivePage()
+  const [findOpen, setFindOpen] = useState(false)
+  const [findQuery, setFindQuery] = useState('')
+  const [findIdx, setFindIdx] = useState(0)
+  const findInputRef = useRef<HTMLInputElement | null>(null)
+  const findImeRef = useRef(createImeGuard())
+
+  const findMatches = useMemo(
+    () => (findOpen && findQuery.trim() ? findChatMatches(renderGroups as unknown as ReadonlyArray<ReadonlyArray<SearchableBlockLike>>, findQuery) : []),
+    [findOpen, findQuery, renderGroups],
+  )
+  const clampedFindIdx = findMatches.length > 0 ? Math.min(findIdx, findMatches.length - 1) : 0
+  const activeFindMatch = findMatches.length > 0 ? findMatches[clampedFindIdx] : undefined
+  const findMatchSet = useMemo(() => new Set(findMatches.map((m) => m.groupIndex)), [findMatches])
+
+  const openFindBar = useCallback(() => {
+    setFindOpen(true)
+    requestAnimationFrame(() => {
+      findInputRef.current?.focus()
+      findInputRef.current?.select()
+    })
+  }, [])
+
+  const closeFindBar = useCallback(() => {
+    setFindOpen(false)
+  }, [])
+
+  const jumpToFindMatch = useCallback((groupIndex: number) => {
+    stick.current = false
+    if (useVirtual) {
+      virtualizer.scrollToIndex(groupIndex, { align: 'center', behavior: 'smooth' })
+    } else {
+      const sc = scroller.current
+      const el = sc?.querySelector(`[data-orca-gidx="${groupIndex}"]`) as HTMLElement | null
+      el?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    }
+  }, [useVirtual, virtualizer])
+
+  const stepFind = useCallback((delta: 1 | -1) => {
+    if (findMatches.length === 0) return
+    const next = stepSearchIndex(clampedFindIdx, findMatches.length, delta)
+    setFindIdx(next)
+    const target = findMatches[next]
+    if (target) jumpToFindMatch(target.groupIndex)
+  }, [findMatches, clampedFindIdx, jumpToFindMatch])
+
+  useEffect(() => {
+    if (!findOpen || !activeFindMatch) return
+    jumpToFindMatch(activeFindMatch.groupIndex)
+  }, [findOpen, activeFindMatch?.groupIndex, activeFindMatch?.key, jumpToFindMatch])
+
+  useEffect(() => {
+    if (!activePage) return
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
+        const target = e.target as HTMLElement | null
+        if (target?.closest('.docs-live, .cx-terminal-tab, [role="dialog"], .modal')) return
+        e.preventDefault()
+        openFindBar()
+      }
+    }
+    const onOpenEvent = () => openFindBar()
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('anywhereai:chat-find', onOpenEvent)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('anywhereai:chat-find', onOpenEvent)
+    }
+  }, [activePage, openFindBar])
 
   const renderMessageItems = (): ReactNode[] => {
     const items: ReactNode[] = []
@@ -1768,12 +1920,14 @@ export const OrcaTranscript = memo(function OrcaTranscript({
         const turn = turnOfBlock(group[0]!)
         const card = turn !== undefined && chiefSession
         const stamp = timeBreaks.get(vi.index)
+        const isHit = findMatchSet.has(vi.index)
+        const isActiveHit = activeFindMatch?.groupIndex === vi.index
         if (pendingHeaderEl && vi.index === pendingHeaderGroupIndex) {
           if (stamp !== undefined) items.push(<ChatTimeDivider key={`t:${vi.key}`} at={stamp} />)
           items.push(pendingHeaderEl)
           placedPendingHeader = true
           items.push(
-            <div key={vi.key} data-index={vi.index} data-orca-gidx={vi.index} data-orca-key={String(vi.key)} ref={virtualizer.measureElement} className="cx-vrow">
+            <div key={vi.key} data-index={vi.index} data-orca-gidx={vi.index} data-orca-key={String(vi.key)} data-find-hit={isHit ? 'match' : undefined} data-find-active={isActiveHit ? 'true' : undefined} ref={virtualizer.measureElement} className={cx('cx-vrow', isHit && 'is-find-hit', isActiveHit && 'is-find-active')}>
               {card
                 ? renderBotTurnCard(group, vi.index, turn)
                 : renderGroupContent(group, vi.index)}
@@ -1782,7 +1936,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
           continue
         }
         items.push(
-          <div key={vi.key} data-index={vi.index} data-orca-gidx={vi.index} data-orca-key={String(vi.key)} ref={virtualizer.measureElement} className="cx-vrow">
+          <div key={vi.key} data-index={vi.index} data-orca-gidx={vi.index} data-orca-key={String(vi.key)} data-find-hit={isHit ? 'match' : undefined} data-find-active={isActiveHit ? 'true' : undefined} ref={virtualizer.measureElement} className={cx('cx-vrow', isHit && 'is-find-hit', isActiveHit && 'is-find-active')}>
             {stamp !== undefined && <ChatTimeDivider at={stamp} />}
             {card
               ? renderBotTurnCard(group, vi.index, turn)
@@ -1797,13 +1951,18 @@ export const OrcaTranscript = memo(function OrcaTranscript({
         const gKey = group[0]!.key
         const turn = turnOfBlock(group[0]!)
         const stamp = timeBreaks.get(gi)
+        const isHit = findMatchSet.has(gi)
+        const isActiveHit = activeFindMatch?.groupIndex === gi
         if (stamp !== undefined) items.push(<ChatTimeDivider key={`t:${gKey}`} at={stamp} />)
         if (pendingHeaderEl && gi === pendingHeaderGroupIndex) {
           items.push(pendingHeaderEl)
           placedPendingHeader = true
         }
         if (turn !== undefined && chiefSession) {
-          items.push(renderBotTurnCard(group, gi, turn, { key: `bot:${gKey}`, dataGidx: gi, dataKey: gKey }))
+          const el = renderBotTurnCard(group, gi, turn, { key: `bot:${gKey}`, dataGidx: gi, dataKey: gKey })
+          items.push(isHit ? <div key={`f:${gKey}`} className={cx('orca-find-row', isActiveHit && 'is-active')} data-find-hit="match" data-find-active={isActiveHit ? 'true' : undefined}>{el}</div> : el)
+        } else if (isHit) {
+          items.push(<div key={gKey} className={cx('orca-find-row', isActiveHit && 'is-active')} data-orca-gidx={gi} data-find-hit="match" data-find-active={isActiveHit ? 'true' : undefined}>{renderGroupContent(group, gi)}</div>)
         } else {
           items.push(<Fragment key={gKey}>{renderGroupContent(group, gi)}</Fragment>)
         }
@@ -1813,7 +1972,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     if (showPendingBubble && pendingSend) {
       items.push(<OptimisticBubble key={`pending-bubble:${pendingSend.at}`} text={pendingSend.text} attachments={pendingSend.attachments} />)
     }
-    if (pendingHeaderEl && !placedPendingHeader) {
+    if (pendingHeaderEl && !placedPendingHeader && pendingHeaderGroupIndex < 0) {
       items.push(pendingHeaderEl)
     }
     return items
@@ -1850,7 +2009,43 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     <MarkdownDelegateProvider openFile={handleMarkdownOpenFile} openExternalLink={handleMarkdownExternalLink}>
       <ProjectTranscriptContext.Provider value={projectEnv ?? null}>
         <SubagentNames.Provider value={subagentNames}>
-          <div className="cx-scroll-wrap">
+          <div className={cx('cx-scroll-wrap', railItems.length < 2 && 'no-rail')}>
+            {findOpen && (
+              <div className="orca-find-bar" role="search" aria-label={t('chat.find.label')} data-testid="chat-find-bar">
+                <Search size={13} className="orca-find-ic" aria-hidden />
+                <input
+                  ref={findInputRef}
+                  type="search"
+                  className="orca-find-input"
+                  data-testid="chat-find-input"
+                  value={findQuery}
+                  placeholder={t('chat.find.placeholder')}
+                  aria-label={t('chat.find.label')}
+                  onChange={(e) => { setFindQuery(e.target.value); setFindIdx(0) }}
+                  onCompositionStart={(e) => findImeRef.current.onCompositionStart(e.target)}
+                  onCompositionEnd={() => findImeRef.current.onCompositionEnd()}
+                  onKeyDown={(e) => {
+                    if (findImeRef.current.shouldIgnore(e)) return
+                    if (e.key === 'Escape') { e.preventDefault(); closeFindBar(); return }
+                    if (e.key === 'Enter') { e.preventDefault(); stepFind(e.shiftKey ? -1 : 1) }
+                  }}
+                />
+                <span className="orca-find-count" data-testid="chat-find-count" aria-live="polite">
+                  {findQuery.trim()
+                    ? (findMatches.length > 0 ? `${clampedFindIdx + 1} / ${findMatches.length}` : t('chat.find.noMatches'))
+                    : ''}
+                </span>
+                <button type="button" className="orca-find-btn" disabled={findMatches.length === 0} aria-label={t('chat.find.prev')} title={t('chat.find.prev')} onClick={() => stepFind(-1)}>
+                  <ChevronUp size={14} aria-hidden />
+                </button>
+                <button type="button" className="orca-find-btn" disabled={findMatches.length === 0} aria-label={t('chat.find.next')} title={t('chat.find.next')} onClick={() => stepFind(1)}>
+                  <ChevronDown size={14} aria-hidden />
+                </button>
+                <button type="button" className="orca-find-btn" aria-label={t('common.close')} title={t('common.close')} onClick={closeFindBar}>
+                  <X size={14} aria-hidden />
+                </button>
+              </div>
+            )}
             {loadingHistory && (
               <div className="cx-history" role="status">
                 <span className="cx-history-loading">
@@ -1866,6 +2061,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
               onScroll={onScroll}
               onWheel={onWheel}
               onTouchStart={onTouchStart}
+              onTouchMove={onTouchMove}
               onTouchEnd={onTouchEnd}
               onTouchCancel={onTouchEnd}
               onKeyDown={onKeyDown}

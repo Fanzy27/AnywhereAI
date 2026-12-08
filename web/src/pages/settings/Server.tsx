@@ -12,6 +12,7 @@ import {
   ArrowLeft,
   ArrowLeftRight,
   ArrowRight,
+  ArrowUpCircle,
   ClipboardPaste,
   HelpCircle,
   Info,
@@ -27,7 +28,7 @@ import {
 } from 'lucide-react'
 import { AiMark, Check, ChevronDown, Copy, Globe, Laptop, Plug, RefreshCw } from '../../ui/icons'
 import { useStore } from '../../lib/store'
-import { AutoGrowTextarea, Button, Overlay, Pill, ScanCodeButton, cx } from '../../ui'
+import { AutoGrowTextarea, Button, Overlay, Pill, ScanCodeButton, SecretInput, cx } from '../../ui'
 import { useBreakpoint, type PageId } from '../../lib/router'
 import { useT } from '../../lib/i18n'
 import { clearHub, getHub, hubClient, normalizeHubUrl, setHub, useHub, type HubConfig } from '../../lib/api'
@@ -53,6 +54,8 @@ import { AgentSetupChat, buildExternalAgentPrompt } from './AgentSetupChat'
 import { ServerSetupGuide } from './ServerSetupGuide'
 import { QuickApiModal } from './QuickApiModal'
 import { SetupAgentModal } from './SetupAgentModal'
+import { ServerUpgradeModal } from '../../features/update/ServerUpgradeModal'
+import { getAppVersion } from '../../lib/appVersion'
 import { getPrefs, setPrefs } from './prefs'
 import { resolveMobileFallbackUrl, validateMobileTargetUrl } from './MobileOnboarding'
 
@@ -107,6 +110,8 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
 
   const [quickApiOpen, setQuickApiOpen] = useState(false)
   const [agentModalOpen, setAgentModalOpen] = useState(false)
+  const [serverUpgradeOpen, setServerUpgradeOpen] = useState(false)
+  const [desktopMode, setDesktopMode] = useState<'local' | 'remote' | null>(null)
   const [agentModalMode, setAgentModalMode] = useState<BootstrapAgentMode>('manage-server')
   const [agentEngine, setAgentEngine] = useState<'api' | 'cli'>('api')
   const [agentCliId, setAgentCliId] = useState<'claude' | 'codex'>('claude')
@@ -140,6 +145,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
     let alive = true
     void bridge.status().then((r) => {
       if (!alive || !r.ok) return
+      setDesktopMode(r.value.mode ?? null)
       setPublicUrl(hub ? r.value.serverUrl : undefined)
       setDesktopModelReady(Boolean(r.value.model?.configured))
       setDesktopModelCount(Array.isArray(r.value.model?.models) && r.value.model.models.length ? r.value.model.models.length : (r.value.model?.configured ? 1 : 0))
@@ -418,7 +424,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
           ...(allowInsecureHttp ? { allowInsecureHttp: true } : {}),
         })
       } else {
-        const r = await exchangeConnectionCode(parsed, { deviceName: joinName.trim() || undefined, appVersion: '0.1.0' })
+        const r = await exchangeConnectionCode(parsed, { deviceName: joinName.trim() || undefined, appVersion: getAppVersion() })
         const nextHub: HubConfig = { url: parsed.url, token: r.clientToken ?? r.deviceToken }
         await finalizeRemoteConnect(nextHub, parsed.url)
       }
@@ -646,6 +652,30 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
         <section className="settings-server-section stack gap-3" aria-label={t('live.server.manageSection')}>
           <div className="eyebrow">{t('live.server.manageSection')}</div>
 
+          {desktop && window.aaUpdater && desktopMode !== 'local' && (
+            <button
+              type="button"
+              className="onb-option-card is-featured"
+              data-server-action="upgrade-server"
+              data-testid="server-upgrade-entry"
+              onClick={() => setServerUpgradeOpen(true)}
+            >
+              <span className="onb-option-icon is-accent" aria-hidden><ArrowUpCircle size={17} /></span>
+              <div className="stack gap-1 grow">
+                <strong>{t('serverUpgrade.card.title')}</strong>
+                <span className="settings-hint">{t('serverUpgrade.card.sub')}</span>
+              </div>
+              <ArrowRight size={16} className="faint" aria-hidden />
+            </button>
+          )}
+
+          {desktop && desktopMode === 'local' && (
+            <div className="onb-info-callout">
+              <ArrowUpCircle size={15} aria-hidden />
+              <span className="settings-hint">{t('serverUpgrade.card.localSub')}</span>
+            </div>
+          )}
+
           <button
             type="button"
             className="onb-option-card"
@@ -817,30 +847,27 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
               </div>
               <div>
                 <label className="field-label" htmlFor="server-hub-token">{t('live.server.token')}</label>
-                <input
+                <SecretInput
                   id="server-hub-token"
-                  className="input"
-                  type="password"
+                  testId="server-hub-token"
                   autoComplete="off"
-                  spellCheck={false}
                   value={token}
                   readOnly={connectBusy}
                   placeholder={t('first.server.token')}
-                  onChange={(e) => { if (connectBusy) return; setToken(e.target.value); setConnectError(''); setLastErrorCode('') }}
+                  onChange={(val) => { if (connectBusy) return; setToken(val); setConnectError(''); setLastErrorCode('') }}
                 />
                 <div className="settings-hint">{t('live.server.token.hint')}</div>
               </div>
               {desktop && (
                 <div>
                   <label className="field-label" htmlFor="server-hub-pair">{t('first.server.code')}</label>
-                  <input
+                  <SecretInput
                     id="server-hub-pair"
-                    className="input"
-                    type="password"
+                    testId="server-hub-pair"
                     autoComplete="off"
                     value={pairingCode}
                     readOnly={connectBusy}
-                    onChange={(e) => { if (connectBusy) return; setPairingCode(e.target.value) }}
+                    onChange={(val) => { if (connectBusy) return; setPairingCode(val) }}
                   />
                   <div className="settings-hint">{t('first.server.codeHint')}</div>
                 </div>
@@ -1160,6 +1187,16 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
         onConfirm={migration.confirmPlan}
         onCancel={migration.cancel}
       />
+      {desktop && window.aaUpdater && (
+        <ServerUpgradeModal
+          open={serverUpgradeOpen}
+          onClose={() => setServerUpgradeOpen(false)}
+          onUpgraded={() => {
+            invalidateAllCatalogs()
+            if (hub) void test(hub)
+          }}
+        />
+      )}
     </div>
   )
 }

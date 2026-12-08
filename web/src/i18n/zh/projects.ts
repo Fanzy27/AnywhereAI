@@ -73,7 +73,7 @@ export default {
   "projects.inspector.tabSessions": "项目会话 ({n})",
   "projects.inspector.tabGovernance": "治理与边界",
   "projects.inspector.foldedSummary": "对外折叠摘要",
-  "projects.inspector.foldedAudience": "供 Anywhere / 简报Bot",
+  "projects.inspector.foldedAudience": "供 Anywhere / 简报 Bot",
   "projects.inspector.noSummary": "暂无项目状态摘要",
   "projects.inspector.filterLabel": "筛选项目会话",
   "projects.inspector.filterAll": "全部",
@@ -231,4 +231,8 @@ export default {
   "projects.sidebar.directNew": "+ 直连",
   "projects.sidebar.emptyTemp": "还没有临时或设备直连会话",
   "projects.sidebar.emptyProjects": "还没有项目，点右上角新建一个",
+  "projects.modal.rootPathChangedHint": "修改工作目录后，匹配新目录的本地代码会话将自动归入本项目，已有手动绑定会话不受影响。",
+  "projects.modal.restoredToast": "已恢复项目「{name}」",
+  "projects.archived.heading": "已归档项目 ({n})",
+  "projects.archived.restore": "恢复项目",
 } as Record<string, string>

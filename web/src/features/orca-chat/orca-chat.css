@@ -368,7 +368,80 @@
   color: var(--text-3);
   font-size: 11px;
   line-height: 18px;
+  white-space: nowrap;
   flex: none;
+}
+
+/* Transcript approval rows: keep status badge single-line capsule while long commands ellipsis-truncate */
+.cx-approval-step {
+  min-width: 0;
+  max-width: 100%;
+}
+.chat-line.cx-approval-line {
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: nowrap;
+  gap: 8px;
+  line-height: 1.4;
+}
+.chat-line.cx-approval-line[data-approval-state="allow_once"] > svg,
+.chat-line.cx-approval-line[data-approval-state="allow_always"] > svg {
+  color: var(--ok);
+}
+.chat-line.cx-approval-line[data-approval-state="deny"] > svg {
+  color: var(--danger);
+}
+.cx-approval-action {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+.cx-approval-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  white-space: nowrap;
+  word-break: keep-all;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-weight: 400;
+  line-height: 1;
+  letter-spacing: 0.005em;
+}
+.cx-approval-pill.is-allow_once,
+.cx-approval-pill.is-allow_always {
+  background: var(--ok-soft);
+  border-color: color-mix(in srgb, var(--ok) 22%, transparent);
+  color: var(--ok);
+}
+.cx-approval-pill.is-deny {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 24%, transparent);
+  color: var(--danger);
+}
+.cx-approval-pill.is-expired {
+  background: var(--surface-2);
+  border-color: var(--line);
+  color: var(--text-3);
+}
+.cx-approval-pill.is-pending {
+  background: var(--warn-soft);
+  border-color: color-mix(in srgb, var(--warn) 24%, transparent);
+  color: var(--warn);
+}
+.cx-approval-pending-text {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-wrap: break-word;
 }
 .orca-mcp-badge {
   display: inline-flex;
@@ -593,6 +666,32 @@
 }
 .page.chat .cx-assistant-body p:last-child {
   margin-bottom: 0;
+}
+/* Inline streaming caret attached to the last text leaf (never an orphan block line below the paragraph). */
+.page.chat .cx-assistant-body.is-streaming {
+  --orca-caret-anim: fade-in .7s steps(2) infinite alternate;
+}
+.page.chat .cx-assistant-body.is-streaming > div:not(.cx-md-blocks):last-of-type > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
+.page.chat .cx-assistant-body.is-streaming > .cx-md-blocks > div:last-child > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
+.page.chat .cx-assistant-body.is-streaming > div:not(.cx-md-blocks):last-of-type > blockquote:last-child > p:last-child::after,
+.page.chat .cx-assistant-body.is-streaming > .cx-md-blocks > div:last-child > blockquote:last-child > p:last-child::after,
+.page.chat .cx-assistant-body.is-streaming > div:not(.cx-md-blocks):last-of-type > :is(ul, ol):last-child > li:last-child:not(:has(> p, > ul, > ol, > pre, > blockquote, > .md-code-block))::after,
+.page.chat .cx-assistant-body.is-streaming > .cx-md-blocks > div:last-child > :is(ul, ol):last-child > li:last-child:not(:has(> p, > ul, > ol, > pre, > blockquote, > .md-code-block))::after,
+.page.chat .cx-assistant-body.is-streaming > div:not(.cx-md-blocks):last-of-type > :is(ul, ol):last-child > li:last-child > p:last-child::after,
+.page.chat .cx-assistant-body.is-streaming > .cx-md-blocks > div:last-child > :is(ul, ol):last-child > li:last-child > p:last-child::after,
+.page.chat .cx-assistant-body.is-streaming > div:not(.cx-md-blocks):last-of-type > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child:not(:has(> p, > ul, > ol, > pre, > blockquote, > .md-code-block))::after,
+.page.chat .cx-assistant-body.is-streaming > .cx-md-blocks > div:last-child > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child:not(:has(> p, > ul, > ol, > pre, > blockquote, > .md-code-block))::after,
+.page.chat .cx-assistant-body.is-streaming > div:not(.cx-md-blocks):last-of-type > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child > p:last-child::after,
+.page.chat .cx-assistant-body.is-streaming > .cx-md-blocks > div:last-child > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child > p:last-child::after {
+  content: '';
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 3px;
+  vertical-align: -0.15em;
+  border-radius: 1px;
+  background: var(--text-2);
+  animation: var(--orca-caret-anim);
 }
 .page.chat .cx-assistant-body ol,
 .page.chat .cx-assistant-body ul {
@@ -923,15 +1022,42 @@
 /* ==========================================================================
  * 8. Right-Edge OrcaMessageRail Turn Navigator (Desktop >= 2 turns)
  * ========================================================================== */
-/* Hide the native transcript scrollbar so it does not duplicate the right-edge turn rail. */
-.cx-scroll-wrap > .chat-scroll {
+/* Hide the native transcript scrollbar only when the right-edge turn rail is active on wide desktop.
+   On narrow desktop (<=960px) or <2-turn conversations (.no-rail), restore a thin scrollbar (Batch 4 · G2.2). */
+.cx-scroll-wrap:not(.no-rail) > .chat-scroll {
   scrollbar-width: none;
   -ms-overflow-style: none;
 }
-.cx-scroll-wrap > .chat-scroll::-webkit-scrollbar {
+.cx-scroll-wrap:not(.no-rail) > .chat-scroll::-webkit-scrollbar {
   display: none;
   width: 0;
   height: 0;
+}
+@media (max-width: 960px) {
+  .cx-scroll-wrap > .chat-scroll {
+    scrollbar-width: thin !important;
+    scrollbar-color: var(--line-strong) transparent;
+  }
+  .cx-scroll-wrap > .chat-scroll::-webkit-scrollbar {
+    display: block !important;
+    width: 6px !important;
+    height: 6px !important;
+  }
+  .cx-scroll-wrap > .chat-scroll::-webkit-scrollbar-track { background: transparent; }
+  .cx-scroll-wrap > .chat-scroll::-webkit-scrollbar-thumb {
+    background: var(--line-strong);
+    border-radius: 999px;
+  }
+}
+.cx-scroll-wrap.no-rail > .chat-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+.cx-scroll-wrap.no-rail > .chat-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+.cx-scroll-wrap.no-rail > .chat-scroll::-webkit-scrollbar-track { background: transparent; }
+.cx-scroll-wrap.no-rail > .chat-scroll::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: 999px;
 }
 .orca-rail {
   position: absolute;
@@ -1328,6 +1454,7 @@
 .cx-step,
 .cx-step-body,
 .cx-bot-turn,
+.cx-bot-body,
 .cx-assistant-body,
 .cx-md-blocks {
   min-width: 0;
@@ -1377,6 +1504,12 @@
   .page.chat .cx-step [data-disclosure-header] {
     padding: 4px 5px;
     gap: 6px;
+  }
+  .chat-line.cx-approval-line {
+    gap: 6px;
+  }
+  .cx-approval-pill {
+    padding: 0 7px;
   }
   .orca-icon-pill {
     width: 20px;
@@ -1443,6 +1576,9 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .page.chat .cx-assistant-body.is-streaming {
+    --orca-caret-anim: none;
+  }
   .page.chat .cx-turn-header[data-turn-running]::after,
   .page.chat .cx-turn-header[data-pending-working]::after {
     animation: none;
@@ -1688,4 +1824,133 @@
 }
 .aa-receipt-detail {
   margin-top: 6px;
+}
+
+/* Tool call inline copy bar & copyable output pre blocks (Batch 0 A3) */
+.cx-term-copy-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.cx-out-wrap {
+  position: relative;
+}
+.cx-out-actions {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 2;
+  opacity: 0;
+  transition: opacity var(--t-micro);
+}
+.cx-out-wrap:hover .cx-out-actions,
+.cx-out-wrap:focus-within .cx-out-actions {
+  opacity: 1;
+}
+@media (pointer: coarse) {
+  .cx-out-actions { opacity: 1; }
+}
+.cx-tool-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface-card);
+  color: var(--text-2);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background var(--t-micro), color var(--t-micro), border-color var(--t-micro);
+}
+.cx-tool-copy-btn:hover {
+  background: var(--surface-2);
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+.cx-tool-copy-btn.is-copied {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+}
+
+/* ---- Batch 4 G2.2: In-conversation Find bar (virtual-scroll compatible) ---- */
+.orca-find-bar {
+  position: absolute;
+  top: 10px;
+  right: 16px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px 5px 10px;
+  width: min(340px, calc(100% - 24px));
+  border-radius: 12px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-float, var(--surface-card));
+  box-shadow: var(--shadow-float);
+  animation: fade-in 120ms ease;
+}
+.orca-find-ic {
+  flex: none;
+  color: var(--text-3);
+}
+.orca-find-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  -webkit-appearance: none;
+  appearance: none;
+}
+.orca-find-input::-webkit-search-cancel-button,
+.orca-find-input::-webkit-search-decoration {
+  display: none;
+}
+.orca-find-count {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.orca-find-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.orca-find-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.orca-find-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+.orca-find-row,
+.cx-vrow.is-find-hit {
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--warn, #d97706) 8%, transparent);
+  transition: background 180ms ease, box-shadow 180ms ease;
+}
+.orca-find-row.is-active,
+.cx-vrow.is-find-active {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  box-shadow: inset 3px 0 0 var(--accent);
 }

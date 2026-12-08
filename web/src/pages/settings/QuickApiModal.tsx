@@ -11,7 +11,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { CloudDownload, KeyRound, Loader2, Sparkles, Star, Terminal } from 'lucide-react'
 import { AiMark, Check, Plus, Search, X } from '../../ui/icons'
-import { Button, Pill, cx } from '../../ui'
+import { Button, Pill, SecretInput, cx } from '../../ui'
 import { createImeGuard, isImeEvent } from '../../ui/ime'
 import { useT } from '../../lib/i18n'
 import { notifyDesktopModelConfigured, setupValue, type GatewayModelEntry, type ModelInput, type ScanAgent } from '../../lib/setup'
@@ -487,17 +487,16 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
               <KeyRound size={12} style={{ verticalAlign: '-1px', marginRight: 4 }} aria-hidden />
               {t('settings.prov.key')}
             </label>
-            <input
+            <SecretInput
               id="quick-api-key"
-              className="input"
-              type="password"
               autoComplete="new-password"
               autoFocus
               disabled={busy}
               value={key}
+              hasSaved={canReuseSavedKey}
               placeholder={canReuseSavedKey ? t('first.model.keyReuse') : activePreset.keyPlaceholder}
-              onChange={(e) => {
-                setKey(e.target.value)
+              onChange={(val) => {
+                setKey(val)
                 lastFetchSigRef.current = ''
                 setError('')
               }}

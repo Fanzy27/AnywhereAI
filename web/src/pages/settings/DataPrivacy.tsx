@@ -14,6 +14,8 @@ import {
 } from '../../lib/api/attachments'
 import { errText, formatBytes } from '../../features/live/errors'
 import { ObsidianImportModal } from '../../features/docs/ObsidianImportModal'
+import { flashSaved } from './prefs'
+import { Saved } from './shared'
 
 const RETENTION_PRESETS: readonly (number | null)[] = [1, 3, 7, 30, null]
 
@@ -82,6 +84,7 @@ export function DataPrivacy() {
       const { settings, purged } = await updateAttachmentSettings(nextDays)
       setAttSettings(settings)
       setCustomDays(settings.retentionDays === null ? '' : String(settings.retentionDays))
+      flashSaved('att-retention')
       if (settings.retentionDays === null) {
         toast(t('settings.data.attachments.savedForever'), { tone: 'ok' })
       } else if (purged > 0) {
@@ -167,7 +170,7 @@ export function DataPrivacy() {
           <>
             <div className="settings-row">
               <div className="settings-row-text">
-                <span className="settings-row-label">{t('settings.data.attachments.policy')}</span>
+                <span className="settings-row-label">{t('settings.data.attachments.policy')}<Saved id="att-retention" /></span>
                 <span className="settings-hint">{t('settings.data.attachments.policyHint')}</span>
               </div>
               <div className="settings-row-ctl">

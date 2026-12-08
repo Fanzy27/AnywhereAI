@@ -962,11 +962,15 @@ export const AssistantMsg = memo(function AssistantMsg({
     }
   }, [go, onOpenFile, onOpenWorkSession, cwd, knownPaths])
 
+  const showStreamCaret = Boolean(n.streaming && display)
   return (
     <div className={cx('chat-msg chat-msg-agent cx-msg', chiefSession && 'chat-msg-bot')}>
-      <div className={cx('chat-text cx-assistant-body', chiefSession && 'cx-bot-bubble')} onClick={onBodyClick}>
+      <div
+        className={cx('chat-text cx-assistant-body', chiefSession && 'cx-bot-bubble', showStreamCaret && 'is-streaming')}
+        data-streaming={showStreamCaret ? '' : undefined}
+        onClick={onBodyClick}
+      >
         {display ? <Rich text={display} streaming={n.streaming} fileMentions={fileMentions} /> : <span className="faint">{t('chat.thinking')}</span>}
-        {n.streaming && n.text && <span className="chat-caret" aria-hidden />}
         {n.stopped && <span className="chat-stopped"> {t('chat.stoppedMark')}</span>}
       </div>
       {n.executedOn && device && DevIcon && (

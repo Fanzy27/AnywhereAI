@@ -168,6 +168,10 @@ function AnswerNote({ ui }: { ui?: DockUi }) {
   )
 }
 
+// CHAT-03: Preserve in-progress approval replies & question answers across session switches (keyed by request id).
+const approvalReplyDrafts = new Map<string, string>()
+const questionProgressDrafts = new Map<string, { picks: QuestionPicks; other: QuestionOther; step: number }>()
+
 /** A pending approval as choice rows built from the request's own options (no invented allow/deny). */
 function ApprovalPrompt({ node, onDecide, disabledReason, ui }: {
   node: ApprovalNode
@@ -178,12 +182,17 @@ function ApprovalPrompt({ node, onDecide, disabledReason, ui }: {
   const t = useT()
   const latch = useAnswerLatch(ui, node.id)
   const composing = useRef(false), compositionEnded = useRef(false)
-  // Anti-misclick guard (Orca WorkerDockFrame pattern): ignore Enter/Escape during the first 250ms after a new
+  // Anti-misclick guard (Orca WorkerDockFrame pattern): ignore Enter during the first 250ms after a new
   // approval prompt appears so a user finishing a message in the composer cannot accidentally approve a tool call.
   const mountedAt = useRef(Date.now())
   useEffect(() => { mountedAt.current = Date.now() }, [node.id])
   const off = !!disabledReason || !!ui?.busy || latch.sent
-  const [reply, setReply] = useState('')
+  const [reply, setReplyState] = useState(() => approvalReplyDrafts.get(node.id) ?? '')
+  const setReply = (next: string) => {
+    setReplyState(next)
+    if (next) approvalReplyDrafts.set(node.id, next)
+    else approvalReplyDrafts.delete(node.id)
+  }
   // One option per decision kind; the wire may repeat a kind for engine-specific names.
   const options = approvalOrder
     .flatMap((kind) => node.options.filter((o) => o.kind === kind))
@@ -192,17 +201,26 @@ function ApprovalPrompt({ node, onDecide, disabledReason, ui }: {
   const choose = (option: ApprovalNode['options'][number]) => {
     if (off) return
     const message = reply.trim()
+    approvalReplyDrafts.delete(node.id)
     latch.send(() => onDecide(option.kind, option.id, message || undefined))
   }
-  // Enter allows (first real allow option), Esc denies — DSH's approval keys, fail closed on anything else.
+  // CHAT-04: Enter (outside inputs) or Cmd/Ctrl+Enter allows; Esc is ALWAYS safe (never triggers deny — bubbles to fold or blurs).
   const keyboard = (event: KeyboardEvent<HTMLElement>) => {
     const target = event.target as Element | null
     if (Date.now() - mountedAt.current < 250 && (!target || !event.currentTarget.contains(target))) return
     if (event.defaultPrevented || event.repeat || off || composing.current || compositionEnded.current) return
-    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
-    if (target?.closest('input,textarea,select,[contenteditable="true"]') || (event.key === 'Enter' && target?.closest('button,a[href]'))) return
-    if (event.key !== 'Enter' && event.key !== 'Escape') return
-    const option = event.key === 'Enter' ? byKind('allow_once') ?? byKind('allow_always') : byKind('deny')
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.altKey || event.shiftKey) return
+    if (event.key === 'Escape') {
+      // Never deny on Esc: if focused inside detail/input and no parent collapses, just blur safely.
+      if (target instanceof HTMLElement && target.closest('input,textarea')) {
+        target.blur()
+      }
+      return
+    }
+    if (event.key !== 'Enter') return
+    const isModEnter = event.metaKey || event.ctrlKey
+    if (!isModEnter && target instanceof Element && (target.closest('input,textarea,select,[contenteditable="true"]') || target.closest('button,a[href]'))) return
+    const option = byKind('allow_once') ?? byKind('allow_always')
     if (!option) return
     event.preventDefault()
     event.stopPropagation()
@@ -252,14 +270,20 @@ function QuestionPrompt({ node, onAnswer, onDecline, disabledReason, ui }: {
 }) {
   const t = useT()
   const questions = node.questions
-  const [picks, setPicks] = useState<QuestionPicks>({})
-  const [other, setOther] = useState<QuestionOther>({})
-  const [step, setStep] = useState(0)
+  const savedDraft = questionProgressDrafts.get(node.id)
+  const [picks, setPicks] = useState<QuestionPicks>(() => savedDraft?.picks ?? {})
+  const [other, setOther] = useState<QuestionOther>(() => savedDraft?.other ?? {})
+  const [step, setStep] = useState(() => savedDraft?.step ?? 0)
   // Fade a step in only once the card has moved, not when it first shows (linger).
   const [stepped, setStepped] = useState(false)
   const latch = useAnswerLatch(ui, node.id)
   const beat = useRef<number | null>(null)
   useEffect(() => () => { if (beat.current !== null) window.clearTimeout(beat.current) }, [])
+  useEffect(() => {
+    const hasData = Object.keys(picks).length > 0 || Object.values(other).some(Boolean) || step > 0
+    if (hasData) questionProgressDrafts.set(node.id, { picks, other, step })
+    else questionProgressDrafts.delete(node.id)
+  }, [node.id, picks, other, step])
   if (!questions.length) return <UnknownPrompt id={node.id} ui={ui} />
   const index = Math.max(0, Math.min(step, questions.length - 1))
   const question = questions[index]!
@@ -281,12 +305,14 @@ function QuestionPrompt({ node, onAnswer, onDecline, disabledReason, ui }: {
 
   function send(nextPicks: QuestionPicks = picks, nextOther: QuestionOther = other) {
     if (off) return
+    questionProgressDrafts.delete(node.id)
     latch.send(() => onAnswer(encodeAnswers(questions, nextPicks, nextOther, { labels: true }), encodeAnswers(questions, nextPicks, nextOther)))
   }
 
   function decline() {
     if (off || !onDecline) return
     if (beat.current !== null) { window.clearTimeout(beat.current); beat.current = null }
+    questionProgressDrafts.delete(node.id)
     latch.send(() => onDecline())
   }
 
@@ -324,12 +350,29 @@ function QuestionPrompt({ node, onAnswer, onDecline, disabledReason, ui }: {
   }
   const titleId = `cx-q-${node.id}-${question.id}`
 
+  const handleQuestionKeyDown = (event: KeyboardEvent<HTMLFormElement>) => {
+    if (event.defaultPrevented || event.repeat || off) return
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey) return
+    const target = event.target as Element | null
+    if (target instanceof Element && target.closest('input,textarea,select,[contenteditable="true"]')) return
+    if (event.key >= '1' && event.key <= '9') {
+      const idxNum = Number(event.key) - 1
+      const opt = question.options[idxNum]
+      if (!opt) return
+      event.preventDefault()
+      event.stopPropagation()
+      if (multi) toggle(opt.id)
+      else select(opt.id)
+    }
+  }
+
   return (
     <form
       className="cx-decision cx-decision-question"
       aria-label={t('cx.question.title')}
       aria-busy={off || undefined}
       data-request-id={node.id}
+      onKeyDown={handleQuestionKeyDown}
       onSubmit={(event) => { event.preventDefault(); submitForm() }}
     >
       <div className={cx('cx-decision-step', stepped && 'is-stepped')} key={question.id}>
@@ -500,7 +543,7 @@ export function DecisionPanel({ item, surface = 'chat', handlers, disabledReason
       data-request-id={item.id}
       aria-label={t('cx.decision.panel')}
       onKeyDown={(event) => {
-        // Esc folds the takeover without answering (a body that owns Esc — e.g. approval's deny — stops it).
+        // CHAT-04: Esc always folds the panel safely without ever triggering deny.
         if (event.key !== 'Escape' || event.defaultPrevented || !onCollapse) return
         event.preventDefault()
         event.stopPropagation()

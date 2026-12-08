@@ -198,3 +198,31 @@ button.calendar-dayhead:hover { background: var(--surface-2); }
   .cal-conflict-actions { flex-direction: column; }
   .cal-conflict-actions .btn { width: 100%; min-height: var(--tap); }
 }
+
+/* Batch 3 Calendar upgrades (CAL-01 / CAL-02) */
+.calendar-mcell-head { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+.calendar-mjournal {
+  width: 22px; height: 22px; border: 0; border-radius: 6px; background: transparent; color: var(--text-3);
+  display: inline-flex; align-items: center; justify-content: center; opacity: 0; cursor: pointer;
+  transition: opacity var(--t-micro), background var(--t-micro), color var(--t-micro);
+}
+.calendar-mcell:hover .calendar-mjournal, .calendar-mjournal:focus-visible { opacity: 1; }
+.calendar-mjournal:hover { background: var(--surface-2); color: var(--text); }
+
+.calendar-ev-resize {
+  position: absolute; left: 4px; right: 4px; bottom: 0; height: 7px;
+  cursor: ns-resize; border-radius: 0 0 6px 6px;
+}
+.calendar-ev-resize::after {
+  content: ''; display: block; width: 24px; height: 2px; margin: 3px auto 0;
+  border-radius: 2px; background: currentColor; opacity: 0; transition: opacity var(--t-micro);
+}
+.calendar-ev:hover .calendar-ev-resize::after { opacity: .45; }
+.calendar-ghost.is-select { border-style: dashed; background: color-mix(in srgb, var(--accent) 14%, transparent); }
+
+.calendar-empty-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--s2);
+  padding: 6px var(--s6); border-bottom: 1px solid var(--line); background: var(--surface-2); font-size: var(--fs-xs);
+}
+@media (max-width: 1099px) { .calendar-empty-bar { padding: 6px var(--s4); } }
+.cal-sync-edit-form { padding-top: var(--s2); margin-top: var(--s2); border-top: 1px solid var(--line); }

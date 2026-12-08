@@ -6,13 +6,15 @@
  *                   & PhoneWorkerPeekSheet (background CLI executions & device terminals).
  */
 import { memo, useMemo, useRef, useState } from 'react'
-import { ChevronDown, ChevronRight, Cpu, FileText, Files, Folder, FolderPlus, Loader2, SlidersHorizontal, Zap } from 'lucide-react'
+import { Archive, ChevronDown, ChevronRight, Copy, Cpu, FileText, Files, Folder, FolderPlus, Loader2, Plug, RotateCcw, SlidersHorizontal, UserCog, Zap } from 'lucide-react'
 import { Bot, Ellipsis, Plus, Search, Server, Terminal, X } from '../../ui/icons'
-import type { Agent, ProjectView } from '../../data/types'
+import type { Agent, ProjectView, Session } from '../../data/types'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
-import { BotAvatar, BrandIcon, Button, Overlay, Skeleton, brandOfAgent, cx, isQuietCatAgent } from '../../ui'
+import { BotAvatar, BrandIcon, Button, Overlay, Skeleton, brandOfAgent, cx, isQuietCatAgent, useListLongPress } from '../../ui'
+import { ShellNotificationBell } from '../../shell/ShellNotificationContext'
 import { cleanBotDutyText } from '../../features/chat/botUi'
+import type { BotSettingsTab } from '../../features/bots/BotSettingsModal'
 import type { PhoneKeeperItem, PhoneKeepersModel, PhoneWorkerItem } from '../../features/chat/phoneKeepers'
 import { agentTone } from './PhoneChat'
 
@@ -37,6 +39,7 @@ export const PhoneDirectHeader = memo(function PhoneDirectHeader({
   onOpenFiles,
   onSelectKeeper,
   onPrefetchKeeper,
+  onLongPressKeeper,
   onOpenProfile,
   onOpenWorkers,
 }: {
@@ -47,10 +50,12 @@ export const PhoneDirectHeader = memo(function PhoneDirectHeader({
   onOpenFiles?: () => void
   onSelectKeeper: (keeper: PhoneKeeperItem) => void
   onPrefetchKeeper?: (keeper: PhoneKeeperItem) => void
+  onLongPressKeeper?: (keeper: PhoneKeeperItem) => void
   onOpenProfile: () => void
   onOpenWorkers: () => void
 }) {
   const t = useT()
+  const keeperLP = useListLongPress<PhoneKeeperItem>((k) => onLongPressKeeper?.(k), { disabled: !onLongPressKeeper })
   return (
     <header className="ph-direct-head" data-testid="phone-direct-header">
       <div className="ph-direct-row">
@@ -58,6 +63,7 @@ export const PhoneDirectHeader = memo(function PhoneDirectHeader({
           {keepers.map((k) => {
             const active = activeKeeper?.id === k.id
             const showDot = k.waiting || k.running || k.unread
+            const lp = keeperLP.bind(k)
             return (
               <button
                 key={k.id}
@@ -66,7 +72,12 @@ export const PhoneDirectHeader = memo(function PhoneDirectHeader({
                 aria-selected={active}
                 data-keeper-pill={k.id}
                 className={cx('ph-direct-pill', active && 'is-active', k.running && 'is-running', k.waiting && 'is-waiting')}
-                onPointerDown={() => onPrefetchKeeper?.(k)}
+                onPointerDown={(e) => { onPrefetchKeeper?.(k); lp.onPointerDown(e) }}
+                onPointerMove={lp.onPointerMove}
+                onPointerUp={lp.onPointerUp}
+                onPointerCancel={lp.onPointerCancel}
+                onClickCapture={lp.onClickCapture}
+                onContextMenu={onLongPressKeeper ? (e) => { e.preventDefault(); e.stopPropagation(); onLongPressKeeper(k) } : undefined}
                 onClick={() => onSelectKeeper(k)}
               >
                 <span className={cx('ph-direct-pill-av', agentTone(k.agent))}>
@@ -142,6 +153,7 @@ export const PhoneDirectHeader = memo(function PhoneDirectHeader({
  * ============================================================================ */
 export const PhoneKeeperRoster = memo(function PhoneKeeperRoster({
   model,
+  archivedProjects = [],
   query,
   onQueryChange,
   loading,
@@ -151,16 +163,23 @@ export const PhoneKeeperRoster = memo(function PhoneKeeperRoster({
   onRetrySessions,
   onSelectKeeper,
   onPrefetchKeeper,
+  onLongPressKeeper,
   onPickWorkerSession,
+  onLongPressWorkerSession,
   onPrefetchSession,
   onPickPlainProject,
+  onLongPressProject,
+  onRestoreProject,
+  onLongPressArchivedProject,
   onPickDeviceAgent,
+  onLongPressDeviceAgent,
   onAddBot,
   onCreateProject,
   onConnectDevices,
   onConnectServer,
 }: {
   model: PhoneKeepersModel
+  archivedProjects?: readonly ProjectView[]
   query: string
   onQueryChange: (q: string) => void
   loading?: boolean
@@ -170,10 +189,16 @@ export const PhoneKeeperRoster = memo(function PhoneKeeperRoster({
   onRetrySessions?: () => void
   onSelectKeeper: (keeper: PhoneKeeperItem) => void
   onPrefetchKeeper?: (keeper: PhoneKeeperItem) => void
+  onLongPressKeeper?: (keeper: PhoneKeeperItem) => void
   onPickWorkerSession: (sessionId: string) => void
+  onLongPressWorkerSession?: (session: Session) => void
   onPrefetchSession?: (sessionId: string) => void
   onPickPlainProject?: (projectId: string) => void
+  onLongPressProject?: (project: ProjectView) => void
+  onRestoreProject?: (project: ProjectView) => void
+  onLongPressArchivedProject?: (project: ProjectView) => void
   onPickDeviceAgent: (agent: Agent) => void
+  onLongPressDeviceAgent?: (agent: Agent) => void
   onAddBot: () => void
   onCreateProject?: () => void
   onConnectDevices?: () => void
@@ -183,12 +208,18 @@ export const PhoneKeeperRoster = memo(function PhoneKeeperRoster({
   const lang = useLang()
   const [searchOpen, setSearchOpen] = useState(false)
   const [workersExpanded, setWorkersExpanded] = useState(false)
+  const [archivedOpen, setArchivedOpen] = useState(false)
   const searchRef = useRef<HTMLInputElement>(null)
+  const keeperLP = useListLongPress<PhoneKeeperItem>((k) => onLongPressKeeper?.(k), { disabled: !onLongPressKeeper })
+  const workerLP = useListLongPress<Session>((s) => onLongPressWorkerSession?.(s), { disabled: !onLongPressWorkerSession })
+  const projLP = useListLongPress<ProjectView>((p) => onLongPressProject?.(p), { disabled: !onLongPressProject })
+  const archProjLP = useListLongPress<ProjectView>((p) => onLongPressArchivedProject?.(p), { disabled: !onLongPressArchivedProject })
+  const agentLP = useListLongPress<Agent>((a) => onLongPressDeviceAgent?.(a), { disabled: !onLongPressDeviceAgent })
 
   const hasQuery = query.trim().length > 0
-  const showWorkersBody = workersExpanded || (hasQuery && (model.allWorkers.length > 0 || model.plainProjects.length > 0))
+  const showWorkersBody = workersExpanded || (hasQuery && (model.allWorkers.length > 0 || model.plainProjects.length > 0 || archivedProjects.length > 0))
   const activeWorkerCount = model.activeWorkers.length
-  const totalBackstageCount = model.allWorkers.length + model.plainProjects.length
+  const totalBackstageCount = model.allWorkers.length + model.plainProjects.length + archivedProjects.length
 
   const subtitleOf = (k: PhoneKeeperItem): string => {
     const statusPrefix = k.waiting
@@ -214,6 +245,7 @@ export const PhoneKeeperRoster = memo(function PhoneKeeperRoster({
           <h1 className="phone-large-title">{t('chat.ph.keepersTitle')}</h1>
         </div>
         <div className="ph-list-head-acts">
+          <ShellNotificationBell className="ph-icon-btn" />
           <button
             type="button"
             className={cx('ph-icon-btn ph-list-search-btn', (searchOpen || hasQuery) && 'is-active')}
@@ -278,30 +310,39 @@ export const PhoneKeeperRoster = memo(function PhoneKeeperRoster({
       )}
 
       {/* Pinned Chief Hero Card */}
-      {model.chief && (
-        <button
-          type="button"
-          className={cx('ph-roster-chief', model.chief.running && 'is-running', model.chief.waiting && 'is-waiting')}
-          data-roster-keeper={model.chief.id}
-          onPointerDown={() => onPrefetchKeeper?.(model.chief!)}
-          onClick={() => onSelectKeeper(model.chief!)}
-        >
-          <span className={cx('ph-roster-av is-chief', agentTone(model.chief.agent), model.chief.running && 'is-running')}>
-            <KeeperGlyph agent={model.chief.agent} size={26} />
-            <span className={cx('ph-presence', model.chief.offline ? 'is-off' : model.chief.waiting ? 'is-busy' : model.chief.running ? 'is-running' : 'is-on')} />
-          </span>
-          <span className="ph-roster-copy">
-            <span className="ph-roster-l1">
-              <b className={cx(model.chief.unread && 'is-unread')}>{model.chief.name}</b>
-              {model.chief.lastAt && (
-                <time dateTime={model.chief.lastAt}>{relTime(model.chief.lastAt, lang).replace(/ ?(ago|前)$/, '')}</time>
-              )}
-              {model.chief.unread && <span className="ph-unread" role="img" aria-label={t('cx.unread')} />}
+      {model.chief && (() => {
+        const chief = model.chief!
+        const lp = keeperLP.bind(chief)
+        return (
+          <button
+            type="button"
+            className={cx('ph-roster-chief', chief.running && 'is-running', chief.waiting && 'is-waiting')}
+            data-roster-keeper={chief.id}
+            onPointerDown={(e) => { onPrefetchKeeper?.(chief); lp.onPointerDown(e) }}
+            onPointerMove={lp.onPointerMove}
+            onPointerUp={lp.onPointerUp}
+            onPointerCancel={lp.onPointerCancel}
+            onClickCapture={lp.onClickCapture}
+            onContextMenu={onLongPressKeeper ? (e) => { e.preventDefault(); e.stopPropagation(); onLongPressKeeper(chief) } : undefined}
+            onClick={() => onSelectKeeper(chief)}
+          >
+            <span className={cx('ph-roster-av is-chief', agentTone(chief.agent), chief.running && 'is-running')}>
+              <KeeperGlyph agent={chief.agent} size={26} />
+              <span className={cx('ph-presence', chief.offline ? 'is-off' : chief.waiting ? 'is-busy' : chief.running ? 'is-running' : 'is-on')} />
             </span>
-            <span className="ph-roster-l2 clamp-1">{subtitleOf(model.chief)}</span>
-          </span>
-        </button>
-      )}
+            <span className="ph-roster-copy">
+              <span className="ph-roster-l1">
+                <b className={cx(chief.unread && 'is-unread')}>{chief.name}</b>
+                {chief.lastAt && (
+                  <time dateTime={chief.lastAt}>{relTime(chief.lastAt, lang).replace(/ ?(ago|前)$/, '')}</time>
+                )}
+                {chief.unread && <span className="ph-unread" role="img" aria-label={t('cx.unread')} />}
+              </span>
+              <span className="ph-roster-l2 clamp-1">{subtitleOf(chief)}</span>
+            </span>
+          </button>
+        )
+      })()}
 
       {/* Clean Grouped Project & Personal Keepers */}
       {model.secondaryKeepers.length > 0 && (
@@ -310,13 +351,20 @@ export const PhoneKeeperRoster = memo(function PhoneKeeperRoster({
             <span>{t('chat.ph.keepersGroup')} ({model.secondaryKeepers.length})</span>
           </div>
           <ul className="ph-sessions ph-roster-list" aria-label={t('chat.ph.keepersGroup')}>
-            {model.secondaryKeepers.map((k) => (
+            {model.secondaryKeepers.map((k) => {
+              const lp = keeperLP.bind(k)
+              return (
               <li key={k.id}>
                 <button
                   type="button"
                   className={cx('ph-roster-row', k.running && 'is-running', k.waiting && 'is-waiting')}
                   data-roster-keeper={k.id}
-                  onPointerDown={() => onPrefetchKeeper?.(k)}
+                  onPointerDown={(e) => { onPrefetchKeeper?.(k); lp.onPointerDown(e) }}
+                  onPointerMove={lp.onPointerMove}
+                  onPointerUp={lp.onPointerUp}
+                  onPointerCancel={lp.onPointerCancel}
+                  onClickCapture={lp.onClickCapture}
+                  onContextMenu={onLongPressKeeper ? (e) => { e.preventDefault(); e.stopPropagation(); onLongPressKeeper(k) } : undefined}
                   onClick={() => onSelectKeeper(k)}
                 >
                   <span className={cx('ph-roster-av', agentTone(k.agent), k.running && 'is-running')}>
@@ -347,7 +395,8 @@ export const PhoneKeeperRoster = memo(function PhoneKeeperRoster({
                   </span>
                 </button>
               </li>
-            ))}
+              )
+            })}
           </ul>
         </>
       )}
@@ -399,13 +448,20 @@ export const PhoneKeeperRoster = memo(function PhoneKeeperRoster({
           <div className="ph-roster-backstage-body" data-testid="phone-roster-backstage-body">
             {model.allWorkers.length > 0 && (
               <ul className="ph-sessions ph-roster-workers-list">
-                {model.allWorkers.slice(0, 12).map((w) => (
+                {model.allWorkers.slice(0, 12).map((w) => {
+                  const lp = workerLP.bind(w.session)
+                  return (
                   <li key={w.session.id}>
                     <button
                       type="button"
                       className="ph-session"
                       data-worker-session={w.session.id}
-                      onPointerDown={() => onPrefetchSession?.(w.session.id)}
+                      onPointerDown={(e) => { onPrefetchSession?.(w.session.id); lp.onPointerDown(e) }}
+                      onPointerMove={lp.onPointerMove}
+                      onPointerUp={lp.onPointerUp}
+                      onPointerCancel={lp.onPointerCancel}
+                      onClickCapture={lp.onClickCapture}
+                      onContextMenu={onLongPressWorkerSession ? (e) => { e.preventDefault(); e.stopPropagation(); onLongPressWorkerSession(w.session) } : undefined}
                       onClick={() => onPickWorkerSession(w.session.id)}
                     >
                       <span className={cx('ph-session-icon', agentTone(w.agent), w.running && 'is-running')}>
@@ -429,7 +485,8 @@ export const PhoneKeeperRoster = memo(function PhoneKeeperRoster({
                       </span>
                     </button>
                   </li>
-                ))}
+                  )
+                })}
               </ul>
             )}
 
@@ -437,9 +494,22 @@ export const PhoneKeeperRoster = memo(function PhoneKeeperRoster({
               <>
                 <div className="ph-section-h">{t('chat.ph.workerPlainProjects')}</div>
                 <ul className="ph-sessions">
-                  {model.plainProjects.map((p) => (
+                  {model.plainProjects.map((p) => {
+                    const lp = projLP.bind(p)
+                    return (
                     <li key={p.id}>
-                      <button type="button" className="ph-session" onClick={() => onPickPlainProject(p.id)}>
+                      <button
+                        type="button"
+                        className="ph-session"
+                        data-plain-project={p.id}
+                        onPointerDown={lp.onPointerDown}
+                        onPointerMove={lp.onPointerMove}
+                        onPointerUp={lp.onPointerUp}
+                        onPointerCancel={lp.onPointerCancel}
+                        onClickCapture={lp.onClickCapture}
+                        onContextMenu={onLongPressProject ? (e) => { e.preventDefault(); e.stopPropagation(); onLongPressProject(p) } : undefined}
+                        onClick={() => onPickPlainProject(p.id)}
+                      >
                         <span className="ph-session-icon tone-slate"><Folder size={15} strokeWidth={1.85} aria-hidden /></span>
                         <span className="ph-session-copy">
                           <span className="ph-session-l1"><b>{p.name}</b></span>
@@ -448,8 +518,65 @@ export const PhoneKeeperRoster = memo(function PhoneKeeperRoster({
                         <ChevronRight size={15} className="ph-chev" aria-hidden />
                       </button>
                     </li>
-                  ))}
+                    )
+                  })}
                 </ul>
+              </>
+            )}
+
+            {archivedProjects.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  className="ph-section-h ph-archived-toggle"
+                  data-testid="phone-archived-projects-toggle"
+                  aria-expanded={archivedOpen}
+                  onClick={() => setArchivedOpen((v) => !v)}
+                >
+                  <span className="row gap-1">
+                    <Archive size={13} aria-hidden />
+                    <span>{t('projects.archived.heading', { n: archivedProjects.length })}</span>
+                  </span>
+                  <ChevronDown size={14} className={cx('ph-roster-backstage-chev', archivedOpen && 'is-open')} aria-hidden />
+                </button>
+                {archivedOpen && (
+                  <ul className="ph-sessions" data-testid="phone-archived-projects-list">
+                    {archivedProjects.map((p) => {
+                      const lp = archProjLP.bind(p)
+                      return (
+                        <li key={p.id}>
+                          <div
+                            className="ph-session ph-archived-proj-row"
+                            data-archived-project={p.id}
+                            onPointerDown={lp.onPointerDown}
+                            onPointerMove={lp.onPointerMove}
+                            onPointerUp={lp.onPointerUp}
+                            onPointerCancel={lp.onPointerCancel}
+                            onClickCapture={lp.onClickCapture}
+                            onContextMenu={onLongPressArchivedProject ? (e) => { e.preventDefault(); e.stopPropagation(); onLongPressArchivedProject(p) } : undefined}
+                          >
+                            <span className="ph-session-icon tone-slate"><Archive size={14} strokeWidth={1.85} aria-hidden /></span>
+                            <span className="ph-session-copy">
+                              <span className="ph-session-l1"><b>{p.name}</b></span>
+                              <span className="ph-session-meta">{p.deviceName || p.rootPath}</span>
+                            </span>
+                            {onRestoreProject && (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                icon={RotateCcw}
+                                data-testid={`phone-restore-project-${p.id}`}
+                                onClick={(e) => { e.stopPropagation(); onRestoreProject(p) }}
+                              >
+                                {t('projects.archived.restore')}
+                              </Button>
+                            )}
+                          </div>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                )}
               </>
             )}
 
@@ -457,12 +584,27 @@ export const PhoneKeeperRoster = memo(function PhoneKeeperRoster({
               <>
                 <div className="ph-section-h">{t('chat.ph.workerDeviceAgents')}</div>
                 <div className="ph-roster-dev-chips">
-                  {model.deviceAgents.map((a) => (
-                    <button key={a.id} type="button" className="ph-roster-dev-chip" onClick={() => onPickDeviceAgent(a)}>
+                  {model.deviceAgents.map((a) => {
+                    const lp = agentLP.bind(a)
+                    return (
+                    <button
+                      key={a.id}
+                      type="button"
+                      className="ph-roster-dev-chip"
+                      data-phone-work-agent={a.id}
+                      onPointerDown={lp.onPointerDown}
+                      onPointerMove={lp.onPointerMove}
+                      onPointerUp={lp.onPointerUp}
+                      onPointerCancel={lp.onPointerCancel}
+                      onClickCapture={lp.onClickCapture}
+                      onContextMenu={onLongPressDeviceAgent ? (e) => { e.preventDefault(); e.stopPropagation(); onLongPressDeviceAgent(a) } : undefined}
+                      onClick={() => onPickDeviceAgent(a)}
+                    >
                       <KeeperGlyph agent={a} size={14} />
                       <span>{a.name}</span>
                     </button>
-                  ))}
+                    )
+                  })}
                 </div>
               </>
             )}
@@ -491,24 +633,32 @@ export function PhoneKeeperProfileSheet({
   open,
   onClose,
   keeper,
+  liveOn = false,
   allWorkersCount,
   activeWorkersCount,
   onOpenWorkers,
   onOpenDoc,
   onEditProject,
+  onEditBot,
   onOpenModelOptions,
+  onOpenFilesDrawer,
+  onCopySessionLink,
   onAddBot,
   onCreateProject,
 }: {
   open: boolean
   onClose: () => void
   keeper?: PhoneKeeperItem
+  liveOn?: boolean
   allWorkersCount: number
   activeWorkersCount: number
   onOpenWorkers: () => void
   onOpenDoc?: (path: string) => void
   onEditProject?: (project: ProjectView) => void
+  onEditBot?: (keeper: PhoneKeeperItem, tab: BotSettingsTab) => void
   onOpenModelOptions?: () => void
+  onOpenFilesDrawer?: () => void
+  onCopySessionLink?: () => void
   onAddBot?: () => void
   onCreateProject?: () => void
 }) {
@@ -559,6 +709,29 @@ export function PhoneKeeperProfileSheet({
               <ChevronRight size={18} className="ph-chev" aria-hidden />
             </button>
           </li>
+          {onOpenFilesDrawer && (
+            <li>
+              <button type="button" className="ph-row" data-testid="phone-profile-files" onClick={() => { onClose(); onOpenFilesDrawer() }}>
+                <span className="ph-tile t-teal" aria-hidden><Files strokeWidth={2} /></span>
+                <span className="ph-row-copy">
+                  <span className="ph-row-title">{t('wb.tabs.files')}</span>
+                  <span className="ph-row-sub">{t('wb.tabs.changes')}</span>
+                </span>
+                <ChevronRight size={18} className="ph-chev" aria-hidden />
+              </button>
+            </li>
+          )}
+          {onCopySessionLink && (
+            <li>
+              <button type="button" className="ph-row" onClick={() => { onClose(); onCopySessionLink() }}>
+                <span className="ph-tile t-gray" aria-hidden><Copy strokeWidth={2} /></span>
+                <span className="ph-row-copy">
+                  <span className="ph-row-title">{t('chat.menu.copyLink')}</span>
+                </span>
+                <ChevronRight size={18} className="ph-chev" aria-hidden />
+              </button>
+            </li>
+          )}
           {keeper.project?.docPath && onOpenDoc && (
             <li>
               <button type="button" className="ph-row" onClick={() => { onClose(); onOpenDoc(keeper.project!.docPath!) }}>
@@ -582,6 +755,44 @@ export function PhoneKeeperProfileSheet({
                 <ChevronRight size={18} className="ph-chev" aria-hidden />
               </button>
             </li>
+          )}
+          {keeper.agent && onEditBot && (
+            <>
+              <li>
+                <button type="button" className="ph-row" data-testid="phone-profile-edit-bot" onClick={() => { onClose(); onEditBot(keeper, 'general') }}>
+                  <span className="ph-tile t-indigo" aria-hidden><UserCog strokeWidth={2} /></span>
+                  <span className="ph-row-copy">
+                    <span className="ph-row-title">{t('botSettings.editBtn')}</span>
+                    <span className="ph-row-sub">{t('botSettings.generalShortHint')}</span>
+                  </span>
+                  <ChevronRight size={18} className="ph-chev" aria-hidden />
+                </button>
+              </li>
+              {liveOn && (
+                <li>
+                  <button type="button" className="ph-row" data-testid="phone-profile-edit-executor" onClick={() => { onClose(); onEditBot(keeper, 'executor') }}>
+                    <span className="ph-tile t-teal" aria-hidden><Cpu strokeWidth={2} /></span>
+                    <span className="ph-row-copy">
+                      <span className="ph-row-title">{t('botSettings.tab.executor')}</span>
+                      <span className="ph-row-sub">{t('botSettings.executorShortHint')}</span>
+                    </span>
+                    <ChevronRight size={18} className="ph-chev" aria-hidden />
+                  </button>
+                </li>
+              )}
+              {liveOn && (
+                <li>
+                  <button type="button" className="ph-row" data-testid="phone-profile-edit-mcp" onClick={() => { onClose(); onEditBot(keeper, 'mcp') }}>
+                    <span className="ph-tile t-blue" aria-hidden><Plug strokeWidth={2} /></span>
+                    <span className="ph-row-copy">
+                      <span className="ph-row-title">{t('chat.ctx.manageMcp')}</span>
+                      <span className="ph-row-sub">{t('botSettings.mcpShortHint')}</span>
+                    </span>
+                    <ChevronRight size={18} className="ph-chev" aria-hidden />
+                  </button>
+                </li>
+              )}
+            </>
           )}
           {onOpenModelOptions && (
             <li>
@@ -633,24 +844,37 @@ export function PhoneWorkerPeekSheet({
   title,
   workers,
   plainProjects,
+  archivedProjects = [],
   deviceAgents,
   onPickWorkerSession,
+  onLongPressWorkerSession,
   onPickPlainProject,
+  onLongPressProject,
+  onRestoreProject,
   onPickDeviceAgent,
+  onLongPressDeviceAgent,
 }: {
   open: boolean
   onClose: () => void
   title?: string
   workers: readonly PhoneWorkerItem[]
   plainProjects: readonly ProjectView[]
+  archivedProjects?: readonly ProjectView[]
   deviceAgents: readonly Agent[]
   onPickWorkerSession: (sessionId: string) => void
+  onLongPressWorkerSession?: (session: Session) => void
   onPickPlainProject?: (projectId: string) => void
+  onLongPressProject?: (project: ProjectView) => void
+  onRestoreProject?: (project: ProjectView) => void
   onPickDeviceAgent: (agent: Agent) => void
+  onLongPressDeviceAgent?: (agent: Agent) => void
 }) {
   const t = useT()
   const lang = useLang()
   const sorted = useMemo(() => workers.slice(0, 16), [workers])
+  const workerLP = useListLongPress<Session>((s) => { onClose(); onLongPressWorkerSession?.(s) }, { disabled: !onLongPressWorkerSession })
+  const projLP = useListLongPress<ProjectView>((p) => { onClose(); onLongPressProject?.(p) }, { disabled: !onLongPressProject })
+  const agentLP = useListLongPress<Agent>((a) => { onClose(); onLongPressDeviceAgent?.(a) }, { disabled: !onLongPressDeviceAgent })
 
   return (
     <Overlay open={open} onClose={onClose} title={title ?? t('chat.ph.workerPeekTitle')}>
@@ -658,11 +882,19 @@ export function PhoneWorkerPeekSheet({
         <p className="ph-worker-peek-hint">{t('chat.ph.workerPeekHint')}</p>
         {sorted.length > 0 ? (
           <ul className="ph-group">
-            {sorted.map((w) => (
+            {sorted.map((w) => {
+              const lp = workerLP.bind(w.session)
+              return (
               <li key={w.session.id}>
                 <button
                   type="button"
                   className="ph-row"
+                  onPointerDown={lp.onPointerDown}
+                  onPointerMove={lp.onPointerMove}
+                  onPointerUp={lp.onPointerUp}
+                  onPointerCancel={lp.onPointerCancel}
+                  onClickCapture={lp.onClickCapture}
+                  onContextMenu={onLongPressWorkerSession ? (e) => { e.preventDefault(); e.stopPropagation(); onClose(); onLongPressWorkerSession(w.session) } : undefined}
                   onClick={() => { onClose(); onPickWorkerSession(w.session.id) }}
                 >
                   <span className={cx('ph-session-icon', agentTone(w.agent), w.running && 'is-running')}>
@@ -682,7 +914,8 @@ export function PhoneWorkerPeekSheet({
                   <ChevronRight size={18} className="ph-chev" aria-hidden />
                 </button>
               </li>
-            ))}
+              )
+            })}
           </ul>
         ) : (
           <p className="ph-worker-peek-empty">{t('chat.ph.workerEmpty')}</p>
@@ -692,9 +925,21 @@ export function PhoneWorkerPeekSheet({
           <>
             <div className="ph-sec">{t('chat.ph.workerPlainProjects')}</div>
             <ul className="ph-group">
-              {plainProjects.map((p) => (
+              {plainProjects.map((p) => {
+                const lp = projLP.bind(p)
+                return (
                 <li key={p.id}>
-                  <button type="button" className="ph-row" onClick={() => { onClose(); onPickPlainProject(p.id) }}>
+                  <button
+                    type="button"
+                    className="ph-row"
+                    onPointerDown={lp.onPointerDown}
+                    onPointerMove={lp.onPointerMove}
+                    onPointerUp={lp.onPointerUp}
+                    onPointerCancel={lp.onPointerCancel}
+                    onClickCapture={lp.onClickCapture}
+                    onContextMenu={onLongPressProject ? (e) => { e.preventDefault(); e.stopPropagation(); onClose(); onLongPressProject(p) } : undefined}
+                    onClick={() => { onClose(); onPickPlainProject(p.id) }}
+                  >
                     <span className="ph-tile t-slate" aria-hidden><Folder strokeWidth={2} /></span>
                     <span className="ph-row-copy">
                       <span className="ph-row-title">{p.name}</span>
@@ -702,6 +947,31 @@ export function PhoneWorkerPeekSheet({
                     </span>
                     <ChevronRight size={18} className="ph-chev" aria-hidden />
                   </button>
+                </li>
+                )
+              })}
+            </ul>
+          </>
+        )}
+
+        {archivedProjects.length > 0 && (
+          <>
+            <div className="ph-sec">{t('projects.archived.heading', { n: archivedProjects.length })}</div>
+            <ul className="ph-group">
+              {archivedProjects.map((p) => (
+                <li key={p.id}>
+                  <div className="ph-row ph-archived-proj-row" data-archived-project={p.id}>
+                    <span className="ph-tile t-slate" aria-hidden><Archive strokeWidth={2} /></span>
+                    <span className="ph-row-copy">
+                      <span className="ph-row-title">{p.name}</span>
+                      <span className="ph-row-sub">{p.deviceName || p.rootPath}</span>
+                    </span>
+                    {onRestoreProject && (
+                      <Button size="sm" variant="secondary" icon={RotateCcw} onClick={() => { onClose(); onRestoreProject(p) }}>
+                        {t('projects.archived.restore')}
+                      </Button>
+                    )}
+                  </div>
                 </li>
               ))}
             </ul>
@@ -712,17 +982,26 @@ export function PhoneWorkerPeekSheet({
           <>
             <div className="ph-sec">{t('chat.ph.workerDeviceAgents')}</div>
             <div className="ph-roster-dev-chips is-in-sheet">
-              {deviceAgents.map((a) => (
+              {deviceAgents.map((a) => {
+                const lp = agentLP.bind(a)
+                return (
                 <button
                   key={a.id}
                   type="button"
                   className="ph-roster-dev-chip"
+                  onPointerDown={lp.onPointerDown}
+                  onPointerMove={lp.onPointerMove}
+                  onPointerUp={lp.onPointerUp}
+                  onPointerCancel={lp.onPointerCancel}
+                  onClickCapture={lp.onClickCapture}
+                  onContextMenu={onLongPressDeviceAgent ? (e) => { e.preventDefault(); e.stopPropagation(); onClose(); onLongPressDeviceAgent(a) } : undefined}
                   onClick={() => { onClose(); onPickDeviceAgent(a) }}
                 >
                   <KeeperGlyph agent={a} size={14} />
                   <span>{a.name}</span>
                 </button>
-              ))}
+                )
+              })}
             </div>
           </>
         )}

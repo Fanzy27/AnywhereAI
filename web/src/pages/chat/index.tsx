@@ -11,8 +11,11 @@
  */
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
+import { PhoneFilesDrawer, type PhoneFilesDrawerTab } from './PhoneFilesDrawer'
 import { copyText } from '../../lib/clipboard'
-import { ArrowLeft, Circle, CornerDownRight, Cpu, Download, FolderGit2, FolderPlus, Layers, LayoutGrid, List, ListFilter, Loader2, Menu, PanelLeftOpen, PanelRight, PinOff, RefreshCw, Send, Settings2, Square, Trash2, Undo2, X } from 'lucide-react'
+
+const SESSION_DRAG_MIME = 'application/x-anywhereai-session-id'
+import { ArrowLeft, Circle, CornerDownRight, Cpu, Download, FolderGit2, FolderPlus, Layers, LayoutGrid, Link2, List, ListFilter, Loader2, Menu, PanelLeftOpen, PanelRight, PinOff, Plug, Power, RefreshCw, RotateCcw, Send, Settings2, SlidersHorizontal, Square, Trash2, Undo2, UserCog, UserRound, X } from 'lucide-react'
 import { AlertCircle, Archive, Bot, CalendarDays, Check, ChevronDown, ChevronRight, Copy, FileText, Folder, FolderOpen, GitFork, Inbox, Laptop, Lock, MessageCircle, MoreHorizontal, Pin, Plus, Radio, Server, Settings, Terminal } from '../../ui/icons'
 import './chat.css'
 import type { PageProps } from '../../App'
@@ -23,12 +26,12 @@ import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime, fullDate } from '../../lib/format'
 import { previousRoute, useBreakpoint, type PageId } from '../../lib/router'
-import { registerBackHandler } from '../../lib/native'
+import { registerBackHandler, setPhoneDirectChatRoot } from '../../lib/native'
 import { useActivePage } from '../../lib/active'
 import { WindowBarContent } from '../../shell/WindowBar'
 import { setSidebarCollapsed, useShellInboxBadge, useSidebarCollapsed } from '../../shell/sidebarState'
 import { CHAT_DOCK_W, CHAT_EXPANDED_MAX_W, CHAT_EXPANDED_MIN_W, CHAT_MORPH_START_W, computeDockMorphVars, mergedTotalXFor, morphProgressForWidth, paneWidthForMergedTotalX, settleTargetWidth, stepSpring } from './chatDockMorph'
-import { BotAvatar, BrandIcon, Button, ConfirmDialog, Dot, EmptyState, IconButton, Overlay, Skeleton, brandOfAgent, cx, isQuietCatAgent, platformIcon } from '../../ui'
+import { BotAvatar, BrandIcon, Button, ConfirmDialog, ContextMenu, Dot, EmptyState, IconButton, Overlay, Skeleton, brandOfAgent, cx, isImeEvent, isQuietCatAgent, platformIcon, type ContextMenuAnchor, type ContextMenuEntry } from '../../ui'
 import { PaneErrorBoundary } from '../../ui/PaneErrorBoundary'
 import { useTodoLaunch } from '../../lib/todoSessions'
 import { EFFORTS, ENGINES, PLATFORM_ENGINE, type Effort } from '../../lib/agentAdapter'
@@ -48,13 +51,15 @@ import { computeLivePreviews, isNonNormalPrivacy, stripPreviewText } from '../..
 import { computeLiveUnreadMap, pendingServerReadWatermark } from '../../features/chat/sessionUnread'
 import { permissionEngineOf, permissionLabel, permissionView } from '../../features/chat/permissionLabel'
 import { BotCreate } from '../../features/chat/BotCreate'
+import { BotSettingsModal, type BotSettingsTab } from '../../features/bots/BotSettingsModal'
+import { botRegistryIdOf, updateBotRegistry } from '../../lib/api/botExecutors'
 import { AgentLoginModal } from '../../features/chat/AgentLoginModal'
 import { ChiefModelSetupCard } from '../../features/chat/ChiefModelSetupCard'
 import { ChiefStarterPrompts, findReadyLocalWorkAgent } from '../../features/chat/ChiefStarterPrompts'
 import { ImportSessionModal, type ImportSessionLaunchOpts } from '../../features/chat/ImportSession'
 import { ProjectModal } from '../../features/chat/ProjectModal'
 import { ProjectContextBar } from '../../features/chat/ProjectContextBar'
-import { collectProjectKeepers, computeFloatingMenuPosition, computeFoldedWorkAgentsModel, computeProjectSidebarModel, computeProjectsTabBadge, DESKTOP_KEEPER_PREVIEW_LIMIT, DESKTOP_PROJECT_VISIBLE_LIMIT, findProjectBotAgent, parseSidebarViewPref, readDesktopChatTab, resolveBotDisplayState, resolveDesktopTabForTarget, resolveDeviceGroupPresence, sliceProjectKeepers, sliceProjectSessions, writeDesktopChatTab, type DesktopChatTab, type ProjectKeeperEntry, type SidebarFilterMode, type SidebarGroupMode } from '../../features/chat/projectSidebar'
+import { canDisconnectWorkAgent, collectProjectKeepers, computeFloatingMenuPosition, computeFoldedWorkAgentsModel, computeProjectSidebarModel, computeProjectsTabBadge, DESKTOP_KEEPER_PREVIEW_LIMIT, DESKTOP_PROJECT_VISIBLE_LIMIT, findProjectBotAgent, parseSidebarViewPref, readDesktopChatTab, resolveBotDisplayState, resolveDesktopTabForTarget, resolveDeviceGroupPresence, selectArchivedProjects, sliceProjectKeepers, sliceProjectSessions, writeDesktopChatTab, type DesktopChatTab, type ProjectKeeperEntry, type SidebarFilterMode, type SidebarGroupMode } from '../../features/chat/projectSidebar'
 import { DevicesAgentsModal } from '../../features/devices/DevicesAgentsModal'
 import { ServerModeDock, type ServerDockModeInfo } from '../../features/devices/ServerModeDock'
 import { selectSessionAcceptances } from '../../features/inspector/AcceptanceTab'
@@ -80,7 +85,8 @@ import { ServerRequiredState } from '../../features/live/ServerRequiredState'
 import { toWireAttachments } from '../../lib/api/attachments'
 import { isApiError } from '../../lib/api/client'
 import { clientStream } from '../../lib/api/clientStream'
-import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions, useLiveSession, openLiveSession, fetchLiveSessionMeta, useSessionPatch, patchAgentPreferences, markLiveSessionRead, type LiveSendOptions } from '../../features/live/useLive'
+import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions, useLiveSession, openLiveSession, fetchLiveSessionMeta, useSessionPatch, patchAgentPreferences, markLiveSessionRead, recheckAgentAuth, type LiveSendOptions } from '../../features/live/useLive'
+import { setupValue, type SshRelayStatus } from '../../lib/setup'
 import { useMonitor } from '../../lib/api/monitor'
 import { ConnBadge } from '../../features/live/ConnBadge'
 import { installLiveIngest } from '../../features/live/liveIngest'
@@ -88,6 +94,9 @@ import { prefetchSession, prefetchSessions, prehydrateCachedSessions, ensureSnap
 import { errText } from '../../features/live/errors'
 import { Inspector } from '../../features/inspector/Inspector'
 import { BotInfoTab } from '../../features/inspector/BotInfoTab'
+import { BotCircuitBreakerBanner } from '../../features/bots/BotCircuitBreakerBanner'
+import { BotExecutorModal } from '../../features/bots/BotExecutorModal'
+import { getBotRegistryDetail, isBotCircuitOpen, type BotRegistryRecordView } from '../../lib/api/botExecutors'
 import { OrcaFilePreviewPane } from '../../features/inspector/FilesTab'
 import { patchSessionInspectorUi, readSessionInspectorUi } from '../../features/inspector/fileSessionStore'
 import { baseName, type FileOpenRequest } from '../../features/inspector/model'
@@ -123,12 +132,13 @@ export default function Page(props: PageProps) {
 }
 
 function ChatPageInner({ param, go }: PageProps) {
-  const { agents: demoAgents, sessions: demoSessions, chat: demoChat, devices, lang, online, stopSession, toast, markResult: storeMarkResult } = useStore()
+  const { agents: demoAgents, sessions: demoSessions, chat: demoChat, devices, lang, online, stopSession, toast, markResult: storeMarkResult, updateDemoAgent } = useStore()
   const t = useT()
   const activePage = useActivePage()
   const liveOn = useLiveMode()
   const hub = useHub()
-  const liveDevices = useLiveDevices(), liveAgents = useLiveAgents(), liveSessions = useLiveSessions(), liveProjects = useLiveProjects({ status: 'active', includeStats: true })
+  const liveDevices = useLiveDevices(), liveAgents = useLiveAgents(), liveSessions = useLiveSessions(), liveProjects = useLiveProjects({ status: 'all', includeStats: true })
+  const [demoArchivedProjIds, setDemoArchivedProjIds] = useState<string[]>([])
   const activeDevices = useMemo(
     () => (liveOn && liveDevices.data.length > 0 ? liveDevices.data : devices),
     [liveOn, liveDevices.data, devices],
@@ -138,7 +148,8 @@ function ChatPageInner({ param, go }: PageProps) {
     const zh = lang === 'zh'
     const macDev = devices.find((d) => d.id === 'dv_mac')
     const macName = macDev?.name ?? (zh ? '我的 MacBook Pro' : 'My MacBook Pro')
-    return [
+    const archSet = new Set(demoArchivedProjIds)
+    const baseList: ProjectView[] = [
       {
         id: 'prj_demo_paper',
         name: zh ? '论文项目A' : 'Paper-A',
@@ -194,8 +205,11 @@ function ChatPageInner({ param, go }: PageProps) {
         hasBot: false,
       },
     ]
-  }, [liveOn, lang, devices])
-  const projects = liveOn ? liveProjects.data : demoProjects
+    return baseList.map((p) => (archSet.has(p.id) ? { ...p, status: 'archived' as const, archivedAt: Date.now() } : p))
+  }, [liveOn, lang, devices, demoArchivedProjIds])
+  const allProjects = liveOn ? liveProjects.data : demoProjects
+  const projects = useMemo(() => allProjects.filter((p) => p.status !== 'archived'), [allProjects])
+  const archivedProjects = useMemo(() => selectArchivedProjects(allProjects), [allProjects])
   const projectBotIds = useMemo(() => collectProjectBotIds(projects), [projects])
   // Built-in background worker bots (`监控员` / `报告员`) never appear in the main chat sidebar.
   const monitorAgentId = useMonitor().data?.agentId ?? null
@@ -203,32 +217,38 @@ function ChatPageInner({ param, go }: PageProps) {
     () => (liveOn ? new Set(liveAgents.data.filter((a) => isBuiltinWorkerBot(a, monitorAgentId)).map((a) => a.id)) : EMPTY_STRINGS),
     [liveOn, liveAgents.data, monitorAgentId],
   )
-  // A server Bot only exists once its single conversation exists (or an active project declares it as its Keeper);
-  // a runtime Bot without either is a half-created artifact and must not clutter the agent list.
+  // Keep server Bots registered in the Bot Registry, bound to a project, or owning a session (including sessions
+  // rebound to a local CLI executor via `session.botId` / `agent.primarySessionId`).
   const liveVisibleAgents = useMemo(
     () => (liveOn
       ? liveAgents.data.filter(
           (a) =>
             !hiddenWorkerIds.has(a.id)
             && (a.kind !== 'server-bot'
+              || Boolean(a.botId)
               || projectBotIds.has(a.id)
               || projectBotIds.has(mcpWireAgentId(a))
-              || liveSessions.data.some((s) => s.agentId === a.id)),
+              || liveSessions.data.some((s) => s.agentId === a.id || (a.primarySessionId && s.id === a.primarySessionId))),
         )
       : NO_AGENTS),
     [liveOn, liveAgents.data, hiddenWorkerIds, projectBotIds, liveSessions.data],
   )
   const agents = liveOn ? liveVisibleAgents : demoAgents
+  const [demoSessionProjects, setDemoSessionProjects] = useState<Record<string, string | null>>({})
   // Split demo vs live memos so unstable empty `liveSessions.data` arrays in demo mode never re-create session objects.
   const demoBaseSessions = useMemo(
     () => (liveOn
       ? NO_SESSIONS
       : demoSessions.map((s) => {
+          if (Object.prototype.hasOwnProperty.call(demoSessionProjects, s.id)) {
+            const ov = demoSessionProjects[s.id]
+            return { ...s, projectId: ov ?? undefined }
+          }
           if (s.id === 'se_cc1' || s.id === 'se_cc3' || s.id === 'se_rs1') return { ...s, projectId: 'prj_demo_paper' }
           if (s.id === 'se_cc2') return { ...s, projectId: 'prj_demo_eval' }
           return s
         })),
-    [liveOn, demoSessions],
+    [liveOn, demoSessions, demoSessionProjects],
   )
   const liveBaseSessions = useMemo(
     () => (liveOn
@@ -302,6 +322,7 @@ function ChatPageInner({ param, go }: PageProps) {
   /** Demo mode: send the first message from a draft once the newly created local session is in `allSessions`. */
   const [demoPendingSend, setDemoPendingSend] = useState<{ sid: string; text: string; attachments?: UserAttachment[] } | null>(null)
   const [archived, setArchived] = useState<string[]>(() => saved.archived ?? [])
+  const [demoUnarchived, setDemoUnarchived] = useState<string[]>([])
   // Pinned conversations: a UI preference (no hub field); DSH-style, pinned rows sort first.
   const [pinnedIds, setPinnedIds] = useState<string[]>(() => { try { const v = JSON.parse(localStorage.getItem('aa.pinned.v1') || '[]'); return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [] } catch { return [] } })
   const pinned = useMemo(() => new Set(pinnedIds), [pinnedIds])
@@ -337,6 +358,32 @@ function ChatPageInner({ param, go }: PageProps) {
   }
   const [projectModal, setProjectModal] = useState<{ open: boolean; mode: 'create' | 'edit'; project?: ProjectView; initialEnableBot?: boolean }>({ open: false, mode: 'create' })
   const [archiveProjTarget, setArchiveProjTarget] = useState<ProjectView | null>(null)
+  const [disableKeeperTarget, setDisableKeeperTarget] = useState<ProjectView | null>(null)
+  const [deleteBotTarget, setDeleteBotTarget] = useState<Agent | null>(null)
+  const [disconnectWorkAgentTarget, setDisconnectWorkAgentTarget] = useState<Agent | null>(null)
+  const [localDeviceId, setLocalDeviceId] = useState<string | null>(null)
+  const [sshRelays, setSshRelays] = useState<SshRelayStatus[]>([])
+  useEffect(() => {
+    let alive = true
+    if (typeof window !== 'undefined' && window.aaSetup?.status) {
+      void window.aaSetup.status().then((r) => {
+        if (alive && r.ok && r.value.deviceId) setLocalDeviceId(r.value.deviceId)
+      }).catch(() => undefined)
+    }
+    if (typeof window !== 'undefined' && window.aaRemote?.list) {
+      void setupValue(window.aaRemote.list()).then((list) => {
+        if (alive) setSshRelays(list)
+      }).catch(() => undefined)
+    }
+    return () => { alive = false }
+  }, [liveOn])
+  const relayDeviceIds = useMemo(() => new Set(sshRelays.map((r) => r.deviceId).filter(Boolean) as string[]), [sshRelays])
+  const [botSettingsTarget, setBotSettingsTarget] = useState<{ agent: Agent; initialTab: BotSettingsTab; project?: { id: string; name: string } | null } | null>(null)
+  const [phoneCtxMenu, setPhoneCtxMenu] = useState<{ title: string; subtitle?: string; testId: string; items: ContextMenuEntry[] } | null>(null)
+  const [phoneRenameSession, setPhoneRenameSession] = useState<{ id: string; title: string } | null>(null)
+  const [botInfoOpenReq, setBotInfoOpenReq] = useState<{ targetId: string; seq: number } | null>(null)
+  const [pendingLiveArchives, setPendingLiveArchives] = useState<string[]>([])
+  const pendingArchiveTimersRef = useRef<Map<string, number>>(new Map())
   const [leftTab, setLeftTabState] = useState<DesktopChatTab>(() => readDesktopChatTab())
   const setLeftTab = useCallback((next: DesktopChatTab) => {
     setLeftTabState(next)
@@ -474,7 +521,24 @@ function ChatPageInner({ param, go }: PageProps) {
     for (const [sid, evs] of Object.entries(runs.data.events)) { const st = foldEvents(evs).state; if (st !== 'idle') m[sid] = st }
     return m
   }, [runs.data.events])
-  const sessions = useMemo(() => liveOn ? allSessions : allSessions.map((s) => ({ ...s, lastAt: activity[s.id] ?? s.lastAt, ...(runState[s.id] ? { state: runState[s.id] } : runs.data.events[s.id] && s.state === 'running' ? { state: 'idle' as const } : {}), ...(archived.includes(s.id) ? { state: 'archived' as const } : {}) })), [allSessions, archived, activity, runState, runs.data.events, liveOn])
+  const pendingLiveArchiveSet = useMemo(() => new Set(pendingLiveArchives), [pendingLiveArchives])
+  const sessions = useMemo(
+    () => (liveOn
+      ? (pendingLiveArchiveSet.size > 0
+        ? allSessions.map((s) => (pendingLiveArchiveSet.has(s.id) ? { ...s, state: 'archived' as const } : s))
+        : allSessions)
+      : allSessions.map((s) => ({
+          ...s,
+          lastAt: activity[s.id] ?? s.lastAt,
+          ...(runState[s.id] ? { state: runState[s.id] } : runs.data.events[s.id] && s.state === 'running' ? { state: 'idle' as const } : {}),
+          ...(archived.includes(s.id)
+            ? { state: 'archived' as const }
+            : demoUnarchived.includes(s.id) && s.state === 'archived'
+              ? { state: 'idle' as const }
+              : {}),
+        }))),
+    [allSessions, archived, demoUnarchived, activity, runState, runs.data.events, liveOn, pendingLiveArchiveSet],
+  )
   const superAgent = useMemo(() => ordered.find((a) => a.kind === 'super'), [ordered])
   const chiefSession = useMemo(
     () => (superAgent ? findLatestAgentSession(superAgent, sessions) : undefined),
@@ -589,7 +653,13 @@ function ChatPageInner({ param, go }: PageProps) {
       .sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
   }, [phone, deepLinkProject, sessions, projectBotIds])
   const bySession = sessions.find((s) => s.id === param)
-  const byAgent = !bySession && !byProjectLink && param ? sessions.filter((s) => s.agentId === param && s.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0] : undefined
+  const paramBot = !bySession && !byProjectLink && param
+    ? agents.find((a) => isBot(a) && (a.id === param || (a.botId && a.botId === param)))
+    : undefined
+  const byAgent = !bySession && !byProjectLink && param
+    ? (paramBot ? findLatestAgentSession(paramBot, sessions) : undefined)
+      ?? sessions.filter((s) => s.agentId === param && s.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
+    : undefined
   const isChiefParam = param === CHIEF_SESSION || param === 'chief' || (superAgent ? param === superAgent.id : false)
   const byChiefAlias = liveOn && isChiefParam ? chiefSession : undefined
   // Remember the last active desktop session (and phone direct keeper session) so returning to `#/chat` restores it seamlessly.
@@ -616,7 +686,8 @@ function ChatPageInner({ param, go }: PageProps) {
   const shouldAutoOpenChief = Boolean(
     liveOn && !phone && !param && !rememberedDesktop && !chiefSession && !openError && !liveSessions.error && superAgent?.deviceId,
   )
-  const selected = (bySession && bySession.state !== 'archived' ? bySession : undefined)
+  // Allow explicitly opening an archived session in read-only history mode (CHAT-01).
+  const selected = bySession
     ?? byProjectLink
     ?? byAgent
     ?? byChiefAlias
@@ -624,7 +695,7 @@ function ChatPageInner({ param, go }: PageProps) {
     ?? rememberedPhoneKeeper
     ?? firstPhoneKeeperSession
     ?? (!param && !phone && !shouldAutoOpenChief ? (chiefSession ?? sessions.filter((s) => s.state !== 'archived').sort((a, b) => Number(agents.find(x => x.id === b.agentId)?.kind === 'super') - Number(agents.find(x => x.id === a.agentId)?.kind === 'super') || b.lastAt.localeCompare(a.lastAt))[0]) : undefined)
-  if (!phone && selected) lastDesktopSessionRef.current = { scope: chatScope, id: selected.id }
+  if (!phone && selected && selected.state !== 'archived') lastDesktopSessionRef.current = { scope: chatScope, id: selected.id }
   const resolvedSelAgent = useMemo(
     () => resolveSessionAgent(selected, agents, activeDevices),
     [selected, agents, activeDevices],
@@ -818,11 +889,11 @@ function ChatPageInner({ param, go }: PageProps) {
     void fetchLiveSessionMeta(targetId)
       .then((fetched) => {
         if (cancelled) return
-        if (fetched && fetched.state !== 'archived') {
+        if (fetched) {
           setHydratedSessions((cur) => ({ ...cur, [fetched.id]: fetched }))
           return
         }
-        // Archived or deleted session on desktop: fall back cleanly to Chief instead of stranding on dead-end empty screen.
+        // Deleted or missing session on desktop: fall back cleanly to Chief instead of stranding on dead-end empty screen.
         if (!phone && paramRef.current === targetId) go('chat', undefined, { replace: true })
       })
       .catch((e) => {
@@ -856,6 +927,18 @@ function ChatPageInner({ param, go }: PageProps) {
     createLiveSession({ deviceId: superAgent.deviceId, agentId: superAgent.id }, superAgent)
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveOn, activePage, phone, phoneDirect, selected?.id, superAgent?.id, superAgent?.deviceId, chiefSession?.id, liveSessions.loading, liveAgents.loading, creating, param, isChiefParam])
+  // Also ensure-open a permanent session if navigated directly by custom server-bot agentId (e.g. from Cmd+K) when no session exists yet.
+  const autoOpenedBotRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!liveOn || !activePage || !paramBot || paramBot.kind === 'super' || !paramBot.deviceId || byAgent || liveSessions.loading || liveAgents.loading || creating) {
+      if (byAgent || !paramBot) autoOpenedBotRef.current = null
+      return
+    }
+    if (autoOpenedBotRef.current === paramBot.id) return
+    autoOpenedBotRef.current = paramBot.id
+    createLiveSession({ deviceId: paramBot.deviceId, agentId: paramBot.id }, paramBot)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveOn, activePage, paramBot?.id, paramBot?.deviceId, byAgent?.id, liveSessions.loading, liveAgents.loading, creating])
   // Keep Desktop left tab (`bots` | `projects`) automatically aligned whenever the active conversation target changes.
   // When the user explicitly starts a direct Work Agent chat from the Bot tab's bottom drawer, keep them on `bots`.
   const targetSyncKey = `${selected?.id ?? ''}|${draftAgent?.id ?? ''}|${draftLockedProject?.id ?? ''}|${deepLinkProjId ?? ''}`
@@ -1049,6 +1132,79 @@ function ChatPageInner({ param, go }: PageProps) {
     setCreated((current) => current.map((session) => session.id === id ? { ...session, title } : session))
     toast(t('chat.renamed.toast'))
   }, [liveOn, liveSessions, toast, t])
+  const commitLiveArchive = useCallback(async (id: string) => {
+    const timer = pendingArchiveTimersRef.current.get(id)
+    if (timer !== undefined) {
+      window.clearTimeout(timer)
+      pendingArchiveTimersRef.current.delete(id)
+    }
+    try {
+      await hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/archive`, {})
+      await liveSessions.refresh()
+    } catch (e) {
+      setPendingLiveArchives((cur) => cur.filter((x) => x !== id))
+      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+      return
+    }
+    setPendingLiveArchives((cur) => cur.filter((x) => x !== id))
+  }, [liveSessions, toast, t])
+  const cancelPendingLiveArchive = useCallback((id: string) => {
+    const timer = pendingArchiveTimersRef.current.get(id)
+    if (timer !== undefined) {
+      window.clearTimeout(timer)
+      pendingArchiveTimersRef.current.delete(id)
+    }
+    setPendingLiveArchives((cur) => cur.filter((x) => x !== id))
+    toast(t('chat.archived.unarchivedToast'))
+  }, [toast, t])
+  useEffect(() => {
+    const flush = () => {
+      for (const [id, timer] of pendingArchiveTimersRef.current.entries()) {
+        window.clearTimeout(timer)
+        pendingArchiveTimersRef.current.delete(id)
+        void hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/archive`, {}).catch(() => undefined)
+      }
+    }
+    window.addEventListener('pagehide', flush)
+    return () => {
+      window.removeEventListener('pagehide', flush)
+      flush()
+    }
+  }, [])
+  const unarchiveSessionById = useCallback((id: string) => {
+    if (liveOn) {
+      if (pendingArchiveTimersRef.current.has(id) || pendingLiveArchives.includes(id)) {
+        cancelPendingLiveArchive(id)
+        return
+      }
+      void hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/unarchive`, {})
+        .then(async () => {
+          await Promise.all([liveSessions.refresh(), liveProjects.refresh()]).catch(() => undefined)
+          toast(t('chat.archived.unarchivedToast'), { tone: 'ok' })
+        })
+        .catch((e) => {
+          toast(isApiError(e) ? errText(t, e.code, undefined, e.message) : errText(t, 'E_NETWORK'), { tone: 'danger' })
+        })
+      return
+    }
+    setArchived((current) => current.filter((x) => x !== id))
+    setDemoUnarchived((current) => (current.includes(id) ? current : [...current, id]))
+    tl.syncSession(id)
+    toast(t('chat.archived.unarchivedToast'))
+  }, [liveOn, pendingLiveArchives, cancelPendingLiveArchive, liveSessions, liveProjects, tl, toast, t])
+  const scheduleLiveArchive = useCallback((id: string, restoreParam?: string) => {
+    const existing = pendingArchiveTimersRef.current.get(id)
+    if (existing !== undefined) window.clearTimeout(existing)
+    setPendingLiveArchives((cur) => (cur.includes(id) ? cur : [...cur, id]))
+    const timer = window.setTimeout(() => { void commitLiveArchive(id) }, 5_500)
+    pendingArchiveTimersRef.current.set(id, timer)
+    toast(t('chat.archived.toast'), {
+      undo: () => {
+        cancelPendingLiveArchive(id)
+        if (restoreParam) go('chat', restoreParam)
+      },
+    })
+  }, [commitLiveArchive, cancelPendingLiveArchive, toast, t, go])
   const archiveSessionById = useCallback(async (id: string) => {
     const target = sessions.find((session) => session.id === id)
     const targetAgent = target ? agents.find((agent) => agent.id === target.agentId) : undefined
@@ -1059,21 +1215,23 @@ function ChatPageInner({ param, go }: PageProps) {
     const nextParam = next?.id
       ?? (targetAgent && !isBot(targetAgent) && (!liveOn || targetAgent.deviceId) ? draftParamOf(targetAgent.id) : target.agentId)
     if (liveOn) {
-      archiving.current = true
-      try {
-        await hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/archive`, {})
-        await liveSessions.refresh()
-        toast(t('chat.archived.toast'))
-        if (selected?.id === id) go('chat', nextParam)
-      } catch (e) { toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }) }
-      finally { archiving.current = false }
+      scheduleLiveArchive(id, selected?.id === id ? id : undefined)
+      if (selected?.id === id) go('chat', nextParam)
       return
     }
-    setArchived((current) => [...current, id])
+    setArchived((current) => (current.includes(id) ? current : [...current, id]))
+    setDemoUnarchived((current) => current.filter((x) => x !== id))
     tl.syncSession(id, 'archived')
-    toast(t('chat.archived.toast'))
+    toast(t('chat.archived.toast'), {
+      undo: () => {
+        setArchived((current) => current.filter((x) => x !== id))
+        setDemoUnarchived((current) => (current.includes(id) ? current : [...current, id]))
+        tl.syncSession(id)
+        go('chat', id)
+      },
+    })
     if (selected?.id === id) go('chat', nextParam)
-  }, [sessions, agents, archiving, liveOn, liveSessions, toast, t, selected, go, tl])
+  }, [sessions, agents, archiving, liveOn, scheduleLiveArchive, toast, t, selected, go, tl])
   /** Native session fork: the device forks its engine session, the hub opens a new conversation bound to the fork. */
   const forkSession = useCallback(async (target: Session, targetAgent: Agent | undefined, upToAt?: number) => {
     if (forkingRef.current) return
@@ -1102,19 +1260,13 @@ function ChatPageInner({ param, go }: PageProps) {
         ? (!isBot(selAgent) && (!liveOn || selAgent.deviceId) ? draftParamOf(selAgent.id) : selAgent.id)
         : undefined)
     if (liveOn) {
-      archiving.current = true
-      try {
-        await hubClient.post(`/api/v1/sessions/${encodeURIComponent(selected.id)}/archive`, {})
-        await liveSessions.refresh()
-        toast(t('chat.archived.toast'))
-        if (phone) convBack()
-        else go('chat', afterArchiveParam)
-      } catch (e) { toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }) }
-      finally { archiving.current = false }
+      scheduleLiveArchive(selected.id, selected.id)
+      if (phone) convBack()
+      else go('chat', afterArchiveParam)
       return
     }
-    runs.stop(selected.id); setArchived((x) => [...x, selected.id]); tl.syncSession(selected.id, 'archived')
-    toast(t('chat.archived.toast'), { undo: () => { setArchived((x) => x.filter((y) => y !== selected.id)); tl.syncSession(selected.id); go('chat', selected.id) } })
+    runs.stop(selected.id); setArchived((x) => (x.includes(selected.id) ? x : [...x, selected.id])); setDemoUnarchived((x) => x.filter((y) => y !== selected.id)); tl.syncSession(selected.id, 'archived')
+    toast(t('chat.archived.toast'), { undo: () => { setArchived((x) => x.filter((y) => y !== selected.id)); setDemoUnarchived((x) => (x.includes(selected.id) ? x : [...x, selected.id])); tl.syncSession(selected.id); go('chat', selected.id) } })
     if (phone) convBack()
     else go('chat', afterArchiveParam)
   }
@@ -1190,12 +1342,27 @@ function ChatPageInner({ param, go }: PageProps) {
     setPhoneDirectPushed(phoneDirectIsPushed)
     return () => { setPhoneDirectPushed(false) }
   }, [phoneDirectIsPushed])
+  useEffect(() => {
+    const isDirectRoot = Boolean(activePage && phoneDirect && !phoneDirectIsPushed)
+    setPhoneDirectChatRoot(isDirectRoot)
+    return () => { setPhoneDirectChatRoot(false) }
+  }, [activePage, phoneDirect, phoneDirectIsPushed])
 
   const openedProjectLinkRef = useRef<string | null>(null)
   const returnProjectIdRef = useRef<string | null>(null)
+  const phoneOriginRouteRef = useRef<{ page: PageId; param?: string } | null>(null)
   useEffect(() => {
-    if (!param) returnProjectIdRef.current = null
-  }, [param])
+    if (!param) {
+      returnProjectIdRef.current = null
+      phoneOriginRouteRef.current = null
+      return
+    }
+    if (!phone) return
+    const prev = previousRoute()
+    if (prev && prev.page !== 'chat') {
+      phoneOriginRouteRef.current = prev
+    }
+  }, [param, phone])
 
   const navigatePhoneBack = useCallback((targetParam?: string) => {
     const prev = previousRoute()
@@ -1210,13 +1377,30 @@ function ChatPageInner({ param, go }: PageProps) {
     const rp = returnProjectIdRef.current
     returnProjectIdRef.current = null
     setOpenError(null)
+    // INB-03: if opened from Inbox (or another non-chat tab), return directly to that origin page.
+    if (!rp) {
+      const origin = phoneOriginRouteRef.current ?? (() => {
+        const prev = previousRoute()
+        return prev && prev.page !== 'chat' ? prev : null
+      })()
+      if (origin) {
+        phoneOriginRouteRef.current = null
+        const prev = previousRoute()
+        if (prev && prev.page === origin.page && prev.param === origin.param) {
+          window.history.back()
+          return
+        }
+        go(origin.page, origin.param, { replace: true })
+        return
+      }
+    }
     if (phoneDirect && !rp) {
       const remembered = lastPhoneKeeperSessionRef.current?.scope === chatScope ? lastPhoneKeeperSessionRef.current.id : undefined
       navigatePhoneBack(remembered)
       return
     }
     navigatePhoneBack(rp ? projectParamOf(rp) : undefined)
-  }, [navigatePhoneBack, phoneDirect, chatScope])
+  }, [navigatePhoneBack, phoneDirect, chatScope, go])
 
   const projectBack = useCallback(() => {
     returnProjectIdRef.current = null
@@ -1477,7 +1661,11 @@ function ChatPageInner({ param, go }: PageProps) {
   }, [phone, liveOn, activePage, param, deepLinkProject?.id, byProjectLink?.id, liveProjects.loading, liveSessions.loading])
 
   const assignSessionProject = useCallback(async (sessionId: string, projectId: string | null) => {
-    if (!liveOn) return
+    if (!liveOn) {
+      setDemoSessionProjects((cur) => ({ ...cur, [sessionId]: projectId }))
+      toast(t(projectId ? 'projects.menu.movedIn' : 'projects.menu.movedOut'), { tone: 'ok' })
+      return
+    }
     try {
       await projectsApi.setSessionProject(sessionId, { projectId, pin: projectId ? 'manual' : 'detached' })
       await Promise.all([liveSessions.refresh(), liveProjects.refresh()])
@@ -1500,7 +1688,14 @@ function ChatPageInner({ param, go }: PageProps) {
 
   const confirmArchiveProject = useCallback(async () => {
     const target = archiveProjTarget
-    if (!target || !liveOn) return
+    if (!target) return
+    if (!liveOn) {
+      setDemoArchivedProjIds((cur) => (cur.includes(target.id) ? cur : [...cur, target.id]))
+      setArchiveProjTarget(null)
+      toast(t('projects.modal.archivedToast', { name: target.name }))
+      if (selected?.id === target.botSessionId || selected?.projectId === target.id || projectIdOfParam(param) === target.id || deepLinkProjId === target.id) go('chat')
+      return
+    }
     try {
       await projectsApi.archive(target.id)
       setArchiveProjTarget(null)
@@ -1511,6 +1706,46 @@ function ChatPageInner({ param, go }: PageProps) {
       toast(isApiError(e) ? errText(t, e.code, { ...(typeof e.details === 'object' && e.details ? e.details as Record<string, unknown> : {}), scope: 'project' }, e.message) : errText(t, 'E_NETWORK'), { tone: 'danger' })
     }
   }, [archiveProjTarget, liveOn, liveProjects, liveSessions, liveAgents, selected?.id, selected?.projectId, param, deepLinkProjId, go, toast, t])
+
+  const restoreProjectById = useCallback(async (project: ProjectView) => {
+    if (!liveOn) {
+      setDemoArchivedProjIds((cur) => cur.filter((id) => id !== project.id))
+      toast(t('projects.modal.restoredToast', { name: project.name }), { tone: 'ok' })
+      return
+    }
+    try {
+      await projectsApi.patch(project.id, { status: 'active' })
+      await Promise.all([liveProjects.refresh(), liveSessions.refresh(), liveAgents.refresh()])
+      toast(t('projects.modal.restoredToast', { name: project.name }), { tone: 'ok' })
+    } catch (e) {
+      toast(isApiError(e) ? errText(t, e.code, { ...(typeof e.details === 'object' && e.details ? e.details as Record<string, unknown> : {}), scope: 'project' }, e.message) : errText(t, 'E_NETWORK'), { tone: 'danger' })
+    }
+  }, [liveOn, liveProjects, liveSessions, liveAgents, toast, t])
+
+  const openBotSettings = useCallback((agent: Agent, initialTab: BotSettingsTab = 'general', proj?: { id: string; name: string } | null) => {
+    const ownerProj = proj ?? (agent.projectId ? allProjects.find((p) => p.id === agent.projectId) : undefined)
+    setBotSettingsTarget({
+      agent,
+      initialTab,
+      project: ownerProj ? { id: ownerProj.id, name: ownerProj.name } : null,
+    })
+  }, [allProjects])
+
+  const toggleBotStatus = useCallback(async (agent: Agent) => {
+    const nextStatus = agent.botStatus === 'disabled' ? 'active' : 'disabled'
+    if (!liveOn) {
+      updateDemoAgent(agent.id, { botStatus: nextStatus, state: nextStatus === 'disabled' ? 'offline' : 'idle' })
+      toast(t(nextStatus === 'disabled' ? 'botSettings.toast.disabled' : 'botSettings.toast.enabled', { name: agent.name }), { tone: 'ok' })
+      return
+    }
+    try {
+      await updateBotRegistry(botRegistryIdOf(agent), { status: nextStatus })
+      await Promise.all([liveAgents.refresh(), liveSessions.refresh()])
+      toast(t(nextStatus === 'disabled' ? 'botSettings.toast.disabled' : 'botSettings.toast.enabled', { name: agent.name }), { tone: 'ok' })
+    } catch (e) {
+      toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_NETWORK'), { tone: 'danger' })
+    }
+  }, [liveOn, updateDemoAgent, liveAgents, liveSessions, toast, t])
 
   const draftKey = draftAgent ? draftAgent.id + (draftLockedProject ? ':' + draftLockedProject.id : '') : ''
   const activeDraftProjectId = isDraft
@@ -1556,6 +1791,148 @@ function ChatPageInner({ param, go }: PageProps) {
           onStart={(start, firstMessage, attachments) => startFromDraft(draftAgent, start, firstMessage, attachments)}
           onAgentsChanged={() => { void liveAgents.refresh() }} />
   ) : null
+  const confirmDisableKeeper = useCallback(async () => {
+    const target = disableKeeperTarget
+    if (!target || !liveOn) return
+    try {
+      await projectsApi.configureBot(target.id, { enabled: false })
+      setDisableKeeperTarget(null)
+      await Promise.all([liveProjects.refresh(), liveSessions.refresh(), liveAgents.refresh()])
+      toast(t('chat.ctx.disableKeeperDone'), { tone: 'ok' })
+      if (selected?.id === target.botSessionId) go('chat')
+    } catch (e) {
+      toast(isApiError(e) ? errText(t, e.code, { ...(typeof e.details === 'object' && e.details ? e.details as Record<string, unknown> : {}), scope: 'project' }, e.message) : errText(t, 'E_NETWORK'), { tone: 'danger' })
+    }
+  }, [disableKeeperTarget, liveOn, liveProjects, liveSessions, liveAgents, selected?.id, go, toast, t])
+
+  const confirmDeleteBot = useCallback(async () => {
+    const target = deleteBotTarget
+    if (!target || !liveOn) return
+    try {
+      const wireId = mcpWireAgentId(target)
+      await hubClient.delete(`/api/v1/bots/${encodeURIComponent(wireId)}`, {
+        query: target.deviceId ? { deviceId: target.deviceId } : undefined,
+        timeoutMs: 45_000,
+      })
+      setDeleteBotTarget(null)
+      await Promise.all([liveAgents.refresh(), liveSessions.refresh()])
+      toast(t('chat.bot.deleted'), { tone: 'ok' })
+      if (selected?.agentId === target.id) go('chat')
+    } catch (e) {
+      toast(errText(t, isApiError(e) ? e.code : 'E_INTERNAL'), { tone: 'danger' })
+    }
+  }, [deleteBotTarget, liveOn, liveAgents, liveSessions, selected?.agentId, go, toast, t])
+
+  const canDisconnectWorkAgentFn = useCallback((agent: Agent) => {
+    if (!liveOn) return false
+    return canDisconnectWorkAgent(agent, {
+      localDeviceId,
+      hasLocalDisconnect: typeof window !== 'undefined' && Boolean(window.aaSetup?.disconnectAgent),
+      relayDeviceIds,
+      hasRemoteDisconnect: typeof window !== 'undefined' && Boolean(window.aaRemote),
+    }) !== null
+  }, [liveOn, localDeviceId, relayDeviceIds])
+
+  const confirmDisconnectWorkAgent = useCallback(async () => {
+    const target = disconnectWorkAgentTarget
+    if (!target) return
+    const scope = canDisconnectWorkAgent(target, {
+      localDeviceId,
+      hasLocalDisconnect: typeof window !== 'undefined' && Boolean(window.aaSetup?.disconnectAgent),
+      relayDeviceIds,
+      hasRemoteDisconnect: typeof window !== 'undefined' && Boolean(window.aaRemote),
+    })
+    const engine = target.id.includes(':') ? target.id.slice(target.id.indexOf(':') + 1) : target.id
+    try {
+      if (scope === 'remote' && window.aaRemote && target.deviceId) {
+        const relay = sshRelays.find((r) => r.deviceId === target.deviceId)
+        if (!relay) {
+          toast(t('chat.agent.disconnect.unavailable'), { tone: 'danger' })
+          setDisconnectWorkAgentTarget(null)
+          return
+        }
+        if (window.aaRemote.disconnectAgent) {
+          await setupValue(window.aaRemote.disconnectAgent({ id: relay.id, agentId: engine }))
+        } else {
+          const remaining = (relay.agents ?? []).filter((id) => id !== engine)
+          if (remaining.length > 0) {
+            await setupValue(window.aaRemote.update({ id: relay.id, patch: { agents: remaining } }))
+          } else {
+            await setupValue(window.aaRemote.remove({ id: relay.id }))
+          }
+        }
+        setDisconnectWorkAgentTarget(null)
+        const updatedRelays = await setupValue(window.aaRemote.list()).catch(() => sshRelays)
+        setSshRelays(updatedRelays)
+        await Promise.all([liveAgents.refresh(), liveDevices.refresh()])
+        toast(t('chat.agent.disconnected'), { tone: 'ok' })
+        return
+      }
+      if (scope !== 'local' || !window.aaSetup?.disconnectAgent) {
+        toast(t('chat.agent.disconnect.unavailable'), { tone: 'danger' })
+        setDisconnectWorkAgentTarget(null)
+        return
+      }
+      await setupValue(window.aaSetup.disconnectAgent({ id: engine }))
+      setDisconnectWorkAgentTarget(null)
+      await Promise.all([liveAgents.refresh(), liveDevices.refresh()])
+      toast(t('chat.agent.disconnected'), { tone: 'ok' })
+    } catch (e) {
+      toast(errText(t, isApiError(e) ? e.code : 'E_INTERNAL'), { tone: 'danger' })
+    }
+  }, [disconnectWorkAgentTarget, localDeviceId, relayDeviceIds, sshRelays, liveAgents, liveDevices, toast, t])
+
+  const stopSidebarSession = useCallback(async (sid: string) => {
+    if (liveOn) {
+      try {
+        await hubClient.post(`/api/v1/sessions/${encodeURIComponent(sid)}/stop`, { dropQueue: false })
+        void liveSessions.refresh()
+        toast(t('cx.notice.stopped'))
+      } catch (e) {
+        toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+      }
+      return
+    }
+    runs.stop(sid)
+    stopSession(sid)
+    setCreated((cur) => cur.map((s) => (s.id === sid ? { ...s, state: 'idle' } : s)))
+    toast(t('cx.notice.stopped'))
+  }, [liveOn, liveSessions, runs, stopSession, toast, t])
+
+  const openBotInfoPanel = useCallback((agent: Agent) => {
+    setShowNavigation(false)
+    setUnattachedAgent(null)
+    const latest = findLatestAgentSession(agent, sessions)
+    const targetId = latest?.id ?? agent.id
+    if (latest) go('chat', latest.id)
+    else quickNew(agent)
+    setBotInfoOpenReq((cur) => ({ targetId, seq: (cur?.seq ?? 0) + 1 }))
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessions, go])
+
+  const openKeeperInfoPanel = useCallback((entry: ProjectKeeperEntry) => {
+    setShowNavigation(false)
+    setUnattachedAgent(null)
+    openProjectKeeper(entry)
+    const targetId = entry.sessionId ?? entry.project.botSessionId ?? entry.botAgent?.id ?? entry.project.id
+    setBotInfoOpenReq((cur) => ({ targetId, seq: (cur?.seq ?? 0) + 1 }))
+  }, [openProjectKeeper])
+
+  const recheckWorkAgent = useCallback(async (agent: Agent) => {
+    if (!liveOn) return
+    try {
+      await recheckAgentAuth(agent.id, agent.deviceId)
+      await Promise.all([liveAgents.refresh(), liveDevices.refresh()])
+      toast(t('chat.ctx.workRecheckDone'), { tone: 'ok' })
+    } catch (e) {
+      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+    }
+  }, [liveOn, liveAgents, liveDevices, toast, t])
+
+  const canUnarchiveSession = useCallback((s: Session) => {
+    return s.state === 'archived' && !s.botId
+  }, [])
+
   const convEl = selected && selAgent ? (
         <PaneErrorBoundary
           resetKey={selected.id}
@@ -1567,9 +1944,13 @@ function ChatPageInner({ param, go }: PageProps) {
           initialPendingSend={draftPendingSend?.sid === selected.id ? { text: draftPendingSend.text, attachments: draftPendingSend.attachments, at: draftPendingSend.at, ...(draftPendingSend.inputId ? { inputId: draftPendingSend.inputId } : {}) } : undefined}
           pendingOpen={createdPending?.id === selected.id}
           abortSendAt={draftAbort?.sid === selected.id ? draftAbort.at : undefined}
+          openInfoSeq={botInfoOpenReq && (botInfoOpenReq.targetId === selected.id || botInfoOpenReq.targetId === selAgent.id || botInfoOpenReq.targetId === selected.projectId) ? botInfoOpenReq.seq : 0}
+          canUnarchive={canUnarchiveSession(selected)}
+          onUnarchive={() => unarchiveSessionById(selected.id)}
           onNew={() => quickNew(selAgentRegistered ? selAgent : newSessionAgent)}
           onNewProjectSession={openNewProjectSession}
           onOpenProjectSettings={(p) => setProjectModal({ open: true, mode: 'edit', project: p })}
+          onEditBot={(tab) => openBotSettings(selAgent, tab)}
           onOpenWorkSession={handleOpenWorkSession}
           onOpenProjectSessions={handleOpenProjectSessions}
           onBackToProjectBot={handleBackToProjectBot}
@@ -1606,6 +1987,70 @@ function ChatPageInner({ param, go }: PageProps) {
   const botCreate = <BotCreate open={botOpen} onClose={() => setBotOpen(false)} go={go}
     onImportSessions={liveOn ? (opts) => openImportModal(opts) : undefined}
     onCreated={async () => { await Promise.all([liveAgents.refresh(), liveSessions.refresh()]) }} />
+  const botSettingsModalEl = (
+    <BotSettingsModal
+      open={Boolean(botSettingsTarget)}
+      agent={botSettingsTarget?.agent ?? null}
+      initialTab={botSettingsTarget?.initialTab ?? 'general'}
+      live={liveOn}
+      allAgents={ordered}
+      project={botSettingsTarget?.project ?? null}
+      onOpenProjectSettings={(pid) => {
+        const p = allProjects.find((x) => x.id === pid)
+        if (p) setProjectModal({ open: true, mode: 'edit', project: p })
+      }}
+      onOpenMcpSettings={() => go('settings', 'mcp')}
+      onClose={() => setBotSettingsTarget(null)}
+      onUpdated={async () => {
+        if (liveOn) {
+          await Promise.all([liveAgents.refresh(), liveSessions.refresh(), liveProjects.refresh()]).catch(() => undefined)
+        }
+      }}
+    />
+  )
+  const phoneCtxMenuEl = (
+    <ContextMenu
+      open={Boolean(phoneCtxMenu)}
+      anchor={null}
+      mode="sheet"
+      title={phoneCtxMenu?.title}
+      subtitle={phoneCtxMenu?.subtitle}
+      testId={phoneCtxMenu?.testId ?? 'phone-action-sheet'}
+      items={phoneCtxMenu?.items ?? []}
+      onClose={() => setPhoneCtxMenu(null)}
+    />
+  )
+  const phoneRenameDialogEl = phoneRenameSession ? (
+    <Overlay
+      open={true}
+      onClose={() => setPhoneRenameSession(null)}
+      title={t('chat.menu.rename')}
+    >
+      <form
+        className="stack gap-3"
+        onSubmit={(e) => {
+          e.preventDefault()
+          const next = phoneRenameSession.title.trim()
+          if (next) void renameSession(phoneRenameSession.id, next)
+          setPhoneRenameSession(null)
+        }}
+      >
+        <input
+          className="input"
+          autoFocus
+          value={phoneRenameSession.title}
+          placeholder={t('chat.new.namePh')}
+          aria-label={t('chat.rename.title')}
+          onChange={(e) => setPhoneRenameSession((cur) => (cur ? { ...cur, title: e.target.value } : null))}
+          onKeyDown={(e) => { if (isImeEvent(e)) e.stopPropagation() }}
+        />
+        <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
+          <Button type="button" variant="ghost" onClick={() => setPhoneRenameSession(null)}>{t('common.cancel')}</Button>
+          <Button type="submit" variant="primary" disabled={!phoneRenameSession.title.trim()}>{t('common.save')}</Button>
+        </div>
+      </form>
+    </Overlay>
+  ) : null
   const projectModalEl = liveOn ? (
     <ProjectModal
       open={projectModal.open}
@@ -1685,6 +2130,39 @@ function ChatPageInner({ param, go }: PageProps) {
       confirmLabel={t('projects.menu.archive')}
       onConfirm={() => void confirmArchiveProject()}
       onClose={() => setArchiveProjTarget(null)}
+    />
+  ) : null
+  const disableKeeperDialog = disableKeeperTarget ? (
+    <ConfirmDialog
+      open={true}
+      danger
+      title={t('chat.ctx.disableKeeperTitle', { name: disableKeeperTarget.name })}
+      body={t('chat.ctx.disableKeeperBody')}
+      confirmLabel={t('chat.ctx.disableKeeper')}
+      onConfirm={() => void confirmDisableKeeper()}
+      onClose={() => setDisableKeeperTarget(null)}
+    />
+  ) : null
+  const deleteBotDialog = deleteBotTarget ? (
+    <ConfirmDialog
+      open={true}
+      danger
+      title={t('chat.ctx.deleteBotTitle', { name: deleteBotTarget.name })}
+      body={t('chat.ctx.deleteBotBody')}
+      confirmLabel={t('chat.ctx.deleteBot')}
+      onConfirm={() => void confirmDeleteBot()}
+      onClose={() => setDeleteBotTarget(null)}
+    />
+  ) : null
+  const disconnectWorkAgentDialog = disconnectWorkAgentTarget ? (
+    <ConfirmDialog
+      open={true}
+      danger
+      title={t('chat.ctx.workDisconnectTitle', { name: disconnectWorkAgentTarget.name })}
+      body={t('chat.ctx.workDisconnectBody')}
+      confirmLabel={t('chat.ctx.workDisconnect')}
+      onConfirm={() => void confirmDisconnectWorkAgent()}
+      onClose={() => setDisconnectWorkAgentTarget(null)}
     />
   ) : null
   const importModal = liveOn ? (
@@ -1796,6 +2274,313 @@ function ChatPageInner({ param, go }: PageProps) {
       go('chat', projectParamOf(pid))
     }
 
+    const openPhoneKeeperMenu = (k: PhoneKeeperItem) => {
+      const targetAgent = k.agent
+      const isChiefItem = k.kind === 'chief'
+      const proj = k.project
+      const items: ContextMenuEntry[] = [
+        {
+          id: 'open-chat',
+          label: t('chat.ctx.openChat'),
+          icon: <MessageCircle size={15} aria-hidden />,
+          onSelect: () => openPhoneKeeper(k),
+        },
+      ]
+      if (targetAgent) {
+        items.push(
+          {
+            id: 'edit-bot',
+            label: t(proj ? 'botSettings.editKeeperBtn' : 'botSettings.editBtn'),
+            icon: <UserCog size={15} aria-hidden />,
+            onSelect: () => openBotSettings(targetAgent, 'general', proj ? { id: proj.id, name: proj.name } : null),
+          },
+          {
+            id: 'model-config',
+            label: t('chat.ctx.modelConfig'),
+            icon: <SlidersHorizontal size={15} aria-hidden />,
+            onSelect: () => openBotSettings(targetAgent, 'model', proj ? { id: proj.id, name: proj.name } : null),
+          },
+        )
+        if (liveOn) {
+          items.push(
+            {
+              id: 'executor-config',
+              label: t('botSettings.tab.executor'),
+              icon: <Cpu size={15} aria-hidden />,
+              onSelect: () => openBotSettings(targetAgent, 'executor', proj ? { id: proj.id, name: proj.name } : null),
+            },
+            {
+              id: 'manage-mcp',
+              label: t('chat.ctx.manageMcp'),
+              icon: <Plug size={15} aria-hidden />,
+              onSelect: () => openBotSettings(targetAgent, 'mcp', proj ? { id: proj.id, name: proj.name } : null),
+            },
+          )
+        }
+      }
+      if (proj) {
+        items.push(
+          { kind: 'separator' },
+          {
+            id: 'new-project-session',
+            label: t('projects.menu.newSession'),
+            icon: <Plus size={15} aria-hidden />,
+            onSelect: () => openNewProjectSession(proj),
+          },
+          {
+            id: 'project-settings',
+            label: t('projects.menu.settings'),
+            icon: <Settings2 size={15} aria-hidden />,
+            onSelect: () => setProjectModal({ open: true, mode: 'edit', project: proj }),
+          },
+        )
+        if (proj.docPath) {
+          items.push({
+            id: 'open-doc',
+            label: t('projects.menu.openDoc'),
+            icon: <FileText size={15} aria-hidden />,
+            onSelect: () => go('docs', proj.docPath!),
+          })
+        }
+      }
+      if (k.running && k.sessionId) {
+        items.push(
+          { kind: 'separator' },
+          {
+            id: 'stop-run',
+            label: t('chat.ctx.stopRun'),
+            icon: <Square size={14} aria-hidden />,
+            danger: true,
+            onSelect: () => void stopSidebarSession(k.sessionId!),
+          },
+        )
+      }
+      if (!isChiefItem && !proj && targetAgent) {
+        const disabledNow = targetAgent.botStatus === 'disabled'
+        items.push(
+          { kind: 'separator' },
+          {
+            id: 'toggle-status',
+            label: t(disabledNow ? 'botSettings.action.enable' : 'botSettings.action.disable'),
+            icon: <Power size={15} aria-hidden />,
+            onSelect: () => void toggleBotStatus(targetAgent),
+          },
+        )
+        if (liveOn) {
+          items.push({
+            id: 'delete-bot',
+            label: t('chat.ctx.deleteBot'),
+            icon: <Trash2 size={15} aria-hidden />,
+            danger: true,
+            onSelect: () => setDeleteBotTarget(targetAgent),
+          })
+        }
+      }
+      if (proj && liveOn) {
+        items.push(
+          { kind: 'separator' },
+          {
+            id: 'disable-keeper',
+            label: t('chat.ctx.disableKeeper'),
+            icon: <Power size={15} aria-hidden />,
+            danger: true,
+            onSelect: () => setDisableKeeperTarget(proj),
+          },
+        )
+      }
+      setPhoneCtxMenu({
+        title: k.name,
+        subtitle: proj?.rootPath || k.deviceLabel || undefined,
+        testId: isChiefItem ? 'phone-ctx-chief' : proj ? 'phone-ctx-keeper' : 'phone-ctx-bot',
+        items,
+      })
+    }
+
+    const openPhoneSessionMenu = (s: Session) => {
+      const a = ordered.find((x) => x.id === s.agentId)
+      const isPinned = pinned.has(s.id)
+      const isArchived = s.state === 'archived'
+      const items: ContextMenuEntry[] = [
+        {
+          id: 'open',
+          label: t('chat.ctx.openChat'),
+          icon: <MessageCircle size={15} aria-hidden />,
+          onSelect: () => handlePickWorkerSession(s.id),
+        },
+        {
+          id: 'rename',
+          label: t('chat.menu.rename'),
+          icon: <Settings2 size={15} aria-hidden />,
+          onSelect: () => setPhoneRenameSession({ id: s.id, title: isUntitled(s.title) ? '' : s.title }),
+        },
+        {
+          id: 'pin',
+          label: isPinned ? t('chat.pin.off') : t('chat.pin.on'),
+          icon: isPinned ? <PinOff size={15} aria-hidden /> : <Pin size={15} aria-hidden />,
+          onSelect: () => togglePin(s.id),
+        },
+        {
+          id: 'copy-link',
+          label: t('chat.menu.copyLink'),
+          icon: <Link2 size={15} aria-hidden />,
+          onSelect: () => {
+            const link = `${window.location.origin}${window.location.pathname}#/chat/${encodeURIComponent(s.id)}`
+            void copyText(link).then((ok) => toast(ok ? t('chat.copyLink.done') : link))
+          },
+        },
+        ...(a?.fork === 'native' && !isArchived ? [{
+          id: 'fork',
+          label: t('chat.fork.action'),
+          icon: <GitFork size={15} aria-hidden />,
+          onSelect: () => void forkSession(s, a),
+        }] : []),
+      ]
+      if (!isBot(a ?? ({} as Agent))) {
+        items.push(
+          { kind: 'separator' },
+          isArchived
+            ? {
+                id: 'unarchive',
+                label: t('chat.menu.unarchive'),
+                icon: <RotateCcw size={15} aria-hidden />,
+                onSelect: () => unarchiveSessionById(s.id),
+              }
+            : {
+                id: 'archive',
+                label: t('chat.menu.archive'),
+                icon: <Archive size={15} aria-hidden />,
+                danger: true,
+                onSelect: () => void archiveSessionById(s.id),
+              },
+        )
+      }
+      setPhoneCtxMenu({
+        title: sessionTitle(s.title, t),
+        subtitle: a?.name,
+        testId: 'phone-ctx-session',
+        items,
+      })
+    }
+
+    const openPhoneProjectMenu = (p: ProjectView) => {
+      const items: ContextMenuEntry[] = [
+        {
+          id: 'open-project',
+          label: t('projects.phone.viewProject'),
+          icon: <FolderOpen size={15} aria-hidden />,
+          onSelect: () => handlePickPlainProject(p.id),
+        },
+        {
+          id: 'new-session',
+          label: t('projects.menu.newSession'),
+          icon: <Plus size={15} aria-hidden />,
+          onSelect: () => openNewProjectSession(p),
+        },
+        {
+          id: 'settings',
+          label: t(p.hasBot ? 'projects.menu.settings' : 'projects.menu.enableBot'),
+          icon: <Settings2 size={15} aria-hidden />,
+          onSelect: () => setProjectModal({ open: true, mode: 'edit', project: p }),
+        },
+      ]
+      if (p.docPath) {
+        items.push({
+          id: 'open-doc',
+          label: t('projects.menu.openDoc'),
+          icon: <FileText size={15} aria-hidden />,
+          onSelect: () => go('docs', p.docPath!),
+        })
+      }
+      items.push(
+        { kind: 'separator' },
+        {
+          id: 'archive',
+          label: t('projects.menu.archive'),
+          icon: <Archive size={15} aria-hidden />,
+          danger: true,
+          onSelect: () => setArchiveProjTarget(p),
+        },
+      )
+      setPhoneCtxMenu({
+        title: p.name,
+        subtitle: p.rootPath,
+        testId: 'phone-ctx-project',
+        items,
+      })
+    }
+
+    const openPhoneArchivedProjectMenu = (p: ProjectView) => {
+      const items: ContextMenuEntry[] = [
+        {
+          id: 'restore',
+          label: t('projects.archived.restore'),
+          icon: <RotateCcw size={15} aria-hidden />,
+          onSelect: () => void restoreProjectById(p),
+        },
+      ]
+      if (p.docPath) {
+        items.push({
+          id: 'open-doc',
+          label: t('projects.menu.openDoc'),
+          icon: <FileText size={15} aria-hidden />,
+          onSelect: () => go('docs', p.docPath!),
+        })
+      }
+      setPhoneCtxMenu({
+        title: p.name,
+        subtitle: p.rootPath,
+        testId: 'phone-ctx-archived-project',
+        items,
+      })
+    }
+
+    const openPhoneWorkAgentMenu = (a: Agent) => {
+      const items: ContextMenuEntry[] = [
+        {
+          id: 'new-session',
+          label: t('chat.ctx.workNewSession'),
+          icon: <Plus size={15} aria-hidden />,
+          disabled: a.state === 'offline',
+          onSelect: () => handlePickDeviceAgent(a),
+        },
+      ]
+      if (a.needsLogin || a.state === 'blocked') {
+        items.push({
+          id: 'login',
+          label: t('chat.ctx.workLogin'),
+          icon: <RefreshCw size={15} aria-hidden />,
+          onSelect: () => setLoginTargetAgent(a),
+        })
+      } else if (liveOn) {
+        items.push({
+          id: 'recheck',
+          label: t('chat.ctx.workRecheck'),
+          icon: <RefreshCw size={15} aria-hidden />,
+          onSelect: () => void recheckWorkAgent(a),
+        })
+      }
+      if (liveOn) {
+        items.push({
+          id: 'import',
+          label: t('chat.ctx.workImport'),
+          icon: <Download size={15} aria-hidden />,
+          onSelect: () => openImportModal({ deviceId: a.deviceId ?? undefined, agentId: a.id }),
+        })
+      }
+      items.push({
+        id: 'manage-devices',
+        label: t('chat.ctx.workManageDevices'),
+        icon: <Settings2 size={15} aria-hidden />,
+        onSelect: () => go('settings', 'agents'),
+      })
+      setPhoneCtxMenu({
+        title: a.name,
+        subtitle: a.deviceName,
+        testId: 'phone-ctx-work-agent',
+        items,
+      })
+    }
+
     // Scheme A quiet pulse strip: show the most urgent active background worker for this project keeper, or globally for Chief.
     const directActiveKeeper = activePhoneKeeper ?? phoneKeepersModel.chief ?? phoneKeepersModel.keepers[0]
     const isChiefKeeper = directActiveKeeper?.kind === 'chief'
@@ -1814,6 +2599,9 @@ function ChatPageInner({ param, go }: PageProps) {
     const openActiveFiles = activeOpenFilesCount > 0 && selected
       ? () => setPhoneFilesOpenReq((cur) => ({ sid: selected.id, seq: cur.seq + 1 }))
       : undefined
+    const openPhoneFilesDrawer = !isDraft && selected
+      ? () => setPhoneFilesOpenReq((cur) => ({ sid: selected.id, seq: cur.seq + 1 }))
+      : undefined
 
     return (
       <div className={cx('page page-full chat chat-phone', showPushedLayer && 'chat-in-view')}>
@@ -1827,6 +2615,7 @@ function ChatPageInner({ param, go }: PageProps) {
               onOpenFiles={!phoneDirectIsPushed ? openActiveFiles : undefined}
               onSelectKeeper={openPhoneKeeper}
               onPrefetchKeeper={prefetchPhoneKeeper}
+              onLongPressKeeper={openPhoneKeeperMenu}
               onOpenProfile={() => setPhoneProfileOpen(true)}
               onOpenWorkers={() => setPhoneWorkersOpen(true)}
             />
@@ -1863,6 +2652,7 @@ function ChatPageInner({ param, go }: PageProps) {
         ) : (
           <PhoneKeeperRoster
             model={phoneKeepersModel}
+            archivedProjects={archivedProjects}
             query={phoneRosterQuery}
             onQueryChange={setPhoneRosterQuery}
             loading={loading || (liveOn && liveProjects.loading)}
@@ -1872,10 +2662,16 @@ function ChatPageInner({ param, go }: PageProps) {
             onRetrySessions={retryConnection}
             onSelectKeeper={openPhoneKeeper}
             onPrefetchKeeper={prefetchPhoneKeeper}
+            onLongPressKeeper={openPhoneKeeperMenu}
             onPickWorkerSession={handlePickWorkerSession}
+            onLongPressWorkerSession={openPhoneSessionMenu}
             onPrefetchSession={(sid) => { if (liveOn && hub) prefetchSession(hubKey(hub), sid) }}
             onPickPlainProject={handlePickPlainProject}
+            onLongPressProject={openPhoneProjectMenu}
+            onRestoreProject={(p) => void restoreProjectById(p)}
+            onLongPressArchivedProject={openPhoneArchivedProjectMenu}
             onPickDeviceAgent={handlePickDeviceAgent}
+            onLongPressDeviceAgent={openPhoneWorkAgentMenu}
             onAddBot={() => setBotOpen(true)}
             onCreateProject={handleCreateProject}
             onConnectDevices={() => go('settings', 'devices')}
@@ -1899,9 +2695,13 @@ function ChatPageInner({ param, go }: PageProps) {
                 returnProjectIdRef.current = pushedProject.id
                 go('chat', sid)
               }}
+              onLongPressSession={openPhoneSessionMenu}
               onPrefetchSession={(sid) => {
                 if (liveOn && hub) prefetchSession(hubKey(hub), sid)
               }}
+              pinnedIds={pinned}
+              onTogglePinSession={togglePin}
+              onArchiveSession={(s) => void archiveSessionById(s.id)}
               onOpenBot={() => {
                 returnProjectIdRef.current = pushedProject.id
                 if (pushedProject.botSessionId) {
@@ -1927,7 +2727,7 @@ function ChatPageInner({ param, go }: PageProps) {
               sessionState={activePhoneState}
               workingMode={activePhoneWorkingMode}
               onBack={convBack}
-              backLabel={t('nav.keepers')}
+              backLabel={phoneOriginRouteRef.current?.page === 'inbox' ? t('nav.inbox') : t('nav.keepers')}
               keeperSubtitle={isPushedKeeper ? t('chat.ph.keeperTapInfo') : undefined}
               onOpenProfile={isPushedKeeper ? () => setPhoneProfileOpen(true) : undefined}
               openFilesCount={activeOpenFilesCount}
@@ -1938,8 +2738,27 @@ function ChatPageInner({ param, go }: PageProps) {
                   { label: t('projects.menu.settings'), onClick: () => setProjectModal({ open: true, mode: 'edit', project: activeSessionProject }) },
                   ...(activeSessionProject.docPath ? [{ label: t('projects.menu.openDoc'), onClick: () => go('docs', activeSessionProject.docPath!) }] : []),
                 ] : []),
+                { label: t('chat.menu.rename'), onClick: () => setPhoneRenameSession({ id: selected.id, title: isUntitled(selected.title) ? '' : selected.title }) },
+                { label: pinned.has(selected.id) ? t('chat.pin.off') : t('chat.pin.on'), onClick: () => togglePin(selected.id) },
+                ...(selAgent.fork === 'native' && selected.state !== 'archived'
+                  ? [{ label: t('chat.fork.action'), onClick: () => void forkSession(selected, selAgent) }]
+                  : []),
+                {
+                  label: t('chat.menu.copyLink'),
+                  onClick: () => {
+                    const link = `${window.location.origin}${window.location.pathname}#/chat/${encodeURIComponent(selected.id)}`
+                    void copyText(link).then((ok) => toast(ok ? t('chat.copyLink.done') : link))
+                  },
+                },
+                { label: t('chat.menu.filesDrawer'), onClick: () => setPhoneFilesOpenReq((cur) => ({ sid: selected.id, seq: cur.seq + 1 })) },
                 ...(!isBot(selAgent) ? [{ label: t('chat.new.button'), onClick: () => (activeSessionProject ? openNewProjectSession(activeSessionProject) : quickNew(selAgent)) }] : []),
-                ...(!isBot(selAgent) ? [{ label: t('chat.menu.archive'), onClick: () => void archiveSelected(), danger: true }] : []),
+                ...(!isBot(selAgent)
+                  ? [
+                      selected.state === 'archived'
+                        ? { label: t('chat.menu.unarchive'), onClick: () => unarchiveSessionById(selected.id) }
+                        : { label: t('chat.menu.archive'), onClick: () => void archiveSelected(), danger: true },
+                    ]
+                  : []),
               ] : undefined}
             />
             {pushed}
@@ -1975,12 +2794,21 @@ function ChatPageInner({ param, go }: PageProps) {
           open={phoneProfileOpen}
           onClose={() => setPhoneProfileOpen(false)}
           keeper={directActiveKeeper}
+          liveOn={liveOn}
           allWorkersCount={phoneKeepersModel.allWorkers.length}
           activeWorkersCount={phoneKeepersModel.activeWorkers.length}
           onOpenWorkers={() => setPhoneWorkersOpen(true)}
           onOpenDoc={(path) => go('docs', path)}
           onEditProject={(proj) => setProjectModal({ open: true, mode: 'edit', project: proj })}
+          onEditBot={(k, tab) => {
+            if (k.agent) openBotSettings(k.agent, tab, k.project ? { id: k.project.id, name: k.project.name } : null)
+          }}
           onOpenModelOptions={selected ? () => setPhoneOptsOpenReq((cur) => ({ sid: selected.id, seq: cur.seq + 1 })) : undefined}
+          onOpenFilesDrawer={openPhoneFilesDrawer}
+          onCopySessionLink={selected ? () => {
+            const link = `${window.location.origin}${window.location.pathname}#/chat/${encodeURIComponent(selected.id)}`
+            void copyText(link).then((ok) => toast(ok ? t('chat.copyLink.done') : link))
+          } : undefined}
           onAddBot={() => setBotOpen(true)}
           onCreateProject={handleCreateProject}
         />
@@ -1990,14 +2818,26 @@ function ChatPageInner({ param, go }: PageProps) {
           title={isChiefKeeper ? undefined : t('chat.ph.keeperWorkers')}
           workers={peekWorkers}
           plainProjects={isChiefKeeper ? phoneKeepersModel.plainProjects : []}
+          archivedProjects={isChiefKeeper ? archivedProjects : []}
           deviceAgents={isChiefKeeper ? phoneKeepersModel.deviceAgents : []}
           onPickWorkerSession={handlePickWorkerSession}
+          onLongPressWorkerSession={openPhoneSessionMenu}
           onPickPlainProject={handlePickPlainProject}
+          onLongPressProject={openPhoneProjectMenu}
+          onRestoreProject={(p) => void restoreProjectById(p)}
           onPickDeviceAgent={handlePickDeviceAgent}
+          onLongPressDeviceAgent={openPhoneWorkAgentMenu}
         />
         {botCreate}
+        {botSettingsModalEl}
+        {phoneCtxMenuEl}
+        {phoneRenameDialogEl}
+        {importModal}
         {projectModalEl}
         {archiveProjDialog}
+        {disableKeeperDialog}
+        {deleteBotDialog}
+        {loginModalEl}
         {chiefApiModalEl}
       </div>
     )
@@ -2020,6 +2860,7 @@ function ChatPageInner({ param, go }: PageProps) {
           allAgents={ordered}
           devices={activeDevices}
           projects={projects}
+          archivedProjects={archivedProjects}
           projectBotIds={projectBotIds}
           sessions={sessions}
           unread={unreadMap}
@@ -2050,13 +2891,30 @@ function ChatPageInner({ param, go }: PageProps) {
           onOpenProjectDoc={(docPath) => go('docs', docPath)}
           onRenameProject={(p, next) => void renameProjectById(p, next)}
           onArchiveProject={(p) => setArchiveProjTarget(p)}
-          onSetSessionProject={liveOn ? (sid, pid) => void assignSessionProject(sid, pid) : undefined}
+          onRestoreProject={(p) => void restoreProjectById(p)}
+          onSetSessionProject={(sid, pid) => void assignSessionProject(sid, pid)}
           onImportExternal={liveOn ? () => openImportModal() : undefined}
           onSyncExternal={liveOn ? (sid) => void syncExternalSession(sid) : undefined}
           pinned={pinned}
           onPin={togglePin}
           onRename={(id, title) => void renameSession(id, title)}
           onArchive={(id) => void archiveSessionById(id)}
+          onUnarchive={(id) => unarchiveSessionById(id)}
+          canUnarchiveSession={canUnarchiveSession}
+          liveOn={liveOn}
+          onOpenBotInfo={openBotInfoPanel}
+          onOpenKeeperInfo={openKeeperInfoPanel}
+          onEditBot={(agent, tab, proj) => openBotSettings(agent, tab, proj)}
+          onToggleBotStatus={(agent) => void toggleBotStatus(agent)}
+          onConfigureChiefModel={canOpenChiefQuickApi ? handleConfigureChiefModel : undefined}
+          onOpenMcp={() => go('settings', 'mcp')}
+          onStopBotSession={(sid) => void stopSidebarSession(sid)}
+          onDisableProjectKeeper={liveOn ? (p) => setDisableKeeperTarget(p) : undefined}
+          onDeleteBot={liveOn ? (a) => setDeleteBotTarget(a) : undefined}
+          onRecheckWorkAgent={liveOn ? (a) => void recheckWorkAgent(a) : undefined}
+          onImportForAgent={liveOn ? (a) => openImportModal({ deviceId: a.deviceId ?? undefined, agentId: a.id }) : undefined}
+          canDisconnectWorkAgent={canDisconnectWorkAgentFn}
+          onDisconnectWorkAgent={(a) => setDisconnectWorkAgentTarget(a)}
           onFork={(s, a) => void forkSession(s, a)}
           onHoverSession={(sid) => { if (liveOn && hub) prefetchSession(hubKey(hub), sid) }}
           onPickProjectKeeper={openProjectKeeper}
@@ -2160,9 +3018,13 @@ function ChatPageInner({ param, go }: PageProps) {
       {selected && selAgent && (!phone || !showNavigation) && convEl}
       {/* `+` in the Agents heading: create a Bot / find a device's already-declared CLIs (contract bot-feature §6.1). */}
       {botCreate}
+      {botSettingsModalEl}
       {importModal}
       {projectModalEl}
       {archiveProjDialog}
+      {disableKeeperDialog}
+      {deleteBotDialog}
+      {disconnectWorkAgentDialog}
       {devicesModalEl}
       {loginModalEl}
       {chiefApiModalEl}
@@ -2176,6 +3038,7 @@ export const SessionList = memo(function SessionList({
   allAgents,
   devices: devicesProp,
   projects,
+  archivedProjects = [],
   projectBotIds,
   sessions,
   unread,
@@ -2215,6 +3078,7 @@ export const SessionList = memo(function SessionList({
   onOpenProjectDoc,
   onRenameProject,
   onArchiveProject,
+  onRestoreProject,
   onSetSessionProject,
   onImportExternal,
   onSyncExternal,
@@ -2222,12 +3086,29 @@ export const SessionList = memo(function SessionList({
   onPin,
   onRename,
   onArchive,
+  onUnarchive,
+  canUnarchiveSession,
+  liveOn = false,
+  onOpenBotInfo,
+  onOpenKeeperInfo,
+  onEditBot,
+  onToggleBotStatus,
+  onConfigureChiefModel,
+  onOpenMcp,
+  onStopBotSession,
+  onDisableProjectKeeper,
+  onDeleteBot,
+  onRecheckWorkAgent,
+  onImportForAgent,
+  canDisconnectWorkAgent: canDisconnectWorkAgentProp,
+  onDisconnectWorkAgent,
   onFork,
 }: {
   agents: Agent[]
   allAgents: Agent[]
   devices?: readonly Device[]
   projects: ProjectView[]
+  archivedProjects?: readonly ProjectView[]
   projectBotIds: ReadonlySet<string>
   sessions: Session[]
   unread: Record<string, boolean>
@@ -2267,6 +3148,7 @@ export const SessionList = memo(function SessionList({
   onOpenProjectDoc: (docPath: string) => void
   onRenameProject: (project: ProjectView, name: string) => void
   onArchiveProject: (project: ProjectView) => void
+  onRestoreProject?: (project: ProjectView) => void
   onSetSessionProject?: (sessionId: string, projectId: string | null) => void
   onImportExternal?: () => void
   onSyncExternal?: (id: string) => void
@@ -2274,6 +3156,22 @@ export const SessionList = memo(function SessionList({
   onPin: (id: string) => void
   onRename: (id: string, title: string) => void
   onArchive: (id: string) => void
+  onUnarchive?: (id: string) => void
+  canUnarchiveSession?: (session: Session) => boolean
+  liveOn?: boolean
+  onOpenBotInfo?: (agent: Agent) => void
+  onOpenKeeperInfo?: (entry: ProjectKeeperEntry) => void
+  onEditBot?: (agent: Agent, tab?: BotSettingsTab, project?: { id: string; name: string } | null) => void
+  onToggleBotStatus?: (agent: Agent) => void
+  onConfigureChiefModel?: () => void
+  onOpenMcp?: () => void
+  onStopBotSession?: (sessionId: string) => void
+  onDisableProjectKeeper?: (project: ProjectView) => void
+  onDeleteBot?: (agent: Agent) => void
+  onRecheckWorkAgent?: (agent: Agent) => void
+  onImportForAgent?: (agent: Agent) => void
+  canDisconnectWorkAgent?: (agent: Agent) => boolean
+  onDisconnectWorkAgent?: (agent: Agent) => void
   onFork: (session: Session, agent: Agent | undefined) => void
 }) {
   const t = useT(); const lang = useLang(); const { devices: storeDevices, toast } = useStore(); const activePage = useActivePage()
@@ -2294,11 +3192,52 @@ export const SessionList = memo(function SessionList({
     try { return localStorage.getItem('aa.chat-temp-open.v1') === '1' } catch { return false }
   })
   const [editingId, setEditingId] = useState<string | null>(null)
-  const [menuFor, setMenuFor] = useState<string | null>(null)
   const [editText, setEditText] = useState('')
-  const [projMenuFor, setProjMenuFor] = useState<string | null>(null)
+  const renameCancelledRef = useRef(false)
   const [renamingProjId, setRenamingProjId] = useState<string | null>(null)
   const [projEditText, setProjEditText] = useState('')
+  const projRenameCancelledRef = useRef(false)
+  const [ctxMenu, setCtxMenu] = useState<{
+    targetKey: string
+    anchor: ContextMenuAnchor
+    items: ContextMenuEntry[]
+    ariaLabel: string
+    testId: string
+  } | null>(null)
+  const closeCtxMenu = useCallback(() => setCtxMenu(null), [])
+  const openCtxMenuAtPoint = useCallback(
+    (e: React.MouseEvent, targetKey: string, ariaLabel: string, testId: string, items: ContextMenuEntry[]) => {
+      if (items.length === 0) return
+      e.preventDefault()
+      e.stopPropagation()
+      setDockTip(null)
+      setCtxMenu({ targetKey, anchor: { kind: 'point', x: e.clientX, y: e.clientY }, items, ariaLabel, testId })
+    },
+    [],
+  )
+  const toggleCtxMenuAtButton = useCallback(
+    (e: React.MouseEvent<HTMLButtonElement>, targetKey: string, ariaLabel: string, testId: string, items: ContextMenuEntry[]) => {
+      e.stopPropagation()
+      if (items.length === 0) return
+      if (ctxMenu?.targetKey === targetKey) {
+        setCtxMenu(null)
+        return
+      }
+      const rect = e.currentTarget.getBoundingClientRect()
+      setDockTip(null)
+      setCtxMenu({
+        targetKey,
+        anchor: { kind: 'rect', rect: { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right, width: rect.width, height: rect.height } },
+        items,
+        ariaLabel,
+        testId,
+      })
+    },
+    [ctxMenu?.targetKey],
+  )
+  useEffect(() => {
+    if (!activePage) setCtxMenu(null)
+  }, [activePage])
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const scrollbarTimer = useRef<number | undefined>(undefined)
   const flashScrollbar = () => {
@@ -2329,6 +3268,8 @@ export const SessionList = memo(function SessionList({
   const dockPopoverRef = useRef<HTMLDivElement | null>(null)
   const [dockPopover, setDockPopover] = useState<{ kind: 'create' | 'hub'; left: number; bottom: number } | null>(null)
   const [dockTip, setDockTip] = useState<{ title: string; sub?: string; left: number; top: number } | null>(null)
+  const [dragSession, setDragSession] = useState<{ id: string; agentId: string; deviceId?: string; projectId?: string } | null>(null)
+  const [dropProjTarget, setDropProjTarget] = useState<string | null>(null) // project id or '__temp__'
 
   useEffect(() => {
     if (!dockMode || !activePage) {
@@ -2445,6 +3386,7 @@ export const SessionList = memo(function SessionList({
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(() => { try { const v = JSON.parse(localStorage.getItem('aa.chat-list-collapsed.v1') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} } })
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>(() => { try { const v = JSON.parse(localStorage.getItem('aa.chat-projects-expanded.v1') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} } })
   const [projectShowAll, setProjectShowAll] = useState<Record<string, boolean>>({})
+  const [archivedProjectsOpen, setArchivedProjectsOpen] = useState<boolean>(false)
   const [pinnedOpen, setPinnedOpen] = useState<boolean>(true)
   const [keepersShowAll, setKeepersShowAll] = useState<boolean>(() => initialKeepersShowAll ?? false)
   const viewMenuRef = useRef<HTMLDivElement | null>(null)
@@ -2508,32 +3450,6 @@ export const SessionList = memo(function SessionList({
     document.addEventListener('keydown', escape)
     return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape) }
   }, [viewMenu])
-
-  useEffect(() => {
-    if (menuFor === null) return
-    const outside = (e: PointerEvent) => {
-      const target = e.target as HTMLElement | null
-      if (target && (target.closest('.chat-session-menu') || target.closest('.chat-session-actions'))) return
-      setMenuFor(null)
-    }
-    const escape = (e: KeyboardEvent) => { if (e.key === 'Escape') setMenuFor(null) }
-    document.addEventListener('pointerdown', outside)
-    document.addEventListener('keydown', escape)
-    return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape) }
-  }, [menuFor])
-
-  useEffect(() => {
-    if (projMenuFor === null) return
-    const outside = (e: PointerEvent) => {
-      const target = e.target as HTMLElement | null
-      if (target && (target.closest('.chat-proj-menu') || target.closest('.chat-proj-actions'))) return
-      setProjMenuFor(null)
-    }
-    const escape = (e: KeyboardEvent) => { if (e.key === 'Escape') setProjMenuFor(null) }
-    document.addEventListener('pointerdown', outside)
-    document.addEventListener('keydown', escape)
-    return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape) }
-  }, [projMenuFor])
 
   if (loading) return <nav className="chat-list" aria-label={t('chat.list.label')}><div className="stack gap-3" style={{ padding: 'var(--s4)' }}>{[0, 1, 2, 3, 4].map((i) => <Skeleton key={i} w={85 - i * 9 + '%'} />)}</div></nav>
 
@@ -2627,10 +3543,18 @@ export const SessionList = memo(function SessionList({
   const copyId = (id: string) => {
     void copyText(id).then((ok) => toast(ok ? t('chat.copyId.done') : id))
   }
+  const copySessionLink = (id: string) => {
+    const link = typeof window !== 'undefined'
+      ? `${window.location.origin}${window.location.pathname}#/chat/${encodeURIComponent(id)}`
+      : `#/chat/${encodeURIComponent(id)}`
+    void copyText(link).then((ok) => toast(ok ? t('chat.copyLink.done') : link))
+  }
   const renderSessionRow = (session: Session, grouped: boolean) => {
     const agent = allAgents.find((item) => item.id === session.agentId)
     const isPinned = pinned.has(session.id)
-    const canFork = agent?.fork === 'native'
+    const isArchived = session.state === 'archived'
+    const canUnarchive = Boolean(isArchived && onUnarchive && (canUnarchiveSession ? canUnarchiveSession(session) : !liveOn))
+    const canFork = agent?.fork === 'native' && !isArchived
     const monitoringNow = session.workingMode === 'monitoring'
     const runningNow = session.state === 'running' && !monitoringNow
     const interrupted = !runningNow && !monitoringNow && (session.lastTurnReason === 'cancelled' || session.lastTurnReason === 'error' || session.lastTurnReason === 'overflow')
@@ -2641,14 +3565,140 @@ export const SessionList = memo(function SessionList({
     const isCliSession = agent?.kind === 'cli' || agent?.kind === 'external'
     const permView = isCliSession ? permissionView({ engine: permissionEngineOf(agent), tier: session.permissionMode, modeId: session.modeId, planMode: session.planMode }) : undefined
     const permText = permView ? permissionLabel(permView, t) : undefined
-    return <li key={session.id} className={cx('chat-session-item', isPinned && 'is-pinned', grouped && 'is-grouped')} data-session={session.id} data-pinned={isPinned || undefined}
-      onPointerEnter={(e) => startMarquee(e.currentTarget)} onPointerLeave={(e) => stopMarquee(e.currentTarget)}>
+    const sessionCtxKey = `session:${session.id}`
+    const sessionMenuOpen = ctxMenu?.targetKey === sessionCtxKey
+    const buildSessionMenu = (): ContextMenuEntry[] => {
+      const items: ContextMenuEntry[] = [
+        {
+          id: 'rename',
+          label: t('chat.menu.rename'),
+          icon: <Settings2 size={13} aria-hidden />,
+          onSelect: () => {
+            renameCancelledRef.current = false
+            setEditingId(session.id)
+            setEditText(isUntitled(session.title) ? '' : session.title)
+          },
+        },
+        {
+          id: 'pin',
+          label: isPinned ? t('chat.pin.off') : t('chat.pin.on'),
+          icon: isPinned ? <PinOff size={13} aria-hidden /> : <Pin size={13} aria-hidden />,
+          onSelect: () => onPin(session.id),
+        },
+        {
+          id: 'fork',
+          label: t('chat.fork.action'),
+          icon: <GitFork size={13} aria-hidden />,
+          disabled: !canFork,
+          title: canFork ? undefined : t('chat.fork.unsupported'),
+          onSelect: () => onFork(session, agent),
+        },
+      ]
+      if (onSyncExternal && session.engineRef && !isArchived) {
+        items.push({
+          id: 'sync-external',
+          label: t('chat.menu.syncExternal'),
+          icon: <RefreshCw size={13} aria-hidden />,
+          onSelect: () => onSyncExternal(session.id),
+        })
+      }
+      if (onSetSessionProject && !isArchived && (sameDeviceProjects.length > 0 || session.projectId)) {
+        items.push({ kind: 'separator' })
+        for (const p of sameDeviceProjects) {
+          items.push({
+            id: `move-in:${p.id}`,
+            label: t('projects.menu.moveInto', { name: p.name }),
+            icon: <Folder size={13} aria-hidden />,
+            onSelect: () => onSetSessionProject(session.id, p.id),
+          })
+        }
+        if (session.projectId) {
+          items.push({
+            id: 'move-out',
+            label: t('projects.menu.moveOut'),
+            icon: <Folder size={13} aria-hidden />,
+            onSelect: () => onSetSessionProject(session.id, null),
+          })
+        }
+      }
+      items.push(
+        { kind: 'separator' },
+        {
+          id: 'copy-link',
+          label: t('chat.menu.copyLink'),
+          icon: <Link2 size={13} aria-hidden />,
+          onSelect: () => copySessionLink(session.id),
+        },
+        {
+          id: 'copy-id',
+          label: t('chat.copyId'),
+          icon: <Copy size={13} aria-hidden />,
+          onSelect: () => copyId(session.id),
+        },
+      )
+      if (!isBot(agent ?? ({} as Agent))) {
+        items.push({ kind: 'separator' })
+        if (isArchived) {
+          if (canUnarchive && onUnarchive) {
+            items.push({
+              id: 'unarchive',
+              label: t('chat.menu.unarchive'),
+              icon: <RotateCcw size={13} aria-hidden />,
+              onSelect: () => onUnarchive(session.id),
+            })
+          }
+        } else {
+          items.push({
+            id: 'archive',
+            label: t('chat.menu.archive'),
+            icon: <Archive size={13} aria-hidden />,
+            danger: true,
+            onSelect: () => onArchive(session.id),
+          })
+        }
+      }
+      return items
+    }
+    const commitSessionRename = () => {
+      if (renameCancelledRef.current) {
+        renameCancelledRef.current = false
+        setEditingId(null)
+        return
+      }
+      const v = editText.trim()
+      if (v && v !== session.title) onRename(session.id, v)
+      setEditingId(null)
+    }
+    const canDragToProject = Boolean(onSetSessionProject) && !isArchived && !isBot(agent ?? ({} as Agent)) && editingId !== session.id
+    return <li key={session.id} className={cx('chat-session-item', isPinned && 'is-pinned', grouped && 'is-grouped', sessionMenuOpen && 'is-menu-open', dragSession?.id === session.id && 'is-dragging')} data-session={session.id} data-pinned={isPinned || undefined}
+      draggable={canDragToProject}
+      onDragStart={(e) => {
+        if (!canDragToProject) return
+        const payload = { id: session.id, agentId: session.agentId, deviceId: agent?.deviceId ?? undefined, projectId: session.projectId ?? undefined }
+        setDragSession(payload)
+        e.dataTransfer.effectAllowed = 'move'
+        e.dataTransfer.setData(SESSION_DRAG_MIME, JSON.stringify(payload))
+        e.dataTransfer.setData('text/plain', session.id)
+      }}
+      onDragEnd={() => { setDragSession(null); setDropProjTarget(null) }}
+      onPointerEnter={(e) => startMarquee(e.currentTarget)} onPointerLeave={(e) => stopMarquee(e.currentTarget)}
+      onContextMenu={(e) => {
+        if (editingId === session.id) return
+        openCtxMenuAtPoint(e, sessionCtxKey, sessionTitle(session.title, t), 'ctx-menu-session', buildSessionMenu())
+      }}>
       {editingId === session.id ? (
-        <form className="chat-session-rename" onSubmit={(e) => { e.preventDefault(); const v = editText.trim(); if (!v) return; onRename(session.id, v); setEditingId(null) }}>
+        <form className="chat-session-rename" onSubmit={(e) => { e.preventDefault(); commitSessionRename() }}>
           <input className="input" autoFocus value={editText} aria-label={t('chat.rename.title')} placeholder={t('chat.new.namePh')}
             onChange={(e) => setEditText(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Escape') setEditingId(null) }}
-            onBlur={() => setEditingId(null)} />
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                renameCancelledRef.current = true
+                setEditingId(null)
+              } else if (e.key === 'Enter' && isImeEvent(e)) {
+                e.preventDefault()
+              }
+            }}
+            onBlur={commitSessionRename} />
         </form>
       ) : (
         <button className={cx('chat-session-row', session.id === selectedId && 'is-sel')} aria-current={session.id === selectedId ? 'true' : undefined} onClick={() => onPick(session.id)} onPointerEnter={() => scheduleHoverPrefetch(session.id)} onPointerLeave={cancelHoverPrefetch} onFocus={() => onHoverSession?.(session.id)}
@@ -2673,29 +3723,14 @@ export const SessionList = memo(function SessionList({
       {editingId !== session.id && (
         <div className="chat-session-actions" role="group" aria-label={t('chat.actions')}>
           <button type="button" className="chat-session-act" aria-label={isPinned ? t('chat.pin.off') : t('chat.pin.on')} title={isPinned ? t('chat.pin.off') : t('chat.pin.on')} aria-pressed={isPinned} onClick={() => onPin(session.id)}><Pin size={14} aria-hidden /></button>
-          <button type="button" className="chat-session-act" aria-label={t('chat.menu.archive')} title={t('chat.menu.archive')} onClick={() => onArchive(session.id)}><Archive size={14} aria-hidden /></button>
-          <button type="button" className="chat-session-act" aria-label={t('common.more')} title={t('common.more')} aria-expanded={menuFor === session.id} onClick={() => setMenuFor(menuFor === session.id ? null : session.id)}><MoreHorizontal size={14} aria-hidden /></button>
-        </div>
-      )}
-      {menuFor === session.id && (
-        <div className="chat-session-menu" role="menu">
-          <button role="menuitem" onClick={() => { setMenuFor(null); setEditingId(session.id); setEditText(isUntitled(session.title) ? '' : session.title) }}>{t('chat.menu.rename')}</button>
-          <button role="menuitem" disabled={!canFork} title={canFork ? undefined : t('chat.fork.unsupported')}
-            onClick={() => { if (!canFork) return; setMenuFor(null); onFork(session, agent) }}><GitFork size={13} aria-hidden />{t('chat.fork.action')}</button>
-          {onSyncExternal && session.engineRef && (
-            <button role="menuitem" onClick={() => { setMenuFor(null); onSyncExternal(session.id) }}><RefreshCw size={13} aria-hidden />{t('chat.menu.syncExternal')}</button>
+          {isArchived ? (
+            canUnarchive && onUnarchive ? (
+              <button type="button" className="chat-session-act" aria-label={t('chat.menu.unarchive')} title={t('chat.menu.unarchive')} onClick={() => onUnarchive(session.id)}><RotateCcw size={14} aria-hidden /></button>
+            ) : null
+          ) : (
+            <button type="button" className="chat-session-act" aria-label={t('chat.menu.archive')} title={t('chat.menu.archive')} onClick={() => onArchive(session.id)}><Archive size={14} aria-hidden /></button>
           )}
-          {onSetSessionProject && sameDeviceProjects.map((p) => (
-            <button key={p.id} role="menuitem" onClick={() => { setMenuFor(null); onSetSessionProject(session.id, p.id) }}>
-              <Folder size={13} aria-hidden />{t('projects.menu.moveInto', { name: p.name })}
-            </button>
-          ))}
-          {onSetSessionProject && session.projectId && (
-            <button role="menuitem" onClick={() => { setMenuFor(null); onSetSessionProject(session.id, null) }}>
-              <Folder size={13} aria-hidden />{t('projects.menu.moveOut')}
-            </button>
-          )}
-          <button role="menuitem" onClick={() => { setMenuFor(null); copyId(session.id) }}><Copy size={13} aria-hidden />{t('chat.copyId')}</button>
+          <button type="button" className="chat-session-act" aria-label={t('common.more')} title={t('common.more')} aria-expanded={sessionMenuOpen} onClick={(e) => toggleCtxMenuAtButton(e, sessionCtxKey, sessionTitle(session.title, t), 'ctx-menu-session', buildSessionMenu())}><MoreHorizontal size={14} aria-hidden /></button>
         </div>
       )}
     </li>
@@ -2768,40 +3803,169 @@ export const SessionList = memo(function SessionList({
     const replyPreview = cleanBotPreview(latest?.lastPreview)
     const customRole = !isChief ? cleanBotDutyText(agent.role, agent) : ''
     const subtitle = replyPreview || (awaitingModel ? t('chat.chief.sidebarNeedModel') : customRole)
+    const botCtxKey = `bot:${agent.id}`
+    const botMenuOpen = ctxMenu?.targetKey === botCtxKey
+    const isRunningBot = Boolean(latest && (latest.state === 'running' || displayState === 'working'))
+    const buildBotMenu = (): ContextMenuEntry[] => {
+      const items: ContextMenuEntry[] = [
+        {
+          id: 'open-chat',
+          label: t('chat.ctx.openChat'),
+          icon: <MessageCircle size={13} aria-hidden />,
+          onSelect: () => onPickAgent(agent),
+        },
+      ]
+      if (onEditBot) {
+        items.push(
+          {
+            id: 'edit-bot',
+            label: t('botSettings.editBtn'),
+            icon: <UserCog size={13} aria-hidden />,
+            onSelect: () => onEditBot(agent, 'general'),
+          },
+          {
+            id: 'model-config',
+            label: t('chat.ctx.modelConfig'),
+            icon: <SlidersHorizontal size={13} aria-hidden />,
+            onSelect: () => {
+              if (isChief && awaitingModel && onConfigureChiefModel) onConfigureChiefModel()
+              else onEditBot(agent, 'model')
+            },
+          },
+        )
+        if (liveOn) {
+          items.push(
+            {
+              id: 'executor-config',
+              label: t('botSettings.tab.executor'),
+              icon: <Cpu size={13} aria-hidden />,
+              onSelect: () => onEditBot(agent, 'executor'),
+            },
+            {
+              id: 'manage-mcp',
+              label: t('chat.ctx.manageMcp'),
+              icon: <Plug size={13} aria-hidden />,
+              onSelect: () => onEditBot(agent, 'mcp'),
+            },
+          )
+        }
+      } else {
+        items.push({
+          id: 'model-config',
+          label: t('chat.ctx.modelConfig'),
+          icon: <SlidersHorizontal size={13} aria-hidden />,
+          onSelect: () => {
+            if (isChief && awaitingModel && onConfigureChiefModel) onConfigureChiefModel()
+            else if (onOpenBotInfo) onOpenBotInfo(agent)
+            else onPickAgent(agent)
+          },
+        })
+        if (onOpenMcp) {
+          items.push({
+            id: 'manage-mcp',
+            label: t('chat.ctx.manageMcp'),
+            icon: <Server size={13} aria-hidden />,
+            onSelect: () => onOpenMcp(),
+          })
+        }
+      }
+      items.push({
+        id: 'bot-info',
+        label: t('chat.ctx.botInfo'),
+        icon: <UserRound size={13} aria-hidden />,
+        onSelect: () => (onOpenBotInfo ? onOpenBotInfo(agent) : onPickAgent(agent)),
+      })
+      if (isRunningBot && latest && onStopBotSession) {
+        items.push(
+          { kind: 'separator' },
+          {
+            id: 'stop-run',
+            label: t('chat.ctx.stopRun'),
+            icon: <Square size={12} aria-hidden />,
+            danger: true,
+            onSelect: () => onStopBotSession(latest.id),
+          },
+        )
+      }
+      if (!isChief && onToggleBotStatus) {
+        const disabledNow = agent.botStatus === 'disabled'
+        items.push(
+          { kind: 'separator' },
+          {
+            id: 'toggle-status',
+            label: t(disabledNow ? 'botSettings.action.enable' : 'botSettings.action.disable'),
+            icon: <Power size={13} aria-hidden />,
+            onSelect: () => onToggleBotStatus(agent),
+          },
+        )
+      }
+      if (!isChief && onDeleteBot) {
+        items.push(
+          { kind: 'separator' },
+          {
+            id: 'delete-bot',
+            label: t('chat.ctx.deleteBot'),
+            icon: <Trash2 size={13} aria-hidden />,
+            danger: true,
+            onSelect: () => onDeleteBot(agent),
+          },
+        )
+      }
+      return items
+    }
     return (
-      <button
+      <div
         key={agent.id}
-        type="button"
-        className={cx('chat-agent-row', isChief && 'is-chief', isSelected && 'is-sel', offline && 'is-offline', pendingCount > 0 && 'has-progress')}
-        data-bot-card="true"
-        data-bot-row={isChief ? 'chief' : agent.id}
-        data-awaiting-model={awaitingModel ? 'true' : undefined}
-        data-dock-tip-title={agent.name}
-        data-dock-tip-sub={stateLabel}
-        aria-label={`${agent.name} · ${stateLabel}`}
-        aria-current={isSelected ? 'true' : undefined}
-        onPointerEnter={() => { if (latest) onHoverSession?.(latest.id) }}
-        onFocus={() => { if (latest) onHoverSession?.(latest.id) }}
-        onClick={() => onPickAgent(agent)}
-        title={dockMode ? undefined : [agent.name, subtitle, stateLabel].filter(Boolean).join(' · ')}
+        className={cx('chat-bot-row-wrap', botMenuOpen && 'is-menu-open')}
+        onContextMenu={(e) => openCtxMenuAtPoint(e, botCtxKey, agent.name, isChief ? 'ctx-menu-chief' : 'ctx-menu-bot', buildBotMenu())}
       >
-        <span className={cx('chat-bot-tile', isChief ? 'is-chief' : 'is-bot')} aria-hidden>
-          {isChief ? <BrandIcon brand="anywhere" variant="mono" size={20} /> : <BotAvatar agent={agent} size={21} />}
-          {pendingCount > 0 ? (
-            <span className="chat-bot-tile-badge">{pendingCount > 9 ? '9+' : pendingCount}</span>
-          ) : (
-            <span className={cx('chat-bot-tile-dot', dotTone)} />
-          )}
-        </span>
-        <span className="chat-bot-card-body">
-          <span className="chat-bot-card-l1">
-            <span className="chat-bot-card-name">{agent.name}</span>
-            <span className={cx('chat-bot-dot', dotTone)} title={stateLabel} aria-hidden />
+        <button
+          type="button"
+          className={cx('chat-agent-row', isChief && 'is-chief', isSelected && 'is-sel', offline && 'is-offline', pendingCount > 0 && 'has-progress')}
+          data-bot-card="true"
+          data-bot-row={isChief ? 'chief' : agent.id}
+          data-awaiting-model={awaitingModel ? 'true' : undefined}
+          data-dock-tip-title={agent.name}
+          data-dock-tip-sub={stateLabel}
+          aria-label={`${agent.name} · ${stateLabel}`}
+          aria-current={isSelected ? 'true' : undefined}
+          onPointerEnter={() => { if (latest) onHoverSession?.(latest.id) }}
+          onFocus={() => { if (latest) onHoverSession?.(latest.id) }}
+          onClick={() => onPickAgent(agent)}
+          title={dockMode ? undefined : [agent.name, subtitle, stateLabel].filter(Boolean).join(' · ')}
+        >
+          <span className={cx('chat-bot-tile', isChief ? 'is-chief' : 'is-bot')} aria-hidden>
+            {isChief ? <BrandIcon brand="anywhere" variant="mono" size={20} /> : <BotAvatar agent={agent} size={21} />}
+            {pendingCount > 0 ? (
+              <span className="chat-bot-tile-badge">{pendingCount > 9 ? '9+' : pendingCount}</span>
+            ) : (
+              <span className={cx('chat-bot-tile-dot', dotTone)} />
+            )}
           </span>
-          {subtitle && <span className="chat-bot-card-sub">{subtitle}</span>}
-          {renderProgressPill(pendingCount)}
-        </span>
-      </button>
+          <span className="chat-bot-card-body">
+            <span className="chat-bot-card-l1">
+              <span className="chat-bot-card-name">{agent.name}</span>
+              <span className={cx('chat-bot-dot', dotTone)} title={stateLabel} aria-hidden />
+            </span>
+            {subtitle && <span className="chat-bot-card-sub">{subtitle}</span>}
+            {renderProgressPill(pendingCount)}
+          </span>
+        </button>
+        {!dockMode && !dockMorphing && (
+          <button
+            type="button"
+            className="chat-bot-more-btn"
+            data-testid={isChief ? 'bot-more-chief' : `bot-more-${agent.id}`}
+            aria-label={`${agent.name} · ${t('common.more')}`}
+            title={t('common.more')}
+            aria-haspopup="menu"
+            aria-expanded={botMenuOpen}
+            onClick={(e) => toggleCtxMenuAtButton(e, botCtxKey, agent.name, isChief ? 'ctx-menu-chief' : 'ctx-menu-bot', buildBotMenu())}
+          >
+            <MoreHorizontal size={14} aria-hidden />
+          </button>
+        )}
+      </div>
     )
   }
 
@@ -2829,54 +3993,196 @@ export const SessionList = memo(function SessionList({
     const nameIncludesProject = keeperLabel.toLowerCase().includes(project.name.toLowerCase())
     const configSubtitle = statusPreview || (nameIncludesProject ? (rootHint || project.name) : project.name)
     const showReply = Boolean(replyPreview)
+    const keeperCtxKey = `keeper:${project.id}`
+    const keeperMenuOpen = ctxMenu?.targetKey === keeperCtxKey
+    const isRunningKeeper = Boolean(sessionId && (botSession?.state === 'running' || displayState === 'working'))
+    const openKeeperRow = () => {
+      if (onPickProjectKeeper) onPickProjectKeeper(entry)
+      else if (sessionId) onPick(sessionId)
+      else if (botAgent) onPickAgent(botAgent)
+    }
+    const buildKeeperMenu = (): ContextMenuEntry[] => {
+      const keeperEditAgent: Agent | null = botAgent ?? (project.botAgentId ? {
+        id: project.botDeviceId ? `${project.botDeviceId}:${project.botAgentId}` : project.botAgentId,
+        botId: project.botAgentId,
+        name: keeperLabel,
+        role: t('projects.modal.keeperSuffix'),
+        kind: 'server-bot',
+        deviceId: project.botDeviceId ?? project.deviceId,
+        deviceName: project.deviceName,
+        projectId: project.id,
+        state: displayState,
+        model: '',
+        tokensToday: 0,
+        docScope: { read: '*', write: '' },
+      } : null)
+      const items: ContextMenuEntry[] = [
+        {
+          id: 'open-chat',
+          label: t('chat.ctx.openChat'),
+          icon: <MessageCircle size={13} aria-hidden />,
+          onSelect: openKeeperRow,
+        },
+        {
+          id: 'new-project-session',
+          label: t('projects.menu.newSession'),
+          icon: <Plus size={13} aria-hidden />,
+          onSelect: () => onNewProjectSession(project),
+        },
+      ]
+      if (onEditBot && keeperEditAgent) {
+        items.push(
+          { kind: 'separator' },
+          {
+            id: 'edit-bot',
+            label: t('botSettings.editKeeperBtn'),
+            icon: <UserCog size={13} aria-hidden />,
+            onSelect: () => onEditBot(keeperEditAgent, 'general', { id: project.id, name: project.name }),
+          },
+          {
+            id: 'model-config',
+            label: t('chat.ctx.modelConfig'),
+            icon: <SlidersHorizontal size={13} aria-hidden />,
+            onSelect: () => onEditBot(keeperEditAgent, 'model', { id: project.id, name: project.name }),
+          },
+        )
+        if (liveOn) {
+          items.push(
+            {
+              id: 'executor-config',
+              label: t('botSettings.tab.executor'),
+              icon: <Cpu size={13} aria-hidden />,
+              onSelect: () => onEditBot(keeperEditAgent, 'executor', { id: project.id, name: project.name }),
+            },
+            {
+              id: 'manage-mcp',
+              label: t('chat.ctx.manageMcp'),
+              icon: <Plug size={13} aria-hidden />,
+              onSelect: () => onEditBot(keeperEditAgent, 'mcp', { id: project.id, name: project.name }),
+            },
+          )
+        }
+      }
+      items.push(
+        { kind: 'separator' },
+        {
+          id: 'project-settings',
+          label: t('projects.menu.settings'),
+          icon: <Settings2 size={13} aria-hidden />,
+          onSelect: () => onEditProject(project),
+        },
+      )
+      if (project.docPath) {
+        items.push({
+          id: 'open-doc',
+          label: t('projects.menu.openDoc'),
+          icon: <FileText size={13} aria-hidden />,
+          onSelect: () => onOpenProjectDoc(project.docPath!),
+        })
+      }
+      items.push({
+        id: 'bot-info',
+        label: t('chat.ctx.botInfo'),
+        icon: <UserRound size={13} aria-hidden />,
+        onSelect: () => (onOpenKeeperInfo ? onOpenKeeperInfo(entry) : openKeeperRow()),
+      })
+      if (!onEditBot && onOpenMcp) {
+        items.push({
+          id: 'manage-mcp',
+          label: t('chat.ctx.manageMcp'),
+          icon: <Server size={13} aria-hidden />,
+          onSelect: () => onOpenMcp(),
+        })
+      }
+      if (isRunningKeeper && sessionId && onStopBotSession) {
+        items.push(
+          { kind: 'separator' },
+          {
+            id: 'stop-run',
+            label: t('chat.ctx.stopRun'),
+            icon: <Square size={12} aria-hidden />,
+            danger: true,
+            onSelect: () => onStopBotSession(sessionId),
+          },
+        )
+      }
+      if (onDisableProjectKeeper) {
+        items.push(
+          { kind: 'separator' },
+          {
+            id: 'disable-keeper',
+            label: t('chat.ctx.disableKeeper'),
+            icon: <Power size={13} aria-hidden />,
+            danger: true,
+            onSelect: () => onDisableProjectKeeper(project),
+          },
+        )
+      }
+      return items
+    }
     return (
-      <button
+      <div
         key={project.id}
-        type="button"
         role="listitem"
-        className={cx('chat-agent-row chat-keeper-row', isSelected && 'is-sel', offline && 'is-offline', progressCount > 0 && 'has-progress')}
-        data-project-keeper={project.id}
-        data-bot-card="true"
-        data-dock-tip-title={keeperLabel}
-        data-dock-tip-sub={stateLabel}
-        aria-label={`${keeperLabel} · ${ownerText} · ${stateLabel}`}
-        aria-current={isSelected ? 'true' : undefined}
-        title={dockMode ? undefined : [keeperLabel, ownerText, project.rootPath, project.deviceName, stateLabel].filter(Boolean).join(' · ')}
-        onPointerEnter={() => { if (sessionId) onHoverSession?.(sessionId) }}
-        onFocus={() => { if (sessionId) onHoverSession?.(sessionId) }}
-        onClick={() => {
-          if (onPickProjectKeeper) onPickProjectKeeper(entry)
-          else if (sessionId) onPick(sessionId)
-          else if (botAgent) onPickAgent(botAgent)
-        }}
+        className={cx('chat-bot-row-wrap', keeperMenuOpen && 'is-menu-open')}
+        onContextMenu={(e) => openCtxMenuAtPoint(e, keeperCtxKey, keeperLabel, 'ctx-menu-keeper', buildKeeperMenu())}
       >
-        <span className="chat-bot-tile is-keeper chat-keeper-avatar" aria-hidden>
-          <BotAvatar agent={avatarAgent} size={21} />
-          {progressCount > 0 ? (
-            <span className="chat-bot-tile-badge">{progressCount > 9 ? '9+' : progressCount}</span>
-          ) : (
-            <span className={cx('chat-bot-tile-dot', isUnread && displayState === 'idle' ? 'is-unread' : dotTone)} />
-          )}
-        </span>
-        <span className="chat-bot-card-body chat-keeper-copy">
-          <span className="chat-bot-card-l1 chat-keeper-l1">
-            <span className={cx('chat-bot-card-name chat-keeper-name', isUnread && 'is-unread')}>{keeperLabel}</span>
-            {isUnread && displayState === 'idle' && progressCount === 0 ? (
-              <span className="chat-state-unread" role="img" aria-label={t('cx.unread')} />
+        <button
+          type="button"
+          className={cx('chat-agent-row chat-keeper-row', isSelected && 'is-sel', offline && 'is-offline', progressCount > 0 && 'has-progress')}
+          data-project-keeper={project.id}
+          data-bot-card="true"
+          data-dock-tip-title={keeperLabel}
+          data-dock-tip-sub={stateLabel}
+          aria-label={`${keeperLabel} · ${ownerText} · ${stateLabel}`}
+          aria-current={isSelected ? 'true' : undefined}
+          title={dockMode ? undefined : [keeperLabel, ownerText, project.rootPath, project.deviceName, stateLabel].filter(Boolean).join(' · ')}
+          onPointerEnter={() => { if (sessionId) onHoverSession?.(sessionId) }}
+          onFocus={() => { if (sessionId) onHoverSession?.(sessionId) }}
+          onClick={openKeeperRow}
+        >
+          <span className="chat-bot-tile is-keeper chat-keeper-avatar" aria-hidden>
+            <BotAvatar agent={avatarAgent} size={21} />
+            {progressCount > 0 ? (
+              <span className="chat-bot-tile-badge">{progressCount > 9 ? '9+' : progressCount}</span>
             ) : (
-              <span className={cx('chat-bot-dot', dotTone)} title={stateLabel} aria-hidden />
+              <span className={cx('chat-bot-tile-dot', isUnread && displayState === 'idle' ? 'is-unread' : dotTone)} />
             )}
           </span>
-          {showReply ? (
-            <span className="chat-bot-card-sub chat-keeper-l2">{replyPreview}</span>
-          ) : configSubtitle ? (
-            <span className="chat-bot-card-sub chat-keeper-l2">
-              <span className="chat-keeper-proj-name">{configSubtitle}</span>
+          <span className="chat-bot-card-body chat-keeper-copy">
+            <span className="chat-bot-card-l1 chat-keeper-l1">
+              <span className={cx('chat-bot-card-name chat-keeper-name', isUnread && 'is-unread')}>{keeperLabel}</span>
+              {isUnread && displayState === 'idle' && progressCount === 0 ? (
+                <span className="chat-state-unread" role="img" aria-label={t('cx.unread')} />
+              ) : (
+                <span className={cx('chat-bot-dot', dotTone)} title={stateLabel} aria-hidden />
+              )}
             </span>
-          ) : null}
-          {renderProgressPill(progressCount)}
-        </span>
-      </button>
+            {showReply ? (
+              <span className="chat-bot-card-sub chat-keeper-l2">{replyPreview}</span>
+            ) : configSubtitle ? (
+              <span className="chat-bot-card-sub chat-keeper-l2">
+                <span className="chat-keeper-proj-name">{configSubtitle}</span>
+              </span>
+            ) : null}
+            {renderProgressPill(progressCount)}
+          </span>
+        </button>
+        {!dockMode && !dockMorphing && (
+          <button
+            type="button"
+            className="chat-bot-more-btn"
+            data-testid={`keeper-more-${project.id}`}
+            aria-label={`${keeperLabel} · ${t('common.more')}`}
+            title={t('common.more')}
+            aria-haspopup="menu"
+            aria-expanded={keeperMenuOpen}
+            onClick={(e) => toggleCtxMenuAtButton(e, keeperCtxKey, keeperLabel, 'ctx-menu-keeper', buildKeeperMenu())}
+          >
+            <MoreHorizontal size={14} aria-hidden />
+          </button>
+        )}
+      </div>
     )
   }
 
@@ -3156,12 +4462,73 @@ export const SessionList = memo(function SessionList({
                                 ? t('status.device.offline')
                                 : ''
                             const newSessionLabel = t('chat.workAgents.newSession', { name: item.displayName })
+                            const waCtxKey = `wa:${item.agent.id}`
+                            const waMenuOpen = ctxMenu?.targetKey === waCtxKey
+                            const buildWorkAgentMenu = (): ContextMenuEntry[] => {
+                              const items: ContextMenuEntry[] = [
+                                {
+                                  id: 'new-session',
+                                  label: t('chat.ctx.workNewSession'),
+                                  icon: <Plus size={13} aria-hidden />,
+                                  disabled: item.status === 'offline',
+                                  onSelect: () => {
+                                    if (onDirectWorkAgent) onDirectWorkAgent(item.agent)
+                                    else onPickAgent(item.agent)
+                                  },
+                                },
+                              ]
+                              if (item.status === 'needs_login' && onLoginAgent) {
+                                items.push({
+                                  id: 'login',
+                                  label: t('chat.ctx.workLogin'),
+                                  icon: <RefreshCw size={13} aria-hidden />,
+                                  onSelect: () => onLoginAgent(item.agent),
+                                })
+                              } else if (onRecheckWorkAgent) {
+                                items.push({
+                                  id: 'recheck',
+                                  label: t('chat.ctx.workRecheck'),
+                                  icon: <RefreshCw size={13} aria-hidden />,
+                                  onSelect: () => onRecheckWorkAgent(item.agent),
+                                })
+                              }
+                              if (onImportForAgent) {
+                                items.push({
+                                  id: 'import',
+                                  label: t('chat.ctx.workImport'),
+                                  icon: <Download size={13} aria-hidden />,
+                                  onSelect: () => onImportForAgent(item.agent),
+                                })
+                              }
+                              if (onOpenDevices) {
+                                items.push({
+                                  id: 'manage-devices',
+                                  label: t('chat.ctx.workManageDevices'),
+                                  icon: <Settings2 size={13} aria-hidden />,
+                                  onSelect: () => onOpenDevices('list'),
+                                })
+                              }
+                              if (onDisconnectWorkAgent && (!canDisconnectWorkAgentProp || canDisconnectWorkAgentProp(item.agent))) {
+                                items.push(
+                                  { kind: 'separator' },
+                                  {
+                                    id: 'disconnect',
+                                    label: t('chat.ctx.workDisconnect'),
+                                    icon: <Power size={13} aria-hidden />,
+                                    danger: true,
+                                    onSelect: () => onDisconnectWorkAgent(item.agent),
+                                  },
+                                )
+                              }
+                              return items
+                            }
                             return (
                               <div
                                 key={item.agent.id}
-                                className={cx('chat-wa-row', isSel && 'is-sel', item.status === 'offline' && 'is-offline')}
+                                className={cx('chat-wa-row', isSel && 'is-sel', item.status === 'offline' && 'is-offline', waMenuOpen && 'is-menu-open')}
                                 data-work-agent={item.agent.id}
                                 data-work-agent-status={item.status}
+                                onContextMenu={(e) => openCtxMenuAtPoint(e, waCtxKey, item.displayName, 'ctx-menu-work-agent', buildWorkAgentMenu())}
                               >
                                 <button
                                   type="button"
@@ -3204,6 +4571,18 @@ export const SessionList = memo(function SessionList({
                                 ) : (
                                   <span className="chat-wa-offline-tag">{t('status.device.offline')}</span>
                                 )}
+                                <button
+                                  type="button"
+                                  className="chat-wa-quick is-new"
+                                  data-work-agent-action="more"
+                                  aria-label={`${item.displayName} · ${t('common.more')}`}
+                                  title={t('common.more')}
+                                  aria-haspopup="menu"
+                                  aria-expanded={waMenuOpen}
+                                  onClick={(e) => toggleCtxMenuAtButton(e, waCtxKey, item.displayName, 'ctx-menu-work-agent', buildWorkAgentMenu())}
+                                >
+                                  <MoreHorizontal size={13} aria-hidden />
+                                </button>
                               </div>
                             )
                           })}
@@ -3332,7 +4711,8 @@ export const SessionList = memo(function SessionList({
                       expanded: Boolean(projectShowAll[p.id]),
                       selectedSessionId: selectedId,
                     })
-                    const menuOpen = projMenuFor === p.id
+                    const projCtxKey = `proj:${p.id}`
+                    const menuOpen = ctxMenu?.targetKey === projCtxKey
                     const openKeeper = () => {
                       if (keeperEntry && onPickProjectKeeper) {
                         onPickProjectKeeper(keeperEntry, { keepTab: true })
@@ -3347,20 +4727,110 @@ export const SessionList = memo(function SessionList({
                         onPickAgent(botAgent)
                       }
                     }
+                    const buildProjectMenu = (): ContextMenuEntry[] => {
+                      const items: ContextMenuEntry[] = []
+                      if (hasKeeperAction) {
+                        items.push({
+                          id: 'ask-keeper',
+                          label: t('projects.sidebar.askKeeper'),
+                          icon: <Bot size={13} aria-hidden />,
+                          onSelect: openKeeper,
+                        })
+                      }
+                      items.push(
+                        {
+                          id: 'new-session',
+                          label: t('projects.menu.newSession'),
+                          icon: <Plus size={13} aria-hidden />,
+                          onSelect: () => onNewProjectSession(p),
+                        },
+                        {
+                          id: 'settings',
+                          label: t(p.hasBot ? 'projects.menu.settings' : 'projects.menu.enableBot'),
+                          icon: <Settings2 size={13} aria-hidden />,
+                          onSelect: () => onEditProject(p),
+                        },
+                      )
+                      if (p.docPath) {
+                        items.push({
+                          id: 'open-doc',
+                          label: t('projects.menu.openDoc'),
+                          icon: <FileText size={13} aria-hidden />,
+                          onSelect: () => onOpenProjectDoc(p.docPath!),
+                        })
+                      }
+                      items.push(
+                        {
+                          id: 'rename',
+                          label: t('projects.menu.rename'),
+                          onSelect: () => {
+                            projRenameCancelledRef.current = false
+                            setRenamingProjId(p.id)
+                            setProjEditText(p.name)
+                          },
+                        },
+                        { kind: 'separator' },
+                        {
+                          id: 'archive',
+                          label: t('projects.menu.archive'),
+                          icon: <Trash2 size={13} aria-hidden />,
+                          danger: true,
+                          onSelect: () => onArchiveProject(p),
+                        },
+                      )
+                      return items
+                    }
+                    const commitProjectRename = () => {
+                      if (projRenameCancelledRef.current) {
+                        projRenameCancelledRef.current = false
+                        setRenamingProjId(null)
+                        return
+                      }
+                      const next = projEditText.trim()
+                      if (next && next !== p.name) onRenameProject(p, next)
+                      setRenamingProjId(null)
+                    }
 
+                    const canDropSessionIntoProject = (ds: typeof dragSession): boolean => {
+                      if (!ds || !onSetSessionProject || p.status === 'archived') return false
+                      if (ds.projectId === p.id) return false
+                      if (liveOn && p.deviceId && ds.deviceId && ds.deviceId !== p.deviceId) return false
+                      return true
+                    }
+                    const isProjDropTarget = dropProjTarget === p.id
                     return (
                       <div
                         key={p.id}
-                        className={cx('chat-proj-item', open && 'is-open', projSlice.overflowedByActive && 'is-active-overflow')}
+                        className={cx('chat-proj-item', open && 'is-open', projSlice.overflowedByActive && 'is-active-overflow', isProjDropTarget && 'is-drop-target')}
                         data-project={p.id}
+                        onDragOver={(e) => {
+                          if (!canDropSessionIntoProject(dragSession)) return
+                          e.preventDefault()
+                          e.stopPropagation()
+                          e.dataTransfer.dropEffect = 'move'
+                          if (dropProjTarget !== p.id) setDropProjTarget(p.id)
+                        }}
+                        onDragLeave={(e) => {
+                          if (!e.currentTarget.contains(e.relatedTarget as Node | null) && dropProjTarget === p.id) {
+                            setDropProjTarget(null)
+                          }
+                        }}
+                        onDrop={(e) => {
+                          const raw = e.dataTransfer.getData(SESSION_DRAG_MIME)
+                          const ds = dragSession ?? (raw ? (() => { try { return JSON.parse(raw) } catch { return null } })() : null)
+                          setDragSession(null)
+                          setDropProjTarget(null)
+                          if (!canDropSessionIntoProject(ds)) return
+                          e.preventDefault()
+                          e.stopPropagation()
+                          setExpandedProjects((cur) => ({ ...cur, [p.id]: true }))
+                          onSetSessionProject?.(ds!.id, p.id)
+                        }}
                       >
                         {renamingProjId === p.id ? (
                           <form className="chat-session-rename" onSubmit={(e) => {
                             e.preventDefault()
-                            const next = projEditText.trim()
-                            if (!next) return
-                            onRenameProject(p, next)
-                            setRenamingProjId(null)
+                            commitProjectRename()
                           }}>
                             <input
                               className="input"
@@ -3368,12 +4838,22 @@ export const SessionList = memo(function SessionList({
                               value={projEditText}
                               aria-label={t('projects.menu.rename')}
                               onChange={(e) => setProjEditText(e.target.value)}
-                              onKeyDown={(e) => { if (e.key === 'Escape') setRenamingProjId(null) }}
-                              onBlur={() => setRenamingProjId(null)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') {
+                                  projRenameCancelledRef.current = true
+                                  setRenamingProjId(null)
+                                } else if (e.key === 'Enter' && isImeEvent(e)) {
+                                  e.preventDefault()
+                                }
+                              }}
+                              onBlur={commitProjectRename}
                             />
                           </form>
                         ) : (
-                          <div className={cx('chat-proj-row-wrap', isProjectSelected && 'is-active', menuOpen && 'is-menu-open')}>
+                          <div
+                            className={cx('chat-proj-row-wrap', isProjectSelected && 'is-active', menuOpen && 'is-menu-open')}
+                            onContextMenu={(e) => openCtxMenuAtPoint(e, projCtxKey, p.name, 'ctx-menu-project', buildProjectMenu())}
+                          >
                             <button
                               type="button"
                               className={cx('chat-proj-row', ((!open && selectedInside) || isDraftTarget || isKeeperSelected) && 'is-sel')}
@@ -3436,39 +4916,11 @@ export const SessionList = memo(function SessionList({
                                 aria-label={t('common.more')}
                                 title={t('common.more')}
                                 aria-expanded={menuOpen}
-                                onClick={(e) => { e.stopPropagation(); setProjMenuFor(menuOpen ? null : p.id) }}
+                                onClick={(e) => toggleCtxMenuAtButton(e, projCtxKey, p.name, 'ctx-menu-project', buildProjectMenu())}
                               >
                                 <MoreHorizontal size={14} aria-hidden />
                               </button>
                             </div>
-                          </div>
-                        )}
-
-                        {menuOpen && (
-                          <div className="chat-proj-menu" role="menu">
-                            {hasKeeperAction && (
-                              <button role="menuitem" onClick={() => { setProjMenuFor(null); openKeeper() }}>
-                                <Bot size={13} aria-hidden />{t('projects.sidebar.askKeeper')}
-                              </button>
-                            )}
-                            <button role="menuitem" onClick={() => { setProjMenuFor(null); onNewProjectSession(p) }}>
-                              <Plus size={13} aria-hidden />{t('projects.menu.newSession')}
-                            </button>
-                            <button role="menuitem" onClick={() => { setProjMenuFor(null); onEditProject(p) }}>
-                              <Settings2 size={13} aria-hidden />{t(p.hasBot ? 'projects.menu.settings' : 'projects.menu.enableBot')}
-                            </button>
-                            {p.docPath && (
-                              <button role="menuitem" onClick={() => { setProjMenuFor(null); onOpenProjectDoc(p.docPath!) }}>
-                                <FileText size={13} aria-hidden />{t('projects.menu.openDoc')}
-                              </button>
-                            )}
-                            <button role="menuitem" onClick={() => { setProjMenuFor(null); setRenamingProjId(p.id); setProjEditText(p.name) }}>
-                              {t('projects.menu.rename')}
-                            </button>
-                            <div className="chat-view-sep" />
-                            <button role="menuitem" className="is-danger" onClick={() => { setProjMenuFor(null); onArchiveProject(p) }}>
-                              <Trash2 size={13} aria-hidden />{t('projects.menu.archive')}
-                            </button>
                           </div>
                         )}
 
@@ -3518,7 +4970,34 @@ export const SessionList = memo(function SessionList({
                     <p className="chat-none">{t('projects.sidebar.emptyProjects')}</p>
                   )}
 
-                  <div className="chat-proj-other" data-section="temp-sessions" data-temp-open={tempSessionsOpen ? 'true' : 'false'}>
+                  <div
+                    className={cx('chat-proj-other', dropProjTarget === '__temp__' && 'is-drop-target')}
+                    data-section="temp-sessions"
+                    data-temp-open={tempSessionsOpen ? 'true' : 'false'}
+                    onDragOver={(e) => {
+                      if (!dragSession || !onSetSessionProject || !dragSession.projectId) return
+                      e.preventDefault()
+                      e.stopPropagation()
+                      e.dataTransfer.dropEffect = 'move'
+                      if (dropProjTarget !== '__temp__') setDropProjTarget('__temp__')
+                    }}
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null) && dropProjTarget === '__temp__') {
+                        setDropProjTarget(null)
+                      }
+                    }}
+                    onDrop={(e) => {
+                      const raw = e.dataTransfer.getData(SESSION_DRAG_MIME)
+                      const ds = dragSession ?? (raw ? (() => { try { return JSON.parse(raw) } catch { return null } })() : null)
+                      setDragSession(null)
+                      setDropProjTarget(null)
+                      if (!ds || !onSetSessionProject || !ds.projectId) return
+                      e.preventDefault()
+                      e.stopPropagation()
+                      setTempSessionsOpen(true)
+                      onSetSessionProject(ds.id, null)
+                    }}
+                  >
                     <div className="chat-proj-other-bar">
                       <button
                         type="button"
@@ -3563,6 +5042,84 @@ export const SessionList = memo(function SessionList({
                       )
                     )}
                   </div>
+
+                  {archivedProjects.length > 0 && (() => {
+                    const showArchivedBody = archivedProjectsOpen || filterMode === 'archived'
+                    return (
+                      <div className="chat-proj-archived" data-testid="archived-projects-section" data-archived-open={showArchivedBody ? 'true' : 'false'}>
+                        <div className="chat-proj-other-bar">
+                          <button
+                            type="button"
+                            className="chat-proj-other-head"
+                            data-testid="archived-projects-toggle"
+                            aria-expanded={showArchivedBody}
+                            onClick={() => setArchivedProjectsOpen((v) => !v)}
+                          >
+                            <span className="chat-proj-other-ic" aria-hidden>
+                              <ChevronRight size={14} className={cx('chat-proj-other-chev', showArchivedBody && 'is-open')} />
+                            </span>
+                            <span className="chat-proj-other-title">{t('projects.archived.heading', { n: archivedProjects.length })}</span>
+                          </button>
+                        </div>
+                        {showArchivedBody && (
+                          <ul className="chat-archived-proj-list" data-testid="archived-projects-list">
+                            {archivedProjects.map((ap) => {
+                              const apCtxKey = `archived-proj:${ap.id}`
+                              const apMenuOpen = ctxMenu?.targetKey === apCtxKey
+                              const buildArchivedProjMenu = (): ContextMenuEntry[] => [
+                                ...(onRestoreProject ? [{
+                                  id: 'restore-project',
+                                  label: t('projects.archived.restore'),
+                                  icon: <RotateCcw size={13} aria-hidden />,
+                                  onSelect: () => onRestoreProject(ap),
+                                }] : []),
+                                ...(ap.docPath ? [{
+                                  id: 'open-doc',
+                                  label: t('projects.menu.openDoc'),
+                                  icon: <FileText size={13} aria-hidden />,
+                                  onSelect: () => onOpenProjectDoc(ap.docPath!),
+                                }] : []),
+                              ]
+                              return (
+                                <li
+                                  key={ap.id}
+                                  className={cx('chat-archived-proj-row', apMenuOpen && 'is-menu-open')}
+                                  data-archived-project={ap.id}
+                                  title={`${ap.name} · ${ap.rootPath}`}
+                                  onContextMenu={(e) => openCtxMenuAtPoint(e, apCtxKey, ap.name, 'ctx-menu-archived-project', buildArchivedProjMenu())}
+                                >
+                                  <span className="chat-proj-ic" aria-hidden>
+                                    <Archive size={13.5} strokeWidth={1.7} />
+                                  </span>
+                                  <span className="chat-archived-proj-name clamp-1">{ap.name}</span>
+                                  {onRestoreProject && (
+                                    <button
+                                      type="button"
+                                      className="chat-archived-restore-btn"
+                                      data-testid={`restore-project-btn-${ap.id}`}
+                                      onClick={() => onRestoreProject(ap)}
+                                    >
+                                      <RotateCcw size={12} aria-hidden />
+                                      <span>{t('projects.archived.restore')}</span>
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="chat-session-act"
+                                    aria-label={`${ap.name} · ${t('common.more')}`}
+                                    aria-expanded={apMenuOpen}
+                                    onClick={(e) => toggleCtxMenuAtButton(e, apCtxKey, ap.name, 'ctx-menu-archived-project', buildArchivedProjMenu())}
+                                  >
+                                    <MoreHorizontal size={13} aria-hidden />
+                                  </button>
+                                </li>
+                              )
+                            })}
+                          </ul>
+                        )}
+                      </div>
+                    )
+                  })()}
                 </div>
               ) : (
                 <ul className="chat-sessions-all">
@@ -3826,6 +5383,14 @@ export const SessionList = memo(function SessionList({
         </div>,
         document.body,
       )}
+      <ContextMenu
+        open={ctxMenu !== null}
+        anchor={ctxMenu?.anchor ?? null}
+        items={ctxMenu?.items ?? []}
+        ariaLabel={ctxMenu?.ariaLabel}
+        testId={ctxMenu?.testId}
+        onClose={closeCtxMenu}
+      />
     </nav>
   )
 })
@@ -4143,9 +5708,9 @@ function usePaneWidths({ desktop, collapsed, onSetCollapsed }: { desktop: boolea
 }
 
 /* ---------------- conversation ---------------- */
-function Conversation({ session, agent, allAgents, allDevices, sessions, projects, projectBotIds, base, runs, loading, phone, initialPendingSend, pendingOpen = false, abortSendAt, onTitle, onNew, onNewProjectSession, onOpenProjectSettings, onOpenWorkSession, onOpenProjectSessions, onBackToProjectBot, onOpenDevicesModal, onCreateProject, onConfigureChiefModel, canOpenChiefQuickApi = false, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, onStatusChange, onPhoneFilesChange, phoneOpenFilesSeq = 0, phoneOpenOptionsSeq = 0, go }: {
+function Conversation({ session, agent, allAgents, allDevices, sessions, projects, projectBotIds, base, runs, loading, phone, initialPendingSend, pendingOpen = false, abortSendAt, openInfoSeq = 0, canUnarchive = false, onUnarchive, onTitle, onNew, onNewProjectSession, onOpenProjectSettings, onEditBot, onOpenWorkSession, onOpenProjectSessions, onBackToProjectBot, onOpenDevicesModal, onCreateProject, onConfigureChiefModel, canOpenChiefQuickApi = false, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, onStatusChange, onPhoneFilesChange, phoneOpenFilesSeq = 0, phoneOpenOptionsSeq = 0, go }: {
   session: Session; agent: Agent; allAgents: Agent[]; allDevices?: readonly Device[]; sessions: Session[]; projects: ProjectView[]; projectBotIds: ReadonlySet<string>; base: ChatMsg[]; runs: ReturnType<typeof useChatRuns>; loading: boolean; phone: boolean
-  onNew: () => void; onNewProjectSession: (project: ProjectView) => void; onOpenProjectSettings: (project: ProjectView) => void
+  onNew: () => void; onNewProjectSession: (project: ProjectView) => void; onOpenProjectSettings: (project: ProjectView) => void; onEditBot?: (tab?: BotSettingsTab) => void
   onOpenWorkSession?: (sessionId: string) => void
   onOpenProjectSessions?: (project: ProjectView) => void
   onBackToProjectBot?: (project: ProjectView) => void
@@ -4153,6 +5718,9 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   onCreateProject?: () => void
   onConfigureChiefModel?: () => void
   canOpenChiefQuickApi?: boolean
+  openInfoSeq?: number
+  canUnarchive?: boolean
+  onUnarchive?: () => void
   /** switch the session's working directory in place (PATCH /sessions/:id) */ onCwd: (cwd: string) => void
   onRename: (title: string) => void; onSessionsChanged: () => void
   onStopExternal: () => void; onResult: (id: string, text: string, on: boolean) => void; onForkMessage: (at?: number) => void; onArchive: () => void; go: PageProps['go']
@@ -4216,10 +5784,11 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     inputId?: string
     turnBase: number
     priorTurns: ReadonlySet<number>
+    priorTurnStarts: ReadonlyMap<number, number>
     anchorNodeId: string | null
   } | undefined>(
     initialPendingSend
-      ? { ...initialPendingSend, turnBase: 1, priorTurns: new Set<number>(), anchorNodeId: null }
+      ? { ...initialPendingSend, turnBase: 1, priorTurns: new Set<number>(), priorTurnStarts: new Map<number, number>(), anchorNodeId: null }
       : undefined,
   )
   useEffect(() => { if (abortSendAt) setSendMark(undefined) }, [abortSendAt])
@@ -4311,16 +5880,26 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       if (a.preview?.startsWith('blob:')) URL.revokeObjectURL(a.preview)
     }
   }, [liveOn])
-  // Resolve the turn number created by this send: prefer `turnBase`, falling back to any new turn not in `priorTurns`
-  // (covers engine restarts / non-contiguous turn numbering without spawning a duplicate running header).
+  // Resolve the turn number created by this send: prefer `turnBase`, falling back to any new turn or reused
+  // turn number whose `startedAt` changed after send (covers engine restarts / non-contiguous turn numbering
+  // without spawning a duplicate running header).
   const matchedTurn = useMemo(() => {
     if (!sendMark) return undefined
-    if (tr.turns[sendMark.turnBase] !== undefined) return sendMark.turnBase
+    const baseMeta = tr.turns[sendMark.turnBase]
+    if (baseMeta !== undefined && baseMeta.startedAt !== sendMark.priorTurnStarts.get(sendMark.turnBase)) {
+      return sendMark.turnBase
+    }
     let candidate: number | undefined
-    for (const k of Object.keys(tr.turns)) {
+    let candidateStart = -Infinity
+    for (const [k, meta] of Object.entries(tr.turns)) {
       const num = Number(k)
-      if (!Number.isFinite(num) || sendMark.priorTurns.has(num)) continue
-      if (candidate === undefined || num > candidate) candidate = num
+      if (!Number.isFinite(num)) continue
+      const prevStart = sendMark.priorTurnStarts.get(num)
+      if (prevStart !== undefined && meta.startedAt === prevStart) continue
+      if (meta.startedAt > candidateStart || (meta.startedAt === candidateStart && (candidate === undefined || num > candidate))) {
+        candidate = num
+        candidateStart = meta.startedAt
+      }
     }
     return candidate ?? sendMark.turnBase
   }, [sendMark, tr.turns])
@@ -4354,12 +5933,24 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   }, [tr.turns])
   const isWaitingBgTasks = running && (isMonitoring || activeTurnYielded)
   // One timer from the send press: the turn this send created starts its header at `sendMark.at` instead of the later
-  // `turn_started` timestamp (engine boot time is part of what the user is waiting for). The provisional header below stays
-  // on screen in the exact same slot until the turn ends and the completed header takes over.
+  // `turn_started` timestamp (engine boot time is part of what the user is waiting for). Also clamp `activeSince`
+  // while `workedMs === 0` so handing off from `<PendingWorkHeader>` to `<TurnHeader>` keeps the exact same stopwatch.
   const displayTurns = useMemo(() => {
     const t = sendMark && matchedTurn !== undefined ? tr.turns[matchedTurn] : undefined
     if (!sendMark || matchedTurn === undefined || !t || t.startedAt <= sendMark.at) return tr.turns
-    return { ...tr.turns, [matchedTurn]: { ...t, startedAt: sendMark.at } }
+    const clampActiveSince = t.endedAt === undefined
+      && !t.monitoring
+      && (t.workedMs ?? 0) === 0
+      && t.activeSince !== undefined
+      && t.activeSince > sendMark.at
+    return {
+      ...tr.turns,
+      [matchedTurn]: {
+        ...t,
+        startedAt: sendMark.at,
+        ...(clampActiveSince ? { activeSince: sendMark.at } : {}),
+      },
+    }
   }, [tr.turns, sendMark, matchedTurn])
   const sendTurn = sendMark && matchedTurn !== undefined ? tr.turns[matchedTurn] : undefined
   const workDone = sendTurn?.endedAt !== undefined
@@ -4535,14 +6126,16 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   const lastNode = tr.nodes.at(-1)
   const awaitingStart = liveOn && !running && !offline && !showPendingHeader && lastNode?.k === 'user' && lastNode.from === 'you'
     && !tr.nodes.some((n) => n.k === 'assistant' || n.k === 'tool' || n.k === 'thought' || n.k === 'plan')
+  const isArchived = session.state === 'archived'
+  const activePage = useActivePage()
   const roReason = !isBotAgent && cli && offline ? t('cx.ro.offline', { name: agent.name }) : ''
-  const showOfflineDock = Boolean(!awaitingChiefModel && roReason && !running)
-  const showChiefModelDock = Boolean(awaitingChiefModel && viewNodes.length > 0 && !running)
+  const showOfflineDock = Boolean(!isArchived && !awaitingChiefModel && roReason && !running)
+  const showChiefModelDock = Boolean(!isArchived && awaitingChiefModel && viewNodes.length > 0 && !running)
   const notes = [
-    awaitingChiefModel ? t('chat.chief.needModelDock') : !online ? t('chat.netOffline', { name: agent.name }) : (offline && !showOfflineDock) ? t(liveOn ? 'live.chat.offline' : 'chat.offlineQueue', { name: agent.name }) : extBusy ? t('chat.runningQueue') : awaitingStart ? t('chat.waitingStart', { name: agent.name }) : '',
+    isArchived ? t('chat.archived.banner') : awaitingChiefModel ? t('chat.chief.needModelDock') : !online ? t('chat.netOffline', { name: agent.name }) : (offline && !showOfflineDock) ? t(liveOn ? 'live.chat.offline' : 'chat.offlineQueue', { name: agent.name }) : extBusy ? t('chat.runningQueue') : awaitingStart ? t('chat.waitingStart', { name: agent.name }) : '',
   ].filter(Boolean)
-  const sendDisabled = !online || showOfflineDock || awaitingChiefModel
-  const sendDisabledReason = awaitingChiefModel ? t('chat.chief.needModelComposer') : !online ? t('chat.netOffline', { name: agent.name }) : (showOfflineDock ? roReason : undefined)
+  const sendDisabled = isArchived || !online || showOfflineDock || awaitingChiefModel
+  const sendDisabledReason = isArchived ? t('chat.archived.readonlyHint') : awaitingChiefModel ? t('chat.chief.needModelComposer') : !online ? t('chat.netOffline', { name: agent.name }) : (showOfflineDock ? roReason : undefined)
   const liveUi = (rid: string) => dockUi(t, ls.answers.stateOf(rid), () => { void ls.answers.recheck(rid) })
   // ONE pending queue for the session: fold-order requests (question, approval, unknown) merged with the
   // late-join snapshot (`pendingRequestDetails`) and de-duplicated by request id. Agent kind never branches here.
@@ -4592,6 +6185,29 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     if (!onStatusChange) return
     onStatusChange(pending.length > 0 ? 'waiting_user' : isBusy ? 'running' : 'idle', liveWorkingMode)
   }, [onStatusChange, pending.length, isBusy, liveWorkingMode])
+  const [liveBotReg, setLiveBotReg] = useState<BotRegistryRecordView | null>(null)
+  const [botExecModalOpen, setBotExecModalOpen] = useState(false)
+  const liveBotRegistryId = isBotAgent ? (agent.kind === 'super' ? 'chief' : mcpWireAgentId(agent)) : null
+  const refreshBotRegistryDetail = useCallback(async () => {
+    if (!liveOn || !liveBotRegistryId) {
+      setLiveBotReg(null)
+      return
+    }
+    try {
+      const res = await getBotRegistryDetail(liveBotRegistryId)
+      setLiveBotReg(res.bot ?? null)
+    } catch { /* older hub or non-registry bot */ }
+  }, [liveOn, liveBotRegistryId])
+  useEffect(() => {
+    void refreshBotRegistryDetail()
+    if (!liveOn || !liveBotRegistryId) return
+    return clientStream().subscribeBots((ev) => {
+      if (ev.botId === liveBotRegistryId) {
+        void refreshBotRegistryDetail()
+      }
+    })
+  }, [liveOn, liveBotRegistryId, refreshBotRegistryDetail])
+
   // Phone: the decision starts folded into a banner (tap → bottom sheet); desktop starts expanded in the composer seat.
   const folded = decisionHead !== undefined && (phone ? foldedDecision !== 'open:' + decisionHead : foldedDecision === decisionHead)
 
@@ -4613,9 +6229,13 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         // Paint the bubble + "working" header now; the mark lives until the created turn ends, so the
         // indicator and its timer never blank/restart across engine boot, message echo and first tool call.
         const priorTurns = new Set<number>()
-        for (const k of Object.keys(tr.turns)) {
+        const priorTurnStarts = new Map<number, number>()
+        for (const [k, meta] of Object.entries(tr.turns)) {
           const num = Number(k)
-          if (Number.isFinite(num)) priorTurns.add(num)
+          if (Number.isFinite(num)) {
+            priorTurns.add(num)
+            priorTurnStarts.set(num, meta.startedAt)
+          }
         }
         setSendMark({
           text: body,
@@ -4624,6 +6244,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
           inputId,
           turnBase: lastTurnNumber + 1,
           priorTurns,
+          priorTurnStarts,
           anchorNodeId: viewNodes.at(-1)?.id ?? null,
         })
       }
@@ -4647,6 +6268,9 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         .catch((e) => {
           restoreDraftOnFail()
           if (markOptimistic) setSendMark((cur) => (cur?.at === sentAt ? undefined : cur))
+          if (isApiError(e) && e.code === 'E_BOT_CIRCUIT_OPEN') {
+            void refreshBotRegistryDetail()
+          }
           toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
         })
       return
@@ -4848,44 +6472,92 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   const handleLoadOlder = useCallback(() => { void ls.loadOlder() }, [ls.loadOlder])
   const effectiveCwd = botProject?.rootPath || effectiveMeta?.cwd || session.cwd
   const hasFileSidebar = inspector.wide && !phone
-  const hasBrowserSidebar = hasFileSidebar && browserAvailable()
+  const hasWorkbenchSidebar = hasFileSidebar || (Boolean(inspector.drawerMode) && !phone)
+  const hasBrowserSidebar = inspector.wide && !phone && browserAvailable()
   const [modalFileOpen, setModalFileOpenState] = useState<boolean>(() =>
-    !hasFileSidebar && readSessionInspectorUi(inspector.cacheKey).mobileFileOpen === true,
+    !hasWorkbenchSidebar && readSessionInspectorUi(inspector.cacheKey).mobileFileOpen === true,
   )
   const setModalFileOpen = useCallback((next: boolean) => {
     setModalFileOpenState(next)
     patchSessionInspectorUi(inspector.cacheKey, { mobileFileOpen: next })
   }, [inspector.cacheKey])
   useEffect(() => {
-    if (hasFileSidebar) {
+    if (hasWorkbenchSidebar) {
       setModalFileOpenState(false)
       return
     }
     setModalFileOpenState(readSessionInspectorUi(inspector.cacheKey).mobileFileOpen === true)
-  }, [sid, hasFileSidebar, inspector.cacheKey])
+  }, [sid, hasWorkbenchSidebar, inspector.cacheKey])
   useEffect(() => {
     if (modalFileOpen && inspector.files.length === 0) setModalFileOpenState(false)
   }, [modalFileOpen, inspector.files.length])
+  const [phoneFilesOpen, setPhoneFilesOpen] = useState(false)
+  const [phoneFilesTab, setPhoneFilesTab] = useState<PhoneFilesDrawerTab>('files')
   const lastPhoneOpenFilesSeqRef = useRef(phoneOpenFilesSeq)
   useEffect(() => {
     if (phoneOpenFilesSeq <= lastPhoneOpenFilesSeqRef.current) return
     lastPhoneOpenFilesSeqRef.current = phoneOpenFilesSeq
+    if (phone) {
+      setPhoneFilesTab('files')
+      setPhoneFilesOpen(true)
+      return
+    }
     if (inspector.files.length === 0) return
     if (!inspector.activePath) {
       inspector.setActiveFile(openFileKey(inspector.files[inspector.files.length - 1]!))
     }
     setModalFileOpen(true)
-  }, [phoneOpenFilesSeq, inspector, setModalFileOpen])
+  }, [phoneOpenFilesSeq, phone, inspector, setModalFileOpen])
   useEffect(() => {
     onPhoneFilesChange?.(sid, inspector.files.length)
   }, [onPhoneFilesChange, sid, inspector.files.length])
   const handleOpenChatFile = useCallback((req: FileOpenRequest) => {
     inspector.openFile(req)
-    if (!hasFileSidebar) setModalFileOpen(true)
-  }, [inspector.openFile, hasFileSidebar, setModalFileOpen])
-  const modalActiveFile = !hasFileSidebar && modalFileOpen && inspector.activePath
+    if (phone) {
+      setPhoneFilesTab('files')
+      setPhoneFilesOpen(true)
+    } else if (!hasWorkbenchSidebar) {
+      setModalFileOpen(true)
+    }
+  }, [inspector.openFile, phone, hasWorkbenchSidebar, setModalFileOpen])
+  const handleOpenChatDiff = useCallback((path?: string) => {
+    inspector.openDiff(path)
+    if (phone) {
+      setPhoneFilesTab('changes')
+      setPhoneFilesOpen(true)
+    }
+  }, [inspector.openDiff, phone])
+  const modalActiveFile = !hasWorkbenchSidebar && modalFileOpen && inspector.activePath
     ? inspector.files.find((f) => openFileKey(f) === inspector.activePath)
     : undefined
+  // Batch 4 G2.3: Global shortcuts in Conversation even while Inspector is closed:
+  // Cmd/Ctrl+Shift+B toggles right workbench (docked or <1100px drawer), Ctrl+` opens Terminal directly.
+  useEffect(() => {
+    if (!activePage || phone) return
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      if (document.querySelector('[role=dialog]')) return
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') {
+        if (target?.closest('.xterm')) return
+        e.preventDefault()
+        inspector.togglePanel()
+        return
+      }
+      if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === '`') {
+        if (target?.closest('input,textarea,[contenteditable=true]')) return
+        e.preventDefault()
+        inspector.openTerminal()
+      }
+    }
+    const onToggleInspector = () => inspector.togglePanel()
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('anywhereai:toggle-inspector', onToggleInspector)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('anywhereai:toggle-inspector', onToggleInspector)
+    }
+  }, [activePage, phone, inspector])
+
   const acceptanceCtx = useMemo(
     () => ({
       sessionId: sid,
@@ -4953,6 +6625,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       onOpenProjectSessions,
       onNewProjectSession,
       onOpenProjectSettings,
+      onEditBot,
     }),
     [
       agent,
@@ -4982,13 +6655,43 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       onOpenProjectSessions,
       onNewProjectSession,
       onOpenProjectSettings,
+      onEditBot,
     ],
   )
   const showDesktopBotPill = !phone && (isBotAgent || Boolean(botProject))
   const [narrowBotInfoOpen, setNarrowBotInfoOpen] = useState(false)
   useEffect(() => {
     setNarrowBotInfoOpen(false)
+    setBotExecModalOpen(false)
   }, [sid])
+  const lastOpenInfoSeqRef = useRef(0)
+  useEffect(() => {
+    if (!openInfoSeq || openInfoSeq <= lastOpenInfoSeqRef.current) return
+    lastOpenInfoSeqRef.current = openInfoSeq
+    if (inspector.wide) {
+      if (inspector.openInfo) inspector.openInfo()
+      else if (!inspector.visible) inspector.togglePanel()
+    } else {
+      setNarrowBotInfoOpen(true)
+    }
+  }, [openInfoSeq, inspector])
+  // CHAT-08: Esc stops active generation when no modal/menu/popover/decision card is open.
+  const stopRef = useRef(stop)
+  stopRef.current = stop
+  useEffect(() => {
+    if (!activePage || !foregroundBusy || isArchived) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || isImeEvent(e)) return
+      if (pending.length > 0 && !folded) return
+      if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], .ctx-menu, .cx-slash-menu, .cx-mention-menu, .cmdk-panel')) return
+      const target = e.target as HTMLElement | null
+      if (target instanceof Element && target.closest('.xterm')) return
+      e.preventDefault()
+      stopRef.current()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [activePage, foregroundBusy, isArchived, pending.length, folded])
   const infoDrawerActive = inspector.wide
     ? (inspector.visible && inspector.tab === 'info')
     : narrowBotInfoOpen
@@ -5030,8 +6733,18 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       {effectiveConn && effectiveConn !== 'live' && <ConnBadge state={effectiveConn} lastLiveAt={liveLastLiveAt ?? undefined} onRetry={() => ls.retry()} />}
     </WindowBarContent>
     <WindowBarContent slot="panel">
-      {inspector.wide && <IconButton className="strip-action" size={18} icon={PanelRight} label={t('insp.toggle')}
-        aria-expanded={inspector.visible} aria-pressed={inspector.visible} onClick={inspector.togglePanel} />}
+      {(inspector.wide || inspector.drawerMode) && !phone && (
+        <IconButton
+          className="strip-action"
+          size={18}
+          icon={PanelRight}
+          label={t('insp.toggle')}
+          data-testid="inspector-toggle-btn"
+          aria-expanded={inspector.visible}
+          aria-pressed={inspector.visible}
+          onClick={inspector.togglePanel}
+        />
+      )}
     </WindowBarContent>
     <section
       className={cx('chat-conv', inspector.expanded && 'is-hidden-by-inspector')}
@@ -5039,6 +6752,18 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       aria-hidden={inspector.expanded || undefined}
       inert={inspector.expanded}
       aria-label={t('chat.conv.label', { name: isBotAgent ? agent.name : sessionTitle(session.title, t) })}
+      onDragOver={isArchived ? (e) => {
+        if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('Files')) {
+          e.preventDefault()
+          e.dataTransfer.dropEffect = 'none'
+        }
+      } : undefined}
+      onDrop={isArchived ? (e) => {
+        if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('Files')) {
+          e.preventDefault()
+          toast(t('chat.drop.archived'), { tone: 'danger' })
+        }
+      } : undefined}
     >
       {phone && effectiveConn && effectiveConn !== 'live' && effectiveConn !== 'connecting' && (
         <div className="ph-conn-strip">
@@ -5062,13 +6787,23 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
           onBackToProjectBot={onBackToProjectBot}
         />
       )}
-      <TodoStrip todos={todos} onOpenTodo={() => go('today')} />
+      <TodoStrip todos={todos} sessionId={sid} onOpenTodo={() => go('today', 'board')} go={go} />
+      {liveOn && isBotAgent && isBotCircuitOpen(liveBotReg) && (
+        <BotCircuitBreakerBanner
+          bot={liveBotReg}
+          onFallbackDone={(updated) => {
+            setLiveBotReg(updated)
+            onSessionsChanged()
+          }}
+          onOpenExecutors={() => setBotExecModalOpen(true)}
+        />
+      )}
       <Transcript nodes={viewNodes} turns={displayTurns} sessions={sessions} running={running} pendingSend={pendingForTranscript} pendingTurn={matchedTurn} chiefSession={isBotAgent} canResult={todos.length > 0} onResult={onResult} onForkMessage={onForkMessage} onReplyMessage={setReplyTo} go={go}
         projectEnv={projectTranscriptEnv}
         cwd={effectiveCwd}
         onOpenFile={handleOpenChatFile}
         onOpenSubagent={inspector.openSubagent}
-        onOpenDiff={inspector.openDiff}
+        onOpenDiff={handleOpenChatDiff}
         onOpenTerminal={inspector.openTerminal}
         onOpenUrl={hasBrowserSidebar ? inspector.openUrl : undefined}
         onOpenWorkSession={onOpenWorkSession}
@@ -5122,6 +6857,15 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         </div>
       ) : (
         <div className="chat-bottom-dock">
+          {isArchived && (
+            <div data-testid="chat-archived-dock">
+              <ReadOnlyDock
+                reason={t('chat.archived.banner')}
+                actionLabel={canUnarchive && onUnarchive ? t('chat.menu.unarchive') : undefined}
+                onAction={canUnarchive && onUnarchive ? onUnarchive : undefined}
+              />
+            </div>
+          )}
           {showChiefModelDock && (
             <div data-testid="chief-awaiting-model-dock">
               <ReadOnlyDock reason={t('chat.chief.needModelDock')} actionLabel={t('chat.chief.needModelCta')} onAction={handleChiefModelSetup} />
@@ -5136,8 +6880,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
             onEdit={editQueuedItem}
             onRemove={removeQueuedItem}
             onSteer={steerQueuedItem} />
-          {starterPromptsEl}
-          {composer}
+          {!isArchived && <>{starterPromptsEl}{composer}</>}
         </div>
       )}
       <Overlay open={renameOpen} onClose={() => setRenameOpen(false)} title={t('chat.rename.title')}>
@@ -5157,27 +6900,56 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       >
         <BotInfoTab ctx={botInfoCtx} go={go} />
       </Overlay>
-      <Overlay
-        open={modalActiveFile !== undefined}
-        onClose={() => setModalFileOpen(false)}
-        title={modalActiveFile ? (modalActiveFile.title?.trim() || baseName(modalActiveFile.path)) : ''}
-        wide
-      >
-        {modalActiveFile && (
-          <div className="orca-modal-preview" data-testid="chat-mobile-file-preview">
-            <OrcaFilePreviewPane store={inspector} file={modalActiveFile} hideBack />
-          </div>
-        )}
-      </Overlay>
+      {liveOn && liveBotRegistryId && (
+        <BotExecutorModal
+          open={botExecModalOpen}
+          botId={liveBotRegistryId}
+          botName={agent.name}
+          onClose={() => setBotExecModalOpen(false)}
+          onUpdated={(updated) => {
+            setLiveBotReg(updated)
+            onSessionsChanged()
+          }}
+        />
+      )}
+      {phone ? (
+        <PhoneFilesDrawer
+          open={phoneFilesOpen}
+          initialTab={phoneFilesTab}
+          store={inspector}
+          sessionId={sid}
+          cwd={effectiveCwd}
+          onClose={() => setPhoneFilesOpen(false)}
+        />
+      ) : (
+        <Overlay
+          open={modalActiveFile !== undefined}
+          onClose={() => setModalFileOpen(false)}
+          title={modalActiveFile ? (modalActiveFile.title?.trim() || baseName(modalActiveFile.path)) : ''}
+          wide
+        >
+          {modalActiveFile && (
+            <div className="orca-modal-preview" data-testid="chat-mobile-file-preview">
+              <OrcaFilePreviewPane store={inspector} file={modalActiveFile} hideBack />
+            </div>
+          )}
+        </Overlay>
+      )}
     </section>
-    {inspector.visible && !inspector.expanded && onResizeInspector && <div className="chat-resizer" role="separator" aria-orientation="vertical" aria-label={t('chat.resize.inspector')} onPointerDown={onResizeInspector} />}
-    {inspector.wide && !phone && (
+    {inspector.wide && inspector.visible && !inspector.expanded && onResizeInspector && <div className="chat-resizer" role="separator" aria-orientation="vertical" aria-label={t('chat.resize.inspector')} onPointerDown={onResizeInspector} />}
+    {inspector.drawerMode && inspector.visible && !phone && (
+      <div className="orca-drawer-scrim" data-testid="inspector-drawer-scrim" onClick={inspector.closePanel} />
+    )}
+    {(inspector.wide || inspector.drawerMode) && !phone && (
       <Inspector
         store={inspector}
+        drawerMode={Boolean(inspector.drawerMode)}
         sessionId={sid}
         terminalSessionId={botProject ? projectFileSessionId : sid}
         sessionEngineRef={botProject ? undefined : (effectiveMeta?.engineRef ?? session.engineRef)}
         agentId={session.agentId}
+        agentName={agent.name}
+        agentResumeCommand={agent.resumeCommand}
         deviceId={botProject ? (botProject.deviceId || agent.deviceId || undefined) : (agent.deviceId ?? undefined)}
         cwd={effectiveCwd}
         events={events ?? []}

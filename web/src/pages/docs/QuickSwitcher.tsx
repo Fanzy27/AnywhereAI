@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Pin } from 'lucide-react'
 import { AiMark, Plus, Search } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
-import { cx } from '../../ui'
+import { createImeGuard, cx } from '../../ui'
 import { isoAgo, typeIcon } from './parts'
 import { scoreQuickSwitchDoc, type QuickSwitchItem } from './docsWorkspaceState'
 
@@ -23,17 +23,29 @@ export function QuickSwitcher({
 }) {
   const t = useT()
   const lang = useLang()
+  const listId = useId()
   const [query, setQuery] = useState('')
   const [activeIdx, setActiveIdx] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
+  const optionRefs = useRef<(HTMLButtonElement | null)[]>([])
+  const prevFocusRef = useRef<HTMLElement | null>(null)
+  const imeGuardRef = useRef(createImeGuard())
 
   useEffect(() => {
     if (!open) return
+    prevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    imeGuardRef.current.reset()
     setQuery('')
     setActiveIdx(0)
     const id = window.requestAnimationFrame(() => inputRef.current?.focus())
-    return () => window.cancelAnimationFrame(id)
-  }, [open])
+    const onHashChange = () => onClose()
+    window.addEventListener('hashchange', onHashChange)
+    return () => {
+      window.cancelAnimationFrame(id)
+      window.removeEventListener('hashchange', onHashChange)
+      prevFocusRef.current?.focus?.()
+    }
+  }, [open, onClose])
 
   const ranked = useMemo(() => {
     const scored: { item: QuickSwitchItem; score: number }[] = []
@@ -53,6 +65,11 @@ export function QuickSwitcher({
   useEffect(() => {
     setActiveIdx(0)
   }, [query])
+
+  useEffect(() => {
+    if (!open || totalCount === 0) return
+    optionRefs.current[activeIdx]?.scrollIntoView({ block: 'nearest' })
+  }, [open, activeIdx, totalCount])
 
   if (!open) return null
 
@@ -87,12 +104,18 @@ export function QuickSwitcher({
             ref={inputRef}
             type="text"
             className="docs-qs-input"
+            role="combobox"
+            aria-expanded="true"
+            aria-controls={listId}
+            aria-activedescendant={totalCount > 0 ? `${listId}-opt-${activeIdx}` : undefined}
             value={query}
             placeholder={t('docs.qs.ph')}
             aria-label={t('docs.qs.title')}
             onChange={(e) => setQuery(e.target.value)}
+            onCompositionStart={(e) => imeGuardRef.current.onCompositionStart(e.currentTarget)}
+            onCompositionEnd={() => imeGuardRef.current.onCompositionEnd()}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return
+              if (imeGuardRef.current.shouldIgnore(e)) return
               if (e.key === 'Escape') { e.preventDefault(); onClose(); return }
               if (e.key === 'ArrowDown' && totalCount > 0) {
                 e.preventDefault()
@@ -113,13 +136,15 @@ export function QuickSwitcher({
           <kbd className="docs-qs-kbd">ESC</kbd>
         </div>
 
-        <div className="docs-qs-list" role="listbox" aria-label={t('docs.qs.title')}>
+        <div id={listId} className="docs-qs-list" role="listbox" aria-label={t('docs.qs.title')}>
           {ranked.map((item, idx) => {
             const Ic = typeIcon(item.type)
             const active = idx === activeIdx
             return (
               <button
                 key={item.path}
+                id={`${listId}-opt-${idx}`}
+                ref={(el) => { optionRefs.current[idx] = el }}
                 type="button"
                 role="option"
                 aria-selected={active}
@@ -145,6 +170,8 @@ export function QuickSwitcher({
 
           {showCreate && (
             <button
+              id={`${listId}-opt-${ranked.length}`}
+              ref={(el) => { optionRefs.current[ranked.length] = el }}
               type="button"
               role="option"
               aria-selected={activeIdx === ranked.length}

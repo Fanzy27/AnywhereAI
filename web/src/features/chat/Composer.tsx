@@ -1,5 +1,6 @@
 /** Composer: draft that survives reload, attachments (picker / paste / drop), slash commands, per-session model/effort/permission, queue-while-busy. */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import {
   Activity,
   Code2,
@@ -9,6 +10,7 @@ import {
   Gauge,
   LayoutList,
   Minimize2,
+  Paperclip,
   Pencil,
   Plug,
   Puzzle,
@@ -19,9 +21,11 @@ import {
   SquarePen,
   Stethoscope,
   Terminal,
+  Zap,
 } from 'lucide-react'
 import { Plus, ArrowUp, Check, ChevronDown, X, FileText, Mic } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
+import { adaptShortcutText } from '../../lib/platform'
 import { nativePlatform } from '../../lib/native'
 import { useBreakpoint, useMedia } from '../../lib/router'
 import { useStore } from '../../lib/store'
@@ -224,7 +228,7 @@ export function reconcileComposerDraft(input: {
   return { nextText: propText, nextPrevPropText: propText, nextPendingFlushed: [], externalSync: true }
 }
 
-export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, monitoring = false, canCompact, disabled, disabledReason, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand, hidePhoneOptions = false, openOptionsSeq = 0, botMinimal = false, botMinimalHint, botPlusMenu }: {
+export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, monitoring = false, canSteer = false, canCompact, disabled, disabledReason, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand, hidePhoneOptions = false, openOptionsSeq = 0, botMinimal = false, botMinimalHint, botPlusMenu }: {
   name: string; agentLabel?: string; cli: boolean; engineId?: string; sessionId?: string; liveUpload?: boolean; draft: Draft; onDraft: (d: Draft) => void
   prefs: SessionPrefs; onPrefs: (p: Partial<SessionPrefs>) => void
   busy: boolean; monitoring?: boolean; canSteer?: boolean; canCompact?: boolean; disabled: boolean; disabledReason?: string; notes: string[]
@@ -1071,9 +1075,11 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     if (attachUnavailable) { toast(attachReason ?? t('cx.att.unavailableOffline'), { tone: 'danger' }); return }
     void addFiles(files)
   }
+  const [dropPaneEl, setDropPaneEl] = useState<HTMLElement | null>(null)
   // Allow dropping images/files anywhere over the active conversation or draft pane (not just the compact input strip).
   useEffect(() => {
     const pane = composerRef.current?.closest('.chat-conv, .chat-draft') as HTMLElement | null
+    setDropPaneEl(pane)
     if (!pane) return
     const ignoreTarget = (target: EventTarget | null) =>
       target instanceof Element && Boolean(target.closest('.chat-composer, [role="dialog"], .modal, .sheet'))
@@ -1182,10 +1188,17 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       toast(disabledReason || notes[0] || t('live.conn.offline.hint'))
       return
     }
-    if (hasUploading || hasUploadError || hasUnreadyAttachment) return
+    if (hasUploading || hasUploadError || hasUnreadyAttachment) {
+      toast(hasUploadError ? t('cx.att.uploadFailed') : t('common.loading'))
+      return
+    }
     releaseSentAttachments(attachments)
     if (busy) {
-      onSend(v, attachments, 'after_turn', { mode: 'queue' })
+      if (when === 'interrupt' && canSteer) {
+        onSend(v, attachments, 'interrupt', { mode: 'interrupt' })
+      } else {
+        onSend(v, attachments, 'after_turn', { mode: 'queue' })
+      }
     } else {
       onSend(v, attachments, when)
     }
@@ -1460,6 +1473,12 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             }
             if (e.key === 'Backspace' && quote && text === '' && e.currentTarget.selectionStart === 0 && e.currentTarget.selectionEnd === 0) { e.preventDefault(); quote.onClear(); return }
             if (e.key === 'Escape' && slash.length) { set({ text: '' }); return }
+            // CHAT-08: When running and agent supports steer, Alt+Enter (or Cmd/Ctrl+Enter in single-Enter mode) steers immediately.
+            if (busy && canSteer && e.key === 'Enter' && !e.shiftKey && (e.altKey || (!newlineOnEnter && (e.metaKey || e.ctrlKey)))) {
+              e.preventDefault()
+              submit('interrupt')
+              return
+            }
             if (shouldSubmitOnEnterKey({
               key: e.key,
               shiftKey: e.shiftKey,
@@ -1689,6 +1708,11 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
                     <span><Square size={13} fill="currentColor" aria-hidden /></span>
                   </button>
                 )}
+                {busy && canSteer && canSend && (
+                  <button type="button" className="ph-send is-steer" data-testid="composer-steer-btn" aria-label={t('cx.steer.now')} title={t('cx.steer.nowHint')} onClick={() => submit('interrupt')}>
+                    <span><Zap size={15} strokeWidth={2.2} aria-hidden /></span>
+                  </button>
+                )}
                 <button type="button" className="ph-send" aria-label={busy ? t('cx.queue.add') : t('chat.send')} title={busy ? t('cx.queue.addHint') : t('chat.send')} disabled={!canSend && !slash.length} onClick={() => submit()}>
                   <span><ArrowUp size={18} strokeWidth={2.4} aria-hidden /></span>
                 </button>
@@ -1851,10 +1875,33 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             disabled={disabled}
           />
           {(busy || monitoring) && <IconButton className="chat-submit is-stop" icon={Square} label={t('chat.stop')} onClick={onStop} />}
+          {busy && canSteer && canSend && (
+            <button
+              type="button"
+              className="cx-steer-now-btn"
+              data-testid="composer-steer-btn"
+              title={adaptShortcutText(t('cx.steer.nowHint'))}
+              aria-label={t('cx.steer.now')}
+              onClick={() => submit('interrupt')}
+            >
+              <Zap size={12} strokeWidth={2.1} aria-hidden />
+              <span>{t('cx.steer.now')}</span>
+            </button>
+          )}
           {(!busy || canSend || slash.length > 0) && <IconButton className={cx('chat-submit', canSend && 'is-ready')} icon={ArrowUp} label={busy ? t('cx.queue.add') : t('chat.send')} disabled={!canSend && !slash.length} onClick={() => submit()} title={busy ? t('cx.queue.addHint') : t('chat.enterHint')} />}
         </div>
       </div>
       {confirm}
+      {drag && !attachUnavailable && dropPaneEl && createPortal(
+        <div className="chat-pane-drop-overlay" data-testid="chat-pane-drop-overlay" aria-hidden="true">
+          <div className="chat-pane-drop-card">
+            <Paperclip size={26} strokeWidth={1.75} aria-hidden />
+            <strong>{t('chat.drop.title')}</strong>
+            <span>{t('chat.drop.sub')}</span>
+          </div>
+        </div>,
+        dropPaneEl,
+      )}
     </div>
   )
 }

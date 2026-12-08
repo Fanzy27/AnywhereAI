@@ -87,6 +87,8 @@ export interface TopBarNotificationsProps {
   floatingOnly?: boolean
   /** Suppress only the auto-popping arrival card (e.g., while OS menu bar alerts are active) while keeping the bell and popover usable. */
   suppressArrival?: boolean
+  /** Optional extra className for the trigger button. */
+  className?: string
 }
 
 export function TopBarNotifications({
@@ -96,6 +98,7 @@ export function TopBarNotifications({
   externalOverlayOpen = false,
   floatingOnly = false,
   suppressArrival = false,
+  className,
 }: TopBarNotificationsProps) {
   const t = useT()
   const lang = useLang()
@@ -201,7 +204,7 @@ export function TopBarNotifications({
       const next = !prev
       if (next) {
         dismissArrival()
-        setFilter('unread')
+        setFilter(unreadCount > 0 ? 'unread' : 'all')
         if (live) refresh()
       }
       return next
@@ -244,6 +247,7 @@ export function TopBarNotifications({
           unreadCount > 0 && 'has-unread',
           pulsing && 'is-pulsing',
           open && 'is-open',
+          className,
         )}
         onClick={toggleOpen}
         aria-label={triggerLabel}

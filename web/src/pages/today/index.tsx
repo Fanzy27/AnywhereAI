@@ -15,6 +15,7 @@
  */
 import './today.css'
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { SlidersHorizontal } from 'lucide-react'
 import { ChevronRight as ChevronRightIc, House, Search } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { useStore } from '../../lib/store'
@@ -30,9 +31,13 @@ import { takeLegacyLayout } from '../../lib/workbench'
 import { WORKBENCH_PATH, WORKBENCH_MOBILE_PATH, defaultMobileWorkbenchText, defaultWorkbenchText, extractSection, parseWorkbench, serializeWorkbench, soleWidget } from '../../lib/workbenchDoc'
 import { getPrefs, setPrefs, usePrefs, type TodayDesktopView } from '../settings/prefs'
 import { WidgetSchedule, WidgetTodos } from '../../widgets'
-import { IconButton, cx } from '../../ui'
+import { IconButton, Overlay, cx } from '../../ui'
 import { HomeCardView, useDocLookup, useHomeCtx } from './Cards'
+import { ShellNotificationBell } from '../../shell/ShellNotificationContext'
+import { HomeLayoutEditor } from './HomeLayoutEditor'
 import { StarterChecklist } from './StarterChecklist'
+import { TodoBoard } from './TodoBoard'
+import type { TodoBoardStatusFilter } from './todoBoardModel'
 import { HOME_CAPS, buildWeekStrip, classifyHomeCards, resolveInitialDesktopTodayView, type WeekStripDay } from './todayModel'
 
 const EmbeddedCalendar = lazy(() => import('../calendar'))
@@ -97,6 +102,10 @@ function TodayPageInner({ param, go }: PageProps) {
   const [calendarParam, setCalendarParam] = useState<string | undefined>(() =>
     param?.startsWith('calendar/') ? param.slice('calendar/'.length) : undefined,
   )
+  const [boardInitialStatus, setBoardInitialStatus] = useState<TodoBoardStatusFilter | undefined>(() =>
+    param === 'board/done' ? 'done' : undefined,
+  )
+  const [customizeOpen, setCustomizeOpen] = useState(false)
   const [todoFilter, setTodoFilter] = useState<'all' | 'week'>('all')
   const setDesktopView = useCallback((next: DesktopTodayView) => {
     setDesktopViewState(next)
@@ -111,12 +120,23 @@ function TodayPageInner({ param, go }: PageProps) {
     } else if (param?.startsWith('calendar/')) {
       setDesktopView('calendar')
       setCalendarParam(param.slice('calendar/'.length))
+    } else if (param === 'board') {
+      setDesktopView('board')
+      setBoardInitialStatus(undefined)
+    } else if (param === 'board/done') {
+      setDesktopView('board')
+      setBoardInitialStatus('done')
     }
   }, [param, setDesktopView])
   const desktopGo = useCallback<PageProps['go']>((targetPage, targetParam, opts) => {
     if (targetPage === 'calendar') {
       setCalendarParam(targetParam)
       setDesktopView('calendar')
+      return
+    }
+    if (targetPage === 'today' && (targetParam === 'board' || targetParam === 'board/done')) {
+      setBoardInitialStatus(targetParam === 'board/done' ? 'done' : undefined)
+      setDesktopView('board')
       return
     }
     go(targetPage, targetParam, opts)
@@ -226,11 +246,18 @@ function TodayPageInner({ param, go }: PageProps) {
   const activeDesktopTab = classified.secondaryTabs.find((tab) => tab.key === desktopTabKey) ?? classified.secondaryTabs[0] ?? null
 
   const hasTodayCore = Boolean(classified.scheduleCard || classified.todosCard)
-  const [phoneSegKey, setPhoneSegKey] = useState<string>('today')
-  const effectivePhoneSeg = (phoneSegKey === 'today' && hasTodayCore)
-    ? 'today'
-    : (classified.secondaryTabs.find((tab) => tab.key === phoneSegKey)?.key
-      ?? (hasTodayCore ? 'today' : (classified.secondaryTabs[0]?.key ?? 'today')))
+  const [phoneSegKey, setPhoneSegKey] = useState<string>(() => (param === 'board' || param === 'board/done' ? 'board' : 'today'))
+  useEffect(() => {
+    if (phoneHome && (param === 'board' || param === 'board/done')) {
+      setPhoneSegKey('board')
+    }
+  }, [phoneHome, param])
+  const effectivePhoneSeg = phoneSegKey === 'board'
+    ? 'board'
+    : (phoneSegKey === 'today' && hasTodayCore)
+      ? 'today'
+      : (classified.secondaryTabs.find((tab) => tab.key === phoneSegKey)?.key
+        ?? (hasTodayCore ? 'today' : (classified.secondaryTabs[0]?.key ?? 'today')))
   const activePhoneTab = classified.secondaryTabs.find((tab) => tab.key === effectivePhoneSeg) ?? null
 
   const scheduleSettings = classified.scheduleCard ? soleWidget(classified.scheduleCard)?.settings : undefined
@@ -239,6 +266,7 @@ function TodayPageInner({ param, go }: PageProps) {
   const phoneSegments = useMemo(() => {
     const out: { key: string; label: string }[] = []
     if (hasTodayCore) out.push({ key: 'today', label: t('home.focus.today') })
+    out.push({ key: 'board', label: t('today.view.board') })
     for (const tab of classified.secondaryTabs) out.push({ key: tab.key, label: tab.label })
     return out
   }, [hasTodayCore, classified.secondaryTabs, t])
@@ -246,13 +274,21 @@ function TodayPageInner({ param, go }: PageProps) {
   // ---- Phone layout (Scheme C: iOS Segmented Control) ----
   if (phoneHome) {
     return (
-      <div className={cx('page', 'wb-page', 'wb-page-phone', `wb-density-${layout.density}`)}>
+      <div className={cx('page', 'wb-page', 'wb-page-phone', `wb-density-${layout.density}`, `wb-cards-${layout.cards}`, `wb-accent-${layout.accent}`)}>
         <header className="wb-head">
           <div className="wb-head-left">
             <h1 className="wb-title">{layout.showGreeting ? t(`today.greet.${greetKey}`) : t('today.home.title')}</h1>
             <p className="wb-date">{dateText}</p>
           </div>
           <div className="wb-head-right">
+            <ShellNotificationBell className="wb-search-btn" />
+            <IconButton
+              className="wb-search-btn"
+              icon={SlidersHorizontal}
+              label={t('home.customize.btn')}
+              size={18}
+              onClick={() => setCustomizeOpen(true)}
+            />
             <IconButton
               className="wb-search-btn"
               icon={Search}
@@ -374,6 +410,10 @@ function TodayPageInner({ param, go }: PageProps) {
                 />
               )}
             </>
+          ) : effectivePhoneSeg === 'board' ? (
+            <section className="wb-phone-board" aria-label={t('today.view.board')}>
+              <TodoBoard go={go} initialStatus={boardInitialStatus} compact />
+            </section>
           ) : activePhoneTab ? (
             <section className="wb-widget wb-phone-sec" aria-label={activePhoneTab.label}>
               <HomeCardView
@@ -387,47 +427,79 @@ function TodayPageInner({ param, go }: PageProps) {
             </section>
           ) : null}
         </main>
+        <Overlay open={customizeOpen} onClose={() => setCustomizeOpen(false)} title={t('home.customize.title')}>
+          <HomeLayoutEditor compact onOpenSource={() => { setCustomizeOpen(false); go('docs', WORKBENCH_PATH) }} />
+        </Overlay>
       </div>
     )
   }
 
-  // ---- Desktop / Tablet layout (Scheme B: Unified Zero-Jump Topbar + Two-Column Focus Workbench / Inline Calendar) ----
+  // ---- Desktop / Tablet layout (Scheme B: Unified Zero-Jump Topbar + Two-Column Focus Workbench / Todo Board / Inline Calendar) ----
   const viewSwitcher = (
-    <div
-      className="wb-view-seg"
-      role="tablist"
-      aria-label={t('today.view.switcher')}
-      data-testid="today-view-switcher"
-    >
-      <button
-        type="button"
-        role="tab"
-        aria-selected={desktopView === 'focus'}
-        data-testid="today-view-focus"
-        className={cx('wb-view-seg-btn', desktopView === 'focus' && 'active')}
-        onClick={() => {
-          setDesktopView('focus')
-          setCalendarParam(undefined)
-          if (param === 'calendar' || param?.startsWith('calendar/')) {
-            go('today', undefined, { replace: true })
-          }
-        }}
+    <div className="wb-desk-topbar-right">
+      <div
+        className="wb-view-seg"
+        role="tablist"
+        aria-label={t('today.view.switcher')}
+        data-testid="today-view-switcher"
       >
-        {t('today.view.focus')}
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={desktopView === 'calendar'}
-        data-testid="today-view-calendar"
-        className={cx('wb-view-seg-btn', desktopView === 'calendar' && 'active')}
-        onClick={() => {
-          setDesktopView('calendar')
-          setCalendarParam(undefined)
-        }}
-      >
-        {t('today.view.calendar')}
-      </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={desktopView === 'focus'}
+          data-testid="today-view-focus"
+          className={cx('wb-view-seg-btn', desktopView === 'focus' && 'active')}
+          onClick={() => {
+            setDesktopView('focus')
+            setCalendarParam(undefined)
+            setBoardInitialStatus(undefined)
+            if (param === 'calendar' || param?.startsWith('calendar/') || param === 'board' || param?.startsWith('board/')) {
+              go('today', undefined, { replace: true })
+            }
+          }}
+        >
+          {t('today.view.focus')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={desktopView === 'board'}
+          data-testid="today-view-board"
+          className={cx('wb-view-seg-btn', desktopView === 'board' && 'active')}
+          onClick={() => {
+            setDesktopView('board')
+            setCalendarParam(undefined)
+          }}
+        >
+          {t('today.view.board')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={desktopView === 'calendar'}
+          data-testid="today-view-calendar"
+          className={cx('wb-view-seg-btn', desktopView === 'calendar' && 'active')}
+          onClick={() => {
+            setDesktopView('calendar')
+            setCalendarParam(undefined)
+          }}
+        >
+          {t('today.view.calendar')}
+        </button>
+      </div>
+      {desktopView === 'focus' && (
+        <button
+          type="button"
+          className="wb-customize-btn"
+          onClick={() => setCustomizeOpen(true)}
+          title={t('home.customize.title')}
+          aria-label={t('home.customize.btn')}
+          data-testid="today-customize-btn"
+        >
+          <SlidersHorizontal size={14} aria-hidden />
+          <span>{t('home.customize.btn')}</span>
+        </button>
+      )}
     </div>
   )
 
@@ -436,8 +508,10 @@ function TodayPageInner({ param, go }: PageProps) {
       className={cx(
         'page-full',
         'wb-desk-shell',
-        desktopView === 'calendar' ? 'wb-page-cal' : 'wb-page-focus',
+        desktopView === 'calendar' ? 'wb-page-cal' : desktopView === 'board' ? 'wb-page-board' : 'wb-page-focus',
         `wb-density-${layout.density}`,
+        `wb-cards-${layout.cards}`,
+        `wb-accent-${layout.accent}`,
       )}
       data-today-view={desktopView}
     >
@@ -457,9 +531,16 @@ function TodayPageInner({ param, go }: PageProps) {
             <EmbeddedCalendar param={calendarParam} go={go} />
           </Suspense>
         </div>
+      ) : desktopView === 'board' ? (
+        <div className="wb-focus-scroll">
+          <div className="wb-board-shell">
+            <TodoBoard go={desktopGo} initialStatus={boardInitialStatus} />
+          </div>
+        </div>
       ) : (
         <div className="wb-focus-scroll">
           <div className="wb-focus-shell">
+            <StarterChecklist go={desktopGo} />
             {docError && (
               <div className="wb-banner" role="status">
                 <span>{t('home.doc.invalid', { line: docError.line, msg: t(`docs.err.${docError.code}.msg`, docError.params) })}</span>
@@ -620,12 +701,20 @@ function TodayPageInner({ param, go }: PageProps) {
                         {t('home.pulse.count', { n: weekEventsCount })}
                       </span>
                     </button>
-                    <div className="wb-pulse-row is-static">
+                    <button
+                      type="button"
+                      className="wb-pulse-row"
+                      data-testid="wb-pulse-done-btn"
+                      onClick={() => {
+                        setBoardInitialStatus('done')
+                        setDesktopView('board')
+                      }}
+                    >
                       <span className="wb-pulse-label">{t('home.pulse.done')}</span>
                       <span className={cx('wb-pulse-val', doneTodosCount > 0 && 'is-ok')}>
                         {t('home.pulse.count', { n: doneTodosCount })}
                       </span>
-                    </div>
+                    </button>
                   </div>
                 </section>
               </aside>
@@ -633,6 +722,9 @@ function TodayPageInner({ param, go }: PageProps) {
           </div>
         </div>
       )}
+      <Overlay open={customizeOpen} onClose={() => setCustomizeOpen(false)} title={t('home.customize.title')}>
+        <HomeLayoutEditor onOpenSource={() => { setCustomizeOpen(false); go('docs', WORKBENCH_PATH) }} />
+      </Overlay>
     </div>
   )
 }

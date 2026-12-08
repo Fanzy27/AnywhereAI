@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { BellRing, Cloud, Play } from 'lucide-react'
 import { Pencil, RefreshCw, Smartphone, Trash2 } from '../../ui/icons'
 import type { PageProps } from '../../App'
-import { Button, Card, Pill, SectionHeader, Segmented, SelectField, Switch, TimeField } from '../../ui'
+import { Button, Card, ConfirmDialog, Pill, SectionHeader, Segmented, SelectField, Switch, TimeField } from '../../ui'
 import { createImeGuard, isImeEvent } from '../../ui/ime'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -26,7 +26,8 @@ import {
 import { getHub, HubClient, useLiveMode } from '../../lib/api'
 import { pushLocalReminder } from '../../features/notifications/localReminderBus'
 import { relTime } from '../../lib/format'
-import { Advanced } from './shared'
+import { flashSaved } from './prefs'
+import { Advanced, Saved } from './shared'
 import {
   ACCEPTANCE_REPLY_TIMEOUT_DEFAULT_HOURS,
   ACCEPTANCE_REPLY_TIMEOUT_MAX_HOURS,
@@ -203,12 +204,28 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
   const [pushBusy, setPushBusy] = useState(false)
   const [pushTesting, setPushTesting] = useState(false)
   const [pushTestStatus, setPushTestStatus] = useState<string | null>(null)
+  const [pendingDelete, setPendingDelete] = useState<
+    | { kind: 'rule'; rule: ProactiveRule }
+    | { kind: 'watcher'; watcher: WatcherView }
+    | { kind: 'pushSub'; sub: PushSubscriptionView }
+    | null
+  >(null)
   const [notifPerm, setNotifPerm] = useState<NotificationPermission>(() => (typeof Notification !== 'undefined' ? Notification.permission : 'default'))
   const pushKindsDraftRef = useRef<Record<string, Record<string, boolean>>>({})
   const pushKindsInflightRef = useRef<Record<string, number>>({})
   const pushKindsChainRef = useRef<Promise<void>>(Promise.resolve())
   const numInputImeRef = useRef(createImeGuard())
   const [subTab, setSubTab] = useState<'general' | 'rules' | 'history'>('general')
+  const [pendingSubTab, setPendingSubTab] = useState<'general' | 'rules' | 'history' | null>(null)
+  const hasUnsavedRuleDraft = Boolean(editingRuleId || editingWatcherId || ruleName.trim() || ruleText.trim())
+  const requestSubTab = (next: 'general' | 'rules' | 'history') => {
+    if (next === subTab) return
+    if (subTab === 'rules' && hasUnsavedRuleDraft) {
+      setPendingSubTab(next)
+      return
+    }
+    setSubTab(next)
+  }
 
   const wakeKindLabel = (kind: string) => {
     const key = `settings.notif.wake.kind.${kind}`
@@ -318,11 +335,12 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
     setReplyTimeoutDraft(String(clampAcceptanceReplyTimeoutHours(pro.acceptanceReplyTimeoutHours)))
   }, [pro])
 
-  const patchPro = async (patch: Record<string, unknown>) => {
+  const patchPro = async (patch: Record<string, unknown>, savedId?: string) => {
     if (!pro) return
     try {
       const r = await new HubClient({ hub: () => getHub() ?? null }).request<{ settings: ProactivitySettingsView | null }>('PATCH', '/api/v1/proactivity', { body: patch })
       setPro(r.settings)
+      if (savedId) flashSaved(savedId)
     } catch { toast(t('settings.notif.pro.failed'), { tone: 'danger' }) }
   }
 
@@ -336,7 +354,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
     timezone?: string
     categories?: Partial<Record<QuietCategory, boolean>>
     onEnd?: QuietEndAction
-  }) => patchPro(buildQuietPatch(patch))
+  }, savedId = 'notif-quiet') => patchPro(buildQuietPatch(patch), savedId)
 
   const commitMaxWakes = () => {
     if (!pro) return
@@ -345,7 +363,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
     const n = Math.min(500, Math.max(0, Math.round(Number(trimmed))))
     if (!Number.isFinite(n)) { setMaxDraft(String(pro.maxWakesPerDay)); return }
     setMaxDraft(String(n))
-    if (n !== pro.maxWakesPerDay) void patchPro({ maxWakesPerDay: n })
+    if (n !== pro.maxWakesPerDay) void patchPro({ maxWakesPerDay: n }, 'notif-max')
   }
 
   const commitLeadMin = () => {
@@ -356,7 +374,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
     const n = Math.min(10080, Math.max(1, Math.round(Number(trimmed))))
     if (!Number.isFinite(n)) { setLeadDraft(String(cur)); return }
     setLeadDraft(String(n))
-    if (n !== cur) void patchPro({ kinds: { ...pro.kinds, calendar_soon: { ...pro.kinds['calendar_soon'], leadMin: n } } })
+    if (n !== cur) void patchPro({ kinds: { ...pro.kinds, calendar_soon: { ...pro.kinds['calendar_soon'], leadMin: n } } }, 'notif-lead')
   }
 
   const saveReplyTimeoutHours = async (hours: number) => {
@@ -365,8 +383,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
     const next = clampAcceptanceReplyTimeoutHours(hours, cur)
     setReplyTimeoutDraft(String(next))
     if (next === cur) return
-    await patchPro({ acceptanceReplyTimeoutHours: next })
-    toast(t('settings.notif.pro.replyTimeoutSaved', { n: next }), { tone: 'ok' })
+    await patchPro({ acceptanceReplyTimeoutHours: next }, 'notif-reply-timeout')
   }
 
   const commitReplyTimeout = () => {
@@ -446,7 +463,41 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
   }
 
   const removeRule = async (r: ProactiveRule) => {
-    try { await new HubClient({ hub: () => getHub() ?? null }).request('DELETE', `/api/v1/proactive/rules/${r.id}`); loadRules() }
+    const snapshot = {
+      name: r.name,
+      enabled: r.enabled,
+      triggerKind: r.triggerKind,
+      condition: r.condition,
+      action: r.action,
+    }
+    try {
+      await new HubClient({ hub: () => getHub() ?? null }).request('DELETE', `/api/v1/proactive/rules/${r.id}`)
+      loadRules()
+      toast(t('settings.notif.rules.deleted', { name: r.name }), {
+        undo: () => {
+          void (async () => {
+            try {
+              const client = new HubClient({ hub: () => getHub() ?? null })
+              const created = await client.request<{ rule?: { id?: string } }>('POST', '/api/v1/proactive/rules', {
+                body: {
+                  name: snapshot.name,
+                  triggerKind: snapshot.triggerKind,
+                  condition: snapshot.condition,
+                  ...(snapshot.action ? { action: snapshot.action } : {}),
+                },
+              })
+              if (!snapshot.enabled && created?.rule?.id) {
+                await client.request('PATCH', `/api/v1/proactive/rules/${created.rule.id}`, { body: { enabled: false } }).catch(() => undefined)
+              }
+              loadRules()
+              toast(t('settings.notif.rules.restored', { name: snapshot.name }), { tone: 'ok' })
+            } catch {
+              toast(t('settings.notif.rules.failed'), { tone: 'danger' })
+            }
+          })()
+        },
+      })
+    }
     catch { toast(t('settings.notif.rules.failed'), { tone: 'danger' }) }
   }
 
@@ -632,7 +683,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
           <Segmented<'general' | 'rules' | 'history'>
             label={t('settings.notif.tabs')}
             value={subTab}
-            onChange={setSubTab}
+            onChange={requestSubTab}
             options={[
               { value: 'general', label: t('settings.notif.tab.general') },
               { value: 'rules', label: t('settings.notif.tab.rules') },
@@ -663,9 +714,12 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                 })
               : t('settings.notif.quiet.subOff')}
             action={
-              <Pill tone={quietRange.active ? 'ok' : undefined}>
-                {quietRange.active ? t('settings.notif.quiet.stateOn') : t('settings.notif.quiet.stateOff')}
-              </Pill>
+              <div className="row gap-2" style={{ alignItems: 'center' }}>
+                <Saved id="notif-quiet" />
+                <Pill tone={quietRange.active ? 'ok' : undefined}>
+                  {quietRange.active ? t('settings.notif.quiet.stateOn') : t('settings.notif.quiet.stateOff')}
+                </Pill>
+              </div>
             }
           />
 
@@ -781,17 +835,17 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
           <SectionHeader title={t('settings.notif.pro.title')} sub={t('settings.notif.pro.sub')} />
           <div className="settings-row">
             <div className="settings-row-text">
-              <span className="settings-row-label">{t('settings.notif.pro.enable')}</span>
+              <span className="settings-row-label">{t('settings.notif.pro.enable')}<Saved id="notif-pro-enable" /></span>
               <span className="settings-hint">{t('settings.notif.pro.enableHint')}</span>
             </div>
             <div className="settings-row-ctl">
-              <Switch checked={pro.enabled} onChange={(v) => void patchPro({ enabled: v })} label={t('settings.notif.pro.enable')} />
+              <Switch checked={pro.enabled} onChange={(v) => void patchPro({ enabled: v }, 'notif-pro-enable')} label={t('settings.notif.pro.enable')} />
             </div>
           </div>
 
           <div className="settings-row">
             <div className="settings-row-text">
-              <span className="settings-row-label">{t('settings.notif.pro.max')}</span>
+              <span className="settings-row-label">{t('settings.notif.pro.max')}<Saved id="notif-max" /></span>
               <span className="settings-hint">{t('settings.notif.pro.maxHint')}</span>
             </div>
             <div className="settings-row-ctl">
@@ -814,7 +868,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
 
           <div className="settings-row">
             <div className="settings-row-text">
-              <span className="settings-row-label">{t('settings.notif.pro.lead')}</span>
+              <span className="settings-row-label">{t('settings.notif.pro.lead')}<Saved id="notif-lead" /></span>
               <span className="settings-hint">{t('settings.notif.pro.leadHint')}</span>
             </div>
             <div className="settings-row-ctl">
@@ -837,7 +891,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
 
           <div className="settings-row" data-testid="acceptance-reply-timeout-row">
             <div className="settings-row-text">
-              <span className="settings-row-label">{t('settings.notif.pro.replyTimeout')}</span>
+              <span className="settings-row-label">{t('settings.notif.pro.replyTimeout')}<Saved id="notif-reply-timeout" /></span>
               <span className="settings-hint">{t('settings.notif.pro.replyTimeoutHint')}</span>
             </div>
             <div className="settings-row-ctl">
@@ -883,14 +937,14 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
           <SectionHeader title={t('settings.notif.tab.rules')} sub={t('settings.notif.pro.sub')} />
           <div className="settings-row">
             <div className="settings-row-text">
-              <span className="settings-row-label">{t('settings.notif.pro.morning')}</span>
+              <span className="settings-row-label">{t('settings.notif.pro.morning')}<Saved id="notif-brief-morning" /></span>
               <span className="settings-hint">{t('settings.notif.pro.morningHint')}</span>
             </div>
             <div className="settings-row-ctl">
               <div className="settings-brief-ctl">
                 <Switch
                   checked={pro.briefs?.morning?.enabled !== false}
-                  onChange={(v) => void patchPro({ briefs: { ...(pro.briefs ?? {}), morning: { ...(pro.briefs?.morning ?? {}), enabled: v, time: pro.briefs?.morning?.time ?? '08:30' } } })}
+                  onChange={(v) => void patchPro({ briefs: { ...(pro.briefs ?? {}), morning: { ...(pro.briefs?.morning ?? {}), enabled: v, time: pro.briefs?.morning?.time ?? '08:30' } } }, 'notif-brief-morning')}
                   label={t('settings.notif.pro.morning')}
                 />
                 <TimeField
@@ -899,7 +953,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                   value={pro.briefs?.morning?.time ?? '08:30'}
                   ariaLabel={t('settings.notif.pro.morning')}
                   sheetTitle={t('settings.notif.pro.morning')}
-                  onChange={(v) => v && void patchPro({ briefs: { ...(pro.briefs ?? {}), morning: { ...(pro.briefs?.morning ?? {}), enabled: true, time: v } } })}
+                  onChange={(v) => v && void patchPro({ briefs: { ...(pro.briefs ?? {}), morning: { ...(pro.briefs?.morning ?? {}), enabled: true, time: v } } }, 'notif-brief-morning')}
                 />
               </div>
             </div>
@@ -907,14 +961,14 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
 
           <div className="settings-row">
             <div className="settings-row-text">
-              <span className="settings-row-label">{t('settings.notif.pro.weekly')}</span>
+              <span className="settings-row-label">{t('settings.notif.pro.weekly')}<Saved id="notif-brief-weekly" /></span>
               <span className="settings-hint">{t('settings.notif.pro.weeklyHint')}</span>
             </div>
             <div className="settings-row-ctl">
               <div className="settings-brief-ctl">
                 <Switch
                   checked={pro.briefs?.weekly?.enabled !== false}
-                  onChange={(v) => void patchPro({ briefs: { ...(pro.briefs ?? {}), weekly: { ...(pro.briefs?.weekly ?? {}), enabled: v, weekday: pro.briefs?.weekly?.weekday ?? 0, time: pro.briefs?.weekly?.time ?? '20:00' } } })}
+                  onChange={(v) => void patchPro({ briefs: { ...(pro.briefs ?? {}), weekly: { ...(pro.briefs?.weekly ?? {}), enabled: v, weekday: pro.briefs?.weekly?.weekday ?? 0, time: pro.briefs?.weekly?.time ?? '20:00' } } }, 'notif-brief-weekly')}
                   label={t('settings.notif.pro.weekly')}
                 />
                 <SelectField
@@ -925,7 +979,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                   ariaLabel={t('settings.notif.pro.weekday')}
                   sheetTitle={t('settings.notif.pro.weekday')}
                   options={[0, 1, 2, 3, 4, 5, 6].map((d) => ({ value: String(d), label: t(`settings.notif.pro.weekday.${d}`) }))}
-                  onChange={(v) => void patchPro({ briefs: { ...(pro.briefs ?? {}), weekly: { ...(pro.briefs?.weekly ?? {}), enabled: true, weekday: Number(v) } } })}
+                  onChange={(v) => void patchPro({ briefs: { ...(pro.briefs ?? {}), weekly: { ...(pro.briefs?.weekly ?? {}), enabled: true, weekday: Number(v) } } }, 'notif-brief-weekly')}
                 />
                 <TimeField
                   id="pro-weekly"
@@ -933,7 +987,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                   value={pro.briefs?.weekly?.time ?? '20:00'}
                   ariaLabel={t('settings.notif.pro.weekly')}
                   sheetTitle={t('settings.notif.pro.weekly')}
-                  onChange={(v) => v && void patchPro({ briefs: { ...(pro.briefs ?? {}), weekly: { ...(pro.briefs?.weekly ?? {}), enabled: true, time: v } } })}
+                  onChange={(v) => v && void patchPro({ briefs: { ...(pro.briefs ?? {}), weekly: { ...(pro.briefs?.weekly ?? {}), enabled: true, time: v } } }, 'notif-brief-weekly')}
                 />
               </div>
             </div>
@@ -941,14 +995,14 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
 
           <div className="settings-row">
             <div className="settings-row-text">
-              <span className="settings-row-label">{t('settings.notif.pro.monthly')}</span>
+              <span className="settings-row-label">{t('settings.notif.pro.monthly')}<Saved id="notif-brief-monthly" /></span>
               <span className="settings-hint">{t('settings.notif.pro.monthlyHint')}</span>
             </div>
             <div className="settings-row-ctl">
               <div className="settings-brief-ctl">
                 <Switch
                   checked={pro.briefs?.monthly?.enabled !== false}
-                  onChange={(v) => void patchPro({ briefs: { ...(pro.briefs ?? {}), monthly: { ...(pro.briefs?.monthly ?? {}), enabled: v, dayOfMonth: pro.briefs?.monthly?.dayOfMonth ?? 'last', time: pro.briefs?.monthly?.time ?? '20:30' } } })}
+                  onChange={(v) => void patchPro({ briefs: { ...(pro.briefs ?? {}), monthly: { ...(pro.briefs?.monthly ?? {}), enabled: v, dayOfMonth: pro.briefs?.monthly?.dayOfMonth ?? 'last', time: pro.briefs?.monthly?.time ?? '20:30' } } }, 'notif-brief-monthly')}
                   label={t('settings.notif.pro.monthly')}
                 />
                 <SelectField
@@ -964,7 +1018,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                   ]}
                   onChange={(v) => {
                     const val = v === 'last' ? 'last' : Number(v)
-                    void patchPro({ briefs: { ...(pro.briefs ?? {}), monthly: { ...(pro.briefs?.monthly ?? {}), enabled: true, dayOfMonth: val } } })
+                    void patchPro({ briefs: { ...(pro.briefs ?? {}), monthly: { ...(pro.briefs?.monthly ?? {}), enabled: true, dayOfMonth: val } } }, 'notif-brief-monthly')
                   }}
                 />
                 <TimeField
@@ -973,7 +1027,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                   value={pro.briefs?.monthly?.time ?? '20:30'}
                   ariaLabel={t('settings.notif.pro.monthly')}
                   sheetTitle={t('settings.notif.pro.monthly')}
-                  onChange={(v) => v && void patchPro({ briefs: { ...(pro.briefs ?? {}), monthly: { ...(pro.briefs?.monthly ?? {}), enabled: true, time: v } } })}
+                  onChange={(v) => v && void patchPro({ briefs: { ...(pro.briefs ?? {}), monthly: { ...(pro.briefs?.monthly ?? {}), enabled: true, time: v } } }, 'notif-brief-monthly')}
                 />
               </div>
             </div>
@@ -1000,7 +1054,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                       <Button size="sm" variant="ghost" icon={Pencil} aria-label={t('settings.notif.rules.edit')} onClick={() => editingRuleId === r.id ? setEditingRuleId(null) : startEditRule(r)} />
                     )}
                     <Switch checked={r.enabled} onChange={() => void toggleRule(r)} label={r.name} />
-                    <Button size="sm" variant="ghost" icon={Trash2} aria-label={t('common.delete')} onClick={() => void removeRule(r)} />
+                    <Button size="sm" variant="ghost" icon={Trash2} aria-label={t('common.delete')} onClick={() => setPendingDelete({ kind: 'rule', rule: r })} />
                   </div>
                   {editingRuleId === r.id && (
                     <div className="settings-panel stack gap-2" style={{ marginTop: 8 }}>
@@ -1168,7 +1222,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                       </Button>
                       <Button size="sm" variant="ghost" icon={Pencil} aria-label={t('settings.notif.rules.edit')} onClick={() => editingWatcherId === w.id ? setEditingWatcherId(null) : startEditWatcher(w)} />
                       <Switch checked={w.enabled} onChange={() => void toggleWatcher(w)} label={w.name} />
-                      <Button size="sm" variant="ghost" icon={Trash2} aria-label={t('common.delete')} onClick={() => void removeWatcher(w)} />
+                      <Button size="sm" variant="ghost" icon={Trash2} aria-label={t('common.delete')} onClick={() => setPendingDelete({ kind: 'watcher', watcher: w })} />
                     </div>
                     {editingWatcherId === w.id && (
                       <div className="settings-panel stack gap-2" style={{ marginTop: 8 }}>
@@ -1351,7 +1405,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                         variant="ghost"
                         icon={Trash2}
                         aria-label={t('settings.notif.webPush.remove')}
-                        onClick={() => void removePushSub(sub)}
+                        onClick={() => setPendingDelete({ kind: 'pushSub', sub })}
                       />
                     </li>
                   )
@@ -1414,6 +1468,55 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
         )}
       </Card>
       )}
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        danger
+        title={
+          pendingDelete?.kind === 'rule'
+            ? t('settings.notif.rules.deleteTitle', { name: pendingDelete.rule.name })
+            : pendingDelete?.kind === 'watcher'
+              ? t('settings.notif.watchers.deleteTitle', { name: pendingDelete.watcher.name })
+              : pendingDelete?.kind === 'pushSub'
+                ? t('settings.notif.webPush.removeTitle', { name: pendingDelete.sub.label || pendingDelete.sub.endpointOrigin || pendingDelete.sub.id })
+                : ''
+        }
+        body={
+          pendingDelete?.kind === 'rule'
+            ? t('settings.notif.rules.deleteBody')
+            : pendingDelete?.kind === 'watcher'
+              ? t('settings.notif.watchers.deleteBody')
+              : pendingDelete?.kind === 'pushSub'
+                ? t('settings.notif.webPush.removeBody')
+                : ''
+        }
+        confirmLabel={pendingDelete?.kind === 'pushSub' ? t('settings.notif.webPush.remove') : t('common.delete')}
+        onClose={() => setPendingDelete(null)}
+        onConfirm={() => {
+          const target = pendingDelete
+          setPendingDelete(null)
+          if (!target) return
+          if (target.kind === 'rule') void removeRule(target.rule)
+          else if (target.kind === 'watcher') void removeWatcher(target.watcher)
+          else void removePushSub(target.sub)
+        }}
+      />
+      <ConfirmDialog
+        open={pendingSubTab !== null}
+        title={t('settings.unsaved.title')}
+        body={t('settings.unsaved.body')}
+        confirmLabel={t('settings.unsaved.discard')}
+        cancelLabel={t('settings.unsaved.stay')}
+        onClose={() => setPendingSubTab(null)}
+        onConfirm={() => {
+          const next = pendingSubTab
+          setPendingSubTab(null)
+          setEditingRuleId(null)
+          setEditingWatcherId(null)
+          setRuleName('')
+          setRuleText('')
+          if (next) setSubTab(next)
+        }}
+      />
     </div>
   )
 }
