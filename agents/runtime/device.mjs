@@ -6,7 +6,7 @@ import { hostname } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { DeviceNode, DraftEmitter, fileTokenStore, buildDeviceTools } from '@anywhereai/node'
 import { ProtocolError } from '@anywhereai/protocol'
-import { createDshAdapter } from './adapter.mjs'
+import { bufferUnroutedMessage, createDshAdapter } from './adapter.mjs'
 import { bareModel, botList, removeMissingBotAgents, runBotAgentSync } from './bot-host.mjs'
 import { providerConfig } from './provider.mjs'
 import { HostChannel } from './channel.mjs'
@@ -180,9 +180,29 @@ const botHost = isChief ? {
   },
   async create(input) {
     if (typeof input?.name === 'string' && input.name !== '') pendingBotNames.add(input.name)
+    // Capture early kickoff frames emitted by DS-Bot while `bot.create` awaits tool mounting,
+    // before the new Bot's `createDshAdapter` subscribes to `channel.onMessage`.
+    const earlyById = new Map()
+    const offEarly = channel.onMessage((msg) => {
+      if (msg && typeof msg.id === 'string' && msg.id !== '') {
+        bufferUnroutedMessage(earlyById, msg.id, msg)
+      }
+    })
+    let earlyDetached = false
+    const detachEarly = () => {
+      if (earlyDetached) return
+      earlyDetached = true
+      offEarly()
+    }
     try {
       const r = await channel.request('bot.create', input)
-      return { agent: serverBotAgent({ id: r.agentId, name: r.name, ...(r.role ? { role: r.role } : {}), model: r.model ?? model }) }
+      detachEarly()
+      const agent = serverBotAgent({ id: r.agentId, name: r.name, ...(r.role ? { role: r.role } : {}), model: r.model ?? model })
+      const targetIds = new Set([r.sessionId, r.agentId, r.botId].filter((id) => typeof id === 'string' && id !== ''))
+      for (const id of targetIds) {
+        for (const msg of earlyById.get(id) ?? []) agent.adapter.routeMessage(msg)
+      }
+      return { agent }
     } catch (error) {
       // Keep the runtime's platform-known code/message/details (E_CONFLICT for duplicate Bot name, E_VALIDATION for DS-Bot refusal):
       // the hub turns it into the right HTTP status and the UI explains the real reason instead of a generic conflict/failure.
@@ -192,6 +212,7 @@ const botHost = isChief ? {
       const details = rawDetails ?? (msg === 'E_BOT_NAME_TAKEN' ? { reason: 'bot_name_taken' } : undefined)
       throw new ProtocolError(code, msg, details)
     } finally {
+      detachEarly()
       if (typeof input?.name === 'string') pendingBotNames.delete(input.name)
     }
   },
@@ -200,7 +221,8 @@ const location = key => ({ path: key === 'vault' ? process.env.AA_VAULT || join(
 const locations = { home: location('home'), workspace: location('workspace'), vault: location('vault'), shellData: location('shell') }
 // The built-in Super Agent is shown as `Anywhere`; DS-Bot keeps calling it Chief internally (host.mjs finds it by that name).
 const agents = [{ id: isChief ? 'chief' : 'dsh', name: isChief ? 'Anywhere' : 'DSH', kind: isChief ? 'super' : 'local', model, eagerResume: true, adapter }]
-const node = new DeviceNode({ hubUrl: url.toString(), stateDir: join(root, 'node'), homeDir: join(root, 'home'), locations, store, tools: buildDeviceTools({ locations, homeDir: join(root, 'home'), env: process.env, exec: process.env.AA_DEVICE_EXEC === '1' }), device: { name: isChief ? 'AnywhereAI Super Agent' : 'AnywhereAI DSH', platform: process.platform === 'darwin' ? 'macos' : 'linux', os: { name: process.platform }, app: { name: isChief ? 'AnywhereAI Chief' : 'AnywhereAI DSH', version: '0.1.1' } }, agents, ...(botHost ? { botHost } : {}), capabilities: [isChief ? 'chief' : 'dsh', 'dsh-host'], monitorAgentId: process.env.ANYWHERE_BOT_AGENT_ID, reporterAgentId: process.env.ANYWHERE_REPORTER_AGENT_ID, onMcpSync: async (payload) => { if (!stopping) await channel.request('mcp.sync', payload) }, log: (level, message, fields = {}) => { const line = JSON.stringify({ level, message, ...fields }); if (!issuedSecrets.some(secret => line.includes(secret))) console.log(line) } })
+const hostModeCapability = process.env.AA_HOST_ROLE === 'local' ? 'local-bot-host' : 'server-bot-host'
+const node = new DeviceNode({ hubUrl: url.toString(), stateDir: join(root, 'node'), homeDir: join(root, 'home'), locations, store, tools: buildDeviceTools({ locations, homeDir: join(root, 'home'), env: process.env, exec: process.env.AA_DEVICE_EXEC === '1' }), device: { name: isChief ? 'AnywhereAI Super Agent' : 'AnywhereAI DSH', platform: process.platform === 'darwin' ? 'macos' : 'linux', os: { name: process.platform }, app: { name: isChief ? 'AnywhereAI Chief' : 'AnywhereAI DSH', version: '0.1.2' } }, agents, ...(botHost ? { botHost } : {}), capabilities: [isChief ? 'chief' : 'dsh', 'dsh-host', ...(isChief ? [hostModeCapability] : [])], monitorAgentId: process.env.ANYWHERE_BOT_AGENT_ID, reporterAgentId: process.env.ANYWHERE_REPORTER_AGENT_ID, onMcpSync: async (payload) => { if (!stopping) await channel.request('mcp.sync', payload) }, log: (level, message, fields = {}) => { const line = JSON.stringify({ level, message, ...fields }); if (!issuedSecrets.some(secret => line.includes(secret))) console.log(line) } })
 // DS-Bot keeps every created Bot in its own state, so the node mirrors that list into `node.hello`:
 // a Bot missing from the agent list is added, a renamed one is updated, and only a real change refreshes.
 const refreshAgents = async () => {

@@ -16,6 +16,7 @@ import { DeviceNode, type AgentEntry } from '../node.ts'
 import { fileTokenStore, type TokenStore } from '../link/token-store.ts'
 import { createRegisteredAdapter } from '../adapters/registry.ts'
 import { getAcpAgentSpec, type CustomAcpAgentConfig } from '../adapters/acp-dialects.ts'
+import { resolveStructuredProfile, type AgentProfileConfig } from '../adapters/agent-profiles.ts'
 import { readJsonFile, writeFileAtomic } from '../fsutil.ts'
 import { DiscoveryBaselineStore } from '../discovery/baseline.ts'
 import { SshTransport, buildRemoteTerminalCommand, buildSshBaseArgs, sshDestination, validateSshTarget, type RemoteHostProbeResult, type SshTargetConfig } from './ssh-transport.ts'
@@ -79,6 +80,8 @@ export interface SshRelayManagerOptions {
   getRevokedDeviceIds?: () => Promise<ReadonlySet<string>>
   /** Optional custom ACP agent definitions available on the desktop. */
   getCustomAcpSpecs?: () => readonly CustomAcpAgentConfig[]
+  /** Optional declarative versioned agent profiles loaded from `agent-profiles.json`. */
+  getAgentProfiles?: () => readonly AgentProfileConfig[]
   /** Whether auto-sync of discovered external sessions is enabled for relayed remote hosts. */
   getAutoSync?: () => boolean
   /** Optional encrypted TokenStore factory (Electron `safeStorage` in desktop; file store by default). */
@@ -115,10 +118,16 @@ interface ActiveRelay {
   error?: string | undefined
 }
 
-function defaultAgentName(id: string, customSpecs?: readonly CustomAcpAgentConfig[]): string {
+function defaultAgentName(
+  id: string,
+  customSpecs?: readonly CustomAcpAgentConfig[],
+  profiles?: readonly AgentProfileConfig[],
+): string {
+  const structured = resolveStructuredProfile(id, profiles)
+  if (structured?.name) return structured.name
   if (id === 'claude') return 'Claude Code'
   if (id === 'codex') return 'Codex'
-  return getAcpAgentSpec(id, customSpecs)?.name ?? id
+  return getAcpAgentSpec(id, customSpecs, profiles)?.name ?? id
 }
 
 function sameSshRelayTarget(
@@ -265,7 +274,7 @@ export class SshRelayManager {
       sshConfigPath: input.sshConfigPath,
     })
     const transport = new SshTransport(target)
-    return transport.probeHost(this.o.getCustomAcpSpecs?.() ?? [])
+    return transport.probeHost(this.o.getCustomAcpSpecs?.() ?? [], this.o.getAgentProfiles?.() ?? [])
   }
 
   add(input: {
@@ -576,7 +585,11 @@ export class SshRelayManager {
     }
   }
 
-  private configKeyFor(profile: SshRelayProfile, customSpecs: readonly CustomAcpAgentConfig[]): string {
+  private configKeyFor(
+    profile: SshRelayProfile,
+    customSpecs: readonly CustomAcpAgentConfig[],
+    agentProfiles: readonly AgentProfileConfig[],
+  ): string {
     return JSON.stringify({
       displayName: profile.displayName,
       host: profile.host,
@@ -586,7 +599,8 @@ export class SshRelayManager {
       sshConfigPath: profile.sshConfigPath ?? '',
       agents: [...profile.agents].sort(),
       autoSync: this.o.getAutoSync?.() === true,
-      customSpecs: customSpecs.map((s) => ({ id: s.id, command: s.command, args: s.args ?? [] })).sort((a, b) => a.id.localeCompare(b.id)),
+      customSpecs: customSpecs.map((s) => ({ id: s.id, command: s.command, args: s.args ?? [], extends: s.extends ?? '' })).sort((a, b) => a.id.localeCompare(b.id)),
+      agentProfiles: [...agentProfiles].sort((a, b) => a.id.localeCompare(b.id)),
     })
   }
 
@@ -600,7 +614,8 @@ export class SshRelayManager {
     }
 
     const customSpecs = this.o.getCustomAcpSpecs?.() ?? []
-    const configKey = this.configKeyFor(profile, customSpecs)
+    const agentProfiles = this.o.getAgentProfiles?.() ?? []
+    const configKey = this.configKeyFor(profile, customSpecs, agentProfiles)
     const existing = this.active.get(id)
     if (existing) {
       const linkState = existing.node.link.state()
@@ -636,7 +651,7 @@ export class SshRelayManager {
     }
 
     const transport = new SshTransport(this.toTarget(profile))
-    const probed = await transport.probeHost(customSpecs)
+    const probed = await transport.probeHost(customSpecs, agentProfiles)
     if (isStale()) {
       await transport.closeControlMaster().catch(() => undefined)
       return this.list().find((x) => x.id === id) ?? { ...profile, state: 'disconnected' }
@@ -676,11 +691,13 @@ export class SshRelayManager {
         const adapter = createRegisteredAdapter(aid, {
           remote: transport,
           customSpecs,
+          profiles: agentProfiles,
           defaultCwd: probed.home!,
           ...(aid === 'antigravity' && probed.hasAntigravityDesktop ? { env: { AGY_APP_DATA_DIR: 'antigravity' } } : {}),
         })
-        const loginHint = getAcpAgentSpec(aid, customSpecs)?.loginHint
-        return [{ id: aid, name: defaultAgentName(aid, customSpecs), adapter, ...(loginHint ? { loginHint } : {}) }]
+        const loginHint = getAcpAgentSpec(aid, customSpecs, agentProfiles)?.loginHint
+          ?? resolveStructuredProfile(aid, agentProfiles)?.loginHint
+        return [{ id: aid, name: defaultAgentName(aid, customSpecs, agentProfiles), adapter, ...(loginHint ? { loginHint } : {}) }]
       } catch {
         return []
       }

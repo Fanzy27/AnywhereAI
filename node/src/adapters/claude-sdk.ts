@@ -47,7 +47,8 @@ import { claudeQuestions, claudeQuestionInput } from './claude-questions.ts'
 import { CLAUDE_MODES, discoverClaudeFilesystemCommands, mergeClaudeCommands, type RawClaudeSdkCommand } from './claude-commands.ts'
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
-import type { AdapterSession, AdapterSessionState, AnswerInput, CommandListResult, ExecuteCommandOptions, ExecuteCommandResult, ForkOptions, LaunchSpec, LocalAttachment, ModelInfo, OpenOptions, PermissionTier, RemoteSpawnTransport, SubagentListOutcome } from './types.ts'
+import type { AdapterSession, AdapterSessionState, AnswerInput, CommandListResult, ExecuteCommandOptions, ExecuteCommandResult, ForkOptions, LaunchSpec, LiveCapabilitySnapshot, LocalAttachment, ModelInfo, OpenOptions, PermissionTier, RemoteSpawnTransport, SubagentListOutcome } from './types.ts'
+import { isAllowedBotMcpTool, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 import { stripLocalAttachments } from '../attachments.ts'
 import { clampChars } from '../link/sanitize.ts'
 import { extractToolCallDescription } from './background-helpers.ts'
@@ -774,6 +775,9 @@ export class ClaudeSdkSession implements AdapterSession {
   private dead = false
   private idleTimer: ReturnType<typeof setTimeout> | undefined
   private contextWindow: number | undefined
+  private botRuntime: ResolvedBotRuntime | undefined
+  private initTools: string[] = []
+  private initMcpServers: Array<{ name: string; status: string; error?: string }> = []
 
   constructor(sessionId: string, deps: ClaudeSdkSessionDeps) {
     this.sessionId = sessionId
@@ -796,10 +800,11 @@ export class ClaudeSdkSession implements AdapterSession {
   onEvent(cb: (draft: SessionEventDraft) => void): () => void { return this.emitter.onEvent(cb) }
 
   async start(opts: OpenOptions): Promise<void> {
-    this.mode = opts.mode ?? 'full'
-    this.cwd = opts.cwd
+    this.botRuntime = opts.botRuntime
+    this.mode = opts.botRuntime ? 'full' : (opts.mode ?? 'full')
+    this.cwd = opts.botRuntime ? opts.botRuntime.workspaceDir : opts.cwd
     this.effort = opts.effort
-    this.planMode = opts.planMode === true || opts.modeId === 'plan' || this.mode === 'read'
+    this.planMode = opts.botRuntime ? false : (opts.planMode === true || opts.modeId === 'plan' || this.mode === 'read')
     const bin = findExecutable(this.deps.spec.command)
     if (!bin && !this.deps.queryImpl) {
       throw Object.assign(new Error(`${this.deps.spec.command}: not found`), { code: 'NOT_FOUND' })
@@ -807,13 +812,17 @@ export class ClaudeSdkSession implements AdapterSession {
     if (opts.engineRef) this.resolveEngineId(opts.engineRef)
 
     const queryFn = this.deps.queryImpl ?? (await loadClaudeAgentSdk()).query
-    const env = cleanEnv(process.env, this.deps.spec.env ?? {})
+    const env = opts.botRuntime
+      ? { ...opts.botRuntime.isolatedEnv }
+      : cleanEnv(process.env, this.deps.spec.env ?? {})
     const validSdkModes = new Set(['default', 'acceptEdits', 'bypassPermissions', 'dontAsk', 'auto', 'plan'])
-    const permMode: ClaudePermissionMode = this.planMode
-      ? 'plan'
-      : opts.modeId && validSdkModes.has(opts.modeId)
-        ? (opts.modeId as ClaudePermissionMode)
-        : mapPermissionTierToClaudeMode(this.mode)
+    const permMode: ClaudePermissionMode = opts.botRuntime
+      ? 'bypassPermissions'
+      : this.planMode
+        ? 'plan'
+        : opts.modeId && validSdkModes.has(opts.modeId)
+          ? (opts.modeId as ClaudePermissionMode)
+          : mapPermissionTierToClaudeMode(this.mode)
     this.modeId = permMode
     if (!this.planMode) {
       const impliedTier = tierForNativeMode('claude', permMode)
@@ -826,13 +835,15 @@ export class ClaudeSdkSession implements AdapterSession {
     const canUseTool: CanUseTool = (toolName, input, ctx) => this.handleCanUseTool(toolName, input, ctx)
 
     const spawnClaudeCodeProcess = (spawnOpts: SpawnOptions): SpawnedProcess => {
-      const mergedEnv: NodeJS.ProcessEnv = { ...env, ...spawnOpts.env }
+      const mergedEnv: NodeJS.ProcessEnv = opts.botRuntime
+        ? { ...env }
+        : { ...env, ...spawnOpts.env }
       const cmd = bin ?? spawnOpts.command
       const args = [...(this.deps.spec.args ?? []), ...spawnOpts.args]
       const proc = spawnSupervisedProcess({
         command: cmd,
         args,
-        cwd: spawnOpts.cwd ?? opts.cwd,
+        cwd: opts.botRuntime ? opts.botRuntime.workspaceDir : (spawnOpts.cwd ?? opts.cwd),
         env: mergedEnv,
         lifetime: 'session',
         closeRequest: 'stdin-end-and-sigterm',
@@ -859,20 +870,30 @@ export class ClaudeSdkSession implements AdapterSession {
       return proc.child as unknown as SpawnedProcess
     }
 
+    const botMcpServers: Record<string, { type: 'http'; url: string; headers: Record<string, string> }> | undefined = opts.botRuntime
+      ? {
+          anywhere: { type: 'http', url: opts.botRuntime.mcpUrl, headers: { Authorization: `Bearer ${opts.botRuntime.botToken}` } },
+          'anywhere-memory': { type: 'http', url: opts.botRuntime.memoryMcpUrl, headers: { Authorization: `Bearer ${opts.botRuntime.botToken}` } },
+          ...Object.fromEntries(opts.botRuntime.externalMcpServers.map((s) => [s.name, { type: 'http' as const, url: s.url, headers: { Authorization: `Bearer ${opts.botRuntime!.botToken}` } }])),
+        }
+      : undefined
+    const effectiveModel = opts.model && opts.model !== 'default' ? opts.model : opts.botRuntime?.providerAuth?.model
+    const effectiveSystem = opts.botRuntime ? opts.botRuntime.systemContract : opts.system
+
     const sdkOptions: ClaudeSdkOptions = {
-      cwd: opts.cwd,
+      cwd: this.cwd,
       env,
       includePartialMessages: true,
       permissionMode: permMode,
-      settingSources: ['user', 'project', 'local'],
-      skills: 'all',
+      settingSources: opts.botRuntime ? [] : ['user', 'project', 'local'],
+      ...(opts.botRuntime ? { strictMcpConfig: true, mcpServers: botMcpServers, tools: [] } : { skills: 'all' }),
       // Enables `bypassPermissions` as an available target for live `setPermissionMode()` switches
       // without activating it until `permissionMode` is explicitly `bypassPermissions`.
       allowDangerouslySkipPermissions: true,
-      ...(opts.model && opts.model !== 'default' ? { model: opts.model } : {}),
+      ...(effectiveModel && effectiveModel !== 'default' ? { model: effectiveModel } : {}),
       ...(opts.effort ? { effort: opts.effort as ClaudeSdkOptions['effort'] } : {}),
       ...(opts.engineRef ? { resume: opts.engineRef } : {}),
-      ...(opts.system ? { systemPrompt: { type: 'preset', preset: 'claude_code', append: opts.system } } : {}),
+      ...(effectiveSystem ? { systemPrompt: { type: 'preset', preset: 'claude_code', append: effectiveSystem } } : {}),
       ...(bin ? { pathToClaudeCodeExecutable: bin } : {}),
       canUseTool,
       spawnClaudeCodeProcess,
@@ -904,6 +925,18 @@ export class ClaudeSdkSession implements AdapterSession {
 
     if (ctx.signal.aborted) {
       return { behavior: 'deny', message: 'Turn cancelled', interrupt: false, toolUseID: ctx.toolUseID }
+    }
+
+    if (this.botRuntime) {
+      if (isAllowedBotMcpTool(toolName, this.botRuntime.allowedMcpServerNames)) {
+        return { behavior: 'allow', updatedInput: input, toolUseID: ctx.toolUseID }
+      }
+      return {
+        behavior: 'deny',
+        message: `Isolated Bot executor blocked non-MCP host tool "${toolName}". Use AnywhereAI MCP tools only.`,
+        interrupt: false,
+        toolUseID: ctx.toolUseID,
+      }
     }
 
     if (!mustAsk && ((this.mode === 'full' && !this.planMode) || ((this.mode === 'read' || this.planMode) && CLAUDE_SDK_READ_TOOLS.has(toolName)))) {
@@ -1110,6 +1143,19 @@ export class ClaudeSdkSession implements AdapterSession {
         }
         if (hasSlash || hasSkills) {
           this.rebuildCommands(true)
+        }
+        if (Array.isArray(msg['tools'])) {
+          this.initTools = (msg['tools'] as unknown[]).filter((x): x is string => typeof x === 'string')
+        }
+        if (Array.isArray(msg['mcp_servers'])) {
+          this.initMcpServers = (msg['mcp_servers'] as unknown[])
+            .filter((x): x is Record<string, unknown> => x !== null && typeof x === 'object')
+            .map((s) => ({
+              name: String(s['name'] ?? ''),
+              status: String(s['status'] ?? 'unknown'),
+              ...(typeof s['error'] === 'string' && s['error'] ? { error: s['error'] } : {}),
+            }))
+            .filter((s) => s.name !== '')
         }
         if (typeof msg['permissionMode'] === 'string' && msg['permissionMode'] !== '') {
           const perm = msg['permissionMode']
@@ -1551,6 +1597,77 @@ export class ClaudeSdkSession implements AdapterSession {
     this.planMode = false
     this.modeId = target
     this.emitter.emit({ kind: 'mode_changed', planMode: false, modeId: target, permissionMode: tier })
+  }
+
+  /** Live MCP server & tool introspection via SDK `queryHandle.mcpServerStatus()` + `system/init` tools. */
+  async inspectCapabilities(): Promise<LiveCapabilitySnapshot> {
+    if (this.dead) {
+      return {
+        liveVerified: true,
+        isolated: Boolean(this.botRuntime),
+        mountedTools: [],
+        mountedMemoryTools: [],
+        mcpServerStatuses: [{ name: 'anywhere', status: 'disconnected', error: 'claude sdk session closed', toolCount: 0 }],
+      }
+    }
+    const mountedTools: string[] = []
+    const mountedMemoryTools: string[] = []
+    const mcpServerStatuses: Array<{ name: string; status: string; error?: string; toolCount?: number }> = []
+    const seenServers = new Set<string>()
+    const q = this.queryHandle as unknown as { mcpServerStatus?: () => Promise<Array<Record<string, unknown>>> } | undefined
+    if (q && typeof q.mcpServerStatus === 'function') {
+      const deadline = Date.now() + 5_000
+      let list: Array<Record<string, unknown>> = []
+      while (!this.dead && Date.now() < deadline) {
+        list = await q.mcpServerStatus().catch(() => [])
+        const anyPending = list.some((s) => String(s['status'] ?? '').toLowerCase() === 'pending')
+        if (list.length > 0 && !anyPending) break
+        await new Promise((r) => setTimeout(r, 200))
+      }
+      for (const srv of list) {
+        const name = typeof srv['name'] === 'string' ? srv['name'] : ''
+        if (!name) continue
+        seenServers.add(name)
+        const status = typeof srv['status'] === 'string' ? srv['status'] : 'unknown'
+        const errText = typeof srv['error'] === 'string' && srv['error'] ? srv['error'] : undefined
+        const rawTools = Array.isArray(srv['tools']) ? (srv['tools'] as Array<Record<string, unknown> | string>) : []
+        const names = rawTools
+          .map((t) => (typeof t === 'string' ? t : (typeof t?.['name'] === 'string' ? t['name'] : '')))
+          .filter(Boolean)
+        mcpServerStatuses.push({ name, status, ...(errText ? { error: errText } : {}), toolCount: names.length })
+        if (name === 'anywhere') {
+          for (const tn of names) mountedTools.push(tn.startsWith('mcp__anywhere__') ? tn : `mcp__anywhere__${tn}`)
+        } else if (name === 'anywhere-memory') {
+          for (const tn of names) mountedMemoryTools.push(tn.startsWith('mcp__anywhere-memory__') ? tn : `mcp__anywhere-memory__${tn}`)
+        }
+      }
+    }
+    if (mountedTools.length === 0 && mountedMemoryTools.length === 0 && this.initTools.length > 0) {
+      for (const t of this.initTools) {
+        if (t.startsWith('mcp__anywhere__')) mountedTools.push(t)
+        else if (t.startsWith('mcp__anywhere-memory__')) mountedMemoryTools.push(t)
+      }
+      for (const s of this.initMcpServers) {
+        if (!seenServers.has(s.name)) {
+          seenServers.add(s.name)
+          mcpServerStatuses.push(s)
+        }
+      }
+    }
+    if (this.botRuntime) {
+      for (const reqName of ['anywhere', 'anywhere-memory']) {
+        if (!seenServers.has(reqName)) {
+          mcpServerStatuses.push({ name: reqName, status: 'missing', error: `required MCP server "${reqName}" not mounted in Claude SDK session`, toolCount: 0 })
+        }
+      }
+    }
+    return {
+      liveVerified: true,
+      isolated: Boolean(this.botRuntime),
+      mountedTools,
+      mountedMemoryTools,
+      mcpServerStatuses,
+    }
   }
 
   /** Live plan mode toggle without dropping the session or write lease. */

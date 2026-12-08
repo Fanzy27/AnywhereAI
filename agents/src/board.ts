@@ -64,6 +64,14 @@ export function formatProjectBoard(board: ProjectBoardInput, maxChars = 2500): s
       lines.push(`- ${a.sessionId} req=${a.requestId}: ${label}`)
     }
   }
+  if (Array.isArray(board.pendingAcceptances) && board.pendingAcceptances.length > 0) {
+    lines.push(`pendingCards (${board.pendingAcceptances.length}) [更新须传原 card="acc_xxx"，严禁另开新卡]:`)
+    for (const c of board.pendingAcceptances) {
+      const todoTag = Array.isArray(c.todoIds) && c.todoIds.length > 0 ? ` todo=${c.todoIds.slice(0, 2).join(',')}` : ''
+      const sessTag = typeof c.sessionId === 'string' && c.sessionId !== '' ? ` ses=${c.sessionId}` : ''
+      lines.push(`- ${c.id} [${c.cardKind}/${c.turnState}] "${c.title}"${todoTag}${sessTag}`)
+    }
+  }
   if (Array.isArray(board.agents) && board.agents.length > 0) {
     lines.push(`deviceAgents (${board.agents.length}): ${board.agents.map((a) => `${a.name ?? a.id}(${a.kind}:${a.state ?? 'unknown'}, id=${a.id})`).join(', ')}`)
   } else {

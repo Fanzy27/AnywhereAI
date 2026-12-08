@@ -17,10 +17,12 @@ export {
   getAcpAgentSpec,
   groupAntigravityModels,
   extraSearchDirsForAcp,
+  resolveAllAcpSpecs,
   validateCustomAcpAgent,
   specFromCustomAcp,
   stripAnsiAndSpinner,
   parseAgyModelListing,
+  parseAntigravityAuthStatus,
   parseCodeBuddyAuthStatus,
   parseCursorAuthStatus,
   parseCursorModelListing,
@@ -33,12 +35,45 @@ export {
 } from './acp-dialects.ts'
 export type { AcpPermissionModes, AcpInteropInfo } from './acp-dialects.ts'
 export {
+  AGENT_PROFILES_FILENAME,
+  RESERVED_PROFILE_IDS,
+  STRUCTURED_EXTENDABLE_IDS,
+  parseCliVersion,
+  compareCliVersions,
+  isValidVersionRange,
+  matchesVersionRange,
+  validateAgentProfilePatch,
+  validateVersionRules,
+  validateAgentProfile,
+  resolveAgentProfilesPath,
+  clearAgentProfilesCache,
+  loadAgentProfilesFile,
+  buildDeclarativeAuthParser,
+  mergeAgentCapabilities,
+  applyPatchToAcpSpec,
+  applyProfileToAcpSpec,
+  resolveVersionedAcpSpec,
+  resolveStructuredProfile,
+} from './agent-profiles.ts'
+export type {
+  ParsedCliVersion,
+  DeclarativeAuthCheck,
+  AgentCapabilityOverrides,
+  DeclarativeFullAccessMode,
+  AgentProfilePatch,
+  AgentProfileVersionRule,
+  AgentProfileConfig,
+  ResolvedStructuredProfile,
+} from './agent-profiles.ts'
+export {
   BUILTIN_STRUCTURED_AGENT_IDS,
   BUILTIN_ACP_AGENT_IDS,
   ALL_KNOWN_AGENT_IDS,
+  KNOWN_PROFILE_BASE_IDS,
   isKnownAgentId,
   resolveAcpExecutable,
   scanInstalledAcpAgents,
+  listCustomStructuredProfiles,
   createRegisteredAdapter,
 } from './registry.ts'
 export type { ScannedAcpAgent } from './registry.ts'

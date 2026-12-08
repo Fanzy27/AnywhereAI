@@ -227,3 +227,80 @@ export class StaticChiefLocator implements ChiefLocator {
   isProjectBotSession(sessionId: string): boolean { return this.projectBotSessions.has(sessionId) }
   isBuiltInWorkerSession(sessionId: string): boolean { return this.workerBotSessions.has(sessionId) }
 }
+
+export interface ServerRegistryBotHint {
+  id: string
+  kind: 'chief' | 'monitor' | 'reporter' | 'project' | 'custom' | 'external'
+  primarySessionId?: string | null
+  hostAgentId?: string | null
+}
+
+/**
+ * Dual-run Bot Locator: reads authoritative Bot roles (`project`, `monitor`, `reporter`, `chief`, `custom`)
+ * from Core's server-side Bot Registry while mirroring native DS-Bot session IDs (`openParts` / `sessionId`)
+ * from `StateJsonLocator` (or any wrapped `ChiefLocator`) until full state.json retirement.
+ */
+export class RegistryBackedLocator implements ChiefLocator {
+  private readonly fallback: ChiefLocator
+  private readonly byId = new Map<string, ServerRegistryBotHint>()
+  private readonly sessionToBotId = new Map<string, string>()
+
+  constructor(fallback: ChiefLocator, initialBots: readonly ServerRegistryBotHint[] = []) {
+    this.fallback = fallback
+    this.updateRegistry(initialBots)
+  }
+
+  updateRegistry(bots: readonly ServerRegistryBotHint[]): void {
+    this.byId.clear()
+    this.sessionToBotId.clear()
+    for (const b of bots) {
+      this.byId.set(b.id, b)
+      if (b.primarySessionId) this.sessionToBotId.set(b.primarySessionId, b.id)
+      if (b.hostAgentId && b.hostAgentId !== b.id) {
+        this.sessionToBotId.set(b.hostAgentId, b.id)
+      }
+    }
+  }
+
+  isChief(sessionId: string): boolean {
+    const mapped = this.sessionToBotId.get(sessionId)
+    if (mapped !== undefined) return mapped === 'chief'
+    return this.fallback.isChief(sessionId)
+  }
+
+  chiefSessionIds(): string[] {
+    const ids = new Set(this.fallback.chiefSessionIds())
+    const chief = this.byId.get('chief')
+    if (chief?.primarySessionId) ids.add(chief.primarySessionId)
+    return [...ids]
+  }
+
+  botSessionIds(agentId: string): string[] {
+    const ids = new Set(this.fallback.botSessionIds?.(agentId) ?? [])
+    const reg = this.byId.get(agentId)
+    if (reg?.primarySessionId) ids.add(reg.primarySessionId)
+    return [...ids]
+  }
+
+  agentIdForSession(sessionId: string): string | undefined {
+    return this.sessionToBotId.get(sessionId) ?? this.fallback.agentIdForSession?.(sessionId)
+  }
+
+  isProjectBotSession(sessionId: string): boolean {
+    const botId = this.agentIdForSession(sessionId)
+    if (botId !== undefined) {
+      const reg = this.byId.get(botId)
+      if (reg) return reg.kind === 'project'
+    }
+    return this.fallback.isProjectBotSession?.(sessionId) === true
+  }
+
+  isBuiltInWorkerSession(sessionId: string): boolean {
+    const botId = this.agentIdForSession(sessionId)
+    if (botId !== undefined) {
+      const reg = this.byId.get(botId)
+      if (reg) return reg.kind === 'monitor' || reg.kind === 'reporter'
+    }
+    return this.fallback.isBuiltInWorkerSession?.(sessionId) === true
+  }
+}

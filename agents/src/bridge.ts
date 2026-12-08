@@ -85,9 +85,11 @@ export class AnywhereBridge {
   private wakeBusy = false
   private readonly activeSessions = new Set<string>()
   private readonly pendingMessages = new Map<string, Array<{ text: string; kind: string; count: number; stat: 'wake' | 'daily' }>>()
+  private readonly unifiedInjectionState = new Map<string, { contractHash?: string; sectionHashes: Record<string, string>; reset?: boolean }>()
+  private unifiedInjectionDisabled = false
   streamState: 'idle' | 'connecting' | 'open' | 'closed' | 'error' = 'idle'
   /** Counters for tests and diagnostics (no content). */
-  readonly stats = { boardInjected: 0, boardSkipped: 0, vaultInjected: 0, vaultSkipped: 0, memoryInjected: 0, memorySkipped: 0, unreachableNotices: 0, wakesDelivered: 0, wakesDropped: 0, wakesDeferredBusy: 0, eventsSeen: 0, dailyDelivered: 0, dailySkipped: 0 }
+  readonly stats = { boardInjected: 0, boardSkipped: 0, vaultInjected: 0, vaultSkipped: 0, memoryInjected: 0, memorySkipped: 0, unreachableNotices: 0, wakesDelivered: 0, wakesDropped: 0, wakesDeferredBusy: 0, eventsSeen: 0, dailyDelivered: 0, dailySkipped: 0, unifiedPrepared: 0, unifiedAcked: 0, unifiedDriftDetected: 0 }
 
   constructor(options: BridgeOptions) {
     this.config = options.config
@@ -167,6 +169,79 @@ export class AnywhereBridge {
     }
   }
 
+  private async tryUnifiedPreStep(botId: string, input: PreStepInput): Promise<unknown[] | undefined> {
+    if (this.config.unifiedInjection !== true || this.unifiedInjectionDisabled) return undefined
+    if (typeof this.hub.prepareInjection !== 'function') return undefined
+    const sid = input.agent.id
+    const prev = this.unifiedInjectionState.get(sid) ?? { sectionHashes: {} }
+    const executionMode = this.config.executionMode ?? 'server'
+    const res = await this.hub.prepareInjection(
+      botId,
+      {
+        turn: input.turn,
+        executorKind: 'dsh-builtin',
+        executionMode,
+        hostDelegate: botId !== 'chief',
+        clientState: {
+          ...(prev.contractHash && !prev.reset ? { contractHash: prev.contractHash } : {}),
+          sectionHashes: prev.reset ? {} : prev.sectionHashes,
+          ...(prev.reset ? { reset: true } : {}),
+        },
+      },
+      input.signal,
+    )
+    if (res.kind === 'unsupported') {
+      this.unifiedInjectionDisabled = true
+      return undefined
+    }
+    if (res.kind !== 'ok') return undefined
+
+    this.stats.unifiedPrepared += 1
+    const { bundle } = res
+    const nextHashes: Record<string, string> = prev.reset ? {} : { ...prev.sectionHashes }
+    const out: unknown[] = []
+    const appliedSections: string[] = []
+    for (const delta of bundle.contextDeltas) {
+      if (delta.kind === 'time' && !this.config.injectTime) continue
+      if ((delta.kind === 'board' || delta.kind === 'project_board') && !this.config.injectBoard) continue
+      if (delta.kind === 'vault_overview' && !this.config.injectVault) continue
+      if (delta.kind === 'memory' && !this.config.injectMemory) continue
+      nextHashes[delta.kind] = delta.hash
+      appliedSections.push(delta.kind)
+      out.push(this.host.makeMessage(delta.text, delta.sourceKind))
+      if (delta.kind === 'board' || delta.kind === 'project_board') this.stats.boardInjected += 1
+      else if (delta.kind === 'vault_overview') this.stats.vaultInjected += 1
+      else if (delta.kind === 'memory') this.stats.memoryInjected += 1
+    }
+    for (const skipped of bundle.skippedSections) {
+      if (skipped === 'board' || skipped === 'project_board') this.stats.boardSkipped += 1
+      else if (skipped === 'vault_overview') this.stats.vaultSkipped += 1
+      else if (skipped === 'memory') this.stats.memorySkipped += 1
+    }
+    this.unifiedInjectionState.set(sid, { contractHash: bundle.contract.hash, sectionHashes: nextHashes, reset: false })
+
+    if (typeof this.hub.ackInjection === 'function') {
+      void this.hub.ackInjection(
+        botId,
+        {
+          receiptId: bundle.receiptId,
+          appliedBundleHash: bundle.bundleHash,
+          appliedContractHash: bundle.contract.hash,
+          appliedSections,
+          mountedTools: bundle.toolSurface.allowedTools,
+          executorKind: 'dsh-builtin',
+          executionMode,
+          hostDelegate: botId !== 'chief',
+        },
+        input.signal,
+      ).then((ackRes) => {
+        if (ackRes.ok) this.stats.unifiedAcked += 1
+        if (ackRes.driftDetected) this.stats.unifiedDriftDetected += 1
+      }).catch(() => undefined)
+    }
+    return out
+  }
+
   /**
    * agent/pre-step: the messages to append to this step's request (possibly none).
    * Only the first step of a turn gets a board, and only when its text changed since the last injection,
@@ -178,6 +253,11 @@ export class AnywhereBridge {
     const { agent } = input
     if (!this.locator.isChief(agent.id)) {
       if (input.step !== 1) return []
+      const owningBotForUnified = this.locator.agentIdForSession?.(agent.id)
+      if (owningBotForUnified !== undefined && this.locator.isBuiltInWorkerSession?.(agent.id) !== true) {
+        const unifiedOut = await this.tryUnifiedPreStep(owningBotForUnified, input)
+        if (unifiedOut !== undefined) return unifiedOut
+      }
       const proj = await this.resolveProjectForSession(agent.id, input.signal)
       if (proj === undefined) {
         // Custom subordinate `server-bot` sessions (not Chief, not Project Bot, not built-in Monitor/Reporter)
@@ -228,6 +308,8 @@ export class AnywhereBridge {
     // The first Chief session of a fresh team is recorded after its agent exists: mount lazily here.
     if (this.config.mountMcp) await this.ensureMcp(agent)
     if (input.step !== 1) return []
+    const unifiedChiefOut = await this.tryUnifiedPreStep('chief', input)
+    if (unifiedChiefOut !== undefined) return unifiedChiefOut
     // The user's local time comes first on every turn, so relative dates ("today", "Friday") never need a question.
     // Board, Vault overview, and Memory snapshot are fetched in parallel (bounded + hash/ETag gated) with zero extra latency.
     const out: unknown[] = []
@@ -319,6 +401,8 @@ export class AnywhereBridge {
     if (event.type === 'compaction/end' || event.type === 'compaction/summary') {
       this.memory.forget(sessionId)
       this.vault.forget(sessionId)
+      const prevInj = this.unifiedInjectionState.get(sessionId)
+      if (prevInj) prevInj.reset = true
       return
     }
     if (event.type === 'turn/start') {

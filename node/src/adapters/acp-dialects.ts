@@ -6,19 +6,33 @@
  * Adding a new ACP-compliant coding agent is a declarative entry here instead of a bespoke adapter file.
  */
 import { execFile, spawn } from 'node:child_process'
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { rm, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { join } from 'node:path'
 import type { AgentModeDecl } from '@anywhereai/protocol'
 import {
   cleanEnv,
-  findExecutable,
   getCachedShellSearchDirs,
   getCommonSearchDirs,
   resolveSpawnLaunch,
   windowsLocalAppDataBinDirectories,
 } from './env.ts'
+import {
+  STRUCTURED_EXTENDABLE_IDS,
+  applyPatchToAcpSpec,
+  applyProfileToAcpSpec,
+  isBundledDshRuntimeCommand,
+  isBundledDshRuntimePath,
+  resolveVersionedAcpSpec,
+  validateAgentProfilePatch,
+  validateVersionRules,
+  type AgentCapabilityOverrides,
+  type AgentProfileConfig,
+  type AgentProfileVersionRule,
+  type DeclarativeAuthCheck,
+  type DeclarativeFullAccessMode,
+} from './agent-profiles.ts'
 import type { ModelInfo, PermissionTier, RemoteSpawnTransport } from './types.ts'
 
 export interface AcpPermissionModes {
@@ -128,6 +142,8 @@ export interface AcpAgentSpec {
   readonly parseModelList?: (stdout: string) => ModelInfo[]
   /** Lightweight non-interactive CLI args to check sign-in status (e.g. `['status', '--format', 'json']`). */
   readonly authCheckArgs?: readonly string[]
+  /** Optional timeout (ms) for `authCheckArgs` (overrides default 5s local / 8s remote). */
+  readonly authCheckTimeoutMs?: number
   /** Interpret `authCheckArgs` output (and env) into `'yes' | 'no' | 'unknown'`. */
   readonly parseAuthStatus?: (res: {
     code: number | null
@@ -145,12 +161,22 @@ export interface AcpAgentSpec {
   readonly clientInfo?: { name: string; version: string }
   /** Human-readable CLI login hint shown in Settings. */
   readonly loginHint?: string
+  /** Exact terminal command to launch interactive login (e.g. `agy acp --login`), propagated to Web UI. */
+  readonly loginCommand?: string
+  /** Terminal command template to resume a session (`{{sessionId}}` placeholder), propagated to Web UI. */
+  readonly resumeCommand?: string
   /** Human-readable install command / hint shown for uninstalled agents. */
   readonly installHint?: string
   /** Session interoperability characteristics with the agent's own app/CLI. */
   readonly interop?: AcpInteropInfo
   /** True for user-defined custom ACP agents. */
   readonly custom?: boolean
+  /** Built-in ACP spec id this spec was derived from via `extends` (preserves dialect identity checks like `isAntigravity`). */
+  readonly extendsId?: string
+  /** Declarative capability overrides applied on top of runtime-detected ACP capabilities. */
+  readonly capabilityOverrides?: AgentCapabilityOverrides
+  /** Ordered version-gated patch rules evaluated dynamically against detected/server CLI version. */
+  readonly versionRules?: readonly AgentProfileVersionRule[]
   readonly dialect?: AcpDialectHooks
 }
 
@@ -159,9 +185,26 @@ export interface CustomAcpAgentConfig {
   id: string
   name: string
   command: string
-  args: string[]
+  args?: string[]
+  /** Optional built-in ACP dialect id to inherit hooks, auth probe, model grouping, and install dirs from. */
+  extends?: string
+  extraArgs?: string[]
+  fullModeArgs?: string[]
   env?: Record<string, string>
   loginHint?: string
+  loginCommand?: string
+  resumeCommand?: string
+  authCheck?: DeclarativeAuthCheck
+  permissionModes?: AcpPermissionModes
+  fullAccessMode?: DeclarativeFullAccessMode
+  defaultModes?: AgentModeDecl[]
+  withheldCommands?: string[]
+  compactCommand?: string
+  supportsResume?: boolean
+  autoApproveInFullMode?: boolean
+  clientCapabilities?: Record<string, unknown>
+  capabilities?: AgentCapabilityOverrides
+  versionRules?: AgentProfileVersionRule[]
 }
 
 const isRec = (v: unknown): v is Record<string, unknown> =>
@@ -485,6 +528,25 @@ export function parseCodeBuddyAuthStatus(res: {
   return 'unknown'
 }
 
+const AGY_AUTH_TRANSIENT_RE = /tls handshake timeout|timed?\s*out|econnrefused|econnreset|enotfound|eai_again|network\s+error|socket hang up|502\b|503\b|504\b/i
+const AGY_AUTH_SIGNED_OUT_RE = /please sign in|launch the cli without arguments to sign in|not logged in|authentication required|unauthenticated|invalid.*token|expired.*token/i
+
+/** Interpret `agy models` output into `'yes' | 'no' | 'unknown'` without false-negative demotions on network errors. */
+export function parseAntigravityAuthStatus(res: {
+  code: number | null
+  stdout: string
+  stderr: string
+  env?: NodeJS.ProcessEnv
+}): 'yes' | 'no' | 'unknown' {
+  const cleanOut = stripAnsiAndSpinner(res.stdout).trim()
+  const cleanErr = stripAnsiAndSpinner(res.stderr).trim()
+  const combined = `${cleanOut}\n${cleanErr}`.trim()
+  if (combined && AGY_AUTH_SIGNED_OUT_RE.test(combined)) return 'no'
+  if (res.code !== 0 && combined && AGY_AUTH_TRANSIENT_RE.test(combined)) return 'unknown'
+  if (res.code === 0 && parseAgyModelListing(cleanOut).length > 0) return 'yes'
+  return 'unknown'
+}
+
 /** Run an ACP spec's non-interactive auth check (local or over SSH remote transport). */
 export async function probeAcpAuthStatus(
   spec: AcpAgentSpec | undefined,
@@ -492,7 +554,7 @@ export async function probeAcpAuthStatus(
   opts: { env?: Record<string, string>; remote?: RemoteSpawnTransport; timeoutMs?: number } = {},
 ): Promise<'yes' | 'no' | 'unknown'> {
   if (!spec?.authCheckArgs || spec.authCheckArgs.length === 0 || !spec.parseAuthStatus) return 'unknown'
-  const timeoutMs = opts.timeoutMs ?? (opts.remote ? 8_000 : 5_000)
+  const timeoutMs = opts.timeoutMs ?? spec.authCheckTimeoutMs ?? (opts.remote ? 8_000 : 5_000)
   if (opts.remote) {
     try {
       const res = await opts.remote.exec({
@@ -826,11 +888,16 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     modelDiscovery: 'session',
     modelListArgs: ['models'],
     parseModelList: parseAgyModelListing,
+    authCheckArgs: ['models'],
+    authCheckTimeoutMs: 12_000,
+    parseAuthStatus: parseAntigravityAuthStatus,
     // Keep ephemeral model/command probes in `antigravity-cli` so Antigravity Desktop's summaries DB stays spotless.
     probeSessionArgs: () => ['--app-data-dir', 'antigravity-cli'],
     discardProbeSession: discardAgyListingSession,
     keepsEverySession: true,
-    loginHint: 'Sign in with Antigravity desktop or run `agy` / `agy acp --login` in terminal',
+    loginHint: 'Run `agy` or `agy acp --login` in terminal to sign in (CLI uses its own keychain login, separate from Antigravity Desktop)',
+    loginCommand: 'agy acp --login',
+    resumeCommand: 'agy --conversation {{sessionId}}',
     installHint: 'Install Antigravity CLI (`agy`) from Antigravity settings (~/.gemini/bin/agy)',
     interop: { exportToDesktop: 'native', importFromDesktop: true, storeLabel: 'Antigravity Desktop (~/.gemini/antigravity)' },
     dialect: ANTIGRAVITY_DIALECT,
@@ -1331,64 +1398,10 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
 
 const BY_ID = new Map<string, AcpAgentSpec>(ACP_LAUNCH_SPECS.map((s) => [s.id, s]))
 
-const INTERNAL_BOT_COMMAND_NAMES = new Set(['ds-bot'])
+export { isBundledDshRuntimePath }
+
 const RESERVED_CUSTOM_IDS = new Set(['dsh', 'ds-bot', 'claude', 'codex', 'chief', 'super'])
 const CUSTOM_ID_RE = /^[a-z0-9][a-z0-9_-]{1,39}$/
-const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/
-
-function baseExecutableName(rawCmd: string): string {
-  const s = rawCmd.trim()
-  if (!s) return ''
-  const parts = s.split(/[\\/]+/).filter(Boolean)
-  const base = (parts[parts.length - 1] ?? '').toLowerCase()
-  return base.replace(/\.(exe|cmd|bat|com|sh|mjs|cjs)$/i, '')
-}
-
-/** True when a path points inside AnywhereAI's own bundled internal DSH runtime (never a user's standalone CLI). */
-export function isBundledDshRuntimePath(rawPath: string): boolean {
-  const norm = rawPath.trim().replace(/\\/g, '/').toLowerCase()
-  if (!norm) return false
-  if (norm.includes('/dsh-runtime/')) return true
-  if (norm.includes('/runtime/node_modules/@deepseek-ai/dsh')) return true
-  if (norm.includes('/runtime/node_modules/.bin/dsh')) return true
-  if (norm.includes('/opt/anywhereai/') && (norm.endsWith('/host.mjs') || /\/dsh(\.(exe|cmd|bat|com|sh|mjs|cjs))?$/.test(norm))) {
-    return true
-  }
-  if (norm.endsWith('/runtime/host.mjs') || norm.endsWith('/runtime/src/host.mjs')) return true
-  return false
-}
-
-function isBundledDshRuntimeCommand(rawCmd: string, env?: Readonly<Record<string, string>>): boolean {
-  const cmd = rawCmd.trim()
-  if (!cmd) return false
-  if (INTERNAL_BOT_COMMAND_NAMES.has(baseExecutableName(cmd))) return true
-  if (isBundledDshRuntimePath(cmd)) return true
-  const expanded = cmd === '~'
-    ? homedir()
-    : (cmd.startsWith('~/') || cmd.startsWith('~\\'))
-      ? join(homedir(), cmd.slice(2))
-      : cmd
-  const candidates: string[] = []
-  if (isAbsolute(expanded) || /[\\/]/.test(expanded)) {
-    candidates.push(expanded)
-  } else {
-    const found = findExecutable(expanded)
-    if (found) candidates.push(found)
-    const envPath = env ? Object.entries(env).find(([k]) => k.toUpperCase() === 'PATH')?.[1] : undefined
-    if (envPath) {
-      const foundInEnv = findExecutable(expanded, envPath, [])
-      if (foundInEnv && !candidates.includes(foundInEnv)) candidates.push(foundInEnv)
-    }
-  }
-  for (const cand of candidates) {
-    if (INTERNAL_BOT_COMMAND_NAMES.has(baseExecutableName(cand)) || isBundledDshRuntimePath(cand)) return true
-    try {
-      const real = realpathSync(cand)
-      if (INTERNAL_BOT_COMMAND_NAMES.has(baseExecutableName(real)) || isBundledDshRuntimePath(real)) return true
-    } catch { /* missing or unreadable target */ }
-  }
-  return false
-}
 
 export function validateCustomAcpAgent(raw: unknown): CustomAcpAgentConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -1399,78 +1412,167 @@ export function validateCustomAcpAgent(raw: unknown): CustomAcpAgentConfig {
   if (!CUSTOM_ID_RE.test(id) || RESERVED_CUSTOM_IDS.has(id) || BY_ID.has(id)) {
     throw Object.assign(new Error(`Invalid or reserved ACP agent id: ${id || '(empty)'}`), { code: 'E_VALIDATION' })
   }
+  let extendsId: string | undefined
+  let parentSpec: AcpAgentSpec | undefined
+  if (r['extends'] !== undefined) {
+    const ext = typeof r['extends'] === 'string' ? r['extends'].trim().toLowerCase() : ''
+    const found = BY_ID.get(ext)
+    if (!ext || !found) {
+      throw Object.assign(new Error(`Unknown ACP agent dialect in extends: ${ext || '(empty)'}`), { code: 'E_VALIDATION' })
+    }
+    extendsId = ext
+    parentSpec = found
+  }
   const name = typeof r['name'] === 'string' ? r['name'].trim() : ''
   if (!name || name.length > 80 || /[\r\n\0]/.test(name)) {
     throw Object.assign(new Error('Agent display name must be 1-80 characters'), { code: 'E_VALIDATION' })
   }
-  const command = typeof r['command'] === 'string' ? r['command'].trim() : ''
+  const patch = validateAgentProfilePatch(r)
+  const command = patch.command ?? (parentSpec ? parentSpec.command : '')
   if (!command || command.length > 512 || command.startsWith('-') || /[\r\n\0]/.test(command)) {
     throw Object.assign(new Error('Agent command must be a valid binary name or path'), { code: 'E_VALIDATION' })
   }
-  const argsRaw = r['args']
-  const args: string[] = []
-  if (argsRaw !== undefined) {
-    if (!Array.isArray(argsRaw) || argsRaw.length > 64) {
-      throw Object.assign(new Error('Agent args must be an array of up to 64 strings'), { code: 'E_VALIDATION' })
-    }
-    for (const a of argsRaw) {
-      if (typeof a !== 'string' || a.length > 1_024 || /[\r\n\0]/.test(a)) {
-        throw Object.assign(new Error('Invalid ACP argument entry'), { code: 'E_VALIDATION' })
-      }
-      args.push(a)
-    }
-  }
-  let env: Record<string, string> | undefined
-  if (r['env'] !== undefined) {
-    if (!r['env'] || typeof r['env'] !== 'object' || Array.isArray(r['env'])) {
-      throw Object.assign(new Error('Agent env must be an object'), { code: 'E_VALIDATION' })
-    }
-    env = {}
-    for (const [k, v] of Object.entries(r['env'] as Record<string, unknown>)) {
-      if (!ENV_KEY_RE.test(k) || typeof v !== 'string' || v.length > 4_096 || /[\0]/.test(v)) {
-        throw Object.assign(new Error(`Invalid env variable: ${k}`), { code: 'E_VALIDATION' })
-      }
-      env[k] = v
-    }
-  }
-  if (isBundledDshRuntimeCommand(command, env)) {
+  if (isBundledDshRuntimeCommand(command, patch.env)) {
     throw Object.assign(new Error('Built-in DSH runtime cannot be registered as a custom ACP agent'), { code: 'E_VALIDATION' })
   }
-  const loginHint = typeof r['loginHint'] === 'string' && r['loginHint'].trim()
-    ? r['loginHint'].trim().slice(0, 240)
-    : undefined
+  const versionRules = validateVersionRules(r['versionRules'], patch.env)
+  const args = patch.args !== undefined ? patch.args : (extendsId ? undefined : [])
+  const loginHint = patch.loginHint ? patch.loginHint.slice(0, 240) : undefined
   return {
     id,
     name,
     command,
-    args,
-    ...(env && Object.keys(env).length > 0 ? { env } : {}),
+    ...(args !== undefined ? { args } : {}),
+    ...(extendsId ? { extends: extendsId } : {}),
+    ...(patch.extraArgs ? { extraArgs: patch.extraArgs } : {}),
+    ...(patch.fullModeArgs ? { fullModeArgs: patch.fullModeArgs } : {}),
+    ...(patch.env && Object.keys(patch.env).length > 0 ? { env: patch.env } : {}),
     ...(loginHint ? { loginHint } : {}),
+    ...(patch.loginCommand ? { loginCommand: patch.loginCommand } : {}),
+    ...(patch.resumeCommand ? { resumeCommand: patch.resumeCommand } : {}),
+    ...(patch.authCheck ? { authCheck: patch.authCheck } : {}),
+    ...(patch.permissionModes ? { permissionModes: patch.permissionModes } : {}),
+    ...(patch.fullAccessMode ? { fullAccessMode: patch.fullAccessMode } : {}),
+    ...(patch.defaultModes ? { defaultModes: patch.defaultModes } : {}),
+    ...(patch.withheldCommands ? { withheldCommands: patch.withheldCommands } : {}),
+    ...(patch.compactCommand ? { compactCommand: patch.compactCommand } : {}),
+    ...(patch.supportsResume !== undefined ? { supportsResume: patch.supportsResume } : {}),
+    ...(patch.autoApproveInFullMode !== undefined ? { autoApproveInFullMode: patch.autoApproveInFullMode } : {}),
+    ...(patch.clientCapabilities ? { clientCapabilities: patch.clientCapabilities } : {}),
+    ...(patch.capabilities ? { capabilities: patch.capabilities } : {}),
+    ...(versionRules ? { versionRules } : {}),
   }
 }
 
-export function specFromCustomAcp(cfg: CustomAcpAgentConfig): AcpAgentSpec {
-  const clean = validateCustomAcpAgent(cfg)
+function standaloneBaseSpecFromProfile(profile: AgentProfileConfig): AcpAgentSpec {
+  const command = profile.command ?? profile.commands?.[0] ?? profile.id
   return {
-    id: clean.id,
-    name: clean.name,
-    command: clean.command,
-    args: () => [...clean.args],
-    ...(clean.env ? { env: { ...clean.env } } : {}),
+    id: profile.id,
+    name: profile.name ?? profile.id,
+    command,
+    args: () => [],
     modelDiscovery: 'initialize',
     fallbackSessionDiscovery: true,
-    ...(clean.loginHint ? { loginHint: clean.loginHint } : {}),
-    interop: { exportToDesktop: 'cli_only', importFromDesktop: true, storeLabel: clean.name },
+    interop: { exportToDesktop: 'cli_only', importFromDesktop: true, storeLabel: profile.name ?? profile.id },
     custom: true,
     dialect: GENERIC_RESUMABLE_DIALECT,
   }
 }
 
-export function getAcpAgentSpec(id: string, customSpecs?: readonly CustomAcpAgentConfig[]): AcpAgentSpec | undefined {
+export function specFromCustomAcp(cfg: CustomAcpAgentConfig, detectedVersion?: string): AcpAgentSpec {
+  const clean = validateCustomAcpAgent(cfg)
+  const parent = clean.extends ? BY_ID.get(clean.extends) : undefined
+  const base: AcpAgentSpec = parent ?? {
+    id: clean.id,
+    name: clean.name,
+    command: clean.command,
+    args: () => [...(clean.args ?? [])],
+    modelDiscovery: 'initialize',
+    fallbackSessionDiscovery: true,
+    interop: { exportToDesktop: 'cli_only', importFromDesktop: true, storeLabel: clean.name },
+    custom: true,
+    dialect: GENERIC_RESUMABLE_DIALECT,
+  }
+  const layered = applyPatchToAcpSpec(base, clean, {
+    id: clean.id,
+    name: clean.name,
+    custom: true,
+    ...(parent ? { extendsId: parent.id } : {}),
+    ...(clean.versionRules || base.versionRules
+      ? { versionRules: [...(base.versionRules ?? []), ...(clean.versionRules ?? [])] }
+      : {}),
+  })
+  return detectedVersion ? resolveVersionedAcpSpec(layered, detectedVersion) : layered
+}
+
+export function getAcpAgentSpec(
+  id: string,
+  customSpecs?: readonly CustomAcpAgentConfig[],
+  profiles?: readonly AgentProfileConfig[],
+  detectedVersion?: string,
+): AcpAgentSpec | undefined {
+  const profile = profiles?.find((p) => p.id === id && p.enabled !== false)
+  if (profile) {
+    if (STRUCTURED_EXTENDABLE_IDS.has(profile.id) || (profile.extends && STRUCTURED_EXTENDABLE_IDS.has(profile.extends))) {
+      return undefined
+    }
+    const parent = profile.extends ? BY_ID.get(profile.extends) : BY_ID.get(id)
+    if (parent) {
+      return applyProfileToAcpSpec(parent, profile, detectedVersion)
+    }
+    const customMatch = customSpecs?.find((c) => c.id === id)
+    if (customMatch) {
+      return applyProfileToAcpSpec(specFromCustomAcp(customMatch), profile, detectedVersion)
+    }
+    if (profile.command || (profile.commands && profile.commands.length > 0)) {
+      return applyProfileToAcpSpec(standaloneBaseSpecFromProfile(profile), profile, detectedVersion)
+    }
+    return undefined
+  }
   const builtIn = BY_ID.get(id)
-  if (builtIn) return builtIn
+  if (builtIn) return detectedVersion ? resolveVersionedAcpSpec(builtIn, detectedVersion) : builtIn
   const custom = customSpecs?.find((c) => c.id === id)
-  return custom ? specFromCustomAcp(custom) : undefined
+  return custom ? specFromCustomAcp(custom, detectedVersion) : undefined
+}
+
+/** Resolve the full merged list of ACP specs: built-ins (with profile overrides), custom specs, and new profile-defined ACP specs. */
+export function resolveAllAcpSpecs(
+  customSpecs?: readonly CustomAcpAgentConfig[],
+  profiles?: readonly AgentProfileConfig[],
+): AcpAgentSpec[] {
+  const out: AcpAgentSpec[] = []
+  const seen = new Set<string>()
+  const activeProfiles = (profiles ?? []).filter((p) => p.enabled !== false)
+  const profileById = new Map(activeProfiles.map((p) => [p.id, p]))
+
+  for (const builtIn of ACP_LAUNCH_SPECS) {
+    const override = profileById.get(builtIn.id)
+    out.push(override ? applyProfileToAcpSpec(builtIn, override) : builtIn)
+    seen.add(builtIn.id)
+  }
+
+  for (const custom of customSpecs ?? []) {
+    if (seen.has(custom.id)) continue
+    try {
+      const base = specFromCustomAcp(custom)
+      const override = profileById.get(custom.id)
+      out.push(override ? applyProfileToAcpSpec(base, override) : base)
+      seen.add(custom.id)
+    } catch { /* skip malformed custom spec */ }
+  }
+
+  for (const profile of activeProfiles) {
+    if (seen.has(profile.id)) continue
+    if (STRUCTURED_EXTENDABLE_IDS.has(profile.id) || (profile.extends && STRUCTURED_EXTENDABLE_IDS.has(profile.extends))) {
+      continue
+    }
+    const spec = getAcpAgentSpec(profile.id, customSpecs, activeProfiles)
+    if (spec) {
+      out.push(spec)
+      seen.add(profile.id)
+    }
+  }
+  return out
 }
 
 export function commandsForAcpSpec(spec: Pick<AcpAgentSpec, 'command' | 'commands'>): readonly string[] {

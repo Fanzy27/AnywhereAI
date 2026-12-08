@@ -11,16 +11,23 @@ import {
   getAcpAgentSpec,
   isBundledDshRuntimePath,
   probeAcpAuthStatus,
-  specFromCustomAcp,
+  resolveAllAcpSpecs,
   type AcpAgentSpec,
   type AcpInteropInfo,
   type CustomAcpAgentConfig,
 } from './acp-dialects.ts'
+import {
+  mergeAgentCapabilities,
+  resolveStructuredProfile,
+  resolveVersionedAcpSpec,
+  type AgentProfileConfig,
+  type ResolvedStructuredProfile,
+} from './agent-profiles.ts'
 import { createDialectAcpAdapter } from './acp.ts'
 import { createClaudeAdapter } from './claude.ts'
 import { createCodexAdapter } from './codex.ts'
 import type { ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
-import type { AgentAdapter, PermissionTier, RemoteSpawnTransport } from './types.ts'
+import type { AgentAdapter, AgentAdapterMetadata, PermissionTier, RemoteSpawnTransport } from './types.ts'
 
 export interface ScannedAcpAgent {
   id: string
@@ -33,7 +40,10 @@ export interface ScannedAcpAgent {
   signedIn?: 'yes' | 'no' | 'unknown'
   transport: 'acp'
   custom?: boolean
+  extends?: string
   loginHint?: string
+  loginCommand?: string
+  resumeCommand?: string
   installHint?: string
   interop?: AcpInteropInfo
 }
@@ -41,9 +51,18 @@ export interface ScannedAcpAgent {
 export const BUILTIN_STRUCTURED_AGENT_IDS = ['claude', 'codex', 'dsh'] as const
 export const BUILTIN_ACP_AGENT_IDS: readonly string[] = ACP_LAUNCH_SPECS.map((s) => s.id)
 export const ALL_KNOWN_AGENT_IDS: readonly string[] = [...BUILTIN_STRUCTURED_AGENT_IDS, ...BUILTIN_ACP_AGENT_IDS]
+export const KNOWN_PROFILE_BASE_IDS: ReadonlySet<string> = new Set(['claude', 'codex', ...BUILTIN_ACP_AGENT_IDS])
 
-export function isKnownAgentId(id: string, customSpecs?: readonly CustomAcpAgentConfig[]): boolean {
-  return id === 'claude' || id === 'codex' || id === 'dsh' || getAcpAgentSpec(id, customSpecs) !== undefined
+export function isKnownAgentId(
+  id: string,
+  customSpecs?: readonly CustomAcpAgentConfig[],
+  profiles?: readonly AgentProfileConfig[],
+): boolean {
+  return id === 'claude'
+    || id === 'codex'
+    || id === 'dsh'
+    || resolveStructuredProfile(id, profiles) !== undefined
+    || getAcpAgentSpec(id, customSpecs, profiles) !== undefined
 }
 
 /** Resolve the first installed executable path across a spec's primary command and any aliases. */
@@ -87,11 +106,12 @@ async function probeAcpInstall(bin: string, custom?: boolean): Promise<{ install
   return { installed: Boolean(custom) }
 }
 
-/** Concurrently probe all built-in ACP coding agents plus any user-defined custom ACP agents. */
+/** Concurrently probe all built-in ACP coding agents, profile overrides/extensions, and user-defined custom ACP agents. */
 export async function scanInstalledAcpAgents(opts: {
   homeDir?: string
   includeMissing?: boolean
   customSpecs?: readonly CustomAcpAgentConfig[]
+  profiles?: readonly AgentProfileConfig[]
   skipShellRefresh?: boolean
   includeShellPath?: boolean
   searchPath?: string
@@ -101,12 +121,7 @@ export async function scanInstalledAcpAgents(opts: {
     await refreshSearchDirs().catch(() => undefined)
   }
   const home = opts.homeDir ?? homedir()
-  const allSpecs = [
-    ...ACP_LAUNCH_SPECS,
-    ...(opts.customSpecs ?? []).flatMap((c) => {
-      try { return [specFromCustomAcp(c)] } catch { return [] }
-    }),
-  ]
+  const allSpecs = resolveAllAcpSpecs(opts.customSpecs, opts.profiles)
   const results = await Promise.all(
     allSpecs.map(async (spec): Promise<ScannedAcpAgent> => {
       const resolved = resolveAcpExecutable(spec, {
@@ -122,17 +137,27 @@ export async function scanInstalledAcpAgents(opts: {
         installed: false,
         transport: 'acp',
         ...(spec.custom ? { custom: true } : {}),
+        ...(spec.extendsId ? { extends: spec.extendsId } : {}),
         ...(spec.loginHint ? { loginHint: spec.loginHint } : {}),
+        ...(spec.loginCommand ? { loginCommand: spec.loginCommand } : {}),
+        ...(spec.resumeCommand ? { resumeCommand: spec.resumeCommand } : {}),
         ...(spec.installHint ? { installHint: spec.installHint } : {}),
         ...(spec.interop ? { interop: spec.interop } : {}),
       }
       if (!resolved) return base
       const probed = await probeAcpInstall(resolved.path, spec.custom)
+      const effectiveSpec = probed.installed && probed.version
+        ? resolveVersionedAcpSpec(spec, probed.version)
+        : spec
       const signedIn = probed.installed
-        ? await probeAcpAuthStatus(spec, resolved.path, { ...(spec.env ? { env: spec.env } : {}) })
+        ? await probeAcpAuthStatus(effectiveSpec, resolved.path, { ...(effectiveSpec.env ? { env: effectiveSpec.env } : {}) })
         : 'unknown'
       return {
         ...base,
+        args: effectiveSpec.args({}),
+        ...(effectiveSpec.loginHint ? { loginHint: effectiveSpec.loginHint } : {}),
+        ...(effectiveSpec.loginCommand ? { loginCommand: effectiveSpec.loginCommand } : {}),
+        ...(effectiveSpec.resumeCommand ? { resumeCommand: effectiveSpec.resumeCommand } : {}),
         installed: probed.installed,
         path: resolved.path,
         ...(probed.version ? { version: probed.version.slice(0, 200) } : {}),
@@ -143,7 +168,85 @@ export async function scanInstalledAcpAgents(opts: {
   return opts.includeMissing ? results : results.filter((r) => r.installed)
 }
 
-/** Instantiate the appropriate adapter for any known agent id (`claude`, `codex`, built-in ACP, or custom ACP). */
+function wrapStructuredAdapterWithProfile(
+  inner: AgentAdapter,
+  initial: ResolvedStructuredProfile,
+  profiles: readonly AgentProfileConfig[],
+): AgentAdapter {
+  let current = initial
+  const listeners = new Set<() => void>()
+  const fingerprint = (r: ResolvedStructuredProfile): string =>
+    JSON.stringify([r.capabilityOverrides ?? null, r.loginHint ?? null, r.loginCommand ?? null, r.resumeCommand ?? null, r.defaultModes ?? null])
+
+  const emitChanged = (): void => {
+    for (const cb of [...listeners]) {
+      try { cb() } catch { /* ignore */ }
+    }
+  }
+
+  return {
+    get kind() { return inner.kind },
+    async detect() {
+      const res = await inner.detect()
+      if (res.version) {
+        const next = resolveStructuredProfile(initial.id, profiles, res.version)
+        if (next && fingerprint(next) !== fingerprint(current)) {
+          current = next
+          emitChanged()
+        }
+      }
+      return res
+    },
+    listModels: () => inner.listModels(),
+    ...(inner.catalog ? { catalog: () => inner.catalog!() } : {}),
+    ...(inner.defaultModel ? { defaultModel: () => inner.defaultModel!() } : {}),
+    capabilities() {
+      return mergeAgentCapabilities(inner.capabilities(), current.capabilityOverrides)
+    },
+    onCapabilitiesChanged(cb: () => void): () => void {
+      listeners.add(cb)
+      const unsubInner = inner.onCapabilitiesChanged?.(cb)
+      return () => {
+        listeners.delete(cb)
+        unsubInner?.()
+      }
+    },
+    metadata(): AgentAdapterMetadata {
+      const baseMeta = inner.metadata?.()
+      return {
+        ...(baseMeta ?? {}),
+        ...(current.loginHint ? { loginHint: current.loginHint } : {}),
+        ...(current.loginCommand ? { loginCommand: current.loginCommand } : {}),
+        ...(current.resumeCommand ? { resumeCommand: current.resumeCommand } : {}),
+        ...(current.defaultModes && current.defaultModes.length > 0 ? { defaultModes: current.defaultModes } : {}),
+      }
+    },
+    ...(inner.listSessions ? { listSessions: (cwd?: string) => inner.listSessions!(cwd) } : {}),
+    ...(inner.askSide ? { askSide: (opts) => inner.askSide!(opts) } : {}),
+    ...(inner.probeCapabilities ? { probeCapabilities: () => inner.probeCapabilities!() } : {}),
+    ...(inner.listCommands ? { listCommands: (opts) => inner.listCommands!(opts) } : {}),
+    open: (opts) => inner.open(opts),
+    ...(inner.configure ? { configure: (opts) => inner.configure!(opts) } : {}),
+    ...(inner.suggestTitle ? { suggestTitle: (snapshot) => inner.suggestTitle!(snapshot) } : {}),
+    ...(inner.syncTitle ? { syncTitle: (engineRef, title, cwd) => inner.syncTitle!(engineRef, title, cwd) } : {}),
+    ...(inner.loadHistory ? { loadHistory: (engineRef, opts) => inner.loadHistory!(engineRef, opts) } : {}),
+    dispose: () => inner.dispose(),
+  }
+}
+
+/** Return extra user-configured structured agent profiles (`extends: 'claude' | 'codex'`, excluding built-in `'claude'`/`'codex'`). */
+export function listCustomStructuredProfiles(profiles?: readonly AgentProfileConfig[]): ResolvedStructuredProfile[] {
+  if (!profiles || profiles.length === 0) return []
+  const out: ResolvedStructuredProfile[] = []
+  for (const p of profiles) {
+    if (p.enabled === false || p.id === 'claude' || p.id === 'codex') continue
+    const resolved = resolveStructuredProfile(p.id, profiles)
+    if (resolved) out.push(resolved)
+  }
+  return out
+}
+
+/** Instantiate the appropriate adapter for any known agent id (`claude`, `codex`, built-in ACP, profile-extended, or custom ACP). */
 export function createRegisteredAdapter(
   id: string,
   opts: {
@@ -152,10 +255,32 @@ export function createRegisteredAdapter(
     mode?: PermissionTier
     ownership?: ProviderOwnershipJournal
     customSpecs?: readonly CustomAcpAgentConfig[]
+    profiles?: readonly AgentProfileConfig[]
     remote?: RemoteSpawnTransport
     defaultCwd?: string
   } = {},
 ): AgentAdapter {
+  const structuredProfile = resolveStructuredProfile(id, opts.profiles)
+  if (structuredProfile) {
+    const mergedEnv = { ...(structuredProfile.env ?? {}), ...(opts.env ?? {}) }
+    const cmd = opts.command ?? structuredProfile.command ?? structuredProfile.baseRuntime
+    const baseAdapter = structuredProfile.baseRuntime === 'claude'
+      ? createClaudeAdapter(
+          { command: cmd, ...(Object.keys(mergedEnv).length > 0 ? { env: mergedEnv } : {}) },
+          {
+            ...(opts.ownership ? { ownership: opts.ownership } : {}),
+            ...(opts.remote ? { remote: opts.remote, transport: 'stream-json' } : {}),
+          },
+        )
+      : createCodexAdapter(
+          { command: cmd, ...(Object.keys(mergedEnv).length > 0 ? { env: mergedEnv } : {}) },
+          {
+            ...(opts.ownership ? { ownership: opts.ownership } : {}),
+            ...(opts.remote ? { remote: opts.remote } : {}),
+          },
+        )
+    return wrapStructuredAdapterWithProfile(baseAdapter, structuredProfile, opts.profiles ?? [])
+  }
   if (id === 'claude') {
     return createClaudeAdapter(
       { command: opts.command ?? 'claude', ...(opts.env ? { env: opts.env } : {}) },
@@ -177,7 +302,7 @@ export function createRegisteredAdapter(
   if (id === 'dsh') {
     throw new Error("Agent id 'dsh' is reserved for the built-in DSH Super Agent host; use 'dsh-acp' for a locally installed DeepSeek Harness CLI")
   }
-  if (getAcpAgentSpec(id, opts.customSpecs)) {
+  if (getAcpAgentSpec(id, opts.customSpecs, opts.profiles)) {
     return createDialectAcpAdapter(id, opts)
   }
   throw new Error(`Unsupported agent id: ${id}`)

@@ -492,3 +492,64 @@ test('DeviceNode.handleSessionsStatus falls back from flushing to authoritative 
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('Normal online streaming never spams core.outbox.drained and handleSessionsStatus respects idleTurnGraceMs before aborting', async () => {
+  const root = tmp()
+  const homeDir = join(root, 'home'); mkdirSync(homeDir, { recursive: true })
+  const stateDir = join(root, 'state'); mkdirSync(stateDir, { recursive: true })
+  const work = join(root, 'work'); mkdirSync(work, { recursive: true })
+  const hub = await FakeHub.start()
+  const ctrl = makeControllableAdapter()
+  const store = fileTokenStore(join(stateDir, 'token.json'))
+  const locations = resolveLocations({ homeDir, userDataDir: join(root, 'ud'), args: { home: join(root, 'aa-home'), vault: join(root, 'vault'), workspace: work } })
+  const node = new DeviceNode({
+    hubUrl: hub.url,
+    stateDir,
+    locations,
+    homeDir,
+    store,
+    discovery: { homeDir, autoSync: false },
+    device: { name: 'GraceMac', platform: 'macos', os: { name: 'macOS' }, app: { name: 'test', version: '0.1.0' } },
+    agents: [{ id: 'stub-1', adapter: ctrl.adapter }],
+    backoff: { baseMs: 20, capMs: 60 },
+    idleTurnGraceMs: 120,
+  })
+  hub.pairCodes.add('pair-grace-1')
+  try {
+    await node.link.pair('pair-grace-1')
+    await node.start()
+    await waitFor(() => hub.hellos.length === 1, 5_000, 'hello')
+
+    await hub.call('node.session.open', { agentId: 'stub-1', mode: 'new', cwd: work, writes: false, sessionId: 'ses_live_grace' })
+    const drainedBefore = hub.notifications.filter((n) => n.method === 'core.outbox.drained').length
+
+    // Simulate a spontaneous mid-turn event (e.g. kickoff turn whose turn/start was missed -> adapter.state() is 'idle'
+    // while BackgroundTurnGate opens the turn on text_delta)
+    ctrl.setState('idle')
+    ctrl.emitEvent({ kind: 'text_delta', text: '当前一切就绪，等你直接交代任务。' } as any)
+    await waitFor(() => node.link.outbox.size() === 0 && hub.eventsOf('ses_live_grace').some((e) => e.draft.kind === 'text_delta'), 3_000, 'live text_delta flushed')
+
+    // 1) Normal online live streaming flush must NOT emit core.outbox.drained
+    const drainedAfter = hub.notifications.filter((n) => n.method === 'core.outbox.drained').length
+    assert.equal(drainedAfter, drainedBefore, 'normal online streaming flushes must not emit core.outbox.drained')
+
+    // 2) Immediately after live text_delta (within idleTurnGraceMs): handleSessionsStatus reports running, NOT aborted
+    const stImmediate = await hub.call('node.sessions.status', {
+      sessions: [{ sessionId: 'ses_live_grace', agentId: 'stub-1', startedBy: 'you', turnCount: 0 }],
+    })
+    assert.equal(stImmediate.statuses[0].state, 'running', 'recently active open foreground turn must not be prematurely aborted')
+
+    // 3) Once silent past idleTurnGraceMs with still no turn_ended/digest: accurately reports aborted (runtime_idle_without_turn_end)
+    await new Promise((r) => setTimeout(r, 150))
+    const stStale = await hub.call('node.sessions.status', {
+      sessions: [{ sessionId: 'ses_live_grace', agentId: 'stub-1', startedBy: 'you', turnCount: 0 }],
+    })
+    assert.equal(stStale.statuses[0].state, 'idle')
+    assert.equal(stStale.statuses[0].outcome, 'aborted')
+    assert.equal(stStale.statuses[0].reason, 'runtime_idle_without_turn_end')
+  } finally {
+    await node.stop().catch(() => undefined)
+    await hub.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})

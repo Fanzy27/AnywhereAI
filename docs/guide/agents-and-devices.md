@@ -24,6 +24,44 @@ Automatically discovered on connected desktop and SSH devices:
 - **Chinese & Multilingual Coding CLIs**: Kimi CLI · Qwen Code · CodeBuddy · MiMo Code · Qoder CLI · MiniMax Code · GLM Agent · iFlow CLI
 - **ACP Bridges**: Claude Code (ACP) · Codex (ACP) · **+ any custom ACP agent** configured in Settings
 
+### Multi-Version CLI Profiles & Config-Only Adaptation (`agent-profiles.json`)
+
+You can run multiple versions of the same agent CLI side-by-side or adapt to minor CLI flag, mode, auth-probe, or capability changes **without recompiling AnywhereAI** by placing an `agent-profiles.json` file at `~/.anywhereai/agent-profiles.json` (or setting `AA_AGENT_PROFILES=/path/to/agent-profiles.json`):
+
+```json
+{
+  "version": 1,
+  "profiles": [
+    {
+      "id": "antigravity",
+      "versionRules": [
+        {
+          "whenVersion": ">=1.5.25",
+          "capabilities": { "fork": "native" }
+        },
+        {
+          "whenVersion": ">=1.6.0",
+          "extraArgs": ["--experimental-flag"]
+        }
+      ]
+    },
+    {
+      "id": "antigravity-canary",
+      "name": "Antigravity Canary",
+      "extends": "antigravity",
+      "command": "/opt/agy-canary/agy",
+      "env": { "AGY_APP_DATA_DIR": "antigravity-canary" },
+      "loginCommand": "/opt/agy-canary/agy acp --login",
+      "resumeCommand": "/opt/agy-canary/agy --conversation {{sessionId}}"
+    }
+  ]
+}
+```
+
+- **`extends`**: inherits all built-in dialect hooks, model grouping, auth probing, and session cleanup (`antigravity`, `cursor`, `claude`, `codex`, or any built-in ACP id) so two CLI versions coexist cleanly with separate ids.
+- **`versionRules[].whenVersion`**: supports semver ranges (`>=`, `<=`, `>`, `<`, `=`, `^`, `~`, `*`, space/comma AND, `||` OR) evaluated against the CLI's detected `--version` and ACP `initialize.agentInfo.version`.
+- **Supported overrides**: `command`, `commands`, `args`, `extraArgs`, `fullModeArgs`, `env`, `authCheck` (`args`, `signedInPattern`, `signedOutPattern`, `transientErrorPattern`, `envKeys`, `timeoutMs`), `loginHint`, `loginCommand`, `resumeCommand`, `permissionModes`, `fullAccessMode`, `defaultModes`, `withheldCommands`, `compactCommand`, `clientCapabilities`, and `capabilities`.
+
 ---
 
 ## Multi-Device Session Model
@@ -46,8 +84,8 @@ Device (MacBook Pro / Windows PC / Linux Server / SSH Host)
 | **Claude Code** | ✅ Yes (`snapshot`) | Native `side_question` control channel (`queryHandle.askSideQuestion` / stream-json `control_request`, same wire path as `/btw`; cold `--no-session-persistence --resume` fallback) | **Yes** — 1 extra read-only cloud LLM call (no tools, `skipCacheWrite`, reuses active prompt cache) |
 | **OpenAI Codex** | ✅ Yes (`fork`, `snapshot`) | Ephemeral `codex app-server` `thread/fork` (`ephemeral: true`, read-only sandbox, `approvalPolicy: never`) / `thread/start` | **Yes** — 1 extra read-only cloud LLM call on an ephemeral thread |
 | **DeepSeek Harness (DSH)** | ✅ Yes (`snapshot`) | Native in-memory session snapshot (`requestHeader` + `trimToolBoundary(deriveMessages)`) streamed via `ctx.get('llm').stream()` with zero tools and zero session writes | **Yes** — 1 extra read-only cloud LLM call (reuses prompt prefix cache) |
-| **Antigravity (`agy`)** | ❌ Digest only (`digest`) | `/btw` is TUI-only (`agy -p` rejects it; ACP exposes no fork/side RPC) — degrades to Hub historical digest with explicit UI & response notice | **No** — zero model call, zero extra cost |
-| **Cursor (`cursor-agent`)** | ❌ Digest only (`digest`) | `/btw` is TUI-only (ACP exposes no fork/side RPC) — degrades to Hub historical digest with explicit UI & response notice | **No** — zero model call, zero extra cost |
+| **Antigravity (`agy`)** | ✅ Yes (`fork`, when CLI advertises ACP `session/fork`) | Native ACP `session/fork` read-only side-ask (verified on `agy >= 1.5.25`); older CLI builds without `session/fork` automatically degrade to Hub historical digest with explicit UI & response notice | **Yes** when `fork` is used (1 extra read-only cloud LLM call); **No** when degraded to digest |
+| **Cursor (`cursor-agent`)** | ❌ Digest only (`digest`, unless CLI advertises ACP `session/fork`) | `/btw` is TUI-only (degrades to Hub historical digest unless the installed CLI advertises ACP `session/fork`) | **No** when degraded to digest |
 
 Whenever side-ask degrades to `digest` (executor unsupported, device offline, native call failure, or timeout), the server returns `model_asked: false`, `degraded: true`, `degradation_reason`, and `degradation_notice`, and the chat transcript explicitly flags that no model was asked.
 5. **Crash Recovery & Boot Reconciliation**: Every Device Node runs child agents under a POSIX process-group supervisor with an ownership journal and reconnect `bootId` reconciliation so restarts cleanly settle orphaned turns.

@@ -18,7 +18,8 @@ import { CodexStreamProjection } from './codex-stream.ts'
 import type { JsonRpcPeer } from './jsonrpc.ts'
 import { CodexSharedServerPool, type PooledCodexServer } from './codex-pool.ts'
 import type { ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
-import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, EngineSessionMeta, SideAskOptions, SideAskResult, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport, LocalAttachment, CommandListResult, ConfigureSessionOptions, ExecuteCommandOptions, ExecuteCommandResult } from './types.ts'
+import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, LiveCapabilitySnapshot, EngineSessionMeta, SideAskOptions, SideAskResult, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport, LocalAttachment, CommandListResult, ConfigureSessionOptions, ExecuteCommandOptions, ExecuteCommandResult } from './types.ts'
+import type { ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 import { stripLocalAttachments } from '../attachments.ts'
 
 export interface CodexSkillEntry {
@@ -304,6 +305,8 @@ class CodexSession implements AdapterSession {
   taskEnded = false
   readonly agentPath: readonly string[]
   server: PooledCodexServer | undefined
+  /** Isolated per-Bot runtime configuration (Batch 3): blocks host shell/file approvals and runs in dedicated CODEX_HOME. */
+  botRuntime: ResolvedBotRuntime | undefined
   private readonly host: CodexHost
   private readonly idWaiters: Array<(id: string | undefined) => void> = []
   private idleTimer: NodeJS.Timeout | undefined
@@ -673,6 +676,80 @@ class CodexSession implements AdapterSession {
       hasChildren: parentsWithKids.has(id),
     }))
     return { supported: rows.length > 0, subagents: rows }
+  }
+
+  /** Live MCP server & tool introspection via `codex app-server` `mcpServerStatus/list`. */
+  async inspectCapabilities(): Promise<LiveCapabilitySnapshot> {
+    if (this.dead) {
+      return {
+        liveVerified: true,
+        isolated: Boolean(this.botRuntime),
+        mountedTools: [],
+        mountedMemoryTools: [],
+        mcpServerStatuses: [{ name: 'anywhere', status: 'disconnected', error: 'codex session closed', toolCount: 0 }],
+      }
+    }
+    try {
+      const rpc = this.host.peer(this)
+      const res = (await rpc.request('mcpServerStatus/list', {}, { timeout: 15_000 })) as {
+        data?: Array<{
+          name?: unknown
+          runtimeStatus?: unknown
+          tools?: Record<string, unknown> | null
+          toolsError?: unknown
+        }>
+      } | undefined
+      const rows = Array.isArray(res?.data) ? res.data : []
+      const mountedTools: string[] = []
+      const mountedMemoryTools: string[] = []
+      const mcpServerStatuses: Array<{ name: string; status: string; error?: string; toolCount?: number }> = []
+      const seenServers = new Set<string>()
+      for (const entry of rows) {
+        const name = typeof entry?.name === 'string' ? entry.name : ''
+        if (!name) continue
+        seenServers.add(name)
+        const toolsObj = entry.tools && typeof entry.tools === 'object' ? Object.keys(entry.tools) : []
+        const toolsErr = typeof entry.toolsError === 'string' && entry.toolsError.trim() !== '' ? entry.toolsError.trim() : undefined
+        const rt = entry.runtimeStatus
+        const rtStatus = typeof rt === 'string'
+          ? rt
+          : (rt && typeof rt === 'object' && typeof (rt as Record<string, unknown>)['status'] === 'string'
+            ? String((rt as Record<string, unknown>)['status'])
+            : undefined)
+        const status = toolsErr
+          ? 'failed'
+          : (rtStatus ?? (toolsObj.length > 0 ? 'connected' : 'disconnected'))
+        mcpServerStatuses.push({ name, status, ...(toolsErr ? { error: toolsErr } : {}), toolCount: toolsObj.length })
+        if (name === 'anywhere') {
+          for (const tn of toolsObj) mountedTools.push(tn.startsWith('mcp__anywhere__') ? tn : `mcp__anywhere__${tn}`)
+        } else if (name === 'anywhere-memory') {
+          for (const tn of toolsObj) mountedMemoryTools.push(tn.startsWith('mcp__anywhere-memory__') ? tn : `mcp__anywhere-memory__${tn}`)
+        }
+      }
+      if (this.botRuntime) {
+        for (const reqName of ['anywhere', 'anywhere-memory']) {
+          if (!seenServers.has(reqName)) {
+            mcpServerStatuses.push({ name: reqName, status: 'missing', error: `required MCP server "${reqName}" not registered in codex app-server`, toolCount: 0 })
+          }
+        }
+      }
+      return {
+        liveVerified: true,
+        isolated: Boolean(this.botRuntime),
+        mountedTools,
+        mountedMemoryTools,
+        mcpServerStatuses,
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return {
+        liveVerified: true,
+        isolated: Boolean(this.botRuntime),
+        mountedTools: [],
+        mountedMemoryTools: [],
+        mcpServerStatuses: [{ name: 'anywhere', status: 'failed', error: msg.slice(0, 400), toolCount: 0 }],
+      }
+    }
   }
 
   close(): Promise<void> {
@@ -1541,6 +1618,17 @@ class CodexHost {
     }
 
     if (method === ELICITATION) {
+      // Batch 3 isolated Bot mode: Codex 0.173 gates MCP tool calls behind `mcpServer/elicitation/request`
+      // (`_meta.codex_approval_kind === 'mcp_tool_call'`) when `approval_policy = "on-request"`.
+      // Auto-accept ONLY for THIS Bot's explicitly authorized Hub/Memory/bound MCP servers (Core Hub enforces
+      // all role whitelists and Batch 1 security gates); decline everything else and all user-session elicitations!
+      const botRt = t.rootSession().botRuntime
+      const srvName = typeof p?.serverName === 'string' ? p.serverName : ''
+      const metaObj = p?._meta && typeof p._meta === 'object' ? (p._meta as Record<string, unknown>) : undefined
+      const isToolApproval = metaObj?.['codex_approval_kind'] === 'mcp_tool_call' || p?.['requestedSchema'] === undefined
+      if (botRt && srvName !== '' && botRt.allowedMcpServerNames.includes(srvName) && isToolApproval) {
+        return Promise.resolve({ action: 'accept', content: {}, _meta: null })
+      }
       // An MCP server asks the client for input/auth. The platform cannot answer a third-party elicitation form, and a
       // silent accept would let a server collect data the user never saw: decline explicitly so Codex reports it back.
       return Promise.resolve({ action: 'decline', content: null, _meta: null })
@@ -1549,6 +1637,10 @@ class CodexHost {
       // Client-provided dynamic tools are not registered by this node; answer the call as a failed tool instead of
       // leaving Codex waiting on a protocol error.
       return Promise.resolve({ contentItems: [{ type: 'inputText', text: 'AnywhereAI does not provide dynamic tools to Codex.' }], success: false })
+    }
+    if (t.rootSession().botRuntime && (NEW_APPROVALS.has(method) || LEGACY_APPROVALS.has(method) || method === PERMISSIONS)) {
+      // Batch 1 + Batch 3 host isolation invariant: an isolated Codex Bot NEVER runs host shell commands or mutates host files!
+      return Promise.resolve(refusalFor(method))
     }
 
     // approvals: the real decision enum of the method (no availableDecisions in the real schema; tolerated if a build adds it)
@@ -1718,8 +1810,11 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
     ...(options.remote ? { remote: options.remote } : {}),
   })
   const host = new CodexHost(spec, pool)
+  /** Isolated per-Bot CodexHost instances (each keyed by isolated CODEX_HOME + token fingerprint; zero sharing across Bots or user ~/.codex). */
+  const botHosts = new Map<string, CodexHost>()
   const idleMs = options.idleReclaimMs ?? 600_000
   let lastSessionCwd: string | undefined
+  const allCodexHosts = (): CodexHost[] => [host, ...botHosts.values()]
   return {
     kind: 'codex',
     async detect(): Promise<DetectResult> {
@@ -1743,7 +1838,7 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
         fork: 'native', ask: ['fork', 'snapshot'], steer: true,
         queue: { supported: true, durable: false }, withdraw: false, discover: true, resume: true,
         forkProbe: 'schema_confirmed_turn_unverified',
-        transport: 'app-server', contextUsage: true, subagents: true,
+        transport: 'app-server', contextUsage: true, mcpServers: true, subagents: true,
         terminalHandoff: true, approvalEnforcement: true,
         commands: true, skills: true, planMode: true, compact: true,
       }
@@ -1874,39 +1969,70 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
       }
     },
     async open(opts: OpenOptions): Promise<AdapterSession> {
-      const rpc = await host.ensure({ allowDraining: false })
-      const s = new CodexSession(opts.sessionId, host, idleMs)
-      host.trackThread(s)
-      lastSessionCwd = opts.cwd
-      const explicitProf = isCodexPermissionModeId(opts.modeId) ? CODEX_PERMISSION_PROFILES[opts.modeId] : undefined
-      const effectiveTier = opts.mode ?? 'full'
-      const params = {
-        cwd: opts.cwd,
-        ...(opts.system ? { developerInstructions: opts.system } : {}),
-        ...(opts.model && opts.model !== 'default' ? { model: opts.model } : {}),
-        ...(explicitProf
-          ? { sandbox: explicitProf.sandbox, approvalPolicy: explicitProf.approvalPolicy }
-          : { sandbox: SANDBOX[effectiveTier], approvalPolicy: effectiveTier === 'full' ? 'never' : 'on-request' }),
+      let targetHost = host
+      if (opts.botRuntime) {
+        // Isolated Bot runtime: dedicated CodexHost with isolated CODEX_HOME, HOME, config.toml, and AA_BOT_MCP_TOKEN!
+        const isolatedSpec: LaunchSpec = {
+          command: spec.command,
+          ...(spec.args ? { args: [...spec.args] } : {}),
+          env: { ...opts.botRuntime.isolatedEnv },
+        }
+        const hostKey = `${opts.botRuntime.botId}\u0000${opts.botRuntime.configDir}\u0000${opts.botRuntime.botToken.slice(-8)}`
+        let existingBotHost = botHosts.get(hostKey)
+        if (!existingBotHost) {
+          // Close any superseded host for this same botId (e.g. rotated token / config change)
+          for (const [k, oldHost] of botHosts) {
+            if (k.startsWith(`${opts.botRuntime.botId}\u0000`) && k !== hostKey) {
+              botHosts.delete(k)
+              void oldHost.close().catch(() => undefined)
+            }
+          }
+          existingBotHost = new CodexHost(isolatedSpec, pool)
+          botHosts.set(hostKey, existingBotHost)
+        }
+        targetHost = existingBotHost
       }
-      s.model = opts.model && opts.model !== 'default' ? opts.model : undefined
+      const rpc = await targetHost.ensure({ allowDraining: false })
+      const s = new CodexSession(opts.sessionId, targetHost, idleMs)
+      s.botRuntime = opts.botRuntime
+      targetHost.trackThread(s)
+      const effectiveCwd = opts.botRuntime ? opts.botRuntime.workspaceDir : opts.cwd
+      if (!opts.botRuntime) lastSessionCwd = opts.cwd
+      const explicitProf = opts.botRuntime ? undefined : (isCodexPermissionModeId(opts.modeId) ? CODEX_PERMISSION_PROFILES[opts.modeId] : undefined)
+      const effectiveTier = opts.botRuntime ? 'read' : (opts.mode ?? 'full')
+      const effectiveModel = opts.model && opts.model !== 'default' ? opts.model : opts.botRuntime?.providerAuth?.model
+      const effectiveInstructions = opts.botRuntime ? opts.botRuntime.systemContract : opts.system
+      const params = {
+        cwd: effectiveCwd,
+        ...(effectiveInstructions ? { developerInstructions: effectiveInstructions } : {}),
+        ...(effectiveModel && effectiveModel !== 'default' ? { model: effectiveModel } : {}),
+        ...(opts.botRuntime
+          ? { sandbox: 'read-only', approvalPolicy: 'on-request' }
+          : explicitProf
+            ? { sandbox: explicitProf.sandbox, approvalPolicy: explicitProf.approvalPolicy }
+            : { sandbox: SANDBOX[effectiveTier], approvalPolicy: effectiveTier === 'full' ? 'never' : 'on-request' }),
+      }
+      s.model = effectiveModel && effectiveModel !== 'default' ? effectiveModel : undefined
       s.effort = opts.effort
-      s.cwd = opts.cwd
-      s.lastPermissionModeId = explicitProf ? explicitProf.sandbox : SANDBOX[effectiveTier]
-      if (opts.planMode === true || opts.modeId === 'plan') {
-        s.planMode = true
-        s.modeId = 'plan'
-      } else if (explicitProf) {
-        s.planMode = false
-        s.modeId = explicitProf.sandbox
-      } else if (opts.modeId === 'default' || opts.planMode === false) {
-        s.planMode = false
-        s.modeId = 'default'
+      s.cwd = effectiveCwd
+      s.lastPermissionModeId = opts.botRuntime ? 'read-only' : (explicitProf ? explicitProf.sandbox : SANDBOX[effectiveTier])
+      if (!opts.botRuntime) {
+        if (opts.planMode === true || opts.modeId === 'plan') {
+          s.planMode = true
+          s.modeId = 'plan'
+        } else if (explicitProf) {
+          s.planMode = false
+          s.modeId = explicitProf.sandbox
+        } else if (opts.modeId === 'default' || opts.planMode === false) {
+          s.planMode = false
+          s.modeId = 'default'
+        }
       }
       if (opts.engineRef !== undefined) {
         s.threadId = opts.engineRef
         try {
           const resumed = (await rpc.request('thread/resume', { threadId: opts.engineRef, ...params }, { timeout: 30_000 })) as { collaborationMode?: unknown } | undefined
-          if (opts.planMode === undefined && opts.modeId === undefined && resumed?.collaborationMode !== undefined) {
+          if (!opts.botRuntime && opts.planMode === undefined && opts.modeId === undefined && resumed?.collaborationMode !== undefined) {
             const rawMode = resumed.collaborationMode
             const modeId = typeof rawMode === 'string'
               ? rawMode
@@ -1918,8 +2044,8 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
               s.planMode = modeId === 'plan'
             }
           }
-          host.claimRootThread(s, opts.engineRef)
-          if (s.planMode) await host.applyCollaborationMode(s, 'plan')
+          targetHost.claimRootThread(s, opts.engineRef)
+          if (s.planMode) await targetHost.applyCollaborationMode(s, 'plan')
           return s
         } catch (err) {
           s.threadId = undefined
@@ -1937,21 +2063,24 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
         if (/unknown field|invalid params|-32602|threadSource/i.test(msg)) {
           r = (await rpc.request('thread/start', params, { timeout: 60_000 })) as { thread?: { id?: string }; threadId?: string; model?: string } | undefined
         } else {
-          host.forget(s)
+          targetHost.forget(s)
           throw err
         }
       }
       if (typeof r?.model === 'string') s.model = r.model
       const id = r?.thread?.id ?? r?.threadId
-      if (id === undefined) { host.forget(s); throw new Error('thread/start returned no id') }
-      host.claimRootThread(s, id)
-      if (s.planMode) await host.applyCollaborationMode(s, 'plan')
+      if (id === undefined) { targetHost.forget(s); throw new Error('thread/start returned no id') }
+      targetHost.claimRootThread(s, id)
+      if (s.planMode) await targetHost.applyCollaborationMode(s, 'plan')
       if (opts.title && opts.title.trim()) {
         void rpc.request('thread/name/set', { threadId: id, name: opts.title.trim().slice(0, 200) }, { timeout: 10_000 }).catch(() => undefined)
       }
       return s
     },
-    dispose(): Promise<void> { return host.close() },
+    async dispose(): Promise<void> {
+      await Promise.all(allCodexHosts().map((h) => h.close().catch(() => undefined)))
+      botHosts.clear()
+    },
   }
 }
 

@@ -15,6 +15,21 @@
  */
 import type { SessionEventDraft, ApprovalDecision, AgentCapabilities, InputOrigin, SubagentEntry, SlashCommandDecl, AgentModeDecl, WorkingMode } from '@anywhereai/protocol'
 import type { SupervisedProcess } from '../runtime/supervisor.ts'
+import type { ResolvedBotRuntime } from '../bot-executor-isolation.ts'
+
+/** Live runtime capability & MCP tool verification snapshot returned by an isolated Bot `AdapterSession`. */
+export interface LiveCapabilitySnapshot {
+  readonly liveVerified: boolean
+  readonly isolated: boolean
+  readonly mountedTools: readonly string[]
+  readonly mountedMemoryTools: readonly string[]
+  readonly mcpServerStatuses: readonly {
+    readonly name: string
+    readonly status: string
+    readonly error?: string | undefined
+    readonly toolCount?: number | undefined
+  }[]
+}
 
 export interface LocalAttachment {
   id: string
@@ -166,6 +181,8 @@ export interface OpenOptions {
   /** Initial plan mode / agent mode selection. */
   planMode?: boolean | undefined
   modeId?: string | undefined
+  /** Isolated per-Bot runtime configuration (`claude` / `codex` Batch 3 Bot executors). */
+  botRuntime?: ResolvedBotRuntime | undefined
 }
 
 export interface CommandListResult {
@@ -269,6 +286,8 @@ export interface AdapterSession {
   listCommands?(): Promise<CommandListResult>
   /** Execute a slash command or skill inside this live session. */
   executeCommand?(opts: ExecuteCommandOptions): Promise<ExecuteCommandResult>
+  /** Live runtime introspection of mounted MCP servers & tool names for isolated Bot injection ack & drift detection. */
+  inspectCapabilities?(): Promise<LiveCapabilitySnapshot>
 }
 
 /** Optional parameters for native session fork. */
@@ -294,6 +313,13 @@ export interface SideAskOptions {
 }
 export interface SideAskResult { text: string; forkRef?: string; includesInflight?: boolean }
 
+export interface AgentAdapterMetadata {
+  loginHint?: string | undefined
+  loginCommand?: string | undefined
+  resumeCommand?: string | undefined
+  defaultModes?: readonly AgentModeDecl[] | undefined
+}
+
 export interface AgentAdapter {
   /** `claude` | `codex` | `acp` | `oar:<runtime>`. */
   readonly kind: string
@@ -308,6 +334,10 @@ export interface AgentAdapter {
   defaultModel?(): string | undefined
   /** Capabilities declared in node.hello. */
   capabilities(): AgentCapabilities
+  /** Subscribe to runtime capability/version updates (e.g. after ACP `initialize` advertises `fork`). */
+  onCapabilitiesChanged?(cb: () => void): () => void
+  /** Declarative adapter metadata propagated into `node.hello` / `core.node.update`. */
+  metadata?(): AgentAdapterMetadata
   /** Engine-side sessions the CLI created itself, when the adapter can ask the engine (Codex `thread/list`). */
   listSessions?(cwd?: string): Promise<EngineSessionMeta[]>
   /** Side question (fork / snapshot). Absent => the node answers `E_FORK_UNSUPPORTED` with a hint so the hub falls back to digest. */

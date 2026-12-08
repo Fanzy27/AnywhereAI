@@ -22,7 +22,8 @@ import { buildClaudeUserContent, claudeConfigDirFor, ClaudeSdkSession, classifyC
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
 import { writeClaudeCustomTitle } from '../discovery/native-sync.ts'
-import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport, LocalAttachment, CommandListResult, ConfigureSessionOptions, ExecuteCommandOptions, ExecuteCommandResult, ForkOptions, PermissionTier, SideAskOptions, SideAskResult } from './types.ts'
+import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport, LocalAttachment, CommandListResult, ConfigureSessionOptions, ExecuteCommandOptions, ExecuteCommandResult, ForkOptions, LiveCapabilitySnapshot, PermissionTier, SideAskOptions, SideAskResult } from './types.ts'
+import { isAllowedBotMcpTool, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 import { stripLocalAttachments } from '../attachments.ts'
 import { extractToolCallDescription } from './background-helpers.ts'
 import { lineSplitter } from './jsonrpc.ts'
@@ -270,6 +271,14 @@ class ClaudeSession implements AdapterSession {
   private turnContextTokens: number | undefined
   /** In-flight `get_context_usage` control requests awaiting `control_response`. */
   private readonly pendingContextRequests = new Set<string>()
+  /** Isolated per-Bot runtime configuration (Batch 3). When set, disables host tools and enforces strict MCP-only access. */
+  private botRuntime: ResolvedBotRuntime | undefined
+  /** Live MCP server statuses and tool list observed from `system/init` or `mcp_status` control responses. */
+  private initTools: string[] = []
+  private initMcpServers: Array<{ name: string; status: string; error?: string }> = []
+  private controlInitialized = false
+  private readonly pendingInitRequests = new Map<string, () => void>()
+  private readonly pendingMcpStatusRequests = new Map<string, (servers: Array<Record<string, unknown>>) => void>()
 
   /** Best-effort query of real context window & usage after a turn settles (parity with `ClaudeSdkSession.refreshContextUsage`). */
   private requestContextUsage(): void {
@@ -386,43 +395,61 @@ class ClaudeSession implements AdapterSession {
   }
 
   private async doStart(opts: OpenOptions): Promise<void> {
-    this.mode = opts.mode ?? 'full'
-    this.cwd = opts.cwd
+    this.botRuntime = opts.botRuntime
+    this.mode = opts.botRuntime ? 'full' : (opts.mode ?? 'full')
+    this.cwd = opts.botRuntime ? opts.botRuntime.workspaceDir : opts.cwd
     this.effort = opts.effort
-    this.planMode = opts.planMode === true || opts.modeId === 'plan' || this.mode === 'read'
+    this.planMode = opts.botRuntime ? false : (opts.planMode === true || opts.modeId === 'plan' || this.mode === 'read')
     // Fixture scripts ride in spec.args ahead of the real CLI flags. The stream-json formats only exist in print mode.
     const args = [...(this.spec.args ?? []), '--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages']
     // A resumed CLI does not emit system/init until its first user message. The platform's engineRef is already the
     // authoritative id, so publish it immediately; waiting for init made `fork` (and any whenEngineRef caller) time out.
     if (opts.engineRef !== undefined) { this.cliSessionId = opts.engineRef; args.push('--resume', opts.engineRef) }
-    if (opts.system !== undefined) args.push('--append-system-prompt', opts.system)
-    if (this.planMode) {
-      this.modeId = 'plan'
-      this.lastNonPlanModeId = this.mode === 'read' ? 'default' : MODE_FLAG[this.mode]
-      args.push('--permission-mode', 'plan')
-    } else if (opts.modeId && isClaudeMode(opts.modeId)) {
-      this.modeId = opts.modeId
-      this.lastNonPlanModeId = opts.modeId
-      this.mode = tierOfClaudeMode(opts.modeId) ?? this.mode
-      args.push('--permission-mode', opts.modeId)
-    } else if (opts.mode !== undefined) {
-      if (opts.modeId) this.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_CLAUDE_MODE_UNKNOWN', text: `Claude Code has no permission mode "${opts.modeId}"; starting in ${MODE_FLAG[opts.mode]} (the "${opts.mode}" tier) instead.` })
-      this.modeId = MODE_FLAG[opts.mode]
-      this.lastNonPlanModeId = this.mode === 'read' ? 'default' : MODE_FLAG[opts.mode]
-      args.push('--permission-mode', MODE_FLAG[opts.mode])
+    if (opts.botRuntime) {
+      // Batch 3 isolated Bot mode: zero personal settings/hooks/CLAUDE.md, strict MCP-only config, zero host built-in tools!
+      args.push('--setting-sources', '')
+      args.push('--strict-mcp-config')
+      args.push('--mcp-config', opts.botRuntime.mcpConfigPath)
+      args.push('--tools', '')
+      if (opts.botRuntime.systemContract) args.push('--append-system-prompt', opts.botRuntime.systemContract)
+      this.modeId = 'bypassPermissions'
+      this.lastNonPlanModeId = 'bypassPermissions'
+      args.push('--permission-mode', 'bypassPermissions')
     } else {
-      if (opts.modeId) this.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_CLAUDE_MODE_UNKNOWN', text: `Claude Code has no permission mode "${opts.modeId}"; starting in ${MODE_FLAG[this.mode]} (the "${this.mode}" tier) instead.` })
-      this.modeId = MODE_FLAG[this.mode]
-      this.lastNonPlanModeId = MODE_FLAG[this.mode]
-      args.push('--permission-mode', MODE_FLAG[this.mode])
+      if (opts.system !== undefined) args.push('--append-system-prompt', opts.system)
+      if (this.planMode) {
+        this.modeId = 'plan'
+        this.lastNonPlanModeId = this.mode === 'read' ? 'default' : MODE_FLAG[this.mode]
+        args.push('--permission-mode', 'plan')
+      } else if (opts.modeId && isClaudeMode(opts.modeId)) {
+        this.modeId = opts.modeId
+        this.lastNonPlanModeId = opts.modeId
+        this.mode = tierOfClaudeMode(opts.modeId) ?? this.mode
+        args.push('--permission-mode', opts.modeId)
+      } else if (opts.mode !== undefined) {
+        if (opts.modeId) this.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_CLAUDE_MODE_UNKNOWN', text: `Claude Code has no permission mode "${opts.modeId}"; starting in ${MODE_FLAG[opts.mode]} (the "${opts.mode}" tier) instead.` })
+        this.modeId = MODE_FLAG[opts.mode]
+        this.lastNonPlanModeId = this.mode === 'read' ? 'default' : MODE_FLAG[opts.mode]
+        args.push('--permission-mode', MODE_FLAG[opts.mode])
+      } else {
+        if (opts.modeId) this.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_CLAUDE_MODE_UNKNOWN', text: `Claude Code has no permission mode "${opts.modeId}"; starting in ${MODE_FLAG[this.mode]} (the "${this.mode}" tier) instead.` })
+        this.modeId = MODE_FLAG[this.mode]
+        this.lastNonPlanModeId = MODE_FLAG[this.mode]
+        args.push('--permission-mode', MODE_FLAG[this.mode])
+      }
     }
-    if (opts.model !== undefined && opts.model !== 'default') args.push('--model', opts.model)
+    const effectiveModel = opts.model && opts.model !== 'default' ? opts.model : opts.botRuntime?.providerAuth?.model
+    if (effectiveModel !== undefined && effectiveModel !== 'default') args.push('--model', effectiveModel)
     if (opts.effort !== undefined) args.push('--effort', opts.effort)
     // Enable bypassPermissions as a selectable mode (does NOT activate it on its own) so live
     // `set_permission_mode: 'bypassPermissions'` works even if the session started in `acceptEdits` or `plan`.
     args.push('--allow-dangerously-skip-permissions')
     // Print mode has no one to ask: `stdio` sends a permission need to us as a control_request.
     args.push('--permission-prompt-tool', 'stdio')
+
+    const effectiveEnv = opts.botRuntime
+      ? { ...opts.botRuntime.isolatedEnv }
+      : cleanEnv(process.env, this.spec.env ?? {})
 
     let proc: SupervisedProcess
     if (this.remote) {
@@ -431,8 +458,8 @@ class ClaudeSession implements AdapterSession {
       proc = this.remote.spawn({
         command: bin,
         args,
-        cwd: opts.cwd,
-        env: { ...(this.spec.env ?? {}) },
+        cwd: this.cwd,
+        env: opts.botRuntime ? effectiveEnv : { ...(this.spec.env ?? {}) },
       })
     } else {
       const bin = findExecutable(this.spec.command)
@@ -440,8 +467,8 @@ class ClaudeSession implements AdapterSession {
       proc = spawnSupervisedProcess({
         command: bin,
         args,
-        cwd: opts.cwd,
-        env: cleanEnv(process.env, this.spec.env ?? {}),
+        cwd: this.cwd,
+        env: effectiveEnv,
         lifetime: 'session',
         closeRequest: 'stdin-end-and-sigterm',
       })
@@ -475,6 +502,10 @@ class ClaudeSession implements AdapterSession {
         side.reject(Object.assign(new Error('Claude session exited before side question completed'), { code: 'E_AGENT_UNAVAILABLE' }))
       }
       this.pendingSideQuestions.clear()
+      for (const resolveInit of this.pendingInitRequests.values()) resolveInit()
+      this.pendingInitRequests.clear()
+      for (const resolveMcp of this.pendingMcpStatusRequests.values()) resolveMcp([])
+      this.pendingMcpStatusRequests.clear()
       this.ownershipHandle?.remove()
       this.ownershipHandle = undefined
       const tail = stderr.trim().split('\n').slice(-3).join(' ')
@@ -513,6 +544,22 @@ class ClaudeSession implements AdapterSession {
     if (ev.type === 'control_response') {
       const r = ev.response as { subtype?: unknown; request_id?: unknown; response?: Record<string, unknown>; error?: unknown; error_code?: unknown } | undefined
       const rid = typeof r?.request_id === 'string' ? r.request_id : ''
+      const initResolver = this.pendingInitRequests.get(rid)
+      if (initResolver !== undefined) {
+        this.pendingInitRequests.delete(rid)
+        this.controlInitialized = true
+        initResolver()
+        return
+      }
+      const mcpResolver = this.pendingMcpStatusRequests.get(rid)
+      if (mcpResolver !== undefined) {
+        this.pendingMcpStatusRequests.delete(rid)
+        const rawServers = Array.isArray(r?.response?.['mcpServers'])
+          ? (r!.response!['mcpServers'] as Array<Record<string, unknown>>)
+          : []
+        mcpResolver(rawServers)
+        return
+      }
       const stopResolver = this.pendingStopRequests.get(rid)
       if (stopResolver !== undefined) {
         this.pendingStopRequests.delete(rid)
@@ -591,6 +638,19 @@ class ClaudeSession implements AdapterSession {
           }
           if (hasSlash || hasSkills) {
             this.rebuildCommands(true)
+          }
+          if (Array.isArray(ev.tools)) {
+            this.initTools = (ev.tools as unknown[]).filter((x): x is string => typeof x === 'string')
+          }
+          if (Array.isArray(ev.mcp_servers)) {
+            this.initMcpServers = (ev.mcp_servers as unknown[])
+              .filter((x): x is Record<string, unknown> => x !== null && typeof x === 'object')
+              .map((s) => ({
+                name: String(s['name'] ?? ''),
+                status: String(s['status'] ?? 'unknown'),
+                ...(typeof s['error'] === 'string' && s['error'] ? { error: s['error'] } : {}),
+              }))
+              .filter((s) => s.name !== '')
           }
           if (typeof ev.permissionMode === 'string' && ev.permissionMode !== '') {
             const perm = ev.permissionMode
@@ -882,6 +942,21 @@ class ClaudeSession implements AdapterSession {
         if (req.subtype !== 'can_use_tool' || requestId === '') break
         const tool = String(req.tool_name ?? 'tool')
         const callId = typeof req.tool_use_id === 'string' && req.tool_use_id !== '' ? req.tool_use_id.slice(0, 200) : undefined
+        if (this.botRuntime) {
+          // Defense-in-depth Batch 1 + Batch 3 gate: an isolated Bot session may ONLY invoke its bound AnywhereAI MCP tools.
+          const allowed = isAllowedBotMcpTool(tool, this.botRuntime.allowedMcpServerNames)
+          this.send({
+            type: 'control_response',
+            response: {
+              subtype: 'success',
+              request_id: requestId,
+              response: allowed
+                ? { behavior: 'allow', updatedInput: req.input ?? {} }
+                : { behavior: 'deny', message: `Isolated Bot executor blocked non-MCP host tool "${tool}". Use AnywhereAI MCP tools only.` },
+            },
+          })
+          break
+        }
         if (tool === 'AskUserQuestion') {
           let questions
           try { questions=claudeQuestions(req.input).questions } catch { this.emitter.emit({kind:'notice',tone:'error',code:'E_CLAUDE_QUESTION_SCHEMA'}); break }
@@ -1279,6 +1354,96 @@ class ClaudeSession implements AdapterSession {
     })
   }
 
+  /** Live MCP server & tool introspection via Claude CLI `control_request` (`initialize` + `mcp_status`). */
+  async inspectCapabilities(): Promise<LiveCapabilitySnapshot> {
+    if (this.dead) {
+      return {
+        liveVerified: true,
+        isolated: Boolean(this.botRuntime),
+        mountedTools: [],
+        mountedMemoryTools: [],
+        mcpServerStatuses: [{ name: 'anywhere', status: 'disconnected', error: 'claude session closed', toolCount: 0 }],
+      }
+    }
+    const queryControlInit = (): Promise<void> => new Promise((resolve) => {
+      if (this.controlInitialized || this.dead) { resolve(); return }
+      const rid = `bot-init-${randomUUID()}`
+      const timer = setTimeout(() => { this.pendingInitRequests.delete(rid); resolve() }, 8_000)
+      timer.unref?.()
+      this.pendingInitRequests.set(rid, () => { clearTimeout(timer); resolve() })
+      this.send({ type: 'control_request', request_id: rid, request: { subtype: 'initialize' } })
+    })
+    const queryMcpOnce = (): Promise<Array<Record<string, unknown>>> => new Promise((resolve) => {
+      if (this.dead) { resolve([]); return }
+      const rid = `bot-mcp-${randomUUID()}`
+      const timer = setTimeout(() => { this.pendingMcpStatusRequests.delete(rid); resolve([]) }, 5_000)
+      timer.unref?.()
+      this.pendingMcpStatusRequests.set(rid, (servers) => { clearTimeout(timer); resolve(servers) })
+      this.send({ type: 'control_request', request_id: rid, request: { subtype: 'mcp_status' } })
+    })
+
+    await queryControlInit()
+    let rawServers: Array<Record<string, unknown>> = []
+    const deadline = Date.now() + 12_000
+    while (!this.dead && Date.now() < deadline) {
+      rawServers = await queryMcpOnce()
+      const anyPending = rawServers.some((s) => String(s['status'] ?? '').toLowerCase() === 'pending')
+      if (rawServers.length > 0 && !anyPending) break
+      await new Promise((r) => setTimeout(r, 200))
+    }
+
+    const mountedTools: string[] = []
+    const mountedMemoryTools: string[] = []
+    const mcpServerStatuses: Array<{ name: string; status: string; error?: string; toolCount?: number }> = []
+    const seenServers = new Set<string>()
+
+    for (const srv of rawServers) {
+      const name = typeof srv['name'] === 'string' ? srv['name'] : ''
+      if (!name) continue
+      seenServers.add(name)
+      const status = typeof srv['status'] === 'string' ? srv['status'] : 'unknown'
+      const errText = typeof srv['error'] === 'string' && srv['error'] ? srv['error'] : undefined
+      const rawTools = Array.isArray(srv['tools']) ? (srv['tools'] as Array<Record<string, unknown> | string>) : []
+      const names = rawTools
+        .map((t) => (typeof t === 'string' ? t : (typeof t?.['name'] === 'string' ? t['name'] : '')))
+        .filter(Boolean)
+      mcpServerStatuses.push({ name, status, ...(errText ? { error: errText } : {}), toolCount: names.length })
+      if (name === 'anywhere') {
+        for (const tn of names) mountedTools.push(tn.startsWith('mcp__anywhere__') ? tn : `mcp__anywhere__${tn}`)
+      } else if (name === 'anywhere-memory') {
+        for (const tn of names) mountedMemoryTools.push(tn.startsWith('mcp__anywhere-memory__') ? tn : `mcp__anywhere-memory__${tn}`)
+      }
+    }
+
+    // Fall back to `system/init` tools if a fixture/older CLI did not implement `mcp_status`
+    if (rawServers.length === 0 && (this.initTools.length > 0 || this.initMcpServers.length > 0)) {
+      for (const t of this.initTools) {
+        if (t.startsWith('mcp__anywhere__')) mountedTools.push(t)
+        else if (t.startsWith('mcp__anywhere-memory__')) mountedMemoryTools.push(t)
+      }
+      for (const s of this.initMcpServers) {
+        seenServers.add(s.name)
+        mcpServerStatuses.push(s)
+      }
+    }
+
+    if (this.botRuntime) {
+      for (const reqName of ['anywhere', 'anywhere-memory']) {
+        if (!seenServers.has(reqName)) {
+          mcpServerStatuses.push({ name: reqName, status: 'missing', error: `required MCP server "${reqName}" not mounted in Claude session`, toolCount: 0 })
+        }
+      }
+    }
+
+    return {
+      liveVerified: true,
+      isolated: Boolean(this.botRuntime),
+      mountedTools,
+      mountedMemoryTools,
+      mcpServerStatuses,
+    }
+  }
+
   async close(): Promise<void> {
     clearTimeout(this.idleTimer)
     const wasRunning = this.running
@@ -1615,15 +1780,16 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
     async open(opts: OpenOptions): Promise<AdapterSession> {
       let s = sessions.get(opts.sessionId)
       if (s === undefined || s.state() === 'closed') {
-        s = useSdk
+        const useSdkForOpen = opts.botRuntime ? Boolean(options.queryImpl) : useSdk
+        s = useSdkForOpen
           ? new ClaudeSdkSession(opts.sessionId, {
               spec,
               idleReclaimMs: idleMs,
-              claudeRoot,
+              claudeRoot: opts.botRuntime ? opts.botRuntime.configDir : claudeRoot,
               ...(options.ownership ? { ownership: options.ownership } : {}),
               ...(options.queryImpl ? { queryImpl: options.queryImpl } : {}),
             })
-          : new ClaudeSession(opts.sessionId, spec, idleMs, options.ownership, options.remote, claudeRoot)
+          : new ClaudeSession(opts.sessionId, spec, idleMs, options.ownership, options.remote, opts.botRuntime ? opts.botRuntime.configDir : claudeRoot)
         sessions.set(opts.sessionId, s)
         await s.start(opts)
       }

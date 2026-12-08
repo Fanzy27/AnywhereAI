@@ -247,12 +247,18 @@ export class DshProjector {
   notice(code, details) { this.emit({ kind: 'notice', tone: 'error', code, ...(details ? { details } : {}) }) }
   stream(frame) {
     if (frame?.type === 'start') {
+      this.running = true
       if (frame.attemptId === this.attempt) return
       this.attempt = frame.attemptId; this.text = ''; this.silentPrefixBuf = ''; this.reasoning = ''
       // DSH attempt ids (`session-…:N`) restart their counter per turn, so the raw id repeats across turns. Prefix the turn:
       // the UI keys text/thought nodes by this id, and a repeat would append a later answer to an older message.
       this.messageId = String(this.turn) + ':' + String(frame.attemptId); this.lastChunk = -1
       return
+    }
+    if (frame?.type === 'chunk' && typeof frame.attemptId === 'string' && frame.attemptId !== '') {
+      // Even when `turn/start` and stream `start` were missed (e.g. newly created Bot kickoff before observer bind),
+      // receiving live stream chunks proves a turn is actively running until `turn/end` settles it.
+      this.running = true
     }
     if (frame?.attemptId !== this.attempt) return
     if (frame.type === 'end') {
@@ -391,8 +397,10 @@ export class DshProjector {
       this.syncContextWindow(d.contextWindow)
       return
     }
+    if (event.type === 'step/start') { this.running = true; return }
     if (event.type === 'turn/start') { this.running = true; this.turn = Number.isSafeInteger(d.turn) ? d.turn : this.turn + 1; this.emit({ kind: 'turn_started' }) }
     if (event.type === 'assistant/message') {
+      this.running = true
       const id = this.messageId || String(this.turn) + ':' + String(d.message?.id ?? `dsh-${event.seq ?? this.lastSeq}`)
       const fullText = textOf(d.message?.content)
       if (this.silentPrefixBuf !== '' && this.text === '') {
@@ -476,12 +484,13 @@ export class DshProjector {
         ...(typeof rawExitCode === 'number' ? { exitCode: rawExitCode } : {}),
       })
     }
-    if (event.type === 'tool/ptc-dispatch-start' && d.subCallId) { emitToolStart(d.subCallId, d.name, d.arguments) }
-    if (event.type === 'tool/ptc-dispatch' && d.subCallId) { emitToolEnd(d.subCallId, Boolean(d.isError), d.content, d.exitCode) }
-    if (event.type === 'compaction/start') this.emit({ kind: 'compaction_started' })
+    if (event.type === 'tool/ptc-dispatch-start' && d.subCallId) { this.running = true; emitToolStart(d.subCallId, d.name, d.arguments) }
+    if (event.type === 'tool/ptc-dispatch' && d.subCallId) { this.running = true; emitToolEnd(d.subCallId, Boolean(d.isError), d.content, d.exitCode) }
+    if (event.type === 'compaction/start') { this.running = true; this.emit({ kind: 'compaction_started' }) }
     if (event.type === 'compaction/end') this.emit({ kind: 'compaction_ended', outcome: d.error ? 'failed' : 'completed' })
-    if (event.type === 'tool/call' && d.callId !== undefined) { emitToolStart(d.callId, d.name, d.arguments) }
+    if (event.type === 'tool/call' && d.callId !== undefined) { this.running = true; emitToolStart(d.callId, d.name, d.arguments) }
     if (event.type === 'tool/result') {
+      this.running = true
       const id = d.callId ?? d.message?.toolCallId
       if (id !== undefined) emitToolEnd(id, Boolean(d.error || d.message?.isError === true), d.message?.content, d.exitCode ?? d.message?.exitCode)
     }

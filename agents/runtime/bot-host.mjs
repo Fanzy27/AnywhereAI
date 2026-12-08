@@ -383,6 +383,151 @@ export async function fetchBotOrg({ hubUrl, chiefToken, fetchImpl = fetch } = {}
 }
 
 /**
+ * Fetch the canonical server Bot Registry export (`GET /api/v1/chief/bot-registry`) from Core.
+ * Best-effort: returns `undefined` on network/404/parse errors so the host falls back to `bot-org` / local DS-Bot state.
+ */
+export async function fetchBotRegistry({ hubUrl, chiefToken, fetchImpl = fetch } = {}) {
+  if (typeof hubUrl !== 'string' || hubUrl === '' || typeof chiefToken !== 'string' || chiefToken === '') {
+    return undefined
+  }
+  try {
+    const r = await fetchImpl(`${hubUrl.replace(/\/+$/, '')}/api/v1/chief/bot-registry`, {
+      method: 'GET',
+      headers: { authorization: 'Bearer ' + chiefToken },
+      signal: AbortSignal.timeout(10_000),
+    })
+    if (!r.ok) return undefined
+    const out = await r.json().catch(() => null)
+    if (!out || typeof out !== 'object' || !Array.isArray(out.bots)) return undefined
+    return out
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Resolve one Bot's authoritative prompt/org metadata by preferring the server Bot Registry snapshot
+ * (`GET /api/v1/chief/bot-registry`) and seamlessly falling back to `bot-org` and local DS-Bot state.
+ */
+export function resolveBotMetaFromRegistry({ bot, fallbackKind, registrySnapshot, orgSnapshot } = {}) {
+  const botId = typeof bot?.id === 'string' && bot.id !== '' ? bot.id : undefined
+  const regBots = Array.isArray(registrySnapshot?.bots) ? registrySnapshot.bots : []
+  const regEntry = botId ? regBots.find((b) => b && b.id === botId) : undefined
+  const orgMembers = Array.isArray(orgSnapshot?.members) ? orgSnapshot.members : []
+  const orgMember = botId ? orgMembers.find((m) => m && m.id === botId) : undefined
+
+  const reportsTo = regEntry?.reportsTo ?? orgMember?.reportsTo ?? 'chief'
+  const regSup = reportsTo && reportsTo !== 'chief' ? regBots.find((b) => b && b.id === reportsTo) : undefined
+  const orgSup = reportsTo && reportsTo !== 'chief' ? orgMembers.find((m) => m && m.id === reportsTo) : undefined
+  const chiefEntry = regBots.find((b) => b && b.id === 'chief')
+  const supervisorName = regEntry?.supervisorName
+    ?? orgMember?.supervisorName
+    ?? (reportsTo === 'chief'
+      ? (chiefEntry?.name ?? orgSnapshot?.chief?.name ?? 'Anywhere')
+      : (regSup?.name ?? orgSup?.name ?? reportsTo))
+
+  const subordinates = Array.isArray(regEntry?.subordinates)
+    ? regEntry.subordinates
+        .filter((s) => s && s.kind !== 'monitor' && s.kind !== 'reporter')
+        .map((s) => ({
+          id: s.id,
+          name: s.name,
+          kind: s.kind,
+          ...(s.profilePath ? { profilePath: s.profilePath } : {}),
+        }))
+    : (botId
+        ? orgMembers
+            .filter((m) => m && m.reportsTo === botId && m.kind !== 'monitor' && m.kind !== 'reporter')
+            .map((m) => ({ id: m.id, name: m.name, kind: m.kind, profilePath: m.profilePath, summary: m.summary }))
+        : [])
+
+  const roleHint = (typeof regEntry?.role === 'string' && regEntry.role.trim() !== '' ? regEntry.role.trim() : undefined)
+    ?? (typeof bot?.brief === 'string' && bot.brief.trim() !== '' ? bot.brief.trim() : undefined)
+  const profilePath = regEntry?.profilePath ?? orgMember?.profilePath
+  const memoryPath = regEntry?.memoryPath ?? orgMember?.memoryPath
+  const executionMode = regEntry?.executionMode ?? registrySnapshot?.defaultExecutionMode
+  const executorKind = regEntry?.executorKind
+
+  return {
+    botId,
+    botName: regEntry?.name ?? orgMember?.name ?? (typeof bot?.name === 'string' && bot.name.trim() !== '' ? bot.name.trim() : botId),
+    kind: regEntry?.kind ?? orgMember?.kind ?? fallbackKind,
+    ...(roleHint ? { role: roleHint } : {}),
+    reportsTo,
+    supervisorName,
+    orgDocPath: orgSnapshot?.orgDocPath ?? 'bots/org',
+    ...(profilePath ? { profilePath } : {}),
+    ...(memoryPath ? { memoryPath } : {}),
+    ...(executionMode ? { executionMode } : {}),
+    ...(executorKind ? { executorKind } : {}),
+    subordinates,
+  }
+}
+
+/**
+ * Compute an idempotent DS-Bot `update-bot` patch from an authoritative server Bot Registry entry.
+ * Keeps Chief's internal DS-Bot sentinel name (`Chief`) untouched so host restarts always locate Chief,
+ * never writes a model id unknown to the local DSH provider (e.g. a Claude/Codex model while rebound),
+ * and preserves platform base instructions ahead of the user's custom instructions.
+ */
+export function reconcileBotFromRegistry({
+  bot,
+  regEntry,
+  provider,
+  isChief = false,
+  baseInstructions = '',
+  availableModels,
+} = {}) {
+  if (!bot || typeof bot !== 'object' || !regEntry || typeof regEntry !== 'object') {
+    return { changed: false, patch: {} }
+  }
+  if (regEntry.kind === 'monitor' || regEntry.kind === 'reporter') {
+    return { changed: false, patch: {} }
+  }
+  const patch = {}
+  const regName = typeof regEntry.name === 'string' ? regEntry.name.trim() : ''
+  if (!isChief && regName !== '' && regName !== String(bot.name ?? '').trim()) {
+    patch.name = regName
+  }
+  const regRole = typeof regEntry.role === 'string' ? regEntry.role.trim() : ''
+  if (regRole !== '' && regRole !== DEFAULT_BOT_ROLE && regRole !== String(bot.brief ?? '').trim()) {
+    patch.brief = regRole
+  }
+  const regColor = typeof regEntry.color === 'string' ? regEntry.color.trim() : ''
+  if (regColor !== '' && regColor !== String(bot.color ?? '').trim()) {
+    patch.color = regColor
+  }
+  const regModel = typeof regEntry.model === 'string' ? regEntry.model.trim() : ''
+  if (regModel !== '' && typeof provider === 'string' && provider !== '') {
+    const bare = bareModel(provider, regModel) ?? regModel
+    const known = Array.isArray(availableModels)
+      ? new Set(availableModels.map((m) => (typeof m === 'string' ? m : String(m?.id ?? ''))).filter(Boolean))
+      : undefined
+    const modelAccepted = !known || known.size === 0 || known.has(bare)
+    if (modelAccepted) {
+      const wantRef = modelRef(provider, bare)
+      if (wantRef !== undefined && wantRef !== String(bot.model ?? '').trim()) {
+        patch.model = wantRef
+      }
+    }
+  }
+  const regEffort = typeof regEntry.effort === 'string' ? regEntry.effort.trim() : ''
+  if (regEffort !== '' && regEffort !== String(bot.effort ?? '').trim()) {
+    patch.effort = regEffort
+  }
+  const regInstructions = typeof regEntry.instructions === 'string' ? regEntry.instructions.trim() : ''
+  if (regInstructions !== '') {
+    const roleLine = !isChief && regRole !== '' ? `职责：${regRole}` : undefined
+    const hasRoleLine = roleLine !== undefined && regInstructions.includes(roleLine)
+    const composed = joinInstructions(baseInstructions, hasRoleLine ? undefined : roleLine, regInstructions)
+    if (composed !== '' && composed !== String(bot.instructions ?? '').trim()) {
+      patch.instructions = composed
+    }
+  }
+  return { changed: Object.keys(patch).length > 0, patch }
+}
+
+/**
  * Mount the platform MCP server on one Bot's agent scope (idempotent: an agent that already publishes
  * `mcp__anywhere__*` with the same `fingerprint` is left alone, and concurrent calls for the same agent
  * serialize cleanly). When `fingerprint` changes (e.g. a Project Bot's project defaults or routingHint
@@ -888,6 +1033,43 @@ export async function provisionProjectBot({ hubUrl, chiefToken, agentId, project
 
 export async function provisionProjectBotToken(opts = {}) {
   const provisioned = await provisionProjectBot(opts)
+  return provisioned?.token
+}
+
+/**
+ * Request an independent, revocable custom-bot MCP token (`bot_kind='custom'`) from Core using the Chief's token.
+ * Best-effort: returns `undefined` when Core is unreachable or rejects provisioning (callers MUST fail closed).
+ */
+export async function provisionCustomBot({ hubUrl, chiefToken, agentId, botKind = 'custom', fetchImpl = fetch } = {}) {
+  if (
+    typeof hubUrl !== 'string' || hubUrl === ''
+    || typeof chiefToken !== 'string' || chiefToken === ''
+    || typeof agentId !== 'string' || agentId === ''
+  ) {
+    return undefined
+  }
+  try {
+    const r = await fetchImpl(`${hubUrl.replace(/\/+$/, '')}/api/v1/chief/custom-bot`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + chiefToken },
+      body: JSON.stringify({ agentId, botKind }),
+      signal: AbortSignal.timeout(10_000),
+    })
+    if (!r.ok) return undefined
+    const out = await r.json().catch(() => null)
+    if (typeof out?.token !== 'string' || out.token === '') return undefined
+    return {
+      agentId: typeof out.agentId === 'string' && out.agentId !== '' ? out.agentId : agentId,
+      botKind: typeof out.botKind === 'string' && out.botKind !== '' ? out.botKind : botKind,
+      token: out.token,
+    }
+  } catch {
+    return undefined
+  }
+}
+
+export async function provisionCustomBotToken(opts = {}) {
+  const provisioned = await provisionCustomBot(opts)
   return provisioned?.token
 }
 

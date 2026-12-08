@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { DraftEmitter } from '../../node/src/adapters/emitter.ts'
 // @ts-expect-error production runtime is plain ESM
-import { createDshAdapter, formatVaultValidationFeedback } from '../runtime/adapter.mjs'
+import { bufferUnroutedMessage, createDshAdapter, formatVaultValidationFeedback } from '../runtime/adapter.mjs'
 import type { SessionEventDraft } from '@anywhereai/protocol'
 test('multi native sessions are routed independently; answer and child events preserve session identity',async()=>{
   let observer:(m:unknown)=>void=()=>{}
@@ -1119,4 +1119,94 @@ test('vault-observation retries transient Core disconnects and avoids spamming E
   assert.equal(attempts5, 3)
   assert.equal(drafts5.filter((d) => d.kind === 'notice' && (d as any).code === 'E_DSH_VAULT_SYNC').length, 1)
   await h5.a.dispose()
+})
+
+test('DshAdapter preserves durable turn/start across >512 unrouted stream chunks and seeds running state from open()', async () => {
+  // 1) Over 512 streaming chunks arrive BEFORE node.session.open binds the Bot: ephemeral assistant-stream chunks
+  //    evict first so durable turn/start, assistant/message, and turn/end survive intact.
+  const listeners = new Set<(m: any) => void>()
+  const channel = {
+    ready: Promise.resolve({}),
+    onMessage(cb: (m: any) => void) { listeners.add(cb); return () => listeners.delete(cb) },
+    async request(method: string) {
+      if (method === 'open') return { engineRef: 'bot-opsd-shift', running: true }
+      if (method === 'state') return { questions: {}, work: { approvals: [] } }
+      return true
+    },
+    async dispose() {},
+  }
+  const emit = (msg: any) => { for (const fn of listeners) fn(msg) }
+
+  // Also test the pre-adapter early buffer helper (used in device.mjs during bot.create)
+  const preAdapterBuf = new Map<string, any[]>()
+  bufferUnroutedMessage(preAdapterBuf, 'bot-opsd-shift', { type: 'session-event', id: 'bot-opsd-shift', event: { type: 'turn/start', seq: 1, data: { turn: 1 } } })
+  bufferUnroutedMessage(preAdapterBuf, 'bot-opsd-shift', { type: 'assistant-stream', id: 'bot-opsd-shift', frame: { type: 'start', attemptId: 'att-1', revision: 1 } })
+  for (let i = 0; i < 600; i++) {
+    bufferUnroutedMessage(preAdapterBuf, 'bot-opsd-shift', {
+      type: 'assistant-stream',
+      id: 'bot-opsd-shift',
+      frame: { type: 'chunk', attemptId: 'att-1', revision: i + 2, index: i, chunk: { type: 'text-delta', index: 0, text: '字' } },
+    })
+  }
+  assert.equal(preAdapterBuf.get('bot-opsd-shift')?.length, 512, 'buffer stays bounded at 512 frames')
+  assert.equal(
+    preAdapterBuf.get('bot-opsd-shift')?.[0]?.type,
+    'session-event',
+    'durable turn/start must not be evicted by ephemeral assistant-stream chunks',
+  )
+
+  const a = createDshAdapter({ channel, DraftEmitter, role: 'chief', fixedBotId: 'bot-opsd-shift' })
+  for (const msg of preAdapterBuf.get('bot-opsd-shift') ?? []) a.routeMessage(msg)
+
+  const s = await a.open({ sessionId: 'ses_opsd_shift_1', cwd: '/tmp/v' })
+  assert.equal(s.state(), 'running', 'open() returning running=true must mark session running before observer replays')
+
+  const drafts: SessionEventDraft[] = []
+  s.onEvent((d: SessionEventDraft) => drafts.push(d))
+  assert.equal(drafts[0]?.kind, 'turn_started', 'buffered turn/start must survive >512 stream chunks')
+  assert.equal(s.state(), 'running', 'session stays running mid-kickoff until turn/end arrives')
+
+  emit({
+    type: 'session-event',
+    id: 'bot-opsd-shift',
+    event: {
+      type: 'assistant/message',
+      seq: 2,
+      data: {
+        message: {
+          id: 'kickoff-msg-1',
+          content: [
+            { type: 'reasoning', text: '整理 opsd-shift 项目配置。' },
+            { type: 'text', text: '当前一切就绪，等你直接交代任务。' },
+          ],
+        },
+      },
+    },
+  })
+  assert.equal(s.state(), 'running', 'session stays running between assistant/message and turn/end')
+
+  emit({
+    type: 'session-event',
+    id: 'bot-opsd-shift',
+    event: { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } },
+  })
+  assert.equal(s.state(), 'idle', 'session transitions to idle once turn/end arrives')
+  assert.equal(drafts.filter((d) => d.kind === 'turn_ended').length, 1)
+  assert.deepEqual((drafts.find((d) => d.kind === 'turn_ended') as any)?.outcome, { kind: 'completed' })
+  assert.equal(drafts.filter((d) => d.kind === 'notice').length, 0, 'no stream gap/mismatch notices after stream eviction')
+  await a.dispose()
+
+  // 2) Even if NO turn/start was buffered at all, open({ running: true }) keeps s.state() === 'running' until turn/end
+  const a2 = createDshAdapter({ channel, DraftEmitter, role: 'chief', fixedBotId: 'bot-opsd-shift' })
+  const s2 = await a2.open({ sessionId: 'ses_opsd_shift_2', cwd: '/tmp/v' })
+  const drafts2: SessionEventDraft[] = []
+  s2.onEvent((d: SessionEventDraft) => drafts2.push(d))
+  assert.equal(s2.state(), 'running')
+  emit({
+    type: 'session-event',
+    id: 'bot-opsd-shift',
+    event: { type: 'turn/end', seq: 10, data: { turn: 1, reason: { kind: 'completed' } } },
+  })
+  assert.equal(s2.state(), 'idle')
+  await a2.dispose()
 })

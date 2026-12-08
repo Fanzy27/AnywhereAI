@@ -48,6 +48,10 @@ export interface BridgeConfig {
   userTimezone: string | undefined
   wakeOnEvents: boolean
   mountMcp: boolean
+  /** Use Core's unified server-side pre-turn injection endpoint (`/api/v1/bots/:id/injection/prepare` + `/ack`) with automatic fallback to legacy injectors. */
+  unifiedInjection?: boolean | undefined
+  /** Execution mode reported to the unified injection layer (`server` default | `local`). */
+  executionMode?: 'server' | 'local' | undefined
   /** Core session ids belonging to this Chief. Its own completion must never wake it. */
   ownSessionIds: string[]
 }
@@ -129,6 +133,8 @@ export function resolveConfig(input: BridgeConfigInput = {}, env: NodeJS.Process
     userTimezone: input.userTimezone ?? (env.AA_USER_TIMEZONE?.trim() || undefined),
     wakeOnEvents: input.wakeOnEvents ?? true,
     mountMcp: input.mountMcp ?? true,
+    ...(input.unifiedInjection !== undefined ? { unifiedInjection: input.unifiedInjection } : (env.AA_UNIFIED_INJECTION === '1' || env.AA_UNIFIED_INJECTION === 'true' ? { unifiedInjection: true } : {})),
+    ...(input.executionMode !== undefined ? { executionMode: input.executionMode } : (env.AA_HOST_ROLE === 'local' ? { executionMode: 'local' as const } : {})),
     ownSessionIds: input.ownSessionIds ?? [],
   }
 }

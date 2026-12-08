@@ -669,3 +669,44 @@ test('P1-6: DshProjector buffers [NO_REPLY] streaming deltas without partial fli
   p.event({ type: 'turn/end', seq: 7, data: { turn: 2, reason: { kind: 'completed' } } })
   assert.equal(events.filter((e) => e.kind === 'text_delta').map((e) => e.text).join(''), '[进度] 已完成')
 })
+
+test('DshProjector tracks running=true even when turn/start (and stream start) were missed before observer bind', () => {
+  // 1) Missed turn/start + missed stream start: live stream chunk & assistant/message keep running=true until turn/end
+  const events1: Array<Record<string, unknown>> = []
+  const p1 = new DshProjector((e: Record<string, unknown>) => events1.push(e))
+  assert.equal(p1.running, false)
+
+  p1.stream({ type: 'chunk', attemptId: 'att-missed', revision: 1, index: 3, chunk: { type: 'text-delta', index: 0, text: 'partial' } })
+  assert.equal(p1.running, true, 'live stream chunk without prior turn/start or stream start must mark projector running')
+  assert.equal(events1.filter((e) => e.kind === 'text_delta').length, 0, 'unmatched chunk must not emit partial text before assistant/message')
+
+  p1.event({
+    type: 'assistant/message',
+    seq: 4,
+    data: {
+      message: {
+        id: 'msg-kickoff-1',
+        content: [
+          { type: 'reasoning', text: '检查项目配置并输出就绪说明。' },
+          { type: 'text', text: '项目管家已就位，当前一切就绪，等你直接交代任务。' },
+        ],
+      },
+    },
+  })
+  assert.equal(p1.running, true, 'assistant/message must keep projector running until turn/end settles the turn')
+  assert.equal(events1.filter((e) => e.kind === 'text_delta').map((e) => e.text).join(''), '项目管家已就位，当前一切就绪，等你直接交代任务。')
+  assert.equal(events1.filter((e) => e.kind === 'reasoning').length, 1)
+
+  p1.event({ type: 'turn/end', seq: 5, data: { turn: 1, reason: { kind: 'completed' } } })
+  assert.equal(p1.running, false, 'turn/end must clear projector running back to false')
+  assert.equal(events1.at(-1)?.kind, 'turn_ended')
+  assert.deepEqual(events1.at(-1)?.outcome, { kind: 'completed' })
+
+  // 2) Missed turn/start followed by step/start or tool/call also keeps running=true until turn/end
+  const events2: Array<Record<string, unknown>> = []
+  const p2 = new DshProjector((e: Record<string, unknown>) => events2.push(e))
+  p2.event({ type: 'step/start', seq: 2, data: { step: 1 } })
+  assert.equal(p2.running, true)
+  p2.event({ type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
+  assert.equal(p2.running, false)
+})

@@ -51,6 +51,11 @@ import {
   type AcpDialectHooks,
   type CustomAcpAgentConfig,
 } from './acp-dialects.ts'
+import {
+  mergeAgentCapabilities,
+  resolveVersionedAcpSpec,
+  type AgentProfileConfig,
+} from './agent-profiles.ts'
 import { parseSpawnFailureLine, spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
 import { finalizeImportedEvents, normalizeImportedCwd, sanitizeImportedEvent } from '../discovery/transcript-import.ts'
@@ -74,8 +79,10 @@ import type {
   ConfigureSessionOptions,
   ExecuteCommandOptions,
   ExecuteCommandResult,
+  LiveCapabilitySnapshot,
 } from './types.ts'
 import { stripLocalAttachments } from '../attachments.ts'
+import { isAllowedAcpBotMcpTool, probeLiveMcpServerTools, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 
 export function buildAcpPromptBlocks(
   text: string,
@@ -519,7 +526,7 @@ interface SideAskCapture {
  * single standalone error banner, so ordinary assistant prose quoting `⚠ NOT_FOUND ...` is never
  * misclassified as a failed turn.
  */
-const AGY_ERROR_BANNER_RE = /^⚠\s+((?:[A-Z][A-Z0-9_]+\s*\(code\s+\d{3}\)|HTTP\s+\d{3}|Agent execution terminated due to error|transport error)[^\r\n]*)$/
+const AGY_ERROR_BANNER_RE = /^⚠\s+((?:[A-Z][A-Z0-9_]+\s*\(code\s+\d{3}\)|HTTP\s+\d{3}|Agent execution terminated due to error|agent executor error|transport error)[^\r\n]*)$/i
 
 export function detectAntigravityErrorText(turnTailText: string): string | undefined {
   if (!turnTailText) return undefined
@@ -533,6 +540,9 @@ class AcpSession implements AdapterSession {
   readonly sessionId: string
   readonly emitter: DraftEmitter
   acpId: string | undefined
+  cwd: string | undefined
+  botRuntime: ResolvedBotRuntime | undefined
+  mountedAcpMcpServers: readonly string[] = []
   dead = false
   running = false
   /** Assistant text accumulated since turn start or the last tool call (bounded, used for Antigravity error-turn detection). */
@@ -658,10 +668,14 @@ class AcpSession implements AdapterSession {
 
   async fork(boundary: 'last_turn_end' | 'now'): Promise<{ forkRef: string }> {
     void boundary
-    if (!this.host.forkAdvertised || !this.acpId) {
+    if (!this.host.isForkAllowed() || !this.acpId) {
       throw Object.assign(new Error('ACP agent does not advertise session/fork'), { code: 'E_FORK_UNSUPPORTED' })
     }
-    const r = (await this.host.peer().request('session/fork', { sessionId: this.acpId }, { timeoutMs: 30_000 })) as { sessionId?: unknown } | undefined
+    const r = (await this.host.peer().request(
+      'session/fork',
+      { sessionId: this.acpId, ...(this.cwd ? { cwd: this.cwd } : {}) },
+      { timeoutMs: 30_000 },
+    )) as { sessionId?: unknown } | undefined
     if (typeof r?.sessionId !== 'string' || !r.sessionId) {
       throw Object.assign(new Error('ACP session/fork returned no sessionId'), { code: 'E_FORK_UNSUPPORTED' })
     }
@@ -685,6 +699,76 @@ class AcpSession implements AdapterSession {
       planMode: this.planMode,
       ...(this.modeId ? { modeId: this.modeId } : {}),
       source: 'runtime',
+    }
+  }
+
+  /** Live runtime capability & MCP server verification for isolated ACP Bot sessions. */
+  async inspectCapabilities(): Promise<LiveCapabilitySnapshot> {
+    const rt = this.botRuntime
+    if (!rt) {
+      return {
+        liveVerified: false,
+        isolated: false,
+        mountedTools: [],
+        mountedMemoryTools: [],
+        mcpServerStatuses: [],
+      }
+    }
+    if (this.dead || !this.host.isPeerAlive()) {
+      return {
+        liveVerified: true,
+        isolated: true,
+        mountedTools: [],
+        mountedMemoryTools: [],
+        mcpServerStatuses: [
+          { name: 'anywhere', status: 'disconnected', error: 'ACP executor process is not running', toolCount: 0 },
+          { name: 'anywhere-memory', status: 'disconnected', error: 'ACP executor process is not running', toolCount: 0 },
+        ],
+      }
+    }
+    const mountedSet = new Set(this.mountedAcpMcpServers)
+    const unauthorized = this.mountedAcpMcpServers.filter((name) => !rt.allowedMcpServerNames.includes(name))
+    const statuses: Array<{ name: string; status: string; error?: string; toolCount?: number }> = []
+    let mountedTools: string[] = []
+    let mountedMemoryTools: string[] = []
+
+    const [hubProbe, memProbe] = await Promise.all([
+      mountedSet.has('anywhere')
+        ? probeLiveMcpServerTools(rt.mcpUrl, rt.botToken)
+        : Promise.resolve({ ok: false, tools: [] as readonly string[], error: 'MCP server anywhere not mounted in ACP session' }),
+      mountedSet.has('anywhere-memory')
+        ? probeLiveMcpServerTools(rt.memoryMcpUrl, rt.botToken)
+        : Promise.resolve({ ok: false, tools: [] as readonly string[], error: 'MCP server anywhere-memory not mounted in ACP session' }),
+    ])
+
+    if (hubProbe.ok) {
+      mountedTools = [...hubProbe.tools]
+      statuses.push({ name: 'anywhere', status: 'connected', toolCount: mountedTools.length })
+    } else {
+      statuses.push({ name: 'anywhere', status: 'failed', error: hubProbe.error ?? 'unreachable', toolCount: 0 })
+    }
+    if (memProbe.ok) {
+      mountedMemoryTools = [...memProbe.tools]
+      statuses.push({ name: 'anywhere-memory', status: 'connected', toolCount: mountedMemoryTools.length })
+    } else {
+      statuses.push({ name: 'anywhere-memory', status: 'failed', error: memProbe.error ?? 'unreachable', toolCount: 0 })
+    }
+    for (const ext of rt.externalMcpServers) {
+      if (!mountedSet.has(ext.name)) {
+        statuses.push({ name: ext.name, status: 'missing', error: 'bound external MCP server not mounted' })
+      } else {
+        statuses.push({ name: ext.name, status: 'connected' })
+      }
+    }
+    for (const extra of unauthorized) {
+      statuses.push({ name: extra, status: 'unauthorized', error: 'unauthorized MCP server mounted' })
+    }
+    return {
+      liveVerified: true,
+      isolated: unauthorized.length === 0,
+      mountedTools,
+      mountedMemoryTools,
+      mcpServerStatuses: statuses,
     }
   }
 
@@ -799,6 +883,12 @@ export interface AcpAdapterOptions {
   exitGraceMs?: number
   /** Default working directory for host launch / catalog probes. */
   defaultCwd?: string
+  /** Optional launch mode/env/command overrides used when re-evaluating `agentSpec.versionRules` at spawn time. */
+  launchMode?: PermissionTier
+  launchEnvOverrides?: Record<string, string>
+  launchCommandOverride?: string
+  /** Dedicated isolated Bot executor runtime (spawns an isolated per-Bot ACP host process). */
+  isolatedBotRuntime?: ResolvedBotRuntime
 }
 
 function candidateCommandsForAcp(command: string, agentSpec?: AcpAgentSpec): readonly string[] {
@@ -811,7 +901,7 @@ function resolveLocalAcpBinary(command: string, options: AcpAdapterOptions): str
     ? [...(options.extraSearchDirs ?? []), ...extraSearchDirsForAcp(options.agentSpec)]
     : (options.extraSearchDirs ?? [])
   const searchPath = process.env['PATH'] ?? process.env['Path'] ?? ''
-  const exclude = options.dialectId === 'dsh-acp' || options.agentSpec?.id === 'dsh-acp'
+  const exclude = options.dialectId === 'dsh-acp' || options.agentSpec?.id === 'dsh-acp' || options.agentSpec?.extendsId === 'dsh-acp'
     ? isBundledDshRuntimePath
     : undefined
   for (const cmd of candidateCommandsForAcp(command, options.agentSpec)) {
@@ -823,7 +913,7 @@ function resolveLocalAcpBinary(command: string, options: AcpAdapterOptions): str
 
 async function resolveRemoteAcpBinary(command: string, options: AcpAdapterOptions): Promise<string | undefined> {
   if (!options.remote) return undefined
-  const isDshAcp = options.dialectId === 'dsh-acp' || options.agentSpec?.id === 'dsh-acp'
+  const isDshAcp = options.dialectId === 'dsh-acp' || options.agentSpec?.id === 'dsh-acp' || options.agentSpec?.extendsId === 'dsh-acp'
   for (const cmd of candidateCommandsForAcp(command, options.agentSpec)) {
     const bin = await options.remote.which(cmd, options.extraSearchDirs ?? [])
     if (bin && (!isDshAcp || !isBundledDshRuntimePath(bin))) return bin
@@ -844,6 +934,11 @@ class AcpHost {
   private sessionProbing: Promise<void> | undefined
   private lastLocalBin: string | undefined
   private lastRemoteBin: string | undefined
+  private readonly baseAgentSpec: AcpAgentSpec | undefined
+  private readonly baseDialect: AcpDialectHooks | undefined
+  private readonly capListeners = new Set<() => void>()
+  detectedVersion: string | undefined
+  serverVersion: string | undefined
   openingCount = 0
   readonly sessions = new Set<AcpSession>()
   readonly historyCaptures = new Map<string, HistoryCapture>()
@@ -864,17 +959,157 @@ class AcpHost {
   deleteAdvertised = false
   closeAdvertised = false
   imageAdvertised: boolean | undefined
+  mcpHttpAdvertised: boolean | undefined
   private readonly spec: LaunchSpec
   private readonly opts: AcpAdapterOptions
 
   constructor(spec: LaunchSpec, opts: AcpAdapterOptions = {}) {
     this.spec = spec
-    this.opts = opts
+    this.opts = { ...opts }
+    this.baseAgentSpec = opts.agentSpec
+    this.baseDialect = opts.dialect ?? opts.agentSpec?.dialect
+  }
+
+  onCapabilitiesChanged(cb: () => void): () => void {
+    this.capListeners.add(cb)
+    return () => { this.capListeners.delete(cb) }
+  }
+
+  notifyCapabilitiesChanged(): void {
+    for (const cb of [...this.capListeners]) {
+      try { cb() } catch { /* listener errors must not disrupt ACP lifecycle */ }
+    }
+  }
+
+  currentAgentSpec(): AcpAgentSpec | undefined {
+    return this.opts.agentSpec
+  }
+
+  currentDialect(): AcpDialectHooks | undefined {
+    return this.opts.dialect
+  }
+
+  isForkAllowed(): boolean {
+    const override = this.opts.agentSpec?.capabilityOverrides?.fork
+    if (override === 'none') return false
+    if (override === 'native') return true
+    return this.forkAdvertised === true
+  }
+
+  private capabilityFingerprint(): string {
+    return JSON.stringify([
+      this.forkAdvertised,
+      this.loadAdvertised,
+      this.resumeAdvertised,
+      this.listAdvertised,
+      this.imageAdvertised,
+      this.mcpHttpAdvertised,
+      this.serverVersion,
+      this.opts.agentSpec?.capabilityOverrides ?? null,
+      this.opts.agentSpec?.loginHint ?? null,
+      this.opts.agentSpec?.loginCommand ?? null,
+      this.opts.agentSpec?.resumeCommand ?? null,
+      this.opts.dialect?.compactCommand ?? null,
+    ])
+  }
+
+  /** Re-evaluate `agentSpec.versionRules` whenever CLI `--version` or ACP `initialize.agentInfo.version` becomes known. */
+  applyDetectedVersion(version: string | undefined, opts: { source?: 'detect' | 'server'; notify?: boolean } = {}): boolean {
+    const clean = version?.trim()
+    if (!clean) return false
+    const before = this.capabilityFingerprint()
+    if (opts.source === 'server') {
+      this.serverVersion = clean
+    } else {
+      this.detectedVersion = clean
+    }
+    const effectiveVersion = this.serverVersion ?? this.detectedVersion
+    if (this.baseAgentSpec?.versionRules && this.baseAgentSpec.versionRules.length > 0 && effectiveVersion) {
+      const resolved = resolveVersionedAcpSpec(this.baseAgentSpec, effectiveVersion)
+      this.opts.agentSpec = resolved
+      this.opts.dialect = resolved.dialect ?? this.baseDialect
+    }
+    const changed = this.capabilityFingerprint() !== before
+    if (changed && opts.notify !== false) {
+      this.notifyCapabilitiesChanged()
+    }
+    return changed
+  }
+
+  /** Extract standard & snake_case ACP capabilities + agentInfo.version from an `initialize` reply and emit change notifications. */
+  applyInitializeCapabilities(init: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+    const before = this.capabilityFingerprint()
+    const caps = isRec(init?.['agentCapabilities'])
+      ? init!['agentCapabilities']
+      : isRec(init?.['agent_capabilities'])
+        ? init!['agent_capabilities']
+        : undefined
+    const sessionCaps = isRec(caps?.['sessionCapabilities'])
+      ? caps!['sessionCapabilities']
+      : isRec(caps?.['session_capabilities'])
+        ? caps!['session_capabilities']
+        : undefined
+    const promptCaps = isRec(caps?.['promptCapabilities'])
+      ? caps!['promptCapabilities']
+      : isRec(caps?.['prompt_capabilities'])
+        ? caps!['prompt_capabilities']
+        : undefined
+    const mcpCaps = isRec(caps?.['mcpCapabilities'])
+      ? caps!['mcpCapabilities']
+      : isRec(caps?.['mcp_capabilities'])
+        ? caps!['mcp_capabilities']
+        : undefined
+    const agentInfo = isRec(init?.['agentInfo'])
+      ? init!['agentInfo']
+      : isRec(init?.['agent_info'])
+        ? init!['agent_info']
+        : undefined
+    const serverVer = typeof agentInfo?.['version'] === 'string' && agentInfo['version'].trim()
+      ? agentInfo['version'].trim()
+      : undefined
+
+    this.forkAdvertised = sessionCaps?.['fork'] !== undefined && sessionCaps['fork'] !== false
+    this.loadAdvertised = caps?.['loadSession'] === true || caps?.['load_session'] === true
+    this.resumeAdvertised = sessionCaps?.['resume'] !== undefined && sessionCaps['resume'] !== false
+    this.listAdvertised = sessionCaps?.['list'] !== undefined && sessionCaps['list'] !== false
+    this.deleteAdvertised = sessionCaps?.['delete'] !== undefined && sessionCaps['delete'] !== false
+    this.closeAdvertised = sessionCaps?.['close'] !== undefined && sessionCaps['close'] !== false
+    this.imageAdvertised = promptCaps?.['image'] === true
+    this.mcpHttpAdvertised = mcpCaps?.['http'] === true
+
+    if (serverVer) {
+      this.applyDetectedVersion(serverVer, { source: 'server', notify: false })
+    }
+    if (this.capabilityFingerprint() !== before) {
+      this.notifyCapabilitiesChanged()
+    }
+    return sessionCaps
+  }
+
+  private effectiveLaunchSpec(): LaunchSpec {
+    const activeSpec = this.opts.agentSpec
+    if (!activeSpec || activeSpec === this.baseAgentSpec) {
+      return this.spec
+    }
+    const mergedEnv = { ...(activeSpec.env ?? {}), ...(this.opts.launchEnvOverrides ?? {}) }
+    return {
+      command: this.opts.launchCommandOverride ?? activeSpec.command,
+      args: activeSpec.args({
+        ...(this.opts.launchMode ? { mode: this.opts.launchMode } : {}),
+        ...(this.opts.remote ? { remote: true } : {}),
+        env: mergedEnv,
+      }),
+      env: mergedEnv,
+    }
   }
 
   peer(): AcpJsonRpcPeer {
     if (this.rpc === undefined || this.rpc.closed) throw new Error('ACP agent is not running')
     return this.rpc
+  }
+
+  isPeerAlive(): boolean {
+    return this.rpc !== undefined && !this.rpc.closed
   }
 
   currentProc(): SupervisedProcess | undefined {
@@ -927,7 +1162,7 @@ class AcpHost {
   }
 
   isAntigravity(): boolean {
-    return this.opts.dialectId === 'antigravity'
+    return this.opts.dialectId === 'antigravity' || this.opts.agentSpec?.extendsId === 'antigravity'
   }
 
   private probeArgsNeedTempDir(probeSessionArgs: (tempDir: string) => string[]): boolean {
@@ -948,29 +1183,49 @@ class AcpHost {
   }
 
   private async start(): Promise<AcpJsonRpcPeer> {
-    const env = this.opts.remote
-      ? { ...(this.spec.env ?? {}) }
-      : cleanEnv(process.env, this.spec.env ?? {})
+    const launchSpec = this.effectiveLaunchSpec()
+    const botRt = this.opts.isolatedBotRuntime
+    const effectiveArgs = botRt && this.isAntigravity()
+      ? [
+          ...(this.opts.launchCommandOverride ? [] : []),
+          'acp',
+          '--app-data-dir',
+          botRt.acpAppDataDir ?? `aa-bot-${botRt.botId}`,
+          '--include-default-customizations=false',
+          '--sandbox',
+          '--disable-telemetry',
+        ]
+      : [...(launchSpec.args ?? [])]
+    // Preserve leading script arguments for test harnesses where LaunchSpec passes `[fakeCliScript, 'acp', ...]`.
+    const finalArgs = botRt && this.isAntigravity() && (launchSpec.args?.length ?? 0) > 0 && launchSpec.args![0] !== 'acp' && !launchSpec.args![0]!.startsWith('-')
+      ? [launchSpec.args![0]!, ...effectiveArgs]
+      : effectiveArgs
+    const env = botRt
+      ? { ...botRt.isolatedEnv }
+      : this.opts.remote
+        ? { ...(launchSpec.env ?? {}) }
+        : cleanEnv(process.env, launchSpec.env ?? {})
+    const spawnCwd = botRt ? botRt.workspaceDir : (this.opts.defaultCwd ?? process.cwd())
     let proc: SupervisedProcess
     if (this.opts.remote) {
-      const bin = await resolveRemoteAcpBinary(this.spec.command, this.opts)
-      if (!bin) throw Object.assign(new Error(`${this.spec.command}: not found on ${this.opts.remote.label}`), { code: 'NOT_FOUND' })
+      const bin = await resolveRemoteAcpBinary(launchSpec.command, this.opts)
+      if (!bin) throw Object.assign(new Error(`${launchSpec.command}: not found on ${this.opts.remote.label}`), { code: 'NOT_FOUND' })
       this.lastRemoteBin = bin
       proc = this.opts.remote.spawn({
         command: bin,
-        args: [...(this.spec.args ?? [])],
-        ...(this.opts.defaultCwd ? { cwd: this.opts.defaultCwd } : {}),
+        args: finalArgs,
+        ...(spawnCwd ? { cwd: spawnCwd } : {}),
         env,
       })
     } else {
-      const bin = resolveLocalAcpBinary(this.spec.command, this.opts)
-      if (bin === undefined) throw Object.assign(new Error(`${this.spec.command}: not found`), { code: 'NOT_FOUND' })
+      const bin = resolveLocalAcpBinary(launchSpec.command, this.opts)
+      if (bin === undefined) throw Object.assign(new Error(`${launchSpec.command}: not found`), { code: 'NOT_FOUND' })
       this.lastLocalBin = bin
-      const launch = resolveSpawnLaunch(bin, this.spec.args ?? [])
+      const launch = resolveSpawnLaunch(bin, finalArgs)
       proc = spawnSupervisedProcess({
         command: launch.file,
         args: launch.args,
-        cwd: this.opts.defaultCwd ?? process.cwd(),
+        cwd: spawnCwd,
         env,
         lifetime: 'session',
         closeRequest: 'stdin-end-and-sigterm',
@@ -1242,28 +1497,23 @@ class AcpHost {
         clientInfo: this.opts.agentSpec?.clientInfo ?? { name: 'anywhereai-node', version: '1' },
       }, { timeoutMs: 30_000 })) as Record<string, unknown> | undefined
 
-      const caps = isRec(init?.['agentCapabilities']) ? init!['agentCapabilities'] : undefined
-      const sessionCaps = isRec(caps?.['sessionCapabilities']) ? caps!['sessionCapabilities'] : undefined
-      this.forkAdvertised = sessionCaps?.['fork'] !== undefined && sessionCaps['fork'] !== false
-      this.loadAdvertised = caps?.['loadSession'] === true
-      this.resumeAdvertised = sessionCaps?.['resume'] !== undefined && sessionCaps['resume'] !== false
-      this.listAdvertised = sessionCaps?.['list'] !== undefined && sessionCaps['list'] !== false
-      this.deleteAdvertised = sessionCaps?.['delete'] !== undefined && sessionCaps['delete'] !== false
-      this.closeAdvertised = sessionCaps?.['close'] !== undefined && sessionCaps['close'] !== false
-      const promptCaps = isRec(caps?.['promptCapabilities']) ? caps!['promptCapabilities'] : undefined
-      this.imageAdvertised = promptCaps?.['image'] === true
+      this.applyInitializeCapabilities(init)
 
       // Some ACP servers advertise models/configOptions directly on `initialize` (e.g. Grok / custom servers)
       this.rememberModels(init)
 
-      // Optional non-interactive auth handshake (e.g. Grok XAI_API_KEY / cached_token)
+      // Optional non-interactive auth handshake (e.g. Grok XAI_API_KEY / cached_token, isolated Antigravity GEMINI_API_KEY)
       const authMethodsRaw = init?.['authMethods']
       const advertisedAuth = Array.isArray(authMethodsRaw)
         ? authMethodsRaw.map((a) => (isRec(a) && typeof a['id'] === 'string' ? a['id'] : '')).filter(Boolean)
         : []
-      const methodId = this.opts.dialect?.pickAuthMethod?.(advertisedAuth, env)
-      if (methodId) {
-        await rpc.request('authenticate', { methodId }, { timeoutMs: 15_000 }).catch(() => undefined)
+      if (botRt && this.isAntigravity() && botRt.acpAuthMode === 'api_key' && advertisedAuth.includes('gemini-api-key')) {
+        await rpc.request('authenticate', { methodId: 'gemini-api-key' }, { timeoutMs: 15_000 })
+      } else {
+        const methodId = this.opts.dialect?.pickAuthMethod?.(advertisedAuth, env)
+        if (methodId) {
+          await rpc.request('authenticate', { methodId }, { timeoutMs: 15_000 }).catch(() => undefined)
+        }
       }
 
       // Session-free vendor model catalog RPC (e.g. Cursor `cursor/list_available_models`, Grok `x.ai/models/list`)
@@ -1525,9 +1775,7 @@ class AcpHost {
         },
         clientInfo: agentSpec.clientInfo ?? { name: 'anywhereai-node', version: '1' },
       }, { timeoutMs: 25_000 })) as Record<string, unknown> | undefined
-      const sessCaps = isRec(initReply?.['agentCapabilities']) && isRec(initReply['agentCapabilities']['sessionCapabilities'])
-        ? initReply['agentCapabilities']['sessionCapabilities']
-        : undefined
+      const sessCaps = this.applyInitializeCapabilities(initReply)
       const reply = (await rpc.request('session/new', { cwd: probeCwd, mcpServers: [] }, { timeoutMs: 25_000 })) as Record<string, unknown> | undefined
       this.rememberModels(reply)
       const config = configOptionsOf(reply?.['configOptions'])
@@ -2626,6 +2874,23 @@ class AcpHost {
       // but never auto-approves question-style interaction permissions (e.g. Antigravity `interaction_*`).
       const isQuestion = Boolean(p && this.opts.dialect?.isQuestionPermission?.(p))
       const call = isRec(p?.['toolCall']) ? p!['toolCall'] : {}
+      // Isolated Bot Executor Enforcement (Batch 1 Gate 3):
+      // NEVER allow host filesystem reads/writes, shell commands, or personal MCP tools.
+      // Auto-approve STRICTLY tools belonging to this Bot's authorized MCP servers (`anywhere`,
+      // `anywhere-memory`, and bound `ext_<slug>` relays); hard-deny every other tool immediately!
+      if (s.botRuntime) {
+        const toolName = typeof call['name'] === 'string' && call['name'].trim()
+          ? call['name'].trim()
+          : (typeof call['title'] === 'string' ? call['title'].trim() : '')
+        const allowed = !isQuestion && isAllowedAcpBotMcpTool(toolName, s.botRuntime.allowedMcpServerNames)
+        if (allowed) {
+          const allowOpt = options.find((o) => o.kind === 'allow_once') ?? options.find((o) => o.kind === 'allow_always')
+          if (allowOpt) return Promise.resolve({ outcome: { outcome: 'selected', optionId: allowOpt.id } })
+        }
+        const denyOpt = options.find((o) => o.kind === 'deny')
+          ?? options.find((o) => o.nativeKind === 'reject_once' || o.nativeKind === 'reject_always')
+        return Promise.resolve(denyOpt ? { outcome: { outcome: 'selected', optionId: denyOpt.id } } : { outcome: { outcome: 'cancelled' } })
+      }
       // Read-only tool calls never need a human: ACP clients classify them with `kind: read|search|think`.
       // This mirrors what the native "auto" modes do and keeps read/plan sessions from stalling on lookups.
       const permissionKind = typeof call['kind'] === 'string' ? call['kind'] : ''
@@ -2909,26 +3174,63 @@ function parseEpochMs(raw: unknown): number | undefined {
 
 export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = {}): AgentAdapter {
   const host = new AcpHost(spec, options)
+  const botHosts = new Map<string, AcpHost>()
   const engineId = options.dialectId ?? 'acp'
+  const findSessionHost = (sessionId: string): { targetHost: AcpHost; session: AcpSession } | undefined => {
+    const main = [...host.sessions].find((x) => x.sessionId === sessionId)
+    if (main) return { targetHost: host, session: main }
+    for (const bh of botHosts.values()) {
+      const found = [...bh.sessions].find((x) => x.sessionId === sessionId)
+      if (found) return { targetHost: bh, session: found }
+    }
+    return undefined
+  }
   return {
     kind: options.dialectId ? `acp:${options.dialectId}` : 'acp',
     async detect(): Promise<DetectResult> {
+      const hasVersionRules = Boolean(host.currentAgentSpec()?.versionRules?.length)
       if (options.remote) {
         const path = await resolveRemoteAcpBinary(spec.command, options)
         if (!path) return { found: false, signedIn: 'unknown' }
-        const [res, signedIn] = await Promise.all([
-          options.remote.exec({ command: path, args: ['--version'], timeoutMs: 10_000 }).catch(() => ({ code: 1, stdout: '', stderr: '' })),
-          probeAcpAuthStatus(options.agentSpec, path, { ...(spec.env ? { env: spec.env } : {}), remote: options.remote }),
-        ])
-        const version = `${res.stdout}${res.stderr}`.split('\n').map((l) => l.trim()).find(Boolean)
+        let version: string | undefined
+        let signedIn: 'yes' | 'no' | 'unknown'
+        if (hasVersionRules) {
+          const res = await options.remote.exec({ command: path, args: ['--version'], timeoutMs: 10_000 }).catch(() => ({ code: 1, stdout: '', stderr: '' }))
+          version = `${res.stdout}${res.stderr}`.split('\n').map((l) => l.trim()).find(Boolean)
+          host.applyDetectedVersion(version, { source: 'detect' })
+          const activeSpec = host.currentAgentSpec()
+          const authEnv = { ...(activeSpec?.env ?? {}), ...(spec.env ?? {}) }
+          signedIn = await probeAcpAuthStatus(activeSpec, path, { ...(Object.keys(authEnv).length > 0 ? { env: authEnv } : {}), remote: options.remote })
+        } else {
+          const [res, auth] = await Promise.all([
+            options.remote.exec({ command: path, args: ['--version'], timeoutMs: 10_000 }).catch(() => ({ code: 1, stdout: '', stderr: '' })),
+            probeAcpAuthStatus(host.currentAgentSpec(), path, { ...(spec.env ? { env: spec.env } : {}), remote: options.remote }),
+          ])
+          version = `${res.stdout}${res.stderr}`.split('\n').map((l) => l.trim()).find(Boolean)
+          host.applyDetectedVersion(version, { source: 'detect' })
+          signedIn = auth
+        }
         return { found: true, path, signedIn, ...(version ? { version: version.slice(0, 200) } : {}) }
       }
       const path = resolveLocalAcpBinary(spec.command, options)
       if (path === undefined) return { found: false, signedIn: 'unknown' }
-      const [{ version }, signedIn] = await Promise.all([
-        probeVersion(path),
-        probeAcpAuthStatus(options.agentSpec, path, { ...(spec.env ? { env: spec.env } : {}) }),
-      ])
+      let version: string | undefined
+      let signedIn: 'yes' | 'no' | 'unknown'
+      if (hasVersionRules) {
+        version = (await probeVersion(path)).version
+        host.applyDetectedVersion(version, { source: 'detect' })
+        const activeSpec = host.currentAgentSpec()
+        const authEnv = { ...(activeSpec?.env ?? {}), ...(spec.env ?? {}) }
+        signedIn = await probeAcpAuthStatus(activeSpec, path, { ...(Object.keys(authEnv).length > 0 ? { env: authEnv } : {}) })
+      } else {
+        const [{ version: probedVersion }, auth] = await Promise.all([
+          probeVersion(path),
+          probeAcpAuthStatus(host.currentAgentSpec(), path, { ...(spec.env ? { env: spec.env } : {}) }),
+        ])
+        version = probedVersion
+        host.applyDetectedVersion(version, { source: 'detect' })
+        signedIn = auth
+      }
       return { found: true, path, signedIn, ...(version ? { version } : {}) }
     },
     async listModels(): Promise<ModelInfo[]> {
@@ -2944,13 +3246,35 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       await host.ensure()
       host.scheduleIdleReclaim()
     },
-    capabilities(): AgentCapabilities {
-      const forkSupported = host.forkAdvertised === true
-      const resumeSupported = host.resumeAdvertised || host.loadAdvertised || options.dialect?.supportsResume === true
+    onCapabilitiesChanged(cb: () => void): () => void {
+      return host.onCapabilitiesChanged(cb)
+    },
+    metadata() {
+      const activeSpec = host.currentAgentSpec()
+      const activeDialect = host.currentDialect()
+      const defaultModes = activeDialect ? modesFromDialect(activeDialect) : []
       return {
+        ...(activeSpec?.loginHint ? { loginHint: activeSpec.loginHint } : {}),
+        ...(activeSpec?.loginCommand ? { loginCommand: activeSpec.loginCommand } : {}),
+        ...(activeSpec?.resumeCommand ? { resumeCommand: activeSpec.resumeCommand } : {}),
+        ...(defaultModes.length > 0 ? { defaultModes } : {}),
+      }
+    },
+    capabilities(): AgentCapabilities {
+      const activeSpec = host.currentAgentSpec()
+      const activeDialect = host.currentDialect()
+      const forkSupported = host.isForkAllowed()
+      const resumeSupported = host.resumeAdvertised || host.loadAdvertised || activeDialect?.supportsResume === true
+      const base: AgentCapabilities = {
         fork: forkSupported ? 'native' : 'none',
         ask: forkSupported ? ['fork'] : [],
-        forkProbe: host.forkAdvertised === undefined ? 'unverified' : forkSupported ? 'verified' : 'not_advertised',
+        forkProbe: activeSpec?.capabilityOverrides?.fork !== undefined
+          ? 'profile_override'
+          : host.forkAdvertised === undefined
+            ? 'unverified'
+            : host.forkAdvertised
+              ? 'verified'
+              : 'not_advertised',
         steer: false,
         queue: { supported: true, durable: false },
         withdraw: false,
@@ -2961,18 +3285,20 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         approvalEnforcement: true,
         commands: true,
         planMode: true,
-        ...(Boolean(options.dialect?.compactCommand) || host.cachedCommands.some((c) => c.name === 'compact' || c.modeAction === 'compact') ? { compact: true } : {}),
+        ...(host.mcpHttpAdvertised === true || host.isAntigravity() ? { mcpServers: true } : {}),
+        ...(Boolean(activeDialect?.compactCommand) || host.cachedCommands.some((c) => c.name === 'compact' || c.modeAction === 'compact') ? { compact: true } : {}),
         ...(host.imageAdvertised !== undefined ? { imagePrompts: host.imageAdvertised } : {}),
         ...(options.dialectId ? { dialect: options.dialectId } : {}),
       }
+      return mergeAgentCapabilities(base, activeSpec?.capabilityOverrides)
     },
     async listCommands(opts?: { cwd?: string | undefined; sessionId?: string | undefined }): Promise<CommandListResult> {
       if (opts?.sessionId) {
-        const active = [...host.sessions].find((s) => s.sessionId === opts.sessionId && !s.dead)
-        if (active) return active.listCommands()
+        const active = findSessionHost(opts.sessionId)?.session
+        if (active && !active.dead) return active.listCommands()
       }
       await host.probeCommandsIfNeeded(opts?.cwd)
-      const modes = host.cachedModes.length > 0 ? host.cachedModes : modesFromDialect(options.dialect)
+      const modes = host.cachedModes.length > 0 ? host.cachedModes : modesFromDialect(host.currentDialect())
       return {
         commands: host.cachedCommands,
         ...(modes.length > 0 ? { modes } : {}),
@@ -3120,7 +3446,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         throw Object.assign(new Error('ACP askSide only supports fork mode with an engineRef'), { code: 'E_FORK_UNSUPPORTED' })
       }
       const rpc = await host.ensure()
-      if (!host.forkAdvertised) {
+      if (!host.isForkAllowed()) {
         throw Object.assign(new Error('ACP agent does not advertise session/fork'), { code: 'E_FORK_UNSUPPORTED' })
       }
       const forked = (await rpc.request('session/fork', { sessionId: opts.engineRef, cwd: opts.cwd }, { timeoutMs: 30_000 })) as { sessionId?: unknown } | undefined
@@ -3155,20 +3481,22 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       }
     },
     async configure(opts: ConfigureSessionOptions): Promise<unknown> {
-      const s = [...host.sessions].find((x) => x.sessionId === opts.sessionId)
-      if (!s || s.dead) return { hotSwitched: false }
-      if (opts.permissionMode !== undefined) {
-        await host.applyPermissionMode(s, opts.permissionMode)
+      const located = findSessionHost(opts.sessionId)
+      const s = located?.session
+      const targetHost = located?.targetHost
+      if (!s || !targetHost || s.dead) return { hotSwitched: false }
+      if (!s.botRuntime && opts.permissionMode !== undefined) {
+        await targetHost.applyPermissionMode(s, opts.permissionMode)
       }
-      if (opts.modeId !== undefined) {
-        const target = opts.modeId === null ? host.resolveDefaultModeId(s) : opts.modeId
-        await host.applyModeId(s, target, { updateTier: opts.permissionMode === undefined })
-      } else if (opts.planMode !== undefined) {
-        const target = opts.planMode === true ? host.resolvePlanModeId(s) : host.resolveDefaultModeId(s)
-        await host.applyModeId(s, target, { updateTier: opts.permissionMode === undefined })
+      if (!s.botRuntime && opts.modeId !== undefined) {
+        const target = opts.modeId === null ? targetHost.resolveDefaultModeId(s) : opts.modeId
+        await targetHost.applyModeId(s, target, { updateTier: opts.permissionMode === undefined })
+      } else if (!s.botRuntime && opts.planMode !== undefined) {
+        const target = opts.planMode === true ? targetHost.resolvePlanModeId(s) : targetHost.resolveDefaultModeId(s)
+        await targetHost.applyModeId(s, target, { updateTier: opts.permissionMode === undefined })
       }
       if (opts.model || opts.effort) {
-        await host.applyModelAndEffort(s, opts.model ?? undefined, opts.effort ?? undefined)
+        await targetHost.applyModelAndEffort(s, opts.model ?? undefined, opts.effort ?? undefined)
       }
       return {
         hotSwitched: true,
@@ -3180,34 +3508,83 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       }
     },
     async open(opts: OpenOptions): Promise<AdapterSession> {
-      host.openingCount++
+      let activeHost = host
+      if (opts.botRuntime) {
+        const rt = opts.botRuntime
+        const authKeyFrag = (rt.providerAuth?.apiKey ?? rt.providerAuth?.authToken ?? '').slice(-6) || (rt.acpAuthMode ?? 'host_oauth')
+        const hostKey = `${rt.botId}\u0000${rt.configDir}\u0000${rt.botToken.slice(-8)}\u0000${authKeyFrag}`
+        let bh = botHosts.get(hostKey)
+        if (!bh) {
+          for (const [k, prevHost] of [...botHosts.entries()]) {
+            if (k.startsWith(`${rt.botId}\u0000`) && k !== hostKey) {
+              botHosts.delete(k)
+              void prevHost.close().catch(() => undefined)
+            }
+          }
+          bh = new AcpHost(spec, {
+            ...options,
+            defaultCwd: rt.workspaceDir,
+            isolatedBotRuntime: rt,
+          })
+          botHosts.set(hostKey, bh)
+        }
+        activeHost = bh
+      }
+      const effectiveCwd = opts.botRuntime ? opts.botRuntime.workspaceDir : opts.cwd
+      const acpMcpServers: Array<{ type: 'http'; name: string; url: string; headers: Array<{ name: string; value: string }> }> = opts.botRuntime
+        ? [
+            {
+              type: 'http',
+              name: 'anywhere',
+              url: opts.botRuntime.mcpUrl,
+              headers: [{ name: 'Authorization', value: `Bearer ${opts.botRuntime.botToken}` }],
+            },
+            {
+              type: 'http',
+              name: 'anywhere-memory',
+              url: opts.botRuntime.memoryMcpUrl,
+              headers: [{ name: 'Authorization', value: `Bearer ${opts.botRuntime.botToken}` }],
+            },
+            ...opts.botRuntime.externalMcpServers.map((ext) => ({
+              type: 'http' as const,
+              name: ext.name,
+              url: ext.url,
+              headers: [{ name: 'Authorization', value: `Bearer ${opts.botRuntime!.botToken}` }],
+            })),
+          ]
+        : []
+      activeHost.openingCount++
       try {
-        const rpc = await host.ensure()
-        const s = new AcpSession(opts.sessionId, host, host.currentProc())
-        s.mode = opts.mode ?? 'full'
+        const rpc = await activeHost.ensure()
+        const s = new AcpSession(opts.sessionId, activeHost, activeHost.currentProc())
+        s.botRuntime = opts.botRuntime
+        s.cwd = effectiveCwd
+        s.mode = opts.botRuntime ? 'read' : (opts.mode ?? 'full')
         let reply: Record<string, unknown> | undefined
         let loadedExisting = false
         let resumeErr: string | undefined
-        if (opts.engineRef && (host.resumeAdvertised || host.loadAdvertised)) {
+        if (opts.engineRef && (activeHost.resumeAdvertised || activeHost.loadAdvertised)) {
           const methods: Array<'session/resume' | 'session/load'> = []
-          if (host.resumeAdvertised) methods.push('session/resume')
-          if (host.loadAdvertised) methods.push('session/load')
+          if (activeHost.resumeAdvertised) methods.push('session/resume')
+          if (activeHost.loadAdvertised) methods.push('session/load')
           for (const method of methods) {
             // Register session early with suppressReplay when using session/load so historical replay doesn't duplicate events
             if (method === 'session/load') {
               s.acpId = opts.engineRef
               s.suppressReplay = true
-              host.sessions.add(s)
+              activeHost.sessions.add(s)
             }
             try {
-              reply = (await rpc.request(method, { sessionId: opts.engineRef, cwd: opts.cwd, mcpServers: [] }, { timeoutMs: 60_000 })) as Record<string, unknown> | undefined
+              reply = (await rpc.request(method, { sessionId: opts.engineRef, cwd: effectiveCwd, mcpServers: acpMcpServers }, { timeoutMs: 60_000 })) as Record<string, unknown> | undefined
               s.acpId = typeof reply?.['sessionId'] === 'string' ? reply['sessionId'] : opts.engineRef
+              s.mountedAcpMcpServers = acpMcpServers.map((m) => m.name)
               loadedExisting = true
               break
             } catch (err) {
               resumeErr = err instanceof Error ? err.message : String(err)
-              host.sessions.delete(s)
+              activeHost.sessions.delete(s)
               s.acpId = undefined
+              s.mountedAcpMcpServers = []
               s.commands = []
               s.pendingCommandsUpdate = false
               s.pendingModeId = undefined
@@ -3217,8 +3594,8 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
               s.availableModes = []
               s.config = []
               if (opts.engineRef) {
-                host.earlySessionCommands.delete(opts.engineRef)
-                host.earlySessionModes.delete(opts.engineRef)
+                activeHost.earlySessionCommands.delete(opts.engineRef)
+                activeHost.earlySessionModes.delete(opts.engineRef)
               }
               reply = undefined
             } finally {
@@ -3227,30 +3604,32 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
           }
         }
         if (!s.acpId) {
+          const effectiveSystem = opts.botRuntime ? (opts.botRuntime.systemContract ?? opts.system) : opts.system
           const newParams: Record<string, unknown> = {
-            cwd: opts.cwd,
-            mcpServers: [],
-            ...(opts.system && opts.system.trim() ? { _meta: { systemPrompt: opts.system } } : {}),
+            cwd: effectiveCwd,
+            mcpServers: acpMcpServers,
+            ...(effectiveSystem && effectiveSystem.trim() ? { _meta: { systemPrompt: effectiveSystem } } : {}),
           }
           try {
             reply = (await rpc.request('session/new', newParams, { timeoutMs: 60_000 })) as Record<string, unknown> | undefined
           } catch (err) {
-            // If an idle unauthenticated child rejected `session/new` (e.g. Cursor `-32000 Authentication required`),
-            // drop the cached process so a subsequent `cursor-agent login` takes effect immediately.
+            // If an idle unauthenticated child rejected `session/new` (e.g. Cursor/Antigravity `-32000 Authentication required`),
+            // drop the cached process so a subsequent login takes effect immediately.
             const errCode = (err as { code?: unknown } | undefined)?.code
             const errMsg = err instanceof Error ? err.message : String(err)
-            const soleOpening = host.openingCount <= 1
-              && host.sessions.size === 0
-              && host.historyCaptures.size === 0
-              && host.sideAskCaptures.size === 0
-              && host.commandProbeCaptures.size === 0
+            const soleOpening = activeHost.openingCount <= 1
+              && activeHost.sessions.size === 0
+              && activeHost.historyCaptures.size === 0
+              && activeHost.sideAskCaptures.size === 0
+              && activeHost.commandProbeCaptures.size === 0
             if (soleOpening && (errCode === -32000 || /auth(?:entication)?\s+required|not logged in/i.test(errMsg))) {
-              await host.close().catch(() => undefined)
+              await activeHost.close().catch(() => undefined)
             }
             throw err
           }
           if (reply?.['sessionId'] === undefined) throw new Error('session/new returned no sessionId')
           s.acpId = String(reply['sessionId'])
+          s.mountedAcpMcpServers = acpMcpServers.map((m) => m.name)
           if (opts.engineRef) {
             const detail = resumeErr
               ? `Could not resume ACP session ${opts.engineRef}; started a fresh session instead (${resumeErr.slice(0, 160)})`
@@ -3258,32 +3637,33 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
             s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_RESUME_FALLBACK', text: detail })
           }
         }
-        host.rememberModels(reply)
+        activeHost.rememberModels(reply)
         const replyConfig = configOptionsOf(reply?.['configOptions'])
         if (replyConfig.length > 0) {
           s.config = replyConfig
         } else if (loadedExisting && s.config.length > 0) {
-          host.listed.config = s.config
+          activeHost.listed.config = s.config
         }
+        const activeDialect = activeHost.currentDialect()
         const rawSessionModel =
           (isRec(reply?.['models']) && typeof reply!['models']['currentModelId'] === 'string' ? reply!['models']['currentModelId'] : undefined)
           ?? findOption(s.config, 'model')?.currentValue
-        if (rawSessionModel !== undefined && options.dialect?.transformModels && host.listed.rawModels.length > 0) {
-          const tr = options.dialect.transformModels(host.listed.rawModels, rawSessionModel)
+        if (rawSessionModel !== undefined && activeDialect?.transformModels && activeHost.listed.rawModels.length > 0) {
+          const tr = activeDialect.transformModels(activeHost.listed.rawModels, rawSessionModel)
           s.model = tr.model ?? rawSessionModel
           s.effort = tr.effort ?? (findOption(s.config, 'thought_level') ?? findOption(s.config, 'effort'))?.currentValue
         } else {
-          s.model = rawSessionModel ?? host.listed.currentModel
-          s.effort = (findOption(s.config, 'thought_level') ?? findOption(s.config, 'effort'))?.currentValue ?? host.listed.currentEffort
+          s.model = rawSessionModel ?? activeHost.listed.currentModel
+          s.effort = (findOption(s.config, 'thought_level') ?? findOption(s.config, 'effort'))?.currentValue ?? activeHost.listed.currentEffort
         }
         const { availableModes, currentModeId } = parseAcpModes(reply, s.config)
         if (availableModes.length > 0) {
-          const withFull = appendDialectFullAccessMode(availableModes, options.dialect)
+          const withFull = appendDialectFullAccessMode(availableModes, activeDialect)
           s.availableModes = withFull
-          host.cachedModes = withFull
-        } else if (host.cachedModes.length === 0) {
-          const dModes = modesFromDialect(options.dialect)
-          if (dModes.length > 0) host.cachedModes = dModes
+          activeHost.cachedModes = withFull
+        } else if (activeHost.cachedModes.length === 0) {
+          const dModes = modesFromDialect(activeDialect)
+          if (dModes.length > 0) activeHost.cachedModes = dModes
         }
         if (s.pendingModeId) {
           const pendingModeId = s.pendingModeId
@@ -3303,20 +3683,20 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
           s.modeId = currentModeId
           s.planMode = isPlanModeId(currentModeId)
         }
-        const earlyMode = host.earlySessionModes.get(s.acpId)
+        const earlyMode = activeHost.earlySessionModes.get(s.acpId)
         if (earlyMode) {
-          host.earlySessionModes.delete(s.acpId)
+          activeHost.earlySessionModes.delete(s.acpId)
           s.modeId = earlyMode
           s.planMode = isPlanModeId(earlyMode)
         }
-        const earlyCmds = host.earlySessionCommands.get(s.acpId)
+        const earlyCmds = activeHost.earlySessionCommands.get(s.acpId)
         if (earlyCmds) {
-          host.earlySessionCommands.delete(s.acpId)
+          activeHost.earlySessionCommands.delete(s.acpId)
           s.commands = earlyCmds
-          host.cachedCommands = earlyCmds
+          activeHost.cachedCommands = earlyCmds
         }
         if (loadedExisting && s.commands.length > 0) {
-          host.cachedCommands = s.commands
+          activeHost.cachedCommands = s.commands
         }
         if (s.pendingCommandsUpdate) {
           s.pendingCommandsUpdate = false
@@ -3326,44 +3706,54 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
             ...(s.availableModes.length > 0 ? { modes: s.availableModes } : {}),
           })
         }
-        host.sessions.add(s)
+        activeHost.sessions.add(s)
 
-        // Apply requested modeId / planMode, else dialect permission mode (unless resume/load already populated modeId).
-        // For dialects with a platform-synthesized fullAccessMode (e.g. Antigravity `turbo` over wire `auto`), the CLI
-        // itself never reports the logical fullAccessMode id on resume, so a resumed `full` session must still apply it.
-        const needsDialectFullApply = Boolean(
-          s.mode === 'full' && options.dialect?.fullAccessMode && s.modeId !== options.dialect.fullAccessMode.id,
-        )
-        if (opts.modeId) {
-          // A mode id the agent never advertised cannot be forwarded: fall back to the tier's native mode and say so.
-          const advertised = s.availableModes.length > 0 ? s.availableModes.map((m) => m.id) : (host.cachedModes ?? []).map((m) => m.id)
-          const listed = advertised.length > 0 ? advertised : (findOption(s.config, 'mode')?.options ?? []).map((o) => o.value)
-          if (listed.length > 0 && !listed.includes(opts.modeId)) {
-            s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_MODE_UNKNOWN', text: `The agent does not advertise mode "${opts.modeId}"; the session opens with the "${s.mode}" tier's native mode instead.` })
-            await host.applyPermissionMode(s, s.mode)
-          } else {
-            try {
-              await host.applyModeId(s, opts.modeId, { updateTier: opts.mode === undefined })
-            } catch {
-              s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_MODE_REJECTED', text: `The agent rejected mode "${opts.modeId}"; the session opens with the "${s.mode}" tier's native mode instead.` })
-              await host.applyPermissionMode(s, s.mode)
+        if (opts.botRuntime) {
+          // Isolated Bot executor strictly pins to conservative permission mode (`read` -> e.g. Antigravity `default`)
+          // so every built-in host tool calls `session/request_permission` and is hard-denied!
+          await activeHost.applyPermissionMode(s, 'read')
+        } else {
+          // Apply requested modeId / planMode, else dialect permission mode (unless resume/load already populated modeId).
+          // For dialects with a platform-synthesized fullAccessMode (e.g. Antigravity `turbo` over wire `auto`), the CLI
+          // itself never reports the logical fullAccessMode id on resume, so a resumed `full` session must still apply it.
+          const needsDialectFullApply = Boolean(
+            s.mode === 'full' && activeDialect?.fullAccessMode && s.modeId !== activeDialect.fullAccessMode.id,
+          )
+          if (opts.modeId) {
+            // A mode id the agent never advertised cannot be forwarded: fall back to the tier's native mode and say so.
+            const advertised = s.availableModes.length > 0 ? s.availableModes.map((m) => m.id) : (activeHost.cachedModes ?? []).map((m) => m.id)
+            const listed = advertised.length > 0 ? advertised : (findOption(s.config, 'mode')?.options ?? []).map((o) => o.value)
+            if (listed.length > 0 && !listed.includes(opts.modeId)) {
+              s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_MODE_UNKNOWN', text: `The agent does not advertise mode "${opts.modeId}"; the session opens with the "${s.mode}" tier's native mode instead.` })
+              await activeHost.applyPermissionMode(s, s.mode)
+            } else {
+              try {
+                await activeHost.applyModeId(s, opts.modeId, { updateTier: opts.mode === undefined })
+              } catch {
+                s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_MODE_REJECTED', text: `The agent rejected mode "${opts.modeId}"; the session opens with the "${s.mode}" tier's native mode instead.` })
+                await activeHost.applyPermissionMode(s, s.mode)
+              }
             }
-          }
-        } else if (opts.planMode === true) {
-          await host.applyModeId(s, host.resolvePlanModeId(s)).catch(() => undefined)
-        } else if (opts.planMode === false) {
-          if (s.planMode) {
-            await host.applyModeId(s, host.resolveDefaultModeId(s)).catch(() => undefined)
+          } else if (opts.planMode === true) {
+            await activeHost.applyModeId(s, activeHost.resolvePlanModeId(s)).catch(() => undefined)
+          } else if (opts.planMode === false) {
+            if (s.planMode) {
+              await activeHost.applyModeId(s, activeHost.resolveDefaultModeId(s)).catch(() => undefined)
+            } else if (!loadedExisting || !s.modeId || needsDialectFullApply) {
+              await activeHost.applyPermissionMode(s, s.mode)
+            }
           } else if (!loadedExisting || !s.modeId || needsDialectFullApply) {
-            await host.applyPermissionMode(s, s.mode)
+            await activeHost.applyPermissionMode(s, s.mode)
           }
-        } else if (!loadedExisting || !s.modeId || needsDialectFullApply) {
-          await host.applyPermissionMode(s, s.mode)
         }
 
-        if (opts.model !== undefined || opts.effort !== undefined) {
+        const effectiveModel = opts.botRuntime
+          ? opts.botRuntime.providerAuth?.model
+          : (opts.model && opts.model !== 'default' ? opts.model : undefined)
+        const effectiveEffort = opts.botRuntime ? undefined : opts.effort
+        if (effectiveModel !== undefined || effectiveEffort !== undefined) {
           try {
-            await host.applyModelAndEffort(s, opts.model, opts.effort)
+            await activeHost.applyModelAndEffort(s, effectiveModel, effectiveEffort)
           } catch (e) {
             s.close().catch(() => undefined)
             throw e
@@ -3372,15 +3762,19 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         s.scheduleIdle()
         return s
       } finally {
-        host.openingCount = Math.max(0, host.openingCount - 1)
-        if (!host.hasActiveWork()) host.scheduleIdleReclaim()
+        activeHost.openingCount = Math.max(0, activeHost.openingCount - 1)
+        if (!activeHost.hasActiveWork()) activeHost.scheduleIdleReclaim()
       }
     },
-    dispose(): Promise<void> { return host.close() },
+    async dispose(): Promise<void> {
+      const toClose = [host, ...botHosts.values()]
+      botHosts.clear()
+      await Promise.all(toClose.map((h) => h.close().catch(() => undefined)))
+    },
   }
 }
 
-/** Create an ACP adapter pre-configured with one of the built-in multi-agent dialects or a custom ACP config. */
+/** Create an ACP adapter pre-configured with one of the built-in multi-agent dialects, a profile override, or a custom ACP config. */
 export function createDialectAcpAdapter(
   agentId: string,
   overrides: {
@@ -3389,11 +3783,12 @@ export function createDialectAcpAdapter(
     mode?: PermissionTier
     ownership?: ProviderOwnershipJournal
     customSpecs?: readonly CustomAcpAgentConfig[]
+    profiles?: readonly AgentProfileConfig[]
     remote?: RemoteSpawnTransport
     defaultCwd?: string
   } = {},
 ): AgentAdapter {
-  const spec = getAcpAgentSpec(agentId, overrides.customSpecs)
+  const spec = getAcpAgentSpec(agentId, overrides.customSpecs, overrides.profiles)
   if (!spec) throw new Error(`Unknown ACP agent dialect: ${agentId}`)
   const mergedEnv = { ...(spec.env ?? {}), ...(overrides.env ?? {}) }
   return createAcpAdapter(
@@ -3413,6 +3808,9 @@ export function createDialectAcpAdapter(
       ...(overrides.ownership ? { ownership: overrides.ownership } : {}),
       ...(overrides.remote ? { remote: overrides.remote } : {}),
       ...(overrides.defaultCwd ? { defaultCwd: overrides.defaultCwd } : {}),
+      ...(overrides.mode ? { launchMode: overrides.mode } : {}),
+      ...(overrides.env ? { launchEnvOverrides: overrides.env } : {}),
+      ...(overrides.command ? { launchCommandOverride: overrides.command } : {}),
       extraSearchDirs: overrides.remote ? [] : extraSearchDirsForAcp(spec),
     },
   )

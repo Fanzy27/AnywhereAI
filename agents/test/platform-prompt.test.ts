@@ -235,7 +235,9 @@ test('chief contract requires replying updates onto the original approval/review
     '原卡更新铁律',
     '多轮回复',
     '用户追问',
-    '进展、结论变化、方案调整、约束变化',
+    '实质结论变化、方案调整、约束变化',
+    '严禁发「收到/已派单/处理中」纯进度占位',
+    '严禁提前发卡',
     '必须把更新回复到原审批卡上',
     '另起新卡',
     '只在聊天里说而不更新原卡',
@@ -247,6 +249,7 @@ test('chief contract requires replying updates onto the original approval/review
   ]) {
     assert.ok(chief.includes(needle), `chief contract missing approval-update clause: ${needle}`)
   }
+  assert.ok(!chief.includes('进展、结论变化'), 'chief contract must not lump generic progress into mandatory card updates')
   assert.ok(!chief.includes('proposal_create(card='), 'chief contract must not fabricate unsupported card param on proposal_create')
 })
 

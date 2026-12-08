@@ -110,6 +110,8 @@ export class HubLink {
   private internalErrors = new Map<string, { count: number; firstAt: number; ackSeq: number; probedBisect: boolean }>()
   private singleInternalErrors = new Map<string, { count: number; firstAt: number; ackSeq: number; provenHealthy: boolean }>()
   private sessionStalledSince = new Map<string, number>()
+  /** Sessions with pre-connect/offline outbox backlog that should emit `core.outbox.drained` once drained. */
+  private readonly backlogSessions = new Set<string>()
   private appendAckSeq = 0
   private hello_: HelloResult | undefined
   private helloRevision = 0
@@ -475,7 +477,19 @@ export class HubLink {
     this.setState('online')
     this.o.onHello?.(this.hello_)
     this.o.onCursors?.(this.hello_.cursors)
+    const prePruneBacklog = new Set(this.outbox.sessionIds())
     for (const c of this.hello_.cursors) if (c.lastSource) this.outbox.pruneToCursor(c.sessionId, c.lastSource)
+    const prunedDrained: string[] = []
+    for (const sid of prePruneBacklog) {
+      if (this.outbox.hasSession(sid)) this.backlogSessions.add(sid)
+      else {
+        this.backlogSessions.delete(sid)
+        prunedDrained.push(sid)
+      }
+    }
+    if (prunedDrained.length > 0) {
+      try { this.o.onOutboxDrained?.(prunedDrained) } catch { /* ignore */ }
+    }
     clearInterval(this.hbTimer)
     const hb = Math.max(1_000, this.hello_.heartbeatMs)
     const appIntervalMs = this.o.appHeartbeatMs ?? Math.round(hb * 1.5)
@@ -590,6 +604,7 @@ export class HubLink {
   // ── events ───────────────────────────────────────────────────────────────────────────────────────────────────────
   /** Queue an event for the hub. Durable on disk (when the outbox has a file) before this returns. */
   emit(draft: SessionEventDraft): void {
+    if (this.st !== 'online') this.backlogSessions.add(draft.sessionId)
     this.outbox.add(sanitizeSessionEventDraft(draft))
     void this.flush()
   }
@@ -674,6 +689,7 @@ export class HubLink {
             this.notFoundAttempts.delete(batch.sessionId)
             this.internalErrors.delete(batch.sessionId)
             this.sessionStalledSince.delete(batch.sessionId)
+            this.backlogSessions.delete(batch.sessionId)
             this.log('error', 'hub permanently rejected outbox session; dropped to unblock outbox', {
               sessionId: batch.sessionId,
               code: e.code,
@@ -698,6 +714,7 @@ export class HubLink {
               this.notFoundAttempts.delete(batch.sessionId)
               this.internalErrors.delete(batch.sessionId)
               this.sessionStalledSince.delete(batch.sessionId)
+              this.backlogSessions.delete(batch.sessionId)
               this.log('error', 'hub permanently rejected missing outbox session; dropped to unblock outbox', {
                 sessionId: batch.sessionId,
                 code: e.code,
@@ -846,8 +863,13 @@ export class HubLink {
       }
     } finally {
       if (this.st === 'online' && drainedSessions.size > 0) {
-        const fullyDrained = [...drainedSessions].filter((sid) => !this.outbox.hasSession(sid))
+        // Only signal `core.outbox.drained` for sessions that actually held pre-connect/offline backlog;
+        // normal online live streaming flushes must not trigger repeated mid-turn Hub reconciliation probes.
+        const fullyDrained = [...drainedSessions].filter(
+          (sid) => this.backlogSessions.has(sid) && !this.outbox.hasSession(sid),
+        )
         if (fullyDrained.length > 0) {
+          for (const sid of fullyDrained) this.backlogSessions.delete(sid)
           try { this.o.onOutboxDrained?.(fullyDrained) } catch { /* ignore */ }
         }
       }

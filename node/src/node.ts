@@ -8,7 +8,7 @@ import { join, isAbsolute, dirname, basename } from 'node:path'
 import { existsSync, mkdirSync, readdirSync, statSync, watch, type Dirent, type FSWatcher } from 'node:fs'
 import { z } from 'zod'
 import {
-  ProtocolError, nativeQuestionReply, tierForNativeMode, utf8ByteLength, deliveryCapabilitiesOf, isUserQueueOrigin, type NodeHello, type SessionEventDraft, type SessionMeta, type ToolDecl, type AgentDecl, type DeviceInfo,
+  ProtocolError, classifyFailure, nativeQuestionReply, tierForNativeMode, utf8ByteLength, deliveryCapabilitiesOf, isUserQueueOrigin, type NodeHello, type SessionEventDraft, type SessionMeta, type ToolDecl, type AgentDecl, type DeviceInfo,
   type ParamsOf, type ResultOf, type AgentCatalog, type Presence, type SessionQueueState, QUEUE_LIMIT, LIMITS, isKnownErrorCode,
   type SlashCommandDecl, type AgentModeDecl,
   type LiveSessionReport, type SessionStatusReport,
@@ -23,7 +23,9 @@ import type { AgentAdapter, AdapterSession, CatalogInfo, ConfigureSessionOptions
 import { getAcpAgentSpec } from './adapters/acp-dialects.ts'
 import { DraftEmitter } from './adapters/emitter.ts'
 import { LeaseStore } from './leases.ts'
-import { SessionQueue } from './queue.ts'
+import { SessionQueue, effectiveQueueText } from './queue.ts'
+import { buildNodeInjectionAck, formatContextEnvelope } from './bot-runtime-client.ts'
+import { materializeBotExecutorSandbox, probeLiveMcpServerTools, type ResolvedBotRuntime } from './bot-executor-isolation.ts'
 import { BackgroundTurnGate } from './background-turn-gate.ts'
 import { AttachmentCache, type RemoteAttachmentStager } from './attachments.ts'
 import { LineageTable } from './discovery/lineage.ts'
@@ -178,6 +180,8 @@ export interface DeviceNodeOptions {
   reporterAgentId?: string | undefined
   /** How long a stalled online outbox may suppress `node.sessions.status` terminal fallback (default 120_000 ms). */
   outboxFlushStallMs?: number
+  /** Grace window (ms) before an open foreground turn whose adapter reports idle without `turn_ended` is reconciled as aborted (default 15_000 ms). */
+  idleTurnGraceMs?: number
   /** Invoked when the Hub revokes this device's token (`node.auth.revoked` or `E_TOKEN_REVOKED` on hello). */
   onRevoked?: () => void
 }
@@ -228,6 +232,10 @@ interface Rec {
   titleAsked?: number
   /** Non-zero exit recorded on the last adapter crash; cleared on the next explicit open/turn. */
   lastCrashExit?: { code: number | null; reason?: string; at: number }
+  /** Epoch ms of the most recent root adapter/gated event emitted for this session. */
+  lastEventAt?: number
+  /** In-memory isolated per-Bot executor runtime (never persisted to sessions.json). */
+  botRuntime?: ResolvedBotRuntime
 }
 
 /** Trim a model-proposed title: no quotes/markdown, one line, reasonable length. Undefined = unusable. */
@@ -396,17 +404,49 @@ const WORKSPACE_CRUMBS_LIMIT = 100
 
 /** After this long failing to flush while online, `node.sessions.status` stops reporting `flushing` and falls back to authoritative digest/transcript state. */
 const OUTBOX_FLUSH_STALL_FALLBACK_MS = 120_000
+/** Grace window before reporting an open foreground turn as `runtime_idle_without_turn_end` when events just arrived. */
+const IDLE_TURN_GRACE_MS = 15_000
 /** Synthetic sessionId used by Hub device-level terminals (`/api/v1/devices/:id/terminals`, e.g. in-platform CLI login). */
 const DEVICE_TERMINAL_SESSION_ID = '__device__'
 const DEFAULT_AUTH_RECHECK_INTERVAL_MS = 12_000
 
+const RUNTIME_AUTH_ERROR_RE = /authentication\s+required|please\s+sign\s+in|not\s+logged\s+in|unauthenticated|login\s+required|needs_login|launch\s+the\s+cli\s+without\s+arguments\s+to\s+sign\s+in|api[_\s-]?key[_\s-]?(?:not[_\s-]?valid|invalid)|invalid[_\s-]?api[_\s-]?key|token[_\s-]?(?:expired|revoked)/i
+
+function isRuntimeAuthFailure(err: unknown): boolean {
+  if (!err) return false
+  const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : ''
+  if (!msg) return false
+  if (RUNTIME_AUTH_ERROR_RE.test(msg)) return true
+  const code = (err as { code?: unknown } | undefined)?.code
+  if (code === 'E_AUTH' || code === 'E_UNAUTHORIZED') return true
+  return classifyFailure(msg) === 'auth'
+}
+
 function defaultLoginHintForAgent(a: AgentEntry): string | undefined {
   if (a.loginHint?.trim()) return a.loginHint.trim().slice(0, 300)
+  const fromMeta = a.adapter.metadata?.()?.loginHint?.trim()
+  if (fromMeta) return fromMeta.slice(0, 300)
   const runtime = a.adapter.kind.startsWith('acp:') ? a.adapter.kind.slice(4) : a.adapter.kind
   if (a.id === 'claude' || runtime === 'claude') return 'Run `claude login` in terminal'
   if (a.id === 'codex' || runtime === 'codex') return 'Run `codex login` in terminal'
   const spec = getAcpAgentSpec(a.id) ?? getAcpAgentSpec(runtime)
   return spec?.loginHint?.slice(0, 300)
+}
+
+function agentDeclMetadataFields(a: AgentEntry): Pick<AgentDecl, 'loginHint' | 'loginCommand' | 'resumeCommand' | 'defaultModes'> {
+  const meta = a.adapter.metadata?.()
+  const loginHint = defaultLoginHintForAgent(a)
+  const loginCommand = meta?.loginCommand?.trim() ? meta.loginCommand.trim().slice(0, 500) : undefined
+  const resumeCommand = meta?.resumeCommand?.trim() ? meta.resumeCommand.trim().slice(0, 500) : undefined
+  const defaultModes = meta?.defaultModes && meta.defaultModes.length > 0
+    ? meta.defaultModes.slice(0, 32).map((m) => ({ id: m.id, label: m.label, ...(m.description ? { description: m.description } : {}) }))
+    : undefined
+  return {
+    ...(loginHint ? { loginHint } : {}),
+    ...(loginCommand ? { loginCommand } : {}),
+    ...(resumeCommand ? { resumeCommand } : {}),
+    ...(defaultModes ? { defaultModes } : {}),
+  }
 }
 
 /** Filter local store fs.watch filenames: ignore SQLite WAL `-shm` index & `.lock` files touched by read-only scans. */
@@ -491,6 +531,8 @@ export class DeviceNode {
   private readonly importedTurnWatermarks = new Map<string, { lastSeq: number; count: number }>()
   /** Sessions whose metadata (title, engineRef, mode/commands) changed while offline and must be resynced on reconnect. */
   private readonly dirtyMetaSessions = new Set<string>()
+  /** Unsubscribe callbacks for adapter capability/version change notifications, keyed by agent id. */
+  private readonly agentCapUnsubs = new Map<string, { adapter: AgentAdapter; off: () => void }>()
 
   constructor(o: DeviceNodeOptions) {
     this.o = o
@@ -553,26 +595,63 @@ export class DeviceNode {
       log: o.log,
     })
     this.registerHandlers()
+    this.syncAgentCapabilityListeners()
     this.restoreSessions()
+  }
+
+  private syncAgentCapabilityListeners(): void {
+    const activeIds = new Set(this.o.agents.map((a) => a.id))
+    for (const [id, entry] of [...this.agentCapUnsubs]) {
+      if (!activeIds.has(id)) {
+        try { entry.off() } catch { /* ignore */ }
+        this.agentCapUnsubs.delete(id)
+      }
+    }
+    for (const a of this.o.agents) {
+      const existing = this.agentCapUnsubs.get(a.id)
+      if (existing?.adapter === a.adapter) continue
+      if (existing) {
+        try { existing.off() } catch { /* ignore */ }
+        this.agentCapUnsubs.delete(a.id)
+      }
+      if (typeof a.adapter.onCapabilitiesChanged === 'function') {
+        const off = a.adapter.onCapabilitiesChanged(() => {
+          this.syncAgentCapabilities(a.id)
+        })
+        this.agentCapUnsubs.set(a.id, { adapter: a.adapter, off })
+      }
+    }
+  }
+
+  private clearAgentCapabilityListeners(): void {
+    for (const entry of this.agentCapUnsubs.values()) {
+      try { entry.off() } catch { /* ignore */ }
+    }
+    this.agentCapUnsubs.clear()
   }
 
   private deviceInfo(): DeviceInfo { return { ...this.o.device, id: this.o.store.load()?.deviceId ?? this.localId } as DeviceInfo }
 
   // ── hello ───────────────────────────────────────────────────────────────────────────────────────────────────────
+  private capabilitiesForAgent(a: AgentEntry): AgentDecl['capabilities'] {
+    const raw = a.adapter.capabilities()
+    return { ...raw, discover: raw.discover || this.o.discovery !== undefined || this.o.remoteDiscovery !== undefined }
+  }
+
   private async declareAgent(a: AgentEntry): Promise<AgentDecl> {
     const d = await a.adapter.detect().catch(() => ({ found: false, signedIn: 'unknown' as const }))
     if (d.found && d.signedIn !== 'no') await a.adapter.probeCapabilities?.().catch(() => undefined) // fork/ask probe is best effort; capabilities() reports what it learned
     // The agent's default model is a real device fact (the catalogue's default), not a configured placeholder.
     const cat = d.found && d.signedIn !== 'no' ? await this.agentCatalog(a.id).catch(() => undefined) : undefined
     const engineModel = cat?.model ?? cat?.models[0]?.id ?? a.model
-    const loginHint = defaultLoginHintForAgent(a)
+    const metaFields = agentDeclMetadataFields(a)
     return {
       id: a.id, kind: a.kind ?? 'cli', name: a.name ?? a.id,
       ...(a.role ? { role: a.role } : {}),
       engine: { runtime: a.adapter.kind, ...(engineModel ? { model: engineModel } : {}), ...('version' in d && d.version ? { version: d.version } : {}) },
       state: d.found ? (d.signedIn === 'no' ? 'needs_login' : 'ready') : 'unavailable',
-      ...(loginHint ? { loginHint } : {}),
-      capabilities: { ...a.adapter.capabilities(), discover: a.adapter.capabilities().discover || this.o.discovery !== undefined || this.o.remoteDiscovery !== undefined },
+      ...metaFields,
+      capabilities: this.capabilitiesForAgent(a),
       defaultPermission: a.defaultPermission ?? this.workspace.permissionMode,
     }
   }
@@ -634,9 +713,62 @@ export class DeviceNode {
     this.catalogCache.set(agentId, { at: Date.now(), catalog })
     // Self-heal agents that booted as `needs_login` once the user authenticates their CLI and a live catalog succeeds.
     if (catalog.models.length > 0) {
-      this.markAgentReady(agentId, catalog.model ?? catalog.models[0]?.id)
+      if (!this.markAgentReady(agentId, catalog.model ?? catalog.models[0]?.id)) {
+        this.syncAgentCapabilities(agentId, { model: catalog.model ?? catalog.models[0]?.id })
+      }
+    } else {
+      this.syncAgentCapabilities(agentId)
     }
     return catalog
+  }
+
+  /**
+   * Push updated runtime capabilities/metadata (e.g. after a late ACP `initialize` discovers `fork: 'native'`
+   * or a version rule updates modes/commands) to the Hub via `core.node.update`.
+   */
+  private syncAgentCapabilities(agentId: string, opts: { model?: string; version?: string } = {}): boolean {
+    const a = this.o.agents.find((x) => x.id === agentId)
+    const prev = this.agentDecls.find((d) => d.id === agentId)
+    if (!a || !prev) return false
+    const nextCaps = this.capabilitiesForAgent(a)
+    const metaFields = agentDeclMetadataFields(a)
+    const nextModel = opts.model ?? prev.engine.model
+    const nextVersion = opts.version ?? prev.engine.version
+    const changed =
+      JSON.stringify(nextCaps) !== JSON.stringify(prev.capabilities)
+      || nextModel !== prev.engine.model
+      || nextVersion !== prev.engine.version
+      || metaFields.loginHint !== prev.loginHint
+      || metaFields.loginCommand !== prev.loginCommand
+      || metaFields.resumeCommand !== prev.resumeCommand
+      || JSON.stringify(metaFields.defaultModes ?? null) !== JSON.stringify(prev.defaultModes ?? null)
+    if (!changed) return false
+    this.agentDecls = this.agentDecls.map((d) => {
+      if (d.id !== agentId) return d
+      const updated: AgentDecl = {
+        ...d,
+        engine: {
+          ...d.engine,
+          ...(nextModel ? { model: nextModel } : {}),
+          ...(nextVersion ? { version: nextVersion } : {}),
+        },
+        capabilities: nextCaps,
+      }
+      if (metaFields.loginHint) updated.loginHint = metaFields.loginHint
+      else delete updated.loginHint
+      if (metaFields.loginCommand) updated.loginCommand = metaFields.loginCommand
+      else delete updated.loginCommand
+      if (metaFields.resumeCommand) updated.resumeCommand = metaFields.resumeCommand
+      else delete updated.resumeCommand
+      if (metaFields.defaultModes) updated.defaultModes = metaFields.defaultModes
+      else delete updated.defaultModes
+      return updated
+    })
+    this.revision++
+    if (this.link.state() === 'online') {
+      void this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
+    }
+    return true
   }
 
   /**
@@ -646,12 +778,42 @@ export class DeviceNode {
   private markAgentReady(agentId: string, model?: string): boolean {
     const prev = this.agentDecls.find((d) => d.id === agentId)
     if (!prev || prev.state !== 'needs_login') return false
+    const a = this.o.agents.find((x) => x.id === agentId)
+    const nextCaps = a ? this.capabilitiesForAgent(a) : prev.capabilities
+    const metaFields = a ? agentDeclMetadataFields(a) : undefined
     this.agentDecls = this.agentDecls.map((d) => d.id !== agentId ? d : {
       ...d,
       state: 'ready',
+      ...(metaFields ?? {}),
+      capabilities: nextCaps,
       ...(model ? { engine: { ...d.engine, model } } : {}),
     })
     this.revision++
+    this.syncAgentCapabilityListeners()
+    this.syncAuthRecheckTimer()
+    if (this.link.state() === 'online') {
+      void this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
+    }
+    return true
+  }
+
+  /**
+   * Demote a `ready` agent to `needs_login` when a live open/turn fails with an explicit authentication error,
+   * then start the lightweight background auth-recheck timer so it self-heals once the user signs back in.
+   */
+  private markAgentNeedsLogin(agentId: string): boolean {
+    const prev = this.agentDecls.find((d) => d.id === agentId)
+    if (!prev || prev.state === 'needs_login' || prev.state === 'unavailable') return false
+    const a = this.o.agents.find((x) => x.id === agentId)
+    const metaFields = a ? agentDeclMetadataFields(a) : undefined
+    this.clearAgentCaches(agentId)
+    this.agentDecls = this.agentDecls.map((d) => d.id !== agentId ? d : {
+      ...d,
+      state: 'needs_login',
+      ...(metaFields ?? {}),
+    })
+    this.revision++
+    this.syncAgentCapabilityListeners()
     this.syncAuthRecheckTimer()
     if (this.link.state() === 'online') {
       void this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
@@ -765,35 +927,50 @@ export class DeviceNode {
         }
       }
 
-      if (prev.state !== 'ready' && nextState === 'ready') {
-        this.clearAgentCaches(a.id)
+      const shouldProbeCaps = (prev.state !== 'ready' && nextState === 'ready')
+        || (!opts.passive && opts.agentId !== undefined && d.found && nextState === 'ready')
+      if (shouldProbeCaps) {
+        if (prev.state !== 'ready') this.clearAgentCaches(a.id)
         await a.adapter.probeCapabilities?.().catch(() => undefined)
-        const cat = await this.agentCatalog(a.id, { bypassCache: true }).catch(() => undefined)
-        nextModel = cat?.model ?? cat?.models[0]?.id ?? nextModel
+        if (prev.state !== 'ready') {
+          const cat = await this.agentCatalog(a.id, { bypassCache: true }).catch(() => undefined)
+          nextModel = cat?.model ?? cat?.models[0]?.id ?? nextModel
+        }
       }
 
-      const loginHint = defaultLoginHintForAgent(a)
-      const nextCaps = {
-        ...a.adapter.capabilities(),
-        discover: a.adapter.capabilities().discover || this.o.discovery !== undefined || this.o.remoteDiscovery !== undefined,
-      }
+      const metaFields = agentDeclMetadataFields(a)
+      const nextCaps = this.capabilitiesForAgent(a)
       const declChanged =
         nextState !== prev.state
         || nextModel !== prev.engine.model
         || nextVersion !== prev.engine.version
-        || loginHint !== prev.loginHint
+        || metaFields.loginHint !== prev.loginHint
+        || metaFields.loginCommand !== prev.loginCommand
+        || metaFields.resumeCommand !== prev.resumeCommand
+        || JSON.stringify(metaFields.defaultModes ?? null) !== JSON.stringify(prev.defaultModes ?? null)
         || JSON.stringify(nextCaps) !== JSON.stringify(prev.capabilities)
       if (declChanged) {
-        this.agentDecls = this.agentDecls.map((item) => item.id !== a.id ? item : {
-          ...item,
-          state: nextState,
-          ...(loginHint ? { loginHint } : {}),
-          engine: {
-            ...item.engine,
-            ...(nextModel ? { model: nextModel } : {}),
-            ...(nextVersion ? { version: nextVersion } : {}),
-          },
-          capabilities: nextCaps,
+        this.agentDecls = this.agentDecls.map((item) => {
+          if (item.id !== a.id) return item
+          const updated: AgentDecl = {
+            ...item,
+            state: nextState,
+            engine: {
+              ...item.engine,
+              ...(nextModel ? { model: nextModel } : {}),
+              ...(nextVersion ? { version: nextVersion } : {}),
+            },
+            capabilities: nextCaps,
+          }
+          if (metaFields.loginHint) updated.loginHint = metaFields.loginHint
+          else delete updated.loginHint
+          if (metaFields.loginCommand) updated.loginCommand = metaFields.loginCommand
+          else delete updated.loginCommand
+          if (metaFields.resumeCommand) updated.resumeCommand = metaFields.resumeCommand
+          else delete updated.resumeCommand
+          if (metaFields.defaultModes) updated.defaultModes = metaFields.defaultModes
+          else delete updated.defaultModes
+          return updated
         })
         changed = true
       }
@@ -839,6 +1016,7 @@ export class DeviceNode {
       this.agentDecls = await this.declareAgents()
     }
     this.revision++
+    this.syncAgentCapabilityListeners()
     this.syncAuthRecheckTimer()
     // Restore any persisted sessions belonging to newly registered agents (e.g. Project Bots discovered from DS-Bot
     // runtime-state after DeviceNode construction) and eagerly observe non-worker `eagerResume` sessions.
@@ -853,7 +1031,11 @@ export class DeviceNode {
   }
 
   private agentActiveUntil = 0
-  hasActiveAgentWork(): boolean { return Date.now() < this.agentActiveUntil || [...this.recs.values()].some(r => r.meta.state === 'running' || r.meta.state === 'waiting_user' || r.session?.state() === 'running') }
+  hasActiveAgentWork(): boolean {
+    return Date.now() < this.agentActiveUntil
+      || this.activeExternalSessions.size > 0
+      || [...this.recs.values()].some(r => r.meta.state === 'running' || r.meta.state === 'waiting_user' || r.session?.state() === 'running')
+  }
 
   /**
    * Honest presence: `active` = this device currently has agent work running (not the owner's foreground app, which the
@@ -1720,6 +1902,21 @@ export class DeviceNode {
           })
           continue
         }
+        const idleTurnGraceMs = this.o.idleTurnGraceMs ?? IDLE_TURN_GRACE_MS
+        if (
+          r.gate.isTurnOpen()
+          && r.lastEventAt !== undefined
+          && idleTurnGraceMs > 0
+          && Date.now() - r.lastEventAt < idleTurnGraceMs
+        ) {
+          statuses.push({
+            sessionId: sid,
+            state: 'running',
+            source: 'runtime',
+            ...(ref ? { engineRef: ref } : {}),
+          })
+          continue
+        }
         statuses.push({
           sessionId: sid,
           state: 'idle',
@@ -2120,6 +2317,7 @@ export class DeviceNode {
 
   async stop(): Promise<void> {
     this.stopped = true
+    this.clearAgentCapabilityListeners()
     this.stopExternalWatchers()
     this.clearAllQueueFlushTimers()
     clearInterval(this.authRecheckTimer)
@@ -2807,7 +3005,8 @@ export class DeviceNode {
     // ensure the CLI's home has the rollout + SQLite row (and pull newer Desktop turns if `~/.codex` advanced) before `thread/resume`.
     const d = this.o.discovery
     if (
-      r.meta.engineRef
+      !r.botRuntime
+      && r.meta.engineRef
       && (r.agent.adapter.kind === 'codex' || r.agent.id === 'codex-acp')
       && d?.codex && d.codexDesktop && d.codex !== d.codexDesktop
     ) {
@@ -2828,26 +3027,44 @@ export class DeviceNode {
     }
     const prevPlanMode = r.meta.planMode
     const prevModeId = r.meta.modeId
-    const s = await r.agent.adapter.open({
-      sessionId: r.meta.id, cwd: r.meta.cwd ?? this.o.locations.workspace.path, engineRef: r.meta.engineRef,
-      mode: r.meta.writes ? r.meta.permissionMode ?? 'write' : 'read',
-      ...(r.meta.model !== undefined ? { model: r.meta.model } : {}),
-      ...(r.meta.effort !== undefined ? { effort: r.meta.effort } : {}),
-      ...(r.meta.planMode !== undefined ? { planMode: r.meta.planMode } : {}),
-      ...(r.meta.modeId !== undefined && r.meta.modeId !== '' ? { modeId: r.meta.modeId } : {}),
-      ...(r.meta.title !== undefined && r.meta.title !== '' ? { title: r.meta.title } : {}),
-      // A worker conversation MUST be reopened as a worker: the runtime would otherwise bind it to the agent's
-      // permanent conversation, mixing the window content into the monitor bot's main chat.
-      ...(r.meta.worker === true ? { worker: true } : {}),
-      system: `Shared Markdown document library: ${JSON.stringify(this.o.locations.vault.path)}. Use native file/search/edit tools to maintain .md files. Read root and target directory AGENTS.md first. When adding a todo with background, steps, or acceptance criteria, also create a companion detail note (<todo-doc>/<slug>.md, type: note) and link it on the task line via [[<todo-doc>/<slug>|详情]]. Changes are validated and synchronized by AnywhereAI; protected guides/system documents require user approval. Do not bypass validation or approval.`,
-    })
+    let s: AdapterSession
+    try {
+      s = await r.agent.adapter.open({
+        sessionId: r.meta.id,
+        cwd: r.botRuntime ? r.botRuntime.workspaceDir : (r.meta.cwd ?? this.o.locations.workspace.path),
+        engineRef: r.meta.engineRef,
+        mode: r.meta.writes ? r.meta.permissionMode ?? 'write' : 'read',
+        ...(r.meta.model !== undefined ? { model: r.meta.model } : {}),
+        ...(r.meta.effort !== undefined ? { effort: r.meta.effort } : {}),
+        ...(r.meta.planMode !== undefined ? { planMode: r.meta.planMode } : {}),
+        ...(r.meta.modeId !== undefined && r.meta.modeId !== '' ? { modeId: r.meta.modeId } : {}),
+        ...(r.meta.title !== undefined && r.meta.title !== '' ? { title: r.meta.title } : {}),
+        // A worker conversation MUST be reopened as a worker: the runtime would otherwise bind it to the agent's
+        // permanent conversation, mixing the window content into the monitor bot's main chat.
+        ...(r.meta.worker === true ? { worker: true } : {}),
+        ...(r.botRuntime ? { botRuntime: r.botRuntime } : {}),
+        system: r.botRuntime
+          ? (r.botRuntime.systemContract ?? 'You are an isolated AnywhereAI Bot executor. Use ONLY your authorized MCP tools (`anywhere` and `anywhere-memory`). Never attempt local host shell or file access.')
+          : `Shared Markdown document library: ${JSON.stringify(this.o.locations.vault.path)}. Use native file/search/edit tools to maintain .md files. Read root and target directory AGENTS.md first. When adding a todo with background, steps, or acceptance criteria, also create a companion detail note (<todo-doc>/<slug>.md, type: note) and link it on the task line via [[<todo-doc>/<slug>|详情]]. Changes are validated and synchronized by AnywhereAI; protected guides/system documents require user approval. Do not bypass validation or approval.`,
+      })
+    } catch (err) {
+      if (isRuntimeAuthFailure(err) && !r.botRuntime?.providerAuth) {
+        this.markAgentNeedsLogin(r.meta.agentId)
+      }
+      throw err
+    }
     if (this.stopped || r.meta.state === 'archived' || this.archivingSessions.has(r.meta.id)) {
       await s.close().catch(() => undefined)
       throw new ProtocolError('E_FORBIDDEN', 'session was archived or node stopped while opening')
     }
     r.session = s
-    // Opening a live session proves the CLI is authenticated: immediately clear any stale `needs_login` badge.
-    this.markAgentReady(r.meta.agentId, r.meta.model)
+    // Opening a live session with host credentials proves the CLI is authenticated and may also discover late capabilities (e.g. ACP fork).
+    // Sessions authenticated solely with an isolated per-Bot API key must not falsely promote a signed-out personal host CLI.
+    if (!r.botRuntime?.providerAuth) {
+      if (!this.markAgentReady(r.meta.agentId, r.meta.model)) {
+        this.syncAgentCapabilities(r.meta.agentId, { ...(r.meta.model ? { model: r.meta.model } : {}) })
+      }
+    }
     const openTracker = { sawCommandsUpdated: false, sawCommandsUpdatedWithModes: false, sawModeChanged: false }
     this.openEventTrackers.set(r.meta.id, openTracker)
     try {
@@ -3029,6 +3246,7 @@ export class DeviceNode {
   private emitGatedEvent(r: Rec, d: SessionEventDraft, opts?: { followedByNewTurn?: boolean }): void {
     // One durable device turn ordinal is shared by the timeline and digest ledger (stamped AFTER BackgroundTurnGate
     // so `turn_yielded` never consumes or splits a turn ordinal!).
+    if (d.agentPath.length === 0) r.lastEventAt = Date.now()
     if (d.agentPath.length === 0 && d.kind === 'turn_ended') d = { ...d, turn: this.digest.turnCount(r.meta.id) }
     if (d.kind === 'turn_ended' || d.kind === 'exited') this.agentActiveUntil = Date.now() + 1000
     if (d.kind === 'user_message' && (d.origin === undefined || d.origin.kind === 'user')) this.lastActivityAt = Date.now()
@@ -3140,6 +3358,9 @@ export class DeviceNode {
       }
       case 'turn_ended': {
         r.lastCrashExit = undefined
+        if (d.outcome.kind === 'failed' && d.outcome.failure === 'auth' && !r.botRuntime?.providerAuth) {
+          this.markAgentNeedsLogin(r.meta.agentId)
+        }
         if (opts?.followedByNewTurn) {
           this.syncNativeSession(r)
           break
@@ -3856,9 +4077,23 @@ export class DeviceNode {
       if (p.mode !== 'new' && p.engineRef === undefined && p.sessionId === undefined) throw new ProtocolError('E_NO_ENGINE_REF', 'resume/attach needs engineRef or sessionId')
       const existing = p.sessionId !== undefined ? this.recs.get(p.sessionId) : undefined
       if (agent.kind === 'super' && [...this.recs.values()].some(r => r.agent.id === agent.id && r.meta.id !== id && r.meta.state !== 'archived')) throw new ProtocolError('E_CONFLICT', 'Super Agent has one permanent conversation')
-      const candidateCwd = p.cwd ?? existing?.meta.cwd ?? this.o.locations.workspace.path
+      const prevAgentId = existing?.agent.id
+      const agentChanged = existing !== undefined && prevAgentId !== agent.id
+      const nextBotRuntime = p.botRuntime !== undefined
+        ? materializeBotExecutorSandbox({
+            dataDir: this.o.stateDir,
+            hubUrl: this.o.hubUrl,
+            runtime: p.botRuntime,
+            parentEnv: this.o.homeDir ? { ...process.env, HOME: this.o.homeDir } : process.env,
+          })
+        : (agentChanged ? undefined : existing?.botRuntime)
+      const candidateCwd = nextBotRuntime
+        ? nextBotRuntime.workspaceDir
+        : (p.cwd ?? existing?.meta.cwd ?? this.o.locations.workspace.path)
       let cwd: string
-      if (p.startedBy === 'device' && p.mode !== 'new') {
+      if (nextBotRuntime) {
+        cwd = nextBotRuntime.workspaceDir
+      } else if (p.startedBy === 'device' && p.mode !== 'new') {
         try {
           cwd = await this.validateCwd(candidateCwd)
         } catch {
@@ -3875,7 +4110,8 @@ export class DeviceNode {
       }
       const prevCwd = existing?.meta.cwd
       const prevWrites = existing?.meta.writes ?? false
-      if (p.writes) {
+      const prevBotRuntime = existing?.botRuntime
+      if (p.writes && !nextBotRuntime) {
         if (existing !== undefined && prevCwd !== undefined && prevCwd !== cwd) {
           this.leases.releaseBySession(id)
         }
@@ -3924,19 +4160,40 @@ export class DeviceNode {
         if (knownTitle) { meta.title = knownTitle.slice(0, 500); meta.titleSource = 'engine' }
       }
       const r = existing ?? this.newRec(meta, agent)
+      if (agentChanged) {
+        r.agent = agent
+        r.meta.agentId = p.agentId
+        if (p.engineRef !== undefined) r.meta.engineRef = p.engineRef
+        else delete r.meta.engineRef
+      }
+      if (nextBotRuntime !== undefined) r.botRuntime = nextBotRuntime
+      else if (agentChanged) delete r.botRuntime
       this.recs.set(id, r)
       if (typeof p.turnCount === 'number' && p.turnCount > 0) {
         this.digest.seedTurnCount(id, p.turnCount)
       }
-      // An explicit model/effort/mode on open is applied like every other launch option: an already-open engine session is
-      // reopened at this boundary if model/effort/mode changed.
+      const botRuntimeChanged = Boolean(
+        (prevBotRuntime !== undefined && nextBotRuntime === undefined)
+        || (nextBotRuntime && (
+          prevBotRuntime?.botToken !== nextBotRuntime.botToken
+          || prevBotRuntime?.configDir !== nextBotRuntime.configDir
+          || prevBotRuntime?.mcpUrl !== nextBotRuntime.mcpUrl
+          || prevBotRuntime?.memoryMcpUrl !== nextBotRuntime.memoryMcpUrl
+          || prevBotRuntime?.providerAuth?.apiKey !== nextBotRuntime.providerAuth?.apiKey
+          || prevBotRuntime?.providerAuth?.authToken !== nextBotRuntime.providerAuth?.authToken
+          || prevBotRuntime?.providerAuth?.baseUrl !== nextBotRuntime.providerAuth?.baseUrl
+        )),
+      )
+      // An explicit model/effort/mode/agent/botRuntime change on open reopens the engine session cleanly.
       if (existing !== undefined && r.session !== undefined && (
-        (p.model !== undefined && p.model !== prevModel)
+        agentChanged
+        || (p.model !== undefined && p.model !== prevModel)
         || (p.effort !== undefined && p.effort !== prevEffort)
         || (typeof p.planMode === 'boolean' && p.planMode !== prevPlanMode)
         || (cleanModeId(p.modeId) !== undefined && cleanModeId(p.modeId) !== prevModeId)
         || (prevCwd !== undefined && cwd !== prevCwd)
         || (p.writes !== prevWrites)
+        || botRuntimeChanged
       )) {
         r.off?.(); await r.session.close(); r.session = undefined
       }
@@ -3959,7 +4216,7 @@ export class DeviceNode {
             this.leases.releaseBySession(id)
             if (prevWrites && prevCwd !== undefined) this.leases.acquire(prevCwd, id)
           }
-          throw new ProtocolError('E_AGENT_UNAVAILABLE', e instanceof Error ? e.message : 'open failed')
+          throw new ProtocolError(isRuntimeAuthFailure(e) ? 'E_UNAUTHENTICATED' : 'E_AGENT_UNAVAILABLE', e instanceof Error ? e.message : 'open failed')
         }
         if (p.startedBy === 'device' && r.meta.engineRef) {
           this.lineage.record(id, r.meta.engineRef)
@@ -3970,9 +4227,11 @@ export class DeviceNode {
         this.recordApplied(p.agentId, { ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort !== undefined ? { effort: p.effort } : {}) })
       }
       this.persist()
-      // A programmatic read-only session must not overwrite the user's saved
-      // permission preference. Explicit changes use node.session.configure.
-      this.rememberWorkspace(cwd, this.workspace.permissionMode)
+      // A programmatic read-only session (or isolated Bot sandbox) must not overwrite the user's saved
+      // workspace/permission preferences. Explicit changes use node.session.configure.
+      if (!nextBotRuntime) {
+        this.rememberWorkspace(cwd, this.workspace.permissionMode)
+      }
       return { session: r.meta, ...(r.meta.engineRef ? { engineRef: r.meta.engineRef } : {}) }
       })
     }) as never)
@@ -3980,9 +4239,141 @@ export class DeviceNode {
       const r = this.rec(p.sessionId)
       try {
         const s = await this.ensureOpen(r)
+        const rawCaps = r.agent.adapter.capabilities()
+        const deliveryCaps = deliveryCapabilitiesOf(rawCaps)
+
+        // Batch 3 Rules #1, #3, #5, #6: For isolated Bot CLI executors (`claude`/`codex`), run LIVE pre-turn
+        // capability introspection + MCP endpoint freshness verification BEFORE prompting the model.
+        // If any required Hub or Memory MCP tool/server is missing, disconnected, auth-revoked, or a personal
+        // unauthorized MCP server leaked in, REFUSE to prompt and return `E_BOT_CIRCUIT_OPEN` + truthful `injectionAck`!
+        let liveAck: NonNullable<import('@anywhereai/protocol').DeliverResult['injectionAck']> | undefined
+        if (p.contextEnvelope && r.botRuntime) {
+          const rt = r.botRuntime
+          const stripPrefix = (name: string, prefix: string): string => (name.startsWith(prefix) ? name.slice(prefix.length) : name)
+          let mountedHub: string[] = []
+          let mountedMem: string[] = []
+          const statusMap = new Map<string, { name: string; status: string; error?: string; toolCount?: number }>()
+          let isolated = true
+          let liveVerified = false
+          const failureReasons: string[] = []
+
+          if (typeof s.inspectCapabilities === 'function') {
+            try {
+              const snap = await s.inspectCapabilities()
+              liveVerified = snap.liveVerified
+              isolated = snap.isolated
+              mountedHub = snap.mountedTools.map((t) => stripPrefix(t, 'mcp__anywhere__'))
+              mountedMem = snap.mountedMemoryTools.map((t) => stripPrefix(t, 'mcp__anywhere-memory__'))
+              for (const st of snap.mcpServerStatuses) {
+                statusMap.set(st.name, {
+                  name: st.name,
+                  status: st.status,
+                  ...(st.error ? { error: st.error } : {}),
+                  ...(st.toolCount !== undefined ? { toolCount: st.toolCount } : {}),
+                })
+                if (!rt.allowedMcpServerNames.includes(st.name)) {
+                  isolated = false
+                  failureReasons.push(`unauthorized MCP server mounted: ${st.name}`)
+                }
+              }
+            } catch (err) {
+              liveVerified = true
+              const msg = err instanceof Error ? err.message : String(err)
+              statusMap.set('anywhere', { name: 'anywhere', status: 'failed', error: msg })
+              statusMap.set('anywhere-memory', { name: 'anywhere-memory', status: 'failed', error: msg })
+              failureReasons.push(`live capability introspection failed: ${msg}`)
+            }
+          } else {
+            liveVerified = true
+            failureReasons.push('executor does not support live capability introspection')
+          }
+
+          // Live stateless MCP probe with THIS Bot's bearer token catches mid-session token revocation or
+          // server-side tool reduction even if the long-lived CLI child process still caches startup tool lists.
+          if (liveVerified && failureReasons.length === 0) {
+            const [hubProbe, memProbe] = await Promise.all([
+              probeLiveMcpServerTools(rt.mcpUrl, rt.botToken),
+              probeLiveMcpServerTools(rt.memoryMcpUrl, rt.botToken),
+            ])
+            if (!hubProbe.ok) {
+              mountedHub = []
+              statusMap.set('anywhere', { name: 'anywhere', status: 'failed', error: hubProbe.error ?? 'unreachable', toolCount: 0 })
+            } else {
+              const liveSet = new Set(hubProbe.tools)
+              mountedHub = mountedHub.filter((t) => liveSet.has(t))
+              const existing = statusMap.get('anywhere')
+              if (existing && !existing.error) {
+                statusMap.set('anywhere', { ...existing, toolCount: mountedHub.length })
+              }
+            }
+            if (!memProbe.ok) {
+              mountedMem = []
+              statusMap.set('anywhere-memory', { name: 'anywhere-memory', status: 'failed', error: memProbe.error ?? 'unreachable', toolCount: 0 })
+            } else {
+              const liveMemSet = new Set(memProbe.tools)
+              mountedMem = mountedMem.filter((t) => liveMemSet.has(t))
+              const existing = statusMap.get('anywhere-memory')
+              if (existing && !existing.error) {
+                statusMap.set('anywhere-memory', { ...existing, toolCount: mountedMem.length })
+              }
+            }
+          }
+
+          const expectedHub = p.contextEnvelope.expectedTools ?? rt.expectedTools
+          const expectedMem = p.contextEnvelope.expectedMemoryTools ?? rt.expectedMemoryTools
+          const hubSet = new Set(mountedHub)
+          const memSet = new Set(mountedMem)
+          const missingHub = expectedHub.filter((t) => !hubSet.has(t))
+          const missingMem = expectedMem.filter((t) => !memSet.has(t))
+
+          const statuses = [...statusMap.values()]
+          for (const requiredServer of ['anywhere', 'anywhere-memory']) {
+            const st = statusMap.get(requiredServer)
+            if (!st) {
+              failureReasons.push(`required MCP server missing: ${requiredServer}`)
+              statuses.push({ name: requiredServer, status: 'missing', error: 'MCP server not mounted' })
+            } else if (st.error || (st.status !== 'connected' && st.status !== 'ok' && st.status !== 'ready')) {
+              failureReasons.push(`MCP server ${requiredServer} unhealthy (${st.status}${st.error ? `: ${st.error}` : ''})`)
+            }
+          }
+          if (missingHub.length > 0) {
+            failureReasons.push(`missing Hub MCP tools: ${missingHub.slice(0, 6).join(', ')}${missingHub.length > 6 ? ` (+${missingHub.length - 6})` : ''}`)
+          }
+          if (missingMem.length > 0) {
+            failureReasons.push(`missing Memory MCP tools: ${missingMem.join(', ')}`)
+          }
+          if (!isolated) {
+            failureReasons.push('bot executor isolation violated')
+          }
+
+          liveAck = buildNodeInjectionAck(p.contextEnvelope, {
+            mcpServersSupported: true,
+            mountedTools: mountedHub,
+            mountedMemoryTools: mountedMem,
+            mcpServerStatuses: statuses,
+            isolated,
+            liveVerified,
+          })
+
+          if (failureReasons.length > 0) {
+            return {
+              sessionId: p.sessionId,
+              inputId: p.inputId,
+              landed: 'rejected' as const,
+              queued: false,
+              supportedModes: deliveryCaps.modes,
+              code: 'E_BOT_CIRCUIT_OPEN',
+              reason: failureReasons.join('; '),
+              injectionAck: liveAck,
+            }
+          }
+        }
+
+        const contextPrefix = p.contextEnvelope ? formatContextEnvelope(p.contextEnvelope) : ''
         const d = await r.queue.deliver(
           {
             text: p.text,
+            ...(contextPrefix !== '' ? { contextPrefix } : {}),
             when: p.when,
             inputId: p.inputId,
             ...(p.stopAndSend === true ? { stopAndSend: true } : {}),
@@ -3998,7 +4389,9 @@ export class DeviceNode {
         )
         this.pushQueue(r)
         if (d.landed === 'queue') this.scheduleQueueFlush(r)
-        const deliveryCaps = deliveryCapabilitiesOf(r.agent.adapter.capabilities())
+        const injectionAck = liveAck ?? (p.contextEnvelope && d.landed !== 'rejected'
+          ? buildNodeInjectionAck(p.contextEnvelope, { mcpServersSupported: rawCaps.mcpServers === true })
+          : undefined)
         return {
           sessionId: p.sessionId,
           inputId: p.inputId,
@@ -4013,8 +4406,12 @@ export class DeviceNode {
             : {}),
           ...(d.code ? { code: d.code } : {}),
           ...(d.reason ? { reason: d.reason } : {}),
+          ...(injectionAck ? { injectionAck } : {}),
         }
       } catch (e) {
+        if (isRuntimeAuthFailure(e)) {
+          throw new ProtocolError('E_UNAUTHENTICATED', e instanceof Error ? e.message : 'authentication required')
+        }
         // A runtime-side stable code (e.g. E_SESSION_ARCHIVED for a stopped worker session) must reach the hub
         // instead of collapsing to E_INTERNAL; unknown failures stay E_INTERNAL.
         throw this.subagentFailure(e, 'session send failed')
@@ -4057,9 +4454,9 @@ export class DeviceNode {
           const local = entry.attachments?.length ? await this.attachments.prepare(p.sessionId, entry.attachments) : undefined
           r.queue.withdraw(entry.inputId)
           try {
-            await s.prompt(entry.inputId, entry.text, entry.origin, local)
+            await s.prompt(entry.inputId, effectiveQueueText(entry), entry.origin, local)
           } catch (err) {
-            r.queue.enqueue({ inputId: entry.inputId, text: entry.text, when: entry.when, ...(entry.attachments?.length ? { attachments: entry.attachments } : {}), ...(entry.clientMessageId ? { clientMessageId: entry.clientMessageId } : {}), ...(entry.origin ? { origin: entry.origin } : {}) })
+            r.queue.enqueue({ inputId: entry.inputId, text: entry.text, ...(entry.contextPrefix ? { contextPrefix: entry.contextPrefix } : {}), when: entry.when, ...(entry.attachments?.length ? { attachments: entry.attachments } : {}), ...(entry.clientMessageId ? { clientMessageId: entry.clientMessageId } : {}), ...(entry.origin ? { origin: entry.origin } : {}) })
             this.pushQueue(r)
             throw err
           }
@@ -4069,7 +4466,7 @@ export class DeviceNode {
         let failCode: 'steer_rejected' | 'unsupported' = 'unsupported'
         if (s.canSteer() && s.steer !== undefined) {
           const local = entry.attachments?.length ? await this.attachments.prepare(p.sessionId, entry.attachments) : undefined
-          const ok = await s.steer(entry.inputId, entry.text, entry.origin, local)
+          const ok = await s.steer(entry.inputId, effectiveQueueText(entry), entry.origin, local)
           if (ok) {
             r.queue.withdraw(entry.inputId)
             this.pushQueue(r)
@@ -4085,6 +4482,7 @@ export class DeviceNode {
           r.queue.enqueueFront({
             inputId: snapshot.inputId,
             text: snapshot.text,
+            ...(snapshot.contextPrefix ? { contextPrefix: snapshot.contextPrefix } : {}),
             when: 'now',
             interruptRequested: true,
             ...(snapshot.attachments?.length ? { attachments: snapshot.attachments } : {}),
@@ -4246,14 +4644,14 @@ export class DeviceNode {
     L.handle('node.file.stat', (async (p: ParamsOf<'node.file.stat'>) => {
       try {
         if (this.o.remoteFs?.statFile) return await this.o.remoteFs.statFile(p.path)
-        return statLocalFile(p.path, this.deviceHome())
+        return statLocalFile(p.path, this.deviceHome(), this.o.locations)
       } catch (e) { throw this.subagentFailure(e, 'file stat failed') }
     }) as never)
     /** Read one binary range `[offset, offset+length)` as base64 (Orca chunked preview protocol). */
     L.handle('node.file.read_chunk', (async (p: ParamsOf<'node.file.read_chunk'>) => {
       try {
         if (this.o.remoteFs?.readFileChunk) return await this.o.remoteFs.readFileChunk(p.path, p.offset, p.length)
-        return readLocalFileChunk(p.path, this.deviceHome(), p.offset, p.length)
+        return readLocalFileChunk(p.path, this.deviceHome(), p.offset, p.length, this.o.locations)
       } catch (e) { throw this.subagentFailure(e, 'file chunk read failed') }
     }) as never)
     /** List one directory the owner is browsing in the inspector. */
@@ -4312,6 +4710,9 @@ export class DeviceNode {
       // A tool the node did not declare in node.hello is refused with its own registry-backed code (open wire code:
       // protocol's ErrorObject allows E_* codes this older package does not list yet).
       if (t === undefined) throw new ProtocolError('E_TOOL_NOT_DECLARED' as never, 'tool is not declared by this device', { tool: p.tool } as never)
+      if (t.decl.tier === 'act' || t.decl.tier === 'control') {
+        this.agentActiveUntil = Math.max(this.agentActiveUntil, Date.now() + 30_000)
+      }
       return { result: (await t.run(p.args)) ?? null }
     }) as never)
     L.handle('node.source.probe', (async (p: ParamsOf<'node.source.probe'>) => this.localSources.probe(p)) as never)

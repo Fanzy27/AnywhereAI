@@ -8,6 +8,36 @@ import { DEFAULT_DSH_MODES, cleanModeId, clipText, sanitizeAgentModes, sanitizeS
 export { buildSubagentPromptRequest, mapSubagentDescendant, mapSubagentDescendants, subagentErrorCode, subagentHostError } from './subagent-mapping.mjs'
 
 const VALID_ATT_KINDS = new Set(['image', 'file', 'paste'])
+const BUFFERABLE_UNROUTED_TYPES = new Set([
+  'session-event',
+  'assistant-stream',
+  'request-open',
+  'request-closed',
+  'subagent-linked',
+  'subagent-start',
+  'subagent-end',
+])
+
+/**
+ * Bounded per-session early-frame buffer that preserves durable `session-event` / request / subagent frames
+ * (`turn/start`, `assistant/message`, `turn/end`) by evicting ephemeral `assistant-stream` chunks first.
+ */
+export function bufferUnroutedMessage(store, id, message, { maxPerSession = 512, maxSessions = 64 } = {}) {
+  if (!id || !message || !BUFFERABLE_UNROUTED_TYPES.has(message.type)) return false
+  const pending = store.get(id) ?? []
+  pending.push(message)
+  if (pending.length > maxPerSession) {
+    const streamIdx = pending.findIndex((m) => m?.type === 'assistant-stream')
+    if (streamIdx >= 0) pending.splice(streamIdx, 1)
+    else pending.shift()
+  }
+  store.set(id, pending)
+  if (store.size > maxSessions) {
+    const oldest = store.keys().next().value
+    if (oldest !== undefined && oldest !== id) store.delete(oldest)
+  }
+  return true
+}
 
 // Coalesce concurrent `state` snapshot IPC calls across all DSH adapters sharing one HostChannel
 // (Chief + every server-bot eager-resuming on boot).
@@ -258,9 +288,19 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
     const route=routes.get(message.id),s=route? sessions.get(route.sessionId):undefined
     if(!s){
       if(message.type==='vault-observation'&&typeof message.requestId==='string'&&typeof message.__claimVaultObservation!=='function'){
-        channel.send?.({type:'vault-observation-result',requestId:message.requestId,ok:true})
+        const hasWrites=Array.isArray(message.writes)&&message.writes.length>0
+        channel.send?.({
+          type:'vault-observation-result',
+          requestId:message.requestId,
+          ok:!hasWrites,
+          ...(hasWrites?{
+            code:'E_UNCLAIMED_OBSERVATION',
+            paths:message.writes.map(w=>w?.path).filter(p=>typeof p==='string'),
+            feedback:'[Anywhere 文档同步失败] 当前会话未完成归属绑定，Vault 写入已被拦截并回滚。',
+          }:{}),
+        })
       }
-      if(message.id&&['session-event','assistant-stream'].includes(message.type)){const pending=unrouted.get(message.id)??[];pending.push(message);if(pending.length>512)pending.shift();unrouted.set(message.id,pending);if(unrouted.size>64)unrouted.delete(unrouted.keys().next().value)}
+      bufferUnroutedMessage(unrouted, message.id, message)
       return
     }
     if(message.type==='vault-observation'){
@@ -270,8 +310,16 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
           channel.send?.({ type: 'vault-observation-result', requestId: message.requestId, ...payload })
         }
       }
-      if(!observeVault){replySync({ok:true});return}
       const hasWrites=Array.isArray(message.writes)&&message.writes.length>0
+      if(!observeVault){
+        replySync(hasWrites ? {
+          ok:false,
+          code:'E_VAULT_OBSERVER_MISSING',
+          paths:message.writes.map(w=>w?.path).filter(p=>typeof p==='string'),
+          feedback:'[Anywhere 文档同步失败] 缺少服务端文档校验通道，Vault 写入已被拦截并回滚。',
+        } : {ok:true})
+        return
+      }
       void observeVaultWithRetry({sessionId:s.sessionId,reads:message.reads,writes:message.writes},hasWrites,s).then(result=>{
         const resultsList=Array.isArray(result?.results)?result.results:[]
         const failed=resultsList.filter(r=>r&&!r.ok)
@@ -334,7 +382,7 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
       })
       return
     }
-    if(!s.observing&&message.id&&['session-event','assistant-stream','request-open','request-closed','subagent-linked','subagent-start','subagent-end'].includes(message.type)){const pending=unrouted.get(message.id)??[];pending.push(message);if(pending.length>512)pending.shift();unrouted.set(message.id,pending);return}
+    if(!s.observing&&bufferUnroutedMessage(unrouted,message.id,message))return
     const projector=s.projectors.get(message.id)
     if(message.type==='session-event'){
       const bot=botTasks.get(message.id)
@@ -494,6 +542,7 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
         if(opts.effort)applied.effort=opts.effort
         const initCw=Number.isFinite(held?.contextWindow)&&held.contextWindow>0?Math.round(held.contextWindow):catalogContextWindow(opts.model)
         if(initCw!==undefined){s.lastContextWindow=initCw;projector.syncContextWindow?.(initCw)}
+        if(held?.running===true)projector.running=true
         s.ref=held.engineRef;routes.set(s.ref,{sessionId:s.sessionId,path:[]});s.projectors.set(s.ref,projector)
         Object.assign(s,{
         engineRef:()=>s.ref,whenEngineRef:async()=>s.ref,

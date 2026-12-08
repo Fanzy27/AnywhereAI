@@ -14,6 +14,8 @@ export interface QueueEntry {
   inputId: string
   clientMessageId?: string
   text: string
+  /** Optional Hub-supplied pre-turn context envelope formatted as a prompt prefix (never shown in queue previews). */
+  contextPrefix?: string
   attachments?: InputAttachment[]
   when: DeliverWhen
   stopAndSend?: boolean
@@ -22,6 +24,13 @@ export interface QueueEntry {
   hidden?: boolean
   interruptRequested?: boolean
   enqueuedAt: number
+}
+
+/** Compose the prompt string sent to an adapter session without mutating the clean user-visible `entry.text`. */
+export function effectiveQueueText(entry: Pick<QueueEntry, 'text' | 'contextPrefix'>): string {
+  const prefix = entry.contextPrefix?.trim()
+  if (!prefix) return entry.text
+  return entry.text.trim() === '' ? prefix : `${prefix}\n\n${entry.text}`
 }
 
 export interface DeliverDecision {
@@ -136,7 +145,7 @@ export class SessionQueue {
         preparedLocal = entry.attachments?.length && prepare ? await prepare(entry.attachments) : undefined
         hasPrepared = true
         if (session.state() === 'idle') {
-          await this.promptSession(session, inputId, entry.text, entry.origin, preparedLocal, entry.hidden)
+          await this.promptSession(session, inputId, effectiveQueueText(entry), entry.origin, preparedLocal, entry.hidden)
           return {
             landed: 'prompt',
             ...(when === 'interrupt' ? { mode: 'interrupt' as const } : (when === 'after_turn' || when === 'when_idle') ? { mode: 'queue' as const } : {}),
@@ -156,13 +165,13 @@ export class SessionQueue {
     if (!stillIdle && when === 'interrupt') {
       if (session.canSteer() && session.steer !== undefined) {
         const local = await getPrepared()
-        const ok = await session.steer(inputId, entry.text, entry.origin, local)
+        const ok = await session.steer(inputId, effectiveQueueText(entry), entry.origin, local)
         if (ok) return { landed: 'steer', mode: 'interrupt', interrupted: true }
         if (session.state() === 'idle' && this.prompting === 0) {
           this.prompting++
           try {
             if (session.state() === 'idle') {
-              await this.promptSession(session, inputId, entry.text, entry.origin, local, entry.hidden)
+              await this.promptSession(session, inputId, effectiveQueueText(entry), entry.origin, local, entry.hidden)
               return { landed: 'prompt', mode: 'interrupt' }
             }
           } finally {
@@ -195,7 +204,7 @@ export class SessionQueue {
         try {
           const local = await getPrepared()
           if (session.state() === 'idle') {
-            await this.promptSession(session, inputId, entry.text, entry.origin, local, entry.hidden)
+            await this.promptSession(session, inputId, effectiveQueueText(entry), entry.origin, local, entry.hidden)
             return { landed: 'prompt', mode: 'interrupt', interrupted: true, stopAndSent: true }
           }
         } finally {
@@ -209,7 +218,7 @@ export class SessionQueue {
     }
     if (!stillIdle && when === 'now' && session.canSteer() && session.steer !== undefined) {
       const local = await getPrepared()
-      const ok = await session.steer(inputId, entry.text, entry.origin, local)
+      const ok = await session.steer(inputId, effectiveQueueText(entry), entry.origin, local)
       if (ok) return { landed: 'steer', mode: 'interrupt', interrupted: true }
       // Turn may have ended while steer() was in flight: prompt immediately if idle and nothing flushable is ahead.
       const heldNow = opts?.isTurnHeld?.() === true
@@ -217,7 +226,7 @@ export class SessionQueue {
         this.prompting++
         try {
           if (session.state() === 'idle') {
-            await this.promptSession(session, inputId, entry.text, entry.origin, local, entry.hidden)
+            await this.promptSession(session, inputId, effectiveQueueText(entry), entry.origin, local, entry.hidden)
             return { landed: 'prompt' }
           }
         } finally {
@@ -264,7 +273,7 @@ export class SessionQueue {
         }
         this.items.splice(curIdx, 1)
         this.revision++
-        await this.promptSession(session, curNext.inputId, curNext.text, curNext.origin, local, curNext.hidden)
+        await this.promptSession(session, curNext.inputId, effectiveQueueText(curNext), curNext.origin, local, curNext.hidden)
         count++
         // small yield so the session state can update from the synchronous pump
         await Promise.resolve()

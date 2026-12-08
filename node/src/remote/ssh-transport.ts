@@ -15,7 +15,9 @@ import { chmodSync, existsSync, lstatSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
-import { ACP_LAUNCH_SPECS, commandsForAcpSpec, isBundledDshRuntimePath, specFromCustomAcp, type CustomAcpAgentConfig } from '../adapters/acp-dialects.ts'
+import { commandsForAcpSpec, isBundledDshRuntimePath, resolveAllAcpSpecs, type CustomAcpAgentConfig } from '../adapters/acp-dialects.ts'
+import { resolveStructuredProfile, type AgentProfileConfig } from '../adapters/agent-profiles.ts'
+import { listCustomStructuredProfiles } from '../adapters/registry.ts'
 import type { RemoteExecResult, RemoteSpawnTransport } from '../adapters/types.ts'
 
 export interface SshTargetConfig {
@@ -359,20 +361,46 @@ export class SshTransport implements RemoteSpawnTransport {
    * Single-roundtrip probe of the remote host: detects OS, arch, hostname, `$HOME`, login-shell PATH,
    * and all installed built-in agents (`claude`, `codex`, built-in ACP CLIs) plus any custom ACP specs.
    */
-  async probeHost(customSpecs: readonly CustomAcpAgentConfig[] = []): Promise<RemoteHostProbeResult> {
+  async probeHost(
+    customSpecs: readonly CustomAcpAgentConfig[] = [],
+    profiles: readonly AgentProfileConfig[] = [],
+  ): Promise<RemoteHostProbeResult> {
     const started = Date.now()
+    const claudeProfile = resolveStructuredProfile('claude', profiles)
+    const codexProfile = resolveStructuredProfile('codex', profiles)
+    const extraStructured = listCustomStructuredProfiles(profiles)
+    const allAcpSpecs = resolveAllAcpSpecs(customSpecs, profiles)
     const candidates: Array<{ id: string; name: string; command: string; commands: readonly string[]; transport: RemoteProbedAgent['transport']; custom?: boolean }> = [
-      { id: 'claude', name: 'Claude Code', command: 'claude', commands: ['claude'], transport: 'cli' },
-      { id: 'codex', name: 'Codex', command: 'codex', commands: ['codex'], transport: 'app-server' },
-      ...ACP_LAUNCH_SPECS.map((s) => ({ id: s.id, name: s.name, command: s.command, commands: commandsForAcpSpec(s), transport: 'acp' as const })),
-      ...customSpecs.flatMap((c) => {
-        try {
-          const spec = specFromCustomAcp(c)
-          return [{ id: spec.id, name: spec.name, command: spec.command, commands: commandsForAcpSpec(spec), transport: 'acp' as const, custom: true }]
-        } catch {
-          return []
-        }
-      }),
+      {
+        id: 'claude',
+        name: claudeProfile?.name ?? 'Claude Code',
+        command: claudeProfile?.command ?? 'claude',
+        commands: claudeProfile?.profile.commands ?? [claudeProfile?.command ?? 'claude'],
+        transport: 'cli',
+      },
+      {
+        id: 'codex',
+        name: codexProfile?.name ?? 'Codex',
+        command: codexProfile?.command ?? 'codex',
+        commands: codexProfile?.profile.commands ?? [codexProfile?.command ?? 'codex'],
+        transport: 'app-server',
+      },
+      ...extraStructured.map((sp) => ({
+        id: sp.id,
+        name: sp.name ?? sp.id,
+        command: sp.command ?? sp.baseRuntime,
+        commands: sp.profile.commands ?? [sp.command ?? sp.baseRuntime],
+        transport: (sp.baseRuntime === 'claude' ? 'cli' : 'app-server') as RemoteProbedAgent['transport'],
+        custom: true,
+      })),
+      ...allAcpSpecs.map((s) => ({
+        id: s.id,
+        name: s.name,
+        command: s.command,
+        commands: commandsForAcpSpec(s),
+        transport: 'acp' as const,
+        ...(s.custom ? { custom: true } : {}),
+      })),
     ]
 
     const checks = candidates.map((c) => {

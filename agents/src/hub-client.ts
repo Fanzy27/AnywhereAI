@@ -75,8 +75,50 @@ export interface ProjectBoardData {
   agents: Array<{ id: string; name?: string; kind: string; state?: string }>
   sessions: Array<{ id: string; agentId: string; title: string; cwd: string | null; state: string; writes?: boolean; lastAt?: number; pendingCount: number; projectPin?: string }>
   waitingApprovals: Array<{ sessionId: string; requestId: string; kind: string; title?: string; action?: string; detail?: string; askedAt?: number }>
+  pendingAcceptances?: Array<{ id: string; cardKind: 'acceptance' | 'blocker'; turnState: 'needs_user' | 'waiting_agent' | 'stale_no_reply'; title: string; sessionId?: string | null; taskId?: string | null; todoIds?: string[] }>
   docOverview: { path: string | null; exists: boolean; revision?: number; summary?: string; openTodos?: number; redacted?: boolean }
 }
+
+export interface HostBotRegistryItem {
+  id: string
+  kind: 'chief' | 'monitor' | 'reporter' | 'project' | 'custom' | 'external'
+  name: string
+  role: string | null
+  memoryPath: string
+  profilePath: string | null
+  reportsTo: string | null
+  supervisorName: string | null
+  projectId: string | null
+  executionMode: 'server' | 'local'
+  executorKind: string
+  hostDeviceId: string | null
+  hostAgentId: string | null
+  primarySessionId: string | null
+  permissionProfile?: { allowedTools?: string[] }
+  version: number
+}
+
+export interface HostBotRegistrySnapshot {
+  defaultExecutionMode: 'server' | 'local'
+  generatedAt: number
+  bots: HostBotRegistryItem[]
+}
+
+export interface UnifiedInjectionBundle {
+  receiptId: string
+  botId: string
+  botKind: string
+  bundleHash: string
+  contract: { version: string; hash: string; text: string; changed: boolean }
+  contextDeltas: Array<{ kind: string; sourceKind: string; text: string; hash: string; changed: boolean; promptCompensated?: boolean }>
+  skippedSections: string[]
+  toolSurface: { hash: string; allowedTools: string[] }
+}
+
+export type PrepareInjectionResult =
+  | { kind: 'ok'; bundle: UnifiedInjectionBundle }
+  | { kind: 'unsupported' }
+  | { kind: 'unreachable'; reason: string }
 
 export interface HubClient {
   fetchBoard(signal?: AbortSignal, etag?: string): Promise<BoardResult>
@@ -84,6 +126,12 @@ export interface HubClient {
   fetchVaultOverview?(signal?: AbortSignal, etag?: string): Promise<VaultOverviewResult>
   /** Compact global + per-bot long-term memory snapshot (`GET /api/v1/chief/bot-memory?bot_id=...`); optional for minimal stubs. */
   fetchBotMemory?(botId: string, signal?: AbortSignal, etag?: string): Promise<BotMemoryResult>
+  /** Authoritative server-side Bot Registry snapshot (`GET /api/v1/chief/bot-registry`). */
+  fetchBotRegistry?(signal?: AbortSignal): Promise<HostBotRegistrySnapshot | undefined>
+  /** Unified server-side pre-turn capability injection (`POST /api/v1/bots/:id/injection/prepare`). */
+  prepareInjection?(botId: string, payload: Record<string, unknown>, signal?: AbortSignal): Promise<PrepareInjectionResult>
+  /** Submit executor acknowledgement for injection receipt & drift detection (`POST /api/v1/bots/:id/injection/ack`). */
+  ackInjection?(botId: string, payload: Record<string, unknown>, signal?: AbortSignal): Promise<{ ok: boolean; driftDetected?: boolean }>
   /** Scoped board for a single Managed Project (`GET /api/v1/projects/:id/board`). */
   fetchProjectBoard?(projectId: string, signal?: AbortSignal): Promise<BoardResult>
   /** List active/paused Managed Project Bot descriptors (`GET /api/v1/chief/project-bots`). */
@@ -298,6 +346,60 @@ export function createHubClient(config: BridgeConfig, fetchImpl: FetchLike = (in
         return tag === null ? { kind: 'ok', text } : { kind: 'ok', text, etag: tag }
       } catch (error) {
         return { kind: 'unavailable', reason: error instanceof Error ? error.name : 'error' }
+      }
+    },
+    async fetchBotRegistry(signal) {
+      const timeout = AbortSignal.timeout(config.boardTimeoutMs)
+      const merged = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
+      try {
+        const response = await fetchImpl(`${base}/api/v1/chief/bot-registry`, {
+          headers: authHeaders(config.token),
+          signal: merged,
+        })
+        if (!response.ok) return undefined
+        const out = await response.json().catch(() => null) as HostBotRegistrySnapshot | null
+        if (!out || !Array.isArray(out.bots)) return undefined
+        return out
+      } catch {
+        return undefined
+      }
+    },
+    async prepareInjection(botId, payload, signal) {
+      const timeout = AbortSignal.timeout(config.boardTimeoutMs)
+      const merged = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
+      try {
+        const response = await fetchImpl(`${base}/api/v1/bots/${encodeURIComponent(botId)}/injection/prepare`, {
+          method: 'POST',
+          headers: { ...authHeaders(config.token), 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: merged,
+        })
+        if (response.status === 404 || response.status === 501) return { kind: 'unsupported' }
+        if (!response.ok) return { kind: 'unreachable', reason: `HTTP ${response.status}` }
+        const out = await response.json().catch(() => null) as UnifiedInjectionBundle | null
+        if (!out || typeof out.receiptId !== 'string' || !Array.isArray(out.contextDeltas)) {
+          return { kind: 'unreachable', reason: 'invalid injection bundle' }
+        }
+        return { kind: 'ok', bundle: out }
+      } catch (error) {
+        return { kind: 'unreachable', reason: error instanceof Error ? error.name : 'error' }
+      }
+    },
+    async ackInjection(botId, payload, signal) {
+      const timeout = AbortSignal.timeout(config.boardTimeoutMs)
+      const merged = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
+      try {
+        const response = await fetchImpl(`${base}/api/v1/bots/${encodeURIComponent(botId)}/injection/ack`, {
+          method: 'POST',
+          headers: { ...authHeaders(config.token), 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: merged,
+        })
+        if (!response.ok) return { ok: false }
+        const out = await response.json().catch(() => null) as { ok?: boolean; driftDetected?: boolean } | null
+        return { ok: out?.ok === true, ...(typeof out?.driftDetected === 'boolean' ? { driftDetected: out.driftDetected } : {}) }
+      } catch {
+        return { ok: false }
       }
     },
     openEvents(signal, lastEventId) {
