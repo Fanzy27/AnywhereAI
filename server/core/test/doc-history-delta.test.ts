@@ -177,7 +177,7 @@ test('pre-0073 undo rows (copied text) are converted to references when the hash
   assert.equal(rv.ok, true, JSON.stringify(rv))
   assert.equal((await getDoc(env.db, path))?.body, LEGACY, 'undo uses the stored text exactly as before 0073')
   const docs = await readChangesetDocs(env.db, cs2)
-  assert.deepEqual(docs, [{ path, prev_body: note('first version'), next_body: note('second version') }])
+  assert.deepEqual(docs, [{ path, prev_body: note('first version'), next_body: note('second version'), prev_agent_access: 'open' }])
 })
 
 test('damaged history is reported, never returned as text', async () => {

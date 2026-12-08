@@ -613,9 +613,14 @@ export class NightlyMemoryDistiller {
       const startMs = localDayStart(date, tz)
       const endMs = localDayStart(nextDate(date), tz)
 
-      // Load current memory docs (`memory` + all `bots/%/memory`).
+      // Load current open memory docs (`memory` + all `bots/%/memory`), strictly excluding `agent_access='none'` and read-only docs.
       const memRows = (await this.d.db.query<{ path: string; body: string; lang: Lang; revision: number }>(
-        `SELECT path, body, lang, revision FROM documents WHERE path = $1 OR path LIKE 'bots/%/memory'`,
+        `SELECT path, body, lang, revision
+           FROM documents
+          WHERE (path = $1 OR path LIKE 'bots/%/memory')
+            AND agent_access = 'open'
+            AND lower(path) <> 'sealed'
+            AND lower(path) NOT LIKE 'sealed/%'`,
         [MEMORY_PATH],
       )).rows
       const docState = new Map<string, { body: string; lang: Lang; revision: number; dirty: boolean }>()

@@ -36,14 +36,14 @@ test('device tools: declared minimum set, absolute+.. validation, any OS path al
   assert.deepEqual(await notify({ title: 'hi', body: 'there' }), { shown: true, reason: 'hi:there' })
   await assert.rejects(read({ path: 'relative/path' }), (e: any) => e.code === 'E_VALIDATION')
   await assert.rejects(read({ path: `${workspace}/../home/x` }), (e: any) => e.code === 'E_VALIDATION')
-  // the owner removed the workspace/home whitelist: OS-readable paths outside the roots are allowed
+  // Non-sensitive OS-readable paths remain allowed, while sensitive credential/agent-config dirs and Vault writes are blocked
   const passwd = await read({ path: '/etc/passwd' }) as { text: string }
   assert.match(passwd.text, /root/)
   mkdirSync(join(homeDir, '.claude'))
   writeFileSync(join(homeDir, '.claude', 'x.json'), '{}')
-  assert.equal((await read({ path: join(homeDir, '.claude', 'x.json') }) as { text: string }).text, '{}')
+  await assert.rejects(read({ path: join(homeDir, '.claude', 'x.json') }), (e: any) => e.code === 'E_FORBIDDEN')
   mkdirSync(join(homeDir, '.codex'))
-  await write({ path: join(homeDir, '.codex', 'config.toml'), content: 'x' })
+  await assert.rejects(write({ path: join(homeDir, '.codex', 'config.toml'), content: 'x' }), (e: any) => e.code === 'E_FORBIDDEN')
   assert.ok(tools.every((t) => t.decl.name !== 'shell.exec'), 'control tools are not declared without AA_DEVICE_EXEC=1')
   const withExec = buildDeviceTools({ locations, homeDir, exec: true })
   const exec = withExec.find((t) => t.decl.name === 'shell.exec')!

@@ -146,7 +146,7 @@ test('RC-6 + NR-7 + RC-1 chief-side: quiet-hours urgency inversion fixed, Rule.q
       body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'agent_send', arguments: { todo_id: 'td_sealed_secret', doc_path: 'sealed/private-todos' } } },
     })
     assert.equal(launchExplicit.body.result.structuredContent.ok, false)
-    assert.equal(launchExplicit.body.result.structuredContent.code, 'E_FORBIDDEN')
+    assert.equal(launchExplicit.body.result.structuredContent.code, 'E_TODO_NOT_FOUND')
 
     const launchScan = await env.http('POST', '/api/v1/mcp', {
       body: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'agent_send', arguments: { todo_id: 'td_sealed_secret' } } },

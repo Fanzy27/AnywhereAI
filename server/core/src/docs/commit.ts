@@ -14,7 +14,7 @@ import type { Log } from '../util/logger.ts'
 import { newId, sha256hex } from '../util/ids.ts'
 import { guideBodies, receiptsOf } from './guides.ts'
 import { DELETED_HASH, type ApprovalNeed, type ApprovalVerifier } from './approvals.ts'
-import { agentLockOf, coreRootOf, isSealedPath, shardIssueOf } from './paths.ts'
+import { agentLockOf, checkWriterPathPolicy, coreRootOf, isSealedPath, shardIssueOf, type DocWriter } from './paths.ts'
 import { validateDocBody } from './validate.ts'
 import { checkAgainstModule, fmValue, isModulePath, loadModules, parseModule, uniqueClashes, type ModuleDef } from './module.ts'
 import { CommitInputSchema, DeleteSchema, Lang, SessionStr, WriteSchema, type AgentAccess, type CommitFail, type CommitFailCode, type CommitInput, type CommitIssue, type CommitResult, type CommitWarning, type DocEventSink, type DocWrittenEvent, type PathWarnings } from './types.ts'
@@ -42,10 +42,27 @@ export function onDocCommitted(db:Db,fn:(paths:string[])=>void):()=>void{
   set.add(fn)
   return()=>{const cur=changeListeners.get(db);cur?.delete(fn);if(cur&&cur.size===0)changeListeners.delete(db)}
 }
+const accessRevokeListeners=new WeakMap<Db,Set<(paths:string[])=>void>>()
+export function onAgentAccessRevoked(db:Db,fn:(paths:string[])=>void):()=>void{
+  let set=accessRevokeListeners.get(db)
+  if(!set){set=new Set();accessRevokeListeners.set(db,set)}
+  set.add(fn)
+  return()=>{const cur=accessRevokeListeners.get(db);cur?.delete(fn);if(cur&&cur.size===0)accessRevokeListeners.delete(db)}
+}
+export async function notifyDocAccessChanged(db:Db,paths:string[],revokedForAgents:boolean):Promise<void>{
+  if(paths.length===0)return
+  if(revokedForAgents){
+    const revokers=accessRevokeListeners.get(db)
+    if(revokers)for(const fn of [...revokers]){try{fn(paths)}catch{/* isolate listener */}}
+  }
+  const listeners=changeListeners.get(db)
+  if(listeners)for(const fn of [...listeners]){try{fn(paths)}catch{/* isolate listener */}}
+  try{await mirrors.get(db)?.(paths)}catch{/* mirror logs recovery */}
+}
 
 type Stage = 'B' | 'G' | 'C' | 'X' | 'M' | 'P'
 interface Found { path: string; stage: Stage; issue: CommitIssue }
-interface Cur { revision: number; body: string; lang: 'zh' | 'en' }
+interface Cur { revision: number; body: string; lang: 'zh' | 'en'; agent_access: AgentAccess }
 
 /** Take the per-path advisory locks (sorted: deadlock free). Shared by commit and revert. */
 export async function lockPaths(c: Tx, paths: string[]): Promise<void> {
@@ -67,8 +84,8 @@ export async function currentOf(c: Tx, paths: string[]): Promise<{ cur: Map<stri
   const cur = new Map<string, Cur>()
   const lastRev = new Map<string, number>()
   if (paths.length === 0) return { cur, lastRev }
-  const d = await c.query<{ path: string; revision: number; body: string; lang: 'zh' | 'en' }>('SELECT path, revision, body, lang FROM documents WHERE path = ANY($1::text[])', [paths])
-  for (const r of d.rows) cur.set(r.path, { revision: r.revision, body: r.body, lang: r.lang })
+  const d = await c.query<{ path: string; revision: number; body: string; lang: 'zh' | 'en'; agent_access: AgentAccess }>('SELECT path, revision, body, lang, agent_access FROM documents WHERE path = ANY($1::text[])', [paths])
+  for (const r of d.rows) cur.set(r.path, { revision: r.revision, body: r.body, lang: r.lang, agent_access: r.agent_access })
   const m = await c.query<{ path: string; rev: number }>('SELECT path, max(revision)::bigint AS rev FROM document_revisions WHERE path = ANY($1::text[]) GROUP BY path', [paths])
   for (const r of m.rows) lastRev.set(r.path, r.rev)
   return { cur, lastRev }
@@ -79,12 +96,12 @@ export async function currentOf(c: Tx, paths: string[]): Promise<{ cur: Map<stri
  * hold it. The "after" revision was inserted just before with this changeset's text. The "before" text is referenced
  * only when the revision row really holds it (hash match); otherwise it is stored as text, exactly as before 0073.
  */
-async function insertChangesetRefs(c: Tx, csId: string, rows: { path: string; prevBody: string | null; prevRev: number | null; nextRev: number | null }[]): Promise<void> {
+async function insertChangesetRefs(c: Tx, csId: string, rows: { path: string; prevBody: string | null; prevRev: number | null; nextRev: number | null; prevAccess?: AgentAccess | null }[]): Promise<void> {
   if (rows.length === 0) return
   await c.query(
-    `INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body, prev_rev, next_rev, packed)
-     SELECT $1, t.path, CASE WHEN pr.revision IS NULL THEN t.prev_body END, NULL, pr.revision, t.next_rev, true
-       FROM unnest($2::text[], $3::text[], $4::bigint[], $5::text[], $6::bigint[]) AS t(path, prev_body, prev_rev, prev_hash, next_rev)
+    `INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body, prev_rev, next_rev, packed, prev_agent_access)
+     SELECT $1, t.path, CASE WHEN pr.revision IS NULL THEN t.prev_body END, NULL, pr.revision, t.next_rev, true, t.prev_access
+       FROM unnest($2::text[], $3::text[], $4::bigint[], $5::text[], $6::bigint[], $7::text[]) AS t(path, prev_body, prev_rev, prev_hash, next_rev, prev_access)
        LEFT JOIN document_revisions pr
               ON t.prev_body IS NOT NULL AND pr.path = t.path AND pr.revision = t.prev_rev AND pr.body_hash = t.prev_hash`,
     [
@@ -94,6 +111,7 @@ async function insertChangesetRefs(c: Tx, csId: string, rows: { path: string; pr
       rows.map((r) => r.prevRev),
       rows.map((r) => (r.prevBody === null ? null : sha256hex(r.prevBody))),
       rows.map((r) => r.nextRev),
+      rows.map((r) => r.prevAccess ?? null),
     ],
   )
 }
@@ -122,6 +140,8 @@ const LargeCommitInputSchema = z.object({
 export interface CommitInternalOpts {
   allowLargeBatch?: boolean
   agentAccessByPath?: ReadonlyMap<string, AgentAccess>
+  /** Verified writer identity for per-bot document scope and org-file protection. Defaults to human/system/device_agent based on source+session. */
+  writer?: DocWriter | undefined
 }
 
 export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: CommitInternalOpts): Promise<CommitResult> {
@@ -142,6 +162,53 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
     const warningsByPath = new Map<string, CommitWarning[]>()
     const addWarn = (path: string, w: CommitWarning): void => { warningsByPath.set(path, [...(warningsByPath.get(path) ?? []), w]) }
 
+    const untrustedAgent = input.source === 'agent' && input.session !== SYSTEM_SESSION   // the system session is the trusted internal writer, not an LLM
+    const effectiveWriter: DocWriter = internalOpts?.writer ?? (untrustedAgent ? { role: 'device_agent' } : input.session === SYSTEM_SESSION ? { role: 'system' } : { role: 'human' })
+
+    // Pre-B Authorization Gate for untrusted agents: run path locks, org-file protection, per-bot write scope,
+    // sealed/agent_access checks, and delete prohibition BEFORE Stage B (`base_revision`) and BEFORE `unchanged`
+    // short-circuit so restricted or hidden documents NEVER leak `current_revision` or exact content!
+    if (untrustedAgent) {
+      const authFound: Found[] = []
+      const addAuth = (path: string, issue: CommitIssue): void => { authFound.push({ path, stage: 'C', issue }) }
+      for (const w of input.writes) {
+        const p = w.path
+        const lock = agentLockOf(p)
+        if (lock !== undefined) {
+          addAuth(p, { code: 'E_CORE_LOCKED', line: 1, params: { path: p, root: coreRootOf(p) ?? '', lock },
+            expected: lock === 'system' ? 'system/ documents are changed only by the user or the system session (home and nav also need an approval token)' : 'AGENTS.md guides of core directories are changed only by the user or the system session',
+            fix: 'ask the user to make this change (or use /customize-docs); write your content into a normal document instead' })
+          continue
+        }
+        if (isSealedPath(p)) {
+          addAuth(p, { code: 'E_AGENT_ACCESS', line: 1, params: { path: p, access: 'none' },
+            expected: 'this document is open to agent writes', fix: 'ask the user to set “Agent 权限” to 开放 in the document sidebar' })
+          continue
+        }
+        const scopeIssue = checkWriterPathPolicy(p, effectiveWriter)
+        if (scopeIssue) {
+          addAuth(p, { code: scopeIssue.code, line: 1, params: { path: p, role: effectiveWriter.role, ...(scopeIssue.lock ? { lock: scopeIssue.lock } : {}) },
+            expected: scopeIssue.expected, fix: scopeIssue.fix })
+          continue
+        }
+        const curAccess = cur.get(p)?.agent_access
+        if (curAccess !== undefined && curAccess !== 'open') {
+          addAuth(p, { code: 'E_AGENT_ACCESS', line: 1, params: { path: p, access: curAccess === 'none' ? 'restricted' : curAccess },
+            expected: 'this document is open to agent writes', fix: 'ask the user to set “Agent 权限” to 开放 in the document sidebar' })
+        }
+      }
+      for (const d of input.deletes) {
+        const p = d.path
+        if (isSealedPath(p) || cur.get(p)?.agent_access === 'none') {
+          addAuth(p, { code: 'E_AGENT_ACCESS', line: 1, params: { path: p, access: 'restricted' },
+            expected: 'this document is open to agent writes', fix: 'ask the user to manage this document directly' })
+        } else {
+          addAuth(p, { code: 'E_AGENT_DELETE', line: 1, params: { path: p }, expected: 'agents do not delete documents', fix: 'ask the user to delete it, or edit the content instead' })
+        }
+      }
+      if (authFound.length > 0) return fail(authFound, undefined)
+    }
+
     // identical bodies are skipped (no G / C / X / M / P: nothing changes); the base_revision check B still applies
     const unchanged = input.writes.filter((w) => cur.get(w.path)?.body === w.body).map((w) => w.path)
     const unchangedSet = new Set(unchanged)
@@ -156,14 +223,12 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
     }
     for (const d of input.deletes) if (!cur.has(d.path)) add(d.path, 'B', { code: 'E_DOC_NOT_FOUND', line: 1, params: { path: d.path }, expected: 'an existing document', fix: 'drop this path from deletes' })
 
-    const untrustedAgent = input.source === 'agent' && input.session !== SYSTEM_SESSION   // the system session is the trusted internal writer, not an LLM
-
     const effective = [...changed.map((w) => w.path), ...input.deletes.map((d) => d.path)]      // an identical-body write is a no-op: nothing to guard
 
     // G: guide chain (agents only)
     if (untrustedAgent) {
       const chain = [...new Set(effective.flatMap((p) => requiredGuides(p)))]
-      const bodies = await guideBodies(c, chain)
+      const bodies = await guideBodies(c, chain, { excludeSealed: true })
       const receipts: GuideReceipt[] = await receiptsOf(c, sid, chain)
       for (const p of effective) {
         const gi = guideIssue(p, 'agent', receipts, (g) => bodies.get(g))
@@ -171,18 +236,11 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
       }
     }
 
-    // C: core policy for agents (architecture §9 #1): structure locked, content writable.
-    //    locked: system/** and every AGENTS.md of a core dir; no delete anywhere; no `type` change of an existing core doc; journal paths must be sharded.
+    // C: core policy content checks for agents (structure locks & scopes were already enforced before Stage B).
+    //    no `type` change of an existing core doc; journal paths must be sharded; agents cannot mark todos done directly.
     if (untrustedAgent) {
       for (const w of changed) {
         const p = w.path
-        const lock = agentLockOf(p)
-        if (lock !== undefined) {
-          add(p, 'C', { code: 'E_CORE_LOCKED', line: 1, params: { path: p, root: coreRootOf(p) ?? '', lock },
-            expected: lock === 'system' ? 'system/ documents are changed only by the user or the system session (home and nav also need an approval token)' : 'AGENTS.md guides of core directories are changed only by the user or the system session',
-            fix: 'ask the user to make this change (or use /customize-docs); write your content into a normal document instead' })
-          continue
-        }
         if (coreRootOf(p) !== undefined && !isHtmlDocPath(p)) {
           const before = cur.get(p)
           const was = before ? fmValue(before.body, 'type') : undefined
@@ -202,24 +260,12 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
           for (const ti of findAgentTodoDoneIssues(p, cur.get(p)?.body, w.body)) add(p, 'C', ti)
         }
       }
-      for (const d of input.deletes) add(d.path, 'C', { code: 'E_AGENT_DELETE', line: 1, params: { path: d.path }, expected: 'agents do not delete documents', fix: 'ask the user to delete it, or edit the content instead' })
     } else {
       for (const w of input.writes) {
         if (!isHtmlDocPath(w.path) && (w.path.startsWith('journal/') || w.path.startsWith('calendar/'))) {
           const sw = shardWarningOf(w.path, w.body)
           if (sw) addWarn(w.path, sw)
         }
-      }
-    }
-
-    // C2: per-document agent write access set in the docs inspector (and sealed/ zone). Default open; 'read' and 'none' block agent writes.
-    if (untrustedAgent && effective.length > 0) {
-      const acc = await c.query<{ path: string; agent_access: string }>('SELECT path, agent_access FROM documents WHERE path = ANY($1::text[])', [effective])
-      const restricted = new Map(acc.rows.filter((r) => r.agent_access !== 'open').map((r) => [r.path, r.agent_access]))
-      for (const p of effective) {
-        const a = restricted.get(p) ?? (isSealedPath(p) ? 'none' : undefined)
-        if (a !== undefined) add(p, 'C', { code: 'E_AGENT_ACCESS', line: 1, params: { path: p, access: a },
-          expected: 'this document is open to agent writes', fix: 'ask the user to set “Agent 权限” to 开放 in the document sidebar' })
       }
     }
 
@@ -247,7 +293,7 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
       const clashes = new Map<string, Map<string, string>>()      // `${module}\0${field}` -> value -> existing path (outside this commit)
       for (const m of used.values()) for (const f of m.fields) if (f.unique) {
         const vals = docs.filter((w) => mods.get(w.path)?.path === m.path).map((w) => fmValue(w.body, f.key)).filter((v): v is string => v !== undefined && v !== '')
-        clashes.set(`${m.path}\u0000${f.key}`, await uniqueClashes(c, m, f.key, vals, touched))
+        clashes.set(`${m.path}\u0000${f.key}`, await uniqueClashes(c, m, f.key, vals, touched, { excludeSealed: untrustedAgent }))
       }
       for (const w of docs) {
         const m = mods.get(w.path)
@@ -288,7 +334,7 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
 
     // ── write ──────────────────────────────────────────────────────────────────────────────────────────────
     const csId = newId('cs')
-    await c.query('INSERT INTO changesets (id, session, description, created_at) VALUES ($1,$2,$3,$4)', [csId, input.session, input.description, now])
+    await c.query('INSERT INTO changesets (id, session, description, source, created_at) VALUES ($1,$2,$3,$4,$5)', [csId, input.session, input.description, input.source, now])
     const revisions: { path: string; revision: number; change: 'create' | 'update' | 'delete' }[] = []
     const SQL_CHUNK = 250
     if (changed.length === 1) {
@@ -300,6 +346,7 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
       const ftsText = isHtmlDocPath(w.path) ? stripHtmlToText(w.body) : w.body
       const tokenized = deps.tokenize?.(ftsText) ?? (isHtmlDocPath(w.path) ? ftsText.slice(0, 65_536) : '')
       const explicitAccess = internalOpts?.agentAccessByPath?.get(w.path) ?? (isSealedPath(w.path) ? 'none' : undefined)
+      const effectiveAccess: AgentAccess = explicitAccess ?? before?.agent_access ?? 'open'
       if (explicitAccess !== undefined) {
         await c.query(
           `INSERT INTO documents (path, session, lang, revision, body, body_hash, fts_tokens, created_at, updated_at, agent_access) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$9)
@@ -312,9 +359,9 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
           [w.path, input.session, input.lang, rev, w.body, hash, tokenized, now])
       }
       await c.query(
-        `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-        [w.path, input.session, input.lang, rev, w.body, hash, prev === 0 ? null : prev, before ? 'update' : 'create', csId, now])
-      await insertChangesetRefs(c, csId, [{ path: w.path, prevBody: before?.body ?? null, prevRev: before?.revision ?? null, nextRev: rev }])
+        `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at, agent_access) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+        [w.path, input.session, input.lang, rev, w.body, hash, prev === 0 ? null : prev, before ? 'update' : 'create', csId, now, effectiveAccess])
+      await insertChangesetRefs(c, csId, [{ path: w.path, prevBody: before?.body ?? null, prevRev: before?.revision ?? null, nextRev: rev, prevAccess: before?.agent_access ?? null }])
       revisions.push({ path: w.path, revision: rev, change: before ? 'update' : 'create' })
     } else if (changed.length > 1) {
       interface PreparedWrite {
@@ -323,10 +370,12 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
         prev: number | null
         body: string
         prevBody: string | null
+        prevAccess: AgentAccess | null
         hash: string
         tokenized: string
         change: 'create' | 'update'
         explicitAccess: AgentAccess | undefined
+        effectiveAccess: AgentAccess
       }
       const prepared: PreparedWrite[] = changed.map((w) => {
         const before = cur.get(w.path)
@@ -336,6 +385,8 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
         const ftsText = isHtmlDocPath(w.path) ? stripHtmlToText(w.body) : w.body
         const tokenized = deps.tokenize?.(ftsText) ?? (isHtmlDocPath(w.path) ? ftsText.slice(0, 65_536) : '')
         const change: 'create' | 'update' = before ? 'update' : 'create'
+        const explicitAccess = internalOpts?.agentAccessByPath?.get(w.path) ?? (isSealedPath(w.path) ? 'none' : undefined)
+        const effectiveAccess: AgentAccess = explicitAccess ?? before?.agent_access ?? 'open'
         revisions.push({ path: w.path, revision: rev, change })
         return {
           path: w.path,
@@ -343,10 +394,12 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
           prev: prev === 0 ? null : prev,
           body: w.body,
           prevBody: before?.body ?? null,
+          prevAccess: before?.agent_access ?? null,
           hash,
           tokenized,
           change,
-          explicitAccess: internalOpts?.agentAccessByPath?.get(w.path) ?? (isSealedPath(w.path) ? 'none' : undefined),
+          explicitAccess,
+          effectiveAccess,
         }
       })
       for (let off = 0; off < prepared.length; off += SQL_CHUNK) {
@@ -391,9 +444,9 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
           )
         }
         await c.query(
-          `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at)
-           SELECT t.path, $1, $2, t.rev, t.body, t.hash, t.prev_rev, t.change_type, $3, $4
-             FROM unnest($5::text[], $6::bigint[], $7::text[], $8::text[], $9::bigint[], $10::text[]) AS t(path, rev, body, hash, prev_rev, change_type)`,
+          `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at, agent_access)
+           SELECT t.path, $1, $2, t.rev, t.body, t.hash, t.prev_rev, t.change_type, $3, $4, t.access
+             FROM unnest($5::text[], $6::bigint[], $7::text[], $8::text[], $9::bigint[], $10::text[], $11::text[]) AS t(path, rev, body, hash, prev_rev, change_type, access)`,
           [
             input.session,
             input.lang,
@@ -405,36 +458,42 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
             slice.map((r) => r.hash),
             slice.map((r) => r.prev),
             slice.map((r) => r.change),
+            slice.map((r) => r.effectiveAccess),
           ],
         )
-        await insertChangesetRefs(c, csId, slice.map((r) => ({ path: r.path, prevBody: r.prevBody, prevRev: r.prevBody === null ? null : r.prev, nextRev: r.rev })))
+        await insertChangesetRefs(c, csId, slice.map((r) => ({ path: r.path, prevBody: r.prevBody, prevRev: r.prevBody === null ? null : r.prev, nextRev: r.rev, prevAccess: r.prevAccess })))
       }
     }
+    const privateDeletedPaths: string[] = []
     if (input.deletes.length === 1) {
       const d = input.deletes[0]!
       const before = cur.get(d.path)!
       const rev = before.revision + 1
+      const delAccess: AgentAccess = isSealedPath(d.path) || before.agent_access === 'none' ? 'none' : before.agent_access
+      if (delAccess === 'none') privateDeletedPaths.push(d.path)
       await c.query('DELETE FROM documents WHERE path = $1', [d.path])
       await c.query(
-        `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at) VALUES ($1,$2,$3,$4,'',$5,$6,'delete',$7,$8)`,
-        [d.path, input.session, before.lang, rev, sha256hex(''), before.revision, csId, now])
-      await insertChangesetRefs(c, csId, [{ path: d.path, prevBody: before.body, prevRev: before.revision, nextRev: null }])
+        `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at, agent_access) VALUES ($1,$2,$3,$4,'',$5,$6,'delete',$7,$8,$9)`,
+        [d.path, input.session, before.lang, rev, sha256hex(''), before.revision, csId, now, delAccess])
+      await insertChangesetRefs(c, csId, [{ path: d.path, prevBody: before.body, prevRev: before.revision, nextRev: null, prevAccess: before.agent_access }])
       revisions.push({ path: d.path, revision: rev, change: 'delete' })
     } else if (input.deletes.length > 1) {
       const emptyHash = sha256hex('')
       const preparedDel = input.deletes.map((d) => {
         const before = cur.get(d.path)!
         const rev = before.revision + 1
+        const delAccess: AgentAccess = isSealedPath(d.path) || before.agent_access === 'none' ? 'none' : before.agent_access
+        if (delAccess === 'none') privateDeletedPaths.push(d.path)
         revisions.push({ path: d.path, revision: rev, change: 'delete' })
-        return { path: d.path, lang: before.lang, rev, prev: before.revision, prevBody: before.body }
+        return { path: d.path, lang: before.lang, rev, prev: before.revision, prevBody: before.body, prevAccess: before.agent_access, delAccess }
       })
       for (let off = 0; off < preparedDel.length; off += SQL_CHUNK) {
         const slice = preparedDel.slice(off, off + SQL_CHUNK)
         await c.query('DELETE FROM documents WHERE path = ANY($1::text[])', [slice.map((r) => r.path)])
         await c.query(
-          `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at)
-           SELECT t.path, $1, t.lang, t.rev, '', $2, t.prev_rev, 'delete', $3, $4
-             FROM unnest($5::text[], $6::text[], $7::bigint[], $8::bigint[]) AS t(path, lang, rev, prev_rev)`,
+          `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at, agent_access)
+           SELECT t.path, $1, t.lang, t.rev, '', $2, t.prev_rev, 'delete', $3, $4, t.access
+             FROM unnest($5::text[], $6::text[], $7::bigint[], $8::bigint[], $9::text[]) AS t(path, lang, rev, prev_rev, access)`,
           [
             input.session,
             emptyHash,
@@ -444,10 +503,15 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
             slice.map((r) => r.lang),
             slice.map((r) => r.rev),
             slice.map((r) => r.prev),
+            slice.map((r) => r.delAccess),
           ],
         )
-        await insertChangesetRefs(c, csId, slice.map((r) => ({ path: r.path, prevBody: r.prevBody, prevRev: r.prev, nextRev: null })))
+        await insertChangesetRefs(c, csId, slice.map((r) => ({ path: r.path, prevBody: r.prevBody, prevRev: r.prev, nextRev: null, prevAccess: r.prevAccess })))
       }
+    }
+    if (privateDeletedPaths.length > 0) {
+      await c.query(`UPDATE document_revisions SET agent_access = 'none' WHERE path = ANY($1::text[])`, [privateDeletedPaths])
+      await c.query(`UPDATE document_changes SET agent_access = 'none' WHERE path = ANY($1::text[])`, [privateDeletedPaths])
     }
     written = revisions
     return {

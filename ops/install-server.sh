@@ -38,6 +38,8 @@ RELEASE_TAG=${AA_RELEASE_TAG:-latest}
 ROOT=${AA_INSTALL_ROOT:-/opt/anywhereai}
 STATE_DIR=${AA_STATE_DIR:-/etc/anywhereai}
 DATA_DIR=${AA_DATA_DIR:-/var/lib/anywhereai/data}
+DATA_PARENT=$(dirname "$DATA_DIR")
+VAULT_DIR=${AA_VAULT_DIR:-$DATA_PARENT/vault}
 RUN_DIR=${AA_RUN_DIR:-/var/lib/anywhereai/run}
 LOG_DIR=${AA_LOG_DIR:-/var/log/anywhereai}
 CHIEF_HOME=${AA_CHIEF_HOME:-/var/lib/anywhereai-chief}
@@ -45,6 +47,8 @@ CHIEF_BROWSERS_DIR=${AA_CHIEF_BROWSERS_DIR:-$CHIEF_HOME/browsers}
 BIN_DIR=${AA_BIN_DIR:-/usr/local/bin}
 SERVICE_USER=${AA_SERVICE_USER:-anywhereai}
 CHIEF_USER=${AA_CHIEF_USER:-anywhereai-chief}
+CHIEF_GROUP=${AA_CHIEF_GROUP:-$CHIEF_USER}
+VAULT_GROUP=${AA_VAULT_GROUP:-anywhereai-vault}
 NODE_VERSION=${AA_NODE_VERSION:-24.22.3}
 MIRROR_PREFIX=${AA_MIRROR_PREFIX:-}
 MIRROR_FALLBACKS=${AA_MIRROR_FALLBACKS:-"https://ghfast.top/ https://gh-proxy.com/"}
@@ -327,14 +331,17 @@ install_supervisor_scripts() {
     say "DRY: write lightweight supervisor scripts to $ROOT/bin/anywhereai-ctl and $ROOT/bin/anywhereai-supervise"
     return 0
   fi
-  install -d -m 0755 "$ROOT/bin" "$RUN_DIR" "$LOG_DIR"
+  install -d -m 0755 "$ROOT/bin" "$RUN_DIR"
+  install -d -m 0700 "$LOG_DIR"
   {
     printf '#!/usr/bin/env bash\n'
     printf 'set -u\n'
+    printf 'umask 0077\n'
     printf 'SVC=${1:?service name required}\n'
     printf 'ROOT=%q\n' "$ROOT"
     printf 'STATE_DIR=%q\n' "$STATE_DIR"
     printf 'DATA_DIR=%q\n' "$DATA_DIR"
+    printf 'VAULT_DIR=%q\n' "$VAULT_DIR"
     printf 'RUN_DIR=%q\n' "$RUN_DIR"
     printf 'LOG_DIR=%q\n' "$LOG_DIR"
     printf 'CHIEF_HOME=%q\n' "$CHIEF_HOME"
@@ -412,11 +419,40 @@ exec_in_new_group() {
   fi
 }
 
+load_env_file_safe() {
+  local file=$1
+  [ -f "$file" ] || return 0
+  # Parse KEY=VALUE lines strictly as data without shell evaluation (never source untrusted/env files).
+  local line key val
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    case "$line" in
+      ''|'#'*) continue ;;
+      *=*)
+        key=${line%%=*}
+        val=${line#*=}
+        ;;
+      *) continue ;;
+    esac
+    case "$key" in
+      *[!A-Za-z0-9_]*|''|[0-9]*) continue ;;
+    esac
+    if [ "${#val}" -ge 2 ]; then
+      if [ "${val#\"}" != "$val" ] && [ "${val%\"}" != "$val" ]; then
+        val=${val#\"}; val=${val%\"}
+      elif [ "${val#\'}" != "$val" ] && [ "${val%\'}" != "$val" ]; then
+        val=${val#\'}; val=${val%\'}
+      fi
+    fi
+    export "$key=$val"
+  done < "$file"
+}
+
 run_as_target() {
-  local target_user=$1 target_home=$2 workdir=$3
-  shift 3
+  local target_user=$1 target_home=$2 workdir=$3 target_umask=$4
+  shift 4
   cd "$workdir" || exit 1
-  umask 0007
+  umask "$target_umask"
   if [ "$(id -u)" != 0 ] || [ "$(id -un)" = "$target_user" ] || [ "$target_user" = "root" ]; then
     exec_in_new_group "$@"
   fi
@@ -439,10 +475,8 @@ while [ "$STOPPING" = 0 ]; do
   case "$SVC" in
     core)
       (
-        set -a
-        [ -f "$STATE_DIR/core.env" ] && . "$STATE_DIR/core.env"
-        set +a
-        run_as_target "$SERVICE_USER" "$ROOT" "$ROOT/current" "$NODE_BIN" packages/core/dist/main.js
+        load_env_file_safe "$STATE_DIR/core.env"
+        run_as_target "$SERVICE_USER" "$ROOT" "$ROOT/current" 0077 "$NODE_BIN" packages/core/dist/main.js
       ) &
       CHILD_PID=$!
       echo "$CHILD_PID" > "$RUN_DIR/$SVC.pid"
@@ -457,10 +491,8 @@ while [ "$STOPPING" = 0 ]; do
       ;;
     chief)
       (
-        set -a
-        [ -f "$STATE_DIR/chief.env" ] && . "$STATE_DIR/chief.env"
-        set +a
-        run_as_target "$CHIEF_USER" "$CHIEF_HOME" "$CHIEF_WORKDIR" "$NODE_BIN" "$CHIEF_ENTRYPOINT"
+        load_env_file_safe "$STATE_DIR/chief.env"
+        run_as_target "$CHIEF_USER" "$CHIEF_HOME" "$CHIEF_WORKDIR" 0007 "$NODE_BIN" "$CHIEF_ENTRYPOINT"
       ) &
       CHILD_PID=$!
       echo "$CHILD_PID" > "$RUN_DIR/$SVC.pid"
@@ -504,6 +536,7 @@ SUPBIN
   {
     printf '#!/usr/bin/env bash\n'
     printf 'set -euo pipefail\n'
+    printf 'umask 0077\n'
     printf 'ROOT=%q\n' "$ROOT"
     printf 'STATE_DIR=%q\n' "$STATE_DIR"
     printf 'RUN_DIR=%q\n' "$RUN_DIR"
@@ -879,29 +912,64 @@ say "architecture: linux-$ARCH"
 [ "$DRY_RUN" = 1 ] && say "dry run: no changes will be made"
 
 # ── 1. Directories and system users ──────────────────────────────────────────────────────────────────────────
+ensure_system_group() {
+  local grp=$1
+  [ -n "$grp" ] || return 0
+  if command -v getent >/dev/null 2>&1 && getent group "$grp" >/dev/null 2>&1; then
+    return 0
+  fi
+  if command -v groupadd >/dev/null 2>&1; then
+    groupadd --system "$grp" 2>/dev/null || true
+  elif command -v addgroup >/dev/null 2>&1; then
+    addgroup --system "$grp" 2>/dev/null || true
+  fi
+}
+
 run install -d -m 0755 "$ROOT"
 if [ "$DRY_RUN" = 0 ]; then
+  [ "$SERVICE_USER" != "root" ] && ensure_system_group "$SERVICE_USER"
+  [ "$CHIEF_GROUP" != "root" ] && ensure_system_group "$CHIEF_GROUP"
+  ensure_system_group "$VAULT_GROUP"
   if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
-    useradd --system --home-dir "$ROOT" --shell /usr/sbin/nologin "$SERVICE_USER" 2>/dev/null \
-      || adduser --system --home "$ROOT" --shell /usr/sbin/nologin "$SERVICE_USER"
+    useradd --system --gid "$SERVICE_USER" --home-dir "$ROOT" --shell /usr/sbin/nologin "$SERVICE_USER" 2>/dev/null \
+      || adduser --system --ingroup "$SERVICE_USER" --home "$ROOT" --shell /usr/sbin/nologin "$SERVICE_USER" 2>/dev/null \
+      || useradd --system --home-dir "$ROOT" --shell /usr/sbin/nologin "$SERVICE_USER"
   fi
   if ! id -u "$CHIEF_USER" >/dev/null 2>&1; then
-    useradd --system --gid "$SERVICE_USER" --home-dir "$CHIEF_HOME" --shell /usr/sbin/nologin "$CHIEF_USER" 2>/dev/null \
-      || adduser --system --ingroup "$SERVICE_USER" --home "$CHIEF_HOME" --shell /usr/sbin/nologin "$CHIEF_USER" 2>/dev/null \
+    # Chief runs under its own primary group, NEVER the core SERVICE_USER group.
+    useradd --system --gid "$CHIEF_GROUP" --home-dir "$CHIEF_HOME" --shell /usr/sbin/nologin "$CHIEF_USER" 2>/dev/null \
+      || adduser --system --ingroup "$CHIEF_GROUP" --home "$CHIEF_HOME" --shell /usr/sbin/nologin "$CHIEF_USER" 2>/dev/null \
       || useradd --system --home-dir "$CHIEF_HOME" --shell /usr/sbin/nologin "$CHIEF_USER"
   fi
-  usermod -aG "$SERVICE_USER" "$CHIEF_USER" 2>/dev/null || true
+  if [ "$SERVICE_USER" != "root" ]; then
+    usermod -aG "$VAULT_GROUP" "$SERVICE_USER" 2>/dev/null || true
+  fi
+  if [ "$CHIEF_USER" != "root" ] && [ "$CHIEF_USER" != "$SERVICE_USER" ]; then
+    # Upgrade hardening: move Chief off legacy SERVICE_USER group; grant ONLY VAULT_GROUP for shared Markdown Vault.
+    usermod -g "$CHIEF_GROUP" "$CHIEF_USER" 2>/dev/null || true
+    usermod -G "$VAULT_GROUP" "$CHIEF_USER" 2>/dev/null || true
+    command -v gpasswd >/dev/null 2>&1 && gpasswd -d "$CHIEF_USER" "$SERVICE_USER" >/dev/null 2>&1 || true
+  fi
 fi
-run install -d -m 0750 "$STATE_DIR"
-DATA_PARENT=$(dirname "$DATA_DIR")
+run install -d -m 0700 "$STATE_DIR"
 [ "$DATA_PARENT" != "/" ] && [ "$DATA_PARENT" != "." ] && run install -d -m 0755 "$DATA_PARENT"
-run install -d -m 0750 "$DATA_DIR" "$DATA_DIR/vault"
+if [ -d "$DATA_DIR/vault" ]; then
+  # Existing legacy layout: keep DATA_DIR traversable until post-preflight migration moves vault to VAULT_DIR.
+  run install -d -m 0750 "$DATA_DIR"
+else
+  run install -d -m 0700 "$DATA_DIR"
+fi
+run install -d -m 2770 "$VAULT_DIR"
 run install -d -m 0700 "$CHIEF_HOME"
 if [ "$DRY_RUN" = 0 ]; then
+  chown root:root "$STATE_DIR"
+  chmod 700 "$STATE_DIR"
   chown "$SERVICE_USER:$SERVICE_USER" "$DATA_DIR"
-  chown "$SERVICE_USER:$SERVICE_USER" "$DATA_DIR/vault"
-  chmod 2770 "$DATA_DIR/vault"
-  chown -R "$CHIEF_USER:$SERVICE_USER" "$CHIEF_HOME"
+  [ -d "$DATA_DIR/vault" ] || chmod 700 "$DATA_DIR"
+  chown "$SERVICE_USER:$VAULT_GROUP" "$VAULT_DIR"
+  chmod 2770 "$VAULT_DIR"
+  chown -R "$CHIEF_USER:$CHIEF_GROUP" "$CHIEF_HOME"
+  chmod 700 "$CHIEF_HOME"
 fi
 
 # ── 2. Node 24 runtime ───────────────────────────────────────────────────────────────────────────────────────
@@ -1281,8 +1349,8 @@ install_chief_browser() {
     fi
   fi
 
-  chown -R "$CHIEF_USER:$SERVICE_USER" "$CHIEF_BROWSERS_DIR" 2>/dev/null || true
-  chmod -R g+rX "$CHIEF_BROWSERS_DIR" 2>/dev/null || true
+  chown -R "$CHIEF_USER:$CHIEF_GROUP" "$CHIEF_BROWSERS_DIR" 2>/dev/null || true
+  chmod -R u+rwX,go-w "$CHIEF_BROWSERS_DIR" 2>/dev/null || true
 
   if [ -n "$existing" ] && [ -x "$existing" ]; then
     BROWSER_EXECUTABLE="$existing"
@@ -1326,8 +1394,9 @@ if [ "$DRY_RUN" = 0 ]; then
       BROWSER_READY="true"
     fi
   fi
-  chown -R "$SERVICE_USER:$SERVICE_USER" "$CORE_DIR"
-  chmod -R g+rX "$CORE_DIR"
+  # Release artifacts are root-owned and readable/executable by both core and chief without group sharing.
+  chown -R root:root "$CORE_DIR"
+  chmod -R a+rX,go-w "$CORE_DIR"
   # Run offline Chief preflight against the staged release BEFORE atomically swapping `$ROOT/current`
   # so a broken bundle never disrupts or bricks an already-running server.
   if [ -z "$CHIEF_BUNDLE" ] && [ -f "$CORE_DIR/packages/agents/runtime/device.mjs" ]; then
@@ -1372,16 +1441,19 @@ upsert_env() {
   local file=$1 key=$2 val=$3
   if grep -q "^${key}=" "$file" 2>/dev/null; then
     local tmp="${file}.tmp.$$"
-    AA_ENV_K="$key" AA_ENV_V="$val" awk '
-      BEGIN { k = ENVIRON["AA_ENV_K"]; v = ENVIRON["AA_ENV_V"]; kprefix = k "="; klen = length(kprefix) }
-      substr($0, 1, klen) == kprefix { print kprefix v; next }
-      { print }
-    ' "$file" > "$tmp"
+    (
+      umask 077
+      AA_ENV_K="$key" AA_ENV_V="$val" awk '
+        BEGIN { k = ENVIRON["AA_ENV_K"]; v = ENVIRON["AA_ENV_V"]; kprefix = k "="; klen = length(kprefix) }
+        substr($0, 1, klen) == kprefix { print kprefix v; next }
+        { print }
+      ' "$file" > "$tmp"
+    )
     preserve_file_mode "$file" "$tmp" 600
     chown --reference="$file" "$tmp" 2>/dev/null || true
     mv "$tmp" "$file"
   else
-    printf '%s=%s\n' "$key" "$val" >> "$file"
+    ( umask 077; printf '%s=%s\n' "$key" "$val" >> "$file" )
   fi
 }
 
@@ -1396,7 +1468,7 @@ fi
 if [ ! -f "$ENV_FILE" ]; then
   ADMIN_TOKEN="aa-admin-$(openssl rand -hex 32 2>/dev/null || od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
   if [ "$DRY_RUN" = 1 ]; then
-    say "DRY: write $ENV_FILE (AA_HOST=$CORE_HOST AA_PORT=$CORE_PORT AA_TRUST_PROXY=$CORE_TRUST_PROXY) with generated owner token"
+    say "DRY: write $ENV_FILE (AA_HOST=$CORE_HOST AA_PORT=$CORE_PORT AA_TRUST_PROXY=$CORE_TRUST_PROXY AA_VAULT=$VAULT_DIR) with generated owner token"
   else
     (
       umask 077
@@ -1405,19 +1477,42 @@ AA_HOST=$CORE_HOST
 AA_PORT=$CORE_PORT
 AA_TRUST_PROXY=$CORE_TRUST_PROXY
 AA_DATA_DIR=$DATA_DIR
-AA_VAULT=$DATA_DIR/vault
+AA_VAULT=$VAULT_DIR
 AA_LOG_LEVEL=info
 AA_ADMIN_TOKEN=$ADMIN_TOKEN
-PLAYWRIGHT_BROWSERS_PATH=$CHIEF_BROWSERS_DIR
 ENV
     )
-    chown root:"$SERVICE_USER" "$ENV_FILE"
-    chmod 640 "$ENV_FILE"
+    chown root:root "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
   fi
 else
   if [ "$DRY_RUN" = 0 ]; then
-    grep -q '^AA_VAULT=' "$ENV_FILE" || printf 'AA_VAULT=%s\n' "$DATA_DIR/vault" >> "$ENV_FILE"
-    upsert_env "$ENV_FILE" "PLAYWRIGHT_BROWSERS_PATH" "$CHIEF_BROWSERS_DIR"
+    EXISTING_VAULT=$(read_env_val "$ENV_FILE" "AA_VAULT")
+    if [ -z "$EXISTING_VAULT" ]; then
+      upsert_env "$ENV_FILE" "AA_VAULT" "$VAULT_DIR"
+    elif [ "$EXISTING_VAULT" = "$DATA_DIR/vault" ] && [ "$VAULT_DIR" != "$DATA_DIR/vault" ]; then
+      # Migrate legacy nested $DATA_DIR/vault -> sibling $VAULT_DIR so Core DB/attachments stay isolated in 0700 $DATA_DIR.
+      say "migrating Vault directory from $DATA_DIR/vault to isolated $VAULT_DIR..."
+      svc_stop anywhereai-chief || true
+      svc_stop anywhereai-core || true
+      install -d -m 2770 "$VAULT_DIR"
+      if [ -d "$DATA_DIR/vault" ]; then
+        cp -a "$DATA_DIR/vault"/. "$VAULT_DIR"/ 2>/dev/null || true
+        rm -rf "$DATA_DIR/vault"
+      fi
+      upsert_env "$ENV_FILE" "AA_VAULT" "$VAULT_DIR"
+      [ -f "$STATE_DIR/chief.env" ] && upsert_env "$STATE_DIR/chief.env" "AA_VAULT" "$VAULT_DIR"
+    else
+      VAULT_DIR="$EXISTING_VAULT"
+    fi
+    # Remove legacy Chief-only key from core.env if present.
+    if grep -q '^PLAYWRIGHT_BROWSERS_PATH=' "$ENV_FILE" 2>/dev/null; then
+      local_tmp="${ENV_FILE}.tmp.$$"
+      ( umask 077; grep -v '^PLAYWRIGHT_BROWSERS_PATH=' "$ENV_FILE" > "$local_tmp" || true )
+      chmod 600 "$local_tmp"
+      chown root:root "$local_tmp" 2>/dev/null || true
+      mv "$local_tmp" "$ENV_FILE"
+    fi
     if [ "$PORT_EXPLICIT" = 1 ]; then
       upsert_env "$ENV_FILE" "AA_PORT" "$CORE_PORT"
     else
@@ -1431,9 +1526,30 @@ else
       EXISTING_HOST=$(read_env_val "$ENV_FILE" "AA_HOST")
       [ -n "$EXISTING_HOST" ] && CORE_HOST="$EXISTING_HOST"
       if [ "$CORE_HOST" = "127.0.0.1" ]; then
-        grep -q '^AA_TRUST_PROXY=' "$ENV_FILE" || printf 'AA_TRUST_PROXY=true\n' >> "$ENV_FILE"
+        grep -q '^AA_TRUST_PROXY=' "$ENV_FILE" || ( umask 077; printf 'AA_TRUST_PROXY=true\n' >> "$ENV_FILE" )
       fi
     fi
+    chown root:root "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+  fi
+fi
+
+# Enforce post-migration isolation between Core private DATA_DIR and shared VAULT_DIR.
+VAULT_INSIDE_DATA=0
+case "$VAULT_DIR" in
+  "$DATA_DIR"/*) VAULT_INSIDE_DATA=1 ;;
+esac
+if [ "$DRY_RUN" = 0 ]; then
+  install -d -m 2770 "$VAULT_DIR"
+  chown -R "$SERVICE_USER:$VAULT_GROUP" "$VAULT_DIR"
+  find "$VAULT_DIR" -type d -exec chmod 2770 {} + 2>/dev/null || true
+  find "$VAULT_DIR" -type f -exec chmod 660 {} + 2>/dev/null || true
+  if [ "$VAULT_INSIDE_DATA" = 0 ]; then
+    chown "$SERVICE_USER:$SERVICE_USER" "$DATA_DIR"
+    chmod 700 "$DATA_DIR"
+  else
+    chown "$SERVICE_USER:$VAULT_GROUP" "$DATA_DIR"
+    chmod 710 "$DATA_DIR"
   fi
 fi
 
@@ -1453,16 +1569,20 @@ Wants=network-online.target
 Type=simple
 User=$SERVICE_USER
 Group=$SERVICE_USER
+SupplementaryGroups=$VAULT_GROUP
 WorkingDirectory=$ROOT/current
 EnvironmentFile=$ENV_FILE
 ExecStart=$NODE_BIN packages/core/dist/main.js
 Restart=on-failure
 RestartSec=3
-UMask=0007
+UMask=0077
 NoNewPrivileges=true
+CapabilityBoundingSet=
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=$DATA_DIR
+ProtectHome=true
+ReadWritePaths=$DATA_DIR $VAULT_DIR
+InaccessiblePaths=-$STATE_DIR -$CHIEF_HOME -$ROOT/acme
 KillMode=control-group
 TimeoutStopSec=20
 
@@ -1503,7 +1623,12 @@ ADMIN_TOKEN=""
 if [ "$DRY_RUN" = 0 ]; then
   ADMIN_TOKEN=$(read_env_val "$ENV_FILE" "AA_ADMIN_TOKEN")
 fi
-api() { curl -fsS --noproxy '*' -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' "$@"; }
+api() {
+  local esc_tok=${ADMIN_TOKEN//\\/\\\\}
+  esc_tok=${esc_tok//\"/\\\"}
+  printf 'header = "authorization: Bearer %s"\n' "$esc_tok" \
+    | curl -fsS --noproxy '*' -K - -H 'content-type: application/json' "$@"
+}
 
 # ── 6. Unified Chief (Super Agent) automatic provisioning & mandatory health gate ────────────────────────────
 CHIEF_INSTALLED=false
@@ -1526,11 +1651,12 @@ if [ -n "$CHIEF_BUNDLE" ]; then
     T=$(mktemp); fetch_bundle "$CHIEF_BUNDLE" "$T"; run tar -xzf "$T" -C "$CHIEF_DIR"; rm -f "$T"
   fi
   if [ "$DRY_RUN" = 0 ]; then
-    chown -R "$CHIEF_USER:$SERVICE_USER" "$CHIEF_DIR" 2>/dev/null || true
+    chown -R root:root "$CHIEF_DIR" 2>/dev/null || true
+    chmod -R a+rX,go-w "$CHIEF_DIR" 2>/dev/null || true
     run_chief_preflight "$CHIEF_DIR"
   fi
   run ln -sfn "$CHIEF_DIR" "$ROOT/chief/current"
-  [ "$DRY_RUN" = 1 ] || chown -R "$CHIEF_USER:$SERVICE_USER" "$ROOT/chief" 2>/dev/null || true
+  [ "$DRY_RUN" = 1 ] || chown -R root:root "$ROOT/chief" 2>/dev/null || true
   CHIEF_WORKDIR="$ROOT/chief/current"
   CHIEF_ENTRYPOINT="runtime/device.mjs"
 elif [ "$DRY_RUN" = 1 ] || [ -f "$CORE_DIR/packages/agents/runtime/device.mjs" ]; then
@@ -1565,23 +1691,40 @@ provision_chief_device_token() {
   pair_json=$(curl -fsS --noproxy '*' -X POST "http://127.0.0.1:${CORE_PORT}/api/v1/pair" \
     -H 'content-type: application/json' \
     -d "{\"protocolVersions\":[\"1.0\"],\"pairingCode\":\"$pair_code\",\"device\":{\"id\":\"server-chief-device\",\"name\":\"AnywhereAI Super Agent\",\"platform\":\"linux\",\"os\":{\"name\":\"linux\"},\"app\":{\"name\":\"AnywhereAI Chief\",\"version\":\"0.1.0\"}},\"client\":{\"kind\":\"node\",\"version\":\"0.1.0\"}}")
-  install -d -m 0700 -o "$CHIEF_USER" -g "$SERVICE_USER" "$CHIEF_HOME/node"
+  install -d -m 0700 -o "$CHIEF_USER" -g "$CHIEF_GROUP" "$CHIEF_HOME/node"
   (
     umask 077
     printf '%s' "$pair_json" | "$NODE_BIN" -e '
       const fs = require("node:fs");
+      const path = require("node:path");
+      const crypto = require("node:crypto");
       const d = JSON.parse(fs.readFileSync(0, "utf8"));
       if (!d.deviceId || !d.deviceToken) process.exit(1);
+      const target = process.argv[2];
+      const dir = path.dirname(target);
+      if (fs.lstatSync(dir).isSymbolicLink()) process.exit(1);
+      try {
+        if (fs.lstatSync(target).isSymbolicLink()) fs.unlinkSync(target);
+      } catch (e) {
+        if (e.code !== "ENOENT") process.exit(1);
+      }
       const out = {
         deviceId: d.deviceId,
         deviceToken: d.deviceToken,
         ...(d.tokenId ? { tokenId: d.tokenId } : {}),
         hubUrl: process.argv[1],
       };
-      fs.writeFileSync(process.argv[2], JSON.stringify(out, null, 2) + "\n", { mode: 0o600 });
+      const tmp = path.join(dir, `.device-token.${crypto.randomBytes(6).toString("hex")}.tmp`);
+      const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify(out, null, 2) + "\n", "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmp, target);
     ' "ws://127.0.0.1:${CORE_PORT}/api/v1/link" "$CHIEF_TOKEN_FILE"
   ) || die "failed to exchange Chief device pairing code into $CHIEF_TOKEN_FILE"
-  chown "$CHIEF_USER:$SERVICE_USER" "$CHIEF_TOKEN_FILE"
+  chown -h "$CHIEF_USER:$CHIEF_GROUP" "$CHIEF_TOKEN_FILE"
   chmod 600 "$CHIEF_TOKEN_FILE"
 }
 
@@ -1603,14 +1746,24 @@ chief_device_token_valid() {
   [ -s "$CHIEF_TOKEN_FILE" ] || return 1
   "$NODE_BIN" -e '
     const fs = require("node:fs");
+    const path = require("node:path");
+    const crypto = require("node:crypto");
     try {
       const f = process.argv[1];
       const wantHub = process.argv[2];
+      if (fs.lstatSync(path.dirname(f)).isSymbolicLink() || fs.lstatSync(f).isSymbolicLink()) process.exit(1);
       const d = JSON.parse(fs.readFileSync(f, "utf8"));
       if (!d || typeof d.deviceId !== "string" || !d.deviceId || typeof d.deviceToken !== "string" || !d.deviceToken) process.exit(1);
       if (d.hubUrl !== wantHub) {
         d.hubUrl = wantHub;
-        fs.writeFileSync(f, JSON.stringify(d, null, 2) + "\n", { mode: 0o600 });
+        const tmp = path.join(path.dirname(f), `.device-token.${crypto.randomBytes(6).toString("hex")}.tmp`);
+        const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+        try {
+          fs.writeFileSync(fd, JSON.stringify(d, null, 2) + "\n", "utf8");
+        } finally {
+          fs.closeSync(fd);
+        }
+        fs.renameSync(tmp, f);
       }
       process.exit(0);
     } catch { process.exit(1); }
@@ -1618,11 +1771,14 @@ chief_device_token_valid() {
 }
 
 chief_agent_token_valid() {
-  local tok http_code
+  local tok http_code esc_tok
   tok=$(read_env_val "$CHIEF_ENV" "ANYWHERE_AGENT_TOKEN")
   [ -n "$tok" ] || return 1
-  http_code=$(curl -sS --noproxy '*' --max-time 5 -o /dev/null -w '%{http_code}' \
-    -H "authorization: Bearer $tok" "http://127.0.0.1:${CORE_PORT}/api/v1/chief/runtime-model" 2>/dev/null || echo "000")
+  esc_tok=${tok//\\/\\\\}
+  esc_tok=${esc_tok//\"/\\\"}
+  http_code=$(printf 'header = "authorization: Bearer %s"\n' "$esc_tok" \
+    | curl -sS --noproxy '*' --max-time 5 -K - -o /dev/null -w '%{http_code}' \
+    "http://127.0.0.1:${CORE_PORT}/api/v1/chief/runtime-model" 2>/dev/null || echo "000")
   [ "$http_code" = "200" ]
 }
 
@@ -1630,7 +1786,7 @@ strip_env_key() {
   local file=$1 key=$2
   if grep -q "^${key}=" "$file" 2>/dev/null; then
     local tmp="${file}.tmp.$$"
-    grep -v "^${key}=" "$file" > "$tmp" || true
+    ( umask 077; grep -v "^${key}=" "$file" > "$tmp" || true )
     preserve_file_mode "$file" "$tmp" 600
     chown --reference="$file" "$tmp" 2>/dev/null || true
     mv "$tmp" "$file"
@@ -1706,24 +1862,25 @@ else
       cat > "$CHIEF_ENV" <<CENV
 ANYWHERE_HUB_URL=http://127.0.0.1:${CORE_PORT}
 AA_HOME=$CHIEF_HOME
-AA_VAULT=$DATA_DIR/vault
+AA_VAULT=$VAULT_DIR
 AA_DSH_ROLE=chief
 AA_DSH_INSTALL_ANCHOR=$CHIEF_WORKDIR/package.json
 PLAYWRIGHT_BROWSERS_PATH=$CHIEF_BROWSERS_DIR
 ANYWHERE_AGENT_TOKEN=$CHIEF_AGENT_TOKEN
 CENV
     )
-    chown "$CHIEF_USER:$SERVICE_USER" "$CHIEF_ENV"
+    chown root:root "$CHIEF_ENV"
     chmod 600 "$CHIEF_ENV"
   else
     upsert_env "$CHIEF_ENV" "ANYWHERE_HUB_URL" "http://127.0.0.1:${CORE_PORT}"
+    upsert_env "$CHIEF_ENV" "AA_VAULT" "$VAULT_DIR"
     upsert_env "$CHIEF_ENV" "AA_DSH_INSTALL_ANCHOR" "$CHIEF_WORKDIR/package.json"
     upsert_env "$CHIEF_ENV" "PLAYWRIGHT_BROWSERS_PATH" "$CHIEF_BROWSERS_DIR"
     if ! chief_device_token_valid; then
       say "Chief device-token.json missing or invalid; provisioning durable Chief device credentials..."
       provision_chief_device_token
     else
-      chown "$CHIEF_USER:$SERVICE_USER" "$CHIEF_TOKEN_FILE" 2>/dev/null || true
+      chown -h "$CHIEF_USER:$CHIEF_GROUP" "$CHIEF_TOKEN_FILE" 2>/dev/null || true
       chmod 600 "$CHIEF_TOKEN_FILE" 2>/dev/null || true
     fi
     # Remove any legacy 1-hour AA_PAIR_CODE left behind by older installers now that durable token is stored.
@@ -1733,6 +1890,8 @@ CENV
       CHIEF_AGENT_TOKEN=$(provision_chief_agent_token)
       upsert_env "$CHIEF_ENV" "ANYWHERE_AGENT_TOKEN" "$CHIEF_AGENT_TOKEN"
     fi
+    chown root:root "$CHIEF_ENV"
+    chmod 600 "$CHIEF_ENV"
   fi
 
   # Seed plain Markdown skills into the server's shared skills directory without overwriting local edits.
@@ -1743,16 +1902,18 @@ CENV
     SKILLS_SEED_DIR="$ROOT/skills"
   fi
   if [ -n "$SKILLS_SEED_DIR" ]; then
-    install -d -m 750 -o "$CHIEF_USER" -g "$SERVICE_USER" "$CHIEF_HOME/skills"
+    install -d -m 700 -o "$CHIEF_USER" -g "$CHIEF_GROUP" "$CHIEF_HOME/skills"
     for skill_src in "$SKILLS_SEED_DIR"/*; do
       [ -e "$skill_src" ] || continue
       skill_name="$(basename "$skill_src")"
       [ -e "$CHIEF_HOME/skills/$skill_name" ] || cp -a "$skill_src" "$CHIEF_HOME/skills/$skill_name"
     done
-    chown -R "$CHIEF_USER:$SERVICE_USER" "$CHIEF_HOME/skills"
+    chown -R "$CHIEF_USER:$CHIEF_GROUP" "$CHIEF_HOME/skills"
   fi
 
   if [ "$SERVICE_MANAGER" = "systemd" ]; then
+    CHIEF_INACCESSIBLE_DATA=""
+    [ "$VAULT_INSIDE_DATA" = 0 ] && CHIEF_INACCESSIBLE_DATA="-$DATA_DIR"
     cat > "$CHIEF_UNIT" <<CUNIT
 [Unit]
 Description=AnywhereAI Super Agent (Chief)
@@ -1762,7 +1923,8 @@ Wants=network-online.target anywhereai-core.service
 [Service]
 Type=simple
 User=$CHIEF_USER
-Group=$SERVICE_USER
+Group=$CHIEF_GROUP
+SupplementaryGroups=$VAULT_GROUP
 WorkingDirectory=$CHIEF_WORKDIR
 EnvironmentFile=$CHIEF_ENV
 ExecStart=$NODE_BIN $CHIEF_ENTRYPOINT
@@ -1771,10 +1933,12 @@ RestartSec=5
 KillMode=control-group
 TimeoutStopSec=25
 NoNewPrivileges=true
+CapabilityBoundingSet=
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=$CHIEF_HOME $DATA_DIR/vault
+ReadWritePaths=$CHIEF_HOME $VAULT_DIR
+InaccessiblePaths=-$STATE_DIR ${CHIEF_INACCESSIBLE_DATA:+$CHIEF_INACCESSIBLE_DATA }-$ROOT/acme -$LOG_DIR
 UMask=0007
 
 [Install]
@@ -1845,7 +2009,7 @@ write_nginx_proxy_snippet() {
     say "DRY: write Nginx reverse-proxy snippet to $NGINX_SNIPPET_PATH (server_name $server_name -> 127.0.0.1:$CORE_PORT)"
     return 0
   fi
-  chmod o+rx "$STATE_DIR" 2>/dev/null || true
+  # Keep STATE_DIR locked to 0700 root:root; nginx master parses config as root.
   local web_section=""
   if [ -d "$ROOT/current/web" ]; then
     chmod o+x "$ROOT" "$ROOT/releases" "$(readlink -f "$ROOT/current")" 2>/dev/null || true
@@ -1974,11 +2138,17 @@ setup_ip_shortlived_https() {
   fi
 
   local acme_webroot="/var/lib/anywhereai/acme-webroot"
-  local cert_dir="$STATE_DIR/certs"
+  # Keep TLS certs outside 0700 root:root STATE_DIR so Caddy can read them without exposing core.env/chief.env.
+  local cert_dir="$ROOT/certs"
   local acme_home="$ROOT/acme"
-  install -d -m 0755 /var/lib/anywhereai "$acme_webroot" "$acme_webroot/.well-known" "$acme_webroot/.well-known/acme-challenge" "$cert_dir" "$acme_home"
+  install -d -m 0755 /var/lib/anywhereai "$acme_webroot" "$acme_webroot/.well-known" "$acme_webroot/.well-known/acme-challenge"
+  install -d -m 0750 "$cert_dir"
+  install -d -m 0700 "$acme_home"
+  chown root:root "$acme_home" 2>/dev/null || true
+  chmod 0700 "$acme_home" 2>/dev/null || true
+  chown root:caddy "$cert_dir" 2>/dev/null || true
+  chmod 0750 "$cert_dir" 2>/dev/null || true
   chmod 0755 /var/lib/anywhereai "$acme_webroot" "$acme_webroot/.well-known" "$acme_webroot/.well-known/acme-challenge" 2>/dev/null || true
-  chmod o+rx "$STATE_DIR" "$cert_dir" 2>/dev/null || true
 
   # Temporary HTTP-only Caddy listener on :80 for ACME HTTP-01 validation
   local temp_site
@@ -2085,7 +2255,11 @@ TMPSITE
     return 1
   fi
 
-  chown root:caddy "$cert_dir/ip.fullchain.pem" "$cert_dir/ip.key.pem" 2>/dev/null || true
+  chown root:root "$acme_home" 2>/dev/null || true
+  chmod 0700 "$acme_home" 2>/dev/null || true
+  chmod -R go-rwx "$acme_home/config" "$acme_home/certs" 2>/dev/null || true
+  chown root:caddy "$cert_dir" "$cert_dir/ip.fullchain.pem" "$cert_dir/ip.key.pem" 2>/dev/null || true
+  chmod 750 "$cert_dir" 2>/dev/null || true
   chmod 644 "$cert_dir/ip.fullchain.pem"
   chmod 640 "$cert_dir/ip.key.pem"
 
@@ -2374,6 +2548,7 @@ install_code_cli() {
   {
     printf '#!/usr/bin/env bash\n'
     printf 'set -euo pipefail\n'
+    printf 'umask 0077\n'
     printf 'ROOT=%q\n' "$ROOT"
     printf 'ENV_FILE=%q\n' "$ENV_FILE"
     printf 'DEFAULT_NODE_BIN=%q\n' "$NODE_BIN"
@@ -2565,7 +2740,7 @@ function postJson(port, path, body, bearer) {
       code: r.pairingCode,
       deviceName: label,
       platform: "web",
-      appVersion: "0.1.1",
+      appVersion: "0.1.2",
     });
     if (!joined.deviceToken) throw new Error("Server returned empty clientToken");
     out.clientToken = joined.deviceToken;

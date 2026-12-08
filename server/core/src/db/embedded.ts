@@ -27,7 +27,7 @@ function freePort(): Promise<number> {
 /** Boots an embedded PG16 in `dir` (default: a fresh temp dir, removed on stop). Listens on 127.0.0.1 only. */
 export async function startEmbedded(opts: { dir?: string; port?: number; keep?: boolean } = {}): Promise<EmbeddedDb> {
   const dir = opts.dir ?? (await mkdtemp(join(tmpdir(), 'aa-pg-')))
-  await mkdir(dir, { recursive: true })
+  await mkdir(dir, { recursive: true, mode: 0o700 })
   const port = opts.port ?? (await freePort())
   const persistent = opts.keep === true
   const dataDir = join(dir, 'data')

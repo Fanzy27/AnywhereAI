@@ -429,10 +429,13 @@ describe('Inbox Acceptance Cards & Standalone Proposals E2E', () => {
       assert.equal(chiefRev.ok, true, JSON.stringify(chiefRev))
       const chiefAccId = chiefRev.acceptance_id as string
 
-      // 2) Custom Super Agent Bot (via x-anywhere-bot-id header) calls review_request
+      // 2) Custom Super Agent Bot (with its own per-bot token) calls review_request
+      const customOpsProv = await env.http('POST', '/api/v1/chief/custom-bot', { token: chiefToken, body: { agentId: 'bot_custom_ops' } })
+      assert.equal(customOpsProv.status, 200, JSON.stringify(customOpsProv.body))
+      const customOpsToken = customOpsProv.body.token as string
       const customRev = await mcpCall(
         env,
-        chiefToken,
+        customOpsToken,
         'review_request',
         {
           title: '测试环境缓存清理与预热完成',
@@ -440,7 +443,6 @@ describe('Inbox Acceptance Cards & Standalone Proposals E2E', () => {
           criteria: ['缓存命中率恢复正常'],
           result: '已清理完毕，接口响应时间回到 40ms 以内。',
         },
-        { 'x-anywhere-bot-id': 'bot_custom_ops' },
       )
       assert.equal(customRev.ok, true, JSON.stringify(customRev))
       const customAccId = customRev.acceptance_id as string
@@ -1399,7 +1401,9 @@ describe('Inbox Acceptance Cards & Standalone Proposals E2E', () => {
       assert.equal(chiefManagedByPath.details?.reason, 'managed_project_requires_project_dispatch')
 
       // ── 5) Role whitelist strictness: Custom Subordinate Bot, Monitor, Reporter are DENIED ──
-      const subDenied = await mcpCall(env, chiefToken, 'todo_add', { text: '下级 Bot 越权' }, { 'x-anywhere-bot-id': 'bot_sub_nope' })
+      const subNopeProv = await env.http('POST', '/api/v1/chief/custom-bot', { body: { agentId: 'bot_sub_nope' } })
+      assert.equal(subNopeProv.status, 200)
+      const subDenied = await mcpCall(env, subNopeProv.body.token as string, 'todo_add', { text: '下级 Bot 越权' })
       assert.equal(subDenied.ok, false)
       assert.equal(subDenied.code, 'E_FORBIDDEN')
 
@@ -1755,12 +1759,13 @@ describe('Inbox Acceptance Cards & Standalone Proposals E2E', () => {
       assert.equal(botDupTd2.details?.can_update_existing, false, 'Project Bot cannot mutate Chief-owned card directly')
       assert.match(String(botDupTd2.hint), /原发起方|原卡/)
 
+      const subDupProv = await env.http('POST', '/api/v1/chief/custom-bot', { body: { agentId: 'bot_sub_dup' } })
+      assert.equal(subDupProv.status, 200)
       const subDupTd2 = await mcpCall(
         env,
-        chiefTok,
+        subDupProv.body.token as string,
         'review_request',
         { title: '下级 Bot 重复发 td2 验收卡', result: '不应生成第二张卡', todo: td2, request_id: 'oc-sub-dup-td2' },
-        { 'x-anywhere-bot-id': 'bot_sub_dup' },
       )
       assert.equal(subDupTd2.ok, false, JSON.stringify(subDupTd2))
       assert.equal(subDupTd2.code, 'E_CONFLICT')

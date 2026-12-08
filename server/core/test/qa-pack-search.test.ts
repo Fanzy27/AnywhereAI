@@ -298,7 +298,7 @@ test('4b regression [BUG C3]: Obsidian dry-run preview matches apply target path
   const sealedItem = applied.imported.find((i) => i.sourcePath === 'projects/alpha/_private/vault-secret.md')!
   assert.ok(sealedItem.targetPath.startsWith('sealed/'))
   const devSealed = await env.http('GET', `/api/v1/docs/${sealedItem.targetPath}`, { token: deviceToken })
-  assert.equal(devSealed.status, 403)
+  assert.equal(devSealed.status, 404)
 
   const gSearch = await env.http('GET', '/api/v1/search/global', { query: { q: 'OMEGA_SEALED_LEAK_TOKEN' }, token: clientToken })
   assert.equal(gSearch.status, 200)
@@ -363,10 +363,10 @@ test('4b/5 regression [BUG C4]: agent/device token cannot bypass agent_access=no
   await env.db.query(`UPDATE documents SET agent_access = 'none' WHERE path = 'knowledge/locked-secret'`)
 
   const curRes = await env.http('GET', '/api/v1/docs/knowledge/locked-secret', { token: deviceToken })
-  assert.equal(curRes.status, 403)
+  assert.equal(curRes.status, 404)
 
   const revRes = await env.http('GET', '/api/v1/docs/knowledge/locked-secret?revision=1', { token: deviceToken })
-  assert.equal(revRes.status, 403, `device token bypassed agent_access=none via ?revision=1: ${JSON.stringify(revRes.body)}`)
+  assert.equal(revRes.status, 404, `device token bypassed agent_access=none via ?revision=1: ${JSON.stringify(revRes.body)}`)
 
   // Human client token CAN still read revision 1
   const humRev = await env.http('GET', '/api/v1/docs/knowledge/locked-secret?revision=1', { token: clientToken })

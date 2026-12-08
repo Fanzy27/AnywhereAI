@@ -409,7 +409,7 @@ export class ExtractionWorker {
     const monitorBot = await resolveMonitorBot(this.d.db, this.d.hub, this.d.cfg).catch(() => null)
     let monitorMemory = ''
     if (monitorBot?.agentId) {
-      const mRow = (await this.d.db.query<{ body: string }>(`SELECT body FROM documents WHERE path=$1`, [botMemoryPath(monitorBot.agentId)]).catch(() => ({ rows: [] as { body: string }[] }))).rows[0]
+      const mRow = (await this.d.db.query<{ body: string }>(`SELECT body FROM documents WHERE path=$1 AND agent_access <> 'none' AND lower(path) <> 'sealed' AND lower(path) NOT LIKE 'sealed/%'`, [botMemoryPath(monitorBot.agentId)]).catch(() => ({ rows: [] as { body: string }[] }))).rows[0]
       monitorMemory = extractBotMemoryText(mRow?.body, 600)
     }
     const worker = o.workerSession

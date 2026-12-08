@@ -1,9 +1,10 @@
 // Observe successful native filesystem tools; no model-facing document tools.
 // DSH read presentation metadata is the evidence that the complete guide was
 // actually returned. Other Markdown writes use normal file tools and fs scan.
-import {readFile,realpath,lstat,chmod,writeFile,rename,unlink} from 'node:fs/promises'
+import {readFile,realpath,lstat,chmod,writeFile,rename,unlink,mkdir} from 'node:fs/promises'
 import {createHash,randomUUID} from 'node:crypto'
 import {resolve,relative,isAbsolute,sep,dirname,join} from 'node:path'
+import {canonicalPath} from './path-guard.mjs'
 const isHtmlPath = p => /\.html?$/i.test(p)
 const isImageAssetPath = p => /\.(?:png|jpe?g|webp|gif|avif|bmp|ico|svg)$/i.test(p)
 export function createVaultObserver({root,sessionOf,observe,notice}) {
@@ -54,11 +55,13 @@ const PATCH_WRITE_TOOLS=new Set(['edit','apply_patch','edit_file','multi_edit','
 const OBSERVED_TOOLS=new Set([...READ_TOOLS,...WHOLE_WRITE_TOOLS,...PATCH_WRITE_TOOLS])
 const isViewOnlyEditor=exec=>exec?.name==='str_replace_editor'&&(exec?.arguments?.command??exec?.args?.command)==='view'
 const extractArgPaths=exec=>{
- const args=exec?.arguments??exec?.args
+ const args=exec?.arguments??exec?.args??exec?.input
  if(!args||typeof args!=='object')return []
  const cwd=typeof args.cwd==='string'&&args.cwd?args.cwd:process.cwd()
  if(exec?.name==='apply_patch'){
-  return [...String(args.input??'').matchAll(/^\*\*\* (?:Add|Update) File: (.+)$/gm)].map(m=>resolve(cwd,m[1].trim()))
+  const src=typeof args.input==='string'?args.input:(typeof args.patch==='string'?args.patch:'')
+  return [...src.matchAll(/^\*\*\*\s+(?:Add|Update|Delete)\s+File:\s*(.+)$|^\*\*\*\s+Move to:\s*(.+)$/gm)]
+    .map(m=>resolve(cwd,(m[1]??m[2]??'').trim()))
  }
  const out=[]
  for(const k of ['file_path','filePath','path','target_file','TargetFile','filename']){
@@ -75,6 +78,7 @@ const extractArgPaths=exec=>{
  return [...new Set(out)]
 }
 const atomicWriteVaultFile=async(file,text)=>{
+ await mkdir(dirname(file),{recursive:true,mode:0o770}).catch(()=>{})
  const tmp=join(dirname(file),'.aa-'+randomUUID())
  try{await writeFile(tmp,text,{mode:0o660,flag:'wx'});await chmod(tmp,0o660).catch(()=>{});await rename(tmp,file)}
  finally{await unlink(tmp).catch(()=>{})}
@@ -120,7 +124,8 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
   if(preSnapshots.size>256){const first=preSnapshots.keys().next().value;if(first!==undefined)preSnapshots.delete(first)}
  }
 
- // Capture pre-edit disk content as a fallback base for tools that do not return `result.value.before`.
+ // Capture pre-edit disk state (both existing files and non-existent creation targets inside Vault)
+ // so rejected or unattributed Vault mutations can be rolled back cleanly on disk.
  ctx.on('tools/pre-execute',async(exec,next)=>{
   try{
    const name=exec?.name
@@ -132,14 +137,20 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
       const snap=new Map()
       for(const candidate of extractArgPaths(exec)){
        try{
-        const canonicalFile=await realpath(candidate)
+        const canonicalFile=canonicalPath(candidate)
         const docPath=vaultDocPath(canonicalRoot,canonicalFile)
         if(!docPath)continue
-        const st=await lstat(canonicalFile)
-        if(st.isSymbolicLink()||!st.isFile()||st.size>1000000)continue
-        const body=await readFile(canonicalFile,'utf8')
-        snap.set(canonicalFile,{body,hash:sha256(body)})
-       }catch{/* new file or outside vault */}
+        try{
+         const st=await lstat(canonicalFile)
+         if(st.isSymbolicLink()||!st.isFile()||st.size>1000000)continue
+         const body=await readFile(canonicalFile,'utf8')
+         snap.set(canonicalFile,{existed:true,docPath,body,hash:sha256(body)})
+        }catch(err){
+         if(err&&err.code==='ENOENT'){
+          snap.set(canonicalFile,{existed:false,docPath})
+         }
+        }
+       }catch{/* outside vault */}
       }
       if(snap.size>0)setPreSnapshot(key,snap)
      }
@@ -149,6 +160,16 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
   return next()
  })
 
+ const rollbackVaultFile=async(file,prevBody,existed)=>{
+  try{
+   if(existed===true&&typeof prevBody==='string'){
+    await atomicWriteVaultFile(file,prevBody)
+   }else if(existed===false){
+    await unlink(file).catch(()=>{})
+   }
+  }catch{/* best-effort rollback */}
+ }
+
  const inspectTool=async(exec,result,preSnapMap)=>{
   if(typeof exec.agent?.id!=='string'||(result?.isError&&exec.name!=='apply_patch'))return null
   const isRead=READ_TOOLS.has(exec.name)||isViewOnlyEditor(exec)
@@ -157,10 +178,10 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
   if(!isRead&&!isWholeWrite&&!isPatchWrite)return null
   const value=result?.value
   const targets=exec.name==='apply_patch'
-    ?(value?.operations??[]).flatMap(op=>(op.changes??[]).filter(c=>c.after!==null).map(c=>({
+    ?(value?.operations??[]).flatMap(op=>(op.changes??[]).map(c=>({
        file:c.path,
        before:typeof c.before==='string'?c.before:undefined,
-       after:typeof c.after==='string'?c.after:undefined,
+       after:c.after===null?null:(typeof c.after==='string'?c.after:undefined),
      })))
     :(()=>{
        const primary=typeof value?.path==='string'?[value.path]:extractArgPaths(exec)
@@ -170,21 +191,28 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
          after:typeof value?.after==='string'?value.after:undefined,
        }))
      })()
-  const readHits=[],writeHits=[],truncatedHints=[],seenCanonical=new Set()
+  const readHits=[],writeHits=[],deleteHits=[],truncatedHints=[],seenCanonical=new Set()
   for(const target of targets){
     const file=target?.file
     if(typeof file!=='string')continue
-    let canonicalRoot,canonicalFile
-    try{canonicalRoot=await realpath(root);canonicalFile=await realpath(file)}catch{continue}
+    let canonicalRoot
+    try{canonicalRoot=await realpath(root)}catch{continue}
+    const canonicalFile=target.after===null?canonicalPath(file):(await realpath(file).catch(()=>canonicalPath(file)))
     if(seenCanonical.has(canonicalFile))continue
     seenCanonical.add(canonicalFile)
     const path=vaultDocPath(canonicalRoot,canonicalFile)
     if(!path){
-      if(!isRead&&vaultAssetRelPath(canonicalRoot,canonicalFile)){
+      if(!isRead&&target.after!==null&&vaultAssetRelPath(canonicalRoot,canonicalFile)){
         let directory=canonicalRoot
         for(const part of relative(canonicalRoot,dirname(canonicalFile)).split(sep).filter(Boolean)){directory=join(directory,part);await chmod(directory,0o2770).catch(()=>{})}
         await chmod(canonicalFile,0o660).catch(()=>{})
       }
+      continue
+    }
+    if(target.after===null){
+      const preSnap=preSnapMap?.get(canonicalFile)
+      const prevBody=typeof target.before==='string'?target.before:(preSnap?.existed?preSnap.body:undefined)
+      deleteHits.push({path,file:canonicalFile,prevBody})
       continue
     }
     let st
@@ -223,7 +251,8 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
       const body=typeof target.after==='string'?target.after:await readFile(file,'utf8')
       const seen=lastSeen.get(exec.agent.id+'\0'+path)
       const beforeSnap=typeof target.before==='string'?{body:target.before,hash:sha256(target.before)}:undefined
-      const preSnap=preSnapMap?.get(canonicalFile)
+      const rawPre=preSnapMap?.get(canonicalFile)
+      const preSnap=rawPre?.existed&&typeof rawPre.body==='string'?{body:rawPre.body,hash:rawPre.hash}:undefined
       // Whole-file `write` is composed from what the agent last saw in this session (avoiding clobbering concurrent DB
       // writes that landed on disk after `read`); targeted `edit`/`apply_patch` diffs apply onto the file's `before`.
       const base=isWholeWrite?(seen??beforeSnap??preSnap):(beforeSnap??preSnap??seen)
@@ -231,14 +260,16 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
         path,
         file:canonicalFile,
         body,
+        existed:rawPre?rawPre.existed:(beforeSnap!==undefined),
+        rollbackBody:rawPre?.existed?rawPre.body:beforeSnap?.body,
         ...(base?{base_body:base.body,base_body_hash:base.hash}:{}),
       })
     }
   }
-  return {readHits,writeHits,truncatedHints}
+  return {readHits,writeHits,deleteHits,truncatedHints}
  }
 
- const stripWriteMeta=writes=>writes.map(({file:_file,...rest})=>rest)
+ const stripWriteMeta=writes=>writes.map(({file:_file,existed:_existed,rollbackBody:_rollbackBody,...rest})=>rest)
 
  const recordShell=async(exec,result)=>{
   if(typeof exec.agent?.id!=='string'||result?.isError)return
@@ -279,9 +310,29 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
   const preSnapMap=key?preSnapshots.get(key):undefined
   if(key)preSnapshots.delete(key)
   let inspected
-  try{inspected=await inspectTool(exec,result,preSnapMap)}catch{return next()}
+  try{inspected=await inspectTool(exec,result,preSnapMap)}catch{
+    if(preSnapMap&&preSnapMap.size>0){
+      for(const [file,snap] of preSnapMap.entries()){
+        await rollbackVaultFile(file,snap.body,snap.existed)
+      }
+      markHandled(key)
+      return {kind:'block',feedback:[{type:'text',text:'[Anywhere 文档校验失败] 无法完成 Vault 写入检查，已回滚本地修改。'}],info:{name:'VaultValidationError',code:'E_VAULT_OBSERVE',paths:[...preSnapMap.values()].map(s=>s.docPath)}}
+    }
+    return next()
+  }
   if(!inspected)return next()
-  if(inspected.readHits.length>0||inspected.writeHits.length>0||inspected.truncatedHints.length>0)markHandled(key)
+  if(inspected.readHits.length>0||inspected.writeHits.length>0||inspected.deleteHits.length>0||inspected.truncatedHints.length>0)markHandled(key)
+
+  if(inspected.deleteHits.length>0){
+    for(const hit of inspected.deleteHits){
+      if(typeof hit.prevBody==='string')await rollbackVaultFile(hit.file,hit.prevBody,true)
+    }
+    for(const hit of inspected.writeHits){
+      await rollbackVaultFile(hit.file,hit.rollbackBody,hit.existed)
+    }
+    const delPaths=inspected.deleteHits.map(d=>d.path)
+    return {kind:'block',feedback:[{type:'text',text:`[Anywhere 文档校验未通过] Agent 禁止删除 Vault 文档（${delPaths.join('、')}），已恢复原文件。`}],info:{name:'VaultValidationError',code:'E_AGENT_DELETE',paths:delPaths}}
+  }
 
   const extraContexts=[...inspected.truncatedHints]
   if(inspected.readHits.length>0){
@@ -296,11 +347,17 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
         ok:false,
         code:'E_VAULT_SYNC',
         paths:inspected.writeHits.map(w=>w.path),
-        feedback:'[Anywhere 文档同步失败] 本次 Vault 文档写入未能确认同步到文档库，请重试。',
+        feedback:'[Anywhere 文档同步失败] 本次 Vault 文档写入未能确认同步到文档库，已回滚本地磁盘修改，请重试。',
       }))
-      if(obs&&obs.ok===false){
-        const text=typeof obs.feedback==='string'&&obs.feedback?obs.feedback:'[Anywhere 文档校验未通过] 本次 Vault 文档写入未生效，请先重新读取最新版本并重试。'
-        return {kind:'block',feedback:[{type:'text',text}],info:{name:'VaultValidationError',code:obs.code||'E_DOC_INVALID',paths:obs.paths||[]}}
+      if(!obs||obs.ok===false||obs.unclaimed===true){
+        const failedSet=Array.isArray(obs?.paths)&&obs.paths.length>0?new Set(obs.paths):null
+        for(const hit of inspected.writeHits){
+          if(!failedSet||failedSet.has(hit.path)){
+            await rollbackVaultFile(hit.file,hit.rollbackBody,hit.existed)
+          }
+        }
+        const text=typeof obs?.feedback==='string'&&obs.feedback?obs.feedback:'[Anywhere 文档校验未通过] 本次 Vault 文档写入未生效，已回滚磁盘修改，请先重新读取最新版本并重试。'
+        return {kind:'block',feedback:[{type:'text',text}],info:{name:'VaultValidationError',code:obs?.code||'E_DOC_INVALID',paths:obs?.paths||inspected.writeHits.map(w=>w.path)}}
       }
       for(const hit of inspected.writeHits){
         const mergedBody=obs?.mergedBodies&&typeof obs.mergedBodies[hit.path]==='string'?obs.mergedBodies[hit.path]:undefined

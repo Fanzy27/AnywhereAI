@@ -35,7 +35,18 @@ export class HostChannel {
         onMessage(wrapped)
         for (const listener of this.listeners) listener(wrapped)
         if (!claimed) {
-          this.send({ type: 'vault-observation-result', requestId: message.requestId, ok: true, unclaimed: true })
+          const hasWrites = Array.isArray(message.writes) && message.writes.length > 0
+          this.send({
+            type: 'vault-observation-result',
+            requestId: message.requestId,
+            ok: !hasWrites,
+            unclaimed: true,
+            ...(hasWrites ? {
+              code: 'E_UNCLAIMED_OBSERVATION',
+              paths: message.writes.map(w => w?.path).filter(p => typeof p === 'string'),
+              feedback: '[Anywhere 文档同步失败] 当前会话未完成归属绑定，Vault 写入已被拦截并回滚。',
+            } : {}),
+          })
         }
         return
       }

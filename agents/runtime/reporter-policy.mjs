@@ -3,8 +3,6 @@
 // read tools, and may ONLY write Markdown files inside the local Vault directory (no shell/exec/browser/subagent, no
 // writes outside Vault). Enforced via `policy-core.mjs` + Vault realpath write validation.
 // Keep `REPORTER_MCP_TOOLS` in sync with core's `REPORTER_BOT_TOOLS` (`server/core/src/reports/runner.ts`).
-import { realpathSync } from 'node:fs'
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import {
   NATIVE_FILE_TOOLS,
   NATIVE_READ_TOOLS,
@@ -14,6 +12,13 @@ import {
   registerSessionLlmToolFilter,
   syncContractSection,
 } from './policy-core.mjs'
+import {
+  checkSensitiveHostPath,
+  extractNativeToolPaths,
+  resolveCandidatePath,
+  validateBotVaultWriteScope,
+  vaultRelativePosix,
+} from './path-guard.mjs'
 
 export const REPORTER_MCP_TOOL = 'mcp__anywhere__report_deliver'
 
@@ -50,106 +55,69 @@ export function isReporterToolAllowed(name) {
   return false
 }
 
-/** Resolve canonical real path even when the target file (or nested new folders) does not exist yet. */
-function canonicalPath(p) {
-  const abs = resolve(p)
-  let cur = abs
-  const suffix = []
-  for (;;) {
-    try {
-      const real = realpathSync(cur)
-      return suffix.length === 0 ? real : resolve(real, ...suffix.reverse())
-    } catch {
-      const parent = dirname(cur)
-      if (parent === cur) return abs
-      suffix.push(cur.slice(parent.length).replace(/^[\\/]+/, ''))
-      cur = parent
-    }
-  }
-}
-
-/** Return true iff `candidate` resolves strictly inside (or equal to) `vaultRoot`. */
+/** Return true iff `candidate` resolves strictly inside `vaultRoot` (never `vaultRoot` itself, `sealed/`, or dotfiles). */
 export function isPathInsideVault(candidate, vaultRoot, baseDir) {
   if (typeof vaultRoot !== 'string' || vaultRoot.trim() === '') return false
   if (typeof candidate !== 'string' || candidate.trim() === '') return false
-  const realVault = canonicalPath(vaultRoot)
-  const resolvedCandidate = isAbsolute(candidate) ? resolve(candidate) : resolve(baseDir || realVault, candidate)
-  const realCandidate = canonicalPath(resolvedCandidate)
-  if (realCandidate === realVault) return true
-  const rel = relative(realVault, realCandidate)
-  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel) && realCandidate.startsWith(realVault + sep)
+  const resolved = resolveCandidatePath(candidate, baseDir || vaultRoot)
+  if (!resolved) return false
+  const relPosix = vaultRelativePosix(resolved, vaultRoot)
+  if (relPosix === null || relPosix === '') return false
+  const hostCheck = checkSensitiveHostPath(resolved, { mode: 'read', vaultRoot })
+  return hostCheck.ok
 }
 
 /** Extract all file paths targeted by a native write/edit/apply_patch tool invocation. */
 export function extractWriteTargetPaths(toolName, rawArgs) {
-  const paths = []
-  if (rawArgs === null || rawArgs === undefined) return paths
-  let args = rawArgs
-  if (typeof args === 'string') {
-    if (toolName === 'apply_patch') {
-      return extractApplyPatchPaths(args)
-    }
-    try { args = JSON.parse(args) } catch { return paths }
-  }
-  if (typeof args !== 'object' || Array.isArray(args)) return paths
-
-  for (const key of ['path', 'file_path', 'filePath', 'target_file', 'targetFile', 'filename', 'file', 'TargetFile', 'Path']) {
-    if (typeof args[key] === 'string' && args[key].trim() !== '') paths.push(args[key].trim())
-  }
-  if (typeof args.patch === 'string') paths.push(...extractApplyPatchPaths(args.patch))
-  if (typeof args.input === 'string' && toolName === 'apply_patch') paths.push(...extractApplyPatchPaths(args.input))
-  if (Array.isArray(args.edits)) {
-    for (const e of args.edits) {
-      if (e && typeof e === 'object') {
-        for (const key of ['path', 'file_path', 'filePath']) {
-          if (typeof e[key] === 'string' && e[key].trim() !== '') paths.push(e[key].trim())
-        }
-      }
-    }
-  }
-  return [...new Set(paths)]
+  return extractNativeToolPaths(toolName, rawArgs, 'write')
 }
 
-function extractApplyPatchPaths(patchText) {
-  const out = []
-  const re = /^\*\*\*\s+(?:Add|Update|Delete)\s+File:\s*(.+)$|^\*\*\*\s+Move to:\s*(.+)$/gm
-  let m
-  while ((m = re.exec(patchText)) !== null) {
-    const p = (m[1] ?? m[2] ?? '').trim()
-    if (p !== '') out.push(p)
-  }
-  return out
-}
-
-/** Validate that a native write tool invocation targets at least one path and every path stays inside `vault`. */
-export function validateVaultWriteCall(toolName, rawArgs, vaultRoot, baseDir) {
+/**
+ * Validate that a native write tool invocation targets at least one path and every path stays within the
+ * reporter bot's allowed Vault scope (`journal/**` and own `bots/<self>/**`, `.md` only).
+ */
+export function validateVaultWriteCall(toolName, rawArgs, vaultRoot, baseDir, opts = {}) {
   if (typeof vaultRoot !== 'string' || vaultRoot.trim() === '') return { ok: false, reason: REPORTER_VAULT_ONLY_REASON }
   const targets = extractWriteTargetPaths(toolName, rawArgs)
   if (targets.length === 0) return { ok: false, reason: REPORTER_VAULT_ONLY_REASON }
+  const botId = typeof opts?.botId === 'string' && opts.botId.trim() !== '' ? opts.botId.trim() : null
   for (const target of targets) {
-    if (!isPathInsideVault(target, vaultRoot, baseDir)) {
+    const resolved = resolveCandidatePath(target, baseDir || vaultRoot)
+    if (!resolved) return { ok: false, reason: `${REPORTER_VAULT_ONLY_REASON}（拦截路径：${target}）` }
+    const hostCheck = checkSensitiveHostPath(resolved, { mode: 'write', vaultRoot })
+    if (!hostCheck.ok) return { ok: false, reason: hostCheck.reason }
+    const relPosix = vaultRelativePosix(resolved, vaultRoot)
+    if (relPosix === null || relPosix === '') {
       return { ok: false, reason: `${REPORTER_VAULT_ONLY_REASON}（拦截路径：${target}）` }
     }
+    const scope = validateBotVaultWriteScope({ relPosix, role: 'reporter', botId })
+    if (!scope.ok) return { ok: false, reason: scope.reason }
   }
   return { ok: true, targets }
 }
 
-const guardedAgents = new WeakSet()
+const guardedAgents = new WeakMap()
 
 /**
- * Lock one reporter bot agent scope to native read + Vault-only write + its granted `mcp__anywhere__*` tools.
+ * Lock one reporter bot agent scope to Vault-only native read + scoped Vault write + its granted `mcp__anywhere__*` tools.
  * Idempotent per agent instance so repeated `open`/`bind`/`refresh` passes never stack listeners or prompt sections.
  */
-export function enforceReporterPolicy({ agent, rootTools, setSandboxMode, vault, contractText } = {}) {
+export function enforceReporterPolicy({ agent, rootTools, setSandboxMode, vault, botId = null, contractText } = {}) {
   if (!agent || !agent.ctx) {
     return { alreadyApplied: false, allowedGlobal: [], deniedGlobal: [], sandboxConfigured: false, guarded: false, promptOverridden: false }
   }
+  const normalizedVault = typeof vault === 'string' && vault.trim() !== '' ? vault.trim() : null
+  const normalizedBotId = typeof botId === 'string' && botId.trim() !== '' ? botId.trim() : (typeof agent.id === 'string' && agent.id.trim() !== '' ? agent.id.trim() : null)
   registerSessionLlmToolFilter(agent, isReporterToolAllowed, 'anywhere: reporter llm tool filter')
-  if (guardedAgents.has(agent)) {
+  const existing = guardedAgents.get(agent)
+  if (existing) {
+    if (normalizedVault) existing.vault = normalizedVault
+    if (normalizedBotId) existing.botId = normalizedBotId
     const promptOverridden = syncContractSection(agent, contractText, 'anywhere: reporter platform contract')
     return { alreadyApplied: true, allowedGlobal: [], deniedGlobal: [], sandboxConfigured: true, guarded: true, promptOverridden }
   }
-  guardedAgents.add(agent)
+  const state = { vault: normalizedVault, botId: normalizedBotId }
+  guardedAgents.set(agent, state)
 
   const { allowedGlobal, deniedGlobal } = attachGlobalToolRestriction(agent, {
     rootTools,
@@ -170,10 +138,20 @@ export function enforceReporterPolicy({ agent, rootTools, setSandboxMode, vault,
       if (!isReporterToolAllowed(name)) {
         return { kind: 'deny', reason: REPORTER_DENY_REASON }
       }
-      if (REPORTER_NATIVE_WRITE_TOOLS.has(name)) {
-        const rawArgs = exec?.input ?? exec?.args ?? exec?.arguments ?? exec?.params
-        const baseDir = exec?.cwd ?? agent?.session?.cwd ?? vault
-        const check = validateVaultWriteCall(name, rawArgs, vault, baseDir)
+      const rawArgs = exec?.input ?? exec?.args ?? exec?.arguments ?? exec?.params
+      const baseDir = exec?.cwd ?? agent?.session?.cwd ?? state.vault ?? process.cwd()
+      if (REPORTER_NATIVE_READ_TOOLS.has(name)) {
+        const targets = extractNativeToolPaths(name, rawArgs, 'read')
+        for (const t of targets) {
+          const resolved = resolveCandidatePath(t, baseDir)
+          const hostCheck = checkSensitiveHostPath(resolved, { mode: 'read', vaultRoot: state.vault })
+          if (!hostCheck.ok) return { kind: 'deny', reason: hostCheck.reason }
+          if (state.vault && vaultRelativePosix(resolved, state.vault) === null) {
+            return { kind: 'deny', reason: `简报Bot 仅允许读取 Vault 文档库内的公开文档，禁止读取越界路径（${t}）。` }
+          }
+        }
+      } else if (REPORTER_NATIVE_WRITE_TOOLS.has(name)) {
+        const check = validateVaultWriteCall(name, rawArgs, state.vault, baseDir, { botId: state.botId })
         if (!check.ok) {
           return { kind: 'deny', reason: check.reason }
         }

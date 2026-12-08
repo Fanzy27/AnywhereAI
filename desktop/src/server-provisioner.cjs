@@ -1882,7 +1882,7 @@ const DIAGNOSE_SCRIPT = [
   "echo AA_CHIEF_NODE_BIN=$CHIEF_EXEC;",
   "NB_STATE=na; if [ -d /opt/anywhereai/current/node_modules/node-addon-require-builtin ]; then if find /opt/anywhereai/current/node_modules/node-addon-require-builtin-linux-* -type f -name \"*.node\" 2>/dev/null | grep -q .; then NB_STATE=1; else NB_STATE=0; fi; fi;",
   "echo AA_CHIEF_NATIVE_BINDING=$NB_STATE;",
-  "echo AA_NGINX_SNIPPET=$(test -f /etc/anywhereai/nginx-anywhereai.conf && echo 1 || echo 0);",
+  "echo AA_NGINX_SNIPPET=$(RUN_PRIV test -f /etc/anywhereai/nginx-anywhereai.conf && echo 1 || echo 0);",
   "echo AA_NGINX_STALE_ACME=$(test -f /etc/nginx/default.d/anywhereai-acme.conf && echo 1 || echo 0);",
   "CHIEF_ST_LINE=$(RUN_PRIV cat /var/lib/anywhereai-chief/node/status.json 2>/dev/null | tr \"\\r\\n\" \"  \" | cut -c1-240 || true);",
   "echo AA_CHIEF_STATUS_JSON=$CHIEF_ST_LINE;",
@@ -2082,7 +2082,7 @@ async function mintServerCode(input, hooks = {}) {
       'const out={ok:true,mode,url,ttlSeconds:ttl};',
       'if(mode==="desktop"||mode==="both"){const r=await post("/api/v1/pairing",{role:"device",scope:"full",ttlSeconds:ttl,label:"agent mint"},tok);out.deviceCode=r.pairingCode;out.deepLink="anywhereai://connect?url="+encodeURIComponent(url)+"&code="+encodeURIComponent(r.pairingCode);}',
       'if(mode==="mobile"||mode==="both"){const r=await post("/api/v1/pairing",{role:"client",scope:"full",ttlSeconds:ttl,label:"agent mint"},tok);out.clientCode=r.pairingCode;}',
-      'if(mode==="token"){const r=await post("/api/v1/pairing",{role:"client",scope:"full",ttlSeconds:300,label:"agent token"},tok);const j=await post("/api/v1/join",{code:r.pairingCode,deviceName:"Agent Client Token",platform:"web",appVersion:"0.1.1"});out.clientToken=j.deviceToken;out.deviceId=j.deviceId||"";delete out.ttlSeconds;}',
+      'if(mode==="token"){const r=await post("/api/v1/pairing",{role:"client",scope:"full",ttlSeconds:300,label:"agent token"},tok);const j=await post("/api/v1/join",{code:r.pairingCode,deviceName:"Agent Client Token",platform:"web",appVersion:"0.1.2"});out.clientToken=j.deviceToken;out.deviceId=j.deviceId||"";delete out.ttlSeconds;}',
       'process.stdout.write(JSON.stringify(out)+"\\n");',
       '})().catch(e=>{console.error(e.message);process.exit(1);});',
     ].join("");

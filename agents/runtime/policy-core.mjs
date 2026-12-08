@@ -10,6 +10,13 @@ import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import { isBuiltinWorkerBotName } from './bot-host.mjs'
+import {
+  checkSensitiveHostPath,
+  extractNativeToolPaths,
+  resolveCandidatePath,
+  validateBotVaultWriteScope,
+  vaultRelativePosix,
+} from './path-guard.mjs'
 
 /** Native DSH read/search tools. */
 export const NATIVE_READ_TOOLS = new Set([
@@ -735,10 +742,11 @@ export function syncContractSection(agent, contractText, label = 'anywhere: plat
 
 const chiefStates = new WeakMap()
 
-export function enforceChiefPolicy({ agent, rootTools, contractText, isUserMcpTool, browserPlugin, isBuiltinWorkerTarget, isManagedProjectBotTarget, now = Date.now } = {}) {
+export function enforceChiefPolicy({ agent, rootTools, vault = null, contractText, isUserMcpTool, browserPlugin, isBuiltinWorkerTarget, isManagedProjectBotTarget, now = Date.now } = {}) {
   if (!agent || !agent.ctx) {
     return { alreadyApplied: false, updated: false, allowedGlobal: [], deniedGlobal: [], guarded: false, promptOverridden: false, promptFiltered: false }
   }
+  const normalizedVault = typeof vault === 'string' && vault.trim() !== '' ? vault.trim() : null
   const existing = chiefStates.get(agent)
   if (existing) {
     const nextUserMcp = typeof isUserMcpTool === 'function' ? isUserMcpTool : existing.isUserMcpTool
@@ -746,6 +754,7 @@ export function enforceChiefPolicy({ agent, rootTools, contractText, isUserMcpTo
     const nextWorkerTarget = typeof isBuiltinWorkerTarget === 'function' ? isBuiltinWorkerTarget : existing.isBuiltinWorkerTarget
     const nextProjectBotTarget = typeof isManagedProjectBotTarget === 'function' ? isManagedProjectBotTarget : existing.isManagedProjectBotTarget
     const mcpChanged = nextUserMcp !== existing.isUserMcpTool || nextBrowser !== existing.browserPlugin
+    if (normalizedVault) existing.vault = normalizedVault
     existing.isUserMcpTool = nextUserMcp
     existing.browserPlugin = nextBrowser
     existing.isBuiltinWorkerTarget = nextWorkerTarget
@@ -758,6 +767,7 @@ export function enforceChiefPolicy({ agent, rootTools, contractText, isUserMcpTo
   }
 
   const state = {
+    vault: normalizedVault,
     isUserMcpTool: typeof isUserMcpTool === 'function' ? isUserMcpTool : undefined,
     browserPlugin,
     isBuiltinWorkerTarget: typeof isBuiltinWorkerTarget === 'function' ? isBuiltinWorkerTarget : undefined,
@@ -788,10 +798,29 @@ export function enforceChiefPolicy({ agent, rootTools, contractText, isUserMcpTo
   let guarded = false
   if (typeof agent.ctx.on === 'function') {
     agent.ctx.on('tools/pre-execute', async (exec, next) => {
-      if (!state.checkToolAllowed(exec?.name)) {
+      const name = exec?.name
+      if (!state.checkToolAllowed(name)) {
         return { kind: 'deny', reason: CHIEF_DENY_REASON }
       }
-      if (exec?.name === 'message_bot') {
+      if (NATIVE_READ_TOOLS.has(name) || NATIVE_WRITE_TOOLS.has(name)) {
+        const mode = NATIVE_WRITE_TOOLS.has(name) ? 'write' : 'read'
+        const rawArgs = exec?.input ?? exec?.args ?? exec?.arguments ?? exec?.params
+        const baseDir = exec?.cwd ?? agent?.session?.cwd ?? state.vault ?? process.cwd()
+        const targets = extractNativeToolPaths(name, rawArgs, mode)
+        for (const t of targets) {
+          const resolved = resolveCandidatePath(t, baseDir)
+          const hostCheck = checkSensitiveHostPath(resolved, { mode, vaultRoot: state.vault })
+          if (!hostCheck.ok) return { kind: 'deny', reason: hostCheck.reason }
+          if (mode === 'write' && state.vault) {
+            const relPosix = vaultRelativePosix(resolved, state.vault)
+            if (relPosix !== null) {
+              const scope = validateBotVaultWriteScope({ relPosix, role: 'chief' })
+              if (!scope.ok) return { kind: 'deny', reason: scope.reason }
+            }
+          }
+        }
+      }
+      if (name === 'message_bot') {
         const args = extractToolCallArgs(exec)
         if (isBuiltinWorkerPeerRef(args.to, state.isBuiltinWorkerTarget)) {
           return { kind: 'deny', reason: BUILTIN_WORKER_MESSAGE_DENY_REASON }
@@ -825,6 +854,8 @@ const subordinateStates = new WeakMap()
 export function enforceSubordinateBotPolicy({
   agent,
   rootTools,
+  vault = null,
+  botId = null,
   contractText,
   isUserMcpTool,
   allowProjectDispatch = false,
@@ -837,6 +868,8 @@ export function enforceSubordinateBotPolicy({
   if (!agent || !agent.ctx) {
     return { alreadyApplied: false, updated: false, allowedGlobal: [], deniedGlobal: [], guarded: false, promptOverridden: false, promptFiltered: false }
   }
+  const normalizedVault = typeof vault === 'string' && vault.trim() !== '' ? vault.trim() : null
+  const normalizedBotId = typeof botId === 'string' && botId.trim() !== '' ? botId.trim() : (typeof agent.id === 'string' && agent.id.trim() !== '' ? agent.id.trim() : null)
   const existing = subordinateStates.get(agent)
   if (existing) {
     const nextUserMcp = typeof isUserMcpTool === 'function' ? isUserMcpTool : existing.isUserMcpTool
@@ -850,6 +883,8 @@ export function enforceSubordinateBotPolicy({
       nextDispatch !== existing.allowProjectDispatch ||
       nextBrowser !== existing.allowBrowser ||
       nextPlugin !== existing.browserPlugin
+    if (normalizedVault) existing.vault = normalizedVault
+    if (normalizedBotId) existing.botId = normalizedBotId
     existing.isUserMcpTool = nextUserMcp
     existing.allowProjectDispatch = nextDispatch
     existing.allowBrowser = nextBrowser
@@ -864,6 +899,8 @@ export function enforceSubordinateBotPolicy({
   }
 
   const state = {
+    vault: normalizedVault,
+    botId: normalizedBotId,
     isUserMcpTool: typeof isUserMcpTool === 'function' ? isUserMcpTool : undefined,
     allowProjectDispatch: Boolean(allowProjectDispatch),
     allowBrowser: Boolean(allowBrowser),
@@ -901,10 +938,33 @@ export function enforceSubordinateBotPolicy({
   let guarded = false
   if (typeof agent.ctx.on === 'function') {
     agent.ctx.on('tools/pre-execute', async (exec, next) => {
-      if (!state.checkToolAllowed(exec?.name)) {
+      const name = exec?.name
+      if (!state.checkToolAllowed(name)) {
         return { kind: 'deny', reason: SUBORDINATE_BOT_DENY_REASON }
       }
-      if (exec?.name === 'message_bot') {
+      if (NATIVE_READ_TOOLS.has(name) || NATIVE_WRITE_TOOLS.has(name)) {
+        const mode = NATIVE_WRITE_TOOLS.has(name) ? 'write' : 'read'
+        const rawArgs = exec?.input ?? exec?.args ?? exec?.arguments ?? exec?.params
+        const baseDir = exec?.cwd ?? agent?.session?.cwd ?? state.vault ?? process.cwd()
+        const targets = extractNativeToolPaths(name, rawArgs, mode)
+        for (const t of targets) {
+          const resolved = resolveCandidatePath(t, baseDir)
+          const hostCheck = checkSensitiveHostPath(resolved, { mode, vaultRoot: state.vault })
+          if (!hostCheck.ok) return { kind: 'deny', reason: hostCheck.reason }
+          if (mode === 'write' && state.vault) {
+            const relPosix = vaultRelativePosix(resolved, state.vault)
+            if (relPosix !== null) {
+              const scope = validateBotVaultWriteScope({
+                relPosix,
+                role: 'custom_bot',
+                botId: state.botId,
+              })
+              if (!scope.ok) return { kind: 'deny', reason: scope.reason }
+            }
+          }
+        }
+      }
+      if (name === 'message_bot') {
         const args = extractToolCallArgs(exec)
         if (isBuiltinWorkerPeerRef(args.to, state.isBuiltinWorkerTarget)) {
           return { kind: 'deny', reason: BUILTIN_WORKER_MESSAGE_DENY_REASON }

@@ -119,7 +119,10 @@ function renderCustomReportRules(customRules: string | undefined): string[] {
 }
 
 async function readDoc(db: Db, path: string): Promise<string> {
-  const r = await db.query<{ body: string }>(`SELECT body FROM documents WHERE path=$1`, [path])
+  const r = await db.query<{ body: string }>(
+    `SELECT body FROM documents WHERE path=$1 AND agent_access <> 'none' AND lower(path) <> 'sealed' AND lower(path) NOT LIKE 'sealed/%'`,
+    [path],
+  )
   return r.rows[0]?.body ?? ''
 }
 
@@ -365,7 +368,7 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
     }),
     Promise.all(uniqueWeeks.map(async (wk) => ({ week: wk, path: journalWeekPath(wk), body: await readDoc(db, journalWeekPath(wk)) }))),
     db.query<{ path: string; body: string }>(
-      `SELECT path, body FROM documents WHERE path LIKE $1 ORDER BY path ASC LIMIT 40`,
+      `SELECT path, body FROM documents WHERE path LIKE $1 AND agent_access <> 'none' AND lower(path) <> 'sealed' AND lower(path) NOT LIKE 'sealed/%' ORDER BY path ASC LIMIT 40`,
       [`journal/${ym.slice(0, 4)}/${ym.slice(5, 7)}/%`],
     ).then((r) => r.rows),
   ])

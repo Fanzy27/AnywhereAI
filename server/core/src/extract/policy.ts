@@ -132,6 +132,8 @@ export function forbiddenTarget(path: string): string | undefined {
   }
   if (norm === 'sealed' || norm.startsWith('sealed/')) return 'sealed 私密分区不能由信息源Bot 修改'
   if (norm === 'system' || norm.startsWith('system/') || zoneOf(clean) === 'system') return 'system 分区不能由信息源Bot 修改'
+  if (norm === 'bots/org' || norm === 'bots/org.md') return 'bots/org 组织关系文件仅限总管或用户修改'
+  if (norm.startsWith('projects/') && (norm.endsWith('/config') || norm.endsWith('/config.md'))) return '项目配置文件不能通过提取或待办工具直接修改'
   return undefined
 }
 

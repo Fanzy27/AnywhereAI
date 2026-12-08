@@ -20,7 +20,11 @@ export async function getDoc(q: Queryable, path: string, opts: { revision?: numb
   }
   const r = await q.query<DocRow & { body_kind?: string }>(
     `SELECT dr.path, dr.session, dr.lang, dr.revision, dr.body, dr.body_hash, dr.body_kind, dr.created_at, dr.created_at AS updated_at,
-            COALESCE(d.agent_access, CASE WHEN LOWER(dr.path) = 'sealed' OR LOWER(dr.path) LIKE 'sealed/%' THEN 'none' ELSE 'open' END) AS agent_access
+            CASE
+              WHEN LOWER(dr.path) = 'sealed' OR LOWER(dr.path) LIKE 'sealed/%' THEN 'none'
+              WHEN d.agent_access = 'none' OR dr.agent_access = 'none' THEN 'none'
+              ELSE COALESCE(d.agent_access, dr.agent_access, 'open')
+            END AS agent_access
        FROM document_revisions dr
        LEFT JOIN documents d ON d.path = dr.path
       WHERE dr.path = $1 AND dr.revision = $2 AND dr.change_type <> 'delete'`,
@@ -51,14 +55,21 @@ export async function listDocs(q: Queryable, o: ListOpts = {}): Promise<{ docs: 
 }
 
 export interface RevisionRow { revision: number; session: string; lang: 'zh' | 'en'; body_hash: string; prev_revision: number | null; change_type: string; changeset_id: string; created_at: number; body?: string }
-export async function getRevisions(q: Queryable, path: string, o: { limit?: number; before?: number; includeBody?: boolean } = {}): Promise<{ revisions: RevisionRow[]; nextBefore: number | null }> {
+export async function getRevisions(q: Queryable, path: string, o: { limit?: number; before?: number; includeBody?: boolean; excludeSealed?: boolean } = {}): Promise<{ revisions: RevisionRow[]; nextBefore: number | null }> {
   const limit = Math.min(Math.max(o.limit ?? 50, 1), 200)
+  if (o.excludeSealed) {
+    const lp = path.toLowerCase()
+    if (lp === 'sealed' || lp.startsWith('sealed/')) return { revisions: [], nextBefore: null }
+  }
   const args: unknown[] = [path]
   let cond = ''
-  if (o.before !== undefined) { args.push(o.before); cond = ` AND revision < $${String(args.length)}` }
+  if (o.before !== undefined) { args.push(o.before); cond += ` AND dr.revision < $${String(args.length)}` }
+  if (o.excludeSealed) {
+    cond += ` AND dr.agent_access <> 'none' AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.path = dr.path AND d.agent_access = 'none')`
+  }
   args.push(limit + 1)
   const r = await q.query<RevisionRow & { body_kind?: string; delta_base?: string | null }>(
-    `SELECT revision, session, lang, body_hash, prev_revision, change_type, changeset_id, created_at${o.includeBody ? ', body, body_kind, delta_base' : ''} FROM document_revisions WHERE path = $1${cond} ORDER BY revision DESC LIMIT $${String(args.length)}`, args)
+    `SELECT dr.revision, dr.session, dr.lang, dr.body_hash, dr.prev_revision, dr.change_type, dr.changeset_id, dr.created_at${o.includeBody ? ', dr.body, dr.body_kind, dr.delta_base' : ''} FROM document_revisions dr WHERE dr.path = $1${cond} ORDER BY dr.revision DESC LIMIT $${String(args.length)}`, args)
   const more = r.rows.length > limit
   let revisions: RevisionRow[] = more ? r.rows.slice(0, limit) : r.rows
   if (o.includeBody) {
@@ -88,10 +99,51 @@ export interface SearchHit {
   lang: 'zh' | 'en'
   rank: number
   snippet: string
+  line?: number
   score?: number
   matchedBy?: ('vector' | 'fts' | 'substring')[]
   ftsRank?: number
   vectorScore?: number
+}
+
+/**
+ * Find the 1-based line number of the best match for `query` inside a Markdown document body,
+ * skipping YAML frontmatter. Prefers an exact substring match of the full query, then the line
+ * matching the highest number of query tokens.
+ */
+export function findFirstMatchLine(body: string, query: string): number | undefined {
+  const needle = query.trim().toLowerCase()
+  if (!body || !needle) return undefined
+  const lines = body.split(/\r?\n/)
+  let start = 0
+  if (lines[0]?.trim() === '---') {
+    for (let i = 1; i < lines.length; i++) {
+      if (lines[i]?.trim() === '---') {
+        start = i + 1
+        break
+      }
+    }
+  }
+  for (let i = start; i < lines.length; i++) {
+    if (lines[i]!.toLowerCase().includes(needle)) return i + 1
+  }
+  const tokens = [...new Set(needle.split(/[\s,;:()[\]{}"'`]+/).filter((t) => t.length > 0))].slice(0, 8)
+  if (tokens.length <= 1) return undefined
+  let bestLine: number | undefined
+  let bestCount = 0
+  for (let i = start; i < lines.length; i++) {
+    const low = lines[i]!.toLowerCase()
+    let count = 0
+    for (const tok of tokens) {
+      if (low.includes(tok)) count++
+    }
+    if (count > bestCount) {
+      bestCount = count
+      bestLine = i + 1
+      if (count === tokens.length) break
+    }
+  }
+  return bestLine
 }
 
 export type DegradedReason =
@@ -146,7 +198,7 @@ async function lexicalSearch(
     const ftsQuery = words !== '' ? words : trimmed
     const ftsFilter = filterClause(1, o)
     const ftsArgs = [ftsQuery, ...ftsFilter.args, limit]
-    const fts = await q.query<{ path: string; revision: number; lang: 'zh' | 'en'; rank: number; snippet: string }>(
+    const fts = await q.query<{ path: string; revision: number; lang: 'zh' | 'en'; body: string; rank: number; snippet: string }>(
       `WITH q AS (SELECT plainto_tsquery('simple', $1) AS query),
             ranked AS (
               SELECT path, revision, lang, body, fts_tokens, ts_rank(fts, q.query)::float8 AS rank
@@ -155,7 +207,7 @@ async function lexicalSearch(
                ORDER BY rank DESC, path COLLATE "C"
                LIMIT $${String(ftsArgs.length)}
             )
-       SELECT path, revision, lang, rank,
+       SELECT path, revision, lang, body, rank,
               ts_headline('simple', ${HTML_SAFE_BODY_SQL}, (SELECT query FROM q), 'MaxWords=24, MinWords=8, ShortWord=0') AS snippet
          FROM ranked
         ORDER BY rank DESC, path COLLATE "C"`,
@@ -164,7 +216,20 @@ async function lexicalSearch(
     if (fts.rows.length > 0) {
       return {
         mode: 'fts',
-        hits: fts.rows.map((r) => ({ ...r, score: r.rank, ftsRank: r.rank, matchedBy: ['fts'] })),
+        hits: fts.rows.map((r) => {
+          const line = isHtmlDocPath(r.path) ? undefined : findFirstMatchLine(r.body, trimmed)
+          return {
+            path: r.path,
+            revision: r.revision,
+            lang: r.lang,
+            rank: r.rank,
+            snippet: r.snippet,
+            ...(line !== undefined ? { line } : {}),
+            score: r.rank,
+            ftsRank: r.rank,
+            matchedBy: ['fts'],
+          }
+        }),
       }
     }
   }
@@ -190,15 +255,20 @@ async function lexicalSearch(
   }
   return {
     mode: 'substring',
-    hits: sub.rows.map((r) => ({
-      path: r.path,
-      revision: r.revision,
-      lang: r.lang,
-      rank: 0,
-      score: 0,
-      matchedBy: ['substring'],
-      snippet: snippetOf(isHtmlDocPath(r.path) ? stripHtmlToText(r.body) : r.body, trimmed),
-    })),
+    hits: sub.rows.map((r) => {
+      const html = isHtmlDocPath(r.path)
+      const line = html ? undefined : findFirstMatchLine(r.body, trimmed)
+      return {
+        path: r.path,
+        revision: r.revision,
+        lang: r.lang,
+        rank: 0,
+        score: 0,
+        matchedBy: ['substring'],
+        snippet: snippetOf(html ? stripHtmlToText(r.body) : r.body, trimmed),
+        ...(line !== undefined ? { line } : {}),
+      }
+    }),
   }
 }
 
@@ -277,6 +347,7 @@ export async function searchDocs(q: Queryable, text: string, o: SearchOpts = {})
     revision: number
     lang: 'zh' | 'en'
     snippet: string
+    line?: number
     rrf: number
     matchedBy: ('vector' | 'fts' | 'substring')[]
     ftsRank?: number
@@ -295,6 +366,7 @@ export async function searchDocs(q: Queryable, text: string, o: SearchOpts = {})
       revision: h.revision,
       lang: h.lang,
       snippet: h.snippet,
+      ...(h.line !== undefined ? { line: h.line } : {}),
       rrf: 0.5 / (K + lexPos),
       matchedBy: [lex.mode],
       ...(lex.mode === 'fts' ? { ftsRank: h.rank } : {}),
@@ -314,11 +386,14 @@ export async function searchDocs(q: Queryable, text: string, o: SearchOpts = {})
       cur.vectorScore = v.vscore
       if (!cur.matchedBy.includes('vector')) cur.matchedBy.push('vector')
     } else {
+      const html = isHtmlDocPath(v.path)
+      const line = html ? undefined : findFirstMatchLine(v.body, text)
       byPath.set(v.path, {
         path: v.path,
         revision: v.revision,
         lang: v.lang,
-        snippet: snippetOf(isHtmlDocPath(v.path) ? stripHtmlToText(v.body) : v.body, text),
+        snippet: snippetOf(html ? stripHtmlToText(v.body) : v.body, text),
+        ...(line !== undefined ? { line } : {}),
         rrf: vecTerm,
         matchedBy: ['vector'],
         vectorScore: v.vscore,
@@ -336,6 +411,7 @@ export async function searchDocs(q: Queryable, text: string, o: SearchOpts = {})
       rank: e.rrf,
       score: e.rrf,
       snippet: e.snippet,
+      ...(e.line !== undefined ? { line: e.line } : {}),
       matchedBy: e.matchedBy,
       ...(e.ftsRank !== undefined ? { ftsRank: e.ftsRank } : {}),
       ...(e.vectorScore !== undefined ? { vectorScore: e.vectorScore } : {}),

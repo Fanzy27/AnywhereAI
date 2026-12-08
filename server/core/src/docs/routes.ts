@@ -17,14 +17,14 @@ import type { Config } from '../config.ts'
 import type { Log } from '../util/logger.ts'
 import { requireScope, type Principal } from '../auth/service.ts'
 import { RateLimiter } from '../util/ratelimit.ts'
-import { commit, SYSTEM_SESSION, type DocDeps } from './commit.ts'
+import { commit, notifyDocAccessChanged, SYSTEM_SESSION, type DocDeps } from './commit.ts'
 import { isSealedPath } from './paths.ts'
 import { DOC_ASSET_MAX_BYTES, DocAssetStore } from './assets.ts'
 import { revert } from './revert.ts'
 import { registerDocSync } from './sync.ts'
 import { markGuideRead } from './guides.ts'
 import { ApprovalStore } from './approvals.ts'
-import { syncMemoryAtlas } from './memory.ts'
+import { scrubMemoryAfterAccessRevoke, syncMemoryAtlas } from './memory.ts'
 import { createFolder, deleteFolder, listFolders } from './folders.ts'
 import { movePath, type MoveFailCode } from './move.ts'
 import { getDoc, getRevisions, listDocs, searchDocs } from './query.ts'
@@ -105,11 +105,17 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
   }
 
   app.post('/api/v1/docs/commit', async (req, reply) => {
-    const { human } = await auth(req, { write: true, scope: 'write' })
+    const { p, human } = await auth(req, { write: true, scope: 'write' })
     const body = parse(CommitInputSchema, req.body)
     if (!human && body.session === SYSTEM_SESSION) throw new ProtocolError('E_FORBIDDEN', 'the system session is reserved for client and admin tokens')
-    const source = human ? 'human' : 'agent'
-    const result = await commit({ ...body, source, docScope: [] }, deps)
+    // Disk-watcher sync sessions (`vault-replica` / `vault-files`) NEVER acquire human privileges even when a
+    // client token is supplied: local disk edits cannot bypass server validation or spoof human attribution.
+    const isDiskReplicaSession = body.session === 'vault-replica' || body.session === 'vault-files'
+    const source = human && !isDiskReplicaSession && !(p.kind === 'token' && p.agent === true) ? 'human' : 'agent'
+    const writer = source === 'human'
+      ? (body.session === SYSTEM_SESSION ? { role: 'system' as const } : { role: 'human' as const })
+      : { role: 'device_agent' as const }
+    const result = await commit({ ...body, source, docScope: [] }, deps, { writer })
     if (!result.ok) {
       void reply.status(FAIL_STATUS[result.code])
       const touchedPaths = [...body.writes.map((w) => w.path), ...body.deletes.map((del) => del.path)]
@@ -142,18 +148,24 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
   })
 
   app.post('/api/v1/docs/guides/mark-read', async (req) => {
-    await auth(req, { write: true })
+    const { p, human } = await auth(req, { write: true, scope: 'write' })
     const b = parse(MarkReadBody, req.body)
-    return { ok: true, ...(await markGuideRead(b.sessionId, b.session, b.guidePath, d.hub.db)) }
+    const agent = isAgentToken(p, human)
+    if (agent && (b.sessionId === 'vault-files' || b.sessionId === SYSTEM_SESSION || b.session === 'vault-files' || b.session === SYSTEM_SESSION)) {
+      throw new ProtocolError('E_FORBIDDEN', 'agent tokens cannot mint guide receipts for internal vault/system sessions')
+    }
+    return { ok: true, ...(await markGuideRead(b.sessionId, b.session, b.guidePath, d.hub.db, undefined, { excludeSealed: agent })) }
   })
 
   app.post('/api/v1/docs/memory/refresh', async (req) => {
-    await auth(req, { write: true, scope: 'write' })
+    const { p, human } = await auth(req, { write: true, scope: 'write' })
+    humanOnly(human && !isAgentToken(p, human), 'refreshing memory atlas')
     return await syncMemoryAtlas(deps, { createIfMissing: true })
   })
 
   app.post('/api/v1/docs/memory/distill', async (req) => {
-    await auth(req, { write: true, scope: 'write' })
+    const { p, human } = await auth(req, { write: true, scope: 'write' })
+    humanOnly(human && !isAgentToken(p, human), 'distilling memory')
     const raw = (req.body ?? {}) as { date?: unknown; timezone?: unknown }
     const date = typeof raw.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.date.trim()) ? raw.date.trim() : undefined
     const timezone = typeof raw.timezone === 'string' && raw.timezone.trim() !== '' ? raw.timezone.trim() : undefined
@@ -165,14 +177,15 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
   })
 
   app.get('/api/v1/docs/folders', async (req) => {
-    await auth(req)
-    return { folders: await listFolders(d.hub.db) }
+    const { p, human } = await auth(req)
+    return { folders: await listFolders(d.hub.db, { excludeSealed: isAgentToken(p, human) }) }
   })
 
   app.post('/api/v1/docs/folders', async (req, reply) => {
-    await auth(req, { write: true, scope: 'write' })
+    const { p, human } = await auth(req, { write: true, scope: 'write' })
     const b = parse(FolderCreateBody, req.body)
-    const r = await createFolder(d.hub.db, b.path, d.now)
+    const agent = isAgentToken(p, human)
+    const r = await createFolder(d.hub.db, b.path, d.now, { allowSealed: !agent, excludeSealed: agent })
     if (!r.ok) void reply.status(r.code === 'E_CORE_LOCKED' ? 403 : r.code === 'E_CONFLICT' ? 409 : 400)
     return r
   })
@@ -187,9 +200,10 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
   })
 
   app.post('/api/v1/docs/move', async (req, reply) => {
-    const { human } = await auth(req, { write: true, scope: 'write' })
+    const { p, human } = await auth(req, { write: true, scope: 'write' })
     const b = parse(MoveBody, req.body)
-    const r = await movePath({ ...b, source: human ? 'human' : 'agent' }, deps)
+    const isHuman = human && !isAgentToken(p, human)
+    const r = await movePath({ ...b, source: isHuman ? 'human' : 'agent', writer: isHuman ? { role: 'human' } : { role: 'device_agent' } }, deps)
     if (!r.ok) void reply.status(MOVE_FAIL_STATUS[r.code])
     return r
   })
@@ -239,12 +253,12 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
     const pgvectorEnabled = Boolean(d.pgvectorEnabled)
     const pgv = await detectPgvectorReady(d.hub.db)
     const pgvectorReady = pgvectorEnabled && pgv.ready
-    const filterSql = excludeSealed ? `WHERE agent_access <> 'none' AND path NOT LIKE 'sealed/%'` : ''
+    const filterSql = excludeSealed ? `WHERE agent_access <> 'none' AND lower(path) <> 'sealed' AND lower(path) NOT LIKE 'sealed/%'` : ''
     const totalRes = await d.hub.db.query<{ n: number }>(`SELECT count(*)::int AS n FROM documents ${filterSql}`)
     const docsTotal = totalRes.rows[0]?.n ?? 0
     let docsEmbedded = 0
     if (pgv.ready) {
-      const embWhere = excludeSealed ? `WHERE agent_access <> 'none' AND path NOT LIKE 'sealed/%' AND embedding IS NOT NULL` : `WHERE embedding IS NOT NULL`
+      const embWhere = excludeSealed ? `WHERE agent_access <> 'none' AND lower(path) <> 'sealed' AND lower(path) NOT LIKE 'sealed/%' AND embedding IS NOT NULL` : `WHERE embedding IS NOT NULL`
       const embRes = await d.hub.db.query<{ n: number }>(`SELECT count(*)::int AS n FROM documents ${embWhere}`)
       docsEmbedded = embRes.rows[0]?.n ?? 0
     }
@@ -293,7 +307,7 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
     const q = parse(AssetGetQuery, req.query ?? {})
     const excludeSealed = isAgentToken(p, human)
     let row = await assetStore.resolve(rawTarget, { fromDoc: q.from, excludeSealed })
-    if (!row && d.hub.vault?.tryIngestAsset) {
+    if (!row && d.hub.vault?.tryIngestAsset && !(excludeSealed && (isSealedPath(rawTarget) || (q.from !== undefined && isSealedPath(q.from))))) {
       const ingested = await d.hub.vault.tryIngestAsset(rawTarget, q.from).catch(() => null)
       if (ingested) {
         row = await assetStore.resolve(ingested, { fromDoc: q.from, excludeSealed })
@@ -407,21 +421,24 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
     const { p, human } = await auth(req)
     const docPath = decodePath(path, parse)
     const q = parse(GetQuery, req.query)
-    if (isAgentToken(p, human)) {
+    const agent = isAgentToken(p, human)
+    if (agent) {
+      // Return uniform 404 E_DOC_NOT_FOUND for sealed/ and agent_access='none' documents (both latest and ?revision=N)
+      // so agents cannot probe whether a hidden document exists.
       if (isSealedPath(docPath)) {
-        throw new ProtocolError('E_FORBIDDEN', 'document is sealed from agent access')
+        throw new ProtocolError('E_DOC_NOT_FOUND', 'document not found')
       }
       if (q.revision !== undefined) {
         const cur = await getDoc(d.hub.db, docPath)
         if (cur?.agent_access === 'none') {
-          throw new ProtocolError('E_FORBIDDEN', 'document is sealed from agent access')
+          throw new ProtocolError('E_DOC_NOT_FOUND', 'document not found')
         }
       }
     }
     const doc = await getDoc(d.hub.db, docPath, q)
     if (!doc) throw new ProtocolError('E_DOC_NOT_FOUND', 'document not found')
-    if (isAgentToken(p, human) && (doc.agent_access === 'none' || isSealedPath(doc.path))) {
-      throw new ProtocolError('E_FORBIDDEN', 'document is sealed from agent access')
+    if (agent && (doc.agent_access === 'none' || isSealedPath(doc.path))) {
+      throw new ProtocolError('E_DOC_NOT_FOUND', 'document not found')
     }
     return { doc }
   }
@@ -441,13 +458,19 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
   const handleRevGet = async (req: FastifyRequest, path: string): Promise<unknown> => {
     const { p, human } = await auth(req)
     const docPath = decodePath(path, parse)
-    if (isAgentToken(p, human)) {
-      if (isSealedPath(docPath)) throw new ProtocolError('E_FORBIDDEN', 'document is sealed from agent access')
+    const agent = isAgentToken(p, human)
+    if (agent) {
+      if (isSealedPath(docPath)) return { revisions: [], nextBefore: null }
       const cur = await getDoc(d.hub.db, docPath)
-      if (cur?.agent_access === 'none') throw new ProtocolError('E_FORBIDDEN', 'document is sealed from agent access')
+      if (cur?.agent_access === 'none') return { revisions: [], nextBefore: null }
     }
     const q = parse(RevQuery, req.query)
-    return getRevisions(d.hub.db, docPath, { limit: q.limit, ...(q.before !== undefined ? { before: q.before } : {}), includeBody: q.includeBody === 'true' })
+    return getRevisions(d.hub.db, docPath, {
+      limit: q.limit,
+      ...(q.before !== undefined ? { before: q.before } : {}),
+      includeBody: q.includeBody === 'true',
+      excludeSealed: agent,
+    })
   }
   app.get('/api/v1/docs/revisions/*', async (req) => {
     const params = req.params as Record<string, string>
@@ -459,19 +482,49 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
   })
   // Per-document agent write access. Query form avoids colliding with the docs wildcard routes.
   app.get('/api/v1/doc-access', async (req) => {
-    await auth(req)
+    const { p, human } = await auth(req)
     const q = parse(AccessQuery, req.query)
+    const agent = isAgentToken(p, human)
+    if (agent && isSealedPath(q.path)) throw new ProtocolError('E_DOC_NOT_FOUND', 'document not found')
     const r = await d.hub.db.query<{ path: string; agent_access: string }>('SELECT path, agent_access FROM documents WHERE path=$1', [q.path])
     if (!r.rows[0]) throw new ProtocolError('E_DOC_NOT_FOUND', 'document not found')
+    if (agent && r.rows[0].agent_access === 'none') throw new ProtocolError('E_DOC_NOT_FOUND', 'document not found')
     return { path: r.rows[0].path, access: r.rows[0].agent_access }
   })
   app.patch('/api/v1/doc-access', async (req) => {
     const { p, human } = await auth(req, { write: true, scope: 'write' })
     humanOnly(human && !isAgentToken(p, human), 'changing document access')
     const b = parse(AccessBody, req.body ?? {})
-    const r = await d.hub.db.query<{ path: string; agent_access: string }>('UPDATE documents SET agent_access=$2, updated_at=$3 WHERE path=$1 RETURNING path, agent_access', [b.path, b.access, (d.now ?? Date.now)()])
-    if (!r.rows[0]) throw new ProtocolError('E_DOC_NOT_FOUND', 'document not found')
-    return { path: r.rows[0].path, access: r.rows[0].agent_access }
+    if (isSealedPath(b.path) && b.access !== 'none') {
+      throw new ProtocolError('E_FORBIDDEN', 'sealed documents remain permanently inaccessible to agents')
+    }
+    const ts = (d.now ?? Date.now)()
+    const updated = await d.hub.db.tx(async (c) => {
+      const r = await c.query<{ path: string; agent_access: string }>(
+        'UPDATE documents SET agent_access=$2, updated_at=$3 WHERE path=$1 RETURNING path, agent_access',
+        [b.path, b.access, ts],
+      )
+      if (!r.rows[0]) return null
+      if (b.access === 'none') {
+        // Retroactively redact history, change stream, and vector embedding so agents cannot read prior versions.
+        await c.query(`UPDATE document_revisions SET agent_access = 'none' WHERE path = $1`, [b.path])
+        await c.query(`UPDATE document_changes SET agent_access = 'none' WHERE path = $1`, [b.path])
+        const hasEmb = await c.query(
+          `SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'documents' AND column_name = 'embedding' LIMIT 1`,
+        )
+        if ((hasEmb.rowCount ?? 0) > 0) {
+          await c.query(`UPDATE documents SET embedding = NULL WHERE path = $1`, [b.path])
+        }
+      }
+      return r.rows[0]
+    })
+    if (!updated) throw new ProtocolError('E_DOC_NOT_FOUND', 'document not found')
+    await assetStore.syncDocAccess(b.path, b.access).catch(() => undefined)
+    if (b.access === 'none') {
+      await scrubMemoryAfterAccessRevoke(deps)
+    }
+    await notifyDocAccessChanged(d.hub.db, [b.path], b.access === 'none')
+    return { path: updated.path, access: updated.agent_access }
   })
   return { approvals }
 }

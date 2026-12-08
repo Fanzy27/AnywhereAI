@@ -25,7 +25,7 @@ import {
 } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
-import { commit, onDocCommitted, SYSTEM_SESSION, type DocDeps } from './commit.ts'
+import { commit, onAgentAccessRevoked, onDocCommitted, SYSTEM_SESSION, type DocDeps } from './commit.ts'
 import { loadStructure, type DocStructure, type StructureDoc } from '../extract/structure.ts'
 
 const isMetaPath = (p: string): boolean =>
@@ -234,7 +234,7 @@ export async function syncMemoryAtlas(
   let lang: Lang = existingRow?.lang ?? opts.lang ?? 'zh'
   if (!existingRow && !opts.lang) {
     const langRow = (await deps.db.query<{ lang: Lang; n: number }>(
-      'SELECT lang, count(*)::int AS n FROM documents GROUP BY lang ORDER BY n DESC LIMIT 1',
+      `SELECT lang, count(*)::int AS n FROM documents WHERE agent_access <> 'none' AND LOWER(path) <> 'sealed' AND LOWER(path) NOT LIKE 'sealed/%' GROUP BY lang ORDER BY n DESC LIMIT 1`,
     )).rows[0]
     if (langRow?.lang === 'en' || langRow?.lang === 'zh') lang = langRow.lang
   }
@@ -275,6 +275,32 @@ export async function syncMemoryAtlas(
 }
 
 /**
+ * Synchronously refresh `memory` (`memory.md`) after a document is hidden (`agent_access='none'`) or moved
+ * into `sealed/`, and redact superseded `memory` history/change rows from agents so old Vault Atlas snapshots
+ * cannot leak titles or summaries of newly-private documents.
+ */
+export async function scrubMemoryAfterAccessRevoke(
+  deps: Pick<DocDeps, 'db' | 'log' | 'emit' | 'tokenize' | 'now'>,
+): Promise<void> {
+  await syncMemoryAtlas(deps, { createIfMissing: false }).catch(() => undefined)
+  // Redact superseded `memory` rows from agent history and change replay (latest scrubbed revision remains open).
+  await deps.db.query(
+    `UPDATE document_revisions dr
+        SET agent_access = 'none'
+      WHERE dr.path = $1
+        AND dr.revision < COALESCE((SELECT revision FROM documents WHERE path = $1), 0)`,
+    [MEMORY_PATH],
+  ).catch(() => undefined)
+  await deps.db.query(
+    `UPDATE document_changes dc
+        SET body = NULL, agent_access = 'none'
+      WHERE dc.path = $1
+        AND dc.seq < COALESCE((SELECT MAX(seq) FROM document_changes WHERE path = $1), 0)`,
+    [MEMORY_PATH],
+  ).catch(() => undefined)
+}
+
+/**
  * Debounced background maintainer that keeps `memory.md`'s Vault Atlas up-to-date whenever any
  * other document is created, updated, deleted, or reverted.
  */
@@ -283,6 +309,7 @@ export class MemoryAtlasMaintainer {
   private readonly autoCreate: boolean
   private readonly debounceMs: number
   private off: (() => void) | undefined
+  private offRevoked: (() => void) | undefined
   private timer: ReturnType<typeof setTimeout> | undefined
   private running: Promise<void> | undefined
   private dirty = false
@@ -304,6 +331,13 @@ export class MemoryAtlasMaintainer {
       // Never re-trigger when only `memory` itself changed (prevents recursion).
       if (paths.length > 0 && paths.every((p) => p === MEMORY_PATH)) return
       this.schedule()
+    })
+    this.offRevoked = onAgentAccessRevoked(this.deps.db, () => {
+      if (this.stopped) return
+      // Immediately scrub revoked/sealed documents out of memory.md's Vault Atlas.
+      this.dirty = true
+      if (this.timer) { clearTimeout(this.timer); this.timer = undefined }
+      void this.drain()
     })
     if (this.autoCreate) {
       try {
@@ -353,6 +387,7 @@ export class MemoryAtlasMaintainer {
     this.dirty = false
     if (this.timer) { clearTimeout(this.timer); this.timer = undefined }
     this.off?.(); this.off = undefined
+    this.offRevoked?.(); this.offRevoked = undefined
     if (this.running) await this.running.catch(() => undefined)
   }
 }
@@ -392,7 +427,7 @@ export async function buildBotMemoryContext(
 
   const paths = [MEMORY_PATH, memPath]
   const rows = (await db.query<{ path: string; body: string }>(
-    `SELECT path, body FROM documents WHERE path = ANY($1::text[])`,
+    `SELECT path, body FROM documents WHERE path = ANY($1::text[]) AND agent_access <> 'none' AND lower(path) <> 'sealed' AND lower(path) NOT LIKE 'sealed/%'`,
     [paths],
   )).rows
   const byPath = new Map(rows.map((r) => [r.path, r.body]))

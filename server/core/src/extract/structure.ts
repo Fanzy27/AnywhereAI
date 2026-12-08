@@ -357,7 +357,9 @@ async function buildStructure(q: DocQ, limit: number, maxGuideChars: number): Pr
       if (!m || m[1] === undefined) continue
       const rawLabel = /label:\s*([^,}]+)/.exec(m[2] ?? '')?.[1] ?? m[1]
       const label = rawLabel.trim().replace(/^["']|["']$/g, '').trim()
-      mounted.push({ path: m[1].trim(), label: label || m[1].trim() })
+      const mountedPath = m[1].trim()
+      if (mountedPath.toLowerCase() === 'sealed' || mountedPath.toLowerCase().startsWith('sealed/')) continue
+      mounted.push({ path: mountedPath, label: label || mountedPath })
     }
   }
 

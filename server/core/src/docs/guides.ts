@@ -4,16 +4,21 @@ import { guideHash, isGuidePath, unreadGuides, type GuideReceipt } from '@anywhe
 import type { DocQ as Queryable } from './types.ts'
 import { DocPath } from './types.ts'
 
+import { isSealedPath } from './paths.ts'
+
 /** Current bodies of the given guide paths (missing guides are absent from the map = not required). Matches case-insensitively so mixed-case dir writes cannot bypass ancestor guides. */
-export async function guideBodies(q: Queryable, guidePaths: string[]): Promise<Map<string, string>> {
+export async function guideBodies(q: Queryable, guidePaths: string[], opts: { excludeSealed?: boolean } = {}): Promise<Map<string, string>> {
   if (guidePaths.length === 0) return new Map()
-  const lowers = [...new Set(guidePaths.map((p) => p.toLowerCase()))]
-  const r = await q.query<{ path: string; body: string }>('SELECT path, body FROM documents WHERE lower(path) = ANY($1::text[])', [lowers])
+  const filteredPaths = opts.excludeSealed ? guidePaths.filter((p) => !isSealedPath(p)) : guidePaths
+  if (filteredPaths.length === 0) return new Map()
+  const lowers = [...new Set(filteredPaths.map((p) => p.toLowerCase()))]
+  const visClause = opts.excludeSealed ? ` AND agent_access <> 'none' AND lower(path) <> 'sealed' AND lower(path) NOT LIKE 'sealed/%'` : ''
+  const r = await q.query<{ path: string; body: string }>(`SELECT path, body FROM documents WHERE lower(path) = ANY($1::text[])${visClause}`, [lowers])
   const exact = new Map(r.rows.map((x) => [x.path, x.body]))
   const byLower = new Map<string, string>()
   for (const x of r.rows) if (!byLower.has(x.path.toLowerCase())) byLower.set(x.path.toLowerCase(), x.body)
   const out = new Map<string, string>()
-  for (const gp of guidePaths) {
+  for (const gp of filteredPaths) {
     const body = exact.get(gp) ?? byLower.get(gp.toLowerCase())
     if (body !== undefined) out.set(gp, body)
   }
@@ -37,9 +42,9 @@ export async function receiptsOf(q: Queryable, sessionId: string, guidePaths: st
 }
 
 /** Record that `sessionId` read the guide at its current version. Reading a guide that does not exist yet is recorded with an empty hash (nothing required). */
-export async function markGuideRead(sessionId: string, session: string, guidePath: string, q: Queryable, now: number = Date.now()): Promise<{ hash: string }> {
+export async function markGuideRead(sessionId: string, session: string, guidePath: string, q: Queryable, now: number = Date.now(), opts: { excludeSealed?: boolean } = {}): Promise<{ hash: string }> {
   if (!DocPath.safeParse(guidePath).success || !isGuidePath(guidePath)) throw new ProtocolError('E_VALIDATION', 'guide_path must be an AGENTS.md path')
-  const body = (await guideBodies(q, [guidePath])).get(guidePath)
+  const body = (await guideBodies(q, [guidePath], opts)).get(guidePath)
   const hash = body === undefined ? '' : guideHash(body)
   await q.query(
     `INSERT INTO guide_receipts (session_id, session, guide_path, guide_hash, read_at) VALUES ($1,$2,$3,$4,$5)

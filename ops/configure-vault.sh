@@ -9,12 +9,12 @@ setfacl -m u:anywhereai-chief:--x /var/lib/anywhereai
 install -d /etc/systemd/system/anywhereai-core.service.d /etc/systemd/system/anywhereai-chief.service.d
 cat > /etc/systemd/system/anywhereai-core.service.d/vault.conf <<'INI'
 [Service]
-Group=anywhereai-vault
+SupplementaryGroups=anywhereai-vault
 Environment=AA_VAULT=/var/lib/anywhereai/vault
 INI
 cat > /etc/systemd/system/anywhereai-chief.service.d/vault.conf <<'INI'
 [Service]
-Group=anywhereai-vault
+SupplementaryGroups=anywhereai-vault
 Environment=AA_VAULT=/var/lib/anywhereai/vault
 ReadWritePaths=/var/lib/anywhereai/vault
 INI

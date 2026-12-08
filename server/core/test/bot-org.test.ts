@@ -165,7 +165,8 @@ test('BotOrgService seeds bots/org, bots/AGENTS.md, bots/chief/memory (NO chief 
     assert.ok(!ovRes.body.text.includes('bot_monitor'), 'Built-in 信息源Bot must not appear in Chief interactive team overview')
     assert.ok(!ovRes.body.text.includes('bot_reporter'), 'Built-in 简报Bot must not appear in Chief interactive team overview')
 
-    // 6. Native file edit to `bots/org.md` by a bot session (`core.vault.observe` with guide receipts) changes readerId -> leadId!
+    // 6. Native file edit to `bots/org.md` by a subordinate bot session MUST be rejected (E_CORE_LOCKED),
+    //    while Chief / human commit updates readerId -> leadId cleanly!
     const orgFile = join(vaultDir, 'bots', 'org.md')
     const orgBefore = await readFile(orgFile, 'utf8')
     const orgEdited = orgBefore.replace(
@@ -173,12 +174,18 @@ test('BotOrgService seeds bots/org, bots/AGENTS.md, bots/chief/memory (NO chief 
       `$1${leadId}`,
     )
     assert.notEqual(orgEdited, orgBefore, 'expected readerId row in bots/org.md')
-    const obsOrg = await host.device.rpc('core.vault.observe', {
+    const deniedSubOrg = await host.device.rpc('core.vault.observe', {
       sessionId: c1.body.session.id,
       reads: [{ path: 'bots/AGENTS.md', body: botsGuide }],
       writes: [{ path: 'bots/org', body: orgEdited }],
     })
-    assert.equal(obsOrg.accepted, 1, JSON.stringify(obsOrg))
+    assert.equal(deniedSubOrg.accepted, 0, JSON.stringify(deniedSubOrg))
+    assert.equal(deniedSubOrg.results?.[0]?.code, 'E_CORE_LOCKED')
+
+    const humanOrgCommit = await env.http('POST', '/api/v1/docs/commit', {
+      body: { session: 'ui', lang: 'zh', writes: [{ path: 'bots/org', body: orgEdited }] },
+    })
+    assert.equal(humanOrgCommit.status, 200, JSON.stringify(humanOrgCommit.body))
 
     const snap2 = await env.http('GET', '/api/v1/chief/bot-org')
     assert.equal(snap2.body.members.find((m: any) => m.id === readerId)?.reportsTo, leadId)
@@ -246,8 +253,24 @@ test('Custom subordinate Bot MCP isolation, org-chart notify/escalation routing,
     assert.equal(pbotProv.status, 200)
     const pbotTok = pbotProv.body.token as string
 
+    // Provision dedicated per-bot tokens via POST /api/v1/chief/custom-bot (never reuse Chief token + spoofed header)
+    const subProv = await env.http('POST', '/api/v1/chief/custom-bot', { token: chiefTok, body: { agentId: subId } })
+    assert.equal(subProv.status, 200, JSON.stringify(subProv.body))
+    const subTok = subProv.body.token as string
+    const leadProv = await env.http('POST', '/api/v1/chief/custom-bot', { token: chiefTok, body: { agentId: leadId } })
+    assert.equal(leadProv.status, 200, JSON.stringify(leadProv.body))
+    const leadTok = leadProv.body.token as string
+
+    // Spoofing x-anywhere-bot-id on Chief's token is rejected with 403 E_FORBIDDEN
+    const spoofRes = await env.http('POST', '/api/v1/mcp', {
+      token: chiefTok,
+      headers: { 'x-anywhere-bot-id': subId },
+      body: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
+    })
+    assert.equal(spoofRes.status, 403, JSON.stringify(spoofRes.body))
+
     // 1. Custom subordinate Bot tools/list MUST hide Chief-only governance tools AND project_dispatch (not its supervisor yet)
-    const subTools = await mcpList(env, { token: chiefTok, headers: { 'x-anywhere-bot-id': subId } })
+    const subTools = await mcpList(env, { token: subTok })
     assert.equal(subTools.length, 11, `expected 11 default custom bot tools, got ${JSON.stringify(subTools)}`)
     for (const forbidden of ['chief_board', 'candidates_pending', 'candidate_resolve', 'pack', 'reminder', 'project_dispatch']) {
       assert.equal(subTools.includes(forbidden), false, `subordinate bot must not see ${forbidden}`)
@@ -256,19 +279,18 @@ test('Custom subordinate Bot MCP isolation, org-chart notify/escalation routing,
     assert.equal(subTools.includes('agent_send'), true)
 
     // Direct tools/call on Chief-only tool from custom subordinate bot MUST be rejected with E_FORBIDDEN
-    const deniedBoard = await mcpCall(env, 'chief_board', {}, { token: chiefTok, headers: { 'x-anywhere-bot-id': subId } })
+    const deniedBoard = await mcpCall(env, 'chief_board', {}, { token: subTok })
     assert.equal(deniedBoard.ok, false)
     assert.equal(deniedBoard.code, 'E_FORBIDDEN')
 
-    // Meanwhile Chief itself (no x-anywhere-bot-id) still sees chief_board & project_dispatch
+    // Meanwhile Chief itself still sees chief_board & project_dispatch
     const chiefTools = await mcpList(env, { token: chiefTok })
     assert.equal(chiefTools.includes('chief_board'), true)
     assert.equal(chiefTools.includes('project_dispatch'), true)
 
     // 2. Default routing: subBot notify_anywhere goes to built-in Chief (chief_notices, attributed to subId!)
     const n1 = await mcpCall(env, 'notify_anywhere', { kind: 'note', subject: '日常进展', text: '默认向总管汇报' }, {
-      token: chiefTok,
-      headers: { 'x-anywhere-bot-id': subId },
+      token: subTok,
     })
     assert.equal(n1.ok, true, JSON.stringify(n1))
     assert.equal(n1.routed_to, 'chief')
@@ -283,28 +305,33 @@ test('Custom subordinate Bot MCP isolation, org-chart notify/escalation routing,
     )
     assert.equal(escWakes1.rows[0]?.target_agent_id, null, 'default project_escalate must target built-in Chief')
 
-    // 3. Edit `bots/org.md` natively via `core.vault.observe` so subBot AND pbotId BOTH report to leadId!
+    // 3. Subordinate bot CANNOT self-promote via `bots/org.md`; human/Chief edit updates org so subBot & pbotId report to leadId!
     const orgFile = join(vaultDir, 'bots', 'org.md')
     let orgMd = await readFile(orgFile, 'utf8')
     orgMd = orgMd.replace(new RegExp(`(- \`${subId}\`[^\\n]*reports_to=)chief`), `$1${leadId}`)
     orgMd = orgMd.replace(new RegExp(`(- \`${pbotId}\`[^\\n]*reports_to=)chief`), `$1${leadId}`)
     const botsGuide = await readFile(join(vaultDir, 'bots', 'AGENTS.md'), 'utf8')
-    const obs = await host.device.rpc('core.vault.observe', {
+    const deniedOrg = await host.device.rpc('core.vault.observe', {
       sessionId: leadSessId,
       reads: [{ path: 'bots/AGENTS.md', body: botsGuide }],
       writes: [{ path: 'bots/org', body: orgMd }],
     })
-    assert.equal(obs.accepted, 1, JSON.stringify(obs))
+    assert.equal(deniedOrg.accepted, 0, JSON.stringify(deniedOrg))
+    assert.equal(deniedOrg.results?.[0]?.code, 'E_CORE_LOCKED')
+
+    const orgCommit = await env.http('POST', '/api/v1/docs/commit', {
+      body: { session: 'ui', lang: 'zh', writes: [{ path: 'bots/org', body: orgMd }] },
+    })
+    assert.equal(orgCommit.status, 200, JSON.stringify(orgCommit.body))
 
     // Now leadId supervises Alpha's Project Bot, so leadId gains `project_dispatch` while still NOT seeing `chief_board`!
-    const leadTools = await mcpList(env, { token: chiefTok, headers: { 'x-anywhere-bot-id': leadId } })
+    const leadTools = await mcpList(env, { token: leadTok })
     assert.equal(leadTools.includes('project_dispatch'), true, 'supervisor of a Project Bot should see project_dispatch')
     assert.equal(leadTools.includes('chief_board'), false, 'custom supervisor must still never see chief_board')
 
     // Now subBot notify_anywhere routes a `bot_notice` wake directly to leadId (not Chief!)
     const n2 = await mcpCall(env, 'notify_anywhere', { kind: 'blocker', subject: '研发同步', text: '向研发总监汇报进展' }, {
-      token: chiefTok,
-      headers: { 'x-anywhere-bot-id': subId },
+      token: subTok,
     })
     assert.equal(n2.ok, true, JSON.stringify(n2))
     assert.equal(n2.routed_to, leadId)
@@ -323,8 +350,7 @@ test('Custom subordinate Bot MCP isolation, org-chart notify/escalation routing,
 
     // 4. Legacy task_create MCP tool stays removed (tasks managed via Vault todos / review_request)
     const tc = await mcpCall(env, 'task_create', { title: '排查 API 延迟', goal: '定位慢查询' }, {
-      token: chiefTok,
-      headers: { 'x-anywhere-bot-id': subId },
+      token: subTok,
     })
     assert.equal(tc.ok, false)
     assert.equal(tc.code, 'E_UNSUPPORTED_METHOD')
@@ -338,8 +364,7 @@ test('Custom subordinate Bot MCP isolation, org-chart notify/escalation routing,
       message: '检查一下健康状态',
       request_id: 'rq-sub-send-1',
     }, {
-      token: chiefTok,
-      headers: { 'x-anywhere-bot-id': subId },
+      token: subTok,
     })
     assert.equal(sendRes.ok, true, JSON.stringify(sendRes))
     const childSessId = (sendRes.session_id ?? sendRes.sessionId ?? sendRes.session?.id) as string

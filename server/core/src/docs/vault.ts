@@ -7,17 +7,18 @@ import { mkdir,readFile,writeFile,rename,unlink,rmdir,readdir,lstat,open,realpat
 import { resolve,join,dirname,relative,isAbsolute,sep } from 'node:path'
 import { createHash,randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { ProtocolError } from '@anywhereai/protocol'
-import { isGuidePath,guideHash,merge3,isHtmlDocPath,isImageAssetPath,vaultDiskPathOf } from '@anywhereai/docs'
+import { isBuiltinMonitorBotName, isBuiltinReporterBotName, ProtocolError } from '@anywhereai/protocol'
+import { isGuidePath,guideHash,merge3,isHtmlDocPath,isImageAssetPath,projectConfigDocPath,projectDirOf,vaultDiskPathOf } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { SessionStore } from '../store/sessions.ts'
 import { commit,registerDocMirror,type DocDeps } from './commit.ts'
 import { assetResolutionCandidates,DOC_ASSET_MAX_BYTES,registerAssetMirror,type AssetMirrorEvent,type DocAssetStore } from './assets.ts'
 import { createFolder, isValidFolderPath, listFolders, registerFolderMirror } from './folders.ts'
-import { getDoc } from './query.ts'
+import { AGENT_VISIBLE_DOC_SQL, getDoc } from './query.ts'
 import { readRevisionBody } from './history.ts'
 import { markGuideRead } from './guides.ts'
+import { isSealedPath, type DocWriter } from './paths.ts'
 import { DocPath,type CommitResult } from './types.ts'
 import { startVaultWatcher,type VaultWatcherHandle } from './vault-watch.ts'
 
@@ -214,7 +215,7 @@ export class MarkdownVault {
           if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e
           try{
             await mkdir(p,{mode:0o770})
-            await chmod(p,0o770)
+            await chmod(p,0o2770).catch(()=>chmod(p,0o770))
           }catch(mkErr){
             if((mkErr as NodeJS.ErrnoException).code!=='EEXIST')throw mkErr
             const s2=await lstat(p)
@@ -257,8 +258,9 @@ export class MarkdownVault {
   private async syncAssetsFromDb():Promise<void>{
     if(!this.assetStore||this.closing)return
     let rows
-    try{rows=await this.assetStore.listAllRows()}catch{return}
+    try{rows=await this.assetStore.listAllRows({excludeSealed:true})}catch{return}
     for(const r of rows){
+      if(isSealedPath(r.path)||r.agent_access==='none')continue
       if(!this.assetStore.blobExists(r.sha256))continue
       const file=this.assetFile(r.path)
       try{
@@ -279,7 +281,7 @@ export class MarkdownVault {
     const run=async()=>{
       if(this.closing)return
       const file=this.assetFile(ev.path)
-      if(ev.kind==='put'){
+      if(ev.kind==='put'&&!isSealedPath(ev.path)){
         const stamp=await this.atomicBytes(file,ev.data)
         this.assetStamps.set(ev.path,stamp)
       }else{
@@ -297,11 +299,11 @@ export class MarkdownVault {
     for(const cand of assetResolutionCandidates(rawTarget,fromDoc)){
       if(!isImageAssetPath(cand))continue
       const segs=cand.split('/')
-      if(segs[0]==='system')continue
+      if(segs[0]?.toLowerCase()==='system'||isSealedPath(cand))continue
       const file=this.assetFile(cand)
       try{
         const {data,stamp}=await this.readBytes(file)
-        await this.assetStore.save({path:cand,data,session:'vault-files',allowSealed:true,mirror:false})
+        await this.assetStore.save({path:cand,data,session:'vault-files',allowSealed:false,mirror:false})
         this.assetStamps.set(cand,stamp)
         return cand
       }catch{/* missing or unreadable */}
@@ -404,12 +406,128 @@ export class MarkdownVault {
     const issue=this.issues.get(path)
     return issue?{body,issue}:{body}
   }
+  private async purgeHiddenFilesOnDisk(paths:string[],checkedDirs:Set<string>):Promise<void>{
+    for(const p of paths){
+      try{
+        const f=this.file(p)
+        await unlink(f).catch(()=>{})
+      }catch{/* ignore unsafe path */}
+      this.deleteAccepted(p)
+      this.deleteIssue(p)
+      this.rejectedBodies.delete(p)
+    }
+    // Remove any leftover empty `sealed` subtrees so sealed/ never exists on bot-readable disk.
+    const pruneSealed=async(dir:string):Promise<void>=>{
+      let ents
+      try{ents=await readdir(dir,{withFileTypes:true})}catch{return}
+      for(const ent of ents){
+        const full=join(dir,ent.name)
+        if(ent.isSymbolicLink())continue
+        if(ent.isDirectory()){
+          await pruneSealed(full)
+          await rmdir(full).catch(()=>{})
+        }else if(ent.isFile()){
+          await unlink(full).catch(()=>{})
+        }
+      }
+      await rmdir(dir).catch(()=>{})
+    }
+    try{
+      const topEnts=await readdir(this.root,{withFileTypes:true})
+      for(const ent of topEnts){
+        if(ent.isSymbolicLink())continue
+        const low=ent.name.toLowerCase()
+        if(ent.isDirectory()&&low==='sealed'){
+          await pruneSealed(join(this.root,ent.name))
+        }else if(ent.isFile()&&(low==='sealed.md'||low==='sealed.html'||low==='sealed.htm')){
+          await unlink(join(this.root,ent.name)).catch(()=>{})
+        }
+      }
+    }catch{/* ignore */}
+    void checkedDirs
+  }
+  private async resolveWriterForSession(s:{id:string;device_id:string|null;agent_id:string;project_id?:string|null;bot_id?:string|null}):Promise<DocWriter>{
+    const agentId=s.bot_id||s.agent_id
+    const botRow=(await this.db.query<{id:string;kind:string;project_id:string|null}>(
+      `SELECT id, kind, project_id FROM bots WHERE id = $1 AND status <> 'deleted' LIMIT 1`,
+      [agentId],
+    ).catch(()=>({rows:[] as Array<{id:string;kind:string;project_id:string|null}>}))).rows[0]
+    if(botRow){
+      if(botRow.kind==='chief')return {role:'chief',agentId:botRow.id}
+      if(botRow.kind==='monitor')return {role:'monitor',agentId:botRow.id}
+      if(botRow.kind==='reporter')return {role:'reporter',agentId:botRow.id}
+      if(botRow.kind==='custom'||botRow.kind==='external')return {role:'custom_bot',agentId:botRow.id}
+      if(botRow.kind==='project'&&botRow.project_id){
+        const bproj=(await this.db.query<{id:string;slug:string;doc_path:string|null}>(
+          `SELECT id, slug, doc_path FROM projects WHERE id = $1 AND status <> 'archived' LIMIT 1`,
+          [botRow.project_id],
+        )).rows[0]
+        if(bproj){
+          return {
+            role:'project_bot',
+            agentId:botRow.id,
+            ...(bproj.doc_path?{projectDocPath:bproj.doc_path,projectDocDir:projectDirOf(bproj.doc_path)}:{projectDocDir:`projects/${bproj.slug}`}),
+            projectConfigDocPath:projectConfigDocPath(bproj.doc_path,bproj.slug),
+          }
+        }
+      }
+    }
+    const proj=(await this.db.query<{id:string;slug:string;doc_path:string|null}>(
+      `SELECT id, slug, doc_path FROM projects WHERE bot_agent_id = $1 AND status <> 'archived' LIMIT 1`,
+      [agentId],
+    )).rows[0]
+    if(proj){
+      return {
+        role:'project_bot',
+        agentId,
+        ...(proj.doc_path?{projectDocPath:proj.doc_path,projectDocDir:projectDirOf(proj.doc_path)}:{projectDocDir:`projects/${proj.slug}`}),
+        projectConfigDocPath:projectConfigDocPath(proj.doc_path,proj.slug),
+      }
+    }
+    const tok=(await this.db.query<{bot_kind:string|null}>(
+      `SELECT bot_kind FROM device_tokens WHERE agent_scope = true AND agent_id = $1 AND revoked_at IS NULL ORDER BY issued_at DESC LIMIT 1`,
+      [agentId],
+    )).rows[0]
+    if(tok?.bot_kind==='monitor')return {role:'monitor',agentId}
+    if(tok?.bot_kind==='reporter')return {role:'reporter',agentId}
+    if(tok?.bot_kind==='custom'||tok?.bot_kind==='external')return {role:'custom_bot',agentId}
+    if(agentId==='chief')return {role:'chief',agentId}
+    if(agentId==='ag_monitor')return {role:'monitor',agentId}
+    if(agentId==='ag_reporter')return {role:'reporter',agentId}
+    const dev=(await this.db.query<{node_hello:{agents?:Array<{id:string;kind?:string;name?:string}>}|null}>(
+      `SELECT node_hello FROM devices WHERE id = $1 LIMIT 1`,
+      [s.device_id],
+    )).rows[0]
+    const decl=dev?.node_hello?.agents?.find(a=>a.id===agentId)
+    if(decl?.kind==='super')return {role:'chief',agentId}
+    if(decl?.kind==='server-bot'){
+      if(isBuiltinMonitorBotName(decl.name))return {role:'monitor',agentId}
+      if(isBuiltinReporterBotName(decl.name))return {role:'reporter',agentId}
+      return {role:'custom_bot',agentId}
+    }
+    const pol=(await this.db.query<{tool:string}>(
+      `SELECT tool FROM agent_tool_policies WHERE agent_id = $1 AND allowed = true AND tool IN ('report_deliver','candidate_write') LIMIT 1`,
+      [agentId],
+    )).rows[0]
+    if(pol?.tool==='report_deliver')return {role:'reporter',agentId}
+    if(pol?.tool==='candidate_write')return {role:'monitor',agentId}
+    return {role:'device_agent',agentId}
+  }
   private async syncFromDbOnce(paths?:string[]):Promise<void>{
     if(this.closing)return
     if(await realpath(this.root)!==this.root)throw new Error('E_VAULT_SYMLINK')
     const checkedDirs=new Set<string>([this.root])
     const nowMs=Date.now()
-    const docs=(await this.db.query<{path:string;revision:number;body:string;body_hash:string;session:string}>(`SELECT path,revision,body,body_hash,session FROM documents ${paths?'WHERE path=ANY($1::text[])':''}`,paths?[paths]:[])).rows
+    // Zero plaintext persistence: NEVER mirror sealed/ or agent_access='none' documents onto bot-readable AA_VAULT disk.
+    const docs=(await this.db.query<{path:string;revision:number;body:string;body_hash:string;session:string}>(
+      `SELECT path,revision,body,body_hash,session FROM documents WHERE ${AGENT_VISIBLE_DOC_SQL}${paths?' AND path=ANY($1::text[])':''}`,
+      paths?[paths]:[],
+    )).rows
+    const hiddenRows=(await this.db.query<{path:string}>(
+      `SELECT path FROM documents WHERE NOT (${AGENT_VISIBLE_DOC_SQL})${paths?' AND path=ANY($1::text[])':''}`,
+      paths?[paths]:[],
+    )).rows
+    const hiddenSet=new Set(hiddenRows.map(r=>r.path))
     if(paths)for(const p of paths)this.rejectedBodies.delete(p);else this.rejectedBodies.clear()
     const found=new Set(docs.map(d=>d.path))
     await runPool(docs,FS_CONCURRENCY,async(d)=>{
@@ -471,9 +589,19 @@ export class MarkdownVault {
       this.setAccepted(d.path,{revision:d.revision,hash:d.body_hash,session:d.session,...(fileStamp?{stamp:fileStamp}:{})})
       this.deleteIssue(d.path)
     })
-    const removedCandidates=(paths??[...this.accepted.keys()]).filter(path=>!found.has(path)&&this.accepted.has(path))
+    const removedCandidates=(paths??[...this.accepted.keys()]).filter(path=>!found.has(path)&&(this.accepted.has(path)||hiddenSet.has(path)||isSealedPath(path)))
     await runPool(removedCandidates,FS_CONCURRENCY,async(path)=>{
-      const old=this.accepted.get(path)!
+      const old=this.accepted.get(path)
+      const isHidden=hiddenSet.has(path)||isSealedPath(path)
+      if(isHidden){
+        // Unconditionally unlink newly sealed or agent_access='none' docs (zero plaintext residue on disk).
+        await unlink(this.file(path)).catch(()=>{})
+        this.deleteAccepted(path)
+        this.deleteIssue(path)
+        this.rejectedBodies.delete(path)
+        return
+      }
+      if(!old)return
       let body:string|undefined
       try{body=await this.read(this.file(path),checkedDirs,true)}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')return}
       if(body!==undefined&&hash(body)!==old.hash){this.setIssue(path,{path,code:'E_STALE_BASE',message:'unaccepted edit preserved after remote deletion'});return}
@@ -481,6 +609,9 @@ export class MarkdownVault {
       this.deleteAccepted(path)
       this.deleteIssue(path)
     })
+    if(!paths||hiddenRows.length>0){
+      await this.purgeHiddenFilesOnDisk([...hiddenSet],checkedDirs)
+    }
     await this.persist()
   }
   observe(deviceId:string,input:unknown):Promise<{accepted:number;results:ObserveCommitResult[]}>{
@@ -494,18 +625,21 @@ export class MarkdownVault {
     if(!parsed.success)throw new ProtocolError('E_VALIDATION','invalid vault observation')
     const p=parsed.data,s=await this.store.require(p.sessionId)
     if(s.device_id!==deviceId){this.log.warn({code:'E_VAULT_DEVICE_MISMATCH',sessionId:s.id,sessionDevice:s.device_id,linkDevice:deviceId},'vault observation rejected');throw new ProtocolError('E_FORBIDDEN','vault observation belongs to another device')}
+    const writer=await this.resolveWriterForSession(s)
     this.inObserve=true
     const results:ObserveCommitResult[]=[]
     try{
       for(const r of p.reads){
+        if(isSealedPath(r.path))continue
         if(isGuidePath(r.path)){
           const d=await getDoc(this.db,r.path)
+          if(d?.agent_access==='none')continue
           if(d&&guideHash(r.body)!==guideHash(d.body))throw new ProtocolError('E_CONFLICT','read guide is not current')
-          await markGuideRead(s.id,'agent:'+deviceId,r.path,this.db)
+          await markGuideRead(s.id,'agent:'+deviceId,r.path,this.db,undefined,{excludeSealed:true})
           this.rejectedBodies.clear()
         }else if(this.issues.get(r.path)?.code==='E_STALE_BASE'){
           const d=await getDoc(this.db,r.path)
-          if(d&&hash(r.body)===hash(d.body)){
+          if(d&&d.agent_access!=='none'&&hash(r.body)===hash(d.body)){
             this.setAccepted(r.path,{revision:d.revision,hash:hash(d.body),session:d.session})
             this.deleteIssue(r.path)
           }
@@ -587,6 +721,7 @@ export class MarkdownVault {
           const result=await commit(
             {session:'agent:'+deviceId,sessionId:s.id,source:'agent',lang:current?.lang??'zh',writes:[{path:w.path,body:bodyToCommit,base_revision:baseRevToCommit}]},
             {db:this.db,log:this.log,tokenize:this.tokenize},
+            {writer},
           )
           if(result.ok){
             committedBody=bodyToCommit
@@ -618,6 +753,7 @@ export class MarkdownVault {
           this.deleteIssue(w.path)
           this.claims.delete(w.path)
         }else{
+          this.claims.delete(w.path)
           this.log.warn({code:'E_VAULT_COMMIT_FAIL',path:w.path,commitCode:result.code,issues:result.issues},'vault observation commit failed')
           this.setIssue(w.path,{path:w.path,code:result.code,issues:result.issues})
         }
@@ -677,19 +813,20 @@ export class MarkdownVault {
               continue
             }
             if(ent.isDirectory()){
-              checkedDirs.add(file)
               const relDir=relative(this.root,file).split(sep).join('/')
-              if(isValidFolderPath(relDir))diskDirs.add(relDir)
+              if(isSealedPath(relDir))continue
+              checkedDirs.add(file)
+              if(isValidFolderPath(relDir,{allowSealed:false}))diskDirs.add(relDir)
               subdirs.push(file)
             }else if(ent.isFile()&&(ent.name.endsWith('.md')||isHtmlDocPath(ent.name))){
               const rel=relative(this.root,file).split(sep).join('/')
               const path=ent.name==='AGENTS.md'||ent.name==='_module.md'||isHtmlDocPath(ent.name)?rel:rel.slice(0,-3)
-              if(!DocPath.safeParse(path).success)continue
+              if(!DocPath.safeParse(path).success||isSealedPath(path))continue
               presentDocs.add(path)
               docTasks.push({path,file})
             }else if(ent.isFile()&&this.assetStore&&isImageAssetPath(ent.name)){
               const rel=relative(this.root,file).split(sep).join('/')
-              if(!DocPath.safeParse(rel).success||rel.startsWith('system/'))continue
+              if(!DocPath.safeParse(rel).success||rel.toLowerCase().startsWith('system/')||isSealedPath(rel))continue
               diskAssets.set(rel,file)
               const parts=rel.split('/')
               for(let i=1;i<parts.length;i++)assetParents.add(parts.slice(0,i).join('/'))
@@ -741,7 +878,7 @@ export class MarkdownVault {
               const stamp=`${st.mtimeMs}:${st.size}`
               if(this.assetStamps.get(rel)===stamp)continue
               const {data,stamp:readStamp}=await this.readBytes(file)
-              await this.assetStore.save({path:rel,data,session:'vault-files',allowSealed:true,mirror:false})
+              await this.assetStore.save({path:rel,data,session:'vault-files',allowSealed:false,mirror:false})
               this.assetStamps.set(rel,readStamp)
             }catch(e){
               this.log.warn({code:'E_VAULT_ASSET_SCAN',path:rel,error:e instanceof Error?e.message:String(e)},'failed to ingest vault image asset')
@@ -812,7 +949,8 @@ export class MarkdownVault {
 
             // A repeated rejected body stays visible and is retried after guide receipt
             // or file modification; the accepted baseline never advances on failure.
-            const result=await commit({session:'vault-files',sessionId,source:'agent',lang:current?.lang??'zh',writes:[{path,body:bodyToCommit,base_revision:baseRev}]},{db:this.db,log:this.log,tokenize:this.tokenize})
+            // Unattributed disk edits run with `device_agent` scope (never Chief/Human, never bots/org or project config).
+            const result=await commit({session:'vault-files',sessionId,source:'agent',lang:current?.lang??'zh',writes:[{path,body:bodyToCommit,base_revision:baseRev}]},{db:this.db,log:this.log,tokenize:this.tokenize},{writer:{role:'device_agent'}})
             if(result.ok){
               committedBody=bodyToCommit
               didMerge=merged
@@ -889,7 +1027,7 @@ export class MarkdownVault {
       this.foldersLoaded=true
       const checkedDirs=new Set<string>([this.root])
       if(await realpath(this.root)!==this.root)throw new Error('E_VAULT_SYMLINK')
-      for(const f of folders){if(!isValidFolderPath(f))continue;try{await this.safeParents(join(this.root,f,'x'),checkedDirs,true)}catch{/* ignore unsafe */}}
+      for(const f of folders){if(!isValidFolderPath(f,{allowSealed:false}))continue;try{await this.safeParents(join(this.root,f,'x'),checkedDirs,true)}catch{/* ignore unsafe */}}
       if(removed){
         for(const f of [...removed].sort((a,b)=>b.length-a.length)){
           if(!DocPath.safeParse(f).success)continue

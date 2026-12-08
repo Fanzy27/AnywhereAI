@@ -16,9 +16,10 @@ import {
 } from '@anywhereai/docs'
 import { posix as posixPath } from 'node:path'
 import { newId, sha256hex } from '../util/ids.ts'
-import { emitAll, type DocDeps } from './commit.ts'
+import { emitAll, notifyDocAccessChanged, type DocDeps } from './commit.ts'
+import { scrubMemoryAfterAccessRevoke } from './memory.ts'
 import { ancestorDirs, isValidFolderPath, listFolders, notifyFolders } from './folders.ts'
-import { CORE_ROOTS } from './paths.ts'
+import { CORE_ROOTS, agentLockOf, checkWriterPathPolicy, isSealedPath, type DocWriter } from './paths.ts'
 import { isSafeDocPath, type DocWrittenEvent } from './types.ts'
 
 const SQL_CHUNK = 250
@@ -33,6 +34,7 @@ export interface MoveInput {
   kind?: 'auto' | 'doc' | 'folder' | undefined
   session: string
   source: 'human' | 'agent'
+  writer?: DocWriter | undefined
   lang?: 'zh' | 'en' | undefined
   description?: string | undefined
 }
@@ -57,10 +59,6 @@ export type MoveResult =
   | { ok: false; code: MoveFailCode; message: string }
 
 const likeEscape = (s: string): string => s.replace(/[\\%_]/g, (m) => '\\' + m)
-const isSealedPath = (p: string): boolean => {
-  const lp = p.toLowerCase()
-  return lp === 'sealed' || lp.startsWith('sealed/')
-}
 const dirOf = (p: string): string => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '')
 const baseOf = (p: string): string => (p.includes('/') ? p.slice(p.lastIndexOf('/') + 1) : p)
 
@@ -418,11 +416,18 @@ export async function movePath(input: MoveInput, deps: DocDeps): Promise<MoveRes
   if (from.toLowerCase() === fromTop.toLowerCase() && CORE_ROOTS.includes(fromTop.toLowerCase())) {
     return { ok: false, code: 'E_CORE_LOCKED', message: `core root "${fromTop}" cannot be renamed or moved` }
   }
-  if (input.source === 'agent' && (fromTop.toLowerCase() === 'sealed' || toTop.toLowerCase() === 'sealed')) {
+  const effectiveWriter: DocWriter = input.writer ?? (input.source === 'agent' ? { role: 'device_agent' } : { role: 'human' })
+  if (input.source === 'agent' && (isSealedPath(from) || isSealedPath(to))) {
     return { ok: false, code: 'E_CORE_LOCKED', message: 'agents cannot move sealed documents' }
   }
-  if (input.source === 'agent' && (isGuidePath(from) || isGuidePath(to))) {
-    return { ok: false, code: 'E_CORE_LOCKED', message: 'agents cannot move AGENTS.md guide files' }
+  if (input.source === 'agent' && (agentLockOf(from) !== undefined || agentLockOf(to) !== undefined)) {
+    return { ok: false, code: 'E_CORE_LOCKED', message: 'agents cannot move locked system or guide files' }
+  }
+  if (input.source === 'agent') {
+    const fromScope = checkWriterPathPolicy(from, effectiveWriter)
+    if (fromScope) return { ok: false, code: 'E_CORE_LOCKED', message: fromScope.expected }
+    const toScope = checkWriterPathPolicy(to, effectiveWriter)
+    if (toScope) return { ok: false, code: 'E_CORE_LOCKED', message: toScope.expected }
   }
 
   const now = (deps.now ?? Date.now)()
@@ -433,6 +438,7 @@ export async function movePath(input: MoveInput, deps: DocDeps): Promise<MoveRes
   let emitted: { path: string; revision: number; change: DocWrittenEvent['change'] }[] = []
   let removedFolders: string[] = []
   let resultFolders: string[] = []
+  let revokedPaths: string[] = []
 
   const out = await deps.db.tx(async (c): Promise<MoveResult> => {
     // Global commit-order lock shared with commit() and revert()
@@ -460,12 +466,23 @@ export async function movePath(input: MoveInput, deps: DocDeps): Promise<MoveRes
     const folderMoves = subFolders.map((f) => ({ from: f, to: remap(f) }))
 
     if (input.source === 'agent') {
+      // Do not leak existence of a single agent_access='none' document via 403 vs 404.
+      if (docMoves.length === 1 && folderMoves.length === 0 && docMoves[0]!.from === from && (isSealedPath(docMoves[0]!.from) || docMoves[0]!.row.agent_access === 'none')) {
+        return { ok: false, code: 'E_DOC_NOT_FOUND', message: `path "${from}" not found` }
+      }
       for (const m of docMoves) {
-        if (isGuidePath(m.from) || isGuidePath(m.to)) {
-          return { ok: false, code: 'E_CORE_LOCKED', message: 'agents cannot move AGENTS.md guide files' }
+        if (isGuidePath(m.from) || isGuidePath(m.to) || agentLockOf(m.from) !== undefined || agentLockOf(m.to) !== undefined) {
+          return { ok: false, code: 'E_CORE_LOCKED', message: 'agents cannot move locked system or guide files' }
         }
-        if (isSealedPath(m.from) || isSealedPath(m.to) || m.row.agent_access !== 'open') {
-          return { ok: false, code: 'E_CORE_LOCKED', message: `agent cannot move restricted document "${m.from}"` }
+        const mFromScope = checkWriterPathPolicy(m.from, effectiveWriter)
+        if (mFromScope) return { ok: false, code: 'E_CORE_LOCKED', message: mFromScope.expected }
+        const mToScope = checkWriterPathPolicy(m.to, effectiveWriter)
+        if (mToScope) return { ok: false, code: 'E_CORE_LOCKED', message: mToScope.expected }
+        if (isSealedPath(m.from) || isSealedPath(m.to) || m.row.agent_access === 'none') {
+          return { ok: false, code: 'E_CORE_LOCKED', message: 'folder contains restricted documents that cannot be moved by an agent' }
+        }
+        if (m.row.agent_access !== 'open') {
+          return { ok: false, code: 'E_CORE_LOCKED', message: `agent cannot move read-only document "${m.from}"` }
         }
       }
     }
@@ -494,10 +511,14 @@ export async function movePath(input: MoveInput, deps: DocDeps): Promise<MoveRes
     const fromSet = new Set(docMoves.map((m) => m.from))
     const targetDocPaths = docMoves.map((m) => m.to)
     if (targetDocPaths.length > 0) {
-      const clash = (await c.query<{ path: string }>('SELECT path FROM documents WHERE path = ANY($1::text[])', [targetDocPaths])).rows
+      const clash = (await c.query<{ path: string; agent_access: string }>('SELECT path, agent_access FROM documents WHERE path = ANY($1::text[])', [targetDocPaths])).rows
         .filter((r) => !fromSet.has(r.path))
       if (clash.length > 0) {
-        return { ok: false, code: 'E_MOVE_EXISTS', message: `target path already exists: ${clash[0]!.path}` }
+        const hit = clash[0]!
+        if (input.source === 'agent' && (isSealedPath(hit.path) || hit.agent_access === 'none')) {
+          return { ok: false, code: 'E_CORE_LOCKED', message: 'target path cannot be overwritten by an agent' }
+        }
+        return { ok: false, code: 'E_MOVE_EXISTS', message: `target path already exists: ${hit.path}` }
       }
     }
 
@@ -531,10 +552,12 @@ export async function movePath(input: MoveInput, deps: DocDeps): Promise<MoveRes
       }
 
       // Compute unambiguous vault-wide basenames for Obsidian short-link rewriting
-      const allPathSet = new Set(allDocs.map((d) => d.path))
+      const visibleDocs = input.source === 'agent'
+        ? allDocs.filter((d) => !isSealedPath(d.path) && d.agent_access !== 'none')
+        : allDocs
+      const allPathSet = new Set(visibleDocs.map((d) => d.path))
       const baseCounts = new Map<string, number>()
-      for (const d of allDocs) {
-        if (input.source === 'agent' && (isSealedPath(d.path) || d.agent_access === 'none')) continue
+      for (const d of visibleDocs) {
         const b = baseOf(d.path)
         baseCounts.set(b, (baseCounts.get(b) ?? 0) + 1)
       }
@@ -572,8 +595,8 @@ export async function movePath(input: MoveInput, deps: DocDeps): Promise<MoveRes
 
       csId = newId('cs')
       await c.query(
-        'INSERT INTO changesets (id, session, description, created_at) VALUES ($1,$2,$3,$4)',
-        [csId, input.session, input.description ?? `move ${from} -> ${to}`, now],
+        'INSERT INTO changesets (id, session, description, source, created_at) VALUES ($1,$2,$3,$4,$5)',
+        [csId, input.session, input.description ?? `move ${from} -> ${to}`, input.source, now],
       )
 
       // 1. Delete vacated source doc rows (paths not also written as a target in an overlapping move)
@@ -581,20 +604,24 @@ export async function movePath(input: MoveInput, deps: DocDeps): Promise<MoveRes
       const fromByPath = new Map(docMoves.map((m) => [m.from, m.row]))
       const emptyHash = sha256hex('')
       const vacatedMoves = docMoves.filter((m) => !targetSet.has(m.from))
+      const sealedOrPrivateOrigins: string[] = []
       if (vacatedMoves.length > 0) {
         const delPrepared = vacatedMoves.map((m) => {
           const rev = Math.max(m.row.revision, lastRev.get(m.from) ?? 0) + 1
           lastRev.set(m.from, rev)
+          const becomePrivate = isSealedPath(m.to) || isSealedPath(m.from) || m.row.agent_access === 'none'
+          if (becomePrivate) sealedOrPrivateOrigins.push(m.from)
+          const delAccess = becomePrivate ? 'none' : (m.row.agent_access ?? 'open')
           emitted.push({ path: m.from, revision: rev, change: 'delete' })
-          return { path: m.from, lang: m.row.lang, rev, prevRev: m.row.revision, prevBody: m.row.body }
+          return { path: m.from, lang: m.row.lang, rev, prevRev: m.row.revision, prevBody: m.row.body, prevAccess: m.row.agent_access ?? 'open', delAccess }
         })
         for (let off = 0; off < delPrepared.length; off += SQL_CHUNK) {
           const slice = delPrepared.slice(off, off + SQL_CHUNK)
           await c.query('DELETE FROM documents WHERE path = ANY($1::text[])', [slice.map((r) => r.path)])
           await c.query(
-            `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at)
-             SELECT t.path, $1, t.lang, t.rev, '', $2, t.prev_rev, 'delete', $3, $4
-               FROM unnest($5::text[], $6::text[], $7::bigint[], $8::bigint[]) AS t(path, lang, rev, prev_rev)`,
+            `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at, agent_access)
+             SELECT t.path, $1, t.lang, t.rev, '', $2, t.prev_rev, 'delete', $3, $4, t.access
+               FROM unnest($5::text[], $6::text[], $7::bigint[], $8::bigint[], $9::text[]) AS t(path, lang, rev, prev_rev, access)`,
             [
               input.session,
               emptyHash,
@@ -604,14 +631,21 @@ export async function movePath(input: MoveInput, deps: DocDeps): Promise<MoveRes
               slice.map((r) => r.lang),
               slice.map((r) => r.rev),
               slice.map((r) => r.prevRev),
+              slice.map((r) => r.delAccess),
             ],
           )
           await c.query(
-            `INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body)
-             SELECT $1, t.path, t.prev_body, NULL
-               FROM unnest($2::text[], $3::text[]) AS t(path, prev_body)`,
-            [csId, slice.map((r) => r.path), slice.map((r) => r.prevBody)],
+            `INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body, prev_agent_access)
+             SELECT $1, t.path, t.prev_body, NULL, t.prev_access
+               FROM unnest($2::text[], $3::text[], $4::text[]) AS t(path, prev_body, prev_access)`,
+            [csId, slice.map((r) => r.path), slice.map((r) => r.prevBody), slice.map((r) => r.prevAccess)],
           )
+        }
+        if (sealedOrPrivateOrigins.length > 0) {
+          // Redact all prior history/change stream rows on origins that moved into sealed/ or were agent_access='none'.
+          await c.query(`UPDATE document_revisions SET agent_access = 'none' WHERE path = ANY($1::text[])`, [sealedOrPrivateOrigins])
+          await c.query(`UPDATE document_changes SET agent_access = 'none' WHERE path = ANY($1::text[])`, [sealedOrPrivateOrigins])
+          revokedPaths = [...sealedOrPrivateOrigins]
         }
       }
 
@@ -667,9 +701,9 @@ export async function movePath(input: MoveInput, deps: DocDeps): Promise<MoveRes
           ],
         )
         await c.query(
-          `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at)
-           SELECT t.path, $1, t.lang, t.rev, t.body, t.hash, t.prev_rev, t.change_type, $2, $3
-             FROM unnest($4::text[], $5::text[], $6::bigint[], $7::text[], $8::text[], $9::bigint[], $10::text[]) AS t(path, lang, rev, body, hash, prev_rev, change_type)`,
+          `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at, agent_access)
+           SELECT t.path, $1, t.lang, t.rev, t.body, t.hash, t.prev_rev, t.change_type, $2, $3, t.access
+             FROM unnest($4::text[], $5::text[], $6::bigint[], $7::text[], $8::text[], $9::bigint[], $10::text[], $11::text[]) AS t(path, lang, rev, body, hash, prev_rev, change_type, access)`,
           [
             input.session,
             csId,
@@ -681,6 +715,7 @@ export async function movePath(input: MoveInput, deps: DocDeps): Promise<MoveRes
             slice.map((r) => r.hash),
             slice.map((r) => r.prevRev),
             slice.map((r) => r.change),
+            slice.map((r) => r.agentAccess),
           ],
         )
         await c.query(
@@ -777,6 +812,7 @@ export async function movePath(input: MoveInput, deps: DocDeps): Promise<MoveRes
       }
     }
     resultFolders = await listFolders(c)
+    const visibleFolders = input.source === 'agent' ? resultFolders.filter((f) => !isSealedPath(f)) : resultFolders
 
     return {
       ok: true,
@@ -784,13 +820,17 @@ export async function movePath(input: MoveInput, deps: DocDeps): Promise<MoveRes
       moved: docMoves.map((m) => ({ from: m.from, to: m.to })),
       movedFolders: folderMoves,
       updatedLinks,
-      folders: resultFolders,
+      folders: visibleFolders,
     }
   })
 
   if (out.ok) {
     if (out.changeset_id && emitted.length > 0) {
       await emitAll(deps, input.session, input.session, out.changeset_id, emitted)
+    }
+    if (revokedPaths.length > 0) {
+      await scrubMemoryAfterAccessRevoke(deps)
+      await notifyDocAccessChanged(deps.db, revokedPaths, true)
     }
     if (out.movedFolders.length > 0 || removedFolders.length > 0) {
       await notifyFolders(deps.db, resultFolders, removedFolders)

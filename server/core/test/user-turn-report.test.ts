@@ -748,18 +748,23 @@ describe('user-turn-report end-to-end integration tests', () => {
         body: { name: 'PlainProj', slug: 'plain-proj', deviceId: pair.deviceId, rootPath: '/work/plain' },
       })).body.project
 
-      // Edit bots/org.md so BOTH deltaBotId and readerBotId list leadBotId as org supervisor
+      // Subordinate bot cannot edit bots/org.md; human/Chief updates bots/org so deltaBotId & readerBotId report to leadBotId
       const orgPath = join(vaultDir, 'bots', 'org.md')
       const botsGuide = await readFile(join(vaultDir, 'bots', 'AGENTS.md'), 'utf8')
       let orgMd = await readFile(orgPath, 'utf8')
       orgMd = orgMd.replace(new RegExp(`(- \`${deltaBotId}\`[^\\n]*reports_to=)chief`), `$1${leadBotId}`)
       orgMd = orgMd.replace(new RegExp(`(- \`${readerBotId}\`[^\\n]*reports_to=)chief`), `$1${leadBotId}`)
-      const obs = await dev.rpc('core.vault.observe', {
+      const deniedObs = await dev.rpc('core.vault.observe', {
         sessionId: leadSessId,
         reads: [{ path: 'bots/AGENTS.md', body: botsGuide }],
         writes: [{ path: 'bots/org', body: orgMd }],
       })
-      assert.equal(obs.accepted, 1, JSON.stringify(obs))
+      assert.equal(deniedObs.accepted, 0, JSON.stringify(deniedObs))
+      assert.equal(deniedObs.results?.[0]?.code, 'E_CORE_LOCKED')
+      const orgCommit = await env.http('POST', '/api/v1/docs/commit', {
+        body: { session: 'ui', lang: 'zh', writes: [{ path: 'bots/org', body: orgMd }] },
+      })
+      assert.equal(orgCommit.status, 200, JSON.stringify(orgCommit.body))
 
       // 1) Managed Project execution Agent -> reports directly to Delta's Project Bot (ignores bots/org intermediate supervisor),
       //    defers while Project Bot is busy, and claims immediately once idle (even during 23:30 quiet hours)

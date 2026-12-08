@@ -26,6 +26,7 @@ import {
 import type { Config } from '../config.ts'
 import type { Db } from '../db/pool.ts'
 import type { Hub } from '../hub/hub.ts'
+import { requireScope } from '../auth/service.ts'
 import type { SecretVault } from '../sources/secrets.ts'
 import type { Log } from '../util/logger.ts'
 import {
@@ -358,24 +359,28 @@ export class McpRelayService {
       }
       if (claims.did) {
         const dev = (
-          await this.db.query<{ revoked_at: number | null }>(
-            `SELECT revoked_at FROM devices WHERE id = $1`,
+          await this.db.query<{ revoked_at: number | null; node_hello: { agents?: Array<{ id: string }> } | null }>(
+            `SELECT revoked_at, node_hello FROM devices WHERE id = $1`,
             [claims.did],
           )
         ).rows[0]
         if (!dev || dev.revoked_at !== null) {
           throw new ProtocolError('E_TOKEN_REVOKED', 'device token was revoked')
         }
+        if (
+          claims.aid !== 'chief'
+          && claims.aid !== 'dsh'
+          && Array.isArray(dev.node_hello?.agents)
+          && !dev.node_hello.agents.some((a) => a.id === claims.aid)
+        ) {
+          throw new ProtocolError('E_TOKEN_REVOKED', 'bot was removed from device')
+        }
       }
       return { agentId: claims.aid }
     }
 
-    // 2 & 3) Agent-scoped token (`allowAgent: true`) or regular client/device/admin token
+    // 2 & 3) Agent-scoped token (`allowAgent: true`) or client(write+)/admin token
     const p = await this.hub.auth.authenticate(token, req.ip, { allowAgent: true })
-    if (p.kind === 'token' && p.agent === true) {
-      return { agentId: p.agentId ?? 'chief' }
-    }
-
     const headerAgentId = req.headers['x-anywhere-agent-id']
     const queryAgentId = (req.query as Record<string, unknown> | undefined)?.['agentId']
     const explicit =
@@ -384,6 +389,24 @@ export class McpRelayService {
         : typeof queryAgentId === 'string' && queryAgentId.trim().length > 0
           ? queryAgentId.trim()
           : undefined
+
+    if (p.kind === 'token' && p.agent === true) {
+      const boundAgentId = p.agentId ?? (p.botKind === undefined || p.botKind === 'chief' ? 'chief' : undefined)
+      if (!boundAgentId) {
+        throw new ProtocolError('E_FORBIDDEN', 'agent token is missing bound bot identity')
+      }
+      if (explicit !== undefined && explicit !== boundAgentId) {
+        throw new ProtocolError('E_FORBIDDEN', 'X-Anywhere-Agent-Id cannot override token-bound bot identity')
+      }
+      return { agentId: boundAgentId }
+    }
+
+    if (p.kind === 'token') {
+      if (p.role !== 'client') {
+        throw new ProtocolError('E_FORBIDDEN', 'device tokens cannot invoke MCP relay with an arbitrary agent id')
+      }
+      requireScope(p, 'write', 'calling MCP relay')
+    }
 
     if (!explicit) {
       throw new ProtocolError('E_VALIDATION', 'X-Anywhere-Agent-Id header or agentId query parameter is required')

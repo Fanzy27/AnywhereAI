@@ -31,6 +31,7 @@ import {
 import type { DeviceTool, RemoteDiscoveryBridge, RemoteFsBridge, TerminalController } from '../node.ts'
 import type { ExternalRunState, ImportedHistoryBatch } from '../adapters/types.ts'
 import { sanitizeSegment, type RemoteAttachmentStager } from '../attachments.ts'
+import { trimIncompleteUtf8Tail } from '../file-access.ts'
 
 const MAX_READ_BYTES = 1_048_576
 const MAX_WRITE_BYTES = 1_048_576
@@ -70,7 +71,54 @@ function hasErrorSentinel(res: { code: number | null; stdout: string }, sentinel
   return res.stdout.split(/\r?\n/).some((line) => line.trim() === sentinel)
 }
 
-/** Pure POSIX `/bin/sh` helper that resolves symlink targets (and nearest existing ancestors) to block `~/.ssh` escapes. */
+const REMOTE_SENSITIVE_HOME_RELS = [
+  '.ssh', '.aws', '.gnupg', '.kube', '.docker', '.azure', '.gcloud', '.config/gcloud',
+  '.netrc', '.npmrc', '.pypirc', '.git-credentials', '.pgpass',
+  '.claude', '.codex', '.dsh', '.anywhereai', 'Library/Keychains',
+] as const
+
+const REMOTE_SENSITIVE_SYS_PATHS = [
+  '/etc/anywhereai', '/etc/shadow', '/etc/gshadow', '/etc/sudoers', '/etc/sudoers.d', '/etc/ssl/private',
+  '/var/lib/anywhereai/data', '/var/lib/anywhereai-chief',
+] as const
+
+const REMOTE_PROC_SECRET_RE = /^\/proc\/(?:\d+|self|thread-self)\/(?:environ|mem|maps|pagemap|fd(?:\/|$)|root(?:\/|$))/
+
+function isRemotePathForbidden(p: string, cleanHome: string): boolean {
+  const norm = posix.normalize(p)
+  if (REMOTE_PROC_SECRET_RE.test(norm)) return true
+  for (const sys of REMOTE_SENSITIVE_SYS_PATHS) {
+    if (isWithinPosix(norm, sys)) return true
+  }
+  for (const rel of REMOTE_SENSITIVE_HOME_RELS) {
+    if (isWithinPosix(norm, posix.join(cleanHome, rel))) return true
+  }
+  return false
+}
+
+const PY_SENSITIVE_GUARD = [
+  'def aa_is_forbidden(rp, ssh_dir):',
+  '  def inside(c, r):',
+  '    return c == r or c.startswith((r if r.endswith("/") else r + "/"))',
+  '  if rp.startswith("/proc/"):',
+  '    parts = rp.split("/")',
+  '    if len(parts) >= 4 and (parts[2].isdigit() or parts[2] in ("self", "thread-self")) and parts[3] in ("environ", "mem", "maps", "pagemap", "fd", "root"):',
+  '      return True',
+  `  for s in (${REMOTE_SENSITIVE_SYS_PATHS.map((p) => JSON.stringify(p)).join(', ')}):`,
+  '    if inside(rp, s) or inside(rp, os.path.realpath(s)):',
+  '      return True',
+  '  rssh = os.path.realpath(ssh_dir)',
+  '  if inside(rp, rssh):',
+  '    return True',
+  '  shome = os.path.dirname(ssh_dir)',
+  '  rhome = os.path.realpath(shome)',
+  `  for rel in (${REMOTE_SENSITIVE_HOME_RELS.map((p) => JSON.stringify(p)).join(', ')}):`,
+  '    if inside(rp, os.path.join(shome, rel)) or inside(rp, os.path.join(rhome, rel)) or inside(rp, os.path.realpath(os.path.join(rhome, rel))):',
+  '      return True',
+  '  return False',
+].join('\n')
+
+/** Pure POSIX `/bin/sh` helper that resolves symlink targets (and nearest existing ancestors) to block sensitive host/home escapes. */
 const POSIX_SH_SSH_GUARD = [
   'aa_resolve_path() {',
   '  _cur="$1"; _hops=0',
@@ -117,10 +165,13 @@ const POSIX_SH_SSH_GUARD = [
   '  _rt=$(aa_resolve_path "$_target") || { [ -L "$_target" ] && { echo "__AA_FORBIDDEN__"; exit 5; }; return 0; }',
   '  _rs=$(aa_resolve_path "$_ssh") || _rs="$_ssh"',
   '  case "$_rt" in "$_rs"|"$_rs"/*) echo "__AA_FORBIDDEN__"; exit 5 ;; esac',
+  '  case "$_rt" in /etc/anywhereai|/etc/anywhereai/*|/etc/shadow|/etc/gshadow|/etc/sudoers|/etc/sudoers.d|/etc/sudoers.d/*|/etc/ssl/private|/etc/ssl/private/*|/var/lib/anywhereai/data|/var/lib/anywhereai/data/*|/var/lib/anywhereai-chief|/var/lib/anywhereai-chief/*|/proc/*/environ|/proc/*/mem|/proc/*/maps|/proc/*/pagemap|/proc/*/fd|/proc/*/fd/*|/proc/*/root|/proc/*/root/*) echo "__AA_FORBIDDEN__"; exit 5 ;; esac',
   '  _shome=$(dirname "$_ssh")',
   '  _rshome=$(aa_resolve_path "$_shome") || _rshome="$_shome"',
-  '  _rs2="$_rshome/.ssh"',
-  '  case "$_rt" in "$_rs2"|"$_rs2"/*) echo "__AA_FORBIDDEN__"; exit 5 ;; esac',
+  `  for _rel in ${REMOTE_SENSITIVE_HOME_RELS.join(' ')}; do`,
+  '    _p1="$_shome/$_rel"; _p2="$_rshome/$_rel"',
+  '    case "$_rt" in "$_p1"|"$_p1"/*|"$_p2"|"$_p2"/*) echo "__AA_FORBIDDEN__"; exit 5 ;; esac',
+  '  done',
   '}',
 ].join('\n')
 
@@ -156,8 +207,8 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
   const statInflight = new Map<string, Promise<ResultOf<'node.file.stat'>>>()
   const assertReadable = (rawPath: unknown): string => {
     const p = assertRemotePath(rawPath, 'path', cleanHome)
-    if (isWithinPosix(p, sshDir)) {
-      throw new ProtocolError('E_FORBIDDEN', 'reading remote ~/.ssh is forbidden')
+    if (isRemotePathForbidden(p, cleanHome)) {
+      throw new ProtocolError('E_FORBIDDEN', 'access to remote sensitive path is forbidden', { path: p, reason: 'sensitive_path' } as never)
     }
     return p
   }
@@ -174,15 +225,14 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         const qHome = shellQuote(cleanHome)
         const qSsh = shellQuote(sshDir)
         const script = [
+          POSIX_SH_SSH_GUARD,
           `t=$(cd ${qTarget} 2>/dev/null && pwd -P) || { echo "__AA_NODIR__"; exit 2; }`,
-          `h=$(cd ${qHome} 2>/dev/null && pwd -P) || h=${qHome}`,
-          `s=$(cd ${qSsh} 2>/dev/null && pwd -P) || s="$h/.ssh"`,
-          'case "$t" in "$s"|"$s"/*|"$h/.ssh"|"$h/.ssh"/*) echo "__AA_FORBIDDEN__"; exit 5 ;; esac',
+          `aa_check_not_ssh "$t" ${qSsh}`,
           'printf "REAL\\t%s\\n" "$t"',
         ].join('\n')
         const res = await transport.execShell(script, { timeoutMs: 10_000 })
         if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
-          throw new ProtocolError('E_FORBIDDEN', 'reading remote ~/.ssh is forbidden', { path: target } as never)
+          throw new ProtocolError('E_FORBIDDEN', 'access to remote sensitive path is forbidden', { path: target, reason: 'sensitive_path' } as never)
         }
         const realLine = res.stdout.split(/\r?\n/).find((l) => l.startsWith('REAL\t'))
         const resolved = realLine ? realLine.slice(5).trim() : res.stdout.split(/\r?\n/).map((l) => l.trim()).find((l) => l.startsWith('/'))
@@ -190,8 +240,8 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
           throw new ProtocolError('E_VALIDATION', 'remote working directory does not exist')
         }
         const norm = posix.normalize(resolved)
-        if (isWithinPosix(norm, sshDir)) {
-          throw new ProtocolError('E_FORBIDDEN', 'reading remote ~/.ssh is forbidden', { path: target } as never)
+        if (isRemotePathForbidden(norm, cleanHome)) {
+          throw new ProtocolError('E_FORBIDDEN', 'access to remote sensitive path is forbidden', { path: target, reason: 'sensitive_path' } as never)
         }
         cwdCache.set(target, { resolved: norm, at: Date.now() })
         if (cwdCache.size > 64) {
@@ -211,12 +261,9 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
       const pyBrowse = [
         'import errno, os, sys',
         'p, ssh_dir = sys.argv[1], sys.argv[2]',
-        'def inside(c, r):',
-        '  return c == r or c.startswith((r if r.endswith("/") else r + "/"))',
+        PY_SENSITIVE_GUARD,
         'real = os.path.realpath(p)',
-        'rssh = os.path.realpath(ssh_dir)',
-        'rssh2 = os.path.join(os.path.realpath(os.path.dirname(ssh_dir)), ".ssh")',
-        'if inside(real, rssh) or inside(real, rssh2):',
+        'if aa_is_forbidden(real, ssh_dir):',
         '  print("__AA_FORBIDDEN__"); sys.exit(5)',
         'try:',
         '  if not os.path.isdir(real):',
@@ -258,7 +305,7 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
       ].join('\n')
       const res = await transport.execShell(script, { timeoutMs: 15_000 })
       if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
-        throw new ProtocolError('E_FORBIDDEN', 'reading remote ~/.ssh is forbidden', { path: requested } as never)
+        throw new ProtocolError('E_FORBIDDEN', 'access to remote sensitive path is forbidden', { path: requested, reason: 'sensitive_path' } as never)
       }
       if (hasErrorSentinel(res, '__AA_ELOOP__', 6)) {
         throw new ProtocolError('E_VALIDATION', 'too many levels of symbolic links', { path: requested } as never)
@@ -316,7 +363,7 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         { timeoutMs: 10_000 },
       )
       if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
-        throw new ProtocolError('E_FORBIDDEN', 'reading or modifying remote ~/.ssh is forbidden', { path: target } as never)
+        throw new ProtocolError('E_FORBIDDEN', 'access to remote sensitive path is forbidden', { path: target, reason: 'sensitive_path' } as never)
       }
       const resolved = res.stdout.split(/\r?\n/).map((l) => l.trim()).find((l) => l.startsWith('/'))
       if (res.code !== 0 || !resolved) {
@@ -338,12 +385,9 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         const pyStat = [
           'import errno, os, stat, sys',
           'p, ssh_dir = sys.argv[1], sys.argv[2]',
-          'def inside(c, r):',
-          '  return c == r or c.startswith((r if r.endswith("/") else r + "/"))',
+          PY_SENSITIVE_GUARD,
           'rp = os.path.realpath(p)',
-          'rssh = os.path.realpath(ssh_dir)',
-          'rssh2 = os.path.join(os.path.realpath(os.path.dirname(ssh_dir)), ".ssh")',
-          'if inside(rp, rssh) or inside(rp, rssh2):',
+          'if aa_is_forbidden(rp, ssh_dir):',
           '  print("__AA_FORBIDDEN__"); sys.exit(5)',
           'try:',
           '  st = os.stat(p)',
@@ -387,16 +431,16 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         ].join('\n')
         const res = await transport.execShell(script, { timeoutMs: 15_000 })
         if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
-          throw new ProtocolError('E_FORBIDDEN', 'reading remote ~/.ssh is forbidden', { path: target } as never)
+          throw new ProtocolError('E_FORBIDDEN', 'access to remote sensitive path is forbidden', { path: target, reason: 'sensitive_path' } as never)
         }
         if (hasErrorSentinel(res, '__AA_ELOOP__', 6)) {
           throw new ProtocolError('E_VALIDATION', 'too many levels of symbolic links', { path: target } as never)
         }
         if (hasErrorSentinel(res, '__AA_NOFILE__', 2)) {
-          throw new ProtocolError('E_NOT_FOUND', 'remote file does not exist', { path: target } as never)
+          throw new ProtocolError('E_NOT_FOUND', 'remote file does not exist', { path: target, reason: 'file_not_found' } as never)
         }
         if (hasErrorSentinel(res, '__AA_EACCES__', 4)) {
-          throw new ProtocolError('E_FORBIDDEN', 'remote file permission denied', { path: target } as never)
+          throw new ProtocolError('E_FORBIDDEN', 'remote file permission denied', { path: target, reason: 'permission_denied' } as never)
         }
         const statLine = res.stdout.split(/\r?\n/).find((l) => l.startsWith('STAT\t'))
         if (res.code !== 0 || !statLine) {
@@ -441,12 +485,9 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
       const pyChunk = [
         'import base64, errno, os, stat, sys',
         'p, off, n, ssh_dir = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]',
-        'def inside(c, r):',
-        '  return c == r or c.startswith((r if r.endswith("/") else r + "/"))',
+        PY_SENSITIVE_GUARD,
         'rp = os.path.realpath(p)',
-        'rssh = os.path.realpath(ssh_dir)',
-        'rssh2 = os.path.join(os.path.realpath(os.path.dirname(ssh_dir)), ".ssh")',
-        'if inside(rp, rssh) or inside(rp, rssh2):',
+        'if aa_is_forbidden(rp, ssh_dir):',
         '  print("__AA_FORBIDDEN__"); sys.exit(5)',
         'try:',
         '  st = os.stat(rp)',
@@ -502,13 +543,13 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
       ].join('\n')
       const res = await transport.execShell(script, { timeoutMs: 20_000 })
       if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
-        throw new ProtocolError('E_FORBIDDEN', 'reading remote ~/.ssh is forbidden', { path: target } as never)
+        throw new ProtocolError('E_FORBIDDEN', 'access to remote sensitive path is forbidden', { path: target, reason: 'sensitive_path' } as never)
       }
       if (hasErrorSentinel(res, '__AA_ELOOP__', 6)) {
         throw new ProtocolError('E_VALIDATION', 'too many levels of symbolic links', { path: target } as never)
       }
       if (hasErrorSentinel(res, '__AA_NOFILE__', 2)) {
-        throw new ProtocolError('E_NOT_FOUND', 'remote file does not exist', { path: target } as never)
+        throw new ProtocolError('E_NOT_FOUND', 'remote file does not exist', { path: target, reason: 'file_not_found' } as never)
       }
       if (hasErrorSentinel(res, '__AA_ISDIR__', 7)) {
         throw new ProtocolError('E_VALIDATION', 'remote path is not a regular file', { path: target, kind: 'dir' } as never)
@@ -517,7 +558,7 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         throw new ProtocolError('E_VALIDATION', 'remote path is not a regular file', { path: target } as never)
       }
       if (hasErrorSentinel(res, '__AA_EACCES__', 4)) {
-        throw new ProtocolError('E_FORBIDDEN', 'remote file permission denied', { path: target } as never)
+        throw new ProtocolError('E_FORBIDDEN', 'remote file permission denied', { path: target, reason: 'permission_denied' } as never)
       }
       const chunkIdx = res.stdout.indexOf('CHUNK\t')
       const chunkOut = chunkIdx >= 0 ? res.stdout.slice(chunkIdx) : res.stdout
@@ -547,7 +588,16 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
   }
 }
 
-const readSchema = { type: 'object', properties: { path: { type: 'string' }, maxBytes: { type: 'integer', minimum: 1, maximum: MAX_READ_BYTES } }, required: ['path'], additionalProperties: false }
+const readSchema = {
+  type: 'object',
+  properties: {
+    path: { type: 'string' },
+    offset: { type: 'integer', minimum: 0 },
+    maxBytes: { type: 'integer', minimum: 1, maximum: MAX_READ_BYTES },
+  },
+  required: ['path'],
+  additionalProperties: false,
+}
 const listSchema = { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false }
 const writeSchema = { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'], additionalProperties: false }
 
@@ -558,29 +608,31 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
 
   const assertReadableOrWritable = (rawPath: unknown): string => {
     const p = assertRemotePath(rawPath, 'path', cleanHome)
-    if (isWithinPosix(p, sshDir)) {
-      throw new ProtocolError('E_FORBIDDEN', 'reading or modifying remote ~/.ssh is forbidden')
+    if (isRemotePathForbidden(p, cleanHome)) {
+      throw new ProtocolError('E_FORBIDDEN', 'reading or modifying remote sensitive path is forbidden', { path: p, reason: 'sensitive_path' } as never)
     }
     return p
   }
 
   return [
     {
-      decl: { name: 'fs.read', tier: 'read', scope: 'workspace', schema: readSchema, description: 'Read a UTF-8 text file on the remote SSH host (any absolute path).' },
+      decl: { name: 'fs.read', tier: 'read', scope: 'workspace', schema: readSchema, description: 'Read a UTF-8 text file on the remote SSH host (supports optional byte offset + maxBytes for large files).' },
       async run(args) {
         const path = assertReadableOrWritable(args['path'])
+        const rawOffset = args['offset']
+        if (rawOffset !== undefined && (typeof rawOffset !== 'number' || !Number.isSafeInteger(rawOffset) || rawOffset < 0)) {
+          throw new ProtocolError('E_VALIDATION', 'offset must be a non-negative integer', { field: 'offset' } as never)
+        }
+        const offset = rawOffset ?? 0
         const maxBytes = typeof args['maxBytes'] === 'number' && Number.isSafeInteger(args['maxBytes'])
           ? Math.min(Math.max(1, args['maxBytes']), MAX_READ_BYTES)
           : MAX_READ_BYTES
         const pyRead = [
           'import base64, errno, os, stat, sys',
-          'p, n, ssh_dir = sys.argv[1], int(sys.argv[2]), sys.argv[3]',
-          'def inside(c, r):',
-          '  return c == r or c.startswith((r if r.endswith("/") else r + "/"))',
+          'p, off, n, ssh_dir = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]',
+          PY_SENSITIVE_GUARD,
           'rp = os.path.realpath(p)',
-          'rssh = os.path.realpath(ssh_dir)',
-          'rssh2 = os.path.join(os.path.realpath(os.path.dirname(ssh_dir)), ".ssh")',
-          'if inside(rp, rssh) or inside(rp, rssh2):',
+          'if aa_is_forbidden(rp, ssh_dir):',
           '  print("__AA_FORBIDDEN__"); sys.exit(5)',
           'try:',
           '  st = os.stat(rp)',
@@ -598,6 +650,8 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
           '  print("__AA_NOTFILE__"); sys.exit(3)',
           'try:',
           '  with open(rp, "rb") as f:',
+          '    if off > 0:',
+          '      f.seek(off)',
           '    data = f.read(n)',
           'except PermissionError:',
           '  print("__AA_EACCES__"); sys.exit(4)',
@@ -610,37 +664,39 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
         ].join('\n')
         const shRead = [
           POSIX_SH_SSH_GUARD,
-          'p="$1"; n="$2"; ssh_dir="$3"',
+          'p="$1"; off="$2"; n="$3"; ssh_dir="$4"',
           'aa_check_not_ssh "$p" "$ssh_dir"',
           '[ -e "$p" ] || { echo "__AA_NOFILE__"; exit 2; }',
           '[ -f "$p" ] || { echo "__AA_NOTFILE__"; exit 3; }',
           '[ -r "$p" ] || { echo "__AA_EACCES__"; exit 4; }',
           'sz=$(stat -L -c "%s" "$p" 2>/dev/null || stat -L -f "%z" "$p" 2>/dev/null || wc -c < "$p" 2>/dev/null | tr -d " \\t\\r\\n")',
           'printf "READ\\t%s\\t-1\\n" "${sz:-0}"',
-          'head -c "$n" "$p" | base64 | tr -d "\\r\\n"',
+          'if [ "$off" -lt "${sz:-0}" ]; then',
+          '  tail -c "+$((off + 1))" "$p" | head -c "$n" | base64 | tr -d "\\r\\n"',
+          'fi',
         ].join('\n')
         const script = [
           `if command -v python3 >/dev/null 2>&1; then`,
-          `  python3 -c ${shellQuote(pyRead)} ${shellQuote(path)} ${String(maxBytes)} ${shellQuote(sshDir)}`,
+          `  python3 -c ${shellQuote(pyRead)} ${shellQuote(path)} ${String(offset)} ${String(maxBytes)} ${shellQuote(sshDir)}`,
           `else`,
-          `  /bin/sh -c ${shellQuote(shRead)} _ ${shellQuote(path)} ${String(maxBytes)} ${shellQuote(sshDir)}`,
+          `  /bin/sh -c ${shellQuote(shRead)} _ ${shellQuote(path)} ${String(offset)} ${String(maxBytes)} ${shellQuote(sshDir)}`,
           `fi`,
         ].join('\n')
-        const res = await transport.execShell(script, { timeoutMs: 15_000 })
+        const res = await transport.execShell(script, { timeoutMs: 20_000 })
         if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
-          throw new ProtocolError('E_FORBIDDEN', 'reading or modifying remote ~/.ssh is forbidden', { path } as never)
+          throw new ProtocolError('E_FORBIDDEN', 'access to remote sensitive path is forbidden', { path, reason: 'sensitive_path' } as never)
         }
         if (hasErrorSentinel(res, '__AA_ELOOP__', 6)) {
           throw new ProtocolError('E_VALIDATION', 'too many levels of symbolic links', { path } as never)
         }
         if (hasErrorSentinel(res, '__AA_EACCES__', 4)) {
-          throw new ProtocolError('E_FORBIDDEN', 'remote file permission denied', { path } as never)
+          throw new ProtocolError('E_FORBIDDEN', 'remote file permission denied', { path, reason: 'permission_denied' } as never)
         }
         if (hasErrorSentinel(res, '__AA_NOTFILE__', 3)) {
           throw new ProtocolError('E_VALIDATION', 'remote path is not a regular file', { path } as never)
         }
         if (hasErrorSentinel(res, '__AA_NOFILE__', 2)) {
-          throw new ProtocolError('E_NOT_FOUND', 'remote file does not exist', { path } as never)
+          throw new ProtocolError('E_NOT_FOUND', 'remote file does not exist', { path, reason: 'file_not_found' } as never)
         }
         const readIdx = res.stdout.indexOf('READ\t')
         if (res.code === 0 && readIdx >= 0) {
@@ -649,13 +705,20 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
           const header = (nl >= 0 ? chunk.slice(0, nl) : chunk).trim()
           const b64 = (nl >= 0 ? chunk.slice(nl + 1) : '').replace(/\s+/g, '')
           const parts = header.split('\t')
-          const totalSize = Number.parseInt(parts[1] ?? '0', 10)
-          const buf = b64.length > 0 ? Buffer.from(b64, 'base64') : Buffer.alloc(0)
+          const parsedTotal = Number.parseInt(parts[1] ?? '0', 10)
+          const rawBuf = b64.length > 0 ? Buffer.from(b64, 'base64') : Buffer.alloc(0)
+          const totalBytes = Number.isFinite(parsedTotal) && parsedTotal >= 0 ? parsedTotal : offset + rawBuf.length
+          const atEof = offset + rawBuf.length >= totalBytes || rawBuf.length === 0
+          const slice = atEof ? rawBuf : trimIncompleteUtf8Tail(rawBuf)
+          const eof = offset + slice.length >= totalBytes || slice.length === 0
+          const includePaging = rawOffset !== undefined || !eof
           return {
             path,
-            text: buf.toString('utf8'),
-            bytes: buf.length,
-            truncated: Number.isFinite(totalSize) ? totalSize > buf.length : false,
+            text: slice.toString('utf8'),
+            bytes: slice.length,
+            truncated: !eof,
+            ...(includePaging ? { offset, totalBytes, eof } : {}),
+            ...(!eof ? { nextOffset: offset + slice.length } : {}),
           }
         }
         const sizeIdx = res.stdout.indexOf('SIZE\t')
@@ -668,7 +731,17 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
         const body = nl >= 0 ? tail.slice(nl + 1) : ''
         const totalSize = header.startsWith('SIZE\t') ? Number.parseInt(header.slice(5).trim(), 10) : Buffer.byteLength(body)
         const bytes = Buffer.byteLength(body, 'utf8')
-        return { path, text: body, bytes, truncated: Number.isFinite(totalSize) ? totalSize > bytes : false }
+        const totalBytes = Number.isFinite(totalSize) && totalSize >= 0 ? totalSize : offset + bytes
+        const eof = offset + bytes >= totalBytes || bytes === 0
+        const includePaging = rawOffset !== undefined || !eof
+        return {
+          path,
+          text: body,
+          bytes,
+          truncated: !eof,
+          ...(includePaging ? { offset, totalBytes, eof } : {}),
+          ...(!eof ? { nextOffset: offset + bytes } : {}),
+        }
       },
     },
     {
@@ -678,12 +751,9 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
         const pyList = [
           'import errno, os, stat, sys',
           'p, ssh_dir = sys.argv[1], sys.argv[2]',
-          'def inside(c, r):',
-          '  return c == r or c.startswith((r if r.endswith("/") else r + "/"))',
+          PY_SENSITIVE_GUARD,
           'rp = os.path.realpath(p)',
-          'rssh = os.path.realpath(ssh_dir)',
-          'rssh2 = os.path.join(os.path.realpath(os.path.dirname(ssh_dir)), ".ssh")',
-          'if inside(rp, rssh) or inside(rp, rssh2):',
+          'if aa_is_forbidden(rp, ssh_dir):',
           '  print("__AA_FORBIDDEN__"); sys.exit(5)',
           'try:',
           '  st = os.stat(rp)',
@@ -748,16 +818,16 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
         ].join('\n')
         const res = await transport.execShell(script, { timeoutMs: 15_000 })
         if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
-          throw new ProtocolError('E_FORBIDDEN', 'reading or modifying remote ~/.ssh is forbidden', { path } as never)
+          throw new ProtocolError('E_FORBIDDEN', 'access to remote sensitive path is forbidden', { path, reason: 'sensitive_path' } as never)
         }
         if (hasErrorSentinel(res, '__AA_ELOOP__', 6)) {
           throw new ProtocolError('E_VALIDATION', 'too many levels of symbolic links', { path } as never)
         }
         if (hasErrorSentinel(res, '__AA_EACCES__', 4)) {
-          throw new ProtocolError('E_FORBIDDEN', 'remote directory permission denied', { path } as never)
+          throw new ProtocolError('E_FORBIDDEN', 'remote directory permission denied', { path, reason: 'permission_denied' } as never)
         }
         if (res.code !== 0 || hasErrorSentinel(res, '__AA_NODIR__', 2)) {
-          throw new ProtocolError('E_NOT_FOUND', 'remote directory does not exist', { path } as never)
+          throw new ProtocolError('E_NOT_FOUND', 'remote directory does not exist', { path, reason: 'file_not_found' } as never)
         }
         const entries: Array<{ name: string; kind: 'file' | 'dir' | 'symlink' | 'other'; size?: number; mtimeMs?: number }> = []
         for (const line of res.stdout.split(/\r?\n/)) {
@@ -794,13 +864,10 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
         const pyWrite = [
           'import base64, errno, os, sys',
           'p, d, tmp, ssh_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]',
-          'def inside(c, r):',
-          '  return c == r or c.startswith((r if r.endswith("/") else r + "/"))',
-          'rssh = os.path.realpath(ssh_dir)',
-          'rssh2 = os.path.join(os.path.realpath(os.path.dirname(ssh_dir)), ".ssh")',
+          PY_SENSITIVE_GUARD,
           'rp = os.path.realpath(p)',
           'rd = os.path.realpath(d)',
-          'if inside(rp, rssh) or inside(rp, rssh2) or inside(rd, rssh) or inside(rd, rssh2):',
+          'if os.path.islink(p) or aa_is_forbidden(rp, ssh_dir) or aa_is_forbidden(rd, ssh_dir):',
           '  print("__AA_FORBIDDEN__"); sys.exit(5)',
           'if os.path.isdir(p):',
           '  print("__AA_ISDIR__"); sys.exit(3)',
@@ -844,13 +911,13 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
         ].join('\n')
         const res = await transport.execShell(script, { timeoutMs: 15_000, stdin: b64 })
         if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
-          throw new ProtocolError('E_FORBIDDEN', 'reading or modifying remote ~/.ssh is forbidden', { path } as never)
+          throw new ProtocolError('E_FORBIDDEN', 'access to remote sensitive path is forbidden', { path, reason: 'sensitive_path' } as never)
         }
         if (hasErrorSentinel(res, '__AA_ELOOP__', 6)) {
           throw new ProtocolError('E_VALIDATION', 'too many levels of symbolic links', { path } as never)
         }
         if (hasErrorSentinel(res, '__AA_EACCES__', 4)) {
-          throw new ProtocolError('E_FORBIDDEN', 'remote file permission denied', { path } as never)
+          throw new ProtocolError('E_FORBIDDEN', 'remote file permission denied', { path, reason: 'permission_denied' } as never)
         }
         if (hasErrorSentinel(res, '__AA_ISDIR__', 3)) {
           throw new ProtocolError('E_VALIDATION', 'remote path is a directory', { path } as never)

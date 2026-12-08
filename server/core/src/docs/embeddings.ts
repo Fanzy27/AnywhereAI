@@ -5,6 +5,7 @@
 import { isHtmlDocPath, stripHtmlToText } from '@anywhereai/docs'
 import type { Config } from '../config.ts'
 import type { Db } from '../db/pool.ts'
+import { isSealedPath } from './paths.ts'
 import type { Log } from '../util/logger.ts'
 import { KeyedQueue } from '../util/sync.ts'
 import { onDocCommitted } from './commit.ts'
@@ -181,7 +182,7 @@ export class DocEmbedder {
   enqueue(paths: string[]): void {
     if (!this.pgvectorEnabled || !this.embedder.configured) return
     for (const p of paths) {
-      if (p.startsWith('sealed/')) continue
+      if (isSealedPath(p)) continue
       if (this.debounceMs === 0) { this.run(p); continue }
       const prev = this.timers.get(p)
       if (prev) clearTimeout(prev)
@@ -201,7 +202,7 @@ export class DocEmbedder {
 
   async embedDoc(path: string): Promise<boolean> {
     if (!this.pgvectorEnabled || !this.embedder.configured) return false
-    if (path.startsWith('sealed/')) return false
+    if (isSealedPath(path)) return false
     try {
       const probe = await detectPgvectorReady(this.db)
       if (!probe.ready) return false
@@ -217,7 +218,7 @@ export class DocEmbedder {
         [path],
       )
       const row = r.rows[0]
-      if (!row || row.agent_access === 'none' || row.path.startsWith('sealed/')) return false
+      if (!row || row.agent_access === 'none' || isSealedPath(row.path)) return false
       if (row.embedding_hash === row.body_hash && row.embedding_model === this.embedder.model) return false
       const vecs = await this.embedder.embed([formatDocEmbeddingInput(row.path, row.body)])
       const vec = vecs[0]

@@ -96,11 +96,14 @@ test('Refined Hub MCP surface: exact per-role tool counts, zero removed tools, C
     }
 
     // 3. Custom subordinate Bot sees exact 11 default tools (must NOT receive todo_add)
-    const subTools = await mcpList(env, chiefTok, { 'x-anywhere-bot-id': 'bot_custom_1' })
+    const subProv = await env.http('POST', '/api/v1/chief/custom-bot', { body: { agentId: 'bot_custom_1' } })
+    assert.equal(subProv.status, 200, JSON.stringify(subProv.body))
+    const subTok = subProv.body.token as string
+    const subTools = await mcpList(env, subTok)
     assert.equal(subTools.length, 11)
     assert.equal(subTools.some((t) => t.name === 'todo_add'), false, 'Custom subordinate Bot must not see todo_add')
     assert.deepEqual(subTools.map((t) => t.name).sort(), [...CUSTOM_BOT_DEFAULT_TOOL_NAMES].sort())
-    const subTodoDenied = await mcpCall(env, chiefTok, 'todo_add', { text: 'Not allowed for custom bot' }, { 'x-anywhere-bot-id': 'bot_custom_1' })
+    const subTodoDenied = await mcpCall(env, subTok, 'todo_add', { text: 'Not allowed for custom bot' })
     assert.equal(subTodoDenied.ok, false)
     assert.equal(subTodoDenied.code, 'E_FORBIDDEN')
 

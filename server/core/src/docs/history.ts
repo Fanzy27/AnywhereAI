@@ -116,12 +116,12 @@ export async function resolveRevisionRows<T extends { revision: number | string;
   return out
 }
 
-export interface ChangesetDocBodies { path: string; prev_body: string | null; next_body: string | null }
+export interface ChangesetDocBodies { path: string; prev_body: string | null; next_body: string | null; prev_agent_access?: 'open' | 'read' | 'none' | null | undefined }
 
 /** Undo data of a changeset with references resolved to text. Same shape as the pre-0073 `changeset_docs` rows. */
 export async function readChangesetDocs(q: DocQ, changesetId: string): Promise<ChangesetDocBodies[]> {
-  const rows = (await q.query<{ path: string; prev_body: string | null; next_body: string | null; prev_rev: string | null; next_rev: string | null }>(
-    'SELECT path, prev_body, next_body, prev_rev, next_rev FROM changeset_docs WHERE changeset_id = $1 ORDER BY path',
+  const rows = (await q.query<{ path: string; prev_body: string | null; next_body: string | null; prev_rev: string | null; next_rev: string | null; prev_agent_access: 'open' | 'read' | 'none' | null }>(
+    'SELECT path, prev_body, next_body, prev_rev, next_rev, prev_agent_access FROM changeset_docs WHERE changeset_id = $1 ORDER BY path',
     [changesetId],
   )).rows
   const out: ChangesetDocBodies[] = []
@@ -130,6 +130,7 @@ export async function readChangesetDocs(q: DocQ, changesetId: string): Promise<C
       path: r.path,
       prev_body: await resolveRef(q, r.path, r.prev_body, r.prev_rev),
       next_body: await resolveRef(q, r.path, r.next_body, r.next_rev),
+      prev_agent_access: r.prev_agent_access,
     })
   }
   return out

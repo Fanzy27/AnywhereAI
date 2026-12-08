@@ -9,7 +9,7 @@ import { isSealedPath } from './paths.ts'
 import type { RevertResult } from './types.ts'
 
 interface CsRow { id: string; reverted_at: number | null }
-interface CsDoc { path: string; prev_body: string | null; next_body: string | null }
+interface CsDoc { path: string; prev_body: string | null; next_body: string | null; prev_agent_access?: 'open' | 'read' | 'none' | null | undefined }
 
 const SQL_CHUNK = 250
 const likeEscape = (s: string): string => s.replace(/[\\%_]/g, (m) => '\\' + m)
@@ -100,8 +100,14 @@ export async function revert(changesetId: string, session: string, deps: DocDeps
       }
     }
 
-    // Preserve agent_access across move reverts (and always enforce 'none' for restored sealed/* docs, case-insensitively).
+    // Preserve agent_access across move reverts AND deletion reverts (never silently open a deleted 'none'/'read' doc,
+    // and always enforce 'none' for restored sealed/* docs, case-insensitively).
     const accessByPath = new Map<string, string>()
+    for (const d of docs) {
+      if (d.prev_body !== null && d.prev_agent_access) {
+        accessByPath.set(d.path, d.prev_agent_access)
+      }
+    }
     if (sourceToTarget.size > 0) {
       const targetAccRows = (await c.query<{ path: string; agent_access: string }>(
         'SELECT path, agent_access FROM documents WHERE path = ANY($1::text[])',
@@ -111,6 +117,16 @@ export async function revert(changesetId: string, session: string, deps: DocDeps
       for (const [oldP, newP] of sourceToTarget) {
         const acc = targetAcc.get(newP)
         if (acc) accessByPath.set(oldP, acc)
+      }
+    }
+    const missingAccPaths = restoredPaths.filter((p) => !accessByPath.has(p) && !cur.has(p))
+    if (missingAccPaths.length > 0) {
+      const prevRevAcc = (await c.query<{ path: string; agent_access: string }>(
+        `SELECT DISTINCT ON (path) path, agent_access FROM document_revisions WHERE path = ANY($1::text[]) ORDER BY path, revision DESC`,
+        [missingAccPaths],
+      )).rows
+      for (const row of prevRevAcc) {
+        if (row.agent_access && row.agent_access !== 'open') accessByPath.set(row.path, row.agent_access)
       }
     }
     for (const p of restoredPaths) {
@@ -150,7 +166,7 @@ export async function revert(changesetId: string, session: string, deps: DocDeps
     }
 
     const newCs = newId('cs')
-    await c.query('INSERT INTO changesets (id, session, description, reverts_id, created_at) VALUES ($1,$2,$3,$4,$5)', [newCs, session, `revert ${changesetId}`, changesetId, now])
+    await c.query('INSERT INTO changesets (id, session, description, reverts_id, source, created_at) VALUES ($1,$2,$3,$4,$5,$6)', [newCs, session, `revert ${changesetId}`, changesetId, 'human', now])
     const revisions: { path: string; revision: number; change: 'revert' }[] = []
     const emptyHash = sha256hex('')
 
@@ -239,9 +255,9 @@ export async function revert(changesetId: string, session: string, deps: DocDeps
         )
       }
       await c.query(
-        `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at)
-         SELECT t.path, $1, t.lang, t.rev, t.body, t.hash, t.prev_rev, 'revert', $2, $3
-           FROM unnest($4::text[], $5::text[], $6::bigint[], $7::text[], $8::text[], $9::bigint[]) AS t(path, lang, rev, body, hash, prev_rev)`,
+        `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at, agent_access)
+         SELECT t.path, $1, t.lang, t.rev, t.body, t.hash, t.prev_rev, 'revert', $2, $3, t.access
+           FROM unnest($4::text[], $5::text[], $6::bigint[], $7::text[], $8::text[], $9::bigint[], $10::text[]) AS t(path, lang, rev, body, hash, prev_rev, access)`,
         [
           session,
           newCs,
@@ -252,6 +268,7 @@ export async function revert(changesetId: string, session: string, deps: DocDeps
           slice.map((r) => r.prevBody ?? ''),
           slice.map((r) => r.hash),
           slice.map((r) => r.prev),
+          slice.map((r) => (isSealedPath(r.path) ? 'none' : (r.access ?? cur.get(r.path)?.agent_access ?? 'open'))),
         ],
       )
       await c.query(

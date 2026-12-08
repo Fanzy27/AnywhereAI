@@ -319,7 +319,7 @@ async function ensureBlobOnDisk(dest: string, data: Buffer): Promise<boolean> {
     haveBlob = st.isFile() && st.size === data.length
   } catch { /* write below */ }
   if (!haveBlob) {
-    await mkdir(dirname(dest), { recursive: true })
+    await mkdir(dirname(dest), { recursive: true, mode: 0o700 })
     const tmp = `${dest}.tmp-${randomBytes(6).toString('hex')}`
     try {
       await writeFile(tmp, data, { mode: 0o600 })
@@ -620,7 +620,7 @@ export class AttachmentStore {
       })
     }
     const { name, mediaType, kind } = this.validateMeta(input)
-    await mkdir(this.rootDir, { recursive: true })
+    await mkdir(this.rootDir, { recursive: true, mode: 0o700 })
     const tmpPath = join(this.rootDir, `.incoming-${randomBytes(8).toString('hex')}.tmp`)
     const hash = createHash('sha256')
     let sizeBytes = 0
@@ -678,7 +678,7 @@ export class AttachmentStore {
               haveBlob = st.isFile() && st.size === sizeBytes
             } catch { /* move temp blob into place below */ }
             if (!haveBlob) {
-              await mkdir(dirname(dest), { recursive: true })
+              await mkdir(dirname(dest), { recursive: true, mode: 0o700 })
               await rename(tmpPath, dest)
               tmpConsumed = true
             }

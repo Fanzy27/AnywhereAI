@@ -132,7 +132,7 @@ test('obsidian preview + atomic single-changeset apply from .zip + sealed isolat
   const sealedRow = (await env.db.query<{ agent_access: string }>(`SELECT agent_access FROM documents WHERE path = 'sealed/credentials'`)).rows[0]
   assert.equal(sealedRow?.agent_access, 'none')
   const devReadSealed = await env.http('GET', '/api/v1/docs/sealed/credentials', { token: deviceToken })
-  assert.equal(devReadSealed.status, 403)
+  assert.equal(devReadSealed.status, 404)
 
   // Verify calendar doc was written with extracted Day Planner event
   const calDoc = await env.http('GET', '/api/v1/docs/calendar/2026-11', { token: clientToken })

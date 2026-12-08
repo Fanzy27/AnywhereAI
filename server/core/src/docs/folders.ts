@@ -5,7 +5,7 @@
 import { MAX_SEGMENTS } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import { commit, type DocDeps } from './commit.ts'
-import { CORE_ROOTS } from './paths.ts'
+import { CORE_ROOTS, isSealedPath } from './paths.ts'
 import { isSafeDocPath, type DocQ } from './types.ts'
 
 const folderMirrors = new WeakMap<Db, (folders: string[], removed?: string[]) => Promise<void>>()
@@ -30,11 +30,12 @@ export async function notifyFolders(db: Db, folders: string[], removed?: string[
 
 const likeEscape = (s: string): string => s.replace(/[\\%_]/g, (m) => '\\' + m)
 
-export function isValidFolderPath(p: string): boolean {
+export function isValidFolderPath(p: string, opts: { allowSealed?: boolean } = {}): boolean {
   if (!isSafeDocPath(p)) return false
   const segs = p.split('/')
   if (segs.length > MAX_SEGMENTS - 1) return false
   if (segs[0]?.toLowerCase() === 'system') return false
+  if (opts.allowSealed === false && isSealedPath(p)) return false
   return segs.every((s) => !s.startsWith('.') && !s.startsWith('_') && !/[:*?"<>|]/.test(s))
 }
 
@@ -45,25 +46,30 @@ export function ancestorDirs(path: string): string[] {
   return out
 }
 
-export async function listFolders(q: DocQ): Promise<string[]> {
+export async function listFolders(q: DocQ, opts: { excludeSealed?: boolean } = {}): Promise<string[]> {
   try {
-    const r = await q.query<{ path: string }>('SELECT path FROM document_folders ORDER BY path COLLATE "C"')
+    const where = opts.excludeSealed ? `WHERE lower(path) <> 'sealed' AND lower(path) NOT LIKE 'sealed/%'` : ''
+    const r = await q.query<{ path: string }>(`SELECT path FROM document_folders ${where} ORDER BY path COLLATE "C"`)
     return r.rows.map((x) => x.path)
   } catch {
     return []
   }
 }
 
-export async function listRedirects(q: DocQ): Promise<Record<string, string>> {
+export async function listRedirects(q: DocQ, opts: { excludeSealed?: boolean } = {}): Promise<Record<string, string>> {
   try {
+    const visClause = opts.excludeSealed
+      ? ` AND lower(r.old_path) <> 'sealed' AND lower(r.old_path) NOT LIKE 'sealed/%'
+          AND lower(r.new_path) <> 'sealed' AND lower(r.new_path) NOT LIKE 'sealed/%'
+          AND EXISTS (SELECT 1 FROM documents d WHERE d.path = r.new_path AND d.agent_access <> 'none')`
+      : ` AND EXISTS (SELECT 1 FROM documents d WHERE d.path = r.new_path)`
     const r = await q.query<{ old_path: string; new_path: string }>(
       `SELECT r.old_path, r.new_path
          FROM document_redirects r
          LEFT JOIN changesets cs ON cs.id = r.changeset_id
         WHERE r.old_path <> r.new_path
           AND (cs.id IS NULL OR cs.reverted_at IS NULL)
-          AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.path = r.old_path)
-          AND EXISTS (SELECT 1 FROM documents d WHERE d.path = r.new_path)`,
+          AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.path = r.old_path)${visClause}`,
     )
     return Object.fromEntries(r.rows.map((x) => [x.old_path, x.new_path]))
   } catch {
@@ -75,9 +81,10 @@ export type FolderOpResult =
   | { ok: true; folders: string[]; changeset_id?: string | undefined }
   | { ok: false; code: 'E_VALIDATION' | 'E_CORE_LOCKED' | 'E_CONFLICT' | 'E_NOT_FOUND'; message: string }
 
-export async function createFolder(db: Db, path: string, now = Date.now): Promise<FolderOpResult> {
+export async function createFolder(db: Db, path: string, now = Date.now, opts: { allowSealed?: boolean; excludeSealed?: boolean } = {}): Promise<FolderOpResult> {
   const clean = path.trim().replace(/^\/+|\/+$/g, '')
-  if (!isValidFolderPath(clean)) return { ok: false, code: 'E_VALIDATION', message: 'invalid folder path' }
+  if (opts.allowSealed === false && isSealedPath(clean)) return { ok: false, code: 'E_CORE_LOCKED', message: 'agents cannot create folders under sealed/' }
+  if (!isValidFolderPath(clean, { allowSealed: opts.allowSealed ?? true })) return { ok: false, code: 'E_VALIDATION', message: 'invalid folder path' }
   const ts = now()
   const dirs = ancestorDirs(clean)
   const folders = await db.tx(async (c) => {
@@ -90,7 +97,8 @@ export async function createFolder(db: Db, path: string, now = Date.now): Promis
     return listFolders(c)
   })
   await notifyFolders(db, folders)
-  return { ok: true, folders }
+  const visible = opts.excludeSealed ? folders.filter((f) => !isSealedPath(f)) : folders
+  return { ok: true, folders: visible }
 }
 
 export async function deleteFolder(

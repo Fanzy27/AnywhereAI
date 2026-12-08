@@ -360,50 +360,52 @@ test('6. Custom Subordinate Bot cannot resolve global source candidates, hijack 
       [JSON.stringify({ kind: 'task', title: 'Global Task', goal: 'Do global thing', doneWhen: ['Done'] }), Date.now()],
     )
 
-    const customHeaders = { 'x-anywhere-bot-id': 'bot_custom_sub' }
+    const customProv = await env.http('POST', '/api/v1/chief/custom-bot', { body: { agentId: 'bot_custom_sub' } })
+    assert.equal(customProv.status, 200, JSON.stringify(customProv.body))
+    const customToken = customProv.body.token as string
 
-    const discardCand = await callMcp(ADMIN, 'proposal_create', {
+    const discardCand = await callMcp(customToken, 'proposal_create', {
       candidate: 'cand_qa_global_1',
       feasible: false,
       reason: 'trying to discard global candidate',
-    }, customHeaders)
+    })
     assert.equal(discardCand.ok, false, 'Custom subordinate bot must NOT discard global source candidates')
     assert.equal(discardCand.code, 'E_FORBIDDEN')
     const candStatus = (await env.db.query<{ status: string }>(`SELECT status FROM candidates WHERE id='cand_qa_global_1'`)).rows[0]?.status
     assert.equal(candStatus, 'pending', 'Global candidate must remain pending')
 
-    const hijackProp = await callMcp(ADMIN, 'proposal_create', {
+    const hijackProp = await callMcp(customToken, 'proposal_create', {
       feasible: true,
       title: 'Unauthorized project proposal',
       goal: 'Ship feature',
       message: 'Please run migration',
       done_when: ['Migrated'],
       target: { mode: 'project_bot', project: projectId },
-    }, customHeaders)
+    })
     assert.equal(hijackProp.ok, false, 'Custom subordinate bot must NOT create project_bot proposal for unsupervised Managed Project')
     assert.equal(hijackProp.code, 'E_FORBIDDEN')
 
-    const bypassSend = await callMcp(ADMIN, 'agent_send', {
+    const bypassSend = await callMcp(customToken, 'agent_send', {
       agent: 'claude_org',
       device: devPair.deviceId,
       cwd: '/work/paycore',
       message: 'bypass project bot',
       bypass_project_bot_reason: 'pretending to be chief',
       request_id: 'rq_custom_bypass_1',
-    }, customHeaders)
+    })
     assert.equal(bypassSend.ok, false, 'Custom subordinate bot must NOT use Chief-only bypass_project_bot_reason')
     assert.equal(bypassSend.code, 'E_FORBIDDEN')
 
     await env.hub.botOrg?.ensureBot({ id: 'bot_custom_sub', name: '设计助手', kind: 'custom' })
     await env.hub.botOrg?.ensureBot({ id: 'bot_proj_managed', name: '支付管家', kind: 'project-bot', projectSlug: prj.body.project.slug, defaultReportsTo: 'bot_custom_sub' })
-    const dispCand = await callMcp(ADMIN, 'project_dispatch', {
+    const dispCand = await callMcp(customToken, 'project_dispatch', {
       project: projectId,
       goal: 'handle global candidate',
       done_when: ['done'],
       candidates: ['cand_qa_global_1'],
       reply_to: 'chief',
       request_id: 'rq_custom_cand_disp',
-    }, customHeaders)
+    })
     assert.equal(dispCand.ok, false, 'Custom subordinate bot must NOT resolve global source candidates via project_dispatch')
     assert.equal(dispCand.code, 'E_FORBIDDEN')
   } finally {

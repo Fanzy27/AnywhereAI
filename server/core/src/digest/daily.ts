@@ -491,7 +491,10 @@ export class DailyDigest {
     const datePath = journalDayPath(date)
     const prevPath = journalDayPath(prevDate(date))
     const readJournal = async (path: string): Promise<string> => {
-      const r = await this.db.query<{ body: string }>(`SELECT body FROM documents WHERE path=$1`, [path])
+      const r = await this.db.query<{ body: string }>(
+        `SELECT body FROM documents WHERE path=$1 AND agent_access <> 'none' AND lower(path) <> 'sealed' AND lower(path) NOT LIKE 'sealed/%'`,
+        [path],
+      )
       return r.rows[0]?.body ?? ''
     }
     const [existingRaw, previousRaw, projectBlock, briefing, customRules] = await Promise.all([

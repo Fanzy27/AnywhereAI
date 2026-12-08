@@ -6,6 +6,7 @@ After=network.target
 Type=simple
 User=anywhereai
 Group=anywhereai
+SupplementaryGroups=anywhereai-vault
 WorkingDirectory=/opt/anywhereai/current
 Environment=AA_VAULT=/var/lib/anywhereai/vault
 Environment=HOME=/var/lib/anywhereai/home
@@ -16,10 +17,12 @@ RestartSec=3
 KillMode=control-group
 TimeoutStopSec=30
 NoNewPrivileges=true
+CapabilityBoundingSet=
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/anywhereai
+ReadWritePaths=/var/lib/anywhereai/data /var/lib/anywhereai/vault /var/lib/anywhereai/home
+InaccessiblePaths=-/etc/anywhereai -/var/lib/anywhereai-chief -/opt/anywhereai/acme
 MemoryHigh=550M
 MemoryMax=700M
 UMask=0077

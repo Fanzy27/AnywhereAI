@@ -118,6 +118,8 @@ export interface EntryEvent {
   queryOrigin?: string | null; hasUserQuery?: boolean; outcomeDetail?: string | null
   /** Number of files the turn touched (0/absent = none). Lets a failed-turn receipt say "work may be on disk". */
   filesTouched?: number
+  /** Up to 20 distinct file paths created/edited during this turn (normal-privacy sessions only). */
+  filesTouchedPaths?: string[]
 }
 
 export interface DigestDeps {
@@ -1153,6 +1155,7 @@ export class DigestService {
         ...(meta?.hasUserQuery !== undefined ? { hasUserQuery: meta.hasUserQuery } : {}),
         ...(meta?.outcomeDetail ? { outcomeDetail: meta.outcomeDetail } : {}),
         ...(e.filesTouched && e.filesTouched.total > 0 ? { filesTouched: e.filesTouched.total } : {}),
+        ...(s.privacy === 'normal' && e.filesTouched && e.filesTouched.paths.length > 0 ? { filesTouchedPaths: e.filesTouched.paths.slice(0, 20) } : {}),
         ...(e.turnRef && typeof e.turnRef === 'object' ? { fromSeq: (e.turnRef as {fromSeq?:number}).fromSeq, toSeq: (e.turnRef as {toSeq?:number}).toSeq } : {}),
       })
     } catch (err) { this.d.log.error({ err: (err as Error).message }, 'digest onEntry listener failed') }

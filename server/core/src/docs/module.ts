@@ -191,12 +191,13 @@ export async function loadModules(q: DocQ, paths: string[], pending: { writes: M
 }
 
 /** Existing documents under `dir/` (not in `exclude`) whose frontmatter `key` equals one of `values`; map value -> first path. Scans at most 5000 documents of the module. */
-export async function uniqueClashes(q: DocQ, def: ModuleDef, key: string, values: string[], exclude: string[]): Promise<Map<string, string>> {
+export async function uniqueClashes(q: DocQ, def: ModuleDef, key: string, values: string[], exclude: string[], opts: { excludeSealed?: boolean } = {}): Promise<Map<string, string>> {
   const out = new Map<string, string>()
   if (values.length === 0) return out
   const like = def.dir.replace(/[\\%_]/g, (m) => '\\' + m) + '/%'
+  const visClause = opts.excludeSealed ? ` AND agent_access <> 'none' AND lower(path) <> 'sealed' AND lower(path) NOT LIKE 'sealed/%'` : ''
   const r = await q.query<{ path: string; body: string }>(
-    `SELECT path, body FROM documents WHERE path LIKE $1 ESCAPE '\\' AND NOT (path = ANY($2::text[])) ORDER BY path COLLATE "C" LIMIT 5000`, [like, exclude])
+    `SELECT path, body FROM documents WHERE path LIKE $1 ESCAPE '\\' AND NOT (path = ANY($2::text[]))${visClause} ORDER BY path COLLATE "C" LIMIT 5000`, [like, exclude])
   const want = new Set(values)
   for (const row of r.rows) {
     const base = row.path.split('/').pop() ?? ''

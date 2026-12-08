@@ -367,11 +367,11 @@ test('Security boundaries: AGENTS disk collision, case-insensitive System/Sealed
   })
   assert.equal(readEsc.status, 403, 'read-scope token must NEVER change doc-access')
 
-  // 3. GET /api/v1/docs/qa/none-access?revision=1 MUST return 403 for agent token (no ?revision=N bypass!)
+  // 3. GET /api/v1/docs/qa/none-access?revision=1 MUST return uniform 404 for agent token (no ?revision=N bypass or existence oracle!)
   const revBypass = await env.http('GET', '/api/v1/docs/qa/none-access?revision=1', { token: deviceToken })
-  assert.equal(revBypass.status, 403, 'agent must NOT read agent_access=none doc via ?revision=1')
+  assert.equal(revBypass.status, 404, 'agent must NOT read agent_access=none doc via ?revision=1')
   const sealedRevBypass = await env.http('GET', '/api/v1/docs/sealed/vault-secret?revision=1', { token: deviceToken })
-  assert.equal(sealedRevBypass.status, 403)
+  assert.equal(sealedRevBypass.status, 404)
 
   // 4. Nested 3-level guide chain + per-session receipt isolation
   await markGuideRead('ag-sec-1', 'ag-sec-1', 'AGENTS.md', env.db)
@@ -530,7 +530,7 @@ test('Atomic changeset & revert(): multi-file create+update+delete rollback, con
 
     const sealedRestored = await getDoc(localEnv.db, 'sealed/keep-private')
     assert.equal(sealedRestored?.agent_access, 'none', 'undo of deleted sealed/ doc MUST restore agent_access=none')
-    assert.equal((await localEnv.http('GET', '/api/v1/docs/sealed/keep-private', { token: dev })).status, 403)
+    assert.equal((await localEnv.http('GET', '/api/v1/docs/sealed/keep-private', { token: dev })).status, 404)
 
     assert.equal(events.length, 4)
     assert.ok(events.every((e) => e.kind === 'doc_written' && e.change === 'revert'))

@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=simple
 User=anywhereai-chief
 Group=anywhereai-chief
+SupplementaryGroups=anywhereai-vault
 WorkingDirectory=/opt/anywhereai/chief/current
 Environment=AA_VAULT=/var/lib/anywhereai/vault
 EnvironmentFile=/etc/anywhereai/chief.env
@@ -16,14 +17,16 @@ RestartSec=5
 KillMode=control-group
 TimeoutStopSec=25
 NoNewPrivileges=true
+CapabilityBoundingSet=
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/anywhereai-chief /var/lib/anywhereai/vault
+InaccessiblePaths=-/etc/anywhereai -/var/lib/anywhereai/data -/opt/anywhereai/acme -/var/log/anywhereai
 # PLAYWRIGHT_BROWSERS_PATH is supplied via /etc/anywhereai/chief.env; allow headroom for headless Chromium.
 MemoryHigh=900M
 MemoryMax=1500M
-UMask=0077
+UMask=0007
 
 [Install]
 WantedBy=multi-user.target

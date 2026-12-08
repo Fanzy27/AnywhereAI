@@ -163,8 +163,7 @@ export async function buildWeeklyDigest(
          count(*) FILTER (WHERE reverts_id IS NULL AND session NOT IN ('ui', 'system'))::int AS ai,
          count(*) FILTER (WHERE reverts_id IS NULL AND reverted_at IS NOT NULL)::int AS undone
        FROM changesets
-       WHERE session <> 'system'
-         AND created_at >= $1 AND created_at <= $2`,
+       WHERE session <> 'system' AND created_at >= $1 AND created_at <= $2`,
       [fromAt, toAt],
     ),
     db.query<{ n: number }>(
@@ -172,12 +171,14 @@ export async function buildWeeklyDigest(
          FROM changeset_docs cd
          JOIN changesets ch ON ch.id = cd.changeset_id
          LEFT JOIN documents d ON d.path = cd.path
+         LEFT JOIN document_revisions dr ON dr.changeset_id = ch.id AND dr.path = cd.path
         WHERE ch.reverts_id IS NULL
           AND ch.session <> 'system'
           AND ch.created_at >= $1 AND ch.created_at <= $2
-          AND cd.path NOT LIKE 'sealed/%'
-          AND cd.path <> 'sealed'
-          AND COALESCE(d.agent_access, 'open') <> 'none'`,
+          AND lower(cd.path) NOT LIKE 'sealed/%'
+          AND lower(cd.path) <> 'sealed'
+          AND COALESCE(d.agent_access, dr.agent_access, 'open') <> 'none'
+          AND COALESCE(dr.agent_access, 'open') <> 'none'`,
       [fromAt, toAt],
     ),
     db.query<{ applied: number; auto_applied: number; rejected: number; pending: number }>(
@@ -238,13 +239,15 @@ export async function buildWeeklyDigest(
          FROM changesets ch
          JOIN changeset_docs cd ON cd.changeset_id = ch.id
          LEFT JOIN documents d ON d.path = cd.path
+         LEFT JOIN document_revisions dr ON dr.changeset_id = ch.id AND dr.path = cd.path
         WHERE ch.reverts_id IS NULL
           AND ch.reverted_at IS NULL
           AND ch.session <> 'system'
           AND ch.created_at >= $1 AND ch.created_at <= $2
-          AND cd.path NOT LIKE 'sealed/%'
-          AND cd.path <> 'sealed'
-          AND COALESCE(d.agent_access, 'open') <> 'none'
+          AND lower(cd.path) NOT LIKE 'sealed/%'
+          AND lower(cd.path) <> 'sealed'
+          AND COALESCE(d.agent_access, dr.agent_access, 'open') <> 'none'
+          AND COALESCE(dr.agent_access, 'open') <> 'none'
         GROUP BY ch.id, ch.session, ch.description, ch.created_at, ch.reverted_at
         ORDER BY ch.created_at DESC, ch.id DESC
         LIMIT 12`,

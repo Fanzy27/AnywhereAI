@@ -140,7 +140,7 @@ test('enforceProjectBotPolicy applies 4-layer isolation, strips bot-identity, su
       assert.ok(first.deniedGlobal.includes(banned), `${banned} must be denied in Layer 1`)
     }
     assert.ok(!first.allowedGlobal.includes('run_code') && !first.deniedGlobal.includes('run_code'))
-    assert.deepEqual(sandboxModes, [{ session, mode: 'danger-full-access' }])
+    assert.deepEqual(sandboxModes, [{ session, mode: 'workspace-write' }])
     assert.equal(promptSections.length, 1)
     assert.equal(promptSections[0]!.order, 640)
     assert.equal(promptSections[0]!.interpolate, false)
@@ -169,7 +169,10 @@ test('enforceProjectBotPolicy applies 4-layer isolation, strips bot-identity, su
     const guard = preExecuteHandlers[0]!
     const nextAllow = async () => ({ kind: 'allow' })
     assert.deepEqual(await guard({ name: 'read', input: { path: 'projects/app.md' } }, nextAllow), { kind: 'allow' })
-    assert.deepEqual(await guard({ name: 'write', input: { path: '/tmp/any-local-file.txt', content: 'ok' } }, nextAllow), { kind: 'allow' })
+    // Unbound Project Bot must NOT write arbitrary local paths or bots/org; only own bots/<self>/ is writable before binding
+    assert.equal((await guard({ name: 'write', input: { path: '/tmp/any-local-file.txt', content: 'ok' } }, nextAllow)).kind, 'deny')
+    assert.equal((await guard({ name: 'write', input: { path: join(vault, 'bots/org.md'), content: 'evil' } }, nextAllow)).kind, 'deny')
+    assert.deepEqual(await guard({ name: 'write', input: { path: join(vault, 'bots/ag_pbot/memory.md'), content: 'ok' } }, nextAllow), { kind: 'allow' })
     assert.deepEqual(await guard({ name: 'ask_user', input: { question: 'proceed?' } }, nextAllow), { kind: 'allow' })
     assert.deepEqual(await guard({ name: 'mcp__anywhere__project_board', input: {} }, nextAllow), { kind: 'allow' })
     assert.deepEqual(await guard({ name: 'mcp__anywhere__device_list', input: {} }, nextAllow), { kind: 'allow' })
@@ -324,7 +327,8 @@ test('Project Bot policy allows explicitly mounted third-party user MCP tools wh
     assert.equal((await preExecGuard({ name: 'mcp__unmounted__evil', input: {} }, nextAllow)).kind, 'deny')
     assert.equal((await preExecGuard({ name: 'mcp__anywhere__chief_board', input: {} }, nextAllow)).kind, 'deny')
     assert.equal((await preExecGuard({ name: 'bash', input: { cmd: 'ls' } }, nextAllow)).kind, 'deny')
-    assert.deepEqual(await preExecGuard({ name: 'write', input: { file_path: 'memory.md', content: 'x' } }, nextAllow), { kind: 'allow' })
+    assert.equal((await preExecGuard({ name: 'write', input: { file_path: 'memory.md', content: 'x' } }, nextAllow)).kind, 'deny')
+    assert.deepEqual(await preExecGuard({ name: 'write', input: { file_path: 'projects/app/notes.md', content: 'x' } }, nextAllow), { kind: 'allow' })
 
     // Unbind linear dynamically -> immediately blocked in llm/stream & tools/pre-execute & restrict
     mountedUserTools.delete('mcp__linear__list_issues')

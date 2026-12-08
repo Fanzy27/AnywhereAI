@@ -63,7 +63,7 @@ test('GET /api/v1/docs/search routes properly before /api/v1/docs/* and enforces
   assert.ok(!agList.body.docs.some((d: { path: string }) => d.path === 'sealed/private-keys'))
 
   const agGet = await env.http('GET', '/api/v1/docs/sealed/private-keys', { token: deviceToken })
-  assert.equal(agGet.status, 403)
+  assert.equal(agGet.status, 404)
 
   const agSync = await env.http('GET', '/api/v1/docs/sync', { token: deviceToken })
   assert.equal(agSync.status, 200)

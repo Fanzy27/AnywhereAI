@@ -11,7 +11,8 @@ import { ProtocolError } from '@anywhereai/protocol'
 import { decodeBasicHtmlEntities, IMAGE_ASSET_EXT_BY_MIME, imageMimeFromPath, isImageAssetPath, MAX_PATH_LEN, MAX_SEGMENTS } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
-import { isSafeDocPath } from './types.ts'
+import { isSafeDocPath, type AgentAccess } from './types.ts'
+import { agentLockOf, isOrgDocPath, isSealedPath } from './paths.ts'
 
 /** Embedded Vault document images stay capped at 25 MiB (installers use Attachments / Device Downloads up to 100 MiB). */
 export const DOC_ASSET_MAX_BYTES = 25 * 1024 * 1024
@@ -25,6 +26,8 @@ export interface DocAssetRow {
   media_type: string
   size_bytes: number
   session: string
+  agent_access: AgentAccess
+  owner_doc_path: string | null
   created_at: number
   updated_at: number
 }
@@ -376,24 +379,46 @@ export class DocAssetStore {
     const ts = this.now()
     const session = input.session || 'ui'
     const dest = this.blobPath(sha256)
+    const cleanDocPath = input.docPath && isSafeDocPath(input.docPath.trim()) ? input.docPath.trim() : null
+
+    if (input.allowSealed === false && cleanDocPath !== null) {
+      if (isSealedPath(cleanDocPath) || agentLockOf(cleanDocPath) !== undefined || isOrgDocPath(cleanDocPath)) {
+        throw new ProtocolError('E_FORBIDDEN', 'agent tokens cannot attach assets to restricted documents')
+      }
+      const docRow = (await this.db.query<{ agent_access: AgentAccess }>('SELECT agent_access FROM documents WHERE path = $1', [cleanDocPath])).rows[0]
+      if (docRow && docRow.agent_access !== 'open') {
+        throw new ProtocolError('E_FORBIDDEN', 'agent tokens cannot attach assets to restricted documents')
+      }
+    }
+
+    let effectiveAccess: AgentAccess = isSealedPath(targetPath) || (cleanDocPath !== null && isSealedPath(cleanDocPath)) ? 'none' : 'open'
+    if (effectiveAccess === 'open' && cleanDocPath !== null) {
+      const docRow = (await this.db.query<{ agent_access: AgentAccess }>('SELECT agent_access FROM documents WHERE path = $1', [cleanDocPath])).rows[0]
+      if (docRow?.agent_access) effectiveAccess = docRow.agent_access
+    }
 
     await this.db.tx(async (tx) => {
-      const prev = (await tx.query<{ sha256: string }>('SELECT sha256 FROM document_assets WHERE path = $1 FOR UPDATE', [targetPath])).rows[0]
+      const prev = (await tx.query<{ sha256: string; agent_access: AgentAccess }>('SELECT sha256, agent_access FROM document_assets WHERE path = $1 FOR UPDATE', [targetPath])).rows[0]
+      if (input.allowSealed === false && prev && prev.agent_access !== 'open') {
+        throw new ProtocolError('E_FORBIDDEN', 'agent tokens cannot overwrite restricted assets')
+      }
       const lockHashes = [...new Set(prev && prev.sha256 !== sha256 ? [sha256, prev.sha256] : [sha256])].sort()
       for (const h of lockHashes) {
         await tx.query('SELECT pg_advisory_xact_lock($1::int, hashtext($2))', [DOC_ASSET_LOCK_NS, h])
       }
       await ensureBlobOnDisk(dest, input.data)
       await tx.query(
-        `INSERT INTO document_assets (path, sha256, media_type, size_bytes, session, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$6)
+        `INSERT INTO document_assets (path, sha256, media_type, size_bytes, session, agent_access, owner_doc_path, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
          ON CONFLICT (path) DO UPDATE SET
            sha256 = EXCLUDED.sha256,
            media_type = EXCLUDED.media_type,
            size_bytes = EXCLUDED.size_bytes,
            session = EXCLUDED.session,
+           agent_access = CASE WHEN EXCLUDED.agent_access = 'none' THEN 'none' ELSE EXCLUDED.agent_access END,
+           owner_doc_path = COALESCE(EXCLUDED.owner_doc_path, document_assets.owner_doc_path),
            updated_at = EXCLUDED.updated_at`,
-        [targetPath, sha256, mediaType, input.data.length, session, ts],
+        [targetPath, sha256, mediaType, input.data.length, session, effectiveAccess, cleanDocPath, ts],
       )
       if (prev && prev.sha256 !== sha256) {
         const stillUsed = await tx.query('SELECT 1 FROM document_assets WHERE sha256 = $1 LIMIT 1', [prev.sha256])
@@ -405,7 +430,12 @@ export class DocAssetStore {
 
     if (input.mirror !== false) {
       try {
-        await assetMirrors.get(this.db)?.({ kind: 'put', path: targetPath, sha256, data: input.data })
+        if (effectiveAccess === 'none' || isSealedPath(targetPath)) {
+          // Zero plaintext persistence of sealed/hidden assets on bot-readable Vault mirror.
+          await assetMirrors.get(this.db)?.({ kind: 'delete', path: targetPath })
+        } else {
+          await assetMirrors.get(this.db)?.({ kind: 'put', path: targetPath, sha256, data: input.data })
+        }
       } catch (e) {
         this.log?.warn({ code: 'E_VAULT_ASSET_MIRROR', path: targetPath, error: e instanceof Error ? e.message : String(e) }, 'asset saved in DB; vault disk mirror failed')
       }
@@ -421,10 +451,26 @@ export class DocAssetStore {
     }
   }
 
+  async syncDocAccess(docPath: string, access: AgentAccess): Promise<string[]> {
+    const r = await this.db.query<{ path: string; sha256: string }>(
+      `UPDATE document_assets SET agent_access = $2, updated_at = $3 WHERE owner_doc_path = $1 RETURNING path, sha256`,
+      [docPath, isSealedPath(docPath) ? 'none' : access, this.now()],
+    )
+    const mirror = assetMirrors.get(this.db)
+    if (mirror && r.rows.length > 0) {
+      for (const row of r.rows) {
+        if (access === 'none' || isSealedPath(row.path)) {
+          await mirror({ kind: 'delete', path: row.path }).catch(() => undefined)
+        }
+      }
+    }
+    return r.rows.map((x) => x.path)
+  }
+
   async get(path: string): Promise<DocAssetRow | null> {
     if (!isSafeDocPath(path)) return null
     const r = await this.db.query<DocAssetRow>(
-      'SELECT path, sha256, media_type, size_bytes, session, created_at, updated_at FROM document_assets WHERE path = $1',
+      'SELECT path, sha256, media_type, size_bytes, session, agent_access, owner_doc_path, created_at, updated_at FROM document_assets WHERE path = $1',
       [path],
     )
     const row = r.rows[0]
@@ -439,13 +485,14 @@ export class DocAssetStore {
   async resolve(rawTarget: string, opts: { fromDoc?: string | undefined; excludeSealed?: boolean | undefined } = {}): Promise<DocAssetRow | null> {
     const candidates = assetResolutionCandidates(rawTarget, opts.fromDoc)
     const allowed = (row: DocAssetRow): boolean => {
-      const lp = row.path.toLowerCase()
-      return !(opts.excludeSealed && (lp === 'sealed' || lp.startsWith('sealed/')))
+      if (!opts.excludeSealed) return true
+      if (row.agent_access === 'none') return false
+      return !isSealedPath(row.path)
     }
 
     if (candidates.length > 0) {
       const r = await this.db.query<DocAssetRow>(
-        'SELECT path, sha256, media_type, size_bytes, session, created_at, updated_at FROM document_assets WHERE path = ANY($1::text[])',
+        'SELECT path, sha256, media_type, size_bytes, session, agent_access, owner_doc_path, created_at, updated_at FROM document_assets WHERE path = ANY($1::text[])',
         [candidates],
       )
       const byPath = new Map(r.rows.map((row) => [row.path, { ...row, size_bytes: Number(row.size_bytes), created_at: Number(row.created_at), updated_at: Number(row.updated_at) }]))
@@ -459,10 +506,13 @@ export class DocAssetStore {
     const clean = safeDecodeSegments(rawTarget.trim().split(/[?#]/, 1)[0]?.trim() ?? '').replace(/\\/g, '/')
     if (!clean || clean.includes('/')) return null
     const suffix = `%/${likeEscape(clean)}`
+    const visClause = opts.excludeSealed
+      ? ` AND agent_access <> 'none' AND lower(path) <> 'sealed' AND lower(path) NOT LIKE 'sealed/%'`
+      : ''
     const r = await this.db.query<DocAssetRow>(
-      `SELECT path, sha256, media_type, size_bytes, session, created_at, updated_at
+      `SELECT path, sha256, media_type, size_bytes, session, agent_access, owner_doc_path, created_at, updated_at
          FROM document_assets
-        WHERE lower(path) = lower($1) OR lower(path) LIKE lower($2) ESCAPE '\\'
+        WHERE (lower(path) = lower($1) OR lower(path) LIKE lower($2) ESCAPE '\\')${visClause}
         ORDER BY length(path) ASC, path COLLATE "C" ASC
         LIMIT 25`,
       [clean, suffix],
@@ -491,11 +541,11 @@ export class DocAssetStore {
       where.push(`path LIKE $${String(args.length)} ESCAPE '\\'`)
     }
     if (opts.excludeSealed) {
-      where.push(`lower(path) <> 'sealed' AND lower(path) NOT LIKE 'sealed/%'`)
+      where.push(`agent_access <> 'none' AND lower(path) <> 'sealed' AND lower(path) NOT LIKE 'sealed/%'`)
     }
     args.push(limit)
     const r = await this.db.query<DocAssetRow>(
-      `SELECT path, sha256, media_type, size_bytes, session, created_at, updated_at
+      `SELECT path, sha256, media_type, size_bytes, session, agent_access, owner_doc_path, created_at, updated_at
          FROM document_assets
         ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
         ORDER BY path COLLATE "C"
@@ -512,9 +562,12 @@ export class DocAssetStore {
     }))
   }
 
-  async listAllRows(): Promise<DocAssetRow[]> {
+  async listAllRows(opts: { excludeSealed?: boolean } = {}): Promise<DocAssetRow[]> {
+    const where = opts.excludeSealed
+      ? `WHERE agent_access <> 'none' AND lower(path) <> 'sealed' AND lower(path) NOT LIKE 'sealed/%'`
+      : ''
     const r = await this.db.query<DocAssetRow>(
-      'SELECT path, sha256, media_type, size_bytes, session, created_at, updated_at FROM document_assets ORDER BY path COLLATE "C"',
+      `SELECT path, sha256, media_type, size_bytes, session, agent_access, owner_doc_path, created_at, updated_at FROM document_assets ${where} ORDER BY path COLLATE "C"`,
     )
     return r.rows.map((row) => ({ ...row, size_bytes: Number(row.size_bytes), created_at: Number(row.created_at), updated_at: Number(row.updated_at) }))
   }

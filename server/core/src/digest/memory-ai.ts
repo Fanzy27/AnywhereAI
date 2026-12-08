@@ -13,6 +13,7 @@ import { OpenAiEmbeddingClient, vectorLiteral, type EmbeddingClient } from '../d
 import { scrubText } from './scrub.ts'
 import { truncateText } from './summarize.ts'
 import { SUPER_AGENT_BRIEF_MAX_CHARS } from '../chief/board.ts'
+import { maskApiKey } from '../chief/model-config.ts'
 
 export type DigestLlmProtocol = 'openai' | 'anthropic'
 
@@ -21,11 +22,13 @@ export interface PublicDigestAiSettings {
   llmProtocol: DigestLlmProtocol
   llmBaseUrl: string | null
   llmHasApiKey: boolean
+  llmApiKeyHint?: string | null
   llmModel: string | null
   availableModels: string[]
   embeddingEnabled: boolean
   embeddingBaseUrl: string | null
   embeddingHasApiKey: boolean
+  embeddingApiKeyHint?: string | null
   embeddingModel: string | null
   /** True when hybrid vector retrieval has a runnable OpenAI-compatible embedding endpoint + model. */
   embeddingConfigured: boolean
@@ -288,11 +291,13 @@ export class DigestAiSettingsStore {
       llmProtocol: resolved.llmProtocol,
       llmBaseUrl: resolved.llmBaseUrl || null,
       llmHasApiKey: resolved.llmApiKey !== '',
+      llmApiKeyHint: maskApiKey(resolved.llmApiKey),
       llmModel: resolved.llmModel || null,
       availableModels: resolved.availableModels,
       embeddingEnabled: resolved.embeddingEnabled,
       embeddingBaseUrl: normalizeUrl(row.embedding_base_url) ?? normalizeUrl(this.cfg?.AA_EMBED_URL) ?? null,
       embeddingHasApiKey: Boolean(this.decryptKey(row.embedding_api_key_enc) || this.cfg?.AA_EMBED_API_KEY || (resolved.llmProtocol === 'openai' && resolved.llmApiKey)),
+      embeddingApiKeyHint: maskApiKey(this.decryptKey(row.embedding_api_key_enc) || this.cfg?.AA_EMBED_API_KEY || (resolved.llmProtocol === 'openai' ? resolved.llmApiKey : '')),
       embeddingModel: resolved.embeddingModel || null,
       embeddingConfigured,
       vectorEngine: pgReady ? 'pgvector' : 'builtin',

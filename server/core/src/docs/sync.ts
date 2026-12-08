@@ -8,8 +8,9 @@ import type {Principal} from '../auth/service.ts'
 import {TicketStore} from '../auth/tickets.ts'
 import {RateLimiter} from '../util/ratelimit.ts'
 import {DocPath} from './types.ts'
-import {onDocCommitted} from './commit.ts'
+import {onAgentAccessRevoked,onDocCommitted} from './commit.ts'
 import {listFolders,listRedirects,onFoldersChanged} from './folders.ts'
+import {isSealedPath} from './paths.ts'
 export const DocumentSchema=z.object({path:DocPath,revision:z.number().int().min(1),body:z.string(),lang:z.enum(['zh','en']),updatedAt:z.number()})
 export const DocumentChangeSchema=DocumentSchema.extend({seq:z.number().int().min(1),body:z.string().nullable(),changesetId:z.string(),change:z.enum(['create','update','delete','revert'])})
 export const DocumentSnapshotSchema=z.object({asOfSeq:z.number().int().min(0),docs:z.array(DocumentSchema),folders:z.array(z.string()).optional(),redirects:z.record(z.string(),z.string()).optional()})
@@ -28,20 +29,22 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
  const streamsByDevice=new Map<string,Set<()=>void>>()
  const wakers=new Set<()=>void>()
  const folderPushers=new Set<(folders:string[])=>void>()
+ const revokePushers=new Set<(paths:string[])=>void>()
  const offCommit=onDocCommitted(hub.db,()=>{for(const wake of [...wakers])wake()})
  const offFolders=onFoldersChanged(hub.db,(folders)=>{for(const push of [...folderPushers])push(folders)})
+ const offAccessRevoked=onAgentAccessRevoked(hub.db,(paths)=>{for(const push of [...revokePushers])push(paths)})
  const offRevoked=hub.auth.onRevoked((deviceId)=>{
   const set=streamsByDevice.get(deviceId)
   if(!set)return
   for(const close of [...set])close()
  })
- app.addHook('preClose',async()=>{offCommit();offFolders();offRevoked();wakers.clear();folderPushers.clear();for(const close of [...streams])close();streams.clear();streamProbes.clear();streamsByDevice.clear()})
+ app.addHook('preClose',async()=>{offCommit();offFolders();offAccessRevoked();offRevoked();wakers.clear();folderPushers.clear();revokePushers.clear();for(const close of [...streams])close();streams.clear();streamProbes.clear();streamsByDevice.clear()})
  const authorize=async(req:FastifyRequest):Promise<Principal>=>{rest.hit(req.ip);return hub.auth.authenticate(bearer(req),req.ip)}
  const isAgent=(p:Principal):boolean=>p.kind==='token'&&(p.role==='device'||p.agent===true)
  // A superseded non-delete revision whose body retention dropped (maint/retention.ts) is skipped: a later change for the same
  // path follows, and a NULL body would otherwise read as a transient delete on clients and device replicas.
  const changes=async(after:number,limit:number,excludeSealed=false)=>{
-  const rows=(await hub.db.query<DocumentChange>(`SELECT seq,path,revision,body,lang,changeset_id AS "changesetId",change_type AS change,received_at AS "updatedAt" FROM document_changes WHERE seq>$1 AND NOT (body IS NULL AND change_type<>'delete' AND EXISTS (SELECT 1 FROM document_changes n WHERE n.path=document_changes.path AND n.revision>document_changes.revision))${excludeSealed?" AND lower(path) <> 'sealed' AND lower(path) NOT LIKE 'sealed/%' AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.path = document_changes.path AND d.agent_access = 'none')":''} ORDER BY seq LIMIT $2`,[after,limit])).rows
+  const rows=(await hub.db.query<DocumentChange>(`SELECT seq,path,revision,body,lang,changeset_id AS "changesetId",change_type AS change,received_at AS "updatedAt" FROM document_changes WHERE seq>$1 AND NOT (body IS NULL AND change_type<>'delete' AND EXISTS (SELECT 1 FROM document_changes n WHERE n.path=document_changes.path AND n.revision>document_changes.revision))${excludeSealed?" AND agent_access <> 'none' AND lower(path) <> 'sealed' AND lower(path) NOT LIKE 'sealed/%' AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.path = document_changes.path AND d.agent_access = 'none')":''} ORDER BY seq LIMIT $2`,[after,limit])).rows
   return {changes:rows,cursor:rows.at(-1)?.seq??after}
  }
  const maxSeq=async():Promise<number>=>(await hub.db.query<{seq:number}>('SELECT COALESCE(max(seq),0)::bigint seq FROM document_changes')).rows[0]?.seq??0
@@ -52,8 +55,8 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
   return hub.db.tx(async c=>{
    const watermark=(await c.query<{seq:number}>('SELECT COALESCE(max(seq),0)::bigint seq FROM document_changes')).rows[0]?.seq??0
    const docs=(await c.query<DocumentSnapshot['docs'][number]>(`SELECT path,revision,body,lang,updated_at AS "updatedAt" FROM documents${excludeSealed?" WHERE agent_access <> 'none' AND lower(path) <> 'sealed' AND lower(path) NOT LIKE 'sealed/%'":''} ORDER BY path COLLATE "C"`)).rows
-   const folders=await listFolders(c)
-   const redirects=await listRedirects(c)
+   const folders=await listFolders(c,{excludeSealed})
+   const redirects=await listRedirects(c,{excludeSealed})
    return{asOfSeq:watermark,docs,folders,redirects}
   },{isolation:'REPEATABLE READ',readOnly:true})
  })
@@ -90,7 +93,7 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
    if(closed)return
    closed=true
    clearInterval(timer);clearInterval(heartbeat)
-   streams.delete(close);streamProbes.delete(streamId);wakers.delete(wake);folderPushers.delete(pushFolders)
+   streams.delete(close);streamProbes.delete(streamId);wakers.delete(wake);folderPushers.delete(pushFolders);revokePushers.delete(pushRevoke)
    if(tokenDeviceId){
     const set=streamsByDevice.get(tokenDeviceId)
     set?.delete(close)
@@ -102,8 +105,16 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
    if(closed)return false
    try{reply.raw.write(chunk);return true}catch{close();return false}
   }
+  const streamIsAgent=isAgent(ticket.principal)
   streamProbes.set(streamId,{ownerKey,probe:(nonce:string)=>send(`event: pong\ndata: ${JSON.stringify({nonce,serverTime:Date.now()})}\n\n`)})
-  const pushFolders=(folders:string[])=>{send(`event: folders\ndata: ${JSON.stringify({folders})}\n\n`)}
+  const pushFolders=(folders:string[])=>{
+   const visible=streamIsAgent?folders.filter(f=>!isSealedPath(f)):folders
+   send(`event: folders\ndata: ${JSON.stringify({folders:visible})}\n\n`)
+  }
+  const pushRevoke=(paths:string[])=>{
+   if(!streamIsAgent||paths.length===0)return
+   send(`event: revoke\ndata: ${JSON.stringify({paths})}\n\n`)
+  }
   const tick=async()=>{
    if(closed)return
    if(busy){pending=true;return}
@@ -135,7 +146,7 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
   // Primary delivery is event-driven via `onDocCommitted`; fallback sweep runs every 15s (was 500ms).
   const timer=setInterval(wake,15_000),heartbeat=setInterval(()=>{send(`event: ping\ndata: ${JSON.stringify({cursor})}\n\n`)},12_000)
   timer.unref?.();heartbeat.unref?.()
-  streams.add(close);wakers.add(wake);folderPushers.add(pushFolders)
+  streams.add(close);wakers.add(wake);folderPushers.add(pushFolders);revokePushers.add(pushRevoke)
   if(tokenDeviceId){
    let set=streamsByDevice.get(tokenDeviceId)
    if(!set){set=new Set();streamsByDevice.set(tokenDeviceId,set)}

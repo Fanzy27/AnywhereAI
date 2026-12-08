@@ -528,7 +528,9 @@ test('Watcher security boundaries: blocks outbound messaging, payments, data del
     assert.equal(finalFlaky.body.watcher.consecutiveFailures, 10)
 
     // 7. Subordinate / bound bots cannot call `schedule` or `watcher` MCP tools or REST endpoints
-    const subMcp = await mcpCall(env, chiefTok, 'watcher', { action: 'list' }, { 'x-anywhere-bot-id': 'bot_sub_1' })
+    const subProv = await env.http('POST', '/api/v1/chief/custom-bot', { body: { agentId: 'bot_sub_1' } })
+    assert.equal(subProv.status, 200, JSON.stringify(subProv.body))
+    const subMcp = await mcpCall(env, subProv.body.token as string, 'watcher', { action: 'list' })
     assert.equal(subMcp.ok, false)
     assert.equal(subMcp.code, 'E_FORBIDDEN')
 

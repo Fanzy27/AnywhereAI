@@ -14,6 +14,12 @@ import {
   registerSessionLlmToolFilter,
   syncContractSection,
 } from './policy-core.mjs'
+import {
+  checkSensitiveHostPath,
+  extractNativeToolPaths,
+  resolveCandidatePath,
+  vaultRelativePosix,
+} from './path-guard.mjs'
 
 export const MONITOR_MCP_TOOL = 'mcp__anywhere__source_window_get'
 
@@ -52,22 +58,26 @@ export function isMonitorToolAllowed(name) {
   return false
 }
 
-const guardedAgents = new WeakSet()
+const guardedAgents = new WeakMap()
 
 /**
- * Lock one monitor bot agent scope to strict native read-only + its granted `mcp__anywhere__*` tools.
+ * Lock one monitor bot agent scope to strict native read-only (Vault-scoped when `vault` is provided) + its granted `mcp__anywhere__*` tools.
  * Idempotent per agent instance so repeated `open`/`bind`/`refresh` passes never stack listeners or prompt sections.
  */
-export function enforceMonitorReadOnly({ agent, rootTools, setSandboxMode, contractText } = {}) {
+export function enforceMonitorReadOnly({ agent, rootTools, setSandboxMode, vault = null, contractText } = {}) {
   if (!agent || !agent.ctx) {
     return { alreadyApplied: false, allowedGlobal: [], deniedGlobal: [], sandboxReadOnly: false, guarded: false, promptOverridden: false }
   }
+  const normalizedVault = typeof vault === 'string' && vault.trim() !== '' ? vault.trim() : null
   registerSessionLlmToolFilter(agent, isMonitorToolAllowed, 'anywhere: monitor llm tool filter')
-  if (guardedAgents.has(agent)) {
+  const existing = guardedAgents.get(agent)
+  if (existing) {
+    if (normalizedVault) existing.vault = normalizedVault
     const promptOverridden = syncContractSection(agent, contractText, 'anywhere: monitor platform contract')
     return { alreadyApplied: true, allowedGlobal: [], deniedGlobal: [], sandboxReadOnly: true, guarded: true, promptOverridden }
   }
-  guardedAgents.add(agent)
+  const state = { vault: normalizedVault }
+  guardedAgents.set(agent, state)
 
   const { allowedGlobal, deniedGlobal } = attachGlobalToolRestriction(agent, {
     rootTools,
@@ -84,8 +94,24 @@ export function enforceMonitorReadOnly({ agent, rootTools, setSandboxMode, contr
   let guarded = false
   if (typeof agent.ctx.on === 'function') {
     agent.ctx.on('tools/pre-execute', async (exec, next) => {
-      if (isMonitorToolAllowed(exec?.name)) return next()
-      return { kind: 'deny', reason: MONITOR_DENY_REASON }
+      const name = exec?.name
+      if (!isMonitorToolAllowed(name)) {
+        return { kind: 'deny', reason: MONITOR_DENY_REASON }
+      }
+      if (MONITOR_NATIVE_READ_TOOLS.has(name)) {
+        const rawArgs = exec?.input ?? exec?.args ?? exec?.arguments ?? exec?.params
+        const baseDir = exec?.cwd ?? agent?.session?.cwd ?? state.vault ?? process.cwd()
+        const targets = extractNativeToolPaths(name, rawArgs, 'read')
+        for (const t of targets) {
+          const resolved = resolveCandidatePath(t, baseDir)
+          const hostCheck = checkSensitiveHostPath(resolved, { mode: 'read', vaultRoot: state.vault })
+          if (!hostCheck.ok) return { kind: 'deny', reason: hostCheck.reason }
+          if (state.vault && vaultRelativePosix(resolved, state.vault) === null) {
+            return { kind: 'deny', reason: `信息源Bot 仅允许读取 Vault 文档库内的公开文档，禁止读取越界路径（${t}）。` }
+          }
+        }
+      }
+      return next()
     })
     guarded = true
   }

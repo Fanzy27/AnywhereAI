@@ -14,6 +14,7 @@ case "$(uname -m)" in
 # The pinned binary package needs symlinks restored (no compiler/download).
 node "node_modules/@embedded-postgres/$pg_pkg/scripts/hydrate-symlinks.js"
 test -L "node_modules/@embedded-postgres/$pg_pkg/native/lib/libecpg.so"
-chown -R anywhereai:anywhereai "$release"
+chown -R root:root "$release"
+chmod -R a+rX,go-w "$release"
 chmod 755 "$release"
 ln -sfn "$release" /opt/anywhereai/current

@@ -60,6 +60,34 @@ export function originLabel(o: unknown): string {
   return 'you'
 }
 
+const EDIT_INPUT_PATH_KEYS = ['path', 'Path', 'file_path', 'filePath', 'target_file', 'TargetFile', 'filename', 'file'] as const
+
+function extractEditPathsFromToolInput(raw: unknown): string[] {
+  let obj: Record<string, unknown> | undefined
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed.startsWith('{') || trimmed.length > 65_536) return []
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) obj = parsed as Record<string, unknown>
+    } catch {
+      return []
+    }
+  }
+  if (!obj) return []
+  const out: string[] = []
+  for (const key of EDIT_INPUT_PATH_KEYS) {
+    const v = obj[key]
+    if (typeof v === 'string') {
+      const s = v.trim()
+      if (s !== '' && s.length <= 4_096 && !out.includes(s)) out.push(s)
+    }
+  }
+  return out
+}
+
 export class TurnFold {
   private query: string | undefined
   private queryFromTurnStarted: string | undefined
@@ -70,6 +98,7 @@ export class TurnFold {
   private lastAny: Block | undefined
   private toolCount = 0
   private tools: Record<string, number> = {}
+  private editCallIds = new Set<string>()
   private files = new Set<string>()
   private content = false
   private end: TurnEvent | undefined
@@ -126,8 +155,39 @@ export class TurnFold {
         this.toolCount++
         const name = String(p['toolName'] ?? p['tool'] ?? 'tool').slice(0, 100)
         this.tools[name] = (this.tools[name] ?? 0) + 1
-        if (p['toolKind'] === 'edit' && Array.isArray(p['locations'])) {
-          for (const l of p['locations'] as { path?: unknown }[]) if (typeof l?.path === 'string' && this.files.size < 1_000) this.files.add(l.path)
+        const callId = typeof p['callId'] === 'string' && p['callId'] !== '' ? p['callId'] : undefined
+        if (p['toolKind'] === 'edit') {
+          if (callId && this.editCallIds.size < 1_000) this.editCallIds.add(callId)
+          if (Array.isArray(p['locations'])) {
+            for (const l of p['locations'] as { path?: unknown }[]) if (typeof l?.path === 'string' && l.path.trim() !== '' && this.files.size < 1_000) this.files.add(l.path)
+          }
+          for (const path of extractEditPathsFromToolInput(p['input'])) {
+            if (this.files.size < 1_000) this.files.add(path)
+          }
+        }
+        break
+      }
+      case 'tool_call_input': {
+        const callId = typeof p['callId'] === 'string' ? p['callId'] : ''
+        if (callId && this.editCallIds.has(callId)) {
+          for (const path of extractEditPathsFromToolInput(p['input'])) {
+            if (this.files.size < 1_000) this.files.add(path)
+          }
+        }
+        break
+      }
+      case 'tool_call_ended': {
+        if (Array.isArray(p['diff'])) {
+          for (const d of p['diff'] as { path?: unknown }[]) {
+            if (typeof d?.path === 'string' && d.path.trim() !== '' && this.files.size < 1_000) this.files.add(d.path)
+          }
+        }
+        break
+      }
+      case 'doc_written': {
+        if (typeof p['path'] === 'string' && p['path'].trim() !== '' && this.files.size < 1_000) {
+          this.content = true
+          this.files.add(p['path'])
         }
         break
       }

@@ -318,7 +318,9 @@ test('Chief MCP custom_source tool manages bridge sources end-to-end and enforce
   }
 
   // 7) Custom subordinate Bot, Monitor, and Reporter cannot call custom_source
-  const subDenied = await mcpCall(chiefToken, 'custom_source', { action: 'list' }, { 'x-anywhere-bot-id': 'bot_sub_custom' })
+  const subProv = await env.http('POST', '/api/v1/chief/custom-bot', { body: { agentId: 'bot_sub_custom' } })
+  assert.equal(subProv.status, 200, JSON.stringify(subProv.body))
+  const subDenied = await mcpCall(subProv.body.token as string, 'custom_source', { action: 'list' })
   assert.equal(subDenied.ok, false)
   assert.equal(subDenied.code, 'E_FORBIDDEN')
 

@@ -130,9 +130,11 @@ test('enforceReporterPolicy locks tools, sandbox, Vault-only pre-execute guard, 
 
     const guard = preExecuteHandlers[0]!
     const nextAllow = async () => ({ kind: 'allow' })
-    assert.deepEqual(await guard({ name: 'read', input: { path: '/etc/hosts' } }, nextAllow), { kind: 'allow' })
+    assert.equal((await guard({ name: 'read', input: { path: '/etc/hosts' } }, nextAllow)).kind, 'deny')
+    assert.deepEqual(await guard({ name: 'read', input: { path: join(vault, 'journal/2026/11/2026-11-28.md') } }, nextAllow), { kind: 'allow' })
     assert.deepEqual(await guard({ name: 'mcp__anywhere__report_deliver', input: { run_id: 'rpt_1' } }, nextAllow), { kind: 'allow' })
     assert.deepEqual(await guard({ name: 'write', input: { path: join(vault, 'journal/2026/11/2026-11-28.md') } }, nextAllow), { kind: 'allow' })
+    assert.equal((await guard({ name: 'write', input: { path: join(vault, 'bots/org.md') } }, nextAllow)).kind, 'deny')
 
     const deniedOutside = await guard({ name: 'write', input: { path: join(root, 'outside.md') } }, nextAllow)
     assert.equal(deniedOutside.kind, 'deny')
