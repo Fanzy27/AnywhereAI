@@ -8,6 +8,9 @@ const log = (m, p) => { if (LOG) appendFileSync(LOG, `${JSON.stringify({ method:
 const out = (o) => process.stdout.write(`${JSON.stringify(o)}\n`)
 let currentModel = 'acp-large'
 let currentEffort = 'low'
+let sticky404 = false
+let transient404Remaining = 0
+let authFailOnce = false
 const configOptions = () => [
   { id: 'model', category: 'model', name: 'Model', currentValue: currentModel, options: [{ value: 'acp-large', name: 'ACP Large' }, { value: 'acp-small', name: 'ACP Small' }] },
   { id: 'thought_level', category: 'thought_level', name: 'Thinking', currentValue: currentEffort, options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }] },
@@ -34,13 +37,50 @@ rl.on('line', (line) => {
     const notify = (update) => out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } })
     const promptText = Array.isArray(m.params?.prompt) ? m.params.prompt.map((b) => (typeof b?.text === 'string' ? b.text : '')).join('') : ''
     if (promptText === 'agy-404') {
+      sticky404 = true
       notify({ sessionUpdate: 'tool_call', toolCallId: 'tc-404', title: 'Edit file', kind: 'edit', rawInput: { Path: 'node.ts' } })
       notify({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-404', status: 'completed' })
       notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n' } })
       respond({ stopReason: 'end_turn' })
       return
     }
+    if (promptText === 'agy-transient-404') {
+      sticky404 = false
+      transient404Remaining = 1
+      notify({ sessionUpdate: 'tool_call', toolCallId: 'tc-t404', title: 'Read file', kind: 'read', rawInput: { Path: 'queue.ts' } })
+      notify({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-t404', status: 'completed' })
+      notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n' } })
+      respond({ stopReason: 'end_turn' })
+      return
+    }
+    if (promptText === 'agy-auth-401') {
+      sticky404 = false
+      authFailOnce = true
+      notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ UNAUTHENTICATED (code 401): Token expired.\n' } })
+      respond({ stopReason: 'end_turn' })
+      return
+    }
+    if (promptText.startsWith('[System retry notice]')) {
+      if (sticky404) {
+        notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n' } })
+        respond({ stopReason: 'end_turn' })
+        return
+      }
+      if (transient404Remaining > 0) {
+        transient404Remaining--
+        notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Recovered cleanly after transient 404.' } })
+        respond({ stopReason: 'end_turn' })
+        return
+      }
+      if (authFailOnce) {
+        authFailOnce = false
+        notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Should never be called on 401' } })
+        respond({ stopReason: 'end_turn' })
+        return
+      }
+    }
     if (promptText === 'agy-prose-404') {
+      sticky404 = false
       notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Root cause:\n⚠ NOT_FOUND (code 404): Requested entity was not found.\nThis was an upstream 404.' } })
       respond({ stopReason: 'end_turn' })
       return

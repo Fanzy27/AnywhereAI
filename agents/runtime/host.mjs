@@ -1189,7 +1189,17 @@ if (role === 'agent') {
             rememberClosedBinding(bindings,p.platformSessionId,held)
           }
           value={archived:true,closed:true}
-        }else value=await api('stop-chat',{botId:held?.botId??chief.id})
+        }else{
+          const stopRes=await api('stop-chat',{botId:held?.botId??chief.id})
+          const liveSid=held?.sessionId??nativeFor(p.platformSessionId)
+          const agent=liveSid?await resolveLiveAgent(ctx,liveSid).catch(()=>undefined):undefined
+          const stillRunning=Boolean(
+            (typeof agent?.isRunning==='function'?agent.isRunning():undefined)
+            ??(typeof agent?.state==='function'?agent.state()==='running':undefined)
+            ??agent?.running,
+          )
+          value={...(stopRes&&typeof stopRes==='object'&&!Array.isArray(stopRes)?stopRes:{}),running:stillRunning}
+        }
       }
       else if(message.method==='ask.side'){
         const boundSid=typeof p.platformSessionId==='string'&&p.platformSessionId!==''?bindings.get(p.platformSessionId)?.sessionId:undefined

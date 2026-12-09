@@ -73,6 +73,7 @@ import type {
   ImportedHistoryBatch,
   SideAskOptions,
   SideAskResult,
+  ForkOptions,
   RemoteSpawnTransport,
   LocalAttachment,
   CommandListResult,
@@ -527,6 +528,7 @@ interface SideAskCapture {
  * misclassified as a failed turn.
  */
 const AGY_ERROR_BANNER_RE = /^⚠\s+((?:[A-Z][A-Z0-9_]+\s*\(code\s+\d{3}\)|HTTP\s+\d{3}|Agent execution terminated due to error|agent executor error|transport error)[^\r\n]*)$/i
+const DEFAULT_ANTIGRAVITY_TRANSIENT_RETRY_DELAYS_MS: readonly number[] = [1_000, 2_500]
 
 export function detectAntigravityErrorText(turnTailText: string): string | undefined {
   if (!turnTailText) return undefined
@@ -534,6 +536,18 @@ export function detectAntigravityErrorText(turnTailText: string): string | undef
   if (!trimmed || trimmed.includes('\n')) return undefined
   const m = AGY_ERROR_BANNER_RE.exec(trimmed)
   return m?.[1]?.trim() || undefined
+}
+
+/** True when an Antigravity upstream failure class is a transient API/transport blip worth retrying in-session. */
+export function isRetryableAntigravityFailure(failure: ReturnType<typeof classifyFailure>): boolean {
+  return failure === 'provider' || failure === 'overloaded'
+}
+
+function buildAntigravityContinuationPrompt(errorReason: string, hadTurnActivity: boolean): string {
+  const cleanReason = clampChars(errorReason.replace(/\s+/g, ' ').trim(), 300)
+  return hadTurnActivity
+    ? `[System retry notice] The previous step stopped due to a transient upstream API error (${cleanReason}). Continue directly from the current state and complete the task without repeating already-completed actions.`
+    : `[System retry notice] The previous model call failed immediately due to a transient upstream API error (${cleanReason}). Please proceed with the user's latest request above.`
 }
 
 class AcpSession implements AdapterSession {
@@ -547,6 +561,10 @@ class AcpSession implements AdapterSession {
   running = false
   /** Assistant text accumulated since turn start or the last tool call (bounded, used for Antigravity error-turn detection). */
   turnTailText = ''
+  /** Buffered standalone Antigravity error banner chunk, flushed only if non-error text arrives or retries are exhausted. */
+  pendingErrorBanner = ''
+  /** True once this turn has produced tool calls, reasoning, or non-banner text (guides retry continuation phrasing). */
+  turnHadActivity = false
   /** Suppress replayed `session/update` frames while `session/load` is re-attaching an existing session. */
   suppressReplay = false
   pendingCommandsUpdate = false
@@ -571,8 +589,12 @@ class AcpSession implements AdapterSession {
   planMode = false
   turnEpoch = 0
   requestSeq = 0
+  turnStartedAtMs: number | undefined
+  /** Completed turns observed in this ACP session (guards against silently forking past an earlier node). */
+  readonly completedTurns: Array<{ startedAtMs: number; endedAtMs: number }> = []
   readonly ownerProc: SupervisedProcess | undefined
   private idleTimer: ReturnType<typeof setTimeout> | undefined
+  private retryTimer: ReturnType<typeof setTimeout> | undefined
   private readonly host: AcpHost
 
   constructor(sessionId: string, host: AcpHost, ownerProc?: SupervisedProcess) {
@@ -580,6 +602,20 @@ class AcpSession implements AdapterSession {
     this.emitter = new DraftEmitter(sessionId, Date.now, { bufferEarly: true })
     this.host = host
     this.ownerProc = ownerProc
+  }
+
+  clearRetryTimer(): void {
+    if (this.retryTimer !== undefined) {
+      clearTimeout(this.retryTimer)
+      this.retryTimer = undefined
+    }
+  }
+
+  flushPendingErrorBanner(): void {
+    if (!this.pendingErrorBanner) return
+    const txt = this.pendingErrorBanner
+    this.pendingErrorBanner = ''
+    this.emitter.emit({ kind: 'text_delta', text: txt })
   }
 
   cancelIdle(): void {
@@ -617,59 +653,164 @@ class AcpSession implements AdapterSession {
     if (this.dead) throw new Error('ACP session is closed')
     const rpc = this.host.peer()
     this.cancelIdle()
+    this.clearRetryTimer()
     this.running = true
     const myEpoch = ++this.turnEpoch
     this.turnTailText = ''
+    this.pendingErrorBanner = ''
+    this.turnHadActivity = false
     const wireAtts = stripLocalAttachments(attachments)
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
-    this.emitter.emit({ kind: 'turn_started' })
-    const promptBlocks = buildAcpPromptBlocks(text, attachments, this.host.imageAdvertised === true)
-    void rpc.request('session/prompt', { sessionId: this.acpId, prompt: promptBlocks }, { timeoutMs: null }).then(
-      (r) => {
-        if (!this.running || this.turnEpoch !== myEpoch) return
-        this.running = false
-        this.calls.clear()
-        this.toolCallDescriptions.clear()
-        const stop = (r as { stopReason?: string } | undefined)?.stopReason
-        const tailText = this.turnTailText
-        this.turnTailText = ''
-        const agyErr = this.host.isAntigravity() ? detectAntigravityErrorText(tailText) : undefined
-        this.emitter.emit({
-          kind: 'turn_ended',
-          outcome: stop === 'cancelled'
-            ? { kind: 'aborted' }
-            : stop === 'refusal'
-              ? { kind: 'failed', failure: 'invalid_request', reason: 'refusal' }
-              : agyErr !== undefined
-                ? { kind: 'failed', failure: classifyFailure(agyErr), reason: agyErr }
+    const startedDraft = this.emitter.emit({ kind: 'turn_started' })
+    this.turnStartedAtMs = startedDraft.receivedAt
+    const initialBlocks = buildAcpPromptBlocks(text, attachments, this.host.imageAdvertised === true)
+    const retryDelays = this.host.transientRetryDelaysMs()
+
+    const finishFailed = (failure: ReturnType<typeof classifyFailure>, reason: string): void => {
+      if (!this.running || this.turnEpoch !== myEpoch) return
+      this.clearRetryTimer()
+      this.running = false
+      this.calls.clear()
+      this.toolCallDescriptions.clear()
+      this.turnTailText = ''
+      this.flushPendingErrorBanner()
+      const endedDraft = this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'failed', failure, reason } })
+      this.completedTurns.push({ startedAtMs: this.turnStartedAtMs ?? endedDraft.receivedAt, endedAtMs: endedDraft.receivedAt })
+      if (this.completedTurns.length > 2_000) this.completedTurns.shift()
+      this.turnStartedAtMs = undefined
+      this.scheduleIdle()
+    }
+
+    const scheduleTransientRetry = (retryIdx: number, failure: ReturnType<typeof classifyFailure>, reason: string): boolean => {
+      if (!this.host.isAntigravity() || !isRetryableAntigravityFailure(failure) || retryIdx >= retryDelays.length) return false
+      if (this.dead || !this.running || this.turnEpoch !== myEpoch || rpc.closed) return false
+      const delayMs = Math.max(0, Math.round(retryDelays[retryIdx] ?? 0))
+      this.pendingErrorBanner = ''
+      this.turnTailText = ''
+      this.calls.clear()
+      this.toolCallDescriptions.clear()
+      this.emitter.emit({
+        kind: 'retry',
+        attempt: retryIdx + 1,
+        maxAttempts: retryDelays.length,
+        delayMs,
+        reason: clampChars(reason, 2_000),
+      })
+      const contPrompt = buildAntigravityContinuationPrompt(reason, this.turnHadActivity)
+      this.retryTimer = setTimeout(() => {
+        this.retryTimer = undefined
+        if (this.dead || !this.running || this.turnEpoch !== myEpoch) return
+        if (rpc.closed) {
+          finishFailed(failure, reason)
+          return
+        }
+        runAttempt([{ type: 'text', text: contPrompt }], retryIdx + 1)
+      }, delayMs)
+      this.retryTimer.unref?.()
+      return true
+    }
+
+    const runAttempt = (promptBlocks: unknown[], retryIdx: number): void => {
+      this.turnTailText = ''
+      this.pendingErrorBanner = ''
+      void rpc.request('session/prompt', { sessionId: this.acpId, prompt: promptBlocks }, { timeoutMs: null }).then(
+        (r) => {
+          if (!this.running || this.turnEpoch !== myEpoch) return
+          const stop = (r as { stopReason?: string } | undefined)?.stopReason
+          const tailText = this.turnTailText
+          this.turnTailText = ''
+          const agyErr = stop !== 'cancelled' && stop !== 'refusal' && this.host.isAntigravity()
+            ? detectAntigravityErrorText(tailText)
+            : undefined
+          if (agyErr !== undefined) {
+            const failure = classifyFailure(agyErr)
+            if (scheduleTransientRetry(retryIdx, failure, agyErr)) return
+            finishFailed(failure, agyErr)
+            return
+          }
+          this.clearRetryTimer()
+          this.running = false
+          this.calls.clear()
+          this.toolCallDescriptions.clear()
+          this.flushPendingErrorBanner()
+          const endedDraft = this.emitter.emit({
+            kind: 'turn_ended',
+            outcome: stop === 'cancelled'
+              ? { kind: 'aborted' }
+              : stop === 'refusal'
+                ? { kind: 'failed', failure: 'invalid_request', reason: 'refusal' }
                 : { kind: 'completed' },
-        })
-        this.scheduleIdle()
-      },
-      (e: unknown) => {
-        if (!this.running || this.turnEpoch !== myEpoch) return
-        this.running = false
-        this.calls.clear()
-        this.toolCallDescriptions.clear()
-        this.turnTailText = ''
-        const reason = clampChars(e instanceof Error ? e.message : String(e), 8_000)
-        this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'failed', failure: classifyFailure(reason), reason } })
-        this.scheduleIdle()
-      },
-    )
+          })
+          this.completedTurns.push({ startedAtMs: this.turnStartedAtMs ?? endedDraft.receivedAt, endedAtMs: endedDraft.receivedAt })
+          if (this.completedTurns.length > 2_000) this.completedTurns.shift()
+          this.turnStartedAtMs = undefined
+          this.scheduleIdle()
+        },
+        (e: unknown) => {
+          if (!this.running || this.turnEpoch !== myEpoch) return
+          const reason = clampChars(e instanceof Error ? e.message : String(e), 8_000)
+          const failure = classifyFailure(reason)
+          if (scheduleTransientRetry(retryIdx, failure, reason)) return
+          finishFailed(failure, reason)
+        },
+      )
+    }
+
+    runAttempt(initialBlocks, 0)
     await Promise.resolve()
   }
 
   async cancel(): Promise<void> {
+    if (this.retryTimer !== undefined) {
+      this.clearRetryTimer()
+      if (this.running && !this.dead) {
+        this.running = false
+        this.turnEpoch++
+        this.calls.clear()
+        this.toolCallDescriptions.clear()
+        this.turnTailText = ''
+        this.pendingErrorBanner = ''
+        this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'aborted' } })
+        this.scheduleIdle()
+      }
+      return
+    }
     if (this.acpId !== undefined && !this.dead) {
       this.host.peer().notify('session/cancel', { sessionId: this.acpId })
     }
   }
 
-  async fork(boundary: 'last_turn_end' | 'now'): Promise<{ forkRef: string }> {
-    void boundary
+  async fork(boundary: 'last_turn_end' | 'now', opts?: ForkOptions): Promise<{ forkRef: string }> {
     if (!this.host.isForkAllowed() || !this.acpId) {
       throw Object.assign(new Error('ACP agent does not advertise session/fork'), { code: 'E_FORK_UNSUPPORTED' })
+    }
+    const lastCompletedTurn = this.completedTurns.at(-1)
+    const hasNodeCut = opts?.upToAt !== undefined || opts?.upToTurn !== undefined
+    const isHistorical =
+      opts?.historicalCut === true
+      || (opts?.upToTurn !== undefined && opts?.totalCompletedTurns !== undefined && opts.upToTurn < opts.totalCompletedTurns)
+      || (opts?.historicalCut !== false && hasNodeCut && (
+        this.running
+        || lastCompletedTurn === undefined
+        || (opts?.upToAt !== undefined && lastCompletedTurn.startedAtMs > opts.upToAt)
+      ))
+    if (isHistorical) {
+      throw Object.assign(
+        new Error('ACP session/fork only forks from the latest completed turn; forking from an earlier node is not supported by this ACP runtime'),
+        {
+          code: 'E_FORK_UNSUPPORTED',
+          details: {
+            reason: 'historical_fork_unsupported',
+            hint: 'Fork from the latest completed turn instead',
+          },
+        },
+      )
+    }
+    if (this.running && boundary === 'last_turn_end') {
+      throw Object.assign(
+        new Error('ACP session is still running; wait for the current turn to finish before forking'),
+        { code: 'E_CONFLICT', details: { reason: 'fork_busy' } },
+      )
     }
     const r = (await this.host.peer().request(
       'session/fork',
@@ -837,10 +978,12 @@ class AcpSession implements AdapterSession {
   close(): Promise<void> {
     if (this.dead) return Promise.resolve()
     this.cancelIdle()
+    this.clearRetryTimer()
     const wasRunning = this.running
     this.dead = true
     this.running = false
     this.turnEpoch++
+    this.pendingErrorBanner = ''
     for (const [reqId, entry] of this.pending) {
       this.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId })
       entry.resolve(null)
@@ -889,6 +1032,8 @@ export interface AcpAdapterOptions {
   launchCommandOverride?: string
   /** Dedicated isolated Bot executor runtime (spawns an isolated per-Bot ACP host process). */
   isolatedBotRuntime?: ResolvedBotRuntime
+  /** Backoff delays (ms) for bounded in-session retry on transient Antigravity upstream provider/overloaded errors (`[]` disables). */
+  transientRetryDelaysMs?: readonly number[]
 }
 
 function candidateCommandsForAcp(command: string, agentSpec?: AcpAgentSpec): readonly string[] {
@@ -1165,6 +1310,11 @@ class AcpHost {
     return this.opts.dialectId === 'antigravity' || this.opts.agentSpec?.extendsId === 'antigravity'
   }
 
+  transientRetryDelaysMs(): readonly number[] {
+    if (Array.isArray(this.opts.transientRetryDelaysMs)) return this.opts.transientRetryDelaysMs
+    return this.isAntigravity() ? DEFAULT_ANTIGRAVITY_TRANSIENT_RETRY_DELAYS_MS : []
+  }
+
   private probeArgsNeedTempDir(probeSessionArgs: (tempDir: string) => string[]): boolean {
     const a = probeSessionArgs('__AA_PROBE_A__')
     const b = probeSessionArgs('__AA_PROBE_B__')
@@ -1376,6 +1526,8 @@ class AcpHost {
       for (const s of [...this.sessions]) {
         if (s.ownerProc !== undefined && s.ownerProc !== proc) continue
         s.cancelIdle()
+        s.clearRetryTimer()
+        s.pendingErrorBanner = ''
         const wasRunning = s.running
         s.dead = true
         s.running = false
@@ -2601,20 +2753,38 @@ class AcpHost {
       case 'agent_message_chunk': {
         const txt = textOf(u['content'])
         if (txt) {
+          const isCandidateAgyBanner =
+            s.running
+            && this.isAntigravity()
+            && s.turnTailText === ''
+            && s.pendingErrorBanner === ''
+            && detectAntigravityErrorText(txt) !== undefined
           if (s.running && s.turnTailText.length < 2048) {
             s.turnTailText += txt.slice(0, 2048 - s.turnTailText.length)
           }
-          s.emitter.emit({ kind: 'text_delta', text: txt })
+          if (isCandidateAgyBanner) {
+            s.pendingErrorBanner = txt
+          } else {
+            s.flushPendingErrorBanner()
+            s.turnHadActivity = true
+            s.emitter.emit({ kind: 'text_delta', text: txt })
+          }
         }
         break
       }
       case 'agent_thought_chunk': {
         const txt = textOf(u['content'])
-        if (txt) s.emitter.emit({ kind: 'reasoning', content: { kind: 'text', text: txt } })
+        if (txt) {
+          s.flushPendingErrorBanner()
+          s.turnHadActivity = true
+          s.emitter.emit({ kind: 'reasoning', content: { kind: 'text', text: txt } })
+        }
         break
       }
       case 'tool_call': {
+        s.flushPendingErrorBanner()
         s.turnTailText = ''
+        s.turnHadActivity = true
         const tc = sanitizeAcpToolStart(u, `tc-${randomUUID().slice(0, 8)}`)
         s.calls.add(tc.callId)
         const desc = extractToolCallDescription(u['rawInput'] ?? tc.input)
@@ -2641,7 +2811,9 @@ class AcpHost {
         break
       }
       case 'tool_call_update': {
+        s.flushPendingErrorBanner()
         s.turnTailText = ''
+        s.turnHadActivity = true
         const id = clampId(u['toolCallId'], `tc-${randomUUID().slice(0, 8)}`)
         const raw = u['rawInput']
         const serializedInput = serializeAcpRawInput(raw)

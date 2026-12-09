@@ -40,34 +40,96 @@ test('acp adapter: catalogue from session/new, model/effort applied through conf
   } finally { await a.dispose(); rmSync(d, { recursive: true, force: true }) }
 })
 
-test('antigravity acp: standalone upstream error banner turns fail instead of completing, while prose quoting it completes', async () => {
+test('antigravity acp: standalone upstream error banner retries transiently, fails cleanly when persistent, skips retry on auth errors, and preserves prose quoting it', async () => {
   assert.equal(detectAntigravityErrorText('\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n'), 'NOT_FOUND (code 404): Requested entity was not found.')
   assert.equal(detectAntigravityErrorText('Analysis:\n⚠ NOT_FOUND (code 404): Requested entity was not found.\nDone.'), undefined)
   assert.equal(detectAntigravityErrorText('⚠ normal warning message without status code'), undefined)
 
   const d = realpathSync(mkdtempSync(join(tmpdir(), 'aa-acp-agy-')))
-  const a = createAcpAdapter({ command: process.execPath, args: [FAKE] }, { dialectId: 'antigravity' })
+  const log = join(d, 'agy-calls.jsonl')
+  const a = createAcpAdapter(
+    { command: process.execPath, args: [FAKE], env: { FAKE_ACP_LOG: log } },
+    { dialectId: 'antigravity', transientRetryDelaysMs: [15, 25] },
+  )
   try {
     const s = await a.open({ sessionId: 'agy-err-1', cwd: d })
     const evs: SessionEventDraft[] = []; s.onEvent((e) => evs.push(e))
 
-    // 1. Real upstream 404 banner emitted after tool calls -> turn_ended outcome MUST be failed(provider).
+    // 1. Persistent upstream 404 banner -> emits 2 bounded retries, then fails with provider error + error banner text.
     await s.prompt('00000000-0000-4000-8000-0000000000a2', 'agy-404')
     await waitFor(() => evs.filter((e) => e.kind === 'turn_ended').length >= 1)
+    const retries1 = evs.filter((e) => e.kind === 'retry') as Extract<SessionEventDraft, { kind: 'retry' }>[]
+    assert.equal(retries1.length, 2, 'persistent 404 must exhaust bounded retries before failing')
+    assert.equal(retries1[0]!.attempt, 1)
+    assert.equal(retries1[0]!.maxAttempts, 2)
+    assert.match(retries1[0]!.reason ?? '', /NOT_FOUND \(code 404\)/)
     const firstEnd = evs.find((e) => e.kind === 'turn_ended') as Extract<SessionEventDraft, { kind: 'turn_ended' }>
     assert.equal(firstEnd.outcome.kind, 'failed')
     if (firstEnd.outcome.kind === 'failed') {
       assert.equal(firstEnd.outcome.failure, 'provider')
       assert.equal(firstEnd.outcome.reason, 'NOT_FOUND (code 404): Requested entity was not found.')
     }
+    assert.ok(
+      evs.some((e) => e.kind === 'text_delta' && e.text.includes('NOT_FOUND (code 404)')),
+      'exhausted persistent 404 must flush the error banner to transcript',
+    )
 
-    // 2. Normal assistant prose quoting the same banner -> turn_ended outcome stays completed.
-    await s.prompt('00000000-0000-4000-8000-0000000000a3', 'agy-prose-404')
+    // 2. Transient mid-turn 404 banner -> auto-recovers on retry 1, suppresses transient error banner from assistant reply!
+    const beforeTransientIdx = evs.length
+    await s.prompt('00000000-0000-4000-8000-0000000000b2', 'agy-transient-404')
     await waitFor(() => evs.filter((e) => e.kind === 'turn_ended').length >= 2)
-    const ends = evs.filter((e) => e.kind === 'turn_ended') as Extract<SessionEventDraft, { kind: 'turn_ended' }>[]
-    assert.equal(ends[1]!.outcome.kind, 'completed')
+    const transientSlice = evs.slice(beforeTransientIdx)
+    const transientRetries = transientSlice.filter((e) => e.kind === 'retry') as Extract<SessionEventDraft, { kind: 'retry' }>[]
+    assert.equal(transientRetries.length, 1, 'transient 404 recovers in 1 retry')
+    const transientEnd = transientSlice.find((e) => e.kind === 'turn_ended') as Extract<SessionEventDraft, { kind: 'turn_ended' }>
+    assert.equal(transientEnd.outcome.kind, 'completed', 'recovered transient 404 must complete the turn')
+    const transientText = transientSlice.filter((e) => e.kind === 'text_delta').map((e) => (e as any).text).join('')
+    assert.equal(transientText, 'Recovered cleanly after transient 404.', 'suppressed transient 404 banner must not pollute recovered reply')
+
+    // 3. Non-retryable 401 auth banner -> fails immediately with ZERO retries.
+    const beforeAuthIdx = evs.length
+    await s.prompt('00000000-0000-4000-8000-0000000000c2', 'agy-auth-401')
+    await waitFor(() => evs.filter((e) => e.kind === 'turn_ended').length >= 3)
+    const authSlice = evs.slice(beforeAuthIdx)
+    assert.equal(authSlice.filter((e) => e.kind === 'retry').length, 0, 'auth failure must never auto-retry')
+    const authEnd = authSlice.find((e) => e.kind === 'turn_ended') as Extract<SessionEventDraft, { kind: 'turn_ended' }>
+    assert.equal(authEnd.outcome.kind, 'failed')
+    if (authEnd.outcome.kind === 'failed') assert.equal(authEnd.outcome.failure, 'auth')
+
+    // 4. Normal assistant prose quoting the same banner -> turn_ended outcome stays completed without retries.
+    const beforeProseIdx = evs.length
+    await s.prompt('00000000-0000-4000-8000-0000000000a3', 'agy-prose-404')
+    await waitFor(() => evs.filter((e) => e.kind === 'turn_ended').length >= 4)
+    const proseSlice = evs.slice(beforeProseIdx)
+    assert.equal(proseSlice.filter((e) => e.kind === 'retry').length, 0)
+    const proseEnd = proseSlice.find((e) => e.kind === 'turn_ended') as Extract<SessionEventDraft, { kind: 'turn_ended' }>
+    assert.equal(proseEnd.outcome.kind, 'completed')
 
     for (const e of evs) assert.ok(SessionEventDraftSchema.safeParse(e).success, `schema: ${e.kind}`)
+    await s.close()
+  } finally { await a.dispose(); rmSync(d, { recursive: true, force: true }) }
+})
+
+test('antigravity acp: cancel() during transient retry backoff aborts immediately without firing delayed retry', async () => {
+  const d = realpathSync(mkdtempSync(join(tmpdir(), 'aa-acp-agy-cancel-')))
+  const log = join(d, 'cancel-calls.jsonl')
+  const a = createAcpAdapter(
+    { command: process.execPath, args: [FAKE], env: { FAKE_ACP_LOG: log } },
+    { dialectId: 'antigravity', transientRetryDelaysMs: [5_000] },
+  )
+  try {
+    const s = await a.open({ sessionId: 'agy-cancel-1', cwd: d })
+    const evs: SessionEventDraft[] = []; s.onEvent((e) => evs.push(e))
+    await s.prompt('00000000-0000-4000-8000-0000000000d2', 'agy-404')
+    await waitFor(() => evs.some((e) => e.kind === 'retry'))
+    assert.equal(s.state(), 'running')
+    await s.cancel!()
+    await waitFor(() => evs.some((e) => e.kind === 'turn_ended'))
+    assert.equal(s.state(), 'idle')
+    const end = evs.find((e) => e.kind === 'turn_ended') as Extract<SessionEventDraft, { kind: 'turn_ended' }>
+    assert.deepEqual(end.outcome, { kind: 'aborted' })
+    const prompts = readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as { method: string }).filter((c) => c.method === 'session/prompt')
+    assert.equal(prompts.length, 1, 'cancelled retry must never send a second session/prompt')
     await s.close()
   } finally { await a.dispose(); rmSync(d, { recursive: true, force: true }) }
 })

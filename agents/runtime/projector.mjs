@@ -195,7 +195,7 @@ export function isSilentBotRelayMessage(message) {
 export class DshProjector {
   constructor(emit) {
     this.emit = emit; this.attempt = undefined; this.text = ''; this.silentPrefixBuf = ''; this.reasoning = ''
-    this.messageId = ''; this.running = false; this.lastSeq = -1; this.lastChunk = -1
+    this.messageId = ''; this.turnRunning = false; this.compacting = false; this.lastSeq = -1; this.lastChunk = -1
     this.tools = new Set()
     /** Track started DSH tool calls so tool/result can attach derived diffs & exitCode consistently with Claude/Codex/ACP. */
     this.toolMeta = new Map()
@@ -213,6 +213,14 @@ export class DshProjector {
     this.turn = 0
     /** Unknown event types already reported for this session: one row per kind, never one per occurrence. */
     this.unknown = new Set()
+  }
+  get running() {
+    return this.turnRunning || this.compacting
+  }
+  set running(v) {
+    const next = Boolean(v)
+    this.turnRunning = next
+    if (!next) this.compacting = false
   }
   expectInput(inputId, text, origin, attachments) {
     const cleanAtts = normalizeWireAttachments(attachments)
@@ -247,7 +255,7 @@ export class DshProjector {
   notice(code, details) { this.emit({ kind: 'notice', tone: 'error', code, ...(details ? { details } : {}) }) }
   stream(frame) {
     if (frame?.type === 'start') {
-      this.running = true
+      this.turnRunning = true
       if (frame.attemptId === this.attempt) return
       this.attempt = frame.attemptId; this.text = ''; this.silentPrefixBuf = ''; this.reasoning = ''
       // DSH attempt ids (`session-…:N`) restart their counter per turn, so the raw id repeats across turns. Prefix the turn:
@@ -258,7 +266,7 @@ export class DshProjector {
     if (frame?.type === 'chunk' && typeof frame.attemptId === 'string' && frame.attemptId !== '') {
       // Even when `turn/start` and stream `start` were missed (e.g. newly created Bot kickoff before observer bind),
       // receiving live stream chunks proves a turn is actively running until `turn/end` settles it.
-      this.running = true
+      this.turnRunning = true
     }
     if (frame?.attemptId !== this.attempt) return
     if (frame.type === 'end') {
@@ -397,10 +405,10 @@ export class DshProjector {
       this.syncContextWindow(d.contextWindow)
       return
     }
-    if (event.type === 'step/start') { this.running = true; return }
-    if (event.type === 'turn/start') { this.running = true; this.turn = Number.isSafeInteger(d.turn) ? d.turn : this.turn + 1; this.emit({ kind: 'turn_started' }) }
+    if (event.type === 'step/start') { this.turnRunning = true; return }
+    if (event.type === 'turn/start') { this.turnRunning = true; this.turn = Number.isSafeInteger(d.turn) ? d.turn : this.turn + 1; this.emit({ kind: 'turn_started' }) }
     if (event.type === 'assistant/message') {
-      this.running = true
+      this.turnRunning = true
       const id = this.messageId || String(this.turn) + ':' + String(d.message?.id ?? `dsh-${event.seq ?? this.lastSeq}`)
       const fullText = textOf(d.message?.content)
       if (this.silentPrefixBuf !== '' && this.text === '') {
@@ -484,13 +492,13 @@ export class DshProjector {
         ...(typeof rawExitCode === 'number' ? { exitCode: rawExitCode } : {}),
       })
     }
-    if (event.type === 'tool/ptc-dispatch-start' && d.subCallId) { this.running = true; emitToolStart(d.subCallId, d.name, d.arguments) }
-    if (event.type === 'tool/ptc-dispatch' && d.subCallId) { this.running = true; emitToolEnd(d.subCallId, Boolean(d.isError), d.content, d.exitCode) }
-    if (event.type === 'compaction/start') { this.running = true; this.emit({ kind: 'compaction_started' }) }
-    if (event.type === 'compaction/end') this.emit({ kind: 'compaction_ended', outcome: d.error ? 'failed' : 'completed' })
-    if (event.type === 'tool/call' && d.callId !== undefined) { this.running = true; emitToolStart(d.callId, d.name, d.arguments) }
+    if (event.type === 'tool/ptc-dispatch-start' && d.subCallId) { this.turnRunning = true; emitToolStart(d.subCallId, d.name, d.arguments) }
+    if (event.type === 'tool/ptc-dispatch' && d.subCallId) { this.turnRunning = true; emitToolEnd(d.subCallId, Boolean(d.isError), d.content, d.exitCode) }
+    if (event.type === 'compaction/start') { this.compacting = true; this.emit({ kind: 'compaction_started' }) }
+    if (event.type === 'compaction/end') { this.compacting = false; this.emit({ kind: 'compaction_ended', outcome: d.error ? 'failed' : 'completed' }) }
+    if (event.type === 'tool/call' && d.callId !== undefined) { this.turnRunning = true; emitToolStart(d.callId, d.name, d.arguments) }
     if (event.type === 'tool/result') {
-      this.running = true
+      this.turnRunning = true
       const id = d.callId ?? d.message?.toolCallId
       if (id !== undefined) emitToolEnd(id, Boolean(d.error || d.message?.isError === true), d.message?.content, d.exitCode ?? d.message?.exitCode)
     }
@@ -560,7 +568,7 @@ export class DshProjector {
       })
       return
     }
-    if (event.type === 'turn/end') { this.running = false; this.tools.clear(); this.toolMeta.clear(); this.attempt = undefined; this.emit({ kind: 'turn_ended', outcome: outcomeOf(d.reason) }); return }
+    if (event.type === 'turn/end') { this.turnRunning = false; this.compacting = false; this.tools.clear(); this.toolMeta.clear(); this.attempt = undefined; this.emit({ kind: 'turn_ended', outcome: outcomeOf(d.reason) }); return }
     // Runtime bookkeeping stays out of the transcript entirely (its user-visible effects are mapped above).
     // DSH's session-title service names the conversation (auto LLM title or an explicit rename in its UI): forward it as a
     // title event so the node can adopt the ENGINE's name instead of the platform inventing one.

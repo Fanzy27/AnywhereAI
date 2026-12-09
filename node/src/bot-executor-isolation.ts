@@ -11,7 +11,7 @@
  *    and this Bot's explicitly bound external MCP relays, authenticated with THIS Bot's own revocable bearer token.
  *  - Zero personal MCP servers, zero personal hooks/plugins/CLAUDE.md, zero host shell/file tool access.
  */
-import { lstatSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { BotKind, ParamsOf } from '@anywhereai/protocol'
@@ -44,6 +44,7 @@ export interface ResolvedBotRuntime {
   readonly mcpConfigPath: string
   readonly isolatedEnv: Record<string, string>
   readonly allowedMcpServerNames: readonly string[]
+  readonly authMode?: 'api_key' | 'host_oauth' | undefined
   readonly acpAppDataDir?: string | undefined
   readonly acpAuthMode?: 'api_key' | 'host_oauth' | undefined
 }
@@ -252,16 +253,43 @@ export function materializeBotExecutorSandbox(opts: {
   const auth = runtime.providerAuth
 
   let mcpConfigPath: string
+  let authMode: 'api_key' | 'host_oauth' | undefined
   let acpAppDataDir: string | undefined
   let acpAuthMode: 'api_key' | 'host_oauth' | undefined
+  const hostHome = opts.parentEnv?.['HOME']?.trim() || homedir()
   if (runtime.executorEngine === 'claude') {
-    isolatedEnv['CLAUDE_CONFIG_DIR'] = configDir
     isolatedEnv['CLAUDE_CODE_DISABLE_AUTO_MEMORY'] = '1'
-    if (auth?.apiKey) isolatedEnv['ANTHROPIC_API_KEY'] = auth.apiKey
-    if (auth?.authToken) isolatedEnv['ANTHROPIC_AUTH_TOKEN'] = auth.authToken
-    if (auth?.baseUrl) isolatedEnv['ANTHROPIC_BASE_URL'] = auth.baseUrl
+    const hasExplicitClaudeAuth = Boolean(auth?.apiKey || auth?.authToken)
+    if (hasExplicitClaudeAuth) {
+      authMode = 'api_key'
+      isolatedEnv['CLAUDE_CONFIG_DIR'] = configDir
+      try { rmSync(join(configDir, '.credentials.json'), { force: true }) } catch { /* ignore */ }
+      if (auth?.apiKey) isolatedEnv['ANTHROPIC_API_KEY'] = auth.apiKey
+      if (auth?.authToken) isolatedEnv['ANTHROPIC_AUTH_TOKEN'] = auth.authToken
+      if (auth?.baseUrl) isolatedEnv['ANTHROPIC_BASE_URL'] = auth.baseUrl
+    } else {
+      // No per-Bot API key configured: support host OAuth subscription cleanly while keeping settings, hooks,
+      // plugins, CLAUDE.md, personal MCP servers, host tools, and personal ANTHROPIC_API_KEY env 100% isolated.
+      authMode = 'host_oauth'
+      const hostCredsPath = join(hostHome, '.claude', '.credentials.json')
+      if (existsSync(hostCredsPath)) {
+        isolatedEnv['CLAUDE_CONFIG_DIR'] = configDir
+        try {
+          copyFileSync(hostCredsPath, join(configDir, '.credentials.json'))
+        } catch {
+          // Fall back to host HOME solely for Keychain/OAuth token lookup if file copy fails.
+          delete isolatedEnv['CLAUDE_CONFIG_DIR']
+          isolatedEnv['HOME'] = hostHome
+        }
+      } else {
+        // macOS Keychain / default OAuth store: omit CLAUDE_CONFIG_DIR and use host HOME solely for OAuth lookup.
+        // `--setting-sources ""`, `--strict-mcp-config`, `--tools ""`, and isolated workspaceDir still block all
+        // personal settings, CLAUDE.md, hooks, plugins, personal MCPs, and host tools.
+        isolatedEnv['HOME'] = hostHome
+      }
+    }
 
-    // Clean empty settings.json inside isolated CLAUDE_CONFIG_DIR (zero personal hooks/plugins/env)
+    // Clean empty settings.json inside isolated configDir (zero personal hooks/plugins/env)
     writeFileSync(join(configDir, 'settings.json'), '{}\n', { mode: 0o600 })
 
     const servers: Record<string, { type: 'http'; url: string; headers: Record<string, string> }> = {
@@ -295,11 +323,11 @@ export function materializeBotExecutorSandbox(opts: {
     acpAppDataDir = `aa-bot-${safeSegment(runtime.botId)}`
     const geminiKey = auth?.apiKey ?? auth?.authToken
     acpAuthMode = geminiKey ? 'api_key' : 'host_oauth'
+    authMode = acpAuthMode
     isolatedEnv['AGY_CLI_DISABLE_AUTO_UPDATE'] = 'true'
     if (geminiKey) {
       isolatedEnv['GEMINI_API_KEY'] = geminiKey
     } else {
-      const hostHome = opts.parentEnv?.['HOME']?.trim() || homedir()
       isolatedEnv['HOME'] = hostHome
     }
     const servers: Record<string, { type: 'http'; url: string; headers: Record<string, string> }> = {
@@ -332,8 +360,44 @@ export function materializeBotExecutorSandbox(opts: {
 
     const openaiKey = auth?.apiKey ?? auth?.authToken
     if (openaiKey) {
+      authMode = 'api_key'
       isolatedEnv['OPENAI_API_KEY'] = openaiKey
       writeFileSync(join(configDir, 'auth.json'), `${JSON.stringify({ OPENAI_API_KEY: openaiKey }, null, 2)}\n`, { mode: 0o600 })
+    } else {
+      // No per-Bot OpenAI API key configured: keep CODEX_HOME, config.toml, MCPs, and history 100% isolated,
+      // and stage ONLY OAuth tokens (never personal OPENAI_API_KEY or config.toml) if the host signed in via OAuth.
+      authMode = 'host_oauth'
+      let stagedOAuth = false
+      for (const cand of [join(hostHome, '.codex', 'auth.json'), join(hostHome, '.codex-gw', 'auth.json')]) {
+        if (!existsSync(cand)) continue
+        try {
+          const parsed = JSON.parse(readFileSync(cand, 'utf8')) as Record<string, unknown>
+          const tokens = parsed?.['tokens']
+          if (tokens && typeof tokens === 'object') {
+            const tObj = tokens as Record<string, unknown>
+            const hasToken = Boolean(
+              (typeof tObj['access_token'] === 'string' && tObj['access_token'].trim())
+              || (typeof tObj['refresh_token'] === 'string' && tObj['refresh_token'].trim())
+              || (typeof tObj['id_token'] === 'string' && tObj['id_token'].trim()),
+            )
+            if (hasToken) {
+              const oauthOnly: Record<string, unknown> = {
+                ...(typeof parsed['auth_mode'] === 'string' ? { auth_mode: parsed['auth_mode'] } : { auth_mode: 'chatgpt' }),
+                tokens,
+                ...(typeof parsed['last_refresh'] === 'string' ? { last_refresh: parsed['last_refresh'] } : {}),
+              }
+              writeFileSync(join(configDir, 'auth.json'), `${JSON.stringify(oauthOnly, null, 2)}\n`, { mode: 0o600 })
+              stagedOAuth = true
+              break
+            }
+          }
+        } catch {
+          /* ignore unreadable host auth.json */
+        }
+      }
+      if (!stagedOAuth) {
+        try { rmSync(join(configDir, 'auth.json'), { force: true }) } catch { /* ignore */ }
+      }
     }
 
     const tomlLines: string[] = [
@@ -405,6 +469,7 @@ export function materializeBotExecutorSandbox(opts: {
     mcpConfigPath,
     isolatedEnv,
     allowedMcpServerNames,
+    ...(authMode !== undefined ? { authMode } : {}),
     ...(acpAppDataDir !== undefined ? { acpAppDataDir } : {}),
     ...(acpAuthMode !== undefined ? { acpAuthMode } : {}),
   }

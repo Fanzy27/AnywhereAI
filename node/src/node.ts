@@ -19,12 +19,12 @@ import {
 import { HubLink, type LinkState } from './link/client.ts'
 import { Outbox } from './link/outbox.ts'
 import type { TokenStore } from './link/token-store.ts'
-import type { AgentAdapter, AdapterSession, CatalogInfo, ConfigureSessionOptions, ConfigureSessionResult, CommandListResult } from './adapters/types.ts'
+import type { AgentAdapter, AdapterSession, CatalogInfo, ConfigureSessionOptions, ConfigureSessionResult, CommandListResult, ForkOptions, LocalAttachment } from './adapters/types.ts'
 import { getAcpAgentSpec } from './adapters/acp-dialects.ts'
 import { DraftEmitter } from './adapters/emitter.ts'
 import { LeaseStore } from './leases.ts'
-import { SessionQueue, effectiveQueueText } from './queue.ts'
-import { buildNodeInjectionAck, formatContextEnvelope } from './bot-runtime-client.ts'
+import { SessionQueue, effectiveQueueText, type QueueEntry } from './queue.ts'
+import { buildNodeInjectionAck, formatContextEnvelope, stripContextEnvelopePrefix } from './bot-runtime-client.ts'
 import { materializeBotExecutorSandbox, probeLiveMcpServerTools, type ResolvedBotRuntime } from './bot-executor-isolation.ts'
 import { BackgroundTurnGate } from './background-turn-gate.ts'
 import { AttachmentCache, type RemoteAttachmentStager } from './attachments.ts'
@@ -236,6 +236,8 @@ interface Rec {
   lastEventAt?: number
   /** In-memory isolated per-Bot executor runtime (never persisted to sessions.json). */
   botRuntime?: ResolvedBotRuntime
+  /** Clean user-visible input text & hidden flag keyed by inputId so pre-turn context envelopes never leak into user_message events. */
+  displayInputs?: Map<string, { text: string; hidden: boolean }>
 }
 
 /** Trim a model-proposed title: no quotes/markdown, one line, reasonable length. Undefined = unusable. */
@@ -3330,6 +3332,30 @@ export class DeviceNode {
     const bgTasks = r.gate.backgroundTasks()
     if (bgTasks.length > 0) r.meta.backgroundTasks = bgTasks
     else delete r.meta.backgroundTasks
+    if (d.kind === 'user_message' && d.agentPath.length === 0) {
+      let dispKey = d.inputId
+      let disp = dispKey ? r.displayInputs?.get(dispKey) : undefined
+      if (disp === undefined && !dispKey && r.displayInputs && r.displayInputs.size > 0 && typeof d.input === 'string') {
+        const cleaned = stripContextEnvelopePrefix(d.input)
+        for (const [k, v] of r.displayInputs) {
+          if (v.text === cleaned || v.text === d.input) {
+            dispKey = k
+            disp = v
+            break
+          }
+        }
+      }
+      if (disp !== undefined) {
+        if (dispKey) r.displayInputs?.delete(dispKey)
+        if (disp.hidden) {
+          this.setState(r, 'running', undefined)
+          return
+        }
+        d = { ...d, input: disp.text }
+      } else if (typeof d.input === 'string' && d.input.startsWith('[Anywhere Pre-Turn Context]')) {
+        d = { ...d, input: stripContextEnvelopePrefix(d.input) }
+      }
+    }
     this.link.emit(d)
     if (d.kind === 'user_message' && nativeQuestionReply(d.input)) return
     // Read the just-finished turn BEFORE the digest capture clears it (engine-model title fallback).
@@ -3379,6 +3405,21 @@ export class DeviceNode {
             this.pushQueue(r)
             if (r.session?.state() === 'running') this.setState(r, 'running', undefined)
           }).catch(() => undefined)
+        }
+        break
+      }
+      case 'compaction_ended': {
+        if (r.session?.state() === 'idle') {
+          if (r.meta.state === 'running' && !r.gate.isHeld()) {
+            this.setState(r, r.session.pendingRequests() ? 'waiting_user' : 'idle', r.gate.workingMode())
+          }
+          if (r.queue.size() > 0) {
+            void r.queue.flush(r.session, (atts) => this.attachments.prepare(r.meta.id, atts), queueOpts).then(() => {
+              r.meta.queued = r.queue.size()
+              this.pushQueue(r)
+              if (r.session?.state() === 'running') this.setState(r, 'running', undefined)
+            }).catch(() => this.scheduleQueueFlush(r))
+          }
         }
         break
       }
@@ -3504,7 +3545,7 @@ export class DeviceNode {
         when: q.when,
         ...(q.interruptRequested ? { interruptRequested: true } : {}),
         ...(q.origin ? { origin: q.origin } : {}),
-        cancellable: isUserQueueOrigin(q.origin),
+        cancellable: true,
         preview: (q.preview && q.preview.trim() !== ''
           ? q.preview.trim()
           : (q.text.trim() !== '' ? q.text : (q.attachments?.map((a) => `[${a.name}]`).join(' ') ?? ''))).slice(0, 200),
@@ -4182,6 +4223,7 @@ export class DeviceNode {
           || prevBotRuntime?.providerAuth?.apiKey !== nextBotRuntime.providerAuth?.apiKey
           || prevBotRuntime?.providerAuth?.authToken !== nextBotRuntime.providerAuth?.authToken
           || prevBotRuntime?.providerAuth?.baseUrl !== nextBotRuntime.providerAuth?.baseUrl
+          || prevBotRuntime?.authMode !== nextBotRuntime.authMode
         )),
       )
       // An explicit model/effort/mode/agent/botRuntime change on open reopens the engine session cleanly.
@@ -4370,6 +4412,15 @@ export class DeviceNode {
         }
 
         const contextPrefix = p.contextEnvelope ? formatContextEnvelope(p.contextEnvelope) : ''
+        const trackDisplayInput = contextPrefix !== '' || p.hidden === true
+        if (trackDisplayInput) {
+          r.displayInputs ??= new Map()
+          if (r.displayInputs.size >= 200) {
+            const oldest = r.displayInputs.keys().next().value
+            if (oldest !== undefined) r.displayInputs.delete(oldest)
+          }
+          r.displayInputs.set(p.inputId, { text: p.text, hidden: p.hidden === true })
+        }
         const d = await r.queue.deliver(
           {
             text: p.text,
@@ -4387,6 +4438,9 @@ export class DeviceNode {
           (atts) => this.attachments.prepare(p.sessionId, atts),
           { isTurnHeld: () => r.gate.isHeld() },
         )
+        if (trackDisplayInput && d.landed === 'rejected') {
+          r.displayInputs?.delete(p.inputId)
+        }
         this.pushQueue(r)
         if (d.landed === 'queue') this.scheduleQueueFlush(r)
         const injectionAck = liveAck ?? (p.contextEnvelope && d.landed !== 'rejected'
@@ -4421,11 +4475,11 @@ export class DeviceNode {
       const r = this.rec(p.sessionId)
       const entry = r.queue.get(p.inputId)
       if (entry === undefined) return { withdrawn: false, code: 'not_queued', queue: this.queueSnapshot(r) }
-      if (!isUserQueueOrigin(entry.origin)) {
-        return { withdrawn: false, code: 'not_cancellable', queue: this.queueSnapshot(r) }
-      }
       const ok = r.queue.withdraw(p.inputId)
-      if (ok) this.pushQueue(r)
+      if (ok) {
+        r.displayInputs?.delete(p.inputId)
+        this.pushQueue(r)
+      }
       return { withdrawn: ok, ...(ok ? {} : { code: 'not_queued' }), queue: this.queueSnapshot(r) }
     }) as never)
     L.handle('node.session.queue_edit', ((p: ParamsOf<'node.session.queue_edit'>) => {
@@ -4436,16 +4490,37 @@ export class DeviceNode {
         return { updated: false, code: 'not_cancellable', queue: this.queueSnapshot(r) }
       }
       const ok = r.queue.update(p.inputId, p.text)
-      if (ok) this.pushQueue(r)
+      if (ok) {
+        const existingDisp = r.displayInputs?.get(p.inputId)
+        if (existingDisp) r.displayInputs!.set(p.inputId, { ...existingDisp, text: p.text })
+        this.pushQueue(r)
+      }
       return { updated: ok, ...(ok ? {} : { code: 'not_queued' }), queue: this.queueSnapshot(r) }
     }) as never)
     L.handle('node.session.queue_steer', (async (p: ParamsOf<'node.session.queue_steer'>) => {
       const r = this.rec(p.sessionId)
       const initial = r.queue.get(p.inputId)
       if (initial === undefined) return { steered: false, code: 'not_queued', queue: this.queueSnapshot(r) }
-      if (!isUserQueueOrigin(initial.origin)) {
-        return { steered: false, code: 'not_cancellable', queue: this.queueSnapshot(r) }
+      const promptEntry = async (
+        s: AdapterSession,
+        item: QueueEntry,
+        local: readonly LocalAttachment[] | undefined,
+      ): Promise<void> => {
+        if (item.hidden === true) await s.prompt(item.inputId, effectiveQueueText(item), item.origin, local, { hidden: true })
+        else await s.prompt(item.inputId, effectiveQueueText(item), item.origin, local)
       }
+      const queuePayloadOf = (item: QueueEntry, overrides?: { when?: QueueEntry['when']; interruptRequested?: boolean }) => ({
+        inputId: item.inputId,
+        text: item.text,
+        ...(item.contextPrefix ? { contextPrefix: item.contextPrefix } : {}),
+        ...(item.preview ? { preview: item.preview } : {}),
+        ...(item.hidden === true ? { hidden: true } : {}),
+        when: overrides?.when ?? item.when,
+        ...(overrides?.interruptRequested ? { interruptRequested: true } : {}),
+        ...(item.attachments?.length ? { attachments: item.attachments } : {}),
+        ...(item.clientMessageId ? { clientMessageId: item.clientMessageId } : {}),
+        ...(item.origin ? { origin: item.origin } : {}),
+      })
       try {
         const s = await this.ensureOpen(r)
         const entry = r.queue.get(p.inputId)
@@ -4454,9 +4529,9 @@ export class DeviceNode {
           const local = entry.attachments?.length ? await this.attachments.prepare(p.sessionId, entry.attachments) : undefined
           r.queue.withdraw(entry.inputId)
           try {
-            await s.prompt(entry.inputId, effectiveQueueText(entry), entry.origin, local)
+            await promptEntry(s, entry, local)
           } catch (err) {
-            r.queue.enqueue({ inputId: entry.inputId, text: entry.text, ...(entry.contextPrefix ? { contextPrefix: entry.contextPrefix } : {}), when: entry.when, ...(entry.attachments?.length ? { attachments: entry.attachments } : {}), ...(entry.clientMessageId ? { clientMessageId: entry.clientMessageId } : {}), ...(entry.origin ? { origin: entry.origin } : {}) })
+            r.queue.enqueue(queuePayloadOf(entry))
             this.pushQueue(r)
             throw err
           }
@@ -4479,16 +4554,7 @@ export class DeviceNode {
           // place this exact entry at the queue front BEFORE cancelling so synchronous turn_ended flushes run it first.
           const snapshot = { ...entry }
           r.queue.withdraw(snapshot.inputId)
-          r.queue.enqueueFront({
-            inputId: snapshot.inputId,
-            text: snapshot.text,
-            ...(snapshot.contextPrefix ? { contextPrefix: snapshot.contextPrefix } : {}),
-            when: 'now',
-            interruptRequested: true,
-            ...(snapshot.attachments?.length ? { attachments: snapshot.attachments } : {}),
-            ...(snapshot.clientMessageId ? { clientMessageId: snapshot.clientMessageId } : {}),
-            ...(snapshot.origin ? { origin: snapshot.origin } : {}),
-          })
+          r.queue.enqueueFront(queuePayloadOf(snapshot, { when: 'now', interruptRequested: true }))
           this.pushQueue(r)
           if (s.cancel !== undefined) {
             await s.cancel()
@@ -4502,17 +4568,9 @@ export class DeviceNode {
             const local = stillQueued.attachments?.length ? await this.attachments.prepare(p.sessionId, stillQueued.attachments) : undefined
             r.queue.withdraw(stillQueued.inputId)
             try {
-              await s.prompt(stillQueued.inputId, stillQueued.text, stillQueued.origin, local)
+              await promptEntry(s, stillQueued, local)
             } catch (err) {
-              r.queue.enqueueFront({
-                inputId: stillQueued.inputId,
-                text: stillQueued.text,
-                when: stillQueued.when,
-                interruptRequested: true,
-                ...(stillQueued.attachments?.length ? { attachments: stillQueued.attachments } : {}),
-                ...(stillQueued.clientMessageId ? { clientMessageId: stillQueued.clientMessageId } : {}),
-                ...(stillQueued.origin ? { origin: stillQueued.origin } : {}),
-              })
+              r.queue.enqueueFront(queuePayloadOf(stillQueued, { interruptRequested: true }))
               this.pushQueue(r)
               throw err
             }
@@ -4624,7 +4682,13 @@ export class DeviceNode {
       const s = await this.ensureOpen(r)
       if (typeof s.fork !== 'function') throw new ProtocolError('E_FORK_UNSUPPORTED', 'this runtime cannot fork', { hint: 'use ask/snapshot' } as never)
       try {
-        const out = await s.fork(p.boundary, typeof p.upToAt === 'number' ? { upToAt: p.upToAt } : undefined)
+        const forkOpts: ForkOptions = {
+          ...(typeof p.upToAt === 'number' ? { upToAt: p.upToAt } : {}),
+          ...(typeof p.upToTurn === 'number' ? { upToTurn: p.upToTurn } : {}),
+          ...(typeof p.totalCompletedTurns === 'number' ? { totalCompletedTurns: p.totalCompletedTurns } : {}),
+          ...(typeof p.historicalCut === 'boolean' ? { historicalCut: p.historicalCut } : {}),
+        }
+        const out = await s.fork(p.boundary, Object.keys(forkOpts).length > 0 ? forkOpts : undefined)
         if (typeof out.forkRef !== 'string' || out.forkRef === '') throw new ProtocolError('E_INTERNAL', 'the runtime returned no fork reference')
         return { forkRef: out.forkRef }
       } catch (e) { throw this.subagentFailure(e, 'fork failed') }

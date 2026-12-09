@@ -294,6 +294,12 @@ export interface AdapterSession {
 export interface ForkOptions {
   /** Optional epoch ms cutoff for message-level fork (slice transcript after the enclosing completed turn). */
   upToAt?: number | undefined
+  /** Optional 1-based ordinal of the selected completed root turn when forking from a specific node. */
+  upToTurn?: number | undefined
+  /** Optional total number of completed root turns in the source session at fork time. */
+  totalCompletedTurns?: number | undefined
+  /** True when the requested fork point precedes subsequent completed turns or an in-flight turn. */
+  historicalCut?: boolean | undefined
 }
 
 /** One no-tools side question that must not disturb the target session (super-agent-tools §5). */

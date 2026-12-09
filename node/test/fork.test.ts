@@ -106,3 +106,28 @@ test('fork: forwards upToAt and preserves structured error details from adapter'
     )
   } finally { await node.stop(); await hub.close() }
 })
+
+test('fork: forwards middle-node cutoff metadata (upToTurn, totalCompletedTurns, historicalCut) to adapter', async () => {
+  const received: Array<{ boundary: string; opts?: ForkOptions }> = []
+  const { hub, node, workspace } = await setup(async (boundary, opts) => {
+    received.push({ boundary, opts })
+    return { forkRef: 'native-fork-mid' }
+  })
+  try {
+    await openSession(hub, workspace)
+    const out = await hub.call('node.session.fork', {
+      sessionId: 'F1',
+      boundary: 'last_turn_end',
+      writes: false,
+      upToAt: 5000,
+      upToTurn: 1,
+      totalCompletedTurns: 3,
+      historicalCut: true,
+    })
+    assert.deepEqual(out, { forkRef: 'native-fork-mid' })
+    assert.deepEqual(received, [{
+      boundary: 'last_turn_end',
+      opts: { upToAt: 5000, upToTurn: 1, totalCompletedTurns: 3, historicalCut: true },
+    }])
+  } finally { await node.stop(); await hub.close() }
+})

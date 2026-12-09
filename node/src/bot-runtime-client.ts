@@ -64,6 +64,14 @@ export function formatContextEnvelope(envelope: ContextEnvelopeLike | PreTurnInj
   return `[Anywhere Pre-Turn Context]\n${blocks.join('\n\n')}\n[/Anywhere Pre-Turn Context]`
 }
 
+const PRE_TURN_CONTEXT_RE = /^\[Anywhere Pre-Turn Context\]\r?\n[\s\S]*?\r?\n\[\/Anywhere Pre-Turn Context\](?:\r?\n)*/
+
+/** Strip any leading `[Anywhere Pre-Turn Context]...[/Anywhere Pre-Turn Context]` envelope from display/digest text. */
+export function stripContextEnvelopePrefix(text: string): string {
+  if (!text.startsWith('[Anywhere Pre-Turn Context]')) return text
+  return text.replace(PRE_TURN_CONTEXT_RE, '')
+}
+
 export interface BotRuntimeClientOptions {
   /** Core Hub base URL, e.g. `http://127.0.0.1:4310`. */
   hubUrl: string

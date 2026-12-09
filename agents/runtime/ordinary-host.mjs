@@ -12,6 +12,7 @@ import { setApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
 import * as bridge from '@anywhereai/agents'
 import { NativeRequests } from './native-requests.mjs'
 import { buildSubagentPromptRequest, mapSubagentDescendants, subagentHostError } from './subagent-mapping.mjs'
+import { resolveDshForkAtSeq } from './fork-boundary.mjs'
 import { providerConfig, webSearchPatchEntries } from './provider.mjs'
 import { discoverProviderModels } from './models.mjs'
 import { installVaultObserver } from './vault-observer.mjs'
@@ -285,12 +286,49 @@ try {
       }
       else if(message.method==='answer')value=pending.answer(nativeFor(p.platformSessionId),p.requestId,p.input)
       else if(message.method==='fork'){
-        // Native session fork: DSH copies the completed-turn prefix into a NEW ordinary session (same tree, same cwd).
-        const r=await controller.fork({sessionId:nativeFor(p.platformSessionId)})
+        // Native session fork: DSH copies the exact prefix (up to `atSeq` when forking from a historical node,
+        // or the latest completed-turn prefix otherwise) into a NEW ordinary session (same tree, same cwd).
+        const sessionId=nativeFor(p.platformSessionId)
+        let atSeq
+        if(typeof p.upToAt==='number'||typeof p.upToTurn==='number'){
+          let events
+          const sessionQuery=ctx.get('sessionQuery')
+          if(sessionQuery&&typeof sessionQuery.observeSession==='function'){
+            const observed=await sessionQuery.observeSession(sessionId)
+            try{
+              events=Array.isArray(observed?.events)?[...observed.events]:undefined
+            }finally{
+              try{observed?.[Symbol.dispose]?.()}catch{}
+              try{observed?.dispose?.()}catch{}
+            }
+          }
+          if(!events){
+            const liveAgent=await resolveLiveAgent(ctx,sessionId).catch(()=>undefined)
+            const snap=liveAgent?.session?.snapshotEvents?.()
+            if(Array.isArray(snap))events=snap
+          }
+          atSeq=resolveDshForkAtSeq(events,{
+            ...(typeof p.upToAt==='number'?{upToAt:p.upToAt}:{}),
+            ...(typeof p.upToTurn==='number'?{upToTurn:p.upToTurn}:{}),
+            ...(typeof p.totalCompletedTurns==='number'?{totalCompletedTurns:p.totalCompletedTurns}:{}),
+            ...(typeof p.historicalCut==='boolean'?{historicalCut:p.historicalCut}:{}),
+          }).atSeq
+        }
+        const r=await controller.fork({sessionId,...(atSeq!==undefined?{atSeq}:{})})
         if(!r||typeof r.sessionId!=='string'||r.sessionId==='')throw Object.assign(new Error('fork returned no session id'),{code:'E_FORK_UNSUPPORTED'})
         value={forkRef:r.sessionId}
       }
-      else if(message.method==='stop')value=await controller.cancel({sessionId:nativeFor(p.platformSessionId)})
+      else if(message.method==='stop'){
+        const sessionId=nativeFor(p.platformSessionId)
+        const stopRes=await controller.cancel({sessionId})
+        const agent=await resolveLiveAgent(ctx,sessionId).catch(()=>undefined)
+        const stillRunning=Boolean(
+          (typeof agent?.isRunning==='function'?agent.isRunning():undefined)
+          ??(typeof agent?.state==='function'?agent.state()==='running':undefined)
+          ??agent?.running,
+        )
+        value={...(stopRes&&typeof stopRes==='object'&&!Array.isArray(stopRes)?stopRes:{}),running:stillRunning}
+      }
       else if(message.method==='ask.side'){
         const boundSid=typeof p.platformSessionId==='string'&&p.platformSessionId!==''?bindings.get(p.platformSessionId):undefined
         const targetSid=boundSid||(typeof p.engineRef==='string'&&p.engineRef!==''?p.engineRef:undefined)

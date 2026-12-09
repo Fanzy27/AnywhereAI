@@ -1210,3 +1210,60 @@ test('DshAdapter preserves durable turn/start across >512 unrouted stream chunks
   assert.equal(s2.state(), 'idle')
   await a2.dispose()
 })
+
+test('DshAdapter recovers idle state after post-turn compaction, part rotation, subagent-end, and cancel() stop-reconcile', async () => {
+  const listeners: Array<(m: any) => void> = []
+  const emit = (m: any) => { for (const fn of [...listeners]) fn(m) }
+  let stopRunningReply = false
+  const channel = {
+    ready: Promise.resolve(),
+    onMessage(fn: (m: any) => void) {
+      listeners.push(fn)
+      return () => { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1) }
+    },
+    async request(method: string) {
+      if (method === 'open') return { engineRef: 'part-1', running: false }
+      if (method === 'state') return { nativeRequests: [] }
+      if (method === 'stop') return { stopped: true, running: stopRunningReply }
+      return {}
+    },
+    async dispose() {},
+  }
+
+  const a = createDshAdapter({ channel, DraftEmitter, role: 'chief', fixedBotId: 'bot-project' })
+  const s = await a.open({ sessionId: 'ses_post_compact', cwd: '/tmp/v' })
+  const drafts: SessionEventDraft[] = []
+  s.onEvent((d: SessionEventDraft) => drafts.push(d))
+
+  // 1) Turn finishes -> post-turn compaction starts and ends -> state MUST return to idle
+  emit({ type: 'session-event', id: 'part-1', event: { type: 'turn/start', seq: 1, data: { turn: 1 } } })
+  assert.equal(s.state(), 'running')
+  emit({ type: 'session-event', id: 'part-1', event: { type: 'turn/end', seq: 2, data: { turn: 1, reason: { kind: 'completed' } } } })
+  assert.equal(s.state(), 'idle')
+  emit({ type: 'session-event', id: 'part-1', event: { type: 'compaction/start', seq: 3, data: {} } })
+  assert.equal(s.state(), 'running')
+  emit({ type: 'session-event', id: 'part-1', event: { type: 'compaction/end', seq: 4, data: {} } })
+  assert.equal(s.state(), 'idle', 'post-turn compaction_ended must return adapter state to idle')
+
+  // 2) Part rotation clears stale running state on superseded part-1
+  emit({ type: 'session-event', id: 'part-1', event: { type: 'compaction/start', seq: 5, data: {} } })
+  assert.equal(s.state(), 'running')
+  emit({ type: 'binding', platformSessionId: 'ses_post_compact', engineRef: 'part-2', botId: 'bot-project' })
+  assert.equal(s.state(), 'idle', 'binding to rotated part-2 must clear superseded part-1 running flag')
+
+  // 3) Abnormal subagent-end clears child projector running flag even without child turn/end
+  emit({ type: 'subagent-start', id: 'part-2', childId: 'child-9', runId: 'run-9', info: { label: 'worker' } })
+  emit({ type: 'session-event', id: 'child-9', event: { type: 'turn/start', seq: 1, data: { turn: 1 } } })
+  assert.equal(s.state(), 'running')
+  emit({ type: 'subagent-end', id: 'part-2', childId: 'child-9', runId: 'run-9', info: { stopReason: 'error' } })
+  assert.equal(s.state(), 'idle', 'subagent-end must clear child projector running state')
+
+  // 4) Manual cancel() reconciles drifted running=true when host stop reports running=false
+  emit({ type: 'session-event', id: 'part-2', event: { type: 'turn/start', seq: 10, data: { turn: 2 } } })
+  assert.equal(s.state(), 'running')
+  stopRunningReply = false
+  await s.cancel!()
+  assert.equal(s.state(), 'idle', 'cancel() receiving running=false from host must reconcile stuck running projectors')
+
+  await a.dispose()
+})

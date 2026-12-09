@@ -18,7 +18,7 @@ import { CodexStreamProjection } from './codex-stream.ts'
 import type { JsonRpcPeer } from './jsonrpc.ts'
 import { CodexSharedServerPool, type PooledCodexServer } from './codex-pool.ts'
 import type { ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
-import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, LiveCapabilitySnapshot, EngineSessionMeta, SideAskOptions, SideAskResult, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport, LocalAttachment, CommandListResult, ConfigureSessionOptions, ExecuteCommandOptions, ExecuteCommandResult } from './types.ts'
+import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, LiveCapabilitySnapshot, EngineSessionMeta, SideAskOptions, SideAskResult, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport, LocalAttachment, CommandListResult, ConfigureSessionOptions, ExecuteCommandOptions, ExecuteCommandResult, ForkOptions } from './types.ts'
 import type { ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 import { stripLocalAttachments } from '../attachments.ts'
 
@@ -266,6 +266,73 @@ interface ChildCatalogEntry {
   status: 'running' | 'done' | 'failed' | 'stopped'
 }
 
+export interface CodexCompletedTurn {
+  id: string
+  startedAtMs?: number | undefined
+  completedAtMs?: number | undefined
+  status?: string | undefined
+}
+
+const UUIDV7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+
+/** Extract the 48-bit Unix epoch ms embedded in a Codex UUIDv7 turn id, when present. */
+export function parseCodexUuidV7Ms(id: string): number | undefined {
+  if (!UUIDV7_RE.test(id)) return undefined
+  const ms = Number.parseInt(id.slice(0, 8) + id.slice(9, 13), 16)
+  return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined
+}
+
+function normalizeCodexEpochMs(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return undefined
+  return raw < 1e12 ? Math.trunc(raw * 1000) : Math.trunc(raw)
+}
+
+/**
+ * Resolve the inclusive Codex `lastTurnId` for a node-level fork from chronologically ordered completed turns.
+ * Prefers exact 1-based ordinal match when Hub completed-turn count matches Codex's completed turns (immune to
+ * clock skew and 1-second timestamp granularity), falling back to enclosing-turn timestamp matching.
+ */
+export function resolveCodexForkTurnId(
+  completedTurns: readonly CodexCompletedTurn[],
+  opts?: ForkOptions,
+): string | undefined {
+  if (completedTurns.length === 0 || !opts) return undefined
+  if (
+    opts.upToTurn !== undefined
+    && opts.totalCompletedTurns !== undefined
+    && opts.totalCompletedTurns === completedTurns.length
+    && opts.upToTurn >= 1
+    && opts.upToTurn <= completedTurns.length
+  ) {
+    return completedTurns[opts.upToTurn - 1]!.id
+  }
+  if (opts.upToAt !== undefined) {
+    let selected = -1
+    let tiedCount = 0
+    for (let i = 0; i < completedTurns.length; i++) {
+      const turn = completedTurns[i]!
+      const startMs = turn.startedAtMs ?? parseCodexUuidV7Ms(turn.id)
+      const endMs = turn.completedAtMs
+      if (startMs !== undefined && startMs <= opts.upToAt) {
+        if (selected >= 0 && completedTurns[selected]!.startedAtMs === startMs) tiedCount += 1
+        else tiedCount = 0
+        selected = i
+      } else if (startMs === undefined && endMs !== undefined && endMs <= opts.upToAt) {
+        selected = i
+        tiedCount = 0
+      }
+    }
+    if (tiedCount > 0 && opts.upToTurn !== undefined && opts.upToTurn >= 1 && opts.upToTurn <= completedTurns.length) {
+      return completedTurns[opts.upToTurn - 1]!.id
+    }
+    if (selected >= 0) return completedTurns[selected]!.id
+  }
+  if (opts.upToTurn !== undefined && opts.upToTurn >= 1 && opts.upToTurn <= completedTurns.length) {
+    return completedTurns[opts.upToTurn - 1]!.id
+  }
+  return undefined
+}
+
 class CodexSession implements AdapterSession {
   /** Pending legacy approvals whose `denied` answer carries a `rejection` text (the user's reply goes there). */
   readonly rejectWithReason = new Set<string>()
@@ -278,6 +345,9 @@ class CodexSession implements AdapterSession {
   turnId: string | undefined
   notifiedTurnId: string | undefined
   lastCompletedTurnId: string | undefined
+  turnStartedAtMs: number | undefined
+  /** Chronological completed turns observed in this live process (exact local clock timestamps for middle-node fork). */
+  readonly completedTurns: CodexCompletedTurn[] = []
   dead = false
   readonly pending = new Map<string, (input: AnswerInput | undefined) => void>()
   /** Live background subagent child thread IDs owned by this root session. */
@@ -326,7 +396,7 @@ class CodexSession implements AdapterSession {
     return cur
   }
   /** Emit into this lane (the root lane has an empty path; a child lane carries its full nested thread path). */
-  emit(body: { kind: string; [k: string]: unknown }): void { this.emitter.emit(body, this.agentPath) }
+  emit(body: { kind: string; [k: string]: unknown }): SessionEventDraft { return this.emitter.emit(body, this.agentPath) }
   engineRef(): string | undefined { return this.threadId }
   lastTurnId(): string | undefined { return this.lastCompletedTurnId }
   whenEngineRef(): Promise<string | undefined> {
@@ -589,13 +659,127 @@ class CodexSession implements AdapterSession {
     return ok
   }
 
-  async fork(boundary: 'last_turn_end' | 'now'): Promise<{ forkRef: string }> {
+  private parsePersistedTurn(raw: unknown): CodexCompletedTurn | undefined {
+    const rec = recOf(raw)
+    const id = typeof rec?.id === 'string' && rec.id !== '' ? rec.id : undefined
+    if (!id) return undefined
+    const status = typeof rec?.status === 'string' ? rec.status : undefined
+    if (status === 'inProgress') return undefined
+    const uuidMs = parseCodexUuidV7Ms(id)
+    const rawStarted = rec?.startedAt
+    let startedAtMs = normalizeCodexEpochMs(rawStarted)
+    if (startedAtMs !== undefined && typeof rawStarted === 'number' && rawStarted < 1e12 && uuidMs !== undefined && uuidMs >= startedAtMs && uuidMs < startedAtMs + 1000) {
+      startedAtMs = uuidMs
+    } else if (startedAtMs === undefined && uuidMs !== undefined) {
+      startedAtMs = uuidMs
+    }
+    const rawCompleted = rec?.completedAt
+    let completedAtMs = normalizeCodexEpochMs(rawCompleted)
+    const durationMs = typeof rec?.durationMs === 'number' && Number.isFinite(rec.durationMs) && rec.durationMs >= 0 ? rec.durationMs : undefined
+    if (startedAtMs !== undefined && durationMs !== undefined && (completedAtMs === undefined || (typeof rawCompleted === 'number' && rawCompleted < 1e12))) {
+      completedAtMs = Math.trunc(startedAtMs + durationMs)
+    }
+    return { id, ...(startedAtMs !== undefined ? { startedAtMs } : {}), ...(completedAtMs !== undefined ? { completedAtMs } : {}), ...(status ? { status } : {}) }
+  }
+
+  /** Fetch completed turns from Codex app-server (`thread/turns/list` with `thread/read` fallback) for resumed/historical forks. */
+  private async listPersistedCompletedTurns(threadId: string): Promise<CodexCompletedTurn[]> {
+    const rpc = this.host.peer(this)
+    const out: CodexCompletedTurn[] = []
+    let listed = false
+    try {
+      let cursor: string | null | undefined = undefined
+      for (let page = 0; page < 50; page++) {
+        const res = (await rpc.request('thread/turns/list', {
+          threadId,
+          sortDirection: 'asc',
+          itemsView: 'notLoaded',
+          limit: 100,
+          ...(cursor ? { cursor } : {}),
+        }, { timeout: 15_000 })) as { data?: unknown[]; nextCursor?: string | null } | undefined
+        if (Array.isArray(res?.data)) {
+          listed = true
+          for (const item of res.data) {
+            const parsed = this.parsePersistedTurn(item)
+            if (parsed) out.push(parsed)
+          }
+        }
+        if (typeof res?.nextCursor !== 'string' || res.nextCursor === '') break
+        cursor = res.nextCursor
+      }
+    } catch {
+      listed = false
+    }
+    if (!listed) {
+      try {
+        const res = (await rpc.request('thread/read', { threadId, includeTurns: true }, { timeout: 15_000 })) as { thread?: { turns?: unknown[] } } | undefined
+        if (Array.isArray(res?.thread?.turns)) {
+          for (const item of res.thread.turns) {
+            const parsed = this.parsePersistedTurn(item)
+            if (parsed) out.push(parsed)
+          }
+        }
+      } catch { /* older app-server without thread/read */ }
+    }
+    // Merge exact in-memory millisecond timestamps (same clock as DraftEmitter) onto persisted turns.
+    const liveById = new Map(this.completedTurns.map((t) => [t.id, t]))
+    const merged: CodexCompletedTurn[] = []
+    const seen = new Set<string>()
+    for (const item of out) {
+      const live = liveById.get(item.id)
+      merged.push(live ?? item)
+      seen.add(item.id)
+    }
+    for (const live of this.completedTurns) {
+      if (!seen.has(live.id)) merged.push(live)
+    }
+    return merged
+  }
+
+  async fork(boundary: 'last_turn_end' | 'now', opts?: ForkOptions): Promise<{ forkRef: string }> {
     const threadId = this.threadId
     if (threadId === undefined) throw Object.assign(new Error('fork needs an engine session'), { code: 'NO_ENGINE_REF' })
+
+    const hasNodeCut = opts?.upToAt !== undefined || opts?.upToTurn !== undefined
+    let targetLastTurnId: string | undefined
+
+    if (hasNodeCut) {
+      const needRemote =
+        this.completedTurns.length === 0
+        || (opts?.totalCompletedTurns !== undefined && this.completedTurns.length < opts.totalCompletedTurns)
+        || (opts?.upToTurn !== undefined && this.completedTurns.length < opts.upToTurn)
+        || (opts?.upToAt !== undefined && this.completedTurns[0]?.startedAtMs !== undefined && opts.upToAt < this.completedTurns[0].startedAtMs)
+      const completed = needRemote ? await this.listPersistedCompletedTurns(threadId) : this.completedTurns
+      targetLastTurnId = resolveCodexForkTurnId(completed, opts)
+      if (targetLastTurnId === undefined) {
+        if (opts?.historicalCut === false && this.turnId === undefined) {
+          targetLastTurnId = this.lastCompletedTurnId
+        } else {
+          throw Object.assign(
+            new Error('Could not resolve the selected turn in Codex thread history; refusing to fork from the latest turn'),
+            { code: 'E_FORK_UNSUPPORTED', details: { reason: 'fork_point_unresolved' } },
+          )
+        }
+      }
+    } else if (boundary === 'last_turn_end') {
+      if (this.lastCompletedTurnId !== undefined) {
+        targetLastTurnId = this.lastCompletedTurnId
+      } else if (this.turnId !== undefined) {
+        const completed = await this.listPersistedCompletedTurns(threadId)
+        targetLastTurnId = completed.at(-1)?.id
+        if (targetLastTurnId === undefined) {
+          throw Object.assign(
+            new Error('Codex is still running the first turn; wait for it to finish before forking'),
+            { code: 'E_CONFLICT', details: { reason: 'fork_busy' } },
+          )
+        }
+      }
+    }
+
     const r = (await this.host.peer(this).request('thread/fork', {
       threadId,
       excludeTurns: false,
-      ...(boundary === 'last_turn_end' && this.lastCompletedTurnId !== undefined ? { lastTurnId: this.lastCompletedTurnId } : {}),
+      ...(targetLastTurnId !== undefined ? { lastTurnId: targetLastTurnId } : {}),
     }, { timeout: 30_000 })) as { thread?: { id?: string } } | undefined
     const forkRef = r?.thread?.id
     if (typeof forkRef !== 'string' || forkRef === '') throw new Error('thread/fork returned no thread id')
@@ -1326,7 +1510,8 @@ class CodexHost {
           const rec = t.rootSession().childCatalog.get(t.threadId)
           if (rec !== undefined) rec.status = 'running'
         }
-        t.emit({ kind: 'turn_started' })
+        const startedDraft = t.emit({ kind: 'turn_started' })
+        if (t.childOf === undefined) t.turnStartedAtMs = startedDraft.receivedAt
         break
       }
       case 'item/agentMessage/delta':
@@ -1500,7 +1685,16 @@ class CodexHost {
         if (turn.id === undefined || t.turnId === turn.id) t.turnId = undefined
         const status = turn.status === 'failed' ? 'failed' : turn.status === 'interrupted' ? 'interrupted' : 'completed'
         const errMsg = turn.error?.message ?? 'the turn failed'
-        t.emit({ kind: 'turn_ended', outcome: status === 'failed' ? { kind: 'failed', failure: classifyFailure(errMsg), reason: errMsg } : status === 'interrupted' ? { kind: 'aborted' } : { kind: 'completed' } })
+        const endedDraft = t.emit({ kind: 'turn_ended', outcome: status === 'failed' ? { kind: 'failed', failure: classifyFailure(errMsg), reason: errMsg } : status === 'interrupted' ? { kind: 'aborted' } : { kind: 'completed' } })
+        if (t.childOf === undefined && turn.id !== undefined && turn.status !== 'inProgress') {
+          const completedAtMs = endedDraft.receivedAt
+          const startedAtMs = t.turnStartedAtMs ?? completedAtMs
+          if (!t.completedTurns.some((x) => x.id === turn.id)) {
+            t.completedTurns.push({ id: turn.id, startedAtMs, completedAtMs, status })
+            if (t.completedTurns.length > 2_000) t.completedTurns.shift()
+          }
+        }
+        t.turnStartedAtMs = undefined
         if (t.childOf !== undefined && t.threadId !== undefined) {
           const taskStatus = status === 'completed' ? 'completed' : status === 'interrupted' ? 'stopped' : 'failed'
           // Codex does not emit thread/closed for sub-agent threads; settle catalog + task_ended + spawn tool idempotently.

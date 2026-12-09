@@ -262,12 +262,19 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
     if (message.type === 'binding') {
       const s = sessions.get(message.platformSessionId)
       if (s) {
-        const sameRef = s.ref === message.engineRef && s.projectors.has(message.engineRef)
+        const prevRef = s.ref
+        const sameRef = prevRef === message.engineRef && s.projectors.has(message.engineRef)
         const nextCw = Number.isFinite(message.contextWindow) && message.contextWindow > 0 ? Math.round(message.contextWindow) : s.lastContextWindow
         if (nextCw !== undefined) s.lastContextWindow = nextCw
         s.ref = message.engineRef
         routes.set(message.engineRef, { sessionId: s.sessionId, path: [] })
         if (!sameRef) {
+          // A rotated part supersedes the previous root part; clear stale running/compacting state so
+          // a historical part whose final closer never arrived can never pin `s.state()` to `'running'`.
+          if (prevRef && prevRef !== message.engineRef) {
+            const prevProj = s.projectors.get(prevRef)
+            if (prevProj) prevProj.running = false
+          }
           s.projector = new DshProjector(s.emitFromProjector)
           if (s.lastProjectedPlanMode !== undefined) s.projector.syncPlanMode?.(s.lastProjectedPlanMode)
           if (s.lastContextWindow !== undefined) s.projector.syncContextWindow?.(s.lastContextWindow)
@@ -401,7 +408,7 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
       if(message.type==='subagent-start'){s.children.add(message.childId);const run=message.runId||message.childId;if(!runs.has(run)){runs.add(run);s.emitter.emit({kind:'task_started',taskId:message.runId||message.childId,taskType:'agent',childSessionId:message.childId,description:message.info?.label||'DSH subagent'},route.path)}}
       const buffered=unrouted.get(message.childId)??[];unrouted.delete(message.childId);for(const pending of buffered)routeMessage(pending)
     }
-    if(message.type==='subagent-end'){runs.delete(message.runId||message.childId);s.children.delete(message.childId);s.emitter.emit({kind:'task_ended',taskId:message.runId||message.childId,status:message.info?.stopReason==='completed'?'completed':message.info?.stopReason==='interrupted'?'stopped':'failed',summary:(message.info?.lastAssistantMessage??[]).filter(b=>b.type==='text').map(b=>b.text).join('')},route.path)}
+    if(message.type==='subagent-end'){runs.delete(message.runId||message.childId);s.children.delete(message.childId);const childProj=s.projectors.get(message.childId);if(childProj)childProj.running=false;s.emitter.emit({kind:'task_ended',taskId:message.runId||message.childId,status:message.info?.stopReason==='completed'?'completed':message.info?.stopReason==='interrupted'?'stopped':'failed',summary:(message.info?.lastAssistantMessage??[]).filter(b=>b.type==='text').map(b=>b.text).join('')},route.path)}
   }
   const off=channel.onMessage(routeMessage)
   return {
@@ -656,8 +663,28 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
           emitter.emit({kind:'model',model:applied.model||model})
           if(applied.effort)emitter.emit({kind:'effort',effort:applied.effort})
         },
-        ...(forkSupported ? { fork: async (boundary) => { const r = await channel.request('fork', { platformSessionId: s.sessionId, boundary }); if (!r || typeof r.forkRef !== 'string' || r.forkRef === '') throw Object.assign(new Error('the runtime returned no fork reference'), { code: 'E_FORK_UNSUPPORTED' }); return { forkRef: r.forkRef } } } : {}),
-        cancel:()=>{clearPromptPending();return channel.request('stop',{platformSessionId:s.sessionId})},
+        ...(forkSupported ? {
+          fork: async (boundary, opts) => {
+            const r = await channel.request('fork', {
+              platformSessionId: s.sessionId,
+              boundary,
+              ...(typeof opts?.upToAt === 'number' ? { upToAt: opts.upToAt } : {}),
+              ...(typeof opts?.upToTurn === 'number' ? { upToTurn: opts.upToTurn } : {}),
+              ...(typeof opts?.totalCompletedTurns === 'number' ? { totalCompletedTurns: opts.totalCompletedTurns } : {}),
+              ...(typeof opts?.historicalCut === 'boolean' ? { historicalCut: opts.historicalCut } : {}),
+            })
+            if (!r || typeof r.forkRef !== 'string' || r.forkRef === '') throw Object.assign(new Error('the runtime returned no fork reference'), { code: 'E_FORK_UNSUPPORTED' })
+            return { forkRef: r.forkRef }
+          },
+        } : {}),
+        async cancel(){
+          clearPromptPending()
+          const r=await channel.request('stop',{platformSessionId:s.sessionId})
+          if(r&&typeof r==='object'&&r.running===false){
+            for(const p of s.projectors.values())p.running=false
+          }
+          return r
+        },
         async answer(requestId,input){if(!s.pending.has(requestId)||s.answering.has(requestId))return false;s.answering.add(requestId);try{const result=await channel.request('answer',{platformSessionId:s.sessionId,requestId,input});if(result!==false)s.pending.delete(requestId);return result!==false}finally{s.answering.delete(requestId)}},
         // Subagent catalog / continuation: the HOST owns the DSH service; this adapter only forwards the two channel ops
         // (the node treats a missing method as an unsupported engine, so both are optional there).

@@ -710,3 +710,29 @@ test('DshProjector tracks running=true even when turn/start (and stream start) w
   p2.event({ type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
   assert.equal(p2.running, false)
 })
+
+test('DshProjector clears running after post-turn compaction/end while keeping running=true across mid-turn compaction', () => {
+  // 1) Post-turn background compaction (turn/end -> compaction/start -> compaction/end) must return to idle!
+  const ev1: Array<Record<string, unknown>> = []
+  const p1 = new DshProjector((e: Record<string, unknown>) => ev1.push(e))
+  p1.event({ type: 'turn/start', seq: 1, data: { turn: 1 } })
+  assert.equal(p1.running, true)
+  p1.event({ type: 'turn/end', seq: 2, data: { turn: 1, reason: { kind: 'completed' } } })
+  assert.equal(p1.running, false)
+  p1.event({ type: 'compaction/start', seq: 3, data: {} })
+  assert.equal(p1.running, true, 'active compaction holds session busy while compacting')
+  p1.event({ type: 'compaction/end', seq: 4, data: {} })
+  assert.equal(p1.running, false, 'post-turn compaction/end MUST clear running back to false so queued messages drain')
+  assert.deepEqual(ev1.map((e) => e.kind), ['turn_started', 'turn_ended', 'compaction_started', 'compaction_ended'])
+
+  // 2) Mid-turn compaction (turn/start -> compaction/start -> compaction/end -> turn/end) must stay running until turn/end!
+  const ev2: Array<Record<string, unknown>> = []
+  const p2 = new DshProjector((e: Record<string, unknown>) => ev2.push(e))
+  p2.event({ type: 'turn/start', seq: 1, data: { turn: 1 } })
+  p2.event({ type: 'compaction/start', seq: 2, data: {} })
+  assert.equal(p2.running, true)
+  p2.event({ type: 'compaction/end', seq: 3, data: {} })
+  assert.equal(p2.running, true, 'mid-turn compaction/end must NOT prematurely mark active turn idle')
+  p2.event({ type: 'turn/end', seq: 4, data: { turn: 1, reason: { kind: 'completed' } } })
+  assert.equal(p2.running, false)
+})

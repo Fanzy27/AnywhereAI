@@ -272,7 +272,16 @@ export function findClaudeTranscriptPath(spec: LaunchSpec, engineRef: string, cl
 }
 
 const CLAUDE_TERMINAL_STOPS = new Set(['end_turn', 'max_tokens', 'stop_sequence', 'refusal'])
-const CLAUDE_FORK_SKIP_TYPES = new Set(['file-history-snapshot', 'custom-title', 'ai-title'])
+const CLAUDE_FORK_SKIP_TYPES = new Set([
+  'file-history-snapshot',
+  'custom-title',
+  'ai-title',
+  'summary',
+  'last-prompt',
+  'agent-name',
+  'pr-link',
+  'tag',
+])
 const CLAUDE_STALE_FORK_FIELDS = ['teamName', 'agentName', 'slug', 'sourceToolAssistantUUID'] as const
 
 function extractClaudePlainText(content: unknown): string {
@@ -287,7 +296,7 @@ function extractClaudePlainText(content: unknown): string {
 }
 
 function isClaudeUserTurnStart(obj: Record<string, unknown>): boolean {
-  if (obj['type'] !== 'user' || obj['isSidechain'] === true || obj['isMeta'] === true) return false
+  if (obj['type'] !== 'user' || obj['isSidechain'] === true || obj['isMeta'] === true || obj['isCompactSummary'] === true || obj['isSynthetic'] === true) return false
   const msg = isRec(obj['message']) ? obj['message'] : undefined
   const content = msg ? msg['content'] : obj['content']
   if (Array.isArray(content) && content.some((b) => isRec(b) && b['type'] === 'tool_result')) return false
@@ -322,7 +331,14 @@ export interface RewrittenClaudeTranscript {
 export function rewriteClaudeTranscriptForFork(
   body: string,
   sourceId: string,
-  opts: { upToAt?: number | undefined; onlyCompletedTurns?: boolean | undefined; forkRef?: string | undefined } = {},
+  opts: {
+    upToAt?: number | undefined
+    upToTurn?: number | undefined
+    totalCompletedTurns?: number | undefined
+    historicalCut?: boolean | undefined
+    onlyCompletedTurns?: boolean | undefined
+    forkRef?: string | undefined
+  } = {},
 ): RewrittenClaudeTranscript {
   const forkRef = opts.forkRef ?? randomUUID()
   const rawLines = body.split(/\r?\n/u).filter((l) => l.trim().length > 0)
@@ -386,22 +402,47 @@ export function rewriteClaudeTranscriptForFork(
     : parsed.some((p) => p.obj !== null && isClaudeCompletedAssistant(p.obj))
 
   let sliceEnd = parsed.length
-  if (opts.upToAt !== undefined) {
+  const completedTurnIndices: number[] = []
+  for (let t = 0; t < turns.length; t++) {
+    if (turns[t]!.completed) completedTurnIndices.push(t)
+  }
+
+  if (
+    opts.upToTurn !== undefined
+    && opts.totalCompletedTurns !== undefined
+    && opts.totalCompletedTurns === completedTurnIndices.length
+    && opts.upToTurn >= 1
+    && opts.upToTurn <= completedTurnIndices.length
+  ) {
+    // Exact completed-turn ordinal match (immune to remote SSH / Hub clock skew and same-ms ties).
+    const selectedTurn = completedTurnIndices[opts.upToTurn - 1]!
+    sliceEnd = (opts.onlyCompletedTurns ? turns[selectedTurn]!.completedEnd : turns[selectedTurn]!.cleanEnd) + 1
+  } else if (opts.upToAt !== undefined || opts.upToTurn !== undefined) {
     if (turns.length > 0) {
-      const anyTs = parsed.some((p) => p.ts !== undefined && p.obj?.['type'] !== 'queue-operation')
-      if (anyTs) {
+      const anyTs = opts.upToAt !== undefined && parsed.some((p) => (
+        p.ts !== undefined
+        && p.obj?.['type'] !== 'queue-operation'
+        && p.obj?.['isSidechain'] !== true
+        && !(typeof p.obj?.['type'] === 'string' && CLAUDE_FORK_SKIP_TYPES.has(p.obj['type']))
+      ))
+      if (anyTs && opts.upToAt !== undefined) {
         let selectedTurn = -1
         for (let t = 0; t < turns.length; t++) {
           const span = turns[t]!
           for (let i = span.start; i <= span.cleanEnd; i++) {
             const p = parsed[i]!
-            if (p.obj?.['type'] === 'queue-operation') continue
+            if (p.obj?.['type'] === 'queue-operation' || p.obj?.['isSidechain'] === true) continue
+            if (typeof p.obj?.['type'] === 'string' && CLAUDE_FORK_SKIP_TYPES.has(p.obj['type'])) continue
             if (p.ts !== undefined && p.ts <= opts.upToAt) {
               selectedTurn = t
             }
           }
         }
-        if (selectedTurn < 0) selectedTurn = 0
+        if (selectedTurn < 0) {
+          selectedTurn = opts.upToTurn !== undefined && opts.upToTurn >= 1 && opts.upToTurn <= completedTurnIndices.length
+            ? completedTurnIndices[opts.upToTurn - 1]!
+            : 0
+        }
         if (opts.onlyCompletedTurns && !turns[selectedTurn]!.completed) {
           let fallback = -1
           for (let t = selectedTurn - 1; t >= 0; t--) {
@@ -411,11 +452,11 @@ export function rewriteClaudeTranscriptForFork(
           selectedTurn = fallback
         }
         sliceEnd = (opts.onlyCompletedTurns ? turns[selectedTurn]!.completedEnd : turns[selectedTurn]!.cleanEnd) + 1
+      } else if (opts.upToTurn !== undefined && opts.upToTurn >= 1 && opts.upToTurn <= completedTurnIndices.length) {
+        const selectedTurn = completedTurnIndices[opts.upToTurn - 1]!
+        sliceEnd = (opts.onlyCompletedTurns ? turns[selectedTurn]!.completedEnd : turns[selectedTurn]!.cleanEnd) + 1
       } else if (opts.onlyCompletedTurns) {
-        let lastCompleted = -1
-        for (let t = turns.length - 1; t >= 0; t--) {
-          if (turns[t]!.completed) { lastCompleted = t; break }
-        }
+        const lastCompleted = completedTurnIndices.at(-1) ?? -1
         if (lastCompleted < 0) return { forkRef, rewritten: '', hasCompletedTurn: false, sliced: false }
         sliceEnd = turns[lastCompleted]!.completedEnd + 1
       }
@@ -423,8 +464,8 @@ export function rewriteClaudeTranscriptForFork(
       if (opts.onlyCompletedTurns && !hasCompletedTurn) {
         return { forkRef, rewritten: '', hasCompletedTurn: false, sliced: false }
       }
-      const anyTs = parsed.some((p) => p.ts !== undefined)
-      if (anyTs) {
+      const anyTs = opts.upToAt !== undefined && parsed.some((p) => p.ts !== undefined)
+      if (anyTs && opts.upToAt !== undefined) {
         let lastMatch = -1
         for (let i = 0; i < parsed.length; i++) {
           if (parsed[i]!.ts !== undefined && parsed[i]!.ts! <= opts.upToAt) lastMatch = i
@@ -434,10 +475,7 @@ export function rewriteClaudeTranscriptForFork(
     }
   } else if (opts.onlyCompletedTurns) {
     if (turns.length > 0) {
-      let lastCompleted = -1
-      for (let t = turns.length - 1; t >= 0; t--) {
-        if (turns[t]!.completed) { lastCompleted = t; break }
-      }
+      const lastCompleted = completedTurnIndices.at(-1) ?? -1
       if (lastCompleted < 0) return { forkRef, rewritten: '', hasCompletedTurn: false, sliced: false }
       sliceEnd = turns[lastCompleted]!.completedEnd + 1
     } else if (!hasCompletedTurn) {
@@ -682,6 +720,15 @@ export async function forkClaudeSessionTranscript(params: {
   }
 
   const upToAt = params.opts?.upToAt
+  const upToTurn = params.opts?.upToTurn
+  const totalCompletedTurns = params.opts?.totalCompletedTurns
+  const historicalCut = params.opts?.historicalCut
+  const cutOpts = {
+    ...(upToAt !== undefined ? { upToAt } : {}),
+    ...(upToTurn !== undefined ? { upToTurn } : {}),
+    ...(totalCompletedTurns !== undefined ? { totalCompletedTurns } : {}),
+    ...(historicalCut !== undefined ? { historicalCut } : {}),
+  }
 
   const loadSource = async (): Promise<{ path: string; body: string } | undefined> => {
     if (params.remote) return readRemoteClaudeTranscript(params.remote, params.spec, sourceId)
@@ -706,7 +753,7 @@ export async function forkClaudeSessionTranscript(params: {
     const existing = await loadSource()
     if (existing) {
       const candidate = rewriteClaudeTranscriptForFork(existing.body, sourceId, {
-        ...(upToAt !== undefined ? { upToAt } : {}),
+        ...cutOpts,
         onlyCompletedTurns: true,
       })
       if (candidate.hasCompletedTurn && candidate.rewritten !== '') {
@@ -726,9 +773,7 @@ export async function forkClaudeSessionTranscript(params: {
       details: { reason: 'fork_not_persisted' },
     })
   }
-  const { forkRef, rewritten } = rewriteClaudeTranscriptForFork(source.body, sourceId, {
-    ...(upToAt !== undefined ? { upToAt } : {}),
-  })
+  const { forkRef, rewritten } = rewriteClaudeTranscriptForFork(source.body, sourceId, cutOpts)
   return writeFork(source.path, forkRef, rewritten)
 }
 
