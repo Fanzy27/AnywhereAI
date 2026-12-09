@@ -82,6 +82,7 @@ const WAKE_KINDS: Record<string, { priority: number; wake: boolean }> = {
   calendar_soon: { priority: 70, wake: true },
   daily_digest: { priority: 60, wake: true },
   migration_handoff: { priority: 78, wake: true },
+  executor_handoff: { priority: 82, wake: true },
 }
 
 /** Which emitted Chief event becomes a durable wake. Unknown kinds stay board-only. */
@@ -214,6 +215,7 @@ export const QUIET_KIND_LABELS: Record<string, string> = {
   approval_waiting: '待你确认',
   agent_stuck: 'Agent 卡住',
   migration_handoff: '本机版迁移交接',
+  executor_handoff: '执行器切换交接',
   task_stall: '任务无进展',
   project_escalation: '项目管家上抛',
   reminder_due: '定时提醒',
@@ -334,6 +336,15 @@ export function formatWakeQueuePreview(wake: Pick<WakeRow, 'kind' | 'text' | 'pa
     case 'task_stall': {
       const title = str('title')
       return (title ? `任务「${title}」长时间无进展` : (cleanWakeFallbackLine(wake.text) || label)).slice(0, 180)
+    }
+    case 'executor_handoff': {
+      const docPath = str('handoffDocPath')
+      const fromLabel = str('fromLabel')
+      const toLabel = str('toLabel')
+      if (fromLabel && toLabel) {
+        return `执行器切换交接：${fromLabel} → ${toLabel}${docPath ? `（${docPath}）` : ''}`.slice(0, 180)
+      }
+      return (docPath ? `执行器切换交接（${docPath}）` : '执行器切换交接').slice(0, 180)
     }
     case 'turn_done': {
       const outcome = str('outcome')
@@ -459,12 +470,13 @@ export class ChiefWakes {
     const isQuietDigest = input.kind === 'quiet_digest'
     const forceRetry = input.payload?.['forceRetry'] === true
     const isUserInboxAction = input.kind === 'acceptance_decided'
-    const isCoordination = isTargeted || input.kind === 'project_escalation' || input.kind === 'turn_done' || input.kind === 'user_turn_report' || isUserInboxAction
+    const isExecutorHandoff = input.kind === 'executor_handoff'
+    const isCoordination = isTargeted || input.kind === 'project_escalation' || input.kind === 'turn_done' || input.kind === 'user_turn_report' || isUserInboxAction || isExecutorHandoff
     let payload: Record<string, unknown> = { ...(input.payload ?? {}) }
     let quietDeferred = false
     let quietReleaseAt: number | undefined
     let quietCategory: QuietCategory | undefined
-    if (this.settings && !forceRetry && !isUserInboxAction) {
+    if (this.settings && !forceRetry && !isUserInboxAction && !isExecutorHandoff) {
       const s = await this.settings.get()
       if (!s.enabled && !isTargeted) {
         this.log.info({ kind: input.kind }, 'wake skipped: proactivity disabled')

@@ -88,6 +88,7 @@ export interface InferCapabilitiesInput {
   agentDecl?: AgentDecl | undefined
   targetAgentId?: string | null | undefined
   deviceCapabilities?: readonly string[] | undefined
+  deviceTransport?: string | null | undefined
   hasLocalVaultMirror?: boolean | undefined
   overrides?: Partial<ExecutorCapabilityDeclaration> | undefined
 }
@@ -98,9 +99,10 @@ export interface InferCapabilitiesInput {
  * for a bare local CLI/ACP agent that did not declare MCP support.
  */
 export function resolveExecutorCapabilities(input: InferCapabilitiesInput): ExecutorCapabilityDeclaration {
-  const { executionMode, executorKind, agentDecl, targetAgentId, deviceCapabilities, hasLocalVaultMirror, overrides } = input
+  const { executionMode, executorKind, agentDecl, targetAgentId, deviceCapabilities, deviceTransport, hasLocalVaultMirror, overrides } = input
   const caps = (agentDecl?.capabilities ?? {}) as Record<string, unknown>
   const devCaps = new Set(deviceCapabilities ?? [])
+  const isSshRelay = overrides?.sshRelayTransport ?? (deviceTransport === 'ssh-relay')
   const executorEngine = overrides?.executorEngine ?? resolveExecutorEngine({ executorKind, agentDecl, targetAgentId })
   const agentAuthReady = agentDecl === undefined
     ? true
@@ -146,8 +148,9 @@ export function resolveExecutorCapabilities(input: InferCapabilitiesInput): Exec
         offlineCapable: executionMode === 'server' && devCaps.has('server-bot-host'),
         executorEngine,
         memoryMcpClient: isEnabledIsolated && hasMcp,
-        isolatedRuntime: isEnabledIsolated,
+        isolatedRuntime: isEnabledIsolated && !isSshRelay,
         authReady: agentAuthReady,
+        ...(isSshRelay ? { sshRelayTransport: true } : {}),
       }
       break
     }
@@ -221,6 +224,7 @@ export function resolveExecutorCapabilities(input: InferCapabilitiesInput): Exec
     memoryMcpClient: overrides?.memoryMcpClient ?? base.memoryMcpClient,
     isolatedRuntime: overrides?.isolatedRuntime ?? base.isolatedRuntime,
     authReady: overrides?.authReady ?? base.authReady,
+    ...(isSshRelay ? { sshRelayTransport: true } : {}),
     ...(overrides?.verifiedTools ? { verifiedTools: [...overrides.verifiedTools] } : {}),
     ...(overrides?.verifiedMemoryTools ? { verifiedMemoryTools: [...overrides.verifiedMemoryTools] } : {}),
   }
@@ -303,7 +307,12 @@ export function evaluateCapabilityParity(input: EvaluateParityInput): Capability
         : 'executor_not_authenticated: executor reports needs_login or unavailable; configure isolated credentials or sign in first',
     )
   }
-  if ((executorKind === 'local-cli' || executorKind === 'acp' || executorKind === 'external-mcp') && declared.isolatedRuntime === false) {
+  if ((executorKind === 'local-cli' || executorKind === 'acp') && declared.sshRelayTransport === true) {
+    rejectedReasons.push(
+      'ssh_relay_unsupported: SSH 中继远程机器暂不支持作为隔离 Bot/总管执行器（本地隔离沙箱与远端主机路径不互通），请在该机器安装并配对原生 DeviceNode 后再选用',
+    )
+  }
+  if ((executorKind === 'local-cli' || executorKind === 'acp' || executorKind === 'external-mcp') && declared.isolatedRuntime === false && declared.sshRelayTransport !== true) {
     rejectedReasons.push('isolation_required: Bot executor must run with isolated config, history, and credentials (zero personal config inheritance)')
   }
 

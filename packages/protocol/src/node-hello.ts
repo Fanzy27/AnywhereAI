@@ -61,7 +61,7 @@ export const AgentCapabilitiesSchema = looseObject({
     supported: z.boolean(),
     /** survives a runtime restart (OAR `capabilities.queue.durable`) */
     durable: z.boolean(),
-    /** True when the runtime accepts automatic wakes/daily digests via `node.session.send` with `hidden`/`preview`/`origin` and non-cancellable protection. */
+    /** True when the runtime accepts automatic wakes/daily digests via `node.session.send` with `hidden`/`preview`/`origin` in the unified FIFO queue. */
     unifiedWakes: z.boolean().optional(),
   }),
   /** Can take back a queued input by inputId (OAR `withdraw`). */

@@ -48,6 +48,7 @@ import { buildVaultOverview } from '../extract/structure.ts'
 import { buildBotMemoryContext } from '../docs/memory.ts'
 import { newId } from '../util/ids.ts'
 import { evaluateCapabilityParity, resolveAcpDialectId, resolveExecutorCapabilities } from './capabilities.ts'
+import { buildPostRebindHandoffSnapshot } from './handoff.ts'
 import { expectedMemoryToolsForKind } from './memory-mcp.ts'
 import type { BotRegistryService } from './registry.ts'
 
@@ -305,63 +306,6 @@ export class BotInjectionService {
     return rules.join('\n')
   }
 
-  private async buildPostRebindHandoff(sessionId: string, botId: string, reboundAt: number): Promise<string | undefined> {
-    const [entriesRes, eventsRes, accRes] = await Promise.all([
-      this.db.query<{ turn: number; query_summary: string | null; reply_summary: string | null; outcome: string }>(
-        `SELECT turn, query_summary, reply_summary, outcome
-           FROM session_digest_entry
-          WHERE session_id = $1
-          ORDER BY turn DESC
-          LIMIT 5`,
-        [sessionId],
-      ),
-      this.db.query<{ seq: number; payload: Record<string, unknown> }>(
-        `SELECT seq, payload
-           FROM session_events
-          WHERE session_id = $1
-            AND payload->>'kind' IN ('user_message', 'assistant_text')
-          ORDER BY seq DESC
-          LIMIT 6`,
-        [sessionId],
-      ),
-      this.db.query<{ id: string; title: string; card_kind: string; turn_state: string }>(
-        `SELECT id, title, card_kind, turn_state
-           FROM acceptances
-          WHERE status = 'pending'
-            AND (owner_session_id = $1 OR ($2 = 'chief' AND owner_agent_id IS NULL) OR owner_agent_id = $2)
-          ORDER BY updated_at DESC
-          LIMIT 5`,
-        [sessionId, botId],
-      ),
-    ])
-
-    const lines: string[] = [
-      `[会话执行器切换续接快照 reboundAt=${String(reboundAt)}]`,
-      '以下为本次模式/执行器切换前保留在服务端的历史上下文与未结事项，请在此基础上无缝继续对话：',
-    ]
-    if (entriesRes.rows.length > 0) {
-      lines.push('近期回合摘要：')
-      for (const e of [...entriesRes.rows].reverse()) {
-        lines.push(`- Turn #${String(e.turn)} (${e.outcome}): 问=${(e.query_summary ?? '').slice(0, 120)} | 答=${(e.reply_summary ?? '').slice(0, 160)}`)
-      }
-    } else if (eventsRes.rows.length > 0) {
-      lines.push('近期消息记录：')
-      for (const ev of [...eventsRes.rows].reverse()) {
-        const kind = String(ev.payload['kind'] ?? '')
-        const text = String(ev.payload['text'] ?? '').replace(/\s+/g, ' ').trim().slice(0, 180)
-        if (text) lines.push(`- [#${String(ev.seq)} ${kind}] ${text}`)
-      }
-    }
-    if (accRes.rows.length > 0) {
-      lines.push('当前未结收件箱卡片：')
-      for (const a of accRes.rows) {
-        lines.push(`- ${a.id} (${a.card_kind}/${a.turn_state}): ${a.title}`)
-      }
-    }
-    if (lines.length <= 2) return undefined
-    return boundText(lines.join('\n'), 2_400, '\n... [handoff truncated]')
-  }
-
   /**
    * Prepare one pre-turn injection bundle + role tool surface + capability parity check,
    * and issue a durable `receiptId` (`inj_*`) for executor acknowledgement & drift detection.
@@ -389,12 +333,15 @@ export class BotInjectionService {
 
     let agentDecl: AgentDecl | undefined
     let deviceCaps: readonly string[] | undefined
+    let deviceTransport: string | undefined
     if (bot.hostDeviceId) {
       const dev = await this.hub.auth.getDevice(bot.hostDeviceId)
       const hello = dev?.node_hello as NodeHello | null | undefined
       agentDecl = hello?.agents?.find((a) => a.id === (bot.hostAgentId ?? bot.id))
-      const rawCaps = (hello?.meta as Record<string, unknown> | undefined)?.['capabilities']
+      const metaObj = hello?.meta as Record<string, unknown> | undefined
+      const rawCaps = metaObj?.['capabilities']
       deviceCaps = Array.isArray(rawCaps) ? rawCaps.filter((x): x is string => typeof x === 'string') : undefined
+      if (typeof metaObj?.['transport'] === 'string') deviceTransport = metaObj['transport']
     }
 
     const effectivePrincipal = this.syntheticPrincipalForBot(bot)
@@ -414,6 +361,7 @@ export class BotInjectionService {
       agentDecl,
       targetAgentId: bot.hostAgentId ?? bot.id,
       deviceCapabilities: deviceCaps,
+      deviceTransport,
       hasLocalVaultMirror: executionMode === 'server' ? Boolean(this.cfg.AA_VAULT) : undefined,
       overrides: {
         ...(bot.declaredCapabilities ?? {}),
@@ -565,15 +513,12 @@ export class BotInjectionService {
       )
     }
 
-    // If this session was rebound across executors, inject a bounded continuity handoff block once per rebound_at!
+    // If this session was rebound across executors, inject a bounded continuity handoff block once per switch
+    // (durably marked consumed via `bot_execution_switches.handoff_acked_at` upon clean ack).
     if (sessionId) {
-      const sessRow = (await this.db.query<{ rebound_at: number | null }>(`SELECT rebound_at FROM sessions WHERE id = $1`, [sessionId])).rows[0]
-      const reboundAt = sessRow?.rebound_at ? Number(sessRow.rebound_at) : 0
-      if (reboundAt > 0) {
-        const handoffText = await this.buildPostRebindHandoff(sessionId, bot.id, reboundAt)
-        if (handoffText) {
-          pushSection('handoff', 'anywhere-handoff', handoffText, { promptCompensated: true })
-        }
+      const handoff = await buildPostRebindHandoffSnapshot(this.db, bot, sessionId)
+      if (handoff?.text) {
+        pushSection('handoff', 'anywhere-handoff', handoff.text, { promptCompensated: true })
       }
     }
 
@@ -775,6 +720,17 @@ export class BotInjectionService {
         ackedAt,
       ],
     )
+
+    // Mark pending switch handoff(s) durably consumed once the incoming executor acknowledges
+    // applying the `handoff` section without drift, so Core restarts never re-inject stale handoffs.
+    if (!driftDetected && appliedSet.has('handoff') && (row.injected_sections ?? []).includes('handoff')) {
+      await this.db.query(
+        `UPDATE bot_execution_switches
+            SET handoff_acked_at = $2
+          WHERE bot_id = $1 AND handoff_acked_at IS NULL`,
+        [botId, ackedAt],
+      ).catch(() => undefined)
+    }
 
     // Runtime capability-loss circuit breaker (Rule #5):
     // When a live-verified CLI executor (`claude` / `codex`) loses required tools, memory tools, MCP connection,

@@ -12,16 +12,20 @@ import {
   ProtocolError,
   isExternalBotRoleAllowed,
   type AgentDecl,
+  type BotSwitchHandoffMode,
+  type BotSwitchHandoffSummary,
   type BotSwitchModeRequest,
   type BotSwitchModeResult,
   type DeliverParams,
   type JsonValue,
   type NodeHello,
 } from '@anywhereai/protocol'
+import type { DocDeps } from '../docs/commit.ts'
 import type { Hub } from '../hub/hub.ts'
 import type { SessionRow } from '../store/rows.ts'
 import { newId } from '../util/ids.ts'
 import { evaluateCapabilityParity, resolveAcpDialectId, resolveExecutorCapabilities, resolveExecutorEngine } from './capabilities.ts'
+import { buildExecutorTakeoverWakeText, requestOutgoingAgentHandover, writeSwitchHandoffDocument } from './handoff.ts'
 import { inferExecutorKindForAgent } from './registry.ts'
 
 interface PreservedQueueEntry {
@@ -151,6 +155,7 @@ export async function executeBotModeSwitch(
   botId: string,
   req: BotSwitchModeRequest,
   switchedBy?: string | null,
+  opts: { tokenize?: DocDeps['tokenize'] } = {},
 ): Promise<BotSwitchModeResult> {
   const registry = hub.botRegistry
   if (!registry) {
@@ -187,12 +192,16 @@ export async function executeBotModeSwitch(
   }
 
   let targetHello: NodeHello | null | undefined
+  let targetDeviceName = targetMode === 'server' ? 'Server' : 'Local'
   if (targetDeviceId !== null) {
     const dev = await hub.auth.getDevice(targetDeviceId)
     if (!dev || dev.revoked_at !== null) {
       throw new ProtocolError('E_NOT_FOUND', 'target device not found or revoked', { deviceId: targetDeviceId })
     }
     targetHello = dev.node_hello as NodeHello | null | undefined
+    targetDeviceName = dev.name || targetDeviceId
+  } else if (req.executorKind === 'external-mcp') {
+    targetDeviceName = '外部 Bot (Routine Webhook)'
   }
 
   const agents = targetHello?.agents ?? []
@@ -236,8 +245,10 @@ export async function executeBotModeSwitch(
   }
 
   // Mandatory Capability Parity Gate BEFORE mutating any state!
-  const rawTargetCaps = (targetHello?.meta as Record<string, unknown> | undefined)?.['capabilities']
+  const targetMeta = targetHello?.meta as Record<string, unknown> | undefined
+  const rawTargetCaps = targetMeta?.['capabilities']
   const targetDeviceCaps = Array.isArray(rawTargetCaps) ? rawTargetCaps.filter((x): x is string => typeof x === 'string') : undefined
+  const targetDeviceTransport = typeof targetMeta?.['transport'] === 'string' ? targetMeta['transport'] : undefined
   const targetExecutorEngine = resolveExecutorEngine({
     executorKind: targetExecutorKind,
     agentDecl: targetDecl,
@@ -270,6 +281,7 @@ export async function executeBotModeSwitch(
     agentDecl: targetDecl,
     targetAgentId,
     deviceCapabilities: targetDeviceCaps,
+    deviceTransport: targetDeviceTransport,
     hasLocalVaultMirror: targetMode === 'server' && targetExecutorKind === 'dsh-builtin' ? Boolean(hub.cfg.AA_VAULT) : undefined,
     overrides: {
       ...(hasIsolatedBotAuth ? { authReady: true } : {}),
@@ -368,24 +380,98 @@ export async function executeBotModeSwitch(
   const openAcceptancesCount = Number(accCountRes.rows[0]?.n ?? 0)
   const pendingWakesCount = Number(wakeCountRes.rows[0]?.n ?? 0)
 
-  const now = Date.now()
   const switchId = newId('sw')
   const prevMode = bot.executionMode
   const prevExecutorKind = bot.executorKind
+  const prevEngine = bot.executorEngine ?? (prevExecutorKind === 'external-mcp' ? 'external' : 'dsh')
   const prevDeviceId = bot.hostDeviceId ?? sess?.device_id ?? null
   const prevAgentId = bot.hostAgentId ?? sess?.agent_id ?? null
   const prevEngineRef = sess?.engine_ref ?? null
+  const prevDevRow = prevDeviceId ? await hub.auth.getDevice(prevDeviceId).catch(() => undefined) : undefined
+  const prevDeviceName = prevExecutorKind === 'external-mcp'
+    ? '外部 Bot (Routine Webhook)'
+    : (prevDevRow?.name ?? prevDeviceId ?? (prevMode === 'server' ? 'Server' : 'Local'))
 
   const sameRuntime = prevDeviceId === targetDeviceId && prevExecutorKind === targetExecutorKind && prevAgentId === targetAgentId
+  const engineChanged = prevEngine !== targetExecutorEngine
+  const fromLabel = `${prevDeviceName} · ${prevEngine}`
+  const toLabel = `${targetDeviceName} · ${targetExecutorEngine}`
+
+  // Optional graceful outgoing handover: when requested and outgoing executor is idle & online,
+  // ask it to summarize current state before we rebind the session to the incoming executor.
+  let outgoingMemo: string | undefined
+  if (!sameRuntime && req.gracefulHandoff === true && sess) {
+    outgoingMemo = await requestOutgoingAgentHandover(hub, {
+      sess,
+      bot,
+      fromLabel,
+      toLabel,
+      reason: req.reason,
+      switchId,
+      timeoutMs: req.handoffTimeoutMs ?? 15_000,
+    })
+    sess = (await hub.store.getRow(sess.id)) ?? sess
+    preservedQueue = await loadPreservedQueueEntries(hub, sess)
+  }
+
+  const now = Date.now()
   const nextEngineRef = sameRuntime
     ? prevEngineRef
     : (targetExecutorKind === 'dsh-builtin' && bot.kind !== 'chief' ? targetAgentId : null)
 
-  let sessionRebound = false
-  let preservedLastSeq = Number(sess?.last_seq ?? 0)
-  let preservedTurnCount = Number(sess?.turn_count ?? 0)
+  // Cold-start safety: if this Bot/Chief had no primary session yet, provision one immediately so
+  // wakes, Web/Mobile/Desktop Pet views, and future handoffs have a durable anchor.
+  let createdPrimarySession = false
+  if (!sess) {
+    sess = await hub.store.createBotPrimarySession({
+      botId: bot.id,
+      agentId: targetAgentId,
+      deviceId: targetDeviceId,
+      title: bot.name,
+      executionMode: targetMode,
+      executorKind: targetExecutorKind,
+      switchId: sameRuntime ? null : switchId,
+      reboundAt: now,
+    })
+    sessionId = sess.id
+    createdPrimarySession = true
+  }
 
-  if (sess) {
+  let sessionRebound = false
+  let preservedLastSeq = Number(sess.last_seq ?? 0)
+  let preservedTurnCount = Number(sess.turn_count ?? 0)
+
+  // Platform Handoff Document: persist a structured Markdown handoff archive in Vault (`bots/<seg>/handoffs/...`)
+  // BEFORE rebinding (commits with `session: 'bot-switch'` so `sessions.last_seq` stays untouched).
+  const handoffMode: BotSwitchHandoffMode = sameRuntime
+    ? 'skipped'
+    : (outgoingMemo ? 'graceful' : 'platform_snapshot')
+  const writtenHandoff = !sameRuntime
+    ? await writeSwitchHandoffDocument(hub, {
+        bot,
+        switchId,
+        sessionId,
+        switchedAt: now,
+        fromMode: prevMode,
+        toMode: targetMode,
+        fromExecutorKind: prevExecutorKind,
+        toExecutorKind: targetExecutorKind,
+        fromEngine: prevEngine,
+        toEngine: targetExecutorEngine,
+        fromDeviceName: prevDeviceName,
+        toDeviceName: targetDeviceName,
+        reason: req.reason,
+        handoffMode,
+        outgoingMemo,
+        preservedLastSeq,
+        preservedTurnCount,
+        preservedQueuePreviews: preservedQueue.map((q) => q.preview ?? q.text),
+        ...(opts.tokenize ? { tokenize: opts.tokenize } : {}),
+      })
+    : undefined
+
+  if (sess && !createdPrimarySession) {
+    const docHint = writtenHandoff ? `；交接文档：[[${writtenHandoff.docPath}]]` : ''
     const rebound = await hub.store.rebindSession(sess.id, {
       deviceId: targetDeviceId,
       agentId: targetAgentId,
@@ -394,7 +480,9 @@ export async function executeBotModeSwitch(
       executorKind: targetExecutorKind,
       engineRef: nextEngineRef,
       reboundAt: now,
-      noticeText: `Execution mode switched: ${prevMode}/${prevExecutorKind} → ${targetMode}/${targetExecutorKind} (session history, memory, cards & queue preserved).`,
+      switchId: sameRuntime ? null : switchId,
+      clearModelEffort: engineChanged,
+      noticeText: `Execution mode switched: ${fromLabel} → ${toLabel}（会话历史、长期记忆、卡片与队列已无损保留${docHint}）。`,
     })
     sessionRebound = true
     preservedLastSeq = rebound.previous.lastSeq
@@ -424,6 +512,8 @@ export async function executeBotModeSwitch(
               host_device_id = $5,
               host_agent_id = $6,
               primary_session_id = COALESCE($7, primary_session_id),
+              model = CASE WHEN $12::boolean THEN NULL ELSE model END,
+              effort = CASE WHEN $12::boolean THEN NULL ELSE effort END,
               declared_capabilities = $8::jsonb,
               capability_status = $9,
               capability_report = $10::jsonb,
@@ -444,6 +534,7 @@ export async function executeBotModeSwitch(
         parity.status,
         JSON.stringify(parity),
         now,
+        engineChanged,
       ],
     )
     await c.query(
@@ -451,8 +542,9 @@ export async function executeBotModeSwitch(
          id, bot_id, session_id, from_mode, to_mode, from_executor_kind, to_executor_kind,
          from_device_id, to_device_id, from_agent_id, to_agent_id, from_engine_ref, to_engine_ref,
          preserved_seq, preserved_queue_count, preserved_acceptances_count, capability_status,
-         reason, switched_by, switched_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
+         reason, switched_by, switched_at,
+         handoff_doc_path, handoff_mode, handoff_summary, handoff_acked_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)`,
       [
         switchId,
         bot.id,
@@ -474,6 +566,10 @@ export async function executeBotModeSwitch(
         req.reason ?? null,
         switchedBy ?? null,
         now,
+        writtenHandoff?.docPath ?? null,
+        handoffMode,
+        writtenHandoff?.summaryText ?? outgoingMemo ?? null,
+        sameRuntime ? now : null,
       ],
     )
   })
@@ -533,10 +629,52 @@ export async function executeBotModeSwitch(
     at: now,
   })
 
-  // Kick wake dispatcher so any wakes held while the previous executor was offline or circuit_open resume immediately!
+  // Optional silent incoming takeover wake: notify the new executor to absorb the handoff doc & memory immediately
+  // (skipped when preserved queue items are already replaying, since the first replayed item already carries the handoff).
+  let wakeEnqueued = false
+  let wakeId: number | undefined
+  if (!sameRuntime && req.notifyNewExecutor === true && preservedQueue.length === 0 && hub.wakes) {
+    const enq = await hub.wakes.enqueueWithResult({
+      kind: 'executor_handoff',
+      priority: 82,
+      hidden: true,
+      dedupeKey: `executor_handoff:${switchId}`,
+      targetAgentId: bot.id === CHIEF_BOT_ID ? null : bot.id,
+      text: buildExecutorTakeoverWakeText({
+        botName: bot.name,
+        fromLabel,
+        toLabel,
+        switchId,
+        handoffDocPath: writtenHandoff?.docPath,
+        memoryPath: bot.memoryPath,
+        reason: req.reason,
+      }),
+      payload: {
+        switchId,
+        botId: bot.id,
+        fromLabel,
+        toLabel,
+        ...(writtenHandoff ? { handoffDocPath: writtenHandoff.docPath } : {}),
+        ...(req.reason ? { reason: req.reason } : {}),
+      },
+    }).catch(() => ({ id: undefined }))
+    if (enq.id !== undefined) {
+      wakeEnqueued = true
+      wakeId = enq.id
+    }
+  }
+
+  // Kick wake dispatcher so any wakes held while the previous executor was offline or circuit_open (plus takeover wake) resume immediately!
   hub.onBotExecutorRecovered?.(bot.id)
 
   const updatedBot = (await registry.getBot(bot.id))!
+  const handoff: BotSwitchHandoffSummary = {
+    mode: handoffMode,
+    ...(writtenHandoff ? { docPath: writtenHandoff.docPath } : {}),
+    outgoingSummaryCaptured: Boolean(outgoingMemo),
+    wakeEnqueued,
+    ...(wakeId !== undefined ? { wakeId } : {}),
+  }
   return {
     bot: updatedBot,
     switchId,
@@ -553,6 +691,7 @@ export async function executeBotModeSwitch(
     queueReplayed,
     queuePendingOffline,
     capabilityParity: parity,
+    handoff,
   }
 }
 
@@ -566,6 +705,7 @@ export async function executeBotFallbackToDefault(
   botId: string,
   switchedBy?: string | null,
   reason = 'one_click_fallback_to_server_default',
+  opts: { tokenize?: DocDeps['tokenize'] } = {},
 ): Promise<BotSwitchModeResult> {
   const registry = hub.botRegistry
   if (!registry) {
@@ -627,5 +767,6 @@ export async function executeBotFallbackToDefault(
       reason,
     },
     switchedBy,
+    opts,
   )
 }

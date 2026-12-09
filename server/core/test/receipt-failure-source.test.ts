@@ -38,6 +38,17 @@ test('interrupted / runtime_exited turns are labelled runtime-side; unknown deta
   assert.equal(receiptTextFor({ ...base, outcome: 'failed', replySummary: null }).startsWith('⚠ 执行未完成（原因未分类）'), true)
 })
 
+test('provider 404 with zero files touched advises resuming the existing session without duplicating reason', () => {
+  const e: EntryEvent = {
+    ...base, outcome: 'failed', replySummary: '⚠ NOT_FOUND (code 404): Requested entity was not found.',
+    outcomeDetail: 'provider: NOT_FOUND (code 404): Requested entity was not found.', filesTouched: 0,
+  }
+  const text = receiptTextFor(e)
+  assert.match(text, /上游模型\/CLI 返回错误，非平台投递问题/)
+  assert.match(text, /瞬态异常，可直接在原会话续发继续执行/)
+  assert.equal(text.split('NOT_FOUND').length - 1, 1, 'reason printed once')
+})
+
 test('private sessions never leak failure text', () => {
   assert.equal(receiptTextFor({ ...base, privacy: 'private', outcome: 'failed', outcomeDetail: 'provider: x' }), '(private result; inspect on the owning device)')
 })

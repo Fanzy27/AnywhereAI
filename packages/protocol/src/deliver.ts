@@ -113,7 +113,7 @@ export const DeliverParamsSchema = looseObject({
 })
 export type DeliverParams = z.infer<typeof DeliverParamsSchema>
 
-/** True iff a queued input was manually sent by the human user and may be cancelled/edited/steered by the user. */
+/** True iff a queued input was manually sent by the human user (eligible for inline text editing). */
 export function isUserQueueOrigin(origin?: { kind?: string } | null): boolean {
   return origin === undefined || origin === null || origin.kind === 'user'
 }
@@ -167,7 +167,7 @@ export const QueueItemSchema = looseObject({
   position: z.number().int().min(0),
   when: DeliverWhenSchema.optional(),
   origin: InputOriginSchema.optional(),
-  /** True iff the human user sent this queued input and may cancel/edit/promote it. */
+  /** True when the user may cancel or force-send this queued input (defaults to true for both user and system items). */
   cancellable: z.boolean().optional(),
   interruptRequested: z.boolean().optional(),
   /** First chars only; full text lives in the event log. */

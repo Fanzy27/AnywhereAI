@@ -135,8 +135,21 @@ function createMockDshHostChannel() {
         return { sent: true }
       }
       if (method === 'stop') {
-        stops.push(String(params.platformSessionId ?? ''))
-        return { stopped: true }
+        const psid = String(params.platformSessionId ?? '')
+        stops.push(psid)
+        const nativeId = nativeByPlatform.get(psid)
+        if (nativeId) {
+          const turnNo = turnByNative.get(nativeId) ?? 1
+          setTimeout(() => {
+            if (disposed) return
+            emit({
+              type: 'session-event',
+              id: nativeId,
+              event: { type: 'turn/end', seq: nextSeq(nativeId), data: { turn: turnNo, reason: { kind: 'aborted' } } },
+            })
+          }, 10)
+        }
+        return { stopped: true, running: false }
       }
       return {}
     },
@@ -171,7 +184,21 @@ function createMockDshHostChannel() {
     })
   }
 
-  return { channel, sends, stops, finishTurn }
+  const emitCompaction = (platformSessionId: string, phase: 'start' | 'end') => {
+    const nativeId = nativeByPlatform.get(platformSessionId)
+    assert.ok(nativeId, `no native session for ${platformSessionId}`)
+    emit({
+      type: 'session-event',
+      id: nativeId,
+      event: {
+        type: phase === 'start' ? 'compaction/start' : 'compaction/end',
+        seq: nextSeq(nativeId),
+        data: {},
+      },
+    })
+  }
+
+  return { channel, sends, stops, finishTurn, emitCompaction }
 }
 
 async function startRealChiefDeviceNode(env: Env, opts: { deviceName?: string } = {}) {
@@ -386,10 +413,10 @@ test('Super Agent busy with multi-source messages (daily report, user, reminder,
     assert.equal(items.length, 5)
     assert.deepEqual(items.map((x) => x.position), [0, 1, 2, 3, 4])
 
-    // Exact FIFO arrival order across mixed sources
+    // Exact FIFO arrival order across mixed sources (all items are cancellable & force-sendable)
     assert.equal(items[0]!.origin?.kind, 'automation')
     assert.equal(items[0]!.origin?.source, 'report_handoff:daily_digest')
-    assert.equal(items[0]!.cancellable, false)
+    assert.equal(items[0]!.cancellable, true)
     assert.equal(items[0]!.preview, '每日日报 · 2026-12-02：今日完成 3 项核心推进', 'report preview must be clean human summary, not raw prompt')
 
     assert.equal(items[1]!.inputId, userAInputId)
@@ -399,12 +426,12 @@ test('Super Agent busy with multi-source messages (daily report, user, reminder,
 
     assert.equal(items[2]!.origin?.kind, 'automation')
     assert.equal(items[2]!.origin?.source, 'wake:reminder_due')
-    assert.equal(items[2]!.cancellable, false)
+    assert.equal(items[2]!.cancellable, true)
     assert.match(items[2]!.preview ?? '', /下午 3 点架构评审/)
 
     assert.equal(items[3]!.origin?.kind, 'automation')
     assert.equal(items[3]!.origin?.source, 'wake:turn_done')
-    assert.equal(items[3]!.cancellable, false)
+    assert.equal(items[3]!.cancellable, true)
     assert.equal(items[3]!.preview, '任务回执（完成）：API 限流补丁已完成并通过单测')
     assert.doesNotMatch(items[3]!.preview ?? '', /Delivery req_alpha/)
 
@@ -421,19 +448,11 @@ test('Super Agent busy with multi-source messages (daily report, user, reminder,
     assert.equal(pollNext.status, 200)
     assert.equal(pollNext.body.wake, null)
 
-    // ── Verify cancel / edit / steer permission enforcement ──
-    const delReport = await env.http('DELETE', `/api/v1/sessions/${chiefSid}/queue/${items[0]!.inputId}`)
-    assert.equal(delReport.status, 403, `auto report cancel must be 403: ${JSON.stringify(delReport.body)}`)
-    assert.equal(delReport.body.error?.code, 'E_FORBIDDEN')
-    assert.equal(delReport.body.error?.details?.code, 'not_cancellable')
-
+    // ── Verify edit stays user-only while cancel / steer are allowed for automatic items too ──
     const editRem = await env.http('PATCH', `/api/v1/sessions/${chiefSid}/queue/${items[2]!.inputId}`, { body: { text: 'hijack' } })
     assert.equal(editRem.status, 403)
     assert.equal(editRem.body.error?.code, 'E_FORBIDDEN')
-
-    const steerReceipt = await env.http('POST', `/api/v1/sessions/${chiefSid}/queue/${items[3]!.inputId}/steer`, { body: { stopIfUnsupported: true } })
-    assert.equal(steerReceipt.status, 403)
-    assert.equal(steerReceipt.body.error?.code, 'E_FORBIDDEN')
+    assert.equal(editRem.body.error?.details?.code, 'not_cancellable')
 
     // User's own queued message A CAN be cancelled
     const delUserA = await env.http('DELETE', `/api/v1/sessions/${chiefSid}/queue/${userAInputId}`)
@@ -488,7 +507,7 @@ test('Super Agent busy with multi-source messages (daily report, user, reminder,
   }
 })
 
-test('Legacy non-worker daily-digest/run while Super Agent is busy queues into unified SessionQueue as non-cancellable hidden daily_digest', async () => {
+test('Legacy non-worker daily-digest/run while Super Agent is busy queues into unified SessionQueue as cancellable/force-sendable hidden daily_digest', async () => {
   // 23:10 Asia/Shanghai (past default 23:00 daily digest schedule; disable quiet hours so daily_digest fires immediately)
   const lateNow = Date.parse('2026-12-02T23:10:00+08:00')
   const env = await makeEnv({ AA_REPORT_WORKER_SESSIONS: 'false' }, { chiefNow: () => lateNow, docNow: () => lateNow })
@@ -526,13 +545,13 @@ test('Legacy non-worker daily-digest/run while Super Agent is busy queues into u
     const qItem = snap.body.queue.items[0] as { inputId: string; origin?: { kind: string; source?: string }; cancellable?: boolean; preview?: string }
     assert.equal(qItem.origin?.kind, 'automation')
     assert.equal(qItem.origin?.source, 'daily_digest')
-    assert.equal(qItem.cancellable, false)
+    assert.equal(qItem.cancellable, true)
     assert.equal(qItem.preview, '每日日报 · 2026-12-02')
 
-    // Cannot cancel queued daily_digest
-    const delRes = await env.http('DELETE', `/api/v1/sessions/${chiefSid}/queue/${qItem.inputId}`)
-    assert.equal(delRes.status, 403)
-    assert.equal(delRes.body.error?.code, 'E_FORBIDDEN')
+    // Automatic daily_digest refuses inline edit (PATCH) so truncated preview cannot overwrite the real hidden prompt
+    const editRes = await env.http('PATCH', `/api/v1/sessions/${chiefSid}/queue/${qItem.inputId}`, { body: { text: 'tamper' } })
+    assert.equal(editRes.status, 403)
+    assert.equal(editRes.body.error?.code, 'E_FORBIDDEN')
 
     // Finish Turn 1 -> daily_digest drains automatically with hidden: true
     dev.mock.finishTurn(chiefSid, '长话题回复完成。')
@@ -546,7 +565,7 @@ test('Legacy non-worker daily-digest/run while Super Agent is busy queues into u
   }
 })
 
-test('Project Bot (server-bot) shares the exact same unified FIFO queue & non-cancellable automatic message rules', async () => {
+test('Project Bot (server-bot) shares unified FIFO queue and treats automatic & user items equally for cancel and force-send', async () => {
   const dayNow = Date.parse('2026-12-02T15:00:00+08:00')
   const env = await makeEnv({}, { chiefNow: () => dayNow, docNow: () => dayNow })
   let dev: Awaited<ReturnType<typeof startRealChiefDeviceNode>> | undefined
@@ -608,26 +627,31 @@ test('Project Bot (server-bot) shares the exact same unified FIFO queue & non-ca
     const items = snap.body.queue.items as Array<{ inputId: string; origin?: { kind: string; source?: string }; cancellable?: boolean }>
     assert.equal(items.length, 3)
     assert.equal(items[0]!.origin?.source, 'wake:turn_done')
-    assert.equal(items[0]!.cancellable, false)
+    assert.equal(items[0]!.cancellable, true)
     assert.equal(items[1]!.origin?.source, 'chief')
-    assert.equal(items[1]!.cancellable, false)
+    assert.equal(items[1]!.cancellable, true)
     assert.equal(items[2]!.origin?.kind, 'user')
     assert.equal(items[2]!.cancellable, true)
 
-    // Both automatic items refuse cancellation; human user item allows cancellation
-    assert.equal((await env.http('DELETE', `/api/v1/sessions/${botSid}/queue/${items[0]!.inputId}`)).status, 403)
-    assert.equal((await env.http('DELETE', `/api/v1/sessions/${botSid}/queue/${items[1]!.inputId}`)).status, 403)
+    // Automatic items refuse PATCH edit, but ALLOW cancel (DELETE) and force-send (POST .../steer) just like user items!
+    assert.equal((await env.http('PATCH', `/api/v1/sessions/${botSid}/queue/${items[0]!.inputId}`, { body: { text: 'overwrite' } })).status, 403)
     assert.equal((await env.http('DELETE', `/api/v1/sessions/${botSid}/queue/${items[2]!.inputId}`)).status, 200)
 
-    // Finish Turn 1 -> #1 drains, then finish Turn 2 -> #2 drains
-    dev.mock.finishTurn(botSid, '构建状态正常。')
-    await waitFor(() => dev!.mock.sends.length === 2, 5_000)
-    assert.equal(dev.mock.sends[1]!.origin?.source, 'wake:turn_done')
+    // Cancel automatic item #1 (`wake:turn_done`) and force-send automatic item #2 (`chief`) via stopIfUnsupported!
+    const delWake = await env.http('DELETE', `/api/v1/sessions/${botSid}/queue/${items[0]!.inputId}`)
+    assert.equal(delWake.status, 200, JSON.stringify(delWake.body))
+    assert.equal(delWake.body.withdrawn, true)
+    assert.equal(delWake.body.queue.items.length, 1)
 
-    dev.mock.finishTurn(botSid, '已收到子会话回执。')
-    await waitFor(() => dev!.mock.sends.length === 3, 5_000)
-    assert.equal(dev.mock.sends[2]!.text, '总管派单：请跟进发布清单')
-    assert.equal(dev.mock.sends[2]!.origin?.source, 'chief')
+    const steerChief = await env.http('POST', `/api/v1/sessions/${botSid}/queue/${items[1]!.inputId}/steer`, { body: { stopIfUnsupported: true } })
+    assert.equal(steerChief.status, 200, JSON.stringify(steerChief.body))
+    assert.equal(steerChief.body.steered, true)
+    assert.equal(steerChief.body.stopAndSent, true)
+
+    await waitFor(() => dev!.mock.sends.length === 2, 5_000)
+    assert.equal(dev.mock.sends[1]!.text, '总管派单：请跟进发布清单')
+    assert.equal(dev.mock.sends[1]!.origin?.source, 'chief')
+    assert.ok(!dev.mock.sends.some((s) => s.origin?.source === 'wake:turn_done'), 'cancelled receipt wake must never be sent')
   } finally {
     await dev?.cleanup()
     await env.close()
@@ -849,12 +873,12 @@ test('Multi-project Project Bots (current + other managed projects): project_dis
     assert.deepEqual(alphaItems.map((x) => x.position), [0, 1, 2, 3, 4, 5, 6])
 
     assert.equal(alphaItems[0]!.origin?.source, 'chief')
-    assert.equal(alphaItems[0]!.cancellable, false)
+    assert.equal(alphaItems[0]!.cancellable, true)
     assert.equal(alphaItems[0]!.preview, '[AnywhereAI] 梳理鉴权链路并补单测')
     assert.doesNotMatch(alphaItems[0]!.preview ?? '', /prj_alpha|Anywhere 转发任务/)
 
     assert.equal(alphaItems[1]!.origin?.source, 'chief')
-    assert.equal(alphaItems[1]!.cancellable, false)
+    assert.equal(alphaItems[1]!.cancellable, true)
     assert.equal(alphaItems[1]!.preview, '[AnywhereAI] 升级网关限流策略')
     assert.doesNotMatch(alphaItems[1]!.preview ?? '', /proposal=|task=/)
 
@@ -863,16 +887,16 @@ test('Multi-project Project Bots (current + other managed projects): project_dis
     assert.equal(alphaItems[2]!.cancellable, true)
 
     assert.equal(alphaItems[3]!.origin?.source, 'wake:turn_done')
-    assert.equal(alphaItems[3]!.cancellable, false)
+    assert.equal(alphaItems[3]!.cancellable, true)
     assert.equal(alphaItems[3]!.preview, '任务回执（完成）：鉴权单测 12/12 通过')
     assert.doesNotMatch(alphaItems[3]!.preview ?? '', /Delivery req_alpha_exec_9/)
 
     assert.equal(alphaItems[4]!.origin?.source, 'wake:user_turn_report')
-    assert.equal(alphaItems[4]!.cancellable, false)
+    assert.equal(alphaItems[4]!.cancellable, true)
     assert.equal(alphaItems[4]!.preview, '[AnywhereAI] 排查鉴权缓存')
 
     assert.equal(alphaItems[5]!.origin?.source, 'report_handoff:daily_digest')
-    assert.equal(alphaItems[5]!.cancellable, false)
+    assert.equal(alphaItems[5]!.cancellable, true)
     assert.equal(alphaItems[5]!.preview, '项目日报 · 2026-12-02：鉴权模块 2 项任务收尾')
 
     assert.equal(alphaItems[6]!.inputId, alphaUserBId)
@@ -883,10 +907,10 @@ test('Multi-project Project Bots (current + other managed projects): project_dis
     assert.equal(betaItems.length, 3)
     assert.deepEqual(betaItems.map((x) => x.position), [0, 1, 2])
     assert.equal(betaItems[0]!.origin?.source, 'chief')
-    assert.equal(betaItems[0]!.cancellable, false)
+    assert.equal(betaItems[0]!.cancellable, true)
     assert.equal(betaItems[0]!.preview, '[Payments] 核对 12 月结算对账脚本')
     assert.equal(betaItems[1]!.origin?.source, 'wake:reminder_due')
-    assert.equal(betaItems[1]!.cancellable, false)
+    assert.equal(betaItems[1]!.cancellable, true)
     assert.equal(betaItems[1]!.preview, '确认支付通道证书续期')
     assert.equal(betaItems[2]!.inputId, betaUserId)
     assert.equal(betaItems[2]!.origin?.kind, 'user')
@@ -896,21 +920,14 @@ test('Multi-project Project Bots (current + other managed projects): project_dis
     await waitFor(() => sseAlpha!.queueFrames.some((f) => f.items.length === 7), 3_000)
     await waitFor(() => sseBeta!.queueFrames.some((f) => f.items.length === 3), 3_000)
 
-    // ── Permission enforcement: EVERY automatic item refuses DELETE/PATCH/steer; ONLY user items can cancel ──
+    // ── Permission enforcement: automatic items refuse PATCH edit, while DELETE works for user items too ──
     for (const idx of [0, 1, 3, 4, 5]) {
       const iid = alphaItems[idx]!.inputId
-      const d = await env.http('DELETE', `/api/v1/sessions/${alphaBotSid}/queue/${iid}`)
-      assert.equal(d.status, 403, `alpha auto item #${idx} must reject DELETE`)
-      assert.equal(d.body.error?.details?.code, 'not_cancellable')
       const p = await env.http('PATCH', `/api/v1/sessions/${alphaBotSid}/queue/${iid}`, { body: { text: 'tamper' } })
       assert.equal(p.status, 403, `alpha auto item #${idx} must reject PATCH`)
-      const st = await env.http('POST', `/api/v1/sessions/${alphaBotSid}/queue/${iid}/steer`, { body: { stopIfUnsupported: true } })
-      assert.equal(st.status, 403, `alpha auto item #${idx} must reject steer`)
+      assert.equal(p.body.error?.details?.code, 'not_cancellable')
     }
     assert.equal((await env.http('DELETE', `/api/v1/sessions/${alphaBotSid}/queue/${alphaUserAId}`)).status, 200)
-
-    assert.equal((await env.http('DELETE', `/api/v1/sessions/${betaBotSid}/queue/${betaItems[0]!.inputId}`)).status, 403)
-    assert.equal((await env.http('DELETE', `/api/v1/sessions/${betaBotSid}/queue/${betaItems[1]!.inputId}`)).status, 403)
     assert.equal((await env.http('DELETE', `/api/v1/sessions/${betaBotSid}/queue/${betaUserId}`)).status, 200)
 
     // ── Strict 1-by-1 FIFO draining on Project Bot Alpha (6 remaining turns after cancelling user A) ──
@@ -963,6 +980,80 @@ test('Multi-project Project Bots (current + other managed projects): project_dis
   } finally {
     await sseAlpha?.close()
     await sseBeta?.close()
+    await dev?.cleanup()
+    await env.close()
+  }
+})
+
+test('Regression: post-turn compaction/start -> compaction/end never strands subsequent receipt wakes in the queue', async () => {
+  const dayNow = Date.parse('2026-12-09T13:10:00+08:00')
+  const env = await makeEnv({}, { chiefNow: () => dayNow, docNow: () => dayNow })
+  let dev: Awaited<ReturnType<typeof startRealChiefDeviceNode>> | undefined
+  try {
+    dev = await startRealChiefDeviceNode(env, { deviceName: 'Compaction Host' })
+    const opened = await env.http('POST', '/api/v1/sessions', {
+      body: { deviceId: dev.deviceId, agentId: 'bot_proj_1', mode: 'new' },
+    })
+    assert.equal(opened.status, 201)
+    const botSid = opened.body.session.id as string
+
+    // Turn 1 runs and completes normally
+    await env.http('POST', `/api/v1/sessions/${botSid}/messages`, { body: { text: '派发排查 fork 上下文问题', when: 'now' } })
+    await waitFor(async () => {
+      const s = await env.http('GET', `/api/v1/sessions/${botSid}/snapshot`)
+      return s.body.session?.state === 'running' && dev!.mock.sends.length === 1
+    }, 5_000)
+    dev.mock.finishTurn(botSid, '已派发给 Antigravity 执行。')
+    await waitFor(async () => {
+      const s = await env.http('GET', `/api/v1/sessions/${botSid}/snapshot`)
+      return s.body.session?.state === 'idle'
+    }, 5_000)
+
+    // Post-turn background compaction runs AFTER turn/end!
+    dev.mock.emitCompaction(botSid, 'start')
+    await new Promise((r) => setTimeout(r, 40))
+
+    // A failure receipt wake arrives DURING compaction -> safely queues while compacting
+    await env.core.chief.wakes.enqueue({
+      kind: 'turn_done',
+      priority: 80,
+      targetAgentId: 'bot_proj_1',
+      dedupeKey: 'post-compact-rcpt-1',
+      text: '⚠ 执行未完成（上游模型/CLI 返回错误，非平台投递问题）：NOT_FOUND (code 404): Requested entity was not found.',
+      payload: { requestId: 'req_fork_404', outcome: 'failed', replySummary: '⚠ 执行未完成：NOT_FOUND (code 404)' },
+    })
+    await waitFor(async () => {
+      const s = await env.http('GET', `/api/v1/sessions/${botSid}/snapshot`)
+      return (s.body.queue?.items?.length ?? 0) === 1
+    }, 5_000)
+    assert.equal(dev.mock.sends.length, 1, 'receipt must wait while compaction is active')
+
+    // Compaction ends -> session returns to idle and queued receipt MUST drain immediately!
+    dev.mock.emitCompaction(botSid, 'end')
+    await waitFor(async () => {
+      const s = await env.http('GET', `/api/v1/sessions/${botSid}/snapshot`)
+      return s.body.session?.state === 'running' && dev!.mock.sends.length === 2
+    }, 5_000)
+    assert.equal(dev.mock.sends[1]!.origin?.source, 'wake:turn_done')
+
+    // Even when a wake arrives AFTER compaction already ended, it must prompt immediately (never stuck in queue!)
+    dev.mock.finishTurn(botSid, '已收到失败回执。')
+    await waitFor(async () => {
+      const s = await env.http('GET', `/api/v1/sessions/${botSid}/snapshot`)
+      return s.body.session?.state === 'idle'
+    }, 5_000)
+    dev.mock.emitCompaction(botSid, 'start')
+    dev.mock.emitCompaction(botSid, 'end')
+    await new Promise((r) => setTimeout(r, 40))
+    const nextRes = await env.hub.deliver(botSid, {
+      text: '后续路由派发消息',
+      when: 'after_turn',
+      origin: { kind: 'automation', source: 'chief' },
+      clientMessageId: 'post-compact-next-1',
+    })
+    assert.equal(nextRes.landed, 'prompt', 'delivery after post-turn compaction ended must prompt immediately instead of sticking in queue')
+    await waitFor(() => dev!.mock.sends.length === 3, 5_000)
+  } finally {
     await dev?.cleanup()
     await env.close()
   }

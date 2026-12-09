@@ -1314,14 +1314,17 @@ export class Hub {
     const botRuntime = s.bot_id && (s.executor_kind === 'local-cli' || s.executor_kind === 'acp')
       ? await this.buildBotRuntimeOpenConfig(s.bot_id, deviceId)
       : undefined
-    // Never forward a previous executor's incompatible model/effort (e.g. DSH `dsh-default`) into a switched
-    // isolated CLI/ACP executor; use ONLY the model configured explicitly for that executor's auth profile.
+    // Never forward a previous DSH default model (`dsh-default`) into a switched isolated CLI/ACP executor,
+    // while still honoring an explicit per-executor auth model or user-chosen CLI/ACP model & effort.
+    const nonDshModel = (m: string | null | undefined): string | undefined => {
+      const v = m?.trim()
+      if (!v || v === 'dsh-default') return undefined
+      return v
+    }
     const effectiveModel = botRuntime
-      ? botRuntime.providerAuth?.model
+      ? (botRuntime.providerAuth?.model ?? nonDshModel(s.model) ?? nonDshModel(botRecord?.model))
       : (s.model ?? botRecord?.model ?? undefined)
-    const effectiveEffort = botRuntime
-      ? undefined
-      : (s.effort ?? botRecord?.effort ?? undefined)
+    const effectiveEffort = s.effort ?? botRecord?.effort ?? undefined
     const openPayload = {
       agentId: s.agent_id, mode: (s.engine_ref ? 'resume' : 'new') as 'resume' | 'new', sessionId: s.id, writes: permissionMode !== 'read', permissionMode,
       ...(s.cwd ? { cwd: s.cwd } : {}), ...(s.title ? { title: s.title } : {}), ...(s.engine_ref ? { engineRef: s.engine_ref } : {}),
@@ -3325,13 +3328,16 @@ export class Hub {
    * by default: the source may hold the cwd's write lease and a fork must never silently steal it. `E_FORK_UNSUPPORTED`
    * (with `details.hint`) when the agent cannot fork.
    */
-  async forkSession(sourceId: string, upToAt?: number): Promise<{ session: SessionMeta }> {
+  async forkSession(sourceId: string, upToAt?: number, upToSeq?: number): Promise<{ session: SessionMeta }> {
     const s = await this.store.require(sourceId)
     if (s.state === 'archived') {
       throw new ProtocolError('E_CONFLICT', 'archived session cannot be forked')
     }
     if (upToAt !== undefined && (!Number.isFinite(upToAt) || upToAt < 0)) {
       throw new ProtocolError('E_VALIDATION', 'upToAt must be a non-negative finite timestamp')
+    }
+    if (upToSeq !== undefined && (!Number.isSafeInteger(upToSeq) || upToSeq < 1)) {
+      throw new ProtocolError('E_VALIDATION', 'upToSeq must be a positive integer sequence number')
     }
     const deviceId = s.device_id
     if (!deviceId) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
@@ -3346,35 +3352,38 @@ export class Hub {
     }
     const fork = decl?.capabilities?.fork ?? 'none'
     if (fork === 'none') throw new ProtocolError('E_FORK_UNSUPPORTED', 'this agent cannot fork', { hint: 'the engine has no native fork; use a snapshot/ask instead', fork } as never)
-    const [lastEndRow, lastStartRow] = await Promise.all([
-      this.db.query<{ seq: string | number; received_at: string | number }>(
-        `SELECT seq, received_at FROM session_events WHERE session_id=$1 AND kind='turn_ended' AND agent_path='[]'::jsonb ORDER BY seq DESC LIMIT 1`,
-        [sourceId],
-      ),
-      this.db.query<{ seq: string | number; received_at: string | number }>(
-        `SELECT seq, received_at FROM session_events WHERE session_id=$1 AND kind='turn_started' AND agent_path='[]'::jsonb ORDER BY seq DESC LIMIT 1`,
-        [sourceId],
-      ),
-    ])
-    const lastEndSeq = lastEndRow.rows[0] ? Number(lastEndRow.rows[0].seq) : 0
-    const lastEndAt = lastEndRow.rows[0] ? Number(lastEndRow.rows[0].received_at) : undefined
-    const lastStartSeq = lastStartRow.rows[0] ? Number(lastStartRow.rows[0].seq) : 0
-    const hasOpenTurn = s.state === 'running' || s.state === 'waiting_user' || s.turn_active === true || lastStartSeq > lastEndSeq
+    const preview = await this.store.previewForkCut(sourceId, { upToAt, upToSeq })
+    const hasOpenTurn = s.state === 'running' || s.state === 'waiting_user' || s.turn_active === true || preview.hasOpenTurn
+    const hasExplicitCut = upToAt !== undefined || upToSeq !== undefined
     let effectiveCopyUpToAt = upToAt
+    let effectiveCopyUpToSeq = preview.rows.length > 0 ? preview.cutSeq : 0
     if (hasOpenTurn) {
-      if (upToAt !== undefined) {
-        if (lastEndAt === undefined || upToAt > lastEndAt) {
+      if (upToSeq !== undefined) {
+        if (preview.lastEndSeq <= 0 || upToSeq > preview.lastEndSeq) {
+          throw new ProtocolError('E_CONFLICT', 'cannot fork inside an incomplete running turn; choose a completed turn or wait for the current turn to finish')
+        }
+      } else if (upToAt !== undefined) {
+        if (preview.lastEndAt === undefined || upToAt > preview.lastEndAt) {
           throw new ProtocolError('E_CONFLICT', 'cannot fork inside an incomplete running turn; choose a completed turn or wait for the current turn to finish')
         }
       } else {
-        effectiveCopyUpToAt = lastEndAt ?? 0
+        effectiveCopyUpToAt = preview.lastEndAt ?? 0
+        effectiveCopyUpToSeq = preview.lastEndSeq > 0 ? preview.lastEndSeq : 0
       }
     }
+    const cutUpToAt = upToAt ?? preview.cutAt
     const forkParams = {
       sessionId: sourceId,
       boundary: 'last_turn_end' as const,
       writes: false as const,
-      ...(upToAt !== undefined ? { upToAt } : {}),
+      ...(hasExplicitCut
+        ? {
+          ...(cutUpToAt !== undefined ? { upToAt: cutUpToAt } : {}),
+          ...(preview.cutCompletedTurns > 0 ? { upToTurn: preview.cutCompletedTurns } : {}),
+          totalCompletedTurns: preview.totalCompletedTurns,
+          historicalCut: preview.historicalCut,
+        }
+        : {}),
     }
     let forkRef: string
     try {
@@ -3416,9 +3425,13 @@ export class Hub {
       throw new ProtocolError('E_FORK_UNSUPPORTED', 'fork cannot target the source session')
     }
     // A native engine fork keeps the model context, but its platform timeline starts empty. Clone the visible source
-    // history (up to the requested completed turn) into the new session inside the session lane so early resume metadata
-    // events never collide with copied sequence numbers and active incomplete turns are never leaked.
-    await this.store.copyForkTimeline(sourceId, opened.session.id, effectiveCopyUpToAt)
+    // history (strictly locked to the previewed cut seq) into the new session inside the session lane so early resume
+    // metadata events never collide with copied sequence numbers and subsequent or active turns never leak.
+    await this.store.copyForkTimeline(sourceId, opened.session.id, effectiveCopyUpToAt, effectiveCopyUpToSeq)
+    // Derive per-turn digest & rolling summary strictly from the forked session's truncated events (never from source).
+    if (this.digest?.extractImportedSession) {
+      await this.digest.extractImportedSession(opened.session.id, { truncated: false }).catch(() => undefined)
+    }
     const meta = (await this.store.getMeta(opened.session.id))!
     this.fanout.publish(meta.id, { type: 'meta', session: meta })
     this.analytics?.recordSessionLifecycle({
@@ -3427,7 +3440,7 @@ export class Hub {
       sessionId: meta.id,
       deviceId,
       agentId: s.agent_id,
-      payload: { sourceSessionId: sourceId, upToAt: upToAt ?? null },
+      payload: { sourceSessionId: sourceId, upToAt: upToAt ?? null, upToSeq: upToSeq ?? null },
     })
     return { session: meta }
   }
@@ -4370,23 +4383,45 @@ export class Hub {
     if (!bot || bot.status === 'deleted') {
       throw new ProtocolError('E_NOT_FOUND', 'bot not found for executor token provisioning', { botId })
     }
+    let previousTokenId = cached?.tokenId
+    if (!previousTokenId) {
+      const prevRow = (await this.db.query<{ active_executor_token_id: string | null }>(
+        `SELECT active_executor_token_id FROM bots WHERE id = $1`,
+        [botId],
+      ).catch(() => ({ rows: [] as Array<{ active_executor_token_id: string | null }> }))).rows[0]
+      if (prevRow?.active_executor_token_id) previousTokenId = prevRow.active_executor_token_id
+    }
     const issued = await this.auth.issueExecutorBotToken({
       botId: bot.id,
       botKind: bot.kind,
       deviceId,
       projectId: bot.projectId,
-      ...(cached ? { previousTokenId: cached.tokenId } : {}),
+      ...(previousTokenId ? { previousTokenId } : {}),
     })
+    await this.db.query(
+      `UPDATE bots SET active_executor_token_id = $2 WHERE id = $1`,
+      [botId, issued.tokenId],
+    ).catch(() => undefined)
     this.executorBotTokens.set(botId, { token: issued.token, tokenId: issued.tokenId, deviceId, engine })
     return issued.token
   }
 
-  /** Revoke any cached isolated executor token for `botId` (called on executor switch or Bot deletion). */
+  /** Revoke any cached or DB-persisted isolated executor token for `botId` (survives Core restarts). */
   async revokeExecutorBotToken(botId: string, reason = 'executor_switched'): Promise<void> {
     const cached = this.executorBotTokens.get(botId)
     this.executorBotTokens.delete(botId)
-    if (cached) {
-      await this.auth.revokeTokenById(cached.tokenId, reason).catch(() => undefined)
+    const tokenIds = new Set<string>()
+    if (cached?.tokenId) tokenIds.add(cached.tokenId)
+    const dbRow = (await this.db.query<{ active_executor_token_id: string | null }>(
+      `SELECT active_executor_token_id FROM bots WHERE id = $1`,
+      [botId],
+    ).catch(() => ({ rows: [] as Array<{ active_executor_token_id: string | null }> }))).rows[0]
+    if (dbRow?.active_executor_token_id) tokenIds.add(dbRow.active_executor_token_id)
+    for (const tokenId of tokenIds) {
+      await this.auth.revokeTokenById(tokenId, reason).catch(() => undefined)
+    }
+    if (dbRow?.active_executor_token_id) {
+      await this.db.query(`UPDATE bots SET active_executor_token_id = NULL WHERE id = $1`, [botId]).catch(() => undefined)
     }
   }
 
@@ -4846,7 +4881,7 @@ export class Hub {
     }> = []
     const allDevices = (await this.db.query<{ id: string; name: string; node_hello: NodeHello | null }>(
       `SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at, id`)).rows
-    const devNameById = new Map(allDevices.map((d) => [d.id, d.name]))
+    const devRowById = new Map(allDevices.map((d) => [d.id, d]))
     const seenIds = new Set<string>()
     for (const row of allDevices) {
       for (const agent of row.node_hello?.agents ?? []) {
@@ -4860,12 +4895,37 @@ export class Hub {
         if (sessionId === undefined && agent.kind !== 'super') continue
         const projectId = reg?.projectId ?? projectByBot.get(agent.id) ?? undefined
         seenIds.add(regId)
-        const effDeviceId = reg?.hostDeviceId ?? row.id
-        const effDeviceName = devNameById.get(effDeviceId) ?? row.name
+        const isExternal = reg?.executorKind === 'external-mcp'
+        const effDeviceId = isExternal ? '' : (reg?.hostDeviceId ?? row.id)
+        const effDevRow = effDeviceId ? devRowById.get(effDeviceId) : undefined
+        const effDeviceName = isExternal
+          ? '外部 Bot (Routine Webhook)'
+          : (effDevRow?.name ?? row.name)
+        const extReady = isExternal
+          && Boolean(reg?.externalConnector?.mcpToken?.active)
+          && reg?.externalConnector?.lastWakeState !== 'revoked'
+          && reg?.runtimeHealth !== 'circuit_open'
+          && reg?.status === 'active'
+        const effOnline = isExternal ? extReady : this.isOnline(effDeviceId)
+        const effDecl = !isExternal && reg && reg.executorKind !== 'dsh-builtin'
+          ? effDevRow?.node_hello?.agents?.find((a) => a.id === (reg.hostAgentId ?? agent.id))
+          : undefined
+        const effCaps = isExternal
+          ? { fork: 'none' as const, ask: ['digest' as const], steer: false, queue: { supported: true, durable: true }, withdraw: false, discover: false, mcpServers: true }
+          : (effDecl?.capabilities ?? agent.capabilities)
+        const effState = reg?.status === 'disabled'
+          ? 'offline'
+          : (reg?.runtimeHealth === 'circuit_open' || reg?.circuitBreaker?.open === true)
+            ? 'unavailable'
+            : !effOnline
+              ? 'offline'
+              : effDecl
+                ? (effDecl.state === 'needs_login' && reg?.executorAuth?.configured === true ? 'ready' : effDecl.state)
+                : (isExternal ? 'ready' : agent.state)
         const effEngine = reg
           ? {
-              ...(agent.engine ?? { runtime: reg.executorEngine ?? 'dsh' }),
-              ...(reg.executorEngine ? { runtime: reg.executorEngine } : {}),
+              ...(agent.engine ?? { runtime: reg.executorEngine ?? (isExternal ? 'external' : 'dsh') }),
+              ...(reg.executorEngine ? { runtime: reg.executorEngine } : (isExternal ? { runtime: 'external' } : {})),
               ...(reg.model ? { model: reg.model } : {}),
             }
           : agent.engine
@@ -4876,10 +4936,12 @@ export class Hub {
               name: reg.name,
               ...(reg.role !== null && reg.role !== undefined ? { role: reg.role } : {}),
               engine: effEngine,
+              capabilities: effCaps,
+              state: effState,
             } : {}),
             deviceId: effDeviceId,
             deviceName: effDeviceName,
-            deviceOnline: this.isOnline(effDeviceId),
+            deviceOnline: effOnline,
             ...(projectId ? { projectId } : {}),
             ...(reg ? {
               executionMode: reg.executionMode,
@@ -5097,14 +5159,10 @@ export class Hub {
     return { stoppedSessions: stoppedIds.length, stoppedIds, failed, droppedInputs }
   }
 
-  /** Withdraw one queued input without disturbing the running turn. Only human user inputs may be cancelled. */
+  /** Withdraw one queued input (user or automatic/system) without disturbing the running turn. */
   async withdrawQueuedInput(sessionId: string, inputId: string): Promise<{ ok: true; withdrawn: true; inputId: string; queue?: SessionQueueState }> {
     const s = await this.store.require(sessionId)
     if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
-    const cachedItem = this.store.queueOf(s).items.find((x) => x.inputId === inputId)
-    if (cachedItem && (cachedItem.cancellable === false || !isUserQueueOrigin(cachedItem.origin))) {
-      throw new ProtocolError('E_FORBIDDEN', 'automatic queued messages cannot be cancelled', { code: 'not_cancellable', inputId })
-    }
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     await this.ensureDeviceOnline(s.device_id)
     const r = await this.callDevice(s.device_id, 'node.session.withdraw', { sessionId, inputId })
@@ -5112,7 +5170,7 @@ export class Hub {
     if (queue) await this.store.setQueue(s.device_id, queue).catch(() => false)
     if (!r.withdrawn) {
       if (r.code === 'not_cancellable') {
-        throw new ProtocolError('E_FORBIDDEN', 'automatic queued messages cannot be cancelled', { code: 'not_cancellable', inputId })
+        throw new ProtocolError('E_FORBIDDEN', 'queued message cannot be cancelled on this device', { code: 'not_cancellable', inputId })
       }
       throw new ProtocolError('E_CONFLICT', 'queued message is no longer pending', { code: r.code ?? 'not_queued' })
     }
@@ -5124,7 +5182,7 @@ export class Hub {
     const s = await this.store.require(sessionId)
     if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
     const cachedItem = this.store.queueOf(s).items.find((x) => x.inputId === inputId)
-    if (cachedItem && (cachedItem.cancellable === false || !isUserQueueOrigin(cachedItem.origin))) {
+    if (cachedItem && !isUserQueueOrigin(cachedItem.origin)) {
       throw new ProtocolError('E_FORBIDDEN', 'automatic queued messages cannot be edited', { code: 'not_cancellable', inputId })
     }
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
@@ -5149,7 +5207,7 @@ export class Hub {
     return { ok: true, updated: true, inputId, ...(r.queue ? { queue: r.queue } : {}) }
   }
 
-  /** Promote one still-queued input immediately via prompt (when idle), steer (when capable), or cancel+send (`stopIfUnsupported`). Only human user inputs may be promoted. */
+  /** Promote one still-queued input (user or automatic/system) immediately via prompt (when idle), steer (when capable), or cancel+send (`stopIfUnsupported`). */
   async steerQueuedInput(
     sessionId: string,
     inputId: string,
@@ -5157,10 +5215,6 @@ export class Hub {
   ): Promise<{ ok: true; steered: true; landed?: 'prompt' | 'steer' | 'stop_and_send'; interrupted?: boolean; stopAndSent?: boolean; inputId: string; queue?: SessionQueueState }> {
     const s = await this.store.require(sessionId)
     if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
-    const cachedItem = this.store.queueOf(s).items.find((x) => x.inputId === inputId)
-    if (cachedItem && (cachedItem.cancellable === false || !isUserQueueOrigin(cachedItem.origin))) {
-      throw new ProtocolError('E_FORBIDDEN', 'automatic queued messages cannot be promoted', { code: 'not_cancellable', inputId })
-    }
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     await this.ensureDeviceOnline(s.device_id)
     const r = await this.callDevice(s.device_id, 'node.session.queue_steer', {
@@ -5171,7 +5225,7 @@ export class Hub {
     if (r.queue) await this.store.setQueue(s.device_id, r.queue).catch(() => false)
     if (!r.steered) {
       if (r.code === 'not_cancellable') {
-        throw new ProtocolError('E_FORBIDDEN', 'automatic queued messages cannot be promoted', { code: 'not_cancellable', inputId })
+        throw new ProtocolError('E_FORBIDDEN', 'queued message cannot be promoted on this device', { code: 'not_cancellable', inputId })
       }
       throw new ProtocolError('E_CONFLICT', 'cannot steer queued message right now', { code: r.code ?? 'unsupported' })
     }

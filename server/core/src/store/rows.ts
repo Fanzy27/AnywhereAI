@@ -28,6 +28,7 @@ export interface SessionRow {
   execution_mode?: 'server' | 'local' | null
   executor_kind?: 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp' | 'custom' | null
   rebound_at?: number | null
+  rebound_switch_id?: string | null
 }
 
 export function rowToMeta(r: SessionRow): SessionMeta {

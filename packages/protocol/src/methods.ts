@@ -221,6 +221,12 @@ export const SessionForkParamsSchema = looseObject({
   boundary: z.enum(['last_turn_end', 'now']).default('last_turn_end'),
   writes: z.literal(false).default(false),
   upToAt: EpochMs.optional(),
+  /** 1-based ordinal of the selected completed root turn when cutting at a specific node. */
+  upToTurn: z.number().int().min(1).optional(),
+  /** Total completed root turns in the source session at fork time. */
+  totalCompletedTurns: z.number().int().min(0).optional(),
+  /** True when the requested fork point precedes subsequent completed turns or an in-flight turn. */
+  historicalCut: z.boolean().optional(),
 })
 export const SessionForkResultSchema = looseObject({ forkRef: Id })
 export const BasedOnSchema = looseObject({ turn: z.number().int().min(0), asOf: EpochMs, includesInflight: z.boolean() })

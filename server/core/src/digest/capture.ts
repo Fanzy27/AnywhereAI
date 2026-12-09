@@ -115,9 +115,12 @@ export class TurnFold {
     this.lastReceivedAt = e.receivedAt
     switch (e.kind) {
       case 'user_message': {
-        if (typeof p['input'] === 'string' && nativeQuestionReply(p['input'])) break
+        const rawInput = typeof p['input'] === 'string'
+          ? p['input'].replace(/^\s*\[Anywhere Pre-Turn Context\]\r?\n[\s\S]*?\r?\n\[\/Anywhere Pre-Turn Context\](?:\r?\n)*/g, '')
+          : undefined
+        if (rawInput !== undefined && nativeQuestionReply(rawInput)) break
         this.content = true; this.closeBlock()
-        if (this.query === undefined && typeof p['input'] === 'string') { this.query = p['input']; this.origin = originLabel(p['origin']) }
+        if (this.query === undefined && rawInput !== undefined) { this.query = rawInput; this.origin = originLabel(p['origin']) }
         break
       }
       case 'turn_started': {

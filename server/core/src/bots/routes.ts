@@ -317,13 +317,16 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
     const perm = await registry.computePermissionProfile({ id: botId, kind: b.kind })
     let createAgentDecl: import('@anywhereai/protocol').AgentDecl | undefined
     let createDeviceCaps: readonly string[] | undefined
+    let createDeviceTransport: string | undefined
     const targetAgentId = b.hostAgentId ?? botId
     if (b.hostDeviceId) {
       const dev = await hub.auth.getDevice(b.hostDeviceId)
       const hello = dev?.node_hello as import('@anywhereai/protocol').NodeHello | null | undefined
       createAgentDecl = hello?.agents?.find((a) => a.id === targetAgentId)
-      const rawCaps = (hello?.meta as Record<string, unknown> | undefined)?.['capabilities']
+      const metaObj = hello?.meta as Record<string, unknown> | undefined
+      const rawCaps = metaObj?.['capabilities']
       createDeviceCaps = Array.isArray(rawCaps) ? rawCaps.filter((x): x is string => typeof x === 'string') : undefined
+      if (typeof metaObj?.['transport'] === 'string') createDeviceTransport = metaObj['transport']
     }
     if (b.externalConnector && externalBots) {
       // Pre-validate Routine Webhook URL before committing the Bot row so invalid/SSRF URLs never leave half-created Bots!
@@ -336,6 +339,7 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
       agentDecl: createAgentDecl,
       targetAgentId,
       deviceCapabilities: createDeviceCaps,
+      deviceTransport: createDeviceTransport,
       hasLocalVaultMirror: executionMode === 'server' && executorKind === 'dsh-builtin' ? Boolean(hub.cfg.AA_VAULT) : false,
       overrides: {
         ...(b.externalConnector
@@ -492,12 +496,15 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
     const targetAgentId = q.agentId ?? bot.hostAgentId ?? bot.id
     let agentDecl
     let deviceCaps: readonly string[] | undefined
+    let deviceTransport: string | undefined
     if (targetDeviceId) {
       const dev = await hub.auth.getDevice(targetDeviceId)
       const hello = dev?.node_hello as import('@anywhereai/protocol').NodeHello | null | undefined
       agentDecl = hello?.agents?.find((a) => a.id === targetAgentId)
-      const rawCaps = (hello?.meta as Record<string, unknown> | undefined)?.['capabilities']
+      const metaObj = hello?.meta as Record<string, unknown> | undefined
+      const rawCaps = metaObj?.['capabilities']
       deviceCaps = Array.isArray(rawCaps) ? rawCaps.filter((x): x is string => typeof x === 'string') : undefined
+      if (typeof metaObj?.['transport'] === 'string') deviceTransport = metaObj['transport']
     }
     const declared = resolveExecutorCapabilities({
       executionMode,
@@ -505,6 +512,7 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
       agentDecl,
       targetAgentId,
       deviceCapabilities: deviceCaps,
+      deviceTransport,
       hasLocalVaultMirror: executionMode === 'server' && executorKind === 'dsh-builtin' ? Boolean(hub.cfg.AA_VAULT) : undefined,
       overrides: q.executionMode || q.executorKind || q.deviceId ? undefined : bot.declaredCapabilities,
     })

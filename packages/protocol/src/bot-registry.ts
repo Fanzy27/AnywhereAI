@@ -317,6 +317,8 @@ export const ExecutorCapabilityDeclarationSchema = looseObject({
   isolatedRuntime: z.boolean().optional(),
   /** False when the executor reports `needs_login` or `unavailable` (missing/expired credentials). */
   authReady: z.boolean().optional(),
+  /** True when the target device is a virtual SSH Relay device hosted inside a remote desktop client. */
+  sshRelayTransport: z.boolean().optional(),
   /** Optional explicit list of Hub MCP tool names this executor verified it can invoke. */
   verifiedTools: z.array(z.string().min(1).max(100)).max(200).optional(),
   /** Optional explicit list of per-Bot Memory & Docs MCP tool names this executor verified it can invoke. */
@@ -522,6 +524,18 @@ export type InjectionDriftReport = z.infer<typeof InjectionDriftReportSchema>
 
 // ── Lossless Mode Switching Protocol ────────────────────────────────────────────────────────────────────────
 
+export const BotSwitchHandoffModeSchema = z.enum(['graceful', 'platform_snapshot', 'skipped'])
+export type BotSwitchHandoffMode = z.infer<typeof BotSwitchHandoffModeSchema>
+
+export const BotSwitchHandoffSummarySchema = looseObject({
+  mode: BotSwitchHandoffModeSchema,
+  docPath: z.string().max(400).nullable().optional(),
+  outgoingSummaryCaptured: z.boolean().optional(),
+  wakeEnqueued: z.boolean().optional(),
+  wakeId: z.number().int().nullable().optional(),
+})
+export type BotSwitchHandoffSummary = z.infer<typeof BotSwitchHandoffSummarySchema>
+
 export const BotSwitchModeRequestSchema = looseObject({
   executionMode: BotExecutionModeSchema,
   executorKind: BotExecutorKindSchema.optional(),
@@ -531,6 +545,12 @@ export const BotSwitchModeRequestSchema = looseObject({
   allowDegraded: z.boolean().optional(),
   force: z.boolean().optional(),
   reason: z.string().max(500).optional(),
+  /** When true, request a bounded hidden handover summary from the outgoing online executor before rebinding. */
+  gracefulHandoff: z.boolean().optional(),
+  /** Timeout (ms) for the optional outgoing graceful handover turn before falling back to platform snapshot. */
+  handoffTimeoutMs: z.number().int().min(1_000).max(45_000).optional(),
+  /** When true, enqueue an idempotent `executor_handoff` wake so the incoming executor reads the handoff doc & memory. */
+  notifyNewExecutor: z.boolean().optional(),
 })
 export type BotSwitchModeRequest = z.infer<typeof BotSwitchModeRequestSchema>
 
@@ -550,5 +570,6 @@ export const BotSwitchModeResultSchema = looseObject({
   queueReplayed: z.number().int().min(0),
   queuePendingOffline: z.number().int().min(0),
   capabilityParity: CapabilityParityReportSchema,
+  handoff: BotSwitchHandoffSummarySchema.optional(),
 })
 export type BotSwitchModeResult = z.infer<typeof BotSwitchModeResultSchema>

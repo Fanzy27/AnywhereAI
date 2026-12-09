@@ -222,3 +222,86 @@ test('ANW-KI-01: copyForkTimeline respects root turn balance at exact turn_ended
   assert.deepEqual(tlRun1.events.map((e) => e.kind), ['user_message'], 'unclosed first turn must truncate before turn_started')
   assert.equal((await env.store.getMeta('tgt_ki01_run1'))?.turnCount, 0)
 })
+
+test('middle-node fork forwards upToTurn/totalCompletedTurns/historicalCut, isolates same-ms turns via upToSeq, strips open cards, and builds truncated digest/preview', async () => {
+  reset()
+  await dev.upsertSession('src_mid_3', { agentId: 'codex', title: 'Three turns' })
+  await dev.append('src_mid_3', [
+    // Turn 1 & Turn 2 deliberately share the SAME millisecond receivedAt (1000) to prove upToSeq disambiguates them!
+    { ...ev('src_mid_3', 'user_message', 1, { input: 'secret alpha', evidence: 'conversation' }), receivedAt: 1000 },
+    { ...ev('src_mid_3', 'turn_started', 2), receivedAt: 1000 },
+    { ...ev('src_mid_3', 'text_delta', 3, { text: 'reply alpha' }), receivedAt: 1000 },
+    { ...ev('src_mid_3', 'turn_ended', 4, { outcome: { kind: 'completed' } }), receivedAt: 1000 },
+    { ...ev('src_mid_3', 'user_message', 5, { input: 'secret beta', evidence: 'conversation' }), receivedAt: 1000 },
+    { ...ev('src_mid_3', 'turn_started', 6), receivedAt: 1000 },
+    { ...ev('src_mid_3', 'text_delta', 7, { text: 'reply beta' }), receivedAt: 1000 },
+    { ...ev('src_mid_3', 'turn_ended', 8, { outcome: { kind: 'completed' } }), receivedAt: 1000 },
+    { ...ev('src_mid_3', 'user_message', 9, { input: 'secret gamma', evidence: 'conversation' }), receivedAt: 2000 },
+    { ...ev('src_mid_3', 'turn_started', 10), receivedAt: 2000 },
+    { ...ev('src_mid_3', 'text_delta', 11, { text: 'reply gamma' }), receivedAt: 2000 },
+    { ...ev('src_mid_3', 'turn_ended', 12, { outcome: { kind: 'completed' } }), receivedAt: 2000 },
+    { ...ev('src_mid_3', 'app_request', 13, { requestId: 'req-open-1', type: 'approval', action: 'rm -rf /tmp/x' }), receivedAt: 2100 },
+  ])
+
+  // 1) Fork from Turn 1 (middle node) with upToSeq=4 & upToAt=1000 -> strictly stops at Turn 1!
+  const rTurn1 = await env.http('POST', '/api/v1/sessions/src_mid_3/fork', { body: { upToAt: 1000, upToSeq: 4 } })
+  assert.equal(rTurn1.status, 201, JSON.stringify(rTurn1.body))
+  assert.equal(forkCalls.length, 1)
+  assert.deepEqual(forkCalls[0], {
+    sessionId: 'src_mid_3',
+    boundary: 'last_turn_end',
+    writes: false,
+    upToAt: 1000,
+    upToTurn: 1,
+    totalCompletedTurns: 3,
+    historicalCut: true,
+  })
+  const fork1Id = rTurn1.body.session.id as string
+  const snap1 = await env.http('GET', `/api/v1/sessions/${fork1Id}/snapshot`)
+  assert.equal(snap1.body.session.turnCount, 1)
+  assert.equal(snap1.body.session.state, 'idle')
+  assert.equal(snap1.body.session.lastPreview, 'reply alpha', 'lastPreview must reflect Turn 1, not later turns')
+  assert.equal(snap1.body.session.lastTurnReason, 'done')
+  assert.deepEqual(snap1.body.session.pendingRequests ?? [], [])
+  const payloadText1 = JSON.stringify(snap1.body.events)
+  assert.match(payloadText1, /reply alpha/)
+  assert.doesNotMatch(payloadText1, /beta|gamma|req-open-1/, 'Turn 2, Turn 3, and open approval cards must never leak into Turn 1 fork')
+
+  // Verify derived digest entries & rolling summary strictly reflect Turn 1 (no beta/gamma leakage)
+  const digestEntries = (await env.db.query<{ turn: number; query_text: string | null; reply_text: string }>(
+    `SELECT turn, query_text, reply_text FROM session_digest_entry WHERE session_id=$1 ORDER BY turn ASC`,
+    [fork1Id],
+  )).rows
+  assert.equal(digestEntries.length, 1, 'fork digest must contain only Turn 1 entry')
+  assert.match(digestEntries[0]!.reply_text, /reply alpha/)
+  assert.doesNotMatch(JSON.stringify(digestEntries), /beta|gamma/)
+  const digestHead = (await env.db.query<{ rolling_summary: string | null; turn_count: number }>(
+    `SELECT rolling_summary, turn_count FROM session_digest_head WHERE session_id=$1`,
+    [fork1Id],
+  )).rows[0]
+  assert.equal(digestHead?.turn_count, 1)
+  assert.doesNotMatch(digestHead?.rolling_summary ?? '', /beta|gamma/)
+
+  // 2) Fork from Turn 3 (latest completed turn, idle) -> marks historicalCut: false
+  reset()
+  await dev.upsertSession('src_mid_idle', { agentId: 'codex', title: 'Idle two turns' })
+  await dev.append('src_mid_idle', [
+    { ...ev('src_mid_idle', 'user_message', 1, { input: 'one', evidence: 'conversation' }), receivedAt: 1000 },
+    { ...ev('src_mid_idle', 'turn_started', 2), receivedAt: 1010 },
+    { ...ev('src_mid_idle', 'text_delta', 3, { text: 'ans one' }), receivedAt: 1020 },
+    { ...ev('src_mid_idle', 'turn_ended', 4, { outcome: { kind: 'completed' } }), receivedAt: 1030 },
+    { ...ev('src_mid_idle', 'user_message', 5, { input: 'two', evidence: 'conversation' }), receivedAt: 2000 },
+    { ...ev('src_mid_idle', 'turn_started', 6), receivedAt: 2010 },
+    { ...ev('src_mid_idle', 'text_delta', 7, { text: 'ans two' }), receivedAt: 2020 },
+    { ...ev('src_mid_idle', 'turn_ended', 8, { outcome: { kind: 'completed' } }), receivedAt: 2030 },
+  ])
+  const rLatest = await env.http('POST', '/api/v1/sessions/src_mid_idle/fork', { body: { upToAt: 2030, upToSeq: 8 } })
+  assert.equal(rLatest.status, 201, JSON.stringify(rLatest.body))
+  assert.equal(forkCalls[0].historicalCut, false, 'selecting the latest completed turn of an idle session is not a historical cut')
+  assert.equal(forkCalls[0].upToTurn, 2)
+  assert.equal(forkCalls[0].totalCompletedTurns, 2)
+
+  // 3) Invalid upToSeq rejected cleanly
+  const badSeq = await env.http('POST', '/api/v1/sessions/src_mid_idle/fork', { body: { upToSeq: 0 } })
+  assert.equal(badSeq.status, 400)
+})

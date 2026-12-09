@@ -1,0 +1,418 @@
+/**
+ * End-to-end verification of Chief/Bot executor switching across machines & the Platform Handoff Document mechanism:
+ *  1. Vault Handoff Document creation (`bots/chief/handoffs/...`) readable via `anywhere-memory` MCP `doc_read`,
+ *     combining `session_digest_entry` + unsummarized tail `session_events` (`user_message.input`, `text_delta`),
+ *     without bumping `preserved.lastSeq`.
+ *  2. Fixed `buildPostRebindHandoffSnapshot` + durable one-time consumption (`handoff_acked_at`) surviving Core restart.
+ *  3. Graceful outgoing handover (`gracefulHandoff: true`) capturing outgoing agent's handover memo + timeout fallback.
+ *  4. Silent incoming takeover wake (`notifyNewExecutor: true`) enqueueing `executor_handoff` wake & delivering cleanly.
+ *  5. Cold-start Chief switch auto-creating a durable primary session (`writes=true`, `permission_mode='write'`).
+ *  6. SSH Relay device hard rejection (`422 E_CAPABILITY_UNSUPPORTED`, `ssh_relay_unsupported`).
+ *  7. DB-backed isolated executor token revocation surviving empty in-memory cache (Core restart).
+ *  8. Truthful `GET /api/v1/agents` capabilities/state overlay for switched Chief (local CLI & external MCP).
+ *  9. Stale model/effort clearing on engine change + forwarding explicit model/effort on isolated reopen.
+ */
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { makeEnv, TestDevice, nodeHello, ev, waitFor, type Env } from './helpers.ts'
+import { buildNodeInjectionAck, formatContextEnvelope } from '../../../node/src/bot-runtime-client.ts'
+
+const decl = (id: string, kind: string, name?: string, extra: Record<string, unknown> = {}) => ({
+  ...(nodeHello().agents[0] as Record<string, unknown>),
+  id,
+  kind,
+  ...(name ? { name } : {}),
+  ...extra,
+})
+
+async function setupServerHost(env: Env, name = 'cloud-server') {
+  const pair = await env.pairDevice(name)
+  const device = new TestDevice(env, pair.token, name)
+  device.meta = { capabilities: ['chief', 'dsh-host', 'server-bot-host'] }
+  device.agents = [
+    decl('chief', 'super', 'Anywhere', {
+      engine: { runtime: 'dsh', model: 'dsh-default' },
+      capabilities: { fork: 'none', ask: ['digest'], steer: true, queue: { supported: true, durable: false, unifiedWakes: true }, withdraw: true, discover: false, mcpServers: true },
+    }),
+  ]
+  const sends: any[] = []
+  const opens: any[] = []
+  let handoverReplyText: string | null = null
+  let handoverDelayMs = 0
+
+  device.handlers.set('node.lease.acquire', (p: any) => ({ granted: true, lease: { leaseId: `ls_${p.sessionId}`, deviceId: pair.deviceId, cwd: p.cwd ?? '/tmp', sessionId: p.sessionId, acquiredAt: Date.now() } }))
+  device.handlers.set('node.lease.release', () => ({ released: true }))
+  device.handlers.set('node.session.open', (p: any) => {
+    opens.push(p)
+    return {
+      session: {
+        id: p.sessionId,
+        agentId: p.agentId,
+        title: p.title ?? 'Anywhere',
+        state: 'idle',
+        startedBy: 'you',
+        writes: p.writes ?? true,
+        engineRef: `dsh_eng_${p.sessionId}`,
+      },
+      engineRef: `dsh_eng_${p.sessionId}`,
+    }
+  })
+  device.handlers.set('node.session.list', () => ({ sessions: [] }))
+  device.handlers.set('node.session.stop', () => ({ stopped: true }))
+  device.handlers.set('node.session.send', (p: any) => {
+    sends.push(p)
+    if (handoverReplyText !== null && p.origin?.source === 'executor_handoff_request') {
+      const reply = handoverReplyText
+      const run = () => {
+        const ts = Date.now()
+        void device.append(p.sessionId, [
+          ev(p.sessionId, 'text_delta', 9001, { text: reply }),
+          ev(p.sessionId, 'turn_ended', 9002, { outcome: { kind: 'completed' }, receivedAt: ts }),
+        ]).catch(() => undefined)
+      }
+      if (handoverDelayMs > 0) setTimeout(run, handoverDelayMs)
+      else setTimeout(run, 25)
+    }
+    return { sessionId: p.sessionId, landed: 'prompt', queued: false, inputId: p.inputId }
+  })
+
+  await device.connect()
+  return {
+    device,
+    deviceId: pair.deviceId,
+    sends,
+    opens,
+    setHandoverReply: (text: string | null, delayMs = 0) => {
+      handoverReplyText = text
+      handoverDelayMs = delayMs
+    },
+  }
+}
+
+async function setupLocalCliHost(env: Env, name = 'macbook-pro', opts: { transport?: string; steer?: boolean } = {}) {
+  const pair = await env.pairDevice(name)
+  const device = new TestDevice(env, pair.token, name)
+  device.meta = {
+    capabilities: ['local-bot-host', 'bot-runtime-isolation'],
+    ...(opts.transport ? { transport: opts.transport } : {}),
+  }
+  device.agents = [
+    decl('claude', 'cli', 'Claude Code', {
+      state: 'ready',
+      engine: { runtime: 'claude', model: 'claude-sonnet-4-6' },
+      capabilities: {
+        fork: 'none',
+        ask: ['digest'],
+        steer: opts.steer ?? false,
+        queue: { supported: true, durable: false },
+        withdraw: true,
+        discover: false,
+        mcpServers: true,
+      },
+    }),
+  ]
+  const sends: Array<{ params: any; effectivePrompt: string }> = []
+  const opens: any[] = []
+  let autoCompleteSeq = 100
+
+  device.handlers.set('node.lease.acquire', (p: any) => ({ granted: true, lease: { leaseId: `ls_${p.sessionId}`, deviceId: pair.deviceId, cwd: p.cwd ?? '/tmp', sessionId: p.sessionId, acquiredAt: Date.now() } }))
+  device.handlers.set('node.lease.release', () => ({ released: true }))
+  device.handlers.set('node.session.open', (p: any) => {
+    opens.push(p)
+    return {
+      session: {
+        id: p.sessionId,
+        agentId: p.agentId,
+        title: p.title ?? 'Anywhere',
+        state: 'idle',
+        startedBy: 'you',
+        writes: p.writes ?? true,
+        engineRef: `claude_eng_${p.sessionId}`,
+      },
+      engineRef: `claude_eng_${p.sessionId}`,
+    }
+  })
+  device.handlers.set('node.session.list', () => ({ sessions: [] }))
+  device.handlers.set('node.session.stop', () => ({ stopped: true }))
+  device.handlers.set('node.session.send', (p: any) => {
+    const prefix = p.contextEnvelope ? formatContextEnvelope(p.contextEnvelope) : ''
+    const effectivePrompt = prefix ? `${prefix}\n\n${p.text}` : p.text
+    sends.push({ params: p, effectivePrompt })
+    const injectionAck = p.contextEnvelope
+      ? buildNodeInjectionAck(p.contextEnvelope, {
+          mcpServersSupported: true,
+          liveVerified: true,
+          isolated: true,
+          mountedTools: p.contextEnvelope.expectedTools ?? [],
+          mountedMemoryTools: p.contextEnvelope.expectedMemoryTools ?? [],
+          mcpServerStatuses: [
+            { name: 'anywhere', status: 'connected' },
+            { name: 'anywhere-memory', status: 'connected' },
+          ],
+        })
+      : undefined
+    const s1 = ++autoCompleteSeq
+    const s2 = ++autoCompleteSeq
+    setTimeout(() => {
+      void device.append(p.sessionId, [
+        ev(p.sessionId, 'text_delta', s1, { text: '[NO_REPLY]' }),
+        ev(p.sessionId, 'turn_ended', s2, { outcome: { kind: 'completed' } }),
+      ]).catch(() => undefined)
+    }, 15)
+    return {
+      sessionId: p.sessionId,
+      landed: 'prompt',
+      queued: false,
+      inputId: p.inputId,
+      ...(injectionAck ? { injectionAck } : {}),
+    }
+  })
+
+  await device.connect()
+  return { device, deviceId: pair.deviceId, sends, opens }
+}
+
+test('Chief switch generates Vault handoff doc, captures graceful handover memo, delivers silent takeover wake, and consumes handoff exactly once across restarts', async () => {
+  const env = await makeEnv({})
+  try {
+    const srv = await setupServerHost(env, 'cloud-dsh')
+    const mac = await setupLocalCliHost(env, 'dev-macbook', { steer: false })
+
+    // Open Chief's primary session on server DSH
+    const openRes = await env.http('POST', '/api/v1/sessions', {
+      body: { deviceId: srv.deviceId, agentId: 'chief', title: 'Anywhere 总管' },
+    })
+    assert.equal(openRes.status, 201)
+    const sesId = openRes.body.session.id as string
+    await env.core.botRegistry.bindPrimarySession('chief', sesId, srv.deviceId, 'chief')
+    // Set a DSH model on chief so we verify engine change clears stale model/effort!
+    await env.http('PATCH', '/api/v1/bots/chief', { body: { model: 'dsh-default', effort: 'high' } })
+
+    // Seed BOTH a compacted digest entry (seq 1..2) AND unsummarized tail events (seq 3..5)
+    await srv.device.append(sesId, [
+      ev(sesId, 'user_message', 1, { input: '第一轮：帮我整理本周发布清单', evidence: 'acknowledged' }),
+      ev(sesId, 'text_delta', 2, { text: '已整理发布清单，共 3 项待确认。' }),
+      ev(sesId, 'turn_ended', 3, { outcome: { kind: 'completed' } }),
+    ])
+    await env.db.query(
+      `INSERT INTO session_digest_entry (session_id, turn, started_at, ended_at, query_summary, reply_summary, outcome, turn_ref)
+       VALUES ($1, 1, $2, $3, $4, $5, 'done', $6::jsonb)`,
+      [sesId, Date.now() - 60_000, Date.now() - 55_000, '帮我整理本周发布清单', '已整理发布清单，共 3 项待确认。', JSON.stringify({ fromSeq: 1, toSeq: 3 })],
+    )
+    // Newer unsummarized tail turn (no digest row yet!) — tests our fix of `user_message.input` + `text_delta`!
+    await srv.device.append(sesId, [
+      ev(sesId, 'user_message', 4, { input: '[Anywhere Pre-Turn Context]\nOLD_NOISE\n[/Anywhere Pre-Turn Context]\n\n把灰度比例改成 25%，明天上午发验收卡', evidence: 'acknowledged' }),
+      ev(sesId, 'text_delta', 5, { text: '好的，已记录灰度比例 25%，明天上午准备发验收卡。' }),
+      ev(sesId, 'turn_ended', 6, { outcome: { kind: 'completed' } }),
+    ])
+
+    // Seed an open acceptance card & an active chief task
+    const now = Date.now()
+    await env.db.query(
+      `INSERT INTO acceptances (id, card_kind, title, status, owner_session_id, created_at, updated_at)
+       VALUES ('acc_handoff_1', 'acceptance', '灰度 25% 上线前核对', 'pending', $1, $2, $2)`,
+      [sesId, now],
+    )
+    await env.db.query(
+      `INSERT INTO tasks (id, title, goal, state, agent_id, origin, created_by, started_at, updated_at)
+       VALUES ('tsk_handoff_1', '监控灰度错误率', '保持 5xx < 0.1%', 'running', 'chief', 'chief', 'chief', $1, $1)`,
+      [now],
+    )
+
+    // Configure outgoing server DSH to reply to graceful handover request!
+    srv.setHandoverReply('### 交接备忘\n- 灰度比例已定为 **25%**，待明天上午发验收卡 `acc_handoff_1`。\n- 正在运行监控任务 `tsk_handoff_1`，请继续跟进。')
+
+    // Pause wakeDispatcher briefly so we inspect the enqueued wake cleanly before delivery
+    await env.core.chief.wakeDispatcher.stop()
+
+    // Execute switch: server/dsh -> local/claude with gracefulHandoff + notifyNewExecutor!
+    const sw = await env.http('POST', '/api/v1/bots/chief/switch-mode', {
+      body: {
+        executionMode: 'local',
+        executorKind: 'local-cli',
+        targetDeviceId: mac.deviceId,
+        targetAgentId: 'claude',
+        reason: '切到本机 Claude 担任总管',
+        gracefulHandoff: true,
+        handoffTimeoutMs: 5000,
+        notifyNewExecutor: true,
+      },
+    })
+    assert.equal(sw.status, 200, JSON.stringify(sw.body))
+    assert.equal(sw.body.sessionRebound, true)
+    assert.equal(sw.body.handoff.mode, 'graceful')
+    assert.equal(sw.body.handoff.outgoingSummaryCaptured, true)
+    assert.equal(sw.body.handoff.wakeEnqueued, true)
+    assert.ok(typeof sw.body.handoff.wakeId === 'number')
+    const docPath = sw.body.handoff.docPath as string
+    assert.match(docPath, /^bots\/chief\/handoffs\/\d{4}-\d{2}-\d{2}-sw_/)
+
+    // 1. Verify stale DSH model & effort were cleared on engine change!
+    assert.equal(sw.body.bot.model, null)
+    assert.equal(sw.body.bot.effort, null)
+    assert.equal(mac.opens[0]?.model, undefined, 'must NOT forward stale dsh-default model to Claude')
+
+    // 2. Verify Vault handoff document exists, contains outgoing memo + BOTH digested & unsummarized turns + card + task, and strips [Anywhere Pre-Turn Context]!
+    const docRes = await env.http('GET', `/api/v1/docs/${docPath.split('/').map(encodeURIComponent).join('/')}`)
+    assert.equal(docRes.status, 200, JSON.stringify(docRes.body))
+    const docBody = (docRes.body.doc?.body ?? docRes.body.body) as string
+    assert.ok(docBody.includes('灰度比例已定为 **25%**'), 'Vault doc includes outgoing agent handover memo')
+    assert.ok(docBody.includes('帮我整理本周发布清单'), 'Vault doc includes digested turn')
+    assert.ok(docBody.includes('把灰度比例改成 25%，明天上午发验收卡'), 'Vault doc includes unsummarized tail user_message.input')
+    assert.ok(docBody.includes('好的，已记录灰度比例 25%'), 'Vault doc includes unsummarized tail text_delta')
+    assert.ok(!docBody.includes('OLD_NOISE'), 'Vault doc strips [Anywhere Pre-Turn Context]')
+    assert.ok(docBody.includes('acc_handoff_1'), 'Vault doc includes open acceptance card')
+    assert.ok(docBody.includes('tsk_handoff_1'), 'Vault doc includes active task')
+    assert.ok(docBody.includes('[[bots/chief/memory]]'), 'Vault doc links Bot memory')
+
+    // 3. Verify incoming executor's isolated Bot token can read the handoff doc via `anywhere-memory` MCP `doc_read`!
+    const botToken = await env.core.hub.ensureExecutorBotToken('chief', mac.deviceId, 'claude')
+    const mcpRead = await env.http('POST', '/api/v1/bots/chief/mcp', {
+      token: botToken,
+      body: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'doc_read', arguments: { path: docPath } },
+      },
+    })
+    assert.equal(mcpRead.status, 200, JSON.stringify(mcpRead.body))
+    assert.ok(JSON.stringify(mcpRead.body).includes('灰度比例已定为 **25%**'), 'incoming executor can doc_read handoff doc via anywhere-memory MCP')
+
+    // 4. Verify GET /api/v1/agents reports truthful switched capabilities (steer=false from local claude, NOT stale DSH steer=true)!
+    const agentsRes = await env.http('GET', '/api/v1/agents')
+    assert.equal(agentsRes.status, 200)
+    const chiefAgent = (agentsRes.body.agents as any[]).find((a) => a.kind === 'super')
+    assert.ok(chiefAgent, 'Chief agent listed in GET /api/v1/agents')
+    assert.equal(chiefAgent.deviceId, mac.deviceId)
+    assert.equal(chiefAgent.executorKind, 'local-cli')
+    assert.equal(chiefAgent.capabilities.steer, false, 'Chief capabilities reflect switched Claude steer=false')
+    assert.equal(chiefAgent.delivery.interrupt, false, 'Chief delivery.interrupt reflects switched Claude')
+
+    // 5. Verify silent takeover wake delivers to local Claude WITH the handoff section in contextEnvelope, and marks handoff_acked_at!
+    env.core.chief.wakeDispatcher.start()
+    await waitFor(() => mac.sends.length >= 1, 5000)
+    const firstSend = mac.sends[0]!
+    assert.equal(firstSend.params.hidden, true, 'takeover wake delivered with hidden=true')
+    assert.ok(firstSend.effectivePrompt.includes(docPath), 'takeover wake references Vault handoff doc path')
+    const handoffSection = firstSend.params.contextEnvelope.sections.find((s: any) => s.kind === 'handoff')
+    assert.ok(handoffSection, 'first turn after switch injects handoff section')
+    assert.ok(handoffSection.text.includes(docPath), 'handoff section links Vault handoff doc')
+    assert.ok(handoffSection.text.includes('把灰度比例改成 25%'), 'handoff section includes unsummarized tail turn')
+    assert.ok(handoffSection.text.includes('灰度比例已定为 **25%**'), 'handoff section includes outgoing memo')
+
+    // Check DB: wait for `hub.deliver` to process the returned `injectionAck` and record `handoff_acked_at`!
+    await waitFor(async () => {
+      const r = await env.db.query<{ handoff_acked_at: string | null }>(
+        `SELECT handoff_acked_at FROM bot_execution_switches WHERE id = $1`,
+        [sw.body.switchId],
+      )
+      return r.rows[0]?.handoff_acked_at !== null
+    }, 4000)
+    const swRow = (await env.db.query<{ handoff_acked_at: string | null; handoff_doc_path: string | null }>(
+      `SELECT handoff_acked_at, handoff_doc_path FROM bot_execution_switches WHERE id = $1`,
+      [sw.body.switchId],
+    )).rows[0]
+    assert.equal(swRow?.handoff_doc_path, docPath)
+    assert.ok(swRow?.handoff_acked_at !== null, 'handoff_acked_at durably recorded after clean injectionAck')
+
+    // 6. Simulate Core restart (`clearSessionInjectionState`) -> next turn MUST NOT re-inject the already-consumed handoff!
+    env.core.hub.clearSessionInjectionState(sesId)
+    const msgRes = await env.http('POST', `/api/v1/sessions/${encodeURIComponent(sesId)}/messages`, {
+      body: { text: '你好，继续推进灰度吧', when: 'now', clientMessageId: randomUUID() },
+    })
+    assert.equal(msgRes.status, 202)
+    assert.equal(mac.sends.length, 2)
+    const secondSections = mac.sends[1]!.params.contextEnvelope.sections as Array<{ kind: string }>
+    assert.equal(secondSections.some((s) => s.kind === 'handoff'), false, 'consumed handoff must NOT re-inject after Core restart')
+
+    // 7. Verify DB-backed executor token revocation survives empty in-memory cache (Core restart)!
+    await waitFor(async () => (await env.core.store.getRow(sesId))?.state === 'idle', 3000)
+    ;(env.core.hub as unknown as { executorBotTokens: Map<string, unknown> }).executorBotTokens.clear()
+    const swBack = await env.http('POST', '/api/v1/bots/chief/switch-mode', {
+      body: {
+        executionMode: 'server',
+        executorKind: 'dsh-builtin',
+        targetDeviceId: srv.deviceId,
+        targetAgentId: 'chief',
+        reason: '切回服务端默认执行器',
+      },
+    })
+    assert.equal(swBack.status, 200)
+    const revokedCheck = await env.http('POST', '/api/v1/bots/chief/mcp', {
+      token: botToken,
+      body: { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+    })
+    assert.equal(revokedCheck.status, 401, 'old isolated executor token MUST be revoked even after Core restart cleared in-memory cache')
+  } finally {
+    await env.close()
+  }
+})
+
+test('Cold-start Chief switch auto-creates primary session, SSH Relay devices are hard-rejected, and model/effort propagate after switch', async () => {
+  const env = await makeEnv({})
+  try {
+    const mac = await setupLocalCliHost(env, 'native-mac', { steer: false })
+    const sshRelay = await setupLocalCliHost(env, 'ssh-devbox', { transport: 'ssh-relay', steer: false })
+
+    // 1. SSH Relay device MUST be rejected in both candidate listing and direct switch-mode!
+    const execs = await env.http('GET', '/api/v1/bots/chief/executors')
+    assert.equal(execs.status, 200)
+    const sshCand = (execs.body.candidates as any[]).find((c) => c.deviceId === sshRelay.deviceId)
+    assert.ok(sshCand, 'SSH relay candidate is visible so user sees explicit reason')
+    assert.equal(sshCand.selectable, false)
+    assert.ok(
+      sshCand.capabilityParity.rejectedReasons.some((r: string) => r.includes('ssh_relay_unsupported')),
+      `expected ssh_relay_unsupported, got ${JSON.stringify(sshCand.capabilityParity.rejectedReasons)}`,
+    )
+
+    const sshSw = await env.http('POST', '/api/v1/bots/chief/switch-mode', {
+      body: {
+        executionMode: 'local',
+        executorKind: 'local-cli',
+        targetDeviceId: sshRelay.deviceId,
+        targetAgentId: 'claude',
+      },
+    })
+    assert.equal(sshSw.status, 422, `SSH relay switch must be rejected with 422, got ${sshSw.status}`)
+    assert.equal(sshSw.body.error.code, 'E_CAPABILITY_UNSUPPORTED')
+
+    // 2. Cold-start Chief switch (no prior primary session exists!) auto-creates durable primary session!
+    const chiefBefore = await env.core.botRegistry.getBot('chief')
+    assert.equal(chiefBefore?.primarySessionId ?? null, null)
+
+    const coldSw = await env.http('POST', '/api/v1/bots/chief/switch-mode', {
+      body: {
+        executionMode: 'local',
+        executorKind: 'local-cli',
+        targetDeviceId: mac.deviceId,
+        targetAgentId: 'claude',
+        gracefulHandoff: true, // cold start has 0 turns -> cleanly falls back to platform_snapshot!
+      },
+    })
+    assert.equal(coldSw.status, 200, JSON.stringify(coldSw.body))
+    assert.ok(typeof coldSw.body.sessionId === 'string' && coldSw.body.sessionId.startsWith('ses_'), 'cold-start switch auto-creates primary session')
+    assert.equal(coldSw.body.bot.primarySessionId, coldSw.body.sessionId)
+    assert.equal(coldSw.body.handoff.mode, 'platform_snapshot')
+    assert.equal(coldSw.body.handoff.outgoingSummaryCaptured, false)
+    assert.ok(coldSw.body.handoff.docPath, 'handoff doc still archived on cold-start switch')
+
+    const createdSess = await env.core.store.getRow(coldSw.body.sessionId)
+    assert.equal(createdSess?.writes, true)
+    assert.equal(createdSess?.permission_mode, 'write')
+    assert.equal(createdSess?.bot_id, 'chief')
+
+    // 3. After switching to Claude, explicitly setting Claude model & effort propagates to `node.session.open`!
+    await env.http('PATCH', '/api/v1/bots/chief', {
+      body: { model: 'claude-opus-4-6', effort: 'max' },
+    })
+    mac.opens.length = 0
+    await env.core.hub.ensureDeviceSession(coldSw.body.sessionId, { forceOpen: true })
+    assert.equal(mac.opens.length, 1)
+    assert.equal(mac.opens[0]?.model, 'claude-opus-4-6', 'explicit Claude model forwarded to isolated node.session.open')
+    assert.equal(mac.opens[0]?.effort, 'max', 'explicit effort forwarded to isolated node.session.open')
+  } finally {
+    await env.close()
+  }
+})

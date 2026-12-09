@@ -332,7 +332,9 @@ export const receiptTextFor = (e: EntryEvent) => {
   if (!f) return base
   const files = e.filesTouched && e.filesTouched > 0
     ? ` 本轮已改动 ${String(e.filesTouched)} 个文件但未交付总结：成果可能已在工作区，请让执行者「基于工作区现状核对并交卷」，不要整轮重做。`
-    : ''
+    : (f.source === 'model' && (f.failureClass === 'provider' || f.failureClass === 'overloaded'))
+      ? ' 此为上游模型/网关瞬态异常，可直接在原会话续发继续执行，无需从头重开任务。'
+      : ''
   // The engine's error banner is usually the whole "reply"; do not print the same reason twice.
   const extra = f.reason && base.includes(f.reason) ? '' : base === '(no text reply)' ? '' : ` 最后输出：${base}`
   return `⚠ 执行未完成（${f.label}）${f.reason ? `：${f.reason}` : ''}。${files}${extra}`.slice(0, 2_000)

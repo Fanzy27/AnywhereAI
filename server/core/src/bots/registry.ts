@@ -651,12 +651,15 @@ export class BotRegistryService {
 
     let agentDecl: AgentDecl | undefined
     let deviceCaps: readonly string[] | undefined
+    let deviceTransport: string | undefined
     if (hostDeviceId) {
       const dev = await this.hub.auth.getDevice(hostDeviceId)
       const hello = dev?.node_hello as NodeHello | null | undefined
       agentDecl = hello?.agents?.find((a) => a.id === hostAgentId)
-      const rawCaps = (hello?.meta as Record<string, unknown> | undefined)?.['capabilities']
+      const metaObj = hello?.meta as Record<string, unknown> | undefined
+      const rawCaps = metaObj?.['capabilities']
       deviceCaps = Array.isArray(rawCaps) ? rawCaps.filter((x): x is string => typeof x === 'string') : undefined
+      if (typeof metaObj?.['transport'] === 'string') deviceTransport = metaObj['transport']
     }
 
     const declared = resolveExecutorCapabilities({
@@ -665,6 +668,7 @@ export class BotRegistryService {
       agentDecl,
       targetAgentId: hostAgentId,
       deviceCapabilities: deviceCaps,
+      deviceTransport,
       hasLocalVaultMirror: executionMode === 'server' ? Boolean(this.cfg.AA_VAULT) : undefined,
       overrides: input.declaredCapabilities ?? existing?.declaredCapabilities,
     })
@@ -1159,7 +1163,8 @@ export class BotRegistryService {
       `SELECT id, bot_id, session_id, from_mode, to_mode, from_executor_kind, to_executor_kind,
               from_device_id, to_device_id, from_agent_id, to_agent_id, from_engine_ref, to_engine_ref,
               preserved_seq, preserved_queue_count, preserved_acceptances_count, capability_status,
-              reason, switched_by, switched_at
+              reason, switched_by, switched_at,
+              handoff_doc_path, handoff_mode, handoff_summary, handoff_acked_at
          FROM bot_execution_switches
         WHERE bot_id = $1
         ORDER BY switched_at DESC
@@ -1187,6 +1192,10 @@ export class BotRegistryService {
       reason: r['reason'],
       switchedBy: r['switched_by'],
       switchedAt: Number(r['switched_at'] ?? 0),
+      handoffDocPath: r['handoff_doc_path'] ?? null,
+      handoffMode: r['handoff_mode'] ?? null,
+      handoffSummary: r['handoff_summary'] ?? null,
+      handoffAckedAt: r['handoff_acked_at'] !== null && r['handoff_acked_at'] !== undefined ? Number(r['handoff_acked_at']) : null,
     }))
   }
 
@@ -1399,7 +1408,9 @@ export class BotRegistryService {
       const hello = d.node_hello
       if (!hello) continue
       const online = this.hub.isOnline(d.id)
-      const rawCaps = (hello.meta as Record<string, unknown> | undefined)?.['capabilities']
+      const metaObj = hello.meta as Record<string, unknown> | undefined
+      const rawCaps = metaObj?.['capabilities']
+      const deviceTransport = typeof metaObj?.['transport'] === 'string' ? metaObj['transport'] : undefined
       const caps = Array.isArray(rawCaps) ? rawCaps.filter((x): x is string => typeof x === 'string') : []
       const capSet = new Set(caps)
       const agents = hello.agents ?? []
@@ -1472,6 +1483,7 @@ export class BotRegistryService {
           agentDecl: ag,
           targetAgentId: ag.id,
           deviceCapabilities: caps,
+          deviceTransport,
           hasLocalVaultMirror: false,
           overrides: hasIsolatedBotAuth ? { authReady: true } : undefined,
         })

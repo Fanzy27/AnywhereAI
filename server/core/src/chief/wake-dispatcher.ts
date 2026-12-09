@@ -6,7 +6,7 @@
  * Result:
  *  - User messages and automatic messages share ONE FIFO session queue and ONE Desktop/Mobile `QueueDock`.
  *  - Running turns are never interrupted or spliced into.
- *  - Only human user inputs (`origin.kind === 'user'`) are cancellable/editable.
+ *  - Both human user inputs and automatic/system inputs may be cancelled or force-sent from the queue; inline editing remains user-only.
  *  - Standalone/offline runtimes without an online `DeviceNode` fall back seamlessly to `/api/v1/chief/wakes/next`.
  */
 import { createHash } from 'node:crypto'

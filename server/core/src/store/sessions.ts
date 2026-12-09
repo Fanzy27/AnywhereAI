@@ -17,7 +17,7 @@ import type { Log } from '../util/logger.ts'
 import { KeyedQueue } from '../util/sync.ts'
 import { newId } from '../util/ids.ts'
 import { rowToEvent, rowToMeta, sourceKey, splitDraft, isEngineTitle, type EventRow, type SessionRow, type TitleSource } from './rows.ts'
-import { applyEvent, deriveState, type DerivedState } from './derive.ts'
+import { applyEvent, deriveState, extractTurnReason, type DerivedState } from './derive.ts'
 import { pickDeepestProject } from '../projects/paths.ts'
 
 export interface CommitInfo { sessionId: string; events: SessionEvent[]; meta: SessionMeta }
@@ -38,7 +38,7 @@ export interface SessionListFilter { deviceId?: string | undefined; agentId?: st
 
 const SESSION_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
   no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_read_at, last_turn_reason, last_preview,
-  plan_mode, mode_id, available_modes, commands, project_id, project_pin, working_mode, background_tasks, bot_id, execution_mode, executor_kind, rebound_at`
+  plan_mode, mode_id, available_modes, commands, project_id, project_pin, working_mode, background_tasks, bot_id, execution_mode, executor_kind, rebound_at, rebound_switch_id`
 
 /**
  * Columns the per-batch append needs. The slash-command / mode catalogs (often 10–30 KB of JSONB) and the queue are left
@@ -47,13 +47,19 @@ const SESSION_COLS = `id, agent_id, device_id, title, title_source, model, effor
  */
 const APPEND_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
   no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue_revision, created_at, last_at, last_read_at, last_turn_reason, last_preview,
-  plan_mode, mode_id, project_id, project_pin, working_mode, background_tasks, bot_id, execution_mode, executor_kind, rebound_at`
+  plan_mode, mode_id, project_id, project_pin, working_mode, background_tasks, bot_id, execution_mode, executor_kind, rebound_at, rebound_switch_id`
 
 /** Streaming kinds whose batches may leave the indexed `last_at` untouched for up to LAST_AT_COALESCE_MS (so the row update can be HOT). */
 const STREAMING_KINDS = new Set(['text_delta', 'tool_call_input_delta'])
 const LAST_AT_COALESCE_MS = 1000
 
-const collapsePreview = (s: string): string => s.replace(/\s+/g, ' ').trim().slice(0, 140).trimEnd()
+const PRE_TURN_CTX_RE = /^\s*\[Anywhere Pre-Turn Context\]\r?\n[\s\S]*?\r?\n\[\/Anywhere Pre-Turn Context\](?:\r?\n)*/
+const stripPreTurnContext = (s: string): string => {
+  let out = s
+  while (PRE_TURN_CTX_RE.test(out)) out = out.replace(PRE_TURN_CTX_RE, '')
+  return out
+}
+const collapsePreview = (s: string): string => stripPreTurnContext(s).replace(/\s+/g, ' ').trim().slice(0, 140).trimEnd()
 
 /** One open approval/question, resolved from the durable session row plus its `app_request` events (bugfix-contract §3.3). */
 export interface InboxItem {
@@ -65,6 +71,156 @@ export interface InboxItem {
   persistent?: boolean
   askedAt: number
   title?: string
+}
+
+export interface ForkTimelineRow {
+  seq: number
+  agent_path: unknown
+  kind: string
+  payload: unknown
+  received_at: number
+}
+
+export interface ForkTimelineSelection {
+  rows: ForkTimelineRow[]
+  cutSeq: number | undefined
+  cutAt: number | undefined
+  cutCompletedTurns: number
+  totalCompletedTurns: number
+  hasOpenTurn: boolean
+  lastEndSeq: number
+  lastEndAt: number | undefined
+  historicalCut: boolean
+}
+
+const FORK_CONVERSATION_EVENT_KINDS = new Set([
+  'user_message',
+  'turn_started',
+  'turn_ended',
+  'text_delta',
+  'message',
+  'tool_call_started',
+  'tool_call_ended',
+  'reasoning',
+])
+
+/**
+ * Pure selection of the exact displayable source events that belong in a forked session.
+ * Shared by `hub.forkSession` (before calling `node.session.fork`) and `store.copyForkTimeline`
+ * so the engine cutoff and platform timeline cutoff always agree to the exact root turn & event seq.
+ */
+export function selectForkTimelineRows(
+  all: readonly ForkTimelineRow[],
+  opts: { upToAt?: number | undefined; upToSeq?: number | undefined } = {},
+): ForkTimelineSelection {
+  const isRoot = (r: ForkTimelineRow): boolean => Array.isArray(r.agent_path) && r.agent_path.length === 0
+  const scanRootTurns = (
+    list: readonly ForkTimelineRow[],
+  ): { openRootTurn: boolean; openStartSeq: number | undefined; lastEndSeq: number | undefined; lastEndAt: number | undefined; completedTurns: number } => {
+    let openRootTurn = false
+    let openStartSeq: number | undefined
+    let lastEndSeq: number | undefined
+    let lastEndAt: number | undefined
+    let completedTurns = 0
+    for (const r of list) {
+      if (!isRoot(r)) continue
+      if (r.kind === 'turn_started') {
+        if (!openRootTurn) openStartSeq = r.seq
+        openRootTurn = true
+      } else if (r.kind === 'turn_ended') {
+        openRootTurn = false
+        openStartSeq = undefined
+        lastEndSeq = r.seq
+        lastEndAt = r.received_at
+        completedTurns += 1
+      }
+    }
+    return { openRootTurn, openStartSeq, lastEndSeq, lastEndAt, completedTurns }
+  }
+  const dropUnclosedTail = (
+    list: readonly ForkTimelineRow[],
+    st: { openStartSeq: number | undefined; lastEndSeq: number | undefined },
+  ): ForkTimelineRow[] => {
+    if (st.lastEndSeq !== undefined) return list.filter((r) => r.seq <= st.lastEndSeq!)
+    if (st.openStartSeq !== undefined) return list.filter((r) => r.seq < st.openStartSeq!)
+    return [...list]
+  }
+
+  const fullState = scanRootTurns(all)
+  let rows: ForkTimelineRow[] = [...all]
+
+  if (opts.upToSeq !== undefined) {
+    if (opts.upToSeq <= 0) {
+      rows = []
+    } else {
+      const cut = all.filter((r) => r.seq <= opts.upToSeq!)
+      const last = cut.at(-1)
+      if (last === undefined) {
+        rows = []
+      } else {
+        const st = scanRootTurns(cut)
+        if (!st.openRootTurn) {
+          rows = cut
+        } else {
+          let end: ForkTimelineRow | undefined
+          for (const r of all) {
+            if (r.seq <= last.seq || !isRoot(r)) continue
+            if (r.kind === 'turn_ended') {
+              end = r
+              break
+            }
+            if (r.kind === 'turn_started') break
+          }
+          rows = end ? all.filter((r) => r.seq <= end.seq) : dropUnclosedTail(cut, st)
+        }
+      }
+    }
+  } else if (opts.upToAt !== undefined) {
+    const cut = all.filter((r) => r.received_at <= opts.upToAt!)
+    const last = cut.at(-1)
+    if (last === undefined) {
+      rows = []
+    } else {
+      const st = scanRootTurns(cut)
+      if (!st.openRootTurn) {
+        rows = cut
+      } else {
+        let end: ForkTimelineRow | undefined
+        for (const r of all) {
+          if (r.seq <= last.seq || !isRoot(r)) continue
+          if (r.kind === 'turn_ended') {
+            end = r
+            break
+          }
+          if (r.kind === 'turn_started') break
+        }
+        rows = end ? all.filter((r) => r.seq <= end.seq) : dropUnclosedTail(cut, st)
+      }
+    }
+  } else if (fullState.openRootTurn) {
+    rows = dropUnclosedTail(all, fullState)
+  }
+
+  const cutState = scanRootTurns(rows)
+  const cutSeq = rows.at(-1)?.seq
+  const cutAt = rows.at(-1)?.received_at
+  const hasExplicitCut = opts.upToSeq !== undefined || opts.upToAt !== undefined
+  const hasSubsequentConversation = cutSeq === undefined
+    ? all.some((r) => FORK_CONVERSATION_EVENT_KINDS.has(r.kind))
+    : all.some((r) => r.seq > cutSeq && FORK_CONVERSATION_EVENT_KINDS.has(r.kind))
+  const historicalCut = hasExplicitCut && (cutState.completedTurns < fullState.completedTurns || hasSubsequentConversation)
+
+  return {
+    rows,
+    cutSeq,
+    cutAt,
+    cutCompletedTurns: cutState.completedTurns,
+    totalCompletedTurns: fullState.completedTurns,
+    hasOpenTurn: fullState.openRootTurn,
+    lastEndSeq: fullState.lastEndSeq ?? 0,
+    lastEndAt: fullState.lastEndAt,
+    historicalCut,
+  }
 }
 
 export class SessionStore {
@@ -716,86 +872,48 @@ export class SessionStore {
     return r.rows[0]?.payload
   }
 
-  /**
-   * Copy displayable source events into a forked session inside the target session's lane and row lock.
-   * Any early resume events already appended to `targetId` (e.g. `commands_updated` / `mode_changed` emitted
-   * during `node.session.open`) are shifted cleanly after the copied history so `UNIQUE (session_id, seq)`
-   * never collides and chronological order is preserved.
-   */
-  async copyForkTimeline(sourceId: string, targetId: string, upToAt?: number): Promise<void> {
-    type Row = { seq: number; agent_path: unknown; kind: string; payload: unknown; received_at: number }
-    const all = (await this.db.query<Row>(
+  /** Read-only preview of the exact fork boundary in `sourceId` before asking the device runtime to fork. */
+  async previewForkCut(
+    sourceId: string,
+    opts: { upToAt?: number | undefined; upToSeq?: number | undefined } = {},
+  ): Promise<ForkTimelineSelection> {
+    const all = (await this.db.query<ForkTimelineRow>(
       `SELECT seq, agent_path, kind, payload, received_at FROM session_events
         WHERE session_id=$1
           AND kind NOT IN ('app_request','app_request_cancelled','app_request_answered','app_answered')
         ORDER BY seq ASC`,
       [sourceId],
     )).rows
-    // A message-level fork cuts at the assistant message's timestamp, which may land INSIDE a root turn.
-    // Track root turn_started/turn_ended balance so:
-    //  - when `upToAt` already ends on a closed root turn (e.g. turn 1's `turn_ended`), we NEVER swallow turn 2;
-    //  - when `upToAt` lands inside an open root turn that later completes, we extend through THAT turn's `turn_ended`;
-    //  - when a trailing root turn is still open/unclosed (for `upToAt === undefined` or an unclosed cut), we truncate
-    //    to the last completed root `turn_ended` (or before the unclosed root `turn_started` if none completed yet).
-    const isRoot = (r: Row): boolean => Array.isArray(r.agent_path) && r.agent_path.length === 0
-    const scanRootTurns = (list: readonly Row[]): { openRootTurn: boolean; openStartSeq: number | undefined; lastEndSeq: number | undefined } => {
-      let openRootTurn = false
-      let openStartSeq: number | undefined
-      let lastEndSeq: number | undefined
-      for (const r of list) {
-        if (!isRoot(r)) continue
-        if (r.kind === 'turn_started') {
-          if (!openRootTurn) openStartSeq = r.seq
-          openRootTurn = true
-        } else if (r.kind === 'turn_ended') {
-          openRootTurn = false
-          openStartSeq = undefined
-          lastEndSeq = r.seq
-        }
-      }
-      return { openRootTurn, openStartSeq, lastEndSeq }
-    }
-    const dropUnclosedTail = (list: Row[], st: { openStartSeq: number | undefined; lastEndSeq: number | undefined }): Row[] => {
-      if (st.lastEndSeq !== undefined) return list.filter((r) => r.seq <= st.lastEndSeq!)
-      if (st.openStartSeq !== undefined) return list.filter((r) => r.seq < st.openStartSeq!)
-      return list
-    }
+    return selectForkTimelineRows(all, opts)
+  }
 
-    let rows = all
-    if (upToAt !== undefined) {
-      const cut = all.filter((r) => r.received_at <= upToAt)
-      const last = cut.at(-1)
-      if (last === undefined) {
-        rows = []
-      } else {
-        const st = scanRootTurns(cut)
-        if (!st.openRootTurn) {
-          rows = cut
-        } else {
-          let end: Row | undefined
-          for (const r of all) {
-            if (r.seq <= last.seq || !isRoot(r)) continue
-            if (r.kind === 'turn_ended') {
-              end = r
-              break
-            }
-            if (r.kind === 'turn_started') break
-          }
-          rows = end ? all.filter((r) => r.seq <= end.seq) : dropUnclosedTail(cut, st)
-        }
-      }
-    } else {
-      const st = scanRootTurns(all)
-      if (st.openRootTurn) {
-        rows = dropUnclosedTail(all, st)
-      }
-    }
+  /**
+   * Copy displayable source events into a forked session inside the target session's lane and row lock.
+   * Any early resume events already appended to `targetId` (e.g. `commands_updated` / `mode_changed` emitted
+   * during `node.session.open`) are shifted cleanly after the copied history so `UNIQUE (session_id, seq)`
+   * never collides and chronological order is preserved.
+   */
+  async copyForkTimeline(sourceId: string, targetId: string, upToAt?: number, upToSeq?: number): Promise<void> {
+    const all = (await this.db.query<ForkTimelineRow>(
+      `SELECT seq, agent_path, kind, payload, received_at FROM session_events
+        WHERE session_id=$1
+          AND kind NOT IN ('app_request','app_request_cancelled','app_request_answered','app_answered')
+        ORDER BY seq ASC`,
+      [sourceId],
+    )).rows
+    const { rows } = selectForkTimelineRows(all, { upToAt, upToSeq })
     await this.lanes.run(targetId, async () => {
       await this.db.tx(async (c) => {
         const cur = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [targetId])).rows[0]
         if (!cur) return
         if (rows.length === 0) {
-          await c.query(`UPDATE sessions SET parent_session_id=COALESCE(parent_session_id, $2) WHERE id=$1`, [targetId, sourceId])
+          await c.query(
+            `UPDATE sessions SET turn_active=false, pending_requests='[]'::jsonb, queue='[]'::jsonb, queued_count=0,
+                    background_tasks='[]'::jsonb, working_mode=NULL, state='idle',
+                    parent_session_id=COALESCE(parent_session_id, $2)
+              WHERE id=$1`,
+            [targetId, sourceId],
+          )
           return
         }
         const hasExisting = cur.last_seq > 0
@@ -812,9 +930,60 @@ export class SessionStore {
         const ras: number[] = []
         let turns = 0
         let lastAt = 0
+        let lastTurnReason: 'done' | 'cancelled' | 'error' | 'overflow' | null = null
+        let lastPreview: string | null = null
+        let textStream: { messageId?: string | undefined; buf: string } | undefined
         for (const r of rows) {
           seq += 1
-          if (r.kind === 'turn_ended' && Array.isArray(r.agent_path) && r.agent_path.length === 0) turns += 1
+          const isRoot = Array.isArray(r.agent_path) && r.agent_path.length === 0
+          const payloadObj = r.payload && typeof r.payload === 'object' && !Array.isArray(r.payload)
+            ? (r.payload as Record<string, unknown>)
+            : {}
+          if (isRoot && r.kind === 'turn_ended') {
+            turns += 1
+            const reason = extractTurnReason({
+              kind: r.kind,
+              agentPath: [],
+              reason: payloadObj['reason'],
+              outcome: payloadObj['outcome'],
+            })
+            if (reason !== undefined) lastTurnReason = reason
+            textStream = undefined
+          }
+          if (cur.privacy === 'normal' && isRoot) {
+            if (r.kind === 'turn_started' || r.kind === 'tool_call_started') {
+              textStream = undefined
+            } else if (r.kind === 'user_message') {
+              textStream = undefined
+              const input = typeof payloadObj['input'] === 'string' ? payloadObj['input'] : ''
+              const p = collapsePreview(input)
+              if (p !== '') lastPreview = p
+              else if (Array.isArray(payloadObj['attachments']) && payloadObj['attachments'].length > 0) {
+                const names = (payloadObj['attachments'] as Array<{ name?: unknown }>)
+                  .map((a) => (typeof a?.name === 'string' ? `[${a.name}]` : ''))
+                  .filter(Boolean)
+                  .join(' ')
+                const ap = collapsePreview(names)
+                if (ap !== '') lastPreview = ap
+              }
+            } else if (r.kind === 'text_delta') {
+              const msgId = typeof payloadObj['messageId'] === 'string' ? payloadObj['messageId'] : undefined
+              const text = typeof payloadObj['text'] === 'string' ? payloadObj['text'] : ''
+              if (!textStream || (msgId !== undefined && textStream.messageId !== undefined && textStream.messageId !== msgId)) {
+                textStream = { messageId: msgId, buf: '' }
+              } else if (msgId !== undefined && textStream.messageId === undefined) {
+                textStream.messageId = msgId
+              }
+              if (textStream.buf.length < 600) textStream.buf += text
+              const p = collapsePreview(textStream.buf)
+              const cleanP = p.replace(/^`+|`+$/g, '').trim()
+              if (p !== '' && !/^\[(?:NO_REPLY|PASS)\]$/i.test(cleanP)) lastPreview = p
+            } else if (r.kind === 'message') {
+              const text = typeof payloadObj['text'] === 'string' ? payloadObj['text'] : ''
+              const p = collapsePreview(text)
+              if (p !== '') lastPreview = p
+            }
+          }
           lastAt = Math.max(lastAt, r.received_at)
           seqs.push(seq)
           aps.push(JSON.stringify(r.agent_path))
@@ -839,10 +1008,12 @@ export class SessionStore {
         }
         await c.query(
           `UPDATE sessions SET last_seq=$2, last_at=GREATEST(last_at,$3), turn_count=$4, turn_active=false,
-                  pending_requests='[]'::jsonb, queue='[]'::jsonb, queued_count=0, state='idle',
+                  pending_requests='[]'::jsonb, queue='[]'::jsonb, queued_count=0,
+                  background_tasks='[]'::jsonb, working_mode=NULL, state='idle',
+                  last_turn_reason=$6, last_preview=$7,
                   parent_session_id=COALESCE(parent_session_id, $5)
             WHERE id=$1`,
-          [targetId, finalLastSeq, lastAt, turns, sourceId],
+          [targetId, finalLastSeq, lastAt, turns, sourceId, lastTurnReason, lastPreview],
         )
       })
       // Bumped again after COMMIT: a scan that started between the first bump and the commit read the old numbering.
@@ -914,6 +1085,45 @@ export class SessionStore {
 
   queueOf(r: SessionRow): SessionQueueState { return { sessionId: r.id, revision: r.queue_revision, items: r.queue as SessionQueueState['items'] } }
 
+  async createBotPrimarySession(input: {
+    botId: string
+    agentId: string
+    deviceId: string | null
+    title: string
+    executionMode: 'server' | 'local'
+    executorKind: 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp' | 'custom'
+    switchId?: string | null
+    reboundAt?: number | undefined
+  }): Promise<SessionRow> {
+    const id = newId('ses')
+    const now = input.reboundAt ?? this.now()
+    const writes = input.executorKind !== 'external-mcp'
+    const permissionMode = writes ? 'write' : 'read'
+    const row = (await this.db.query<SessionRow>(
+      `INSERT INTO sessions(
+         id, agent_id, device_id, title, title_source, state, started_by, writes, permission_mode, privacy, kind,
+         worker, created_at, last_at, last_read_at, bot_id, execution_mode, executor_kind, rebound_at, rebound_switch_id
+       ) VALUES ($1,$2,$3,$4,'user','idle','you',$5,$6,'normal','normal',false,$7,$7,$7,$8,$9,$10,$11,$12)
+       RETURNING ${SESSION_COLS}`,
+      [
+        id,
+        input.agentId,
+        input.deviceId,
+        input.title,
+        writes,
+        permissionMode,
+        now,
+        input.botId,
+        input.executionMode,
+        input.executorKind,
+        input.switchId ? now : null,
+        input.switchId ?? null,
+      ],
+    )).rows[0]!
+    this.emit('onMeta', rowToMeta(row))
+    return row
+  }
+
   /**
    * Losslessly rebind an existing session to a new `(deviceId, agentId, executionMode, executorKind, engineRef)`
    * without touching its `id`, `session_events` timeline, `last_seq`, `reset_seq`, `turn_count`, `queue`,
@@ -930,10 +1140,13 @@ export class SessionStore {
       executorKind: 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp' | 'custom'
       engineRef: string | null
       reboundAt?: number | undefined
+      switchId?: string | null | undefined
+      clearModelEffort?: boolean | undefined
       noticeText?: string | undefined
     },
   ): Promise<{ meta: SessionMeta; previous: { deviceId: string | null; agentId: string; engineRef: string | null; lastSeq: number; turnCount: number; queue: SessionQueueState['items'] } }> {
     const reboundAt = target.reboundAt ?? this.now()
+    const clearModelEffort = target.clearModelEffort === true
     const out = await this.lanes.run(sessionId, () => this.db.tx(async (c) => {
       const cur = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
       if (!cur) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
@@ -951,6 +1164,9 @@ export class SessionStore {
                 execution_mode = $6,
                 executor_kind = $7,
                 rebound_at = $8,
+                rebound_switch_id = COALESCE($11, rebound_switch_id),
+                model = CASE WHEN $12::boolean THEN NULL ELSE model END,
+                effort = CASE WHEN $12::boolean THEN NULL ELSE effort END,
                 state = $9,
                 turn_active = false,
                 writes = false,
@@ -958,7 +1174,20 @@ export class SessionStore {
                 last_at = GREATEST(last_at, $8)
           WHERE id = $1
          RETURNING ${SESSION_COLS}`,
-        [sessionId, target.deviceId, target.agentId, target.engineRef, target.botId, target.executionMode, target.executorKind, reboundAt, nextState, nextQueueRev],
+        [
+          sessionId,
+          target.deviceId,
+          target.agentId,
+          target.engineRef,
+          target.botId,
+          target.executionMode,
+          target.executorKind,
+          reboundAt,
+          nextState,
+          nextQueueRev,
+          target.switchId ?? null,
+          clearModelEffort,
+        ],
       )).rows[0]!
       await c.query(
         `UPDATE session_digest_head SET device_id = $2, agent_id = $3 WHERE session_id = $1`,

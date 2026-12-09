@@ -699,15 +699,41 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
           if (seenBotIds.has(regId)) continue
           seenBotIds.add(regId)
         }
-        const effDeviceId = reg?.hostDeviceId ?? d.id
-        const effDeviceRow = devRowById.get(effDeviceId) ?? d
+        const isExternal = reg?.executorKind === 'external-mcp'
+        const effDeviceId = isExternal ? '' : (reg?.hostDeviceId ?? d.id)
+        const effDeviceRow = effDeviceId ? (devRowById.get(effDeviceId) ?? d) : undefined
         const effPrefAgentId = reg?.hostAgentId ?? aid
-        const pref = (effPrefAgentId ? prefByKey.get(`${effDeviceId}\u0000${effPrefAgentId}`) : undefined)
+        const pref = (effDeviceId && effPrefAgentId ? prefByKey.get(`${effDeviceId}\u0000${effPrefAgentId}`) : undefined)
           ?? (aid ? prefByKey.get(`${d.id}\u0000${aid}`) : undefined)
         const mergedModel = reg?.model ?? pref?.model
         const mergedEffort = reg?.effort ?? pref?.effort
         const hasPref = Boolean(pref?.permissionMode || pref?.modeId || mergedModel || mergedEffort)
-        const caps = a['capabilities'] && typeof a['capabilities'] === 'object' ? (a['capabilities'] as Partial<AgentCapabilities>) : undefined
+        const baseCaps = a['capabilities'] && typeof a['capabilities'] === 'object' ? (a['capabilities'] as Partial<AgentCapabilities>) : undefined
+        const effDecl = !isExternal && reg && reg.executorKind !== 'dsh-builtin'
+          ? effDeviceRow?.node_hello?.agents?.find((x) => x['id'] === (reg.hostAgentId ?? aid))
+          : undefined
+        const effCaps: Partial<AgentCapabilities> | undefined = isExternal
+          ? { fork: 'none', ask: ['digest'], steer: false, queue: { supported: true, durable: true }, withdraw: false, discover: false, mcpServers: true }
+          : (effDecl?.['capabilities'] && typeof effDecl['capabilities'] === 'object'
+              ? (effDecl['capabilities'] as Partial<AgentCapabilities>)
+              : baseCaps)
+        const extReady = isExternal
+          && Boolean(reg?.externalConnector?.mcpToken?.active)
+          && reg?.externalConnector?.lastWakeState !== 'revoked'
+          && reg?.runtimeHealth !== 'circuit_open'
+          && reg?.status === 'active'
+        const effOnline = isExternal ? extReady : hub.isOnlineOrReconnecting(effDeviceId)
+        const effDeclState = typeof effDecl?.['state'] === 'string' ? effDecl['state'] : undefined
+        const baseState = typeof a['state'] === 'string' ? a['state'] : 'ready'
+        const effState = reg?.status === 'disabled'
+          ? 'offline'
+          : (reg?.runtimeHealth === 'circuit_open' || reg?.circuitBreaker?.open === true)
+            ? 'unavailable'
+            : !effOnline
+              ? 'offline'
+              : effDeclState
+                ? (effDeclState === 'needs_login' && reg?.executorAuth?.configured === true ? 'ready' : effDeclState)
+                : (isExternal ? 'ready' : baseState)
         const declaredRole = typeof a['role'] === 'string' && a['role'].trim() ? a['role'].trim() : undefined
         const botRole = reg
           ? (reg.role !== null && reg.role !== undefined ? reg.role : (orgRoleById.get(aid) ?? declaredRole))
@@ -716,7 +742,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
         const mergedEngine = reg
           ? {
               ...(baseEngine ?? {}),
-              ...(reg.executorEngine ? { runtime: reg.executorEngine } : {}),
+              ...(reg.executorEngine ? { runtime: reg.executorEngine } : (isExternal ? { runtime: 'external' } : {})),
               ...(reg.model ? { model: reg.model } : {}),
             }
           : baseEngine
@@ -740,8 +766,9 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
             ...(reg.circuitBreaker ? { circuitBreaker: reg.circuitBreaker } : {}),
           } : {}),
           ...(mergedEngine ? { engine: mergedEngine } : {}),
-          ...(reg?.status === 'disabled' ? { state: 'offline' } : {}),
-          delivery: deliveryCapabilitiesOf(caps),
+          ...(effCaps ? { capabilities: effCaps } : {}),
+          ...(reg ? { state: effState } : {}),
+          delivery: deliveryCapabilitiesOf(effCaps),
           ...(pref?.permissionMode ? { defaultPermission: pref.permissionMode } : {}),
           ...(hasPref ? {
             preferences: {
@@ -753,18 +780,40 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
             },
           } : {}),
           deviceId: effDeviceId,
-          deviceName: effDeviceRow.name,
-          deviceOnline: hub.isOnlineOrReconnecting(effDeviceId),
-          ...(effDeviceRow.node_hello?.meta ? { deviceMeta: effDeviceRow.node_hello.meta } : {}),
+          deviceName: isExternal ? '外部 Bot (Routine Webhook)' : (effDeviceRow?.name ?? d.name),
+          deviceOnline: effOnline,
+          ...(!isExternal && effDeviceRow?.node_hello?.meta ? { deviceMeta: effDeviceRow.node_hello.meta } : {}),
         })
       }
     }
     // Include active server-registered non-external Bots whose declaration is not currently in any `node_hello`
     for (const reg of regBots) {
       if (seenBotIds.has(reg.id) || reg.kind === 'external' || !reg.primarySessionId) continue
-      const effDeviceId = reg.hostDeviceId ?? ''
+      const isExternal = reg.executorKind === 'external-mcp'
+      const effDeviceId = isExternal ? '' : (reg.hostDeviceId ?? '')
       const effDeviceRow = effDeviceId ? devRowById.get(effDeviceId) : undefined
-      const effOnline = effDeviceId ? hub.isOnlineOrReconnecting(effDeviceId) : false
+      const extReady = isExternal
+        && Boolean(reg.externalConnector?.mcpToken?.active)
+        && reg.externalConnector?.lastWakeState !== 'revoked'
+        && reg.runtimeHealth !== 'circuit_open'
+        && reg.status === 'active'
+      const effOnline = isExternal ? extReady : (effDeviceId ? hub.isOnlineOrReconnecting(effDeviceId) : false)
+      const effDecl = !isExternal && reg.executorKind !== 'dsh-builtin'
+        ? effDeviceRow?.node_hello?.agents?.find((x) => x['id'] === (reg.hostAgentId ?? reg.id))
+        : undefined
+      const effCaps: Partial<AgentCapabilities> = isExternal
+        ? { fork: 'none', ask: ['digest'], steer: false, queue: { supported: true, durable: true }, withdraw: false, discover: false, mcpServers: true }
+        : (effDecl?.['capabilities'] && typeof effDecl['capabilities'] === 'object'
+            ? (effDecl['capabilities'] as Partial<AgentCapabilities>)
+            : { fork: 'none', ask: ['digest'], steer: true, queue: { supported: true, durable: false } })
+      const effDeclState = typeof effDecl?.['state'] === 'string' ? effDecl['state'] : undefined
+      const effState = reg.status === 'disabled'
+        ? 'offline'
+        : (reg.runtimeHealth === 'circuit_open' || reg.circuitBreaker?.open === true)
+          ? 'unavailable'
+          : !effOnline
+            ? 'offline'
+            : (effDeclState === 'needs_login' && reg.executorAuth?.configured === true ? 'ready' : (effDeclState ?? 'ready'))
       const pref = effDeviceId ? prefByKey.get(`${effDeviceId}\u0000${reg.hostAgentId ?? reg.id}`) : undefined
       const mergedModel = reg.model ?? pref?.model
       const mergedEffort = reg.effort ?? pref?.effort
@@ -787,10 +836,10 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
         ...(reg.projectId ? { projectId: reg.projectId } : {}),
         ...(reg.runtimeHealth ? { runtimeHealth: reg.runtimeHealth } : {}),
         ...(reg.circuitBreaker ? { circuitBreaker: reg.circuitBreaker } : {}),
-        state: reg.status === 'disabled' ? 'offline' : (reg.runtimeHealth === 'circuit_open' ? 'unavailable' : (effOnline ? 'ready' : 'offline')),
-        engine: { runtime: reg.executorEngine ?? 'dsh', ...(mergedModel ? { model: mergedModel } : {}) },
-        capabilities: { fork: 'none', ask: ['digest'], steer: true, queue: { supported: true, durable: false } },
-        delivery: deliveryCapabilitiesOf({ steer: true, ask: ['digest'], queue: { supported: true, durable: false } }),
+        state: effState,
+        engine: { runtime: reg.executorEngine ?? (isExternal ? 'external' : 'dsh'), ...(mergedModel ? { model: mergedModel } : {}) },
+        capabilities: effCaps,
+        delivery: deliveryCapabilitiesOf(effCaps),
         ...(hasPref ? {
           preferences: {
             ...(mergedModel ? { model: mergedModel } : {}),
@@ -799,9 +848,9 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
           },
         } : {}),
         deviceId: effDeviceId,
-        deviceName: effDeviceRow?.name ?? (reg.executionMode === 'server' ? 'Server' : 'Local'),
+        deviceName: isExternal ? '外部 Bot (Routine Webhook)' : (effDeviceRow?.name ?? (reg.executionMode === 'server' ? 'Server' : 'Local')),
         deviceOnline: effOnline,
-        ...(effDeviceRow?.node_hello?.meta ? { deviceMeta: effDeviceRow.node_hello.meta } : {}),
+        ...(!isExternal && effDeviceRow?.node_hello?.meta ? { deviceMeta: effDeviceRow.node_hello.meta } : {}),
       })
     }
     return { agents: out }
@@ -1025,8 +1074,8 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
   app.post('/api/v1/sessions/:id/fork', async (req, reply) => {
     const p = await clientAuth(req, 'write')
     const { id } = parse(IdParam, req.params)
-    const b = parse(z.object({ upToAt: z.number().int().min(0).optional() }), req.body ?? {})
-    const r = await hub.forkSession(id, b.upToAt)
+    const b = parse(z.object({ upToAt: z.number().int().min(0).optional(), upToSeq: z.number().int().min(1).optional() }), req.body ?? {})
+    const r = await hub.forkSession(id, b.upToAt, b.upToSeq)
     await hub.auth.audit(p, 'session.fork', 'session', id, { forked: r.session.id })
     void reply.status(201)
     return r
