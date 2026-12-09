@@ -11,6 +11,7 @@ import type {
   BotHostSummaryView,
   BotInjectionReceiptView,
   BotRegistryRecordView,
+  BotSwitchAuditEntryView,
   BotSwitchResultView,
   BotUpdatePatch,
   ExternalBotConnectorView,
@@ -27,8 +28,27 @@ export async function listBotRegistry(): Promise<{
   return hubClient.get('/api/v1/bots/registry', { timeoutMs: 15_000 })
 }
 
-export async function getBotRegistryDetail(botId: string): Promise<{ bot: BotRegistryRecordView }> {
+export async function getBotRegistryDetail(botId: string): Promise<{
+  bot: BotRegistryRecordView
+  switches?: BotSwitchAuditEntryView[]
+  injectionReceipts?: BotInjectionReceiptView[]
+}> {
   return hubClient.get(`/api/v1/bots/${encodeURIComponent(botId)}`, { timeoutMs: 15_000 })
+}
+
+export async function createBotViaRegistry(input: {
+  name: string
+  role?: string
+  instructions?: string
+  color?: string
+  executionMode: BotExecutionMode
+  executorKind: BotExecutorKind
+  hostDeviceId?: string | null
+  hostAgentId?: string | null
+  model?: string
+  effort?: string
+}): Promise<{ bot: BotRegistryRecordView; sessionId?: string }> {
+  return hubClient.post('/api/v1/bots/registry', { kind: 'custom', ...input }, { timeoutMs: 60_000 })
 }
 
 export async function updateBotRegistry(
@@ -58,9 +78,12 @@ export async function switchBotExecutor(
     targetAgentId?: string | null
     force?: boolean
     reason?: string
+    gracefulHandoff?: boolean
+    handoffTimeoutMs?: number
+    notifyNewExecutor?: boolean
   },
 ): Promise<BotSwitchResultView> {
-  return hubClient.post(`/api/v1/bots/${encodeURIComponent(botId)}/switch-mode`, req, { timeoutMs: 45_000 })
+  return hubClient.post(`/api/v1/bots/${encodeURIComponent(botId)}/switch-mode`, req, { timeoutMs: 60_000 })
 }
 
 export async function fallbackBotToDefault(botId: string, reason?: string): Promise<BotSwitchResultView> {

@@ -15,7 +15,7 @@ import { PhoneFilesDrawer, type PhoneFilesDrawerTab } from './PhoneFilesDrawer'
 import { copyText } from '../../lib/clipboard'
 
 const SESSION_DRAG_MIME = 'application/x-anywhereai-session-id'
-import { ArrowLeft, Circle, CornerDownRight, Cpu, Download, FolderGit2, FolderPlus, Layers, LayoutGrid, Link2, List, ListFilter, Loader2, Menu, PanelLeftOpen, PanelRight, PinOff, Plug, Power, RefreshCw, RotateCcw, Send, Settings2, SlidersHorizontal, Square, Trash2, Undo2, UserCog, UserRound, X } from 'lucide-react'
+import { ArrowLeft, Circle, CornerDownRight, Cpu, Download, FolderGit2, FolderPlus, Layers, LayoutGrid, Link2, List, ListFilter, Loader2, Menu, PanelLeftOpen, PanelRight, PinOff, Power, RefreshCw, RotateCcw, Send, Settings2, SlidersHorizontal, Square, Trash2, Undo2, UserRound, X } from 'lucide-react'
 import { AlertCircle, Archive, Bot, CalendarDays, Check, ChevronDown, ChevronRight, Copy, FileText, Folder, FolderOpen, GitFork, Inbox, Laptop, Lock, MessageCircle, MoreHorizontal, Pin, Plus, Radio, Server, Settings, Terminal } from '../../ui/icons'
 import './chat.css'
 import type { PageProps } from '../../App'
@@ -73,7 +73,7 @@ import { executeSessionCommand, useAgentCommands, useSessionCommands } from '../
 import { projectsApi } from '../../lib/api/projects'
 import { mcpWireAgentId, uiAgentId } from '../../lib/api/mappers'
 import { isMcpEligibleBot } from '../../lib/api/mcp'
-import { isQueuedItemCancellable, QueueDock, ReadOnlyDock, TodoStrip } from '../../features/chat/docks'
+import { isQueuedItemCancellable, isQueuedItemEditable, QueueDock, ReadOnlyDock, TodoStrip } from '../../features/chat/docks'
 import { PendingDecisions, type DecisionHandlers, type DecisionItem } from '../../features/chat/decisionCards'
 import { orderPending } from '../../features/chat/decisionRules'
 import { dockUi } from '../../features/chat/answerUi'
@@ -855,7 +855,10 @@ function ChatPageInner({ param, go }: PageProps) {
     if (creating) return
     setCreating(true)
     const permissionMode = o.permissionMode
-    openLiveSession({ deviceId, agentId: agent.id, ...(o.cwd ? { cwd: o.cwd } : {}), ...(o.noProject ? { noProject: true } : {}), ...(permissionMode ? { permissionMode, writes: permissionMode !== 'read' } : {}), ...(o.title ? { title: o.title } : {}) })
+    const targetAgentId = (agent.kind === 'super' || agent.kind === 'server-bot') && agent.hostAgentId
+      ? agent.hostAgentId
+      : agent.id
+    openLiveSession({ deviceId, agentId: targetAgentId, ...(o.cwd ? { cwd: o.cwd } : {}), ...(o.noProject ? { noProject: true } : {}), ...(permissionMode ? { permissionMode, writes: permissionMode !== 'read' } : {}), ...(o.title ? { title: o.title } : {}) })
       .then((s) => {
         setHydratedSessions((cur) => ({ ...cur, [s.id]: s }))
         void liveSessions.refresh(); setShowNavigation(false); goChatSession(s.id)
@@ -1233,21 +1236,31 @@ function ChatPageInner({ param, go }: PageProps) {
     if (selected?.id === id) go('chat', nextParam)
   }, [sessions, agents, archiving, liveOn, scheduleLiveArchive, toast, t, selected, go, tl])
   /** Native session fork: the device forks its engine session, the hub opens a new conversation bound to the fork. */
-  const forkSession = useCallback(async (target: Session, targetAgent: Agent | undefined, upToAt?: number) => {
+  const forkSession = useCallback(async (target: Session, targetAgent: Agent | undefined, upToAt?: number, upToSeq?: number) => {
     if (forkingRef.current) return
     if (targetAgent?.fork !== 'native') { toast(t('chat.fork.unsupported'), { tone: 'danger' }); return }
     if (!liveOn) { toast(t('chat.fork.liveOnly'), { tone: 'danger' }); return }
     forkingRef.current = true
     try {
       const safeUpToAt = typeof upToAt === 'number' && Number.isFinite(upToAt) && upToAt > 0 ? Math.trunc(upToAt) : undefined
-      const r = await hubClient.post<{ session: Session }>(`/api/v1/sessions/${encodeURIComponent(target.id)}/fork`, safeUpToAt !== undefined ? { upToAt: safeUpToAt } : {})
+      const safeUpToSeq = typeof upToSeq === 'number' && Number.isSafeInteger(upToSeq) && upToSeq > 0 ? upToSeq : undefined
+      const body = {
+        ...(safeUpToAt !== undefined ? { upToAt: safeUpToAt } : {}),
+        ...(safeUpToSeq !== undefined ? { upToSeq: safeUpToSeq } : {}),
+      }
+      const r = await hubClient.post<{ session: Session }>(`/api/v1/sessions/${encodeURIComponent(target.id)}/fork`, body)
       await liveSessions.refresh().catch(() => undefined)
       toast(t('chat.fork.done'))
       if (r?.session?.id) goChatSession(r.session.id)
     } catch (e) {
-      if (isApiError(e) && e.code === 'E_FORK_UNSUPPORTED') toast(t('chat.fork.unsupported'), { tone: 'danger' })
-      else if (isApiError(e)) toast(errText(t, e.code, e.details, e.message), { tone: 'danger' })
-      else toast(errText(t, 'E_NETWORK'), { tone: 'danger' })
+      const reason = isApiError(e) && e.details && typeof e.details === 'object' ? (e.details as { reason?: unknown }).reason : undefined
+      if (isApiError(e) && e.code === 'E_FORK_UNSUPPORTED' && reason !== 'historical_fork_unsupported' && reason !== 'fork_point_unresolved') {
+        toast(t('chat.fork.unsupported'), { tone: 'danger' })
+      } else if (isApiError(e)) {
+        toast(errText(t, e.code, e.details, e.message), { tone: 'danger' })
+      } else {
+        toast(errText(t, 'E_NETWORK'), { tone: 'danger' })
+      }
     } finally {
       forkingRef.current = false
     }
@@ -1973,8 +1986,8 @@ function ChatPageInner({ param, go }: PageProps) {
           onStopExternal={() => { stopSession(selected.id); setCreated((current) => current.map((s) => s.id === selected.id ? { ...s, state: 'idle' } : s)) }}
           onResult={(id, text, on) => { runs.markResult(selected.id, id, on); storeMarkResult(selected.id, { id, text }, on) }}
           onResizeInspector={panes.startInspectorDrag}
-          onForkMessage={(at) => {
-            if (selAgentRegistered) void forkSession(selected, selAgent, at)
+          onForkMessage={(at, seq) => {
+            if (selAgentRegistered) void forkSession(selected, selAgent, at, seq)
             else toast(t('chat.fork.unsupported'), { tone: 'danger' })
           }}
           onStatusChange={phone ? (state, workingMode) => setConvStatus((cur) => (cur?.sid === selected.id && cur.state === state && cur.workingMode === workingMode ? cur : { sid: selected.id, state, ...(workingMode ? { workingMode } : {}) })) : undefined}
@@ -2287,36 +2300,12 @@ function ChatPageInner({ param, go }: PageProps) {
         },
       ]
       if (targetAgent) {
-        items.push(
-          {
-            id: 'edit-bot',
-            label: t(proj ? 'botSettings.editKeeperBtn' : 'botSettings.editBtn'),
-            icon: <UserCog size={15} aria-hidden />,
-            onSelect: () => openBotSettings(targetAgent, 'general', proj ? { id: proj.id, name: proj.name } : null),
-          },
-          {
-            id: 'model-config',
-            label: t('chat.ctx.modelConfig'),
-            icon: <SlidersHorizontal size={15} aria-hidden />,
-            onSelect: () => openBotSettings(targetAgent, 'model', proj ? { id: proj.id, name: proj.name } : null),
-          },
-        )
-        if (liveOn) {
-          items.push(
-            {
-              id: 'executor-config',
-              label: t('botSettings.tab.executor'),
-              icon: <Cpu size={15} aria-hidden />,
-              onSelect: () => openBotSettings(targetAgent, 'executor', proj ? { id: proj.id, name: proj.name } : null),
-            },
-            {
-              id: 'manage-mcp',
-              label: t('chat.ctx.manageMcp'),
-              icon: <Plug size={15} aria-hidden />,
-              onSelect: () => openBotSettings(targetAgent, 'mcp', proj ? { id: proj.id, name: proj.name } : null),
-            },
-          )
-        }
+        items.push({
+          id: 'bot-config',
+          label: t(isChiefItem ? 'botSettings.configChiefBtn' : proj ? 'botSettings.configKeeperBtn' : 'botSettings.configBtn'),
+          icon: <SlidersHorizontal size={15} aria-hidden />,
+          onSelect: () => openBotSettings(targetAgent, 'general', proj ? { id: proj.id, name: proj.name } : null),
+        })
       }
       if (proj) {
         items.push(
@@ -3816,43 +3805,19 @@ export const SessionList = memo(function SessionList({
         },
       ]
       if (onEditBot) {
-        items.push(
-          {
-            id: 'edit-bot',
-            label: t('botSettings.editBtn'),
-            icon: <UserCog size={13} aria-hidden />,
-            onSelect: () => onEditBot(agent, 'general'),
+        items.push({
+          id: 'bot-config',
+          label: t(isChief ? 'botSettings.configChiefBtn' : 'botSettings.configBtn'),
+          icon: <SlidersHorizontal size={13} aria-hidden />,
+          onSelect: () => {
+            if (isChief && awaitingModel && onConfigureChiefModel) onConfigureChiefModel()
+            else onEditBot(agent, 'general')
           },
-          {
-            id: 'model-config',
-            label: t('chat.ctx.modelConfig'),
-            icon: <SlidersHorizontal size={13} aria-hidden />,
-            onSelect: () => {
-              if (isChief && awaitingModel && onConfigureChiefModel) onConfigureChiefModel()
-              else onEditBot(agent, 'model')
-            },
-          },
-        )
-        if (liveOn) {
-          items.push(
-            {
-              id: 'executor-config',
-              label: t('botSettings.tab.executor'),
-              icon: <Cpu size={13} aria-hidden />,
-              onSelect: () => onEditBot(agent, 'executor'),
-            },
-            {
-              id: 'manage-mcp',
-              label: t('chat.ctx.manageMcp'),
-              icon: <Plug size={13} aria-hidden />,
-              onSelect: () => onEditBot(agent, 'mcp'),
-            },
-          )
-        }
+        })
       } else {
         items.push({
-          id: 'model-config',
-          label: t('chat.ctx.modelConfig'),
+          id: 'bot-config',
+          label: t(isChief ? 'botSettings.configChiefBtn' : 'botSettings.configBtn'),
           icon: <SlidersHorizontal size={13} aria-hidden />,
           onSelect: () => {
             if (isChief && awaitingModel && onConfigureChiefModel) onConfigureChiefModel()
@@ -3860,14 +3825,6 @@ export const SessionList = memo(function SessionList({
             else onPickAgent(agent)
           },
         })
-        if (onOpenMcp) {
-          items.push({
-            id: 'manage-mcp',
-            label: t('chat.ctx.manageMcp'),
-            icon: <Server size={13} aria-hidden />,
-            onSelect: () => onOpenMcp(),
-          })
-        }
       }
       items.push({
         id: 'bot-info',
@@ -4034,34 +3991,12 @@ export const SessionList = memo(function SessionList({
         items.push(
           { kind: 'separator' },
           {
-            id: 'edit-bot',
-            label: t('botSettings.editKeeperBtn'),
-            icon: <UserCog size={13} aria-hidden />,
+            id: 'bot-config',
+            label: t('botSettings.configKeeperBtn'),
+            icon: <SlidersHorizontal size={13} aria-hidden />,
             onSelect: () => onEditBot(keeperEditAgent, 'general', { id: project.id, name: project.name }),
           },
-          {
-            id: 'model-config',
-            label: t('chat.ctx.modelConfig'),
-            icon: <SlidersHorizontal size={13} aria-hidden />,
-            onSelect: () => onEditBot(keeperEditAgent, 'model', { id: project.id, name: project.name }),
-          },
         )
-        if (liveOn) {
-          items.push(
-            {
-              id: 'executor-config',
-              label: t('botSettings.tab.executor'),
-              icon: <Cpu size={13} aria-hidden />,
-              onSelect: () => onEditBot(keeperEditAgent, 'executor', { id: project.id, name: project.name }),
-            },
-            {
-              id: 'manage-mcp',
-              label: t('chat.ctx.manageMcp'),
-              icon: <Plug size={13} aria-hidden />,
-              onSelect: () => onEditBot(keeperEditAgent, 'mcp', { id: project.id, name: project.name }),
-            },
-          )
-        }
       }
       items.push(
         { kind: 'separator' },
@@ -4086,14 +4021,6 @@ export const SessionList = memo(function SessionList({
         icon: <UserRound size={13} aria-hidden />,
         onSelect: () => (onOpenKeeperInfo ? onOpenKeeperInfo(entry) : openKeeperRow()),
       })
-      if (!onEditBot && onOpenMcp) {
-        items.push({
-          id: 'manage-mcp',
-          label: t('chat.ctx.manageMcp'),
-          icon: <Server size={13} aria-hidden />,
-          onSelect: () => onOpenMcp(),
-        })
-      }
       if (isRunningKeeper && sessionId && onStopBotSession) {
         items.push(
           { kind: 'separator' },
@@ -5723,7 +5650,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   onUnarchive?: () => void
   /** switch the session's working directory in place (PATCH /sessions/:id) */ onCwd: (cwd: string) => void
   onRename: (title: string) => void; onSessionsChanged: () => void
-  onStopExternal: () => void; onResult: (id: string, text: string, on: boolean) => void; onForkMessage: (at?: number) => void; onArchive: () => void; go: PageProps['go']
+  onStopExternal: () => void; onResult: (id: string, text: string, on: boolean) => void; onForkMessage: (at?: number, seq?: number) => void; onArchive: () => void; go: PageProps['go']
   /** Drag handle for the right inspector width (kept on the desktop panes). */
   onResizeInspector?: (e: React.PointerEvent<HTMLDivElement>) => void
   /** Report live turn/decision state up to mobile navigation chrome. */
@@ -6002,9 +5929,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   const queue = liveOn
     ? (ls.queue?.items ?? []).map((item) => {
         const origin = item.origin
-        const cancellable = item.cancellable !== undefined
-          ? item.cancellable
-          : (origin === undefined || origin.kind === 'user')
+        const cancellable = item.cancellable !== undefined ? item.cancellable : true
         return {
           id: item.inputId,
           text: item.preview?.trim() || '…',
@@ -6348,7 +6273,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   }, [liveOn, ls, onSessionsChanged, t, toast])
   const editQueuedItem = (id: string, text: string) => {
     const target = queue.find((x) => x.id === id)
-    if (target && !isQueuedItemCancellable(target)) return
+    if (target && !isQueuedItemEditable(target)) return
     const trimmed = text.trim()
     if (!trimmed) return
     if (liveOn) {
@@ -6841,7 +6766,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
               <OrcaDockedTaskList nodes={viewNodes} running={running} />
             </>
           ) : null}
-          <QueueDock items={queue} canSteer={running} supportsDirectSteer={cli && (!liveOn || supportsLiveSteer)}
+          <QueueDock items={queue} canSteer={!isArchived && !showOfflineDock && !showChiefModelDock} busy={running} supportsDirectSteer={cli && (!liveOn || supportsLiveSteer)}
             onEdit={editQueuedItem}
             onRemove={removeQueuedItem}
             onSteer={steerQueuedItem} />
@@ -6876,7 +6801,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
           )}
           <OrcaBackgroundTasksStrip tasks={liveBackgroundTasks} monitoring={isMonitoring} waiting={isWaitingBgTasks} onStopTask={liveOn ? stopBgTask : undefined} onStopAll={stop} onEndWait={isWaitingBgTasks ? endBgWait : undefined} />
           <OrcaDockedTaskList nodes={viewNodes} running={running} />
-          <QueueDock items={queue} canSteer={foregroundBusy} supportsDirectSteer={cli && (!liveOn || supportsLiveSteer)}
+          <QueueDock items={queue} canSteer={!isArchived && !showOfflineDock && !showChiefModelDock} busy={foregroundBusy} supportsDirectSteer={cli && (!liveOn || supportsLiveSteer)}
             onEdit={editQueuedItem}
             onRemove={removeQueuedItem}
             onSteer={steerQueuedItem} />

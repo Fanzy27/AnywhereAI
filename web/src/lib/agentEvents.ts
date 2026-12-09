@@ -73,7 +73,7 @@ export type TNode =
   | { k: 'user'; id: string; text: string; from: 'you' | 'chief' | 'project_bot'; attachments?: UserAttachment[]; at: number }
   /** A hub/runtime injection (wake batch, agent message, sub-agent settlement) — activity, not the human's own words. */
   | { k: 'hub'; id: string; text: string; source?: string; at: number; turn: number }
-  | { k: 'assistant'; id: string; text: string; streaming: boolean; stopped?: boolean; at: number; agentId?: string; result?: boolean; card?: ChatMsg['card']; executedOn?: ChatMsg['executedOn']; turn: number }
+  | { k: 'assistant'; id: string; text: string; streaming: boolean; stopped?: boolean; at: number; seq?: number; agentId?: string; result?: boolean; card?: ChatMsg['card']; executedOn?: ChatMsg['executedOn']; turn: number }
   | { k: 'thought'; id: string; text: string; streaming: boolean; at: number; endAt?: number; turn: number }
   | { k: 'tool'; id: string; name: string; kind: ToolKind; title?: string; server?: string; rawTool?: string; input?: unknown; status: 'running' | 'done' | 'failed' | 'stopped'; output?: string; outputTruncated?: boolean; outputBytes?: number; diff?: DiffFile[]; exitCode?: number; locations?: { path: string; line?: number }[]; at: number; endAt?: number; turn: number; /** args are still streaming (string, may be invalid JSON) */ inputPartial?: boolean }
   | { k: 'plan'; id: string; entries: PlanEntry[]; turn: number }
@@ -120,6 +120,8 @@ export type ToolNode = Extract<TNode, { k: 'tool' }>
 export interface TurnMeta {
   startedAt: number
   endedAt?: number
+  /** Durable event seq of this turn's root `turn_ended` event (exact cut point for message-level fork). */
+  endedSeq?: number
   reason?: 'done' | 'cancelled' | 'error' | 'overflow'
   tokens?: number
   /** Foreground yielded while waiting on live background tasks (monitor / shell / workflow / subagent). */
@@ -168,6 +170,17 @@ export const isProcessNode = (n: TNode): n is Extract<TNode, { k: 'thought' | 't
  * `approval/policy`, `sandbox/mode`, `step/start`, `agent/inbox/spliced`; ACP session updates we do not map).
  */
 export const QUIET_RUNTIME_NOTICE_CODES: ReadonlySet<string> = new Set(['E_DSH_UNKNOWN_EVENT', 'E_ACP_UNKNOWN_UPDATE'])
+
+const PRE_TURN_CONTEXT_RE = /^\s*\[Anywhere Pre-Turn Context\]\r?\n[\s\S]*?\r?\n\[\/Anywhere Pre-Turn Context\](?:\r?\n)*/
+
+/** Strip any Hub pre-turn context envelope prefix so user chat bubbles always show clean user text. */
+export function stripPreTurnContext(text: string): string {
+  let out = text
+  while (PRE_TURN_CONTEXT_RE.test(out)) {
+    out = out.replace(PRE_TURN_CONTEXT_RE, '')
+  }
+  return out
+}
 
 /** True when an assistant message is an intentional silent-absorption marker (`[NO_REPLY]` / `[PASS]`). */
 export function isSilentNoReplyText(text: string): boolean {
@@ -425,7 +438,7 @@ class FlatFolder {
       : this.getIdx('assistant', nativeId) === undefined
         ? nativeId
         : `${nativeId}#a${at}#${this.nodes.length}`
-    const idx = this.put({ k: 'assistant', id, text: '', streaming: true, at, turn: turnNo })
+    const idx = this.put({ k: 'assistant', id, text: '', streaming: true, at, ...(seq !== undefined ? { seq } : {}), turn: turnNo })
     this.textNodes.set(key, idx)
     this.nativeAssistants.set(nativeId, idx)
     this.activeAssistants.add(idx)
@@ -459,18 +472,19 @@ class FlatFolder {
         break
       }
       case 'user': {
+        const cleanText = stripPreTurnContext(ev.text)
         const fromChief = ev.from === 'chief' || ev.origin?.source === 'chief'
         const fromProjectBot = ev.from === 'project_bot' || ev.origin?.source === 'project_bot'
         if (ev.origin?.kind === 'automation' && !fromChief && !fromProjectBot) {
-          this.put({ k: 'hub', id: ev.id, text: ev.text, ...(ev.origin.source ? { source: ev.origin.source } : {}), at: ev.at, turn: this.turnOpen ? this.turn : 0 })
+          this.put({ k: 'hub', id: ev.id, text: cleanText, ...(ev.origin.source ? { source: ev.origin.source } : {}), at: ev.at, turn: this.turnOpen ? this.turn : 0 })
         } else {
-          this.put({ k: 'user', id: ev.id, text: ev.text, from: fromChief ? 'chief' : fromProjectBot ? 'project_bot' : 'you', attachments: ev.attachments, at: ev.at })
+          this.put({ k: 'user', id: ev.id, text: cleanText, from: fromChief ? 'chief' : fromProjectBot ? 'project_bot' : 'you', attachments: ev.attachments, at: ev.at })
         }
         break
       }
       case 'message':
         if (ev.role === 'user') {
-          this.put({ k: 'user', id: ev.id, text: ev.text, from: ev.from ?? 'you', at: ev.at })
+          this.put({ k: 'user', id: ev.id, text: stripPreTurnContext(ev.text), from: ev.from ?? 'you', at: ev.at })
         } else {
           // A standalone hub/receipt `message` arriving after a completed turn must get its own turn slot so it
           // never merges into and hides the previous user turn's real answer via `autoFoldBotTurn` + `finalAnswerIds`.
@@ -478,7 +492,7 @@ class FlatFolder {
             ? this.nextFreeTurn()
             : this.turn
           if (msgTurn > this.maxTurn) this.maxTurn = msgTurn
-          this.put({ k: 'assistant', id: ev.id, text: ev.text, streaming: false, at: ev.at, agentId: ev.agentId, result: ev.result, card: ev.card, executedOn: ev.executedOn, turn: msgTurn })
+          this.put({ k: 'assistant', id: ev.id, text: ev.text, streaming: false, at: ev.at, ...(ev.seq !== undefined ? { seq: ev.seq } : {}), agentId: ev.agentId, result: ev.result, card: ev.card, executedOn: ev.executedOn, turn: msgTurn })
         }
         break
       case 'turn.start':
@@ -544,6 +558,7 @@ class FlatFolder {
         this.turns[target] = {
           ...prev,
           endedAt: ev.at,
+          ...(ev.seq !== undefined ? { endedSeq: ev.seq } : {}),
           reason: ev.reason,
           monitoring: false,
           activeSince: undefined,
@@ -584,7 +599,7 @@ class FlatFolder {
         this.resumeForegroundWork(tNo, ev.at)
         const idx = this.assistantIdxFor(ev.id, tNo, ev.at, ev.seq)
         const cur = this.nodes[idx] as Extract<TNode, { k: 'assistant' }>
-        this.nodes[idx] = { ...cur, text: cur.text + ev.text }
+        this.nodes[idx] = { ...cur, text: cur.text + ev.text, ...(ev.seq !== undefined ? { seq: ev.seq } : {}) }
         break
       }
       case 'text.end': {

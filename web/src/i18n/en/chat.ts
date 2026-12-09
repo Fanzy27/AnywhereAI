@@ -256,6 +256,8 @@ export default {
   "cx.queue.label": "Queued messages ({n})",
   "cx.queue.noSteer": "Can't steer right now",
   "cx.queue.remove": "Remove",
+  "cx.queue.sendNow": "Send now",
+  "cx.queue.sendNowHint": "Send this queued message now",
   "cx.queue.short": "Queue",
   "cx.queue.steer": "Send now",
   "cx.queue.steerLabel": "Steer",

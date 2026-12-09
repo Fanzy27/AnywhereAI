@@ -8,7 +8,7 @@
  *    collapsible governance + direct `config.md` link, and Archive Project with ConfirmDialog.
  */
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import { ChevronDown, ChevronRight, FileText, Folder, FolderOpen, Plug, RefreshCw, Shield, Sparkles } from 'lucide-react'
+import { ChevronDown, ChevronRight, FileText, Folder, FolderOpen, RefreshCw } from 'lucide-react'
 import type {
   Agent,
   ProjectAutonomyMode,
@@ -45,10 +45,18 @@ import { docSync } from '../live/docSync'
 import { errText, isUnsupportedRouteError } from '../live/errors'
 import { getMcpStore, useBotMcpBindings, useMcpServers } from '../mcp/mcpStore'
 import { BotMcpBindingPicker } from '../../components/mcp/BotMcpBindingPicker'
+import { switchBotExecutor } from '../../lib/api/botExecutors'
+import {
+  buildEqualExecutorGroups,
+  pickDefaultExecutorSelection,
+  resolveExecutorSelection,
+  type ExecutorSelection,
+} from '../bots/botExecutorPickerModel'
+import { BotExecutorLinePicker } from '../bots/BotExecutorLinePicker'
+import { CompactBotAvatarField } from '../bots/CompactBotAvatarField'
 import { sessionTitle } from './sessionTitle'
 import {
   AutoGrowTextarea,
-  BotAvatarPicker,
   Button,
   ConfirmDialog,
   Overlay,
@@ -144,6 +152,9 @@ export function ProjectModal({
   const [customOpen, setCustomOpen] = useState(false)
   const [modelOverrideOpen, setModelOverrideOpen] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [keeperExecExpanded, setKeeperExecExpanded] = useState(false)
+  const [keeperExecSelection, setKeeperExecSelection] = useState<ExecutorSelection>({ deviceId: '', agentKey: null })
+  const [keeperExecTouched, setKeeperExecTouched] = useState(false)
   const [autonomyMode, setAutonomyMode] = useState<ProjectAutonomyMode>('auto_low_risk')
   const [defaultPermission, setDefaultPermission] = useState<ProjectPermission>('full')
   const [defaultModeId, setDefaultModeId] = useState('')
@@ -198,6 +209,8 @@ export function ProjectModal({
     setCustomOpen(false)
     setModelOverrideOpen(false)
     setAdvancedOpen(false)
+    setKeeperExecExpanded(false)
+    setKeeperExecTouched(false)
     setSelectedMcpIds([])
     setMcpOpen(false)
 
@@ -467,9 +480,30 @@ export function ProjectModal({
     ? (selectedExecAgent.id.startsWith(deviceId + ':') ? selectedExecAgent.id.slice(deviceId.length + 1) : selectedExecAgent.id)
     : null
 
+  // Equal-footed Device + Agent options for the Project Keeper Bot itself (any paired device, any available Agent).
+  const keeperExecModel = useMemo(
+    () => buildEqualExecutorGroups({
+      devices: devices.raw,
+      agents: agents.data,
+      projectDeviceId: deviceId || null,
+    }),
+    [devices.raw, agents.data, deviceId],
+  )
+  const effectiveKeeperExecSelection = useMemo<ExecutorSelection>(() => {
+    if (keeperExecTouched && keeperExecSelection.deviceId && keeperExecModel.devices.some((d) => d.deviceId === keeperExecSelection.deviceId)) {
+      return keeperExecSelection
+    }
+    return pickDefaultExecutorSelection(keeperExecModel)
+  }, [keeperExecTouched, keeperExecSelection, keeperExecModel])
+  const selectedKeeperExec = useMemo(
+    () => resolveExecutorSelection(keeperExecModel, effectiveKeeperExecSelection),
+    [keeperExecModel, effectiveKeeperExecSelection],
+  )
+  const keeperExecMissing = mode === 'create' && enableBot && keeperExecModel.devices.length > 0 && !selectedKeeperExec.isValidForCreate
+
   const submit = async (e: FormEvent) => {
     e.preventDefault()
-    if (busy) return
+    if (busy || keeperExecMissing) return
     const cleanName = name.trim()
     const cleanRoot = rootPath.trim()
     if (!deviceId || !cleanRoot || !cleanName) return
@@ -507,6 +541,33 @@ export function ProjectModal({
         }
         if (res.project.botAgentId) {
           saveBotAvatar({ id: res.project.botAgentId, name: botName.trim() || cleanName }, avatar)
+          // If the user selected a non-default device or non-DSH Agent for the Project Keeper, rebind it immediately.
+          const picked = selectedKeeperExec.agent
+          const needsRebind = Boolean(
+            picked
+            && (
+              picked.executorKind !== 'dsh-builtin'
+              || (res.project.botDeviceId && picked.deviceId !== res.project.botDeviceId)
+            ),
+          )
+          if (needsRebind && picked) {
+            try {
+              await switchBotExecutor(res.project.botAgentId, {
+                executionMode: picked.executionMode,
+                executorKind: picked.executorKind,
+                targetDeviceId: picked.deviceId,
+                targetAgentId: picked.agentId,
+                reason: 'create_project_keeper_executor',
+              })
+            } catch (switchErr) {
+              toast(
+                isApiError(switchErr)
+                  ? errText(t, switchErr.code, switchErr.details, switchErr.message)
+                  : errText(t, 'E_NETWORK'),
+                { tone: 'danger' },
+              )
+            }
+          }
           if (selectedMcpIds.length > 0) {
             let bindFailed = 0
             for (const sid of selectedMcpIds) {
@@ -675,14 +736,6 @@ export function ProjectModal({
     ? t('projects.modal.followDefaultWith', { value: modelDisplay.inheritedEffortLabel })
     : t('projects.modal.followDefault')
 
-  const createSummaryText = !enableBot
-    ? t('projects.modal.summaryPlain')
-    : docMode === 'none'
-      ? t('projects.modal.summaryKeeperNoDoc', { bot: resolvedBotDisplayName })
-      : docMode === 'existing'
-        ? t('projects.modal.summaryKeeperExisting', { bot: resolvedBotDisplayName, doc: `${(docPath || docDefault.matchedPath || `projects/${effectiveSlug}/index`)}.md` })
-        : t('projects.modal.summaryKeeperTemplate', { bot: resolvedBotDisplayName })
-
   const agentAndModelSection = deviceId ? (
     <div className="prj-modal-section">
       <div className="prj-modal-row-head">
@@ -848,40 +901,22 @@ export function ProjectModal({
     </div>
   ) : null
 
-  const keeperAndDocSection = (
-    <div className="prj-bot-box">
-      <div className="prj-bot-toggle-head">
-        <div>
-          <div className="prj-bot-toggle-title">{t('projects.modal.enableBot')}</div>
-          <div className="prj-bot-toggle-sub">{t('projects.modal.enableBotSub')}</div>
-        </div>
-        <Switch
-          checked={enableBot}
-          onChange={(v) => setEnableBot(v)}
-          label={t('projects.modal.enableBot')}
-        />
-      </div>
-
+  const keeperDocAndMcpFields = (
+    <>
       {enableBot ? (
-        <div className="prj-bot-body">
-          <div className="prj-modal-field">
-            <label className="field-label" htmlFor="prj-bot-name">{t('projects.modal.botName')}</label>
-            <input
-              id="prj-bot-name"
-              className="input"
-              value={botName}
-              maxLength={80}
-              disabled={busy}
-              onChange={(e) => { setBotName(e.target.value); setBotNameTouched(true) }}
-            />
-          </div>
+        <div className="prj-flat-group">
+          <CompactBotAvatarField
+            id="prj-bot-name"
+            label={t('projects.modal.botName')}
+            name={botName}
+            onNameChange={(next) => { setBotName(next); setBotNameTouched(true) }}
+            placeholder={name.trim() ? `${name.trim()} ${t('projects.modal.keeperSuffix')}` : t('projects.modal.botName')}
+            avatar={avatar}
+            onAvatarChange={(next) => { setAvatar(next); setAvatarTouched(true) }}
+            disabled={busy}
+            maxLength={80}
+          />
 
-          <div className="prj-modal-field">
-            <span className="field-label">{t('chat.bot.avatar')}</span>
-            <BotAvatarPicker value={avatar} disabled={busy} onChange={(next) => { setAvatar(next); setAvatarTouched(true) }} />
-          </div>
-
-          {/* 3-State Project Doc Selector */}
           <div className="prj-doc-selector">
             <label className="field-label">{t('projects.modal.docLabel')}</label>
             <div className="prj-doc-tabs" role="radiogroup" aria-label={t('projects.modal.docLabel')}>
@@ -928,208 +963,152 @@ export function ProjectModal({
                   options={vaultProjectDocs.map((p) => ({ value: p, label: `${p}.md` }))}
                   onChange={setDocPath}
                 />
-                <span className="prj-doc-badge is-ok">{t('projects.modal.docExistingHint')}</span>
               </div>
             )}
 
             {docMode === 'create_template' && (
               <div className="prj-doc-detail">
                 <span className="prj-mono">{(docPath || `projects/${effectiveSlug}/index`)}.md</span>
-                <span className="prj-doc-badge is-agent">{t('projects.modal.docTemplateHint')}</span>
-              </div>
-            )}
-
-            {docMode === 'none' && (
-              <div className="card card-dashed prj-doc-unbound-warn">
-                {t('projects.modal.docNoneWarning', { slug: effectiveSlug })}
               </div>
             )}
           </div>
 
           {(existingBotId ? mcpServers.length > 0 : mcpServers.some((s) => s.enabled)) && (
-            <div className="settings-collapse">
-              <button
-                type="button"
-                className="settings-collapse-head"
-                aria-expanded={mcpOpen}
-                onClick={() => setMcpOpen((v) => !v)}
-              >
-                <Plug size={15} aria-hidden />
-                <span className="grow stack gap-1">
-                  <span className="row gap-2">
-                    <strong>{t('mcp.botPicker.title')}</strong>
-                    {(existingBotId
+            <div className="prj-modal-field">
+              <div className="row between gap-2">
+                <label className="field-label">{t('mcp.botPicker.title')}</label>
+                {(existingBotId
+                  ? liveBotMcp.bindings.filter((b) => b.enabled).length
+                  : selectedMcpIds.length) > 0 && (
+                  <Pill tone="accent">
+                    {existingBotId
                       ? liveBotMcp.bindings.filter((b) => b.enabled).length
-                      : selectedMcpIds.length) > 0 && (
-                      <Pill tone="accent">
-                        {t('mcp.botPicker.selectedCount', {
-                          n: existingBotId
-                            ? liveBotMcp.bindings.filter((b) => b.enabled).length
-                            : selectedMcpIds.length,
-                        })}
-                      </Pill>
-                    )}
-                  </span>
-                  <span className="settings-hint">{t('mcp.botPicker.sub')}</span>
-                </span>
-                <ChevronDown size={16} aria-hidden className={cx('settings-chev', mcpOpen && 'is-open')} />
-              </button>
-              {mcpOpen && (
-                <div className="settings-collapse-body">
-                  {existingBotId ? (
-                    <BotMcpBindingPicker mode="live" agentId={existingBotId} />
-                  ) : (
-                    <BotMcpBindingPicker
-                      mode="draft"
-                      selectedServerIds={selectedMcpIds}
-                      disabled={busy}
-                      onChange={setSelectedMcpIds}
-                    />
-                  )}
-                </div>
+                      : selectedMcpIds.length}
+                  </Pill>
+                )}
+              </div>
+              {existingBotId ? (
+                <BotMcpBindingPicker mode="live" agentId={existingBotId} />
+              ) : (
+                <BotMcpBindingPicker
+                  mode="draft"
+                  selectedServerIds={selectedMcpIds}
+                  disabled={busy}
+                  onChange={setSelectedMcpIds}
+                />
               )}
             </div>
           )}
-
-          <div className="prj-bot-shield-foot">
-            <Shield size={13} strokeWidth={1.75} aria-hidden />
-            <span>
-              {docMode === 'none'
-                ? t('projects.modal.shieldUnbound', { device: deviceName, autonomy: t(`projects.autonomy.${autonomyMode}`) })
-                : t('projects.modal.shieldBound', { device: deviceName, doc: effectiveDocPath ?? `projects/${effectiveSlug}/index`, autonomy: t(`projects.autonomy.${autonomyMode}`) })}
-            </span>
-          </div>
         </div>
       ) : (
-        <div className="prj-plain-note">
-          <p>{t('projects.modal.plainDesc')}</p>
-          {plainDocOptions.length > 0 && (
-            <div className="prj-modal-field">
-              <label className="field-label" htmlFor="prj-plain-doc">{t('projects.modal.plainDocOptional')}</label>
-              <SelectField
-                id="prj-plain-doc"
-                mono
-                value={plainDocValue}
-                disabled={busy}
-                ariaLabel={t('projects.modal.plainDocOptional')}
-                sheetTitle={t('projects.modal.plainDocOptional')}
-                options={[
-                  { value: '', label: t('projects.modal.docNone') },
-                  ...plainDocOptions.map((p) => ({ value: p, label: `${p}.md` })),
-                ]}
-                onChange={(v) => {
-                  if (v) { setDocMode('existing'); setDocPath(v); setDocModeTouched(true) }
-                  else { setDocMode('none'); setDocPath(''); setDocModeTouched(true) }
-                }}
-              />
-            </div>
-          )}
-        </div>
+        plainDocOptions.length > 0 && (
+          <div className="prj-modal-field">
+            <label className="field-label" htmlFor="prj-plain-doc">{t('projects.modal.plainDocOptional')}</label>
+            <SelectField
+              id="prj-plain-doc"
+              mono
+              value={plainDocValue}
+              disabled={busy}
+              ariaLabel={t('projects.modal.plainDocOptional')}
+              sheetTitle={t('projects.modal.plainDocOptional')}
+              options={[
+                { value: '', label: t('projects.modal.docNone') },
+                ...plainDocOptions.map((p) => ({ value: p, label: `${p}.md` })),
+              ]}
+              onChange={(v) => {
+                if (v) { setDocMode('existing'); setDocPath(v); setDocModeTouched(true) }
+                else { setDocMode('none'); setDocPath(''); setDocModeTouched(true) }
+              }}
+            />
+          </div>
+        )
       )}
-    </div>
+    </>
   )
 
-  const advancedGovernanceSection = (
-    <div className="prj-adv-wrap">
-      <button
-        type="button"
-        className="prj-adv-toggle"
-        aria-expanded={advancedOpen}
-        onClick={() => setAdvancedOpen((v) => !v)}
-      >
-        {advancedOpen ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
-        <span>{t('projects.modal.advancedTitle')}</span>
-      </button>
-      {advancedOpen && (
-        <div className="prj-adv-body">
-          <div className="prj-adv-row">
-            <div>
-              <div className="prj-adv-label">{t('projects.modal.autonomyTitle')}</div>
-              <div className="prj-adv-sub">{t('projects.modal.autonomySub')}</div>
-            </div>
-            <div className="prj-seg" role="radiogroup" aria-label={t('projects.modal.autonomyTitle')}>
-              {(['auto_low_risk', 'ask_all'] as const).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  role="radio"
-                  aria-checked={autonomyMode === m}
-                  className={cx('prj-seg-btn', autonomyMode === m && 'is-active')}
-                  onClick={() => setAutonomyMode(m)}
-                >
-                  {t(`projects.autonomy.${m}`)}
-                </button>
-              ))}
-            </div>
-          </div>
+  const governanceFields = (
+    <div className="prj-flat-group">
+      <div className="prj-adv-row">
+        <span className="field-label">{t('projects.modal.autonomyTitle')}</span>
+        <div className="prj-seg" role="radiogroup" aria-label={t('projects.modal.autonomyTitle')}>
+          {(['auto_low_risk', 'ask_all'] as const).map((m) => (
+            <button
+              key={m}
+              type="button"
+              role="radio"
+              aria-checked={autonomyMode === m}
+              className={cx('prj-seg-btn', autonomyMode === m && 'is-active')}
+              onClick={() => setAutonomyMode(m)}
+            >
+              {t(`projects.autonomy.${m}`)}
+            </button>
+          ))}
+        </div>
+      </div>
 
-          <div className="prj-modal-field">
-            <label className="field-label" htmlFor="prj-perm">{t('projects.modal.defaultPerm')}</label>
-            {nativeModes.length > 0 ? (
-              <SelectField
-                id="prj-perm"
-                value={effectiveDefaultModeId}
-                disabled={busy}
-                ariaLabel={t('projects.modal.defaultPerm')}
-                sheetTitle={t('projects.modal.defaultPerm')}
-                options={nativeModes.map((m) => ({
-                  value: m.id,
-                  label: resolveModeLabel(m, t),
-                  meta: m.id,
-                  hint: resolveModeDesc(m, t),
-                }))}
-                onChange={handleSelectNativeMode}
-              />
-            ) : (
-              <SelectField
-                id="prj-perm"
-                value={defaultPermission}
-                disabled={busy}
-                ariaLabel={t('projects.modal.defaultPerm')}
-                sheetTitle={t('projects.modal.defaultPerm')}
-                options={(['full', 'write', 'read'] as const).map((perm) => ({
-                  value: perm,
-                  label: permissionLabel(permissionView({ engine: selectedEngine, tier: perm }), t),
-                }))}
-                onChange={(v) => { setDefaultPermission(v as ProjectPermission); setDefaultModeId('') }}
-              />
-            )}
-            {defaultPermission === 'full' && <p className="prj-adv-sub" role="note">{t('cx.perm.full.hint')}</p>}
-          </div>
+      <div className="prj-modal-field">
+        <label className="field-label" htmlFor="prj-perm">{t('projects.modal.defaultPerm')}</label>
+        {nativeModes.length > 0 ? (
+          <SelectField
+            id="prj-perm"
+            value={effectiveDefaultModeId}
+            disabled={busy}
+            ariaLabel={t('projects.modal.defaultPerm')}
+            sheetTitle={t('projects.modal.defaultPerm')}
+            options={nativeModes.map((m) => ({
+              value: m.id,
+              label: resolveModeLabel(m, t),
+              meta: m.id,
+              hint: resolveModeDesc(m, t),
+            }))}
+            onChange={handleSelectNativeMode}
+          />
+        ) : (
+          <SelectField
+            id="prj-perm"
+            value={defaultPermission}
+            disabled={busy}
+            ariaLabel={t('projects.modal.defaultPerm')}
+            sheetTitle={t('projects.modal.defaultPerm')}
+            options={(['full', 'write', 'read'] as const).map((perm) => ({
+              value: perm,
+              label: permissionLabel(permissionView({ engine: selectedEngine, tier: perm }), t),
+            }))}
+            onChange={(v) => { setDefaultPermission(v as ProjectPermission); setDefaultModeId('') }}
+          />
+        )}
+      </div>
 
-          <div className="prj-modal-field">
-            <label className="field-label" htmlFor="prj-routing-hint">{t('projects.modal.routingHint')}</label>
-            <AutoGrowTextarea
-              id="prj-routing-hint"
-              className="textarea"
-              minRows={2}
-              maxLength={1000}
+      <div className="prj-modal-field">
+        <label className="field-label" htmlFor="prj-routing-hint">{t('projects.modal.routingHint')}</label>
+        <AutoGrowTextarea
+          id="prj-routing-hint"
+          className="textarea"
+          minRows={2}
+          maxLength={1000}
+          disabled={busy}
+          placeholder={t('projects.modal.routingHintPh')}
+          value={routingHint}
+          onChange={(e) => setRoutingHint(e.target.value)}
+        />
+      </div>
+
+      {mode === 'edit' && project && (
+        <div className="prj-doc-detail">
+          <FileText size={13} aria-hidden />
+          <span className="prj-mono grow">
+            {(project.configDocPath || projectConfigDocPath(project.docPath, project.slug))}.md
+          </span>
+          {onOpenDoc && (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
               disabled={busy}
-              placeholder={t('projects.modal.routingHintPh')}
-              value={routingHint}
-              onChange={(e) => setRoutingHint(e.target.value)}
-            />
-            <p className="prj-adv-sub">{t('projects.modal.routingHintPriority')}</p>
-          </div>
-
-          {mode === 'edit' && project && (
-            <div className="prj-doc-detail">
-              <FileText size={13} aria-hidden />
-              <span className="prj-mono grow">
-                {(project.configDocPath || projectConfigDocPath(project.docPath, project.slug))}.md
-              </span>
-              {onOpenDoc && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  disabled={busy}
-                  onClick={() => onOpenDoc(project.configDocPath || projectConfigDocPath(project.docPath, project.slug))}
-                >
-                  {t('projects.modal.openConfigDoc')}
-                </Button>
-              )}
-            </div>
+              onClick={() => onOpenDoc(project.configDocPath || projectConfigDocPath(project.docPath, project.slug))}
+            >
+              {t('projects.modal.openConfigDoc')}
+            </Button>
           )}
         </div>
       )}
@@ -1142,13 +1121,13 @@ export function ProjectModal({
         open={open}
         onClose={() => !busy && onClose()}
         title={mode === 'create' ? t('projects.modal.createTitle') : t('projects.modal.editTitle')}
-        wide
+        wide={mode === 'edit'}
       >
         <form className="prj-modal-form" onSubmit={(e) => void submit(e)}>
-          {/* Device + Working Directory */}
+          {/* 1. Directory */}
           <div className="prj-modal-section">
             <div className="prj-modal-row-head">
-              <label className="field-label">{t('projects.modal.step1')}</label>
+              <label className="field-label">{t('projects.modal.dirLabel')}</label>
               {mode === 'create' ? (
                 <div className="prj-seg" role="tablist" aria-label={t('projects.modal.deviceLabel')}>
                   {eligibleDevices.map((d) => (
@@ -1168,28 +1147,6 @@ export function ProjectModal({
                 <span className="prj-modal-readonly-pill">{deviceName}</span>
               )}
             </div>
-
-            {mode === 'create' && quickPaths.length > 0 && (
-              <div className="prj-path-picks">
-                {quickPaths.map((p) => {
-                  const selected = sameWorkspacePath(rootPath, p)
-                  return (
-                    <button
-                      key={p}
-                      type="button"
-                      className={cx('prj-path-pick', selected && 'is-active')}
-                      onClick={() => { rootPathTouchedRef.current = true; setRootPath(p) }}
-                    >
-                      <Folder size={14} aria-hidden />
-                      <span className="prj-path-pick-copy">
-                        <strong>{basenameOfPath(p)}</strong>
-                        <span className="prj-mono">{p}</span>
-                      </span>
-                    </button>
-                  )
-                })}
-              </div>
-            )}
 
             <div className="prj-path-input-row">
               <input
@@ -1212,6 +1169,26 @@ export function ProjectModal({
                 {t('projects.modal.browse')}
               </Button>
             </div>
+
+            {mode === 'create' && quickPaths.length > 0 && (
+              <div className="prj-path-picks is-compact">
+                {quickPaths.map((p) => {
+                  const selected = sameWorkspacePath(rootPath, p)
+                  return (
+                    <button
+                      key={p}
+                      type="button"
+                      title={p}
+                      className={cx('prj-path-pick prj-path-chip', selected && 'is-active')}
+                      onClick={() => { rootPathTouchedRef.current = true; setRootPath(p) }}
+                    >
+                      <Folder size={12} aria-hidden />
+                      <span className="clamp-1">{basenameOfPath(p)}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
             {mode === 'edit' && project && !sameWorkspacePath(rootPath, project.rootPath) && (
               <span className="settings-hint" data-testid="prj-root-path-changed-hint">
                 {t('projects.modal.rootPathChangedHint')}
@@ -1219,7 +1196,7 @@ export function ProjectModal({
             )}
           </div>
 
-          {/* Name (+ Description in edit mode) */}
+          {/* 2. Name (+ Description in edit mode) */}
           {mode === 'create' ? (
             <div className="prj-modal-field">
               <label className="field-label" htmlFor="prj-name-input">{t('projects.modal.name')}</label>
@@ -1262,49 +1239,58 @@ export function ProjectModal({
             </div>
           )}
 
-          {/* Default Execution Agent + Live Inherited Model & Effort Bar */}
-          {agentAndModelSection}
+          {/* 3. Project Keeper (unique toggle + lightweight 1-line executor picker) */}
+          <div className="prj-keeper-block">
+            <div className="row between gap-2">
+              <span className="field-label" style={{ margin: 0 }}>{t('projects.modal.enableBot')}</span>
+              <Switch
+                checked={enableBot}
+                onChange={(v) => setEnableBot(v)}
+                label={t('projects.modal.enableBot')}
+              />
+            </div>
 
-          {/* Create Mode: Smart Default Summary Strip + Expandable Customize Panel; Edit Mode: Direct Sections */}
+            {mode === 'create' && enableBot && keeperExecModel.devices.length > 0 && (
+              <BotExecutorLinePicker
+                model={keeperExecModel}
+                selection={effectiveKeeperExecSelection}
+                onChange={(next) => {
+                  setKeeperExecSelection(next)
+                  setKeeperExecTouched(true)
+                }}
+                expanded={keeperExecExpanded || keeperExecMissing}
+                onToggleExpanded={() => setKeeperExecExpanded((v) => !v)}
+                label={t('projects.modal.keeperRunOn')}
+                disabled={busy}
+                onOpenDevices={() => {
+                  onClose()
+                  if (typeof window !== 'undefined') window.location.hash = '#/settings/devices'
+                }}
+                testId="create-project-keeper-executor-picker"
+              />
+            )}
+          </div>
+
+          {/* Create Mode: Single flat "More settings" disclosure (zero nested folds, zero duplicate toggles) */}
           {mode === 'create' ? (
             <div className="prj-summary-card">
-              <div className="prj-summary-head">
-                <span className="prj-summary-ic" aria-hidden><Sparkles size={13} strokeWidth={1.9} /></span>
-                <span className="prj-summary-copy">{createSummaryText}</span>
-                <button
-                  type="button"
-                  className="prj-summary-toggle"
-                  aria-expanded={customOpen}
-                  disabled={busy}
-                  onClick={() => setCustomOpen((v) => !v)}
-                >
-                  <span>{customOpen ? t('projects.modal.collapse') : t('projects.modal.customize')}</span>
-                  {customOpen ? <ChevronDown size={13} aria-hidden /> : <ChevronRight size={13} aria-hidden />}
-                </button>
-              </div>
-
-              {!customOpen && (
-                <div className="prj-summary-sub">
-                  {matchedSessionsCount > 0 ? (
-                    <>
-                      <span>{t('projects.modal.summarySessionsHint', { n: matchedSessionsCount })}</span>
-                      <button
-                        type="button"
-                        className="prj-inline-toggle"
-                        disabled={busy}
-                        onClick={() => setCustomOpen(true)}
-                      >
-                        {t('projects.modal.pickSessionsAction')}
-                      </button>
-                      <span>·</span>
-                    </>
-                  ) : null}
-                  <span>{t('projects.modal.summaryFoot')}</span>
-                </div>
-              )}
+              <button
+                type="button"
+                className="prj-more-toggle"
+                aria-expanded={customOpen}
+                disabled={busy}
+                onClick={() => setCustomOpen((v) => !v)}
+              >
+                {customOpen ? <ChevronDown size={13} aria-hidden /> : <ChevronRight size={13} aria-hidden />}
+                <span>{t('projects.modal.moreSettings')}</span>
+                {!customOpen && matchedSessionsCount > 0 && (
+                  <Pill>{t('projects.modal.matchedSessionsBadge', { n: matchedSessionsCount })}</Pill>
+                )}
+              </button>
 
               {customOpen && (
                 <div className="prj-summary-body">
+                  {agentAndModelSection}
                   <div className="prj-modal-field">
                     <label className="field-label" htmlFor="prj-desc-input">{t('projects.modal.description')}</label>
                     <input
@@ -1318,15 +1304,32 @@ export function ProjectModal({
                     />
                   </div>
                   {matchedSessionsSection}
-                  {keeperAndDocSection}
-                  {advancedGovernanceSection}
+                  {keeperDocAndMcpFields}
+                  {governanceFields}
                 </div>
               )}
             </div>
           ) : (
             <>
-              {keeperAndDocSection}
-              {advancedGovernanceSection}
+              {keeperDocAndMcpFields}
+              <div className="prj-adv-wrap">
+                <button
+                  type="button"
+                  className="prj-more-toggle"
+                  aria-expanded={advancedOpen}
+                  disabled={busy}
+                  onClick={() => setAdvancedOpen((v) => !v)}
+                >
+                  {advancedOpen ? <ChevronDown size={13} aria-hidden /> : <ChevronRight size={13} aria-hidden />}
+                  <span>{t('projects.modal.moreSettings')}</span>
+                </button>
+                {advancedOpen && (
+                  <div className="prj-summary-body">
+                    {agentAndModelSection}
+                    {governanceFields}
+                  </div>
+                )}
+              </div>
             </>
           )}
 
@@ -1345,7 +1348,8 @@ export function ProjectModal({
             <Button
               type="submit"
               variant="primary"
-              disabled={busy || !deviceId || !rootPath.trim() || !name.trim()}
+              data-testid="create-project-submit"
+              disabled={busy || !deviceId || !rootPath.trim() || !name.trim() || keeperExecMissing}
             >
               {submitLabel}
             </Button>

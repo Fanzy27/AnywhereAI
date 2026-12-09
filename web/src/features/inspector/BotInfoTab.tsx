@@ -1,10 +1,13 @@
 /**
- * Concise Bot & Project Info / Memory panel for the Right Sidebar (Inspector).
- * Opened by clicking the floating Bot/Keeper capsule pill at top-center of the chat canvas.
- * Kept strictly minimal: real metadata, quick actions, and live Vault memory/profile viewer with zero filler copy.
+ * Streamlined Bot & Project Info / Memory panel for the Right Sidebar (Inspector).
+ *
+ * Strictly minimal, zero overlap, zero duplicated dropdowns, zero middle-dot chains:
+ *   - Compact identity row with inline pending-acceptance pill and clear "Configure" action.
+ *   - Clickable borderless runtime chip strip (Device, Engine, Model, Effort) -> opens Bot Config.
+ *   - Flat borderless Memory reader that hides boilerplate template headers/placeholders so real memories sit at the top.
  */
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Cpu, ExternalLink, FileText, Folder, Layers, PackageCheck, Pencil, Plus, RefreshCw, Settings2 } from 'lucide-react'
+import { ChevronRight, ExternalLink, FileText, Folder, Layers, Plus, Settings2 } from 'lucide-react'
 import { botMemoryPath, botProfilePath } from '../../../../packages/docs/src/botOrg'
 import type { Agent, ProjectView } from '../../data/types'
 import type { PageProps } from '../../App'
@@ -13,7 +16,7 @@ import { effortOf, effortsOf, type AgentCatalog } from '../../lib/api/catalog'
 import { wireAgentId } from '../../lib/api/mappers'
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
-import { BotAvatar, BrandIcon, Dot, SelectField, cx } from '../../ui'
+import { BotAvatar, BrandIcon, Dot, cx } from '../../ui'
 import { cleanBotDutyText, formatEffortLabel } from '../chat/botUi'
 import { executorEngineDisplayName } from '../../lib/api/botExecutors'
 import type { BotSettingsTab } from '../bots/BotSettingsModal'
@@ -65,6 +68,64 @@ function extractFrontmatterSummary(raw: string): string {
   const line = m[1]!.match(/^summary\s*:\s*(.+)$/m)
   if (!line) return ''
   return line[1]!.trim().replace(/^["']|["']$/g, '').trim()
+}
+
+const TEMPLATE_PLACEHOLDER_BULLET_RE = /^\s*[-*]\s*[（(](?:记录|填写|此处|如：|待补充|暂无|Record|Write|Add|Note|e\.g\.|TBD|TODO|placeholder)[^）)]*[）)]\s*$/i
+const SYSTEM_GUIDE_BLOCKQUOTE_RE = /^(?:本文件是|This file is |全局共性|Shared global|用于记录)/i
+
+/**
+ * Strips leading generated title (`# Name · 长期记忆`), system boilerplate guide blockquotes,
+ * unfilled template placeholder bullets, and resulting empty headings so genuine memories sit right at the top.
+ */
+export function cleanMemoryMarkdown(raw: string): string {
+  const lines = raw.replace(/\r\n/g, '\n').split('\n')
+  let idx = 0
+
+  // Skip leading blank lines
+  while (idx < lines.length && !lines[idx]!.trim()) idx++
+
+  // Skip auto-generated H1 heading (e.g., `# Anywhere · 长期记忆`)
+  if (idx < lines.length && /^#\s+/.test(lines[idx]!)) {
+    idx++
+    while (idx < lines.length && !lines[idx]!.trim()) idx++
+  }
+
+  // Skip leading system guide blockquote(s)
+  while (idx < lines.length && lines[idx]!.trimStart().startsWith('>')) {
+    const quoteLines: string[] = []
+    let q = idx
+    while (q < lines.length && lines[q]!.trimStart().startsWith('>')) {
+      quoteLines.push(lines[q]!.replace(/^\s*>\s?/, ''))
+      q++
+    }
+    const joined = quoteLines.join(' ').trim()
+    if (SYSTEM_GUIDE_BLOCKQUOTE_RE.test(joined) || /长期记忆|专属长期记忆|long-term memory/i.test(joined)) {
+      idx = q
+      while (idx < lines.length && !lines[idx]!.trim()) idx++
+    } else {
+      break
+    }
+  }
+
+  // Filter out unfilled template placeholder bullet lines
+  const filtered = lines.slice(idx).filter((line) => !TEMPLATE_PLACEHOLDER_BULLET_RE.test(line))
+
+  // Remove section headings that have no real content beneath them
+  const out: string[] = []
+  for (let i = 0; i < filtered.length; i++) {
+    const line = filtered[i]!
+    if (/^#{1,6}\s+/.test(line)) {
+      let j = i + 1
+      while (j < filtered.length && !filtered[j]!.trim()) j++
+      const next = filtered[j]
+      if (next === undefined || /^#{1,6}\s+/.test(next)) {
+        continue
+      }
+    }
+    out.push(line)
+  }
+
+  return out.join('\n').trim()
 }
 
 function shortRoot(raw?: string | null): string {
@@ -126,7 +187,6 @@ export function BotInfoTab({
   const [docBody, setDocBody] = useState<string | null>(null)
   const [docLoading, setDocLoading] = useState(false)
   const [docMissing, setDocMissing] = useState(false)
-  const [reloadSeq, setReloadSeq] = useState(0)
   const [profileSummary, setProfileSummary] = useState('')
 
   const loadDoc = useCallback(async (path: string, cancelled: () => boolean) => {
@@ -167,7 +227,7 @@ export function BotInfoTab({
     let dead = false
     void loadDoc(activeDocPath, () => dead)
     return () => { dead = true }
-  }, [activeDocPath, reloadSeq, loadDoc])
+  }, [activeDocPath, loadDoc])
 
   const cleanModel = useMemo(() => {
     const m = (agent.model ?? '').trim()
@@ -178,7 +238,6 @@ export function BotInfoTab({
 
   const cleanRole = useMemo(() => cleanBotDutyText(agent.role, agent), [agent])
 
-  // If the server did not supply a custom Bot's role string yet (e.g. older Hub), read `summary` from its profile doc.
   useEffect(() => {
     setProfileSummary('')
     if (isChief || !profilePath || cleanRole || project?.description?.trim()) return
@@ -209,28 +268,17 @@ export function BotInfoTab({
   }, [isChief, project, cleanRole, profileSummary, t])
 
   const selectedModel = useMemo(() => {
-    const m = (modelConfig?.model ?? modelConfig?.catalog?.model ?? agent.preferences?.model ?? cleanModel).trim()
+    const m = ((modelConfig?.model ?? modelConfig?.catalog?.model ?? agent.preferences?.model ?? cleanModel) || project?.defaultModel || '').trim()
     const low = m.toLowerCase()
     if (!m || low === 'agent' || low === 'default' || low === 'auto' || low === 'm') return ''
     return m
-  }, [modelConfig?.model, modelConfig?.catalog?.model, agent.preferences?.model, cleanModel])
+  }, [modelConfig?.model, modelConfig?.catalog?.model, agent.preferences?.model, cleanModel, project?.defaultModel])
 
-  const modelOptions = useMemo(() => {
-    const list = modelConfig?.catalog?.models ?? []
-    if (list.length === 0) return []
-    const out = list.map((m) => {
-      const display = (m.name ?? '').trim()
-      const hasDistinctName = Boolean(display && display !== m.id)
-      return {
-        value: m.id,
-        label: hasDistinctName ? display : m.id,
-        ...(hasDistinctName ? { hint: m.id } : {}),
-      }
-    })
-    if (selectedModel && !list.some((m) => m.id === selectedModel)) {
-      out.unshift({ value: selectedModel, label: selectedModel })
-    }
-    return out
+  const modelDisplayName = useMemo(() => {
+    if (!selectedModel) return ''
+    const match = (modelConfig?.catalog?.models ?? []).find((m) => m.id === selectedModel)
+    const display = (match?.name ?? '').trim()
+    return display || selectedModel
   }, [modelConfig?.catalog?.models, selectedModel])
 
   const modelEfforts = useMemo(
@@ -244,34 +292,34 @@ export function BotInfoTab({
     return effortOf(modelConfig?.catalog, selectedModel || undefined) ?? ''
   }, [modelConfig?.effort, modelConfig?.catalog, selectedModel, modelEfforts])
 
-  const effortOptions = useMemo(() => {
-    if (modelEfforts.length === 0) return []
-    const out = modelEfforts.map((e) => ({
-      value: e.id,
-      label: formatEffortLabel(e, t),
-    }))
-    if (selectedEffort && !modelEfforts.some((e) => e.id === selectedEffort)) {
-      out.unshift({ value: selectedEffort, label: formatEffortLabel({ id: selectedEffort }, t) })
-    }
-    return out
+  const effortDisplayName = useMemo(() => {
+    if (!selectedEffort) return ''
+    const match = modelEfforts.find((e) => e.id === selectedEffort)
+    return formatEffortLabel(match ?? { id: selectedEffort }, t)
   }, [modelEfforts, selectedEffort, t])
 
-  const canSwitchModel = Boolean(modelConfig?.onConfigure && modelOptions.length > 0 && modelConfig.canSwitch !== false && !modelConfig.awaitingModel)
-  const controlsDisabled = Boolean(modelConfig?.disabled || modelConfig?.saving || !canSwitchModel)
-  const statusHint = modelConfig?.saving
-    ? t('wb.info.savingModel')
-    : modelConfig?.error
-      ? modelConfig.error
-      : (modelConfig?.disabled && modelConfig.disabledReason)
-        ? modelConfig.disabledReason
-        : (modelConfig?.canSwitch === false && modelConfig.disabledReason)
-          ? modelConfig.disabledReason
-          : ''
+  const hostLabel = useMemo(() => {
+    const dev = (agent.deviceName ?? project?.deviceName ?? '').trim()
+    if (dev) return dev
+    if (!liveOn) return ''
+    return (agent.executionMode ?? 'server') === 'server'
+      ? t('settings.botExec.mode.serverShort')
+      : t('settings.botExec.mode.localShort')
+  }, [agent.deviceName, project?.deviceName, agent.executionMode, liveOn, t])
 
-  const showBotCard = Boolean(modelConfig || selectedModel || resolvedRole)
+  const engineLabel = useMemo(() => {
+    if (!liveOn && !agent.executorEngine && !agent.executorKind) return ''
+    const kind = agent.executorKind ?? (agent.runtime === 'dsh' || !agent.executorEngine ? 'dsh-builtin' : undefined)
+    if (kind === 'dsh-builtin') return t('botExecPicker.builtinEngine')
+    return executorEngineDisplayName(agent.executorEngine, kind)
+  }, [agent.executorEngine, agent.executorKind, agent.runtime, liveOn, t])
 
-  const hasActions = pendingAcceptancesCount > 0 || Boolean(project)
-  const deviceOnline = project ? project.deviceOnline !== false : true
+  const cleanedMemoryBody = useMemo(() => {
+    if (!docBody) return ''
+    return docTab === 'profile' ? docBody : cleanMemoryMarkdown(docBody)
+  }, [docBody, docTab])
+
+  const hasRuntimeTags = Boolean(hostLabel || engineLabel || modelDisplayName || modelConfig?.awaitingModel)
 
   return (
     <div className="aa-botinfo" data-testid="inspector-botinfo-pane">
@@ -282,252 +330,160 @@ export function BotInfoTab({
         </span>
         <div className="aa-botinfo-ident">
           <div className="aa-botinfo-name clamp-1">{agent.name}</div>
-          <div className="aa-botinfo-state">
-            <Dot state={agent.state === 'offline' ? 'offline' : agent.state === 'working' ? 'working' : 'online'} />
-            <span>{t(`status.agent.${agent.state || 'idle'}`)}</span>
+          <div className="aa-botinfo-state-row">
+            <span className="aa-botinfo-state">
+              <Dot state={agent.state === 'offline' ? 'offline' : agent.state === 'working' ? 'working' : 'online'} />
+              <span>{t(`status.agent.${agent.state || 'idle'}`)}</span>
+            </span>
+            {pendingAcceptancesCount > 0 && onOpenAcceptance && (
+              <button
+                type="button"
+                className="aa-botinfo-pending-pill"
+                data-testid="botinfo-open-acceptance"
+                onClick={onOpenAcceptance}
+              >
+                {t('wb.ctx.pendingAcceptanceShort', { n: pendingAcceptancesCount })}
+              </button>
+            )}
           </div>
         </div>
         {onEditBot && (
           <button
             type="button"
-            className="aa-botinfo-icon-btn"
+            className="aa-botinfo-cfg-btn"
             data-testid="botinfo-edit-bot"
-            aria-label={t('botSettings.editBtn')}
-            title={t('botSettings.editBtn')}
-            onClick={() => onEditBot('general')}
+            onClick={() => onEditBot('runtime')}
           >
-            <Pencil size={13.5} strokeWidth={1.8} aria-hidden />
-          </button>
-        )}
-        {project && onOpenProjectSettings && (
-          <button
-            type="button"
-            className="aa-botinfo-icon-btn"
-            aria-label={t('projects.menu.settings')}
-            title={t('projects.menu.settings')}
-            onClick={() => onOpenProjectSettings(project)}
-          >
-            <Settings2 size={14} strokeWidth={1.8} aria-hidden />
+            {t('wb.info.configureBtn')}
           </button>
         )}
       </div>
 
-      {/* Quick Actions (only when applicable) */}
-      {hasActions && (
-        <div className="aa-botinfo-actions">
-          {pendingAcceptancesCount > 0 && onOpenAcceptance && (
-            <button
-              type="button"
-              className="aa-botinfo-chip is-warn"
-              data-testid="botinfo-open-acceptance"
-              onClick={onOpenAcceptance}
-            >
-              <PackageCheck size={12.5} strokeWidth={1.9} aria-hidden />
-              <span>{t('wb.ctx.pendingAcceptance', { n: pendingAcceptancesCount })}</span>
-            </button>
-          )}
-          {project && onOpenProjectSessions && (
-            <button
-              type="button"
-              className="aa-botinfo-chip"
-              data-testid="botinfo-open-sessions"
-              onClick={() => onOpenProjectSessions(project)}
-            >
-              <Layers size={12.5} strokeWidth={1.85} aria-hidden />
-              <span>
-                {projectSessionsCount > 0
-                  ? t('wb.ctx.workSessionsCount', { n: projectSessionsCount })
-                  : t('wb.ctx.workSessions')}
+      {/* Clickable Borderless Runtime Tag Strip (replaces cramped duplicated dropdowns) */}
+      {hasRuntimeTags && (
+        modelConfig?.awaitingModel ? (
+          <div className="aa-botinfo-runtime-strip" data-testid="botinfo-model-field">
+            <span className="aa-botinfo-tag is-warn">{t('chat.chief.modelNotSet')}</span>
+            {modelConfig.onOpenModelSetup && (
+              <button type="button" className="aa-botinfo-link" onClick={modelConfig.onOpenModelSetup}>
+                {t('chat.chief.needModelCta')}
+              </button>
+            )}
+          </div>
+        ) : onEditBot ? (
+          <button
+            type="button"
+            className="aa-botinfo-runtime-strip is-clickable"
+            data-testid="botinfo-edit-executor"
+            onClick={() => onEditBot('runtime')}
+          >
+            <span className="aa-botinfo-tags">
+              {hostLabel && <span className="aa-botinfo-tag is-strong">{hostLabel}</span>}
+              {engineLabel && <span className="aa-botinfo-tag">{engineLabel}</span>}
+              {modelDisplayName && (
+                <span className="aa-botinfo-tag" data-testid="botinfo-model-field">{modelDisplayName}</span>
+              )}
+              {effortDisplayName && (
+                <span className="aa-botinfo-tag" data-testid="botinfo-effort-field" aria-label={t('wb.info.effort')}>
+                  {effortDisplayName}
+                </span>
+              )}
+            </span>
+            <ChevronRight size={13} className="aa-botinfo-chev" aria-hidden />
+          </button>
+        ) : (
+          <div className="aa-botinfo-runtime-strip" data-testid="botinfo-edit-executor">
+            <span className="aa-botinfo-tags">
+              {hostLabel && <span className="aa-botinfo-tag is-strong">{hostLabel}</span>}
+              {engineLabel && <span className="aa-botinfo-tag">{engineLabel}</span>}
+              {modelDisplayName && (
+                <span className="aa-botinfo-tag" data-testid="botinfo-model-field">{modelDisplayName}</span>
+              )}
+              {effortDisplayName && (
+                <span className="aa-botinfo-tag" data-testid="botinfo-effort-field" aria-label={t('wb.info.effort')}>
+                  {effortDisplayName}
+                </span>
+              )}
+            </span>
+          </div>
+        )
+      )}
+
+      {/* Concise 1-2 line Role Description */}
+      {resolvedRole && (
+        <p className="aa-botinfo-role" data-testid="botinfo-role-value">{resolvedRole}</p>
+      )}
+
+      {/* Flat Project Quick Links (Project Keepers only) */}
+      {project && (
+        <div className="aa-botinfo-proj">
+          <div className="aa-botinfo-proj-meta">
+            {project.rootPath && (
+              <span className="aa-botinfo-mono clamp-1" title={project.rootPath}>
+                <Folder size={12} strokeWidth={1.8} aria-hidden />
+                <span>{shortRoot(project.rootPath)}</span>
               </span>
-            </button>
-          )}
-          {project && onNewProjectSession && (
-            <button
-              type="button"
-              className="aa-botinfo-chip"
-              data-testid="botinfo-new-session"
-              onClick={() => onNewProjectSession(project)}
-            >
-              <Plus size={12.5} strokeWidth={2} aria-hidden />
-              <span>{t('projects.menu.newSession')}</span>
-            </button>
-          )}
+            )}
+            {project.docPath && (
+              <button type="button" className="aa-botinfo-link clamp-1" onClick={() => go('docs', project.docPath!)}>
+                <FileText size={12} strokeWidth={1.8} aria-hidden />
+                <span className="clamp-1">{project.docPath}</span>
+              </button>
+            )}
+          </div>
+          <div className="aa-botinfo-actions">
+            {onOpenProjectSessions && (
+              <button
+                type="button"
+                className="aa-botinfo-chip"
+                data-testid="botinfo-open-sessions"
+                onClick={() => onOpenProjectSessions(project)}
+              >
+                <Layers size={12} strokeWidth={1.85} aria-hidden />
+                <span>
+                  {projectSessionsCount > 0
+                    ? t('wb.ctx.workSessionsCount', { n: projectSessionsCount })
+                    : t('wb.ctx.workSessions')}
+                </span>
+              </button>
+            )}
+            {onNewProjectSession && (
+              <button
+                type="button"
+                className="aa-botinfo-chip"
+                data-testid="botinfo-new-session"
+                onClick={() => onNewProjectSession(project)}
+              >
+                <Plus size={12} strokeWidth={2} aria-hidden />
+                <span>{t('projects.menu.newSession')}</span>
+              </button>
+            )}
+            {onOpenProjectSettings && (
+              <button
+                type="button"
+                className="aa-botinfo-chip"
+                aria-label={t('projects.menu.settings')}
+                onClick={() => onOpenProjectSettings(project)}
+              >
+                <Settings2 size={12} strokeWidth={1.8} aria-hidden />
+                <span>{t('projects.menu.settings')}</span>
+              </button>
+            )}
+          </div>
         </div>
       )}
 
-      {/* Project Metadata (Project Keepers only) */}
-      {project && (
-        <section className="aa-botinfo-card" aria-label={t('wb.info.project')}>
-          <div className="aa-botinfo-sec-label">{t('wb.info.project')}</div>
-          <dl className="aa-botinfo-kv">
-            <div className="aa-botinfo-row">
-              <dt>{t('wb.info.name')}</dt>
-              <dd className="clamp-1">{project.name}</dd>
-            </div>
-            {project.deviceName && (
-              <div className="aa-botinfo-row">
-                <dt>{t('wb.info.device')}</dt>
-                <dd className="aa-botinfo-inline">
-                  <Dot state={deviceOnline ? 'online' : 'offline'} />
-                  <span className="clamp-1">{project.deviceName}</span>
-                </dd>
-              </div>
-            )}
-            {project.rootPath && (
-              <div className="aa-botinfo-row">
-                <dt>{t('wb.info.root')}</dt>
-                <dd className="aa-botinfo-mono clamp-1" title={project.rootPath}>
-                  <Folder size={11.5} strokeWidth={1.8} aria-hidden />
-                  <span>{shortRoot(project.rootPath)}</span>
-                </dd>
-              </div>
-            )}
-            {project.docPath && (
-              <div className="aa-botinfo-row">
-                <dt>{t('wb.info.doc')}</dt>
-                <dd>
-                  <button
-                    type="button"
-                    className="aa-botinfo-link"
-                    onClick={() => go('docs', project.docPath!)}
-                  >
-                    <FileText size={11.5} strokeWidth={1.8} aria-hidden />
-                    <span className="clamp-1">{project.docPath}</span>
-                  </button>
-                </dd>
-              </div>
-            )}
-            {project.defaultAgentId && (
-              <div className="aa-botinfo-row">
-                <dt>{t('wb.info.defaultAgent')}</dt>
-                <dd className="clamp-1">{project.defaultAgentId}</dd>
-              </div>
-            )}
-          </dl>
-        </section>
-      )}
+      <div className="aa-botinfo-divider" aria-hidden />
 
-      {/* Bot Metadata & Independent Model / Effort Config */}
-      {showBotCard && (
-        <section className="aa-botinfo-card" aria-label={t('wb.info.bot')}>
-          <div className="aa-botinfo-sec-label">{t('wb.info.bot')}</div>
-          <dl className="aa-botinfo-kv">
-            {liveOn && (
-              <div className="aa-botinfo-row">
-                <dt>{t('botSettings.tab.executor')}</dt>
-                <dd>
-                  {onEditBot ? (
-                    <button
-                      type="button"
-                      className="aa-botinfo-link"
-                      data-testid="botinfo-edit-executor"
-                      onClick={() => onEditBot('executor')}
-                    >
-                      <Cpu size={11.5} strokeWidth={1.8} aria-hidden />
-                      <span className="clamp-1">
-                        {(agent.executionMode ?? 'server') === 'server'
-                          ? t('settings.botExec.mode.serverShort')
-                          : t('settings.botExec.mode.localShort')}
-                        {' · '}
-                        {executorEngineDisplayName(agent.executorEngine, agent.executorKind)}
-                        {agent.deviceName ? ` · ${agent.deviceName}` : ''}
-                      </span>
-                    </button>
-                  ) : (
-                    <span className="clamp-1">
-                      {(agent.executionMode ?? 'server') === 'server'
-                        ? t('settings.botExec.mode.serverShort')
-                        : t('settings.botExec.mode.localShort')}
-                      {' · '}
-                      {executorEngineDisplayName(agent.executorEngine, agent.executorKind)}
-                    </span>
-                  )}
-                </dd>
-              </div>
-            )}
-            {(modelConfig || selectedModel) && (
-              <div className="aa-botinfo-row">
-                <dt>{t('wb.info.model')}</dt>
-                <dd data-testid="botinfo-model-field">
-                  {modelConfig?.awaitingModel ? (
-                    <span className="aa-botinfo-model-unset">
-                      <span>{t('chat.chief.modelNotSet')}</span>
-                      {modelConfig.onOpenModelSetup && (
-                        <button type="button" className="aa-botinfo-link" onClick={modelConfig.onOpenModelSetup}>
-                          {t('chat.chief.needModelCta')}
-                        </button>
-                      )}
-                    </span>
-                  ) : modelOptions.length > 0 && modelConfig?.onConfigure ? (
-                    <SelectField
-                      variant="compact"
-                      className="aa-botinfo-select"
-                      ariaLabel={t('wb.info.model')}
-                      sheetTitle={t('wb.info.model')}
-                      title={modelConfig.disabledReason || t('wb.info.model')}
-                      value={selectedModel}
-                      disabled={controlsDisabled}
-                      options={modelOptions}
-                      onChange={(nextModel) => {
-                        if (nextModel && nextModel !== selectedModel) {
-                          void modelConfig.onConfigure?.({ model: nextModel })
-                        }
-                      }}
-                    />
-                  ) : modelConfig?.loading ? (
-                    <span className="aa-botinfo-muted">
-                      {selectedModel ? `${selectedModel} · ` : ''}{t('cx.model.loading')}
-                    </span>
-                  ) : (
-                    <span className="aa-botinfo-mono clamp-1" title={selectedModel}>{selectedModel || '—'}</span>
-                  )}
-                </dd>
-              </div>
-            )}
-            {effortOptions.length > 0 && modelConfig?.onConfigure && !modelConfig.awaitingModel && (
-              <div className="aa-botinfo-row">
-                <dt>{t('wb.info.effort')}</dt>
-                <dd data-testid="botinfo-effort-field">
-                  <SelectField
-                    variant="compact"
-                    className="aa-botinfo-select"
-                    ariaLabel={t('wb.info.effort')}
-                    sheetTitle={t('wb.info.effort')}
-                    title={modelConfig.disabledReason || t('wb.info.effort')}
-                    value={selectedEffort}
-                    disabled={controlsDisabled}
-                    options={effortOptions}
-                    onChange={(nextEffort) => {
-                      if (nextEffort && nextEffort !== selectedEffort) {
-                        void modelConfig.onConfigure?.({ effort: nextEffort })
-                      }
-                    }}
-                  />
-                </dd>
-              </div>
-            )}
-            {statusHint && (
-              <div className="aa-botinfo-hint" role="status" aria-live="polite">{statusHint}</div>
-            )}
-            {resolvedRole && (
-              <div className="aa-botinfo-row is-top">
-                <dt>{t('wb.info.role')}</dt>
-                <dd data-testid="botinfo-role-value">{resolvedRole}</dd>
-              </div>
-            )}
-          </dl>
-        </section>
-      )}
-
-      {/* Memory / Profile Viewer */}
+      {/* Flat Borderless Memory / Profile Viewer */}
       <section className="aa-botinfo-mem" aria-label={t('wb.info.memory')}>
         <div className="aa-botinfo-mem-bar">
-          <div className="aa-botinfo-seg" role="tablist" aria-label={t('wb.info.memory')}>
+          <div className="aa-botinfo-ul-tabs" role="tablist" aria-label={t('wb.info.memory')}>
             <button
               type="button"
               role="tab"
               aria-selected={docTab === 'memory'}
-              className={cx('aa-botinfo-seg-btn', docTab === 'memory' && 'is-active')}
+              className={cx('aa-botinfo-ul-tab', docTab === 'memory' && 'is-active')}
               onClick={() => setDocTab('memory')}
             >
               {t('wb.info.botMemory')}
@@ -536,7 +492,7 @@ export function BotInfoTab({
               type="button"
               role="tab"
               aria-selected={docTab === 'global'}
-              className={cx('aa-botinfo-seg-btn', docTab === 'global' && 'is-active')}
+              className={cx('aa-botinfo-ul-tab', docTab === 'global' && 'is-active')}
               onClick={() => setDocTab('global')}
             >
               {t('wb.info.globalMemory')}
@@ -546,41 +502,30 @@ export function BotInfoTab({
                 type="button"
                 role="tab"
                 aria-selected={docTab === 'profile'}
-                className={cx('aa-botinfo-seg-btn', docTab === 'profile' && 'is-active')}
+                className={cx('aa-botinfo-ul-tab', docTab === 'profile' && 'is-active')}
                 onClick={() => setDocTab('profile')}
               >
                 {t('wb.info.profile')}
               </button>
             )}
           </div>
-          <div className="aa-botinfo-mem-acts">
-            <button
-              type="button"
-              className="aa-botinfo-icon-btn"
-              aria-label={t('common.refresh')}
-              title={t('common.refresh')}
-              onClick={() => setReloadSeq((n) => n + 1)}
-            >
-              <RefreshCw size={12.5} className={cx(docLoading && 'cx-spin')} aria-hidden />
-            </button>
-            <button
-              type="button"
-              className="aa-botinfo-icon-btn"
-              aria-label={t('wb.info.openDoc')}
-              title={t('wb.info.openDoc')}
-              onClick={() => go('docs', activeDocPath)}
-            >
-              <ExternalLink size={12.5} aria-hidden />
-            </button>
-          </div>
+          <button
+            type="button"
+            className="aa-botinfo-icon-btn"
+            aria-label={t('wb.info.openDoc')}
+            title={t('wb.info.openDoc')}
+            onClick={() => go('docs', activeDocPath)}
+          >
+            <ExternalLink size={13} aria-hidden />
+          </button>
         </div>
 
         <div className="aa-botinfo-mem-body" data-testid="botinfo-memory-body">
           {docLoading && docBody === null ? (
             <div className="aa-botinfo-empty">{t('common.loading')}</div>
-          ) : docMissing || !docBody ? (
+          ) : docMissing || !cleanedMemoryBody ? (
             <div className="aa-botinfo-empty">
-              <span>{t('wb.info.memoryEmpty')}</span>
+              <span>{t('wb.info.memoryEmptyClean')}</span>
               <button type="button" className="aa-botinfo-link" onClick={() => go('docs', activeDocPath)}>
                 {t('wb.info.openDoc')}
               </button>
@@ -588,7 +533,7 @@ export function BotInfoTab({
           ) : (
             <div className="aa-botinfo-md">
               <Markdown
-                body={docBody}
+                body={cleanedMemoryBody}
                 ctx={{
                   resolve: (target) => ({ path: target.replace(/\.md$/i, ''), title: target }),
                   open: (path) => go('docs', path),

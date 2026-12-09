@@ -20,13 +20,23 @@ import { useStore } from '../../lib/store'
 import { hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { effortsOf, useAgentCatalog } from '../../lib/api/catalog'
-import { AutoGrowTextarea, BotAvatarPicker, BrandIcon, Button, Overlay, Pill, Segmented, SelectField, brandOfAgent, cx, isQuietCatAgent, resolveBotAvatar, saveBotAvatar, suggestBotAvatar, toneHex, type BotAvatarSpec } from '../../ui'
+import { AutoGrowTextarea, BrandIcon, Button, Overlay, Pill, Segmented, SelectField, brandOfAgent, cx, isQuietCatAgent, resolveBotAvatar, saveBotAvatar, suggestBotAvatar, toneHex, type BotAvatarSpec } from '../../ui'
 import { ChevronDown, Plug } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { useLiveAgents, useLiveDevices } from '../live/useLive'
 import { errText } from '../live/errors'
 import { getMcpStore, useMcpServers } from '../mcp/mcpStore'
 import { BotMcpBindingPicker } from '../../components/mcp/BotMcpBindingPicker'
+import { createBotViaRegistry } from '../../lib/api/botExecutors'
+import {
+  buildEqualExecutorGroups,
+  pickDefaultExecutorSelection,
+  resolveCustomBotCreateStrategy,
+  resolveExecutorSelection,
+  type ExecutorSelection,
+} from '../bots/botExecutorPickerModel'
+import { BotExecutorLinePicker } from '../bots/BotExecutorLinePicker'
+import { CompactBotAvatarField } from '../bots/CompactBotAvatarField'
 import { setupValue, type ScanAgent } from '../../lib/setup'
 import { formatEffortLabel } from './botUi'
 import { SshRelayForm } from './SshRelayForm'
@@ -60,6 +70,9 @@ export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
   const [error, setError] = useState('')
   const [mcpOpen, setMcpOpen] = useState(false)
   const [selectedMcpIds, setSelectedMcpIds] = useState<string[]>([])
+  const [execExpanded, setExecExpanded] = useState(false)
+  const [execSelection, setExecSelection] = useState<ExecutorSelection>({ deviceId: '', agentKey: null })
+  const [execTouched, setExecTouched] = useState(false)
   const { servers: mcpServers } = useMcpServers(open && tab === 'create')
   /** Tab 2 scans THIS machine only (aaSetup.scanAgents); no device list is shown. */
   const [scan, setScan] = useState<ScanAgent[]>([])
@@ -68,11 +81,27 @@ export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
   const [chosen, setChosen] = useState<string[]>([])
   const [connecting, setConnecting] = useState(false)
 
-  // The built-in Bot (super) is the device that runs every created Bot: its device is where the model catalogue lives.
-  // Contract §6.1 pins this to the built-in Bot's catalogue; with no hub the hook is inert (no request, no seats).
-  const chiefAgent = agents.data.find((agent) => agent.kind === 'super')
-  const chiefDeviceId = chiefAgent && chiefAgent.state !== 'offline' ? (chiefAgent.deviceId ?? null) : null
-  const catalog = useAgentCatalog(open && chiefDeviceId && chiefAgent ? chiefAgent.id : undefined, open && chiefDeviceId ? chiefDeviceId : null)
+  // Equal-footed paired devices & Agents for custom Bot execution.
+  const executorModel = useMemo(
+    () => buildEqualExecutorGroups({ devices: devices.raw, agents: agents.data }),
+    [devices.raw, agents.data],
+  )
+  const effectiveSelection = useMemo<ExecutorSelection>(() => {
+    if (execTouched && execSelection.deviceId && executorModel.devices.some((d) => d.deviceId === execSelection.deviceId)) {
+      return execSelection
+    }
+    return pickDefaultExecutorSelection(executorModel)
+  }, [execTouched, execSelection, executorModel])
+  const selectedExec = useMemo(
+    () => resolveExecutorSelection(executorModel, effectiveSelection),
+    [executorModel, effectiveSelection],
+  )
+  const executorMissing = executorModel.devices.length > 0 && !selectedExec.isValidForCreate
+
+  // Load live model catalog for whichever Device + Agent the user selected.
+  const catalogDeviceId = selectedExec.agent && selectedExec.device?.online ? selectedExec.device.deviceId : null
+  const catalogAgentId = selectedExec.agent?.uiAgentId ?? selectedExec.agent?.agentId
+  const catalog = useAgentCatalog(open && catalogDeviceId && catalogAgentId ? catalogAgentId : undefined, open && catalogDeviceId ? catalogDeviceId : null)
   const models = catalog.data?.models ?? []
   const efforts = useMemo(() => effortsOf(catalog.data, model || undefined), [catalog.data, model])
 
@@ -84,6 +113,10 @@ export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
       setAvatar(suggestBotAvatar('', '', takenAvatars))
       setSelectedMcpIds([])
       setMcpOpen(false)
+      setExecTouched(false)
+      setExecExpanded(false)
+      setModel('')
+      setEffort('')
     }
   }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
   // Auto-suggest an intuitive, non-repeating Quiet Cat pose while typing until the user explicitly picks one.
@@ -127,20 +160,43 @@ export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
   const create = async (event: FormEvent) => {
     event.preventDefault()
     const value = name.trim()
-    if (!value || busy) return
+    if (!value || busy || executorMissing) return
     setBusy(true); setError('')
     try {
-      const body: Record<string, unknown> = { name: value, color: toneHex(avatar.tone) }
-      if (role.trim()) body.role = role.trim()
-      if (model) body.model = model
-      if (effort) body.effort = effort
-      const result = await hubClient.post<{ agent?: { id?: string }; session?: { id?: string } }>('/api/v1/bots', body, { timeoutMs: 60_000 })
-      saveBotAvatar({ id: result?.agent?.id ?? null, name: value }, avatar)
-      if (result?.agent?.id && selectedMcpIds.length > 0) {
+      const strategy = resolveCustomBotCreateStrategy(selectedExec.agent, executorModel.defaultDshDeviceId)
+      let createdBotId: string | null = null
+      let createdSessionId: string | undefined
+
+      if (strategy === 'registry' && selectedExec.agent) {
+        const res = await createBotViaRegistry({
+          name: value,
+          ...(role.trim() ? { role: role.trim() } : {}),
+          color: toneHex(avatar.tone),
+          executionMode: selectedExec.agent.executionMode,
+          executorKind: selectedExec.agent.executorKind,
+          hostDeviceId: selectedExec.agent.deviceId,
+          hostAgentId: selectedExec.agent.agentId,
+          ...(model ? { model } : {}),
+          ...(effort ? { effort } : {}),
+        })
+        createdBotId = res?.bot?.id ?? null
+        createdSessionId = res?.sessionId ?? res?.bot?.primarySessionId ?? undefined
+      } else {
+        const body: Record<string, unknown> = { name: value, color: toneHex(avatar.tone) }
+        if (role.trim()) body.role = role.trim()
+        if (model) body.model = model
+        if (effort) body.effort = effort
+        const result = await hubClient.post<{ agent?: { id?: string }; session?: { id?: string } }>('/api/v1/bots', body, { timeoutMs: 60_000 })
+        createdBotId = result?.agent?.id ?? null
+        createdSessionId = result?.session?.id
+      }
+
+      saveBotAvatar({ id: createdBotId, name: value }, avatar)
+      if (createdBotId && selectedMcpIds.length > 0) {
         let bindFailed = 0
         for (const sid of selectedMcpIds) {
           try {
-            await getMcpStore().getState().upsertBinding(sid, result.agent.id, { enabled: true })
+            await getMcpStore().getState().upsertBinding(sid, createdBotId, { enabled: true })
           } catch {
             bindFailed++
           }
@@ -152,9 +208,9 @@ export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
       // The Bot exists from here on: a failed list refresh must not be reported as a failed create (the live hooks poll).
       try { await onCreated?.() } catch { /* keep going; the next list refresh catches up */ }
       toast(t('chat.bot.created'))
-      setName(''); setRole(''); setModel(''); setEffort(''); setAvatarTouched(false); setSelectedMcpIds([]); setMcpOpen(false)
+      setName(''); setRole(''); setModel(''); setEffort(''); setAvatarTouched(false); setSelectedMcpIds([]); setMcpOpen(false); setExecTouched(false); setExecExpanded(false)
       onClose()
-      if (result?.session?.id) go('chat', result.session.id)
+      if (createdSessionId) go('chat', createdSessionId)
     } catch (e) {
       // §6.1: a failed create shows the concrete hub error code, next to the human-readable reason when we have one.
       const code = isApiError(e) ? e.code : 'E_NETWORK'
@@ -187,56 +243,77 @@ export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
         </div>
         {tab === 'create' ? (
           <form className="chat-bot-form" onSubmit={create}>
-            <div className="chat-bot-field">
-              <label className="field-label" htmlFor="chat-bot-name">{t('chat.bot.name')}</label>
-              <input id="chat-bot-name" className="input" value={name} maxLength={80} data-autofocus autoFocus
-                placeholder={t('chat.bot.namePh')} disabled={busy} onChange={(e) => setName(e.target.value)} />
-            </div>
+            <CompactBotAvatarField
+              id="chat-bot-name"
+              label={t('chat.bot.name')}
+              name={name}
+              onNameChange={setName}
+              placeholder={t('chat.bot.namePh')}
+              avatar={avatar}
+              onAvatarChange={(next) => { setAvatar(next); setAvatarTouched(true) }}
+              disabled={busy}
+              autoFocus
+              maxLength={80}
+              inputTestId="chat-bot-name-input"
+            />
             <div className="chat-bot-field">
               <label className="field-label" htmlFor="chat-bot-role">{t('chat.bot.role')}</label>
-              <AutoGrowTextarea id="chat-bot-role" className="textarea" minRows={3} value={role} maxLength={200} disabled={busy}
+              <AutoGrowTextarea id="chat-bot-role" className="textarea" minRows={2} value={role} maxLength={200} disabled={busy}
                 placeholder={t('chat.bot.rolePh')} onChange={(e) => setRole(e.target.value)} />
             </div>
-            <div className="chat-bot-field">
-              <span className="field-label">{t('chat.bot.avatar')}</span>
-              <BotAvatarPicker value={avatar} disabled={busy} onChange={(next) => { setAvatar(next); setAvatarTouched(true) }} />
-            </div>
-            {/* No catalogue read (older device / offline) = no seats at all: never invent models (§6.1). */}
-            {models.length > 0 && (
-              <div className="chat-bot-row">
-                <div className="chat-bot-field">
-                  <label className="field-label" htmlFor="chat-bot-model">{t('chat.bot.model')}</label>
-                  <SelectField
-                    id="chat-bot-model"
-                    value={model}
-                    disabled={busy}
-                    ariaLabel={t('chat.bot.model')}
-                    sheetTitle={t('chat.bot.model')}
-                    options={[
-                      { value: '', label: t('chat.bot.inherit') },
-                      ...models.map((m) => ({ value: m.id, label: m.name ?? m.id })),
-                    ]}
-                    onChange={(v) => { setModel(v); setEffort('') }}
-                  />
-                </div>
-                {efforts.length > 0 && (
-                  <div className="chat-bot-field">
-                    <label className="field-label" htmlFor="chat-bot-effort">{t('chat.bot.effort')}</label>
-                    <SelectField
-                      id="chat-bot-effort"
-                      value={effort}
-                      disabled={busy}
-                      ariaLabel={t('chat.bot.effort')}
-                      sheetTitle={t('chat.bot.effort')}
-                      options={[
-                        { value: '', label: t('chat.bot.inherit') },
-                        ...efforts.map((x) => ({ value: x.id, label: formatEffortLabel(x, t) })),
-                      ]}
-                      onChange={setEffort}
-                    />
+
+            {executorModel.devices.length > 0 && (
+              <BotExecutorLinePicker
+                model={executorModel}
+                selection={effectiveSelection}
+                onChange={(next) => {
+                  setExecSelection(next)
+                  setExecTouched(true)
+                  setModel('')
+                  setEffort('')
+                }}
+                expanded={execExpanded || executorMissing}
+                onToggleExpanded={() => setExecExpanded((v) => !v)}
+                disabled={busy}
+                onOpenDevices={() => { onClose(); go('settings', 'devices') }}
+                testId="create-bot-executor-picker"
+                expandedExtra={models.length > 0 && selectedExec.isValidForCreate ? (
+                  <div className="chat-bot-row bot-line-model-row">
+                    <div className="chat-bot-field">
+                      <label className="field-label" htmlFor="chat-bot-model">{t('chat.bot.model')}</label>
+                      <SelectField
+                        id="chat-bot-model"
+                        value={model}
+                        disabled={busy}
+                        ariaLabel={t('chat.bot.model')}
+                        sheetTitle={t('chat.bot.model')}
+                        options={[
+                          { value: '', label: t('chat.bot.inherit') },
+                          ...models.map((m) => ({ value: m.id, label: m.name ?? m.id })),
+                        ]}
+                        onChange={(v) => { setModel(v); setEffort('') }}
+                      />
+                    </div>
+                    {efforts.length > 0 && (
+                      <div className="chat-bot-field">
+                        <label className="field-label" htmlFor="chat-bot-effort">{t('chat.bot.effort')}</label>
+                        <SelectField
+                          id="chat-bot-effort"
+                          value={effort}
+                          disabled={busy}
+                          ariaLabel={t('chat.bot.effort')}
+                          sheetTitle={t('chat.bot.effort')}
+                          options={[
+                            { value: '', label: t('chat.bot.inherit') },
+                            ...efforts.map((x) => ({ value: x.id, label: formatEffortLabel(x, t) })),
+                          ]}
+                          onChange={setEffort}
+                        />
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
+                ) : undefined}
+              />
             )}
             {mcpServers.some((s) => s.enabled) && (
               <div className="settings-collapse">
@@ -247,14 +324,11 @@ export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
                   onClick={() => setMcpOpen((v) => !v)}
                 >
                   <Plug size={15} aria-hidden />
-                  <span className="grow stack gap-1">
-                    <span className="row gap-2">
-                      <strong>{t('mcp.botPicker.title')}</strong>
-                      {selectedMcpIds.length > 0 && (
-                        <Pill tone="accent">{t('mcp.botPicker.selectedCount', { n: selectedMcpIds.length })}</Pill>
-                      )}
-                    </span>
-                    <span className="settings-hint">{t('mcp.botPicker.sub')}</span>
+                  <span className="grow row gap-2">
+                    <strong>{t('mcp.botPicker.title')}</strong>
+                    {selectedMcpIds.length > 0 && (
+                      <Pill tone="accent">{t('mcp.botPicker.selectedCount', { n: selectedMcpIds.length })}</Pill>
+                    )}
                   </span>
                   <ChevronDown size={16} aria-hidden className={cx('settings-chev', mcpOpen && 'is-open')} />
                 </button>
@@ -273,7 +347,14 @@ export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
             {error && <p className="chat-bot-error" role="alert">{error}</p>}
             <div className="chat-bot-actions">
               <Button variant="ghost" type="button" onClick={onClose}>{t('common.cancel')}</Button>
-              <Button variant="primary" type="submit" disabled={!name.trim() || busy}>{busy ? t('chat.bot.creating') : t('chat.bot.create')}</Button>
+              <Button
+                variant="primary"
+                type="submit"
+                data-testid="create-bot-submit"
+                disabled={!name.trim() || busy || executorMissing}
+              >
+                {busy ? t('chat.bot.creating') : t('chat.bot.create')}
+              </Button>
             </div>
           </form>
         ) : tab === 'add' ? (

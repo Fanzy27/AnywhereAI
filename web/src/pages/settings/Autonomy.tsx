@@ -4,8 +4,9 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Cloud, RefreshCw, ShieldCheck } from 'lucide-react'
+import { ChevronDown } from '../../ui/icons'
 import type { PageProps } from '../../App'
-import { Button, Card, ConfirmDialog, DeviceTile, EmptyState, Pill, Progress, SectionHeader, Segmented, SelectField, Skeleton, cx } from '../../ui'
+import { Button, Card, ConfirmDialog, DeviceTile, Dot, EmptyState, Pill, Progress, SectionHeader, Segmented, SelectField, Skeleton, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { useLiveMode } from '../../lib/api'
@@ -23,7 +24,7 @@ import {
 } from '../../lib/api/autonomy'
 import { errText } from '../../features/live/errors'
 import { flashSaved } from './prefs'
-import { Saved } from './shared'
+import { Advanced, Saved } from './shared'
 
 const PRESETS: readonly PolicyPreset[] = ['conservative', 'daily', 'hands_off']
 const TIERS: readonly PermissionTier[] = ['none', 'read', 'act']
@@ -50,6 +51,15 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
   const [forbiddenHint, setForbiddenHint] = useState(false)
   const [subTab, setSubTab] = useState<'sources' | 'matrix'>('sources')
   const [pendingSubTab, setPendingSubTab] = useState<'sources' | 'matrix' | null>(null)
+  const [expandedDevices, setExpandedDevices] = useState<ReadonlySet<string>>(() => new Set())
+  const toggleExpandDevice = (deviceId: string) => {
+    setExpandedDevices((prev) => {
+      const next = new Set(prev)
+      if (next.has(deviceId)) next.delete(deviceId)
+      else next.add(deviceId)
+      return next
+    })
+  }
   const hasDirtyCaps = Boolean(
     summary?.sources.some((s) => {
       const draft = (capDrafts[s.sourceId] ?? String(s.policy.dailyCap)).trim()
@@ -396,15 +406,7 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
       {/* (b) Agent × Device Permission Matrix */}
       {subTab === 'matrix' && (
       <Card className="settings-card" data-testid="autonomy-matrix">
-        <SectionHeader title={t('settings.auto.matrix.title')} sub={t('settings.auto.matrix.sub')} />
-        <div className="settings-panel settings-hierarchy-box" data-testid="autonomy-hierarchy-card">
-          <div className="eyebrow">{t('settings.auto.hierarchy.title')}</div>
-          <ul className="settings-hierarchy-list">
-            <li>{t('settings.auto.hierarchy.step1')}</li>
-            <li>{t('settings.auto.hierarchy.step2')}</li>
-            <li>{t('settings.auto.hierarchy.step3')}</li>
-          </ul>
-        </div>
+        <SectionHeader title={t('settings.auto.matrix.title')} />
         {forbiddenHint && (
           <div className="settings-banner" role="alert">
             <p className="settings-err">{t('settings.auto.matrix.forbidden')}</p>
@@ -413,28 +415,32 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
         {!summary || summary.devices.length === 0 ? (
           <p className="settings-hint">{t('settings.auto.matrix.empty')}</p>
         ) : (
-          <div className="stack gap-4">
+          <div className="stack gap-3">
             {summary.devices.map((dev) => {
               const devBusy = busyKeys.has(`dev:${dev.deviceId}`)
+              const overrideCount = dev.agents.filter((ag) => !ag.inherited).length
+              const isOpen = expandedDevices.has(dev.deviceId)
               return (
-                <div key={dev.deviceId} className="settings-panel stack gap-3" data-device-id={dev.deviceId}>
+                <div key={dev.deviceId} className="settings-panel stack gap-2" data-device-id={dev.deviceId}>
                   <div className="settings-auto-dev-head">
                     <DeviceTile platform={dev.platform as 'macos' | 'windows' | 'linux' | 'android' | 'ios' | 'web'} size="sm" />
                     <div className="grow stack gap-1" style={{ minWidth: 0 }}>
                       <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
                         <strong>{dev.name}</strong>
-                        <Pill tone={dev.online ? 'ok' : undefined}>
-                          {t(dev.online ? 'settings.auto.matrix.online' : 'settings.auto.matrix.offline')}
-                        </Pill>
+                        <span title={t(dev.online ? 'settings.auto.matrix.online' : 'settings.auto.matrix.offline')}>
+                          <Dot state={dev.online ? 'online' : 'offline'} />
+                        </span>
+                        {overrideCount > 0 && (
+                          <span className="settings-meta-chip">{t('settings.auto.matrix.overrideTag')} {overrideCount}</span>
+                        )}
                         <Saved id={`auto-dev-${dev.deviceId}`} />
                       </div>
                     </div>
                     <div className="row gap-2" style={{ alignItems: 'center' }}>
-                      <span className="settings-hint">{t('settings.auto.matrix.defaultTier')}</span>
                       <SelectField
                         variant="compact"
-                        ariaLabel={`${dev.name} · ${t('settings.auto.matrix.defaultTier')}`}
-                        sheetTitle={`${dev.name} · ${t('settings.auto.matrix.defaultTier')}`}
+                        ariaLabel={`${dev.name} ${t('settings.auto.matrix.defaultTier')}`}
+                        sheetTitle={`${dev.name} ${t('settings.auto.matrix.defaultTier')}`}
                         value={dev.chiefTier}
                         disabled={devBusy}
                         options={TIERS.map((tier) => ({ value: tier, label: t(`settings.auto.matrix.${tier}`) }))}
@@ -450,61 +456,81 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
                     </div>
                   </div>
 
-                  {dev.agents.length === 0 ? (
-                    <p className="settings-hint">{t('settings.auto.matrix.noAgents')}</p>
-                  ) : (
-                    <ul className="settings-auto-list">
-                      {dev.agents.map((ag) => {
-                        const agBusy = busyKeys.has(`ag:${dev.deviceId}:${ag.agentId}`)
-                        const selectVal: PermissionTier | 'inherit' = ag.inherited ? 'inherit' : ag.tier
-                        return (
-                          <li key={ag.agentId} className="settings-auto-row" data-agent-id={ag.agentId}>
-                            <div className="settings-auto-text">
-                              <div className="settings-row-label">
-                                <span>{ag.name}</span>
-                                <Pill>{ag.kind}</Pill>
-                                <Pill tone={ag.inherited ? undefined : 'accent'}>
-                                  {t(ag.inherited ? 'settings.auto.matrix.inheritedTag' : 'settings.auto.matrix.overrideTag')}
-                                </Pill>
-                                <Saved id={`auto-ag-${dev.deviceId}-${ag.agentId}`} />
-                              </div>
-                            </div>
-                            <div className="settings-row-ctl">
-                              <SelectField
-                                ariaLabel={t('settings.auto.matrix.agentTier', { agent: ag.name, device: dev.name })}
-                                sheetTitle={t('settings.auto.matrix.agentTier', { agent: ag.name, device: dev.name })}
-                                value={selectVal}
-                                disabled={agBusy}
-                                options={[
-                                  { value: 'inherit', label: t('settings.auto.matrix.inherit', { tier: t(`settings.auto.matrix.${dev.chiefTier}`) }) },
-                                  ...TIERS.map((tier) => ({ value: tier, label: t(`settings.auto.matrix.${tier}`) })),
-                                ]}
-                                onChange={(v) => {
-                                  const nextPick = v as PermissionTier | 'inherit'
-                                  if (nextPick === 'act' && selectVal !== 'act') {
-                                    setPendingActGrant({
-                                      kind: 'agent',
-                                      deviceId: dev.deviceId,
-                                      deviceName: dev.name,
-                                      agentId: ag.agentId,
-                                      agentName: ag.name,
-                                    })
-                                    return
-                                  }
-                                  void setAgentTier(dev.deviceId, ag.agentId, nextPick)
-                                }}
-                              />
-                            </div>
-                          </li>
-                        )
-                      })}
-                    </ul>
+                  {dev.agents.length > 0 && (
+                    <div>
+                      <button
+                        type="button"
+                        className="settings-auto-expand-btn"
+                        aria-expanded={isOpen}
+                        onClick={() => toggleExpandDevice(dev.deviceId)}
+                      >
+                        <ChevronDown size={14} aria-hidden className={cx(isOpen && 'is-open')} />
+                        <span>{t('settings.auto.matrix.expandAgents', { n: dev.agents.length })}</span>
+                      </button>
+                      {isOpen && (
+                        <ul className="settings-auto-list" style={{ marginTop: 6 }}>
+                          {dev.agents.map((ag) => {
+                            const agBusy = busyKeys.has(`ag:${dev.deviceId}:${ag.agentId}`)
+                            const selectVal: PermissionTier | 'inherit' = ag.inherited ? 'inherit' : ag.tier
+                            return (
+                              <li key={ag.agentId} className="settings-auto-row" data-agent-id={ag.agentId}>
+                                <div className="settings-auto-text">
+                                  <div className="settings-row-label">
+                                    <span>{ag.name}</span>
+                                    {!ag.inherited && (
+                                      <span className="settings-meta-chip">{t('settings.auto.matrix.overrideTag')}</span>
+                                    )}
+                                    <Saved id={`auto-ag-${dev.deviceId}-${ag.agentId}`} />
+                                  </div>
+                                </div>
+                                <div className="settings-row-ctl">
+                                  <SelectField
+                                    variant="compact"
+                                    ariaLabel={t('settings.auto.matrix.agentTier', { agent: ag.name, device: dev.name })}
+                                    sheetTitle={t('settings.auto.matrix.agentTier', { agent: ag.name, device: dev.name })}
+                                    value={selectVal}
+                                    disabled={agBusy}
+                                    options={[
+                                      { value: 'inherit', label: t('settings.auto.matrix.inherit', { tier: t(`settings.auto.matrix.${dev.chiefTier}`) }) },
+                                      ...TIERS.map((tier) => ({ value: tier, label: t(`settings.auto.matrix.${tier}`) })),
+                                    ]}
+                                    onChange={(v) => {
+                                      const nextPick = v as PermissionTier | 'inherit'
+                                      if (nextPick === 'act' && selectVal !== 'act') {
+                                        setPendingActGrant({
+                                          kind: 'agent',
+                                          deviceId: dev.deviceId,
+                                          deviceName: dev.name,
+                                          agentId: ag.agentId,
+                                          agentName: ag.name,
+                                        })
+                                        return
+                                      }
+                                      void setAgentTier(dev.deviceId, ag.agentId, nextPick)
+                                    }}
+                                  />
+                                </div>
+                              </li>
+                            )
+                          })}
+                        </ul>
+                      )}
+                    </div>
                   )}
                 </div>
               )
             })}
           </div>
         )}
+        <Advanced title={t('settings.auto.hierarchy.title')}>
+          <div className="settings-panel settings-hierarchy-box" data-testid="autonomy-hierarchy-card">
+            <ul className="settings-hierarchy-list">
+              <li>{t('settings.auto.hierarchy.step1')}</li>
+              <li>{t('settings.auto.hierarchy.step2')}</li>
+              <li>{t('settings.auto.hierarchy.step3')}</li>
+            </ul>
+          </div>
+        </Advanced>
       </Card>
       )}
 

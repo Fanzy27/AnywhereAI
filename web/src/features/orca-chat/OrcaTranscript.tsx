@@ -350,7 +350,7 @@ interface RenderBlockProps {
   running: boolean
   canResult: boolean
   onResult: (id: string, text: string, on: boolean) => void
-  onForkMessage?: (at: number) => void
+  onForkMessage?: (at: number, seq?: number) => void
   onReplyMessage?: (m: { id: string; text: string }) => void
   onToggleTurn: (turn: number) => void
   onOpenFile?: (target: FileOpenRequest) => void
@@ -582,7 +582,7 @@ export interface OrcaTranscriptProps {
   chiefSession: boolean
   canResult: boolean
   onResult: (id: string, text: string, on: boolean) => void
-  onForkMessage?: (at: number) => void
+  onForkMessage?: (at: number, seq?: number) => void
   onReplyMessage?: (m: { id: string; text: string }) => void
   go: PageProps['go']
   empty: ReactNode
@@ -672,7 +672,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   const stableResult = useCallback((id: string, text: string, on: boolean) => resultRef.current(id, text, on), [])
   const forkRef = useRef(onForkMessage); forkRef.current = onForkMessage
   const hasFork = Boolean(onForkMessage)
-  const stableFork = useMemo(() => (hasFork ? (at: number) => forkRef.current?.(at) : undefined), [hasFork])
+  const stableFork = useMemo(() => (hasFork ? (at: number, seq?: number) => forkRef.current?.(at, seq) : undefined), [hasFork])
   const replyRef = useRef(onReplyMessage); replyRef.current = onReplyMessage
   const hasReply = Boolean(onReplyMessage)
   const stableReply = useMemo(() => (hasReply ? (m: { id: string; text: string }) => replyRef.current?.(m) : undefined), [hasReply])

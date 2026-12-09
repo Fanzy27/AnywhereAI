@@ -8,13 +8,14 @@
  *  - Isolated per-Bot credentials configuration (never inherits personal ~/.claude or ~/.codex).
  *  - Injection receipts & drift audit inspection + circuit breaker one-click fallback.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { CheckCircle2, Cloud, Copy, Globe, KeyRound, Laptop, Lock, Play, RefreshCw, RotateCw, ShieldAlert, ShieldCheck, ShieldOff, XCircle } from 'lucide-react'
-import { Button, Overlay, Pill, SecretInput, cx, isImeEvent } from '../../ui'
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { CheckCircle2, ChevronDown, ChevronRight, Copy, ExternalLink, FileText, Globe, History, KeyRound, Play, RefreshCw, RotateCw, ShieldCheck, ShieldOff, XCircle } from 'lucide-react'
+import { Button, Overlay, Pill, SecretInput, isImeEvent } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isApiError } from '../../lib/api/client'
 import { errText } from '../live/errors'
+import { useLiveAgents, useLiveDevices } from '../live/useLive'
 import {
   cancelExternalBotJob,
   canSubmitExecutorCandidate,
@@ -24,6 +25,7 @@ import {
   configureExternalBotConnector,
   executorEngineDisplayName,
   externalWakeStateTone,
+  getBotRegistryDetail,
   getExternalBotConnector,
   isExternalBotRoleAllowedInUi,
   listBotExecutors,
@@ -39,12 +41,21 @@ import {
   type BotExecutorsResponse,
   type BotInjectionReceiptView,
   type BotRegistryRecordView,
+  type BotSwitchAuditEntryView,
+  type BotSwitchHandoffSummaryView,
   type CapabilityItemStatus,
   type ExternalBotConnectorView,
   type ExternalBotJobView,
   type ExternalBotProvider,
 } from '../../lib/api/botExecutors'
 import { BotCircuitBreakerBanner } from './BotCircuitBreakerBanner'
+import {
+  buildEqualExecutorGroups,
+  pickDefaultExecutorSelection,
+  resolveExecutorSelection,
+  type ExecutorSelection,
+} from './botExecutorPickerModel'
+import { BotExecutorLinePicker } from './BotExecutorLinePicker'
 import './bot-executors.css'
 
 const CAPABILITY_LABEL_KEYS: Record<string, string> = {
@@ -70,26 +81,50 @@ function itemStatusTone(status: CapabilityItemStatus): 'ok' | 'warn' | 'danger' 
 export function BotExecutorPanel({
   botId,
   botName,
+  isChief,
   active = true,
   onClose,
+  onOpenDevices,
   onUpdated,
   showCloseButton = true,
+  modelSection,
+  extraDirty = false,
+  extraSaving = false,
+  onSaveExtra,
 }: {
   botId: string | null
   botName: string
+  isChief?: boolean
   active?: boolean
   onClose?: () => void
+  onOpenDevices?: () => void
   onUpdated?: (bot: BotRegistryRecordView) => void
   showCloseButton?: boolean
+  /** Optional inline Model & Thinking Effort controls rendered directly below the 1-line executor picker. */
+  modelSection?: ReactNode
+  /** Whether the embedded modelSection has unsaved changes. */
+  extraDirty?: boolean
+  extraSaving?: boolean
+  /** Save handler for embedded modelSection when clicking the unified primary button. */
+  onSaveExtra?: () => Promise<void>
 }) {
   const t = useT()
   const { toast } = useStore()
+  const liveDevices = useLiveDevices()
+  const liveAgents = useLiveAgents()
   const [data, setData] = useState<BotExecutorsResponse | null>(null)
   const [receipts, setReceipts] = useState<BotInjectionReceiptView[]>([])
+  const [switches, setSwitches] = useState<BotSwitchAuditEntryView[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
-  const [selectedKey, setSelectedKey] = useState<string>('')
+  const [selection, setSelection] = useState<ExecutorSelection>({ deviceId: '', agentKey: null })
+  const [pickerExpanded, setPickerExpanded] = useState(false)
+  const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [inlineAuthOpen, setInlineAuthOpen] = useState(false)
   const [switching, setSwitching] = useState(false)
+  const [gracefulHandoff, setGracefulHandoff] = useState(true)
+  const [notifyNewExecutor, setNotifyNewExecutor] = useState(true)
+  const [lastHandoff, setLastHandoff] = useState<BotSwitchHandoffSummaryView | null>(null)
 
   // Isolated per-Bot provider credential form
   const [authEngine, setAuthEngine] = useState<'claude' | 'codex' | 'antigravity'>('claude')
@@ -115,13 +150,15 @@ export function BotExecutorPanel({
     setLoading(true)
     setError('')
     try {
-      const [execRes, recRes, extRes] = await Promise.all([
+      const [execRes, recRes, extRes, detailRes] = await Promise.all([
         listBotExecutors(botId),
         listBotInjectionReceipts(botId, 8).catch(() => ({ receipts: [] as BotInjectionReceiptView[] })),
         getExternalBotConnector(botId).catch(() => null),
+        getBotRegistryDetail(botId).catch(() => null),
       ])
       setData(execRes)
       setReceipts(recRes.receipts ?? [])
+      setSwitches(detailRes?.switches ?? [])
       if (extRes) {
         setExtConnector(extRes.connector)
         setExtJobs(extRes.jobs ?? [])
@@ -133,8 +170,15 @@ export function BotExecutorPanel({
           setExtCallbackUrl(extRes.connector.mcpCallbackUrl ?? '')
         }
       }
-      const current = execRes.candidates.find((c) => c.isCurrent) ?? execRes.candidates[0]
-      setSelectedKey((prev) => (prev && execRes.candidates.some((c) => c.key === prev) ? prev : (current?.key ?? '')))
+      const current = execRes.candidates.find((c) => c.isCurrent && c.deviceId)
+        ?? execRes.candidates.find((c) => c.deviceId && c.selectable)
+        ?? execRes.candidates.find((c) => c.deviceId)
+      if (current?.deviceId) {
+        setSelection((prev) => {
+          if (prev.deviceId && prev.agentKey && execRes.candidates.some((c) => c.key === prev.agentKey)) return prev
+          return { deviceId: current.deviceId!, agentKey: current.key }
+        })
+      }
       if (execRes.bot.executorAuth?.engine) {
         setAuthEngine(execRes.bot.executorAuth.engine)
       } else if (execRes.bot.executorEngine === 'codex') {
@@ -155,18 +199,32 @@ export function BotExecutorPanel({
     if (active && botId) void load()
   }, [active, botId, load])
 
-  const selected = useMemo<BotExecutorCandidateView | undefined>(
-    () => data?.candidates.find((c) => c.key === selectedKey) ?? data?.candidates[0],
-    [data, selectedKey],
+  const effectiveIsChief = Boolean(isChief || botId === 'chief' || data?.bot.kind === 'chief')
+
+  const pickerModel = useMemo(
+    () => buildEqualExecutorGroups({
+      devices: liveDevices.raw,
+      agents: liveAgents.data,
+      candidates: data?.candidates ?? [],
+    }),
+    [liveDevices.raw, liveAgents.data, data?.candidates],
   )
 
-  const serverCandidates = useMemo(
-    () => (data?.candidates ?? []).filter((c) => c.executionMode === 'server'),
-    [data],
+  const effectiveSelection = useMemo<ExecutorSelection>(() => {
+    if (selection.deviceId && pickerModel.devices.some((d) => d.deviceId === selection.deviceId)) {
+      return selection
+    }
+    return pickDefaultExecutorSelection(pickerModel)
+  }, [selection, pickerModel])
+
+  const resolvedPick = useMemo(
+    () => resolveExecutorSelection(pickerModel, effectiveSelection),
+    [pickerModel, effectiveSelection],
   )
-  const localCandidates = useMemo(
-    () => (data?.candidates ?? []).filter((c) => c.executionMode === 'local'),
-    [data],
+
+  const selected = useMemo<BotExecutorCandidateView | undefined>(
+    () => resolvedPick.agent?.candidate,
+    [resolvedPick.agent],
   )
 
   const blockingReasons = useMemo(
@@ -174,49 +232,73 @@ export function BotExecutorPanel({
     [selected],
   )
   const submitAllowed = canSubmitExecutorCandidate(selected)
+  const executorChanged = Boolean(selected && !selected.isCurrent)
+  const canSubmitUnified = modelSection
+    ? (executorChanged ? submitAllowed : Boolean(extraDirty && onSaveExtra))
+    : submitAllowed
+  const busySubmit = switching || extraSaving
+
+  const openVaultDoc = (docPath: string) => {
+    if (!docPath) return
+    const encoded = docPath.split('/').map((s) => encodeURIComponent(s)).join('/')
+    if (typeof window !== 'undefined') window.location.hash = `#/docs/${encoded}`
+    onClose?.()
+  }
 
   const handleSwitch = async () => {
-    if (!botId || !selected || !submitAllowed || switching) return
-    setSwitching(true)
-    try {
-      const res = await switchBotExecutor(botId, {
-        executionMode: selected.executionMode,
-        executorKind: selected.executorKind,
-        targetDeviceId: selected.deviceId,
-        targetAgentId: selected.agentId,
-        reason: `ui_switch_to_${selected.executionMode}_${selected.executorEngine}`,
-      })
-      toast(
-        t('settings.botExec.switchDone', {
-          name: botName,
-          engine: executorEngineDisplayName(res.bot.executorEngine, res.bot.executorKind),
-        }),
-        { tone: 'ok' },
-      )
-      onUpdated?.(res.bot)
-      await load()
-    } catch (err) {
-      toast(
-        isApiError(err) ? errText(t, err.code, err.details, err.message) : errText(t, 'E_NETWORK'),
-        { tone: 'danger' },
-      )
-    } finally {
-      setSwitching(false)
+    if (!botId || busySubmit) return
+    if (executorChanged) {
+      if (!selected || !submitAllowed) return
+      setSwitching(true)
+      try {
+        const res = await switchBotExecutor(botId, {
+          executionMode: selected.executionMode,
+          executorKind: selected.executorKind,
+          targetDeviceId: selected.deviceId,
+          targetAgentId: selected.agentId,
+          reason: `ui_switch_to_${selected.executionMode}_${selected.executorEngine}`,
+          gracefulHandoff,
+          notifyNewExecutor,
+        })
+        setLastHandoff(res.handoff ?? null)
+        const engineName = executorEngineDisplayName(res.bot.executorEngine, res.bot.executorKind)
+        toast(
+          res.handoff?.docPath
+            ? t('settings.botExec.switchDoneWithDoc', { name: botName, engine: engineName })
+            : t('settings.botExec.switchDone', { name: botName, engine: engineName }),
+          { tone: 'ok' },
+        )
+        onUpdated?.(res.bot)
+        await load()
+      } catch (err) {
+        toast(
+          isApiError(err) ? errText(t, err.code, err.details, err.message) : errText(t, 'E_NETWORK'),
+          { tone: 'danger' },
+        )
+      } finally {
+        setSwitching(false)
+      }
+      return
+    }
+    if (extraDirty && onSaveExtra) {
+      await onSaveExtra()
     }
   }
 
-  const handleSaveAuth = async () => {
+  const handleSaveAuth = async (engineOverride?: 'claude' | 'codex' | 'antigravity') => {
+    const targetEngine = engineOverride ?? authEngine
     if (!botId || authBusy || !authApiKey.trim()) return
     setAuthBusy(true)
     try {
       await setBotExecutorAuth(botId, {
-        engine: authEngine,
+        engine: targetEngine,
         apiKey: authApiKey.trim(),
         ...(authBaseUrl.trim() ? { baseUrl: authBaseUrl.trim() } : {}),
         ...(authModel.trim() ? { model: authModel.trim() } : {}),
       })
       setAuthApiKey('')
-      toast(t('settings.botExec.auth.saved', { engine: executorEngineDisplayName(authEngine) }), { tone: 'ok' })
+      setInlineAuthOpen(false)
+      toast(t('settings.botExec.auth.saved', { engine: executorEngineDisplayName(targetEngine) }), { tone: 'ok' })
       await load()
     } catch (err) {
       toast(
@@ -363,70 +445,8 @@ export function BotExecutorPanel({
     }
   }
 
-  const renderCandidate = (c: BotExecutorCandidateView) => {
-    const active = selected?.key === c.key
-    const parityStatus = c.capabilityParity.status
-    const statusPillTone = !c.enabledInPhase
-      ? undefined
-      : c.selectable
-        ? 'ok'
-        : parityStatus === 'degraded'
-          ? 'warn'
-          : 'danger'
-    const statusLabel = !c.enabledInPhase
-      ? t('settings.botExec.badge.locked')
-      : !c.installed
-        ? t('settings.botExec.badge.notInstalled')
-        : !c.online
-          ? t('settings.botExec.badge.offline')
-          : parityStatus === 'full'
-            ? t('settings.botExec.badge.full')
-            : parityStatus === 'degraded'
-              ? t('settings.botExec.badge.degraded')
-              : t('settings.botExec.badge.rejected')
-
-    return (
-      <button
-        key={c.key}
-        type="button"
-        className={cx('bot-exec-item', active && 'is-selected', (!c.selectable && !c.isCurrent) && 'is-locked')}
-        data-testid={`bot-exec-candidate-${c.executorEngine}-${c.executionMode}`}
-        data-selectable={c.selectable ? 'true' : 'false'}
-        onClick={() => {
-          setSelectedKey(c.key)
-          if (c.executorEngine === 'claude' || c.executorEngine === 'codex' || c.executorEngine === 'antigravity') {
-            setAuthEngine(c.executorEngine)
-          }
-        }}
-      >
-        <div className="bot-exec-item-top">
-          <span className="row gap-2 wrap">
-            {!c.enabledInPhase ? <Lock size={14} aria-hidden /> : c.selectable ? <ShieldCheck size={14} aria-hidden /> : <ShieldAlert size={14} aria-hidden />}
-            <span>{c.label}</span>
-            {c.isCurrent && <Pill tone="accent">{t('settings.botExec.badge.current')}</Pill>}
-          </span>
-          <Pill tone={statusPillTone}>{statusLabel}</Pill>
-        </div>
-        <div className="bot-exec-item-meta">
-          <span>{c.executionMode === 'server' ? t('settings.botExec.mode.serverShort') : t('settings.botExec.mode.localShort')}</span>
-          <span>·</span>
-          <span>{c.offlineCapable ? t('settings.botExec.meta.alwaysOn') : t('settings.botExec.meta.requiresOnline')}</span>
-          <span>·</span>
-          <span>{c.isolatedRuntime ? t('settings.botExec.meta.isolated') : t('settings.botExec.meta.unisolated')}</span>
-        </div>
-      </button>
-    )
-  }
-
   return (
     <div className="bot-exec-modal" data-testid="bot-executor-modal">
-        <div className="bot-exec-summary">
-          <span>{t('settings.botExec.phaseScope')}</span>
-          <Button size="sm" variant="ghost" icon={RefreshCw} disabled={loading} onClick={() => void load()}>
-            {t('common.refresh')}
-          </Button>
-        </div>
-
         {error && (
           <div className="bot-exec-reject-box" role="alert">
             {error}
@@ -448,34 +468,247 @@ export function BotExecutorPanel({
           <p className="settings-hint">{t('common.loading')}</p>
         ) : data ? (
           <>
-            <div>
-              <div className="bot-exec-group-title">
-                <Cloud size={13} aria-hidden />
-                <span>{t('settings.botExec.group.server')}</span>
+            {data.bot.executorKind === 'external-mcp' && (
+              <div className="bot-exec-ext-active-bar" data-testid="bot-exec-ext-active-bar">
+                <Globe size={14} aria-hidden />
+                <span>{t('settings.botExec.ext.activeNotice')}</span>
               </div>
-              <div className="bot-exec-list">
-                {serverCandidates.length > 0
-                  ? serverCandidates.map(renderCandidate)
-                  : <p className="settings-hint">{t('settings.botExec.group.serverEmpty')}</p>}
-              </div>
-            </div>
+            )}
 
-            <div>
-              <div className="bot-exec-group-title">
-                <Laptop size={13} aria-hidden />
-                <span>{t('settings.botExec.group.local')}</span>
-              </div>
-              <div className="bot-exec-list">
-                {localCandidates.length > 0
-                  ? localCandidates.map(renderCandidate)
-                  : <p className="settings-hint">{t('settings.botExec.group.localEmpty')}</p>}
-              </div>
-            </div>
+            <BotExecutorLinePicker
+              model={pickerModel}
+              selection={effectiveSelection}
+              onChange={(next) => {
+                setSelection(next)
+                setInlineAuthOpen(false)
+                const nextDev = pickerModel.devices.find((d) => d.deviceId === next.deviceId)
+                const nextAg = nextDev?.agents.find((a) => a.key === next.agentKey)
+                const eng = nextAg?.executorEngine
+                if (eng === 'claude' || eng === 'codex' || eng === 'antigravity') {
+                  setAuthEngine(eng)
+                }
+                if (nextAg?.executorKind === 'external-mcp') {
+                  setAdvancedOpen(true)
+                }
+              }}
+              expanded={pickerExpanded}
+              onToggleExpanded={() => setPickerExpanded((v) => !v)}
+              isChief={effectiveIsChief}
+              allowSelectUnavailable
+              disabled={busySubmit}
+              onOpenDevices={onOpenDevices}
+              testId="bot-settings-executor-picker"
+            />
 
-            {selected && (
-              <div className="bot-exec-panel" data-testid="bot-exec-parity-panel">
+            {selected && (selected.executorEngine === 'claude' || selected.executorEngine === 'codex' || selected.executorEngine === 'antigravity') && (
+              (() => {
+                const eng = selected.executorEngine
+                const engLabel = executorEngineDisplayName(eng, selected.executorKind)
+                const hasOwnKey = Boolean(data.bot.executorAuth?.configured && data.bot.executorAuth.engine === eng)
+                const needsKey = !selected.authReady && selected.online && selected.enabledInPhase
+                const showKeyForm = needsKey || inlineAuthOpen
+                return (
+                  <div
+                    className={`bot-exec-inline-auth${needsKey ? ' is-warn' : ''}`}
+                    data-testid="bot-exec-inline-auth"
+                  >
+                    <div className="row between gap-2 wrap">
+                      <span className="row gap-2">
+                        <KeyRound size={13} aria-hidden />
+                        <span>
+                          {needsKey
+                            ? t('settings.botExec.auth.inlineNeedsKey', { engine: engLabel })
+                            : hasOwnKey
+                              ? t('settings.botExec.auth.inlineIsolated', {
+                                  engine: engLabel,
+                                  hint: data.bot.executorAuth?.keyHint ?? 'configured',
+                                })
+                              : t('settings.botExec.auth.inlineHostOauth', { engine: engLabel })}
+                        </span>
+                      </span>
+                      {!needsKey && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => {
+                            setAuthEngine(eng)
+                            setInlineAuthOpen((v) => !v)
+                          }}
+                        >
+                          {hasOwnKey ? t('settings.botExec.auth.editApiKey') : t('settings.botExec.auth.useApiKey')}
+                        </Button>
+                      )}
+                    </div>
+                    {showKeyForm && (
+                      <div className="stack gap-2">
+                        <SecretInput
+                          value={authApiKey}
+                          disabled={authBusy}
+                          hasSaved={hasOwnKey}
+                          savedHint={hasOwnKey ? (data.bot.executorAuth?.keyHint ?? null) : null}
+                          placeholder={
+                            eng === 'claude'
+                              ? 'ANTHROPIC_API_KEY (sk-ant-…)'
+                              : eng === 'codex'
+                                ? 'OPENAI_API_KEY (sk-…)'
+                                : 'GEMINI_API_KEY (AIza…)'
+                          }
+                          onChange={(val) => {
+                            setAuthEngine(eng)
+                            setAuthApiKey(val)
+                          }}
+                          onKeyDown={(e) => {
+                            if (isImeEvent(e)) return
+                            if (e.key === 'Enter' && authApiKey.trim()) {
+                              e.preventDefault()
+                              setAuthEngine(eng)
+                              void handleSaveAuth(eng)
+                            }
+                          }}
+                        />
+                        <div className="row gap-2 wrap">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="primary"
+                            disabled={authBusy || !authApiKey.trim()}
+                            onClick={() => {
+                              setAuthEngine(eng)
+                              void handleSaveAuth(eng)
+                            }}
+                          >
+                            {t('settings.botExec.auth.save')}
+                          </Button>
+                          {hasOwnKey && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              disabled={authBusy}
+                              onClick={() => void handleClearAuth()}
+                            >
+                              {t('settings.botExec.auth.clear')}
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )
+              })()
+            )}
+
+            {selected && blockingReasons.length > 0 && (
+              <div className="bot-exec-reject-box" data-testid="bot-exec-blocking-reasons">
+                <span>{t('settings.botExec.blockingTitle')}</span>
+                <ul>
+                  {blockingReasons.map((r) => (
+                    <li key={r}>{r}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {lastHandoff && lastHandoff.mode !== 'skipped' && (
+              <div className="bot-exec-handoff-done" data-testid="bot-exec-handoff-result">
                 <div className="row between gap-2 wrap">
-                  <span>{t('settings.botExec.parityTitle', { label: selected.label })}</span>
+                  <span className="row gap-2">
+                    <FileText size={14} aria-hidden />
+                    <strong>{t('settings.botExec.handoff.doneTitle')}</strong>
+                    <Pill tone="ok">
+                      {lastHandoff.outgoingSummaryCaptured
+                        ? t('settings.botExec.switches.modeGraceful')
+                        : t('settings.botExec.switches.modeSnapshot')}
+                    </Pill>
+                    {lastHandoff.wakeEnqueued && (
+                      <Pill tone="ok">{t('settings.botExec.handoff.wakeQueued')}</Pill>
+                    )}
+                  </span>
+                  {lastHandoff.docPath && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      icon={ExternalLink}
+                      onClick={() => openVaultDoc(lastHandoff.docPath!)}
+                    >
+                      {t('settings.botExec.handoff.openDoc')}
+                    </Button>
+                  )}
+                </div>
+                <span className="settings-hint">
+                  {lastHandoff.outgoingSummaryCaptured
+                    ? t('settings.botExec.handoff.doneGraceful')
+                    : t('settings.botExec.handoff.doneSnapshot')}
+                  {lastHandoff.docPath ? ` · ${lastHandoff.docPath}` : ''}
+                </span>
+              </div>
+            )}
+
+            {executorChanged && submitAllowed && (
+              <div className="bot-exec-handoff-box" data-testid="bot-exec-handoff-options">
+                <div className="bot-exec-handoff-title">
+                  <FileText size={13} aria-hidden />
+                  <span>{t('settings.botExec.handoff.title')}</span>
+                </div>
+                <label className="bot-exec-handoff-check">
+                  <input
+                    type="checkbox"
+                    checked={gracefulHandoff}
+                    disabled={busySubmit}
+                    onChange={(e) => setGracefulHandoff(e.target.checked)}
+                  />
+                  <span>{t('settings.botExec.handoff.graceful')}</span>
+                </label>
+                <label className="bot-exec-handoff-check">
+                  <input
+                    type="checkbox"
+                    checked={notifyNewExecutor}
+                    disabled={busySubmit}
+                    onChange={(e) => setNotifyNewExecutor(e.target.checked)}
+                  />
+                  <span>{t('settings.botExec.handoff.notify')}</span>
+                </label>
+                <span className="settings-hint">{t('settings.botExec.handoff.note')}</span>
+              </div>
+            )}
+
+            {modelSection}
+
+            <button
+              type="button"
+              className="bot-quiet-adv-btn"
+              aria-expanded={advancedOpen}
+              data-testid="bot-exec-advanced-toggle"
+              onClick={() => setAdvancedOpen((v) => !v)}
+            >
+              {advancedOpen ? <ChevronDown size={13} aria-hidden /> : <ChevronRight size={13} aria-hidden />}
+              <span>{t('botSettings.advancedOptions')}</span>
+            </button>
+
+            {advancedOpen && (
+              <div className="bot-exec-adv-group" data-testid="bot-exec-advanced-panel">
+                <div className="row between gap-2">
+                  <span className="settings-hint">{t('botSettings.advancedOptions')}</span>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    icon={RefreshCw}
+                    disabled={loading}
+                    onClick={() => void load()}
+                  >
+                    {t('common.refresh')}
+                  </Button>
+                </div>
+
+                {selected && (
+                  <details className="bot-exec-fold" data-testid="bot-exec-parity-panel">
+                <summary>
+                  <span className="row gap-2">
+                    <ShieldCheck size={14} aria-hidden />
+                    <span>{t('settings.botExec.paritySummaryTitle')}</span>
+                  </span>
                   <Pill tone={selected.capabilityParity.status === 'full' ? 'ok' : selected.capabilityParity.status === 'degraded' ? 'warn' : 'danger'}>
                     {selected.capabilityParity.status === 'full'
                       ? t('settings.botExec.parity.full')
@@ -483,44 +716,34 @@ export function BotExecutorPanel({
                         ? t('settings.botExec.parity.degraded')
                         : t('settings.botExec.parity.rejected')}
                   </Pill>
-                </div>
-
-                {blockingReasons.length > 0 && (
-                  <div className="bot-exec-reject-box" data-testid="bot-exec-blocking-reasons">
-                    <span>{t('settings.botExec.blockingTitle')}</span>
-                    <ul>
-                      {blockingReasons.map((r) => (
-                        <li key={r}>{r}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                <div className="bot-exec-parity-grid">
-                  {selected.capabilityParity.items.map((item) => {
-                    const labelKey = CAPABILITY_LABEL_KEYS[item.capability]
-                    const status = normalizeCapabilityItemStatus(item)
-                    const note = capabilityItemNote(item)
-                    const tone = itemStatusTone(status)
-                    return (
-                      <div key={item.capability} className="bot-exec-parity-row">
-                        <div>
-                          <div className="row gap-2">
-                            {tone === 'ok'
-                              ? <CheckCircle2 size={13} aria-hidden />
-                              : <XCircle size={13} aria-hidden />}
-                            <span>{labelKey ? t(labelKey) : item.capability}</span>
+                </summary>
+                <div className="bot-exec-fold-body">
+                  <div className="bot-exec-parity-grid">
+                    {selected.capabilityParity.items.map((item) => {
+                      const labelKey = CAPABILITY_LABEL_KEYS[item.capability]
+                      const status = normalizeCapabilityItemStatus(item)
+                      const note = capabilityItemNote(item)
+                      const tone = itemStatusTone(status)
+                      return (
+                        <div key={item.capability} className="bot-exec-parity-row">
+                          <div>
+                            <div className="row gap-2">
+                              {tone === 'ok'
+                                ? <CheckCircle2 size={13} aria-hidden />
+                                : <XCircle size={13} aria-hidden />}
+                              <span>{labelKey ? t(labelKey) : item.capability}</span>
+                            </div>
+                            {note && <div className="bot-exec-parity-note">{note}</div>}
                           </div>
-                          {note && <div className="bot-exec-parity-note">{note}</div>}
+                          <Pill tone={tone}>
+                            {t(`settings.botExec.itemStatus.${status}`)}
+                          </Pill>
                         </div>
-                        <Pill tone={tone}>
-                          {t(`settings.botExec.itemStatus.${status}`)}
-                        </Pill>
-                      </div>
-                    )
-                  })}
+                      )
+                    })}
+                  </div>
                 </div>
-              </div>
+              </details>
             )}
 
             <details
@@ -651,7 +874,7 @@ export function BotExecutorPanel({
                             <span>{t('settings.botExec.ext.tokenLabel')}</span>
                             <Pill tone={extConnector.mcpToken.active ? 'ok' : 'danger'}>
                               {extConnector.mcpToken.active
-                                ? `${extConnector.mcpToken.prefix ?? 'aat_'}… · ${t('settings.botExec.ext.tokenActive')}`
+                                ? `${extConnector.mcpToken.prefix ?? 'aat_'}… (${t('settings.botExec.ext.tokenActive')})`
                                 : t('settings.botExec.ext.tokenRevokedBadge')}
                             </Pill>
                           </span>
@@ -705,7 +928,7 @@ export function BotExecutorPanel({
                         {extJobs.slice(0, 6).map((job) => (
                           <div key={job.id} className="bot-exec-receipt-row" data-testid="bot-exec-ext-job-row">
                             <div className="row between gap-2 wrap">
-                              <span>{job.id} · {job.attempts}/{job.maxAttempts}</span>
+                              <span>{job.id} ({job.attempts}/{job.maxAttempts})</span>
                               <span className="row gap-1">
                                 {job.acceptanceCardId && <Pill tone="ok">{job.acceptanceCardId}</Pill>}
                                 <Pill tone={externalWakeStateTone(job.status)}>
@@ -744,7 +967,7 @@ export function BotExecutorPanel({
                 </span>
                 {data.bot.executorAuth?.configured && (
                   <Pill tone="ok">
-                    {data.bot.executorAuth.engine?.toUpperCase()} · {data.bot.executorAuth.keyHint ?? 'configured'}
+                    {data.bot.executorAuth.engine?.toUpperCase()} ({data.bot.executorAuth.keyHint ?? 'configured'})
                   </Pill>
                 )}
               </summary>
@@ -829,6 +1052,60 @@ export function BotExecutorPanel({
               </div>
             </details>
 
+            <details className="bot-exec-fold" data-testid="bot-exec-switches-panel">
+              <summary>
+                <span className="row gap-2">
+                  <History size={14} aria-hidden />
+                  <span>{t('settings.botExec.switches.title', { n: switches.length })}</span>
+                </span>
+              </summary>
+              <div className="bot-exec-fold-body">
+                {switches.length === 0 ? (
+                  <p className="settings-hint">{t('settings.botExec.switches.empty')}</p>
+                ) : (
+                  switches.map((sw) => (
+                    <div key={sw.id} className="bot-exec-receipt-row" data-testid="bot-exec-switch-row">
+                      <div className="row between gap-2 wrap">
+                        <span>
+                          {sw.fromMode}/{sw.fromExecutorKind} → {sw.toMode}/{sw.toExecutorKind}
+                        </span>
+                        <span className="row gap-1">
+                          {sw.handoffMode && sw.handoffMode !== 'skipped' && (
+                            <Pill tone={sw.handoffMode === 'graceful' ? 'ok' : undefined}>
+                              {sw.handoffMode === 'graceful'
+                                ? t('settings.botExec.switches.modeGraceful')
+                                : t('settings.botExec.switches.modeSnapshot')}
+                            </Pill>
+                          )}
+                          {sw.handoffMode !== 'skipped' && (
+                            <Pill tone={sw.handoffAckedAt ? 'ok' : 'warn'}>
+                              {sw.handoffAckedAt
+                                ? t('settings.botExec.switches.acked')
+                                : t('settings.botExec.switches.pendingAck')}
+                            </Pill>
+                          )}
+                        </span>
+                      </div>
+                      {sw.handoffDocPath && (
+                        <div className="row between gap-2 wrap">
+                          <code className="bot-exec-code">{sw.handoffDocPath}</code>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            icon={ExternalLink}
+                            onClick={() => openVaultDoc(sw.handoffDocPath!)}
+                          >
+                            {t('settings.botExec.handoff.openDoc')}
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </details>
+
             <details className="bot-exec-fold">
               <summary>
                 <span>{t('settings.botExec.receipts.title', { n: receipts.length })}</span>
@@ -843,7 +1120,7 @@ export function BotExecutorPanel({
                   receipts.map((rec) => (
                     <div key={rec.receiptId} className="bot-exec-receipt-row" data-testid="bot-exec-receipt-row">
                       <div className="row between gap-2 wrap">
-                        <span>{rec.receiptId} · Turn #{rec.turn}</span>
+                        <span>{rec.receiptId} #{rec.turn}</span>
                         <span className="row gap-1">
                           {rec.liveVerified && <Pill tone="ok">{t('settings.botExec.receipts.liveVerified')}</Pill>}
                           <Pill tone={rec.driftDetected ? 'danger' : 'ok'}>
@@ -857,28 +1134,30 @@ export function BotExecutorPanel({
                 )}
               </div>
             </details>
+              </div>
+            )}
 
             <div className="bot-exec-footer">
-              <span className="settings-hint">
-                {t('settings.botExec.losslessNote')}
-              </span>
+              <span />
               <div className="row gap-2">
                 {showCloseButton && onClose && (
                   <Button variant="ghost" onClick={onClose}>
-                    {t('common.close')}
+                    {t('common.cancel')}
                   </Button>
                 )}
                 <Button
                   variant="primary"
-                  disabled={!submitAllowed || switching}
+                  disabled={!canSubmitUnified || busySubmit}
                   data-testid="bot-exec-submit-btn"
                   onClick={() => void handleSwitch()}
                 >
-                  {switching
-                    ? t('settings.botExec.switching')
-                    : selected?.isCurrent
-                      ? t('settings.botExec.alreadyCurrent')
-                      : t('settings.botExec.switchBtn')}
+                  {busySubmit
+                    ? t('common.saving')
+                    : modelSection
+                      ? t('common.save')
+                      : selected?.isCurrent
+                        ? t('settings.botExec.alreadyCurrent')
+                        : t('settings.botExec.switchBtn')}
                 </Button>
               </div>
             </div>

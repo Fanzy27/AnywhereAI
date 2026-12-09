@@ -51,7 +51,7 @@ export function Advanced({ title, children }: { title: string; children: ReactNo
   const id = useId()
   return (
     <div className="settings-adv">
-      <button className="settings-adv-btn" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
+      <button type="button" className="settings-adv-btn" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
         <ChevronDown size={16} strokeWidth={1.9} aria-hidden className={cx(open && 'is-open')} />{title}
       </button>
       {open && <div id={id} className="settings-adv-body">{children}</div>}

@@ -25,6 +25,7 @@ import {
   type PetUploadAttachment,
 } from './desktopPet'
 import { openLiveSession } from '../features/live/useLive'
+import { findLatestAgentSession } from '../features/chat/botUi'
 import { ensureSnapshot, storeView, subscribeSession } from '../features/live/sessionStore'
 import { getPrefs, setPrefs, usePrefs } from '../pages/settings/prefs'
 import type { InputAttachment } from '../../../packages/protocol/src/deliver.ts'
@@ -81,14 +82,12 @@ export function useDesktopPetSync(): void {
   const [demoMsgs, setDemoMsgs] = useState<PetChatMessage[]>([])
   const [overrideChiefSid, setOverrideChiefSid] = useState('')
 
-  // Resolve top-level Super Agent ("Anywhere") and its active session
+  // Resolve top-level Super Agent ("Anywhere") and its active session (survives executor/device rebind)
   const superAgent = useMemo(() => store.agents.find((a) => a.kind === 'super'), [store.agents])
   const chiefSessionId = useMemo(() => {
     if (overrideChiefSid) return overrideChiefSid
     if (!superAgent) return ''
-    const cands = store.sessions.filter((s) => s.agentId === superAgent.id && s.state !== 'archived')
-    cands.sort((a, b) => (b.lastAt || '').localeCompare(a.lastAt || ''))
-    return cands[0]?.id || ''
+    return findLatestAgentSession(superAgent, store.sessions)?.id || ''
   }, [superAgent, store.sessions, overrideChiefSid])
 
   const hk = hub ? hubKey(hub) : ''
@@ -374,7 +373,7 @@ export function useDesktopPetSync(): void {
             if (!sid && cur.superAgent?.deviceId) {
               const created = await openLiveSession({
                 deviceId: cur.superAgent.deviceId,
-                agentId: cur.superAgent.id,
+                agentId: cur.superAgent.hostAgentId ?? cur.superAgent.id,
               })
               sid = created.id
               setOverrideChiefSid(sid)

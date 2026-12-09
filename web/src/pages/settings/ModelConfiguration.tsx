@@ -784,7 +784,6 @@ export function ModelApiForm({
             <span className="model-min-meta-left">
               <Lock size={11} strokeWidth={1.9} aria-hidden />
               <span>{t('first.minimal.keychain')}</span>
-              <span className="model-min-dot" aria-hidden>·</span>
               <span className="model-min-host">{shortUrl || t('first.minimal.endpointUnset')}</span>
             </span>
             {activePresetId !== 'custom' && (
@@ -999,115 +998,74 @@ export function ModelApiForm({
 
   return (
     <div className="stack gap-3">
-      <div className="stack gap-1">
-        <span className="field-label" style={{ margin: 0 }}>{t('quickApi.provider')}</span>
-        <div className="quick-api-presets" role="group" aria-label={t('quickApi.provider')}>
-          {GATEWAY_PRESETS.map((p) => (
-            <button
-              key={p.id}
-              type="button"
-              disabled={busy}
-              className={cx('quick-api-chip', activePresetId === p.id && 'is-on')}
-              onClick={() => pickPreset(p)}
-            >
-              {p.id === 'custom' ? t('quickApi.custom') : p.label}
-            </button>
-          ))}
-        </div>
+      <div className="quick-api-presets" role="group" aria-label={t('quickApi.provider')}>
+        {GATEWAY_PRESETS.map((p) => (
+          <button
+            key={p.id}
+            type="button"
+            disabled={busy}
+            className={cx('quick-api-chip', activePresetId === p.id && 'is-on')}
+            onClick={() => pickPreset(p)}
+          >
+            {p.id === 'custom' ? t('quickApi.custom') : p.label}
+          </button>
+        ))}
       </div>
 
-      <div className="model-cfg-grid">
-        <div>
-          <label className="field-label" htmlFor={`${idPrefix}-protocol`}>{t('first.model.protocol')}</label>
-          <SelectField
-            id={`${idPrefix}-protocol`}
-            value={protocol}
-            disabled={busy}
-            ariaLabel={t('first.model.protocol')}
-            sheetTitle={t('first.model.protocol')}
-            options={[
-              { value: 'anthropic', label: 'Anthropic (Claude)' },
-              { value: 'openai', label: 'OpenAI Compatible' },
-            ]}
-            onChange={(v) => switchProtocol(v as ModelInput['protocol'])}
-          />
-        </div>
-        <div>
-          <label className="field-label" htmlFor={`${idPrefix}-url`}>{t('settings.prov.url')}</label>
-          <input
-            id={`${idPrefix}-url`}
-            className="input"
-            inputMode="url"
-            placeholder={urlPlaceholder}
-            value={url}
-            disabled={busy}
-            onChange={(e) => {
-              const nextUrl = e.target.value
-              setUrl(nextUrl)
-              lastFetchSigRef.current = ''
-              setResult(null)
-              setFetchInfo({ kind: 'idle' })
-              if (lastFetchedUrlRef.current && !sameGatewayUrl(nextUrl, lastFetchedUrlRef.current, protocol)) {
-                setGatewayModels([])
-              }
-            }}
-          />
-        </div>
-        <div className="is-wide">
-          <label className="field-label" htmlFor={`${idPrefix}-key`}>{t('settings.prov.key')}</label>
-          <SecretInput
-            id={`${idPrefix}-key`}
-            testId={`${idPrefix}-secret`}
-            autoComplete="new-password"
-            placeholder={canReuseSavedKey ? t('first.model.keyReuse') : t('settings.prov.key.placeholder')}
-            value={key}
-            disabled={busy}
-            hasSaved={canReuseSavedKey}
-            savedHint={savedApiKeyHint}
-            onChange={(nextVal) => {
-              setKey(nextVal)
-              lastFetchSigRef.current = ''
-              setResult(null)
-              setKeyTestResult(null)
-            }}
-            onTest={urlValid && hasKey ? () => void testKeyOnly() : undefined}
-            testing={testingKey}
-            testLabel={t('settings.model.testBtn')}
-            testResult={keyTestResult}
-          />
-          <p className="settings-hint">{canReuseSavedKey ? t('first.model.keyReuse') : t('settings.prov.key.unset')}</p>
-        </div>
+      <div className="stack gap-2">
+        <label className="field-label" htmlFor={`${idPrefix}-key`}>{t('settings.prov.key')}</label>
+        <SecretInput
+          id={`${idPrefix}-key`}
+          testId={`${idPrefix}-secret`}
+          autoComplete="new-password"
+          placeholder={canReuseSavedKey ? t('first.model.keyReuse') : t('settings.prov.key.placeholder')}
+          value={key}
+          disabled={busy}
+          hasSaved={canReuseSavedKey}
+          savedHint={savedApiKeyHint}
+          onChange={(nextVal) => {
+            setKey(nextVal)
+            lastFetchSigRef.current = ''
+            setResult(null)
+            setKeyTestResult(null)
+          }}
+          onTest={urlValid && hasKey ? () => void testKeyOnly() : undefined}
+          testing={testingKey}
+          testLabel={t('settings.model.testBtn')}
+          testResult={keyTestResult}
+        />
       </div>
 
-      {/* Model selection catalog: auto-fetched from gateway or manually entered by the user */}
+      {/* Model selection catalog: compact summary line by default, expands on click */}
       <div className="model-picker">
-        <div className="stack gap-1">
-          <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
-            <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
-              <strong className="field-label" style={{ margin: 0 }}>{t('first.model.selectTitle')}</strong>
-              {selected.length > 0 && <Pill tone="accent">{t('first.model.selectedCount', { n: selected.length })}</Pill>}
-            </div>
-            <div className="row gap-1 wrap" style={{ alignItems: 'center' }}>
-              {catalog.length > 1 && (
-                <>
-                  <button type="button" className="model-picker-setdef" disabled={busy} onClick={selectAllVisible}>
-                    {t('first.model.selectAll')}
-                  </button>
-                  {selected.length > 0 && (
-                    <button type="button" className="model-picker-setdef" disabled={busy} onClick={clearSelected}>
-                      {t('first.model.clearAll')}
-                    </button>
-                  )}
-                </>
-              )}
-              {canListModels && (
-                <Button size="sm" variant="secondary" icon={fetching ? Loader2 : CloudDownload} disabled={!canFetch} onClick={() => void fetchGatewayModels(true)}>
-                  {fetching ? t('first.model.fetching') : t('first.model.fetch')}
-                </Button>
-              )}
-            </div>
+        <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
+          <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+            {catalog.length > 0 ? (
+              <>
+                <Check size={13} className="model-min-ok-ic" aria-hidden />
+                <code>{primaryModel || selected[0] || catalog[0].id}</code>
+                {selected.length > 0 && <Pill>{t('first.model.selectedCount', { n: selected.length })}</Pill>}
+              </>
+            ) : (
+              <span className="field-label" style={{ margin: 0 }}>{t('first.model.selectTitle')}</span>
+            )}
           </div>
-          <p className="settings-hint">{t('first.model.selectSub')}</p>
+          <div className="row gap-1 wrap" style={{ alignItems: 'center' }}>
+            {canListModels && (
+              <Button size="sm" variant="ghost" icon={fetching ? Loader2 : CloudDownload} disabled={!canFetch} onClick={() => void fetchGatewayModels(true)}>
+                {fetching ? t('first.model.fetching') : t('first.model.fetch')}
+              </Button>
+            )}
+            <button
+              type="button"
+              className="model-min-link is-strong"
+              aria-expanded={modelsOpen}
+              onClick={() => setModelsOpen((v) => !v)}
+            >
+              <span>{t(modelsOpen ? 'botExecPicker.collapse' : 'botExecPicker.change')}</span>
+              <ChevronDown size={12} className={cx('model-min-chev', modelsOpen && 'is-open')} aria-hidden />
+            </button>
+          </div>
         </div>
 
         {fetching && catalog.length === 0 && (
@@ -1116,118 +1074,178 @@ export function ModelApiForm({
             {t('first.model.autoFetching')}
           </p>
         )}
-        {fetchInfo.kind === 'ok' && (
-          <p className="model-picker-status is-ok" role="status">
-            <Check size={14} aria-hidden />{t('first.model.fetched', { n: fetchInfo.count })}
-          </p>
-        )}
         {fetchInfo.kind === 'fail' && (
           <p className="model-picker-status" role="status">{t('first.model.fetchFailed', { reason: fetchInfo.reason })}</p>
         )}
 
-        {catalog.length > 6 && (
-          <div className="model-picker-search">
-            <Search size={14} aria-hidden />
-            <input
-              type="search"
-              className="input"
-              value={search}
-              placeholder={t('first.model.searchPh')}
-              aria-label={t('first.model.searchPh')}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-          </div>
-        )}
+        {(modelsOpen || catalog.length === 0) && (
+          <>
+            {catalog.length > 1 && (
+              <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                <button type="button" className="model-picker-setdef" disabled={busy} onClick={selectAllVisible}>
+                  {t('first.model.selectAll')}
+                </button>
+                {selected.length > 0 && (
+                  <button type="button" className="model-picker-setdef" disabled={busy} onClick={clearSelected}>
+                    {t('first.model.clearAll')}
+                  </button>
+                )}
+              </div>
+            )}
 
-        {catalog.length === 0 ? (
-          !fetching && (
-            <div className="model-picker-empty">
-              <p className="settings-hint">{t('first.model.emptyCatalog')}</p>
-            </div>
-          )
-        ) : (
-          <div className="model-picker-list" role="group" aria-label={t('first.model.selectTitle')}>
-            {filtered.map((m) => {
-              const isChecked = selected.includes(m.id)
-              const isDefault = isChecked && primaryModel === m.id
-              const limitReached = !isChecked && selected.length >= MAX_ENABLED_MODELS
-              return (
-                <div key={m.id} className={cx('model-picker-row', isChecked && 'is-on')}>
-                  <label className="model-picker-check grow">
-                    <input
-                      type="checkbox"
-                      checked={isChecked}
-                      disabled={busy || limitReached}
-                      onChange={() => toggleModel(m.id)}
-                    />
-                    <span className="model-picker-meta">
-                      <span className="model-picker-id">
-                        <code>{m.id}</code>
-                        <span className={cx('model-picker-tag', `is-${m.source}`)}>{t(`first.model.tag.${m.source}`)}</span>
-                      </span>
-                      {m.name && m.name !== m.id && <span className="settings-hint">{m.name}</span>}
-                    </span>
-                  </label>
-                  <div className="row gap-1" style={{ flex: 'none' }}>
-                    {isChecked && (
-                      isDefault ? (
-                        <span className="model-picker-default">
-                          <Star size={12} fill="currentColor" aria-hidden />{t('first.model.defaultBadge')}
+            {catalog.length > 6 && (
+              <div className="model-picker-search">
+                <Search size={14} aria-hidden />
+                <input
+                  type="search"
+                  className="input"
+                  value={search}
+                  placeholder={t('first.model.searchPh')}
+                  aria-label={t('first.model.searchPh')}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+              </div>
+            )}
+
+            {catalog.length > 0 && (
+              <div className="model-picker-list" role="group" aria-label={t('first.model.selectTitle')}>
+                {filtered.map((m) => {
+                  const isChecked = selected.includes(m.id)
+                  const isDefault = isChecked && primaryModel === m.id
+                  const limitReached = !isChecked && selected.length >= MAX_ENABLED_MODELS
+                  return (
+                    <div key={m.id} className={cx('model-picker-row', isChecked && 'is-on')}>
+                      <label className="model-picker-check grow">
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          disabled={busy || limitReached}
+                          onChange={() => toggleModel(m.id)}
+                        />
+                        <span className="model-picker-meta">
+                          <span className="model-picker-id">
+                            <code>{m.id}</code>
+                          </span>
+                          {m.name && m.name !== m.id && <span className="settings-hint">{m.name}</span>}
                         </span>
-                      ) : (
-                        <button type="button" className="model-picker-setdef" disabled={busy} onClick={() => makeDefault(m.id)}>
-                          {t('first.model.setDefault')}
-                        </button>
-                      )
-                    )}
-                    {m.source === 'custom' && (
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        aria-label={t('common.delete')}
-                        title={t('common.delete')}
-                        disabled={busy}
-                        onClick={() => removeCustomModel(m.id)}
-                      >
-                        <X size={13} aria-hidden />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )
-            })}
-            {filtered.length === 0 && <p className="settings-hint" style={{ padding: '8px 4px' }}>{t('first.model.searchEmpty')}</p>}
+                      </label>
+                      <div className="row gap-1" style={{ flex: 'none' }}>
+                        {isChecked && (
+                          isDefault ? (
+                            <span className="model-picker-default">
+                              <Star size={12} fill="currentColor" aria-hidden />{t('first.model.defaultBadge')}
+                            </span>
+                          ) : (
+                            <button type="button" className="model-picker-setdef" disabled={busy} onClick={() => makeDefault(m.id)}>
+                              {t('first.model.setDefault')}
+                            </button>
+                          )
+                        )}
+                        {m.source === 'custom' && (
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            aria-label={t('common.delete')}
+                            title={t('common.delete')}
+                            disabled={busy}
+                            onClick={() => removeCustomModel(m.id)}
+                          >
+                            <X size={13} aria-hidden />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )
+                })}
+                {filtered.length === 0 && <p className="settings-hint" style={{ padding: '8px 4px' }}>{t('first.model.searchEmpty')}</p>}
+              </div>
+            )}
+
+            <div className="model-picker-custom">
+              <input
+                className="input grow"
+                value={customInput}
+                disabled={busy}
+                placeholder={t('first.model.customPh')}
+                aria-label={t('first.model.customPh')}
+                onChange={(e) => setCustomInput(e.target.value)}
+                onCompositionStart={(e) => customModelImeRef.current.onCompositionStart(e.target)}
+                onCompositionEnd={() => customModelImeRef.current.onCompositionEnd()}
+                onBlur={() => customModelImeRef.current.reset()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !customModelImeRef.current.shouldIgnore(e) && !isImeEvent(e)) {
+                    e.preventDefault()
+                    addCustomModel()
+                  }
+                }}
+              />
+              <Button size="sm" variant="secondary" icon={Plus} disabled={busy || !customInput.trim()} onClick={addCustomModel}>
+                {t('first.model.addCustom')}
+              </Button>
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Progressive Gateway Protocol & Base URL (shown automatically for Custom preset, or on click) */}
+      <div>
+        {activePresetId !== 'custom' && (
+          <button
+            type="button"
+            className="model-min-link"
+            aria-expanded={editEndpoint}
+            disabled={busy}
+            onClick={() => setEditEndpoint((v) => !v)}
+          >
+            <ChevronDown size={12} className={cx('model-min-chev', editEndpoint && 'is-open')} aria-hidden />
+            <span>{t('settings.model.gatewayAdvFold')}</span>
+          </button>
+        )}
+        {(activePresetId === 'custom' || editEndpoint) && (
+          <div className="model-cfg-grid" style={{ marginTop: 8 }}>
+            <div>
+              <label className="field-label" htmlFor={`${idPrefix}-protocol`}>{t('first.model.protocol')}</label>
+              <SelectField
+                id={`${idPrefix}-protocol`}
+                value={protocol}
+                disabled={busy}
+                ariaLabel={t('first.model.protocol')}
+                sheetTitle={t('first.model.protocol')}
+                options={[
+                  { value: 'anthropic', label: 'Anthropic (Claude)' },
+                  { value: 'openai', label: 'OpenAI Compatible' },
+                ]}
+                onChange={(v) => switchProtocol(v as ModelInput['protocol'])}
+              />
+            </div>
+            <div>
+              <label className="field-label" htmlFor={`${idPrefix}-url`}>{t('settings.prov.url')}</label>
+              <input
+                id={`${idPrefix}-url`}
+                className="input"
+                inputMode="url"
+                placeholder={urlPlaceholder}
+                value={url}
+                disabled={busy}
+                onChange={(e) => {
+                  const nextUrl = e.target.value
+                  setUrl(nextUrl)
+                  lastFetchSigRef.current = ''
+                  setResult(null)
+                  setFetchInfo({ kind: 'idle' })
+                  if (lastFetchedUrlRef.current && !sameGatewayUrl(nextUrl, lastFetchedUrlRef.current, protocol)) {
+                    setGatewayModels([])
+                  }
+                }}
+              />
+            </div>
           </div>
         )}
-
-        <div className="model-picker-custom">
-          <input
-            className="input grow"
-            value={customInput}
-            disabled={busy}
-            placeholder={t('first.model.customPh')}
-            aria-label={t('first.model.customPh')}
-            onChange={(e) => setCustomInput(e.target.value)}
-            onCompositionStart={(e) => customModelImeRef.current.onCompositionStart(e.target)}
-            onCompositionEnd={() => customModelImeRef.current.onCompositionEnd()}
-            onBlur={() => customModelImeRef.current.reset()}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !customModelImeRef.current.shouldIgnore(e) && !isImeEvent(e)) {
-                e.preventDefault()
-                addCustomModel()
-              }
-            }}
-          />
-          <Button size="sm" variant="secondary" icon={Plus} disabled={busy || !customInput.trim()} onClick={addCustomModel}>
-            {t('first.model.addCustom')}
-          </Button>
-        </div>
       </div>
 
       <div className="row gap-2 wrap between" style={{ alignItems: 'center' }}>
         <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
           {isDirty && <Pill tone="warn">{t('settings.model.dirtyBadge')}</Pill>}
-          {!isDirty && configured && !result && <span className="settings-hint">{t('first.model.saved')}</span>}
         </div>
         <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
           {isDirty && (
@@ -1271,17 +1289,13 @@ export function ModelConfiguration({ go, onConfigured }: { go?: PageProps['go'];
     <Card className="settings-card" data-testid="model-config-card">
       <div className="stack gap-3">
         <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
-          <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
-            <h3>{t('first.model.title')}</h3>
-            {(bridge || isRemote) && (
-              <Pill tone={isRemote ? 'accent' : undefined} data-testid="model-storage-mode">
-                {t(isRemote ? 'settings.model.mode.remoteHub' : 'settings.model.mode.localKeychain')}
-              </Pill>
-            )}
-          </div>
-          {(bridge || isRemote) && <Pill tone={configured ? 'ok' : undefined}>{t(configured ? 'settings.prov.status.ok' : 'settings.prov.key.unset')}</Pill>}
+          <h3>{t('first.model.title')}</h3>
+          {(bridge || isRemote) && (
+            <Pill tone={configured ? 'ok' : undefined} data-testid="model-storage-mode">
+              {t(configured ? 'settings.prov.status.ok' : 'settings.prov.key.unset')}
+            </Pill>
+          )}
         </div>
-        <p className="settings-hint">{t(isRemote ? 'settings.model.remoteSub' : 'settings.model.sub')}</p>
         <div className={bridge || isRemote ? 'settings-panel' : undefined}>
           <ModelApiForm
             idPrefix="settings-api"

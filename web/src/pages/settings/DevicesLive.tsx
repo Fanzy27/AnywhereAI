@@ -6,11 +6,12 @@
  *  - One-time pairing codes (with QR), folded web/API tokens, and device revoke
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, CheckCircle2, KeyRound, Loader2, ShieldOff, Server, Plug, Unplug, Trash2, RefreshCw, SlidersHorizontal } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, KeyRound, Loader2, MoreHorizontal, ShieldOff, Server, Plug, Unplug, Trash2, RefreshCw, SlidersHorizontal } from 'lucide-react'
 import { Check, ChevronDown, Copy, Laptop, Pencil, Plus, Smartphone, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { copyText } from '../../lib/clipboard'
-import { Button, Card, ConfirmDialog, DeviceTile, EmptyState, Overlay, Pill, QrCode, Segmented, StatusLabel, cx } from '../../ui'
+import { Button, Card, ConfirmDialog, ContextMenu, DeviceTile, Dot, EmptyState, Overlay, Pill, QrCode, Segmented, cx } from '../../ui'
+import type { ContextMenuAnchor, ContextMenuEntry } from '../../ui'
 import { createImeGuard, isImeEvent } from '../../ui/ime'
 import { useT, useLang } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -87,6 +88,8 @@ export function DevicesLive({ go }: { go?: PageProps['go'] } = {}) {
   const [renameDraft, setRenameDraft] = useState('')
   const [renameBusy, setRenameBusy] = useState(false)
   const renameImeRef = useRef(createImeGuard())
+  const [expandedDevId, setExpandedDevId] = useState<string | null>(null)
+  const [devMenu, setDevMenu] = useState<{ title: string; anchor: ContextMenuAnchor; items: ContextMenuEntry[] } | null>(null)
 
   const refreshRelays = useCallback(async () => {
     if (!window.aaRemote) return
@@ -279,10 +282,52 @@ export function DevicesLive({ go }: { go?: PageProps['go'] } = {}) {
             .filter((x) => Boolean(x.label))
           const lastActivity = raw?.lastUsedAt ?? raw?.createdAt
           const isRenaming = renamingId === d.id
+          const isExpanded = expandedDevId === d.id
           const relayOnline = Boolean(matchedRelay && (matchedRelay.state === 'online' || matchedRelay.state === 'connecting'))
           const diagCmd = isSshRelay && sshLabel
             ? `ssh -T ${sshLabel} "which claude codex || true"`
             : 'anywhereai node status'
+          const openDeviceMenu = (anchor: ContextMenuAnchor) => {
+            const items: ContextMenuEntry[] = [
+              {
+                id: 'rename',
+                label: t('settings.dev.rename'),
+                icon: <Pencil size={14} aria-hidden />,
+                onSelect: () => startRename(d),
+              },
+            ]
+            if (window.aaRemote && matchedRelay) {
+              items.push({
+                id: 'manage-agents',
+                label: t('settings.relay.manageAgents'),
+                icon: <SlidersHorizontal size={14} aria-hidden />,
+                onSelect: () => { setEditingRelay(matchedRelay); setRelayModalOpen(true) },
+              })
+              items.push({
+                id: 'toggle-relay',
+                label: relayOnline ? t('settings.relay.disconnect') : t('settings.relay.reconnect'),
+                icon: relayOnline ? <Unplug size={14} aria-hidden /> : <Plug size={14} aria-hidden />,
+                disabled: relayBusyId === matchedRelay.id,
+                onSelect: () => void toggleRelay(matchedRelay),
+              })
+              items.push({
+                id: 'remove-relay',
+                label: t('common.delete'),
+                icon: <Trash2 size={14} aria-hidden />,
+                disabled: relayBusyId === matchedRelay.id,
+                onSelect: () => setRemoveRelayTarget(matchedRelay),
+              })
+            }
+            items.push({
+              id: 'revoke',
+              label: t('settings.dev.revoke'),
+              icon: <ShieldOff size={14} aria-hidden />,
+              danger: true,
+              disabled: revokingId === d.id,
+              onSelect: () => setRevoke(d),
+            })
+            setDevMenu({ title: d.name, anchor, items })
+          }
           return (
             <Card key={d.id} className="settings-dev" pad={false}>
               <div className="settings-dev-head">
@@ -334,111 +379,59 @@ export function DevicesLive({ go }: { go?: PageProps['go'] } = {}) {
                         </button>
                       </span>
                     ) : (
-                      <>
-                        <span className="settings-dev-name clamp-1">{d.name}</span>
-                        <button
-                          type="button"
-                          className="icon-btn settings-dev-rename-btn"
-                          data-testid={`device-rename-btn-${d.id}`}
-                          aria-label={t('settings.dev.rename')}
-                          title={t('settings.dev.rename')}
-                          onClick={() => startRename(d)}
-                        >
-                          <Pencil size={13} aria-hidden />
-                        </button>
-                      </>
+                      <span className="settings-dev-name clamp-1">{d.name}</span>
                     )}
-                    {isThisDevice && <Pill tone="accent">{t('settings.dev.thisDevice')}</Pill>}
-                    {isSshRelay && <Pill tone="accent">{t('settings.relay.badge')}</Pill>}
-                    {matchedRelay && <Pill>{t(matchedRelay.autoConnect ? 'settings.relay.autoBadge' : 'settings.relay.manualBadge')}</Pill>}
-                    {kind === 'mobile' && <Pill>{t('settings.dev.mobileBadge')}</Pill>}
-                    {deviceVersion && (
-                      <Pill tone={deviceOutdated ? 'warn' : undefined}>
-                        {deviceOutdated && updateState.latestVersion
-                          ? `${t('update.devices.versionBadge', { version: deviceVersion })} · ${t('update.devices.outdated', { version: updateState.latestVersion })}`
-                          : t('update.devices.versionBadge', { version: deviceVersion })}
-                      </Pill>
+                    {kind !== 'mobile' && (
+                      <span title={t(`status.device.${d.state}`)}>
+                        <Dot state={d.state === 'offline' ? 'offline' : 'online'} />
+                      </span>
+                    )}
+                    {isThisDevice && <span className="settings-meta-chip">{t('settings.dev.thisDevice')}</span>}
+                    {deviceOutdated && updateState.latestVersion && (
+                      <span className="settings-meta-chip is-warn">
+                        {t('update.devices.outdated', { version: updateState.latestVersion })}
+                      </span>
                     )}
                   </span>
                   {kind === 'mobile' ? (
-                    <span className="row gap-3 wrap settings-hint">
-                      <span>{t('settings.dev.mobileClient')}</span>
-                      <span>{t('live.dev.platform', { p: d.platform })}</span>
-                      {lastActivity ? <span>{t('settings.dev.lastSeen', { when: relTime(new Date(lastActivity).toISOString(), lang) })}</span> : null}
+                    <span className="settings-meta-chips">
+                      <span className="settings-meta-chip">{t('live.dev.platform', { p: d.platform })}</span>
+                      {lastActivity ? (
+                        <span className="settings-hint">{t('settings.dev.lastSeen', { when: relTime(new Date(lastActivity).toISOString(), lang) })}</span>
+                      ) : null}
                     </span>
                   ) : (
-                    <>
-                      <span className="row gap-3 wrap settings-hint">
-                        <StatusLabel state={d.state} kind="device" />
-                        <span>{d.state === 'offline' ? t('settings.dev.lastSeen', { when: relTime(d.lastSeen, lang) }) : t('settings.dev.activeNow')}</span>
-                        <span>{t('live.dev.platform', { p: d.platform })}</span>
-                        {sshLabel && <span>SSH: <code>{sshLabel}</code>{remoteHome ? ` (${remoteHome})` : ''}</span>}
-                      </span>
-                      <span className="row gap-1 wrap settings-hint" style={{ alignItems: 'center' }}>
-                        <span>{t(isSshRelay ? 'settings.dev.remoteAgents' : 'settings.dev.agents')}：</span>
-                        {agentEntries.length === 0 ? (
-                          <span>{t('live.dev.noAgents')}</span>
-                        ) : agentEntries.map((ag, idx) => (
-                          go ? (
-                            <button
-                              key={`${ag.id || ag.label}-${idx}`}
-                              type="button"
-                              className="settings-dev-agent-chip"
-                              title={t('settings.dev.manageAgent', { name: ag.label })}
-                              onClick={() => go('settings', 'agents')}
-                            >
-                              {ag.label}
-                            </button>
-                          ) : (
-                            <span key={`${ag.id || ag.label}-${idx}`} className="settings-dev-agent-chip is-static">{ag.label}</span>
-                          )
-                        ))}
-                      </span>
-                      <DeviceLiveDetail raw={raw} />
-                      {d.state === 'offline' && (
-                        <div className="settings-dev-offline-diag" data-testid={`device-offline-diag-${d.id}`}>
-                          <div className="row gap-2" style={{ alignItems: 'center' }}>
-                            <AlertTriangle size={13} aria-hidden />
-                            <strong>{t('settings.dev.offlineDiagTitle')}</strong>
-                            {matchedRelay?.error && <span className="settings-err clamp-1">{matchedRelay.error}</span>}
-                          </div>
-                          <span className="settings-hint">
-                            {t(isSshRelay ? 'settings.dev.offlineDiagRelayHint' : 'settings.dev.offlineDiagHint')}
-                          </span>
-                          <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
-                            <code className="settings-dev-diag-cmd">{diagCmd}</code>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              icon={Copy}
-                              onClick={() => {
-                                void copyText(diagCmd).then((ok) =>
-                                  toast(t(ok ? 'settings.dev.reconnectCopied' : 'sources.copyFailed'), { tone: ok ? 'ok' : 'danger' }),
-                                )
-                              }}
-                            >
-                              {t('settings.dev.copyReconnect')}
-                            </Button>
-                          </div>
-                        </div>
-                      )}
-                    </>
+                    <span className="settings-meta-chips">
+                      {agentEntries.length === 0 ? (
+                        <span className="settings-hint">{t('live.dev.noAgents')}</span>
+                      ) : agentEntries.map((ag, idx) => (
+                        go ? (
+                          <button
+                            key={`${ag.id || ag.label}-${idx}`}
+                            type="button"
+                            className="settings-dev-agent-chip"
+                            title={t('settings.dev.manageAgent', { name: ag.label })}
+                            onClick={() => go('settings', 'agents')}
+                          >
+                            {ag.label}
+                          </button>
+                        ) : (
+                          <span key={`${ag.id || ag.label}-${idx}`} className="settings-dev-agent-chip is-static">{ag.label}</span>
+                        )
+                      ))}
+                    </span>
                   )}
                 </span>
-                <div className="row gap-2 wrap" style={{ flexShrink: 0 }}>
-                  {window.aaRemote && matchedRelay && (
+                <div className="row gap-1" style={{ flexShrink: 0, alignItems: 'center' }}>
+                  {window.aaRemote && matchedRelay && !relayOnline && (
                     <Button
-                      variant={relayOnline ? 'ghost' : 'primary'}
+                      variant="primary"
                       size="sm"
-                      icon={relayOnline ? Unplug : Plug}
+                      icon={Plug}
                       disabled={relayBusyId === matchedRelay.id}
                       onClick={() => void toggleRelay(matchedRelay)}
                     >
-                      {relayBusyId === matchedRelay.id
-                        ? t('settings.relay.connecting')
-                        : relayOnline
-                          ? t('settings.relay.disconnect')
-                          : t('settings.relay.reconnect')}
+                      {relayBusyId === matchedRelay.id ? t('settings.relay.connecting') : t('settings.relay.reconnect')}
                     </Button>
                   )}
                   {window.aaRemote && isSshRelay && d.state === 'offline' && !matchedRelay && sshHost && (
@@ -461,19 +454,77 @@ export function DevicesLive({ go }: { go?: PageProps['go'] } = {}) {
                       {relayBusyId === d.id ? t('settings.relay.connecting') : t('settings.relay.connectHere')}
                     </Button>
                   )}
-                  {matchedRelay && (
-                    <>
-                      <Button variant="ghost" size="sm" icon={SlidersHorizontal} onClick={() => { setEditingRelay(matchedRelay); setRelayModalOpen(true) }}>
-                        {t('settings.relay.manageAgents')}
-                      </Button>
-                      <Button variant="ghost" size="sm" icon={Trash2} disabled={relayBusyId === matchedRelay.id} onClick={() => setRemoveRelayTarget(matchedRelay)}>
-                        {t('common.delete')}
-                      </Button>
-                    </>
+                  {kind !== 'mobile' && (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      aria-expanded={isExpanded}
+                      aria-label={t('settings.dev.details')}
+                      title={t('settings.dev.details')}
+                      onClick={() => setExpandedDevId(isExpanded ? null : d.id)}
+                    >
+                      <ChevronDown size={15} aria-hidden className={cx('settings-chev', isExpanded && 'is-open')} />
+                    </button>
                   )}
-                  <Button variant="danger" size="sm" icon={ShieldOff} disabled={revokingId === d.id} onClick={() => setRevoke(d)}>{t('settings.dev.revoke')}</Button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    data-testid={`device-more-btn-${d.id}`}
+                    aria-label={t('common.more')}
+                    onClick={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect()
+                      openDeviceMenu({ kind: 'point', x: rect.right, y: rect.bottom + 4 })
+                    }}
+                  >
+                    <MoreHorizontal size={16} aria-hidden />
+                  </button>
                 </div>
               </div>
+              {kind !== 'mobile' && (isExpanded || d.state === 'offline') && (
+                <div className="settings-dev-details">
+                  {isExpanded && (
+                    <>
+                      <span className="settings-meta-chips">
+                        <span className="settings-meta-chip">{t('live.dev.platform', { p: d.platform })}</span>
+                        {deviceVersion && <span className="settings-meta-chip">{t('update.devices.versionBadge', { version: deviceVersion })}</span>}
+                        {isSshRelay && <span className="settings-meta-chip">{t('settings.relay.badge')}</span>}
+                        {sshLabel && <span className="settings-meta-chip">SSH {sshLabel}{remoteHome ? ` (${remoteHome})` : ''}</span>}
+                        <span className="settings-hint">
+                          {d.state === 'offline' ? t('settings.dev.lastSeen', { when: relTime(d.lastSeen, lang) }) : t('settings.dev.activeNow')}
+                        </span>
+                      </span>
+                      <DeviceLiveDetail raw={raw} />
+                    </>
+                  )}
+                  {d.state === 'offline' && (
+                    <div className="settings-dev-offline-diag" data-testid={`device-offline-diag-${d.id}`}>
+                      <div className="row gap-2" style={{ alignItems: 'center' }}>
+                        <AlertTriangle size={13} aria-hidden />
+                        <strong>{t('settings.dev.offlineDiagTitle')}</strong>
+                        {matchedRelay?.error && <span className="settings-err clamp-1">{matchedRelay.error}</span>}
+                      </div>
+                      <span className="settings-hint">
+                        {t(isSshRelay ? 'settings.dev.offlineDiagRelayHint' : 'settings.dev.offlineDiagHint')}
+                      </span>
+                      <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                        <code className="settings-dev-diag-cmd">{diagCmd}</code>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          icon={Copy}
+                          onClick={() => {
+                            void copyText(diagCmd).then((ok) =>
+                              toast(t(ok ? 'settings.dev.reconnectCopied' : 'sources.copyFailed'), { tone: ok ? 'ok' : 'danger' }),
+                            )
+                          }}
+                        >
+                          {t('settings.dev.copyReconnect')}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </Card>
           )
         })}
@@ -503,9 +554,9 @@ export function DevicesLive({ go }: { go?: PageProps['go'] } = {}) {
                       </Pill>
                       <Pill>{t(r.autoConnect ? 'settings.relay.autoBadge' : 'settings.relay.manualBadge')}</Pill>
                     </div>
-                    <span className="settings-hint" style={{ fontSize: 12 }}>
-                      {t('settings.relay.agentsList', { list: r.agents.join(', ') || '—' })}
-                      {r.error ? ` · ${r.error}` : ''}
+                    <span className="settings-meta-chips">
+                      {r.agents.length > 0 ? r.agents.map((ag) => <span key={ag} className="settings-meta-chip">{ag}</span>) : <span className="settings-hint">—</span>}
+                      {r.error && <span className="settings-err">{r.error}</span>}
                     </span>
                   </div>
                   <div className="row gap-2 wrap">
@@ -579,6 +630,13 @@ export function DevicesLive({ go }: { go?: PageProps['go'] } = {}) {
         onConfirm={() => { if (revoke) void doRevoke(revoke) }}
         onClose={() => setRevoke(null)}
       />
+      <ContextMenu
+        open={Boolean(devMenu)}
+        anchor={devMenu?.anchor ?? null}
+        title={devMenu?.title}
+        items={devMenu?.items ?? []}
+        onClose={() => setDevMenu(null)}
+      />
       <ConfirmDialog
         open={!!removeRelayTarget}
         danger
@@ -614,7 +672,7 @@ function DeviceLiveDetail({ raw }: { raw: HubDevice | undefined }) {
         <details className="settings-dev-tools-fold">
           <summary className="settings-hint">{t('settings.dev.tools.count', { n: tools.length })}</summary>
           <div className="row gap-2 wrap" style={{ marginTop: 6 }}>
-            {tools.map((x) => <span key={x.name} title={x.description ?? ''} className="settings-dev-tool">{x.name} · {t(`settings.dev.tier.${x.tier}`)}</span>)}
+            {tools.map((x) => <span key={x.name} title={x.description ?? ''} className="settings-dev-tool">{x.name} ({t(`settings.dev.tier.${x.tier}`)})</span>)}
           </div>
         </details>
       )}

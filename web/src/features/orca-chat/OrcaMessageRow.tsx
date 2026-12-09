@@ -913,7 +913,7 @@ export const AssistantMsg = memo(function AssistantMsg({
   chiefSession: boolean
   canResult: boolean
   onResult: (id: string, text: string, on: boolean) => void
-  onForkMessage?: (at: number) => void
+  onForkMessage?: (at: number, seq?: number) => void
   onReply?: (m: { id: string; text: string }) => void
   onOpenFile?: (target: FileOpenRequest) => void
   onOpenWorkSession?: (sessionId: string) => void
@@ -991,7 +991,7 @@ export const AssistantMsg = memo(function AssistantMsg({
           )}
           <CopyActionButton text={n.text} size={16} />
           {canForkAssistantMessage({ chiefSession, hasHandler: Boolean(onForkMessage), turnMeta }) && (
-            <button type="button" className="cx-act" onClick={() => onForkMessage!(n.at)} aria-label={t('chat.fork.action')} title={t('chat.fork.action')}>
+            <button type="button" className="cx-act" onClick={() => onForkMessage!(turnMeta?.endedAt ?? n.at, turnMeta?.endedSeq ?? n.seq)} aria-label={t('chat.fork.action')} title={t('chat.fork.action')}>
               <GitFork size={16} aria-hidden />
             </button>
           )}
@@ -1019,6 +1019,7 @@ export const AssistantMsg = memo(function AssistantMsg({
   && a.go === b.go
   && a.tail === b.tail
   && a.turnMeta?.endedAt === b.turnMeta?.endedAt
+  && a.turnMeta?.endedSeq === b.turnMeta?.endedSeq
   && a.turnMeta?.tokens === b.turnMeta?.tokens)
 
 export function goalText(goal: Record<string, unknown> | null | undefined): string {

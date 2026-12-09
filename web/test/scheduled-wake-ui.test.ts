@@ -112,8 +112,8 @@ test('Web schedule formatting, watcher status tones, QueueDock badges for custom
 
     export function renderQueue(lang: 'zh' | 'en') {
       const items: QueuedMsg[] = [
-        { id: 'q-sched', text: '每2小时喝水提醒', origin: { kind: 'automation', source: 'wake:custom_rule' }, cancellable: false },
-        { id: 'q-watch', text: '上海→东京机票跌破 ¥1800', origin: { kind: 'automation', source: 'wake:watcher_triggered' }, cancellable: false },
+        { id: 'q-sched', text: '每2小时喝水提醒', origin: { kind: 'automation', source: 'wake:custom_rule' } },
+        { id: 'q-watch', text: '上海→东京机票跌破 ¥1800', origin: { kind: 'automation', source: 'wake:watcher_triggered' } },
         { id: 'q-user', text: '顺便看下酒店价格', origin: { kind: 'user' }, cancellable: true },
       ]
       return renderToStaticMarkup(
@@ -154,9 +154,15 @@ test('Web schedule formatting, watcher status tones, QueueDock badges for custom
   assert.match(qZh, /data-queue-item="q-sched"[\s\S]*?>提醒<[\s\S]*?每2小时喝水提醒/)
   assert.match(qZh, /data-queue-item="q-watch"[\s\S]*?>监控<[\s\S]*?上海→东京机票跌破/)
   const qRows = [...qZh.matchAll(/<li[^>]*data-queue-item="([^"]+)"[^>]*>[\s\S]*?<\/li>/g)]
-  assert.doesNotMatch(qRows[0]![0], /data-queue-action="remove"/)
-  assert.doesNotMatch(qRows[1]![0], /data-queue-action="remove"/)
+  assert.match(qRows[0]![0], /data-queue-action="remove"/)
+  assert.match(qRows[0]![0], /data-queue-action="interrupt"/)
+  assert.doesNotMatch(qRows[0]![0], /data-queue-action="edit"/)
+  assert.match(qRows[1]![0], /data-queue-action="remove"/)
+  assert.match(qRows[1]![0], /data-queue-action="interrupt"/)
+  assert.doesNotMatch(qRows[1]![0], /data-queue-action="edit"/)
   assert.match(qRows[2]![0], /data-queue-action="remove"/)
+  assert.match(qRows[2]![0], /data-queue-action="edit"/)
+  assert.match(qRows[2]![0], /data-queue-action="interrupt"/)
 
   const qEn = mod.renderQueue('en')
   assert.match(qEn, />Reminder</)

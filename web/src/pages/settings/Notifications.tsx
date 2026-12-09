@@ -1,7 +1,7 @@
 /** Settings > Notifications & proactivity: server-backed proactivity controls, human-readable rules, Web Push, and diagnostics. */
 import { useEffect, useRef, useState } from 'react'
 import { BellRing, Cloud, Play } from 'lucide-react'
-import { Pencil, RefreshCw, Smartphone, Trash2 } from '../../ui/icons'
+import { Pencil, Plus, RefreshCw, Smartphone, Trash2 } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { Button, Card, ConfirmDialog, Pill, SectionHeader, Segmented, SelectField, Switch, TimeField } from '../../ui'
 import { createImeGuard, isImeEvent } from '../../ui/ime'
@@ -217,6 +217,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
   const numInputImeRef = useRef(createImeGuard())
   const [subTab, setSubTab] = useState<'general' | 'rules' | 'history'>('general')
   const [pendingSubTab, setPendingSubTab] = useState<'general' | 'rules' | 'history' | null>(null)
+  const [newRuleOpen, setNewRuleOpen] = useState(false)
   const hasUnsavedRuleDraft = Boolean(editingRuleId || editingWatcherId || ruleName.trim() || ruleText.trim())
   const requestSubTab = (next: 'general' | 'rules' | 'history') => {
     if (next === subTab) return
@@ -245,13 +246,13 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
       parts.push(formatScheduleConditionSummary(r.condition, t))
     } else if (r.triggerKind === 'doc_change') {
       const glob = typeof r.condition?.pathGlob === 'string' ? r.condition.pathGlob : ''
-      parts.push(glob ? `${t('settings.notif.rules.kind.doc')} · ${glob}` : t('settings.notif.rules.kind.doc'))
+      parts.push(glob ? `${t('settings.notif.rules.kind.doc')} ${glob}` : t('settings.notif.rules.kind.doc'))
     } else {
       const kinds = Array.isArray(r.condition?.kinds) ? r.condition.kinds.map((k) => eventLabel(String(k))) : []
-      parts.push(kinds.length ? `${t('settings.notif.rules.kind.event')} · ${kinds.join(' / ')}` : t('settings.notif.rules.kind.event'))
+      parts.push(kinds.length ? `${t('settings.notif.rules.kind.event')} ${kinds.join(' / ')}` : t('settings.notif.rules.kind.event'))
     }
     if (r.action?.kind) parts.push(t(`settings.notif.rules.action.${r.action.kind === 'ignore' ? 'ignore' : 'wake'}`))
-    return parts.join(' · ')
+    return parts.join('  ')
   }
 
   const loadPro = () => {
@@ -414,7 +415,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
       await new HubClient({ hub: () => getHub() ?? null }).request('POST', '/api/v1/proactive/rules', {
         body: { name: ruleName.trim(), triggerKind: ruleKind, condition, action: { kind: ruleAction, ...(ruleText.trim() ? { text: ruleText.trim() } : {}) } },
       })
-      setRuleName(''); setRuleText(''); loadRules(); toast(t('settings.notif.rules.added'), { tone: 'ok' })
+      setRuleName(''); setRuleText(''); setNewRuleOpen(false); loadRules(); toast(t('settings.notif.rules.added'), { tone: 'ok' })
     } catch { toast(t('settings.notif.rules.failed'), { tone: 'danger' }) }
   }
 
@@ -664,7 +665,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
     }
   }
 
-  const kindStats = wakes === null ? '' : Object.entries(wakes.byKind).sort((a, b) => b[1].total - a[1].total).slice(0, 6).map(([k, c]) => `${wakeKindLabel(k)} ${c.total}`).join(' · ')
+  const kindStats = !wakes?.byKind ? '' : Object.entries(wakes.byKind).sort((a, b) => b[1].total - a[1].total).slice(0, 6).map(([k, c]) => `${wakeKindLabel(k)} ${c.total}`).join('  ')
 
   return (
     <div className="settings-stack">
@@ -707,12 +708,6 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
         <Card className="settings-card" data-testid="quiet-hours-card">
           <SectionHeader
             title={t('settings.notif.quiet.title')}
-            sub={quietRange.active
-              ? t('settings.notif.quiet.subActive', {
-                  window: `${quiet.start}–${quiet.end}`,
-                  mode: t(`settings.notif.quiet.onEnd.${quiet.onEnd}`),
-                })
-              : t('settings.notif.quiet.subOff')}
             action={
               <div className="row gap-2" style={{ alignItems: 'center' }}>
                 <Saved id="notif-quiet" />
@@ -726,7 +721,6 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
           <div className="settings-row">
             <div className="settings-row-text">
               <span className="settings-row-label">{t('settings.notif.quiet.enable')}</span>
-              <span className="settings-hint">{t('settings.notif.quiet.enableHint')}</span>
             </div>
             <div className="settings-row-ctl">
               <Switch
@@ -740,22 +734,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
           <div className="settings-row">
             <div className="settings-row-text">
               <span className="settings-row-label">{t('settings.notif.quiet.window')}</span>
-              <span className="settings-hint">
-                {quietRange.kind === 'cross_midnight'
-                  ? t('settings.notif.quiet.windowCross', { start: quiet.start, end: quiet.end, tz: quiet.timezone })
-                  : quietRange.kind === 'same_day'
-                    ? t('settings.notif.quiet.windowSameDay', { start: quiet.start, end: quiet.end, tz: quiet.timezone })
-                    : quietRange.kind === 'equal'
-                      ? t('settings.notif.quiet.windowEqual', { tz: quiet.timezone })
-                      : t('settings.notif.quiet.windowOff', { tz: quiet.timezone })}
-              </span>
-              {quiet.timezone !== localTz && (
-                <div>
-                  <Button size="sm" variant="ghost" onClick={() => void patchQuiet({ timezone: localTz })}>
-                    {t('settings.notif.quiet.useLocalTz', { tz: localTz })}
-                  </Button>
-                </div>
-              )}
+              <span className="settings-hint">{quiet.timezone}</span>
             </div>
             <div className="settings-row-ctl">
               <div className="settings-time-range">
@@ -780,165 +759,186 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
             </div>
           </div>
 
-          <div className="settings-row">
-            <div className="settings-row-text">
-              <span className="settings-row-label">{t('settings.notif.quiet.onEnd')}</span>
-              <span className="settings-hint">{t('settings.notif.quiet.onEndHint')}</span>
-            </div>
-            <div className="settings-row-ctl">
-              <Segmented<QuietEndAction>
-                value={quiet.onEnd}
-                label={t('settings.notif.quiet.onEnd')}
-                options={[
-                  { value: 'digest', label: t('settings.notif.quiet.onEnd.digest') },
-                  { value: 'drop', label: t('settings.notif.quiet.onEnd.drop') },
-                ]}
-                onChange={(v) => void patchQuiet({ onEnd: v })}
-              />
-            </div>
-          </div>
-
-          <div className="stack gap-2" data-testid="quiet-hours-categories">
-            <div className="stack gap-1">
-              <span className="settings-row-label">{t('settings.notif.quiet.categoriesTitle')}</span>
-              <span className="settings-hint">{t('settings.notif.quiet.categoriesHint')}</span>
-            </div>
-            {QUIET_CATEGORIES.map((cat) => {
-              const silenced = quiet.categories[cat]
-              return (
-                <div key={cat} className="settings-row" data-testid={`quiet-cat-${cat}`}>
+          <Advanced title={t('settings.notif.quiet.moreFold')}>
+            <div className="stack gap-2">
+              {quiet.timezone !== localTz && (
+                <div className="settings-row">
                   <div className="settings-row-text">
-                    <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
-                      <span className="settings-row-label">{t(`settings.notif.quiet.cat.${cat}`)}</span>
-                      <Pill tone={silenced ? 'warn' : 'ok'}>
-                        {silenced ? t('settings.notif.quiet.badge.silenced') : t('settings.notif.quiet.badge.bypass')}
-                      </Pill>
+                    <span className="settings-hint">
+                      {quietRange.kind === 'cross_midnight'
+                        ? t('settings.notif.quiet.windowCross', { start: quiet.start, end: quiet.end, tz: quiet.timezone })
+                        : quietRange.kind === 'same_day'
+                          ? t('settings.notif.quiet.windowSameDay', { start: quiet.start, end: quiet.end, tz: quiet.timezone })
+                          : quietRange.kind === 'equal'
+                            ? t('settings.notif.quiet.windowEqual', { tz: quiet.timezone })
+                            : t('settings.notif.quiet.windowOff', { tz: quiet.timezone })}
                     </span>
-                    <span className="settings-hint">{t(`settings.notif.quiet.cat.${cat}Hint`)}</span>
                   </div>
                   <div className="settings-row-ctl">
-                    <Switch
-                      checked={silenced}
-                      onChange={(v) => void patchQuiet({ categories: { [cat]: v } })}
-                      label={t(`settings.notif.quiet.cat.${cat}`)}
-                    />
+                    <Button size="sm" variant="ghost" onClick={() => void patchQuiet({ timezone: localTz })}>
+                      {t('settings.notif.quiet.useLocalTz', { tz: localTz })}
+                    </Button>
                   </div>
                 </div>
-              )
-            })}
-          </div>
+              )}
+
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <span className="settings-row-label">{t('settings.notif.quiet.onEnd')}</span>
+                </div>
+                <div className="settings-row-ctl">
+                  <Segmented<QuietEndAction>
+                    value={quiet.onEnd}
+                    label={t('settings.notif.quiet.onEnd')}
+                    options={[
+                      { value: 'digest', label: t('settings.notif.quiet.onEnd.digest') },
+                      { value: 'drop', label: t('settings.notif.quiet.onEnd.drop') },
+                    ]}
+                    onChange={(v) => void patchQuiet({ onEnd: v })}
+                  />
+                </div>
+              </div>
+
+              <div className="stack gap-2" data-testid="quiet-hours-categories">
+                {QUIET_CATEGORIES.map((cat) => {
+                  const silenced = quiet.categories[cat]
+                  return (
+                    <div key={cat} className="settings-row" data-testid={`quiet-cat-${cat}`}>
+                      <div className="settings-row-text">
+                        <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                          <span className="settings-row-label">{t(`settings.notif.quiet.cat.${cat}`)}</span>
+                          <Pill tone={silenced ? 'warn' : 'ok'}>
+                            {silenced ? t('settings.notif.quiet.badge.silenced') : t('settings.notif.quiet.badge.bypass')}
+                          </Pill>
+                        </span>
+                      </div>
+                      <div className="settings-row-ctl">
+                        <Switch
+                          checked={silenced}
+                          onChange={(v) => void patchQuiet({ categories: { [cat]: v } })}
+                          label={t(`settings.notif.quiet.cat.${cat}`)}
+                        />
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          </Advanced>
         </Card>
       )}
 
       {live && subTab === 'general' && pro && (
         <Card className="settings-card">
-          <SectionHeader title={t('settings.notif.pro.title')} sub={t('settings.notif.pro.sub')} />
+          <SectionHeader title={t('settings.notif.pro.title')} />
           <div className="settings-row">
             <div className="settings-row-text">
               <span className="settings-row-label">{t('settings.notif.pro.enable')}<Saved id="notif-pro-enable" /></span>
-              <span className="settings-hint">{t('settings.notif.pro.enableHint')}</span>
             </div>
             <div className="settings-row-ctl">
               <Switch checked={pro.enabled} onChange={(v) => void patchPro({ enabled: v }, 'notif-pro-enable')} label={t('settings.notif.pro.enable')} />
             </div>
           </div>
 
-          <div className="settings-row">
-            <div className="settings-row-text">
-              <span className="settings-row-label">{t('settings.notif.pro.max')}<Saved id="notif-max" /></span>
-              <span className="settings-hint">{t('settings.notif.pro.maxHint')}</span>
-            </div>
-            <div className="settings-row-ctl">
-              <input
-                id="pro-max"
-                className="input num settings-num-input"
-                type="number"
-                min={0}
-                max={500}
-                aria-label={t('settings.notif.pro.max')}
-                value={maxDraft}
-                onChange={(e) => setMaxDraft(e.target.value)}
-                onCompositionStart={(e) => numInputImeRef.current.onCompositionStart(e.target)}
-                onCompositionEnd={() => numInputImeRef.current.onCompositionEnd()}
-                onBlur={() => { numInputImeRef.current.reset(); commitMaxWakes() }}
-                onKeyDown={(e) => { if (e.key === 'Enter' && !numInputImeRef.current.shouldIgnore(e) && !isImeEvent(e)) { e.preventDefault(); commitMaxWakes(); (e.target as HTMLInputElement).blur() } }}
-              />
-            </div>
-          </div>
+          <Advanced title={t('settings.notif.pro.thresholdsFold')}>
+            <div className="stack gap-1">
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <span className="settings-row-label">{t('settings.notif.pro.max')}<Saved id="notif-max" /></span>
+                  <span className="settings-hint">{t('settings.notif.pro.maxHint')}</span>
+                </div>
+                <div className="settings-row-ctl">
+                  <input
+                    id="pro-max"
+                    className="input num settings-num-input"
+                    type="number"
+                    min={0}
+                    max={500}
+                    aria-label={t('settings.notif.pro.max')}
+                    value={maxDraft}
+                    onChange={(e) => setMaxDraft(e.target.value)}
+                    onCompositionStart={(e) => numInputImeRef.current.onCompositionStart(e.target)}
+                    onCompositionEnd={() => numInputImeRef.current.onCompositionEnd()}
+                    onBlur={() => { numInputImeRef.current.reset(); commitMaxWakes() }}
+                    onKeyDown={(e) => { if (e.key === 'Enter' && !numInputImeRef.current.shouldIgnore(e) && !isImeEvent(e)) { e.preventDefault(); commitMaxWakes(); (e.target as HTMLInputElement).blur() } }}
+                  />
+                </div>
+              </div>
 
-          <div className="settings-row">
-            <div className="settings-row-text">
-              <span className="settings-row-label">{t('settings.notif.pro.lead')}<Saved id="notif-lead" /></span>
-              <span className="settings-hint">{t('settings.notif.pro.leadHint')}</span>
-            </div>
-            <div className="settings-row-ctl">
-              <input
-                id="pro-lead"
-                className="input num settings-num-input"
-                type="number"
-                min={1}
-                max={10080}
-                aria-label={t('settings.notif.pro.lead')}
-                value={leadDraft}
-                onChange={(e) => setLeadDraft(e.target.value)}
-                onCompositionStart={(e) => numInputImeRef.current.onCompositionStart(e.target)}
-                onCompositionEnd={() => numInputImeRef.current.onCompositionEnd()}
-                onBlur={() => { numInputImeRef.current.reset(); commitLeadMin() }}
-                onKeyDown={(e) => { if (e.key === 'Enter' && !numInputImeRef.current.shouldIgnore(e) && !isImeEvent(e)) { e.preventDefault(); commitLeadMin(); (e.target as HTMLInputElement).blur() } }}
-              />
-            </div>
-          </div>
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <span className="settings-row-label">{t('settings.notif.pro.lead')}<Saved id="notif-lead" /></span>
+                  <span className="settings-hint">{t('settings.notif.pro.leadHint')}</span>
+                </div>
+                <div className="settings-row-ctl">
+                  <input
+                    id="pro-lead"
+                    className="input num settings-num-input"
+                    type="number"
+                    min={1}
+                    max={10080}
+                    aria-label={t('settings.notif.pro.lead')}
+                    value={leadDraft}
+                    onChange={(e) => setLeadDraft(e.target.value)}
+                    onCompositionStart={(e) => numInputImeRef.current.onCompositionStart(e.target)}
+                    onCompositionEnd={() => numInputImeRef.current.onCompositionEnd()}
+                    onBlur={() => { numInputImeRef.current.reset(); commitLeadMin() }}
+                    onKeyDown={(e) => { if (e.key === 'Enter' && !numInputImeRef.current.shouldIgnore(e) && !isImeEvent(e)) { e.preventDefault(); commitLeadMin(); (e.target as HTMLInputElement).blur() } }}
+                  />
+                </div>
+              </div>
 
-          <div className="settings-row" data-testid="acceptance-reply-timeout-row">
-            <div className="settings-row-text">
-              <span className="settings-row-label">{t('settings.notif.pro.replyTimeout')}<Saved id="notif-reply-timeout" /></span>
-              <span className="settings-hint">{t('settings.notif.pro.replyTimeoutHint')}</span>
-            </div>
-            <div className="settings-row-ctl">
-              <div className="row gap-2 wrap" style={{ alignItems: 'center', justifyContent: 'flex-end' }}>
-                {([1, 2, 4, 8, 12, 24] as const).map((h) => {
-                  const active = clampAcceptanceReplyTimeoutHours(pro.acceptanceReplyTimeoutHours) === h
-                  return (
-                    <Button
-                      key={h}
-                      size="sm"
-                      variant={active ? 'primary' : 'ghost'}
-                      data-testid={`reply-timeout-preset-${h}`}
-                      aria-pressed={active}
-                      onClick={() => void saveReplyTimeoutHours(h)}
-                    >
-                      {t('settings.notif.pro.replyTimeoutUnit', { n: h })}
-                    </Button>
-                  )
-                })}
-                <input
-                  id="pro-reply-timeout"
-                  data-testid="pro-acceptance-timeout"
-                  className="input num settings-num-input"
-                  type="number"
-                  min={ACCEPTANCE_REPLY_TIMEOUT_MIN_HOURS}
-                  max={ACCEPTANCE_REPLY_TIMEOUT_MAX_HOURS}
-                  aria-label={t('settings.notif.pro.replyTimeout')}
-                  value={replyTimeoutDraft}
-                  onChange={(e) => setReplyTimeoutDraft(e.target.value)}
-                  onCompositionStart={(e) => numInputImeRef.current.onCompositionStart(e.target)}
-                  onCompositionEnd={() => numInputImeRef.current.onCompositionEnd()}
-                  onBlur={() => { numInputImeRef.current.reset(); commitReplyTimeout() }}
-                  onKeyDown={(e) => { if (e.key === 'Enter' && !numInputImeRef.current.shouldIgnore(e) && !isImeEvent(e)) { e.preventDefault(); commitReplyTimeout(); (e.target as HTMLInputElement).blur() } }}
-                />
+              <div className="settings-row" data-testid="acceptance-reply-timeout-row">
+                <div className="settings-row-text">
+                  <span className="settings-row-label">{t('settings.notif.pro.replyTimeout')}<Saved id="notif-reply-timeout" /></span>
+                  <span className="settings-hint">{t('settings.notif.pro.replyTimeoutHint')}</span>
+                </div>
+                <div className="settings-row-ctl">
+                  <div className="row gap-2 wrap" style={{ alignItems: 'center', justifyContent: 'flex-end' }}>
+                    {([1, 2, 4, 8, 12, 24] as const).map((h) => {
+                      const active = clampAcceptanceReplyTimeoutHours(pro.acceptanceReplyTimeoutHours) === h
+                      return (
+                        <Button
+                          key={h}
+                          size="sm"
+                          variant={active ? 'primary' : 'ghost'}
+                          data-testid={`reply-timeout-preset-${h}`}
+                          aria-pressed={active}
+                          onClick={() => void saveReplyTimeoutHours(h)}
+                        >
+                          {t('settings.notif.pro.replyTimeoutUnit', { n: h })}
+                        </Button>
+                      )
+                    })}
+                    <input
+                      id="pro-reply-timeout"
+                      data-testid="pro-acceptance-timeout"
+                      className="input num settings-num-input"
+                      type="number"
+                      min={ACCEPTANCE_REPLY_TIMEOUT_MIN_HOURS}
+                      max={ACCEPTANCE_REPLY_TIMEOUT_MAX_HOURS}
+                      aria-label={t('settings.notif.pro.replyTimeout')}
+                      value={replyTimeoutDraft}
+                      onChange={(e) => setReplyTimeoutDraft(e.target.value)}
+                      onCompositionStart={(e) => numInputImeRef.current.onCompositionStart(e.target)}
+                      onCompositionEnd={() => numInputImeRef.current.onCompositionEnd()}
+                      onBlur={() => { numInputImeRef.current.reset(); commitReplyTimeout() }}
+                      onKeyDown={(e) => { if (e.key === 'Enter' && !numInputImeRef.current.shouldIgnore(e) && !isImeEvent(e)) { e.preventDefault(); commitReplyTimeout(); (e.target as HTMLInputElement).blur() } }}
+                    />
+                  </div>
+                </div>
               </div>
             </div>
-          </div>
+          </Advanced>
         </Card>
       )}
 
       {live && subTab === 'rules' && pro && (
         <Card className="settings-card">
-          <SectionHeader title={t('settings.notif.tab.rules')} sub={t('settings.notif.pro.sub')} />
+          <SectionHeader title={t('settings.notif.tab.rules')} />
           <div className="settings-row">
             <div className="settings-row-text">
               <span className="settings-row-label">{t('settings.notif.pro.morning')}<Saved id="notif-brief-morning" /></span>
-              <span className="settings-hint">{t('settings.notif.pro.morningHint')}</span>
             </div>
             <div className="settings-row-ctl">
               <div className="settings-brief-ctl">
@@ -962,7 +962,6 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
           <div className="settings-row">
             <div className="settings-row-text">
               <span className="settings-row-label">{t('settings.notif.pro.weekly')}<Saved id="notif-brief-weekly" /></span>
-              <span className="settings-hint">{t('settings.notif.pro.weeklyHint')}</span>
             </div>
             <div className="settings-row-ctl">
               <div className="settings-brief-ctl">
@@ -996,7 +995,6 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
           <div className="settings-row">
             <div className="settings-row-text">
               <span className="settings-row-label">{t('settings.notif.pro.monthly')}<Saved id="notif-brief-monthly" /></span>
-              <span className="settings-hint">{t('settings.notif.pro.monthlyHint')}</span>
             </div>
             <div className="settings-row-ctl">
               <div className="settings-brief-ctl">
@@ -1039,8 +1037,20 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
       {live && subTab === 'rules' && (
         <>
         <Card className="settings-card">
-          <SectionHeader title={t('settings.notif.rules.title')} sub={t('settings.notif.rules.sub')} />
-          {rules.length === 0 ? <p className="settings-hint">{t('settings.notif.rules.empty')}</p> : (
+          <SectionHeader
+            title={t('settings.notif.rules.title')}
+            action={
+              <Button
+                size="sm"
+                variant={newRuleOpen ? 'ghost' : 'secondary'}
+                icon={Plus}
+                onClick={() => setNewRuleOpen((v) => !v)}
+              >
+                {t('settings.notif.rules.newBtn')}
+              </Button>
+            }
+          />
+          {rules.length === 0 && !newRuleOpen ? <p className="settings-hint">{t('settings.notif.rules.empty')}</p> : (
             <ul className="settings-rule-list">
               {rules.map((r) => (
                 <li key={r.id} className="settings-rule-row" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
@@ -1099,6 +1109,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
               ))}
             </ul>
           )}
+          {newRuleOpen && (
           <form className="settings-panel stack gap-2" onSubmit={(e) => void addRule(e)}>
             <input className="input" placeholder={t('settings.notif.rules.name')} value={ruleName} onChange={(e) => setRuleName(e.target.value)} />
             <div className="settings-rule-controls">
@@ -1179,9 +1190,11 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
             </div>
             <div className="row gap-2 wrap">
               <input className="input grow" placeholder={t('settings.notif.rules.text')} value={ruleText} onChange={(e) => setRuleText(e.target.value)} />
-              <Button type="submit" size="sm" disabled={!ruleName.trim()}>{t('settings.notif.rules.add')}</Button>
+              <Button type="button" size="sm" variant="ghost" onClick={() => setNewRuleOpen(false)}>{t('common.cancel')}</Button>
+              <Button type="submit" size="sm" variant="primary" disabled={!ruleName.trim()}>{t('settings.notif.rules.add')}</Button>
             </div>
           </form>
+          )}
         </Card>
 
         <Card className="settings-card">
@@ -1204,7 +1217,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                         </div>
                         <span className="settings-hint">
                           {t('settings.notif.watchers.meta', { min: w.everyMinutes, cool: w.cooldownMinutes, cap: w.maxWakesPerDay })}
-                          {w.lastCheckedAt ? ` · ${relTime(new Date(w.lastCheckedAt).toISOString(), lang)}` : ''}
+                          {w.lastCheckedAt ? `  ${relTime(new Date(w.lastCheckedAt).toISOString(), lang)}` : ''}
                         </span>
                         {w.lastError ? <span className="settings-hint" style={{ color: 'var(--danger)' }}>{w.lastError}</span>
                           : w.lastSummary ? <span className="settings-hint">{w.lastSummary}</span> : null}
@@ -1306,7 +1319,6 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
         <Card className="settings-card" data-testid="web-push-card">
           <SectionHeader
             title={t('settings.notif.webPush.title')}
-            sub={t('settings.notif.webPush.sub')}
             action={
               <Pill tone={webPushUi.pillTone}>
                 {t(webPushUi.pillKey)}
@@ -1328,90 +1340,95 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
             </div>
           )}
           {webPushUi.canUseWebPush && (
-            <>
-              <div className="settings-row">
-                <div className="settings-row-text">
-                  <span className="settings-row-label">{t('settings.notif.webPush.enable')}</span>
-                  <span className="settings-hint">{t('settings.notif.webPush.enableHint')}</span>
-                </div>
-                <div className="settings-row-ctl">
-                  <Switch
-                    checked={pushEnabledHere}
-                    onChange={(v) => {
-                      const check = canToggleBrowserPush({ next: v, busy: pushBusy, notifPerm })
-                      if (!check.allowed) {
-                        if (check.reason === 'denied') toast(t('settings.notif.webPush.deniedErr'), { tone: 'danger' })
-                        return
-                      }
-                      void toggleBrowserPush(v)
-                    }}
-                    label={t('settings.notif.webPush.enable')}
-                  />
-                </div>
+            <div className="settings-row">
+              <div className="settings-row-text">
+                <span className="settings-row-label">{t('settings.notif.webPush.enable')}</span>
               </div>
-              {currentPushSub && pushEnabledHere && (
-                <div className="stack gap-2">
-                  <span className="settings-hint">{t('settings.notif.webPush.kindsTitle')}</span>
-                  {PUSH_EVENT_KINDS.map((k) => (
-                    <div key={k} className="settings-row">
-                      <div className="settings-row-text">
-                        <span className="settings-row-label">{t(`settings.notif.webPush.kind.${k}`)}</span>
-                      </div>
-                      <div className="settings-row-ctl">
-                        <Switch
-                          checked={currentPushSub.kinds[k] !== false}
-                          onChange={(v) => void togglePushKind(k, v)}
-                          label={t(`settings.notif.webPush.kind.${k}`)}
-                        />
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-              <div className="settings-action-row">
-                <div className="stack gap-1">
-                  <span className="settings-row-label">{t('settings.notif.webPush.test')}</span>
-                  {pushTestStatus !== null && <span className="settings-hint" role="status">{pushTestStatus}</span>}
-                </div>
-                <Button size="sm" icon={BellRing} disabled={pushTesting || pushBusy} onClick={() => void sendTestPush()}>
-                  {pushTesting ? t('settings.notif.webPush.testing') : t('settings.notif.webPush.test')}
-                </Button>
+              <div className="settings-row-ctl">
+                <Switch
+                  checked={pushEnabledHere}
+                  onChange={(v) => {
+                    const check = canToggleBrowserPush({ next: v, busy: pushBusy, notifPerm })
+                    if (!check.allowed) {
+                      if (check.reason === 'denied') toast(t('settings.notif.webPush.deniedErr'), { tone: 'danger' })
+                      return
+                    }
+                    void toggleBrowserPush(v)
+                  }}
+                  label={t('settings.notif.webPush.enable')}
+                />
               </div>
-            </>
-          )}
-          {pushSubs.length > 0 && (
-            <div className="stack gap-2">
-              <span className="settings-hint">{t('settings.notif.webPush.devices', { n: pushSubs.length })}</span>
-              <ul className="settings-rule-list">
-                {pushSubs.map((sub) => {
-                  const isThis = Boolean(currentEndpointHash && sub.endpointHash === currentEndpointHash)
-                  return (
-                    <li key={sub.id} className="settings-rule-row">
-                      <div className="grow stack gap-1">
-                        <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
-                          <strong>{sub.label || sub.endpointOrigin || sub.id}</strong>
-                          {isThis && <Pill tone="accent">{t('settings.notif.webPush.thisBrowser')}</Pill>}
-                        </span>
-                        <span className="settings-hint">
-                          {sub.lastError
-                            ? t('settings.notif.webPush.lastErr', { err: sub.lastError })
-                            : sub.lastPushedAt
-                              ? t('settings.notif.webPush.lastPush', { time: relTime(new Date(sub.lastPushedAt).toISOString(), lang) })
-                              : sub.endpointOrigin}
-                        </span>
-                      </div>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        icon={Trash2}
-                        aria-label={t('settings.notif.webPush.remove')}
-                        onClick={() => setPendingDelete({ kind: 'pushSub', sub })}
-                      />
-                    </li>
-                  )
-                })}
-              </ul>
             </div>
+          )}
+          {(webPushUi.canUseWebPush || pushSubs.length > 0) && (
+            <Advanced title={t('settings.notif.webPush.moreFold')}>
+              <div className="stack gap-3">
+                {webPushUi.canUseWebPush && currentPushSub && pushEnabledHere && (
+                  <div className="stack gap-2">
+                    <span className="settings-hint">{t('settings.notif.webPush.kindsTitle')}</span>
+                    {PUSH_EVENT_KINDS.map((k) => (
+                      <div key={k} className="settings-row">
+                        <div className="settings-row-text">
+                          <span className="settings-row-label">{t(`settings.notif.webPush.kind.${k}`)}</span>
+                        </div>
+                        <div className="settings-row-ctl">
+                          <Switch
+                            checked={currentPushSub.kinds[k] !== false}
+                            onChange={(v) => void togglePushKind(k, v)}
+                            label={t(`settings.notif.webPush.kind.${k}`)}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {webPushUi.canUseWebPush && (
+                  <div className="settings-action-row">
+                    <div className="stack gap-1">
+                      <span className="settings-row-label">{t('settings.notif.webPush.test')}</span>
+                      {pushTestStatus !== null && <span className="settings-hint" role="status">{pushTestStatus}</span>}
+                    </div>
+                    <Button size="sm" icon={BellRing} disabled={pushTesting || pushBusy} onClick={() => void sendTestPush()}>
+                      {pushTesting ? t('settings.notif.webPush.testing') : t('settings.notif.webPush.test')}
+                    </Button>
+                  </div>
+                )}
+                {pushSubs.length > 0 && (
+                  <div className="stack gap-2">
+                    <span className="settings-hint">{t('settings.notif.webPush.devices', { n: pushSubs.length })}</span>
+                    <ul className="settings-rule-list">
+                      {pushSubs.map((sub) => {
+                        const isThis = Boolean(currentEndpointHash && sub.endpointHash === currentEndpointHash)
+                        return (
+                          <li key={sub.id} className="settings-rule-row">
+                            <div className="grow stack gap-1">
+                              <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                                <strong>{sub.label || sub.endpointOrigin || sub.id}</strong>
+                                {isThis && <Pill tone="accent">{t('settings.notif.webPush.thisBrowser')}</Pill>}
+                              </span>
+                              <span className="settings-hint">
+                                {sub.lastError
+                                  ? t('settings.notif.webPush.lastErr', { err: sub.lastError })
+                                  : sub.lastPushedAt
+                                    ? t('settings.notif.webPush.lastPush', { time: relTime(new Date(sub.lastPushedAt).toISOString(), lang) })
+                                    : sub.endpointOrigin}
+                              </span>
+                            </div>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              icon={Trash2}
+                              aria-label={t('settings.notif.webPush.remove')}
+                              onClick={() => setPendingDelete({ kind: 'pushSub', sub })}
+                            />
+                          </li>
+                        )
+                      })}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            </Advanced>
           )}
         </Card>
       )}

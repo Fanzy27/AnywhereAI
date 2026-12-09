@@ -256,6 +256,8 @@ export default {
   "cx.queue.label": "排队中的消息（{n}）",
   "cx.queue.noSteer": "当前无法插话",
   "cx.queue.remove": "删除",
+  "cx.queue.sendNow": "立即发送",
+  "cx.queue.sendNowHint": "立即发送这条排队消息",
   "cx.queue.short": "排队",
   "cx.queue.steer": "立即插话",
   "cx.queue.steerLabel": "插话发送",

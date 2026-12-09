@@ -73,7 +73,7 @@ export interface Agent {
   color?: string
   executionMode?: 'server' | 'local'
   executorKind?: 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp'
-  executorEngine?: 'dsh' | 'claude' | 'codex' | 'external' | 'other'
+  executorEngine?: 'dsh' | 'claude' | 'codex' | 'antigravity' | 'external' | 'other'
   hostDeviceId?: string | null
   hostAgentId?: string | null
   primarySessionId?: string | null

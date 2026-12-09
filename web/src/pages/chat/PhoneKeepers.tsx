@@ -6,7 +6,7 @@
  *                   & PhoneWorkerPeekSheet (background CLI executions & device terminals).
  */
 import { memo, useMemo, useRef, useState } from 'react'
-import { Archive, ChevronDown, ChevronRight, Copy, Cpu, FileText, Files, Folder, FolderPlus, Loader2, Plug, RotateCcw, SlidersHorizontal, UserCog, Zap } from 'lucide-react'
+import { Archive, ChevronDown, ChevronRight, Copy, Cpu, FileText, Files, Folder, FolderPlus, Loader2, RotateCcw, SlidersHorizontal, Zap } from 'lucide-react'
 import { Bot, Ellipsis, Plus, Search, Server, Terminal, X } from '../../ui/icons'
 import type { Agent, ProjectView, Session } from '../../data/types'
 import { useLang, useT } from '../../lib/i18n'
@@ -756,45 +756,22 @@ export function PhoneKeeperProfileSheet({
               </button>
             </li>
           )}
-          {keeper.agent && onEditBot && (
-            <>
-              <li>
-                <button type="button" className="ph-row" data-testid="phone-profile-edit-bot" onClick={() => { onClose(); onEditBot(keeper, 'general') }}>
-                  <span className="ph-tile t-indigo" aria-hidden><UserCog strokeWidth={2} /></span>
-                  <span className="ph-row-copy">
-                    <span className="ph-row-title">{t('botSettings.editBtn')}</span>
-                    <span className="ph-row-sub">{t('botSettings.generalShortHint')}</span>
+          {keeper.agent && onEditBot ? (
+            <li>
+              <button type="button" className="ph-row" data-testid="phone-profile-edit-bot" onClick={() => { onClose(); onEditBot(keeper, 'general') }}>
+                <span className="ph-tile t-indigo" aria-hidden><SlidersHorizontal strokeWidth={2} /></span>
+                <span className="ph-row-copy">
+                  <span className="ph-row-title">
+                    {t(isChief ? 'botSettings.configChiefBtn' : keeper.project ? 'botSettings.configKeeperBtn' : 'botSettings.configBtn')}
                   </span>
-                  <ChevronRight size={18} className="ph-chev" aria-hidden />
-                </button>
-              </li>
-              {liveOn && (
-                <li>
-                  <button type="button" className="ph-row" data-testid="phone-profile-edit-executor" onClick={() => { onClose(); onEditBot(keeper, 'executor') }}>
-                    <span className="ph-tile t-teal" aria-hidden><Cpu strokeWidth={2} /></span>
-                    <span className="ph-row-copy">
-                      <span className="ph-row-title">{t('botSettings.tab.executor')}</span>
-                      <span className="ph-row-sub">{t('botSettings.executorShortHint')}</span>
-                    </span>
-                    <ChevronRight size={18} className="ph-chev" aria-hidden />
-                  </button>
-                </li>
-              )}
-              {liveOn && (
-                <li>
-                  <button type="button" className="ph-row" data-testid="phone-profile-edit-mcp" onClick={() => { onClose(); onEditBot(keeper, 'mcp') }}>
-                    <span className="ph-tile t-blue" aria-hidden><Plug strokeWidth={2} /></span>
-                    <span className="ph-row-copy">
-                      <span className="ph-row-title">{t('chat.ctx.manageMcp')}</span>
-                      <span className="ph-row-sub">{t('botSettings.mcpShortHint')}</span>
-                    </span>
-                    <ChevronRight size={18} className="ph-chev" aria-hidden />
-                  </button>
-                </li>
-              )}
-            </>
-          )}
-          {onOpenModelOptions && (
+                  <span className="ph-row-sub">
+                    {liveOn ? t('botSettings.unifiedShortHint') : t('botSettings.generalShortHint')}
+                  </span>
+                </span>
+                <ChevronRight size={18} className="ph-chev" aria-hidden />
+              </button>
+            </li>
+          ) : onOpenModelOptions ? (
             <li>
               <button type="button" className="ph-row" data-testid="phone-profile-model-opts" onClick={() => { onClose(); onOpenModelOptions() }}>
                 <span className="ph-tile t-gray" aria-hidden><SlidersHorizontal strokeWidth={2} /></span>
@@ -805,7 +782,7 @@ export function PhoneKeeperProfileSheet({
                 <ChevronRight size={18} className="ph-chev" aria-hidden />
               </button>
             </li>
-          )}
+          ) : null}
         </ul>
 
         {(showCreateProject || showAddBot) && (

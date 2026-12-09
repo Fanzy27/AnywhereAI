@@ -277,6 +277,41 @@ export interface BotInjectionReceiptView {
   ackedAt?: number | null
 }
 
+export type BotSwitchHandoffMode = 'graceful' | 'platform_snapshot' | 'skipped'
+
+export interface BotSwitchHandoffSummaryView {
+  mode: BotSwitchHandoffMode
+  docPath?: string
+  outgoingSummaryCaptured: boolean
+  wakeEnqueued: boolean
+  wakeId?: number
+}
+
+export interface BotSwitchAuditEntryView {
+  id: string
+  botId: string
+  sessionId?: string | null
+  fromMode: string
+  toMode: string
+  fromExecutorKind: string
+  toExecutorKind: string
+  fromDeviceId?: string | null
+  toDeviceId?: string | null
+  fromAgentId?: string | null
+  toAgentId?: string | null
+  preservedSeq: number
+  preservedQueueCount: number
+  preservedAcceptancesCount: number
+  capabilityStatus: string
+  reason?: string | null
+  switchedBy?: string | null
+  switchedAt: number
+  handoffDocPath?: string | null
+  handoffMode?: BotSwitchHandoffMode | null
+  handoffSummary?: string | null
+  handoffAckedAt?: number | null
+}
+
 export interface BotSwitchResultView {
   switchId: string
   bot: BotRegistryRecordView
@@ -293,6 +328,7 @@ export interface BotSwitchResultView {
   queueReplayed: number
   queuePendingOffline: number
   capabilityParity: CapabilityParityReport
+  handoff?: BotSwitchHandoffSummaryView
 }
 
 export function isBotCircuitOpen(bot: Pick<BotRegistryRecordView, 'runtimeHealth' | 'circuitBreaker'> | null | undefined): boolean {

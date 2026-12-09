@@ -18,6 +18,7 @@ import { openLiveSession, useLiveProjects } from '../features/live/useLive'
 import { normalizeProjectDocPath } from '../lib/api/projects'
 import { isTemplatePlaceholderText } from '../lib/templates'
 import { CHIEF_SESSION, prefillDraft } from '../features/chat/prefill'
+import { findLatestAgentSession } from '../features/chat/botUi'
 import { computeSilentSources, exportWeeklyDigest, useWeeklyDigest, type WeeklySilentSource } from '../lib/api/weeklyDigest'
 import { openDailyDoc } from '../lib/dailyDoc'
 import { useLang, useT } from '../lib/i18n'
@@ -1208,9 +1209,7 @@ export function WidgetWeeklyDigest({ go }: { go: PageProps['go'] }) {
     }
     const superAgent = agents.find((a) => a.kind === 'super')
     const chiefSession = superAgent
-      ? sessions
-          .filter((s) => s.agentId === superAgent.id && s.state !== 'archived')
-          .sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
+      ? findLatestAgentSession(superAgent, sessions)
       : undefined
     if (chiefSession) {
       prefillDraft(chiefSession.id, prompt)
@@ -1220,7 +1219,7 @@ export function WidgetWeeklyDigest({ go }: { go: PageProps['go'] }) {
     if (superAgent?.deviceId && !askingRef.current) {
       askingRef.current = true
       try {
-        const opened = await openLiveSession({ deviceId: superAgent.deviceId, agentId: superAgent.id })
+        const opened = await openLiveSession({ deviceId: superAgent.deviceId, agentId: superAgent.hostAgentId ?? superAgent.id })
         prefillDraft(opened.id, prompt)
         go('chat', opened.id)
         return

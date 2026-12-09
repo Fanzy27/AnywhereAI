@@ -7,7 +7,7 @@
  * DSH / etc.) are collected separately as background workers so they stay out of sight unless running or explicitly opened.
  */
 import type { Agent, Device, ProjectView, Session } from '../../data/types'
-import { isBot, isProjectBotAgent } from './botUi'
+import { findLatestAgentSession, isBot, isProjectBotAgent } from './botUi'
 import { agentDeviceLabel, shortDeviceName } from './phoneProjects'
 import { collectProjectKeepers, type ProjectKeeperEntry } from './projectSidebar'
 import { isNonNormalPrivacy } from './sessionPreview'
@@ -64,15 +64,6 @@ function shortAgentName(agent?: Pick<Agent, 'name'>): string {
   return (tail || agent.name).trim()
 }
 
-function latestNonArchivedSession(agent: Agent, sessions: readonly Session[]): Session | undefined {
-  let best: Session | undefined
-  for (const s of sessions) {
-    if (s.state === 'archived' || s.agentId !== agent.id) continue
-    if (!best || s.lastAt.localeCompare(best.lastAt) > 0) best = s
-  }
-  return best
-}
-
 function workerPriority(w: PhoneWorkerItem): number {
   if (w.waiting) return 0
   if (w.running) return 1
@@ -117,15 +108,18 @@ export function buildPhoneKeepersModel(opts: {
   }
   const botAgentIdSet = new Set<string>()
   for (const a of agents) {
-    if (isBot(a) || isProjectBotAgent(a, projectBotIds)) botAgentIdSet.add(a.id)
+    if (isBot(a) || isProjectBotAgent(a, projectBotIds)) {
+      botAgentIdSet.add(a.id)
+      if (a.primarySessionId) botSessionIds.add(a.primarySessionId)
+    }
   }
   if (projectBotIds) {
     for (const id of projectBotIds) botAgentIdSet.add(id)
   }
 
-  // Build background worker items (all non-bot active sessions).
+  // Build background worker items (all non-bot active sessions; rebound Bot sessions carry `s.botId`).
   const allWorkersRaw: PhoneWorkerItem[] = activeSessions
-    .filter((s) => !botSessionIds.has(s.id) && !botAgentIdSet.has(s.agentId))
+    .filter((s) => !s.botId && !botSessionIds.has(s.id) && !botAgentIdSet.has(s.agentId))
     .map((s) => {
       const a = agentById.get(s.agentId)
       const proj = s.projectId ? projectById.get(s.projectId) : undefined
@@ -167,7 +161,7 @@ export function buildPhoneKeepersModel(opts: {
   const chiefAgent = agents.find((a) => a.kind === 'super')
   let chief: PhoneKeeperItem | undefined
   if (chiefAgent) {
-    const sess = latestNonArchivedSession(chiefAgent, activeSessions)
+    const sess = findLatestAgentSession(chiefAgent, activeSessions)
     const waiting = Boolean(sess && (sess.state === 'waiting_user' || (sess.pendingCount ?? 0) > 0))
     const running = chiefAgent.state === 'working' || sess?.state === 'running'
     const offline = chiefAgent.state === 'offline'
@@ -245,7 +239,7 @@ export function buildPhoneKeepersModel(opts: {
   const globalBotItems: PhoneKeeperItem[] = agents
     .filter((a) => a.kind === 'server-bot' && !isProjectBotAgent(a, projectBotIds))
     .map((a) => {
-      const sess = latestNonArchivedSession(a, activeSessions)
+      const sess = findLatestAgentSession(a, activeSessions)
       const waiting = Boolean(sess && (sess.state === 'waiting_user' || (sess.pendingCount ?? 0) > 0))
       const running = a.state === 'working' || sess?.state === 'running'
       const preview = (sess && !isNonNormalPrivacy(sess.privacy) ? previews[sess.id] : '')

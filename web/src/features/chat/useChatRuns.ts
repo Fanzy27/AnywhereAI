@@ -17,7 +17,7 @@ export interface QueuedMsg {
   at?: number
   attachments?: UserAttachment[]
   origin?: { kind: 'user' | 'notification' | 'automation'; source?: string }
-  /** True iff the human user sent this queued input and may cancel/edit/promote it. */
+  /** True when the user may cancel or force-send this queued input (defaults to true for both user and system items). */
   cancellable?: boolean
 }
 export interface Draft { text: string; attachments: UserAttachment[] }
@@ -156,10 +156,15 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
   const declineQuestion = useCallback((sid: string, id: string) => runs.current.get(sid)?.declineQuestion(id), [])
 
   const setQueue = useCallback((sid: string, f: (q: QueuedMsg[]) => QueuedMsg[]) => setData((d) => ({ ...d, queue: { ...d.queue, [sid]: f(d.queue[sid] ?? []) } })), [])
-  /** Interrupt and immediately send a queued message: steers natively when supported, otherwise stops the active turn and promotes the item to the front of the queue. */
+  /** Force-send a queued message: starts immediately when idle, steers natively when supported, otherwise stops the active turn and promotes the item to the front of the queue. */
   const steer = useCallback((sid: string, qid: string): boolean => {
     const q = dataRef.current.queue[sid]?.find((x) => x.id === qid); const r = runs.current.get(sid)
-    if (!q || !r) return false
+    if (!q) return false
+    if (!r) {
+      setQueue(sid, (l) => l.filter((x) => x.id !== qid))
+      start(sid, q.text, q.attachments)
+      return true
+    }
     if (r.steer(q.text)) {
       setQueue(sid, (l) => l.filter((x) => x.id !== qid))
       return true
@@ -168,7 +173,7 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
     setQueue(sid, (l) => [q, ...l.filter((x) => x.id !== qid)])
     r.stop()
     return true
-  }, [setQueue])
+  }, [setQueue, start])
 
   const setDraft = useCallback((sid: string, dr: Draft) => setData((d) => {
     const prev = d.drafts[sid]

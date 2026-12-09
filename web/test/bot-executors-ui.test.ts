@@ -1,8 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { resolve, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { resolve, dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { build } from 'esbuild'
 import {
   canSubmitExecutorCandidate,
   capabilityItemNote,
@@ -15,6 +16,7 @@ import {
   normalizeCapabilityItemStatus,
   type BotExecutorCandidateView,
 } from '../src/lib/api/botExecutorHelpers.ts'
+import type { Agent, Device, Session } from '../src/data/types.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 
@@ -240,7 +242,8 @@ test('UI wiring checks: BotExecutorModal disables unqualified submit, BotCircuit
   const agentsSrc = readFileSync(resolve(here, '..', 'src/pages/settings/Agents.tsx'), 'utf8')
   const chatSrc = readFileSync(resolve(here, '..', 'src/pages/chat/index.tsx'), 'utf8')
 
-  assert.ok(modalSrc.includes('disabled={!submitAllowed || switching}'))
+  assert.ok(modalSrc.includes('const canSubmitUnified = modelSection') && modalSrc.includes('executorChanged ? submitAllowed'))
+  assert.ok(modalSrc.includes('disabled={!canSubmitUnified || busySubmit}'))
   assert.ok(modalSrc.includes('bot-exec-blocking-reasons'))
   assert.ok(modalSrc.includes('listBotInjectionReceipts'))
 
@@ -365,4 +368,127 @@ test('External Bot UI gating: allows full-parity custom/chief/project, blocks mo
   assert.equal(externalWakeStateTone('callback_timeout'), 'danger')
   assert.equal(externalWakeStateTone('execution_interrupted'), 'danger')
   assert.equal(externalWakeStateTone('revoked'), 'danger')
+})
+
+test('Switched Chief preserves session binding in phoneKeepers & deriveLiveAgents without leaking into CLI workers, and strips pre-turn envelopes', async () => {
+  const webDir = resolve(here, '..')
+  const cacheRoot = join(webDir, 'node_modules', '.cache', 'bot-executors-ui-test')
+  mkdirSync(cacheRoot, { recursive: true })
+  const dir = mkdtempSync(join(cacheRoot, 'run-'))
+  const outfile = join(dir, 'bundle.mjs')
+  try {
+    await build({
+      stdin: {
+        contents: `
+          export { deriveLiveAgents } from './src/lib/api/mappers'
+          export { stripPreTurnContext } from './src/lib/agentEvents'
+          export { buildPhoneKeepersModel } from './src/features/chat/phoneKeepers'
+        `,
+        resolveDir: webDir,
+        loader: 'ts',
+      },
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      outfile,
+    })
+    const mod = await import(pathToFileURL(outfile).href) as {
+      deriveLiveAgents: (agents: readonly Agent[], sessions: readonly Session[], tasks: readonly unknown[]) => Agent[]
+      stripPreTurnContext: (text: string) => string
+      buildPhoneKeepersModel: (opts: Record<string, unknown>) => {
+        chief?: { sessionId?: string; running?: boolean }
+        allWorkers: Array<{ session: Session }>
+      }
+    }
+
+    const chief: Agent = {
+      id: 'dev_mac:chief',
+      botId: 'chief',
+      primarySessionId: 'ses_chief_1',
+      hostDeviceId: 'dev_mac',
+      hostAgentId: 'claude',
+      executionMode: 'local',
+      executorKind: 'local-cli',
+      executorEngine: 'claude',
+      deviceId: 'dev_mac',
+      kind: 'super',
+      name: 'Anywhere',
+      role: '总管',
+      state: 'idle',
+      model: 'claude-sonnet-4-6',
+      tokensToday: 0,
+      docScope: { read: '*', write: '*' },
+    }
+    const macClaude: Agent = {
+      id: 'dev_mac:claude',
+      deviceId: 'dev_mac',
+      kind: 'cli',
+      name: 'Claude Code',
+      role: '',
+      state: 'idle',
+      model: 'claude-sonnet-4-6',
+      tokensToday: 0,
+      docScope: { read: '*', write: '' },
+    }
+    const reboundChiefSession: Session = {
+      id: 'ses_chief_1',
+      agentId: 'dev_mac:claude',
+      botId: 'chief',
+      deviceId: 'dev_mac',
+      title: 'Anywhere 总管',
+      state: 'running',
+      lastAt: '2026-12-09T12:00:00Z',
+      writes: true,
+      turnCount: 8,
+    }
+    const normalWorkerSession: Session = {
+      id: 'ses_worker_1',
+      agentId: 'dev_mac:claude',
+      deviceId: 'dev_mac',
+      title: '普通 CLI 任务',
+      state: 'idle',
+      lastAt: '2026-12-09T11:00:00Z',
+      writes: true,
+      turnCount: 2,
+    }
+    const devices: Device[] = [{ id: 'dev_mac', name: 'My Mac', os: 'macos', online: true }]
+
+    // 1. Mobile phoneKeepers finds Chief's rebound session and keeps it OUT of background workers!
+    const model = mod.buildPhoneKeepersModel({
+      agents: [chief, macClaude],
+      projects: [],
+      sessions: [reboundChiefSession, normalWorkerSession],
+      devices,
+      unread: {},
+      previews: { ses_chief_1: '正在推进发布' },
+      translateTitle: (s: string) => s,
+      keeperSuffix: '管家',
+    })
+    assert.equal(model.chief?.sessionId, 'ses_chief_1')
+    assert.equal(model.chief?.running, true)
+    assert.deepEqual(model.allWorkers.map((w) => w.session.id), ['ses_worker_1'])
+
+    // 2. deriveLiveAgents attributes rebound Chief session state to Chief, NOT standalone Claude CLI!
+    const derived = mod.deriveLiveAgents([chief, macClaude], [reboundChiefSession, normalWorkerSession], [])
+    assert.equal(derived.find((a) => a.kind === 'super')?.state, 'working')
+    assert.equal(derived.find((a) => a.id === 'dev_mac:claude')?.state, 'idle')
+
+    // 3. stripPreTurnContext cleans any legacy persisted [Anywhere Pre-Turn Context] prefix cleanly
+    assert.equal(
+      mod.stripPreTurnContext('[Anywhere Pre-Turn Context]\n合同与记忆\n[/Anywhere Pre-Turn Context]\n\n帮我检查一下进度'),
+      '帮我检查一下进度',
+    )
+    assert.equal(mod.stripPreTurnContext('普通消息'), '普通消息')
+
+    // 4. BotExecutorModal wires handoff options, handoff result card, inline auth, and switch history
+    const modalSrc = readFileSync(resolve(here, '..', 'src/features/bots/BotExecutorModal.tsx'), 'utf8')
+    assert.ok(modalSrc.includes('gracefulHandoff'))
+    assert.ok(modalSrc.includes('notifyNewExecutor'))
+    assert.ok(modalSrc.includes('bot-exec-handoff-options'))
+    assert.ok(modalSrc.includes('bot-exec-handoff-result'))
+    assert.ok(modalSrc.includes('bot-exec-switches-panel'))
+    assert.ok(modalSrc.includes('bot-exec-inline-auth'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

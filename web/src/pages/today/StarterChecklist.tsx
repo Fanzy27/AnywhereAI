@@ -10,6 +10,7 @@ import { useStore } from '../../lib/store'
 import { useLiveMode } from '../../lib/api'
 import { openLiveSession, useLiveAgents, useLiveProjects, useLiveSessions } from '../../features/live/useLive'
 import { CHIEF_SESSION, prefillDraft } from '../../features/chat/prefill'
+import { findLatestAgentSession } from '../../features/chat/botUi'
 import { ProjectModal } from '../../features/chat/ProjectModal'
 import { projectParamOf } from '../../features/chat/workspaces'
 import { shouldShowStarterChecklist } from '../../features/guide/guideModel'
@@ -73,9 +74,7 @@ function StarterChecklistBody({ go }: { go: (p: PageId, param?: string) => void 
     }
     const superAgent = liveAgents.data.find((a) => a.kind === 'super')
     const chiefSession = superAgent
-      ? liveSessions.data
-          .filter((s) => s.agentId === superAgent.id && s.state !== 'archived')
-          .sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
+      ? findLatestAgentSession(superAgent, liveSessions.data)
       : undefined
     if (chiefSession) {
       prefillDraft(chiefSession.id, prompt)
@@ -85,7 +84,7 @@ function StarterChecklistBody({ go }: { go: (p: PageId, param?: string) => void 
     if (superAgent?.deviceId && !openingChatRef.current) {
       openingChatRef.current = true
       try {
-        const opened = await openLiveSession({ deviceId: superAgent.deviceId, agentId: superAgent.id })
+        const opened = await openLiveSession({ deviceId: superAgent.deviceId, agentId: superAgent.hostAgentId ?? superAgent.id })
         prefillDraft(opened.id, prompt)
         go('chat', opened.id)
         return

@@ -275,8 +275,23 @@ export function mergeLiveTasks(tasks: readonly MappedTask[], sessions: readonly 
 export function deriveLiveAgents(agents: readonly Agent[], sessions: readonly Session[], tasks: readonly Task[]): Agent[] {
   return agents.map((a) => {
     if (a.state === 'offline') return a
-    const agentSessions = sessions.filter((s) => s.agentId === a.id && s.state !== 'archived')
-    const agentTasks = tasks.filter((t) => t.agentId === a.id && ACTIVE_TASK_STATES.has(t.state))
+    const isBotAgent = a.kind === 'super' || a.kind === 'server-bot' || Boolean(a.botId)
+    const botKey = a.botId ?? (a.kind === 'super' ? 'chief' : (a.deviceId ? wireAgentId(a.deviceId, a.id) : a.id))
+    const agentSessions = sessions.filter((s) => {
+      if (s.state === 'archived') return false
+      if (isBotAgent) {
+        return (Boolean(a.primarySessionId) && s.id === a.primarySessionId)
+          || (Boolean(s.botId) && (s.botId === botKey || (a.kind === 'super' && s.botId === 'chief')))
+          || s.agentId === a.id
+      }
+      return !s.botId && s.agentId === a.id
+    })
+    const agentTasks = tasks.filter((t) => {
+      if (!ACTIVE_TASK_STATES.has(t.state)) return false
+      if (t.agentId === a.id) return true
+      if (isBotAgent) return t.agentId === botKey || (a.kind === 'super' && t.agentId === 'chief')
+      return false
+    })
     const waitSess = agentSessions.find((s) => s.state === 'waiting_user' || (s.pendingCount ?? 0) > 0)
     const waitTask = agentTasks.find((t) => t.state === 'waiting_user')
     if (waitSess || waitTask) {

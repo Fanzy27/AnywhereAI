@@ -20,7 +20,7 @@ function appendMutable(list: AgentEvent[], ev: AgentEvent): void {
       const samePath = (last.agentPath?.length ?? 0) === (ev.agentPath?.length ?? 0)
         && (!last.agentPath || last.agentPath.every((p, i) => p === ev.agentPath?.[i]))
       if (samePath) {
-        list[n - 1] = { ...last, text: last.text + ev.text, at: ev.at } as AgentEvent
+        list[n - 1] = { ...last, text: last.text + ev.text, at: ev.at, ...(ev.seq !== undefined ? { seq: ev.seq } : {}) } as AgentEvent
         return
       }
     }

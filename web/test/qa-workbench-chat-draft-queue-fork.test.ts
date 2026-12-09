@@ -241,11 +241,59 @@ test('Chat page handles draft first-message rejection, project-scoped draftRetry
   assert.doesNotMatch(chatSrc, /const restoreDraftOnFail = \(\) => \{\s*if \(effectiveWhen === 'after_turn'\) return/, 'busy queue send failure must NOT skip draft restoration')
   assert.match(chatSrc, /runs\.restoreDraftIfEmpty\(/, 'Conversation.send / startFromDraft must use atomic restoreDraftIfEmpty')
 
-  // 4. forkSession has in-flight lock and guards integer upToAt + refresh failure resilience
+  // 4. forkSession has in-flight lock and guards integer upToAt + upToSeq + refresh failure resilience
   assert.match(chatSrc, /forkingRef/, 'forkSession must guard against double-click duplicate forks')
   assert.match(chatSrc, /Math\.trunc\(upToAt\)/, 'forkSession must truncate upToAt to an integer')
+  assert.match(chatSrc, /safeUpToSeq/, 'forkSession must forward exact upToSeq for middle-node fork')
 
   // 5. QueueDock guards IME keyCode === 229 and prevents double-commit / cancel-then-blur commit
   assert.match(docksSrc, /e\.keyCode === 229/, 'QueueDock must guard WebKit/Safari IME keyCode === 229')
   assert.match(docksSrc, /onMouseDown=\{\(e\) => e\.preventDefault\(\)\}/, 'QueueDock remove/interrupt actions prevent blur-commit race while editing')
+})
+
+test('TranscriptFolder tracks turn endedSeq and AssistantMsg fork button sends the selected historical turn boundary (not latest)', async () => {
+  const mod = await loadInlineTsx<{
+    fold: () => {
+      turn1At: number
+      turn1EndedAt: number | undefined
+      turn1EndedSeq: number | undefined
+      turn2EndedAt: number | undefined
+      turn2EndedSeq: number | undefined
+    }
+  }>(`
+    import { foldEvents } from './src/lib/agentEvents'
+
+    export function fold() {
+      const tr = foldEvents([
+        { t: 'user', id: 'u1', text: 'first', at: 1000, seq: 1 },
+        { t: 'turn.start', turn: 1, at: 1000, seq: 2 },
+        { t: 'text.delta', id: 'm1', text: 'reply 1', at: 1000, seq: 3 },
+        { t: 'turn.end', turn: 1, reason: 'done', at: 1000, seq: 4 },
+        { t: 'user', id: 'u2', text: 'second', at: 1000, seq: 5 },
+        { t: 'turn.start', turn: 2, at: 1000, seq: 6 },
+        { t: 'text.delta', id: 'm2', text: 'reply 2', at: 2000, seq: 7 },
+        { t: 'turn.end', turn: 2, reason: 'done', at: 2000, seq: 8 },
+      ])
+      const a1 = tr.nodes.find((n) => n.k === 'assistant' && n.text === 'reply 1')
+      return {
+        turn1At: a1 && a1.k === 'assistant' ? a1.at : -1,
+        turn1EndedAt: tr.turns[1]?.endedAt,
+        turn1EndedSeq: tr.turns[1]?.endedSeq,
+        turn2EndedAt: tr.turns[2]?.endedAt,
+        turn2EndedSeq: tr.turns[2]?.endedSeq,
+      }
+    }
+  `)
+  const res = mod.fold()
+  const rowSrc = readFileSync(new URL('../src/features/orca-chat/OrcaMessageRow.tsx', import.meta.url), 'utf8')
+  assert.equal(res.turn1At, 1000)
+  assert.equal(res.turn1EndedAt, 1000)
+  assert.equal(res.turn1EndedSeq, 4, 'Turn 1 must carry its exact durable turn_ended seq (4), distinct from Turn 2 (8)')
+  assert.equal(res.turn2EndedAt, 2000)
+  assert.equal(res.turn2EndedSeq, 8)
+  assert.equal(
+    rowSrc.includes('onForkMessage!(turnMeta?.endedAt ?? n.at, turnMeta?.endedSeq ?? n.seq)'),
+    true,
+    'AssistantMsg fork button must pass selected turn endedAt and endedSeq',
+  )
 })

@@ -443,7 +443,7 @@ test('BotInfoTab SSR renders concise Project/Bot metadata & Memory switcher clea
   assert.ok(html.includes('data-testid="inspector-botinfo-pane"'), 'BotInfoTab mounts cleanly')
   assert.ok(html.includes('AnywhereAI 项目总管') && html.includes('MacBook Pro') && html.includes('~/data/AnywhereAI/platform') && html.includes('projects/anywhereai.md') && html.includes('claude-sonnet-4'), 'renders concise project & bot metadata')
   assert.ok(html.includes('专属记忆') && html.includes('全局记忆') && html.includes('名片'), 'renders Bot memory & profile tabs')
-  assert.ok(html.includes('待验收 (1)') && html.includes('执行会话 (3)'), 'renders concise quick actions')
+  assert.ok(html.includes('待验收 1') && html.includes('执行会话 (3)'), 'renders concise quick actions')
 
   const chatCss = readFileSync(resolve(webDir, 'src/pages/chat/chat.css'), 'utf8')
   const extCss = readFileSync(resolve(webDir, 'src/features/chat/chat-ext.css'), 'utf8')
@@ -587,11 +587,51 @@ test('BotInfoTab hides synthetic runtime strings from role and renders interacti
 
   const chiefHtml = mod.renderChief()
   assert.equal(chiefHtml.includes('AnywhereAI Super Agent dsh 0.2.2-rc.1'), false, 'synthetic runtime string never leaks into Chief role')
-  assert.ok(chiefHtml.includes('个人总管 · 统筹全部项目、派活执行与日常事务'), 'Chief shows real human-readable duty')
+  assert.ok(chiefHtml.includes('统筹全部项目、派活执行与日常事务'), 'Chief shows real human-readable duty')
+  assert.equal(chiefHtml.includes('个人总管 · '), false, 'Chief duty must not use middle-dot prefix style')
   assert.ok(chiefHtml.includes('data-testid="botinfo-model-field"') && chiefHtml.includes('DeepSeek-V4.1-Flash'), 'Chief renders switchable model picker')
   assert.ok(chiefHtml.includes('data-testid="botinfo-effort-field"') && chiefHtml.includes('思考强度') && chiefHtml.includes('高'), 'Chief renders localized Chinese thinking effort picker')
 
   const customHtml = mod.renderCustom()
   assert.ok(customHtml.includes('负责文献检索与论文精读'), 'Custom Bot displays its genuine duty')
   assert.ok(customHtml.includes('DeepSeek-V4-Pro') && customHtml.includes('最大'), 'Custom Bot renders its own independent model and effort')
+})
+
+test('cleanMemoryMarkdown strips template title, system guide blockquote, and unfilled placeholders while keeping real memories', async () => {
+  const mod = await loadInlineTsx<{ clean: (md: string) => string }>(`
+    import { cleanMemoryMarkdown } from './src/features/inspector/BotInfoTab.tsx'
+    export const clean = cleanMemoryMarkdown
+  `)
+
+  const emptyTemplate = [
+    '# Anywhere · 长期记忆',
+    '',
+    '> 本文件是内置总管 **Anywhere**（`chief`）的专属长期记忆：用于记录用户对总管本人的长期调度规则。',
+    '',
+    '## 专属长期要求',
+    '- （记录用户对本 Bot 提出的长期行为约束、口径要求或固定规则）',
+    '',
+    '## 常用工作偏好与经验',
+    '- （记录本 Bot 沉淀的可复用工作习惯）',
+  ].join('\n')
+  assert.equal(mod.clean(emptyTemplate), '', 'unfilled default memory template cleans to empty string')
+
+  const mixedMemory = [
+    '# Anywhere · 长期记忆',
+    '',
+    '> 本文件是内置总管 **Anywhere**（`chief`）的专属长期记忆。',
+    '',
+    '## 专属长期要求',
+    '- （记录用户对本 Bot 提出的长期行为约束）',
+    '- 回复保持简洁，不要用中点拼接',
+    '',
+    '## 常用工作偏好与经验',
+    '- （待补充）',
+  ].join('\n')
+  const cleaned = mod.clean(mixedMemory)
+  assert.ok(cleaned.includes('回复保持简洁，不要用中点拼接'), 'preserves real user memory bullet')
+  assert.equal(cleaned.includes('长期记忆'), false, 'strips auto-generated H1 heading')
+  assert.equal(cleaned.includes('专属长期记忆'), false, 'strips system guide blockquote')
+  assert.equal(cleaned.includes('记录用户对本 Bot'), false, 'strips unfilled placeholder bullet')
+  assert.equal(cleaned.includes('常用工作偏好与经验'), false, 'drops headings that have zero real content beneath them')
 })

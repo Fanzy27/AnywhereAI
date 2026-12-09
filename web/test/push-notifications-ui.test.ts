@@ -287,7 +287,7 @@ test('Notifications UI: standard browser supports Web Push & revoked-permission 
     notificationPerm: 'default',
   })
   assert.ok(html.includes('Enable background push on this browser'))
-  assert.ok(html.includes('Send test push'))
+  assert.ok(html.includes('Categories &amp; browsers') || html.includes('Categories & browsers'))
 
   // Turning ON when denied must be blocked; turning OFF when denied MUST be allowed so user can clean up!
   assert.deepEqual(mod.canToggleBrowserPush({ next: true, busy: false, notifPerm: 'denied' }), { allowed: false, reason: 'denied' })

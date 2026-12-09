@@ -53,10 +53,15 @@ export function GenericPendingDock({ id, ui }: { id: string; ui?: DockUi }) {
   return <DecisionPanel item={{ kind: 'unknown', id }} surface="dock" handlers={{ ui: () => ui }} />
 }
 
-/** True iff the human user sent this queued item and may cancel, edit, or promote it. */
+/** True when this queued item may be cancelled or force-sent (both human user and automatic/system items). */
 export function isQueuedItemCancellable(item: Pick<QueuedMsg, 'cancellable' | 'origin'>): boolean {
   if (item.cancellable !== undefined) return item.cancellable
-  return item.origin === undefined || item.origin.kind === 'user'
+  return true
+}
+
+/** True iff the human user authored this queued item and may edit its text inline. */
+export function isQueuedItemEditable(item: Pick<QueuedMsg, 'cancellable' | 'origin'>): boolean {
+  return isQueuedItemCancellable(item) && (item.origin === undefined || item.origin.kind === 'user')
 }
 
 /** Optional short source-badge i18n key for non-user automatic queued items. */
@@ -76,10 +81,12 @@ export function queuedItemBadgeKey(origin?: QueuedMsg['origin']): string | undef
   return 'cx.queue.src.auto'
 }
 
-/** Queued messages card (Cursor-style): stacked above the composer; defaults to sending after the active turn. User-sent items offer interrupt-and-send (`→`), edit (`✎`), and remove (`🗑`); automatic/system items are read-only and non-cancellable. */
-export function QueueDock({ items, canSteer, supportsDirectSteer = true, onEdit, onRemove, onSteer }: {
+/** Queued messages card (Cursor-style): stacked above the composer; defaults to sending after the active turn. Both user-sent and automatic/system items offer force-send (`→`) and remove (`🗑`); user-sent items also offer inline edit (`✎`). */
+export function QueueDock({ items, canSteer, busy = true, supportsDirectSteer = true, onEdit, onRemove, onSteer }: {
   items: QueuedMsg[]
   canSteer: boolean
+  /** Whether a foreground turn is currently running (controls force-send vs send-now wording). */
+  busy?: boolean
   supportsDirectSteer?: boolean
   onEdit: (id: string, text: string) => void
   onRemove: (id: string) => void
@@ -91,8 +98,10 @@ export function QueueDock({ items, canSteer, supportsDirectSteer = true, onEdit,
   const [collapsed, setCollapsed] = useState(false)
   const editHandledRef = useRef(false)
   if (!items.length) return null
-  const interruptLabel = t('cx.queue.interruptNow')
-  const interruptHint = supportsDirectSteer ? t('cx.queue.interruptNowHint') : t('cx.queue.stopAndSendHint')
+  const interruptLabel = busy ? t('cx.queue.interruptNow') : t('cx.queue.sendNow')
+  const interruptHint = !busy
+    ? t('cx.queue.sendNowHint')
+    : (supportsDirectSteer ? t('cx.queue.interruptNowHint') : t('cx.queue.stopAndSendHint'))
   return (
     <div className="cx-queue-wrap">
       <section className={cx('cx-queue-card', collapsed && 'is-collapsed')} aria-label={t('cx.queue.label', { n: items.length })} data-queue-card="true">
@@ -113,11 +122,13 @@ export function QueueDock({ items, canSteer, supportsDirectSteer = true, onEdit,
           <ul className="cx-queue-list">
             {items.map((q) => {
               const canCancel = isQueuedItemCancellable(q)
+              const canEdit = isQueuedItemEditable(q)
+              const isAuto = q.origin !== undefined && q.origin.kind !== 'user'
               const badgeKey = queuedItemBadgeKey(q.origin)
               return (
                 <li
                   key={q.id}
-                  className={cx('cx-queue-row', !canCancel && 'is-auto')}
+                  className={cx('cx-queue-row', isAuto && 'is-auto')}
                   data-queue-item={q.id}
                   data-queue-origin={q.origin?.kind ?? 'user'}
                   data-queue-cancellable={canCancel ? 'true' : 'false'}
@@ -127,7 +138,7 @@ export function QueueDock({ items, canSteer, supportsDirectSteer = true, onEdit,
                       {t(badgeKey)}
                     </span>
                   )}
-                  {editing === q.id && canCancel
+                  {editing === q.id && canEdit
                     ? <input className="input cx-queue-edit" autoFocus value={val} aria-label={t('cx.queue.edit')} onChange={(e) => setVal(e.target.value)}
                         onKeyDown={(e) => {
                           if (e.nativeEvent.isComposing || e.keyCode === 229) return
@@ -169,16 +180,18 @@ export function QueueDock({ items, canSteer, supportsDirectSteer = true, onEdit,
                           <ArrowRight size={15} strokeWidth={1.8} aria-hidden />
                         </button>
                       )}
-                      <button
-                        type="button"
-                        className="cx-queue-act"
-                        data-queue-action="edit"
-                        aria-label={t('cx.queue.edit')}
-                        title={t('cx.queue.edit')}
-                        onClick={() => { editHandledRef.current = false; setEditing(q.id); setVal(q.text) }}
-                      >
-                        <Pencil size={14} strokeWidth={1.7} aria-hidden />
-                      </button>
+                      {canEdit && (
+                        <button
+                          type="button"
+                          className="cx-queue-act"
+                          data-queue-action="edit"
+                          aria-label={t('cx.queue.edit')}
+                          title={t('cx.queue.edit')}
+                          onClick={() => { editHandledRef.current = false; setEditing(q.id); setVal(q.text) }}
+                        >
+                          <Pencil size={14} strokeWidth={1.7} aria-hidden />
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="cx-queue-act is-remove"

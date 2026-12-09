@@ -80,9 +80,9 @@ const loadInlineTsx = async <T = Record<string, unknown>>(contents: string): Pro
   }
 }
 
-test('QueueDock renders mixed user + automatic messages in FIFO order on Desktop and Mobile; ONLY user items show cancel/edit/interrupt actions', async () => {
+test('QueueDock renders mixed user + automatic messages in FIFO order on Desktop and Mobile; automatic items support cancel & force-send (no edit) and work even when session is idle', async () => {
   const mod = await loadInlineTsx<{
-    renderMixed: (lang: 'zh' | 'en', phone: boolean) => string
+    renderMixed: (lang: 'zh' | 'en', phone: boolean, busy?: boolean) => string
     checkErrorText: (lang: 'zh' | 'en') => string
   }>(`
     import { renderToStaticMarkup } from 'react-dom/server'
@@ -92,18 +92,18 @@ test('QueueDock renders mixed user + automatic messages in FIFO order on Desktop
     import type { QueuedMsg } from './src/features/chat/useChatRuns'
 
     const items: QueuedMsg[] = [
-      { id: 'q-daily', text: '每日日报 · 2026-12-02：今日推进汇总', origin: { kind: 'automation', source: 'report_handoff:daily_digest' }, cancellable: false },
+      { id: 'q-daily', text: '每日日报 · 2026-12-02：今日推进汇总', origin: { kind: 'automation', source: 'report_handoff:daily_digest' }, cancellable: true },
       { id: 'q-user-1', text: '帮我查一下明天会议', origin: { kind: 'user' }, cancellable: true },
-      { id: 'q-rem', text: '下午 3 点架构评审', origin: { kind: 'automation', source: 'wake:reminder_due' }, cancellable: false },
-      { id: 'q-rcpt', text: 'Claude 已完成限流补丁', origin: { kind: 'automation', source: 'wake:turn_done' }, cancellable: false },
+      { id: 'q-rem', text: '下午 3 点架构评审', origin: { kind: 'automation', source: 'wake:reminder_due' }, cancellable: true },
+      { id: 'q-rcpt', text: 'Claude 已完成限流补丁', origin: { kind: 'automation', source: 'wake:turn_done' }, cancellable: true },
       { id: 'q-user-2', text: '最后给我一份总结', origin: { kind: 'user' }, cancellable: true },
     ]
 
-    export function renderMixed(lang: 'zh' | 'en', phone: boolean): string {
+    export function renderMixed(lang: 'zh' | 'en', phone: boolean, busy = true): string {
       return renderToStaticMarkup(
         <I18nProvider lang={lang}>
           <div className={phone ? 'page chat chat-phone' : 'page chat'}>
-            <QueueDock items={items} canSteer={true} supportsDirectSteer={false} onEdit={() => {}} onRemove={() => {}} onSteer={() => {}} />
+            <QueueDock items={items} canSteer={true} busy={busy} supportsDirectSteer={false} onEdit={() => {}} onRemove={() => {}} onSteer={() => {}} />
           </div>
         </I18nProvider>
       )
@@ -122,7 +122,7 @@ test('QueueDock renders mixed user + automatic messages in FIFO order on Desktop
   `)
 
   for (const phone of [false, true]) {
-    const htmlZh = mod.renderMixed('zh', phone)
+    const htmlZh = mod.renderMixed('zh', phone, true)
     assert.match(htmlZh, /data-queue-card="true"/, `phone=${phone}: renders QueueDock card`)
     assert.match(htmlZh, />排队消息</, `phone=${phone}: shows queue title`)
     assert.match(htmlZh, />5</, `phone=${phone}: shows total count 5`)
@@ -131,14 +131,14 @@ test('QueueDock renders mixed user + automatic messages in FIFO order on Desktop
     const rows = [...htmlZh.matchAll(/<li[^>]*data-queue-item="([^"]+)"[^>]*>[\s\S]*?<\/li>/g)]
     assert.deepEqual(rows.map((m) => m[1]), ['q-daily', 'q-user-1', 'q-rem', 'q-rcpt', 'q-user-2'], `phone=${phone}: strict FIFO display order`)
 
-    // Automatic rows: have source badges and NO remove/edit/interrupt buttons
+    // Automatic rows: keep source badges AND expose remove + force-send (no inline edit of truncated previews)
     for (const [idx, expectedBadge] of [[0, '日报'], [2, '提醒'], [3, '回执']] as const) {
       const rowHtml = rows[idx]![0]
-      assert.match(rowHtml, /data-queue-cancellable="false"/, `row ${idx} marked non-cancellable`)
+      assert.match(rowHtml, /data-queue-cancellable="true"/, `row ${idx} marked cancellable`)
       assert.match(rowHtml, new RegExp(`>${expectedBadge}<`), `row ${idx} shows ${expectedBadge} badge`)
-      assert.doesNotMatch(rowHtml, /data-queue-action="remove"/, `row ${idx} must have NO cancel/remove button`)
-      assert.doesNotMatch(rowHtml, /data-queue-action="edit"/, `row ${idx} must have NO edit button`)
-      assert.doesNotMatch(rowHtml, /data-queue-action="interrupt"/, `row ${idx} must have NO interrupt button`)
+      assert.match(rowHtml, /data-queue-action="remove"/, `row ${idx} exposes cancel/remove button`)
+      assert.match(rowHtml, /data-queue-action="interrupt"/, `row ${idx} exposes force-send button`)
+      assert.doesNotMatch(rowHtml, /data-queue-action="edit"/, `row ${idx} keeps edit hidden for automatic summaries`)
     }
 
     // User rows: no auto badge, AND have remove/edit/interrupt buttons
@@ -152,8 +152,14 @@ test('QueueDock renders mixed user + automatic messages in FIFO order on Desktop
     }
   }
 
+  // Idle session with queued items still shows send-now action with non-interrupt wording
+  const idleZh = mod.renderMixed('zh', false, false)
+  assert.match(idleZh, /aria-label="立即发送"/)
+  const idleEn = mod.renderMixed('en', false, false)
+  assert.match(idleEn, /aria-label="Send now"/)
+
   // English labels + structured error translation
-  const htmlEn = mod.renderMixed('en', false)
+  const htmlEn = mod.renderMixed('en', false, true)
   assert.match(htmlEn, />Daily</)
   assert.match(htmlEn, />Reminder</)
   assert.match(htmlEn, />Receipt</)
@@ -161,7 +167,7 @@ test('QueueDock renders mixed user + automatic messages in FIFO order on Desktop
   assert.match(mod.checkErrorText('en'), /Automatic queued messages cannot be cancelled or edited/)
 })
 
-test('Project Bot QueueDock renders dispatch, receipts, user_turn_report, daily report, reminder, and user messages identically on Desktop & Mobile with user-only cancel', async () => {
+test('Project Bot QueueDock renders dispatch, receipts, user_turn_report, daily report, reminder, and user messages identically on Desktop & Mobile with cancel & force-send on all items', async () => {
   const mod = await loadInlineTsx<{
     renderProjectBotQueue: (lang: 'zh' | 'en', phone: boolean) => string
   }>(`
@@ -171,13 +177,13 @@ test('Project Bot QueueDock renders dispatch, receipts, user_turn_report, daily 
     import type { QueuedMsg } from './src/features/chat/useChatRuns'
 
     const items: QueuedMsg[] = [
-      { id: 'pb-disp', text: '[AnywhereAI] 梳理鉴权链路并补单测', origin: { kind: 'automation', source: 'chief' }, cancellable: false },
+      { id: 'pb-disp', text: '[AnywhereAI] 梳理鉴权链路并补单测', origin: { kind: 'automation', source: 'chief' } },
       { id: 'pb-user-1', text: '顺手核一下发布日志格式', origin: { kind: 'user' }, cancellable: true },
-      { id: 'pb-rcpt', text: '任务回执（完成）：鉴权单测 12/12 通过', origin: { kind: 'automation', source: 'wake:turn_done' }, cancellable: false },
-      { id: 'pb-utr', text: '[AnywhereAI] 排查鉴权缓存', origin: { kind: 'automation', source: 'wake:user_turn_report' }, cancellable: false },
-      { id: 'pb-daily', text: '项目日报 · 2026-12-02：鉴权模块收尾', origin: { kind: 'automation', source: 'report_handoff:daily_digest' }, cancellable: false },
-      { id: 'pb-rem', text: '确认支付通道证书续期', origin: { kind: 'automation', source: 'wake:reminder_due' }, cancellable: false },
-      { id: 'pb-stuck', text: '会话「鉴权重构」长时间无活动', origin: { kind: 'automation', source: 'wake:agent_stuck' }, cancellable: false },
+      { id: 'pb-rcpt', text: '任务回执（完成）：鉴权单测 12/12 通过', origin: { kind: 'automation', source: 'wake:turn_done' } },
+      { id: 'pb-utr', text: '[AnywhereAI] 排查鉴权缓存', origin: { kind: 'automation', source: 'wake:user_turn_report' } },
+      { id: 'pb-daily', text: '项目日报 · 2026-12-02：鉴权模块收尾', origin: { kind: 'automation', source: 'report_handoff:daily_digest' } },
+      { id: 'pb-rem', text: '确认支付通道证书续期', origin: { kind: 'automation', source: 'wake:reminder_due' } },
+      { id: 'pb-stuck', text: '会话「鉴权重构」长时间无活动', origin: { kind: 'automation', source: 'wake:agent_stuck' } },
     ]
 
     export function renderProjectBotQueue(lang: 'zh' | 'en', phone: boolean): string {
@@ -200,11 +206,11 @@ test('Project Bot QueueDock renders dispatch, receipts, user_turn_report, daily 
 
     for (const [idx, badge] of [[0, '管家'], [2, '回执'], [3, '回执'], [4, '日报'], [5, '提醒'], [6, '自动']] as const) {
       const rowHtml = rows[idx]![0]
-      assert.match(rowHtml, /data-queue-cancellable="false"/, `phone=${phone} row ${idx}`)
+      assert.match(rowHtml, /data-queue-cancellable="true"/, `phone=${phone} row ${idx}`)
       assert.match(rowHtml, new RegExp(`>${badge}<`), `phone=${phone} row ${idx} badge=${badge}`)
-      assert.doesNotMatch(rowHtml, /data-queue-action="remove"/, `phone=${phone} row ${idx} must hide remove`)
-      assert.doesNotMatch(rowHtml, /data-queue-action="edit"/, `phone=${phone} row ${idx} must hide edit`)
-      assert.doesNotMatch(rowHtml, /data-queue-action="interrupt"/, `phone=${phone} row ${idx} must hide interrupt`)
+      assert.match(rowHtml, /data-queue-action="remove"/, `phone=${phone} row ${idx} exposes remove`)
+      assert.match(rowHtml, /data-queue-action="interrupt"/, `phone=${phone} row ${idx} exposes force-send`)
+      assert.doesNotMatch(rowHtml, /data-queue-action="edit"/, `phone=${phone} row ${idx} keeps edit hidden`)
     }
 
     const userRow = rows[1]![0]

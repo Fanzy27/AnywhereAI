@@ -10,6 +10,7 @@ import { getHub, useHub, hubKey } from '../../lib/api/hub'
 import { isApiError } from '../../lib/api/client'
 import { openLiveSession } from '../../features/live/useLive'
 import { CHIEF_SESSION, prefillDraft } from '../../features/chat/prefill'
+import { findLatestAgentSession } from '../../features/chat/botUi'
 import {
   sourcesApi,
   type DeviceSummary,
@@ -175,9 +176,7 @@ export default function Sources({ param, go }: PageProps) {
     }
     const superAgent = agents.find((a) => a.kind === 'super')
     const chiefSession = superAgent
-      ? sessions
-          .filter((s) => s.agentId === superAgent.id && s.state !== 'archived')
-          .sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
+      ? findLatestAgentSession(superAgent, sessions)
       : undefined
     if (chiefSession) {
       prefillDraft(chiefSession.id, prompt)
@@ -187,7 +186,7 @@ export default function Sources({ param, go }: PageProps) {
     if (superAgent?.deviceId && !askingRef.current) {
       askingRef.current = true
       try {
-        const opened = await openLiveSession({ deviceId: superAgent.deviceId, agentId: superAgent.id })
+        const opened = await openLiveSession({ deviceId: superAgent.deviceId, agentId: superAgent.hostAgentId ?? superAgent.id })
         prefillDraft(opened.id, prompt)
         go('chat', opened.id)
         return
@@ -407,7 +406,7 @@ function SourceDetails({
   const hub = useHub()
   const { toast } = useStore()
 
-  const [tab, setTab] = useState<'monitor' | 'analysis' | 'connect' | 'events' | 'settings'>('monitor')
+  const [tab, setTab] = useState<'monitor' | 'events' | 'settings'>('monitor')
   const [monitorMode, setMonitorMode] = useState<'all' | 'selected'>(source.monitoring?.mode ?? 'selected')
   const [targets, setTargets] = useState(source.monitoring?.targets ?? [])
   const [busy, setBusy] = useState(false)
@@ -764,10 +763,6 @@ function SourceDetails({
                 <span className={cx('sources-state-dot', 'is-' + source.state)} aria-hidden />
                 {t('sources.state.' + source.state)}
               </span>
-              <span className={cx('sources-pill', 'is-' + placement)}>
-                {placement === 'cloud' ? <Cloud size={12} /> : placement === 'local_device' ? <Laptop size={12} /> : null}
-                {t('sources.placement.' + placement)}
-              </span>
             </div>
             {(parts.subtitle || source.lastSyncAt) && (
               <p className="sources-detail-meta">
@@ -778,7 +773,7 @@ function SourceDetails({
           </div>
         </div>
         <div className="sources-header-actions">
-          {canSync && (
+          {canSync ? (
             <Button
               variant="secondary"
               className="sources-pill-cta"
@@ -788,20 +783,21 @@ function SourceDetails({
             >
               {syncing ? t('sources.syncing') : t('sources.syncNow')}
             </Button>
+          ) : (
+            <IconButton
+              icon={RefreshCw}
+              size={15}
+              label={t('sources.refresh')}
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  await onChanged()
+                  await loadCatalog()
+                  if (tab === 'events') await loadEvents()
+                })
+              }
+            />
           )}
-          <IconButton
-            icon={RefreshCw}
-            size={15}
-            label={t('sources.refresh')}
-            disabled={busy}
-            onClick={() =>
-              void run(async () => {
-                await onChanged()
-                await loadCatalog()
-                if (tab === 'events') await loadEvents()
-              })
-            }
-          />
         </div>
       </header>
 
@@ -839,9 +835,9 @@ function SourceDetails({
           {legacyOAuth && (
             <p className="sources-calm-note">{t('sources.legacyOAuthNotice')}</p>
           )}
-          {supportsSecretUpdate && tab !== 'connect' && (
+          {supportsSecretUpdate && tab !== 'settings' && (
             <div className="sources-actions">
-              <Button variant="secondary" className="sources-pill-cta" onClick={() => setTab('connect')}>
+              <Button variant="secondary" className="sources-pill-cta" onClick={() => setTab('settings')}>
                 {t('sources.authUpdateBtn')}
               </Button>
             </div>
@@ -862,14 +858,18 @@ function SourceDetails({
       )}
 
       <nav className="sources-tabs" aria-label={t('sources.views')}>
-        {(['monitor', 'analysis', 'connect', 'events', 'settings'] as const).map((v) => (
+        {([
+          ['monitor', 'sources.tab.monitorAndProcess'],
+          ['events', 'sources.tab.recordsShort'],
+          ['settings', 'sources.tab.settings'],
+        ] as const).map(([v, labelKey]) => (
           <button
             key={v}
             type="button"
             aria-current={tab === v ? 'page' : undefined}
             onClick={() => setTab(v)}
           >
-            {t('sources.tab.' + v)}
+            {t(labelKey)}
           </button>
         ))}
       </nav>
@@ -983,7 +983,6 @@ function SourceDetails({
             )}
 
             <div className="sources-footer-bar">
-              <p className="sources-calm-note">{t('sources.notesBoundary')}</p>
               <div className="sources-footer-actions">
                 {!(isMail && monitorMode === 'all') && (
                   <Button variant="ghost" className="sources-pill-cta" onClick={() => void run(loadCatalog)}>
@@ -1001,279 +1000,8 @@ function SourceDetails({
               </div>
             </div>
           </fieldset>
-        </div>
-      ) : tab === 'analysis' ? (
-        <SourceAnalysis key={source.id} sourceId={source.id} go={go} />
-      ) : tab === 'connect' ? (
-        <div className="sources-connect-tab">
-          <div className="sources-panel-card">
-            <div className="sources-panel-card-head">
-              <div className="sources-panel-card-title">
-                <h3>{t('sources.connectionCurrent')}</h3>
-                <span className={cx('sources-pill', 'is-' + placement)}>
-                  {t('sources.placement.' + placement)}
-                </span>
-              </div>
-              <span className={cx('sources-state-chip', 'is-' + source.state)}>
-                <span className={cx('sources-state-dot', 'is-' + source.state)} aria-hidden />
-                {t('sources.state.' + source.state)}
-              </span>
-            </div>
-            <p className="sources-calm-note">{t('sources.placementHint.' + placement)}</p>
-
-            {source.provider === 'imap' && source.connectorConfig && (
-              <div className="sources-conn-grid">
-                {typeof source.connectorConfig.username === 'string' && source.connectorConfig.username && (
-                  <div className="sources-conn-cell">
-                    <span>{t('sources.imap.username')}</span>
-                    <strong>{source.connectorConfig.username}</strong>
-                  </div>
-                )}
-                {typeof source.connectorConfig.host === 'string' && source.connectorConfig.host && (
-                  <div className="sources-conn-cell">
-                    <span>IMAP</span>
-                    <code>{source.connectorConfig.host}:{String(source.connectorConfig.port ?? 993)}</code>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {source.provider === 'feishu_app' && source.connectorConfig && (
-              <div className="sources-conn-grid">
-                <div className="sources-conn-cell">
-                  <span>{t('sources.feishu.region')}</span>
-                  <strong>
-                    {source.connectorConfig.region === 'lark' ? t('sources.feishu.regionGlobal') : t('sources.feishu.regionCn')}
-                  </strong>
-                </div>
-                {typeof source.connectorConfig.appId === 'string' && source.connectorConfig.appId && (
-                  <div className="sources-conn-cell">
-                    <span>App ID</span>
-                    <code>{source.connectorConfig.appId}</code>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {source.provider === 'wechat_clawbot' && (
-            <div className="sources-provider-panel">
-              <ClawbotQrCard
-                sourceId={source.id}
-                baseUrl={typeof source.connectorConfig?.baseUrl === 'string' ? source.connectorConfig.baseUrl : undefined}
-                onConfirmed={() => {
-                  toast(t('sources.clawbot.confirmed', { account: source.accountLabel || source.name }))
-                  void onChanged()
-                }}
-              />
-            </div>
-          )}
-
-          {legacyOAuth && (
-            <div className="sources-panel-card">
-              <p className="sources-warn-note" style={{ margin: 0 }}>{t('sources.legacyOAuthNotice')}</p>
-            </div>
-          )}
-
-          {placement === 'local_device' && (
-            <div className="sources-panel-card">
-              <div className="sources-field" style={{ margin: 0 }}>
-                <span>{t('sources.device.label')}</span>
-                <SelectField
-                  value={selectedDeviceId}
-                  ariaLabel={t('sources.device.label')}
-                  sheetTitle={t('sources.device.label')}
-                  options={[
-                    { value: '', label: '—' },
-                    ...devices.map((d) => ({
-                      value: d.id,
-                      label: d.name,
-                      meta: t(d.online ? 'sources.device.online' : 'sources.device.offline'),
-                    })),
-                  ]}
-                  onChange={(nextDev) => {
-                    setSelectedDeviceId(nextDev)
-                    void run(async () => {
-                      await sourcesApi.patch(source.id, { deviceId: nextDev || null })
-                      await onChanged()
-                    })
-                  }}
-                />
-              </div>
-            </div>
-          )}
-
-          {supportsSecretUpdate && (
-            <div className="sources-panel-card">
-              <label className="sources-field" style={{ margin: 0 }}>
-                <span className="sources-field-label-row">
-                  <strong>{t(secretUpdateLabelKey(source.provider))}</strong>
-                  <small>{t('sources.simple.encryptedShort')}</small>
-                </span>
-                <div className="sources-inline-input">
-                  <SecretInput
-                    value={newSecret}
-                    onChange={(v) => { setNewSecret(v); setConnTestResult(null) }}
-                    hasSaved={source.hasSecret}
-                    placeholder={source.hasSecret ? t('sources.secretUpdatePlaceholder') : ''}
-                    onTest={() => void testSavedConnection()}
-                    testing={testingConn}
-                    testResult={connTestResult}
-                    testId="source-secret-input"
-                  />
-                  <Button
-                    variant="secondary"
-                    className="sources-pill-cta"
-                    disabled={busy || !newSecret.trim()}
-                    onClick={() => void saveCredentialUpdate()}
-                  >
-                    {t('sources.saveCredentials')}
-                  </Button>
-                </div>
-              </label>
-              <p className="sources-calm-note">{t('sources.secretEncryptedNote')}</p>
-            </div>
-          )}
-
-          <div className="sources-dev-card">
-            <button
-              type="button"
-              className="sources-dev-card-trigger"
-              aria-expanded={devApiOpen}
-              onClick={() => setDevApiOpen((v) => !v)}
-            >
-              <div>
-                <strong>{t('sources.protocolTitle')}</strong>
-                <p>{t('sources.protocolAdvancedSub')}</p>
-              </div>
-              <span className="sources-dev-card-badge">
-                {t(devApiOpen ? 'sources.protocolCollapse' : 'sources.protocolExpand')}
-              </span>
-            </button>
-
-            {devApiOpen && (
-              <div className="sources-dev-card-body">
-                <div className="sources-protocol-head">
-                  <p>{t('sources.custom.quickPushSub')}</p>
-                  <div className="sources-custom-callout-actions">
-                    <a
-                      className="sources-guide-link"
-                      href={customSourcesDocUrl(lang)}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      <BookOpen size={13} aria-hidden />
-                      <span>{t('sources.custom.docsBtn')}</span>
-                      <ExternalLink size={12} aria-hidden />
-                    </a>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      icon={AiMark}
-                      onClick={() => onAskChief(t('sources.custom.askChiefSource', { name: parts.title }))}
-                    >
-                      {t('sources.custom.askChiefBridgeBtn')}
-                    </Button>
-                  </div>
-                </div>
-
-                <div className="sources-snippet-block">
-                  <div className="sources-snippet-bar">
-                    <strong>{t('sources.custom.quickPushTitle')}</strong>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      icon={Copy}
-                      onClick={() => {
-                        const snippet = buildQuickPushCurl({
-                          hubUrl: hub?.url || location.origin,
-                          token: '<SOURCE_TOKEN>',
-                          lang,
-                          sampleSubjectId:
-                            source.monitoring?.mode === 'selected'
-                              ? source.monitoring.targets.find((x) => x.enabled)?.id
-                              : undefined,
-                        })
-                        void copyText(snippet).then((ok) =>
-                          toast(t(ok ? 'sources.copied' : 'sources.copyFailed')),
-                        )
-                      }}
-                    >
-                      {t('sources.custom.copySnippet')}
-                    </Button>
-                  </div>
-                  <pre className="sources-token">
-                    {buildQuickPushCurl({
-                      hubUrl: hub?.url || location.origin,
-                      token: '<SOURCE_TOKEN>',
-                      lang,
-                      sampleSubjectId:
-                        source.monitoring?.mode === 'selected'
-                          ? source.monitoring.targets.find((x) => x.enabled)?.id
-                          : undefined,
-                    })}
-                  </pre>
-                </div>
-
-                <div className="sources-actions" style={{ marginTop: 4 }}>
-                  <Button
-                    variant="secondary"
-                    className="sources-pill-cta"
-                    icon={Send}
-                    disabled={busy || testingPush || source.paused}
-                    onClick={() => void sendTestPush()}
-                  >
-                    {testingPush ? t('sources.custom.testPushing') : t('sources.custom.testPushBtn')}
-                  </Button>
-                  <Button variant="primary" className="sources-pill-cta" onClick={() => setRotate(true)} disabled={busy}>
-                    {t('sources.configureBridge')}
-                  </Button>
-                </div>
-
-                {testPushResult && (
-                  <div
-                    className={cx('sources-test-banner', testPushResult.ok ? 'is-ok' : 'is-err')}
-                    role="status"
-                  >
-                    {testPushResult.ok && <CheckCircle2 size={16} />}
-                    <span>{testPushResult.text}</span>
-                  </div>
-                )}
-
-                <p className="sources-calm-note">{t('sources.tokenScope')}</p>
-
-                <details className="sources-collapse" open={isBridge}>
-                  <summary>{t('sources.custom.endpointsTitle')}</summary>
-                  <dl className="sources-endpoint-list">
-                    <div>
-                      <dt><code>POST /api/v1/ingest/push</code></dt>
-                      <dd>{t('sources.custom.ep.push')}</dd>
-                    </div>
-                    <div>
-                      <dt><code>POST /api/v1/ingest/events</code></dt>
-                      <dd>{t('sources.custom.ep.events')}</dd>
-                    </div>
-                    <div>
-                      <dt><code>POST /api/v1/ingest/catalog</code></dt>
-                      <dd>{t('sources.custom.ep.catalog')}</dd>
-                    </div>
-                    <div>
-                      <dt><code>GET /api/v1/ingest/config</code></dt>
-                      <dd>{t('sources.custom.ep.config')}</dd>
-                    </div>
-                    <div>
-                      <dt><code>POST /api/v1/ingest/import</code></dt>
-                      <dd>{t('sources.custom.ep.import')}</dd>
-                    </div>
-                    <div>
-                      <dt><code>POST /api/v1/ingest/heartbeat</code></dt>
-                      <dd>{t('sources.custom.ep.heartbeat')}</dd>
-                    </div>
-                  </dl>
-                </details>
-                <p className="sources-calm-note">{t('sources.fileBridge')}</p>
-              </div>
-            )}
+          <div style={{ borderTop: '1px solid var(--line)', paddingTop: 18, marginTop: 18 }}>
+            <SourceAnalysis key={source.id} sourceId={source.id} go={go} />
           </div>
         </div>
       ) : tab === 'events' ? (
@@ -1437,6 +1165,129 @@ function SourceDetails({
         </div>
       ) : (
         <div className="sources-settings">
+          {(source.provider === 'imap' || source.provider === 'feishu_app') && source.connectorConfig && (
+            <div className="sources-panel-card">
+              <div className="sources-panel-card-head">
+                <div className="sources-panel-card-title">
+                  <h3>{t('sources.connectionCurrent')}</h3>
+                  <span className={cx('sources-pill', 'is-' + placement)}>
+                    {t('sources.placement.' + placement)}
+                  </span>
+                </div>
+              </div>
+              {source.provider === 'imap' && (
+                <div className="sources-conn-grid">
+                  {typeof source.connectorConfig.username === 'string' && source.connectorConfig.username && (
+                    <div className="sources-conn-cell">
+                      <span>{t('sources.imap.username')}</span>
+                      <strong>{source.connectorConfig.username}</strong>
+                    </div>
+                  )}
+                  {typeof source.connectorConfig.host === 'string' && source.connectorConfig.host && (
+                    <div className="sources-conn-cell">
+                      <span>IMAP</span>
+                      <code>{source.connectorConfig.host}:{String(source.connectorConfig.port ?? 993)}</code>
+                    </div>
+                  )}
+                </div>
+              )}
+              {source.provider === 'feishu_app' && (
+                <div className="sources-conn-grid">
+                  <div className="sources-conn-cell">
+                    <span>{t('sources.feishu.region')}</span>
+                    <strong>
+                      {source.connectorConfig.region === 'lark' ? t('sources.feishu.regionGlobal') : t('sources.feishu.regionCn')}
+                    </strong>
+                  </div>
+                  {typeof source.connectorConfig.appId === 'string' && source.connectorConfig.appId && (
+                    <div className="sources-conn-cell">
+                      <span>App ID</span>
+                      <code>{source.connectorConfig.appId}</code>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {source.provider === 'wechat_clawbot' && (
+            <div className="sources-provider-panel">
+              <ClawbotQrCard
+                sourceId={source.id}
+                baseUrl={typeof source.connectorConfig?.baseUrl === 'string' ? source.connectorConfig.baseUrl : undefined}
+                onConfirmed={() => {
+                  toast(t('sources.clawbot.confirmed', { account: source.accountLabel || source.name }))
+                  void onChanged()
+                }}
+              />
+            </div>
+          )}
+
+          {legacyOAuth && (
+            <div className="sources-panel-card">
+              <p className="sources-warn-note" style={{ margin: 0 }}>{t('sources.legacyOAuthNotice')}</p>
+            </div>
+          )}
+
+          {placement === 'local_device' && (
+            <div className="sources-panel-card">
+              <div className="sources-field" style={{ margin: 0 }}>
+                <span>{t('sources.device.label')}</span>
+                <SelectField
+                  value={selectedDeviceId}
+                  ariaLabel={t('sources.device.label')}
+                  sheetTitle={t('sources.device.label')}
+                  options={[
+                    { value: '', label: '—' },
+                    ...devices.map((d) => ({
+                      value: d.id,
+                      label: d.name,
+                      meta: t(d.online ? 'sources.device.online' : 'sources.device.offline'),
+                    })),
+                  ]}
+                  onChange={(nextDev) => {
+                    setSelectedDeviceId(nextDev)
+                    void run(async () => {
+                      await sourcesApi.patch(source.id, { deviceId: nextDev || null })
+                      await onChanged()
+                    })
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {supportsSecretUpdate && (
+            <div className="sources-panel-card">
+              <label className="sources-field" style={{ margin: 0 }}>
+                <span className="sources-field-label-row">
+                  <strong>{t(secretUpdateLabelKey(source.provider))}</strong>
+                  <small>{t('sources.simple.encryptedShort')}</small>
+                </span>
+                <div className="sources-inline-input">
+                  <SecretInput
+                    value={newSecret}
+                    onChange={(v) => { setNewSecret(v); setConnTestResult(null) }}
+                    hasSaved={source.hasSecret}
+                    placeholder={source.hasSecret ? t('sources.secretUpdatePlaceholder') : ''}
+                    onTest={() => void testSavedConnection()}
+                    testing={testingConn}
+                    testResult={connTestResult}
+                    testId="source-secret-input"
+                  />
+                  <Button
+                    variant="secondary"
+                    className="sources-pill-cta"
+                    disabled={busy || !newSecret.trim()}
+                    onClick={() => void saveCredentialUpdate()}
+                  >
+                    {t('sources.saveCredentials')}
+                  </Button>
+                </div>
+              </label>
+            </div>
+          )}
+
           <div className="sources-switch-card">
             <div className="sources-switch-copy">
               <strong>{t('sources.cloudAnalysisToggle')}</strong>
@@ -1457,7 +1308,6 @@ function SourceDetails({
           <div className="sources-setting-row-card">
             <div className="sources-setting-copy">
               <strong>{t('sources.retention')}</strong>
-              <p>{t('sources.retentionHint')}</p>
             </div>
             <div className="sources-pill-group" role="group" aria-label={t('sources.retention')}>
               {RETENTION_OPTIONS.map((n) => (
@@ -1483,7 +1333,6 @@ function SourceDetails({
           <div className="sources-setting-row-card">
             <div className="sources-setting-copy">
               <strong>{t('sources.silence')}</strong>
-              <p>{t('sources.settingsAnalysisHint')}</p>
             </div>
             <div className="sources-pill-group" role="group" aria-label={t('sources.silence')}>
               {SILENCE_OPTIONS.map((n) => (
@@ -1506,10 +1355,149 @@ function SourceDetails({
             </div>
           </div>
 
+          <div className="sources-dev-card">
+            <button
+              type="button"
+              className="sources-dev-card-trigger"
+              aria-expanded={devApiOpen}
+              onClick={() => setDevApiOpen((v) => !v)}
+            >
+              <div>
+                <strong>{t('sources.devOptionsFold')}</strong>
+              </div>
+              <span className="sources-dev-card-badge">
+                {t(devApiOpen ? 'sources.protocolCollapse' : 'sources.protocolExpand')}
+              </span>
+            </button>
+
+            {devApiOpen && (
+              <div className="sources-dev-card-body">
+                <div className="sources-protocol-head">
+                  <p>{t('sources.custom.quickPushSub')}</p>
+                  <div className="sources-custom-callout-actions">
+                    <a
+                      className="sources-guide-link"
+                      href={customSourcesDocUrl(lang)}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      <BookOpen size={13} aria-hidden />
+                      <span>{t('sources.custom.docsBtn')}</span>
+                      <ExternalLink size={12} aria-hidden />
+                    </a>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      icon={AiMark}
+                      onClick={() => onAskChief(t('sources.custom.askChiefSource', { name: parts.title }))}
+                    >
+                      {t('sources.custom.askChiefBridgeBtn')}
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="sources-snippet-block">
+                  <div className="sources-snippet-bar">
+                    <strong>{t('sources.custom.quickPushTitle')}</strong>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      icon={Copy}
+                      onClick={() => {
+                        const snippet = buildQuickPushCurl({
+                          hubUrl: hub?.url || location.origin,
+                          token: '<SOURCE_TOKEN>',
+                          lang,
+                          sampleSubjectId:
+                            source.monitoring?.mode === 'selected'
+                              ? source.monitoring.targets.find((x) => x.enabled)?.id
+                              : undefined,
+                        })
+                        void copyText(snippet).then((ok) =>
+                          toast(t(ok ? 'sources.copied' : 'sources.copyFailed')),
+                        )
+                      }}
+                    >
+                      {t('sources.custom.copySnippet')}
+                    </Button>
+                  </div>
+                  <pre className="sources-token">
+                    {buildQuickPushCurl({
+                      hubUrl: hub?.url || location.origin,
+                      token: '<SOURCE_TOKEN>',
+                      lang,
+                      sampleSubjectId:
+                        source.monitoring?.mode === 'selected'
+                          ? source.monitoring.targets.find((x) => x.enabled)?.id
+                          : undefined,
+                    })}
+                  </pre>
+                </div>
+
+                <div className="sources-actions" style={{ marginTop: 4 }}>
+                  <Button
+                    variant="secondary"
+                    className="sources-pill-cta"
+                    icon={Send}
+                    disabled={busy || testingPush || source.paused}
+                    onClick={() => void sendTestPush()}
+                  >
+                    {testingPush ? t('sources.custom.testPushing') : t('sources.custom.testPushBtn')}
+                  </Button>
+                  <Button variant="primary" className="sources-pill-cta" onClick={() => setRotate(true)} disabled={busy}>
+                    {t('sources.configureBridge')}
+                  </Button>
+                </div>
+
+                {testPushResult && (
+                  <div
+                    className={cx('sources-test-banner', testPushResult.ok ? 'is-ok' : 'is-err')}
+                    role="status"
+                  >
+                    {testPushResult.ok && <CheckCircle2 size={16} />}
+                    <span>{testPushResult.text}</span>
+                  </div>
+                )}
+
+                <p className="sources-calm-note">{t('sources.tokenScope')}</p>
+
+                <details className="sources-collapse" open={isBridge}>
+                  <summary>{t('sources.custom.endpointsTitle')}</summary>
+                  <dl className="sources-endpoint-list">
+                    <div>
+                      <dt><code>POST /api/v1/ingest/push</code></dt>
+                      <dd>{t('sources.custom.ep.push')}</dd>
+                    </div>
+                    <div>
+                      <dt><code>POST /api/v1/ingest/events</code></dt>
+                      <dd>{t('sources.custom.ep.events')}</dd>
+                    </div>
+                    <div>
+                      <dt><code>POST /api/v1/ingest/catalog</code></dt>
+                      <dd>{t('sources.custom.ep.catalog')}</dd>
+                    </div>
+                    <div>
+                      <dt><code>GET /api/v1/ingest/config</code></dt>
+                      <dd>{t('sources.custom.ep.config')}</dd>
+                    </div>
+                    <div>
+                      <dt><code>POST /api/v1/ingest/import</code></dt>
+                      <dd>{t('sources.custom.ep.import')}</dd>
+                    </div>
+                    <div>
+                      <dt><code>POST /api/v1/ingest/heartbeat</code></dt>
+                      <dd>{t('sources.custom.ep.heartbeat')}</dd>
+                    </div>
+                  </dl>
+                </details>
+                <p className="sources-calm-note">{t('sources.fileBridge')}</p>
+              </div>
+            )}
+          </div>
+
           <div className="sources-danger-bar">
             <div className="sources-setting-copy">
               <strong>{t('sources.dangerSectionTitle')}</strong>
-              <p>{t('sources.dangerSectionSub')}</p>
             </div>
             <div className="sources-actions" style={{ marginTop: 0 }}>
               <Button
