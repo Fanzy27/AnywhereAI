@@ -23,7 +23,9 @@ ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/anywhereai-chief /var/lib/anywhereai/vault
 InaccessiblePaths=-/etc/anywhereai -/var/lib/anywhereai/data -/opt/anywhereai/acme -/var/log/anywhereai
-# PLAYWRIGHT_BROWSERS_PATH is supplied via /etc/anywhereai/chief.env; allow headroom for headless Chromium.
+# PLAYWRIGHT_BROWSERS_PATH is supplied via /etc/anywhereai/chief.env; allow headroom for headless Chromium
+# and server-hosted CLI/ACP agents (agy / claude / codex) scanned under /usr/local/bin or $AA_HOME/home.
+# Optional /etc/anywhereai/chief.env overrides: AA_CLI_HOME (default /var/lib/anywhereai-chief/home), AA_CLI_PATH.
 MemoryHigh=900M
 MemoryMax=1500M
 UMask=0007

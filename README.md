@@ -333,6 +333,7 @@ See [Architecture &amp; Security →](docs/guide/architecture.md) for the `commi
 | **[Agents &amp; Devices](docs/guide/agents-and-devices.md)** | Claude Code, Codex, Cursor, Antigravity, DSH, CodeBuddy, ACP support, Inspector |
 | **[Markdown Vault &amp; Starter Packs](docs/guide/documents.md)** | 5-layer validation, `AGENTS.md` guides, 3-way merge, Obsidian import |
 | **[Architecture &amp; Security](docs/guide/architecture.md)** | Server/client topology, write pipeline, approval boundaries |
+| **[Debugging &amp; DevTools](docs/guide/debugging-and-devtools.md)** | Built-in DevTools, sanitized local logs (`main`/`core`/`node`), one-click Agent diagnostics, optional CDP |
 | **[Desktop &amp; Mobile Builds](BUILD.md)** | Electron packaging, macOS notarization, native mobile builds |
 | **[Mobile App (Android / iOS)](mobile/README.md)** | Android APK, iOS native build, QR pairing |
 | **[CLI Bridges](bridges/README.md)** | Standalone universal `folder-bridge.mjs` and `source-feed.mjs` setup |
@@ -347,7 +348,7 @@ AnywhereAI started from scratching our own itch — and no single person's workf
 - **Your workflow isn't supported yet**: Missing an information source, coding agent, calendar/notes tool, or a better way to carry context across your projects? Tell us how you actually work — even a short description of where AnywhereAI falls short helps shape the platform.
 - **Connectors, skills, starter packs &amp; engineering**: New source bridges, ACP agent adapters, MCP integrations, starter templates, deployment fixes, and docs improvements of any size.
 
-Open an issue in **[GitHub Issues](https://github.com/Fanzy27/AnywhereAI/issues)** to share your workflow or ideas, or read **[CONTRIBUTING.md](CONTRIBUTING.md)** for repo layout, dev commands, PR review rules, and governance. For security vulnerabilities, please follow **[SECURITY.md](SECURITY.md)**.
+Open an issue in **[GitHub Issues](https://github.com/Fanzy27/AnywhereAI/issues)** to share your workflow, ideas, or bug reports (see **[Debugging &amp; DevTools](docs/guide/debugging-and-devtools.md)** for one-click sanitized diagnostics and DevTools), or read **[CONTRIBUTING.md](CONTRIBUTING.md)** for repo layout, dev commands, PR review rules, and governance. For security vulnerabilities, please follow **[SECURITY.md](SECURITY.md)**.
 
 ### Join the community
 

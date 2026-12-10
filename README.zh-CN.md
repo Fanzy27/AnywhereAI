@@ -334,6 +334,7 @@ cd AnywhereAI/web && npm install && npm run dev
 | **[多 Agent 与多设备](docs/guide/agents-and-devices.md)** | Claude Code / Codex / Cursor / Antigravity / DSH / CodeBuddy、ACP 扩展与检查器 |
 | **[Markdown 文档库](docs/guide/documents.md)** | 五层校验、`AGENTS.md` 写作指南、三方合并与 Obsidian 导入 |
 | **[系统架构与安全设计](docs/guide/architecture.md)** | 拓扑、写入管线、审批机制与权限边界 |
+| **[开发者工具与错误诊断](docs/guide/debugging-and-devtools.zh-CN.md)** | 内置 DevTools、脱敏本地日志（`main`/`core`/`node`）、一键复制 Agent 诊断报告与可选 CDP 接入 |
 | **[构建与打包说明](BUILD.md)** | 桌面端打包公证、移动端正式打包说明 |
 | **[移动端说明（Android / iOS）](mobile/README.md)** | Android APK、iOS 构建与扫码配对 |
 | **[CLI 桥接](bridges/README.md)** | 零依赖通用 `folder-bridge.mjs` 与 `source-feed.mjs` |
@@ -350,7 +351,7 @@ AnywhereAI 最初是为了解决我自己的日常痛点写出来的，但每个
 - **平台还撑不住你的工作流**：如果你常用的信息源、Coding Agent、笔记/日历工具还没接上，或者觉得项目和上下文的组织方式不顺手，欢迎把你真实的工作流告诉我们，一起补齐或直接参与改造。
 - **生态扩展、文档与工程共建**：新的信息源桥接、Agent 适配、起步模板、部署脚本、Bug 修复与双语文档完善，改动大小都很欢迎。
 
-有任何想法、使用痛点或建议，直接到 **[GitHub Issues](https://github.com/Fanzy27/AnywhereAI/issues)** 聊聊；准备动手提 PR 的朋友，请先阅读 **[CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)**（[English](CONTRIBUTING.md)）里的目录结构、本地验证、PR 评审与合并规范；安全漏洞请按 **[SECURITY.md](SECURITY.md)** 私密上报。
+有任何想法、使用痛点或 Bug 反馈，直接到 **[GitHub Issues](https://github.com/Fanzy27/AnywhereAI/issues)** 聊聊（排查 Bug 可参考 **[开发者工具与错误诊断指南](docs/guide/debugging-and-devtools.zh-CN.md)** 一键复制脱敏诊断报告或用你的 Agent 直接读取本地日志）；准备动手提 PR 的朋友，请先阅读 **[CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)**（[English](CONTRIBUTING.md)）里的目录结构、本地验证、PR 评审与合并规范；安全漏洞请按 **[SECURITY.md](SECURITY.md)** 私密上报。
 
 ### 加入交流社群
 
