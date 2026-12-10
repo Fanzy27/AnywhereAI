@@ -342,6 +342,67 @@ export const AgentRecheckResultSchema = looseObject({
   changed: z.boolean(),
 })
 
+/** One scanned CLI / ACP agent reported by a device node (`node.agent.scan`). Matches desktop `ScanAgent`. */
+export const ScannedDeviceAgentSchema = looseObject({
+  id: Id,
+  name: z.string().min(1).max(200),
+  command: z.string().max(400).optional(),
+  args: z.array(z.string().max(400)).max(40).optional(),
+  installed: z.boolean(),
+  path: z.string().max(4_096).optional(),
+  version: z.string().max(200).optional(),
+  selected: z.boolean().default(false),
+  readiness: z.enum(['ready', 'needs_login', 'unavailable']).optional(),
+  configured: z.boolean().optional(),
+  signedIn: z.enum(['yes', 'no', 'unknown']).optional(),
+  transport: z.enum(['acp']).optional(),
+  custom: z.boolean().optional(),
+  extends: z.string().max(120).optional(),
+  loginHint: z.string().max(500).optional(),
+  loginCommand: z.string().max(300).optional(),
+  resumeCommand: z.string().max(300).optional(),
+  installHint: z.string().max(500).optional(),
+  error: z.string().max(200).optional(),
+})
+export type ScannedDeviceAgent = z.infer<typeof ScannedDeviceAgentSchema>
+
+export const AgentScanParamsSchema = looseObject({
+  /** Bypass short-lived scan cache on the device and re-probe binaries/auth live. */
+  force: z.boolean().optional(),
+  /** Include known-but-uninstalled CLI/ACP entries alongside installed ones (default true). */
+  includeMissing: z.boolean().optional(),
+})
+export type AgentScanParams = z.infer<typeof AgentScanParamsSchema>
+
+export const AgentScanResultSchema = looseObject({
+  agents: z.array(ScannedDeviceAgentSchema).max(120),
+  enabledIds: z.array(Id).max(100),
+  /** Effective home directory used by the device node for CLI discovery and credentials (non-secret diagnostic). */
+  cliHomeDir: z.string().max(4_096).optional(),
+  scannedAt: EpochMs,
+})
+export type AgentScanResult = z.infer<typeof AgentScanResultSchema>
+
+export const AgentSetEnabledParamsSchema = looseObject({
+  /** Replace the full set of enabled CLI/ACP agent IDs on this device (mutually optional with add/remove). */
+  ids: z.array(Id).max(100).optional(),
+  /** Incrementally enable/connect these installed CLI/ACP agent IDs on this device without disturbing others. */
+  add: z.array(Id).max(100).optional(),
+  /** Incrementally disable/disconnect these CLI/ACP agent IDs on this device without disturbing Chief/Bots. */
+  remove: z.array(Id).max(100).optional(),
+})
+export type AgentSetEnabledParams = z.infer<typeof AgentSetEnabledParamsSchema>
+
+export const AgentSetEnabledResultSchema = looseObject({
+  enabledIds: z.array(Id).max(100),
+  addedIds: z.array(Id).max(100),
+  removedIds: z.array(Id).max(100),
+  agents: z.array(ScannedDeviceAgentSchema).max(120),
+  /** Updated live declarations after hot-attaching/detaching CLI adapters. */
+  declaredAgents: z.array(AgentDeclSchema).max(100).optional(),
+})
+export type AgentSetEnabledResult = z.infer<typeof AgentSetEnabledResultSchema>
+
 export const BotCreateParamsSchema = looseObject({
   name: z.string().min(1).max(80),
   /** One-line role/duty written into the Bot's role. */
@@ -421,6 +482,10 @@ export const METHODS = {
   'node.agent.commands': m('hub_to_device', AgentCommandsParamsSchema, AgentCommandsResultSchema, 'device', false),
   /** Re-probe agent readiness / CLI sign-in status on the device (and push `core.node.update` if changed). */
   'node.agent.recheck': m('hub_to_device', AgentRecheckParamsSchema, AgentRecheckResultSchema, 'device', false),
+  /** Scan installed CLI/ACP agents on a device node (e.g. Linux server running anywhereai-chief). */
+  'node.agent.scan': m('hub_to_device', AgentScanParamsSchema, AgentScanResultSchema, 'device', false),
+  /** Hot-enable or disable installed CLI/ACP agents on a device node without interrupting Chief/Bots. */
+  'node.agent.set_enabled': m('hub_to_device', AgentSetEnabledParamsSchema, AgentSetEnabledResultSchema, 'device', true),
   /** Create one Bot on the device's runtime (a side effect: never auto-retried after a disconnect). */
   'node.bot.create': m('hub_to_device', BotCreateParamsSchema, BotCreateResultSchema, 'device', true),
   /** Delete one Bot runtime object (a side effect: never auto-retried after a disconnect). */

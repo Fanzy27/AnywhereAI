@@ -1,7 +1,8 @@
 /**
  * Vault document binary asset storage (`document_assets` table + `${AA_DATA_DIR}/doc-assets/<p>/<sha256>`).
- * Supports embedded images referenced from Markdown (`![alt](path)` / `![[path]]`) and HTML documents,
- * with bidirectional sync to `MarkdownVault` on disk and Obsidian-compatible relative/basename lookup. Own work.
+ * Supports embedded images and safe read-only multimodal assets (`.pdf`, `.csv`, `.tsv`, audio/video)
+ * referenced from Markdown (`![alt](path)` / `![[path]]`) and HTML documents, with bidirectional sync to
+ * `MarkdownVault` on disk and Obsidian-compatible relative/basename lookup. Own work.
  */
 import { createHash, randomBytes } from 'node:crypto'
 import { createReadStream, existsSync, type ReadStream } from 'node:fs'
@@ -14,8 +15,79 @@ import type { Log } from '../util/logger.ts'
 import { isSafeDocPath, type AgentAccess } from './types.ts'
 import { agentLockOf, isOrgDocPath, isSealedPath } from './paths.ts'
 
-/** Embedded Vault document images stay capped at 25 MiB (installers use Attachments / Device Downloads up to 100 MiB). */
+/** Embedded Vault document assets stay capped at 25 MiB (installers use Attachments / Device Downloads up to 100 MiB). */
 export const DOC_ASSET_MAX_BYTES = 25 * 1024 * 1024
+
+/** Safe read-only multimodal Vault asset extensions (excluding active HTML/SVG inline vectors). */
+export const MULTIMODAL_ASSET_MIME_BY_EXT: Readonly<Record<string, string>> = Object.freeze({
+  '.pdf': 'application/pdf',
+  '.csv': 'text/csv',
+  '.tsv': 'text/tab-separated-values',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.m4v': 'video/x-m4v',
+  '.ogv': 'video/ogg',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.ogg': 'audio/ogg',
+  '.aac': 'audio/aac',
+  '.flac': 'audio/flac',
+})
+
+export const MULTIMODAL_ASSET_EXT_BY_MIME: Readonly<Record<string, string>> = Object.freeze({
+  'application/pdf': '.pdf',
+  'text/csv': '.csv',
+  'text/comma-separated-values': '.csv',
+  'text/tab-separated-values': '.tsv',
+  'video/mp4': '.mp4',
+  'video/webm': '.webm',
+  'video/quicktime': '.mov',
+  'video/x-m4v': '.m4v',
+  'video/ogg': '.ogv',
+  'audio/mpeg': '.mp3',
+  'audio/mp3': '.mp3',
+  'audio/wav': '.wav',
+  'audio/wave': '.wav',
+  'audio/x-wav': '.wav',
+  'audio/mp4': '.m4a',
+  'audio/x-m4a': '.m4a',
+  'audio/ogg': '.ogg',
+  'audio/aac': '.aac',
+  'audio/flac': '.flac',
+  'audio/x-flac': '.flac',
+})
+
+const VAULT_ASSET_EXT_BY_MIME: Readonly<Record<string, string>> = Object.freeze({
+  ...IMAGE_ASSET_EXT_BY_MIME,
+  ...MULTIMODAL_ASSET_EXT_BY_MIME,
+})
+
+function extOfAssetPath(filePath: string): string {
+  const clean = filePath.trim().split(/[?#]/, 1)[0]?.trim() ?? ''
+  const slash = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'))
+  const base = slash >= 0 ? clean.slice(slash + 1) : clean
+  const dot = base.lastIndexOf('.')
+  if (dot <= 0) return ''
+  return base.slice(dot).toLowerCase()
+}
+
+export function isMultimodalAssetPath(filePath: string): boolean {
+  return Object.hasOwn(MULTIMODAL_ASSET_MIME_BY_EXT, extOfAssetPath(filePath))
+}
+
+/** True for supported Vault asset paths: existing image assets plus safe multimodal assets (never `.html`/`.htm`). */
+export function isVaultAssetPath(filePath: string): boolean {
+  return isImageAssetPath(filePath) || isMultimodalAssetPath(filePath)
+}
+
+export function vaultAssetMimeFromPath(filePath: string): string | null {
+  const img = imageMimeFromPath(filePath)
+  if (img) return img
+  const ext = extOfAssetPath(filePath)
+  return Object.hasOwn(MULTIMODAL_ASSET_MIME_BY_EXT, ext) ? MULTIMODAL_ASSET_MIME_BY_EXT[ext]! : null
+}
 
 const DOC_ASSET_LOCK_NS = 727_012
 const likeEscape = (s: string): string => s.replace(/[\\%_]/g, (m) => '\\' + m)
@@ -124,16 +196,27 @@ function normalizeMime(raw: string | undefined): string {
   return (raw ?? '').split(';')[0]?.trim().toLowerCase() ?? ''
 }
 
+function canonicalAssetMime(norm: string): string | null {
+  if (!norm) return null
+  if (norm === 'image/jpg') return 'image/jpeg'
+  if (norm === 'text/comma-separated-values') return 'text/csv'
+  if (norm === 'audio/mp3') return 'audio/mpeg'
+  if (norm === 'audio/wave' || norm === 'audio/x-wav') return 'audio/wav'
+  if (norm === 'audio/x-m4a') return 'audio/mp4'
+  if (norm === 'audio/x-flac') return 'audio/flac'
+  return VAULT_ASSET_EXT_BY_MIME[norm] ? norm : null
+}
+
 export function resolveDocAssetMime(filePath: string, rawMediaType?: string): string | null {
-  const fromPath = imageMimeFromPath(filePath)
+  const fromPath = vaultAssetMimeFromPath(filePath)
   const norm = normalizeMime(rawMediaType)
-  // If an explicit non-generic Content-Type was provided, reject non-image MIME types even if the filename looks like an image.
-  if (norm && norm !== 'application/octet-stream' && !IMAGE_ASSET_EXT_BY_MIME[norm]) {
+  // If an explicit non-generic Content-Type was provided, reject unsupported/active MIME types (e.g. text/html)
+  // even if the filename carries an allowed extension.
+  if (norm && norm !== 'application/octet-stream' && !VAULT_ASSET_EXT_BY_MIME[norm]) {
     return null
   }
   if (fromPath) return fromPath
-  if (norm && IMAGE_ASSET_EXT_BY_MIME[norm]) return norm === 'image/jpg' ? 'image/jpeg' : norm
-  return null
+  return canonicalAssetMime(norm)
 }
 
 /** Validate magic bytes for raster formats and reject active script/XSS payloads in SVG uploads. */
@@ -195,6 +278,43 @@ export function validateImagePayload(mediaType: string, data: Buffer): string | 
   }
 }
 
+const ACTIVE_MARKUP_SNIFF_RE = /^\s*(?:<!doctype\s+html\b|<\s*html\b|<\s*svg\b|<\s*script\b)/i
+
+/** Validate raster image magic bytes, SVG XSS guards, PDF signatures, CSV/TSV NUL safety, and audio/video anti-sniffing. */
+export function validateDocAssetPayload(mediaType: string, data: Buffer): string | null {
+  if (mediaType.startsWith('image/')) {
+    return validateImagePayload(mediaType, data)
+  }
+  switch (mediaType) {
+    case 'application/pdf':
+      return data.length >= 5 && data.subarray(0, 5).toString('ascii') === '%PDF-'
+        ? null
+        : 'payload does not match PDF signature'
+    case 'text/csv':
+    case 'text/tab-separated-values':
+      return data.includes(0x00) ? 'tabular text payload contains NUL bytes' : null
+    case 'video/mp4':
+    case 'video/webm':
+    case 'video/quicktime':
+    case 'video/x-m4v':
+    case 'video/ogg':
+    case 'audio/mpeg':
+    case 'audio/wav':
+    case 'audio/mp4':
+    case 'audio/ogg':
+    case 'audio/aac':
+    case 'audio/flac': {
+      const head = data.subarray(0, Math.min(data.length, 256)).toString('utf8')
+      if (ACTIVE_MARKUP_SNIFF_RE.test(head)) {
+        return 'media payload starts with blocked active markup'
+      }
+      return null
+    }
+    default:
+      return 'unsupported document asset media type'
+  }
+}
+
 function sanitizeAssetSegment(raw: string): string {
   const cleaned = raw
     .replace(/[\u0000-\u001f\u007f/\\:*?"<>|#^\[\]]+/g, '-')
@@ -223,9 +343,9 @@ export function buildSuggestedAssetPath(opts: {
   }
   const rawName = (opts.fileName ?? '').trim().replace(/^.*[\\/]/, '')
   const extFromName = rawName.includes('.') ? rawName.slice(rawName.lastIndexOf('.')).toLowerCase() : ''
-  const validExt = extFromName && isImageAssetPath('x' + extFromName)
+  const validExt = extFromName && isVaultAssetPath('x' + extFromName)
     ? extFromName
-    : (IMAGE_ASSET_EXT_BY_MIME[normalizeMime(opts.mediaType)] ?? '.png')
+    : (VAULT_ASSET_EXT_BY_MIME[normalizeMime(opts.mediaType)] ?? '.png')
   const rawStem = extFromName && rawName.toLowerCase().endsWith(extFromName)
     ? rawName.slice(0, -extFromName.length)
     : rawName
@@ -281,8 +401,10 @@ export class DocAssetStore {
     return /^[0-9a-f]{64}$/.test(sha256) && existsSync(this.blobPath(sha256))
   }
 
-  openReadStream(sha256: string): ReadStream {
-    return createReadStream(this.blobPath(sha256))
+  openReadStream(sha256: string, range?: { start: number; end: number }): ReadStream {
+    return range
+      ? createReadStream(this.blobPath(sha256), { start: range.start, end: range.end })
+      : createReadStream(this.blobPath(sha256))
   }
 
   validateAssetPath(path: string, opts: { allowSealed?: boolean } = {}): string {
@@ -300,8 +422,8 @@ export class DocAssetStore {
     if (!opts.allowSealed && segs[0]?.toLowerCase() === 'sealed') {
       throw new ProtocolError('E_FORBIDDEN', 'agent tokens cannot write sealed assets')
     }
-    if (!isImageAssetPath(clean)) {
-      throw new ProtocolError('E_VALIDATION', 'unsupported document image asset extension', { path })
+    if (!isVaultAssetPath(clean)) {
+      throw new ProtocolError('E_VALIDATION', 'unsupported document asset extension', { path })
     }
     return clean
   }
@@ -317,18 +439,18 @@ export class DocAssetStore {
     mirror?: boolean | undefined
   }): Promise<SavedDocAsset> {
     if (input.data.length === 0) {
-      throw new ProtocolError('E_VALIDATION', 'empty image body is not allowed', { reason: 'empty_body' })
+      throw new ProtocolError('E_VALIDATION', 'empty asset body is not allowed', { reason: 'empty_body' })
     }
     if (input.data.length > DOC_ASSET_MAX_BYTES) {
-      throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `image exceeds ${String(DOC_ASSET_MAX_BYTES)} byte limit`, {
+      throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `asset exceeds ${String(DOC_ASSET_MAX_BYTES)} byte limit`, {
         maxBytes: DOC_ASSET_MAX_BYTES,
         sizeBytes: input.data.length,
       })
     }
 
     const normInputMime = normalizeMime(input.mediaType)
-    if (normInputMime && normInputMime !== 'application/octet-stream' && !IMAGE_ASSET_EXT_BY_MIME[normInputMime]) {
-      throw new ProtocolError('E_VALIDATION', 'unsupported image media type', { mediaType: normInputMime })
+    if (normInputMime && normInputMime !== 'application/octet-stream' && !VAULT_ASSET_EXT_BY_MIME[normInputMime]) {
+      throw new ProtocolError('E_VALIDATION', 'unsupported document asset media type', { mediaType: normInputMime })
     }
 
     const sha256 = createHash('sha256').update(input.data).digest('hex')
@@ -338,10 +460,10 @@ export class DocAssetStore {
     } else {
       const rawName = (input.fileName ?? '').trim().replace(/^.*[\\/]/, '')
       const extFromName = rawName.includes('.') ? rawName.slice(rawName.lastIndexOf('.')).toLowerCase() : ''
-      const hasValidNameExt = Boolean(extFromName && isImageAssetPath('x' + extFromName))
-      const hasValidMime = Boolean(normInputMime && IMAGE_ASSET_EXT_BY_MIME[normInputMime])
+      const hasValidNameExt = Boolean(extFromName && isVaultAssetPath('x' + extFromName))
+      const hasValidMime = Boolean(normInputMime && VAULT_ASSET_EXT_BY_MIME[normInputMime])
       if (!hasValidNameExt && !hasValidMime) {
-        throw new ProtocolError('E_VALIDATION', 'unsupported document image asset extension or media type', {
+        throw new ProtocolError('E_VALIDATION', 'unsupported document asset extension or media type', {
           ...(input.fileName ? { fileName: input.fileName } : {}),
           ...(normInputMime ? { mediaType: normInputMime } : {}),
         })
@@ -369,9 +491,9 @@ export class DocAssetStore {
 
     const mediaType = resolveDocAssetMime(targetPath, input.mediaType)
     if (!mediaType) {
-      throw new ProtocolError('E_VALIDATION', 'unsupported image media type', { path: targetPath })
+      throw new ProtocolError('E_VALIDATION', 'unsupported document asset media type', { path: targetPath })
     }
-    const payloadErr = validateImagePayload(mediaType, input.data)
+    const payloadErr = validateDocAssetPayload(mediaType, input.data)
     if (payloadErr) {
       throw new ProtocolError('E_VALIDATION', payloadErr, { path: targetPath, mediaType })
     }

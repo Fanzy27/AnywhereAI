@@ -6,13 +6,18 @@
  *  - SSE streams accept a one-shot short-lived ticket (`POST /stream-ticket`) because browsers' EventSource cannot set headers.
  *  - client IP = req.ip, which only honours X-Forwarded-For when AA_TRUST_PROXY=true.
  */
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import { fileURLToPath } from 'node:url'
 import Fastify, { type FastifyBaseLogger, type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify'
+import { createUpdateManifestProxy } from './updateManifest.ts'
 import fastifyWebsocket from '@fastify/websocket'
 import { z } from 'zod'
 import { terminalRoutes } from './terminals.ts'
 import {
   ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, ATTACHMENT_LIMITS, ATTACHMENT_RETENTION_LIMITS, DeliverWhenSchema, DeliveryModeSchema, AskModeSchema, deliveryCapabilitiesOf, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema, BotCreateParamsSchema, TaskStateSchema, SessionPrivacySchema,
+  AgentScanParamsSchema, AgentSetEnabledParamsSchema,
   FILE_CHUNK_DEFAULT_BYTES, FILE_CHUNK_MAX_BYTES, FILE_RAW_MAX_BYTES, FILE_DOWNLOAD_MAX_BYTES, fileMimeTypeForPath,
   type AgentCapabilities, type ErrorObject, type JsonValue, type ResultOf, type StreamMsg,
 } from '@anywhereai/protocol'
@@ -41,7 +46,8 @@ import { registerChiefRoutes } from '../chief/routes.ts'
 import { registerSourceRoutes } from '../sources/routes.ts'
 import { registerExtractRoutes } from '../extract/routes.ts'
 import { inboxBus } from '../extract/inbox-bus.ts'
-import { decideAcceptance, sweepStaleAcceptances } from '../proposals/service.ts'
+import { cancelTicketSafe, decideAcceptance, previewCancelTicket, sweepStaleAcceptances } from '../proposals/service.ts'
+import { getCollabFlags, getCollabMetricsSummary } from '../chief/collab-flags.ts'
 import type { ExtractionWorker } from '../extract/worker.ts'
 import type { TaskService } from '../chief/tasks.ts'
 import { registerPushRoutes } from '../push/routes.ts'
@@ -61,6 +67,17 @@ import { BotRegistryService } from '../bots/registry.ts'
 import { BotInjectionService } from '../bots/injection.ts'
 import { registerBotRoutes } from '../bots/routes.ts'
 
+const CORE_VERSION: string = (() => {
+  try {
+    const pkg = JSON.parse(
+      readFileSync(join(fileURLToPath(new URL('../../package.json', import.meta.url))), 'utf8'),
+    ) as { version?: string }
+    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.0.0'
+  } catch {
+    return '0.0.0'
+  }
+})()
+
 const Limit = z.coerce.number().int().min(1).max(LIMITS.maxPageEvents)
 const IdParam = z.object({ id: Id })
 const DeleteBotQuery = z.object({ deviceId: Id.optional() })
@@ -74,8 +91,16 @@ const MessageBody = z.object({
   inputId: z.uuid().optional(),
   attachments: z.array(InputAttachmentSchema).max(ATTACHMENT_LIMITS.maxCount).optional(),
   origin: InputOriginSchema.optional(),
+  keepHumanLease: z.boolean().optional(),
 }).refine((v) => v.text.trim().length > 0 || (v.attachments?.length ?? 0) > 0, {
   message: 'text or attachments must be non-empty',
+})
+const HumanLeaseActionBody = z.object({
+  action: z.enum(['observe', 'acquire', 'heartbeat', 'degrade', 'release', 'handback']),
+  ttlMs: z.number().int().min(10_000).max(1_800_000).optional(),
+  dispatchQueued: z.boolean().optional(),
+  handoffToBot: z.boolean().optional(),
+  handoff_to_bot: z.boolean().optional(),
 })
 const SessionAskBody = z.object({
   question: z.string().trim().min(1).max(20_000),
@@ -84,7 +109,7 @@ const SessionAskBody = z.object({
   maxReplyChars: z.number().int().min(100).max(20_000).optional(),
   forkPoint: z.enum(['last_turn_end', 'now']).default('last_turn_end'),
 })
-const StopBody = z.object({ dropQueue: z.boolean().default(false), stopBackgroundTasks: z.boolean().optional(), reason: z.string().max(500).optional() }).default({ dropQueue: false })
+const StopBody = z.object({ dropQueue: z.boolean().default(true), stopBackgroundTasks: z.boolean().optional(), reason: z.string().max(500).optional() }).default({ dropQueue: true })
 const TaskStopParam = z.object({ id: Id, taskId: Id })
 const EmergencyStopBody = z.object({ dropQueue: z.boolean().default(true), reason: z.string().max(500).optional() }).default({ dropQueue: true })
 const AgentStopQuery = z.object({ deviceId: Id.optional() })
@@ -92,7 +117,15 @@ const AgentStopBody = z.object({ deviceId: Id.optional(), dropQueue: z.boolean()
 const QueueItemParam = z.object({ id: Id, inputId: z.uuid() })
 const QueueEditBody = z.object({ text: LongText.min(1) })
 const QueueSteerBody = z.object({ stopIfUnsupported: z.boolean().optional() }).default({})
-const TasksQuery = z.object({ state: TaskStateSchema.optional(), open: z.enum(['true', 'false']).optional(), limit: z.coerce.number().int().min(1).max(200).default(100) })
+const TasksQuery = z.object({
+  state: TaskStateSchema.optional(),
+  open: z.enum(['true', 'false']).optional(),
+  parentTaskId: Id.optional(),
+  projectId: Id.optional(),
+  originSessionId: Id.optional(),
+  ownerAgentId: Id.optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(100),
+})
 /** `POST /sessions/:id/subagents/:childId/messages` (inspector panel, 2026-11-22 contract §1): one human continuation. */
 const SubagentMessageBody = z.object({ text: LongText.min(1), delivery: z.enum(['queue', 'steer']).default('queue'), clientMessageId: Id.optional() })
 /** Client-minted identities are only used as the durable DSH `requestId` when they are real UUIDs; otherwise the device mints one. */
@@ -130,6 +163,7 @@ const PatchSessionBody = z.object({
   noProject: z.boolean().optional(),
   planMode: z.boolean().nullable().optional(),
   modeId: z.string().min(1).max(120).nullable().optional(),
+  whenIdle: z.boolean().optional(),
 })
 /** `PATCH /agents/:id/preferences`: durable per-agent defaults (`null` clears back to platform/engine default). */
 const PatchAgentPreferencesBody = z.object({
@@ -146,6 +180,12 @@ const CommandExecBody = z.object({
 })
 const InboxQuery = z.object({ limit: z.coerce.number().int().min(1).max(200).default(50) })
 const SetupBody = z.object({ setupToken: z.string().min(8).max(256) })
+const AdminRateLimitUnlockBody = z.object({
+  key: z.string().trim().min(1).max(256).optional(),
+  all: z.boolean().optional(),
+}).strict().refine((v) => v.key !== undefined || v.all !== false, {
+  message: 'specify key or all: true',
+})
 /** 连接码兑换：一个短码换一台设备/客户端的 token。码由服务器/已登录设备生成，角色由码本身决定。 */
 const JoinBody = z.object({
   code: z.string().min(4).max(64),
@@ -208,6 +248,13 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     principalOf.set(req, p)
     return p
   }
+  const adminAuth = async (req: FastifyRequest): Promise<Principal> => {
+    rest.hit('admin:' + req.ip)
+    const p = await hub.auth.authenticate(bearerOf(req), req.ip)
+    if (p.kind !== 'admin') throw new ProtocolError('E_FORBIDDEN', 'an admin token is required')
+    principalOf.set(req, p)
+    return p
+  }
   const clientOrChiefAuth = async (req: FastifyRequest, need: 'read' | 'write' = 'read'): Promise<Principal> => {
     rest.hit(req.ip)
     const p = await hub.auth.authenticate(bearerOf(req), req.ip, { allowAgent: true })
@@ -231,9 +278,108 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     return r.data
   }
 
-  // ── health / metrics ──────────────────────────────────────────────────────────────────────────────────
-  app.get('/healthz', async () => ({ ok: true }))
-  app.get('/api/v1/healthz', async () => ({ ok: true }))
+  const updateManifestProxy = createUpdateManifestProxy()
+  const CLIENT_VERSION_RE = /^[0-9A-Za-z][0-9A-Za-z._+-]{0,39}$/
+  const ZERO_PLACEHOLDER_VERSION_RE = /^0+(?:\.0+)*(?:[-+].*)?$/
+  const cleanDeviceVersion = (v: unknown): string | undefined => {
+    if (typeof v !== 'string') return undefined
+    const trimmed = v.trim().replace(/^v(?=\d)/i, '')
+    if (!trimmed || ZERO_PLACEHOLDER_VERSION_RE.test(trimmed) || !CLIENT_VERSION_RE.test(trimmed)) return undefined
+    return trimmed
+  }
+  const parseClientVersionParam = (v: unknown): string | undefined =>
+    cleanDeviceVersion(Array.isArray(v) ? v[0] : v)
+  const reportedClientVersions = new Map<string, string>()
+  const maybeRecordClientVersion = async (p: Principal, req: FastifyRequest): Promise<void> => {
+    if (p.kind !== 'token' || p.role !== 'client' || p.agent === true) return
+    const q = (req.query as Record<string, unknown> | undefined) ?? {}
+    const ver =
+      parseClientVersionParam(q['clientVersion']) ??
+      parseClientVersionParam(req.headers['x-aa-app-version'])
+    if (!ver) return
+    if (reportedClientVersions.get(p.deviceId) === ver) return
+    try {
+      const u = await hub.db.query(
+        `UPDATE devices
+            SET info = jsonb_set(
+              jsonb_set(
+                CASE WHEN jsonb_typeof(info) = 'object' THEN info ELSE '{}'::jsonb END,
+                '{client}',
+                (CASE WHEN jsonb_typeof(info->'client') = 'object' THEN info->'client' ELSE '{}'::jsonb END)
+                  || jsonb_build_object('version', $2::text),
+                true
+              ),
+              '{app}',
+              (CASE WHEN jsonb_typeof(info->'app') = 'object' THEN info->'app' ELSE '{}'::jsonb END)
+                || jsonb_build_object('version', $2::text),
+              true
+            )
+          WHERE id = $1
+            AND revoked_at IS NULL
+            AND node_hello IS NULL
+            AND (
+              COALESCE(info->'client'->>'version', '') <> $2
+              OR COALESCE(info->'app'->>'version', '') <> $2
+            )`,
+        [p.deviceId, ver],
+      )
+      if (reportedClientVersions.size >= 500 && !reportedClientVersions.has(p.deviceId)) {
+        const oldest = reportedClientVersions.keys().next().value
+        if (oldest !== undefined) reportedClientVersions.delete(oldest)
+      }
+      reportedClientVersions.set(p.deviceId, ver)
+      if ((u.rowCount ?? 0) > 0) {
+        hub.fanout.publishGlobal({
+          type: 'device_presence',
+          deviceId: p.deviceId,
+          online: hub.isOnlineOrReconnecting(p.deviceId),
+          at: Date.now(),
+        })
+      }
+    } catch {
+      /* non-fatal client version telemetry; never fail version or manifest endpoints */
+    }
+  }
+
+  // ── health / metrics / version ────────────────────────────────────────────────────────────────────────
+  app.get('/healthz', async () => ({ ok: true, version: CORE_VERSION }))
+  app.get('/api/v1/healthz', async () => ({ ok: true, version: CORE_VERSION }))
+  app.get('/api/v1/server/version', async (req) => {
+    const p = await clientAuth(req)
+    await maybeRecordClientVersion(p, req)
+    let migrationCount = 0
+    let latestMigration: string | null = null
+    try {
+      const mig = await hub.db.query<{ count: string; latest: string | null }>(
+        `SELECT COUNT(*)::text AS count, MAX(name) AS latest FROM schema_migrations`,
+      )
+      migrationCount = Number(mig.rows[0]?.count ?? 0)
+      latestMigration = mig.rows[0]?.latest ?? null
+    } catch {
+      /* schema_migrations may not exist in lightweight in-memory fixtures */
+    }
+    return {
+      version: CORE_VERSION,
+      platform: process.platform,
+      arch: process.arch,
+      migrationCount,
+      latestMigration,
+    }
+  })
+  app.get('/api/v1/update/manifest', async (req, reply) => {
+    rest.hit(req.ip)
+    const p = await clientAuth(req)
+    await maybeRecordClientVersion(p, req)
+    const refresh = (req.query as Record<string, string | undefined> | undefined)?.['refresh'] === '1'
+    try {
+      const { manifest, cached, fetchedAt } = await updateManifestProxy.getManifest({ refresh })
+      reply.header('x-aa-manifest-cached', cached ? '1' : '0')
+      reply.header('x-aa-manifest-fetched-at', String(fetchedAt))
+      return manifest
+    } catch (err) {
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', err instanceof Error ? err.message : 'Unable to fetch update manifest')
+    }
+  })
   app.get('/api/v1/metrics', async (req) => {
     await clientAuth(req)
     const b = await hub.store.backlogStats()
@@ -250,8 +396,8 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
   app.addHook('onRequest', async (req, reply) => {
     reply.header('access-control-allow-origin', '*')
     reply.header('access-control-allow-methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS')
-    reply.header('access-control-allow-headers', 'authorization,content-type,accept,last-event-id,range,if-none-match,x-attachment-name,x-attachment-kind,x-session-id,x-asset-path,x-doc-path,x-asset-name,x-watcher-token')
-    reply.header('access-control-expose-headers', 'content-disposition,content-length,content-range,etag,x-content-sha256,x-file-size,x-file-mtime,x-file-path')
+    reply.header('access-control-allow-headers', 'authorization,content-type,accept,last-event-id,range,if-none-match,x-attachment-name,x-attachment-kind,x-session-id,x-asset-path,x-doc-path,x-asset-name,x-watcher-token,x-aa-app-version')
+    reply.header('access-control-expose-headers', 'content-disposition,content-length,content-range,etag,x-content-sha256,x-file-size,x-file-mtime,x-file-path,x-aa-manifest-cached,x-aa-manifest-fetched-at')
     reply.header('access-control-max-age', '600')
   })
   // Explicit OPTIONS routes: Fastify runs request hooks only after a route matches, so the wildcard hook above
@@ -267,6 +413,25 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     rest.hit(req.ip)
     const b = parse(SetupBody, req.body)
     return hub.auth.completeSetup(b.setupToken, req.ip)
+  })
+
+  // ── admin rate-limit recovery (admin token only; valid admin tokens bypass FailureLimiter) ──────────────
+  app.post('/api/v1/admin/rate-limit/unlock', async (req) => {
+    const p = await adminAuth(req)
+    const b = parse(AdminRateLimitUnlockBody, req.body ?? {})
+    const unlockAll = b.all === true || b.key === undefined
+    const opts = unlockAll ? { all: true } : { key: b.key }
+    const authRes = hub.auth.failures.unlock(opts)
+    const setupRes = hub.auth.setupFailures.unlock(opts)
+    const clearedKeys = authRes.clearedKeys + setupRes.clearedKeys
+    const clearedGlobal = authRes.clearedGlobal || setupRes.clearedGlobal
+    await hub.auth.audit(p, 'admin.rate_limit.unlock', 'rate_limit', unlockAll ? 'all' : (b.key ?? null), {
+      all: unlockAll,
+      ...(b.key !== undefined ? { key: b.key } : {}),
+      clearedKeys,
+      clearedGlobal,
+    })
+    return { ok: true, clearedKeys, clearedGlobal }
   })
 
   const isNonLoopbackOrigin = (raw: string | undefined): string | undefined => {
@@ -363,12 +528,19 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
   })
   // ── devices / agents ──────────────────────────────────────────────────────────────────────────────────
   app.get('/api/v1/devices', async (req) => {
-    await clientAuth(req)
+    const p = await clientAuth(req)
+    await maybeRecordClientVersion(p, req)
     const includeInternal = (req.query as Record<string, string | undefined> | undefined)?.['includeInternal'] === '1'
-    const r = await hub.db.query<{
+    const [r, deletedBotIds] = await Promise.all([
+      hub.db.query<{
       id: string; name: string; platform: string; created_at: number; revoked_at: number | null;
-      info: { client?: { kind?: string }; app?: { name?: string }; internal?: boolean } | null;
-      node_hello: { agents?: unknown[]; tools?: { name: string; tier: string; description?: string }[]; meta?: Record<string, unknown> } | null;
+      info: { client?: { kind?: string; version?: string }; app?: { name?: string; version?: string }; internal?: boolean } | null;
+      node_hello: {
+        device?: { app?: { name?: string; version?: string } | null } | null;
+        agents?: unknown[];
+        tools?: { name: string; tier: string; description?: string }[];
+        meta?: Record<string, unknown>;
+      } | null;
       has_device_token: boolean; has_user_client_token: boolean; has_agent_token: boolean; last_used_at: number | null;
     }>(
       `SELECT d.id, d.name, d.platform, d.created_at, d.revoked_at, d.info, d.node_hello,
@@ -380,7 +552,9 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
          LEFT JOIN device_tokens t ON t.device_id = d.id
         GROUP BY d.id
         ORDER BY d.created_at DESC
-        LIMIT 500`)
+        LIMIT 500`),
+      hub.botRegistry ? hub.botRegistry.listDeletedBotIds().catch(() => new Set<string>()) : Promise.resolve(new Set<string>()),
+    ])
     const rows = includeInternal ? r.rows : r.rows.filter((d) => {
       if (d.info?.internal === true) return false
       // Synthetic rows created only to hold an internal Chief/Bot agent-scope token are not user devices.
@@ -390,18 +564,57 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     return { devices: rows.map((d) => {
       const role: 'device' | 'client' = d.node_hello !== null || d.has_device_token ? 'device' : 'client'
       const clientKind = typeof d.info?.client?.kind === 'string' ? d.info.client.kind : undefined
+      // Prefer the freshest live `node.hello` version (updated on reconnect after in-place upgrade)
+      // before falling back to pairing-time `devices.info`.
+      const appVersion =
+        cleanDeviceVersion(d.node_hello?.device?.app?.version) ??
+        cleanDeviceVersion(d.node_hello?.meta?.['appVersion']) ??
+        cleanDeviceVersion(d.info?.app?.version) ??
+        cleanDeviceVersion(d.info?.client?.version)
+      const visibleAgents = deletedBotIds.size === 0
+        ? (d.node_hello?.agents ?? [])
+        : (d.node_hello?.agents ?? []).filter((a) => {
+            if (!a || typeof a !== 'object') return true
+            const rec = a as Record<string, unknown>
+            return !(rec['kind'] === 'server-bot' && typeof rec['id'] === 'string' && deletedBotIds.has(rec['id']))
+          })
       return {
         id: d.id, name: d.name, platform: d.platform, createdAt: d.created_at, revoked: d.revoked_at !== null, online: hub.isOnlineOrReconnecting(d.id),
         role,
         ...(clientKind ? { clientKind } : {}),
+        ...(appVersion ? { appVersion } : {}),
         ...(typeof d.last_used_at === 'number' && Number.isFinite(d.last_used_at) ? { lastUsedAt: d.last_used_at } : {}),
         presence: hub.presenceOf(d.id),
         // tools = the node's own declaration (`node.hello`); tiers gate what the Chief may call (bugfix-contract §3.4).
         tools: (d.node_hello?.tools ?? []).map((t) => ({ name: t.name, tier: t.tier, ...(t.description ? { description: t.description } : {}) })),
-        agents: d.node_hello?.agents ?? [],
+        agents: visibleAgents,
         ...(d.node_hello?.meta ? { meta: d.node_hello.meta } : {}),
       }
     }) }
+  })
+  app.post('/api/v1/devices/:id/agents/scan', async (req) => {
+    await clientAuth(req, 'read')
+    const { id } = parse(IdParam, req.params)
+    const b = parse(AgentScanParamsSchema, req.body ?? {})
+    return hub.scanDeviceAgents(id, b)
+  })
+  app.get('/api/v1/devices/:id/agents/scan', async (req) => {
+    await clientAuth(req, 'read')
+    const { id } = parse(IdParam, req.params)
+    const q = (req.query as Record<string, string | undefined> | undefined) ?? {}
+    return hub.scanDeviceAgents(id, {
+      ...(q['force'] === '1' || q['force'] === 'true' ? { force: true } : {}),
+      ...(q['includeMissing'] === '0' || q['includeMissing'] === 'false' ? { includeMissing: false } : {}),
+    })
+  })
+  app.post('/api/v1/devices/:id/agents/enable', async (req) => {
+    await clientAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    const b = parse(AgentSetEnabledParamsSchema, req.body ?? {})
+    if (b.ids === undefined && b.add === undefined && b.remove === undefined) {
+      throw new ProtocolError('E_VALIDATION', 'specify at least one of ids, add, or remove')
+    }
+    return hub.setDeviceEnabledAgents(id, b)
   })
   app.get('/api/v1/devices/:id/external-sessions', async (req) => {
     await clientAuth(req)
@@ -672,11 +885,12 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
 
   app.get('/api/v1/agents', async (req) => {
     await clientAuth(req)
-    const [r, prefs, orgSnap, regBots] = await Promise.all([
+    const [r, prefs, orgSnap, regBots, deletedBotIds] = await Promise.all([
       hub.db.query<{ id: string; name: string; node_hello: { agents?: Record<string, unknown>[]; meta?: Record<string, unknown> } | null }>(`SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at, id`),
       hub.agentPreferences.listAll(),
       hub.botOrg ? hub.botOrg.getOrgSnapshot().catch(() => undefined) : Promise.resolve(undefined),
       hub.botRegistry ? hub.botRegistry.listBots({ includeDeleted: false }).catch(() => []) : Promise.resolve([]),
+      hub.botRegistry ? hub.botRegistry.listDeletedBotIds().catch(() => new Set<string>()) : Promise.resolve(new Set<string>()),
     ])
     const prefByKey = new Map(prefs.map((p) => [`${p.deviceId}\u0000${p.agentId}`, p]))
     const devRowById = new Map(r.rows.map((d) => [d.id, d]))
@@ -692,6 +906,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
       for (const a of d.node_hello?.agents ?? []) {
         const aid = typeof a['id'] === 'string' ? a['id'] : ''
         const kind = typeof a['kind'] === 'string' ? a['kind'] : ''
+        if (kind === 'server-bot' && aid && deletedBotIds.has(aid)) continue
         const isBotKind = kind === 'super' || kind === 'server-bot'
         const regId = kind === 'super' ? 'chief' : aid
         const reg = isBotKind && regId ? regById.get(regId) : undefined
@@ -1028,8 +1243,12 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const b = parse(PatchSessionBody, req.body ?? {})
     try {
       const out = await hub.patchSession(id, b)
-      const changed = Object.keys(b).filter((k) => (b as Record<string, unknown>)[k] !== undefined)
-      await hub.auth.audit(p, 'session.patch', 'session', id, { fields: changed, ...(b.title !== undefined ? { titleChars: b.title.length } : {}) })
+      const changed = Object.keys(b).filter((k) => k !== 'whenIdle' && (b as Record<string, unknown>)[k] !== undefined)
+      await hub.auth.audit(p, 'session.patch', 'session', id, {
+        fields: changed,
+        ...(out.deferred ? { deferred: true } : {}),
+        ...(b.title !== undefined ? { titleChars: b.title.length } : {}),
+      })
       return out
     } catch (e) {
       // the contract maps "the device cannot do this" to a conflict, not to a transport-level 501
@@ -1038,9 +1257,26 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     }
   })
   app.post('/api/v1/sessions/:id/permissions', async req => {
-    await clientAuth(req, 'write')
-    const { permissionMode } = parse(z.object({ permissionMode: z.enum(['read', 'write', 'full']) }), req.body)
-    return hub.configureSession(parse(IdParam, req.params).id, permissionMode)
+    const p = await clientAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    const { permissionMode, whenIdle } = parse(
+      z.object({
+        permissionMode: z.enum(['read', 'write', 'full']),
+        whenIdle: z.boolean().optional(),
+      }),
+      req.body,
+    )
+    try {
+      const out = await hub.configureSession(id, permissionMode, { ...(whenIdle !== undefined ? { whenIdle } : {}) })
+      await hub.auth.audit(p, 'session.patch', 'session', id, {
+        fields: ['permissionMode'],
+        ...(out.deferred ? { deferred: true } : {}),
+      })
+      return out
+    } catch (e) {
+      if (e instanceof ProtocolError && e.code === 'E_UNSUPPORTED_METHOD') throw new ProtocolError('E_CONFLICT', 'the device does not support this change', e.details)
+      throw e
+    }
   })
   app.get('/api/v1/sessions/:id/commands', async (req) => {
     await clientAuth(req)
@@ -1130,8 +1366,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     rest.hit(req.ip)
     const t = hub.downloadTickets.use(ticket, resource)
     if (!t) {
-      await hub.auth.failures.check('auth:' + req.ip)
-      hub.auth.failures.fail('auth:' + req.ip)
+      hub.auth.recordTicketFailure(ticket, req.ip)
       throw new ProtocolError('E_UNAUTHENTICATED', 'invalid or expired download ticket')
     }
     if (t.principal.kind === 'token') {
@@ -1555,6 +1790,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       ...(b.clientMessageId !== undefined ? { clientMessageId: b.clientMessageId } : {}),
       ...(b.inputId !== undefined ? { inputId: b.inputId } : {}),
       ...(b.attachments !== undefined ? { attachments: b.attachments } : {}),
+      ...(b.keepHumanLease !== undefined ? { keepHumanLease: b.keepHumanLease } : {}),
       origin: b.origin ?? { kind: 'user' },
     })
     await hub.auth.audit(p, 'session.send', 'session', id, { when: effectiveWhen, ...(b.mode ? { mode: b.mode } : {}), ...(b.stopAndSend ? { stopAndSend: true } : {}), landed: r.landed })
@@ -1658,6 +1894,30 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     await hub.auth.audit(p, 'session.unarchive', 'session', id, {})
     return hub.unarchiveSession(id)
   })
+  app.get('/api/v1/sessions/:id/human-lease', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    return hub.getHumanLeaseStatus(id, nowFn())
+  })
+  app.post('/api/v1/sessions/:id/human-lease', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    const b = parse(HumanLeaseActionBody, req.body ?? {})
+    const handoffToBot = b.handoffToBot ?? b.handoff_to_bot
+    const res = await hub.updateHumanLease(id, b.action, {
+      ...(b.ttlMs !== undefined ? { ttlMs: b.ttlMs } : {}),
+      ...(b.dispatchQueued !== undefined ? { dispatchQueued: b.dispatchQueued } : {}),
+      ...(handoffToBot !== undefined ? { handoffToBot } : {}),
+      now: nowFn(),
+    })
+    await hub.auth.audit(p, 'session.human_lease', 'session', id, { action: b.action, ...(handoffToBot ? { handoffToBot: true } : {}) })
+    return res
+  })
+  app.get('/api/v1/sessions/:id/handback-status', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    return hub.getHandbackStatus(id, nowFn())
+  })
   app.post('/api/v1/sessions/:id/answers', async (req, reply) => {
     const p = await clientAuth(req, 'write')
     const { id } = parse(IdParam, req.params)
@@ -1732,7 +1992,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     if (q.ticket !== undefined) {
       rest.hit(req.ip)
       const t = hub.tickets.consume(q.ticket, id)
-      if (!t) { await hub.auth.failures.check('auth:' + req.ip); hub.auth.failures.fail('auth:' + req.ip); throw new ProtocolError('E_UNAUTHENTICATED', 'invalid or expired stream ticket') }
+      if (!t) { hub.auth.recordTicketFailure(q.ticket, req.ip); throw new ProtocolError('E_UNAUTHENTICATED', 'invalid or expired stream ticket') }
       who = t.principal
     } else {
       who = await clientAuth(req)
@@ -2121,10 +2381,50 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       ? await taskStore.list({
           ...(q.state !== undefined ? { state: q.state } : {}),
           ...(q.open !== undefined ? { open: q.open === 'true' } : {}),
+          ...(q.parentTaskId !== undefined ? { parentTaskId: q.parentTaskId } : {}),
+          ...(q.projectId !== undefined ? { projectId: q.projectId } : {}),
+          ...(q.originSessionId !== undefined ? { originSessionId: q.originSessionId } : {}),
+          ...(q.ownerAgentId !== undefined ? { ownerAgentId: q.ownerAgentId } : {}),
           limit: q.limit,
         })
       : []
     return { tasks: list }
+  })
+  app.get('/api/v1/tasks/:id/cancel-preview', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(z.object({ id: Id }), req.params)
+    return previewCancelTicket(hub.db, id)
+  })
+  app.post('/api/v1/tasks/:id/cancel', async (req) => {
+    const p = await clientAuth(req, 'write')
+    if (taskStore === undefined) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'tasks are not configured')
+    const { id } = parse(z.object({ id: Id }), req.params)
+    const b = parse(z.object({ reason: z.string().max(1000).optional(), cancelTodos: z.boolean().default(false) }).default({ cancelTodos: false }), req.body ?? {})
+    const res = await cancelTicketSafe(
+      {
+        db: hub.db,
+        hub,
+        tasks: taskStore,
+        log,
+        ...(chief !== undefined ? { events: chief.events } : {}),
+        ...(tokenize !== undefined ? { tokenize } : {}),
+        emit: timelineSink(hub.store),
+      },
+      id,
+      { ...(b.reason !== undefined ? { reason: b.reason } : {}), cancelTodos: b.cancelTodos, now: nowFn() },
+    )
+    await hub.auth.audit(p, 'task.cancel', 'task', id, { cancelTodos: b.cancelTodos, stoppedSessions: res.stoppedSessions.length, closedAcceptances: res.closedAcceptances.length })
+    return res
+  })
+  app.get('/api/v1/collab/metrics', async (req) => {
+    await clientAuth(req)
+    const q = parse(z.object({ hours: z.coerce.number().int().min(1).max(2160).default(24), projectId: Id.optional() }), req.query ?? {})
+    const summary = await getCollabMetricsSummary(hub.db, {
+      windowHours: q.hours,
+      ...(q.projectId !== undefined ? { projectId: q.projectId } : {}),
+      now: nowFn(),
+    })
+    return { flags: getCollabFlags(), summary }
   })
   // User decision on a Super-Agent acceptance card (legacy task-review endpoint; delegates pending acceptances to decideAcceptance).
   app.post('/api/v1/tasks/:id/review', async (req) => {
@@ -2256,9 +2556,12 @@ function bearerOf(req: FastifyRequest): string | undefined {
 
 function toError(e: unknown): ErrorObject {
   if (e instanceof ProtocolError) return e.toObject()
-  const fe = e as { statusCode?: number; code?: string }
+  const fe = e as { statusCode?: number; code?: string; message?: unknown }
   if (fe.statusCode === 413 || fe.code === 'FST_ERR_CTP_BODY_TOO_LARGE') return { code: 'E_PAYLOAD_TOO_LARGE', message: 'request body too large' }
-  if (typeof fe.statusCode === 'number' && fe.statusCode >= 400 && fe.statusCode < 500) return { code: 'E_VALIDATION', message: 'bad request' }
+  if (typeof fe.statusCode === 'number' && fe.statusCode >= 400 && fe.statusCode < 500) {
+    const raw = typeof fe.message === 'string' ? fe.message.trim() : ''
+    return { code: 'E_VALIDATION', message: raw ? raw.slice(0, 300) : 'bad request' }
+  }
   return { code: 'E_INTERNAL', message: 'internal error' }
 }
 

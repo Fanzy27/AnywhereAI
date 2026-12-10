@@ -12,13 +12,17 @@ export type ProjectPermission = z.infer<typeof ProjectPermissionSchema>
 export const ProjectAutonomyModeSchema = z.enum(['ask_all', 'auto_low_risk', 'auto_all'])
 export type ProjectAutonomyMode = z.infer<typeof ProjectAutonomyModeSchema>
 
+export const ProjectCodeWritePolicySchema = z.enum(['vault_only', 'repo_markdown', 'project_code'])
+export type ProjectCodeWritePolicy = z.infer<typeof ProjectCodeWritePolicySchema>
+export const DEFAULT_PROJECT_CODE_WRITE_POLICY: ProjectCodeWritePolicy = 'project_code'
+
 export const ProjectPinSchema = z.enum(['auto', 'manual', 'detached'])
 export type ProjectPin = z.infer<typeof ProjectPinSchema>
 
 export const ProjectDocModeSchema = z.enum(['existing', 'create_template', 'none'])
 export type ProjectDocMode = z.infer<typeof ProjectDocModeSchema>
 
-/** Exact 18 canonical MCP tool names granted to a Managed Project's Project Bot (hard-bound to projectId & deviceId). */
+/** Exact 21 canonical MCP tool names granted to a Managed Project's Project Bot (hard-bound to projectId & deviceId). */
 export const PROJECT_BOT_TOOLS = [
   'project_board',
   'device_list',
@@ -36,6 +40,9 @@ export const PROJECT_BOT_TOOLS = [
   'review_request',
   'inbox_request',
   'todo_add',
+  'reminder',
+  'schedule',
+  'watcher',
   'project_status_update',
   'project_escalate',
 ] as const
@@ -78,6 +85,7 @@ export const ProjectSchema = looseObject({
   defaultEffort: z.string().max(100).nullable(),
   routingHint: z.string().max(2_000),
   autonomyMode: ProjectAutonomyModeSchema,
+  codeWritePolicy: ProjectCodeWritePolicySchema.optional(),
   statusSummary: z.string().max(2_000),
   statusMeta: ProjectStatusMetaSchema,
   createdAt: EpochMs,
@@ -110,6 +118,7 @@ export const CreateProjectInputSchema = looseObject({
   defaultEffort: z.string().max(100).nullable().optional(),
   routingHint: z.string().max(2_000).optional(),
   autonomyMode: ProjectAutonomyModeSchema.default('auto_low_risk'),
+  codeWritePolicy: ProjectCodeWritePolicySchema.optional(),
   enableBot: z.boolean().default(false),
   botName: z.string().trim().min(1).max(120).optional(),
   botColor: z.string().max(40).optional(),
@@ -134,6 +143,7 @@ export const PatchProjectInputSchema = looseObject({
   defaultEffort: z.string().max(100).nullable().optional(),
   routingHint: z.string().max(2_000).optional(),
   autonomyMode: ProjectAutonomyModeSchema.optional(),
+  codeWritePolicy: ProjectCodeWritePolicySchema.optional(),
   statusSummary: z.string().max(2_000).optional(),
   statusMeta: ProjectStatusMetaSchema.optional(),
 })
@@ -151,6 +161,7 @@ export const ProjectBotActionSchema = looseObject({
   defaultModel: z.string().max(200).nullable().optional(),
   defaultEffort: z.string().max(100).nullable().optional(),
   autonomyMode: ProjectAutonomyModeSchema.optional(),
+  codeWritePolicy: ProjectCodeWritePolicySchema.optional(),
   routingHint: z.string().max(2_000).optional(),
 })
 export type ProjectBotAction = z.infer<typeof ProjectBotActionSchema>
@@ -219,7 +230,7 @@ export const ProjectBoardSchema = looseObject({
   pendingAcceptances: z.array(looseObject({
     id: Id,
     cardKind: z.enum(['acceptance', 'blocker']),
-    turnState: z.enum(['needs_user', 'waiting_agent', 'stale_no_reply']),
+    turnState: z.enum(['drafting', 'needs_user', 'waiting_agent', 'reworking', 'stale_no_reply']),
     title: z.string(),
     sessionId: Id.nullable().optional(),
     taskId: Id.nullable().optional(),

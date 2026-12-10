@@ -11,7 +11,7 @@ import { DeviceNode, DraftEmitter, fileTokenStore } from '../../../node/src/inde
 // @ts-expect-error production runtime is plain ESM
 import { createDshAdapter } from '../../../agents/runtime/adapter.mjs'
 import { createProposal } from '../src/proposals/service.ts'
-import { reportUserTurnToSupervisor } from '../src/chief/user-turn-report.ts'
+import { flushDebouncedUserTurnReports, reportUserTurnToSupervisor } from '../src/chief/user-turn-report.ts'
 import { makeEnv, stopShared, waitFor, ADMIN, type Env } from './helpers.ts'
 
 after(async () => { await stopShared() })
@@ -799,6 +799,9 @@ test('Multi-project Project Bots (current + other managed projects): project_dis
       env.core.chief.wakes,
       { matchedDispatchReceipt: false, chiefTaskNotified: false },
     )
+    // v4 B4 debounces Project Bot user_turn_report by 3m; flush explicitly to verify async queue ingress
+    await flushDebouncedUserTurnReports(env.db, { sessionId: alphaChildSid, now: dayNow })
+    env.core.chief.wakes.kick()
     await waitFor(async () => (await env.http('GET', `/api/v1/sessions/${alphaBotSid}/snapshot`)).body.queue?.items?.length === 5, 5_000)
 
     // Alpha #6: Real automatic report/reminder wake targeting Project Bot Alpha

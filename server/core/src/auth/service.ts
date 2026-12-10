@@ -3,7 +3,8 @@
  *  - tokens and pairing codes: 256 / 50 bit random, only SHA-256 hex stored (tokens are high-entropy so an unsalted hash is fine; the short
  *    pairing code relies on single-use + TTL + the failure limiter, not on hash strength).
  *  - lookups are by hash (unique index), then a constant-time compare of the stored and computed digests.
- *  - failures per IP and globally are rate limited; unknown/revoked/expired are distinguishable only for revoked tokens (E_TOKEN_REVOKED).
+ *  - failures are rate limited per credential fingerprint, per IP, and globally ONLY for invalid/revoked/expired/missing credentials;
+ *    valid admin/device/client tokens are verified first and never locked out by unrelated failures. Unknown/revoked/expired are distinguishable only for revoked tokens (E_TOKEN_REVOKED).
  */
 import { ProtocolError, negotiateVersion, scopeAtLeast, DEFAULT_TOKEN_SCOPE, type PairParams, type PairResult, type TokenScope } from '@anywhereai/protocol'
 import type { Db, Tx } from '../db/pool.ts'
@@ -24,6 +25,11 @@ export const scopeOf = (p: Principal): TokenScope => p.kind === 'admin' ? 'full'
 export function requireScope(p: Principal, need: TokenScope, what: string): void {
   if (!scopeAtLeast(scopeOf(p), need)) throw new ProtocolError('E_FORBIDDEN', `${what} requires a token with scope "${need}" (this token has "${scopeOf(p)}")`, { requiredScope: need, scope: scopeOf(p) })
 }
+
+/** Non-reversible failure-limiter key for a specific presented bearer secret (never contains raw secret). */
+export const authCredKey = (hashHex: string): string => 'auth:cred:' + hashHex.slice(0, 16)
+/** Non-reversible failure-limiter key for a specific presented stream/download ticket. */
+export const ticketCredKey = (hashHex: string): string => 'ticket:cred:' + hashHex.slice(0, 16)
 
 export interface AuthConfig {
   adminToken?: string | undefined
@@ -421,21 +427,37 @@ export class AuthService {
     return { raw, hash: sha256hex(raw), prefix: raw.slice(0, 8) }
   }
 
-  /** Verify a bearer secret: admin token or device/client token. Rate limited on failure per `ip`. */
+  /**
+   * Verify a bearer secret: admin token or device/client token.
+   * Valid credentials (admin fast-path and non-revoked/non-expired DB tokens) are verified BEFORE
+   * per-IP/global failure lockouts so a looping bad/revoked credential on a shared IP (loopback
+   * `127.0.0.1` or reverse proxy) or a global brute-force lock can never lock out legitimate callers.
+   */
   async authenticate(secret: string | undefined, ip: string, opts: { allowAgent?: boolean } = {}): Promise<Principal> {
-    this.failures.check('auth:' + ip)
-    if (!secret || secret.length > 512) { this.failures.fail('auth:' + ip); throw new ProtocolError('E_UNAUTHENTICATED', 'missing or malformed credentials') }
+    const ipKey = 'auth:' + ip
+    if (!secret || secret.length > 512) {
+      this.failures.check(ipKey)
+      this.failures.fail(ipKey)
+      throw new ProtocolError('E_UNAUTHENTICATED', 'missing or malformed credentials')
+    }
     const h = sha256hex(secret)
-    if (this.adminHash !== undefined && safeEqual(h, this.adminHash)) { this.failures.ok('auth:' + ip); return { kind: 'admin' } }
-    if (this.dbAdminHash !== undefined && safeEqual(h, this.dbAdminHash)) { this.failures.ok('auth:' + ip); return { kind: 'admin' } }
+    if (
+      (this.adminHash !== undefined && safeEqual(h, this.adminHash)) ||
+      (this.dbAdminHash !== undefined && safeEqual(h, this.dbAdminHash))
+    ) {
+      return { kind: 'admin' }
+    }
+    const credKey = authCredKey(h)
+    // Fast-reject repeated retries of an already-locked bad/revoked secret without hitting DB or pumping IP/global counters.
+    this.failures.check(credKey, { skipGlobal: true })
     const r = await this.db.query<{ id: string; device_id: string; role: Role; scope: TokenScope; agent_scope: boolean; agent_id: string | null; project_id: string | null; bot_kind: BotKind | null; hash: string; expires_at: number | null; revoked_at: number | null; dev_revoked: number | null }>(
       `SELECT t.id, t.device_id, t.role, t.scope, t.agent_scope, t.agent_id, t.project_id, t.bot_kind, t.hash, t.expires_at, t.revoked_at, d.revoked_at AS dev_revoked
          FROM device_tokens t JOIN devices d ON d.id = t.device_id WHERE t.hash = $1`, [h])
     const row = r.rows[0]
-    if (!row || !safeEqual(row.hash, h)) { this.failures.fail('auth:' + ip); throw new ProtocolError('E_UNAUTHENTICATED', 'invalid token') }
-    if (row.revoked_at !== null || row.dev_revoked !== null) { this.failures.fail('auth:' + ip); throw new ProtocolError('E_TOKEN_REVOKED', 'token was revoked') }
-    if (row.expires_at !== null && row.expires_at < this.now()) { this.failures.fail('auth:' + ip); throw new ProtocolError('E_UNAUTHENTICATED', 'token expired') }
-    this.failures.ok('auth:' + ip)
+    if (!row || !safeEqual(row.hash, h)) { this.recordAuthFailure(ipKey, credKey); throw new ProtocolError('E_UNAUTHENTICATED', 'invalid token') }
+    if (row.revoked_at !== null || row.dev_revoked !== null) { this.recordAuthFailure(ipKey, credKey); throw new ProtocolError('E_TOKEN_REVOKED', 'token was revoked') }
+    if (row.expires_at !== null && row.expires_at < this.now()) { this.recordAuthFailure(ipKey, credKey); throw new ProtocolError('E_UNAUTHENTICATED', 'token expired') }
+    this.failures.ok(credKey)
     const isAgent = row.agent_scope || row.project_id !== null
     // default-deny: an agent-scope (or project-scoped) token is only valid on endpoints that explicitly opt in
     if (isAgent && opts.allowAgent !== true) throw new ProtocolError('E_FORBIDDEN', 'an agent token may only be used on the agent endpoints')
@@ -450,6 +472,30 @@ export class AuthService {
       ...(row.project_id !== null ? { projectId: row.project_id } : {}),
       ...(resolvedBotKind !== undefined ? { botKind: resolvedBotKind } : {}),
     }
+  }
+
+  /**
+   * Enforce per-IP/global failure lock and record one failed authentication attempt for `(ipKey, credKey)`.
+   * Checking `ipKey` first prevents a locked IP from continuing to increment `globalFails`.
+   */
+  private recordAuthFailure(ipKey: string, credKey: string): void {
+    this.failures.check(ipKey)
+    this.failures.fail(credKey, { countGlobal: false })
+    this.failures.fail(ipKey)
+  }
+
+  /**
+   * Rate-limit failed one-shot ticket redemptions (SSE stream tickets and file download tickets).
+   * Uses credential-scoped + per-IP failure tracking so a looping expired ticket stops at `maxFailures`
+   * without pumping `globalFails` or blocking valid credentials/tickets from the same IP.
+   */
+  recordTicketFailure(ticket: string, ip: string): void {
+    const ipKey = 'ticket:' + ip
+    const credKey = ticketCredKey(sha256hex(ticket))
+    this.failures.check(credKey, { skipGlobal: true })
+    this.failures.check(ipKey)
+    this.failures.fail(credKey, { countGlobal: false })
+    this.failures.fail(ipKey)
   }
 
   /** last_used_at is best-effort and written at most once a minute per token. */

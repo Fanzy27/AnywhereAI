@@ -191,7 +191,7 @@ test('review_request supports stage_to_hub=true on .html files safely as applica
   assert.equal(await dl.text(), MOCK_HTML_CONTENT)
 })
 
-test('review_request auto-attaches verified interactive .html deliverable from linked session when Bot only sends screenshots', async () => {
+test('review_request NEVER blindly auto-attaches .html deliverables (v4 D); explicit relative path normalizes against cwd cleanly', async () => {
   const sid = 'ses_html_auto_' + randomBytes(4).toString('hex')
   await env.store.upsertSession(devId, {
     id: sid,
@@ -204,7 +204,7 @@ test('review_request auto-attaches verified interactive .html deliverable from l
     createdAt: nowMs,
     lastAt: nowMs,
   })
-  // Seed a completed digest turn where Antigravity created and mentioned index.html
+  // Seed a completed digest turn where execution agent created and mentioned index.html
   await env.db.query(
     `INSERT INTO session_digest_entry (
        session_id, turn, query_origin, query_text, query_summary, reply_text, reply_summary,
@@ -219,24 +219,29 @@ test('review_request auto-attaches verified interactive .html deliverable from l
     ],
   )
 
-  // Bot mistakenly only sends a screenshot in `images` and forgets `files: [index.html]`
+  // Bot sends only a screenshot in `images` and omits `files`: v4 D forbids blind auto-attach!
   const data = await mcpCall(env, chiefToken, 'review_request', {
     title: 'Bot UI 重设计方案待验收',
     result: '已完成三套设计方案，请验收确认。',
     session: sid,
     images: [{ device: devId, path: MOCK_PNG_PATH, caption: '预览截图' }],
   })
-  assert.deepEqual(data.auto_attached_html_files, [MOCK_HTML_PATH], JSON.stringify(data))
-  assert.equal(data.acceptance.files.length, 1)
-  assert.equal(data.acceptance.files[0]?.path, MOCK_HTML_PATH)
-  assert.equal(data.acceptance.files[0]?.deviceId, devId)
-  assert.equal(data.acceptance.files[0]?.mimeType, 'text/html; charset=utf-8')
-  assert.ok(
-    Array.isArray(data.warnings) && data.warnings.some((w: string) => w.includes('Auto-attached interactive HTML deliverable')),
-    'should warn Bot to pass .html directly in files',
-  )
+  assert.equal(data.auto_attached_html_files, undefined, 'v4 D forbids blind HTML auto-attach')
+  assert.equal(data.acceptance.files?.length ?? 0, 0)
 
-  // Updating the same card should NOT duplicate index.html since the card already has it
+  // Bot explicitly attaches relative `index.html` -> server normalizes against session cwd (`/tmp/bot-ui-redesign/index.html`)!
+  const updWithHtml = await mcpCall(env, chiefToken, 'review_request', {
+    card: data.acceptance_id,
+    reply: '已显式附带交互式 HTML 原型文件。',
+    files: [{ path: 'index.html', title: '多方案交互原型' }],
+  })
+  assert.equal(updWithHtml.ok, true, JSON.stringify(updWithHtml))
+  assert.equal(updWithHtml.acceptance.files.length, 1)
+  assert.equal(updWithHtml.acceptance.files[0]?.path, MOCK_HTML_PATH)
+  assert.equal(updWithHtml.acceptance.files[0]?.deviceId, devId)
+  assert.equal(updWithHtml.acceptance.files[0]?.mimeType, 'text/html; charset=utf-8')
+
+  // Updating the same card again should NOT duplicate index.html
   const updData = await mcpCall(env, chiefToken, 'review_request', {
     card: data.acceptance_id,
     reply: '已补充配色说明。',

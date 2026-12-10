@@ -24,7 +24,7 @@ import type { DocDeps } from '../docs/commit.ts'
 import type { Hub } from '../hub/hub.ts'
 import type { SessionRow } from '../store/rows.ts'
 import { newId } from '../util/ids.ts'
-import { evaluateCapabilityParity, resolveAcpDialectId, resolveExecutorCapabilities, resolveExecutorEngine } from './capabilities.ts'
+import { evaluateCapabilityParity, filterAdaptivePlatformTools, resolveAcpDialectId, resolveExecutorCapabilities, resolveExecutorEngine } from './capabilities.ts'
 import { buildExecutorTakeoverWakeText, requestOutgoingAgentHandover, writeSwitchHandoffDocument } from './handoff.ts'
 import { inferExecutorKindForAgent } from './registry.ts'
 
@@ -278,6 +278,7 @@ export async function executeBotModeSwitch(
   const declared = resolveExecutorCapabilities({
     executionMode: targetMode,
     executorKind: targetExecutorKind,
+    botKind: bot.kind,
     agentDecl: targetDecl,
     targetAgentId,
     deviceCapabilities: targetDeviceCaps,
@@ -295,7 +296,7 @@ export async function executeBotModeSwitch(
     executorKind: targetExecutorKind,
     declared,
     ...(targetExecutorKind === 'acp' ? { dialectId: resolveAcpDialectId(targetDecl, targetAgentId) } : {}),
-    allowedTools: bot.permissionProfile.allowedTools,
+    allowedTools: filterAdaptivePlatformTools(bot.permissionProfile.allowedTools, declared),
     vaultWriteScope: bot.permissionProfile.vaultWriteScope,
   })
 
@@ -408,7 +409,7 @@ export async function executeBotModeSwitch(
       toLabel,
       reason: req.reason,
       switchId,
-      timeoutMs: req.handoffTimeoutMs ?? 15_000,
+      timeoutMs: req.handoffTimeoutMs ?? 25_000,
     })
     sess = (await hub.store.getRow(sess.id)) ?? sess
     preservedQueue = await loadPreservedQueueEntries(hub, sess)
@@ -471,6 +472,11 @@ export async function executeBotModeSwitch(
     : undefined
 
   if (sess && !createdPrimarySession) {
+    const modeNote = handoffMode === 'graceful' ? '前任主动交接 + 平台快照' : handoffMode === 'platform_snapshot' ? '平台交接快照' : ''
+    const wakeNote = !sameRuntime && req.notifyNewExecutor === true && preservedQueue.length === 0
+      ? '，正在唤醒新执行器阅读交接文档'
+      : ''
+    const handoffMeta = modeNote ? `${modeNote}${wakeNote}；` : ''
     const docHint = writtenHandoff ? `；交接文档：[[${writtenHandoff.docPath}]]` : ''
     const rebound = await hub.store.rebindSession(sess.id, {
       deviceId: targetDeviceId,
@@ -482,7 +488,7 @@ export async function executeBotModeSwitch(
       reboundAt: now,
       switchId: sameRuntime ? null : switchId,
       clearModelEffort: engineChanged,
-      noticeText: `Execution mode switched: ${fromLabel} → ${toLabel}（会话历史、长期记忆、卡片与队列已无损保留${docHint}）。`,
+      noticeText: `Execution mode switched: ${fromLabel} → ${toLabel}（${handoffMeta}会话历史、长期记忆、卡片与队列已无损保留${docHint}）。`,
     })
     sessionRebound = true
     preservedLastSeq = rebound.previous.lastSeq

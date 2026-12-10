@@ -17,6 +17,9 @@ export interface ProjectConfigIssue {
 export type ProjectConfigStatus = 'active' | 'paused'
 export type ProjectConfigPermission = 'read' | 'write' | 'full'
 export type ProjectConfigAutonomy = 'ask_all' | 'auto_low_risk' | 'auto_all'
+export type ProjectCodeWritePolicy = 'vault_only' | 'repo_markdown' | 'project_code'
+
+export const DEFAULT_PROJECT_CODE_WRITE_POLICY: ProjectCodeWritePolicy = 'project_code'
 
 export interface ProjectConfigDocData {
   projectId: string
@@ -32,6 +35,7 @@ export interface ProjectConfigDocData {
   defaultPermission: ProjectConfigPermission
   defaultModeId: string | null
   autonomyMode: ProjectConfigAutonomy
+  codeWritePolicy?: ProjectCodeWritePolicy | undefined
   routingHint: string | null
   docPath: string | null
   createdAt?: string
@@ -50,6 +54,7 @@ export interface ParsedProjectConfigDoc {
   defaultPermission?: ProjectConfigPermission
   defaultModeId?: string | null
   autonomyMode?: ProjectConfigAutonomy
+  codeWritePolicy?: ProjectCodeWritePolicy
   routingHint?: string | null
   description?: string | null
   hasRoutingSection: boolean
@@ -59,6 +64,7 @@ export interface ParsedProjectConfigDoc {
 const VALID_STATUS = new Set<string>(['active', 'paused'])
 const VALID_PERMISSION = new Set<string>(['read', 'write', 'full'])
 const VALID_AUTONOMY = new Set<string>(['ask_all', 'auto_low_risk', 'auto_all'])
+const VALID_CODE_WRITE_POLICY = new Set<string>(['vault_only', 'repo_markdown', 'project_code'])
 
 const ROUTING_HEADINGS = new Set(['路由指引', 'routing hint', 'routing', '路由规则'])
 const DESCRIPTION_HEADINGS = new Set(['项目说明', 'description', 'project description', '说明'])
@@ -220,6 +226,10 @@ export function renderProjectConfigDoc(data: ProjectConfigDocData, existingBody?
   }
 
   const safeName = data.name.replace(/\r?\n/g, ' ').trim() || data.slug
+  const codeWritePolicy: ProjectCodeWritePolicy =
+    data.codeWritePolicy && VALID_CODE_WRITE_POLICY.has(data.codeWritePolicy)
+      ? data.codeWritePolicy
+      : DEFAULT_PROJECT_CODE_WRITE_POLICY
   const fmLines = [
     '---',
     'type: project-config',
@@ -238,6 +248,7 @@ export function renderProjectConfigDoc(data: ProjectConfigDocData, existingBody?
     `default_permission: ${data.defaultPermission}`,
     `default_mode: ${formatYamlScalar(data.defaultModeId)}`,
     `autonomy_mode: ${data.autonomyMode}`,
+    `code_write_policy: ${codeWritePolicy}`,
     '---',
   ]
 
@@ -317,6 +328,10 @@ export function parseProjectConfigDoc(body: string): ParsedProjectConfigDoc | nu
     const auto = parseYamlScalar(fm.fields.autonomy_mode)
     if (auto && VALID_AUTONOMY.has(auto)) out.autonomyMode = auto as ProjectConfigAutonomy
   }
+  if ('code_write_policy' in fm.fields) {
+    const policy = parseYamlScalar(fm.fields.code_write_policy)
+    if (policy && VALID_CODE_WRITE_POLICY.has(policy)) out.codeWritePolicy = policy as ProjectCodeWritePolicy
+  }
 
   const afterFm = body.replace(/\r\n/g, '\n').split('\n').slice(fm.end + 1).join('\n')
   for (const sec of splitSections(afterFm)) {
@@ -376,6 +391,19 @@ export function validateProjectConfigDoc(body: string): ProjectConfigIssue[] {
         params: { key: 'autonomy_mode', value: v ?? '∅', allowed: 'ask_all, auto_low_risk, auto_all' },
         expected: 'autonomy_mode: ask_all | auto_low_risk | auto_all',
         fix: 'set `autonomy_mode: auto_low_risk` (or `ask_all` / `auto_all`)',
+      })
+    }
+  }
+
+  if ('code_write_policy' in fm.fields) {
+    const v = parseYamlScalar(fm.fields.code_write_policy)
+    if (!v || !VALID_CODE_WRITE_POLICY.has(v)) {
+      issues.push({
+        code: 'E_PROJ_CFG_VALUE',
+        line: fm.lineOf.code_write_policy ?? 1,
+        params: { key: 'code_write_policy', value: v ?? '∅', allowed: 'vault_only, repo_markdown, project_code' },
+        expected: 'code_write_policy: vault_only | repo_markdown | project_code',
+        fix: 'set `code_write_policy: vault_only` (or `repo_markdown` / `project_code`)',
       })
     }
   }

@@ -16,6 +16,7 @@ import { PROJECT_BOT_TOOLS } from '@anywhereai/protocol'
 import { parseTodos, requiredGuides } from '@anywhereai/docs'
 import { commit } from '../src/docs/commit.ts'
 import { markGuideRead } from '../src/docs/guides.ts'
+import { promoteTimedOutDraftAcceptances } from '../src/proposals/service.ts'
 import { AnywhereBridge, type AgentLike, type BridgeHost } from '../../../agents/src/bridge.ts'
 import { StaticChiefLocator } from '../../../agents/src/locator.ts'
 import { resolveConfig } from '../../../agents/src/config.ts'
@@ -515,8 +516,19 @@ describe('Inbox Acceptance Cards & Standalone Proposals E2E', () => {
       await env.db.query(`UPDATE tasks SET state='review', result='测试环境健康检查 200，限流配置 60/min 已生效' WHERE id=$1`, [dispatchedTaskId])
 
       const inboxGate2 = await env.http('GET', '/api/v1/extraction/inbox')
-      const gate2Acc = (inboxGate2.body.acceptances as any[]).find((a) => a.proposalId === propId)
-      assert.ok(gate2Acc, 'Gate-2 acceptance card must be created by sweepAcceptances')
+      // v4 A3: sweepAcceptances creates a `drafting` card first (hidden from acceptances queue until Bot curates or 90s fallback)
+      const draftGate2 = (inboxGate2.body.draftingAcceptances as any[]).find((a) => a.proposalId === propId)
+      assert.ok(draftGate2, 'Gate-2 drafting acceptance card must be created by sweepAcceptances')
+      assert.equal(draftGate2.turnState, 'drafting')
+      assert.equal((inboxGate2.body.acceptances as any[]).some((a) => a.proposalId === propId), false)
+
+      // After 90s fallback window, drafting card promotes cleanly into `needs_user` in `acceptances`!
+      const promoted = await promoteTimedOutDraftAcceptances(env.db, {}, Date.now() + 95_000)
+      assert.equal(promoted, 1)
+      const inboxPromoted = await env.http('GET', '/api/v1/extraction/inbox')
+      const gate2Acc = (inboxPromoted.body.acceptances as any[]).find((a) => a.proposalId === propId)
+      assert.ok(gate2Acc, 'Gate-2 acceptance card must promote to needs_user after 90s fallback')
+      assert.equal(gate2Acc.turnState, 'needs_user')
       assert.equal(gate2Acc.title, '批量更新测试环境配置')
       assert.deepEqual(gate2Acc.criteria, ['测试环境健康检查返回 200', '新限流配置生效'])
       assert.equal(gate2Acc.sessionId, execSend['sessionId'])
@@ -1691,23 +1703,20 @@ describe('Inbox Acceptance Cards & Standalone Proposals E2E', () => {
       assert.equal(replay.acceptance_id, acc1)
       assert.equal(await countPendingCardsForTodo(td1), 1)
 
-      // 2) Same role (Project Bot) tries to open a SECOND acceptance card for td1 -> REJECTED with E_CONFLICT + existing_card_id + actionable hint!
+      // 2) Same owner (Project Bot) calling review_request for td1 without `card` -> v4 A1 key normalization upserts acc1 in-place (ZERO duplicate card)!
       const dupSameRole = await mcpCall(env, alphaTok, 'review_request', {
         title: '404 与后台任务修复（最终版）',
         result: '补了一项边界修复，误开了第二张卡。',
         todo: td1,
         request_id: 'oc-rev-1-dup',
       })
-      assert.equal(dupSameRole.ok, false, `duplicate card for same todo must be rejected: ${JSON.stringify(dupSameRole)}`)
-      assert.equal(dupSameRole.code, 'E_CONFLICT')
-      assert.equal(dupSameRole.details?.reason, 'todo_already_has_pending_acceptance')
-      assert.equal(dupSameRole.details?.existing_card_id, acc1)
-      assert.equal(dupSameRole.details?.todo_id, td1)
-      assert.equal(dupSameRole.details?.can_update_existing, true)
-      assert.ok(typeof dupSameRole.hint === 'string' && dupSameRole.hint.includes(`card="${acc1}"`), `expected actionable hint pointing to ${acc1}, got: ${String(dupSameRole.hint)}`)
+      assert.equal(dupSameRole.ok, true, `v4 A1 same-owner duplicate must upsert in-place: ${JSON.stringify(dupSameRole)}`)
+      assert.equal(dupSameRole.created, false)
+      assert.equal(dupSameRole.upserted, true)
+      assert.equal(dupSameRole.acceptance_id, acc1)
       assert.equal(await countPendingCardsForTodo(td1), 1, 'inbox must still contain strictly 1 pending card for td1')
 
-      // 3) Project Bot follows the hint and replies/updates acc1 in place -> succeeds, still 1 card in inbox
+      // 3) Project Bot explicitly replies/updates acc1 in place -> succeeds, still 1 card in inbox
       const updated = await mcpCall(env, alphaTok, 'review_request', {
         card: acc1,
         reply: '已按最终版补全边界修复，请在这张原卡上直接验收。',
@@ -1717,11 +1726,11 @@ describe('Inbox Acceptance Cards & Standalone Proposals E2E', () => {
       assert.equal(updated.ok, true, JSON.stringify(updated))
       assert.equal(updated.updated, true)
       assert.equal(updated.acceptance_id, acc1)
-      assert.equal(updated.acceptance.replies.length, 1)
+      assert.ok(updated.acceptance.replies.length >= 1)
       assert.match(updated.acceptance.summary, /最终版/)
       assert.equal(await countPendingCardsForTodo(td1), 1)
 
-      // 4) Cross-role conflict (Project Bot owns acc1 on td1 -> Chief tries to open a new card for td1 -> E_CONFLICT!)
+      // 4) Cross-role conflict (Project Bot owns acc1 on td1 -> Chief tries to open a new card for td1 -> E_CONFLICT, single-owner enforces can_update_existing=false!)
       const chiefDup = await mcpCall(env, chiefTok, 'review_request', {
         title: '总管误重复发 td1 验收卡',
         result: '不应生成第二张卡',
@@ -1732,7 +1741,7 @@ describe('Inbox Acceptance Cards & Standalone Proposals E2E', () => {
       assert.equal(chiefDup.code, 'E_CONFLICT')
       assert.equal(chiefDup.details?.existing_card_id, acc1)
       assert.equal(chiefDup.details?.existing_owner_agent_id, alpha.botAgentId)
-      assert.equal(chiefDup.details?.can_update_existing, true)
+      assert.equal(chiefDup.details?.can_update_existing, false)
       assert.equal(await countPendingCardsForTodo(td1), 1)
 
       // 5) Cross-role conflict reverse direction (Chief owns acc2 on td2 -> Project Bot & Custom Subordinate Bot both blocked with E_CONFLICT!)

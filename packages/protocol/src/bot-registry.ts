@@ -281,6 +281,27 @@ export type CapabilityLevel = z.infer<typeof CapabilityLevelSchema>
 export const CapabilityParityStatusSchema = z.enum(['full', 'degraded', 'rejected', 'unverified'])
 export type CapabilityParityStatus = z.infer<typeof CapabilityParityStatusSchema>
 
+/** Structured native tool capability booleans & dynamically probed native tools for an executor. */
+export const ExecutorNativeCapabilitiesSchema = looseObject({
+  /** Native filesystem read/write/search tools provided directly by the executor (e.g. Read/Write/Edit, read_file/write_file, apply_patch). */
+  nativeFs: z.boolean().optional(),
+  /** Native shell/terminal execution tools provided directly by the executor (e.g. Bash, run_command, shell). */
+  nativeExec: z.boolean().optional(),
+  /** Native web search/fetch tools provided directly by the executor (e.g. WebSearch/WebFetch, search_web, web_search). */
+  nativeWeb: z.boolean().optional(),
+  /** Native browser automation tools provided directly by the executor (e.g. DSH browser plugin, browser subagent). */
+  nativeBrowser: z.boolean().optional(),
+  /** Native timer / cron / recurring scheduling tools provided directly by the executor (e.g. Antigravity `schedule`). */
+  nativeSchedule: z.boolean().optional(),
+  /** Native user reminder tool provided directly by the executor. */
+  nativeReminder: z.boolean().optional(),
+  /** Native periodic watcher / monitor tool provided directly by the executor. */
+  nativeMonitor: z.boolean().optional(),
+  /** Dynamically probed native tool names reported by the runtime/CLI/ACP/external executor (excludes `mcp__*` / `mcp_*`). */
+  probedNativeTools: z.array(z.string().min(1).max(120)).max(256).optional(),
+})
+export type ExecutorNativeCapabilities = z.infer<typeof ExecutorNativeCapabilitiesSchema>
+
 /**
  * Truthful capability declaration of an executor. Never guessed optimistically:
  * an executor that cannot call `/api/v1/mcp` or receive pre-turn injections MUST declare so
@@ -309,7 +330,7 @@ export const ExecutorCapabilityDeclarationSchema = looseObject({
   interactiveAsk: z.enum(['native', 'inbox_card', 'none']).default('inbox_card'),
   /** True when execution continues while the user's laptop/client is offline, closed, or exited. */
   offlineCapable: z.boolean().default(false),
-  /** Concrete engine identity (`dsh` | `claude` | `codex` | `external` | `other`). */
+  /** Concrete engine identity (`dsh` | `claude` | `codex` | `antigravity` | `external` | `other`). */
   executorEngine: BotExecutorEngineSchema.optional(),
   /** True when executor can mount the per-Bot Memory & Docs MCP server (`/api/v1/bots/:id/mcp`). */
   memoryMcpClient: z.boolean().optional(),
@@ -323,6 +344,34 @@ export const ExecutorCapabilityDeclarationSchema = looseObject({
   verifiedTools: z.array(z.string().min(1).max(100)).max(200).optional(),
   /** Optional explicit list of per-Bot Memory & Docs MCP tool names this executor verified it can invoke. */
   verifiedMemoryTools: z.array(z.string().min(1).max(100)).max(50).optional(),
+  /** Native filesystem read/write/search tools provided directly by the executor. */
+  nativeFs: z.boolean().optional(),
+  /** Native shell/terminal execution tools provided directly by the executor. */
+  nativeExec: z.boolean().optional(),
+  /** Native web search/fetch tools provided directly by the executor. */
+  nativeWeb: z.boolean().optional(),
+  /** Native browser automation tools provided directly by the executor. */
+  nativeBrowser: z.boolean().optional(),
+  /** Native timer / cron / recurring scheduling tools provided directly by the executor. */
+  nativeSchedule: z.boolean().optional(),
+  /** Native user reminder tool provided directly by the executor. */
+  nativeReminder: z.boolean().optional(),
+  /** Native periodic watcher / monitor tool provided directly by the executor. */
+  nativeMonitor: z.boolean().optional(),
+  /** Dynamically probed native tool names reported by the runtime/CLI/ACP/external executor. */
+  probedNativeTools: z.array(z.string().min(1).max(120)).max(256).optional(),
+  /** Explicit user/operator overrides for `native*` flags (distinguished from auto-computed engine baselines so live probing is never shadowed). */
+  explicitNativeOverrides: looseObject({
+    nativeFs: z.boolean().optional(),
+    nativeExec: z.boolean().optional(),
+    nativeWeb: z.boolean().optional(),
+    nativeBrowser: z.boolean().optional(),
+    nativeSchedule: z.boolean().optional(),
+    nativeReminder: z.boolean().optional(),
+    nativeMonitor: z.boolean().optional(),
+  }).optional(),
+  /** Marker set on persisted auto-resolved capability snapshots so non-overridden baseline `false` flags never shadow later live probing. */
+  nativeBaselineSnapshot: z.boolean().optional(),
 })
 export type ExecutorCapabilityDeclaration = z.infer<typeof ExecutorCapabilityDeclarationSchema>
 
@@ -437,6 +486,10 @@ export const InjectionToolSurfaceSchema = looseObject({
   externalMcpServers: z.array(ExternalMcpSurfaceItemSchema).max(100),
   docWriteScope: BotVaultWriteScopeSchema,
   serverDocApiAvailable: z.boolean(),
+  /** Resolved native tool capabilities of the executor driving adaptive platform tool injection. */
+  nativeCapabilities: ExecutorNativeCapabilitiesSchema.optional(),
+  /** Overlapping platform tools adaptively omitted because the executor natively provides them. */
+  omittedAdaptiveTools: z.array(z.string().min(1).max(100)).max(50).optional(),
 })
 export type InjectionToolSurface = z.infer<typeof InjectionToolSurfaceSchema>
 
@@ -494,6 +547,8 @@ export const InjectionAckSchema = looseObject({
   appliedSections: z.array(z.string().max(64)).max(32),
   mountedTools: z.array(z.string().max(120)).max(300),
   mountedMemoryTools: z.array(z.string().max(120)).max(50).optional(),
+  /** Dynamically probed non-MCP native executor tools observed during live runtime introspection. */
+  probedNativeTools: z.array(z.string().min(1).max(120)).max(256).optional(),
   mcpServerStatuses: z.array(McpServerHealthEntrySchema).max(32).optional(),
   isolated: z.boolean().optional(),
   liveVerified: z.boolean().optional(),

@@ -29,6 +29,10 @@ export interface SessionRow {
   executor_kind?: 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp' | 'custom' | null
   rebound_at?: number | null
   rebound_switch_id?: string | null
+  last_human_turn_at?: number | null
+  human_lease_until?: number | null
+  human_presence_mode?: 'observer' | 'active' | null
+  last_human_stopped_at?: number | null
 }
 
 export function rowToMeta(r: SessionRow): SessionMeta {
@@ -59,6 +63,10 @@ export function rowToMeta(r: SessionRow): SessionMeta {
   if (r.execution_mode === 'server' || r.execution_mode === 'local') m.executionMode = r.execution_mode
   if (r.executor_kind) m.executorKind = r.executor_kind
   if (typeof r.rebound_at === 'number' && r.rebound_at > 0) m.reboundAt = Number(r.rebound_at)
+  if (typeof r.last_human_turn_at === 'number' && r.last_human_turn_at > 0) m.lastHumanTurnAt = Number(r.last_human_turn_at)
+  if (typeof r.human_lease_until === 'number' && r.human_lease_until > 0) m.humanLeaseUntil = Number(r.human_lease_until)
+  if (r.human_presence_mode === 'observer' || r.human_presence_mode === 'active') m.humanPresenceMode = r.human_presence_mode
+  if (typeof r.last_human_stopped_at === 'number' && r.last_human_stopped_at > 0) m.lastHumanStoppedAt = Number(r.last_human_stopped_at)
   return m
 }
 

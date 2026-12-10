@@ -127,19 +127,37 @@ export function wakeForEvent(ev: ChiefEvent): EnqueueInput | undefined {
         ? `${ev.kind}:request:${details['requestId']}`
         : `${ev.kind}:${ev.sessionId ?? 'unknown'}:${ev.id}`
   const reply = typeof ev.replySummary === 'string' ? `｜${ev.replySummary}` : ''
+  const stoppedByHuman = details['stoppedBy'] === 'human' || (ev.kind === 'turn_done' && details['outcome'] === 'stopped')
+  const declaredDeliverables = Array.isArray(details['declaredDeliverables'])
+    ? (details['declaredDeliverables'] as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim() !== '').slice(0, 10)
+    : []
+  const otherNonSourceCandidates = Array.isArray(details['otherNonSourceCandidates'])
+    ? (details['otherNonSourceCandidates'] as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim() !== '').slice(0, 10)
+    : []
   const htmlDeliverables = Array.isArray(details['htmlDeliverables'])
     ? (details['htmlDeliverables'] as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim() !== '').slice(0, 6)
     : []
   const deliverableFiles = Array.isArray(details['deliverableFiles'])
     ? (details['deliverableFiles'] as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim() !== '').slice(0, 8)
     : []
-  const deliverableNote = htmlDeliverables.length > 0
-    ? `\n\n[可交互 HTML 交付物] 本轮已产出可交互页面：${htmlDeliverables.join('、')}。发收件箱验收卡时必须直接把该 .html 文件附在 review_request(files=[...])（或写入 Vault 附在 docs），让用户在收件箱内直接交互预览，严禁用静态截图（images）代替可交互 HTML！`
-    : (deliverableFiles.length > 0
-        ? `\n\n[本轮非源码产物] ${deliverableFiles.join('、')}（验收发卡时可按需附在 review_request(files=[...])）。`
-        : '')
+  const candidateCols: string[] = []
+  if (!stoppedByHuman) {
+    if (declaredDeliverables.length > 0) {
+      candidateCols.push(`- 下层显式声明的交付物：${declaredDeliverables.join('、')}`)
+    }
+    if (otherNonSourceCandidates.length > 0) {
+      candidateCols.push(`- 本轮其他非源码改动候选（仅供参考，绝不自动挂载）：${otherNonSourceCandidates.join('、')}`)
+    } else if (declaredDeliverables.length === 0 && deliverableFiles.length > 0) {
+      candidateCols.push(`- 本轮其他非源码改动候选（仅供参考，绝不自动挂载）：${deliverableFiles.join('、')}`)
+    }
+  }
+  const deliverableNote = candidateCols.length > 0
+    ? `\n\n[产物候选透传（由你筛选后通过 review_request 显式提交，系统不会自动塞入）]\n${candidateCols.join('\n')}${htmlDeliverables.length > 0 ? `\n[可交互 HTML 交付物] 候选含 ${htmlDeliverables.join('、')}：若需用户验收，请在 review_request(files=[...]) 中显式附带，严禁用静态截图（images）代替可交互 HTML（系统不会自动塞入）。` : ''}`
+    : ''
   let reviewHint = ''
-  if (ev.kind === 'task_review') {
+  if (stoppedByHuman) {
+    reviewHint = '\n\n[人工手动终止 · 严禁自动重派] 用户已手动中止本次执行派单，关联工单已进入 paused_by_human 硬锁状态。严禁自行重派（原会话或新开会话均会被服务端 E_HUMAN_STOPPED 拦截），请默认输出 `[NO_REPLY]` 静默等待用户指示；若用户稍后发来新指令再按新指令推进。'
+  } else if (ev.kind === 'task_review') {
     const existingCardId = typeof details['pendingCardId'] === 'string' && details['pendingCardId'].trim() !== ''
       ? details['pendingCardId'].trim()
       : undefined
@@ -165,7 +183,15 @@ export function wakeForEvent(ev: ChiefEvent): EnqueueInput | undefined {
       ? details['pendingCardTitle'].trim()
       : undefined
     const pendingCardKind = typeof details['pendingCardKind'] === 'string' ? details['pendingCardKind'] : 'acceptance'
-    if (pendingCardId) {
+    const ticketOwnerAgentId = typeof details['ticketOwnerAgentId'] === 'string' && details['ticketOwnerAgentId'].trim() !== ''
+      ? details['ticketOwnerAgentId'].trim()
+      : undefined
+    const foreignBotOwnedForChief = details['replyTo'] === 'chief' && ticketOwnerAgentId !== undefined && ticketOwnerAgentId !== 'chief'
+    if (foreignBotOwnedForChief) {
+      const cardTag = pendingCardId ? `（已有未结卡 card="${pendingCardId}"${pendingCardTitle ? `：${pendingCardTitle}` : ''}）` : ''
+      const todoTag = boundTodoId ? `（关联待办 ${boundTodoId}）` : ''
+      reviewHint = `\n\n[收口提醒 · 单 owner 约束] 本次执行回执由项目管家（${ticketOwnerAgentId}）以 reply_to="chief" 直接送达给你，但工单与验收卡归属权仍属于该项目管家${cardTag}${todoTag}。请勿直接替其另开重复验收卡；可直接基于本次结果向用户汇报或继续协调，如需签发或更新项目验收卡，请通过 project_dispatch 交由该项目管家收口。`
+    } else if (pendingCardId) {
       const titleTag = pendingCardTitle ? `（${pendingCardTitle}）` : ''
       const todoTag = boundTodoId ? `，关联待办 ${boundTodoId}` : ''
       reviewHint = pendingCardKind === 'blocker'
@@ -450,6 +476,16 @@ export class ChiefWakes {
 
   setOnEnqueued(cb: (() => void) | undefined): void {
     this.onEnqueuedCb = cb
+  }
+
+  /** Current clock timestamp used by this wake queue (honors injected test clocks). */
+  nowMs(): number {
+    return this.now()
+  }
+
+  /** Trigger the wake dispatcher immediately (e.g., after flushing debounced wakes). */
+  kick(): void {
+    this.notifyEnqueued()
   }
 
   private notifyEnqueued(): void {

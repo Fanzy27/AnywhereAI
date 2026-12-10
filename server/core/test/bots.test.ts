@@ -325,3 +325,134 @@ test('per-Bot model/effort config stays independent, invalidates cached catalog,
   assert.equal(agentA?.role, '文献检索与综述')
   assert.equal(agentB?.role, '代码与架构评审')
 })
+
+test('deleted Bot never reappears in /agents, /bots, or /devices even after stale node_hello or pre-existing dirty DB row', async () => {
+  host.nextBotId = 'bot-ghost-1'
+  const created = await env.http('POST', '/api/v1/bots', { body: { name: 'Ghost Guard' } })
+  assert.equal(created.status, 201, JSON.stringify(created.body))
+  const sessionId = created.body.session.id as string
+
+  const removed = await env.http('DELETE', `/api/v1/bots/bot-ghost-1?deviceId=${host.deviceId}`)
+  assert.equal(removed.status, 200, JSON.stringify(removed.body))
+
+  // 1) Replay a stale node_hello containing the deleted Bot via saveNodeHello: it must be stripped at the gate.
+  const devRow = await env.auth.getDevice(host.deviceId)
+  const curHello = devRow!.node_hello as any
+  await env.hub.saveNodeHello(
+    host.deviceId,
+    {
+      ...curHello,
+      revision: (curHello.revision ?? 1) + 5,
+      agents: [...(curHello.agents ?? []), botDecl('bot-ghost-1', 'Ghost Guard')],
+    },
+    { force: true },
+  )
+  const devAfterReplay = await env.auth.getDevice(host.deviceId)
+  assert.equal(
+    ((devAfterReplay?.node_hello as any)?.agents ?? []).some((a: any) => a.id === 'bot-ghost-1'),
+    false,
+    'saveNodeHello must strip soft-deleted server-bots from incoming node_hello frames',
+  )
+
+  // 2) Even if a legacy/corrupted DB row ALREADY has the deleted Bot inside devices.node_hello, /agents, /bots, and /devices must filter it out.
+  await env.db.query(
+    `UPDATE devices SET node_hello = jsonb_set(node_hello, '{agents}', COALESCE(node_hello->'agents', '[]'::jsonb) || $2::jsonb) WHERE id = $1`,
+    [host.deviceId, JSON.stringify([botDecl('bot-ghost-1', 'Ghost Guard')])],
+  )
+  const [agentsRes, botsRes, devicesRes] = await Promise.all([
+    env.http('GET', '/api/v1/agents'),
+    env.http('GET', '/api/v1/bots'),
+    env.http('GET', '/api/v1/devices'),
+  ])
+  assert.equal(agentsRes.body.agents.some((a: any) => a.id === 'bot-ghost-1' || a.botId === 'bot-ghost-1'), false, '/agents must exclude deleted Bot')
+  assert.equal(botsRes.body.bots.some((b: any) => b.agent.id === 'bot-ghost-1'), false, '/bots must exclude deleted Bot')
+  const hostDevEntry = devicesRes.body.devices.find((d: any) => d.id === host.deviceId)
+  assert.equal((hostDevEntry?.agents ?? []).some((a: any) => a.id === 'bot-ghost-1'), false, '/devices must exclude deleted Bot')
+  const sessRow = (await env.db.query<{ state: string }>(`SELECT state FROM sessions WHERE id=$1`, [sessionId])).rows[0]
+  assert.equal(sessRow?.state, 'archived')
+})
+
+test('DELETE /api/v1/bots/:id succeeds for registry-only CLI Bot and switched Bot even when ?deviceId= names the rebound CLI host', async () => {
+  // 1) Registry-only Bot hosted on a CLI device (never declared as server-bot in node_hello)
+  const regCreate = await env.http('POST', '/api/v1/bots/registry', {
+    body: {
+      name: 'Codex Registry Bot',
+      kind: 'custom',
+      executionMode: 'local',
+      executorKind: 'local-cli',
+      hostDeviceId: plain.deviceId,
+      hostAgentId: 'agent-x',
+      declaredCapabilities: {
+        mcpClient: true,
+        memoryMcp: true,
+        serverDocsApi: true,
+        authReady: true,
+      },
+    },
+  })
+  assert.equal(regCreate.status, 201, JSON.stringify(regCreate.body))
+  const regBotId = regCreate.body.bot.id as string
+  const regSid = regCreate.body.sessionId as string
+  assert.ok((await env.http('GET', '/api/v1/agents')).body.agents.some((a: any) => a.id === regBotId))
+
+  // UI passes ?deviceId=<hostDeviceId> (plain.deviceId) even though regBotId is not in plain.node_hello
+  const delReg = await env.http('DELETE', `/api/v1/bots/${encodeURIComponent(regBotId)}?deviceId=${encodeURIComponent(plain.deviceId)}`)
+  assert.equal(delReg.status, 200, JSON.stringify(delReg.body))
+  assert.equal(delReg.body.deleted, true)
+  const regSessAfter = (await env.db.query<{ state: string }>(`SELECT state FROM sessions WHERE id=$1`, [regSid])).rows[0]
+  assert.equal(regSessAfter?.state, 'archived', 'registry Bot primary session must be archived on delete')
+  assert.equal((await env.http('GET', '/api/v1/agents')).body.agents.some((a: any) => a.id === regBotId || a.botId === regBotId), false)
+
+  // 2) DS-Bot created on `host`, then rebound in registry/session to `plain:agent-x`, then deleted with `?deviceId=${plain.deviceId}`
+  host.nextBotId = 'bot-rebound-del'
+  const dshCreated = await env.http('POST', '/api/v1/bots', { body: { name: 'Rebound Bot' } })
+  assert.equal(dshCreated.status, 201, JSON.stringify(dshCreated.body))
+  const reboundSid = dshCreated.body.session.id as string
+  await env.db.query(
+    `UPDATE bots SET execution_mode='local', executor_kind='local-cli', host_device_id=$2, host_agent_id='agent-x' WHERE id=$1`,
+    ['bot-rebound-del', plain.deviceId],
+  )
+  await env.db.query(
+    `UPDATE sessions SET device_id=$2, agent_id='agent-x', bot_id=$1 WHERE id=$3`,
+    ['bot-rebound-del', plain.deviceId, reboundSid],
+  )
+  const deletesBefore = host.deletes.length
+  const delRebound = await env.http('DELETE', `/api/v1/bots/bot-rebound-del?deviceId=${encodeURIComponent(plain.deviceId)}`)
+  assert.equal(delRebound.status, 200, JSON.stringify(delRebound.body))
+  assert.equal(host.deletes.slice(deletesBefore).includes('bot-rebound-del'), true, 'original DSH host must also receive node.bot.delete')
+  const reboundSessAfter = (await env.db.query<{ state: string }>(`SELECT state FROM sessions WHERE id=$1`, [reboundSid])).rows[0]
+  assert.equal(reboundSessAfter?.state, 'archived', 'rebound session (matched by bot_id) must be archived on delete')
+  assert.equal((await env.http('GET', '/api/v1/agents')).body.agents.some((a: any) => a.id === 'bot-rebound-del' || a.botId === 'bot-rebound-del'), false)
+})
+
+test('deleteBot keeps session unarchived when node.bot.delete fails transiently, and cleans up cleanly when runtime reports E_NOT_FOUND', async () => {
+  host.nextBotId = 'bot-fail-safe'
+  const created = await env.http('POST', '/api/v1/bots', { body: { name: 'Fail Safe Bot' } })
+  assert.equal(created.status, 201, JSON.stringify(created.body))
+  const sid = created.body.session.id as string
+
+  const origHandler = host.device.handlers.get('node.bot.delete')!
+  try {
+    // 1) Transient runtime failure: delete fails AND conversation stays intact (not archived into a half-deleted ghost!)
+    host.device.handlers.set('node.bot.delete', () => {
+      throw Object.assign(new Error('transient boom'), { code: 'E_INTERNAL' })
+    })
+    const failed = await env.http('DELETE', `/api/v1/bots/bot-fail-safe?deviceId=${host.deviceId}`)
+    assert.equal(failed.status, 500, JSON.stringify(failed.body))
+    const sessStillIdle = (await env.db.query<{ state: string }>(`SELECT state FROM sessions WHERE id=$1`, [sid])).rows[0]
+    assert.equal(sessStillIdle?.state, 'idle', 'conversation must NOT be archived if node.bot.delete fails')
+
+    // 2) Runtime reports E_NOT_FOUND (already removed on runtime): Hub finishes cleanup instead of stranding a zombie Bot
+    host.device.handlers.set('node.bot.delete', () => {
+      throw Object.assign(new Error('unknown bot'), { code: 'E_NOT_FOUND' })
+    })
+    const cleaned = await env.http('DELETE', `/api/v1/bots/bot-fail-safe?deviceId=${host.deviceId}`)
+    assert.equal(cleaned.status, 200, JSON.stringify(cleaned.body))
+    assert.equal(cleaned.body.deleted, true)
+    const sessArchived = (await env.db.query<{ state: string }>(`SELECT state FROM sessions WHERE id=$1`, [sid])).rows[0]
+    assert.equal(sessArchived?.state, 'archived')
+    assert.equal((await env.http('GET', '/api/v1/agents')).body.agents.some((a: any) => a.id === 'bot-fail-safe'), false)
+  } finally {
+    host.device.handlers.set('node.bot.delete', origHandler)
+  }
+})

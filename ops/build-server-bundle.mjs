@@ -132,9 +132,12 @@ try {
 
   const opsDest = join(stage, 'ops')
   mkdirSync(opsDest, { recursive: true })
-  for (const f of ['provision-monitor.mjs', 'anywhereai-core.service', 'anywhereai-chief.service', 'nginx-anywhereai.conf']) {
+  for (const f of ['provision-monitor.mjs', 'upgrade-server.sh', 'anywhereai-core.service', 'anywhereai-chief.service', 'nginx-anywhereai.conf']) {
     const src = join(platform, 'ops', f)
-    if (existsSync(src)) cpSync(src, join(opsDest, f))
+    if (existsSync(src)) {
+      cpSync(src, join(opsDest, f))
+      if (f.endsWith('.sh')) chmodSync(join(opsDest, f), 0o755)
+    }
   }
 
   let preinstalled = false

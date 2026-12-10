@@ -7,6 +7,7 @@ import { makeEnv, TestDevice, ev, waitFor, type Env } from './helpers.ts'
 import { SourcesService } from '../src/sources/service.ts'
 import { buildWindows } from '../src/extract/windows.ts'
 import { MONITOR_BOT_TOOLS } from '../src/extract/worker.ts'
+import { promoteTimedOutDraftAcceptances } from '../src/proposals/service.ts'
 
 let tmpDir: string
 let env: Env
@@ -254,11 +255,19 @@ test('Contract C: Real-protocol worker=true monitor session -> MCP candidate_wri
     await waitFor(() => execDelivered.length === 1, 5000)
     await env.core.chief.idle()
 
-    // Wait for Chief digest onEntry -> TaskService.onSessionTurn with resultSummary fallback -> review state
+    // Wait for Chief digest onEntry -> TaskService.onSessionTurn -> review -> sweepAcceptances (v4 A3 drafting -> 90s fallback)
     let acceptanceId = ''
     await waitFor(async () => {
       const inbox2 = await env.http('GET', '/api/v1/extraction/inbox')
-      if (inbox2.body.acceptances.length === 0) return false
+      if (inbox2.body.draftingAcceptances.length === 0 && inbox2.body.acceptances.length === 0) return false
+      if (inbox2.body.acceptances.length === 0) {
+        await promoteTimedOutDraftAcceptances(env.db, {}, Date.now() + 95_000)
+        const inboxPromoted = await env.http('GET', '/api/v1/extraction/inbox')
+        if (inboxPromoted.body.acceptances.length === 0) return false
+        acceptanceId = inboxPromoted.body.acceptances[0].id
+        assert.match(inboxPromoted.body.acceptances[0].summary, /p99 latency = 18ms/)
+        return true
+      }
       acceptanceId = inbox2.body.acceptances[0].id
       assert.match(inbox2.body.acceptances[0].summary, /p99 latency = 18ms/)
       return true

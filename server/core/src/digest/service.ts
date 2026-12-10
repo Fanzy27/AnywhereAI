@@ -88,7 +88,7 @@ function parseCompactedTurnRef(raw: unknown): CompactedTurnInfo | undefined {
 
 export interface EntryView {
   id: number; sessionId: string; turn: number; queryOrigin: string | null; querySummary: string | null; replySummary: string | null
-  outcome: string; startedAt: number | null; endedAt: number | null; filesTouched: { paths: string[]; total: number } | null; toolsUsed: Record<string, number> | null
+  outcome: string; startedAt: number | null; endedAt: number | null; filesTouched: { paths: string[]; total: number; readHot?: string[] } | null; toolsUsed: Record<string, number> | null
   redacted: boolean; source: string
   /** Present on the front compacted-history entry when a session exceeded 100 turns and earlier turns were folded into one paragraph. */
   compacted?: CompactedTurnInfo
@@ -120,6 +120,8 @@ export interface EntryEvent {
   filesTouched?: number
   /** Up to 20 distinct file paths created/edited during this turn (normal-privacy sessions only). */
   filesTouchedPaths?: string[]
+  /** Up to 10 most-read / key files explored in this turn (normal-privacy sessions only). */
+  filesReadHot?: string[]
 }
 
 export interface DigestDeps {
@@ -148,7 +150,7 @@ interface HeadRow {
 }
 interface EntryRow {
   id: number; session_id: string; turn: number; turn_ref?: unknown; query_origin: string | null; query_text: string | null; query_summary: string | null; reply_text: string | null; reply_summary: string | null
-  reply_len: number; reply_truncated: boolean; outcome: string; files_touched: { paths: string[]; total: number } | null; tools_used: Record<string, number> | null
+  reply_len: number; reply_truncated: boolean; outcome: string; files_touched: { paths: string[]; total: number; readHot?: string[] } | null; tools_used: Record<string, number> | null
   started_at: number | null; ended_at: number | null; redacted: boolean; source: string; snippet?: string; rank?: number
 }
 const ENTRY_COLS = `e.id, e.session_id, e.turn, e.turn_ref, e.query_origin, e.query_text, e.query_summary, e.reply_text, e.reply_summary, e.reply_len, e.reply_truncated, e.outcome,
@@ -156,12 +158,12 @@ const ENTRY_COLS = `e.id, e.session_id, e.turn, e.turn_ref, e.query_origin, e.qu
 
 interface BuiltEntry {
   turn: number; source: 'live' | 'push' | 'pull'; queryOrigin: string | null; queryText: string | null; querySummary: string | null; replyText: string | null; replySummary: string | null
-  replyLen: number; replyTruncated: boolean; outcome: DigestEntry['outcome']; filesTouched: { paths: string[]; total: number } | null; toolsUsed: Record<string, number> | null
+  replyLen: number; replyTruncated: boolean; outcome: DigestEntry['outcome']; filesTouched: { paths: string[]; total: number; readHot?: string[] } | null; toolsUsed: Record<string, number> | null
   startedAt: number | null; endedAt: number | null; tokens: { in: number; out: number } | null; turnRef: unknown; redacted: boolean; ftsTokens: string; degraded: boolean
 }
 interface RawEntry {
   turn: number; source: BuiltEntry['source']; queryOrigin?: string | undefined; queryText?: string | undefined; querySummary?: string | undefined; replyText?: string | undefined; replySummary?: string | undefined
-  replyLen?: number | undefined; replyTruncated?: boolean | undefined; outcome: DigestEntry['outcome']; filesTouched?: { paths: string[]; total: number } | undefined; toolsUsed?: Record<string, number> | undefined
+  replyLen?: number | undefined; replyTruncated?: boolean | undefined; outcome: DigestEntry['outcome']; filesTouched?: { paths: string[]; total: number; readHot?: string[] | undefined } | undefined; toolsUsed?: Record<string, number> | undefined
   startedAt?: number | undefined; endedAt?: number | undefined; tokens?: { in: number; out: number } | undefined; turnRef?: unknown
 }
 
@@ -521,10 +523,20 @@ export class DigestService {
     base.replySummary = rs.text
     base.replyLen = Math.max(raw.replyLen ?? rt.length, rt.length)
     base.replyTruncated = (raw.replyTruncated ?? false) || rCap.truncated || base.replyLen > rCap.text.length
-    base.filesTouched = raw.filesTouched ? { paths: raw.filesTouched.paths.slice(0, 20).map((p) => clean(p).slice(0, 4_096)), total: raw.filesTouched.total } : null
+    const cleanReadHot = Array.isArray(raw.filesTouched?.readHot)
+      ? raw.filesTouched.readHot.filter((p): p is string => typeof p === 'string' && p.trim() !== '').slice(0, 10).map((p) => clean(p).slice(0, 4_096))
+      : []
+    base.filesTouched = raw.filesTouched
+      ? {
+          paths: raw.filesTouched.paths.slice(0, 20).map((p) => clean(p).slice(0, 4_096)),
+          total: raw.filesTouched.total,
+          ...(cleanReadHot.length > 0 ? { readHot: cleanReadHot } : {}),
+        }
+      : null
     base.redacted = redacted
     base.degraded = qs.degraded || rs.degraded
-    const filesText = base.filesTouched?.paths?.length ? `\n${base.filesTouched.paths.join(' ')}` : ''
+    const ftsFiles = [...(base.filesTouched?.paths ?? []), ...(base.filesTouched?.readHot ?? [])]
+    const filesText = ftsFiles.length > 0 ? `\n${ftsFiles.join(' ')}` : ''
     base.ftsTokens = this.d.tokenize ? segmentMixed(this.d.tokenize, `${base.queryText ?? ''}\n${base.replyText}${filesText}`) : ''
     return base
   }
@@ -566,11 +578,12 @@ export class DigestService {
     let exitCode: unknown
     let after = prev
     for (;;) {
-      const page = (await this.d.db.query<{ seq: number; kind: string; payload: Record<string, unknown>; received_at: number }>(
-        `SELECT seq, kind, payload, received_at FROM session_events WHERE session_id=$1 AND seq > $2 AND seq <= $3 AND agent_path='[]'::jsonb ORDER BY seq ASC LIMIT 2000`, [sessionId, after, exitSeq])).rows
+      const page = (await this.d.db.query<{ seq: number; kind: string; payload: Record<string, unknown>; agent_path: unknown; received_at: number }>(
+        `SELECT seq, kind, payload, agent_path, received_at FROM session_events WHERE session_id=$1 AND seq > $2 AND seq <= $3 ORDER BY seq ASC LIMIT 2000`, [sessionId, after, exitSeq])).rows
       for (const r of page) {
-        if (r.kind === 'exited') exitCode = r.payload['code']
-        fold.feed({ seq: r.seq, kind: r.kind, payload: r.payload, agentPath: [], receivedAt: r.received_at } satisfies TurnEvent)
+        const agentPath = Array.isArray(r.agent_path) ? r.agent_path.filter((x): x is string => typeof x === 'string') : []
+        if (r.kind === 'exited' && agentPath.length === 0) exitCode = r.payload['code']
+        fold.feed({ seq: r.seq, kind: r.kind, payload: r.payload, agentPath, receivedAt: r.received_at } satisfies TurnEvent)
       }
       if (page.length < 2000) break
       after = page[page.length - 1]?.seq ?? exitSeq
@@ -581,6 +594,9 @@ export class DigestService {
       return
     }
     const ordinal = await this.nextAvailableTurn(sessionId)
+    const filesPayload = f.files.total > 0 || f.filesReadHot.length > 0
+      ? { ...f.files, ...(f.filesReadHot.length > 0 ? { readHot: f.filesReadHot } : {}) }
+      : undefined
     const entry = await this.build(s.privacy, {
       turn: ordinal,
       source: 'live',
@@ -590,7 +606,7 @@ export class DigestService {
       replyLen: f.reply?.len ?? 0,
       replyTruncated: f.reply?.truncated ?? false,
       outcome: exitCode === 0 ? 'done' : 'interrupted',
-      filesTouched: f.files.total > 0 ? f.files : undefined,
+      filesTouched: filesPayload,
       toolsUsed: Object.keys(f.toolsUsed).length > 0 ? f.toolsUsed : undefined,
       startedAt: f.startedAt,
       endedAt: f.endedAt ?? this.now(),
@@ -624,9 +640,12 @@ export class DigestService {
     const fold = new TurnFold()
     let after = prev
     for (;;) {
-      const page = (await this.d.db.query<{ seq: number; kind: string; payload: Record<string, unknown>; received_at: number }>(
-        `SELECT seq, kind, payload, received_at FROM session_events WHERE session_id=$1 AND seq > $2 AND seq <= $3 AND agent_path='[]'::jsonb ORDER BY seq ASC LIMIT 2000`, [sessionId, after, endSeq])).rows
-      for (const r of page) fold.feed({ seq: r.seq, kind: r.kind, payload: r.payload, agentPath: [], receivedAt: r.received_at } satisfies TurnEvent)
+      const page = (await this.d.db.query<{ seq: number; kind: string; payload: Record<string, unknown>; agent_path: unknown; received_at: number }>(
+        `SELECT seq, kind, payload, agent_path, received_at FROM session_events WHERE session_id=$1 AND seq > $2 AND seq <= $3 ORDER BY seq ASC LIMIT 2000`, [sessionId, after, endSeq])).rows
+      for (const r of page) {
+        const agentPath = Array.isArray(r.agent_path) ? r.agent_path.filter((x): x is string => typeof x === 'string') : []
+        fold.feed({ seq: r.seq, kind: r.kind, payload: r.payload, agentPath, receivedAt: r.received_at } satisfies TurnEvent)
+      }
       if (page.length < 2000) break
       after = page[page.length - 1]?.seq ?? endSeq
     }
@@ -689,9 +708,12 @@ export class DigestService {
     } else {
       ordinal = await this.nextAvailableTurn(sessionId)
     }
+    const filesPayload = f.files.total > 0 || f.filesReadHot.length > 0
+      ? { ...f.files, ...(f.filesReadHot.length > 0 ? { readHot: f.filesReadHot } : {}) }
+      : undefined
     const entry = await this.build(s.privacy, {
       turn: ordinal, source: 'live', queryOrigin: f.queryOrigin, queryText: f.queryText, replyText: f.reply?.text ?? '', replyLen: f.reply?.len ?? 0, replyTruncated: f.reply?.truncated ?? false,
-      outcome: f.outcome, filesTouched: f.files.total > 0 ? f.files : undefined, toolsUsed: Object.keys(f.toolsUsed).length > 0 ? f.toolsUsed : undefined,
+      outcome: f.outcome, filesTouched: filesPayload, toolsUsed: Object.keys(f.toolsUsed).length > 0 ? f.toolsUsed : undefined,
       startedAt: f.startedAt, endedAt: f.endedAt, turnRef: Object.fromEntries(Object.entries(f.turnRef).filter(([, v]) => v !== undefined)),
     })
     const inserted = skipAsDuplicate ? false : await this.insertEntry(sessionId, entry)
@@ -1056,6 +1078,9 @@ export class DigestService {
     const persistTurn = async (ordinal: number, f: NonNullable<ReturnType<TurnFold['result']>>): Promise<void> => {
       if (f.endedAt !== undefined) lastTurnAt = Math.max(lastTurnAt ?? 0, f.endedAt)
       if (ordinal <= compactedThroughTurn || existingTurns.has(ordinal)) return
+      const filesPayload = f.files.total > 0 || f.filesReadHot.length > 0
+        ? { ...f.files, ...(f.filesReadHot.length > 0 ? { readHot: f.filesReadHot } : {}) }
+        : undefined
       const entry = await this.build(s.privacy, {
         turn: ordinal,
         source: 'pull',
@@ -1065,7 +1090,7 @@ export class DigestService {
         replyLen: f.reply?.len ?? 0,
         replyTruncated: f.reply?.truncated ?? false,
         outcome: f.outcome,
-        filesTouched: f.files.total > 0 ? f.files : undefined,
+        filesTouched: filesPayload,
         toolsUsed: Object.keys(f.toolsUsed).length > 0 ? f.toolsUsed : undefined,
         startedAt: f.startedAt,
         endedAt: f.endedAt,
@@ -1084,17 +1109,18 @@ export class DigestService {
     }
 
     for (;;) {
-      const page = (await this.d.db.query<{ seq: number; kind: string; payload: Record<string, unknown>; received_at: number }>(
-        `SELECT seq, kind, payload, received_at FROM session_events WHERE session_id=$1 AND seq > $2 AND agent_path='[]'::jsonb ORDER BY seq ASC LIMIT 2000`,
+      const page = (await this.d.db.query<{ seq: number; kind: string; payload: Record<string, unknown>; agent_path: unknown; received_at: number }>(
+        `SELECT seq, kind, payload, agent_path, received_at FROM session_events WHERE session_id=$1 AND seq > $2 ORDER BY seq ASC LIMIT 2000`,
         [sessionId, afterSeq],
       )).rows
       if (page.length === 0) break
       for (const r of page) {
         const seq = Number(r.seq)
         const receivedAt = Number(r.received_at)
+        const agentPath = Array.isArray(r.agent_path) ? r.agent_path.filter((x): x is string => typeof x === 'string') : []
         lastSeq = seq
-        fold.feed({ seq, kind: r.kind, payload: r.payload, agentPath: [], receivedAt } satisfies TurnEvent)
-        if (r.kind === 'turn_ended') {
+        fold.feed({ seq, kind: r.kind, payload: r.payload, agentPath, receivedAt } satisfies TurnEvent)
+        if (r.kind === 'turn_ended' && agentPath.length === 0) {
           const f = fold.result()
           fold = new TurnFold()
           const minOrdinal = lastAssignedOrdinal + 1
@@ -1156,6 +1182,7 @@ export class DigestService {
         ...(meta?.outcomeDetail ? { outcomeDetail: meta.outcomeDetail } : {}),
         ...(e.filesTouched && e.filesTouched.total > 0 ? { filesTouched: e.filesTouched.total } : {}),
         ...(s.privacy === 'normal' && e.filesTouched && e.filesTouched.paths.length > 0 ? { filesTouchedPaths: e.filesTouched.paths.slice(0, 20) } : {}),
+        ...(s.privacy === 'normal' && e.filesTouched?.readHot && e.filesTouched.readHot.length > 0 ? { filesReadHot: e.filesTouched.readHot.slice(0, 10) } : {}),
         ...(e.turnRef && typeof e.turnRef === 'object' ? { fromSeq: (e.turnRef as {fromSeq?:number}).fromSeq, toSeq: (e.turnRef as {toSeq?:number}).toSeq } : {}),
       })
     } catch (err) { this.d.log.error({ err: (err as Error).message }, 'digest onEntry listener failed') }

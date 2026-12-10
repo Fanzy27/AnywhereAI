@@ -91,6 +91,73 @@ test('Batch 3 backend: maskApiKey + SSRF-guarded model gateway discovery & verif
   assert.equal(antVerified.ok, true)
   assert.equal(antVerified.wireApi, 'anthropic-messages')
   assert.equal(antVerified.effectiveUrl, 'https://anthropic-proxy.example.com')
+
+  // Zhipu/BigModel HTTP 200 auth envelope on /models -> E_MODEL_AUTH with upstreamDetail
+  await assert.rejects(
+    () => listHubGatewayModels({
+      protocol: 'anthropic',
+      baseUrl: 'https://open.bigmodel.cn/api/anthropic',
+      apiKey: 'bad-zhipu-key-123456',
+      fetchFn: async () => new Response(JSON.stringify({ code: 401, msg: '令牌已过期或验证不正确', success: false }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    }),
+    (err: any) => err?.details?.gatewayError === 'E_MODEL_AUTH' && String(err?.details?.upstreamDetail).includes('令牌已过期或验证不正确'),
+  )
+
+  // Zhipu/BigModel 429 (1113 quota) & 429 (1311 plan restriction) & thinking max_tokens retry on Anthropic /v1/messages
+  await assert.rejects(
+    () => verifyHubGatewayModel({
+      protocol: 'anthropic',
+      baseUrl: 'https://open.bigmodel.cn/api/anthropic',
+      apiKey: 'zhipu-key-12345678',
+      model: 'glm-5.3-flash',
+      fetchFn: async () => new Response(JSON.stringify({ error: { code: '1113', message: '余额不足或无可用资源包' } }), {
+        status: 429,
+        headers: { 'content-type': 'application/json' },
+      }),
+    }),
+    (err: any) => err?.details?.gatewayError === 'E_MODEL_QUOTA' && String(err?.details?.upstreamDetail).includes('1113'),
+  )
+
+  await assert.rejects(
+    () => verifyHubGatewayModel({
+      protocol: 'anthropic',
+      baseUrl: 'https://open.bigmodel.cn/api/anthropic',
+      apiKey: 'zhipu-key-12345678',
+      model: 'glm-5.3-flash',
+      fetchFn: async () => new Response(JSON.stringify({ error: { code: '1311', message: '当前订阅套餐暂未开放 glm-5.3-flash 权限' } }), {
+        status: 429,
+        headers: { 'content-type': 'application/json' },
+      }),
+    }),
+    (err: any) => err?.details?.gatewayError === 'E_MODEL_REJECTED' && String(err?.details?.upstreamDetail).includes('1311'),
+  )
+
+  const seenHubMaxTokens: number[] = []
+  const glmRetry = await verifyHubGatewayModel({
+    protocol: 'anthropic',
+    baseUrl: 'https://open.bigmodel.cn/api/anthropic',
+    apiKey: 'zhipu-key-12345678',
+    model: 'glm-5.3-flash',
+    fetchFn: async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { max_tokens: number }
+      seenHubMaxTokens.push(body.max_tokens)
+      if (body.max_tokens < 1024) {
+        return new Response(JSON.stringify({ error: { message: 'max_tokens too small for thinking' } }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({ content: [{ type: 'text', text: 'OK' }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    },
+  })
+  assert.equal(glmRetry.ok, true)
+  assert.deepEqual(seenHubMaxTokens, [64, 1024])
 })
 
 test('Batch 3 backend integration: device rename, pair/join SSE, chief-model apiKeyHint, and saved source test', async () => {

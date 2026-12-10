@@ -1,10 +1,12 @@
 /**
- * Fold one turn's root-agent events into the facts a digest entry needs (super-agent-tools §3.3). Own work. Pure (no I/O): `TurnFold`.
- *  - query    = the first root `user_message` of the turn (fallback: `turn_started.input`)
- *  - reply    = the LAST assistant text block of the root agent, and only if it came after the last root tool call (text before a tool call is narration);
- *               phase `commentary` blocks (Codex) never win over a non-commentary block; intermediate blocks are never kept
- *  - tools    = counts per tool name; files = distinct paths of root edit tools (cap 20 stored, total counted)
- *  - sub-agent (agentPath non-empty) events are ignored entirely: sub-agent turns are not part of the root digest
+ * Fold one turn's events into the facts a digest entry needs (super-agent-tools §3.3, v4 C2). Own work. Pure (no I/O): `TurnFold`.
+ *  - query        = the first root `user_message` of the turn (fallback: `turn_started.input`)
+ *  - reply        = the LAST assistant text block of the root agent, and only if it came after the last root tool call (text before a tool call is narration);
+ *                   phase `commentary` blocks (Codex) never win over a non-commentary block; intermediate blocks are never kept
+ *  - tools        = counts per root tool name
+ *  - files        = distinct paths of edit tools from BOTH root AND nested sub-agents (`agentPath.length > 0`) (cap 20 stored, total counted)
+ *  - filesReadHot = top 10 most-read / key files from read/grep/view tool calls (root + sub-agents) for context handoff anchors
+ *  - sub-agent text, tool counts, and `turn_ended` never leak into the root digest
  */
 import { LIMITS, nativeQuestionReply } from '@anywhereai/protocol'
 import { headTail } from './summarize.ts'
@@ -34,6 +36,8 @@ class TextCollector {
 
 interface Block { id: string | undefined; phase: string | undefined; text: TextCollector; toolsBefore: number }
 
+export const MAX_FILES_READ_HOT = 10
+
 export interface TurnFacts {
   queryText: string
   queryOrigin: string
@@ -47,6 +51,8 @@ export interface TurnFacts {
   outcomeDetail: string | undefined
   toolsUsed: Record<string, number>
   files: { paths: string[]; total: number }
+  /** Top 10 most-read / key files explored in this turn via read/view/grep tools (root + sub-agents). */
+  filesReadHot: string[]
   /** the window held at least one root event that is part of a turn (not just a bare `turn_ended`) */
   hasContent: boolean
   explicitTurn: number | undefined
@@ -60,32 +66,122 @@ export function originLabel(o: unknown): string {
   return 'you'
 }
 
-const EDIT_INPUT_PATH_KEYS = ['path', 'Path', 'file_path', 'filePath', 'target_file', 'TargetFile', 'filename', 'file'] as const
+const EDIT_INPUT_PATH_KEYS = ['path', 'Path', 'file_path', 'filePath', 'target_file', 'TargetFile', 'filename', 'file', 'AbsolutePath', 'absolute_path'] as const
+const READ_INPUT_PATH_KEYS = ['path', 'Path', 'file_path', 'filePath', 'target_file', 'TargetFile', 'AbsolutePath', 'absolute_path', 'filename', 'file', 'File', 'SearchPath', 'search_path', 'searchPath'] as const
+const READ_INPUT_ARRAY_KEYS = ['paths', 'files', 'filePaths', 'file_paths'] as const
 
-function extractEditPathsFromToolInput(raw: unknown): string[] {
-  let obj: Record<string, unknown> | undefined
+const EDIT_TOOL_NAMES = new Set([
+  'edit', 'write', 'write_file', 'edit_file', 'multi_edit', 'apply_patch',
+  'replace_file_content', 'multi_replace_file_content', 'write_to_file', 'str_replace_editor', 'create_file',
+])
+const DIRECT_READ_TOOL_NAMES = new Set([
+  'read', 'read_file', 'view_file', 'view_file_outline', 'view_code_item', 'open_file', 'cat', 'read_image',
+])
+const SEARCH_READ_TOOL_NAMES = new Set([
+  'grep', 'grep_search', 'rg', 'ripgrep', 'search', 'find', 'find_by_name', 'glob', 'ls', 'list_dir', 'list',
+])
+const NOISY_READ_PATH_RE = /(?:^|[\\/])(?:node_modules|\.git|dist|build|__pycache__|\.venv|\.next|coverage)(?:[\\/]|$)/i
+const KNOWN_EXTENSIONLESS_FILES = new Set(['dockerfile', 'makefile', 'cmakelists.txt', 'justfile', 'rakefile', 'gemfile', 'readme', 'license', 'procfile'])
+
+function parseToolInputObj(raw: unknown): Record<string, unknown> | undefined {
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    obj = raw as Record<string, unknown>
-  } else if (typeof raw === 'string') {
+    return raw as Record<string, unknown>
+  }
+  if (typeof raw === 'string') {
     const trimmed = raw.trim()
-    if (!trimmed.startsWith('{') || trimmed.length > 65_536) return []
+    if (!trimmed.startsWith('{') || trimmed.length > 65_536) return undefined
     try {
       const parsed = JSON.parse(trimmed)
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) obj = parsed as Record<string, unknown>
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>
     } catch {
-      return []
+      return undefined
     }
   }
-  if (!obj) return []
+  return undefined
+}
+
+function extractPatchFilePaths(patchText: string): string[] {
   const out: string[] = []
-  for (const key of EDIT_INPUT_PATH_KEYS) {
-    const v = obj[key]
-    if (typeof v === 'string') {
-      const s = v.trim()
-      if (s !== '' && s.length <= 4_096 && !out.includes(s)) out.push(s)
+  const re = /^\*\*\*\s+(?:Add|Update|Delete)\s+File:\s*(.+)$|^\*\*\*\s+Move to:\s*(.+)$/gm
+  let m: RegExpExecArray | null
+  while ((m = re.exec(patchText)) !== null) {
+    const p = (m[1] ?? m[2] ?? '').trim()
+    if (p && p.length <= 4_096 && !out.includes(p)) out.push(p)
+  }
+  return out
+}
+
+function extractEditPathsFromToolInput(raw: unknown, toolName?: string): string[] {
+  const out: string[] = []
+  const push = (v: unknown): void => {
+    if (typeof v !== 'string') return
+    const s = v.trim()
+    if (s !== '' && s.length <= 4_096 && !out.includes(s)) out.push(s)
+  }
+  if (typeof raw === 'string' && toolName === 'apply_patch') {
+    for (const p of extractPatchFilePaths(raw)) push(p)
+    if (out.length > 0) return out
+  }
+  const obj = parseToolInputObj(raw)
+  if (!obj) return out
+  for (const key of EDIT_INPUT_PATH_KEYS) push(obj[key])
+  if (typeof obj['patch'] === 'string') for (const p of extractPatchFilePaths(obj['patch'])) push(p)
+  if (typeof obj['input'] === 'string' && toolName === 'apply_patch') for (const p of extractPatchFilePaths(obj['input'])) push(p)
+  if (Array.isArray(obj['edits'])) {
+    for (const item of obj['edits']) {
+      if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>
+        for (const key of EDIT_INPUT_PATH_KEYS) push(rec[key])
+      }
     }
   }
   return out
+}
+
+function looksLikeConcreteFilePath(rawPath: string): boolean {
+  const clean = rawPath.replace(/[?#].*$/, '').trim()
+  if (!clean || clean === '.' || clean === '..' || clean === '/' || clean === '\\') return false
+  if (clean.endsWith('/') || clean.endsWith('\\')) return false
+  const base = clean.slice(Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\')) + 1)
+  if (!base || base === '.' || base === '..') return false
+  if (KNOWN_EXTENSIONLESS_FILES.has(base.toLowerCase())) return true
+  const dot = base.lastIndexOf('.')
+  return dot > 0 && dot < base.length - 1 && /^[a-zA-Z0-9]{1,10}$/.test(base.slice(dot + 1))
+}
+
+function extractReadPathsFromToolInput(raw: unknown): string[] {
+  const obj = parseToolInputObj(raw)
+  if (!obj) return []
+  const out: string[] = []
+  const push = (v: unknown): void => {
+    if (typeof v !== 'string') return
+    const s = v.trim()
+    if (s !== '' && s.length <= 4_096 && !out.includes(s)) out.push(s)
+  }
+  for (const key of READ_INPUT_PATH_KEYS) push(obj[key])
+  for (const key of READ_INPUT_ARRAY_KEYS) {
+    const arr = obj[key]
+    if (Array.isArray(arr)) for (const item of arr) push(item)
+  }
+  return out
+}
+
+function isEditToolCall(toolKind: unknown, toolNameLower: string): boolean {
+  if (toolKind === 'edit') return true
+  if (typeof toolKind === 'string' && toolKind !== '' && toolKind !== 'other') return false
+  return EDIT_TOOL_NAMES.has(toolNameLower)
+}
+
+function classifyReadToolCall(toolKind: unknown, toolNameLower: string): 'direct' | 'search' | null {
+  if (toolKind === 'read') return 'direct'
+  if (toolKind === 'search') return 'search'
+  if (DIRECT_READ_TOOL_NAMES.has(toolNameLower)) return 'direct'
+  if (SEARCH_READ_TOOL_NAMES.has(toolNameLower)) return 'search'
+  return null
+}
+
+function scopedCallId(agentPath: readonly string[], callId: string): string {
+  return agentPath.length === 0 ? callId : `${agentPath.join('/')}\0${callId}`
 }
 
 export class TurnFold {
@@ -99,7 +195,10 @@ export class TurnFold {
   private toolCount = 0
   private tools: Record<string, number> = {}
   private editCallIds = new Set<string>()
+  private readCallIds = new Map<string, 'direct' | 'search'>()
   private files = new Set<string>()
+  private readCounts = new Map<string, { count: number; firstOrder: number }>()
+  private readOrder = 0
   private content = false
   private end: TurnEvent | undefined
   private released = false
@@ -107,8 +206,105 @@ export class TurnFold {
   private lastSeq: number | undefined
   private lastReceivedAt: number | undefined
 
+  private recordEditPath(raw: unknown): void {
+    if (typeof raw !== 'string') return
+    const clean = raw.trim()
+    if (clean !== '' && clean.length <= 4_096 && this.files.size < 1_000) {
+      this.files.add(clean)
+    }
+  }
+
+  private recordReadPath(raw: unknown, mode: 'direct' | 'search'): void {
+    if (typeof raw !== 'string') return
+    const clean = raw.trim()
+    if (clean === '' || clean.length > 4_096) return
+    if (clean === '.' || clean === '..' || clean === '/' || clean === '\\') return
+    if (clean.endsWith('/') || clean.endsWith('\\')) return
+    if (NOISY_READ_PATH_RE.test(clean)) return
+    if (mode === 'search' && !looksLikeConcreteFilePath(clean)) return
+    const prev = this.readCounts.get(clean)
+    if (prev) {
+      prev.count++
+      return
+    }
+    if (this.readCounts.size >= 500) return
+    this.readCounts.set(clean, { count: 1, firstOrder: ++this.readOrder })
+  }
+
+  private captureToolFileSignals(e: TurnEvent): void {
+    const p = e.payload
+    if (e.kind === 'tool_call_started') {
+      const name = String(p['toolName'] ?? p['tool'] ?? 'tool').slice(0, 100)
+      const nameLower = name.toLowerCase()
+      const rawCallId = typeof p['callId'] === 'string' && p['callId'] !== '' ? p['callId'] : undefined
+      const callKey = rawCallId ? scopedCallId(e.agentPath, rawCallId) : undefined
+
+      if (isEditToolCall(p['toolKind'], nameLower)) {
+        if (callKey && this.editCallIds.size < 1_000) this.editCallIds.add(callKey)
+        if (Array.isArray(p['locations'])) {
+          for (const l of p['locations'] as { path?: unknown }[]) this.recordEditPath(l?.path)
+        }
+        for (const path of extractEditPathsFromToolInput(p['input'], nameLower)) {
+          this.recordEditPath(path)
+        }
+        return
+      }
+
+      const readMode = classifyReadToolCall(p['toolKind'], nameLower)
+      if (readMode) {
+        if (callKey && this.readCallIds.size < 1_000) this.readCallIds.set(callKey, readMode)
+        if (Array.isArray(p['locations'])) {
+          for (const l of p['locations'] as { path?: unknown }[]) this.recordReadPath(l?.path, readMode)
+        }
+        for (const path of extractReadPathsFromToolInput(p['input'])) {
+          this.recordReadPath(path, readMode)
+        }
+      }
+      return
+    }
+
+    if (e.kind === 'tool_call_input') {
+      const rawCallId = typeof p['callId'] === 'string' && p['callId'] !== '' ? p['callId'] : ''
+      if (!rawCallId) return
+      const callKey = scopedCallId(e.agentPath, rawCallId)
+      if (this.editCallIds.has(callKey)) {
+        const nameLower = String(p['toolName'] ?? p['tool'] ?? '').toLowerCase()
+        for (const path of extractEditPathsFromToolInput(p['input'], nameLower)) {
+          this.recordEditPath(path)
+        }
+      }
+      const readMode = this.readCallIds.get(callKey)
+      if (readMode) {
+        for (const path of extractReadPathsFromToolInput(p['input'])) {
+          this.recordReadPath(path, readMode)
+        }
+      }
+      return
+    }
+
+    if (e.kind === 'tool_call_ended') {
+      if (Array.isArray(p['diff'])) {
+        for (const d of p['diff'] as { path?: unknown }[]) this.recordEditPath(d?.path)
+      }
+      const rawCallId = typeof p['callId'] === 'string' && p['callId'] !== '' ? p['callId'] : ''
+      const readMode = rawCallId ? this.readCallIds.get(scopedCallId(e.agentPath, rawCallId)) : undefined
+      if (readMode && Array.isArray(p['locations'])) {
+        for (const l of p['locations'] as { path?: unknown }[]) this.recordReadPath(l?.path, readMode)
+      }
+      return
+    }
+
+    if (e.kind === 'doc_written') {
+      this.recordEditPath(p['path'])
+    }
+  }
+
   feed(e: TurnEvent): void {
-    if (e.agentPath.length > 0) return
+    // Nested sub-agent events never enter root text/tools/outcome/turnRef, but their file writes & hot reads ARE captured (v4 C2).
+    if (e.agentPath.length > 0) {
+      this.captureToolFileSignals(e)
+      return
+    }
     const p = e.payload
     this.firstSeq ??= e.seq
     this.lastSeq = e.seq
@@ -158,39 +354,21 @@ export class TurnFold {
         this.toolCount++
         const name = String(p['toolName'] ?? p['tool'] ?? 'tool').slice(0, 100)
         this.tools[name] = (this.tools[name] ?? 0) + 1
-        const callId = typeof p['callId'] === 'string' && p['callId'] !== '' ? p['callId'] : undefined
-        if (p['toolKind'] === 'edit') {
-          if (callId && this.editCallIds.size < 1_000) this.editCallIds.add(callId)
-          if (Array.isArray(p['locations'])) {
-            for (const l of p['locations'] as { path?: unknown }[]) if (typeof l?.path === 'string' && l.path.trim() !== '' && this.files.size < 1_000) this.files.add(l.path)
-          }
-          for (const path of extractEditPathsFromToolInput(p['input'])) {
-            if (this.files.size < 1_000) this.files.add(path)
-          }
-        }
+        this.captureToolFileSignals(e)
         break
       }
       case 'tool_call_input': {
-        const callId = typeof p['callId'] === 'string' ? p['callId'] : ''
-        if (callId && this.editCallIds.has(callId)) {
-          for (const path of extractEditPathsFromToolInput(p['input'])) {
-            if (this.files.size < 1_000) this.files.add(path)
-          }
-        }
+        this.captureToolFileSignals(e)
         break
       }
       case 'tool_call_ended': {
-        if (Array.isArray(p['diff'])) {
-          for (const d of p['diff'] as { path?: unknown }[]) {
-            if (typeof d?.path === 'string' && d.path.trim() !== '' && this.files.size < 1_000) this.files.add(d.path)
-          }
-        }
+        this.captureToolFileSignals(e)
         break
       }
       case 'doc_written': {
-        if (typeof p['path'] === 'string' && p['path'].trim() !== '' && this.files.size < 1_000) {
+        if (typeof p['path'] === 'string' && p['path'].trim() !== '') {
           this.content = true
-          this.files.add(p['path'])
+          this.recordEditPath(p['path'])
         }
         break
       }
@@ -228,6 +406,10 @@ export class TurnFold {
     }
     const v = reply?.text.value(maxReply)
     const paths = [...this.files]
+    const filesReadHot = [...this.readCounts.entries()]
+      .sort((a, b) => b[1].count - a[1].count || a[1].firstOrder - b[1].firstOrder)
+      .slice(0, MAX_FILES_READ_HOT)
+      .map(([p]) => p)
     return {
       queryText: this.query ?? this.queryFromTurnStarted ?? '',
       queryOrigin: this.origin,
@@ -239,6 +421,7 @@ export class TurnFold {
       outcomeDetail,
       toolsUsed: this.tools,
       files: { paths: paths.slice(0, 20), total: paths.length },
+      filesReadHot,
       hasContent: this.content,
       explicitTurn: typeof this.end?.payload['turn'] === 'number' ? (this.end.payload['turn'] as number) : undefined,
       turnRef: {

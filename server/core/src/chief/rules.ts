@@ -62,6 +62,8 @@ export interface Rule {
   /** Allow this rule to fire during quiet hours (enforced by the wake-policy/scheduler side). */
   quiet: boolean
   priority: number
+  /** Optional target bot agent id (`null` = Chief / Anywhere). */
+  targetAgentId: string | null
   lastFiredAt: number | null
   createdAt: number
   updatedAt: number
@@ -75,6 +77,7 @@ export interface RuleInput {
   action?: RuleAction
   quiet?: boolean
   priority?: number
+  targetAgentId?: string | null
 }
 
 export type RulePatch = Partial<RuleInput>
@@ -85,6 +88,7 @@ export interface CustomRuleAction {
   text: string
   priority: number
   dedupeKey: string
+  targetAgentId?: string | null
   payload: {
     ruleId: string
     ruleName: string
@@ -112,7 +116,7 @@ export interface DueSchedule {
   localTime: string
 }
 
-export interface PreviewOptions { timezone?: string; now?: number; lookbackMs?: number }
+export interface PreviewOptions { timezone?: string; now?: number; lookbackMs?: number; targetAgentId?: string | null }
 
 export interface WouldTrigger {
   triggerKind: 'doc_change' | 'event'
@@ -196,6 +200,7 @@ const BaseInput = z.object({
   enabled: z.boolean().optional(),
   quiet: z.boolean().optional(),
   priority: z.number().int().min(0).max(100).optional(),
+  targetAgentId: z.string().trim().min(1).max(120).nullable().optional(),
 })
 
 function validation(message: string, issues?: unknown): never {
@@ -354,6 +359,7 @@ interface NormalizedInput {
   enabled: boolean
   quiet: boolean
   priority: number
+  targetAgentId: string | null
 }
 
 function normalizeInput(input: RuleInput, defaultAnchorAt?: number): NormalizedInput {
@@ -366,6 +372,7 @@ function normalizeInput(input: RuleInput, defaultAnchorAt?: number): NormalizedI
     enabled: r.enabled ?? true,
     quiet: r.quiet ?? false,
     priority: r.priority ?? DEFAULT_PRIORITY,
+    targetAgentId: r.targetAgentId ?? null,
   }
 }
 
@@ -411,6 +418,9 @@ const rowTo = (r: Record<string, unknown>): Rule => {
     action: { kind: actionKind, ...(typeof rawAction.text === 'string' ? { text: rawAction.text } : {}) },
     quiet: Boolean(r['quiet']),
     priority: Number(r['priority']),
+    targetAgentId: r['target_agent_id'] === null || r['target_agent_id'] === undefined || String(r['target_agent_id']).trim() === ''
+      ? null
+      : String(r['target_agent_id']),
     lastFiredAt: r['last_fired_at'] === null || r['last_fired_at'] === undefined ? null : Number(r['last_fired_at']),
     createdAt: Number(r['created_at']),
     updatedAt: Number(r['updated_at']),
@@ -533,8 +543,12 @@ export class Rules {
   private readonly now: () => number
   constructor(db: Db, log: Log, now: () => number = Date.now) { this.db = db; this.log = log; this.now = now }
 
-  async list(): Promise<Rule[]> {
-    const r = await this.db.query(`SELECT * FROM proactive_rules ORDER BY created_at ASC, id ASC LIMIT 500`)
+  async list(opts?: { targetAgentId?: string | null }): Promise<Rule[]> {
+    const r = opts?.targetAgentId === undefined
+      ? await this.db.query(`SELECT * FROM proactive_rules ORDER BY created_at ASC, id ASC LIMIT 500`)
+      : opts.targetAgentId === null
+        ? await this.db.query(`SELECT * FROM proactive_rules WHERE target_agent_id IS NULL ORDER BY created_at ASC, id ASC LIMIT 500`)
+        : await this.db.query(`SELECT * FROM proactive_rules WHERE target_agent_id=$1 ORDER BY created_at ASC, id ASC LIMIT 500`, [opts.targetAgentId])
     return r.rows.map((row) => rowTo(row as Record<string, unknown>))
   }
 
@@ -564,9 +578,9 @@ export class Rules {
     }
     const id = newId('rule')
     const r = await this.db.query(
-      `INSERT INTO proactive_rules(id,enabled,name,trigger_kind,condition,action,quiet,priority,last_fired_at,created_at,updated_at)
-       VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,NULL,$9,$9) RETURNING *`,
-      [id, v.enabled, v.name, v.triggerKind, JSON.stringify(v.condition), JSON.stringify(v.action), v.quiet, v.priority, now])
+      `INSERT INTO proactive_rules(id,enabled,name,trigger_kind,condition,action,quiet,priority,target_agent_id,last_fired_at,created_at,updated_at)
+       VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,$9,NULL,$10,$10) RETURNING *`,
+      [id, v.enabled, v.name, v.triggerKind, JSON.stringify(v.condition), JSON.stringify(v.action), v.quiet, v.priority, v.targetAgentId, now])
     if (r.rows[0] === undefined) throw new ProtocolError('E_INTERNAL', 'rule insert returned no row')
     return rowTo(r.rows[0] as Record<string, unknown>)
   }
@@ -583,14 +597,15 @@ export class Rules {
       enabled: patch.enabled ?? cur.enabled,
       quiet: patch.quiet ?? cur.quiet,
       priority: patch.priority ?? cur.priority,
+      targetAgentId: patch.targetAgentId !== undefined ? patch.targetAgentId : cur.targetAgentId,
     } as RuleInput, now)
     if (v.triggerKind === 'schedule' && v.enabled && (!cur.enabled || cur.triggerKind !== 'schedule')) {
       await this.assertScheduleQuota(id)
     }
     const r = await this.db.query(
-      `UPDATE proactive_rules SET enabled=$1,name=$2,trigger_kind=$3,condition=$4::jsonb,action=$5::jsonb,quiet=$6,priority=$7,updated_at=$8
-       WHERE id=$9 RETURNING *`,
-      [v.enabled, v.name, v.triggerKind, JSON.stringify(v.condition), JSON.stringify(v.action), v.quiet, v.priority, now, id])
+      `UPDATE proactive_rules SET enabled=$1,name=$2,trigger_kind=$3,condition=$4::jsonb,action=$5::jsonb,quiet=$6,priority=$7,target_agent_id=$8,updated_at=$9
+       WHERE id=$10 RETURNING *`,
+      [v.enabled, v.name, v.triggerKind, JSON.stringify(v.condition), JSON.stringify(v.action), v.quiet, v.priority, v.targetAgentId, now, id])
     if (r.rows[0] === undefined) throw new ProtocolError('E_NOT_FOUND', 'rule not found')
     return rowTo(r.rows[0] as Record<string, unknown>)
   }
@@ -652,6 +667,7 @@ export class Rules {
       text: rule.action.text?.trim() || fallback,
       priority: rule.priority,
       dedupeKey: `rule:${rule.id}:${suffix}`,
+      ...(rule.targetAgentId ? { targetAgentId: rule.targetAgentId } : {}),
       payload: { ruleId: rule.id, ruleName: rule.name, triggerKind: rule.triggerKind, actionKind: rule.action.kind, quiet: rule.quiet, condition: rule.condition, at },
     }
   }
@@ -710,7 +726,7 @@ export class Rules {
     assertTimezone(timezone)
     const now = opts.now ?? this.now()
     if (id !== undefined) return [this.previewRule(await this.require(id), now, timezone, opts.lookbackMs)]
-    const rules = await this.list()
+    const rules = await this.list(opts.targetAgentId !== undefined ? { targetAgentId: opts.targetAgentId } : undefined)
     return rules.map((rule) => this.previewRule(rule, now, timezone, opts.lookbackMs))
   }
 

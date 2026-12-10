@@ -348,8 +348,30 @@ export const AcceptanceReplySchema = z
   .strict()
 export type AcceptanceReply = z.infer<typeof AcceptanceReplySchema>
 
+export const AcceptanceDiffFileStatSchema = looseObject({
+  path: z.string().min(1).max(1000),
+  added: z.number().int().min(0).optional(),
+  removed: z.number().int().min(0).optional(),
+})
+export type AcceptanceDiffFileStat = z.infer<typeof AcceptanceDiffFileStatSchema>
+
+export const AcceptanceDiffSnapshotSchema = looseObject({
+  filesChanged: z.number().int().min(0),
+  insertions: z.number().int().min(0).optional(),
+  deletions: z.number().int().min(0).optional(),
+  files: z.array(AcceptanceDiffFileStatSchema).max(100).optional(),
+  diffSummary: z.string().max(200_000).optional(),
+  testOutput: z.string().max(200_000).optional(),
+  attachmentId: Id.optional(),
+  capturedAt: EpochMs.optional(),
+})
+export type AcceptanceDiffSnapshot = z.infer<typeof AcceptanceDiffSnapshotSchema>
+
+export const AcceptanceLivenessStateSchema = z.enum(['ok', 'dispatch_error', 'stalled_silent'])
+export type AcceptanceLivenessState = z.infer<typeof AcceptanceLivenessStateSchema>
+
 export const AcceptanceStatus = z.enum(['pending', 'accepted', 'rejected'])
-export const AcceptanceTurnStateSchema = z.enum(['needs_user', 'waiting_agent', 'stale_no_reply'])
+export const AcceptanceTurnStateSchema = z.enum(['drafting', 'needs_user', 'waiting_agent', 'reworking', 'stale_no_reply'])
 export type AcceptanceTurnState = z.infer<typeof AcceptanceTurnStateSchema>
 export const AcceptanceSchema = looseObject({
   id: Id,
@@ -357,11 +379,22 @@ export const AcceptanceSchema = looseObject({
   blockerKind: BlockerKindSchema.optional(),
   proposalId: Id.optional(),
   taskId: Id.optional(),
+  parentTaskId: Id.optional(),
+  parentTaskTitle: z.string().max(500).optional(),
+  originSessionId: Id.optional(),
+  ticketIds: z.array(Id).max(50).optional(),
   status: AcceptanceStatus,
   turnState: AcceptanceTurnStateSchema.optional(),
   userRepliedAt: EpochMs.optional(),
   staleNotifiedAt: EpochMs.optional(),
   readAt: EpochMs.optional(),
+  draftFallbackAt: EpochMs.optional(),
+  userLockedAt: EpochMs.optional(),
+  reworkStartedAt: EpochMs.optional(),
+  reworkLastEventAt: EpochMs.optional(),
+  livenessState: AcceptanceLivenessStateSchema.optional(),
+  livenessDetail: z.string().max(1000).optional(),
+  livenessCheckedAt: EpochMs.optional(),
   title: z.string().max(500).optional(),
   context: z.string().max(8000).optional(),
   actionNeeded: z.string().max(4000).optional(),
@@ -371,7 +404,9 @@ export const AcceptanceSchema = looseObject({
   sensitiveInput: z.boolean().optional(),
   criteria: z.array(z.string().max(2000)).max(50).optional(),
   summary: z.string().max(20000).optional(),
+  noDeliverablesReason: z.string().max(1000).optional(),
   diff: z.json().optional(),
+  diffSnapshot: AcceptanceDiffSnapshotSchema.optional(),
   evidence: z.json().optional(),
   projectId: Id.optional(),
   projectName: z.string().max(200).optional(),

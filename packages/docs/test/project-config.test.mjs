@@ -102,3 +102,64 @@ test('validateProjectConfigDoc rejects invalid enum values via E_PROJ_CFG_VALUE'
   const v = validate(bad, { path: 'projects/broken/config' })
   assert.ok(v.some((i) => i.code === 'E_PROJ_CFG_VALUE'))
 })
+
+test('project-config supports 3-tier code_write_policy with project_code default and strict validation', () => {
+  const defaultRendered = renderProjectConfigDoc({
+    projectId: 'prj_pol_1',
+    name: 'PolicyDemo',
+    slug: 'policy-demo',
+    description: null,
+    status: 'active',
+    deviceId: 'dev_1',
+    rootPath: '/repo/policy',
+    defaultAgentId: null,
+    defaultModel: null,
+    defaultEffort: null,
+    defaultPermission: 'full',
+    defaultModeId: null,
+    autonomyMode: 'auto_low_risk',
+    routingHint: null,
+    docPath: 'projects/policy-demo',
+    updatedAt: '2026-12-10',
+  })
+  assert.ok(defaultRendered.includes('code_write_policy: project_code'))
+  assert.equal(parseProjectConfigDoc(defaultRendered)?.codeWritePolicy, 'project_code')
+  assert.deepEqual(validateProjectConfigDoc(defaultRendered), [])
+
+  for (const policy of ['vault_only', 'repo_markdown', 'project_code']) {
+    const rendered = renderProjectConfigDoc({
+      projectId: 'prj_pol_2',
+      name: 'PolicyDemo',
+      slug: 'policy-demo',
+      description: null,
+      status: 'active',
+      deviceId: 'dev_1',
+      rootPath: '/repo/policy',
+      defaultAgentId: null,
+      defaultModel: null,
+      defaultEffort: null,
+      defaultPermission: 'full',
+      defaultModeId: null,
+      autonomyMode: 'auto_low_risk',
+      codeWritePolicy: policy,
+      routingHint: null,
+      docPath: 'projects/policy-demo',
+      updatedAt: '2026-12-10',
+    })
+    assert.equal(parseProjectConfigDoc(rendered)?.codeWritePolicy, policy)
+    assert.deepEqual(validateProjectConfigDoc(rendered), [])
+  }
+
+  const invalid = [
+    '---',
+    'type: project-config',
+    'created: 2026-12-10',
+    'code_write_policy: yolo_write_everything',
+    '---',
+    '# Invalid Policy',
+  ].join('\n')
+  const errs = validateProjectConfigDoc(invalid)
+  assert.equal(errs.length, 1)
+  assert.equal(errs[0].code, 'E_PROJ_CFG_VALUE')
+  assert.equal(errs[0].params.key, 'code_write_policy')
+})

@@ -8,6 +8,8 @@ import type { EntryEvent } from '../digest/service.ts'
 import type { ChiefEvents } from './events.ts'
 import type { MessageLedger } from './ledger.ts'
 import { KeyedQueue } from '../util/sync.ts'
+import { isCollabFlagEnabled, recordCollabMetric } from './collab-flags.ts'
+import { extractDeclaredDeliverables } from '../projects/context-handoff.ts'
 const deliveries = new WeakMap<Hub, KeyedQueue>()
 
 interface Dispatch {
@@ -28,6 +30,10 @@ interface Dispatch {
   delivered_at: number | null
   suppressed_at: number | string | null
   suppressed_reason: string | null
+  stopped_by?: 'human' | 'bot' | 'system' | null
+  deliverables_json?: { declared?: string[]; otherCandidates?: string[] } | null
+  intent?: 'execute' | 'query' | 'sync' | null
+  fulfillment_nudged_at?: number | string | null
 }
 
 /** Identifies which requester initiated an active stop/archive so only their own pending receipts are suppressed. */
@@ -211,7 +217,8 @@ export async function suppressDispatchesForStop(
     const r = await hub.db.query(
       `UPDATE agent_dispatch_receipts
           SET suppressed_at = $3,
-              suppressed_reason = $4
+              suppressed_reason = $4,
+              stopped_by = COALESCE(stopped_by, 'bot')
         WHERE actor = $1 AND request_id = $2
           AND completed_at IS NULL AND suppressed_at IS NULL
         RETURNING request_id`,
@@ -291,18 +298,48 @@ export async function completeDispatches(hub: Hub, event: EntryEvent, feed: Chie
     const found = await hub.db.query(`SELECT 1 FROM session_events WHERE session_id=$1 AND seq >= $2 AND seq <= $3 AND kind='user_message' AND payload->>'inputId'=$4 LIMIT 1`,[event.sessionId,event.fromSeq??0,event.toSeq??Number.MAX_SAFE_INTEGER,row.input_id])
     if (!found.rowCount) continue
     await hub.db.tx(async (q) => {
-      const claim = await q.query<{ request_id: string; suppressed_at: number | string | null }>(
+      const humanStoppedConservative = event.outcome === 'stopped' && isCollabFlagEnabled('humanStopHardHalt')
+      const claim = await q.query<{ request_id: string; suppressed_at: number | string | null; stopped_by: string | null }>(
         `UPDATE agent_dispatch_receipts
             SET completed_turn = $3,
                 completed_at = $4,
                 completion = $5::jsonb,
+                stopped_by = CASE
+                  WHEN suppressed_at IS NULL AND $7::boolean AND stopped_by IS NULL THEN 'human'
+                  ELSE stopped_by
+                END,
                 delivered_at = CASE WHEN suppressed_at IS NOT NULL THEN COALESCE(delivered_at, $6) ELSE delivered_at END
           WHERE actor = $1 AND request_id = $2 AND completed_at IS NULL
-          RETURNING request_id, suppressed_at`,
-        [row.actor, row.request_id, event.turn, event.endedAt, JSON.stringify(event), Date.now()],
+          RETURNING request_id, suppressed_at, stopped_by`,
+        [row.actor, row.request_id, event.turn, event.endedAt, JSON.stringify(event), Date.now(), humanStoppedConservative],
       )
       if (!claim.rowCount) return
       const wasSuppressed = claim.rows[0]?.suppressed_at != null
+      const stoppedByHuman = !wasSuppressed && claim.rows[0]?.stopped_by === 'human'
+      if (stoppedByHuman) {
+        await q.query(
+          `UPDATE sessions SET last_human_stopped_at = GREATEST(COALESCE(last_human_stopped_at, 0), $2::bigint) WHERE id = $1`,
+          [row.session_id, event.endedAt],
+        )
+        const taskIdToPause = row.task_id ?? event.taskId ?? null
+        if (taskIdToPause) {
+          await q.query(
+            `UPDATE tasks
+                SET state = 'paused_by_human',
+                    human_stopped_at = GREATEST(COALESCE(human_stopped_at, 0), $2::bigint),
+                    updated_at = $2::bigint
+              WHERE id = $1 AND state NOT IN ('done', 'cancelled')`,
+            [taskIdToPause, event.endedAt],
+          )
+        }
+        await q.query(
+          `UPDATE human_lease_wait_queue
+              SET status = 'cancelled', updated_at = $3::bigint
+            WHERE status = 'waiting_human_lease'
+              AND (session_id = $1 OR ($2::text IS NOT NULL AND task_id = $2))`,
+          [row.session_id, taskIdToPause, event.endedAt],
+        )
+      }
       if (row.intent_id > 0) {
         await ledger.outcome(
           {
@@ -314,10 +351,20 @@ export async function completeDispatches(hub: Hub, event: EntryEvent, feed: Chie
             ...(row.from_session ? { fromSession: row.from_session } : {}),
             ...(row.task_id ? { taskId: row.task_id } : {}),
           },
-          wasSuppressed ? 'stopped' : 'answered',
+          wasSuppressed || stoppedByHuman ? 'stopped' : 'answered',
           row.intent_id,
-          wasSuppressed ? `suppressed (${event.outcome})` : receiptTextFor(event),
-          { turn: event.turn, outcome: event.outcome, input_id: row.input_id, ...(wasSuppressed ? { suppressed: true } : {}) },
+          wasSuppressed
+            ? `suppressed (${event.outcome})`
+            : stoppedByHuman
+              ? `[人工手动终止] ${receiptTextFor(event)}`.slice(0, 2_000)
+              : receiptTextFor(event),
+          {
+            turn: event.turn,
+            outcome: event.outcome,
+            input_id: row.input_id,
+            ...(wasSuppressed ? { suppressed: true } : {}),
+            ...(stoppedByHuman ? { stopped_by: 'human' } : {}),
+          },
           q,
         )
       }
@@ -359,17 +406,138 @@ export function describeFailure(e: Pick<EntryEvent, 'outcome' | 'outcomeDetail'>
 }
 
 const HTML_DELIVERABLE_EXT_RE = /\.html?$/i
-const IGNORED_DELIVERABLE_SEGMENT_RE = /(?:^|[\\/])(?:node_modules|\.git|dist|build|__pycache__|\.venv|test|tests|__tests__)(?:[\\/]|$)|(?:^|[\\/])html-sandbox\.html$/i
+const IGNORED_DELIVERABLE_SEGMENT_RE = /(?:^|[\\/])(?:node_modules|\.git|dist|build|coverage|__pycache__|\.venv|test|tests|__tests__)(?:[\\/]|$)|(?:^|[\\/])html-sandbox\.html$/i
 const INLINE_HTML_PATH_RE = /(?:file:\/\/(\/[^\s)"'`<>]+\.html?))|(?:^|[\s("'`(\[])((?:\/|~\/|[A-Za-z]:[\\/])[^\s)"'`<>|*?]+\.html?)(?=$|[\s)"'`.,;:!?\]])/gi
+const RECEIPT_CONCLUSION_RE =
+  /^(?:#{1,4}\s*(?:核心结论|最终结论|结论|总结|汇总|交付清单|交付物|产出文件|Summary|Conclusion|Key\s+Takeaways?|TL;?DR|Deliverables?|Final\s+Result)(?=$|\s|[:：(（])[^\n]*|(?:\*\*|【)?(?:核心结论|最终结论|结论|总结|交付清单|交付物|Summary|Conclusion|Deliverables?|TL;?DR)(?:\*\*|】)?\s*[:：][^\n]*)/i
+const DELIVERABLE_SECTION_RE =
+  /^(?:#{1,4}\s*(?:最终)?(?:交付清单|交付物|产出文件|产出物|最终产物|结果文件|Deliverables?|Final\s+Deliverables?|Artifacts?|Output\s+Files?)(?=$|\s|[:：(（])[^\n]*|(?:\*\*|【)?(?:最终)?(?:交付清单|交付物|产出文件|产出物|最终产物|结果文件|Deliverables?|Artifacts?)(?:\*\*|】)?\s*[:：][^\n]*)/i
+const PATH_TOKEN_RE = /(?:file:\/\/(\/[^\s)"'`<>]+))|`([^`\n]+\.[A-Za-z0-9]{1,8})`|(?:\[[^\]]*\]\(([^)\s]+\.[A-Za-z0-9]{1,8})\))|(?:^|[\s(（:：•\-*])((?:\/|~\/|\.\.?\/|[A-Za-z]:[\\/]|[A-Za-z0-9_.-]+\/)[A-Za-z0-9_.\-\u4e00-\u9fa5/\\]+\.[A-Za-z0-9]{1,8})(?=$|[\s)）.,，。;；:：!?！？])/gm
 
-/** Preserve both opening summary and closing deliverable references (e.g. "点开 index.html") when bounding receipt replies. */
-function boundReceiptReplySummary(text: string, maxChars = 1000): string {
+export const RECEIPT_SUMMARY_MAX_CHARS = 3_000
+
+/** Normalize a relative or absolute deliverable path against `cwd` cleanly. */
+export function normalizeDeliverablePath(raw: string, cwd?: string | null): string | undefined {
+  let clean = raw.trim().replace(/^file:\/\//i, '').replace(/[),.;:!?]+$/, '')
+  if (!clean || clean.length > 4_096 || clean.includes('\0') || /[\r\n]/.test(clean)) return undefined
+  if (/^https?:\/\//i.test(clean)) return undefined
+  try { clean = decodeURIComponent(clean) } catch { /* keep raw */ }
+  const isAbs = clean.startsWith('/') || clean.startsWith('~/') || clean.startsWith('~\\') || /^[A-Za-z]:[\\/]/.test(clean)
+  if (!isAbs) {
+    const base = cwd?.trim().replace(/[\\/]+$/, '')
+    if (!base) return undefined
+    const stripped = clean.replace(/^(?:\.\/)+/, '')
+    if (stripped.split(/[\\/]+/).includes('..')) return undefined
+    clean = `${base}/${stripped}`
+  }
+  if (clean.split(/[\\/]+/).includes('..')) return undefined
+  if (IGNORED_DELIVERABLE_SEGMENT_RE.test(clean)) return undefined
+  return clean
+}
+
+/**
+ * Parse execution-agent explicitly declared deliverable paths from the closing deliverable manifest
+ * section of a reply (normalized against `cwd`). Never guesses or blind-scans arbitrary files.
+ */
+export function extractDeclaredDeliverablesFromReply(
+  replyText: string | null | undefined,
+  cwd?: string | null,
+): string[] {
+  if (typeof replyText !== 'string' || replyText.trim() === '') return []
+  const lines = replyText.replace(/\r\n?/g, '\n').split('\n')
+  const manifestLines: string[] = []
+  let inSection = false
+  let sectionHeadingLevel = 0
+  let blankStreak = 0
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!
+    const trimmed = line.trim()
+    const headingMatch = /^(#{1,6})\s+/.exec(trimmed)
+    if (DELIVERABLE_SECTION_RE.test(trimmed)) {
+      inSection = true
+      sectionHeadingLevel = headingMatch ? headingMatch[1]!.length : 0
+      blankStreak = 0
+      manifestLines.push(trimmed)
+      continue
+    }
+    if (!inSection) continue
+    if (headingMatch && (sectionHeadingLevel === 0 || headingMatch[1]!.length <= sectionHeadingLevel)) {
+      inSection = false
+      continue
+    }
+    if (trimmed === '') {
+      blankStreak++
+      if (sectionHeadingLevel === 0 && blankStreak >= 2) inSection = false
+      continue
+    }
+    blankStreak = 0
+    manifestLines.push(trimmed)
+  }
+
+  const out: string[] = []
+  const seen = new Set<string>()
+  const pushNorm = (raw: string) => {
+    const norm = normalizeDeliverablePath(raw, cwd)
+    if (!norm || seen.has(norm)) return
+    if (!HTML_DELIVERABLE_EXT_RE.test(norm) && isSourceCodeFilePath(norm)) return
+    seen.add(norm)
+    out.push(norm)
+  }
+  for (const d of extractDeclaredDeliverables(replyText, cwd ?? undefined)) {
+    if (out.length >= 12) break
+    pushNorm(d.path)
+  }
+  const scan = (chunk: string) => {
+    PATH_TOKEN_RE.lastIndex = 0
+    let m: RegExpExecArray | null
+    while ((m = PATH_TOKEN_RE.exec(chunk)) !== null) {
+      const candidate = m[1] ?? m[2] ?? m[3] ?? m[4]
+      if (!candidate) continue
+      pushNorm(candidate)
+      if (out.length >= 12) break
+    }
+  }
+  if (manifestLines.length > 0) {
+    scan(manifestLines.join('\n'))
+  }
+  return out
+}
+
+/** Preserve opening context and closing conclusion/deliverables section when bounding receipt replies (3,000 chars). */
+export function boundReceiptReplySummary(text: string, maxChars = RECEIPT_SUMMARY_MAX_CHARS): string {
   if (text.length <= maxChars) return text
+  const normalized = text.replace(/\r\n?/g, '\n')
+  const lines = normalized.split('\n')
+  let conclIdx = -1
+  let fallbackDelivIdx = -1
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim()
+    if (!RECEIPT_CONCLUSION_RE.test(trimmed)) continue
+    if (DELIVERABLE_SECTION_RE.test(trimmed)) {
+      if (fallbackDelivIdx === -1) fallbackDelivIdx = i
+    } else if (conclIdx === -1) {
+      conclIdx = i
+    }
+  }
+  if (conclIdx === -1) conclIdx = fallbackDelivIdx
   const sep = '\n…\n'
+  if (conclIdx > 0) {
+    const conclText = lines.slice(conclIdx).join('\n').trim()
+    const beforeText = lines.slice(0, conclIdx).join('\n').trim()
+    if (conclText.length > 0 && beforeText.length > 0) {
+      const avail = Math.max(120, maxChars - sep.length)
+      const conclBudget = Math.min(conclText.length, Math.floor(avail * 0.65))
+      const headBudget = Math.max(80, avail - conclBudget)
+      const headPart = beforeText.slice(0, headBudget).trimEnd()
+      const conclPart = conclText.length <= conclBudget ? conclText : conclText.slice(conclText.length - conclBudget).trimStart()
+      const combined = `${headPart}${sep}${conclPart}`
+      if (combined.length <= maxChars) return combined
+    }
+  }
   const avail = maxChars - sep.length
-  const headLen = Math.floor(avail * 0.62)
+  const headLen = Math.floor(avail * 0.45)
   const tailLen = avail - headLen
-  return `${text.slice(0, headLen)}${sep}${text.slice(text.length - tailLen)}`
+  return `${normalized.slice(0, headLen)}${sep}${normalized.slice(normalized.length - tailLen)}`
 }
 
 /** Extract non-source deliverable paths and interactive `.html` deliverables produced or explicitly linked in a turn. */
@@ -458,6 +626,8 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
     let pendingCardTitle: string | undefined
     let pendingCardKind: string | undefined
     let pendingCardTurnState: string | undefined
+    let pendingCardOwnerAgentId: string | undefined
+    let ticketOwnerAgentId: string | undefined
     if (!isProposalDispatch && dispatchTool !== 'project_dispatch' && event.outcome === 'done') {
       const cardClauses: string[] = [`session_id = $1`]
       const cardParams: unknown[] = [event.sessionId]
@@ -474,9 +644,10 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
         title: string | null
         card_kind: string | null
         turn_state: string | null
+        owner_agent_id: string | null
         linked_todos: unknown
       }>(
-        `SELECT id, title, card_kind, turn_state, linked_todos
+        `SELECT id, title, card_kind, turn_state, owner_agent_id, linked_todos
            FROM acceptances
           WHERE status = 'pending'
             AND (${cardClauses.join(' OR ')})
@@ -489,6 +660,10 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
         if (pendingCard.title?.trim()) pendingCardTitle = pendingCard.title.trim().slice(0, 120)
         pendingCardKind = pendingCard.card_kind ?? 'acceptance'
         pendingCardTurnState = pendingCard.turn_state ?? 'needs_user'
+        if (pendingCard.owner_agent_id && pendingCard.owner_agent_id.trim() !== '') {
+          pendingCardOwnerAgentId = pendingCard.owner_agent_id.trim()
+          ticketOwnerAgentId = pendingCardOwnerAgentId
+        }
         if (!todoId && Array.isArray(pendingCard.linked_todos)) {
           const firstTodo = pendingCard.linked_todos.find(
             (t): t is { todoId: string } => Boolean(t && typeof t === 'object' && typeof (t as { todoId?: unknown }).todoId === 'string' && ((t as { todoId: string }).todoId.trim() !== '')),
@@ -497,13 +672,32 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
         }
       }
     }
+    if (!ticketOwnerAgentId && effectiveTaskId) {
+      const taskOwnerRow = (await hub.db.query<{ owner_agent_id: string | null }>(
+        `SELECT owner_agent_id FROM tasks WHERE id = $1 LIMIT 1`,
+        [effectiveTaskId],
+      )).rows[0]
+      if (taskOwnerRow?.owner_agent_id && taskOwnerRow.owner_agent_id.trim() !== '') {
+        ticketOwnerAgentId = taskOwnerRow.owner_agent_id.trim()
+      }
+    }
     if (!dispatchTool && !isProposalDispatch && row.project_id) {
-      const projBot = (await hub.db.query<{ bot_session_id: string | null }>(
-        `SELECT bot_session_id FROM projects WHERE id = $1 LIMIT 1`,
+      const projBot = (await hub.db.query<{ bot_session_id: string | null; bot_agent_id: string | null }>(
+        `SELECT bot_session_id, bot_agent_id FROM projects WHERE id = $1 LIMIT 1`,
         [row.project_id],
       )).rows[0]
       if (projBot?.bot_session_id === row.session_id) {
         dispatchTool = 'project_dispatch'
+      } else if (!ticketOwnerAgentId && row.reply_to === 'chief' && projBot?.bot_agent_id && row.from_session && projBot.bot_session_id === row.from_session) {
+        ticketOwnerAgentId = projBot.bot_agent_id
+      }
+    } else if (!ticketOwnerAgentId && row.reply_to === 'chief' && row.project_id && row.from_session && dispatchTool !== 'project_dispatch') {
+      const projBot = (await hub.db.query<{ bot_session_id: string | null; bot_agent_id: string | null }>(
+        `SELECT bot_session_id, bot_agent_id FROM projects WHERE id = $1 LIMIT 1`,
+        [row.project_id],
+      )).rows[0]
+      if (projBot?.bot_agent_id && projBot.bot_session_id === row.from_session) {
+        ticketOwnerAgentId = projBot.bot_agent_id
       }
     }
     if (row.from_session && await hub.store.getRow(row.from_session)) await hub.store.append(null,row.from_session,[{kind:'message',id:'receipt:'+row.request_id,role:'agent',agentId:row.agent_id,text,sessionId:row.from_session,agentPath:[],receivedAt:event.endedAt,source:{streamId:'dispatch-receipts',seq:row.intent_id},...(row.device_id?{executedOn:{deviceId:row.device_id,summary:`${row.agent_id}: ${outcomeLabel}`}}:{})}])
@@ -534,7 +728,7 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
       }
     }
     let suppressedDuplicateOfEscalation = false
-    if (row.reply_to === 'chief' && row.project_id !== null && row.dispatch_depth >= 1) {
+    if (dispatchTool === 'project_dispatch' && row.reply_to === 'chief' && row.project_id !== null && row.dispatch_depth >= 1) {
       const escHit = (await hub.db.query<{ id: number }>(
         `SELECT id FROM chief_wakes
           WHERE kind = 'project_escalation'
@@ -552,38 +746,75 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
     }
     let touchedPaths: string[] | undefined = Array.isArray(event.filesTouchedPaths) ? event.filesTouchedPaths : undefined
     let fullReplyText: string | null = null
+    let sessionCwd: string | null = null
     if (event.privacy === 'normal') {
-      const digestRow = (await hub.db.query<{ files_touched: { paths?: string[] } | null; reply_text: string | null }>(
-        `SELECT files_touched, reply_text FROM session_digest_entry WHERE session_id = $1 AND turn = $2 LIMIT 1`,
-        [event.sessionId, event.turn],
-      )).rows[0]
-      if ((!touchedPaths || touchedPaths.length === 0) && Array.isArray(digestRow?.files_touched?.paths)) {
-        touchedPaths = digestRow.files_touched.paths
+      const [digestRow, sessCwdRow] = await Promise.all([
+        hub.db.query<{ files_touched: { paths?: string[] } | null; reply_text: string | null }>(
+          `SELECT files_touched, reply_text FROM session_digest_entry WHERE session_id = $1 AND turn = $2 LIMIT 1`,
+          [event.sessionId, event.turn],
+        ),
+        hub.db.query<{ cwd: string | null }>(`SELECT cwd FROM sessions WHERE id = $1 LIMIT 1`, [event.sessionId]),
+      ])
+      const dRow = digestRow.rows[0]
+      if ((!touchedPaths || touchedPaths.length === 0) && Array.isArray(dRow?.files_touched?.paths)) {
+        touchedPaths = dRow.files_touched.paths
       }
-      fullReplyText = digestRow?.reply_text ?? null
+      fullReplyText = dRow?.reply_text ?? null
+      sessionCwd = sessCwdRow.rows[0]?.cwd ?? null
     }
     const { deliverableFiles, htmlDeliverables } = event.privacy === 'normal'
       ? extractTurnDeliverablePaths(touchedPaths, fullReplyText ?? text)
       : { deliverableFiles: [], htmlDeliverables: [] }
+    const declaredDeliverables = event.privacy === 'normal'
+      ? [...new Set([
+          ...extractDeclaredDeliverables(fullReplyText ?? text, sessionCwd).map((d) => d.path),
+          ...extractDeclaredDeliverablesFromReply(fullReplyText ?? text, sessionCwd),
+        ])].slice(0, 12)
+      : []
+    const declaredSet = new Set(declaredDeliverables)
+    const normalizedTouchedDeliverables = deliverableFiles
+      .map((p) => normalizeDeliverablePath(p, sessionCwd) ?? p)
+      .filter((p) => !declaredSet.has(p))
+    const otherNonSourceCandidates = [...new Set(normalizedTouchedDeliverables)].slice(0, 12)
+
+    if (declaredDeliverables.length > 0 || otherNonSourceCandidates.length > 0) {
+      await hub.db.query(
+        `UPDATE agent_dispatch_receipts
+            SET deliverables_json = $3::jsonb
+          WHERE actor = $1 AND request_id = $2`,
+        [row.actor, row.request_id, JSON.stringify({ declared: declaredDeliverables, otherCandidates: otherNonSourceCandidates })],
+      ).catch(() => undefined)
+    }
+
+    const stoppedByHuman = row.stopped_by === 'human' || (event.outcome === 'stopped' && row.suppressed_at == null && isCollabFlagEnabled('humanStopHardHalt'))
+    const receiptMaxChars = isCollabFlagEnabled('botCuratedDeliverables') ? RECEIPT_SUMMARY_MAX_CHARS : 1_000
+    const receiptSourceText = event.privacy === 'normal' && fullReplyText && fullReplyText.trim() !== '' && !fail
+      ? fullReplyText
+      : text
+
     feed.emit({
       kind:'turn_done',
       sessionId:event.sessionId,
       ...(row.device_id?{deviceId:row.device_id}:{}),
       ...(row.task_id?{taskId:row.task_id}:{}),
       summary:`Delivery ${row.request_id} completed (${event.outcome})`,
-      replySummary:boundReceiptReplySummary(text, 1000),
+      replySummary:boundReceiptReplySummary(receiptSourceText, receiptMaxChars),
       details:{
         requestId:row.request_id,
         intentId:row.intent_id,
         replyTo:row.reply_to,
         ...(dispatchTool?{dispatchTool}:{}),
+        ...(row.intent?{intent:row.intent}:{}),
+        ...(stoppedByHuman?{stoppedBy:'human'}:{}),
         ...(todoId?{todoId}:{}),
         ...(pendingCardId?{
           pendingCardId,
           ...(pendingCardTitle?{pendingCardTitle}:{}),
           ...(pendingCardKind?{pendingCardKind}:{}),
           ...(pendingCardTurnState?{pendingCardTurnState}:{}),
+          ...(pendingCardOwnerAgentId?{pendingCardOwnerAgentId}:{}),
         }:{}),
+        ...(ticketOwnerAgentId?{ticketOwnerAgentId}:{}),
         ...(isProposalDispatch?{isProposal:true}:{}),
         ...(row.from_session?{recipientSessionId:row.from_session}:{}),
         ...(row.project_id?{projectId:row.project_id}:{}),
@@ -593,12 +824,88 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
         outcome:event.outcome,
         ...(fail?{failureSource:fail.source,...(fail.failureClass?{failure:fail.failureClass}:{})}:{}),
         ...(event.filesTouched?{filesTouched:event.filesTouched}:{}),
+        ...(declaredDeliverables.length > 0 ? { declaredDeliverables } : {}),
+        ...(otherNonSourceCandidates.length > 0 ? { otherNonSourceCandidates } : {}),
         ...(deliverableFiles.length > 0 ? { deliverableFiles } : {}),
         ...(htmlDeliverables.length > 0 ? { htmlDeliverables } : {}),
         ...(suppressedDuplicateOfEscalation ? { suppressedDuplicateOfEscalation: true } : {}),
         receipt: !suppressedDuplicateOfEscalation,
       },
     })
+
+    // P1 Two-Hop Fulfillment Guard: if a Chief->ProjectBot `project_dispatch` had intent='execute' and
+    // the Project Bot completed its turn without producing a child dispatch, proposal, card, or escalation,
+    // inject at most ONE structured corrective nudge.
+    if (
+      dispatchTool === 'project_dispatch'
+      && row.intent === 'execute'
+      && event.outcome === 'done'
+      && !stoppedByHuman
+      && row.fulfillment_nudged_at == null
+      && row.project_id
+      && isCollabFlagEnabled('projectDispatchIntentGuard')
+    ) {
+      const since = Math.max(0, Number(row.created_at) - 1_000)
+      const [childDisp, childProp, childCard, childEsc] = await Promise.all([
+        hub.db.query<{ ok: number }>(
+          `SELECT 1 AS ok FROM agent_dispatch_receipts
+            WHERE project_id = $1 AND session_id <> $2 AND created_at >= $3 LIMIT 1`,
+          [row.project_id, row.session_id, since],
+        ),
+        hub.db.query<{ ok: number }>(
+          `SELECT 1 AS ok FROM proposals
+            WHERE target->>'projectId' = $1 AND created_at >= $2 LIMIT 1`,
+          [row.project_id, since],
+        ),
+        hub.db.query<{ ok: number }>(
+          `SELECT 1 AS ok FROM acceptances
+            WHERE project_id = $1 AND created_at >= $2 LIMIT 1`,
+          [row.project_id, since],
+        ),
+        hub.db.query<{ ok: number }>(
+          `SELECT 1 AS ok FROM chief_wakes
+            WHERE kind = 'project_escalation' AND payload->>'projectId' = $1 AND created_at >= $2 LIMIT 1`,
+          [row.project_id, since],
+        ),
+      ])
+      const fulfilled = Boolean(childDisp.rowCount || childProp.rowCount || childCard.rowCount || childEsc.rowCount)
+      if (!fulfilled) {
+        const nudgeNow = Date.now()
+        const claimedNudge = await hub.db.query<{ request_id: string }>(
+          `UPDATE agent_dispatch_receipts
+              SET fulfillment_nudged_at = $3
+            WHERE actor = $1 AND request_id = $2 AND fulfillment_nudged_at IS NULL
+            RETURNING request_id`,
+          [row.actor, row.request_id, nudgeNow],
+        )
+        if (claimedNudge.rowCount) {
+          await recordCollabMetric(hub.db, {
+            metric: 'unfulfilled_execute_ticket',
+            projectId: row.project_id,
+            taskId: row.task_id,
+            sessionId: row.session_id,
+            actor: row.agent_id,
+            meta: { requestId: row.request_id, intent: row.intent },
+            at: nudgeNow,
+          })
+          await hub.wakes?.enqueue({
+            kind: 'bot_notice',
+            priority: 82,
+            targetAgentId: row.agent_id,
+            dedupeKey: `intent_fulfill_nudge:${row.request_id}`,
+            text: `[执行意图履约纠正 · 仅提醒一次]\n刚才上游发来的 project_dispatch 任务（intent="execute"${row.task_id ? `，task="${row.task_id}"` : ''}）已完成回复，但系统未检测到任何子执行派单（agent_send / todo_launch）、审批提案（proposal_create）、验收/阻塞卡（review_request / inbox_request）或上抛（project_escalate）。\n请立刻将任务实际派发给项目执行 Agent 落地，或若缺信息/被阻塞则通过 inbox_request / project_escalate 明确说明；若确属纯查询无需执行请直接说明并结束本轮。`,
+            payload: {
+              source: 'intent_fulfillment_guard',
+              projectId: row.project_id,
+              taskId: row.task_id,
+              requestId: row.request_id,
+              intent: 'execute',
+            },
+          }).catch(() => undefined)
+        }
+      }
+    }
+
     await hub.db.query(`UPDATE agent_dispatch_receipts SET delivered_at=$3 WHERE actor=$1 AND request_id=$2 AND delivered_at IS NULL`,[row.actor,row.request_id,Date.now()]); n++
   }
   return n

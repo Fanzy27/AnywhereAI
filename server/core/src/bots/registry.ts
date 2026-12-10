@@ -62,7 +62,14 @@ import type { DocWriter } from '../docs/paths.ts'
 import { SecretVault } from '../sources/secrets.ts'
 import { MONITOR_BOT_NAME, MONITOR_BOT_TOOLS } from '../extract/worker.ts'
 import { REPORTER_BOT_NAME, REPORTER_BOT_TOOLS } from '../reports/runner.ts'
-import { evaluateCapabilityParity, resolveAcpDialectId, resolveExecutorCapabilities, resolveExecutorEngine } from './capabilities.ts'
+import {
+  evaluateCapabilityParity,
+  filterAdaptivePlatformTools,
+  resolveAcpDialectId,
+  resolveExecutorCapabilities,
+  resolveExecutorEngine,
+  sanitizeProbedNativeTools,
+} from './capabilities.ts'
 import type { BotOrgSnapshot } from './org.ts'
 
 export interface DecryptedBotExecutorAuth {
@@ -492,6 +499,7 @@ export class BotRegistryService {
     const declared = resolveExecutorCapabilities({
       executionMode: defaultMode,
       executorKind: 'dsh-builtin',
+      botKind: 'chief',
       hasLocalVaultMirror: Boolean(this.cfg.AA_VAULT),
     })
     const parity = evaluateCapabilityParity({
@@ -499,7 +507,7 @@ export class BotRegistryService {
       executionMode: defaultMode,
       executorKind: 'dsh-builtin',
       declared,
-      allowedTools: perm.allowedTools,
+      allowedTools: filterAdaptivePlatformTools(perm.allowedTools, declared),
       vaultWriteScope: perm.vaultWriteScope,
       now: this.now(),
     })
@@ -571,6 +579,12 @@ export class BotRegistryService {
     return records
   }
 
+  /** Fast lookup of soft-deleted Bot IDs so stale `node_hello` frames never resurrect or expose deleted Bots. */
+  async listDeletedBotIds(): Promise<Set<string>> {
+    const rows = (await this.db.query<{ id: string }>(`SELECT id FROM bots WHERE status = 'deleted'`)).rows
+    return new Set(rows.map((r) => r.id))
+  }
+
   /** Recompute & persist capability parity after external connector configuration, verification, or revocation. */
   async refreshExternalCapabilityState(
     botId: string,
@@ -581,18 +595,17 @@ export class BotRegistryService {
     const declared = resolveExecutorCapabilities({
       executionMode: bot.executionMode,
       executorKind: bot.executorKind,
+      botKind: bot.kind,
       targetAgentId: bot.hostAgentId ?? bot.id,
-      overrides: {
-        ...(bot.declaredCapabilities ?? {}),
-        ...overrides,
-      },
+      persistedCapabilities: bot.declaredCapabilities,
+      overrides,
     })
     const parity = evaluateCapabilityParity({
       botKind: bot.kind,
       executionMode: bot.executionMode,
       executorKind: bot.executorKind,
       declared,
-      allowedTools: bot.permissionProfile.allowedTools,
+      allowedTools: filterAdaptivePlatformTools(bot.permissionProfile.allowedTools, declared),
       vaultWriteScope: bot.permissionProfile.vaultWriteScope,
       now: this.now(),
     })
@@ -617,6 +630,66 @@ export class BotRegistryService {
       at: now,
     })
     return this.getBot(botId)
+  }
+
+  /**
+   * Persist dynamically probed native executor tools observed at runtime (from `injectionAck.probedNativeTools`
+   * or live adapter introspection) into `bots.declared_capabilities` without clobbering explicit overrides.
+   * Returns `true` iff newly discovered native tools updated the persisted record.
+   */
+  async recordProbedNativeTools(botId: string, probedNativeTools: readonly string[]): Promise<boolean> {
+    const incoming = sanitizeProbedNativeTools(probedNativeTools)
+    if (incoming.length === 0) return false
+    const bot = await this.getBot(botId)
+    if (!bot || bot.status === 'deleted') return false
+    const existingProbed = sanitizeProbedNativeTools(bot.declaredCapabilities?.probedNativeTools)
+    const merged = sanitizeProbedNativeTools([...existingProbed, ...incoming])
+    if (merged.length === existingProbed.length && merged.every((t, idx) => t === existingProbed[idx])) {
+      return false
+    }
+    let agentDecl: AgentDecl | undefined
+    let deviceCaps: readonly string[] | undefined
+    let deviceTransport: string | undefined
+    if (bot.hostDeviceId) {
+      const dev = await this.hub.auth.getDevice(bot.hostDeviceId)
+      const hello = dev?.node_hello as NodeHello | null | undefined
+      agentDecl = hello?.agents?.find((a) => a.id === (bot.hostAgentId ?? bot.id))
+      const metaObj = hello?.meta as Record<string, unknown> | undefined
+      const rawCaps = metaObj?.['capabilities']
+      deviceCaps = Array.isArray(rawCaps) ? rawCaps.filter((x): x is string => typeof x === 'string') : undefined
+      if (typeof metaObj?.['transport'] === 'string') deviceTransport = metaObj['transport']
+    }
+    const declared = resolveExecutorCapabilities({
+      executionMode: bot.executionMode,
+      executorKind: bot.executorKind,
+      botKind: bot.kind,
+      agentDecl,
+      targetAgentId: bot.hostAgentId ?? bot.id,
+      deviceCapabilities: deviceCaps,
+      deviceTransport,
+      hasLocalVaultMirror: bot.executionMode === 'server' ? Boolean(this.cfg.AA_VAULT) : undefined,
+      persistedCapabilities: bot.declaredCapabilities,
+      probedNativeTools: merged,
+    })
+    const now = this.now()
+    await this.db.query(
+      `UPDATE bots
+          SET declared_capabilities = $2::jsonb,
+              version = version + 1,
+              updated_at = $3
+        WHERE id = $1`,
+      [botId, JSON.stringify(declared), now],
+    )
+    this.hub.fanout.publishGlobal({
+      type: 'bot_registry_updated',
+      botId,
+      executionMode: bot.executionMode,
+      executorKind: bot.executorKind,
+      ...(bot.executorEngine ? { executorEngine: bot.executorEngine } : {}),
+      hostDeviceId: bot.hostDeviceId ?? null,
+      at: now,
+    })
+    return true
   }
 
   /**
@@ -662,15 +735,22 @@ export class BotRegistryService {
       if (typeof metaObj?.['transport'] === 'string') deviceTransport = metaObj['transport']
     }
 
+    const sameExecutor = Boolean(
+      existing
+      && existing.executorKind === executorKind
+      && (existing.hostAgentId ?? null) === (hostAgentId ?? null),
+    )
     const declared = resolveExecutorCapabilities({
       executionMode,
       executorKind,
+      botKind: input.kind,
       agentDecl,
       targetAgentId: hostAgentId,
       deviceCapabilities: deviceCaps,
       deviceTransport,
       hasLocalVaultMirror: executionMode === 'server' ? Boolean(this.cfg.AA_VAULT) : undefined,
-      overrides: input.declaredCapabilities ?? existing?.declaredCapabilities,
+      persistedCapabilities: sameExecutor ? existing?.declaredCapabilities : undefined,
+      overrides: input.declaredCapabilities,
     })
     const executorEngine = input.executorEngine ?? declared.executorEngine ?? resolveExecutorEngine({ executorKind, agentDecl, targetAgentId: hostAgentId })
     const parity = evaluateCapabilityParity({
@@ -678,7 +758,7 @@ export class BotRegistryService {
       executionMode,
       executorKind,
       declared,
-      allowedTools: perm.allowedTools,
+      allowedTools: filterAdaptivePlatformTools(perm.allowedTools, declared),
       vaultWriteScope: perm.vaultWriteScope,
       now: this.now(),
     })
@@ -918,6 +998,11 @@ export class BotRegistryService {
         `UPDATE bots SET status = 'deleted', deleted_at = $2, updated_at = $2, version = version + 1 WHERE id = $1`,
         [id, t],
       )
+    })
+    this.hub.fanout.publishGlobal({
+      type: 'bot_registry_updated',
+      botId: id,
+      at: t,
     })
   }
 
@@ -1428,6 +1513,7 @@ export class BotRegistryService {
         const declared = resolveExecutorCapabilities({
           executionMode: mode,
           executorKind: 'dsh-builtin',
+          botKind: bot.kind,
           agentDecl: dshAgent,
           targetAgentId,
           deviceCapabilities: caps,
@@ -1438,7 +1524,7 @@ export class BotRegistryService {
           executionMode: mode,
           executorKind: 'dsh-builtin',
           declared,
-          allowedTools: bot.permissionProfile.allowedTools,
+          allowedTools: filterAdaptivePlatformTools(bot.permissionProfile.allowedTools, declared),
           vaultWriteScope: bot.permissionProfile.vaultWriteScope,
           now: this.now(),
         })
@@ -1480,6 +1566,7 @@ export class BotRegistryService {
         const declared = resolveExecutorCapabilities({
           executionMode: mode,
           executorKind: execKind,
+          botKind: bot.kind,
           agentDecl: ag,
           targetAgentId: ag.id,
           deviceCapabilities: caps,
@@ -1493,7 +1580,7 @@ export class BotRegistryService {
           executorKind: execKind,
           declared,
           ...(dialectId ? { dialectId } : {}),
-          allowedTools: bot.permissionProfile.allowedTools,
+          allowedTools: filterAdaptivePlatformTools(bot.permissionProfile.allowedTools, declared),
           vaultWriteScope: bot.permissionProfile.vaultWriteScope,
           now: this.now(),
         })
@@ -1531,6 +1618,7 @@ export class BotRegistryService {
         const declared = resolveExecutorCapabilities({
           executionMode: 'local',
           executorKind: 'local-cli',
+          botKind: bot.kind,
           targetAgentId: engine,
           overrides: {
             executorEngine: engine,
@@ -1547,7 +1635,7 @@ export class BotRegistryService {
           executionMode: 'local',
           executorKind: 'local-cli',
           declared,
-          allowedTools: bot.permissionProfile.allowedTools,
+          allowedTools: filterAdaptivePlatformTools(bot.permissionProfile.allowedTools, declared),
           vaultWriteScope: bot.permissionProfile.vaultWriteScope,
           now: this.now(),
         })
@@ -1586,6 +1674,7 @@ export class BotRegistryService {
     const extDeclared = resolveExecutorCapabilities({
       executionMode: 'server',
       executorKind: 'external-mcp',
+      botKind: bot.kind,
       targetAgentId: bot.id,
       overrides: {
         executorEngine: 'external',
@@ -1606,7 +1695,7 @@ export class BotRegistryService {
       executionMode: 'server',
       executorKind: 'external-mcp',
       declared: extDeclared,
-      allowedTools: bot.permissionProfile.allowedTools,
+      allowedTools: filterAdaptivePlatformTools(bot.permissionProfile.allowedTools, extDeclared),
       vaultWriteScope: bot.permissionProfile.vaultWriteScope,
       now: this.now(),
     })

@@ -225,11 +225,13 @@ export class ChiefService {
         const ch = suppressedTurn
           ? undefined
           : await this.tasks.onSessionTurn(e.sessionId, e.outcome, !priv && e.replySummary ? e.replySummary : undefined, { turn: e.turn })
-        if (ch) this.events.emit({ kind: ch.task.state === 'failed' ? 'task_failed' : 'task_review', sessionId: e.sessionId, taskId: ch.task.id, summary: `task ${ch.task.id} "${ch.task.title}" -> ${ch.task.state}`.slice(0, 1_000), ...(!priv && e.replySummary ? { replySummary: e.replySummary } : {}), details: { taskId: ch.task.id, origin: ch.task.origin } })
+        if (ch && ch.task.state !== 'paused_by_human') {
+          this.events.emit({ kind: ch.task.state === 'failed' ? 'task_failed' : 'task_review', sessionId: e.sessionId, taskId: ch.task.id, summary: `task ${ch.task.id} "${ch.task.title}" -> ${ch.task.state}`.slice(0, 1_000), ...(!priv && e.replySummary ? { replySummary: e.replySummary } : {}), details: { taskId: ch.task.id, origin: ch.task.origin } })
+        }
         if (!matchedReceipt) {
           await reportUserTurnToSupervisor(this.hub, e, this.wakes, {
             matchedDispatchReceipt: matchedReceipt,
-            chiefTaskNotified: Boolean(ch && ch.task.origin === 'chief'),
+            chiefTaskNotified: Boolean(ch && ch.task.state !== 'paused_by_human' && ch.task.origin === 'chief'),
           })
         }
       } catch (err) { this.log.error({ err: (err as Error).message }, 'chief onEntry failed') }

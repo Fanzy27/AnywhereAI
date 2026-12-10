@@ -107,14 +107,17 @@ test('Refined Hub MCP surface: exact per-role tool counts, zero removed tools, C
     assert.equal(subTodoDenied.ok, false)
     assert.equal(subTodoDenied.code, 'E_FORBIDDEN')
 
-    // 4. Monitor (11) & Reporter (13) & Project Bot (18) tool sets match protocol/runner constants
+    // 4. Monitor (11) & Reporter (13) & Project Bot (21) tool sets match protocol/runner constants
     assert.equal(MONITOR_BOT_TOOLS.length, 11)
     assert.equal(REPORTER_BOT_TOOLS.length, 13)
-    assert.equal(PROJECT_BOT_TOOLS.length, 18)
+    assert.equal(PROJECT_BOT_TOOLS.length, 21)
     assert.equal((MONITOR_BOT_TOOLS as readonly string[]).includes('todo_add'), false)
     assert.equal((REPORTER_BOT_TOOLS as readonly string[]).includes('todo_add'), false)
     assert.equal((PROJECT_BOT_TOOLS as readonly string[]).includes('todo_add'), true)
     assert.equal((PROJECT_BOT_TOOLS as readonly string[]).includes('task_cancel'), true)
+    assert.equal((PROJECT_BOT_TOOLS as readonly string[]).includes('reminder'), true)
+    assert.equal((PROJECT_BOT_TOOLS as readonly string[]).includes('schedule'), true)
+    assert.equal((PROJECT_BOT_TOOLS as readonly string[]).includes('watcher'), true)
 
     // 5. Reporter calling `chief_board` NEVER marks Chief's unread notices read; Chief calling `chief_board` DOES
     const repProv = await env.http('POST', '/api/v1/chief/reporter-bot', { body: { agentId: 'bot_rep_refined' } })

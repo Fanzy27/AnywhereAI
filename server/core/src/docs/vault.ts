@@ -8,12 +8,12 @@ import { resolve,join,dirname,relative,isAbsolute,sep } from 'node:path'
 import { createHash,randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { isBuiltinMonitorBotName, isBuiltinReporterBotName, ProtocolError } from '@anywhereai/protocol'
-import { isGuidePath,guideHash,merge3,isHtmlDocPath,isImageAssetPath,projectConfigDocPath,projectDirOf,vaultDiskPathOf } from '@anywhereai/docs'
+import { isGuidePath,guideHash,merge3,isHtmlDocPath,projectConfigDocPath,projectDirOf,vaultDiskPathOf } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { SessionStore } from '../store/sessions.ts'
 import { commit,registerDocMirror,type DocDeps } from './commit.ts'
-import { assetResolutionCandidates,DOC_ASSET_MAX_BYTES,registerAssetMirror,type AssetMirrorEvent,type DocAssetStore } from './assets.ts'
+import { assetResolutionCandidates,DOC_ASSET_MAX_BYTES,isVaultAssetPath,registerAssetMirror,type AssetMirrorEvent,type DocAssetStore } from './assets.ts'
 import { createFolder, isValidFolderPath, listFolders, registerFolderMirror } from './folders.ts'
 import { AGENT_VISIBLE_DOC_SQL, getDoc } from './query.ts'
 import { readRevisionBody } from './history.ts'
@@ -297,7 +297,7 @@ export class MarkdownVault {
   async tryIngestAsset(rawTarget:string,fromDoc?:string):Promise<string|null>{
     if(!this.assetStore||this.closing)return null
     for(const cand of assetResolutionCandidates(rawTarget,fromDoc)){
-      if(!isImageAssetPath(cand))continue
+      if(!isVaultAssetPath(cand))continue
       const segs=cand.split('/')
       if(segs[0]?.toLowerCase()==='system'||isSealedPath(cand))continue
       const file=this.assetFile(cand)
@@ -824,7 +824,7 @@ export class MarkdownVault {
               if(!DocPath.safeParse(path).success||isSealedPath(path))continue
               presentDocs.add(path)
               docTasks.push({path,file})
-            }else if(ent.isFile()&&this.assetStore&&isImageAssetPath(ent.name)){
+            }else if(ent.isFile()&&this.assetStore&&isVaultAssetPath(ent.name)){
               const rel=relative(this.root,file).split(sep).join('/')
               if(!DocPath.safeParse(rel).success||rel.toLowerCase().startsWith('system/')||isSealedPath(rel))continue
               diskAssets.set(rel,file)

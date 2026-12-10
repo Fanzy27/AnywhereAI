@@ -710,7 +710,7 @@ export async function buildPostRebindHandoffSnapshot(
   }
 }
 
-/** Build the silent takeover wake prompt delivered to the incoming executor when `notifyNewExecutor=true`. */
+/** Build the takeover wake prompt delivered to the incoming executor when `notifyNewExecutor=true`. */
 export function buildExecutorTakeoverWakeText(input: {
   botName: string
   fromLabel: string
@@ -724,8 +724,8 @@ export function buildExecutorTakeoverWakeText(input: {
     `[执行器切换接管通知 · switchId=${input.switchId}]`,
     `你已正式接任「${input.botName}」的执行器（由 ${input.fromLabel} 切换至 ${input.toLabel}）${input.reason ? `，原因：${input.reason}` : ''}。`,
     input.handoffDocPath
-      ? `请阅读交接文档 [[${input.handoffDocPath}]]（可通过 \`doc_read\` 读取）以及长期记忆 [[${input.memoryPath}]]，掌握当前进行中的事项、未结收件箱卡片和用户约定。`
-      : `请阅读长期记忆 [[${input.memoryPath}]] 并吸收上方的切换交接快照，掌握当前进行中的事项与未结卡片。`,
-    '若当前没有需要立刻打扰用户的紧急阻塞，完成内部交接吸收后请仅输出 `[NO_REPLY]` 结束本轮（静默接管，勿向用户刷屏寒暄）。',
+      ? `请先调用 \`anywhere-memory\` 的 \`doc_read\` 阅读交接文档 \`${input.handoffDocPath}\`（[[${input.handoffDocPath}]]），并调用 \`memory_read\` 确认长期记忆（[[${input.memoryPath}]]），掌握前任交接内容、进行中的事项、未结收件箱卡片和用户约定。`
+      : `请先调用 \`anywhere-memory\` 的 \`memory_read\` 阅读长期记忆（[[${input.memoryPath}]]）并吸收上方的切换交接快照，掌握当前进行中的事项与未结卡片。`,
+    '完成阅读吸收后，请用 2~4 句简明扼要的话直接向用户确认已完成交接（说明当前执行器身份、是否已读交接文档、当前进行中事项/未结卡片概况，或说明暂无待处理事项），不要输出 `[NO_REPLY]`，也不要长篇寒暄或调用派单/发卡工具。',
   ].join('\n')
 }

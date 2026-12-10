@@ -51,10 +51,29 @@ export const ChiefEventSchema = looseObject({
   taskId: Id.optional(),
   summary: z.string().max(1_000),
   /** `turn_done`: the digest `reply_summary` of the finished turn (saves a tool call). */
-  replySummary: z.string().max(2_000).optional(),
+  replySummary: z.string().max(4_000).optional(),
   details: JsonObject.optional(),
 })
 export type ChiefEvent = z.infer<typeof ChiefEventSchema>
+
+/** 6 baseline collaboration metrics tracked from P0 onward (v4 §3). */
+export const CollabMetricNameSchema = z.enum([
+  'duplicate_card_attempt',
+  'unfulfilled_execute_ticket',
+  'progress_placeholder_reply',
+  'post_human_stop_redispatch_blocked',
+  'human_session_intrusion_blocked',
+  'deliverable_attachment_outcome',
+])
+export type CollabMetricName = z.infer<typeof CollabMetricNameSchema>
+
+/** 3-tier write policy for Project Bot / manager sessions (`project_code` default; opt-in tightening to `repo_markdown` or `vault_only`). */
+export const CodeWritePolicySchema = z.enum(['vault_only', 'repo_markdown', 'project_code'])
+export type CodeWritePolicy = z.infer<typeof CodeWritePolicySchema>
+
+/** Human presence mode on a session: observing does NOT hold a write lease; active holds a 5-min sliding lease. */
+export const HumanPresenceModeSchema = z.enum(['observer', 'active'])
+export type HumanPresenceMode = z.infer<typeof HumanPresenceModeSchema>
 
 /** Structured tool error (`{ok:false, code, message, retryable, hint?}`; super-agent-tools §4). */
 export const AgentToolErrorSchema = looseObject({

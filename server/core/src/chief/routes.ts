@@ -78,6 +78,9 @@ const DigestGatewaySyncBody = z.object({
   primaryModel: z.string().max(200).optional(),
   models: z.array(z.string().max(200)).max(128).optional(),
 }).strict()
+const ChiefModelCapabilityBody = z.object({
+  input: z.array(z.enum(['text', 'image'])).min(1).max(2).optional(),
+}).strict()
 const ChiefModelConfigBody = z.object({
   protocol: z.enum(['openai', 'anthropic']),
   wireApi: z.enum(['anthropic-messages', 'openai-responses', 'openai-completions']).optional(),
@@ -85,6 +88,9 @@ const ChiefModelConfigBody = z.object({
   apiKey: z.string().max(1000).optional(),
   primaryModel: z.string().min(1).max(200),
   models: z.array(z.string().max(200)).max(64).optional(),
+  modelCapabilities: z.record(z.string().min(1).max(200), ChiefModelCapabilityBody)
+    .refine((v) => Object.keys(v).length <= 64, { message: 'too many model capability entries' })
+    .optional(),
 }).strict()
 const ChiefModelListBody = z.object({
   protocol: z.enum(['openai', 'anthropic']),
@@ -239,6 +245,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       wireApi: updated.wireApi,
       primaryModel: updated.primaryModel,
       modelsCount: updated.models.length,
+      modelCapabilitiesCount: Object.keys(updated.modelCapabilities).length,
     })
     return updated
   })
@@ -694,6 +701,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
         bot_session_id: string | null
         routing_hint: string
         autonomy_mode: string
+        code_write_policy: 'vault_only' | 'repo_markdown' | 'project_code' | null
         default_agent_id: string | null
         default_permission: 'read' | 'write' | 'full'
         default_mode_id: string | null
@@ -706,7 +714,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       }>(
         `SELECT p.id, p.name, p.slug, p.description, p.status, p.device_id, d.name AS device_name,
                 p.root_path, p.doc_path, p.bot_agent_id, p.bot_device_id, p.bot_session_id,
-                p.routing_hint, p.autonomy_mode, p.default_agent_id, p.default_permission,
+                p.routing_hint, p.autonomy_mode, p.code_write_policy, p.default_agent_id, p.default_permission,
                 p.default_mode_id, p.default_model, p.default_effort, p.updated_at,
                 d.node_hello AS device_node_hello,
                 bs.title AS bot_session_title, bd.node_hello AS bot_node_hello
@@ -742,6 +750,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
           botSessionId: r.bot_session_id,
           routingHint: r.routing_hint,
           autonomyMode: r.autonomy_mode,
+          codeWritePolicy: r.code_write_policy ?? 'project_code',
           defaultAgentId: r.default_agent_id,
           defaultAgentName,
           defaultPermission: r.default_permission,

@@ -289,7 +289,7 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.deepEqual([...listed].sort(), [...PROJECT_BOT_TOOLS].sort())
 
       // Calling non-whitelisted existing tools as Project Bot returns E_FORBIDDEN; removed tools return E_UNSUPPORTED_METHOD
-      for (const forbiddenTool of ['chief_board', 'project_dispatch', 'session_archive', 'sources_list', 'reminder', 'pack', 'candidate_resolve']) {
+      for (const forbiddenTool of ['chief_board', 'project_dispatch', 'session_archive', 'sources_list', 'custom_source', 'pack', 'candidate_resolve']) {
         const out = await mcpCall(env, botToken, forbiddenTool, {})
         assert.equal(out.ok, false, forbiddenTool)
         assert.equal(out.code, 'E_FORBIDDEN', `${forbiddenTool} expected E_FORBIDDEN, got ${JSON.stringify(out)}`)
@@ -351,7 +351,9 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal((await mcpCall(env, botToken, 'agent_send', { session: 'ses_p2_other', message: 'hi', request_id: 'r_cross_1' })).code, 'E_FORBIDDEN')
       assert.equal((await mcpCall(env, botToken, 'agent_send', { session: 'ses_standalone', message: 'hi', request_id: 'r_cross_2' })).code, 'E_FORBIDDEN')
       assert.equal((await mcpCall(env, botToken, 'agent_send', { agent: 'claude', cwd: '/Users/alice/work/alpha2', message: 'hi', request_id: 'r_cross_3' })).code, 'E_FORBIDDEN')
-      assert.equal((await mcpCall(env, botToken, 'agent_send', { session: 'ses_p1_user', message: 'hi', reply_to: 'chief', request_id: 'r_reply_chief' })).code, 'E_FORBIDDEN')
+      // Project Bot may explicitly pass reply_to="chief" on an in-project session (default remains "bot")
+      const replyChiefRes = await mcpCall(env, botToken, 'agent_send', { session: 'ses_p1_user', message: 'hi', reply_to: 'chief', request_id: 'r_reply_chief' })
+      assert.equal(replyChiefRes.ok, true, `Project Bot reply_to="chief" should succeed: ${JSON.stringify(replyChiefRes)}`)
 
       // agent_stop on user-started session -> confirmation card (not immediate stop)
       const stopUser = await mcpCall(env, botToken, 'agent_stop', { session: 'ses_p1_user', reason: 'stuck', request_id: 'stop_u1' })

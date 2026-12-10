@@ -14,6 +14,7 @@ import {
   type PermissionTier,
   type ProjectBoard,
   type ProjectBotAction,
+  type ProjectCodeWritePolicy,
   type ProjectStats,
   type ProjectView,
   type SessionMeta,
@@ -61,12 +62,17 @@ interface ProjectDbRow {
   default_effort: string | null
   routing_hint: string
   autonomy_mode: 'ask_all' | 'auto_low_risk' | 'auto_all'
+  code_write_policy?: ProjectCodeWritePolicy | null
   status_summary: string
   status_meta: Record<string, unknown>
   created_at: number
   updated_at: number
   archived_at: number | null
   device_name?: string | null
+}
+
+function normalizeCodeWritePolicy(raw: unknown): ProjectCodeWritePolicy | undefined {
+  return raw === 'vault_only' || raw === 'repo_markdown' || raw === 'project_code' ? raw : undefined
 }
 
 function normalizeDocPathInput(raw: string): string {
@@ -279,6 +285,7 @@ export class ProjectsService {
           defaultPermission: row.default_permission,
           defaultModeId: row.default_mode_id,
           autonomyMode: row.autonomy_mode,
+          ...(row.code_write_policy ? { codeWritePolicy: row.code_write_policy } : {}),
           routingHint: row.routing_hint || null,
           docPath: row.doc_path,
           createdAt,
@@ -403,6 +410,10 @@ export class ProjectsService {
       if (allowPrivilegedFields && latest.autonomyMode !== undefined && latest.autonomyMode !== cur.autonomy_mode) {
         patch.autonomyMode = latest.autonomyMode
       }
+      const parsedCodeWritePolicy = normalizeCodeWritePolicy(latest.codeWritePolicy)
+      if (allowPrivilegedFields && parsedCodeWritePolicy !== undefined && parsedCodeWritePolicy !== (cur.code_write_policy ?? 'project_code')) {
+        patch.codeWritePolicy = parsedCodeWritePolicy
+      }
       if (latest.hasRoutingSection && (latest.routingHint ?? '') !== cur.routing_hint) {
         patch.routingHint = latest.routingHint ?? ''
       }
@@ -465,6 +476,7 @@ export class ProjectsService {
       defaultEffort: row.default_effort,
       routingHint: row.routing_hint,
       autonomyMode: row.autonomy_mode,
+      codeWritePolicy: normalizeCodeWritePolicy(row.code_write_policy) ?? 'project_code',
       statusSummary: row.status_summary,
       statusMeta: row.status_meta ?? {},
       createdAt: Number(row.created_at),
@@ -663,13 +675,15 @@ export class ProjectsService {
 
     const id = newId('prj')
     const now = this.now()
+    const codeWritePolicy: ProjectCodeWritePolicy =
+      normalizeCodeWritePolicy(input.codeWritePolicy ?? (input as Record<string, unknown>)['code_write_policy']) ?? 'project_code'
     try {
       await this.db.query(
         `INSERT INTO projects (
            id, name, slug, description, status, device_id, root_path, doc_path,
            default_agent_id, default_permission, default_mode_id, default_model, default_effort,
-           routing_hint, autonomy_mode, status_summary, status_meta, created_at, updated_at
-         ) VALUES ($1,$2,$3,$4,'active',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'','{}'::jsonb,$15,$15)`,
+           routing_hint, autonomy_mode, code_write_policy, status_summary, status_meta, created_at, updated_at
+         ) VALUES ($1,$2,$3,$4,'active',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'','{}'::jsonb,$16,$16)`,
         [
           id,
           name,
@@ -685,6 +699,7 @@ export class ProjectsService {
           input.defaultEffort ?? null,
           input.routingHint ?? '',
           input.autonomyMode ?? 'auto_low_risk',
+          codeWritePolicy,
           now,
         ],
       )
@@ -723,6 +738,7 @@ export class ProjectsService {
               ...(input.defaultModel !== undefined ? { defaultModel: input.defaultModel } : {}),
               ...(input.defaultEffort !== undefined ? { defaultEffort: input.defaultEffort } : {}),
               ...(input.autonomyMode !== undefined ? { autonomyMode: input.autonomyMode } : {}),
+              ...(codeWritePolicy ? { codeWritePolicy } : {}),
               ...(input.routingHint !== undefined ? { routingHint: input.routingHint } : {}),
             },
             principal,
@@ -779,7 +795,8 @@ export class ProjectsService {
         `SELECT id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id,
                 queued_count, privacy, kind, parent_session_id, no_project, permission_mode, worker, turn_count, turn_active,
                 last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at,
-                last_turn_reason, last_preview, plan_mode, mode_id, available_modes, commands, project_id, project_pin
+                last_turn_reason, last_preview, plan_mode, mode_id, available_modes, commands, project_id, project_pin,
+                last_human_turn_at, human_lease_until, human_presence_mode, last_human_stopped_at
            FROM sessions
           WHERE project_id = $1 AND kind = 'normal' AND worker = false AND state <> 'archived'
           ORDER BY last_at DESC, id ASC`,
@@ -852,6 +869,8 @@ export class ProjectsService {
     if (patch.defaultEffort !== undefined) put('default_effort', patch.defaultEffort)
     if (patch.routingHint !== undefined) put('routing_hint', patch.routingHint)
     if (patch.autonomyMode !== undefined) put('autonomy_mode', patch.autonomyMode)
+    const patchCodeWritePolicy = normalizeCodeWritePolicy(patch.codeWritePolicy ?? (patch as Record<string, unknown>)['code_write_policy'])
+    if (patchCodeWritePolicy !== undefined) put('code_write_policy', patchCodeWritePolicy)
     if (patch.statusSummary !== undefined) put('status_summary', patch.statusSummary)
     if (patch.statusMeta !== undefined) put('status_meta', JSON.stringify(patch.statusMeta), '::jsonb')
 
@@ -1105,6 +1124,10 @@ export class ProjectsService {
     let createdNewBot = false
     let committedPreOpen = false
     const effectiveAutonomyMode = body.autonomyMode ?? cur.autonomy_mode
+    const effectiveCodeWritePolicy: ProjectCodeWritePolicy =
+      normalizeCodeWritePolicy(body.codeWritePolicy ?? (body as Record<string, unknown>)['code_write_policy'])
+      ?? normalizeCodeWritePolicy(cur.code_write_policy)
+      ?? 'project_code'
     const effectiveRoutingHint = body.routingHint ?? cur.routing_hint
     const effectiveDefaultAgentId = body.defaultAgentId !== undefined ? body.defaultAgentId : cur.default_agent_id
     const effectiveDefaultPermission = body.defaultPermission ?? cur.default_permission
@@ -1143,6 +1166,7 @@ export class ProjectsService {
                 docPath: resolvedDocPath,
                 configDocPath: projectConfigDocPath(resolvedDocPath, cur.slug),
                 autonomyMode: effectiveAutonomyMode,
+                ...(effectiveCodeWritePolicy ? { codeWritePolicy: effectiveCodeWritePolicy } : {}),
                 ...(effectiveRoutingHint ? { routingHint: effectiveRoutingHint } : {}),
                 defaultAgentId: effectiveDefaultAgentId,
                 defaultAgentName: effectiveDefaultAgentName,
@@ -1283,6 +1307,8 @@ export class ProjectsService {
       if (body.defaultModel !== undefined) putOpt('default_model', body.defaultModel)
       if (body.defaultEffort !== undefined) putOpt('default_effort', body.defaultEffort)
       if (body.autonomyMode !== undefined) putOpt('autonomy_mode', body.autonomyMode)
+      const bodyCodeWritePolicy = normalizeCodeWritePolicy(body.codeWritePolicy ?? (body as Record<string, unknown>)['code_write_policy'])
+      if (bodyCodeWritePolicy !== undefined) putOpt('code_write_policy', bodyCodeWritePolicy)
       if (body.routingHint !== undefined) putOpt('routing_hint', body.routingHint)
 
       await this.db.query(`UPDATE projects SET ${sets.join(', ')} WHERE id = $1`, vals)
@@ -1727,7 +1753,9 @@ export class ProjectsService {
         : []
       const cardKind = r.card_kind === 'blocker' ? 'blocker' : 'acceptance'
       const turnState =
-        r.turn_state === 'waiting_agent' || r.turn_state === 'stale_no_reply' ? r.turn_state : 'needs_user'
+        r.turn_state === 'drafting' || r.turn_state === 'waiting_agent' || r.turn_state === 'reworking' || r.turn_state === 'stale_no_reply'
+          ? r.turn_state
+          : 'needs_user'
       return {
         id: r.id,
         cardKind,

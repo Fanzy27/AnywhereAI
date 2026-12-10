@@ -124,6 +124,7 @@ export function registerProjectRoutes(app: FastifyInstance, d: ProjectRoutesDeps
       ['defaultEffort', 'default_effort'],
       ['routingHint', 'routing_hint'],
       ['autonomyMode', 'autonomy_mode'],
+      ['codeWritePolicy', 'code_write_policy'],
       ['enableBot', 'enable_bot'],
       ['botName', 'bot_name'],
       ['botColor', 'bot_color'],
@@ -155,6 +156,7 @@ export function registerProjectRoutes(app: FastifyInstance, d: ProjectRoutesDeps
       ['defaultEffort', 'default_effort'],
       ['routingHint', 'routing_hint'],
       ['autonomyMode', 'autonomy_mode'],
+      ['codeWritePolicy', 'code_write_policy'],
       ['statusSummary', 'status_summary'],
       ['statusMeta', 'status_meta'],
     ])
@@ -183,6 +185,7 @@ export function registerProjectRoutes(app: FastifyInstance, d: ProjectRoutesDeps
       ['defaultModel', 'default_model'],
       ['defaultEffort', 'default_effort'],
       ['autonomyMode', 'autonomy_mode'],
+      ['codeWritePolicy', 'code_write_policy'],
       ['routingHint', 'routing_hint'],
     ])
     const body = parse(ProjectBotActionSchema, normalized)

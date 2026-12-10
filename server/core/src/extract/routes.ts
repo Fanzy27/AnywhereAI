@@ -27,10 +27,14 @@ import {
   proposalView,
   decideProposal,
   listAcceptances,
+  listDraftingAcceptances,
   listCompletedAcceptances,
   getAcceptanceView,
   decideAcceptance,
   markAcceptanceRead,
+  reopenAcceptance,
+  retryAcceptanceRework,
+  syncAcceptanceFileToVault,
   sweepAcceptances,
   sweepStaleAcceptances,
 } from '../proposals/service.ts'
@@ -371,8 +375,18 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   app.get('/api/v1/acceptances', async (req) => {
     await client(req)
     await sweepStale()
-    const q = parse(z.object({ status: z.string().max(40).optional(), limit: Limit }), req.query)
-    return { acceptances: await listAcceptances(hub.db, { limit: q.limit, ...(q.status !== undefined ? { status: q.status } : {}) }) }
+    const q = parse(z.object({
+      status: z.string().max(40).optional(),
+      includeDrafting: z.enum(['true', 'false']).optional(),
+      limit: Limit,
+    }), req.query)
+    return {
+      acceptances: await listAcceptances(hub.db, {
+        limit: q.limit,
+        ...(q.status !== undefined ? { status: q.status } : {}),
+        ...(q.includeDrafting === 'true' ? { includeDrafting: true } : {}),
+      }),
+    }
   })
 
   app.get('/api/v1/acceptances/:id', async (req) => {
@@ -390,6 +404,66 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     const ok = await markAcceptanceRead(hub.db, id, nowFn())
     await hub.notifications?.markReadByRef(`#/inbox/${id}`)
     return { ok }
+  })
+
+  app.post('/api/v1/acceptances/:id/reopen', async (req) => {
+    await client(req, true)
+    const id = parse(z.object({ id: Id }), req.params).id
+    const body = parse(z.object({ note: z.string().max(2000).optional() }).default({}), req.body ?? {})
+    const acceptance = await reopenAcceptance(hub.db, id, { ...(body.note !== undefined ? { note: body.note } : {}), now: nowFn() })
+    return { ok: true, acceptance }
+  })
+
+  app.post('/api/v1/acceptances/:id/retry', async (req) => {
+    await client(req, true)
+    const id = parse(z.object({ id: Id }), req.params).id
+    const body = parse(z.object({ note: z.string().max(2000).optional() }).default({}), req.body ?? {})
+    return retryAcceptanceRework(
+      {
+        db: hub.db,
+        hub,
+        tasks: d.tasks,
+        ...(log ? { log } : {}),
+        ...(d.events !== undefined ? { events: d.events } : {}),
+        ...(d.tokenize !== undefined ? { tokenize: d.tokenize } : {}),
+        ...(d.emit !== undefined ? { emit: d.emit } : {}),
+      },
+      id,
+      { ...(body.note !== undefined ? { note: body.note } : {}), now: nowFn() },
+    )
+  })
+
+  app.post('/api/v1/acceptances/:id/sync-doc', async (req) => {
+    await client(req, true)
+    const id = parse(z.object({ id: Id }), req.params).id
+    const body = parse(
+      z.object({
+        fileIndex: z.number().int().min(0).max(50).optional(),
+        path: z.string().max(4000).optional(),
+        deviceId: Id.optional(),
+        targetPath: z.string().max(400).optional(),
+      }).default({}),
+      req.body ?? {},
+    )
+    return syncAcceptanceFileToVault(
+      {
+        db: hub.db,
+        hub,
+        tasks: d.tasks,
+        ...(log ? { log } : {}),
+        ...(d.events !== undefined ? { events: d.events } : {}),
+        ...(d.tokenize !== undefined ? { tokenize: d.tokenize } : {}),
+        ...(d.emit !== undefined ? { emit: d.emit } : {}),
+      },
+      id,
+      {
+        ...(body.fileIndex !== undefined ? { fileIndex: body.fileIndex } : {}),
+        ...(body.path !== undefined ? { path: body.path } : {}),
+        ...(body.deviceId !== undefined ? { deviceId: body.deviceId } : {}),
+        ...(body.targetPath !== undefined ? { targetPath: body.targetPath } : {}),
+        now: nowFn(),
+      },
+    )
   })
 
   app.post('/api/v1/acceptances/:id/decide', async (req) => {
@@ -497,14 +571,42 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   // ── unified pending list for the inbox page ────────────────────────────────────────────────────────────
   app.get('/api/v1/extraction/inbox', async (req) => {
     await client(req)
+    const now = nowFn()
     const candidates = [...(await listCandidates(hub.db, { status: 'pending', limit: 100 })), ...(await listCandidates(hub.db, { status: 'needs_review', limit: 50 }))]
     const proposals = await listProposals(hub.db, { status: 'pending', limit: 50 })
-    await sweepAcceptances({ db: hub.db, hub, tasks: d.tasks, ...(log ? { log } : {}), ...(d.events !== undefined ? { events: d.events } : {}) }, nowFn())
+    await sweepAcceptances({ db: hub.db, hub, tasks: d.tasks, ...(log ? { log } : {}), ...(d.events !== undefined ? { events: d.events } : {}) }, now)
     await sweepStale()
-    const acceptances = await listAcceptances(hub.db, { status: 'pending', limit: 50 })
+    const acceptances = await listAcceptances(hub.db, { status: 'pending', includeDrafting: false, limit: 50 })
+    const draftingAcceptances = await listDraftingAcceptances(hub.db, 20)
     const confirmations = await listSessionConfirmations(hub.db, { status: 'pending', limit: 50 })
     const calendarConflicts = hub.calendarSync ? await hub.calendarSync.listConflicts({ status: 'pending', limit: 50 }) : []
-    return { candidates, proposals, acceptances, confirmations, calendarConflicts }
+    const [inProgressTasks, waitingLeaseRows] = await Promise.all([
+      d.tasks.list({ open: true, limit: 50 }).catch(() => []),
+      hub.db.query<{ id: string; session_id: string; project_id: string | null; task_id: string | null; title: string; created_at: number }>(
+        `SELECT id, session_id, project_id, task_id, title, created_at
+           FROM human_lease_wait_queue
+          WHERE status = 'waiting_human_lease'
+          ORDER BY created_at ASC
+          LIMIT 30`,
+      ).then((r) => r.rows.map((w) => ({
+        id: w.id,
+        sessionId: w.session_id,
+        ...(w.project_id ? { projectId: w.project_id } : {}),
+        ...(w.task_id ? { taskId: w.task_id } : {}),
+        title: w.title,
+        createdAt: Number(w.created_at),
+      }))).catch(() => []),
+    ])
+    return {
+      candidates,
+      proposals,
+      acceptances,
+      draftingAcceptances,
+      inProgressTasks,
+      waitingHumanLease: waitingLeaseRows,
+      confirmations,
+      calendarConflicts,
+    }
   })
 
   // ── completed archive for the inbox page (acceptances + agent-initiated approvals only) ───────────────

@@ -11,7 +11,7 @@ import type { Db } from '../db/pool.ts'
 import { truncateText } from '../digest/summarize.ts'
 import { SUPER_AGENT_BRIEF_MAX_CHARS } from '../chief/board.ts'
 
-export type MatchSource = 'files_touched' | 'turns' | 'summary' | 'title' | 'explicit'
+export type MatchSource = 'files_touched' | 'files_read_hot' | 'turns' | 'summary' | 'title' | 'explicit'
 export type ReuseRecommendation = 'continue_session' | 'reuse_context_in_new'
 
 export interface RelatedProjectSession {
@@ -36,6 +36,7 @@ export interface RelatedProjectSession {
   matchedKeywords: string[]
   matchedIn: MatchSource[]
   filesTouched: string[]
+  filesReadHot: string[]
   keyConclusions: string[]
   explorationSummary: string
   recommendedAction: ReuseRecommendation
@@ -51,6 +52,8 @@ export interface SearchRelatedSessionsOptions {
   preferredAgent?: string | undefined
   active?: boolean | undefined
   includeArchived?: boolean | undefined
+  /** Exclude sessions started by the human user (`started_by = 'you'`). */
+  excludeStartedByYou?: boolean | undefined
   excludeSessionIds?: readonly string[] | undefined
   excludeAgents?: readonly string[] | undefined
   limit?: number | undefined
@@ -185,7 +188,7 @@ interface EntrySnippetRow {
   reply_summary: string | null
   reply_text: string | null
   outcome: string
-  files_touched: { paths?: string[]; total?: number } | null
+  files_touched: { paths?: string[]; total?: number; readHot?: string[] } | null
   ended_at: number | null
 }
 
@@ -229,6 +232,9 @@ export async function searchProjectRelatedSessions(
   if (opts.agent) {
     args.push(opts.agent)
     w.push(`s.agent_id = $${String(args.length)}`)
+  }
+  if (opts.excludeStartedByYou === true) {
+    w.push(`s.started_by <> 'you'`)
   }
   if (opts.excludeSessionIds && opts.excludeSessionIds.length > 0) {
     args.push([...opts.excludeSessionIds])
@@ -281,11 +287,19 @@ export async function searchProjectRelatedSessions(
     const entries = entriesBySession.get(r.id) ?? []
     const allFiles: string[] = []
     const seenFiles = new Set<string>()
+    const allReadHot: string[] = []
+    const seenReadHot = new Set<string>()
     for (const e of entries) {
       for (const p of e.files_touched?.paths ?? []) {
         if (typeof p === 'string' && p.trim() !== '' && !seenFiles.has(p)) {
           seenFiles.add(p)
           allFiles.push(p)
+        }
+      }
+      for (const p of e.files_touched?.readHot ?? []) {
+        if (typeof p === 'string' && p.trim() !== '' && !seenReadHot.has(p)) {
+          seenReadHot.add(p)
+          allReadHot.push(p)
         }
       }
     }
@@ -295,6 +309,7 @@ export async function searchProjectRelatedSessions(
     const matchedKws = new Set<string>()
     const matchedIn = new Set<MatchSource>()
     const matchedFiles = new Set<string>()
+    const matchedReadHot = new Set<string>()
     const matchedEntries: Array<{ entry: EntrySnippetRow; hits: number }> = []
     let score = 0
 
@@ -306,14 +321,28 @@ export async function searchProjectRelatedSessions(
     for (const kw of keywords) {
       let kwHit = false
       // 1) Touched file path match (strongest signal for same code/chain across different topics)
+      let touchedHit = false
       for (const fp of allFiles) {
         if (fileMatchesKeyword(fp.toLowerCase(), kw)) {
           matchedFiles.add(fp)
           matchedIn.add('files_touched')
+          touchedHit = true
           kwHit = true
         }
       }
-      if (kwHit) score += 5
+      if (touchedHit) score += 5
+
+      // 1b) Hot read file path match (files explored via read/grep/view)
+      let readHotHit = false
+      for (const fp of allReadHot) {
+        if (fileMatchesKeyword(fp.toLowerCase(), kw)) {
+          matchedReadHot.add(fp)
+          matchedIn.add('files_read_hot')
+          readHotHit = true
+          kwHit = true
+        }
+      }
+      if (readHotHit && !touchedHit) score += 3
 
       // 2) Summary match
       if (summaryLower.includes(kw)) {
@@ -335,7 +364,10 @@ export async function searchProjectRelatedSessions(
     // 4) Per-turn text & touched-file matches (extract exact matching turns for conclusions)
     for (const e of entries) {
       const hay = `${e.query_summary ?? ''}\n${e.query_text ?? ''}\n${e.reply_summary ?? ''}\n${e.reply_text ?? ''}`.toLowerCase()
-      const entryFiles = (e.files_touched?.paths ?? []).map((p) => p.toLowerCase())
+      const entryFiles = [
+        ...(e.files_touched?.paths ?? []),
+        ...(e.files_touched?.readHot ?? []),
+      ].map((p) => p.toLowerCase())
       let hits = 0
       for (const kw of keywords) {
         if (hay.includes(kw) || entryFiles.some((fp) => fileMatchesKeyword(fp, kw))) {
@@ -357,11 +389,15 @@ export async function searchProjectRelatedSessions(
     if (isLive) score += 1
     if (opts.preferredAgent && r.agent_id === opts.preferredAgent && isLive) score += 1.5
 
-    // Prioritize matched files first, then remaining touched files (up to 12)
+    // Prioritize matched files first, then remaining touched/hot-read files
     const orderedFiles = [
       ...allFiles.filter((f) => matchedFiles.has(f)),
       ...allFiles.filter((f) => !matchedFiles.has(f)),
     ].slice(0, 12)
+    const orderedReadHot = [
+      ...allReadHot.filter((f) => matchedReadHot.has(f)),
+      ...allReadHot.filter((f) => !matchedReadHot.has(f)),
+    ].slice(0, 10)
 
     // Build concise conclusions: top matched turns first, else most recent completed turns + rolling summary
     const conclusions: string[] = []
@@ -404,11 +440,11 @@ export async function searchProjectRelatedSessions(
       : (brief ? `已有结论：${brief}` : '已有结论：（无摘要）')
     const explorationSummary = `会话「${r.title || r.id}」(${r.id}, ${r.state}, ${r.agent_id})｜${fileSummaryPart}｜${conclusionPart}`
 
-    // Recommend continuing the existing session when it is live, matches preferredAgent (if given),
-    // and has strong overlap (touched the same files or >=2 keyword hits or strong relevance).
+    // Recommend continuing the existing session ONLY when it is Bot-started (never `started_by === 'you'`, v4 B1),
+    // live, matches preferredAgent (if given), and has strong overlap.
     const agentCompatible = !opts.preferredAgent || r.agent_id === opts.preferredAgent
-    const strongOverlap = matchedIn.has('files_touched') || matchedKws.size >= 2 || score >= 8
-    const recommendedAction: ReuseRecommendation = isLive && agentCompatible && strongOverlap
+    const strongOverlap = matchedIn.has('files_touched') || matchedIn.has('files_read_hot') || matchedKws.size >= 2 || score >= 8
+    const recommendedAction: ReuseRecommendation = r.started_by !== 'you' && isLive && agentCompatible && strongOverlap
       ? 'continue_session'
       : 'reuse_context_in_new'
 
@@ -434,6 +470,7 @@ export async function searchProjectRelatedSessions(
       matchedKeywords: [...matchedKws],
       matchedIn: [...matchedIn],
       filesTouched: orderedFiles,
+      filesReadHot: orderedReadHot,
       keyConclusions: conclusions.slice(0, 3),
       explorationSummary,
       recommendedAction,

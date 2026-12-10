@@ -65,8 +65,8 @@ test('Contract A: GET /api/v1/tasks, POST /api/v1/agents/:id/stop, and POST /api
     // Per-agent stop scoped to d1: stops s-a1-run only, pauses tk1, leaves tk2 and s-a2-run untouched
     const agStop = await env.http('POST', `/api/v1/agents/agent-1/stop?deviceId=${p1.deviceId}`, { token: clientWrite.token, body: { reason: 'user panic' } })
     assert.equal(agStop.status, 200, JSON.stringify(agStop.body))
-    assert.deepEqual(agStop.body, { stoppedSessions: 1, stoppedIds: ['s-a1-run'], failed: [], droppedInputs: 2 })
-    assert.equal((await tasksSvc.get(tk1.id))?.state, 'paused')
+    assert.deepEqual(agStop.body, { stoppedSessions: 1, stoppedIds: ['s-a1-run'], failed: [], droppedInputs: 2, humanStopped: true, pausedTaskIds: [tk1.id] })
+    assert.equal((await tasksSvc.get(tk1.id))?.state, 'paused_by_human')
     assert.equal((await tasksSvc.get(tk2.id))?.state, 'waiting_user')
     assert.equal((await tasksSvc.get(tkDone.id))?.state, 'done')
 
@@ -81,7 +81,9 @@ test('Contract A: GET /api/v1/tasks, POST /api/v1/agents/:id/stop, and POST /api
     assert.deepEqual(stopAll.body.stoppedIds, ['s-a2-run'])
     assert.deepEqual(stopAll.body.failed, [{ sessionId: 's-d2-run', code: 'E_DEVICE_OFFLINE' }])
     assert.equal(stopAll.body.droppedInputs, 0)
-    assert.equal((await tasksSvc.get(tk2.id))?.state, 'paused')
+    assert.equal(stopAll.body.humanStopped, true)
+    assert.deepEqual(stopAll.body.pausedTaskIds, [tk2.id])
+    assert.equal((await tasksSvc.get(tk2.id))?.state, 'paused_by_human')
     assert.equal((await tasksSvc.get(tkDone.id))?.state, 'done')
 
     // Audit trail recorded

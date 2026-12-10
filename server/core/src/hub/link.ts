@@ -10,7 +10,7 @@
 import type WebSocket from 'ws'
 import { createHash, randomBytes } from 'node:crypto'
 import {
-  decodeFrame, encodeFrame, parseRequest, parseNotification, describeFrame, parseCursor, parseResult, ProtocolError, LIMITS, METHODS,
+  decodeFrame, encodeFrame, parseRequest, parseNotification, describeFrame, parseCursor, parseResult, issuesOf, ProtocolError, LIMITS, METHODS,
   SUPPORTED_PROTOCOL_VERSIONS, FEATURES, negotiateVersion, negotiateFeatures,
   type Frame, type RequestFrame, type ResponseFrame, type NotificationFrame, type MethodName, type ParamsOf, type ResultOf, type SessionEventDraft, type SessionMeta, type JsonValue, type ErrorObject,
 } from '@anywhereai/protocol'
@@ -456,7 +456,12 @@ export class DeviceLink {
     const spec = METHODS[method]
     if (spec.direction !== 'hub_to_device') return Promise.reject(new ProtocolError('E_UNSUPPORTED_METHOD', 'not a node method'))
     const v = spec.params.safeParse(params)
-    if (!v.success) return Promise.reject(new ProtocolError('E_VALIDATION', 'invalid params for ' + method))
+    if (!v.success) {
+      return Promise.reject(new ProtocolError('E_VALIDATION', 'invalid params for ' + method, {
+        method,
+        issues: issuesOf(v.error) as unknown as JsonValue,
+      }))
+    }
     if (this.closed) return Promise.reject(new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected'))
     const id = `h${String(this.seq++)}`
     return new Promise<ResultOf<M>>((resolve, reject) => {

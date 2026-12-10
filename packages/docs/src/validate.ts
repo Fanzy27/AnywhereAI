@@ -19,7 +19,13 @@ export type IssueCode = WbIssueCode | NavIssueCode | ProjectConfigIssueCode | Bo
   | 'E_FM_MISSING' | 'E_FM_UNCLOSED' | 'E_FM_REQUIRED' | 'E_FM_TYPE'
   | 'E_DATE_FORMAT' | 'E_TASK_FORMAT' | 'E_SECTION_MISSING' | 'E_MARK_FORMAT' | 'E_QUERY_VERB' | 'E_FENCE_UNCLOSED'
 
-export type WarningCode = 'W_SHARD_PATH'
+export type WarningCode = 'W_SHARD_PATH' | 'W_MISSING_SUMMARY' | 'W_DOC_TOO_LONG' | 'W_RAW_INTERNAL_REF'
+
+/** HTML tags explicitly whitelisted in Obsidian-compatible human Markdown docs (collapsible blocks). */
+export const ALLOWED_MARKDOWN_HTML_TAGS: ReadonlySet<string> = new Set(['details', 'summary'])
+
+/** Mechanical prose length threshold for `W_DOC_TOO_LONG` on human-facing documents (visible prose outside code fences & `<details>`). */
+export const HUMAN_DOC_MAX_VISIBLE_PROSE_CHARS = 3_000
 
 /** `expected` / `fix` (English prose for agents) are present on structured errors; the page localizes by code (docs.err.<CODE>.*). */
 export interface Issue { code: IssueCode; line: number; params: Record<string, string | number>; expected?: string; fix?: string }
@@ -532,6 +538,207 @@ export function shardWarningOf(
   return null
 }
 
+const QUALITY_META_TYPES: ReadonlySet<string> = new Set([
+  'system', 'workbench', 'nav', 'guide', 'module', 'bot-org', 'bot-profile', 'bot-memory', 'project-config',
+])
+const SUMMARY_EXEMPT_TYPES: ReadonlySet<string> = new Set(['daily', 'calendar', 'tasks', 'memory'])
+const LONG_DOC_EXEMPT_TYPES: ReadonlySet<string> = new Set(['project-log', 'calendar', 'memory', 'tasks'])
+const QUALITY_TODO_BANNER_RE = /^>\s*(?:所属待办清单|Parent list)[：:]/m
+const QUALITY_TODO_SLUG_RE = /(?:^todo[-_]|-(?:td|cand)[a-z0-9]{2,}$)/i
+const RAW_LOCAL_PATH_RE = /(?:^|[\s(`"'：:（【\[])((?:\/Users\/|\/home\/|\/private\/|\/Volumes\/|[A-Za-z]:\\Users\\)[^\s)`"'<>\]）】]+)/g
+const RAW_INTERNAL_ID_RE = /\b(?:ses|tk|acc)_[A-Za-z0-9_-]{3,}\b/g
+const DETAILS_OPEN_RE = /<details(?:\s[^>]*)?>/gi
+const DETAILS_CLOSE_RE = /<\/details\s*>/gi
+const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/
+
+function isAgentDocForQuality(path: string | undefined, docType: string, fmAudience: string, bodyAfterFm: string): boolean {
+  if (fmAudience === 'agent') return true
+  if (docType && QUALITY_META_TYPES.has(docType)) return true
+  const norm = (path ?? '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '')
+  const lower = norm.toLowerCase()
+  const base = lower.split('/').pop() ?? ''
+  if (base === 'agents' || base === '_module') return true
+  if (lower === 'bots' || lower.startsWith('bots/')) return true
+  if (lower === 'handoffs' || lower.startsWith('handoffs/')) return true
+  if (lower === 'system' || lower.startsWith('system/')) return true
+  if (/^projects\/.+\/config$/.test(lower)) return true
+  if (lower.startsWith('inbox/task-details/') || lower.startsWith('inbox/tasks/')) return true
+  if (/\/task-details\/.+/.test(lower) || /^projects\/.+\/tasks\/.+/.test(lower)) return true
+  if ((!docType || docType === 'note') && QUALITY_TODO_BANNER_RE.test(bodyAfterFm.slice(0, 800))) return true
+  if ((!docType || docType === 'note') && lower.startsWith('projects/') && QUALITY_TODO_SLUG_RE.test(base)) return true
+  return false
+}
+
+/**
+ * Mechanical non-blocking style/signal warnings (`W_MISSING_SUMMARY`, `W_DOC_TOO_LONG`, `W_RAW_INTERNAL_REF`)
+ * for human-facing Markdown docs (v4 E2). Never emits blocking `E_*` codes.
+ * `<details>` and `<summary>` blocks are whitelisted and collapsed content does not count toward `W_DOC_TOO_LONG`.
+ */
+export function docQualityWarningsOf(
+  path: string | undefined,
+  body: string,
+  opts?: { source?: WriteSource },
+): ValidationWarning[] {
+  if (path && isHtmlDocPath(path)) return []
+  const baseName = (path ?? '').split('/').pop() ?? ''
+  if (baseName === 'AGENTS.md' || baseName === '_module.md') return []
+
+  const fm = parseFrontmatter(body)
+  if (!fm || 'unclosed' in fm) return []
+
+  const docType = unquoteFmVal(fm.fields.type)
+  const fmAudience = unquoteFmVal(fm.fields.audience).toLowerCase()
+  const lines = body.split('\n').map(stripCr)
+  const bodyLines = lines.slice(fm.end + 1)
+  const bodyAfterFm = bodyLines.join('\n')
+
+  if (isAgentDocForQuality(path, docType, fmAudience, bodyAfterFm)) return []
+
+  const warnings: ValidationWarning[] = []
+
+  // 1) W_MISSING_SUMMARY
+  if (!SUMMARY_EXEMPT_TYPES.has(docType)) {
+    const hasSummaryKey = Object.hasOwn(fm.fields, 'summary')
+    const hasSummaryVal = Boolean(unquoteFmVal(fm.fields.summary))
+    if (!hasSummaryVal) {
+      const isBlankHumanStarter =
+        opts?.source === 'human' &&
+        hasSummaryKey &&
+        !bodyLines.some((l) => {
+          const t = l.trim()
+          return t !== '' && !t.startsWith('#') && !t.startsWith('>') && !t.startsWith('```') && !/^- \[\[.+\]\]$/.test(t) && !/^tasks\s+/.test(t)
+        })
+      if (!isBlankHumanStarter) {
+        warnings.push({
+          code: 'W_MISSING_SUMMARY',
+          line: fm.lineOf.summary ?? fm.lineOf.type ?? 1,
+          params: { type: docType || 'note' },
+          expected: 'a concise one-line `summary:` field in frontmatter for human-facing documents',
+          fix: 'add `summary: <one-line takeaway>` inside the YAML frontmatter block',
+        })
+      }
+    }
+  }
+
+  // Single pass over body lines for W_DOC_TOO_LONG and W_RAW_INTERNAL_REF
+  let fence: { len: number; char: '`' | '~' } | null = null
+  let detailsDepth = 0
+  let hasDetails = false
+  let inHtmlComment = false
+  let headingCount = 0
+  let totalVisibleProse = 0
+  let currentSectionProse = 0
+  let maxSectionProse = 0
+
+  let rawRefCount = 0
+  let firstRawRefLine = 0
+  let firstRawRefSample = ''
+
+  for (let idx = 0; idx < bodyLines.length; idx++) {
+    const raw = bodyLines[idx]!
+    const ln = fm.end + 2 + idx
+    if (fence) {
+      if (fenceClose(raw, fence.len, fence.char)) fence = null
+      continue
+    }
+    const fo = fenceOpen(raw)
+    if (fo) {
+      fence = { len: fo.len, char: fo.char }
+      continue
+    }
+
+    // Strip HTML comments (single-line or multi-line) before checking prose and internal refs.
+    let cleaned = raw
+    if (inHtmlComment) {
+      const endIdx = cleaned.indexOf('-->')
+      if (endIdx < 0) continue
+      cleaned = cleaned.slice(endIdx + 3)
+      inHtmlComment = false
+    }
+    while (cleaned.includes('<!--')) {
+      const startIdx = cleaned.indexOf('<!--')
+      const endIdx = cleaned.indexOf('-->', startIdx + 4)
+      if (endIdx < 0) {
+        cleaned = cleaned.slice(0, startIdx)
+        inHtmlComment = true
+        break
+      }
+      cleaned = cleaned.slice(0, startIdx) + cleaned.slice(endIdx + 3)
+    }
+
+    // Check raw internal refs (outside fenced code blocks and HTML comments; allow valid `[[worker:ses_...|...]]` links)
+    const refScan = cleaned.replace(/\[\[worker:[^\]]+\]\]/g, '')
+    for (const m of refScan.matchAll(RAW_LOCAL_PATH_RE)) {
+      const hit = m[1]
+      if (hit) {
+        rawRefCount++
+        if (!firstRawRefLine) { firstRawRefLine = ln; firstRawRefSample = hit.slice(0, 80) }
+      }
+    }
+    for (const m of refScan.matchAll(RAW_INTERNAL_ID_RE)) {
+      const hit = m[0]
+      if (hit) {
+        rawRefCount++
+        if (!firstRawRefLine) { firstRawRefLine = ln; firstRawRefSample = hit.slice(0, 80) }
+      }
+    }
+
+    // Track `<details>` / `</details>` collapsible blocks (Obsidian-compatible, whitelisted)
+    const openMatches = cleaned.match(DETAILS_OPEN_RE)?.length ?? 0
+    const closeMatches = cleaned.match(DETAILS_CLOSE_RE)?.length ?? 0
+    if (openMatches > 0) hasDetails = true
+    const wasInsideDetails = detailsDepth > 0
+    if (openMatches > 0 || closeMatches > 0) {
+      detailsDepth = Math.max(0, detailsDepth + openMatches - closeMatches)
+      // Lines containing `<details>` or `</details>` markers are structural wrapper tags, not raw prose.
+      continue
+    }
+    if (wasInsideDetails) continue
+
+    const trimmed = cleaned.trim()
+    if (!trimmed) continue
+    if (/^#{2,6}\s+\S/.test(trimmed)) {
+      headingCount++
+      if (currentSectionProse > maxSectionProse) maxSectionProse = currentSectionProse
+      currentSectionProse = 0
+      continue
+    }
+    if (/^#\s+\S/.test(trimmed) || TABLE_SEP_RE.test(trimmed)) continue
+    totalVisibleProse += trimmed.length
+    currentSectionProse += trimmed.length
+  }
+  if (currentSectionProse > maxSectionProse) maxSectionProse = currentSectionProse
+
+  // 2) W_DOC_TOO_LONG
+  if (
+    !LONG_DOC_EXEMPT_TYPES.has(docType) &&
+    totalVisibleProse > HUMAN_DOC_MAX_VISIBLE_PROSE_CHARS &&
+    !hasDetails &&
+    (headingCount < 2 || maxSectionProse > HUMAN_DOC_MAX_VISIBLE_PROSE_CHARS)
+  ) {
+    warnings.push({
+      code: 'W_DOC_TOO_LONG',
+      line: Math.min(fm.end + 2, lines.length),
+      params: { chars: totalVisibleProse, limit: HUMAN_DOC_MAX_VISIBLE_PROSE_CHARS, headings: headingCount },
+      expected: `human-facing document kept concise (<=${HUMAN_DOC_MAX_VISIBLE_PROSE_CHARS} chars visible prose) or structured with headings and <details>/<summary> blocks`,
+      fix: 'lead with a 3-5 line TL;DR callout, split prose under `##` headings, and collapse raw details inside `<details><summary>...</summary>...</details>`',
+    })
+  }
+
+  // 3) W_RAW_INTERNAL_REF
+  if (rawRefCount > 0) {
+    warnings.push({
+      code: 'W_RAW_INTERNAL_REF',
+      line: firstRawRefLine,
+      params: { sample: firstRawRefSample, count: rawRefCount },
+      expected: 'human-readable titles or `[[path|title]]` links instead of bare local paths (`/Users/...`) or internal IDs (`ses_*`/`tk_*`/`acc_*`)',
+      fix: 'replace bare absolute paths and internal IDs with human-readable descriptions or `[[doc|Title]]` links (or set `audience: agent` if machine-facing)',
+    })
+  }
+
+  return warnings
+}
+
 /** Composite non-breaking validator returning both blocking errors (`E_*`) and non-blocking warnings (`W_*`). */
 export function validateDocument(
   body: string,
@@ -546,5 +753,6 @@ export function validateDocument(
     })
     if (w) warnings.push(w)
   }
+  warnings.push(...docQualityWarningsOf(write?.path, body, write ? { source: write.source } : undefined))
   return { errors, warnings }
 }

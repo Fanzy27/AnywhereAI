@@ -62,11 +62,27 @@ export class Reminders {
     return rowTo(r.rows[0] as Record<string, unknown>)
   }
 
-  async list(o: { status?: ReminderStatusT; limit?: number } = {}): Promise<Reminder[]> {
+  async get(id: string): Promise<Reminder | undefined> {
+    if (typeof id !== 'string' || id === '') return undefined
+    const r = await this.db.query(`SELECT * FROM reminders WHERE id=$1`, [id])
+    return r.rows[0] ? rowTo(r.rows[0] as Record<string, unknown>) : undefined
+  }
+
+  async list(o: { status?: ReminderStatusT; agentId?: string; limit?: number } = {}): Promise<Reminder[]> {
     const lim = Math.min(Math.max(1, o.limit ?? 50), 200)
-    const r = o.status
-      ? await this.db.query(`SELECT * FROM reminders WHERE status=$1 ORDER BY due_at ASC LIMIT $2`, [o.status, lim])
-      : await this.db.query(`SELECT * FROM reminders ORDER BY due_at ASC LIMIT $1`, [lim])
+    const where: string[] = []
+    const params: unknown[] = []
+    if (o.status) {
+      params.push(o.status)
+      where.push(`status=$${String(params.length)}`)
+    }
+    if (o.agentId !== undefined) {
+      params.push(o.agentId)
+      where.push(`agent_id=$${String(params.length)}`)
+    }
+    params.push(lim)
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')} ` : ''
+    const r = await this.db.query(`SELECT * FROM reminders ${whereSql}ORDER BY due_at ASC LIMIT $${String(params.length)}`, params)
     return r.rows.map(rowTo)
   }
 

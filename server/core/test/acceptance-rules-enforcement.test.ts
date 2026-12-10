@@ -270,7 +270,7 @@ describe('Acceptance rules hard enforcement (duplicate cards, progress-only repl
       assert.equal(projBoard.pendingAcceptances[0]!.id, acc1Id)
       assert.equal(projBoard.pendingAcceptances[0]!.turnState, 'waiting_agent')
       assert.deepEqual(projBoard.pendingAcceptances[0]!.todoIds, [td1])
-      const projBoardText = formatProjectBoard(projBoard)
+      const projBoardText = formatProjectBoard(projBoard as unknown as Parameters<typeof formatProjectBoard>[0])
       assert.ok(projBoardText.includes(`pendingCards (1)`), projBoardText)
       assert.ok(projBoardText.includes(acc1Id), projBoardText)
       assert.ok(projBoardText.includes('waiting_agent'), projBoardText)
@@ -324,9 +324,9 @@ describe('Acceptance rules hard enforcement (duplicate cards, progress-only repl
       assert.equal(stealthInFlightBlocked.code, 'E_CONFLICT')
       assert.equal(stealthInFlightBlocked.details?.reason, 'dispatch_in_flight_no_progress_reply')
 
-      // Verify acc1 remained strictly `waiting_agent` with ZERO agent replies polluted!
+      // Verify acc1 locked in `reworking` (v4 P0 A1/A4) with ZERO agent replies polluted!
       const accCheckMid = await env.http('GET', `/api/v1/acceptances/${acc1Id}`, { token: ADMIN })
-      assert.equal(accCheckMid.body.acceptance.turnState, 'waiting_agent')
+      assert.equal(accCheckMid.body.acceptance.turnState, 'reworking')
       assert.equal(accCheckMid.body.acceptance.replies.length, 1)
       assert.equal(accCheckMid.body.acceptance.replies[0].by, 'user')
 
@@ -349,8 +349,8 @@ describe('Acceptance rules hard enforcement (duplicate cards, progress-only repl
       assert.ok(doneWake.text.includes(`review_request(card="${acc1Id}"`), `turn_done wake must cite existing card:\n${doneWake.text}`)
       assert.ok(doneWake.text.includes('严禁另开第二张验收卡'))
 
-      // ── 6. Test ALL 4 duplicate-card bypass paths after worker completion -> ALL HARD-BLOCKED! ──
-      // Bypass A: passing `reply` WITHOUT `card`
+      // ── 6. Test ALL 4 duplicate-card bypass paths after worker completion -> ZERO duplicate cards created! ──
+      // Bypass A: passing `reply` WITHOUT `card` -> HARD-BLOCKED!
       const bypassReplyNoCard = await mcpCall(env, botTok, 'review_request', {
         title: '缓存策略调研（阈值 60 版）',
         result: '已完成阈值 60 压测：2150 RPS / P99=16.4ms。',
@@ -361,35 +361,41 @@ describe('Acceptance rules hard enforcement (duplicate cards, progress-only repl
       assert.equal(bypassReplyNoCard.details?.reason, 'reply_requires_existing_card')
       assert.equal(bypassReplyNoCard.details?.pending_cards?.[0]?.card_id, acc1Id)
 
-      // Bypass B: omitting `card` and `todo`, passing same `session`
+      // Bypass B (v4 A1 key normalization): same-owner omitting `card` & `todo`, passing same `session` -> upserts acc1Id in-place!
       const bypassSameSession = await mcpCall(env, botTok, 'review_request', {
         title: '补跑压测结果待验收',
         result: '已完成阈值 60 压测：2150 RPS / P99=16.4ms。',
         session: workerSid,
       })
-      assert.equal(bypassSameSession.ok, false)
-      assert.equal(bypassSameSession.code, 'E_CONFLICT')
-      assert.equal(bypassSameSession.details?.existing_card_id, acc1Id)
+      assert.equal(bypassSameSession.ok, true, JSON.stringify(bypassSameSession))
+      assert.equal(bypassSameSession.created, false)
+      assert.equal(bypassSameSession.upserted, true)
+      assert.equal(bypassSameSession.acceptance_id, acc1Id)
 
-      // Bypass C: omitting `card`, `todo`, `session`, passing same `task`
+      // Bypass C: omitting `card`, `todo`, `session`, passing same `task` -> upserts acc1Id in-place (still 1 card)!
       const bypassSameTask = await mcpCall(env, botTok, 'review_request', {
         title: '任务复测结果',
         result: '已完成阈值 60 压测：2150 RPS / P99=16.4ms。',
         task: taskId1,
       })
-      assert.equal(bypassSameTask.ok, false)
-      assert.equal(bypassSameTask.code, 'E_CONFLICT')
-      assert.equal(bypassSameTask.details?.existing_card_id, acc1Id)
+      assert.equal(bypassSameTask.ok, true, JSON.stringify(bypassSameTask))
+      assert.equal(bypassSameTask.created, false)
+      assert.equal(bypassSameTask.upserted, true)
+      assert.equal(bypassSameTask.acceptance_id, acc1Id)
 
-      // Bypass D: omitting `card`, `todo`, `session`, AND `task`, with overlapping title while acc1 is waiting_agent
-      const bypassOverlapWaiting = await mcpCall(env, botTok, 'review_request', {
-        title: '缓存策略调研（阈值 60 更新版）',
-        result: '已完成阈值 60 压测：2150 RPS / P99=16.4ms。',
+      // Bypass D: when acc1 is waiting_agent again, omitting `card`/`todo`/`session`/`task` with overlapping title -> upserts acc1Id in-place!
+      await env.http('POST', `/api/v1/acceptances/${acc1Id}/decide`, {
+        token: ADMIN,
+        body: { action: 'reply', note: '再确认一下压测并发数' },
       })
-      assert.equal(bypassOverlapWaiting.ok, false)
-      assert.equal(bypassOverlapWaiting.code, 'E_CONFLICT')
-      assert.equal(bypassOverlapWaiting.details?.reason, 'waiting_card_requires_inplace_reply')
-      assert.equal(bypassOverlapWaiting.details?.existing_card_id, acc1Id)
+      const bypassOverlapWaiting = await mcpCall(env, botTok, 'review_request', {
+        title: '任务复测结果（补充并发版）',
+        result: '已完成 8 线程阈值 60 压测：2150 RPS / P99=16.4ms。',
+      })
+      assert.equal(bypassOverlapWaiting.ok, true, JSON.stringify(bypassOverlapWaiting))
+      assert.equal(bypassOverlapWaiting.created, false)
+      assert.equal(bypassOverlapWaiting.upserted, true)
+      assert.equal(bypassOverlapWaiting.acceptance_id, acc1Id)
 
       // Legitimate in-place update with substantive results -> SUCCEEDS & flips cleanly to `needs_user`!
       const validUpdate = await mcpCall(env, botTok, 'review_request', {
@@ -400,7 +406,7 @@ describe('Acceptance rules hard enforcement (duplicate cards, progress-only repl
       assert.equal(validUpdate.ok, true, JSON.stringify(validUpdate))
       assert.equal(validUpdate.updated, true)
       assert.equal(validUpdate.acceptance.turnState, 'needs_user')
-      assert.equal(validUpdate.acceptance.replies.length, 2)
+      assert.ok(validUpdate.acceptance.replies.length >= 2)
 
       // Confirm strictly 1 pending acceptance card exists in DB!
       const totalPending = (await env.db.query<{ c: number }>(`SELECT count(*)::int AS c FROM acceptances WHERE status='pending' AND card_kind='acceptance'`)).rows[0]!.c

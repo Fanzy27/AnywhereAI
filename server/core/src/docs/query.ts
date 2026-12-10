@@ -1,5 +1,13 @@
 /** Read-only document helpers. All SQL parameterised. Own work. */
-import { isHtmlDocPath, stripHtmlToText } from '@anywhereai/docs'
+import {
+  classifyDocDisplayTier,
+  isHtmlDocPath,
+  parseFrontmatter,
+  resolveDocAudience,
+  stripHtmlToText,
+  type DocAudience,
+  type DocDisplayTier,
+} from '@anywhereai/docs'
 import { readRevisionBody, resolveRevisionRows } from './history.ts'
 import type { DocQ as Queryable } from './types.ts'
 import type { DocRow } from './types.ts'
@@ -8,6 +16,28 @@ import { detectPgvectorReady, vectorLiteral, type EmbeddingClient } from './embe
 const likeEscape = (s: string): string => s.replace(/[\\%_]/g, (m) => '\\' + m)
 const HAS_CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
 const HTML_SAFE_BODY_SQL = "CASE WHEN path ~* '\\.html?$' AND fts_tokens <> '' THEN fts_tokens ELSE body END"
+/**
+ * SQL path priority tier for search ordering so human main docs sort ahead of agent/system paths
+ * (`bots/*`, `handoffs/*`, `system/*`, `AGENTS.md`, `_module.md`, `projects/.../config`, task details)
+ * BEFORE `LIMIT` truncation — preventing alphabetical `bots/*`/`handoffs/*` paths from crowding out
+ * human main docs in CJK / substring queries.
+ */
+const SEARCH_PATH_TIER_SQL = `CASE
+  WHEN LOWER(path) = 'bots' OR LOWER(path) LIKE 'bots/%'
+    OR LOWER(path) = 'handoffs' OR LOWER(path) LIKE 'handoffs/%'
+    OR LOWER(path) = 'system' OR LOWER(path) LIKE 'system/%'
+    OR LOWER(path) = 'agents.md' OR LOWER(path) LIKE '%/agents.md'
+    OR LOWER(path) = '_module.md' OR LOWER(path) LIKE '%/_module.md'
+    OR LOWER(path) LIKE 'projects/%/config'
+    OR LOWER(path) LIKE 'inbox/task-details/%'
+    OR LOWER(path) LIKE 'inbox/tasks/%'
+    OR LOWER(path) LIKE '%/task-details/%'
+    OR LOWER(path) LIKE 'projects/%/tasks/%'
+  THEN 2
+  WHEN LOWER(path) LIKE 'projects/%/log'
+  THEN 1
+  ELSE 0
+END`
 /** Shared SQL predicate restricting queries to documents visible to agents (excludes `sealed/` case-insensitively and `agent_access='none'`). */
 export const AGENT_VISIBLE_DOC_SQL = "agent_access <> 'none' AND LOWER(path) <> 'sealed' AND LOWER(path) NOT LIKE 'sealed/%'"
 export type DocMeta = Omit<DocRow, 'body'>
@@ -104,6 +134,46 @@ export interface SearchHit {
   matchedBy?: ('vector' | 'fts' | 'substring')[]
   ftsRank?: number
   vectorScore?: number
+  /** Effective document audience (`'human' | 'agent'`) derived from path & frontmatter. */
+  audience?: DocAudience
+  /** Frontmatter `type` value when present on Markdown docs. */
+  docType?: string
+  /** E1 logical display tier (`'main' | 'ai_memory' | 'project_log' | 'agent_system'`). */
+  displayTier?: DocDisplayTier
+}
+
+function unquoteFmScalar(raw: string | undefined): string {
+  if (!raw) return ''
+  const v = raw.replace(/\s+#.*$/, '').trim()
+  if (v.length >= 2 && ((v[0] === '"' && v.endsWith('"')) || (v[0] === "'" && v.endsWith("'")))) {
+    return v.slice(1, -1).trim()
+  }
+  return v
+}
+
+function extractSearchHitMeta(path: string, body: string | undefined): {
+  audience: DocAudience
+  docType?: string
+  displayTier: DocDisplayTier
+} {
+  const safeBody = typeof body === 'string' && !isHtmlDocPath(path) ? body : undefined
+  let docType: string | undefined
+  if (safeBody) {
+    const fm = parseFrontmatter(safeBody)
+    if (fm && !('unclosed' in fm)) {
+      const t = unquoteFmScalar(fm.fields.type)
+      if (t) docType = t
+    }
+  }
+  const audience = resolveDocAudience(path, docType, safeBody)
+  const displayTier = classifyDocDisplayTier(path, docType, safeBody)
+  return { audience, ...(docType ? { docType } : {}), displayTier }
+}
+
+function displayTierRank(tier: DocDisplayTier | undefined): number {
+  if (tier === 'agent_system') return 2
+  if (tier === 'project_log') return 1
+  return 0
 }
 
 /**
@@ -198,26 +268,27 @@ async function lexicalSearch(
     const ftsQuery = words !== '' ? words : trimmed
     const ftsFilter = filterClause(1, o)
     const ftsArgs = [ftsQuery, ...ftsFilter.args, limit]
-    const fts = await q.query<{ path: string; revision: number; lang: 'zh' | 'en'; body: string; rank: number; snippet: string }>(
+    const fts = await q.query<{ path: string; revision: number; lang: 'zh' | 'en'; body?: string; rank: number; snippet: string }>(
       `WITH q AS (SELECT plainto_tsquery('simple', $1) AS query),
             ranked AS (
               SELECT path, revision, lang, body, fts_tokens, ts_rank(fts, q.query)::float8 AS rank
                 FROM documents, q
                WHERE fts @@ q.query ${ftsFilter.sql}
-               ORDER BY rank DESC, path COLLATE "C"
+               ORDER BY rank DESC, ${SEARCH_PATH_TIER_SQL} ASC, path COLLATE "C"
                LIMIT $${String(ftsArgs.length)}
             )
        SELECT path, revision, lang, body, rank,
               ts_headline('simple', ${HTML_SAFE_BODY_SQL}, (SELECT query FROM q), 'MaxWords=24, MinWords=8, ShortWord=0') AS snippet
          FROM ranked
-        ORDER BY rank DESC, path COLLATE "C"`,
+        ORDER BY rank DESC, ${SEARCH_PATH_TIER_SQL} ASC, path COLLATE "C"`,
       ftsArgs,
     )
     if (fts.rows.length > 0) {
       return {
         mode: 'fts',
         hits: fts.rows.map((r) => {
-          const line = isHtmlDocPath(r.path) ? undefined : findFirstMatchLine(r.body, trimmed)
+          const line = isHtmlDocPath(r.path) ? undefined : findFirstMatchLine(r.body ?? '', trimmed)
+          const meta = extractSearchHitMeta(r.path, r.body)
           return {
             path: r.path,
             revision: r.revision,
@@ -228,16 +299,22 @@ async function lexicalSearch(
             score: r.rank,
             ftsRank: r.rank,
             matchedBy: ['fts'],
+            ...meta,
           }
         }),
       }
     }
   }
   const pat = '%' + likeEscape(trimmed) + '%'
+  const subFetchLimit = Math.min(Math.max(limit * 2, 60), 200)
   const subFilter = filterClause(1, o)
-  const subArgs = [pat, ...subFilter.args, limit]
+  const subArgs = [pat, ...subFilter.args, subFetchLimit]
   let sub = await q.query<{ path: string; revision: number; lang: 'zh' | 'en'; body: string }>(
-    `SELECT path, revision, lang, body FROM documents WHERE (${HTML_SAFE_BODY_SQL} ILIKE $1 ESCAPE '\\' OR path ILIKE $1 ESCAPE '\\') ${subFilter.sql} ORDER BY path COLLATE "C" LIMIT $${String(subArgs.length)}`,
+    `SELECT path, revision, lang, body
+       FROM documents
+      WHERE (${HTML_SAFE_BODY_SQL} ILIKE $1 ESCAPE '\\' OR path ILIKE $1 ESCAPE '\\') ${subFilter.sql}
+      ORDER BY ${SEARCH_PATH_TIER_SQL} ASC, path COLLATE "C"
+      LIMIT $${String(subArgs.length)}`,
     subArgs,
   )
   if (sub.rows.length === 0) {
@@ -246,29 +323,40 @@ async function lexicalSearch(
       const termPats = terms.map((t) => '%' + likeEscape(t) + '%')
       const termPreds = terms.map((_, i) => `(${HTML_SAFE_BODY_SQL} ILIKE $${String(i + 1)} ESCAPE '\\' OR path ILIKE $${String(i + 1)} ESCAPE '\\')`).join(' AND ')
       const multiFilter = filterClause(terms.length, o)
-      const multiArgs = [...termPats, ...multiFilter.args, limit]
+      const multiArgs = [...termPats, ...multiFilter.args, subFetchLimit]
       sub = await q.query<{ path: string; revision: number; lang: 'zh' | 'en'; body: string }>(
-        `SELECT path, revision, lang, body FROM documents WHERE ${termPreds} ${multiFilter.sql} ORDER BY path COLLATE "C" LIMIT $${String(multiArgs.length)}`,
+        `SELECT path, revision, lang, body
+           FROM documents
+          WHERE ${termPreds} ${multiFilter.sql}
+          ORDER BY ${SEARCH_PATH_TIER_SQL} ASC, path COLLATE "C"
+          LIMIT $${String(multiArgs.length)}`,
         multiArgs,
       )
     }
   }
-  return {
-    mode: 'substring',
-    hits: sub.rows.map((r) => {
+  const rankedSubHits: SearchHit[] = sub.rows
+    .map((r) => {
       const html = isHtmlDocPath(r.path)
-      const line = html ? undefined : findFirstMatchLine(r.body, trimmed)
+      const line = html ? undefined : findFirstMatchLine(r.body ?? '', trimmed)
+      const meta = extractSearchHitMeta(r.path, r.body)
       return {
         path: r.path,
         revision: r.revision,
         lang: r.lang,
         rank: 0,
         score: 0,
-        matchedBy: ['substring'],
-        snippet: snippetOf(html ? stripHtmlToText(r.body) : r.body, trimmed),
+        matchedBy: ['substring'] as ('vector' | 'fts' | 'substring')[],
+        snippet: snippetOf(html ? stripHtmlToText(r.body ?? '') : (r.body ?? ''), trimmed),
         ...(line !== undefined ? { line } : {}),
+        ...meta,
       }
-    }),
+    })
+    .sort((a, b) => displayTierRank(a.displayTier) - displayTierRank(b.displayTier) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+    .slice(0, limit)
+
+  return {
+    mode: 'substring',
+    hits: rankedSubHits,
   }
 }
 
@@ -352,6 +440,9 @@ export async function searchDocs(q: Queryable, text: string, o: SearchOpts = {})
     matchedBy: ('vector' | 'fts' | 'substring')[]
     ftsRank?: number
     vectorScore?: number
+    audience?: DocAudience
+    docType?: string
+    displayTier?: DocDisplayTier
   }
   const byPath = new Map<string, CombinedEntry>()
 
@@ -370,6 +461,9 @@ export async function searchDocs(q: Queryable, text: string, o: SearchOpts = {})
       rrf: 0.5 / (K + lexPos),
       matchedBy: [lex.mode],
       ...(lex.mode === 'fts' ? { ftsRank: h.rank } : {}),
+      ...(h.audience ? { audience: h.audience } : {}),
+      ...(h.docType ? { docType: h.docType } : {}),
+      ...(h.displayTier ? { displayTier: h.displayTier } : {}),
     })
   }
 
@@ -388,6 +482,7 @@ export async function searchDocs(q: Queryable, text: string, o: SearchOpts = {})
     } else {
       const html = isHtmlDocPath(v.path)
       const line = html ? undefined : findFirstMatchLine(v.body, text)
+      const meta = extractSearchHitMeta(v.path, v.body)
       byPath.set(v.path, {
         path: v.path,
         revision: v.revision,
@@ -397,12 +492,13 @@ export async function searchDocs(q: Queryable, text: string, o: SearchOpts = {})
         rrf: vecTerm,
         matchedBy: ['vector'],
         vectorScore: v.vscore,
+        ...meta,
       })
     }
   }
 
   const hits: SearchHit[] = [...byPath.values()]
-    .sort((a, b) => (b.rrf - a.rrf) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+    .sort((a, b) => (b.rrf - a.rrf) || (displayTierRank(a.displayTier) - displayTierRank(b.displayTier)) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
     .slice(0, limit)
     .map((e) => ({
       path: e.path,
@@ -415,6 +511,9 @@ export async function searchDocs(q: Queryable, text: string, o: SearchOpts = {})
       matchedBy: e.matchedBy,
       ...(e.ftsRank !== undefined ? { ftsRank: e.ftsRank } : {}),
       ...(e.vectorScore !== undefined ? { vectorScore: e.vectorScore } : {}),
+      ...(e.audience ? { audience: e.audience } : {}),
+      ...(e.docType ? { docType: e.docType } : {}),
+      ...(e.displayTier ? { displayTier: e.displayTier } : {}),
     }))
 
   return { mode: 'hybrid', hits }

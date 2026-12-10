@@ -317,6 +317,16 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
       throw new ProtocolError('E_NOT_FOUND', 'document asset not found')
     }
 
+    const lowerPath = row.path.toLowerCase()
+    if (row.media_type === 'text/html' || lowerPath.endsWith('.html') || lowerPath.endsWith('.htm')) {
+      throw new ProtocolError('E_FORBIDDEN', 'HTML files cannot be served from the asset endpoint')
+    }
+    const isSvg = row.media_type === 'image/svg+xml' || lowerPath.endsWith('.svg')
+    const responseContentType = row.media_type === 'text/csv' || row.media_type === 'text/tab-separated-values'
+      ? `${row.media_type}; charset=utf-8`
+      : row.media_type
+    const contentDisposition = isSvg ? 'attachment' : 'inline'
+
     const etag = `"${row.sha256}"`
     const ifNoneMatch = req.headers['if-none-match']
     if (typeof ifNoneMatch === 'string' && ifNoneMatch.split(',').map((s) => s.trim()).includes(etag)) {
@@ -324,16 +334,59 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
       return ''
     }
 
+    const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : ''
+    if (rangeHeader && row.size_bytes > 0) {
+      const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader)
+      if (!m || (m[1] === '' && m[2] === '')) {
+        void reply.status(416).header('content-range', `bytes */${String(row.size_bytes)}`)
+        return ''
+      }
+      let start: number
+      let end: number
+      if (m[1] === '') {
+        const suffix = Number(m[2])
+        if (!Number.isFinite(suffix) || suffix <= 0) {
+          void reply.status(416).header('content-range', `bytes */${String(row.size_bytes)}`)
+          return ''
+        }
+        start = Math.max(0, row.size_bytes - suffix)
+        end = row.size_bytes - 1
+      } else {
+        start = Number(m[1])
+        end = m[2] === '' ? row.size_bytes - 1 : Math.min(Number(m[2]), row.size_bytes - 1)
+      }
+      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= row.size_bytes || start > end) {
+        void reply.status(416).header('content-range', `bytes */${String(row.size_bytes)}`)
+        return ''
+      }
+      const chunkLen = end - start + 1
+      void reply
+        .status(206)
+        .header('content-type', responseContentType)
+        .header('content-length', String(chunkLen))
+        .header('content-range', `bytes ${String(start)}-${String(end)}/${String(row.size_bytes)}`)
+        .header('accept-ranges', 'bytes')
+        .header('etag', etag)
+        .header('x-doc-asset-path', encodeURIComponent(row.path))
+        .header('access-control-expose-headers', 'x-doc-asset-path,etag,content-range,accept-ranges')
+        .header('cache-control', 'private, no-cache')
+        .header('x-content-type-options', 'nosniff')
+        .header('content-security-policy', "default-src 'none'; sandbox")
+        .header('content-disposition', contentDisposition)
+      return reply.send(assetStore.openReadStream(row.sha256, { start, end }))
+    }
+
     void reply
-      .header('content-type', row.media_type)
+      .header('content-type', responseContentType)
       .header('content-length', String(row.size_bytes))
+      .header('accept-ranges', 'bytes')
       .header('etag', etag)
       .header('x-doc-asset-path', encodeURIComponent(row.path))
-      .header('access-control-expose-headers', 'x-doc-asset-path,etag')
+      .header('access-control-expose-headers', 'x-doc-asset-path,etag,accept-ranges')
       .header('cache-control', 'private, no-cache')
       .header('x-content-type-options', 'nosniff')
       .header('content-security-policy', "default-src 'none'; sandbox")
-      .header('content-disposition', 'inline')
+      .header('content-disposition', contentDisposition)
 
     return reply.send(assetStore.openReadStream(row.sha256))
   })

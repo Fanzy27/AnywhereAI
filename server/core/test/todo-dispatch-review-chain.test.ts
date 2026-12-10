@@ -295,16 +295,20 @@ describe('Todo -> Dispatch -> Receipt -> Acceptance chain', () => {
       assert.equal(attached.new_session, false, 'must NOT open a new session when continuing an existing one')
       assert.equal(workH.opens.length, openCountBefore, 'node.session.open must not be called on auto-attach')
 
-      // Project Bot passing reply_to="chief" on todo_id dispatch is still rejected
-      const forbiddenReplyTo = await mcpCall(env, botTok, 'agent_send', {
+      // Project Bot may explicitly pass reply_to="chief" on todo_id dispatch (default remains "bot"),
+      // keeping single-owner ticket ownership on the Project Bot while routing completion receipt to Chief.
+      const allowedReplyTo = await mcpCall(env, botTok, 'agent_send', {
         todo_id: todoId2,
         session: 'ses_hist_1',
-        message: 'test',
+        message: 'test direct chief receipt',
         reply_to: 'chief',
-        request_id: 'req-forbid-replyto',
+        request_id: 'req-allow-replyto-chief',
       })
-      assert.equal(forbiddenReplyTo.ok, false)
-      assert.equal(forbiddenReplyTo.code, 'E_FORBIDDEN')
+      assert.equal(allowedReplyTo.ok, true, JSON.stringify(allowedReplyTo))
+      const replyToRow = (await env.db.query<{ reply_to: string }>(
+        `SELECT reply_to FROM agent_dispatch_receipts WHERE request_id = 'req-allow-replyto-chief'`,
+      )).rows[0]
+      assert.equal(replyToRow?.reply_to, 'chief')
 
       // 5) Ad-hoc `agent_send` WITHOUT `todo_id` STILL receives `[收口提醒]` (with backfill reminder) on completion
       await workDev.upsertSession('ses_adhoc_1', { agentId: 'claude', title: '临时补表', cwd: '/repo/demo-research' })

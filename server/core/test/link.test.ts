@@ -149,7 +149,7 @@ test('deliver: ledger makes it idempotent; unknown outcome is never re-sent; off
   assert.equal((await env.http('POST', '/api/v1/sessions/nope/messages', { body: { text: 'x' } })).status, 404)
   // stop passes through
   d.handlers.set('node.session.stop', () => ({ stopped: true, droppedInputs: 0 }))
-  assert.deepEqual((await env.http('POST', '/api/v1/sessions/dl-s/stop', { body: {} })).body, { stopped: true, droppedInputs: 0 })
+  assert.deepEqual((await env.http('POST', '/api/v1/sessions/dl-s/stop', { body: {} })).body, { stopped: true, droppedInputs: 0, humanStopped: true, pausedTaskIds: [] })
   // archive: device first, then the hub
   d.handlers.set('node.session.archive', () => ({ archived: true }))
   assert.equal((await env.http('POST', '/api/v1/sessions/dl-s/archive', { body: {} })).body.archived, true)

@@ -187,9 +187,10 @@ export class ProactiveScheduler {
   private readonly push: PushService | undefined
   private readonly notifications: Notifications | undefined
   private readonly enqueueManagedDailyDigest: (() => Promise<boolean>) | undefined
+  private readonly drainExpiredHumanLeases: ((now: number) => Promise<number>) | undefined
   private readonly now: () => number
-  constructor(o: { db: Db; log: Log; wakes: ChiefWakes; reminders?: Reminders; daily?: DailyDigest; policy?: ProactivitySettings; rules?: Rules; watchers?: WatchersService; reports?: PeriodicReportRunner; memoryDistiller?: NightlyMemoryDistiller; push?: PushService; notifications?: Notifications; enqueueManagedDailyDigest?: () => Promise<boolean>; now?: () => number }) {
-    this.db = o.db; this.log = o.log; this.wakes = o.wakes; this.reminders = o.reminders; this.daily = o.daily; this.policy = o.policy; this.rules = o.rules; this.watchers = o.watchers; this.reports = o.reports; this.memoryDistiller = o.memoryDistiller; this.push = o.push; this.notifications = o.notifications; this.enqueueManagedDailyDigest = o.enqueueManagedDailyDigest; this.now = o.now ?? Date.now
+  constructor(o: { db: Db; log: Log; wakes: ChiefWakes; reminders?: Reminders; daily?: DailyDigest; policy?: ProactivitySettings; rules?: Rules; watchers?: WatchersService; reports?: PeriodicReportRunner; memoryDistiller?: NightlyMemoryDistiller; push?: PushService; notifications?: Notifications; enqueueManagedDailyDigest?: () => Promise<boolean>; drainExpiredHumanLeases?: (now: number) => Promise<number>; now?: () => number }) {
+    this.db = o.db; this.log = o.log; this.wakes = o.wakes; this.reminders = o.reminders; this.daily = o.daily; this.policy = o.policy; this.rules = o.rules; this.watchers = o.watchers; this.reports = o.reports; this.memoryDistiller = o.memoryDistiller; this.push = o.push; this.notifications = o.notifications; this.enqueueManagedDailyDigest = o.enqueueManagedDailyDigest; this.drainExpiredHumanLeases = o.drainExpiredHumanLeases; this.now = o.now ?? Date.now
   }
 
   start(): void {
@@ -251,11 +252,18 @@ export class ProactiveScheduler {
         {
           db: this.db,
           ...(this.notifications ? { notifications: this.notifications } : {}),
+          ...(this.push ? { push: this.push } : {}),
           ...(this.policy ? { proactivity: this.policy } : {}),
           log: this.log,
         },
         this.now(),
       )
+      if (this.stopped) return
+      if (this.drainExpiredHumanLeases) {
+        await this.drainExpiredHumanLeases(this.now()).catch((err: unknown) => {
+          this.log.warn({ err: (err as Error).message }, 'drainExpiredHumanLeases failed')
+        })
+      }
       if (this.stopped) return
       await this.taskStallTick(settings)
       if (this.stopped) return
@@ -266,7 +274,7 @@ export class ProactiveScheduler {
       if (this.rules) {
         for (const a of await this.rules.fireDue(this.now(), tz, { lookbackMs: 120_000 })) {
           await this.wakes.enqueue({ ...a, hidden: true })
-          if (a.payload.actionKind !== 'ignore') {
+          if (a.payload.actionKind !== 'ignore' && !a.targetAgentId) {
             this.push?.dispatchAsync({
               payload: {
                 title: `定时提醒：${a.payload.ruleName}`.slice(0, 120),
@@ -300,8 +308,8 @@ export class ProactiveScheduler {
     for (let page = 0; page < 40 && !this.stopped; page++) {
       const rows = (
         cursorDueAt === undefined
-          ? await this.db.query<{ id: string; title: string; body: string; due_at: string | number }>(
-              `SELECT r.id, r.title, r.body, r.due_at
+          ? await this.db.query<{ id: string; title: string; body: string; due_at: string | number; agent_id: string | null }>(
+              `SELECT r.id, r.title, r.body, r.due_at, r.agent_id
                  FROM reminders r
                 WHERE r.status = 'pending' AND r.due_at <= $1
                   AND NOT EXISTS (SELECT 1 FROM chief_wakes w WHERE w.dedupe_key = 'reminder:' || r.id)
@@ -309,8 +317,8 @@ export class ProactiveScheduler {
                 LIMIT $2`,
               [now, batchSize],
             )
-          : await this.db.query<{ id: string; title: string; body: string; due_at: string | number }>(
-              `SELECT r.id, r.title, r.body, r.due_at
+          : await this.db.query<{ id: string; title: string; body: string; due_at: string | number; agent_id: string | null }>(
+              `SELECT r.id, r.title, r.body, r.due_at, r.agent_id
                  FROM reminders r
                 WHERE r.status = 'pending' AND r.due_at <= $1
                   AND (r.due_at > $2 OR (r.due_at = $2 AND r.id > $3))
@@ -323,25 +331,29 @@ export class ProactiveScheduler {
       if (rows.length === 0) break
       for (const row of rows) {
         const dueAt = Number(row.due_at)
+        const targetAgentId = row.agent_id && row.agent_id.trim() !== '' && row.agent_id !== 'chief' ? row.agent_id : null
         await this.wakes.enqueue({
           kind: 'reminder_due', priority: 85, dedupeKey: `reminder:${row.id}`, hidden: true,
+          ...(targetAgentId ? { targetAgentId } : {}),
           expiresAt: Math.max(this.now(), dueAt) + 2 * 3_600_000,
           text: `提醒到期：${row.title}${row.body ? `｜${row.body}` : ''}。请用自然简洁的一两句话直接提醒用户，不要在回复中出现内部编号或系统说明。`,
-          payload: { reminderId: row.id, title: row.title, body: row.body || null, dueAt },
+          payload: { reminderId: row.id, title: row.title, body: row.body || null, dueAt, ...(targetAgentId ? { targetAgentId } : {}) },
         })
-        this.push?.dispatchAsync({
-          payload: {
-            title: `提醒到期：${row.title}`.slice(0, 120),
-            body: (row.body || row.title).slice(0, 180),
-            kind: 'reminder_due',
-            tag: `rem:${row.id}`,
-            url: '#/today',
-            priority: 85,
-            ts: this.now(),
-          },
-          dedupeKey: `push:rem:${row.id}`,
-          urgency: 'high',
-        })
+        if (!targetAgentId) {
+          this.push?.dispatchAsync({
+            payload: {
+              title: `提醒到期：${row.title}`.slice(0, 120),
+              body: (row.body || row.title).slice(0, 180),
+              kind: 'reminder_due',
+              tag: `rem:${row.id}`,
+              url: '#/today',
+              priority: 85,
+              ts: this.now(),
+            },
+            dedupeKey: `push:rem:${row.id}`,
+            urgency: 'high',
+          })
+        }
       }
       if (rows.length < batchSize) break
       const last = rows[rows.length - 1]!

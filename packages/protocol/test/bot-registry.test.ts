@@ -1,7 +1,12 @@
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  AgentScanParamsSchema,
+  AgentScanResultSchema,
+  AgentSetEnabledParamsSchema,
+  AgentSetEnabledResultSchema,
   DEFAULT_BOT_EXECUTION_MODE,
+  METHODS,
   BATCH3_ENABLED_CLI_EXECUTORS,
   BOT_MEMORY_ALL_TOOLS,
   BotCircuitBreakerStateSchema,
@@ -517,5 +522,49 @@ describe('bot-registry protocol contracts', () => {
     assert.equal(classifyFailure('agent executor error: Error 400, Message: API key not valid., reason:API_KEY_INVALID'), 'auth')
     assert.equal(classifyFailure('UNAUTHENTICATED: token expired'), 'auth')
     assert.equal(classifyFailure('token revoked by user'), 'auth')
+  })
+
+  test('Remote device CLI/ACP agent scan & set_enabled RPC contracts', () => {
+    assert.equal(METHODS['node.agent.scan'].direction, 'hub_to_device')
+    assert.equal(METHODS['node.agent.scan'].sideEffects, false)
+    assert.equal(METHODS['node.agent.set_enabled'].direction, 'hub_to_device')
+    assert.equal(METHODS['node.agent.set_enabled'].sideEffects, true)
+
+    const scanReq = AgentScanParamsSchema.parse({ force: true, includeMissing: true })
+    assert.equal(scanReq.force, true)
+
+    const scanRes = AgentScanResultSchema.parse({
+      agents: [
+        {
+          id: 'antigravity',
+          name: 'Antigravity',
+          command: 'agy',
+          args: ['acp'],
+          installed: true,
+          path: '/usr/local/bin/agy',
+          version: '1.5.28',
+          selected: false,
+          readiness: 'ready',
+          configured: true,
+          signedIn: 'yes',
+          transport: 'acp',
+        },
+      ],
+      enabledIds: [],
+      cliHomeDir: '/var/lib/anywhereai-chief/home',
+      scannedAt: Date.now(),
+    })
+    assert.equal(scanRes.agents[0]?.id, 'antigravity')
+
+    const setReq = AgentSetEnabledParamsSchema.parse({ add: ['antigravity'] })
+    assert.deepEqual(setReq.add, ['antigravity'])
+
+    const setRes = AgentSetEnabledResultSchema.parse({
+      enabledIds: ['antigravity'],
+      addedIds: ['antigravity'],
+      removedIds: [],
+      agents: [{ ...scanRes.agents[0]!, selected: true }],
+    })
+    assert.deepEqual(setRes.enabledIds, ['antigravity'])
   })
 })

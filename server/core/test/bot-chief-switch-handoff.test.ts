@@ -296,6 +296,9 @@ test('Chief switch generates Vault handoff doc, captures graceful handover memo,
     const firstSend = mac.sends[0]!
     assert.equal(firstSend.params.hidden, true, 'takeover wake delivered with hidden=true')
     assert.ok(firstSend.effectivePrompt.includes(docPath), 'takeover wake references Vault handoff doc path')
+    assert.ok(firstSend.effectivePrompt.includes('doc_read'), 'takeover wake instructs incoming executor to doc_read handoff doc')
+    assert.ok(firstSend.effectivePrompt.includes('不要输出 `[NO_REPLY]`'), 'takeover wake asks incoming executor for concise visible confirmation')
+    assert.ok(firstSend.effectivePrompt.includes('沙盒隔离边界'), 'isolated CLI/ACP role contract includes sandbox boundary clause')
     const handoffSection = firstSend.params.contextEnvelope.sections.find((s: any) => s.kind === 'handoff')
     assert.ok(handoffSection, 'first turn after switch injects handoff section')
     assert.ok(handoffSection.text.includes(docPath), 'handoff section links Vault handoff doc')

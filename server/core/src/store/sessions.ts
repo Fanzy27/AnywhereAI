@@ -38,7 +38,8 @@ export interface SessionListFilter { deviceId?: string | undefined; agentId?: st
 
 const SESSION_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
   no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_read_at, last_turn_reason, last_preview,
-  plan_mode, mode_id, available_modes, commands, project_id, project_pin, working_mode, background_tasks, bot_id, execution_mode, executor_kind, rebound_at, rebound_switch_id`
+  plan_mode, mode_id, available_modes, commands, project_id, project_pin, working_mode, background_tasks, bot_id, execution_mode, executor_kind, rebound_at, rebound_switch_id,
+  last_human_turn_at, human_lease_until, human_presence_mode, last_human_stopped_at`
 
 /**
  * Columns the per-batch append needs. The slash-command / mode catalogs (often 10–30 KB of JSONB) and the queue are left
@@ -47,7 +48,8 @@ const SESSION_COLS = `id, agent_id, device_id, title, title_source, model, effor
  */
 const APPEND_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
   no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue_revision, created_at, last_at, last_read_at, last_turn_reason, last_preview,
-  plan_mode, mode_id, project_id, project_pin, working_mode, background_tasks, bot_id, execution_mode, executor_kind, rebound_at, rebound_switch_id`
+  plan_mode, mode_id, project_id, project_pin, working_mode, background_tasks, bot_id, execution_mode, executor_kind, rebound_at, rebound_switch_id,
+  last_human_turn_at, human_lease_until, human_presence_mode, last_human_stopped_at`
 
 /** Streaming kinds whose batches may leave the indexed `last_at` untouched for up to LAST_AT_COALESCE_MS (so the row update can be HOT). */
 const STREAMING_KINDS = new Set(['text_delta', 'tool_call_input_delta'])

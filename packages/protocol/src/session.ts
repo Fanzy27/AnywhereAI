@@ -84,5 +84,13 @@ export const SessionMetaSchema = looseObject({
   executorKind: z.enum(['dsh-builtin', 'local-cli', 'acp', 'external-mcp', 'custom']).optional(),
   /** Timestamp of the most recent lossless execution-mode / executor rebind. */
   reboundAt: EpochMs.nullable().optional(),
+  /** Last time a human directly sent a message in this session (epoch ms). */
+  lastHumanTurnAt: EpochMs.nullable().optional(),
+  /** Active human soft-lease expiry (epoch ms); blocks autonomous Bot write dispatches while > now. */
+  humanLeaseUntil: EpochMs.nullable().optional(),
+  /** Human presence mode: 'observer' (viewing only, no lease) or 'active' (typing/sent/taken over). */
+  humanPresenceMode: z.enum(['observer', 'active']).nullable().optional(),
+  /** Last time the user manually stopped/archived this session (epoch ms; enforces human-stop hard halt). */
+  lastHumanStoppedAt: EpochMs.nullable().optional(),
 })
 export type SessionMeta = z.infer<typeof SessionMetaSchema>

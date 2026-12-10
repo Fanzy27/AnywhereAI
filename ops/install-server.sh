@@ -539,6 +539,8 @@ SUPBIN
     printf 'umask 0077\n'
     printf 'ROOT=%q\n' "$ROOT"
     printf 'STATE_DIR=%q\n' "$STATE_DIR"
+    printf 'DATA_DIR=%q\n' "$DATA_DIR"
+    printf 'BACKUP_DIR=%q\n' "${BACKUP_DIR:-/var/lib/anywhereai/backups}"
     printf 'RUN_DIR=%q\n' "$RUN_DIR"
     printf 'LOG_DIR=%q\n' "$LOG_DIR"
     cat <<'CTLBIN'
@@ -735,8 +737,24 @@ case "$ACTION" in
   rollback)
     do_rollback "${2:-}"
     ;;
+  upgrade)
+    shift
+    if [ ! -f "$ROOT/current/ops/upgrade-server.sh" ]; then
+      echo "upgrade-server.sh not found in $ROOT/current/ops/" >&2
+      exit 1
+    fi
+    umask 0022
+    exec env \
+      AA_INSTALL_ROOT="$ROOT" \
+      AA_STATE_DIR="$STATE_DIR" \
+      AA_DATA_DIR="$DATA_DIR" \
+      AA_BACKUP_DIR="$BACKUP_DIR" \
+      AA_RUN_DIR="$RUN_DIR" \
+      AA_LOG_DIR="$LOG_DIR" \
+      bash "$ROOT/current/ops/upgrade-server.sh" "$@"
+    ;;
   *)
-    echo "Usage: $0 {start|stop|restart|reload|status|logs|rollback} [core|chief|caddy|ip-renew|all|<release>]" >&2
+    echo "Usage: $0 {start|stop|restart|reload|status|logs|rollback|upgrade} [core|chief|caddy|ip-renew|all|<release>]" >&2
     exit 2
     ;;
 esac

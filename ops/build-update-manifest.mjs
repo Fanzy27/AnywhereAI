@@ -14,7 +14,7 @@
  *     --migrations server/core/migrations \
  *     --out collected/update-manifest.json
  */
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync, sign as cryptoSign } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -69,13 +69,32 @@ function inspectAsset(dir, filename, baseUrl, extra = {}) {
   }
 }
 
+/** Canonical deterministic JSON representation of `update-manifest.json` (excluding signature fields) for Ed25519 signing. */
+export function canonicalUpdateManifestPayload(manifest) {
+  const sortDeep = (val) => {
+    if (Array.isArray(val)) return val.map(sortDeep)
+    if (val && typeof val === 'object') {
+      const out = {}
+      for (const k of Object.keys(val).sort()) {
+        if (k === 'signature' || k === 'signatureAlg') continue
+        out[k] = sortDeep(val[k])
+      }
+      return out
+    }
+    return val
+  }
+  return JSON.stringify(sortDeep(manifest))
+}
+
 export function buildUpdateManifest(opts = {}) {
   const dir = resolve(opts.dir || '.')
   const repo = String(opts.repo || process.env.AA_GITHUB_REPO || 'Fanzy27/AnywhereAI').trim()
   const rootPkgPath = join(REPO_ROOT, 'package.json')
-  const fallbackVersion = existsSync(rootPkgPath)
-    ? JSON.parse(readFileSync(rootPkgPath, 'utf8')).version
-    : '0.1.1'
+  const rootPkg = existsSync(rootPkgPath) ? JSON.parse(readFileSync(rootPkgPath, 'utf8')) : {}
+  const fallbackVersion = rootPkg.version || '0.1.2'
+  const pkgWebMinNative = typeof rootPkg?.anywhereai?.webCompatMinNativeVersion === 'string'
+    ? rootPkg.anywhereai.webCompatMinNativeVersion.trim()
+    : ''
   const { tag, version } = normalizeTagAndVersion(opts.tag, fallbackVersion)
   const releaseUrl = `https://github.com/${repo}/releases/tag/${encodeURIComponent(tag)}`
   const baseUrl = String(
@@ -93,25 +112,30 @@ export function buildUpdateManifest(opts = {}) {
   const macX64Dmg = inspectAsset(dir, 'AnywhereAI-mac-x64.dmg', baseUrl)
   const macArmZip = inspectAsset(dir, 'AnywhereAI-mac-arm64.zip', baseUrl, {
     strategy: 'in-app',
+    installKind: 'swap',
     ...(macArmDmg ? { fallbackUrl: macArmDmg.url, fallbackFilename: macArmDmg.filename } : {}),
   })
   const macX64Zip = inspectAsset(dir, 'AnywhereAI-mac-x64.zip', baseUrl, {
     strategy: 'in-app',
+    installKind: 'swap',
     ...(macX64Dmg ? { fallbackUrl: macX64Dmg.url, fallbackFilename: macX64Dmg.filename } : {}),
   })
 
   const linuxAppImage = inspectAsset(dir, 'AnywhereAI-linux-x64.AppImage', baseUrl, {
     strategy: 'in-app',
+    installKind: 'swap',
   })
   const linuxDeb = inspectAsset(dir, 'AnywhereAI-linux-x64.deb', baseUrl, {
     strategy: 'remind',
   })
   const winExe = inspectAsset(dir, 'AnywhereAI-win-x64.exe', baseUrl, {
-    strategy: 'remind',
+    strategy: 'in-app',
+    installKind: 'installer',
     signed: opts.winSigned === true,
   })
   const androidApk = inspectAsset(dir, 'AnywhereAI-android.apk', baseUrl, {
-    strategy: 'remind',
+    strategy: 'in-app',
+    installKind: 'apk',
   })
 
   const platforms = {}
@@ -149,7 +173,32 @@ export function buildUpdateManifest(opts = {}) {
     latestMigration: migrations.length > 0 ? migrations[migrations.length - 1] : null,
   }
 
-  return {
+  const webBundleMetaPath = join(dir, 'anywhereai-web-bundle.meta.json')
+  let webBundleMeta = null
+  if (existsSync(webBundleMetaPath)) {
+    try {
+      webBundleMeta = JSON.parse(readFileSync(webBundleMetaPath, 'utf8'))
+    } catch {
+      webBundleMeta = null
+    }
+  }
+  const defaultMinNative = (() => {
+    if (pkgWebMinNative) return pkgWebMinNative
+    const m = /^(\d+)\.(\d+)\./.exec(version)
+    return m ? `${Number(m[1])}.${Number(m[2])}.0` : version
+  })()
+  const webBundle = inspectAsset(dir, 'anywhereai-web-bundle.tar.gz', baseUrl, {
+    strategy: 'hot-reload',
+    webVersion: typeof webBundleMeta?.webVersion === 'string' && webBundleMeta.webVersion.trim()
+      ? webBundleMeta.webVersion.trim()
+      : version,
+    minNativeVersion: typeof webBundleMeta?.minNativeVersion === 'string' && webBundleMeta.minNativeVersion.trim()
+      ? webBundleMeta.minNativeVersion.trim()
+      : (opts.webMinNativeVersion || defaultMinNative),
+    signed: Boolean(webBundleMeta?.signed),
+  })
+
+  const manifest = {
     schemaVersion: 1,
     version,
     tag,
@@ -158,8 +207,18 @@ export function buildUpdateManifest(opts = {}) {
     releaseUrl,
     releaseNotes,
     platforms,
+    ...(webBundle ? { webBundle } : {}),
     server,
   }
+
+  const signKeyPem = String(opts.signKeyPem || process.env.AA_RELEASE_SIGN_KEY || process.env.AA_WEB_BUNDLE_SIGN_KEY || '').trim()
+  if (signKeyPem) {
+    const sig = cryptoSign(null, Buffer.from(canonicalUpdateManifestPayload(manifest), 'utf8'), signKeyPem)
+    manifest.signatureAlg = 'ed25519'
+    manifest.signature = sig.toString('base64')
+  }
+
+  return manifest
 }
 
 const isDirectRun =
@@ -185,6 +244,14 @@ if (isDirectRun) {
     else if (a === '--migrations' && argv[i + 1]) migrationsDir = argv[++i]
     else if (a === '--base-url' && argv[i + 1]) baseUrl = argv[++i]
     else if (a === '--out' && argv[i + 1]) outPath = argv[++i]
+    else if (a === '--keygen') {
+      const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+      console.log('# Store AA_RELEASE_SIGN_KEY in GitHub Repository Secrets:')
+      console.log(privateKey.export({ type: 'pkcs8', format: 'pem' }).toString())
+      console.log('# Pin PINNED_RELEASE_PUBLIC_KEY_PEM in desktop/src/release-config.cjs:')
+      console.log(publicKey.export({ type: 'spki', format: 'pem' }).toString())
+      process.exit(0)
+    }
     else if (a === '-h' || a === '--help') {
       console.log('Usage: node ops/build-update-manifest.mjs --dir <collected> --tag <vX.Y.Z> [--repo owner/repo] [--notes path] [--migrations path] [--base-url url] [--out path]')
       process.exit(0)

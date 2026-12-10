@@ -7,7 +7,7 @@
  * `documents_fts_trg` trigger. The doc_written events go out only after COMMIT, through the injected (awaited) sink (docs/ does not import hub/).
  */
 import { ProtocolError, issuesOf, type JsonValue } from '@anywhereai/protocol'
-import { requiredGuides, needsApproval, guideIssue, shardWarningOf, parseTodos, scanLines, splitTail, NAV_PATH, isHtmlDocPath, stripHtmlToText, type GuideReceipt } from '@anywhereai/docs'
+import { requiredGuides, needsApproval, guideIssue, shardWarningOf, docQualityWarningsOf, isGuidePath, parseTodos, scanLines, splitTail, NAV_PATH, isHtmlDocPath, stripHtmlToText, type GuideReceipt } from '@anywhereai/docs'
 import { z } from 'zod'
 import type { Db, Tx } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
@@ -314,6 +314,18 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
     }
     const hasDir = dirs ? (d: string): boolean => dirs.has(d) : undefined
     for (const w of changed) for (const i of validateDocBody(w.path, w.body, { source: input.source, ...(hasDir ? { hasDir } : {}) })) add(w.path, 'M', i)
+    // Non-blocking E2 mechanical quality warnings (`W_MISSING_SUMMARY`, `W_DOC_TOO_LONG`, `W_RAW_INTERNAL_REF`).
+    // Never added to blocking `found`. Short/blank human drafts skip `W_MISSING_SUMMARY` to avoid noisy first-save warnings.
+    for (const w of changed) {
+      if (isHtmlDocPath(w.path) || isGuidePath(w.path) || isModulePath(w.path)) continue
+      const qualityWarns = docQualityWarningsOf(w.path, w.body, { source: input.source })
+      if (qualityWarns.length === 0) continue
+      const skipShortHumanSummary = input.source !== 'agent' && substantiveBodyChars(w.body) < 120
+      for (const warn of qualityWarns) {
+        if (skipShortHumanSummary && warn.code === 'W_MISSING_SUMMARY') continue
+        addWarn(w.path, warn)
+      }
+    }
 
     // P: approval (only meaningful once nothing else is wrong)
     let approvalPaths: string[] | undefined
@@ -596,6 +608,28 @@ function findAgentTodoDoneIssues(path: string, beforeBody: string | undefined, a
     }
   }
   return out
+}
+
+/** Count substantive non-heading body characters outside frontmatter and HTML comments (used to avoid W_MISSING_SUMMARY noise on fresh/short human drafts). */
+function substantiveBodyChars(body: string): number {
+  const lines = body.replace(/\r\n/g, '\n').split('\n')
+  let start = 0
+  if (lines[0]?.trim() === '---') {
+    for (let i = 1; i < lines.length; i++) {
+      if (lines[i]?.trim() === '---') {
+        start = i + 1
+        break
+      }
+    }
+  }
+  const rest = lines.slice(start).join('\n').replace(/<!--[\s\S]*?-->/g, '')
+  let chars = 0
+  for (const raw of rest.split('\n')) {
+    const trimmed = raw.trim()
+    if (!trimmed || /^#{1,6}(?:\s|$)/.test(trimmed)) continue
+    chars += trimmed.length
+  }
+  return chars
 }
 
 const STAGE_ORDER: Stage[] = ['B', 'G', 'C', 'X', 'M', 'P']

@@ -235,7 +235,7 @@ export class BotOrgService {
   }
 
   private async collectLiveBots(): Promise<Array<LiveBotOrgInput & { role?: string; projectName?: string }>> {
-    const [devRows, projRows, monitorBot, reporterBot, regBots] = await Promise.all([
+    const [devRows, projRows, monitorBot, reporterBot, regBots, deletedBotIds] = await Promise.all([
       this.d.db.query<{ node_hello: NodeHello | null }>(
         `SELECT node_hello FROM devices WHERE revoked_at IS NULL AND node_hello IS NOT NULL`,
       ),
@@ -245,6 +245,7 @@ export class BotOrgService {
       resolveMonitorBot(this.d.db, this.d.hub, this.d.cfg).catch(() => null),
       resolveReporterBot(this.d.db, this.d.hub, this.d.cfg).catch(() => null),
       this.d.hub.botRegistry ? this.d.hub.botRegistry.listBots({ includeDeleted: false }).catch(() => []) : Promise.resolve([]),
+      this.d.hub.botRegistry ? this.d.hub.botRegistry.listDeletedBotIds().catch(() => new Set<string>()) : Promise.resolve(new Set<string>()),
     ])
 
     const regById = new Map(regBots.map((b) => [b.id, b]))
@@ -259,7 +260,7 @@ export class BotOrgService {
       for (const a of agents) {
         if (a.kind !== 'server-bot') continue
         const id = a.id.trim()
-        if (!id || id === CHIEF_BOT_ID) continue
+        if (!id || id === CHIEF_BOT_ID || deletedBotIds.has(id)) continue
         const reg = regById.get(id)
         const proj = projectByBotId.get(id)
         const isMonitor = id === monitorBot?.agentId || isBuiltinMonitorBotName(reg?.name ?? a.name)

@@ -47,7 +47,13 @@ import { buildChiefBoard } from '../chief/board.ts'
 import { buildVaultOverview } from '../extract/structure.ts'
 import { buildBotMemoryContext } from '../docs/memory.ts'
 import { newId } from '../util/ids.ts'
-import { evaluateCapabilityParity, resolveAcpDialectId, resolveExecutorCapabilities } from './capabilities.ts'
+import {
+  evaluateCapabilityParity,
+  extractNativeCapabilities,
+  resolveAcpDialectId,
+  resolveBotEffectiveTools,
+  resolveExecutorCapabilities,
+} from './capabilities.ts'
 import { buildPostRebindHandoffSnapshot } from './handoff.ts'
 import { expectedMemoryToolsForKind } from './memory-mcp.ts'
 import type { BotRegistryService } from './registry.ts'
@@ -82,6 +88,38 @@ function formatTimeContext(nowMs: number, timeZone: string): string {
   const date = `${parts['year']}-${parts['month']}-${parts['day']}`
   const weekday = WEEKDAYS[new Date(`${date}T12:00:00Z`).getUTCDay()] ?? ''
   return `[当前时间] 用户本地时间 ${date}（${weekday}）${parts['hour']}:${parts['minute']}，时区 ${tz}。"今天""明天""周五""下周二"等相对日期都按这个时间换算；这条是系统上下文，不是用户的话。`
+}
+
+function formatAdaptiveNativeToolNote(
+  toolSurface: InjectionToolSurface,
+  diskless: boolean,
+): string {
+  const native = toolSurface.nativeCapabilities
+  const omitted = toolSurface.omittedAdaptiveTools ?? []
+  const allowedSet = new Set(toolSurface.allowedTools)
+
+  const nativeItems: string[] = []
+  if (native?.nativeFs) nativeItems.push('本地文件读写')
+  if (native?.nativeExec) nativeItems.push('终端命令执行')
+  if (native?.nativeWeb) nativeItems.push('网页检索与抓取')
+  if (native?.nativeBrowser) nativeItems.push('浏览器操作')
+  if (native?.nativeSchedule) nativeItems.push('定时任务')
+  if (native?.nativeMonitor) nativeItems.push('周期监控')
+  if (native?.nativeReminder) nativeItems.push('提醒')
+
+  const mcpItems: string[] = ['会话检视与派活', '收件箱卡片与待办']
+  if (diskless) mcpItems.push('Vault 记忆与文档（anywhere-memory）')
+  if (allowedSet.has('device_call') || allowedSet.has('device_list')) mcpItems.push('跨设备调用')
+  const keptAdaptive: string[] = []
+  if (allowedSet.has('reminder')) keptAdaptive.push('reminder')
+  if (allowedSet.has('schedule')) keptAdaptive.push('schedule')
+  if (allowedSet.has('watcher')) keptAdaptive.push('watcher')
+  if (keptAdaptive.length > 0) mcpItems.push(`平台补齐能力（${keptAdaptive.join(' / ')}）`)
+
+  const nativePart = nativeItems.length > 0
+    ? `优先直接使用当前执行器原生工具：${nativeItems.join('、')}${omitted.length > 0 ? `（已自动省略重叠的平台 ${omitted.join(' / ')} 工具）` : ''}。`
+    : '当前执行器未声明可复用的原生通用工具，请按授权列表使用平台工具。'
+  return `[原生工具优先] ${nativePart}以下平台专有与补齐能力请通过 anywhere${diskless ? ' / anywhere-memory' : ''} MCP 调用：${mcpItems.join('、')}。`
 }
 
 function boundText(text: string, maxChars: number, marker: string): string {
@@ -287,6 +325,10 @@ export class BotInjectionService {
       lines.push(`无盘文档与记忆工具（anywhere-memory MCP ${toolSurface.memoryMcpEndpoint ?? toolSurface.memoryEndpoint}）：${memTools || 'memory_read, memory_write, doc_list, doc_read, doc_write'}；所有读写均经 AnywhereAI 校验管线与权限过滤。`)
     }
     lines.push(`授权 Hub MCP 工具（${String(toolSurface.allowedTools.length)} 个，接口 ${toolSurface.mcpEndpoint}）：${toolSurface.allowedTools.join(', ')}`)
+    lines.push(formatAdaptiveNativeToolNote(toolSurface, opts.diskless))
+    if (bot.executorKind === 'acp' || bot.executorKind === 'local-cli') {
+      lines.push('沙盒隔离边界：你当前运行在 AnywhereAI 隔离 Bot 环境中，可直接使用执行器原生工具处理正常项目与工作区任务，但禁止访问宿主机敏感凭据与系统配置路径（如 .ssh / .aws / .gnupg / .anywhereai / .claude / .codex / Shell 启动文件 / /etc/shadow 等）及未授权的个人 MCP 服务；平台控制面与记忆文档请调用上述 anywhere / anywhere-memory MCP 工具。')
+    }
     if (bot.instructions && bot.instructions.trim() !== '') {
       lines.push(`附加说明：${bot.instructions.trim().slice(0, 1500)}`)
     }
@@ -346,10 +388,9 @@ export class BotInjectionService {
 
     const effectivePrincipal = this.syntheticPrincipalForBot(bot)
     const [listedTools, externalMcpServers] = await Promise.all([
-      this.router.listFor(effectivePrincipal),
+      this.router.listFor(effectivePrincipal, { skipAdaptiveFilter: true }),
       this.resolveExternalMcpSurface(bot),
     ])
-    const allowedTools = listedTools.map((t) => t.name)
 
     const hasIsolatedBotAuth = Boolean(bot.executorAuth?.configured && bot.executorAuth.engine === bot.executorEngine)
     const liveAuthReady = agentDecl !== undefined && !hasIsolatedBotAuth
@@ -358,18 +399,39 @@ export class BotInjectionService {
     const declared = resolveExecutorCapabilities({
       executionMode,
       executorKind,
+      botKind: bot.kind,
       agentDecl,
       targetAgentId: bot.hostAgentId ?? bot.id,
       deviceCapabilities: deviceCaps,
       deviceTransport,
       hasLocalVaultMirror: executionMode === 'server' ? Boolean(this.cfg.AA_VAULT) : undefined,
+      persistedCapabilities: bot.declaredCapabilities,
       overrides: {
-        ...(bot.declaredCapabilities ?? {}),
         ...(liveAuthReady !== undefined ? { authReady: liveAuthReady } : {}),
         ...(hasIsolatedBotAuth ? { authReady: true } : {}),
         ...(rawReq.declaredCapabilities ?? {}),
       },
     })
+
+    if (Array.isArray(rawReq.declaredCapabilities?.probedNativeTools) && rawReq.declaredCapabilities.probedNativeTools.length > 0) {
+      await this.registry.recordProbedNativeTools(bot.id, rawReq.declaredCapabilities.probedNativeTools).catch(() => false)
+    }
+
+    const baseAllowedTools = listedTools.map((t) => t.name)
+    const effectiveTools = resolveBotEffectiveTools({
+      baseTools: baseAllowedTools,
+      executorKind,
+      executorEngine: declared.executorEngine,
+      botKind: bot.kind,
+      agentDecl,
+      targetAgentId: bot.hostAgentId ?? bot.id,
+      persistedDeclared: bot.declaredCapabilities,
+      declared: rawReq.declaredCapabilities,
+      probedNativeTools: declared.probedNativeTools,
+    })
+    const allowedTools = effectiveTools.tools
+    const omittedAdaptiveTools = effectiveTools.omittedAdaptiveTools
+    const nativeCapabilities = extractNativeCapabilities(effectiveTools.nativeCapabilities)
 
     const parity = evaluateCapabilityParity({
       botKind: bot.kind,
@@ -406,6 +468,8 @@ export class BotInjectionService {
       externalMcpServers,
       docWriteScope: bot.permissionProfile.vaultWriteScope,
       serverDocApiAvailable: true,
+      nativeCapabilities,
+      ...(omittedAdaptiveTools.length > 0 ? { omittedAdaptiveTools } : {}),
     }
     const toolSurface: InjectionToolSurface = {
       ...toolSurfaceCore,
@@ -681,6 +745,9 @@ export class BotInjectionService {
     const summary = driftDetected ? `drift detected: ${issues.join('; ')}` : 'ok: injection & tool surface verified'
 
     const ackedAt = this.now()
+    if (Array.isArray(input.probedNativeTools) && input.probedNativeTools.length > 0) {
+      await this.registry.recordProbedNativeTools(botId, input.probedNativeTools).catch(() => false)
+    }
     const driftDetails = {
       contractDrift,
       bundleDrift,
@@ -691,6 +758,9 @@ export class BotInjectionService {
       mcpServerErrors,
       liveVerified: input.liveVerified === true,
       ...(input.isolated !== undefined ? { isolated: input.isolated } : {}),
+      ...(Array.isArray(input.probedNativeTools) && input.probedNativeTools.length > 0
+        ? { probedNativeTools: [...input.probedNativeTools] }
+        : {}),
       summary,
       ...(input.notes ? { notes: input.notes } : {}),
     }

@@ -132,7 +132,7 @@ test('sub-agent events never enter the root digest (text, tools and their turn_e
   await run(sid, evs)
   const r = await rows(sid)
   assert.equal(r.length, 1); assert.equal(r[0].reply_text, 'root final answer')
-  assert.ok(!JSON.stringify(r[0]).includes('SUB AGENT')); assert.equal(r[0].files_touched, null); assert.equal(r[0].tools_used, null)
+  assert.ok(!JSON.stringify(r[0]).includes('SUB AGENT')); assert.deepEqual(r[0].files_touched, { paths: ['/sub/file.ts'], total: 1 }); assert.equal(r[0].tools_used, null)
   // a sub-agent turn_ended alone does not produce an entry either
   const sid2 = await newSession()
   await run(sid2, [e(sid2, 'turn_started', {}, ['s']), e(sid2, 'text_delta', { text: 'x', messageId: 'q' }, ['s']), e(sid2, 'turn_ended', { outcome: { kind: 'completed' } }, ['s'])])

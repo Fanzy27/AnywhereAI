@@ -87,6 +87,15 @@ export const AgentCapabilitiesSchema = looseObject({
   commands: z.boolean().optional(),
   skills: z.boolean().optional(),
   planMode: z.boolean().optional(),
+  /** Native tool capabilities declared or dynamically probed on this agent runtime (drives adaptive Bot tool injection). */
+  nativeFs: z.boolean().optional(),
+  nativeExec: z.boolean().optional(),
+  nativeWeb: z.boolean().optional(),
+  nativeBrowser: z.boolean().optional(),
+  nativeSchedule: z.boolean().optional(),
+  nativeReminder: z.boolean().optional(),
+  nativeMonitor: z.boolean().optional(),
+  probedNativeTools: z.array(z.string().min(1).max(120)).max(256).optional(),
   /** True when the built-in Super Agent is active in standby mode waiting for a Model API gateway & model to be configured. */
   awaitingModel: z.boolean().optional(),
 })

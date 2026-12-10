@@ -11,9 +11,11 @@ import {
   ProposalTarget,
   type Acceptance,
   type AcceptanceCompletedTodo,
+  type AcceptanceDiffSnapshot,
   type AcceptanceDocLink,
   type AcceptanceFileLink,
   type AcceptanceImage,
+  type AcceptanceLivenessState,
   type AcceptanceReply,
   type AcceptanceTodoLink,
   type AcceptanceTurnState,
@@ -37,6 +39,7 @@ import {
   type ProactivitySettings,
 } from '../chief/proactivity.ts'
 import { TaskService } from '../chief/tasks.ts'
+import { isCollabFlagEnabled, recordCollabMetric } from '../chief/collab-flags.ts'
 import { newId } from '../util/ids.ts'
 import { KeyedQueue } from '../util/sync.ts'
 import type { CandidateRow } from '../extract/candidates.ts'
@@ -378,7 +381,9 @@ export async function dispatchProposal(deps: DispatchDeps, row: ProposalRow, now
       const task = await deps.tasks.create(botProj ? botProj.bot_agent_id : 'chief', {
         title: row.title, goal: row.goal, doneWhen: row.done_when,
         ...(agentId !== undefined ? { agentId } : {}), ...(t.deviceId !== undefined ? { deviceId: t.deviceId } : {}),
-        ...(botProj ? { origin: 'bot' as const } : {}),
+        ...(botProj
+          ? { origin: 'bot' as const, ownerAgentId: botProj.bot_agent_id, projectId: botProj.id }
+          : (t.projectId ? { projectId: t.projectId } : {})),
       })
       taskId = task.id
       await deps.db.query(`UPDATE tasks SET proposal_id=$2, state='queued', updated_at=$3 WHERE id=$1`, [taskId, row.id, now])
@@ -633,6 +638,14 @@ export interface AcceptanceRow {
   user_replied_at?: number | null
   stale_notified_at?: number | null
   last_read_at?: number | null
+  no_deliverables_reason?: string | null
+  diff_snapshot?: unknown
+  draft_fallback_at?: number | null
+  user_locked_at?: number | null
+  rework_started_at?: number | null
+  liveness_state?: string | null
+  liveness_detail?: string | null
+  liveness_checked_at?: number | null
   title: string | null
   context: string | null
   action_needed?: string | null
@@ -674,7 +687,13 @@ export interface AcceptanceRow {
   proj_bot_session_id?: string | null
   sess_title?: string | null
   sess_privacy?: string | null
+  sess_last_at?: number | null
   task_sessions?: unknown
+  task_state?: string | null
+  parent_task_id?: string | null
+  parent_task_title?: string | null
+  origin_session_id?: string | null
+  ticket_ids?: unknown
   owner_sess_id?: string | null
 }
 
@@ -1027,20 +1046,46 @@ export function acceptanceView(
   const ownerName = r.owner_name?.trim() || (ownerAgentId ? (r.proj_name ? `${r.proj_name} 管家` : ownerAgentId) : 'Anywhere')
   const replies = normalizeReplies(r.replies)
   const turnState: AcceptanceTurnState =
-    r.turn_state === 'waiting_agent' || r.turn_state === 'stale_no_reply' || r.turn_state === 'needs_user'
+    r.turn_state === 'drafting'
+    || r.turn_state === 'waiting_agent'
+    || r.turn_state === 'reworking'
+    || r.turn_state === 'stale_no_reply'
+    || r.turn_state === 'needs_user'
       ? r.turn_state
       : 'needs_user'
+  const livenessState: AcceptanceLivenessState | undefined =
+    r.liveness_state === 'ok' || r.liveness_state === 'dispatch_error' || r.liveness_state === 'stalled_silent'
+      ? r.liveness_state
+      : undefined
+  const ticketIds = Array.isArray(r.ticket_ids)
+    ? r.ticket_ids.filter((x): x is string => typeof x === 'string' && x.trim() !== '')
+    : []
+  const diffSnapshot = r.diff_snapshot && typeof r.diff_snapshot === 'object' && !Array.isArray(r.diff_snapshot)
+    ? (r.diff_snapshot as AcceptanceDiffSnapshot)
+    : undefined
   return {
     id: r.id,
     cardKind,
     ...(blockerKind !== undefined ? { blockerKind } : {}),
     ...(r.proposal_id !== null && r.proposal_id !== undefined ? { proposalId: r.proposal_id } : {}),
     ...(r.task_id !== null && r.task_id !== undefined ? { taskId: r.task_id } : {}),
+    ...(r.task_state ? { taskState: r.task_state } : {}),
+    ...(r.parent_task_id ? { parentTaskId: r.parent_task_id } : {}),
+    ...(r.parent_task_title ? { parentTaskTitle: r.parent_task_title } : {}),
+    ...(r.origin_session_id ? { originSessionId: r.origin_session_id } : {}),
+    ...(ticketIds.length > 0 ? { ticketIds } : {}),
     status: r.status as Acceptance['status'],
     turnState,
     ...(r.user_replied_at !== null && r.user_replied_at !== undefined ? { userRepliedAt: Number(r.user_replied_at) } : {}),
     ...(r.stale_notified_at !== null && r.stale_notified_at !== undefined ? { staleNotifiedAt: Number(r.stale_notified_at) } : {}),
     ...(r.last_read_at !== null && r.last_read_at !== undefined ? { readAt: Number(r.last_read_at) } : {}),
+    ...(r.draft_fallback_at !== null && r.draft_fallback_at !== undefined ? { draftFallbackAt: Number(r.draft_fallback_at) } : {}),
+    ...(r.user_locked_at !== null && r.user_locked_at !== undefined ? { userLockedAt: Number(r.user_locked_at) } : {}),
+    ...(r.rework_started_at !== null && r.rework_started_at !== undefined ? { reworkStartedAt: Number(r.rework_started_at) } : {}),
+    ...(r.sess_last_at !== null && r.sess_last_at !== undefined ? { reworkLastEventAt: Number(r.sess_last_at) } : {}),
+    ...(livenessState !== undefined ? { livenessState } : {}),
+    ...(r.liveness_detail ? { livenessDetail: r.liveness_detail } : {}),
+    ...(r.liveness_checked_at !== null && r.liveness_checked_at !== undefined ? { livenessCheckedAt: Number(r.liveness_checked_at) } : {}),
     ...(title !== undefined ? { title } : {}),
     ...(context !== undefined ? { context } : {}),
     ...(actionNeeded !== undefined ? { actionNeeded } : {}),
@@ -1050,6 +1095,8 @@ export function acceptanceView(
     ...(r.sensitive_input === true ? { sensitiveInput: true } : {}),
     ...(criteria.length > 0 ? { criteria } : {}),
     ...(r.summary !== null && r.summary !== undefined ? { summary: r.summary } : {}),
+    ...(r.no_deliverables_reason ? { noDeliverablesReason: r.no_deliverables_reason } : {}),
+    ...(diffSnapshot !== undefined ? { diffSnapshot } : {}),
     ...(r.evidence !== null && r.evidence !== undefined ? { evidence: r.evidence as Acceptance['evidence'] } : {}),
     ...(projectId !== undefined ? { projectId } : {}),
     ...(r.proj_name ? { projectName: r.proj_name } : {}),
@@ -1088,11 +1135,18 @@ const ACCEPTANCE_SELECT = `
          pr.bot_session_id AS proj_bot_session_id,
          s.title AS sess_title,
          s.privacy AS sess_privacy,
+         s.last_at AS sess_last_at,
          t.session_ids AS task_sessions,
+         t.state AS task_state,
+         t.parent_task_id AS parent_task_id,
+         pt.title AS parent_task_title,
+         t.origin_session_id AS origin_session_id,
+         COALESCE((SELECT jsonb_agg(at.ticket_id ORDER BY at.created_at ASC) FROM acceptance_tickets at WHERE at.acceptance_id = a.id), '[]'::jsonb) AS ticket_ids,
          os.id AS owner_sess_id
     FROM acceptances a
     LEFT JOIN proposals p ON p.id = a.proposal_id
     LEFT JOIN tasks t ON t.id = COALESCE(a.task_id, p.task_id)
+    LEFT JOIN tasks pt ON pt.id = t.parent_task_id
     LEFT JOIN projects pr ON pr.id = COALESCE(a.project_id, p.target->>'projectId')
     LEFT JOIN sessions s ON s.id = COALESCE(a.session_id, t.session_ids->>0)
     LEFT JOIN LATERAL (
@@ -1131,6 +1185,10 @@ export interface CreateAcceptanceInput {
   links?: AcceptanceUrlLink[] | undefined
   images?: AcceptanceImage[] | undefined
   todos?: AcceptanceTodoLink[] | undefined
+  ticketIds?: string[] | undefined
+  noDeliverablesReason?: string | null | undefined
+  diffSnapshot?: AcceptanceDiffSnapshot | null | undefined
+  turnState?: AcceptanceTurnState | undefined
   ownerAgentId?: string | null | undefined
   ownerSessionId?: string | null | undefined
   ownerName?: string | null | undefined
@@ -1155,15 +1213,16 @@ function normalizeAcceptanceDocPath(raw: string): string {
   return sanitizeVaultDocPath(raw) ?? ''
 }
 
+const PROGRESS_FUTURE_PROMISE_RE = /(?:等|待|将在|稍后|完成后|跑完后|回来后|出炉后|正在|准备|安排去|派发去|派给.{0,16}(?:去)?)[^，,。.！!；;\n]{0,24}(?:结果|结论|修复|修改|更新|完成|补齐|补全|通过|压测|报告)/gi
 const PROGRESS_SUBSTANTIVE_RE = /(已完成|已改完|已修改|已补齐|已补全|已修复|已解决|已落地|已更新(文档|报告|代码|指标|结论)|已写入|压测结果|实测结果|实测数据|测得|测试通过|单测通过|回归通过|全部通过|结论如下|结论是|核心结论|原因是|根因是|排查结果|答案是|具体如下|报告见|见文档|P99|RPS|QPS|吞吐[：:\s]*\d|延迟[：:\s]*\d|\b(completed|finished|fixed|resolved|verified|passed|benchmark results?|conclusion|root cause|answer is|latency)\b)/i
 const PROGRESS_PURE_ACK_RE = /^(收到|好的|好哒|明白|了解|知道了|好嘞|行|没问题|遵命|ok|okay|got it|noted|ack|acknowledged|roger|sure|will do|on it)[，,。.！!~～\s]*((我|这边)?(马上|立刻|现在|这就|先|稍后)?(去|来)?(安排|去)?(看|查|处理|跟进|安排|执行|核对|确认|排查|处理一下|看看|改一下|跑一下)|(i'?ll\s+)?(will do|on it|working on it|handling it|looking into it|check(ing)? it|take a look))?[，,。.！!~～\s]*$/i
-const PROGRESS_DISPATCH_PLACEHOLDER_RE = /(已派发|已派给|已派出|已安排|已下达|已转发|已交给|已交由|已分配给|已让.{1,24}(执行|处理|补跑|修改|排查|重跑|跟进|跑|改)|正在(处理|排查|执行|跑|补跑|修改|核查|分析|跟进|推进)|处理中|执行中|排查中|补跑中|推进中|仍在跑|已在跑|跑完后|完成后|等(结果|执行|回执|压测|跑完|完成)(回来|回传)?后|稍后(再)?(更新|回复|补)|有(新)?结果(后|再)(更新|同步|告知|补)|验收卡保持待验收|仍在原验收卡上跟您确认|\b(dispatched|delegated to|assigned to|sent to|working on it|in progress|currently running|will update (once|when|after))\b)/i
+const PROGRESS_DISPATCH_PLACEHOLDER_RE = /(已派发|已派给|已派出|已安排|已下达|已转发|已交给|已交由|已分配给|已让.{1,24}(执行|处理|补跑|修改|排查|重跑|跟进|跑|改)|正在(处理|排查|执行|跑|补跑|修改|核查|分析|跟进|推进|修复|验证)|处理中|执行中|排查中|补跑中|推进中|返工中|仍在跑|已在跑|跑完后|完成后|等(结果|执行|回执|压测|跑完|完成)(回来|回传)?后|稍后(再)?(更新|回复|补)|有(新)?结果(后|再)(更新|同步|告知|补)|验收卡保持待验收|仍在原验收卡上跟您确认|\b(dispatched|delegated to|assigned to|sent to|working on it|in progress|currently running|reworking|will update (once|when|after))\b)/i
 const USER_QUESTION_INTENT_RE = /(请确认|请提供|请选择|请问|需要你|你希望|你想|是否需要|能否提供|选哪|哪一个|哪项|\b(which|could you|please confirm|please provide|please choose|would you like)\b)/i
 
 /**
  * Detect pure acknowledgement or "just dispatched / in-progress, will update later" placeholder replies
  * that add zero new deliverables, conclusions, or blocking user questions — posting these onto a pending
- * inbox card silently flips `waiting_agent` back to `needs_user` ("已回复") and misleads the user.
+ * inbox card silently flips `waiting_agent`/`reworking` back to `needs_user` ("已回复") and misleads the user.
  */
 export function classifyProgressOnlyCardReply(text: string): { isProgressOnly: boolean; matched?: 'empty' | 'pure_ack' | 'dispatch_or_progress_placeholder' } {
   const clean = text.replace(/\s+/g, ' ').trim()
@@ -1171,7 +1230,10 @@ export function classifyProgressOnlyCardReply(text: string): { isProgressOnly: b
   if (clean.length <= 48 && PROGRESS_PURE_ACK_RE.test(clean)) {
     return { isProgressOnly: true, matched: 'pure_ack' }
   }
-  if (PROGRESS_DISPATCH_PLACEHOLDER_RE.test(clean) && !PROGRESS_SUBSTANTIVE_RE.test(clean)) {
+  const withoutFuturePromises = isCollabFlagEnabled('progressReplyGuardFix')
+    ? clean.replace(PROGRESS_FUTURE_PROMISE_RE, ' ')
+    : clean
+  if (PROGRESS_DISPATCH_PLACEHOLDER_RE.test(clean) && !PROGRESS_SUBSTANTIVE_RE.test(withoutFuturePromises)) {
     const hasQuestion = (clean.includes('?') || clean.includes('？')) && USER_QUESTION_INTENT_RE.test(clean)
     if (!hasQuestion) {
       return { isProgressOnly: true, matched: 'dispatch_or_progress_placeholder' }
@@ -1368,7 +1430,8 @@ function throwPendingScopeAcceptanceConflict(
 ): never {
   const titlePart = existing.title ? `（${existing.title}）` : ''
   const ownerLabel = existing.owner_name?.trim() || existing.owner_agent_id || '其他发起方'
-  const blockedByForeignOwner = caller?.isProjectBot === true && existing.owner_agent_id !== (caller.ownerAgentId ?? null)
+  const blockedByForeignOwner = (isCollabFlagEnabled('singleOwnerAcceptance') || caller?.isProjectBot === true)
+    && existing.owner_agent_id !== (caller?.ownerAgentId ?? null)
   const scopeDesc = reason === 'task_already_has_pending_acceptance'
     ? '该任务'
     : reason === 'session_already_has_pending_acceptance'
@@ -1467,7 +1530,8 @@ function throwPendingTodoAcceptanceConflict(
   const first = conflicts[0]!
   const titlePart = first.existingCardTitle ? `（${first.existingCardTitle}）` : ''
   const ownerLabel = first.existingOwnerName?.trim() || first.existingOwnerAgentId || '其他发起方'
-  const blockedByForeignOwner = caller?.isProjectBot === true && first.existingOwnerAgentId !== (caller.ownerAgentId ?? null)
+  const blockedByForeignOwner = (isCollabFlagEnabled('singleOwnerAcceptance') || caller?.isProjectBot === true)
+    && first.existingOwnerAgentId !== (caller?.ownerAgentId ?? null)
   const message = blockedByForeignOwner
     ? `待办 "${first.todoId}" 已有由 ${ownerLabel} 发起的未结验收卡 "${first.existingCardId}"${titlePart}，同一待办同时只能绑定一张未结验收卡，不能新开第二张卡。`
     : `待办 "${first.todoId}" 已有未结验收卡 "${first.existingCardId}"${titlePart}，同一待办同时只能绑定一张未结验收卡。请勿新开卡片，请在原卡上回复更新。`
@@ -1496,13 +1560,161 @@ function throwPendingTodoAcceptanceConflict(
   })
 }
 
+/** Cross-resolve todo <-> task <-> session keys so different entrypoints normalize onto the exact same card. */
+export async function resolveAcceptanceCrossKeys(
+  q: Pick<Db, 'query'>,
+  input: {
+    taskId?: string | null | undefined
+    sessionId?: string | null | undefined
+    todos?: readonly AcceptanceTodoLink[] | undefined
+    ticketIds?: readonly string[] | undefined
+  },
+): Promise<{
+  taskId: string | null
+  sessionId: string | null
+  todos: AcceptanceTodoLink[]
+  ticketIds: string[]
+}> {
+  let taskId: string | null = input.taskId?.trim() || null
+  let sessionId: string | null = input.sessionId?.trim() || null
+  const todos: AcceptanceTodoLink[] = [...(input.todos ?? [])]
+  const seenTodoKeys = new Set(todos.map((t) => `${normalizeAcceptanceDocPath(t.docPath)}#${t.todoId}`))
+
+  if (sessionId && !taskId) {
+    const sRow = (await q.query<{ task_id: string | null }>(`SELECT task_id FROM sessions WHERE id = $1 LIMIT 1`, [sessionId])).rows[0]
+    if (sRow?.task_id) taskId = sRow.task_id
+  }
+  if (taskId && !sessionId) {
+    const tRow = (await q.query<{ session_ids: unknown }>(`SELECT session_ids FROM tasks WHERE id = $1 LIMIT 1`, [taskId])).rows[0]
+    const sids = Array.isArray(tRow?.session_ids) ? tRow!.session_ids.filter((x): x is string => typeof x === 'string' && x.trim() !== '') : []
+    const latestSid = sids[sids.length - 1]
+    if (latestSid) sessionId = latestSid
+  }
+  if (todos.length > 0 && (!taskId || !sessionId)) {
+    const todoIds = todos.map((t) => t.todoId)
+    const led = (await q.query<{ task_id: string | null; session_id: string | null }>(
+      `SELECT task_id, session_id
+         FROM message_ledger
+        WHERE details->>'todo_id' = ANY($1::text[])
+          AND (task_id IS NOT NULL OR session_id IS NOT NULL)
+        ORDER BY id DESC
+        LIMIT 1`,
+      [todoIds],
+    )).rows[0]
+    if (!taskId && led?.task_id) taskId = led.task_id
+    if (!sessionId && led?.session_id) sessionId = led.session_id
+  }
+  if (todos.length === 0 && (taskId || sessionId)) {
+    const led = (await q.query<{ todo_id: string | null; doc_path: string | null }>(
+      `SELECT details->>'todo_id' AS todo_id, details->>'todo_doc_path' AS doc_path
+         FROM message_ledger
+        WHERE details ? 'todo_id'
+          AND (($1::text IS NOT NULL AND task_id = $1) OR ($2::text IS NOT NULL AND session_id = $2))
+        ORDER BY id DESC
+        LIMIT 1`,
+      [taskId, sessionId],
+    )).rows[0]
+    const tid = led?.todo_id?.trim()
+    const dp = led?.doc_path ? normalizeAcceptanceDocPath(led.doc_path) : ''
+    if (tid && dp && !seenTodoKeys.has(`${dp}#${tid}`)) {
+      seenTodoKeys.add(`${dp}#${tid}`)
+      todos.push({ todoId: tid, docPath: dp })
+    }
+  }
+  const ticketIds = [...new Set([
+    ...(taskId ? [taskId] : []),
+    ...(input.ticketIds ?? []).map((t) => t.trim()).filter(Boolean),
+  ])]
+  return { taskId, sessionId, todos, ticketIds }
+}
+
+async function syncAcceptanceTickets(
+  q: Pick<Db, 'query'>,
+  acceptanceId: string,
+  ticketIds: readonly string[],
+  isPending: boolean,
+  now: number,
+): Promise<void> {
+  const clean = [...new Set(ticketIds.map((t) => t.trim()).filter(Boolean))]
+  if (clean.length === 0) return
+  for (const tid of clean) {
+    await q.query(
+      `INSERT INTO acceptance_tickets (acceptance_id, ticket_id, is_pending, created_at)
+       SELECT $1, id, $3, $4 FROM tasks WHERE id = $2
+       ON CONFLICT (acceptance_id, ticket_id) DO UPDATE SET is_pending = EXCLUDED.is_pending`,
+      [acceptanceId, tid, isPending, now],
+    )
+  }
+}
+
+function mergeDocLinks(prev: readonly AcceptanceDocLink[], next: readonly AcceptanceDocLink[]): AcceptanceDocLink[] {
+  const out: AcceptanceDocLink[] = [...prev]
+  const seen = new Set(prev.map((d) => d.path))
+  for (const d of next) {
+    if (seen.has(d.path)) continue
+    seen.add(d.path)
+    out.push(d)
+  }
+  return out.slice(0, 20)
+}
+
+function mergeFileLinks(prev: readonly AcceptanceFileLink[], next: readonly AcceptanceFileLink[]): AcceptanceFileLink[] {
+  const keyOf = (f: AcceptanceFileLink) => (f.deviceId && f.path ? `dev:${f.deviceId}\u0000${f.path}` : `att:${f.attachmentId ?? ''}`)
+  const out: AcceptanceFileLink[] = [...prev]
+  const seen = new Set(prev.map(keyOf))
+  for (const f of next) {
+    const k = keyOf(f)
+    if (seen.has(k)) continue
+    seen.add(k)
+    out.push(f)
+  }
+  return out.slice(0, 30)
+}
+
+function mergeUrlLinks(prev: readonly AcceptanceUrlLink[], next: readonly AcceptanceUrlLink[]): AcceptanceUrlLink[] {
+  const out: AcceptanceUrlLink[] = [...prev]
+  const seen = new Set(prev.map((l) => l.url))
+  for (const l of next) {
+    if (seen.has(l.url)) continue
+    seen.add(l.url)
+    out.push(l)
+  }
+  return out.slice(0, 20)
+}
+
+function mergeImages(prev: readonly AcceptanceImage[], next: readonly AcceptanceImage[]): AcceptanceImage[] {
+  const keyOf = (i: AcceptanceImage) => (i.deviceId && i.path ? `dev:${i.deviceId}\u0000${i.path}` : i.attachmentId ? `att:${i.attachmentId}` : `url:${i.url ?? ''}`)
+  const out: AcceptanceImage[] = [...prev]
+  const seen = new Set(prev.map(keyOf))
+  for (const i of next) {
+    const k = keyOf(i)
+    if (seen.has(k)) continue
+    seen.add(k)
+    out.push(i)
+  }
+  return out.slice(0, 20)
+}
+
+function mergeTodoLinks(prev: readonly AcceptanceTodoLink[], next: readonly AcceptanceTodoLink[]): AcceptanceTodoLink[] {
+  const keyOf = (t: AcceptanceTodoLink) => `${normalizeAcceptanceDocPath(t.docPath)}#${t.todoId}`
+  const out: AcceptanceTodoLink[] = [...prev]
+  const seen = new Set(prev.map(keyOf))
+  for (const t of next) {
+    const k = keyOf(t)
+    if (seen.has(k)) continue
+    seen.add(k)
+    out.push(t)
+  }
+  return out.slice(0, 20)
+}
+
 /** Create a standalone/task-linked acceptance card or blocker/user-input request card directly from Chief / Super Agent / Project Bot. */
 export async function createAcceptance(
   db: Db,
   input: CreateAcceptanceInput,
   now = Date.now(),
   opts?: { push?: PushService | undefined; isProjectBot?: boolean | undefined },
-): Promise<{ acceptance: Acceptance; created: boolean }> {
+): Promise<{ acceptance: Acceptance; created: boolean; upserted?: boolean }> {
   const idemp = input.idempotencyKey?.trim() || null
   if (idemp !== null) {
     const existing = (await db.query<{ id: string }>(`SELECT id FROM acceptances WHERE idempotency_key = $1`, [idemp])).rows[0]
@@ -1527,22 +1739,47 @@ export async function createAcceptance(
   const files = normalizeFileLinks(input.files ?? [])
   const links = normalizeUrlLinks(input.links ?? [])
   const images = normalizeImages(input.images ?? [])
-  const todos = normalizeTodoLinks(input.todos ?? [])
+  const initialTodos = normalizeTodoLinks(input.todos ?? [])
   const evidence = input.evidence !== undefined ? JSON.stringify(input.evidence) : null
+  const noDeliverablesReason = input.noDeliverablesReason?.trim() ? input.noDeliverablesReason.trim().slice(0, 1_000) : null
+  const diffSnapshotJson = input.diffSnapshot ? JSON.stringify(input.diffSnapshot) : null
+  const initialTurnState: AcceptanceTurnState = input.turnState ?? 'needs_user'
+
+  let insertedId: string | undefined
+  let replayedId: string | undefined
+  let upsertedId: string | undefined
+  let resolvedTaskId: string | null = input.taskId ?? null
+  let resolvedSessionId: string | null = input.sessionId ?? null
+  let todos: AcceptanceTodoLink[] = initialTodos
+  let ticketIds: string[] = [...new Set([...(input.taskId ? [input.taskId] : []), ...(input.ticketIds ?? [])])]
+
+  if (cardKind === 'acceptance' && isCollabFlagEnabled('dedupKeyNormalization')) {
+    const cross = await resolveAcceptanceCrossKeys(db, {
+      taskId: input.taskId ?? null,
+      sessionId: input.sessionId ?? null,
+      todos: initialTodos,
+      ticketIds: input.ticketIds,
+    })
+    resolvedTaskId = cross.taskId
+    resolvedSessionId = cross.sessionId
+    todos = cross.todos
+    ticketIds = cross.ticketIds
+  }
 
   const insertSql = `INSERT INTO acceptances(
-       id, card_kind, blocker_kind, proposal_id, task_id, status, title, context,
+       id, card_kind, blocker_kind, proposal_id, task_id, status, turn_state, title, context,
        action_needed, usage_hint, input_options, allow_custom_input, sensitive_input,
-       criteria, summary, evidence, project_id, session_id, docs, files, links, images, linked_todos,
+       criteria, summary, no_deliverables_reason, diff_snapshot, evidence, project_id, session_id, docs, files, links, images, linked_todos,
        owner_agent_id, owner_session_id, owner_name, replies, idempotency_key, created_at, updated_at
-     ) VALUES ($1,$2,$3,NULL,$4,'pending',$5,$6,$7,$8,$9::jsonb,$10,$11,$12::jsonb,$13,$14::jsonb,$15,$16,$17::jsonb,$18::jsonb,$19::jsonb,$20::jsonb,$21::jsonb,$22,$23,$24,'[]'::jsonb,$25,$26,$26)
+     ) VALUES ($1,$2,$3,NULL,$4,'pending',$5,$6,$7,$8,$9,$10::jsonb,$11,$12,$13::jsonb,$14,$15,$16::jsonb,$17::jsonb,$18,$19,$20::jsonb,$21::jsonb,$22::jsonb,$23::jsonb,$24::jsonb,$25,$26,$27,'[]'::jsonb,$28,$29,$29)
      ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
      RETURNING id`
   const insertParams = [
     id,
     cardKind,
     blockerKind,
-    input.taskId ?? null,
+    resolvedTaskId,
+    initialTurnState,
     title,
     context,
     actionNeeded,
@@ -1552,9 +1789,11 @@ export async function createAcceptance(
     sensitiveInput,
     JSON.stringify(criteria),
     summary,
+    noDeliverablesReason,
+    diffSnapshotJson,
     evidence,
     input.projectId ?? null,
-    input.sessionId ?? null,
+    resolvedSessionId,
     JSON.stringify(docs),
     JSON.stringify(files),
     JSON.stringify(links),
@@ -1567,71 +1806,252 @@ export async function createAcceptance(
     now,
   ]
 
-  let insertedId: string | undefined
-  let replayedId: string | undefined
   if (cardKind === 'acceptance') {
     const txRes = await db.tx(async (tx) => {
       await lockAcceptanceCreateKeys(tx, {
         todos,
-        taskId: input.taskId ?? null,
-        sessionId: input.sessionId ?? null,
+        taskId: resolvedTaskId,
+        sessionId: resolvedSessionId,
         ownerAgentId: input.ownerAgentId ?? null,
         projectId: input.projectId ?? null,
       })
       if (idemp !== null) {
         const existing = (await tx.query<{ id: string }>(`SELECT id FROM acceptances WHERE idempotency_key = $1`, [idemp])).rows[0]
-        if (existing) return { insertedId: undefined, replayedId: existing.id }
+        if (existing) return { insertedId: undefined, replayedId: existing.id, upsertedId: undefined }
       }
       const caller = {
         ownerAgentId: input.ownerAgentId ?? null,
         isProjectBot: opts?.isProjectBot === true,
       }
+      const singleOwner = isCollabFlagEnabled('singleOwnerAcceptance')
+      const dedupUpsert = isCollabFlagEnabled('dedupKeyNormalization')
+
+      // Check single-owner enforcement on the target task & Managed Project session/task (v4 singleOwnerAcceptance)
+      if (singleOwner) {
+        let taskProjId: string | null = null
+        if (resolvedTaskId) {
+          const taskOwnerRow = (await tx.query<{ owner_agent_id: string | null; project_id: string | null }>(
+            `SELECT owner_agent_id, project_id FROM tasks WHERE id = $1 LIMIT 1`,
+            [resolvedTaskId],
+          )).rows[0]
+          taskProjId = taskOwnerRow?.project_id ?? null
+          if (taskOwnerRow?.owner_agent_id && taskOwnerRow.owner_agent_id !== caller.ownerAgentId) {
+            await recordCollabMetric(tx, {
+              metric: 'duplicate_card_attempt',
+              projectId: input.projectId ?? taskProjId,
+              taskId: resolvedTaskId,
+              sessionId: resolvedSessionId,
+              actor: caller.ownerAgentId ?? 'chief',
+              meta: { outcome: 'rejected_foreign_owner', reason: 'ticket_single_owner_violation', ownerAgentId: taskOwnerRow.owner_agent_id },
+              at: now,
+            })
+            throw new ProtocolError(
+              'E_FORBIDDEN',
+              `工单 "${resolvedTaskId}" 归属负责人 "${taskOwnerRow.owner_agent_id}"，非负责人不可代发验收卡。`,
+              {
+                reason: 'ticket_single_owner_violation',
+                task_id: resolvedTaskId,
+                owner_agent_id: taskOwnerRow.owner_agent_id,
+                caller_agent_id: caller.ownerAgentId,
+              },
+            )
+          }
+        }
+        const sessProjId = resolvedSessionId
+          ? ((await tx.query<{ project_id: string | null }>(`SELECT project_id FROM sessions WHERE id = $1 LIMIT 1`, [resolvedSessionId])).rows[0]?.project_id ?? null)
+          : null
+        const targetProjId = input.projectId ?? sessProjId ?? taskProjId
+        if (targetProjId) {
+          const managedProj = (await tx.query<{ id: string; name: string; bot_agent_id: string | null }>(
+            `SELECT id, name, bot_agent_id FROM projects WHERE id = $1 AND status <> 'archived' AND bot_agent_id IS NOT NULL LIMIT 1`,
+            [targetProjId],
+          )).rows[0]
+          if (managedProj?.bot_agent_id && managedProj.bot_agent_id !== caller.ownerAgentId) {
+            await recordCollabMetric(tx, {
+              metric: 'duplicate_card_attempt',
+              projectId: managedProj.id,
+              taskId: resolvedTaskId,
+              sessionId: resolvedSessionId,
+              actor: caller.ownerAgentId ?? 'chief',
+              meta: { outcome: 'rejected_foreign_owner', reason: 'managed_project_single_owner_violation', ownerAgentId: managedProj.bot_agent_id },
+              at: now,
+            })
+            throw new ProtocolError(
+              'E_FORBIDDEN',
+              `托管项目「${managedProj.name}」的验收卡由项目管家 "${managedProj.bot_agent_id}" 统一签发，非负责人不可代发验收卡。`,
+              {
+                reason: 'managed_project_single_owner_violation',
+                project_id: managedProj.id,
+                owner_agent_id: managedProj.bot_agent_id,
+                caller_agent_id: caller.ownerAgentId,
+              },
+            )
+          }
+        }
+      }
+
+      // Helper to upsert an existing pending card when owned by the same owner, or reject with E_CONFLICT if owned by another role.
+      const upsertOrRejectExisting = async (
+        existingId: string,
+        conflictFn: () => never,
+      ): Promise<{ insertedId: undefined; replayedId: undefined; upsertedId: string }> => {
+        const cur = (await tx.query<AcceptanceRow>(`SELECT * FROM acceptances WHERE id = $1 FOR UPDATE`, [existingId])).rows[0]
+        if (!cur || cur.status !== 'pending') {
+          conflictFn()
+        }
+        const foreignOwner = cur.owner_agent_id !== caller.ownerAgentId
+        if (!dedupUpsert || (singleOwner && foreignOwner)) {
+          await recordCollabMetric(tx, {
+            metric: 'duplicate_card_attempt',
+            projectId: input.projectId ?? cur.project_id,
+            taskId: resolvedTaskId ?? cur.task_id,
+            sessionId: resolvedSessionId ?? cur.session_id,
+            cardId: cur.id,
+            actor: caller.ownerAgentId ?? 'chief',
+            meta: { outcome: foreignOwner ? 'rejected_foreign_owner' : 'rejected_conflict' },
+            at: now,
+          })
+          conflictFn()
+        }
+        if (cur.turn_state !== 'drafting') {
+          await recordCollabMetric(tx, {
+            metric: 'duplicate_card_attempt',
+            projectId: input.projectId ?? cur.project_id,
+            taskId: resolvedTaskId ?? cur.task_id,
+            sessionId: resolvedSessionId ?? cur.session_id,
+            cardId: cur.id,
+            actor: caller.ownerAgentId ?? 'chief',
+            meta: { outcome: 'upserted_in_place', prevTurnState: cur.turn_state ?? 'needs_user' },
+            at: now,
+          })
+        }
+        const bodyLocked = cur.user_locked_at != null && cur.draft_fallback_at != null
+        const prevDocs = normalizeDocLinks(cur.docs)
+        const prevFiles = normalizeFileLinks(cur.files)
+        const prevLinks = normalizeUrlLinks(cur.links)
+        const prevImages = normalizeImages(cur.images)
+        const prevTodos = normalizeTodoLinks(cur.linked_todos)
+        const mergedDocs = docs.length > 0 ? mergeDocLinks(prevDocs, docs) : prevDocs
+        const mergedFiles = files.length > 0 ? mergeFileLinks(prevFiles, files) : prevFiles
+        const mergedLinks = links.length > 0 ? mergeUrlLinks(prevLinks, links) : prevLinks
+        const mergedImages = images.length > 0 ? mergeImages(prevImages, images) : prevImages
+        const mergedTodos = todos.length > 0 ? mergeTodoLinks(prevTodos, todos) : prevTodos
+        const replies = normalizeReplies(cur.replies)
+        if (cur.turn_state !== 'drafting' && summary) {
+          replies.push({
+            id: newId('rep'),
+            by: 'agent',
+            action: 'update',
+            text: summary.slice(0, 4_000),
+            createdAt: now,
+          })
+        }
+        const nextTurnState: AcceptanceTurnState = cur.turn_state === 'drafting' ? 'needs_user' : (initialTurnState === 'drafting' ? (cur.turn_state as AcceptanceTurnState ?? 'needs_user') : 'needs_user')
+        await tx.query(
+          `UPDATE acceptances
+              SET title = CASE WHEN $16::boolean THEN title ELSE COALESCE($2, title) END,
+                  context = CASE WHEN $16::boolean THEN context ELSE COALESCE($3, context) END,
+                  criteria = CASE WHEN $16::boolean THEN criteria WHEN $4::jsonb <> '[]'::jsonb THEN $4::jsonb ELSE criteria END,
+                  summary = CASE WHEN $16::boolean THEN summary ELSE COALESCE($5, summary) END,
+                  no_deliverables_reason = COALESCE($6, no_deliverables_reason),
+                  diff_snapshot = COALESCE($7::jsonb, diff_snapshot),
+                  task_id = COALESCE(task_id, $8),
+                  session_id = COALESCE(session_id, $9),
+                  docs = $10::jsonb,
+                  files = $11::jsonb,
+                  links = $12::jsonb,
+                  images = $13::jsonb,
+                  linked_todos = $14::jsonb,
+                  replies = $15::jsonb,
+                  turn_state = $17,
+                  user_replied_at = NULL,
+                  stale_notified_at = NULL,
+                  rework_started_at = NULL,
+                  liveness_state = 'ok',
+                  liveness_detail = NULL,
+                  last_read_at = NULL,
+                  updated_at = $18
+            WHERE id = $1 AND status = 'pending'`,
+          [
+            cur.id,
+            title || null,
+            context,
+            JSON.stringify(criteria),
+            summary || null,
+            noDeliverablesReason,
+            diffSnapshotJson,
+            resolvedTaskId,
+            resolvedSessionId,
+            JSON.stringify(mergedDocs),
+            JSON.stringify(mergedFiles),
+            JSON.stringify(mergedLinks),
+            JSON.stringify(mergedImages),
+            JSON.stringify(mergedTodos),
+            JSON.stringify(replies.slice(-100)),
+            bodyLocked,
+            nextTurnState,
+            now,
+          ],
+        )
+        await syncAcceptanceTickets(tx, cur.id, ticketIds, true, now)
+        return { insertedId: undefined, replayedId: undefined, upsertedId: cur.id }
+      }
+
       // 1) Todo 1-to-1 invariant (cross-role)
       if (todos.length > 0) {
         const conflicts = await findPendingTodoAcceptanceConflicts(tx, todos)
         if (conflicts.length > 0) {
-          throwPendingTodoAcceptanceConflict(conflicts, caller)
+          return upsertOrRejectExisting(conflicts[0]!.existingCardId, () => throwPendingTodoAcceptanceConflict(conflicts, caller))
         }
       }
-      // 2) Task 1-to-1 invariant (same tk_* cannot hold 2 pending acceptance cards)
-      if (input.taskId) {
+      // 2) Task / ticket 1-to-1 invariant (via both acceptances.task_id and acceptance_tickets)
+      if (ticketIds.length > 0) {
         const taskConflict = (await tx.query<{
           id: string; title: string | null; owner_agent_id: string | null; owner_name: string | null; project_id: string | null; turn_state: string | null
         }>(
-          `SELECT id, title, owner_agent_id, owner_name, project_id, turn_state
-             FROM acceptances
-            WHERE status = 'pending' AND card_kind = 'acceptance' AND task_id = $1
-            ORDER BY created_at ASC, id ASC LIMIT 1`,
-          [input.taskId],
+          `SELECT a.id, a.title, a.owner_agent_id, a.owner_name, a.project_id, a.turn_state
+             FROM acceptances a
+            WHERE a.status = 'pending'
+              AND a.card_kind = 'acceptance'
+              AND (
+                a.task_id = ANY($1::text[])
+                OR EXISTS (SELECT 1 FROM acceptance_tickets at WHERE at.acceptance_id = a.id AND at.ticket_id = ANY($1::text[]) AND at.is_pending = true)
+              )
+            ORDER BY a.created_at ASC, a.id ASC LIMIT 1`,
+          [ticketIds],
         )).rows[0]
         if (taskConflict) {
-          throwPendingScopeAcceptanceConflict('task_already_has_pending_acceptance', taskConflict, { task_id: input.taskId }, caller)
+          return upsertOrRejectExisting(taskConflict.id, () =>
+            throwPendingScopeAcceptanceConflict('task_already_has_pending_acceptance', taskConflict, { task_id: resolvedTaskId ?? ticketIds[0] }, caller),
+          )
         }
       }
       // 3) Session pending-card guard (closes bypass where Bot omits `todo` when following up on the same session)
-      if (input.sessionId) {
+      if (resolvedSessionId) {
         const sessCards = (await tx.query<{
           id: string; title: string | null; owner_agent_id: string | null; owner_name: string | null; project_id: string | null; turn_state: string | null; linked_todos: unknown
         }>(
           `SELECT id, title, owner_agent_id, owner_name, project_id, turn_state, linked_todos
              FROM acceptances
             WHERE status = 'pending' AND card_kind = 'acceptance' AND session_id = $1
-            ORDER BY (turn_state IN ('waiting_agent', 'stale_no_reply')) DESC, created_at ASC, id ASC`,
-          [input.sessionId],
+            ORDER BY (turn_state IN ('drafting', 'waiting_agent', 'reworking', 'stale_no_reply')) DESC, created_at ASC, id ASC`,
+          [resolvedSessionId],
         )).rows
         const sessConflict = sessCards.find((r) => {
-          const waitingOnAgent = r.turn_state === 'waiting_agent' || r.turn_state === 'stale_no_reply'
-          if (waitingOnAgent) return true
+          const waitingOrDraft = r.turn_state === 'drafting' || r.turn_state === 'waiting_agent' || r.turn_state === 'reworking' || r.turn_state === 'stale_no_reply'
+          if (waitingOrDraft) return true
           const existingTodos = normalizeTodoLinks(r.linked_todos)
           // Allow two concurrent cards on the same long-lived session ONLY if both explicitly bind disjoint todos.
           return existingTodos.length === 0 || todos.length === 0
         })
         if (sessConflict) {
-          throwPendingScopeAcceptanceConflict('session_already_has_pending_acceptance', sessConflict, { session_id: input.sessionId }, caller)
+          return upsertOrRejectExisting(sessConflict.id, () =>
+            throwPendingScopeAcceptanceConflict('session_already_has_pending_acceptance', sessConflict, { session_id: resolvedSessionId }, caller),
+          )
         }
       }
       // 4) Waiting-agent overlap guard (closes bypass where Bot omits card, todo, session, AND task while replying to a waiting card)
-      if (todos.length === 0 && !input.sessionId && !input.taskId) {
+      if (todos.length === 0 && !resolvedSessionId && !resolvedTaskId) {
         const waitingCards = (await tx.query<{
           id: string; title: string | null; owner_agent_id: string | null; owner_name: string | null; project_id: string | null; turn_state: string | null; files: unknown
         }>(
@@ -1639,7 +2059,7 @@ export async function createAcceptance(
              FROM acceptances
             WHERE status = 'pending'
               AND card_kind = 'acceptance'
-              AND turn_state IN ('waiting_agent', 'stale_no_reply')
+              AND turn_state IN ('drafting', 'waiting_agent', 'reworking', 'stale_no_reply')
               AND owner_agent_id IS NOT DISTINCT FROM $1
               AND project_id IS NOT DISTINCT FROM $2
             ORDER BY updated_at DESC, id ASC
@@ -1656,17 +2076,45 @@ export async function createAcceptance(
           return false
         })
         if (overlapConflict) {
-          throwPendingScopeAcceptanceConflict('waiting_card_requires_inplace_reply', overlapConflict, {}, caller)
+          return upsertOrRejectExisting(overlapConflict.id, () =>
+            throwPendingScopeAcceptanceConflict('waiting_card_requires_inplace_reply', overlapConflict, {}, caller),
+          )
         }
       }
       const r = await tx.query<{ id: string }>(insertSql, insertParams)
-      return { insertedId: r.rows[0]?.id, replayedId: undefined }
+      const createdId = r.rows[0]?.id
+      if (createdId && ticketIds.length > 0) {
+        await syncAcceptanceTickets(tx, createdId, ticketIds, true, now)
+      }
+      return { insertedId: createdId, replayedId: undefined, upsertedId: undefined }
     })
     insertedId = txRes.insertedId
     replayedId = txRes.replayedId
+    upsertedId = txRes.upsertedId
   } else {
     const r = await db.query<{ id: string }>(insertSql, insertParams)
     insertedId = r.rows[0]?.id
+  }
+
+  if (upsertedId !== undefined) {
+    inboxBus.emit()
+    const view = (await getAcceptanceView(db, upsertedId)) as Acceptance
+    if (view.turnState !== 'drafting') {
+      opts?.push?.dispatchAsync({
+        payload: {
+          title: `待验收：${view.title ?? title}`.slice(0, 120),
+          body: (view.summary ?? summary).slice(0, 200),
+          kind: 'task_review',
+          tag: `acc:${upsertedId}`,
+          url: `#/inbox/${upsertedId}`,
+          priority: 80,
+          ts: now,
+        },
+        dedupeKey: `push:acc-upsert:${upsertedId}:${String(now)}`,
+        urgency: 'high',
+      })
+    }
+    return { acceptance: view, created: false, upserted: true }
   }
 
   if (replayedId !== undefined) {
@@ -1682,19 +2130,21 @@ export async function createAcceptance(
   }
   const finalId = insertedId ?? id
   inboxBus.emit()
-  opts?.push?.dispatchAsync({
-    payload: {
-      title: (cardKind === 'blocker' ? `需要你处理：${title}` : `待验收：${title}`).slice(0, 120),
-      body: (cardKind === 'blocker' ? (actionNeeded ?? context ?? summary) : summary).slice(0, 200),
-      kind: cardKind === 'blocker' ? 'waiting_user' : 'task_review',
-      tag: `acc:${finalId}`,
-      url: `#/inbox/${finalId}`,
-      priority: cardKind === 'blocker' ? 90 : 80,
-      ts: now,
-    },
-    dedupeKey: `push:acc:${finalId}`,
-    urgency: 'high',
-  })
+  if (initialTurnState !== 'drafting') {
+    opts?.push?.dispatchAsync({
+      payload: {
+        title: (cardKind === 'blocker' ? `需要你处理：${title}` : `待验收：${title}`).slice(0, 120),
+        body: (cardKind === 'blocker' ? (actionNeeded ?? context ?? summary) : summary).slice(0, 200),
+        kind: cardKind === 'blocker' ? 'waiting_user' : 'task_review',
+        tag: `acc:${finalId}`,
+        url: `#/inbox/${finalId}`,
+        priority: cardKind === 'blocker' ? 90 : 80,
+        ts: now,
+      },
+      dedupeKey: `push:acc:${finalId}`,
+      urgency: 'high',
+    })
+  }
   const view = (await getAcceptanceView(db, finalId)) as Acceptance
   return { acceptance: view, created: true }
 }
@@ -1707,11 +2157,14 @@ export interface UpdateAcceptanceInput {
   options?: InboxInputOption[] | undefined
   criteria?: string[] | undefined
   summary?: string | undefined
+  noDeliverablesReason?: string | undefined
+  diffSnapshot?: AcceptanceDiffSnapshot | undefined
   docs?: AcceptanceDocLink[] | undefined
   files?: AcceptanceFileLink[] | undefined
   links?: AcceptanceUrlLink[] | undefined
   images?: AcceptanceImage[] | undefined
   todos?: AcceptanceTodoLink[] | undefined
+  ticketIds?: string[] | undefined
   sessionId?: string | undefined
   agentReply?: string | undefined
 }
@@ -1734,22 +2187,28 @@ export async function updateAcceptance(
     const derivedReply = explicitReply || patch.summary?.trim() || patch.actionNeeded?.trim() || ''
     const replyText = derivedReply || '已更新卡片内容'
     const replyId = newId('rep')
-    replies.push({
-      id: replyId,
-      by: 'agent',
-      action: explicitReply ? 'reply' : 'update',
-      text: replyText.slice(0, 4_000),
-      createdAt: now,
-    })
+    // Respect user-edit lock (v4 A3): once the user interacts with a 90s fallback card, forbid overwriting body fields.
+    const bodyLocked = cur.user_locked_at != null && cur.draft_fallback_at != null
+    if (cur.turn_state !== 'drafting' || explicitReply !== '') {
+      replies.push({
+        id: replyId,
+        by: 'agent',
+        action: explicitReply ? 'reply' : 'update',
+        text: replyText.slice(0, 4_000),
+        createdAt: now,
+      })
+    }
     await q.query(
       `UPDATE acceptances
-          SET title = COALESCE($2, title),
-              context = COALESCE($3, context),
+          SET title = CASE WHEN $19::boolean THEN title ELSE COALESCE($2, title) END,
+              context = CASE WHEN $19::boolean THEN context ELSE COALESCE($3, context) END,
               action_needed = COALESCE($4, action_needed),
               usage_hint = COALESCE($5, usage_hint),
               input_options = COALESCE($6::jsonb, input_options),
-              criteria = COALESCE($7::jsonb, criteria),
-              summary = COALESCE($8, summary),
+              criteria = CASE WHEN $19::boolean THEN criteria ELSE COALESCE($7::jsonb, criteria) END,
+              summary = CASE WHEN $19::boolean THEN summary ELSE COALESCE($8, summary) END,
+              no_deliverables_reason = COALESCE($17, no_deliverables_reason),
+              diff_snapshot = COALESCE($18::jsonb, diff_snapshot),
               docs = COALESCE($9::jsonb, docs),
               files = COALESCE($10::jsonb, files),
               links = COALESCE($11::jsonb, links),
@@ -1760,6 +2219,9 @@ export async function updateAcceptance(
               turn_state = 'needs_user',
               user_replied_at = NULL,
               stale_notified_at = NULL,
+              rework_started_at = NULL,
+              liveness_state = 'ok',
+              liveness_detail = NULL,
               last_read_at = NULL,
               updated_at = $16
         WHERE id = $1 AND status = 'pending'`,
@@ -1780,8 +2242,14 @@ export async function updateAcceptance(
         patch.sessionId ?? null,
         JSON.stringify(replies.slice(-100)),
         now,
+        patch.noDeliverablesReason !== undefined ? patch.noDeliverablesReason.trim().slice(0, 1_000) : null,
+        patch.diffSnapshot !== undefined ? JSON.stringify(patch.diffSnapshot) : null,
+        bodyLocked,
       ],
     )
+    if (patch.ticketIds && patch.ticketIds.length > 0) {
+      await syncAcceptanceTickets(q, id, patch.ticketIds, true, now)
+    }
     return { replyId, replyText }
   }
 
@@ -1791,6 +2259,22 @@ export async function updateAcceptance(
     }
     const cur = (await tx.query<AcceptanceRow>(`SELECT * FROM acceptances WHERE id=$1 FOR UPDATE`, [id])).rows[0]
     if (!cur || cur.status !== 'pending') return undefined
+    if (
+      isCollabFlagEnabled('singleOwnerAcceptance')
+      && opts?.ownerAgentId !== undefined
+      && cur.owner_agent_id !== opts.ownerAgentId
+    ) {
+      throw new ProtocolError(
+        'E_FORBIDDEN',
+        `验收卡 "${id}" 归属负责人 "${cur.owner_name ?? cur.owner_agent_id ?? 'Anywhere'}"，仅原负责人可更新此卡。`,
+        {
+          reason: 'acceptance_single_owner_violation',
+          existing_card_id: cur.id,
+          owner_agent_id: cur.owner_agent_id,
+          caller_agent_id: opts.ownerAgentId,
+        },
+      )
+    }
     if (normalizedTodos !== undefined && normalizedTodos.length > 0 && (cur.card_kind ?? 'acceptance') === 'acceptance') {
       const conflicts = await findPendingTodoAcceptanceConflicts(tx, normalizedTodos, id)
       if (conflicts.length > 0) {
@@ -1826,6 +2310,105 @@ export async function updateAcceptance(
   return view
 }
 
+/** 90-second drafting fallback window (v4 A3). */
+export const DRAFT_ACCEPTANCE_FALLBACK_MS = 90_000
+
+/**
+ * Promote `drafting` acceptance cards older than 90s to `needs_user` (v4 A3).
+ * Attaches ONLY explicit execution-agent-declared deliverables from `agent_dispatch_receipts.deliverables_json->'declared'`
+ * (NEVER blind-scanned or unconfirmed candidate files!).
+ */
+export async function promoteTimedOutDraftAcceptances(
+  db: Db,
+  opts: { push?: PushService | undefined; log?: Log | undefined } = {},
+  now = Date.now(),
+): Promise<number> {
+  if (!isCollabFlagEnabled('draftingAcceptanceSweep')) return 0
+  const cutoff = now - DRAFT_ACCEPTANCE_FALLBACK_MS
+  const drafts = (await db.query<{
+    id: string
+    title: string | null
+    summary: string | null
+    session_id: string | null
+    task_id: string | null
+    project_id: string | null
+    files: unknown
+  }>(
+    `SELECT id, title, summary, session_id, task_id, project_id, files
+       FROM acceptances
+      WHERE status = 'pending'
+        AND turn_state = 'drafting'
+        AND created_at <= $1
+      ORDER BY created_at ASC
+      LIMIT 50`,
+    [cutoff],
+  )).rows
+  if (drafts.length === 0) return 0
+
+  let promoted = 0
+  for (const d of drafts) {
+    let declaredLinks: AcceptanceFileLink[] = []
+    if (d.session_id || d.task_id) {
+      // Strictly inspect the LATEST completed non-suppressed receipt for this card so stale older-turn
+      // deliverables are never accidentally attached when the latest turn declared none.
+      const rec = (await db.query<{ deliverables_json: { declared?: unknown } | null; device_id: string | null }>(
+        `SELECT r.deliverables_json, COALESCE(r.device_id, s.device_id) AS device_id
+           FROM agent_dispatch_receipts r
+           LEFT JOIN sessions s ON s.id = r.session_id
+          WHERE r.completed_at IS NOT NULL
+            AND r.suppressed_at IS NULL
+            AND (($1::text IS NOT NULL AND r.session_id = $1) OR ($2::text IS NOT NULL AND r.task_id = $2))
+          ORDER BY r.completed_at DESC, r.created_at DESC
+          LIMIT 1`,
+        [d.session_id, d.task_id],
+      )).rows[0]
+      const declaredPaths = Array.isArray(rec?.deliverables_json?.declared)
+        ? (rec!.deliverables_json!.declared as unknown[]).filter((p): p is string => typeof p === 'string' && isValidDeviceFilePath(p.trim()))
+        : []
+      if (declaredPaths.length > 0 && rec?.device_id) {
+        declaredLinks = normalizeFileLinks(
+          declaredPaths.slice(0, 10).map((p) => ({
+            deviceId: rec.device_id!,
+            path: p.trim(),
+            name: p.trim().split(/[\\/]/).filter(Boolean).pop(),
+          })),
+        )
+      }
+    }
+    const existingFiles = normalizeFileLinks(d.files)
+    const mergedFiles = declaredLinks.length > 0 ? mergeFileLinks(existingFiles, declaredLinks) : existingFiles
+
+    const upd = await db.query<{ id: string }>(
+      `UPDATE acceptances
+          SET turn_state = 'needs_user',
+              draft_fallback_at = $2,
+              files = $3::jsonb,
+              updated_at = $2
+        WHERE id = $1 AND status = 'pending' AND turn_state = 'drafting'
+        RETURNING id`,
+      [d.id, now, JSON.stringify(mergedFiles)],
+    )
+    if ((upd.rowCount ?? 0) > 0) {
+      promoted++
+      opts.push?.dispatchAsync({
+        payload: {
+          title: `待验收：${d.title ?? d.id}`.slice(0, 120),
+          body: (d.summary || '管家整理超时，已先展示底层交付，可直接验收').slice(0, 200),
+          kind: 'task_review',
+          tag: `acc:${d.id}`,
+          url: `#/inbox/${d.id}`,
+          priority: 80,
+          ts: now,
+        },
+        dedupeKey: `push:acc-draft-fallback:${d.id}`,
+        urgency: 'high',
+      })
+    }
+  }
+  if (promoted > 0) inboxBus.emit()
+  return promoted
+}
+
 /** Create the pending delivery card for every proposal whose task reached review/failed. Idempotent. */
 export async function sweepAcceptances(deps: DispatchDeps, now = Date.now()): Promise<number> {
   const rows = (await deps.db.query<ProposalRow & { task_state: string; task_result: string | null; task_evidence: unknown; task_sessions: unknown }>(
@@ -1833,6 +2416,7 @@ export async function sweepAcceptances(deps: DispatchDeps, now = Date.now()): Pr
        FROM proposals p JOIN tasks t ON t.id = p.task_id
       WHERE p.status IN ('dispatched','running') AND t.state IN ('review','failed')`)).rows
   let created = 0
+  const useDrafting = isCollabFlagEnabled('draftingAcceptanceSweep')
   for (const p of rows) {
     const summary = p.task_result === null ? '' : p.task_result.slice(0, 20_000)
     await deps.db.query(`UPDATE proposals SET status='awaiting_acceptance', result_summary=COALESCE(result_summary,$2), updated_at=$3 WHERE id=$1`,
@@ -1870,14 +2454,15 @@ export async function sweepAcceptances(deps: DispatchDeps, now = Date.now()): Pr
       if (existingForTask) continue
     }
     const accId = newId('acc')
+    const turnState: AcceptanceTurnState = useDrafting ? 'drafting' : 'needs_user'
     const r = await deps.db.query(
       `INSERT INTO acceptances(
-         id, proposal_id, task_id, status, title, context, criteria, summary, evidence,
+         id, proposal_id, task_id, status, turn_state, title, context, criteria, summary, evidence,
          project_id, session_id, owner_agent_id, owner_session_id, owner_name, created_at, updated_at
-       ) VALUES ($1,$2,$3,'pending',$4,$5,$6::jsonb,$7,$8::jsonb,$9,$10,$11,$12,$13,$14,$14)
+       ) VALUES ($1,$2,$3,'pending',$4,$5,$6,$7::jsonb,$8,$9::jsonb,$10,$11,$12,$13,$14,$15,$15)
        ON CONFLICT (proposal_id) WHERE status='pending' DO NOTHING`,
       [
-        accId, p.id, p.task_id, p.title.slice(0, 500),
+        accId, p.id, p.task_id, turnState, p.title.slice(0, 500),
         p.goal.trim() !== '' ? p.goal.slice(0, 8_000) : null,
         JSON.stringify(p.done_when ?? []),
         summary, JSON.stringify(p.task_evidence ?? null),
@@ -1885,24 +2470,30 @@ export async function sweepAcceptances(deps: DispatchDeps, now = Date.now()): Pr
       ])
     if ((r.rowCount ?? 0) > 0) {
       created++
+      if (p.task_id) {
+        await syncAcceptanceTickets(deps.db, accId, [p.task_id], true, now).catch(() => undefined)
+      }
       deps.hub.analytics?.recordAcceptanceCreated({ acceptanceId: accId, proposalId: p.id, taskId: p.task_id, summary, createdAt: now })
-      deps.hub.push?.dispatchAsync({
-        payload: {
-          title: `待验收：${p.title}`.slice(0, 120),
-          body: (summary || p.goal).slice(0, 200),
-          kind: 'task_review',
-          tag: `acc:${accId}`,
-          url: `#/inbox/${accId}`,
-          priority: 80,
-          ts: now,
-        },
-        dedupeKey: `push:acc:${accId}`,
-        urgency: 'high',
-      })
+      if (!useDrafting) {
+        deps.hub.push?.dispatchAsync({
+          payload: {
+            title: `待验收：${p.title}`.slice(0, 120),
+            body: (summary || p.goal).slice(0, 200),
+            kind: 'task_review',
+            tag: `acc:${accId}`,
+            url: `#/inbox/${accId}`,
+            priority: 80,
+            ts: now,
+          },
+          dedupeKey: `push:acc:${accId}`,
+          urgency: 'high',
+        })
+      }
     }
   }
-  if (created > 0) inboxBus.emit()
-  return created
+  const promoted = await promoteTimedOutDraftAcceptances(deps.db, { push: deps.hub.push, log: deps.log }, now)
+  if (created > 0 || promoted > 0) inboxBus.emit()
+  return created + promoted
 }
 
 /**
@@ -2204,12 +2795,26 @@ export async function decideAcceptance(deps: DecideProposalDeps, id: string, inp
                 decision_note=$3,
                 turn_state='waiting_agent',
                 user_replied_at=$4,
+                user_locked_at=COALESCE(user_locked_at, $4),
                 stale_notified_at=NULL,
+                rework_started_at=NULL,
+                liveness_state='ok',
+                liveness_detail=NULL,
                 last_read_at=$4,
                 updated_at=$4
           WHERE id=$1 AND status='pending'`,
         [id, JSON.stringify(replies.slice(-100)), cardReplyText, now],
       )
+      // User rework reply is a `user_initiated` turn: unlock any `paused_by_human` lock on the linked task/session.
+      if (cur.task_id) {
+        await tx.query(
+          `UPDATE tasks SET state = CASE WHEN state = 'paused_by_human' THEN 'running' ELSE state END, human_stopped_at = NULL, updated_at = $2 WHERE id = $1`,
+          [cur.task_id, now],
+        )
+      }
+      if (cur.session_id) {
+        await tx.query(`UPDATE sessions SET last_human_stopped_at = NULL WHERE id = $1`, [cur.session_id])
+      }
       return { ok: true }
     })
     if (!replyClaim.ok) return replyClaim
@@ -2253,7 +2858,7 @@ export async function decideAcceptance(deps: DecideProposalDeps, id: string, inp
     }
     if (input.action === 'accept') {
       await tx.query(
-        `UPDATE acceptances SET status='accepted', turn_state='needs_user', user_replied_at=NULL, stale_notified_at=NULL, last_read_at=$2, decided_by='user', decided_at=$2, decision_note=$3, replies=$4::jsonb, completed_todos='[]'::jsonb, updated_at=$2 WHERE id=$1 AND status='pending'`,
+        `UPDATE acceptances SET status='accepted', turn_state='needs_user', user_replied_at=NULL, user_locked_at=COALESCE(user_locked_at, $2), stale_notified_at=NULL, liveness_state=NULL, liveness_detail=NULL, last_read_at=$2, decided_by='user', decided_at=$2, decision_note=$3, replies=$4::jsonb, completed_todos='[]'::jsonb, updated_at=$2 WHERE id=$1 AND status='pending'`,
         [id, now, cardDisplayLine === '' ? null : cardDisplayLine, JSON.stringify(replies.slice(-100))],
       )
       if (prop !== undefined) {
@@ -2261,7 +2866,7 @@ export async function decideAcceptance(deps: DecideProposalDeps, id: string, inp
       }
     } else {
       await tx.query(
-        `UPDATE acceptances SET status='rejected', turn_state='needs_user', user_replied_at=NULL, stale_notified_at=NULL, last_read_at=$2, decided_by='user', decided_at=$2, reason=$3, decision_note=$4, replies=$5::jsonb, updated_at=$2 WHERE id=$1 AND status='pending'`,
+        `UPDATE acceptances SET status='rejected', turn_state='needs_user', user_replied_at=NULL, user_locked_at=COALESCE(user_locked_at, $2), stale_notified_at=NULL, liveness_state=NULL, liveness_detail=NULL, last_read_at=$2, decided_by='user', decided_at=$2, reason=$3, decision_note=$4, replies=$5::jsonb, updated_at=$2 WHERE id=$1 AND status='pending'`,
         [id, now, storedWhy, storedWhy === '' ? null : storedWhy, JSON.stringify(replies.slice(-100))],
       )
       if (prop !== undefined) {
@@ -2366,16 +2971,259 @@ export async function markAcceptanceRead(db: Db, id: string, now = Date.now()): 
 export interface SweepStaleAcceptancesDeps {
   db: Db
   notifications?: Notifications | undefined
+  push?: PushService | undefined
   proactivity?: ProactivitySettings | undefined
   log?: Log | undefined
 }
 
+export const REWORK_DISPATCH_LIVENESS_MS = 150_000 // 2.5 minutes (v4 A4 level 1)
+export const REWORK_EXECUTION_SILENCE_MS = 300_000 // 5 minutes (v4 A4 level 2)
+
 /**
- * Re-activate pending acceptance/blocker cards that have been waiting for an assistant response
- * longer than the configured threshold (default 4h, configurable 1–24h in proactivity settings).
- * Strictly fires ONCE per wait cycle (`stale_notified_at IS NULL`) and NEVER closes/completes cards.
+ * Lock a pending acceptance card in `reworking` as soon as an execution dispatch launches for its
+ * session/task/todo (v4 A1 & A4), syncing `session_id` to the newly launched rework session so
+ * Level 2 silence liveness tracks the live execution session.
+ */
+export async function markCardReworkingForDispatch(
+  db: Db,
+  opts: {
+    sessionId?: string | null | undefined
+    taskId?: string | null | undefined
+    todoIds?: readonly string[] | undefined
+    now?: number | undefined
+    includeNeedsUser?: boolean | undefined
+  },
+): Promise<string[]> {
+  const clauses: string[] = []
+  const params: unknown[] = [opts.now ?? Date.now(), opts.sessionId ?? null]
+  const add = (v: unknown): string => {
+    params.push(v)
+    return `$${String(params.length)}`
+  }
+  if (opts.sessionId) clauses.push(`session_id = ${add(opts.sessionId)}`)
+  if (opts.taskId) {
+    const p = add(opts.taskId)
+    clauses.push(`(task_id = ${p} OR EXISTS (SELECT 1 FROM acceptance_tickets at WHERE at.acceptance_id = acceptances.id AND at.ticket_id = ${p} AND at.is_pending = true))`)
+  }
+  const cleanTodos = [...new Set((opts.todoIds ?? []).map((t) => t.trim()).filter(Boolean))]
+  if (cleanTodos.length > 0) {
+    const p = add(cleanTodos)
+    clauses.push(`EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(linked_todos, '[]'::jsonb)) elem WHERE elem->>'todoId' = ANY(${p}::text[]))`)
+  }
+  if (clauses.length === 0) return []
+  const allowedStates = opts.includeNeedsUser === true
+    ? `('needs_user', 'waiting_agent', 'stale_no_reply', 'reworking')`
+    : `('waiting_agent', 'stale_no_reply', 'reworking')`
+  const res = await db.query<{ id: string }>(
+    `UPDATE acceptances
+        SET turn_state = 'reworking',
+            session_id = COALESCE($2::text, session_id),
+            rework_started_at = CASE WHEN turn_state = 'reworking' THEN COALESCE(rework_started_at, $1) ELSE $1 END,
+            liveness_state = 'ok',
+            liveness_detail = NULL,
+            liveness_checked_at = $1,
+            updated_at = $1
+      WHERE status = 'pending'
+        AND turn_state IN ${allowedStates}
+        AND (${clauses.join(' OR ')})
+      RETURNING id`,
+    params,
+  )
+  if ((res.rowCount ?? 0) > 0) inboxBus.emit()
+  return res.rows.map((r) => r.id)
+}
+
+/**
+ * Re-activate pending acceptance/blocker cards that hit two-level rework liveness thresholds (v4 A4)
+ * or long reply timeout, AND promote timed-out 90s `drafting` cards (v4 A3).
  */
 export async function sweepStaleAcceptances(deps: SweepStaleAcceptancesDeps, now = Date.now()): Promise<number> {
+  let totalChanged = 0
+
+  // 0) 90s fallback promotion for `drafting` cards (explicit execution-agent deliverables only)
+  totalChanged += await promoteTimedOutDraftAcceptances(deps.db, { ...(deps.push ? { push: deps.push } : {}), log: deps.log }, now).catch(() => 0)
+
+  // 1) Two-level rework liveness (v4 A4):
+  //    Level 1 (2.5m): waiting_agent with no dispatch -> dispatch_error (+ retry button); if dispatch found -> reworking.
+  //    Level 2 (5m): reworking with bound session silent > 5m -> stalled_silent ([查看会话] [催一下] [停止]).
+  //    Completion watchdog (90s): reworking card whose dispatches are ALL done & session idle > 90s -> stale_no_reply.
+  if (isCollabFlagEnabled('twoLevelReworkLiveness')) {
+    const dispatchCutoff = now - REWORK_DISPATCH_LIVENESS_MS
+    const waitingRows = (await deps.db.query<{
+      id: string; card_kind: string | null; title: string | null; owner_name: string | null; owner_agent_id: string | null
+      project_id: string | null; session_id: string | null; task_id: string | null; linked_todos: unknown
+      user_replied_at: number; liveness_state: string | null
+    }>(
+      `SELECT id, card_kind, title, owner_name, owner_agent_id, project_id, session_id, task_id, linked_todos, user_replied_at, liveness_state
+         FROM acceptances
+        WHERE status = 'pending'
+          AND card_kind = 'acceptance'
+          AND turn_state = 'waiting_agent'
+          AND user_replied_at IS NOT NULL
+          AND user_replied_at <= $1
+          AND (session_id IS NOT NULL OR task_id IS NOT NULL OR jsonb_array_length(COALESCE(linked_todos, '[]'::jsonb)) > 0)
+        LIMIT 50`,
+      [dispatchCutoff],
+    )).rows
+
+    for (const row of waitingRows) {
+      const todoIds = normalizeTodoLinks(row.linked_todos).map((t) => t.todoId)
+      const inFlight = await findActiveInFlightDispatchesForCard(deps.db, {
+        sessionId: row.session_id,
+        taskId: row.task_id,
+        todoIds,
+        sinceMs: Number(row.user_replied_at),
+        includeActorProjectScope: false,
+      })
+      if (inFlight.length > 0) {
+        await deps.db.query(
+          `UPDATE acceptances
+              SET turn_state = 'reworking',
+                  session_id = COALESCE($4::text, session_id),
+                  rework_started_at = COALESCE(rework_started_at, $2),
+                  liveness_state = 'ok',
+                  liveness_detail = NULL,
+                  liveness_checked_at = $3,
+                  updated_at = $3
+            WHERE id = $1 AND status = 'pending' AND turn_state = 'waiting_agent'`,
+          [row.id, inFlight[0]!.createdAt, now, inFlight[0]!.sessionId ?? null],
+        )
+        totalChanged++
+      } else if (row.liveness_state !== 'dispatch_error') {
+        const detail = '提交修改/返工后超过 2.5 分钟尚未派发给执行会话，请点击重试或查看管家状态。'
+        await deps.db.query(
+          `UPDATE acceptances
+              SET liveness_state = 'dispatch_error',
+                  liveness_detail = $2,
+                  liveness_checked_at = $3,
+                  last_read_at = NULL,
+                  updated_at = $3
+            WHERE id = $1 AND status = 'pending' AND turn_state = 'waiting_agent'`,
+          [row.id, detail, now],
+        )
+        totalChanged++
+        await deps.notifications?.create({
+          kind: 'task_stall',
+          title: `返工派发异常：${(row.title ?? row.id).slice(0, 100)}`,
+          body: detail,
+          ref: `#/inbox/${row.id}`,
+          priority: 85,
+          ...(row.owner_agent_id ? { agentId: row.owner_agent_id } : {}),
+          dedupeKey: `acc-dispatch-err:${row.id}:${String(row.user_replied_at)}`,
+        }).catch(() => undefined)
+      }
+    }
+
+    const silenceCutoff = now - REWORK_EXECUTION_SILENCE_MS
+    const reworkingRows = (await deps.db.query<{
+      id: string; title: string | null; owner_agent_id: string | null; owner_name: string | null
+      session_id: string | null; task_id: string | null; linked_todos: unknown
+      rework_started_at: number | null; liveness_state: string | null; stale_notified_at: number | null
+      sess_state: string | null; sess_last_at: number | null
+    }>(
+      `SELECT a.id, a.title, a.owner_agent_id, a.owner_name, a.session_id, a.task_id, a.linked_todos,
+              a.rework_started_at, a.liveness_state, a.stale_notified_at,
+              s.state AS sess_state, s.last_at AS sess_last_at
+         FROM acceptances a
+         LEFT JOIN sessions s ON s.id = a.session_id
+        WHERE a.status = 'pending'
+          AND a.turn_state = 'reworking'
+        LIMIT 50`,
+    )).rows
+
+    for (const row of reworkingRows) {
+      const lastActivity = row.sess_last_at != null ? Number(row.sess_last_at) : (row.rework_started_at != null ? Number(row.rework_started_at) : now)
+      const isRunning = row.sess_state === 'running' || row.sess_state === 'queued' || row.sess_state === 'waiting_user' || row.sess_state === null
+      if (isRunning && lastActivity <= silenceCutoff) {
+        if (row.liveness_state !== 'stalled_silent') {
+          const mins = Math.max(5, Math.round((now - lastActivity) / 60_000))
+          const detail = `执行会话已连续 ${String(mins)} 分钟无任何新事件输出，疑似卡住。`
+          await deps.db.query(
+            `UPDATE acceptances
+                SET liveness_state = 'stalled_silent',
+                    liveness_detail = $2,
+                    liveness_checked_at = $3,
+                    last_read_at = NULL,
+                    updated_at = $3
+              WHERE id = $1 AND status = 'pending' AND turn_state = 'reworking'`,
+            [row.id, detail, now],
+          )
+          totalChanged++
+          await deps.notifications?.create({
+            kind: 'task_stall',
+            title: `返工执行疑似卡住：${(row.title ?? row.id).slice(0, 100)}`,
+            body: detail,
+            ref: `#/inbox/${row.id}`,
+            priority: 85,
+            ...(row.owner_agent_id ? { agentId: row.owner_agent_id } : {}),
+            dedupeKey: `acc-rework-stall:${row.id}:${String(lastActivity)}`,
+          }).catch(() => undefined)
+        }
+      } else if (!isRunning) {
+        // Execution session returned to idle/archived: verify whether ALL dispatches for this card finished
+        // and > 90s elapsed without a review_request update, promoting to `stale_no_reply` so cards never lock forever.
+        const todoIds = normalizeTodoLinks(row.linked_todos).map((t) => t.todoId)
+        const inFlight = await findActiveInFlightDispatchesForCard(deps.db, {
+          sessionId: row.session_id,
+          taskId: row.task_id,
+          todoIds,
+          includeActorProjectScope: false,
+        })
+        if (inFlight.length === 0) {
+          const latestDone = (await deps.db.query<{ completed_at: number | null }>(
+            `SELECT MAX(completed_at) AS completed_at
+               FROM agent_dispatch_receipts
+              WHERE completed_at IS NOT NULL
+                AND (($1::text IS NOT NULL AND session_id = $1) OR ($2::text IS NOT NULL AND task_id = $2))`,
+            [row.session_id, row.task_id],
+          )).rows[0]
+          const completedAt = Math.max(
+            latestDone?.completed_at ? Number(latestDone.completed_at) : 0,
+            row.sess_last_at != null ? Number(row.sess_last_at) : 0,
+            row.rework_started_at != null ? Number(row.rework_started_at) : 0,
+          )
+          if (completedAt > 0 && now - completedAt >= DRAFT_ACCEPTANCE_FALLBACK_MS) {
+            const ownerLabel = row.owner_name?.trim() || '管家'
+            const detail = `返工执行已结束超过 90 秒，${ownerLabel}尚未提交更新，可点击催一下或查看会话。`
+            await deps.db.query(
+              `UPDATE acceptances
+                  SET turn_state = 'stale_no_reply',
+                      stale_notified_at = $2,
+                      liveness_state = 'ok',
+                      liveness_detail = $3,
+                      liveness_checked_at = $2,
+                      last_read_at = NULL,
+                      updated_at = $2
+                WHERE id = $1 AND status = 'pending' AND turn_state = 'reworking'`,
+              [row.id, now, detail],
+            )
+            totalChanged++
+            await deps.notifications?.create({
+              kind: 'acceptance_stale',
+              title: `返工待收口：${(row.title ?? row.id).slice(0, 100)}`,
+              body: detail,
+              ref: `#/inbox/${row.id}`,
+              priority: 85,
+              ...(row.owner_agent_id ? { agentId: row.owner_agent_id } : {}),
+              dedupeKey: `acc-rework-stale:${row.id}:${String(completedAt)}`,
+            }).catch(() => undefined)
+          }
+        }
+      } else if (row.liveness_state === 'stalled_silent' && lastActivity > silenceCutoff) {
+        await deps.db.query(
+          `UPDATE acceptances
+              SET liveness_state = 'ok',
+                  liveness_detail = NULL,
+                  liveness_checked_at = $2
+            WHERE id = $1 AND status = 'pending'`,
+          [row.id, now],
+        )
+        totalChanged++
+      }
+    }
+  }
+
+  // 2) Long-horizon reply timeout (`stale_no_reply`, configurable 1–24h)
   const rawHours = deps.proactivity
     ? (await deps.proactivity.get()).acceptanceReplyTimeoutHours
     : ACCEPTANCE_REPLY_TIMEOUT_DEFAULT_HOURS
@@ -2402,7 +3250,6 @@ export async function sweepStaleAcceptances(deps: SweepStaleAcceptancesDeps, now
       RETURNING id, card_kind, title, owner_name, owner_agent_id, user_replied_at`,
     [now, cutoff],
   )).rows
-  if (transitioned.length === 0) return 0
   for (const row of transitioned) {
     const cardTitle = (row.title?.trim() || (row.card_kind === 'blocker' ? '待处理卡点' : '待验收事项')).slice(0, 120)
     const ownerLabel = row.owner_name?.trim() || '助理'
@@ -2420,16 +3267,38 @@ export async function sweepStaleAcceptances(deps: SweepStaleAcceptancesDeps, now
       deps.log?.warn({ err: err instanceof Error ? err.message : String(err), acceptanceId: row.id }, 'failed to create stale acceptance notification')
     }
   }
-  inboxBus.emit()
-  return transitioned.length
+  totalChanged += transitioned.length
+  if (totalChanged > 0) inboxBus.emit()
+  return totalChanged
 }
 
-export async function listAcceptances(db: Db, f: { status?: string | undefined; limit: number }): Promise<Acceptance[]> {
+export async function listAcceptances(db: Db, f: { status?: string | undefined; includeDrafting?: boolean | undefined; limit: number }): Promise<Acceptance[]> {
   const args: unknown[] = []
-  let where = ''
-  if (f.status !== undefined) { args.push(f.status); where = `WHERE a.status = $${String(args.length)}` }
+  const where: string[] = []
+  if (f.status !== undefined) {
+    args.push(f.status)
+    where.push(`a.status = $${String(args.length)}`)
+  }
+  if (f.includeDrafting !== true) {
+    where.push(`a.turn_state <> 'drafting'`)
+  }
   args.push(Math.min(Math.max(f.limit, 1), 100))
-  const rows = (await db.query<AcceptanceRow>(`${ACCEPTANCE_SELECT} ${where} ORDER BY COALESCE(a.updated_at, a.created_at) DESC, a.created_at DESC LIMIT $${String(args.length)}`, args)).rows
+  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+  const rows = (await db.query<AcceptanceRow>(`${ACCEPTANCE_SELECT} ${whereSql} ORDER BY COALESCE(a.updated_at, a.created_at) DESC, a.created_at DESC LIMIT $${String(args.length)}`, args)).rows
+  const { names, redirects } = await resolveDevicesForAcceptances(db, rows)
+  return rows.map((r) => acceptanceView(r, names, redirects))
+}
+
+/** List pending `drafting` cards (shown as lightweight `执行完成 · 管家整理中…` chips, never as inbox red-dot items). */
+export async function listDraftingAcceptances(db: Db, limit = 20): Promise<Acceptance[]> {
+  const lim = Math.min(Math.max(limit, 1), 100)
+  const rows = (await db.query<AcceptanceRow>(
+    `${ACCEPTANCE_SELECT}
+      WHERE a.status = 'pending' AND a.turn_state = 'drafting'
+      ORDER BY a.created_at DESC
+      LIMIT $1`,
+    [lim],
+  )).rows
   const { names, redirects } = await resolveDevicesForAcceptances(db, rows)
   return rows.map((r) => acceptanceView(r, names, redirects))
 }
@@ -2446,5 +3315,465 @@ export async function listCompletedAcceptances(db: Db, limit = 50): Promise<Acce
   )).rows
   const { names, redirects } = await resolveDevicesForAcceptances(db, rows)
   return rows.map((r) => acceptanceView(r, names, redirects))
+}
+
+/** Reopen a previously rejected acceptance card back to `pending` (`needs_user`) (v4 A4). */
+export async function reopenAcceptance(
+  db: Db,
+  id: string,
+  opts: { note?: string | undefined; now?: number | undefined } = {},
+): Promise<Acceptance> {
+  const now = opts.now ?? Date.now()
+  try {
+    await db.tx(async (tx) => {
+      const cur = (await tx.query<AcceptanceRow>(`SELECT * FROM acceptances WHERE id = $1 FOR UPDATE`, [id])).rows[0]
+      if (!cur) throw new ProtocolError('E_NOT_FOUND', 'acceptance card not found')
+      if (cur.status !== 'rejected') {
+        throw new ProtocolError('E_CONFLICT', `only rejected acceptance cards can be reopened (current: ${cur.status})`)
+      }
+      const linkedTodos = normalizeTodoLinks(cur.linked_todos)
+      if (linkedTodos.length > 0 && (cur.card_kind ?? 'acceptance') === 'acceptance') {
+        await lockAcceptanceTodos(tx, linkedTodos)
+        const conflicts = await findPendingTodoAcceptanceConflicts(tx, linkedTodos, id)
+        if (conflicts.length > 0) {
+          throwPendingTodoAcceptanceConflict(conflicts, {
+            ownerAgentId: cur.owner_agent_id ?? null,
+            isProjectBot: Boolean(cur.owner_agent_id && cur.owner_agent_id !== 'chief'),
+          })
+        }
+      }
+      const replies = normalizeReplies(cur.replies)
+      const note = opts.note?.trim()
+      replies.push({
+        id: newId('rep'),
+        by: 'user',
+        action: 'update',
+        text: note ? `重新打开验收卡：${note}`.slice(0, 4_000) : '重新打开验收卡',
+        createdAt: now,
+      })
+      await tx.query(
+        `UPDATE acceptances
+            SET status = 'pending',
+                turn_state = 'needs_user',
+                decided_by = NULL,
+                decided_at = NULL,
+                reason = NULL,
+                liveness_state = 'ok',
+                liveness_detail = NULL,
+                replies = $2::jsonb,
+                updated_at = $3
+          WHERE id = $1`,
+        [id, JSON.stringify(replies.slice(-100)), now],
+      )
+      if (cur.task_id) {
+        await tx.query(
+          `UPDATE tasks SET state = CASE WHEN state IN ('failed', 'cancelled') THEN 'review' ELSE state END, updated_at = $2 WHERE id = $1`,
+          [cur.task_id, now],
+        )
+      }
+      if (cur.proposal_id) {
+        await tx.query(
+          `UPDATE proposals
+              SET status = CASE WHEN status IN ('failed', 'rejected') THEN 'awaiting_acceptance' ELSE status END,
+                  rejection_reason = NULL,
+                  updated_at = $2
+            WHERE id = $1`,
+          [cur.proposal_id, now],
+        )
+      }
+    })
+  } catch (e) {
+    const pgErr = e as { code?: string; constraint?: string }
+    if (pgErr.code === '23505') {
+      throw new ProtocolError('E_CONFLICT', '该工单已有另一张未结验收卡，无法重新打开此卡', { acceptanceId: id })
+    }
+    throw e
+  }
+  inboxBus.emit()
+  const view = await getAcceptanceView(db, id)
+  if (!view) throw new ProtocolError('E_NOT_FOUND', 'acceptance card not found')
+  return view
+}
+
+/** Retry dispatching a rework request on a pending card whose liveness hit `dispatch_error` or `stale_no_reply`. */
+export async function retryAcceptanceRework(
+  deps: DecideProposalDeps,
+  id: string,
+  opts: { note?: string | undefined; now?: number | undefined } = {},
+): Promise<{ ok: true; acceptance: Acceptance; wakeEnqueued: boolean; wakeId?: number | undefined }> {
+  const now = opts.now ?? Date.now()
+  const cur = await getAcceptanceView(deps.db, id)
+  if (!cur) throw new ProtocolError('E_NOT_FOUND', 'acceptance card not found')
+  if (cur.status !== 'pending') throw new ProtocolError('E_CANDIDATE_DECIDED', `acceptance card is ${cur.status}`)
+
+  const lastUserReply = [...(cur.replies ?? [])].reverse().find((r) => r.by === 'user')?.text ?? cur.decisionNote ?? ''
+  const retryNote = (opts.note?.trim() || lastUserReply || '请继续推进并回复此验收卡').slice(0, 2_000)
+  await deps.db.query(
+    `UPDATE acceptances
+        SET turn_state = 'waiting_agent',
+            user_replied_at = $2,
+            stale_notified_at = NULL,
+            liveness_state = 'ok',
+            liveness_detail = NULL,
+            liveness_checked_at = $2,
+            updated_at = $2
+      WHERE id = $1 AND status = 'pending'`,
+    [id, now],
+  )
+  inboxBus.emit()
+  const updated = (await getAcceptanceView(deps.db, id)) ?? cur
+  const wake = await enqueueAcceptanceActionWake(deps.hub, updated, 'reply', {
+    note: `[用户点击重试] ${retryNote}`,
+    replyId: `retry_${String(now)}`,
+    now,
+  })
+  return { ok: true, acceptance: updated, wakeEnqueued: wake.wakeEnqueued, wakeId: wake.wakeId }
+}
+
+/**
+ * Copy a Bot-selected workspace file deliverable from an acceptance card into the Vault as an explicit
+ * independent snapshot copy (default `projects/<slug>/<basename>`, v4 D). Never deletes local files.
+ */
+export async function syncAcceptanceFileToVault(
+  deps: DecideProposalDeps,
+  acceptanceId: string,
+  opts: { fileIndex?: number | undefined; path?: string | undefined; deviceId?: string | undefined; targetPath?: string | undefined; now?: number | undefined },
+): Promise<{ ok: true; docPath: string; changesetId?: string | undefined }> {
+  const acc = await getAcceptanceView(deps.db, acceptanceId)
+  if (!acc) throw new ProtocolError('E_NOT_FOUND', 'acceptance card not found')
+  const files = acc.files ?? []
+  if (files.length === 0) throw new ProtocolError('E_NOT_FOUND', 'acceptance card has no attached files')
+
+  let chosen: AcceptanceFileLink | undefined
+  if (opts.fileIndex !== undefined && opts.fileIndex >= 0 && opts.fileIndex < files.length) {
+    chosen = files[opts.fileIndex]
+  } else if (opts.path) {
+    chosen = files.find((f) => f.path === opts.path && (!opts.deviceId || f.deviceId === opts.deviceId))
+  } else {
+    chosen = files[0]
+  }
+  if (!chosen) throw new ProtocolError('E_NOT_FOUND', 'requested deliverable file not found on acceptance card')
+
+  const MAX_SYNC_DOC_BYTES = 512 * 1024
+  let rawText: string | undefined
+  if (chosen.attachmentId && deps.hub.attachments) {
+    const att = await deps.hub.attachments.get(chosen.attachmentId)
+    if (att) {
+      if (att.size_bytes > MAX_SYNC_DOC_BYTES) {
+        throw new ProtocolError('E_VALIDATION', `deliverable attachment exceeds 512KB limit for Markdown doc sync (${String(att.size_bytes)} bytes)`)
+      }
+      const stream = await deps.hub.attachments.openReadStreamSafe(att.sha256).catch(() => null)
+      if (stream) {
+        const chunks: Buffer[] = []
+        let totalBytes = 0
+        for await (const chunk of stream) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          totalBytes += buf.byteLength
+          if (totalBytes > MAX_SYNC_DOC_BYTES) {
+            throw new ProtocolError('E_VALIDATION', 'deliverable attachment exceeds 512KB limit for Markdown doc sync')
+          }
+          chunks.push(buf)
+        }
+        const combined = Buffer.concat(chunks)
+        if (combined.includes(0)) {
+          throw new ProtocolError('E_VALIDATION', 'binary files (NUL bytes detected) cannot be synced as Markdown documents')
+        }
+        rawText = combined.toString('utf8')
+      }
+    }
+  }
+  if (rawText === undefined && chosen.deviceId && chosen.path) {
+    const readRes = await deps.hub.readDeviceFile(chosen.deviceId, chosen.path, MAX_SYNC_DOC_BYTES)
+    if (readRes.text.includes('\0')) {
+      throw new ProtocolError('E_VALIDATION', 'binary files (NUL bytes detected) cannot be synced as Markdown documents')
+    }
+    rawText = readRes.text
+  }
+  if (rawText === undefined) {
+    throw new ProtocolError('E_DEVICE_OFFLINE', 'unable to read deliverable file (device offline and no Hub snapshot)')
+  }
+  if (rawText.includes('\0')) {
+    throw new ProtocolError('E_VALIDATION', 'binary files (NUL bytes detected) cannot be synced as Markdown documents')
+  }
+
+  const baseNameRaw = (chosen.name || chosen.path?.split(/[\\/]/).filter(Boolean).pop() || 'deliverable')
+    .replace(/\.[^.]+$/, '')
+    .replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'deliverable'
+  const defaultPrefix = acc.projectSlug ? `projects/${acc.projectSlug}` : 'knowledge'
+  const rawTarget = opts.targetPath?.trim() || `${defaultPrefix}/${baseNameRaw}`
+  const targetDocPath = sanitizeVaultDocPath(rawTarget)
+  if (!targetDocPath) throw new ProtocolError('E_VALIDATION', 'invalid targetPath')
+
+  const now = opts.now ?? Date.now()
+  const iso = new Date(now).toISOString().slice(0, 10)
+  const title = (chosen.title || chosen.name || baseNameRaw).slice(0, 120)
+  const sourceRef = chosen.path ?? chosen.attachmentId ?? 'acceptance'
+  const existing = await getDoc(deps.db, targetDocPath)
+  const bodyWithoutFm = rawText.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim()
+  const snapshotBanner = `> [!info] 独立文档快照副本\n> 来源：\`${sourceRef}\`（同步于 ${iso}，验收卡 \`${acceptanceId}\`）。原仓库文件保留在原位置，本副本后续独立演进。\n\n`
+  const docBody = [
+    '---',
+    `title: "${title.replace(/"/g, '\\"')}"`,
+    `summary: "${(chosen.description || acc.title || title).replace(/"/g, '\\"').slice(0, 180)}"`,
+    `type: note`,
+    `audience: human`,
+    `snapshot_copy: true`,
+    `source_path: "${sourceRef.replace(/"/g, '\\"')}"`,
+    `created: ${iso}`,
+    `updated: ${iso}`,
+    '---',
+    '',
+    `# ${title}`,
+    '',
+    snapshotBanner + bodyWithoutFm,
+  ].join('\n')
+
+  const commitRes = await commit(
+    {
+      session: `sync-deliverable:${acceptanceId}`,
+      lang: 'zh',
+      source: 'human',
+      description: `同步交付物快照到文档库：${title}`,
+      writes: [{ path: targetDocPath, body: docBody, base_revision: existing?.revision ?? 0 }],
+    },
+    {
+      db: deps.db,
+      ...(deps.log ? { log: deps.log } : {}),
+      ...(deps.tokenize ? { tokenize: deps.tokenize } : {}),
+      ...(deps.emit ? { emit: deps.emit } : {}),
+      now: () => now,
+    },
+  )
+  if (!commitRes.ok) {
+    throw new ProtocolError((commitRes.code ?? 'E_CONFLICT') as never, `failed to save snapshot to docs (${commitRes.code ?? 'error'})`)
+  }
+  return { ok: true, docPath: targetDocPath, ...(commitRes.changeset_id ? { changesetId: commitRes.changeset_id } : {}) }
+}
+
+/** Collect dirty/modified files and linked todos for a ticket before safe cancellation (v4 A4). */
+export async function previewCancelTicket(
+  db: Db,
+  taskId: string,
+): Promise<{
+  taskId: string
+  linkedTodos: AcceptanceTodoLink[]
+  dirtyFiles: { count: number; files: string[] }
+}> {
+  const taskRow = (await db.query<{ id: string; session_ids: unknown }>(`SELECT id, session_ids FROM tasks WHERE id = $1 LIMIT 1`, [taskId])).rows[0]
+  if (!taskRow) throw new ProtocolError('E_NOT_FOUND', 'task not found')
+  const taskSids = Array.isArray(taskRow.session_ids) ? taskRow.session_ids.filter((x): x is string => typeof x === 'string' && x.trim() !== '') : []
+  const boundSess = (await db.query<{ id: string }>(
+    `SELECT id FROM sessions WHERE task_id = $1 OR id = ANY($2::text[])`,
+    [taskId, taskSids],
+  )).rows
+  const allSids = [...new Set([...taskSids, ...boundSess.map((s) => s.id)])]
+
+  const accRows = (await db.query<{ linked_todos: unknown }>(
+    `SELECT linked_todos FROM acceptances
+      WHERE task_id = $1
+         OR EXISTS (SELECT 1 FROM acceptance_tickets at WHERE at.acceptance_id = acceptances.id AND at.ticket_id = $1)`,
+    [taskId],
+  )).rows
+  let linkedTodos: AcceptanceTodoLink[] = []
+  for (const a of accRows) {
+    linkedTodos = mergeTodoLinks(linkedTodos, normalizeTodoLinks(a.linked_todos))
+  }
+
+  // Also collect todos from dispatch receipts / message_ledger (for running tickets with no acceptance card yet)
+  const ledgerTodos = (await db.query<{ todo_id: string | null; todo_doc_path: string | null }>(
+    `SELECT DISTINCT l.details->>'todo_id' AS todo_id, l.details->>'todo_doc_path' AS todo_doc_path
+       FROM message_ledger l
+       LEFT JOIN agent_dispatch_receipts r ON r.intent_id = l.id
+      WHERE l.details ? 'todo_id'
+        AND (
+          l.task_id = $1
+          OR r.task_id = $1
+          OR (cardinality($2::text[]) > 0 AND (l.session_id = ANY($2::text[]) OR r.session_id = ANY($2::text[])))
+        )
+      LIMIT 30`,
+    [taskId, allSids],
+  )).rows
+  const unresolvedTodoIds: string[] = []
+  for (const lt of ledgerTodos) {
+    const tid = lt.todo_id?.trim()
+    if (!tid) continue
+    const dp = lt.todo_doc_path ? normalizeAcceptanceDocPath(lt.todo_doc_path) : ''
+    if (dp) {
+      linkedTodos = mergeTodoLinks(linkedTodos, [{ todoId: tid, docPath: dp }])
+    } else {
+      unresolvedTodoIds.push(tid)
+    }
+  }
+
+  // Also scan Vault documents referencing this taskId, any bound sessionId, or an unresolved todoId
+  const searchNeedles = [...new Set([taskId, ...allSids, ...unresolvedTodoIds])].filter((s) => s.length >= 4)
+  if (searchNeedles.length > 0) {
+    const likePatterns = searchNeedles.map((n) => `%${n.replace(/[%_\\]/g, '\\$&')}%`)
+    const docRows = (await db.query<{ path: string; body: string }>(
+      `SELECT path, body FROM documents WHERE body LIKE ANY($1::text[]) LIMIT 30`,
+      [likePatterns],
+    )).rows
+    const sidSet = new Set(allSids)
+    const unresolvedSet = new Set(unresolvedTodoIds)
+    for (const d of docRows) {
+      const parsed = parseTodos(d.path, d.body)
+      for (const td of parsed) {
+        if (
+          td.taskId === taskId
+          || (td.activeSessionId && sidSet.has(td.activeSessionId))
+          || unresolvedSet.has(td.id)
+        ) {
+          linkedTodos = mergeTodoLinks(linkedTodos, [{ todoId: td.id, docPath: d.path, text: td.text }])
+        }
+      }
+    }
+  }
+
+  const dirtySet = new Set<string>()
+  if (allSids.length > 0) {
+    const entries = (await db.query<{ files_touched: { paths?: string[] } | null }>(
+      `SELECT files_touched FROM session_digest_entry WHERE session_id = ANY($1::text[]) AND files_touched IS NOT NULL ORDER BY ended_at DESC LIMIT 20`,
+      [allSids],
+    )).rows
+    for (const e of entries) {
+      for (const p of e.files_touched?.paths ?? []) {
+        if (typeof p === 'string' && p.trim() !== '') dirtySet.add(p.trim())
+      }
+    }
+  }
+  const files = [...dirtySet].slice(0, 50)
+  return { taskId, linkedTodos, dirtyFiles: { count: dirtySet.size, files } }
+}
+
+/**
+ * Safe Ticket Cancel Cascade (v4 A4):
+ * - Stops active bound sessions & drops queues, cancels human-lease wait queue entries
+ * - Closes any pending acceptance cards on this ticket
+ * - Restores linked Vault todos back to `open` by DEFAULT (`cancelTodos !== true`); cancels todos ONLY when `cancelTodos: true`
+ * - Returns dirty-file summary so UI can show `已修改 N 个文件 · [查看 Diff]`.
+ */
+export async function cancelTicketSafe(
+  deps: DecideProposalDeps,
+  taskId: string,
+  opts: { reason?: string | undefined; cancelTodos?: boolean | undefined; now?: number | undefined } = {},
+): Promise<{
+  ok: true
+  task: Awaited<ReturnType<TaskService['cancel']>>['task']
+  stoppedSessions: string[]
+  closedAcceptances: string[]
+  updatedTodos: Array<{ todoId: string; docPath: string; action: 'reopened' | 'cancelled' }>
+  dirtyFiles: { count: number; files: string[] }
+}> {
+  const now = opts.now ?? Date.now()
+  const preview = await previewCancelTicket(deps.db, taskId)
+  const { task } = await deps.tasks.cancel(taskId, opts.reason ?? 'cancelled_by_user')
+
+  // 1) Stop bound active sessions and clear wait queue
+  const liveSess = (await deps.db.query<{ id: string }>(
+    `SELECT id FROM sessions
+      WHERE (id = ANY($1::text[]) OR task_id = $2)
+        AND kind = 'normal' AND worker = false
+        AND state IN ('running', 'waiting_user', 'queued')`,
+    [task.sessionIds ?? [], taskId],
+  )).rows
+  const stoppedSessions: string[] = []
+  for (const s of liveSess) {
+    try {
+      await deps.hub.stopSession(s.id, true, opts.reason ?? `工单 ${taskId} 已取消`, true, { by: 'human' })
+      stoppedSessions.push(s.id)
+    } catch {
+      // Best effort if device is offline
+    }
+  }
+  await deps.db.query(
+    `UPDATE human_lease_wait_queue SET status = 'cancelled', updated_at = $2 WHERE task_id = $1 AND status = 'waiting_human_lease'`,
+    [taskId, now],
+  ).catch(() => undefined)
+
+  // 2) Close any pending acceptance cards for this ticket
+  const closedAcc = (await deps.db.query<{ id: string }>(
+    `UPDATE acceptances
+        SET status = 'rejected',
+            reason = $2,
+            decided_by = 'user',
+            decided_at = $3,
+            updated_at = $3
+      WHERE status = 'pending'
+        AND (
+          task_id = $1
+          OR EXISTS (SELECT 1 FROM acceptance_tickets at WHERE at.acceptance_id = acceptances.id AND at.ticket_id = $1)
+        )
+      RETURNING id`,
+    [taskId, opts.reason ?? '工单已取消', now],
+  )).rows
+  const closedAcceptances = closedAcc.map((r) => r.id)
+
+  // 3) Linked Vault todos: default back to `open` (`state: undefined`), cancel ONLY if `cancelTodos === true`
+  const updatedTodos: Array<{ todoId: string; docPath: string; action: 'reopened' | 'cancelled' }> = []
+  const cancelTodos = opts.cancelTodos === true
+  if (preview.linkedTodos.length > 0) {
+    const byDoc = new Map<string, AcceptanceTodoLink[]>()
+    for (const t of preview.linkedTodos) {
+      const list = byDoc.get(t.docPath) ?? []
+      list.push(t)
+      byDoc.set(t.docPath, list)
+    }
+    for (const [docPath, items] of byDoc) {
+      const doc = await getDoc(deps.db, docPath)
+      if (!doc) continue
+      const parsed = parseTodos(doc.path, doc.body)
+      let nextBody = doc.body
+      const touched: string[] = []
+      for (const item of items) {
+        const cur = parsed.find((t) => t.id === item.todoId)
+        if (!cur || cur.done) continue
+        const patched = applyTodoPatch(
+          nextBody,
+          item.todoId,
+          cancelTodos
+            ? { state: 'cancelled', activeSessionId: undefined, blockedReason: undefined }
+            : { state: undefined, activeSessionId: undefined, blockedReason: undefined },
+          { docPath: doc.path, lang: doc.lang },
+        )
+        if (patched !== nextBody) {
+          nextBody = patched
+          touched.push(item.todoId)
+        }
+      }
+      if (touched.length === 0) continue
+      const res = await commit(
+        {
+          session: `cancel-ticket:${taskId}`,
+          lang: doc.lang,
+          source: 'human',
+          writes: [{ path: doc.path, body: nextBody, base_revision: doc.revision }],
+          description: cancelTodos ? `取消工单并取消关联待办：${task.title}` : `取消工单并退回关联待办为待办态：${task.title}`,
+        },
+        {
+          db: deps.db,
+          ...(deps.log ? { log: deps.log } : {}),
+          ...(deps.tokenize ? { tokenize: deps.tokenize } : {}),
+          ...(deps.emit ? { emit: deps.emit } : {}),
+          now: () => now,
+        },
+      )
+      if (res.ok) {
+        for (const tid of touched) {
+          updatedTodos.push({ todoId: tid, docPath: doc.path, action: cancelTodos ? 'cancelled' : 'reopened' })
+        }
+      }
+    }
+  }
+
+  inboxBus.emit()
+  return {
+    ok: true,
+    task,
+    stoppedSessions,
+    closedAcceptances,
+    updatedTodos,
+    dirtyFiles: preview.dirtyFiles,
+  }
 }
 

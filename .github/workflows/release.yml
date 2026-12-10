@@ -89,6 +89,52 @@ jobs:
             release-artifacts/anywhereai-server-linux-${{ matrix.arch }}.tar.gz
             release-artifacts/anywhereai-server-linux-${{ matrix.arch }}.tar.gz.sha256
 
+  web-bundle:
+    name: Web UI Hot-Update Bundle
+    if: ${{ inputs.ios_only != true }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Build lightweight Web UI hot-update bundle
+        shell: bash
+        env:
+          AA_WEB_BUNDLE_SIGN_KEY: ${{ secrets.AA_WEB_BUNDLE_SIGN_KEY || secrets.AA_RELEASE_SIGN_KEY }}
+          AA_WEB_MIN_NATIVE_VERSION: ${{ vars.AA_WEB_MIN_NATIVE_VERSION }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+          (cd web && npm ci && npm run build)
+          RAW_TAG="$INPUT_TAG"
+          if [ -z "$RAW_TAG" ] && [ "$REF_TYPE" = "tag" ]; then
+            RAW_TAG="$REF_NAME"
+          fi
+          VERSION="${RAW_TAG#v}"
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            VERSION="$(node -p "require('./package.json').version")"
+          fi
+          node ops/build-web-bundle.mjs --version "$VERSION" --out release-artifacts
+
+      - name: Upload Web UI hot-update bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-bundle
+          path: |
+            release-artifacts/anywhereai-web-bundle.tar.gz
+            release-artifacts/anywhereai-web-bundle.tar.gz.sha256
+            release-artifacts/anywhereai-web-bundle.meta.json
+
   desktop-mac:
     name: Desktop macOS (${{ matrix.arch }})
     if: ${{ inputs.ios_only != true }}
@@ -366,6 +412,9 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           set -euo pipefail
           npm ci
@@ -382,7 +431,10 @@ jobs:
             BUILD_TOOLS_DIR=$(ls -d "$SDK_ROOT"/build-tools/35.* "$SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -n 1)
           fi
 
-          RAW_TAG="${{ inputs.tag || github.ref_name }}"
+          RAW_TAG="$INPUT_TAG"
+          if [ -z "$RAW_TAG" ] && [ "$REF_TYPE" = "tag" ]; then
+            RAW_TAG="$REF_NAME"
+          fi
           VERSION="${RAW_TAG#v}"
           if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
             VERSION="$(node -p "require('./package.json').version")"
@@ -489,6 +541,10 @@ jobs:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
           APPLE_API_AUTHKEY_P8: ${{ secrets.APPLE_API_AUTHKEY_P8 }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
 
@@ -524,12 +580,15 @@ jobs:
           chmod 600 "$P8_PATH"
 
           # 3. Fetch/create official App Store Distribution provisioning profiles via App Store Connect API
-          RAW_TAG="${{ inputs.tag || github.ref_name }}"
+          RAW_TAG="$INPUT_TAG"
+          if [ -z "$RAW_TAG" ] && [ "$REF_TYPE" = "tag" ]; then
+            RAW_TAG="$REF_NAME"
+          fi
           VERSION="${RAW_TAG#v}"
           if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
             VERSION="$(node -p "require('./package.json').version")"
           fi
-          BUILD_NUM="$((100 + ${{ github.run_number }}))"
+          BUILD_NUM="$((100 + RUN_NUMBER))"
           BUNDLE_ID="${IOS_BUNDLE_ID:-app.anywhereai.mobile}"
           WIDGET_ID="${BUNDLE_ID}.widgets"
           APP_GROUP="group.${BUNDLE_ID}"
@@ -576,8 +635,8 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [server-linux, desktop-mac, desktop-win, desktop-linux, mobile-android, mobile-ios]
-    if: always() && inputs.ios_only != true && (needs.server-linux.result == 'success' || needs.desktop-mac.result == 'success' || needs.desktop-win.result == 'success' || needs.desktop-linux.result == 'success' || needs.mobile-android.result == 'success')
+    needs: [server-linux, web-bundle, desktop-mac, desktop-win, desktop-linux, mobile-android, mobile-ios]
+    if: always() && inputs.ios_only != true && (needs.server-linux.result == 'success' || needs.web-bundle.result == 'success' || needs.desktop-mac.result == 'success' || needs.desktop-win.result == 'success' || needs.desktop-linux.result == 'success' || needs.mobile-android.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -586,15 +645,23 @@ jobs:
       - name: Resolve release tag
         id: tag
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag }}"
+          TAG="$INPUT_TAG"
           if [ -z "$TAG" ]; then
-            if [ "${{ github.ref_type }}" = "tag" ]; then
-              TAG="${{ github.ref_name }}"
+            if [ "$REF_TYPE" = "tag" ]; then
+              TAG="$REF_NAME"
             else
               TAG="v$(node -p "require('./package.json').version")"
             fi
+          fi
+          if ! printf '%s' "$TAG" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "Invalid release tag format: $TAG" >&2
+            exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Publishing release tag: $TAG"
@@ -607,6 +674,10 @@ jobs:
 
       - name: Assemble installer scripts, update manifest, and checksums
         shell: bash
+        env:
+          AA_IOS_TESTFLIGHT_URL: ${{ vars.AA_IOS_TESTFLIGHT_URL || secrets.AA_IOS_TESTFLIGHT_URL || '' }}
+          AA_RELEASE_SIGN_KEY: ${{ secrets.AA_RELEASE_SIGN_KEY || secrets.AA_WEB_BUNDLE_SIGN_KEY || '' }}
+          RELEASE_TAG_OUT: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -621,14 +692,14 @@ jobs:
           fi
           node ops/build-update-manifest.mjs \
             --dir collected \
-            --tag "${{ steps.tag.outputs.tag }}" \
+            --tag "$RELEASE_TAG_OUT" \
             --repo "${{ github.repository }}" \
             --notes ops/release-notes.md \
             --migrations server/core/migrations \
             --out collected/update-manifest.json
           (
             cd collected
-            FILES=(AnywhereAI-* anywhereai-server-*.tar.gz install-server.sh upgrade-server.sh update-manifest.json)
+            FILES=(AnywhereAI-* anywhereai-server-*.tar.gz anywhereai-web-bundle*.tar.gz install-server.sh upgrade-server.sh update-manifest.json)
             if [ "${#FILES[@]}" -gt 0 ]; then
               sha256sum "${FILES[@]}" > SHA256SUMS.txt
             fi
@@ -648,12 +719,14 @@ jobs:
         shell: bash
         run: |
           echo "server-linux:   ${{ needs.server-linux.result }}"
+          echo "web-bundle:     ${{ needs.web-bundle.result }}"
           echo "desktop-mac:    ${{ needs.desktop-mac.result }}"
           echo "desktop-win:    ${{ needs.desktop-win.result }}"
           echo "desktop-linux:  ${{ needs.desktop-linux.result }}"
           echo "mobile-android: ${{ needs.mobile-android.result }}"
           echo "mobile-ios:     ${{ needs.mobile-ios.result }}"
           if [ "${{ needs.server-linux.result }}" != "success" ] || \
+             [ "${{ needs.web-bundle.result }}" != "success" ] || \
              [ "${{ needs.desktop-mac.result }}" != "success" ] || \
              [ "${{ needs.desktop-win.result }}" != "success" ] || \
              [ "${{ needs.desktop-linux.result }}" != "success" ] || \

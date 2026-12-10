@@ -225,3 +225,119 @@ test('HTML documents: commit, vault mirror/scan, agent guide enforcement, search
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('Wave 3 (C-R2): multimodal Vault assets (.pdf/.csv/.tsv/.mp4/.mp3) disk scan, Content-Type, Range 206/416, and no same-origin inline .svg/.html', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aa-doc-multimodal-'))
+  const vault = join(root, 'vault')
+  const env = await makeEnv({ AA_VAULT: vault, AA_DATA_DIR: join(root, 'data') })
+  try {
+    const mediaDir = join(vault, 'projects', 'media', 'assets')
+    await mkdir(mediaDir, { recursive: true })
+    const pdfBytes = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n')
+    const csvBytes = Buffer.from('name,score\nalpha,98\nbeta,95\n', 'utf8')
+    const tsvBytes = Buffer.from('name\tscore\nalpha\t98\n', 'utf8')
+    const mp4Bytes = Buffer.from('000000186674797069736f6d0000020069736f6d69736f32000000086d646174', 'hex')
+    const mp3Bytes = Buffer.concat([Buffer.from('ID3\x03\x00\x00\x00\x00\x00\x00'), Buffer.from('0123456789abcdef'.repeat(4))])
+    const svgBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>', 'utf8')
+    const htmlBytes = Buffer.from('<!doctype html><html><body>not an asset</body></html>', 'utf8')
+
+    await writeFile(join(mediaDir, 'spec.pdf'), pdfBytes)
+    await writeFile(join(mediaDir, 'metrics.csv'), csvBytes)
+    await writeFile(join(mediaDir, 'scores.tsv'), tsvBytes)
+    await writeFile(join(mediaDir, 'demo.mp4'), mp4Bytes)
+    await writeFile(join(mediaDir, 'clip.mp3'), mp3Bytes)
+    await writeFile(join(mediaDir, 'icon.svg'), svgBytes)
+    await writeFile(join(mediaDir, 'page.html'), htmlBytes)
+
+    // 1) Vault scan ingests multimodal assets (.pdf/.csv/.tsv/.mp4/.mp3/.svg) while keeping .html out of document_assets
+    await env.core.vault!.scan()
+    const listed = await env.http('GET', '/api/v1/docs/assets')
+    const paths = (listed.body.assets as Array<{ path: string }>).map((a) => a.path)
+    for (const expected of [
+      'projects/media/assets/spec.pdf',
+      'projects/media/assets/metrics.csv',
+      'projects/media/assets/scores.tsv',
+      'projects/media/assets/demo.mp4',
+      'projects/media/assets/clip.mp3',
+      'projects/media/assets/icon.svg',
+    ]) {
+      assert.ok(paths.includes(expected), `expected ${expected} to be synced into document_assets`)
+    }
+    assert.ok(!paths.includes('projects/media/assets/page.html'), '.html must never enter document_assets')
+
+    // 2) Correct Content-Type + X-Content-Type-Options: nosniff + Accept-Ranges: bytes
+    const pdfRes = await fetch(`${env.base}/api/v1/docs/assets/projects/media/assets/spec.pdf`, {
+      headers: { authorization: `Bearer ${ADMIN}` },
+    })
+    assert.equal(pdfRes.status, 200)
+    assert.equal(pdfRes.headers.get('content-type'), 'application/pdf')
+    assert.equal(pdfRes.headers.get('x-content-type-options'), 'nosniff')
+    assert.equal(pdfRes.headers.get('accept-ranges'), 'bytes')
+    assert.deepEqual(Buffer.from(await pdfRes.arrayBuffer()), pdfBytes)
+
+    const csvRes = await fetch(`${env.base}/api/v1/docs/assets/projects/media/assets/metrics.csv`, {
+      headers: { authorization: `Bearer ${ADMIN}` },
+    })
+    assert.equal(csvRes.status, 200)
+    assert.equal(csvRes.headers.get('content-type'), 'text/csv; charset=utf-8')
+    assert.equal(csvRes.headers.get('x-content-type-options'), 'nosniff')
+
+    const tsvRes = await fetch(`${env.base}/api/v1/docs/assets/projects/media/assets/scores.tsv`, {
+      headers: { authorization: `Bearer ${ADMIN}` },
+    })
+    assert.equal(tsvRes.status, 200)
+    assert.equal(tsvRes.headers.get('content-type'), 'text/tab-separated-values; charset=utf-8')
+
+    // 3) Audio/Video HTTP Range (206 Partial Content + 416 Range Not Satisfiable)
+    const mp4Full = await fetch(`${env.base}/api/v1/docs/assets/projects/media/assets/demo.mp4`, {
+      headers: { authorization: `Bearer ${ADMIN}` },
+    })
+    assert.equal(mp4Full.status, 200)
+    assert.equal(mp4Full.headers.get('content-type'), 'video/mp4')
+    assert.equal(mp4Full.headers.get('accept-ranges'), 'bytes')
+
+    const mp3Range = await fetch(`${env.base}/api/v1/docs/assets/projects/media/assets/clip.mp3`, {
+      headers: { authorization: `Bearer ${ADMIN}`, range: 'bytes=0-15' },
+    })
+    assert.equal(mp3Range.status, 206)
+    assert.equal(mp3Range.headers.get('content-type'), 'audio/mpeg')
+    assert.equal(mp3Range.headers.get('content-range'), `bytes 0-15/${String(mp3Bytes.length)}`)
+    assert.equal(mp3Range.headers.get('content-length'), '16')
+    assert.equal(mp3Range.headers.get('x-content-type-options'), 'nosniff')
+    assert.deepEqual(Buffer.from(await mp3Range.arrayBuffer()), mp3Bytes.subarray(0, 16))
+
+    const mp3BadRange = await fetch(`${env.base}/api/v1/docs/assets/projects/media/assets/clip.mp3`, {
+      headers: { authorization: `Bearer ${ADMIN}`, range: 'bytes=99999-100000' },
+    })
+    assert.equal(mp3BadRange.status, 416)
+    assert.equal(mp3BadRange.headers.get('content-range'), `bytes */${String(mp3Bytes.length)}`)
+
+    // 4) Security: .svg is NEVER served inline from the asset endpoint; .html is rejected on GET and POST
+    const svgRes = await fetch(`${env.base}/api/v1/docs/assets/projects/media/assets/icon.svg`, {
+      headers: { authorization: `Bearer ${ADMIN}` },
+    })
+    assert.equal(svgRes.status, 200)
+    assert.equal(svgRes.headers.get('content-disposition'), 'attachment')
+    assert.equal(svgRes.headers.get('x-content-type-options'), 'nosniff')
+    assert.match(svgRes.headers.get('content-security-policy') ?? '', /sandbox/)
+
+    const htmlAssetGet = await fetch(`${env.base}/api/v1/docs/assets/projects/media/assets/page.html`, {
+      headers: { authorization: `Bearer ${ADMIN}` },
+    })
+    assert.equal(htmlAssetGet.status, 404)
+
+    const htmlAssetPost = await fetch(`${env.base}/api/v1/docs/assets`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${ADMIN}`,
+        'content-type': 'text/html',
+        'x-asset-path': 'projects/media/assets/evil.html',
+      },
+      body: htmlBytes,
+    })
+    assert.equal(htmlAssetPost.status, 400)
+  } finally {
+    await env.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})

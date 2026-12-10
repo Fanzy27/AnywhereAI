@@ -23,11 +23,14 @@ import { isBuiltinWorkerBotName } from '@anywhereai/protocol'
 import { resolveMonitorBot } from '../extract/worker.ts'
 import { resolveReporterBot } from '../reports/runner.ts'
 import type { ChiefWakes, EnqueueResult } from './wakes.ts'
+import { isCollabFlagEnabled } from './collab-flags.ts'
 
 export const USER_TURN_REPORT_KIND = 'user_turn_report'
 export const USER_TURN_REPORT_PRIORITY = 76
 export const USER_TURN_QUERY_MAX_CHARS = 320
 export const USER_TURN_REPLY_MAX_CHARS = 800
+export const USER_TURN_REPORT_DEBOUNCE_MS = 3 * 60_000
+export const USER_TURN_REPORT_MAX_WAIT_MS = 15 * 60_000
 
 export type SubordinateRole = 'project_agent'
 
@@ -390,16 +393,147 @@ export function formatUserTurnReportText(input: {
   return lines.join('\n')
 }
 
+export interface FlushUserTurnReportOpts {
+  sessionId?: string | undefined
+  projectId?: string | undefined
+  targetAgentId?: string | null | undefined
+  now?: number | undefined
+}
+
+export interface ConsumedUserTurnReports {
+  count: number
+  wakeIds: number[]
+  flushedTexts: string[]
+}
+
+/**
+ * Atomically consume pending (including debounced) `user_turn_report` wakes so a human message
+ * returning to Project Bot / Chief injects them directly into THAT SAME TURN without a delayed duplicate wake.
+ */
+export async function consumeDebouncedUserTurnReports(
+  db: Db,
+  opts: FlushUserTurnReportOpts = {},
+): Promise<ConsumedUserTurnReports> {
+  const now = opts.now ?? Date.now()
+  const where: string[] = [
+    `kind = $1`,
+    `status = 'pending'`,
+  ]
+  const params: unknown[] = [USER_TURN_REPORT_KIND, now]
+  if (opts.sessionId) {
+    params.push(opts.sessionId)
+    where.push(`payload->>'sessionId' = $${String(params.length)}`)
+  }
+  if (opts.projectId) {
+    params.push(opts.projectId)
+    where.push(`payload->>'projectId' = $${String(params.length)}`)
+  }
+  if (opts.targetAgentId !== undefined) {
+    params.push(opts.targetAgentId)
+    where.push(`target_agent_id IS NOT DISTINCT FROM $${String(params.length)}`)
+  }
+  const rows = (await db.query<{ id: number; text: string; created_at: number }>(
+    `WITH claimed AS (
+       UPDATE chief_wakes
+          SET status = 'acked',
+              available_at = $2::bigint,
+              claimed_at = $2::bigint,
+              acked_at = $2::bigint,
+              payload = COALESCE(payload, '{}'::jsonb)
+                        || jsonb_build_object('debouncedFlushedAt', $2::bigint, 'consumedIntoUserTurn', true)
+        WHERE ${where.join(' AND ')}
+        RETURNING id, text, created_at
+     )
+     SELECT id, text, created_at FROM claimed ORDER BY created_at ASC, id ASC`,
+    params,
+  )).rows
+  return {
+    count: rows.length,
+    wakeIds: rows.map((r) => Number(r.id)),
+    flushedTexts: rows.map((r) => r.text),
+  }
+}
+
+/** Roll back consumed `user_turn_report` wakes to `pending` if the parent manager delivery failed before execution. */
+export async function restoreConsumedUserTurnReports(
+  db: Db,
+  wakeIds: readonly number[],
+  now = Date.now(),
+): Promise<number> {
+  if (wakeIds.length === 0) return 0
+  const res = await db.query(
+    `UPDATE chief_wakes
+        SET status = 'pending',
+            claimed_at = NULL,
+            acked_at = NULL,
+            available_at = $2::bigint,
+            payload = COALESCE(payload, '{}'::jsonb) - 'consumedIntoUserTurn'
+      WHERE id = ANY($1::bigint[]) AND status = 'acked'`,
+    [wakeIds, now],
+  )
+  return res.rowCount ?? 0
+}
+
+/** Format consumed `user_turn_report` texts into a bounded pre-turn context block (<= 6,000 chars). */
+export function formatConsumedUserTurnReportsBlock(flushedTexts: readonly string[], maxChars = 6_000): string {
+  const cleaned = flushedTexts.map((t) => t.trim()).filter(Boolean)
+  if (cleaned.length === 0) return ''
+  const header = `[用户刚在执行会话中的直接对话同步（已随本轮消息实时带入，无需等待额外汇报）]`
+  const body = cleaned.join('\n\n---\n\n')
+  const combined = `${header}\n\n${body}`
+  if (combined.length <= maxChars) return combined
+  return `${combined.slice(0, Math.max(200, maxChars - 24)).trimEnd()}\n…[同步摘要已截断]`
+}
+
+/**
+ * Immediately release debounced pending `user_turn_report` wakes for a session or project
+ * (called on explicit handback or standalone flush where no user message is being delivered).
+ */
+export async function flushDebouncedUserTurnReports(
+  db: Db,
+  opts: FlushUserTurnReportOpts = {},
+): Promise<number> {
+  const now = opts.now ?? Date.now()
+  const where: string[] = [
+    `kind = $1`,
+    `status = 'pending'`,
+    `available_at > $2`,
+  ]
+  const params: unknown[] = [USER_TURN_REPORT_KIND, now]
+  if (opts.sessionId) {
+    params.push(opts.sessionId)
+    where.push(`payload->>'sessionId' = $${String(params.length)}`)
+  }
+  if (opts.projectId) {
+    params.push(opts.projectId)
+    where.push(`payload->>'projectId' = $${String(params.length)}`)
+  }
+  if (opts.targetAgentId !== undefined) {
+    params.push(opts.targetAgentId)
+    where.push(`target_agent_id IS NOT DISTINCT FROM $${String(params.length)}`)
+  }
+  const res = await db.query<{ id: number }>(
+    `UPDATE chief_wakes
+        SET available_at = $2,
+            payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('debouncedFlushedAt', $2::bigint)
+      WHERE ${where.join(' AND ')}
+      RETURNING id`,
+    params,
+  )
+  return res.rowCount ?? res.rows.length
+}
+
 /**
  * Evaluate a newly committed digest turn and, if it was directly initiated by the user
  * on an execution Agent session inside an active Project (without an existing Bot dispatch receipt),
- * enqueue one deduplicated `user_turn_report` wake for that project's supervisor.
+ * enqueue (or coalesce within the 3-minute debounce window, max 15-minute cap) a `user_turn_report`
+ * wake for that project's supervisor.
  */
 export async function reportUserTurnToSupervisor(
   hub: Hub,
   event: EntryEvent,
   wakes: ChiefWakes,
-  opts: { matchedDispatchReceipt?: boolean | undefined; chiefTaskNotified?: boolean | undefined } = {},
+  opts: { matchedDispatchReceipt?: boolean | undefined; chiefTaskNotified?: boolean | undefined; now?: number | undefined } = {},
 ): Promise<EnqueueResult | undefined> {
   if (event.privacy !== 'normal') return undefined
   if (opts.matchedDispatchReceipt === true) return undefined
@@ -476,11 +610,113 @@ export async function reportUserTurnToSupervisor(
     toolsUsed,
   })
 
+  const turnSnapshot = {
+    turn: event.turn,
+    outcome: event.outcome,
+    ...(event.outcomeDetail ? { outcomeDetail: event.outcomeDetail } : {}),
+    query: queryExcerpt,
+    reply: replySummary.text,
+    replyLen: replySummary.totalLen,
+    replyTruncated: replySummary.truncated,
+    ...(filesTouched && filesTouched.length > 0 ? { filesTouched: filesTouched.slice(0, 10) } : {}),
+  }
+
+  const now = opts.now ?? wakes.nowMs()
+  // v4 B4: 3-minute debounce coalescing applies to Project Bot (`targetAgentId !== null`) direct-chat reports.
+  const shouldDebounce = isCollabFlagEnabled('userTurnReportDebounce') && supervisor.targetAgentId !== null
+
+  if (shouldDebounce) {
+    // Coalesce multiple consecutive user turns on the same execution session into 1 debounced wake:
+    // 3-minute quiet pause after the latest turn, hard-capped at 15 minutes from the first buffered turn.
+    // Lock the candidate row FOR UPDATE inside a transaction and verify UPDATE rowCount > 0 so concurrent
+    // flush/consume can never cause a lost update (falling through to enqueue a fresh wake if rowCount === 0).
+    const mergedResult = await hub.db.tx(async (q): Promise<EnqueueResult | null> => {
+      const existing = (await q.query<{ id: number; text: string; payload: Record<string, unknown> | null; created_at: number }>(
+        `SELECT id, text, payload, created_at
+           FROM chief_wakes
+          WHERE kind = $1
+            AND status = 'pending'
+            AND target_agent_id IS NOT DISTINCT FROM $2
+            AND payload->>'sessionId' = $3
+          ORDER BY created_at DESC, id DESC
+          LIMIT 1
+          FOR UPDATE`,
+        [USER_TURN_REPORT_KIND, supervisor.targetAgentId, event.sessionId],
+      )).rows[0]
+
+      if (!existing) return null
+
+      const prevPayload = (existing.payload ?? {}) as Record<string, unknown>
+      const prevTurns = Array.isArray(prevPayload['turns']) ? (prevPayload['turns'] as Array<Record<string, unknown>>) : []
+      if (prevTurns.some((t) => t['turn'] === event.turn) || prevPayload['turn'] === event.turn) {
+        return { id: Number(existing.id), skippedReason: 'duplicate' }
+      }
+      const mergedTurns = [...prevTurns, turnSnapshot].slice(-20)
+      const firstTurnAt = typeof prevPayload['firstTurnAt'] === 'number'
+        ? Number(prevPayload['firstTurnAt'])
+        : Number(existing.created_at)
+      const nextAvailableAt = Math.min(firstTurnAt + USER_TURN_REPORT_MAX_WAIT_MS, now + USER_TURN_REPORT_DEBOUNCE_MS)
+      const prevFiles = Array.isArray(prevPayload['filesTouched'])
+        ? (prevPayload['filesTouched'] as unknown[]).filter((x): x is string => typeof x === 'string')
+        : []
+      const mergedFiles = [...new Set([...prevFiles, ...(filesTouched ?? [])])].slice(0, 12)
+      const turnCount = mergedTurns.length
+      const sectionLines = mergedTurns.map((t, idx) => {
+        const tNum = typeof t['turn'] === 'number' ? Number(t['turn']) + 1 : idx + 1
+        const out = formatOutcomeLabel(String(t['outcome'] ?? 'done'), typeof t['outcomeDetail'] === 'string' ? t['outcomeDetail'] : undefined)
+        const qText = String(t['query'] ?? '')
+        const rep = String(t['reply'] ?? '')
+        return `### 第 ${String(tNum)} 轮（${out}）\n- 用户提问：${qText}\n- 回复摘要：${rep}`
+      })
+      const agentDisplay = supervisor.agentName && supervisor.agentName !== event.agentId
+        ? `${supervisor.agentName} (${event.agentId})`
+        : event.agentId
+      const titleTag = (session.title ?? '').trim() !== '' ? `「${truncateText(session.title ?? '', 48)}」(${event.sessionId})` : event.sessionId
+      const coalescedText = [
+        `[用户直接会话汇总汇报 · 项目「${supervisor.project.name}」· ${agentDisplay} · 共 ${String(turnCount)} 轮]`,
+        `会话：${titleTag}｜发起方：用户直接发起（非 Bot 派发）`,
+        sectionLines.join('\n\n'),
+        ...(mergedFiles.length > 0 ? [`累计涉及文件：${mergedFiles.join('、')}`] : []),
+        `提示：以上为用户在该执行会话中连续进行的 ${String(turnCount)} 轮直接对话（已按 3 分钟去抖合并）。请将其纳入项目上下文，按需同步状态/文档；若无后续动作请静默吸收，勿重复派单或无故打扰用户。`,
+      ].join('\n\n').slice(0, 24_000)
+
+      const mergedPayload = {
+        ...prevPayload,
+        turn: event.turn,
+        outcome: event.outcome,
+        ...(event.outcomeDetail ? { outcomeDetail: event.outcomeDetail } : {}),
+        query: queryExcerpt,
+        reply: replySummary.text,
+        replyLen: replySummary.totalLen,
+        replyTruncated: replySummary.truncated,
+        debounced: true,
+        firstTurnAt,
+        turnCount,
+        turns: mergedTurns,
+        ...(mergedFiles.length > 0 ? { filesTouched: mergedFiles } : {}),
+      }
+
+      const upd = await q.query<{ id: number }>(
+        `UPDATE chief_wakes
+            SET text = $2,
+                payload = $3::jsonb,
+                available_at = $4
+          WHERE id = $1 AND status = 'pending'
+          RETURNING id`,
+        [Number(existing.id), coalescedText, JSON.stringify(mergedPayload), nextAvailableAt],
+      )
+      if (!upd.rowCount) return null
+      return { id: Number(upd.rows[0]!.id) }
+    })
+    if (mergedResult) return mergedResult
+  }
+
   return wakes.enqueueWithResult({
     kind: USER_TURN_REPORT_KIND,
     priority: USER_TURN_REPORT_PRIORITY,
     dedupeKey: `${USER_TURN_REPORT_KIND}:${event.sessionId}:${String(event.turn)}`,
     targetAgentId: supervisor.targetAgentId,
+    ...(shouldDebounce ? { availableAt: now + USER_TURN_REPORT_DEBOUNCE_MS } : {}),
     text,
     payload: {
       source: 'user_direct',
@@ -501,6 +737,7 @@ export async function reportUserTurnToSupervisor(
       projectId: supervisor.project.id,
       projectName: supervisor.project.name,
       projectSlug: supervisor.project.slug,
+      ...(shouldDebounce ? { debounced: true, firstTurnAt: now, turnCount: 1, turns: [turnSnapshot] } : {}),
       ...(filesTouched && filesTouched.length > 0 ? { filesTouched: filesTouched.slice(0, 10) } : {}),
     },
   })

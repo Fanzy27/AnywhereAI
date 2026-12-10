@@ -11,6 +11,13 @@ import { ProtocolError } from '@anywhereai/protocol'
 
 export type ChiefModelProtocol = 'anthropic' | 'openai'
 export type ChiefWireApi = 'anthropic-messages' | 'openai-responses' | 'openai-completions'
+export type ChiefModelInputModality = 'text' | 'image'
+
+export interface ChiefModelCapability {
+  input?: ChiefModelInputModality[]
+}
+
+export type ChiefModelCapabilitiesMap = Record<string, ChiefModelCapability>
 
 export interface PublicChiefModelConfig {
   configured: boolean
@@ -19,6 +26,7 @@ export interface PublicChiefModelConfig {
   baseUrl: string | null
   primaryModel: string | null
   models: string[]
+  modelCapabilities: ChiefModelCapabilitiesMap
   hasApiKey: boolean
   apiKeyHint: string | null
   updatedAt: number
@@ -42,6 +50,7 @@ export interface RuntimeChiefModelConfig {
   apiKey: string
   primaryModel: string
   models: string[]
+  modelCapabilities: ChiefModelCapabilitiesMap
   updatedAt: number
 }
 
@@ -52,6 +61,7 @@ export interface ChiefModelUpdateInput {
   apiKey?: string | undefined
   primaryModel: string
   models?: string[] | undefined
+  modelCapabilities?: ChiefModelCapabilitiesMap | undefined
 }
 
 interface ChiefModelRow {
@@ -61,6 +71,7 @@ interface ChiefModelRow {
   api_key_enc: string | null
   primary_model: string
   models: unknown
+  model_capabilities?: unknown
   updated_at: string | number
 }
 
@@ -89,6 +100,51 @@ export function normalizeUrl(raw: string | null | undefined, protocol?: ChiefMod
   }
   u.pathname = pathname || '/'
   return u.href.replace(/\/+$/, '')
+}
+
+const FORBIDDEN_CAP_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+export function normalizeInputModalities(raw: unknown): ChiefModelInputModality[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  let hasText = false
+  let hasImage = false
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const v = item.trim().toLowerCase()
+    if (v === 'text') hasText = true
+    else if (v === 'image') hasImage = true
+  }
+  if (!hasText && !hasImage) return undefined
+  // Always ensure `'text'` is present whenever `'image'` is enabled so text prompts never break.
+  if (hasImage) return ['text', 'image']
+  return ['text']
+}
+
+export function normalizeModelCapabilities(
+  raw: unknown,
+  allowedModels?: readonly string[],
+): ChiefModelCapabilitiesMap {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const allowSet = allowedModels ? new Set(allowedModels) : undefined
+  const out: ChiefModelCapabilitiesMap = {}
+  let count = 0
+  for (const [rawKey, rawVal] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= 64) break
+    const key = rawKey.trim()
+    if (!key || key.length > 200 || FORBIDDEN_CAP_KEYS.has(key)) continue
+    if (allowSet && !allowSet.has(key)) continue
+    let input: ChiefModelInputModality[] | undefined
+    if (Array.isArray(rawVal)) {
+      input = normalizeInputModalities(rawVal)
+    } else if (rawVal && typeof rawVal === 'object') {
+      const rec = rawVal as Record<string, unknown>
+      input = normalizeInputModalities(rec['input'] ?? rec['inputModalities'])
+    }
+    if (!input) continue
+    out[key] = { input }
+    count += 1
+  }
+  return out
 }
 
 function normalizeModels(raw: unknown, primary?: string | null): string[] {
@@ -145,7 +201,7 @@ export class ChiefModelConfigStore {
 
   private async readRow(): Promise<ChiefModelRow> {
     const r = await this.db.query<ChiefModelRow>(
-      `SELECT protocol, wire_api, base_url, api_key_enc, primary_model, models, updated_at
+      `SELECT protocol, wire_api, base_url, api_key_enc, primary_model, models, model_capabilities, updated_at
          FROM chief_model_config WHERE id = 1`,
     )
     if (r.rows[0]) return r.rows[0]
@@ -157,6 +213,7 @@ export class ChiefModelConfigStore {
       api_key_enc: null,
       primary_model: '',
       models: [],
+      model_capabilities: {},
       updated_at: 0,
     }
   }
@@ -176,6 +233,7 @@ export class ChiefModelConfigStore {
     const apiKey = this.decryptKey(row.api_key_enc)
     const primaryModel = String(row.primary_model ?? '').trim()
     const models = normalizeModels(row.models, primaryModel)
+    const modelCapabilities = normalizeModelCapabilities(row.model_capabilities)
     const wireApi = inferWireApi(protocol, baseUrl, row.wire_api)
     const configured = Boolean(baseUrl && apiKey && primaryModel)
     return {
@@ -186,6 +244,7 @@ export class ChiefModelConfigStore {
       apiKey,
       primaryModel,
       models,
+      modelCapabilities,
       updatedAt: Number(row.updated_at) || 0,
     }
   }
@@ -199,6 +258,7 @@ export class ChiefModelConfigStore {
       baseUrl: rt.baseUrl || null,
       primaryModel: rt.primaryModel || null,
       models: rt.models,
+      modelCapabilities: rt.modelCapabilities,
       hasApiKey: rt.apiKey !== '',
       apiKeyHint: maskApiKey(rt.apiKey),
       updatedAt: rt.updatedAt,
@@ -258,11 +318,16 @@ export class ChiefModelConfigStore {
     }
     const wireApi = inferWireApi(input.protocol, baseUrl, input.wireApi)
     const models = normalizeModels(input.models, primaryModel)
+    // When `modelCapabilities` is omitted by older clients on the same gateway, preserve existing
+    // declarations for retained models instead of silently wiping them.
+    const modelCapabilities = input.modelCapabilities !== undefined
+      ? normalizeModelCapabilities(input.modelCapabilities)
+      : (curBaseUrl === baseUrl ? normalizeModelCapabilities(cur.model_capabilities, models) : {})
     const updatedAt = Math.max(1, this.now())
 
     await this.db.query(
-      `INSERT INTO chief_model_config (id, protocol, wire_api, base_url, api_key_enc, primary_model, models, updated_at)
-       VALUES (1, $1, $2, $3, $4, $5, $6::jsonb, $7)
+      `INSERT INTO chief_model_config (id, protocol, wire_api, base_url, api_key_enc, primary_model, models, model_capabilities, updated_at)
+       VALUES (1, $1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8)
        ON CONFLICT (id) DO UPDATE SET
          protocol = EXCLUDED.protocol,
          wire_api = EXCLUDED.wire_api,
@@ -270,8 +335,9 @@ export class ChiefModelConfigStore {
          api_key_enc = EXCLUDED.api_key_enc,
          primary_model = EXCLUDED.primary_model,
          models = EXCLUDED.models,
+         model_capabilities = EXCLUDED.model_capabilities,
          updated_at = EXCLUDED.updated_at`,
-      [input.protocol, wireApi, baseUrl, apiKeyEnc, primaryModel, JSON.stringify(models), updatedAt],
+      [input.protocol, wireApi, baseUrl, apiKeyEnc, primaryModel, JSON.stringify(models), JSON.stringify(modelCapabilities), updatedAt],
     )
     return this.getPublic(chiefOnline)
   }

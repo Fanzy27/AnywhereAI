@@ -24,6 +24,7 @@ import {
   BOT_MEMORY_ALL_TOOLS,
   BOT_MEMORY_READ_TOOLS,
   ENABLED_ACP_BOT_EXECUTORS,
+  EXTERNAL_BOT_LIFECYCLE_TOOLS,
   isEnabledAcpBotExecutor,
   isExternalBotRoleAllowed,
   type AgentDecl,
@@ -35,6 +36,7 @@ import {
   type CapabilityParityItem,
   type CapabilityParityReport,
   type ExecutorCapabilityDeclaration,
+  type ExecutorNativeCapabilities,
 } from '@anywhereai/protocol'
 
 const ENABLED_CLI_ENGINE_SET = new Set<string>(BATCH3_ENABLED_CLI_EXECUTORS)
@@ -82,14 +84,469 @@ export function resolveExecutorEngine(input: {
   return 'other'
 }
 
+export interface ResolvedNativeCapabilities {
+  nativeFs: boolean
+  nativeExec: boolean
+  nativeWeb: boolean
+  nativeBrowser: boolean
+  nativeSchedule: boolean
+  nativeReminder: boolean
+  nativeMonitor: boolean
+  probedNativeTools?: string[] | undefined
+}
+
+export const NATIVE_CAPABILITY_FLAG_KEYS = [
+  'nativeFs',
+  'nativeExec',
+  'nativeWeb',
+  'nativeBrowser',
+  'nativeSchedule',
+  'nativeReminder',
+  'nativeMonitor',
+] as const
+export type NativeCapabilityFlagKey = (typeof NATIVE_CAPABILITY_FLAG_KEYS)[number]
+
+export interface ResolveNativeCapabilitiesInput {
+  executorKind: BotExecutorKind
+  executorEngine?: BotExecutorEngine | undefined
+  agentDecl?: AgentDecl | undefined
+  targetAgentId?: string | null | undefined
+  /** Auto-persisted `bots.declared_capabilities` snapshot (baseline `false` flags do NOT shadow live probing). */
+  persistedDeclared?: Partial<ExecutorCapabilityDeclaration> | undefined
+  /** Explicit caller/operator capability declaration or override. */
+  declared?: Partial<ExecutorCapabilityDeclaration> | undefined
+  probedNativeTools?: readonly string[] | undefined
+  botKind?: BotKind | undefined
+}
+
+/**
+ * Platform-unique control-plane MCP tools that are ALWAYS retained regardless of executor native tools:
+ * session dispatch/inspect, tickets/inbox cards, projects, Vault memory, devices, and sources.
+ */
+export const PLATFORM_CONTROL_PLANE_TOOLS: ReadonlySet<string> = new Set([
+  'chief_board',
+  'project_board',
+  'agent_list',
+  'session_list',
+  'session_outline',
+  'session_read',
+  'session_grep',
+  'agent_ask',
+  'agent_send',
+  'agent_stop',
+  'task_cancel',
+  'session_archive',
+  'project_dispatch',
+  'review_request',
+  'inbox_request',
+  'todo_add',
+  'proposal_create',
+  'device_list',
+  'device_call',
+  'project_status_update',
+  'project_escalate',
+  'notify_anywhere',
+  'report_deliver',
+  'sources_list',
+  'source_query',
+  'custom_source',
+  'candidates_pending',
+  'candidate_resolve',
+  'source_windows_list',
+  'source_window_get',
+  'candidate_write',
+  'window_skip',
+  'pack',
+  ...BOT_MEMORY_ALL_TOOLS,
+  ...EXTERNAL_BOT_LIFECYCLE_TOOLS,
+])
+
+/**
+ * Overlapping platform MCP tools that are adaptively omitted when an executor natively provides the same capability.
+ * Per user directive ("bot 离线就是不用做响应了"), no offline server-hosted fallback duplication is injected.
+ */
+export const ADAPTIVE_OVERLAP_TOOL_CAPABILITY_MAP: Readonly<Record<string, keyof Omit<ResolvedNativeCapabilities, 'probedNativeTools'>>> = {
+  schedule: 'nativeSchedule',
+  watcher: 'nativeMonitor',
+  reminder: 'nativeReminder',
+}
+
+const NATIVE_FS_TOOL_NAMES = new Set([
+  'read', 'write', 'edit', 'multi_edit', 'multiedit', 'read_file', 'write_file', 'edit_file',
+  'view_file', 'replace_file_content', 'multi_replace_file_content', 'apply_patch', 'patch',
+  'glob', 'grep', 'grep_search', 'find_by_name', 'list_dir', 'ls', 'list', 'find', 'search',
+  'notebook_edit', 'notebookedit', 'read_image', 'file_read', 'file_write', 'file_edit', 'fs_read', 'fs_write',
+])
+const NATIVE_EXEC_TOOL_NAMES = new Set([
+  'bash', 'pwsh', 'powershell', 'shell', 'exec', 'exec_command', 'run_command', 'run_shell_command',
+  'terminal', 'command_execution', 'commandexecution', 'local_shell', 'job_output', 'job_list', 'job_kill',
+])
+const NATIVE_WEB_TOOL_NAMES = new Set([
+  'web_search', 'websearch', 'web_fetch', 'webfetch', 'search_web', 'read_url_content',
+  'fetch_url', 'internet_search', 'google_web_search',
+])
+const NATIVE_BROWSER_TOOL_NAMES = new Set([
+  'browser_task', 'browser_script', 'browser_refs', 'browser_subagent', 'browser_use',
+  'browser_navigate', 'browser_open', 'open_browser_url', 'playwright',
+])
+const NATIVE_SCHEDULE_TOOL_NAMES = new Set([
+  'schedule', 'cron', 'cron_create', 'schedule_task', 'schedule_create', 'schedule_job',
+  'create_schedule', 'recurring_task', 'timer_schedule',
+])
+const NATIVE_REMINDER_TOOL_NAMES = new Set([
+  'reminder', 'reminders', 'create_reminder', 'set_reminder', 'schedule_reminder',
+])
+const NATIVE_MONITOR_TOOL_NAMES = new Set([
+  'watcher', 'monitor', 'create_watcher', 'create_monitor', 'monitor_watch', 'native_monitor',
+])
+const MCP_DISPATCHER_TOOL_NAMES = new Set([
+  'call_mcp_tool', 'list_resources', 'read_resource', 'list_mcp_resources', 'read_mcp_resource',
+  'listmcpresources', 'readmcpresource',
+])
+
+function isMcpToolName(name: string): boolean {
+  const clean = name.trim()
+  if (!clean) return true
+  const lower = clean.toLowerCase()
+  if (lower.startsWith('mcp__') || lower.startsWith('mcp_')) return true
+  return MCP_DISPATCHER_TOOL_NAMES.has(lower)
+}
+
+/** Sanitize a list of runtime-reported tools to unique non-MCP native tool names. */
+export function sanitizeProbedNativeTools(tools?: readonly string[] | null | undefined): string[] {
+  if (!Array.isArray(tools) || tools.length === 0) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of tools) {
+    if (typeof raw !== 'string') continue
+    const clean = raw.trim()
+    if (!clean || isMcpToolName(clean) || seen.has(clean)) continue
+    seen.add(clean)
+    out.push(clean)
+    if (out.length >= 256) break
+  }
+  return out
+}
+
+/** Infer native capability booleans from a dynamically probed list of native executor tool names. */
+export function inferNativeCapabilitiesFromTools(tools?: readonly string[] | null | undefined): Partial<ExecutorNativeCapabilities> {
+  const probed = sanitizeProbedNativeTools(tools)
+  if (probed.length === 0) return {}
+  const out: Partial<ExecutorNativeCapabilities> = { probedNativeTools: probed }
+  for (const raw of probed) {
+    const lower = raw.toLowerCase()
+    if (NATIVE_FS_TOOL_NAMES.has(lower)) out.nativeFs = true
+    if (NATIVE_EXEC_TOOL_NAMES.has(lower)) out.nativeExec = true
+    if (NATIVE_WEB_TOOL_NAMES.has(lower)) out.nativeWeb = true
+    if (NATIVE_BROWSER_TOOL_NAMES.has(lower) || lower.startsWith('browser_') || lower.startsWith('playwright_')) out.nativeBrowser = true
+    if (NATIVE_SCHEDULE_TOOL_NAMES.has(lower)) out.nativeSchedule = true
+    if (NATIVE_REMINDER_TOOL_NAMES.has(lower)) out.nativeReminder = true
+    if (NATIVE_MONITOR_TOOL_NAMES.has(lower)) out.nativeMonitor = true
+  }
+  return out
+}
+
+/**
+ * Audited baseline native capabilities for each supported Bot executor:
+ * - `dsh-builtin`: native fs/exec/web (Chief/Project/Custom); native browser strictly for Chief & Project Bot (`host.mjs` does not enable browser plugin for Custom/Monitor/Reporter); NO native schedule/reminder/monitor (uses platform MCP).
+ * - `claude` CLI: native fs (`Read`/`Write`/`Edit`/`Glob`/`Grep`), exec (`Bash`), web (`WebSearch`/`WebFetch`); NO native browser/schedule/reminder/monitor.
+ * - `codex` CLI: native fs (`apply_patch`), exec (`shell`), web (`web_search`); NO native browser/schedule/reminder/monitor.
+ * - `antigravity` (ACP `agy`): native fs (`read_file`/`write_file`/`edit_file`), exec (`run_command`), web (`search_web`), schedule & periodic monitoring (`schedule` timers/cron); NO native browser in headless ACP or user push reminder.
+ * - Other ACP dialects: conservative fs/exec baseline unless advertised/probed.
+ * - `external-mcp` / `custom`: conservative false baseline unless explicitly declared or probed.
+ */
+function baselineNativeCapabilities(
+  executorKind: BotExecutorKind,
+  executorEngine: BotExecutorEngine,
+  botKind?: BotKind | undefined,
+): ResolvedNativeCapabilities {
+  if (executorKind === 'dsh-builtin') {
+    const isRestrictedWorker = botKind === 'monitor' || botKind === 'reporter'
+    return {
+      nativeFs: true,
+      nativeExec: !isRestrictedWorker,
+      nativeWeb: !isRestrictedWorker,
+      nativeBrowser: botKind === 'chief' || botKind === 'project',
+      nativeSchedule: false,
+      nativeReminder: false,
+      nativeMonitor: false,
+    }
+  }
+  if (executorKind === 'local-cli') {
+    if (executorEngine === 'claude' || executorEngine === 'codex') {
+      return {
+        nativeFs: true,
+        nativeExec: true,
+        nativeWeb: true,
+        nativeBrowser: false,
+        nativeSchedule: false,
+        nativeReminder: false,
+        nativeMonitor: false,
+      }
+    }
+    return {
+      nativeFs: true,
+      nativeExec: true,
+      nativeWeb: false,
+      nativeBrowser: false,
+      nativeSchedule: false,
+      nativeReminder: false,
+      nativeMonitor: false,
+    }
+  }
+  if (executorKind === 'acp') {
+    if (executorEngine === 'antigravity') {
+      return {
+        nativeFs: true,
+        nativeExec: true,
+        nativeWeb: true,
+        nativeBrowser: false,
+        nativeSchedule: true,
+        nativeReminder: false,
+        nativeMonitor: true,
+      }
+    }
+    return {
+      nativeFs: true,
+      nativeExec: true,
+      nativeWeb: false,
+      nativeBrowser: false,
+      nativeSchedule: false,
+      nativeReminder: false,
+      nativeMonitor: false,
+    }
+  }
+  // `external-mcp` and `custom`: never assume native capabilities unless explicitly declared or probed.
+  return {
+    nativeFs: false,
+    nativeExec: false,
+    nativeWeb: false,
+    nativeBrowser: false,
+    nativeSchedule: false,
+    nativeReminder: false,
+    nativeMonitor: false,
+  }
+}
+
+function isPersistedBaselineSnapshot(
+  decl?: Partial<ExecutorCapabilityDeclaration> | null | undefined,
+): boolean {
+  if (!decl) return false
+  if (decl.nativeBaselineSnapshot === true) return true
+  // Legacy pre-Wave-3 DB snapshots persisted full ExecutorCapabilityDeclaration (`mcpClient` + `preTurnHook`)
+  // without `explicitNativeOverrides`; treat their auto-computed baseline `false` flags as non-blocking defaults.
+  return typeof decl.mcpClient === 'boolean' && typeof decl.preTurnHook === 'string' && decl.explicitNativeOverrides === undefined
+}
+
+/**
+ * Extract only genuine explicit operator/caller overrides for `native*` flags,
+ * ignoring auto-computed baseline booleans stored in persisted DB snapshots.
+ */
+export function extractExplicitNativeOverrides(
+  decl?: Partial<ExecutorCapabilityDeclaration> | null | undefined,
+): Partial<Record<NativeCapabilityFlagKey, boolean>> {
+  if (!decl) return {}
+  const out: Partial<Record<NativeCapabilityFlagKey, boolean>> = {}
+  const nested = decl.explicitNativeOverrides
+  if (nested && typeof nested === 'object') {
+    for (const key of NATIVE_CAPABILITY_FLAG_KEYS) {
+      if (typeof nested[key] === 'boolean') out[key] = nested[key]
+    }
+  }
+  if (!isPersistedBaselineSnapshot(decl)) {
+    for (const key of NATIVE_CAPABILITY_FLAG_KEYS) {
+      if (typeof decl[key] === 'boolean') out[key] = decl[key]
+    }
+  }
+  return out
+}
+
+/**
+ * Resolve truthful native tool capabilities for a Bot executor by layering:
+ *   1) audited baseline per `(executorKind, executorEngine, botKind)`,
+ *   2) `agentDecl.capabilities` native flags advertised live by DeviceNode adapters,
+ *   3) dynamic capability inference from `probedNativeTools` (upgrading to `true` when observed),
+ *   4) genuine explicit overrides (`explicitNativeOverrides` or direct non-snapshot `declared` overrides — highest precedence).
+ * Auto-persisted baseline `false` flags in `bots.declared_capabilities` NEVER shadow live probing or `agentDecl`.
+ */
+export function resolveNativeCapabilities(input: ResolveNativeCapabilitiesInput): ResolvedNativeCapabilities {
+  const resolvedEngine = resolveExecutorEngine({
+    executorKind: input.executorKind,
+    agentDecl: input.agentDecl,
+    targetAgentId: input.targetAgentId,
+  })
+  const explicitDeclaredEngine = !isPersistedBaselineSnapshot(input.declared)
+    ? input.declared?.executorEngine
+    : undefined
+  const fallbackSnapshotEngine = input.declared?.executorEngine ?? input.persistedDeclared?.executorEngine
+  const executorEngine = input.executorEngine
+    ?? explicitDeclaredEngine
+    ?? (resolvedEngine !== 'other' ? resolvedEngine : (fallbackSnapshotEngine ?? resolvedEngine))
+  const base = baselineNativeCapabilities(input.executorKind, executorEngine, input.botKind)
+  const declCaps = (input.agentDecl?.capabilities ?? {}) as Record<string, unknown>
+  const agentProbed = Array.isArray(declCaps['probedNativeTools'])
+    ? (declCaps['probedNativeTools'] as unknown[]).filter((x): x is string => typeof x === 'string')
+    : []
+  const combinedProbed = sanitizeProbedNativeTools([
+    ...agentProbed,
+    ...(input.persistedDeclared?.probedNativeTools ?? []),
+    ...(input.declared?.probedNativeTools ?? []),
+    ...(input.probedNativeTools ?? []),
+  ])
+  const inferred = inferNativeCapabilitiesFromTools(combinedProbed)
+  const explicitOverrides: Partial<Record<NativeCapabilityFlagKey, boolean>> = {
+    ...extractExplicitNativeOverrides(input.persistedDeclared),
+    ...extractExplicitNativeOverrides(input.declared),
+  }
+  const allowLegacyPersistedTrue = input.executorKind === 'external-mcp' || input.executorKind === 'custom'
+
+  const pickBool = (key: NativeCapabilityFlagKey): boolean => {
+    const explicit = explicitOverrides[key]
+    if (typeof explicit === 'boolean') return explicit
+    if (inferred[key] === true) return true
+    const fromAgent = declCaps[key]
+    if (typeof fromAgent === 'boolean') return fromAgent
+    if (allowLegacyPersistedTrue) {
+      if (input.persistedDeclared?.[key] === true) return true
+      if (isPersistedBaselineSnapshot(input.declared) && input.declared?.[key] === true) return true
+    }
+    return base[key]
+  }
+
+  return {
+    nativeFs: pickBool('nativeFs'),
+    nativeExec: pickBool('nativeExec'),
+    nativeWeb: pickBool('nativeWeb'),
+    nativeBrowser: pickBool('nativeBrowser'),
+    nativeSchedule: pickBool('nativeSchedule'),
+    nativeReminder: pickBool('nativeReminder'),
+    nativeMonitor: pickBool('nativeMonitor'),
+    ...(combinedProbed.length > 0 ? { probedNativeTools: combinedProbed } : {}),
+  }
+}
+
+/** Extract the native-capability subset from an `ExecutorCapabilityDeclaration`. */
+export function extractNativeCapabilities(
+  declared?: Partial<ResolvedNativeCapabilities> | Partial<ExecutorCapabilityDeclaration> | null | undefined,
+): ExecutorNativeCapabilities {
+  if (!declared) return {}
+  return {
+    ...(typeof declared.nativeFs === 'boolean' ? { nativeFs: declared.nativeFs } : {}),
+    ...(typeof declared.nativeExec === 'boolean' ? { nativeExec: declared.nativeExec } : {}),
+    ...(typeof declared.nativeWeb === 'boolean' ? { nativeWeb: declared.nativeWeb } : {}),
+    ...(typeof declared.nativeBrowser === 'boolean' ? { nativeBrowser: declared.nativeBrowser } : {}),
+    ...(typeof declared.nativeSchedule === 'boolean' ? { nativeSchedule: declared.nativeSchedule } : {}),
+    ...(typeof declared.nativeReminder === 'boolean' ? { nativeReminder: declared.nativeReminder } : {}),
+    ...(typeof declared.nativeMonitor === 'boolean' ? { nativeMonitor: declared.nativeMonitor } : {}),
+    ...(Array.isArray(declared.probedNativeTools) && declared.probedNativeTools.length > 0
+      ? { probedNativeTools: sanitizeProbedNativeTools(declared.probedNativeTools) }
+      : {}),
+  }
+}
+
+function normalizePlatformToolName(rawName: string): string {
+  const clean = rawName.trim()
+  if (clean.startsWith('mcp__anywhere__')) return clean.slice('mcp__anywhere__'.length)
+  if (clean.startsWith('mcp_anywhere_')) return clean.slice('mcp_anywhere_'.length)
+  if (clean.startsWith('mcp__anywhere-memory__')) return clean.slice('mcp__anywhere-memory__'.length)
+  if (clean.startsWith('mcp_anywhere_memory_')) return clean.slice('mcp_anywhere_memory_'.length)
+  return clean
+}
+
+/**
+ * Return true iff `toolName` is an overlapping platform tool that should be adaptively omitted
+ * because the executor natively provides that capability (`nativeSchedule`, `nativeMonitor`, `nativeReminder`).
+ * Platform-unique control-plane tools (`PLATFORM_CONTROL_PLANE_TOOLS`) NEVER return true.
+ */
+export function isPlatformToolOmittedByNativeCapabilities(
+  toolName: string,
+  nativeCaps?: Partial<ResolvedNativeCapabilities> | null | undefined,
+): boolean {
+  if (!nativeCaps) return false
+  const norm = normalizePlatformToolName(toolName)
+  if (PLATFORM_CONTROL_PLANE_TOOLS.has(norm)) return false
+  const capKey = ADAPTIVE_OVERLAP_TOOL_CAPABILITY_MAP[norm]
+  if (!capKey) return false
+  return nativeCaps[capKey] === true
+}
+
+/**
+ * Adaptively filter platform MCP tools given an executor's resolved native capabilities.
+ * - ALWAYS keeps platform-unique control-plane tools (`agent_send`, `agent_ask`, `agent_stop`,
+ *   `session_*`, `project_*`, `chief_board`, `todo_add`, `review_request`, `inbox_request`,
+ *   `proposal_create`, `task_cancel`, `device_list`, `device_call`, `anywhere-memory`, etc.).
+ * - Adaptively omits overlapping platform tools when natively provided by the executor:
+ *   - `nativeSchedule === true` -> omits `schedule`
+ *   - `nativeMonitor === true`  -> omits `watcher`
+ *   - `nativeReminder === true` -> omits `reminder`
+ * Accepts either tool-name strings (`string[]`) or descriptor objects (`Array<{ name: string }>`).
+ */
+export function filterAdaptivePlatformTools<T extends string | { readonly name: string }>(
+  baseTools: readonly T[],
+  nativeCaps?: Partial<ResolvedNativeCapabilities> | null | undefined,
+): T[] {
+  if (!nativeCaps) return [...baseTools]
+  return baseTools.filter((item) => {
+    const name = typeof item === 'string' ? item : item.name
+    return !isPlatformToolOmittedByNativeCapabilities(name, nativeCaps)
+  })
+}
+
+/** Return the canonical names of overlapping platform tools omitted by `filterAdaptivePlatformTools`. */
+export function listOmittedAdaptivePlatformTools(
+  baseTools: readonly (string | { readonly name: string })[],
+  nativeCaps?: Partial<ResolvedNativeCapabilities> | null | undefined,
+): string[] {
+  if (!nativeCaps) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of baseTools) {
+    const raw = typeof item === 'string' ? item : item.name
+    if (!isPlatformToolOmittedByNativeCapabilities(raw, nativeCaps)) continue
+    const norm = normalizePlatformToolName(raw)
+    if (!seen.has(norm)) {
+      seen.add(norm)
+      out.push(norm)
+    }
+  }
+  return out
+}
+
+export interface ResolveBotEffectiveToolsInput<T extends string | { readonly name: string }> extends ResolveNativeCapabilitiesInput {
+  baseTools: readonly T[]
+}
+
+export interface BotEffectiveToolsResolution<T extends string | { readonly name: string }> {
+  readonly nativeCapabilities: ResolvedNativeCapabilities
+  readonly tools: T[]
+  readonly omittedAdaptiveTools: string[]
+}
+
+/**
+ * Single authoritative effective-tool resolver shared by `BotInjectionService`, `ToolRouter`, `BotRegistryService`,
+ * and `Hub` so pre-turn tool surfaces, MCP `tools/list`, and runtime enforcement always agree 1:1.
+ */
+export function resolveBotEffectiveTools<T extends string | { readonly name: string }>(
+  input: ResolveBotEffectiveToolsInput<T>,
+): BotEffectiveToolsResolution<T> {
+  const nativeCapabilities = resolveNativeCapabilities(input)
+  const tools = filterAdaptivePlatformTools(input.baseTools, nativeCapabilities)
+  const omittedAdaptiveTools = listOmittedAdaptivePlatformTools(input.baseTools, nativeCapabilities)
+  return { nativeCapabilities, tools, omittedAdaptiveTools }
+}
+
 export interface InferCapabilitiesInput {
   executionMode: BotExecutionMode
   executorKind: BotExecutorKind
+  botKind?: BotKind | undefined
   agentDecl?: AgentDecl | undefined
   targetAgentId?: string | null | undefined
   deviceCapabilities?: readonly string[] | undefined
   deviceTransport?: string | null | undefined
   hasLocalVaultMirror?: boolean | undefined
+  probedNativeTools?: readonly string[] | undefined
+  /** Auto-persisted DB `bots.declared_capabilities` snapshot (kept separate from explicit request overrides). */
+  persistedCapabilities?: Partial<ExecutorCapabilityDeclaration> | undefined
   overrides?: Partial<ExecutorCapabilityDeclaration> | undefined
 }
 
@@ -99,15 +556,18 @@ export interface InferCapabilitiesInput {
  * for a bare local CLI/ACP agent that did not declare MCP support.
  */
 export function resolveExecutorCapabilities(input: InferCapabilitiesInput): ExecutorCapabilityDeclaration {
-  const { executionMode, executorKind, agentDecl, targetAgentId, deviceCapabilities, deviceTransport, hasLocalVaultMirror, overrides } = input
+  const { executionMode, executorKind, agentDecl, targetAgentId, deviceCapabilities, deviceTransport, hasLocalVaultMirror, persistedCapabilities } = input
+  const explicitOverrides = input.overrides
   const caps = (agentDecl?.capabilities ?? {}) as Record<string, unknown>
   const devCaps = new Set(deviceCapabilities ?? [])
-  const isSshRelay = overrides?.sshRelayTransport ?? (deviceTransport === 'ssh-relay')
-  const executorEngine = overrides?.executorEngine ?? resolveExecutorEngine({ executorKind, agentDecl, targetAgentId })
+  const isSshRelay = explicitOverrides?.sshRelayTransport ?? (deviceTransport === 'ssh-relay')
+  const resolvedEngine = resolveExecutorEngine({ executorKind, agentDecl, targetAgentId })
+  const executorEngine = explicitOverrides?.executorEngine
+    ?? (resolvedEngine !== 'other' ? resolvedEngine : (persistedCapabilities?.executorEngine ?? resolvedEngine))
   const agentAuthReady = agentDecl === undefined
     ? true
     : (agentDecl.state !== 'needs_login' && agentDecl.state !== 'unavailable')
-  const offlineCapable = overrides?.offlineCapable
+  const offlineCapable = explicitOverrides?.offlineCapable
     ?? (executionMode === 'server' && (devCaps.has('server-bot-host') || executorKind === 'external-mcp' || executorKind === 'dsh-builtin'))
 
   let base: ExecutorCapabilityDeclaration
@@ -155,8 +615,12 @@ export function resolveExecutorCapabilities(input: InferCapabilitiesInput): Exec
       break
     }
     case 'external-mcp': {
-      const wakeTransport = overrides?.wakeTransport
-        ?? (overrides?.webhookConfigured !== undefined ? 'routine_webhook' : 'wake_poll')
+      const extWebhookConfigured = explicitOverrides?.webhookConfigured ?? persistedCapabilities?.webhookConfigured
+      const extCallbackReachable = explicitOverrides?.callbackReachable ?? persistedCapabilities?.callbackReachable
+      const extCallbackVerified = explicitOverrides?.callbackVerified ?? persistedCapabilities?.callbackVerified
+      const wakeTransport = explicitOverrides?.wakeTransport
+        ?? persistedCapabilities?.wakeTransport
+        ?? (extWebhookConfigured !== undefined ? 'routine_webhook' : 'wake_poll')
       const usesWebhook = wakeTransport === 'routine_webhook'
       base = {
         mcpClient: true,
@@ -164,12 +628,12 @@ export function resolveExecutorCapabilities(input: InferCapabilitiesInput): Exec
         localVaultMirror: false,
         preTurnHook: 'prompt_envelope',
         wakeTransport,
-        webhookConfigured: overrides?.webhookConfigured,
-        callbackReachable: overrides?.callbackReachable ?? true,
-        callbackVerified: overrides?.callbackVerified,
+        webhookConfigured: extWebhookConfigured,
+        callbackReachable: extCallbackReachable ?? true,
+        callbackVerified: extCallbackVerified,
         noReplySuppression: usesWebhook ? 'hub_filter' : 'prompt_only',
         interactiveAsk: 'inbox_card',
-        offlineCapable: executionMode === 'server' && (usesWebhook ? overrides?.webhookConfigured !== false : true),
+        offlineCapable: executionMode === 'server' && (usesWebhook ? extWebhookConfigured !== false : true),
         executorEngine: 'external',
         memoryMcpClient: true,
         isolatedRuntime: true,
@@ -196,37 +660,57 @@ export function resolveExecutorCapabilities(input: InferCapabilitiesInput): Exec
       break
   }
 
-  return {
-    mcpClient: overrides?.mcpClient ?? base.mcpClient,
-    serverDocsApi: overrides?.serverDocsApi ?? base.serverDocsApi,
-    localVaultMirror: overrides?.localVaultMirror ?? base.localVaultMirror,
-    preTurnHook: overrides?.preTurnHook ?? base.preTurnHook,
-    wakeTransport: overrides?.wakeTransport ?? base.wakeTransport,
-    ...(overrides?.webhookConfigured !== undefined
-      ? { webhookConfigured: overrides.webhookConfigured }
-      : base.webhookConfigured !== undefined
-        ? { webhookConfigured: base.webhookConfigured }
-        : {}),
-    ...(overrides?.callbackReachable !== undefined
-      ? { callbackReachable: overrides.callbackReachable }
-      : base.callbackReachable !== undefined
-        ? { callbackReachable: base.callbackReachable }
-        : {}),
-    ...(overrides?.callbackVerified !== undefined
-      ? { callbackVerified: overrides.callbackVerified }
-      : base.callbackVerified !== undefined
-        ? { callbackVerified: base.callbackVerified }
-        : {}),
-    noReplySuppression: overrides?.noReplySuppression ?? base.noReplySuppression,
-    interactiveAsk: overrides?.interactiveAsk ?? base.interactiveAsk,
-    offlineCapable: overrides?.offlineCapable ?? offlineCapable,
+  const nativeCaps = resolveNativeCapabilities({
+    executorKind,
     executorEngine,
-    memoryMcpClient: overrides?.memoryMcpClient ?? base.memoryMcpClient,
-    isolatedRuntime: overrides?.isolatedRuntime ?? base.isolatedRuntime,
-    authReady: overrides?.authReady ?? base.authReady,
+    agentDecl,
+    targetAgentId,
+    persistedDeclared: persistedCapabilities,
+    declared: explicitOverrides,
+    probedNativeTools: input.probedNativeTools,
+    botKind: input.botKind,
+  })
+  const explicitNativeOverrides: Partial<Record<NativeCapabilityFlagKey, boolean>> = {
+    ...extractExplicitNativeOverrides(persistedCapabilities),
+    ...extractExplicitNativeOverrides(explicitOverrides),
+  }
+  const verifiedTools = explicitOverrides?.verifiedTools ?? persistedCapabilities?.verifiedTools
+  const verifiedMemoryTools = explicitOverrides?.verifiedMemoryTools ?? persistedCapabilities?.verifiedMemoryTools
+  const webhookConfigured = explicitOverrides?.webhookConfigured ?? base.webhookConfigured
+  const callbackReachable = explicitOverrides?.callbackReachable ?? base.callbackReachable
+  const callbackVerified = explicitOverrides?.callbackVerified ?? base.callbackVerified
+
+  return {
+    mcpClient: explicitOverrides?.mcpClient ?? base.mcpClient,
+    serverDocsApi: explicitOverrides?.serverDocsApi ?? base.serverDocsApi,
+    localVaultMirror: explicitOverrides?.localVaultMirror ?? base.localVaultMirror,
+    preTurnHook: explicitOverrides?.preTurnHook ?? base.preTurnHook,
+    wakeTransport: explicitOverrides?.wakeTransport ?? base.wakeTransport,
+    ...(webhookConfigured !== undefined ? { webhookConfigured } : {}),
+    ...(callbackReachable !== undefined ? { callbackReachable } : {}),
+    ...(callbackVerified !== undefined ? { callbackVerified } : {}),
+    noReplySuppression: explicitOverrides?.noReplySuppression ?? base.noReplySuppression,
+    interactiveAsk: explicitOverrides?.interactiveAsk ?? base.interactiveAsk,
+    offlineCapable: explicitOverrides?.offlineCapable ?? offlineCapable,
+    executorEngine,
+    memoryMcpClient: explicitOverrides?.memoryMcpClient ?? base.memoryMcpClient,
+    isolatedRuntime: explicitOverrides?.isolatedRuntime ?? base.isolatedRuntime,
+    authReady: explicitOverrides?.authReady ?? base.authReady,
     ...(isSshRelay ? { sshRelayTransport: true } : {}),
-    ...(overrides?.verifiedTools ? { verifiedTools: [...overrides.verifiedTools] } : {}),
-    ...(overrides?.verifiedMemoryTools ? { verifiedMemoryTools: [...overrides.verifiedMemoryTools] } : {}),
+    ...(verifiedTools ? { verifiedTools: [...verifiedTools] } : {}),
+    ...(verifiedMemoryTools ? { verifiedMemoryTools: [...verifiedMemoryTools] } : {}),
+    nativeFs: nativeCaps.nativeFs,
+    nativeExec: nativeCaps.nativeExec,
+    nativeWeb: nativeCaps.nativeWeb,
+    nativeBrowser: nativeCaps.nativeBrowser,
+    nativeSchedule: nativeCaps.nativeSchedule,
+    nativeReminder: nativeCaps.nativeReminder,
+    nativeMonitor: nativeCaps.nativeMonitor,
+    ...(nativeCaps.probedNativeTools && nativeCaps.probedNativeTools.length > 0
+      ? { probedNativeTools: [...nativeCaps.probedNativeTools] }
+      : {}),
+    ...(Object.keys(explicitNativeOverrides).length > 0 ? { explicitNativeOverrides } : {}),
+    nativeBaselineSnapshot: true,
   }
 }
 

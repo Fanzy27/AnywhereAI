@@ -11,6 +11,7 @@ import { AnywhereBridge } from '../../../agents/src/bridge.ts'
 import { resolveConfig } from '../../../agents/src/config.ts'
 import { StaticChiefLocator } from '../../../agents/src/locator.ts'
 import {
+  flushDebouncedUserTurnReports,
   formatOutcomeLabel,
   summarizeUserTurnQuery,
   summarizeUserTurnReply,
@@ -347,6 +348,13 @@ describe('user-turn-report end-to-end integration tests', () => {
       })
       await env.core.chief.idle()
 
+      // v4 B4: Project Bot user_turn_report is debounced (3m) until handback or 3m quiet; explicit handback flushes immediately!
+      const hbFlush = await env.http('POST', `/api/v1/sessions/${childSessionId}/human-lease`, {
+        body: { action: 'handback' },
+      })
+      assert.equal(hbFlush.status, 200)
+      assert.equal(hbFlush.body.flushedReports, 1)
+
       // Project Bot receives the user_turn_report wake; Chief receives NOTHING
       await waitFor(() => pbotInbox.length === 1, 5_000)
       assert.equal(chiefInbox.length, 0, 'Managed Project child user turn must go to Project Bot, NOT Chief')
@@ -479,6 +487,7 @@ describe('user-turn-report end-to-end integration tests', () => {
       })
       await env.core.chief.idle()
 
+      await flushDebouncedUserTurnReports(env.db, { sessionId: sid1, now: dayNow })
       const wStopped1 = await env.core.chief.wakes.claim({ targetAgentId: pbotAgentId })
       assert.ok(wStopped1, 'stopped turn with partial reply must wake Project Bot')
       assert.equal(wStopped1.kind, 'user_turn_report')
@@ -498,6 +507,7 @@ describe('user-turn-report end-to-end integration tests', () => {
       })
       await env.core.chief.idle()
 
+      await flushDebouncedUserTurnReports(env.db, { sessionId: sid1, now: dayNow })
       const wStopped2 = await env.core.chief.wakes.claim({ targetAgentId: pbotAgentId })
       assert.ok(wStopped2, 'stopped turn before text reply must still wake Project Bot')
       assert.equal(wStopped2.payload.outcome, 'stopped')
@@ -515,6 +525,7 @@ describe('user-turn-report end-to-end integration tests', () => {
       })
       await env.core.chief.idle()
 
+      await flushDebouncedUserTurnReports(env.db, { sessionId: sid1, now: dayNow })
       const wFailed = await env.core.chief.wakes.claim({ targetAgentId: pbotAgentId })
       assert.ok(wFailed, 'failed turn must wake Project Bot')
       assert.equal(wFailed.payload.outcome, 'failed')
@@ -538,6 +549,7 @@ describe('user-turn-report end-to-end integration tests', () => {
       })
       await env.core.chief.idle()
 
+      await flushDebouncedUserTurnReports(env.db, { sessionId: sid1, now: dayNow })
       const wLong = await env.core.chief.wakes.claim({ targetAgentId: pbotAgentId })
       assert.ok(wLong, 'long reply turn must wake Project Bot')
       assert.equal(wLong.payload.replyTruncated, true)
@@ -559,6 +571,7 @@ describe('user-turn-report end-to-end integration tests', () => {
       })
       await env.core.chief.idle()
 
+      await flushDebouncedUserTurnReports(env.db, { sessionId: sidCrash, now: dayNow })
       const wCrash = await env.core.chief.wakes.claim({ targetAgentId: pbotAgentId })
       assert.ok(wCrash, 'crashed turn without turn_ended must still wake Project Bot')
       assert.equal(wCrash.payload.outcome, 'interrupted')
@@ -779,6 +792,7 @@ describe('user-turn-report end-to-end integration tests', () => {
       })
       await env.core.chief.idle()
 
+      await flushDebouncedUserTurnReports(env.db, { sessionId: deltaExecSid, now: quietNow })
       await env.db.query(`UPDATE sessions SET state='running' WHERE id=$1`, [deltaBotSessId])
       assert.equal(
         await env.core.chief.wakes.claim({ targetAgentId: deltaBotId }),

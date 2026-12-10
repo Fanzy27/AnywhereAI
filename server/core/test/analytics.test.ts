@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { makeEnv, stopShared, TestDevice, ev, waitFor } from './helpers.ts'
+import { promoteTimedOutDraftAcceptances } from '../src/proposals/service.ts'
 
 after(async () => { await stopShared() })
 
@@ -393,8 +394,12 @@ test('analytics tracks full monitor task funnel, proposals (defer->approve->gate
     const propTaskId = approveProp.body.proposal.taskId as string
     assert.ok(propTaskId)
 
-    // Move task to review & trigger sweepAcceptances via GET /extraction/inbox -> user rejects Gate 2 with note
+    // Move task to review & trigger sweepAcceptances via GET /extraction/inbox (v4 A3 starts in drafting -> promote after 90s)
     await env.db.query(`UPDATE tasks SET state='review', result='脚本已整理完毕' WHERE id=$1`, [propTaskId])
+    const inboxDraft = await env.http('GET', '/api/v1/extraction/inbox')
+    assert.equal(inboxDraft.status, 200)
+    assert.ok(inboxDraft.body.draftingAcceptances[0]?.id, 'Gate 2 sweep must create drafting acceptance card')
+    await promoteTimedOutDraftAcceptances(env.db, {}, Date.now() + 95_000)
     const inboxRes = await env.http('GET', '/api/v1/extraction/inbox')
     assert.equal(inboxRes.status, 200)
     const accId = inboxRes.body.acceptances[0]?.id as string

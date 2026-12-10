@@ -3,7 +3,7 @@
 // Pure, React-free; imported by guideSeeds.ts, server/core/src/docs/memory.ts, and web templates.
 
 import type { Lang } from './types.ts'
-import { FIXED_SECTIONS } from './validate.ts'
+import { FIXED_SECTIONS, parseFrontmatter } from './validate.ts'
 
 export const MEMORY_PATH = 'memory'
 export const VAULT_ATLAS_START = '<!-- vault-atlas:start -->'
@@ -16,6 +16,27 @@ export const VAULT_ATLAS_END = '<!-- vault-atlas:end -->'
  *  - `meta`: system configuration & agent memory/guides
  */
 export type DocRole = 'entity' | 'subdoc' | 'temporal' | 'meta'
+
+/** Intended primary reader of a document (`human` default for main docs; `agent` routes doc to Agent & System tier). */
+export type DocAudience = 'human' | 'agent'
+
+/**
+ * Logical display tier for Docs sidebar & search (v4 E1):
+ *  - `main`: human-facing main sidebar (`entity` / `temporal` with `audience !== 'agent'`, including `calendar` & `project-decisions`)
+ *  - `ai_memory`: dedicated visible entry for `memory.md` (with `vault-atlas` collapsed by default)
+ *  - `project_log`: append-only `projects/<slug>/log` folded into the owning project page footer
+ *  - `agent_system`: collapsed 「Agent 与系统」 section (`meta`, `bots/*`, `handoffs/*`, `system/*`, `project-config`, `isTodoDetail`, `audience: agent`)
+ */
+export type DocDisplayTier = 'main' | 'ai_memory' | 'project_log' | 'agent_system'
+
+export interface DocDisplayTierInput {
+  path: string
+  type?: string | undefined
+  body?: string | undefined
+  audience?: DocAudience | undefined
+  head?: string | undefined
+  headings?: readonly string[] | undefined
+}
 
 export interface DocTypeSpec {
   type: string
@@ -79,7 +100,7 @@ export const DOC_TYPE_SPECS: readonly DocTypeSpec[] = [
     pathPattern: 'projects/<slug>/config',
     frontmatter: {
       required: ['type', 'created'],
-      recommended: ['project_id', 'project', 'name', 'status', 'device_id', 'root_path', 'default_agent', 'default_model', 'default_effort', 'default_permission', 'default_mode', 'autonomy_mode'],
+      recommended: ['project_id', 'project', 'name', 'status', 'device_id', 'root_path', 'default_agent', 'default_model', 'default_effort', 'default_permission', 'default_mode', 'autonomy_mode', 'code_write_policy', 'audience'],
     },
     requiredSections: req('project-config'),
     optionalSections: [
@@ -175,7 +196,7 @@ export const DOC_TYPE_SPECS: readonly DocTypeSpec[] = [
     type: 'note',
     role: 'temporal',
     pathPattern: 'knowledge/<slug>（或任意目录）',
-    frontmatter: { required: ['type', 'created'], recommended: ['summary', 'tags', 'pinned'] },
+    frontmatter: { required: ['type', 'created'], recommended: ['summary', 'tags', 'pinned', 'audience'] },
     requiredSections: req('note'),
     optionalSections: [
       { zh: '核心结论', en: 'Key takeaway' },
@@ -300,6 +321,111 @@ const ROLE_BY_TYPE = new Map<string, DocRole>([
 /** Semantic layer of any document type; unknown user types default to `'temporal'` (ordinary note-like doc). */
 export function docRoleOf(type: string | undefined): DocRole {
   return (type ? ROLE_BY_TYPE.get(type) : undefined) ?? 'temporal'
+}
+
+function normalizeDocPathForClassify(rawPath: string): string {
+  return rawPath.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '')
+}
+
+function unquoteSimpleFm(raw: string | undefined): string {
+  if (!raw) return ''
+  const v = raw.replace(/\s+#.*$/, '').trim()
+  if (v.length >= 2 && ((v[0] === '"' && v.endsWith('"')) || (v[0] === "'" && v.endsWith("'")))) {
+    return v.slice(1, -1).trim()
+  }
+  return v
+}
+
+/** Parse explicit frontmatter `audience: human | agent` from a Markdown body, if present. */
+export function parseDocAudience(body: string | undefined): DocAudience | undefined {
+  if (!body) return undefined
+  const fm = parseFrontmatter(body)
+  if (!fm || 'unclosed' in fm) return undefined
+  const val = unquoteSimpleFm(fm.fields.audience).toLowerCase()
+  if (val === 'human' || val === 'agent') return val
+  return undefined
+}
+
+function parseDocTypeFromBody(body: string | undefined): string | undefined {
+  if (!body) return undefined
+  const fm = parseFrontmatter(body)
+  if (!fm || 'unclosed' in fm) return undefined
+  const t = unquoteSimpleFm(fm.fields.type)
+  return t || undefined
+}
+
+/** True when a path belongs to an Agent/System namespace (`bots/<id>`, `handoffs/<id>`, `system/<name>`, `AGENTS.md`, `_module.md`, `projects/<slug>/config`). */
+export function isAgentSystemPath(path: string): boolean {
+  const norm = normalizeDocPathForClassify(path)
+  if (!norm) return false
+  const lower = norm.toLowerCase()
+  const base = lower.split('/').pop() ?? ''
+  if (lower === 'bots' || lower.startsWith('bots/')) return true
+  if (lower === 'handoffs' || lower.startsWith('handoffs/')) return true
+  if (lower === 'system' || lower.startsWith('system/')) return true
+  if (base === 'agents' || base === '_module') return true
+  if (/^projects\/.+\/config$/.test(lower)) return true
+  return false
+}
+
+/**
+ * Resolve effective document audience (`'human' | 'agent'`).
+ * Explicit frontmatter `audience` wins; otherwise system/bot/handoff/config/todo-detail/meta docs
+ * (except `memory.md`) resolve to `'agent'`, and all human-facing docs (including `calendar/<YYYY-MM>` and `projects/<slug>/log`) resolve to `'human'`.
+ */
+export function resolveDocAudience(path: string, type?: string, body?: string): DocAudience {
+  const explicit = parseDocAudience(body)
+  if (explicit) return explicit
+  const norm = normalizeDocPathForClassify(path)
+  const lower = norm.toLowerCase()
+  const docType = (type?.trim() || parseDocTypeFromBody(body)) || undefined
+  if (lower === MEMORY_PATH || docType === 'memory') return 'human'
+  if (isAgentSystemPath(norm)) return 'agent'
+  if (docType === 'project-config') return 'agent'
+  if (docType && docRoleOf(docType) === 'meta') return 'agent'
+  if (isTodoDetailDoc({ path: norm, type: docType, head: body ? body.slice(0, 800) : undefined })) return 'agent'
+  return 'human'
+}
+
+/**
+ * Classify a document into its E1 logical display tier (`main` | `ai_memory` | `project_log` | `agent_system`).
+ * Accepts either a structured object or positional `(path, type?, body?)`.
+ */
+export function classifyDocDisplayTier(
+  input: DocDisplayTierInput | string,
+  typeArg?: string,
+  bodyArg?: string,
+): DocDisplayTier {
+  const opts: DocDisplayTierInput = typeof input === 'string'
+    ? { path: input, type: typeArg, body: bodyArg }
+    : input
+  const norm = normalizeDocPathForClassify(opts.path)
+  const lower = norm.toLowerCase()
+  const docType = (opts.type?.trim() || parseDocTypeFromBody(opts.body)) || undefined
+
+  // Dedicated visible entry for `memory.md` (with `vault-atlas` collapsed in renderer).
+  if (lower === MEMORY_PATH || docType === 'memory') return 'ai_memory'
+
+  const explicitAudience = opts.audience ?? parseDocAudience(opts.body)
+  if (explicitAudience === 'agent') return 'agent_system'
+
+  if (docType === 'project-config' || isAgentSystemPath(norm) || (docType && docRoleOf(docType) === 'meta')) {
+    return 'agent_system'
+  }
+  if (isTodoDetailDoc({
+    path: norm,
+    type: docType,
+    head: opts.head ?? (opts.body ? opts.body.slice(0, 800) : undefined),
+    headings: opts.headings,
+  })) {
+    return 'agent_system'
+  }
+
+  if (docType === 'project-log' || /^projects\/.+\/log$/.test(lower)) {
+    return 'project_log'
+  }
+
+  return 'main'
 }
 
 /** Generate the Markdown table of all document types + required headings directly from DOC_TYPE_SPECS / FIXED_SECTIONS. */
