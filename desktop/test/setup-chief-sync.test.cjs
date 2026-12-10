@@ -316,3 +316,200 @@ test("setup.cjs disconnect() stops manager, clears persisted hub/device credenti
   assert.equal(st.model?.configured, true);
   assert.equal(rt.secretStore.get("aa.hub"), null, "status() must never rewrite aa.hub after disconnect");
 });
+
+test("setup.cjs persists, preserves, clears, syncs (with 400 fallback), and passes/clears AA_MODEL_CAPABILITIES env to local DSH host", async (t) => {
+  const { EventEmitter } = require("node:events");
+  const childProcess = require("node:child_process");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aa-setup-model-caps-"));
+  const userDataDir = path.join(tmpDir, "userdata");
+  const fakeHome = path.join(tmpDir, "home");
+  const fakeWorkspace = path.join(tmpDir, "workspace");
+  const fakeVault = path.join(tmpDir, "vault");
+  for (const d of [userDataDir, fakeHome, fakeWorkspace, fakeVault]) fs.mkdirSync(d, { recursive: true });
+  const webIndex = path.join(tmpDir, "index.html");
+  fs.writeFileSync(webIndex, "<!doctype html><html></html>");
+
+  const putBodies = [];
+  let rejectCaps = false;
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => { raw += c; });
+    req.on("end", () => {
+      const send = (status, obj) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(obj));
+      };
+      if (req.url === "/v1/chat/completions" && req.method === "POST") {
+        return send(200, { choices: [{ message: { content: "OK" } }] });
+      }
+      if (req.url === "/api/v1/server/chief-model" && req.method === "PUT") {
+        const b = JSON.parse(raw || "{}");
+        putBodies.push(b);
+        if (rejectCaps && "modelCapabilities" in b) {
+          return send(400, { error: { code: "E_VALIDATION", message: "Unrecognized key: modelCapabilities" } });
+        }
+        return send(200, { configured: true, ...b, hasApiKey: true, updatedAt: Date.now(), chiefOnline: true });
+      }
+      if (req.url === "/api/v1/digest/settings/gateway-sync") {
+        return send(200, { ok: true });
+      }
+      send(404, { error: { code: "E_NOT_FOUND" } });
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  const forkedEnvs = [];
+  const origFork = childProcess.fork;
+  const prevInheritedCaps = process.env.AA_MODEL_CAPABILITIES;
+  process.env.AA_MODEL_CAPABILITIES = JSON.stringify({ stale: { input: ["text", "image"] } });
+  childProcess.fork = (modulePath, args, opts) => {
+    forkedEnvs.push({ modulePath, env: { ...(opts?.env || {}) } });
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.connected = true;
+    child.pid = 99999;
+    child.send = (msg) => {
+      if (msg && msg.type === "shutdown") {
+        child.connected = false;
+        setImmediate(() => child.emit("exit", 0, null));
+      }
+    };
+    child.kill = () => {
+      child.connected = false;
+      setImmediate(() => child.emit("exit", 0, "SIGTERM"));
+    };
+    child.disconnect = () => { child.connected = false; };
+    setImmediate(() => child.emit("message", { type: "ready", provider: "user-configured", bots: [] }));
+    return child;
+  };
+
+  const fakeManager = {
+    storage: {
+      resolve: () => ({
+        home: { path: fakeHome },
+        workspace: { path: fakeWorkspace },
+        vault: { path: fakeVault },
+      }),
+    },
+    stop: async () => {},
+    start: async () => {},
+    status: () => ({ state: "online" }),
+    observeVault: async () => ({ ok: true }),
+    refreshAgents: async () => {},
+  };
+
+  const rt = createSetupRuntime({
+    app: makeFakeApp(userDataDir),
+    safeStorage: makeSafeStorage(),
+    webIndex,
+    getManager: () => fakeManager,
+  });
+
+  t.after(async () => {
+    childProcess.fork = origFork;
+    if (prevInheritedCaps === undefined) delete process.env.AA_MODEL_CAPABILITIES;
+    else process.env.AA_MODEL_CAPABILITIES = prevInheritedCaps;
+    await rt.shutdown();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // 1. configureModel persists & normalizes modelCapabilities and exposes them via return value & status()
+  const saved1 = await rt.configureModel({
+    protocol: "openai",
+    url: `${base}/v1`,
+    key: "sk-custom-caps-key-123456",
+    model: "my-vl",
+    models: ["my-vl", "my-text", "my-extra"],
+    modelCapabilities: {
+      "my-vl": { input: ["image"] },
+      "my-text": { input: ["text"] },
+      "my-extra": { input: ["text", "image"] },
+    },
+    skipAutoLocal: true,
+  });
+  assert.deepEqual(saved1.modelCapabilities, {
+    "my-vl": { input: ["text", "image"] },
+    "my-text": { input: ["text"] },
+    "my-extra": { input: ["text", "image"] },
+  });
+  const st1 = await rt.status();
+  assert.deepEqual(st1.model?.modelCapabilities, saved1.modelCapabilities);
+
+  // 2. Subsequent configureModel omitting modelCapabilities on the same gateway preserves retained models & drops removed ones
+  const saved2 = await rt.configureModel({
+    protocol: "openai",
+    url: `${base}/v1`,
+    model: "my-vl",
+    models: ["my-vl", "my-text"],
+    skipAutoLocal: true,
+  });
+  assert.deepEqual(saved2.modelCapabilities, {
+    "my-vl": { input: ["text", "image"] },
+    "my-text": { input: ["text"] },
+  });
+
+  // 3. Remote sync forwards modelCapabilities in PUT /api/v1/server/chief-model AND falls back on HTTP 400 from older strict Core
+  const secretFile = path.join(userDataDir, "setup-secrets.bin");
+  const persisted = JSON.parse(fs.readFileSync(secretFile, "utf8"));
+  persisted.mode = "remote";
+  persisted.target = base;
+  persisted.clientToken = "aat_remote_caps_token_123456";
+  fs.writeFileSync(secretFile, Buffer.from(JSON.stringify(persisted), "utf8"));
+
+  const syncNew = await rt.syncModelToServer();
+  assert.equal(syncNew.synced, true);
+  assert.deepEqual(putBodies.at(-1)?.modelCapabilities, {
+    "my-vl": { input: ["text", "image"] },
+    "my-text": { input: ["text"] },
+  });
+
+  rejectCaps = true;
+  const syncLegacyFallback = await rt.syncModelToServer();
+  assert.equal(syncLegacyFallback.synced, true);
+  assert.equal("modelCapabilities" in (putBodies.at(-1) || {}), false, "400 fallback retry must omit modelCapabilities");
+
+  // Initialize closure `target` via remote status(), then switch persisted mode to `local` to exercise makeDshAdapter() fork env.
+  await rt.status();
+
+  // 4. Local mode passes AA_MODEL_CAPABILITIES to forked host.mjs AND deletes inherited/stale AA_MODEL_CAPABILITIES when cleared (`{}`)
+  rejectCaps = false;
+  const localPersisted = JSON.parse(fs.readFileSync(secretFile, "utf8"));
+  localPersisted.mode = "local";
+  localPersisted.target = base;
+  localPersisted.adminToken = "aa-local-admin-token-123456";
+  localPersisted.agentToken = "aa-local-agent-token-123456";
+  fs.writeFileSync(secretFile, Buffer.from(JSON.stringify(localPersisted), "utf8"));
+
+  await rt.configureModel({
+    protocol: "openai",
+    url: `${base}/v1`,
+    model: "my-vl",
+    models: ["my-vl", "my-text"],
+    modelCapabilities: { "my-vl": { input: ["text", "image"] } },
+  });
+  assert.equal(forkedEnvs.length, 1);
+  assert.equal(forkedEnvs[0].env.AA_MODEL_CAPABILITIES, JSON.stringify({ "my-vl": { input: ["text", "image"] } }));
+
+  const cleared = await rt.configureModel({
+    protocol: "openai",
+    url: `${base}/v1`,
+    model: "my-vl",
+    models: ["my-vl", "my-text"],
+    modelCapabilities: {},
+  });
+  assert.deepEqual(cleared.modelCapabilities, {});
+  assert.deepEqual(rt.getModelConfigInternal()?.modelCapabilities, {});
+  assert.equal(forkedEnvs.length, 2, "clearing modelCapabilities must restart local DSH host");
+  assert.equal("AA_MODEL_CAPABILITIES" in forkedEnvs[1].env, false, "clearing modelCapabilities must remove inherited AA_MODEL_CAPABILITIES from host env");
+
+  // Switching back to remote mode also exposes cleared modelCapabilities via status()
+  const afterClearPersisted = JSON.parse(fs.readFileSync(secretFile, "utf8"));
+  afterClearPersisted.mode = "remote";
+  fs.writeFileSync(secretFile, Buffer.from(JSON.stringify(afterClearPersisted), "utf8"));
+  const stCleared = await rt.status();
+  assert.deepEqual(stCleared.model?.modelCapabilities, {});
+});

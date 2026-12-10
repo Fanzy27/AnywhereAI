@@ -35,6 +35,12 @@ const DEFAULT_SERVER_BUNDLE_URL =
 
 const DEFAULT_MIRROR_PREFIX = (process.env.AA_MIRROR_PREFIX || "").trim();
 
+// Optional pinned Ed25519 release public key (SPKI PEM) for verifying `update-manifest.json`
+// and `web-bundle-manifest.json` across untrusted download mirrors.
+// Generate a keypair with `node ops/build-update-manifest.mjs --keygen` and configure
+// `AA_RELEASE_SIGN_KEY` in GitHub Actions Secrets, then embed the SPKI public key below.
+const PINNED_RELEASE_PUBLIC_KEY_PEM = (process.env.AA_RELEASE_PUBLIC_KEY || "").trim();
+
 const DEFAULT_MIRROR_FALLBACKS = (
   process.env.AA_MIRROR_FALLBACKS ||
   "https://ghfast.top/,https://gh-proxy.com/"
@@ -46,8 +52,14 @@ const DEFAULT_MIRROR_FALLBACKS = (
 
 function normalizeMirrorPrefix(raw) {
   const s = String(raw ?? "").trim();
-  if (!s) return "";
-  if (!/^https?:\/\/[^\s"'`]{4,512}$/.test(s)) return "";
+  if (!s || s.length < 8 || s.length > 512 || /[\x00-\x1f\x7f\s]/.test(s)) return "";
+  let u;
+  try {
+    u = new URL(s);
+  } catch {
+    return "";
+  }
+  if (u.protocol !== "https:" || u.username || u.password || !u.hostname) return "";
   return s.endsWith("/") ? s : `${s}/`;
 }
 
@@ -96,6 +108,7 @@ module.exports = {
   DEFAULT_IOS_TESTFLIGHT_URL,
   DEFAULT_MIRROR_PREFIX,
   DEFAULT_MIRROR_FALLBACKS,
+  PINNED_RELEASE_PUBLIC_KEY_PEM,
   normalizeMirrorPrefix,
   buildMirrorCandidateUrls,
 };

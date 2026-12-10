@@ -310,6 +310,8 @@ function buildAppMenuTemplate({ mac = MAC, lang = 'en', dev = false, actions = {
         front: '前置全部窗口',
         help: '帮助',
         shortcuts: '键盘快捷键速查',
+        diagnostics: '诊断与开发者工具',
+        openLogs: '打开日志目录',
         quit: '退出 AnywhereAI',
       }
     : {
@@ -336,6 +338,8 @@ function buildAppMenuTemplate({ mac = MAC, lang = 'en', dev = false, actions = {
         front: 'Bring All to Front',
         help: 'Help',
         shortcuts: 'Keyboard Shortcuts',
+        diagnostics: 'Diagnostics & DevTools',
+        openLogs: 'Open Logs Folder',
         quit: 'Quit AnywhereAI',
       }
   return [
@@ -385,7 +389,8 @@ function buildAppMenuTemplate({ mac = MAC, lang = 'en', dev = false, actions = {
         { label: L.zoomIn, role: 'zoomIn' },
         { label: L.zoomOut, role: 'zoomOut' },
         { label: L.resetZoom, role: 'resetZoom' },
-        ...(dev ? [{ label: L.devTools, role: 'toggleDevTools' }] : []),
+        { type: 'separator' },
+        { label: L.devTools, role: 'toggleDevTools' },
       ],
     },
     {
@@ -401,6 +406,9 @@ function buildAppMenuTemplate({ mac = MAC, lang = 'en', dev = false, actions = {
       role: 'help',
       submenu: [
         { label: L.shortcuts, accelerator: 'CommandOrControl+/', click: () => actions.openShortcuts?.() },
+        { type: 'separator' },
+        { label: L.diagnostics, click: () => actions.openDiagnostics?.() },
+        { label: L.openLogs, click: () => actions.openLogs?.() },
       ],
     },
   ]
@@ -668,7 +676,9 @@ function startDesktopShell() {
   const { createTrayPopoverManager } = require('./tray-popover.cjs')
   const { getDesktopSystemLocales, resolveDesktopInitialLang } = require('./locale.cjs')
   const { createAppUpdater } = require('./updater.cjs')
+  const { createWebHotUpdater } = require('./web-hot-updater.cjs')
   const { createServerUpdater } = require('./server-updater.cjs')
+  const { createDiagnosticsManager, registerDiagnosticsIpc, parseElectronConsoleMessageArgs } = require('./diagnostics.cjs')
 
   // The UI keeps polling the hub's waiting list while the window is hidden/minimised (that is when a reminder matters).
   // Chromium throttles background timers and backgrounds occluded renderers by default — turn both off for this shell.
@@ -676,6 +686,28 @@ function startDesktopShell() {
   app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
   app.commandLine.appendSwitch('disable-renderer-backgrounding')
   if (process.env.AA_SHELL_DATA) app.setPath('userData', process.env.AA_SHELL_DATA)
+
+  const diagnostics = createDiagnosticsManager({
+    userDataDir: app.getPath('userData'),
+    appVersion: app.getVersion(),
+    argv: process.argv,
+    env: process.env,
+  })
+  app.on('child-process-gone', (_event, details) => {
+    if (details?.reason && details.reason !== 'clean-exit') {
+      diagnostics.log('main', 'error', 'electron.child_process_gone', {
+        type: details.type,
+        reason: details.reason,
+        exitCode: details.exitCode,
+        serviceName: details.serviceName,
+      })
+    }
+  })
+  process.on('unhandledRejection', (reason) => {
+    diagnostics.log('main', 'error', 'main.unhandled_rejection', {
+      error: reason instanceof Error ? reason : String(reason ?? ''),
+    })
+  })
 
   let uiOrigin
   let shellReady = false
@@ -851,10 +883,33 @@ function startDesktopShell() {
     // Navigation lock: the window may only ever show our own UI. Everything else opens in the system browser.
     win.webContents.on('will-navigate', (e, url) => { if (!isAppUrl(url)) { e.preventDefault(); openExternal(url) } })
     win.webContents.setWindowOpenHandler(({ url }) => { openExternal(url); return { action: 'deny' } })
-    win.webContents.on('console-message', (_event, _level, message) => {
+    win.webContents.on('console-message', (event, level, message, line, sourceId) => {
+      const parsed = parseElectronConsoleMessageArgs(event, level, message, line, sourceId)
       // Electron reports only safe diagnostics; never echo user messages or secrets.
-      if (/Uncaught|Maximum update depth|Minified React error|Refused to/.test(message))
+      if (/Uncaught|Maximum update depth|Minified React error|Refused to/.test(parsed.message))
         console.error('E_RENDERER_FAILURE')
+      if (parsed.level === 'warn' || parsed.level === 'error' || parsed.level === 'fatal') {
+        diagnostics.log('main', parsed.level, 'renderer.console', {
+          message: parsed.message,
+          ...(parsed.sourceId ? { sourceId: parsed.sourceId } : {}),
+          ...(parsed.line !== undefined ? { line: parsed.line } : {}),
+        })
+      }
+    })
+    win.webContents.on('render-process-gone', (_event, details) => {
+      diagnostics.log('main', 'error', 'renderer.process_gone', {
+        reason: details?.reason,
+        exitCode: details?.exitCode,
+      })
+    })
+    win.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      if (isMainFrame && errorCode !== -3) {
+        diagnostics.log('main', 'error', 'renderer.did_fail_load', {
+          errorCode,
+          errorDescription,
+          url: validatedURL,
+        })
+      }
     })
     // Safeguard macOS Cmd+V (incl. Chinese IME / CapsLock / responder-chain desync after focus or Keychain transitions).
     win.webContents.on('before-input-event', (event, input) => {
@@ -1008,12 +1063,30 @@ function startDesktopShell() {
   // Copy buttons & copy-shortcut fallback use this when the renderer's async clipboard API is unavailable.
   ipcMain.on('aa:clipboard-write', (e, text) => { try { trusted(e); if (typeof text === 'string' && text.length <= 2000000) clipboard.writeText(text) } catch { /* ignore */ } })
 
+  let appUpdater = null
+  const enableWebHotUpdater = (!DEV && app.isPackaged) || process.env.AA_ENABLE_WEB_HOT_UPDATE === '1'
+  const webHotUpdater = enableWebHotUpdater
+    ? createWebHotUpdater({
+        app,
+        builtinWebDir: path.dirname(WEB_INDEX),
+        onReloadWindow: () => {
+          try { win?.webContents?.reloadIgnoringCache?.() } catch { /* window closed */ }
+        },
+        onStateChange: () => {
+          try {
+            if (appUpdater) win?.webContents?.send('aa:updater:state-changed', appUpdater.getState())
+          } catch { /* window closed */ }
+        },
+      })
+    : null
+
   // Device node + storage locations (aa.device.* / aa.storage.*): strict allow-list, main-window origin only; see device-node.cjs.
   const devOrigin = DEV ? resolveDevOrigin({ dev: DEV, devUrl: DEV_URL }) : undefined
   const setup = createSetupRuntime({
     app,
     safeStorage,
     webIndex: WEB_INDEX,
+    getWebDir: webHotUpdater ? () => webHotUpdater.getActiveWebDir() : undefined,
     getManager: () => deviceIpc.manager(),
     hasManager: () => deviceIpc.hasManager(),
     dev: DEV,
@@ -1042,8 +1115,12 @@ function startDesktopShell() {
     },
     // Local Core + embedded PG run in a utility process (set AA_INPROCESS_CORE=1 to keep them in main).
     utilityProcess,
+    diagnostics,
     onLocalCoreState: (state) => {
-      if (state?.state === 'restarting') console.warn('[aa] local Core process exited; restarting in', state.retryInMs, 'ms')
+      if (state?.state === 'restarting') {
+        console.warn('[aa] local Core process exited; restarting in', state.retryInMs, 'ms')
+        diagnostics.log('main', 'warn', 'local_core.restarting', state)
+      }
       if (state?.state === 'running' && state.outOfProcess && DEV) console.log('[aa] local Core running in utility process on port', state.port)
     },
   })
@@ -1053,7 +1130,8 @@ function startDesktopShell() {
       try { win?.webContents?.send('aa:setup:bootstrap-event', evt) } catch { /* window closed */ }
     },
   })
-  const deviceIpc = registerDeviceIpc({ app, ipcMain, dialog, shell, getWindow: () => win, isAppUrl, setup })
+  const deviceIpc = registerDeviceIpc({ app, ipcMain, dialog, shell, getWindow: () => win, isAppUrl, setup, diagnostics })
+  registerDiagnosticsIpc({ ipcMain, shell, trusted, getWindow: () => win, diagnostics })
   // Separate, sandboxed webpage guests for the right-side workspace. No app preload or credentials are shared.
   const browserHost = require('./browser-host.cjs').registerBrowserIpc({ ipcMain, trusted, getWindow: () => win, isAppUrl })
   const localTerminal = require('./local-terminal.cjs').registerLocalTerminal({
@@ -1131,9 +1209,10 @@ function startDesktopShell() {
     },
   })
   // In-app Desktop Updater & Desktop-driven Remote Server Auto-Upgrader (strict trusted main-window IPC).
-  const appUpdater = createAppUpdater({
+  appUpdater = createAppUpdater({
     app,
     openExternal,
+    webHotUpdater,
     requestGracefulQuit: () => { quitting = true; app.quit() },
     onStateChange: (st) => {
       try { win?.webContents?.send('aa:updater:state-changed', st) } catch { /* window closed */ }
@@ -1172,6 +1251,11 @@ function startDesktopShell() {
   handleUpdater('aa:updater:download', (opts) => appUpdater.download(opts))
   handleUpdater('aa:updater:cancel-download', () => appUpdater.cancelDownload())
   handleUpdater('aa:updater:install', () => appUpdater.installAndRestart())
+  handleUpdater('aa:updater:set-mirror', (input) => appUpdater.setMirrorPrefix(typeof input?.mirrorPrefix === 'string' ? input.mirrorPrefix : ''))
+  handleUpdater('aa:updater:web-apply', (opts) => appUpdater.applyWebHotUpdate(opts))
+  handleUpdater('aa:updater:web-cancel', () => appUpdater.cancelWebHotUpdate())
+  handleUpdater('aa:updater:web-confirm', () => appUpdater.confirmWebBundle())
+  handleUpdater('aa:updater:web-rollback', () => appUpdater.rollbackWebHotUpdate())
   handleUpdater('aa:updater:dismiss-reminder', (opts) => appUpdater.dismissReminder(opts))
   handleUpdater('aa:updater:clear-just-updated', () => appUpdater.clearJustUpdated())
   handleUpdater('aa:updater:open-download', (opts) => appUpdater.openDownload(opts))
@@ -1295,6 +1379,11 @@ function startDesktopShell() {
             try { win.webContents.executeJavaScript("window.dispatchEvent(new CustomEvent('anywhereai:open-shortcuts'))").catch(() => undefined) } catch { /* ignore */ }
           }
         },
+        openDiagnostics: () => showWindow('#/settings/about'),
+        openLogs: () => {
+          const dir = diagnostics.ensureLogDir()
+          void shell.openPath(dir).catch(() => undefined)
+        },
         goBack: () => {
           if (win && !win.isDestroyed()) {
             try { win.webContents.executeJavaScript('window.history.back()').catch(() => undefined) } catch { /* ignore */ }
@@ -1339,7 +1428,7 @@ function startDesktopShell() {
     // Tight CSP for the packaged UI: only own files, inline styles (React style props), data:/blob: images; preserve existing CSP & /api/ responses.
     if (!DEV) session.defaultSession.webRequest.onHeadersReceived((d, cb) => cb({ responseHeaders: applyPackagedUiCsp(d.responseHeaders, d.url) }))
     shortcutManager.register(SHORTCUT, [DEFAULT_CAPTURE_SHORTCUT, ...FALLBACK_CAPTURE_SHORTCUTS])
-    buildMenu(); createWindow(); createTray(); desktopPet.startIfEnabled(); appUpdater.startAutoCheck()
+    buildMenu(); createWindow(); createTray(); desktopPet.startIfEnabled(); webHotUpdater?.armBootWatchdog?.(); appUpdater.startAutoCheck()
     screen?.on?.('display-removed', rescueWindowBounds)
     screen?.on?.('display-metrics-changed', rescueWindowBounds)
     app.on('browser-window-blur', () => { setTimeout(() => desktopPet?.ensureOnTop?.(), 40) })
@@ -1367,6 +1456,7 @@ function startDesktopShell() {
       await setup.status().catch(() => undefined)
     })().catch(() => undefined)
   }).catch((err) => {
+    diagnostics.log('main', 'fatal', 'shell.boot_failed', { error: err })
     console.error('E_SHELL_BOOT_FAILED', err instanceof Error ? err.message : String(err))
     if (!quitting) {
       quitting = true
@@ -1399,7 +1489,7 @@ function startDesktopShell() {
       () => trayPopover?.shutdown?.(),
       () => desktopPet?.shutdown?.(),
       () => localSpeech.shutdown(),
-      () => appUpdater.stopAutoCheck(),
+      () => appUpdater.shutdown(),
     ],
     asyncShutdown: () => setup.shutdown(),
     forceTerminate: () => setup.forceTerminateChildren?.(),

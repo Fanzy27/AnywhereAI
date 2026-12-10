@@ -8,6 +8,7 @@ const { randomBytes, createHash, createCipheriv, createDecipheriv } = require("n
   { pathToFileURL } = require("node:url");
 const { nodeDist, loadNodePackage } = require("./dsh-host.cjs");
 const { createCoreProcess } = require("./core-process.cjs");
+const { createRotatingPinoDestination } = require("./diagnostics.cjs");
 const { spawn, execFileSync } = require("node:child_process");
 const { nativeAgentConfig, materializeNativeConfig } = require('./native-agent-config.cjs');
 const { scanSshHosts } = require('./ssh-config.cjs');
@@ -150,7 +151,44 @@ const stripBuiltinDsh = (ids) =>
 const hasLegacyDshIds = (ids) =>
   Array.isArray(ids) && ids.some((id) => typeof id !== "string" || id.trim() !== id || isBuiltinDshAgentId(id));
 
-function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager, dev = false, devUrl, devOrigin, onProvisionProgress, onMigrationProgress, onPendingMigrationChanged, onVaultSyncState, onSecretsChanged, onAgentsUpdated, onLocalCoreReady, onLocalCoreState, machineFingerprint, agentScanTtlMs = 60_000, shutdownStepTimeoutMs = 2_500, scanAgentsImpl, utilityProcess }) {
+const FORBIDDEN_CAP_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+function normalizeModelCapabilities(raw, allowedModels) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const allowSet = Array.isArray(allowedModels) ? new Set(allowedModels) : null;
+  const out = {};
+  let count = 0;
+  for (const [rawKey, rawVal] of Object.entries(raw)) {
+    if (count >= 64) break;
+    const key = String(rawKey || "").trim();
+    if (!key || key.length > 200 || FORBIDDEN_CAP_KEYS.has(key)) continue;
+    if (allowSet && !allowSet.has(key)) continue;
+    const arr = Array.isArray(rawVal)
+      ? rawVal
+      : (rawVal && typeof rawVal === "object" ? (rawVal.input ?? rawVal.inputModalities) : null);
+    if (!Array.isArray(arr)) continue;
+    let hasText = false;
+    let hasImage = false;
+    for (const item of arr) {
+      if (typeof item !== "string") continue;
+      const v = item.trim().toLowerCase();
+      if (v === "text") hasText = true;
+      else if (v === "image") hasImage = true;
+    }
+    if (!hasText && !hasImage) continue;
+    out[key] = { input: hasImage ? ["text", "image"] : ["text"] };
+    count += 1;
+  }
+  return out;
+}
+
+function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager, hasManager, dev = false, devUrl, devOrigin, onProvisionProgress, onMigrationProgress, onPendingMigrationChanged, onVaultSyncState, onSecretsChanged, onAgentsUpdated, onLocalCoreReady, onLocalCoreState, machineFingerprint, agentScanTtlMs = 60_000, shutdownStepTimeoutMs = 2_500, scanAgentsImpl, utilityProcess, diagnostics }) {
+  const resolveWebDir = () => {
+    try {
+      const candidate = typeof getWebDir === "function" ? getWebDir() : null;
+      if (typeof candidate === "string" && candidate.trim()) return path.resolve(candidate);
+    } catch { /* fall back to bundled webIndex */ }
+    return path.dirname(webIndex);
+  };
   const allowedDevOrigin = resolveDevOrigin({ dev, devUrl, devOrigin });
   const dir = app.getPath("userData"),
     file = path.join(dir, "setup-secrets.bin");
@@ -182,6 +220,15 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
   const coreProcess = utilityProcess && process.env.AA_INPROCESS_CORE !== "1"
     ? createCoreProcess({ utilityProcess, onUnexpectedExit: (info) => onCoreProcessExit(info) })
     : undefined;
+  let inProcessCoreLog = null;
+  const offDiagnosticsVerbose = diagnostics?.onVerboseChange?.(({ coreLevel }) => {
+    if (inProcessCoreLog) {
+      try { inProcessCoreLog.level = coreLevel; } catch { /* ignore */ }
+    }
+    if (coreProcess?.running?.()) {
+      void coreProcess.setLogLevel(coreLevel);
+    }
+  });
   let lastLocalCorePort = 0,
     coreRestartTimer,
     coreRestartAttempt = 0,
@@ -216,6 +263,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
   const pendingSwitches = new Map();
   const PENDING_SWITCH_TTL_MS = 15 * 60_000;
   const pendingBotNames = new Set();
+  const deletedBotIds = new Set();
   function safePrepareVaultSwitch(manager, opts) {
     try {
       if (typeof manager?.storage?.resolve !== "function") return { switched: false };
@@ -618,10 +666,11 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
         res.end();
         return;
       }
+      const activeWebDir = resolveWebDir();
       let dest;
       try {
         dest = path.resolve(
-          path.dirname(webIndex),
+          activeWebDir,
           "." +
             decodeURIComponent(u.pathname === "/" ? "/index.html" : u.pathname),
         );
@@ -635,7 +684,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
         res.end();
         return;
       }
-      if (!dest.startsWith(path.dirname(webIndex) + path.sep)) {
+      if (!dest.startsWith(activeWebDir + path.sep)) {
         res.writeHead(403);
         res.end();
         return;
@@ -768,6 +817,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       dshBotSyncTimer = undefined;
     }
     pendingBotNames.clear();
+    deletedBotIds.clear();
     const owned = dshAdapter; dshAdapter = undefined; dshSignature = undefined;
     if (!(skipIfUncreated && typeof hasManager === "function" && !hasManager())) {
       await (await getManager()).stop();
@@ -962,11 +1012,24 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
         if (data.mode !== "local" || !dsh?.channel || dsh.channel.dead) {
           throw makeLocalBotHostError(dsh, Object.assign(new Error("local chief runtime is not available"), { code: "E_AGENT_UNAVAILABLE" }), "bot delete failed");
         }
+        const id = typeof input?.agentId === "string" ? input.agentId : "";
+        if (id) {
+          deletedBotIds.add(id);
+          if (dshBotSyncTimer) {
+            clearTimeout(dshBotSyncTimer);
+            dshBotSyncTimer = undefined;
+          }
+          if (Array.isArray(dsh.latestRuntimeBots)) {
+            dsh.latestRuntimeBots = dsh.latestRuntimeBots.filter((b) => b && b.id !== id);
+          }
+        }
         try {
           const r = await dsh.channel.request("bot.delete", { agentId: input.agentId });
           return { deleted: r?.deleted === true };
         } catch (error) {
-          throw makeLocalBotHostError(dsh, error, "bot delete failed");
+          const wrapped = makeLocalBotHostError(dsh, error, "bot delete failed");
+          if (id && wrapped?.code !== "E_NOT_FOUND") deletedBotIds.delete(id);
+          throw wrapped;
         }
       },
       async create(input) {
@@ -1071,13 +1134,16 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     const manager = await getManager(), locations = manager.storage.resolve(), m = data.model;
     const effectiveBaseUrl = normalizeGatewayBaseUrl(m.url, m.protocol) || m.url;
     const keyHash = m.key ? createHash("sha256").update(String(m.key)).digest("hex").slice(0, 16) : "";
-    const signature = JSON.stringify([m.protocol, m.wireApi || "", effectiveBaseUrl, m.model, m.models ?? [], keyHash, data.mode, locations.home.path, locations.vault.path, target]);
+    const modelCapabilities = normalizeModelCapabilities(m.modelCapabilities);
+    const modelCapabilitiesJson = Object.keys(modelCapabilities).length > 0 ? JSON.stringify(modelCapabilities) : "";
+    const signature = JSON.stringify([m.protocol, m.wireApi || "", effectiveBaseUrl, m.model, m.models ?? [], modelCapabilitiesJson, keyHash, data.mode, locations.home.path, locations.vault.path, target]);
     if (dshAdapter && !dshAdapter.channel?.dead && dshSignature === signature) return dshAdapter;
     if (dshBotSyncTimer) {
       clearTimeout(dshBotSyncTimer);
       dshBotSyncTimer = undefined;
     }
     pendingBotNames.clear();
+    deletedBotIds.clear();
     await dshAdapter?.dispose();
     const [mod, ipc, node, botHostMod] = await Promise.all([
       import(pathToFileURL(runtimeEntry()).href),
@@ -1090,8 +1156,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     ensureServerSetupSkill(dshHome);
     const modelList = Array.isArray(m.models) && m.models.length ? m.models : [m.model];
     const wireProtocol = m.wireApi || (m.protocol === 'anthropic' ? 'anthropic-messages' : (/^https:\/\/api\.openai\.com(\/|$)/i.test(effectiveBaseUrl) ? 'openai-responses' : 'openai-completions'));
-    const env = { ...process.env, HOME: isolatedHome, DSH_HOME: dshHome, AA_HOME: root, AA_USER_HOME: app.getPath('home'), AA_SERVER_INSTALLER_URL: DEFAULT_SERVER_INSTALLER_URL, AA_SERVER_BUNDLE_URL: DEFAULT_SERVER_BUNDLE_URL, AA_VAULT: locations.vault.path, AA_DSH_ROLE: data.mode === 'local' ? 'chief' : 'agent', AA_HOST_ROLE: data.mode === 'local' ? 'local' : 'server', AA_DSH_INSTALL_ANCHOR: path.join(app.isPackaged ? path.join(process.resourcesPath, 'runtime') : path.join(__dirname, '..', 'runtime'), 'package.json'), ANYWHERE_HUB_URL: target, ...(data.mode === 'local' ? {ANYWHERE_AGENT_TOKEN:data.agentToken} : {}), AA_MODEL_PROVIDER: 'user-configured', AA_MODEL_PROTOCOL: wireProtocol, AA_MODEL_BASE_URL: effectiveBaseUrl, AA_MODEL_ID: m.model, AA_MODEL_LIST: modelList.join(','), AA_MODEL_KEY_ENV: 'AA_MODEL_API_KEY', AA_MODEL_API_KEY: m.key, ...(process.versions.electron ? {ELECTRON_RUN_AS_NODE:'1'} : {}) };
+    const env = { ...process.env, HOME: isolatedHome, DSH_HOME: dshHome, AA_HOME: root, AA_USER_HOME: app.getPath('home'), AA_SERVER_INSTALLER_URL: DEFAULT_SERVER_INSTALLER_URL, AA_SERVER_BUNDLE_URL: DEFAULT_SERVER_BUNDLE_URL, AA_VAULT: locations.vault.path, AA_DSH_ROLE: data.mode === 'local' ? 'chief' : 'agent', AA_HOST_ROLE: data.mode === 'local' ? 'local' : 'server', AA_DSH_INSTALL_ANCHOR: path.join(app.isPackaged ? path.join(process.resourcesPath, 'runtime') : path.join(__dirname, '..', 'runtime'), 'package.json'), ANYWHERE_HUB_URL: target, ...(data.mode === 'local' ? {ANYWHERE_AGENT_TOKEN:data.agentToken} : {}), AA_MODEL_PROVIDER: 'user-configured', AA_MODEL_PROTOCOL: wireProtocol, AA_MODEL_BASE_URL: effectiveBaseUrl, AA_MODEL_ID: m.model, AA_MODEL_LIST: modelList.join(','), ...(modelCapabilitiesJson ? { AA_MODEL_CAPABILITIES: modelCapabilitiesJson } : {}), AA_MODEL_KEY_ENV: 'AA_MODEL_API_KEY', AA_MODEL_API_KEY: m.key, ...(process.versions.electron ? {ELECTRON_RUN_AS_NODE:'1'} : {}) };
     delete env.AA_PAIR_CODE;
+    if (!modelCapabilitiesJson) delete env.AA_MODEL_CAPABILITIES;
     if (data.mode !== 'local') delete env.ANYWHERE_AGENT_TOKEN;
     const child = require('node:child_process').fork(path.join(path.dirname(runtimeEntry()), 'host.mjs'), [], {cwd:locations.workspace.path,execPath:process.execPath,execArgv:['--expose-internals'],env,stdio:['ignore','pipe','pipe','ipc']});
     child.stdout.on('data',()=>{}); child.stderr.on('data',()=>{});
@@ -1105,13 +1172,14 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     dshAdapter.botHostMod = botHostMod;
     dshAdapter.providerName = 'user-configured';
     dshAdapter.syncReady = false;
+    dshAdapter.latestRuntimeBots = null;
     let pendingRuntimeBots;
     const applyRuntimeBots = (bots) => {
       if (data.mode !== 'local' || dshAdapter?.channel !== channel || !dshAdapter.syncReady) return;
       if (!currentAdapters.some((a) => a.id === 'dsh' && a.adapter === dshAdapter)) return;
       const dsh = dshAdapter;
       const list = botHostMod.botList(bots);
-      const visible = pendingBotNames.size === 0 ? list : list.filter((bot) => !pendingBotNames.has(bot.name));
+      const visible = list.filter((bot) => !pendingBotNames.has(bot.name) && !deletedBotIds.has(bot.id));
       const normalizeLocalModel = (raw) => (raw ? (botHostMod.bareModel(dsh.providerName || 'user-configured', raw) ?? data.model?.model) : data.model?.model);
       let changed = botHostMod.runBotAgentSync({
         agents: currentAdapters,
@@ -1137,7 +1205,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     if (data.mode === 'local') {
       channel.onMessage((msg) => {
         if (msg?.type !== 'runtime-state') return;
-        pendingRuntimeBots = msg.state?.bots ?? [];
+        const incoming = botHostMod.botList(msg.state?.bots ?? []).filter((b) => !deletedBotIds.has(b.id));
+        pendingRuntimeBots = incoming;
+        if (dshAdapter?.channel === channel) dshAdapter.latestRuntimeBots = incoming;
         if (dshAdapter?.channel !== channel || !dshAdapter.syncReady) return;
         if (dshBotSyncTimer) return;
         dshBotSyncTimer = setTimeout(() => {
@@ -1201,6 +1271,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       save();
       const manager = await getManager(),
         base = path.join(manager.storage.resolve().home.path, "core");
+      try {
+        fs.mkdirSync(manager.storage.resolve().workspace.path, { recursive: true });
+      } catch { /* non-fatal: DeviceNode also self-heals on open */ }
       if (disposed) throw new Error("E_ABORTED");
       // Park remote Vault replica cache & restore local Vault cache before local Core starts mirroring `~/AnywhereAI/Vault`.
       safePrepareVaultSwitch(manager, {
@@ -1217,6 +1290,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
           adminToken: data.adminToken,
           vault: manager.storage.resolve().vault.path,
           port: lastLocalCorePort,
+          ...(diagnostics?.logPath ? { logFile: diagnostics.logPath("core"), logLevel: diagnostics.coreLogLevel?.() || "warn" } : {}),
         });
         core = started.core;
         pg = started.pg;
@@ -1234,7 +1308,13 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
         await p.stop().catch(() => undefined);
         throw new Error("E_ABORTED");
       }
-      const log = L.createRootLogger({ level: "silent" });
+      const log = diagnostics?.logPath
+        ? L.createRootLogger({
+            level: diagnostics.coreLogLevel?.() || "warn",
+            destination: createRotatingPinoDestination(diagnostics.logPath("core")),
+          })
+        : L.createRootLogger({ level: "silent" });
+      inProcessCoreLog = log;
       try {
         core = await B.bootCore(
           C.loadConfig({
@@ -1505,6 +1585,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       prevHubEnv = managerEnv.AA_HUB_URL,
       prevDeviceId = data.device?.deviceId;
     const manager = await getManager();
+    try {
+      fs.mkdirSync(manager.storage.resolve().workspace.path, { recursive: true });
+    } catch { /* non-fatal: DeviceNode also self-heals on open */ }
     await stopRelayManager();
     await stopManager();
     if (core) {
@@ -1677,6 +1760,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       prevTarget = data.target,
       prevDeviceId = data.device?.deviceId;
     const manager = await getManager();
+    try {
+      fs.mkdirSync(manager.storage.resolve().workspace.path, { recursive: true });
+    } catch { /* non-fatal: DeviceNode also self-heals on open */ }
     await stopRelayManager();
     await stopManager();
     if (core) { await core.stop(); await pg.stop(); core = pg = undefined; }
@@ -1987,6 +2073,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       prevTarget = data.target,
       prevDeviceId = data.device?.deviceId;
     const manager = await getManager();
+    try {
+      fs.mkdirSync(manager.storage.resolve().workspace.path, { recursive: true });
+    } catch { /* non-fatal: DeviceNode also self-heals on open */ }
     await stopRelayManager();
     await stopManager();
     if (core) {
@@ -2609,6 +2698,11 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
             };
           }
           const manager = await getManager();
+          // Start saved SSH relays in parallel with local DeviceNode boot so remote SSH hosts don't wait
+          // behind local CLI probing + waitOnline + adoptOfflineHubSshRelays.
+          if (!disposed && hasAutoConnectSshRelays()) {
+            void getRelayManager().then((rm) => { if (!disposed) return rm.connectAuto(); }).catch(() => undefined);
+          }
           await manager.start();
           if (disposed) {
             await manager.stop().catch(() => undefined);
@@ -2640,7 +2734,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
               .catch(() => undefined)
               .then(() => {
                 if (!disposed && hasAutoConnectSshRelays()) {
-                  return getRelayManager().then((rm) => rm.connectAuto());
+                  return getRelayManager().then((rm) => { if (!disposed) return rm.connectAuto(); });
                 }
               })
               .catch(() => undefined);
@@ -2687,6 +2781,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
               url: data.model.url,
               model: data.model.model,
               models: Array.isArray(data.model.models) && data.model.models.length ? data.model.models : [data.model.model],
+              ...(data.model.modelCapabilities !== undefined
+                ? { modelCapabilities: normalizeModelCapabilities(data.model.modelCapabilities) }
+                : {}),
               configured: true,
             }
           : undefined,
@@ -3099,29 +3196,42 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     }
     const normalizedBaseUrl = normalizeGatewayBaseUrl(data.model.url, data.model.protocol) || data.model.url;
     const wireApi = data.model.wireApi || (data.model.protocol === "anthropic" ? "anthropic-messages" : (/^https:\/\/api\.openai\.com(\/|$)/i.test(normalizedBaseUrl) ? "openai-responses" : "openai-completions"));
-    let chiefResult = null;
-    let syncError = null;
-    let httpStatus = 0;
-    try {
+    const hasCapabilitiesField = data.model.modelCapabilities !== undefined;
+    const modelCapabilities = hasCapabilitiesField ? normalizeModelCapabilities(data.model.modelCapabilities) : undefined;
+    const basePayload = {
+      protocol: data.model.protocol,
+      wireApi,
+      baseUrl: normalizedBaseUrl,
+      ...(data.model.key ? { apiKey: data.model.key } : {}),
+      primaryModel: data.model.model,
+      ...(Array.isArray(data.model.models) ? { models: data.model.models } : {}),
+    };
+    const sendChiefModelPut = async (payload) => {
       const r = await fetch(base + "/api/v1/server/chief-model", {
         method: "PUT",
         headers: {
           authorization: "Bearer " + token,
           "content-type": "application/json",
         },
-        body: JSON.stringify({
-          protocol: data.model.protocol,
-          wireApi,
-          baseUrl: normalizedBaseUrl,
-          ...(data.model.key ? { apiKey: data.model.key } : {}),
-          primaryModel: data.model.model,
-          ...(Array.isArray(data.model.models) ? { models: data.model.models } : {}),
-        }),
+        body: JSON.stringify(payload),
         signal: AbortSignal.timeout(12000),
         redirect: "error",
       });
-      httpStatus = r.status;
       const body = await r.json().catch(() => null);
+      return { r, body };
+    };
+    let chiefResult = null;
+    let syncError = null;
+    let httpStatus = 0;
+    try {
+      let { r, body } = await sendChiefModelPut(
+        hasCapabilitiesField ? { ...basePayload, modelCapabilities } : basePayload,
+      );
+      // Backward compatibility: older Core servers with strict ChiefModelConfigBody reject unknown `modelCapabilities`.
+      if (!r.ok && r.status === 400 && hasCapabilitiesField && JSON.stringify(body || "").includes("modelCapabilities")) {
+        ({ r, body } = await sendChiefModelPut(basePayload));
+      }
+      httpStatus = r.status;
       if (r.ok && body) {
         chiefResult = body;
       } else {
@@ -3177,7 +3287,20 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       : url;
 
     load();
-    data.model = { protocol: i.protocol, wireApi: verifiedWireApi, url: savedUrl, key: effectiveKey, model: primaryModel, models };
+    const sameExistingGateway = Boolean(data.model && sameGatewayUrl(data.model.url, savedUrl, i.protocol));
+    const hasExplicitCaps = i?.modelCapabilities !== undefined;
+    const modelCapabilities = hasExplicitCaps
+      ? normalizeModelCapabilities(i.modelCapabilities)
+      : (sameExistingGateway ? normalizeModelCapabilities(data.model.modelCapabilities, models) : {});
+    data.model = {
+      protocol: i.protocol,
+      wireApi: verifiedWireApi,
+      url: savedUrl,
+      key: effectiveKey,
+      model: primaryModel,
+      models,
+      ...(hasExplicitCaps || Object.keys(modelCapabilities).length > 0 ? { modelCapabilities } : {}),
+    };
     dshSignature = undefined;
     invalidateAgentScanCache();
     if (hasLegacyDshIds(data.agentIds)) {
@@ -3219,6 +3342,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     return {
       latencyMs: Date.now() - started,
       models,
+      ...(hasExplicitCaps || Object.keys(modelCapabilities).length > 0 ? { modelCapabilities } : {}),
       wireApi: verifiedWireApi,
       url: savedUrl,
       ...(chiefSync ? { chiefSync } : {}),
@@ -3264,8 +3388,11 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
         }
         const providerName = typeof ready?.provider === "string" && ready.provider ? ready.provider : "user-configured";
         dsh.providerName = providerName;
-        for (const b of Array.isArray(ready?.bots) ? ready.bots : []) {
-          if (!b?.id || b.name === "Chief" || b.role !== "AnywhereAI Bot") continue;
+        const bootBots = Array.isArray(dsh.latestRuntimeBots)
+          ? dsh.latestRuntimeBots
+          : (Array.isArray(ready?.bots) ? ready.bots : []);
+        for (const b of bootBots) {
+          if (!b?.id || deletedBotIds.has(b.id) || b.name === "Chief" || b.role !== "AnywhereAI Bot") continue;
           const bare = dsh.botHostMod?.bareModel
             ? (dsh.botHostMod.bareModel(providerName, b.model) ?? data.model.model)
             : (b.model || data.model.model);
@@ -3571,10 +3698,14 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     }
     return getInteropPrefs();
   }
+  let relayManagerPromise;
   async function getRelayManager() {
     if (relayManager) return relayManager;
-    const mod = await loadNodePackage(nodeDist(process.resourcesPath, app.isPackaged));
-    relayManager = new mod.SshRelayManager({
+    if (relayManagerPromise) return relayManagerPromise;
+    relayManagerPromise = (async () => {
+      const mod = await loadNodePackage(nodeDist(process.resourcesPath, app.isPackaged));
+      if (relayManager) return relayManager;
+      relayManager = new mod.SshRelayManager({
       stateDir: path.join(dir, "ssh-relays"),
       appVersion: app.getVersion(),
       getHubUrl: () => {
@@ -3644,8 +3775,12 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
           }
         },
       }),
+      });
+      return relayManager;
+    })().finally(() => {
+      relayManagerPromise = undefined;
     });
-    return relayManager;
+    return relayManagerPromise;
   }
   async function stopRelayManager() {
     if (!relayManager) return;
@@ -3926,6 +4061,11 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
     if (coreHealthySince && Date.now() - coreHealthySince > 60_000) coreRestartAttempt = 0;
     const delay = Math.min(30_000, 1_000 * 2 ** coreRestartAttempt);
     coreRestartAttempt++;
+    diagnostics?.log?.("main", "error", "local_core.unexpected_exit", {
+      exitCode: info?.code ?? null,
+      retryInMs: delay,
+      attempt: coreRestartAttempt,
+    });
     try { onLocalCoreState?.({ state: "restarting", outOfProcess: true, exitCode: info?.code ?? null, retryInMs: delay }); } catch { /* best effort */ }
     if (coreRestartTimer) clearTimeout(coreRestartTimer);
     coreRestartTimer = setTimeout(() => {
@@ -3939,6 +4079,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
   let drainingPg = null;
   function forceTerminateChildren() {
     disposed = true;
+    try { offDiagnosticsVerbose?.(); } catch { /* ignore */ }
+    inProcessCoreLog = null;
     if (coreRestartTimer) { clearTimeout(coreRestartTimer); coreRestartTimer = undefined; }
     try { coreProcess?.forceTerminate(); } catch { /* ignore */ }
     invalidateAgentScanCache();
@@ -4070,6 +4212,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       if (shutdownPromise) return shutdownPromise;
       shutdownPromise = (async () => {
         disposed = true;
+        try { offDiagnosticsVerbose?.(); } catch { /* ignore */ }
+        inProcessCoreLog = null;
         if (coreRestartTimer) { clearTimeout(coreRestartTimer); coreRestartTimer = undefined; }
         invalidateAgentScanCache();
         const failures = [];

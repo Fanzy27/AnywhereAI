@@ -9,11 +9,16 @@
 'use strict'
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { createRotatingPinoDestination } = require('./diagnostics.cjs')
 
 const port = process.parentPort
 let core
 let pg
 let starting
+let coreLog
+let coreLogDest
+
+const VALID_LOG_LEVELS = new Set(['silent', 'fatal', 'error', 'warn', 'info', 'debug'])
 
 async function start(msg) {
   if (core) return { port: core.app.server.address().port, pgDataDir: path.join(msg.base, 'pg', 'data') }
@@ -23,7 +28,14 @@ async function start(msg) {
       ['boot', 'db/embedded', 'db/pool', 'config', 'util/logger'].map((p) => import(pathToFileURL(path.join(msg.root, p + '.js')).href)),
     )
     pg = await E.startEmbedded({ dir: path.join(msg.base, 'pg'), keep: true })
-    const log = L.createRootLogger({ level: 'silent' })
+    const logLevel = typeof msg.logLevel === 'string' && VALID_LOG_LEVELS.has(msg.logLevel) ? msg.logLevel : (msg.logFile ? 'warn' : 'silent')
+    if (typeof msg.logFile === 'string' && msg.logFile.trim()) {
+      coreLogDest = createRotatingPinoDestination(msg.logFile.trim())
+      coreLog = L.createRootLogger({ level: logLevel, destination: coreLogDest })
+    } else {
+      coreLog = L.createRootLogger({ level: 'silent' })
+    }
+    const log = coreLog
     const boot = (p) => B.bootCore(
       C.loadConfig({ AA_DATA_DIR: msg.base, AA_ADMIN_TOKEN: msg.adminToken, AA_VAULT: msg.vault, AA_PORT: String(p) }),
       log,
@@ -66,6 +78,12 @@ async function stopAll() {
   await stopPg().catch(() => undefined)
 }
 
+async function setLogLevel(msg) {
+  const next = typeof msg.level === 'string' && VALID_LOG_LEVELS.has(msg.level) ? msg.level : 'warn'
+  if (coreLog) coreLog.level = next
+  return { level: next }
+}
+
 port.on('message', (e) => {
   const msg = e && e.data
   if (!msg || typeof msg !== 'object' || typeof msg.id !== 'number') return
@@ -73,7 +91,8 @@ port.on('message', (e) => {
   const run = msg.type === 'start' ? () => start(msg)
     : msg.type === 'stopCore' ? stopCore
       : msg.type === 'stopPg' ? stopPg
-        : async () => { throw new Error('unknown request ' + String(msg.type)) }
+        : msg.type === 'setLogLevel' ? () => setLogLevel(msg)
+          : async () => { throw new Error('unknown request ' + String(msg.type)) }
   Promise.resolve().then(run).then(
     (value) => {
       reply({ ok: true, ...(value && typeof value === 'object' ? value : {}) })

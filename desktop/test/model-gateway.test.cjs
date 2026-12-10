@@ -10,6 +10,8 @@ const path = require("node:path");
 const {
   normalizeGatewayBaseUrl,
   buildModelListCandidates,
+  extractGatewayInputModalities,
+  parseGatewayModelRows,
   listGatewayModels,
   verifyGatewayModel,
 } = require("../src/model-gateway.cjs");
@@ -353,4 +355,217 @@ test("bootstrap-agent supports OpenAI Responses API wireApi and tool calls", asy
   assert.ok(seenUrls.every((u) => u === "https://api.openai.com/v1/responses"));
   assert.ok(events.some((e) => e.type === "tool_done" && e.tool === "scan_local_env" && e.ok === true));
   assert.ok(events.some((e) => e.type === "assistant_message" && e.text.includes("已扫描完成")));
+});
+
+test("desktop model-gateway extracts optional input modality hints across gateway formats and omits input on bare rows", async (t) => {
+  // Pure unit checks on extractGatewayInputModalities & parseGatewayModelRows
+  assert.deepEqual(extractGatewayInputModalities({ id: "m1", input_modalities: ["image"] }), ["text", "image"]);
+  assert.deepEqual(extractGatewayInputModalities({ id: "m2", inputModalities: ["text", "image"] }), ["text", "image"]);
+  assert.deepEqual(extractGatewayInputModalities({ id: "m3", architecture: { input_modalities: ["text", "image", "audio"] } }), ["text", "image"]);
+  assert.deepEqual(extractGatewayInputModalities({ id: "m4", architecture: { modality: "text+image->text" } }), ["text", "image"]);
+  assert.deepEqual(extractGatewayInputModalities({ id: "m5", capabilities: { vision: true } }), ["text", "image"]);
+  assert.deepEqual(extractGatewayInputModalities({ id: "m6", capabilities: { image: true } }), ["text", "image"]);
+  assert.deepEqual(extractGatewayInputModalities({ id: "m7", capabilities: { images: true } }), ["text", "image"]);
+  assert.deepEqual(extractGatewayInputModalities({ id: "m8", capabilities: { image_input: true } }), ["text", "image"]);
+  assert.deepEqual(extractGatewayInputModalities({ id: "m9", capabilities: { multimodal: true } }), ["text", "image"]);
+  assert.deepEqual(extractGatewayInputModalities({ id: "m10", capabilities: { input_modalities: ["text", "image"] } }), ["text", "image"]);
+  assert.deepEqual(extractGatewayInputModalities({ id: "m11", supports_vision: true }), ["text", "image"]);
+  assert.deepEqual(extractGatewayInputModalities({ id: "m12", supports_image_input: true }), ["text", "image"]);
+  assert.deepEqual(extractGatewayInputModalities({ id: "m13", multimodal: true }), ["text", "image"]);
+  assert.deepEqual(extractGatewayInputModalities({ id: "m14", model_info: { supports_vision: true } }), ["text", "image"]);
+  assert.deepEqual(extractGatewayInputModalities({ id: "m15", modalities: ["text"] }), ["text"]);
+  assert.equal(extractGatewayInputModalities({ id: "bare-proxy", object: "model", owned_by: "one-api" }), undefined);
+
+  const parsedOut = [];
+  const ok = parseGatewayModelRows(
+    {
+      data: [
+        { id: "bare-proxy", object: "model", owned_by: "one-api" },
+        { id: "openrouter-vl", display_name: "OpenRouter VL", architecture: { modality: "text+image->text" } },
+        { id: "litellm-vl", model_info: { supports_vision: true } },
+        { id: "text-only", input_modalities: ["text"] },
+      ],
+    },
+    new Set(),
+    parsedOut,
+  );
+  assert.equal(ok, true);
+  const byId = Object.fromEntries(parsedOut.map((m) => [m.id, m]));
+  assert.equal("input" in byId["bare-proxy"], false);
+  assert.deepEqual(byId["openrouter-vl"], { id: "openrouter-vl", name: "OpenRouter VL", input: ["text", "image"] });
+  assert.deepEqual(byId["litellm-vl"], { id: "litellm-vl", input: ["text", "image"] });
+  assert.deepEqual(byId["text-only"], { id: "text-only", input: ["text"] });
+
+  // End-to-end through listGatewayModels & setup.cjs listModels()
+  const mockServer = http.createServer((req, res) => {
+    if (req.url === "/v1/models" && req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        data: [
+          { id: "bare-custom", object: "model" },
+          { id: "vision-model", supports_image_input: true },
+          { id: "text-model", input_modalities: ["text"] },
+        ],
+      }));
+      return;
+    }
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({}));
+  });
+  await new Promise((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${mockServer.address().port}`;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aa-setup-modalities-list-"));
+  const userDataDir = path.join(tmpDir, "userdata");
+  fs.mkdirSync(userDataDir, { recursive: true });
+  const webIndex = path.join(tmpDir, "index.html");
+  fs.writeFileSync(webIndex, "<!doctype html><html></html>");
+  const rt = createSetupRuntime({
+    app: { getPath: (k) => (k === "userData" ? userDataDir : os.homedir()), getVersion: () => "0.1.2-test", isPackaged: false },
+    safeStorage: { isEncryptionAvailable: () => true, encryptString: (s) => Buffer.from(String(s), "utf8"), decryptString: (b) => Buffer.from(b).toString("utf8") },
+    webIndex,
+    getManager: () => ({ stop: async () => {}, start: async () => {}, status: () => ({ state: "stopped" }) }),
+  });
+  t.after(async () => {
+    await rt.shutdown();
+    await new Promise((resolve) => mockServer.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const listedDirect = await listGatewayModels({ protocol: "openai", url: `${base}/v1`, key: "sk-custom-key-123456" });
+  const listedViaSetup = await rt.listModels({ protocol: "openai", url: `${base}/v1`, key: "sk-custom-key-123456" });
+  for (const list of [listedDirect.models, listedViaSetup.models]) {
+    const map = Object.fromEntries(list.map((m) => [m.id, m]));
+    assert.equal(map["bare-custom"].input, undefined);
+    assert.deepEqual(map["vision-model"].input, ["text", "image"]);
+    assert.deepEqual(map["text-model"].input, ["text"]);
+  }
+});
+
+test("GLM/BigModel gateway diagnostics: HTTP 200 auth envelope, 429 quota/plan/rate-limit codes, 5xx upstream, thinking max_tokens retry, and key redaction", async () => {
+  // 1. Zhipu /api/anthropic/v1/models returns HTTP 200 with { code: 401, success: false } on invalid key
+  await assert.rejects(
+    listGatewayModels({
+      protocol: "anthropic",
+      url: "https://open.bigmodel.cn/api/anthropic",
+      key: "bad-zhipu-secret-key-9999",
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ code: 401, msg: "令牌已过期或验证不正确", success: false }),
+      }),
+    }),
+    (err) => err?.message === "E_MODEL_AUTH" && err?.detail?.includes("令牌已过期或验证不正确"),
+  );
+
+  // 2. Zhipu /api/anthropic/v1/messages returns HTTP 429 code 1113 (insufficient balance) -> E_MODEL_QUOTA with detail
+  await assert.rejects(
+    verifyGatewayModel({
+      protocol: "anthropic",
+      url: "https://open.bigmodel.cn/api/anthropic",
+      key: "zhipu-valid-key-12345678",
+      model: "glm-5.3-flash",
+      fetchImpl: async () => ({
+        ok: false,
+        status: 429,
+        text: async () => JSON.stringify({ error: { code: "1113", message: "余额不足或无可用资源包,请充值。" } }),
+      }),
+    }),
+    (err) => err?.message === "E_MODEL_QUOTA" && err?.detail === "HTTP 429 (1113): 余额不足或无可用资源包,请充值。",
+  );
+
+  // 3. Zhipu /api/anthropic/v1/messages returns HTTP 429 code 1311 (model not in plan) -> E_MODEL_REJECTED with exact detail
+  await assert.rejects(
+    verifyGatewayModel({
+      protocol: "anthropic",
+      url: "https://open.bigmodel.cn/api/anthropic",
+      key: "zhipu-valid-key-12345678",
+      model: "glm-5.3-flash",
+      fetchImpl: async () => ({
+        ok: false,
+        status: 429,
+        text: async () => JSON.stringify({ error: { code: "1311", message: "当前订阅套餐暂未开放 glm-5.3-flash 权限" } }),
+      }),
+    }),
+    (err) => err?.message === "E_MODEL_REJECTED" && err?.detail?.includes("1311") && err?.detail?.includes("glm-5.3-flash"),
+  );
+
+  // 4. Zhipu /api/anthropic/v1/messages returns HTTP 429 code 1302 -> E_MODEL_RATE_LIMIT
+  await assert.rejects(
+    verifyGatewayModel({
+      protocol: "anthropic",
+      url: "https://open.bigmodel.cn/api/anthropic",
+      key: "zhipu-valid-key-12345678",
+      model: "glm-5.4",
+      fetchImpl: async () => ({
+        ok: false,
+        status: 429,
+        text: async () => JSON.stringify({ error: { code: "1302", message: "并发数过高，请降低并发" } }),
+      }),
+    }),
+    (err) => err?.message === "E_MODEL_RATE_LIMIT" && err?.detail?.includes("1302"),
+  );
+
+  // 5. Anthropic thinking model rejecting small max_tokens automatically retries with max_tokens=1024 and succeeds
+  const seenMaxTokens = [];
+  const anthRetry = await verifyGatewayModel({
+    protocol: "anthropic",
+    url: "https://open.bigmodel.cn/api/anthropic",
+    key: "zhipu-valid-key-12345678",
+    model: "glm-5.3-flash",
+    fetchImpl: async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      seenMaxTokens.push(body.max_tokens);
+      if (body.max_tokens < 1024) {
+        return {
+          ok: false,
+          status: 400,
+          text: async () => JSON.stringify({ error: { type: "invalid_request_error", message: "max_tokens must be larger for thinking" } }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ content: [{ type: "thinking", thinking: "ok" }, { type: "text", text: "OK" }] }) };
+    },
+  });
+  assert.equal(anthRetry.wireApi, "anthropic-messages");
+  assert.deepEqual(seenMaxTokens, [64, 1024]);
+
+  // 6. Upstream 502 maps to E_MODEL_UPSTREAM and redacts echoed API key
+  const secretKey = "sk-echoed-secret-key-987654";
+  await assert.rejects(
+    verifyGatewayModel({
+      protocol: "anthropic",
+      url: "https://open.bigmodel.cn/api/anthropic",
+      key: secretKey,
+      model: "glm-5.4",
+      fetchImpl: async () => ({
+        ok: false,
+        status: 502,
+        text: async () => JSON.stringify({ error: { message: `upstream gateway error for ${secretKey}` } }),
+      }),
+    }),
+    (err) => err?.message === "E_MODEL_UPSTREAM" && !err?.detail?.includes(secretKey) && err?.detail?.includes("[redacted]"),
+  );
+
+  // 7. OpenAI-compatible GLM Coding endpoint returning 429 (1113) on /chat/completions is NOT masked by /responses 404
+  const codingPaths = [];
+  await assert.rejects(
+    verifyGatewayModel({
+      protocol: "openai",
+      url: "https://open.bigmodel.cn/api/coding/paas/v4",
+      key: "zhipu-coding-key-12345678",
+      model: "glm-5.3-flash",
+      fetchImpl: async (url) => {
+        codingPaths.push(url);
+        if (url.endsWith("/chat/completions")) {
+          return {
+            ok: false,
+            status: 429,
+            text: async () => JSON.stringify({ error: { code: "1113", message: "余额不足或无可用资源包" } }),
+          };
+        }
+        return { ok: false, status: 404, text: async () => "not found" };
+      },
+    }),
+    (err) => err?.message === "E_MODEL_QUOTA" && err?.detail?.includes("1113"),
+  );
+  assert.deepEqual(codingPaths, ["https://open.bigmodel.cn/api/coding/paas/v4/chat/completions"]);
 });

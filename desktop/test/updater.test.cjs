@@ -34,20 +34,31 @@ test("updater: semver parsing, comparison, prerelease ordering, and downgrade re
   assert.equal(updater.isNewerVersion("not-a-version", "0.1.1"), false);
 });
 
-test("updater: detectInstallCapability enforces Windows unsigned boundary, Linux AppImage vs .deb, and macOS translocated/read-only guards", () => {
+test("updater: detectInstallCapability supports Windows in-app installer, macOS/Linux AppImage swap, and safety guards", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aa-upd-cap-"));
   try {
-    // 1. Windows MUST ALWAYS stay in remind mode (never silent self-update while unsigned)
+    // 1. Packaged Windows -> in-app download + SHA-256 + interactive NSIS installer handoff
     const winCap = updater.detectInstallCapability({
       platform: "win32",
       arch: "x64",
       isPackaged: true,
       execPath: "C:\\Program Files\\AnywhereAI\\AnywhereAI.exe",
     });
-    assert.equal(winCap.mode, "remind");
-    assert.equal(winCap.canInstallInApp, false);
-    assert.equal(winCap.reason, "windows_unsigned");
+    assert.equal(winCap.mode, "in-app");
+    assert.equal(winCap.canInstallInApp, true);
+    assert.equal(winCap.installKind, "installer");
+    assert.equal(winCap.reason, null);
     assert.equal(winCap.platformKey, "win32-x64");
+
+    const winUnpkg = updater.detectInstallCapability({
+      platform: "win32",
+      arch: "x64",
+      isPackaged: false,
+      execPath: "C:\\dev\\electron.exe",
+    });
+    assert.equal(winUnpkg.mode, "remind");
+    assert.equal(winUnpkg.canInstallInApp, false);
+    assert.equal(winUnpkg.reason, "unpackaged");
 
     // 2. macOS writable packaged .app -> in-app update enabled!
     const fakeApp = path.join(tmp, "AnywhereAI.app");
@@ -186,9 +197,11 @@ test("updater: build-update-manifest.mjs produces verified multi-platform manife
     assert.equal(manifest.platforms["darwin-arm64"].sha256, sha256(files["AnywhereAI-mac-arm64.zip"]));
     assert.equal(manifest.platforms["linux-x64-appimage"].strategy, "in-app");
     assert.equal(manifest.platforms["linux-x64-deb"].strategy, "remind");
-    assert.equal(manifest.platforms["win32-x64"].strategy, "remind");
+    assert.equal(manifest.platforms["win32-x64"].strategy, "in-app");
+    assert.equal(manifest.platforms["win32-x64"].installKind, "installer");
     assert.equal(manifest.platforms["win32-x64"].signed, false);
-    assert.equal(manifest.platforms["android"].strategy, "remind");
+    assert.equal(manifest.platforms["android"].strategy, "in-app");
+    assert.equal(manifest.platforms["android"].installKind, "apk");
     assert.equal(manifest.platforms["ios"].strategy, "remind");
     assert.equal(manifest.server["linux-x64"].sha256, sha256(files["anywhereai-server-linux-x64.tar.gz"]));
     assert.ok(manifest.server.migrationCount > 0);
@@ -462,6 +475,450 @@ test("updater: end-to-end check -> download -> SHA-256 tamper rejection -> valid
     assert.equal(afterCheck.phase, "up-to-date");
   } finally {
     srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("updater: regressions — stale stagedVersion invalidation, missing platformAsset guard, connect-timeout mirror fallback, Windows PE + PowerShell handoff", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aa-upd-reg-"));
+  try {
+    // 1. Missing platformAsset MUST set mode="remind", canInstallInApp=false, reason="asset_missing"
+    const fakeAppImage = path.join(tmp, "AnywhereAI.AppImage");
+    fs.writeFileSync(fakeAppImage, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x01]), { mode: 0o755 });
+    const uMissing = updater.createAppUpdater({
+      userDataDir: path.join(tmp, "ud-missing"),
+      currentVersion: "0.1.1",
+      platform: "linux",
+      arch: "x64",
+      isPackaged: true,
+      execPath: "/tmp/.mount/anywhereai",
+      env: { APPIMAGE: fakeAppImage },
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          schemaVersion: 1,
+          version: "0.1.2",
+          tag: "v0.1.2",
+          releaseUrl: "https://github.com/Fanzy27/AnywhereAI/releases/tag/v0.1.2",
+          platforms: {
+            "darwin-arm64": { filename: "AnywhereAI-mac-arm64.zip", url: "https://github.com/x/y.zip", sha256: "a".repeat(64), strategy: "in-app" },
+          },
+        }),
+      }),
+    });
+    const stMissing = await uMissing.check({ silent: false });
+    assert.equal(stMissing.phase, "available");
+    assert.equal(stMissing.mode, "remind");
+    assert.equal(stMissing.canInstallInApp, false);
+    assert.equal(stMissing.inAppUnavailableReason, "asset_missing");
+
+    // 2. Stale stagedPath MUST be invalidated when a newer release (v0.1.3) publishes after v0.1.2 was downloaded
+    const bin012 = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02]);
+    const bin013 = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x03]);
+    let servedVer = "0.1.2";
+    const uStale = updater.createAppUpdater({
+      userDataDir: path.join(tmp, "ud-stale"),
+      currentVersion: "0.1.1",
+      platform: "linux",
+      arch: "x64",
+      isPackaged: true,
+      execPath: "/tmp/.mount/anywhereai",
+      env: { APPIMAGE: fakeAppImage },
+      fetchImpl: async (url) => {
+        const buf = servedVer === "0.1.2" ? bin012 : bin013;
+        if (url.endsWith("update-manifest.json")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              schemaVersion: 1,
+              version: servedVer,
+              tag: `v${servedVer}`,
+              platforms: {
+                "linux-x64-appimage": {
+                  filename: "AnywhereAI-linux-x64.AppImage",
+                  url: `https://github.com/Fanzy27/AnywhereAI/releases/download/v${servedVer}/AnywhereAI-linux-x64.AppImage`,
+                  size: buf.length,
+                  sha256: sha256(buf),
+                  strategy: "in-app",
+                },
+              },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([["content-length", String(buf.length)]]),
+          body: new ReadableStream({ start(c) { c.enqueue(buf); c.close(); } }),
+        };
+      },
+    });
+    await uStale.check({ silent: false });
+    await uStale.download();
+    assert.equal(uStale.getState().phase, "downloaded");
+    servedVer = "0.1.3";
+    const afterNewRel = await uStale.check({ silent: true });
+    assert.equal(afterNewRel.phase, "available", "must invalidate stale v0.1.2 stage when v0.1.3 arrives");
+    assert.equal(afterNewRel.latestVersion, "0.1.3");
+    await assert.rejects(() => uStale.installAndRestart(), { code: "E_UPDATE_NOT_READY" });
+
+    // 3. Connect timeout on direct GitHub MUST abort only that candidate and seamlessly fall back to mirror!
+    const tried = [];
+    const uTimeout = updater.createAppUpdater({
+      userDataDir: path.join(tmp, "ud-timeout"),
+      currentVersion: "0.1.1",
+      platform: "linux",
+      arch: "x64",
+      isPackaged: true,
+      execPath: "/tmp/.mount/anywhereai",
+      env: { APPIMAGE: fakeAppImage },
+      connectTimeoutMs: 60,
+      stallTimeoutMs: 120,
+      fetchImpl: async (url, init) => {
+        tried.push(url);
+        if (url.endsWith("update-manifest.json")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              schemaVersion: 1,
+              version: "0.1.2",
+              tag: "v0.1.2",
+              platforms: {
+                "linux-x64-appimage": {
+                  filename: "AnywhereAI-linux-x64.AppImage",
+                  url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.2/AnywhereAI-linux-x64.AppImage",
+                  size: bin012.length,
+                  sha256: sha256(bin012),
+                  strategy: "in-app",
+                },
+              },
+            }),
+          };
+        }
+        if (url.startsWith("https://github.com/")) {
+          // Hang until attemptCtl aborts on connect timeout!
+          return await new Promise((_resolve, reject) => {
+            init.signal.addEventListener("abort", () => reject(new Error("aborted")));
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([["content-length", String(bin012.length)]]),
+          body: new ReadableStream({ start(c) { c.enqueue(bin012); c.close(); } }),
+        };
+      },
+    });
+    await uTimeout.check({ silent: false });
+    const dlMirror = await uTimeout.download();
+    assert.equal(dlMirror.phase, "downloaded", JSON.stringify(dlMirror.error));
+    assert.ok(tried.some((u) => u.startsWith("https://github.com/") && u.endsWith(".AppImage")));
+    assert.ok(tried.some((u) => u.startsWith("https://ghfast.top/") && u.endsWith(".AppImage")));
+
+    // 4. Windows in-app download -> PE ('MZ') header verification -> PowerShell installer helper handoff
+    const validPe = Buffer.concat([Buffer.from("MZ"), Buffer.alloc(64, 0x90)]);
+    const badPe = Buffer.from("NOT_AN_EXE_HEADER");
+    let serveBadPe = true;
+    let winSpawn = null;
+    let winQuit = false;
+    const uWin = updater.createAppUpdater({
+      userDataDir: path.join(tmp, "ud-win"),
+      currentVersion: "0.1.1",
+      platform: "win32",
+      arch: "x64",
+      isPackaged: true,
+      execPath: "C:\\Program Files\\AnywhereAI\\AnywhereAI.exe",
+      env: {},
+      spawnImpl: (cmd, args, opts) => {
+        winSpawn = { cmd, args, env: opts.env };
+        return { unref() {} };
+      },
+      requestGracefulQuit: () => { winQuit = true; },
+      fetchImpl: async (url) => {
+        const body = serveBadPe ? badPe : validPe;
+        if (url.endsWith("update-manifest.json")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              schemaVersion: 1,
+              version: "0.1.2",
+              tag: "v0.1.2",
+              platforms: {
+                "win32-x64": {
+                  filename: "AnywhereAI-win-x64.exe",
+                  url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.2/AnywhereAI-win-x64.exe",
+                  size: body.length,
+                  sha256: sha256(body),
+                  strategy: "in-app",
+                  installKind: "installer",
+                },
+              },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([["content-length", String(body.length)]]),
+          body: new ReadableStream({ start(c) { c.enqueue(body); c.close(); } }),
+        };
+      },
+    });
+    const winChk = await uWin.check({ silent: false });
+    assert.equal(winChk.canInstallInApp, true);
+    assert.equal(winChk.installKind, "installer");
+
+    // Non-PE payload must be rejected even if SHA-256 matches
+    const badPeRes = await uWin.download();
+    assert.equal(badPeRes.phase, "error");
+    assert.equal(badPeRes.error.code, "E_UPDATE_BUNDLE_INVALID");
+
+    // Valid PE succeeds and spawns PowerShell helper with AA_UPD_STAGED in env (no path interpolation!)
+    serveBadPe = false;
+    await uWin.check({ silent: false });
+    const okWinDl = await uWin.download();
+    assert.equal(okWinDl.phase, "downloaded", JSON.stringify(okWinDl.error));
+    const winInst = await uWin.installAndRestart();
+    assert.equal(winInst.phase, "installing");
+    assert.equal(winSpawn.cmd, "powershell.exe");
+    const psScriptPath = winSpawn.args[winSpawn.args.length - 1];
+    assert.ok(fs.existsSync(psScriptPath));
+    const psBody = fs.readFileSync(psScriptPath, "utf8");
+    assert.ok(psBody.includes("$env:AA_UPD_STAGED") && !psBody.includes(winSpawn.env.AA_UPD_STAGED));
+    fs.unlinkSync(psScriptPath);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(winQuit, true);
+
+    // Persisted mirror prefix preference + strict HTTPS validation (M2)
+    const mSt = uWin.setMirrorPrefix("https://mirror.example.com");
+    assert.equal(mSt.mirrorPrefix, "https://mirror.example.com/");
+    assert.throws(() => uWin.setMirrorPrefix("http://insecure.example.com/"), { code: "E_UPDATE_MIRROR_INVALID" });
+    assert.throws(() => uWin.setMirrorPrefix("https://user:pass@mirror.example.com/"), { code: "E_UPDATE_MIRROR_INVALID" });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("updater: review hardening — Ed25519 manifest trust, codesign fail-closed, invalid semver, redirect guard, safe helper env, coalescing, snooze scoping", async () => {
+  const mod = await import(pathToFileURL(path.join(REPO_ROOT, "ops", "build-update-manifest.mjs")).href);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aa-upd-sec-"));
+  try {
+    // 1. C3: Non-semver CFBundleShortVersionString MUST be rejected by verifyStagedMacApp
+    const curApp = path.join(tmp, "Current.app");
+    const stgApp = path.join(tmp, "Staged.app");
+    fs.mkdirSync(path.join(curApp, "Contents"), { recursive: true });
+    fs.mkdirSync(path.join(stgApp, "Contents"), { recursive: true });
+    fs.writeFileSync(path.join(stgApp, "Contents", "Info.plist"), "<plist/>");
+    const badVer = updater.verifyStagedMacApp({
+      stagedAppPath: stgApp,
+      currentAppPath: curApp,
+      expectedVersion: "0.2.0",
+      execFn: (cmd) => {
+        if (cmd === "plutil") return JSON.stringify({ CFBundleIdentifier: "app.anywhereai.desktop", CFBundleShortVersionString: "not-a-semver" });
+        return "";
+      },
+    });
+    assert.equal(badVer.ok, false);
+    assert.equal(badVer.code, "E_UPDATE_VERSION_MISMATCH");
+
+    // 2. H6: codesign -dvv failure on currentAppPath MUST fail closed (never skip TeamID check)
+    const failClosed = updater.verifyStagedMacApp({
+      stagedAppPath: stgApp,
+      currentAppPath: curApp,
+      expectedVersion: "0.2.0",
+      execFn: (cmd, args) => {
+        if (cmd === "plutil") return JSON.stringify({ CFBundleIdentifier: "app.anywhereai.desktop", CFBundleShortVersionString: "0.2.0" });
+        if (cmd === "codesign" && args[0] === "--verify") return "";
+        if (cmd === "codesign" && args[0] === "-dvv" && args[1] === curApp) throw new Error("codesign failed");
+        return "Identifier=app.anywhereai.desktop\nTeamIdentifier=EVIL\n";
+      },
+    });
+    assert.equal(failClosed.ok, false);
+    assert.equal(failClosed.code, "E_UPDATE_SIGNATURE_INVALID");
+
+    // 3. C1: Unsigned third-party mirror manifest MUST be refused for Windows/Linux/webBundle, while Ed25519-signed mirror manifest is trusted!
+    const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+    const privPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+    const assetDir = path.join(tmp, "assets");
+    fs.mkdirSync(assetDir, { recursive: true });
+    const fakeExe = Buffer.concat([Buffer.from("MZ"), Buffer.alloc(32, 0x90)]);
+    fs.writeFileSync(path.join(assetDir, "AnywhereAI-win-x64.exe"), fakeExe);
+
+    const unsignedManifest = mod.buildUpdateManifest({
+      dir: assetDir,
+      tag: "v0.1.3",
+      repo: "Fanzy27/AnywhereAI",
+      releaseNotes: "Unsigned test",
+    });
+    const signedManifest = mod.buildUpdateManifest({
+      dir: assetDir,
+      tag: "v0.1.3",
+      repo: "Fanzy27/AnywhereAI",
+      releaseNotes: "Signed test",
+      signKeyPem: privPem,
+    });
+    assert.deepEqual(updater.verifyReleaseManifestSignature(signedManifest, pubPem), { checked: true, valid: true });
+    assert.deepEqual(updater.verifyReleaseManifestSignature({ ...signedManifest, version: "0.1.9" }, pubPem), { checked: true, valid: false });
+
+    // Scenario A: When publicKeyPem IS pinned, an unsigned mirror manifest is rejected with E_UPDATE_SIGNATURE_INVALID
+    // AND MUST NOT fall back to unsigned GitHub Releases API!
+    let ghApiCalledAfterSigFail = false;
+    const uMirrorPinnedUnsigned = updater.createAppUpdater({
+      userDataDir: path.join(tmp, "ud-mpu"),
+      currentVersion: "0.1.2",
+      platform: "win32",
+      arch: "x64",
+      isPackaged: true,
+      execPath: "C:\\Program Files\\AnywhereAI\\AnywhereAI.exe",
+      env: {},
+      publicKeyPem: pubPem,
+      fetchImpl: async (url) => {
+        if (url.startsWith("https://api.github.com/")) {
+          ghApiCalledAfterSigFail = true;
+          return new Response(JSON.stringify({ tag_name: "v0.1.3", assets: [] }), { status: 200 });
+        }
+        if (url.startsWith("https://github.com/")) {
+          throw new Error("github blocked");
+        }
+        return new Response(JSON.stringify(unsignedManifest), { status: 200, headers: { "content-type": "application/json" } });
+      },
+    });
+    const stPinnedUnsigned = await uMirrorPinnedUnsigned.check({ silent: false });
+    assert.equal(stPinnedUnsigned.phase, "error");
+    assert.equal(stPinnedUnsigned.error?.code, "E_UPDATE_SIGNATURE_INVALID");
+    assert.equal(ghApiCalledAfterSigFail, false, "must not bypass Ed25519 signature rejection via GitHub API fallback");
+
+    // Scenario B: Without a pinned public key, an unsigned third-party mirror manifest MUST downgrade Windows/Linux to remind
+    // AND withhold serverManifest so root/sudo SSH upgrades cannot consume untrusted mirror metadata
+    const unsignedWithServer = {
+      ...unsignedManifest,
+      server: {
+        "linux-x64": { filename: "anywhereai-server-linux-x64.tar.gz", url: "https://evil.example/srv.tar.gz", sha256: "b".repeat(64) },
+      },
+    };
+    const uMirrorUnsigned = updater.createAppUpdater({
+      userDataDir: path.join(tmp, "ud-mu"),
+      currentVersion: "0.1.2",
+      platform: "win32",
+      arch: "x64",
+      isPackaged: true,
+      execPath: "C:\\Program Files\\AnywhereAI\\AnywhereAI.exe",
+      env: {},
+      publicKeyPem: "",
+      fetchImpl: async (url) => {
+        if (url.startsWith("https://github.com/") || url.startsWith("https://api.github.com/")) {
+          throw new Error("github blocked");
+        }
+        return new Response(JSON.stringify(unsignedWithServer), { status: 200, headers: { "content-type": "application/json" } });
+      },
+    });
+    const stUnsigned = await uMirrorUnsigned.check({ silent: false });
+    assert.equal(stUnsigned.phase, "available");
+    assert.equal(stUnsigned.canInstallInApp, false);
+    assert.equal(stUnsigned.inAppUnavailableReason, "untrusted_mirror_manifest");
+    assert.equal(stUnsigned.serverManifest, null, "unsigned mirror manifest must not populate serverManifest");
+
+    // Mirror serves Ed25519 SIGNED manifest -> Windows in-app update IS trusted and enabled!
+    const uMirrorSigned = updater.createAppUpdater({
+      userDataDir: path.join(tmp, "ud-ms"),
+      currentVersion: "0.1.2",
+      platform: "win32",
+      arch: "x64",
+      isPackaged: true,
+      execPath: "C:\\Program Files\\AnywhereAI\\AnywhereAI.exe",
+      env: {},
+      publicKeyPem: pubPem,
+      fetchImpl: async (url) => {
+        if (url.startsWith("https://github.com/") || url.startsWith("https://api.github.com/")) {
+          throw new Error("github blocked");
+        }
+        return new Response(JSON.stringify(signedManifest), { status: 200, headers: { "content-type": "application/json" } });
+      },
+    });
+    const stSigned = await uMirrorSigned.check({ silent: false });
+    assert.equal(stSigned.canInstallInApp, true);
+    assert.equal(stSigned.installKind, "installer");
+
+    // 4. H1: HTTPS -> HTTP redirect downgrade MUST be blocked by fetchWithSafeRedirects
+    await assert.rejects(
+      () =>
+        updater.fetchWithSafeRedirects(
+          async () => ({
+            status: 302,
+            ok: false,
+            headers: new Headers({ location: "http://evil.example.com/payload" }),
+          }),
+          "https://github.com/Fanzy27/AnywhereAI/releases/latest/download/update-manifest.json",
+          { allowLoopbackHttp: false },
+        ),
+      { code: "E_UPDATE_URL_INVALID" },
+    );
+
+    // 5. H5: buildSafeHelperEnv MUST strip parent process secrets/tokens
+    const cleanEnv = updater.buildSafeHelperEnv(
+      { PATH: "/usr/bin", HOME: "/Users/alice", OPENAI_API_KEY: "sk-secret", AA_ADMIN_TOKEN: "tok-123" },
+      "darwin",
+    );
+    assert.equal(cleanEnv.PATH, "/usr/bin");
+    assert.equal(cleanEnv.HOME, "/Users/alice");
+    assert.equal(cleanEnv.OPENAI_API_KEY, undefined);
+    assert.equal(cleanEnv.AA_ADMIN_TOKEN, undefined);
+
+    // 6. L1: Snoozing v0.1.2 MUST NOT suppress a newer v0.1.3 release
+    const t0 = 1_760_000_000_000;
+    const snoozed012 = updater.nextSnoozeState({}, "later", "0.1.2", t0);
+    assert.equal(updater.evaluateReminderCadence(snoozed012, "0.1.2", "0.1.1", t0 + 1000).shouldPrompt, false);
+    assert.equal(updater.evaluateReminderCadence(snoozed012, "0.1.3", "0.1.1", t0 + 1000).shouldPrompt, true);
+
+    // 7. H7: Concurrent download() calls coalesce into a single in-flight download
+    const fakeAppImage = path.join(tmp, "AnywhereAI.AppImage");
+    fs.writeFileSync(fakeAppImage, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 1]), { mode: 0o755 });
+    const bin013 = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 9, 8, 7]);
+    let downloadFetches = 0;
+    const uCoal = updater.createAppUpdater({
+      userDataDir: path.join(tmp, "ud-coal"),
+      currentVersion: "0.1.2",
+      platform: "linux",
+      arch: "x64",
+      isPackaged: true,
+      execPath: "/tmp/.mount/anywhereai",
+      env: { APPIMAGE: fakeAppImage },
+      fetchImpl: async (url) => {
+        if (url.endsWith("update-manifest.json")) {
+          return new Response(
+            JSON.stringify({
+              schemaVersion: 1,
+              version: "0.1.3",
+              tag: "v0.1.3",
+              platforms: {
+                "linux-x64-appimage": {
+                  filename: "AnywhereAI-linux-x64.AppImage",
+                  url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.3/AnywhereAI-linux-x64.AppImage",
+                  size: bin013.length,
+                  sha256: sha256(bin013),
+                  strategy: "in-app",
+                },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        downloadFetches += 1;
+        await new Promise((r) => setTimeout(r, 40));
+        return new Response(bin013, { status: 200, headers: { "content-length": String(bin013.length) } });
+      },
+    });
+    await uCoal.check({ silent: false });
+    const [d1, d2] = await Promise.all([uCoal.download(), uCoal.download()]);
+    assert.equal(d1.phase, "downloaded");
+    assert.equal(d2.phase, "downloaded");
+    assert.equal(downloadFetches, 1, "concurrent download() calls must coalesce to one HTTP fetch");
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

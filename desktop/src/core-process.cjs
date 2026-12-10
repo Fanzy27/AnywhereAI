@@ -89,7 +89,15 @@ function createCoreProcess(deps) {
       if (!child) spawn()
       let r
       try {
-        r = await request('start', { root: opts.root, base: opts.base, adminToken: opts.adminToken, vault: opts.vault, port: opts.port || 0 })
+        r = await request('start', {
+          root: opts.root,
+          base: opts.base,
+          adminToken: opts.adminToken,
+          vault: opts.vault,
+          port: opts.port || 0,
+          ...(typeof opts.logFile === 'string' && opts.logFile ? { logFile: opts.logFile } : {}),
+          ...(typeof opts.logLevel === 'string' && opts.logLevel ? { logLevel: opts.logLevel } : {}),
+        })
       } catch (e) {
         const c = child
         stopping = true
@@ -123,6 +131,11 @@ function createCoreProcess(deps) {
       try { child?.kill() } catch { /* gone */ }
       child = undefined
       failAll(new Error('E_CORE_PROCESS_GONE'))
+    },
+    /** Update the utility-process Core logger level dynamically (best effort). */
+    setLogLevel(level) {
+      if (!child) return Promise.resolve({ ok: false })
+      return request('setLogLevel', { level }, 5_000).catch(() => ({ ok: false }))
     },
     pid: () => child?.pid,
     running: () => Boolean(child),

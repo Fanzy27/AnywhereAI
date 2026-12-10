@@ -25,6 +25,7 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(AnywhereSpeechPlugin.class);
         registerPlugin(AnywhereWidgetPlugin.class);
+        registerPlugin(AnywhereUpdaterPlugin.class);
         super.onCreate(savedInstanceState);
         // Remote inspection only in debug builds; release APKs keep the WebView closed to DevTools.
         boolean debuggable = (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;

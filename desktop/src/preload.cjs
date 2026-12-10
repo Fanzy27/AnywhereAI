@@ -282,6 +282,15 @@ contextBridge.exposeInMainWorld('aaUpdater', {
   } : {}),
   cancelDownload: () => call('aa:updater:cancel-download'),
   installAndRestart: () => call('aa:updater:install'),
+  setMirrorPrefix: (mirrorPrefix) => call('aa:updater:set-mirror', {
+    mirrorPrefix: typeof mirrorPrefix === 'string' ? mirrorPrefix.slice(0, 512) : '',
+  }),
+  applyWebHotUpdate: (opts) => call('aa:updater:web-apply', opts && typeof opts === 'object' ? {
+    ...(typeof opts.mirrorPrefix === 'string' ? { mirrorPrefix: opts.mirrorPrefix.slice(0, 512) } : {}),
+  } : {}),
+  cancelWebHotUpdate: () => call('aa:updater:web-cancel'),
+  confirmWebBundle: () => call('aa:updater:web-confirm'),
+  rollbackWebHotUpdate: () => call('aa:updater:web-rollback'),
   dismissReminder: (opts) => call('aa:updater:dismiss-reminder', opts && typeof opts === 'object' ? {
     action: opts.action === 'skip' ? 'skip' : 'later',
   } : { action: 'later' }),
@@ -295,4 +304,30 @@ contextBridge.exposeInMainWorld('aaUpdater', {
   upgradeServer: (input) => call('aa:updater:server-upgrade', input && typeof input === 'object' ? input : {}),
   cancelServerUpgrade: () => call('aa:updater:server-cancel'),
   onServerProgress: (cb) => sub('aa:updater:server-progress', cb),
+})
+
+// Desktop diagnostics & DevTools bridge (additive separate global so aaNative allow-list stays untouched; main-window origin only).
+contextBridge.exposeInMainWorld('aaDiagnostics', {
+  getInfo: () => call('aa:diagnostics:info'),
+  toggleDevTools: () => call('aa:diagnostics:toggle-devtools'),
+  openDevTools: () => call('aa:diagnostics:open-devtools'),
+  openLogDir: () => call('aa:diagnostics:open-log-dir'),
+  setVerbose: (verbose) => call('aa:diagnostics:set-verbose', { verbose: Boolean(verbose) }),
+  clearLogs: () => call('aa:diagnostics:clear-logs'),
+  getRecentLogs: (opts) => call('aa:diagnostics:recent-logs', opts && typeof opts === 'object' ? {
+    ...(typeof opts.maxLines === 'number' ? { maxLines: opts.maxLines } : {}),
+    ...(typeof opts.maxBytesPerChannel === 'number' ? { maxBytesPerChannel: opts.maxBytesPerChannel } : {}),
+  } : {}),
+  reportRendererError: (entry) => call('aa:diagnostics:report-error', entry && typeof entry === 'object' ? {
+    ...(typeof entry.kind === 'string' ? { kind: entry.kind.slice(0, 60) } : {}),
+    ...(typeof entry.level === 'string' ? { level: entry.level.slice(0, 16) } : {}),
+    ...(typeof entry.message === 'string' ? { message: entry.message.slice(0, 800) } : {}),
+    ...(typeof entry.route === 'string' ? { route: entry.route.slice(0, 200) } : {}),
+    ...(typeof entry.source === 'string' ? { source: entry.source.slice(0, 300) } : {}),
+    ...(typeof entry.code === 'string' ? { code: entry.code.slice(0, 100) } : {}),
+    ...(typeof entry.status === 'number' ? { status: entry.status } : {}),
+    ...(typeof entry.method === 'string' ? { method: entry.method.slice(0, 16) } : {}),
+    ...(typeof entry.path === 'string' ? { path: entry.path.slice(0, 240) } : {}),
+    ...(typeof entry.stack === 'string' ? { stack: entry.stack.slice(0, 1200) } : {}),
+  } : {}),
 })

@@ -36,7 +36,9 @@ function sanitizeConfiguredAgentsInPlace(list) {
  *           getWindow: () => import('electron').BrowserWindow | null, isAppUrl: (url: string) => boolean, dshInstallDir?: string }} deps
  */
 function registerDeviceIpc(deps) {
-  const { app, ipcMain, dialog, shell, getWindow, isAppUrl } = deps
+  const { app, ipcMain, dialog, shell, getWindow, isAppUrl, diagnostics } = deps
+  const nodeLogger = diagnostics?.createNodeLogger ? diagnostics.createNodeLogger('node') : undefined
+  const dshLogger = diagnostics?.createNodeLogger ? diagnostics.createNodeLogger('dsh') : undefined
   const safeConfiguredAgents = typeof deps.setup?.configuredAgents === 'function'
     ? () => sanitizeConfiguredAgentsInPlace(deps.setup.configuredAgents())
     : undefined
@@ -48,9 +50,11 @@ function registerDeviceIpc(deps) {
         return mod.createDeviceManager({
           userDataDir: app.getPath('userData'), programDir: path.dirname(app.getAppPath()), appVersion: app.getVersion(), platform: process.platform,
           homeDir: app.getPath('home'),
-          env: deps.setup?.managerEnv ?? process.env, credentialStore: deps.setup?.credentials, configuredAgents: safeConfiguredAgents, ...(deps.setup?.botHost ? { botHost: deps.setup.botHost } : {}), ...(deps.setup?.onMcpSync ? { onMcpSync: deps.setup.onMcpSync } : {}), ...(deps.setup?.capabilities ? { capabilities: deps.setup.capabilities } : {}), discovery: () => deps.setup?.discoveryConfig?.(), ...(deps.setup?.nodeMeta ? { nodeMeta: deps.setup.nodeMeta } : {}), vaultSync: deps.setup?.vaultSync, dsh: dshOptions({ dshInstallDir: deps.dshInstallDir || process.env.AA_DSH_INSTALL }),
+          ...(nodeLogger ? { log: nodeLogger } : {}),
+          env: deps.setup?.managerEnv ?? process.env, credentialStore: deps.setup?.credentials, configuredAgents: safeConfiguredAgents, ...(deps.setup?.botHost ? { botHost: deps.setup.botHost } : {}), ...(deps.setup?.onMcpSync ? { onMcpSync: deps.setup.onMcpSync } : {}), ...(deps.setup?.capabilities ? { capabilities: deps.setup.capabilities } : {}), discovery: () => deps.setup?.discoveryConfig?.(), ...(deps.setup?.nodeMeta ? { nodeMeta: deps.setup.nodeMeta } : {}), vaultSync: deps.setup?.vaultSync, dsh: dshOptions({ dshInstallDir: deps.dshInstallDir || process.env.AA_DSH_INSTALL, ...(dshLogger ? { log: dshLogger } : {}) }),
         })
       })().catch((err) => {
+        diagnostics?.log?.('node', 'error', 'device_manager.init_failed', { error: err })
         managerPromise = undefined
         throw err
       })
