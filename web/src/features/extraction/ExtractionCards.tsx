@@ -7,7 +7,7 @@
  */
 import { Component, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ErrorInfo, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import { MarkdownDelegateProvider } from '@deepseek-ai/dsh-client-ui-primitives'
-import { CheckSquare, Clock, ExternalLink, FileCode2, FileText, Folder, Globe, Image as ImageIcon, Loader2, Lock, MessageSquare, Pencil, Quote, RefreshCw } from 'lucide-react'
+import { AlertTriangle, BellRing, BookmarkCheck, BookmarkPlus, CheckSquare, Clock, ExternalLink, FileCode2, FileText, Folder, Globe, Image as ImageIcon, Loader2, Lock, MessageSquare, PauseCircle, Pencil, Quote, RefreshCw, Square, XCircle } from 'lucide-react'
 import { ChevronDown } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -15,12 +15,13 @@ import { relTime } from '../../lib/format'
 import { openExternal } from '../../lib/native'
 import { AutoGrowTextarea, BotAvatar, Button, Card, Check_, SelectField, Skeleton, cx, isQuietCatAgent } from '../../ui'
 import {
-  acceptanceTurnStateOf, canAutoAccept, candidateCardsOf, confidenceTier, decideAcceptance, decideCandidate, decideProposal, decideSessionConfirmation,
-  diffRows, docPatchPayloadOf, errorCodeOf, failedTaskCandidatesOf, getCandidate, isAcceptanceActiveForUser, isAcceptanceWaitingAgent, proposalTargetView, retryCandidate, sideEffectTone, shortId, taskCandidatesOf, taskPayloadOf, todoPayloadOf,
+  acceptanceTurnStateOf, canAutoAccept, candidateCardsOf, clearAcceptanceAcrossSurfaces, confidenceTier, decideAcceptance, decideCandidate, decideProposal, decideSessionConfirmation,
+  diffRows, docPatchPayloadOf, errorCodeOf, failedTaskCandidatesOf, getCandidate, isAcceptanceActiveForUser, isAcceptanceWaitingAgent, proposalTargetView, retryAcceptance, retryCandidate, sideEffectTone, shortId, syncAcceptanceFileToDoc, taskCandidatesOf, taskPayloadOf, todoPayloadOf, useExtractionInbox,
   visibleDedupeHits,
   type Acceptance, type AcceptanceDocLink, type AcceptanceFileLink, type AcceptanceImage, type Candidate, type CandidateDetail, type CandidateDiff, type ExtractionInboxData,
   type Proposal, type ProposalDecisionBody, type SessionConfirmation,
 } from '../../lib/api/extraction'
+import { stopSessionHuman } from '../../lib/api/sessionLease'
 import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
 import { docBackend } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
@@ -32,9 +33,20 @@ import { permissionEngineOf, permissionView } from '../chat/permissionLabel'
 import { FileTypeIcon } from '../inspector/fileIcons'
 import { baseName } from '../inspector/model'
 import { openFileKey } from '../inspector/useInspector'
-import { fetchDeviceImageBlobUrl } from '../inspector/viewers/fileLoader'
+import { fetchDeviceImageBlobUrl, fetchSessionFileBytes } from '../inspector/viewers/fileLoader'
+import { openDocQuickPreview } from '../docs/docQuickPreview'
+import {
+  buildSyncToDocsBody,
+  buildSyncToDocsTarget,
+  classifyAcceptanceLiveness,
+  formatElapsedCompact,
+  partitionAcceptanceDocs,
+} from './acceptanceCollabModel'
+import { DiffSnapshotBlock } from './DiffSnapshotBlock'
+import { CancelTicketModal } from './CancelTicketModal'
+import { requestOpenSessionDiff } from '../chat/sessionLeaseModel'
 import { docSync } from '../live/docSync'
-import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from '../live/useLive'
+import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions, useLiveTasks } from '../live/useLive'
 import { errText, formatBytes } from '../live/errors'
 import { ModelEffortPicker, type ModelEffortValue } from '../ModelEffortPicker'
 import { Rich } from '../orca-chat/OrcaRichText'
@@ -1634,11 +1646,38 @@ export function AcceptanceMarkdown({
   )
 }
 
+const SYNCED_DOCS_STORAGE_KEY = 'aa.acc.syncedDocs.v1'
+export function readSyncedDocsMap(): Record<string, string> {
+  try {
+    if (typeof localStorage === 'undefined') return {}
+    const raw = localStorage.getItem(SYNCED_DOCS_STORAGE_KEY)
+    const parsed = raw ? (JSON.parse(raw) as unknown) : null
+    if (!parsed || typeof parsed !== 'object') return {}
+    const out: Record<string, string> = {}
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string' && v) out[k] = v
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+export function writeSyncedDocEntry(key: string, docPath: string): void {
+  try {
+    if (typeof localStorage === 'undefined') return
+    const map = readSyncedDocsMap()
+    map[key] = docPath
+    const entries = Object.entries(map).slice(-200)
+    localStorage.setItem(SYNCED_DOCS_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)))
+  } catch { /* ignore */ }
+}
+
 export function AcceptanceCard({
   acceptance,
   onChanged,
   onOpenProject,
   onOpenSession,
+  onOpenSessionDiff,
   onOpenDoc,
   onPreviewDoc,
   onOpenFile,
@@ -1653,6 +1692,7 @@ export function AcceptanceCard({
   onChanged: () => Promise<void>
   onOpenProject?: (projectId: string) => void
   onOpenSession?: (sessionId: string) => void
+  onOpenSessionDiff?: (sessionId: string, filePath?: string) => void
   onOpenDoc?: (docPath: string) => void
   onPreviewDoc?: (doc: AcceptanceDocLink) => void
   onOpenFile?: (file: AcceptanceFileLink) => void
@@ -1669,23 +1709,30 @@ export function AcceptanceCard({
   const headerRef = useRef<HTMLElement>(null)
   const liveProjects = useLiveProjects({ status: 'active', includeStats: false })
   const liveDevices = useLiveDevices()
+  const liveTasks = useLiveTasks()
+  const liveExtInbox = useExtractionInbox()
   const deviceById = useMemo(() => new Map(liveDevices.data.map((d) => [d.id, d])), [liveDevices.data])
   const isBlocker = acceptance.cardKind === 'blocker'
   const [expanded, setExpanded] = useState(false)
   const [contextExpanded, setContextExpanded] = useState(false)
-  const [linksOpen, setLinksOpen] = useState(true)
+  const [linksOpen, setLinksOpen] = useState(false)
   const [rejecting, setRejecting] = useState(false)
+  const [cancelModalOpen, setCancelModalOpen] = useState(false)
   const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null)
   const [note, setNote] = useState('')
-  const [busy, setBusy] = useState<'accept' | 'reject' | 'reply' | null>(null)
+  const [busy, setBusy] = useState<'accept' | 'reject' | 'reply' | 'retry' | 'nudge' | 'stop' | null>(null)
   const busyRef = useRef(false)
   const [error, setError] = useState<string | null>(null)
+  const [syncedDocs, setSyncedDocs] = useState<Record<string, string>>(() => readSyncedDocsMap())
+  const [syncingKey, setSyncingKey] = useState<string | null>(null)
+  const [nowTick, setNowTick] = useState(() => Date.now())
 
   const linkedProject = useMemo(
     () => (acceptance.projectId ? liveProjects.data.find((p) => p.id === acceptance.projectId) : undefined),
     [liveProjects.data, acceptance.projectId],
   )
   const projectName = acceptance.projectName ?? linkedProject?.name
+  const projectSlug = acceptance.projectSlug ?? linkedProject?.slug
   const ownerLabel = acceptance.ownerName ?? 'Anywhere'
   const cardTitle = acceptance.title?.trim()
     || (isBlocker
@@ -1717,14 +1764,41 @@ export function AcceptanceCard({
   const accCreatedRel = safeRelTime(acceptance.createdAt, lang)
   const latestReply = replies.length > 0 ? replies[replies.length - 1] : undefined
   const turnState = acceptanceTurnStateOf(acceptance)
-  const isWaitingAgent = turnState === 'waiting_agent'
+  const isWaitingAgent = turnState === 'waiting_agent' || turnState === 'reworking'
   const isStaleNoReply = turnState === 'stale_no_reply'
-  const hasNewAgentReply = !isWaitingAgent && !isStaleNoReply && latestReply?.by === 'agent'
+  const hasNewAgentReply = !isWaitingAgent && !isStaleNoReply && turnState !== 'drafting' && latestReply?.by === 'agent'
 
-  // Combine explicit linked docs (+ project doc as a fallback when no explicit docs were attached)
-  const htmlDocs = useMemo(
-    () => (acceptance.docs ?? []).filter((d) => isHtmlDocPath(d.path)),
-    [acceptance.docs],
+  const fallbackTaskPaused = useMemo(() => {
+    if (acceptance.pausedByHuman || acceptance.taskState === 'paused_by_human') return true
+    if (!acceptance.taskId) return false
+    const inProgHit = liveExtInbox.data.inProgressTasks?.find((tk) => tk.id === acceptance.taskId)
+    if (inProgHit?.state === 'paused_by_human') return true
+    const liveTaskHit = liveTasks.data.find((tk) => tk.id === acceptance.taskId)
+    return liveTaskHit?.state === 'paused_by_human'
+  }, [acceptance.pausedByHuman, acceptance.taskState, acceptance.taskId, liveExtInbox.data.inProgressTasks, liveTasks.data])
+
+  const liveness = useMemo(
+    () => classifyAcceptanceLiveness(
+      fallbackTaskPaused ? { ...acceptance, pausedByHuman: true, taskState: 'paused_by_human' } : acceptance,
+      nowTick,
+    ),
+    [acceptance, fallbackTaskPaused, nowTick],
+  )
+
+  useEffect(() => {
+    if (liveness.kind !== 'reworking' && liveness.kind !== 'drafting') return
+    const id = window.setInterval(() => setNowTick(Date.now()), 5_000)
+    return () => window.clearInterval(id)
+  }, [liveness.kind])
+
+  // Partition docs: promote Bot-selected Markdown deliverable docs out of the top drawer into primary Deliverables strip!
+  const { htmlDocs, deliverableMarkdownDocs, contextDocs: docLinks } = useMemo(
+    () => partitionAcceptanceDocs(acceptance.docs, {
+      projectDocPath: acceptance.projectDocPath ?? linkedProject?.docPath ?? undefined,
+      projectSlug,
+      projectName,
+    }),
+    [acceptance.docs, acceptance.projectDocPath, linkedProject?.docPath, projectSlug, projectName],
   )
   const orderedFiles = useMemo(
     () => (mobileNewestFirst ? orderAttachmentsNewestFirst(linkedFiles) : linkedFiles),
@@ -1733,6 +1807,10 @@ export function AcceptanceCard({
   const orderedHtmlDocs = useMemo(
     () => (mobileNewestFirst ? orderAttachmentsNewestFirst(htmlDocs) : htmlDocs),
     [mobileNewestFirst, htmlDocs],
+  )
+  const orderedDeliverableDocs = useMemo(
+    () => (mobileNewestFirst ? orderAttachmentsNewestFirst(deliverableMarkdownDocs) : deliverableMarkdownDocs),
+    [mobileNewestFirst, deliverableMarkdownDocs],
   )
   const orderedUrls = useMemo(
     () => (mobileNewestFirst ? orderAttachmentsNewestFirst(linkedUrls) : linkedUrls),
@@ -1746,14 +1824,6 @@ export function AcceptanceCard({
     () => (mobileNewestFirst ? orderAcceptanceRepliesForMobile(replies) : replies),
     [mobileNewestFirst, replies],
   )
-  const docLinks = useMemo(() => {
-    const list = [...(acceptance.docs ?? [])]
-    const fallbackDoc = acceptance.projectDocPath ?? linkedProject?.docPath ?? undefined
-    if (list.length === 0 && fallbackDoc) {
-      list.push({ path: fallbackDoc, ...(projectName ? { title: projectName } : {}) })
-    }
-    return list
-  }, [acceptance.docs, acceptance.projectDocPath, linkedProject?.docPath, projectName])
 
   const contextLinkCount =
     (acceptance.projectId && onOpenProject ? 1 : 0)
@@ -1833,8 +1903,165 @@ export function AcceptanceCard({
     } catch (e) { setError(errorCodeOf(e)) } finally { busyRef.current = false; setBusy(null) }
   }
 
-  const hasAttachments = orderedFiles.length > 0 || orderedHtmlDocs.length > 0 || orderedUrls.length > 0 || orderedImages.length > 0
+  const handleFallbackResummarize = async (): Promise<void> => {
+    if (busy || busyRef.current) return
+    busyRef.current = true
+    setBusy('reply')
+    setError(null)
+    try {
+      await decideAcceptance(acceptance.id, {
+        action: 'reply',
+        note: lang === 'zh' ? '请重新整理本次交付摘要与产物说明。' : 'Please re-curate the delivery summary and deliverable notes.',
+      })
+      toast(t('inbox.extract.acceptance.replySent', { owner: ownerLabel }), { tone: 'ok', groupKey: 'inbox:acceptance:reply' })
+      await onChanged()
+    } catch (e) {
+      const code = errorCodeOf(e)
+      setError(code)
+      toast(t('inbox.extract.acceptance.error', { error: errText(t, code) }), { tone: 'danger' })
+    } finally {
+      busyRef.current = false
+      setBusy(null)
+    }
+  }
+
+  const handleRetryRework = async (): Promise<void> => {
+    if (busy || busyRef.current) return
+    busyRef.current = true
+    setBusy('retry'); setError(null)
+    try {
+      const res = await retryAcceptance(acceptance.id)
+      if (!res.ok) {
+        setError('E_INTERNAL')
+        return
+      }
+      toast(t('inbox.extract.acceptance.retrySent'), { tone: 'ok' })
+      await onChanged()
+    } catch (e) {
+      setError(errorCodeOf(e))
+    } finally {
+      busyRef.current = false
+      setBusy(null)
+    }
+  }
+
+  const handleNudgeRework = async (): Promise<void> => {
+    if (busy || busyRef.current) return
+    busyRef.current = true
+    setBusy('nudge'); setError(null)
+    try {
+      await decideAcceptance(acceptance.id, {
+        action: 'reply',
+        note: lang === 'zh' ? '请检查当前返工执行进度并回复最新状态。' : 'Please check current rework execution progress and report status.',
+      })
+      toast(t('inbox.extract.acceptance.nudgeSent', { owner: ownerLabel }), { tone: 'ok' })
+      await onChanged()
+    } catch (e) {
+      setError(errorCodeOf(e))
+    } finally {
+      busyRef.current = false
+      setBusy(null)
+    }
+  }
+
+  const handleStopStalledSession = async (): Promise<void> => {
+    if (!acceptance.sessionId || busy || busyRef.current) return
+    busyRef.current = true
+    setBusy('stop'); setError(null)
+    try {
+      await stopSessionHuman(acceptance.sessionId, { dropQueue: false })
+      toast(t('wb.humanStop.toast'), { tone: 'ok' })
+      await onChanged()
+    } catch (e) {
+      setError(errorCodeOf(e))
+    } finally {
+      busyRef.current = false
+      setBusy(null)
+    }
+  }
+
+  const handleSyncFileToDocs = async (f: AcceptanceFileLink, fileIndex: number, fileKey: string): Promise<void> => {
+    const syncKey = `${acceptance.id}::${fileKey}`
+    if (syncingKey) return
+    const target = buildSyncToDocsTarget(f, {
+      projectSlug,
+      projectDocPath: acceptance.projectDocPath ?? linkedProject?.docPath ?? undefined,
+    })
+    setSyncingKey(syncKey)
+    try {
+      let savedDocPath: string | undefined
+      try {
+        const res = await syncAcceptanceFileToDoc(acceptance.id, {
+          fileIndex,
+          ...(f.path ? { path: f.path } : {}),
+          ...(f.deviceId ? { deviceId: f.deviceId } : {}),
+          targetPath: target.docPath,
+        })
+        if (res.ok && res.docPath) savedDocPath = res.docPath
+      } catch (e) {
+        const code = errorCodeOf(e)
+        // Graceful fallback for older hubs without `/sync-doc`: read file bytes & commit snapshot copy directly.
+        if (f.deviceId && f.path && (code === 'E_NOT_FOUND' || code === 'E_UNSUPPORTED_METHOD' || (isApiError(e) && (e.status === 404 || e.status === 405 || e.status === 501)))) {
+          const raw = await fetchSessionFileBytes({ kind: 'device', deviceId: f.deviceId }, f.path)
+          const text = new TextDecoder('utf-8', { fatal: false }).decode(raw.bytes)
+          const dev = deviceById.get(f.deviceId)
+          const body = buildSyncToDocsBody(text, {
+            title: target.title,
+            sourcePath: f.path,
+            deviceName: f.deviceName ?? dev?.name,
+            isMarkdownSource: target.isMarkdownSource,
+            lang,
+          })
+          const committed = await docBackend().commit({
+            path: target.docPath,
+            body,
+            lang,
+            description: `Save snapshot of ${target.title}`,
+          })
+          if (!committed.ok) throw new Error(committed.code)
+          savedDocPath = target.docPath
+        } else {
+          throw e
+        }
+      }
+      if (!savedDocPath) throw new Error('E_INTERNAL')
+      writeSyncedDocEntry(syncKey, savedDocPath)
+      setSyncedDocs((prev) => ({ ...prev, [syncKey]: savedDocPath! }))
+      void docSync.hydrate()
+      toast(t('inbox.extract.acceptance.syncToDocsSuccess', { path: savedDocPath }), { tone: 'ok' })
+    } catch (e) {
+      toast(t('inbox.extract.acceptance.syncToDocsFailed', { error: errText(t, errorCodeOf(e)) }), { tone: 'danger' })
+    } finally {
+      setSyncingKey(null)
+    }
+  }
+
+  const hasAttachments =
+    orderedFiles.length > 0
+    || orderedHtmlDocs.length > 0
+    || orderedDeliverableDocs.length > 0
+    || orderedUrls.length > 0
+    || orderedImages.length > 0
   const hasTopUpdates = mobileNewestFirst && (hasAttachments || orderedReplies.length > 0 || isWaitingAgent)
+
+  const renderMarkdownDocChip = (doc: AcceptanceDocLink) => {
+    const label = doc.title?.trim() || baseName(doc.path)
+    return (
+      <button
+        key={`mddoc:${doc.path}`}
+        type="button"
+        data-testid="acceptance-md-doc-item"
+        data-doc-path={doc.path}
+        title={doc.path}
+        className="ext-acc-att-chip is-doc-deliverable"
+        onClick={() => (onOpenDoc ? onOpenDoc(doc.path) : openDocQuickPreview({ path: doc.path, title: label }))}
+      >
+        <FileText size={14} aria-hidden />
+        <span className="ext-acc-att-label">{label}</span>
+        <span className="ext-acc-att-badge">{t('inbox.extract.acceptance.docDeliverableBadge')}</span>
+      </button>
+    )
+  }
 
   const renderHtmlDocChip = (doc: AcceptanceDocLink) => {
     const label = doc.title?.trim() || baseName(doc.path)
@@ -1866,6 +2093,11 @@ export function AcceptanceCard({
     const isOpen = activeFileKey === fileKey
     const label = f.title?.trim() || f.name?.trim() || baseName(displayPath)
     const sizeLabel = f.size !== undefined && f.size > 0 ? formatBytes(f.size) : undefined
+    const rawIdx = linkedFiles.indexOf(f)
+    const syncKey = `${acceptance.id}::${fileKey}`
+    const savedDocPath = syncedDocs[syncKey]
+    const isSyncing = syncingKey === syncKey
+    const canSyncToDocs = Boolean((f.deviceId && f.path) || f.attachmentId)
     const tip = [
       f.deviceId && f.path
         ? `${devName}${!devOnline ? ` (${t('inbox.extract.acceptance.deviceOffline')})` : ''} · ${f.path}`
@@ -1874,41 +2106,79 @@ export function AcceptanceCard({
       f.description?.trim(),
     ].filter(Boolean).join('\n')
     return (
-      <button
-        key={fileKey}
-        type="button"
-        data-testid="acceptance-file-item"
-        data-file-path={f.path || undefined}
-        data-device-id={f.deviceId || undefined}
-        data-attachment-id={f.attachmentId || undefined}
-        data-html-interactive={isHtmlFile ? 'true' : undefined}
-        aria-current={isOpen ? 'true' : undefined}
-        title={tip}
-        className={cx('ext-acc-att-chip', isHtmlFile && 'is-html-interactive', isOpen && 'is-active', !devOnline && 'is-offline')}
-        onClick={() => onOpenFile?.({ ...f, ...(f.deviceId ? { deviceName: devName } : {}) })}
-      >
-        <FileTypeIcon name={baseName(displayPath)} size={14} />
-        <span className="ext-acc-att-label">{label}</span>
-        {isHtmlFile && <span className="ext-acc-att-badge">{t('inbox.extract.acceptance.interactivePreview')}</span>}
-        {sizeLabel && <span className="ext-acc-att-size">{sizeLabel}</span>}
-        {!devOnline && <span className="ext-acc-off-dot" title={t('inbox.extract.acceptance.deviceOffline')} aria-hidden />}
-      </button>
+      <span key={fileKey} className="ext-acc-file-chip-wrap">
+        <button
+          type="button"
+          data-testid="acceptance-file-item"
+          data-file-path={f.path || undefined}
+          data-device-id={f.deviceId || undefined}
+          data-attachment-id={f.attachmentId || undefined}
+          data-html-interactive={isHtmlFile ? 'true' : undefined}
+          aria-current={isOpen ? 'true' : undefined}
+          title={tip}
+          className={cx('ext-acc-att-chip', isHtmlFile && 'is-html-interactive', isOpen && 'is-active', !devOnline && 'is-offline')}
+          onClick={() => onOpenFile?.({ ...f, ...(f.deviceId ? { deviceName: devName } : {}) })}
+        >
+          <FileTypeIcon name={baseName(displayPath)} size={14} />
+          <span className="ext-acc-att-label">{label}</span>
+          {isHtmlFile && <span className="ext-acc-att-badge">{t('inbox.extract.acceptance.interactivePreview')}</span>}
+          {sizeLabel && <span className="ext-acc-att-size">{sizeLabel}</span>}
+          {!devOnline && <span className="ext-acc-off-dot" title={t('inbox.extract.acceptance.deviceOffline')} aria-hidden />}
+        </button>
+        {canSyncToDocs && (
+          savedDocPath ? (
+            <button
+              type="button"
+              className="ext-acc-sync-btn is-saved"
+              data-testid="acceptance-synced-doc-open"
+              title={`${savedDocPath} · ${t('inbox.extract.acceptance.syncToDocsHint')}`}
+              onClick={() => (onOpenDoc ? onOpenDoc(savedDocPath) : openDocQuickPreview({ path: savedDocPath, title: label }))}
+            >
+              <BookmarkCheck size={12} aria-hidden />
+              <span>{t('inbox.extract.acceptance.syncedToDocsOpen')}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="ext-acc-sync-btn"
+              data-testid="acceptance-sync-to-docs"
+              disabled={isSyncing || !devOnline}
+              title={t('inbox.extract.acceptance.syncToDocsHint')}
+              onClick={() => void handleSyncFileToDocs(f, rawIdx >= 0 ? rawIdx : 0, fileKey)}
+            >
+              {isSyncing ? <Loader2 size={12} className="cx-spin" aria-hidden /> : <BookmarkPlus size={12} aria-hidden />}
+              <span>{isSyncing ? t('inbox.extract.acceptance.syncingToDocs') : t('inbox.extract.acceptance.syncToDocs')}</span>
+            </button>
+          )
+        )}
+      </span>
     )
   }
 
+  const deliverablePrimaryCount = orderedFiles.length + orderedHtmlDocs.length + orderedDeliverableDocs.length
+
   const attachmentsBlock = (
     <>
-      {(orderedFiles.length > 0 || orderedHtmlDocs.length > 0) && (
+      {acceptance.diffSnapshot && (
+        <DiffSnapshotBlock
+          snapshot={acceptance.diffSnapshot}
+          testIdPrefix={`acceptance-diff-${acceptance.id}`}
+        />
+      )}
+
+      {deliverablePrimaryCount > 0 && (
         <div className="ext-acc-sec" data-testid={`acceptance-files-${acceptance.id}`}>
-          <div className="ext-acc-sec-h">{t('inbox.extract.acceptance.filesCount', { n: orderedFiles.length + orderedHtmlDocs.length })}</div>
+          <div className="ext-acc-sec-h">{t('inbox.extract.acceptance.filesCount', { n: deliverablePrimaryCount })}</div>
           <div className="ext-acc-att-strip">
             {mobileNewestFirst ? (
               <>
+                {orderedDeliverableDocs.map(renderMarkdownDocChip)}
                 {orderedFiles.map(renderFileChip)}
                 {orderedHtmlDocs.map(renderHtmlDocChip)}
               </>
             ) : (
               <>
+                {orderedDeliverableDocs.map(renderMarkdownDocChip)}
                 {orderedHtmlDocs.map(renderHtmlDocChip)}
                 {orderedFiles.map(renderFileChip)}
               </>
@@ -2125,22 +2395,76 @@ export function AcceptanceCard({
     </button>
   ) : null
 
-  const waitingReplyTurn = isWaitingAgent ? (
+  const waitingReplyTurn = (liveness.kind === 'reworking' || liveness.kind === 'drafting' || liveness.kind === 'dispatch_error' || liveness.kind === 'silence_stall') ? (
     <div
-      className="ext-chat-turn is-agent is-waiting"
+      className={cx(
+        'ext-chat-turn is-agent is-waiting',
+        liveness.kind === 'dispatch_error' && 'is-liveness-err',
+        liveness.kind === 'silence_stall' && 'is-liveness-stall',
+      )}
       role="status"
       data-testid={`waiting-agent-banner-${acceptance.id}`}
-      title={t('inbox.extract.acceptance.waitingAgentNotice', { owner: ownerLabel })}
+      data-liveness={liveness.kind}
     >
       <div className="ext-chat-agent-bubble is-waiting">
         <div className="ext-chat-head is-solo">
           <span className="ext-chat-head-left">
-            <span className="ext-chat-status-dot is-waiting" aria-hidden />
+            {liveness.kind === 'dispatch_error' || liveness.kind === 'silence_stall' ? (
+              <AlertTriangle size={13} aria-hidden />
+            ) : (
+              <span className="ext-chat-status-dot is-waiting is-pulse" aria-hidden />
+            )}
             <span className="ext-chat-who">
-              {t('inbox.extract.acceptance.waitingAgentBadge', { owner: ownerLabel })}
+              {liveness.kind === 'drafting'
+                ? t('inbox.extract.acceptance.draftingNotice')
+                : liveness.kind === 'dispatch_error'
+                  ? t('inbox.extract.acceptance.dispatchErrorTitle')
+                  : liveness.kind === 'silence_stall'
+                    ? t('inbox.extract.acceptance.silenceStallNotice')
+                    : t('inbox.extract.acceptance.reworkingElapsed', { elapsed: formatElapsedCompact(liveness.elapsedMs, lang) })}
             </span>
           </span>
+          {liveness.showRetry && (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy !== null}
+              data-testid={`acceptance-retry-${acceptance.id}`}
+              onClick={() => void handleRetryRework()}
+            >
+              <RefreshCw size={12} className={busy === 'retry' ? 'cx-spin' : undefined} aria-hidden />
+              <span>{t('inbox.extract.acceptance.retryRework')}</span>
+            </Button>
+          )}
         </div>
+        {liveness.kind === 'dispatch_error' && (
+          <p className="ext-liveness-detail">
+            {liveness.reason || t('inbox.extract.acceptance.dispatchErrorFallback')}
+          </p>
+        )}
+        {liveness.kind === 'reworking' && liveness.latestStep && (
+          <p className="ext-liveness-detail">{liveness.latestStep}</p>
+        )}
+        {liveness.showStallActions && (
+          <div className="ext-liveness-acts" data-testid={`acceptance-stall-actions-${acceptance.id}`}>
+            {acceptance.sessionId && onOpenSession && (
+              <Button size="sm" variant="secondary" onClick={() => onOpenSession(acceptance.sessionId!)}>
+                <MessageSquare size={12} aria-hidden />
+                <span>{t('inbox.extract.acceptance.viewSession')}</span>
+              </Button>
+            )}
+            <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => void handleNudgeRework()}>
+              <BellRing size={12} aria-hidden />
+              <span>{t('inbox.extract.acceptance.nudgeRework')}</span>
+            </Button>
+            {acceptance.sessionId && (
+              <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => void handleStopStalledSession()}>
+                <Square size={11} aria-hidden />
+                <span>{t('inbox.extract.acceptance.stopRework')}</span>
+              </Button>
+            )}
+          </div>
+        )}
       </div>
     </div>
   ) : null
@@ -2328,6 +2652,27 @@ export function AcceptanceCard({
         )}
 
         <h3 className="ext-title">{cardTitle}</h3>
+        {liveness.showPausedNotice && (
+          <p className="ext-turn-banner is-paused" role="status" data-testid={`paused-human-banner-${acceptance.id}`}>
+            <PauseCircle size={13} aria-hidden />
+            <span>{t('inbox.extract.acceptance.pausedByHumanNotice')}</span>
+          </p>
+        )}
+        {liveness.showFallbackNotice && (
+          <div className="ext-turn-banner is-fallback" role="status" data-testid={`fallback-90s-banner-${acceptance.id}`}>
+            <span>{t('inbox.extract.acceptance.fallback90sNotice')}</span>
+            {!acceptance.userLockedAt && (
+              <button
+                type="button"
+                className="ext-link"
+                disabled={busy !== null}
+                onClick={() => void handleFallbackResummarize()}
+              >
+                {busy === 'reply' ? t('common.loading') : t('inbox.extract.acceptance.fallbackResummarize')}
+              </button>
+            )}
+          </div>
+        )}
         {isStaleNoReply && (
           <p className="ext-turn-banner is-stale" role="status" data-testid={`stale-no-reply-banner-${acceptance.id}`}>
             {t('inbox.extract.acceptance.staleNotice', { owner: ownerLabel })}
@@ -2478,20 +2823,57 @@ export function AcceptanceCard({
           ) : (
             <div className="ext-acc-dock-bar">
               <div className="ext-acc-dock-left">
-                <Button size="sm" variant={emphasized ? 'primary' : 'secondary'} disabled={busy !== null} onClick={() => void decide('accept')}>
+                <Button size="sm" variant={emphasized ? 'primary' : 'secondary'} disabled={busy !== null} data-testid={`acceptance-accept-${acceptance.id}`} onClick={() => void decide('accept')}>
                   {busy === 'accept' ? t('common.loading') : t('inbox.extract.acceptance.accept')}
                 </Button>
-                <Button size="sm" variant="ghost" className="ext-acc-reject-btn" disabled={busy !== null} onClick={() => setRejecting(true)}>
+                <Button size="sm" variant="ghost" className="ext-acc-reject-btn" disabled={busy !== null} data-testid={`acceptance-discard-${acceptance.id}`} onClick={() => setRejecting(true)}>
                   {t('inbox.extract.acceptance.reject')}
                 </Button>
+                {acceptance.taskId && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="ext-acc-cancel-ticket-btn"
+                    disabled={busy !== null}
+                    data-testid={`acceptance-cancel-ticket-${acceptance.id}`}
+                    onClick={() => setCancelModalOpen(true)}
+                  >
+                    <XCircle size={12} aria-hidden />
+                    <span>{t('inbox.extract.acceptance.cancelTicket')}</span>
+                  </Button>
+                )}
               </div>
-              <Button size="sm" variant="secondary" disabled={busy !== null || note.trim() === ''} onClick={() => void decide('reply')}>
-                {busy === 'reply' ? t('common.loading') : t('inbox.extract.acceptance.sendReply')}
+              <Button size="sm" variant="secondary" disabled={busy !== null || note.trim() === ''} data-testid={`acceptance-rework-${acceptance.id}`} onClick={() => void decide('reply')}>
+                {busy === 'reply' ? t('common.loading') : t('inbox.extract.acceptance.requestRework')}
               </Button>
             </div>
           )}
         </div>
       </div>
+      {acceptance.taskId && (
+        <CancelTicketModal
+          open={cancelModalOpen}
+          taskId={acceptance.taskId}
+          title={cardTitle}
+          sessionId={acceptance.sessionId}
+          linkedTodoCountHint={linkedTodos.length}
+          onClose={() => setCancelModalOpen(false)}
+          onCancelled={async () => {
+            clearAcceptanceAcrossSurfaces(acceptance, 'cancel')
+            await onChanged()
+          }}
+          onOpenSessionDiff={
+            onOpenSessionDiff
+              ? onOpenSessionDiff
+              : onOpenSession
+                ? (sid, filePath) => {
+                    requestOpenSessionDiff(sid, filePath)
+                    onOpenSession(sid)
+                  }
+                : undefined
+          }
+        />
+      )}
     </Card>
   )
 }

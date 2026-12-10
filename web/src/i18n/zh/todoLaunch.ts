@@ -147,4 +147,9 @@ export default {
   "todo.toast.deleted": "已删除待办",
   "todo.toast.dueUpdated": "已更新截止日期",
   "todo.toast.dueCleared": "已清除截止日期",
+  "todoDetail.expandDoc": "展开全文",
+  "todoDetail.collapseDoc": "收起正文",
+  "todoDetail.editInDocs": "文档库编辑",
+  "todoDetail.openSession": "查看会话",
+  "todoDetail.byAgent": "由 Agent 添加",
 }

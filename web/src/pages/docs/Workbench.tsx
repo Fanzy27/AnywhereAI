@@ -4,7 +4,7 @@
  * Highlights pinned documents (up to 3 cards) + a clean tabbed stream of recent & Agent updates.
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { FileCode2, FolderPlus, LayoutGrid, MoreHorizontal, Pin, UserRound } from 'lucide-react'
+import { FileCode2, FolderPlus, LayoutGrid, MoreHorizontal, Pin, Sparkles, UserRound } from 'lucide-react'
 import { CalendarDays, Plus, Search, AiMark } from '../../ui/icons'
 import type { DocNode } from '../../data/types'
 import { useLang, useT } from '../../lib/i18n'
@@ -34,6 +34,7 @@ export function Workbench({
   onQuickSwitch,
   onImportObsidian,
   onUploadHtml,
+  onOpenCleanup,
   onContextMenu,
   onLongPress,
 }: {
@@ -49,6 +50,7 @@ export function Workbench({
   onQuickSwitch?: () => void
   onImportObsidian?: () => void
   onUploadHtml?: () => void
+  onOpenCleanup?: () => void
   onContextMenu?: (e: React.MouseEvent, node: DocNode) => void
   onLongPress?: (x: number, y: number, node: DocNode) => void
 }) {
@@ -142,6 +144,12 @@ export function Workbench({
                   <button type="button" role="menuitem" onClick={() => { setMoreOpen(false); onImportObsidian() }}>
                     <BrandIcon brand="obsidian" variant="mono" size={14} />
                     <span>{t('docs.wb.importObsidian')}</span>
+                  </button>
+                )}
+                {onOpenCleanup && (
+                  <button type="button" role="menuitem" onClick={() => { setMoreOpen(false); onOpenCleanup() }}>
+                    <Sparkles size={14} aria-hidden />
+                    <span>{t('docs.cleanup.entry')}</span>
                   </button>
                 )}
                 <div className="docs-ctxsep" role="separator" />

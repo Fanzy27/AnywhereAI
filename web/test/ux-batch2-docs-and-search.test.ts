@@ -384,6 +384,9 @@ test('DOC-07 CommandPalette model: scopes, all 16 settings subpages, Bots (rebou
   assert.equal(sealedDoc?.snippet, undefined, 'sealed doc must never expose snippet')
   const todoHit = lineHits.items.find((i: { id: string }) => i.id === 'todo:td1')
   assert.equal(todoHit?.line, 6)
+  assert.equal(todoHit?.exec.page, 'today')
+  assert.equal(todoHit?.exec.param, 'board')
+  assert.equal(todoHit?.exec.query?.todo, 'td1')
   assert.equal(todoHit?.exec.query?.line, 6)
 
   // Recent searches persistence

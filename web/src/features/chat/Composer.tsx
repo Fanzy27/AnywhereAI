@@ -251,7 +251,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   permissionControl?: ReactNode
   allowNew?: boolean
   /** Quoted message currently being replied to; rendered inside the input box and removable with Backspace. */
-  quote?: { text: string; id?: string; onClear: () => void }
+  quote?: { text: string; id?: string; kind?: 'message' | 'acceptance_rework'; label?: string; onClear: () => void }
   /** Adaptive commands & modes discovered for the active agent/session. */
   commands?: readonly SlashCommandDecl[]
   modes?: readonly AgentModeDecl[]
@@ -459,7 +459,9 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   useEffect(() => { if (quote) ta.current?.focus() }, [quote?.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const allowCompact = canCompact ?? !runtime
+  const isAcceptanceRework = quote?.kind === 'acceptance_rework'
   const slash = useMemo<Entry[]>(() => {
+    if (isAcceptanceRework) return []
     const descs = buildSlashEntries({
       text,
       runtime: Boolean(runtime),
@@ -529,7 +531,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
         }
       },
     }))
-  }, [text, runtime, cli, commands, includeDocsSkills, lang, allowCompact, allowNew, showPlanControl, engine, planActive, prefs.plan, prefs.permission]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [isAcceptanceRework, text, runtime, cli, commands, includeDocsSkills, lang, allowCompact, allowNew, showPlanControl, engine, planActive, prefs.plan, prefs.permission]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // @ menu: agents and recent sessions; inserts a plain "@name " reference.
   const mention = useMemo(() => {
@@ -1122,7 +1124,11 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
 
   const submit = (when?: 'now' | 'after_turn' | 'interrupt') => {
     const v = text.trim()
-    if (isLiteralCompact(v) && !disabled) {
+    if (isAcceptanceRework && !v) {
+      toast(t('wb.chatAcc.reworkQuoteEmpty'), { tone: 'danger' })
+      return
+    }
+    if (!isAcceptanceRework && isLiteralCompact(v) && !disabled) {
       if (!allowCompact) {
         toast(t(busy ? 'cx.compact.busyUnavailable' : 'cx.compact.unavailable'), { tone: 'danger' })
         return
@@ -1132,14 +1138,14 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       else onCommand('compact')
       return
     }
-    if (slash.length && !disabled) {
+    if (!isAcceptanceRework && slash.length && !disabled) {
       const chosen = slash[slashIdx] ?? slash[0]!
       if (!(chosen.isSkill && v.slice(1).toLowerCase() === chosen.key.toLowerCase())) {
         run(chosen)
         return
       }
     }
-    if (v.startsWith('/') && !disabled) {
+    if (!isAcceptanceRework && v.startsWith('/') && !disabled) {
       const inv = parseSlashInvocation(v)
       if (inv) {
         const lower = inv.command.toLowerCase()
@@ -1204,7 +1210,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     }
     commitDraft({ text: '', attachments: [] })
   }
-  const canSend = !disabled && !hasUploading && !hasUploadError && !hasUnreadyAttachment && (!!text.trim() || attachments.length > 0)
+  const canSend = !disabled && !hasUploading && !hasUploadError && !hasUnreadyAttachment && (isAcceptanceRework ? !!text.trim() : (!!text.trim() || attachments.length > 0))
 
   /* Live model / reasoning-effort seats. The catalogue is the only source of options (contract §5.1): when the device reports
      none, the seat degrades to a read-only label instead of inventing models; `runtime` only reports the current value. */
@@ -1408,8 +1414,23 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const firstAttError = attachments.find((a) => a.status === 'error')
   const quoteAndFiles = (<>
         {quote && (
-          <div className="cx-reply-quote" role="note">
-            <div className="cx-reply-quote-main"><span className="cx-reply-quote-label">{t('cx.reply.title')}</span><span className="cx-reply-quote-text">{quote.text.replace(/\s+/g, ' ').trim().slice(0, 180)}</span></div>
+          <div
+            className={cx('cx-reply-quote', quote.kind === 'acceptance_rework' && 'is-rework-quote')}
+            role="note"
+            data-testid={quote.kind === 'acceptance_rework' ? 'composer-rework-quote' : 'composer-reply-quote'}
+          >
+            <div className="cx-reply-quote-main">
+              {quote.kind === 'acceptance_rework' ? (
+                <span className="cx-reply-quote-text is-rework">
+                  {quote.label ?? t('wb.chatAcc.reworkQuoteLabel', { title: quote.text.replace(/\s+/g, ' ').trim().slice(0, 80) })}
+                </span>
+              ) : (
+                <>
+                  <span className="cx-reply-quote-label">{t('cx.reply.title')}</span>
+                  <span className="cx-reply-quote-text">{quote.text.replace(/\s+/g, ' ').trim().slice(0, 180)}</span>
+                </>
+              )}
+            </div>
             <button type="button" className="cx-reply-quote-x" onClick={quote.onClear} aria-label={t('cx.reply.cancel')} title={t('cx.reply.cancel')}><X size={14} aria-hidden /></button>
           </div>
         )}
@@ -1433,7 +1454,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   </>)
 
   const input = (
-<textarea ref={ta} className="chat-input" rows={1} value={text} enterKeyHint={newlineOnEnter ? 'enter' : 'send'} aria-label={t('chat.input.label', { name })} placeholder={t('chat.workspace.placeholder')}
+<textarea ref={ta} className="chat-input" rows={1} value={text} enterKeyHint={newlineOnEnter ? 'enter' : 'send'} aria-label={t('chat.input.label', { name })} placeholder={isAcceptanceRework && quote ? t('wb.chatAcc.reworkQuotePlaceholder', { title: quote.text.replace(/\s+/g, ' ').trim().slice(0, 60) }) : t('chat.workspace.placeholder')}
           onChange={(e) => setTextLocal(e.target.value)}
           onCompositionStart={(e) => imeRef.current.onCompositionStart(e.currentTarget)}
           onCompositionEnd={() => imeRef.current.onCompositionEnd()}

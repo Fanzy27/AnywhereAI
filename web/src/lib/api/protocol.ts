@@ -22,10 +22,13 @@ export type {
 } from '../../../../packages/protocol/src/mcp.ts'
 export type {
   Project, ProjectView, ProjectBoard, ProjectStats, ProjectStatus, ProjectPermission,
-  ProjectAutonomyMode, ProjectPin, ProjectDocMode, ProjectStatusMeta,
+  ProjectAutonomyMode, ProjectCodeWritePolicy, ProjectPin, ProjectDocMode, ProjectStatusMeta,
   CreateProjectInput, PatchProjectInput, ProjectBotAction,
   CollectProjectSessionsInput, PatchSessionProjectInput,
 } from '../../../../packages/protocol/src/project.ts'
+export type { CodeWritePolicy, HumanPresenceMode } from '../../../../packages/protocol/src/chief.ts'
+export type { AcceptanceDiffSnapshot, AcceptanceDiffFileStat, AcceptanceLivenessState } from '../../../../packages/protocol/src/extraction.ts'
+export type { TaskIntent } from '../../../../packages/protocol/src/task.ts'
 import type { StreamMsg } from '../../../../packages/protocol/src/index.ts'
 export type McpChangedStreamMsg = Extract<StreamMsg, { type: 'mcp_changed' }>
 export type ProjectStreamMsg = Extract<StreamMsg, { type: 'project_created' | 'project_updated' | 'project_archived' | 'project_status_updated' }>

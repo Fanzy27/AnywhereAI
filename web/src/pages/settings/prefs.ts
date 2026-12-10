@@ -71,8 +71,10 @@ export interface Prefs {
   screening: Record<string, boolean>
   retention: 7 | 30 | 90
   fontSize: FontSize
-  /** Desktop chat sidebar visual presentation: soft project cards (default) or 1px threaded guide rail. */
+  /** Desktop chat sidebar visual presentation: 1px threaded guide rail (default, flat de-noised tree) or soft card per open project. */
   sidebarStyle: SidebarStyle
+  /** True once the user explicitly chooses a sidebar style in Appearance settings (distinguishes intentional 'cards' from legacy auto-saved default). */
+  sidebarStyleExplicit?: boolean
   /** Mobile app primary navigation & keeper-chat style: chat-first direct switcher (Scheme A, default) or clean keeper roster (Scheme C). */
   mobileLayoutStyle: MobileLayoutStyle
   /** Mobile inbox first-screen layout & detail presentation: light cards + sheet (default), compact stream, project-grouped, or focus rail. */
@@ -160,7 +162,7 @@ export const defaults: Prefs = {
   screening: {},
   retention: 30,
   fontSize: 'md',
-  sidebarStyle: 'cards',
+  sidebarStyle: 'rail',
   mobileLayoutStyle: 'roster',
   mobileInboxStyle: 'cards',
   accent: 'ink',
@@ -226,7 +228,8 @@ const load = (): Prefs => {
     if (!Number.isInteger(p.setup.step) || p.setup.step < 1 || p.setup.step > 6) p.setup.step = 1
     if (!(PACK_IDS as readonly string[]).includes(p.pack)) p.pack = DEFAULT_PACK      // e.g. the retired 'minimal' pack
     if (!(ACCENT_IDS as readonly string[]).includes(p.accent)) p.accent = 'ink'
-    if (!(SIDEBAR_STYLES as readonly string[]).includes(p.sidebarStyle)) p.sidebarStyle = 'cards'
+    if (!(SIDEBAR_STYLES as readonly string[]).includes(p.sidebarStyle)) p.sidebarStyle = 'rail'
+    if (raw.sidebarStyle === 'cards' && !raw.sidebarStyleExplicit) p.sidebarStyle = 'rail'
     if (!(MOBILE_LAYOUT_STYLES as readonly string[]).includes(p.mobileLayoutStyle)) p.mobileLayoutStyle = 'roster'
     if (!(MOBILE_INBOX_STYLES as readonly string[]).includes(p.mobileInboxStyle)) p.mobileInboxStyle = 'cards'
     if (typeof p.setup.dailyTime !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(p.setup.dailyTime)) p.setup.dailyTime = '22:30'

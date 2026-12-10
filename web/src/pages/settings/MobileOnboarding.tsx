@@ -38,6 +38,7 @@ import {
   isPlainHttpUrl,
 } from '../../lib/api/join'
 import { isNativeApp } from '../../lib/native'
+import { getAppVersion } from '../../lib/appVersion'
 import { checkServer, initializeDocuments } from '../../lib/setup'
 import { errText } from '../../features/live/errors'
 import { docSync } from '../../features/live/docSync'
@@ -257,7 +258,7 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today' | 'chat')
         if (parsed === null) throw new Error('E_CONNECTION_CODE')
         const urlIssue = validateMobileTargetUrl(parsed.url, nativeMobile)
         if (urlIssue) throw new Error(urlIssue)
-        const joined = await exchangeConnectionCode(parsed, { deviceName: name.trim() || undefined, appVersion: '1.1' })
+        const joined = await exchangeConnectionCode(parsed, { deviceName: name.trim() || undefined, appVersion: getAppVersion() })
         hubConfig = { url: parsed.url, token: joined.clientToken ?? joined.deviceToken }
       } else {
         const candidate = { url: url.trim(), token: token.trim() }

@@ -9,8 +9,8 @@
  *  - Injection receipts & drift audit inspection + circuit breaker one-click fallback.
  */
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { CheckCircle2, ChevronDown, ChevronRight, Copy, ExternalLink, FileText, Globe, History, KeyRound, Play, RefreshCw, RotateCw, ShieldCheck, ShieldOff, XCircle } from 'lucide-react'
-import { Button, Overlay, Pill, SecretInput, isImeEvent } from '../../ui'
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Copy, ExternalLink, FileText, Globe, History, KeyRound, Play, RefreshCw, RotateCw, ShieldCheck, ShieldOff, XCircle } from 'lucide-react'
+import { Button, Overlay, Pill, SecretInput, SelectField, cx, isImeEvent } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isApiError } from '../../lib/api/client'
@@ -53,9 +53,12 @@ import {
   buildEqualExecutorGroups,
   pickDefaultExecutorSelection,
   resolveExecutorSelection,
+  shouldShowChiefNonServerAdvisory,
+  visibleAgentsForEnginePicker,
+  type ExecutorAgentOption,
+  type ExecutorDeviceGroup,
   type ExecutorSelection,
 } from './botExecutorPickerModel'
-import { BotExecutorLinePicker } from './BotExecutorLinePicker'
 import './bot-executors.css'
 
 const CAPABILITY_LABEL_KEYS: Record<string, string> = {
@@ -86,6 +89,7 @@ export function BotExecutorPanel({
   onClose,
   onOpenDevices,
   onUpdated,
+  onSelectionChange,
   showCloseButton = true,
   modelSection,
   extraDirty = false,
@@ -99,14 +103,16 @@ export function BotExecutorPanel({
   onClose?: () => void
   onOpenDevices?: () => void
   onUpdated?: (bot: BotRegistryRecordView) => void
+  /** Notifies parent (e.g. BotSettingsModal) when the draft executor selection changes so model catalog stays in sync. */
+  onSelectionChange?: (selected: ExecutorAgentOption | null) => void
   showCloseButton?: boolean
-  /** Optional inline Model & Thinking Effort controls rendered directly below the 1-line executor picker. */
+  /** Optional inline Model & Thinking Effort controls rendered directly below the executor selectors. */
   modelSection?: ReactNode
   /** Whether the embedded modelSection has unsaved changes. */
   extraDirty?: boolean
   extraSaving?: boolean
-  /** Save handler for embedded modelSection when clicking the unified primary button. */
-  onSaveExtra?: () => Promise<void>
+  /** Save handler for embedded modelSection when clicking the unified primary button (returns false on error to keep dialog open). */
+  onSaveExtra?: (opts?: { silentToast?: boolean; switchedBot?: BotRegistryRecordView }) => Promise<boolean | void> | boolean | void
 }) {
   const t = useT()
   const { toast } = useStore()
@@ -118,9 +124,7 @@ export function BotExecutorPanel({
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [selection, setSelection] = useState<ExecutorSelection>({ deviceId: '', agentKey: null })
-  const [pickerExpanded, setPickerExpanded] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
-  const [inlineAuthOpen, setInlineAuthOpen] = useState(false)
   const [switching, setSwitching] = useState(false)
   const [gracefulHandoff, setGracefulHandoff] = useState(true)
   const [notifyNewExecutor, setNotifyNewExecutor] = useState(true)
@@ -227,6 +231,11 @@ export function BotExecutorPanel({
     [resolvedPick.agent],
   )
 
+  useEffect(() => {
+    if (!data) return
+    onSelectionChange?.(resolvedPick.agent ?? null)
+  }, [data, resolvedPick.agent, onSelectionChange])
+
   const blockingReasons = useMemo(
     () => (selected ? collectCandidateBlockingReasons(selected) : []),
     [selected],
@@ -261,6 +270,13 @@ export function BotExecutorPanel({
           notifyNewExecutor,
         })
         setLastHandoff(res.handoff ?? null)
+        let savedOk = true
+        if (onSaveExtra) {
+          const extraRes = await onSaveExtra({ silentToast: true, switchedBot: res.bot })
+          savedOk = extraRes !== false
+        } else {
+          onUpdated?.(res.bot)
+        }
         const engineName = executorEngineDisplayName(res.bot.executorEngine, res.bot.executorKind)
         toast(
           res.handoff?.docPath
@@ -268,7 +284,10 @@ export function BotExecutorPanel({
             : t('settings.botExec.switchDone', { name: botName, engine: engineName }),
           { tone: 'ok' },
         )
-        onUpdated?.(res.bot)
+        if (savedOk && onClose) {
+          onClose()
+          return
+        }
         await load()
       } catch (err) {
         toast(
@@ -281,7 +300,10 @@ export function BotExecutorPanel({
       return
     }
     if (extraDirty && onSaveExtra) {
-      await onSaveExtra()
+      const extraRes = await onSaveExtra()
+      if (extraRes !== false && onClose) {
+        onClose()
+      }
     }
   }
 
@@ -297,7 +319,6 @@ export function BotExecutorPanel({
         ...(authModel.trim() ? { model: authModel.trim() } : {}),
       })
       setAuthApiKey('')
-      setInlineAuthOpen(false)
       toast(t('settings.botExec.auth.saved', { engine: executorEngineDisplayName(targetEngine) }), { tone: 'ok' })
       await load()
     } catch (err) {
@@ -475,12 +496,26 @@ export function BotExecutorPanel({
               </div>
             )}
 
-            <BotExecutorLinePicker
-              model={pickerModel}
-              selection={effectiveSelection}
-              onChange={(next) => {
+            {/* Scheme A: Clean paired native Device + Engine selectors */}
+            {(() => {
+              const activeDevice: ExecutorDeviceGroup | undefined = resolvedPick.device
+              const activeAgent: ExecutorAgentOption | undefined = resolvedPick.agent
+              const visibleAgents = activeDevice ? visibleAgentsForEnginePicker(activeDevice.agents) : []
+              const showChiefWarn = shouldShowChiefNonServerAdvisory(effectiveIsChief, activeDevice)
+              const fallbackSel = pickDefaultExecutorSelection(pickerModel)
+              const canSwitchBack = Boolean(
+                fallbackSel.deviceId
+                && fallbackSel.agentKey
+                && fallbackSel.deviceId !== activeDevice?.deviceId,
+              )
+              const engineUnavailableLabel = (ag: ExecutorAgentOption): string => {
+                if (ag.unavailableReason === 'offline') return t('botExecPicker.state.offline')
+                if (ag.unavailableReason === 'needs_login') return t('botExecPicker.state.needsLogin')
+                if (ag.unavailableReason === 'unverified') return t('botExecPicker.state.unverified')
+                return t('botExecPicker.state.unavailable')
+              }
+              const applyNextSelection = (next: ExecutorSelection) => {
                 setSelection(next)
-                setInlineAuthOpen(false)
                 const nextDev = pickerModel.devices.find((d) => d.deviceId === next.deviceId)
                 const nextAg = nextDev?.agents.find((a) => a.key === next.agentKey)
                 const eng = nextAg?.executorEngine
@@ -490,114 +525,192 @@ export function BotExecutorPanel({
                 if (nextAg?.executorKind === 'external-mcp') {
                   setAdvancedOpen(true)
                 }
-              }}
-              expanded={pickerExpanded}
-              onToggleExpanded={() => setPickerExpanded((v) => !v)}
-              isChief={effectiveIsChief}
-              allowSelectUnavailable
-              disabled={busySubmit}
-              onOpenDevices={onOpenDevices}
-              testId="bot-settings-executor-picker"
-            />
+              }
+              const handleDeviceChange = (deviceId: string) => {
+                const dev = pickerModel.devices.find((d) => d.deviceId === deviceId)
+                if (!dev) return
+                const list = visibleAgentsForEnginePicker(dev.agents)
+                const curOrFirst = list.find((a) => a.isCurrent)
+                  ?? list.find((a) => a.selectable)
+                  ?? list[0]
+                applyNextSelection({
+                  deviceId: dev.deviceId,
+                  agentKey: curOrFirst?.key ?? null,
+                })
+              }
 
-            {selected && (selected.executorEngine === 'claude' || selected.executorEngine === 'codex' || selected.executorEngine === 'antigravity') && (
-              (() => {
-                const eng = selected.executorEngine
-                const engLabel = executorEngineDisplayName(eng, selected.executorKind)
-                const hasOwnKey = Boolean(data.bot.executorAuth?.configured && data.bot.executorAuth.engine === eng)
-                const needsKey = !selected.authReady && selected.online && selected.enabledInPhase
-                const showKeyForm = needsKey || inlineAuthOpen
+              if (pickerModel.devices.length === 0) {
                 return (
-                  <div
-                    className={`bot-exec-inline-auth${needsKey ? ' is-warn' : ''}`}
-                    data-testid="bot-exec-inline-auth"
-                  >
-                    <div className="row between gap-2 wrap">
-                      <span className="row gap-2">
-                        <KeyRound size={13} aria-hidden />
-                        <span>
-                          {needsKey
-                            ? t('settings.botExec.auth.inlineNeedsKey', { engine: engLabel })
-                            : hasOwnKey
-                              ? t('settings.botExec.auth.inlineIsolated', {
-                                  engine: engLabel,
-                                  hint: data.bot.executorAuth?.keyHint ?? 'configured',
-                                })
-                              : t('settings.botExec.auth.inlineHostOauth', { engine: engLabel })}
-                        </span>
-                      </span>
-                      {!needsKey && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => {
-                            setAuthEngine(eng)
-                            setInlineAuthOpen((v) => !v)
-                          }}
-                        >
-                          {hasOwnKey ? t('settings.botExec.auth.editApiKey') : t('settings.botExec.auth.useApiKey')}
-                        </Button>
-                      )}
-                    </div>
-                    {showKeyForm && (
-                      <div className="stack gap-2">
-                        <SecretInput
-                          value={authApiKey}
-                          disabled={authBusy}
-                          hasSaved={hasOwnKey}
-                          savedHint={hasOwnKey ? (data.bot.executorAuth?.keyHint ?? null) : null}
-                          placeholder={
-                            eng === 'claude'
-                              ? 'ANTHROPIC_API_KEY (sk-ant-…)'
-                              : eng === 'codex'
-                                ? 'OPENAI_API_KEY (sk-…)'
-                                : 'GEMINI_API_KEY (AIza…)'
-                          }
-                          onChange={(val) => {
-                            setAuthEngine(eng)
-                            setAuthApiKey(val)
-                          }}
-                          onKeyDown={(e) => {
-                            if (isImeEvent(e)) return
-                            if (e.key === 'Enter' && authApiKey.trim()) {
-                              e.preventDefault()
-                              setAuthEngine(eng)
-                              void handleSaveAuth(eng)
-                            }
-                          }}
-                        />
-                        <div className="row gap-2 wrap">
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="primary"
-                            disabled={authBusy || !authApiKey.trim()}
-                            onClick={() => {
-                              setAuthEngine(eng)
-                              void handleSaveAuth(eng)
-                            }}
-                          >
-                            {t('settings.botExec.auth.save')}
-                          </Button>
-                          {hasOwnKey && (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="ghost"
-                              disabled={authBusy}
-                              onClick={() => void handleClearAuth()}
-                            >
-                              {t('settings.botExec.auth.clear')}
-                            </Button>
-                          )}
-                        </div>
-                      </div>
+                  <div className="bot-line-empty" data-testid="bot-settings-executor-picker-empty">
+                    <span>{t('botExecPicker.noDevicesEmpty')}</span>
+                    {onOpenDevices && (
+                      <Button type="button" size="sm" variant="secondary" onClick={onOpenDevices}>
+                        {t('botExecPicker.openDevices')}
+                      </Button>
                     )}
                   </div>
                 )
-              })()
-            )}
+              }
+
+              return (
+                <div className="bot-exec-pair-section" data-testid="bot-settings-executor-picker">
+                  <div className="bot-settings-grid-2">
+                    <label className="bot-settings-field">
+                      <span className="bot-settings-label">{t('botExecPicker.deviceLabel')}</span>
+                      <SelectField
+                        value={activeDevice?.deviceId ?? ''}
+                        disabled={busySubmit}
+                        onChange={handleDeviceChange}
+                        ariaLabel={t('botExecPicker.devicesAria')}
+                        options={pickerModel.devices.map((dev) => {
+                          const empty = dev.selectableCount === 0
+                          const dotCls = !dev.online ? 'is-off' : empty ? 'is-warn' : 'is-ok'
+                          const meta = !dev.online
+                            ? t('botExecPicker.state.offline')
+                            : empty
+                              ? t('botExecPicker.noAgentShort')
+                              : effectiveIsChief && dev.isServer
+                                ? t('botExecPicker.chiefRecTag')
+                                : undefined
+                          return {
+                            value: dev.deviceId,
+                            label: dev.name,
+                            icon: <span className={cx('bot-line-dot', dotCls)} aria-hidden />,
+                            ...(meta ? { meta } : {}),
+                          }
+                        })}
+                      />
+                    </label>
+
+                    <label className="bot-settings-field">
+                      <span className="bot-settings-label">{t('botExecPicker.engineLabel')}</span>
+                      {!activeDevice || visibleAgents.length === 0 ? (
+                        <div className="bot-exec-empty-inline" data-testid="bot-settings-executor-picker-empty">
+                          <span className="clamp-1">{t('botExecPicker.noAgentShort')}</span>
+                          {canSwitchBack ? (
+                            <button
+                              type="button"
+                              className="bot-exec-inline-link"
+                              onClick={() => applyNextSelection(fallbackSel)}
+                            >
+                              {t('botExecPicker.switchAvailable')}
+                            </button>
+                          ) : onOpenDevices ? (
+                            <button
+                              type="button"
+                              className="bot-exec-inline-link"
+                              onClick={onOpenDevices}
+                            >
+                              {t('botExecPicker.openDevices')}
+                            </button>
+                          ) : null}
+                        </div>
+                      ) : (
+                        <SelectField
+                          value={activeAgent?.key ?? ''}
+                          disabled={busySubmit}
+                          onChange={(agentKey) => applyNextSelection({ deviceId: activeDevice.deviceId, agentKey })}
+                          ariaLabel={t('botExecPicker.agentsAria')}
+                          options={visibleAgents.map((ag) => {
+                            const label = ag.executorKind === 'dsh-builtin' ? t('botExecPicker.builtinEngine') : ag.label
+                            const meta = ag.isCurrent
+                              ? t('settings.botExec.badge.current')
+                              : !ag.selectable
+                                ? engineUnavailableLabel(ag)
+                                : undefined
+                            return {
+                              value: ag.key,
+                              label,
+                              ...(meta ? { meta } : {}),
+                            }
+                          })}
+                        />
+                      )}
+                    </label>
+                  </div>
+
+                  {showChiefWarn && (
+                    <div className="bot-line-advisory" role="status" data-testid="bot-settings-executor-picker-chief-advisory">
+                      <AlertTriangle size={13} aria-hidden />
+                      <span>{t('botExecPicker.chiefNonServerWarn', { device: activeDevice?.name ?? '' })}</span>
+                    </div>
+                  )}
+
+                  {selected && (selected.executorEngine === 'claude' || selected.executorEngine === 'codex' || selected.executorEngine === 'antigravity') && !selected.authReady && selected.online && selected.enabledInPhase && (
+                    (() => {
+                      const eng = selected.executorEngine
+                      const engLabel = executorEngineDisplayName(eng, selected.executorKind)
+                      const hasOwnKey = Boolean(data.bot.executorAuth?.configured && data.bot.executorAuth.engine === eng)
+                      return (
+                        <div
+                          className="bot-exec-inline-auth is-warn"
+                          data-testid="bot-exec-inline-auth"
+                        >
+                          <div className="bot-exec-auth-row">
+                            <span className="bot-exec-auth-copy">
+                              <KeyRound size={12.5} aria-hidden />
+                              <span>{t('settings.botExec.auth.inlineNeedsKey', { engine: engLabel })}</span>
+                            </span>
+                          </div>
+                          <div className="stack gap-2">
+                            <SecretInput
+                              value={authApiKey}
+                              disabled={authBusy}
+                              hasSaved={hasOwnKey}
+                              savedHint={hasOwnKey ? (data.bot.executorAuth?.keyHint ?? null) : null}
+                              placeholder={
+                                eng === 'claude'
+                                  ? 'ANTHROPIC_API_KEY (sk-ant-…)'
+                                  : eng === 'codex'
+                                    ? 'OPENAI_API_KEY (sk-…)'
+                                    : 'GEMINI_API_KEY (AIza…)'
+                              }
+                              onChange={(val) => {
+                                setAuthEngine(eng)
+                                setAuthApiKey(val)
+                              }}
+                              onKeyDown={(e) => {
+                                if (isImeEvent(e)) return
+                                if (e.key === 'Enter' && authApiKey.trim()) {
+                                  e.preventDefault()
+                                  setAuthEngine(eng)
+                                  void handleSaveAuth(eng)
+                                }
+                              }}
+                            />
+                            <div className="row gap-2 wrap">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="primary"
+                                disabled={authBusy || !authApiKey.trim()}
+                                onClick={() => {
+                                  setAuthEngine(eng)
+                                  void handleSaveAuth(eng)
+                                }}
+                              >
+                                {t('settings.botExec.auth.save')}
+                              </Button>
+                              {hasOwnKey && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  disabled={authBusy}
+                                  onClick={() => void handleClearAuth()}
+                                >
+                                  {t('settings.botExec.auth.clear')}
+                                </Button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      )
+                    })()
+                  )}
+                </div>
+              )
+            })()}
 
             {selected && blockingReasons.length > 0 && (
               <div className="bot-exec-reject-box" data-testid="bot-exec-blocking-reasons">
@@ -646,35 +759,15 @@ export function BotExecutorPanel({
               </div>
             )}
 
-            {executorChanged && submitAllowed && (
-              <div className="bot-exec-handoff-box" data-testid="bot-exec-handoff-options">
-                <div className="bot-exec-handoff-title">
-                  <FileText size={13} aria-hidden />
-                  <span>{t('settings.botExec.handoff.title')}</span>
-                </div>
-                <label className="bot-exec-handoff-check">
-                  <input
-                    type="checkbox"
-                    checked={gracefulHandoff}
-                    disabled={busySubmit}
-                    onChange={(e) => setGracefulHandoff(e.target.checked)}
-                  />
-                  <span>{t('settings.botExec.handoff.graceful')}</span>
-                </label>
-                <label className="bot-exec-handoff-check">
-                  <input
-                    type="checkbox"
-                    checked={notifyNewExecutor}
-                    disabled={busySubmit}
-                    onChange={(e) => setNotifyNewExecutor(e.target.checked)}
-                  />
-                  <span>{t('settings.botExec.handoff.notify')}</span>
-                </label>
-                <span className="settings-hint">{t('settings.botExec.handoff.note')}</span>
-              </div>
-            )}
+            {modelSection && <div className="bot-exec-divider" aria-hidden />}
 
             {modelSection}
+
+            {switching && (
+              <div className="bot-exec-switching-bar" role="status">
+                <span>{t('settings.botExec.handoff.inProgress')}</span>
+              </div>
+            )}
 
             <button
               type="button"
@@ -701,6 +794,42 @@ export function BotExecutorPanel({
                     {t('common.refresh')}
                   </Button>
                 </div>
+
+                {/* Handoff options tucked cleanly under Advanced (both enabled by default) */}
+                <details className="bot-exec-fold" data-testid="bot-exec-handoff-options">
+                  <summary>
+                    <span className="row gap-2">
+                      <FileText size={14} aria-hidden />
+                      <span>{t('settings.botExec.handoff.title')}</span>
+                    </span>
+                    <Pill tone={gracefulHandoff || notifyNewExecutor ? 'ok' : undefined}>
+                      {gracefulHandoff || notifyNewExecutor
+                        ? t('settings.botExec.handoff.badgeOn')
+                        : t('settings.botExec.handoff.badgeOff')}
+                    </Pill>
+                  </summary>
+                  <div className="bot-exec-fold-body">
+                    <label className="bot-exec-handoff-check">
+                      <input
+                        type="checkbox"
+                        checked={gracefulHandoff}
+                        disabled={busySubmit}
+                        onChange={(e) => setGracefulHandoff(e.target.checked)}
+                      />
+                      <span>{t('settings.botExec.handoff.graceful')}</span>
+                    </label>
+                    <label className="bot-exec-handoff-check">
+                      <input
+                        type="checkbox"
+                        checked={notifyNewExecutor}
+                        disabled={busySubmit}
+                        onChange={(e) => setNotifyNewExecutor(e.target.checked)}
+                      />
+                      <span>{t('settings.botExec.handoff.notify')}</span>
+                    </label>
+                    <span className="settings-hint">{t('settings.botExec.handoff.note')}</span>
+                  </div>
+                </details>
 
                 {selected && (
                   <details className="bot-exec-fold" data-testid="bot-exec-parity-panel">
@@ -1151,13 +1280,17 @@ export function BotExecutorPanel({
                   data-testid="bot-exec-submit-btn"
                   onClick={() => void handleSwitch()}
                 >
-                  {busySubmit
-                    ? t('common.saving')
-                    : modelSection
-                      ? t('common.save')
-                      : selected?.isCurrent
-                        ? t('settings.botExec.alreadyCurrent')
-                        : t('settings.botExec.switchBtn')}
+                  {switching
+                    ? t('settings.botExec.switching')
+                    : busySubmit
+                      ? t('common.saving')
+                      : executorChanged && modelSection
+                        ? t('settings.botExec.switchAndSave')
+                        : modelSection
+                          ? t('common.save')
+                          : selected?.isCurrent
+                            ? t('settings.botExec.alreadyCurrent')
+                            : t('settings.botExec.switchBtn')}
                 </Button>
               </div>
             </div>

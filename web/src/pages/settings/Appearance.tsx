@@ -54,7 +54,7 @@ export function Appearance() {
             <SidebarStylePicker
               label={t('settings.look.sidebarStyle')}
               value={p.sidebarStyle}
-              onChange={(v) => { applySidebarStyle(v); setPrefs({ sidebarStyle: v }, 'sidebarStyle') }}
+              onChange={(v) => { applySidebarStyle(v); setPrefs({ sidebarStyle: v, sidebarStyleExplicit: true }, 'sidebarStyle') }}
             />
           </Row>
         )}

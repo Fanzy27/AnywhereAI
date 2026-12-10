@@ -779,12 +779,13 @@ export function PhonePush({ children, onBack, pushKey }: { children: ReactNode; 
 }
 
 /* ---------- conversation navigation bar ---------- */
-export function PhoneConvBar({ title, agent, sessionState, workingMode, onBack, backLabel, keeperSubtitle, onOpenProfile, openFilesCount = 0, onOpenFiles, actions }: {
+export function PhoneConvBar({ title, agent, sessionState, workingMode, onBack, backLabel, keeperSubtitle, onOpenProfile, openFilesCount = 0, onOpenFiles, ownershipPill, actions }: {
   title: string; agent?: Agent; sessionState?: 'running' | 'waiting_user' | 'idle'; workingMode?: WorkingMode; onBack: () => void
   backLabel?: string
   keeperSubtitle?: string
   onOpenProfile?: () => void
   openFilesCount?: number; onOpenFiles?: () => void
+  ownershipPill?: { label: string; urgent?: boolean; onClick: () => void }
   actions?: { label: string; onClick: () => void; danger?: boolean }[]
 }) {
   const t = useT(); const { devices, online } = useStore()
@@ -832,6 +833,16 @@ export function PhoneConvBar({ title, agent, sessionState, workingMode, onBack, 
         <div className="ph-conv-title">{titleBody}</div>
       )}
       <div className="ph-conv-end">
+        {ownershipPill && (
+          <button
+            type="button"
+            className={cx('ph-lease-micro-pill', ownershipPill.urgent && 'is-urgent')}
+            data-testid="phone-ownership-pill"
+            onClick={ownershipPill.onClick}
+          >
+            {ownershipPill.label}
+          </button>
+        )}
         {openFilesCount > 0 && onOpenFiles && (
           <button
             type="button"

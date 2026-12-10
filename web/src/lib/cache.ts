@@ -15,8 +15,10 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 /* ---------------- memory + persisted snapshot ---------------- */
 
 interface Entry { value: unknown; at: number }
+interface InFlightEntry { promise: Promise<unknown>; gen: number }
 const mem = new Map<string, Entry>()
-const inFlight = new Map<string, Promise<unknown>>()
+const inFlight = new Map<string, InFlightEntry>()
+const fetchGen = new Map<string, number>()
 const keyListeners = new Map<string, Set<() => void>>()
 const LS_PREFIX = 'aa.cache.'
 const LS_MAX_BYTES = 200_000   // one snapshot larger than this is not worth the main-thread JSON cost
@@ -168,6 +170,8 @@ export function put<T>(key: string, value: T, persist: boolean | string = false)
 
 /** Drop a cached value (after a destructive change that makes the snapshot wrong). */
 export function invalidate(key: string, persistKey?: string) {
+  fetchGen.set(key, (fetchGen.get(key) ?? 0) + 1)
+  inFlight.delete(key)
   mem.delete(key)
   pendingPersist.delete(key)
   const storageKey = persistKey ?? key
@@ -255,20 +259,41 @@ export function useCached<T>(key: string, fetcher: () => Promise<T> | T, opts: C
     const mine = ++seq.current
     setState((s) => ({ ...s, refreshing: true }))
     try {
-      let pending = inFlight.get(key) as Promise<T> | undefined
-      if (!pending) {
-        pending = Promise.resolve(fetchRef.current()).then((value) => {
-          put(key, value, storageKey ?? false)
+      const existing = inFlight.get(key)
+      // An explicit forced refresh (`force && coalesceMs === 0`, e.g. right after DELETE/POST/PATCH) must NEVER join
+      // an older in-flight poll that started before the mutation committed, or stale pre-mutation rows snap back.
+      const reuseExisting = Boolean(existing) && !(force && coalesceMs === 0)
+      let pending: Promise<T>
+      let pendingGen: number
+      if (reuseExisting && existing) {
+        pending = existing.promise as Promise<T>
+        pendingGen = existing.gen
+      } else {
+        const gen = (fetchGen.get(key) ?? 0) + 1
+        fetchGen.set(key, gen)
+        pendingGen = gen
+        const nextPromise = Promise.resolve(fetchRef.current()).then((value) => {
+          if (fetchGen.get(key) === gen) {
+            put(key, value, storageKey ?? false)
+          }
           return value
         })
-        inFlight.set(key, pending)
-        void pending.finally(() => { if (inFlight.get(key) === pending) inFlight.delete(key) }).catch(() => {})
+        const entry: InFlightEntry = { promise: nextPromise, gen }
+        inFlight.set(key, entry)
+        void nextPromise.finally(() => { if (inFlight.get(key) === entry) inFlight.delete(key) }).catch(() => {})
+        pending = nextPromise
       }
       const fetched = await pending
       if (mine !== seq.current) return
       const updated = snapshot<T>(key, storageKey)
+      if (fetchGen.get(key) !== pendingGen && !updated) {
+        setState((s) => (s.refreshing ? { ...s, refreshing: false } : s))
+        return
+      }
       // `put` may have kept the previous (structurally equal) reference; prefer it so `data` identity stays stable.
-      const value = updated && sameJsonValue(updated.value, fetched) ? updated.value : fetched
+      const value = updated && (fetchGen.get(key) !== pendingGen || sameJsonValue(updated.value, fetched))
+        ? updated.value
+        : fetched
       setState((s) => (s.key === key && s.data === value && !s.error && !s.refreshing && s.at === (updated?.at ?? s.at)
         ? s
         : { key, data: value, at: updated?.at ?? Date.now(), error: null, refreshing: false }))

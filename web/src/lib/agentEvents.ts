@@ -337,6 +337,9 @@ class FlatFolder {
   private turn = 0
   private maxTurn = 0
   private turnOpen = false
+  private lastNodeWasPrompt = false
+  private turnHasPrompt = false
+  private turnHasAssistant = false
   private orphanTurn: number | undefined
   private orphanStartedAt: number | undefined
   private running = false
@@ -381,7 +384,31 @@ class FlatFolder {
     const idx = this.nodes.length
     this.nodes.push(n)
     this.index.set(`${n.k}:${n.id}`, idx)
+    this.lastNodeWasPrompt = n.k === 'user' || n.k === 'hub'
     return idx
+  }
+
+  /**
+   * When a new visible `user` prompt arrives inside an already-prompted (or already-answering) open turn
+   * (e.g. mid-turn steer / follow-up), seal prior streaming thought/text lanes so subsequent deltas create
+   * fresh nodes BELOW the new prompt rather than mutating older nodes above it.
+   */
+  private breakActiveStreamsForMidTurnPrompt(at: number): void {
+    if (this.activeAssistants.size > 0) {
+      for (const idx of this.activeAssistants) {
+        const n = this.nodes[idx]
+        if (n && n.k === 'assistant' && n.streaming) this.nodes[idx] = { ...n, streaming: false }
+      }
+      this.activeAssistants.clear()
+    }
+    this.endThoughts(at)
+    const prefix = `${this.turn}\u0000`
+    for (const key of [...this.thoughtNodes.keys()]) {
+      if (key.startsWith(prefix)) this.thoughtNodes.delete(key)
+    }
+    for (const key of [...this.textNodes.keys()]) {
+      if (key.startsWith(prefix)) this.textNodes.delete(key)
+    }
   }
 
   private getIdx(k: TNode['k'], id: string): number | undefined {
@@ -478,13 +505,21 @@ class FlatFolder {
         if (ev.origin?.kind === 'automation' && !fromChief && !fromProjectBot) {
           this.put({ k: 'hub', id: ev.id, text: cleanText, ...(ev.origin.source ? { source: ev.origin.source } : {}), at: ev.at, turn: this.turnOpen ? this.turn : 0 })
         } else {
+          if (this.turnOpen && (this.turnHasPrompt || this.turnHasAssistant)) {
+            this.breakActiveStreamsForMidTurnPrompt(ev.at)
+          }
           this.put({ k: 'user', id: ev.id, text: cleanText, from: fromChief ? 'chief' : fromProjectBot ? 'project_bot' : 'you', attachments: ev.attachments, at: ev.at })
         }
+        if (this.turnOpen) this.turnHasPrompt = true
         break
       }
       case 'message':
         if (ev.role === 'user') {
+          if (this.turnOpen && (this.turnHasPrompt || this.turnHasAssistant)) {
+            this.breakActiveStreamsForMidTurnPrompt(ev.at)
+          }
           this.put({ k: 'user', id: ev.id, text: stripPreTurnContext(ev.text), from: ev.from ?? 'you', at: ev.at })
+          if (this.turnOpen) this.turnHasPrompt = true
         } else {
           // A standalone hub/receipt `message` arriving after a completed turn must get its own turn slot so it
           // never merges into and hides the previous user turn's real answer via `autoFoldBotTurn` + `finalAnswerIds`.
@@ -499,6 +534,8 @@ class FlatFolder {
         this.turn = ev.turn
         if (ev.turn > this.maxTurn) this.maxTurn = ev.turn
         this.turnOpen = true
+        this.turnHasPrompt = this.lastNodeWasPrompt
+        this.turnHasAssistant = false
         this.orphanTurn = undefined
         this.orphanStartedAt = undefined
         this.running = true
@@ -565,6 +602,8 @@ class FlatFolder {
           ...(workedMs !== undefined ? { workedMs } : {}),
         }
         this.turnOpen = false
+        this.turnHasPrompt = false
+        this.turnHasAssistant = false
         this.orphanTurn = undefined
         this.orphanStartedAt = undefined
         this.turnsDirty = true
@@ -597,6 +636,7 @@ class FlatFolder {
         this.endThoughts(ev.at)
         const tNo = this.activeTurnForContent(ev.at)
         this.resumeForegroundWork(tNo, ev.at)
+        this.turnHasAssistant = true
         const idx = this.assistantIdxFor(ev.id, tNo, ev.at, ev.seq)
         const cur = this.nodes[idx] as Extract<TNode, { k: 'assistant' }>
         this.nodes[idx] = { ...cur, text: cur.text + ev.text, ...(ev.seq !== undefined ? { seq: ev.seq } : {}) }

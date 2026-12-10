@@ -4,15 +4,18 @@
 // tables, ```query blocks (live tasks from the store), and agent provenance markers  <!-- agent:名字@35m -->
 // which are hidden and shown as a purple bar + "written by … · undo".
 import { Fragment, memo, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { Image as ImageIcon, ImageOff, RefreshCw, Undo2 } from 'lucide-react'
+import { ClipboardList, Image as ImageIcon, ImageOff, Lightbulb, RefreshCw, Scale, ShieldAlert, Undo2 } from 'lucide-react'
 import { Check, FileText, Info, AiMark, Pencil, Plus, TriangleAlert } from '../../ui/icons'
 import type { TodoItem } from '../../data/types'
 import { NOW, ymd } from '../../lib/clock'
 import { projectDirOf } from '../../lib/docTree'
+import { VAULT_ATLAS_END, VAULT_ATLAS_START } from '../../../../packages/docs/src/docSchemas.ts'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
+import { useMedia } from '../../lib/router'
 import { relTime } from '../../lib/format'
-import { Button, Check_, cx } from '../../ui'
+import { Button, cx } from '../../ui'
+import { TodoRow } from '../../features/todo-launch/TodoRow'
 import { TodoSessionChip } from '../../features/todo-launch/TodoSessionChip'
 import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
 import { fetchDocAssetBlobUrl, invalidateDocAssetUrl } from '../../lib/api/docAssets'
@@ -21,17 +24,24 @@ import { normalizeDocTarget, normalizeWorkerTarget } from '../../features/chat/w
 import { parseFrontmatter } from './validate'
 import { isFenceClose, parseFenceOpen } from './liveEdit'
 import {
+  classifyDocsEmbedKind,
   classifyImageSource,
   isImageAssetPath,
   parseAltSizeHint,
   parseMdImageTarget,
   parseObsidianImageSpec,
+  parseStandaloneEmbedLine,
   parseStandaloneImageLine,
+  type DocsEmbedKind,
 } from './docMedia'
+import { MathRender } from './MathRender'
+import { DocsEmbedBlock, DocsMermaidBlock } from './MultimodalBlocks'
 
 export interface MdCtx {
   resolve: (target: string) => { path: string; title: string } | null
   open: (path: string) => void
+  /** Read a loaded Vault document body (used by inline HTML / CSV embeds). */
+  readDocBody?: (path: string) => string | undefined
   /** Document path currently rendered in Docs page, used to bind task lines and resolve relative images. */
   docPath?: string
   /** Open the TodoDetailSheet for a task item directly from the Docs page / QueryBlock. */
@@ -108,6 +118,26 @@ const takeMark = (line: string): { text: string; mark?: Mark } => {
   return mark ? { text: text.trimEnd(), mark } : { text }
 }
 
+export type CalloutKind = 'agent' | 'info' | 'warn' | 'summary' | 'decision' | 'risk' | 'tip'
+
+const CALLOUT_ALIAS: Readonly<Record<string, CalloutKind>> = {
+  agent: 'agent',
+  info: 'info',
+  note: 'info',
+  warn: 'warn',
+  warning: 'warn',
+  summary: 'summary',
+  tldr: 'summary',
+  abstract: 'summary',
+  decision: 'decision',
+  risk: 'risk',
+  danger: 'risk',
+  caution: 'risk',
+  tip: 'tip',
+  hint: 'tip',
+  important: 'tip',
+}
+
 /* ============================== parsing ============================== */
 interface ListItem { text: string; depth: number; task?: boolean; done?: boolean; mark?: Mark; line: number; ordered: boolean; num?: number }
 /** Every block carries its 0-based source line range [from, to] so the live editor can swap exactly those lines for a textarea. */
@@ -115,12 +145,49 @@ export type Block =
   | { k: 'h'; level: number; text: string; mark?: Mark; from: number; to: number }
   | { k: 'p'; lines: string[]; mark?: Mark; from: number; to: number }
   | { k: 'image'; src: string; alt: string; title?: string; width?: number; height?: number; wikilink?: boolean; mark?: Mark; from: number; to: number }
+  | { k: 'embed'; mediaKind: DocsEmbedKind; src: string; alt: string; width?: number; height?: number; wikilink?: boolean; mark?: Mark; from: number; to: number }
+  | { k: 'mermaid'; text: string; from: number; to: number }
+  | { k: 'math'; text: string; from: number; to: number }
+  | { k: 'details'; summary: string; defaultOpen: boolean; children: Block[]; from: number; to: number }
+  | { k: 'atlas'; children: Block[]; from: number; to: number }
   | { k: 'list'; items: ListItem[]; ordered: boolean; from: number; to: number }
-  | { k: 'quote'; callout?: 'agent' | 'info' | 'warn'; title?: string; paras: string[][]; mark?: Mark; from: number; to: number }
+  | { k: 'quote'; callout?: CalloutKind; fold?: 'open' | 'closed'; title?: string; paras: string[][]; mark?: Mark; from: number; to: number }
   | { k: 'code'; lang: string; text: string; from: number; to: number }
   | { k: 'query'; text: string; from: number; to: number }
   | { k: 'table'; head: string[]; rows: string[][]; align?: ('left' | 'center' | 'right' | undefined)[]; mark?: Mark; from: number; to: number }
   | { k: 'hr'; from: number; to: number }
+
+/** Canonical `data-kind` token for a block (used by LiveDoc click decoupling and styling). */
+export function blockKindOf(b: Block): string {
+  if (b.k === 'h') return `h${b.level}`
+  if (b.k === 'quote' && b.callout) return 'callout'
+  if (b.k === 'embed') {
+    if (b.mediaKind === 'audio' || b.mediaKind === 'video') return 'media-embed'
+    return `${b.mediaKind}-embed`
+  }
+  return b.k
+}
+
+const INTERACTIVE_BLOCK_KINDS = new Set<string>([
+  'mermaid',
+  'html-embed',
+  'media-embed',
+  'pdf-embed',
+  'csv-embed',
+  'details',
+  'atlas',
+  'math',
+  'callout',
+])
+
+/**
+ * True when clicking inside the block MUST be consumed for reading interaction (expand `<details>`,
+ * zoom Mermaid, play audio/video, scroll PDF/CSV, read callouts/math) rather than flipping into raw Markdown.
+ * Source editing for these blocks is entered explicitly via the top-right `✎` (`[data-edit-block="1"]`) button.
+ */
+export function isInteractiveBlockKind(kind: string): boolean {
+  return INTERACTIVE_BLOCK_KINDS.has(kind)
+}
 
 const isTableSep = (s: string) => s.includes('|') && /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$/.test(s)
 const tableAlign = (s: string): ('left' | 'center' | 'right' | undefined)[] =>
@@ -171,10 +238,38 @@ const cells = (s: string): string[] => {
 }
 const HR_RE = /^\s*(-{3,}|\*{3,}|_{3,})\s*$/
 const LIST_RE = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/
-const startsBlock = (s: string) =>
-  /^(#{1,6}\s|\s*(`{3,}|~{3,})|\s*>|\s*([-*+]|\d+[.)])\s)/.test(s)
-  || HR_RE.test(s)
-  || parseStandaloneImageLine(takeMark(s).text) !== null
+const DETAILS_OPEN_RE = /^\s*<details(\s+[^>]*)?>/i
+const CALLOUT_HEAD_RE = /^\[!(agent|info|note|warn|warning|summary|tldr|abstract|decision|risk|danger|caution|tip|hint|important)\]([+-])?\s*(.*)$/i
+
+/**
+ * Inspect whether a line opens a standalone display math block (`$$...$$`).
+ * - Single-line block: `$$ expr $$` with no trailing text after the closing `$$`.
+ * - Multi-line block: opens with `$$` and does NOT contain a closing `$$` on the same line
+ *   (so prose like `$$x^2$$ is quadratic` stays a normal paragraph and never swallows the rest of the doc).
+ */
+export function classifyDisplayMathLine(line: string): { kind: 'single'; text: string } | { kind: 'multiline'; rest: string } | null {
+  const trimmed = line.trim()
+  if (!trimmed.startsWith('$$')) return null
+  const afterOpen = trimmed.slice(2)
+  const closeIdx = afterOpen.indexOf('$$')
+  if (closeIdx >= 0) {
+    const inner = afterOpen.slice(0, closeIdx).trim()
+    const trailing = afterOpen.slice(closeIdx + 2).trim()
+    if (!trailing && inner) return { kind: 'single', text: inner }
+    return null
+  }
+  return { kind: 'multiline', rest: afterOpen.trim() }
+}
+
+const startsBlock = (s: string) => {
+  if (/^(#{1,6}\s|\s*(`{3,}|~{3,})|\s*>|\s*([-*+]|\d+[.)])\s)/.test(s)) return true
+  if (HR_RE.test(s)) return true
+  if (DETAILS_OPEN_RE.test(s)) return true
+  if (classifyDisplayMathLine(s) !== null) return true
+  if (s.includes(VAULT_ATLAS_START)) return true
+  const cleaned = takeMark(s).text
+  return parseStandaloneImageLine(cleaned) !== null || parseStandaloneEmbedLine(cleaned) !== null
+}
 
 /** First body line (0-based) after the frontmatter, or 0 when there is none / it is unclosed. */
 export function bodyStart(body: string): number {
@@ -193,12 +288,87 @@ export function parseLines(lines: string[], start: number, end: number): Block[]
     const line = lines[i]
     if (!line.trim()) { i++; continue }
 
+    // Vault atlas auto-maintained block in memory.md -> collapsed by default
+    if (line.includes(VAULT_ATLAS_START)) {
+      const from = i
+      let closeIdx = -1
+      for (let j = i + 1; j < stop; j++) {
+        if (lines[j]!.includes(VAULT_ATLAS_END)) { closeIdx = j; break }
+      }
+      const to = closeIdx >= 0 ? closeIdx : stop - 1
+      const children = parseLines(lines, from + 1, closeIdx >= 0 ? closeIdx : stop)
+      out.push({ k: 'atlas', children, from, to })
+      i = to + 1
+      continue
+    }
+
+    // Obsidian-compatible <details><summary>...</summary>...</details> collapsible block
+    const detOpen = DETAILS_OPEN_RE.exec(line)
+    if (detOpen) {
+      const from = i
+      const defaultOpen = /\bopen\b/i.test(detOpen[1] ?? '')
+      let depth = 0
+      let closeIdx = -1
+      for (let j = i; j < stop; j++) {
+        const l = lines[j]!
+        const opens = (l.match(/<details(?:\s+[^>]*)?>/gi) ?? []).length
+        const closes = (l.match(/<\/details\s*>/gi) ?? []).length
+        depth += opens - closes
+        if (depth <= 0 && closes > 0) { closeIdx = j; break }
+      }
+      const to = closeIdx >= 0 ? closeIdx : stop - 1
+      const rawSlice = lines.slice(from, to + 1).join('\n')
+      let innerRaw = rawSlice.replace(/^\s*<details(?:\s+[^>]*)?>/i, '')
+      if (closeIdx >= 0) innerRaw = innerRaw.replace(/<\/details\s*>\s*$/i, '')
+      let summary = ''
+      const sumMatch = /<summary(?:\s+[^>]*)?>([\s\S]*?)<\/summary\s*>/i.exec(innerRaw)
+      if (sumMatch) {
+        summary = sumMatch[1]!.replace(/<[^>]+>/g, '').trim()
+        innerRaw = innerRaw.slice(0, sumMatch.index) + innerRaw.slice(sumMatch.index + sumMatch[0].length)
+      }
+      const innerLines = innerRaw.replace(/^\r?\n/, '').split('\n')
+      const children = parseLines(innerLines, 0, innerLines.length)
+      out.push({ k: 'details', summary, defaultOpen, children, from, to })
+      i = to + 1
+      continue
+    }
+
+    // Display math block (`$$...$$` single-line or multi-line)
+    const mathStart = classifyDisplayMathLine(line)
+    if (mathStart) {
+      const from = i
+      if (mathStart.kind === 'single') {
+        out.push({ k: 'math', text: mathStart.text, from, to: i })
+        i++
+        continue
+      }
+      const buf: string[] = mathStart.rest ? [mathStart.rest] : []
+      i++
+      while (i < stop) {
+        const curLine = lines[i]!
+        const closeM = /^(.*?)\$\$\s*$/.exec(curLine)
+        if (closeM) {
+          if (closeM[1]!.trim()) buf.push(closeM[1]!.trimEnd())
+          break
+        }
+        buf.push(curLine)
+        i++
+      }
+      const to = Math.min(i, stop - 1)
+      if (i < stop) i++
+      out.push({ k: 'math', text: buf.join('\n').trim(), from, to })
+      continue
+    }
+
     const fo = parseFenceOpen(line)
     if (fo) {
       const from = i; const buf: string[] = []; i++
       while (i < stop && !isFenceClose(lines[i], fo.ch, fo.len)) buf.push(lines[i++])
       const to = Math.min(i, stop - 1); i++
-      out.push(fo.info === 'query' ? { k: 'query', text: buf.join('\n'), from, to } : { k: 'code', lang: fo.info, text: buf.join('\n'), from, to })
+      const infoLow = fo.info.trim().toLowerCase()
+      if (infoLow === 'query') out.push({ k: 'query', text: buf.join('\n'), from, to })
+      else if (infoLow === 'mermaid') out.push({ k: 'mermaid', text: buf.join('\n'), from, to })
+      else out.push({ k: 'code', lang: fo.info, text: buf.join('\n'), from, to })
       continue
     }
     const h = line.match(/^(#{1,6})\s+(.*)$/)
@@ -206,6 +376,23 @@ export function parseLines(lines: string[], start: number, end: number): Block[]
     if (HR_RE.test(line)) { out.push({ k: 'hr', from: i, to: i }); i++; continue }
 
     const imgLine = takeMark(line)
+    const embedRef = parseStandaloneEmbedLine(imgLine.text)
+    if (embedRef) {
+      out.push({
+        k: 'embed',
+        mediaKind: embedRef.kind,
+        src: embedRef.src,
+        alt: embedRef.alt,
+        ...(embedRef.width !== undefined ? { width: embedRef.width } : {}),
+        ...(embedRef.height !== undefined ? { height: embedRef.height } : {}),
+        ...(embedRef.wikilink ? { wikilink: true } : {}),
+        ...(imgLine.mark ? { mark: imgLine.mark } : {}),
+        from: i,
+        to: i,
+      })
+      i++
+      continue
+    }
     const imgRef = parseStandaloneImageLine(imgLine.text)
     if (imgRef) {
       out.push({
@@ -238,14 +425,20 @@ export function parseLines(lines: string[], start: number, end: number): Block[]
     if (/^\s*>/.test(line)) {
       const from = i; const raw: string[] = []
       while (i < stop && /^\s*>/.test(lines[i])) raw.push(lines[i++].replace(/^\s*>\s?/, ''))
-      let callout: 'agent' | 'info' | 'warn' | undefined, title: string | undefined
+      let callout: CalloutKind | undefined, fold: 'open' | 'closed' | undefined, title: string | undefined
       let mark: Mark | undefined
       const first = takeMark(raw[0] ?? '')
-      const c = first.text.match(/^\[!(agent|info|warn)\]\s*(.*)$/i)
-      if (c) { callout = c[1].toLowerCase() as typeof callout; title = c[2].trim() || undefined; mark = first.mark; raw.shift() }
+      const c = first.text.match(CALLOUT_HEAD_RE)
+      if (c) {
+        callout = CALLOUT_ALIAS[c[1]!.toLowerCase()]
+        fold = c[2] === '-' ? 'closed' : c[2] === '+' ? 'open' : undefined
+        title = c[3]!.trim() || undefined
+        mark = first.mark
+        raw.shift()
+      }
       const paras: string[][] = [[]]
       for (const r of raw) { const x = takeMark(r); mark = x.mark ?? mark; if (!x.text.trim()) { if (paras[paras.length - 1].length) paras.push([]) } else paras[paras.length - 1].push(x.text) }
-      out.push({ k: 'quote', callout, title, paras: paras.filter((p) => p.length), mark, from, to: i - 1 }); continue
+      out.push({ k: 'quote', callout, ...(fold ? { fold } : {}), title, paras: paras.filter((p) => p.length), mark, from, to: i - 1 }); continue
     }
     if (LIST_RE.test(line)) {
       const items: ListItem[] = []; const from = i
@@ -434,7 +627,7 @@ function DocsImage({ src, alt, title, width, height, inline, editable, ctx }: {
 }
 
 /* ============================== inline ============================== */
-const INLINE_RE = /(`[^`\n]+`)|(\*\*(?:(?!\*\*).)+\*\*)|(~~(?:(?!~~).)+~~)|(!\[\[[^\]\n]+\]\])|(!\[[^\]\n]*\]\([^)\n]+\))|(\[\[[^\]\n]+\]\])|(\[[^\]\n]+\]\([^)\n]+\))|(@(?:due|prio|project|loc|with|remind)\([^)\n]*\))|(\*[^*\s][^*\n]*\*)/g
+const INLINE_RE = /(`[^`\n]+`)|(\*\*(?:(?!\*\*).)+\*\*)|(~~(?:(?!~~).)+~~)|(!\[\[[^\]\n]+\]\])|(!\[[^\]\n]*\]\([^)\n]+\))|(\[\[[^\]\n]+\]\])|(\[[^\]\n]+\]\([^)\n]+\))|(@(?:due|prio|project|loc|with|remind)\([^)\n]*\))|((?<![\\$])\$\$(?!\s)(?:\\\$|[^$\n])+?(?<!\s|\\)\$\$(?!\$))|((?<![A-Za-z0-9_\\$])\$(?!\s)(?:\\\$|[^$\n])+?(?<!\s|\\)\$(?![A-Za-z0-9_$]))|(\*[^*\s][^*\n]*\*)/g
 
 function resolveInternalHref(rawHref: string, ctx: MdCtx): { path: string; title: string } | null {
   const clean = rawHref.trim().replace(/^<|>$/g, '').split('#')[0]!.split('?')[0]!.trim()
@@ -466,6 +659,12 @@ export function Inline({ text, ctx }: { text: string; ctx: MdCtx }): ReactNode {
       const spec = parseObsidianImageSpec(s.slice(3, -2))
       if (spec.target && isImageAssetPath(spec.target)) {
         parts.push(<DocsImage key={key} src={spec.target} alt={spec.alias ?? ''} width={spec.width} height={spec.height} inline ctx={ctx} />)
+      } else if (spec.target && classifyDocsEmbedKind(spec.target)) {
+        const hit = ctx.resolve(spec.target)
+        const label = (spec.alias ?? hit?.title ?? spec.target).trim()
+        parts.push(hit
+          ? <button key={key} type="button" className="docs-wl" onClick={() => ctx.open(hit.path)}>{label}</button>
+          : <span key={key} className="docs-wl">{label}</span>)
       } else {
         const hit = ctx.resolve(spec.target)
         const label = (spec.alias ?? hit?.title ?? spec.target).trim()
@@ -543,7 +742,15 @@ export function Inline({ text, ctx }: { text: string; ctx: MdCtx }): ReactNode {
           : <Fragment key={key}>{mm[1]}</Fragment>)
       }
     } else if (m[8]) parts.push(<span key={key} className="docs-due">{s.slice(s.indexOf('(') + 1, -1)}</span>)
-    else parts.push(<em key={key}>{s.slice(1, -1)}</em>)
+    else if (m[9]) {
+      const expr = s.slice(2, -2)
+      if (!expr.trim()) parts.push(s)
+      else parts.push(<MathRender key={key} expr={expr} />)
+    } else if (m[10]) {
+      const expr = s.slice(1, -1)
+      if (!expr.trim()) parts.push(s)
+      else parts.push(<MathRender key={key} expr={expr} />)
+    } else parts.push(<em key={key}>{s.slice(1, -1)}</em>)
     last = idx + s.length
   }
   if (last < text.length) parts.push(text.slice(last))
@@ -581,6 +788,7 @@ const Maybe = ({ mark, from, to, ctx, as, className, children }: { mark?: Mark; 
 /* ============================== query block ============================== */
 export function QueryBlock({ text, ctx, maxItems }: { text: string; ctx?: MdCtx; maxItems?: number }) {
   const { todos, toggleTodo } = useStore(); const t = useT()
+  const phone = useMedia('(max-width: 719px)')
   const [verb, ...args] = text.trim().split(/\s+/)
   const kv: Record<string, string> = {}
   for (const a of args) { const i = a.indexOf('='); if (i > 0) kv[a.slice(0, i)] = a.slice(i + 1) }
@@ -618,60 +826,22 @@ export function QueryBlock({ text, ctx, maxItems }: { text: string; ctx?: MdCtx;
       {visibleList.length === 0 && <p className="muted docs-query-empty">{t('docs.query.empty')}</p>}
       <ul className="docs-query-list">
         {visibleList.map((x) => {
-          const hasDetail = !!(x.notes || x.acceptance?.length || x.links?.length || x.detailDoc)
-          const showProj = !kv.project && Boolean(x.project || x.projectPath)
-          const hasActs = Boolean(ctx?.onOpenTodoDetail || ctx?.onStartTodo || ctx?.onOpenTodoSession)
-          const hasMeta = Boolean(showProj || x.due || x.by === 'agent' || hasActs)
-          const dueText = x.due ? (x.due.slice(0, 4) !== today.slice(0, 4) ? x.due : x.due.slice(5)) : undefined
+          const projLabel = x.project || (x.projectPath ? ctx?.resolve(x.projectPath)?.title ?? x.projectPath.split('/').pop() : undefined)
           return (
-            <li key={x.id} className="docs-todo-row">
-              <Check_ checked={x.done} onChange={() => toggleTodo(x.id)} label={x.text} />
-              <div className="docs-todo-body">
-                <div className={cx('docs-todo-title', 'grow', x.done && 'docs-struck')}>
-                  {ctx ? <Inline text={x.text} ctx={ctx} /> : x.text}
-                  {ctx && x.detailDoc && (
-                    <> <button type="button" className="docs-wl docs-todo-link" onClick={() => ctx.open(x.detailDoc!)}>{t('todoDetail.detailLinkLabel')}</button></>
-                  )}
-                  {ctx && (x.links ?? []).filter((p) => !/^https?:/.test(p)).map((p) => {
-                    const hit = ctx.resolve(p)
-                    return <Fragment key={p}> <button type="button" className="docs-wl docs-todo-link" onClick={() => ctx.open(hit?.path ?? p)}>{hit?.title ?? p}</button></Fragment>
-                  })}
-                </div>
-                {hasMeta && (
-                  <div className="docs-todo-meta">
-                    {showProj && (
-                      <button
-                        type="button"
-                        className="docs-todo-proj"
-                        onClick={() => { const p = x.projectPath ?? (x.project ? ctx?.resolve(x.project)?.path : undefined) ?? x.doc?.path; if (p && ctx) ctx.open(p) }}
-                        title={x.projectPath ?? x.project}
-                      >
-                        <span>{x.project || x.projectPath?.split('/').pop()}</span>
-                      </button>
-                    )}
-                    {dueText && <span className={cx('docs-due', x.due! < today && !x.done && 'is-late')} title={x.due}>{dueText}</span>}
-                    {x.by === 'agent' && <AiMark size={12} className="docs-agent-ic" aria-label={t('common.agent')} />}
-                    {hasActs && (
-                      <span className="docs-todo-acts">
-                        {ctx?.onOpenTodoDetail && (
-                          <button type="button" className={cx('docs-todo-detail-btn', hasDetail && 'has-detail')} onClick={() => ctx.onOpenTodoDetail!(x)} aria-label={t('todoDetail.open', { text: x.text })} title={t('todoDetail.title')}>
-                            <FileText size={13} aria-hidden />
-                          </button>
-                        )}
-                        {(ctx?.onStartTodo || ctx?.onOpenTodoSession) && (
-                          <TodoSessionChip
-                            todo={x}
-                            onStart={!x.done && ctx?.onStartTodo ? () => ctx.onStartTodo!(x) : undefined}
-                            onOpenSession={ctx?.onOpenTodoSession}
-                            className="docs-todo-chip"
-                          />
-                        )}
-                      </span>
-                    )}
-                  </div>
-                )}
-              </div>
-            </li>
+            <TodoRow
+              key={x.id}
+              todo={x}
+              today={today}
+              phone={phone}
+              variant="query"
+              hideProject={Boolean(kv.project)}
+              projectLabel={projLabel}
+              onToggle={() => toggleTodo(x.id)}
+              onOpenDetail={ctx?.onOpenTodoDetail ? () => ctx.onOpenTodoDetail!(x) : undefined}
+              onStart={!x.done && ctx?.onStartTodo ? () => ctx.onStartTodo!(x) : undefined}
+              onOpenSession={ctx?.onOpenTodoSession}
+              chipClassName="docs-todo-chip"
+            />
           )
         })}
       </ul>
@@ -695,7 +865,7 @@ export function Markdown({ body, ctx }: { body: string; ctx: MdCtx }) {
   return <div className="docs-md"><MdBlocks blocks={blocks} ctx={ctx} /></div>
 }
 
-export const MdBlocks = memo(function MdBlocks({ blocks, ctx, live }: { blocks: Block[]; ctx: MdCtx; live?: LiveHooks }) {
+export const MdBlocks = memo(function MdBlocks({ blocks, ctx, live, nested }: { blocks: Block[]; ctx: MdCtx; live?: LiveHooks; nested?: boolean }) {
   const { todos } = useStore()
   const t = useT()
   return (
@@ -703,9 +873,18 @@ export const MdBlocks = memo(function MdBlocks({ blocks, ctx, live }: { blocks: 
       {blocks.map((b) => {
         const el = renderBlock(b)
         const isH1 = b.k === 'h' && b.level === 1
-        return live
+        const kind = blockKindOf(b)
+        const interactive = isInteractiveBlockKind(kind)
+        return live && !nested
           ? (
-            <div key={b.from} className={cx('docs-live-b', `is-${b.k}`)} data-from={b.from} data-to={b.to} data-kind={b.k === 'h' ? `h${b.level}` : b.k}>
+            <div
+              key={b.from}
+              className={cx('docs-live-b', `is-${b.k}`, interactive && 'is-interactive')}
+              data-from={b.from}
+              data-to={b.to}
+              data-kind={kind}
+              data-interactive-block={interactive ? '1' : undefined}
+            >
               {!isH1 && live.onOpenBlockMenu && (
                 <button
                   type="button"
@@ -718,11 +897,30 @@ export const MdBlocks = memo(function MdBlocks({ blocks, ctx, live }: { blocks: 
                   <Plus size={13} aria-hidden />
                 </button>
               )}
+              {interactive && (
+                <button
+                  type="button"
+                  className="docs-block-edit-src"
+                  data-edit-block="1"
+                  title={t('docs.block.editSource')}
+                  aria-label={t('docs.block.editSource')}
+                >
+                  <Pencil size={12} aria-hidden />
+                  <span>{t('docs.block.editSource')}</span>
+                </button>
+              )}
               {el}
             </div>
           )
           : (
-            <div key={b.from} className={cx('docs-ro-b', `is-${b.k}`)} data-from={b.from} data-to={b.to} data-kind={b.k === 'h' ? `h${b.level}` : b.k}>
+            <div
+              key={b.from}
+              className={cx('docs-ro-b', `is-${b.k}`, interactive && 'is-interactive')}
+              data-from={nested ? undefined : b.from}
+              data-to={nested ? undefined : b.to}
+              data-kind={kind}
+              data-interactive-block={interactive ? '1' : undefined}
+            >
               {el}
             </div>
           )
@@ -731,12 +929,47 @@ export const MdBlocks = memo(function MdBlocks({ blocks, ctx, live }: { blocks: 
   )
   function renderBlock(b: Block): ReactNode {
     switch (b.k) {
-      case 'h': { const H = `h${Math.min(6, b.level + 1)}` as 'h2'; return <Maybe mark={b.mark} from={b.from} to={b.to} ctx={ctx}><H className={cx('docs-h', `docs-h${b.level}`)} data-heading-line={b.from}><Inline text={b.text} ctx={ctx} /></H></Maybe> }
+      case 'h': { const H = `h${Math.min(6, b.level + 1)}` as 'h2'; return <Maybe mark={b.mark} from={b.from} to={b.to} ctx={ctx}><H className={cx('docs-h', `docs-h${b.level}`)} data-heading-line={nested ? undefined : b.from}><Inline text={b.text} ctx={ctx} /></H></Maybe> }
       case 'p': return <Maybe mark={b.mark} from={b.from} to={b.to} ctx={ctx}><p className="docs-p">{b.lines.map((l, li) => <Fragment key={li}>{li > 0 && <br />}<Inline text={l} ctx={ctx} /></Fragment>)}</p></Maybe>
       case 'image': return (
         <Maybe mark={b.mark} from={b.from} to={b.to} ctx={ctx}>
           <DocsImage src={b.src} alt={b.alt} title={b.title} width={b.width} height={b.height} editable={Boolean(live)} ctx={ctx} />
         </Maybe>
+      )
+      case 'embed': return (
+        <Maybe mark={b.mark} from={b.from} to={b.to} ctx={ctx}>
+          <DocsEmbedBlock
+            kind={b.mediaKind}
+            src={b.src}
+            alt={b.alt}
+            height={b.height}
+            docPath={ctx.docPath}
+            resolveDoc={ctx.resolve}
+            readDocBody={ctx.readDocBody}
+            onOpenDoc={ctx.open}
+          />
+        </Maybe>
+      )
+      case 'mermaid': return <DocsMermaidBlock text={b.text} />
+      case 'math': return <MathRender expr={b.text} display />
+      case 'details': return (
+        <details className="docs-details" open={b.defaultOpen || undefined} data-preview="details">
+          <summary className="docs-details-sum">{b.summary || t('docs.details.defaultSummary')}</summary>
+          <div className="docs-details-body">
+            <MdBlocks blocks={b.children} ctx={ctx} nested />
+          </div>
+        </details>
+      )
+      case 'atlas': return (
+        <details className="docs-details docs-atlas-details" data-testid="memory-vault-atlas" data-preview="atlas">
+          <summary className="docs-details-sum">
+            <span>{t('docs.memory.atlasTitle')}</span>
+            <span className="docs-atlas-badge">{t('docs.memory.atlasAuto')}</span>
+          </summary>
+          <div className="docs-details-body">
+            <MdBlocks blocks={b.children} ctx={ctx} nested />
+          </div>
+        </details>
       )
       case 'hr': return <hr className="hr" />
       case 'code': return <pre className="docs-pre scroll-x" tabIndex={live ? undefined : 0}><code>{b.text}</code></pre>
@@ -744,11 +977,9 @@ export const MdBlocks = memo(function MdBlocks({ blocks, ctx, live }: { blocks: 
       case 'list': {
         const cls = cx('docs-list', b.items.some((x) => x.task) && 'docs-tasks')
         const items = b.items.map((it) => {
-              const matchedTodo = it.task && ctx.docPath ? todos.find((x) => x.doc?.path === ctx.docPath && x.doc?.line === it.line + 1) : undefined
-              const hasInlineDetail = matchedTodo?.detailDoc ? it.text.includes(`[[${matchedTodo.detailDoc}`) : false
-              const extraLinks = (matchedTodo?.links ?? []).filter((p) => !/^https?:/.test(p) && !it.text.includes(`[[${p}`))
+              const matchedTodo = !nested && it.task && ctx.docPath ? todos.find((x) => x.doc?.path === ctx.docPath && x.doc?.line === it.line + 1) : undefined
               const hasDetail = !!(matchedTodo && (matchedTodo.notes || matchedTodo.acceptance?.length || matchedTodo.links?.length || matchedTodo.detailDoc))
-              const box = it.task && (live
+              const box = it.task && (live && !nested
                 ? <button type="button" className={cx('docs-cb', 'is-live', it.done && 'is-done')} role="checkbox" aria-checked={!!it.done} aria-label={t(it.done ? 'docs.task.done' : 'docs.task.open') + ' · ' + it.text.replace(/\s*@\w+\([^)\n]*\)/g, '').trim()}
                     onClick={() => live.onToggleTask(it.line)}>{it.done && <Check size={12} strokeWidth={3} aria-hidden />}</button>
                 : <span className={cx('docs-cb', it.done && 'is-done')} role="img" aria-label={t(it.done ? 'docs.task.done' : 'docs.task.open')}>{it.done && <Check size={12} strokeWidth={3} aria-hidden />}</span>)
@@ -758,13 +989,6 @@ export const MdBlocks = memo(function MdBlocks({ blocks, ctx, live }: { blocks: 
                   {box}
                   <span className={cx('docs-li-t', it.task && 'grow', it.done && 'docs-struck')}>
                     <Inline text={it.text} ctx={ctx} />
-                    {matchedTodo?.detailDoc && !hasInlineDetail && (
-                      <> <button type="button" className="docs-wl docs-todo-link" onClick={() => ctx.open(matchedTodo.detailDoc!)}>{t('todoDetail.detailLinkLabel')}</button></>
-                    )}
-                    {extraLinks.map((p) => {
-                      const hit = ctx.resolve(p)
-                      return <Fragment key={p}> <button type="button" className="docs-wl docs-todo-link" onClick={() => ctx.open(hit?.path ?? p)}>{hit?.title ?? p}</button></Fragment>
-                    })}
                   </span>
                   {hasTaskActions && (
                     <span className="docs-li-acts">
@@ -786,7 +1010,9 @@ export const MdBlocks = memo(function MdBlocks({ blocks, ctx, live }: { blocks: 
                 </>
               )
               const liCls = cx('docs-li', `docs-d${it.depth}`, it.task && 'is-task')
-              const data: Record<string, string | number> = { 'data-from': it.line, 'data-to': it.line, 'data-kind': 'li' }
+              const data: Record<string, string | number> = nested
+                ? { 'data-kind': 'li' }
+                : { 'data-from': it.line, 'data-to': it.line, 'data-kind': 'li' }
               return it.mark
                 ? <AgentWrap key={it.line} as="li" mark={it.mark} from={it.line} to={it.line} ctx={ctx} className={liCls} data={data}>{inner}</AgentWrap>
                 : <li key={it.line} className={liCls} {...data}>{inner}</li>
@@ -794,14 +1020,38 @@ export const MdBlocks = memo(function MdBlocks({ blocks, ctx, live }: { blocks: 
         return b.ordered ? <ol className={cls} start={b.items[0]?.num}>{items}</ol> : <ul className={cls}>{items}</ul>
       }
       case 'quote': {
-        const Ic = b.callout === 'agent' ? AiMark : b.callout === 'warn' ? TriangleAlert : Info
+        const calloutIcon = (k: CalloutKind | undefined) => {
+          switch (k) {
+            case 'agent': return AiMark
+            case 'warn': return TriangleAlert
+            case 'summary': return ClipboardList
+            case 'decision': return Scale
+            case 'risk': return ShieldAlert
+            case 'tip': return Lightbulb
+            default: return Info
+          }
+        }
+        const Ic = calloutIcon(b.callout)
+        const titleText = b.callout ? (b.title ?? t(`docs.callout.${b.callout}`)) : undefined
+        const bodyEls = b.paras.map((p, pi) => <p key={pi} className="docs-p">{p.map((l, li) => <Fragment key={li}>{li > 0 && <br />}<Inline text={l} ctx={ctx} /></Fragment>)}</p>)
+        const cls = cx('docs-quote', b.callout && `docs-callout docs-callout-${b.callout}`)
+        if (b.callout && b.fold) {
+          const foldable = (
+            <details className={cx(cls, 'is-foldable')} open={b.fold === 'open' || undefined}>
+              <summary className="docs-callout-t docs-callout-fold-sum"><Ic size={14} aria-hidden /> <span>{titleText}</span></summary>
+              <div className="docs-callout-fold-body">{bodyEls}</div>
+            </details>
+          )
+          return b.mark
+            ? <AgentWrap as="div" mark={b.mark} from={b.from} to={b.to} ctx={ctx}>{foldable}</AgentWrap>
+            : foldable
+        }
         const content = (
           <>
-            {b.callout && <div className="docs-callout-t"><Ic size={14} aria-hidden /> <span>{b.title ?? t(`docs.callout.${b.callout}`)}</span></div>}
-            {b.paras.map((p, pi) => <p key={pi} className="docs-p">{p.map((l, li) => <Fragment key={li}>{li > 0 && <br />}<Inline text={l} ctx={ctx} /></Fragment>)}</p>)}
+            {b.callout && <div className="docs-callout-t"><Ic size={14} aria-hidden /> <span>{titleText}</span></div>}
+            {bodyEls}
           </>
         )
-        const cls = cx('docs-quote', b.callout && `docs-callout docs-callout-${b.callout}`)
         return b.mark
           ? <AgentWrap as="blockquote" mark={b.mark} from={b.from} to={b.to} ctx={ctx} className={cls}>{content}</AgentWrap>
           : <blockquote className={cls}>{content}</blockquote>

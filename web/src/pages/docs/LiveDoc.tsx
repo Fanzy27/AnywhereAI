@@ -16,7 +16,7 @@ import { Button, createImeGuard, cx } from '../../ui'
 import { docSync } from '../../features/live/docSync'
 import { extractFilesFromDataTransfer, inferAttachmentMediaType, isImageFile } from '../../lib/api/attachments'
 import { uploadDocAsset } from '../../lib/api/docAssets'
-import { bodyStart, MdBlocks, parseLines, type Block, type MdCtx } from './markdown'
+import { blockKindOf, bodyStart, isInteractiveBlockKind, MdBlocks, parseLines, type Block, type MdCtx } from './markdown'
 import {
   adjustLineForActive,
   caretFromRendered,
@@ -44,12 +44,51 @@ import { BLOCK_INSERT_PRESETS, filterSlashPresets, wrapMarkdownSelection, type B
 import { createDocUndoStack, type CaretRange } from './liveHistory'
 import { validate, type Issue } from './validate'
 
-import { isConcreteTargetPath } from '../../lib/api/docBackend'
+import { isConcreteTargetPath, type DocIssue } from '../../lib/api/docBackend'
 export { isConcreteTargetPath }
 
+/**
+ * Resolve localized title & detail copy for a non-blocking server commit warning (`W_SHARD_PATH`,
+ * `W_MISSING_SUMMARY`, `W_DOC_TOO_LONG`, `W_RAW_INTERNAL_REF`). Pure helper for LiveDoc & tests.
+ */
+export function resolveDocWarningCopy(
+  warning: DocIssue,
+  t: (key: string, params?: Record<string, string | number>) => string,
+): { title: string; detail?: string } {
+  if (warning.code === 'W_SHARD_PATH') {
+    return {
+      title: t('docs.shard.warningTitle'),
+      detail: warning.fix || warning.expected || t('docs.shard.warningDetail'),
+    }
+  }
+  const titleKey = `docs.warn.${warning.code}.title`
+  const detailKey = `docs.warn.${warning.code}.detail`
+  const locTitle = t(titleKey, warning.params)
+  const locDetail = t(detailKey, warning.params)
+  if (locTitle !== titleKey) {
+    return {
+      title: locTitle,
+      ...(locDetail !== detailKey ? { detail: locDetail } : (warning.fix ? { detail: warning.fix } : {})),
+    }
+  }
+  return {
+    title: warning.fix || warning.expected || warning.code,
+  }
+}
+
 export const DEBOUNCE_MS = 800
-/** Block kinds whose lines may carry machine comments that the textarea hides. Code is shown verbatim. */
-const HIDES = new Set(['p', 'li', 'list', 'quote', 'table', 'image', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'])
+/** Block kinds whose lines may carry machine comments that the textarea hides. Code/mermaid/math/details are shown verbatim. */
+const HIDES = new Set(['p', 'li', 'list', 'quote', 'callout', 'table', 'image', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'])
+const RAW_SOURCE_KINDS = new Set(['code', 'query', 'mermaid', 'math', 'details', 'atlas', 'html-embed', 'pdf-embed', 'csv-embed', 'media-embed'])
+
+/**
+ * Pure click-decoupling predicate for LiveDoc: decides whether a pointer click on a block should
+ * enter raw Markdown editing (`true`) or be consumed by interactive multimodal reading (`false`).
+ */
+export function shouldEnterBlockEdit(blockKind: string, explicitEditTrigger: boolean): boolean {
+  if (explicitEditTrigger) return true
+  return !isInteractiveBlockKind(blockKind)
+}
 const DRAG_SELECT_THRESHOLD_PX = 4
 
 export interface LiveDocStatusInfo {
@@ -141,7 +180,7 @@ const isEmpty = (a: Active): boolean => isEmptyActiveBlock(a)
 
 const unitsOf = (blocks: Block[]): Unit[] => blocks.flatMap((b) => b.k === 'list'
   ? b.items.map((it) => ({ from: it.line, to: it.line, kind: 'li' }))
-  : [{ from: b.from, to: b.to, kind: b.k === 'h' ? `h${b.level}` : b.k }])
+  : [{ from: b.from, to: b.to, kind: blockKindOf(b) }])
 
 /** Visible text from the start of `root` to the point (x, y), or null when the browser can't tell. */
 function renderedBefore(root: HTMLElement, x: number, y: number): string | null {
@@ -928,9 +967,18 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     if (target.closest('textarea, .docs-findbar')) return
     const explicitEdit = Boolean(target.closest('[data-edit-block]'))
     // links, wikilinks, checkboxes, image lightbox button, agent popover: act on click unless [data-edit-block] was pressed
-    if (!explicitEdit && target.closest('button, a, input, select, [role="checkbox"], .docs-abpop')) { if (activeRef.current) e.preventDefault(); return }
+    if (!explicitEdit && target.closest('button, a, input, select, summary, audio, video, iframe, [role="checkbox"], .docs-abpop')) {
+      if (activeRef.current && !target.closest('input, select, summary, audio, video, iframe')) e.preventDefault()
+      return
+    }
     const el = target.closest<HTMLElement>('[data-from]')
     if (el && rootRef.current?.contains(el)) {
+      const kind = el.dataset.kind ?? 'p'
+      const isInteractive = el.dataset.interactiveBlock === '1' || Boolean(target.closest('[data-interactive-block="1"]'))
+      if (!shouldEnterBlockEdit(kind, explicitEdit) || (isInteractive && !explicitEdit)) {
+        // Multimodal/interactive blocks consume clicks for reading interaction; only the top-right `✎` enters raw editing.
+        return
+      }
       if (explicitEdit) e.preventDefault()
       pointerDownRef.current = { x: e.clientX, y: e.clientY, el, isEnd: false, explicitEdit }
       return
@@ -1009,7 +1057,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     const hasSel = selStart !== selEnd
     setHasSelection(hasSel)
 
-    if (hasSel && a.kind !== 'code' && a.kind !== 'query') {
+    if (hasSel && !RAW_SOURCE_KINDS.has(a.kind)) {
       const startC = caretCoords(ta, selStart)
       const endC = caretCoords(ta, selEnd)
       const barW = 246
@@ -1026,7 +1074,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
       setFormatBarPos(null)
     }
 
-    if (hasSel || a.kind === 'code' || a.kind === 'query') {
+    if (hasSel || RAW_SOURCE_KINDS.has(a.kind)) {
       setSlashState(null)
       setWikiState(null)
       return
@@ -1162,7 +1210,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
           return
         }
       }
-      if (a.kind !== 'code' && a.kind !== 'query') {
+      if (!RAW_SOURCE_KINDS.has(a.kind)) {
         if (k === 'b' || k === 'i' || k === 'e') {
           e.preventDefault()
           applyInlineFormat(k === 'b' ? 'bold' : k === 'i' ? 'italic' : 'code')
@@ -1226,8 +1274,8 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
 
     if (e.key === 'Escape') { e.preventDefault(); setHasSelection(false); close(); ta.blur(); return }
 
-    // Tab / Shift+Tab indents or outdents list items and code blocks instead of stealing focus
-    if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey && (a.kind === 'li' || a.kind === 'list' || a.kind === 'code')) {
+    // Tab / Shift+Tab indents or outdents list items and code/mermaid/details blocks instead of stealing focus
+    if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey && (a.kind === 'li' || a.kind === 'list' || a.kind === 'code' || a.kind === 'mermaid' || a.kind === 'details')) {
       const indented = indentBlockLines(ta.value, ta.selectionStart, ta.selectionEnd, e.shiftKey, a.kind)
       if (indented) {
         e.preventDefault()
@@ -1322,7 +1370,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
         return
       }
       // Non-empty block at caret 0: first strip Markdown prefix (`## `, `> `, `- [ ] `, `- `), else merge plain paragraph into previous block.
-      if (a.kind !== 'p' && a.kind !== 'code' && a.kind !== 'query' && a.kind !== 'table' && a.len === 1) {
+      if (a.kind !== 'p' && !RAW_SOURCE_KINDS.has(a.kind) && a.kind !== 'table' && a.len === 1) {
         const stripped = stripBlockPrefix(v)
         if (stripped) {
           e.preventDefault()
@@ -1549,15 +1597,18 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
   const warningBanner = warnings.length > 0 && (() => {
     const first = warnings[0]!
     const rawExpected = typeof first.params?.expected === 'string' ? first.params.expected : first.expected
-    const target = isConcreteTargetPath(rawExpected, path) ? rawExpected.trim().replace(/^\/+|\/+$/g, '') : null
-    const detail = first.fix || first.expected || t('docs.shard.warningDetail')
-    const title = first.code === 'W_SHARD_PATH' ? t('docs.shard.warningTitle') : detail
+    const target = first.code === 'W_SHARD_PATH' && isConcreteTargetPath(rawExpected, path)
+      ? rawExpected.trim().replace(/^\/+|\/+$/g, '')
+      : null
+    const { title, detail } = resolveDocWarningCopy(first, t)
+    const extraCount = warnings.length - 1
     return (
-      <div className="docs-shard-banner" role="status" aria-live="polite" data-testid="shard-warning-banner">
+      <div className="docs-shard-banner" role="status" aria-live="polite" data-testid="shard-warning-banner" data-warning-code={first.code}>
         <AlertTriangle size={15} className="docs-shard-banner-ic" aria-hidden />
         <div className="docs-shard-banner-body">
           <strong>{title}</strong>
-          {first.code === 'W_SHARD_PATH' && <span>{detail}</span>}
+          {detail && detail !== title && <span>{detail}</span>}
+          {extraCount > 0 && <span className="faint">{t('docs.warn.moreCount', { n: extraCount })}</span>}
         </div>
         {target && !readOnly && onMoveExpected && (
           <Button
@@ -1691,7 +1742,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
   const showTemplateBar = !readOnly && templateBar && bodyEmptyBelowH1 && !(active && active.kind !== 'h1' && active.lines.some((l) => l.trim()))
   const leadPreIsH1 = pre.length > 0 && pre[0]!.k === 'h' && pre[0]!.level === 1
   const activeIsLeadH1 = !leadPreIsH1 && pre.length === 0 && active?.kind === 'h1'
-  const canFormat = Boolean(active && hasSelection && active.kind !== 'code' && active.kind !== 'query')
+  const canFormat = Boolean(active && hasSelection && !RAW_SOURCE_KINDS.has(active.kind))
   const afterH1El = afterH1 ? (
     <div className="docs-after-h1" onMouseDown={(e) => e.stopPropagation()}>
       {afterH1}

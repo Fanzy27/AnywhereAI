@@ -28,7 +28,7 @@ import { useLiveDevices } from '../../features/live/useLive'
 import { SshRelayModal } from '../../features/chat/SshRelayForm'
 import { errText } from '../../features/live/errors'
 import { useAppUpdate } from '../../features/update/useAppUpdate'
-import { isNewerVersion } from '../../features/update/updateModel'
+import { compareSemver, isNewerVersion, parseSemver } from '../../features/update/updateModel'
 import type { Device } from '../../data/types'
 
 type Role = 'device' | 'client'
@@ -68,11 +68,66 @@ export function partitionRelaysForDevices(
   return { matchedByDeviceId, unmatchedRelays }
 }
 
+const ZERO_PLACEHOLDER_VERSION_RE = /^0+(?:\.0+)*(?:[-+].*)?$/
+const isZeroSemver = (p: { major: number; minor: number; patch: number }) =>
+  p.major === 0 && p.minor === 0 && p.patch === 0
+
+/** Normalize a raw client/device version string (strips leading `v`, drops blank & zero placeholder versions). */
+export function normalizeDeviceVersion(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim().replace(/^v(?=\d)/i, '')
+  if (!trimmed || ZERO_PLACEHOLDER_VERSION_RE.test(trimmed)) return null
+  return trimmed
+}
+
+/** Resolve the displayed version of a device from Hub payload (`appVersion` -> `meta.appVersion` -> fallback). */
+export function resolveDeviceVersion(raw: HubDevice | undefined, fallbackVersion?: string | null): string | null {
+  return (
+    normalizeDeviceVersion(raw?.appVersion)
+    ?? normalizeDeviceVersion(raw?.meta?.appVersion)
+    ?? normalizeDeviceVersion(fallbackVersion)
+  )
+}
+
+/**
+ * Resolve the recommended target version for multi-device version checks:
+ * `maxSemver(latestReleaseVersion, runningHubServerVersion)`.
+ * Ensures air-gapped/intranet self-hosted hubs still flag devices lagging behind the upgraded Hub server.
+ */
+export function resolveRecommendedDeviceVersion(
+  latestVersion: string | null | undefined,
+  serverVersion: string | null | undefined,
+): string | null {
+  const parseNonZero = (v: string | null | undefined) => {
+    const p = parseSemver(v)
+    if (!p || isZeroSemver(p)) return null
+    return p
+  }
+  const latest = parseNonZero(latestVersion)
+  const server = parseNonZero(serverVersion)
+  if (latest && server) {
+    return compareSemver(latest.raw, server.raw) >= 0 ? latest.raw : server.raw
+  }
+  return latest?.raw ?? server?.raw ?? null
+}
+
+export function isDeviceVersionOutdated(
+  deviceVersion: string | null | undefined,
+  recommendedVersion: string | null | undefined,
+): boolean {
+  const dev = parseSemver(deviceVersion)
+  const rec = parseSemver(recommendedVersion)
+  if (!dev || !rec || isZeroSemver(dev) || isZeroSemver(rec)) return false
+  return isNewerVersion(rec.raw, dev.raw)
+}
+
 export function DevicesLive({ go }: { go?: PageProps['go'] } = {}) {
   const t = useT(), lang = useLang()
   const { toast } = useStore()
+  const hub = useHub()
   const { state: updateState } = useAppUpdate()
   const devs = useLiveDevices()
+  const [serverVersion, setServerVersion] = useState<string | null>(null)
   const [pairOpen, setPairOpen] = useState(false)
   const [pairRole, setPairRole] = useState<Role>('device')
   const [relayModalOpen, setRelayModalOpen] = useState(false)
@@ -116,6 +171,27 @@ export function DevicesLive({ go }: { go?: PageProps['go'] } = {}) {
     void window.aaSetup.status().then((r) => { if (alive && r.ok && r.value.deviceId) setLocalDeviceId(r.value.deviceId) }).catch(() => undefined)
     return () => { alive = false }
   }, [])
+
+  useEffect(() => {
+    if (!hub) {
+      setServerVersion(null)
+      return
+    }
+    let alive = true
+    void hubClient.get<{ version?: string }>('/api/v1/server/version', { retries: 0 })
+      .then((res) => {
+        if (!alive) return
+        const ver = normalizeDeviceVersion(res?.version)
+        setServerVersion(ver && parseSemver(ver) ? ver : null)
+      })
+      .catch(() => { if (alive) setServerVersion(null) })
+    return () => { alive = false }
+  }, [hub?.url, hub?.token])
+
+  const recommendedVersion = useMemo(
+    () => resolveRecommendedDeviceVersion(updateState.latestVersion, serverVersion),
+    [updateState.latestVersion, serverVersion],
+  )
 
   const rawById = new Map(devs.raw.map((r) => [r.id, r]))
   const agentsOf = (id: string) => (rawById.get(id)?.agents ?? []) as { id?: string; name?: string; engine?: { runtime?: string } }[]
@@ -264,13 +340,8 @@ export function DevicesLive({ go }: { go?: PageProps['go'] } = {}) {
         : realDevices.length === 0 ? <Card><EmptyState icon={Smartphone} title={t('settings.dev.empty.title')} body={t('settings.dev.empty.body')} action={<Button variant="primary" onClick={() => { setPairRole('device'); setPairOpen(true) }}>{t('settings.dev.pair')}</Button>} /></Card>
         : realDevices.map(({ device: d, raw, kind }) => {
           const isThisDevice = !!localDeviceId && d.id === localDeviceId
-          const deviceVersion =
-            (typeof raw?.appVersion === 'string' && raw.appVersion.trim() ? raw.appVersion.trim() : null)
-            ?? (typeof raw?.meta?.appVersion === 'string' && raw.meta.appVersion.trim() ? raw.meta.appVersion.trim() : null)
-            ?? (isThisDevice ? updateState.currentVersion : null)
-          const deviceOutdated = Boolean(
-            deviceVersion && updateState.latestVersion && isNewerVersion(updateState.latestVersion, deviceVersion),
-          )
+          const deviceVersion = resolveDeviceVersion(raw, isThisDevice ? updateState.currentVersion : null)
+          const deviceOutdated = isDeviceVersionOutdated(deviceVersion, recommendedVersion)
           const matchedRelay = relayByDeviceId.get(d.id)
           const isSshRelay = Boolean(matchedRelay || raw?.meta?.transport === 'ssh-relay')
           const sshHost = matchedRelay?.host ?? (typeof raw?.meta?.sshHost === 'string' ? raw.meta.sshHost : undefined)
@@ -387,9 +458,14 @@ export function DevicesLive({ go }: { go?: PageProps['go'] } = {}) {
                       </span>
                     )}
                     {isThisDevice && <span className="settings-meta-chip">{t('settings.dev.thisDevice')}</span>}
-                    {deviceOutdated && updateState.latestVersion && (
-                      <span className="settings-meta-chip is-warn">
-                        {t('update.devices.outdated', { version: updateState.latestVersion })}
+                    {deviceVersion && (
+                      <span className="settings-meta-chip" data-testid={`device-version-${d.id}`}>
+                        {t('update.devices.versionBadge', { version: deviceVersion })}
+                      </span>
+                    )}
+                    {deviceOutdated && recommendedVersion && (
+                      <span className="settings-meta-chip is-warn" data-testid={`device-outdated-${d.id}`}>
+                        {t('update.devices.outdated', { version: recommendedVersion })}
                       </span>
                     )}
                   </span>
@@ -486,7 +562,6 @@ export function DevicesLive({ go }: { go?: PageProps['go'] } = {}) {
                     <>
                       <span className="settings-meta-chips">
                         <span className="settings-meta-chip">{t('live.dev.platform', { p: d.platform })}</span>
-                        {deviceVersion && <span className="settings-meta-chip">{t('update.devices.versionBadge', { version: deviceVersion })}</span>}
                         {isSshRelay && <span className="settings-meta-chip">{t('settings.relay.badge')}</span>}
                         {sshLabel && <span className="settings-meta-chip">SSH {sshLabel}{remoteHome ? ` (${remoteHome})` : ''}</span>}
                         <span className="settings-hint">
@@ -596,12 +671,14 @@ export function DevicesLive({ go }: { go?: PageProps['go'] } = {}) {
             <div className="settings-collapse-body stack gap-2">
               {otherTokens.map(({ device: d, raw }) => {
                 const ts = raw?.lastUsedAt ?? raw?.createdAt
+                const tokenVersion = resolveDeviceVersion(raw)
                 return (
                   <div key={d.id} className="settings-token-row">
                     <div className="grow stack gap-1" style={{ minWidth: 0 }}>
                       <span className="clamp-1">{d.name}</span>
                       <span className="row gap-3 wrap settings-hint">
                         <span>{t('live.dev.platform', { p: d.platform })}</span>
+                        {tokenVersion ? <span>{t('update.devices.versionBadge', { version: tokenVersion })}</span> : null}
                         {ts ? <span>{t('settings.dev.lastSeen', { when: relTime(new Date(ts).toISOString(), lang) })}</span> : null}
                       </span>
                     </div>

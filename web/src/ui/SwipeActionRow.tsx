@@ -154,6 +154,7 @@ export function SwipeActionRow({
         onTouchStart={(e) => {
           const p = e.touches[0]
           if (!p || e.touches.length > 1) return
+          if (offsetRef.current === 0 && (e.target as HTMLElement | null)?.closest?.('[role="checkbox"], .check, input[type="checkbox"]')) return
           if (p.clientX <= EDGE_SWIPE_ZONE_PX && offsetRef.current === 0) return
           stateRef.current = {
             tracking: true,

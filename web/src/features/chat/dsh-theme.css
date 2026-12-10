@@ -821,3 +821,13 @@ html[data-platform='darwin'] :root[data-theme="dark"] {
   --dsw-font-xxxs-strong-11-font-size: 11px;
   --dsw-font-xxxs-strong-11-font-style: normal;
 }
+
+/* Lock wide markdown table wrappers across rest / :hover / :focus-visible so upstream
+   MarkdownText.module.css's hover padding toggle (5px ↔ 0) never causes vertical jitter. */
+.md-table-wide,
+.md-table-wide:hover,
+.md-table-wide:focus-visible {
+  overflow-x: auto !important;
+  overflow-y: hidden !important;
+  padding-bottom: 0 !important;
+}

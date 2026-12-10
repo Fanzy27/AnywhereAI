@@ -372,7 +372,9 @@ export function friendlyNoticeKey(code?: string, text?: string): string | undefi
 }
 
 const DISPATCH_TOOL_RE = /(?:^|__|\.|\/)(?:agent_send|session_open|dispatch|project_dispatch|task_dispatch|agent_dispatch|todo_launch)$/i
-const ACCEPTANCE_TOOL_RE = /(?:^|__|\.|\/)(?:acceptance_create|acceptance_created|acceptance_update|acceptance_updated|acceptance_submit|create_acceptance|update_acceptance|submit_acceptance|deliver_acceptance|inbox_acceptance|task_deliver|blocker_create|request_user_input)$/i
+const ACCEPTANCE_TOOL_RE = /(?:^|__|\.|\/)(?:review_request|inbox_request|acceptance_create|acceptance_created|acceptance_update|acceptance_updated|acceptance_submit|create_acceptance|update_acceptance|submit_acceptance|deliver_acceptance|inbox_acceptance|task_deliver|blocker_create|request_user_input)$/i
+const ACCEPTANCE_UPDATE_TOOL_RE = /(?:^|__|\.|\/)(?:acceptance_update|acceptance_updated|update_acceptance)$/i
+const BLOCKER_TOOL_RE = /(?:^|__|\.|\/)(?:inbox_request|blocker_create|request_user_input)$/i
 const SAFE_ACCEPTANCE_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{2,120}$/
 
 function parseJsonRecord(raw: unknown): Record<string, unknown> | undefined {
@@ -515,6 +517,139 @@ export interface AcceptanceRef {
   title?: string
 }
 
+export interface AcceptanceRefDoc {
+  path: string
+  title?: string
+}
+
+export interface AcceptanceCallInfo extends AcceptanceRef {
+  /** True when the tool itself is a card-issuing / card-updating tool (e.g. `review_request` / `inbox_request`). */
+  isCardTool: boolean
+  /** `'created'` for newly issued cards; `'reply'` when replying to / updating an existing card. */
+  actionKind: 'created' | 'reply'
+  cardKind?: 'acceptance' | 'blocker'
+  replyText?: string
+  summary?: string
+  docs?: AcceptanceRefDoc[]
+  filesCount?: number
+}
+
+function parseRefDocs(raw: unknown): AcceptanceRefDoc[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const out: AcceptanceRefDoc[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      const path = item.trim().replace(/^\/+/, '').replace(/\.md$/i, '')
+      if (!path || seen.has(path)) continue
+      seen.add(path)
+      out.push({ path })
+    } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const r = item as Record<string, unknown>
+      const rawPath = nonEmptyStr(r.path) ?? nonEmptyStr(r.docPath)
+      if (!rawPath) continue
+      const path = rawPath.replace(/^\/+/, '').replace(/\.md$/i, '')
+      if (!path || seen.has(path)) continue
+      seen.add(path)
+      const title = nonEmptyStr(r.title)
+      out.push({ path, ...(title ? { title } : {}) })
+    }
+  }
+  return out.length > 0 ? out : undefined
+}
+
+/**
+ * Inspect acceptance-related tool calls (`review_request`, `inbox_request`, etc.) and extract rich metadata,
+ * including whether the call issued a brand-new card (`created`) or replied/updated an existing card (`reply`).
+ */
+export function extractAcceptanceCall(
+  toolName: string,
+  input: unknown,
+  output: unknown,
+): AcceptanceCallInfo | null {
+  const cleanName = typeof toolName === 'string' ? toolName.trim() : ''
+  const isAccTool = Boolean(cleanName && ACCEPTANCE_TOOL_RE.test(cleanName))
+  const outObj = parseJsonRecord(output)
+  const inObj = parseJsonRecord(input)
+  const accRec = recOf(outObj?.acceptance) ?? recOf(outObj?.card)
+  const outNested = [outObj, accRec, recOf(outObj?.data), recOf(outObj?.result)].filter(
+    (r): r is Record<string, unknown> => Boolean(r),
+  )
+
+  let acceptanceId: string | undefined
+  for (const r of outNested) {
+    acceptanceId =
+      validAcceptanceId(r.acceptanceId)
+      ?? validAcceptanceId(r.acceptance_id)
+      ?? (isAccTool ? validAcceptanceId(r.card_id) ?? validAcceptanceId(r.cardId) : undefined)
+      ?? (isAccTool || r === accRec ? validAcceptanceId(r.id) : undefined)
+    if (acceptanceId) break
+  }
+  const inputTargetId = inObj
+    ? (validAcceptanceId(inObj.card)
+      ?? validAcceptanceId(inObj.acceptance)
+      ?? validAcceptanceId(inObj.acceptanceId)
+      ?? validAcceptanceId(inObj.acceptance_id)
+      ?? (isAccTool ? validAcceptanceId(inObj.id) : undefined))
+    : undefined
+  if (!acceptanceId && inputTargetId) {
+    acceptanceId = inputTargetId
+  }
+  if (!acceptanceId && typeof output === 'string') {
+    const m = /(?:acceptanceId|acceptance_id|card_id)["']?\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9_.:-]{2,120})/.exec(output)
+    if (m) acceptanceId = validAcceptanceId(m[1])
+  }
+  if (!acceptanceId) return null
+
+  const title =
+    nonEmptyStr(outObj?.title)
+    ?? nonEmptyStr(accRec?.title)
+    ?? nonEmptyStr(inObj?.title)
+    ?? nonEmptyStr(accRec?.actionNeeded)
+    ?? nonEmptyStr(inObj?.action_needed)
+
+  const replyText =
+    nonEmptyStr(inObj?.reply)
+    ?? nonEmptyStr(outObj?.reply)
+
+  const summary =
+    nonEmptyStr(accRec?.summary)
+    ?? nonEmptyStr(outObj?.summary)
+    ?? nonEmptyStr(inObj?.result)
+    ?? nonEmptyStr(inObj?.summary)
+    ?? nonEmptyStr(accRec?.actionNeeded)
+    ?? nonEmptyStr(inObj?.action_needed)
+
+  const docs = parseRefDocs(accRec?.docs) ?? parseRefDocs(inObj?.docs)
+  const rawFiles = Array.isArray(accRec?.files) ? accRec.files : Array.isArray(inObj?.files) ? inObj.files : undefined
+  const filesCount = rawFiles ? rawFiles.length : undefined
+
+  const isReply =
+    outObj?.updated === true
+    || (Boolean(cleanName) && ACCEPTANCE_UPDATE_TOOL_RE.test(cleanName))
+    || (outObj?.created !== true && Boolean(inputTargetId || replyText))
+
+  const rawCardKind = nonEmptyStr(accRec?.cardKind) ?? nonEmptyStr(accRec?.card_kind) ?? nonEmptyStr(outObj?.cardKind)
+  const cardKind: 'acceptance' | 'blocker' | undefined =
+    rawCardKind === 'blocker' || (Boolean(cleanName) && BLOCKER_TOOL_RE.test(cleanName))
+      ? 'blocker'
+      : rawCardKind === 'acceptance' || isAccTool
+        ? 'acceptance'
+        : undefined
+
+  return {
+    acceptanceId,
+    isCardTool: isAccTool,
+    actionKind: isReply ? 'reply' : 'created',
+    ...(cardKind ? { cardKind } : {}),
+    ...(title ? { title } : {}),
+    ...(replyText ? { replyText } : {}),
+    ...(summary ? { summary } : {}),
+    ...(docs ? { docs } : {}),
+    ...(filesCount !== undefined && filesCount > 0 ? { filesCount } : {}),
+  }
+}
+
 /**
  * Inspect acceptance-related tool calls or outputs containing an `acceptanceId` / `acceptance_id`
  * so Transcript rows can render a 1-click inline `原地验收 →` action pill.
@@ -524,43 +659,11 @@ export function extractAcceptanceRef(
   input: unknown,
   output: unknown,
 ): AcceptanceRef | null {
-  const cleanName = typeof toolName === 'string' ? toolName.trim() : ''
-  const isAccTool = Boolean(cleanName && ACCEPTANCE_TOOL_RE.test(cleanName))
-  const outObj = parseJsonRecord(output)
-  const inObj = parseJsonRecord(input)
-  const outNested = [outObj, recOf(outObj?.acceptance), recOf(outObj?.data), recOf(outObj?.result)].filter(
-    (r): r is Record<string, unknown> => Boolean(r),
-  )
-
-  let acceptanceId: string | undefined
-  for (const r of outNested) {
-    acceptanceId =
-      validAcceptanceId(r.acceptanceId)
-      ?? validAcceptanceId(r.acceptance_id)
-      ?? (isAccTool || r === recOf(outObj?.acceptance) ? validAcceptanceId(r.id) : undefined)
-    if (acceptanceId) break
-  }
-  if (!acceptanceId && inObj) {
-    acceptanceId =
-      validAcceptanceId(inObj.acceptanceId)
-      ?? validAcceptanceId(inObj.acceptance_id)
-      ?? (isAccTool ? validAcceptanceId(inObj.id) : undefined)
-  }
-  if (!acceptanceId && typeof output === 'string') {
-    const m = /(?:acceptanceId|acceptance_id)["']?\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9_.:-]{2,120})/.exec(output)
-    if (m) acceptanceId = validAcceptanceId(m[1])
-  }
-  if (!acceptanceId) return null
-
-  const accRec = recOf(outObj?.acceptance)
-  const title =
-    nonEmptyStr(outObj?.title)
-    ?? nonEmptyStr(accRec?.title)
-    ?? nonEmptyStr(inObj?.title)
-
+  const info = extractAcceptanceCall(toolName, input, output)
+  if (!info) return null
   return {
-    acceptanceId,
-    ...(title ? { title } : {}),
+    acceptanceId: info.acceptanceId,
+    ...(info.title ? { title: info.title } : {}),
   }
 }
 

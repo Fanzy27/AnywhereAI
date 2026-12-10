@@ -216,7 +216,7 @@ export function newIssues<T extends { code: string; params: Record<string, strin
   return draft.filter((i) => { const k = key(i); const n = left.get(k) ?? 0; if (n > 0) { left.set(k, n - 1); return false } return true })
 }
 
-/** Indent or outdent list items (`li`/`list`, clamped to depth 0..3 = 0..6 spaces) or code blocks (`code`, 2-space indent). */
+/** Indent or outdent list items (`li`/`list`, clamped to depth 0..3 = 0..6 spaces) or code/mermaid/details blocks (2-space indent). */
 export function indentBlockLines(
   value: string,
   rawStart: number,
@@ -224,7 +224,7 @@ export function indentBlockLines(
   outdent: boolean,
   kind: string,
 ): { nextValue: string; nextStart: number; nextEnd: number } | null {
-  if (kind !== 'li' && kind !== 'list' && kind !== 'code') return null
+  if (kind !== 'li' && kind !== 'list' && kind !== 'code' && kind !== 'mermaid' && kind !== 'details') return null
   const start = Math.max(0, Math.min(rawStart, value.length))
   const end = Math.max(start, Math.min(rawEnd, value.length))
   const isList = kind === 'li' || kind === 'list'

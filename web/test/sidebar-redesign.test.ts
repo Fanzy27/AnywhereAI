@@ -282,7 +282,7 @@ test('SessionList SSR supports cards (default) & rail styles, open/closed folder
 
   const ui = await loadInlineTsx<{
     renderDefault: () => string
-    renderRail: () => string
+    renderCards: () => string
     renderAppearance: () => string
     defaultSidebarStyle: string
   }>(`
@@ -336,7 +336,7 @@ test('SessionList SSR supports cards (default) & rail styles, open/closed folder
 
     export const defaultSidebarStyle = defaults.sidebarStyle
     export const renderDefault = () => renderList()
-    export const renderRail = () => renderList('rail')
+    export const renderCards = () => renderList('cards')
     export const renderAppearance = () => renderToStaticMarkup(
       <StoreProvider>
         <I18nProvider lang="zh">
@@ -346,22 +346,47 @@ test('SessionList SSR supports cards (default) & rail styles, open/closed folder
     )
   `)
 
-  assert.equal(ui.defaultSidebarStyle, 'cards', 'sidebarStyle defaults to cards (项目微卡片)')
+  assert.equal(ui.defaultSidebarStyle, 'rail', 'sidebarStyle defaults to rail (脉络导引 / 极简树形)')
 
-  const cardsHtml = ui.renderDefault()
-  assert.ok(cardsHtml.includes('data-sidebar-style="cards"'), 'default SessionList applies cards style')
-  assert.ok(cardsHtml.includes('aa-icon-folderOpen'), 'expanded projects render FolderOpen icon')
-  assert.ok(cardsHtml.includes('aa-icon-folder'), 'collapsed project renders closed Folder icon')
-  assert.ok(cardsHtml.includes('展开其余 4 条'), 'project 1 shows 5 sessions and folds 4 idle sessions behind show-more toggle')
-  assert.ok(cardsHtml.includes('6 活跃') && cardsHtml.includes('展开其余 3 条历史'), 'project 2 auto-expands to 6 active child sessions and folds 3 history rows')
-  assert.ok(cardsHtml.includes('data-action="open-project-keeper"') && cardsHtml.includes('aria-label="找项目管家"') && !cardsHtml.includes('>找管家<'), 'managed project header provides icon-only keeper shortcut without 找管家 label')
-  assert.ok(!cardsHtml.includes('has-visible-actions'), 'project row actions reveal on hover/selection rather than permanently')
+  const defaultHtml = ui.renderDefault()
+  assert.ok(defaultHtml.includes('data-sidebar-style="rail"'), 'default SessionList applies rail style')
+  assert.ok(defaultHtml.includes('data-testid="projects-pinned-chief"'), 'Projects tab pins Super Agent (总管) at the top')
+  assert.ok(defaultHtml.includes('aa-icon-folderOpen') && defaultHtml.includes('aa-icon-folder'), 'renders distinct FolderOpen / Folder icons for expanded & collapsed projects')
+  assert.ok(defaultHtml.includes('chat-proj-children') && defaultHtml.includes('chat-proj-keeper-wrap'), 'managed projects wrap pinned keeper card and sessions inside the single vertical rail')
+  assert.ok(defaultHtml.includes('展开其余 5 条'), 'project 1 shows 1 pinned keeper + 4 sessions (=5 cap) and folds 5 idle sessions')
+  assert.ok(defaultHtml.includes('7 活跃') && defaultHtml.includes('展开其余 3 条历史'), 'project 2 auto-expands to 1 active keeper + 6 active child sessions (=7 active) and folds 3 history rows')
+  assert.ok(defaultHtml.includes('data-testid="project-pinned-keeper-prj_1"') && defaultHtml.includes('AnywhereAI 管家') && defaultHtml.includes('置顶'), 'managed project renders pinned Project Bot card inside the rail')
+  assert.ok(defaultHtml.includes('chat-proj-dir-tag">目录<'), 'plain folder project displays lightweight directory badge')
 
-  const railHtml = ui.renderRail()
-  assert.ok(railHtml.includes('data-sidebar-style="rail"'), 'SessionList supports rail (脉络导引) style')
+  const cardsHtml = ui.renderCards()
+  assert.ok(cardsHtml.includes('data-sidebar-style="cards"'), 'SessionList still supports cards (项目微卡片) style')
 
   const appearanceHtml = ui.renderAppearance()
   assert.ok(appearanceHtml.includes('会话列表风格'), 'Appearance page includes sidebar style setting')
   assert.ok(appearanceHtml.includes('项目微卡片') && appearanceHtml.includes('脉络导引'), 'Appearance picker renders both choices')
-  assert.ok(appearanceHtml.includes('aria-checked="true"') && appearanceHtml.includes('项目微卡片'), '项目微卡片 is selected by default')
+  assert.ok(appearanceHtml.includes('aria-checked="true"') && appearanceHtml.includes('脉络导引'), '脉络导引 is selected by default')
+})
+
+test('groupForkedProjectSessions nests sibling (fork) sessions under matching parent while keeping orphan forks top-level', async () => {
+  const mod = await loadTs<{
+    groupForkedProjectSessions: (sessions: Array<Record<string, unknown>>) => Array<{
+      session: { id: string; title: string }
+      forks: Array<{ id: string; title: string }>
+    }>
+  }>('../src/features/chat/projectSidebar.ts')
+
+  const threads = mod.groupForkedProjectSessions([
+    makeSession('s_root', { title: '调研 OPSD 理论收敛最优策略' }),
+    makeSession('s_fork1', { title: '调研 OPSD 理论收敛最优策略 (fork)' }),
+    makeSession('s_fork2', { title: '调研 OPSD 理论收敛最优策略 (fork)' }),
+    makeSession('s_orphan', { title: '孤立分支会话 (fork)' }),
+    makeSession('s_other', { title: '普通独立会话' }),
+  ])
+
+  assert.equal(threads.length, 3, '2 forks attach under root, orphan fork and other session stay top-level')
+  assert.equal(threads[0]!.session.id, 's_root')
+  assert.deepEqual(threads[0]!.forks.map((f) => f.id), ['s_fork1', 's_fork2'])
+  assert.equal(threads[1]!.session.id, 's_orphan')
+  assert.equal(threads[1]!.forks.length, 0)
+  assert.equal(threads[2]!.session.id, 's_other')
 })

@@ -138,15 +138,17 @@ test('fileSessionStore clears transient loading flags on switch-away without rev
   }
 })
 
-test('Chat desktop view uses unified Inspector (not ProjectInspector) for Project Bot sessions and keeps settings in ProjectContextBar', () => {
+test('Chat desktop view uses unified Inspector (not ProjectInspector) for Project Bot sessions and moves Project Settings into BotInfoTab', () => {
   const chatSrc = readFileSync(new URL('../src/pages/chat/index.tsx', import.meta.url), 'utf8')
-  const ctxBarSrc = readFileSync(new URL('../src/features/chat/ProjectContextBar.tsx', import.meta.url), 'utf8')
+  const botInfoSrc = readFileSync(new URL('../src/features/inspector/BotInfoTab.tsx', import.meta.url), 'utf8')
 
   assert.ok(!chatSrc.includes('<ProjectInspector'), 'Project Bot must render unified Inspector instead of ProjectInspector')
   assert.ok(chatSrc.includes('const hasFileSidebar = inspector.wide && !phone\n'), 'Project Bot must enable file sidebar like normal agents')
   assert.ok(chatSrc.includes('fileSessionId: projectFileSessionId'), 'Project Bot routes file calls to bound project device session when needed')
   assert.ok(chatSrc.includes('cwd={effectiveCwd}'), 'Inspector receives project rootPath as cwd for Project Bot')
-  assert.ok(ctxBarSrc.includes('onOpenProjectSettings(botProject)'), 'ProjectContextBar keeps a compact entry to Project Settings')
+  assert.ok(chatSrc.includes('{!phone && !botProject && ownerProject && ('), 'Project Bot omits top ProjectContextBar (0px canvas header)')
+  assert.ok(botInfoSrc.includes('onOpenProjectSettings(project)'), 'BotInfoTab keeps a compact header gear entry to Project Settings')
+  assert.ok(!botInfoSrc.includes('botinfo-new-session'), 'BotInfoTab omits misleading New Session action')
 })
 
 test('Multi-device OpenFile keys isolate identical paths on different devices and Inbox reuses Inspector + OrcaFilePreviewPane', () => {

@@ -13,6 +13,7 @@ import { resolveInitialLang } from './lib/locale'
 import { App } from './App'
 import { installBackButton, installChrome } from './lib/native'
 import { installGlobalCopyShortcut } from './lib/clipboard'
+import { installGlobalErrorCollector } from './lib/diagnostics'
 import { applyAccent, applyFontSize, applyMobileInboxStyle, applyMobileLayoutStyle, applySidebarStyle, getPrefs } from './pages/settings/prefs'
 applyFontSize(getPrefs().fontSize)
 applyAccent(getPrefs().accent)
@@ -22,6 +23,7 @@ applyMobileInboxStyle(getPrefs().mobileInboxStyle)
 installChrome()   // window chrome (drag strip insets) before the first paint, so nothing shifts under the mouse
 installBackButton()
 installGlobalCopyShortcut()
+installGlobalErrorCollector()
 
 // Same precedence as the store's `initialLang()`. Only zh is in the entry chunk; when the first screen is English its
 // dictionary is loaded before the first render so no Chinese/raw-key frame is shown.

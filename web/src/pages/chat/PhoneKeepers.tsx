@@ -42,6 +42,7 @@ export const PhoneDirectHeader = memo(function PhoneDirectHeader({
   onLongPressKeeper,
   onOpenProfile,
   onOpenWorkers,
+  ownershipPill,
 }: {
   keepers: readonly PhoneKeeperItem[]
   activeKeeper?: PhoneKeeperItem
@@ -53,6 +54,7 @@ export const PhoneDirectHeader = memo(function PhoneDirectHeader({
   onLongPressKeeper?: (keeper: PhoneKeeperItem) => void
   onOpenProfile: () => void
   onOpenWorkers: () => void
+  ownershipPill?: { label: string; urgent?: boolean; onClick: () => void }
 }) {
   const t = useT()
   const keeperLP = useListLongPress<PhoneKeeperItem>((k) => onLongPressKeeper?.(k), { disabled: !onLongPressKeeper })
@@ -95,6 +97,16 @@ export const PhoneDirectHeader = memo(function PhoneDirectHeader({
           })}
         </div>
         <div className="ph-direct-end">
+          {ownershipPill && (
+            <button
+              type="button"
+              className={cx('ph-lease-micro-pill', ownershipPill.urgent && 'is-urgent')}
+              data-testid="phone-ownership-pill"
+              onClick={ownershipPill.onClick}
+            >
+              {ownershipPill.label}
+            </button>
+          )}
           {openFilesCount > 0 && onOpenFiles && (
             <button
               type="button"

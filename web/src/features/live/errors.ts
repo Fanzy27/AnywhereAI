@@ -41,6 +41,18 @@ function firstValidationDetail(d: Record<string, unknown> | undefined, rawMsg: s
   return undefined
 }
 
+export type SessionConfigField = 'permissionMode' | 'model' | 'effort' | 'modeId' | 'planMode' | 'cwd'
+
+const SESSION_CONFIG_FIELDS = new Set<SessionConfigField>(['permissionMode', 'model', 'effort', 'modeId', 'planMode', 'cwd'])
+
+export function isSessionConfigField(v: unknown): v is SessionConfigField {
+  return typeof v === 'string' && SESSION_CONFIG_FIELDS.has(v as SessionConfigField)
+}
+
+export function sessionConfigFieldLabel(t: TFn, field: SessionConfigField): string {
+  return t(`live.err.turnActive.field.${field}`)
+}
+
 /** User-facing text for a hub error code: structured reason/message when available, else `live.err.<code>`, else generic. */
 export function errText(t: TFn, code: string, details?: unknown, message?: string): string {
   const d = details && typeof details === 'object' ? (details as Record<string, unknown>) : undefined
@@ -92,6 +104,40 @@ export function errText(t: TFn, code: string, details?: unknown, message?: strin
     if (reason === 'blocked_mime') return t('live.err.attachment.blockedMime', { mime: mime ?? 'unknown' })
     if (reason === 'unsupported_mime' || reason === 'mime_too_long') return t('live.err.attachment.unsupportedMime', { mime: mime ?? 'unknown' })
     if (reason === 'empty_body') return t('live.err.attachment.emptyBody')
+    const dirPath = typeof d?.path === 'string' && d.path.trim() ? d.path.trim() : undefined
+    if (
+      reason === 'working_dir_not_found'
+      || /^(?:remote )?(?:working )?directory does not exist(?:\s+or is not readable)?$/i.test(rawMsg)
+    ) {
+      return dirPath
+        ? t('live.err.validation.workingDirNotFoundPath', { path: dirPath })
+        : t('live.err.validation.workingDirNotFound')
+    }
+    if (
+      reason === 'working_dir_not_directory'
+      || /^(?:working directory is )?not a directory$/i.test(rawMsg)
+      || /^a file with that name already exists$/i.test(rawMsg)
+    ) {
+      return dirPath
+        ? t('live.err.validation.workingDirNotDirPath', { path: dirPath })
+        : t('live.err.validation.workingDirNotDir')
+    }
+    if (
+      reason === 'invalid_working_dir'
+      || /^an absolute (?:working )?directory(?: path)? is required$/i.test(rawMsg)
+      || /^a directory path must not contain '\.\.'$/i.test(rawMsg)
+    ) {
+      return t('live.err.validation.invalidWorkingDir')
+    }
+    if (reason === 'missing_cwd' || /^a write session needs a cwd$/i.test(rawMsg)) {
+      return t('live.err.validation.missingCwd')
+    }
+    if (reason === 'invalid_project_name' || /^invalid project name$/i.test(rawMsg)) {
+      return t('live.err.validation.invalidFolderName')
+    }
+    if (/^HTTP 4\d\d$/.test(rawMsg)) {
+      return t('live.err.validation.http4xx', { status: rawMsg })
+    }
     const detail = firstValidationDetail(d, rawMsg, code)
     if (detail) return t('live.err.validation.withDetail', { detail })
   }
@@ -144,6 +190,20 @@ export function errText(t: TFn, code: string, details?: unknown, message?: strin
     }
     if (reason === 'fork_busy') return t('live.err.fork.busy')
     if (reason === 'fork_transcript_empty') return t('live.err.fork.empty')
+    if (reason === 'session_archived' || /^(?:the )?session is archived$/i.test(rawMsg)) {
+      return t('live.err.E_SESSION_ARCHIVED')
+    }
+    const rawField = isSessionConfigField(d?.field) ? d.field : undefined
+    const isTurnActive = reason === 'turn_active'
+      || /finish the active turn/i.test(rawMsg)
+      || (reason === undefined && rawField !== undefined)
+    if (isTurnActive) {
+      const inferredField = rawField ?? (/changing permissions/i.test(rawMsg) ? 'permissionMode' : undefined)
+      if (inferredField) {
+        return t('live.err.turnActive.field', { field: sessionConfigFieldLabel(t, inferredField) })
+      }
+      return t('live.err.turnActive.generic')
+    }
   }
   if (code === 'E_NO_ENGINE_REF') {
     if (reason === 'fork_no_engine_ref' || reason === 'fork_not_persisted') {

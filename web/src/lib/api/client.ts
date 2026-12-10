@@ -6,6 +6,9 @@
  *    timeouts `E_TIMEOUT`; caller aborts `E_ABORTED`.
  *  - Only idempotent GETs are retried (network error, 429/502/503/504/500), with bounded exponential backoff.
  */
+import { getAppVersion } from '../appVersion'
+import { recordApiError } from '../diagnostics'
+
 export type ClientErrorCode = string   // registry codes (`E_*`) + client-side `E_NETWORK` | `E_ABORTED`
 
 export class ApiError extends Error {
@@ -61,6 +64,8 @@ export interface ClientOptions {
   /** Extra attempts for idempotent GETs (default 2). */
   retries?: number
   timeoutMs?: number
+  /** Optional version getter reported on `/api/v1/server/version` and `/api/v1/update/manifest` (defaults to `getAppVersion`). */
+  appVersion?: () => string | undefined
 }
 export interface ReqOptions {
   query?: Record<string, string | number | boolean | undefined>
@@ -81,6 +86,7 @@ export interface RawResponse { status: number; ok: boolean; json: unknown }
 
 const defaultSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null
+const ZERO_PLACEHOLDER_VERSION_RE = /^0+(?:\.0+)*(?:[-+].*)?$/
 
 export function backoffMs(attempt: number, random: () => number, base = 250, cap = 4_000): number {
   const d = Math.min(cap, base * 2 ** attempt)
@@ -112,7 +118,8 @@ export class HubClient {
   urlOf(path: string, query?: ReqOptions['query']): string {
     const { url } = this.cfg()
     const qs = query ? Object.entries(query).filter(([, v]) => v !== undefined).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`).join('&') : ''
-    return `${url}${path}${qs ? `?${qs}` : ''}`
+    if (!qs) return `${url}${path}`
+    return `${url}${path}${path.includes('?') ? '&' : '?'}${qs}`
   }
 
   /** One HTTP exchange without error mapping of the body (used by endpoints whose failure body is a result, e.g. docs/commit). */
@@ -123,6 +130,23 @@ export class HubClient {
     const idempotent = method === 'GET'
     const idempotentWrite = o.idempotentRetry === true || o.idempotentRetry === 'safe_status_only'
     const maxAttempts = 1 + (idempotent || idempotentWrite ? (o.retries ?? this.o.retries) : 0)
+    // Pass clientVersion via query param (never a custom header) on version/manifest checks so upgraded
+    // mobile/web clients refresh their version in Hub without risking CORS preflight failures on older servers.
+    const basePath = path.split('?')[0]
+    let effectiveQuery = o.query
+    if (
+      method === 'GET'
+      && o.auth !== false
+      && (basePath === '/api/v1/server/version' || basePath === '/api/v1/update/manifest')
+      && !/[?&]clientVersion=/.test(path)
+      && effectiveQuery?.clientVersion === undefined
+    ) {
+      const rawVer = (this.o.appVersion ? this.o.appVersion() : getAppVersion())?.trim() ?? ''
+      const ver = rawVer.replace(/^v(?=\d)/i, '')
+      if (ver && !ZERO_PLACEHOLDER_VERSION_RE.test(ver)) {
+        effectiveQuery = { ...effectiveQuery, clientVersion: ver }
+      }
+    }
     let last: ApiError | undefined
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (o.signal?.aborted) throw new ApiError('E_ABORTED', 'request aborted')
@@ -136,7 +160,7 @@ export class HubClient {
         const headers: Record<string, string> = { accept: 'application/json' }
         if (o.auth !== false) headers.authorization = `Bearer ${token}`
         if (o.body !== undefined) headers['content-type'] = 'application/json'
-        const res = await f(this.urlOf(path, o.query), { method, headers, body: o.body === undefined ? undefined : JSON.stringify(o.body), signal: ctl.signal, cache: 'no-store' })
+        const res = await f(this.urlOf(path, effectiveQuery), { method, headers, body: o.body === undefined ? undefined : JSON.stringify(o.body), signal: ctl.signal, cache: 'no-store' })
         if (res.status > 0 && res.status < 500) this.emitReachable()
         let json: unknown = null
         const text = await res.text()
@@ -165,6 +189,7 @@ export class HubClient {
           await sleep(o.idempotentRetry === true ? (attempt === 0 ? 600 : 1_500) : backoffMs(attempt, random))
           continue
         }
+        recordApiError({ method, path: basePath, status: last.status, code: last.code, message: last.message })
         throw last
       } finally { clearTimeout(timer); o.signal?.removeEventListener('abort', onAbort) }
     }
@@ -175,7 +200,9 @@ export class HubClient {
   async request<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, o: ReqOptions = {}): Promise<T> {
     const r = await this.raw(method, path, o)
     if (r.ok) return r.json as T
-    throw errorFromResponse(r.status, r.json)
+    const err = errorFromResponse(r.status, r.json)
+    recordApiError({ method, path, status: err.status, code: err.code, message: err.message })
+    throw err
   }
   get<T>(path: string, o?: ReqOptions): Promise<T> { return this.request<T>('GET', path, o) }
   post<T>(path: string, body?: unknown, o?: ReqOptions): Promise<T> { return this.request<T>('POST', path, { ...o, body: body ?? {} }) }

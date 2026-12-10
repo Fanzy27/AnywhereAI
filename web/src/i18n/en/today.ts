@@ -220,4 +220,8 @@ export default {
   "home.projects.more": "{n} more projects · view all",
   "home.docs.more": "{n} more docs · view all",
   "home.list.more": "{n} more",
+  "home.todos.viewAll": "All to-dos",
+  "home.todos.viewAllAria": "View all to-dos",
+  "home.projects.quickNote": "Notes",
+  "todo.board.openSourceDoc": "Open tasks doc",
 } as Record<string, string>

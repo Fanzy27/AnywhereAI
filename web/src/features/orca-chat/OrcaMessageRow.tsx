@@ -30,12 +30,13 @@ import {
   extractAcceptanceIdFromText,
   hubEventLabelKey,
   sessionIdFromHref,
-  stripWikilinksForPreview,
   workerSessionFromHref,
 } from '../chat/wikilinks'
+import { parseDispatchPrompt, type DispatchIntent } from './dispatchPromptParser'
 import { parseFileHrefFallback, resolveChatFilePath } from '../chat/fileLinks'
 import { PlainTextWithLinks } from '../chat/PlainTextWithLinks'
 import { openWorkerDrawer } from '../../lib/api/reports'
+import { openDocQuickPreview } from '../docs/docQuickPreview'
 import { useSmoothText } from '../chat/useSmoothText'
 import { useElapsedSeconds } from '../chat/OptimisticSend'
 import { Rich } from './OrcaRichText'
@@ -362,125 +363,6 @@ function writeDispatchOpenKey(key: string, open: boolean): void {
   }
 }
 
-function dispatchPromptSummary(text: string): string {
-  const lines = text.replace(/\r\n/g, '\n').split('\n')
-  let inFence = false
-  for (const raw of lines) {
-    const line = raw.trim()
-    if (!line) continue
-    if (line.startsWith('```')) {
-      inFence = !inFence
-      continue
-    }
-    if (inFence) continue
-    const clean = stripWikilinksForPreview(line)
-      .replace(/^#{1,6}\s+/, '')
-      .replace(/^>\s?/, '')
-      .replace(/^[-*+]\s+(?:\[[ xX]\]\s+)?/, '')
-      .replace(/^\d+[.)]\s+/, '')
-      .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
-      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-      .replace(/[*_`~]+/g, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-    if (clean) return clean.length > 140 ? `${clean.slice(0, 139)}…` : clean
-  }
-  const flat = text.replace(/\s+/g, ' ').trim()
-  return flat.length > 140 ? `${flat.slice(0, 139)}…` : flat
-}
-
-function DispatchPromptMsg({
-  n,
-  isAgent,
-  icon,
-  senderLabel,
-  groupIndex,
-  anchorKey,
-}: {
-  n: Extract<TNode, { k: 'user' }>
-  isAgent: boolean
-  icon: ReactNode
-  senderLabel: string
-  groupIndex?: number
-  anchorKey?: string
-}) {
-  const t = useT()
-  const storageKey = n.id || `${n.from}:${n.at}:${n.text.length}`
-  const [open, setOpen] = useState<boolean>(() => readDispatchOpenSet().has(storageKey))
-  const rootRef = useRef<HTMLDivElement>(null)
-  const pendingScrollAnchorRef = useRef<{ scroller: HTMLElement; beforeTop: number } | null>(null)
-
-  useEffect(() => {
-    setOpen(readDispatchOpenSet().has(storageKey))
-  }, [storageKey])
-
-  useLayoutEffect(() => {
-    const anchor = pendingScrollAnchorRef.current
-    if (!anchor) return
-    pendingScrollAnchorRef.current = null
-    const el = rootRef.current
-    if (!el || !anchor.scroller.isConnected) return
-    const afterTop = el.getBoundingClientRect().top
-    const delta = afterTop - anchor.beforeTop
-    if (Math.abs(delta) > 1) {
-      anchor.scroller.scrollTop += delta
-    }
-  }, [open])
-
-  const summary = useMemo(() => dispatchPromptSummary(n.text), [n.text])
-
-  const toggle = useCallback(() => {
-    const el = rootRef.current
-    const scroller = el?.closest('.chat-scroll') as HTMLElement | null
-    if (el && scroller) {
-      pendingScrollAnchorRef.current = { scroller, beforeTop: el.getBoundingClientRect().top }
-    }
-    setOpen((prev) => {
-      const next = !prev
-      writeDispatchOpenKey(storageKey, next)
-      return next
-    })
-  }, [storageKey])
-
-  return (
-    <div
-      ref={rootRef}
-      className={cx('chat-msg chat-msg-chief cx-dispatch', isAgent && 'is-agent', open && 'is-open')}
-      data-orca-gidx={groupIndex}
-      data-orca-key={anchorKey}
-      data-testid="dispatch-prompt-msg"
-      data-expanded={open ? 'true' : 'false'}
-    >
-      <button
-        type="button"
-        className="cx-dispatch-head"
-        aria-expanded={open}
-        data-testid="dispatch-prompt-toggle"
-        onClick={toggle}
-      >
-        <span className="cx-dispatch-who">
-          {icon}
-          <b>{senderLabel}</b>
-        </span>
-        {!open && summary && (
-          <span className="cx-dispatch-preview clamp-1" data-testid="dispatch-prompt-summary">
-            {summary}
-          </span>
-        )}
-        <span className="cx-dispatch-cta">
-          <span>{t(open ? 'cx.dispatch.collapse' : 'cx.dispatch.expand')}</span>
-          <ChevronDown size={13} className={cx('cx-dispatch-chev', open && 'is-open')} aria-hidden />
-        </span>
-      </button>
-      {open && (
-        <div className="chat-text cx-assistant-body cx-dispatch-body" data-testid="dispatch-prompt-body">
-          <Rich text={n.text} />
-        </div>
-      )}
-    </div>
-  )
-}
-
 const CopyActionButton = memo(function CopyActionButton({
   text,
   size = 16,
@@ -525,6 +407,230 @@ const CopyActionButton = memo(function CopyActionButton({
     </button>
   )
 })
+
+function dispatchIntentLabel(intent: DispatchIntent | undefined, rawIntent: string | undefined, t: ReturnType<typeof useT>): string | undefined {
+  if (intent === 'execute') return t('cx.dispatch.intent.execute')
+  if (intent === 'sync') return t('cx.dispatch.intent.sync')
+  if (intent === 'query') return t('cx.dispatch.intent.query')
+  return rawIntent
+}
+
+function DispatchPromptMsg({
+  n,
+  isAgent,
+  icon,
+  senderLabel,
+  groupIndex,
+  anchorKey,
+}: {
+  n: Extract<TNode, { k: 'user' }>
+  isAgent: boolean
+  icon: ReactNode
+  senderLabel: string
+  groupIndex?: number
+  anchorKey?: string
+}) {
+  const t = useT()
+  const storageKey = n.id || `${n.from}:${n.at}:${n.text.length}`
+  const [open, setOpen] = useState<boolean>(() => readDispatchOpenSet().has(storageKey))
+  const [showProtocol, setShowProtocol] = useState(false)
+  const [preview, setPreview] = useState<{ url: string; name: string } | null>(null)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const pendingScrollAnchorRef = useRef<{ scroller: HTMLElement; beforeTop: number } | null>(null)
+
+  useEffect(() => {
+    setOpen(readDispatchOpenSet().has(storageKey))
+    setShowProtocol(false)
+  }, [storageKey])
+
+  useLayoutEffect(() => {
+    const anchor = pendingScrollAnchorRef.current
+    if (!anchor) return
+    pendingScrollAnchorRef.current = null
+    const el = rootRef.current
+    if (!el || !anchor.scroller.isConnected) return
+    const afterTop = el.getBoundingClientRect().top
+    const delta = afterTop - anchor.beforeTop
+    if (Math.abs(delta) > 1) {
+      anchor.scroller.scrollTop += delta
+    }
+  }, [open])
+
+  const parsed = useMemo(() => parseDispatchPrompt(n.text), [n.text])
+  const displaySender = useMemo(() => senderLabel.replace(/\s*→\s*$/, '').trim() || senderLabel, [senderLabel])
+  const intentLabel = dispatchIntentLabel(parsed.intent, parsed.rawIntent, t)
+  const attachmentCount = n.attachments?.length ?? 0
+
+  const toggle = useCallback(() => {
+    const el = rootRef.current
+    const scroller = el?.closest('.chat-scroll') as HTMLElement | null
+    if (el && scroller) {
+      pendingScrollAnchorRef.current = { scroller, beforeTop: el.getBoundingClientRect().top }
+    }
+    setOpen((prev) => {
+      const next = !prev
+      writeDispatchOpenKey(storageKey, next)
+      return next
+    })
+  }, [storageKey])
+
+  return (
+    <div
+      ref={rootRef}
+      className={cx(
+        'chat-msg chat-msg-chief cx-dispatch',
+        isAgent && 'is-agent',
+        open && 'is-open',
+        parsed.structured && 'is-structured',
+      )}
+      data-orca-gidx={groupIndex}
+      data-orca-key={anchorKey}
+      data-testid="dispatch-prompt-msg"
+      data-expanded={open ? 'true' : 'false'}
+      data-dispatch-intent={parsed.intent}
+    >
+      <button
+        type="button"
+        className="cx-dispatch-head"
+        aria-expanded={open}
+        data-testid="dispatch-prompt-toggle"
+        onClick={toggle}
+      >
+        <div className="cx-dispatch-top">
+          <span className="cx-dispatch-who">
+            {icon}
+            <b>{displaySender}</b>
+            {intentLabel && (
+              <span
+                className={cx(
+                  'cx-dispatch-badge',
+                  parsed.intent === 'execute' && 'is-execute',
+                  parsed.intent === 'sync' && 'is-sync',
+                  parsed.intent === 'query' && 'is-query',
+                )}
+                data-testid="dispatch-prompt-intent"
+              >
+                {intentLabel}
+              </span>
+            )}
+            {parsed.merged && (
+              <span className="cx-dispatch-badge is-merge" data-testid="dispatch-prompt-merged">
+                {t('cx.dispatch.merged')}
+              </span>
+            )}
+            {!open && attachmentCount > 0 && (
+              <span className="cx-dispatch-badge is-sync">
+                {t('cx.dispatch.attachments', { n: attachmentCount })}
+              </span>
+            )}
+          </span>
+          <span className="cx-dispatch-cta">
+            <span>{t(open ? 'cx.dispatch.collapse' : 'cx.dispatch.detail')}</span>
+            <ChevronDown size={13} className={cx('cx-dispatch-chev', open && 'is-open')} aria-hidden />
+          </span>
+        </div>
+        {!open && parsed.summary && (
+          <div className="cx-dispatch-preview" data-testid="dispatch-prompt-summary">
+            {parsed.summary}
+          </div>
+        )}
+      </button>
+      {open && (
+        <div className="chat-text cx-assistant-body cx-dispatch-body" data-testid="dispatch-prompt-body">
+          {n.attachments?.length ? (
+            <div className="cx-att-row cx-dispatch-atts">
+              {n.attachments.map((a) => (
+                <TranscriptAttachment key={a.id} a={a} onPreview={(url, name) => setPreview({ url, name })} />
+              ))}
+            </div>
+          ) : null}
+          {parsed.structured ? (
+            <div className="cx-dispatch-sections">
+              {parsed.readOnlyNotice && (
+                <div className="cx-dispatch-callout is-warn">{parsed.readOnlyNotice}</div>
+              )}
+              {parsed.mergeNotice && (
+                <div className="cx-dispatch-callout is-merge">{parsed.mergeNotice}</div>
+              )}
+              {parsed.goal && (
+                <div className="cx-dispatch-sec">
+                  <div className="cx-dispatch-sec-label">{t('cx.dispatch.section.goal')}</div>
+                  <div className="cx-dispatch-sec-val"><Rich text={parsed.goal} /></div>
+                </div>
+              )}
+              {parsed.context && (
+                <div className="cx-dispatch-sec">
+                  <div className="cx-dispatch-sec-label">{t('cx.dispatch.section.context')}</div>
+                  <div className="cx-dispatch-sec-val is-secondary"><Rich text={parsed.context} /></div>
+                </div>
+              )}
+              {parsed.criteria.length > 0 && (
+                <div className="cx-dispatch-sec">
+                  <div className="cx-dispatch-sec-label">{t('cx.dispatch.section.criteria')}</div>
+                  <div className="cx-dispatch-sec-val is-secondary">
+                    <Rich text={parsed.criteria.map((c) => `- ${c}`).join('\n')} />
+                  </div>
+                </div>
+              )}
+              {parsed.relatedHistory && (
+                <div className="cx-dispatch-sec">
+                  <div className="cx-dispatch-sec-label">{t('cx.dispatch.section.related')}</div>
+                  <div className="cx-dispatch-sec-val is-secondary"><Rich text={parsed.relatedHistory} /></div>
+                </div>
+              )}
+              {parsed.extraBody && (
+                <div className="cx-dispatch-sec">
+                  <div className="cx-dispatch-sec-val"><Rich text={parsed.extraBody} /></div>
+                </div>
+              )}
+              <div className="cx-dispatch-foot">
+                <div className="cx-dispatch-tags">
+                  {parsed.taskId && (
+                    <span className="cx-dispatch-tag" data-testid="dispatch-prompt-task">
+                      {t('cx.dispatch.taskTag', { id: parsed.taskId })}
+                    </span>
+                  )}
+                  {parsed.projectName && (
+                    <span className="cx-dispatch-tag">{parsed.projectName}</span>
+                  )}
+                </div>
+                <div className="cx-dispatch-foot-actions">
+                  {parsed.protocolNotes.length > 0 && (
+                    <button
+                      type="button"
+                      className="cx-dispatch-proto-btn"
+                      data-testid="dispatch-protocol-toggle"
+                      aria-expanded={showProtocol}
+                      onClick={() => setShowProtocol((v) => !v)}
+                    >
+                      {t(showProtocol ? 'cx.dispatch.protocolHide' : 'cx.dispatch.protocolShow')}
+                    </button>
+                  )}
+                  <CopyActionButton text={n.text} size={14} testId="dispatch-copy-btn" />
+                </div>
+              </div>
+              {showProtocol && parsed.protocolNotes.length > 0 && (
+                <pre className="cx-dispatch-raw" data-testid="dispatch-protocol-raw">
+                  {parsed.protocolNotes.join('\n\n')}
+                </pre>
+              )}
+            </div>
+          ) : (
+            <>
+              <Rich text={n.text} />
+              <div className="cx-dispatch-foot is-plain">
+                <CopyActionButton text={n.text} size={14} testId="dispatch-copy-btn" />
+              </div>
+            </>
+          )}
+        </div>
+      )}
+      <Overlay open={preview !== null} onClose={() => setPreview(null)} title={preview?.name ?? ''}>
+        {preview && <img src={preview.url} alt={preview.name} className="cx-att-lightbox" />}
+      </Overlay>
+    </div>
+  )
+}
 
 export const UserMsg = memo(function UserMsg({
   n,
@@ -621,7 +727,7 @@ export function summarizeRawAutomationText(text: string): string | undefined {
     const body = (lines[1] ?? '').replace(/[*#`]/g, '').trim()
     return [sender ? `来自 ${sender}` : '', body].filter(Boolean).join('：').slice(0, 80)
   }
-  const dispMatch = /^\[Anywhere 转发任务\s*·\s*([^·\]]+?)(?:\s*\([^)]*\))?\]$/.exec(first)
+  const dispMatch = /^\[Anywhere 转发任务\s*·\s*([^·\]]+?)(?:\s*\([^)]*\))?(?:\s*·\s*[^\]]+)?\]$/.exec(first)
   if (dispMatch) {
     const proj = dispMatch[1]?.trim() ?? ''
     const taskLine = lines.find((l) => l.startsWith('任务内容：'))
@@ -686,7 +792,7 @@ export const HubRow = memo(function HubRow({
         {open && (
           <div className="cx-step-body cx-hub-body">
             <pre className="cx-hub-raw">
-              <PlainTextWithLinks text={n.text} onOpenDoc={(path) => go('docs', path)} onOpenSession={openSession} />
+              <PlainTextWithLinks text={n.text} onOpenDoc={(path) => openDocQuickPreview({ path })} onOpenSession={openSession} />
             </pre>
           </div>
         )}
@@ -748,7 +854,7 @@ export const HubRow = memo(function HubRow({
                 <code>{labelFor(item.type)}</code>
                 <span>
                   {item.text === '' ? '—' : (
-                    <PlainTextWithLinks text={item.text} onOpenDoc={(path) => go('docs', path)} onOpenSession={openSession} />
+                    <PlainTextWithLinks text={item.text} onOpenDoc={(path) => openDocQuickPreview({ path })} onOpenSession={openSession} />
                   )}
                 </span>
               </li>
@@ -830,7 +936,7 @@ function ProposalSlot({ id, go, onOpenAcceptance }: { id: string; go: PageProps[
   )
 }
 
-function WriteLine({ card, go }: { card: { docTitle: string; docPath: string; summary: string }; go: PageProps['go'] }) {
+function WriteLine({ card }: { card: { docTitle: string; docPath: string; summary: string }; go?: PageProps['go'] }) {
   const { toast } = useStore()
   const t = useT()
   const [undone, setUndone] = useState(false)
@@ -839,7 +945,7 @@ function WriteLine({ card, go }: { card: { docTitle: string; docPath: string; su
       <FileText size={14} aria-hidden className="chat-write-ic" />
       <span className="grow">
         {t('chat.write.wrote')}{' '}
-        <button className="chat-doc-link" onClick={() => go('docs', card.docPath)}>{card.docTitle}</button>
+        <button className="chat-doc-link" onClick={() => openDocQuickPreview({ path: card.docPath, title: card.docTitle })}>{card.docTitle}</button>
         <span className="faint"> — {card.summary}</span>
       </span>
       {undone
@@ -851,7 +957,6 @@ function WriteLine({ card, go }: { card: { docTitle: string; docPath: string; su
 
 export const DocumentReceipt = memo(function DocumentReceipt({
   n,
-  go,
 }: {
   n: Extract<TNode, { k: 'doc' }>
   go: PageProps['go']
@@ -865,7 +970,7 @@ export const DocumentReceipt = memo(function DocumentReceipt({
     <div className={cx('chat-line chat-write aa-receipt is-agent', undone && 'chat-write-undone')}>
       <Pencil size={13} aria-hidden className="chat-write-ic" />
       {isProjectBot && <span className="faint">{t('projects.receipt.docUpdated')}</span>}
-      <button className="chat-doc-link" onClick={() => go('docs', n.path)}>{n.path}</button>
+      <button className="chat-doc-link" onClick={() => openDocQuickPreview({ path: n.path })}>{n.path}</button>
       <span className="faint">{t('cx.doc.revision', { n: n.revision })}</span>
       {undone ? (
         <span className="faint">{t('chat.write.undone')}</span>
@@ -949,7 +1054,7 @@ export const AssistantMsg = memo(function AssistantMsg({
       return
     }
     const docPath = docPathFromHref(href)
-    if (docPath !== undefined) { e.preventDefault(); go('docs', docPath); return }
+    if (docPath !== undefined) { e.preventDefault(); openDocQuickPreview({ path: docPath }); return }
     // Fallback for any `file://` or local path `<a>` anchor that bypassed `MarkdownFileLink`.
     if (onOpenFile) {
       const fileRef = parseFileHrefFallback(href)

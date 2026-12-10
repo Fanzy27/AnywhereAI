@@ -147,4 +147,9 @@ export default {
   "todo.toast.deleted": "Todo deleted",
   "todo.toast.dueUpdated": "Due date updated",
   "todo.toast.dueCleared": "Due date cleared",
+  "todoDetail.expandDoc": "Show full document",
+  "todoDetail.collapseDoc": "Collapse",
+  "todoDetail.editInDocs": "Edit in Docs",
+  "todoDetail.openSession": "Open session",
+  "todoDetail.byAgent": "Added by Agent",
 }

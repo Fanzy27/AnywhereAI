@@ -289,9 +289,13 @@ test('today page source uses desktop Scheme B two-column workbench with unified 
   assert.equal(src.includes('home.pulse.needsYou'), false, 'Week Pulse omits duplicated Inbox count row')
 
   const widgetSrc = readFileSync(new URL('../src/widgets/index.tsx', import.meta.url), 'utf8')
+  const todoRowModelSrc = readFileSync(new URL('../src/features/todo-launch/todoRowModel.ts', import.meta.url), 'utf8')
   assert.equal(widgetSrc.includes('wb-proj-next'), false, 'WidgetProjects keeps rows single-line without cluttered small-text summaries')
   assert.equal(widgetSrc.includes('wb-proj-dev'), false, 'WidgetProjects hides redundant device name small text')
-  assert.ok(widgetSrc.includes('splitTodoDisplay'), 'WidgetTodos splits verbose todo text into title + subtitle')
+  assert.ok(widgetSrc.includes('<TodoRow') && widgetSrc.includes('splitSubtitle'), 'WidgetTodos uses unified TodoRow with splitSubtitle')
+  assert.ok(todoRowModelSrc.includes('splitTodoDisplay'), 'todoRowModel splits verbose todo text into title + subtitle')
+  assert.equal(widgetSrc.includes("go('docs', 'inbox/tasks')"), false, 'WidgetTodos must never force-jump into docs/inbox/tasks')
+  assert.ok(widgetSrc.includes("go('today', 'board')"), 'WidgetTodos view-all routes into Today TodoBoard')
 })
 
 test('today zh/en i18n keys remain symmetric', () => {

@@ -486,8 +486,11 @@ test('Switched Chief preserves session binding in phoneKeepers & deriveLiveAgent
     assert.ok(modalSrc.includes('notifyNewExecutor'))
     assert.ok(modalSrc.includes('bot-exec-handoff-options'))
     assert.ok(modalSrc.includes('bot-exec-handoff-result'))
+    assert.ok(modalSrc.includes('settings.botExec.handoff.inProgress'))
     assert.ok(modalSrc.includes('bot-exec-switches-panel'))
     assert.ok(modalSrc.includes('bot-exec-inline-auth'))
+    const transcriptSrc = readFileSync(resolve(here, '..', 'src/features/orca-chat/OrcaTranscript.tsx'), 'utf8')
+    assert.ok(transcriptSrc.includes('transcript-open-handoff-doc'))
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

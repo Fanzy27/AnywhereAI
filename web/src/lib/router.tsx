@@ -144,8 +144,13 @@ export function useHistoryNav(): HistoryNav {
 export { parse as parseRoute, href as routeHref, same as sameRoute }
 
 export const useMedia = (query: string) => {
-  const [m, setM] = useState(() => window.matchMedia(query).matches)
+  const [m, setM] = useState(() => (
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia(query).matches
+      : false
+  ))
   useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
     const mq = window.matchMedia(query)
     const on = () => setM(mq.matches)
     mq.addEventListener('change', on)

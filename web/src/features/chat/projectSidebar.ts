@@ -504,8 +504,8 @@ export function writeDesktopChatTab(tab: DesktopChatTab): void {
 
 /**
  * Determine which desktop left-sidebar tab owns the active conversation target:
- *  - Super Agent (Chief), Project Keepers, and Custom Bots -> `'bots'`
- *  - Work Agent execution sessions & drafts -> `'projects'`
+ *  - Super Agent (Chief) and global Custom Bots -> `'bots'`
+ *  - Project Keepers (pinned inside each project), Work Agent execution sessions & drafts -> `'projects'`
  */
 export function resolveDesktopTabForTarget(opts: {
   agent?: Pick<Agent, 'id' | 'kind' | 'role' | 'projectId' | 'deviceId'> | null
@@ -515,14 +515,15 @@ export function resolveDesktopTabForTarget(opts: {
   projectBotIds?: ReadonlySet<string>
 }): DesktopChatTab {
   const { agent, session, isProjectBot, isDraft, projectBotIds } = opts
-  if (isProjectBot) return 'bots'
+  if (isProjectBot) return 'projects'
   if (agent) {
-    if (isBot(agent) || isProjectBotAgent(agent, projectBotIds)) return 'bots'
+    if (isProjectBotAgent(agent, projectBotIds)) return 'projects'
+    if (isBot(agent)) return 'bots'
     return 'projects'
   }
   if (isDraft) return 'projects'
   if (session) {
-    if (projectBotIds?.has(session.agentId)) return 'bots'
+    if (projectBotIds?.has(session.agentId)) return 'projects'
     if (session.agentId === 'chief' || session.agentId === 'ag_chief' || session.id === 'se_chief') return 'bots'
     return 'projects'
   }
@@ -683,4 +684,50 @@ export function computeProjectsTabBadge(model: ProjectSidebarModel): ProjectsTab
     waitingCount,
     runningCount,
   }
+}
+
+export interface ProjectSessionThread {
+  session: Session
+  forks: Session[]
+}
+
+const FORK_TITLE_SUFFIX_RE = /(\s*\(fork\))+$/i
+
+/**
+ * Group `(fork)` sibling sessions under their matching base session inside a project,
+ * preserving display order so forked conversations render cleanly indented beneath their parent.
+ */
+export function groupForkedProjectSessions(sessions: readonly Session[]): ProjectSessionThread[] {
+  const baseOwner = new Map<string, Session>()
+  for (const s of sessions) {
+    const raw = (s.title || '').trim()
+    if (!raw || FORK_TITLE_SUFFIX_RE.test(raw)) continue
+    const key = raw.toLowerCase()
+    if (!baseOwner.has(key)) baseOwner.set(key, s)
+  }
+
+  const forksByParentId = new Map<string, Session[]>()
+  const attachedForkIds = new Set<string>()
+  for (const s of sessions) {
+    const raw = (s.title || '').trim()
+    if (!raw || !FORK_TITLE_SUFFIX_RE.test(raw)) continue
+    const baseKey = raw.replace(FORK_TITLE_SUFFIX_RE, '').trim().toLowerCase()
+    const parent = baseOwner.get(baseKey)
+    if (parent && parent.id !== s.id) {
+      const list = forksByParentId.get(parent.id) ?? []
+      list.push(s)
+      forksByParentId.set(parent.id, list)
+      attachedForkIds.add(s.id)
+    }
+  }
+
+  const threads: ProjectSessionThread[] = []
+  for (const s of sessions) {
+    if (attachedForkIds.has(s.id)) continue
+    threads.push({
+      session: s,
+      forks: forksByParentId.get(s.id) ?? [],
+    })
+  }
+  return threads
 }

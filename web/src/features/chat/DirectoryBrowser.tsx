@@ -196,7 +196,7 @@ export function DirectoryBrowser({ open, deviceId, startPath, minRootPath, onClo
         void load(undefined, { syncInput: true })
         return
       }
-      setError(errText(t, isApiError(e) ? e.code : 'E_NETWORK'))
+      setError(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_NETWORK'))
     } finally {
       if (mine === seq.current) setLoading(false)
     }
@@ -368,7 +368,7 @@ export function DirectoryBrowser({ open, deviceId, startPath, minRootPath, onClo
       await load(r.cwd, { syncInput: true })
       focusPathEnd()
     } catch (e) {
-      setCreateError(errText(t, isApiError(e) ? e.code : 'E_NETWORK'))
+      setCreateError(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_NETWORK'))
     } finally {
       setCreating(false)
     }

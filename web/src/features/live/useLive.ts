@@ -170,7 +170,7 @@ export function useLiveDevices(): LiveList<Device> & { raw: HubDevice[] } {
 }
 const mappedAgents = new WeakMap<HubAgent[], Agent[]>()
 export function useLiveAgents(): LiveList<Agent> {
-  const l = useLiveList<{ agents: HubAgent[] }, HubAgent>('agents', '/api/v1/agents', (r) => r.agents, { persist: true, staggerMs: 250 })
+  const l = useLiveList<{ agents: HubAgent[] }, HubAgent>('agents', '/api/v1/agents', (r) => r.agents.filter((a) => a.botStatus !== 'deleted'), { persist: true, staggerMs: 250 })
   const hub = useHub()
   useSharedFeed(hub ? `agents-presence:${hubKey(hub)}` : null, l.refresh, (refresh) => {
     const stream = clientStream()
@@ -180,6 +180,23 @@ export function useLiveAgents(): LiveList<Agent> {
     return () => { offPresence(); offPrefs(); offBots() }
   })
   return { ...l, data: useSharedMap(l.data, mappedAgents, mapAgent) }
+}
+
+/** Optimistically drop a deleted Bot from the cached agents list immediately after `DELETE /api/v1/bots/:id` succeeds. */
+export function removeCachedBotAgent(wireId: string, deviceId?: string | null): void {
+  const hub = getHub()
+  if (!hub || !wireId) return
+  const key = `live:${hubKey(hub)}:agents`
+  const persistKey = `live:${stableHubKey(hub)}:agents`
+  const cur = snapshot<HubAgent[]>(key, persistKey)
+  if (!cur) return
+  const next = cur.value.filter((a) => {
+    const isMatch = a.botId === wireId || (a.id === wireId && (!deviceId || !a.deviceId || a.deviceId === deviceId || a.kind === 'server-bot'))
+    return !isMatch
+  })
+  if (next.length !== cur.value.length) {
+    put(key, next, persistKey)
+  }
 }
 
 export interface RecheckAgentResult {

@@ -1,16 +1,16 @@
 // Aggregated All Todos panel rendered in `inbox/tasks` so users see both loose tasks and project todos with interactive filters.
-import { Fragment, useEffect, useMemo, useState, type FormEvent } from 'react'
-import { Briefcase, Columns3, FileText, ListChecks, MoreHorizontal, Plus, RotateCcw, Search } from 'lucide-react'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { Columns3, ListChecks, Plus, RotateCcw, Search } from 'lucide-react'
 import type { TodoItem } from '../../data/types'
 import { ymd } from '../../lib/clock'
 import { useT } from '../../lib/i18n'
+import { useMedia } from '../../lib/router'
 import { useStore } from '../../lib/store'
 import { isImeEvent } from '../../ui/ime'
-import { TodoSessionChip } from '../../features/todo-launch/TodoSessionChip'
+import { TodoRow } from '../../features/todo-launch/TodoRow'
 import { buildTodoContextMenu } from '../../features/todo-launch/todoContextMenu'
-import { Button, Check_, ContextMenu, SelectField, cx, useListLongPress, type ContextMenuAnchor } from '../../ui'
-import { AiMark } from '../../ui/icons'
-import { Inline, type MdCtx } from './markdown'
+import { Button, ContextMenu, SelectField, cx, type ContextMenuAnchor } from '../../ui'
+import type { MdCtx } from './markdown'
 import {
   DEFAULT_ALL_TODOS_FILTER,
   collectTodoProjects,
@@ -50,14 +50,12 @@ export function AllTodosPanel({
   onOpenBoard?: () => void
 }) {
   const t = useT()
+  const phone = useMedia('(max-width: 719px)')
   const { addTodo, updateTodo, deleteTodo, toast } = useStore()
   const [filter, setFilter] = useState<AllTodosFilter>(loadAllTodosFilter)
   const [draft, setDraft] = useState('')
   const [draftDue, setDraftDue] = useState('')
   const [todoCtx, setTodoCtx] = useState<{ todo: TodoItem; anchor: ContextMenuAnchor } | null>(null)
-  const todoLP = useListLongPress<TodoItem>((todo, info) => {
-    setTodoCtx({ todo, anchor: { kind: 'point', x: info.x, y: info.y } })
-  })
   const today = ymd(0)
 
   useEffect(() => {
@@ -223,124 +221,31 @@ export function AllTodosPanel({
       ) : (
         <ul className="docs-query-list">
           {list.map((x) => {
-            const hasDetail = !!(x.notes || x.acceptance?.length || x.links?.length || x.detailDoc)
-            const projTarget = x.projectPath ?? (x.project ? ctx.resolve(x.project)?.path : undefined)
-            const sourcePath = x.doc?.path && x.doc.path !== 'inbox/tasks' ? x.doc.path : undefined
+            const hideProject = filter.project !== 'all' && filter.project !== 'has_project' && filter.project !== 'no_project'
             const projLabel = x.project || (x.projectPath ? ctx.resolve(x.projectPath)?.title ?? x.projectPath : undefined)
-            const hasActs = Boolean(ctx.onOpenTodoDetail || ctx.onStartTodo || ctx.onOpenTodoSession)
-            const hasMeta = Boolean(projLabel || sourcePath || x.due || x.by === 'agent' || hasActs)
-            const dueText = x.due ? (x.due.slice(0, 4) !== today.slice(0, 4) ? x.due : x.due.slice(5)) : undefined
-            const lp = todoLP.bind(x)
+            const matchedProj = projects.find((p) => (
+              (x.projectPath && p.key === x.projectPath)
+              || (x.project && (p.label === x.project || p.key === x.project))
+            ))
             return (
-              <li
+              <TodoRow
                 key={x.id}
-                className="docs-todo-row"
-                data-todo-id={x.id}
-                onContextMenu={(e) => {
-                  e.preventDefault()
-                  e.stopPropagation()
-                  setTodoCtx({ todo: x, anchor: { kind: 'point', x: e.clientX, y: e.clientY } })
-                }}
-                {...lp}
-              >
-                <Check_ checked={x.done} onChange={() => onToggle(x.id)} label={x.text} />
-                <div className="docs-todo-body">
-                  <div className={cx('docs-todo-title', 'grow', x.done && 'docs-struck')}>
-                    {ctx.onOpenTodoDetail ? (
-                      <button
-                        type="button"
-                        className="docs-todo-title-btn"
-                        onClick={() => ctx.onOpenTodoDetail!(x)}
-                      >
-                        <Inline text={x.text} ctx={ctx} />
-                      </button>
-                    ) : (
-                      <Inline text={x.text} ctx={ctx} />
-                    )}
-                    {x.detailDoc && (
-                      <> <button type="button" className="docs-wl docs-todo-link" onClick={() => ctx.open(x.detailDoc!)}>{t('todoDetail.detailLinkLabel')}</button></>
-                    )}
-                    {(x.links ?? []).filter((p) => !/^https?:/.test(p)).map((p) => {
-                      const hit = ctx.resolve(p)
-                      return (
-                        <Fragment key={p}>
-                          {' '}
-                          <button type="button" className="docs-wl docs-todo-link" onClick={() => ctx.open(hit?.path ?? p)}>
-                            {hit?.title ?? p}
-                          </button>
-                        </Fragment>
-                      )
-                    })}
-                  </div>
-                  {hasMeta && (
-                    <div className="docs-todo-meta">
-                      {projLabel ? (
-                        <button
-                          type="button"
-                          className="docs-todo-proj"
-                          onClick={() => { if (projTarget ?? sourcePath) ctx.open((projTarget ?? sourcePath)!) }}
-                          title={projTarget ?? projLabel}
-                        >
-                          <Briefcase size={11} aria-hidden />
-                          <span>{projLabel}</span>
-                        </button>
-                      ) : sourcePath ? (
-                        <button
-                          type="button"
-                          className="docs-todo-proj is-doc"
-                          onClick={() => ctx.open(sourcePath)}
-                          title={sourcePath}
-                        >
-                          <span>{ctx.resolve(sourcePath)?.title ?? sourcePath}</span>
-                        </button>
-                      ) : null}
-                      {dueText && (
-                        <span className={cx('docs-due', x.due! < today && !x.done && 'is-late')} title={x.due}>
-                          {dueText}
-                        </span>
-                      )}
-                      {x.by === 'agent' && <AiMark size={12} className="docs-agent-ic" aria-label={t('common.agent')} />}
-                      {hasActs && (
-                        <span className="docs-todo-acts">
-                          {ctx.onOpenTodoDetail && (
-                            <button
-                              type="button"
-                              className={cx('docs-todo-detail-btn', hasDetail && 'has-detail')}
-                              onClick={() => ctx.onOpenTodoDetail!(x)}
-                              aria-label={t('todoDetail.open', { text: x.text })}
-                              title={t('todoDetail.title')}
-                            >
-                              <FileText size={13} aria-hidden />
-                            </button>
-                          )}
-                          {(ctx.onStartTodo || ctx.onOpenTodoSession) && (
-                            <TodoSessionChip
-                              todo={x}
-                              onStart={!x.done && ctx.onStartTodo ? () => ctx.onStartTodo!(x) : undefined}
-                              onOpenSession={ctx.onOpenTodoSession}
-                              className="docs-todo-chip"
-                            />
-                          )}
-                          <button
-                            type="button"
-                            className="docs-todo-detail-btn"
-                            data-testid={`docs-todo-more-${x.id}`}
-                            aria-label={`${x.text} · ${t('common.more')}`}
-                            title={t('common.more')}
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              const r = e.currentTarget.getBoundingClientRect()
-                              setTodoCtx({ todo: x, anchor: { kind: 'rect', rect: { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height } } })
-                            }}
-                          >
-                            <MoreHorizontal size={13} aria-hidden />
-                          </button>
-                        </span>
-                      )}
-                    </div>
-                  )}
-                </div>
-              </li>
+                todo={x}
+                today={today}
+                phone={phone}
+                variant="query"
+                hideProject={hideProject}
+                projectLabel={projLabel}
+                onClickProject={matchedProj ? () => setFilter((f) => ({ ...f, project: matchedProj.key })) : undefined}
+                onToggle={() => onToggle(x.id)}
+                onOpenDetail={ctx.onOpenTodoDetail ? () => ctx.onOpenTodoDetail!(x) : undefined}
+                onStart={!x.done && ctx.onStartTodo ? () => ctx.onStartTodo!(x) : undefined}
+                onOpenSession={ctx.onOpenTodoSession}
+                onDelete={() => deleteTodo(x.id)}
+                onOpenMenu={(anchor) => setTodoCtx({ todo: x, anchor })}
+                swipeEnabled={phone}
+                chipClassName="docs-todo-chip"
+              />
             )
           })}
         </ul>

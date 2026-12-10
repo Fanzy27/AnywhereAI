@@ -1,5 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react'
 import { copyText } from '../lib/clipboard'
+import { recordRenderError } from '../lib/diagnostics'
 
 interface Props {
   resetKey?: string | number | null
@@ -31,6 +32,7 @@ export class PaneErrorBoundary extends Component<Props, State> {
   }
 
   componentDidCatch(error: unknown, info: ErrorInfo): void {
+    recordRenderError(error, info.componentStack || undefined)
     if (typeof console !== 'undefined' && typeof console.error === 'function') {
       console.error('[PaneErrorBoundary]', error, info.componentStack)
     }

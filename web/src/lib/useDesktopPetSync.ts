@@ -12,6 +12,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from './store'
 import { hubClient, hubKey, useDemoMode, useHub, useLiveMode } from './api'
+import { isApiError } from './api/client'
+import { translate } from './i18n'
+import { errText } from '../features/live/errors'
 import { compressImageIfNeeded, uploadAttachment } from './api/attachments'
 import { useLiveInbox } from './api/inbox'
 import { newAnswerKey, submitAnswer, type AnswerPayload } from './api/answers'
@@ -402,12 +405,12 @@ export function useDesktopPetSync(): void {
               wireAttachments.push(uploaded)
             }
 
-            const inputId = globalThis.crypto?.randomUUID?.() ?? `pet_${Date.now()}`
+            const inputUuid = globalThis.crypto?.randomUUID?.()
             await hubClient.post(`/api/v1/sessions/${encodeURIComponent(sid)}/messages`, {
               text: displayText,
               when: 'after_turn',
-              inputId,
-              clientMessageId: `cm_${inputId}`,
+              ...(inputUuid ? { inputId: inputUuid } : {}),
+              clientMessageId: inputUuid ? `cm_${inputUuid}` : `cm_pet_${Date.now()}`,
               origin: { kind: 'user' },
               ...(wireAttachments.length ? { attachments: wireAttachments } : {}),
             })
@@ -421,10 +424,13 @@ export function useDesktopPetSync(): void {
               setOptimisticMsgs((prev) => prev.filter((m) => m.id !== optId))
             }, 4_500)
             reply(true, { celebrate: true })
-          } catch {
+          } catch (err) {
             setOptimisticMsgs((prev) => prev.filter((m) => m.id !== optId))
+            const tf = (k: string, p?: Record<string, string | number>) => translate(cur.store.lang, k, p)
             reply(false, {
-              message: cur.store.lang === 'zh' ? '发送或上传附件失败，请检查连接' : 'Failed to send message or attachment',
+              message: isApiError(err)
+                ? errText(tf, err.code, err.details, err.message)
+                : (cur.store.lang === 'zh' ? '发送或上传附件失败，请检查连接' : 'Failed to send message or attachment'),
             })
           }
         })()
@@ -444,16 +450,23 @@ export function useDesktopPetSync(): void {
           reply(true, { celebrate: true })
           return
         }
-        const inputId = globalThis.crypto?.randomUUID?.() ?? `pet_${Date.now()}`
+        const inputUuid = globalThis.crypto?.randomUUID?.()
         void hubClient.post(`/api/v1/sessions/${encodeURIComponent(targetSessionId)}/messages`, {
           text: action.text,
           when: 'after_turn',
-          inputId,
-          clientMessageId: `cm_${inputId}`,
+          ...(inputUuid ? { inputId: inputUuid } : {}),
+          clientMessageId: inputUuid ? `cm_${inputUuid}` : `cm_pet_${Date.now()}`,
           origin: { kind: 'user' },
         })
           .then(() => reply(true, { celebrate: true }))
-          .catch(() => reply(false, { message: cur.store.lang === 'zh' ? '发送失败，请检查连接' : 'Failed to send' }))
+          .catch((err) => {
+            const tf = (k: string, p?: Record<string, string | number>) => translate(cur.store.lang, k, p)
+            reply(false, {
+              message: isApiError(err)
+                ? errText(tf, err.code, err.details, err.message)
+                : (cur.store.lang === 'zh' ? '发送失败，请检查连接' : 'Failed to send'),
+            })
+          })
         return
       }
 

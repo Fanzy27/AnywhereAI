@@ -97,7 +97,12 @@ export interface ScanAgent {
   installHint?: string
   interop?: AcpInteropInfo
 }
-export interface ModelInput { protocol: 'anthropic' | 'openai'; url: string; key?: string; model: string; models?: string[]; skipAutoLocal?: boolean }
+export type ModelInputModality = 'text' | 'image'
+export interface ModelCapabilityDeclaration {
+  input?: ModelInputModality[]
+}
+export type ModelCapabilitiesMap = Record<string, ModelCapabilityDeclaration>
+export interface ModelInput { protocol: 'anthropic' | 'openai'; url: string; key?: string; model: string; models?: string[]; modelCapabilities?: ModelCapabilitiesMap; skipAutoLocal?: boolean }
 export interface ManagedServerInfo {
   authMode?: 'alias' | 'keyFile' | 'keyPaste' | 'password'
   sshAlias?: string
@@ -384,7 +389,7 @@ export type BootstrapAgentEvent =
       notices?: string[]
     }
   | { sessionId: string; type: 'error'; message: string }
-export interface GatewayModelEntry { id: string; name?: string }
+export interface GatewayModelEntry { id: string; name?: string; input?: ModelInputModality[] }
 export interface SshHostEntry { alias: string; hostName: string; user?: string; port?: number; identityFile?: string; hasProxy?: boolean; source: string }
 export interface ServerSshAuthInput {
   authMode?: 'alias' | 'keyFile' | 'keyPaste' | 'password'
@@ -532,7 +537,7 @@ export interface SetupStatus {
   agents?: ScanAgent[]
   sshKeys?: string[]
   sshHosts?: SshHostEntry[]
-  model?: { protocol: string; wireApi?: string; url: string; model: string; models?: string[]; configured: boolean }
+  model?: { protocol: string; wireApi?: string; url: string; model: string; models?: string[]; modelCapabilities?: ModelCapabilitiesMap; configured: boolean }
 }
 export interface SetupErrorDetail { message: string; code?: string; phase?: string; detail?: string }
 export type SetupResult<T> = { ok: true; value: T } | { ok: false; error: SetupErrorDetail }
@@ -544,7 +549,7 @@ export interface SetupBridge {
   connectRemote(input: { url: string; clientToken: string; pairingCode?: string; allowInsecureHttp?: boolean; modelPolicy?: ModelMigrationPolicy }): Promise<SetupResult<{ hub: HubConfig; deviceId?: string }>>
   scanAgents(): Promise<SetupResult<ScanAgent[]>>
   scanSshHosts?(): Promise<SetupResult<SshHostEntry[]>>
-  configureModel(input: ModelInput): Promise<SetupResult<{ latencyMs: number; models?: string[]; wireApi?: string; url?: string }>>
+  configureModel(input: ModelInput): Promise<SetupResult<{ latencyMs: number; models?: string[]; modelCapabilities?: ModelCapabilitiesMap; wireApi?: string; url?: string; chiefSync?: { synced?: boolean; reason?: string; error?: string } }>>
   syncModelToServer?(): Promise<SetupResult<{ synced: boolean; reason?: string; status?: number; error?: string; detail?: string; chief?: Record<string, unknown> }>>
   listModels?(input: { protocol: 'anthropic' | 'openai'; url: string; key?: string }): Promise<SetupResult<{ models: GatewayModelEntry[]; source: string }>>
   openAssistant(input?: { purpose?: 'server-setup' }): Promise<SetupResult<{ hub: HubConfig; sessionId: string; skill?: string }>>

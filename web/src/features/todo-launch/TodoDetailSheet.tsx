@@ -1,11 +1,15 @@
-import { useEffect, useMemo, useState } from 'react'
-import { Compass, ExternalLink, Play, Trash2 } from 'lucide-react'
-import { FileText, Plus, X } from '../../ui/icons'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Briefcase, ChevronDown, ChevronUp, Compass, ExternalLink, MessageCircle, Play, Trash2 } from 'lucide-react'
+import { AiMark, FileText, Plus, X } from '../../ui/icons'
 import type { DocNode, TodoItem } from '../../data/types'
+import { docBackend, useDemoMode, useLiveMode } from '../../lib/api'
 import { useStore } from '../../lib/store'
-import { useT } from '../../lib/i18n'
+import { useLang, useT } from '../../lib/i18n'
 import { useMonitor } from '../../lib/api/monitor'
 import { todoStateOf } from '../../lib/todoSessions'
+import { BODIES } from '../../pages/docs/data'
+import { Markdown, type MdCtx } from '../../pages/docs/markdown'
+import { openDocQuickPreview } from '../docs/docQuickPreview'
 import { filterEligibleTodoAgents, mergeTodoLinks, resolveTodoLink } from './todoDetailModel'
 import {
   AgentTile,
@@ -18,6 +22,7 @@ import {
   SelectField,
   type SelectOption,
 } from '../../ui'
+import '../../pages/docs/docs.css'
 import './todo-launch.css'
 
 type Prio = NonNullable<TodoItem['priority']> | 'none'
@@ -27,18 +32,23 @@ const lines = (text: string) => text.split('\n').map((l) => l.replace(/^\s*[-*]\
 /**
  * Detail sheet for one todo (modal on desktop, bottom sheet on phone). Edits the fields the launch prompt already uses —
  * notes, acceptance, links, priority, due — plus the assigned agent (`launch.agentId`, the launch dialog's default).
- * Everything is saved into the todo's Markdown line in one patch (store.updateTodo); nothing new is invented in the format.
+ * Also previews the linked `detailDoc` inline so users never have to jump into Docs just to read context.
  */
-export function TodoDetailSheet({ todo, open, onClose, onStart, onOpenDoc }: {
+export function TodoDetailSheet({ todo, open, onClose, onStart, onOpenDoc, onOpenSession, onPreviewDoc }: {
   todo: TodoItem
   open: boolean
   onClose: () => void
   /** "Save and start": called with the saved todo id after the patch (the page opens the launch dialog). */
   onStart?: () => void
   onOpenDoc?: (path: string) => void
+  onOpenSession?: (sessionId: string) => void
+  onPreviewDoc?: (path: string) => void
 }) {
   const t = useT()
-  const { updateTodo, deleteTodo, ensureTodoDetailDoc, agents, devices, docs, toast } = useStore()
+  const lang = useLang()
+  const live = useLiveMode()
+  const demo = useDemoMode()
+  const { updateTodo, deleteTodo, ensureTodoDetailDoc, agents, devices, docs, documentBodies, sessions, toast } = useStore()
   const monitorAgentId = useMonitor().data?.agentId ?? null
   const deviceLabel = (a: (typeof agents)[number]) => a.deviceName ?? (a.deviceId ? devices.find((d) => d.id === a.deviceId)?.name : undefined)
   const [text, setText] = useState(todo.text)
@@ -49,17 +59,72 @@ export function TodoDetailSheet({ todo, open, onClose, onStart, onOpenDoc }: {
   const [prio, setPrio] = useState<Prio>(todo.priority ?? 'none')
   const [due, setDue] = useState(todo.due ?? '')
   const [agentId, setAgentId] = useState(todo.launch?.agentId ?? '')
+  const [detailExpanded, setDetailExpanded] = useState(false)
+  const [fetchedDetail, setFetchedDetail] = useState<{ path: string; body: string | null }>({ path: '', body: null })
+  const fetchSeqRef = useRef(0)
 
   useEffect(() => {
     if (!open) return
     setText(todo.text); setNotes(todo.notes ?? ''); setAccept((todo.acceptance ?? []).join('\n')); setLinks(todo.links ?? [])
     setLinkDraft(''); setPrio(todo.priority ?? 'none'); setDue(todo.due ?? ''); setAgentId(todo.launch?.agentId ?? '')
+    setDetailExpanded(false)
     // reset only when the sheet opens or another todo is shown, not on every live re-parse of the same line
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, todo.id])
 
+  const detailDocPath = todo.detailDoc
+  const cachedDetailBody = detailDocPath
+    ? (documentBodies[detailDocPath] ?? (demo ? BODIES[lang]?.[detailDocPath] : undefined))
+    : undefined
+
+  useEffect(() => {
+    if (!open || !detailDocPath) return
+    if (typeof cachedDetailBody === 'string') return
+    if (!live) return
+    const seq = ++fetchSeqRef.current
+    void docBackend().get(detailDocPath)
+      .then((res) => {
+        if (fetchSeqRef.current !== seq) return
+        setFetchedDetail({ path: detailDocPath, body: res?.body ?? null })
+      })
+      .catch(() => {
+        if (fetchSeqRef.current !== seq) return
+        setFetchedDetail({ path: detailDocPath, body: null })
+      })
+  }, [open, detailDocPath, cachedDetailBody, live])
+
+  const detailDocBody = typeof cachedDetailBody === 'string'
+    ? cachedDetailBody
+    : (detailDocPath && fetchedDetail.path === detailDocPath ? fetchedDetail.body : null)
+  const detailDocHasBody = Boolean(detailDocBody && detailDocBody.replace(/^---[\s\S]*?---\s*/, '').trim().length > 0)
+  const detailDocLong = Boolean(detailDocBody && detailDocBody.split('\n').length > 9)
+
   const files = useMemo(() => flat(docs).filter((n) => n.type !== 'folder' && !n.path.startsWith('system/')), [docs])
   const titleOf = (path: string) => files.find((f) => f.path === path)?.title
+  const previewPath = (path: string) => {
+    if (onPreviewDoc) onPreviewDoc(path)
+    else openDocQuickPreview({ path, title: titleOf(path) })
+  }
+  const detailMdCtx = useMemo<MdCtx>(() => ({
+    resolve: (target: string) => {
+      const clean = target.trim().replace(/\.md$/i, '')
+      const lc = clean.toLowerCase()
+      const hit = files.find((f) => f.path === clean || f.path.toLowerCase() === lc || f.title.toLowerCase() === lc)
+      return hit ? { path: hit.path, title: hit.title } : null
+    },
+    open: (path: string) => previewPath(path),
+    docPath: detailDocPath,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [files, detailDocPath, onPreviewDoc])
+
+  const boundSession = useMemo(() => {
+    if (todo.activeSessionId) {
+      const active = sessions.find((s) => s.id === todo.activeSessionId && s.state !== 'archived')
+      if (active) return active
+    }
+    return undefined
+  }, [todo.activeSessionId, sessions])
+
   const eligible = useMemo(() => filterEligibleTodoAgents(agents, monitorAgentId), [agents, monitorAgentId])
 
   const agentOptions = useMemo<SelectOption[]>(() => {
@@ -146,7 +211,19 @@ export function TodoDetailSheet({ todo, open, onClose, onStart, onOpenDoc }: {
           <input id="td-text" className="td-input td-title-input" value={text} onChange={(e) => setText(e.target.value)} />
           <div className="td-meta-bar">
             <Pill tone={stateTone}>{t(`todoLaunch.state.${state}`)}</Pill>
+            {todo.project && (
+              <span className="td-meta-chip">
+                <Briefcase size={11} aria-hidden />
+                <span>{todo.project}</span>
+              </span>
+            )}
             {todo.source && <span className="td-meta">{t('todoDetail.source', { source: todo.source.source })}</span>}
+            {!todo.source && todo.by === 'agent' && (
+              <span className="td-meta td-meta-agent">
+                <AiMark size={11} aria-hidden />
+                <span>{t('todoDetail.byAgent')}</span>
+              </span>
+            )}
           </div>
         </div>
 
@@ -154,17 +231,36 @@ export function TodoDetailSheet({ todo, open, onClose, onStart, onOpenDoc }: {
           <div className="tl-row">
             <span className="tl-label">{t('todoDetail.detailDoc')}</span>
             {todo.detailDoc ? (
-              <div className="td-detail-doc">
-                <span className="td-doc-ic" aria-hidden><FileText size={16} strokeWidth={1.75} /></span>
-                <div className="td-doc-copy">
-                  <span className="td-detail-path">{titleOf(todo.detailDoc) ?? todo.detailDoc}</span>
-                  <code>{todo.detailDoc}</code>
+              <div className="td-detail-card" data-testid="todo-detail-doc-card">
+                <div className="td-detail-doc">
+                  <span className="td-doc-ic" aria-hidden><FileText size={16} strokeWidth={1.75} /></span>
+                  <div className="td-doc-copy">
+                    <span className="td-detail-path">{titleOf(todo.detailDoc) ?? todo.detailDoc}</span>
+                    <code>{todo.detailDoc}</code>
+                  </div>
+                  {onOpenDoc && (
+                    <button type="button" className="td-doc-pill" onClick={openOrCreateDetailDoc}>
+                      <span>{t('todoDetail.editInDocs')}</span>
+                      <ExternalLink size={12} strokeWidth={1.9} aria-hidden />
+                    </button>
+                  )}
                 </div>
-                {onOpenDoc && (
-                  <button type="button" className="td-doc-pill" onClick={openOrCreateDetailDoc}>
-                    <span>{t('common.open')}</span>
-                    <ExternalLink size={12} strokeWidth={1.9} aria-hidden />
-                  </button>
+                {detailDocHasBody && detailDocBody && (
+                  <div className="td-detail-preview-wrap">
+                    <div className={`td-detail-preview${detailExpanded ? ' is-expanded' : ''}`} data-testid="todo-detail-doc-inline">
+                      <Markdown body={detailDocBody} ctx={detailMdCtx} />
+                    </div>
+                    {detailDocLong && (
+                      <button
+                        type="button"
+                        className="td-detail-expand"
+                        onClick={() => setDetailExpanded((v) => !v)}
+                      >
+                        {detailExpanded ? <ChevronUp size={13} aria-hidden /> : <ChevronDown size={13} aria-hidden />}
+                        <span>{t(detailExpanded ? 'todoDetail.collapseDoc' : 'todoDetail.expandDoc')}</span>
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             ) : (
@@ -243,7 +339,7 @@ export function TodoDetailSheet({ todo, open, onClose, onStart, onOpenDoc }: {
             <ul className="td-links">
               {links.map((p) => (
                 <li key={p} className="td-link">
-                  <button type="button" className="td-link-open" disabled={!onOpenDoc || /^https?:/.test(p)} onClick={() => onOpenDoc?.(p)} aria-label={t('todoDetail.linkOpen', { path: p })}>
+                  <button type="button" className="td-link-open" disabled={/^https?:/.test(p)} onClick={() => previewPath(p)} aria-label={t('todoDetail.linkOpen', { path: p })}>
                     <FileText size={14} aria-hidden />
                     <span>{titleOf(p) ?? p}</span>
                     {titleOf(p) && <code>{p}</code>}
@@ -293,7 +389,13 @@ export function TodoDetailSheet({ todo, open, onClose, onStart, onOpenDoc }: {
             {t('todo.ctx.delete')}
           </Button>
           <Button type="button" variant="ghost" onClick={onClose}>{t('todoDetail.cancel')}</Button>
-          {onStart && <Button type="button" variant="secondary" icon={Play} onClick={() => { save(); onClose(); onStart() }}>{t('todoDetail.saveStart')}</Button>}
+          {boundSession && onOpenSession ? (
+            <Button type="button" variant="secondary" icon={MessageCircle} onClick={() => { save(); onClose(); onOpenSession(boundSession.id) }}>
+              {t('todoDetail.openSession')}
+            </Button>
+          ) : onStart ? (
+            <Button type="button" variant="secondary" icon={Play} onClick={() => { save(); onClose(); onStart() }}>{t('todoDetail.saveStart')}</Button>
+          ) : null}
           <Button type="submit" variant="primary">{t('todoDetail.save')}</Button>
         </div>
       </form>

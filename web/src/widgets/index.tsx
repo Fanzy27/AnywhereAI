@@ -4,7 +4,7 @@
  */
 import { useBreakpoint } from '../lib/router'
 import { useCallback, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
-import { Bookmark, CalendarX2, Check, Circle, ExternalLink, Loader2, MoreHorizontal, Plus, RotateCcw, Square, StopCircle, Trash2 } from 'lucide-react'
+import { Bookmark, CalendarX2, Check, Circle, ExternalLink, Loader2, Plus, RotateCcw, Square, StopCircle } from 'lucide-react'
 import { ChevronLeft, ChevronRight as ChevronRightIc, AiMark, FileText, CalendarDays } from '../ui/icons'
 import type { PageProps } from '../App'
 import { numSetting, type WidgetId } from '../lib/workbench'
@@ -20,9 +20,9 @@ import { isTemplatePlaceholderText } from '../lib/templates'
 import { CHIEF_SESSION, prefillDraft } from '../features/chat/prefill'
 import { findLatestAgentSession } from '../features/chat/botUi'
 import { computeSilentSources, exportWeeklyDigest, useWeeklyDigest, type WeeklySilentSource } from '../lib/api/weeklyDigest'
-import { openDailyDoc } from '../lib/dailyDoc'
+import { openDocQuickPreview } from '../features/docs/docQuickPreview'
 import { useLang, useT } from '../lib/i18n'
-import { TodoSessionChip, TodoLaunchPopover, TodoDetailSheet } from '../features/todo-launch'
+import { TodoLaunchPopover, TodoDetailSheet, TodoRow } from '../features/todo-launch'
 import { buildTodoContextMenu } from '../features/todo-launch/todoContextMenu'
 import { BODIES } from '../pages/docs/data'
 import { parseFrontmatter } from '../pages/docs/validate'
@@ -31,10 +31,9 @@ import { buildProjectTree, countSubtreeProjects, isClosedProjectStatus, isPaused
 import { relTime, clock, dayLabel } from '../lib/format'
 import { ymd, NOW, currentTime } from '../lib/clock'
 import type { CalEvent, Task, TodoItem } from '../data/types'
-import { AutoGrowTextarea, Button, Check_, ConfirmDialog, ContextMenu, IconButton, Pill, Progress, SectionHeader, Skeleton, StatusLabel, cx, useListLongPress, useLongPress, type ContextMenuAnchor, type ContextMenuEntry } from '../ui'
-import { SwipeActionRow } from '../ui/SwipeActionRow'
+import { AutoGrowTextarea, Button, ConfirmDialog, ContextMenu, IconButton, Pill, Progress, SectionHeader, Skeleton, StatusLabel, cx, useListLongPress, type ContextMenuAnchor, type ContextMenuEntry } from '../ui'
 import { createImeGuard, isImeEvent } from '../ui/ime'
-import { clampHomeLimit, computeLocalWeekBounds, formatCompactTodoDue, splitTodoDisplay } from '../pages/today/todayModel'
+import { clampHomeLimit, computeLocalWeekBounds } from '../pages/today/todayModel'
 
 // ---- shared helpers --------------------------------------------------------
 
@@ -391,8 +390,8 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
       action={
         <div className="wb-head-actions">
           {filterPill}
-          <button className="wb-link" onClick={() => go('docs', 'inbox/tasks')} aria-label={t('home.todos.openDoc')}>
-            {!phone && <span>{t('home.todos.openDocShort')}</span>}
+          <button type="button" className="wb-link" onClick={() => go('today', 'board')} aria-label={t('home.todos.viewAllAria')}>
+            {!phone && <span>{t('home.todos.viewAll')}</span>}
             <ChevronRightIc size={14} aria-hidden />
           </button>
         </div>
@@ -430,21 +429,23 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
             <TodoRow
               key={todo.id}
               todo={todo}
+              today={today}
               phone={phone}
-              toggle={() => toggleTodo(todo.id)}
+              variant="workbench"
+              splitSubtitle
+              swipeEnabled={phone}
+              onToggle={() => toggleTodo(todo.id)}
               onDelete={() => deleteTodo(todo.id)}
               onStart={() => setLaunching(todo.id)}
-              onOpen={() => setDetail(todo.id)}
+              onOpenDetail={() => setDetail(todo.id)}
               onOpenSession={(id) => go('chat', id)}
               onOpenMenu={(anchor) => setTodoCtx({ todo, anchor })}
-              t={t}
-              today={today}
             />
           ))}
         </ul>
       )}
       {remaining > 0 && (
-        <button type="button" className="wb-todo-more" onClick={() => go('docs', 'inbox/tasks')}>
+        <button type="button" className="wb-todo-more" onClick={() => go('today', 'board')}>
           {t('home.todos.more', { n: remaining })} <ChevronRightIc size={14} aria-hidden />
         </button>
       )}
@@ -474,161 +475,16 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
         <TodoLaunchPopover todo={launching} open onClose={() => setLaunching(null)} onLaunched={(r) => go('chat', r.sessionId)} />
       )}
       {detail && (
-        <TodoDetailSheet todo={detail} open onClose={() => setDetail(null)} onStart={() => setLaunching(detail.id)} onOpenDoc={(path) => { setDetail(null); go('docs', path) }} />
+        <TodoDetailSheet
+          todo={detail}
+          open
+          onClose={() => setDetail(null)}
+          onStart={() => setLaunching(detail.id)}
+          onOpenSession={(sid) => { setDetail(null); go('chat', sid) }}
+          onOpenDoc={(path) => { setDetail(null); go('docs', path) }}
+        />
       )}
     </WidgetShell>
-  )
-}
-
-function TodoRow({ todo, phone, toggle, onDelete, onStart, onOpen, onOpenSession, onOpenMenu, t, today }: {
-  todo: TodoItem
-  phone: boolean
-  toggle: () => void
-  onDelete: () => void
-  onStart: () => void
-  onOpen: () => void
-  onOpenSession: (id: string) => void
-  onOpenMenu: (anchor: ContextMenuAnchor) => void
-  t: ReturnType<typeof useT>
-  today: string
-}) {
-  const lang = useLang()
-  const lp = useLongPress((info) => onOpenMenu({ kind: 'point', x: info.x, y: info.y }))
-  const handleCtx = (e: MouseEvent<HTMLLIElement>) => {
-    e.preventDefault()
-    e.stopPropagation()
-    onOpenMenu({ kind: 'point', x: e.clientX, y: e.clientY })
-  }
-  const openFromButton = (e: MouseEvent<HTMLButtonElement>) => {
-    e.stopPropagation()
-    const r = e.currentTarget.getBoundingClientRect()
-    onOpenMenu({ kind: 'rect', rect: { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height } })
-  }
-  const overdue = !!todo.due && todo.due < today
-  const due = todo.due ? new Date(todo.due + 'T00:00:00') : undefined
-  const dateText = due ? due.toLocaleDateString(lang === 'zh' ? 'zh-CN' : 'en-US', {
-    ...(due.getFullYear() !== Number(today.slice(0, 4)) ? { year: 'numeric' as const } : {}),
-    month: lang === 'zh' ? 'long' : 'short', day: 'numeric',
-  }) : undefined
-  const daysLate = todo.due && overdue ? Math.round((Date.parse(today) - Date.parse(todo.due)) / 86_400_000) : 0
-  const dueLabel = !todo.due
-    ? t('today.tl.noDue')
-    : overdue
-      ? t('today.tl.dueOverdue', { date: dateText ?? todo.due, n: daysLate })
-      : todo.due === today
-        ? t('today.tl.dueToday')
-        : t('today.tl.due', { date: dateText ?? todo.due })
-  const hasDetail = Boolean(todo.notes || todo.acceptance?.length || todo.links?.length || todo.detailDoc)
-
-  if (phone) {
-    return (
-      <li
-        className="wb-todo-row-wrap"
-        data-todo-id={todo.id}
-        onContextMenu={handleCtx}
-        {...lp}
-      >
-        <SwipeActionRow
-          enabled
-          actions={[
-            {
-              id: 'toggle',
-              label: t(todo.done ? 'swipe.reopen' : 'swipe.done'),
-              icon: <Check size={15} aria-hidden />,
-              tone: 'ok',
-              onSelect: toggle,
-            },
-            {
-              id: 'delete',
-              label: t('swipe.delete'),
-              icon: <Trash2 size={15} aria-hidden />,
-              tone: 'danger',
-              onSelect: onDelete,
-            },
-          ]}
-        >
-          <div className="wb-todo-row">
-            <Check_ checked={todo.done} onChange={toggle} label={t('today.tl.check', { text: todo.text })} />
-            <span className="wb-todo-text">
-              <button type="button" className="wb-todo-open" onClick={onOpen} aria-label={t('todoDetail.open', { text: todo.text })}>{todo.text}</button>
-              {hasDetail && <FileText size={12} className="wb-todo-detail-ic" aria-hidden />}
-              {todo.by === 'agent' && <AiMark size={12} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
-            </span>
-            <span className={cx('wb-todo-due', overdue && 'is-overdue')} title={todo.due ?? undefined}>
-              <CalendarDays size={12} aria-hidden />
-              {dueLabel}
-            </span>
-            <TodoSessionChip todo={todo} onStart={onStart} onOpenSession={onOpenSession} />
-          </div>
-        </SwipeActionRow>
-      </li>
-    )
-  }
-
-  const { title, subtitle } = splitTodoDisplay(todo.text)
-  const compactDue = todo.due
-    ? formatCompactTodoDue(todo.due, today, lang, {
-        todayText: t('today.tl.dueShortToday'),
-        overdueText: (n) => t('today.tl.dueShortOverdue', { n }),
-      })
-    : null
-
-  return (
-    <li
-      className="wb-todo-row is-desk"
-      data-todo-id={todo.id}
-      onContextMenu={handleCtx}
-    >
-      <Check_ checked={todo.done} onChange={toggle} label={t('today.tl.check', { text: todo.text })} />
-      <div className="wb-todo-main">
-        <button
-          type="button"
-          className={cx('wb-todo-open', subtitle ? 'clamp-1' : 'clamp-2')}
-          onClick={onOpen}
-          aria-label={t('todoDetail.open', { text: todo.text })}
-        >
-          {title}
-        </button>
-        {subtitle && (
-          <button
-            type="button"
-            className="wb-todo-sub clamp-1"
-            onClick={onOpen}
-            tabIndex={-1}
-            aria-hidden="true"
-          >
-            {subtitle}
-          </button>
-        )}
-      </div>
-      <div className="wb-todo-right">
-        <TodoSessionChip todo={todo} onStart={onStart} onOpenSession={onOpenSession} />
-        {(hasDetail || todo.by === 'agent') && (
-          <span className="wb-todo-icons">
-            {hasDetail && <FileText size={13} className="wb-todo-detail-ic" aria-hidden />}
-            {todo.by === 'agent' && <AiMark size={13} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
-          </span>
-        )}
-        {compactDue && (
-          <span
-            className={cx('wb-todo-due', `is-${compactDue.tone}`, overdue && 'is-overdue')}
-            title={dueLabel}
-          >
-            {compactDue.label}
-          </span>
-        )}
-        <button
-          type="button"
-          className="wb-todo-more-btn"
-          data-testid={`todo-more-${todo.id}`}
-          aria-label={`${todo.text} · ${t('common.more')}`}
-          title={t('common.more')}
-          onClick={openFromButton}
-        >
-          <MoreHorizontal size={14} aria-hidden />
-        </button>
-      </div>
-    </li>
   )
 }
 
@@ -854,7 +710,7 @@ export function WidgetProjects({ go, settings, maxItems, hideHeader }: WidgetPro
                 type="button"
                 className="wb-proj-row wb-proj-row-main"
                 title={summaryTip}
-                onClick={() => (p.docPath ? go('docs', p.docPath) : go('chat', targetChatParam))}
+                onClick={() => go('chat', targetChatParam)}
               >
                 <span className="wb-proj-head">
                   <span className="wb-proj-title-wrap">
@@ -871,14 +727,25 @@ export function WidgetProjects({ go, settings, maxItems, hideHeader }: WidgetPro
                   </span>
                 </span>
               </button>
-              <Button
-                size="sm"
-                variant="ghost"
-                className="wb-proj-act"
-                onClick={() => go('chat', targetChatParam)}
-              >
-                {t(p.hasBot ? 'projects.today.askKeeper' : 'projects.today.viewSession')}
-              </Button>
+              {p.docPath ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="wb-proj-act"
+                  onClick={() => openDocQuickPreview({ path: p.docPath!, title: p.name })}
+                >
+                  {t('home.projects.quickNote')}
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="wb-proj-act"
+                  onClick={() => go('chat', targetChatParam)}
+                >
+                  {t(p.hasBot ? 'projects.today.askKeeper' : 'projects.today.viewSession')}
+                </Button>
+              )}
             </li>
           )
         })}
@@ -893,7 +760,7 @@ export function WidgetProjects({ go, settings, maxItems, hideHeader }: WidgetPro
               <button
                 className="wb-proj-row"
                 title={next || undefined}
-                onClick={() => go('docs', node.path)}
+                onClick={() => openDocQuickPreview({ path: node.path, title: node.title })}
               >
                 <span className="wb-proj-head">
                   <span className="wb-proj-title">{node.title}</span>
@@ -963,7 +830,7 @@ export function WidgetRecentDocs({ go, settings, maxItems, hideHeader }: WidgetP
           const parent = parentHint(node.path)
           return (
             <li key={node.path}>
-              <button className="wb-doc-row" onClick={() => go('docs', node.path)}>
+              <button className="wb-doc-row" onClick={() => openDocQuickPreview({ path: node.path, title: node.title })}>
                 <FileText size={15} className="wb-doc-ic" aria-hidden />
                 <span className="wb-doc-title">
                   {node.title}
@@ -1043,7 +910,7 @@ export function WidgetCapture({ go, hideHeader }: WidgetProps) {
         <ul className="wb-capture-recent">
           {recent.map((s) => (
             <li key={s.id} className="wb-capture-recent-row">
-              <button type="button" className="wb-capture-recent-btn faint" onClick={() => go('docs', s.docPath)}>
+              <button type="button" className="wb-capture-recent-btn faint" onClick={() => openDocQuickPreview({ path: s.docPath, title: s.docTitle })}>
                 <span className="clamp-1">{s.text}</span>
                 <span className="wb-capture-dest">{s.docTitle}</span>
               </button>
@@ -1058,7 +925,7 @@ export function WidgetCapture({ go, hideHeader }: WidgetProps) {
 // ---- WidgetCalendar (mini month grid) -------------------------------------
 
 export function WidgetCalendar({ go }: { go: PageProps['go'] }) {
-  const { events, docs, putDocumentBody } = useStore()
+  const { events } = useStore()
   const t = useT(); const lang = useLang()
   const [offset, setOffset] = useState(0) // months from now
 
@@ -1122,7 +989,7 @@ export function WidgetCalendar({ go }: { go: PageProps['go'] }) {
               key={d}
               role="gridcell"
               className={cx('wb-cal-day', d === todayD && 'wb-cal-today', eventDays.has(d) && 'wb-cal-has-ev')}
-              onClick={() => openDailyDoc(new Date(year, month, d), { docs, putDocumentBody, go, lang })}
+              onClick={() => go('calendar')}
               aria-label={`${d}${eventDays.has(d) ? ', has events' : ''}`}
               aria-current={d === todayD ? 'date' : undefined}
             >
@@ -1504,7 +1371,7 @@ export function WidgetPinned({ go, maxItems, hideHeader }: WidgetProps) {
       <ul className="wb-doc-list">
         {pinned.map((node) => (
           <li key={node.path}>
-            <button className="wb-doc-row" onClick={() => go('docs', node.path)}>
+            <button className="wb-doc-row" onClick={() => openDocQuickPreview({ path: node.path, title: node.title })}>
               <Bookmark size={14} className="wb-doc-ic" aria-hidden />
               <span className="wb-doc-title">{node.title}</span>
               {node.updatedAt && <span className="wb-doc-ago faint">{relTime(node.updatedAt, lang)}</span>}

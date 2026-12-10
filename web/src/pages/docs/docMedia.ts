@@ -180,6 +180,8 @@ export function parseStandaloneImageLine(line: string): ParsedImageRef | null {
     const { alt, width, height } = parseAltSizeHint(md.rawAlt)
     const { src, title } = parseMdImageTarget(md.rawDest)
     if (!src) return null
+    // Let non-image multimodal embeds (pdf/csv/html/audio/video) be handled by parseStandaloneEmbedLine.
+    if (classifyDocsEmbedKind(src) !== null) return null
     return {
       src,
       alt,
@@ -199,6 +201,115 @@ export function parseStandaloneImageLine(line: string): ParsedImageRef | null {
       ...(spec.width !== undefined ? { width: spec.width } : {}),
       ...(spec.height !== undefined ? { height: spec.height } : {}),
       wikilink: true,
+    }
+  }
+  return null
+}
+
+export type DocsEmbedKind = 'html' | 'pdf' | 'csv' | 'audio' | 'video'
+
+export interface ParsedEmbedRef {
+  src: string
+  alt: string
+  kind: DocsEmbedKind
+  width?: number
+  height?: number
+  wikilink: boolean
+}
+
+const EMBED_EXT_KIND: Readonly<Record<string, DocsEmbedKind>> = {
+  '.html': 'html',
+  '.htm': 'html',
+  '.pdf': 'pdf',
+  '.csv': 'csv',
+  '.tsv': 'csv',
+  '.mp4': 'video',
+  '.webm': 'video',
+  '.mov': 'video',
+  '.m4v': 'video',
+  '.ogv': 'video',
+  '.mp3': 'audio',
+  '.wav': 'audio',
+  '.m4a': 'audio',
+  '.ogg': 'audio',
+  '.aac': 'audio',
+  '.flac': 'audio',
+}
+
+const MEDIA_MIME_BY_EXT: Readonly<Record<string, string>> = {
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.m4v': 'video/x-m4v',
+  '.ogv': 'video/ogg',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.ogg': 'audio/ogg',
+  '.aac': 'audio/aac',
+  '.flac': 'audio/flac',
+  '.pdf': 'application/pdf',
+  '.csv': 'text/csv',
+  '.tsv': 'text/tab-separated-values',
+  '.html': 'text/html',
+  '.htm': 'text/html',
+}
+
+function extOfEmbedPath(path: string | undefined): string {
+  if (!path) return ''
+  const clean = path.trim().split(/[?#]/, 1)[0] ?? ''
+  const slash = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'))
+  const base = slash >= 0 ? clean.slice(slash + 1) : clean
+  const dot = base.lastIndexOf('.')
+  return dot > 0 ? base.slice(dot).toLowerCase() : ''
+}
+
+/** Classify a path into a supported Docs multimodal embed kind (`html` / `pdf` / `csv` / `audio` / `video`), or null. */
+export function classifyDocsEmbedKind(path: string | undefined): DocsEmbedKind | null {
+  const ext = extOfEmbedPath(path)
+  return ext ? (EMBED_EXT_KIND[ext] ?? null) : null
+}
+
+/** Resolve MIME type for an embedded Docs asset path. */
+export function mediaMimeFromPath(path: string): string {
+  const ext = extOfEmbedPath(path)
+  return (ext && MEDIA_MIME_BY_EXT[ext]) || 'application/octet-stream'
+}
+
+/**
+ * Parse a standalone multimodal embed line (`![[report.html]]`, `![[paper.pdf|600]]`,
+ * `![[metrics.csv]]`, `![[demo.mp4]]`, `![[voice.m4a]]`, or standard `![alt](file.pdf)`).
+ */
+export function parseStandaloneEmbedLine(line: string): ParsedEmbedRef | null {
+  const wiki = STANDALONE_WIKI_EMBED_RE.exec(line)
+  if (wiki) {
+    const spec = parseObsidianImageSpec(wiki[1] ?? '')
+    if (!spec.target) return null
+    const kind = classifyDocsEmbedKind(spec.target)
+    if (!kind) return null
+    return {
+      src: spec.target,
+      alt: spec.alias ?? '',
+      kind,
+      ...(spec.width !== undefined ? { width: spec.width } : {}),
+      ...(spec.height !== undefined ? { height: spec.height } : {}),
+      wikilink: true,
+    }
+  }
+  const md = parseStandaloneMdImage(line)
+  if (md) {
+    const { alt, width, height } = parseAltSizeHint(md.rawAlt)
+    const { src } = parseMdImageTarget(md.rawDest)
+    if (!src) return null
+    const kind = classifyDocsEmbedKind(src)
+    if (!kind) return null
+    return {
+      src,
+      alt,
+      kind,
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
+      wikilink: false,
     }
   }
   return null

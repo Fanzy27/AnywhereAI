@@ -220,4 +220,8 @@ export default {
   "home.projects.more": "还有 {n} 个项目，查看全部",
   "home.docs.more": "还有 {n} 篇文档，查看全部",
   "home.list.more": "还有 {n} 项",
+  "home.todos.viewAll": "全部待办",
+  "home.todos.viewAllAria": "查看全部待办",
+  "home.projects.quickNote": "速览笔记",
+  "todo.board.openSourceDoc": "打开待办原文档",
 } as Record<string, string>

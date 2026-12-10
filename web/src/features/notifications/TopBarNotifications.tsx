@@ -8,6 +8,7 @@ import { relTime } from '../../lib/format'
 import type { PageId } from '../../lib/router'
 import { cx } from '../../ui'
 import { openExternal } from '../../lib/native'
+import { openDocQuickPreview } from '../docs/docQuickPreview'
 import { PlainTextWithLinks } from '../chat/PlainTextWithLinks'
 import type { ReminderCenterController } from './useReminderCenter'
 import { isReportNotificationKind, type ReminderCategory, type ReminderFeedItem } from './reminderCenterModel'
@@ -213,13 +214,21 @@ export function TopBarNotifications({
 
   const handleOpenItem = useCallback((item: ReminderFeedItem) => {
     setOpen(false)
+    if (item.target.page === 'docs' && item.target.param) {
+      markRead(item)
+      dismissArrival()
+      openDocQuickPreview({ path: item.target.param, title: item.title })
+      return
+    }
     openItem(item, go)
-  }, [openItem, go])
+  }, [openItem, go, markRead, dismissArrival])
 
   const handleOpenDoc = useCallback((item: ReminderFeedItem, docPath: string) => {
     setOpen(false)
-    openItem({ ...item, target: { page: 'docs', param: docPath } }, go)
-  }, [openItem, go])
+    markRead(item)
+    dismissArrival()
+    openDocQuickPreview({ path: docPath, title: item.title })
+  }, [markRead, dismissArrival])
 
   const handleOpenDropdownFromArrival = useCallback(() => {
     dismissArrival()

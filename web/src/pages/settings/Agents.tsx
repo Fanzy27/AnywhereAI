@@ -10,7 +10,7 @@ import { Cloud, Cpu, Download, MoreHorizontal, PlugZap, Plus, Power, RefreshCw, 
 import { Plug } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import type { Agent } from '../../data/types'
-import { AgentTile, AutoGrowTextarea, BrandIcon, Button, Card, ConfirmDialog, ContextMenu, Overlay, Pill, Segmented, StatusLabel, brandOfAgent, cx, type ContextMenuAnchor, type ContextMenuEntry } from '../../ui'
+import { AgentTile, AutoGrowTextarea, BrandIcon, Button, Card, ConfirmDialog, ContextMenu, Overlay, Pill, Segmented, SelectField, StatusLabel, brandOfAgent, cx, type ContextMenuAnchor, type ContextMenuEntry } from '../../ui'
 import { Advanced } from './shared'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -26,6 +26,11 @@ import {
 import { useLiveMode, hubClient, useHub, hubKey } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { mcpWireAgentId } from '../../lib/api/mappers'
+import {
+  deviceSupportsCliScan,
+  scanRemoteDeviceAgents,
+  setRemoteDeviceEnabledAgents,
+} from '../../lib/api/deviceAgents'
 import { isMcpEligibleBot } from '../../lib/api/mcp'
 import { useMonitor } from '../../lib/api/monitor'
 import { collectProjectBotIds, isBot, isBuiltinWorkerBot, isMonitorAgent, isProjectBotAgent, isReporterAgent } from '../../features/chat/botUi'
@@ -46,7 +51,7 @@ import type { BuiltinBotKey } from '../../lib/api/builtinBotRules'
 import { AgentLoginModal } from '../../features/chat/AgentLoginModal'
 import { ImportSessionModal, type ImportSessionLaunchOpts } from '../../features/chat/ImportSession'
 import { SshRelayModal } from '../../features/chat/SshRelayForm'
-import { recheckAgentAuth, useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from '../../features/live/useLive'
+import { recheckAgentAuth, removeCachedBotAgent, useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from '../../features/live/useLive'
 import { ensureSnapshot } from '../../features/live/sessionStore'
 import { errText } from '../../features/live/errors'
 import { useMcpEligibleAgents, useMcpStore } from '../../features/mcp/mcpStore'
@@ -61,16 +66,17 @@ export type AgentManageRowInfo =
   | { kindKey: string; action: 'projectKeeper'; projectId?: string }
   | { kindKey: string; action: 'disconnect'; scope: 'local'; engine: string }
   | { kindKey: string; action: 'disconnect'; scope: 'remote'; engine: string; relayId: string; relayName: string }
+  | { kindKey: string; action: 'disconnect'; scope: 'device'; engine: string; deviceId: string; deviceName: string }
 
 export function classifyAgentManageRow(
-  a: Pick<Agent, 'id' | 'kind' | 'name' | 'deviceId'> & { role?: string; projectId?: string },
+  a: Pick<Agent, 'id' | 'kind' | 'name' | 'deviceId'> & { role?: string; projectId?: string; deviceName?: string },
   ctx: {
     localDeviceId?: string
     monitorAgentId?: string | null
     projectBotIds?: ReadonlySet<string>
     projectId?: string
     relays?: readonly Pick<SshRelayStatus, 'id' | 'deviceId' | 'displayName'>[]
-    rawDeviceMeta?: { transport?: string } | null
+    rawDeviceMeta?: { transport?: string; capabilities?: unknown } | null
   },
 ): AgentManageRowInfo {
   if (a.kind === 'super') return { kindKey: 'settings.agents.kind.super' }
@@ -96,9 +102,20 @@ export function classifyAgentManageRow(
   }
   const isLocalCli = (a.kind === 'cli' || a.kind === 'device-bot') && !!ctx.localDeviceId && a.deviceId === ctx.localDeviceId && engine !== 'dsh'
   const kindKey = isSshRelay ? 'settings.agents.kind.remoteCli' : `settings.agents.kind.${a.kind}`
-  return isLocalCli
-    ? { kindKey, action: 'disconnect', scope: 'local', engine }
-    : { kindKey }
+  if (isLocalCli) {
+    return { kindKey, action: 'disconnect', scope: 'local', engine }
+  }
+  const canRemoteCliDisconnect =
+    (a.kind === 'cli' || a.kind === 'device-bot')
+    && Boolean(a.deviceId)
+    && engine !== 'dsh'
+    && engine !== 'chief'
+    && Array.isArray(ctx.rawDeviceMeta?.capabilities)
+    && ctx.rawDeviceMeta.capabilities.includes('cli-agent-host')
+  if (canRemoteCliDisconnect && a.deviceId) {
+    return { kindKey, action: 'disconnect', scope: 'device', engine, deviceId: a.deviceId, deviceName: a.deviceName || a.deviceId }
+  }
+  return { kindKey }
 }
 
 export function isAgentManageRowMcpEligible(
@@ -156,15 +173,18 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [manageBusy, setManageBusy] = useState(false)
-  const [botDeleteTarget, setBotDeleteTarget] = useState<{ id: string; name: string; deviceId?: string; agentId: string } | null>(null)
+  const [botDeleteTarget, setBotDeleteTarget] = useState<{ id: string; name: string; deviceId?: string; agentId: string; hostAgentId?: string | null } | null>(null)
   const [disableKeeperTarget, setDisableKeeperTarget] = useState<{ projectId: string; name: string } | null>(null)
   const [disconnectTarget, setDisconnectTarget] = useState<
     | { scope: 'local'; name: string; engine: string }
     | { scope: 'remote'; name: string; engine: string; relayId: string; relayName: string }
+    | { scope: 'device'; name: string; engine: string; deviceId: string; deviceName: string }
     | null
   >(null)
   const [relays, setRelays] = useState<SshRelayStatus[]>([])
   const [localDeviceId, setLocalDeviceId] = useState<string | undefined>(undefined)
+  const [scanDeviceKey, setScanDeviceKey] = useState<string>(() => (typeof window !== 'undefined' && window.aaSetup ? '__local__' : ''))
+  const [scanCliHome, setScanCliHome] = useState<string | undefined>(undefined)
   const [showAbsent, setShowAbsent] = useState(false)
 
   // Custom ACP modal state
@@ -180,19 +200,52 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
   const [rowMenu, setRowMenu] = useState<{ title: string; anchor: ContextMenuAnchor | null; items: ContextMenuEntry[] } | null>(null)
   const [digestSyncTick, setDigestSyncTick] = useState(0)
 
-  const refresh = async (force = false) => {
-    if (!window.aaSetup) return
-    try {
-      const setupExt = window.aaSetup as typeof window.aaSetup & {
-        scanAgents: (input?: { force?: boolean }) => Promise<SetupResult<ScanAgent[]>>
-      }
-      const list = await setupValue(force ? setupExt.scanAgents({ force: true }) : window.aaSetup.scanAgents())
-      setScan(list)
-      setSavedSelectedIds(list.filter((a) => a.selected).map((a) => a.id))
-    } catch {
-      setError(t('chat.init.failed'))
+  const scanTargets = useMemo(() => {
+    const out: Array<{ key: string; kind: 'local' | 'remote'; deviceId?: string; label: string }> = []
+    if (typeof window !== 'undefined' && window.aaSetup) {
+      out.push({ key: '__local__', kind: 'local', ...(localDeviceId ? { deviceId: localDeviceId } : {}), label: t('settings.dev.thisDevice') })
     }
-  }
+    if (liveOn) {
+      for (const d of liveDevices.raw) {
+        if (!d.online || d.revoked) continue
+        if (localDeviceId && d.id === localDeviceId) continue
+        if (!deviceSupportsCliScan(d)) continue
+        out.push({ key: `remote:${d.id}`, kind: 'remote', deviceId: d.id, label: d.name || d.id })
+      }
+    }
+    return out
+  }, [liveOn, liveDevices.raw, localDeviceId, t])
+
+  const activeScanTarget = useMemo(
+    () => scanTargets.find((x) => x.key === scanDeviceKey) ?? scanTargets[0],
+    [scanTargets, scanDeviceKey],
+  )
+
+  const refresh = useCallback(async (force = false) => {
+    const target = activeScanTarget
+    if (!target) return
+    setError('')
+    setScanCliHome(undefined)
+    try {
+      if (target.kind === 'local') {
+        if (!window.aaSetup) return
+        const setupExt = window.aaSetup as typeof window.aaSetup & {
+          scanAgents: (input?: { force?: boolean }) => Promise<SetupResult<ScanAgent[]>>
+        }
+        const list = await setupValue(force ? setupExt.scanAgents({ force: true }) : window.aaSetup.scanAgents())
+        setScan(list)
+        setSavedSelectedIds(list.filter((a) => a.selected).map((a) => a.id))
+      } else if (target.deviceId) {
+        const res = await scanRemoteDeviceAgents(target.deviceId, { force, includeMissing: true })
+        const list = res.agents ?? []
+        setScan(list)
+        setSavedSelectedIds(list.filter((a) => a.selected).map((a) => a.id))
+        if (res.cliHomeDir) setScanCliHome(res.cliHomeDir)
+      }
+    } catch (e) {
+      setError(isApiError(e) ? errText(t, e.code, e.details, e.message) : t('chat.init.failed'))
+    }
+  }, [activeScanTarget, t])
   const refreshInterop = async () => {
     if (!window.aaSetup?.getInteropPrefs) return
     try {
@@ -232,7 +285,7 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
     void refresh()
     void refreshInterop()
     void refreshRelays()
-  }, [refreshRelays])
+  }, [refresh, refreshRelays])
 
   const devicesSig = useMemo(
     () => liveDevices.raw.map((d) => `${d.id}:${d.revoked ? 'r' : 'a'}:${d.online ? '1' : '0'}`).join(','),
@@ -250,44 +303,52 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
     }
     const unsub = setupExt.onAgentsUpdated?.((evt) => {
       if (!alive || !Array.isArray(evt?.agents)) return
+      if (activeScanTarget?.kind !== 'local') return
       setScan(evt.agents)
       setSavedSelectedIds(evt.agents.filter((a) => a.selected).map((a) => a.id))
     })
     void window.aaSetup.status().then((r) => {
       if (!alive || !r.ok) return
       if (r.value.deviceId) setLocalDeviceId(r.value.deviceId)
-      if (Array.isArray(r.value.agents) && r.value.agents.length > 0) {
+      if (activeScanTarget?.kind === 'local' && Array.isArray(r.value.agents) && r.value.agents.length > 0) {
         setScan((prev) => (prev.length > 0 ? prev : r.value.agents!))
         setSavedSelectedIds((prev) => (prev.length > 0 ? prev : r.value.agents!.filter((a) => a.selected).map((a) => a.id)))
       }
     }).catch(() => undefined)
     return () => { alive = false; unsub?.() }
-  }, [])
+  }, [activeScanTarget?.kind])
 
   const installedScan = useMemo(() => scan.filter((a) => a.installed || a.custom), [scan])
   const absentScan = useMemo(() => scan.filter((a) => !a.installed && !a.custom), [scan])
 
   const enable = async () => {
-    if (!window.aaSetup || busy) return
+    const target = activeScanTarget
+    if (!target || busy) return
     setBusy(true); setError('')
     try {
       const prevSet = new Set(savedSelectedIds)
       const ids = scan.filter((a) => a.installed && a.selected).map((a) => a.id)
       const newlyAdded = ids.filter((id) => !prevSet.has(id))
-      await setupValue(window.aaSetup.enableAgents({ ids }))
-      await refresh()
-      await liveAgents.refresh()
+      if (target.kind === 'local') {
+        if (!window.aaSetup) return
+        await setupValue(window.aaSetup.enableAgents({ ids }))
+      } else if (target.deviceId) {
+        await setRemoteDeviceEnabledAgents(target.deviceId, { ids })
+      }
+      await refresh(true)
+      await Promise.all([liveDevices.refresh().catch(() => undefined), liveAgents.refresh().catch(() => undefined)])
       toast(t('first.agents.connected', { n: ids.length }), { tone: 'ok' })
       if (liveOn && newlyAdded.length > 0) {
+        const devId = target.kind === 'local' ? localDeviceId : target.deviceId
         setImportLaunch({
-          ...(localDeviceId ? { deviceId: localDeviceId } : {}),
+          ...(devId ? { deviceId: devId } : {}),
           ...(newlyAdded.length === 1 ? { agentId: newlyAdded[0] } : {}),
           afterAgentConnect: true,
         })
         setImportOpen(true)
       }
-    } catch {
-      setError(t('chat.init.failed'))
+    } catch (e) {
+      setError(isApiError(e) ? errText(t, e.code, e.details, e.message) : t('chat.init.failed'))
     } finally {
       setBusy(false)
     }
@@ -298,16 +359,18 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
     if (!target || manageBusy) return
     setManageBusy(true)
     try {
+      const sendDeviceId = Boolean(target.deviceId) && (!target.hostAgentId || target.hostAgentId === target.agentId)
       await hubClient.delete(`/api/v1/bots/${encodeURIComponent(target.agentId)}`, {
-        query: target.deviceId ? { deviceId: target.deviceId } : undefined,
+        query: sendDeviceId && target.deviceId ? { deviceId: target.deviceId } : undefined,
         timeoutMs: 45_000,
       })
       toast(t('chat.bot.deleted'))
       setBotDeleteTarget(null)
-      await liveAgents.refresh()
+      removeCachedBotAgent(target.agentId, target.deviceId)
+      await Promise.all([liveAgents.refresh(), liveSessions.refresh()])
       void refreshEligibleMcp()
     } catch (e) {
-      toast(errText(t, isApiError(e) ? e.code : 'E_INTERNAL'), { tone: 'danger' })
+      toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_INTERNAL'), { tone: 'danger' })
     } finally {
       setManageBusy(false)
     }
@@ -338,6 +401,11 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
         )
         setDisconnectTarget(null)
         await Promise.all([refreshRelays(), liveAgents.refresh(), liveDevices.refresh()])
+      } else if (target.scope === 'device') {
+        await setRemoteDeviceEnabledAgents(target.deviceId, { remove: [target.engine] })
+        toast(t('chat.agent.disconnected'))
+        setDisconnectTarget(null)
+        await Promise.all([refresh(true), liveAgents.refresh(), liveDevices.refresh()])
       } else {
         if (!window.aaSetup) { toast(t('chat.agent.disconnect.unavailable'), { tone: 'danger' }); return }
         await setupValue(window.aaSetup.disconnectAgent({ id: target.engine }))
@@ -347,7 +415,7 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
         await liveAgents.refresh()
       }
     } catch (e) {
-      toast(errText(t, isApiError(e) ? e.code : (e instanceof Error && /^E_/.test(e.message) ? e.message : 'E_INTERNAL')), { tone: 'danger' })
+      toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, e instanceof Error && /^E_/.test(e.message) ? e.message : 'E_INTERNAL'), { tone: 'danger' })
     } finally {
       setManageBusy(false)
     }
@@ -454,7 +522,7 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
       setDisableKeeperTarget(null)
       await Promise.all([liveProjects.refresh(), liveAgents.refresh(), liveSessions.refresh()])
     } catch (e) {
-      toast(errText(t, isApiError(e) ? e.code : 'E_INTERNAL'), { tone: 'danger' })
+      toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_INTERNAL'), { tone: 'danger' })
     } finally {
       setManageBusy(false)
     }
@@ -476,18 +544,19 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
   }
 
   const hasLocalSetup = Boolean(window.aaSetup)
+  const hasCliScanTab = hasLocalSetup || scanTargets.length > 0
   const initialQueryTab = (() => {
     const tab = parseRouteQuery(query).get('tab')
-    if (tab === 'model' || tab === 'connected' || (tab === 'local' && hasLocalSetup)) return tab
+    if (tab === 'model' || tab === 'connected' || (tab === 'local' && hasCliScanTab)) return tab
     return null
   })()
   const [subTab, setSubTab] = useState<'connected' | 'model' | 'local'>(() => initialQueryTab ?? (liveOn ? 'connected' : 'model'))
   useEffect(() => {
     const tab = parseRouteQuery(query).get('tab')
     if (tab === 'model' || tab === 'connected') setSubTab(tab)
-    else if (tab === 'local' && hasLocalSetup) setSubTab('local')
-  }, [query, hasLocalSetup])
-  const activeSubTab = !hasLocalSetup && subTab === 'local' ? 'connected' : subTab
+    else if (tab === 'local' && hasCliScanTab) setSubTab('local')
+  }, [query, hasCliScanTab])
+  const activeSubTab = !hasCliScanTab && subTab === 'local' ? 'connected' : subTab
   const subTabOptions: { value: 'connected' | 'model' | 'local'; label: string }[] = [
     {
       value: 'connected',
@@ -496,7 +565,7 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
         : t('settings.agents.tab.connectedPlain'),
     },
     { value: 'model', label: t('settings.agents.tab.model') },
-    ...(hasLocalSetup ? [{ value: 'local' as const, label: t('settings.agents.tab.local') }] : []),
+    ...(hasCliScanTab ? [{ value: 'local' as const, label: t('settings.agents.tab.local') }] : []),
   ]
 
   return (
@@ -524,7 +593,7 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
       )}
 
       {activeSubTab === 'connected' && (liveOn ? (() => {
-        const userBots = liveAgents.data.filter((a) => isBot(a) && !isBuiltinWorkerBot(a, monitorAgentId))
+        const userBots = liveAgents.data.filter((a) => isBot(a) && a.botStatus !== 'deleted' && !isBuiltinWorkerBot(a, monitorAgentId))
         const workEngines = liveAgents.data.filter((a) => !isBot(a))
         const systemBots = liveAgents.data.filter((a) => isBot(a) && isBuiltinWorkerBot(a, monitorAgentId))
 
@@ -569,7 +638,7 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
               label: t('chat.bot.delete'),
               icon: <Trash2 size={14} aria-hidden />,
               danger: true,
-              onSelect: () => setBotDeleteTarget({ id: a.id, name: a.name, ...(a.deviceId ? { deviceId: a.deviceId } : {}), agentId: rawId }),
+              onSelect: () => setBotDeleteTarget({ id: a.id, name: a.name, ...(a.deviceId ? { deviceId: a.deviceId } : {}), agentId: a.botId || rawId, ...(a.hostAgentId !== undefined ? { hostAgentId: a.hostAgentId } : {}) }),
             })
           }
           if (items.length > 0) {
@@ -728,7 +797,9 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
                       onClick={() => setDisconnectTarget(
                         row.scope === 'remote'
                           ? { scope: 'remote', name: a.name, engine: row.engine, relayId: row.relayId, relayName: row.relayName }
-                          : { scope: 'local', name: a.name, engine: row.engine },
+                          : row.scope === 'device'
+                            ? { scope: 'device', name: a.name, engine: row.engine, deviceId: row.deviceId, deviceName: row.deviceName }
+                            : { scope: 'local', name: a.name, engine: row.engine },
                       )}>
                       {t('chat.agent.disconnect')}
                     </Button>
@@ -795,13 +866,13 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
         </div>
       ))}
 
-      {activeSubTab === 'local' && window.aaSetup && (
+      {activeSubTab === 'local' && activeScanTarget && (
         <>
         <Card className="settings-card">
           <div className="row between gap-3 wrap">
             <h3>{t('chat.init.title')}</h3>
             <div className="row gap-2 wrap">
-              {window.aaSetup.saveCustomAcp && (
+              {activeScanTarget.kind === 'local' && window.aaSetup?.saveCustomAcp && (
                 <Button size="sm" variant="ghost" icon={Plus} disabled={busy} onClick={() => { setCustomErr(''); setCustomOpen(true) }}>
                   {t('settings.acp.custom.add')}
                 </Button>
@@ -811,7 +882,25 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
               </Button>
             </div>
           </div>
-          <p className="settings-hint">{t('chat.init.hint')}</p>
+          {scanTargets.length > 1 && (
+            <div className="stack gap-1" style={{ maxWidth: 340 }}>
+              <span className="field-label">{t('chat.bot.addAgent.targetDevice')}</span>
+              <SelectField
+                id="settings-agent-scan-target"
+                value={activeScanTarget.key}
+                disabled={busy}
+                ariaLabel={t('chat.bot.addAgent.targetDevice')}
+                sheetTitle={t('chat.bot.addAgent.targetDevice')}
+                options={scanTargets.map((item) => ({ value: item.key, label: item.label }))}
+                onChange={(v) => setScanDeviceKey(v)}
+              />
+            </div>
+          )}
+          <p className="settings-hint">
+            {activeScanTarget.kind === 'remote' && installedScan.length === 0 && scanCliHome
+              ? t('devicesModal.remoteEmptyHint', { home: scanCliHome })
+              : t('chat.init.hint')}
+          </p>
 
           <div className="settings-cli-list">
             {installedScan.map((a) => {
@@ -1017,10 +1106,12 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
       <ConfirmDialog
         open={disconnectTarget !== null}
         danger
-        title={t(disconnectTarget?.scope === 'remote' ? 'chat.agent.disconnectRemote.title' : 'chat.agent.disconnect.title')}
+        title={t(disconnectTarget?.scope === 'remote' || disconnectTarget?.scope === 'device' ? 'chat.agent.disconnectRemote.title' : 'chat.agent.disconnect.title')}
         body={disconnectTarget?.scope === 'remote'
           ? t('chat.agent.disconnectRemote.body', { name: disconnectTarget.name, host: disconnectTarget.relayName })
-          : t('chat.agent.disconnect.body', { name: disconnectTarget?.name ?? '' })}
+          : disconnectTarget?.scope === 'device'
+            ? t('chat.agent.disconnectRemote.body', { name: disconnectTarget.name, host: disconnectTarget.deviceName })
+            : t('chat.agent.disconnect.body', { name: disconnectTarget?.name ?? '' })}
         confirmLabel={manageBusy ? t('chat.agent.disconnecting') : t('chat.agent.disconnect')}
         onConfirm={() => { if (!manageBusy) void confirmDisconnect() }}
         onClose={() => { if (!manageBusy) setDisconnectTarget(null) }}

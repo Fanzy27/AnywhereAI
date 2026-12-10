@@ -23,7 +23,7 @@ import { getHub, useDemoMode, useLiveMode } from '../../lib/api/hub'
 import { ServerRequiredState } from '../../features/live/ServerRequiredState'
 import { computeSilentSources, useWeeklyDigest } from '../../lib/api/weeklyDigest'
 import { useLang, useT } from '../../lib/i18n'
-import { useBreakpoint } from '../../lib/router'
+import { parseRouteQuery, useBreakpoint } from '../../lib/router'
 import { useActivePage } from '../../lib/active'
 import { useDocActiveViewing, useReportViewedTarget } from '../../features/notifications/reminderReadStore'
 import { NOW, currentTime, ymd } from '../../lib/clock'
@@ -87,7 +87,7 @@ export default function Page(props: PageProps) {
   return <TodayPageInner {...props} />
 }
 
-function TodayPageInner({ param, go }: PageProps) {
+function TodayPageInner({ param, query, go }: PageProps) {
   const onActive = useActivePage()
   const s = useStore()
   const t = useT()
@@ -96,6 +96,10 @@ function TodayPageInner({ param, go }: PageProps) {
   const live = useLiveMode()
   const prefs = usePrefs()
   const phoneHome = bp === 'phone'
+  const routeTodoId = useMemo(() => {
+    const raw = parseRouteQuery(query).get('todo')?.trim()
+    return raw || undefined
+  }, [query])
   const [desktopView, setDesktopViewState] = useState<DesktopTodayView>(() =>
     resolveInitialDesktopTodayView(param, prefs.todayDesktopView),
   )
@@ -252,6 +256,19 @@ function TodayPageInner({ param, go }: PageProps) {
       setPhoneSegKey('board')
     }
   }, [phoneHome, param])
+  const phoneGo = useCallback<PageProps['go']>((targetPage, targetParam, opts) => {
+    if (targetPage === 'today' && (targetParam === 'board' || targetParam === 'board/done')) {
+      setBoardInitialStatus(targetParam === 'board/done' ? 'done' : undefined)
+      setPhoneSegKey('board')
+      return
+    }
+    go(targetPage, targetParam, opts)
+  }, [go])
+  useEffect(() => {
+    if (!routeTodoId) return
+    if (phoneHome) setPhoneSegKey('board')
+    else setDesktopView('board')
+  }, [routeTodoId, phoneHome, setDesktopView])
   const effectivePhoneSeg = phoneSegKey === 'board'
     ? 'board'
     : (phoneSegKey === 'today' && hasTodayCore)
@@ -403,7 +420,7 @@ function TodayPageInner({ param, go }: PageProps) {
 
               {classified.todosCard && (
                 <WidgetTodos
-                  go={go}
+                  go={phoneGo}
                   settings={todosSettings}
                   maxItems={caps.todos}
                   showWeekFilter
@@ -412,13 +429,13 @@ function TodayPageInner({ param, go }: PageProps) {
             </>
           ) : effectivePhoneSeg === 'board' ? (
             <section className="wb-phone-board" aria-label={t('today.view.board')}>
-              <TodoBoard go={go} initialStatus={boardInitialStatus} compact />
+              <TodoBoard go={phoneGo} initialStatus={boardInitialStatus} initialTodoId={routeTodoId} compact />
             </section>
           ) : activePhoneTab ? (
             <section className="wb-widget wb-phone-sec" aria-label={activePhoneTab.label}>
               <HomeCardView
                 card={activePhoneTab.card}
-                go={go}
+                go={phoneGo}
                 ctx={ctx}
                 maxItems={caps.secondary}
                 maxEmbedLines={caps.embedLines}
@@ -534,7 +551,7 @@ function TodayPageInner({ param, go }: PageProps) {
       ) : desktopView === 'board' ? (
         <div className="wb-focus-scroll">
           <div className="wb-board-shell">
-            <TodoBoard go={desktopGo} initialStatus={boardInitialStatus} />
+            <TodoBoard go={desktopGo} initialStatus={boardInitialStatus} initialTodoId={routeTodoId} />
           </div>
         </div>
       ) : (

@@ -162,5 +162,6 @@ export default {
   "calendar.sync.editSaved": "已更新日历同步配置",
   "calendar.sync.pushLocal": "自动推送新建本地日程",
   "calendar.sync.keepCredsHint": "留空将保留当前已保存的凭据",
-  "calendar.resizeHint": "拖拽底边调整时长"
+  "calendar.resizeHint": "拖拽底边调整时长",
+  "calendar.openTodayJournal": "当日日记",
 } as Record<string, string>

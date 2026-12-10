@@ -133,9 +133,13 @@ button.today-pill-plain:hover { color: var(--text); text-decoration: underline; 
 .wb-focus-scroll {
   flex: 1;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: var(--s6) var(--s6) var(--s10);
+}
+@media (min-width: 720px) {
+  .wb-focus-scroll { scrollbar-gutter: stable; }
 }
 @media (max-width: 1099px) {
   .wb-focus-scroll { padding: var(--s5) var(--s4) var(--s8); }
@@ -1253,6 +1257,13 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
 .tb-search-wrap:focus-within { background: var(--surface); border-color: var(--line-strong); }
 .tb-search-input { border: 0; background: transparent; outline: none; width: 100%; font-size: var(--fs-xs); color: var(--text); }
 .tb-toolbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.tb-source-doc-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 30px; height: 30px; border-radius: var(--r-pill);
+  border: 1px solid var(--line); background: var(--surface); color: var(--text-3);
+  cursor: pointer; transition: background var(--t-micro), color var(--t-micro), border-color var(--t-micro);
+}
+.tb-source-doc-btn:hover { background: var(--surface-2); color: var(--text); border-color: var(--line-strong); }
 .tb-mode-seg {
   display: inline-flex; align-items: center; padding: 2px; border-radius: var(--r-pill);
   background: var(--surface-2); border: 1px solid var(--line);
@@ -1328,7 +1339,23 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
 .tb-card:hover .tb-card-more, .tb-list-row:hover .tb-card-more, .tb-card-more:focus-visible { opacity: 1; }
 .tb-card-more:hover { background: var(--surface-2); color: var(--text); }
 
-.tb-card-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.tb-card-meta {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 5px;
+  padding-left: 26px; font-size: 12px; color: var(--text-3);
+}
+.tb-meta-proj {
+  min-width: 0; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text-3);
+}
+.tb-meta-sep { opacity: .55; user-select: none; }
+.tb-due-inline {
+  all: unset; cursor: pointer; font-size: 12px; font-variant-numeric: tabular-nums;
+  color: var(--text-3); border-radius: 4px; padding: 0 2px;
+  transition: color var(--t-micro), background var(--t-micro);
+}
+.tb-due-inline:hover { color: var(--text); background: var(--surface-2); }
+.tb-due-inline.is-today { color: var(--text); font-weight: var(--fw-semi); }
+.tb-due-inline.is-overdue { color: var(--danger, #d64545); font-weight: var(--fw-semi); }
 .tb-proj-pill {
   font-size: 11px; padding: 1px 7px; border-radius: var(--r-pill);
   background: var(--surface-2); color: var(--text-2); max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -1346,7 +1373,10 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
 .tb-due-date-input { height: 24px; font-size: 11px; padding: 0 5px; border: 1px solid var(--accent); border-radius: 6px; background: var(--bg); color: var(--text); }
 .tb-due-clear { width: 20px; height: 20px; border: 0; border-radius: 4px; background: var(--surface-2); color: var(--text-2); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
 
-.tb-card-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; padding-top: 4px; border-top: 1px solid var(--line); }
+.tb-card-foot { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; padding-top: 6px; border-top: 1px solid var(--line); }
+.tb-card-foot:empty { display: none; }
+.tb-card:hover .tl-start, .tb-card:focus-within .tl-start { opacity: 1; }
+@media (hover: hover) { .tb-card .tl-start { opacity: 0; transition: opacity var(--t-micro); } }
 .tb-col-add-btn {
   display: inline-flex; align-items: center; gap: 5px; width: 100%; padding: 6px 8px;
   border: 0; border-radius: 8px; background: transparent; color: var(--text-3);
@@ -1358,7 +1388,8 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
   background: var(--surface); color: var(--text); font-size: var(--fs-xs); outline: none;
 }
 
-.tb-list { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--surface); overflow: hidden; }
+.tb-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--surface); overflow: hidden; }
+.tb-list > .tr-row-wrap:last-child .tr-row { border-bottom: 0; }
 .tb-list-row {
   display: flex; align-items: center; gap: 10px; padding: 10px 14px;
   border-bottom: 1px solid var(--line); transition: background var(--t-micro);

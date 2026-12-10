@@ -118,7 +118,7 @@ export function DigestMemoryCard({ refreshKey = 0 }: { refreshKey?: number }) {
       applyServerState(updated)
       toast(t('settings.saved'), { tone: 'ok' })
     } catch (e) {
-      toast(errText(t, isApiError(e) ? e.code : 'E_INTERNAL'), { tone: 'danger' })
+      toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_INTERNAL'), { tone: 'danger' })
     } finally {
       setSaving(false)
     }

@@ -395,7 +395,8 @@ test('Docs real-filesystem & Plan C visual alignment invariants', () => {
   assert.ok(indexSrc.includes('docs-tb-sync'), 'Desktop toolbar must render sleek live sync status pill')
   assert.ok(partsSrc.includes('docs-rtabs'), 'Right inspector must use floating Plan C tabs')
 
-  // Clean workspace sidebar: system/runtime dirs tucked into footer, folder-based projects matched via projectDirOf
-  assert.ok(indexSrc.includes("const FOOTER_ROOTS = new Set(['memory', 'bots', 'calendar', 'system'])"), 'Sidebar footer must tuck memory, bots, calendar, and system away from main creative workspace tree')
+  // Clean workspace sidebar (v4 E1): logical layering keeps calendar in main, gives memory its own entry, and folds Agent & System
+  assert.ok(indexSrc.includes('partitionSidebarTrees('), 'Docs page must partition sidebar via v4 E1 logical layering')
+  assert.ok(indexSrc.includes('docs-ai-memory-entry') && indexSrc.includes('docs-agent-system-section'), 'Sidebar must expose dedicated AI Memory entry and collapsed Agent & System section')
   assert.ok(indexSrc.includes('projectDirOf(np)'), 'Docs page project matching must support folder-based projects (projects/<slug>/index)')
 })

@@ -7,6 +7,7 @@
  *   either from the gateway's real `/models` response or explicit user entry.
  */
 import type { GatewayModelEntry, ModelInput } from '../../lib/setup'
+import { isApiError } from '../../lib/api/client'
 
 export const MAX_ENABLED_MODELS = 64
 export const AUTO_SELECT_ALL_THRESHOLD = 20
@@ -98,7 +99,15 @@ export const GATEWAY_PRESETS: readonly GatewayPreset[] = [
     protocol: 'openai',
     url: 'https://open.bigmodel.cn/api/paas/v4',
     keyPlaceholder: '...',
-    preferredModels: ['glm-4.5', 'glm-4-plus', 'glm-4-air'],
+    preferredModels: ['glm-5.4', 'glm-5.3', 'glm-5.3-flash', 'glm-5', 'glm-4.7', 'glm-4.6', 'glm-4.5', 'glm-4-plus', 'glm-4-air'],
+  },
+  {
+    id: 'zhipu-coding',
+    label: 'GLM Coding',
+    protocol: 'openai',
+    url: 'https://open.bigmodel.cn/api/coding/paas/v4',
+    keyPlaceholder: '...',
+    preferredModels: ['glm-5.4', 'glm-5.3', 'glm-5.3-flash', 'glm-4.7', 'glm-4.6', 'glm-4.5'],
   },
   {
     id: 'gemini',
@@ -266,4 +275,39 @@ export function pickInitialGatewaySelection(
     selected.push(id)
   }
   return { selected, primary: selected[0] ?? '' }
+}
+
+/**
+ * Extract structured `{ code, detail }` from Desktop IPC (`SetupActionError`) or Hub REST (`ApiError`)
+ * gateway failures so the UI can display both the localized guidance and the upstream gateway's exact reason.
+ */
+export function extractModelGatewayError(
+  err: unknown,
+  fallbackCode = 'E_MODEL_CONNECTION',
+): { code: string; detail: string } {
+  if (isApiError(err)) {
+    const details = err.details && typeof err.details === 'object' ? (err.details as Record<string, unknown>) : undefined
+    const gatewayCode = typeof details?.['gatewayError'] === 'string' && /^E_[A-Z_]+$/.test(details['gatewayError'])
+      ? details['gatewayError']
+      : undefined
+    const code = gatewayCode ?? err.code
+    const upstreamDetail = typeof details?.['upstreamDetail'] === 'string' ? details['upstreamDetail'].trim() : ''
+    let detail = upstreamDetail
+    if (!detail && err.message && !/^E_[A-Z_]+$/.test(err.message.trim())) {
+      const stripped = err.message.replace(/^E_[A-Z_]+:\s*/, '').trim()
+      if (stripped && !/^(Model rejected by gateway|API key rejected by gateway|Failed to verify model|Could not reach model gateway|Gateway does not expose a model list endpoint|Unexpected non-JSON response|Unexpected Anthropic payload)$/i.test(stripped)) {
+        detail = stripped
+      }
+    }
+    return { code, detail }
+  }
+  if (err && typeof err === 'object') {
+    const rec = err as { code?: unknown; message?: unknown; detail?: unknown }
+    const rawCode = typeof rec.code === 'string' && /^E_[A-Z_]+$/.test(rec.code)
+      ? rec.code
+      : (typeof rec.message === 'string' && /^E_[A-Z_]+$/.test(rec.message) ? rec.message : fallbackCode)
+    const detail = typeof rec.detail === 'string' ? rec.detail.trim() : ''
+    return { code: rawCode, detail }
+  }
+  return { code: fallbackCode, detail: '' }
 }

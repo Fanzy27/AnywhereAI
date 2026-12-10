@@ -208,6 +208,10 @@
   border-radius: 12px;
   border: 1px solid var(--line);
 }
+.app:not(.app-phone) .page-slot:is([data-page="settings"], [data-page="sources"]) {
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+}
 .app:not(.app-phone).is-rail-collapsed .page-slot[data-active="on"]:not([data-page="chat"]):not([data-page="docs"]):not([data-page="inbox"]) {
   margin-left: 7px;
 }

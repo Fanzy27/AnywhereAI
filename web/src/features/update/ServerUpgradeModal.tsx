@@ -215,8 +215,10 @@ export function ServerUpgradeModal({ open, onClose, onUpgraded }: ServerUpgradeM
   const canStartUpgrade = Boolean(
     inspected
     && inspected.installed
+    && inspected.latestVersion
     && !upgrading
-    && (!inspected.alreadyUpToDate || inspected.updateAvailable)
+    && inspected.updateAvailable
+    && !inspected.alreadyUpToDate
     && (inspected.activeSessionsCount === 0 || forceActive),
   )
 
@@ -430,6 +432,13 @@ export function ServerUpgradeModal({ open, onClose, onUpgraded }: ServerUpgradeM
               </div>
             )}
 
+            {!inspected.latestVersion && !result && (
+              <div className="aa-upd-callout is-warn" data-testid="server-upgrade-no-manifest">
+                <AlertTriangle size={15} className="aa-upd-callout-ic" aria-hidden />
+                <span>{t('serverUpgrade.status.manifestUnavailable')}</span>
+              </div>
+            )}
+
             {inspected.activeSessionsCount > 0 && !result?.ok && (
               <div className="stack gap-2">
                 <div className="aa-upd-callout is-warn">
@@ -543,7 +552,7 @@ export function ServerUpgradeModal({ open, onClose, onUpgraded }: ServerUpgradeM
                 {t('serverUpgrade.action.close')}
               </Button>
             )}
-            {inspected && inspected.installed && !inspected.alreadyUpToDate && !result?.ok && (
+            {inspected && inspected.installed && inspected.latestVersion && inspected.updateAvailable && !inspected.alreadyUpToDate && !result?.ok && (
               <Button
                 size="sm"
                 variant="primary"

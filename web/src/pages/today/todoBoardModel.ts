@@ -27,7 +27,7 @@ export const DEFAULT_TODO_BOARD_FILTER: TodoBoardFilter = {
   priority: 'all',
   due: 'all',
   status: 'all',
-  mode: 'kanban',
+  mode: 'list',
 }
 
 const STORAGE_KEY = 'aa_todo_board_filter_v1'
@@ -57,7 +57,7 @@ export function loadTodoBoardFilter(storage: StorageLike | null = defaultStorage
       priority: p.priority === 'high' || p.priority === 'medium' || p.priority === 'low' ? p.priority : 'all',
       due: p.due === 'overdue' || p.due === 'today' || p.due === 'week' || p.due === 'undated' ? p.due : 'all',
       status: p.status === 'open' || p.status === 'in_progress' || p.status === 'review' || p.status === 'done' ? p.status : 'all',
-      mode: p.mode === 'list' ? 'list' : 'kanban',
+      mode: p.mode === 'kanban' ? 'kanban' : 'list',
     }
   } catch {
     return DEFAULT_TODO_BOARD_FILTER

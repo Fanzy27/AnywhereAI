@@ -384,3 +384,55 @@ export function resolveCustomBotCreateStrategy(
 export function shouldShowChiefNonServerAdvisory(isChief: boolean, device: ExecutorDeviceGroup | undefined): boolean {
   return Boolean(isChief && device && !device.isServer)
 }
+
+/**
+ * Filter agents for the compact Scheme A Engine dropdown:
+ * hides unverified/locked future dialects (e.g. `Cursor Agent 暂未开放`) unless they are the only entries on that device
+ * or currently active, keeping the picker free of non-actionable noise.
+ */
+export function visibleAgentsForEnginePicker(agents: readonly ExecutorAgentOption[]): ExecutorAgentOption[] {
+  const actionable = agents.filter((a) => a.isCurrent || a.unavailableReason !== 'unverified')
+  return actionable.length > 0 ? actionable : [...agents]
+}
+
+/**
+ * Resolve which `(agentId, deviceId)` should be queried via `GET /api/v1/agents/:id/catalog`
+ * so switching the draft executor immediately loads the target engine's real model & effort catalogue.
+ */
+export function resolveBotCatalogTarget(input: {
+  draftExecutor: Pick<ExecutorAgentOption, 'deviceId' | 'agentId' | 'uiAgentId' | 'executorKind' | 'isCurrent'> | null
+  savedDeviceId?: string | null
+  savedAgentId?: string | null
+  fallbackBotId?: string | null
+  allAgents?: readonly Pick<Agent, 'id' | 'deviceId' | 'kind'>[]
+}): { agentId: string | undefined; deviceId: string | null } {
+  const { draftExecutor, savedDeviceId, savedAgentId, fallbackBotId, allAgents = [] } = input
+  if (draftExecutor) {
+    if (draftExecutor.executorKind === 'external-mcp') {
+      return { agentId: undefined, deviceId: null }
+    }
+    if (draftExecutor.executorKind === 'dsh-builtin') {
+      // Prefer an actual super/dsh runtime agent on the target device so previewing a switch back
+      // from a local CLI to server DSH queries the server DSH catalog directly.
+      const hostSuper = allAgents.find(
+        (a) => a.kind === 'super' && (a.deviceId === draftExecutor.deviceId || a.id.startsWith(`${draftExecutor.deviceId}:`)),
+      )
+      const rawId = hostSuper ? bareIdOf(hostSuper) : (draftExecutor.uiAgentId ? bareIdOf({ id: draftExecutor.uiAgentId, deviceId: draftExecutor.deviceId }) : draftExecutor.agentId)
+      return {
+        agentId: rawId || fallbackBotId || undefined,
+        deviceId: draftExecutor.deviceId || null,
+      }
+    }
+    const wire = draftExecutor.uiAgentId
+      ? bareIdOf({ id: draftExecutor.uiAgentId, deviceId: draftExecutor.deviceId })
+      : draftExecutor.agentId
+    return {
+      agentId: wire || undefined,
+      deviceId: draftExecutor.deviceId || null,
+    }
+  }
+  return {
+    agentId: savedAgentId ?? fallbackBotId ?? undefined,
+    deviceId: savedDeviceId ?? null,
+  }
+}

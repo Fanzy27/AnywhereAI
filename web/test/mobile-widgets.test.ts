@@ -245,6 +245,7 @@ test('buildWidgetSnapshot filters by project, sorts overdue/prio/blocking/events
   assert.deepEqual(snap.projects.map((p) => p.path), ['projects/alpha', 'projects/beta'], 'sealed project excluded')
   assert.deepEqual(snap.todos.map((x) => x.id), ['t_over', 't_today_hi', 't_today_lo'], 'Alpha open todos sorted overdue -> due/prio')
   assert.equal(snap.todos[0]?.overdue, true)
+  assert.equal(snap.todos[0]?.deepLink, 'anywhereai://open?page=today&param=board&todo=t_over')
   assert.equal(snap.todosTotalOpen, 3)
 
   assert.deepEqual(snap.events.map((e) => e.id), ['e_allday', 'e_ongoing'], 'all-day first, cancelled & out-of-window & Beta excluded')
@@ -261,6 +262,7 @@ test('resolveWidgetDeepLink validates allow-listed pages and rejects unsafe sche
   const mod = await loadTs<typeof import('../src/lib/mobileWidgets.ts')>('../src/lib/mobileWidgets.ts')
 
   assert.equal(mod.resolveWidgetDeepLink('anywhereai://open?page=inbox'), '#/inbox')
+  assert.equal(mod.resolveWidgetDeepLink('anywhereai://open?page=today&param=board&todo=t_over'), '#/today/board?todo=t_over')
   assert.equal(mod.resolveWidgetDeepLink('anywhereai://open?page=calendar&param=ev_1'), '#/calendar/ev_1')
   assert.equal(mod.resolveWidgetDeepLink('anywhereai://open?page=docs&param=projects%2Falpha%2Flog'), '#/docs/projects/alpha/log')
   assert.equal(mod.resolveWidgetDeepLink('anywhereai://open?page=settings&param=widgets'), '#/settings/widgets')

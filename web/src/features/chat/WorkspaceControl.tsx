@@ -43,7 +43,7 @@ export function WorkspaceControl({ deviceId, cwd, disabled, disabledReason, lock
       if (mine === seq.current) setDefaults(value)
     } catch (e) {
       if (mine !== seq.current) return
-      setError(errText(t, isApiError(e) ? e.code : 'E_NETWORK'))
+      setError(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_NETWORK'))
     } finally { if (mine === seq.current) setLoading(false) }
   }, [deviceId, t])
   // The menu is a device read: fetch when it opens, invalidate whatever was in flight when it closes.

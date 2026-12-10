@@ -445,7 +445,7 @@ export function buildWidgetSnapshot(input: {
       docPath,
       by: t.by,
       ...(t.state ? { state: t.state } : {}),
-      deepLink: `anywhereai://open?page=docs&param=${encodeURIComponent(docPath)}`,
+      deepLink: `anywhereai://open?page=today&param=board&todo=${encodeURIComponent(t.id)}`,
     }
   })
 
@@ -542,12 +542,14 @@ export function resolveWidgetDeepLink(rawUrl: string): string | null {
   const page = (parsed.searchParams.get('page') || '').trim().toLowerCase()
   if (!ALLOWED_DEEP_PAGES.has(page)) return null
   const param = (parsed.searchParams.get('param') || '').trim()
-  if (!param) return `#/${page}`
+  const todoId = (parsed.searchParams.get('todo') || '').trim()
+  const qs = todoId ? `?todo=${encodeURIComponent(todoId)}` : ''
+  if (!param) return `#/${page}${qs}`
   if (page === 'docs') {
     const clean = param.replace(/^\/+|\/+$/g, '')
-    return clean ? `#/docs/${clean.split('/').map(encodeURIComponent).join('/')}` : '#/docs'
+    return clean ? `#/docs/${clean.split('/').map(encodeURIComponent).join('/')}${qs}` : `#/docs${qs}`
   }
-  return `#/${page}/${encodeURIComponent(param)}`
+  return `#/${page}/${encodeURIComponent(param)}${qs}`
 }
 
 /* ---------------- health / permission / failure diagnostics ---------------- */

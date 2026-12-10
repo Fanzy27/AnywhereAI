@@ -711,7 +711,11 @@ export const docSync = {
         if (path) await docSync.reload(path); else await docSync.hydrate()
         return true
       }
-      h.toast(h.t('live.doc.revert.fail', { code: r.code }), { tone: 'danger' })
+      if (r.code === 'E_CONFLICT') {
+        h.toast(h.t('docs.revert.conflict'), { tone: 'danger' })
+      } else {
+        h.toast(h.t('live.doc.revert.fail', { code: r.code }), { tone: 'danger' })
+      }
     } catch (e) { fail(path || changesetId, e) }
     return false
   },

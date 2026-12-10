@@ -20,6 +20,7 @@ import { SectionHeader, cx } from '../../ui'
 import '../docs/docs.css'
 import type { DocNode } from '../../data/types'
 import { redirectPath } from '../../lib/shard'
+import { openDocQuickPreview } from '../../features/docs/docQuickPreview'
 import { truncateLines } from './todayModel'
 
 const flat = (nodes: DocNode[]): DocNode[] => nodes.flatMap((n) => [n, ...(n.children ? flat(n.children) : [])])
@@ -49,7 +50,7 @@ function ErrorCard({ block, go }: { block: Extract<CardBlock, { kind: 'error' }>
   )
 }
 
-function Embed({ block, go, ctx, maxLines }: { block: Extract<CardBlock, { kind: 'embed' }>; go: PageProps['go']; ctx: MdCtx; maxLines?: number }) {
+function Embed({ block, ctx, maxLines }: { block: Extract<CardBlock, { kind: 'embed' }>; ctx: MdCtx; maxLines?: number }) {
   const t = useT()
   const { find, bodyOf } = useDocLookup()
   const node = find(block.target)
@@ -64,9 +65,9 @@ function Embed({ block, go, ctx, maxLines }: { block: Extract<CardBlock, { kind:
   return (
     <div className="stack gap-2">
       <div className="row between"><span className="eyebrow">{label}</span>
-        <button className="wb-embed-src" onClick={() => go('docs', node.path)}><ExternalLink size={12} aria-hidden /> {t('home.embed.open')}</button></div>
+        <button className="wb-embed-src" onClick={() => openDocQuickPreview({ path: node.path, title: node.title })}><ExternalLink size={12} aria-hidden /> {t('home.embed.open')}</button></div>
       <Markdown body={trimmed.text} ctx={ctx} />
-      {truncated && <button className="wb-embed-src" onClick={() => go('docs', node.path)}>{t('home.embed.more')}</button>}
+      {truncated && <button className="wb-embed-src" onClick={() => openDocQuickPreview({ path: node.path, title: node.title })}>{t('home.embed.more')}</button>}
     </div>
   )
 }
@@ -88,7 +89,7 @@ function Block({
     }
     case 'query': return <QueryBlock text={block.text} ctx={ctx} maxItems={maxItems} />
     case 'md': return <Markdown body={block.text} ctx={ctx} />
-    case 'embed': return <Embed block={block} go={go} ctx={ctx} maxLines={maxEmbedLines} />
+    case 'embed': return <Embed block={block} ctx={ctx} maxLines={maxEmbedLines} />
     case 'error': return <ErrorCard block={block} go={go} />
   }
 }
@@ -123,10 +124,10 @@ export function HomeCardView({
   )
 }
 
-export function useHomeCtx(go: PageProps['go']): MdCtx {
+export function useHomeCtx(_go?: PageProps['go']): MdCtx {
   const { find } = useDocLookup()
   return useMemo(() => ({
     resolve: (target: string) => { const n = find(target); return n ? { path: n.path, title: n.title } : null },
-    open: (path: string) => go('docs', path),
-  }), [find, go])
+    open: (path: string) => openDocQuickPreview({ path }),
+  }), [find])
 }

@@ -3,14 +3,15 @@
  * Settings > Devices, Settings > Server).
  *
  * - On Electron: backed by `window.aaUpdater` (real in-app download/verify/atomic-swap/restart on
- *   macOS & Linux AppImage; paced reminders on Linux .deb / Windows unsigned / read-only macOS DMG).
- * - On Mobile (Capacitor iOS/Android) & Web/PWA: checks `update-manifest.json` (with mirror +
- *   GitHub Releases API fallback) on a calm periodic cadence with persistent snooze/skip state.
+ *   macOS & Linux AppImage; SHA-256 verified NSIS installer handoff on Windows; lightweight Web UI
+ *   hot-updates with automatic rollback; paced reminders on Linux .deb or read-only macOS DMG).
+ * - On Mobile (Capacitor iOS/Android) & Web/PWA: checks Hub `/api/v1/update/manifest` proxy (with
+ *   direct GitHub & mirror fallback) plus native Android in-app APK download/verify/installer handoff.
  */
 import { useEffect, useSyncExternalStore } from 'react'
 import { getAppVersion, subscribeAppVersion } from '../../lib/appVersion'
 import { kind, nativePlatform, onNativeAppState, openExternal } from '../../lib/native'
-import { hubClient } from '../../lib/api'
+import { getHub, hubClient } from '../../lib/api'
 import {
   DEFAULT_GH_API_URL,
   DEFAULT_MANIFEST_URL,
@@ -18,11 +19,54 @@ import {
   DEFAULT_RELEASES_PAGE_URL,
   evaluateReminderCadence,
   isNewerVersion,
+  isSafeHttpsUrl,
   nextSnoozePrefs,
   normalizeClientRelease,
   type ReminderPrefs,
+  type UpdateError,
   type UpdaterState,
 } from './updateModel'
+
+interface AndroidUpdaterPluginBridge {
+  getCapabilities(): Promise<{
+    supported?: boolean
+    canRequestPackageInstalls?: boolean
+    hasStagedApk?: boolean
+    stagedVersion?: string
+    versionName?: string
+    versionCode?: number
+  }>
+  openInstallPermissionSettings(): Promise<{ opened?: boolean; alreadyGranted?: boolean }>
+  downloadAndInstall(opts: {
+    url?: string
+    urls?: string[]
+    sha256: string
+    version?: string
+    filename?: string
+    mirrorPrefix?: string
+  }): Promise<{ ok?: boolean; canceled?: boolean; launchedInstaller?: boolean; needsInstallPermission?: boolean }>
+  installDownloaded(): Promise<{ ok?: boolean; launchedInstaller?: boolean; needsInstallPermission?: boolean }>
+  cancelDownload(): Promise<{ canceled?: boolean }>
+  addListener?(
+    eventName: 'downloadProgress',
+    cb: (ev: {
+      phase?: string
+      percent?: number
+      receivedBytes?: number
+      totalBytes?: number
+      bytesPerSecond?: number
+      source?: string
+    }) => void,
+  ): Promise<{ remove: () => void }> | { remove: () => void }
+}
+
+function getAndroidUpdaterPlugin(): AndroidUpdaterPluginBridge | null {
+  if (typeof window === 'undefined') return null
+  if (nativePlatform() !== 'android') return null
+  const plugin = window.Capacitor?.Plugins?.AnywhereUpdater as AndroidUpdaterPluginBridge | undefined
+  if (!plugin || typeof plugin.downloadAndInstall !== 'function') return null
+  return plugin
+}
 
 const REMINDER_STORAGE_KEY = 'aa.update.reminder.v1'
 const MOBILE_INITIAL_DELAY_MS = 8_000
@@ -71,7 +115,10 @@ function makeInitialState(): UpdaterState {
     platformKey,
     mode: 'remind',
     canInstallInApp: false,
+    installKind: null,
     inAppUnavailableReason: plat === 'ios' ? 'ios' : plat === 'android' ? 'android' : plat === 'web' ? 'web' : null,
+    needsInstallPermission: false,
+    mirrorPrefix: '',
     latestVersion: null,
     tag: null,
     publishedAt: null,
@@ -87,6 +134,7 @@ function makeInitialState(): UpdaterState {
     justUpdated: null,
     reminder: evaluateReminderCadence(prefs, null, ver),
     serverManifest: null,
+    webHotUpdate: null,
   }
 }
 
@@ -96,6 +144,8 @@ let waitForIdle = false
 let bannerDismissedThisSession = false
 let lastMobileCheckAt = 0
 let mobileCheckInFlight: Promise<UpdaterState> | null = null
+let androidDownloadInFlight = false
+let androidDownloadSeq = 0
 const listeners = new Set<() => void>()
 
 function emit() {
@@ -118,16 +168,24 @@ function initOnce() {
     if (nextVer !== state.currentVersion && !window.aaUpdater) {
       const prefs = readLocalReminderPrefs()
       const stillNewer = isNewerVersion(state.latestVersion, nextVer)
+      const preserveBusy =
+        androidDownloadInFlight
+        || state.phase === 'downloading'
+        || state.phase === 'verifying'
+        || state.phase === 'downloaded'
+        || state.phase === 'installing'
       setState({
         ...state,
         currentVersion: nextVer,
-        phase: state.latestVersion ? (stillNewer ? 'available' : 'up-to-date') : state.phase,
+        phase: preserveBusy ? state.phase : (state.latestVersion ? (stillNewer ? 'available' : 'up-to-date') : state.phase),
         reminder: evaluateReminderCadence(prefs, state.latestVersion, nextVer),
       })
     }
   })
 
   if (window.aaUpdater) {
+    // Confirm clean UI mount so any freshly applied Web UI hot-update cancels its rollback watchdog.
+    void window.aaUpdater.confirmWebBundle?.().catch(() => undefined)
     void window.aaUpdater.getState().then((res) => {
       if (res.ok && res.value) setState(res.value)
     }).catch(() => undefined)
@@ -135,6 +193,43 @@ function initOnce() {
       if (next) setState(next)
     })
     return
+  }
+
+  const androidUpdater = getAndroidUpdaterPlugin()
+  if (androidUpdater) {
+    // Restore any verified APK staged before Android restarted our process on install-permission toggle.
+    void androidUpdater.getCapabilities().then((caps) => {
+      if (!caps?.hasStagedApk) return
+      const curVer = getAppVersion()
+      if (caps.stagedVersion && !isNewerVersion(caps.stagedVersion, curVer)) return
+      if (state.phase === 'downloading' || state.phase === 'verifying' || state.phase === 'installing') return
+      setState({
+        ...state,
+        phase: 'downloaded',
+        mode: 'in-app',
+        canInstallInApp: true,
+        installKind: 'apk',
+        inAppUnavailableReason: null,
+        latestVersion: caps.stagedVersion || state.latestVersion,
+        needsInstallPermission: !caps.canRequestPackageInstalls,
+      })
+    }).catch(() => undefined)
+  }
+  if (androidUpdater?.addListener) {
+    void Promise.resolve(androidUpdater.addListener('downloadProgress', (ev) => {
+      if (!ev || !androidDownloadInFlight) return
+      setState({
+        ...state,
+        phase: ev.phase === 'verifying' ? 'verifying' : 'downloading',
+        progress: {
+          percent: Number(ev.percent) || 0,
+          receivedBytes: Number(ev.receivedBytes) || 0,
+          totalBytes: Number(ev.totalBytes) || state.downloadSize || 0,
+          bytesPerSecond: Number(ev.bytesPerSecond) || 0,
+          source: typeof ev.source === 'string' ? ev.source : '',
+        },
+      })
+    })).catch(() => undefined)
   }
 
   // Mobile (Capacitor) & Web/PWA periodic silent update check
@@ -145,7 +240,18 @@ function initOnce() {
     void checkForUpdates({ silent: true })
   }, MOBILE_CHECK_INTERVAL_MS)
   onNativeAppState((active) => {
-    if (active && Date.now() - lastMobileCheckAt >= RESUME_MIN_GAP_MS) {
+    if (!active) return
+    // If Android user just returned from "Allow unknown sources" settings with a verified APK staged,
+    // refresh permission state and immediately hand off to the installer.
+    if (state.needsInstallPermission && androidUpdater) {
+      void androidUpdater.getCapabilities().then((caps) => {
+        if (caps?.canRequestPackageInstalls && caps?.hasStagedApk) {
+          setState({ ...state, needsInstallPermission: false })
+          void installAndRestartUpdate()
+        }
+      }).catch(() => undefined)
+    }
+    if (Date.now() - lastMobileCheckAt >= RESUME_MIN_GAP_MS) {
       void checkForUpdates({ silent: true })
     }
   })
@@ -167,6 +273,15 @@ async function fetchJson(url: string, timeoutMs = 12_000): Promise<unknown> {
 
 async function checkMobileOrWeb(silent: boolean): Promise<UpdaterState> {
   if (mobileCheckInFlight) return mobileCheckInFlight
+  if (
+    androidDownloadInFlight
+    || state.phase === 'downloading'
+    || state.phase === 'verifying'
+    || state.phase === 'downloaded'
+    || state.phase === 'installing'
+  ) {
+    return state
+  }
   const prevPhase = state.phase
   if (!silent) {
     setState({ ...state, phase: 'checking', error: null })
@@ -176,38 +291,81 @@ async function checkMobileOrWeb(silent: boolean): Promise<UpdaterState> {
 
   mobileCheckInFlight = (async () => {
     try {
-      const candidates = [
-        DEFAULT_MANIFEST_URL,
-        ...DEFAULT_MIRROR_FALLBACKS.map((m) => `${m}${DEFAULT_MANIFEST_URL}`),
-        DEFAULT_GH_API_URL,
-      ]
       let release = null
       let lastErr: unknown = null
-      for (const url of candidates) {
+
+      // 1. Prefer the connected Hub's server-side cached manifest proxy (zero CORS, direct-GitHub first, no API rate limit).
+      if (getHub()?.url) {
         try {
-          const raw = await fetchJson(url, 12_000)
+          const path = silent ? '/api/v1/update/manifest' : '/api/v1/update/manifest?refresh=1'
+          const raw = await hubClient.get<unknown>(path, { retries: 0 })
           const parsed = normalizeClientRelease(raw, platformKey)
-          if (parsed) {
-            release = parsed
-            break
-          }
+          if (parsed) release = parsed
         } catch (e) {
           lastErr = e
         }
       }
+
+      // 2. Fallback to direct GitHub TLS endpoints FIRST, then CORS-friendly mirrors when Hub is unavailable.
+      if (!release) {
+        const candidates = [
+          DEFAULT_MANIFEST_URL,
+          DEFAULT_GH_API_URL,
+          'https://gh-proxy.com/' + DEFAULT_MANIFEST_URL,
+          ...DEFAULT_MIRROR_FALLBACKS.map((m) => `${m}${DEFAULT_MANIFEST_URL}`).filter((u) => !u.startsWith('https://gh-proxy.com/')),
+        ]
+        for (const url of candidates) {
+          try {
+            const raw = await fetchJson(url, 12_000)
+            const parsed = normalizeClientRelease(raw, platformKey)
+            if (parsed) {
+              release = parsed
+              break
+            }
+          } catch (e) {
+            lastErr = e
+          }
+        }
+      }
       if (!release) throw lastErr ?? new Error('Unable to load update manifest')
+
+      // Do not clobber an active/staged download that started while this check was in flight.
+      if (
+        androidDownloadInFlight
+        || state.phase === 'downloading'
+        || state.phase === 'verifying'
+        || state.phase === 'downloaded'
+        || state.phase === 'installing'
+      ) {
+        return state
+      }
 
       lastMobileCheckAt = Date.now()
       const prefs = readLocalReminderPrefs()
       const newer = isNewerVersion(release.version, currentVersion)
+      const androidUpdater = getAndroidUpdaterPlugin()
+      const androidCanInApp = Boolean(
+        androidUpdater &&
+        platformKey === 'android' &&
+        release.downloadUrl &&
+        release.downloadSha256 &&
+        /^[0-9a-f]{64}$/i.test(release.downloadSha256),
+      )
+
       const next: UpdaterState = {
         ...state,
         currentVersion,
         platformKey,
-        mode: 'remind',
-        canInstallInApp: false,
-        inAppUnavailableReason:
-          nativePlatform() === 'ios' ? 'ios' : nativePlatform() === 'android' ? 'android' : 'web',
+        mode: androidCanInApp ? 'in-app' : 'remind',
+        canInstallInApp: androidCanInApp,
+        installKind: androidCanInApp ? 'apk' : null,
+        inAppUnavailableReason: androidCanInApp
+          ? null
+          : nativePlatform() === 'ios'
+            ? 'ios'
+            : nativePlatform() === 'android'
+              ? (androidUpdater ? 'missing_checksum' : 'android')
+              : 'web',
         phase: newer ? 'available' : 'up-to-date',
         latestVersion: release.version,
         tag: release.tag,
@@ -217,6 +375,7 @@ async function checkMobileOrWeb(silent: boolean): Promise<UpdaterState> {
         downloadUrl: release.downloadUrl,
         downloadFilename: release.downloadFilename,
         downloadSize: release.downloadSize,
+        downloadSha256: release.downloadSha256,
         checkedAt: lastMobileCheckAt,
         error: null,
         reminder: evaluateReminderCadence(prefs, release.version, currentVersion, lastMobileCheckAt),
@@ -259,6 +418,66 @@ export async function downloadAppUpdate(): Promise<UpdaterState> {
       setState(res.value)
       return res.value
     }
+    return state
+  }
+
+  const androidUpdater = getAndroidUpdaterPlugin()
+  if (androidUpdater && state.canInstallInApp && state.downloadUrl && state.downloadSha256) {
+    if (androidDownloadInFlight) return state
+    androidDownloadInFlight = true
+    const seq = ++androidDownloadSeq
+    setState({
+      ...state,
+      phase: 'downloading',
+      error: null,
+      needsInstallPermission: false,
+      progress: {
+        percent: 0,
+        receivedBytes: 0,
+        totalBytes: state.downloadSize || 0,
+        bytesPerSecond: 0,
+        source: '',
+      },
+    })
+    try {
+      const res = await androidUpdater.downloadAndInstall({
+        url: state.downloadUrl,
+        sha256: state.downloadSha256,
+        version: state.latestVersion || undefined,
+        filename: state.downloadFilename || 'AnywhereAI-android.apk',
+      })
+      if (seq !== androidDownloadSeq) return state
+      if (res?.canceled) {
+        const next: UpdaterState = { ...state, phase: 'available', progress: null, error: null }
+        setState(next)
+        return next
+      }
+      const next: UpdaterState = {
+        ...state,
+        phase: 'downloaded',
+        progress: null,
+        error: null,
+        needsInstallPermission: Boolean(res?.needsInstallPermission),
+      }
+      setState(next)
+      return next
+    } catch (err: unknown) {
+      if (seq !== androidDownloadSeq) return state
+      const e = err as { code?: string; message?: string }
+      const code = typeof e?.code === 'string' && /^E_/.test(e.code) ? e.code : 'E_UPDATE_DOWNLOAD_FAILED'
+      const next: UpdaterState = {
+        ...state,
+        phase: 'error',
+        progress: null,
+        error: { code, message: String(e?.message || 'APK download failed') },
+      }
+      setState(next)
+      return next
+    } finally {
+      if (seq === androidDownloadSeq) {
+        androidDownloadInFlight = false
+      }
+    }
   }
   return state
 }
@@ -270,6 +489,16 @@ export async function cancelAppUpdateDownload(): Promise<UpdaterState> {
       setState(res.value)
       return res.value
     }
+    return state
+  }
+  const androidUpdater = getAndroidUpdaterPlugin()
+  if (androidUpdater) {
+    androidDownloadInFlight = false
+    androidDownloadSeq++
+    await androidUpdater.cancelDownload().catch(() => undefined)
+    const next: UpdaterState = { ...state, phase: 'available', progress: null, error: null }
+    setState(next)
+    return next
   }
   return state
 }
@@ -287,7 +516,95 @@ export async function installAndRestartUpdate(): Promise<void> {
         error: { code: res.error.code, message: res.error.message, detail: res.error.detail },
       })
     }
+    return
   }
+  const androidUpdater = getAndroidUpdaterPlugin()
+  if (androidUpdater) {
+    try {
+      const res = await androidUpdater.installDownloaded()
+      setState({
+        ...state,
+        needsInstallPermission: Boolean(res?.needsInstallPermission),
+      })
+    } catch (err: unknown) {
+      const e = err as { code?: string; message?: string }
+      setState({
+        ...state,
+        phase: 'error',
+        error: {
+          code: typeof e?.code === 'string' && /^E_/.test(e.code) ? e.code : 'E_UPDATE_DOWNLOAD_FAILED',
+          message: String(e?.message || 'Failed to launch installer'),
+        },
+      })
+    }
+  }
+}
+
+export async function openAndroidInstallPermission(): Promise<void> {
+  const androidUpdater = getAndroidUpdaterPlugin()
+  if (!androidUpdater) return
+  await androidUpdater.openInstallPermissionSettings().catch(() => undefined)
+}
+
+export async function setUpdateMirrorPrefix(
+  mirrorPrefix: string,
+): Promise<{ ok: boolean; state: UpdaterState; error?: UpdateError }> {
+  if (typeof window !== 'undefined' && window.aaUpdater?.setMirrorPrefix) {
+    const res = await window.aaUpdater.setMirrorPrefix(mirrorPrefix)
+    if (res.ok && res.value) {
+      setState(res.value)
+      return { ok: true, state: res.value }
+    }
+    if (!res.ok) {
+      return { ok: false, state, error: res.error }
+    }
+  }
+  return { ok: false, state, error: { code: 'E_UPDATE_UNAVAILABLE', message: 'Updater bridge unavailable' } }
+}
+
+export async function applyWebHotUpdate(): Promise<{ ok: boolean; state: UpdaterState; error?: UpdateError }> {
+  if (typeof window !== 'undefined' && window.aaUpdater?.applyWebHotUpdate) {
+    const res = await window.aaUpdater.applyWebHotUpdate()
+    if (res.ok && res.value) {
+      setState(res.value)
+      return { ok: true, state: res.value }
+    }
+    if (!res.ok) {
+      if (state.webHotUpdate) {
+        setState({
+          ...state,
+          webHotUpdate: { ...state.webHotUpdate, phase: 'error', progress: null, error: res.error },
+        })
+      }
+      return { ok: false, state, error: res.error }
+    }
+  }
+  return { ok: false, state }
+}
+
+export async function cancelWebHotUpdate(): Promise<UpdaterState> {
+  if (typeof window !== 'undefined' && window.aaUpdater?.cancelWebHotUpdate) {
+    const res = await window.aaUpdater.cancelWebHotUpdate()
+    if (res.ok && res.value) {
+      setState(res.value)
+      return res.value
+    }
+  }
+  return state
+}
+
+export async function rollbackWebHotUpdate(): Promise<{ ok: boolean; state: UpdaterState; error?: UpdateError }> {
+  if (typeof window !== 'undefined' && window.aaUpdater?.rollbackWebHotUpdate) {
+    const res = await window.aaUpdater.rollbackWebHotUpdate()
+    if (res.ok && res.value) {
+      setState(res.value)
+      return { ok: true, state: res.value }
+    }
+    if (!res.ok) {
+      return { ok: false, state, error: res.error }
+    }
+  }
+  return { ok: false, state }
 }
 
 export function setInstallWhenIdle(enabled: boolean): void {
@@ -321,7 +638,8 @@ export function openUpdateDownload(preferReleasePage = false): void {
     void window.aaUpdater.openDownload({ preferReleasePage })
     return
   }
-  const target = (preferReleasePage ? state.releaseUrl : state.downloadUrl) || state.releaseUrl || DEFAULT_RELEASES_PAGE_URL
+  const raw = (preferReleasePage ? state.releaseUrl : state.downloadUrl) || state.releaseUrl || DEFAULT_RELEASES_PAGE_URL
+  const target = isSafeHttpsUrl(raw) ? raw.trim() : DEFAULT_RELEASES_PAGE_URL
   openExternal(target)
 }
 

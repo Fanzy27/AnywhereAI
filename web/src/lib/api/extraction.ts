@@ -22,6 +22,7 @@ import { ApiError, isApiError } from './client'
 import { hubClient } from './index'
 import { useHub } from './hub'
 import { clientStream } from './clientStream'
+import { markReminderKeysRead } from '../../features/notifications/reminderReadStore'
 
 // ── mirrored protocol types ───────────────────────────────────────────────────────────────────────────────
 export type CandidateKind = 'doc_patch' | 'todo' | 'task'
@@ -180,7 +181,25 @@ export interface AcceptanceReply {
   createdAt: number
 }
 
-export type AcceptanceTurnState = 'needs_user' | 'waiting_agent' | 'stale_no_reply'
+export interface AcceptanceDiffFileStat {
+  path: string
+  added?: number
+  removed?: number
+}
+
+export interface AcceptanceDiffSnapshot {
+  filesChanged: number
+  insertions?: number
+  deletions?: number
+  files?: AcceptanceDiffFileStat[]
+  diffSummary?: string
+  testOutput?: string
+  attachmentId?: string
+  capturedAt?: number
+}
+
+export type AcceptanceLivenessState = 'ok' | 'dispatch_error' | 'stalled_silent'
+export type AcceptanceTurnState = 'drafting' | 'needs_user' | 'waiting_agent' | 'reworking' | 'stale_no_reply'
 
 export interface Acceptance {
   id: string
@@ -188,11 +207,24 @@ export interface Acceptance {
   blockerKind?: BlockerKind
   proposalId?: string
   taskId?: string
+  taskState?: string
+  pausedByHuman?: boolean
+  parentTaskId?: string
+  parentTaskTitle?: string
+  originSessionId?: string
+  ticketIds?: string[]
   status: AcceptanceStatus
   turnState?: AcceptanceTurnState
   userRepliedAt?: number
   staleNotifiedAt?: number
   readAt?: number
+  draftFallbackAt?: number
+  userLockedAt?: number
+  reworkStartedAt?: number
+  reworkLastEventAt?: number
+  livenessState?: AcceptanceLivenessState
+  livenessDetail?: string
+  livenessCheckedAt?: number
   title?: string
   context?: string
   actionNeeded?: string
@@ -202,6 +234,8 @@ export interface Acceptance {
   sensitiveInput?: boolean
   criteria?: string[]
   summary?: string
+  noDeliverablesReason?: string
+  diffSnapshot?: AcceptanceDiffSnapshot
   projectId?: string
   projectName?: string
   projectSlug?: string
@@ -224,6 +258,27 @@ export interface Acceptance {
   decidedAt?: number
   createdAt: number
   updatedAt?: number
+}
+
+export interface InboxInProgressTaskDto {
+  id: string
+  title: string
+  state: string
+  parentTaskId?: string
+  projectId?: string
+  originSessionId?: string
+  ownerAgentId?: string
+  sessionIds?: string[]
+}
+
+export interface InboxWaitingLeaseDto {
+  id: string
+  sessionId?: string
+  projectId?: string
+  taskId?: string
+  title: string
+  actor?: string
+  createdAt?: number
 }
 
 export type CompletedInboxItem =
@@ -321,7 +376,15 @@ export interface SessionConfirmation {
   deviceId: string | null
   deviceName?: string
 }
-export interface ExtractionInboxData { candidates: Candidate[]; proposals: Proposal[]; acceptances: Acceptance[]; confirmations?: SessionConfirmation[] }
+export interface ExtractionInboxData {
+  candidates: Candidate[]
+  proposals: Proposal[]
+  acceptances: Acceptance[]
+  confirmations?: SessionConfirmation[]
+  draftingAcceptances?: Acceptance[]
+  inProgressTasks?: InboxInProgressTaskDto[]
+  waitingHumanLease?: InboxWaitingLeaseDto[]
+}
 
 export interface ConfirmationDecisionBody { action: 'approve' | 'reject'; reason?: string }
 export interface ConfirmationDecisionResult { ok: boolean; confirmation?: SessionConfirmation; code?: string }
@@ -772,10 +835,54 @@ const cardKindOf = (v: unknown): InboxCardKind => (v === 'blocker' ? 'blocker' :
 const blockerKindOf = (v: unknown): BlockerKind | undefined =>
   v === 'credential' || v === 'permission' || v === 'decision' || v === 'input' ? v : undefined
 const turnStateOf = (v: unknown): AcceptanceTurnState | undefined =>
-  v === 'needs_user' || v === 'waiting_agent' || v === 'stale_no_reply' ? v : undefined
+  v === 'drafting' || v === 'needs_user' || v === 'waiting_agent' || v === 'reworking' || v === 'stale_no_reply' ? v : undefined
+const livenessStateOf = (v: unknown): AcceptanceLivenessState | undefined =>
+  v === 'ok' || v === 'dispatch_error' || v === 'stalled_silent' ? v : undefined
+
+function parseDiffSnapshot(raw: unknown): AcceptanceDiffSnapshot | undefined {
+  if (!isObj(raw)) return undefined
+  const filesChanged = num(raw.filesChanged) ?? num(raw.files_changed)
+  const files: AcceptanceDiffFileStat[] = []
+  for (const item of arr(raw.files)) {
+    if (!isObj(item)) continue
+    const path = str(item.path)
+    if (!path) continue
+    const added = num(item.added) ?? num(item.additions) ?? num(item.insertions)
+    const removed = num(item.removed) ?? num(item.deletions)
+    files.push({
+      path,
+      ...(added !== undefined ? { added: Math.max(0, Math.trunc(added)) } : {}),
+      ...(removed !== undefined ? { removed: Math.max(0, Math.trunc(removed)) } : {}),
+    })
+  }
+  const insertions = num(raw.insertions) ?? num(raw.additions)
+  const deletions = num(raw.deletions)
+  const diffSummary = str(raw.diffSummary) ?? str(raw.diff_summary) ?? str(raw.diffStat)
+  const testOutput = str(raw.testOutput) ?? str(raw.test_output)
+  const attachmentId = str(raw.attachmentId)
+  const capturedAt = num(raw.capturedAt)
+  const fc = filesChanged !== undefined ? Math.max(0, Math.trunc(filesChanged)) : files.length
+  if (fc === 0 && !insertions && !deletions && !diffSummary && !testOutput && files.length === 0) return undefined
+  return {
+    filesChanged: fc,
+    ...(insertions !== undefined ? { insertions: Math.max(0, Math.trunc(insertions)) } : {}),
+    ...(deletions !== undefined ? { deletions: Math.max(0, Math.trunc(deletions)) } : {}),
+    ...(files.length > 0 ? { files } : {}),
+    ...(diffSummary ? { diffSummary } : {}),
+    ...(testOutput ? { testOutput } : {}),
+    ...(attachmentId ? { attachmentId } : {}),
+    ...(capturedAt !== undefined ? { capturedAt } : {}),
+  }
+}
 
 export function acceptanceTurnStateOf(a: Pick<Acceptance, 'status' | 'turnState'>): AcceptanceTurnState {
-  if (a.turnState === 'waiting_agent' || a.turnState === 'stale_no_reply' || a.turnState === 'needs_user') {
+  if (
+    a.turnState === 'drafting'
+    || a.turnState === 'waiting_agent'
+    || a.turnState === 'reworking'
+    || a.turnState === 'stale_no_reply'
+    || a.turnState === 'needs_user'
+  ) {
     return a.turnState
   }
   return 'needs_user'
@@ -783,12 +890,26 @@ export function acceptanceTurnStateOf(a: Pick<Acceptance, 'status' | 'turnState'
 
 /** True when a pending card actively requires user action (counts toward badges & active reminders). */
 export function isAcceptanceActiveForUser(a: Pick<Acceptance, 'status' | 'turnState'>): boolean {
-  return a.status === 'pending' && acceptanceTurnStateOf(a) !== 'waiting_agent'
+  if (a.status !== 'pending') return false
+  const st = acceptanceTurnStateOf(a)
+  return st !== 'waiting_agent' && st !== 'reworking' && st !== 'drafting'
 }
 
-/** True when the user already replied and the card is waiting for the assistant's follow-up. */
+/** True when the user already replied / requested rework and the card is waiting for the assistant's follow-up. */
 export function isAcceptanceWaitingAgent(a: Pick<Acceptance, 'status' | 'turnState'>): boolean {
-  return a.status === 'pending' && acceptanceTurnStateOf(a) === 'waiting_agent'
+  if (a.status !== 'pending') return false
+  const st = acceptanceTurnStateOf(a)
+  return st === 'waiting_agent' || st === 'reworking'
+}
+
+/** True when a card is in `drafting` (sub-session finished; Keeper is curating deliverables). */
+export function isAcceptanceDrafting(a: Pick<Acceptance, 'status' | 'turnState'>): boolean {
+  return a.status === 'pending' && acceptanceTurnStateOf(a) === 'drafting'
+}
+
+/** True when a card is actively in `reworking`. */
+export function isAcceptanceReworking(a: Pick<Acceptance, 'status' | 'turnState'>): boolean {
+  return a.status === 'pending' && acceptanceTurnStateOf(a) === 'reworking'
 }
 
 /** True when a waiting card passed the no-reply threshold and was re-activated once. */
@@ -811,6 +932,17 @@ export function parseAcceptance(raw: unknown): Acceptance | undefined {
   const userRepliedAt = num(raw.userRepliedAt)
   const staleNotifiedAt = num(raw.staleNotifiedAt)
   const readAt = num(raw.readAt)
+  const draftFallbackAt = num(raw.draftFallbackAt)
+  const userLockedAt = num(raw.userLockedAt)
+  const reworkStartedAt = num(raw.reworkStartedAt)
+  const reworkLastEventAt = num(raw.reworkLastEventAt)
+  const livenessState = livenessStateOf(raw.livenessState)
+  const livenessDetail = str(raw.livenessDetail)
+  const livenessCheckedAt = num(raw.livenessCheckedAt)
+  const taskState = str(raw.taskState) ?? str(raw.task_state)
+  const pausedByHuman = raw.pausedByHuman === true || raw.paused_by_human === true || taskState === 'paused_by_human'
+  const diffSnapshot = parseDiffSnapshot(raw.diffSnapshot)
+  const ticketIds = arr(raw.ticketIds).filter((x): x is string => typeof x === 'string' && x.trim() !== '')
   const criteria = arr(raw.criteria).filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((x) => x.trim())
   const docs = parseAcceptanceDocs(raw.docs)
   const files = parseAcceptanceFiles(raw.files)
@@ -829,8 +961,21 @@ export function parseAcceptance(raw: unknown): Acceptance | undefined {
     ...(userRepliedAt !== undefined ? { userRepliedAt } : {}),
     ...(staleNotifiedAt !== undefined ? { staleNotifiedAt } : {}),
     ...(readAt !== undefined ? { readAt } : {}),
+    ...(draftFallbackAt !== undefined ? { draftFallbackAt } : {}),
+    ...(userLockedAt !== undefined ? { userLockedAt } : {}),
+    ...(reworkStartedAt !== undefined ? { reworkStartedAt } : {}),
+    ...(reworkLastEventAt !== undefined ? { reworkLastEventAt } : {}),
+    ...(livenessState ? { livenessState } : {}),
+    ...(livenessDetail ? { livenessDetail } : {}),
+    ...(livenessCheckedAt !== undefined ? { livenessCheckedAt } : {}),
     ...(proposalId ? { proposalId } : {}),
     ...(str(raw.taskId) ? { taskId: str(raw.taskId) as string } : {}),
+    ...(taskState ? { taskState } : {}),
+    ...(pausedByHuman ? { pausedByHuman: true } : {}),
+    ...(str(raw.parentTaskId) ? { parentTaskId: str(raw.parentTaskId) as string } : {}),
+    ...(str(raw.parentTaskTitle) ? { parentTaskTitle: str(raw.parentTaskTitle) as string } : {}),
+    ...(str(raw.originSessionId) ? { originSessionId: str(raw.originSessionId) as string } : {}),
+    ...(ticketIds.length > 0 ? { ticketIds } : {}),
     ...(title ? { title } : {}),
     ...(context ? { context } : {}),
     ...(actionNeeded ? { actionNeeded } : {}),
@@ -840,6 +985,8 @@ export function parseAcceptance(raw: unknown): Acceptance | undefined {
     ...(typeof raw.sensitiveInput === 'boolean' ? { sensitiveInput: raw.sensitiveInput } : {}),
     ...(criteria.length > 0 ? { criteria } : {}),
     ...(summary ? { summary } : {}),
+    ...(str(raw.noDeliverablesReason) ? { noDeliverablesReason: str(raw.noDeliverablesReason) as string } : {}),
+    ...(diffSnapshot ? { diffSnapshot } : {}),
     ...(str(raw.projectId) ? { projectId: str(raw.projectId) as string } : {}),
     ...(str(raw.projectName) ? { projectName: str(raw.projectName) as string } : {}),
     ...(str(raw.projectSlug) ? { projectSlug: str(raw.projectSlug) as string } : {}),
@@ -919,7 +1066,50 @@ function parseConfirmationList(raw: unknown): SessionConfirmation[] {
   return list.flatMap((x) => parseConfirmation(x) ?? [])
 }
 
-/** `{candidates, proposals, acceptances, confirmations}` → typed lists (malformed rows dropped). */
+function parseInProgressTasks(raw: unknown): InboxInProgressTaskDto[] {
+  const out: InboxInProgressTaskDto[] = []
+  for (const item of arr(raw)) {
+    if (!isObj(item)) continue
+    const id = str(item.id)
+    const title = str(item.title) ?? id
+    const state = str(item.state) ?? 'running'
+    if (!id || !title) continue
+    const sessionIds = arr(item.sessionIds).filter((x): x is string => typeof x === 'string' && x.length > 0)
+    out.push({
+      id,
+      title,
+      state,
+      ...(str(item.parentTaskId) ? { parentTaskId: str(item.parentTaskId)! } : {}),
+      ...(str(item.projectId) ? { projectId: str(item.projectId)! } : {}),
+      ...(str(item.originSessionId) ? { originSessionId: str(item.originSessionId)! } : {}),
+      ...(str(item.ownerAgentId) ? { ownerAgentId: str(item.ownerAgentId)! } : {}),
+      ...(sessionIds.length > 0 ? { sessionIds } : {}),
+    })
+  }
+  return out
+}
+
+function parseWaitingHumanLease(raw: unknown): InboxWaitingLeaseDto[] {
+  const out: InboxWaitingLeaseDto[] = []
+  for (const item of arr(raw)) {
+    if (!isObj(item)) continue
+    const id = str(item.id)
+    const title = str(item.title) ?? str(item.message) ?? id
+    if (!id || !title) continue
+    out.push({
+      id,
+      title,
+      ...(str(item.sessionId ?? item.session_id) ? { sessionId: str(item.sessionId ?? item.session_id)! } : {}),
+      ...(str(item.projectId ?? item.project_id) ? { projectId: str(item.projectId ?? item.project_id)! } : {}),
+      ...(str(item.taskId ?? item.task_id) ? { taskId: str(item.taskId ?? item.task_id)! } : {}),
+      ...(str(item.actor) ? { actor: str(item.actor)! } : {}),
+      ...(num(item.createdAt ?? item.created_at) !== undefined ? { createdAt: num(item.createdAt ?? item.created_at)! } : {}),
+    })
+  }
+  return out
+}
+
+/** `{candidates, proposals, acceptances, confirmations, draftingAcceptances?, inProgressTasks?, waitingHumanLease?}` → typed lists (malformed rows dropped). */
 export function parseExtractionInbox(raw: unknown): ExtractionInboxData {
   if (!isObj(raw)) return { candidates: [], proposals: [], acceptances: [], confirmations: [] }
   return {
@@ -927,6 +1117,9 @@ export function parseExtractionInbox(raw: unknown): ExtractionInboxData {
     proposals: parseProposalList(raw.proposals),
     acceptances: parseAcceptanceList(raw.acceptances),
     confirmations: parseConfirmationList(raw.confirmations),
+    ...(raw.draftingAcceptances !== undefined ? { draftingAcceptances: parseAcceptanceList(raw.draftingAcceptances) } : {}),
+    ...(raw.inProgressTasks !== undefined ? { inProgressTasks: parseInProgressTasks(raw.inProgressTasks) } : {}),
+    ...(raw.waitingHumanLease !== undefined ? { waitingHumanLease: parseWaitingHumanLease(raw.waitingHumanLease) } : {}),
   }
 }
 
@@ -1339,10 +1532,123 @@ export async function decideAcceptance(id: string, body: AcceptanceDecisionBody)
   if (!isObj(raw)) return { ok: false }
   const acceptance = parseAcceptance(raw.acceptance)
   const completedTodos = parseCompletedTodos(raw.completedTodos)
+  if (raw.ok === true) {
+    clearAcceptanceAcrossSurfaces(acceptance ?? { id }, body.action, acceptance)
+  }
   return {
     ok: raw.ok === true,
     ...(acceptance ? { acceptance } : {}),
     ...(completedTodos.length > 0 ? { completedTodos } : {}),
+  }
+}
+
+/** Reopen a previously rejected/discarded acceptance card (v4 §A4). */
+export async function reopenAcceptance(id: string, body?: { note?: string }): Promise<{ ok: boolean; acceptance?: Acceptance }> {
+  const raw = await hubClient.post<unknown>(`/api/v1/acceptances/${seg(id)}/reopen`, body ?? {})
+  if (!isObj(raw)) return { ok: false }
+  const acceptance = parseAcceptance(raw.acceptance)
+  if (raw.ok === true) {
+    completedInboxStore.removeAcceptanceLocal(id)
+    if (acceptance) {
+      extractionStore.upsertAcceptanceLocal(acceptance)
+      resolvedAcceptanceStore.setLocal(acceptance)
+    } else {
+      resolvedAcceptanceStore.invalidate(id)
+    }
+    void extractionStore.load()
+    void completedInboxStore.load()
+  }
+  return { ok: raw.ok === true, ...(acceptance ? { acceptance } : {}) }
+}
+
+/** Retry a stalled / dispatch-errored acceptance rework (v4 §A4 two-level liveness). */
+export async function retryAcceptance(id: string, body?: { note?: string }): Promise<{ ok: boolean; acceptance?: Acceptance; wakeEnqueued?: boolean }> {
+  const raw = await hubClient.post<unknown>(`/api/v1/acceptances/${seg(id)}/retry`, body ?? {})
+  if (!isObj(raw)) return { ok: false }
+  const acceptance = parseAcceptance(raw.acceptance)
+  if (raw.ok === true && acceptance) {
+    extractionStore.upsertAcceptanceLocal(acceptance)
+    resolvedAcceptanceStore.setLocal(acceptance)
+  }
+  return {
+    ok: raw.ok === true,
+    ...(acceptance ? { acceptance } : {}),
+    ...(typeof raw.wakeEnqueued === 'boolean' ? { wakeEnqueued: raw.wakeEnqueued } : {}),
+  }
+}
+
+/** Fetch a single acceptance card by ID (including older decided cards outside the top-50 completed list). */
+export async function getAcceptance(id: string): Promise<Acceptance | null> {
+  const raw = await hubClient.get<unknown>(`/api/v1/acceptances/${seg(id)}`)
+  const obj = isObj(raw) ? raw : {}
+  return parseAcceptance(obj.acceptance ?? raw) ?? null
+}
+
+/** Save an independent snapshot copy of a workspace deliverable file into the Vault (v4 §D). */
+export async function syncAcceptanceFileToDoc(
+  id: string,
+  body: { fileIndex?: number; path?: string; deviceId?: string; targetPath?: string },
+): Promise<{ ok: boolean; docPath?: string; changesetId?: string }> {
+  const raw = await hubClient.post<unknown>(`/api/v1/acceptances/${seg(id)}/sync-doc`, body)
+  if (!isObj(raw)) return { ok: false }
+  return {
+    ok: raw.ok === true,
+    ...(str(raw.docPath) ? { docPath: str(raw.docPath)! } : {}),
+    ...(str(raw.changesetId) ? { changesetId: str(raw.changesetId)! } : {}),
+  }
+}
+
+/** List acceptances with optional drafting inclusion (for Chat inline status strip). */
+export async function listAcceptances(query: { includeDrafting?: boolean } = {}): Promise<Acceptance[]> {
+  const raw = await hubClient.get<unknown>('/api/v1/acceptances', query.includeDrafting ? { query: { includeDrafting: 'true' } } : undefined)
+  return parseAcceptanceList(raw)
+}
+
+/**
+ * Cross-surface 0ms red-dot clear: immediately removes or transitions the card in `extractionStore`
+ * and marks every matching `reminderReadStore` key read so Inbox badge, notification bell, Chat inline card,
+ * and Inspector AcceptanceTab stay instantaneously synchronized.
+ */
+export function clearAcceptanceAcrossSurfaces(
+  acceptance: Pick<Acceptance, 'id' | 'replies'>,
+  action: 'accept' | 'reject' | 'reply' | 'cancel',
+  updatedAcceptance?: Acceptance,
+): void {
+  const now = Date.now()
+  const existing =
+    extractionStore.getSnapshot().data.acceptances.find((a) => a.id === acceptance.id)
+    ?? (extractionStore.getSnapshot().data.draftingAcceptances ?? []).find((a) => a.id === acceptance.id)
+  const keys = new Set<string>([`ext:acc:${acceptance.id}`])
+  for (const rep of [...(existing?.replies ?? []), ...(acceptance.replies ?? []), ...(updatedAcceptance?.replies ?? [])]) {
+    if (rep.by === 'agent' && rep.id) keys.add(`ext:acc:${acceptance.id}:rep:${rep.id}`)
+  }
+  markReminderKeysRead([...keys])
+
+  if (action === 'accept' || action === 'reject' || action === 'cancel') {
+    const decidedStatus: AcceptanceStatus = action === 'accept' ? 'accepted' : 'rejected'
+    const decidedAcc: Acceptance = updatedAcceptance
+      ? { ...updatedAcceptance, status: updatedAcceptance.status === 'pending' ? decidedStatus : updatedAcceptance.status, decidedAt: updatedAcceptance.decidedAt ?? now }
+      : existing
+        ? { ...existing, status: decidedStatus, decidedAt: now, updatedAt: now }
+        : { id: acceptance.id, status: decidedStatus, createdAt: now, decidedAt: now, updatedAt: now }
+    extractionStore.removeAcceptanceLocal(acceptance.id)
+    completedInboxStore.upsertAcceptanceLocal(decidedAcc, decidedAcc.decidedAt ?? now)
+    resolvedAcceptanceStore.setLocal(decidedAcc)
+    void completedInboxStore.load()
+  } else if (updatedAcceptance) {
+    const nextAcc: Acceptance = { ...updatedAcceptance, readAt: Math.max(updatedAcceptance.readAt ?? 0, now) }
+    extractionStore.upsertAcceptanceLocal(nextAcc)
+    resolvedAcceptanceStore.setLocal(nextAcc)
+  } else if (existing) {
+    const nextAcc: Acceptance = {
+      ...existing,
+      turnState: 'reworking',
+      userRepliedAt: now,
+      reworkStartedAt: existing.reworkStartedAt ?? now,
+      readAt: Math.max(existing.readAt ?? 0, now),
+    }
+    extractionStore.upsertAcceptanceLocal(nextAcc)
+    resolvedAcceptanceStore.setLocal(nextAcc)
   }
 }
 
@@ -1416,7 +1722,15 @@ export async function retryWindow(id: string): Promise<boolean> {
 /** Fallback reconciler only: the hub pushes `inbox_changed` the moment a candidate / proposal / acceptance is created or decided. */
 export const EXTRACTION_POLL_MS = 30_000
 const PUSH_DEBOUNCE_MS = 150
-const EMPTY_INBOX = (): ExtractionInboxData => ({ candidates: [], proposals: [], acceptances: [], confirmations: [] })
+const EMPTY_INBOX = (): ExtractionInboxData => ({
+  candidates: [],
+  proposals: [],
+  acceptances: [],
+  confirmations: [],
+  draftingAcceptances: [],
+  inProgressTasks: [],
+  waitingHumanLease: [],
+})
 
 export interface LiveExtractionInbox {
   data: ExtractionInboxData
@@ -1477,6 +1791,27 @@ class ExtractionStore {
     this.set({ ...this.snap, data: { ...this.snap.data, acceptances: nextAcc } })
   }
 
+  /** Optimistically drop a decided/cancelled acceptance from memory so Inbox badges clear with 0 ms latency. */
+  removeAcceptanceLocal(id: string): void {
+    const nextAcc = this.snap.data.acceptances.filter((a) => a.id !== id)
+    const nextDraft = (this.snap.data.draftingAcceptances ?? []).filter((a) => a.id !== id)
+    if (nextAcc.length === this.snap.data.acceptances.length && nextDraft.length === (this.snap.data.draftingAcceptances ?? []).length) return
+    this.set({
+      ...this.snap,
+      data: { ...this.snap.data, acceptances: nextAcc, draftingAcceptances: nextDraft },
+    })
+  }
+
+  /** Optimistically upsert a pending acceptance card in memory (e.g. after rework reply or retry). */
+  upsertAcceptanceLocal(acceptance: Acceptance): void {
+    const cur = this.snap.data.acceptances
+    const idx = cur.findIndex((a) => a.id === acceptance.id)
+    const nextAcc = idx >= 0
+      ? cur.map((a, i) => (i === idx ? acceptance : a))
+      : [acceptance, ...cur]
+    this.set({ ...this.snap, data: { ...this.snap.data, acceptances: nextAcc } })
+  }
+
   /** Start (or re-key) the store for a hub. Returns the release function. */
   acquire(key: string): () => void {
     this.refs++
@@ -1534,8 +1869,18 @@ class ExtractionStore {
           proposals: reuseRows(prev.data.proposals, next.proposals) as Proposal[],
           acceptances: reuseRows(prev.data.acceptances, next.acceptances) as Acceptance[],
           confirmations: reuseRows(prev.data.confirmations ?? [], next.confirmations ?? []) as SessionConfirmation[],
+          draftingAcceptances: reuseRows(prev.data.draftingAcceptances ?? [], next.draftingAcceptances ?? []) as Acceptance[],
+          inProgressTasks: reuseRows(prev.data.inProgressTasks ?? [], next.inProgressTasks ?? []) as InboxInProgressTaskDto[],
+          waitingHumanLease: reuseRows(prev.data.waitingHumanLease ?? [], next.waitingHumanLease ?? []) as InboxWaitingLeaseDto[],
         }
-        const unchanged = data.candidates === prev.data.candidates && data.proposals === prev.data.proposals && data.acceptances === prev.data.acceptances && data.confirmations === (prev.data.confirmations ?? [])
+        const unchanged =
+          data.candidates === prev.data.candidates
+          && data.proposals === prev.data.proposals
+          && data.acceptances === prev.data.acceptances
+          && data.confirmations === (prev.data.confirmations ?? [])
+          && data.draftingAcceptances === (prev.data.draftingAcceptances ?? [])
+          && data.inProgressTasks === (prev.data.inProgressTasks ?? [])
+          && data.waitingHumanLease === (prev.data.waitingHumanLease ?? [])
         this.everLoaded = true; this.lastAt = Date.now()
         if (!unchanged || prev.loading || prev.error) this.set({ data: unchanged ? prev.data : data, loading: false, error: null })
       } catch (e) {
@@ -1598,6 +1943,24 @@ class CompletedInboxStore {
   getSnapshot = (): CompletedSnapshot => this.snap
   subscribe = (fn: () => void): (() => void) => { this.subs.add(fn); return () => { this.subs.delete(fn) } }
   private set(next: CompletedSnapshot): void { this.snap = next; for (const fn of [...this.subs]) fn() }
+
+  /** Optimistically record a decided acceptance with 0ms latency so Chat & Inbox Completed stay instantaneously synced. */
+  upsertAcceptanceLocal(acceptance: Acceptance, decidedAt = Date.now()): void {
+    const entry: CompletedInboxItem = { kind: 'acceptance', id: acceptance.id, decidedAt, acceptance }
+    const cur = this.snap.items
+    const idx = cur.findIndex((item) => item.kind === 'acceptance' && item.id === acceptance.id)
+    const nextItems = idx >= 0
+      ? cur.map((item, i) => (i === idx ? entry : item))
+      : [entry, ...cur]
+    this.set({ ...this.snap, items: nextItems })
+  }
+
+  /** Optimistically drop a reopened acceptance from the Completed archive with 0ms latency. */
+  removeAcceptanceLocal(id: string): void {
+    const nextItems = this.snap.items.filter((item) => !(item.kind === 'acceptance' && item.id === id))
+    if (nextItems.length === this.snap.items.length) return
+    this.set({ ...this.snap, items: nextItems })
+  }
 
   acquire(key: string): () => void {
     this.refs++
@@ -1686,4 +2049,127 @@ export function useCompletedInbox(): LiveCompletedInbox {
     error: live ? snap.error : null,
     refresh,
   }
+}
+
+/**
+ * Lazy on-demand cache for older historical acceptance cards referenced in Chat transcripts that
+ * have aged out of both the pending inbox (`extractionStore`) and the top-50 completed archive
+ * (`completedInboxStore`). Keeps status strictly aligned with server truth & SSE `inbox_changed`.
+ */
+class ResolvedAcceptanceStore {
+  private map = new Map<string, Acceptance | null>()
+  private readonly inflight = new Set<string>()
+  private readonly subs = new Set<() => void>()
+  private hubKey = ''
+  private offInbox: (() => void) | null = null
+  private ver = 0
+
+  getVersion = (): number => this.ver
+  subscribe = (fn: () => void): (() => void) => { this.subs.add(fn); return () => { this.subs.delete(fn) } }
+  private emit(): void { this.ver++; for (const fn of [...this.subs]) fn() }
+
+  ensureHub(key: string): void {
+    if (this.hubKey === key) return
+    this.hubKey = key
+    this.map.clear()
+    this.inflight.clear()
+    this.offInbox?.()
+    this.offInbox = null
+    if (key) {
+      const stream = clientStream()
+      this.offInbox = stream.subscribeInbox(() => {
+        if (this.map.size === 0) return
+        // Re-verify any previously looked-up historical cards when inbox changes on another surface/device.
+        const ids = [...this.map.keys()]
+        for (const id of ids) {
+          this.map.delete(id)
+          void this.fetch(key, id)
+        }
+      })
+    }
+    this.emit()
+  }
+
+  get(id: string): Acceptance | null | undefined {
+    return this.map.get(id)
+  }
+
+  setLocal(acceptance: Acceptance): void {
+    this.map.set(acceptance.id, acceptance)
+    this.emit()
+  }
+
+  invalidate(id: string): void {
+    if (!this.map.has(id)) return
+    this.map.delete(id)
+    this.emit()
+  }
+
+  fetch(key: string, id: string): Promise<void> {
+    if (!key || !id || this.map.has(id) || this.inflight.has(id)) return Promise.resolve()
+    this.inflight.add(id)
+    return getAcceptance(id)
+      .then((acc) => {
+        if (this.hubKey !== key) return
+        this.map.set(id, acc)
+        this.emit()
+      })
+      .catch((e) => {
+        if (this.hubKey !== key) return
+        if (isApiError(e) && e.code === 'E_NOT_FOUND') {
+          this.map.set(id, null)
+          this.emit()
+        }
+      })
+      .finally(() => {
+        this.inflight.delete(id)
+      })
+  }
+}
+
+const resolvedAcceptanceStore = new ResolvedAcceptanceStore()
+
+/**
+ * Look up an acceptance card across live pending (`extractionStore`), drafting, completed archive
+ * (`completedInboxStore`), and lazily via `GET /api/v1/acceptances/:id` for older historical rows.
+ * Guarantees 100% live bidirectional sync between Chat and Inbox.
+ */
+export function useResolvedAcceptance(
+  acceptanceId: string | undefined,
+  opts?: {
+    acceptances?: readonly Acceptance[]
+    draftingAcceptances?: readonly Acceptance[]
+    completedAcceptances?: readonly Acceptance[]
+    enabled?: boolean
+  },
+): Acceptance | null | undefined {
+  const hub = useHub()
+  const key = hub ? `${hub.url}\u0000${hub.token}` : ''
+  const live = opts?.enabled !== false && key !== ''
+  useSyncExternalStore(resolvedAcceptanceStore.subscribe, resolvedAcceptanceStore.getVersion)
+
+  const fromPending = acceptanceId
+    ? (opts?.acceptances?.find((a) => a.id === acceptanceId) ?? opts?.draftingAcceptances?.find((a) => a.id === acceptanceId))
+    : undefined
+  const fromCompleted = !fromPending && acceptanceId
+    ? opts?.completedAcceptances?.find((a) => a.id === acceptanceId)
+    : undefined
+  const cached = !fromPending && !fromCompleted && live && acceptanceId
+    ? resolvedAcceptanceStore.get(acceptanceId)
+    : undefined
+
+  useEffect(() => {
+    if (!live) return
+    resolvedAcceptanceStore.ensureHub(key)
+    if (acceptanceId && !fromPending && !fromCompleted && resolvedAcceptanceStore.get(acceptanceId) === undefined) {
+      void resolvedAcceptanceStore.fetch(key, acceptanceId)
+    }
+  }, [live, key, acceptanceId, fromPending, fromCompleted])
+
+  return fromPending ?? fromCompleted ?? cached
+}
+
+/** Test-only / helper getter to inspect completed inbox items synchronously in unit tests. */
+export function getCompletedInboxSnapshotForTest(): readonly CompletedInboxItem[] {
+  return completedInboxStore.getSnapshot().items
 }

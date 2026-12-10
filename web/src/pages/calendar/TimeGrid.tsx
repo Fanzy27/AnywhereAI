@@ -170,7 +170,7 @@ export function TimeGrid({ days, items, conflicts, selectedId, onlyPending, phon
               </>
             )
             return onDayClick
-              ? <button key={+d} className="calendar-dayhead" onClick={() => onDayClick(d)} aria-label={t('calendar.openDay', { d: d.toLocaleDateString(loc, { month: 'long', day: 'numeric', weekday: 'long' }) })}>{inner}</button>
+              ? <button key={+d} className="calendar-dayhead" onClick={() => onDayClick(d)} aria-label={t('calendar.openDayEvents', { d: d.toLocaleDateString(loc, { month: 'long', day: 'numeric', weekday: 'long' }) })}>{inner}</button>
               : <div key={+d} className="calendar-dayhead">{inner}</div>
           })}
         </div>

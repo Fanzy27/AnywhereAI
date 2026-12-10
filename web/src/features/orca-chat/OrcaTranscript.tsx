@@ -14,6 +14,7 @@ import {
   Fragment,
   memo,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -52,6 +53,7 @@ import { cx } from '../../ui'
 import { answerLabel } from '../chat/questionPresentation'
 import { docPathFromHref, extractAcceptanceIdFromText, friendlyNoticeKey, sessionIdFromHref, workerSessionFromHref } from '../chat/wikilinks'
 import { openWorkerDrawer } from '../../lib/api/reports'
+import { openDocQuickPreview } from '../docs/docQuickPreview'
 import { createChatFileMentions, resolveChatFilePath } from '../chat/fileLinks'
 import { OptimisticBubble, PendingWorkHeader, type PendingSend } from '../chat/OptimisticSend'
 import {
@@ -68,7 +70,17 @@ import { ProcessGroup, SubagentNames, UnknownRow, botStepHeadline, type ProcNode
 import { AssistantMsg, ChatTimeDivider, HubRow, TurnHeader, UserMsg, goalText } from './OrcaMessageRow'
 import { OrcaJumpToLatest } from './OrcaJumpToLatest'
 import { OrcaMessageRail, type RailTurnItem } from './OrcaMessageRail'
+import {
+  createUnreadReplyTrackerState,
+  stepUnreadReplies,
+  type UnreadReplyTrackerState,
+} from './unreadReplies'
 import { ProjectTranscriptContext, type ProjectTranscriptEnv } from './projectReceipts'
+import {
+  ChatTurnAcceptanceList,
+  collectTurnAcceptances,
+  type TurnAcceptanceAttachment,
+} from './ChatInlineAcceptanceCard'
 
 type Block = { k: 'node'; n: TNode; key: string } | { k: 'proc'; nodes: ProcNode[]; key: string }
 
@@ -185,6 +197,80 @@ function turnOfBlock(b: Block): number | undefined {
   const list = b.k === 'proc' ? b.nodes : [b.n]
   const n = list.find((x) => 'turn' in x && typeof x.turn === 'number')
   return n !== undefined && 'turn' in n ? n.turn : undefined
+}
+
+/**
+ * Guard against inverted turn-opening races where a Bot turn's initial process block(s) (e.g. `thought`/`tool`
+ * emitted before `user_message` lands) appear immediately above the `user` / dispatch prompt that opened
+ * that turn. Lifts `user` above contiguous leading `proc` block(s) of turn `T` only when turn `T` has no
+ * visible prompt or assistant output of its own before `user`, is not a `task_notification`, had not ended
+ * before `user.at`, and either continues turn `T` after `user` or is an open/concurrent unprompted turn
+ * preceding a Chief / Project Bot dispatch.
+ */
+export function normalizeDispatchBlocks(raw: Block[], turns: FoldedTranscript['turns']): Block[] {
+  if (raw.length < 2) return raw
+  const out = raw.slice()
+  let changed = false
+
+  for (let i = 1; i < out.length; i++) {
+    const cur = out[i]!
+    if (cur.k !== 'node' || cur.n.k !== 'user') continue
+    const u = cur.n
+    const prev = out[i - 1]!
+    if (prev.k !== 'proc') continue
+    const tNo = turnOfBlock(prev)
+    if (tNo === undefined) continue
+
+    let s = i - 1
+    while (s > 0) {
+      const cand = out[s - 1]!
+      if (cand.k === 'proc' && turnOfBlock(cand) === tNo) {
+        s--
+      } else {
+        break
+      }
+    }
+
+    if (s > 0) {
+      const before = out[s - 1]!
+      if (before.k === 'node' && (before.n.k === 'user' || before.n.k === 'hub')) continue
+      if (turnOfBlock(before) === tNo) continue
+    }
+
+    const meta = turns[tNo]
+    if (meta?.trigger === 'task_notification') continue
+    if (meta?.endedAt !== undefined && validAt(u.at) !== undefined && meta.endedAt < u.at) continue
+
+    const next = i + 1 < out.length ? out[i + 1] : undefined
+    const continuesSameTurn = next !== undefined && turnOfBlock(next) === tNo
+    const isDispatch = u.from === 'chief' || u.from === 'project_bot'
+    const isOpenOrNearStart = meta === undefined
+      || meta.endedAt === undefined
+      || (validAt(u.at) !== undefined && validAt(meta.startedAt) !== undefined && Math.abs(u.at - meta.startedAt) <= 120_000)
+
+    if (!continuesSameTurn && !(isDispatch && isOpenOrNearStart)) continue
+
+    out.splice(i, 1)
+    out.splice(s, 0, cur)
+    changed = true
+  }
+
+  if (!changed) return raw
+
+  const merged: Block[] = []
+  for (const b of out) {
+    const last = merged[merged.length - 1]
+    if (b.k === 'proc' && last?.k === 'proc') {
+      const lastTurn = turnOfBlock(last)
+      const bTurn = turnOfBlock(b)
+      if (lastTurn === undefined || bTurn === undefined || lastTurn === bTurn) {
+        merged[merged.length - 1] = { k: 'proc', nodes: [...last.nodes, ...b.nodes], key: last.key }
+        continue
+      }
+    }
+    merged.push(b)
+  }
+  return merged
 }
 
 interface AnchorItem {
@@ -334,6 +420,33 @@ function TurnClosureFooter({ closure }: { closure: TurnClosureInfo }) {
   )
 }
 
+function TurnAcceptanceSlot({
+  attachments,
+  onOpenWorkSession,
+  onOpenAcceptance,
+}: {
+  attachments: readonly TurnAcceptanceAttachment[] | undefined
+  onOpenWorkSession?: (sessionId: string) => void
+  onOpenAcceptance?: (acceptanceId?: string) => void
+}) {
+  const env = useContext(ProjectTranscriptContext)
+  if (!attachments || attachments.length === 0) return null
+  return (
+    <ChatTurnAcceptanceList
+      attachments={attachments}
+      acceptances={env?.acceptances}
+      draftingAcceptances={env?.draftingAcceptances}
+      completedAcceptances={env?.completedAcceptances}
+      inboxLoading={env?.inboxLoading}
+      onChanged={env?.onAcceptancesChanged}
+      onRequestRework={env?.onRequestReworkAcceptance}
+      onExpandDetail={onOpenAcceptance ?? env?.onOpenAcceptance}
+      onOpenSession={onOpenWorkSession ?? (env?.go ? (sid) => env.go!('chat', sid) : undefined)}
+      onOpenDoc={env?.onOpenDoc ?? ((docPath) => openDocQuickPreview({ path: docPath }))}
+    />
+  )
+}
+
 interface RenderBlockProps {
   b: Block
   groupIndex: number
@@ -341,6 +454,7 @@ interface RenderBlockProps {
   headerTurn: number | undefined
   turnMeta: FoldedTranscript['turns'][number] | undefined
   closure: TurnClosureInfo | undefined
+  turnAcceptances?: readonly TurnAcceptanceAttachment[]
   foldable: boolean
   collapsed: boolean
   tailId: string | undefined
@@ -369,12 +483,19 @@ interface RenderBlockProps {
 
 const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
   const t = useT()
-  const { b, headerTurn, turnMeta, closure, foldable, collapsed, tailId, keepBodyWhenCollapsed, flatBotTimeline, chiefSession, running, canResult, onResult, onForkMessage, onReplyMessage, onToggleTurn, onOpenFile, cwd, knownPaths, fileMentions, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl, onOpenWorkSession, onOpenAcceptance, sessions, go } = p
+  const { b, headerTurn, turnMeta, closure, turnAcceptances, foldable, collapsed, tailId, keepBodyWhenCollapsed, flatBotTimeline, chiefSession, running, canResult, onResult, onForkMessage, onReplyMessage, onToggleTurn, onOpenFile, cwd, knownPaths, fileMentions, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl, onOpenWorkSession, onOpenAcceptance, sessions, go } = p
 
   const header = headerTurn !== undefined && turnMeta !== undefined ? (
     <TurnHeader turn={headerTurn} meta={turnMeta} foldable={foldable} open={!collapsed} onToggle={() => onToggleTurn(headerTurn)} />
   ) : null
   const footer = closure !== undefined ? <TurnClosureFooter closure={closure} /> : null
+  const acceptanceEl = turnAcceptances && turnAcceptances.length > 0 ? (
+    <TurnAcceptanceSlot
+      attachments={turnAcceptances}
+      onOpenWorkSession={onOpenWorkSession}
+      onOpenAcceptance={onOpenAcceptance}
+    />
+  ) : null
 
   if (b.k === 'proc') {
     return (
@@ -395,6 +516,7 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
           />
         )}
         {footer}
+        {acceptanceEl}
       </div>
     )
   }
@@ -438,6 +560,7 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
             />
           )}
           {footer}
+          {acceptanceEl}
         </div>
       )
     }
@@ -514,10 +637,29 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
         || n.code === 'acceptance_updated'
         || (n.text && /acceptance_(?:created|updated)/i.test(n.text)),
       )
+      const handoffDocMatch = /\[\[(bots\/[^\]\s]+\/handoffs\/[^\]\s]+)\]\]/.exec(n.text ?? '')
+      const handoffDocPath = handoffDocMatch?.[1]
+      const displayLabel = handoffDocPath
+        ? label
+            .replace(/[；;，,\s]*交接文档[：:]\s*\[\[bots\/[^\]\s]+\/handoffs\/[^\]\s]+\]\]/g, '')
+            .replace(/\[\[bots\/[^\]\s]+\/handoffs\/[^\]\s]+\]\]/g, '')
+            .trim()
+        : label
       return (
         <div className={cx('cx-notice', n.tone === 'error' && !friendly && 'is-error')} data-orca-key={b.key} data-orca-gidx={p.groupIndex}>
           <AlertCircle size={14} aria-hidden />
-          <span>{label}</span>
+          <span>{displayLabel}</span>
+          {handoffDocPath && (
+            <button
+              type="button"
+              className="orca-inline-pill"
+              data-testid="transcript-open-handoff-doc"
+              data-doc-path={handoffDocPath}
+              onClick={() => openDocQuickPreview({ path: handoffDocPath })}
+            >
+              <span>{t('settings.botExec.handoff.openDoc')}</span>
+            </button>
+          )}
           {isAccNotice && onOpenAcceptance && (
             <button
               type="button"
@@ -548,6 +690,7 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
   && a.closure?.reason === b.closure?.reason
   && a.closure?.toolCount === b.closure?.toolCount
   && a.closure?.durationSec === b.closure?.durationSec
+  && a.turnAcceptances === b.turnAcceptances
   && a.foldable === b.foldable
   && a.collapsed === b.collapsed
   && a.tailId === b.tailId
@@ -656,9 +799,10 @@ export const OrcaTranscript = memo(function OrcaTranscript({
 
   const [collapsedTurns, setCollapsedTurns] = useState<Set<string>>(() => new Set())
   const [expandedTurns, setExpandedTurns] = useState<Set<string>>(() => new Set())
-  const prevCount = useRef(nodes.length)
-  const prevFirstId = useRef<string | undefined>(nodes[0]?.id)
-  const prevLastId = useRef<string | undefined>(nodes[nodes.length - 1]?.id)
+  const unreadTracker = useRef<UnreadReplyTrackerState | null>(null)
+  if (unreadTracker.current === null) {
+    unreadTracker.current = createUnreadReplyTrackerState(nodes, turns, running)
+  }
   const prevHeadKeys = useRef<string[]>([])
   const prevGroupCount = useRef(0)
   const prevLastGroupKey = useRef<string | null>(null)
@@ -736,9 +880,10 @@ export const OrcaTranscript = memo(function OrcaTranscript({
         raw.push({ k: 'node', n, key: n.k + ':' + n.id })
       }
     }
+    const normalized = normalizeDispatchBlocks(raw, turns)
     const prev = prevBlockCache.current
     const nextCache = new Map<string, Block>()
-    const stable = raw.map((b) => {
+    const stable = normalized.map((b) => {
       const old = prev.get(b.key)
       if (old) {
         if (b.k === 'node' && old.k === 'node' && old.n === b.n) { nextCache.set(b.key, old); return old }
@@ -749,7 +894,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     })
     prevBlockCache.current = nextCache
     return stable
-  }, [nodes])
+  }, [nodes, turns])
 
   const tails = useMemo(() => finalAnswerIds(nodes, turns), [nodes, turns])
   const liveTails = useMemo(() => {
@@ -774,6 +919,35 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     return out
   }, [nodes, turns])
   const silentTurns = useMemo(() => silentTurnNumbers(nodes, turns), [nodes, turns])
+  const turnAcceptances = useMemo(() => collectTurnAcceptances(nodes), [nodes])
+  const blockTurnAcceptances = useMemo(() => {
+    const map = new Map<Block, TurnAcceptanceAttachment[]>()
+    if (chiefSession || turnAcceptances.size === 0) return map
+    // For non-bot sessions, attach a finished turn's acceptance pill(s) to its final assistant reply block
+    // (falling back to the turn's last block if no trailing assistant reply exists).
+    const anchorByTurn = new Map<number, Block>()
+    for (const b of blocks) {
+      const tNo = turnOfBlock(b)
+      if (tNo === undefined || !turnAcceptances.has(tNo)) continue
+      const meta = turns[tNo]
+      if (meta !== undefined && meta.endedAt === undefined) continue
+      if (b.k === 'node' && b.n.k === 'assistant' && tails.get(tNo) === b.n.id) {
+        anchorByTurn.set(tNo, b)
+      } else if (!anchorByTurn.has(tNo) || (b.k === 'node' && b.n.k === 'assistant')) {
+        anchorByTurn.set(tNo, b)
+      } else {
+        const cur = anchorByTurn.get(tNo)!
+        if (!(cur.k === 'node' && cur.n.k === 'assistant' && tails.get(tNo) === cur.n.id)) {
+          anchorByTurn.set(tNo, b)
+        }
+      }
+    }
+    for (const [tNo, block] of anchorByTurn) {
+      const list = turnAcceptances.get(tNo)
+      if (list && list.length > 0) map.set(block, list)
+    }
+    return map
+  }, [blocks, chiefSession, turnAcceptances, turns, tails])
   const processTurns = useMemo(() => {
     const set = new Set<number>()
     for (const n of nodes) if (isProcessNode(n) && 'turn' in n) set.add(n.turn)
@@ -847,6 +1021,10 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     const map = new Map<Block, number>()
     const seen = new Set<number>()
     for (const b of blocks) {
+      if (b.k === 'node' && (b.n.k === 'user' || b.n.k === 'hub')) {
+        seen.clear()
+        continue
+      }
       const list = b.k === 'proc' ? b.nodes : [b.n]
       for (const node of list) {
         if (node.k === 'hub' || !('turn' in node) || seen.has(node.turn)) continue
@@ -887,7 +1065,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     if (!chiefSession) {
       const out: Block[][] = []
       for (const b of blocks) {
-        if (!headers.has(b) && !turnClosures.has(b)) {
+        if (!headers.has(b) && !turnClosures.has(b) && !blockTurnAcceptances.has(b)) {
           if (b.k === 'proc') {
             const tNo = turnOfBlock(b)
             if (tNo !== undefined && isTurnCollapsed(tNo)) continue
@@ -928,7 +1106,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       }
     }
     return out
-  }, [blocks, chiefSession, turns, headers, turnClosures, isTurnCollapsed, tails, liveTails])
+  }, [blocks, chiefSession, turns, headers, turnClosures, blockTurnAcceptances, isTurnCollapsed, tails, liveTails])
 
   const pendingHeaderGroupIndex = useMemo(() => {
     if (!showPendingHeader || pendingTurn === undefined) return -1
@@ -1281,7 +1459,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     prevDistRef.current = dist
     const showJump = shouldShowJumpToLatest(stick.current, geo)
     setAway(showJump)
-    if (stick.current) setFresh(0)
+    if (stick.current || !showJump) setFresh(0)
     if (!loadingHistory && el.scrollTop > 48) topLoadArmed.current = true
     remember()
 
@@ -1549,22 +1727,24 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     return () => ro.disconnect()
   }, [progMarks, remember])
 
-  // Track unread tail appends (never count prepended history as unread, and only auto-scroll on a NEW user message!)
+  // Track newly completed unread agent replies at the tail (never count raw mid-turn events, streaming deltas,
+  // silent `[NO_REPLY]` turns, or prepended history; only auto-scroll on a NEW user message from `'you'`).
   useEffect(() => {
-    const firstId = nodes[0]?.id
-    const last = nodes[nodes.length - 1]
-    const lastId = last?.id
-    const prepended = firstId !== prevFirstId.current
-      || (nodes.length > prevCount.current && prevLastId.current !== undefined && lastId === prevLastId.current)
-    const newTailUser = last?.k === 'user' && last.from === 'you' && lastId !== prevLastId.current
-    if (!prepended && nodes.length > prevCount.current && !stick.current) {
-      setFresh((f) => f + nodes.length - prevCount.current)
+    const sc = scroller.current
+    const awayFromBottom = sc ? shouldShowJumpToLatest(stick.current, geometryOf(sc)) : !stick.current
+    const res = stepUnreadReplies(unreadTracker.current!, {
+      nodes,
+      turns,
+      running,
+      following: !awayFromBottom,
+    })
+    unreadTracker.current = res.next
+    if (res.delta > 0) {
+      setFresh((f) => f + res.delta)
+      setAway(true)
     }
-    prevCount.current = nodes.length
-    prevFirstId.current = firstId
-    prevLastId.current = lastId
-    if (newTailUser) toBottom()
-  }, [nodes, toBottom])
+    if (res.newTailUser) toBottom()
+  }, [nodes, turns, running, toBottom])
 
   useEffect(() => { if (pendingSend) toBottom() }, [pendingSend?.at, toBottom]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -1662,6 +1842,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
         headerTurn={hTurn}
         turnMeta={metaTurn !== undefined ? turns[metaTurn] : undefined}
         closure={opts?.suppressClosure ? undefined : turnClosures.get(b)}
+        turnAcceptances={opts?.suppressClosure ? undefined : blockTurnAcceptances.get(b)}
         foldable={hTurn !== undefined ? processTurns.has(hTurn) : false}
         collapsed={opts?.forceExpanded ? false : (bTurn >= 0 ? isTurnCollapsed(bTurn) : false)}
         tailId={opts?.answerTailId ?? (b.k === 'node' && b.n.k === 'assistant' ? tails.get(b.n.turn) : undefined)}
@@ -1750,10 +1931,11 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     }
     const streamingReply = isRunningTurn && liveTails.has(turn)
 
+    const turnAtts = !isRunningTurn ? (turnAcceptances.get(turn) ?? []) : []
     const hasHeader = hTurn !== undefined && turnMeta !== undefined
     const showDrawerBody = !collapsed && drawerBlocks.length > 0
     const hasDrawer = hasHeader || showDrawerBody
-    const hasBody = bodyBlocks.length > 0 || drawerClosures.length > 0
+    const hasBody = bodyBlocks.length > 0 || drawerClosures.length > 0 || turnAtts.length > 0
 
     if (!hasDrawer && !hasBody) {
       return (
@@ -1822,6 +2004,13 @@ export const OrcaTranscript = memo(function OrcaTranscript({
               }),
             )}
             {drawerClosures.map((c, idx) => <TurnClosureFooter key={`cl:${turn}:${idx}`} closure={c} />)}
+            {turnAtts.length > 0 && (
+              <TurnAcceptanceSlot
+                attachments={turnAtts}
+                onOpenWorkSession={stableOpenWorkSession}
+                onOpenAcceptance={stableOpenAcceptance}
+              />
+            )}
           </div>
         )}
       </div>
@@ -2001,7 +2190,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     const docPath = docPathFromHref(href)
     if (docPath !== undefined) {
       e.preventDefault()
-      go('docs', docPath)
+      openDocQuickPreview({ path: docPath })
     }
   }, [go])
 

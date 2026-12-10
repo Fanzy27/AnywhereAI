@@ -1,25 +1,27 @@
 /**
  * Streamlined Bot & Project Info / Memory panel for the Right Sidebar (Inspector).
  *
- * Strictly minimal, zero overlap, zero duplicated dropdowns, zero middle-dot chains:
- *   - Compact identity row with inline pending-acceptance pill and clear "Configure" action.
- *   - Clickable borderless runtime chip strip (Device, Engine, Model, Effort) -> opens Bot Config.
- *   - Flat borderless Memory reader that hides boilerplate template headers/placeholders so real memories sit at the top.
+ * Strictly minimal, zero overlap, zero duplicated device/directory blocks, zero misleading "New session":
+ *   - Compact identity row with inline pending-acceptance pill, compact Project Settings gear (for Keepers), and "Configure".
+ *   - Clickable borderless runtime chip strip (Device + online dot, Engine, Model, Effort) -> opens Bot Config.
+ *   - Grouped expandable single-row entries (Project Note when Keeper, Bot Memory, Global Memory, Profile) with bespoke duotone glyphs.
  */
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { ChevronRight, ExternalLink, FileText, Folder, Layers, Plus, Settings2 } from 'lucide-react'
+import { ArrowUpRight, ChevronRight, Settings } from 'lucide-react'
 import { botMemoryPath, botProfilePath } from '../../../../packages/docs/src/botOrg'
 import type { Agent, ProjectView } from '../../data/types'
 import type { PageProps } from '../../App'
 import { hubClient, useLiveMode } from '../../lib/api'
 import { effortOf, effortsOf, type AgentCatalog } from '../../lib/api/catalog'
 import { wireAgentId } from '../../lib/api/mappers'
+import { basenameOfPath } from '../../lib/api/projects'
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
 import { BotAvatar, BrandIcon, Dot, cx } from '../../ui'
-import { cleanBotDutyText, formatEffortLabel } from '../chat/botUi'
+import { formatEffortLabel } from '../chat/botUi'
 import { executorEngineDisplayName } from '../../lib/api/botExecutors'
 import type { BotSettingsTab } from '../bots/BotSettingsModal'
+import { openDocQuickPreview } from '../docs/docQuickPreview'
 import { Markdown } from '../../pages/docs/markdown'
 
 export interface BotModelConfigContext {
@@ -41,17 +43,28 @@ export interface BotInfoContext {
   agent: Agent
   isChief: boolean
   project?: ProjectView
-  projectSessionsCount?: number
   pendingAcceptancesCount?: number
   modelConfig?: BotModelConfigContext
   onOpenAcceptance?: () => void
-  onOpenProjectSessions?: (project: ProjectView) => void
-  onNewProjectSession?: (project: ProjectView) => void
   onOpenProjectSettings?: (project: ProjectView) => void
   onEditBot?: (tab?: BotSettingsTab) => void
 }
 
-type DocTab = 'memory' | 'global' | 'profile'
+type DocTab = 'note' | 'memory' | 'global' | 'profile'
+
+interface DocCacheEntry {
+  raw: string
+  body: string
+  loaded: boolean
+  missing: boolean
+}
+
+const EMPTY_DOC_CACHE: Record<DocTab, DocCacheEntry> = {
+  note: { raw: '', body: '', loaded: false, missing: false },
+  memory: { raw: '', body: '', loaded: false, missing: false },
+  global: { raw: '', body: '', loaded: false, missing: false },
+  profile: { raw: '', body: '', loaded: false, missing: false },
+}
 
 function stripFrontmatter(raw: string): string {
   const s = raw.replace(/^\uFEFF/, '')
@@ -60,18 +73,15 @@ function stripFrontmatter(raw: string): string {
   return (m ? s.slice(m[0].length) : s).trim()
 }
 
-function extractFrontmatterSummary(raw: string): string {
-  const s = raw.replace(/^\uFEFF/, '')
-  if (!s.startsWith('---')) return ''
-  const m = s.match(/^---\r?\n([\s\S]*?)\r?\n---/)
-  if (!m) return ''
-  const line = m[1]!.match(/^summary\s*:\s*(.+)$/m)
-  if (!line) return ''
-  return line[1]!.trim().replace(/^["']|["']$/g, '').trim()
-}
-
-const TEMPLATE_PLACEHOLDER_BULLET_RE = /^\s*[-*]\s*[（(](?:记录|填写|此处|如：|待补充|暂无|Record|Write|Add|Note|e\.g\.|TBD|TODO|placeholder)[^）)]*[）)]\s*$/i
+const TEMPLATE_PLACEHOLDER_ROLE_RE = /(?:请由本\s*Bot\s*根据实际职责持续完善|update this nameplate as responsibilities evolve)/i
+const TEMPLATE_PLACEHOLDER_BULLET_RE = /^\s*[-*]\s*[（(](?:记录|填写|此处|如：|待补充|暂无|请本\s*Bot|Record|Write|Add|Note|Update with|e\.g\.|TBD|TODO|placeholder)[^）)]*[）)]\s*$/i
 const SYSTEM_GUIDE_BLOCKQUOTE_RE = /^(?:本文件是|This file is |全局共性|Shared global|用于记录)/i
+
+/** True when a role/summary string is still an untouched default template placeholder. */
+export function isTemplatePlaceholderRole(text: string | null | undefined): boolean {
+  const s = (text ?? '').trim()
+  return Boolean(s && TEMPLATE_PLACEHOLDER_ROLE_RE.test(s))
+}
 
 /**
  * Strips leading generated title (`# Name · 长期记忆`), system boilerplate guide blockquotes,
@@ -99,7 +109,7 @@ export function cleanMemoryMarkdown(raw: string): string {
       q++
     }
     const joined = quoteLines.join(' ').trim()
-    if (SYSTEM_GUIDE_BLOCKQUOTE_RE.test(joined) || /长期记忆|专属长期记忆|long-term memory/i.test(joined)) {
+    if (SYSTEM_GUIDE_BLOCKQUOTE_RE.test(joined) || /长期记忆|专属长期记忆|long-term memory|名牌|nameplate/i.test(joined)) {
       idx = q
       while (idx < lines.length && !lines[idx]!.trim()) idx++
     } else {
@@ -128,10 +138,91 @@ export function cleanMemoryMarkdown(raw: string): string {
   return out.join('\n').trim()
 }
 
-function shortRoot(raw?: string | null): string {
-  const s = (raw ?? '').trim()
-  if (!s) return ''
-  return s.replace(/^\/(?:Users|home)\/[^/]+/, '~').replace(/^[A-Za-z]:\\Users\\[^\\]+/, '~')
+function countMemoryEntries(cleaned: string): number {
+  if (!cleaned) return 0
+  return cleaned
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => Boolean(line) && !/^#{1,6}\s+/.test(line) && !/^[-*_]{3,}$/.test(line))
+    .length
+}
+
+/** Bespoke 24×24 outline + single Morandi accent dot glyphs echoing AnywhereAI's Quiet Cat visual language. */
+function BotDocGlyph({ kind }: { kind: DocTab }) {
+  if (kind === 'note') {
+    return (
+      <svg className="aa-botinfo-doc-glyph" width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden>
+        <path
+          d="M14.5 3.5H7.2a1.7 1.7 0 0 0-1.7 1.7v13.6a1.7 1.7 0 0 0 1.7 1.7h9.6a1.7 1.7 0 0 0 1.7-1.7V7.8l-4-4.3Z"
+          fill="currentColor"
+          fillOpacity={0.07}
+          stroke="currentColor"
+          strokeWidth={1.65}
+          strokeLinejoin="round"
+        />
+        <path d="M14.2 3.5v4.3h4.3" stroke="currentColor" strokeWidth={1.6} strokeLinejoin="round" />
+        <circle cx="9.6" cy="11.8" r="1.8" fill="var(--ok)" />
+        <path d="M12.8 11.8h2.6M9.2 15.4h6.2" stroke="currentColor" strokeWidth={1.55} strokeLinecap="round" strokeOpacity={0.72} />
+      </svg>
+    )
+  }
+  if (kind === 'memory') {
+    return (
+      <svg className="aa-botinfo-doc-glyph" width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden>
+        <path
+          d="M6.5 4.8C6.5 3.8 7.3 3 8.3 3h7.4c1 0 1.8.8 1.8 1.8v14.8c0 .7-.78 1.12-1.36.73L12 17.5l-4.14 2.83c-.58.39-1.36-.03-1.36-.73V4.8Z"
+          fill="currentColor"
+          fillOpacity={0.08}
+          stroke="currentColor"
+          strokeWidth={1.65}
+          strokeLinejoin="round"
+        />
+        <circle cx="12" cy="9.5" r="2.2" fill="var(--terra)" />
+      </svg>
+    )
+  }
+  if (kind === 'global') {
+    return (
+      <svg className="aa-botinfo-doc-glyph" width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden>
+        <path
+          d="M11.2 4.1a1.6 1.6 0 0 1 1.6 0l6.6 3.6a.75.75 0 0 1 0 1.32l-6.6 3.6a1.6 1.6 0 0 1-1.6 0l-6.6-3.6a.75.75 0 0 1 0-1.32l6.6-3.6Z"
+          fill="var(--info)"
+          fillOpacity={0.34}
+          stroke="currentColor"
+          strokeWidth={1.6}
+          strokeLinejoin="round"
+        />
+        <path
+          d="M4.5 12.6l6.7 3.65a1.6 1.6 0 0 0 1.6 0l6.7-3.65"
+          stroke="currentColor"
+          strokeWidth={1.6}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          strokeOpacity={0.72}
+        />
+        <path
+          d="M4.5 16.4l6.7 3.65a1.6 1.6 0 0 0 1.6 0l6.7-3.65"
+          stroke="currentColor"
+          strokeWidth={1.6}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          strokeOpacity={0.4}
+        />
+      </svg>
+    )
+  }
+  return (
+    <svg className="aa-botinfo-doc-glyph" width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden>
+      <path d="M9.6 6.2V4.8a1.2 1.2 0 0 1 1.2-1.2h2.4a1.2 1.2 0 0 1 1.2 1.2v1.4" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" />
+      <rect x="3.5" y="6.2" width="17" height="13.2" rx="3.2" fill="currentColor" fillOpacity={0.08} stroke="currentColor" strokeWidth={1.65} />
+      <circle cx="8.5" cy="12.8" r="2.2" fill="var(--agent)" />
+      <path d="M13 11.2h4.2M13 14.5h2.8" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeOpacity={0.8} />
+    </svg>
+  )
+}
+
+function normalizeDocPath(raw?: string | null): string {
+  return (raw ?? '').trim().replace(/^\/+/, '').replace(/\.md$/i, '')
 }
 
 function encodeDocPath(path: string): string {
@@ -152,12 +243,9 @@ export function BotInfoTab({
     agent,
     isChief,
     project,
-    projectSessionsCount = 0,
     pendingAcceptancesCount = 0,
     modelConfig,
     onOpenAcceptance,
-    onOpenProjectSessions,
-    onNewProjectSession,
     onOpenProjectSettings,
     onEditBot,
   } = ctx
@@ -169,65 +257,52 @@ export function BotInfoTab({
     return agent.id.includes(':') ? agent.id.slice(agent.id.indexOf(':') + 1) : agent.id
   }, [isChief, agent.kind, agent.deviceId, agent.id, project?.botAgentId])
 
+  const projectNotePath = useMemo(() => normalizeDocPath(project?.docPath), [project?.docPath])
+  const projectNoteMeta = useMemo(() => (project?.docPath ? basenameOfPath(project.docPath) : ''), [project?.docPath])
   const memoryPath = useMemo(() => botMemoryPath(wireId), [wireId])
   const profilePath = useMemo(() => (isChief ? null : botProfilePath(wireId)), [isChief, wireId])
   const globalMemoryPath = 'memory'
 
-  const [docTab, setDocTab] = useState<DocTab>('memory')
-  const activeDocPath = docTab === 'memory'
-    ? memoryPath
-    : docTab === 'global'
-      ? globalMemoryPath
-      : (profilePath ?? memoryPath)
+  const [openDocId, setOpenDocId] = useState<DocTab | null>(null)
+  const [docsState, setDocsState] = useState<Record<DocTab, DocCacheEntry>>(EMPTY_DOC_CACHE)
 
   useEffect(() => {
-    if (docTab === 'profile' && !profilePath) setDocTab('memory')
-  }, [docTab, profilePath])
+    setOpenDocId(null)
+  }, [wireId, projectNotePath])
 
-  const [docBody, setDocBody] = useState<string | null>(null)
-  const [docLoading, setDocLoading] = useState(false)
-  const [docMissing, setDocMissing] = useState(false)
-  const [profileSummary, setProfileSummary] = useState('')
-
-  const loadDoc = useCallback(async (path: string, cancelled: () => boolean) => {
+  const fetchDocEntry = useCallback(async (path: string): Promise<DocCacheEntry> => {
     if (!liveOn) {
-      const local = documentBodies[path] ?? documentBodies[`${path}.md`]
-      if (!cancelled()) {
-        setDocBody(local ? stripFrontmatter(local) : '')
-        setDocMissing(!local)
-        setDocLoading(false)
-        if (profilePath && path === profilePath && local) {
-          setProfileSummary(extractFrontmatterSummary(local))
-        }
-      }
-      return
+      const local = documentBodies[path] ?? documentBodies[`${path}.md`] ?? ''
+      const body = local ? stripFrontmatter(local) : ''
+      return { raw: local, body, loaded: true, missing: !body }
     }
-    setDocLoading(true)
-    setDocMissing(false)
     try {
       const res = await hubClient.get<{ doc?: { body?: string } }>(`/api/v1/docs/${encodeDocPath(path)}`)
-      if (cancelled()) return
       const raw = res?.doc?.body ?? ''
       const body = stripFrontmatter(raw)
-      setDocBody(body)
-      setDocMissing(!body)
-      if (profilePath && path === profilePath) {
-        setProfileSummary(extractFrontmatterSummary(raw))
-      }
+      return { raw, body, loaded: true, missing: !body }
     } catch {
-      if (cancelled()) return
-      setDocBody('')
-      setDocMissing(true)
-    } finally {
-      if (!cancelled()) setDocLoading(false)
+      return { raw: '', body: '', loaded: true, missing: true }
     }
-  }, [liveOn, documentBodies, profilePath])
+  }, [liveOn, documentBodies])
 
   useEffect(() => {
     let dead = false
-    void loadDoc(activeDocPath, () => dead)
+    setDocsState(EMPTY_DOC_CACHE)
+    const tasks: Array<readonly [DocTab, string]> = [
+      ...(projectNotePath ? ([['note', projectNotePath]] as const) : []),
+      ['memory', memoryPath],
+      ['global', globalMemoryPath],
+      ...(profilePath ? ([['profile', profilePath]] as const) : []),
+    ]
+    for (const [key, path] of tasks) {
+      void fetchDocEntry(path).then((entry) => {
+        if (dead) return
+        setDocsState((prev) => ({ ...prev, [key]: entry }))
+      })
+    }
     return () => { dead = true }
-  }, [activeDocPath, loadDoc])
+  }, [projectNotePath, memoryPath, globalMemoryPath, profilePath, fetchDocEntry])
 
   const cleanModel = useMemo(() => {
     const m = (agent.model ?? '').trim()
@@ -235,37 +310,6 @@ export function BotInfoTab({
     if (!m || low === 'agent' || low === 'default' || low === 'auto' || low === 'm') return ''
     return m
   }, [agent.model])
-
-  const cleanRole = useMemo(() => cleanBotDutyText(agent.role, agent), [agent])
-
-  useEffect(() => {
-    setProfileSummary('')
-    if (isChief || !profilePath || cleanRole || project?.description?.trim()) return
-    if (!liveOn) {
-      const local = documentBodies[profilePath] ?? documentBodies[`${profilePath}.md`]
-      if (local) setProfileSummary(extractFrontmatterSummary(local))
-      return
-    }
-    let dead = false
-    void hubClient.get<{ doc?: { body?: string } }>(`/api/v1/docs/${encodeDocPath(profilePath)}`)
-      .then((res) => {
-        if (!dead && res?.doc?.body) setProfileSummary(extractFrontmatterSummary(res.doc.body))
-      })
-      .catch(() => undefined)
-    return () => { dead = true }
-  }, [isChief, profilePath, cleanRole, project?.description, liveOn, documentBodies])
-
-  const resolvedRole = useMemo(() => {
-    if (isChief) return t('wb.info.chiefRole')
-    if (project) {
-      const desc = (project.description ?? '').trim()
-      if (desc) return desc
-      if (cleanRole) return cleanRole
-      if (profileSummary) return profileSummary
-      return t('wb.info.projectKeeperRole', { name: project.name })
-    }
-    return cleanRole || profileSummary
-  }, [isChief, project, cleanRole, profileSummary, t])
 
   const selectedModel = useMemo(() => {
     const m = ((modelConfig?.model ?? modelConfig?.catalog?.model ?? agent.preferences?.model ?? cleanModel) || project?.defaultModel || '').trim()
@@ -314,12 +358,75 @@ export function BotInfoTab({
     return executorEngineDisplayName(agent.executorEngine, kind)
   }, [agent.executorEngine, agent.executorKind, agent.runtime, liveOn, t])
 
-  const cleanedMemoryBody = useMemo(() => {
-    if (!docBody) return ''
-    return docTab === 'profile' ? docBody : cleanMemoryMarkdown(docBody)
-  }, [docBody, docTab])
+  const docEntries = useMemo(() => {
+    const memCleaned = cleanMemoryMarkdown(docsState.memory.body)
+    const memCount = countMemoryEntries(memCleaned)
+    const globalCleaned = cleanMemoryMarkdown(docsState.global.body)
+    const globalCount = countMemoryEntries(globalCleaned)
+
+    const list: Array<{
+      id: DocTab
+      label: string
+      path: string
+      meta: string
+      monoMeta?: boolean
+      loaded: boolean
+      cleanedBody: string
+      emptyLabel?: string
+    }> = []
+
+    if (projectNotePath) {
+      list.push({
+        id: 'note',
+        label: t('wb.info.projectNote'),
+        path: projectNotePath,
+        meta: projectNoteMeta,
+        monoMeta: true,
+        loaded: docsState.note.loaded,
+        cleanedBody: docsState.note.body.trim(),
+        emptyLabel: t('wb.info.projectNoteEmpty'),
+      })
+    }
+
+    list.push(
+      {
+        id: 'memory',
+        label: t('wb.info.botMemory'),
+        path: memoryPath,
+        meta: memCount > 0 ? t('wb.info.entryCount', { n: memCount }) : '',
+        loaded: docsState.memory.loaded,
+        cleanedBody: memCleaned,
+      },
+      {
+        id: 'global',
+        label: t('wb.info.globalMemory'),
+        path: globalMemoryPath,
+        meta: globalCount > 0 ? t('wb.info.entryCount', { n: globalCount }) : '',
+        loaded: docsState.global.loaded,
+        cleanedBody: globalCleaned,
+      },
+    )
+
+    if (profilePath) {
+      const profCleaned = cleanMemoryMarkdown(docsState.profile.body)
+      const profIsUntouched = !docsState.profile.body || TEMPLATE_PLACEHOLDER_ROLE_RE.test(docsState.profile.raw || docsState.profile.body)
+      list.push({
+        id: 'profile',
+        label: t('wb.info.profile'),
+        path: profilePath,
+        meta: !profIsUntouched && profCleaned ? t('wb.info.profileFilled') : '',
+        loaded: docsState.profile.loaded,
+        cleanedBody: profIsUntouched ? '' : profCleaned,
+      })
+    }
+
+    return list
+  }, [docsState, projectNotePath, projectNoteMeta, memoryPath, globalMemoryPath, profilePath, t])
 
   const hasRuntimeTags = Boolean(hostLabel || engineLabel || modelDisplayName || modelConfig?.awaitingModel)
+  const hostOnlineState = project
+    ? (project.deviceOnline === false ? 'offline' : project.deviceOnline === true ? 'online' : undefined)
+    : undefined
 
   return (
     <div className="aa-botinfo" data-testid="inspector-botinfo-pane">
@@ -347,19 +454,35 @@ export function BotInfoTab({
             )}
           </div>
         </div>
-        {onEditBot && (
-          <button
-            type="button"
-            className="aa-botinfo-cfg-btn"
-            data-testid="botinfo-edit-bot"
-            onClick={() => onEditBot('runtime')}
-          >
-            {t('wb.info.configureBtn')}
-          </button>
+        {(onEditBot || (project && onOpenProjectSettings)) && (
+          <div className="aa-botinfo-head-acts">
+            {project && onOpenProjectSettings && (
+              <button
+                type="button"
+                className="aa-botinfo-icon-btn"
+                data-testid="botinfo-project-settings"
+                aria-label={t('projects.menu.settings')}
+                title={t('projects.menu.settings')}
+                onClick={() => onOpenProjectSettings(project)}
+              >
+                <Settings size={13.5} strokeWidth={1.8} aria-hidden />
+              </button>
+            )}
+            {onEditBot && (
+              <button
+                type="button"
+                className="aa-botinfo-cfg-btn"
+                data-testid="botinfo-edit-bot"
+                onClick={() => onEditBot('runtime')}
+              >
+                {t('wb.info.configureBtn')}
+              </button>
+            )}
+          </div>
         )}
       </div>
 
-      {/* Clickable Borderless Runtime Tag Strip (replaces cramped duplicated dropdowns) */}
+      {/* Clickable Borderless Runtime Tag Strip (Device lives strictly here, zero duplication) */}
       {hasRuntimeTags && (
         modelConfig?.awaitingModel ? (
           <div className="aa-botinfo-runtime-strip" data-testid="botinfo-model-field">
@@ -378,7 +501,12 @@ export function BotInfoTab({
             onClick={() => onEditBot('runtime')}
           >
             <span className="aa-botinfo-tags">
-              {hostLabel && <span className="aa-botinfo-tag is-strong">{hostLabel}</span>}
+              {hostLabel && (
+                <span className="aa-botinfo-tag is-strong">
+                  {hostOnlineState && <Dot state={hostOnlineState} />}
+                  <span>{hostLabel}</span>
+                </span>
+              )}
               {engineLabel && <span className="aa-botinfo-tag">{engineLabel}</span>}
               {modelDisplayName && (
                 <span className="aa-botinfo-tag" data-testid="botinfo-model-field">{modelDisplayName}</span>
@@ -394,7 +522,12 @@ export function BotInfoTab({
         ) : (
           <div className="aa-botinfo-runtime-strip" data-testid="botinfo-edit-executor">
             <span className="aa-botinfo-tags">
-              {hostLabel && <span className="aa-botinfo-tag is-strong">{hostLabel}</span>}
+              {hostLabel && (
+                <span className="aa-botinfo-tag is-strong">
+                  {hostOnlineState && <Dot state={hostOnlineState} />}
+                  <span>{hostLabel}</span>
+                </span>
+              )}
               {engineLabel && <span className="aa-botinfo-tag">{engineLabel}</span>}
               {modelDisplayName && (
                 <span className="aa-botinfo-tag" data-testid="botinfo-model-field">{modelDisplayName}</span>
@@ -409,139 +542,85 @@ export function BotInfoTab({
         )
       )}
 
-      {/* Concise 1-2 line Role Description */}
-      {resolvedRole && (
-        <p className="aa-botinfo-role" data-testid="botinfo-role-value">{resolvedRole}</p>
-      )}
-
-      {/* Flat Project Quick Links (Project Keepers only) */}
-      {project && (
-        <div className="aa-botinfo-proj">
-          <div className="aa-botinfo-proj-meta">
-            {project.rootPath && (
-              <span className="aa-botinfo-mono clamp-1" title={project.rootPath}>
-                <Folder size={12} strokeWidth={1.8} aria-hidden />
-                <span>{shortRoot(project.rootPath)}</span>
-              </span>
-            )}
-            {project.docPath && (
-              <button type="button" className="aa-botinfo-link clamp-1" onClick={() => go('docs', project.docPath!)}>
-                <FileText size={12} strokeWidth={1.8} aria-hidden />
-                <span className="clamp-1">{project.docPath}</span>
-              </button>
-            )}
-          </div>
-          <div className="aa-botinfo-actions">
-            {onOpenProjectSessions && (
-              <button
-                type="button"
-                className="aa-botinfo-chip"
-                data-testid="botinfo-open-sessions"
-                onClick={() => onOpenProjectSessions(project)}
-              >
-                <Layers size={12} strokeWidth={1.85} aria-hidden />
-                <span>
-                  {projectSessionsCount > 0
-                    ? t('wb.ctx.workSessionsCount', { n: projectSessionsCount })
-                    : t('wb.ctx.workSessions')}
-                </span>
-              </button>
-            )}
-            {onNewProjectSession && (
-              <button
-                type="button"
-                className="aa-botinfo-chip"
-                data-testid="botinfo-new-session"
-                onClick={() => onNewProjectSession(project)}
-              >
-                <Plus size={12} strokeWidth={2} aria-hidden />
-                <span>{t('projects.menu.newSession')}</span>
-              </button>
-            )}
-            {onOpenProjectSettings && (
-              <button
-                type="button"
-                className="aa-botinfo-chip"
-                aria-label={t('projects.menu.settings')}
-                onClick={() => onOpenProjectSettings(project)}
-              >
-                <Settings2 size={12} strokeWidth={1.8} aria-hidden />
-                <span>{t('projects.menu.settings')}</span>
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
-      <div className="aa-botinfo-divider" aria-hidden />
-
-      {/* Flat Borderless Memory / Profile Viewer */}
+      {/* Grouped Single-Row Expandable Entries (Project Note, Memory & Profile) */}
       <section className="aa-botinfo-mem" aria-label={t('wb.info.memory')}>
-        <div className="aa-botinfo-mem-bar">
-          <div className="aa-botinfo-ul-tabs" role="tablist" aria-label={t('wb.info.memory')}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={docTab === 'memory'}
-              className={cx('aa-botinfo-ul-tab', docTab === 'memory' && 'is-active')}
-              onClick={() => setDocTab('memory')}
-            >
-              {t('wb.info.botMemory')}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={docTab === 'global'}
-              className={cx('aa-botinfo-ul-tab', docTab === 'global' && 'is-active')}
-              onClick={() => setDocTab('global')}
-            >
-              {t('wb.info.globalMemory')}
-            </button>
-            {profilePath && (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={docTab === 'profile'}
-                className={cx('aa-botinfo-ul-tab', docTab === 'profile' && 'is-active')}
-                onClick={() => setDocTab('profile')}
-              >
-                {t('wb.info.profile')}
-              </button>
-            )}
-          </div>
-          <button
-            type="button"
-            className="aa-botinfo-icon-btn"
-            aria-label={t('wb.info.openDoc')}
-            title={t('wb.info.openDoc')}
-            onClick={() => go('docs', activeDocPath)}
-          >
-            <ExternalLink size={13} aria-hidden />
-          </button>
-        </div>
+        <div className="aa-botinfo-doc-group" role="list">
+          {docEntries.map((entry) => {
+            const isOpen = openDocId === entry.id
+            return (
+              <div key={entry.id} className={cx('aa-botinfo-doc-item', isOpen && 'is-open')} role="listitem">
+                <div className="aa-botinfo-doc-head">
+                  <button
+                    type="button"
+                    className="aa-botinfo-doc-row"
+                    aria-expanded={isOpen}
+                    data-testid={`botinfo-doc-row-${entry.id}`}
+                    onClick={() => setOpenDocId((prev) => (prev === entry.id ? null : entry.id))}
+                  >
+                    <span className="aa-botinfo-doc-left">
+                      <BotDocGlyph kind={entry.id} />
+                      <span className="aa-botinfo-doc-title clamp-1">{entry.label}</span>
+                    </span>
+                    <span className="aa-botinfo-doc-right">
+                      {entry.meta && (
+                        <span className={cx('aa-botinfo-doc-meta', entry.monoMeta && 'is-mono')} title={entry.path}>
+                          {entry.meta}
+                        </span>
+                      )}
+                      <ChevronRight
+                        size={13}
+                        className={cx('aa-botinfo-doc-chev', isOpen && 'is-open')}
+                        aria-hidden
+                      />
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="aa-botinfo-doc-edit"
+                    aria-label={t('wb.info.openDoc')}
+                    title={t('wb.info.openDoc')}
+                    data-testid={`botinfo-doc-edit-${entry.id}`}
+                    onClick={() => go('docs', entry.path)}
+                  >
+                    <ArrowUpRight size={13} strokeWidth={1.9} aria-hidden />
+                  </button>
+                </div>
 
-        <div className="aa-botinfo-mem-body" data-testid="botinfo-memory-body">
-          {docLoading && docBody === null ? (
-            <div className="aa-botinfo-empty">{t('common.loading')}</div>
-          ) : docMissing || !cleanedMemoryBody ? (
-            <div className="aa-botinfo-empty">
-              <span>{t('wb.info.memoryEmptyClean')}</span>
-              <button type="button" className="aa-botinfo-link" onClick={() => go('docs', activeDocPath)}>
-                {t('wb.info.openDoc')}
-              </button>
-            </div>
-          ) : (
-            <div className="aa-botinfo-md">
-              <Markdown
-                body={cleanedMemoryBody}
-                ctx={{
-                  resolve: (target) => ({ path: target.replace(/\.md$/i, ''), title: target }),
-                  open: (path) => go('docs', path),
-                  docPath: activeDocPath,
-                }}
-              />
-            </div>
-          )}
+                {isOpen && (
+                  <div className="aa-botinfo-doc-body" data-testid="botinfo-memory-body">
+                    {!entry.loaded ? (
+                      <div className="aa-botinfo-doc-empty">
+                        <span>{t('common.loading')}</span>
+                      </div>
+                    ) : !entry.cleanedBody ? (
+                      <div className="aa-botinfo-doc-empty">
+                        <span>{entry.emptyLabel ?? t('wb.info.memoryEmpty')}</span>
+                        <button
+                          type="button"
+                          className="aa-botinfo-doc-empty-cta"
+                          onClick={() => go('docs', entry.path)}
+                        >
+                          <span>{t('wb.info.editShort')}</span>
+                          <ArrowUpRight size={12} strokeWidth={2} aria-hidden />
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="aa-botinfo-md">
+                        <Markdown
+                          body={entry.cleanedBody}
+                          ctx={{
+                            resolve: (target) => ({ path: target.replace(/\.md$/i, ''), title: target }),
+                            open: (path) => openDocQuickPreview({ path }),
+                            docPath: entry.path,
+                          }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )
+          })}
         </div>
       </section>
     </div>

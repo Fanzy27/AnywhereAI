@@ -140,7 +140,7 @@ export function CalendarSyncDrawer({
       await docSync.hydrate().catch(() => undefined)
       await onRefresh()
     } catch (e) {
-      setFormErr(errText(t, isApiError(e) ? e.code : 'E_NETWORK'))
+      setFormErr(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_NETWORK'))
     } finally {
       setSaving(false)
     }
@@ -244,7 +244,7 @@ export function CalendarSyncDrawer({
       setEditingId(null)
       toast(t('calendar.sync.editSaved'), { tone: 'ok' })
     } catch (e) {
-      setEditErr(errText(t, isApiError(e) ? e.code : 'E_NETWORK'))
+      setEditErr(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_NETWORK'))
     } finally {
       setEditSaving(false)
     }

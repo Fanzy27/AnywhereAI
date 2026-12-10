@@ -237,7 +237,7 @@ export function buildPhoneKeepersModel(opts: {
 
   // 3. Other permanent global server Bots (non-chief, non-project)
   const globalBotItems: PhoneKeeperItem[] = agents
-    .filter((a) => a.kind === 'server-bot' && !isProjectBotAgent(a, projectBotIds))
+    .filter((a) => a.kind === 'server-bot' && a.botStatus !== 'deleted' && !isProjectBotAgent(a, projectBotIds))
     .map((a) => {
       const sess = findLatestAgentSession(a, activeSessions)
       const waiting = Boolean(sess && (sess.state === 'waiting_user' || (sess.pendingCount ?? 0) > 0))

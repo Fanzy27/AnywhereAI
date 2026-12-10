@@ -126,24 +126,22 @@ test('inbox/tasks docView renders AllTodosPanel before LiveDoc (outside sourceMo
   assert.match(body, /f\.node\.path === 'inbox\/tasks' && !sourceMode/, 'AllTodosPanel hides in raw sourceMode')
 })
 
-test('todo rows use two-part responsive layout and mobile CSS prevents narrow vertical text squishing', () => {
+test('todo rows use unified TodoRow 2+1 layout and mobile CSS prevents narrow vertical text squishing or wikilink overlap', () => {
   const allTodosTsx = readFileSync(resolve(srcDir, 'pages/docs/AllTodos.tsx'), 'utf8')
   const markdownTsx = readFileSync(resolve(srcDir, 'pages/docs/markdown.tsx'), 'utf8')
+  const todoRowCss = readFileSync(resolve(srcDir, 'features/todo-launch/todo-row.css'), 'utf8')
   const docsCss = readFileSync(resolve(srcDir, 'pages/docs/docs.css'), 'utf8')
   const launchCss = readFileSync(resolve(srcDir, 'features/todo-launch/todo-launch.css'), 'utf8')
 
   for (const [name, src] of [['AllTodos.tsx', allTodosTsx], ['markdown.tsx', markdownTsx]]) {
-    assert.ok(src.includes('className="docs-todo-row"'), `${name} renders .docs-todo-row`)
-    assert.ok(src.includes('className="docs-todo-body"'), `${name} renders .docs-todo-body`)
-    assert.ok(src.includes('docs-todo-title'), `${name} renders .docs-todo-title`)
-    assert.ok(src.includes('className="docs-todo-meta"'), `${name} renders .docs-todo-meta`)
-    assert.ok(src.includes('className="docs-todo-acts"'), `${name} renders .docs-todo-acts`)
+    assert.ok(src.includes('<TodoRow'), `${name} renders unified <TodoRow>`)
+    assert.equal(src.includes('todoDetail.detailLinkLabel'), false, `${name} must not append inline blue [详情] pills to todo titles`)
   }
   assert.ok(markdownTsx.includes('className="docs-li-acts"'), 'markdown task list wraps row actions for mobile wrap')
 
   assert.match(docsCss, /\.docs-due\s*\{[^}]*white-space:\s*nowrap/, '.docs-due must not wrap mid-date')
-  assert.match(docsCss, /\.docs-todo-title\s*\{[^}]*overflow-wrap:\s*anywhere/, '.docs-todo-title must wrap long emails/URLs')
-  assert.match(docsCss, /\.docs-todo-body\s*\{[^}]*flex-direction:\s*column/, 'phone layout stacks title above metadata row')
-  assert.match(docsCss, /\.docs-wl\.docs-todo-link\s*\{[^}]*min-width:\s*0/, 'inline detail link must not inherit 44px centered block padding on phone')
+  assert.match(todoRowCss, /\.tr-title\s*\{[^}]*overflow-wrap:\s*anywhere/, '.tr-title must wrap long emails/URLs')
+  assert.match(todoRowCss, /\.tr-row\.is-phone\s*\{[^}]*grid-template-columns:\s*26px\s+minmax\(0,\s*1fr\)/, 'phone TodoRow uses stable 2-column CSS Grid')
+  assert.equal(docsCss.includes('margin: calc(-1 * var(--s3)) 0'), false, 'mobile .docs-wl must not use negative vertical margins that collide with adjacent lines')
   assert.match(launchCss, /\.tl-start\s*\{[^}]*white-space:\s*nowrap/, '.tl-start button text must never wrap')
 })

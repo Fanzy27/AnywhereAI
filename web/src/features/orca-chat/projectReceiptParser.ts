@@ -8,6 +8,7 @@ export type ParsedProjectToolReceipt =
       projectId?: string
       projectRef?: string
       botSessionId?: string
+      taskId?: string
       goal?: string
     }
   | {
@@ -85,11 +86,13 @@ export function parseProjectToolReceipt(
 
   if (tool === 'project_dispatch' && opts.isAnywhereSession) {
     const inProject = str(inArgs?.project) ?? str(inArgs?.project_id)
+    const taskId = str(outObj?.task_id) ?? str(outObj?.taskId) ?? str(inArgs?.task_id) ?? str(inArgs?.task)
     return {
       kind: 'anywhere_dispatch',
       projectId: str(outObj?.project_id) ?? str(outObj?.projectId) ?? str(inArgs?.project_id) ?? inProject,
       projectRef: str(outObj?.project_name) ?? inProject,
       botSessionId: str(outObj?.bot_session_id) ?? str(outObj?.botSessionId),
+      ...(taskId ? { taskId } : {}),
       goal: str(inArgs?.goal) ?? str(outObj?.goal),
     }
   }

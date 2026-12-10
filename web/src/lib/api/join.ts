@@ -9,6 +9,7 @@
  */
 import { ApiError } from './client'
 import { normalizeHubUrl } from './hub'
+import { getAppVersion } from '../appVersion'
 
 export interface ConnectionCode { url: string; code: string }
 export interface JoinResult {
@@ -243,12 +244,13 @@ export function subscribePendingConnectCode(fn: (code: string) => void): () => v
 /** Exchange a connection code for a token. Public route: no existing hub config required. */
 export async function exchangeConnectionCode(value: ConnectionCode, info: { deviceName?: string; platform?: string; appVersion?: string } = {}): Promise<JoinResult> {
   const platform = info.platform ?? (typeof navigator !== 'undefined' && /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) ? (/Android/i.test(navigator.userAgent) ? 'android' : 'ios') : 'web')
+  const appVersion = (typeof info.appVersion === 'string' && info.appVersion.trim()) || getAppVersion()
   let response: Response
   try {
     response = await fetch(`${value.url}/api/v1/join`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({ code: value.code, deviceName: info.deviceName ?? 'AnywhereAI', platform, appVersion: info.appVersion ?? '0.1.0' }),
+      body: JSON.stringify({ code: value.code, deviceName: info.deviceName ?? 'AnywhereAI', platform, appVersion }),
     })
   } catch {
     throw new ApiError('E_NETWORK', 'server unreachable')

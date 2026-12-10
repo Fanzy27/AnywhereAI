@@ -11,6 +11,7 @@ import { Button, Toasts } from './ui'
 import { PaneErrorBoundary } from './ui/PaneErrorBoundary'
 import { useStore } from './lib/store'
 import { subscribeWorkerDrawer } from './lib/api/reports'
+import { subscribeDocQuickPreview } from './features/docs/docQuickPreview'
 import { isNativeApp, kind } from './lib/native'
 import { subscribePendingConnectCode } from './lib/api/join'
 import { PendingMigrationHost } from './features/devices/PendingMigrationHost'
@@ -18,6 +19,7 @@ import { PendingMigrationHost } from './features/devices/PendingMigrationHost'
 const FirstRun = lazy(() => import('./pages/settings/Onboarding'))
 const MobileFirstRun = lazy(() => import('./pages/settings/MobileOnboarding').then((m) => ({ default: m.MobileOnboarding })))
 const ReportWorkerDrawer = lazy(() => import('./features/reports/ReportWorkerDrawer').then((m) => ({ default: m.ReportWorkerDrawer })))
+const DocQuickPreviewSheet = lazy(() => import('./features/docs/DocQuickPreviewSheet').then((m) => ({ default: m.DocQuickPreviewSheet })))
 
 function ReportWorkerDrawerHost({ go }: { go: PageProps['go'] }) {
   const [mounted, setMounted] = useState(false)
@@ -28,6 +30,19 @@ function ReportWorkerDrawerHost({ go }: { go: PageProps['go'] }) {
   return (
     <Suspense fallback={null}>
       <ReportWorkerDrawer go={go} />
+    </Suspense>
+  )
+}
+
+function DocQuickPreviewHost({ go }: { go: PageProps['go'] }) {
+  const [mounted, setMounted] = useState(false)
+  useEffect(() => subscribeDocQuickPreview((st) => {
+    if (st.stack.length > 0) setMounted(true)
+  }), [])
+  if (!mounted) return null
+  return (
+    <Suspense fallback={null}>
+      <DocQuickPreviewSheet go={go} />
     </Suspense>
   )
 }
@@ -91,6 +106,14 @@ export function App() {
     }
     go(target)
   }, [go, bp, prefs.mobileLayoutStyle])
+
+  // Confirm clean UI boot immediately on top-level mount (including onboarding screens) so a freshly
+  // applied desktop Web UI hot-update cancels its 15s rollback watchdog even before Shell mounts.
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      void window.aaUpdater?.confirmWebBundle?.().catch(() => undefined)
+    }
+  }, [])
 
   // React to connect deep links consumed centrally by StoreProvider (avoid double-consuming one-shot native launch URLs).
   useEffect(() => {
@@ -168,6 +191,7 @@ export function App() {
       </Shell>
       <PendingMigrationHost />
       <ReportWorkerDrawerHost go={go} />
+      <DocQuickPreviewHost go={go} />
     </PaneErrorBoundary>
   )
 }

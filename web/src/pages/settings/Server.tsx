@@ -7,7 +7,7 @@
  * - Zero stacked forms, zero nested collapses, zero duplicate ServerSetupGuide blocks.
  * - True desktop disconnect via `window.aaSetup.disconnect()` (stops node/core & clears credentials while keeping Model API).
  */
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowLeftRight,
@@ -55,6 +55,8 @@ import { ServerSetupGuide } from './ServerSetupGuide'
 import { QuickApiModal } from './QuickApiModal'
 import { SetupAgentModal } from './SetupAgentModal'
 import { ServerUpgradeModal } from '../../features/update/ServerUpgradeModal'
+import { useAppUpdate } from '../../features/update/useAppUpdate'
+import { isNewerVersion, parseSemver } from '../../features/update/updateModel'
 import { getAppVersion } from '../../lib/appVersion'
 import { getPrefs, setPrefs } from './prefs'
 import { resolveMobileFallbackUrl, validateMobileTargetUrl } from './MobileOnboarding'
@@ -115,6 +117,8 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
   const [agentModalMode, setAgentModalMode] = useState<BootstrapAgentMode>('manage-server')
   const [agentEngine, setAgentEngine] = useState<'api' | 'cli'>('api')
   const [agentCliId, setAgentCliId] = useState<'claude' | 'codex'>('claude')
+  const { state: updateState } = useAppUpdate()
+  const [remoteServerVersion, setRemoteServerVersion] = useState<string | null>(null)
 
   const abort = useRef<AbortController | null>(null)
 
@@ -153,12 +157,33 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
     return () => { alive = false }
   }, [bridge, hub?.url]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  const refreshRemoteServerVersion = useCallback(async () => {
+    if (!hub) {
+      setRemoteServerVersion(null)
+      return
+    }
+    try {
+      const res = await hubClient.get<{ version?: string }>('/api/v1/server/version', { retries: 0 })
+      const ver = typeof res?.version === 'string' && res.version.trim() ? res.version.trim() : null
+      setRemoteServerVersion(ver && parseSemver(ver) ? ver : null)
+    } catch {
+      setRemoteServerVersion(null)
+    }
+  }, [hub])
+
   useEffect(() => {
-    if (!hub) { setChiefModelState(null); return }
+    if (!hub) { setChiefModelState(null); setRemoteServerVersion(null); return }
     let alive = true
     void hubClient.get<{ configured: boolean; primaryModel: string | null; models?: string[]; chiefOnline: boolean }>('/api/v1/server/chief-model')
       .then((res) => { if (alive) setChiefModelState(res) })
       .catch(() => { if (alive) setChiefModelState(null) })
+    void hubClient.get<{ version?: string }>('/api/v1/server/version', { retries: 0 })
+      .then((res) => {
+        if (!alive) return
+        const ver = typeof res?.version === 'string' && res.version.trim() ? res.version.trim() : null
+        setRemoteServerVersion(ver && parseSemver(ver) ? ver : null)
+      })
+      .catch(() => { if (alive) setRemoteServerVersion(null) })
     return () => { alive = false }
   }, [hub?.url, hub?.token])
 
@@ -483,7 +508,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
       toast(t('live.server.browser.imported'), { tone: 'ok' })
       await loadBrowser()
     } catch (e) {
-      toast(errText(t, isApiError(e) ? e.code : 'E_VALIDATION'), { tone: 'danger' })
+      toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_VALIDATION'), { tone: 'danger' })
     } finally { setBrowserBusy(false) }
   }
 
@@ -652,22 +677,43 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
         <section className="settings-server-section stack gap-3" aria-label={t('live.server.manageSection')}>
           <div className="eyebrow">{t('live.server.manageSection')}</div>
 
-          {desktop && window.aaUpdater && desktopMode !== 'local' && (
-            <button
-              type="button"
-              className="onb-option-card is-featured"
-              data-server-action="upgrade-server"
-              data-testid="server-upgrade-entry"
-              onClick={() => setServerUpgradeOpen(true)}
-            >
-              <span className="onb-option-icon is-accent" aria-hidden><ArrowUpCircle size={17} /></span>
-              <div className="stack gap-1 grow">
-                <strong>{t('serverUpgrade.card.title')}</strong>
-                <span className="settings-hint">{t('serverUpgrade.card.sub')}</span>
-              </div>
-              <ArrowRight size={16} className="faint" aria-hidden />
-            </button>
-          )}
+          {desktop && window.aaUpdater && desktopMode !== 'local' && (() => {
+            const latestServerVer = updateState.serverManifest?.version || updateState.latestVersion || null
+            const validRemoteVer = remoteServerVersion && parseSemver(remoteServerVersion) ? remoteServerVersion : null
+            const validLatestVer = latestServerVer && parseSemver(latestServerVer) ? latestServerVer : null
+            const serverOutdated = Boolean(validRemoteVer && validLatestVer && isNewerVersion(validLatestVer, validRemoteVer))
+            const serverUpToDate = Boolean(validRemoteVer && validLatestVer && !serverOutdated)
+            return (
+              <button
+                type="button"
+                className="onb-option-card is-featured"
+                data-server-action="upgrade-server"
+                data-testid="server-upgrade-entry"
+                onClick={() => setServerUpgradeOpen(true)}
+              >
+                <span className="onb-option-icon is-accent" aria-hidden><ArrowUpCircle size={17} /></span>
+                <div className="stack gap-1 grow">
+                  <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                    <strong>{t('serverUpgrade.card.title')}</strong>
+                    {serverOutdated && latestServerVer && (
+                      <Pill tone="accent">v{remoteServerVersion} → v{latestServerVer}</Pill>
+                    )}
+                    {serverUpToDate && remoteServerVersion && (
+                      <Pill tone="ok">v{remoteServerVersion}</Pill>
+                    )}
+                  </div>
+                  <span className="settings-hint">
+                    {serverOutdated && latestServerVer && remoteServerVersion
+                      ? t('serverUpgrade.card.versionOutdated', { current: remoteServerVersion, latest: latestServerVer })
+                      : serverUpToDate && remoteServerVersion
+                        ? t('serverUpgrade.card.versionUpToDate', { current: remoteServerVersion })
+                        : t('serverUpgrade.card.sub')}
+                  </span>
+                </div>
+                <ArrowRight size={16} className="faint" aria-hidden />
+              </button>
+            )
+          })()}
 
           {desktop && desktopMode === 'local' && (
             <div className="onb-info-callout">
@@ -1193,6 +1239,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
           onClose={() => setServerUpgradeOpen(false)}
           onUpgraded={() => {
             invalidateAllCatalogs()
+            void refreshRemoteServerVersion()
             if (hub) void test(hub)
           }}
         />

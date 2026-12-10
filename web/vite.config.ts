@@ -70,15 +70,64 @@ function pdfjsAssetsPlugin(): Plugin {
   }
 }
 
+/**
+ * Keeps full TypeScript source maps for AnywhereAI's own source files (`src/`, `packages/`)
+ * while dropping pure third-party `node_modules` `.map` files and stripping `node_modules`
+ * `sourcesContent` so DevTools gets readable stack traces without bloating hot-update bundles.
+ */
+function appOnlySourcemapPlugin(): Plugin {
+  const isThirdPartySource = (src: string) =>
+    !src || src.includes('node_modules/') || src.includes('node_modules\\') || src.startsWith('\0')
+  return {
+    name: 'anywhereai-app-only-sourcemap',
+    apply: 'build',
+    enforce: 'post',
+    generateBundle(_options, bundle) {
+      for (const [fileName, item] of Object.entries(bundle)) {
+        if (item.type !== 'chunk' || !item.map) continue
+        const map = item.map as {
+          sources?: string[]
+          sourcesContent?: Array<string | null>
+          x_google_ignoreList?: number[]
+        }
+        const sources = Array.isArray(map.sources) ? map.sources : []
+        const hasAppSource = sources.some((s) => !isThirdPartySource(s))
+        const mapFileName = `${fileName}.map`
+        if (!hasAppSource) {
+          item.map = null
+          delete bundle[mapFileName]
+          item.code = item.code.replace(/\n?\/\/# sourceMappingURL=[^\n]+\s*$/, '\n')
+          continue
+        }
+        const ignoreList: number[] = []
+        if (Array.isArray(map.sourcesContent)) {
+          for (let i = 0; i < sources.length; i++) {
+            if (isThirdPartySource(sources[i] ?? '')) {
+              map.sourcesContent[i] = null
+              ignoreList.push(i)
+            }
+          }
+          if (ignoreList.length > 0) map.x_google_ignoreList = ignoreList
+          const mapAsset = bundle[mapFileName]
+          if (mapAsset && mapAsset.type === 'asset') {
+            mapAsset.source = JSON.stringify(map)
+          }
+        }
+      }
+    },
+  }
+}
+
 export default defineConfig({
   base: './',
   define: {
     __AA_APP_VERSION__: JSON.stringify(appVersion),
   },
-  plugins: [react(), pdfjsAssetsPlugin()],
+  plugins: [react(), pdfjsAssetsPlugin(), appOnlySourcemapPlugin()],
   css: { postcss: { plugins: [createScopePdfjsCssPlugin()] } },
   resolve: { alias: { zod: fileURLToPath(new URL('./node_modules/zod', import.meta.url)) } },
   build: {
+    sourcemap: true,
     rollupOptions: {
       output: {
         manualChunks(id) {

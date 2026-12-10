@@ -262,4 +262,16 @@ test('Bot Plan B two-tier bubble stays default-collapsed across working/streamin
   assert.ok(out.agentWorkingWithPending.includes('fetch_flights.py') && !out.agentWorkingWithPending.includes('cx-bot-turn'), 'Work Agent still renders live expanded process steps beneath foldable TurnHeader')
   assert.ok(!out.agentDone.includes('cx-bot-turn') && !out.agentDone.includes('cx-bot-drawer') && !out.agentDone.includes('完成了 2 个步骤'), 'Work Agent completed view keeps original TurnHeader and flat layout')
   assert.ok(out.agentDone.includes('已完成，用时 2 分 42 秒'), 'Work Agent keeps original Completed TurnHeader text')
+
+  // 6) CSS contract: Bot reply/copy actions float OUTSIDE right-bottom edge (zero wasted bottom strip inside bubble)
+  const chatExtCss = readFileSync(resolve(webDir, 'src/features/chat/chat-ext.css'), 'utf8')
+  assert.ok(
+    chatExtCss.includes('.page.chat .cx-bot-turn .cx-actions {\n    position: absolute;\n    left: 100%;\n    bottom: 2px;'),
+    'Desktop Bot message actions must float outside the bubble right-bottom edge instead of reserving blank vertical height inside .cx-bot-body',
+  )
+  assert.equal(
+    chatExtCss.includes('.page.chat .cx-bot-turn .cx-actions {\n    position: static;'),
+    false,
+    'Must not use position: static for desktop .cx-bot-turn .cx-actions (causes bottom whitespace inside Bot bubble)',
+  )
 })

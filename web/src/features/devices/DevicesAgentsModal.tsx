@@ -41,6 +41,11 @@ import { hubClient, useDemoMode, useHub, useLiveMode } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { isLoopbackUrl, isPlainHttpUrl } from '../../lib/api/join'
 import { wireAgentId, type HubDevice } from '../../lib/api/mappers'
+import {
+  deviceSupportsCliScan,
+  scanRemoteDeviceAgents,
+  setRemoteDeviceEnabledAgents,
+} from '../../lib/api/deviceAgents'
 import { setupValue, type ScanAgent, type SetupResult, type SshRelayStatus } from '../../lib/setup'
 import { copyText } from '../../lib/clipboard'
 import { useT } from '../../lib/i18n'
@@ -93,6 +98,8 @@ export function extractInstallCommand(hint?: string, fallbackId?: string): strin
 export interface DeviceWorkAgentGroup {
   device: Device
   isLocal: boolean
+  isServerHost: boolean
+  supportsCliScan: boolean
   isSshRelay: boolean
   sshHost?: string
   sshUser?: string
@@ -153,10 +160,15 @@ export function buildDeviceWorkAgentGroups(opts: {
     const sshHost = relay?.host ?? (typeof raw?.meta?.sshHost === 'string' ? raw.meta.sshHost : undefined)
     const sshUser = relay?.user ?? (typeof raw?.meta?.sshUser === 'string' ? raw.meta.sshUser : undefined)
     const sshLabel = sshHost ? (sshUser ? `${sshUser}@${sshHost}` : sshHost) : undefined
+    const rawCaps = Array.isArray(raw?.meta?.capabilities) ? (raw!.meta!.capabilities as unknown[]) : []
+    const isServerHost = rawCaps.includes('server-bot-host')
+    const supportsCliScan = deviceSupportsCliScan(raw)
 
     computers.push({
       device: d,
       isLocal: Boolean(opts.localDeviceId && d.id === opts.localDeviceId),
+      isServerHost,
+      supportsCliScan,
       isSshRelay,
       sshHost,
       sshUser,
@@ -216,6 +228,7 @@ function DevicesAgentsModalBody({
   const [publicUrl, setPublicUrl] = useState<string | undefined>(undefined)
   const [scan, setScan] = useState<ScanAgent[]>([])
   const [scanning, setScanning] = useState(false)
+  const [remoteScans, setRemoteScans] = useState<Record<string, { agents: ScanAgent[]; cliHomeDir?: string; scanning: boolean; error?: string }>>({})
   const [relays, setRelays] = useState<SshRelayStatus[]>([])
   const [busyId, setBusyId] = useState<string | null>(null)
   const [reconnectingDevId, setReconnectingDevId] = useState<string | null>(null)
@@ -261,6 +274,53 @@ function DevicesAgentsModalBody({
       setScanning(false)
     }
   }, [])
+
+  const scanRemoteDevice = useCallback(async (deviceId: string, force = false) => {
+    if (!liveOn) return
+    setRemoteScans((prev) => ({
+      ...prev,
+      [deviceId]: { agents: prev[deviceId]?.agents ?? [], cliHomeDir: prev[deviceId]?.cliHomeDir, scanning: true },
+    }))
+    try {
+      const res = await scanRemoteDeviceAgents(deviceId, { force, includeMissing: true })
+      setRemoteScans((prev) => ({
+        ...prev,
+        [deviceId]: {
+          agents: res.agents ?? [],
+          ...(res.cliHomeDir ? { cliHomeDir: res.cliHomeDir } : {}),
+          scanning: false,
+        },
+      }))
+    } catch (e) {
+      const reason = isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_NETWORK')
+      setRemoteScans((prev) => ({
+        ...prev,
+        [deviceId]: {
+          agents: prev[deviceId]?.agents ?? [],
+          cliHomeDir: prev[deviceId]?.cliHomeDir,
+          scanning: false,
+          error: reason,
+        },
+      }))
+    }
+  }, [liveOn, t])
+
+  const remoteScannableIdsKey = useMemo(
+    () =>
+      (liveOn ? liveDevices.raw : [])
+        .filter((d) => d.online && !d.revoked && d.id !== localDeviceId && deviceSupportsCliScan(d))
+        .map((d) => d.id)
+        .sort()
+        .join(','),
+    [liveOn, liveDevices.raw, localDeviceId],
+  )
+
+  useEffect(() => {
+    if (!open || !liveOn || !remoteScannableIdsKey) return
+    for (const devId of remoteScannableIdsKey.split(',').filter(Boolean)) {
+      void scanRemoteDevice(devId, false)
+    }
+  }, [open, liveOn, remoteScannableIdsKey, scanRemoteDevice])
 
   useEffect(() => {
     if (!open) return
@@ -326,6 +386,9 @@ function DevicesAgentsModalBody({
       const tasks: Promise<unknown>[] = []
       if (window.aaSetup) tasks.push(scanLocal(true))
       if (liveOn) {
+        for (const devId of remoteScannableIdsKey.split(',').filter(Boolean)) {
+          tasks.push(scanRemoteDevice(devId, true))
+        }
         tasks.push(liveDevices.refresh({ coalesceMs: 0 }).catch(() => undefined))
         tasks.push(liveAgents.refresh({ coalesceMs: 0 }).catch(() => undefined))
       }
@@ -416,7 +479,60 @@ function DevicesAgentsModalBody({
       onAgentsChanged?.()
       store.toast(t('chat.agent.disconnected'))
     } catch (e) {
-      store.toast(errText(t, isApiError(e) ? e.code : 'E_INTERNAL'), { tone: 'danger' })
+      store.toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_INTERNAL'), { tone: 'danger' })
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const handleEnableRemoteDeviceAgent = async (deviceId: string, agentId: string) => {
+    if (!liveOn || busyId) return
+    setBusyId(`enable:${deviceId}:${agentId}`)
+    try {
+      const res = await setRemoteDeviceEnabledAgents(deviceId, { add: [agentId] })
+      setRemoteScans((prev) => ({
+        ...prev,
+        [deviceId]: {
+          agents: res.agents ?? prev[deviceId]?.agents ?? [],
+          cliHomeDir: prev[deviceId]?.cliHomeDir,
+          scanning: false,
+        },
+      }))
+      await Promise.all([
+        liveDevices.refresh({ coalesceMs: 0 }).catch(() => undefined),
+        liveAgents.refresh({ coalesceMs: 0 }).catch(() => undefined),
+      ])
+      onAgentsChanged?.()
+      store.toast(t('devicesModal.enabledToast'), { tone: 'ok' })
+    } catch (e) {
+      store.toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_NETWORK'), { tone: 'danger' })
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const handleDisconnectRemoteDeviceAgent = async (deviceId: string, a: Agent) => {
+    if (!liveOn || busyId) return
+    const wire = a.deviceId ? wireAgentId(a.deviceId, a.id) : a.id
+    setBusyId(`disc:${a.id}`)
+    try {
+      const res = await setRemoteDeviceEnabledAgents(deviceId, { remove: [wire] })
+      setRemoteScans((prev) => ({
+        ...prev,
+        [deviceId]: {
+          agents: res.agents ?? prev[deviceId]?.agents ?? [],
+          cliHomeDir: prev[deviceId]?.cliHomeDir,
+          scanning: false,
+        },
+      }))
+      await Promise.all([
+        liveDevices.refresh({ coalesceMs: 0 }).catch(() => undefined),
+        liveAgents.refresh({ coalesceMs: 0 }).catch(() => undefined),
+      ])
+      onAgentsChanged?.()
+      store.toast(t('chat.agent.disconnected'))
+    } catch (e) {
+      store.toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_NETWORK'), { tone: 'danger' })
     } finally {
       setBusyId(null)
     }
@@ -641,6 +757,14 @@ function DevicesAgentsModalBody({
                 <div className="dam-device-list">
                   {computers.map((group) => {
                     const devOnline = group.device.state !== 'offline'
+                    const canRemoteScan = !group.isLocal && group.supportsCliScan && devOnline && liveOn
+                    const remoteState = canRemoteScan ? remoteScans[group.device.id] : undefined
+                    const connectedRemoteWireIds = new Set(
+                      group.agents.map((a) => (a.deviceId ? wireAgentId(a.deviceId, a.id) : a.id)),
+                    )
+                    const remoteDetectedNotConnected = (remoteState?.agents ?? []).filter(
+                      (a) => a.installed && !connectedRemoteWireIds.has(a.id),
+                    )
                     return (
                       <section key={group.device.id} className="dam-device-card" data-device-id={group.device.id}>
                         <div className="dam-device-head">
@@ -650,6 +774,7 @@ function DevicesAgentsModalBody({
                               <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
                                 <span className="dam-device-title clamp-1">{group.device.name}</span>
                                 {group.isLocal && <Pill tone="accent">{t('settings.dev.thisDevice')}</Pill>}
+                                {!group.isLocal && group.isServerHost && <Pill tone="accent">{t('devicesModal.serverBadge')}</Pill>}
                                 {group.isSshRelay && <Pill tone="info">{t('settings.relay.badge')}</Pill>}
                               </div>
                               <div className="row gap-2 wrap settings-hint">
@@ -659,6 +784,18 @@ function DevicesAgentsModalBody({
                             </div>
                           </div>
                           <div className="row gap-2 wrap" style={{ flexShrink: 0 }}>
+                            {canRemoteScan && (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                icon={RefreshCw}
+                                data-testid={`scan-device-agents-${group.device.id}`}
+                                disabled={Boolean(remoteState?.scanning)}
+                                onClick={() => void scanRemoteDevice(group.device.id, true)}
+                              >
+                                {remoteState?.scanning ? t('devicesModal.rescanning') : t('devicesModal.action.scanDevice')}
+                              </Button>
+                            )}
                             {isDesktop && window.aaRemote && group.isSshRelay && !devOnline && (group.relay || group.sshHost) && (
                               <Button
                                 size="sm"
@@ -691,9 +828,18 @@ function DevicesAgentsModalBody({
                         </div>
 
                         <div className="dam-agent-list">
-                          {group.agents.length === 0 && (!group.isLocal || detectedNotConnected.length === 0) ? (
-                            <span className="settings-hint">{t('live.dev.noAgents')}</span>
-                          ) : null}
+                          {remoteState?.error && (
+                            <span className="settings-hint">{t('devicesModal.remoteScanError', { reason: remoteState.error })}</span>
+                          )}
+                          {group.agents.length === 0
+                            && (!group.isLocal || detectedNotConnected.length === 0)
+                            && (!canRemoteScan || remoteDetectedNotConnected.length === 0) ? (
+                              <span className="settings-hint">
+                                {canRemoteScan && !remoteState?.scanning && remoteState?.cliHomeDir
+                                  ? t('devicesModal.remoteEmptyHint', { home: remoteState.cliHomeDir })
+                                  : t('live.dev.noAgents')}
+                              </span>
+                            ) : null}
 
                           {group.agents.map((a) => {
                             const brand = brandOfAgent(a)
@@ -701,6 +847,7 @@ function DevicesAgentsModalBody({
                             const agentOffline = !devOnline || a.state === 'offline'
                             const wire = a.deviceId ? wireAgentId(a.deviceId, a.id) : a.id
                             const canDisconnectLocal = group.isLocal && isDesktop && wire !== 'dsh'
+                            const canDisconnectRemoteCli = canRemoteScan && wire !== 'dsh' && wire !== 'chief'
                             return (
                               <div key={a.id} className="dam-agent-row" data-agent-id={a.id}>
                                 <div className="dam-agent-main">
@@ -768,13 +915,13 @@ function DevicesAgentsModalBody({
                                       </Button>
                                     )
                                   )}
-                                  {canDisconnectLocal && (
+                                  {(canDisconnectLocal || canDisconnectRemoteCli) && (
                                     <Button
                                       size="sm"
                                       variant="ghost"
                                       icon={PlugZap}
                                       disabled={busyId === `disc:${a.id}`}
-                                      onClick={() => void handleDisconnectLocalAgent(a)}
+                                      onClick={() => void (canDisconnectLocal ? handleDisconnectLocalAgent(a) : handleDisconnectRemoteDeviceAgent(group.device.id, a))}
                                     >
                                       {t('devicesModal.action.disable')}
                                     </Button>
@@ -783,6 +930,41 @@ function DevicesAgentsModalBody({
                               </div>
                             )
                           })}
+
+                          {/* Detected on this remote/server device (`cli-agent-host`) but not enabled yet */}
+                          {canRemoteScan &&
+                            remoteDetectedNotConnected.map((s) => {
+                              const brand = brandOfAgent({ id: s.id, name: s.name, kind: 'cli' })
+                              return (
+                                <div key={`remote-detected:${group.device.id}:${s.id}`} className="dam-agent-row" data-testid={`remote-detected-${group.device.id}-${s.id}`}>
+                                  <div className="dam-agent-main">
+                                    <span className="dam-agent-icon" aria-hidden>
+                                      {brand ? <BrandIcon brand={brand} size={15} /> : <Terminal size={14} />}
+                                    </span>
+                                    <div className="stack grow" style={{ minWidth: 0 }}>
+                                      <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                                        <span className="dam-agent-name clamp-1">{s.name}</span>
+                                        <Pill tone={s.readiness === 'needs_login' ? 'warn' : undefined}>
+                                          {s.readiness === 'needs_login' ? t('devicesModal.status.needsLogin') : t('devicesModal.status.detected')}
+                                        </Pill>
+                                      </div>
+                                      {s.version && <span className="dam-agent-sub">{s.version}</span>}
+                                    </div>
+                                  </div>
+                                  <div className="dam-agent-actions">
+                                    <Button
+                                      size="sm"
+                                      variant="primary"
+                                      data-testid={`enable-remote-agent-${group.device.id}-${s.id}`}
+                                      disabled={busyId === `enable:${group.device.id}:${s.id}`}
+                                      onClick={() => void handleEnableRemoteDeviceAgent(group.device.id, s.id)}
+                                    >
+                                      {t('devicesModal.action.enable')}
+                                    </Button>
+                                  </div>
+                                </div>
+                              )
+                            })}
 
                           {/* Detected on this desktop but not enabled yet */}
                           {group.isLocal &&

@@ -94,7 +94,7 @@ export const SETTINGS_SEARCH_KEYWORDS: Record<SectionId, string> = {
   voice: 'voice speech microphone whisper dictation 语音 输入 麦克风 转写',
   appearance: 'appearance theme dark light accent font language sidebar 外观 主题 暗黑 浅色 配色 字体 语言',
   data: 'data privacy storage retention attachments obsidian import sealed 数据 隐私 存储 保留 附件 导入 密封',
-  about: 'about version update changelog diagnostics license 关于 版本 更新 检查更新 诊断',
+  about: 'about version update changelog diagnostics devtools debug logs bug license 关于 版本 更新 检查更新 诊断 开发者工具 调试 日志 报错',
 }
 
 export function filterSettingsSections(

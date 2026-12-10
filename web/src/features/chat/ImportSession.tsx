@@ -148,7 +148,7 @@ export function ImportSessionModal({
       setSelectedByKey((cur) => reconcileSelectionAfterLoad(cur, list))
     } catch (e) {
       if (seq !== requestSeqRef.current) return
-      setError(errText(t, isApiError(e) ? e.code : 'E_NETWORK'))
+      setError(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_NETWORK'))
       setItems([])
       setTotalCount(null)
     } finally {
@@ -227,7 +227,7 @@ export function ImportSessionModal({
       onClose()
       onImported(res.session.id)
     } catch (e) {
-      toast(errText(t, isApiError(e) ? e.code : 'E_INTERNAL'), { tone: 'danger' })
+      toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_INTERNAL'), { tone: 'danger' })
     } finally {
       setImportingKey(null)
     }

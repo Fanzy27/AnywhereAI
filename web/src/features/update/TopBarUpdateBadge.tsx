@@ -1,7 +1,7 @@
 import './top-bar-update.css'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
-import { AlertTriangle, ArrowUpCircle, CheckCircle2, Clock, Copy, Download, ExternalLink, RefreshCw, RotateCcw, ShieldCheck, X } from 'lucide-react'
+import { AlertTriangle, ArrowUpCircle, CheckCircle2, Clock, Copy, Download, ExternalLink, RefreshCw, RotateCcw, ShieldCheck, Sparkles, X } from 'lucide-react'
 import { Button, Pill, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -12,17 +12,22 @@ import {
   formatBytes,
   formatSpeed,
   hasVisibleUpdateBadge,
+  isNewerVersion,
   parseReleaseNotesBlocks,
+  quotePosixShellUrl,
   type ReleaseNoteBlock,
 } from './updateModel'
 import {
+  applyWebHotUpdate,
   cancelAppUpdateDownload,
+  cancelWebHotUpdate,
   clearJustUpdatedNotice,
   dismissBannerForSession,
   dismissUpdateReminder,
   downloadAppUpdate,
   fetchRunningSessionsCount,
   installAndRestartUpdate,
+  openAndroidInstallPermission,
   openUpdateDownload,
   setInstallWhenIdle,
   useAppUpdate,
@@ -225,34 +230,51 @@ export function TopBarUpdateBadge({
 
   const notesBlocks = useMemo(() => parseReleaseNotesBlocks(state.releaseNotes), [state.releaseNotes])
 
+  const debCurlCmd = useMemo(() => {
+    const quoted = quotePosixShellUrl(state.downloadUrl)
+    return quoted ? `curl -fsSL ${quoted} -o /tmp/AnywhereAI.deb && sudo dpkg -i /tmp/AnywhereAI.deb` : null
+  }, [state.downloadUrl])
+
   const onCopyDebCommand = useCallback(async () => {
-    if (!state.downloadUrl) return
-    const cmd = `curl -fsSL ${state.downloadUrl} -o /tmp/AnywhereAI.deb && sudo dpkg -i /tmp/AnywhereAI.deb`
-    const ok = await copyText(cmd)
+    if (!debCurlCmd) return
+    const ok = await copyText(debCurlCmd)
     if (ok) toast(t('update.action.copiedCmd'), { tone: 'ok' })
-  }, [state.downloadUrl, toast, t])
+  }, [debCurlCmd, toast, t])
 
   if (!visible) return null
 
   const plat = nativePlatform()
+  const webHot = state.webHotUpdate || null
+  const hotAvailable = Boolean(webHot?.available)
+  const hotBusy = webHot?.phase === 'downloading' || webHot?.phase === 'verifying' || webHot?.phase === 'applying'
+  const hotError = webHot?.phase === 'error' ? webHot.error : null
+  const nativeHasNewer = Boolean(state.latestVersion && isNewerVersion(state.latestVersion, state.currentVersion))
+  const hotOnlyUpdate = hotAvailable && !nativeHasNewer
+  const displayFromVersion = hotOnlyUpdate && webHot?.activeWebVersion ? webHot.activeWebVersion : state.currentVersion
+  const displayTargetVersion = (hotOnlyUpdate ? webHot?.availableVersion : state.latestVersion) ?? webHot?.availableVersion ?? state.currentVersion
   const isReady = state.phase === 'downloaded'
   const isDownloading = state.phase === 'downloading'
   const isVerifying = state.phase === 'verifying'
   const isInstalling = state.phase === 'installing'
   const isError = state.phase === 'error'
+  const isWindowsInstaller = state.installKind === 'installer'
+  const isAndroidApk = state.installKind === 'apk'
 
   let pillLabel = t(phone ? 'update.pill.availableShort' : 'update.pill.available')
   if (isDownloading) pillLabel = t('update.pill.downloading', { pct: state.progress?.percent ?? 0 })
-  else if (isVerifying) pillLabel = t('update.pill.verifying')
-  else if (isInstalling) pillLabel = t('update.pill.installing')
+  else if (hotBusy && webHot?.phase === 'downloading') pillLabel = t('update.pill.downloading', { pct: webHot.progress?.percent ?? 0 })
+  else if (isVerifying || webHot?.phase === 'verifying') pillLabel = t('update.pill.verifying')
+  else if (isInstalling || webHot?.phase === 'applying') pillLabel = t('update.pill.installing')
   else if (isReady) pillLabel = t(waitForIdle ? 'update.pill.waitingIdle' : 'update.pill.ready')
   else if (isError) pillLabel = t('update.pill.error')
 
-  const strategyLabel = state.canInstallInApp
-    ? t('update.pop.strategy.inApp')
-    : plat === 'ios'
-      ? t('update.pop.strategy.testflight')
-      : t('update.pop.strategy.remind')
+  const strategyLabel = hotAvailable && !state.canInstallInApp
+    ? t('update.pop.strategy.hotReload')
+    : state.canInstallInApp
+      ? t('update.pop.strategy.inApp')
+      : plat === 'ios'
+        ? t('update.pop.strategy.testflight')
+        : t('update.pop.strategy.remind')
 
   const downloadActionLabel = plat === 'ios'
     ? t('update.action.openTestFlight')
@@ -260,13 +282,25 @@ export function TopBarUpdateBadge({
       ? t('update.action.downloadApk')
       : t('update.action.openDownload')
 
+  const readyActionLabel = isWindowsInstaller
+    ? t('update.action.launchInstaller')
+    : isAndroidApk
+      ? t('update.action.installApk')
+      : t('update.action.restartNow')
+
   const unavailableReasonKey = state.inAppUnavailableReason
     ? `update.reason.${state.inAppUnavailableReason}`
     : (plat === 'ios' ? 'update.reason.ios' : plat === 'android' ? 'update.reason.android' : plat === 'web' ? 'update.reason.web' : '')
+  const unavailableReasonText = unavailableReasonKey ? t(unavailableReasonKey) : ''
+  const hasUnavailableReason = Boolean(unavailableReasonText && unavailableReasonText !== unavailableReasonKey)
 
   const errKey = state.error?.code ? `update.err.${state.error.code}` : 'update.err.generic'
   const errTranslated = t(errKey)
   const errDisplay = errTranslated === errKey ? t('update.err.generic') : errTranslated
+
+  const hotErrKey = hotError?.code ? `update.err.${hotError.code}` : 'update.err.generic'
+  const hotErrTranslated = t(hotErrKey)
+  const hotErrDisplay = hotErrTranslated === hotErrKey ? t('update.err.generic') : hotErrTranslated
 
   const publishedDate = formatPublishedDate(state.publishedAt)
 
@@ -282,16 +316,16 @@ export function TopBarUpdateBadge({
           open && 'is-open',
         )}
         onClick={() => setOpen((v) => !v)}
-        aria-label={t('update.pill.aria', { version: state.latestVersion ?? '' })}
-        title={t('update.pill.aria', { version: state.latestVersion ?? '' })}
+        aria-label={t('update.pill.aria', { version: displayTargetVersion })}
+        title={t('update.pill.aria', { version: displayTargetVersion })}
         aria-expanded={open}
         aria-haspopup="dialog"
         data-testid="topbar-update-pill"
         data-phase={state.phase}
-        data-version={state.latestVersion ?? ''}
+        data-version={displayTargetVersion}
       >
         <span className="strip-update-ic" aria-hidden>
-          {isReady ? <RotateCcw size={12} strokeWidth={2} /> : isDownloading || isVerifying ? <Download size={12} strokeWidth={2} /> : <ArrowUpCircle size={13} strokeWidth={1.9} />}
+          {isReady ? <RotateCcw size={12} strokeWidth={2} /> : isDownloading || isVerifying || hotBusy ? <Download size={12} strokeWidth={2} /> : <ArrowUpCircle size={13} strokeWidth={1.9} />}
         </span>
         <span>{pillLabel}</span>
       </button>
@@ -368,10 +402,11 @@ export function TopBarUpdateBadge({
               </div>
               <div className="aa-upd-meta-row">
                 <span className="aa-upd-ver">
-                  {t('update.pop.versionArrow', { from: state.currentVersion, to: state.latestVersion ?? state.currentVersion })}
+                  {t('update.pop.versionArrow', { from: displayFromVersion, to: displayTargetVersion })}
                 </span>
                 {publishedDate && <span>· {t('update.pop.publishedAt', { date: publishedDate })}</span>}
-                {state.downloadSize > 0 && <span>· {formatBytes(state.downloadSize)}</span>}
+                {!hotOnlyUpdate && state.downloadSize > 0 && <span>· {formatBytes(state.downloadSize)}</span>}
+                {hotOnlyUpdate && (webHot?.downloadSize || 0) > 0 && <span>· {formatBytes(webHot?.downloadSize || 0)}</span>}
               </div>
             </div>
             <button
@@ -426,14 +461,89 @@ export function TopBarUpdateBadge({
               </div>
             )}
 
+            {/* Lightweight Web UI Hot-Update fast-path (when compatible with running native shell) */}
+            {hotAvailable && !hotBusy && !isDownloading && !isVerifying && !isInstalling && !isReady && (
+              <div className="aa-upd-callout is-safe" data-testid="update-hot-reload-banner">
+                <Sparkles size={15} className="aa-upd-callout-ic" aria-hidden />
+                <div className="stack gap-2" style={{ flex: 1 }}>
+                  <span>
+                    {t('update.hot.banner', {
+                      version: webHot?.availableVersion ?? state.latestVersion ?? '',
+                      size: formatBytes(webHot?.downloadSize || 0),
+                    })}
+                  </span>
+                  <div>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      icon={Sparkles}
+                      data-testid="update-hot-reload-btn"
+                      onClick={() => void applyWebHotUpdate()}
+                    >
+                      {t('update.action.hotReload', { size: formatBytes(webHot?.downloadSize || 0) })}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {hotBusy && webHot && (
+              <div className="aa-upd-progress-card" data-testid="update-hot-progress-card">
+                <div className="aa-upd-progress-top">
+                  <span>
+                    {webHot.phase === 'downloading'
+                      ? t('update.progress.downloading', { version: webHot.availableVersion ?? '', pct: webHot.progress?.percent ?? 0 })
+                      : webHot.phase === 'verifying'
+                        ? t('update.progress.verifying')
+                        : t('update.hot.applying')}
+                  </span>
+                  {webHot.phase === 'downloading' && webHot.progress && webHot.progress.bytesPerSecond > 0 && (
+                    <span>{formatSpeed(webHot.progress.bytesPerSecond)}</span>
+                  )}
+                </div>
+                <div className="aa-upd-bar-track" role="progressbar" aria-valuenow={webHot.progress?.percent ?? 0} aria-valuemin={0} aria-valuemax={100}>
+                  <div
+                    className={cx('aa-upd-bar-fill', webHot.phase !== 'downloading' && 'is-indeterminate')}
+                    style={webHot.phase === 'downloading' ? { width: `${Math.max(3, webHot.progress?.percent ?? 0)}%` } : undefined}
+                  />
+                </div>
+              </div>
+            )}
+
+            {webHot?.phase === 'rolled-back' && (
+              <div className="aa-upd-callout is-warn">
+                <AlertTriangle size={15} className="aa-upd-callout-ic" aria-hidden />
+                <span>{t('update.hot.rolledBack')}</span>
+              </div>
+            )}
+
+            {hotError && (
+              <div className="aa-upd-callout is-err" role="alert" data-testid="update-hot-error-banner">
+                <AlertTriangle size={15} className="aa-upd-callout-ic" aria-hidden />
+                <div className="stack gap-1">
+                  <span>{hotErrDisplay}</span>
+                  {hotError.detail && (
+                    <span style={{ opacity: 0.8, wordBreak: 'break-word' }}>{hotError.detail}</span>
+                  )}
+                </div>
+              </div>
+            )}
+
             {/* Pre-restart handoff checks when update is downloaded & verified */}
             {isReady && (
               <>
-                <div className="aa-upd-callout is-safe">
-                  <ShieldCheck size={15} className="aa-upd-callout-ic" aria-hidden />
-                  <span>{t('update.handoff.safe')}</span>
-                </div>
-                {activeTaskCount > 0 && (
+                {isAndroidApk && state.needsInstallPermission ? (
+                  <div className="aa-upd-callout is-warn" data-testid="update-android-perm-callout">
+                    <AlertTriangle size={15} className="aa-upd-callout-ic" aria-hidden />
+                    <span>{t('update.android.needPerm')}</span>
+                  </div>
+                ) : (
+                  <div className="aa-upd-callout is-safe">
+                    <ShieldCheck size={15} className="aa-upd-callout-ic" aria-hidden />
+                    <span>{t('update.handoff.safe')}</span>
+                  </div>
+                )}
+                {!isAndroidApk && activeTaskCount > 0 && (
                   <div className="aa-upd-callout is-warn" data-testid="update-active-tasks-warn">
                     <AlertTriangle size={15} className="aa-upd-callout-ic" aria-hidden />
                     <span>
@@ -447,16 +557,16 @@ export function TopBarUpdateBadge({
             )}
 
             {/* Remind-only explanation & optional .deb helper */}
-            {!state.canInstallInApp && !isError && unavailableReasonKey && (
+            {!state.canInstallInApp && !hotOnlyUpdate && !isError && hasUnavailableReason && (
               <div className="aa-upd-callout">
                 <CheckCircle2 size={14} className="aa-upd-callout-ic" aria-hidden />
-                <span>{t(unavailableReasonKey)}</span>
+                <span>{unavailableReasonText}</span>
               </div>
             )}
 
-            {!state.canInstallInApp && state.platformKey === 'linux-x64-deb' && state.downloadUrl && (
+            {!state.canInstallInApp && !hotOnlyUpdate && state.platformKey === 'linux-x64-deb' && debCurlCmd && (
               <div className="aa-upd-cmd-row">
-                <code>curl -fsSL {state.downloadUrl} -o /tmp/AnywhereAI.deb &amp;&amp; sudo dpkg -i /tmp/AnywhereAI.deb</code>
+                <code>{debCurlCmd}</code>
                 <Button size="sm" variant="ghost" icon={Copy} onClick={() => void onCopyDebCommand()}>
                   {t('common.copy')}
                 </Button>
@@ -498,13 +608,31 @@ export function TopBarUpdateBadge({
             </div>
 
             <div className="aa-upd-foot-actions">
+              {hotBusy && webHot?.phase === 'downloading' && (
+                <Button size="sm" variant="secondary" onClick={() => void cancelWebHotUpdate()}>
+                  {t('update.action.cancel')}
+                </Button>
+              )}
+
               {isDownloading && (
                 <Button size="sm" variant="secondary" onClick={() => void cancelAppUpdateDownload()}>
                   {t('update.action.cancel')}
                 </Button>
               )}
 
-              {isReady && activeTaskCount > 0 && !waitForIdle && (
+              {isReady && isAndroidApk && state.needsInstallPermission && (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon={ExternalLink}
+                  data-testid="update-android-perm-btn"
+                  onClick={() => void openAndroidInstallPermission()}
+                >
+                  {t('update.action.grantInstallPerm')}
+                </Button>
+              )}
+
+              {isReady && !isAndroidApk && activeTaskCount > 0 && !waitForIdle && (
                 <>
                   <Button
                     size="sm"
@@ -527,13 +655,13 @@ export function TopBarUpdateBadge({
                 </>
               )}
 
-              {isReady && activeTaskCount > 0 && waitForIdle && (
+              {isReady && !isAndroidApk && activeTaskCount > 0 && waitForIdle && (
                 <Button size="sm" variant="secondary" onClick={() => setInstallWhenIdle(false)}>
                   {t('update.action.cancelWait')}
                 </Button>
               )}
 
-              {isReady && activeTaskCount === 0 && (
+              {isReady && ((isAndroidApk && !state.needsInstallPermission) || (!isAndroidApk && activeTaskCount === 0)) && (
                 <Button
                   size="sm"
                   variant="primary"
@@ -541,11 +669,11 @@ export function TopBarUpdateBadge({
                   data-testid="update-install-restart-btn"
                   onClick={() => void installAndRestartUpdate()}
                 >
-                  {t('update.action.restartNow')}
+                  {readyActionLabel}
                 </Button>
               )}
 
-              {state.canInstallInApp && (state.phase === 'available' || isError) && (
+              {state.canInstallInApp && !hotBusy && (state.phase === 'available' || isError) && (
                 <>
                   {!isError && (
                     <Button
@@ -571,7 +699,7 @@ export function TopBarUpdateBadge({
                 </>
               )}
 
-              {!state.canInstallInApp && !isDownloading && !isVerifying && !isInstalling && (
+              {!state.canInstallInApp && !hotOnlyUpdate && !hotBusy && !isDownloading && !isVerifying && !isInstalling && (
                 <>
                   <Button
                     size="sm"

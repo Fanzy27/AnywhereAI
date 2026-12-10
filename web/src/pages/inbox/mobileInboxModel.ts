@@ -63,6 +63,10 @@ export interface MobileInboxCardItem {
   completed?: boolean
   outcomeLabel?: string
   outcomeTone?: 'ok' | 'rej' | 'muted'
+  /** Optional parent ticket linkage for visual sibling sub-ticket grouping (`父任务名 · X/Y 已就绪`). */
+  parentTaskId?: string
+  parentTaskTitle?: string
+  siblingBadge?: string
 }
 
 export interface MobileInboxGroup {

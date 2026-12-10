@@ -6,10 +6,10 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from 'react'
 import {
-  Calendar,
   Check,
   CheckSquare,
   Columns3,
+  FileText,
   List,
   MoreHorizontal,
   Plus,
@@ -21,7 +21,7 @@ import {
 import type { PageProps } from '../../App'
 import type { TodoItem } from '../../data/types'
 import { ymd } from '../../lib/clock'
-import { useT } from '../../lib/i18n'
+import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isImeEvent } from '../../ui/ime'
 import { SwipeActionRow } from '../../ui/SwipeActionRow'
@@ -32,14 +32,14 @@ import {
   Check_,
   ConfirmDialog,
   ContextMenu,
-  Pill,
   SelectField,
   cx,
   useListLongPress,
   type ContextMenuAnchor,
 } from '../../ui'
-import { TodoDetailSheet, TodoLaunchPopover, TodoSessionChip } from '../../features/todo-launch'
+import { TodoDetailSheet, TodoLaunchPopover, TodoRow, TodoSessionChip } from '../../features/todo-launch'
 import { buildTodoContextMenu } from '../../features/todo-launch/todoContextMenu'
+import { formatCompactTodoDue } from './todayModel'
 import {
   DEFAULT_TODO_BOARD_FILTER,
   TODO_BOARD_COLUMNS,
@@ -49,7 +49,7 @@ import {
   groupTodosByColumn,
   loadTodoBoardFilter,
   saveTodoBoardFilter,
-  todoColumnOf,
+  todoProjectKeyOf,
   type TodoBoardColumnId,
   type TodoBoardDueFilter,
   type TodoBoardFilter,
@@ -60,13 +60,16 @@ import {
 export function TodoBoard({
   go,
   initialStatus,
+  initialTodoId,
   compact,
 }: {
   go: PageProps['go']
   initialStatus?: TodoBoardStatusFilter
+  initialTodoId?: string
   compact?: boolean
 }) {
   const t = useT()
+  const lang = useLang()
   const {
     todos,
     sessions,
@@ -117,7 +120,13 @@ export function TodoBoard({
   const [dropCol, setDropCol] = useState<TodoBoardColumnId | null>(null)
 
   // Detail sheet / Launch popover / Context menu / Inline reschedule
-  const [detailTodoId, setDetailTodoId] = useState<string | null>(null)
+  const [detailTodoId, setDetailTodoId] = useState<string | null>(() => initialTodoId ?? null)
+  const appliedInitialTodoRef = useRef<string | undefined>(initialTodoId)
+  useEffect(() => {
+    if (!initialTodoId || appliedInitialTodoRef.current === initialTodoId) return
+    appliedInitialTodoRef.current = initialTodoId
+    setDetailTodoId(initialTodoId)
+  }, [initialTodoId])
   const [launchTodoId, setLaunchTodoId] = useState<string | null>(null)
   const [editingDueId, setEditingDueId] = useState<string | null>(null)
   const [ctxMenu, setCtxMenu] = useState<{ todo: TodoItem; anchor: ContextMenuAnchor } | null>(null)
@@ -276,9 +285,9 @@ export function TodoBoard({
     label: t(`todo.board.col.${c}`),
   }))
 
-  const renderDueChip = (todo: TodoItem) => {
-    const overdue = Boolean(todo.due && todo.due < today && !todo.done)
-    const isTodayDue = todo.due === today
+  const hideBoardProject = filter.project !== 'all' && filter.project !== 'no_project'
+
+  const renderCardDue = (todo: TodoItem) => {
     if (editingDueId === todo.id) {
       return (
         <span className="tb-due-editor" onClick={(e) => e.stopPropagation()}>
@@ -315,10 +324,16 @@ export function TodoBoard({
         </span>
       )
     }
+    if (!todo.due) return null
+    const compactDue = formatCompactTodoDue(todo.due, today, lang, {
+      todayText: t('today.tl.dueShortToday'),
+      overdueText: (n) => t('today.tl.dueShortOverdue', { n }),
+    })
+    const tone = todo.done && compactDue.tone === 'overdue' ? 'normal' : compactDue.tone
     return (
       <button
         type="button"
-        className={cx('tb-due-chip', overdue && 'is-overdue', isTodayDue && 'is-today', !todo.due && 'is-empty')}
+        className={cx('tb-due-inline', `is-${tone}`)}
         onClick={(e) => {
           e.stopPropagation()
           setEditingDueId(todo.id)
@@ -326,15 +341,17 @@ export function TodoBoard({
         title={t('todo.board.reschedule')}
         data-testid={`tb-due-${todo.id}`}
       >
-        <Calendar size={11} aria-hidden />
-        <span>{todo.due ? (todo.due === today ? t('docs.allTodos.due.today') : todo.due.slice(5)) : t('todo.board.setDue')}</span>
+        {compactDue.label}
       </button>
     )
   }
 
-  const renderCard = (todo: TodoItem, col: TodoBoardColumnId) => {
+  const renderCard = (todo: TodoItem, _col: TodoBoardColumnId) => {
     const checked = selectedIds.has(todo.id)
     const lp = longPress.bind(todo)
+    const showProj = !hideBoardProject && Boolean(todo.project)
+    const dueEl = renderCardDue(todo)
+    const hasMeta = showProj || Boolean(dueEl)
     const card = (
       <article
         key={todo.id}
@@ -362,7 +379,12 @@ export function TodoBoard({
               data-testid={`tb-select-${todo.id}`}
             />
           ) : (
-            <Check_ checked={todo.done} onChange={() => toggleTodo(todo.id)} label={todo.text} />
+            <Check_
+              checked={todo.done}
+              priority={todo.done ? undefined : todo.priority}
+              onChange={() => toggleTodo(todo.id)}
+              label={todo.text}
+            />
           )}
           <button
             type="button"
@@ -386,32 +408,21 @@ export function TodoBoard({
           </button>
         </div>
 
-        <div className="tb-card-meta">
-          {todo.priority && (
-            <Pill tone={todo.priority === 'high' ? 'danger' : todo.priority === 'medium' ? 'warn' : undefined}>
-              {t(`todoLaunch.prio.${todo.priority}`)}
-            </Pill>
-          )}
-          {todo.project && (
-            <span className="tb-proj-pill clamp-1" title={todo.project}>{todo.project}</span>
-          )}
-          {renderDueChip(todo)}
-        </div>
+        {hasMeta && (
+          <div className="tb-card-meta">
+            {showProj && <span className="tb-meta-proj clamp-1" title={todo.project}>{todo.project}</span>}
+            {showProj && dueEl && <span className="tb-meta-sep" aria-hidden>·</span>}
+            {dueEl}
+          </div>
+        )}
 
         <div className="tb-card-foot">
-          <SelectField
-            variant="compact"
-            className="tb-status-sel"
-            value={col}
-            ariaLabel={t('todo.board.moveCol')}
-            sheetTitle={t('todo.board.moveCol')}
-            options={columnOptions}
-            onChange={(v) => moveToColumn(todo.id, v as TodoBoardColumnId)}
-          />
           <TodoSessionChip
             todo={todo}
             onOpenSession={(sid) => go('chat', sid)}
-            onStart={() => setLaunchTodoId(todo.id)}
+            onStart={!compact && !todo.done ? () => setLaunchTodoId(todo.id) : undefined}
+            hideStart={compact}
+            compact={compact}
           />
         </div>
       </article>
@@ -615,16 +626,6 @@ export function TodoBoard({
           <div className="tb-mode-seg" role="group" aria-label={t('todo.board.modeLabel')}>
             <button
               type="button"
-              className={cx('tb-mode-btn', filter.mode === 'kanban' && 'active')}
-              aria-pressed={filter.mode === 'kanban'}
-              onClick={() => setFilter((f) => ({ ...f, mode: 'kanban', status: 'all' }))}
-              data-testid="tb-mode-kanban"
-            >
-              <Columns3 size={13} aria-hidden />
-              <span>{t('todo.board.mode.kanban')}</span>
-            </button>
-            <button
-              type="button"
               className={cx('tb-mode-btn', filter.mode === 'list' && 'active')}
               aria-pressed={filter.mode === 'list'}
               onClick={() => setFilter((f) => ({ ...f, mode: 'list' }))}
@@ -633,7 +634,29 @@ export function TodoBoard({
               <List size={13} aria-hidden />
               <span>{t('todo.board.mode.list')}</span>
             </button>
+            <button
+              type="button"
+              className={cx('tb-mode-btn', filter.mode === 'kanban' && 'active')}
+              aria-pressed={filter.mode === 'kanban'}
+              onClick={() => setFilter((f) => ({ ...f, mode: 'kanban', status: 'all' }))}
+              data-testid="tb-mode-kanban"
+            >
+              <Columns3 size={13} aria-hidden />
+              <span>{t('todo.board.mode.kanban')}</span>
+            </button>
           </div>
+          {!compact && (
+            <button
+              type="button"
+              className="tb-source-doc-btn"
+              onClick={() => go('docs', 'inbox/tasks')}
+              title={t('todo.board.openSourceDoc')}
+              aria-label={t('todo.board.openSourceDoc')}
+              data-testid="tb-open-source-doc"
+            >
+              <FileText size={14} aria-hidden />
+            </button>
+          )}
         </div>
       </div>
 
@@ -777,77 +800,29 @@ export function TodoBoard({
             <div className="tb-empty">{t('docs.query.empty')}</div>
           ) : (
             visibleTodos.map((todo) => {
-              const col = todoColumnOf(todo, sessions)
-              const checked = selectedIds.has(todo.id)
-              const lp = longPress.bind(todo)
+              const projKey = todoProjectKeyOf(todo)
               return (
-                <div
+                <TodoRow
                   key={todo.id}
-                  className={cx('tb-list-row', todo.done && 'is-done', checked && 'is-selected')}
-                  data-todo-id={todo.id}
-                  data-testid={`tb-list-row-${todo.id}`}
-                  onContextMenu={(e) => {
-                    e.preventDefault()
-                    e.stopPropagation()
-                    setCtxMenu({ todo, anchor: { kind: 'point', x: e.clientX, y: e.clientY } })
-                  }}
-                  {...lp}
-                >
-                  {batchMode ? (
-                    <input
-                      type="checkbox"
-                      className="tb-batch-cb"
-                      checked={checked}
-                      onChange={() => toggleSelect(todo.id)}
-                      aria-label={t('todo.board.selectItem', { text: todo.text })}
-                      data-testid={`tb-select-${todo.id}`}
-                    />
-                  ) : (
-                    <Check_ checked={todo.done} onChange={() => toggleTodo(todo.id)} label={todo.text} />
-                  )}
-                  <button
-                    type="button"
-                    className={cx('tb-list-title', todo.done && 'is-struck')}
-                    onClick={() => setDetailTodoId(todo.id)}
-                    data-testid={`tb-open-${todo.id}`}
-                  >
-                    {todo.text}
-                  </button>
-                  <div className="tb-list-meta">
-                    {todo.project && <span className="tb-proj-pill">{todo.project}</span>}
-                    {todo.priority && (
-                      <Pill tone={todo.priority === 'high' ? 'danger' : todo.priority === 'medium' ? 'warn' : undefined}>
-                        {t(`todoLaunch.prio.${todo.priority}`)}
-                      </Pill>
-                    )}
-                    {renderDueChip(todo)}
-                    <SelectField
-                      variant="compact"
-                      className="tb-status-sel"
-                      value={col}
-                      ariaLabel={t('todo.board.moveCol')}
-                      sheetTitle={t('todo.board.moveCol')}
-                      options={columnOptions}
-                      onChange={(v) => moveToColumn(todo.id, v as TodoBoardColumnId)}
-                    />
-                    <TodoSessionChip
-                      todo={todo}
-                      onOpenSession={(sid) => go('chat', sid)}
-                      onStart={() => setLaunchTodoId(todo.id)}
-                    />
-                    <button
-                      type="button"
-                      className="tb-card-more"
-                      aria-label={t('common.moreActions')}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        setCtxMenu({ todo, anchor: { kind: 'rect', rect: e.currentTarget.getBoundingClientRect() } })
-                      }}
-                    >
-                      <MoreHorizontal size={14} aria-hidden />
-                    </button>
-                  </div>
-                </div>
+                  as="div"
+                  todo={todo}
+                  today={today}
+                  phone={Boolean(compact)}
+                  variant="list"
+                  hideProject={hideBoardProject}
+                  onClickProject={projKey ? () => setFilter((f) => ({ ...f, project: projKey })) : undefined}
+                  batchMode={batchMode}
+                  selected={selectedIds.has(todo.id)}
+                  onToggleSelect={() => toggleSelect(todo.id)}
+                  onToggle={() => toggleTodo(todo.id)}
+                  onOpenDetail={() => setDetailTodoId(todo.id)}
+                  onStart={!todo.done ? () => setLaunchTodoId(todo.id) : undefined}
+                  onOpenSession={(sid) => go('chat', sid)}
+                  onDelete={() => deleteTodo(todo.id)}
+                  onOpenMenu={(anchor) => setCtxMenu({ todo, anchor })}
+                  swipeEnabled={Boolean(compact)}
+                  testId={`tb-list-row-${todo.id}`}
+                />
               )
             })
           )}
@@ -860,6 +835,8 @@ export function TodoBoard({
           open={true}
           todo={detailTodo}
           onClose={() => setDetailTodoId(null)}
+          onStart={!detailTodo.done ? () => setLaunchTodoId(detailTodo.id) : undefined}
+          onOpenSession={(sid) => { setDetailTodoId(null); go('chat', sid) }}
           onOpenDoc={(path) => { setDetailTodoId(null); go('docs', path) }}
         />
       )}

@@ -678,12 +678,15 @@
   overflow-wrap: normal;
 }
 .ext-acc-md div:has(> table),
-.ext-acc-md .md-table-wide {
+.ext-acc-md .md-table-wide,
+.ext-acc-md .md-table-wide:hover,
+.ext-acc-md .md-table-wide:focus-visible {
   display: block;
   width: 100%;
   max-width: 100%;
   overflow-x: auto !important;
-  overflow-y: hidden;
+  overflow-y: hidden !important;
+  padding-bottom: 0 !important;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
   touch-action: pan-x pan-y;
@@ -697,6 +700,7 @@
   width: max-content;
   min-width: 100%;
   max-width: none;
+  margin: 0;
   border-collapse: collapse;
   font-size: 0.93em;
 }
@@ -919,8 +923,10 @@
   gap: 8px; flex-wrap: wrap;
 }
 .ext-acc-dock-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.ext-acc-reject-btn { color: var(--danger); }
-.ext-acc-reject-btn:hover:not(:disabled) { color: var(--danger); background: var(--danger-soft); }
+.ext-acc-reject-btn { color: var(--text-3); }
+.ext-acc-reject-btn:hover:not(:disabled) { color: var(--text-2); background: var(--surface-2); }
+.ext-acc-cancel-ticket-btn { color: var(--text-3); font-size: var(--fs-xs); }
+.ext-acc-cancel-ticket-btn:hover:not(:disabled) { color: var(--danger); background: var(--danger-soft); }
 
 @media (max-width: 719px) {
   .ext-acc { gap: 13px; }
@@ -986,3 +992,126 @@
   cursor: pointer; font: inherit; transition: color var(--t-micro), background var(--t-micro);
 }
 .ext-more-btn:hover { color: var(--accent); background: var(--surface-2); }
+
+/* v4 Collaboration UX: Deliverable Markdown chips, Sync to Docs, Diff Snapshot, Liveness & Cancel Ticket */
+.ext-acc-att-chip.is-doc-deliverable {
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--line));
+}
+.ext-acc-file-chip-wrap {
+  display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; max-width: 100%;
+}
+.ext-acc-sync-btn {
+  display: inline-flex; align-items: center; gap: 4px;
+  height: 26px; padding: 0 8px; border-radius: 7px;
+  border: 1px solid var(--line); background: transparent;
+  color: var(--text-3); font-size: 11px; white-space: nowrap; cursor: pointer;
+  transition: background var(--t-micro), color var(--t-micro), border-color var(--t-micro);
+}
+.ext-acc-sync-btn:hover:not(:disabled) {
+  background: var(--surface-2); border-color: var(--line-strong); color: var(--text);
+}
+.ext-acc-sync-btn:disabled { opacity: .45; cursor: not-allowed; }
+.ext-acc-sync-btn.is-saved {
+  color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, var(--line));
+  background: color-mix(in srgb, var(--ok) 8%, transparent);
+}
+.ext-diff-snap {
+  border: 1px solid var(--line); border-radius: 10px;
+  background: var(--surface-2); overflow: hidden;
+}
+.ext-diff-snap-head {
+  width: 100%; display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; padding: 8px 11px; border: 0; background: transparent;
+  color: var(--text); font-size: var(--fs-xs); text-align: left; cursor: pointer;
+}
+.ext-diff-snap-head:disabled { cursor: default; }
+.ext-diff-snap-head:hover:not(:disabled) { background: var(--surface-3); }
+.ext-diff-snap-left { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.ext-diff-snap-summary { font-weight: 500; font-variant-numeric: tabular-nums; }
+.ext-diff-snap-toggle {
+  display: inline-flex; align-items: center; gap: 3px;
+  color: var(--text-3); font-size: 11px; white-space: nowrap;
+}
+.ext-diff-test-pill {
+  display: inline-flex; align-items: center; gap: 3px;
+  padding: 1px 6px; border-radius: 999px; font-size: 10.5px;
+  background: var(--surface); color: var(--text-2); border: 1px solid var(--line);
+}
+.ext-diff-test-pill.is-ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, var(--line)); }
+.ext-diff-test-pill.is-fail { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 35%, var(--line)); }
+.ext-diff-snap-body {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 8px 11px 10px; border-top: 1px solid var(--line); background: var(--bg);
+}
+.ext-diff-file-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.ext-diff-file-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-family: var(--mono); font-size: 11.5px;
+}
+.ext-diff-file-path { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ext-diff-file-stat { display: inline-flex; gap: 6px; flex: none; font-variant-numeric: tabular-nums; }
+.ext-diff-file-stat .is-add { color: var(--ok); }
+.ext-diff-file-stat .is-del { color: var(--danger); }
+.ext-diff-pre {
+  margin: 0; padding: 8px 10px; border-radius: 7px;
+  background: var(--surface-2); border: 1px solid var(--line);
+  font-family: var(--mono); font-size: 11px; line-height: 1.48;
+  max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; color: var(--text-2);
+}
+.ext-diff-test-sec { display: flex; flex-direction: column; gap: 4px; }
+.ext-chat-status-dot.is-pulse {
+  animation: ext-pulse 1.6s ease-in-out infinite;
+}
+@keyframes ext-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: .45; transform: scale(.86); }
+}
+.ext-liveness-detail {
+  margin: 0; padding: 0 14px 10px; font-size: var(--fs-xs); color: var(--text-2); line-height: 1.5;
+}
+.ext-liveness-acts {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 0 14px 10px;
+}
+.ext-chat-turn.is-liveness-err .ext-chat-agent-bubble,
+.ext-chat-turn.is-liveness-stall .ext-chat-agent-bubble {
+  border-color: color-mix(in srgb, var(--warn) 40%, var(--line));
+}
+.ext-turn-banner.is-fallback,
+.ext-turn-banner.is-paused {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  margin: 2px 0 0; padding: 6px 10px; border-radius: 8px;
+  font-size: var(--fs-xs); color: var(--text-2);
+  background: var(--surface-2); border-left: 2px solid var(--warn);
+}
+.ext-turn-banner.is-paused {
+  justify-content: flex-start;
+  border-left-color: var(--text-3);
+}
+.ext-cancel-modal { display: flex; flex-direction: column; gap: 12px; }
+.ext-cancel-hint { margin: 0; font-size: var(--fs-sm); color: var(--text-2); line-height: 1.55; }
+.ext-cancel-loading { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-xs); color: var(--text-3); }
+.ext-cancel-dirty {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 9px 11px; border-radius: 9px;
+  background: color-mix(in srgb, var(--warn) 10%, var(--surface-2));
+  border: 1px solid color-mix(in srgb, var(--warn) 30%, var(--line));
+}
+.ext-cancel-dirty-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.ext-cancel-dirty-copy { display: inline-flex; align-items: center; gap: 7px; font-size: var(--fs-xs); color: var(--text); }
+.ext-cancel-dirty-list {
+  margin: 0; padding: 6px 0 0; list-style: none;
+  border-top: 1px solid color-mix(in srgb, var(--warn) 24%, var(--line));
+  display: flex; flex-direction: column; gap: 2px;
+}
+.ext-cancel-dirty-item,
+.ext-cancel-dirty-more {
+  font-family: var(--mono); font-size: 11px; color: var(--text-2);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ext-cancel-dirty-more { color: var(--text-3); }
+.ext-cancel-todo-opt {
+  display: inline-flex; align-items: center; gap: 8px; font-size: var(--fs-sm); color: var(--text); cursor: pointer;
+}
+.ext-cancel-acts { display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px; }

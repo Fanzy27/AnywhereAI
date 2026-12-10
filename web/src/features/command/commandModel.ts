@@ -1032,7 +1032,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
     }
   }
 
-  // 6. Todos (local + remote deduped by id; never expose sealed/ todos; line-targeted!)
+  // 6. Todos (local + remote deduped by id; never expose sealed/ todos; routes directly to Today TodoBoard + detail sheet!)
   const todoMap = new Map<string, CommandItem>()
   if (allow('todo') && (ql || scope === 'todo')) {
     for (const td of input.todos) {
@@ -1046,15 +1046,19 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
         id: `todo:${td.id}`,
         group: 'todo',
         title: td.text,
-        subtitle: [td.project, td.due, docPath, line ? t('cmd.lineRef', { n: line }) : undefined].filter(Boolean).join(' · ') || 'inbox/tasks',
+        subtitle: [td.project, td.due].filter(Boolean).join(' · ') || docPath,
         ...(td.done ? { badge: t('common.done') } : {}),
         ...(line !== undefined ? { line } : {}),
         score: sc + (td.done ? 0 : 10),
         exec: {
           kind: 'nav',
-          page: 'docs',
-          param: docPath,
-          ...(line !== undefined || ql ? { query: { ...(line !== undefined ? { line } : {}), ...(ql ? { q } : {}) } } : {}),
+          page: 'today',
+          param: 'board',
+          query: {
+            todo: td.id,
+            ...(line !== undefined ? { line } : {}),
+            ...(ql ? { q } : {}),
+          },
         },
       })
     }
@@ -1066,15 +1070,19 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
           id: `todo:${td.id}`,
           group: 'todo',
           title: td.text,
-          subtitle: [td.project, td.due, td.docPath, line ? t('cmd.lineRef', { n: line }) : undefined].filter(Boolean).join(' · '),
+          subtitle: [td.project, td.due].filter(Boolean).join(' · ') || td.docPath,
           ...(td.done ? { badge: t('common.done') } : {}),
           ...(line !== undefined ? { line } : {}),
           score: 55 + (td.done ? 0 : 10),
           exec: {
             kind: 'nav',
-            page: 'docs',
-            param: td.docPath,
-            ...(line !== undefined || ql ? { query: { ...(line !== undefined ? { line } : {}), ...(ql ? { q } : {}) } } : {}),
+            page: 'today',
+            param: 'board',
+            query: {
+              todo: td.id,
+              ...(line !== undefined ? { line } : {}),
+              ...(ql ? { q } : {}),
+            },
           },
         })
       }

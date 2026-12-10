@@ -7,7 +7,7 @@
  *   and syncs immediately to both local DSH and remote 7×24 Chief.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowRight, Cloud, CloudDownload, GitBranch, Layers, Loader2, RotateCcw, Star } from 'lucide-react'
+import { ArrowRight, Cloud, CloudDownload, GitBranch, Image as ImageIcon, Layers, Loader2, RotateCcw, Star } from 'lucide-react'
 import { Check, ChevronDown, Lock, Plus, Search, X } from '../../ui/icons'
 import { BrandIcon, type Brand } from '../../ui/brands'
 import { Button, Card, Pill, SecretInput, SelectField, cx } from '../../ui'
@@ -17,7 +17,15 @@ import type { PageProps } from '../../App'
 import { useT } from '../../lib/i18n'
 import { hubClient, useLiveMode } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
-import { notifyDesktopModelConfigured, setupValue, type GatewayModelEntry, type ModelInput } from '../../lib/setup'
+import {
+  notifyDesktopModelConfigured,
+  setupValue,
+  type GatewayModelEntry,
+  type ModelCapabilitiesMap,
+  type ModelCapabilityDeclaration,
+  type ModelInput,
+  type ModelInputModality,
+} from '../../lib/setup'
 import { invalidateAllCatalogs } from '../../lib/api/catalog'
 import { errText } from '../../features/live/errors'
 import { getPrefs, setPrefs } from './prefs'
@@ -25,6 +33,7 @@ import {
   GATEWAY_PRESETS,
   MAX_ENABLED_MODELS,
   detectPresetForUrl,
+  extractModelGatewayError,
   isLikelyChatModel,
   isValidGatewayUrl,
   normGatewayUrl,
@@ -43,6 +52,7 @@ const PRESET_BRAND_MAP: Record<string, Brand> = {
   moonshot: 'kimi',
   qwen: 'qwen',
   zhipu: 'zhipu',
+  'zhipu-coding': 'zhipu',
 }
 
 function PresetMark({ id, size = 13.5 }: { id: string; size?: number }) {
@@ -90,6 +100,100 @@ export interface ModelApiFormProps {
   go?: PageProps['go']
 }
 
+export type { ModelInputModality, ModelCapabilityDeclaration, ModelCapabilitiesMap }
+
+const FORBIDDEN_CAP_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+export function normalizeModelCapabilitiesMap(raw: unknown): ModelCapabilitiesMap {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: ModelCapabilitiesMap = {}
+  let count = 0
+  for (const [rawKey, rawVal] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= MAX_ENABLED_MODELS) break
+    const key = rawKey.trim()
+    if (!key || key.length > 200 || FORBIDDEN_CAP_KEYS.has(key)) continue
+    const arr = Array.isArray(rawVal)
+      ? rawVal
+      : (rawVal && typeof rawVal === 'object' ? ((rawVal as Record<string, unknown>)['input'] ?? (rawVal as Record<string, unknown>)['inputModalities']) : null)
+    if (!Array.isArray(arr)) continue
+    let hasText = false
+    let hasImage = false
+    for (const item of arr) {
+      if (typeof item !== 'string') continue
+      const v = item.trim().toLowerCase()
+      if (v === 'text') hasText = true
+      else if (v === 'image') hasImage = true
+    }
+    if (!hasText && !hasImage) continue
+    out[key] = { input: hasImage ? ['text', 'image'] : ['text'] }
+    count += 1
+  }
+  return out
+}
+
+export function resolveModelImageCapability(
+  modelId: string,
+  declared: ModelCapabilitiesMap,
+  gatewayInput?: readonly ModelInputModality[],
+): { enabled: boolean; source: 'manual' | 'gateway' | 'default' } {
+  const manualInput = declared[modelId]?.input
+  if (Array.isArray(manualInput) && manualInput.length > 0) {
+    return { enabled: manualInput.includes('image'), source: 'manual' }
+  }
+  if (Array.isArray(gatewayInput) && gatewayInput.length > 0) {
+    return { enabled: gatewayInput.includes('image'), source: 'gateway' }
+  }
+  return { enabled: false, source: 'default' }
+}
+
+export function toggleModelImageCapability(
+  modelId: string,
+  declared: ModelCapabilitiesMap,
+  gatewayInput?: readonly ModelInputModality[],
+): ModelCapabilitiesMap {
+  const current = resolveModelImageCapability(modelId, declared, gatewayInput)
+  const nextEnabled = !current.enabled
+  const gatewayKnown = Array.isArray(gatewayInput) && gatewayInput.length > 0
+  const gatewayHasImage = gatewayKnown && gatewayInput.includes('image')
+  const next: ModelCapabilitiesMap = { ...declared }
+  if (nextEnabled) {
+    if (gatewayHasImage) delete next[modelId]
+    else next[modelId] = { input: ['text', 'image'] }
+  } else {
+    if (gatewayHasImage) next[modelId] = { input: ['text'] }
+    else delete next[modelId]
+  }
+  return next
+}
+
+export function pruneCapabilitiesForModels(
+  declared: ModelCapabilitiesMap,
+  models: readonly string[],
+): ModelCapabilitiesMap {
+  const keep = new Set(models)
+  const out: ModelCapabilitiesMap = {}
+  for (const [id, cap] of Object.entries(declared)) {
+    if (keep.has(id) && cap?.input?.length) {
+      out[id] = { input: cap.input.includes('image') ? ['text', 'image'] : ['text'] }
+    }
+  }
+  return out
+}
+
+export function sameModelCapabilities(a: ModelCapabilitiesMap, b: ModelCapabilitiesMap): boolean {
+  const ka = Object.keys(a).sort()
+  const kb = Object.keys(b).sort()
+  if (ka.length !== kb.length) return false
+  for (let i = 0; i < ka.length; i++) {
+    const key = ka[i]
+    if (key !== kb[i]) return false
+    const ia = a[key]?.input ?? []
+    const ib = b[key]?.input ?? []
+    if (ia.length !== ib.length || ia.some((v, idx) => ib[idx] !== v)) return false
+  }
+  return true
+}
+
 interface HubChiefModelPublic {
   configured: boolean
   protocol: 'openai' | 'anthropic'
@@ -97,13 +201,14 @@ interface HubChiefModelPublic {
   baseUrl: string | null
   primaryModel: string | null
   models: string[]
+  modelCapabilities?: ModelCapabilitiesMap
   hasApiKey: boolean
   apiKeyHint: string | null
   updatedAt: number
   chiefOnline: boolean
 }
 
-type ModelRow = { id: string; name?: string; source: 'gateway' | 'custom' }
+type ModelRow = { id: string; name?: string; input?: ModelInputModality[]; source: 'gateway' | 'custom' }
 
 export function ModelApiForm({
   idPrefix = 'api',
@@ -130,6 +235,8 @@ export function ModelApiForm({
   const [savedApiKeyHint, setSavedApiKeyHint] = useState<string | null>(null)
   const [savedPrimaryModel, setSavedPrimaryModel] = useState('')
   const [savedSelectedModels, setSavedSelectedModels] = useState<string[]>([])
+  const [modelCapabilities, setModelCapabilities] = useState<ModelCapabilitiesMap>({})
+  const [savedModelCapabilities, setSavedModelCapabilities] = useState<ModelCapabilitiesMap>({})
   const [configured, setConfigured] = useState(false)
   const [editEndpoint, setEditEndpoint] = useState(false)
   const [moreOpen, setMoreOpen] = useState(false)
@@ -148,7 +255,10 @@ export function ModelApiForm({
   const [keyTestResult, setKeyTestResult] = useState<SecretInputTestResult | null>(null)
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<{ latencyMs: number; count: number; model: string } | null>(null)
-  const [error, setError] = useState('')
+  const [errorState, setErrorState] = useState<{ code: string; detail: string }>({ code: '', detail: '' })
+  const error = errorState.code
+  const errorDetail = errorState.detail
+  const setError = useCallback((code: string, detail = '') => setErrorState({ code, detail }), [])
 
   const fetchSeqRef = useRef(0)
   const keyImeRef = useRef(createImeGuard())
@@ -190,12 +300,20 @@ export function ModelApiForm({
   useEffect(() => {
     let live = true
     if (bridge) {
-      void setupValue(bridge.status()).then((s) => {
+      let localStatusModelUrl = ''
+      let localStatusProto: ModelInput['protocol'] = 'anthropic'
+      let hadLocalCapabilities = false
+      const localDone = setupValue(bridge.status()).then((s) => {
         if (!live) return
         if (s.model?.configured) {
           const nextProto: ModelInput['protocol'] = s.model.protocol === 'openai' ? 'openai' : 'anthropic'
           const savedModels = Array.isArray(s.model.models) && s.model.models.length ? s.model.models : [s.model.model]
           const capped = savedModels.slice(0, MAX_ENABLED_MODELS)
+          const rawLocalCaps = s.model.modelCapabilities
+          const normalizedCaps = normalizeModelCapabilitiesMap(rawLocalCaps)
+          localStatusModelUrl = s.model.url
+          localStatusProto = nextProto
+          hadLocalCapabilities = rawLocalCaps !== undefined
           setConfigured(true)
           setProtocol(nextProto)
           setSavedProtocol(nextProto)
@@ -206,16 +324,35 @@ export function ModelApiForm({
           setSelected(capped)
           setSavedSelectedModels(capped)
           setCustomModels(capped)
+          setModelCapabilities(normalizedCaps)
+          setSavedModelCapabilities(normalizedCaps)
           onStatusLoaded?.({ configured: true, model: s.model.model, models: savedModels })
         } else {
           onStatusLoaded?.({ configured: false, model: '', models: [] })
         }
       }).catch(() => undefined)
-      // Also fetch masked key hint from Hub if connected so users see `sk-...xxxx`.
+      // Also fetch masked key hint (and fallback capabilities if local keychain predates them) from Hub when connected.
       if (liveOn) {
-        void hubClient.get<HubChiefModelPublic>('/api/v1/server/chief-model')
-          .then((cfg) => { if (live && cfg.apiKeyHint) setSavedApiKeyHint(cfg.apiKeyHint) })
-          .catch(() => undefined)
+        void Promise.all([
+          localDone,
+          hubClient.get<HubChiefModelPublic>('/api/v1/server/chief-model').catch(() => null),
+        ]).then(([, cfg]) => {
+          if (!live || !cfg) return
+          if (cfg.apiKeyHint) setSavedApiKeyHint(cfg.apiKeyHint)
+          if (
+            !hadLocalCapabilities
+            && cfg.baseUrl
+            && localStatusModelUrl
+            && sameGatewayUrl(cfg.baseUrl, localStatusModelUrl, localStatusProto)
+            && cfg.modelCapabilities
+          ) {
+            const hubCaps = normalizeModelCapabilitiesMap(cfg.modelCapabilities)
+            if (Object.keys(hubCaps).length > 0) {
+              setModelCapabilities(hubCaps)
+              setSavedModelCapabilities(hubCaps)
+            }
+          }
+        })
       }
       return () => { live = false }
     }
@@ -226,6 +363,7 @@ export function ModelApiForm({
           const nextProto: ModelInput['protocol'] = cfg.protocol === 'openai' ? 'openai' : 'anthropic'
           const savedModels = Array.isArray(cfg.models) && cfg.models.length ? cfg.models : [cfg.primaryModel]
           const capped = savedModels.slice(0, MAX_ENABLED_MODELS)
+          const normalizedCaps = normalizeModelCapabilitiesMap(cfg.modelCapabilities)
           setConfigured(true)
           setProtocol(nextProto)
           setSavedProtocol(nextProto)
@@ -236,6 +374,8 @@ export function ModelApiForm({
           setSelected(capped)
           setSavedSelectedModels(capped)
           setCustomModels(capped)
+          setModelCapabilities(normalizedCaps)
+          setSavedModelCapabilities(normalizedCaps)
           setSavedApiKeyHint(cfg.apiKeyHint ?? null)
           onStatusLoaded?.({ configured: true, model: cfg.primaryModel, models: savedModels })
         } else {
@@ -267,6 +407,7 @@ export function ModelApiForm({
     setCustomModels([])
     setSelected([])
     setPrimaryModel('')
+    setModelCapabilities({})
     resetCatalog()
   }
 
@@ -279,6 +420,7 @@ export function ModelApiForm({
       setCustomModels([])
       setSelected([])
       setPrimaryModel('')
+      setModelCapabilities({})
       resetCatalog()
       return
     }
@@ -290,6 +432,7 @@ export function ModelApiForm({
       setCustomModels([])
       setSelected([])
       setPrimaryModel('')
+      setModelCapabilities({})
       resetCatalog()
     }
   }
@@ -351,10 +494,9 @@ export function ModelApiForm({
       setPrimaryModel(picked.primary)
     } catch (e) {
       if (seq !== fetchSeqRef.current) return
-      const code = isApiError(e)
-        ? e.code
-        : (e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_MODELS_UNSUPPORTED')
-      const msg = isApiError(e) && e.message && code === 'E_MODEL_CONNECTION' ? e.message : errText(t, code)
+      const parsed = extractModelGatewayError(e, 'E_MODELS_UNSUPPORTED')
+      const base = isApiError(e) && e.message && parsed.code === 'E_MODEL_CONNECTION' ? e.message : errText(t, parsed.code)
+      const msg = parsed.detail ? `${base} (${parsed.detail})` : base
       setFetchInfo({ kind: 'fail', reason: msg })
     } finally {
       if (seq === fetchSeqRef.current) setFetching(false)
@@ -377,7 +519,7 @@ export function ModelApiForm({
     for (const g of gatewayModels) {
       if (seen.has(g.id)) continue
       seen.add(g.id)
-      out.push({ id: g.id, name: g.name, source: 'gateway' })
+      out.push({ id: g.id, name: g.name, ...(Array.isArray(g.input) && g.input.length > 0 ? { input: g.input } : {}), source: 'gateway' })
     }
     for (const id of customModels) {
       if (seen.has(id)) continue
@@ -423,6 +565,18 @@ export function ModelApiForm({
       if (primaryModel === id) setPrimaryModel(next[0] ?? '')
       return next
     })
+    setModelCapabilities((prev) => {
+      if (!(id in prev)) return prev
+      const next = { ...prev }
+      delete next[id]
+      return next
+    })
+  }
+
+  const toggleImageSupport = (id: string, gatewayInput?: readonly ModelInputModality[]) => {
+    setResult(null)
+    setError('')
+    setModelCapabilities((prev) => toggleModelImageCapability(id, prev, gatewayInput))
   }
 
   const makeDefault = (id: string) => {
@@ -497,8 +651,9 @@ export function ModelApiForm({
         setKeyTestResult({ ok: true, message: t('settings.model.testOk', { ms: Math.max(1, Date.now() - t0) }) })
       }
     } catch (e) {
-      const code = isApiError(e) ? e.code : (e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_MODEL_CONNECTION')
-      const msg = isApiError(e) && e.message ? e.message : errText(t, code)
+      const parsed = extractModelGatewayError(e, 'E_MODEL_CONNECTION')
+      const base = errText(t, parsed.code)
+      const msg = parsed.detail ? `${base} (${parsed.detail})` : (isApiError(e) && e.message ? e.message : base)
       setKeyTestResult({ ok: false, message: msg })
     } finally {
       setTestingKey(false)
@@ -509,6 +664,7 @@ export function ModelApiForm({
     if (!configured) {
       setKey('')
       setCustomInput('')
+      setModelCapabilities({})
       setKeyTestResult(null)
       setError('')
       return
@@ -518,6 +674,7 @@ export function ModelApiForm({
     setKey('')
     setPrimaryModel(savedPrimaryModel)
     setSelected(savedSelectedModels)
+    setModelCapabilities(savedModelCapabilities)
     setCustomInput('')
     setKeyTestResult(null)
     setError('')
@@ -531,8 +688,12 @@ export function ModelApiForm({
     if (savedUrl && !sameGatewayUrl(url, savedUrl, protocol)) return true
     if (primaryModel !== savedPrimaryModel) return true
     if (selected.length !== savedSelectedModels.length) return true
-    return selected.some((id, idx) => savedSelectedModels[idx] !== id)
-  }, [configured, customInput, key, primaryModel, protocol, savedPrimaryModel, savedProtocol, savedSelectedModels, savedUrl, selected, url])
+    if (selected.some((id, idx) => savedSelectedModels[idx] !== id)) return true
+    return !sameModelCapabilities(
+      pruneCapabilitiesForModels(modelCapabilities, selected),
+      pruneCapabilitiesForModels(savedModelCapabilities, savedSelectedModels),
+    )
+  }, [configured, customInput, key, modelCapabilities, primaryModel, protocol, savedModelCapabilities, savedPrimaryModel, savedProtocol, savedSelectedModels, savedUrl, selected, url])
 
   const saveAndTest = async () => {
     if (!bridge && !useRemoteHub) return
@@ -547,6 +708,7 @@ export function ModelApiForm({
     const activeDefault = primaryModel && effectiveSelected.includes(primaryModel) ? primaryModel : (effectiveSelected[0] ?? '')
     if (!activeDefault) { setError('E_NEED_MODEL'); return }
     const orderedModels = [activeDefault, ...effectiveSelected.filter((id) => id !== activeDefault)].slice(0, MAX_ENABLED_MODELS)
+    const effectiveCapabilities = pruneCapabilitiesForModels(modelCapabilities, orderedModels)
     const cleanUrl = normGatewayUrl(url, protocol)
     setBusy(true); setError(''); setResult(null); setKeyTestResult(null)
     try {
@@ -556,15 +718,19 @@ export function ModelApiForm({
           url: cleanUrl,
           model: activeDefault,
           models: orderedModels,
+          modelCapabilities: effectiveCapabilities,
           ...(key.trim() ? { key: key.trim() } : {}),
-        })) as { latencyMs: number; models?: string[]; wireApi?: string; url?: string; chiefSync?: { synced?: boolean; reason?: string; error?: string } }
+        }))
         const effectiveUrl = r.url || cleanUrl
         const finalModels = Array.isArray(r.models) && r.models.length ? r.models : orderedModels
+        const finalCaps = normalizeModelCapabilitiesMap(r.modelCapabilities ?? effectiveCapabilities)
         invalidateAllCatalogs()
         setPrimaryModel(activeDefault)
         setSavedPrimaryModel(activeDefault)
         setSelected(finalModels)
         setSavedSelectedModels(finalModels)
+        setModelCapabilities(finalCaps)
+        setSavedModelCapabilities(finalCaps)
         setConfigured(true)
         setSavedProtocol(protocol)
         setUrl(effectiveUrl)
@@ -597,15 +763,19 @@ export function ModelApiForm({
           baseUrl: verified.effectiveUrl || cleanUrl,
           primaryModel: activeDefault,
           models: orderedModels,
+          modelCapabilities: effectiveCapabilities,
           ...(key.trim() ? { apiKey: key.trim() } : {}),
         }, { timeoutMs: 25_000 })
         const effectiveUrl = updated.baseUrl || verified.effectiveUrl || cleanUrl
         const finalModels = Array.isArray(updated.models) && updated.models.length ? updated.models : orderedModels
+        const finalCaps = normalizeModelCapabilitiesMap(updated.modelCapabilities ?? effectiveCapabilities)
         invalidateAllCatalogs()
         setPrimaryModel(activeDefault)
         setSavedPrimaryModel(activeDefault)
         setSelected(finalModels)
         setSavedSelectedModels(finalModels)
+        setModelCapabilities(finalCaps)
+        setSavedModelCapabilities(finalCaps)
         setConfigured(true)
         setSavedProtocol(protocol)
         setUrl(effectiveUrl)
@@ -617,10 +787,8 @@ export function ModelApiForm({
         await onConfigured?.({ latencyMs: verified.latencyMs, model: activeDefault, models: finalModels })
       }
     } catch (e) {
-      const code = isApiError(e)
-        ? e.code
-        : (e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_MODEL_CONNECTION')
-      setError(code)
+      const parsed = extractModelGatewayError(e, 'E_MODEL_CONNECTION')
+      setError(parsed.code, parsed.detail)
     } finally {
       setBusy(false)
     }
@@ -629,6 +797,75 @@ export function ModelApiForm({
   const canFetch = Boolean(canListModels && urlValid && hasKey && !fetching && !effectiveBusy)
   const canSave = Boolean((bridge || useRemoteHub) && urlValid && hasKey && (selected.length > 0 || parseCustomModelIds(customInput).length > 0) && !effectiveBusy)
   const urlPlaceholder = protocol === 'anthropic' ? 'https://api.anthropic.com' : 'https://api.openai.com/v1'
+  const activeSummaryModelId = primaryModel || selected[0] || catalog[0]?.id || ''
+  const activeSummaryRow = catalog.find((m) => m.id === activeSummaryModelId)
+  const visionChanged = !sameModelCapabilities(
+    pruneCapabilitiesForModels(modelCapabilities, selected),
+    pruneCapabilitiesForModels(savedModelCapabilities, savedSelectedModels),
+  )
+
+  const renderVisionToggle = (modelId: string, gatewayInput?: readonly ModelInputModality[]) => {
+    const cap = resolveModelImageCapability(modelId, modelCapabilities, gatewayInput)
+    const label = cap.enabled
+      ? t(cap.source === 'gateway' ? 'settings.model.vision.gateway' : 'settings.model.vision.on')
+      : t('settings.model.vision.off')
+    const title = cap.enabled
+      ? t(cap.source === 'gateway' ? 'settings.model.vision.tipGateway' : 'settings.model.vision.tipOn')
+      : t('settings.model.vision.tipOff')
+    const style = cap.enabled
+      ? cap.source === 'gateway'
+        ? {
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 4,
+            padding: '2px 7px',
+            borderRadius: 999,
+            fontSize: 11,
+            color: 'var(--ok)',
+            background: 'color-mix(in srgb, var(--ok) 12%, var(--surface))',
+            border: '1px solid color-mix(in srgb, var(--ok) 30%, var(--line))',
+            cursor: 'pointer',
+          }
+        : {
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 4,
+            padding: '2px 7px',
+            borderRadius: 999,
+            fontSize: 11,
+            color: 'var(--accent)',
+            background: 'color-mix(in srgb, var(--accent) 12%, var(--surface))',
+            border: '1px solid color-mix(in srgb, var(--accent) 34%, var(--line))',
+            cursor: 'pointer',
+          }
+      : {
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 4,
+          padding: '2px 7px',
+          borderRadius: 999,
+          fontSize: 11,
+          color: 'var(--text-2)',
+          background: 'transparent',
+          border: '1px dashed var(--line)',
+          cursor: 'pointer',
+        }
+    return (
+      <button
+        type="button"
+        disabled={effectiveBusy}
+        aria-pressed={cap.enabled}
+        aria-label={t('settings.model.vision.aria', { model: modelId })}
+        title={title}
+        data-testid={`model-vision-toggle-${modelId}`}
+        style={style}
+        onClick={() => toggleImageSupport(modelId, gatewayInput)}
+      >
+        <ImageIcon size={11} aria-hidden />
+        <span>{label}</span>
+      </button>
+    )
+  }
 
   if (!bridge && !useRemoteHub) {
     return (
@@ -857,7 +1094,8 @@ export function ModelApiForm({
                           />
                           <code>{m.id}</code>
                         </label>
-                        <div className="row gap-1" style={{ flex: 'none' }}>
+                        <div className="row gap-1" style={{ flex: 'none', alignItems: 'center' }}>
+                          {isChecked && renderVisionToggle(m.id, m.input)}
                           {isChecked && (
                             isDefault ? (
                               <span className="model-min-default-tag">
@@ -960,7 +1198,7 @@ export function ModelApiForm({
               ? t('first.error.keychain')
               : error === 'E_NEED_MODEL'
                 ? t('first.model.needModel')
-                : t('first.error', { code: errText(t, error) })}
+                : t('first.error', { code: errorDetail ? `${errText(t, error)} — ${errorDetail}` : errText(t, error) })}
           </p>
         )}
 
@@ -1043,8 +1281,9 @@ export function ModelApiForm({
             {catalog.length > 0 ? (
               <>
                 <Check size={13} className="model-min-ok-ic" aria-hidden />
-                <code>{primaryModel || selected[0] || catalog[0].id}</code>
+                <code>{activeSummaryModelId}</code>
                 {selected.length > 0 && <Pill>{t('first.model.selectedCount', { n: selected.length })}</Pill>}
+                {activeSummaryModelId && renderVisionToggle(activeSummaryModelId, activeSummaryRow?.input)}
               </>
             ) : (
               <span className="field-label" style={{ margin: 0 }}>{t('first.model.selectTitle')}</span>
@@ -1076,6 +1315,9 @@ export function ModelApiForm({
         )}
         {fetchInfo.kind === 'fail' && (
           <p className="model-picker-status" role="status">{t('first.model.fetchFailed', { reason: fetchInfo.reason })}</p>
+        )}
+        {!modelsOpen && visionChanged && (
+          <p className="settings-hint" style={{ margin: 0 }}>{t('settings.model.vision.hint')}</p>
         )}
 
         {(modelsOpen || catalog.length === 0) && (
@@ -1129,7 +1371,8 @@ export function ModelApiForm({
                           {m.name && m.name !== m.id && <span className="settings-hint">{m.name}</span>}
                         </span>
                       </label>
-                      <div className="row gap-1" style={{ flex: 'none' }}>
+                      <div className="row gap-1" style={{ flex: 'none', alignItems: 'center' }}>
+                        {isChecked && renderVisionToggle(m.id, m.input)}
                         {isChecked && (
                           isDefault ? (
                             <span className="model-picker-default">
@@ -1159,6 +1402,10 @@ export function ModelApiForm({
                 })}
                 {filtered.length === 0 && <p className="settings-hint" style={{ padding: '8px 4px' }}>{t('first.model.searchEmpty')}</p>}
               </div>
+            )}
+
+            {catalog.length > 0 && (
+              <p className="settings-hint" style={{ margin: 0 }}>{t('settings.model.vision.hint')}</p>
             )}
 
             <div className="model-picker-custom">
@@ -1271,7 +1518,7 @@ export function ModelApiForm({
             ? t('first.error.keychain')
             : error === 'E_NEED_MODEL'
               ? t('first.model.needModel')
-              : t('first.error', { code: errText(t, error) })}
+              : t('first.error', { code: errorDetail ? `${errText(t, error)} — ${errorDetail}` : errText(t, error) })}
         </p>
       )}
     </div>

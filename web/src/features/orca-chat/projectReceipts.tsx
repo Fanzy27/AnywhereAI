@@ -10,6 +10,7 @@ import { AlertCircle, Check, ChevronDown, ChevronRight, Loader2 } from 'lucide-r
 import type { Agent, Device, ProjectView, Session } from '../../data/types'
 import type { PageProps } from '../../App'
 import { type ToolNode } from '../../lib/agentEvents'
+import type { Acceptance } from '../../lib/api/extraction'
 import { isPathWithinRoot, pickDeepestProject, tryNormalizeProjectPath } from '../../lib/api/projects'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
@@ -29,10 +30,18 @@ export interface ProjectTranscriptEnv {
   sessions: readonly Session[]
   agents: readonly Agent[]
   devices: readonly Device[]
+  acceptances?: readonly Acceptance[]
+  draftingAcceptances?: readonly Acceptance[]
+  completedAcceptances?: readonly Acceptance[]
+  inboxLoading?: boolean
   botProject?: ProjectView
   ownerProject?: ProjectView
   isAnywhereSession?: boolean
   go?: PageProps['go']
+  onOpenAcceptance?: (acceptanceId?: string) => void
+  onAcceptancesChanged?: () => Promise<void> | void
+  onRequestReworkAcceptance?: (acceptance: Acceptance) => void
+  onOpenDoc?: (docPath: string) => void
 }
 
 export const ProjectTranscriptContext = createContext<ProjectTranscriptEnv | null>(null)
@@ -248,11 +257,13 @@ const AnywhereDispatchReceiptRow = memo(function AnywhereDispatchReceiptRow({
   parsed,
   env,
   onOpenWorkSession,
+  onOpenAcceptance,
 }: {
   n: ToolNode
   parsed: Extract<ParsedProjectToolReceipt, { kind: 'anywhere_dispatch' }>
   env: ProjectTranscriptEnv | null
   onOpenWorkSession?: (sessionId: string) => void
+  onOpenAcceptance?: (acceptanceId?: string) => void
 }) {
   const t = useT()
   const lang = useLang()
@@ -270,6 +281,31 @@ const AnywhereDispatchReceiptRow = memo(function AnywhereDispatchReceiptRow({
       .sort((a, b) => b.lastAt.localeCompare(a.lastAt))
       .slice(0, 4)
   }, [env?.sessions, proj])
+
+  const linkedChildAcceptances = useMemo(() => {
+    if (!proj && !parsed.taskId) return []
+    const childSessionIds = new Set(childSessions.map((s) => s.id))
+    const all = [...(env?.acceptances ?? []), ...(env?.draftingAcceptances ?? [])]
+    const seen = new Set<string>()
+    const out: Acceptance[] = []
+    for (const a of all) {
+      if (!a || !a.id || seen.has(a.id) || a.status !== 'pending') continue
+      const match = parsed.taskId
+        ? (a.taskId === parsed.taskId || a.parentTaskId === parsed.taskId)
+        : Boolean(
+            proj && (
+              a.projectId === proj.id
+              || (a.sessionId ? childSessionIds.has(a.sessionId) : false)
+              || (proj.botSessionId ? a.ownerSessionId === proj.botSessionId : false)
+            ),
+          )
+      if (!match) continue
+      seen.add(a.id)
+      out.push(a)
+    }
+    return out.slice(0, 3)
+  }, [proj, parsed.taskId, childSessions, env?.acceptances, env?.draftingAcceptances])
+  const openAcc = onOpenAcceptance ?? env?.onOpenAcceptance
 
   const anyWaiting = childSessions.some((s) => s.state === 'waiting_user' || (s.pendingCount ?? 0) > 0)
   const anyRunning = childSessions.some((s) => s.state === 'running') || n.status === 'running'
@@ -355,6 +391,38 @@ const AnywhereDispatchReceiptRow = memo(function AnywhereDispatchReceiptRow({
               <span className="aa-receipt-hop-copy">└─ {proj.statusSummary}</span>
             </div>
           ) : null}
+          {linkedChildAcceptances.map((acc) => {
+            const isDrafting = acc.turnState === 'drafting'
+            const isReworking = acc.turnState === 'reworking' || acc.turnState === 'waiting_agent'
+            const ownerLabel = acc.ownerName || (projLabel ? `${projLabel} ${t('projects.modal.keeperSuffix')}` : 'Anywhere')
+            return (
+              <div
+                key={`child-acc:${acc.id}`}
+                className={cx('aa-receipt-hop is-child-ticket', !isDrafting && !isReworking && 'is-ready')}
+                data-testid={`dispatch-child-acceptance-${acc.id}`}
+              >
+                <span className="aa-receipt-hop-copy">
+                  {isDrafting ? (
+                    <>└─ <Loader2 size={11} className="cx-spin" aria-hidden /> {t('projects.receipt.childDrafting')}</>
+                  ) : isReworking ? (
+                    <>└─ <Loader2 size={11} className="cx-spin" aria-hidden /> {t('projects.receipt.childReworking')}</>
+                  ) : (
+                    <>└─ <span className="aa-receipt-ok">{t('projects.receipt.childReady', { owner: ownerLabel })}</span>{acc.title ? ` · 「${acc.title}」` : ''}</>
+                  )}
+                </span>
+                {!isDrafting && openAcc && (
+                  <button
+                    type="button"
+                    className="aa-receipt-link is-ok"
+                    data-testid={`dispatch-child-review-${acc.id}`}
+                    onClick={() => openAcc(acc.id)}
+                  >
+                    {t('projects.receipt.childReviewInPlace')}
+                  </button>
+                )}
+              </div>
+            )
+          })}
         </div>
       )}
     </div>
@@ -501,5 +569,13 @@ export const ProjectReceiptRow = memo(function ProjectReceiptRow({
       />
     )
   }
-  return <AnywhereDispatchReceiptRow n={n} parsed={parsed} env={env} onOpenWorkSession={onOpenWorkSession} />
+  return (
+    <AnywhereDispatchReceiptRow
+      n={n}
+      parsed={parsed}
+      env={env}
+      onOpenWorkSession={onOpenWorkSession}
+      onOpenAcceptance={onOpenAcceptance}
+    />
+  )
 })

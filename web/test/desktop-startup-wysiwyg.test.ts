@@ -295,7 +295,7 @@ test('Shell desktop TopStrip SSR renders sidebar toggle, back/forward arrows, an
 })
 
 test('Bot sidebar and ServerModeDock SSR match WYSIWYG demo structure cleanly', async () => {
-  const mod = await loadInlineTsx<{ renderAll: () => { botsHtml: string; localDockHtml: string; remoteDockHtml: string } }>(`
+  const mod = await loadInlineTsx<{ renderAll: () => { botsHtml: string; projectsHtml: string; localDockHtml: string; remoteDockHtml: string } }>(`
     import React from 'react'
     import { renderToStaticMarkup } from 'react-dom/server'
     import { SessionList } from './src/pages/chat/index.tsx'
@@ -332,12 +332,14 @@ test('Bot sidebar and ServerModeDock SSR match WYSIWYG demo structure cleanly', 
             <SessionList
               sessions={sessions as never}
               projects={projects as never}
+              projectBotIds={new Set(['dev_srv:bot_1'])}
               selectedId="se_chief"
               selectedAgentId="chief"
-              agents={agents as never}
+              agents={agents.filter((a) => !('projectId' in a && a.projectId)) as never}
               allAgents={agents as never}
               devices={[]}
               loading={false}
+              pinned={new Set()}
               unread={{}}
               onPick={noop}
               onPickAgent={noop}
@@ -348,7 +350,40 @@ test('Bot sidebar and ServerModeDock SSR match WYSIWYG demo structure cleanly', 
               onNewProjectSession={noop}
               onOpenProjectDoc={noop}
               onAddBot={noop}
-              onNew={noop}
+              onPin={noop}
+              onRename={noop}
+              onArchive={noop}
+              onFork={noop}
+            />
+          </I18nProvider>
+        </StoreProvider>
+      )
+      const projectsHtml = renderToStaticMarkup(
+        <StoreProvider>
+          <I18nProvider lang="zh">
+            <SessionList
+              sessions={sessions as never}
+              projects={projects as never}
+              projectBotIds={new Set(['dev_srv:bot_1'])}
+              selectedId="ses_bot_1"
+              selectedAgentId="dev_srv:bot_1"
+              agents={agents.filter((a) => !('projectId' in a && a.projectId)) as never}
+              allAgents={agents as never}
+              devices={[]}
+              loading={false}
+              pinned={new Set()}
+              initialTab="projects"
+              unread={{}}
+              onPick={noop}
+              onPickAgent={noop}
+              onCreateProject={noop}
+              onEditProject={noop}
+              onArchiveProject={noop}
+              onRenameProject={noop}
+              onNewProjectSession={noop}
+              onOpenProjectDoc={noop}
+              onAddBot={noop}
+              onPin={noop}
               onRename={noop}
               onArchive={noop}
               onFork={noop}
@@ -377,18 +412,20 @@ test('Bot sidebar and ServerModeDock SSR match WYSIWYG demo structure cleanly', 
       } finally {
         clearHub()
       }
-      return { botsHtml, localDockHtml, remoteDockHtml }
+      return { botsHtml, projectsHtml, localDockHtml, remoteDockHtml }
     }
   `)
 
-  const { botsHtml, localDockHtml, remoteDockHtml } = mod.renderAll()
+  const { botsHtml, projectsHtml, localDockHtml, remoteDockHtml } = mod.renderAll()
   assert.equal(botsHtml.includes('chat-core-badge'), false, 'No noisy 核心 badge in clean Plan A sidebar')
   assert.equal(botsHtml.includes('日常日程 · 跨项目协调'), false, 'No meaningless static filler subtitle on Chief')
   assert.ok(botsHtml.includes('data-testid="bots-create-btn"') && botsHtml.includes('chat-bots-divider'), 'Plan A renders unified + button and hairline divider')
   assert.ok(botsHtml.includes('已取消全部监控：巡检定时任务已删掉'), 'Bot row renders real latest agent reply preview')
-  assert.ok(botsHtml.includes('~/data/AnywhereAI/platform'), 'Keeper row falls back to compact project root config when no reply preview exists')
+  assert.ok(botsHtml.includes('~/data/AnywhereAI/platform') && botsHtml.includes('chat-keeper-row'), 'Bot tab keeps full-size Project Keeper cards with compact project root config')
   assert.ok(botsHtml.includes('data-bot-card="true"') && botsHtml.includes('chat-bot-tile is-chief'), 'Bot rows render enlarged icon-tile cards')
   assert.ok(botsHtml.includes('chat-bot-dot') && botsHtml.includes('chat-bot-progress-pill') && botsHtml.includes('项进展待看'), 'Bot cards show status dot and progress pill')
+  assert.ok(projectsHtml.includes('data-testid="project-pinned-keeper-prj_1"') && projectsHtml.includes('~/data/AnywhereAI/platform'), 'Pinned Keeper card inside Projects tab falls back to compact project root config when no reply preview exists')
+  assert.ok(projectsHtml.includes('chat-proj-keeper-card is-sel') && projectsHtml.includes('chat-pending') && projectsHtml.includes('>2<'), 'Pinned Keeper card surfaces active highlight and pending count badge')
   assert.ok(localDockHtml.includes('本地版') && localDockHtml.includes('推荐部署') && localDockHtml.includes('部署 7×24 服务器版') && localDockHtml.includes('合盖不掉线 · 手机与多电脑同步'), 'Local ServerModeDock matches demo copy')
   assert.ok(remoteDockHtml.includes('7×24 服务器版') && remoteDockHtml.includes('203.0.113.10') && remoteDockHtml.includes('管理'), 'Remote ServerModeDock renders clean non-truncating title + host + manage tag')
 })
@@ -424,11 +461,8 @@ test('BotInfoTab SSR renders concise Project/Bot metadata & Memory switcher clea
                 agent: agent as never,
                 isChief: false,
                 project: project as never,
-                projectSessionsCount: 3,
                 pendingAcceptancesCount: 1,
                 onOpenAcceptance: () => {},
-                onOpenProjectSessions: () => {},
-                onNewProjectSession: () => {},
                 onOpenProjectSettings: () => {},
               }}
               go={() => {}}
@@ -441,9 +475,26 @@ test('BotInfoTab SSR renders concise Project/Bot metadata & Memory switcher clea
 
   const html = mod.renderInfo()
   assert.ok(html.includes('data-testid="inspector-botinfo-pane"'), 'BotInfoTab mounts cleanly')
-  assert.ok(html.includes('AnywhereAI 项目总管') && html.includes('MacBook Pro') && html.includes('~/data/AnywhereAI/platform') && html.includes('projects/anywhereai.md') && html.includes('claude-sonnet-4'), 'renders concise project & bot metadata')
-  assert.ok(html.includes('专属记忆') && html.includes('全局记忆') && html.includes('名片'), 'renders Bot memory & profile tabs')
-  assert.ok(html.includes('待验收 1') && html.includes('执行会话 (3)'), 'renders concise quick actions')
+  assert.ok(html.includes('AnywhereAI 项目总管') && html.includes('MacBook Pro') && html.includes('anywhereai.md') && html.includes('claude-sonnet-4'), 'renders concise bot runtime and project note metadata without duplicating directory')
+  assert.equal(html.includes('~/data/AnywhereAI/platform'), false, 'omits duplicated project root directory block (Files tab owns workspace root)')
+  assert.equal(html.includes('botinfo-new-session'), false, 'omits misleading New Session button inside Bot panel')
+  assert.equal(html.includes('botinfo-open-sessions'), false, 'omits redundant Work Sessions chip (left sidebar owns project session list)')
+  assert.ok(html.includes('data-testid="botinfo-project-settings"'), 'renders compact Project Settings gear button in header')
+  assert.ok(html.includes('项目笔记') && html.includes('专属记忆') && html.includes('全局记忆') && html.includes('名片'), 'renders Project Note + Bot memory & profile entries')
+  assert.ok(
+    html.includes('aa-botinfo-doc-group')
+      && html.includes('data-testid="botinfo-doc-row-note"')
+      && html.includes('data-testid="botinfo-doc-edit-note"')
+      && html.includes('data-testid="botinfo-doc-row-memory"')
+      && html.includes('data-testid="botinfo-doc-row-global"')
+      && html.includes('data-testid="botinfo-doc-row-profile"')
+      && html.includes('data-testid="botinfo-doc-edit-memory"')
+      && html.includes('aa-botinfo-doc-glyph'),
+    'renders grouped single-row expandable entries (Project Note first) with bespoke duotone glyphs',
+  )
+  assert.equal(html.includes('data-testid="botinfo-memory-body"'), false, 'entries stay collapsed by default with zero inline prose clutter')
+  assert.equal(html.includes('以后记住'), false, 'omits verbose empty-state hint text by default')
+  assert.ok(html.includes('待验收 1'), 'renders concise pending acceptance pill')
 
   const chatCss = readFileSync(resolve(webDir, 'src/pages/chat/chat.css'), 'utf8')
   const extCss = readFileSync(resolve(webDir, 'src/features/chat/chat-ext.css'), 'utf8')
@@ -586,14 +637,14 @@ test('BotInfoTab hides synthetic runtime strings from role and renders interacti
   assert.equal(mod.cleanSynthetic(), '', 'cleanBotDutyText filters out synthetic runtime version string')
 
   const chiefHtml = mod.renderChief()
-  assert.equal(chiefHtml.includes('AnywhereAI Super Agent dsh 0.2.2-rc.1'), false, 'synthetic runtime string never leaks into Chief role')
-  assert.ok(chiefHtml.includes('统筹全部项目、派活执行与日常事务'), 'Chief shows real human-readable duty')
-  assert.equal(chiefHtml.includes('个人总管 · '), false, 'Chief duty must not use middle-dot prefix style')
+  assert.equal(chiefHtml.includes('AnywhereAI Super Agent dsh 0.2.2-rc.1'), false, 'synthetic runtime string never leaks into Chief panel')
+  assert.equal(chiefHtml.includes('data-testid="botinfo-role-value"'), false, 'BotInfoTab omits inline role prose paragraph above document list')
+  assert.equal(chiefHtml.includes('个人总管 · '), false, 'Chief panel must not use middle-dot prefix style')
   assert.ok(chiefHtml.includes('data-testid="botinfo-model-field"') && chiefHtml.includes('DeepSeek-V4.1-Flash'), 'Chief renders switchable model picker')
   assert.ok(chiefHtml.includes('data-testid="botinfo-effort-field"') && chiefHtml.includes('思考强度') && chiefHtml.includes('高'), 'Chief renders localized Chinese thinking effort picker')
 
   const customHtml = mod.renderCustom()
-  assert.ok(customHtml.includes('负责文献检索与论文精读'), 'Custom Bot displays its genuine duty')
+  assert.equal(customHtml.includes('data-testid="botinfo-role-value"'), false, 'Custom Bot omits inline role prose paragraph (Profile doc owns full duty details)')
   assert.ok(customHtml.includes('DeepSeek-V4-Pro') && customHtml.includes('最大'), 'Custom Bot renders its own independent model and effort')
 })
 
@@ -634,4 +685,47 @@ test('cleanMemoryMarkdown strips template title, system guide blockquote, and un
   assert.equal(cleaned.includes('专属长期记忆'), false, 'strips system guide blockquote')
   assert.equal(cleaned.includes('记录用户对本 Bot'), false, 'strips unfilled placeholder bullet')
   assert.equal(cleaned.includes('常用工作偏好与经验'), false, 'drops headings that have zero real content beneath them')
+})
+
+test('BotInfoTab hides untouched default specialist template role boilerplate', async () => {
+  const mod = await loadInlineTsx<{
+    isPlaceholder: (s: string) => boolean
+    renderDefaultSpecialist: () => string
+  }>(`
+    import React from 'react'
+    import { renderToStaticMarkup } from 'react-dom/server'
+    import { BotInfoTab, isTemplatePlaceholderRole } from './src/features/inspector/BotInfoTab.tsx'
+    import { StoreProvider } from './src/lib/store.tsx'
+    import { I18nProvider } from './src/lib/i18n.tsx'
+
+    export const isPlaceholder = isTemplatePlaceholderRole
+
+    export function renderDefaultSpecialist() {
+      const specialist = {
+        id: 'dev_srv:bot_test',
+        name: '测试 bot',
+        role: '作为「测试 bot」协助处理本领域专项事务（请由本 Bot 根据实际职责持续完善）',
+        kind: 'server-bot',
+        deviceId: 'dev_srv',
+        state: 'idle',
+        tokensToday: 0,
+        docScope: { read: '*', write: '*' },
+      }
+      return renderToStaticMarkup(
+        <StoreProvider>
+          <I18nProvider lang="zh">
+            <BotInfoTab ctx={{ agent: specialist as never, isChief: false }} go={() => {}} />
+          </I18nProvider>
+        </StoreProvider>
+      )
+    }
+  `)
+
+  assert.equal(mod.isPlaceholder('作为「测试 bot」协助处理本领域专项事务（请由本 Bot 根据实际职责持续完善）'), true)
+  assert.equal(mod.isPlaceholder('Specialist assistant "Test Bot" (update this nameplate as responsibilities evolve)'), true)
+  assert.equal(mod.isPlaceholder('负责前端组件回归测试与 UI 走查'), false)
+
+  const html = mod.renderDefaultSpecialist()
+  assert.equal(html.includes('data-testid="botinfo-role-value"'), false, 'omits untouched template boilerplate role paragraph')
+  assert.equal(html.includes('请由本 Bot 根据实际职责持续完善'), false, 'never renders default template hint text')
 })

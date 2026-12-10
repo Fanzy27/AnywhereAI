@@ -153,7 +153,7 @@ test('projectSidebar pure helpers: parseDesktopChatTab, resolveDesktopTabForTarg
   )
   assert.equal(
     sb.resolveDesktopTabForTarget({ isProjectBot: true, agent: { id: 'dev_mac:claude', kind: 'cli', role: 'CLI', deviceId: 'dev_mac' } }),
-    'bots',
+    'projects',
   )
   assert.equal(
     sb.resolveDesktopTabForTarget({ agent: { id: 'dev_mac:claude', kind: 'cli', role: 'CLI', deviceId: 'dev_mac' } }),
@@ -302,14 +302,14 @@ test('Desktop SessionList SSR renders 2-tab [Bot | 项目], default-collapsed Wo
     export const renderProjectsKeeperActive = () => renderList({ tab: 'projects', selectedId: 'ses_bot_1' })
   `)
 
-  // 1) Bot tab default
+  // 1) Bot tab default (Chief + full-card Project Keepers + Custom Bots)
   const botsHtml = ui.renderBotsDefault()
   assert.ok(botsHtml.includes('data-active-tab="bots"'))
   assert.ok(botsHtml.includes('data-chat-tab="bots"') && botsHtml.includes('data-chat-tab="projects"'))
   assert.ok(botsHtml.includes('data-testid="projects-tab-badge">1<'), 'Projects tab badge shows 1 active work session')
   assert.ok(botsHtml.includes('data-section="super-agent"') && botsHtml.includes('总管 Anywhere'))
   assert.ok(botsHtml.includes('data-testid="bots-create-btn"'), 'renders unified + create button beside Bot|Projects tabs')
-  assert.ok(botsHtml.includes('data-section="project-keepers"') && botsHtml.includes('AnywhereAI 管家'))
+  assert.ok(botsHtml.includes('data-section="project-keepers"') && botsHtml.includes('AnywhereAI 管家') && botsHtml.includes('data-bot-card="true"'), 'Bot tab renders Project Keepers as full Bot cards')
   assert.ok(botsHtml.includes('data-section="custom-bots"') && botsHtml.includes('周报助手'))
   assert.ok(botsHtml.includes('data-work-agents-open="false"'), 'Work Agents defaults collapsed')
   assert.ok(botsHtml.includes('1 就绪') && botsHtml.includes('chat-wa-warn-dot') && botsHtml.includes('+ 添加'))
@@ -326,12 +326,14 @@ test('Desktop SessionList SSR renders 2-tab [Bot | 项目], default-collapsed Wo
   assert.ok(waOpenHtml.includes('data-work-agent-action="login">登录<'))
   assert.ok(waOpenHtml.includes('data-testid="work-agents-manage-btn"') && waOpenHtml.includes('+ 管理设备 / 添加更多执行引擎'))
 
-  // 3) Projects tab default
+  // 3) Projects tab default (Plan A: unified + button, 全部项目 header, pinned Project Bot card + execution sessions sub-list)
   const projHtml = ui.renderProjectsDefault()
   assert.ok(projHtml.includes('data-active-tab="projects"'))
-  assert.ok(projHtml.includes('项目与执行会话'))
-  assert.ok(projHtml.includes('data-action="open-project-keeper"') && projHtml.includes('title="找项目管家"') && !projHtml.includes('>找管家<'), 'keeper button is icon-only without 找管家 text')
-  assert.ok(!projHtml.includes('has-visible-actions'), 'project actions reveal on hover/selection instead of staying permanently visible')
+  assert.ok(projHtml.includes('data-testid="bots-create-btn"'), 'keeps unified + create button on Projects tab to prevent tab-bar layout shift')
+  assert.ok(projHtml.includes('全部项目 (1)') && projHtml.includes('data-testid="projects-filter-btn"'))
+  assert.ok(projHtml.includes('data-testid="project-pinned-keeper-prj_1"') && projHtml.includes('AnywhereAI 管家') && projHtml.includes('置顶'), 'managed project renders pinned Project Bot card at top')
+  assert.ok(projHtml.includes('执行会话 (1)') && projHtml.includes('My MacBook'), 'renders execution sessions sub-header with count and bound device')
+  assert.equal(projHtml.includes('data-action="open-project-keeper"'), false, 'legacy hover-only keeper icon button is replaced by pinned keeper card')
   assert.ok(projHtml.includes('修复测试脚本') && !projHtml.includes('has-agent-tag') && !projHtml.includes('chat-session-agent-tag'), 'project session rows stay compact single-line titles without agent sub-rows')
   assert.ok(projHtml.includes('data-temp-open="false"'), 'temporary/direct sessions default collapsed')
   assert.ok(projHtml.includes('临时 / 设备直连会话') && projHtml.includes('+ 直连'))
@@ -342,11 +344,11 @@ test('Desktop SessionList SSR renders 2-tab [Bot | 项目], default-collapsed Wo
   const tempOpenHtml = ui.renderProjectsTempOpen()
   assert.ok(tempOpenHtml.includes('data-temp-open="true"') && tempOpenHtml.includes('临时查日志'))
 
-  // 5) Selecting a project's keeper session while staying on Projects tab highlights the row & keeper button
+  // 5) Selecting a project's keeper session while staying on Projects tab highlights the pinned keeper card (not folder header)
   const keeperActiveHtml = ui.renderProjectsKeeperActive()
   assert.ok(keeperActiveHtml.includes('data-active-tab="projects"'), 'stays on Projects tab when project keeper is selected')
-  assert.ok(keeperActiveHtml.includes('chat-proj-row-wrap is-active'), 'project row marks active when its keeper is selected')
-  assert.ok(keeperActiveHtml.includes('chat-proj-keeper-btn is-active') && keeperActiveHtml.includes('aria-pressed="true"'), 'keeper icon button shows active state when chatting with keeper')
+  assert.ok(keeperActiveHtml.includes('chat-proj-keeper-card is-sel') && keeperActiveHtml.includes('aria-current="true"'), 'pinned keeper card highlights cleanly when active')
+  assert.ok(keeperActiveHtml.includes('chat-proj-keeper-tile is-sel'), 'pinned keeper avatar tile adopts active accent contrast')
 })
 
 test('Composer botMinimal hides CLI pro controls on desktop while preserving full controls on Work Agent sessions, and ChiefStarterPrompts renders 4 cards', async () => {
@@ -502,8 +504,11 @@ test('pages/chat/index.tsx keeps mobile PhoneKeepers/PhoneChat intact and wires 
   assert.ok(src.includes('acceptanceCtx={acceptanceCtx}'), 'Inspector receives memoized acceptanceCtx')
   assert.ok(src.includes('pendingAcceptancesCount={pendingAcceptancesCount}'), 'Inspector and ProjectContextBar receive pendingAcceptancesCount')
   assert.ok(src.includes('onOpenWorkSession={onOpenWorkSession}'), 'Transcript receives onOpenWorkSession')
-  assert.ok(src.includes('onOpenAcceptance={inspector.openAcceptance}'), 'Transcript receives onOpenAcceptance')
-  assert.ok(src.includes('onOpenProjectSessions={onOpenProjectSessions}'), 'ProjectContextBar receives onOpenProjectSessions')
+  assert.ok(src.includes('onOpenAcceptance={openAcceptanceInPlace}'), 'Transcript receives onOpenAcceptance')
+  assert.ok(src.includes('inspector.openAcceptance(acceptanceId)'), 'openAcceptanceInPlace opens Desktop Inspector AcceptanceTab')
+  assert.ok(src.includes('onOpenProjectSettings,'), 'BotInfoTab receives onOpenProjectSettings')
+  assert.ok(src.includes('{!phone && !botProject && ownerProject && ('), 'ProjectContextBar renders strictly for Project child sessions (0px top bar on Project Bot)')
+  assert.ok(src.includes('{(phone || !ownerProject) && ('), 'TodoStrip is merged into ProjectContextBar on desktop project child sessions')
   assert.ok(src.includes('onBackToProjectBot={onBackToProjectBot}'), 'ProjectContextBar receives onBackToProjectBot')
   assert.ok(src.includes('botMinimal={isDesktopBotMinimal}'), 'Composer receives botMinimal for desktop Bots')
 

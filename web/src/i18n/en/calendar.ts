@@ -162,5 +162,6 @@ export default {
   "calendar.sync.editSaved": "Calendar sync settings updated",
   "calendar.sync.pushLocal": "Push newly created local events",
   "calendar.sync.keepCredsHint": "Leave blank to keep existing credentials",
-  "calendar.resizeHint": "Drag bottom edge to resize duration"
+  "calendar.resizeHint": "Drag bottom edge to resize duration",
+  "calendar.openTodayJournal": "Daily note",
 } as Record<string, string>

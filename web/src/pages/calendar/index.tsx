@@ -4,7 +4,7 @@
  * The one question this screen answers: "What's on my plate in this period, and where does it clash?"
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { CalendarClock, CalendarPlus, CalendarX2, Copy, Pencil } from 'lucide-react'
+import { BookOpen, CalendarClock, CalendarPlus, CalendarX2, Copy, Pencil } from 'lucide-react'
 import { AlertTriangle, CalendarDays, Check, ChevronLeft, ChevronRight, RefreshCw, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { NOW } from '../../lib/clock'
@@ -20,6 +20,7 @@ import { Button, ConfirmDialog, ContextMenu, Dot, EmptyState, IconButton, Overla
 import { SwipeBackLayer } from '../../ui/SwipeBackLayer'
 import { addDays, at, conflictMap, hm, mondayOf, onDay, parseStoreISO, sameDay, startOfDay, suggestSlot, toItem, type Item } from './cal-utils'
 import { openDailyDoc } from '../../lib/dailyDoc'
+import { openDocQuickPreview } from '../../features/docs/docQuickPreview'
 import { DEFAULT_AGENT, PROVENANCE } from './data'
 import { MonthGrid, monthDays } from './MonthGrid'
 import { EvTags, TimeGrid } from './TimeGrid'
@@ -282,7 +283,7 @@ function CalendarPageInner({ param, go }: PageProps) {
         onReschedule={() => setSide({ kind: 'event', id: selected.id, edit: 'reschedule' })}
         onDuplicate={() => duplicateItem(selected)}
         onCancel={() => setCancelId(selected.id)}
-        onSuggest={(d) => moveTo(target.id, d, new Date(+d + (+target.end - +target.start)), 'form')} onDoc={(p) => go('docs', p)} />
+        onSuggest={(d) => moveTo(target.id, d, new Date(+d + (+target.end - +target.start)), 'form')} onDoc={(p) => openDocQuickPreview({ path: p })} />
     }
   }
   const cancelTarget = items.find((i) => i.id === cancelId)
@@ -336,7 +337,7 @@ function CalendarPageInner({ param, go }: PageProps) {
       onBlank={(d, m) => setSide({ kind: 'create', ...defaultSlot(d, m) })}
       onBlankRange={(d, sMin, eMin) => setSide({ kind: 'create', start: at(d, sMin), end: at(d, eMin) })}
       onMove={moveTo}
-      onDayClick={view === 'week' && !phone ? openDaily : undefined}
+      onDayClick={view === 'week' && !phone ? (d) => { setAnchor(startOfDay(d)); setDeskView('day') } : undefined}
       onContextEvent={openEvCtx} />
   }
 
@@ -352,6 +353,17 @@ function CalendarPageInner({ param, go }: PageProps) {
         <h2 className="calendar-title clamp-1" aria-live="polite">{title}</h2>
         <div className="calendar-tools">
           <div className="calendar-quick">
+            {view === 'day' && !phone && (
+              <button
+                type="button"
+                className="calendar-sync-btn"
+                onClick={() => openDaily(anchor)}
+                title={t('calendar.openTodayJournal')}
+              >
+                <BookOpen size={13} aria-hidden />
+                <span>{t('calendar.openTodayJournal')}</span>
+              </button>
+            )}
             {pendingCount > 0 && (
               <button className={cx('calendar-pend', onlyPending && 'is-on')} aria-pressed={onlyPending} onClick={() => setOnlyPending((v) => !v)} title={t('calendar.pend.hint')}>
                 <Dot state="warn" />{t('calendar.pend', { n: pendingCount })}

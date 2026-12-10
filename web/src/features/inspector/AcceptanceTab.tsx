@@ -15,9 +15,13 @@ import { fetchDocAssetDataUrl } from '../../lib/api/docAssets'
 import {
   errorCodeOf,
   isAcceptanceActiveForUser,
+  isAcceptanceDrafting,
   isAcceptanceWaitingAgent,
+  markAcceptanceRead,
   shortId,
+  useCompletedInbox,
   useExtractionInbox,
+  useResolvedAcceptance,
   type Acceptance,
   type AcceptanceDocLink,
   type AcceptanceFileLink,
@@ -28,6 +32,8 @@ import { openExternal } from '../../lib/native'
 import { useStore } from '../../lib/store'
 import { Button, Overlay, cx } from '../../ui'
 import { AcceptanceCard } from '../extraction/ExtractionCards'
+import { CompletedInboxDetail } from '../extraction/CompletedInboxDetail'
+import { openDocQuickPreview } from '../docs/docQuickPreview'
 import { ProposalCard } from '../ProposalCard'
 import { errText } from '../live/errors'
 import { useLiveDevices } from '../live/useLive'
@@ -59,18 +65,18 @@ export function selectSessionAcceptances(
   const matched: Acceptance[] = []
   for (const a of acceptances) {
     if (!a || !a.id || seen.has(a.id)) continue
-    const isPending = a.status === 'pending' || isAcceptanceActiveForUser(a) || isAcceptanceWaitingAgent(a)
+    const isPending = a.status === 'pending' && !isAcceptanceDrafting(a) && (isAcceptanceActiveForUser(a) || isAcceptanceWaitingAgent(a))
     if (!isPending) continue
 
     let relevant = false
     if (isSuper) {
-      relevant = (Boolean(sessionId) && a.ownerSessionId === sessionId) || a.status === 'pending'
+      relevant = (Boolean(sessionId) && (a.ownerSessionId === sessionId || a.originSessionId === sessionId)) || a.status === 'pending'
     } else if (projectId) {
       relevant =
         a.projectId === projectId
-        || (Boolean(sessionId) && (a.ownerSessionId === sessionId || a.sessionId === sessionId))
+        || (Boolean(sessionId) && (a.ownerSessionId === sessionId || a.sessionId === sessionId || a.originSessionId === sessionId))
     } else if (sessionId) {
-      relevant = a.sessionId === sessionId || a.ownerSessionId === sessionId
+      relevant = a.sessionId === sessionId || a.ownerSessionId === sessionId || a.originSessionId === sessionId
     }
 
     if (!relevant) continue
@@ -199,6 +205,11 @@ export function AcceptanceTab({
     () => (live ? selectSessionAcceptances(ext.data.acceptances, { sessionId, projectId, isSuper }) : []),
     [live, ext.data.acceptances, sessionId, projectId, isSuper],
   )
+  const completed = useCompletedInbox()
+  const completedAcceptances = useMemo(
+    () => completed.items.flatMap((it) => (it.kind === 'acceptance' ? [it.acceptance] : [])),
+    [completed.items],
+  )
 
   // Demo mode fallback: surface unhandled store inbox items relevant to the current chat.
   const demoItems = useMemo<InboxItem[]>(() => {
@@ -226,6 +237,7 @@ export function AcceptanceTab({
     }
   }, [selectedAcceptanceId])
 
+  const activeTargetId = selectedAcceptanceId || internalId || undefined
   const activeLive = useMemo<Acceptance | null>(() => {
     if (liveAcceptances.length === 0) return null
     if (selectedAcceptanceId) {
@@ -238,6 +250,22 @@ export function AcceptanceTab({
     }
     return liveAcceptances[0] ?? null
   }, [liveAcceptances, selectedAcceptanceId, internalId])
+
+  const explicitTargetMissingFromPending = Boolean(
+    live && activeTargetId && !liveAcceptances.some((a) => a.id === activeTargetId),
+  )
+  const resolvedCompleted = useResolvedAcceptance(
+    explicitTargetMissingFromPending ? activeTargetId : undefined,
+    {
+      acceptances: ext.data.acceptances,
+      draftingAcceptances: ext.data.draftingAcceptances,
+      completedAcceptances,
+      enabled: live && explicitTargetMissingFromPending,
+    },
+  )
+  const activeCompleted = explicitTargetMissingFromPending && resolvedCompleted && resolvedCompleted.status !== 'pending'
+    ? resolvedCompleted
+    : null
 
   const activeDemo = useMemo<InboxItem | null>(() => {
     if (live || demoItems.length === 0) return null
@@ -267,6 +295,14 @@ export function AcceptanceTab({
     if (!selectedAcceptanceId) return
     cardWrapRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
   }, [selectedAcceptanceId, activeLive?.id, activeDemo?.id])
+
+  // Viewing an acceptance card in Inspector AcceptanceTab immediately syncs read state across surfaces.
+  useEffect(() => {
+    if (!live || !activeLive || !isAcceptanceActiveForUser(activeLive)) return
+    const activeAt = activeLive.updatedAt ?? activeLive.createdAt ?? 0
+    if (activeLive.readAt && activeLive.readAt >= activeAt) return
+    void markAcceptanceRead(activeLive.id)
+  }, [live, activeLive?.id, activeLive?.updatedAt, activeLive?.readAt])
 
   const handleSelect = useCallback((id: string) => {
     setInternalId(id)
@@ -433,7 +469,34 @@ export function AcceptanceTab({
       )}
 
       <div className="aa-acc-scroll">
-        {live && activeLive ? (
+        {live && activeCompleted ? (
+          <div
+            ref={cardWrapRef}
+            className="aa-acc-card-wrap"
+            data-testid="acceptance-completed-wrap"
+            data-acceptance-id={activeCompleted.id}
+          >
+            <CompletedInboxDetail
+              key={activeCompleted.id}
+              item={{
+                kind: 'acceptance',
+                id: activeCompleted.id,
+                decidedAt: activeCompleted.decidedAt ?? activeCompleted.updatedAt ?? activeCompleted.createdAt,
+                acceptance: activeCompleted,
+              }}
+              onChanged={async () => {
+                await Promise.all([ext.refresh(), completed.refresh()])
+              }}
+              onOpenSession={onOpenWorkSession ?? ((sid) => go('chat', sid))}
+              onOpenDoc={(docPath) => openDocQuickPreview({ path: docPath })}
+              onPreviewDoc={handlePreviewDoc}
+              onOpenFile={onOpenFile ? handleOpenAcceptanceFile : undefined}
+              onOpenLink={handleOpenLink}
+              onPreviewImage={handlePreviewImage}
+              activeFileKey={activeFileKey}
+            />
+          </div>
+        ) : live && activeLive ? (
           <div
             ref={cardWrapRef}
             className={cx('aa-acc-card-wrap', selectedAcceptanceId === activeLive.id && 'is-highlighted')}
@@ -462,7 +525,7 @@ export function AcceptanceTab({
               acceptance={activeLive}
               onChanged={ext.refresh}
               onOpenSession={onOpenWorkSession ?? ((sid) => go('chat', sid))}
-              onOpenDoc={(docPath) => go('docs', docPath)}
+              onOpenDoc={(docPath) => openDocQuickPreview({ path: docPath })}
               onPreviewDoc={handlePreviewDoc}
               onOpenFile={onOpenFile ? handleOpenAcceptanceFile : undefined}
               onOpenLink={handleOpenLink}

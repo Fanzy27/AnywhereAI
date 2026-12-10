@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type CSSProperties } from 'react'
+import { useEffect, useRef, useState, type ButtonHTMLAttributes, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { Cloud, Monitor, Tablet, Cpu, type LucideIcon } from 'lucide-react'
 import { Bot, Check, Laptop, Smartphone, X, Terminal, Server } from './icons'
@@ -93,8 +93,25 @@ export function Segmented<T extends string>({ value, options, onChange, label }:
 export function Switch({ checked, onChange, label, disabled }: { checked: boolean; onChange: (v: boolean) => void; label: string; disabled?: boolean }) {
   return <button type="button" className="switch" role="switch" aria-checked={checked} aria-label={label} disabled={disabled} onClick={() => { if (disabled) return; triggerHaptic('light'); onChange(!checked) }} />
 }
-export function Check_({ checked, onChange, label }: { checked: boolean; onChange: () => void; label: string }) {
-  return <button className="check" role="checkbox" aria-checked={checked} aria-label={label} onClick={() => { triggerHaptic('light'); onChange() }}>{checked && <Check size={14} strokeWidth={3} aria-hidden />}</button>
+export function Check_({ checked, onChange, label, className, priority }: {
+  checked: boolean
+  onChange: () => void
+  label: string
+  className?: string
+  priority?: 'high' | 'medium' | 'low'
+}) {
+  return (
+    <button
+      type="button"
+      className={cx('check', priority === 'high' && 'is-prio-high', priority === 'medium' && 'is-prio-medium', className)}
+      role="checkbox"
+      aria-checked={checked}
+      aria-label={label}
+      onClick={(e) => { e.stopPropagation(); triggerHaptic('light'); onChange() }}
+    >
+      {checked && <Check size={14} strokeWidth={3} aria-hidden />}
+    </button>
+  )
 }
 
 /* ---------- Progress / Skeleton / Empty ---------- */
@@ -188,8 +205,105 @@ function useFocusTrap(ref: React.RefObject<HTMLElement | null>, open: boolean) {
   }, [ref, open])
 }
 
-/** Phone → bottom sheet; larger screens → centered modal. */
-export function Overlay({ open, onClose, title, headerActions, ariaLabel, children, wide, compact, phoneSheet = true, className, scrimClassName }: { open: boolean; onClose: () => void; title?: ReactNode; headerActions?: ReactNode; ariaLabel?: string; children: ReactNode; wide?: boolean; compact?: boolean; phoneSheet?: boolean; className?: string; scrimClassName?: string }) {
+/** Desktop modal drag-by-header controller: smooth translate3d offset clamped inside the viewport, resets on close. */
+function useModalDrag(enabled: boolean, modalRef: RefObject<HTMLDivElement | null>) {
+  const [offset, setOffset] = useState({ x: 0, y: 0 })
+  const [dragging, setDragging] = useState(false)
+  const dragRef = useRef<{
+    pointerId: number
+    startX: number
+    startY: number
+    origX: number
+    origY: number
+    minX: number
+    maxX: number
+    minY: number
+    maxY: number
+  } | null>(null)
+
+  useEffect(() => {
+    if (!enabled) {
+      dragRef.current = null
+      setDragging(false)
+      setOffset({ x: 0, y: 0 })
+    }
+  }, [enabled])
+
+  useEffect(() => {
+    if (!dragging) return
+    const onMove = (e: PointerEvent) => {
+      const d = dragRef.current
+      if (!d || e.pointerId !== d.pointerId) return
+      const nx = Math.min(d.maxX, Math.max(d.minX, d.origX + (e.clientX - d.startX)))
+      const ny = Math.min(d.maxY, Math.max(d.minY, d.origY + (e.clientY - d.startY)))
+      setOffset({ x: Math.round(nx), y: Math.round(ny) })
+    }
+    const onEnd = (e: PointerEvent) => {
+      if (!dragRef.current || e.pointerId !== dragRef.current.pointerId) return
+      dragRef.current = null
+      setDragging(false)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onEnd)
+    window.addEventListener('pointercancel', onEnd)
+    return () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onEnd)
+      window.removeEventListener('pointercancel', onEnd)
+    }
+  }, [dragging])
+
+  const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!enabled || e.button !== 0) return
+    const target = e.target as HTMLElement | null
+    if (target?.closest('button, a, input, select, textarea, [role="button"], [contenteditable="true"]')) return
+    const el = modalRef.current
+    if (!el || typeof window === 'undefined') return
+    const rect = el.getBoundingClientRect()
+    const vw = window.innerWidth
+    const vh = window.innerHeight
+    const baseLeft = rect.left - offset.x
+    const baseTop = rect.top - offset.y
+    const minLeft = rect.width <= vw - 16 ? 8 : 120 - rect.width
+    const maxLeft = rect.width <= vw - 16 ? vw - rect.width - 8 : vw - 120
+    const minTop = 8
+    const maxTop = Math.max(8, vh - 56)
+    e.preventDefault()
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: offset.x,
+      origY: offset.y,
+      minX: minLeft - baseLeft,
+      maxX: maxLeft - baseLeft,
+      minY: minTop - baseTop,
+      maxY: maxTop - baseTop,
+    }
+    setDragging(true)
+  }
+
+  const onDoubleClick = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (!enabled) return
+    const target = e.target as HTMLElement | null
+    if (target?.closest('button, a, input, select, textarea, [role="button"], [contenteditable="true"]')) return
+    setOffset({ x: 0, y: 0 })
+  }
+
+  const moved = dragging || offset.x !== 0 || offset.y !== 0
+  const modalDragStyle: CSSProperties | undefined = enabled && moved
+    ? { transform: `translate3d(calc(-50% + ${offset.x}px), ${offset.y}px, 0)`, animation: 'none' }
+    : undefined
+
+  return {
+    dragging,
+    modalDragStyle,
+    handleProps: enabled ? { onPointerDown, onDoubleClick } : undefined,
+  }
+}
+
+/** Phone → bottom sheet; larger screens → centered draggable modal. */
+export function Overlay({ open, onClose, title, headerActions, ariaLabel, children, wide, compact, phoneSheet = true, draggable = true, className, scrimClassName }: { open: boolean; onClose: () => void; title?: ReactNode; headerActions?: ReactNode; ariaLabel?: string; children: ReactNode; wide?: boolean; compact?: boolean; phoneSheet?: boolean; draggable?: boolean; className?: string; scrimClassName?: string }) {
   const ref = useRef<HTMLDivElement>(null)
   const t = useT()
   // A kept-alive page that is hidden must not keep its sheet on screen over the page now shown (portal → <body>).
@@ -200,18 +314,23 @@ export function Overlay({ open, onClose, title, headerActions, ariaLabel, childr
   const isPhone = useIsPhoneViewport()
   const useSheet = phoneSheet && isPhone
   const sheetDrag = useSheetDragToClose(shown && useSheet, onClose)
+  const canDragModal = shown && !useSheet && draggable && title !== undefined
+  const modalDrag = useModalDrag(canDragModal, ref)
   if (!shown) return null
-  const desktopStyle = !useSheet
+  const desktopBaseStyle: CSSProperties | undefined = !useSheet
     ? wide
       ? { width: 'min(760px, calc(100vw - 32px))' }
       : compact
         ? { width: 'min(420px, calc(100vw - 32px))' }
         : undefined
+    : undefined
+  const desktopStyle: CSSProperties | undefined = !useSheet
+    ? (desktopBaseStyle || modalDrag.modalDragStyle ? { ...desktopBaseStyle, ...modalDrag.modalDragStyle } : undefined)
     : sheetDrag.sheetStyle
   return createPortal(
     <>
       <div className={cx('scrim', scrimClassName)} onClick={onClose} />
-      <div ref={ref} role="dialog" aria-modal="true" aria-label={typeof title === 'string' ? title : ariaLabel} tabIndex={-1} className={cx(useSheet ? 'sheet' : 'modal', title === undefined && 'is-headless', className)} style={desktopStyle}>
+      <div ref={ref} role="dialog" aria-modal="true" aria-label={typeof title === 'string' ? title : ariaLabel} tabIndex={-1} className={cx(useSheet ? 'sheet' : 'modal', modalDrag.dragging && 'is-dragging', title === undefined && 'is-headless', className)} style={desktopStyle}>
         {useSheet && (
           <div className="sheet-handle-zone" {...sheetDrag.handleProps}>
             <div className="sheet-grip" />
@@ -221,7 +340,9 @@ export function Overlay({ open, onClose, title, headerActions, ariaLabel, childr
           </div>
         )}
         {!useSheet && title !== undefined && (
-          <div className="sheet-head"><h3 className="grow clamp-1">{title}</h3>{headerActions}<IconButton icon={X} label={t('common.close')} onClick={onClose} /></div>
+          <div className={cx('sheet-head', canDragModal && 'modal-head-drag')} data-draggable={canDragModal ? 'true' : undefined} {...modalDrag.handleProps}>
+            <h3 className="grow clamp-1">{title}</h3>{headerActions}<IconButton icon={X} label={t('common.close')} onClick={onClose} />
+          </div>
         )}
         <div className="sheet-body">{children}</div>
       </div>

@@ -62,8 +62,46 @@ import { ProjectContextBar } from '../../features/chat/ProjectContextBar'
 import { canDisconnectWorkAgent, collectProjectKeepers, computeFloatingMenuPosition, computeFoldedWorkAgentsModel, computeProjectSidebarModel, computeProjectsTabBadge, DESKTOP_KEEPER_PREVIEW_LIMIT, DESKTOP_PROJECT_VISIBLE_LIMIT, findProjectBotAgent, parseSidebarViewPref, readDesktopChatTab, resolveBotDisplayState, resolveDesktopTabForTarget, resolveDeviceGroupPresence, selectArchivedProjects, sliceProjectKeepers, sliceProjectSessions, writeDesktopChatTab, type DesktopChatTab, type ProjectKeeperEntry, type SidebarFilterMode, type SidebarGroupMode } from '../../features/chat/projectSidebar'
 import { DevicesAgentsModal } from '../../features/devices/DevicesAgentsModal'
 import { ServerModeDock, type ServerDockModeInfo } from '../../features/devices/ServerModeDock'
-import { selectSessionAcceptances } from '../../features/inspector/AcceptanceTab'
-import { useExtractionInbox } from '../../lib/api/extraction'
+import { AcceptanceTab, selectSessionAcceptances } from '../../features/inspector/AcceptanceTab'
+import { decideAcceptance, errorCodeOf, useCompletedInbox, useExtractionInbox, type Acceptance } from '../../lib/api/extraction'
+import { openDocQuickPreview } from '../../features/docs/docQuickPreview'
+import {
+  getSessionHandbackStatus,
+  getSessionHumanLease,
+  postSessionHumanLease,
+  sendSessionMessageWithKeepLease,
+  stopSessionHuman,
+  type PendingHandbackSessionDto,
+  type WaitingLeaseTaskDto,
+} from '../../lib/api/sessionLease'
+import {
+  clearSubSessionInteraction,
+  consumePendingOpenSessionDiff,
+  deriveSessionOwnershipView,
+  dismissSubSessionHandback,
+  dismissUserSessionQuietHint,
+  findPendingImplicitHandback,
+  HUMAN_LEASE_DURATION_MS,
+  HUMAN_LEASE_HEARTBEAT_INTERVAL_MS,
+  isUserSessionQuietHintDismissed,
+  MOBILE_BACKGROUND_DEGRADE_MS,
+  recordSubSessionHumanTurn,
+  shouldAcquireHumanLease,
+  shouldDegradeLeaseAfterBackground,
+  subscribeOpenSessionDiff,
+  subscribeRecentSubSessions,
+  toggleSubSessionKeepExclusive,
+} from '../../features/chat/sessionLeaseModel'
+import {
+  HumanStopToast,
+  ImplicitHandbackBanner,
+  mobileOwnershipPillLabel,
+  SessionLeaseQueuedBanner,
+  SessionLeaseStatusPills,
+  SessionOwnershipSheet,
+  StandaloneSessionOwnershipBar,
+  UserSessionQuietMicroHint,
+} from '../../features/chat/SessionOwnershipControls'
 import { usePrefs, type SidebarStyle } from '../settings/prefs'
 import { QuickApiModal } from '../settings/QuickApiModal'
 import { chatListSessions, cleanBotDutyText, collectProjectBotIds, findLatestAgentSession, isBot, isBuiltinWorkerBot, isDeviceExecutionAgent, isProjectBotAgent, selectWarmSessionIds } from '../../features/chat/botUi'
@@ -85,7 +123,8 @@ import { ServerRequiredState } from '../../features/live/ServerRequiredState'
 import { toWireAttachments } from '../../lib/api/attachments'
 import { isApiError } from '../../lib/api/client'
 import { clientStream } from '../../lib/api/clientStream'
-import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions, useLiveSession, openLiveSession, fetchLiveSessionMeta, useSessionPatch, patchAgentPreferences, markLiveSessionRead, recheckAgentAuth, type LiveSendOptions } from '../../features/live/useLive'
+import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions, useLiveSession, openLiveSession, fetchLiveSessionMeta, patchAgentPreferences, markLiveSessionRead, recheckAgentAuth, removeCachedBotAgent, type LiveSendOptions } from '../../features/live/useLive'
+import { apiErrorText, deferredConfigToastText, useDeferredSessionPatch } from '../../features/chat/sessionConfigure'
 import { setupValue, type SshRelayStatus } from '../../lib/setup'
 import { useMonitor } from '../../lib/api/monitor'
 import { ConnBadge } from '../../features/live/ConnBadge'
@@ -217,18 +256,19 @@ function ChatPageInner({ param, go }: PageProps) {
     () => (liveOn ? new Set(liveAgents.data.filter((a) => isBuiltinWorkerBot(a, monitorAgentId)).map((a) => a.id)) : EMPTY_STRINGS),
     [liveOn, liveAgents.data, monitorAgentId],
   )
-  // Keep server Bots registered in the Bot Registry, bound to a project, or owning a session (including sessions
-  // rebound to a local CLI executor via `session.botId` / `agent.primarySessionId`).
+  // Keep server Bots registered in the Bot Registry, bound to a project, or owning an active (non-archived) session
+  // (including sessions rebound to a local CLI executor via `session.botId` / `agent.primarySessionId`).
   const liveVisibleAgents = useMemo(
     () => (liveOn
       ? liveAgents.data.filter(
           (a) =>
             !hiddenWorkerIds.has(a.id)
+            && a.botStatus !== 'deleted'
             && (a.kind !== 'server-bot'
               || Boolean(a.botId)
               || projectBotIds.has(a.id)
               || projectBotIds.has(mcpWireAgentId(a))
-              || liveSessions.data.some((s) => s.agentId === a.id || (a.primarySessionId && s.id === a.primarySessionId))),
+              || liveSessions.data.some((s) => s.state !== 'archived' && (s.agentId === a.id || (a.primarySessionId && s.id === a.primarySessionId)))),
         )
       : NO_AGENTS),
     [liveOn, liveAgents.data, hiddenWorkerIds, projectBotIds, liveSessions.data],
@@ -259,7 +299,7 @@ function ChatPageInner({ param, go }: PageProps) {
   const baseSessions = liveOn ? liveBaseSessions : demoBaseSessions
   const chat = liveOn ? NO_CHAT : demoChat
   const tl = useTodoLaunch()
-  const patchSession = useSessionPatch()
+  const patchSession = useDeferredSessionPatch()
   // One mux per tab keeps every cached session current; switching sessions never reconnects.
   useEffect(() => { if (liveOn) installLiveIngest() }, [liveOn])
   // Startup presence: the desktop node may finish its hello a moment after the page paints. Poll the shell's
@@ -417,12 +457,21 @@ function ChatPageInner({ param, go }: PageProps) {
   const [convStatus, setConvStatus] = useState<{ sid: string; state: 'running' | 'waiting_user' | 'idle'; workingMode?: WorkingMode } | null>(null)
   const [phoneFiles, setPhoneFiles] = useState<{ sid: string; count: number } | null>(null)
   const [phoneFilesOpenReq, setPhoneFilesOpenReq] = useState<{ sid: string; seq: number }>({ sid: '', seq: 0 })
+  const [phoneOwnership, setPhoneOwnership] = useState<{ sid: string; label: string; urgent: boolean } | null>(null)
+  const [phoneOwnershipOpenReq, setPhoneOwnershipOpenReq] = useState<{ sid: string; seq: number }>({ sid: '', seq: 0 })
   const [phoneOptsOpenReq, setPhoneOptsOpenReq] = useState<{ sid: string; seq: number }>({ sid: '', seq: 0 })
   const [phoneRosterQuery, setPhoneRosterQuery] = useState('')
   const [phoneProfileOpen, setPhoneProfileOpen] = useState(false)
   const [phoneWorkersOpen, setPhoneWorkersOpen] = useState(false)
   const handlePhoneFilesChange = useCallback((sid: string, count: number) => {
     setPhoneFiles((cur) => (cur?.sid === sid && cur.count === count ? cur : { sid, count }))
+  }, [])
+  const handlePhoneOwnershipChange = useCallback((sid: string, pill: { label: string; urgent: boolean } | null) => {
+    setPhoneOwnership((cur) => {
+      if (!pill) return cur?.sid === sid ? null : cur
+      if (cur?.sid === sid && cur.label === pill.label && cur.urgent === pill.urgent) return cur
+      return { sid, label: pill.label, urgent: pill.urgent }
+    })
   }, [])
   const archiving = useRef(false)
   const forkingRef = useRef(false)
@@ -456,7 +505,7 @@ function ChatPageInner({ param, go }: PageProps) {
         { tone: 'ok' },
       )
     } catch (e) {
-      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+      toast(apiErrorText(t, e), { tone: 'danger' })
     }
   }, [liveOn, liveSessions, liveProjects, hub, toast, t])
 
@@ -807,6 +856,14 @@ function ChatPageInner({ param, go }: PageProps) {
         goChatSession(current.id)
         return
       }
+      // If the Bot has a server-authoritative primarySessionId not yet in the top-100 list (and not archived),
+      // navigate directly so `fetchLiveSessionMeta` hydrates it instead of opening a fresh session on `hostAgentId`.
+      if (liveOn && a.primarySessionId && !sessions.some((s) => s.id === a.primarySessionId && s.state === 'archived')) {
+        setShowNavigation(false)
+        setUnattachedAgent(null)
+        goChatSession(a.primarySessionId)
+        return
+      }
       if (creating) return
       if (liveOn) { createLiveSession({ deviceId: a.deviceId ?? undefined, agentId: a.id }, a); return }
       createSession(a)
@@ -865,9 +922,12 @@ function ChatPageInner({ param, go }: PageProps) {
         if (!phone) window.setTimeout(() => document.querySelector<HTMLTextAreaElement>('.chat-conv textarea')?.focus(), 250)
       })
       .catch((e) => {
+        if (isApiError(e) && (e.code === 'E_NO_AGENT' || e.code === 'E_NOT_FOUND')) {
+          void Promise.all([liveAgents.refresh(), liveSessions.refresh()])
+        }
         const msg = isApiError(e) && e.code === 'E_WRITE_LEASE_TAKEN'
           ? t('chat.workspace.lease')
-          : errText(t, isApiError(e) ? e.code : 'E_NETWORK')
+          : apiErrorText(t, e)
         setOpenError(msg)
         toast(msg, { tone: 'danger' })
       })
@@ -964,12 +1024,24 @@ function ChatPageInner({ param, go }: PageProps) {
       setLeftTab('bots')
       return
     }
-    const isSelProjectBot = Boolean(
-      (selected && projects.some((p) => p.status !== 'archived' && p.botSessionId === selected.id))
-      || (selAgent && isProjectBotAgent(selAgent, projectBotIds)),
+    const matchedBotProject = projects.find(
+      (p) => p.status !== 'archived' && ((selected && p.botSessionId === selected.id) || (selAgent?.projectId && p.id === selAgent.projectId)),
     )
-    // Stay on Projects tab when talking to a Project Keeper from the Projects view.
-    if (leftTab === 'projects' && isSelProjectBot) return
+    const isSelProjectBot = Boolean(
+      matchedBotProject || (selAgent && isProjectBotAgent(selAgent, projectBotIds)),
+    )
+    if (isSelProjectBot) {
+      if (leftTab === 'bots') return
+      setLeftTab('projects')
+      const projId = matchedBotProject?.id ?? selAgent?.projectId ?? selected?.projectId
+      if (projId) {
+        setRevealProject((cur) => ({ id: projId, seq: (cur?.seq ?? 0) + 1 }))
+      }
+      return
+    }
+    // Chief is pinned at the top of both Bot and Projects tabs — stay on whichever tab the user is browsing.
+    const isSelSuper = (draftAgent ?? selAgent)?.kind === 'super'
+    if (isSelSuper && leftTab === 'projects') return
     // Stay on Bot tab for non-project direct Work Agent chats when user is already browsing Bots.
     const hasProjectBinding = Boolean(deepLinkProject || draftLockedProject || selected?.projectId)
     if (leftTab === 'bots' && !hasProjectBinding) return
@@ -1073,7 +1145,7 @@ function ChatPageInner({ param, go }: PageProps) {
         }) // give the message back instead of losing it
         go('chat', draftRouteParam, phone ? { replace: true } : undefined)
       }
-      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+      toast(apiErrorText(t, e), { tone: 'danger' })
     }
     void openLiveSession({
       deviceId: a.deviceId, agentId: a.id, sessionId,
@@ -1105,8 +1177,7 @@ function ChatPageInner({ param, go }: PageProps) {
           restoreFirstMessage(t('live.chat.rejected', { reason: res.reason ?? res.code ?? '' }))
         }
       }).catch((e: unknown) => {
-        const code = isApiError(e) ? e.code : 'E_NETWORK'
-        restoreFirstMessage(t('chat.draft.firstFailed', { code }))
+        restoreFirstMessage(t('chat.draft.firstFailed', { code: apiErrorText(t, e) }))
       })
     }, fail)
   }
@@ -1129,7 +1200,7 @@ function ChatPageInner({ param, go }: PageProps) {
   const renameSession = useCallback(async (id: string, title: string) => {
     if (liveOn) {
       try { await hubClient.patch(`/api/v1/sessions/${encodeURIComponent(id)}`, { title }); await liveSessions.refresh(); toast(t('chat.renamed.toast')) }
-      catch (e) { toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }) }
+      catch (e) { toast(apiErrorText(t, e), { tone: 'danger' }) }
       return
     }
     setCreated((current) => current.map((session) => session.id === id ? { ...session, title } : session))
@@ -1146,7 +1217,7 @@ function ChatPageInner({ param, go }: PageProps) {
       await liveSessions.refresh()
     } catch (e) {
       setPendingLiveArchives((cur) => cur.filter((x) => x !== id))
-      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+      toast(apiErrorText(t, e), { tone: 'danger' })
       return
     }
     setPendingLiveArchives((cur) => cur.filter((x) => x !== id))
@@ -1186,7 +1257,7 @@ function ChatPageInner({ param, go }: PageProps) {
           toast(t('chat.archived.unarchivedToast'), { tone: 'ok' })
         })
         .catch((e) => {
-          toast(isApiError(e) ? errText(t, e.code, undefined, e.message) : errText(t, 'E_NETWORK'), { tone: 'danger' })
+          toast(apiErrorText(t, e), { tone: 'danger' })
         })
       return
     }
@@ -1486,8 +1557,14 @@ function ChatPageInner({ param, go }: PageProps) {
     setUnattachedAgent(null)
     returnProjectIdRef.current = null
     if (!phone) {
-      if (opts?.keepTab) stayOnProjectsTabRef.current = true
-      else setLeftTab('bots')
+      if (opts?.keepTab) {
+        stayOnProjectsTabRef.current = true
+        setLeftTab('projects')
+        setRevealProject((cur) => ({ id: entry.project.id, seq: (cur?.seq ?? 0) + 1 }))
+      } else {
+        stayOnBotsTabRef.current = true
+        setLeftTab('bots')
+      }
     }
     const targetSessionId = entry.sessionId ?? entry.project.botSessionId
     if (targetSessionId) {
@@ -1576,7 +1653,11 @@ function ChatPageInner({ param, go }: PageProps) {
   const handleBackToProjectBot = useCallback((project: ProjectView) => {
     setShowNavigation(false)
     setUnattachedAgent(null)
-    if (!phone) setLeftTab('bots')
+    if (!phone) {
+      stayOnProjectsTabRef.current = true
+      setLeftTab('projects')
+      setRevealProject((cur) => ({ id: project.id, seq: (cur?.seq ?? 0) + 1 }))
+    }
     if (project.botSessionId) {
       go('chat', project.botSessionId)
       return
@@ -1822,19 +1903,36 @@ function ChatPageInner({ param, go }: PageProps) {
     const target = deleteBotTarget
     if (!target || !liveOn) return
     try {
-      const wireId = mcpWireAgentId(target)
+      const wireId = target.botId || mcpWireAgentId(target)
+      // Only pass `deviceId` when it is the bot's own runtime declaration (never a rebound CLI host where `hostAgentId !== wireId`).
+      const sendDeviceId = Boolean(target.deviceId) && (!target.hostAgentId || target.hostAgentId === wireId)
       await hubClient.delete(`/api/v1/bots/${encodeURIComponent(wireId)}`, {
-        query: target.deviceId ? { deviceId: target.deviceId } : undefined,
+        query: sendDeviceId && target.deviceId ? { deviceId: target.deviceId } : undefined,
         timeoutMs: 45_000,
       })
       setDeleteBotTarget(null)
+      removeCachedBotAgent(wireId, target.deviceId)
+      setHydratedSessions((cur) => {
+        let changed = false
+        const next: Record<string, Session> = {}
+        for (const [k, s] of Object.entries(cur)) {
+          if (s.agentId === target.id || s.botId === wireId || (target.primarySessionId && s.id === target.primarySessionId)) {
+            changed = true
+            continue
+          }
+          next[k] = s
+        }
+        return changed ? next : cur
+      })
       await Promise.all([liveAgents.refresh(), liveSessions.refresh()])
       toast(t('chat.bot.deleted'), { tone: 'ok' })
-      if (selected?.agentId === target.id) go('chat')
+      if (selected && (selected.agentId === target.id || selected.botId === wireId || (target.primarySessionId && selected.id === target.primarySessionId))) {
+        go('chat')
+      }
     } catch (e) {
-      toast(errText(t, isApiError(e) ? e.code : 'E_INTERNAL'), { tone: 'danger' })
+      toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_INTERNAL'), { tone: 'danger' })
     }
-  }, [deleteBotTarget, liveOn, liveAgents, liveSessions, selected?.agentId, go, toast, t])
+  }, [deleteBotTarget, liveOn, liveAgents, liveSessions, selected, go, toast, t])
 
   const canDisconnectWorkAgentFn = useCallback((agent: Agent) => {
     if (!liveOn) return false
@@ -1891,26 +1989,34 @@ function ChatPageInner({ param, go }: PageProps) {
       await Promise.all([liveAgents.refresh(), liveDevices.refresh()])
       toast(t('chat.agent.disconnected'), { tone: 'ok' })
     } catch (e) {
-      toast(errText(t, isApiError(e) ? e.code : 'E_INTERNAL'), { tone: 'danger' })
+      toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_INTERNAL'), { tone: 'danger' })
     }
   }, [disconnectWorkAgentTarget, localDeviceId, relayDeviceIds, sshRelays, liveAgents, liveDevices, toast, t])
 
   const stopSidebarSession = useCallback(async (sid: string) => {
+    const targetSess = sessions.find((s) => s.id === sid)
+    const targetAgent = targetSess ? ordered.find((a) => a.id === targetSess.agentId) : undefined
+    const isBotTarget = Boolean(targetAgent && (isBot(targetAgent) || isProjectBotAgent(targetAgent, projectBotIds)))
+    const isBotDispatchedTarget = Boolean(targetSess && !isBotTarget && (targetSess.startedBy === 'chief' || Boolean(targetSess.taskId)))
     if (liveOn) {
       try {
-        await hubClient.post(`/api/v1/sessions/${encodeURIComponent(sid)}/stop`, { dropQueue: false })
+        const res = await stopSessionHuman(sid, { dropQueue: false })
         void liveSessions.refresh()
-        toast(t('cx.notice.stopped'))
+        toast(
+          (!isBotTarget && (isBotDispatchedTarget || (res.pausedTaskIds?.length ?? 0) > 0))
+            ? t('wb.humanStop.toast')
+            : t('cx.notice.stopped'),
+        )
       } catch (e) {
-        toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+        toast(apiErrorText(t, e), { tone: 'danger' })
       }
       return
     }
     runs.stop(sid)
     stopSession(sid)
     setCreated((cur) => cur.map((s) => (s.id === sid ? { ...s, state: 'idle' } : s)))
-    toast(t('cx.notice.stopped'))
-  }, [liveOn, liveSessions, runs, stopSession, toast, t])
+    toast(isBotDispatchedTarget ? t('wb.humanStop.toast') : t('cx.notice.stopped'))
+  }, [liveOn, liveSessions, ordered, projectBotIds, runs, sessions, stopSession, toast, t])
 
   const openBotInfoPanel = useCallback((agent: Agent) => {
     setShowNavigation(false)
@@ -1938,7 +2044,7 @@ function ChatPageInner({ param, go }: PageProps) {
       await Promise.all([liveAgents.refresh(), liveDevices.refresh()])
       toast(t('chat.ctx.workRecheckDone'), { tone: 'ok' })
     } catch (e) {
-      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+      toast(apiErrorText(t, e), { tone: 'danger' })
     }
   }, [liveOn, liveAgents, liveDevices, toast, t])
 
@@ -1972,12 +2078,15 @@ function ChatPageInner({ param, go }: PageProps) {
           onConfigureChiefModel={handleConfigureChiefModel}
           canOpenChiefQuickApi={canOpenChiefQuickApi}
           onCwd={(cwd) => {
-            void patchSession(selected.id, { cwd, noProject: false })
-              .then(() => { void liveSessions.refresh() })
-              .catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+            void patchSession(selected.id, { cwd, noProject: false, whenIdle: true })
+              .then((res) => {
+                if (res.deferred) toast(deferredConfigToastText(t, { cwd, noProject: false }, res.pendingConfig))
+                else void liveSessions.refresh()
+              })
+              .catch((e) => toast(apiErrorText(t, e), { tone: 'danger' }))
           }}
           onRename={(title) => {
-            if (liveOn) void patchSession(selected.id, { title }).then(() => { void liveSessions.refresh() }).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+            if (liveOn) void patchSession(selected.id, { title }).then(() => { void liveSessions.refresh() }).catch((e) => toast(apiErrorText(t, e), { tone: 'danger' }))
             else setCreated((c) => c.map((s) => (s.id === selected.id ? { ...s, title } : s)))
           }}
           onSessionsChanged={() => { void liveSessions.refresh(); void liveAgents.refresh() }}
@@ -1993,6 +2102,8 @@ function ChatPageInner({ param, go }: PageProps) {
           onStatusChange={phone ? (state, workingMode) => setConvStatus((cur) => (cur?.sid === selected.id && cur.state === state && cur.workingMode === workingMode ? cur : { sid: selected.id, state, ...(workingMode ? { workingMode } : {}) })) : undefined}
           onPhoneFilesChange={phone ? handlePhoneFilesChange : undefined}
           phoneOpenFilesSeq={phone && phoneFilesOpenReq.sid === selected.id ? phoneFilesOpenReq.seq : 0}
+          onPhoneOwnershipChange={phone ? handlePhoneOwnershipChange : undefined}
+          phoneOpenOwnershipSeq={phone && phoneOwnershipOpenReq.sid === selected.id ? phoneOwnershipOpenReq.seq : 0}
           phoneOpenOptionsSeq={phone && phoneOptsOpenReq.sid === selected.id ? phoneOptsOpenReq.seq : 0}
           onArchive={() => void archiveSelected()} />
         </PaneErrorBoundary>
@@ -2226,8 +2337,8 @@ function ChatPageInner({ param, go }: PageProps) {
     const orphanBusy = creating || loading || (liveOn && (liveSessions.refreshing || liveAgents.loading || liveProjects.loading))
     const streamDown = liveOn && (!online || clientStream().displayState === 'offline' || clientStream().displayState === 'auth')
     const orphanErr = openError
-      ?? (liveOn && liveSessions.error ? errText(t, liveSessions.error.code) : null)
-      ?? (liveOn && liveProjects.error && deepLinkProjId ? errText(t, liveProjects.error.code) : null)
+      ?? (liveOn && liveSessions.error ? errText(t, liveSessions.error.code, liveSessions.error.details, liveSessions.error.message) : null)
+      ?? (liveOn && liveProjects.error && deepLinkProjId ? errText(t, liveProjects.error.code, liveProjects.error.details, liveProjects.error.message) : null)
       ?? (streamDown ? t('live.conn.offline.hint') : null)
     const activeSessionProject =
       (activeDraftProjectId ? projects.find((p) => p.id === activeDraftProjectId && p.status !== 'archived') : undefined)
@@ -2591,6 +2702,13 @@ function ChatPageInner({ param, go }: PageProps) {
     const openPhoneFilesDrawer = !isDraft && selected
       ? () => setPhoneFilesOpenReq((cur) => ({ sid: selected.id, seq: cur.seq + 1 }))
       : undefined
+    const activePhoneOwnershipPill = !isDraft && selected && phoneOwnership?.sid === selected.id
+      ? {
+          label: phoneOwnership.label,
+          urgent: phoneOwnership.urgent,
+          onClick: () => setPhoneOwnershipOpenReq((cur) => ({ sid: selected.id, seq: cur.seq + 1 })),
+        }
+      : undefined
 
     return (
       <div className={cx('page page-full chat chat-phone', showPushedLayer && 'chat-in-view')}>
@@ -2602,6 +2720,7 @@ function ChatPageInner({ param, go }: PageProps) {
               pulseWorker={directPulseWorker}
               openFilesCount={!phoneDirectIsPushed ? activeOpenFilesCount : 0}
               onOpenFiles={!phoneDirectIsPushed ? openActiveFiles : undefined}
+              ownershipPill={!phoneDirectIsPushed ? activePhoneOwnershipPill : undefined}
               onSelectKeeper={openPhoneKeeper}
               onPrefetchKeeper={prefetchPhoneKeeper}
               onLongPressKeeper={openPhoneKeeperMenu}
@@ -2647,7 +2766,7 @@ function ChatPageInner({ param, go }: PageProps) {
             loading={loading || (liveOn && liveProjects.loading)}
             liveOn={liveOn}
             online={online}
-            sessionsError={liveOn && liveSessions.error ? errText(t, liveSessions.error.code) : null}
+            sessionsError={liveOn && liveSessions.error ? errText(t, liveSessions.error.code, liveSessions.error.details, liveSessions.error.message) : null}
             onRetrySessions={retryConnection}
             onSelectKeeper={openPhoneKeeper}
             onPrefetchKeeper={prefetchPhoneKeeper}
@@ -2721,6 +2840,7 @@ function ChatPageInner({ param, go }: PageProps) {
               onOpenProfile={isPushedKeeper ? () => setPhoneProfileOpen(true) : undefined}
               openFilesCount={activeOpenFilesCount}
               onOpenFiles={openActiveFiles}
+              ownershipPill={activePhoneOwnershipPill}
               actions={!isPushedKeeper && !isDraft && selected && selAgent ? [
                 ...(activeSessionProject ? [
                   { label: t('projects.phone.viewProject'), onClick: () => { returnProjectIdRef.current = null; go('chat', projectParamOf(activeSessionProject.id)) } },
@@ -2877,6 +2997,7 @@ function ChatPageInner({ param, go }: PageProps) {
           onQuickDirectSession={handleQuickDirectSession}
           onNewProjectSession={openNewProjectSession}
           onEditProject={(p) => setProjectModal({ open: true, mode: 'edit', project: p })}
+          onEnableProjectBot={(p) => setProjectModal({ open: true, mode: 'edit', project: p, initialEnableBot: true })}
           onOpenProjectDoc={(docPath) => go('docs', docPath)}
           onRenameProject={(p, next) => void renameProjectById(p, next)}
           onArchiveProject={(p) => setArchiveProjTarget(p)}
@@ -2944,7 +3065,7 @@ function ChatPageInner({ param, go }: PageProps) {
           return (
             <section className="chat-no-selection" role="alert">
               <h2>{t('chat.empty.choose.title')}</h2>
-              <p>{errText(t, liveSessions.error.code)}</p>
+              <p>{errText(t, liveSessions.error.code, liveSessions.error.details, liveSessions.error.message)}</p>
               <div className="row gap-2 wrap" style={{ marginTop: 'var(--s2)' }}>
                 <Button variant="primary" size="sm" onClick={() => {
                   setOpenError(null)
@@ -3064,6 +3185,7 @@ export const SessionList = memo(function SessionList({
   onCreateProject,
   onNewProjectSession,
   onEditProject,
+  onEnableProjectBot,
   onOpenProjectDoc,
   onRenameProject,
   onArchiveProject,
@@ -3134,6 +3256,7 @@ export const SessionList = memo(function SessionList({
   onCreateProject: () => void
   onNewProjectSession: (project: ProjectView) => void
   onEditProject: (project: ProjectView) => void
+  onEnableProjectBot?: (project: ProjectView) => void
   onOpenProjectDoc: (docPath: string) => void
   onRenameProject: (project: ProjectView, name: string) => void
   onArchiveProject: (project: ProjectView) => void
@@ -3317,10 +3440,13 @@ export const SessionList = memo(function SessionList({
     expandedFooterRef.current?.querySelector<HTMLButtonElement>('[data-testid="server-mode-dock"]')?.click()
   }, [])
   useEffect(() => {
-    if (dockMode || dockMorphing || !activePage || activeTab !== 'bots') {
+    if (dockMode || dockMorphing || !activePage) {
       setCreateMenuOpen(false)
     }
-  }, [dockMode, dockMorphing, activePage, activeTab])
+  }, [dockMode, dockMorphing, activePage])
+  useEffect(() => {
+    setCreateMenuOpen(false)
+  }, [activeTab])
 
   const updateCreateMenuPos = useCallback(() => {
     const anchorEl = createMenuRef.current
@@ -3338,7 +3464,7 @@ export const SessionList = memo(function SessionList({
   }, [])
 
   useLayoutEffect(() => {
-    if (!createMenuOpen || !activePage || activeTab !== 'bots' || dockMode || dockMorphing) {
+    if (!createMenuOpen || !activePage || dockMode || dockMorphing) {
       setCreateMenuPos(null)
       return
     }
@@ -3538,7 +3664,16 @@ export const SessionList = memo(function SessionList({
       : `#/chat/${encodeURIComponent(id)}`
     void copyText(link).then((ok) => toast(ok ? t('chat.copyLink.done') : link))
   }
-  const renderSessionRow = (session: Session, grouped: boolean) => {
+  const renderSessionRow = (
+    session: Session,
+    grouped: boolean,
+    forkOpts?: {
+      isForkChild?: boolean
+      hasForks?: boolean
+      forksOpen?: boolean
+      onToggleForks?: () => void
+    },
+  ) => {
     const agent = allAgents.find((item) => item.id === session.agentId)
     const isPinned = pinned.has(session.id)
     const isArchived = session.state === 'archived'
@@ -3659,7 +3794,7 @@ export const SessionList = memo(function SessionList({
       setEditingId(null)
     }
     const canDragToProject = Boolean(onSetSessionProject) && !isArchived && !isBot(agent ?? ({} as Agent)) && editingId !== session.id
-    return <li key={session.id} className={cx('chat-session-item', isPinned && 'is-pinned', grouped && 'is-grouped', sessionMenuOpen && 'is-menu-open', dragSession?.id === session.id && 'is-dragging')} data-session={session.id} data-pinned={isPinned || undefined}
+    return <li key={session.id} className={cx('chat-session-item', isPinned && 'is-pinned', grouped && 'is-grouped', forkOpts?.isForkChild && 'is-fork-child', forkOpts?.hasForks && 'has-forks', sessionMenuOpen && 'is-menu-open', dragSession?.id === session.id && 'is-dragging')} data-session={session.id} data-pinned={isPinned || undefined} data-fork-child={forkOpts?.isForkChild ? 'true' : undefined}
       draggable={canDragToProject}
       onDragStart={(e) => {
         if (!canDragToProject) return
@@ -3706,6 +3841,20 @@ export const SessionList = memo(function SessionList({
           </span>
           {session.pendingCount ? <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: session.pendingCount })} title={t('chat.pending', { n: session.pendingCount })}>{session.pendingCount}</span> : null}
           <span className="chat-session-copy"><span className={cx('chat-session-title', isUntitled(session.title) && 'is-untitled', statusKind === 'unread' && 'is-unread')}><span className="chat-session-title-inner">{sessionTitle(session.title, t)}</span></span></span>
+          {forkOpts?.hasForks && (
+            <span
+              className="chat-session-fork-toggle"
+              data-testid={`session-fork-toggle-${session.id}`}
+              aria-hidden
+              onClick={(e) => {
+                e.preventDefault()
+                e.stopPropagation()
+                forkOpts.onToggleForks?.()
+              }}
+            >
+              {forkOpts.forksOpen ? <ChevronDown size={13} strokeWidth={2} /> : <ChevronRight size={13} strokeWidth={2} />}
+            </span>
+          )}
           <time className="chat-session-time" dateTime={session.lastAt} title={fullDate(session.lastAt, lang)}>{relTime(session.lastAt, lang).replace(/ ?(ago|前)$/, '')}</time>
         </button>
       )}
@@ -3727,7 +3876,7 @@ export const SessionList = memo(function SessionList({
 
   const allCount = groups.reduce((n, group) => n + group.items.length, 0)
   const superAgent = agents.find((agent) => agent.kind === 'super')
-  const customBots = agents.filter((agent) => isBot(agent) && agent.kind !== 'super')
+  const customBots = agents.filter((agent) => isBot(agent) && agent.kind !== 'super' && !isProjectBotAgent(agent, projectBotIds))
   const projectKeepers = collectProjectKeepers({ projects, agents: allAgents, sessions })
   const keeperByProjectId = new Map(projectKeepers.map((entry) => [entry.project.id, entry]))
   const keeperSlice = sliceProjectKeepers(projectKeepers, {
@@ -3926,6 +4075,102 @@ export const SessionList = memo(function SessionList({
     )
   }
 
+  const buildKeeperMenuFor = (
+    entry: ProjectKeeperEntry,
+    keeperLabel: string,
+    openKeeperRow: () => void,
+  ): ContextMenuEntry[] => {
+    const { project, botAgent, botSession, displayState, sessionId } = entry
+    const isRunningKeeper = Boolean(sessionId && (botSession?.state === 'running' || displayState === 'working'))
+    const keeperEditAgent: Agent | null = botAgent ?? (project.botAgentId ? {
+      id: project.botDeviceId ? `${project.botDeviceId}:${project.botAgentId}` : project.botAgentId,
+      botId: project.botAgentId,
+      name: keeperLabel,
+      role: t('projects.modal.keeperSuffix'),
+      kind: 'server-bot',
+      deviceId: project.botDeviceId ?? project.deviceId,
+      deviceName: project.deviceName,
+      projectId: project.id,
+      state: displayState,
+      model: '',
+      tokensToday: 0,
+      docScope: { read: '*', write: '' },
+    } : null)
+    const items: ContextMenuEntry[] = [
+      {
+        id: 'open-chat',
+        label: t('chat.ctx.openChat'),
+        icon: <MessageCircle size={13} aria-hidden />,
+        onSelect: openKeeperRow,
+      },
+      {
+        id: 'new-project-session',
+        label: t('projects.menu.newSession'),
+        icon: <Plus size={13} aria-hidden />,
+        onSelect: () => onNewProjectSession(project),
+      },
+    ]
+    if (onEditBot && keeperEditAgent) {
+      items.push(
+        { kind: 'separator' },
+        {
+          id: 'bot-config',
+          label: t('botSettings.configKeeperBtn'),
+          icon: <SlidersHorizontal size={13} aria-hidden />,
+          onSelect: () => onEditBot(keeperEditAgent, 'general', { id: project.id, name: project.name }),
+        },
+      )
+    }
+    items.push(
+      { kind: 'separator' },
+      {
+        id: 'project-settings',
+        label: t('projects.menu.settings'),
+        icon: <Settings2 size={13} aria-hidden />,
+        onSelect: () => onEditProject(project),
+      },
+    )
+    if (project.docPath) {
+      items.push({
+        id: 'open-doc',
+        label: t('projects.menu.openDoc'),
+        icon: <FileText size={13} aria-hidden />,
+        onSelect: () => onOpenProjectDoc(project.docPath!),
+      })
+    }
+    items.push({
+      id: 'bot-info',
+      label: t('chat.ctx.botInfo'),
+      icon: <UserRound size={13} aria-hidden />,
+      onSelect: () => (onOpenKeeperInfo ? onOpenKeeperInfo(entry) : openKeeperRow()),
+    })
+    if (isRunningKeeper && sessionId && onStopBotSession) {
+      items.push(
+        { kind: 'separator' },
+        {
+          id: 'stop-run',
+          label: t('chat.ctx.stopRun'),
+          icon: <Square size={12} aria-hidden />,
+          danger: true,
+          onSelect: () => onStopBotSession(sessionId),
+        },
+      )
+    }
+    if (onDisableProjectKeeper) {
+      items.push(
+        { kind: 'separator' },
+        {
+          id: 'disable-keeper',
+          label: t('chat.ctx.disableKeeper'),
+          icon: <Power size={13} aria-hidden />,
+          danger: true,
+          onSelect: () => onDisableProjectKeeper(project),
+        },
+      )
+    }
+    return items
+  }
+
   const renderProjectKeeperRow = (entry: ProjectKeeperEntry) => {
     const { project, botAgent, botSession, displayState, pendingCount, sessionId } = entry
     const keeperLabel = entry.keeperName || `${project.name} ${t('projects.modal.keeperSuffix')}`
@@ -3952,101 +4197,12 @@ export const SessionList = memo(function SessionList({
     const showReply = Boolean(replyPreview)
     const keeperCtxKey = `keeper:${project.id}`
     const keeperMenuOpen = ctxMenu?.targetKey === keeperCtxKey
-    const isRunningKeeper = Boolean(sessionId && (botSession?.state === 'running' || displayState === 'working'))
     const openKeeperRow = () => {
       if (onPickProjectKeeper) onPickProjectKeeper(entry)
       else if (sessionId) onPick(sessionId)
       else if (botAgent) onPickAgent(botAgent)
     }
-    const buildKeeperMenu = (): ContextMenuEntry[] => {
-      const keeperEditAgent: Agent | null = botAgent ?? (project.botAgentId ? {
-        id: project.botDeviceId ? `${project.botDeviceId}:${project.botAgentId}` : project.botAgentId,
-        botId: project.botAgentId,
-        name: keeperLabel,
-        role: t('projects.modal.keeperSuffix'),
-        kind: 'server-bot',
-        deviceId: project.botDeviceId ?? project.deviceId,
-        deviceName: project.deviceName,
-        projectId: project.id,
-        state: displayState,
-        model: '',
-        tokensToday: 0,
-        docScope: { read: '*', write: '' },
-      } : null)
-      const items: ContextMenuEntry[] = [
-        {
-          id: 'open-chat',
-          label: t('chat.ctx.openChat'),
-          icon: <MessageCircle size={13} aria-hidden />,
-          onSelect: openKeeperRow,
-        },
-        {
-          id: 'new-project-session',
-          label: t('projects.menu.newSession'),
-          icon: <Plus size={13} aria-hidden />,
-          onSelect: () => onNewProjectSession(project),
-        },
-      ]
-      if (onEditBot && keeperEditAgent) {
-        items.push(
-          { kind: 'separator' },
-          {
-            id: 'bot-config',
-            label: t('botSettings.configKeeperBtn'),
-            icon: <SlidersHorizontal size={13} aria-hidden />,
-            onSelect: () => onEditBot(keeperEditAgent, 'general', { id: project.id, name: project.name }),
-          },
-        )
-      }
-      items.push(
-        { kind: 'separator' },
-        {
-          id: 'project-settings',
-          label: t('projects.menu.settings'),
-          icon: <Settings2 size={13} aria-hidden />,
-          onSelect: () => onEditProject(project),
-        },
-      )
-      if (project.docPath) {
-        items.push({
-          id: 'open-doc',
-          label: t('projects.menu.openDoc'),
-          icon: <FileText size={13} aria-hidden />,
-          onSelect: () => onOpenProjectDoc(project.docPath!),
-        })
-      }
-      items.push({
-        id: 'bot-info',
-        label: t('chat.ctx.botInfo'),
-        icon: <UserRound size={13} aria-hidden />,
-        onSelect: () => (onOpenKeeperInfo ? onOpenKeeperInfo(entry) : openKeeperRow()),
-      })
-      if (isRunningKeeper && sessionId && onStopBotSession) {
-        items.push(
-          { kind: 'separator' },
-          {
-            id: 'stop-run',
-            label: t('chat.ctx.stopRun'),
-            icon: <Square size={12} aria-hidden />,
-            danger: true,
-            onSelect: () => onStopBotSession(sessionId),
-          },
-        )
-      }
-      if (onDisableProjectKeeper) {
-        items.push(
-          { kind: 'separator' },
-          {
-            id: 'disable-keeper',
-            label: t('chat.ctx.disableKeeper'),
-            icon: <Power size={13} aria-hidden />,
-            danger: true,
-            onSelect: () => onDisableProjectKeeper(project),
-          },
-        )
-      }
-      return items
-    }
+    const buildKeeperMenu = () => buildKeeperMenuFor(entry, keeperLabel, openKeeperRow)
     return (
       <div
         key={project.id}
@@ -4199,42 +4355,108 @@ export const SessionList = memo(function SessionList({
             )}
           </button>
         </div>
-        {activeTab === 'bots' && (
-          <div className="chat-create-wrap" ref={createMenuRef}>
-            <button
-              type="button"
-              className={cx('chat-create-btn', createMenuOpen && 'is-open')}
-              data-testid="bots-create-btn"
-              aria-label={t('chat.bots.createMenu')}
-              title={t('chat.bots.createMenu')}
-              aria-haspopup="menu"
-              aria-expanded={createMenuOpen}
-              onClick={() => setCreateMenuOpen((v) => !v)}
-            >
-              <Plus size={15} strokeWidth={2.1} aria-hidden />
-            </button>
-            {createMenuOpen && activePage && !dockMode && !dockMorphing && (() => {
-              const menuNode = (
-                <div
-                  ref={createMenuPopoverRef}
-                  className="chat-create-menu"
-                  role="menu"
-                  data-testid="bots-create-menu"
-                  style={createMenuPos ? { top: createMenuPos.top, left: createMenuPos.left } : { top: 0, left: 0, visibility: 'hidden' }}
-                >
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="chat-create-item"
-                    data-testid="bots-new-project-btn"
-                    onClick={() => { setCreateMenuOpen(false); onCreateProject() }}
+        <div className="chat-tab-actions">
+          {activeTab === 'projects' && (
+            <div className="chat-view-wrap" ref={viewMenuRef}>
+              <button
+                type="button"
+                className={cx('chat-proj-filter-btn', viewMenu && 'is-open')}
+                data-testid="projects-filter-btn"
+                aria-label={t('chat.list.options')}
+                title={t('projects.sidebar.filterShort')}
+                aria-expanded={viewMenu}
+                onClick={() => setViewMenu((v) => !v)}
+              >
+                <ListFilter size={15} strokeWidth={1.85} aria-hidden />
+                <span className="chat-proj-filter-label">{t('projects.sidebar.filterShort')}</span>
+              </button>
+              {viewMenu && activePage && (() => {
+                const menuNode = (
+                  <div
+                    ref={viewMenuPopoverRef}
+                    className="chat-view-menu"
+                    role="dialog"
+                    aria-label={t('chat.list.options')}
+                    style={viewMenuPos ? { top: viewMenuPos.top, left: viewMenuPos.left } : { top: 0, left: 0, visibility: 'hidden' }}
                   >
-                    <span className="chat-create-ic" aria-hidden><FolderPlus size={14} strokeWidth={1.85} /></span>
-                    <span className="chat-create-copy">
-                      <span className="chat-create-title">{t('chat.bots.createProjectTitle')}</span>
-                      <span className="chat-create-sub">{t('chat.bots.createProjectSub')}</span>
-                    </span>
-                  </button>
+                    <div className="chat-view-section">
+                      <div className="chat-view-label">{t('chat.group.title')}</div>
+                      {(['project', 'all', 'agent'] as const).map((mode) => (
+                        <button key={mode} type="button" role="menuitemradio" aria-checked={groupMode === mode}
+                          className={cx('chat-view-option', groupMode === mode && 'is-on')}
+                          onClick={() => { setGroupMode(mode); setViewMenu(false) }}>
+                          {mode === 'project' ? <Folder size={14} aria-hidden /> : mode === 'all' ? <List size={14} aria-hidden /> : <Bot size={14} aria-hidden />}
+                          <span className="chat-view-option-label">{t('projects.group.' + mode)}</span>
+                          {groupMode === mode && <Check size={13} aria-hidden className="chat-view-check" />}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="chat-view-sep" />
+                    <div className="chat-view-section">
+                      <div className="chat-view-label">{t('chat.filter.title')}</div>
+                      {(['active', 'all', 'archived'] as const).map((mode) => (
+                        <button key={mode} type="button" role="menuitemradio" aria-checked={filterMode === mode}
+                          className={cx('chat-view-option', filterMode === mode && 'is-on')}
+                          onClick={() => { setFilterMode(mode); setViewMenu(false) }}>
+                          {mode === 'all' ? <Layers size={14} aria-hidden /> : mode === 'active' ? <Inbox size={14} aria-hidden /> : <Archive size={14} aria-hidden />}
+                          <span className="chat-view-option-label">{t('projects.filter.' + mode)}</span>
+                          {filterMode === mode && <Check size={13} aria-hidden className="chat-view-check" />}
+                        </button>
+                      ))}
+                    </div>
+                    {onImportExternal && (
+                      <>
+                        <div className="chat-view-sep" />
+                        <div className="chat-view-section">
+                          <button type="button" className="chat-view-option" onClick={() => { setViewMenu(false); onImportExternal() }}>
+                            <Download size={14} aria-hidden />
+                            <span className="chat-view-option-label">{t('projects.sidebar.importExternal')}</span>
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )
+                return typeof document !== 'undefined' ? createPortal(menuNode, document.body) : menuNode
+              })()}
+            </div>
+          )}
+          <div className="chat-create-wrap" ref={createMenuRef}>
+          <button
+            type="button"
+            className={cx('chat-create-btn', createMenuOpen && 'is-open')}
+            data-testid="bots-create-btn"
+            aria-label={activeTab === 'projects' ? t('projects.sidebar.createMenuTitle') : t('chat.bots.createMenu')}
+            title={activeTab === 'projects' ? t('projects.sidebar.createMenuTitle') : t('chat.bots.createMenu')}
+            aria-haspopup="menu"
+            aria-expanded={createMenuOpen}
+            onClick={() => setCreateMenuOpen((v) => !v)}
+          >
+            <Plus size={15} strokeWidth={2.1} aria-hidden />
+          </button>
+          {createMenuOpen && activePage && !dockMode && !dockMorphing && (() => {
+            const menuNode = (
+              <div
+                ref={createMenuPopoverRef}
+                className="chat-create-menu"
+                role="menu"
+                data-testid="bots-create-menu"
+                style={createMenuPos ? { top: createMenuPos.top, left: createMenuPos.left } : { top: 0, left: 0, visibility: 'hidden' }}
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="chat-create-item"
+                  data-testid="bots-new-project-btn"
+                  onClick={() => { setCreateMenuOpen(false); onCreateProject() }}
+                >
+                  <span className="chat-create-ic" aria-hidden><FolderPlus size={14} strokeWidth={1.85} /></span>
+                  <span className="chat-create-copy">
+                    <span className="chat-create-title">{t('chat.bots.createProjectTitle')}</span>
+                    <span className="chat-create-sub">{t('chat.bots.createProjectSub')}</span>
+                  </span>
+                </button>
+                {activeTab === 'bots' ? (
                   <button
                     type="button"
                     role="menuitem"
@@ -4248,12 +4470,47 @@ export const SessionList = memo(function SessionList({
                       <span className="chat-create-sub">{t('chat.bots.createBotSub')}</span>
                     </span>
                   </button>
-                </div>
-              )
-              return typeof document !== 'undefined' ? createPortal(menuNode, document.body) : menuNode
-            })()}
-          </div>
-        )}
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="chat-create-item"
+                      data-testid="projects-create-direct-btn"
+                      onClick={() => {
+                        setCreateMenuOpen(false)
+                        if (onQuickDirectSession) onQuickDirectSession()
+                        else onOpenDevices?.('list')
+                      }}
+                    >
+                      <span className="chat-create-ic" aria-hidden><Terminal size={14} strokeWidth={1.85} /></span>
+                      <span className="chat-create-copy">
+                        <span className="chat-create-title">{t('projects.sidebar.createDirectTitle')}</span>
+                        <span className="chat-create-sub">{t('projects.sidebar.createDirectSub')}</span>
+                      </span>
+                    </button>
+                    {onImportExternal && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="chat-create-item"
+                        data-testid="projects-create-import-btn"
+                        onClick={() => { setCreateMenuOpen(false); onImportExternal() }}
+                      >
+                        <span className="chat-create-ic" aria-hidden><Download size={14} strokeWidth={1.85} /></span>
+                        <span className="chat-create-copy">
+                          <span className="chat-create-title">{t('projects.sidebar.importExternal')}</span>
+                        </span>
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            )
+            return typeof document !== 'undefined' ? createPortal(menuNode, document.body) : menuNode
+          })()}
+        </div>
+        </div>
       </div>
 
       <div
@@ -4530,7 +4787,16 @@ export const SessionList = memo(function SessionList({
             </section>
           </div>
         ) : (
-          <section className="chat-session-section" data-testid="chat-projects-pane" aria-label={sectionHeading}>
+          <section
+            className="chat-session-section"
+            data-testid="chat-projects-pane"
+            aria-label={groupMode === 'project' ? t('projects.sidebar.allProjectsCount', { n: projectGroups.length }) : sectionHeading}
+          >
+            {superAgent && (
+              <div className="chat-proj-chief-pin" data-testid="projects-pinned-chief">
+                {renderBotRow(superAgent, true)}
+              </div>
+            )}
             {pinnedSessions.length > 0 && (
               <section className="chat-pinned-section" aria-label={t('chat.sessions.pinned')}>
                 <div className="chat-list-heading chat-proj-header">
@@ -4545,82 +4811,17 @@ export const SessionList = memo(function SessionList({
                 {pinnedOpen && <ul className="chat-sessions-all is-pinned-list">{pinnedSessions.map((session) => renderSessionRow(session, false))}</ul>}
               </section>
             )}
-            <section className="chat-all-section" aria-label={sectionHeading}>
-              <div className="chat-list-heading chat-proj-header">
-                <h3 className="chat-proj-heading-title">{sectionHeading}</h3>
-                <div className="chat-proj-header-btns">
-                  <div className="chat-view-wrap" ref={viewMenuRef}>
-                    <IconButton
-                      icon={ListFilter}
-                      size={15}
-                      label={t('chat.list.options')}
-                      aria-expanded={viewMenu}
-                      onClick={() => setViewMenu((v) => !v)}
-                    />
-                    {viewMenu && activePage && (() => {
-                      const menuNode = (
-                        <div
-                          ref={viewMenuPopoverRef}
-                          className="chat-view-menu"
-                          role="dialog"
-                          aria-label={t('chat.list.options')}
-                          style={viewMenuPos ? { top: viewMenuPos.top, left: viewMenuPos.left } : { top: 0, left: 0, visibility: 'hidden' }}
-                        >
-                          <div className="chat-view-section">
-                            <div className="chat-view-label">{t('chat.group.title')}</div>
-                            {(['project', 'all', 'agent'] as const).map((mode) => (
-                              <button key={mode} type="button" role="menuitemradio" aria-checked={groupMode === mode}
-                                className={cx('chat-view-option', groupMode === mode && 'is-on')}
-                                onClick={() => { setGroupMode(mode); setViewMenu(false) }}>
-                                {mode === 'project' ? <Folder size={14} aria-hidden /> : mode === 'all' ? <List size={14} aria-hidden /> : <Bot size={14} aria-hidden />}
-                                <span className="chat-view-option-label">{t('projects.group.' + mode)}</span>
-                                {groupMode === mode && <Check size={13} aria-hidden className="chat-view-check" />}
-                              </button>
-                            ))}
-                          </div>
-                          <div className="chat-view-sep" />
-                          <div className="chat-view-section">
-                            <div className="chat-view-label">{t('chat.filter.title')}</div>
-                            {(['active', 'all', 'archived'] as const).map((mode) => (
-                              <button key={mode} type="button" role="menuitemradio" aria-checked={filterMode === mode}
-                                className={cx('chat-view-option', filterMode === mode && 'is-on')}
-                                onClick={() => { setFilterMode(mode); setViewMenu(false) }}>
-                                {mode === 'all' ? <Layers size={14} aria-hidden /> : mode === 'active' ? <Inbox size={14} aria-hidden /> : <Archive size={14} aria-hidden />}
-                                <span className="chat-view-option-label">{t('projects.filter.' + mode)}</span>
-                                {filterMode === mode && <Check size={13} aria-hidden className="chat-view-check" />}
-                              </button>
-                            ))}
-                          </div>
-                          {onImportExternal && (
-                            <>
-                              <div className="chat-view-sep" />
-                              <div className="chat-view-section">
-                                <button type="button" className="chat-view-option" onClick={() => { setViewMenu(false); onImportExternal() }}>
-                                  <Download size={14} aria-hidden />
-                                  <span className="chat-view-option-label">{t('projects.sidebar.importExternal')}</span>
-                                </button>
-                              </div>
-                            </>
-                          )}
-                        </div>
-                      )
-                      return typeof document !== 'undefined' ? createPortal(menuNode, document.body) : menuNode
-                    })()}
-                  </div>
-                  <IconButton
-                    icon={FolderPlus}
-                    size={15}
-                    label={t('projects.sidebar.create')}
-                    onClick={onCreateProject}
-                  />
+            <section className="chat-all-section" aria-label={groupMode === 'project' ? t('projects.sidebar.allProjectsCount', { n: projectGroups.length }) : sectionHeading}>
+              {groupMode !== 'project' && (
+                <div className="chat-list-heading chat-proj-header">
+                  <h3 className="chat-proj-heading-title">{sectionHeading}</h3>
                 </div>
-              </div>
+              )}
 
               {groupMode === 'project' ? (
                 <div className="chat-proj-list">
                   {projectGroups.map((g) => {
                     const p = g.project
-                    const open = expandedProjects[p.id] ?? (p.hasBot || g.sessions.some((s) => s.id === selectedId))
                     const selectedInside = g.sessions.some((s) => s.id === selectedId)
                     const isDraftTarget = selectedProjectId === p.id
                     const keeperEntry = keeperByProjectId.get(p.id)
@@ -4629,10 +4830,22 @@ export const SessionList = memo(function SessionList({
                       || (keeperEntry?.sessionId && selectedId === keeperEntry.sessionId)
                       || (keeperEntry?.botAgent && selectedAgentId === keeperEntry.botAgent.id && !selectedInside),
                     )
-                    const isProjectSelected = selectedInside || isDraftTarget || isKeeperSelected
+                    const open = expandedProjects[p.id] ?? (p.hasBot || selectedInside || isKeeperSelected)
                     const hasKeeperAction = Boolean(p.hasBot && (p.botSessionId || p.botAgentId))
+                    const keeperDisplayState = keeperEntry?.displayState ?? 'idle'
+                    const keeperPending = keeperEntry?.pendingCount ?? 0
+                    const keeperBotSession = keeperEntry?.botSession
+                    const keeperSessionId = keeperEntry?.sessionId ?? p.botSessionId ?? undefined
+                    const keeperUnread = Boolean(keeperBotSession && !isKeeperSelected && unread[keeperBotSession.id])
+                    const keeperActive = hasKeeperAction && (
+                      keeperDisplayState === 'working'
+                      || keeperDisplayState === 'waiting_user'
+                      || keeperPending > 0
+                      || keeperUnread
+                    )
                     const projSlice = sliceProjectSessions(g.sessions, {
-                      hasKeeper: false,
+                      hasKeeper: hasKeeperAction,
+                      keeperActive,
                       unread,
                       limit: DESKTOP_PROJECT_VISIBLE_LIMIT,
                       expanded: Boolean(projectShowAll[p.id]),
@@ -4654,17 +4867,40 @@ export const SessionList = memo(function SessionList({
                         onPickAgent(botAgent)
                       }
                     }
+                    const keeperLabel = keeperEntry?.keeperName || `${p.name} ${t('projects.modal.keeperSuffix')}`
+                    const keeperAvatarAgent = keeperEntry?.botAgent ?? { id: p.botAgentId ?? p.id, kind: 'server-bot' as const, name: keeperLabel }
+                    const keeperOffline = keeperDisplayState === 'offline'
+                    const keeperDotTone = keeperOffline
+                      ? 'is-offline'
+                      : (keeperPending > 0 || keeperDisplayState === 'waiting_user')
+                        ? 'is-warn'
+                        : keeperDisplayState === 'working'
+                          ? 'is-working'
+                          : 'is-ok'
+                    const keeperReplyPreview = cleanBotPreview(keeperBotSession?.lastPreview)
+                    const keeperStatusPreview = cleanBotPreview(p.statusSummary)
+                    const keeperSub = keeperReplyPreview || keeperStatusPreview || shortProjectRoot(p.rootPath)
+                    const keeperStateLabel = t(`status.agent.${keeperDisplayState}`)
+                    const keeperOwnerText = t('projects.sidebar.projectOwner', { name: p.name })
+                    const keeperCtxKey = `proj-keeper:${p.id}`
+                    const keeperMenuOpen = ctxMenu?.targetKey === keeperCtxKey
+                    const resolvedKeeperEntry: ProjectKeeperEntry = keeperEntry ?? {
+                      project: p,
+                      botAgent: findProjectBotAgent(p, allAgents),
+                      botSession: keeperBotSession,
+                      keeperName: keeperLabel,
+                      projectName: p.name,
+                      displayState: keeperDisplayState,
+                      pendingCount: keeperPending,
+                      sessionId: keeperSessionId,
+                    }
+                    const projDevice = devices.find((d) => d.id === p.deviceId)
+                    const projDeviceName = p.deviceName ?? projDevice?.name ?? ''
+                    const projDeviceOffline = projDevice ? projDevice.state === 'offline' : p.deviceOnline === false
+                    const collapsedPending = g.pendingApprovals > 0 ? g.pendingApprovals : keeperPending
+                    const collapsedRunning = g.runningCount > 0 || keeperDisplayState === 'working'
                     const buildProjectMenu = (): ContextMenuEntry[] => {
-                      const items: ContextMenuEntry[] = []
-                      if (hasKeeperAction) {
-                        items.push({
-                          id: 'ask-keeper',
-                          label: t('projects.sidebar.askKeeper'),
-                          icon: <Bot size={13} aria-hidden />,
-                          onSelect: openKeeper,
-                        })
-                      }
-                      items.push(
+                      const items: ContextMenuEntry[] = [
                         {
                           id: 'new-session',
                           label: t('projects.menu.newSession'),
@@ -4673,11 +4909,11 @@ export const SessionList = memo(function SessionList({
                         },
                         {
                           id: 'settings',
-                          label: t(p.hasBot ? 'projects.menu.settings' : 'projects.menu.enableBot'),
+                          label: hasKeeperAction ? t('projects.menu.settings') : t('projects.menu.enableBot'),
                           icon: <Settings2 size={13} aria-hidden />,
-                          onSelect: () => onEditProject(p),
+                          onSelect: () => (hasKeeperAction ? onEditProject(p) : (onEnableProjectBot ? onEnableProjectBot(p) : onEditProject(p))),
                         },
-                      )
+                      ]
                       if (p.docPath) {
                         items.push({
                           id: 'open-doc',
@@ -4725,6 +4961,7 @@ export const SessionList = memo(function SessionList({
                       return true
                     }
                     const isProjDropTarget = dropProjTarget === p.id
+                    const folderRowSelected = (!open && (selectedInside || isKeeperSelected)) || isDraftTarget
                     return (
                       <div
                         key={p.id}
@@ -4778,56 +5015,47 @@ export const SessionList = memo(function SessionList({
                           </form>
                         ) : (
                           <div
-                            className={cx('chat-proj-row-wrap', isProjectSelected && 'is-active', menuOpen && 'is-menu-open')}
+                            className={cx('chat-proj-row-wrap', open && 'is-expanded', menuOpen && 'is-menu-open')}
                             onContextMenu={(e) => openCtxMenuAtPoint(e, projCtxKey, p.name, 'ctx-menu-project', buildProjectMenu())}
                           >
                             <button
                               type="button"
-                              className={cx('chat-proj-row', ((!open && selectedInside) || isDraftTarget || isKeeperSelected) && 'is-sel')}
+                              className={cx('chat-proj-row', folderRowSelected && 'is-sel')}
                               aria-expanded={open}
                               title={`${p.name} · ${p.rootPath}`}
                               onClick={() => setExpandedProjects((cur) => ({ ...cur, [p.id]: !open }))}
                             >
+                              <span className="chat-proj-chev" aria-hidden>
+                                {open ? <ChevronDown size={13} strokeWidth={1.9} /> : <ChevronRight size={13} strokeWidth={1.9} />}
+                              </span>
                               <span className="chat-proj-ic" aria-hidden>
                                 {open
-                                  ? <FolderOpen key="open" size={15} strokeWidth={1.7} className="chat-folder-ic" />
-                                  : <Folder key="closed" size={15} strokeWidth={1.7} className="chat-folder-ic" />}
+                                  ? <FolderOpen key="open" size={15} strokeWidth={1.75} className="chat-folder-ic" />
+                                  : <Folder key="closed" size={15} strokeWidth={1.75} className="chat-folder-ic" />}
                               </span>
                               <span className="chat-proj-name">{p.name}</span>
-                              {!open ? (
+                              {!hasKeeperAction && !open && (
+                                <span className="chat-proj-dir-tag">{t('projects.sidebar.dirTag')}</span>
+                              )}
+                              {!open && (
                                 <span className="chat-proj-status">
-                                  {g.pendingApprovals > 0 ? (
-                                    <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: g.pendingApprovals })}>
-                                      {g.pendingApprovals}
+                                  {collapsedPending > 0 ? (
+                                    <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: collapsedPending })}>
+                                      {collapsedPending}
                                     </span>
-                                  ) : g.runningCount > 0 ? (
+                                  ) : collapsedRunning ? (
                                     <Loader2 size={13} className="cx-spin chat-proj-spin" aria-label={t('chat.s.running')} />
                                   ) : g.monitoringCount > 0 ? (
                                     <span className="orca-monitoring-dot" role="status" aria-label={t('chat.s.monitoring')} />
+                                  ) : keeperUnread ? (
+                                    <span className="chat-state-unread" role="img" aria-label={t('cx.unread')} />
                                   ) : (
                                     <span className="chat-proj-count">{g.totalCount}</span>
                                   )}
                                 </span>
-                              ) : projSlice.overflowedByActive ? (
-                                <span className="chat-proj-status">
-                                  <span className="chat-proj-active-tag">{t('projects.sidebar.activeCount', { n: projSlice.activeCount })}</span>
-                                </span>
-                              ) : null}
-                            </button>
-                            <div className="chat-proj-actions" role="group" aria-label={p.name}>
-                              {hasKeeperAction && (
-                                <button
-                                  type="button"
-                                  className={cx('chat-session-act chat-proj-keeper-btn', isKeeperSelected && 'is-active')}
-                                  data-action="open-project-keeper"
-                                  aria-label={t('projects.sidebar.askKeeper')}
-                                  aria-pressed={isKeeperSelected}
-                                  title={t('projects.sidebar.askKeeper')}
-                                  onClick={(e) => { e.stopPropagation(); openKeeper() }}
-                                >
-                                  <Bot size={14} aria-hidden />
-                                </button>
                               )}
+                            </button>
+                            <div className={cx('chat-proj-actions', open && 'is-open-visible')} role="group" aria-label={p.name}>
                               <button
                                 type="button"
                                 className="chat-session-act"
@@ -4853,40 +5081,115 @@ export const SessionList = memo(function SessionList({
 
                         {open && (
                           <div className="chat-proj-children">
-                            <div className="chat-proj-card-divider" aria-hidden />
-                            {(projSlice.visible.length > 0 || projSlice.hiddenCount > 0 || (projectShowAll[p.id] && projSlice.canFold)) && (
-                              <div className={cx('chat-proj-sessions-wrap', projSlice.overflowedByActive && 'is-active-overflow')}>
-                                {projSlice.visible.length > 0 && (
-                                  <ul className="chat-sessions-all">
-                                    {projSlice.visible.map((session) => renderSessionRow(session, true))}
-                                  </ul>
-                                )}
-                                {projSlice.hiddenCount > 0 && (
-                                  <button
-                                    type="button"
-                                    className={cx('chat-proj-more', projSlice.selectedInHidden && 'has-sel')}
-                                    aria-expanded={false}
-                                    onClick={() => setProjectShowAll((cur) => ({ ...cur, [p.id]: true }))}
-                                  >
-                                    <span className="chat-proj-more-ic" aria-hidden><ChevronDown size={13} strokeWidth={1.8} /></span>
-                                    <span className="chat-proj-more-label">
-                                      {t(projSlice.overflowedByActive ? 'projects.sidebar.showMoreHistory' : 'projects.sidebar.showMore', { n: projSlice.hiddenCount })}
+                            {hasKeeperAction ? (
+                              <div
+                                className={cx('chat-proj-keeper-wrap', keeperMenuOpen && 'is-menu-open')}
+                                onContextMenu={(e) => openCtxMenuAtPoint(e, keeperCtxKey, keeperLabel, 'ctx-menu-keeper', buildKeeperMenuFor(resolvedKeeperEntry, keeperLabel, openKeeper))}
+                              >
+                                <button
+                                  type="button"
+                                  className={cx('chat-proj-keeper-card', isKeeperSelected && 'is-sel', keeperOffline && 'is-offline')}
+                                  data-testid={`project-pinned-keeper-${p.id}`}
+                                  data-project-keeper={p.id}
+                                  aria-current={isKeeperSelected ? 'true' : undefined}
+                                  aria-label={`${p.name} · ${keeperLabel}`}
+                                  title={[keeperLabel, keeperOwnerText, p.rootPath, p.deviceName, keeperStateLabel].filter(Boolean).join(' · ')}
+                                  onPointerEnter={() => { if (keeperSessionId) onHoverSession?.(keeperSessionId) }}
+                                  onFocus={() => { if (keeperSessionId) onHoverSession?.(keeperSessionId) }}
+                                  onClick={openKeeper}
+                                >
+                                  <span className={cx('chat-proj-keeper-tile', isKeeperSelected && 'is-sel')} aria-hidden>
+                                    <BotAvatar agent={keeperAvatarAgent} size={18} mono={false} />
+                                    <span className={cx('chat-proj-keeper-dot', keeperDotTone)} />
+                                  </span>
+                                  <span className="chat-proj-keeper-body">
+                                    <span className="chat-proj-keeper-l1">
+                                      <span className={cx('chat-proj-keeper-name', keeperUnread && 'is-unread')}>{keeperLabel}</span>
+                                      {keeperPending > 0 ? (
+                                        <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: keeperPending })}>
+                                          {keeperPending}
+                                        </span>
+                                      ) : keeperUnread ? (
+                                        <span className="chat-proj-keeper-pill is-unread">{t('projects.sidebar.unreadTag')}</span>
+                                      ) : (
+                                        <span className="chat-proj-keeper-pill is-pinned" title={t('projects.sidebar.pinnedTag')}>
+                                          <Pin size={12} strokeWidth={1.8} aria-hidden />
+                                          <span>{t('projects.sidebar.pinnedTag')}</span>
+                                        </span>
+                                      )}
                                     </span>
-                                  </button>
-                                )}
-                                {projectShowAll[p.id] && projSlice.canFold && (
-                                  <button
-                                    type="button"
-                                    className="chat-proj-more is-expanded"
-                                    aria-expanded={true}
-                                    onClick={() => setProjectShowAll((cur) => ({ ...cur, [p.id]: false }))}
-                                  >
-                                    <span className="chat-proj-more-ic is-flipped" aria-hidden><ChevronDown size={13} strokeWidth={1.8} /></span>
-                                    <span className="chat-proj-more-label">{t('projects.sidebar.showLess')}</span>
-                                  </button>
-                                )}
+                                    {keeperSub && <span className="chat-proj-keeper-sub">{keeperSub}</span>}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className="chat-proj-keeper-more"
+                                  aria-label={t('common.more')}
+                                  title={t('common.more')}
+                                  aria-expanded={keeperMenuOpen}
+                                  onClick={(e) => toggleCtxMenuAtButton(e, keeperCtxKey, keeperLabel, 'ctx-menu-keeper', buildKeeperMenuFor(resolvedKeeperEntry, keeperLabel, openKeeper))}
+                                >
+                                  <MoreHorizontal size={13} aria-hidden />
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="chat-proj-no-keeper" data-testid={`project-no-keeper-${p.id}`}>
+                                <span className="chat-proj-no-keeper-label">{t('projects.sidebar.noKeeper')}</span>
+                                <button
+                                  type="button"
+                                  className="chat-proj-enable-btn"
+                                  data-testid={`project-enable-keeper-${p.id}`}
+                                  onClick={() => (onEnableProjectBot ? onEnableProjectBot(p) : onEditProject(p))}
+                                >
+                                  {t('projects.sidebar.enableKeeperShort')}
+                                </button>
                               </div>
                             )}
+
+                            <div className={cx('chat-proj-sessions-wrap', projSlice.overflowedByActive && 'is-active-overflow')}>
+                              <div className="chat-proj-exec-head">
+                                <span className="chat-proj-exec-title">
+                                  <span>{t('projects.sidebar.execSessionsCount', { n: g.totalCount })}</span>
+                                  {projSlice.overflowedByActive && (
+                                    <span className="chat-proj-active-tag"> · {t('projects.sidebar.activeCount', { n: projSlice.activeCount })}</span>
+                                  )}
+                                </span>
+                                {projDeviceName && (
+                                  <span className={cx('chat-proj-exec-dev', projDeviceOffline && 'is-offline')} title={p.rootPath}>
+                                    {projDeviceName}
+                                  </span>
+                                )}
+                              </div>
+                              {projSlice.visible.length > 0 && (
+                                <ul className="chat-sessions-all">
+                                  {projSlice.visible.map((session) => renderSessionRow(session, true))}
+                                </ul>
+                              )}
+                              {projSlice.hiddenCount > 0 && (
+                                <button
+                                  type="button"
+                                  className={cx('chat-proj-more', projSlice.selectedInHidden && 'has-sel')}
+                                  aria-expanded={false}
+                                  onClick={() => setProjectShowAll((cur) => ({ ...cur, [p.id]: true }))}
+                                >
+                                  <span className="chat-proj-more-ic" aria-hidden><ChevronDown size={13} strokeWidth={1.8} /></span>
+                                  <span className="chat-proj-more-label">
+                                    {t(projSlice.overflowedByActive ? 'projects.sidebar.showMoreHistory' : 'projects.sidebar.showMore', { n: projSlice.hiddenCount })}
+                                  </span>
+                                </button>
+                              )}
+                              {projectShowAll[p.id] && projSlice.canFold && (
+                                <button
+                                  type="button"
+                                  className="chat-proj-more is-expanded"
+                                  aria-expanded={true}
+                                  onClick={() => setProjectShowAll((cur) => ({ ...cur, [p.id]: false }))}
+                                >
+                                  <span className="chat-proj-more-ic is-flipped" aria-hidden><ChevronDown size={13} strokeWidth={1.8} /></span>
+                                  <span className="chat-proj-more-label">{t('projects.sidebar.showLess')}</span>
+                                </button>
+                              )}
+                            </div>
                           </div>
                         )}
                       </div>
@@ -5635,7 +5938,7 @@ function usePaneWidths({ desktop, collapsed, onSetCollapsed }: { desktop: boolea
 }
 
 /* ---------------- conversation ---------------- */
-function Conversation({ session, agent, allAgents, allDevices, sessions, projects, projectBotIds, base, runs, loading, phone, initialPendingSend, pendingOpen = false, abortSendAt, openInfoSeq = 0, canUnarchive = false, onUnarchive, onTitle, onNew, onNewProjectSession, onOpenProjectSettings, onEditBot, onOpenWorkSession, onOpenProjectSessions, onBackToProjectBot, onOpenDevicesModal, onCreateProject, onConfigureChiefModel, canOpenChiefQuickApi = false, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, onStatusChange, onPhoneFilesChange, phoneOpenFilesSeq = 0, phoneOpenOptionsSeq = 0, go }: {
+function Conversation({ session, agent, allAgents, allDevices, sessions, projects, projectBotIds, base, runs, loading, phone, initialPendingSend, pendingOpen = false, abortSendAt, openInfoSeq = 0, canUnarchive = false, onUnarchive, onTitle, onNew, onNewProjectSession, onOpenProjectSettings, onEditBot, onOpenWorkSession, onOpenProjectSessions, onBackToProjectBot, onOpenDevicesModal, onCreateProject, onConfigureChiefModel, canOpenChiefQuickApi = false, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, onStatusChange, onPhoneFilesChange, phoneOpenFilesSeq = 0, onPhoneOwnershipChange, phoneOpenOwnershipSeq = 0, phoneOpenOptionsSeq = 0, go }: {
   session: Session; agent: Agent; allAgents: Agent[]; allDevices?: readonly Device[]; sessions: Session[]; projects: ProjectView[]; projectBotIds: ReadonlySet<string>; base: ChatMsg[]; runs: ReturnType<typeof useChatRuns>; loading: boolean; phone: boolean
   onNew: () => void; onNewProjectSession: (project: ProjectView) => void; onOpenProjectSettings: (project: ProjectView) => void; onEditBot?: (tab?: BotSettingsTab) => void
   onOpenWorkSession?: (sessionId: string) => void
@@ -5659,6 +5962,10 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   onPhoneFilesChange?: (sid: string, count: number) => void
   /** Incrementing trigger from PhoneConvBar to reopen the session's saved file preview modal. */
   phoneOpenFilesSeq?: number
+  /** Report compact mobile session ownership micro-pill state up to PhoneConvBar / PhoneDirectHeader. */
+  onPhoneOwnershipChange?: (sid: string, pill: { label: string; urgent: boolean } | null) => void
+  /** Incrementing trigger from mobile micro-pill to open the Session Ownership Bottom Sheet. */
+  phoneOpenOwnershipSeq?: number
   /** Incrementing trigger from Keeper Profile Sheet to open the low-frequency session options sheet on demand. */
   phoneOpenOptionsSeq?: number
 ; onTitle?: (title: string) => void
@@ -5674,12 +5981,19 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   const agentDeviceOffline = agent.state === 'offline' || (!!agent.deviceId && devices.find((d) => d.id === agent.deviceId)?.state === 'offline')
   const deviceOnline = online && !agentDeviceOffline
   const tl = useTodoLaunch()
-  const patchSession = useSessionPatch()
+  const patchSession = useDeferredSessionPatch()
   const sid = session.id
-  const botProject = useMemo(() => projects.find((p) => p.status !== 'archived' && p.botSessionId === session.id), [projects, session.id])
+  const botProject = useMemo(
+    () => projects.find((p) => p.status !== 'archived' && (p.botSessionId === session.id || (Boolean(agent.projectId) && p.id === agent.projectId))),
+    [projects, session.id, agent.projectId],
+  )
   const ownerProject = useMemo(
     () => (!botProject && session.projectId ? projects.find((p) => p.status !== 'archived' && p.id === session.projectId) : undefined),
     [botProject, projects, session.projectId],
+  )
+  const ownerKeeperAgent = useMemo(
+    () => (ownerProject ? findProjectBotAgent(ownerProject, allAgents) : undefined),
+    [ownerProject, allAgents],
   )
   const isAnywhereSession = agent.kind === 'super'
   const awaitingChiefModel = isAnywhereSession && agent.awaitingModel === true
@@ -5695,9 +6009,84 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     [botProject, sessions, projectBotIds],
   )
   const extractionInbox = useExtractionInbox()
+  const completedInbox = useCompletedInbox()
+  const completedAcceptances = useMemo(
+    () => completedInbox.items.flatMap((it) => (it.kind === 'acceptance' ? [it.acceptance] : [])),
+    [completedInbox.items],
+  )
+  const [reworkQuote, setReworkQuote] = useState<{ acceptanceId: string; title: string } | null>(null)
+  const [mobileAccId, setMobileAccId] = useState<string | null>(null)
+  const [humanStopToastVisible, setHumanStopToastVisible] = useState(false)
+  const [leaseBusy, setLeaseBusy] = useState(false)
+  const [localLeaseUntil, setLocalLeaseUntil] = useState<number | null>(null)
+  const [leaseWaitingTasks, setLeaseWaitingTasks] = useState<WaitingLeaseTaskDto[]>([])
+  const [snoozedWaitingIds, setSnoozedWaitingIds] = useState<Set<string>>(() => new Set())
+  const [leaseServerMode, setLeaseServerMode] = useState<'observer' | 'active' | 'none'>('none')
+  const [leaseServerStoppedAt, setLeaseServerStoppedAt] = useState<number | null>(null)
+  const [userQuietHintDismissed, setUserQuietHintDismissed] = useState<boolean>(() => isUserSessionQuietHintDismissed())
+  const [phoneOwnershipSheetOpen, setPhoneOwnershipSheetOpen] = useState(false)
+  const [serverHandbackSessions, setServerHandbackSessions] = useState<PendingHandbackSessionDto[]>([])
+  const [handbackTick, setHandbackTick] = useState(0)
+  const [dismissedServerHandbackIds, setDismissedServerHandbackIds] = useState<Set<string>>(() => new Set())
+  const [keepExclusiveIds, setKeepExclusiveIds] = useState<Set<string>>(() => new Set())
+  const lastLeaseHeartbeatRef = useRef<number>(0)
+  const hiddenAtRef = useRef<number | null>(null)
+  const openAcceptanceInPlaceRef = useRef<(acceptanceId?: string) => void>(() => {})
+  const requestReworkRef = useRef<(acceptance: Acceptance) => void>(() => {})
+
+  useEffect(() => {
+    setReworkQuote(null)
+    setMobileAccId(null)
+    setHumanStopToastVisible(false)
+    setLocalLeaseUntil(null)
+    setLeaseWaitingTasks([])
+    setSnoozedWaitingIds(new Set())
+    setLeaseServerMode('none')
+    setLeaseServerStoppedAt(null)
+    setPhoneOwnershipSheetOpen(false)
+    lastLeaseHeartbeatRef.current = 0
+  }, [sid])
+
+  useEffect(() => subscribeRecentSubSessions(() => setHandbackTick((v) => v + 1)), [])
+
   const projectTranscriptEnv = useMemo(
-    () => ({ projects, sessions, agents: allAgents, devices, botProject, ownerProject, isAnywhereSession, go }),
-    [projects, sessions, allAgents, devices, botProject, ownerProject, isAnywhereSession, go],
+    () => ({
+      projects,
+      sessions,
+      agents: allAgents,
+      devices,
+      acceptances: extractionInbox.data.acceptances,
+      draftingAcceptances: extractionInbox.data.draftingAcceptances,
+      completedAcceptances,
+      inboxLoading: extractionInbox.loading || completedInbox.loading,
+      botProject,
+      ownerProject,
+      isAnywhereSession,
+      go,
+      onOpenAcceptance: (acceptanceId?: string) => openAcceptanceInPlaceRef.current(acceptanceId),
+      onAcceptancesChanged: async () => {
+        await Promise.all([extractionInbox.refresh(), completedInbox.refresh()])
+      },
+      onRequestReworkAcceptance: (acceptance: Acceptance) => requestReworkRef.current(acceptance),
+      onOpenDoc: (docPath: string) => openDocQuickPreview({ path: docPath }),
+    }),
+    [
+      projects,
+      sessions,
+      allAgents,
+      devices,
+      extractionInbox.data.acceptances,
+      extractionInbox.data.draftingAcceptances,
+      extractionInbox.loading,
+      extractionInbox.refresh,
+      completedAcceptances,
+      completedInbox.loading,
+      completedInbox.refresh,
+      botProject,
+      ownerProject,
+      isAnywhereSession,
+      go,
+    ],
   )
   // Composer takeover: which pending request the user folded away (null = expanded). A new request expands.
   const [foldedDecision, setFoldedDecision] = useState<string | null>(null)
@@ -5975,7 +6364,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       : cli ? { used: estimatedUsageTokens, window: window_, real: false } : undefined),
     [hasRealUsage, tr.usage, window_, cli, estimatedUsageTokens],
   )
-  const catalogNote = awaitingChiefModel ? t('chat.chief.needModelComposer') : !deviceOnline ? t('pick.offline') : catalog.loading ? t('cx.model.loading') : catalog.error ? errText(t, catalog.error.code) : catalog.data && !catalog.data.canSwitch ? t('cx.model.nextSession') : undefined
+  const catalogNote = awaitingChiefModel ? t('chat.chief.needModelComposer') : !deviceOnline ? t('pick.offline') : catalog.loading ? t('cx.model.loading') : catalog.error ? errText(t, catalog.error.code, catalog.error.details, catalog.error.message) : catalog.data && !catalog.data.canSwitch ? t('cx.model.nextSession') : undefined
   const [configuringModel, setConfiguringModel] = useState(false)
   useEffect(() => { setConfiguringModel(false) }, [sid])
   const configureSession = useCallback(async (patch: { model?: string; effort?: string; modeId?: string }) => {
@@ -6016,17 +6405,22 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       ...patch,
       ...(dropStaleEffort ? { effort: null } : {}),
       ...(patch.modeId !== undefined ? { planMode: patch.modeId === 'plan' } : {}),
+      whenIdle: true,
     }
     if (isModelOrEffort) setConfiguringModel(true)
     try {
-      await patchSession(sid, body)
-      if (isModelOrEffort) {
-        if (agent.deviceId) invalidateAgentCatalog(agent.id, agent.deviceId)
-        void catalog.refresh()
+      const res = await patchSession(sid, body)
+      if (res.deferred) {
+        toast(deferredConfigToastText(t, patch, res.pendingConfig))
+      } else {
+        if (isModelOrEffort) {
+          if (agent.deviceId) invalidateAgentCatalog(agent.id, agent.deviceId)
+          void catalog.refresh()
+        }
+        onSessionsChanged()
       }
-      onSessionsChanged()
     } catch (e) {
-      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+      toast(apiErrorText(t, e), { tone: 'danger' })
     } finally {
       if (isModelOrEffort) setConfiguringModel(false)
     }
@@ -6035,9 +6429,12 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     if (!liveOn) { runs.setPrefs(sid, !!session.writes, { plan: next }, agent.id); return }
     if (!online) { toast(t('chat.netOffline', { name: agent.name }), { tone: 'danger' }); return }
     if (agentDeviceOffline) { toast(errText(t, 'E_DEVICE_OFFLINE'), { tone: 'danger' }); return }
-    void patchSession(sid, { planMode: next, ...(!next && liveModeId === 'plan' ? { modeId: null } : {}) })
-      .then(() => onSessionsChanged())
-      .catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+    void patchSession(sid, { planMode: next, ...(!next && liveModeId === 'plan' ? { modeId: null } : {}), whenIdle: true })
+      .then((res) => {
+        if (res.deferred) toast(deferredConfigToastText(t, { planMode: next }, res.pendingConfig))
+        else onSessionsChanged()
+      })
+      .catch((e) => toast(apiErrorText(t, e), { tone: 'danger' }))
   }
   const offline = agentDeviceOffline
   // The workspace control reads and writes the AGENT's device only: no device / offline / a running turn keeps it disabled,
@@ -6133,15 +6530,302 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     })
   }, [liveOn, liveBotRegistryId, refreshBotRegistryDetail])
 
+  const isBotConversation = isBotAgent || isProjectBotAgent(agent, projectBotIds)
+  const openAcceptanceInPlace = useCallback((acceptanceId?: string) => {
+    if (phone) {
+      setMobileAccId(acceptanceId ?? pendingAcceptances[0]?.id ?? '')
+      return
+    }
+    inspector.openAcceptance(acceptanceId)
+  }, [phone, inspector])
+  openAcceptanceInPlaceRef.current = openAcceptanceInPlace
+
+  // Live human-lease polling on Bot-started execution sessions (READ-ONLY: opening in Observer mode NEVER acquires a lease!)
+  useEffect(() => {
+    const isUserLedSession = session.startedBy === 'you' || (session.startedBy === 'device' && !session.taskId)
+    if (!liveOn || isBotConversation || isUserLedSession || session.state === 'archived') return
+    let cancelled = false
+    const loadLease = () => {
+      void getSessionHumanLease(sid)
+        .then((res) => {
+          if (cancelled) return
+          setLeaseServerMode(res.mode)
+          setLocalLeaseUntil(res.humanLeaseUntil)
+          setLeaseWaitingTasks(res.waitingTasks)
+          setLeaseServerStoppedAt(res.lastHumanStoppedAt)
+        })
+        .catch(() => { /* older hub gracefully degrades */ })
+    }
+    loadLease()
+    const timer = window.setInterval(loadLease, 15_000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [liveOn, isBotConversation, session.startedBy, session.taskId, session.state, sid])
+
+  // Implicit handback polling on Project Bot / Chief conversations
+  useEffect(() => {
+    if (!liveOn || !isBotConversation) {
+      setServerHandbackSessions([])
+      return
+    }
+    let cancelled = false
+    void getSessionHandbackStatus(sid)
+      .then((res) => { if (!cancelled) setServerHandbackSessions(res.pendingSessions) })
+      .catch(() => { if (!cancelled) setServerHandbackSessions([]) })
+    return () => { cancelled = true }
+  }, [liveOn, isBotConversation, sid, handbackTick])
+
+  // Derive Session Ownership & Human Lease view
+  const sessionLeaseMeta = effectiveMeta as (typeof effectiveMeta & {
+    humanLeaseUntil?: number | null
+    humanPresenceMode?: 'observer' | 'active' | null
+    lastHumanTurnAt?: number | null
+    lastHumanStoppedAt?: number | null
+  }) | undefined
+  const sessionWithLease = useMemo(() => ({
+    ...session,
+    humanLeaseUntil: localLeaseUntil ?? sessionLeaseMeta?.humanLeaseUntil ?? null,
+    humanPresenceMode: leaseServerMode !== 'none' ? leaseServerMode : (sessionLeaseMeta?.humanPresenceMode ?? null),
+    lastHumanStoppedAt: leaseServerStoppedAt ?? sessionLeaseMeta?.lastHumanStoppedAt ?? null,
+  }), [session, localLeaseUntil, leaseServerMode, leaseServerStoppedAt, sessionLeaseMeta])
+  const visibleWaitingTasks = useMemo(
+    () => leaseWaitingTasks.filter((w) => !snoozedWaitingIds.has(w.id)),
+    [leaseWaitingTasks, snoozedWaitingIds],
+  )
+  const ownership = useMemo(
+    () => deriveSessionOwnershipView({
+      session: sessionWithLease,
+      isBotConversation,
+      localLeaseUntil,
+      queuedWrites: visibleWaitingTasks.map((w) => ({
+        id: w.id,
+        title: w.title,
+        sessionId: w.sessionId,
+        projectId: w.projectId,
+        requestedAt: w.createdAt,
+      })),
+    }),
+    [sessionWithLease, isBotConversation, localLeaseUntil, visibleWaitingTasks],
+  )
+
+  // Mobile background > 90s degrades human lease cleanly so Keeper is not blocked while phone is pocketed
+  useEffect(() => {
+    if (!liveOn || !phone || !ownership.hasHumanLease) return
+    let degradeTimer: number | null = null
+    const triggerDegrade = () => {
+      void postSessionHumanLease(sid, { action: 'degrade' })
+        .then((res) => {
+          setLocalLeaseUntil(res.session?.humanLeaseUntil ?? null)
+          setLeaseServerMode(res.session?.humanPresenceMode ?? 'observer')
+          if (res.waitingTasks) setLeaseWaitingTasks(res.waitingTasks)
+        })
+        .catch(() => undefined)
+    }
+    const onVis = () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenAtRef.current = Date.now()
+        if (degradeTimer !== null) window.clearTimeout(degradeTimer)
+        degradeTimer = window.setTimeout(triggerDegrade, MOBILE_BACKGROUND_DEGRADE_MS)
+      } else {
+        if (degradeTimer !== null) {
+          window.clearTimeout(degradeTimer)
+          degradeTimer = null
+        }
+        if (shouldDegradeLeaseAfterBackground(hiddenAtRef.current, Date.now())) {
+          triggerDegrade()
+        }
+        hiddenAtRef.current = null
+      }
+    }
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      document.removeEventListener('visibilitychange', onVis)
+      if (degradeTimer !== null) window.clearTimeout(degradeTimer)
+    }
+  }, [liveOn, phone, ownership.hasHumanLease, sid])
+
+  // Sync compact mobile ownership micro-pill up to PhoneConvBar / PhoneDirectHeader (NO extra horizontal bar on mobile!)
+  useEffect(() => {
+    if (!phone || !onPhoneOwnershipChange) return
+    const pill = mobileOwnershipPillLabel(ownership, t)
+    onPhoneOwnershipChange(sid, pill)
+    return () => { onPhoneOwnershipChange(sid, null) }
+  }, [phone, onPhoneOwnershipChange, ownership, sid, t])
+
+  const lastPhoneOwnershipSeqRef = useRef(phoneOpenOwnershipSeq)
+  useEffect(() => {
+    if (phoneOpenOwnershipSeq <= lastPhoneOwnershipSeqRef.current) return
+    lastPhoneOwnershipSeqRef.current = phoneOpenOwnershipSeq
+    if (phone) setPhoneOwnershipSheetOpen(true)
+  }, [phoneOpenOwnershipSeq, phone])
+
+  const acquireOrRenewHumanLease = useCallback((trigger: 'typing' | 'send' | 'takeover') => {
+    if (!shouldAcquireHumanLease({ isBotConversation, startedBy: session.startedBy, taskId: session.taskId, trigger })) return
+    const now = Date.now()
+    if (trigger === 'typing' && now - lastLeaseHeartbeatRef.current < HUMAN_LEASE_HEARTBEAT_INTERVAL_MS && ownership.hasHumanLease) {
+      return
+    }
+    lastLeaseHeartbeatRef.current = now
+    const optimisticUntil = now + HUMAN_LEASE_DURATION_MS
+    setLocalLeaseUntil(optimisticUntil)
+    setLeaseServerMode('active')
+    if (trigger === 'takeover') {
+      recordSubSessionHumanTurn({
+        sessionId: sid,
+        projectId: ownerProject?.id ?? session.projectId ?? null,
+        title: sessionTitle(session.title, t),
+        incrementTurns: false,
+      })
+    }
+    if (!liveOn) {
+      if (trigger === 'takeover') toast(t('wb.lease.takenOverToast'), { tone: 'ok' })
+      return
+    }
+    const action = trigger === 'typing' && ownership.hasHumanLease ? 'heartbeat' : 'acquire'
+    if (trigger === 'takeover') setLeaseBusy(true)
+    void postSessionHumanLease(sid, { action, ttlMs: HUMAN_LEASE_DURATION_MS })
+      .then((res) => {
+        if (res.session?.humanLeaseUntil !== undefined) setLocalLeaseUntil(res.session.humanLeaseUntil)
+        if (res.session?.humanPresenceMode) setLeaseServerMode(res.session.humanPresenceMode)
+        if (res.waitingTasks) setLeaseWaitingTasks(res.waitingTasks)
+        if (trigger === 'takeover') toast(t('wb.lease.takenOverToast'), { tone: 'ok' })
+      })
+      .catch(() => { /* ignore on older hubs */ })
+      .finally(() => { if (trigger === 'takeover') setLeaseBusy(false) })
+  }, [isBotConversation, session.startedBy, session.taskId, session.projectId, session.title, ownership.hasHumanLease, sid, ownerProject?.id, liveOn, toast, t])
+
+  const handleKeepContinuing = useCallback(() => {
+    setSnoozedWaitingIds((prev) => {
+      const next = new Set(prev)
+      for (const w of leaseWaitingTasks) next.add(w.id)
+      return next
+    })
+    const now = Date.now()
+    lastLeaseHeartbeatRef.current = now
+    setLocalLeaseUntil(now + HUMAN_LEASE_DURATION_MS)
+    setLeaseServerMode('active')
+    if (!liveOn) return
+    void postSessionHumanLease(sid, { action: 'heartbeat', ttlMs: HUMAN_LEASE_DURATION_MS })
+      .then((res) => {
+        if (res.session?.humanLeaseUntil !== undefined) setLocalLeaseUntil(res.session.humanLeaseUntil)
+        if (res.session?.humanPresenceMode) setLeaseServerMode(res.session.humanPresenceMode)
+        if (res.waitingTasks) setLeaseWaitingTasks(res.waitingTasks)
+      })
+      .catch(() => { /* ignore on older hubs */ })
+  }, [leaseWaitingTasks, liveOn, sid])
+
+  const handBackToKeeper = useCallback((dispatchQueued = true, opts?: { handoffToBot?: boolean }) => {
+    setLocalLeaseUntil(null)
+    setLeaseServerMode('observer')
+    clearSubSessionInteraction(sid)
+    if (!liveOn) {
+      setLeaseWaitingTasks([])
+      toast(t('wb.lease.handedBackToast'), { tone: 'ok' })
+      return
+    }
+    setLeaseBusy(true)
+    void postSessionHumanLease(sid, {
+      action: 'handback',
+      dispatchQueued,
+      ...(opts?.handoffToBot ? { handoffToBot: true } : {}),
+    })
+      .then((res) => {
+        setLocalLeaseUntil(res.session?.humanLeaseUntil ?? null)
+        setLeaseServerMode(res.session?.humanPresenceMode ?? 'observer')
+        setLeaseWaitingTasks(res.waitingTasks ?? [])
+        toast(t('wb.lease.handedBackToast'), { tone: 'ok' })
+        onSessionsChanged()
+      })
+      .catch((e) => {
+        toast(apiErrorText(t, e), { tone: 'danger' })
+      })
+      .finally(() => setLeaseBusy(false))
+  }, [sid, liveOn, toast, t, onSessionsChanged])
+
+  // Pending Implicit Handback banner info on Project Bot / Chief
+  const pendingImplicitHandback = useMemo(() => {
+    if (!isBotConversation) return null
+    const localRec = findPendingImplicitHandback({
+      targetProjectId: botProject?.id ?? null,
+      isChief: isAnywhereSession,
+    })
+    if (localRec) {
+      return {
+        sessionId: localRec.sessionId,
+        title: localRec.title,
+        turns: localRec.turns,
+        keepExclusive: localRec.keepExclusive || keepExclusiveIds.has(localRec.sessionId),
+        fromLocal: true,
+      }
+    }
+    const serverRec = serverHandbackSessions.find((s) => !dismissedServerHandbackIds.has(s.sessionId))
+    if (serverRec) {
+      return {
+        sessionId: serverRec.sessionId,
+        title: serverRec.title,
+        turns: Math.max(1, serverRec.turnCount),
+        keepExclusive: keepExclusiveIds.has(serverRec.sessionId),
+        fromLocal: false,
+      }
+    }
+    return null
+  }, [isBotConversation, botProject?.id, isAnywhereSession, handbackTick, serverHandbackSessions, dismissedServerHandbackIds, keepExclusiveIds])
+
   // Phone: the decision starts folded into a banner (tap → bottom sheet); desktop starts expanded in the composer seat.
   const folded = decisionHead !== undefined && (phone ? foldedDecision !== 'open:' + decisionHead : foldedDecision === decisionHead)
 
   const send = (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn' | 'interrupt', opts?: LiveSendOptions) => {
+    // Explicit Quote-Tag Rework routing (v4 §F): when `回复验收卡：「xxx」 ×` is attached, submit directly to decideAcceptance!
+    if (reworkQuote) {
+      const trimmedNote = text.trim()
+      if (trimmedNote === '') {
+        toast(t('wb.chatAcc.reworkQuoteEmpty'), { tone: 'danger' })
+        return
+      }
+      const targetQuote = reworkQuote
+      setReworkQuote(null)
+      void decideAcceptance(targetQuote.acceptanceId, { action: 'reply', note: trimmedNote })
+        .then((res) => {
+          if (!res.ok) throw new Error('E_INTERNAL')
+          toast(t('wb.chatAcc.reworkSent', { title: targetQuote.title }), { tone: 'ok' })
+          void extractionInbox.refresh()
+        })
+        .catch((e) => {
+          setReworkQuote(targetQuote)
+          runs.restoreDraftIfEmpty(sid, { text: trimmedNote, attachments })
+          toast(t('inbox.extract.acceptance.error', { error: isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, errorCodeOf(e)) }), { tone: 'danger' })
+        })
+      return
+    }
     const quote = replyTo ? `> ${replyTo.text.trim().split('\n').map((line) => line).join('\n> ')}\n\n` : ''
     const wireAttachments = liveOn ? toWireAttachments(attachments) : []
     const body = liveOn ? (quote + text).trim() : quote + (text || attachments.map((a) => a.name).join(', '))
     if (liveOn && !body && wireAttachments.length === 0) return
     if (replyTo) setReplyTo(null)
+
+    // Acquire/renew human lease on real human send in Bot-started execution sessions + clear local human-stop flag + track turns
+    if (!isBotConversation) {
+      setLeaseServerStoppedAt(null)
+      acquireOrRenewHumanLease('send')
+      recordSubSessionHumanTurn({
+        sessionId: sid,
+        projectId: ownerProject?.id ?? session.projectId ?? null,
+        title: sessionTitle(session.title, t),
+        incrementTurns: true,
+      })
+    }
+
+    // Implicit handback when user messages Project Bot / Chief after chatting in a sub-session:
+    // In live mode, backend `hub.deliver()` atomically consumes pending reports + releases soft lease on this turn
+    // (avoiding a concurrent dual-write race); we clear local UI state once delivery is not rejected.
+    const activeHandback = isBotConversation ? pendingImplicitHandback : null
+    const keepHumanLeaseOnSend = Boolean(activeHandback?.keepExclusive)
+    if (!liveOn && activeHandback && !keepHumanLeaseOnSend) {
+      clearSubSessionInteraction(activeHandback.sessionId)
+    }
+
     // Demo: the agent names an untitled session from its first message (mocked). Live: the hub owns titles — refresh the list
     // after the first message so the auto/engine title shows up.
     if (!liveOn && isUntitled(session.title)) onTitle?.(body.replace(/\s+/g, ' ').trim().slice(0, 28))
@@ -6176,7 +6860,18 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       const restoreDraftOnFail = () => {
         runs.restoreDraftIfEmpty(sid, { text: body || text, attachments })
       }
-      ls.send(body, effectiveWhen, wireAttachments.length ? wireAttachments : undefined, inputId, opts).then((r) => {
+      const sendReq = keepHumanLeaseOnSend
+        ? sendSessionMessageWithKeepLease(sid, {
+            text: body,
+            when: effectiveWhen,
+            ...(opts?.mode ? { mode: opts.mode } : {}),
+            ...(opts?.stopAndSend === true ? { stopAndSend: true } : {}),
+            ...(wireAttachments.length ? { attachments: wireAttachments } : {}),
+            inputId,
+            keepHumanLease: true,
+          })
+        : ls.send(body, effectiveWhen, wireAttachments.length ? wireAttachments : undefined, inputId, opts)
+      sendReq.then((r) => {
         if (r.stopAndSent) {
           if (markOptimistic) setSendMark((cur) => (cur?.at === sentAt ? undefined : cur))
           toast(t('cx.delivery.stopAndSentToast'))
@@ -6188,6 +6883,10 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
           if (markOptimistic) setSendMark((cur) => (cur?.at === sentAt ? undefined : cur))
           toast(t('live.chat.rejected', { reason: r.reason ?? r.code ?? '' }), { tone: 'danger' })
         }
+        if (r.landed !== 'rejected' && activeHandback && !keepHumanLeaseOnSend) {
+          clearSubSessionInteraction(activeHandback.sessionId)
+          setServerHandbackSessions((prev) => prev.filter((x) => x.sessionId !== activeHandback.sessionId))
+        }
         onSessionsChanged()
       })
         .catch((e) => {
@@ -6196,7 +6895,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
           if (isApiError(e) && e.code === 'E_BOT_CIRCUIT_OPEN') {
             void refreshBotRegistryDetail()
           }
-          toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+          toast(apiErrorText(t, e), { tone: 'danger' })
         })
       return
     }
@@ -6242,21 +6941,59 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       }
       onSessionsChanged()
     } catch (e) {
-      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK', isApiError(e) ? e.details : undefined), { tone: 'danger' })
+      toast(apiErrorText(t, e), { tone: 'danger' })
     }
   }
   const stop = () => {
+    const isBotDispatched = !isBotConversation && (session.startedBy === 'chief' || Boolean(session.taskId))
     if (liveOn) {
-      void ls.stop(false, isMonitoring || liveBackgroundTasks.length > 0).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
-    } else if (running) runs.stop(sid)
-    else if (extBusy) onStopExternal()
+      void stopSessionHuman(sid, {
+        dropQueue: false,
+        stopBackgroundTasks: isMonitoring || liveBackgroundTasks.length > 0,
+      })
+        .then((res) => {
+          if (!isBotConversation && (isBotDispatched || (res.pausedTaskIds?.length ?? 0) > 0)) {
+            setLeaseServerStoppedAt(Date.now())
+            setHumanStopToastVisible(true)
+          }
+          onSessionsChanged()
+        })
+        .catch((e) => toast(apiErrorText(t, e), { tone: 'danger' }))
+    } else if (running) {
+      runs.stop(sid)
+      if (isBotDispatched) setHumanStopToastVisible(true)
+    } else if (extBusy) {
+      onStopExternal()
+      if (isBotDispatched) setHumanStopToastVisible(true)
+    }
   }
+
+  useEffect(() => {
+    if (!humanStopToastVisible) return
+    const timer = window.setTimeout(() => setHumanStopToastVisible(false), 9_000)
+    return () => window.clearTimeout(timer)
+  }, [humanStopToastVisible])
+
+  const tellKeeperStopReason = useCallback(() => {
+    setHumanStopToastVisible(false)
+    const title = sessionTitle(session.title, t)
+    const prefill = t('wb.humanStop.prefillReason', { title })
+    const chiefAgent = allAgents.find((a) => a.kind === 'super')
+    const keeperSid = ownerProject?.botSessionId
+      ?? (chiefAgent ? findLatestAgentSession(chiefAgent, sessions)?.id : undefined)
+    if (keeperSid) {
+      runs.setDraft(keeperSid, { text: prefill, attachments: [] })
+      go('chat', keeperSid)
+    } else if (ownerProject && onBackToProjectBot) {
+      onBackToProjectBot(ownerProject)
+    }
+  }, [session.title, ownerProject, allAgents, sessions, runs, go, onBackToProjectBot, t])
   const endBgWait = () => {
     if (liveOn) {
       // Omitting `stopBackgroundTasks` stops finite waiting tasks and settles the held turn as aborted
       // while leaving unrelated persistent monitors intact; if only persistent tasks exist, stop all.
       const hasFinite = liveBackgroundTasks.some((task) => task.persistent !== true)
-      void ls.stop(false, hasFinite ? undefined : true).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+      void ls.stop(false, hasFinite ? undefined : true).catch((e) => toast(apiErrorText(t, e), { tone: 'danger' }))
     } else {
       stop()
     }
@@ -6268,7 +7005,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       if (!res.stopped) toast(t('cx.bg.stopFailed'), { tone: 'danger' })
       onSessionsChanged()
     } catch (e) {
-      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+      toast(apiErrorText(t, e), { tone: 'danger' })
     }
   }, [liveOn, ls, onSessionsChanged, t, toast])
   const editQueuedItem = (id: string, text: string) => {
@@ -6277,7 +7014,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     const trimmed = text.trim()
     if (!trimmed) return
     if (liveOn) {
-      void ls.editQueued(id, trimmed).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK', isApiError(e) ? e.details : undefined), { tone: 'danger' }))
+      void ls.editQueued(id, trimmed).catch((e) => toast(apiErrorText(t, e), { tone: 'danger' }))
     } else {
       runs.setQueue(sid, (q) => q.map((x) => (x.id === id ? { ...x, text: trimmed } : x)))
     }
@@ -6286,7 +7023,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     const target = queue.find((x) => x.id === id)
     if (target && !isQueuedItemCancellable(target)) return
     if (liveOn) {
-      void ls.withdrawQueued(id).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK', isApiError(e) ? e.details : undefined), { tone: 'danger' }))
+      void ls.withdrawQueued(id).catch((e) => toast(apiErrorText(t, e), { tone: 'danger' }))
     } else {
       runs.setQueue(sid, (q) => q.filter((x) => x.id !== id))
     }
@@ -6299,7 +7036,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         .then((r) => {
           if (r?.stopAndSent) toast(t('cx.delivery.stopAndSentToast'))
         })
-        .catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK', isApiError(e) ? e.details : undefined), { tone: 'danger' }))
+        .catch((e) => toast(apiErrorText(t, e), { tone: 'danger' }))
     } else if (!runs.steer(sid, id)) {
       toast(t('cx.queue.noSteer'))
     }
@@ -6326,7 +7063,6 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     return open.filter((item) => item.agentId === session.agentId || (linkedProposalId && item.id === linkedProposalId)).length
   }, [liveOn, demoOn, demoInbox, demoHandledIds, isAnywhereSession, session.taskId, session.agentId, demoTasks])
   const pendingAcceptancesCount = liveOn ? pendingAcceptances.length : demoPendingAcceptancesCount
-  const isBotConversation = isBotAgent || isProjectBotAgent(agent, projectBotIds)
   const isDesktopBotMinimal = !phone && isBotConversation
   const botMcpWireId = botProject?.botAgentId || mcpWireAgentId(agent)
   const botMcpEligible = isBotConversation && isMcpEligibleBot({ id: botMcpWireId, kind: agent.kind, name: agent.name })
@@ -6363,14 +7099,57 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     />
   ) : null
 
+  const handleComposerDraft = useCallback((d: typeof draft) => {
+    runs.setDraft(sid, d)
+    if (!isBotConversation && d.text.trim().length > 0) {
+      acquireOrRenewHumanLease('typing')
+    }
+  }, [runs, sid, isBotConversation, acquireOrRenewHumanLease])
+
+  const handleRequestReworkFromInlineCard = useCallback((acc: Acceptance) => {
+    const label = acc.title?.trim() || acc.actionNeeded?.trim() || t('inbox.extract.group.acceptances')
+    setReplyTo(null)
+    setReworkQuote({ acceptanceId: acc.id, title: label })
+    window.setTimeout(() => {
+      const el = document.querySelector<HTMLTextAreaElement>('.chat-conv textarea.chat-input')
+      el?.focus()
+    }, 30)
+  }, [t])
+  requestReworkRef.current = handleRequestReworkFromInlineCard
+
+  const implicitHandbackEl = pendingImplicitHandback ? (
+    <ImplicitHandbackBanner
+      title={pendingImplicitHandback.title}
+      turns={pendingImplicitHandback.turns}
+      keepExclusive={pendingImplicitHandback.keepExclusive}
+      onToggleKeepExclusive={() => {
+        const targetSid = pendingImplicitHandback.sessionId
+        if (pendingImplicitHandback.fromLocal) {
+          toggleSubSessionKeepExclusive(targetSid)
+        }
+        setKeepExclusiveIds((prev) => {
+          const next = new Set(prev)
+          if (next.has(targetSid)) next.delete(targetSid)
+          else next.add(targetSid)
+          return next
+        })
+      }}
+      onDismiss={() => {
+        const targetSid = pendingImplicitHandback.sessionId
+        if (pendingImplicitHandback.fromLocal) dismissSubSessionHandback(targetSid)
+        else setDismissedServerHandbackIds((prev) => new Set(prev).add(targetSid))
+      }}
+    />
+  ) : null
+
   const composer = (
-      <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} agentLabel={agent.name} cli={cli} engineId={engine.id} sessionId={sid} liveUpload={liveOn} draft={draft} onDraft={(d) => runs.setDraft(sid, d)} prefs={prefs}
+      <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} agentLabel={agent.name} cli={cli} engineId={engine.id} sessionId={sid} liveUpload={liveOn} draft={draft} onDraft={handleComposerDraft} prefs={prefs}
         // Live sessions use each agent's native permission/mode catalog (Claude, Codex, DSH/Super Agent, ACP) instead of a hardcoded 3-tier selector.
         // `permission` only renders when the agent advertised no native modes; it then shows tier + the native mode in use.
         runtime={liveOn ? { model: awaitingChiefModel ? t('chat.chief.modelNotSet') : (liveModelValue ?? agent.model), permission: cli ? permissionLabel(permissionView({ engine: permissionEngineOf(agent), tier: effectiveMeta?.permissionMode ?? session.permissionMode, modeId: liveModeId, planMode: livePlanMode }), t) : '', hint: t('cx.model.current') } : undefined}
         catalog={liveOn && catalog.data ? { ...catalog.data, model: liveModelValue ?? catalog.data.model, effort: liveEffortValue ?? catalog.data.effort, loading: catalog.loading } : undefined}
         catalogNote={catalogNote} onConfigure={configureSession}
-        onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p, agent.id)} busy={foregroundBusy} monitoring={isMonitoring || liveBackgroundTasks.length > 0} canSteer={foregroundBusy && cli && (!liveOn || supportsLiveSteer)} canCompact={liveOn ? canLiveCompact : true} disabled={sendDisabled} disabledReason={sendDisabledReason} notes={notes}
+        onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p, agent.id)} busy={foregroundBusy} monitoring={isMonitoring || liveBackgroundTasks.length > 0} canSteer={foregroundBusy && cli && (!liveOn || supportsLiveSteer)} canCompact={liveOn ? canLiveCompact : true} disabled={reworkQuote ? (liveOn && !online) : sendDisabled} disabledReason={reworkQuote ? (liveOn && !online ? t('chat.netOffline', { name: agent.name }) : undefined) : sendDisabledReason} notes={notes}
         onSend={send} onStop={stop} onCommand={(c) => { if (c === 'compact') { if (!liveOn) runs.compact(sid); else if (canLiveCompact) void executeCommand('compact', '', []) } else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage}
         commands={liveOn ? liveCommands : undefined}
         modes={liveOn ? liveModes : undefined}
@@ -6392,7 +7171,18 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
           lockedProject={ownerProject ? { name: ownerProject.name, rootPath: ownerProject.rootPath, deviceId: ownerProject.deviceId } : undefined}
           // Switch the working directory *in place* (PATCH cwd); a new session is never created from here.
           onChange={(cwd) => onCwd(cwd)} /> : undefined}
-        attachDisabled={awaitingChiefModel ? t('chat.chief.needModelComposer') : !online ? t('chat.netOffline', { name: agent.name }) : (liveOn && offline ? t('live.chat.offline', { name: agent.name }) : undefined)} quote={replyTo ? { text: replyTo.text, id: replyTo.id, onClear: () => setReplyTo(null) } : undefined} />
+        attachDisabled={awaitingChiefModel ? t('chat.chief.needModelComposer') : !online ? t('chat.netOffline', { name: agent.name }) : (liveOn && offline ? t('live.chat.offline', { name: agent.name }) : undefined)}
+        quote={reworkQuote
+          ? {
+              kind: 'acceptance_rework',
+              id: `acc-rework:${reworkQuote.acceptanceId}`,
+              text: reworkQuote.title,
+              label: t('wb.chatAcc.reworkQuoteLabel', { title: reworkQuote.title }),
+              onClear: () => setReworkQuote(null),
+            }
+          : replyTo
+            ? { text: replyTo.text, id: replyTo.id, onClear: () => setReplyTo(null) }
+            : undefined} />
   )
   const handleLoadOlder = useCallback(() => { void ls.loadOlder() }, [ls.loadOlder])
   const effectiveCwd = botProject?.rootPath || effectiveMeta?.cwd || session.cwd
@@ -6452,6 +7242,14 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       setPhoneFilesOpen(true)
     }
   }, [inspector.openDiff, phone])
+  useEffect(() => {
+    const check = () => {
+      const pendingDiff = consumePendingOpenSessionDiff(sid)
+      if (pendingDiff) handleOpenChatDiff(pendingDiff.path)
+    }
+    check()
+    return subscribeOpenSessionDiff(check)
+  }, [sid, handleOpenChatDiff])
   const modalActiveFile = !hasWorkbenchSidebar && modalFileOpen && inspector.activePath
     ? inspector.files.find((f) => openFileKey(f) === inspector.activePath)
     : undefined
@@ -6497,7 +7295,6 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       agent,
       isChief: isAnywhereSession,
       project: botProject,
-      projectSessionsCount: botProjectSessionsCount,
       pendingAcceptancesCount,
       modelConfig: {
         model: liveOn ? liveModelValue : (prefs.model ?? engine.models[0]?.id),
@@ -6524,7 +7321,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
             },
         loading: liveOn && catalog.loading && !catalog.data,
         saving: configuringModel,
-        error: liveOn && catalog.error ? errText(t, catalog.error.code) : undefined,
+        error: liveOn && catalog.error ? errText(t, catalog.error.code, catalog.error.details, catalog.error.message) : undefined,
         canSwitch: liveOn ? (catalog.data?.canSwitch ?? true) : true,
         disabled: liveOn
           ? (awaitingChiefModel || !online || offline || foregroundBusy || configuringModel)
@@ -6547,8 +7344,6 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         onConfigure: configureSession,
       },
       onOpenAcceptance: () => inspector.openAcceptance(),
-      onOpenProjectSessions,
-      onNewProjectSession,
       onOpenProjectSettings,
       onEditBot,
     }),
@@ -6556,7 +7351,6 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       agent,
       isAnywhereSession,
       botProject,
-      botProjectSessionsCount,
       pendingAcceptancesCount,
       liveOn,
       liveModelValue,
@@ -6577,8 +7371,6 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       handleChiefModelSetup,
       configureSession,
       inspector.openAcceptance,
-      onOpenProjectSessions,
-      onNewProjectSession,
       onOpenProjectSettings,
       onEditBot,
     ],
@@ -6649,7 +7441,13 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
           </span>
           <span className="chat-float-pill-name">{agent.name}</span>
           {pendingAcceptancesCount > 0 && (
-            <span className="chat-float-pill-dot" aria-label={t('wb.ctx.pendingAcceptance', { n: pendingAcceptancesCount })} />
+            <span
+              className="chat-float-pill-count"
+              data-testid="chat-float-pill-pending"
+              aria-label={t('wb.ctx.pendingAcceptance', { n: pendingAcceptancesCount })}
+            >
+              {pendingAcceptancesCount > 99 ? '99+' : pendingAcceptancesCount}
+            </span>
           )}
         </button>
       </WindowBarContent>
@@ -6697,22 +7495,63 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       )}
       {!phone && !botProject && ownerProject && (
         <ProjectContextBar
-          botProject={botProject}
           ownerProject={ownerProject}
+          keeperAgent={ownerKeeperAgent}
           session={session}
           agent={agent}
           devices={devices}
           go={go}
-          onNewProjectSession={onNewProjectSession}
           onOpenProjectSettings={onOpenProjectSettings}
           pendingAcceptancesCount={pendingAcceptancesCount}
-          onOpenAcceptance={() => inspector.openAcceptance()}
-          projectSessionsCount={botProjectSessionsCount}
-          onOpenProjectSessions={onOpenProjectSessions}
+          onOpenAcceptance={() => openAcceptanceInPlace()}
           onBackToProjectBot={onBackToProjectBot}
+          todos={todos}
+          onOpenTodo={() => go('today', 'board')}
+          ownershipControl={(
+            <SessionLeaseStatusPills
+              compact
+              ownership={ownership}
+              busy={leaseBusy}
+              onTakeOver={() => acquireOrRenewHumanLease('takeover')}
+              onHandBack={() => handBackToKeeper(true)}
+            />
+          )}
         />
       )}
-      <TodoStrip todos={todos} sessionId={sid} onOpenTodo={() => go('today', 'board')} go={go} />
+      {!phone && !botProject && !ownerProject && (
+        <StandaloneSessionOwnershipBar
+          ownership={ownership}
+          busy={leaseBusy}
+          onTakeOver={() => acquireOrRenewHumanLease('takeover')}
+          onHandBack={() => handBackToKeeper(true)}
+        />
+      )}
+      {!phone && (
+        <SessionLeaseQueuedBanner
+          ownership={ownership}
+          busy={leaseBusy}
+          onHandBackAndRun={() => handBackToKeeper(true)}
+          onKeepContinuing={handleKeepContinuing}
+        />
+      )}
+      {!isBotConversation && ownership.isUserOwned && (
+        <UserSessionQuietMicroHint
+          visible={!userQuietHintDismissed}
+          busy={leaseBusy}
+          onHandToKeeper={() => {
+            dismissUserSessionQuietHint()
+            setUserQuietHintDismissed(true)
+            handBackToKeeper(true, { handoffToBot: true })
+          }}
+          onDismiss={() => {
+            dismissUserSessionQuietHint()
+            setUserQuietHintDismissed(true)
+          }}
+        />
+      )}
+      {(phone || !ownerProject) && (
+        <TodoStrip todos={todos} sessionId={sid} onOpenTodo={() => go('today', 'board')} go={go} />
+      )}
       {liveOn && isBotAgent && isBotCircuitOpen(liveBotReg) && (
         <BotCircuitBreakerBanner
           bot={liveBotReg}
@@ -6732,7 +7571,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         onOpenTerminal={inspector.openTerminal}
         onOpenUrl={hasBrowserSidebar ? inspector.openUrl : undefined}
         onOpenWorkSession={onOpenWorkSession}
-        onOpenAcceptance={inspector.openAcceptance}
+        onOpenAcceptance={openAcceptanceInPlace}
         hasMoreHistory={liveOn ? ls.hasMoreHistory : false} loadingHistory={liveOn ? ls.loadingOlder : false} onLoadOlder={liveOn ? handleLoadOlder : undefined}
         loading={(liveOn ? ls.loading : loading) ? (
           <div className="chat-msgs cx-load-skel" role="status" aria-label={t('common.loading')} data-testid="chat-loading-skeleton">
@@ -6775,6 +7614,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
             onToggle={(next) => setFoldedDecision(phone ? (!next && decisionHead ? 'open:' + decisionHead : null) : next && decisionHead ? decisionHead : null)} />
           {folded ? (
             <>
+              {implicitHandbackEl}
               {starterPromptsEl}
               {composer}
             </>
@@ -6805,8 +7645,50 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
             onEdit={editQueuedItem}
             onRemove={removeQueuedItem}
             onSteer={steerQueuedItem} />
-          {!isArchived && <>{starterPromptsEl}{composer}</>}
+          {!isArchived && <>{implicitHandbackEl}{starterPromptsEl}{composer}</>}
         </div>
+      )}
+      <HumanStopToast
+        visible={humanStopToastVisible}
+        onTellKeeper={tellKeeperStopReason}
+        onDismiss={() => setHumanStopToastVisible(false)}
+      />
+      {phone && (
+        <>
+          <Overlay
+            open={mobileAccId !== null}
+            onClose={() => setMobileAccId(null)}
+            title={t('wb.tabs.acceptance')}
+            wide
+          >
+            <div className="aa-mobile-acc-sheet" data-testid="mobile-chat-acceptance-sheet">
+              <AcceptanceTab
+                sessionId={sid}
+                projectId={activeProjectId}
+                isSuper={isAnywhereSession}
+                selectedAcceptanceId={mobileAccId || undefined}
+                onSelectAcceptance={(id) => setMobileAccId(id)}
+                go={go}
+                onOpenWorkSession={(targetSid) => {
+                  setMobileAccId(null)
+                  if (onOpenWorkSession) onOpenWorkSession(targetSid)
+                  else go('chat', targetSid)
+                }}
+                onOpenFile={handleOpenChatFile}
+              />
+            </div>
+          </Overlay>
+          <SessionOwnershipSheet
+            open={phoneOwnershipSheetOpen}
+            onClose={() => setPhoneOwnershipSheetOpen(false)}
+            ownership={ownership}
+            busy={leaseBusy}
+            onTakeOver={() => acquireOrRenewHumanLease('takeover')}
+            onHandBack={() => handBackToKeeper(true)}
+            onHandBackAndRun={() => handBackToKeeper(true)}
+            onKeepContinuing={handleKeepContinuing}
+          />
+        </>
       )}
       <Overlay open={renameOpen} onClose={() => setRenameOpen(false)} title={t('chat.rename.title')}>
         <form className="stack gap-4" onSubmit={(e) => { e.preventDefault(); const v = renameText.trim(); if (!v) return; onRename(v); setRenameOpen(false) }}>

@@ -13,6 +13,9 @@ import { useListLongPress } from '../../ui/useLongPress'
 import { formatShortcut } from '../../lib/platform'
 import { Markdown, type MdCtx } from './markdown'
 import type { Revision } from './data'
+import type { CleanupBatchRecord } from '../../features/docs/docsCleanupModel'
+import { activeCleanupBatches } from '../../features/docs/docsCleanupModel'
+import type { DocAudience, DocDisplayTier } from './docsLayering'
 import { DocDiffView } from './DocDiffView'
 import { parseSnippetSegments, type AgentAccess, type DocSearchMode } from '../../lib/api/docBackend'
 import { useLiveMode } from '../../lib/api/hub'
@@ -458,6 +461,8 @@ export interface Hit {
   title: string
   type: string
   zone: DocNode['zone']
+  audience?: DocAudience
+  displayTier?: DocDisplayTier
   inTitle: boolean
   snippet?: { pre: string; hit: string; post: string }
   rawSnippet?: string
@@ -465,9 +470,25 @@ export interface Hit {
   matchedBy?: ('vector' | 'fts' | 'substring')[]
   score?: number
 }
-export function SearchResults({ q, hits, mode, degradedReason, loading, activeIdx = 0, onActiveIdxChange, onOpen, onClear }: {
+export function SearchResults({
+  q,
+  hits,
+  hiddenHits = [],
+  showHidden = false,
+  onToggleHidden,
+  mode,
+  degradedReason,
+  loading,
+  activeIdx = 0,
+  onActiveIdxChange,
+  onOpen,
+  onClear,
+}: {
   q: string
   hits: Hit[]
+  hiddenHits?: Hit[]
+  showHidden?: boolean
+  onToggleHidden?: () => void
   mode?: DocSearchMode
   degradedReason?: string
   loading?: boolean
@@ -478,21 +499,65 @@ export function SearchResults({ q, hits, mode, degradedReason, loading, activeId
 }) {
   const t = useT()
   const rowRefs = useRef<(HTMLButtonElement | null)[]>([])
-  const safeIdx = hits.length > 0 ? Math.max(0, Math.min(activeIdx, hits.length - 1)) : -1
+  const visibleHits = useMemo(() => (showHidden ? [...hits, ...hiddenHits] : hits), [hits, hiddenHits, showHidden])
+  const safeIdx = visibleHits.length > 0 ? Math.max(0, Math.min(activeIdx, visibleHits.length - 1)) : -1
 
   useEffect(() => {
     if (safeIdx >= 0) rowRefs.current[safeIdx]?.scrollIntoView({ block: 'nearest' })
   }, [safeIdx])
 
-  if (loading && !hits.length) {
+  if (loading && !hits.length && !hiddenHits.length) {
     return <p className="faint docs-results-n" role="status" aria-live="polite">{t('docs.search.searching')}</p>
   }
-  if (!hits.length) return <EmptyState icon={SearchX} title={t('docs.search.none', { q })} body={t('docs.search.noneBody')} action={<Button onClick={onClear}>{t('docs.search.clear')}</Button>} />
+  if (!hits.length && !hiddenHits.length) {
+    return <EmptyState icon={SearchX} title={t('docs.search.none', { q })} body={t('docs.search.noneBody')} action={<Button onClick={onClear}>{t('docs.search.clear')}</Button>} />
+  }
   const mark = (s: string) => { const i = s.toLowerCase().indexOf(q.trim().toLowerCase()); return i < 0 ? s : <>{s.slice(0, i)}<mark className="docs-mark">{s.slice(i, i + q.trim().length)}</mark>{s.slice(i + q.trim().length)}</> }
+
+  const renderHitRow = (h: Hit, idx: number, hiddenTier = false) => {
+    const Ic = typeIcon(h.type)
+    const segments = h.rawSnippet ? parseSnippetSegments(h.rawSnippet, q) : null
+    const active = idx === safeIdx
+    return (
+      <button
+        key={h.path}
+        ref={(el) => { rowRefs.current[idx] = el }}
+        type="button"
+        role="option"
+        aria-selected={active}
+        className={cx('list-row docs-hit', active && 'is-active', hiddenTier && 'is-hidden-tier')}
+        onMouseEnter={() => onActiveIdxChange?.(idx)}
+        onClick={() => onOpen(h.path, h.line, q.trim())}
+      >
+        <span className="tile tile-md"><Ic size={18} strokeWidth={1.75} aria-hidden /></span>
+        <span className="grow">
+          <span className="docs-row-t clamp-1">{mark(h.title)}<ZoneMark zone={h.zone} /></span>
+          {segments && segments.length > 0 ? (
+            <span className="docs-snip clamp-2">
+              {segments.map((seg, si) => (seg.hit ? <mark key={si} className="docs-mark">{seg.text}</mark> : <span key={si}>{seg.text}</span>))}
+            </span>
+          ) : h.snippet && (
+            <span className="docs-snip clamp-2">{h.snippet.pre}<mark className="docs-mark">{h.snippet.hit}</mark>{h.snippet.post}</span>
+          )}
+          <span className="faint docs-hit-p row gap-2 wrap">
+            <span>{h.path}{h.line ? ` · ${t('docs.line', { n: h.line })}` : ''}</span>
+            {hiddenTier && <span className="docs-hit-tag is-agent-tier">{t('docs.search.hiddenTag')}</span>}
+            {h.matchedBy?.includes('vector') && <span className="docs-hit-tag">{t('docs.search.matchVector')}</span>}
+            {h.matchedBy?.includes('fts') && <span className="docs-hit-tag">{t('docs.search.matchFts')}</span>}
+          </span>
+        </span>
+      </button>
+    )
+  }
+
   return (
     <div className="docs-results">
       <div className="docs-search-bar">
-        <p className="faint docs-results-n" aria-live="polite">{t('docs.search.count', { n: hits.length, q })}</p>
+        <p className="faint docs-results-n" aria-live="polite">
+          {hits.length > 0
+            ? t('docs.search.count', { n: hits.length, q })
+            : t('docs.search.noneMain', { q })}
+        </p>
         {mode && (
           <Pill tone={mode === 'hybrid' ? 'accent' : undefined}>
             {t(`docs.search.mode.${mode}`)}
@@ -503,42 +568,46 @@ export function SearchResults({ q, hits, mode, degradedReason, loading, activeId
       {degradedReason && mode && mode !== 'hybrid' && (
         <p className="faint docs-search-degraded">{t('docs.search.mode.degraded')}</p>
       )}
-      <div className="list docs-flat" role="listbox" aria-label={t('docs.search.label')}>
-        {hits.map((h, idx) => {
-          const Ic = typeIcon(h.type)
-          const segments = h.rawSnippet ? parseSnippetSegments(h.rawSnippet, q) : null
-          const active = idx === safeIdx
-          return (
-            <button
-              key={h.path}
-              ref={(el) => { rowRefs.current[idx] = el }}
-              type="button"
-              role="option"
-              aria-selected={active}
-              className={cx('list-row docs-hit', active && 'is-active')}
-              onMouseEnter={() => onActiveIdxChange?.(idx)}
-              onClick={() => onOpen(h.path, h.line, q.trim())}
-            >
-              <span className="tile tile-md"><Ic size={18} strokeWidth={1.75} aria-hidden /></span>
-              <span className="grow">
-                <span className="docs-row-t clamp-1">{mark(h.title)}<ZoneMark zone={h.zone} /></span>
-                {segments && segments.length > 0 ? (
-                  <span className="docs-snip clamp-2">
-                    {segments.map((seg, si) => (seg.hit ? <mark key={si} className="docs-mark">{seg.text}</mark> : <span key={si}>{seg.text}</span>))}
-                  </span>
-                ) : h.snippet && (
-                  <span className="docs-snip clamp-2">{h.snippet.pre}<mark className="docs-mark">{h.snippet.hit}</mark>{h.snippet.post}</span>
-                )}
-                <span className="faint docs-hit-p row gap-2 wrap">
-                  <span>{h.path}{h.line ? ` · ${t('docs.line', { n: h.line })}` : ''}</span>
-                  {h.matchedBy?.includes('vector') && <span className="docs-hit-tag">{t('docs.search.matchVector')}</span>}
-                  {h.matchedBy?.includes('fts') && <span className="docs-hit-tag">{t('docs.search.matchFts')}</span>}
-                </span>
-              </span>
-            </button>
-          )
-        })}
-      </div>
+      {hits.length > 0 && (
+        <div className="list docs-flat" role="listbox" aria-label={t('docs.search.label')}>
+          {hits.map((h, idx) => renderHitRow(h, idx, false))}
+        </div>
+      )}
+      {hiddenHits.length > 0 && (
+        <div className="docs-search-hidden-wrap" data-testid="docs-search-hidden-banner">
+          {!showHidden ? (
+            <div className="docs-search-hidden-bar" role="status" aria-live="polite">
+              <span>{t('docs.search.hiddenMore', { n: hiddenHits.length })}</span>
+              <span aria-hidden>·</span>
+              <button
+                type="button"
+                className="docs-search-hidden-btn"
+                data-testid="docs-search-reveal-hidden"
+                onClick={onToggleHidden}
+              >
+                {t('docs.search.hiddenShow')}
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="docs-search-hidden-head">
+                <span className="eyebrow">{t('docs.search.hiddenHeading', { n: hiddenHits.length })}</span>
+                <button
+                  type="button"
+                  className="docs-search-hidden-btn"
+                  data-testid="docs-search-hide-hidden"
+                  onClick={onToggleHidden}
+                >
+                  {t('docs.search.hiddenHide')}
+                </button>
+              </div>
+              <div className="list docs-flat" role="listbox" aria-label={t('docs.search.hiddenHeading', { n: hiddenHits.length })}>
+                {hiddenHits.map((h, idx) => renderHitRow(h, hits.length + idx, true))}
+              </div>
+            </>
+          )}
+        </div>
+      )}
     </div>
   )
 }
@@ -821,6 +890,8 @@ export function AboutPanel({
   canRestore = true,
   scrollContainerRef,
   onJumpHeading,
+  cleanupHistory = [],
+  onUndoCleanup,
 }: {
   node: DocNode; body?: string; zone: DocNode['zone']; backlinks: Flat[]; revs: Revision[]; access?: AgentAccess; onAccessChange?: (a: AgentAccess) => void; onOpen: (p: string) => void; hideTitle?: boolean
   linkedProject?: ProjectView
@@ -832,6 +903,8 @@ export function AboutPanel({
   canRestore?: boolean
   scrollContainerRef?: RefObject<HTMLElement | null>
   onJumpHeading?: (h: OutlineHeading) => void
+  cleanupHistory?: readonly CleanupBatchRecord[]
+  onUndoCleanup?: (record: CleanupBatchRecord) => Promise<void>
 }) {
   const t = useT(); const lang = useLang()
   const live = useLiveMode()
@@ -844,6 +917,11 @@ export function AboutPanel({
   const [openRevKey, setOpenRevKey] = useState<string | null>(null)
   const [revBodies, setRevBodies] = useState<Record<string, { status: 'loading' | 'ready' | 'error'; body?: string }>>({})
   const [restoringKey, setRestoringKey] = useState<string | null>(null)
+  const [undoingCleanupId, setUndoingCleanupId] = useState<string | null>(null)
+  const activeCleanups = useMemo(
+    () => activeCleanupBatches(cleanupHistory).filter((rec) => rec.paths.includes(node.path)),
+    [cleanupHistory, node.path],
+  )
 
   useEffect(() => {
     setOpenRevKey(null)
@@ -1078,6 +1156,30 @@ export function AboutPanel({
           {hideTitle && backlinksBlock}
           <section aria-label={t('docs.about.history')}>
             <div className="eyebrow row gap-1"><History size={12} aria-hidden /> {t('docs.about.history')}</div>
+            {activeCleanups.length > 0 && onUndoCleanup && (
+              <div className="docs-about-cleanup" data-testid="docs-about-cleanup-undo">
+                {activeCleanups.slice(0, 2).map((rec) => (
+                  <div key={rec.id} className="docs-about-cleanup-row">
+                    <span className="docs-about-cleanup-meta">
+                      <strong>{t('docs.cleanup.histSummary', { n: rec.itemCount })}</strong>
+                      <span className="faint">{relTime(new Date(rec.appliedAt).toISOString(), lang)}</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="docs-rev-undo"
+                      disabled={undoingCleanupId === rec.id}
+                      onClick={() => {
+                        setUndoingCleanupId(rec.id)
+                        void onUndoCleanup(rec).finally(() => setUndoingCleanupId(null))
+                      }}
+                    >
+                      <Undo2 size={11} aria-hidden />
+                      {t('docs.cleanup.undoAction')}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
             <ol className="docs-rev">
               {revs.map((r, i) => {
                 const revKey = `${r.revision ?? 'idx'}:${i}:${r.changesetId ?? r.ago}`

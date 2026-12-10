@@ -9,27 +9,38 @@
  * Reuses the exact Alabaster Atelier / Obsidian frameless detail primitives from `ExtractionCards.tsx`
  * so deliverables, images, links, docs, and reply history remain inspectable without any extra chrome.
  */
-import { useMemo } from 'react'
-import { CheckSquare, ExternalLink, FileCode2, FileText, Folder, Globe, MessageSquare } from 'lucide-react'
+import { useMemo, useState } from 'react'
+import { BookmarkCheck, BookmarkPlus, CheckSquare, ExternalLink, FileCode2, FileText, Folder, Globe, Loader2, MessageSquare, RotateCcw } from 'lucide-react'
 import { useLang, useT, type TFn } from '../../lib/i18n'
+import { useStore } from '../../lib/store'
 import { openExternal } from '../../lib/native'
 import { Button, Card, cx } from '../../ui'
 import {
+  errorCodeOf,
   proposalTargetView,
+  reopenAcceptance,
   shortId,
+  syncAcceptanceFileToDoc,
   type AcceptanceDocLink,
   type AcceptanceFileLink,
   type AcceptanceImage,
   type CompletedInboxItem,
 } from '../../lib/api/extraction'
+import { docBackend } from '../../lib/api'
+import { isApiError } from '../../lib/api/client'
 import { FileTypeIcon } from '../inspector/fileIcons'
 import { baseName } from '../inspector/model'
 import { openFileKey } from '../inspector/useInspector'
+import { fetchSessionFileBytes } from '../inspector/viewers/fileLoader'
+import { docSync } from '../live/docSync'
 import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from '../live/useLive'
-import { formatBytes } from '../live/errors'
+import { errText, formatBytes } from '../live/errors'
 import { PlainTextWithLinks } from '../chat/PlainTextWithLinks'
+import { openDocQuickPreview } from '../docs/docQuickPreview'
 import { isHtmlDocPath } from '../../pages/docs/docMedia'
-import { AcceptanceImageThumb, AcceptanceMarkdown, linkDisplayLabel, safeExternalHref, safeRelTime } from './ExtractionCards'
+import { AcceptanceImageThumb, AcceptanceMarkdown, linkDisplayLabel, readSyncedDocsMap, safeExternalHref, safeRelTime, writeSyncedDocEntry } from './ExtractionCards'
+import { buildSyncToDocsBody, buildSyncToDocsTarget, partitionAcceptanceDocs } from './acceptanceCollabModel'
+import { DiffSnapshotBlock } from './DiffSnapshotBlock'
 
 export interface CompletedOutcomeMeta {
   label: string
@@ -64,6 +75,7 @@ export function completedOutcomeMeta(item: CompletedInboxItem, t: TFn): Complete
 
 export interface CompletedInboxDetailProps {
   item: CompletedInboxItem
+  onChanged?: () => Promise<void> | void
   onOpenProject?: (projectId: string) => void
   onOpenSession?: (sessionId: string) => void
   onOpenDoc?: (docPath: string) => void
@@ -76,6 +88,7 @@ export interface CompletedInboxDetailProps {
 
 export function CompletedInboxDetail({
   item,
+  onChanged,
   onOpenProject,
   onOpenSession,
   onOpenDoc,
@@ -87,6 +100,10 @@ export function CompletedInboxDetail({
 }: CompletedInboxDetailProps) {
   const t = useT()
   const lang = useLang()
+  const { toast } = useStore()
+  const [reopening, setReopening] = useState(false)
+  const [syncedDocs, setSyncedDocs] = useState<Record<string, string>>(() => readSyncedDocsMap())
+  const [syncingKey, setSyncingKey] = useState<string | null>(null)
   const liveProjects = useLiveProjects({ status: 'active', includeStats: false })
   const liveDevices = useLiveDevices()
   const liveSessions = useLiveSessions()
@@ -106,8 +123,11 @@ export function CompletedInboxDetail({
       || (isBlocker
         ? (a.actionNeeded?.trim() || t('inbox.extract.group.blockers'))
         : (a.proposalId ? t('inbox.extract.acceptance.proposal', { id: shortId(a.proposalId) }) : t('inbox.extract.group.acceptances')))
-    const docs = a.docs ?? []
-    const htmlDocs = docs.filter((d) => isHtmlDocPath(d.path))
+    const { htmlDocs, deliverableMarkdownDocs, contextDocs: docLinks } = partitionAcceptanceDocs(a.docs, {
+      projectDocPath: a.projectDocPath ?? linkedProject?.docPath ?? undefined,
+      projectSlug: a.projectSlug ?? linkedProject?.slug,
+      projectName,
+    })
     const files = a.files ?? []
     const links = (a.links ?? []).flatMap((l) => {
       const href = safeExternalHref(l.url)
@@ -117,18 +137,79 @@ export function CompletedInboxDetail({
     const criteria = a.criteria ?? []
     const replies = a.replies ?? []
     const linkedTodos = a.todos ?? []
-    const docLinks = (() => {
-      const list = [...docs]
-      const fallbackDoc = a.projectDocPath ?? linkedProject?.docPath ?? undefined
-      if (list.length === 0 && fallbackDoc) {
-        list.push({ path: fallbackDoc, ...(projectName ? { title: projectName } : {}) })
-      }
-      return list
-    })()
     const noteText = a.decisionNote?.trim() || a.reason?.trim() || ''
     const decidedByLabel = a.decidedBy === 'system'
       ? t('inbox.completed.decidedBySystem')
       : t('inbox.completed.decidedByUser')
+    const projectSlug = a.projectSlug ?? linkedProject?.slug
+    const handleSyncFileToDocs = async (f: AcceptanceFileLink, fileIndex: number, fileKey: string): Promise<void> => {
+      const syncKey = `${a.id}::${fileKey}`
+      if (syncingKey) return
+      const target = buildSyncToDocsTarget(f, {
+        projectSlug,
+        projectDocPath: a.projectDocPath ?? linkedProject?.docPath ?? undefined,
+      })
+      setSyncingKey(syncKey)
+      try {
+        let savedDocPath: string | undefined
+        try {
+          const res = await syncAcceptanceFileToDoc(a.id, {
+            fileIndex,
+            ...(f.path ? { path: f.path } : {}),
+            ...(f.deviceId ? { deviceId: f.deviceId } : {}),
+            targetPath: target.docPath,
+          })
+          if (res.ok && res.docPath) savedDocPath = res.docPath
+        } catch (e) {
+          const code = errorCodeOf(e)
+          if (f.deviceId && f.path && (code === 'E_NOT_FOUND' || code === 'E_UNSUPPORTED_METHOD' || (isApiError(e) && (e.status === 404 || e.status === 405 || e.status === 501)))) {
+            const raw = await fetchSessionFileBytes({ kind: 'device', deviceId: f.deviceId }, f.path)
+            const text = new TextDecoder('utf-8', { fatal: false }).decode(raw.bytes)
+            const dev = deviceById.get(f.deviceId)
+            const body = buildSyncToDocsBody(text, {
+              title: target.title,
+              sourcePath: f.path,
+              deviceName: f.deviceName ?? dev?.name,
+              isMarkdownSource: target.isMarkdownSource,
+              lang,
+            })
+            const committed = await docBackend().commit({
+              path: target.docPath,
+              body,
+              lang,
+              description: `Save snapshot of ${target.title}`,
+            })
+            if (!committed.ok) throw new Error(committed.code)
+            savedDocPath = target.docPath
+          } else {
+            throw e
+          }
+        }
+        if (!savedDocPath) throw new Error('E_INTERNAL')
+        writeSyncedDocEntry(syncKey, savedDocPath)
+        setSyncedDocs((prev) => ({ ...prev, [syncKey]: savedDocPath! }))
+        void docSync.hydrate()
+        toast(t('inbox.extract.acceptance.syncToDocsSuccess', { path: savedDocPath }), { tone: 'ok' })
+      } catch (e) {
+        toast(t('inbox.extract.acceptance.syncToDocsFailed', { error: errText(t, errorCodeOf(e)) }), { tone: 'danger' })
+      } finally {
+        setSyncingKey(null)
+      }
+    }
+    const handleReopen = async () => {
+      if (reopening) return
+      setReopening(true)
+      try {
+        const res = await reopenAcceptance(a.id)
+        if (!res.ok) throw new Error('E_INTERNAL')
+        toast(t('inbox.extract.acceptance.reopened'), { tone: 'ok' })
+        await onChanged?.()
+      } catch (e) {
+        toast(t('inbox.extract.acceptance.error', { error: errText(t, errorCodeOf(e)) }), { tone: 'danger' })
+      } finally {
+        setReopening(false)
+      }
+    }
 
     return (
       <Card as="article" className="ext-card ext-acc is-completed" aria-label={cardTitle} data-testid={`completed-acceptance-${a.id}`}>
@@ -154,6 +235,18 @@ export function CompletedInboxDetail({
                 <span className="ext-acc-proposal">{t('inbox.extract.acceptance.proposal', { id: shortId(a.proposalId) })}</span>
               )}
             </div>
+            {a.status === 'rejected' && (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={reopening}
+                data-testid={`completed-reopen-${a.id}`}
+                onClick={() => void handleReopen()}
+              >
+                <RotateCcw size={12} aria-hidden />
+                <span>{reopening ? t('common.loading') : t('inbox.extract.acceptance.reopen')}</span>
+              </Button>
+            )}
           </div>
           <h3 className="ext-title">{cardTitle}</h3>
         </header>
@@ -211,10 +304,30 @@ export function CompletedInboxDetail({
           </>
         )}
 
-        {(files.length > 0 || htmlDocs.length > 0) && (
+        {a.diffSnapshot && (
+          <DiffSnapshotBlock snapshot={a.diffSnapshot} testIdPrefix={`completed-diff-${a.id}`} />
+        )}
+
+        {(files.length > 0 || htmlDocs.length > 0 || deliverableMarkdownDocs.length > 0) && (
           <div className="ext-acc-sec">
-            <div className="ext-acc-sec-h">{t('inbox.extract.acceptance.filesCount', { n: files.length + htmlDocs.length })}</div>
+            <div className="ext-acc-sec-h">{t('inbox.extract.acceptance.filesCount', { n: files.length + htmlDocs.length + deliverableMarkdownDocs.length })}</div>
             <div className="ext-acc-att-strip">
+              {deliverableMarkdownDocs.map((doc) => {
+                const label = doc.title?.trim() || baseName(doc.path)
+                return (
+                  <button
+                    key={`mddoc:${doc.path}`}
+                    type="button"
+                    title={doc.path}
+                    className="ext-acc-att-chip is-doc-deliverable"
+                    onClick={() => onOpenDoc?.(doc.path)}
+                  >
+                    <FileText size={14} aria-hidden />
+                    <span className="ext-acc-att-label">{label}</span>
+                    <span className="ext-acc-att-badge">{t('inbox.extract.acceptance.docDeliverableBadge')}</span>
+                  </button>
+                )
+              })}
               {htmlDocs.map((doc) => {
                 const label = doc.title?.trim() || baseName(doc.path)
                 return (
@@ -230,7 +343,7 @@ export function CompletedInboxDetail({
                   </button>
                 )
               })}
-              {files.map((f) => {
+              {files.map((f, fileIdx) => {
                 const dev = f.deviceId ? deviceById.get(f.deviceId) : undefined
                 const devName = f.deviceId ? (f.deviceName ?? dev?.name ?? f.deviceId) : t('wb.preview.hubHosted')
                 const hasHubCopy = Boolean(f.attachmentId)
@@ -240,18 +353,49 @@ export function CompletedInboxDetail({
                 const isOpen = activeFileKey === fileKey
                 const label = f.title?.trim() || f.name?.trim() || baseName(displayPath)
                 const sizeLabel = f.size !== undefined && f.size > 0 ? formatBytes(f.size) : undefined
+                const syncKey = `${a.id}::${fileKey}`
+                const savedDocPath = syncedDocs[syncKey]
+                const isSyncing = syncingKey === syncKey
+                const canSyncToDocs = !isBlocker && Boolean(f.path || f.attachmentId)
                 return (
-                  <button
-                    key={fileKey}
-                    type="button"
-                    aria-current={isOpen ? 'true' : undefined}
-                    className={cx('ext-acc-att-chip', isOpen && 'is-active', !devOnline && 'is-offline')}
-                    onClick={() => onOpenFile?.({ ...f, ...(f.deviceId ? { deviceName: devName } : {}) })}
-                  >
-                    <FileTypeIcon name={baseName(displayPath)} size={14} />
-                    <span className="ext-acc-att-label">{label}</span>
-                    {sizeLabel && <span className="ext-acc-att-size">{sizeLabel}</span>}
-                  </button>
+                  <span key={fileKey} className="ext-acc-file-chip-wrap">
+                    <button
+                      type="button"
+                      aria-current={isOpen ? 'true' : undefined}
+                      className={cx('ext-acc-att-chip', isOpen && 'is-active', !devOnline && 'is-offline')}
+                      onClick={() => onOpenFile?.({ ...f, ...(f.deviceId ? { deviceName: devName } : {}) })}
+                    >
+                      <FileTypeIcon name={baseName(displayPath)} size={14} />
+                      <span className="ext-acc-att-label">{label}</span>
+                      {sizeLabel && <span className="ext-acc-att-size">{sizeLabel}</span>}
+                    </button>
+                    {canSyncToDocs && (
+                      savedDocPath ? (
+                        <button
+                          type="button"
+                          className="ext-acc-sync-btn is-saved"
+                          data-testid={`completed-sync-doc-saved-${fileIdx}`}
+                          title={t('inbox.extract.acceptance.syncToDocsHint')}
+                          onClick={() => (onOpenDoc ? onOpenDoc(savedDocPath) : openDocQuickPreview({ path: savedDocPath, title: label }))}
+                        >
+                          <BookmarkCheck size={12} aria-hidden />
+                          <span>{t('inbox.extract.acceptance.syncedToDocsOpen')}</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="ext-acc-sync-btn"
+                          data-testid={`completed-sync-doc-btn-${fileIdx}`}
+                          disabled={isSyncing || (!devOnline && !hasHubCopy)}
+                          title={t('inbox.extract.acceptance.syncToDocsHint')}
+                          onClick={() => void handleSyncFileToDocs(f, fileIdx, fileKey)}
+                        >
+                          {isSyncing ? <Loader2 size={12} className="cx-spin" aria-hidden /> : <BookmarkPlus size={12} aria-hidden />}
+                          <span>{t('inbox.extract.acceptance.syncToDocs')}</span>
+                        </button>
+                      )
+                    )}
+                  </span>
                 )
               })}
             </div>

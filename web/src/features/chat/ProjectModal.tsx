@@ -16,7 +16,7 @@ import type {
   ProjectPermission,
   ProjectView,
 } from '../../data/types'
-import type { AgentModeDecl } from '../../lib/api/protocol'
+import type { AgentModeDecl, ProjectCodeWritePolicy } from '../../lib/api/protocol'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { projectConfigDocPath } from '../../lib/projectConfig'
@@ -156,6 +156,7 @@ export function ProjectModal({
   const [keeperExecSelection, setKeeperExecSelection] = useState<ExecutorSelection>({ deviceId: '', agentKey: null })
   const [keeperExecTouched, setKeeperExecTouched] = useState(false)
   const [autonomyMode, setAutonomyMode] = useState<ProjectAutonomyMode>('auto_low_risk')
+  const [codeWritePolicy, setCodeWritePolicy] = useState<ProjectCodeWritePolicy>('project_code')
   const [defaultPermission, setDefaultPermission] = useState<ProjectPermission>('full')
   const [defaultModeId, setDefaultModeId] = useState('')
   const [defaultModel, setDefaultModel] = useState('')
@@ -245,6 +246,7 @@ export function ProjectModal({
       setAvatar(existingBot ? resolveBotAvatar(existingBot) : suggestBotAvatar(project.name, '', takenAvatars))
       setAvatarTouched(Boolean(existingBot))
       setAutonomyMode(project.autonomyMode)
+      setCodeWritePolicy(project.codeWritePolicy ?? 'project_code')
       setDefaultPermission(project.defaultPermission)
       setDefaultModeId(project.defaultModeId ?? '')
       setDefaultModel(project.defaultModel ?? '')
@@ -271,6 +273,7 @@ export function ProjectModal({
     setAvatar(suggestBotAvatar(derivedName, '', takenAvatars))
     setAvatarTouched(false)
     setAutonomyMode('auto_low_risk')
+    setCodeWritePolicy('project_code')
     setDefaultPermission('full')
     setDefaultModeId('')
     setDefaultModel('')
@@ -521,6 +524,7 @@ export function ProjectModal({
           defaultPermission,
           ...(effectiveDefaultModeId ? { defaultModeId: effectiveDefaultModeId } : {}),
           autonomyMode,
+          codeWritePolicy,
           ...(wireDefaultAgentId ? { defaultAgentId: wireDefaultAgentId } : {}),
           ...(defaultModel ? { defaultModel } : {}),
           ...(defaultEffort ? { defaultEffort } : {}),
@@ -602,6 +606,7 @@ export function ProjectModal({
         defaultEffort: defaultEffort || null,
         routingHint: routingHint.trim(),
         autonomyMode,
+        codeWritePolicy,
         ...(!enableBot ? {
           docPath: docMode === 'existing' && effectiveDocPath
             ? effectiveDocPath
@@ -621,6 +626,7 @@ export function ProjectModal({
           defaultModel: defaultModel || null,
           defaultEffort: defaultEffort || null,
           autonomyMode,
+          codeWritePolicy,
           routingHint: routingHint.trim(),
         })
         if (updated.botAgentId) {
@@ -1026,6 +1032,29 @@ export function ProjectModal({
     </>
   )
 
+  const codeWritePolicyField = (
+    <div className="prj-modal-field" data-testid="project-code-write-policy">
+      <span className="field-label">{t('projects.modal.codeWritePolicyTitle')}</span>
+      <div className="prj-policy-opts" role="radiogroup" aria-label={t('projects.modal.codeWritePolicyTitle')}>
+        {(['project_code', 'repo_markdown', 'vault_only'] as const).map((policy) => (
+          <button
+            key={policy}
+            type="button"
+            role="radio"
+            aria-checked={codeWritePolicy === policy}
+            disabled={busy}
+            data-testid={`code-write-policy-${policy}`}
+            className={cx('prj-policy-opt', codeWritePolicy === policy && 'is-active')}
+            onClick={() => setCodeWritePolicy(policy)}
+          >
+            <span className="prj-policy-opt-title">{t(`projects.codeWritePolicy.${policy}`)}</span>
+            <span className="prj-policy-opt-desc">{t(`projects.codeWritePolicy.${policy}.desc`)}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  )
+
   const governanceFields = (
     <div className="prj-flat-group">
       <div className="prj-adv-row">
@@ -1045,6 +1074,8 @@ export function ProjectModal({
           ))}
         </div>
       </div>
+
+      {mode === 'create' && codeWritePolicyField}
 
       <div className="prj-modal-field">
         <label className="field-label" htmlFor="prj-perm">{t('projects.modal.defaultPerm')}</label>
@@ -1312,6 +1343,7 @@ export function ProjectModal({
           ) : (
             <>
               {keeperDocAndMcpFields}
+              {codeWritePolicyField}
               <div className="prj-adv-wrap">
                 <button
                   type="button"

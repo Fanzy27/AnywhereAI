@@ -81,6 +81,8 @@ export interface MobileInboxViewProps {
   loading?: boolean
   loadFailed?: boolean
   errorBanner?: ReactNode
+  /** Optional default-collapsed 1-line In-Progress bar shown right above the inbox list. */
+  topStrip?: ReactNode
   emptyState: ReactNode
   pendingTasksNote?: { count: number; firstTitle?: string }
   onRefresh?: () => void
@@ -129,6 +131,7 @@ export function MobileInboxView({
   loading,
   loadFailed,
   errorBanner,
+  topStrip,
   emptyState,
   pendingTasksNote,
   onRefresh,
@@ -560,6 +563,7 @@ export function MobileInboxView({
                 {it.staleNoReply && <span className="mob-pill-stale">{t('inbox.extract.acceptance.staleBadge')}</span>}
                 {!it.waitingAgent && !it.staleNoReply && it.hasNewAgentReply && <span className="mob-pill-replied">{t('inbox.extract.acceptance.repliedBadge')}</span>}
                 {!it.waitingAgent && it.highRisk && <span className="mob-pill-risk">{t('inbox.mobile.highRisk')}</span>}
+                {it.siblingBadge && <span className="mob-sibling-tag clamp-1" data-testid="mobile-sibling-badge">{it.siblingBadge}</span>}
                 {(topRightMeta || it.time) && (
                   <span className="mob-b-top-right">
                     {topRightMeta && <span className="mob-b-proj clamp-1">{topRightMeta}</span>}
@@ -654,7 +658,7 @@ export function MobileInboxView({
           </span>
           <div className="mob-c-body">
             <div className="mob-c-title clamp-2">{it.title}</div>
-            {(it.outcomeLabel || it.waitingAgent || it.staleNoReply || it.hasNewAgentReply || it.highRisk || subText) && (
+            {(it.outcomeLabel || it.waitingAgent || it.staleNoReply || it.hasNewAgentReply || it.highRisk || it.siblingBadge || subText) && (
               <div className="mob-c-sub">
                 {it.outcomeLabel && (
                   <span className={cx('mob-outcome-pill', it.outcomeTone === 'ok' ? 'is-ok' : it.outcomeTone === 'rej' ? 'is-rej' : 'is-muted')}>
@@ -665,6 +669,7 @@ export function MobileInboxView({
                 {it.staleNoReply && <span className="mob-pill-stale">{t('inbox.extract.acceptance.staleBadge')}</span>}
                 {!it.waitingAgent && !it.staleNoReply && it.hasNewAgentReply && <span className="mob-pill-replied">{t('inbox.extract.acceptance.repliedBadge')}</span>}
                 {!it.waitingAgent && it.highRisk && <span className="mob-pill-risk">{t('inbox.mobile.highRisk')}</span>}
+                {it.siblingBadge && <span className="mob-sibling-tag clamp-1" data-testid="mobile-sibling-badge">{it.siblingBadge}</span>}
                 {subText && <span className={cx('clamp-1', it.microMono && 'is-mono')}>{subText}</span>}
               </div>
             )}
@@ -682,6 +687,7 @@ export function MobileInboxView({
     const turnState = it.waitingAgent ? 'waiting_agent' : it.staleNoReply ? 'stale_no_reply' : 'needs_user'
     const line2 = [
       it.waitingAgent ? t('inbox.extract.acceptance.waitingAgentShort') : it.shortTag,
+      it.siblingBadge,
       it.projectName || it.ownerName,
       it.microSignal,
     ].filter(Boolean).join(' · ')
@@ -1108,6 +1114,7 @@ export function MobileInboxView({
         {errorBanner}
       </header>
 
+      {!isCompletedView && topStrip}
       {batchBar}
 
       {isCompletedView ? (

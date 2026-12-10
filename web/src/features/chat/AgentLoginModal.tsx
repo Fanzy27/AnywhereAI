@@ -116,7 +116,7 @@ export function AgentLoginModal({
       }
     } catch (err) {
       if (!opts.silent) {
-        toast(isApiError(err) ? errText(t, err.code, undefined, err.message) : errText(t, 'E_NETWORK'), { tone: 'danger' })
+        toast(isApiError(err) ? errText(t, err.code, err.details, err.message) : errText(t, 'E_NETWORK'), { tone: 'danger' })
       }
     } finally {
       setRechecking(false)

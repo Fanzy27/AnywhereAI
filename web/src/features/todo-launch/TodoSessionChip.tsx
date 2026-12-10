@@ -1,4 +1,4 @@
-import { Play, MessageSquare } from 'lucide-react'
+import { Play } from 'lucide-react'
 import type { TodoItem } from '../../data/types'
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
@@ -11,7 +11,23 @@ import './todo-launch.css'
  * Not bound and launchable → a "▶ Start" button (only when `onStart` is given; the page opens <TodoLaunchPopover>).
  * Renders nothing for done/cancelled todos without a session.
  */
-export function TodoSessionChip({ todo, onOpenSession, onStart, className }: { todo: TodoItem; onOpenSession?: (sessionId: string) => void; onStart?: () => void; className?: string }) {
+export function TodoSessionChip({
+  todo,
+  onOpenSession,
+  onStart,
+  className,
+  hideStart,
+  compact,
+}: {
+  todo: TodoItem
+  onOpenSession?: (sessionId: string) => void
+  onStart?: () => void
+  className?: string
+  /** Hide the idle "▶ Start" button (e.g. mobile compact lists where Start lives inside TodoDetailSheet / swipe). */
+  hideStart?: boolean
+  /** Tighter pill styling for narrow mobile sub-rows. */
+  compact?: boolean
+}) {
   const { sessions, agents } = useStore()
   const t = useT()
   const activeSession = todo.activeSessionId ? sessions.find((s) => s.id === todo.activeSessionId && s.state !== 'archived') : undefined
@@ -32,16 +48,17 @@ export function TodoSessionChip({ todo, onOpenSession, onStart, className }: { t
         ? base
         : deriveTodoState(session.state, base)
   if (!session) {
-    if (!onStart || !TODO_LAUNCHABLE.includes(state) || state === 'cancelled') return null
+    if (hideStart || !onStart || !TODO_LAUNCHABLE.includes(state) || state === 'cancelled') return null
     const label = todo.sessionIds?.length ? t('todoLaunch.reopen') : t('todoLaunch.start')
-    return <button type="button" className={cx('tl-start', className)} onClick={(e) => { e.stopPropagation(); onStart() }} aria-label={t('todoLaunch.startAria')}><Play size={11} aria-hidden fill="currentColor" />{label}</button>
+    return <button type="button" className={cx('tl-start', compact && 'is-compact', className)} onClick={(e) => { e.stopPropagation(); onStart() }} aria-label={t('todoLaunch.startAria')}><Play size={11} aria-hidden fill="currentColor" />{label}</button>
   }
   const agent = agents.find((a) => a.id === session.agentId)
   const attn = state === 'waiting_user' || state === 'review' || state === 'blocked' || state === 'failed'
   const queued = session.state === 'queued' && (session.queued ?? 0) > 0
-  const body = <><Dot state={todoDot(state)} /><span className="tl-chip-label">{t(`todoLaunch.state.${state}`)}{agent ? ` · ${agent.name}` : ''}</span>{onOpenSession && <MessageSquare size={11} aria-hidden />}</>
-  const cls = cx('tl-chip', attn && 'tl-chip-attn', !onOpenSession && 'tl-chip-static', queued && 'tl-chip-queued', className)
+  const labelText = `${t(`todoLaunch.state.${state}`)}${agent ? ` · ${agent.name}` : ''}`
+  const body = <><Dot state={todoDot(state)} /><span className="tl-chip-label">{labelText}</span></>
+  const cls = cx('tl-chip', attn && 'tl-chip-attn', !onOpenSession && 'tl-chip-static', queued && 'tl-chip-queued', compact && 'is-compact', className)
   return onOpenSession
-    ? <button type="button" className={cls} onClick={(e) => { e.stopPropagation(); onOpenSession(session.id) }} aria-label={`${t('todoLaunch.openSession')}: ${session.title}`}>{body}</button>
-    : <span className={cls}>{body}</span>
+    ? <button type="button" className={cls} onClick={(e) => { e.stopPropagation(); onOpenSession(session.id) }} aria-label={`${t('todoLaunch.openSession')}: ${session.title}`} title={labelText}>{body}</button>
+    : <span className={cls} title={labelText}>{body}</span>
 }

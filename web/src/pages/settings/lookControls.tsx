@@ -181,8 +181,8 @@ export function SidebarStylePicker({
 }) {
   const t = useT()
   const items: { value: SidebarStyle; titleKey: string; descKey: string }[] = [
-    { value: 'cards', titleKey: 'settings.look.sidebarStyle.cards', descKey: 'settings.look.sidebarStyle.cards.desc' },
     { value: 'rail', titleKey: 'settings.look.sidebarStyle.rail', descKey: 'settings.look.sidebarStyle.rail.desc' },
+    { value: 'cards', titleKey: 'settings.look.sidebarStyle.cards', descKey: 'settings.look.sidebarStyle.cards.desc' },
   ]
   return (
     <div className="look-sidebar-styles" role="radiogroup" aria-label={label}>

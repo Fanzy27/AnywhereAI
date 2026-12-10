@@ -7,7 +7,7 @@
  */
 import './inbox.css'
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { AlertCircle, CalendarClock, Check, CheckCircle2, CheckSquare, Clock, Copy, ExternalLink, FileText, HelpCircle, Keyboard, Loader2, Lock, Maximize2, MessageCircle, Minimize2, MoreHorizontal, PanelRight, Pencil, RotateCcw, Scale, Search, Terminal, TextCursorInput, Trash2, Zap } from 'lucide-react'
+import { CalendarClock, Check, ChevronDown, Clock, Copy, ExternalLink, FileText, Keyboard, Loader2, Maximize2, MessageCircle, Minimize2, MoreHorizontal, PanelRight, Pencil, RotateCcw, Search, Trash2 } from 'lucide-react'
 import { copyText } from '../../lib/clipboard'
 import { Inbox as InboxIcon, RefreshCw, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
@@ -28,7 +28,7 @@ import { WindowBarContent } from '../../shell/WindowBar'
 import { docSync } from '../../features/live/docSync'
 import { inboxItemKey, useInboxAnswers, useLiveInbox, type InboxPending } from '../../lib/api/inbox'
 import {
-  batchDecideCandidates, candidateCardsOf, decideCandidate, decideProposal, docPatchPayloadOf, errorCodeOf, extractionPendingCount, failedTaskCandidatesOf, isAcceptanceActiveForUser, isAcceptanceStaleNoReply, isAcceptanceWaitingAgent, listProposals, shortId, taskCandidatesOf, todoPayloadOf, useCompletedInbox, useExtractionInbox,
+  batchDecideCandidates, candidateCardsOf, decideCandidate, decideProposal, docPatchPayloadOf, errorCodeOf, extractionPendingCount, failedTaskCandidatesOf, isAcceptanceActiveForUser, isAcceptanceDrafting, isAcceptanceStaleNoReply, isAcceptanceWaitingAgent, listProposals, shortId, taskCandidatesOf, todoPayloadOf, useCompletedInbox, useExtractionInbox,
   type Acceptance, type AcceptanceDocLink, type AcceptanceFileLink, type AcceptanceImage, type Candidate, type CandidateBatchItemResult, type CompletedInboxItem, type Proposal, type SessionConfirmation,
 } from '../../lib/api/extraction'
 import { normalizeProjectDocPath } from '../../lib/api/projects'
@@ -41,13 +41,17 @@ import { computeMobileEligibleKeys, formatCompactSource, type MobileCardIcon, ty
 import { AcceptanceCard, AcceptanceMarkdown, CandidateCard, ExtractionSection, FailedTaskCandidateCard, ProposalLiveProvider, SessionConfirmCard, TaskProposalCard } from '../../features/extraction/ExtractionCards'
 import { CompletedInboxDetail, completedOutcomeMeta } from '../../features/extraction/CompletedInboxDetail'
 import { Inspector } from '../../features/inspector/Inspector'
+import { openDocQuickPreview } from '../../features/docs/docQuickPreview'
 import { OrcaFilePreviewPane } from '../../features/inspector/FilesTab'
 import { baseName, type PresentedFile } from '../../features/inspector/model'
 import { openFileKey, useInspector, type InspectorTab } from '../../features/inspector/useInspector'
 import { downloadAttachmentFile, downloadSessionFile, fetchDeviceImageBlobUrl } from '../../features/inspector/viewers/fileLoader'
 import { HtmlViewer } from '../../features/inspector/viewers/HtmlViewer'
 import { ImageViewer } from '../../features/inspector/viewers/ImageViewer'
-import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from '../../features/live/useLive'
+import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions, useLiveTasks } from '../../features/live/useLive'
+import { partitionAcceptanceDocs } from '../../features/extraction/acceptanceCollabModel'
+import { buildInboxInProgressSummary, computeDesktopTypeChips, groupSiblingAcceptanceEntries, type DesktopInboxTypeFilter, type DesktopInboxTypeGroup } from './inboxCollabModel'
+import { InboxInProgressBar, InboxInProgressPanel, InboxInProgressPill } from './InboxInProgressBar'
 import type { ApprovalNode, QuestionNode } from '../../lib/agentEvents'
 import { errText } from '../../features/live/errors'
 import { DecisionPanel, type DecisionHandlers, type DecisionItem } from '../../features/chat/decisionCards'
@@ -114,25 +118,21 @@ type CompletedEntry = {
   completed: CompletedInboxItem
 }
 
-function DesktopQueueIcon({ icon, tone, blocking }: { icon: MobileCardIcon; tone: MobileCardTone; blocking?: boolean }) {
-  const Icon =
-    icon === 'lock' ? Lock
-    : icon === 'scale' ? Scale
-    : icon === 'input' ? TextCursorInput
-    : icon === 'terminal' ? Terminal
-    : icon === 'help' ? HelpCircle
-    : icon === 'calendar' ? CalendarClock
-    : icon === 'checkCircle' ? CheckCircle2
-    : icon === 'zap' ? Zap
-    : icon === 'checkSq' ? CheckSquare
-    : icon === 'fileText' ? FileText
-    : AlertCircle
-  return (
-    <span className={cx('inbox-qrow-ic', `is-${tone}`)} aria-hidden>
-      <Icon size={13} strokeWidth={1.9} />
-      {blocking && <span className="inbox-qrow-ic-dot" />}
-    </span>
-  )
+function shortKindLabelOf(entry: LiveEntry, t: TFn): string {
+  if ('acceptance' in entry) {
+    if (entry.acceptance.cardKind === 'blocker') {
+      return t(`inbox.mobile.shortTag.blocker.${entry.acceptance.blockerKind ?? 'input'}`)
+    }
+    return t('inbox.mobile.shortTag.acceptance')
+  }
+  if ('item' in entry) return entry.kindLabel
+  if ('confirmation' in entry) return t('inbox.mobile.shortTag.confirm')
+  if ('calConflict' in entry) return t('inbox.mobile.shortTag.conflict')
+  if ('review' in entry) return t('inbox.mobile.shortTag.acceptance')
+  if ('proposal' in entry || 'dispatchNotice' in entry) return t('inbox.mobile.shortTag.proposal')
+  if (entry.candidate.kind === 'todo') return t('inbox.mobile.shortTag.todo')
+  if (entry.candidate.kind === 'doc_patch') return t('inbox.mobile.shortTag.doc_patch')
+  return t('inbox.mobile.shortTag.task')
 }
 
 const isDemoApproval = (i: InboxItem) => i.urgency === 'blocking' || i.kind === 'question' || i.kind === 'conflict'
@@ -312,7 +312,17 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const agents = useLiveAgents()
   const liveDevices = useLiveDevices()
   const liveSessions = useLiveSessions()
+  const liveTasks = useLiveTasks()
   const liveProjects = useLiveProjects({ status: 'active', includeStats: false })
+  const inProgressSummary = useMemo(
+    () => buildInboxInProgressSummary({
+      tasks: [...liveTasks.data, ...(ext.data.inProgressTasks ?? [])],
+      acceptances: ext.data.acceptances,
+      draftingAcceptances: ext.data.draftingAcceptances,
+      waitingHumanLease: ext.data.waitingHumanLease,
+    }),
+    [liveTasks.data, ext.data.inProgressTasks, ext.data.acceptances, ext.data.draftingAcceptances, ext.data.waitingHumanLease],
+  )
   const { startDrag: startInspectorDrag } = useInboxInspectorWidth()
   const [done, setDone] = useState<Set<string>>(() => new Set())
   const [reviews, setReviews] = useState<ReviewNotif[]>([])
@@ -320,9 +330,12 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const approvingCandidateIdsRef = useRef<Set<string>>(new Set())
   const [dispatchNotices, setDispatchNotices] = useState<{ id: string; title: string; code: string }[]>([])
   const [filter, setFilter] = useState<LiveFilter>('all')
-  const [subFilter, setSubFilter] = useState<'all' | 'acceptances' | 'proposals' | 'candidates'>('all')
+  const [subFilter, setSubFilter] = useState<DesktopInboxTypeFilter>('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [showSnoozed, setShowSnoozed] = useState(false)
+  const [viewMenuOpen, setViewMenuOpen] = useState(false)
+  const [inProgOpen, setInProgOpen] = useState(false)
+  const viewMenuRef = useRef<HTMLDivElement | null>(null)
   const hubScope = getHub()?.url ?? 'live'
   const [snoozedMap, setSnoozedMap] = useState<Record<string, SnoozeEntry>>(() => pruneExpiredSnoozes(loadSnoozedMap(hubScope)).active)
   const [deferredProposals, setDeferredProposals] = useState<Proposal[]>([])
@@ -451,7 +464,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
         item,
       })
     }
-    for (const a of ext.data.acceptances.filter((x) => x.cardKind === 'blocker')) {
+    for (const a of ext.data.acceptances.filter((x) => x.cardKind === 'blocker' && !isAcceptanceDrafting(x))) {
       const proj = a.projectId ? liveProjects.data.find((x) => x.id === a.projectId) : undefined
       const lastRep = a.replies && a.replies.length > 0 ? a.replies[a.replies.length - 1] : undefined
       const waitingAgent = isAcceptanceWaitingAgent(a)
@@ -520,7 +533,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
         calConflict: cc,
       })
     }
-    for (const a of ext.data.acceptances.filter((x) => x.cardKind !== 'blocker')) {
+    for (const a of ext.data.acceptances.filter((x) => x.cardKind !== 'blocker' && !isAcceptanceDrafting(x))) {
       const proj = a.projectId ? liveProjects.data.find((x) => x.id === a.projectId) : undefined
       const lastRep = a.replies && a.replies.length > 0 ? a.replies[a.replies.length - 1] : undefined
       const waitingAgent = isAcceptanceWaitingAgent(a)
@@ -804,6 +817,45 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
       return true
     })
   }, [visibleAllEntries, filter, subFilter, searchQuery, showSnoozed])
+  const filteredCompletedEntries = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    if (!q) return completedEntries
+    return completedEntries.filter((e) => {
+      const hay = `${e.title} ${e.subtitle} ${e.kindLabel} ${e.outcomeLabel} ${e.meta}`.toLowerCase()
+      return hay.includes(q)
+    })
+  }, [completedEntries, searchQuery])
+  useEffect(() => {
+    if (subFilter === 'all') return
+    if (!visibleAllEntries.some((e) => e.group === subFilter)) {
+      setSubFilter('all')
+    }
+  }, [visibleAllEntries, subFilter])
+  useEffect(() => {
+    if (!viewMenuOpen) return
+    const onPointerDown = (e: PointerEvent) => {
+      if (viewMenuRef.current && !viewMenuRef.current.contains(e.target as Node)) {
+        setViewMenuOpen(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isImeComposingEvent(e)) {
+        e.preventDefault()
+        setViewMenuOpen(false)
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [viewMenuOpen])
+  useEffect(() => {
+    if (inProgOpen && inProgressSummary.items.length === 0) {
+      setInProgOpen(false)
+    }
+  }, [inProgOpen, inProgressSummary.items.length])
   const activeEntry = useMemo(
     () => (phone
       ? (mobileOpenKey ? allEntries.find((e) => e.key === mobileOpenKey) ?? null : null)
@@ -816,9 +868,9 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     () => (phone
       ? (mobileOpenKey ? completedEntries.find((e) => e.key === mobileOpenKey) ?? null : null)
       : isCompletedFilter
-        ? (completedEntries.find((e) => e.key === selectedKey) ?? completedEntries[0] ?? null)
+        ? (filteredCompletedEntries.find((e) => e.key === selectedKey) ?? filteredCompletedEntries[0] ?? null)
         : null),
-    [phone, mobileOpenKey, completedEntries, isCompletedFilter, selectedKey],
+    [phone, mobileOpenKey, completedEntries, filteredCompletedEntries, isCompletedFilter, selectedKey],
   )
 
   const activelyViewing = useDocActiveViewing(onActive, phone)
@@ -1316,7 +1368,9 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     if (!resolved) return
     appliedParamRef.current = param
     if (resolved.filter === 'completed') {
+      setShowSnoozed(false)
       setFilter('completed')
+      setSubFilter('all')
       setMobileFilter('completed')
       if (resolved.key) {
         setSelectedKey(resolved.key)
@@ -1336,7 +1390,9 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
       return
     }
     const nextDesktopFilter = liveFilterForGroup(resolved.filter)
+    setShowSnoozed(false)
     setFilter((f) => (f === 'all' || f === nextDesktopFilter ? f : 'all'))
+    setSubFilter((sf) => (sf === 'all' || sf === resolved.filter ? sf : 'all'))
     setMobileFilter((f) => (f === 'all' || f === resolved.filter ? f : 'all'))
     if (resolved.key) {
       setSelectedKey(resolved.key)
@@ -1356,13 +1412,18 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   // Unified rapid keyboard navigation on desktop & tablet live triage
   useEffect(() => {
     if (!kbd || !onActive) return
-    const navList: readonly { key: string }[] = isCompletedFilter ? completedEntries : filteredEntries
+    const navList: readonly { key: string }[] = isCompletedFilter ? filteredCompletedEntries : filteredEntries
     const on = (e: KeyboardEvent) => {
       if (shouldIgnoreInboxKeyEvent(e)) return
       const el = e.target as HTMLElement | null
       if (e.key === '?' || (e.shiftKey && e.key === '/')) {
         e.preventDefault()
         setShowKeys((v) => !v)
+        return
+      }
+      if (e.key === 'Escape' && inProgOpen) {
+        e.preventDefault()
+        setInProgOpen(false)
         return
       }
       if (e.key === 'Escape' && showKeys) {
@@ -1448,7 +1509,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     document.addEventListener('keydown', on)
     return () => document.removeEventListener('keydown', on)
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [kbd, desktop, onActive, showKeys, showSnoozed, isCompletedFilter, completedEntries, filteredEntries, activeCompletedEntry, activeEntry, selectedBatchKeys.size, batchMode, batchBusy, snoozeLiveEntry])
+  }, [kbd, desktop, onActive, showKeys, inProgOpen, showSnoozed, isCompletedFilter, filteredCompletedEntries, filteredEntries, activeCompletedEntry, activeEntry, selectedBatchKeys.size, batchMode, batchBusy, snoozeLiveEntry])
 
   const card = (item: InboxPending) => {
     const base = dockUi(t, answers.stateOf(item), () => { void answers.recheck(item) })
@@ -1476,6 +1537,20 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   /** Map real `allEntries` to compact mobile card models (zero invented backend fields; NO body summary line on Scheme B). */
   const mobileCards = useMemo<MobileInboxCardItem[]>(() => {
     if (!phone) return []
+    const siblingByParentId = new Map<string, { parentTitle: string; readyCount: number; totalCount: number }>()
+    for (const node of groupSiblingAcceptanceEntries(allEntries, liveTasks.data, ext.data.acceptances)) {
+      if (node.kind === 'sibling_group') {
+        siblingByParentId.set(node.parentTaskId, {
+          parentTitle: node.parentTitle,
+          readyCount: node.readyCount,
+          totalCount: node.totalCount,
+        })
+      }
+    }
+    const taskParentById = new Map<string, string>()
+    for (const tk of liveTasks.data) {
+      if (tk.parentTaskId) taskParentById.set(tk.id, tk.parentTaskId)
+    }
     const out: MobileInboxCardItem[] = []
     for (const entry of allEntries) {
       if ('item' in entry) {
@@ -1551,9 +1626,22 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
             staleNoReply,
           })
         } else {
-          const htmlDocsCount = (a.docs ?? []).filter((d) => isHtmlDocPath(d.path)).length
-          const filesCount = (a.files?.length ?? 0) + htmlDocsCount + (a.images?.length ?? 0)
+          const partDocs = partitionAcceptanceDocs(a.docs, {
+            projectDocPath: a.projectDocPath ?? proj?.docPath ?? undefined,
+            projectSlug: a.projectSlug ?? proj?.slug,
+            projectName: projName,
+          })
+          const filesCount = (a.files?.length ?? 0) + partDocs.htmlDocs.length + partDocs.deliverableMarkdownDocs.length + (a.images?.length ?? 0)
           const todosCount = a.todos?.length ?? 0
+          const parentTaskId = a.parentTaskId ?? (a.taskId ? taskParentById.get(a.taskId) : undefined)
+          const siblingGroup = parentTaskId ? siblingByParentId.get(parentTaskId) : undefined
+          const siblingBadge = siblingGroup
+            ? t('inbox.siblingGroup.header', {
+                title: siblingGroup.parentTitle,
+                ready: siblingGroup.readyCount,
+                total: siblingGroup.totalCount,
+              })
+            : undefined
           const microParts = [
             filesCount > 0 ? t('inbox.mobile.filesShort', { n: filesCount }) : '',
             todosCount > 0 ? t('inbox.mobile.todosShort', { n: todosCount }) : '',
@@ -1581,6 +1669,8 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
             hasNewAgentReply,
             waitingAgent,
             staleNoReply,
+            ...(parentTaskId ? { parentTaskId } : {}),
+            ...(siblingBadge ? { siblingBadge } : {}),
           })
         }
       } else if ('confirmation' in entry) {
@@ -1837,9 +1927,10 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     <CompletedInboxDetail
       key={entry.key}
       item={entry.completed}
+      onChanged={refreshExtAndCompleted}
       onOpenProject={(pid) => go('chat', `project:${pid}`)}
       onOpenSession={(sid) => go('chat', sid)}
-      onOpenDoc={(path) => go('docs', path)}
+      onOpenDoc={(path) => openDocQuickPreview({ path })}
       onPreviewDoc={handlePreviewAcceptanceDoc}
       onOpenFile={handleOpenAcceptanceFile}
       onOpenLink={hasBrowserSidebar ? inspector.openUrl : undefined}
@@ -1865,7 +1956,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
             <AcceptanceMarkdown
               text={entry.review.body}
               muted
-              onOpenDoc={(path) => go('docs', path)}
+              onOpenDoc={(path) => openDocQuickPreview({ path })}
               onPreviewDoc={handlePreviewAcceptanceDoc}
               onOpenLink={hasBrowserSidebar ? inspector.openUrl : undefined}
             />
@@ -1885,7 +1976,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
             key={entry.candidate.id}
             candidate={entry.candidate}
             onChanged={ext.refresh}
-            onOpenDoc={(path) => go('docs', path)}
+            onOpenDoc={(path) => openDocQuickPreview({ path })}
             onSnooze={() => snoozeLiveEntry(entry, '1h')}
             emphasized
             selection={isBatchEligibleLive(entry) ? {
@@ -1918,7 +2009,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
         onChanged={refreshExtAndCompleted}
         onOpenProject={(pid) => go('chat', `project:${pid}`)}
         onOpenSession={(sid) => go('chat', sid)}
-        onOpenDoc={(path) => go('docs', path)}
+        onOpenDoc={(path) => openDocQuickPreview({ path })}
         onPreviewDoc={handlePreviewAcceptanceDoc}
         onOpenFile={handleOpenAcceptanceFile}
         onOpenLink={hasBrowserSidebar ? inspector.openUrl : undefined}
@@ -2201,32 +2292,49 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   }, [allEntries])
 
   /* Desktop 2-column Rapid Triage Split-Pane */
-  if (desktop && !loadingNow && (!emptyNow || completedEntries.length > 0 || isCompletedFilter || showSnoozed || Object.keys(snoozedMap).length > 0)) {
-    const activeAcceptances = ext.data.acceptances.filter((a) => isAcceptanceActiveForUser(a))
-    const blockerCount = activeAcceptances.filter((a) => a.cardKind === 'blocker').length
-    const regularAcceptanceCount = activeAcceptances.length - blockerCount
+  if (desktop && !loadingNow && (!emptyNow || completedEntries.length > 0 || isCompletedFilter || showSnoozed || Object.keys(snoozedMap).length > 0 || inProgressSummary.items.length > 0)) {
+    const visibleActiveEntries = visibleAllEntries.filter((e) => !('acceptance' in e && e.waitingAgent))
     const activeFilteredEntries = filteredEntries.filter((e) => !('acceptance' in e && e.waitingAgent))
     const waitingFilteredEntries = filteredEntries.filter((e) => 'acceptance' in e && e.waitingAgent)
-    const activeAllCount = allEntries.filter((e) => !('acceptance' in e && e.waitingAgent)).length
-    const approveCount = items.length + blockerCount + confirmations.length + calendarConflicts.length
-    const acceptCount = regularAcceptanceCount + activeReviews.length + ext.data.proposals.length + lingering.length + candidates.length + failedTaskCandidates.length
-    const filterTabs: { id: LiveFilter; label: string; count: number }[] = [
-      { id: 'all', label: t('inbox.live.filter.all'), count: activeAllCount },
-      { id: 'approve', label: t('inbox.live.filter.approve'), count: approveCount },
-      { id: 'accept', label: t('inbox.live.filter.accept'), count: acceptCount },
-      { id: 'completed', label: t('inbox.live.filter.completed'), count: completedEntries.length },
+    const activeDisplayNodes = groupSiblingAcceptanceEntries(activeFilteredEntries, liveTasks.data, ext.data.acceptances)
+    const activeAllCount = visibleActiveEntries.length
+    const typeCounts: Record<DesktopInboxTypeGroup, number> = {
+      decisions: visibleActiveEntries.filter((e) => e.group === 'decisions').length,
+      acceptances: visibleActiveEntries.filter((e) => e.group === 'acceptances').length,
+      proposals: visibleActiveEntries.filter((e) => e.group === 'proposals').length,
+      candidates: visibleActiveEntries.filter((e) => e.group === 'candidates').length,
+    }
+    const typeChips = computeDesktopTypeChips(typeCounts, subFilter)
+    const snoozedSorted = Object.values(snoozedMap).sort((a, b) => a.wakeAt - b.wakeAt)
+    const snoozedTotalCount = snoozedSorted.length + deferredProposals.length
+    const searchLower = searchQuery.trim().toLowerCase()
+    const filteredSnoozed = searchLower
+      ? snoozedSorted.filter((sn) => `${sn.title} ${sn.kindLabel ?? ''}`.toLowerCase().includes(searchLower))
+      : snoozedSorted
+    const filteredDeferred = searchLower
+      ? deferredProposals.filter((p) => p.title.toLowerCase().includes(searchLower))
+      : deferredProposals
+    const desktopView: 'active' | 'snoozed' | 'completed' = showSnoozed ? 'snoozed' : isCompletedFilter ? 'completed' : 'active'
+    const viewOptions: { id: 'active' | 'snoozed' | 'completed'; label: string; sub: string; count: number }[] = [
+      { id: 'active', label: t('inbox.live.title'), sub: t('inbox.view.activeSub'), count: activeAllCount },
+      { id: 'snoozed', label: t('inbox.snooze.tab'), sub: t('inbox.view.snoozedSub'), count: snoozedTotalCount },
+      { id: 'completed', label: t('inbox.live.filter.completed'), sub: t('inbox.view.completedSub'), count: completedEntries.length },
     ]
-    const batchActive = !isCompletedFilter && (batchMode || selectedBatchKeys.size > 0)
+    const currentViewOption = viewOptions.find((o) => o.id === desktopView) ?? viewOptions[0]
+    const batchActive = !isCompletedFilter && !showSnoozed && (batchMode || selectedBatchKeys.size > 0)
     const renderDesktopQueueRow = (entry: LiveEntry) => {
       const selected = activeEntry?.key === entry.key
       const eligible = isBatchEligibleLive(entry)
       const checked = eligible && selectedBatchKeys.has(entry.key)
       const isWaiting = 'acceptance' in entry && entry.waitingAgent === true
       const isStale = 'acceptance' in entry && entry.staleNoReply === true
+      const isBlocking = entry.blocking && !isWaiting
+      const shortKind = shortKindLabelOf(entry, t)
+      const showSource = Boolean(entry.subtitle && entry.subtitle !== entry.kindLabel && entry.subtitle !== shortKind)
       return (
         <div
           key={entry.key}
-          className={cx('inbox-qrow-wrap', selected && 'is-sel', checked && 'is-checked', isWaiting && 'is-waiting')}
+          className={cx('inbox-qrow-wrap', selected && 'is-sel', checked && 'is-checked', isBlocking && 'is-blocking', isWaiting && 'is-waiting')}
           data-turn-state={isWaiting ? 'waiting_agent' : isStale ? 'stale_no_reply' : 'needs_user'}
           onContextMenu={(e) => {
             e.preventDefault()
@@ -2254,21 +2362,24 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
             </span>
           )}
           <button id={`live-inbox-${entry.key}`} type="button" role="option" aria-selected={selected}
-            className={cx('inbox-qrow', selected && 'is-sel', isWaiting && 'is-waiting')}
+            className={cx('inbox-qrow', selected && 'is-sel', isBlocking && 'is-blocking', isWaiting && 'is-waiting')}
             onClick={() => setSelectedKey(entry.key)}>
-            <DesktopQueueIcon icon={entry.icon} tone={entry.tone} blocking={entry.blocking && !isWaiting} />
-            <div className="inbox-qrow-body">
-              <div className="inbox-qrow-title clamp-2">{entry.title}</div>
-              <div className="inbox-qrow-sub">
-                <span className="inbox-qrow-type-tag">{entry.kindLabel}</span>
-                {entry.subtitle && entry.subtitle !== entry.kindLabel && (
-                  <span className="inbox-qrow-kind">{entry.subtitle}</span>
+            <div className="inbox-qrow-eyebrow">
+              <span className="inbox-qrow-eyebrow-l">
+                <span className={cx('inbox-qrow-dot-s', `is-${entry.tone}`)} aria-hidden />
+                <span className={cx('inbox-qrow-type', isBlocking && 'is-blocking')}>{shortKind}</span>
+                {showSource && (
+                  <>
+                    <span className="inbox-qrow-sep" aria-hidden>·</span>
+                    <span className="inbox-qrow-source">{entry.subtitle}</span>
+                  </>
                 )}
                 {isWaiting && <span className="inbox-qrow-wait-pill">{t('inbox.extract.acceptance.waitingAgentTag')}</span>}
                 {isStale && <span className="inbox-qrow-stale-pill">{t('inbox.extract.acceptance.staleBadge')}</span>}
-                {entry.time && <span className="inbox-qrow-time">{entry.time}</span>}
-              </div>
+              </span>
+              {entry.time && <span className="inbox-qrow-time">{entry.time}</span>}
             </div>
+            <div className="inbox-qrow-title clamp-2">{entry.title}</div>
           </button>
           <button
             type="button"
@@ -2318,17 +2429,18 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
             className={cx('inbox-qrow', selected && 'is-sel')}
             onClick={() => setSelectedKey(entry.key)}
           >
-            <DesktopQueueIcon icon={entry.icon} tone={entry.tone} />
-            <div className="inbox-qrow-body">
-              <div className="inbox-qrow-title clamp-2">{entry.title}</div>
-              <div className="inbox-qrow-sub">
-                <span className="inbox-qrow-kind">{entry.subtitle || entry.kindLabel}</span>
+            <div className="inbox-qrow-eyebrow">
+              <span className="inbox-qrow-eyebrow-l">
                 <span className={cx('inbox-qrow-outcome', entry.outcomeTone === 'ok' ? 'is-ok' : entry.outcomeTone === 'rej' ? 'is-rej' : 'is-muted')}>
                   {entry.outcomeLabel}
                 </span>
-                {entry.time && <span className="inbox-qrow-time">{entry.time}</span>}
-              </div>
+                {(entry.subtitle || entry.kindLabel) && (
+                  <span className="inbox-qrow-source">{entry.subtitle || entry.kindLabel}</span>
+                )}
+              </span>
+              {entry.time && <span className="inbox-qrow-time">{entry.time}</span>}
             </div>
+            <div className="inbox-qrow-title clamp-2">{entry.title}</div>
           </button>
           <button
             type="button"
@@ -2356,87 +2468,146 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
       <div className="page-full inbox-split">
         <aside className="inbox-rail" aria-label={t('inbox.live.title')}>
           <div className="inbox-rail-head">
-            <div className="row between gap-2">
-              <div className="row gap-2" style={{ alignItems: 'baseline' }}>
-                <h2 className="inbox-rail-title">{t('inbox.live.title')}</h2>
-                <span className="inbox-count" data-testid="desktop-inbox-active-count">{total}</span>
+            <div className="inbox-rail-top">
+              <div className="inbox-view-switcher" ref={viewMenuRef}>
+                <button
+                  type="button"
+                  className={cx('inbox-view-trigger', viewMenuOpen && 'is-open')}
+                  aria-haspopup="menu"
+                  aria-expanded={viewMenuOpen}
+                  aria-label={t('inbox.view.switcher')}
+                  data-testid="inbox-view-trigger"
+                  onClick={() => { setViewMenuOpen((v) => !v); setInProgOpen(false) }}
+                >
+                  <h2 className="inbox-rail-title">{currentViewOption.label}</h2>
+                  <span
+                    className="inbox-count"
+                    data-testid={desktopView === 'active' ? 'desktop-inbox-active-count' : undefined}
+                  >
+                    {currentViewOption.count}
+                  </span>
+                  <ChevronDown size={13} className={cx('inbox-view-chev', viewMenuOpen && 'is-open')} aria-hidden />
+                </button>
+                {viewMenuOpen && (
+                  <div className="inbox-view-menu" role="menu" aria-label={t('inbox.view.switcher')} data-testid="inbox-view-menu">
+                    {viewOptions.map((opt) => {
+                      const active = desktopView === opt.id
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={active}
+                          data-testid={`inbox-view-opt-${opt.id}`}
+                          className={cx('inbox-view-opt', active && 'is-active')}
+                          onClick={() => {
+                            setViewMenuOpen(false)
+                            setInProgOpen(false)
+                            if (opt.id === 'active') {
+                              setShowSnoozed(false)
+                              setFilter('all')
+                              setSubFilter('all')
+                            } else if (opt.id === 'snoozed') {
+                              setShowSnoozed(true)
+                              setBatchMode(false)
+                              setSelectedBatchKeys(new Set())
+                            } else {
+                              setShowSnoozed(false)
+                              setFilter('completed')
+                              setSubFilter('all')
+                              setBatchMode(false)
+                              setSelectedBatchKeys(new Set())
+                            }
+                          }}
+                        >
+                          <span className="inbox-view-opt-body">
+                            <span className="inbox-view-opt-label">{opt.label}</span>
+                            <span className="inbox-view-opt-sub">{opt.sub}</span>
+                          </span>
+                          <span className="inbox-view-opt-n">{opt.count}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
               </div>
               <div className="inbox-rail-head-acts">
-                {!isCompletedFilter && eligibleLiveKeys.length > 0 && (
-                  <button
-                    type="button"
-                    className={cx('inbox-batch-toggle', batchActive && 'is-on')}
-                    onClick={toggleDesktopBatchMode}
-                  >
-                    {batchActive ? t('inbox.batch.done') : t('inbox.batch.toggle')}
-                  </button>
+                {desktopView === 'active' && (
+                  <InboxInProgressPill
+                    summary={inProgressSummary}
+                    expanded={inProgOpen}
+                    onToggle={() => { setInProgOpen((v) => !v); setViewMenuOpen(false) }}
+                  />
                 )}
                 <IconButton icon={RefreshCw} label={t('inbox.live.refresh')} onClick={() => void refreshAll()} disabled={inbox.loading || ext.loading || calSync.loading || completed.loading} />
               </div>
             </div>
-            <div className="inbox-rail-tabs" role="tablist" aria-label={t('inbox.filter.label')}>
-              {filterTabs.map((tab) => (
-                <button key={tab.id} type="button" role="tab" aria-selected={!showSnoozed && filter === tab.id}
-                  data-testid={`inbox-tab-${tab.id}`}
-                  className={cx('inbox-tab', !showSnoozed && filter === tab.id && 'is-active')}
-                  onClick={() => {
-                    setShowSnoozed(false)
-                    setFilter(tab.id)
-                    setSubFilter('all')
-                    if (tab.id === 'completed') { setBatchMode(false); setSelectedBatchKeys(new Set()) }
-                  }}>
-                  <span>{tab.label}</span>
-                  {tab.count > 0 && <span className="inbox-tab-n">{tab.count}</span>}
+
+            {desktopView === 'active' && inProgOpen && (
+              <InboxInProgressPanel
+                summary={inProgressSummary}
+                onOpenSession={(sid) => go('chat', sid)}
+                onSelectAcceptance={(accId) => {
+                  setFilter('all')
+                  setShowSnoozed(false)
+                  setSubFilter('all')
+                  setSelectedKey(`acc:${accId}`)
+                  setInProgOpen(false)
+                }}
+                onOpenToday={() => go('today')}
+                onClose={() => setInProgOpen(false)}
+              />
+            )}
+
+            <div className="inbox-search-wrap">
+              <Search size={12.5} aria-hidden />
+              <input
+                type="search"
+                className="inbox-search-in"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={t('inbox.search.ph')}
+                aria-label={t('inbox.search.ph')}
+                data-testid="inbox-search"
+              />
+              {searchQuery && (
+                <button type="button" className="inbox-search-clr" onClick={() => setSearchQuery('')} aria-label={t('inbox.search.clear')}>
+                  <X size={11} aria-hidden />
                 </button>
-              ))}
+              )}
             </div>
-            <div className="inbox-rail-tools">
-              <div className="inbox-search-wrap">
-                <Search size={12} aria-hidden />
-                <input
-                  type="search"
-                  className="inbox-search-in"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder={t('inbox.search.ph')}
-                  aria-label={t('inbox.search.ph')}
-                  data-testid="inbox-search"
-                />
-                {searchQuery && (
-                  <button type="button" className="inbox-search-clr" onClick={() => setSearchQuery('')} aria-label={t('inbox.search.clear')}>
-                    <X size={11} aria-hidden />
-                  </button>
-                )}
-              </div>
-              <button
-                type="button"
-                className={cx('inbox-snooze-pill', showSnoozed && 'is-active')}
-                aria-pressed={showSnoozed}
-                onClick={() => setShowSnoozed((v) => !v)}
-                data-testid="inbox-snoozed-toggle"
-              >
-                <Clock size={12} aria-hidden />
-                <span>{t('inbox.snooze.tab')}</span>
-                {(Object.keys(snoozedMap).length + deferredProposals.length) > 0 && (
-                  <span className="inbox-tab-n">{Object.keys(snoozedMap).length + deferredProposals.length}</span>
-                )}
-              </button>
-            </div>
-            {!showSnoozed && (filter === 'all' || filter === 'accept') && (
-              <div className="inbox-subfilters" role="group" aria-label={t('inbox.filter.label')}>
-                {(['all', 'acceptances', 'proposals', 'candidates'] as const).map((sf) => (
-                  <button
-                    key={sf}
-                    type="button"
-                    className={cx('inbox-subpill', subFilter === sf && 'is-active')}
-                    aria-pressed={subFilter === sf}
-                    onClick={() => setSubFilter(sf)}
-                  >
-                    {sf === 'all' ? t('inbox.subfilter.all') : t(`inbox.live.filter.${sf}`)}
-                  </button>
-                ))}
+
+            {desktopView === 'active' && typeChips.visible && (
+              <div className="inbox-type-chips" role="group" aria-label={t('inbox.filter.label')} data-testid="inbox-type-chips">
+                <button
+                  type="button"
+                  data-testid="inbox-chip-all"
+                  className={cx('inbox-chip', subFilter === 'all' && filter === 'all' && 'is-active')}
+                  aria-pressed={subFilter === 'all' && filter === 'all'}
+                  onClick={() => { setFilter('all'); setSubFilter('all') }}
+                >
+                  <span>{t('inbox.live.filter.all')}</span>
+                  <span className="inbox-chip-n">{activeAllCount}</span>
+                </button>
+                {typeChips.chips.map((chip) => {
+                  const active = subFilter === chip.id
+                  return (
+                    <button
+                      key={chip.id}
+                      type="button"
+                      data-testid={`inbox-chip-${chip.id}`}
+                      className={cx('inbox-chip', active && 'is-active')}
+                      aria-pressed={active}
+                      onClick={() => { setFilter('all'); setSubFilter(chip.id) }}
+                    >
+                      <span>{t(`inbox.live.filter.${chip.id}`)}</span>
+                      <span className="inbox-chip-n">{chip.count}</span>
+                    </button>
+                  )
+                })}
               </div>
             )}
+
             {batchActive && eligibleLiveKeys.length > 0 && (
               <div className="inbox-batch-head">
                 <span className="inbox-batch-head-count">{t('inbox.batch.selectedCount', { n: selectedBatchKeys.size })}</span>
@@ -2473,37 +2644,43 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
 
           <div className="inbox-rail-list" role="listbox" aria-label={showSnoozed ? t('inbox.snooze.tab') : isCompletedFilter ? t('inbox.live.filter.completed') : t('inbox.listLabel')}>
             {showSnoozed ? (
-              Object.keys(snoozedMap).length === 0 && deferredProposals.length === 0 ? (
-                <p className="inbox-rail-empty">{t('inbox.snooze.empty')}</p>
+              filteredSnoozed.length === 0 && filteredDeferred.length === 0 ? (
+                <p className="inbox-rail-empty">{searchLower ? t('inbox.live.emptyFilter') : t('inbox.snooze.empty')}</p>
               ) : (
                 <div className="stack gap-2" style={{ padding: '4px 0' }}>
-                  {Object.values(snoozedMap).sort((a, b) => a.wakeAt - b.wakeAt).map((sn) => (
+                  {filteredSnoozed.map((sn) => (
                     <div key={sn.key} className="inbox-snooze-row" data-testid={`snoozed-row-${sn.key}`}>
                       <div className="inbox-snooze-row-body">
-                        <div className="inbox-qrow-title clamp-2">{sn.title}</div>
-                        <div className="inbox-qrow-sub">
-                          {sn.kindLabel && <span className="inbox-qrow-type-tag">{sn.kindLabel}</span>}
+                        <div className="inbox-qrow-eyebrow">
+                          <span className="inbox-qrow-eyebrow-l">
+                            <span className="inbox-qrow-dot-s is-muted" aria-hidden />
+                            {sn.kindLabel && <span className="inbox-qrow-type">{sn.kindLabel}</span>}
+                          </span>
                           <span className="inbox-qrow-time">{formatSnoozeWakeLabel(sn.wakeAt, lang)}</span>
                         </div>
+                        <div className="inbox-qrow-title clamp-2">{sn.title}</div>
                       </div>
                       <Button size="sm" variant="ghost" onClick={() => unsnoozeLiveKey(sn.key)}>
                         {t('inbox.snooze.unsnooze')}
                       </Button>
                     </div>
                   ))}
-                  {deferredProposals.length > 0 && (
+                  {filteredDeferred.length > 0 && (
                     <div className="inbox-qgroup">
                       <div className="inbox-qgroup-h">
                         <span>{t('inbox.snooze.deferred')}</span>
-                        <span className="inbox-count">{deferredProposals.length}</span>
+                        <span className="inbox-count">{filteredDeferred.length}</span>
                       </div>
-                      {deferredProposals.map((p) => (
+                      {filteredDeferred.map((p) => (
                         <div key={p.id} className="inbox-snooze-row">
                           <div className="inbox-snooze-row-body">
-                            <div className="inbox-qrow-title clamp-2">{p.title}</div>
-                            <div className="inbox-qrow-sub">
-                              <span className="inbox-qrow-type-tag">{t('inbox.extract.group.proposals')}</span>
+                            <div className="inbox-qrow-eyebrow">
+                              <span className="inbox-qrow-eyebrow-l">
+                                <span className="inbox-qrow-dot-s is-agent" aria-hidden />
+                                <span className="inbox-qrow-type">{t('inbox.mobile.shortTag.proposal')}</span>
+                              </span>
                             </div>
+                            <div className="inbox-qrow-title clamp-2">{p.title}</div>
                           </div>
                           <Button
                             size="sm"
@@ -2527,11 +2704,11 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
             ) : isCompletedFilter ? (
               completed.loading && completedEntries.length === 0 ? (
                 <p className="inbox-rail-empty">{t('inbox.live.loading')}</p>
-              ) : completedEntries.length === 0 ? (
-                <p className="inbox-rail-empty">{t('inbox.completed.emptyTitle')}</p>
+              ) : filteredCompletedEntries.length === 0 ? (
+                <p className="inbox-rail-empty">{searchLower ? t('inbox.live.emptyFilter') : t('inbox.completed.emptyTitle')}</p>
               ) : (
                 <>
-                  {completedEntries.map(renderDesktopCompletedRow)}
+                  {filteredCompletedEntries.map(renderDesktopCompletedRow)}
                   <p className="inbox-rail-done-hint" role="note">{t('inbox.completed.retentionHint')}</p>
                 </>
               )
@@ -2542,7 +2719,30 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                 {activeFilteredEntries.length === 0 && waitingFilteredEntries.length > 0 && (
                   <p className="inbox-rail-empty is-compact" role="status">{t('inbox.live.allWaitingHint')}</p>
                 )}
-                {activeFilteredEntries.map(renderDesktopQueueRow)}
+                {activeDisplayNodes.map((node) => (
+                  node.kind === 'single' ? (
+                    renderDesktopQueueRow(node.entry)
+                  ) : (
+                    <div
+                      key={`sib:${node.parentTaskId}`}
+                      className="inbox-sibling-group"
+                      data-testid={`inbox-sibling-group-${node.parentTaskId}`}
+                    >
+                      <div className="inbox-sibling-group-h">
+                        <span className="clamp-1">
+                          {t('inbox.siblingGroup.header', {
+                            title: node.parentTitle,
+                            ready: node.readyCount,
+                            total: node.totalCount,
+                          })}
+                        </span>
+                      </div>
+                      <div className="inbox-sibling-group-items">
+                        {node.entries.map(renderDesktopQueueRow)}
+                      </div>
+                    </div>
+                  )
+                ))}
                 {waitingFilteredEntries.length > 0 && (
                   <div className="inbox-qgroup is-waiting" data-testid="desktop-inbox-waiting-section">
                     <div className="inbox-qgroup-h">
@@ -2566,23 +2766,34 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                 <p className="inbox-rail-foot-sub">{t('inbox.extract.taskPending')}</p>
               </div>
             )}
-            <div className="inbox-kbd-wrap">
-              <button type="button" className={cx('inbox-kbd-toggle', showKeys && 'is-open')} aria-expanded={showKeys} onClick={() => setShowKeys(!showKeys)}>
-                <Keyboard size={13} aria-hidden />
-                <span>{t('inbox.kbd.short')}</span>
-              </button>
-              {showKeys && (
-                <div className="inbox-kbd-pop kbd-show" role="note" aria-label={t('inbox.kbd.label')}>
-                  <div className="inbox-kbd-row"><span>{t('inbox.kbd.move')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">J</Kbd><Kbd className="kbd-always">K</Kbd></span></div>
-                  <div className="inbox-kbd-row"><span>{t('inbox.kbd.select')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">X</Kbd></span></div>
-                  <div className="inbox-kbd-row"><span>{t('inbox.kbd.approve')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">A</Kbd></span></div>
-                  <div className="inbox-kbd-row"><span>{t('inbox.kbd.edit')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">E</Kbd></span></div>
-                  <div className="inbox-kbd-row"><span>{t('inbox.kbd.snooze')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">H</Kbd></span></div>
-                  <div className="inbox-kbd-row"><span>{t('inbox.kbd.reject')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">⌫</Kbd></span></div>
-                  <div className="inbox-kbd-row"><span>{t('inbox.kbd.expand')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">Enter</Kbd></span></div>
-                  <div className="inbox-kbd-row"><span>{t('inbox.kbd.help')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">?</Kbd></span></div>
-                  <div className="inbox-kbd-row"><span>{t('inbox.kbd.clear')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">Esc</Kbd></span></div>
-                </div>
+            <div className="inbox-rail-foot-bar">
+              <div className="inbox-kbd-wrap">
+                <button type="button" className={cx('inbox-kbd-toggle', showKeys && 'is-open')} aria-expanded={showKeys} onClick={() => setShowKeys(!showKeys)}>
+                  <Keyboard size={13} aria-hidden />
+                  <span>{t('inbox.kbd.short')}</span>
+                </button>
+                {showKeys && (
+                  <div className="inbox-kbd-pop kbd-show" role="note" aria-label={t('inbox.kbd.label')}>
+                    <div className="inbox-kbd-row"><span>{t('inbox.kbd.move')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">J</Kbd><Kbd className="kbd-always">K</Kbd></span></div>
+                    <div className="inbox-kbd-row"><span>{t('inbox.kbd.select')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">X</Kbd></span></div>
+                    <div className="inbox-kbd-row"><span>{t('inbox.kbd.approve')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">A</Kbd></span></div>
+                    <div className="inbox-kbd-row"><span>{t('inbox.kbd.edit')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">E</Kbd></span></div>
+                    <div className="inbox-kbd-row"><span>{t('inbox.kbd.snooze')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">H</Kbd></span></div>
+                    <div className="inbox-kbd-row"><span>{t('inbox.kbd.reject')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">⌫</Kbd></span></div>
+                    <div className="inbox-kbd-row"><span>{t('inbox.kbd.expand')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">Enter</Kbd></span></div>
+                    <div className="inbox-kbd-row"><span>{t('inbox.kbd.help')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">?</Kbd></span></div>
+                    <div className="inbox-kbd-row"><span>{t('inbox.kbd.clear')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">Esc</Kbd></span></div>
+                  </div>
+                )}
+              </div>
+              {desktopView === 'active' && eligibleLiveKeys.length > 0 && (
+                <button
+                  type="button"
+                  className={cx('inbox-batch-toggle', batchActive && 'is-on')}
+                  onClick={toggleDesktopBatchMode}
+                >
+                  {batchActive ? t('inbox.batch.done') : t('inbox.batch.toggle')}
+                </button>
               )}
             </div>
           </div>
@@ -2594,7 +2805,22 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
           inert={inspector.expanded}
           aria-label={(isCompletedFilter ? activeCompletedEntry?.title : activeEntry?.title) ?? t('inbox.live.title')}
         >
-          {!isCompletedFilter && selectedBatchKeys.size > 0 && (
+          {!isCompletedFilter && (
+        <InboxInProgressBar
+          summary={inProgressSummary}
+          onOpenSession={(sid) => go('chat', sid)}
+          onSelectAcceptance={(accId) => {
+            setFilter('all')
+            setShowSnoozed(false)
+            setSelectedKey(`acc:${accId}`)
+            if (typeof document !== 'undefined') {
+              document.getElementById(`live-inbox-acc:${accId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+            }
+          }}
+          onOpenToday={() => go('today')}
+        />
+      )}
+      {!isCompletedFilter && selectedBatchKeys.size > 0 && (
             <BatchBar
               count={selectedBatchKeys.size}
               busy={batchBusy}
@@ -2617,7 +2843,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                   action={<Button onClick={() => go('today')}>{t('inbox.done.cta')}</Button>} />
               ) : (
                 <EmptyState icon={InboxIcon} title={t('inbox.live.emptyFilter')} body={t('inbox.filterEmptyBody')}
-                  action={<Button onClick={() => setFilter('all')}>{t('inbox.showAll')}</Button>} />
+                  action={<Button onClick={() => { setShowSnoozed(false); setFilter('all'); setSubFilter('all'); setSearchQuery('') }}>{t('inbox.showAll')}</Button>} />
               )
             ) : 'item' in activeEntry ? (
               card(activeEntry.item)
@@ -2633,7 +2859,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                   <AcceptanceMarkdown
                     text={activeEntry.review.body}
                     muted
-                    onOpenDoc={(path) => go('docs', path)}
+                    onOpenDoc={(path) => openDocQuickPreview({ path })}
                     onPreviewDoc={handlePreviewAcceptanceDoc}
                     onOpenLink={hasBrowserSidebar ? inspector.openUrl : undefined}
                   />
@@ -2651,7 +2877,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                     key={activeEntry.candidate.id}
                     candidate={activeEntry.candidate}
                     onChanged={ext.refresh}
-                    onOpenDoc={(path) => go('docs', path)}
+                    onOpenDoc={(path) => openDocQuickPreview({ path })}
                     onSnooze={() => snoozeLiveEntry(activeEntry, '1h')}
                     emphasized
                     stickyDock
@@ -2680,7 +2906,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                 onChanged={refreshExtAndCompleted}
                 onOpenProject={(pid) => go('chat', `project:${pid}`)}
                 onOpenSession={(sid) => go('chat', sid)}
-                onOpenDoc={(path) => go('docs', path)}
+                onOpenDoc={(path) => openDocQuickPreview({ path })}
                 onPreviewDoc={handlePreviewAcceptanceDoc}
                 onOpenFile={handleOpenAcceptanceFile}
                 onOpenLink={hasBrowserSidebar ? inspector.openUrl : undefined}
@@ -2783,6 +3009,14 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
           loading={loadingNow}
           loadFailed={loadFailed}
           errorBanner={errorBanner}
+          topStrip={
+            <InboxInProgressBar
+              summary={inProgressSummary}
+              onOpenSession={(sid) => go('chat', sid)}
+              onSelectAcceptance={(accId) => handleMobileOpenKeyChange(`acc:${accId}`)}
+              onOpenToday={() => go('today')}
+            />
+          }
           emptyState={
             <EmptyState
               icon={InboxIcon}
@@ -2916,6 +3150,21 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
           </div>
         )}
       </div>
+      {!isCompletedFilter && (
+        <InboxInProgressBar
+          summary={inProgressSummary}
+          onOpenSession={(sid) => go('chat', sid)}
+          onSelectAcceptance={(accId) => {
+            setFilter('all')
+            setShowSnoozed(false)
+            setSelectedKey(`acc:${accId}`)
+            if (typeof document !== 'undefined') {
+              document.getElementById(`live-inbox-acc:${accId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+            }
+          }}
+          onOpenToday={() => go('today')}
+        />
+      )}
       {!isCompletedFilter && selectedBatchKeys.size > 0 && (
         <BatchBar
           count={selectedBatchKeys.size}
@@ -2957,7 +3206,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                       <AcceptanceMarkdown
                         text={n.body}
                         muted
-                        onOpenDoc={(path) => go('docs', path)}
+                        onOpenDoc={(path) => openDocQuickPreview({ path })}
                         onPreviewDoc={handlePreviewAcceptanceDoc}
                       />
                       <div className="row gap-2">
@@ -2990,7 +3239,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                   refresh={refreshExtAndSessions}
                   onOpenProject={(pid) => go('chat', `project:${pid}`)}
                   onOpenSession={(sid) => go('chat', sid)}
-                  onOpenDoc={(path) => go('docs', path)}
+                  onOpenDoc={(path) => openDocQuickPreview({ path })}
                   onPreviewDoc={handlePreviewAcceptanceDoc}
                   onOpenFile={handleOpenAcceptanceFile}
                   onPreviewImage={handlePreviewAcceptanceImage}
@@ -3070,6 +3319,8 @@ function DemoPage({ param, go }: PageProps) {
   const [showKeys, setShowKeys] = useState(false)
   const [demoSearch, setDemoSearch] = useState('')
   const [showDemoSnoozed, setShowDemoSnoozed] = useState(false)
+  const [demoViewMenuOpen, setDemoViewMenuOpen] = useState(false)
+  const demoViewMenuRef = useRef<HTMLDivElement | null>(null)
   const [demoSnoozedMap, setDemoSnoozedMap] = useState<Record<string, SnoozeEntry>>(() => pruneExpiredSnoozes(loadSnoozedMap('demo')).active)
   const [selectedDemoIds, setSelectedDemoIds] = useState<Set<string>>(() => new Set())
   const [demoBatchMode, setDemoBatchMode] = useState(false)
@@ -3078,6 +3329,27 @@ function DemoPage({ param, go }: PageProps) {
   useEffect(() => {
     saveSnoozedMap('demo', demoSnoozedMap)
   }, [demoSnoozedMap])
+
+  useEffect(() => {
+    if (!demoViewMenuOpen) return
+    const onPointerDown = (e: PointerEvent) => {
+      if (demoViewMenuRef.current && !demoViewMenuRef.current.contains(e.target as Node)) {
+        setDemoViewMenuOpen(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isImeComposingEvent(e)) {
+        e.preventDefault()
+        setDemoViewMenuOpen(false)
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [demoViewMenuOpen])
 
   const snoozeDemoItem = useCallback((it: InboxItem, preset: SnoozePreset) => {
     const wakeAt = computeSnoozeWakeAt(preset)
@@ -3518,80 +3790,123 @@ function DemoPage({ param, go }: PageProps) {
     )
   }
 
-  /* Desktop Rapid Triage Split-Pane */
+  /* Desktop Rapid Triage Split-Pane (Scheme B) */
   if (desktop) {
-    const demoBatchActive = !isCompletedDemo && (demoBatchMode || selectedDemoIds.size > 0)
+    const demoBatchActive = !isCompletedDemo && !showDemoSnoozed && (demoBatchMode || selectedDemoIds.size > 0)
+    const demoView: 'active' | 'snoozed' | 'completed' = showDemoSnoozed ? 'snoozed' : isCompletedDemo ? 'completed' : 'active'
+    const demoSnoozedList = Object.values(demoSnoozedMap).sort((a, b) => a.wakeAt - b.wakeAt)
+    const demoViewOptions: { id: 'active' | 'snoozed' | 'completed'; label: string; sub: string; count: number }[] = [
+      { id: 'active', label: t('inbox.live.title'), sub: t('inbox.view.activeSub'), count: unsnoozedInbox.length },
+      { id: 'snoozed', label: t('inbox.snooze.tab'), sub: t('inbox.view.snoozedSub'), count: demoSnoozedList.length },
+      { id: 'completed', label: t('inbox.live.filter.completed'), sub: t('inbox.view.completedSub'), count: settled.length },
+    ]
+    const currentDemoView = demoViewOptions.find((o) => o.id === demoView) ?? demoViewOptions[0]
+    const demoApproveCount = unsnoozedInbox.filter(isDemoApproval).length
+    const demoAcceptCount = unsnoozedInbox.length - demoApproveCount
+    const showDemoTypeChips = demoView === 'active' && ((demoApproveCount > 0 && demoAcceptCount > 0) || filter === 'approve' || filter === 'accept')
     return (
       <div className="page-full inbox-split">
         <aside className="inbox-rail" aria-label={t('inbox.listLabel')}>
           <div className="inbox-rail-head">
-            <div className="row between gap-2">
-              <div className="row gap-2" style={{ alignItems: 'baseline' }}>
-                <strong className="inbox-progress-text">{t('inbox.progress', { done, total: totalCount })}</strong>
-              </div>
-              {!isCompletedDemo && eligibleDemoIds.length > 0 && (
+            <div className="inbox-rail-top">
+              <div className="inbox-view-switcher" ref={demoViewMenuRef}>
                 <button
                   type="button"
-                  className={cx('inbox-batch-toggle', demoBatchActive && 'is-on')}
-                  onClick={() => {
-                    setDemoBatchMode((prev) => {
-                      if (prev) setSelectedDemoIds(new Set())
-                      return !prev
-                    })
-                  }}
+                  className={cx('inbox-view-trigger', demoViewMenuOpen && 'is-open')}
+                  aria-haspopup="menu"
+                  aria-expanded={demoViewMenuOpen}
+                  aria-label={t('inbox.view.switcher')}
+                  data-testid="inbox-view-trigger"
+                  onClick={() => setDemoViewMenuOpen((v) => !v)}
                 >
-                  {demoBatchActive ? t('inbox.batch.done') : t('inbox.batch.toggle')}
+                  <h2 className="inbox-rail-title">{currentDemoView.label}</h2>
+                  <span className="inbox-count">{currentDemoView.count}</span>
+                  <ChevronDown size={13} className={cx('inbox-view-chev', demoViewMenuOpen && 'is-open')} aria-hidden />
+                </button>
+                {demoViewMenuOpen && (
+                  <div className="inbox-view-menu" role="menu" aria-label={t('inbox.view.switcher')} data-testid="inbox-view-menu">
+                    {demoViewOptions.map((opt) => {
+                      const active = demoView === opt.id
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={active}
+                          data-testid={`inbox-view-opt-${opt.id}`}
+                          className={cx('inbox-view-opt', active && 'is-active')}
+                          onClick={() => {
+                            setDemoViewMenuOpen(false)
+                            setFocusIdx(0)
+                            setEditId(null)
+                            if (opt.id === 'active') {
+                              setShowDemoSnoozed(false)
+                              setFilter('all')
+                            } else if (opt.id === 'snoozed') {
+                              setShowDemoSnoozed(true)
+                              setDemoBatchMode(false)
+                              setSelectedDemoIds(new Set())
+                            } else {
+                              setShowDemoSnoozed(false)
+                              setFilter('completed')
+                              setDemoBatchMode(false)
+                              setSelectedDemoIds(new Set())
+                            }
+                          }}
+                        >
+                          <span className="inbox-view-opt-body">
+                            <span className="inbox-view-opt-label">{opt.label}</span>
+                            <span className="inbox-view-opt-sub">{opt.sub}</span>
+                          </span>
+                          <span className="inbox-view-opt-n">{opt.count}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+              <span className="inbox-count">{t('inbox.progress', { done, total: totalCount })}</span>
+            </div>
+            <div aria-label={t('inbox.progressLabel')}><Progress value={done / Math.max(1, totalCount)} /></div>
+            <div className="inbox-search-wrap">
+              <Search size={12.5} aria-hidden />
+              <input
+                type="search"
+                className="inbox-search-in"
+                value={demoSearch}
+                onChange={(e) => setDemoSearch(e.target.value)}
+                placeholder={t('inbox.search.ph')}
+                aria-label={t('inbox.search.ph')}
+                data-testid="inbox-search"
+              />
+              {demoSearch && (
+                <button type="button" className="inbox-search-clr" onClick={() => setDemoSearch('')} aria-label={t('inbox.search.clear')}>
+                  <X size={11} aria-hidden />
                 </button>
               )}
             </div>
-            <div aria-label={t('inbox.progressLabel')}><Progress value={done / Math.max(1, totalCount)} /></div>
-            <div className="inbox-rail-tabs" role="tablist" aria-label={t('inbox.filter.label')}>
-              {demoFilterTabs.map((tab) => (
-                <button key={tab.id} type="button" role="tab" aria-selected={!showDemoSnoozed && filter === tab.id}
-                  data-testid={`inbox-tab-${tab.id}`}
-                  className={cx('inbox-tab', !showDemoSnoozed && filter === tab.id && 'is-active')}
-                  onClick={() => {
-                    setShowDemoSnoozed(false)
-                    setFilter(tab.id)
-                    setFocusIdx(0)
-                    setEditId(null)
-                    if (tab.id === 'completed') { setDemoBatchMode(false); setSelectedDemoIds(new Set()) }
-                  }}>
-                  <span>{tab.label}</span>
-                  {tab.count > 0 && <span className="inbox-tab-n">{tab.count}</span>}
-                </button>
-              ))}
-            </div>
-            <div className="inbox-rail-tools">
-              <div className="inbox-search-wrap">
-                <Search size={12} aria-hidden />
-                <input
-                  type="search"
-                  className="inbox-search-in"
-                  value={demoSearch}
-                  onChange={(e) => setDemoSearch(e.target.value)}
-                  placeholder={t('inbox.search.ph')}
-                  aria-label={t('inbox.search.ph')}
-                  data-testid="inbox-search"
-                />
-                {demoSearch && (
-                  <button type="button" className="inbox-search-clr" onClick={() => setDemoSearch('')} aria-label={t('inbox.search.clear')}>
-                    <X size={11} aria-hidden />
+            {showDemoTypeChips && (
+              <div className="inbox-type-chips" role="group" aria-label={t('inbox.filter.label')} data-testid="inbox-type-chips">
+                {demoFilterTabs.filter((tab) => tab.id !== 'completed' && (tab.id === 'all' || tab.count > 0 || filter === tab.id)).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    data-testid={`inbox-chip-${tab.id}`}
+                    className={cx('inbox-chip', filter === tab.id && 'is-active')}
+                    aria-pressed={filter === tab.id}
+                    onClick={() => {
+                      setShowDemoSnoozed(false)
+                      setFilter(tab.id)
+                      setFocusIdx(0)
+                      setEditId(null)
+                    }}
+                  >
+                    <span>{tab.label}</span>
+                    {tab.count > 0 && <span className="inbox-chip-n">{tab.count}</span>}
                   </button>
-                )}
+                ))}
               </div>
-              <button
-                type="button"
-                className={cx('inbox-snooze-pill', showDemoSnoozed && 'is-active')}
-                aria-pressed={showDemoSnoozed}
-                onClick={() => setShowDemoSnoozed((v) => !v)}
-                data-testid="inbox-snoozed-toggle"
-              >
-                <Clock size={12} aria-hidden />
-                <span>{t('inbox.snooze.tab')}</span>
-                {Object.keys(demoSnoozedMap).length > 0 && <span className="inbox-tab-n">{Object.keys(demoSnoozedMap).length}</span>}
-              </button>
-            </div>
+            )}
             {demoBatchActive && eligibleDemoIds.length > 0 && (
               <div className="inbox-batch-head">
                 <span className="inbox-batch-head-count">{t('inbox.batch.selectedCount', { n: selectedDemoIds.size })}</span>
@@ -3604,18 +3919,21 @@ function DemoPage({ param, go }: PageProps) {
 
           <div className="inbox-rail-list" role="listbox" aria-label={showDemoSnoozed ? t('inbox.snooze.tab') : isCompletedDemo ? t('inbox.live.filter.completed') : t('inbox.listLabel')}>
             {showDemoSnoozed ? (
-              Object.keys(demoSnoozedMap).length === 0 ? (
+              demoSnoozedList.length === 0 ? (
                 <p className="inbox-rail-empty">{t('inbox.snooze.empty')}</p>
               ) : (
                 <div className="stack gap-2" style={{ padding: '4px 0' }}>
-                  {Object.values(demoSnoozedMap).sort((a, b) => a.wakeAt - b.wakeAt).map((sn) => (
+                  {demoSnoozedList.map((sn) => (
                     <div key={sn.key} className="inbox-snooze-row" data-testid={`snoozed-row-${sn.key}`}>
                       <div className="inbox-snooze-row-body">
-                        <div className="inbox-qrow-title clamp-2">{sn.title}</div>
-                        <div className="inbox-qrow-sub">
-                          {sn.kindLabel && <span className="inbox-qrow-type-tag">{sn.kindLabel}</span>}
+                        <div className="inbox-qrow-eyebrow">
+                          <span className="inbox-qrow-eyebrow-l">
+                            <span className="inbox-qrow-dot-s is-muted" aria-hidden />
+                            {sn.kindLabel && <span className="inbox-qrow-type">{sn.kindLabel}</span>}
+                          </span>
                           <span className="inbox-qrow-time">{formatSnoozeWakeLabel(sn.wakeAt, lang)}</span>
                         </div>
+                        <div className="inbox-qrow-title clamp-2">{sn.title}</div>
                       </div>
                       <Button size="sm" variant="ghost" onClick={() => unsnoozeDemoId(sn.key)}>
                         {t('inbox.snooze.unsnooze')}
@@ -3660,17 +3978,16 @@ function DemoPage({ param, go }: PageProps) {
                         className={cx('inbox-qrow', selected && 'is-sel')}
                         onClick={() => { setFocusIdx(idx); setEditId(null) }}
                       >
-                        <DesktopQueueIcon icon="checkCircle" tone={st.undone ? 'muted' : 'ok'} />
-                        <div className="inbox-qrow-body">
-                          <div className="inbox-qrow-title clamp-2">{st.text}</div>
-                          <div className="inbox-qrow-sub">
-                            <span className="inbox-qrow-kind">{st.docTitle || st.by}</span>
+                        <div className="inbox-qrow-eyebrow">
+                          <span className="inbox-qrow-eyebrow-l">
                             <span className={cx('inbox-qrow-outcome', st.undone ? 'is-muted' : 'is-ok')}>
                               {t(st.undone ? 'today.settled.undone' : 'inbox.completed.outcome.done')}
                             </span>
-                            <span className="inbox-qrow-time">{relTime(st.at, lang)}</span>
-                          </div>
+                            <span className="inbox-qrow-source">{st.docTitle || st.by}</span>
+                          </span>
+                          <span className="inbox-qrow-time">{relTime(st.at, lang)}</span>
                         </div>
+                        <div className="inbox-qrow-title clamp-2">{st.text}</div>
                       </button>
                     </div>
                   )
@@ -3689,27 +4006,23 @@ function DemoPage({ param, go }: PageProps) {
                   const eligible = isBatchEligibleDemo(it)
                   const checked = eligible && selectedDemoIds.has(it.id)
                   const agentName = agents.find((a) => a.id === it.agentId)?.name ?? t('common.agent')
-                  const icon: MobileCardIcon =
-                    it.kind === 'question' ? 'help'
-                    : it.kind === 'conflict' ? 'calendar'
-                    : it.kind === 'confirm' ? 'checkCircle'
-                    : it.kind === 'proposal' ? 'zap'
-                    : it.diff ? 'fileText' : 'checkSq'
+                  const isBlocking = it.urgency === 'blocking'
                   const tone: MobileCardTone =
-                    it.urgency === 'blocking' ? 'terra'
+                    isBlocking ? 'terra'
                     : it.kind === 'confirm' ? 'ok'
                     : it.kind === 'proposal' ? 'agent'
                     : 'ok'
+                  const sourceText = it.diff?.doc || agentName
                   return (
                     <div
                       key={it.id}
-                      className={cx('inbox-qrow-wrap', selected && 'is-sel', checked && 'is-checked')}
+                      className={cx('inbox-qrow-wrap', selected && 'is-sel', checked && 'is-checked', isBlocking && 'is-blocking')}
                       onContextMenu={(e) => {
                         e.preventDefault()
                         e.stopPropagation()
                         setDemoCtxMenu({
                           title: it.title,
-                          subtitle: it.diff?.doc || agentName,
+                          subtitle: sourceText,
                           anchor: { kind: 'point', x: e.clientX, y: e.clientY },
                           mode: 'auto',
                           items: buildDemoItemMenu(it, () => { setFocusIdx(flat.findIndex((x) => x.id === it.id)); setEditId(null) }),
@@ -3730,17 +4043,22 @@ function DemoPage({ param, go }: PageProps) {
                         </span>
                       )}
                       <button id={`inbox-item-${it.id}`} type="button" role="option" aria-selected={selected}
-                        className={cx('inbox-qrow', selected && 'is-sel')}
+                        className={cx('inbox-qrow', selected && 'is-sel', isBlocking && 'is-blocking')}
                         onClick={() => { setFocusIdx(flat.findIndex((x) => x.id === it.id)); setEditId(null) }}>
-                        <DesktopQueueIcon icon={icon} tone={tone} blocking={it.urgency === 'blocking'} />
-                        <div className="inbox-qrow-body">
-                          <div className="inbox-qrow-title clamp-2">{it.title}</div>
-                          <div className="inbox-qrow-sub">
-                            <span className="inbox-qrow-type-tag">{t(`inbox.kind.${it.kind}`)}</span>
-                            <span className="inbox-qrow-kind">{it.diff?.doc || agentName}</span>
-                            <span className="inbox-qrow-time">{relTime(it.createdAt, lang)}</span>
-                          </div>
+                        <div className="inbox-qrow-eyebrow">
+                          <span className="inbox-qrow-eyebrow-l">
+                            <span className={cx('inbox-qrow-dot-s', `is-${tone}`)} aria-hidden />
+                            <span className={cx('inbox-qrow-type', isBlocking && 'is-blocking')}>{t(`inbox.kind.${it.kind}`)}</span>
+                            {sourceText && (
+                              <>
+                                <span className="inbox-qrow-sep" aria-hidden>·</span>
+                                <span className="inbox-qrow-source">{sourceText}</span>
+                              </>
+                            )}
+                          </span>
+                          <span className="inbox-qrow-time">{relTime(it.createdAt, lang)}</span>
                         </div>
+                        <div className="inbox-qrow-title clamp-2">{it.title}</div>
                       </button>
                       <button
                         type="button"
@@ -3752,7 +4070,7 @@ function DemoPage({ param, go }: PageProps) {
                           const r = e.currentTarget.getBoundingClientRect()
                           setDemoCtxMenu({
                             title: it.title,
-                            subtitle: it.diff?.doc || agentName,
+                            subtitle: sourceText,
                             anchor: { kind: 'rect', rect: { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height } },
                             mode: 'auto',
                             items: buildDemoItemMenu(it, () => { setFocusIdx(flat.findIndex((x) => x.id === it.id)); setEditId(null) }),
@@ -3769,23 +4087,39 @@ function DemoPage({ param, go }: PageProps) {
           </div>
 
           <div className="inbox-rail-foot">
-            <div className="inbox-kbd-wrap">
-              <button type="button" className={cx('inbox-kbd-toggle', showKeys && 'is-open')} aria-expanded={showKeys} onClick={() => setShowKeys(!showKeys)}>
-                <Keyboard size={13} aria-hidden />
-                <span>{t('inbox.kbd.short')}</span>
-              </button>
-              {showKeys && (
-                <div className="inbox-kbd-pop kbd-show" role="note" aria-label={t('inbox.kbd.label')}>
-                  <div className="inbox-kbd-row"><span>{t('inbox.kbd.move')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">J</Kbd><Kbd className="kbd-always">K</Kbd></span></div>
-                  <div className="inbox-kbd-row"><span>{t('inbox.kbd.select')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">X</Kbd></span></div>
-                  <div className="inbox-kbd-row"><span>{t('inbox.kbd.approve')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">A</Kbd></span></div>
-                  <div className="inbox-kbd-row"><span>{t('inbox.kbd.reject')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">⌫</Kbd></span></div>
-                  <div className="inbox-kbd-row"><span>{t('inbox.kbd.edit')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">E</Kbd></span></div>
-                  <div className="inbox-kbd-row"><span>{t('inbox.kbd.snooze')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">H</Kbd></span></div>
-                  <div className="inbox-kbd-row"><span>{t('inbox.kbd.expand')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">Enter</Kbd></span></div>
-                  <div className="inbox-kbd-row"><span>{t('inbox.kbd.help')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">?</Kbd></span></div>
-                  <div className="inbox-kbd-row"><span>{t('inbox.kbd.clear')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">Esc</Kbd></span></div>
-                </div>
+            <div className="inbox-rail-foot-bar">
+              <div className="inbox-kbd-wrap">
+                <button type="button" className={cx('inbox-kbd-toggle', showKeys && 'is-open')} aria-expanded={showKeys} onClick={() => setShowKeys(!showKeys)}>
+                  <Keyboard size={13} aria-hidden />
+                  <span>{t('inbox.kbd.short')}</span>
+                </button>
+                {showKeys && (
+                  <div className="inbox-kbd-pop kbd-show" role="note" aria-label={t('inbox.kbd.label')}>
+                    <div className="inbox-kbd-row"><span>{t('inbox.kbd.move')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">J</Kbd><Kbd className="kbd-always">K</Kbd></span></div>
+                    <div className="inbox-kbd-row"><span>{t('inbox.kbd.select')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">X</Kbd></span></div>
+                    <div className="inbox-kbd-row"><span>{t('inbox.kbd.approve')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">A</Kbd></span></div>
+                    <div className="inbox-kbd-row"><span>{t('inbox.kbd.reject')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">⌫</Kbd></span></div>
+                    <div className="inbox-kbd-row"><span>{t('inbox.kbd.edit')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">E</Kbd></span></div>
+                    <div className="inbox-kbd-row"><span>{t('inbox.kbd.snooze')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">H</Kbd></span></div>
+                    <div className="inbox-kbd-row"><span>{t('inbox.kbd.expand')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">Enter</Kbd></span></div>
+                    <div className="inbox-kbd-row"><span>{t('inbox.kbd.help')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">?</Kbd></span></div>
+                    <div className="inbox-kbd-row"><span>{t('inbox.kbd.clear')}</span><span className="inbox-kbd-keys"><Kbd className="kbd-always">Esc</Kbd></span></div>
+                  </div>
+                )}
+              </div>
+              {demoView === 'active' && eligibleDemoIds.length > 0 && (
+                <button
+                  type="button"
+                  className={cx('inbox-batch-toggle', demoBatchActive && 'is-on')}
+                  onClick={() => {
+                    setDemoBatchMode((prev) => {
+                      if (prev) setSelectedDemoIds(new Set())
+                      return !prev
+                    })
+                  }}
+                >
+                  {demoBatchActive ? t('inbox.batch.done') : t('inbox.batch.toggle')}
+                </button>
               )}
             </div>
           </div>
@@ -3817,7 +4151,7 @@ function DemoPage({ param, go }: PageProps) {
                     </div>
                     <h3 className="ext-title">{focusedSettled.text}</h3>
                     <div className="row gap-2">
-                      <Button size="sm" variant="secondary" onClick={() => go('docs', focusedSettled.docPath)}>
+                      <Button size="sm" variant="secondary" onClick={() => openDocQuickPreview({ path: focusedSettled.docPath, title: focusedSettled.docTitle })}>
                         {t('inbox.extract.acceptance.openDoc', { title: focusedSettled.docTitle })}
                       </Button>
                       {!focusedSettled.undone && (
@@ -3915,7 +4249,7 @@ function DemoPage({ param, go }: PageProps) {
                   </div>
                   <strong>{st.text}</strong>
                   <div className="row gap-2">
-                    <Button size="sm" variant="secondary" onClick={() => go('docs', st.docPath)}>
+                    <Button size="sm" variant="secondary" onClick={() => openDocQuickPreview({ path: st.docPath, title: st.docTitle })}>
                       {t('inbox.extract.acceptance.openDoc', { title: st.docTitle })}
                     </Button>
                     {!st.undone && (

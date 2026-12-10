@@ -39,6 +39,7 @@ import {
   type BotRegistryRecordView,
 } from '../../lib/api/botExecutors'
 import { BotExecutorPanel } from './BotExecutorModal'
+import { resolveBotCatalogTarget, type ExecutorAgentOption } from './botExecutorPickerModel'
 import { CompactBotAvatarField } from './CompactBotAvatarField'
 import './bot-executors.css'
 
@@ -107,6 +108,7 @@ export function BotSettingsModal({
   const [savingGeneral, setSavingGeneral] = useState(false)
 
   // Model & effort form state
+  const [draftExecutor, setDraftExecutor] = useState<ExecutorAgentOption | null>(null)
   const [modelDraft, setModelDraft] = useState('')
   const [effortDraft, setEffortDraft] = useState('')
   const [savedModel, setSavedModel] = useState('')
@@ -153,13 +155,41 @@ export function BotSettingsModal({
       : ['general', 'runtime']
     setTab(allowed.includes(next) ? next : 'general')
     setGeneralAdvOpen(false)
+    setDraftExecutor(null)
     setRecord(null)
     setLoadError('')
     void loadDetail()
   }, [open, agent?.id, initialTab, live, mcpEligible]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const catalogDeviceId = record?.hostDeviceId ?? agent?.hostDeviceId ?? agent?.deviceId ?? null
-  const catalogAgentId = record?.hostAgentId ?? agent?.hostAgentId ?? botId ?? undefined
+  const handleDraftExecutorChange = useCallback((next: ExecutorAgentOption | null) => {
+    setDraftExecutor((prev) => {
+      if (prev?.key === next?.key) return prev
+      if (next) {
+        if (next.isCurrent) {
+          setModelDraft(savedModel)
+          setEffortDraft(savedEffort)
+        } else if (prev !== null) {
+          // Switching to a different target engine: clear stale model/effort from the previous engine
+          setModelDraft('')
+          setEffortDraft('')
+        }
+      }
+      return next
+    })
+  }, [savedModel, savedEffort])
+
+  const catalogTarget = useMemo(
+    () => resolveBotCatalogTarget({
+      draftExecutor,
+      savedDeviceId: record?.hostDeviceId ?? agent?.hostDeviceId ?? agent?.deviceId ?? null,
+      savedAgentId: record?.hostAgentId ?? agent?.hostAgentId ?? null,
+      fallbackBotId: botId,
+      allAgents,
+    }),
+    [draftExecutor, record?.hostDeviceId, record?.hostAgentId, agent?.hostDeviceId, agent?.deviceId, agent?.hostAgentId, botId, allAgents],
+  )
+  const catalogDeviceId = catalogTarget.deviceId
+  const catalogAgentId = catalogTarget.agentId
   const catalog = useAgentCatalog(
     open && live && tab === 'runtime' ? catalogAgentId : undefined,
     open && live && tab === 'runtime' ? catalogDeviceId : null,
@@ -170,7 +200,11 @@ export function BotSettingsModal({
     return catalog.data?.models ?? []
   }, [live, catalog.data])
 
-  const effectiveModelForEfforts = modelDraft || catalog.data?.model || agent?.model || ''
+  const previewingOtherExecutor = Boolean(draftExecutor && !draftExecutor.isCurrent)
+  const fallbackDefaultModel = previewingOtherExecutor
+    ? (catalog.data?.model || draftExecutor?.modelHint || '')
+    : (catalog.data?.model || agent?.model || '')
+  const effectiveModelForEfforts = modelDraft || fallbackDefaultModel
   const efforts = useMemo(() => {
     if (!live) {
       const m = DEMO_MODELS.find((x) => x.id === effectiveModelForEfforts) ?? DEMO_MODELS[0]
@@ -253,24 +287,36 @@ export function BotSettingsModal({
     }
   }
 
-  const handleSaveModel = async (e?: FormEvent) => {
+  const handleSaveModel = async (
+    e?: FormEvent,
+    opts?: { silentToast?: boolean; switchedBot?: BotRegistryRecordView; closeOnSuccess?: boolean },
+  ): Promise<boolean> => {
     e?.preventDefault()
-    if (!agent || !botId || savingModel) return
+    if (!agent || !botId || savingModel) return false
     setSavingModel(true)
     try {
       const cleanModel = modelDraft.trim() || null
       const cleanEffort = effortDraft.trim() || null
       if (live) {
-        const res = await updateBotRegistry(botId, {
-          model: cleanModel,
-          effort: cleanEffort,
-        })
-        setRecord(res.bot)
+        const switched = opts?.switchedBot
+        const alreadyMatchesSwitched = Boolean(
+          switched
+          && (switched.model ?? null) === cleanModel
+          && (switched.effort ?? null) === cleanEffort,
+        )
+        const finalBot = alreadyMatchesSwitched
+          ? switched!
+          : (await updateBotRegistry(botId, {
+              model: cleanModel,
+              effort: cleanEffort,
+            })).bot
+        setRecord(finalBot)
         setSavedModel(cleanModel ?? '')
         setSavedEffort(cleanEffort ?? '')
         if (catalogAgentId) invalidateAgentCatalog(catalogAgentId, catalogDeviceId)
-        invalidateAgentCatalog(botId, catalogDeviceId)
-        await onUpdated?.(res.bot)
+        if (finalBot.hostAgentId) invalidateAgentCatalog(finalBot.hostAgentId, finalBot.hostDeviceId ?? null)
+        invalidateAgentCatalog(botId, finalBot.hostDeviceId ?? catalogDeviceId)
+        await onUpdated?.(finalBot)
       } else {
         updateDemoAgent(agent.id, {
           model: cleanModel ?? DEMO_MODELS[0].id,
@@ -279,12 +325,19 @@ export function BotSettingsModal({
         setSavedEffort(cleanEffort ?? '')
         await onUpdated?.()
       }
-      toast(t('botSettings.modelSaved'), { tone: 'ok' })
+      if (!opts?.silentToast) {
+        toast(t('botSettings.modelSaved'), { tone: 'ok' })
+      }
+      if (opts?.closeOnSuccess) {
+        onClose()
+      }
+      return true
     } catch (err) {
       toast(
         isApiError(err) ? errText(t, err.code, err.details, err.message) : errText(t, 'E_NETWORK'),
         { tone: 'danger' },
       )
+      return false
     } finally {
       setSavingModel(false)
     }
@@ -293,10 +346,15 @@ export function BotSettingsModal({
   if (!agent) return null
 
   const projectId = project?.id ?? record?.projectId ?? agent.projectId ?? null
-  const modelDirty = modelDraft.trim() !== savedModel.trim() || effortDraft.trim() !== savedEffort.trim()
+  const modelDirty = previewingOtherExecutor
+    ? Boolean(modelDraft.trim() || effortDraft.trim())
+    : (modelDraft.trim() !== savedModel.trim() || effortDraft.trim() !== savedEffort.trim())
   const displayName = name || agent.name
+  const defaultModelDisplay = fallbackDefaultModel
+    ? (models.find((m) => m.id === fallbackDefaultModel)?.name || fallbackDefaultModel)
+    : ''
 
-  const modelControlsGrid = (
+  const modelControlsGrid = draftExecutor?.executorKind === 'external-mcp' ? null : (
     <div className="bot-settings-model-block" data-testid="bot-settings-model">
       {live && catalog.error && (
         <div className="bot-exec-reject-box" role="alert">
@@ -306,7 +364,11 @@ export function BotSettingsModal({
       <div className="bot-settings-grid-2">
         <label className="bot-settings-field">
           <span className="bot-settings-label">{t('botSettings.model.label')}</span>
-          {models.length > 0 ? (
+          {live && catalog.loading && models.length === 0 ? (
+            <div className="bot-model-loading" data-testid="bot-settings-model-loading">
+              {t('common.loading')}
+            </div>
+          ) : models.length > 0 ? (
             <SelectField
               value={modelDraft}
               onChange={(nextModel) => {
@@ -319,8 +381,17 @@ export function BotSettingsModal({
                 }
               }}
               options={[
-                { value: '', label: t('botSettings.model.followDefault', { model: catalog.data?.model || agent.model || t('common.default') }) },
-                ...models.map((m) => ({ value: m.id, label: m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id })),
+                {
+                  value: '',
+                  label: defaultModelDisplay
+                    ? `${t('botSettings.effort.followDefault')} (${defaultModelDisplay})`
+                    : t('botSettings.effort.followDefault'),
+                },
+                ...models.map((m) => ({
+                  value: m.id,
+                  label: m.name || m.id,
+                  keywords: m.id,
+                })),
                 ...(modelDraft && !models.some((m) => m.id === modelDraft)
                   ? [{ value: modelDraft, label: modelDraft }]
                   : []),
@@ -333,7 +404,7 @@ export function BotSettingsModal({
               className="input"
               value={modelDraft}
               data-testid="bot-settings-model-input"
-              placeholder={t('botSettings.model.manualPh', { model: agent.model || 'default' })}
+              placeholder={t('botSettings.model.manualPh', { model: fallbackDefaultModel || 'default' })}
               onChange={(e) => setModelDraft(e.target.value)}
               onKeyDown={(e) => { if (isImeEvent(e)) e.stopPropagation() }}
             />
@@ -528,6 +599,7 @@ export function BotSettingsModal({
                 onClose()
                 if (typeof window !== 'undefined') window.location.hash = '#/settings/devices'
               }}
+              onSelectionChange={handleDraftExecutorChange}
               onUpdated={(updated) => {
                 setRecord(updated)
                 const nextModel = updated.model ?? ''
@@ -544,11 +616,11 @@ export function BotSettingsModal({
               modelSection={modelControlsGrid}
               extraDirty={modelDirty}
               extraSaving={savingModel}
-              onSaveExtra={() => handleSaveModel()}
+              onSaveExtra={(opts) => handleSaveModel(undefined, opts)}
               showCloseButton
             />
           ) : (
-            <form className="bot-settings-form" onSubmit={handleSaveModel}>
+            <form className="bot-settings-form" onSubmit={(e) => { void handleSaveModel(e, { closeOnSuccess: true }) }}>
               {modelControlsGrid}
               <div className="bot-exec-footer">
                 <span />

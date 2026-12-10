@@ -228,11 +228,11 @@ export function resolveNotificationTarget(n: Pick<UserNotification, 'id' | 'kind
   if (kind === 'task_review') return sessionTarget ?? { page: 'inbox', param: `rev:${n.id}` }
   if (kind === 'acceptance_stale') return { page: 'inbox' }
   if (kind === 'reminder_due') return docTarget ?? sessionTarget ?? { page: 'today' }
-  if (kind === 'calendar_soon') return docTarget ?? { page: 'calendar' }
+  if (kind === 'calendar_soon') return { page: 'calendar' }
   if (kind === 'calendar_conflict') return { page: 'inbox' }
   if (kind === 'project_escalation') return sessionTarget ?? { page: 'chat', param: 'se_chief' }
   if (kind === 'watcher_failed') return sessionTarget ?? { page: 'settings', param: 'notifications' }
-  if (kind === 'todo_due') return docTarget ?? { page: 'today' }
+  if (kind === 'todo_due') return { page: 'today', param: 'board' }
   if (kind === 'approval_waiting') return sessionTarget ?? { page: 'inbox' }
   if (kind === 'agent_stuck' || kind === 'task_failed' || kind === 'task_stall') {
     return sessionTarget ?? docTarget ?? { page: 'inbox' }

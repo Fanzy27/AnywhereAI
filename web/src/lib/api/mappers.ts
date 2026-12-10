@@ -7,7 +7,10 @@ import type {
   ProjectAutonomyMode, ProjectBoard, ProjectPermission, ProjectPin, ProjectStats, ProjectStatus, ProjectStatusMeta, ProjectView,
   Session, Task, TaskState, Tier,
 } from '../../data/types'
-import type { AgentDeliveryCapabilities, AgentModeDecl, AskMode, BackgroundTaskSummary, DeliveryMode, SessionMeta, SlashCommandDecl, WorkingMode } from './protocol'
+import type {
+  AgentDeliveryCapabilities, AgentModeDecl, AskMode, BackgroundTaskSummary, DeliveryMode,
+  HumanPresenceMode, ProjectCodeWritePolicy, SessionMeta, SlashCommandDecl, TaskIntent, WorkingMode,
+} from './protocol'
 import { inboxItemKey, type InboxPending } from './inbox'
 import { candidateCardsOf, failedTaskCandidatesOf, isAcceptanceActiveForUser, isAcceptanceStaleNoReply, type ExtractionInboxData } from './extraction'
 import { filterEligibleMcpBots, type HubBotEntry } from './mcp'
@@ -35,7 +38,26 @@ export interface HubDevice { id: string; name: string; platform: string; created
 
 /** Session fields the hub owns that are not part of the demo `Session` shape (data/types.ts belongs to the chat track). */
 export type SessionTitleSource = 'default' | 'auto' | 'user' | 'engine'
-export interface SessionExtras { model?: string; effort?: string; titleSource?: SessionTitleSource; pendingCount?: number; lastReadAt?: number; lastTurnReason?: 'done' | 'cancelled' | 'error' | 'overflow'; planMode?: boolean; modeId?: string; availableModes?: AgentModeDecl[]; commands?: SlashCommandDecl[]; projectId?: string | null; projectPin?: ProjectPin; workingMode?: WorkingMode; backgroundTasks?: BackgroundTaskSummary[] }
+export interface SessionExtras {
+  model?: string
+  effort?: string
+  titleSource?: SessionTitleSource
+  pendingCount?: number
+  lastReadAt?: number
+  lastTurnReason?: 'done' | 'cancelled' | 'error' | 'overflow'
+  planMode?: boolean
+  modeId?: string
+  availableModes?: AgentModeDecl[]
+  commands?: SlashCommandDecl[]
+  projectId?: string | null
+  projectPin?: ProjectPin
+  workingMode?: WorkingMode
+  backgroundTasks?: BackgroundTaskSummary[]
+  lastHumanTurnAt?: number | null
+  humanLeaseUntil?: number | null
+  humanPresenceMode?: HumanPresenceMode | null
+  lastHumanStoppedAt?: number | null
+}
 export type MappedSession = Session & SessionExtras
 
 /** Declared tools as the UI `Device` can hold them (`{name, tier}`); unknown/blank entries are dropped. */
@@ -188,17 +210,30 @@ export function mapSession(s: SessionMeta): MappedSession {
     ...(Array.isArray(s.commands) ? { commands: s.commands } : {}),
     ...(s.workingMode ? { workingMode: s.workingMode } : {}),
     ...(Array.isArray(s.backgroundTasks) && s.backgroundTasks.length > 0 ? { backgroundTasks: s.backgroundTasks } : {}),
+    ...(s.lastHumanTurnAt !== undefined ? { lastHumanTurnAt: s.lastHumanTurnAt } : {}),
+    ...(s.humanLeaseUntil !== undefined ? { humanLeaseUntil: s.humanLeaseUntil } : {}),
+    ...(s.humanPresenceMode !== undefined ? { humanPresenceMode: s.humanPresenceMode } : {}),
+    ...(s.lastHumanStoppedAt !== undefined ? { lastHumanStoppedAt: s.lastHumanStoppedAt } : {}),
   }
 }
 
 /** List filters: hub-internal fork and background worker sessions never reach the UI. */
 export const visibleSession = (s: SessionMeta): boolean => s.kind !== 'ask-fork' && s.worker !== true
 
-const TASK_STATES: readonly TaskState[] = ['queued', 'running', 'paused', 'manual', 'waiting_user', 'waiting_device', 'review', 'done', 'failed', 'cancelled']
+const TASK_STATES: readonly string[] = ['queued', 'running', 'paused', 'paused_by_human', 'manual', 'waiting_user', 'waiting_device', 'review', 'done', 'failed', 'cancelled']
 const ACTIVE_SESSION_STATES = new Set<Session['state']>(['running', 'waiting_user', 'queued'])
 const ACTIVE_TASK_STATES = new Set<TaskState>(['queued', 'running', 'waiting_user', 'waiting_device'])
 
-export type MappedTask = Task & { sessionIds?: string[] }
+export type MappedTask = Omit<Task, 'state'> & {
+  state: TaskState | 'paused_by_human'
+  sessionIds?: string[]
+  ownerAgentId?: string
+  parentTaskId?: string
+  originSessionId?: string
+  intent?: TaskIntent
+  projectId?: string
+  humanStoppedAt?: number
+}
 
 /** Core `Task` (GET /api/v1/tasks) -> UI `Task`. Malformed rows are dropped. */
 export function mapTask(raw: unknown): MappedTask | null {
@@ -206,7 +241,7 @@ export function mapTask(raw: unknown): MappedTask | null {
   const id = str(raw.id), title = str(raw.title)
   if (!id || !title) return null
   const state = str(raw.state)
-  if (!state || !(TASK_STATES as readonly string[]).includes(state)) return null
+  if (!state || !TASK_STATES.includes(state)) return null
   const deviceId = str(raw.deviceId)
   const rawAgentId = typeof raw.agentId === 'string' ? raw.agentId : ''
   const agentId = deviceId && rawAgentId && !rawAgentId.startsWith(deviceId + ':') ? uiAgentId(deviceId, rawAgentId) : rawAgentId
@@ -215,11 +250,13 @@ export function mapTask(raw: unknown): MappedTask | null {
     : iso(num(raw.startedAt))
   const doneWhen = Array.isArray(raw.doneWhen) ? raw.doneWhen.filter((x): x is string => typeof x === 'string' && x.length > 0) : []
   const sessionIds = Array.isArray(raw.sessionIds) ? raw.sessionIds.filter((x): x is string => typeof x === 'string' && x.length > 0) : undefined
+  const intentRaw = str(raw.intent)
+  const intent: TaskIntent | undefined = intentRaw === 'execute' || intentRaw === 'query' || intentRaw === 'sync' ? intentRaw : undefined
   return {
     id,
     title,
     goal: typeof raw.goal === 'string' ? raw.goal : '',
-    state: state as TaskState,
+    state: state as MappedTask['state'],
     agentId,
     ...(deviceId ? { deviceId } : {}),
     ...(str(raw.proposalId) ? { proposalId: str(raw.proposalId)! } : {}),
@@ -228,6 +265,12 @@ export function mapTask(raw: unknown): MappedTask | null {
     doneWhen,
     ...(typeof raw.result === 'string' && raw.result ? { result: raw.result } : {}),
     ...(sessionIds?.length ? { sessionIds } : {}),
+    ...(str(raw.ownerAgentId) ? { ownerAgentId: str(raw.ownerAgentId)! } : {}),
+    ...(str(raw.parentTaskId) ? { parentTaskId: str(raw.parentTaskId)! } : {}),
+    ...(str(raw.originSessionId) ? { originSessionId: str(raw.originSessionId)! } : {}),
+    ...(intent ? { intent } : {}),
+    ...(str(raw.projectId) ? { projectId: str(raw.projectId)! } : {}),
+    ...(num(raw.humanStoppedAt) !== undefined ? { humanStoppedAt: num(raw.humanStoppedAt)! } : {}),
   }
 }
 
@@ -247,12 +290,12 @@ export function mergeLiveTasks(tasks: readonly MappedTask[], sessions: readonly 
   const coveredSessions = new Set<string>()
   const coveredTaskIds = new Set<string>()
   for (const tk of tasks) {
-    if (ACTIVE_TASK_STATES.has(tk.state)) {
+    if (tk.state !== 'paused_by_human' && ACTIVE_TASK_STATES.has(tk.state)) {
       coveredTaskIds.add(tk.id)
       for (const sid of tk.sessionIds ?? []) coveredSessions.add(sid)
     }
   }
-  const out: Task[] = [...tasks]
+  const out: Task[] = tasks.map((tk) => (tk.state === 'paused_by_human' ? { ...tk, state: 'paused' } : tk as Task))
   for (const s of sessions) {
     if (s.state === 'archived' || !ACTIVE_SESSION_STATES.has(s.state)) continue
     if (coveredSessions.has(s.id) || (s.taskId && coveredTaskIds.has(s.taskId))) continue
@@ -405,6 +448,7 @@ export function mapLiveInbox(pending: readonly InboxPending[], ext: ExtractionIn
 const PROJECT_STATUSES: readonly ProjectStatus[] = ['active', 'paused', 'archived']
 const PROJECT_PERMS: readonly ProjectPermission[] = ['read', 'write', 'full']
 const PROJECT_AUTONOMY: readonly ProjectAutonomyMode[] = ['ask_all', 'auto_low_risk', 'auto_all']
+const PROJECT_CODE_WRITE_POLICIES: readonly ProjectCodeWritePolicy[] = ['vault_only', 'repo_markdown', 'project_code']
 const PROJECT_PINS: readonly ProjectPin[] = ['auto', 'manual', 'detached']
 const PROJECT_TIERS = new Set(['none', 'read', 'act'])
 
@@ -440,6 +484,11 @@ export function mapProjectView(raw: unknown): ProjectView | null {
   const defaultPermission: ProjectPermission = permRaw && (PROJECT_PERMS as readonly string[]).includes(permRaw) ? (permRaw as ProjectPermission) : 'full'
   const autoRaw = str(raw.autonomyMode)
   const autonomyMode: ProjectAutonomyMode = autoRaw && (PROJECT_AUTONOMY as readonly string[]).includes(autoRaw) ? (autoRaw as ProjectAutonomyMode) : 'auto_low_risk'
+  const cwpRaw = str(raw.codeWritePolicy) ?? str(raw.code_write_policy)
+  const codeWritePolicy: ProjectCodeWritePolicy =
+    cwpRaw && (PROJECT_CODE_WRITE_POLICIES as readonly string[]).includes(cwpRaw)
+      ? (cwpRaw as ProjectCodeWritePolicy)
+      : 'project_code'
   const botAgentId = str(raw.botAgentId) ?? null
   const stats = mapProjectStats(raw.stats)
   return {
@@ -462,6 +511,7 @@ export function mapProjectView(raw: unknown): ProjectView | null {
     defaultEffort: str(raw.defaultEffort) ?? null,
     routingHint: typeof raw.routingHint === 'string' ? raw.routingHint : '',
     autonomyMode,
+    codeWritePolicy,
     statusSummary: typeof raw.statusSummary === 'string' ? raw.statusSummary : '',
     statusMeta: mapStatusMeta(raw.statusMeta),
     createdAt: num(raw.createdAt) ?? 0,

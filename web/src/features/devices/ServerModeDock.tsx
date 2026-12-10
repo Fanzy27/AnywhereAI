@@ -36,6 +36,7 @@ import { getHub, setHub, useDemoMode, useHub, type HubConfig } from '../../lib/a
 import { isApiError } from '../../lib/api/client'
 import { invalidateAllCatalogs } from '../../lib/api/catalog'
 import { exchangeConnectionCode, isLoopbackUrl, parseConnectionCode } from '../../lib/api/join'
+import { getAppVersion } from '../../lib/appVersion'
 import { checkServer, resolveDesktopModelConfigured, setupValue, subscribeDesktopModelConfigured, type MigrationInspectionResult } from '../../lib/setup'
 import { copyText, readClipboardText } from '../../lib/clipboard'
 import { docSync } from '../live/docSync'
@@ -250,7 +251,7 @@ export function ServerModeDock({ go, onOpenDevicesAdd, onModeChange }: ServerMod
       if (bridge) {
         await migration.startRemoteConnect({ url: parsed.url, code: parsed.code })
       } else {
-        const joined = await exchangeConnectionCode(parsed, { appVersion: '0.1.0' })
+        const joined = await exchangeConnectionCode(parsed, { appVersion: getAppVersion() })
         const nextHub: HubConfig = { url: parsed.url, token: joined.clientToken ?? joined.deviceToken }
         await finalizeRemoteHub(nextHub, parsed.url)
       }

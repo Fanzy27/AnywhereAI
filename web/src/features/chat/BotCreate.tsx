@@ -37,7 +37,12 @@ import {
 } from '../bots/botExecutorPickerModel'
 import { BotExecutorLinePicker } from '../bots/BotExecutorLinePicker'
 import { CompactBotAvatarField } from '../bots/CompactBotAvatarField'
-import { setupValue, type ScanAgent } from '../../lib/setup'
+import { setupValue, type ScanAgent, type SetupResult } from '../../lib/setup'
+import {
+  deviceSupportsCliScan,
+  scanRemoteDeviceAgents,
+  setRemoteDeviceEnabledAgents,
+} from '../../lib/api/deviceAgents'
 import { formatEffortLabel } from './botUi'
 import { SshRelayForm } from './SshRelayForm'
 import type { ImportSessionLaunchOpts } from './ImportSession'
@@ -74,12 +79,43 @@ export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
   const [execSelection, setExecSelection] = useState<ExecutorSelection>({ deviceId: '', agentKey: null })
   const [execTouched, setExecTouched] = useState(false)
   const { servers: mcpServers } = useMcpServers(open && tab === 'create')
-  /** Tab 2 scans THIS machine only (aaSetup.scanAgents); no device list is shown. */
+  /** Tab 2 scans either THIS desktop (`__local__`) or any online `cli-agent-host` device (e.g. Linux server). */
+  const [localDeviceId, setLocalDeviceId] = useState<string | undefined>(undefined)
+  const [scanTargetKey, setScanTargetKey] = useState<string>(() => (typeof window !== 'undefined' && window.aaSetup ? '__local__' : ''))
   const [scan, setScan] = useState<ScanAgent[]>([])
+  const [scanCliHome, setScanCliHome] = useState<string | undefined>(undefined)
   const [scanBusy, setScanBusy] = useState(false)
   const [scanError, setScanError] = useState('')
   const [chosen, setChosen] = useState<string[]>([])
   const [connecting, setConnecting] = useState(false)
+
+  useEffect(() => {
+    if (!open || !window.aaSetup) return
+    let alive = true
+    void window.aaSetup.status().then((r) => {
+      if (alive && r.ok && r.value.deviceId) setLocalDeviceId(r.value.deviceId)
+    }).catch(() => undefined)
+    return () => { alive = false }
+  }, [open])
+
+  const scanTargets = useMemo(() => {
+    const out: Array<{ key: string; kind: 'local' | 'remote'; deviceId?: string; label: string }> = []
+    if (typeof window !== 'undefined' && window.aaSetup) {
+      out.push({ key: '__local__', kind: 'local', ...(localDeviceId ? { deviceId: localDeviceId } : {}), label: t('settings.dev.thisDevice') })
+    }
+    for (const d of devices.raw) {
+      if (!d.online || d.revoked) continue
+      if (localDeviceId && d.id === localDeviceId) continue
+      if (!deviceSupportsCliScan(d)) continue
+      out.push({ key: `remote:${d.id}`, kind: 'remote', deviceId: d.id, label: d.name || d.id })
+    }
+    return out
+  }, [devices.raw, localDeviceId, t])
+
+  const activeScanTarget = useMemo(
+    () => scanTargets.find((x) => x.key === scanTargetKey) ?? scanTargets[0],
+    [scanTargets, scanTargetKey],
+  )
 
   // Equal-footed paired devices & Agents for custom Bot execution.
   const executorModel = useMemo(
@@ -124,32 +160,52 @@ export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
     if (!open || avatarTouched) return
     setAvatar(suggestBotAvatar(name, role, takenAvatars))
   }, [name, role, open, avatarTouched, takenAvatars])
-  const scanLocal = async () => {
-    if (!window.aaSetup) return
-    setScanBusy(true); setScanError('')
+  const runTargetScan = async (force = false) => {
+    const target = activeScanTarget
+    if (!target) return
+    setScanBusy(true); setScanError(''); setScanCliHome(undefined)
     try {
-      const list = (await setupValue(window.aaSetup.scanAgents())).filter((a) => a.installed || a.id === 'claude' || a.id === 'codex')
+      let rawList: ScanAgent[]
+      if (target.kind === 'local') {
+        if (!window.aaSetup) return
+        const setupExt = window.aaSetup as typeof window.aaSetup & {
+          scanAgents: (input?: { force?: boolean }) => Promise<SetupResult<ScanAgent[]>>
+        }
+        rawList = await setupValue(force ? setupExt.scanAgents({ force: true }) : window.aaSetup.scanAgents())
+      } else {
+        const res = await scanRemoteDeviceAgents(target.deviceId!, { force, includeMissing: true })
+        rawList = res.agents ?? []
+        if (res.cliHomeDir) setScanCliHome(res.cliHomeDir)
+      }
+      const list = rawList.filter((a) => a.installed || a.id === 'claude' || a.id === 'codex')
       setScan(list)
       setChosen(list.filter((a) => !a.selected && a.installed && a.readiness !== 'needs_login').map((a) => a.id))
     } catch (e) { setScanError(isApiError(e) ? e.code : 'E_SETUP_FAILED') } finally { setScanBusy(false) }
   }
-  useEffect(() => { if (open && tab === 'add') void scanLocal() }, [open, tab]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (open && tab === 'add' && activeScanTarget) void runTargetScan(false) }, [open, tab, activeScanTarget?.key]) // eslint-disable-line react-hooks/exhaustive-deps
   const connectChosen = async () => {
-    if (!window.aaSetup || connecting || chosen.length === 0) return
+    const target = activeScanTarget
+    if (!target || connecting || chosen.length === 0) return
     setConnecting(true); setScanError('')
     try {
       const newlyAdded = [...chosen]
-      const keep = scan.filter((a) => a.selected).map((a) => a.id)
-      await setupValue(window.aaSetup.enableAgents({ ids: [...keep, ...newlyAdded] }))
-      const st = await window.aaSetup.status().catch(() => null)
-      const localDeviceId = st?.ok ? st.value.deviceId : undefined
+      let targetDeviceId = target.deviceId
+      if (target.kind === 'local') {
+        if (!window.aaSetup) return
+        const keep = scan.filter((a) => a.selected).map((a) => a.id)
+        await setupValue(window.aaSetup.enableAgents({ ids: [...keep, ...newlyAdded] }))
+        const st = await window.aaSetup.status().catch(() => null)
+        if (st?.ok && st.value.deviceId) targetDeviceId = st.value.deviceId
+      } else {
+        await setRemoteDeviceEnabledAgents(target.deviceId!, { add: newlyAdded })
+      }
       toast(t('chat.bot.addAgent.connectedToast', { n: newlyAdded.length }))
-      await scanLocal()
-      await agents.refresh()
+      await runTargetScan(false)
+      await Promise.all([devices.refresh().catch(() => undefined), agents.refresh().catch(() => undefined)])
       if (onImportSessions) {
         onClose()
         onImportSessions({
-          ...(localDeviceId ? { deviceId: localDeviceId } : {}),
+          ...(targetDeviceId ? { deviceId: targetDeviceId } : {}),
           ...(newlyAdded.length === 1 ? { agentId: newlyAdded[0] } : {}),
           afterAgentConnect: true,
         })
@@ -360,17 +416,37 @@ export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
         ) : tab === 'add' ? (
           <div className="chat-bot-form">
             <p className="chat-bot-hint">{t('chat.bot.addAgent.hint')}</p>
-            {!window.aaSetup ? <p className="chat-bot-hint">{t('chat.bot.addAgent.unavailable')}</p> : (
+            {!activeScanTarget ? <p className="chat-bot-hint">{t('chat.bot.addAgent.unavailable')}</p> : (
               <>
+                {scanTargets.length > 1 && (
+                  <div className="chat-bot-field">
+                    <label className="field-label" htmlFor="chat-bot-scan-target">{t('chat.bot.addAgent.targetDevice')}</label>
+                    <SelectField
+                      id="chat-bot-scan-target"
+                      value={activeScanTarget.key}
+                      disabled={scanBusy || connecting}
+                      ariaLabel={t('chat.bot.addAgent.targetDevice')}
+                      sheetTitle={t('chat.bot.addAgent.targetDevice')}
+                      options={scanTargets.map((item) => ({ value: item.key, label: item.label }))}
+                      onChange={(v) => setScanTargetKey(v)}
+                    />
+                  </div>
+                )}
                 <div className="chat-bot-actions" style={{ justifyContent: 'flex-start', marginTop: 0 }}>
-                  <Button variant="secondary" size="sm" disabled={scanBusy || connecting} onClick={() => void scanLocal()}>{scanBusy ? t('chat.bot.addAgent.scanning') : t('chat.bot.addAgent.rescan')}</Button>
+                  <Button variant="secondary" size="sm" disabled={scanBusy || connecting} onClick={() => void runTargetScan(true)}>{scanBusy ? t('chat.bot.addAgent.scanning') : t('chat.bot.addAgent.rescan')}</Button>
                 </div>
                 {scanError && <p className="chat-bot-error" role="alert">{errText(t, scanError)}</p>}
-                {!scanBusy && scan.length === 0 && <p className="chat-bot-hint">{t('chat.bot.addAgent.nothing')}</p>}
+                {!scanBusy && scan.length === 0 && (
+                  <p className="chat-bot-hint">
+                    {activeScanTarget.kind === 'remote' && scanCliHome
+                      ? t('devicesModal.remoteEmptyHint', { home: scanCliHome })
+                      : t('chat.bot.addAgent.nothing')}
+                  </p>
+                )}
                 <ul className="chat-bot-agent-list">
                   {scan.map((a) => {
                     const connected = a.selected === true
-                    const canConnect = !connected && a.installed && a.readiness !== 'needs_login'
+                    const canConnect = !connected && a.installed && (activeScanTarget.kind === 'remote' || a.readiness !== 'needs_login')
                     const status = !a.installed ? t('chat.bot.addAgent.absent') : a.readiness === 'needs_login' ? t('chat.bot.addAgent.login') : a.readiness === 'unavailable' ? t('chat.bot.addAgent.agentUnavailable') : connected ? t('chat.bot.addAgent.connected') : t('chat.bot.addAgent.notConnected')
                     return <li key={a.id} className="chat-bot-agent">
                       <input type="checkbox" checked={connected || chosen.includes(a.id)} disabled={connected || !canConnect || connecting}

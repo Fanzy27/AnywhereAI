@@ -157,13 +157,19 @@ test('Today merges Todo Board & Calendar via desktop/tablet Focus|Board|Calendar
   assert.match(todayCss, /\.wb-cal-embed\b/)
 })
 
-test('Phase 4 Inbox desktop filter simplifies into 4 clear tabs (all / approve / accept / completed) while keeping MobileInboxView intact', async () => {
+test('Phase 4 Inbox desktop rail uses Scheme B (view switcher dropdown + dynamic type chips + eyebrow cards) while keeping MobileInboxView intact', async () => {
   const inboxMod = await loadBundled<{
     liveFilterForGroup: (group: string) => 'approve' | 'accept' | 'completed'
     matchesLiveFilter: (filter: 'all' | 'approve' | 'accept' | 'completed', group: 'decisions' | 'acceptances' | 'proposals' | 'candidates') => boolean
   }>(`export { liveFilterForGroup, matchesLiveFilter } from './src/pages/inbox/index.tsx'`)
+  const collabMod = await loadBundled<{
+    computeDesktopTypeChips: (
+      counts: Record<'decisions' | 'acceptances' | 'proposals' | 'candidates', number>,
+      activeFilter?: 'all' | 'decisions' | 'acceptances' | 'proposals' | 'candidates',
+    ) => { visible: boolean; chips: { id: string; count: number }[] }
+  }>(`export { computeDesktopTypeChips } from './src/pages/inbox/inboxCollabModel.ts'`)
 
-  // Deep-link group mapping into 4 simplified desktop tabs
+  // Deep-link group mapping stays intact
   assert.equal(inboxMod.liveFilterForGroup('decisions'), 'approve')
   assert.equal(inboxMod.liveFilterForGroup('acceptances'), 'accept')
   assert.equal(inboxMod.liveFilterForGroup('proposals'), 'accept')
@@ -185,19 +191,62 @@ test('Phase 4 Inbox desktop filter simplifies into 4 clear tabs (all / approve /
   assert.equal(inboxMod.matchesLiveFilter('accept', 'proposals'), true)
   assert.equal(inboxMod.matchesLiveFilter('accept', 'candidates'), true)
 
+  // Scheme B dynamic type chips: hidden when < 2 non-empty types, shown without 0-count dead chips when >= 2
+  const singleType = collabMod.computeDesktopTypeChips({ decisions: 0, acceptances: 3, proposals: 0, candidates: 0 }, 'all')
+  assert.equal(singleType.visible, false, 'homogeneous queue (only acceptances) must hide redundant type chips')
+  assert.deepEqual(singleType.chips, [{ id: 'acceptances', count: 3 }])
+
+  const multiType = collabMod.computeDesktopTypeChips({ decisions: 2, acceptances: 3, proposals: 0, candidates: 1 }, 'all')
+  assert.equal(multiType.visible, true, 'mixed queue must reveal dynamic type chips')
+  assert.deepEqual(multiType.chips, [
+    { id: 'decisions', count: 2 },
+    { id: 'acceptances', count: 3 },
+    { id: 'candidates', count: 1 },
+  ])
+
+  const activeSubFiltered = collabMod.computeDesktopTypeChips({ decisions: 0, acceptances: 2, proposals: 0, candidates: 0 }, 'acceptances')
+  assert.equal(activeSubFiltered.visible, true, 'explicitly selected sub-filter remains visible so user can clear it')
+
   const inboxSrc = readSrc('src/pages/inbox/index.tsx')
 
-  // LiveInbox desktop tabs render exactly all, approve, accept, completed
-  const liveTabsMatch = inboxSrc.match(/const filterTabs:[\s\S]*?=\s*\[([\s\S]*?)\]/)
-  assert.ok(liveTabsMatch?.[1], 'LiveInbox must define desktop filterTabs')
-  const liveTabIds = [...liveTabsMatch[1].matchAll(/id:\s*'([a-z]+)'/g)].map((m) => m[1])
-  assert.deepEqual(liveTabIds, ['all', 'approve', 'accept', 'completed'])
+  // LiveInbox desktop view switcher offers active / snoozed / completed views & compact top-right in-progress pill
+  const liveViewMatch = inboxSrc.match(/const viewOptions:[\s\S]*?=\s*\[([\s\S]*?)\]/)
+  assert.ok(liveViewMatch?.[1], 'LiveInbox must define desktop viewOptions')
+  const liveViewIds = [...liveViewMatch[1].matchAll(/id:\s*'([a-z]+)'/g)].map((m) => m[1])
+  assert.deepEqual(liveViewIds, ['active', 'snoozed', 'completed'])
+  assert.match(inboxSrc, /<InboxInProgressPill/)
+  assert.match(inboxSrc, /<InboxInProgressPanel/)
+  assert.match(inboxSrc, /className="inbox-qrow-eyebrow"/)
 
-  // DemoPage desktop tabs mirror the same 4 human-friendly tabs
-  const demoTabsMatch = inboxSrc.match(/const demoFilterTabs:[\s\S]*?=\s*\[([\s\S]*?)\]/)
-  assert.ok(demoTabsMatch?.[1], 'DemoPage must define desktop demoFilterTabs')
-  const demoTabIds = [...demoTabsMatch[1].matchAll(/id:\s*'([a-z]+)'/g)].map((m) => m[1])
-  assert.deepEqual(demoTabIds, ['all', 'approve', 'accept', 'completed'])
+  // DemoPage desktop view switcher mirrors active / snoozed / completed views
+  const demoViewMatch = inboxSrc.match(/const demoViewOptions:[\s\S]*?=\s*\[([\s\S]*?)\]/)
+  assert.ok(demoViewMatch?.[1], 'DemoPage must define desktop demoViewOptions')
+  const demoViewIds = [...demoViewMatch[1].matchAll(/id:\s*'([a-z]+)'/g)].map((m) => m[1])
+  assert.deepEqual(demoViewIds, ['active', 'snoozed', 'completed'])
+
+  // Scheme B InboxInProgressPill & InboxInProgressPanel SSR smoke check
+  const pillSsr = await loadBundled<{ renderPill: () => string; renderPanel: () => string }>(`
+    import React from 'react'
+    import { renderToStaticMarkup } from 'react-dom/server'
+    import { InboxInProgressPill, InboxInProgressPanel } from './src/pages/inbox/InboxInProgressBar.tsx'
+    const summary = {
+      inProgressCount: 1,
+      waitingLeaseCount: 1,
+      draftingCount: 0,
+      blockedCount: 1,
+      highlight: true,
+      items: [{ id: 'lease:1', kind: 'waiting_lease', title: 'Run release checks', blocked: true, waitingLease: true }],
+    }
+    export const renderPill = () => renderToStaticMarkup(<InboxInProgressPill summary={summary} expanded={false} onToggle={() => {}} />)
+    export const renderPanel = () => renderToStaticMarkup(<InboxInProgressPanel summary={summary} onClose={() => {}} />)
+  `)
+  const pillHtml = pillSsr.renderPill()
+  assert.match(pillHtml, /data-testid="inbox-in-progress-toggle"/)
+  assert.match(pillHtml, /data-highlight="true"/)
+  assert.match(pillHtml, />2</)
+  const panelHtml = pillSsr.renderPanel()
+  assert.match(panelHtml, /data-testid="inbox-in-progress-body"/)
+  assert.match(panelHtml, /Run release checks/)
 
   // MobileInboxView stays wired with independent MobileInboxFilterId state
   assert.match(inboxSrc, /const \[mobileFilter, setMobileFilter\] = useState<MobileInboxFilterId>\('all'\)/)

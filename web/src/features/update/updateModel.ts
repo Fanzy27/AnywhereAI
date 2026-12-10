@@ -16,6 +16,34 @@ export type UpdatePhase =
   | 'error'
 
 export type UpdateMode = 'in-app' | 'remind'
+export type UpdateInstallKind = 'swap' | 'installer' | 'apk' | null
+
+export type WebHotUpdatePhase =
+  | 'idle'
+  | 'available'
+  | 'downloading'
+  | 'verifying'
+  | 'applying'
+  | 'applied'
+  | 'rolled-back'
+  | 'error'
+
+export interface WebHotUpdateState {
+  phase: WebHotUpdatePhase
+  nativeVersion: string
+  activeWebVersion: string
+  usingHotBundle: boolean
+  pendingConfirm: boolean
+  available: boolean
+  availableVersion: string | null
+  minNativeVersion: string | null
+  downloadSize: number
+  unavailableReason: string | null
+  progress: UpdateProgress | null
+  error: UpdateError | null
+  lastAppliedAt: number | null
+  lastRollbackReason: string | null
+}
 
 export interface UpdateProgress {
   percent: number
@@ -71,7 +99,10 @@ export interface UpdaterState {
   platformKey: string
   mode: UpdateMode
   canInstallInApp: boolean
+  installKind?: UpdateInstallKind
   inAppUnavailableReason: string | null
+  needsInstallPermission?: boolean
+  mirrorPrefix?: string
   latestVersion: string | null
   tag: string | null
   publishedAt: string | null
@@ -87,6 +118,7 @@ export interface UpdaterState {
   justUpdated: JustUpdatedNotice | null
   reminder: ReminderState
   serverManifest: ServerReleaseManifest | null
+  webHotUpdate?: WebHotUpdateState | null
 }
 
 export interface ServerUpgradeContext {
@@ -175,6 +207,11 @@ export interface ElectronUpdaterBridge {
   download(opts?: { mirrorPrefix?: string }): Promise<UpdaterIpcResult<UpdaterState>>
   cancelDownload(): Promise<UpdaterIpcResult<UpdaterState>>
   installAndRestart(): Promise<UpdaterIpcResult<UpdaterState>>
+  setMirrorPrefix?(mirrorPrefix: string): Promise<UpdaterIpcResult<UpdaterState>>
+  applyWebHotUpdate?(opts?: { mirrorPrefix?: string }): Promise<UpdaterIpcResult<UpdaterState>>
+  cancelWebHotUpdate?(): Promise<UpdaterIpcResult<UpdaterState>>
+  confirmWebBundle?(): Promise<UpdaterIpcResult<UpdaterState>>
+  rollbackWebHotUpdate?(): Promise<UpdaterIpcResult<UpdaterState>>
   dismissReminder(opts?: { action?: 'later' | 'skip' }): Promise<UpdaterIpcResult<UpdaterState>>
   clearJustUpdated(): Promise<UpdaterIpcResult<UpdaterState>>
   openDownload(opts?: { preferReleasePage?: boolean }): Promise<UpdaterIpcResult<{ opened: boolean; url: string | null }>>
@@ -269,6 +306,30 @@ export function isNewerVersion(candidate: string | null | undefined, current: st
   return compareSemver(c.raw, cur.raw) > 0
 }
 
+export function isSafeHttpsUrl(rawUrl: unknown): boolean {
+  if (typeof rawUrl !== 'string') return false
+  const trimmed = rawUrl.trim()
+  if (!trimmed || trimmed.length > 2048 || /[\s\r\n\0-\x1f\x7f]/.test(trimmed)) return false
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:') return false
+    if (parsed.username || parsed.password) return false
+    return Boolean(parsed.hostname)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Safely POSIX-single-quote an HTTPS download URL for copyable shell commands (e.g. `.deb`).
+ * Returns `null` if the URL fails HTTPS validation or contains unsafe control characters.
+ */
+export function quotePosixShellUrl(rawUrl: unknown): string | null {
+  if (!isSafeHttpsUrl(rawUrl)) return null
+  const trimmed = String(rawUrl).trim()
+  return `'${trimmed.replace(/'/g, "'\\''")}'`
+}
+
 export function evaluateReminderCadence(
   prefs: ReminderPrefs | null | undefined,
   latestVersion: string | null | undefined,
@@ -278,19 +339,23 @@ export function evaluateReminderCadence(
   const skippedVersion = typeof prefs?.skippedVersion === 'string' && prefs.skippedVersion ? prefs.skippedVersion : null
   const snoozeUntil = typeof prefs?.snoozeUntil === 'number' && Number.isFinite(prefs.snoozeUntil) ? prefs.snoozeUntil : 0
   const snoozeCount = typeof prefs?.snoozeCount === 'number' && Number.isFinite(prefs.snoozeCount) ? Math.max(0, Math.floor(prefs.snoozeCount)) : 0
+  const lastSnoozedVersion = typeof prefs?.lastSnoozedVersion === 'string' && prefs.lastSnoozedVersion ? prefs.lastSnoozedVersion : null
 
   if (!latestVersion || !isNewerVersion(latestVersion, currentVersion)) {
     return { skippedVersion, snoozeUntil: 0, snoozeCount: 0, shouldPrompt: false, isSkipped: false }
   }
-  const isSkipped = Boolean(skippedVersion && compareSemver(latestVersion, skippedVersion) <= 0)
+  const parsedSkipped = skippedVersion ? parseSemver(skippedVersion) : null
+  const isSkipped = Boolean(parsedSkipped && compareSemver(latestVersion, parsedSkipped.raw) <= 0)
   if (isSkipped) {
     return { skippedVersion, snoozeUntil, snoozeCount, shouldPrompt: false, isSkipped: true }
   }
+  // Scope active snooze window to the version that was snoozed so a newer release prompts promptly.
+  const snoozeApplies = !lastSnoozedVersion || lastSnoozedVersion === latestVersion
   return {
     skippedVersion,
-    snoozeUntil,
-    snoozeCount,
-    shouldPrompt: snoozeUntil <= nowMs,
+    snoozeUntil: snoozeApplies ? snoozeUntil : 0,
+    snoozeCount: snoozeApplies ? snoozeCount : 0,
+    shouldPrompt: !snoozeApplies || snoozeUntil <= nowMs,
     isSkipped: false,
   }
 }
@@ -325,6 +390,9 @@ export interface NormalizedClientRelease {
   downloadUrl: string
   downloadFilename: string | null
   downloadSize: number
+  downloadSha256: string | null
+  strategy: UpdateMode
+  installKind: UpdateInstallKind
 }
 
 export function extractReleaseNotes(markdown: string, maxChars = 8_000): string {
@@ -341,13 +409,20 @@ export function normalizeClientRelease(raw: unknown, platformKey: string): Norma
   const obj = raw as Record<string, unknown>
 
   // Format 1: update-manifest.json
-  if (obj.schemaVersion === 1 && typeof obj.version === 'string' && obj.platforms && typeof obj.platforms === 'object') {
+  if (obj.schemaVersion === 1 && typeof obj.version === 'string' && obj.platforms && typeof obj.platforms === 'object' && !Array.isArray(obj.platforms)) {
     const parsed = parseSemver(obj.version)
     if (!parsed) return null
     const platforms = obj.platforms as Record<string, Record<string, unknown> | undefined>
     const asset = platforms[platformKey]
-    const releaseUrl = typeof obj.releaseUrl === 'string' && obj.releaseUrl ? obj.releaseUrl : DEFAULT_RELEASES_PAGE_URL
-    const downloadUrl = typeof asset?.url === 'string' && asset.url ? asset.url : releaseUrl
+    const releaseUrl = isSafeHttpsUrl(obj.releaseUrl) ? String(obj.releaseUrl).trim() : DEFAULT_RELEASES_PAGE_URL
+    const downloadUrl = isSafeHttpsUrl(asset?.url) ? String(asset?.url).trim() : releaseUrl
+    const sha256 = typeof asset?.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(asset.sha256)
+      ? asset.sha256.toLowerCase()
+      : null
+    const strategy: UpdateMode = asset?.strategy === 'in-app' ? 'in-app' : 'remind'
+    const rawKind = asset?.installKind
+    const installKind: UpdateInstallKind =
+      rawKind === 'swap' || rawKind === 'installer' || rawKind === 'apk' ? rawKind : null
     return {
       version: parsed.raw,
       tag: typeof obj.tag === 'string' && obj.tag ? obj.tag : `v${parsed.raw}`,
@@ -357,6 +432,9 @@ export function normalizeClientRelease(raw: unknown, platformKey: string): Norma
       downloadUrl,
       downloadFilename: typeof asset?.filename === 'string' ? asset.filename : null,
       downloadSize: typeof asset?.size === 'number' ? asset.size : 0,
+      downloadSha256: sha256,
+      strategy,
+      installKind,
     }
   }
 
@@ -364,7 +442,7 @@ export function normalizeClientRelease(raw: unknown, platformKey: string): Norma
   if (typeof obj.tag_name === 'string' && Array.isArray(obj.assets)) {
     const parsed = parseSemver(obj.tag_name)
     if (!parsed) return null
-    const releaseUrl = typeof obj.html_url === 'string' && obj.html_url ? obj.html_url : DEFAULT_RELEASES_PAGE_URL
+    const releaseUrl = isSafeHttpsUrl(obj.html_url) ? String(obj.html_url).trim() : DEFAULT_RELEASES_PAGE_URL
     const assets = obj.assets as Array<{ name?: string; browser_download_url?: string; size?: number }>
     const wantedName =
       platformKey === 'android'
@@ -374,16 +452,19 @@ export function normalizeClientRelease(raw: unknown, platformKey: string): Norma
           : platformKey === 'linux-x64-deb'
             ? 'AnywhereAI-linux-x64.deb'
             : null
-    const matched = wantedName ? assets.find((a) => a?.name === wantedName && typeof a.browser_download_url === 'string') : undefined
+    const matched = wantedName ? assets.find((a) => a?.name === wantedName && isSafeHttpsUrl(a.browser_download_url)) : undefined
     return {
       version: parsed.raw,
       tag: obj.tag_name,
       publishedAt: typeof obj.published_at === 'string' ? obj.published_at : null,
       releaseNotes: extractReleaseNotes(typeof obj.body === 'string' ? obj.body : ''),
       releaseUrl,
-      downloadUrl: matched?.browser_download_url || releaseUrl,
+      downloadUrl: matched?.browser_download_url?.trim() || releaseUrl,
       downloadFilename: matched?.name || null,
       downloadSize: typeof matched?.size === 'number' ? matched.size : 0,
+      downloadSha256: null,
+      strategy: 'remind',
+      installKind: null,
     }
   }
 
@@ -444,8 +525,18 @@ export function formatSpeed(bytesPerSecond: number): string {
   return `${formatBytes(bytesPerSecond)}/s`
 }
 
-export function hasVisibleUpdateBadge(st: Pick<UpdaterState, 'phase' | 'latestVersion' | 'currentVersion'>): boolean {
+export function hasVisibleUpdateBadge(
+  st: Pick<UpdaterState, 'phase' | 'latestVersion' | 'currentVersion' | 'webHotUpdate'>,
+): boolean {
   if (st.phase === 'downloading' || st.phase === 'verifying' || st.phase === 'downloaded' || st.phase === 'installing') {
+    return true
+  }
+  if (
+    st.webHotUpdate?.available ||
+    st.webHotUpdate?.phase === 'downloading' ||
+    st.webHotUpdate?.phase === 'verifying' ||
+    st.webHotUpdate?.phase === 'applying'
+  ) {
     return true
   }
   if (st.phase === 'available' || st.phase === 'error') {

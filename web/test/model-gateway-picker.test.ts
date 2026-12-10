@@ -85,10 +85,13 @@ async function loadBundle() {
         import { I18nProvider } from './src/lib/i18n'
         import { QuickApiModal } from './src/pages/settings/QuickApiModal'
         import { ModelApiForm } from './src/pages/settings/ModelConfiguration'
+        import { ApiError } from './src/lib/api/client'
+        import { SetupActionError } from './src/lib/setup'
         import {
           GATEWAY_PRESETS,
           MAX_ENABLED_MODELS,
           detectPresetForUrl,
+          extractModelGatewayError,
           isLikelyChatModel,
           isValidGatewayUrl,
           normGatewayUrl,
@@ -100,11 +103,14 @@ async function loadBundle() {
           renderToStaticMarkup,
           __setTestLang,
           I18nProvider,
+          ApiError,
+          SetupActionError,
           QuickApiModal,
           ModelApiForm,
           GATEWAY_PRESETS,
           MAX_ENABLED_MODELS,
           detectPresetForUrl,
+          extractModelGatewayError,
           isLikelyChatModel,
           isValidGatewayUrl,
           normGatewayUrl,
@@ -150,8 +156,26 @@ test('modelGateways helpers validate URLs, detect presets, filter non-chat model
   assert.equal(mod.detectPresetForUrl('https://api.anthropic.com/v1', 'anthropic'), 'anthropic')
   assert.equal(mod.detectPresetForUrl('https://dashscope.aliyuncs.com/compatible-mode/v1', 'openai'), 'qwen')
   assert.equal(mod.detectPresetForUrl('https://open.bigmodel.cn/api/paas/v4', 'openai'), 'zhipu')
+  assert.equal(mod.detectPresetForUrl('https://open.bigmodel.cn/api/coding/paas/v4', 'openai'), 'zhipu-coding')
+  assert.equal(mod.detectPresetForUrl('https://open.bigmodel.cn/api/anthropic', 'anthropic'), 'custom')
   assert.equal(mod.detectPresetForUrl('https://generativelanguage.googleapis.com/v1beta/openai', 'openai'), 'gemini')
   assert.equal(mod.detectPresetForUrl('https://my-gateway.corp.example/v1', 'openai'), 'custom')
+
+  // Structured gateway error extraction preserves both Desktop SetupActionError.detail and Hub ApiError.details.gatewayError/upstreamDetail
+  assert.deepEqual(
+    mod.extractModelGatewayError(new mod.SetupActionError({ code: 'E_MODEL_QUOTA', message: 'E_MODEL_QUOTA', detail: 'HTTP 429 (1113): 余额不足' })),
+    { code: 'E_MODEL_QUOTA', detail: 'HTTP 429 (1113): 余额不足' },
+  )
+  assert.deepEqual(
+    mod.extractModelGatewayError(
+      new mod.ApiError('E_VALIDATION', 'E_MODEL_REJECTED: HTTP 429 (1311): 当前订阅套餐暂未开放 glm-5.3-flash 权限', 400, {
+        gatewayError: 'E_MODEL_REJECTED',
+        status: 429,
+        upstreamDetail: 'HTTP 429 (1311): 当前订阅套餐暂未开放 glm-5.3-flash 权限',
+      }),
+    ),
+    { code: 'E_MODEL_REJECTED', detail: 'HTTP 429 (1311): 当前订阅套餐暂未开放 glm-5.3-flash 权限' },
+  )
 
   // DeepSeek small gateway -> auto-selects ALL real models (prefers deepseek-flash on V4 catalogs, deepseek-chat on legacy catalogs)
   const dsV4Pick = mod.pickInitialGatewaySelection(

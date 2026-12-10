@@ -425,7 +425,7 @@ export function DraftSession({
         toast(t('cx.login.stillNeeded', { name: agent.name }))
       }
     } catch (err) {
-      toast(isApiError(err) ? errText(t, err.code, undefined, err.message) : errText(t, 'E_NETWORK'), { tone: 'danger' })
+      toast(isApiError(err) ? errText(t, err.code, err.details, err.message) : errText(t, 'E_NETWORK'), { tone: 'danger' })
     } finally {
       setRechecking(false)
     }
@@ -622,7 +622,7 @@ export function DraftSession({
           onStop={() => undefined}
           onCommand={() => undefined}
           catalog={catalog.data ? { ...catalog.data, model: liveModel ?? catalog.data.model, effort: effort ?? catalog.data.effort, loading: catalog.loading } : undefined}
-          catalogNote={!deviceOnline ? t('pick.offline') : loginNeeded && !catalog.data?.models.length ? t('cx.model.needsLogin') : catalog.loading ? t('cx.model.loading') : catalog.error ? errText(t, catalog.error.code) : undefined}
+          catalogNote={!deviceOnline ? t('pick.offline') : loginNeeded && !catalog.data?.models.length ? t('cx.model.needsLogin') : catalog.loading ? t('cx.model.loading') : catalog.error ? errText(t, catalog.error.code, catalog.error.details, catalog.error.message) : undefined}
           onConfigure={(patch) => {
             const toPersist: AgentPreferencePatch = {}
             if (patch.model !== undefined) {

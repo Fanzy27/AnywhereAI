@@ -334,3 +334,12 @@ export function createProjectsApi(client: HubClient) {
 }
 
 export const projectsApi = createProjectsApi(hubClient)
+
+/** Resolve the i18n key for a project's governance boundary note across the 3 `codeWritePolicy` tiers. */
+export function projectBoundaryDenyKey(
+  codeWritePolicy?: 'project_code' | 'repo_markdown' | 'vault_only' | null,
+): 'projects.inspector.boundaryDeny.project_code' | 'projects.inspector.boundaryDeny.repo_markdown' | 'projects.inspector.boundaryDeny.vault_only' {
+  if (codeWritePolicy === 'vault_only') return 'projects.inspector.boundaryDeny.vault_only'
+  if (codeWritePolicy === 'repo_markdown') return 'projects.inspector.boundaryDeny.repo_markdown'
+  return 'projects.inspector.boundaryDeny.project_code'
+}

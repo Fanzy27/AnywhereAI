@@ -6,9 +6,11 @@ import { fileURLToPath } from 'node:url'
 import {
   buildEqualExecutorGroups,
   pickDefaultExecutorSelection,
+  resolveBotCatalogTarget,
   resolveCustomBotCreateStrategy,
   resolveExecutorSelection,
   shouldShowChiefNonServerAdvisory,
+  visibleAgentsForEnginePicker,
 } from '../src/features/bots/botExecutorPickerModel.ts'
 import type { Agent } from '../src/data/types.ts'
 import type { HubDevice } from '../src/lib/api/mappers.ts'
@@ -165,4 +167,83 @@ test('Context menu consolidation & creation modals wiring checks', () => {
   assert.equal(linePickerSrc.includes(' · '), false, 'BotExecutorLinePicker uses separated tags instead of middle-dot concatenation')
   assert.equal(botInfoSrc.includes('cleanMemoryMarkdown'), true, 'BotInfoTab strips boilerplate memory template headings & placeholders')
   assert.equal(sourcesSrc.includes("sources.tab.monitorAndProcess"), true, 'Sources detail consolidates 5 tabs into 3 clean tabs')
+
+  // Scheme A runtime form: handoff options tucked inside Advanced (default enabled) & model catalog dynamically tracks draft executor
+  const advPanelIdx = botExecModalSrc.indexOf('data-testid="bot-exec-advanced-panel"')
+  const handoffIdx = botExecModalSrc.indexOf('data-testid="bot-exec-handoff-options"')
+  assert.ok(advPanelIdx > 0 && handoffIdx > advPanelIdx, 'Handoff options must live inside Advanced panel while staying enabled by default')
+  assert.ok(botExecModalSrc.includes('useState(true)') && botExecModalSrc.includes('onSelectionChange'), 'Handoff defaults on and selection changes propagate to model catalog')
+  assert.equal(botExecModalSrc.includes('inlineHostOauthCompact'), false, 'BotExecutorModal omits unnecessary quiet OAuth footnote when engine is already signed in')
+  assert.equal(botExecModalSrc.includes('ag.loginHint'), false, 'Engine SelectField omits raw terminal loginHint subtext')
+  assert.ok(botExecModalSrc.includes('switchedBot: res.bot') && botExecModalSrc.includes('if (savedOk && onClose)'), 'Switching agent auto-saves model/effort config and closes dialog after handoff completes')
+  const uiSrc = readFileSync(resolve(here, '..', 'src/ui/index.tsx'), 'utf8')
+  assert.ok(uiSrc.includes('useModalDrag') && uiSrc.includes('modal-head-drag'), 'Desktop Overlay modals support smooth header dragging')
+  assert.ok(botSettingsSrc.includes('resolveBotCatalogTarget') && botSettingsSrc.includes('handleDraftExecutorChange'), 'BotSettingsModal updates model catalog when draft executor changes')
+})
+
+test('resolveBotCatalogTarget & visibleAgentsForEnginePicker sync model catalog on agent switch and hide locked placeholders', () => {
+  const allAgents = [
+    makeAgent({ id: 'dev_srv:chief', deviceId: 'dev_srv', kind: 'super', name: 'Anywhere' }),
+    makeAgent({ id: 'dev_mac:antigravity', deviceId: 'dev_mac', kind: 'cli', executorKind: 'acp', executorEngine: 'antigravity', name: 'Antigravity' }),
+  ]
+
+  // Switching draft from server DSH -> Mac Antigravity immediately queries Mac's antigravity catalog
+  assert.deepEqual(
+    resolveBotCatalogTarget({
+      draftExecutor: {
+        deviceId: 'dev_mac',
+        agentId: 'antigravity',
+        uiAgentId: 'dev_mac:antigravity',
+        executorKind: 'acp',
+        isCurrent: false,
+      },
+      savedDeviceId: 'dev_srv',
+      savedAgentId: 'bot_fewshot',
+      fallbackBotId: 'bot_fewshot',
+      allAgents,
+    }),
+    { agentId: 'antigravity', deviceId: 'dev_mac' },
+  )
+
+  // Previewing switch back to server DSH targets server's super/dsh runtime agent on dev_srv
+  assert.deepEqual(
+    resolveBotCatalogTarget({
+      draftExecutor: {
+        deviceId: 'dev_srv',
+        agentId: 'bot_fewshot',
+        executorKind: 'dsh-builtin',
+        isCurrent: false,
+      },
+      savedDeviceId: 'dev_mac',
+      savedAgentId: 'antigravity',
+      fallbackBotId: 'bot_fewshot',
+      allAgents,
+    }),
+    { agentId: 'chief', deviceId: 'dev_srv' },
+  )
+
+  // External MCP bots disable local model catalog probing
+  assert.deepEqual(
+    resolveBotCatalogTarget({
+      draftExecutor: {
+        deviceId: '',
+        agentId: 'external',
+        executorKind: 'external-mcp',
+        isCurrent: false,
+      },
+      savedDeviceId: 'dev_srv',
+      savedAgentId: 'bot_fewshot',
+      fallbackBotId: 'bot_fewshot',
+      allAgents,
+    }),
+    { agentId: undefined, deviceId: null },
+  )
+
+  // Unverified locked placeholder (e.g. Cursor Agent 暂未开放) is filtered out when actionable engines exist
+  const visible = visibleAgentsForEnginePicker([
+    { key: 'a1', deviceId: 'dev_mac', deviceName: 'Mac', agentId: 'claude', label: 'Claude Code', executionMode: 'local', executorKind: 'local-cli', executorEngine: 'claude', selectable: true, isCurrent: false, online: true },
+    { key: 'a2', deviceId: 'dev_mac', deviceName: 'Mac', agentId: 'antigravity', label: 'Antigravity', executionMode: 'local', executorKind: 'acp', executorEngine: 'antigravity', selectable: true, isCurrent: false, online: true },
+    { key: 'a3', deviceId: 'dev_mac', deviceName: 'Mac', agentId: 'cursor', label: 'Cursor Agent', executionMode: 'local', executorKind: 'acp', executorEngine: 'other', selectable: false, isCurrent: false, online: true, unavailableReason: 'unverified' },
+  ])
+  assert.deepEqual(visible.map((a) => a.agentId), ['claude', 'antigravity'])
 })

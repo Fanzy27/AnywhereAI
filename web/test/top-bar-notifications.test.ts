@@ -38,6 +38,8 @@ test('resolveNotificationTarget maps server notification kinds and refs to exact
   assert.deepEqual(resolveNotificationTarget({ id: 3, kind: 'reminder_due', ref: 'ses_abc' }), { page: 'chat', param: 'ses_abc' })
   assert.deepEqual(resolveNotificationTarget({ id: 4, kind: 'reminder_due', ref: null }), { page: 'today' })
   assert.deepEqual(resolveNotificationTarget({ id: 5, kind: 'calendar_soon', ref: null }), { page: 'calendar' })
+  assert.deepEqual(resolveNotificationTarget({ id: 51, kind: 'calendar_soon', ref: 'doc:calendar/2026-12' }), { page: 'calendar' })
+  assert.deepEqual(resolveNotificationTarget({ id: 52, kind: 'todo_due', ref: 'doc:inbox/tasks' }), { page: 'today', param: 'board' })
   assert.deepEqual(resolveNotificationTarget({ id: 6, kind: 'approval_waiting', ref: 'ses_9' }), { page: 'chat', param: 'ses_9' })
   assert.deepEqual(resolveNotificationTarget({ id: 7, kind: 'approval_waiting', ref: null }), { page: 'inbox' })
   assert.deepEqual(resolveNotificationTarget({ id: 8, kind: 'morning_brief', ref: '#/docs/journal/2026/12/2026-12-02' }), {

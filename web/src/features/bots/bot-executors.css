@@ -191,6 +191,50 @@
   padding-left: 18px;
 }
 
+.bot-exec-pair-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bot-exec-divider {
+  height: 1px;
+  background: var(--line);
+}
+
+.bot-exec-empty-inline {
+  min-height: 36px;
+  padding: 0 10px;
+  border-radius: var(--r-control, 8px);
+  border: 1px dashed var(--line-strong);
+  background: var(--surface-2);
+  color: var(--warn, #855616);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bot-exec-inline-link {
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 2px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex: none;
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.bot-exec-inline-link:hover {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text);
+}
+
 .bot-exec-inline-auth {
   padding: 9px 11px;
   border-radius: var(--r-control);
@@ -203,9 +247,58 @@
   gap: 8px;
 }
 
+.bot-exec-inline-auth.is-quiet {
+  padding: 2px 2px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-3);
+}
+
 .bot-exec-inline-auth.is-warn {
   border-color: color-mix(in srgb, var(--warn, #b7791f) 45%, var(--line));
   background: color-mix(in srgb, var(--warn, #b7791f) 7%, var(--surface-card));
+}
+
+.bot-exec-auth-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.bot-exec-auth-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.bot-exec-auth-ok {
+  color: var(--ok, #16734a);
+  flex: none;
+}
+
+.bot-exec-switching-bar {
+  padding: 8px 11px;
+  border-radius: var(--r-control);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.bot-model-loading {
+  height: 36px;
+  padding: 0 11px;
+  border-radius: var(--r-control, 8px);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-3);
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
 }
 
 .bot-exec-handoff-box {

@@ -128,7 +128,10 @@ button.list-row:hover, a.list-row:hover { background: var(--surface-2); }
 .check { width: 16px; height: 16px; border-radius: 5px; border: 1.4px solid var(--line-strong); display: inline-flex; align-items: center; justify-content: center; flex: none; color: transparent; transition: background-color var(--t-micro), border-color var(--t-micro), color var(--t-micro); background: var(--surface-input); position: relative; }
 .check::before { content: ""; position: absolute; inset: -12px; }
 .check:hover { border-color: var(--text-2); }
-.check[aria-checked="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.check.is-prio-high { border-color: var(--danger); box-shadow: inset 0 0 0 .35px var(--danger); }
+.check.is-prio-high:hover { border-color: var(--danger); }
+.check.is-prio-medium { border-color: var(--warn); }
+.check[aria-checked="true"] { background: var(--accent); border-color: var(--accent); box-shadow: none; color: var(--on-accent); }
 
 /* ---------- Skeleton ---------- */
 .skeleton { background: linear-gradient(90deg, var(--surface-2) 25%, var(--surface-3) 50%, var(--surface-2) 75%); background-size: 200% 100%; animation: skeleton 1.4s linear infinite; border-radius: var(--r-control); }
@@ -151,6 +154,10 @@ button.list-row:hover, a.list-row:hover { background: var(--surface-2); }
   animation: modal-rise-in var(--t-panel) var(--ease); overflow: hidden;
 }
 :root[data-theme="dark"] .modal { border-color: var(--line-strong); }
+.modal.is-dragging { will-change: transform; }
+.modal-head-drag { cursor: grab; user-select: none; -webkit-user-select: none; touch-action: none; }
+.modal.is-dragging .modal-head-drag { cursor: grabbing; }
+.modal-head-drag :is(button, a, input) { cursor: pointer; }
 .sheet {
   --modal-pad: 18px;
   position: fixed; z-index: 61; left: 0; right: 0; bottom: 0; max-height: 88vh; display: flex; flex-direction: column;

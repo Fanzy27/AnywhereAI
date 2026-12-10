@@ -54,6 +54,7 @@ import {
   subscribePendingConnectCode,
   isLoopbackUrl,
 } from '../../lib/api/join'
+import { getAppVersion } from '../../lib/appVersion'
 import { errText } from '../../features/live/errors'
 import { docSync } from '../../features/live/docSync'
 import { copyText, readClipboardText } from '../../lib/clipboard'
@@ -459,7 +460,7 @@ export default function Onboarding({
         })
         return
       } else {
-        const joined = await exchangeConnectionCode(parsed, { deviceName: deviceName.trim() || undefined, appVersion: '0.1.0' })
+        const joined = await exchangeConnectionCode(parsed, { deviceName: deviceName.trim() || undefined, appVersion: getAppVersion() })
         hub = { url: parsed.url, token: joined.clientToken ?? joined.deviceToken }
       }
     } else {

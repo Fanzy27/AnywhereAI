@@ -370,6 +370,7 @@ test('SSR: AcceptanceTab, Inspector acceptance tab, Transcript inline pills, and
     import { Inspector } from './src/features/inspector/Inspector'
     import { Transcript } from './src/features/chat/Transcript'
     import { ProjectContextBar } from './src/features/chat/ProjectContextBar'
+    import { SessionLeaseStatusPills } from './src/features/chat/SessionOwnershipControls'
     import type { InspectorStore } from './src/features/inspector/useInspector'
     import type { TNode } from './src/lib/agentEvents'
     import type { Agent, Device, ProjectView, Session } from './src/data/types'
@@ -540,22 +541,61 @@ test('SSR: AcceptanceTab, Inspector acceptance tab, Transcript inline pills, and
       const ctxBotHtml = renderToStaticMarkup(
         <I18nProvider lang="zh">
           <ProjectContextBar
-            botProject={proj}
             session={sess}
             agent={botAgent}
             devices={devices}
             go={noopGo}
-            onNewProjectSession={() => {}}
             onOpenProjectSettings={() => {}}
             pendingAcceptancesCount={2}
             onOpenAcceptance={() => {}}
-            projectSessionsCount={4}
-            onOpenProjectSessions={() => {}}
           />
         </I18nProvider>
       )
 
       const ctxChildHtml = renderToStaticMarkup(
+        <StoreProvider>
+          <I18nProvider lang="zh">
+            <ProjectContextBar
+              ownerProject={proj}
+              session={sess}
+              agent={cliAgent}
+              devices={devices}
+              go={noopGo}
+              onOpenProjectSettings={() => {}}
+              pendingAcceptancesCount={2}
+              onOpenAcceptance={() => {}}
+              onBackToProjectBot={() => {}}
+              todos={[{
+                id: 'td_1',
+                text: '跑小规模实验',
+                done: true,
+                state: 'done',
+                by: 'human',
+                activeSessionId: 'ses_child_1',
+              }]}
+              ownershipControl={(
+                <SessionLeaseStatusPills
+                  compact
+                  ownership={{
+                    mode: 'bot_dispatched',
+                    isBotOwned: true,
+                    isUserOwned: false,
+                    hasHumanLease: false,
+                    isPausedByHuman: true,
+                    queuedWriteCount: 0,
+                    queuedWrites: [],
+                    mobilePillKind: 'paused',
+                  }}
+                  onTakeOver={() => {}}
+                  onHandBack={() => {}}
+                />
+              )}
+            />
+          </I18nProvider>
+        </StoreProvider>
+      )
+
+      const ctxNoBadgeHtml = renderToStaticMarkup(
         <I18nProvider lang="zh">
           <ProjectContextBar
             ownerProject={proj}
@@ -563,24 +603,6 @@ test('SSR: AcceptanceTab, Inspector acceptance tab, Transcript inline pills, and
             agent={cliAgent}
             devices={devices}
             go={noopGo}
-            onNewProjectSession={() => {}}
-            onOpenProjectSettings={() => {}}
-            pendingAcceptancesCount={2}
-            onOpenAcceptance={() => {}}
-            onBackToProjectBot={() => {}}
-          />
-        </I18nProvider>
-      )
-
-      const ctxNoBadgeHtml = renderToStaticMarkup(
-        <I18nProvider lang="zh">
-          <ProjectContextBar
-            botProject={proj}
-            session={sess}
-            agent={botAgent}
-            devices={devices}
-            go={noopGo}
-            onNewProjectSession={() => {}}
             onOpenProjectSettings={() => {}}
           />
         </I18nProvider>
@@ -611,14 +633,18 @@ test('SSR: AcceptanceTab, Inspector acceptance tab, Transcript inline pills, and
   assert.match(out.transcriptHtml, /data-acceptance-id="acc_101"/)
   assert.match(out.transcriptHtml, /原地验收 →/)
 
-  assert.match(out.ctxBotHtml, /data-testid="ctx-open-acceptance"/)
-  assert.match(out.ctxBotHtml, /待验收 \(2\)/)
-  assert.match(out.ctxBotHtml, /data-testid="ctx-open-project-sessions"/)
-  assert.match(out.ctxBotHtml, /执行会话 \(4\)/)
+  assert.equal(out.ctxBotHtml, '', 'ProjectContextBar renders nothing when ownerProject is absent (Project Bot has 0px top bar)')
 
   assert.match(out.ctxChildHtml, /data-testid="ctx-open-acceptance"/)
+  assert.match(out.ctxChildHtml, /待验收 2/)
   assert.match(out.ctxChildHtml, /data-testid="ctx-back-to-keeper"/)
-  assert.match(out.ctxChildHtml, /返回项目管家/)
+  assert.match(out.ctxChildHtml, /返回「论文项目A」项目管家/)
+  assert.match(out.ctxChildHtml, /data-testid="ctx-todo-pill"/)
+  assert.match(out.ctxChildHtml, /已完成/)
+  assert.match(out.ctxChildHtml, /data-testid="session-lease-paused"/)
+  assert.match(out.ctxChildHtml, /已中止/)
+  assert.match(out.ctxChildHtml, /接管/)
+  assert.doesNotMatch(out.ctxChildHtml, /返回项目管家/, 'no redundant right-side Back to Keeper button')
 
   assert.doesNotMatch(out.ctxNoBadgeHtml, /data-testid="ctx-open-acceptance"/, 'hides pending pill when count is omitted/0')
 })

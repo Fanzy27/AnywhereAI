@@ -22,6 +22,7 @@ import {
   GATEWAY_PRESETS,
   MAX_ENABLED_MODELS,
   detectPresetForUrl,
+  extractModelGatewayError,
   isLikelyChatModel,
   isValidGatewayUrl,
   normGatewayUrl,
@@ -65,7 +66,10 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
     { kind: 'idle' } | { kind: 'ok'; count: number } | { kind: 'fail'; reason: string }
   >({ kind: 'idle' })
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
+  const [errorState, setErrorState] = useState<{ code: string; detail: string }>({ code: '', detail: '' })
+  const error = errorState.code
+  const errorDetail = errorState.detail
+  const setError = useCallback((code: string, detail = '') => setErrorState({ code, detail }), [])
   const [readyClis, setReadyClis] = useState<ScanAgent[]>([])
 
   const fetchSeqRef = useRef(0)
@@ -161,7 +165,7 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
     return () => window.removeEventListener('keydown', onKey, true)
   }, [open, busy, onClose])
 
-  const canReuseSavedKey = configured && savedUrl !== '' && normGatewayUrl(url) === normGatewayUrl(savedUrl)
+  const canReuseSavedKey = configured && savedUrl !== '' && normGatewayUrl(url, protocol) === normGatewayUrl(savedUrl, protocol)
   const hasKey = key.trim().length >= 8 || canReuseSavedKey
   const urlValid = isValidGatewayUrl(url)
 
@@ -170,9 +174,9 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
       if (force) setFetchInfo({ kind: 'fail', reason: errText(t, 'E_MODELS_UNSUPPORTED') })
       return
     }
-    const cleanUrl = normGatewayUrl(url)
+    const cleanUrl = normGatewayUrl(url, protocol)
     const cleanKey = key.trim()
-    const reuse = configured && savedUrl !== '' && cleanUrl === normGatewayUrl(savedUrl)
+    const reuse = configured && savedUrl !== '' && cleanUrl === normGatewayUrl(savedUrl, protocol)
     if (!isValidGatewayUrl(cleanUrl) || (cleanKey.length < 8 && !reuse)) return
     const sig = `${protocol}|${cleanUrl}|${cleanKey ? `k:${cleanKey.length}:${cleanKey.slice(0, 6)}:${cleanKey.slice(-4)}` : 'saved'}`
     if (!force && sig === lastFetchSigRef.current) return
@@ -192,7 +196,7 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
       setGatewayModels(r.models)
       setFetchInfo({ kind: 'ok', count: r.models.length })
       const fetchedIds = new Set(r.models.map((m) => m.id))
-      const sameGateway = cleanUrl === lastFetchedUrlRef.current || (configured && cleanUrl === normGatewayUrl(savedUrl))
+      const sameGateway = cleanUrl === lastFetchedUrlRef.current || (configured && cleanUrl === normGatewayUrl(savedUrl, protocol))
       const retainedSelected = sameGateway
         ? selectedRef.current
         : selectedRef.current.filter((id) => fetchedIds.has(id))
@@ -207,8 +211,9 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
       setPrimaryModel(picked.primary)
     } catch (e) {
       if (seq !== fetchSeqRef.current) return
-      const code = e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_MODELS_UNSUPPORTED'
-      setFetchInfo({ kind: 'fail', reason: errText(t, code) })
+      const parsed = extractModelGatewayError(e, 'E_MODELS_UNSUPPORTED')
+      const base = errText(t, parsed.code)
+      setFetchInfo({ kind: 'fail', reason: parsed.detail ? `${base} (${parsed.detail})` : base })
     } finally {
       if (seq === fetchSeqRef.current) setFetching(false)
     }
@@ -336,7 +341,7 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
 
   const submit = async () => {
     if (!bridge || busy) return
-    const cleanUrl = normGatewayUrl(url)
+    const cleanUrl = normGatewayUrl(url, protocol)
     const cleanKey = key.trim()
     const pendingCustom = parseCustomModelIds(customInput)
     let effectiveSelected = selected
@@ -382,8 +387,8 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
       notifyDesktopModelConfigured({ configured: true, model: activeDefault, models: finalModels })
       onReadyApi({ model: activeDefault, models: finalModels, latencyMs: r.latencyMs })
     } catch (e) {
-      const code = e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_MODEL_CONNECTION'
-      setError(code)
+      const parsed = extractModelGatewayError(e, 'E_MODEL_CONNECTION')
+      setError(parsed.code, parsed.detail)
     } finally {
       setBusy(false)
     }
@@ -662,7 +667,7 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
                 ? t('first.error.keychain')
                 : error === 'E_NEED_MODEL'
                   ? t('first.model.needModel')
-                  : t('first.error', { code: errText(t, error) })}
+                  : t('first.error', { code: errorDetail ? `${errText(t, error)} — ${errorDetail}` : errText(t, error) })}
             </p>
           )}
 

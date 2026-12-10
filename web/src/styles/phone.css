@@ -339,21 +339,14 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
 .app-phone .wb-sch-row:active { background: var(--surface-3); }
 .app-phone .wb-sch-time { font-size: 12.5px; text-align: left; color: var(--ph-gray); }
 .app-phone .wb-sch-title { font-size: 13.5px; font-weight: 400; }
-/* to-do rows: crisp compact 18px visual checkbox inside a true 44×44pt button box, tight two-line meta */
+/* to-do rows: unified 2-column CSS Grid (.tr-row.is-phone) — zero negative margins, clean warm paper separators */
 .app-phone .wb-todo-add-in { min-height: 44px; padding: 10px 2px; border-bottom-color: var(--ph-sep); }
 .app-phone .wb-todo-add-in::placeholder { font-size: 13.5px; color: var(--ph-gray); }
-.app-phone .wb-todo-row { flex-wrap: wrap; row-gap: 2px; column-gap: 10px; min-height: 44px; padding: 4px 0; border-bottom-color: var(--ph-sep); align-items: flex-start; }
-.app-phone .wb-todo-row > .check { flex: none; position: relative; width: var(--tap); height: var(--tap); margin: 0 -13px -12px -13px; border: 0; border-radius: 0; background: transparent; display: inline-flex; align-items: center; justify-content: center; }
-.app-phone .wb-todo-row > .check::before { content: ""; position: absolute; left: 50%; top: 50%; width: 18px; height: 18px; transform: translate(-50%, -50%); border-radius: 5.5px; border: 1.4px solid var(--line-strong); background: var(--surface-input); transition: background-color var(--t-micro), border-color var(--t-micro); }
-.app-phone .wb-todo-row > .check[aria-checked="true"] { background: transparent; border-color: transparent; color: var(--on-accent); }
-.app-phone .wb-todo-row > .check[aria-checked="true"]::before { background: var(--accent); border-color: var(--accent); }
-.app-phone .wb-todo-row > .check svg { position: relative; z-index: 1; }
-.app-phone .wb-todo-open { position: relative; display: inline-flex; align-items: center; min-height: var(--tap); padding: 6px 0; text-align: left; }
-.app-phone .wb-todo-open::after { content: ""; position: absolute; inset: -2px 0; }
-.app-phone .wb-todo-text { flex: 1 1 calc(100% - 34px); min-width: 0; font-size: 13.5px; line-height: 1.4; font-weight: 400; }
-.app-phone .wb-todo-due { margin-left: 28px; font-size: 11.5px; }
-.app-phone .wb-todo-row .tl-chip, .app-phone .wb-todo-row .tl-start { max-width: calc(100% - 110px); min-height: 22px; font-size: 11px; }
-.app-phone .wb-todo-row .tl-chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-phone .wb-widget .tr-row.is-phone { border-bottom-color: var(--ph-sep); }
+.app-phone .wb-widget .tr-row-wrap:last-child .tr-row { border-bottom: 0; }
+.app-phone .tb-list { border-color: var(--ph-card-border); border-radius: var(--ph-card-radius); background: var(--ph-cell); box-shadow: var(--ph-card-shadow); }
+.app-phone .tb-list .tr-row.is-phone { border-bottom-color: var(--ph-sep); }
+.app-phone .tb-quick-add { border-color: var(--ph-card-border); border-radius: var(--ph-card-radius); background: var(--ph-cell); box-shadow: var(--ph-card-shadow); }
 .app-phone .wb-inbox-row { min-height: 44px; }
 .app-phone .wb-phone-seg { background: var(--ph-fill); border-radius: 999px; padding: 3px; }
 .app-phone .wb-phone-seg-btn { position: relative; min-height: 38px; min-width: 44px; font-size: 12.5px; font-weight: 500; color: var(--text-2); border-radius: 999px; }
