@@ -67,6 +67,7 @@ export interface ProjectBoardData {
     defaultAgentId?: string | null
     routingHint?: string
     autonomyMode?: string
+    codeWritePolicy?: 'vault_only' | 'repo_markdown' | 'project_code'
     statusSummary?: string
     statusMeta?: { focus?: string; blockers?: string[]; nextSteps?: string[] }
   }
@@ -75,7 +76,7 @@ export interface ProjectBoardData {
   agents: Array<{ id: string; name?: string; kind: string; state?: string }>
   sessions: Array<{ id: string; agentId: string; title: string; cwd: string | null; state: string; writes?: boolean; lastAt?: number; pendingCount: number; projectPin?: string }>
   waitingApprovals: Array<{ sessionId: string; requestId: string; kind: string; title?: string; action?: string; detail?: string; askedAt?: number }>
-  pendingAcceptances?: Array<{ id: string; cardKind: 'acceptance' | 'blocker'; turnState: 'needs_user' | 'waiting_agent' | 'stale_no_reply'; title: string; sessionId?: string | null; taskId?: string | null; todoIds?: string[] }>
+  pendingAcceptances?: Array<{ id: string; cardKind: 'acceptance' | 'blocker'; turnState: 'drafting' | 'needs_user' | 'waiting_agent' | 'reworking' | 'stale_no_reply'; title: string; sessionId?: string | null; taskId?: string | null; todoIds?: string[] }>
   docOverview: { path: string | null; exists: boolean; revision?: number; summary?: string; openTodos?: number; redacted?: boolean }
 }
 

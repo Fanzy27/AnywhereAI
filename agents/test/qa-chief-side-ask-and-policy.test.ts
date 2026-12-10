@@ -243,3 +243,17 @@ test('host.mjs bot.delete looks up latestBotsById before checking isMonitorBot /
     `bot.delete must look up latestBotsById.get(agentId) so dynamically discovered 信息源Bot/简报Bot cannot be deleted when env IDs are unset:\n${delBlock}`,
   )
 })
+
+test('host.mjs, device.mjs, and desktop setup.cjs guard runtime-state syncs with deletedBotIds so deleted bots are never resurrected', () => {
+  const hostSrc = readFileSync(new URL('../runtime/host.mjs', import.meta.url), 'utf8')
+  const deviceSrc = readFileSync(new URL('../runtime/device.mjs', import.meta.url), 'utf8')
+  const setupSrc = readFileSync(new URL('../../desktop/src/setup.cjs', import.meta.url), 'utf8')
+
+  assert.ok(hostSrc.includes('const deletedBotIds=new Set()'), 'host.mjs must track deletedBotIds')
+  assert.ok(hostSrc.includes('state.bots=filterDeletedBots(state.bots)'), 'host.mjs refresh() must strip deletedBotIds before emitting runtime-state')
+  assert.ok(deviceSrc.includes('const deletedBotIds = new Set()'), 'device.mjs must track deletedBotIds')
+  assert.ok(deviceSrc.includes('!deletedBotIds.has(bot.id)'), 'device.mjs applyBots() must filter deletedBotIds')
+  assert.ok(setupSrc.includes('const deletedBotIds = new Set();'), 'desktop/src/setup.cjs must track deletedBotIds')
+  assert.ok(setupSrc.includes('!deletedBotIds.has(bot.id)'), 'desktop/src/setup.cjs applyRuntimeBots() must filter deletedBotIds')
+  assert.ok(setupSrc.includes('dsh.latestRuntimeBots'), 'desktop/src/setup.cjs adapters() must prefer latestRuntimeBots over stale boot ready.bots')
+})

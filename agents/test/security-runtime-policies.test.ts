@@ -192,7 +192,7 @@ test('Gate 2 + Gate 4 runtime policies: Project Bot, Monitor, Reporter, and Subo
       botId: 'bot_p1',
       setSandboxMode: (_s: any, m: string) => pModes.push(m),
     })
-    assert.deepEqual(pModes, ['workspace-write'])
+    assert.deepEqual(pModes, ['danger-full-access'])
     const pGuard = p.preExecHandlers[0]!
     assert.equal((await pGuard({ name: 'read', input: { path: '/etc/anywhereai/core.env' } }, nextAllow)).kind, 'deny')
     assert.equal((await pGuard({ name: 'read', input: { path: join(homedir(), '.ssh/id_rsa') } }, nextAllow)).kind, 'deny')
@@ -200,11 +200,25 @@ test('Gate 2 + Gate 4 runtime policies: Project Bot, Monitor, Reporter, and Subo
     assert.equal((await pGuard({ name: 'write', input: { path: join(vault, 'bots/org.md') } }, nextAllow)).kind, 'deny')
     assert.equal((await pGuard({ name: 'write', input: { path: join(vault, 'projects/beta/doc.md') } }, nextAllow)).kind, 'deny')
     assert.equal((await pGuard({ name: 'write', input: { path: join(vault, 'memory.md') } }, nextAllow)).kind, 'deny')
-    assert.equal((await pGuard({ name: 'write', input: { path: '/tmp/outside-repo.txt' } }, nextAllow)).kind, 'deny')
     assert.deepEqual(await pGuard({ name: 'write', input: { path: join(vault, 'projects/alpha/notes.md') } }, nextAllow), { kind: 'allow' })
     assert.deepEqual(await pGuard({ name: 'write', input: { path: join(vault, 'projects/alpha/config.md') } }, nextAllow), { kind: 'allow' })
-    assert.deepEqual(await pGuard({ name: 'write', input: { path: join(projectRepo, 'src/index.ts') } }, nextAllow), { kind: 'allow' })
     assert.deepEqual(await pGuard({ name: 'write', input: { path: join(vault, 'bots/bot_p1/memory.md') } }, nextAllow), { kind: 'allow' })
+    // Default-open (`project_code`): allows normal project & non-sensitive disk access while keeping sensitive host paths & Vault scope blocked
+    assert.deepEqual(await pGuard({ name: 'read', input: { path: join(projectRepo, 'src/index.ts') } }, nextAllow), { kind: 'allow' })
+    assert.deepEqual(await pGuard({ name: 'write', input: { path: join(projectRepo, 'src/index.ts') } }, nextAllow), { kind: 'allow' })
+    assert.deepEqual(await pGuard({ name: 'write', input: { path: '/tmp/normal-scratch.txt' } }, nextAllow), { kind: 'allow' })
+    assert.equal((await pGuard({ name: 'write', input: { path: join(homedir(), '.zshrc') } }, nextAllow)).kind, 'deny')
+    // Opt-in Tier `vault_only`: denies repo & non-Vault writes while keeping reads & Vault writes allowed, and tightens sandbox to `workspace-write`
+    enforceProjectBotPolicy({ agent: p.agent, vault, docPath: 'projects/alpha', configDocPath: 'projects/alpha/config', rootPath: projectRepo, botId: 'bot_p1', codeWritePolicy: 'vault_only' })
+    assert.deepEqual(pModes, ['danger-full-access', 'workspace-write'])
+    assert.equal((await pGuard({ name: 'write', input: { path: join(projectRepo, 'src/index.ts') } }, nextAllow)).kind, 'deny')
+    assert.equal((await pGuard({ name: 'write', input: { path: join(projectRepo, 'README.md') } }, nextAllow)).kind, 'deny')
+    assert.equal((await pGuard({ name: 'write', input: { path: '/tmp/outside-repo.txt' } }, nextAllow)).kind, 'deny')
+    // Opt-in Tier `repo_markdown`: allows Markdown inside project root, still denies code & out-of-root writes
+    enforceProjectBotPolicy({ agent: p.agent, vault, docPath: 'projects/alpha', configDocPath: 'projects/alpha/config', rootPath: projectRepo, botId: 'bot_p1', codeWritePolicy: 'repo_markdown' })
+    assert.deepEqual(await pGuard({ name: 'write', input: { path: join(projectRepo, 'README.md') } }, nextAllow), { kind: 'allow' })
+    assert.equal((await pGuard({ name: 'write', input: { path: join(projectRepo, 'src/index.ts') } }, nextAllow)).kind, 'deny')
+    assert.equal((await pGuard({ name: 'write', input: { path: '/tmp/outside-repo.txt' } }, nextAllow)).kind, 'deny')
 
     // 2. Monitor Bot policy (read-only strictly inside non-sealed Vault)
     const m = createFakeAgent('bot_mon', vault)

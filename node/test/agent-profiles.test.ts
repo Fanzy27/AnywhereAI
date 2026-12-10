@@ -82,13 +82,22 @@ test('parseCliVersion, compareCliVersions, and matchesVersionRange handle semver
 })
 
 test('validateAgentProfile enforces safety rules while allowing built-in overrides and extends profiles', () => {
-  // Built-in override without repeating command/name
+  // Built-in override without repeating command/name (including all 7 native* capability overrides)
   const override = validateAgentProfile(
     {
       id: 'antigravity',
       extraArgs: ['--sandbox'],
+      capabilities: {
+        nativeFs: true,
+        nativeExec: true,
+        nativeWeb: true,
+        nativeBrowser: true,
+        nativeSchedule: true,
+        nativeReminder: false,
+        nativeMonitor: true,
+      },
       versionRules: [
-        { whenVersion: '>=1.6.0', capabilities: { fork: 'native', imagePrompts: true } },
+        { whenVersion: '>=1.6.0', capabilities: { fork: 'native', imagePrompts: true, nativeBrowser: true } },
       ],
     },
     KNOWN_PROFILE_BASE_IDS,
@@ -96,6 +105,19 @@ test('validateAgentProfile enforces safety rules while allowing built-in overrid
   assert.equal(override.id, 'antigravity')
   assert.deepEqual(override.extraArgs, ['--sandbox'])
   assert.equal(override.versionRules?.length, 1)
+  assert.equal(override.capabilities?.nativeFs, true)
+  assert.equal(override.capabilities?.nativeExec, true)
+  assert.equal(override.capabilities?.nativeWeb, true)
+  assert.equal(override.capabilities?.nativeBrowser, true)
+  assert.equal(override.capabilities?.nativeSchedule, true)
+  assert.equal(override.capabilities?.nativeReminder, false)
+  assert.equal(override.capabilities?.nativeMonitor, true)
+
+  // Non-boolean native* capability override must be rejected
+  assert.throws(
+    () => validateAgentProfile({ id: 'antigravity', capabilities: { nativeSchedule: 'yes' as unknown as boolean } }, KNOWN_PROFILE_BASE_IDS),
+    (err: unknown) => (err as { code?: string })?.code === 'E_VALIDATION',
+  )
 
   // Coexisting version extending antigravity
   const canary = validateAgentProfile(

@@ -348,6 +348,7 @@ export function buildNodeInjectionAck(
     mcpServersSupported: boolean
     mountedTools?: readonly string[] | undefined
     mountedMemoryTools?: readonly string[] | undefined
+    probedNativeTools?: readonly string[] | undefined
     mcpServerStatuses?: readonly { name: string; status: string; error?: string | undefined; toolCount?: number | undefined }[] | undefined
     isolated?: boolean | undefined
     liveVerified?: boolean | undefined
@@ -359,6 +360,9 @@ export function buildNodeInjectionAck(
   const mountedTools = opts.mountedTools !== undefined
     ? [...opts.mountedTools]
     : (opts.mcpServersSupported && Array.isArray(envelope.expectedTools) ? [...envelope.expectedTools] : [])
+  const probedNativeTools = Array.isArray(opts.probedNativeTools)
+    ? [...new Set(opts.probedNativeTools.map((t) => t.trim()).filter(Boolean))]
+    : undefined
   return {
     receiptId: envelope.receiptId,
     appliedBundleHash: envelope.bundleHash,
@@ -366,6 +370,7 @@ export function buildNodeInjectionAck(
     appliedSections,
     mountedTools,
     ...(opts.mountedMemoryTools !== undefined ? { mountedMemoryTools: [...opts.mountedMemoryTools] } : {}),
+    ...(probedNativeTools && probedNativeTools.length > 0 ? { probedNativeTools } : {}),
     ...(opts.mcpServerStatuses !== undefined
       ? {
           mcpServerStatuses: opts.mcpServerStatuses.map((s) => ({

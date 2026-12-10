@@ -9,11 +9,12 @@
  *    `HOME` (Codex — resilient even when `codex` is a gateway wrapper script setting `CODEX_HOME=$HOME/.codex-gw`).
  *  - Strict MCP mounting: mounts ONLY `anywhere` (`/api/v1/mcp`), `anywhere-memory` (`/api/v1/bots/:id/mcp`),
  *    and this Bot's explicitly bound external MCP relays, authenticated with THIS Bot's own revocable bearer token.
- *  - Zero personal MCP servers, zero personal hooks/plugins/CLAUDE.md, zero host shell/file tool access.
+ *  - Zero personal MCP servers and zero personal hooks/plugins/CLAUDE.md; preserves executor native tools on normal
+ *    project/workspace paths while guarding sensitive host credential/config/rc/system paths.
  */
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
 import type { BotKind, ParamsOf } from '@anywhereai/protocol'
 
 export type RawBotRuntimeParam = NonNullable<ParamsOf<'node.session.open'>['botRuntime']>
@@ -39,8 +40,11 @@ export interface ResolvedBotRuntime {
   } | undefined
   readonly rootDir: string
   readonly homeDir: string
+  readonly hostHomeDir?: string | undefined
   readonly configDir: string
   readonly workspaceDir: string
+  /** Effective working directory for this Bot session (bound project `rootPath` when provided & valid, else `workspaceDir`). */
+  readonly workingDir?: string | undefined
   readonly mcpConfigPath: string
   readonly isolatedEnv: Record<string, string>
   readonly allowedMcpServerNames: readonly string[]
@@ -113,7 +117,8 @@ export function buildScrubbedBotEnv(homeDir: string, parentEnv: NodeJS.ProcessEn
 /**
  * Check whether a tool name belongs strictly to one of this Bot's authorized MCP servers
  * (`mcp__anywhere__*`, `mcp__anywhere-memory__*`, or bound `mcp__ext_<slug>__*`).
- * Host built-in tools (`Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep`, `WebFetch`, etc.) ALWAYS return false.
+ * Returns false for non-MCP native tools and unauthorized MCP servers.
+ * Use `evaluateBotToolPermission` for full Bot tool authorization (allowing native tools on non-sensitive paths).
  */
 export function isAllowedBotMcpTool(toolName: string, allowedServerNames: readonly string[]): boolean {
   if (!toolName.startsWith('mcp__')) return false
@@ -126,17 +131,99 @@ export function isAllowedBotMcpTool(toolName: string, allowedServerNames: readon
   return allowedServerNames.includes(server)
 }
 
+const ACP_LAZY_MCP_CALL_TOOLS = new Set(['call_mcp_tool'])
+const ACP_LAZY_MCP_RESOURCE_TOOLS = new Set(['list_resources', 'read_resource'])
+
+function parseAcpToolInputObject(rawInput: unknown): Record<string, unknown> | undefined {
+  if (rawInput !== null && typeof rawInput === 'object' && !Array.isArray(rawInput)) {
+    return rawInput as Record<string, unknown>
+  }
+  if (typeof rawInput === 'string') {
+    const trimmed = rawInput.trim()
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>
+        }
+      } catch {
+        /* ignore malformed JSON input */
+      }
+    }
+  }
+  return undefined
+}
+
+function pickNonEmptyInputString(obj: Record<string, unknown> | undefined, ...keys: string[]): string | undefined {
+  if (!obj) return undefined
+  for (const k of keys) {
+    const v = obj[k]
+    if (typeof v === 'string' && v.trim() !== '') return v.trim()
+  }
+  return undefined
+}
+
 /**
- * Check whether an ACP tool call name belongs strictly to one of this Bot's authorized MCP servers.
- * Supports both `mcp__<server>__<tool>` and ACP/Antigravity's `mcp_<server>_<tool>` naming
- * (including hyphen-to-underscore server normalization such as `anywhere-memory` -> `mcp_anywhere_memory_*`).
- * All built-in host tools (`read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, etc.)
- * and all personal/unbound MCP servers ALWAYS return false.
+ * Extract the target `{ server, tool }` from an ACP / Antigravity lazy MCP dispatcher tool call
+ * (e.g. `name: "call_mcp_tool"`, `rawInput: { ServerName: "anywhere-memory", ToolName: "doc_read", Arguments: {...} }`).
+ * Returns `undefined` for non-MCP tools or incomplete dispatcher payloads.
  */
-export function isAllowedAcpBotMcpTool(toolName: string, allowedServerNames: readonly string[]): boolean {
+export function extractAcpMcpCallTarget(
+  toolName: string,
+  rawInput?: unknown,
+): { server: string; tool: string; kind: 'tool' | 'resource' } | undefined {
+  const clean = toolName.trim()
+  if (!clean) return undefined
+  if (ACP_LAZY_MCP_CALL_TOOLS.has(clean)) {
+    const input = parseAcpToolInputObject(rawInput)
+    const server = pickNonEmptyInputString(input, 'ServerName', 'serverName', 'server_name')
+    const tool = pickNonEmptyInputString(input, 'ToolName', 'toolName', 'tool_name')
+    if (server && tool) return { server, tool, kind: 'tool' }
+    return undefined
+  }
+  if (ACP_LAZY_MCP_RESOURCE_TOOLS.has(clean)) {
+    const input = parseAcpToolInputObject(rawInput)
+    const server = pickNonEmptyInputString(input, 'ServerName', 'serverName', 'server_name')
+    if (server) return { server, tool: clean, kind: 'resource' }
+    return undefined
+  }
+  return undefined
+}
+
+function isAllowedMcpServerName(serverName: string, allowedServerNames: readonly string[]): boolean {
+  const clean = serverName.trim()
+  if (!clean) return false
+  for (const srv of allowedServerNames) {
+    if (!srv) continue
+    if (clean === srv) return true
+    const normSrv = srv.replace(/[^A-Za-z0-9_]/g, '_')
+    if (clean === normSrv) return true
+  }
+  return false
+}
+
+/**
+ * Check whether an ACP tool call belongs strictly to one of this Bot's authorized MCP servers.
+ * Supports:
+ *  - Eager prefixed tools: `mcp__<server>__<tool>` and ACP/Antigravity's `mcp_<server>_<tool>`
+ *    (including hyphen-to-underscore server normalization such as `anywhere-memory` -> `mcp_anywhere_memory_*`).
+ *  - Lazy MCP dispatcher calls (Antigravity `agy` >= 1.5.26): `call_mcp_tool` / `list_resources` / `read_resource`
+ *    whose `rawInput` / `args` explicitly targets an authorized `ServerName` (with non-empty `ToolName` for `call_mcp_tool`).
+ * Returns false for non-MCP native tools and personal/unbound MCP servers.
+ * Use `evaluateBotToolPermission` for full Bot tool authorization (allowing native tools on non-sensitive paths).
+ */
+export function isAllowedAcpBotMcpTool(
+  toolName: string,
+  allowedServerNames: readonly string[],
+  rawInput?: unknown,
+): boolean {
   const clean = toolName.trim()
   if (!clean) return false
   if (isAllowedBotMcpTool(clean, allowedServerNames)) return true
+  const lazyTarget = extractAcpMcpCallTarget(clean, rawInput)
+  if (lazyTarget) {
+    return isAllowedMcpServerName(lazyTarget.server, allowedServerNames)
+  }
   if (!clean.startsWith('mcp_')) return false
   for (const srv of allowedServerNames) {
     if (!srv) continue
@@ -147,6 +234,452 @@ export function isAllowedAcpBotMcpTool(toolName: string, allowedServerNames: rea
     if (clean.startsWith(normPrefix) && clean.length > normPrefix.length) return true
   }
   return false
+}
+
+// ── Native-Tool-Friendly Bot Security Boundary (Strict MCP Allowlist + Sensitive Host Path Guard) ───────────
+
+const CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32'
+
+/** Sensitive credential, config, and shell-rc paths under host HOME that Bot native tools MUST NEVER touch. */
+export const BOT_SENSITIVE_HOME_REL_PATHS: readonly string[] = [
+  '.ssh',
+  '.aws',
+  '.gnupg',
+  '.kube',
+  '.docker',
+  '.azure',
+  '.gcloud',
+  '.config/gcloud',
+  '.netrc',
+  '.npmrc',
+  '.pypirc',
+  '.git-credentials',
+  '.pgpass',
+  '.claude',
+  '.codex',
+  '.codex-gw',
+  '.dsh',
+  '.anywhereai',
+  '.gemini/antigravity',
+  'Library/Keychains',
+  '.bashrc',
+  '.bash_profile',
+  '.bash_login',
+  '.zshrc',
+  '.zprofile',
+  '.zlogin',
+  '.zshenv',
+  '.profile',
+]
+
+/** Sensitive host system and AnywhereAI server secret paths that Bot native tools MUST NEVER touch. */
+export const BOT_SENSITIVE_SYSTEM_PATHS: readonly string[] = [
+  '/etc/anywhereai',
+  '/etc/shadow',
+  '/etc/gshadow',
+  '/etc/sudoers',
+  '/etc/sudoers.d',
+  '/etc/ssl/private',
+  '/var/lib/anywhereai/data',
+  '/var/lib/anywhereai-chief',
+]
+
+const BOT_PROC_SECRET_RE = /^\/proc\/(?:\d+|self|thread-self)\/(?:environ|mem|maps|pagemap|fd(?:\/|$)|root(?:\/|$))/
+const BOT_COMMAND_SENSITIVE_HOME_RE = /(?:^|[\s"'=:(;,])(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s"'`]+|\/home\/[^/\s"'`]+)[\\/]\.(?:ssh|aws|gnupg|kube|docker|azure|gcloud|netrc|npmrc|pypirc|git-credentials|pgpass|claude|codex|codex-gw|dsh|anywhereai|bashrc|bash_profile|bash_login|zshrc|zprofile|zlogin|zshenv|profile)(?:$|[\s"'`/:;)])/i
+const BOT_COMMAND_SENSITIVE_SUBPATH_RE = /(?:^|[\s"'=:(;,])(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s"'`]+|\/home\/[^/\s"'`]+)[\\/](?:\.config[\\/]gcloud|\.gemini[\\/]antigravity|Library[\\/]Keychains)(?:$|[\s"'`/:;)])/i
+const BOT_COMMAND_SENSITIVE_SYS_RE = /(?:^|[\s"'=:(;,])(?:\/etc\/(?:shadow|gshadow|sudoers(?:\.d)?|ssl\/private|anywhereai)|\/var\/lib\/(?:anywhereai\/data|anywhereai-chief)|\/proc\/(?:\d+|self|thread-self)\/(?:environ|mem|maps|pagemap|fd|root))(?:$|[\s"'`/:;)])/i
+
+function normPathKey(p: string): string {
+  const n = normalize(p).replace(/[\\/]+$/, '') || sep
+  return CASE_INSENSITIVE_FS ? n.toLowerCase() : n
+}
+
+function pathWithin(candidate: string, root: string): boolean {
+  if (!candidate || !root) return false
+  const c = normPathKey(candidate)
+  const r = normPathKey(root)
+  if (c === r) return true
+  const prefix = r.endsWith(sep) ? r : r + sep
+  return c.startsWith(prefix)
+}
+
+function canonicalizeBotPath(absPath: string): string {
+  const resolved = resolve(absPath)
+  let cur = resolved
+  const tail: string[] = []
+  for (;;) {
+    try {
+      const real = realpathSync(cur)
+      return tail.length === 0 ? real : resolve(real, ...tail.reverse())
+    } catch {
+      const parent = dirname(cur)
+      if (parent === cur) return resolved
+      const seg = cur.slice(parent.length).replace(/^[\\/]+/, '')
+      if (seg) tail.push(seg)
+      cur = parent
+    }
+  }
+}
+
+function expandPathVariants(paths: Iterable<string>): string[] {
+  const out = new Set<string>()
+  for (const p of paths) {
+    if (!p || !p.trim()) continue
+    const abs = resolve(p.trim())
+    out.add(abs)
+    try { out.add(canonicalizeBotPath(abs)) } catch { /* ignore */ }
+  }
+  return [...out]
+}
+
+export interface BotSensitivePathCheckOptions {
+  readonly cwd?: string | undefined
+  readonly hostHomeDir?: string | undefined
+  readonly vaultRoot?: string | undefined
+}
+
+export interface BotSensitivePathResult {
+  readonly ok: boolean
+  readonly reason?: string | undefined
+}
+
+/**
+ * Inspect whether `rawPath` resolves to a sensitive host credential, personal agent config,
+ * shell startup rc file, system secret path, or sealed Vault path.
+ * Resolves symlinks (via deepest existing ancestor) and expands `~/` / `$HOME/` against host home.
+ */
+export function checkBotSensitiveHostPath(
+  rawPath: string,
+  opts: BotSensitivePathCheckOptions = {},
+): BotSensitivePathResult {
+  const trimmed = rawPath.trim()
+  if (!trimmed || trimmed.includes('\0') || /[\r\n]/.test(trimmed)) {
+    return { ok: false, reason: 'invalid path syntax' }
+  }
+  const hostHome = opts.hostHomeDir?.trim() || homedir()
+  const baseCwd = opts.cwd?.trim() || process.cwd()
+
+  // Expand `~/` or `$HOME/` against BOTH hostHome and process homedir to prevent sandbox HOME bypasses.
+  const expandedTargets: string[] = []
+  const tildeMatch = /^~(?:[\\/](.*))?$/.exec(trimmed)
+  const envHomeMatch = /^\$(?:HOME|\{HOME\})(?:[\\/](.*))?$/.exec(trimmed)
+  if (tildeMatch || envHomeMatch) {
+    const rest = (tildeMatch?.[1] ?? envHomeMatch?.[1] ?? '').trim()
+    for (const h of new Set([hostHome, homedir()].filter(Boolean))) {
+      expandedTargets.push(rest ? join(h, rest) : h)
+    }
+  } else if (isAbsolute(trimmed)) {
+    expandedTargets.push(trimmed)
+  } else {
+    expandedTargets.push(resolve(baseCwd, trimmed))
+  }
+
+  const candidates = new Set<string>()
+  for (const target of expandedTargets) {
+    const lexical = normalize(resolve(target))
+    candidates.add(lexical)
+    try { candidates.add(canonicalizeBotPath(lexical)) } catch { /* ignore */ }
+  }
+
+  // 1. /proc process secret paths
+  for (const c of candidates) {
+    if (BOT_PROC_SECRET_RE.test(c.replace(/\\/g, '/'))) {
+      return { ok: false, reason: `blocked sensitive system path "${trimmed}"` }
+    }
+  }
+
+  // 2. Host system secret paths
+  const sysDenied = expandPathVariants(BOT_SENSITIVE_SYSTEM_PATHS)
+  for (const c of candidates) {
+    for (const root of sysDenied) {
+      if (pathWithin(c, root)) {
+        return { ok: false, reason: `blocked sensitive system path "${trimmed}"` }
+      }
+    }
+  }
+
+  // 3. Host home credential dirs, personal agent config dirs, and shell rc files
+  const homeRoots = expandPathVariants([hostHome, homedir()])
+  for (const h of homeRoots) {
+    for (const rel of BOT_SENSITIVE_HOME_REL_PATHS) {
+      const deniedRoot = join(h, rel)
+      for (const c of candidates) {
+        if (pathWithin(c, deniedRoot)) {
+          return { ok: false, reason: `blocked sensitive host path "${rel}"` }
+        }
+      }
+    }
+  }
+
+  // 4. Optional Vault sealed/ and .anywhereai-* internal state guard
+  if (opts.vaultRoot && opts.vaultRoot.trim()) {
+    const vaultRoots = expandPathVariants([opts.vaultRoot])
+    for (const c of candidates) {
+      for (const vr of vaultRoots) {
+        if (!pathWithin(c, vr)) continue
+        const rel = relative(normPathKey(vr), normPathKey(c))
+        if (!rel) continue
+        const parts = rel.split(/[\\/]+/).filter(Boolean)
+        if (parts[0]?.toLowerCase() === 'sealed') {
+          return { ok: false, reason: 'blocked sealed Vault path' }
+        }
+        if (parts.some((seg) => seg.startsWith('.anywhereai-'))) {
+          return { ok: false, reason: 'blocked internal Vault state file' }
+        }
+      }
+    }
+  }
+
+  return { ok: true }
+}
+
+const BOT_FILE_PATH_KEYS = [
+  'path', 'file_path', 'filePath', 'target_file', 'targetFile', 'filename', 'file',
+  'TargetFile', 'Path', 'AbsolutePath', 'absolute_path', 'dir', 'directory', 'root',
+  'cwd', 'Cwd', 'searchPath', 'search_path', 'SearchPath', 'SearchDirectory',
+  'grantRoot', 'destination', 'dest', 'source', 'src', 'from', 'to',
+] as const
+
+const BOT_COMMAND_KEYS = ['command', 'CommandLine', 'commandLine', 'cmd', 'script'] as const
+
+function extractApplyPatchFilePaths(patchText: string): string[] {
+  const out: string[] = []
+  const re = /^\*\*\*\s+(?:Add|Update|Delete)\s+File:\s*(.+)$|^\*\*\*\s+Move to:\s*(.+)$/gm
+  let m: RegExpExecArray | null
+  while ((m = re.exec(patchText)) !== null) {
+    const p = (m[1] ?? m[2] ?? '').trim()
+    if (p) out.push(p)
+  }
+  return out
+}
+
+/** Extract inspectable file paths and shell commands from a native tool input payload. */
+export function extractBotToolInspectableInputs(
+  toolName: string,
+  rawInput?: unknown,
+): { paths: string[]; commands: string[] } {
+  const paths: string[] = []
+  const commands: string[] = []
+  const addPath = (v: unknown): void => {
+    if (typeof v === 'string' && v.trim() !== '') paths.push(v.trim())
+  }
+  const addCmd = (v: unknown): void => {
+    if (typeof v === 'string' && v.trim() !== '') {
+      commands.push(v.trim())
+    } else if (Array.isArray(v)) {
+      const joined = v.filter((x): x is string => typeof x === 'string' && x.trim() !== '').join(' ').trim()
+      if (joined) commands.push(joined)
+    }
+  }
+
+  if (typeof rawInput === 'string') {
+    const trimmed = rawInput.trim()
+    if (trimmed.startsWith('{')) {
+      const parsed = parseAcpToolInputObject(trimmed)
+      if (parsed) return extractBotToolInspectableInputs(toolName, parsed)
+    }
+    if (toolName.toLowerCase().includes('patch')) {
+      paths.push(...extractApplyPatchFilePaths(trimmed))
+    }
+    return { paths: [...new Set(paths)], commands }
+  }
+
+  const obj = parseAcpToolInputObject(rawInput)
+  if (!obj) return { paths, commands }
+
+  for (const key of BOT_FILE_PATH_KEYS) {
+    addPath(obj[key])
+  }
+  for (const key of BOT_COMMAND_KEYS) {
+    addCmd(obj[key])
+  }
+  if (typeof obj['pattern'] === 'string') {
+    const pat = obj['pattern'].trim()
+    if (pat.startsWith('/') || pat.startsWith('~/') || pat.startsWith('~\\')) {
+      const prefix = pat.split(/[*?[\]{}]/)[0]?.replace(/[\\/]+$/, '')
+      if (prefix) paths.push(prefix)
+    }
+  }
+  if (typeof obj['patch'] === 'string') {
+    paths.push(...extractApplyPatchFilePaths(obj['patch']))
+  }
+  if (typeof obj['input'] === 'string' && toolName.toLowerCase().includes('patch')) {
+    paths.push(...extractApplyPatchFilePaths(obj['input']))
+  }
+  if (Array.isArray(obj['paths'])) {
+    for (const item of obj['paths']) addPath(item)
+  }
+  if (Array.isArray(obj['files'])) {
+    for (const item of obj['files']) {
+      if (typeof item === 'string') addPath(item)
+      else if (item && typeof item === 'object') {
+        for (const k of BOT_FILE_PATH_KEYS) addPath((item as Record<string, unknown>)[k])
+      }
+    }
+  }
+  if (Array.isArray(obj['edits'])) {
+    for (const e of obj['edits']) {
+      if (e && typeof e === 'object') {
+        for (const k of BOT_FILE_PATH_KEYS) addPath((e as Record<string, unknown>)[k])
+      }
+    }
+  }
+  // Codex `item/fileChange/requestApproval` carries `changes: Record<filePath, ...>` or array of change entries
+  const changes = obj['changes']
+  if (Array.isArray(changes)) {
+    for (const c of changes) {
+      if (typeof c === 'string') addPath(c)
+      else if (c && typeof c === 'object') {
+        for (const k of BOT_FILE_PATH_KEYS) addPath((c as Record<string, unknown>)[k])
+      }
+    }
+  } else if (changes && typeof changes === 'object') {
+    for (const k of Object.keys(changes as Record<string, unknown>)) addPath(k)
+  }
+  // Codex `item/permissions/requestApproval` carries `permissions.fileSystem.{read,write}`
+  const perms = obj['permissions']
+  if (perms && typeof perms === 'object' && !Array.isArray(perms)) {
+    const fsPerms = (perms as Record<string, unknown>)['fileSystem']
+    if (fsPerms && typeof fsPerms === 'object' && !Array.isArray(fsPerms)) {
+      const fObj = fsPerms as Record<string, unknown>
+      for (const listKey of ['read', 'write']) {
+        if (Array.isArray(fObj[listKey])) {
+          for (const item of fObj[listKey] as unknown[]) addPath(item)
+        }
+      }
+    }
+  }
+
+  return { paths: [...new Set(paths)], commands: [...new Set(commands)] }
+}
+
+/** Inspect a shell command string for direct references to sensitive host credential/config/system paths. */
+export function checkBotCommandSensitivePaths(
+  commandText: string,
+  opts: BotSensitivePathCheckOptions = {},
+): BotSensitivePathResult {
+  const clean = commandText.trim()
+  if (!clean) return { ok: true }
+  if (
+    BOT_COMMAND_SENSITIVE_HOME_RE.test(clean)
+    || BOT_COMMAND_SENSITIVE_SUBPATH_RE.test(clean)
+    || BOT_COMMAND_SENSITIVE_SYS_RE.test(clean)
+  ) {
+    return { ok: false, reason: 'command references a sensitive host credential, config, or system path' }
+  }
+  // Tokenize simple path-like arguments (including quoted paths) and verify each via `checkBotSensitiveHostPath`.
+  const tokens = clean.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? []
+  for (const rawTok of tokens) {
+    const tok = rawTok.replace(/^["']|["']$/g, '').replace(/^[A-Za-z_][A-Za-z0-9_]*=/, '')
+    if (!tok) continue
+    if (
+      tok.startsWith('/')
+      || tok.startsWith('~/')
+      || tok.startsWith('~\\')
+      || tok === '~'
+      || tok.startsWith('$HOME/')
+      || tok.startsWith('${HOME}/')
+    ) {
+      const chk = checkBotSensitiveHostPath(tok, opts)
+      if (!chk.ok) return chk
+    }
+  }
+  return { ok: true }
+}
+
+export interface BotToolPolicyOptions extends BotSensitivePathCheckOptions {
+  readonly allowedMcpServerNames: readonly string[]
+  readonly botHomeDir?: string | undefined
+  readonly engine?: 'claude' | 'codex' | 'antigravity' | undefined
+}
+
+export interface BotToolPermissionDecision {
+  readonly allowed: boolean
+  readonly category: 'authorized_mcp' | 'unauthorized_mcp' | 'native_tool' | 'sensitive_path_blocked'
+  readonly reason?: string | undefined
+}
+
+function isMcpPrefixedOrDispatcherTool(toolName: string): boolean {
+  const clean = toolName.trim()
+  if (!clean) return false
+  if (clean.startsWith('mcp__') || clean.startsWith('mcp_')) return true
+  if (ACP_LAZY_MCP_CALL_TOOLS.has(clean) || ACP_LAZY_MCP_RESOURCE_TOOLS.has(clean)) return true
+  const lower = clean.toLowerCase()
+  return lower === 'listmcpresourcestool' || lower === 'readmcpresourcetool' || lower === 'list_mcp_resources' || lower === 'read_mcp_resource'
+}
+
+/** Filter a runtime-reported tool list down to unique non-MCP native executor tool names. */
+export function extractNonMcpNativeTools(tools: readonly string[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of tools) {
+    if (typeof raw !== 'string') continue
+    const clean = raw.trim()
+    if (!clean || isMcpPrefixedOrDispatcherTool(clean) || seen.has(clean)) continue
+    seen.add(clean)
+    out.push(clean)
+    if (out.length >= 256) break
+  }
+  return out
+}
+
+/**
+ * Unified Bot executor tool authorization policy (native-tool-first + real security isolation):
+ * 1. Strict MCP allowlist: MCP tool calls (`mcp__*`, `mcp_*`, lazy `call_mcp_tool`/`list_resources`/`read_resource`)
+ *    are permitted ONLY for `anywhere`, `anywhere-memory`, and this Bot's explicitly bound external MCP servers.
+ *    Unapproved personal/plugin MCP servers are ALWAYS denied.
+ * 2. Native executor tools (`Read`, `Write`, `Edit`, `Bash`, `WebSearch`, `WebFetch`, `read_file`, `write_file`,
+ *    `edit_file`, `run_command`, `search_web`, `schedule`, browser tools, etc.) are ALLOWED on non-sensitive paths,
+ *    while sensitive host credential/config/rc/system paths (`.ssh`, `.aws`, `.gnupg`, `.anywhereai`, `.claude`,
+ *    `.codex`, shell rc files, `/etc/shadow`, etc.) remain strictly blocked wherever inspectable.
+ */
+export function evaluateBotToolPermission(
+  toolName: string,
+  rawInput: unknown,
+  opts: BotToolPolicyOptions,
+): BotToolPermissionDecision {
+  const clean = toolName.trim()
+  if (!clean) {
+    return { allowed: false, category: 'unauthorized_mcp', reason: 'empty tool name' }
+  }
+
+  // 1. Strict MCP server allowlist
+  if (isMcpPrefixedOrDispatcherTool(clean)) {
+    const allowedMcp = isAllowedAcpBotMcpTool(clean, opts.allowedMcpServerNames, rawInput)
+    if (allowedMcp) {
+      return { allowed: true, category: 'authorized_mcp' }
+    }
+    return {
+      allowed: false,
+      category: 'unauthorized_mcp',
+      reason: `Bot sandbox blocked unauthorized MCP tool "${clean}". Only authorized servers (${opts.allowedMcpServerNames.join(', ')}) are permitted.`,
+    }
+  }
+
+  // 2. Native executor tool: allow on non-sensitive paths; block sensitive host paths/commands.
+  const { paths, commands } = extractBotToolInspectableInputs(clean, rawInput)
+  for (const p of paths) {
+    const res = checkBotSensitiveHostPath(p, opts)
+    if (!res.ok) {
+      return {
+        allowed: false,
+        category: 'sensitive_path_blocked',
+        reason: `Bot security boundary blocked native tool "${clean}": ${res.reason ?? 'sensitive host path'}.`,
+      }
+    }
+  }
+  for (const cmd of commands) {
+    const res = checkBotCommandSensitivePaths(cmd, opts)
+    if (!res.ok) {
+      return {
+        allowed: false,
+        category: 'sensitive_path_blocked',
+        reason: `Bot security boundary blocked native command "${clean}": ${res.reason ?? 'sensitive host path'}.`,
+      }
+    }
+  }
+
+  return { allowed: true, category: 'native_tool' }
 }
 
 export interface LiveMcpProbeResult {
@@ -218,11 +751,37 @@ export async function probeLiveMcpServerTools(
   }
 }
 
+/**
+ * Resolve the effective working directory for an isolated Bot executor session:
+ * - Honors an explicit non-sensitive existing directory (e.g. a Project Bot's bound project `rootPath`)
+ *   so native tools can read/write/run directly in the project directory without being jailed in an empty folder.
+ * - Falls back cleanly to `botRuntime.workingDir` or `botRuntime.workspaceDir` when no valid directory is provided.
+ */
+export function resolveBotWorkingDir(
+  botRuntime: Pick<ResolvedBotRuntime, 'workspaceDir' | 'workingDir' | 'hostHomeDir'>,
+  requestedCwd?: string | null | undefined,
+): string {
+  const candidates = [requestedCwd, botRuntime.workingDir]
+  for (const raw of candidates) {
+    const clean = typeof raw === 'string' ? raw.trim() : ''
+    if (!clean) continue
+    try {
+      if (!statSync(clean).isDirectory()) continue
+    } catch {
+      continue
+    }
+    if (!checkBotSensitiveHostPath(clean, { hostHomeDir: botRuntime.hostHomeDir }).ok) continue
+    return clean
+  }
+  return botRuntime.workspaceDir
+}
+
 /** Materialize the per-Bot isolated config directory, MCP config, and scrubbed environment on disk (`0o700`/`0o600`). */
 export function materializeBotExecutorSandbox(opts: {
   dataDir: string
   hubUrl: string
   runtime: RawBotRuntimeParam
+  cwd?: string | undefined
   parentEnv?: NodeJS.ProcessEnv | undefined
 }): ResolvedBotRuntime {
   const { runtime } = opts
@@ -268,8 +827,8 @@ export function materializeBotExecutorSandbox(opts: {
       if (auth?.authToken) isolatedEnv['ANTHROPIC_AUTH_TOKEN'] = auth.authToken
       if (auth?.baseUrl) isolatedEnv['ANTHROPIC_BASE_URL'] = auth.baseUrl
     } else {
-      // No per-Bot API key configured: support host OAuth subscription cleanly while keeping settings, hooks,
-      // plugins, CLAUDE.md, personal MCP servers, host tools, and personal ANTHROPIC_API_KEY env 100% isolated.
+      // No per-Bot API key configured: support host OAuth subscription cleanly while keeping personal settings, hooks,
+      // plugins, CLAUDE.md, personal MCP servers, and personal ANTHROPIC_API_KEY env 100% isolated.
       authMode = 'host_oauth'
       const hostCredsPath = join(hostHome, '.claude', '.credentials.json')
       if (existsSync(hostCredsPath)) {
@@ -283,8 +842,8 @@ export function materializeBotExecutorSandbox(opts: {
         }
       } else {
         // macOS Keychain / default OAuth store: omit CLAUDE_CONFIG_DIR and use host HOME solely for OAuth lookup.
-        // `--setting-sources ""`, `--strict-mcp-config`, `--tools ""`, and isolated workspaceDir still block all
-        // personal settings, CLAUDE.md, hooks, plugins, personal MCPs, and host tools.
+        // `--setting-sources ""` and `--strict-mcp-config` still isolate all personal settings, CLAUDE.md, hooks,
+        // plugins, and personal MCPs while preserving executor native tools under `can_use_tool` sensitive-path guards.
         isolatedEnv['HOME'] = hostHome
       }
     }
@@ -316,10 +875,10 @@ export function materializeBotExecutorSandbox(opts: {
   } else if (runtime.executorEngine === 'antigravity') {
     // Antigravity (`agy acp`) isolated runtime:
     //  - Dedicated relative `--app-data-dir aa-bot-<safeBotId>` (never touches personal `~/.gemini/antigravity`)
-    //  - `--include-default-customizations=false --sandbox --disable-telemetry` (zero personal MCPs/skills/rules)
+    //  - `--include-default-customizations=false --disable-telemetry` (zero personal MCPs/skills/rules)
     //  - Strictly scrubbed env (zero personal ANTHROPIC_*, OPENAI_*, AA_*, DSH_* leakage)
     //  - Isolated `HOME` when per-Bot `GEMINI_API_KEY` is configured (`api_key`), or host `HOME` solely for local
-    //    `agy` OAuth keychain/token (`host_oauth`) while still isolating app-data, workspace, and MCP surface.
+    //    `agy` OAuth keychain/token (`host_oauth`) while still isolating app-data and MCP surface.
     acpAppDataDir = `aa-bot-${safeSegment(runtime.botId)}`
     const geminiKey = auth?.apiKey ?? auth?.authToken
     acpAuthMode = geminiKey ? 'api_key' : 'host_oauth'
@@ -402,9 +961,9 @@ export function materializeBotExecutorSandbox(opts: {
 
     const tomlLines: string[] = [
       '# Isolated AnywhereAI Bot Codex runtime configuration (auto-generated).',
-      'sandbox_mode = "read-only"',
+      'sandbox_mode = "danger-full-access"',
       'approval_policy = "on-request"',
-      'web_search = "disabled"',
+      'web_search = "live"',
     ]
     if (auth?.model) {
       tomlLines.push(`model = ${tomlString(auth.model)}`)
@@ -448,6 +1007,8 @@ export function materializeBotExecutorSandbox(opts: {
     writeFileSync(mcpConfigPath, `${tomlLines.join('\n')}\n`, { mode: 0o600 })
   }
 
+  const workingDir = resolveBotWorkingDir({ workspaceDir, hostHomeDir: hostHome }, opts.cwd)
+
   return {
     botId: runtime.botId,
     botKind: runtime.botKind,
@@ -464,8 +1025,10 @@ export function materializeBotExecutorSandbox(opts: {
     ...(auth ? { providerAuth: { ...auth } } : {}),
     rootDir,
     homeDir,
+    hostHomeDir: hostHome,
     configDir,
     workspaceDir,
+    workingDir,
     mcpConfigPath,
     isolatedEnv,
     allowedMcpServerNames,

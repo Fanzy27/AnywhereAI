@@ -10,6 +10,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
 import type * as ClaudeSdkModule from '@anthropic-ai/claude-agent-sdk'
 import { boundText, classifyFailure, classifyTool, DEFAULT_TOOL_OUTPUT_MAX_BYTES, isNativePermissionMode, tierForNativeMode, type AgentCapabilities, type InputOrigin, type SessionEventDraft, type SlashCommandDecl } from '@anywhereai/protocol'
 import { cleanEnv, findExecutable, probeVersion } from './env.ts'
@@ -23,7 +24,7 @@ import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/super
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
 import { writeClaudeCustomTitle } from '../discovery/native-sync.ts'
 import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport, LocalAttachment, CommandListResult, ConfigureSessionOptions, ExecuteCommandOptions, ExecuteCommandResult, ForkOptions, LiveCapabilitySnapshot, PermissionTier, SideAskOptions, SideAskResult } from './types.ts'
-import { isAllowedBotMcpTool, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
+import { evaluateBotToolPermission, extractNonMcpNativeTools, resolveBotWorkingDir, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 import { stripLocalAttachments } from '../attachments.ts'
 import { extractToolCallDescription } from './background-helpers.ts'
 import { lineSplitter } from './jsonrpc.ts'
@@ -271,8 +272,9 @@ class ClaudeSession implements AdapterSession {
   private turnContextTokens: number | undefined
   /** In-flight `get_context_usage` control requests awaiting `control_response`. */
   private readonly pendingContextRequests = new Set<string>()
-  /** Isolated per-Bot runtime configuration (Batch 3). When set, disables host tools and enforces strict MCP-only access. */
+  /** Isolated per-Bot runtime configuration (Batch 3). Keeps native tools enabled while enforcing sensitive-path & MCP allowlist guards. */
   private botRuntime: ResolvedBotRuntime | undefined
+  private readonly onToolsUpdated: ((tools: readonly string[]) => void) | undefined
   /** Live MCP server statuses and tool list observed from `system/init` or `mcp_status` control responses. */
   private initTools: string[] = []
   private initMcpServers: Array<{ name: string; status: string; error?: string }> = []
@@ -333,7 +335,15 @@ class ClaudeSession implements AdapterSession {
     this.send({ type: 'control_request', request_id: requestId, request: { subtype: 'set_permission_mode', mode: target } })
   }
 
-  constructor(sessionId: string, spec: LaunchSpec, idleMs: number, ownership?: ProviderOwnershipJournal, remote?: RemoteSpawnTransport, claudeRoot?: string) {
+  constructor(
+    sessionId: string,
+    spec: LaunchSpec,
+    idleMs: number,
+    ownership?: ProviderOwnershipJournal,
+    remote?: RemoteSpawnTransport,
+    claudeRoot?: string,
+    onToolsUpdated?: (tools: readonly string[]) => void,
+  ) {
     this.sessionId = sessionId
     this.emitter = new DraftEmitter(sessionId)
     this.spec = spec
@@ -341,6 +351,7 @@ class ClaudeSession implements AdapterSession {
     this.ownership = ownership
     this.remote = remote
     this.claudeRoot = claudeRoot
+    this.onToolsUpdated = onToolsUpdated
   }
 
   isPlanMode(): boolean { return this.planMode }
@@ -397,7 +408,7 @@ class ClaudeSession implements AdapterSession {
   private async doStart(opts: OpenOptions): Promise<void> {
     this.botRuntime = opts.botRuntime
     this.mode = opts.botRuntime ? 'full' : (opts.mode ?? 'full')
-    this.cwd = opts.botRuntime ? opts.botRuntime.workspaceDir : opts.cwd
+    this.cwd = opts.botRuntime ? resolveBotWorkingDir(opts.botRuntime, opts.cwd) : opts.cwd
     this.effort = opts.effort
     this.planMode = opts.botRuntime ? false : (opts.planMode === true || opts.modeId === 'plan' || this.mode === 'read')
     // Fixture scripts ride in spec.args ahead of the real CLI flags. The stream-json formats only exist in print mode.
@@ -406,15 +417,15 @@ class ClaudeSession implements AdapterSession {
     // authoritative id, so publish it immediately; waiting for init made `fork` (and any whenEngineRef caller) time out.
     if (opts.engineRef !== undefined) { this.cliSessionId = opts.engineRef; args.push('--resume', opts.engineRef) }
     if (opts.botRuntime) {
-      // Batch 3 isolated Bot mode: zero personal settings/hooks/CLAUDE.md, strict MCP-only config, zero host built-in tools!
+      // Isolated Bot mode: zero personal settings/hooks/CLAUDE.md and strict MCP server allowlist;
+      // keep Claude Code native tools enabled and enforce sensitive-path & MCP boundaries via `can_use_tool`.
       args.push('--setting-sources', '')
       args.push('--strict-mcp-config')
       args.push('--mcp-config', opts.botRuntime.mcpConfigPath)
-      args.push('--tools', '')
       if (opts.botRuntime.systemContract) args.push('--append-system-prompt', opts.botRuntime.systemContract)
-      this.modeId = 'bypassPermissions'
-      this.lastNonPlanModeId = 'bypassPermissions'
-      args.push('--permission-mode', 'bypassPermissions')
+      this.modeId = 'default'
+      this.lastNonPlanModeId = 'default'
+      args.push('--permission-mode', 'default')
     } else {
       if (opts.system !== undefined) args.push('--append-system-prompt', opts.system)
       if (this.planMode) {
@@ -641,6 +652,7 @@ class ClaudeSession implements AdapterSession {
           }
           if (Array.isArray(ev.tools)) {
             this.initTools = (ev.tools as unknown[]).filter((x): x is string => typeof x === 'string')
+            this.onToolsUpdated?.(this.initTools)
           }
           if (Array.isArray(ev.mcp_servers)) {
             this.initMcpServers = (ev.mcp_servers as unknown[])
@@ -943,16 +955,23 @@ class ClaudeSession implements AdapterSession {
         const tool = String(req.tool_name ?? 'tool')
         const callId = typeof req.tool_use_id === 'string' && req.tool_use_id !== '' ? req.tool_use_id.slice(0, 200) : undefined
         if (this.botRuntime) {
-          // Defense-in-depth Batch 1 + Batch 3 gate: an isolated Bot session may ONLY invoke its bound AnywhereAI MCP tools.
-          const allowed = isAllowedBotMcpTool(tool, this.botRuntime.allowedMcpServerNames)
+          // Native-tool-first Bot security boundary: allow authorized MCP servers and native tools on non-sensitive paths;
+          // block unapproved personal MCP servers and sensitive host credential/config/system paths.
+          const decision = evaluateBotToolPermission(tool, req.input, {
+            allowedMcpServerNames: this.botRuntime.allowedMcpServerNames,
+            cwd: this.cwd,
+            hostHomeDir: this.botRuntime.hostHomeDir,
+            botHomeDir: this.botRuntime.homeDir,
+            engine: 'claude',
+          })
           this.send({
             type: 'control_response',
             response: {
               subtype: 'success',
               request_id: requestId,
-              response: allowed
+              response: decision.allowed
                 ? { behavior: 'allow', updatedInput: req.input ?? {} }
-                : { behavior: 'deny', message: `Isolated Bot executor blocked non-MCP host tool "${tool}". Use AnywhereAI MCP tools only.` },
+                : { behavior: 'deny', message: decision.reason ?? `Bot security boundary blocked tool "${tool}".` },
             },
           })
           break
@@ -1435,13 +1454,19 @@ class ClaudeSession implements AdapterSession {
       }
     }
 
+    const probedNativeTools = extractNonMcpNativeTools(this.initTools)
     return {
       liveVerified: true,
       isolated: Boolean(this.botRuntime),
       mountedTools,
       mountedMemoryTools,
+      ...(probedNativeTools.length > 0 ? { probedNativeTools } : {}),
       mcpServerStatuses,
     }
+  }
+
+  probedNativeTools(): string[] {
+    return extractNonMcpNativeTools(this.initTools)
   }
 
   async close(): Promise<void> {
@@ -1620,11 +1645,45 @@ async function runColdClaudeSideQuestion(opts: {
   })
 }
 
+let cachedClaudeSdkAvailable: boolean | undefined
+function isClaudeSdkPackageAvailable(): boolean {
+  if (cachedClaudeSdkAvailable !== undefined) return cachedClaudeSdkAvailable
+  try {
+    createRequire(import.meta.url).resolve('@anthropic-ai/claude-agent-sdk')
+    cachedClaudeSdkAvailable = true
+  } catch {
+    cachedClaudeSdkAvailable = false
+  }
+  return cachedClaudeSdkAvailable
+}
+
 export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOptions = {}): AgentAdapter {
   const idleMs = options.idleReclaimMs ?? 600_000
-  const useSdk = !options.remote && (options.transport === 'sdk' || options.queryImpl !== undefined || (options.transport !== 'stream-json' && (!spec.args || spec.args.length === 0)))
+  const useSdk = !options.remote && (
+    options.transport === 'sdk'
+    || options.queryImpl !== undefined
+    || (options.transport !== 'stream-json' && (!spec.args || spec.args.length === 0) && isClaudeSdkPackageAvailable())
+  )
   const sessions = new Map<string, ClaudeSession | ClaudeSdkSession>()
   const claudeRoot = claudeConfigDirFor(spec, options.claudeRoot)
+  const capListeners = new Set<() => void>()
+  const rememberedNativeTools = new Set<string>()
+  const notifyCapChanged = (): void => {
+    for (const cb of [...capListeners]) {
+      try { cb() } catch { /* listener errors must not disrupt adapter */ }
+    }
+  }
+  const onSessionToolsUpdated = (tools: readonly string[]): void => {
+    const filtered = extractNonMcpNativeTools(tools)
+    let changed = false
+    for (const tn of filtered) {
+      if (!rememberedNativeTools.has(tn)) {
+        rememberedNativeTools.add(tn)
+        changed = true
+      }
+    }
+    if (changed) notifyCapChanged()
+  }
   return {
     kind: 'claude',
     async detect(): Promise<DetectResult> {
@@ -1662,7 +1721,22 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
       return { models, canSwitch: true, source: live ? 'runtime' : 'static' }
     },
     defaultModel(): string | undefined { return 'default' },
+    onCapabilitiesChanged(cb: () => void): () => void {
+      capListeners.add(cb)
+      return () => { capListeners.delete(cb) }
+    },
     capabilities(): AgentCapabilities {
+      const liveNative = new Set<string>(rememberedNativeTools)
+      for (const s of sessions.values()) {
+        if (s.state() === 'closed') continue
+        for (const tn of s.probedNativeTools()) liveNative.add(tn)
+      }
+      const probedNativeTools = [...liveNative]
+      const lowerProbed = new Set(probedNativeTools.map((t) => t.toLowerCase()))
+      const probedHasBrowser = [...lowerProbed].some((t) => t === 'browser_subagent' || t === 'browser_use' || t.startsWith('browser_') || t.startsWith('playwright_'))
+      const probedHasSchedule = lowerProbed.has('schedule') || lowerProbed.has('cron') || lowerProbed.has('cron_create') || lowerProbed.has('schedule_task')
+      const probedHasReminder = lowerProbed.has('reminder') || lowerProbed.has('create_reminder')
+      const probedHasMonitor = lowerProbed.has('watcher') || lowerProbed.has('monitor') || lowerProbed.has('create_watcher')
       return {
         fork: 'native', ask: ['snapshot'], forkProbe: 'verified', steer: true,
         queue: { supported: true, durable: false }, withdraw: false, discover: true, resume: true,
@@ -1670,6 +1744,14 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
         compact: true, contextUsage: true, mcpServers: true, subagents: true,
         terminalHandoff: true, approvalEnforcement: true,
         commands: true, skills: true, planMode: true,
+        nativeFs: true,
+        nativeExec: true,
+        nativeWeb: true,
+        nativeBrowser: probedHasBrowser,
+        nativeSchedule: probedHasSchedule,
+        nativeReminder: probedHasReminder,
+        nativeMonitor: probedHasMonitor,
+        ...(probedNativeTools.length > 0 ? { probedNativeTools } : {}),
       }
     },
     async askSide(opts: SideAskOptions): Promise<SideAskResult> {
@@ -1788,8 +1870,9 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
               claudeRoot: opts.botRuntime ? opts.botRuntime.configDir : claudeRoot,
               ...(options.ownership ? { ownership: options.ownership } : {}),
               ...(options.queryImpl ? { queryImpl: options.queryImpl } : {}),
+              onToolsUpdated: onSessionToolsUpdated,
             })
-          : new ClaudeSession(opts.sessionId, spec, idleMs, options.ownership, options.remote, opts.botRuntime ? opts.botRuntime.configDir : claudeRoot)
+          : new ClaudeSession(opts.sessionId, spec, idleMs, options.ownership, options.remote, opts.botRuntime ? opts.botRuntime.configDir : claudeRoot, onSessionToolsUpdated)
         sessions.set(opts.sessionId, s)
         await s.start(opts)
       }

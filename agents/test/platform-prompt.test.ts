@@ -170,15 +170,16 @@ test('projectBotContract covers bound vs unbound docPath, routingHint, defaults,
     '优先用 Antigravity；代码审查交给 Codex。',
     'Antigravity (`acp-antigravity`)', '`gemini-3-pro`', '`high`', 'turbo',
     'projects/anywhere-ai/config.md',
-    '18 个授权 MCP 工具', 'project_board', 'session_list', 'session_outline', 'session_grep', 'session_read',
+    '21 个授权 MCP 工具', 'project_board', 'session_list', 'session_outline', 'session_grep', 'session_read',
     'device_list', 'device_call', 'fs.list', 'fs.read', 'fs.write',
     'agent_ask', 'agent_send', 'agent_stop', 'task_cancel', 'proposal_create', 'review_request', 'inbox_request', 'todo_add',
-    'project_status_update', 'project_escalate', 'ask_user',
+    'project_status_update', 'project_escalate', 'reminder', 'schedule', 'watcher', 'ask_user',
+    'browser_task', 'bash', 'reply_to="chief"', '全局记忆上抛铁律',
     'E_AGENT_TODO_DONE', 'state=review', 'recommended_action="continue_session"', 'reuse_sessions',
   ]) {
     assert.ok(bound.includes(needle), `bound projectBotContract missing: ${needle}`)
   }
-  for (const stale of ['ask_user_question', 'device_tools', 'project_sessions', 'agent_digest', 'project_todo_add', 'session_open', '19 个授权工具']) {
+  for (const stale of ['ask_user_question', 'device_tools', 'project_sessions', 'agent_digest', 'project_todo_add', 'session_open', '19 个授权工具', '无终端命令、浏览器']) {
     assert.ok(!bound.includes(stale), `bound projectBotContract must not contain stale term: ${stale}`)
   }
 
@@ -461,10 +462,10 @@ test('contracts embed Vault memory hygiene, role-scoped present guidance, read_o
   }
   assert.ok(!mon.includes('read_own_chat') && !rep.includes('read_own_chat'))
 
-  // `present` deliverable card rule appears ONLY on roles granted the `present` tool
+  // `present` deliverable card rule appears ONLY on roles granted the `present` tool (Chief, Subordinate, Project Bot)
   assert.ok(chief.includes('`present`'), 'chief should document present tool')
   assert.ok(sub.includes('`present`'), 'subordinate bot should document present tool')
-  assert.ok(!pbot.includes('`present`'), 'project bot must not document blocked present tool')
+  assert.ok(pbot.includes('`present`'), 'project bot should document restored present tool')
   assert.ok(!mon.includes('`present`'), 'monitor must not document blocked present tool')
   assert.ok(!rep.includes('`present`'), 'reporter must not document blocked present tool')
 
@@ -552,5 +553,62 @@ test('contracts enforce todo-before-dispatch (chief & project-bot) and mandatory
     ['agent', mod.platformContract('/srv/vault', 'agent')],
   ] as const) {
     assert.ok(!prompt.includes('首次交付必发验收卡铁律'), `${label} should not receive delivery acceptance rules`)
+  }
+})
+
+test('v4 contracts cover task-typed deliverables, explicit review curation, human-doc charter, human-stop halt, default-open 3-tier write policy, full Project Bot tools, and global memory escalation', () => {
+  const chief = mod.platformContract('/srv/vault', 'chief')
+  const pbotDefault = mod.projectBotContract('/srv/vault', { name: 'Alpha', slug: 'alpha', docPath: 'projects/alpha', rootPath: '/repo' })
+  const pbotRepoMd = mod.projectBotContract('/srv/vault', { name: 'Alpha', slug: 'alpha', docPath: 'projects/alpha', rootPath: '/repo', codeWritePolicy: 'repo_markdown' })
+  const pbotVaultOnly = mod.projectBotContract('/srv/vault', { name: 'Alpha', slug: 'alpha', docPath: 'projects/alpha', rootPath: '/repo', codeWritePolicy: 'vault_only' })
+  const sub = mod.platformContract('/srv/vault', 'subordinate-bot', { botId: 'b1', botName: '专员' })
+  const execAgent = mod.platformContract('/srv/vault', 'agent')
+
+  // 1) Task-typed deliverable contract (execution agent + manager delegation rule)
+  for (const [label, text] of [['agent', execAgent], ['chief', chief], ['project-bot', pbotDefault]] as const) {
+    assert.ok(text.includes('仓库自然位置'), `${label} must specify repo-native natural locations`)
+    assert.ok(text.includes('## 交付物'), `${label} must instruct explicit deliverable manifest`)
+    assert.ok(text.includes('Diff'), `${label} must distinguish code-change diff+test tasks`)
+  }
+
+  // 2) Explicit Bot curation on review_request + no_deliverables_reason
+  for (const [label, text] of [['chief', chief], ['project-bot', pbotDefault], ['subordinate-bot', sub]] as const) {
+    assert.ok(text.includes('产物显式筛选提交'), `${label} missing explicit curation rule`)
+    assert.ok(text.includes('no_deliverables_reason'), `${label} missing no_deliverables_reason rule`)
+    assert.ok(text.includes('系统不代塞'), `${label} must state system never blind-attaches`)
+  }
+
+  // 3) Human-doc high-signal writing charter (E2)
+  for (const [label, text] of [['chief', chief], ['project-bot', pbotDefault], ['subordinate-bot', sub], ['agent', execAgent]] as const) {
+    assert.ok(text.includes('> [!summary]'), `${label} missing TL;DR callout rule`)
+    assert.ok(text.includes('400–1,200'), `${label} missing target doc length`)
+    assert.ok(text.includes('<details>'), `${label} missing collapsible details guidance`)
+    assert.ok(text.includes('audience: agent'), `${label} missing audience: agent rule`)
+    assert.ok(text.includes('新建人类文档须用户'), `${label} missing new human doc consent rule`)
+  }
+
+  // 4) Human-stopped hard-halt rule (B2)
+  for (const [label, text] of [['chief', chief], ['project-bot', pbotDefault], ['subordinate-bot', sub]] as const) {
+    assert.ok(text.includes('E_HUMAN_STOPPED'), `${label} missing E_HUMAN_STOPPED halt rule`)
+    assert.ok(text.includes('[NO_REPLY]'), `${label} missing [NO_REPLY] default on human stop`)
+  }
+
+  // 5) Default-open (`project_code`) 3-tier write policy reflected in projectBotContract & kickoff
+  assert.ok(pbotDefault.includes('project_code') && pbotDefault.includes('允许直接读写本机/项目目录'))
+  assert.ok(pbotRepoMd.includes('repo_markdown') && pbotRepoMd.includes('.md'))
+  assert.ok(pbotVaultOnly.includes('vault_only') && pbotVaultOnly.includes('项目代码目录只读'))
+
+  // 6) Project Bot restored general capabilities, global memory escalation, reply_to="chief", native-tool preference
+  assert.ok(pbotDefault.includes('bash') && pbotDefault.includes('browser_task') && pbotDefault.includes('web_search') && pbotDefault.includes('present'))
+  assert.ok(pbotDefault.includes('reminder') && pbotDefault.includes('schedule') && pbotDefault.includes('watcher'))
+  assert.ok(pbotDefault.includes('reply_to="chief"'))
+  assert.ok(pbotDefault.includes('全局记忆上抛铁律') && pbotDefault.includes('project_escalate') && pbotDefault.includes('memory.md'))
+  assert.ok(!pbotDefault.includes('无终端命令、浏览器'))
+  assert.ok(!chief.includes('无 `bash`/浏览器/HTTP 权限'))
+
+  const kickoffDefault = mod.buildBotKickoffPrompt('project-bot', { name: 'Alpha', slug: 'alpha', rootPath: '/repo' })
+  assert.equal(kickoffDefault.action, 'rewrite')
+  if (kickoffDefault.action === 'rewrite') {
+    assert.ok(kickoffDefault.text.includes('默认允许访问项目目录'))
   }
 })

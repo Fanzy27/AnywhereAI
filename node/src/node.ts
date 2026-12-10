@@ -14,7 +14,7 @@ import {
   type LiveSessionReport, type SessionStatusReport,
   NodeMcpSyncParamsSchema, NodeMcpSyncResultSchema, isSuperAgentEligibleForMcp, isBuiltinWorkerBotName,
   BUILTIN_MONITOR_AGENT_ID, BUILTIN_REPORTER_AGENT_ID, BUILTIN_MONITOR_BOT_NAME, BUILTIN_REPORTER_BOT_NAME,
-  type NodeMcpSyncParams, type NodeMcpSyncResult, type EffectiveMcpMount,
+  type NodeMcpSyncParams, type NodeMcpSyncResult, type EffectiveMcpMount, type ScannedDeviceAgent,
 } from '@anywhereai/protocol'
 import { HubLink, type LinkState } from './link/client.ts'
 import { Outbox } from './link/outbox.ts'
@@ -25,7 +25,17 @@ import { DraftEmitter } from './adapters/emitter.ts'
 import { LeaseStore } from './leases.ts'
 import { SessionQueue, effectiveQueueText, type QueueEntry } from './queue.ts'
 import { buildNodeInjectionAck, formatContextEnvelope, stripContextEnvelopePrefix } from './bot-runtime-client.ts'
-import { materializeBotExecutorSandbox, probeLiveMcpServerTools, type ResolvedBotRuntime } from './bot-executor-isolation.ts'
+import { extractNonMcpNativeTools, materializeBotExecutorSandbox, probeLiveMcpServerTools, resolveBotWorkingDir, type ResolvedBotRuntime } from './bot-executor-isolation.ts'
+import {
+  buildDynamicCliAgent,
+  buildHostCliSearchDirs,
+  isReservedBuiltinAgentId,
+  readPersistedCliAgents,
+  scanHostCliAgents,
+  writePersistedCliAgents,
+  type BuildDynamicCliAgentOptions,
+  type HostCliScanOptions,
+} from './agent-host-scanner.ts'
 import { BackgroundTurnGate } from './background-turn-gate.ts'
 import { AttachmentCache, type RemoteAttachmentStager } from './attachments.ts'
 import { LineageTable } from './discovery/lineage.ts'
@@ -137,6 +147,23 @@ export interface DeviceBotHost {
   delete?(input: { agentId: string }): Promise<{ deleted: boolean }>
 }
 
+export interface CliAgentHostOptions {
+  /** Enable remote CLI/ACP agent scanning (`node.agent.scan`) and live hot-attach/detach (`node.agent.set_enabled`). */
+  enabled: boolean
+  /** Home directory used for CLI discovery, auth probes, terminal login, and spawned CLI processes (defaults to `homeDir`). */
+  cliHomeDir?: string | undefined
+  /** Additional executable search dirs (e.g. `AA_CLI_PATH`, `/usr/local/bin`, `<cliHomeDir>/.gemini/bin`). */
+  extraSearchDirs?: readonly string[] | undefined
+  /** Extra environment variables passed to scanned/spawned CLI adapters. */
+  cliEnv?: Readonly<Record<string, string>> | undefined
+  /** File path to persist enabled CLI/ACP agent IDs (defaults to `<stateDir>/cli-agents.json`). */
+  persistPath?: string | undefined
+  /** Optional override for host CLI/ACP scan (tests). */
+  scanImpl?: ((opts: HostCliScanOptions) => Promise<ScannedDeviceAgent[]>) | undefined
+  /** Optional override for building dynamic CLI/ACP adapters (tests). */
+  buildAgentImpl?: ((id: string, opts: BuildDynamicCliAgentOptions) => { id: string; name: string; kind: 'cli'; adapter: AgentAdapter }) | undefined
+}
+
 export interface DeviceNodeOptions {
   hubUrl: string
   /** Where node state lives (outbox, leases, lineage, sessions.json, device.json): `<home>/node`. */
@@ -148,6 +175,8 @@ export interface DeviceNodeOptions {
   agents: AgentEntry[]
   /** Bot runtime; absent = this device cannot create Bots (`node.bot.create` answers E_UNSUPPORTED_METHOD). */
   botHost?: DeviceBotHost
+  /** Opt-in remote CLI/ACP agent host (used on Linux servers / headless nodes so clients can scan & connect installed CLIs). */
+  cliAgentHost?: CliAgentHostOptions
   /** Explicit transcript roots for CLI-session discovery. Absent = no discovery (the real ~/.claude is never guessed). */
   discovery?: DiscoveryRoots
   discoveryIntervalMs?: number
@@ -182,6 +211,12 @@ export interface DeviceNodeOptions {
   outboxFlushStallMs?: number
   /** Grace window (ms) before an open foreground turn whose adapter reports idle without `turn_ended` is reconciled as aborted (default 15_000 ms). */
   idleTurnGraceMs?: number
+  /** Base backoff (ms) before retrying an unconfirmed external session sync (default 30_000 ms). */
+  externalSyncRetryBaseMs?: number
+  /** Maximum backoff cap (ms) for retrying an unconfirmed external session sync (default 900_000 ms / 15 min). */
+  externalSyncRetryMaxMs?: number
+  /** Optional clock override (ms since epoch) used by external sync retry scheduling in tests. */
+  now?: () => number
   /** Invoked when the Hub revokes this device's token (`node.auth.revoked` or `E_TOKEN_REVOKED` on hello). */
   onRevoked?: () => void
 }
@@ -238,6 +273,8 @@ interface Rec {
   botRuntime?: ResolvedBotRuntime
   /** Clean user-visible input text & hidden flag keyed by inputId so pre-turn context envelopes never leak into user_message events. */
   displayInputs?: Map<string, { text: string; hidden: boolean }>
+  /** True once an imported external (`startedBy === 'device'`) session has run a live turn in AnywhereAI (stops auto-sync retry loops because Hub skips auto-import after live turns). */
+  liveTakenOver?: boolean
 }
 
 /** Trim a model-proposed title: no quotes/markdown, one line, reasonable length. Undefined = unusable. */
@@ -390,7 +427,7 @@ function fitCommandsAndModesBudget(
   return { commands: trimmed, ...(modes !== undefined ? { modes } : {}) }
 }
 
-const persistedShape = (r: Rec) => ({ id: r.meta.id, agentId: r.meta.agentId, cwd: r.meta.cwd, noProject:r.meta.noProject, engineRef: r.meta.engineRef, title: r.meta.title, titleSource: r.meta.titleSource, model: r.meta.model, effort: r.meta.effort, writes: r.meta.writes, permissionMode: r.meta.permissionMode, planMode: r.meta.planMode, modeId: r.meta.modeId, state: r.meta.state, startedBy: r.meta.startedBy, lastAt: r.meta.lastAt, worker: r.meta.worker })
+const persistedShape = (r: Rec) => ({ id: r.meta.id, agentId: r.meta.agentId, cwd: r.meta.cwd, noProject:r.meta.noProject, engineRef: r.meta.engineRef, title: r.meta.title, titleSource: r.meta.titleSource, model: r.meta.model, effort: r.meta.effort, writes: r.meta.writes, permissionMode: r.meta.permissionMode, planMode: r.meta.planMode, modeId: r.meta.modeId, state: r.meta.state, startedBy: r.meta.startedBy, lastAt: r.meta.lastAt, worker: r.meta.worker, ...(r.liveTakenOver ? { liveTakenOver: true } : {}) })
 const WorkspaceState = z.object({ permissionMode: z.enum(['read', 'write', 'full']), recentProjects: z.array(z.string().min(1).max(4096)).max(20) })
 const AppliedPrefsState = z.object({
   version: z.literal(1),
@@ -411,6 +448,9 @@ const IDLE_TURN_GRACE_MS = 15_000
 /** Synthetic sessionId used by Hub device-level terminals (`/api/v1/devices/:id/terminals`, e.g. in-platform CLI login). */
 const DEVICE_TERMINAL_SESSION_ID = '__device__'
 const DEFAULT_AUTH_RECHECK_INTERVAL_MS = 12_000
+/** Default bounded exponential backoff for unconfirmed external sync pushes (`core.sessions.sync` awaiting EOF `import_history`). */
+const DEFAULT_EXTERNAL_SYNC_RETRY_BASE_MS = 30_000
+const DEFAULT_EXTERNAL_SYNC_RETRY_MAX_MS = 15 * 60_000
 
 const RUNTIME_AUTH_ERROR_RE = /authentication\s+required|please\s+sign\s+in|not\s+logged\s+in|unauthenticated|login\s+required|needs_login|launch\s+the\s+cli\s+without\s+arguments\s+to\s+sign\s+in|api[_\s-]?key[_\s-]?(?:not[_\s-]?valid|invalid)|invalid[_\s-]?api[_\s-]?key|token[_\s-]?(?:expired|revoked)/i
 
@@ -490,6 +530,17 @@ export class DeviceNode {
     fileSize?: number | undefined
     fileMtimeMs?: number | undefined
   }>()
+  /**
+   * Unconfirmed `core.sessions.sync` pushes awaiting a matching EOF `node.session.import_history` confirmation.
+   * Tracked separately from the confirmed `discoveryBaseline.synced` watermark so failed/truncated imports
+   * retry with bounded exponential backoff instead of permanently stalling.
+   */
+  private readonly pendingExternalSyncs = new Map<string, {
+    pushedLastAt: number
+    pushedAt: number
+    attempts: number
+    nextRetryAt: number
+  }>()
   private offlineSince: number | undefined
   private readonly localId: string
   /** Random per PROCESS: the hub uses it to tell a restarted device runtime from a network blip. */
@@ -505,6 +556,14 @@ export class DeviceNode {
   private workspace: z.infer<typeof WorkspaceState>
   /** `node.agent.catalog` results, cached 60 s (a CLI catalogue probe can start a process). */
   private readonly catalogCache = new Map<string, { at: number; catalog: AgentCatalog }>()
+  /** In-flight `agentCatalog` probes keyed by agentId so background enrichment and on-demand RPCs share one probe. */
+  private readonly catalogInFlight = new Map<string, Promise<AgentCatalog>>()
+  /** Per-agent monotonic generation counter so a slow catalog probe never overwrites a newer `bypassCache` result. */
+  private readonly catalogGen = new Map<string, number>()
+  /** Dirty flag set when `agentDecls` changes while `link.state() !== 'online'`, flushed on `online`. */
+  private nodeUpdatePending = false
+  /** Monotonic lifecycle epoch incremented in `start()` and `stop()` to cancel stale background coroutines. */
+  private startEpoch = 0
   /** `node.agent.commands` results, cached 60 s and bounded to 500 entries. */
   private readonly commandsCache = new Map<string, { at: number; value: ResultOf<'node.agent.commands'> }>()
   /** Tracks whether an adapter emitted `mode_changed` during an in-flight `configure` or `executeCommand`. */
@@ -535,10 +594,18 @@ export class DeviceNode {
   private readonly dirtyMetaSessions = new Set<string>()
   /** Unsubscribe callbacks for adapter capability/version change notifications, keyed by agent id. */
   private readonly agentCapUnsubs = new Map<string, { adapter: AgentAdapter; off: () => void }>()
+  /** Dynamic CLI/ACP agent ids managed via `cliAgentHost` (`node.agent.set_enabled` + `cli-agents.json`). */
+  private readonly dynamicCliIds = new Set<string>()
+  private cliScanCache: { at: number; agents: ScannedDeviceAgent[] } | undefined
+  private cliHostQueue: Promise<unknown> = Promise.resolve()
 
   constructor(o: DeviceNodeOptions) {
     this.o = o
-    this.terminals = o.remoteTerminals ?? new TerminalRegistry({ homeDir: o.homeDir })
+    const effectiveTermHome = o.cliAgentHost?.enabled ? (o.cliAgentHost.cliHomeDir?.trim() || o.homeDir) : o.homeDir
+    const termEnv = o.cliAgentHost?.enabled
+      ? this.buildCliTerminalEnv(effectiveTermHome)
+      : undefined
+    this.terminals = o.remoteTerminals ?? new TerminalRegistry({ homeDir: effectiveTermHome, ...(termEnv ? { env: termEnv } : {}) })
     this.ownership = new ProviderOwnershipJournal(o.stateDir, this.bootId)
     this.sessionsFile = join(o.stateDir, 'sessions.json')
     this.workspaceFile = join(o.stateDir, 'workspaces.json')
@@ -569,7 +636,7 @@ export class DeviceNode {
       ...(o.remoteAttachments ? { remoteStager: o.remoteAttachments } : {}),
     })
     this.link = new HubLink({
-      url: o.hubUrl, store: o.store, device: this.deviceInfo(), hello: () => this.buildHello(),
+      url: o.hubUrl, store: o.store, device: this.deviceInfo(), hello: () => { this.nodeUpdatePending = false; return this.buildHello() },
       outbox: new Outbox({ file: join(o.stateDir, 'outbox.jsonl') }), log: o.log, backoff: o.backoff, random: o.random,
       onState: (s) => { this.onLinkState(s) },
       onRevoked: () => { this.o.onRevoked?.() },
@@ -589,6 +656,7 @@ export class DeviceNode {
     })
     this.sharedSkillsDir = resolveSharedSkillsDir(o.locations, process.env)
     if (!o.remoteFs) {
+      this.ensureDefaultWorkspaceDir()
       ensureSharedSkillsDir({ skillsDir: this.sharedSkillsDir })
     }
     this.localSources = new LocalSourceManager({
@@ -597,8 +665,268 @@ export class DeviceNode {
       log: o.log,
     })
     this.registerHandlers()
+    this.restoreDynamicCliAgents()
     this.syncAgentCapabilityListeners()
     this.restoreSessions()
+  }
+
+  private cliHomeDir(): string {
+    return this.o.cliAgentHost?.cliHomeDir?.trim() || this.o.homeDir
+  }
+
+  private cliAgentsPersistPath(): string {
+    return this.o.cliAgentHost?.persistPath?.trim() || join(this.o.stateDir, 'cli-agents.json')
+  }
+
+  private buildCliTerminalEnv(cliHome: string): NodeJS.ProcessEnv {
+    const extraDirs = buildHostCliSearchDirs({
+      homeDir: cliHome,
+      extraSearchDirs: this.o.cliAgentHost?.extraSearchDirs,
+    })
+    const basePath = this.o.cliAgentHost?.cliEnv?.['PATH'] ?? process.env['PATH'] ?? ''
+    const mergedPath = [...new Set([...extraDirs, ...basePath.split(process.platform === 'win32' ? ';' : ':').filter(Boolean)])]
+      .join(process.platform === 'win32' ? ';' : ':')
+    return {
+      ...process.env,
+      ...(this.o.cliAgentHost?.cliEnv ?? {}),
+      HOME: cliHome,
+      ...(mergedPath ? { PATH: mergedPath } : {}),
+    }
+  }
+
+  private buildCliAgentOpts(): BuildDynamicCliAgentOptions {
+    const persisted = readPersistedCliAgents(this.cliAgentsPersistPath())
+    return {
+      homeDir: this.cliHomeDir(),
+      aaHomeDir: this.o.locations.home.path,
+      defaultCwd: this.o.locations.workspace.path,
+      extraSearchDirs: this.o.cliAgentHost?.extraSearchDirs,
+      cliEnv: this.o.cliAgentHost?.cliEnv,
+      ownership: this.ownership,
+      customSpecs: persisted.customAcpAgents,
+    }
+  }
+
+  /** Restore persisted CLI/ACP agents on boot BEFORE `restoreSessions()` so existing sessions resume seamlessly. */
+  private restoreDynamicCliAgents(): void {
+    const cfg = this.o.cliAgentHost
+    if (!cfg?.enabled) return
+    const persisted = readPersistedCliAgents(this.cliAgentsPersistPath())
+    if (persisted.enabledIds.length === 0) return
+    const buildOpts = this.buildCliAgentOpts()
+    const builder = cfg.buildAgentImpl ?? buildDynamicCliAgent
+    for (const id of persisted.enabledIds) {
+      if (isReservedBuiltinAgentId(id)) continue
+      if (this.o.agents.some((a) => a.id === id)) continue
+      try {
+        const entry = builder(id, buildOpts)
+        this.o.agents.push(entry)
+        this.dynamicCliIds.add(id)
+      } catch (err) {
+        this.o.log?.('warn', 'could not restore persisted CLI agent on startup', {
+          agentId: id,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+    }
+  }
+
+  private currentEnabledCliIds(): string[] {
+    const ids: string[] = []
+    for (const a of this.o.agents) {
+      if (a.kind === 'super' || a.kind === 'server-bot' || isReservedBuiltinAgentId(a.id)) continue
+      ids.push(a.id)
+    }
+    return ids
+  }
+
+  /** Scan installed CLI/ACP agents on this host (`node.agent.scan`). */
+  async scanCliAgents(p: ParamsOf<'node.agent.scan'> = {}): Promise<ResultOf<'node.agent.scan'>> {
+    const cfg = this.o.cliAgentHost
+    if (!cfg?.enabled) {
+      throw new ProtocolError('E_UNSUPPORTED_METHOD', 'this device does not support remote CLI agent scanning')
+    }
+    const now = Date.now()
+    const force = p.force === true
+    const includeMissing = p.includeMissing !== false
+    const enabledIds = this.currentEnabledCliIds()
+    const enabledSet = new Set(enabledIds)
+
+    let rawAgents: ScannedDeviceAgent[]
+    if (!force && this.cliScanCache && now - this.cliScanCache.at < 30_000) {
+      rawAgents = this.cliScanCache.agents
+    } else {
+      const persisted = readPersistedCliAgents(this.cliAgentsPersistPath())
+      const scanOpts: HostCliScanOptions = {
+        homeDir: this.cliHomeDir(),
+        aaHomeDir: this.o.locations.home.path,
+        extraSearchDirs: cfg.extraSearchDirs,
+        env: cfg.cliEnv,
+        selectedIds: enabledIds,
+        customSpecs: persisted.customAcpAgents,
+        includeMissing: true,
+      }
+      rawAgents = await (cfg.scanImpl ?? scanHostCliAgents)(scanOpts)
+      this.cliScanCache = { at: Date.now(), agents: rawAgents }
+    }
+
+    const view = rawAgents
+      .map((a) => ({ ...a, selected: enabledSet.has(a.id) }))
+      .filter((a) => includeMissing || a.installed)
+
+    return {
+      agents: view,
+      enabledIds,
+      cliHomeDir: this.cliHomeDir(),
+      scannedAt: this.cliScanCache?.at ?? now,
+    }
+  }
+
+  /**
+   * Hot-enable or disable installed CLI/ACP agents on this host (`node.agent.set_enabled`)
+   * without stopping the DeviceNode or interrupting Chief / server-bot sessions.
+   */
+  setEnabledCliAgents(p: ParamsOf<'node.agent.set_enabled'>): Promise<ResultOf<'node.agent.set_enabled'>> {
+    const run = this.cliHostQueue.then(() => this.runSetEnabledCliAgents(p), () => this.runSetEnabledCliAgents(p))
+    this.cliHostQueue = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  private async runSetEnabledCliAgents(p: ParamsOf<'node.agent.set_enabled'>): Promise<ResultOf<'node.agent.set_enabled'>> {
+    const cfg = this.o.cliAgentHost
+    if (!cfg?.enabled) {
+      throw new ProtocolError('E_UNSUPPORTED_METHOD', 'this device does not support remote CLI agent management')
+    }
+
+    const currentDynamic = new Set(this.dynamicCliIds)
+    const staticProtectedIds = new Set(
+      this.o.agents
+        .filter((a) => !currentDynamic.has(a.id))
+        .map((a) => a.id),
+    )
+
+    let targetDynamic: Set<string>
+    if (Array.isArray(p.ids)) {
+      const cleaned = p.ids.map((id) => id.trim()).filter(Boolean)
+      for (const id of cleaned) {
+        if (isReservedBuiltinAgentId(id)) {
+          throw new ProtocolError('E_VALIDATION', `built-in agent "${id}" cannot be modified via CLI agent scan`)
+        }
+      }
+      targetDynamic = new Set(cleaned.filter((id) => !staticProtectedIds.has(id)))
+    } else {
+      targetDynamic = new Set(currentDynamic)
+      for (const rawId of p.add ?? []) {
+        const id = rawId.trim()
+        if (!id || isReservedBuiltinAgentId(id)) {
+          throw new ProtocolError('E_VALIDATION', `built-in or empty agent id "${rawId}" cannot be added`)
+        }
+        if (!staticProtectedIds.has(id)) targetDynamic.add(id)
+      }
+      for (const rawId of p.remove ?? []) {
+        const id = rawId.trim()
+        if (!id || isReservedBuiltinAgentId(id)) {
+          throw new ProtocolError('E_VALIDATION', `built-in agent "${rawId}" cannot be removed`)
+        }
+        if (staticProtectedIds.has(id)) {
+          throw new ProtocolError('E_VALIDATION', `agent "${id}" is statically hosted and cannot be removed remotely`)
+        }
+        targetDynamic.delete(id)
+      }
+    }
+
+    const addedIds = [...targetDynamic].filter((id) => !currentDynamic.has(id))
+    const removedIds = [...currentDynamic].filter((id) => !targetDynamic.has(id))
+
+    const persisted = readPersistedCliAgents(this.cliAgentsPersistPath())
+    const buildOpts = this.buildCliAgentOpts()
+    const builder = cfg.buildAgentImpl ?? buildDynamicCliAgent
+
+    if (addedIds.length > 0) {
+      // Force-scan before attaching so we never register an uninstalled or unknown ghost agent.
+      const scanned = await this.scanCliAgents({ force: true, includeMissing: true })
+      const byId = new Map(scanned.agents.map((a) => [a.id, a]))
+      for (const id of addedIds) {
+        const entry = byId.get(id)
+        if (!entry) {
+          throw new ProtocolError('E_VALIDATION', `Unknown CLI/ACP agent id "${id}"`, { agentId: id } as never)
+        }
+        if (!entry.installed) {
+          throw new ProtocolError(
+            'E_AGENT_UNAVAILABLE',
+            `Agent "${entry.name}" (${id}) is not installed on this device${entry.installHint ? ` — ${entry.installHint}` : ''}`,
+            { agentId: id, installed: false } as never,
+          )
+        }
+      }
+    }
+
+    // 1. Hot-detach removed dynamic CLI agents without disturbing Chief / server-bots / other CLIs.
+    for (const id of removedIds) {
+      const idx = this.o.agents.findIndex((a) => a.id === id)
+      if (idx >= 0) {
+        const [removed] = this.o.agents.splice(idx, 1)
+        this.dynamicCliIds.delete(id)
+        this.clearAgentCaches(id)
+        if (removed) {
+          await removed.adapter.dispose().catch(() => undefined)
+        }
+      } else {
+        this.dynamicCliIds.delete(id)
+      }
+    }
+
+    // 2. Hot-attach newly enabled CLI agents.
+    const newlyCreated: AgentEntry[] = []
+    try {
+      for (const id of addedIds) {
+        const entry = builder(id, buildOpts)
+        this.o.agents.push(entry)
+        this.dynamicCliIds.add(id)
+        newlyCreated.push(entry)
+      }
+    } catch (err) {
+      // Roll back partially added adapters on error.
+      for (const entry of newlyCreated) {
+        const idx = this.o.agents.findIndex((a) => a.id === entry.id)
+        if (idx >= 0) this.o.agents.splice(idx, 1)
+        this.dynamicCliIds.delete(entry.id)
+        await entry.adapter.dispose().catch(() => undefined)
+      }
+      throw new ProtocolError('E_AGENT_UNAVAILABLE', err instanceof Error ? err.message : 'failed to initialize CLI adapter')
+    }
+
+    // 3. Persist atomically BEFORE broadcasting so restarts always reflect the exact enabled set.
+    writePersistedCliAgents(this.cliAgentsPersistPath(), {
+      enabledIds: [...this.dynamicCliIds],
+      customAcpAgents: persisted.customAcpAgents,
+    })
+    this.cliScanCache = undefined
+    this.syncAgentCapabilityListeners()
+
+    if (addedIds.length > 0 || removedIds.length > 0) {
+      await this.refreshAgents({
+        incremental: true,
+        ...(addedIds.length > 0 ? { onlyIds: new Set(addedIds) } : {}),
+        fast: false,
+      })
+      this.syncAuthRecheckTimer()
+      this.revision++
+      if (this.link.state() === 'online') {
+        await this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
+      } else {
+        this.nodeUpdatePending = true
+      }
+    }
+
+    const freshScan = await this.scanCliAgents({ force: false, includeMissing: true })
+    return {
+      enabledIds: freshScan.enabledIds,
+      addedIds,
+      removedIds,
+      agents: freshScan.agents,
+      declaredAgents: this.agentDecls,
+    }
   }
 
   private syncAgentCapabilityListeners(): void {
@@ -640,12 +968,15 @@ export class DeviceNode {
     return { ...raw, discover: raw.discover || this.o.discovery !== undefined || this.o.remoteDiscovery !== undefined }
   }
 
-  private async declareAgent(a: AgentEntry): Promise<AgentDecl> {
+  private async declareAgent(a: AgentEntry, opts: { fast?: boolean } = {}): Promise<AgentDecl> {
     const d = await a.adapter.detect().catch(() => ({ found: false, signedIn: 'unknown' as const }))
-    if (d.found && d.signedIn !== 'no') await a.adapter.probeCapabilities?.().catch(() => undefined) // fork/ask probe is best effort; capabilities() reports what it learned
-    // The agent's default model is a real device fact (the catalogue's default), not a configured placeholder.
-    const cat = d.found && d.signedIn !== 'no' ? await this.agentCatalog(a.id).catch(() => undefined) : undefined
-    const engineModel = cat?.model ?? cat?.models[0]?.id ?? a.model
+    let engineModel = a.model
+    if (!opts.fast && d.found && d.signedIn !== 'no') {
+      await a.adapter.probeCapabilities?.().catch(() => undefined) // fork/ask probe is best effort; capabilities() reports what it learned
+      // The agent's default model is a real device fact (the catalogue's default), not a configured placeholder.
+      const cat = await this.agentCatalog(a.id).catch(() => undefined)
+      engineModel = cat?.model ?? cat?.models[0]?.id ?? a.model
+    }
     const metaFields = agentDeclMetadataFields(a)
     return {
       id: a.id, kind: a.kind ?? 'cli', name: a.name ?? a.id,
@@ -658,8 +989,27 @@ export class DeviceNode {
     }
   }
 
-  async declareAgents(): Promise<AgentDecl[]> {
-    return Promise.all(this.o.agents.map((a) => this.declareAgent(a)))
+  async declareAgents(opts: { fast?: boolean } = {}): Promise<AgentDecl[]> {
+    return Promise.all(this.o.agents.map((a) => this.declareAgent(a, opts)))
+  }
+
+  /**
+   * Run slow per-agent capability + catalogue probes (`probeCapabilities`, `agentCatalog`) in the background
+   * after `link.start()` so local and SSH-relayed devices come online immediately instead of blocking
+   * `core.hello` on 10–25s CLI cold-starts. Discovered models/capabilities push via `core.node.update`.
+   */
+  private enrichAgentsInBackground(epoch: number): void {
+    const readyIds = new Set(this.agentDecls.filter((d) => d.state === 'ready').map((d) => d.id))
+    for (const a of this.o.agents) {
+      if (!readyIds.has(a.id)) continue
+      void (async () => {
+        if (this.stopped || this.startEpoch !== epoch) return
+        await a.adapter.probeCapabilities?.().catch(() => undefined)
+        if (this.stopped || this.startEpoch !== epoch) return
+        this.syncAgentCapabilities(a.id)
+        await this.agentCatalog(a.id).catch(() => undefined)
+      })()
+    }
   }
 
   /**
@@ -672,56 +1022,71 @@ export class DeviceNode {
     const cached = this.catalogCache.get(agentId)
     const ttlMs = cached !== undefined && cached.catalog.models.length === 0 ? 5_000 : 60_000
     if (!opts.bypassCache && cached !== undefined && Date.now() - cached.at < ttlMs) return cached.catalog
+    if (!opts.bypassCache) {
+      const inflight = this.catalogInFlight.get(agentId)
+      if (inflight !== undefined) return inflight
+    }
     const a = this.agent(agentId)
-    // A catalogue probe may start a CLI; never let it delay hello or a request indefinitely (the UI degrades instead).
-    let timer: NodeJS.Timeout | undefined
-    const degraded: CatalogInfo = { models: [], canSwitch: false, source: 'static' }
-    // Cold start may spawn the engine (codex app-server, agy acp disposable probe, or a gateway wrapper), so 25 s.
-    const timeout = new Promise<CatalogInfo>((resolve) => { timer = setTimeout(() => { resolve(degraded) }, 25_000); timer.unref() })
-    let info: CatalogInfo
-    try {
-      const probe = a.adapter.catalog !== undefined
-        ? a.adapter.catalog()
-        : a.adapter.listModels().then((models): CatalogInfo => ({ models, canSwitch: true, source: 'static' }))
-      info = await Promise.race([probe, timeout])
-    } catch {
-      info = degraded
-    } finally {
-      clearTimeout(timer)
-    }
-    const applied = this.applied.get(agentId)
-    const model = applied?.model ?? info.model
-    const effort = applied?.effort ?? info.effort
-    const catalog: AgentCatalog = {
-      agentId,
-      models: info.models.slice(0, 64).map((m) => {
-        // Adapters may report effort levels as plain ids (CLI probes) or as `{id,name}` declarations (DSH/provider
-        // catalogues): the protocol accepts both; normalise to the declaration shape here, keeping display names.
-        const decls = (Array.isArray(m.efforts) ? m.efforts : []).slice(0, 24).map((e) => {
-          const row = e as unknown as string | { id?: unknown; name?: unknown }
-          if (typeof row === 'string') return { id: row }
-          return { id: String(row.id ?? ''), ...(typeof row.name === 'string' && row.name ? { name: row.name } : {}) }
-        }).filter((e) => e.id !== '')
-        return {
-          id: m.id, ...(m.name ? { name: m.name } : {}),
-          ...(typeof m.contextWindow === 'number' && Number.isFinite(m.contextWindow) && m.contextWindow > 0 ? { contextWindow: Math.round(m.contextWindow) } : {}),
-          ...(decls.length > 0 ? { efforts: decls } : {}),
-          ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
-        }
-      }),
-      ...(model ? { model } : {}), ...(effort ? { effort } : {}),
-      canSwitch: info.canSwitch, source: info.source,
-    }
-    this.catalogCache.set(agentId, { at: Date.now(), catalog })
-    // Self-heal agents that booted as `needs_login` once the user authenticates their CLI and a live catalog succeeds.
-    if (catalog.models.length > 0) {
-      if (!this.markAgentReady(agentId, catalog.model ?? catalog.models[0]?.id)) {
-        this.syncAgentCapabilities(agentId, { model: catalog.model ?? catalog.models[0]?.id })
+    const gen = (this.catalogGen.get(agentId) ?? 0) + 1
+    this.catalogGen.set(agentId, gen)
+    const epoch = this.startEpoch
+    const run = (async (): Promise<AgentCatalog> => {
+      // A catalogue probe may start a CLI; never let it delay hello or a request indefinitely (the UI degrades instead).
+      let timer: NodeJS.Timeout | undefined
+      const degraded: CatalogInfo = { models: [], canSwitch: false, source: 'static' }
+      // Cold start may spawn the engine (codex app-server, agy acp disposable probe, or a gateway wrapper), so 25 s.
+      const timeout = new Promise<CatalogInfo>((resolve) => { timer = setTimeout(() => { resolve(degraded) }, 25_000); timer.unref() })
+      let info: CatalogInfo
+      try {
+        const probe = a.adapter.catalog !== undefined
+          ? a.adapter.catalog()
+          : a.adapter.listModels().then((models): CatalogInfo => ({ models, canSwitch: true, source: 'static' }))
+        info = await Promise.race([probe, timeout])
+      } catch {
+        info = degraded
+      } finally {
+        clearTimeout(timer)
       }
-    } else {
-      this.syncAgentCapabilities(agentId)
-    }
-    return catalog
+      const applied = this.applied.get(agentId)
+      const model = applied?.model ?? info.model
+      const effort = applied?.effort ?? info.effort
+      const catalog: AgentCatalog = {
+        agentId,
+        models: info.models.slice(0, 64).map((m) => {
+          // Adapters may report effort levels as plain ids (CLI probes) or as `{id,name}` declarations (DSH/provider
+          // catalogues): the protocol accepts both; normalise to the declaration shape here, keeping display names.
+          const decls = (Array.isArray(m.efforts) ? m.efforts : []).slice(0, 24).map((e) => {
+            const row = e as unknown as string | { id?: unknown; name?: unknown }
+            if (typeof row === 'string') return { id: row }
+            return { id: String(row.id ?? ''), ...(typeof row.name === 'string' && row.name ? { name: row.name } : {}) }
+          }).filter((e) => e.id !== '')
+          return {
+            id: m.id, ...(m.name ? { name: m.name } : {}),
+            ...(typeof m.contextWindow === 'number' && Number.isFinite(m.contextWindow) && m.contextWindow > 0 ? { contextWindow: Math.round(m.contextWindow) } : {}),
+            ...(decls.length > 0 ? { efforts: decls } : {}),
+            ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+          }
+        }),
+        ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+        canSwitch: info.canSwitch, source: info.source,
+      }
+      if (this.catalogGen.get(agentId) === gen && !this.stopped && this.startEpoch === epoch) {
+        this.catalogCache.set(agentId, { at: Date.now(), catalog })
+        // Self-heal agents that booted as `needs_login` once the user authenticates their CLI and a live catalog succeeds.
+        if (catalog.models.length > 0) {
+          if (!this.markAgentReady(agentId, catalog.model ?? catalog.models[0]?.id)) {
+            this.syncAgentCapabilities(agentId, { model: catalog.model ?? catalog.models[0]?.id })
+          }
+        } else {
+          this.syncAgentCapabilities(agentId)
+        }
+      }
+      return catalog
+    })().finally(() => {
+      if (this.catalogInFlight.get(agentId) === run) this.catalogInFlight.delete(agentId)
+    })
+    this.catalogInFlight.set(agentId, run)
+    return run
   }
 
   /**
@@ -768,7 +1133,10 @@ export class DeviceNode {
     })
     this.revision++
     if (this.link.state() === 'online') {
+      this.nodeUpdatePending = false
       void this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
+    } else {
+      this.nodeUpdatePending = true
     }
     return true
   }
@@ -988,34 +1356,36 @@ export class DeviceNode {
     return { agents: this.agentDecls, changed }
   }
   private agentDecls: AgentDecl[] = []
-  async refreshAgents(opts: { eagerOpen?: boolean; incremental?: boolean; onlyIds?: ReadonlySet<string> } = {}): Promise<void> {
+  async refreshAgents(opts: { eagerOpen?: boolean; incremental?: boolean; onlyIds?: ReadonlySet<string>; fast?: boolean } = {}): Promise<void> {
     if (opts.incremental && this.agentDecls.length > 0) {
-      const prevById = new Map(this.agentDecls.map((d) => [d.id, d]))
-      this.agentDecls = await Promise.all(
-        this.o.agents.map((a) => {
-          const prev = prevById.get(a.id)
-          if (prev && !(opts.onlyIds?.has(a.id))) {
-            const nextName = a.name ?? a.id
-            const nextRole = a.role
-            const nextModel = a.model !== undefined ? a.model : prev.engine.model
-            const nameChanged = prev.name !== nextName
-            const roleChanged = prev.role !== nextRole
-            const modelChanged = a.model !== undefined && prev.engine.model !== nextModel
-            if (!nameChanged && !roleChanged && !modelChanged) return prev
-            const updated: AgentDecl = {
-              ...prev,
-              name: nextName,
-              ...(modelChanged ? { engine: { ...prev.engine, model: nextModel } } : {}),
-            }
-            if (nextRole) updated.role = nextRole
-            else delete updated.role
-            return updated
-          }
-          return this.declareAgent(a)
-        }),
-      )
+      const existingIds = new Set(this.agentDecls.map((d) => d.id))
+      const toProbe = this.o.agents.filter((a) => !existingIds.has(a.id) || opts.onlyIds?.has(a.id))
+      const probedList = await Promise.all(toProbe.map((a) => this.declareAgent(a, { fast: opts.fast })))
+      const probedById = new Map(probedList.map((d) => [d.id, d]))
+      // Merge synchronously against the *current* `this.agentDecls` so concurrent background enrichment is never overwritten.
+      const currentById = new Map(this.agentDecls.map((d) => [d.id, d]))
+      this.agentDecls = this.o.agents.map((a) => {
+        const freshlyProbed = probedById.get(a.id)
+        if (freshlyProbed) return freshlyProbed
+        const prev = currentById.get(a.id)!
+        const nextName = a.name ?? a.id
+        const nextRole = a.role
+        const nextModel = a.model !== undefined ? a.model : prev.engine.model
+        const nameChanged = prev.name !== nextName
+        const roleChanged = prev.role !== nextRole
+        const modelChanged = a.model !== undefined && prev.engine.model !== nextModel
+        if (!nameChanged && !roleChanged && !modelChanged) return prev
+        const updated: AgentDecl = {
+          ...prev,
+          name: nextName,
+          ...(modelChanged ? { engine: { ...prev.engine, model: nextModel } } : {}),
+        }
+        if (nextRole) updated.role = nextRole
+        else delete updated.role
+        return updated
+      })
     } else {
-      this.agentDecls = await this.declareAgents()
+      this.agentDecls = await this.declareAgents({ fast: opts.fast })
     }
     this.revision++
     this.syncAgentCapabilityListeners()
@@ -1113,7 +1483,18 @@ export class DeviceNode {
       workspaceDefaults: this.workspaceDefaults(),
       activeSessions: this.activeSessionReports(),
       pendingOutboxSessions: this.link.outbox.sessionIds(500),
-      meta: { ...(this.o.nodeMeta ?? {}), capabilities: [...new Set([...(this.o.capabilities ?? []), 'terminal'])], node: 'anywhereai-node/0.1.0', bootId: this.bootId },
+      meta: {
+        ...(this.o.nodeMeta ?? {}),
+        capabilities: [
+          ...new Set([
+            ...(this.o.capabilities ?? []),
+            'terminal',
+            ...(this.o.cliAgentHost?.enabled ? ['cli-agent-host'] : []),
+          ]),
+        ],
+        node: 'anywhereai-node/0.1.0',
+        bootId: this.bootId,
+      },
     }
   }
 
@@ -1411,6 +1792,7 @@ export class DeviceNode {
   /** Load full conversation history for an external session into deterministic, idempotent `SessionEventDraft`s. */
   async importSessionHistory(p: ParamsOf<'node.session.import_history'>): Promise<ResultOf<'node.session.import_history'>> {
     const agent = this.agent(p.agentId)
+    const importStartedAt = this.nowMs()
     const finish = (batch: ImportedHistoryBatch): ResultOf<'node.session.import_history'> => {
       const home = this.o.discovery?.homeDir ?? this.o.homeDir
       const cached = this.discoveredMetaCache.get(`dev:${agent.id}:${p.engineRef}`)
@@ -1457,16 +1839,35 @@ export class DeviceNode {
         this.digest.seedTurnCount(p.sessionId, importTracker.count)
       }
       if (ownedRec && ownedRec.meta.startedBy === 'device' && ownedRec.meta.state !== 'archived') {
+        const extKey = `${agent.id}\u0000${p.engineRef}`
         if (!batch.hasMore && batch.inProgress !== true && batch.workingMode !== 'monitoring') {
-          if (batch.lastAt !== undefined) {
-            this.discoveryBaseline.markImported(agent.id, p.engineRef, batch.lastAt)
+          const pending = this.pendingExternalSyncs.get(extKey)
+          // Only fold `pending.pushedLastAt` into the confirmed watermark when this EOF import began AFTER
+          // `core.sessions.sync` was dispatched (guards against an older in-flight import masking newer disk writes,
+          // while absorbing minor SQLite/mtime vs JSONL timestamp skew and missing `batch.lastAt`).
+          const pendingCoveredAt = pending && importStartedAt >= pending.pushedAt ? pending.pushedLastAt : undefined
+          let confirmedLastAt = batch.lastAt !== undefined && pendingCoveredAt !== undefined
+            ? Math.max(batch.lastAt, pendingCoveredAt)
+            : (batch.lastAt ?? pendingCoveredAt)
+          if (confirmedLastAt === undefined && this.discoveryBaseline.syncedLastAt(agent.id, p.engineRef) === undefined) {
+            confirmedLastAt = cached?.lastAt ?? agyMeta?.lastAt
+          }
+          if (confirmedLastAt !== undefined) {
+            this.discoveryBaseline.markImported(agent.id, p.engineRef, confirmedLastAt)
+            if (confirmedLastAt > (ownedRec.meta.lastAt ?? 0)) {
+              ownedRec.meta.lastAt = confirmedLastAt
+              this.persist()
+            }
           } else if (this.discoveryBaseline.syncedLastAt(agent.id, p.engineRef) === undefined) {
-            this.discoveryBaseline.markImported(agent.id, p.engineRef, cached?.lastAt ?? agyMeta?.lastAt)
+            this.discoveryBaseline.markImported(agent.id, p.engineRef, undefined)
+          }
+          const latestSynced = this.discoveryBaseline.syncedLastAt(agent.id, p.engineRef)
+          if (pending && latestSynced !== undefined && pending.pushedLastAt <= latestSynced + 1_000) {
+            this.pendingExternalSyncs.delete(extKey)
           }
         }
         // Track an already-imported external session while still `inProgress: true` or actively monitoring so
         // DeviceNode watches for its `running -> idle` transition when opt-in `autoSync` is enabled.
-        const extKey = `${agent.id}\u0000${p.engineRef}`
         if (batch.inProgress === true || batch.workingMode === 'monitoring') {
           const extState: 'running' | 'waiting_user' = batch.externalState === 'waiting_user' ? 'waiting_user' : 'running'
           const prevEntry = this.activeExternalSessions.get(extKey)
@@ -2067,14 +2468,71 @@ export class DeviceNode {
     return { statuses }
   }
 
+  /** Ensure the device's configured default workspace directory exists on local disks (non-fatal if unwritable). */
+  private ensureDefaultWorkspaceDir(): void {
+    if (this.o.remoteFs) return
+    const raw = this.o.locations.workspace.path
+    if (!raw || raw.includes('\0')) return
+    const expanded = raw === '~' || raw.startsWith('~/') || raw.startsWith('~\\') ? expandTilde(raw, this.o.homeDir) : raw
+    if (!isAbsolute(expanded)) return
+    if (existsSync(expanded)) return
+    try {
+      mkdirSync(expanded, { recursive: true })
+    } catch (err) {
+      this.o.log?.('warn', 'could not create default workspace directory', {
+        path: expanded,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+
+  /** True when `candidate` resolves to the device's own configured default workspace path. */
+  private isDefaultWorkspaceCandidate(candidate: string): boolean {
+    if (this.o.remoteFs) return false
+    const rawDefault = this.o.locations.workspace.path
+    if (!rawDefault || rawDefault.includes('\0')) return false
+    const expCand = candidate === '~' || candidate.startsWith('~/') || candidate.startsWith('~\\')
+      ? expandTilde(candidate, this.o.homeDir)
+      : candidate
+    const expDefault = rawDefault === '~' || rawDefault.startsWith('~/') || rawDefault.startsWith('~\\')
+      ? expandTilde(rawDefault, this.o.homeDir)
+      : rawDefault
+    if (!isAbsolute(expCand) || !isAbsolute(expDefault)) return false
+    const normCand = real(expCand)
+    const normDefault = real(expDefault)
+    return process.platform === 'win32'
+      ? normCand.toLowerCase() === normDefault.toLowerCase()
+      : normCand === normDefault
+  }
+
   /** Workspace paths are local policy; the server supplies a path, never an executable. */
   private sessionCwd(candidate: string): string {
-    if (candidate === '' || candidate.includes('\0')) throw new ProtocolError('E_VALIDATION', 'an absolute working directory is required')
+    if (candidate === '' || candidate.includes('\0')) {
+      throw new ProtocolError('E_VALIDATION', 'an absolute working directory is required', { reason: 'invalid_working_dir', path: candidate } as never)
+    }
     const expanded = candidate === '~' || candidate.startsWith('~/') || candidate.startsWith('~\\') ? expandTilde(candidate, this.o.homeDir) : candidate
-    if (!isAbsolute(expanded)) throw new ProtocolError('E_VALIDATION', 'an absolute working directory is required')
-    const cwd = real(expanded)
-    try { if (!statSync(cwd).isDirectory()) throw new Error('not a directory') }
-    catch { throw new ProtocolError('E_VALIDATION', 'working directory does not exist') }
+    if (!isAbsolute(expanded)) {
+      throw new ProtocolError('E_VALIDATION', 'an absolute working directory is required', { reason: 'invalid_working_dir', path: candidate } as never)
+    }
+    let cwd = real(expanded)
+    // Self-heal if the device's own default workspace (`~/AnywhereAI Workspace`) was never created or was removed.
+    if (!existsSync(cwd) && this.isDefaultWorkspaceCandidate(candidate)) {
+      try {
+        mkdirSync(cwd, { recursive: true })
+        cwd = real(expanded)
+      } catch (err) {
+        this.o.log?.('warn', 'could not recreate default workspace directory', {
+          path: cwd,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+    }
+    let st
+    try { st = statSync(cwd) }
+    catch { throw new ProtocolError('E_VALIDATION', 'working directory does not exist', { reason: 'working_dir_not_found', path: candidate } as never) }
+    if (!st.isDirectory()) {
+      throw new ProtocolError('E_VALIDATION', 'working directory is not a directory', { reason: 'working_dir_not_directory', path: candidate } as never)
+    }
     return cwd
   }
 
@@ -2089,16 +2547,28 @@ export class DeviceNode {
    * (or Windows drive root) down to any readable directory on the device.
    */
   private browseDir(candidate: string): string {
-    if (candidate === '' || candidate.includes('\0')) throw new ProtocolError('E_VALIDATION', 'an absolute directory path is required')
+    if (candidate === '' || candidate.includes('\0')) {
+      throw new ProtocolError('E_VALIDATION', 'an absolute directory path is required', { reason: 'invalid_working_dir', path: candidate } as never)
+    }
     const expanded = candidate === '~' || candidate.startsWith('~/') || candidate.startsWith('~\\') ? expandTilde(candidate, this.o.homeDir) : candidate
-    if (!isAbsolute(expanded)) throw new ProtocolError('E_VALIDATION', 'an absolute directory path is required')
+    if (!isAbsolute(expanded)) {
+      throw new ProtocolError('E_VALIDATION', 'an absolute directory path is required', { reason: 'invalid_working_dir', path: candidate } as never)
+    }
     // POSIX allows a backslash in a name, so `..` is only a segment where the platform actually separates.
     const segments = process.platform === 'win32' ? expanded.split(/[\\/]+/) : expanded.split('/')
-    if (segments.includes('..')) throw new ProtocolError('E_VALIDATION', "a directory path must not contain '..'")
-    const target = real(expanded)
+    if (segments.includes('..')) {
+      throw new ProtocolError('E_VALIDATION', "a directory path must not contain '..'", { reason: 'invalid_working_dir', path: candidate } as never)
+    }
+    let target = real(expanded)
+    if (!existsSync(target) && this.isDefaultWorkspaceCandidate(candidate)) {
+      try {
+        mkdirSync(target, { recursive: true })
+        target = real(expanded)
+      } catch { /* fall through to statSync error below */ }
+    }
     let st
-    try { st = statSync(target) } catch { throw new ProtocolError('E_VALIDATION', 'directory does not exist') }
-    if (!st.isDirectory()) throw new ProtocolError('E_VALIDATION', 'not a directory')
+    try { st = statSync(target) } catch { throw new ProtocolError('E_VALIDATION', 'directory does not exist', { reason: 'working_dir_not_found', path: candidate } as never) }
+    if (!st.isDirectory()) throw new ProtocolError('E_VALIDATION', 'not a directory', { reason: 'working_dir_not_directory', path: candidate } as never)
     return target
   }
 
@@ -2292,15 +2762,59 @@ export class DeviceNode {
     for (const w of this.activeFileWatchers.values()) { try { w.close() } catch { /* ignore */ } }
     this.activeFileWatchers.clear()
     this.activeExternalSessions.clear()
+    this.pendingExternalSyncs.clear()
+  }
+
+  private nowMs(): number {
+    return this.o.now ? this.o.now() : Date.now()
+  }
+
+  private externalSyncRetryDelayMs(attempts: number): number {
+    const base = Math.max(1, this.o.externalSyncRetryBaseMs ?? DEFAULT_EXTERNAL_SYNC_RETRY_BASE_MS)
+    const cap = Math.max(base, this.o.externalSyncRetryMaxMs ?? DEFAULT_EXTERNAL_SYNC_RETRY_MAX_MS)
+    const exp = Math.min(20, Math.max(0, attempts - 1))
+    return Math.min(cap, base * (2 ** exp))
+  }
+
+  /**
+   * Mark an imported external (`startedBy === 'device'`) session as taken over by a live platform turn.
+   * Once taken over, Hub skips automatic `import:<engineRef>` syncing to avoid duplicating live turns;
+   * advancing the baseline watermark on root `turn_ended` and persisting `liveTakenOver` stops infinite
+   * `core.sessions.sync` retry loops while preserving explicit manual `POST /sessions/:id/sync-external`.
+   */
+  private markExternalSessionLiveTakenOver(r: Rec, advanceWatermark: boolean): void {
+    const newlyTakenOver = r.liveTakenOver !== true
+    if (newlyTakenOver) {
+      r.liveTakenOver = true
+      this.persist()
+    }
+    if (r.meta.engineRef) {
+      const extKey = `${r.meta.agentId}\u0000${r.meta.engineRef}`
+      this.pendingExternalSyncs.delete(extKey)
+      if (this.activeExternalSessions.delete(extKey)) {
+        this.reconcileActiveExternalWatchers()
+      }
+      if (advanceWatermark) {
+        this.discoveryBaseline.markImported(
+          r.meta.agentId,
+          r.meta.engineRef,
+          Math.max(r.meta.lastAt ?? 0, this.nowMs()),
+        )
+      }
+    }
   }
 
   async start(): Promise<void> {
     this.stopped = false
+    const epoch = ++this.startEpoch
     // Reap any orphaned provider process groups left behind by a previous crashed boot (Orca ownership journal).
     await this.ownership.recoverOrphans().then(({ swept }) => {
       if (swept > 0) this.o.log?.('warn', 'reaped orphaned provider process groups from previous boot', { swept })
     }).catch(() => undefined)
-    await this.refreshAgents({ eagerOpen: false })
+    // Fast initial declaration (`detect()` only) so `link.start()` connects immediately instead of blocking
+    // `core.hello` behind 10–25s CLI cold-start capability/catalog probes. Slow probes run in the background
+    // right after `link.start()` and push updates via `core.node.update`.
+    await this.refreshAgents({ eagerOpen: false, fast: true })
     for (const r of this.recs.values()) {
       if (r.agent.eagerResume && !r.meta.worker) {
         await this.ensureOpen(r).catch((err) => {
@@ -2309,6 +2823,7 @@ export class DeviceNode {
       }
     }
     this.link.start()
+    this.enrichAgentsInBackground(epoch)
     const interval = this.discoveryIntervalMs()
     if (this.o.discovery && this.o.discovery.autoSync === true && interval > 0) {
       this.scanTimer = setInterval(() => { void this.syncDiscovered() }, interval)
@@ -2319,6 +2834,8 @@ export class DeviceNode {
 
   async stop(): Promise<void> {
     this.stopped = true
+    this.startEpoch++
+    this.catalogInFlight.clear()
     this.clearAgentCapabilityListeners()
     this.stopExternalWatchers()
     this.clearAllQueueFlushTimers()
@@ -2403,6 +2920,12 @@ export class DeviceNode {
           if (rec && rec.meta.state !== 'archived') this.syncSessionMeta(rec)
           else this.dirtyMetaSessions.delete(sid)
         }
+      }
+      // Flush any agent capability/model enrichment that completed while `core.hello` was in-flight.
+      if (this.nodeUpdatePending) {
+        this.nodeUpdatePending = false
+        this.revision++
+        void this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
       }
       // Force-republish current active/idle presence so transitions that happened while offline reach the hub immediately.
       this.lastPresenceActive = undefined
@@ -2603,15 +3126,19 @@ export class DeviceNode {
 
     const activeRecByRef = new Map<string, Rec>()
     for (const r of this.recs.values()) {
-      if (r.meta.startedBy === 'device' && r.meta.state !== 'archived' && r.meta.engineRef) {
+      if (r.meta.startedBy === 'device' && r.meta.state !== 'archived' && r.meta.engineRef && r.liveTakenOver !== true) {
         activeRecByRef.set(`${r.meta.agentId}\u0000${r.meta.engineRef}`, r)
       }
     }
     // Zero manually imported active external sessions -> do ZERO background disk/SSH scanning and ZERO syncs.
     if (activeRecByRef.size === 0) {
       if (this.activeExternalSessions.size > 0) this.activeExternalSessions.clear()
+      if (this.pendingExternalSyncs.size > 0) this.pendingExternalSyncs.clear()
       this.reconcileActiveExternalWatchers()
       return 0
+    }
+    for (const key of [...this.pendingExternalSyncs.keys()]) {
+      if (!activeRecByRef.has(key)) this.pendingExternalSyncs.delete(key)
     }
 
     const allDiscovered: SessionMeta[] = []
@@ -2697,31 +3224,44 @@ export class DeviceNode {
       sessions: SessionMeta[]
       baselineItems: Array<{ agentId: string; engineRef: string; lastAt?: number; createdAt?: number }>
       cwdUpdates: Array<{ rec: Rec; cwd: string } | undefined>
+      retryHints: Array<{ trackRetry: boolean; resetBackoff: boolean }>
       queuedKeys: Set<string>
     }>()
     const queueForSync = (
       m: SessionMeta,
       baselineItem: { agentId: string; engineRef: string; lastAt?: number; createdAt?: number },
       cwdUpdate?: { rec: Rec; cwd: string },
+      retryHint: { trackRetry: boolean; resetBackoff: boolean } = { trackRetry: false, resetBackoff: false },
     ): void => {
       const key = `${m.agentId}\u0000${baselineItem.engineRef}`
-      const bucket = byAgent.get(m.agentId) ?? { sessions: [], baselineItems: [], cwdUpdates: [], queuedKeys: new Set<string>() }
+      const bucket = byAgent.get(m.agentId) ?? { sessions: [], baselineItems: [], cwdUpdates: [], retryHints: [], queuedKeys: new Set<string>() }
       if (bucket.queuedKeys.has(key)) return
       bucket.queuedKeys.add(key)
       bucket.sessions.push(m)
       bucket.baselineItems.push(baselineItem)
       bucket.cwdUpdates.push(cwdUpdate)
+      bucket.retryHints.push(retryHint)
       byAgent.set(m.agentId, bucket)
     }
 
     // Sync incremental external turns ONLY for already manually-imported active external sessions in `this.recs`.
+    // Authoritative watermark is the CONFIRMED `discoveryBaseline.syncedLastAt` (never `Math.max(rec.meta.lastAt, synced)`),
+    // with bounded exponential backoff retries for unconfirmed pushes so failed/truncated imports never stall permanently.
+    const now = this.nowMs()
     const defaultSyncCwd = normalizeImportedCwd(this.o.locations.workspace.path)
     for (const m of allDiscovered) {
       if (!m.engineRef || m.lastAt === undefined) continue
       const key = `${m.agentId}\u0000${m.engineRef}`
       const rec = activeRecByRef.get(key)
       if (!rec || rec.meta.startedBy !== 'device' || rec.meta.state === 'archived' || rec.session?.state() === 'running') continue
-      const prevTs = Math.max(rec.meta.lastAt ?? 0, this.discoveryBaseline.syncedLastAt(m.agentId, m.engineRef) ?? 0)
+      const behindConfirmed = this.discoveryBaseline.isBehind(m.agentId, m.engineRef, m.lastAt, 1_000)
+      if (!behindConfirmed) {
+        this.pendingExternalSyncs.delete(key)
+      }
+      const pending = behindConfirmed ? this.pendingExternalSyncs.get(key) : undefined
+      const grewSincePush = pending !== undefined && m.lastAt > pending.pushedLastAt + 1_000
+      const retryDue = pending !== undefined && now >= pending.nextRetryAt
+      const needsTimestampSync = behindConfirmed && (pending === undefined || grewSincePush || retryDue)
       const normMCwd = normalizeImportedCwd(m.cwd)
       const normRecCwd = normalizeImportedCwd(rec.meta.cwd)
       const betterCwd = normMCwd && !isRootLikeCwd(normMCwd)
@@ -2730,7 +3270,7 @@ export class DeviceNode {
         ? normMCwd
         : undefined
       const stateBecameActive = (m.state === 'running' || m.state === 'waiting_user') && !this.activeExternalSessions.has(key)
-      if (m.lastAt > prevTs + 1_000 || betterCwd || stateBecameActive) {
+      if (needsTimestampSync || betterCwd || stateBecameActive) {
         queueForSync(
           {
             ...rec.meta,
@@ -2741,6 +3281,7 @@ export class DeviceNode {
           },
           { agentId: m.agentId, engineRef: m.engineRef, lastAt: m.lastAt, createdAt: m.createdAt },
           betterCwd ? { rec, cwd: betterCwd } : undefined,
+          { trackRetry: behindConfirmed, resetBackoff: pending === undefined || grewSincePush || stateBecameActive },
         )
       }
     }
@@ -2803,7 +3344,13 @@ export class DeviceNode {
         || (nextEntry.fileSize !== undefined && nextEntry.fileSize !== prev.fileSize)
         || (nextEntry.fileMtimeMs !== undefined && nextEntry.fileMtimeMs !== prev.fileMtimeMs)
       if (changed) {
-        queueForSync(targetMeta, { agentId: m.agentId, engineRef: m.engineRef, lastAt: targetMeta.lastAt, createdAt: targetMeta.createdAt })
+        const activeObservedLastAt = m.lastAt ?? targetMeta.lastAt ?? 0
+        queueForSync(
+          targetMeta,
+          { agentId: m.agentId, engineRef: m.engineRef, lastAt: activeObservedLastAt, createdAt: targetMeta.createdAt },
+          undefined,
+          { trackRetry: this.discoveryBaseline.isBehind(m.agentId, m.engineRef, activeObservedLastAt, 1_000), resetBackoff: true },
+        )
       }
       recordActiveMutation(m.agentId, key, nextEntry)
     }
@@ -2826,7 +3373,13 @@ export class DeviceNode {
       delete settledMeta.workingMode
       const engineRef = settledMeta.engineRef ?? prev.meta.engineRef
       if (engineRef) {
-        queueForSync(settledMeta, { agentId: settledMeta.agentId, engineRef, lastAt: settledMeta.lastAt, createdAt: settledMeta.createdAt })
+        const settledObservedLastAt = cur?.lastAt ?? prev.lastAt
+        queueForSync(
+          settledMeta,
+          { agentId: settledMeta.agentId, engineRef, lastAt: settledObservedLastAt, createdAt: settledMeta.createdAt },
+          undefined,
+          { trackRetry: this.discoveryBaseline.isBehind(settledMeta.agentId, engineRef, settledObservedLastAt, 1_000), resetBackoff: true },
+        )
       }
       recordActiveMutation(settledMeta.agentId, key, null)
     }
@@ -2844,27 +3397,42 @@ export class DeviceNode {
 
     for (const [agentId, bucket] of byAgent) {
       const paired = bucket.sessions
-        .map((s, idx) => ({ s, b: bucket.baselineItems[idx]!, cwdUpdate: bucket.cwdUpdates[idx] }))
+        .map((s, idx) => ({ s, b: bucket.baselineItems[idx]!, cwdUpdate: bucket.cwdUpdates[idx], retry: bucket.retryHints[idx]! }))
         .sort((a, b) => (b.s.lastAt ?? 0) - (a.s.lastAt ?? 0))
         .slice(0, 60)
       const sorted = paired.map((x) => x.s)
       try {
+        const sentAt = this.nowMs()
         await this.link.request('core.sessions.sync', {
           agentId,
           sessions: sorted,
           complete: false,
         })
-        this.discoveryBaseline.commitSynced(paired.map((x) => x.b))
+        // Do NOT advance `discoveryBaseline.synced` or `rec.meta.lastAt` here: `core.sessions.sync` only
+        // enqueues async import on the Hub. Confirmed watermarks advance exclusively when `importSessionHistory`
+        // completes EOF while idle. Track unconfirmed pushes separately with bounded exponential backoff.
+        const pushNow = this.nowMs()
         let cwdPersisted = false
         for (const item of paired) {
           if (item.cwdUpdate && item.cwdUpdate.rec.meta.cwd !== item.cwdUpdate.cwd) {
             item.cwdUpdate.rec.meta.cwd = item.cwdUpdate.cwd
             cwdPersisted = true
           }
-          const rec = activeRecByRef.get(`${item.b.agentId}\u0000${item.b.engineRef}`)
-          if (rec && item.s.lastAt !== undefined && item.s.lastAt > (rec.meta.lastAt ?? 0)) {
-            rec.meta.lastAt = item.s.lastAt
-            cwdPersisted = true
+          const key = `${item.b.agentId}\u0000${item.b.engineRef}`
+          const targetTs = item.b.lastAt ?? item.s.lastAt ?? 0
+          const stillBehind = this.discoveryBaseline.isBehind(item.b.agentId, item.b.engineRef, targetTs, 1_000)
+          if (item.retry.trackRetry && stillBehind) {
+            const prev = this.pendingExternalSyncs.get(key)
+            const attempts = !prev || item.retry.resetBackoff ? 1 : prev.attempts + 1
+            const delayMs = this.externalSyncRetryDelayMs(attempts)
+            this.pendingExternalSyncs.set(key, {
+              pushedLastAt: Math.max(prev?.pushedLastAt ?? 0, targetTs),
+              pushedAt: sentAt,
+              attempts,
+              nextRetryAt: pushNow + delayMs,
+            })
+          } else if (!stillBehind) {
+            this.pendingExternalSyncs.delete(key)
           }
         }
         if (cwdPersisted) this.persist()
@@ -2891,6 +3459,7 @@ export class DeviceNode {
       if (agent === undefined || p.state === 'archived') continue
       if (agent.kind === 'super' && [...this.recs.values()].some(r => r.agent.id === agent.id)) continue
       const r = this.newRec({ id: p.id, agentId: p.agentId, title: p.title, titleSource: p.titleSource ?? 'default', ...(p.model ? { model: p.model } : {}), ...(p.effort ? { effort: p.effort } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(p.engineRef ? { engineRef: p.engineRef } : {}), state: 'idle', startedBy: p.startedBy, writes: p.writes, noProject:p.noProject??false, permissionMode: p.permissionMode ?? (p.writes ? 'write' : 'read'), ...(typeof p.planMode === 'boolean' ? { planMode: p.planMode } : {}), ...(cleanModeId(p.modeId) ? { modeId: cleanModeId(p.modeId) } : {}), ...(p.lastAt ? { lastAt: p.lastAt } : {}), ...(p.worker ? { worker: true } : {}) }, agent)
+      if (p.liveTakenOver === true) r.liveTakenOver = true
       this.recs.set(p.id, r)
       added.push(r)
     }
@@ -3033,7 +3602,7 @@ export class DeviceNode {
     try {
       s = await r.agent.adapter.open({
         sessionId: r.meta.id,
-        cwd: r.botRuntime ? r.botRuntime.workspaceDir : (r.meta.cwd ?? this.o.locations.workspace.path),
+        cwd: r.botRuntime ? resolveBotWorkingDir(r.botRuntime, r.meta.cwd) : (r.meta.cwd ?? this.o.locations.workspace.path),
         engineRef: r.meta.engineRef,
         mode: r.meta.writes ? r.meta.permissionMode ?? 'write' : 'read',
         ...(r.meta.model !== undefined ? { model: r.meta.model } : {}),
@@ -3046,7 +3615,7 @@ export class DeviceNode {
         ...(r.meta.worker === true ? { worker: true } : {}),
         ...(r.botRuntime ? { botRuntime: r.botRuntime } : {}),
         system: r.botRuntime
-          ? (r.botRuntime.systemContract ?? 'You are an isolated AnywhereAI Bot executor. Use ONLY your authorized MCP tools (`anywhere` and `anywhere-memory`). Never attempt local host shell or file access.')
+          ? (r.botRuntime.systemContract ?? 'You are an isolated AnywhereAI Bot executor. Use your native tools on normal project/workspace paths and authorized MCP tools (`anywhere`, `anywhere-memory`, and bound external MCPs) for platform collaboration, while never accessing sensitive host credential/config/rc paths or unauthorized personal MCP servers.')
           : `Shared Markdown document library: ${JSON.stringify(this.o.locations.vault.path)}. Use native file/search/edit tools to maintain .md files. Read root and target directory AGENTS.md first. When adding a todo with background, steps, or acceptance criteria, also create a companion detail note (<todo-doc>/<slug>.md, type: note) and link it on the task line via [[<todo-doc>/<slug>|详情]]. Changes are validated and synchronized by AnywhereAI; protected guides/system documents require user approval. Do not bypass validation or approval.`,
       })
     } catch (err) {
@@ -3366,6 +3935,9 @@ export class DeviceNode {
       case 'user_message':
       case 'turn_started':
       case 'turn_active':
+        if (d.agentPath.length === 0 && r.meta.startedBy === 'device') {
+          this.markExternalSessionLiveTakenOver(r, false)
+        }
         this.setState(r, 'running', undefined)
         break
       case 'app_request':
@@ -3384,6 +3956,9 @@ export class DeviceNode {
       }
       case 'turn_ended': {
         r.lastCrashExit = undefined
+        if (d.agentPath.length === 0 && r.meta.startedBy === 'device') {
+          this.markExternalSessionLiveTakenOver(r, true)
+        }
         if (d.outcome.kind === 'failed' && d.outcome.failure === 'auth' && !r.botRuntime?.providerAuth) {
           this.markAgentNeedsLogin(r.meta.agentId)
         }
@@ -3609,7 +4184,17 @@ export class DeviceNode {
      */
     L.handle('node.workspace.browse', (async (p: ParamsOf<'node.workspace.browse'>) => {
       if (this.o.remoteFs) return this.o.remoteFs.browse(p.path ?? this.o.locations.workspace.path, p.showHidden === true)
-      const target = this.browseDir(p.path ?? this.o.locations.workspace.path)
+      let target: string
+      if (p.path === undefined) {
+        this.ensureDefaultWorkspaceDir()
+        try {
+          target = this.browseDir(this.o.locations.workspace.path)
+        } catch {
+          target = this.browseDir(this.deviceHome())
+        }
+      } else {
+        target = this.browseDir(p.path)
+      }
       const parent = this.workspaceParent(target)
       return {
         path: target,
@@ -3622,6 +4207,8 @@ export class DeviceNode {
     L.handle('node.agent.catalog', ((p: ParamsOf<'node.agent.catalog'>) => this.agentCatalog(p.agentId)) as never)
     L.handle('node.agent.recheck', ((p: ParamsOf<'node.agent.recheck'>) =>
       this.recheckAgents({ ...(p.agentId !== undefined ? { agentId: p.agentId } : {}), forceCatalogOnUnknown: true })) as never)
+    L.handle('node.agent.scan', ((p: ParamsOf<'node.agent.scan'>) => this.scanCliAgents(p)) as never)
+    L.handle('node.agent.set_enabled', ((p: ParamsOf<'node.agent.set_enabled'>) => this.setEnabledCliAgents(p)) as never)
     L.handle('node.agent.commands', (async (p: ParamsOf<'node.agent.commands'>) => {
       const a = this.agent(p.agentId)
       const cwd = p.cwd !== undefined ? await this.validateCwd(p.cwd) : this.o.locations.workspace.path
@@ -3756,7 +4343,7 @@ export class DeviceNode {
     }) as never)
     L.handle('node.session.configure', (async (p: ParamsOf<'node.session.configure'>) => {
       const r = this.rec(p.sessionId)
-      if (r.meta.state === 'archived') throw new ProtocolError('E_CONFLICT', 'the session is archived')
+      if (r.meta.state === 'archived') throw new ProtocolError('E_CONFLICT', 'the session is archived', { reason: 'session_archived' } as never)
       // Title sync is non-disruptive and allowed even while a turn runs.
       if (p.title !== undefined && p.title.trim() !== '') {
         r.meta.title = p.title.trim().slice(0, 500)
@@ -3794,8 +4381,20 @@ export class DeviceNode {
       // Model / effort / cwd / mode switches run at turn boundaries. A running turn keeps what it started with:
       // report a clear conflict instead of pretending the switch already took effect.
       if (r.meta.state !== 'idle' || r.session?.state() === 'running' || (r.session?.pendingRequests() ?? 0) > 0) {
-        const field = nextModel !== r.meta.model ? 'model' : nextEffort !== r.meta.effort ? 'effort' : nextCwd !== oldCwd ? 'cwd' : nextPermission !== oldPermission ? 'permissionMode' : nextPlanMode !== r.meta.planMode ? 'planMode' : 'modeId'
-        throw new ProtocolError('E_CONFLICT', 'finish the active turn before changing model, effort, permissions, mode or directory', { field } as never)
+        const field = nextModel !== r.meta.model
+          ? 'model'
+          : nextEffort !== r.meta.effort
+            ? 'effort'
+            : (nextCwd !== oldCwd || nextNoProject !== r.meta.noProject)
+              ? 'cwd'
+              : nextPermission !== oldPermission
+                ? 'permissionMode'
+                : (p.modeId !== undefined && p.modeId !== null && nextModeId !== r.meta.modeId)
+                  ? 'modeId'
+                  : nextPlanMode !== r.meta.planMode
+                    ? 'planMode'
+                    : 'modeId'
+        throw new ProtocolError('E_CONFLICT', 'finish the active turn before changing model, effort, permissions, mode or directory', { reason: 'turn_active', field } as never)
       }
       const canInPlace = nextCwd === oldCwd && nextNoProject === r.meta.noProject && typeof r.agent.adapter.configure === 'function'
       const prevPlanMode = r.meta.planMode
@@ -3940,7 +4539,7 @@ export class DeviceNode {
     }) as never)
     L.handle('node.session.command', (async (p: ParamsOf<'node.session.command'>) => {
       const r = this.rec(p.sessionId)
-      if (r.meta.state === 'archived') throw new ProtocolError('E_CONFLICT', 'the session is archived')
+      if (r.meta.state === 'archived') throw new ProtocolError('E_CONFLICT', 'the session is archived', { reason: 'session_archived' } as never)
       const command = p.command.trim().replace(/^\/+/, '').slice(0, 120)
       if (!command) throw new ProtocolError('E_VALIDATION', 'command must not be empty')
       const cmdLower = command.toLowerCase()
@@ -4051,7 +4650,7 @@ export class DeviceNode {
       }
     }) as never)
     L.handle('node.workspace.create', (async (p: ParamsOf<'node.workspace.create'>) => {
-      if (p.name === '.' || p.name === '..' || /[\/\\\0]/.test(p.name)) throw new ProtocolError('E_VALIDATION', 'invalid project name')
+      if (p.name === '.' || p.name === '..' || /[\/\\\0]/.test(p.name)) throw new ProtocolError('E_VALIDATION', 'invalid project name', { reason: 'invalid_project_name' } as never)
       if (this.o.remoteFs) {
         const res = await this.o.remoteFs.create(p.name, p.parent)
         this.rememberWorkspace(res.cwd, this.workspace.permissionMode)
@@ -4063,7 +4662,7 @@ export class DeviceNode {
         const cwd = real(join(parent, p.name))
         if (!within(cwd, parent)) throw new ProtocolError('E_FORBIDDEN', 'the folder must be inside its parent directory')
         if (existsSync(cwd)) {
-          if (!statSync(cwd).isDirectory()) throw new ProtocolError('E_VALIDATION', 'a file with that name already exists')
+          if (!statSync(cwd).isDirectory()) throw new ProtocolError('E_VALIDATION', 'a file with that name already exists', { reason: 'working_dir_not_directory', path: cwd } as never)
         } else {
           try { mkdirSync(cwd, { mode: 0o700 }) }
           catch (err) { throw new ProtocolError('E_FORBIDDEN', err instanceof Error ? err.message : 'cannot create directory') }
@@ -4071,6 +4670,7 @@ export class DeviceNode {
         this.rememberWorkspace(cwd, this.workspace.permissionMode)
         return { cwd }
       }
+      this.ensureDefaultWorkspaceDir()
       const root = this.sessionCwd(this.o.locations.workspace.path)
       const cwd = real(join(root, 'projects', p.name))
       if (!within(cwd, root)) throw new ProtocolError('E_FORBIDDEN', 'project must be inside the device workspace')
@@ -4125,15 +4725,26 @@ export class DeviceNode {
             dataDir: this.o.stateDir,
             hubUrl: this.o.hubUrl,
             runtime: p.botRuntime,
-            parentEnv: this.o.homeDir ? { ...process.env, HOME: this.o.homeDir } : process.env,
+            ...(p.cwd ? { cwd: p.cwd } : {}),
+            parentEnv: this.o.cliAgentHost?.enabled
+              ? this.buildCliTerminalEnv(this.cliHomeDir())
+              : (this.o.homeDir ? { ...process.env, HOME: this.o.homeDir } : process.env),
           })
         : (agentChanged ? undefined : existing?.botRuntime)
       const candidateCwd = nextBotRuntime
-        ? nextBotRuntime.workspaceDir
+        ? resolveBotWorkingDir(nextBotRuntime, p.cwd ?? existing?.meta.cwd)
         : (p.cwd ?? existing?.meta.cwd ?? this.o.locations.workspace.path)
       let cwd: string
       if (nextBotRuntime) {
-        cwd = nextBotRuntime.workspaceDir
+        if (candidateCwd !== nextBotRuntime.workspaceDir) {
+          try {
+            cwd = await this.validateCwd(candidateCwd)
+          } catch {
+            cwd = nextBotRuntime.workspaceDir
+          }
+        } else {
+          cwd = nextBotRuntime.workspaceDir
+        }
       } else if (p.startedBy === 'device' && p.mode !== 'new') {
         try {
           cwd = await this.validateCwd(candidateCwd)
@@ -4289,6 +4900,7 @@ export class DeviceNode {
         // If any required Hub or Memory MCP tool/server is missing, disconnected, auth-revoked, or a personal
         // unauthorized MCP server leaked in, REFUSE to prompt and return `E_BOT_CIRCUIT_OPEN` + truthful `injectionAck`!
         let liveAck: NonNullable<import('@anywhereai/protocol').DeliverResult['injectionAck']> | undefined
+        let probedNativeTools: string[] = extractNonMcpNativeTools(Array.isArray(rawCaps.probedNativeTools) ? rawCaps.probedNativeTools : [])
         if (p.contextEnvelope && r.botRuntime) {
           const rt = r.botRuntime
           const stripPrefix = (name: string, prefix: string): string => (name.startsWith(prefix) ? name.slice(prefix.length) : name)
@@ -4306,6 +4918,10 @@ export class DeviceNode {
               isolated = snap.isolated
               mountedHub = snap.mountedTools.map((t) => stripPrefix(t, 'mcp__anywhere__'))
               mountedMem = snap.mountedMemoryTools.map((t) => stripPrefix(t, 'mcp__anywhere-memory__'))
+              if (Array.isArray(snap.probedNativeTools) && snap.probedNativeTools.length > 0) {
+                probedNativeTools = extractNonMcpNativeTools([...probedNativeTools, ...snap.probedNativeTools])
+                this.syncAgentCapabilities(r.agent.id)
+              }
               for (const st of snap.mcpServerStatuses) {
                 statusMap.set(st.name, {
                   name: st.name,
@@ -4392,6 +5008,7 @@ export class DeviceNode {
             mcpServersSupported: true,
             mountedTools: mountedHub,
             mountedMemoryTools: mountedMem,
+            ...(probedNativeTools.length > 0 ? { probedNativeTools } : {}),
             mcpServerStatuses: statuses,
             isolated,
             liveVerified,
@@ -4444,7 +5061,10 @@ export class DeviceNode {
         this.pushQueue(r)
         if (d.landed === 'queue') this.scheduleQueueFlush(r)
         const injectionAck = liveAck ?? (p.contextEnvelope && d.landed !== 'rejected'
-          ? buildNodeInjectionAck(p.contextEnvelope, { mcpServersSupported: rawCaps.mcpServers === true })
+          ? buildNodeInjectionAck(p.contextEnvelope, {
+              mcpServersSupported: rawCaps.mcpServers === true,
+              ...(probedNativeTools.length > 0 ? { probedNativeTools } : {}),
+            })
           : undefined)
         return {
           sessionId: p.sessionId,
@@ -4655,6 +5275,7 @@ export class DeviceNode {
         if (r.meta.engineRef) {
           this.discoveryBaseline.markArchived(r.meta.agentId, r.meta.engineRef, r.meta.lastAt)
           const extKey = `${r.meta.agentId}\u0000${r.meta.engineRef}`
+          this.pendingExternalSyncs.delete(extKey)
           if (this.activeExternalSessions.delete(extKey)) {
             this.reconcileActiveExternalWatchers()
           }
@@ -4678,7 +5299,7 @@ export class DeviceNode {
     /** Native session fork: the runtime copies its own conversation into a new engine session; the hub opens a new row. */
     L.handle('node.session.fork', (async (p: ParamsOf<'node.session.fork'>) => {
       const r = this.rec(p.sessionId)
-      if (r.meta.state === 'archived') throw new ProtocolError('E_CONFLICT', 'the session is archived')
+      if (r.meta.state === 'archived') throw new ProtocolError('E_CONFLICT', 'the session is archived', { reason: 'session_archived' } as never)
       const s = await this.ensureOpen(r)
       if (typeof s.fork !== 'function') throw new ProtocolError('E_FORK_UNSUPPORTED', 'this runtime cannot fork', { hint: 'use ask/snapshot' } as never)
       try {

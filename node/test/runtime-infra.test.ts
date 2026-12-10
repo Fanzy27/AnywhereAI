@@ -10,6 +10,7 @@ import {
   ProviderTimelineAssembler,
   TranscriptReadCache,
 } from '../src/runtime/index.ts'
+import { buildDirectSpawnOptions } from '../src/runtime/supervisor.ts'
 
 test('spawnSupervisedProcess strips ELECTRON_RUN_AS_NODE, reports PGID, and reaps process tree on stop', async () => {
   const proc = spawnSupervisedProcess({
@@ -57,6 +58,28 @@ test('spawnSupervisedProcess strips ELECTRON_RUN_AS_NODE, reports PGID, and reap
   let alive = false
   try { process.kill(grandchildPid, 0); alive = true } catch { alive = false }
   assert.equal(alive, false, 'grandchild process must be reaped with the process group')
+})
+
+test('buildDirectSpawnOptions forwards windowsVerbatimArguments and preserves opt-in preserveEnv after stripping ELECTRON_RUN_AS_NODE', () => {
+  const opts = buildDirectSpawnOptions({
+    command: 'cmd.exe',
+    args: ['/d', '/s', '/c', '""E:\\AI-Workspace\\DeepSeek Harness\\dsh.cmd" --profile acp"'],
+    cwd: tmpdir(),
+    env: { PATH: 'C:\\Windows', ELECTRON_RUN_AS_NODE: '1' },
+    windowsVerbatimArguments: true,
+  })
+  assert.equal(opts.windowsVerbatimArguments, true)
+  assert.equal(opts.env?.['ELECTRON_RUN_AS_NODE'], undefined)
+
+  const preserved = buildDirectSpawnOptions({
+    command: 'E:\\DeepSeek Harness\\DeepSeek Harness.exe',
+    args: ['--expose-internals', 'dsh.mjs'],
+    cwd: tmpdir(),
+    env: { PATH: 'C:\\Windows', ELECTRON_RUN_AS_NODE: '1' },
+    preserveEnv: { ELECTRON_RUN_AS_NODE: '1' },
+  })
+  assert.equal(preserved.env?.['ELECTRON_RUN_AS_NODE'], '1')
+  assert.equal(preserved.windowsVerbatimArguments, undefined)
 })
 
 test('parseSpawnFailureLine extracts structured spawn failure metadata', () => {

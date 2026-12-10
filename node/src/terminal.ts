@@ -40,13 +40,23 @@ export class TerminalRegistry {
     if (existing) return this.require(input).info
     if (this.records.size >= LIMIT) throw new ProtocolError('E_CONFLICT', 'too many open terminals')
     const require = createRequire(import.meta.url)
-    const root = dirname(require.resolve('node-pty/package.json'))
+    let ptyPkgJson: string
+    try {
+      ptyPkgJson = require.resolve('node-pty/package.json')
+    } catch {
+      try {
+        ptyPkgJson = require.resolve('@deepseek-ai/dsh-subprocess-local/node_modules/node-pty/package.json')
+      } catch {
+        throw new ProtocolError('E_AGENT_UNAVAILABLE', 'node-pty is not installed on this device; run CLI sign-in in the server shell directly')
+      }
+    }
+    const root = dirname(ptyPkgJson)
     // npm's macOS prebuild helper can arrive without its executable bit; it belongs to this dependency, never a user file.
     if (process.platform !== 'win32') {
       const helper = join(root, 'prebuilds', `${process.platform}-${process.arch}`, 'spawn-helper')
       if (existsSync(helper) && !(statSync(helper).mode & 0o100)) chmodSync(helper, statSync(helper).mode | 0o100)
     }
-    const { spawn } = require('node-pty') as typeof import('node-pty')
+    const { spawn } = require(root) as typeof import('node-pty')
     const shell = this.options.shell ?? (process.platform === 'win32' ? 'powershell.exe' : this.options.env?.SHELL ?? process.env.SHELL ?? '/bin/sh')
     // Allow-list: the owner's shell must not inherit model/provider/client credentials from the Agent host process.
     const source = this.options.env ?? process.env

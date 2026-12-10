@@ -10,7 +10,7 @@ import { existsSync } from 'node:fs'
 import { rm, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { AgentModeDecl } from '@anywhereai/protocol'
+import type { AgentModeDecl, ExecutorNativeCapabilities } from '@anywhereai/protocol'
 import {
   cleanEnv,
   getCachedShellSearchDirs,
@@ -175,6 +175,8 @@ export interface AcpAgentSpec {
   readonly extendsId?: string
   /** Declarative capability overrides applied on top of runtime-detected ACP capabilities. */
   readonly capabilityOverrides?: AgentCapabilityOverrides
+  /** Audited static native tool capabilities of this ACP dialect (drives adaptive Bot tool injection). */
+  readonly nativeCapabilities?: ExecutorNativeCapabilities
   /** Ordered version-gated patch rules evaluated dynamically against detected/server CLI version. */
   readonly versionRules?: readonly AgentProfileVersionRule[]
   readonly dialect?: AcpDialectHooks
@@ -372,7 +374,7 @@ export function resolveAntigravityAppDataDir(opts: {
     || (!opts.remote ? process.env['AGY_APP_DATA_DIR']?.trim() : undefined)
   if (fromEnv) return fromEnv
   if (opts.remote) return undefined
-  const home = opts.homeDir ?? homedir()
+  const home = opts.homeDir ?? opts.env?.['HOME']?.trim() ?? homedir()
   if (existsSync(join(home, '.gemini', 'antigravity'))) {
     return 'antigravity'
   }
@@ -429,7 +431,7 @@ export async function discardHermesListingSession(ctx: AcpProbeDiscardContext): 
     try {
       const launch = resolveSpawnLaunch(ctx.commandBin!, ['sessions', 'delete', '--yes', ctx.sessionId])
       const child = spawn(launch.file, launch.args, {
-        env: ctx.env,
+        env: launch.env ? { ...ctx.env, ...launch.env } : ctx.env,
         stdio: 'ignore',
         windowsHide: true,
         ...(launch.options ?? {}),
@@ -573,13 +575,15 @@ export async function probeAcpAuthStatus(
     const fast = spec.parseAuthStatus({ code: null, stdout: '', stderr: '', env })
     if (fast !== 'unknown') return fast
   } catch { /* fall through to CLI probe */ }
-  const launch = resolveSpawnLaunch(bin, spec.authCheckArgs)
+  const authCheckArgs = spec.authCheckArgs
   return new Promise<'yes' | 'no' | 'unknown'>((resolve) => {
     try {
+      const launch = resolveSpawnLaunch(bin, authCheckArgs)
+      const execEnv = launch.env ? { ...env, ...launch.env } : env
       execFile(
         launch.file,
         launch.args,
-        { encoding: 'utf8', timeout: timeoutMs, env, windowsHide: true, ...(launch.options ?? {}) },
+        { encoding: 'utf8', timeout: timeoutMs, env: execEnv, windowsHide: true, ...(launch.options ?? {}) },
         (err, stdout, stderr) => {
           const code = err === null
             ? 0
@@ -587,7 +591,7 @@ export async function probeAcpAuthStatus(
               ? (err as { code: number }).code
               : null
           try {
-            resolve(spec.parseAuthStatus!({ code, stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), env }))
+            resolve(spec.parseAuthStatus!({ code, stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), env: execEnv }))
           } catch {
             resolve('unknown')
           }
@@ -853,6 +857,15 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     loginHint: 'Run `gemini` in terminal and sign in with your Google account or GEMINI_API_KEY',
     installHint: 'npm install -g @google/gemini-cli',
     interop: { exportToDesktop: 'native', importFromDesktop: true, storeLabel: 'Gemini CLI' },
+    nativeCapabilities: {
+      nativeFs: true,
+      nativeExec: true,
+      nativeWeb: true,
+      nativeBrowser: false,
+      nativeSchedule: false,
+      nativeReminder: false,
+      nativeMonitor: false,
+    },
     dialect: {
       ...GENERIC_RESUMABLE_DIALECT,
       permissionModes: { read: 'plan', write: 'autoEdit', full: 'yolo', fullAtLaunch: true },
@@ -900,6 +913,15 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     resumeCommand: 'agy --conversation {{sessionId}}',
     installHint: 'Install Antigravity CLI (`agy`) from Antigravity settings (~/.gemini/bin/agy)',
     interop: { exportToDesktop: 'native', importFromDesktop: true, storeLabel: 'Antigravity Desktop (~/.gemini/antigravity)' },
+    nativeCapabilities: {
+      nativeFs: true,
+      nativeExec: true,
+      nativeWeb: true,
+      nativeBrowser: false,
+      nativeSchedule: true,
+      nativeReminder: false,
+      nativeMonitor: true,
+    },
     dialect: ANTIGRAVITY_DIALECT,
   },
   {
@@ -916,6 +938,15 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     loginHint: 'Run `opencode auth login` in terminal',
     installHint: 'curl -fsSL https://opencode.ai/install | bash',
     interop: { exportToDesktop: 'native', importFromDesktop: true, storeLabel: 'OpenCode' },
+    nativeCapabilities: {
+      nativeFs: true,
+      nativeExec: true,
+      nativeWeb: true,
+      nativeBrowser: false,
+      nativeSchedule: false,
+      nativeReminder: false,
+      nativeMonitor: false,
+    },
     dialect: OPENCODE_DIALECT,
   },
   {
@@ -929,6 +960,15 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     loginHint: 'Run `opencode2 auth login` in terminal',
     installHint: 'Install OpenCode 2 (`opencode2`)',
     interop: { exportToDesktop: 'native', importFromDesktop: true, storeLabel: 'OpenCode 2' },
+    nativeCapabilities: {
+      nativeFs: true,
+      nativeExec: true,
+      nativeWeb: true,
+      nativeBrowser: false,
+      nativeSchedule: false,
+      nativeReminder: false,
+      nativeMonitor: false,
+    },
     dialect: OPENCODE_DIALECT,
   },
   {
@@ -950,6 +990,15 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     loginHint: 'Run `cursor-agent login` in terminal',
     installHint: 'curl https://cursor.com/install -fsS | bash',
     interop: { exportToDesktop: 'cli_only', importFromDesktop: true, storeLabel: 'Cursor Agent' },
+    nativeCapabilities: {
+      nativeFs: true,
+      nativeExec: true,
+      nativeWeb: true,
+      nativeBrowser: false,
+      nativeSchedule: false,
+      nativeReminder: false,
+      nativeMonitor: false,
+    },
     dialect: CURSOR_DIALECT,
   },
   {
@@ -1357,6 +1406,15 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     loginHint: 'Uses Claude Code CLI sign-in (`claude login`)',
     installHint: 'npm install -g @zed-industries/claude-code-acp',
     interop: { exportToDesktop: 'native', importFromDesktop: true, storeLabel: 'Claude Code (~/.claude)' },
+    nativeCapabilities: {
+      nativeFs: true,
+      nativeExec: true,
+      nativeWeb: true,
+      nativeBrowser: false,
+      nativeSchedule: false,
+      nativeReminder: false,
+      nativeMonitor: false,
+    },
     dialect: GENERIC_RESUMABLE_DIALECT,
   },
   {
@@ -1370,6 +1428,15 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     loginHint: 'Uses Codex CLI sign-in (`codex login`)',
     installHint: 'npm install -g @zed-industries/codex-acp',
     interop: { exportToDesktop: 'native', importFromDesktop: true, storeLabel: 'Codex' },
+    nativeCapabilities: {
+      nativeFs: true,
+      nativeExec: true,
+      nativeWeb: true,
+      nativeBrowser: false,
+      nativeSchedule: false,
+      nativeReminder: false,
+      nativeMonitor: false,
+    },
     dialect: GENERIC_RESUMABLE_DIALECT,
   },
   {
@@ -1392,6 +1459,15 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     loginHint: 'Configure a model provider in DeepSeek Harness (`dsh`)',
     installHint: 'Install DeepSeek Harness CLI (`dsh` >= 0.2.1-rc.5) and ensure `dsh` is on PATH',
     interop: { exportToDesktop: 'cli_only', importFromDesktop: true, storeLabel: 'DeepSeek Harness' },
+    nativeCapabilities: {
+      nativeFs: true,
+      nativeExec: true,
+      nativeWeb: true,
+      nativeBrowser: true,
+      nativeSchedule: false,
+      nativeReminder: false,
+      nativeMonitor: false,
+    },
     dialect: GENERIC_RESUMABLE_DIALECT,
   },
 ] as const

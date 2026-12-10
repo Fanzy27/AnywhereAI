@@ -141,6 +141,14 @@ export function createDeviceManager(o: ManagerOptions) {
   function build(url: string): DeviceNode {
     revoked = false
     const locations = storage.resolve()
+    try {
+      mkdirSync(locations.workspace.path, { recursive: true })
+    } catch (err) {
+      o.log?.('warn', 'could not create default workspace directory', {
+        path: locations.workspace.path,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
     const device: Omit<DeviceInfo, 'id'> = { name: hostname().slice(0, 100), platform: o.platform === 'darwin' ? 'macos' : o.platform === 'win32' ? 'windows' : 'linux', os: { name: o.platform }, app: { name: 'AnywhereAI', version: o.appVersion } }
     const agents = o.configuredAgents?.() ?? o.agents ?? [
       { id: 'claude', name: 'Claude Code', adapter: createClaudeAdapter({ command: 'claude' }) },

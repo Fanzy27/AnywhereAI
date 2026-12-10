@@ -9,7 +9,7 @@
  *    provider process group (`SIGTERM` -> grace -> `SIGKILL -pgid`) so no orphaned CLIs or tool subprocesses survive.
  *  - Drains stdout/stderr pipes before exiting so final one-shot responses or error lines are never truncated.
  */
-import { spawn, type ChildProcess } from 'node:child_process'
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 
 export const PROVIDER_STDIN_END_GRACE_MS = 1_000
 export const PROVIDER_SIGTERM_GRACE_MS = 3_000
@@ -41,6 +41,14 @@ export interface SupervisedLaunchOptions {
   reportPgid?: boolean
   /** Disable POSIX supervisor wrapper (mostly for unit tests on synthetic environments). */
   direct?: boolean
+  /** Forward `windowsVerbatimArguments` to `child_process.spawn` (needed for `cmd.exe /d /s /c` fallback on Windows). */
+  windowsVerbatimArguments?: boolean
+  /**
+   * Explicit environment overrides applied AFTER supervisor sanitization (e.g. preserving
+   * `ELECTRON_RUN_AS_NODE=1` when a caller intentionally launches an Electron-backed CLI without
+   * leaking the parent host's inherited `ELECTRON_RUN_AS_NODE`).
+   */
+  preserveEnv?: Record<string, string>
 }
 
 export interface SupervisedProcess {
@@ -77,6 +85,7 @@ if (ownerGone()) process.exit(1)
 const childEnv = { ...process.env, ...spec.nodeEnv }
 delete childEnv.AA_PROVIDER_SUPERVISOR_SPEC
 delete childEnv.ELECTRON_RUN_AS_NODE
+if (spec.preserveEnv) Object.assign(childEnv, spec.preserveEnv)
 const exitWithSpawnFailure = (error, thrown) => {
   const report = { thrown, code: (error && error.code) || 'UNKNOWN', message: String(error && error.message) }
   try { fs.writeSync(2, ${JSON.stringify(PROVIDER_SPAWN_FAILURE_MARKER)} + JSON.stringify(report) + '\\n') } catch {}
@@ -231,6 +240,7 @@ export function buildSupervisedPosixLaunch(
       stdinEndGraceMs,
       sigtermGraceMs,
       nodeEnv,
+      ...(opts.preserveEnv && Object.keys(opts.preserveEnv).length > 0 ? { preserveEnv: opts.preserveEnv } : {}),
     }),
   ).toString('base64')
 
@@ -258,6 +268,27 @@ export function parseSpawnFailureLine(line: string): { code: string; message: st
     }
   } catch {
     return null
+  }
+}
+
+/** Build `child_process.spawn` options for direct/Windows launches (strips inherited `ELECTRON_RUN_AS_NODE`, applies explicit `preserveEnv`, and forwards `windowsVerbatimArguments`). */
+export function buildDirectSpawnOptions(opts: SupervisedLaunchOptions): SpawnOptions {
+  const childEnv: NodeJS.ProcessEnv = {}
+  for (const [key, value] of Object.entries(opts.env)) {
+    if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') continue
+    childEnv[key] = value
+  }
+  if (opts.preserveEnv) {
+    Object.assign(childEnv, opts.preserveEnv)
+  }
+  return {
+    cwd: opts.cwd,
+    env: childEnv,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    ...(opts.windowsVerbatimArguments !== undefined
+      ? { windowsVerbatimArguments: opts.windowsVerbatimArguments }
+      : {}),
   }
 }
 
@@ -303,14 +334,7 @@ export function spawnSupervisedProcess(opts: SupervisedLaunchOptions): Supervise
     child.once('exit', markExited)
     child.once('error', markExited)
   } else {
-    const cleanEnv: NodeJS.ProcessEnv = { ...opts.env }
-    delete cleanEnv['ELECTRON_RUN_AS_NODE']
-    child = spawn(opts.command, opts.args, {
-      cwd: opts.cwd,
-      env: cleanEnv,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    })
+    child = spawn(opts.command, opts.args, buildDirectSpawnOptions(opts))
     settlePgid(child.pid ?? null)
     child.once('exit', markExited)
     child.once('error', markExited)

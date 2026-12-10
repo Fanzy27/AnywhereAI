@@ -193,15 +193,16 @@ test('getCommonSearchDirs discovers nvm versions in descending order and ~/.loca
 
 test('resolveSpawnLaunch unwraps Windows npm .cmd shims to direct node.exe invocation', () => {
   const npmShim = `@ECHO off\r\nSETLOCAL\r\nSET "_prog=node"\r\n"%_prog%"  "%dp0%\\node_modules\\@google\\gemini-cli\\dist\\index.js" %*\r\n`
+  const targetScript = 'C:\\Users\\dev\\AppData\\Roaming\\npm\\node_modules\\@google\\gemini-cli\\dist\\index.js'
   const launch = resolveSpawnLaunch('C:\\Users\\dev\\AppData\\Roaming\\npm\\gemini.cmd', ['--version'], {
     platform: 'win32',
     readFile: () => npmShim,
-    exists: (p) => p === 'C:\\Program Files\\nodejs\\node.exe',
+    exists: (p) => p === 'C:\\Program Files\\nodejs\\node.exe' || p === targetScript,
     find: (n) => (n === 'node' ? 'C:\\Program Files\\nodejs\\node.exe' : undefined),
   })
   assert.equal(launch.file, 'C:\\Program Files\\nodejs\\node.exe')
   assert.deepEqual(launch.args, [
-    'C:\\Users\\dev\\AppData\\Roaming\\npm\\node_modules\\@google\\gemini-cli\\dist\\index.js',
+    targetScript,
     '--version',
   ])
 })

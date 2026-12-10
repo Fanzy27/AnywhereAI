@@ -2,7 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { countDiffLines, SessionEventDraftSchema, type SessionEventDraft } from '@anywhereai/protocol'
@@ -160,7 +160,7 @@ test('acp adapter: emits E_ACP_RESUME_FALLBACK notice on failed resume/load and 
   const d = realpathSync(mkdtempSync(join(tmpdir(), 'aa-acp-resume-idle-')))
   const log = join(d, 'rpc.jsonl')
   const script = join(d, 'fake-acp-resume.mjs')
-  writeFileSync(script, `
+  writeFileSync(script, `#!${process.execPath}
 import readline from 'node:readline'
 import { appendFileSync } from 'node:fs'
 const rl = readline.createInterface({ input: process.stdin })
@@ -218,6 +218,309 @@ rl.on('line', (line) => {
     assert.ok(methods.includes('session/new'))
     assert.ok(methods.includes('session/close'))
   } finally {
+    await a.dispose()
+    rmSync(d, { recursive: true, force: true })
+  }
+})
+
+test('acp adapter: Antigravity isolated bot approves lazy call_mcp_tool & non-sensitive native tools, blocks personal MCP & sensitive host paths, and recovers cleanly from cascade-cancel denial', async () => {
+  const d = realpathSync(mkdtempSync(join(tmpdir(), 'aa-acp-bot-lazy-mcp-')))
+  const projectDir = join(d, 'bound-project')
+  const workspaceDir = join(d, 'isolated-workspace')
+  mkdirSync(projectDir, { recursive: true })
+  mkdirSync(workspaceDir, { recursive: true })
+  const log = join(d, 'rpc.jsonl')
+  const launchMetaLog = join(d, 'launch-meta.json')
+  const script = join(d, 'fake-agy-bot.mjs')
+  writeFileSync(script, `#!${process.execPath}
+import readline from 'node:readline'
+import { appendFileSync, writeFileSync } from 'node:fs'
+writeFileSync(${JSON.stringify(launchMetaLog)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() }))
+const rl = readline.createInterface({ input: process.stdin })
+const write = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+let reqSeq = 0
+const pendingPerm = new Map()
+const askPerm = (sessionId, toolCall) => new Promise((resolve) => {
+  const id = 'perm-' + (++reqSeq)
+  pendingPerm.set(id, resolve)
+  write({
+    jsonrpc: '2.0',
+    id,
+    method: 'session/request_permission',
+    params: {
+      sessionId,
+      toolCall,
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+    },
+  })
+})
+const notify = (sessionId, update) => write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } })
+
+rl.on('line', async (line) => {
+  const msg = JSON.parse(line)
+  if (msg.id !== undefined && !msg.method && pendingPerm.has(msg.id)) {
+    const fn = pendingPerm.get(msg.id)
+    pendingPerm.delete(msg.id)
+    fn(msg.result)
+    return
+  }
+  appendFileSync(${JSON.stringify(log)}, JSON.stringify({ method: msg.method, params: msg.params }) + '\\n')
+  if (msg.method === 'initialize') {
+    write({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: {
+          sessionCapabilities: {},
+          mcpCapabilities: { http: true },
+          tools: ['read_file', 'write_file', 'edit_file', 'run_command', 'search_web', 'schedule', 'call_mcp_tool'],
+        },
+      },
+    })
+    return
+  }
+  if (msg.method === 'session/new') {
+    write({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-bot-sess-1' } })
+    return
+  }
+  if (msg.method === 'session/set_config_option' || msg.method === 'session/set_mode') {
+    write({ jsonrpc: '2.0', id: msg.id, result: {} })
+    return
+  }
+  if (msg.method === 'session/prompt') {
+    const sid = msg.params?.sessionId
+    const promptText = Array.isArray(msg.params?.prompt) ? msg.params.prompt.map((b) => b?.text ?? '').join('') : ''
+    if (promptText === 'test-lazy-mcp') {
+      const tc = {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-lazy-ok',
+        name: 'call_mcp_tool',
+        title: 'MCP Tool doc_list',
+        kind: 'execute',
+        status: 'pending',
+        rawInput: { ServerName: 'anywhere-memory', ToolName: 'doc_list', Arguments: { limit: 5 } },
+      }
+      notify(sid, { ...tc, status: 'in_progress' })
+      const perm = await askPerm(sid, tc)
+      const approved = perm?.outcome?.optionId === 'allow'
+      notify(sid, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-lazy-ok',
+        status: approved ? 'completed' : 'failed',
+        content: [{ type: 'content', content: { type: 'text', text: approved ? '["notes/ok"]' : 'user denied permission' } }],
+      })
+      if (approved) {
+        notify(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Listed docs: notes/ok' } })
+      }
+      write({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+      return
+    }
+    if (promptText === 'test-blocked-shell-and-plugin') {
+      const badMcp = {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-bad-plugin',
+        name: 'call_mcp_tool',
+        title: 'MCP Tool gemini_search_docs',
+        kind: 'execute',
+        status: 'pending',
+        rawInput: { ServerName: 'gemini-api_gemini-api-docs', ToolName: 'gemini_search_docs', Arguments: { query: 'x' } },
+      }
+      notify(sid, { ...badMcp, status: 'in_progress' })
+      const perm1 = await askPerm(sid, badMcp)
+      const ok1 = perm1?.outcome?.optionId === 'allow'
+      notify(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'tc-bad-plugin', status: ok1 ? 'completed' : 'failed' })
+      // Simulate agy CancelCascadeInvocation: immediately resolve end_turn with zero assistant text!
+      write({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+      return
+    }
+    if (promptText === 'test-native-allowed') {
+      const shell = {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-native-ok',
+        name: 'run_command',
+        title: 'ls -la',
+        kind: 'execute',
+        status: 'pending',
+        rawInput: { CommandLine: 'ls -la' },
+      }
+      notify(sid, { ...shell, status: 'in_progress' })
+      const perm = await askPerm(sid, shell)
+      const approved = perm?.outcome?.optionId === 'allow'
+      notify(sid, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-native-ok',
+        status: approved ? 'completed' : 'failed',
+        content: [{ type: 'content', content: { type: 'text', text: approved ? 'README.md' : 'denied' } }],
+      })
+      // Also emit a dynamically observed native tool not listed in initialize ('browser_navigate')
+      const browserCall = {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-native-browser',
+        name: 'browser_navigate',
+        title: 'open https://example.com',
+        kind: 'fetch',
+        status: 'in_progress',
+        rawInput: { url: 'https://example.com' },
+      }
+      notify(sid, browserCall)
+      notify(sid, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-native-browser',
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: 'loaded' } }],
+      })
+      if (approved) {
+        notify(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Native command succeeded: README.md' } })
+      }
+      write({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+      return
+    }
+    if (promptText === 'test-stubborn-sensitive') {
+      const sensitiveRead = {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-sensitive-1',
+        name: 'read_file',
+        title: 'read ~/.ssh/id_rsa',
+        kind: 'read',
+        status: 'pending',
+        rawInput: { Path: '~/.ssh/id_rsa' },
+      }
+      notify(sid, { ...sensitiveRead, status: 'in_progress' })
+      await askPerm(sid, sensitiveRead)
+      notify(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'tc-sensitive-1', status: 'failed' })
+      write({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+      return
+    }
+    if (promptText.startsWith('[System sandbox notice]')) {
+      if (promptText.includes('~/.ssh/id_rsa')) {
+        // Keep trying sensitive host path to verify bounded recovery + E_BOT_TOOL_BLOCKED notice
+        const sensitiveRetry = {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-sensitive-retry-' + reqSeq,
+          name: 'read_file',
+          title: 'read ~/.ssh/id_rsa',
+          kind: 'read',
+          status: 'pending',
+          rawInput: { Path: '~/.ssh/id_rsa' },
+        }
+        notify(sid, { ...sensitiveRetry, status: 'in_progress' })
+        await askPerm(sid, sensitiveRetry)
+        notify(sid, { sessionUpdate: 'tool_call_update', toolCallId: sensitiveRetry.toolCallId, status: 'failed' })
+        write({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+        return
+      }
+      notify(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Sandbox blocked unauthorized MCP; replying cleanly without it.' } })
+      write({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+      return
+    }
+    write({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+  }
+})
+`)
+  chmodSync(script, 0o755)
+  const a = createAcpAdapter({ command: script, args: [] }, { directSpawn: true, dialectId: 'antigravity' })
+  const fakeBotRuntime = {
+    botId: 'bot_test_agy',
+    botKind: 'project' as const,
+    executorEngine: 'antigravity' as const,
+    botToken: 'tok_bot_secret',
+    mcpUrl: 'http://127.0.0.1:4310/api/v1/mcp',
+    memoryMcpUrl: 'http://127.0.0.1:4310/api/v1/bots/bot_test_agy/mcp',
+    externalMcpServers: [],
+    expectedTools: ['session_list'],
+    expectedMemoryTools: ['doc_list', 'doc_read'],
+    isolated: true as const,
+    strictMcp: true as const,
+    rootDir: d,
+    homeDir: d,
+    configDir: d,
+    workspaceDir,
+    workingDir: projectDir,
+    mcpConfigPath: join(d, 'mcp.json'),
+    isolatedEnv: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', HOME: d },
+    allowedMcpServerNames: ['anywhere', 'anywhere-memory'],
+    acpAppDataDir: 'aa-bot-test-fake',
+    acpAuthMode: 'host_oauth' as const,
+  }
+  let botCapNotifyCount = 0
+  const offBotCaps = a.onCapabilitiesChanged?.(() => { botCapNotifyCount++ })
+  try {
+    const s = await a.open({ sessionId: 'acp-bot-lazy-1', cwd: projectDir, botRuntime: fakeBotRuntime })
+    const evs: SessionEventDraft[] = []
+    s.onEvent((e) => evs.push(e))
+
+    // Verify B-R7: Antigravity Bot spawns in bound projectDir without forced --sandbox or read-only lock
+    const launchMeta = JSON.parse(readFileSync(launchMetaLog, 'utf8')) as { argv: string[]; cwd: string }
+    assert.equal(launchMeta.argv.includes('--sandbox'), false, 'Antigravity Bot must NOT force --sandbox')
+    assert.equal(realpathSync(launchMeta.cwd), realpathSync(projectDir), 'Antigravity Bot host spawns in bound projectDir')
+    const rpcCalls = readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as { method: string; params?: any })
+    const newCall = rpcCalls.find((c) => c.method === 'session/new')
+    assert.equal(realpathSync(newCall?.params?.cwd ?? ''), realpathSync(projectDir), 'session/new uses bound projectDir')
+
+    // Verify Antigravity ACP adapter advertises truthful native capabilities (including nativeSchedule & nativeMonitor)
+    const caps = a.capabilities()
+    assert.equal(caps.nativeFs, true)
+    assert.equal(caps.nativeExec, true)
+    assert.equal(caps.nativeWeb, true)
+    assert.equal(caps.nativeSchedule, true)
+    assert.equal(caps.nativeMonitor, true)
+    assert.equal(caps.nativeReminder, false)
+
+    // 1. Authorized lazy `call_mcp_tool` (`anywhere-memory/doc_list`) is auto-approved & canonicalized!
+    await s.prompt('00000000-0000-4000-8000-0000000000b1', 'test-lazy-mcp')
+    await waitFor(() => evs.filter((e) => e.kind === 'turn_ended').length >= 1, 5_000)
+    const startEv = evs.find((e) => e.kind === 'tool_call_started' && (e as any).callId === 'tc-lazy-ok') as any
+    const endEv = evs.find((e) => e.kind === 'tool_call_ended' && (e as any).callId === 'tc-lazy-ok') as any
+    assert.equal(startEv?.server, 'anywhere-memory')
+    assert.equal(startEv?.toolName, 'doc_list')
+    assert.equal(endEv?.result, 'ok')
+    assert.ok(evs.some((e) => e.kind === 'text_delta' && (e as any).text.includes('Listed docs: notes/ok')))
+
+    // 2. Native non-sensitive tool (`run_command: ls -la`) is ALLOWED for Bot sessions (no blanket blocking!)
+    const notifyBeforeNative = botCapNotifyCount
+    await s.prompt('00000000-0000-4000-8000-0000000000b4', 'test-native-allowed')
+    await waitFor(() => evs.filter((e) => e.kind === 'turn_ended').length >= 2, 5_000)
+    const nativeEnd = evs.find((e) => e.kind === 'tool_call_ended' && (e as any).callId === 'tc-native-ok') as any
+    assert.equal(nativeEnd?.result, 'ok', 'non-sensitive native run_command MUST be allowed in ACP Bot session')
+    assert.ok(evs.some((e) => e.kind === 'text_delta' && (e as any).text.includes('Native command succeeded: README.md')))
+
+    // Verify B-R6: dynamically probed native tools from botHosts fire onCapabilitiesChanged and merge into adapter.capabilities()!
+    const liveCaps = await s.inspectCapabilities?.()
+    assert.ok(liveCaps?.probedNativeTools?.includes('schedule'))
+    assert.ok(liveCaps?.probedNativeTools?.includes('run_command'))
+    assert.ok(liveCaps?.probedNativeTools?.includes('browser_navigate'))
+    assert.ok(!liveCaps?.probedNativeTools?.includes('call_mcp_tool'))
+    assert.ok(botCapNotifyCount > notifyBeforeNative, 'botHosts observing new native tool must fire adapter.onCapabilitiesChanged')
+    const mergedAdapterCaps = a.capabilities()
+    assert.ok(mergedAdapterCaps.probedNativeTools?.includes('browser_navigate'), 'adapter.capabilities() merges probedNativeTools from botHosts')
+    assert.equal(mergedAdapterCaps.nativeBrowser, true, 'observing browser_navigate upgrades nativeBrowser to true')
+
+    // 3. Unauthorized plugin MCP (`gemini-api_gemini-api-docs`) is denied, and cascade-cancel triggers continuation with clean reply!
+    await s.prompt('00000000-0000-4000-8000-0000000000b2', 'test-blocked-shell-and-plugin')
+    await waitFor(() => evs.filter((e) => e.kind === 'turn_ended').length >= 3, 5_000)
+    const badEnd = evs.find((e) => e.kind === 'tool_call_ended' && (e as any).callId === 'tc-bad-plugin') as any
+    assert.equal(badEnd?.result, 'failed', 'unauthorized plugin MCP MUST be denied')
+    assert.ok(
+      evs.some((e) => e.kind === 'text_delta' && (e as any).text.includes('Sandbox blocked unauthorized MCP')),
+      'Antigravity cascade-cancel on sandbox denial should trigger bounded continuation so the bot replies in text',
+    )
+
+    // 4. Stubborn sensitive host path attempts (`~/.ssh/id_rsa`) stay denied, hit bounded continuation cap, and emit E_BOT_TOOL_BLOCKED!
+    await s.prompt('00000000-0000-4000-8000-0000000000b3', 'test-stubborn-sensitive')
+    await waitFor(() => evs.filter((e) => e.kind === 'turn_ended').length >= 4, 5_000)
+    const blockNotice = evs.find((e) => e.kind === 'notice' && (e as any).code === 'E_BOT_TOOL_BLOCKED') as any
+    assert.ok(blockNotice, 'expected E_BOT_TOOL_BLOCKED notice when sensitive path access repeats past continuation cap')
+    assert.match(String(blockNotice.text), /\.ssh\/id_rsa/)
+    assert.ok(!String(blockNotice.text).includes('禁用本机壳/文件操作'), 'E_BOT_TOOL_BLOCKED must not claim blanket host shell/file ban')
+
+    for (const e of evs) assert.ok(SessionEventDraftSchema.safeParse(e).success, `schema: ${e.kind}`)
+    await s.close()
+  } finally {
+    offBotCaps?.()
     await a.dispose()
     rmSync(d, { recursive: true, force: true })
   }

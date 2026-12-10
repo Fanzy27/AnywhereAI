@@ -164,6 +164,7 @@ export class SshRelayManager {
   private readonly manuallyDisconnected = new Set<string>()
   private stopEpoch = 0
   private connectAutoInFlight: Promise<void> | undefined
+  private connectAutoQueued = false
 
   constructor(opts: SshRelayManagerOptions) {
     this.o = opts
@@ -949,78 +950,84 @@ export class SshRelayManager {
    * DNS/VPN hiccup on boot or update never leaves a configured remote host permanently offline.
    */
   async connectAuto(): Promise<void> {
-    if (this.connectAutoInFlight) return this.connectAutoInFlight
+    if (this.connectAutoInFlight) {
+      this.connectAutoQueued = true
+      return this.connectAutoInFlight
+    }
     const expectedStopEpoch = this.stopEpoch
     const task = (async () => {
-      await this.consolidateDuplicates().catch(() => undefined)
-      if (this.stopEpoch !== expectedStopEpoch) return
-      const revokedIds = this.o.getRevokedDeviceIds
-        ? await this.o.getRevokedDeviceIds().catch(() => new Set<string>())
-        : new Set<string>()
-      if (this.stopEpoch !== expectedStopEpoch) return
-      if (revokedIds.size > 0) {
-        const toPurge = this.profiles.filter((p) => {
-          const devId = p.deviceId ?? this.tokenStoreFor(p.id).load()?.deviceId
-          return Boolean(devId && revokedIds.has(devId))
-        })
-        for (const p of toPurge) {
-          await this.purgeProfileLocal(p.id, 'revoked_on_hub_before_boot')
+      do {
+        this.connectAutoQueued = false
+        await this.consolidateDuplicates().catch(() => undefined)
+        if (this.stopEpoch !== expectedStopEpoch) return
+        const revokedIds = this.o.getRevokedDeviceIds
+          ? await this.o.getRevokedDeviceIds().catch(() => new Set<string>())
+          : new Set<string>()
+        if (this.stopEpoch !== expectedStopEpoch) return
+        if (revokedIds.size > 0) {
+          const toPurge = this.profiles.filter((p) => {
+            const devId = p.deviceId ?? this.tokenStoreFor(p.id).load()?.deviceId
+            return Boolean(devId && revokedIds.has(devId))
+          })
+          for (const p of toPurge) {
+            await this.purgeProfileLocal(p.id, 'revoked_on_hub_before_boot')
+          }
         }
-      }
-      if (this.stopEpoch !== expectedStopEpoch) return
-      const currentHubUrl = this.o.getHubUrl()?.trim()
-      const toStart: SshRelayProfile[] = []
-      const inFlightTasks: Promise<unknown>[] = []
-      let disabledAny = false
-      for (const p of [...this.profiles]) {
-        if (!p.autoConnect || this.manuallyDisconnected.has(p.id)) continue
-        const act = this.active.get(p.id)
-        if (act) {
-          const hubChanged = Boolean(currentHubUrl && act.hubUrl !== currentHubUrl)
-          const linkState = act.node.link.state()
-          if (hubChanged || act.state === 'error' || linkState === 'stopped') {
-            // Hub switched (e.g. Local -> Remote migration) or relay link dropped permanently:
-            // cleanly tear down the stale relay so connectInternal can re-pair/reconnect to currentHubUrl.
-            this.bumpGen(p.id)
-            await this.stopActive(p.id)
-            if (this.stopEpoch !== expectedStopEpoch) return
-          } else if (linkState === 'online') {
-            continue
+        if (this.stopEpoch !== expectedStopEpoch) return
+        const currentHubUrl = this.o.getHubUrl()?.trim()
+        const toStart: SshRelayProfile[] = []
+        const inFlightTasks: Promise<unknown>[] = []
+        let disabledAny = false
+        for (const p of [...this.profiles]) {
+          if (!p.autoConnect || this.manuallyDisconnected.has(p.id)) continue
+          const act = this.active.get(p.id)
+          if (act) {
+            const hubChanged = Boolean(currentHubUrl && act.hubUrl !== currentHubUrl)
+            const linkState = act.node.link.state()
+            if (hubChanged || act.state === 'error' || linkState === 'stopped') {
+              // Hub switched (e.g. Local -> Remote migration) or relay link dropped permanently:
+              // cleanly tear down the stale relay so connectInternal can re-pair/reconnect to currentHubUrl.
+              this.bumpGen(p.id)
+              await this.stopActive(p.id)
+              if (this.stopEpoch !== expectedStopEpoch) return
+            } else if (linkState === 'online') {
+              continue
+            } else if (this.isConnectingCurrent(p.id)) {
+              const cur = this.connecting.get(p.id)
+              if (cur) inFlightTasks.push(cur.task)
+              continue
+            } else {
+              // Active relay link is transiently reconnecting (`backoff` / `connecting` / `idle`):
+              // wake it in place without stopping its DeviceNode so running remote sessions continue uninterrupted.
+              act.node.wake()
+              continue
+            }
           } else if (this.isConnectingCurrent(p.id)) {
             const cur = this.connecting.get(p.id)
             if (cur) inFlightTasks.push(cur.task)
             continue
-          } else {
-            // Active relay link is transiently reconnecting (`backoff` / `connecting` / `idle`):
-            // wake it in place without stopping its DeviceNode so running remote sessions continue uninterrupted.
-            act.node.wake()
+          }
+          const creds = this.tokenStoreFor(p.id).load()
+          // Never silently re-pair a previously paired relay whose token was wiped (e.g. revoked on an older version).
+          if (p.deviceId && !creds) {
+            p.autoConnect = false
+            disabledAny = true
+            this.clearRetry(p.id)
+            this.o.log?.('warn', 'skipping auto-connect for SSH relay with missing token (previously paired/revoked)', {
+              id: p.id,
+              host: p.host,
+              deviceId: p.deviceId,
+            })
             continue
           }
-        } else if (this.isConnectingCurrent(p.id)) {
-          const cur = this.connecting.get(p.id)
-          if (cur) inFlightTasks.push(cur.task)
-          continue
+          toStart.push(p)
         }
-        const creds = this.tokenStoreFor(p.id).load()
-        // Never silently re-pair a previously paired relay whose token was wiped (e.g. revoked on an older version).
-        if (p.deviceId && !creds) {
-          p.autoConnect = false
-          disabledAny = true
-          this.clearRetry(p.id)
-          this.o.log?.('warn', 'skipping auto-connect for SSH relay with missing token (previously paired/revoked)', {
-            id: p.id,
-            host: p.host,
-            deviceId: p.deviceId,
-          })
-          continue
-        }
-        toStart.push(p)
-      }
-      if (disabledAny) this.saveProfiles()
-      await Promise.allSettled([
-        ...inFlightTasks,
-        ...toStart.map((p) => this.connectOneAuto(p.id, expectedStopEpoch, true)),
-      ])
+        if (disabledAny) this.saveProfiles()
+        await Promise.allSettled([
+          ...inFlightTasks,
+          ...toStart.map((p) => this.connectOneAuto(p.id, expectedStopEpoch, true)),
+        ])
+      } while (this.connectAutoQueued && this.stopEpoch === expectedStopEpoch)
     })().finally(() => {
       if (this.connectAutoInFlight === task) this.connectAutoInFlight = undefined
     })

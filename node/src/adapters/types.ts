@@ -23,6 +23,8 @@ export interface LiveCapabilitySnapshot {
   readonly isolated: boolean
   readonly mountedTools: readonly string[]
   readonly mountedMemoryTools: readonly string[]
+  /** Dynamically probed non-MCP native executor tools observed in the live session (when available). */
+  readonly probedNativeTools?: readonly string[] | undefined
   readonly mcpServerStatuses: readonly {
     readonly name: string
     readonly status: string

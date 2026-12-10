@@ -513,7 +513,23 @@ export function reconcileBotFromRegistry({
   }
   const regEffort = typeof regEntry.effort === 'string' ? regEntry.effort.trim() : ''
   if (regEffort !== '' && regEffort !== String(bot.effort ?? '').trim()) {
-    patch.effort = regEffort
+    const targetBareModel = bareModel(provider, patch.model ?? bot.model)
+    const modelEntry = Array.isArray(availableModels) && targetBareModel
+      ? availableModels.find((m) => typeof m === 'object' && m !== null && String(m.id ?? '') === targetBareModel)
+      : undefined
+    const allowedEfforts = Array.isArray(modelEntry?.efforts)
+      ? modelEntry.efforts
+          .map((e) => (typeof e === 'string' ? e : String(e?.id ?? '')).trim())
+          .filter(Boolean)
+      : []
+    if (allowedEfforts.length === 0) {
+      patch.effort = regEffort
+    } else {
+      const matched = allowedEfforts.find((e) => e.toLowerCase() === regEffort.toLowerCase())
+      if (matched !== undefined && matched !== String(bot.effort ?? '').trim()) {
+        patch.effort = matched
+      }
+    }
   }
   const regInstructions = typeof regEntry.instructions === 'string' ? regEntry.instructions.trim() : ''
   if (regInstructions !== '') {

@@ -19,7 +19,7 @@ import type { JsonRpcPeer } from './jsonrpc.ts'
 import { CodexSharedServerPool, type PooledCodexServer } from './codex-pool.ts'
 import type { ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
 import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, LiveCapabilitySnapshot, EngineSessionMeta, SideAskOptions, SideAskResult, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport, LocalAttachment, CommandListResult, ConfigureSessionOptions, ExecuteCommandOptions, ExecuteCommandResult, ForkOptions } from './types.ts'
-import type { ResolvedBotRuntime } from '../bot-executor-isolation.ts'
+import { evaluateBotToolPermission, extractNonMcpNativeTools, resolveBotWorkingDir, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 import { stripLocalAttachments } from '../attachments.ts'
 
 export interface CodexSkillEntry {
@@ -375,7 +375,7 @@ class CodexSession implements AdapterSession {
   taskEnded = false
   readonly agentPath: readonly string[]
   server: PooledCodexServer | undefined
-  /** Isolated per-Bot runtime configuration (Batch 3): blocks host shell/file approvals and runs in dedicated CODEX_HOME. */
+  /** Isolated per-Bot runtime configuration: dedicated CODEX_HOME, strict MCP allowlist, and sensitive-path guards on approvals. */
   botRuntime: ResolvedBotRuntime | undefined
   private readonly host: CodexHost
   private readonly idWaiters: Array<(id: string | undefined) => void> = []
@@ -917,11 +917,13 @@ class CodexSession implements AdapterSession {
           }
         }
       }
+      const probedNativeTools = this.host.getProbedNativeTools()
       return {
         liveVerified: true,
         isolated: Boolean(this.botRuntime),
         mountedTools,
         mountedMemoryTools,
+        ...(probedNativeTools.length > 0 ? { probedNativeTools } : {}),
         mcpServerStatuses,
       }
     } catch (err) {
@@ -977,11 +979,40 @@ class CodexHost {
   private modesCache: AgentModeDecl[] | undefined
   private permissionProfilesSupported = false
   private defaultModelCache: string | undefined
+  private readonly observedNativeTools = new Set<string>()
+  private readonly capListeners = new Set<() => void>()
   private readonly spec: LaunchSpec
   private readonly pool: CodexSharedServerPool
   constructor(spec: LaunchSpec, pool: CodexSharedServerPool) {
     this.spec = spec
     this.pool = pool
+  }
+
+  onCapabilitiesChanged(cb: () => void): () => void {
+    this.capListeners.add(cb)
+    return () => { this.capListeners.delete(cb) }
+  }
+
+  private notifyCapabilitiesChanged(): void {
+    for (const cb of [...this.capListeners]) {
+      try { cb() } catch { /* listener errors must not disrupt CodexHost */ }
+    }
+  }
+
+  recordObservedNativeTools(tools: readonly string[]): void {
+    const filtered = extractNonMcpNativeTools(tools)
+    let changed = false
+    for (const tn of filtered) {
+      if (!this.observedNativeTools.has(tn)) {
+        this.observedNativeTools.add(tn)
+        changed = true
+      }
+    }
+    if (changed) this.notifyCapabilitiesChanged()
+  }
+
+  getProbedNativeTools(): string[] {
+    return [...this.observedNativeTools]
   }
 
   hasPermissionProfiles(): boolean {
@@ -1249,6 +1280,7 @@ class CodexHost {
       },
     })
     this.server = srv
+    this.recordObservedNativeTools(['shell', 'apply_patch', 'web_search'])
     return srv.rpc
   }
 
@@ -1619,6 +1651,9 @@ class CodexHost {
           }
         }
         else if (type === 'commandExecution' || type === 'fileChange' || type === 'mcpToolCall' || type === 'webSearch') {
+          if (type === 'commandExecution') this.recordObservedNativeTools(['shell'])
+          else if (type === 'fileChange') this.recordObservedNativeTools(['apply_patch'])
+          else if (type === 'webSearch') this.recordObservedNativeTools(['web_search'])
           // fileChange carries its payload in `changes: [{path,kind,diff}]`, not in command/path/arguments. Without this
           // the UI showed an edit with no path, no args and no output (the file was written but invisible).
           const changes = type === 'fileChange' && Array.isArray(item.changes)
@@ -1832,9 +1867,31 @@ class CodexHost {
       // leaving Codex waiting on a protocol error.
       return Promise.resolve({ contentItems: [{ type: 'inputText', text: 'AnywhereAI does not provide dynamic tools to Codex.' }], success: false })
     }
-    if (t.rootSession().botRuntime && (NEW_APPROVALS.has(method) || LEGACY_APPROVALS.has(method) || method === PERMISSIONS)) {
-      // Batch 1 + Batch 3 host isolation invariant: an isolated Codex Bot NEVER runs host shell commands or mutates host files!
-      return Promise.resolve(refusalFor(method))
+    const activeBotRt = t.rootSession().botRuntime
+    if (activeBotRt && (NEW_APPROVALS.has(method) || LEGACY_APPROVALS.has(method) || method === PERMISSIONS)) {
+      // Native-tool-first Bot security boundary: allow native shell/file operations on non-sensitive paths
+      // while strictly blocking sensitive host credential/config/rc/system paths.
+      const toolLabel = method === PERMISSIONS
+        ? 'permissions'
+        : method.includes('file') || method === 'patchApproval'
+          ? 'apply_patch'
+          : 'commandExecution'
+      const decision = evaluateBotToolPermission(toolLabel, p, {
+        allowedMcpServerNames: activeBotRt.allowedMcpServerNames,
+        cwd: t.cwd ?? activeBotRt.workspaceDir,
+        hostHomeDir: activeBotRt.hostHomeDir,
+        botHomeDir: activeBotRt.homeDir,
+        engine: 'codex',
+      })
+      if (!decision.allowed) {
+        return Promise.resolve(refusalFor(method))
+      }
+      if (method === PERMISSIONS) {
+        const reqPerms = (p?.permissions ?? {}) as Record<string, unknown>
+        const grantedPerms = Object.fromEntries(Object.entries(reqPerms).filter(([, v]) => v !== null && v !== undefined))
+        return Promise.resolve({ permissions: grantedPerms, scope: 'turn' })
+      }
+      return Promise.resolve({ decision: LEGACY_APPROVALS.has(method) ? 'approved' : 'accept' })
     }
 
     // approvals: the real decision enum of the method (no availableDecisions in the real schema; tolerated if a build adds it)
@@ -2006,6 +2063,13 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
   const host = new CodexHost(spec, pool)
   /** Isolated per-Bot CodexHost instances (each keyed by isolated CODEX_HOME + token fingerprint; zero sharing across Bots or user ~/.codex). */
   const botHosts = new Map<string, CodexHost>()
+  const adapterCapListeners = new Set<() => void>()
+  const notifyAdapterCapChanged = (): void => {
+    for (const cb of [...adapterCapListeners]) {
+      try { cb() } catch { /* listener errors must not disrupt adapter */ }
+    }
+  }
+  host.onCapabilitiesChanged(notifyAdapterCapChanged)
   const idleMs = options.idleReclaimMs ?? 600_000
   let lastSessionCwd: string | undefined
   const allCodexHosts = (): CodexHost[] => [host, ...botHosts.values()]
@@ -2027,7 +2091,21 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
     async listModels(): Promise<ModelInfo[]> { return (await readCodexModels(host)).models },
     async catalog(): Promise<CatalogInfo> { return readCodexModels(host) },
     defaultModel(): string | undefined { return undefined },
+    onCapabilitiesChanged(cb: () => void): () => void {
+      adapterCapListeners.add(cb)
+      return () => { adapterCapListeners.delete(cb) }
+    },
     capabilities(): AgentCapabilities {
+      const liveNative = new Set<string>()
+      for (const h of allCodexHosts()) {
+        for (const tn of h.getProbedNativeTools()) liveNative.add(tn)
+      }
+      const probedNativeTools = [...liveNative]
+      const lowerProbed = new Set(probedNativeTools.map((t) => t.toLowerCase()))
+      const probedHasBrowser = [...lowerProbed].some((t) => t === 'browser_subagent' || t === 'browser_use' || t.startsWith('browser_') || t.startsWith('playwright_'))
+      const probedHasSchedule = lowerProbed.has('schedule') || lowerProbed.has('cron') || lowerProbed.has('cron_create') || lowerProbed.has('schedule_task')
+      const probedHasReminder = lowerProbed.has('reminder') || lowerProbed.has('create_reminder')
+      const probedHasMonitor = lowerProbed.has('watcher') || lowerProbed.has('monitor') || lowerProbed.has('create_watcher')
       return {
         fork: 'native', ask: ['fork', 'snapshot'], steer: true,
         queue: { supported: true, durable: false }, withdraw: false, discover: true, resume: true,
@@ -2035,6 +2113,14 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
         transport: 'app-server', contextUsage: true, mcpServers: true, subagents: true,
         terminalHandoff: true, approvalEnforcement: true,
         commands: true, skills: true, planMode: true, compact: true,
+        nativeFs: true,
+        nativeExec: true,
+        nativeWeb: true,
+        nativeBrowser: probedHasBrowser,
+        nativeSchedule: probedHasSchedule,
+        nativeReminder: probedHasReminder,
+        nativeMonitor: probedHasMonitor,
+        ...(probedNativeTools.length > 0 ? { probedNativeTools } : {}),
       }
     },
     async listCommands(opts?: { cwd?: string | undefined; sessionId?: string | undefined }): Promise<CommandListResult> {
@@ -2182,6 +2268,7 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
             }
           }
           existingBotHost = new CodexHost(isolatedSpec, pool)
+          existingBotHost.onCapabilitiesChanged(notifyAdapterCapChanged)
           botHosts.set(hostKey, existingBotHost)
         }
         targetHost = existingBotHost
@@ -2190,10 +2277,10 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
       const s = new CodexSession(opts.sessionId, targetHost, idleMs)
       s.botRuntime = opts.botRuntime
       targetHost.trackThread(s)
-      const effectiveCwd = opts.botRuntime ? opts.botRuntime.workspaceDir : opts.cwd
+      const effectiveCwd = opts.botRuntime ? resolveBotWorkingDir(opts.botRuntime, opts.cwd) : opts.cwd
       if (!opts.botRuntime) lastSessionCwd = opts.cwd
       const explicitProf = opts.botRuntime ? undefined : (isCodexPermissionModeId(opts.modeId) ? CODEX_PERMISSION_PROFILES[opts.modeId] : undefined)
-      const effectiveTier = opts.botRuntime ? 'read' : (opts.mode ?? 'full')
+      const effectiveTier = opts.botRuntime ? 'full' : (opts.mode ?? 'full')
       const effectiveModel = opts.model && opts.model !== 'default' ? opts.model : opts.botRuntime?.providerAuth?.model
       const effectiveInstructions = opts.botRuntime ? opts.botRuntime.systemContract : opts.system
       const params = {
@@ -2201,7 +2288,7 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
         ...(effectiveInstructions ? { developerInstructions: effectiveInstructions } : {}),
         ...(effectiveModel && effectiveModel !== 'default' ? { model: effectiveModel } : {}),
         ...(opts.botRuntime
-          ? { sandbox: 'read-only', approvalPolicy: 'on-request' }
+          ? { sandbox: 'danger-full-access', approvalPolicy: 'on-request' }
           : explicitProf
             ? { sandbox: explicitProf.sandbox, approvalPolicy: explicitProf.approvalPolicy }
             : { sandbox: SANDBOX[effectiveTier], approvalPolicy: effectiveTier === 'full' ? 'never' : 'on-request' }),
@@ -2209,7 +2296,7 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
       s.model = effectiveModel && effectiveModel !== 'default' ? effectiveModel : undefined
       s.effort = opts.effort
       s.cwd = effectiveCwd
-      s.lastPermissionModeId = opts.botRuntime ? 'read-only' : (explicitProf ? explicitProf.sandbox : SANDBOX[effectiveTier])
+      s.lastPermissionModeId = opts.botRuntime ? 'danger-full-access' : (explicitProf ? explicitProf.sandbox : SANDBOX[effectiveTier])
       if (!opts.botRuntime) {
         if (opts.planMode === true || opts.modeId === 'plan') {
           s.planMode = true

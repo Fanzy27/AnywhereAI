@@ -68,11 +68,14 @@ export function isKnownAgentId(
 /** Resolve the first installed executable path across a spec's primary command and any aliases. */
 export function resolveAcpExecutable(
   spec: AcpAgentSpec,
-  opts: { homeDir?: string; searchPath?: string; includeShellPath?: boolean } = {},
+  opts: { homeDir?: string; searchPath?: string; includeShellPath?: boolean; extraSearchDirs?: readonly string[] } = {},
 ): { command: string; path: string } | undefined {
   const home = opts.homeDir ?? homedir()
   const searchPath = opts.searchPath ?? (process.env['PATH'] ?? process.env['Path'] ?? '')
-  const extraDirs = extraSearchDirsForAcp(spec, home, { includeShellPath: opts.includeShellPath ?? true })
+  const extraDirs = [
+    ...(opts.extraSearchDirs ?? []),
+    ...extraSearchDirsForAcp(spec, home, { includeShellPath: opts.includeShellPath ?? true }),
+  ]
   const exclude = spec.id === 'dsh-acp' ? isBundledDshRuntimePath : undefined
   for (const cmd of commandsForAcpSpec(spec)) {
     const bin = findExecutable(cmd, searchPath, extraDirs, exclude)
@@ -115,6 +118,8 @@ export async function scanInstalledAcpAgents(opts: {
   skipShellRefresh?: boolean
   includeShellPath?: boolean
   searchPath?: string
+  extraSearchDirs?: readonly string[]
+  env?: Record<string, string>
 } = {}): Promise<ScannedAcpAgent[]> {
   const includeShellPath = opts.includeShellPath ?? true
   if (!opts.skipShellRefresh && includeShellPath) {
@@ -127,6 +132,7 @@ export async function scanInstalledAcpAgents(opts: {
       const resolved = resolveAcpExecutable(spec, {
         homeDir: home,
         ...(opts.searchPath !== undefined ? { searchPath: opts.searchPath } : {}),
+        ...(opts.extraSearchDirs !== undefined ? { extraSearchDirs: opts.extraSearchDirs } : {}),
         includeShellPath,
       })
       const base: ScannedAcpAgent = {
@@ -149,8 +155,13 @@ export async function scanInstalledAcpAgents(opts: {
       const effectiveSpec = probed.installed && probed.version
         ? resolveVersionedAcpSpec(spec, probed.version)
         : spec
+      const probeEnv: Record<string, string> = {
+        HOME: home,
+        ...(opts.env ?? {}),
+        ...(effectiveSpec.env ?? {}),
+      }
       const signedIn = probed.installed
-        ? await probeAcpAuthStatus(effectiveSpec, resolved.path, { ...(effectiveSpec.env ? { env: effectiveSpec.env } : {}) })
+        ? await probeAcpAuthStatus(effectiveSpec, resolved.path, { env: probeEnv })
         : 'unknown'
       return {
         ...base,
@@ -258,6 +269,7 @@ export function createRegisteredAdapter(
     profiles?: readonly AgentProfileConfig[]
     remote?: RemoteSpawnTransport
     defaultCwd?: string
+    extraSearchDirs?: readonly string[]
   } = {},
 ): AgentAdapter {
   const structuredProfile = resolveStructuredProfile(id, opts.profiles)

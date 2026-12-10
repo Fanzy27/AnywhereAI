@@ -1,7 +1,15 @@
 // Own configuration seam over official DSH provider plugins. Secrets remain env-only.
 // The model list comes from the REAL provider catalogue (models.mjs): the runtime must be able to serve every model the
 // user's own gateway/API advertises, including its reasoning-effort levels, not just the one id in the env.
-import { fallbackCatalogue } from './models.mjs'
+import { createHash } from 'node:crypto'
+import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
+import {
+  applyConfiguredModelCapabilities,
+  configuredInputModalities,
+  configuredModelCapabilities,
+  fallbackCatalogue,
+  normalizeModalitiesList,
+} from './models.mjs'
 
 // DSH thinking levels a model may declare (pi-ai gate: off|minimal|low|medium|high|xhigh|max).
 const THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
@@ -48,7 +56,8 @@ const dshModel = (m, isDeepSeek = false) => {
  */
 export function providerConfig(env=process.env, models) {
   const model=env.AA_MODEL_ID || env.AA_CHIEF_MODEL || 'deepseek-flash'
-  const list=(Array.isArray(models)&&models.length?models:undefined) ?? fallbackCatalogue(env).models
+  const rawList=(Array.isArray(models)&&models.length?models:undefined) ?? fallbackCatalogue(env).models
+  const list=applyConfiguredModelCapabilities(rawList, env)
   const rawBaseUrl = env.AA_MODEL_BASE_URL || env.DEEPSEEK_BASE_URL || ''
   const officialDeepSeek = isOfficialDeepSeekUrl(rawBaseUrl)
   const isDeepSeek = !env.AA_MODEL_PROVIDER || env.AA_MODEL_PROVIDER === 'deepseek' || officialDeepSeek
@@ -128,4 +137,311 @@ export function webSearchPatchEntries(env = process.env) {
       config: { apiKeyEnv },
     },
   ]
+}
+
+const FORBIDDEN_PATCH_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+const PATCH_MANAGED_BANNER = '# Managed by AnywhereAI Chief runtime'
+const PATCH_SHA_RE = /^#\s*anywhere-generated-sha256:\s*([a-f0-9]{64})\s*$/i
+const PATCH_MANUAL_RE = /^#\s*anywhere-manual-modalities:\s*(.+)\s*$/i
+
+function sha256Hex(text) {
+  return createHash('sha256').update(String(text)).digest('hex')
+}
+
+function splitManagedPatchHeader(yamlText) {
+  if (typeof yamlText !== 'string' || yamlText.trim() === '') {
+    return { hasHeader: false, recordedSha: undefined, recordedManual: undefined, body: '' }
+  }
+  const normalized = yamlText.replace(/\r\n/g, '\n')
+  const lines = normalized.split('\n')
+  let idx = 0
+  let hasHeader = false
+  let recordedSha
+  let recordedManual
+  while (idx < lines.length) {
+    const line = lines[idx].replace(/\r$/, '')
+    if (line === PATCH_MANAGED_BANNER) {
+      hasHeader = true
+      idx += 1
+      continue
+    }
+    const shaMatch = PATCH_SHA_RE.exec(line)
+    if (shaMatch) {
+      hasHeader = true
+      recordedSha = shaMatch[1].toLowerCase()
+      idx += 1
+      continue
+    }
+    const manualMatch = PATCH_MANUAL_RE.exec(line)
+    if (manualMatch) {
+      hasHeader = true
+      try {
+        const parsed = JSON.parse(manualMatch[1])
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const byModel = {}
+          const rawByModel = parsed.byModel && typeof parsed.byModel === 'object' && !Array.isArray(parsed.byModel)
+            ? parsed.byModel
+            : parsed
+          for (const [k, v] of Object.entries(rawByModel)) {
+            if (k === 'defaultInput' || k === 'byModel' || FORBIDDEN_PATCH_KEYS.has(k)) continue
+            const id = k.trim()
+            if (!id || id.length > 200) continue
+            const mod = normalizeModalitiesList(v)
+            if (mod) byModel[id] = mod
+          }
+          const defaultInput = normalizeModalitiesList(parsed.defaultInput)
+          recordedManual = { byModel, ...(defaultInput ? { defaultInput } : {}) }
+        }
+      } catch { /* ignore malformed comment metadata */ }
+      idx += 1
+      continue
+    }
+    break
+  }
+  return { hasHeader, recordedSha, recordedManual, body: lines.slice(idx).join('\n') }
+}
+
+/**
+ * Inspect an existing `anywhere-chief.patch.yml` YAML string and extract per-model `input` / `inputModalities`
+ * (and `modelOverrides` / `defaultInput`) declared on `llm-pi-ai` or `llm-deepseek`. Never throws.
+ */
+export function extractManualPatchInputModalities(yamlText) {
+  const byModel = {}
+  let defaultInput
+  if (typeof yamlText !== 'string' || yamlText.trim() === '') {
+    return { byModel, defaultInput }
+  }
+  let parsed
+  try {
+    parsed = parseYaml(yamlText)
+  } catch {
+    return { byModel, defaultInput }
+  }
+  if (!Array.isArray(parsed)) return { byModel, defaultInput }
+
+  for (const entry of parsed) {
+    if (!entry || typeof entry !== 'object') continue
+    if (entry.id === 'llm-pi-ai' && entry.config?.providers && typeof entry.config.providers === 'object') {
+      for (const prov of Object.values(entry.config.providers)) {
+        if (!prov || typeof prov !== 'object') continue
+        const defMod = normalizeModalitiesList(prov.defaultInput)
+        if (defMod) defaultInput = defMod
+        if (Array.isArray(prov.models)) {
+          for (const m of prov.models) {
+            if (!m || typeof m !== 'object' || typeof m.id !== 'string') continue
+            const id = m.id.trim()
+            if (!id || id.length > 200 || FORBIDDEN_PATCH_KEYS.has(id)) continue
+            const mod = normalizeModalitiesList(m.input ?? m.inputModalities)
+            if (mod) byModel[id] = mod
+          }
+        }
+        if (prov.modelOverrides && typeof prov.modelOverrides === 'object' && !Array.isArray(prov.modelOverrides)) {
+          for (const [rawId, ov] of Object.entries(prov.modelOverrides)) {
+            const id = rawId.trim()
+            if (!id || id.length > 200 || FORBIDDEN_PATCH_KEYS.has(id) || !ov || typeof ov !== 'object') continue
+            const mod = normalizeModalitiesList(ov.input ?? ov.inputModalities)
+            if (mod) byModel[id] = mod
+          }
+        }
+      }
+    } else if (entry.id === 'llm-deepseek' && Array.isArray(entry.config?.models)) {
+      for (const m of entry.config.models) {
+        if (!m || typeof m !== 'object' || typeof m.id !== 'string') continue
+        const id = m.id.trim()
+        if (!id || id.length > 200 || FORBIDDEN_PATCH_KEYS.has(id)) continue
+        const mod = normalizeModalitiesList(m.inputModalities ?? m.input)
+        if (mod) byModel[id] = mod
+      }
+    }
+  }
+
+  return { byModel, defaultInput }
+}
+
+const sameModalities = (a, b) =>
+  Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i])
+
+/**
+ * Merge manual `input` / `inputModalities` edits from an existing `anywhere-chief.patch.yml` into the
+ * freshly generated provider plugin config so manual edits are never silently wiped on Chief restart,
+ * while ensuring explicit managed declarations (`AA_MODEL_CAPABILITIES` / `AA_MODEL_INPUT_MODALITIES`)
+ * always take precedence and disabling an earlier managed setting is not stuck by prior auto-generated output.
+ */
+export function mergePreservedPatchModalities(providerPlugin, existingPatchYaml, env = process.env) {
+  if (!providerPlugin || typeof providerPlugin !== 'object' || typeof existingPatchYaml !== 'string' || existingPatchYaml.trim() === '') {
+    return { plugin: providerPlugin, preservedModels: [], manualState: undefined }
+  }
+
+  const primaryId = env?.AA_MODEL_ID || env?.AA_CHIEF_MODEL
+  const managedPerModel = configuredModelCapabilities(env) ?? {}
+  const managedPrimaryInput = configuredInputModalities(env)
+  const isManagedModel = (id) => Boolean(managedPerModel[id]?.input || (primaryId && id === primaryId && managedPrimaryInput))
+
+  const { hasHeader, recordedSha, recordedManual, body } = splitManagedPatchHeader(existingPatchYaml)
+  const fileWasHandEdited = !hasHeader || !recordedSha || sha256Hex(body) !== recordedSha
+
+  const candidateByModel = {}
+  let candidateDefaultInput
+
+  if (fileWasHandEdited) {
+    const extracted = extractManualPatchInputModalities(existingPatchYaml)
+    if (hasHeader) {
+      // File had our managed header and the user manually modified it: honor all manual modality edits.
+      for (const [id, mod] of Object.entries(extracted.byModel)) {
+        if (!isManagedModel(id)) candidateByModel[id] = mod
+      }
+      if (extracted.defaultInput) candidateDefaultInput = extracted.defaultInput
+    } else {
+      // Pre-upgrade unheadered patch file: preserve manual image-input additions without locking in
+      // old auto-generated text-only defaults.
+      for (const [id, mod] of Object.entries(extracted.byModel)) {
+        if (!isManagedModel(id) && mod.includes('image')) candidateByModel[id] = mod
+      }
+      if (extracted.defaultInput?.includes('image')) candidateDefaultInput = extracted.defaultInput
+    }
+  } else if (recordedManual) {
+    for (const [id, mod] of Object.entries(recordedManual.byModel ?? {})) {
+      if (!isManagedModel(id)) candidateByModel[id] = mod
+    }
+    if (recordedManual.defaultInput) candidateDefaultInput = recordedManual.defaultInput
+  }
+
+  const nextPlugin = structuredClone(providerPlugin)
+  const preservedModels = []
+  const nextManualByModel = {}
+  const seenInCurrentModels = new Set()
+  let nextManualDefaultInput
+
+  if (nextPlugin.id === 'llm-pi-ai' && nextPlugin.config?.providers?.['anywhere-user']) {
+    const prov = nextPlugin.config.providers['anywhere-user']
+    if (Array.isArray(prov.models)) {
+      prov.models = prov.models.map((m) => {
+        const id = String(m.id ?? '')
+        if (id) seenInCurrentModels.add(id)
+        if (!id || isManagedModel(id)) return m
+        const override = candidateByModel[id]
+        const currentMod = normalizeModalitiesList(m.input)
+        if (override && !sameModalities(currentMod, override)) {
+          nextManualByModel[id] = [...override]
+          preservedModels.push(id)
+          return { ...m, input: [...override] }
+        }
+        if (override && recordedManual?.byModel?.[id]) {
+          nextManualByModel[id] = [...override]
+        }
+        return m
+      })
+    }
+    if (candidateDefaultInput && !sameModalities(normalizeModalitiesList(prov.defaultInput), candidateDefaultInput)) {
+      prov.defaultInput = [...candidateDefaultInput]
+      nextManualDefaultInput = [...candidateDefaultInput]
+      if (preservedModels.length === 0) preservedModels.push('*')
+    }
+  } else if (nextPlugin.id === 'llm-deepseek' && Array.isArray(nextPlugin.config?.models)) {
+    nextPlugin.config.models = nextPlugin.config.models.map((m) => {
+      const id = String(m.id ?? '')
+      if (id) seenInCurrentModels.add(id)
+      if (!id || isManagedModel(id)) return m
+      const override = candidateByModel[id]
+      const currentMod = normalizeModalitiesList(m.inputModalities)
+      if (override && !sameModalities(currentMod, override)) {
+        nextManualByModel[id] = [...override]
+        preservedModels.push(id)
+        return { ...m, inputModalities: [...override] }
+      }
+      if (override && recordedManual?.byModel?.[id]) {
+        nextManualByModel[id] = [...override]
+      }
+      return m
+    })
+  }
+
+  // Carry forward any manual overrides for models not in the current list if still unmanaged.
+  for (const [id, mod] of Object.entries(candidateByModel)) {
+    if (seenInCurrentModels.has(id) || nextManualByModel[id] || isManagedModel(id)) continue
+    if (recordedManual?.byModel?.[id] || (fileWasHandEdited && mod.includes('image'))) {
+      nextManualByModel[id] = [...mod]
+    }
+  }
+
+  const hasManualState = Object.keys(nextManualByModel).length > 0 || Boolean(nextManualDefaultInput)
+  return {
+    plugin: nextPlugin,
+    preservedModels,
+    manualState: hasManualState
+      ? {
+          byModel: nextManualByModel,
+          ...(nextManualDefaultInput ? { defaultInput: nextManualDefaultInput } : {}),
+        }
+      : undefined,
+  }
+}
+
+/** Serialize `anywhere-chief.patch.yml` with an integrity comment so manual edits can be distinguished from auto-generated output. */
+export function serializeManagedPatchYaml(entries, manualState) {
+  const body = stringifyYaml(entries)
+  const headers = [PATCH_MANAGED_BANNER]
+  if (manualState && ((manualState.byModel && Object.keys(manualState.byModel).length > 0) || manualState.defaultInput)) {
+    headers.push(`# anywhere-manual-modalities: ${JSON.stringify(manualState)}`)
+  }
+  headers.push(`# anywhere-generated-sha256: ${sha256Hex(body)}`)
+  return `${headers.join('\n')}\n${body}`
+}
+
+const IMAGE_INPUT_UNDECLARED_RE = /(?:does not declare image input|to declare image input|does not support image input)/i
+const IMAGE_INPUT_CAPABILITY_HINT =
+  'Hint: if this model supports image/vision input behind a custom gateway whose /v1/models omits multimodal metadata, enable "Image input / 支持图片" for this model in Settings › Agents & models (设置 › Agent 与模型) and save; existing sessions may need a new session or Chief reload to apply.'
+
+export function appendImageInputCapabilityHint(text) {
+  if (typeof text !== 'string' || !IMAGE_INPUT_UNDECLARED_RE.test(text) || text.includes('Settings › Agents & models')) {
+    return text
+  }
+  return `${text}\n${IMAGE_INPUT_CAPABILITY_HINT}`
+}
+
+export function enrichImageInputCapabilityError(error) {
+  if (!(error instanceof Error)) return error
+  const nextMessage = appendImageInputCapabilityHint(error.message)
+  if (nextMessage === error.message) return error
+  const enriched = new Error(nextMessage)
+  enriched.name = error.name
+  if (error.stack) enriched.stack = error.stack
+  for (const key of ['code', 'details', 'cause']) {
+    if (key in error && error[key] !== undefined) enriched[key] = error[key]
+  }
+  return enriched
+}
+
+export function enrichImageInputToolResult(result) {
+  if (!result || typeof result !== 'object' || result.isError !== true) return result
+  let changed = false
+  let nextContent = result.content
+  if (typeof result.content === 'string') {
+    const updated = appendImageInputCapabilityHint(result.content)
+    if (updated !== result.content) {
+      nextContent = updated
+      changed = true
+    }
+  } else if (Array.isArray(result.content)) {
+    nextContent = result.content.map((part) => {
+      if (part && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string') {
+        const updated = appendImageInputCapabilityHint(part.text)
+        if (updated !== part.text) {
+          changed = true
+          return { ...part, text: updated }
+        }
+      }
+      return part
+    })
+  }
+  let nextError = result.error
+  if (result.error && typeof result.error === 'object' && typeof result.error.message === 'string') {
+    const updated = appendImageInputCapabilityHint(result.error.message)
+    if (updated !== result.error.message) {
+      nextError = { ...result.error, message: updated }
+      changed = true
+    }
+  }
+  if (!changed) return result
+  return { ...result, content: nextContent, ...(nextError !== result.error ? { error: nextError } : {}) }
 }

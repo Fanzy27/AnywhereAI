@@ -6,17 +6,277 @@
 //   3) `system-prompt/assemble` filtering to strip DS-Bot's conflicting `bot-identity` section (group chat / create_bot /
 //      "no headings" rules) and `tool:<name>` guidance for every disallowed tool;
 //   4) `tools/pre-execute` hard guard and idempotent `anywhere-platform-contract` section registration.
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isBuiltinWorkerBotName } from './bot-host.mjs'
 import {
+  canonicalPath,
   checkSensitiveHostPath,
   extractNativeToolPaths,
+  isPathWithin,
   resolveCandidatePath,
   validateBotVaultWriteScope,
   vaultRelativePosix,
 } from './path-guard.mjs'
+
+/** 3-tier manager write policy for project code directories (v4 A5; default open: `project_code`). Vault writes remain allowed via native tools in all tiers. */
+export const CODE_WRITE_POLICIES = new Set(['vault_only', 'repo_markdown', 'project_code'])
+export const DEFAULT_CODE_WRITE_POLICY = 'project_code'
+
+function listHasToolName(list, name) {
+  if (!list) return false
+  const bare = name.startsWith('mcp__anywhere__') ? name.slice('mcp__anywhere__'.length) : null
+  if (list instanceof Set) {
+    return list.has(name) || (bare !== null && list.has(bare))
+  }
+  if (Array.isArray(list)) {
+    return list.includes(name) || (bare !== null && list.includes(bare))
+  }
+  return false
+}
+
+/**
+ * Adaptive platform MCP tool filter: omits overlapping scheduling/monitoring/reminder MCP tools
+ * when the Bot's runtime executor natively provides them (or when explicitly listed in
+ * `excludedMcpTools` / `omittedAdaptiveTools`, accepting either `mcp__anywhere__*` or bare names).
+ */
+export function isAdaptivelyExcludedMcpTool(name, opts) {
+  if (!opts || typeof name !== 'string') return false
+  if (listHasToolName(opts.excludedMcpTools, name) || listHasToolName(opts.omittedAdaptiveTools, name)) {
+    return true
+  }
+  const caps = opts.nativeCapabilities
+  if (caps && typeof caps === 'object') {
+    if (caps.nativeSchedule === true && name === 'mcp__anywhere__schedule') return true
+    if (caps.nativeMonitor === true && name === 'mcp__anywhere__watcher') return true
+    if (caps.nativeReminder === true && name === 'mcp__anywhere__reminder') return true
+  }
+  return false
+}
+
+export const REMOTE_FS_WRITE_TOOLS = new Set([
+  'fs.write',
+  'fs.edit',
+  'fs.patch',
+  'fs.apply_patch',
+  'fs.delete',
+  'fs.remove',
+  'fs.mkdir',
+  'fs.move',
+  'fs.rename',
+])
+
+export function normalizeCodeWritePolicy(raw) {
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase()
+    if (CODE_WRITE_POLICIES.has(clean)) return clean
+  }
+  return DEFAULT_CODE_WRITE_POLICY
+}
+
+export function isMarkdownFilePath(filePath) {
+  if (typeof filePath !== 'string') return false
+  return /\.(?:md|mdx|markdown)$/i.test(filePath.trim())
+}
+
+function unquoteConfigScalar(raw) {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (trimmed.length >= 2 && trimmed[0] === '"' && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      return typeof parsed === 'string' ? parsed.trim() : ''
+    } catch {
+      return trimmed.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim()
+    }
+  }
+  if (trimmed.length >= 2 && trimmed[0] === "'" && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replace(/''/g, "'").trim()
+  }
+  return trimmed.replace(/\s+#.*$/, '').trim()
+}
+
+function parseProjectConfigMeta(body) {
+  if (typeof body !== 'string') return null
+  const lines = body.replace(/\r\n/g, '\n').split('\n')
+  if (lines[0]?.trim() !== '---') return null
+  let docType = ''
+  let rootPath = ''
+  let codeWritePolicy = DEFAULT_CODE_WRITE_POLICY
+  let deviceId = ''
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i]
+    if (line.trim() === '---') break
+    const m = /^([A-Za-z_][\w-]*)\s*:\s*(.*)$/.exec(line)
+    if (!m) continue
+    const key = m[1].toLowerCase()
+    const val = unquoteConfigScalar(m[2])
+    if (key === 'type') docType = val
+    else if (key === 'root_path') rootPath = val
+    else if (key === 'code_write_policy' && val) codeWritePolicy = normalizeCodeWritePolicy(val)
+    else if (key === 'device_id') deviceId = val
+  }
+  if (docType && docType !== 'project-config') return null
+  if (!rootPath) return null
+  return { rootPath, codeWritePolicy, deviceId: deviceId || null }
+}
+
+function collectVaultProjectConfigs(vaultRoot) {
+  if (typeof vaultRoot !== 'string' || vaultRoot.trim() === '') return []
+  const projectsDir = join(vaultRoot.trim(), 'projects')
+  if (!existsSync(projectsDir)) return []
+  const configs = []
+  const walk = (dir, depth) => {
+    if (depth > 6) return
+    let entries
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const ent of entries) {
+      if (ent.name.startsWith('.')) continue
+      const full = join(dir, ent.name)
+      if (ent.isDirectory()) {
+        walk(full, depth + 1)
+      } else if (ent.isFile() && ent.name.toLowerCase() === 'config.md') {
+        try {
+          const parsed = parseProjectConfigMeta(readFileSync(full, 'utf8'))
+          if (parsed) configs.push(parsed)
+        } catch {
+          // Ignore unreadable config doc.
+        }
+      }
+    }
+  }
+  walk(projectsDir, 0)
+  return configs
+}
+
+function normLexicalPath(p) {
+  const clean = String(p ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  return process.platform === 'darwin' || process.platform === 'win32' ? clean.toLowerCase() : clean
+}
+
+function isLexicalPathWithin(target, root) {
+  const t = normLexicalPath(target)
+  const r = normLexicalPath(root)
+  if (!t || !r) return false
+  return t === r || t.startsWith(`${r}/`)
+}
+
+/**
+ * Fallback project write-policy resolver scanning `vault/projects/<...>/config.md`.
+ * Returns the deepest matching project `{ rootPath, codeWritePolicy, deviceId }` containing `targetPath`
+ * (matching canonical path first, plus lexical normalized path for remote device targets), or `null`.
+ */
+export function resolveVaultProjectWritePolicy(vaultRoot, targetPath, opts = {}) {
+  if (!vaultRoot || typeof targetPath !== 'string' || targetPath.trim() === '') return null
+  const configs = collectVaultProjectConfigs(vaultRoot)
+  if (configs.length === 0) return null
+  const filterDevice = typeof opts?.deviceId === 'string' && opts.deviceId.trim() !== '' ? opts.deviceId.trim() : null
+  const targetCanonical = canonicalPath(targetPath)
+  let best = null
+  let bestDepth = -1
+  for (const cfg of configs) {
+    if (filterDevice && cfg.deviceId && cfg.deviceId !== filterDevice) continue
+    const cfgCanonical = canonicalPath(cfg.rootPath)
+    const matched = isPathWithin(targetCanonical, cfgCanonical) || isLexicalPathWithin(targetPath, cfg.rootPath)
+    if (!matched) continue
+    const depth = Math.max(cfgCanonical.length, normLexicalPath(cfg.rootPath).length)
+    if (depth > bestDepth) {
+      bestDepth = depth
+      best = cfg
+    }
+  }
+  return best
+}
+
+function checkRemoteDeviceFsWritePolicy({ callArgs, vault, resolveProjectWritePolicy, roleLabel }) {
+  const remoteTool = typeof callArgs?.tool === 'string' ? callArgs.tool.trim().toLowerCase() : ''
+  if (!REMOTE_FS_WRITE_TOOLS.has(remoteTool)) return { ok: true }
+  const remoteTarget = String(callArgs?.args?.path ?? callArgs?.params?.path ?? callArgs?.path ?? '').trim()
+  if (!remoteTarget) return { ok: true }
+  const deviceId = typeof callArgs?.device === 'string' ? callArgs.device.trim() : (typeof callArgs?.device_id === 'string' ? callArgs.device_id.trim() : undefined)
+  const projMatch = typeof resolveProjectWritePolicy === 'function'
+    ? resolveProjectWritePolicy(remoteTarget, { deviceId })
+    : resolveVaultProjectWritePolicy(vault, remoteTarget, { deviceId })
+  if (!projMatch || !projMatch.rootPath) return { ok: true }
+  const policy = normalizeCodeWritePolicy(projMatch.codeWritePolicy)
+  if (policy === 'project_code') return { ok: true, policy }
+  if (policy === 'repo_markdown') {
+    if (isMarkdownFilePath(remoteTarget)) return { ok: true, policy }
+    return {
+      ok: false,
+      policy,
+      reason: `当前项目写权限策略为「含仓库 Markdown 文档」（repo_markdown）：${roleLabel}仅允许通过 device_call 修改项目仓库内的 Markdown（.md）文档，禁止修改非 Markdown 文件（${remoteTarget}）。请通过 agent_send / project_dispatch 派发执行会话完成代码修改。`,
+    }
+  }
+  return {
+    ok: false,
+    policy,
+    reason: `当前项目写权限策略为「仅 Vault 文档」（vault_only）：项目代码目录（${projMatch.rootPath}）对${roleLabel}只读，禁止通过 device_call(${remoteTool}) 直接写入（${remoteTarget}）。请通过 agent_send / project_dispatch 派发执行会话处理，或在项目设置中调整写权限策略。`,
+  }
+}
+
+/**
+ * Enforce path-based 3-tier write policy for manager bots writing outside Vault.
+ * Native write tools are NEVER removed globally so Vault writes always succeed; outside Vault:
+ *  - `project_code` (default open): allows normal host/project filesystem writes (only sensitive host paths
+ *    checked by `checkSensitiveHostPath` and Vault scope rules remain restricted).
+ *  - `repo_markdown` (opt-in): allows `.md`/`.mdx`/`.markdown` files inside `rootPath`; denies code/out-of-root writes.
+ *  - `vault_only` (opt-in): project code directory & non-Vault paths are read-only.
+ */
+export function checkManagerProjectWritePolicy({
+  resolved,
+  rawTarget,
+  rootPath = null,
+  codeWritePolicy = DEFAULT_CODE_WRITE_POLICY,
+  roleLabel = '项目管家',
+} = {}) {
+  const policy = normalizeCodeWritePolicy(codeWritePolicy)
+  if (!resolved) {
+    return { ok: false, policy, reason: `${roleLabel}写入目标路径无效（${String(rawTarget ?? '')}）。` }
+  }
+  if (policy === 'project_code') {
+    return { ok: true, policy }
+  }
+  const canonicalRootPath = typeof rootPath === 'string' && rootPath.trim() !== '' ? canonicalPath(rootPath.trim()) : null
+  if (policy === 'repo_markdown') {
+    if (!canonicalRootPath) {
+      return {
+        ok: false,
+        policy,
+        reason: `当前项目写权限策略为「含仓库 Markdown 文档」（repo_markdown）：${roleLabel}未绑定本地代码目录，禁止写入非 Vault 路径（${rawTarget}）。`,
+      }
+    }
+    if (!isPathWithin(resolved.canonical, canonicalRootPath)) {
+      return {
+        ok: false,
+        policy,
+        reason: `当前项目写权限策略为「含仓库 Markdown 文档」（repo_markdown）：${roleLabel}仅允许写入 Vault 文档树与绑定项目目录（${rootPath}）内的 Markdown 文件，禁止写入越界路径（${rawTarget}）。`,
+      }
+    }
+    if (isMarkdownFilePath(resolved.canonical)) {
+      return { ok: true, policy }
+    }
+    return {
+      ok: false,
+      policy,
+      reason: `当前项目写权限策略为「含仓库 Markdown 文档」（repo_markdown）：${roleLabel}仅可直接修改 Vault 文档与项目仓库内的 Markdown（.md）文档，禁止直接改动代码文件（${rawTarget}）。请通过 agent_send 派发执行会话完成代码修改，或在项目设置中调整写权限策略。`,
+    }
+  }
+  return {
+    ok: false,
+    policy,
+    reason: canonicalRootPath
+      ? `当前项目写权限策略为「仅 Vault 文档」（vault_only）：项目代码目录（${rootPath}）及非 Vault 路径对${roleLabel}只读，禁止直接写入（${rawTarget}）。请通过 agent_send 派发执行会话处理仓库修改，或在项目设置中切换为「含仓库 Markdown 文档」或「允许直接改项目代码」。`
+      : `当前项目写权限策略为「仅 Vault 文档」（vault_only）：${roleLabel}仅允许写入绑定项目文档树与自身档案目录，禁止写入非 Vault 路径（${rawTarget}）。`,
+  }
+}
 
 /** Native DSH read/search tools. */
 export const NATIVE_READ_TOOLS = new Set([
@@ -48,7 +308,7 @@ export const NATIVE_FILE_TOOLS = new Set([
   ...NATIVE_WRITE_TOOLS,
 ])
 
-/** Native DSH shell, web, and skill tools permitted for Chief & Custom Subordinate Bots (excludes schedule_*, *_mcp_resource*, plugin_manager, todo_write). */
+/** Native DSH shell, web, and skill tools permitted for Chief, Project Bots & Custom Subordinate Bots (excludes schedule_*, *_mcp_resource*, plugin_manager, todo_write). */
 export const NATIVE_EXEC_WEB_TOOLS = new Set([
   'bash',
   'pwsh',
@@ -406,6 +666,7 @@ export function isUserMcpToolName(name) {
 
 export function isChiefToolAllowed(name, opts = {}) {
   if (typeof name !== 'string' || name === '') return false
+  if (isAdaptivelyExcludedMcpTool(name, opts)) return false
   if (CHIEF_NATIVE_TOOLS.has(name)) return true
   if (DS_BOT_COLLAB_TOOLS.has(name)) return true
   const browserCfg = opts.browserPlugin !== undefined
@@ -421,6 +682,7 @@ export function isChiefToolAllowed(name, opts = {}) {
 
 export function isSubordinateBotToolAllowed(name, opts = {}) {
   if (typeof name !== 'string' || name === '') return false
+  if (isAdaptivelyExcludedMcpTool(name, opts)) return false
   if (CHIEF_NATIVE_TOOLS.has(name)) return true
   if (DS_BOT_COLLAB_TOOLS.has(name)) return true
   if (opts.allowBrowser === true) {
@@ -742,7 +1004,7 @@ export function syncContractSection(agent, contractText, label = 'anywhere: plat
 
 const chiefStates = new WeakMap()
 
-export function enforceChiefPolicy({ agent, rootTools, vault = null, contractText, isUserMcpTool, browserPlugin, isBuiltinWorkerTarget, isManagedProjectBotTarget, now = Date.now } = {}) {
+export function enforceChiefPolicy({ agent, rootTools, vault = null, contractText, isUserMcpTool, browserPlugin, nativeCapabilities, excludedMcpTools, omittedAdaptiveTools, isBuiltinWorkerTarget, isManagedProjectBotTarget, resolveProjectWritePolicy, now = Date.now } = {}) {
   if (!agent || !agent.ctx) {
     return { alreadyApplied: false, updated: false, allowedGlobal: [], deniedGlobal: [], guarded: false, promptOverridden: false, promptFiltered: false }
   }
@@ -751,14 +1013,27 @@ export function enforceChiefPolicy({ agent, rootTools, vault = null, contractTex
   if (existing) {
     const nextUserMcp = typeof isUserMcpTool === 'function' ? isUserMcpTool : existing.isUserMcpTool
     const nextBrowser = browserPlugin !== undefined ? browserPlugin : existing.browserPlugin
+    const nextNativeCaps = nativeCapabilities !== undefined ? nativeCapabilities : existing.nativeCapabilities
+    const nextExcludedMcp = excludedMcpTools !== undefined ? excludedMcpTools : existing.excludedMcpTools
+    const nextOmittedAdaptive = omittedAdaptiveTools !== undefined ? omittedAdaptiveTools : existing.omittedAdaptiveTools
     const nextWorkerTarget = typeof isBuiltinWorkerTarget === 'function' ? isBuiltinWorkerTarget : existing.isBuiltinWorkerTarget
     const nextProjectBotTarget = typeof isManagedProjectBotTarget === 'function' ? isManagedProjectBotTarget : existing.isManagedProjectBotTarget
-    const mcpChanged = nextUserMcp !== existing.isUserMcpTool || nextBrowser !== existing.browserPlugin
+    const nextResolveProjectPolicy = typeof resolveProjectWritePolicy === 'function' ? resolveProjectWritePolicy : existing.resolveProjectWritePolicy
+    const mcpChanged =
+      nextUserMcp !== existing.isUserMcpTool ||
+      nextBrowser !== existing.browserPlugin ||
+      nextNativeCaps !== existing.nativeCapabilities ||
+      nextExcludedMcp !== existing.excludedMcpTools ||
+      nextOmittedAdaptive !== existing.omittedAdaptiveTools
     if (normalizedVault) existing.vault = normalizedVault
     existing.isUserMcpTool = nextUserMcp
     existing.browserPlugin = nextBrowser
+    existing.nativeCapabilities = nextNativeCaps
+    existing.excludedMcpTools = nextExcludedMcp
+    existing.omittedAdaptiveTools = nextOmittedAdaptive
     existing.isBuiltinWorkerTarget = nextWorkerTarget
     existing.isManagedProjectBotTarget = nextProjectBotTarget
+    existing.resolveProjectWritePolicy = nextResolveProjectPolicy
     if (typeof now === 'function') existing.now = now
     registerSessionLlmToolFilter(agent, existing.checkToolAllowed, 'anywhere: chief llm tool filter')
     if (mcpChanged && typeof existing.reapplyRestriction === 'function') existing.reapplyRestriction()
@@ -770,15 +1045,25 @@ export function enforceChiefPolicy({ agent, rootTools, vault = null, contractTex
     vault: normalizedVault,
     isUserMcpTool: typeof isUserMcpTool === 'function' ? isUserMcpTool : undefined,
     browserPlugin,
+    nativeCapabilities,
+    excludedMcpTools,
+    omittedAdaptiveTools,
     isBuiltinWorkerTarget: typeof isBuiltinWorkerTarget === 'function' ? isBuiltinWorkerTarget : undefined,
     isManagedProjectBotTarget: typeof isManagedProjectBotTarget === 'function' ? isManagedProjectBotTarget : undefined,
+    resolveProjectWritePolicy: typeof resolveProjectWritePolicy === 'function' ? resolveProjectWritePolicy : undefined,
     now: typeof now === 'function' ? now : Date.now,
     lastHumanUserAt: 0,
     messageBotSends: new Map(),
     reapplyRestriction: undefined,
     checkToolAllowed: null,
   }
-  state.checkToolAllowed = (name) => isChiefToolAllowed(name, { isUserMcpTool: state.isUserMcpTool, browserPlugin: state.browserPlugin })
+  state.checkToolAllowed = (name) => isChiefToolAllowed(name, {
+    isUserMcpTool: state.isUserMcpTool,
+    browserPlugin: state.browserPlugin,
+    nativeCapabilities: state.nativeCapabilities,
+    excludedMcpTools: state.excludedMcpTools,
+    omittedAdaptiveTools: state.omittedAdaptiveTools,
+  })
   chiefStates.set(agent, state)
 
   registerSessionLlmToolFilter(agent, state.checkToolAllowed, 'anywhere: chief llm tool filter')
@@ -811,14 +1096,38 @@ export function enforceChiefPolicy({ agent, rootTools, vault = null, contractTex
           const resolved = resolveCandidatePath(t, baseDir)
           const hostCheck = checkSensitiveHostPath(resolved, { mode, vaultRoot: state.vault })
           if (!hostCheck.ok) return { kind: 'deny', reason: hostCheck.reason }
-          if (mode === 'write' && state.vault) {
-            const relPosix = vaultRelativePosix(resolved, state.vault)
+          if (mode === 'write') {
+            const relPosix = state.vault ? vaultRelativePosix(resolved, state.vault) : null
             if (relPosix !== null) {
               const scope = validateBotVaultWriteScope({ relPosix, role: 'chief' })
               if (!scope.ok) return { kind: 'deny', reason: scope.reason }
+            } else {
+              const projMatch = typeof state.resolveProjectWritePolicy === 'function'
+                ? state.resolveProjectWritePolicy(resolved.canonical)
+                : (state.vault ? resolveVaultProjectWritePolicy(state.vault, resolved.canonical) : null)
+              if (projMatch && projMatch.rootPath) {
+                const policyCheck = checkManagerProjectWritePolicy({
+                  resolved,
+                  rawTarget: t,
+                  rootPath: projMatch.rootPath,
+                  codeWritePolicy: projMatch.codeWritePolicy,
+                  roleLabel: '总管',
+                })
+                if (!policyCheck.ok) return { kind: 'deny', reason: policyCheck.reason }
+              }
             }
           }
         }
+      }
+      if (name === 'mcp__anywhere__device_call') {
+        const callArgs = extractToolCallArgs(exec)
+        const remoteCheck = checkRemoteDeviceFsWritePolicy({
+          callArgs,
+          vault: state.vault,
+          resolveProjectWritePolicy: state.resolveProjectWritePolicy,
+          roleLabel: '总管',
+        })
+        if (!remoteCheck.ok) return { kind: 'deny', reason: remoteCheck.reason }
       }
       if (name === 'message_bot') {
         const args = extractToolCallArgs(exec)
@@ -861,6 +1170,9 @@ export function enforceSubordinateBotPolicy({
   allowProjectDispatch = false,
   allowBrowser = false,
   browserPlugin,
+  nativeCapabilities,
+  excludedMcpTools,
+  omittedAdaptiveTools,
   isBuiltinWorkerTarget,
   isManagedProjectBotTarget,
   now = Date.now,
@@ -876,19 +1188,28 @@ export function enforceSubordinateBotPolicy({
     const nextDispatch = Boolean(allowProjectDispatch)
     const nextBrowser = Boolean(allowBrowser)
     const nextPlugin = browserPlugin !== undefined ? browserPlugin : existing.browserPlugin
+    const nextNativeCaps = nativeCapabilities !== undefined ? nativeCapabilities : existing.nativeCapabilities
+    const nextExcludedMcp = excludedMcpTools !== undefined ? excludedMcpTools : existing.excludedMcpTools
+    const nextOmittedAdaptive = omittedAdaptiveTools !== undefined ? omittedAdaptiveTools : existing.omittedAdaptiveTools
     const nextWorkerTarget = typeof isBuiltinWorkerTarget === 'function' ? isBuiltinWorkerTarget : existing.isBuiltinWorkerTarget
     const nextProjectBotTarget = typeof isManagedProjectBotTarget === 'function' ? isManagedProjectBotTarget : existing.isManagedProjectBotTarget
     const changed =
       nextUserMcp !== existing.isUserMcpTool ||
       nextDispatch !== existing.allowProjectDispatch ||
       nextBrowser !== existing.allowBrowser ||
-      nextPlugin !== existing.browserPlugin
+      nextPlugin !== existing.browserPlugin ||
+      nextNativeCaps !== existing.nativeCapabilities ||
+      nextExcludedMcp !== existing.excludedMcpTools ||
+      nextOmittedAdaptive !== existing.omittedAdaptiveTools
     if (normalizedVault) existing.vault = normalizedVault
     if (normalizedBotId) existing.botId = normalizedBotId
     existing.isUserMcpTool = nextUserMcp
     existing.allowProjectDispatch = nextDispatch
     existing.allowBrowser = nextBrowser
     existing.browserPlugin = nextPlugin
+    existing.nativeCapabilities = nextNativeCaps
+    existing.excludedMcpTools = nextExcludedMcp
+    existing.omittedAdaptiveTools = nextOmittedAdaptive
     existing.isBuiltinWorkerTarget = nextWorkerTarget
     existing.isManagedProjectBotTarget = nextProjectBotTarget
     if (typeof now === 'function') existing.now = now
@@ -905,6 +1226,9 @@ export function enforceSubordinateBotPolicy({
     allowProjectDispatch: Boolean(allowProjectDispatch),
     allowBrowser: Boolean(allowBrowser),
     browserPlugin,
+    nativeCapabilities,
+    excludedMcpTools,
+    omittedAdaptiveTools,
     isBuiltinWorkerTarget: typeof isBuiltinWorkerTarget === 'function' ? isBuiltinWorkerTarget : undefined,
     isManagedProjectBotTarget: typeof isManagedProjectBotTarget === 'function' ? isManagedProjectBotTarget : undefined,
     now: typeof now === 'function' ? now : Date.now,
@@ -918,6 +1242,9 @@ export function enforceSubordinateBotPolicy({
     allowProjectDispatch: state.allowProjectDispatch,
     allowBrowser: state.allowBrowser,
     browserPlugin: state.browserPlugin,
+    nativeCapabilities: state.nativeCapabilities,
+    excludedMcpTools: state.excludedMcpTools,
+    omittedAdaptiveTools: state.omittedAdaptiveTools,
   })
   subordinateStates.set(agent, state)
 
@@ -951,8 +1278,8 @@ export function enforceSubordinateBotPolicy({
           const resolved = resolveCandidatePath(t, baseDir)
           const hostCheck = checkSensitiveHostPath(resolved, { mode, vaultRoot: state.vault })
           if (!hostCheck.ok) return { kind: 'deny', reason: hostCheck.reason }
-          if (mode === 'write' && state.vault) {
-            const relPosix = vaultRelativePosix(resolved, state.vault)
+          if (mode === 'write') {
+            const relPosix = state.vault ? vaultRelativePosix(resolved, state.vault) : null
             if (relPosix !== null) {
               const scope = validateBotVaultWriteScope({
                 relPosix,
@@ -960,6 +1287,18 @@ export function enforceSubordinateBotPolicy({
                 botId: state.botId,
               })
               if (!scope.ok) return { kind: 'deny', reason: scope.reason }
+            } else if (state.vault) {
+              const projMatch = resolveVaultProjectWritePolicy(state.vault, resolved.canonical)
+              if (projMatch && projMatch.rootPath) {
+                const policyCheck = checkManagerProjectWritePolicy({
+                  resolved,
+                  rawTarget: t,
+                  rootPath: projMatch.rootPath,
+                  codeWritePolicy: projMatch.codeWritePolicy,
+                  roleLabel: '专项 Bot',
+                })
+                if (!policyCheck.ok) return { kind: 'deny', reason: policyCheck.reason }
+              }
             }
           }
         }

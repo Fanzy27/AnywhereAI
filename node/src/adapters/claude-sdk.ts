@@ -48,7 +48,7 @@ import { CLAUDE_MODES, discoverClaudeFilesystemCommands, mergeClaudeCommands, ty
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
 import type { AdapterSession, AdapterSessionState, AnswerInput, CommandListResult, ExecuteCommandOptions, ExecuteCommandResult, ForkOptions, LaunchSpec, LiveCapabilitySnapshot, LocalAttachment, ModelInfo, OpenOptions, PermissionTier, RemoteSpawnTransport, SubagentListOutcome } from './types.ts'
-import { isAllowedBotMcpTool, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
+import { evaluateBotToolPermission, extractNonMcpNativeTools, resolveBotWorkingDir, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 import { stripLocalAttachments } from '../attachments.ts'
 import { clampChars } from '../link/sanitize.ts'
 import { extractToolCallDescription } from './background-helpers.ts'
@@ -245,6 +245,7 @@ export interface ClaudeSdkSessionDeps {
   claudeRoot?: string
   ownership?: ProviderOwnershipJournal
   queryImpl?: typeof ClaudeSdkModule.query
+  onToolsUpdated?: ((tools: readonly string[]) => void) | undefined
 }
 
 export function claudeConfigDirFor(spec: LaunchSpec, claudeRoot?: string): string {
@@ -847,7 +848,7 @@ export class ClaudeSdkSession implements AdapterSession {
   async start(opts: OpenOptions): Promise<void> {
     this.botRuntime = opts.botRuntime
     this.mode = opts.botRuntime ? 'full' : (opts.mode ?? 'full')
-    this.cwd = opts.botRuntime ? opts.botRuntime.workspaceDir : opts.cwd
+    this.cwd = opts.botRuntime ? resolveBotWorkingDir(opts.botRuntime, opts.cwd) : opts.cwd
     this.effort = opts.effort
     this.planMode = opts.botRuntime ? false : (opts.planMode === true || opts.modeId === 'plan' || this.mode === 'read')
     const bin = findExecutable(this.deps.spec.command)
@@ -862,7 +863,7 @@ export class ClaudeSdkSession implements AdapterSession {
       : cleanEnv(process.env, this.deps.spec.env ?? {})
     const validSdkModes = new Set(['default', 'acceptEdits', 'bypassPermissions', 'dontAsk', 'auto', 'plan'])
     const permMode: ClaudePermissionMode = opts.botRuntime
-      ? 'bypassPermissions'
+      ? 'default'
       : this.planMode
         ? 'plan'
         : opts.modeId && validSdkModes.has(opts.modeId)
@@ -888,7 +889,7 @@ export class ClaudeSdkSession implements AdapterSession {
       const proc = spawnSupervisedProcess({
         command: cmd,
         args,
-        cwd: opts.botRuntime ? opts.botRuntime.workspaceDir : (spawnOpts.cwd ?? opts.cwd),
+        cwd: opts.botRuntime ? this.cwd : (spawnOpts.cwd ?? opts.cwd),
         env: mergedEnv,
         lifetime: 'session',
         closeRequest: 'stdin-end-and-sigterm',
@@ -931,7 +932,7 @@ export class ClaudeSdkSession implements AdapterSession {
       includePartialMessages: true,
       permissionMode: permMode,
       settingSources: opts.botRuntime ? [] : ['user', 'project', 'local'],
-      ...(opts.botRuntime ? { strictMcpConfig: true, mcpServers: botMcpServers, tools: [] } : { skills: 'all' }),
+      ...(opts.botRuntime ? { strictMcpConfig: true, mcpServers: botMcpServers } : { skills: 'all' }),
       // Enables `bypassPermissions` as an available target for live `setPermissionMode()` switches
       // without activating it until `permissionMode` is explicitly `bypassPermissions`.
       allowDangerouslySkipPermissions: true,
@@ -973,12 +974,19 @@ export class ClaudeSdkSession implements AdapterSession {
     }
 
     if (this.botRuntime) {
-      if (isAllowedBotMcpTool(toolName, this.botRuntime.allowedMcpServerNames)) {
+      const decision = evaluateBotToolPermission(toolName, input, {
+        allowedMcpServerNames: this.botRuntime.allowedMcpServerNames,
+        cwd: this.cwd,
+        hostHomeDir: this.botRuntime.hostHomeDir,
+        botHomeDir: this.botRuntime.homeDir,
+        engine: 'claude',
+      })
+      if (decision.allowed) {
         return { behavior: 'allow', updatedInput: input, toolUseID: ctx.toolUseID }
       }
       return {
         behavior: 'deny',
-        message: `Isolated Bot executor blocked non-MCP host tool "${toolName}". Use AnywhereAI MCP tools only.`,
+        message: decision.reason ?? `Bot security boundary blocked tool "${toolName}".`,
         interrupt: false,
         toolUseID: ctx.toolUseID,
       }
@@ -1191,6 +1199,7 @@ export class ClaudeSdkSession implements AdapterSession {
         }
         if (Array.isArray(msg['tools'])) {
           this.initTools = (msg['tools'] as unknown[]).filter((x): x is string => typeof x === 'string')
+          this.deps.onToolsUpdated?.(this.initTools)
         }
         if (Array.isArray(msg['mcp_servers'])) {
           this.initMcpServers = (msg['mcp_servers'] as unknown[])
@@ -1706,13 +1715,19 @@ export class ClaudeSdkSession implements AdapterSession {
         }
       }
     }
+    const probedNativeTools = extractNonMcpNativeTools(this.initTools)
     return {
       liveVerified: true,
       isolated: Boolean(this.botRuntime),
       mountedTools,
       mountedMemoryTools,
+      ...(probedNativeTools.length > 0 ? { probedNativeTools } : {}),
       mcpServerStatuses,
     }
+  }
+
+  probedNativeTools(): string[] {
+    return extractNonMcpNativeTools(this.initTools)
   }
 
   /** Live plan mode toggle without dropping the session or write lease. */

@@ -83,7 +83,7 @@ import type {
   LiveCapabilitySnapshot,
 } from './types.ts'
 import { stripLocalAttachments } from '../attachments.ts'
-import { isAllowedAcpBotMcpTool, probeLiveMcpServerTools, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
+import { evaluateBotToolPermission, extractAcpMcpCallTarget, extractNonMcpNativeTools, probeLiveMcpServerTools, resolveBotWorkingDir, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 
 export function buildAcpPromptBlocks(
   text: string,
@@ -255,6 +255,24 @@ function appendDialectFullAccessMode(
   return out
 }
 
+function collectExplicitPreservedEnv(
+  explicitSpecEnv?: Record<string, string>,
+  launchEnv?: Record<string, string>,
+): Record<string, string> | undefined {
+  const out: Record<string, string> = {}
+  if (explicitSpecEnv) {
+    for (const [k, v] of Object.entries(explicitSpecEnv)) {
+      if (k.toUpperCase() === 'ELECTRON_RUN_AS_NODE') {
+        out[k] = v
+      }
+    }
+  }
+  if (launchEnv) {
+    Object.assign(out, launchEnv)
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
 function mergeProbeArgs(baseArgs: readonly string[], probeArgs: readonly string[]): string[] {
   const overridesAppData = probeArgs.some((a) => a === '--app-data-dir' || a.startsWith('--app-data-dir='))
   if (!overridesAppData) return [...baseArgs, ...probeArgs]
@@ -422,13 +440,22 @@ function serializeAcpRawInput(raw: unknown): string | undefined {
 
 function sanitizeAcpToolStart(u: Record<string, unknown>, fallbackCallId: string) {
   const callId = clampId(u['toolCallId'], fallbackCallId)
-  const raw = u['rawInput']
+  const raw = u['rawInput'] !== undefined ? u['rawInput'] : u['args']
   const input = serializeAcpRawInput(raw)
   const locations = extractAcpLocations(u['locations'])
+  const rawName = typeof u['name'] === 'string' ? u['name'].trim() : ''
   const rawTitle = typeof u['title'] === 'string' ? u['title'].trim() : ''
-  const rawTool = rawTitle || (typeof u['kind'] === 'string' && u['kind'].trim() ? u['kind'].trim() : 'tool')
+  const lazyMcp = rawName ? extractAcpMcpCallTarget(rawName, raw) : undefined
+  const rawTool = lazyMcp
+    ? lazyMcp.tool
+    : (rawTitle || rawName || (typeof u['kind'] === 'string' && u['kind'].trim() ? u['kind'].trim() : 'tool'))
   const rawKind = typeof u['kind'] === 'string' ? toolKind(u['kind']) : undefined
-  const canon = canonicalizeToolStart(rawTool, raw, { hintKind: rawKind }, locations)
+  const canon = canonicalizeToolStart(
+    rawTool,
+    raw,
+    { ...(lazyMcp ? { server: lazyMcp.server } : {}), hintKind: rawKind },
+    locations,
+  )
   const oneLineTool = (canon.toolName || rawTool).replace(/[\r\n]+/g, ' ').trim() || 'tool'
   const tool = oneLineTool.slice(0, 200)
   const title = (rawTitle || canon.title)?.slice(0, 2_000)
@@ -529,6 +556,7 @@ interface SideAskCapture {
  */
 const AGY_ERROR_BANNER_RE = /^⚠\s+((?:[A-Z][A-Z0-9_]+\s*\(code\s+\d{3}\)|HTTP\s+\d{3}|Agent execution terminated due to error|agent executor error|transport error)[^\r\n]*)$/i
 const DEFAULT_ANTIGRAVITY_TRANSIENT_RETRY_DELAYS_MS: readonly number[] = [1_000, 2_500]
+const MAX_ANTIGRAVITY_SANDBOX_RECOVERY_ATTEMPTS = 2
 
 export function detectAntigravityErrorText(turnTailText: string): string | undefined {
   if (!turnTailText) return undefined
@@ -550,6 +578,11 @@ function buildAntigravityContinuationPrompt(errorReason: string, hadTurnActivity
     : `[System retry notice] The previous model call failed immediately due to a transient upstream API error (${cleanReason}). Please proceed with the user's latest request above.`
 }
 
+function buildAntigravitySandboxRecoveryPrompt(deniedTools: string): string {
+  const clean = clampChars(deniedTools.replace(/\s+/g, ' ').trim(), 240)
+  return `[System sandbox notice] Your previous tool call (${clean}) was blocked by AnywhereAI's Bot security boundary (sensitive host credential/config/system paths and unbound personal MCP servers are denied), which halted the step before you could reply. Do NOT retry the blocked call. Continue using your native tools on allowed non-sensitive paths or your authorized \`anywhere\` and \`anywhere-memory\` MCP tools, or reply concisely in text explaining the limitation.`
+}
+
 class AcpSession implements AdapterSession {
   readonly sessionId: string
   readonly emitter: DraftEmitter
@@ -557,6 +590,7 @@ class AcpSession implements AdapterSession {
   cwd: string | undefined
   botRuntime: ResolvedBotRuntime | undefined
   mountedAcpMcpServers: readonly string[] = []
+  readonly observedNativeTools = new Set<string>()
   dead = false
   running = false
   /** Assistant text accumulated since turn start or the last tool call (bounded, used for Antigravity error-turn detection). */
@@ -565,6 +599,10 @@ class AcpSession implements AdapterSession {
   pendingErrorBanner = ''
   /** True once this turn has produced tool calls, reasoning, or non-banner text (guides retry continuation phrasing). */
   turnHadActivity = false
+  /** Tools hard-denied by isolated Bot sandbox during the current `session/prompt` attempt. */
+  botDeniedToolsInAttempt: string[] = []
+  /** True once non-whitespace assistant text arrived after the latest Bot-sandbox tool denial in this attempt. */
+  producedTextSinceBotDenial = false
   /** Suppress replayed `session/update` frames while `session/load` is re-attaching an existing session. */
   suppressReplay = false
   pendingCommandsUpdate = false
@@ -618,6 +656,15 @@ class AcpSession implements AdapterSession {
     this.emitter.emit({ kind: 'text_delta', text: txt })
   }
 
+  recordBotSandboxDenial(toolLabel: string): void {
+    if (!this.running) return
+    const clean = clampChars(toolLabel.replace(/\s+/g, ' ').trim() || 'tool', 160)
+    if (this.botDeniedToolsInAttempt.length < 8) {
+      this.botDeniedToolsInAttempt.push(clean)
+    }
+    this.producedTextSinceBotDenial = false
+  }
+
   cancelIdle(): void {
     if (this.idleTimer !== undefined) {
       clearTimeout(this.idleTimer)
@@ -659,6 +706,8 @@ class AcpSession implements AdapterSession {
     this.turnTailText = ''
     this.pendingErrorBanner = ''
     this.turnHadActivity = false
+    this.botDeniedToolsInAttempt = []
+    this.producedTextSinceBotDenial = false
     const wireAtts = stripLocalAttachments(attachments)
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
     const startedDraft = this.emitter.emit({ kind: 'turn_started' })
@@ -710,9 +759,11 @@ class AcpSession implements AdapterSession {
       return true
     }
 
-    const runAttempt = (promptBlocks: unknown[], retryIdx: number): void => {
+    const runAttempt = (promptBlocks: unknown[], retryIdx: number, sandboxRecoveryIdx = 0): void => {
       this.turnTailText = ''
       this.pendingErrorBanner = ''
+      this.botDeniedToolsInAttempt = []
+      this.producedTextSinceBotDenial = false
       void rpc.request('session/prompt', { sessionId: this.acpId, prompt: promptBlocks }, { timeoutMs: null }).then(
         (r) => {
           if (!this.running || this.turnEpoch !== myEpoch) return
@@ -728,10 +779,40 @@ class AcpSession implements AdapterSession {
             finishFailed(failure, agyErr)
             return
           }
+          // `agy acp` cancels the cascade (`CancelCascadeInvocation`) immediately when any tool confirmation
+          // is denied, yet still resolves `session/prompt` with `stopReason: 'end_turn'` and zero text.
+          // When isolated Bot sandbox blocked a disallowed host/personal tool, give the model a bounded
+          // continuation prompt so it can finish with authorized MCP tools or explain cleanly in text.
+          const deniedInAttempt = this.botDeniedToolsInAttempt.slice()
+          const haltedByBotSandbox =
+            stop !== 'cancelled'
+            && stop !== 'refusal'
+            && this.host.isAntigravity()
+            && this.botRuntime !== undefined
+            && deniedInAttempt.length > 0
+            && !this.producedTextSinceBotDenial
+          if (haltedByBotSandbox) {
+            const deniedSummary = [...new Set(deniedInAttempt)].join(', ')
+            if (sandboxRecoveryIdx < MAX_ANTIGRAVITY_SANDBOX_RECOVERY_ATTEMPTS && !this.dead && !rpc.closed) {
+              this.calls.clear()
+              this.toolCallDescriptions.clear()
+              const contPrompt = buildAntigravitySandboxRecoveryPrompt(deniedSummary)
+              runAttempt([{ type: 'text', text: contPrompt }], retryIdx, sandboxRecoveryIdx + 1)
+              return
+            }
+            this.emitter.emit({
+              kind: 'notice',
+              tone: 'warn',
+              code: 'E_BOT_TOOL_BLOCKED',
+              text: `Bot 安全边界已拦截不允许的工具调用（${deniedSummary}）：仅拦截宿主机敏感凭据/系统配置路径及未授权的个人 MCP 服务；其他正常原生工具与已授权的 anywhere / anywhere-memory MCP 工具均可使用。`,
+            })
+          }
           this.clearRetryTimer()
           this.running = false
           this.calls.clear()
           this.toolCallDescriptions.clear()
+          this.botDeniedToolsInAttempt = []
+          this.producedTextSinceBotDenial = false
           this.flushPendingErrorBanner()
           const endedDraft = this.emitter.emit({
             kind: 'turn_ended',
@@ -904,11 +985,16 @@ class AcpSession implements AdapterSession {
     for (const extra of unauthorized) {
       statuses.push({ name: extra, status: 'unauthorized', error: 'unauthorized MCP server mounted' })
     }
+    const probedNativeTools = extractNonMcpNativeTools([
+      ...this.host.probedNativeTools,
+      ...this.observedNativeTools,
+    ])
     return {
       liveVerified: true,
       isolated: unauthorized.length === 0,
       mountedTools,
       mountedMemoryTools,
+      ...(probedNativeTools.length > 0 ? { probedNativeTools } : {}),
       mcpServerStatuses: statuses,
     }
   }
@@ -1105,6 +1191,7 @@ class AcpHost {
   closeAdvertised = false
   imageAdvertised: boolean | undefined
   mcpHttpAdvertised: boolean | undefined
+  probedNativeTools: string[] = []
   private readonly spec: LaunchSpec
   private readonly opts: AcpAdapterOptions
 
@@ -1123,6 +1210,23 @@ class AcpHost {
   notifyCapabilitiesChanged(): void {
     for (const cb of [...this.capListeners]) {
       try { cb() } catch { /* listener errors must not disrupt ACP lifecycle */ }
+    }
+  }
+
+  recordObservedNativeTool(s: AcpSession, rawName: string | undefined): void {
+    if (!rawName || !rawName.trim()) return
+    const filtered = extractNonMcpNativeTools([rawName])
+    if (filtered.length === 0) return
+    let addedToHost = false
+    for (const tn of filtered) {
+      s.observedNativeTools.add(tn)
+      if (!this.probedNativeTools.includes(tn)) {
+        this.probedNativeTools = [...this.probedNativeTools, tn].slice(0, 256)
+        addedToHost = true
+      }
+    }
+    if (addedToHost) {
+      this.notifyCapabilitiesChanged()
     }
   }
 
@@ -1149,6 +1253,7 @@ class AcpHost {
       this.listAdvertised,
       this.imageAdvertised,
       this.mcpHttpAdvertised,
+      this.probedNativeTools,
       this.serverVersion,
       this.opts.agentSpec?.capabilityOverrides ?? null,
       this.opts.agentSpec?.loginHint ?? null,
@@ -1221,6 +1326,27 @@ class AcpHost {
     this.closeAdvertised = sessionCaps?.['close'] !== undefined && sessionCaps['close'] !== false
     this.imageAdvertised = promptCaps?.['image'] === true
     this.mcpHttpAdvertised = mcpCaps?.['http'] === true
+
+    const metaCaps = isRec(caps?.['_meta']) ? caps!['_meta'] : undefined
+    const rawToolSources = [
+      caps?.['tools'],
+      caps?.['nativeTools'],
+      caps?.['native_tools'],
+      metaCaps?.['tools'],
+      metaCaps?.['nativeTools'],
+      init?.['tools'],
+    ]
+    const rawToolNames: string[] = []
+    for (const src of rawToolSources) {
+      if (!Array.isArray(src)) continue
+      for (const item of src) {
+        if (typeof item === 'string' && item.trim()) rawToolNames.push(item.trim())
+        else if (isRec(item) && typeof item['name'] === 'string' && item['name'].trim()) rawToolNames.push(item['name'].trim())
+      }
+    }
+    if (rawToolNames.length > 0) {
+      this.probedNativeTools = extractNonMcpNativeTools([...this.probedNativeTools, ...rawToolNames])
+    }
 
     if (serverVer) {
       this.applyDetectedVersion(serverVer, { source: 'server', notify: false })
@@ -1342,7 +1468,6 @@ class AcpHost {
           '--app-data-dir',
           botRt.acpAppDataDir ?? `aa-bot-${botRt.botId}`,
           '--include-default-customizations=false',
-          '--sandbox',
           '--disable-telemetry',
         ]
       : [...(launchSpec.args ?? [])]
@@ -1355,7 +1480,9 @@ class AcpHost {
       : this.opts.remote
         ? { ...(launchSpec.env ?? {}) }
         : cleanEnv(process.env, launchSpec.env ?? {})
-    const spawnCwd = botRt ? botRt.workspaceDir : (this.opts.defaultCwd ?? process.cwd())
+    const spawnCwd = botRt
+      ? (this.opts.defaultCwd ?? botRt.workingDir ?? botRt.workspaceDir)
+      : (this.opts.defaultCwd ?? process.cwd())
     let proc: SupervisedProcess
     if (this.opts.remote) {
       const bin = await resolveRemoteAcpBinary(launchSpec.command, this.opts)
@@ -1372,14 +1499,19 @@ class AcpHost {
       if (bin === undefined) throw Object.assign(new Error(`${launchSpec.command}: not found`), { code: 'NOT_FOUND' })
       this.lastLocalBin = bin
       const launch = resolveSpawnLaunch(bin, finalArgs)
+      const preserveEnv = collectExplicitPreservedEnv(botRt ? undefined : launchSpec.env, launch.env)
       proc = spawnSupervisedProcess({
         command: launch.file,
         args: launch.args,
         cwd: spawnCwd,
-        env,
+        env: launch.env ? { ...env, ...launch.env } : env,
         lifetime: 'session',
         closeRequest: 'stdin-end-and-sigterm',
         direct: this.opts.directSpawn ?? false,
+        ...(launch.options?.windowsVerbatimArguments !== undefined
+          ? { windowsVerbatimArguments: launch.options.windowsVerbatimArguments }
+          : {}),
+        ...(preserveEnv ? { preserveEnv } : {}),
       })
     }
     this.proc = proc
@@ -1804,8 +1936,9 @@ class AcpHost {
         if (!bin) return false
         const env = cleanEnv(process.env, this.spec.env ?? {})
         const launch = resolveSpawnLaunch(bin, agentSpec.modelListArgs)
+        const execEnv = launch.env ? { ...env, ...launch.env } : env
         stdout = await new Promise<string>((resolve) => {
-          execFile(launch.file, launch.args, { encoding: 'utf8', timeout: 12_000, env, windowsHide: true, ...(launch.options ?? {}) }, (err, out) => {
+          execFile(launch.file, launch.args, { encoding: 'utf8', timeout: 12_000, env: execEnv, windowsHide: true, ...(launch.options ?? {}) }, (err, out) => {
             resolve(err ? '' : out)
           })
         })
@@ -1884,14 +2017,19 @@ class AcpHost {
         probeCwd = cwd ?? this.opts.defaultCwd ?? tempSessionDir
         env = cleanEnv(process.env, this.spec.env ?? {})
         const launch = resolveSpawnLaunch(bin, mergeProbeArgs(this.spec.args ?? [], agentSpec.probeSessionArgs(tempSessionDir)))
+        const preserveEnv = collectExplicitPreservedEnv(this.spec.env, launch.env)
         proc = spawnSupervisedProcess({
           command: launch.file,
           args: launch.args,
           cwd: probeCwd,
-          env,
+          env: launch.env ? { ...env, ...launch.env } : env,
           lifetime: 'one-shot',
           closeRequest: 'stdin-end-and-sigterm',
           direct: this.opts.directSpawn ?? false,
+          ...(launch.options?.windowsVerbatimArguments !== undefined
+            ? { windowsVerbatimArguments: launch.options.windowsVerbatimArguments }
+            : {}),
+          ...(preserveEnv ? { preserveEnv } : {}),
         })
       }
       const stdout = proc.child.stdout
@@ -2767,6 +2905,7 @@ class AcpHost {
           } else {
             s.flushPendingErrorBanner()
             s.turnHadActivity = true
+            if (txt.trim().length > 0) s.producedTextSinceBotDenial = true
             s.emitter.emit({ kind: 'text_delta', text: txt })
           }
         }
@@ -2786,6 +2925,10 @@ class AcpHost {
         s.turnTailText = ''
         s.turnHadActivity = true
         const tc = sanitizeAcpToolStart(u, `tc-${randomUUID().slice(0, 8)}`)
+        if (!tc.server) {
+          const rawToolName = typeof u['name'] === 'string' && u['name'].trim() ? u['name'].trim() : tc.tool
+          this.recordObservedNativeTool(s, rawToolName)
+        }
         s.calls.add(tc.callId)
         const desc = extractToolCallDescription(u['rawInput'] ?? tc.input)
         if (desc) {
@@ -3046,19 +3189,36 @@ class AcpHost {
       // but never auto-approves question-style interaction permissions (e.g. Antigravity `interaction_*`).
       const isQuestion = Boolean(p && this.opts.dialect?.isQuestionPermission?.(p))
       const call = isRec(p?.['toolCall']) ? p!['toolCall'] : {}
-      // Isolated Bot Executor Enforcement (Batch 1 Gate 3):
-      // NEVER allow host filesystem reads/writes, shell commands, or personal MCP tools.
-      // Auto-approve STRICTLY tools belonging to this Bot's authorized MCP servers (`anywhere`,
-      // `anywhere-memory`, and bound `ext_<slug>` relays); hard-deny every other tool immediately!
+      const permToolName = typeof call['name'] === 'string' && call['name'].trim()
+        ? call['name'].trim()
+        : (typeof call['title'] === 'string' ? call['title'].trim() : '')
+      if (permToolName) {
+        this.recordObservedNativeTool(s, permToolName)
+      }
+      // Native-tool-first Bot security boundary:
+      //  - Strictly allow authorized MCP servers (`anywhere`, `anywhere-memory`, bound `ext_<slug>`) and block unapproved personal MCPs.
+      //  - Allow native executor tools (`read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, `schedule`, etc.)
+      //    on non-sensitive paths, while blocking sensitive host credential/config/rc/system paths.
       if (s.botRuntime) {
-        const toolName = typeof call['name'] === 'string' && call['name'].trim()
-          ? call['name'].trim()
-          : (typeof call['title'] === 'string' ? call['title'].trim() : '')
-        const allowed = !isQuestion && isAllowedAcpBotMcpTool(toolName, s.botRuntime.allowedMcpServerNames)
-        if (allowed) {
+        const toolName = permToolName
+        const callInput = call['rawInput'] !== undefined ? call['rawInput'] : call['args']
+        const decision = !isQuestion
+          ? evaluateBotToolPermission(toolName, callInput, {
+              allowedMcpServerNames: s.botRuntime.allowedMcpServerNames,
+              cwd: s.cwd ?? s.botRuntime.workingDir ?? s.botRuntime.workspaceDir,
+              hostHomeDir: s.botRuntime.hostHomeDir,
+              botHomeDir: s.botRuntime.homeDir,
+              engine: s.botRuntime.executorEngine,
+            })
+          : { allowed: false as const, category: 'sensitive_path_blocked' as const, reason: 'interactive question requires inbox_request' }
+        if (decision.allowed) {
           const allowOpt = options.find((o) => o.kind === 'allow_once') ?? options.find((o) => o.kind === 'allow_always')
           if (allowOpt) return Promise.resolve({ outcome: { outcome: 'selected', optionId: allowOpt.id } })
         }
+        const deniedLabel = typeof call['title'] === 'string' && call['title'].trim()
+          ? call['title'].trim()
+          : (toolName || 'tool')
+        s.recordBotSandboxDenial(deniedLabel)
         const denyOpt = options.find((o) => o.kind === 'deny')
           ?? options.find((o) => o.nativeKind === 'reject_once' || o.nativeKind === 'reject_always')
         return Promise.resolve(denyOpt ? { outcome: { outcome: 'selected', optionId: denyOpt.id } } : { outcome: { outcome: 'cancelled' } })
@@ -3347,6 +3507,13 @@ function parseEpochMs(raw: unknown): number | undefined {
 export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = {}): AgentAdapter {
   const host = new AcpHost(spec, options)
   const botHosts = new Map<string, AcpHost>()
+  const adapterCapListeners = new Set<() => void>()
+  const notifyAdapterCapChanged = (): void => {
+    for (const cb of [...adapterCapListeners]) {
+      try { cb() } catch { /* listener errors must not disrupt ACP lifecycle */ }
+    }
+  }
+  host.onCapabilitiesChanged(notifyAdapterCapChanged)
   const engineId = options.dialectId ?? 'acp'
   const findSessionHost = (sessionId: string): { targetHost: AcpHost; session: AcpSession } | undefined => {
     const main = [...host.sessions].find((x) => x.sessionId === sessionId)
@@ -3419,7 +3586,8 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       host.scheduleIdleReclaim()
     },
     onCapabilitiesChanged(cb: () => void): () => void {
-      return host.onCapabilitiesChanged(cb)
+      adapterCapListeners.add(cb)
+      return () => { adapterCapListeners.delete(cb) }
     },
     metadata() {
       const activeSpec = host.currentAgentSpec()
@@ -3437,6 +3605,23 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       const activeDialect = host.currentDialect()
       const forkSupported = host.isForkAllowed()
       const resumeSupported = host.resumeAdvertised || host.loadAdvertised || activeDialect?.supportsResume === true
+      const specNative = activeSpec?.nativeCapabilities
+      const isAgy = host.isAntigravity()
+      const liveNative = new Set<string>()
+      for (const h of [host, ...botHosts.values()]) {
+        for (const tn of h.probedNativeTools) liveNative.add(tn)
+        for (const s of h.sessions) {
+          for (const tn of s.observedNativeTools) liveNative.add(tn)
+        }
+      }
+      const probedNativeTools = [...liveNative]
+      const lowerProbed = new Set(probedNativeTools.map((t) => t.toLowerCase()))
+      const probedHasBrowser = [...lowerProbed].some((t) => t === 'browser_subagent' || t === 'browser_use' || t.startsWith('browser_') || t.startsWith('playwright_'))
+      const probedHasSchedule = lowerProbed.has('schedule') || lowerProbed.has('cron') || lowerProbed.has('cron_create') || lowerProbed.has('schedule_task')
+      const probedHasReminder = lowerProbed.has('reminder') || lowerProbed.has('create_reminder')
+      const probedHasMonitor = lowerProbed.has('watcher') || lowerProbed.has('monitor') || lowerProbed.has('create_watcher')
+      const probedHasWeb = lowerProbed.has('search_web') || lowerProbed.has('web_search') || lowerProbed.has('web_fetch') || lowerProbed.has('read_url_content')
+
       const base: AgentCapabilities = {
         fork: forkSupported ? 'native' : 'none',
         ask: forkSupported ? ['fork'] : [],
@@ -3457,10 +3642,18 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         approvalEnforcement: true,
         commands: true,
         planMode: true,
-        ...(host.mcpHttpAdvertised === true || host.isAntigravity() ? { mcpServers: true } : {}),
+        ...(host.mcpHttpAdvertised === true || isAgy ? { mcpServers: true } : {}),
         ...(Boolean(activeDialect?.compactCommand) || host.cachedCommands.some((c) => c.name === 'compact' || c.modeAction === 'compact') ? { compact: true } : {}),
         ...(host.imageAdvertised !== undefined ? { imagePrompts: host.imageAdvertised } : {}),
         ...(options.dialectId ? { dialect: options.dialectId } : {}),
+        nativeFs: specNative?.nativeFs ?? true,
+        nativeExec: specNative?.nativeExec ?? true,
+        nativeWeb: specNative?.nativeWeb ?? (isAgy || probedHasWeb),
+        nativeBrowser: (specNative?.nativeBrowser ?? false) || probedHasBrowser,
+        nativeSchedule: (specNative?.nativeSchedule ?? isAgy) || probedHasSchedule,
+        nativeReminder: (specNative?.nativeReminder ?? false) || probedHasReminder,
+        nativeMonitor: (specNative?.nativeMonitor ?? isAgy) || probedHasMonitor,
+        ...(probedNativeTools.length > 0 ? { probedNativeTools } : {}),
       }
       return mergeAgentCapabilities(base, activeSpec?.capabilityOverrides)
     },
@@ -3680,6 +3873,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       }
     },
     async open(opts: OpenOptions): Promise<AdapterSession> {
+      const effectiveCwd = opts.botRuntime ? resolveBotWorkingDir(opts.botRuntime, opts.cwd) : opts.cwd
       let activeHost = host
       if (opts.botRuntime) {
         const rt = opts.botRuntime
@@ -3695,14 +3889,14 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
           }
           bh = new AcpHost(spec, {
             ...options,
-            defaultCwd: rt.workspaceDir,
+            defaultCwd: effectiveCwd,
             isolatedBotRuntime: rt,
           })
+          bh.onCapabilitiesChanged(notifyAdapterCapChanged)
           botHosts.set(hostKey, bh)
         }
         activeHost = bh
       }
-      const effectiveCwd = opts.botRuntime ? opts.botRuntime.workspaceDir : opts.cwd
       const acpMcpServers: Array<{ type: 'http'; name: string; url: string; headers: Array<{ name: string; value: string }> }> = opts.botRuntime
         ? [
             {
@@ -3731,7 +3925,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         const s = new AcpSession(opts.sessionId, activeHost, activeHost.currentProc())
         s.botRuntime = opts.botRuntime
         s.cwd = effectiveCwd
-        s.mode = opts.botRuntime ? 'read' : (opts.mode ?? 'full')
+        s.mode = opts.botRuntime ? 'write' : (opts.mode ?? 'full')
         let reply: Record<string, unknown> | undefined
         let loadedExisting = false
         let resumeErr: string | undefined
@@ -3881,9 +4075,9 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         activeHost.sessions.add(s)
 
         if (opts.botRuntime) {
-          // Isolated Bot executor strictly pins to conservative permission mode (`read` -> e.g. Antigravity `default`)
-          // so every built-in host tool calls `session/request_permission` and is hard-denied!
-          await activeHost.applyPermissionMode(s, 'read')
+          // Use an execution-capable permission mode (`write`, never locking dialects like Cursor/Gemini/CodeBuddy
+          // into read-only `plan` mode) while keeping `session/request_permission` enforcement active.
+          await activeHost.applyPermissionMode(s, 'write')
         } else {
           // Apply requested modeId / planMode, else dialect permission mode (unless resume/load already populated modeId).
           // For dialects with a platform-synthesized fullAccessMode (e.g. Antigravity `turbo` over wire `auto`), the CLI
@@ -3958,11 +4152,16 @@ export function createDialectAcpAdapter(
     profiles?: readonly AgentProfileConfig[]
     remote?: RemoteSpawnTransport
     defaultCwd?: string
+    extraSearchDirs?: readonly string[]
   } = {},
 ): AgentAdapter {
   const spec = getAcpAgentSpec(agentId, overrides.customSpecs, overrides.profiles)
   if (!spec) throw new Error(`Unknown ACP agent dialect: ${agentId}`)
   const mergedEnv = { ...(spec.env ?? {}), ...(overrides.env ?? {}) }
+  const effectiveHome = mergedEnv['HOME']?.trim() || undefined
+  const localExtraDirs = overrides.remote
+    ? []
+    : [...(overrides.extraSearchDirs ?? []), ...extraSearchDirsForAcp(spec, effectiveHome)]
   return createAcpAdapter(
     {
       command: overrides.command ?? spec.command,
@@ -3983,7 +4182,7 @@ export function createDialectAcpAdapter(
       ...(overrides.mode ? { launchMode: overrides.mode } : {}),
       ...(overrides.env ? { launchEnvOverrides: overrides.env } : {}),
       ...(overrides.command ? { launchCommandOverride: overrides.command } : {}),
-      extraSearchDirs: overrides.remote ? [] : extraSearchDirsForAcp(spec),
+      extraSearchDirs: localExtraDirs,
     },
   )
 }

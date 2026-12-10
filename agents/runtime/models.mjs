@@ -60,19 +60,63 @@ export function modelListCandidates(baseUrl, protocol) {
   return out
 }
 
-function extractInputModalities(entry) {
+const FORBIDDEN_CAPABILITY_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+/** Normalize a raw modality list into canonical `['text']` or `['text', 'image']` (always keeping `'text'` when `'image'` is present). */
+export function normalizeModalitiesList(raw) {
+  if (!Array.isArray(raw)) return undefined
+  let hasText = false
+  let hasImage = false
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const v = item.trim().toLowerCase()
+    if (v === 'text') hasText = true
+    else if (v === 'image') hasImage = true
+  }
+  if (!hasText && !hasImage) return undefined
+  return hasImage ? ['text', 'image'] : ['text']
+}
+
+export function extractInputModalities(entry) {
+  if (!entry || typeof entry !== 'object') return undefined
   const candidates = [
     entry.input_modalities,
     entry.inputModalities,
     entry.architecture?.input_modalities,
+    entry.architecture?.inputModalities,
+    entry.capabilities?.input_modalities,
+    entry.capabilities?.inputModalities,
+    entry.capabilities?.modalities,
     entry.modalities,
+    entry.model_info?.input_modalities,
   ]
   for (const raw of candidates) {
-    if (!Array.isArray(raw)) continue
-    const filtered = [...new Set(raw.filter((m) => m === 'text' || m === 'image'))]
-    if (filtered.length > 0) return filtered
+    const normalized = normalizeModalitiesList(raw)
+    if (normalized) return normalized
   }
-  if (entry.capabilities?.vision === true || entry.vision === true) {
+  // OpenRouter-style `architecture.modality: "text+image->text"`
+  if (typeof entry.architecture?.modality === 'string' && entry.architecture.modality.trim() !== '') {
+    const inputSide = entry.architecture.modality.split('->')[0] ?? ''
+    const tokens = inputSide.split(/[+,\s/]+/).map((s) => s.trim().toLowerCase()).filter(Boolean)
+    const normalized = normalizeModalitiesList(tokens)
+    if (normalized) return normalized
+  }
+  if (
+    entry.capabilities?.vision === true
+    || entry.capabilities?.image === true
+    || entry.capabilities?.images === true
+    || entry.capabilities?.image_input === true
+    || entry.capabilities?.multimodal === true
+    || entry.vision === true
+    || entry.supports_vision === true
+    || entry.supportsVision === true
+    || entry.supports_image_input === true
+    || entry.supportsImageInput === true
+    || entry.supports_images === true
+    || entry.multimodal === true
+    || entry.model_info?.supports_vision === true
+    || entry.model_info?.supports_image_input === true
+  ) {
     return ['text', 'image']
   }
   return undefined
@@ -138,26 +182,78 @@ export function configuredEfforts(env = process.env) {
 }
 
 /**
- * Optional input modalities declared for the configured model (`AA_MODEL_INPUT_MODALITIES=text,image` or `text`)
- * when a custom gateway omits modality metadata from `/models`.
+ * Optional input modalities declared for the primary configured model (`AA_MODEL_INPUT_MODALITIES=text,image` or `text`)
+ * when a custom gateway omits or misreports modality metadata in `/models`.
  */
 export function configuredInputModalities(env = process.env) {
-  const raw = String(env.AA_MODEL_INPUT_MODALITIES || '').split(',').map((s) => s.trim().toLowerCase()).filter((m) => m === 'text' || m === 'image')
-  if (raw.length === 0) return undefined
-  return [...new Set(raw)]
+  const raw = String(env.AA_MODEL_INPUT_MODALITIES || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+  return normalizeModalitiesList(raw)
+}
+
+/**
+ * Per-model input modality overrides declared via `AA_MODEL_CAPABILITIES` JSON map:
+ * `{ "<modelId>": { "input": ["text", "image"] } }` or `{ "<modelId>": ["text", "image"] }`.
+ * Explicit user declarations take priority over gateway `/models` metadata.
+ */
+export function configuredModelCapabilities(env = process.env) {
+  const raw = env?.AA_MODEL_CAPABILITIES
+  if (typeof raw !== 'string' || raw.trim() === '') return undefined
+  let parsed
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return undefined
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  const out = {}
+  let count = 0
+  for (const [rawKey, rawVal] of Object.entries(parsed)) {
+    if (count >= MAX_CATALOG_MODELS) break
+    const key = rawKey.trim()
+    if (!key || key.length > 200 || FORBIDDEN_CAPABILITY_KEYS.has(key)) continue
+    let input
+    if (Array.isArray(rawVal)) {
+      input = normalizeModalitiesList(rawVal)
+    } else if (rawVal && typeof rawVal === 'object') {
+      input = normalizeModalitiesList(rawVal.input ?? rawVal.inputModalities)
+    }
+    if (!input) continue
+    out[key] = { input }
+    count += 1
+  }
+  return count > 0 ? out : undefined
+}
+
+/**
+ * Apply explicit per-model (`AA_MODEL_CAPABILITIES`) and primary-model (`AA_MODEL_INPUT_MODALITIES`)
+ * input modality declarations onto a model list. Explicit user declarations take highest precedence
+ * over gateway `/models` metadata.
+ */
+export function applyConfiguredModelCapabilities(models, env = process.env) {
+  if (!Array.isArray(models) || models.length === 0) return models
+  const id = env?.AA_MODEL_ID || env?.AA_CHIEF_MODEL
+  const perModel = configuredModelCapabilities(env)
+  const primaryInput = configuredInputModalities(env)
+  if (!perModel && !primaryInput) return models
+  return models.map((m) => {
+    if (!m || typeof m !== 'object') return m
+    const modelId = String(m.id ?? '')
+    const explicitInput = perModel?.[modelId]?.input ?? (id && modelId === id ? primaryInput : undefined)
+    if (!explicitInput) return m
+    return { ...m, input: [...explicitInput] }
+  })
 }
 
 function withConfiguredEfforts(models, env) {
   const id = env.AA_MODEL_ID || env.AA_CHIEF_MODEL
   const extra = configuredEfforts(env)
-  const extraInput = configuredInputModalities(env)
-  if (!id || (!extra && !extraInput)) return models
-  return models.map((m) => {
+  const withCaps = applyConfiguredModelCapabilities(models, env)
+  if (!id || !extra) return withCaps
+  return withCaps.map((m) => {
     if (m.id !== id) return m
     return {
       ...m,
       ...(extra && !(Array.isArray(m.efforts) && m.efforts.length) ? extra : {}),
-      ...(extraInput && !(Array.isArray(m.input) && m.input.length) ? { input: extraInput } : {}),
     }
   })
 }
@@ -331,7 +427,7 @@ export async function discoverProviderModels(env = process.env, fetchImpl = glob
   const protocol = env.AA_MODEL_PROTOCOL
   const configured = env.AA_MODEL_ID || env.AA_CHIEF_MODEL
   const selected = configuredModelList(env)
-  const cacheKey = `${baseUrl}\u0000${protocol ?? ''}\u0000${configured ?? ''}\u0000${selected?.join(',') ?? ''}`
+  const cacheKey = `${baseUrl}\u0000${protocol ?? ''}\u0000${configured ?? ''}\u0000${selected?.join(',') ?? ''}\u0000${env.AA_MODEL_CAPABILITIES ?? ''}\u0000${env.AA_MODEL_INPUT_MODALITIES ?? ''}\u0000${env.AA_MODEL_EFFORTS ?? ''}\u0000${env.AA_MODEL_EFFORT ?? ''}`
   const hit = cache.get(cacheKey)
   if (hit !== undefined && Date.now() - hit.at < CACHE_TTL_MS) return hit.value
   const isAnthropic = protocol === 'anthropic-messages'
@@ -362,7 +458,12 @@ export async function discoverProviderModels(env = process.env, fetchImpl = glob
       let body
       try { body = await res.json() } catch { break }
       const rows = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : Array.isArray(body) ? body : undefined
-      if (!rows) break
+      if (!rows) {
+        const rawCode = body?.code ?? body?.status ?? body?.error?.code ?? body?.error?.status
+        const codeNum = typeof rawCode === 'number' ? rawCode : (typeof rawCode === 'string' ? Number(rawCode.trim()) : NaN)
+        if (codeNum === 401 || codeNum === 403) continue
+        break
+      }
       const seenIds = new Set()
       const collected = []
       const collectRows = (list) => {

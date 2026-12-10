@@ -592,3 +592,192 @@ test('llm/stream passes nested browser_task driver tools through for authorized 
   const scriptNested = await chiefScript.rootCtx.get('llm')!.stream({ sessionId: 'sess-chief-script', tools: driverTools })
   assert.deepEqual(scriptNested.streamed, ['browser_handoff', 'browser_resume'])
 })
+
+test('enforceChiefPolicy enforces path-based 3-tier write policy on managed project roots while keeping Vault writable', async () => {
+  const { mkdtempSync, mkdirSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const root = mkdtempSync(join(tmpdir(), 'aa-chief-3tier-'))
+  const vault = join(root, 'vault')
+  const repoVaultOnly = join(root, 'repo-vonly')
+  const repoMd = join(root, 'repo-md')
+  const repoCode = join(root, 'repo-code')
+  mkdirSync(join(vault, 'knowledge'), { recursive: true })
+  mkdirSync(join(repoVaultOnly, 'src'), { recursive: true })
+  mkdirSync(join(repoMd, 'src'), { recursive: true })
+  mkdirSync(join(repoCode, 'src'), { recursive: true })
+
+  try {
+    let preExec: any
+    const agent = {
+      id: 'chief',
+      session: { id: 'ses_chief_3t', cwd: vault },
+      ctx: {
+        get: () => ({ definitions: () => [{ name: 'read' }, { name: 'write' }, { name: 'edit' }], restrict: () => () => {} }),
+        on: (ev: string, fn: any) => { if (ev === 'tools/pre-execute') preExec = fn; return () => {} },
+        effect: (fn: () => void) => { fn() },
+        systemPrompt: { section: () => () => {} },
+      },
+    }
+    enforceChiefPolicy({
+      agent,
+      vault,
+      contractText: 'chief',
+      resolveProjectWritePolicy: (canonicalTarget: string) => {
+        if (canonicalTarget.includes('repo-vonly')) return { rootPath: repoVaultOnly, codeWritePolicy: 'vault_only' }
+        if (canonicalTarget.includes('repo-md')) return { rootPath: repoMd, codeWritePolicy: 'repo_markdown' }
+        if (canonicalTarget.includes('repo-code')) return { rootPath: repoCode, codeWritePolicy: 'project_code' }
+        return null
+      },
+    })
+    const nextAllow = async () => ({ kind: 'allow' })
+    // Vault always writable
+    assert.deepEqual(await preExec({ name: 'write', input: { path: join(vault, 'knowledge/doc.md') } }, nextAllow), { kind: 'allow' })
+    // vault_only denies both .md and .ts
+    assert.equal((await preExec({ name: 'write', input: { path: join(repoVaultOnly, 'README.md') } }, nextAllow)).kind, 'deny')
+    assert.equal((await preExec({ name: 'write', input: { path: join(repoVaultOnly, 'src/a.ts') } }, nextAllow)).kind, 'deny')
+    // repo_markdown allows .md, denies .ts
+    assert.deepEqual(await preExec({ name: 'write', input: { path: join(repoMd, 'README.md') } }, nextAllow), { kind: 'allow' })
+    assert.equal((await preExec({ name: 'write', input: { path: join(repoMd, 'src/a.ts') } }, nextAllow)).kind, 'deny')
+    // project_code allows both .md and .ts
+    assert.deepEqual(await preExec({ name: 'write', input: { path: join(repoCode, 'src/a.ts') } }, nextAllow), { kind: 'allow' })
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('enforceChiefPolicy falls back to vault projects/**/config.md for 3-tier write policy (deepest root_path + device_call fs.write) without an explicit callback', async () => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const root = mkdtempSync(join(tmpdir(), 'aa-chief-vault-fallback-'))
+  const vault = join(root, 'vault')
+  const repoDefault = join(root, 'repo-default')
+  const repoParent = join(root, 'repo-parent')
+  const repoSub = join(repoParent, 'packages', 'sub')
+  const repoMd = join(root, 'repo-md')
+  mkdirSync(join(vault, 'projects', 'alpha'), { recursive: true })
+  mkdirSync(join(vault, 'projects', 'parent', 'sub'), { recursive: true })
+  mkdirSync(join(vault, 'projects', 'docs-only'), { recursive: true })
+  mkdirSync(join(vault, 'knowledge'), { recursive: true })
+  mkdirSync(join(repoDefault, 'src'), { recursive: true })
+  mkdirSync(join(repoSub, 'src'), { recursive: true })
+  mkdirSync(join(repoMd, 'docs'), { recursive: true })
+  mkdirSync(join(repoMd, 'src'), { recursive: true })
+
+  // 1) Project without explicit code_write_policy -> defaults to project_code (open)
+  writeFileSync(
+    join(vault, 'projects', 'alpha', 'config.md'),
+    `---\ntype: project-config\ncreated: 2026-12-10\nroot_path: ${JSON.stringify(repoDefault)}\ndevice_id: dev_remote\n---\n# Alpha\n`,
+  )
+  // 2) Parent project opt-in vault_only, nested sub-project overrides with project_code (deepest root_path wins)
+  writeFileSync(
+    join(vault, 'projects', 'parent', 'config.md'),
+    `---\ntype: project-config\ncreated: 2026-12-10\nroot_path: ${JSON.stringify(repoParent)}\ncode_write_policy: vault_only\ndevice_id: dev_remote\n---\n# Parent\n`,
+  )
+  writeFileSync(
+    join(vault, 'projects', 'parent', 'sub', 'config.md'),
+    `---\ntype: project-config\ncreated: 2026-12-10\nroot_path: ${JSON.stringify(repoSub)}\ncode_write_policy: project_code\n---\n# Sub\n`,
+  )
+  // 3) repo_markdown project
+  writeFileSync(
+    join(vault, 'projects', 'docs-only', 'config.md'),
+    `---\ntype: project-config\ncreated: 2026-12-10\nroot_path: ${JSON.stringify(repoMd)}\ncode_write_policy: repo_markdown\n---\n# DocsOnly\n`,
+  )
+
+  try {
+    let preExec: any
+    const agent = {
+      id: 'chief',
+      session: { id: 'ses_chief_fb', cwd: vault },
+      ctx: {
+        get: () => ({ definitions: () => [{ name: 'read' }, { name: 'write' }, { name: 'edit' }], restrict: () => () => {} }),
+        on: (ev: string, fn: any) => { if (ev === 'tools/pre-execute') preExec = fn; return () => {} },
+        effect: (fn: () => void) => { fn() },
+        systemPrompt: { section: () => () => {} },
+      },
+    }
+    // No resolveProjectWritePolicy passed (matches production agents/runtime/host.mjs:413)
+    enforceChiefPolicy({ agent, vault, contractText: 'chief' })
+    const nextAllow = async () => ({ kind: 'allow' })
+
+    // Vault writes ALWAYS allowed
+    assert.deepEqual(await preExec({ name: 'write', input: { path: join(vault, 'knowledge/note.md') } }, nextAllow), { kind: 'allow' })
+
+    // Default open project (omitted code_write_policy -> project_code) allows native writes & remote device_call fs.write
+    assert.deepEqual(await preExec({ name: 'read', input: { path: join(repoDefault, 'src/a.ts') } }, nextAllow), { kind: 'allow' })
+    assert.deepEqual(await preExec({ name: 'write', input: { path: join(repoDefault, 'src/a.ts') } }, nextAllow), { kind: 'allow' })
+    assert.deepEqual(
+      await preExec({ name: 'mcp__anywhere__device_call', input: { device: 'dev_remote', tool: 'fs.write', args: { path: join(repoDefault, 'src/a.ts') } } }, nextAllow),
+      { kind: 'allow' },
+    )
+
+    // Opt-in vault_only project denies native writes & remote device_call fs.write, allows reads & fs.read
+    assert.deepEqual(
+      await preExec({ name: 'mcp__anywhere__device_call', input: { device: 'dev_remote', tool: 'fs.read', args: { path: join(repoParent, 'root.ts') } } }, nextAllow),
+      { kind: 'allow' },
+    )
+    assert.equal(
+      (await preExec({ name: 'mcp__anywhere__device_call', input: { device: 'dev_remote', tool: 'fs.write', args: { path: join(repoParent, 'root.ts') } } }, nextAllow)).kind,
+      'deny',
+    )
+
+    // repo_markdown allows .md via native write & device_call, denies .ts via both
+    assert.deepEqual(await preExec({ name: 'write', input: { path: join(repoMd, 'docs/spec.md') } }, nextAllow), { kind: 'allow' })
+    assert.equal((await preExec({ name: 'write', input: { path: join(repoMd, 'src/main.ts') } }, nextAllow)).kind, 'deny')
+    assert.deepEqual(
+      await preExec({ name: 'mcp__anywhere__device_call', input: { tool: 'fs.write', args: { path: join(repoMd, 'docs/spec.md') } } }, nextAllow),
+      { kind: 'allow' },
+    )
+    assert.equal(
+      (await preExec({ name: 'mcp__anywhere__device_call', input: { tool: 'fs.write', args: { path: join(repoMd, 'src/main.ts') } } }, nextAllow)).kind,
+      'deny',
+    )
+
+    // Deepest root_path wins: parent vault_only blocks parent/root.ts, nested sub project_code allows sub/src/ok.ts
+    assert.equal((await preExec({ name: 'write', input: { path: join(repoParent, 'root.ts') } }, nextAllow)).kind, 'deny')
+    assert.deepEqual(await preExec({ name: 'write', input: { path: join(repoSub, 'src/ok.ts') } }, nextAllow), { kind: 'allow' })
+    assert.deepEqual(
+      await preExec({ name: 'mcp__anywhere__device_call', input: { tool: 'fs.write', args: { path: join(repoSub, 'src/ok.ts') } } }, nextAllow),
+      { kind: 'allow' },
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Adaptive MCP tool exclusion honors nativeCapabilities, excludedMcpTools, and omittedAdaptiveTools (bare or prefixed)', async () => {
+  // Chief pure predicate checks
+  assert.equal(isChiefToolAllowed('mcp__anywhere__schedule'), true)
+  assert.equal(isChiefToolAllowed('mcp__anywhere__watcher'), true)
+  assert.equal(isChiefToolAllowed('mcp__anywhere__reminder'), true)
+  assert.equal(isChiefToolAllowed('mcp__anywhere__schedule', { nativeCapabilities: { nativeSchedule: true } }), false)
+  assert.equal(isChiefToolAllowed('mcp__anywhere__watcher', { nativeCapabilities: { nativeMonitor: true } }), false)
+  assert.equal(isChiefToolAllowed('mcp__anywhere__reminder', { nativeCapabilities: { nativeReminder: true } }), false)
+  assert.equal(isChiefToolAllowed('mcp__anywhere__schedule', { omittedAdaptiveTools: ['schedule'] }), false)
+  assert.equal(isChiefToolAllowed('mcp__anywhere__watcher', { excludedMcpTools: new Set(['watcher']) }), false)
+  assert.equal(isChiefToolAllowed('mcp__anywhere__chief_board', { nativeCapabilities: { nativeSchedule: true, nativeMonitor: true, nativeReminder: true } }), true)
+
+  // Live enforceChiefPolicy denies adaptively omitted tools at pre-execute while keeping non-overlapping tools allowed
+  let preExec: any
+  const agent = {
+    id: 'chief_adapt',
+    session: { id: 'ses_chief_adapt' },
+    ctx: {
+      get: () => undefined,
+      on: (ev: string, fn: any) => { if (ev === 'tools/pre-execute') preExec = fn; return () => {} },
+      effect: (fn: () => void) => { fn() },
+      systemPrompt: { section: () => () => {} },
+    },
+  }
+  enforceChiefPolicy({
+    agent,
+    contractText: 'chief',
+    nativeCapabilities: { nativeSchedule: true, nativeMonitor: true },
+  })
+  const nextAllow = async () => ({ kind: 'allow' })
+  assert.equal((await preExec({ name: 'mcp__anywhere__schedule', input: {} }, nextAllow)).kind, 'deny')
+  assert.equal((await preExec({ name: 'mcp__anywhere__watcher', input: {} }, nextAllow)).kind, 'deny')
+  assert.deepEqual(await preExec({ name: 'mcp__anywhere__reminder', input: {} }, nextAllow), { kind: 'allow' })
+  assert.deepEqual(await preExec({ name: 'mcp__anywhere__chief_board', input: {} }, nextAllow), { kind: 'allow' })
+})

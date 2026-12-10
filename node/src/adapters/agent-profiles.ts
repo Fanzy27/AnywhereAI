@@ -69,6 +69,13 @@ export interface AgentCapabilityOverrides {
   discover?: boolean
   contextUsage?: boolean
   terminalHandoff?: boolean
+  nativeFs?: boolean
+  nativeExec?: boolean
+  nativeWeb?: boolean
+  nativeBrowser?: boolean
+  nativeSchedule?: boolean
+  nativeReminder?: boolean
+  nativeMonitor?: boolean
 }
 
 export interface DeclarativeFullAccessMode extends AgentModeDecl {
@@ -545,6 +552,13 @@ function validateCapabilitiesOverride(raw: unknown): AgentCapabilityOverrides | 
     'discover',
     'contextUsage',
     'terminalHandoff',
+    'nativeFs',
+    'nativeExec',
+    'nativeWeb',
+    'nativeBrowser',
+    'nativeSchedule',
+    'nativeReminder',
+    'nativeMonitor',
   ] as const
   for (const key of boolKeys) {
     if (raw[key] !== undefined) {
@@ -900,6 +914,13 @@ export function mergeAgentCapabilities(
   if (overrides.discover !== undefined) next.discover = overrides.discover
   if (overrides.contextUsage !== undefined) next.contextUsage = overrides.contextUsage
   if (overrides.terminalHandoff !== undefined) next.terminalHandoff = overrides.terminalHandoff
+  if (overrides.nativeFs !== undefined) next.nativeFs = overrides.nativeFs
+  if (overrides.nativeExec !== undefined) next.nativeExec = overrides.nativeExec
+  if (overrides.nativeWeb !== undefined) next.nativeWeb = overrides.nativeWeb
+  if (overrides.nativeBrowser !== undefined) next.nativeBrowser = overrides.nativeBrowser
+  if (overrides.nativeSchedule !== undefined) next.nativeSchedule = overrides.nativeSchedule
+  if (overrides.nativeReminder !== undefined) next.nativeReminder = overrides.nativeReminder
+  if (overrides.nativeMonitor !== undefined) next.nativeMonitor = overrides.nativeMonitor
   return next
 }
 

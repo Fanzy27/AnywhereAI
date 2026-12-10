@@ -6,8 +6,11 @@
  *    Claude Desktop/CLI, Codex Desktop/CLI, Cursor, OpenCode, CodeBuddy, remote SSH hosts, etc.) are
  *    NEVER auto-imported into AnywhereAI. Users explicitly choose sessions to import via
  *    `node.session.discover` / `POST /api/v1/sessions/import`.
- *  - Once a session has been manually imported (`markImported`) or explicitly committed (`commitSynced`),
- *    subsequent scans only re-sync THAT session when newer external turns arrive (`lastAt > synced.lastAt`).
+ *  - Once a session has been manually imported (`markImported`), subsequent scans compare the observed
+ *    transcript timestamp against the confirmed imported watermark (`synced[key].lastAt`, via `isBehind`)
+ *    so unconfirmed/failed/truncated syncs retry instead of permanently advancing the watermark.
+ *  - `commitSynced` is retained for direct baseline callers; `DeviceNode` only advances the confirmed
+ *    watermark in `importSessionHistory` once an idle EOF batch succeeds (`!hasMore && !inProgress`).
  *  - Archiving an imported session (`markArchived`) removes it from `synced` and records it in `ignored`
  *    so subsequent scans never resurrect it.
  */
@@ -103,6 +106,18 @@ export class DiscoveryBaselineStore {
 
   syncedLastAt(agentId: string, engineRef: string): number | undefined {
     return this.state?.synced[baselineKey(agentId, engineRef)]?.lastAt
+  }
+
+  /**
+   * True when the observed external transcript timestamp (`observedLastAt`) is strictly ahead of the
+   * confirmed imported watermark (`synced[key].lastAt + toleranceMs`), or when this session has never
+   * had a confirmed EOF import recorded yet (`syncedLastAt === undefined`).
+   */
+  isBehind(agentId: string, engineRef: string, observedLastAt: number, toleranceMs = 1_000): boolean {
+    if (!agentId || !engineRef || !Number.isFinite(observedLastAt)) return false
+    const confirmed = this.syncedLastAt(agentId, engineRef)
+    if (confirmed === undefined) return observedLastAt > toleranceMs
+    return observedLastAt > confirmed + toleranceMs
   }
 
   hasSyncedSessions(): boolean {

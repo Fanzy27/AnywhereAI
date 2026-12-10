@@ -41,16 +41,16 @@ const WORKSPACE_CRUMBS_LIMIT = 100
 
 function assertRemotePath(raw: unknown, field = 'path', remoteHome?: string): string {
   if (typeof raw !== 'string' || raw === '' || raw.includes('\0') || /[\r\n]/.test(raw)) {
-    throw new ProtocolError('E_VALIDATION', `${field} must be a non-empty POSIX path`, { field } as never)
+    throw new ProtocolError('E_VALIDATION', `${field} must be a non-empty POSIX path`, { field, reason: 'invalid_working_dir' } as never)
   }
   const expanded = remoteHome && (raw === '~' || raw.startsWith('~/'))
     ? (raw === '~' ? remoteHome : posix.join(remoteHome, raw.slice(2)))
     : raw
   if (!expanded.startsWith('/')) {
-    throw new ProtocolError('E_VALIDATION', `${field} must be an absolute path`, { field } as never)
+    throw new ProtocolError('E_VALIDATION', `${field} must be an absolute path`, { field, reason: 'invalid_working_dir', path: raw } as never)
   }
   if (raw.split('/').includes('..') || expanded.split('/').includes('..')) {
-    throw new ProtocolError('E_VALIDATION', `${field} must not contain '..'`, { field } as never)
+    throw new ProtocolError('E_VALIDATION', `${field} must not contain '..'`, { field, reason: 'invalid_working_dir', path: raw } as never)
   }
   return posix.normalize(expanded)
 }
@@ -222,22 +222,31 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
       if (inflight) return inflight
       const req = (async () => {
         const qTarget = shellQuote(target)
-        const qHome = shellQuote(cleanHome)
         const qSsh = shellQuote(sshDir)
-        const script = [
+        const shValidate = [
           POSIX_SH_SSH_GUARD,
-          `t=$(cd ${qTarget} 2>/dev/null && pwd -P) || { echo "__AA_NODIR__"; exit 2; }`,
-          `aa_check_not_ssh "$t" ${qSsh}`,
+          't=$(cd "$1" 2>/dev/null && pwd -P) || { echo "__AA_NODIR__"; exit 2; }',
+          'aa_check_not_ssh "$t" "$2"',
           'printf "REAL\\t%s\\n" "$t"',
         ].join('\n')
+        const script = `/bin/sh -c ${shellQuote(shValidate)} _ ${qTarget} ${qSsh}`
         const res = await transport.execShell(script, { timeoutMs: 10_000 })
         if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
           throw new ProtocolError('E_FORBIDDEN', 'access to remote sensitive path is forbidden', { path: target, reason: 'sensitive_path' } as never)
         }
+        if (hasErrorSentinel(res, '__AA_NODIR__', 2)) {
+          throw new ProtocolError('E_VALIDATION', 'remote working directory does not exist', { path: target, reason: 'working_dir_not_found' } as never)
+        }
+        if (res.code === null) {
+          throw new ProtocolError('E_TIMEOUT', 'remote working directory check timed out', { path: target } as never)
+        }
+        if (res.code === 255) {
+          throw new ProtocolError('E_DEVICE_OFFLINE', res.stderr.trim().slice(0, 200) || 'SSH connection to remote host failed', { path: target } as never)
+        }
         const realLine = res.stdout.split(/\r?\n/).find((l) => l.startsWith('REAL\t'))
         const resolved = realLine ? realLine.slice(5).trim() : res.stdout.split(/\r?\n/).map((l) => l.trim()).find((l) => l.startsWith('/'))
         if (res.code !== 0 || !resolved) {
-          throw new ProtocolError('E_VALIDATION', 'remote working directory does not exist')
+          throw new ProtocolError('E_VALIDATION', 'remote working directory does not exist', { path: target, reason: 'working_dir_not_found' } as never)
         }
         const norm = posix.normalize(resolved)
         if (isRemotePathForbidden(norm, cleanHome)) {
@@ -296,13 +305,8 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         '  if [ -d "$p" ]; then printf "DIR\\t%s\\n" "$n"; fi',
         'done',
       ].join('\n')
-      const script = [
-        `if command -v python3 >/dev/null 2>&1; then`,
-        `  python3 -c ${shellQuote(pyBrowse)} ${qTarget} ${qSsh}`,
-        `else`,
-        `  /bin/sh -c ${shellQuote(shBrowse)} _ ${qTarget} ${qSsh}`,
-        `fi`,
-      ].join('\n')
+      const dispatch = 'if command -v python3 >/dev/null 2>&1; then python3 -c "$3" "$1" "$2"; else /bin/sh -c "$4" _ "$1" "$2"; fi'
+      const script = `/bin/sh -c ${shellQuote(dispatch)} _ ${qTarget} ${qSsh} ${shellQuote(pyBrowse)} ${shellQuote(shBrowse)}`
       const res = await transport.execShell(script, { timeoutMs: 15_000 })
       if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
         throw new ProtocolError('E_FORBIDDEN', 'access to remote sensitive path is forbidden', { path: requested, reason: 'sensitive_path' } as never)
@@ -310,8 +314,17 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
       if (hasErrorSentinel(res, '__AA_ELOOP__', 6)) {
         throw new ProtocolError('E_VALIDATION', 'too many levels of symbolic links', { path: requested } as never)
       }
-      if (res.code !== 0 || hasErrorSentinel(res, '__AA_ERR_NODIR__', 2)) {
-        throw new ProtocolError('E_VALIDATION', 'remote directory does not exist or is not readable')
+      if (hasErrorSentinel(res, '__AA_ERR_NODIR__', 2)) {
+        throw new ProtocolError('E_VALIDATION', 'remote directory does not exist or is not readable', { path: requested, reason: 'working_dir_not_found' } as never)
+      }
+      if (res.code === null) {
+        throw new ProtocolError('E_TIMEOUT', 'remote directory listing timed out', { path: requested } as never)
+      }
+      if (res.code === 255) {
+        throw new ProtocolError('E_DEVICE_OFFLINE', res.stderr.trim().slice(0, 200) || 'SSH connection to remote host failed', { path: requested } as never)
+      }
+      if (res.code !== 0) {
+        throw new ProtocolError('E_VALIDATION', 'remote directory does not exist or is not readable', { path: requested, reason: 'working_dir_not_found' } as never)
       }
       let realPath = requested
       const entries: Array<{ name: string; path: string; hidden?: true }> = []
@@ -347,7 +360,7 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
 
     async create(name: string, parent: string | undefined): Promise<{ cwd: string }> {
       if (!name || name === '.' || name === '..' || /[\/\\\0\r\n]/.test(name)) {
-        throw new ProtocolError('E_VALIDATION', 'invalid project name')
+        throw new ProtocolError('E_VALIDATION', 'invalid project name', { reason: 'invalid_project_name' } as never)
       }
       const base = parent ? assertReadable(parent) : posix.join(cleanHome, 'projects')
       const target = assertReadable(posix.join(base, name))
@@ -364,6 +377,12 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
       )
       if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
         throw new ProtocolError('E_FORBIDDEN', 'access to remote sensitive path is forbidden', { path: target, reason: 'sensitive_path' } as never)
+      }
+      if (res.code === null) {
+        throw new ProtocolError('E_TIMEOUT', 'creating remote directory timed out', { path: target } as never)
+      }
+      if (res.code === 255) {
+        throw new ProtocolError('E_DEVICE_OFFLINE', res.stderr.trim().slice(0, 200) || 'SSH connection to remote host failed', { path: target } as never)
       }
       const resolved = res.stdout.split(/\r?\n/).map((l) => l.trim()).find((l) => l.startsWith('/'))
       if (res.code !== 0 || !resolved) {

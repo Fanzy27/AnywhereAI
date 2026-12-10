@@ -1,7 +1,7 @@
 // Real DeviceNode + DSH/ds-bot Chief over the same authenticated WS as every other device. Own integration.
 import { fork } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { hostname } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { DeviceNode, DraftEmitter, fileTokenStore, buildDeviceTools } from '@anywhereai/node'
@@ -71,6 +71,26 @@ try {
 }
 
 let loadedRemoteModelStamp = 0
+let loadedRemoteModelFingerprint = ''
+const serializeModelCapabilitiesEnv = (raw) => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return ''
+  const entries = Object.entries(raw)
+    .filter(([k, v]) => typeof k === 'string' && k.trim() !== '' && v && typeof v === 'object')
+    .sort(([a], [b]) => a.localeCompare(b))
+  if (entries.length === 0) return ''
+  return JSON.stringify(Object.fromEntries(entries))
+}
+const remoteModelFingerprint = (cfg) => {
+  if (!cfg || typeof cfg !== 'object') return ''
+  return JSON.stringify([
+    cfg.protocol ?? '',
+    cfg.wireApi ?? '',
+    cfg.baseUrl ?? '',
+    cfg.primaryModel ?? '',
+    Array.isArray(cfg.models) ? cfg.models : [],
+    serializeModelCapabilitiesEnv(cfg.modelCapabilities),
+  ])
+}
 const hasEnvModelKey = Boolean(
   (process.env.AA_MODEL_KEY_ENV && process.env[process.env.AA_MODEL_KEY_ENV]) ||
   process.env.AA_MODEL_API_KEY ||
@@ -91,9 +111,13 @@ if (!hasEnvModelKey && process.env.ANYWHERE_AGENT_TOKEN) {
       process.env.AA_MODEL_LIST = Array.isArray(remoteCfg.models) && remoteCfg.models.length
         ? remoteCfg.models.join(',')
         : remoteCfg.primaryModel
+      const capsJson = serializeModelCapabilitiesEnv(remoteCfg.modelCapabilities)
+      if (capsJson) process.env.AA_MODEL_CAPABILITIES = capsJson
+      else delete process.env.AA_MODEL_CAPABILITIES
       process.env.AA_MODEL_KEY_ENV = 'AA_MODEL_API_KEY'
       process.env.AA_MODEL_API_KEY = remoteCfg.apiKey
       loadedRemoteModelStamp = Number(remoteCfg.updatedAt) || 0
+      loadedRemoteModelFingerprint = remoteModelFingerprint(remoteCfg)
       console.log(JSON.stringify({ level: 'info', status: 'model_loaded', model: remoteCfg.primaryModel }))
       break
     }
@@ -168,13 +192,21 @@ const serverBotAgent = ({ id, name, role: botRole, model: botModel }) => ({ id, 
 // A create in flight is held out of the runtime-state mirror: node.bot.create declares it itself, so
 // a feed refresh racing the create cannot add the same Bot twice.
 const pendingBotNames = new Set()
+const deletedBotIds = new Set()
 const botHost = isChief ? {
   async delete(input) {
+    const id = typeof input?.agentId === 'string' ? input.agentId : ''
+    if (id) {
+      deletedBotIds.add(id)
+      if (botSyncTimer) { clearTimeout(botSyncTimer); botSyncTimer = undefined }
+      if (pendingBots) pendingBots = botList(pendingBots).filter(b => b.id !== id)
+    }
     try {
       const r = await channel.request('bot.delete', { agentId: input.agentId })
       return { deleted: r?.deleted === true }
     } catch (error) {
       const code = typeof error?.code === 'string' && /^E_[A-Z0-9_]+$/.test(error.code) ? error.code : 'E_INTERNAL'
+      if (id && code !== 'E_NOT_FOUND') deletedBotIds.delete(id)
       throw new ProtocolError(code, error instanceof Error ? error.message : 'bot delete failed')
     }
   },
@@ -222,7 +254,32 @@ const locations = { home: location('home'), workspace: location('workspace'), va
 // The built-in Super Agent is shown as `Anywhere`; DS-Bot keeps calling it Chief internally (host.mjs finds it by that name).
 const agents = [{ id: isChief ? 'chief' : 'dsh', name: isChief ? 'Anywhere' : 'DSH', kind: isChief ? 'super' : 'local', model, eagerResume: true, adapter }]
 const hostModeCapability = process.env.AA_HOST_ROLE === 'local' ? 'local-bot-host' : 'server-bot-host'
-const node = new DeviceNode({ hubUrl: url.toString(), stateDir: join(root, 'node'), homeDir: join(root, 'home'), locations, store, tools: buildDeviceTools({ locations, homeDir: join(root, 'home'), env: process.env, exec: process.env.AA_DEVICE_EXEC === '1' }), device: { name: isChief ? 'AnywhereAI Super Agent' : 'AnywhereAI DSH', platform: process.platform === 'darwin' ? 'macos' : 'linux', os: { name: process.platform }, app: { name: isChief ? 'AnywhereAI Chief' : 'AnywhereAI DSH', version: '0.1.2' } }, agents, ...(botHost ? { botHost } : {}), capabilities: [isChief ? 'chief' : 'dsh', 'dsh-host', ...(isChief ? [hostModeCapability] : [])], monitorAgentId: process.env.ANYWHERE_BOT_AGENT_ID, reporterAgentId: process.env.ANYWHERE_REPORTER_AGENT_ID, onMcpSync: async (payload) => { if (!stopping) await channel.request('mcp.sync', payload) }, log: (level, message, fields = {}) => { const line = JSON.stringify({ level, message, ...fields }); if (!issuedSecrets.some(secret => line.includes(secret))) console.log(line) } })
+// Allow any user who installs CLI/ACP agents (Antigravity, Claude Code, Codex, Cursor, etc.) on this server
+// to scan, enable, disable, and run them from the client just like on an ordinary desktop device.
+const cliHomeDir = process.env.AA_CLI_HOME?.trim() || join(root, 'home')
+const extraCliPathDirs = [
+  ...(process.env.AA_CLI_PATH || '').split(delimiter),
+  ...(process.env.AA_CLI_EXTRA_DIRS || '').split(delimiter),
+].map((s) => s.trim()).filter(Boolean)
+const cliExtraSearchDirs = [...new Set([
+  ...extraCliPathDirs,
+  join(cliHomeDir, '.gemini', 'bin'),
+  join(cliHomeDir, '.local', 'bin'),
+  join(root, '.gemini', 'bin'),
+  join(root, '.local', 'bin'),
+  '/opt/anywhereai/bin',
+  '/usr/local/bin',
+  '/usr/bin',
+])]
+const cliAgentHost = process.env.AA_DISABLE_CLI_SCAN === '1'
+  ? undefined
+  : {
+      enabled: true,
+      cliHomeDir,
+      extraSearchDirs: cliExtraSearchDirs,
+      cliEnv: { HOME: cliHomeDir },
+    }
+const node = new DeviceNode({ hubUrl: url.toString(), stateDir: join(root, 'node'), homeDir: join(root, 'home'), locations, store, tools: buildDeviceTools({ locations, homeDir: join(root, 'home'), env: process.env, exec: process.env.AA_DEVICE_EXEC === '1' }), device: { name: isChief ? 'AnywhereAI Super Agent' : 'AnywhereAI DSH', platform: process.platform === 'darwin' ? 'macos' : 'linux', os: { name: process.platform }, app: { name: isChief ? 'AnywhereAI Chief' : 'AnywhereAI DSH', version: '0.1.2' } }, agents, ...(botHost ? { botHost } : {}), ...(cliAgentHost ? { cliAgentHost } : {}), capabilities: [isChief ? 'chief' : 'dsh', 'dsh-host', ...(isChief ? [hostModeCapability] : [])], monitorAgentId: process.env.ANYWHERE_BOT_AGENT_ID, reporterAgentId: process.env.ANYWHERE_REPORTER_AGENT_ID, onMcpSync: async (payload) => { if (!stopping) await channel.request('mcp.sync', payload) }, log: (level, message, fields = {}) => { const line = JSON.stringify({ level, message, ...fields }); if (!issuedSecrets.some(secret => line.includes(secret))) console.log(line) } })
 // DS-Bot keeps every created Bot in its own state, so the node mirrors that list into `node.hello`:
 // a Bot missing from the agent list is added, a renamed one is updated, and only a real change refreshes.
 const refreshAgents = async () => {
@@ -231,7 +288,7 @@ const refreshAgents = async () => {
 }
 let botSyncTimer, pendingBots, botSyncBooted = false, nodeStarted = false, botsDirtyDuringStart = false
 const applyBots = bots => {
-  const visible = pendingBotNames.size === 0 ? botList(bots) : botList(bots).filter(bot => !pendingBotNames.has(bot.name))
+  const visible = botList(bots).filter(bot => !pendingBotNames.has(bot.name) && !deletedBotIds.has(bot.id))
   const normalizeBotModel = raw => (raw ? (bareModel(provider.provider, raw) ?? model) : model)
   let changed = runBotAgentSync({
     agents,
@@ -290,7 +347,8 @@ try {
       if (stopping) return
       const next = (await fetchRemoteModelConfig()).config
       const nextStamp = Number(next?.updatedAt) || 0
-      if (next?.configured && nextStamp > loadedRemoteModelStamp) {
+      const nextFingerprint = remoteModelFingerprint(next)
+      if (next?.configured && (nextStamp > loadedRemoteModelStamp || (nextFingerprint !== '' && nextFingerprint !== loadedRemoteModelFingerprint))) {
         console.log(JSON.stringify({ level: 'info', status: 'model_updated', message: 'Remote model configuration updated; restarting Chief cleanly.' }))
         clearInterval(watchTimer)
         void stop()

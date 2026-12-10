@@ -1,31 +1,49 @@
 // Runtime policy for Managed Project Bots (项目管家).
-// A Project Bot acts as a lightweight Router + project collaborator with full native filesystem read/write access on the
-// host machine (`danger-full-access`, with Vault Markdown edits synchronously validated/synced by `vault-observer.mjs`),
-// `ask_user`, its 18 canonical granted `mcp__anywhere__*` tools (including `device_list` / `device_call` for project &
-// host devices, and `task_cancel` for project-scoped Core tasks), and explicitly bound third-party user MCP tools.
-// Shell/exec/browser/subagent/create_bot/message_bot/run_code and unapproved `mcp__*` tools remain denied via
-// `policy-core.mjs` (`tools.restrict({ allow })`, `llm/stream`, `system-prompt/assemble`, and `tools/pre-execute`).
+// A Project Bot acts as a full-capability project collaborator + router with native filesystem read/write,
+// native exec/web/skill/present (`NATIVE_EXEC_WEB_TOOLS`), browser plugin (`browser_task` etc.), `ask_user`,
+// `read_own_chat`, its 21 canonical granted `mcp__anywhere__*` tools (18 project/device tools + scoped
+// `reminder`/`schedule`/`watcher`, adaptively filtered when native executor capabilities overlap), and
+// explicitly bound third-party user MCP tools.
+// Peer-bot spam channels (`list_bots`/`message_bot`/`create_bot`/`subagent`) and unapproved `mcp__*` tools
+// remain denied via `policy-core.mjs`, and sensitive host paths + Vault scope remain guarded at `tools/pre-execute`.
+// Default write policy is open (`project_code`); `repo_markdown` and `vault_only` remain opt-in tightenings.
 // Keep `PROJECT_BOT_MCP_TOOLS` in sync with `PROJECT_BOT_TOOLS` (`packages/protocol/src/project.ts`).
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import {
+  CODE_WRITE_POLICIES,
+  DEFAULT_CODE_WRITE_POLICY,
+  NATIVE_EXEC_WEB_TOOLS,
   NATIVE_READ_TOOLS,
   NATIVE_WRITE_TOOLS,
+  REMOTE_FS_WRITE_TOOLS,
   attachGlobalToolRestriction,
   attachPromptAssemblyFilter,
+  checkManagerProjectWritePolicy,
+  isAdaptivelyExcludedMcpTool,
+  isMarkdownFilePath,
   isUserMcpToolName,
+  normalizeCodeWritePolicy,
   registerSessionLlmToolFilter,
+  resolveBrowserPluginConfig,
   syncContractSection,
 } from './policy-core.mjs'
 import {
-  canonicalPath,
   checkSensitiveHostPath,
   extractNativeToolPaths,
-  isPathWithin,
   resolveCandidatePath,
   validateBotVaultWriteScope,
   vaultRelativePosix,
 } from './path-guard.mjs'
 
-export { isUserMcpToolName }
+export {
+  CODE_WRITE_POLICIES,
+  DEFAULT_CODE_WRITE_POLICY,
+  checkManagerProjectWritePolicy,
+  isMarkdownFilePath,
+  isUserMcpToolName,
+  normalizeCodeWritePolicy,
+}
 
 export const PROJECT_BOT_MCP_TOOL = 'mcp__anywhere__project_board'
 
@@ -48,10 +66,14 @@ export const PROJECT_BOT_MCP_TOOLS = new Set([
   'mcp__anywhere__todo_add',
   'mcp__anywhere__project_status_update',
   'mcp__anywhere__project_escalate',
+  'mcp__anywhere__reminder',
+  'mcp__anywhere__schedule',
+  'mcp__anywhere__watcher',
 ])
 
 export const PROJECT_BOT_NATIVE_READ_TOOLS = NATIVE_READ_TOOLS
 export const PROJECT_BOT_NATIVE_WRITE_TOOLS = NATIVE_WRITE_TOOLS
+export const PROJECT_BOT_NATIVE_EXEC_WEB_TOOLS = NATIVE_EXEC_WEB_TOOLS
 
 export const PROJECT_BOT_NATIVE_INTERACTION_TOOLS = new Set([
   'ask_user',
@@ -61,15 +83,21 @@ export const PROJECT_BOT_NATIVE_INTERACTION_TOOLS = new Set([
 export const PROJECT_BOT_NATIVE_TOOLS = new Set([
   ...PROJECT_BOT_NATIVE_READ_TOOLS,
   ...PROJECT_BOT_NATIVE_WRITE_TOOLS,
+  ...PROJECT_BOT_NATIVE_EXEC_WEB_TOOLS,
   ...PROJECT_BOT_NATIVE_INTERACTION_TOOLS,
 ])
 
 export const PROJECT_BOT_DENY_REASON =
-  '项目管家仅允许使用原生文件读写工具、ask_user、read_own_chat、已授权的 18 个项目/设备 MCP 工具及显式绑定的外部 MCP 工具，禁止执行终端命令、操控浏览器、启动子 Agent 或调用其他 Bot。'
+  '项目管家仅允许使用原生文件/执行/联网/浏览器工具、ask_user、read_own_chat、已授权的 21 个项目/设备/定时 MCP 工具及显式绑定的外部 MCP 工具，禁止跨 Bot 私聊（list_bots/message_bot）、新建 Bot 或启动独立子 Agent。'
 
-export function isProjectBotToolAllowed(name, opts) {
+export function isProjectBotToolAllowed(name, opts = {}) {
   if (typeof name !== 'string' || name === '') return false
+  if (isAdaptivelyExcludedMcpTool(name, opts)) return false
   if (PROJECT_BOT_NATIVE_TOOLS.has(name)) return true
+  const browserCfg = opts.browserPlugin !== undefined
+    ? resolveBrowserPluginConfig({ AA_BROWSER_PLUGIN: opts.browserPlugin === null ? 'off' : String(opts.browserPlugin) })
+    : resolveBrowserPluginConfig()
+  if (browserCfg.allowedTools.has(name)) return true
   if (PROJECT_BOT_MCP_TOOLS.has(name)) return true
   if (typeof opts?.isUserMcpTool === 'function' && isUserMcpToolName(name)) {
     return Boolean(opts.isUserMcpTool(name))
@@ -98,19 +126,92 @@ export function normalizeProjectDocPath(docPath) {
 
 const agentStates = new WeakMap()
 
+function extractExecArgs(exec) {
+  const raw = exec?.input ?? exec?.args ?? exec?.arguments ?? exec?.params
+  if (!raw) return {}
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw)
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+    } catch {
+      return {}
+    }
+  }
+  return typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+}
+
+/** Read live `code_write_policy` from `projects/<slug>/config.md` when not explicitly supplied to `enforceProjectBotPolicy`. */
+function readConfigDocCodeWritePolicy(vault, configDocPath) {
+  if (!vault || !configDocPath) return null
+  try {
+    const body = readFileSync(join(vault, `${configDocPath}.md`), 'utf8')
+    const lines = body.replace(/\r\n/g, '\n').split('\n')
+    if (lines[0]?.trim() !== '---') return null
+    for (let i = 1; i < lines.length; i++) {
+      const line = lines[i]
+      if (line.trim() === '---') break
+      const m = /^code_write_policy\s*:\s*['"]?([a-z_]+)['"]?/i.exec(line.trim())
+      if (m && CODE_WRITE_POLICIES.has(m[1].toLowerCase())) {
+        return m[1].toLowerCase()
+      }
+    }
+  } catch {
+    // Config doc absent or unreadable -> fall back to DEFAULT_CODE_WRITE_POLICY ('project_code').
+  }
+  return null
+}
+
+function resolveEffectiveCodeWritePolicy(state) {
+  if (state.explicitCodeWritePolicy) return state.explicitCodeWritePolicy
+  return readConfigDocCodeWritePolicy(state.vault, state.configDocPath) ?? DEFAULT_CODE_WRITE_POLICY
+}
+
+function resolveProjectBotSandboxMode(codeWritePolicy) {
+  return normalizeCodeWritePolicy(codeWritePolicy) === 'vault_only'
+    ? 'workspace-write'
+    : 'danger-full-access'
+}
+
 /**
- * Configure one Project Bot agent scope with full native host filesystem read/write (`danger-full-access`), `ask_user`,
- * its 17 canonical `mcp__anywhere__*` tools, and explicitly bound third-party user MCP tools approved by `isUserMcpTool`.
- * Idempotent per agent instance; live updates to `docPath`, `configDocPath`, `contractText`, or `isUserMcpTool` refresh
- * enforcement and prompt sections without stacking listeners.
+ * Configure one Project Bot agent scope with path-based 3-tier write enforcement (`project_code` default open,
+ * opt-in `repo_markdown` / `vault_only`), full native file/exec/web/browser tools, `ask_user`, `read_own_chat`,
+ * its 21 canonical `mcp__anywhere__*` tools (adaptively filtered when native executor capabilities overlap),
+ * and explicitly bound third-party user MCP tools approved by `isUserMcpTool`.
+ * Native write tools stay globally enabled so Vault writes ALWAYS work; sensitive host paths, Vault scope, and
+ * any opt-in project write restrictions are enforced strictly at `tools/pre-execute`.
+ * Idempotent per agent instance; live updates to `docPath`, `configDocPath`, `codeWritePolicy`, `contractText`,
+ * `browserPlugin`, `nativeCapabilities`, `excludedMcpTools`, `omittedAdaptiveTools`, or `isUserMcpTool` refresh
+ * enforcement, sandbox mode, and prompt sections without stacking listeners.
  */
-export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vault = null, docPath = null, configDocPath = null, rootPath = null, botId = null, contractText, isUserMcpTool } = {}) {
+export function enforceProjectBotPolicy({
+  agent,
+  rootTools,
+  setSandboxMode,
+  vault = null,
+  docPath = null,
+  configDocPath = null,
+  rootPath = null,
+  botId = null,
+  codeWritePolicy,
+  code_write_policy,
+  browserPlugin,
+  nativeCapabilities,
+  excludedMcpTools,
+  omittedAdaptiveTools,
+  contractText,
+  isUserMcpTool,
+} = {}) {
+  const rawPolicyInput = codeWritePolicy !== undefined ? codeWritePolicy : code_write_policy
+  const hasExplicitPolicy = rawPolicyInput !== undefined && rawPolicyInput !== null && String(rawPolicyInput).trim() !== ''
+  const normalizedExplicitPolicy = hasExplicitPolicy ? normalizeCodeWritePolicy(rawPolicyInput) : null
+
   if (!agent || !agent.ctx) {
     return {
       alreadyApplied: false,
       updated: false,
       docPath: normalizeProjectDocPath(docPath),
       configDocPath: normalizeProjectDocPath(configDocPath),
+      codeWritePolicy: normalizedExplicitPolicy ?? DEFAULT_CODE_WRITE_POLICY,
       allowedGlobal: [],
       deniedGlobal: [],
       sandboxConfigured: false,
@@ -131,18 +232,31 @@ export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vaul
     const nextVault = normalizedVault ?? existing.vault
     const nextRootPath = rootPath !== undefined ? normalizedRootPath : existing.rootPath
     const nextBotId = normalizedBotId ?? existing.botId
+    const nextExplicitPolicy = rawPolicyInput !== undefined ? normalizedExplicitPolicy : existing.explicitCodeWritePolicy
+    const nextBrowserPlugin = browserPlugin !== undefined ? browserPlugin : existing.browserPlugin
+    const nextNativeCapabilities = nativeCapabilities !== undefined ? nativeCapabilities : existing.nativeCapabilities
+    const nextExcludedMcpTools = excludedMcpTools !== undefined ? excludedMcpTools : existing.excludedMcpTools
+    const nextOmittedAdaptiveTools = omittedAdaptiveTools !== undefined ? omittedAdaptiveTools : existing.omittedAdaptiveTools
+    const nextSetSandboxMode = typeof setSandboxMode === 'function' ? setSandboxMode : existing.setSandboxMode
     const docChanged = existing.docPath !== normalizedDocPath
     const cfgChanged = existing.configDocPath !== normalizedConfigDocPath
     const rootChanged = existing.rootPath !== nextRootPath || existing.vault !== nextVault || existing.botId !== nextBotId
+    const policyChanged = existing.explicitCodeWritePolicy !== nextExplicitPolicy
     const promptChanged = nextContract !== existing.contractText
-    const mcpPredicateChanged = nextUserMcpTool !== existing.isUserMcpTool
+    const surfaceChanged =
+      nextUserMcpTool !== existing.isUserMcpTool ||
+      nextBrowserPlugin !== existing.browserPlugin ||
+      nextNativeCapabilities !== existing.nativeCapabilities ||
+      nextExcludedMcpTools !== existing.excludedMcpTools ||
+      nextOmittedAdaptiveTools !== existing.omittedAdaptiveTools
     registerSessionLlmToolFilter(agent, existing.checkToolAllowed, 'anywhere: project-bot llm tool filter')
-    if (!docChanged && !cfgChanged && !rootChanged && !promptChanged && !mcpPredicateChanged) {
+    if (!docChanged && !cfgChanged && !rootChanged && !policyChanged && !promptChanged && !surfaceChanged) {
       return {
         alreadyApplied: true,
         updated: false,
         docPath: existing.docPath,
         configDocPath: existing.configDocPath,
+        codeWritePolicy: resolveEffectiveCodeWritePolicy(existing),
         allowedGlobal: [],
         deniedGlobal: [],
         sandboxConfigured: true,
@@ -155,8 +269,20 @@ export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vaul
     existing.vault = nextVault
     existing.rootPath = nextRootPath
     existing.botId = nextBotId
+    existing.explicitCodeWritePolicy = nextExplicitPolicy
+    existing.browserPlugin = nextBrowserPlugin
+    existing.nativeCapabilities = nextNativeCapabilities
+    existing.excludedMcpTools = nextExcludedMcpTools
+    existing.omittedAdaptiveTools = nextOmittedAdaptiveTools
     existing.isUserMcpTool = nextUserMcpTool
-    if (mcpPredicateChanged && typeof existing.reapplyRestriction === 'function') {
+    existing.setSandboxMode = nextSetSandboxMode
+    const effectivePolicy = resolveEffectiveCodeWritePolicy(existing)
+    const nextSandboxMode = resolveProjectBotSandboxMode(effectivePolicy)
+    if (typeof existing.setSandboxMode === 'function' && agent.session && nextSandboxMode !== existing.sandboxMode) {
+      existing.setSandboxMode(agent.session, nextSandboxMode)
+      existing.sandboxMode = nextSandboxMode
+    }
+    if (surfaceChanged && typeof existing.reapplyRestriction === 'function') {
       existing.reapplyRestriction()
     }
     if (promptChanged) {
@@ -168,6 +294,7 @@ export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vaul
       updated: true,
       docPath: existing.docPath,
       configDocPath: existing.configDocPath,
+      codeWritePolicy: effectivePolicy,
       allowedGlobal: [],
       deniedGlobal: [],
       sandboxConfigured: true,
@@ -182,12 +309,25 @@ export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vaul
     configDocPath: normalizedConfigDocPath,
     rootPath: normalizedRootPath,
     botId: normalizedBotId,
+    explicitCodeWritePolicy: normalizedExplicitPolicy,
+    browserPlugin,
+    nativeCapabilities,
+    excludedMcpTools,
+    omittedAdaptiveTools,
+    setSandboxMode: typeof setSandboxMode === 'function' ? setSandboxMode : undefined,
+    sandboxMode: null,
     contractText: typeof contractText === 'string' ? contractText : '',
     isUserMcpTool: typeof isUserMcpTool === 'function' ? isUserMcpTool : undefined,
     reapplyRestriction: undefined,
     checkToolAllowed: null,
   }
-  state.checkToolAllowed = (name) => isProjectBotToolAllowed(name, { isUserMcpTool: state.isUserMcpTool })
+  state.checkToolAllowed = (name) => isProjectBotToolAllowed(name, {
+    isUserMcpTool: state.isUserMcpTool,
+    browserPlugin: state.browserPlugin,
+    nativeCapabilities: state.nativeCapabilities,
+    excludedMcpTools: state.excludedMcpTools,
+    omittedAdaptiveTools: state.omittedAdaptiveTools,
+  })
   agentStates.set(agent, state)
 
   registerSessionLlmToolFilter(agent, state.checkToolAllowed, 'anywhere: project-bot llm tool filter')
@@ -199,8 +339,11 @@ export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vaul
   attachPromptAssemblyFilter(agent, { isToolAllowed: (name) => state.checkToolAllowed(name) })
 
   let sandboxConfigured = false
-  if (typeof setSandboxMode === 'function' && agent.session) {
-    setSandboxMode(agent.session, 'workspace-write')
+  const initialPolicy = resolveEffectiveCodeWritePolicy(state)
+  const initialSandboxMode = resolveProjectBotSandboxMode(initialPolicy)
+  if (typeof state.setSandboxMode === 'function' && agent.session) {
+    state.setSandboxMode(agent.session, initialSandboxMode)
+    state.sandboxMode = initialSandboxMode
     sandboxConfigured = true
   }
 
@@ -225,7 +368,7 @@ export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vaul
         if (targets.length === 0) {
           return { kind: 'deny', reason: '项目管家写入工具必须显式指定合法目标路径。' }
         }
-        const canonicalRootPath = state.rootPath ? canonicalPath(state.rootPath) : null
+        const effectivePolicy = resolveEffectiveCodeWritePolicy(state)
         for (const t of targets) {
           const resolved = resolveCandidatePath(t, baseDir)
           const hostCheck = checkSensitiveHostPath(resolved, { mode: 'write', vaultRoot: state.vault })
@@ -242,14 +385,36 @@ export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vaul
             if (!scope.ok) return { kind: 'deny', reason: scope.reason }
             continue
           }
-          if (canonicalRootPath && isPathWithin(resolved.canonical, canonicalRootPath)) {
-            continue
+          const projectPolicy = checkManagerProjectWritePolicy({
+            resolved,
+            rawTarget: t,
+            rootPath: state.rootPath,
+            codeWritePolicy: effectivePolicy,
+            roleLabel: '项目管家',
+          })
+          if (!projectPolicy.ok) {
+            return { kind: 'deny', reason: projectPolicy.reason }
           }
-          return {
-            kind: 'deny',
-            reason: canonicalRootPath
-              ? `项目管家仅允许写入绑定项目目录（${state.rootPath}）与项目文档树，禁止写入越界路径（${t}）。`
-              : `项目管家未绑定本地代码目录，仅允许写入所绑定项目文档树与自身档案目录，禁止写入（${t}）。`,
+        }
+      } else if (name === 'mcp__anywhere__device_call') {
+        const callArgs = extractExecArgs(exec)
+        const remoteTool = typeof callArgs.tool === 'string' ? callArgs.tool.trim().toLowerCase() : ''
+        if (REMOTE_FS_WRITE_TOOLS.has(remoteTool)) {
+          const effectivePolicy = resolveEffectiveCodeWritePolicy(state)
+          const remoteTarget = String(
+            callArgs?.args?.path ?? callArgs?.params?.path ?? callArgs?.path ?? '',
+          ).trim()
+          if (effectivePolicy === 'vault_only') {
+            return {
+              kind: 'deny',
+              reason: `当前项目写权限策略为「仅 Vault 文档」（vault_only）：禁止通过 device_call(${remoteTool}) 直接修改远端项目目录文件（${remoteTarget || '未指定路径'}）。请通过 agent_send 派发执行会话处理，或在项目设置中调整写权限策略。`,
+            }
+          }
+          if (effectivePolicy === 'repo_markdown' && !isMarkdownFilePath(remoteTarget)) {
+            return {
+              kind: 'deny',
+              reason: `当前项目写权限策略为「含仓库 Markdown 文档」（repo_markdown）：仅允许通过 device_call 修改 Markdown（.md）文档，禁止修改非 Markdown 文件（${remoteTarget || '未指定路径'}）。请通过 agent_send 派发执行会话完成代码修改。`,
+            }
           }
         }
       }
@@ -264,6 +429,7 @@ export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vaul
     updated: false,
     docPath: state.docPath,
     configDocPath: state.configDocPath,
+    codeWritePolicy: resolveEffectiveCodeWritePolicy(state),
     allowedGlobal,
     deniedGlobal,
     sandboxConfigured,

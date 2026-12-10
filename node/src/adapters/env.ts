@@ -453,16 +453,86 @@ export function findExecutable(
   return undefined
 }
 
-// Windows npm/pnpm `.cmd`/`.bat` shim unwrapping (ported from DS-Bot discover.js):
+// Windows npm/pnpm/yarn `.cmd`/`.bat` shim unwrapping (ported from DS-Bot discover.js):
 // Node >=20.12 refuses to spawn `.cmd` directly without a shell (EINVAL), and cmd.exe mangles
-// complex arguments. Resolving the shim's target exe / node script runs it directly and safely.
-const SHIM_PROGRAM = /SET "_prog=(?:%dp0%\\)?([^"\\]+?)(?:\.exe)?"/iu
-const CMD_SAFE = /^[\w\-.:/\\=@+,~ ]*$/u
+// complex arguments. Only unwrap simple static shims whose target exists and has no unresolved
+// batch variables, env assignments (e.g. `set "ELECTRON_RUN_AS_NODE=1"`), conditional logic, or
+// extra runner flags (e.g. `--expose-internals`); everything else falls back to `cmd.exe /d /s /c`.
+const SHIM_PROGRAM = /SET\s+(?:"_prog=(?:%~?dp0%?[\\/]?)?([^"\\\s]+?)(?:\.exe)?"|_prog=(?:%~?dp0%?[\\/]?)?([^"\\\s]+?)(?:\.exe)?)/iu
+const SHIM_COMMENT = /^(?:@?rem(?:\s|$)|::)/iu
+const SHIM_BOILERPLATE_LINE = new RegExp(
+  '^(?:' + [
+    '@?echo\\s+(?:off|on)',
+    '@?setlocal(?:\\s+enableextensions)?',
+    '@?endlocal',
+    '@?exit(?:\\s+\\/b)?(?:\\s+(?:%errorlevel%|0))?',
+    ':find_dp0',
+    ':start',
+    '@?goto\\s+:?start',
+    '@?call\\s+:find_dp0',
+    '@?set\\s+(?:"dp0=%~dp0"|dp0=%~dp0)',
+    '@?set\\s+(?:"_prog=(?:%~?dp0%?[\\\\/]?)?[A-Za-z0-9._-]+(?:\\.exe)?"|_prog=(?:%~?dp0%?[\\\\/]?)?[A-Za-z0-9._-]+(?:\\.exe)?)',
+    '@?set\\s+(?:"pathext=%pathext:[^"%]+%"|pathext=%pathext:[^"%\\s]+%)',
+    '@?if\\s+exist\\s+"%~?dp0%?[\\\\/]?[^\\\\/"%:]+\\.exe"\\s*\\(?',
+    '\\)?\\s*else\\s*\\(?',
+    '\\)',
+  ].join('|') + ')$',
+  'iu',
+)
+const SHIM_CMD_SHIM_PREFIX = /^(?:@?endlocal\s*&\s*(?:goto\s+#_undefined_#\s+2>nul\s*\|\|\s*title\s+%comspec%\s*&\s*)?)?/iu
+const SHIM_INVOKE_EXE = /^@?"([^"]+)"\s+%\*$/u
+const SHIM_INVOKE_QUOTED_RUNNER = /^@?"([^"]+)"\s+"([^"]+)"\s+%\*$/u
+const SHIM_INVOKE_BARE_RUNNER = /^@?([A-Za-z0-9._-]+)\s+"([^"]+)"\s+%\*$/u
+const SHIM_BATCH_BUILTINS = new Set(['call', 'cmd', 'cmd.exe', 'echo', 'for', 'goto', 'if', 'set', 'start'])
+const UNRESOLVED_BATCH_VAR = /%|![^!]+!/u
+// Allow real Windows paths/args (spaces, parentheses like `Program Files (x86)`, brackets, Unicode)
+// while rejecting cmd.exe metacharacters (`"`, `'`, `` ` ``, `&`, `|`, `<`, `>`, `^`, `%`, `!`, `;`, `$`, `*`, `?`, control chars).
+const CMD_SAFE = /^[\p{L}\p{N}_\-.:/\\=@+,~ ()[\]]*$/u
 
 export interface ResolvedSpawnLaunch {
   file: string
   args: string[]
   options?: Pick<SpawnOptions, 'windowsVerbatimArguments'>
+  env?: Record<string, string>
+}
+
+type ParsedShimInvocation =
+  | { kind: 'exe'; targetRaw: string }
+  | { kind: 'quoted-runner'; runnerRaw: string; targetRaw: string }
+  | { kind: 'bare-runner'; program: string; targetRaw: string }
+
+function expandStaticShimPath(rawPath: string, dir: string): string | undefined {
+  const trimmed = rawPath.trim()
+  if (!trimmed) return undefined
+  const stripped = trimmed.replace(/^%~?dp0%?[\\/]?/iu, '')
+  if (!stripped || UNRESOLVED_BATCH_VAR.test(stripped)) return undefined
+  return win32.resolve(dir, stripped)
+}
+
+function parseShimInvocation(line: string): ParsedShimInvocation | undefined {
+  const stripped = line.replace(SHIM_CMD_SHIM_PREFIX, '').trim()
+  const exeMatch = SHIM_INVOKE_EXE.exec(stripped)
+  if (exeMatch) {
+    return { kind: 'exe', targetRaw: exeMatch[1]! }
+  }
+  const quotedMatch = SHIM_INVOKE_QUOTED_RUNNER.exec(stripped)
+  if (quotedMatch) {
+    return { kind: 'quoted-runner', runnerRaw: quotedMatch[1]!, targetRaw: quotedMatch[2]! }
+  }
+  const bareMatch = SHIM_INVOKE_BARE_RUNNER.exec(stripped)
+  if (bareMatch) {
+    const program = bareMatch[1]!
+    if (SHIM_BATCH_BUILTINS.has(program.toLowerCase())) return undefined
+    return { kind: 'bare-runner', program, targetRaw: bareMatch[2]! }
+  }
+  return undefined
+}
+
+function quoteCmdToken(arg: string, isExecutable: boolean): string {
+  const needsQuotes = isExecutable
+    ? (arg === '' || /[ (),=]/.test(arg))
+    : (arg === '' || /[ (),]/.test(arg))
+  return needsQuotes ? `"${arg}"` : arg
 }
 
 function unwrapWindowsShim(
@@ -470,19 +540,63 @@ function unwrapWindowsShim(
   dir: string,
   deps: { exists: (p: string) => boolean; find: (name: string) => string | undefined },
 ): { file: string; script?: string } | undefined {
-  const line = shimContent.split(/\r?\n/u).filter((text) => text.includes('%*')).at(-1) ?? ''
-  const paths = [...line.matchAll(/"([^"]+)"/gu)].map((match) => match[1]!).filter(Boolean)
-  if (paths.length === 0) return undefined
-  const expand = (p: string) => win32.resolve(dir, p.replace(/^%~?dp0%?\\?/iu, ''))
-  const target = expand(paths.at(-1)!)
-  if (paths.length === 1 && /\.exe$/iu.test(target)) return { file: target }
-  const named = paths.length > 1 && paths[0] !== '%_prog%' ? expand(paths[0]!) : undefined
-  const program = SHIM_PROGRAM.exec(shimContent)?.[1] ?? 'node'
-  const runner = named !== undefined && deps.exists(named)
-    ? named
-    : deps.exists(win32.join(dir, `${program}.exe`))
-      ? win32.join(dir, `${program}.exe`)
-      : deps.find(program)
+  const lines = shimContent.replace(/^\uFEFF/u, '').split(/\r?\n/u)
+  const invocations: ParsedShimInvocation[] = []
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim()
+    if (!line || SHIM_COMMENT.test(line)) continue
+    if (line.includes('%*')) {
+      const parsed = parseShimInvocation(line)
+      if (!parsed) return undefined
+      invocations.push(parsed)
+      continue
+    }
+    if (!SHIM_BOILERPLATE_LINE.test(line)) {
+      return undefined
+    }
+  }
+
+  if (invocations.length === 0 || invocations.length > 2) return undefined
+
+  const expandedTargets = invocations.map((inv) => expandStaticShimPath(inv.targetRaw, dir))
+  const target = expandedTargets[0]
+  if (!target) return undefined
+  if (expandedTargets.some((t) => !t || t.toLowerCase() !== target.toLowerCase())) return undefined
+  if (!deps.exists(target)) return undefined
+
+  if (invocations.length === 1) {
+    const inv = invocations[0]!
+    if (inv.kind === 'exe') {
+      return /\.exe$/iu.test(target) ? { file: target } : undefined
+    }
+    if (inv.kind === 'bare-runner') {
+      const program = inv.program.replace(/\.exe$/iu, '')
+      const localRunner = win32.join(dir, `${program}.exe`)
+      const runner = deps.exists(localRunner) ? localRunner : deps.find(program)
+      return runner !== undefined && /\.exe$/iu.test(runner) ? { file: runner, script: target } : undefined
+    }
+    if (inv.runnerRaw.toLowerCase() === '%_prog%') {
+      const match = SHIM_PROGRAM.exec(shimContent)
+      const program = match?.[1] ?? match?.[2] ?? 'node'
+      const localRunner = win32.join(dir, `${program}.exe`)
+      const runner = deps.exists(localRunner) ? localRunner : deps.find(program)
+      return runner !== undefined && /\.exe$/iu.test(runner) ? { file: runner, script: target } : undefined
+    }
+    const named = expandStaticShimPath(inv.runnerRaw, dir)
+    return named !== undefined && /\.exe$/iu.test(named) && deps.exists(named)
+      ? { file: named, script: target }
+      : undefined
+  }
+
+  // Two `%*` lines: allow only the standard Yarn/pnpm `IF EXIST "%~dp0\<prog>.exe" ... ELSE <prog> ...` pair.
+  const [first, second] = invocations as [ParsedShimInvocation, ParsedShimInvocation]
+  if (first.kind !== 'quoted-runner' || second.kind !== 'bare-runner') return undefined
+  const program = second.program.replace(/\.exe$/iu, '')
+  const localRunner = win32.join(dir, `${program}.exe`)
+  const firstRunner = expandStaticShimPath(first.runnerRaw, dir)
+  if (!firstRunner || firstRunner.toLowerCase() !== localRunner.toLowerCase()) return undefined
+  const runner = deps.exists(localRunner) ? localRunner : deps.find(program)
   return runner !== undefined && /\.exe$/iu.test(runner) ? { file: runner, script: target } : undefined
 }
 
@@ -494,6 +608,7 @@ export function resolveSpawnLaunch(
     readFile?: (p: string, enc: BufferEncoding) => string
     exists?: (p: string) => boolean
     find?: (name: string) => string | undefined
+    comSpec?: string
   } = {},
 ): ResolvedSpawnLaunch {
   const platform = deps.platform ?? process.platform
@@ -515,9 +630,11 @@ export function resolveSpawnLaunch(
   if (![executable, ...args].every((arg) => CMD_SAFE.test(arg))) {
     throw new Error(`${win32.basename(executable)} is a batch file that cannot be started safely with these arguments.`)
   }
-  const line = [executable, ...args].map((arg) => (arg === '' || arg.includes(' ') ? `"${arg}"` : arg)).join(' ')
+  const line = [executable, ...args]
+    .map((arg, idx) => quoteCmdToken(arg, idx === 0))
+    .join(' ')
   return {
-    file: process.env['ComSpec'] ?? 'cmd.exe',
+    file: deps.comSpec ?? (process.env['ComSpec'] || process.env['COMSPEC'] || 'cmd.exe'),
     args: ['/d', '/s', '/c', `"${line}"`],
     options: { windowsVerbatimArguments: true },
   }
@@ -576,7 +693,7 @@ export function probeVersion(
     try {
       launch = resolveSpawnLaunch(executable, args)
       child = spawn(launch.file, launch.args, {
-        env: runEnv,
+        env: launch.env ? { ...runEnv, ...launch.env } : runEnv,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
         ...(launch.options ?? {}),
