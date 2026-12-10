@@ -1,15 +1,16 @@
-## AnywhereAI v0.1.1
+## AnywhereAI v0.1.2
 
 Personal, self-hosted AI chief of staff for work and life — across macOS, Windows, Linux, Android, iOS, and 24/7 Linux servers.
 
 ---
 
-### What's New in v0.1.1 / 更新内容
+### What's New in v0.1.2 / 更新内容
 
-- **Linux Server Vault Stability ([#18](https://github.com/Fanzy27/AnywhereAI/issues/18), [#20](https://github.com/Fanzy27/AnywhereAI/pull/20))**: Replaced Node's Linux `fs.watch(..., { recursive: true })` with a safe per-directory watcher in `MarkdownVault` that skips hidden/temp directories and symlinks and ignores transient `EACCES`/`ENOENT` errors — eliminating unexpected `anywhereai-core` crashes during cross-user atomic Vault writes.
-- **Vault Observation Retry & Chat Notice Hygiene ([#19](https://github.com/Fanzy27/AnywhereAI/issues/19), [#20](https://github.com/Fanzy27/AnywhereAI/pull/20))**: Added bounded exponential-backoff retries on transient `core.vault.observe` disconnects, stopped spamming red sync banners into chat for read-only/synchronous tool observations, and clarified `cx.notice.vaultSync` copy.
-- **Reconnect Receipt Delivery & Session Continuity ([#13](https://github.com/Fanzy27/AnywhereAI/issues/13), [#14](https://github.com/Fanzy27/AnywhereAI/issues/14), [#15](https://github.com/Fanzy27/AnywhereAI/pull/15))**: Fixed turn-ordinal collisions after device reconnects so automatic dispatch receipts reliably wake Chief/Project Bots; preserved running device sessions across transient network/SSH drops and automatically resynced state upon reconnect.
-- **Local `dsh` CLI Execution Agent (`dsh-acp`) ([#17](https://github.com/Fanzy27/AnywhereAI/pull/17))**: Added support for discovering and running a locally installed `dsh` CLI (`dsh acp`) as a native execution agent alongside Claude Code, Codex, Cursor, and Antigravity.
+- **Bot Execution Platform & Isolated Executors**: Server-authoritative Bot Registry with lossless `server ↔ local` execution mode switching and handoff, isolated Claude Code / Codex / Antigravity ACP executors with per-Bot credentials, circuit-breaker fallback, external webhook/Remote-MCP Bot connectors, and multi-version CLI profiles (`agent-profiles.json`).
+- **Four Security Gates (Host & Vault Hardening)**: Dedicated per-Bot token kinds (`chief`/`monitor`/`reporter`/`project`/`custom`/`external`), end-to-end `agent_access` & `sealed/` document visibility enforcement, Linux `anywhereai`/`anywhereai-chief` systemd user isolation, and strict write path guards with disk rollback.
+- **In-App Updates & Safe Server Upgrades**: Desktop in-app updater (SHA-256 + Ed25519 manifest + macOS TeamID verification) and one-click SSH server upgrade (`ops/upgrade-server.sh`) with automatic pre-upgrade PostgreSQL backup, atomic release swap, and automatic rollback on failure.
+- **UX & Collaboration Upgrades Across All Views**: Redesigned Bot executor picker & settings, in-chat inline acceptance cards and work-order collaboration, middle-node session fork support, LiveDoc editing/diff/multimodal blocks, Todo Kanban board, full Calendar editor, Inbox triage & snooze, mobile swipe gestures & pull-to-refresh, and unified diagnostics.
+- **Faster Startup & Reconnect Reliability**: Local and SSH-relayed devices now come online immediately without blocking on 25s CLI cold-start catalog probes; Chief startup reconciles Bot effort levels safely against provider capabilities so incompatible settings never crash-loop server Bots.
 
 ---
 
