@@ -1,16 +1,15 @@
-## AnywhereAI v0.1.2
+## AnywhereAI v0.1.3
 
 Personal, self-hosted AI chief of staff for work and life — across macOS, Windows, Linux, Android, iOS, and 24/7 Linux servers.
 
 ---
 
-### What's New in v0.1.2 / 更新内容
+### What's New in v0.1.3 / 更新内容
 
-- **Bot Execution Platform & Isolated Executors**: Server-authoritative Bot Registry with lossless `server ↔ local` execution mode switching and handoff, isolated Claude Code / Codex / Antigravity ACP executors with per-Bot credentials, circuit-breaker fallback, external webhook/Remote-MCP Bot connectors, and multi-version CLI profiles (`agent-profiles.json`).
-- **Four Security Gates (Host & Vault Hardening)**: Dedicated per-Bot token kinds (`chief`/`monitor`/`reporter`/`project`/`custom`/`external`), end-to-end `agent_access` & `sealed/` document visibility enforcement, Linux `anywhereai`/`anywhereai-chief` systemd user isolation, and strict write path guards with disk rollback.
-- **In-App Updates & Safe Server Upgrades**: Desktop in-app updater (SHA-256 + Ed25519 manifest + macOS TeamID verification) and one-click SSH server upgrade (`ops/upgrade-server.sh`) with automatic pre-upgrade PostgreSQL backup, atomic release swap, and automatic rollback on failure.
-- **UX & Collaboration Upgrades Across All Views**: Redesigned Bot executor picker & settings, in-chat inline acceptance cards and work-order collaboration, middle-node session fork support, LiveDoc editing/diff/multimodal blocks, Todo Kanban board, full Calendar editor, Inbox triage & snooze, mobile swipe gestures & pull-to-refresh, and unified diagnostics.
-- **Faster Startup & Reconnect Reliability**: Local and SSH-relayed devices now come online immediately without blocking on 25s CLI cold-start catalog probes; Chief startup reconciles Bot effort levels safely against provider capabilities so incompatible settings never crash-loop server Bots.
+- **Per-Bot Permission Modes (`permissionMode` / `permissionModeId`)**: Added first-class permission mode persistence and executor propagation across Protocol, Core (`0087_bot_permission_mode.sql`, `0089_bot_permission_mode_id.sql`), Node adapters (Claude, Codex, ACP), and Bot Settings / Executor UI.
+- **Persistent SSH Relay Bridge (`ssh-persistent-bridge.ts`)**: Introduced a persistent SSH bridge for remote relay hosts to reduce per-operation SSH overhead and improve remote session/file stability.
+- **Cross-Device Session Unread Sync (`0088_session_last_unread.sql`)**: Added server-backed session unread tracking and synchronized unread indicators across desktop, web, and mobile chat views.
+- **Codex Pool & Runtime Policy Improvements**: Refined `codex-pool` / adapter in-place configuration, host command plans, and Bot runtime policies.
 
 ---
 
