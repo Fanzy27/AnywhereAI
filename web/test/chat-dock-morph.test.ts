@@ -105,6 +105,26 @@ test('Desktop merged single-rail icon dock wiring preserves Shell rail merge, al
   assert.ok(chatSrc.includes('createMenuPopoverRef') && chatSrc.includes('data-testid="bots-create-menu"'), 'bots create menu portals cleanly to document.body above sidebar list')
   assert.match(chatCss, /\.chat-list\[data-dock-morph="on"\]\s+\.chat-bots-empty-hint\s*\{[^}]*overflow:\s*hidden/s, 'empty Bot hint collapses smoothly during dock morph')
   assert.match(chatCss, /\.chat-list\[data-dock-mode="on"\]\s+\.chat-bots-empty-hint\s*\{[^}]*display:\s*none/s, 'empty Bot hint is hidden in collapsed 68px icon dock')
+  assert.match(
+    chatCss,
+    /\.chat-list\[data-dock-morph="on"\]\s+\.chat-sessions-scroll,\s*\.chat-list\[data-dock-mode="on"\]\s+\.chat-sessions-scroll\s*\{[^}]*scrollbar-gutter:\s*auto;[^}]*scrollbar-width:\s*none;/s,
+    'collapsed/morphing 68px dock drops scrollbar-gutter and hides classic scrollbars so bot tiles never shear on the right',
+  )
+  assert.match(
+    chatCss,
+    /\.chat-list\[data-dock-morph="on"\]\s+\.chat-sessions-scroll::-webkit-scrollbar,\s*\.chat-list\[data-dock-mode="on"\]\s+\.chat-sessions-scroll::-webkit-scrollbar\s*\{[^}]*display:\s*none;/s,
+    'collapsed/morphing dock hides webkit scrollbar track width too',
+  )
+  assert.match(
+    chatCss,
+    /\.chat-list\[data-dock-mode="on"\]\s+\[data-bot-card="true"\]\s*\{[^}]*overflow:\s*visible;/s,
+    'settled dock bot cards keep badges and scaled tiles unclipped',
+  )
+  assert.match(
+    chatCss,
+    /\.chat-list\[data-dock-enabled="on"\]\s+\[data-bot-card="true"\][\s\S]*?padding-left:\s*calc\(9px - 4px \* var\(--chat-dock-ease, 0\)\);[\s\S]*?padding-right:\s*calc\(9px - 4px \* var\(--chat-dock-ease, 0\)\);/,
+    'docked 48px bot card uses symmetric 5px horizontal padding around the 36px tile (1+5+36+5+1=48)',
+  )
 
   const dockKeys = Object.keys(zhChat).filter((k) => k.startsWith('chat.dock.'))
   assert.ok(dockKeys.length >= 6, 'chat.dock.* i18n keys added')

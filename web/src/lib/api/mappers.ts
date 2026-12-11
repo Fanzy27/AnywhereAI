@@ -32,7 +32,7 @@ export interface HubDeviceMeta {
   remoteHome?: string
   [k: string]: unknown
 }
-export interface HubAgent { id: string; deviceId: string; deviceName: string; deviceOnline: boolean; deviceMeta?: HubDeviceMeta; kind: string; name?: string; role?: string; instructions?: string | null; color?: string | null; botId?: string; botStatus?: 'active' | 'disabled' | 'deleted'; executionMode?: 'server' | 'local'; executorKind?: 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp'; executorEngine?: 'dsh' | 'claude' | 'codex' | 'antigravity' | 'external' | 'other'; hostDeviceId?: string | null; hostAgentId?: string | null; primarySessionId?: string | null; runtimeHealth?: 'healthy' | 'degraded' | 'circuit_open'; projectId?: string; state: string; loginHint?: string; loginCommand?: string; resumeCommand?: string; defaultModes?: AgentModeDecl[]; defaultPermission?: 'read' | 'write' | 'full'; preferences?: AgentPreferences; engine?: { runtime?: string; version?: string; model?: string }; capabilities?: { fork?: 'native' | 'snapshot' | 'none'; ask?: AskMode[]; compact?: boolean; steer?: boolean; queue?: { supported?: boolean; durable?: boolean }; commands?: boolean; skills?: boolean; planMode?: boolean; awaitingModel?: boolean }; delivery?: AgentDeliveryCapabilities }
+export interface HubAgent { id: string; deviceId: string; deviceName: string; deviceOnline: boolean; deviceMeta?: HubDeviceMeta; kind: string; name?: string; role?: string; instructions?: string | null; color?: string | null; botId?: string; botStatus?: 'active' | 'disabled' | 'deleted'; permissionMode?: 'read' | 'write' | 'full'; permissionModeId?: string | null; executionMode?: 'server' | 'local'; executorKind?: 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp'; executorEngine?: 'dsh' | 'claude' | 'codex' | 'antigravity' | 'external' | 'other'; hostDeviceId?: string | null; hostAgentId?: string | null; primarySessionId?: string | null; runtimeHealth?: 'healthy' | 'degraded' | 'circuit_open'; projectId?: string; state: string; loginHint?: string; loginCommand?: string; resumeCommand?: string; defaultModes?: AgentModeDecl[]; defaultPermission?: 'read' | 'write' | 'full'; preferences?: AgentPreferences; engine?: { runtime?: string; version?: string; model?: string }; capabilities?: { fork?: 'native' | 'snapshot' | 'none'; ask?: AskMode[]; compact?: boolean; steer?: boolean; queue?: { supported?: boolean; durable?: boolean }; commands?: boolean; skills?: boolean; planMode?: boolean; awaitingModel?: boolean }; delivery?: AgentDeliveryCapabilities }
 /** `presence` / `tools` / `meta` are what the device declared in `node.hello` (GET /devices passes them through). */
 export interface HubDevice { id: string; name: string; platform: string; createdAt: number; revoked: boolean; online: boolean; role?: 'device' | 'client'; clientKind?: string; appVersion?: string; lastUsedAt?: number; presence?: { state?: string; lastActivityAt?: number; focusApp?: string; battery?: number; active?: boolean } | null; tools?: { name?: string; tier?: string; description?: string }[]; agents: unknown[]; meta?: HubDeviceMeta }
 
@@ -44,6 +44,7 @@ export interface SessionExtras {
   titleSource?: SessionTitleSource
   pendingCount?: number
   lastReadAt?: number
+  lastUnreadAt?: number
   lastTurnReason?: 'done' | 'cancelled' | 'error' | 'overflow'
   planMode?: boolean
   modeId?: string
@@ -146,7 +147,8 @@ export function mapAgent(a: HubAgent): Agent {
   const isBotKind = kind === 'super' || kind === 'server-bot'
   const fallbackRole = isBotKind ? '' : [a.deviceName, rt, a.engine?.version].filter(Boolean).join(' ')
   const preferences = parseAgentPreferences(a.preferences)
-  const defaultPermission = preferences?.permissionMode ?? a.defaultPermission
+  const permissionMode = a.permissionMode === 'read' || a.permissionMode === 'write' || a.permissionMode === 'full' ? a.permissionMode : undefined
+  const defaultPermission = preferences?.permissionMode ?? permissionMode ?? a.defaultPermission
   const delivery = (a.delivery || a.capabilities) ? deriveAgentDelivery(a) : undefined
   return {
     id: uiAgentId(a.deviceId, a.id), name: a.name ?? rt, role: a.role ?? fallbackRole, kind, deviceId: a.deviceId, ...(a.deviceName ? { deviceName: a.deviceName } : {}),
@@ -174,6 +176,8 @@ export function mapAgent(a: HubAgent): Agent {
     ...(a.capabilities?.awaitingModel === true ? { awaitingModel: true } : {}),
     ...(str(a.botId) ? { botId: str(a.botId)! } : {}),
     ...(a.botStatus ? { botStatus: a.botStatus } : {}),
+    ...(permissionMode ? { permissionMode } : {}),
+    ...(str(a.permissionModeId) ? { permissionModeId: str(a.permissionModeId)! } : {}),
     ...(str(a.instructions) ? { instructions: str(a.instructions)! } : {}),
     ...(str(a.color) ? { color: str(a.color)! } : {}),
     ...(a.executionMode ? { executionMode: a.executionMode } : {}),
@@ -199,6 +203,7 @@ export function mapSession(s: SessionMeta): MappedSession {
     ...(s.executorKind ? { executorKind: s.executorKind } : {}),
     lastAt: iso(s.lastAt ?? s.createdAt),
     ...(typeof s.lastReadAt === 'number' && s.lastReadAt > 0 ? { lastReadAt: s.lastReadAt } : {}),
+    ...(typeof s.lastUnreadAt === 'number' && Number.isFinite(s.lastUnreadAt) && s.lastUnreadAt >= 0 ? { lastUnreadAt: s.lastUnreadAt } : {}),
     ...(s.queued ? { queued: s.queued } : {}),
     ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}),
     ...(s.titleSource ? { titleSource: s.titleSource } : {}), ...(typeof s.pendingCount === 'number' ? { pendingCount: s.pendingCount } : {}), ...(s.lastTurnReason ? { lastTurnReason: s.lastTurnReason } : {}),

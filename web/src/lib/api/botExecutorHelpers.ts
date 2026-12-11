@@ -7,6 +7,7 @@
 export type BotExecutionMode = 'server' | 'local'
 export type BotExecutorKind = 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp'
 export type BotExecutorEngine = 'dsh' | 'claude' | 'codex' | 'antigravity' | 'external' | 'other'
+export type BotPermissionMode = 'read' | 'write' | 'full'
 export type CapabilityStatus = 'full' | 'degraded' | 'rejected'
 export type CapabilityItemStatus = 'supported' | 'prompt_compensated' | 'degraded' | 'unsupported'
 export type CapabilityItemLevel = 'native' | 'prompt_compensated' | 'degraded' | 'unsupported'
@@ -163,6 +164,8 @@ export interface BotRegistryRecordView {
   color?: string | null
   model?: string | null
   effort?: string | null
+  permissionMode?: BotPermissionMode
+  permissionModeId?: string | null
   reportsTo?: string | null
   projectId?: string | null
   executionMode: BotExecutionMode
@@ -190,6 +193,8 @@ export interface BotUpdatePatch {
   color?: string | null
   model?: string | null
   effort?: string | null
+  permissionMode?: BotPermissionMode
+  permissionModeId?: string | null
   reportsTo?: string | null
   status?: 'active' | 'disabled'
 }

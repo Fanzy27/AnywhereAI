@@ -48,7 +48,7 @@ import { deepLinkProjectIdOf, draftAgentOf, draftParamOf, draftProjectOf, projec
 import { isUntitled, sessionTitle } from '../../features/chat/sessionTitle'
 import { resolveSessionAgent } from '../../features/chat/sessionAgent'
 import { computeLivePreviews, isNonNormalPrivacy, stripPreviewText } from '../../features/chat/sessionPreview'
-import { computeLiveUnreadMap, pendingServerReadWatermark } from '../../features/chat/sessionUnread'
+import { computeLegacyInitialSeenAt, computeLiveUnreadMap, pendingServerReadWatermark, sessionUnreadAtMs } from '../../features/chat/sessionUnread'
 import { permissionEngineOf, permissionLabel, permissionView } from '../../features/chat/permissionLabel'
 import { BotCreate } from '../../features/chat/BotCreate'
 import { BotSettingsModal, type BotSettingsTab } from '../../features/bots/BotSettingsModal'
@@ -366,16 +366,17 @@ function ChatPageInner({ param, go }: PageProps) {
   // Pinned conversations: a UI preference (no hub field); DSH-style, pinned rows sort first.
   const [pinnedIds, setPinnedIds] = useState<string[]>(() => { try { const v = JSON.parse(localStorage.getItem('aa.pinned.v1') || '[]'); return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [] } catch { return [] } })
   const pinned = useMemo(() => new Set(pinnedIds), [pinnedIds])
-  // Live unread: a session finished since we last looked at it (synced via hub `lastReadAt`, with localStorage fallback).
-  const [seenAt, setSeenAt] = useState<Record<string, number>>(() => { try { const v = JSON.parse(localStorage.getItem('aa.session-seen.v1') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} } })
+  // Live unread: a session produced a new user-facing reply since we last looked at it (synced via hub `lastReadAt` / `lastUnreadAt`, with server-timestamp localStorage fallback).
+  const [seenAt, setSeenAt] = useState<Record<string, number>>(() => { try { const v = JSON.parse(localStorage.getItem('aa.session-seen.v2') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} } })
   const syncedReadRef = useRef<Record<string, number>>({})
   const activelyViewing = useDocActiveViewing(activePage, phone)
   const markSeen = useCallback((id: string, atMs?: number) => {
-    const stamp = Math.max(Date.now(), typeof atMs === 'number' && Number.isFinite(atMs) ? atMs : 0)
+    const stamp = typeof atMs === 'number' && Number.isFinite(atMs) && atMs > 0 ? Math.trunc(atMs) : 0
+    if (stamp <= 0) return
     setSeenAt((current) => {
       if ((current[id] ?? 0) >= stamp) return current
       const next = { ...current, [id]: stamp }
-      try { localStorage.setItem('aa.session-seen.v1', JSON.stringify(next)) } catch { /* storage blocked: the dot reappears next launch */ }
+      try { localStorage.setItem('aa.session-seen.v2', JSON.stringify(next)) } catch { /* storage blocked: the dot reappears next launch */ }
       return next
     })
   }, [])
@@ -620,22 +621,25 @@ function ChatPageInner({ param, go }: PageProps) {
       setDraft(chiefSession.id, { text, attachments: [] })
     }
   }, [liveOn, chiefSession, setDraft])
-  /** First visit after this feature shipped: everything older counts as read; only completions from now on get a dot. */
+  /** First visit against a legacy hub without `lastUnreadAt`: seed existing rows from their own server `lastAt` (never client `Date.now()`). */
   const seenInitialized = useRef(false)
   useEffect(() => {
     if (seenInitialized.current || liveOn === false || sessions.length === 0) return
     seenInitialized.current = true
     try {
-      const initialized = localStorage.getItem('aa.session-seen.init.v1') === '1'
+      const initialized = localStorage.getItem('aa.session-seen.init.v2') === '1'
       if (!initialized) {
-        const now = Date.now()
-        const seeded: Record<string, number> = {}
-        for (const s of sessions) seeded[s.id] = now
-        setSeenAt(seeded)
-        localStorage.setItem('aa.session-seen.v1', JSON.stringify(seeded))
-        localStorage.setItem('aa.session-seen.init.v1', '1')
+        const seeded = computeLegacyInitialSeenAt(sessions)
+        if (Object.keys(seeded).length > 0) {
+          setSeenAt((current) => {
+            const merged = { ...seeded, ...current }
+            try { localStorage.setItem('aa.session-seen.v2', JSON.stringify(merged)) } catch { /* storage blocked */ }
+            return merged
+          })
+        }
+        localStorage.setItem('aa.session-seen.init.v2', '1')
       }
-    } catch { /* storage blocked: the feature still works for this session, the dots may start noisy next launch */ }
+    } catch { /* storage blocked: the feature still works for this session */ }
   }, [liveOn, sessions])
   // Warm the sessions the user is most likely to open next:
   //  1. Pre-hydrate local IndexedDB cache for the top 15 recent sessions (0 bytes network -> instant 0ms paint on tap).
@@ -786,12 +790,15 @@ function ChatPageInner({ param, go }: PageProps) {
   const selectedSeenId = selected?.id
   const selectedSeenLastAt = selected?.lastAt
   const selectedSeenLastReadAt = selected?.lastReadAt
+  const selectedSeenLastUnreadAt = selected?.lastUnreadAt
   const selectedSeenState = selected?.state
+  const selectedSeenWorkingMode = selected?.workingMode
   useEffect(() => {
     const current = selectedSeenRef.current
     if (!current || !activelyViewing || !liveOn) return
-    const lastAtMs = new Date(current.lastAt).getTime()
-    markSeen(current.id, Number.isFinite(lastAtMs) ? lastAtMs : undefined)
+    if (current.state === 'running' && current.workingMode !== 'monitoring') return
+    const unreadAtMs = sessionUnreadAtMs(current)
+    if (unreadAtMs > 0) markSeen(current.id, unreadAtMs)
     if (current.id === createdPending?.id) return
     const wm = pendingServerReadWatermark(current, syncedReadRef.current)
     if (wm === null) return
@@ -799,7 +806,7 @@ function ChatPageInner({ param, go }: PageProps) {
     void markLiveSessionRead(current.id, wm).then((meta) => {
       if (!meta && syncedReadRef.current[current.id] === wm) delete syncedReadRef.current[current.id]
     })
-  }, [selectedSeenId, selectedSeenLastAt, selectedSeenLastReadAt, selectedSeenState, activelyViewing, liveOn, createdPending?.id, markSeen])
+  }, [selectedSeenId, selectedSeenLastAt, selectedSeenLastReadAt, selectedSeenLastUnreadAt, selectedSeenState, selectedSeenWorkingMode, activelyViewing, liveOn, createdPending?.id, markSeen])
   useReportViewedTarget(
     'chat',
     activelyViewing && selected && selected.id !== createdPending?.id
@@ -3930,6 +3937,7 @@ export const SessionList = memo(function SessionList({
       selectedAgentId === agent.id
       || (selectedId && latest?.id === selectedId),
     )
+    const isUnread = Boolean(latest && !isSelected && unread[latest.id])
     const pendingCount = latest?.pendingCount ?? 0
     const dotTone = offline
       ? 'is-offline'
@@ -4045,13 +4053,17 @@ export const SessionList = memo(function SessionList({
             {pendingCount > 0 ? (
               <span className="chat-bot-tile-badge">{pendingCount > 9 ? '9+' : pendingCount}</span>
             ) : (
-              <span className={cx('chat-bot-tile-dot', dotTone)} />
+              <span className={cx('chat-bot-tile-dot', isUnread && displayState === 'idle' && !awaitingModel ? 'is-unread' : dotTone)} />
             )}
           </span>
           <span className="chat-bot-card-body">
             <span className="chat-bot-card-l1">
-              <span className="chat-bot-card-name">{agent.name}</span>
-              <span className={cx('chat-bot-dot', dotTone)} title={stateLabel} aria-hidden />
+              <span className={cx('chat-bot-card-name', isUnread && 'is-unread')}>{agent.name}</span>
+              {isUnread && displayState === 'idle' && !awaitingModel && pendingCount === 0 ? (
+                <span className="chat-state-unread" role="img" aria-label={t('cx.unread')} />
+              ) : (
+                <span className={cx('chat-bot-dot', dotTone)} title={stateLabel} aria-hidden />
+              )}
             </span>
             {subtitle && <span className="chat-bot-card-sub">{subtitle}</span>}
             {renderProgressPill(pendingCount)}
@@ -4235,7 +4247,7 @@ export const SessionList = memo(function SessionList({
           <span className="chat-bot-card-body chat-keeper-copy">
             <span className="chat-bot-card-l1 chat-keeper-l1">
               <span className={cx('chat-bot-card-name chat-keeper-name', isUnread && 'is-unread')}>{keeperLabel}</span>
-              {isUnread && displayState === 'idle' && progressCount === 0 ? (
+              {isUnread && displayState === 'idle' && pendingCount === 0 ? (
                 <span className="chat-state-unread" role="img" aria-label={t('cx.unread')} />
               ) : (
                 <span className={cx('chat-bot-dot', dotTone)} title={stateLabel} aria-hidden />
@@ -4278,13 +4290,41 @@ export const SessionList = memo(function SessionList({
   let otherPending = 0
   let otherRunning = 0
   let otherMonitoring = 0
+  let otherUnread = false
   for (const s of unassignedSessions) {
     if (s.workingMode === 'monitoring') otherMonitoring++
     else if (s.state === 'running') otherRunning++
     const p = s.pendingCount ?? 0
     if (s.state === 'waiting_user' || p > 0) otherPending += p > 0 ? p : 1
+    if (unread[s.id]) otherUnread = true
   }
   const otherSelectedInside = unassignedSessions.some((s) => s.id === selectedId)
+
+  const botsTabHasUnread = (() => {
+    if (superAgent) {
+      const latest = findLatestAgentSession(superAgent, visibleSessions)
+      if (latest && latest.id !== selectedId && unread[latest.id]) return true
+    }
+    for (const entry of projectKeepers) {
+      if (entry.botSession && entry.botSession.id !== selectedId && unread[entry.botSession.id]) return true
+    }
+    for (const bot of customBots) {
+      const latest = findLatestAgentSession(bot, visibleSessions)
+      if (latest && latest.id !== selectedId && unread[latest.id]) return true
+    }
+    return false
+  })()
+
+  const projectsTabHasUnread = (() => {
+    for (const s of pinnedSessions) if (unread[s.id]) return true
+    for (const g of projectGroups) {
+      const ke = keeperByProjectId.get(g.project.id)
+      if (ke?.botSession && ke.botSession.id !== selectedId && unread[ke.botSession.id]) return true
+      for (const s of g.sessions) if (unread[s.id]) return true
+    }
+    if (otherUnread) return true
+    return false
+  })()
 
   const dockNavItems: { id: PageId; icon: typeof MessageCircle; label: string; badge?: number }[] = [
     { id: 'chat', icon: MessageCircle, label: t('nav.chat') },
@@ -4334,6 +4374,9 @@ export const SessionList = memo(function SessionList({
           >
             <Bot size={14} strokeWidth={1.85} aria-hidden />
             <span>{t('chat.tabs.bots')}</span>
+            {activeTab !== 'bots' && botsTabHasUnread && (
+              <span className="chat-state-unread chat-tab-unread" data-testid="bots-tab-unread" role="img" aria-label={t('cx.unread')} />
+            )}
           </button>
           <button
             type="button"
@@ -4345,14 +4388,16 @@ export const SessionList = memo(function SessionList({
           >
             <Folder size={13.5} strokeWidth={1.85} aria-hidden />
             <span>{t('chat.tabs.projects')}</span>
-            {projectsTabBadge.activeCount > 0 && (
+            {projectsTabBadge.activeCount > 0 ? (
               <span
                 className={cx('chat-tab-badge', projectsTabBadge.waitingCount > 0 && 'is-waiting')}
                 data-testid="projects-tab-badge"
               >
                 {projectsTabBadge.activeCount}
               </span>
-            )}
+            ) : activeTab !== 'projects' && projectsTabHasUnread ? (
+              <span className="chat-state-unread chat-tab-unread" data-testid="projects-tab-unread" role="img" aria-label={t('cx.unread')} />
+            ) : null}
           </button>
         </div>
         <div className="chat-tab-actions">
@@ -4899,6 +4944,7 @@ export const SessionList = memo(function SessionList({
                     const projDeviceOffline = projDevice ? projDevice.state === 'offline' : p.deviceOnline === false
                     const collapsedPending = g.pendingApprovals > 0 ? g.pendingApprovals : keeperPending
                     const collapsedRunning = g.runningCount > 0 || keeperDisplayState === 'working'
+                    const collapsedUnread = keeperUnread || g.sessions.some((s) => Boolean(unread[s.id]))
                     const buildProjectMenu = (): ContextMenuEntry[] => {
                       const items: ContextMenuEntry[] = [
                         {
@@ -5047,7 +5093,7 @@ export const SessionList = memo(function SessionList({
                                     <Loader2 size={13} className="cx-spin chat-proj-spin" aria-label={t('chat.s.running')} />
                                   ) : g.monitoringCount > 0 ? (
                                     <span className="orca-monitoring-dot" role="status" aria-label={t('chat.s.monitoring')} />
-                                  ) : keeperUnread ? (
+                                  ) : collapsedUnread ? (
                                     <span className="chat-state-unread" role="img" aria-label={t('cx.unread')} />
                                   ) : (
                                     <span className="chat-proj-count">{g.totalCount}</span>
@@ -5248,6 +5294,8 @@ export const SessionList = memo(function SessionList({
                             <Loader2 size={13} className="cx-spin chat-proj-spin" aria-label={t('chat.s.running')} />
                           ) : !tempSessionsOpen && otherMonitoring > 0 ? (
                             <span className="orca-monitoring-dot" role="status" aria-label={t('chat.s.monitoring')} />
+                          ) : !tempSessionsOpen && otherUnread ? (
+                            <span className="chat-state-unread" role="img" aria-label={t('cx.unread')} />
                           ) : unassignedSessions.length > 0 ? (
                             <span className="chat-proj-count">{unassignedSessions.length}</span>
                           ) : null}
@@ -5572,11 +5620,13 @@ export const SessionList = memo(function SessionList({
                   <Folder size={14} strokeWidth={1.8} aria-hidden />
                   <span>{t('chat.dock.projectsView')}</span>
                 </span>
-                {projectsTabBadge.activeCount > 0 && (
+                {projectsTabBadge.activeCount > 0 ? (
                   <span className={cx('chat-tab-badge', projectsTabBadge.waitingCount > 0 && 'is-waiting')}>
                     {projectsTabBadge.activeCount}
                   </span>
-                )}
+                ) : projectsTabHasUnread ? (
+                  <span className="chat-state-unread" role="img" aria-label={t('cx.unread')} />
+                ) : null}
               </button>
 
               <button

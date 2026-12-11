@@ -69,6 +69,8 @@ export interface Agent {
   /** Authoritative server Bot Registry metadata (present for super / server-bot agents). */
   botId?: string
   botStatus?: 'active' | 'disabled' | 'deleted'
+  permissionMode?: 'read' | 'write' | 'full'
+  permissionModeId?: string
   instructions?: string
   color?: string
   executionMode?: 'server' | 'local'
@@ -177,6 +179,8 @@ export interface Session {
   lastAt: string
   /** Cross-device read watermark from hub (epoch ms); synced across desktop & mobile clients. */
   lastReadAt?: number
+  /** Authoritative timestamp (epoch ms) of the latest user-facing unread-worthy reply/completion (0 = none yet). */
+  lastUnreadAt?: number
   queued?: number                   // messages waiting for the current turn to finish
   todoIds?: string[]                // todos this session works on (a todo has many sessions over time; a session ≥ 0 todos)
   /** Model / reasoning effort the session runs with (device catalogue; absent = engine default). */

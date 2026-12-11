@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { ArrowUpRight, ChevronRight, Settings } from 'lucide-react'
 import { botMemoryPath, botProfilePath } from '../../../../packages/docs/src/botOrg'
+import { nativeModeForTier, permissionCatalogFor } from '../../../../packages/protocol/src/permission-modes.ts'
 import type { Agent, ProjectView } from '../../data/types'
 import type { PageProps } from '../../App'
 import { hubClient, useLiveMode } from '../../lib/api'
@@ -18,7 +19,8 @@ import { basenameOfPath } from '../../lib/api/projects'
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
 import { BotAvatar, BrandIcon, Dot, cx } from '../../ui'
-import { formatEffortLabel } from '../chat/botUi'
+import { formatEffortLabel, isBuiltinWorkerBot } from '../chat/botUi'
+import { resolveModeLabel } from '../chat/modeControl'
 import { executorEngineDisplayName } from '../../lib/api/botExecutors'
 import type { BotSettingsTab } from '../bots/BotSettingsModal'
 import { openDocQuickPreview } from '../docs/docQuickPreview'
@@ -358,6 +360,21 @@ export function BotInfoTab({
     return executorEngineDisplayName(agent.executorEngine, kind)
   }, [agent.executorEngine, agent.executorKind, agent.runtime, liveOn, t])
 
+  const permissionDisplayName = useMemo(() => {
+    if (isBuiltinWorkerBot(agent) || agent.executorKind === 'external-mcp') return ''
+    const isKeeper = Boolean(project || agent.projectId)
+    if (isKeeper && agent.executorKind !== 'local-cli' && agent.executorKind !== 'acp') return ''
+    const raw = agent.permissionMode ?? agent.defaultPermission ?? (liveOn || isChief || isKeeper ? 'full' : undefined)
+    if (raw !== 'full' && raw !== 'write' && raw !== 'read') return ''
+    const engine = agent.executorEngine ?? (agent.runtime === 'dsh' ? 'dsh' : agent.runtime) ?? 'dsh'
+    const modeId = agent.permissionModeId || nativeModeForTier(engine, raw)
+    if (modeId) {
+      const catMode = permissionCatalogFor(engine)?.modes.find((m) => m.id === modeId)
+      return resolveModeLabel(catMode ?? { id: modeId, label: modeId }, t)
+    }
+    return t(`botSettings.permission.${raw}.short`)
+  }, [project, agent, liveOn, isChief, t])
+
   const docEntries = useMemo(() => {
     const memCleaned = cleanMemoryMarkdown(docsState.memory.body)
     const memCount = countMemoryEntries(memCleaned)
@@ -423,7 +440,7 @@ export function BotInfoTab({
     return list
   }, [docsState, projectNotePath, projectNoteMeta, memoryPath, globalMemoryPath, profilePath, t])
 
-  const hasRuntimeTags = Boolean(hostLabel || engineLabel || modelDisplayName || modelConfig?.awaitingModel)
+  const hasRuntimeTags = Boolean(hostLabel || engineLabel || modelDisplayName || permissionDisplayName || modelConfig?.awaitingModel)
   const hostOnlineState = project
     ? (project.deviceOnline === false ? 'offline' : project.deviceOnline === true ? 'online' : undefined)
     : undefined
@@ -516,6 +533,11 @@ export function BotInfoTab({
                   {effortDisplayName}
                 </span>
               )}
+              {permissionDisplayName && (
+                <span className="aa-botinfo-tag" data-testid="botinfo-permission-field" aria-label={t('botSettings.permission.label')}>
+                  {permissionDisplayName}
+                </span>
+              )}
             </span>
             <ChevronRight size={13} className="aa-botinfo-chev" aria-hidden />
           </button>
@@ -535,6 +557,11 @@ export function BotInfoTab({
               {effortDisplayName && (
                 <span className="aa-botinfo-tag" data-testid="botinfo-effort-field" aria-label={t('wb.info.effort')}>
                   {effortDisplayName}
+                </span>
+              )}
+              {permissionDisplayName && (
+                <span className="aa-botinfo-tag" data-testid="botinfo-permission-field" aria-label={t('botSettings.permission.label')}>
+                  {permissionDisplayName}
                 </span>
               )}
             </span>

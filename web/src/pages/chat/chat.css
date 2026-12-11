@@ -1312,6 +1312,11 @@
   background: var(--warn-soft);
   color: var(--warn);
 }
+.chat-tab-unread {
+  flex: none;
+  width: 6px;
+  height: 6px;
+}
 
 /* ---- Bot Tab layout (Plan A: zero-heading flat Bot list with 34px icons & soft reply previews) ---- */
 .chat-bots-pane {
@@ -1574,7 +1579,7 @@
 .chat-bot-tile-dot.is-working { background: var(--ok); }
 .chat-bot-tile-dot.is-warn { background: #eab308; }
 :root[data-theme="dark"] .chat-bot-tile-dot.is-warn { background: var(--warn); }
-.chat-bot-tile-dot.is-unread { background: var(--terra); }
+.chat-bot-tile-dot.is-unread { background: var(--unread); }
 .chat-bot-tile-dot.is-offline { background: var(--text-3); opacity: 0; }
 .chat-bot-tile-badge {
   position: absolute;
@@ -1650,6 +1655,9 @@
   white-space: nowrap;
   flex: 1;
   min-width: 0;
+}
+.chat-bot-card-name.is-unread {
+  font-weight: var(--fw-strong);
 }
 .chat-list [data-bot-card="true"]:hover .chat-bot-card-name,
 .chat-list [data-bot-card="true"].is-sel .chat-bot-card-name {
@@ -2554,9 +2562,9 @@
 .chat-list[data-dock-enabled="on"] {
   padding:
     calc(8px + 4px * var(--chat-dock-ease, 0))
-    calc(6px + 3.5px * var(--chat-dock-ease, 0))
+    6px
     calc(12px - 2px * var(--chat-dock-ease, 0))
-    calc(8px + 1.5px * var(--chat-dock-ease, 0));
+    calc(8px - 2px * var(--chat-dock-ease, 0));
 }
 
 .chat-list[data-dock-enabled="on"] .chat-tab-bar {
@@ -2581,11 +2589,24 @@
   position: relative;
   padding-right: calc(2px * (1 - var(--chat-dock-ease, 0)));
 }
+/* In collapsed/morphing 68px icon dock, classic scrollbars (macOS mouse / Always, Windows, Linux) + scrollbar-gutter: stable
+   would reserve ~11-15px on the right and shear the centered 36px bot tiles; keep wheel/trackpad scrolling with zero gutter. */
+.chat-list[data-dock-morph="on"] .chat-sessions-scroll,
+.chat-list[data-dock-mode="on"] .chat-sessions-scroll {
+  scrollbar-gutter: auto;
+  scrollbar-width: none;
+}
+.chat-list[data-dock-morph="on"] .chat-sessions-scroll::-webkit-scrollbar,
+.chat-list[data-dock-mode="on"] .chat-sessions-scroll::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
 
 .chat-list[data-dock-enabled="on"] .chat-bots-pane {
   padding:
-    calc(2px * (1 - var(--chat-dock-ease, 0)))
-    calc(2px * (1 - var(--chat-dock-ease, 0)))
+    calc(2px + 1px * var(--chat-dock-ease, 0))
+    calc(2px + 1.5px * var(--chat-dock-ease, 0))
     4px;
 }
 
@@ -2602,17 +2623,28 @@
 .chat-list[data-dock-enabled="on"][data-sidebar-style="rail"] [data-bot-card="true"].chat-keeper-row,
 .chat-list[data-dock-enabled="on"] .chat-bots-pane [data-bot-card="true"].chat-keeper-row,
 .chat-list[data-dock-enabled="on"] .chat-agent-row[data-bot-card="true"].is-chief {
-  padding-left: calc(9px - 3px * var(--chat-dock-ease, 0));
-  padding-right: calc(9px - 3px * var(--chat-dock-ease, 0));
+  padding-top: calc(8px - 3px * var(--chat-dock-ease, 0));
+  padding-bottom: calc(8px - 3px * var(--chat-dock-ease, 0));
+  padding-left: calc(9px - 4px * var(--chat-dock-ease, 0));
+  padding-right: calc(9px - 4px * var(--chat-dock-ease, 0));
   gap: calc(11px * var(--chat-dock-text-o, 1));
   border-radius: calc(12px + 2px * var(--chat-dock-ease, 0));
   min-height: 48px;
+}
+.chat-list[data-dock-morph="on"]:not([data-dock-mode="on"]) [data-bot-card="true"] {
   overflow: hidden;
 }
-.chat-list[data-dock-morph="on"] [data-bot-card="true"].has-progress {
+.chat-list[data-dock-morph="on"] [data-bot-card="true"].has-progress,
+.chat-list[data-dock-morph="on"][data-sidebar-style="cards"] [data-bot-card="true"].chat-keeper-row.has-progress,
+.chat-list[data-dock-morph="on"][data-sidebar-style="rail"] [data-bot-card="true"].chat-keeper-row.has-progress,
+.chat-list[data-dock-morph="on"] .chat-bots-pane [data-bot-card="true"].chat-keeper-row.has-progress,
+.chat-list[data-dock-morph="on"] .chat-agent-row[data-bot-card="true"].is-chief.has-progress {
   align-items: center;
-  padding-top: 7px;
-  padding-bottom: 7px;
+  padding-top: calc(9px - 4px * var(--chat-dock-ease, 0));
+  padding-bottom: calc(9px - 4px * var(--chat-dock-ease, 0));
+}
+.chat-list[data-dock-morph="on"] [data-bot-card="true"].has-progress .chat-bot-tile {
+  margin-top: 0;
 }
 .chat-list[data-dock-morph="on"] [data-bot-card="true"] {
   height: calc(48px + 12px * var(--chat-dock-text-o, 1));
@@ -2621,6 +2653,7 @@
 .chat-list[data-dock-mode="on"] [data-bot-card="true"] {
   height: 48px;
   max-height: 48px;
+  overflow: visible;
 }
 
 .chat-list[data-dock-enabled="on"] .chat-bot-tile {
@@ -2652,6 +2685,8 @@
   pointer-events: none;
   flex: 0 0 0px;
   width: 0;
+  height: 0;
+  overflow: hidden;
 }
 .chat-list[data-dock-morph="on"] .chat-bot-progress-pill {
   opacity: var(--chat-dock-text-o, 1);

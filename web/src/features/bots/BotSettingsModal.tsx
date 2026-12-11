@@ -8,7 +8,14 @@
  */
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
 import { ChevronDown, ChevronRight, ExternalLink } from 'lucide-react'
+import {
+  nativeModeForTier,
+  permissionCatalogFor,
+  preferredFullModeId,
+  resolveTierForNativeMode,
+} from '../../../../packages/protocol/src/permission-modes.ts'
 import type { Agent } from '../../data/types'
+import type { AgentModeDecl } from '../../lib/api/protocol'
 import {
   AutoGrowTextarea,
   BotCatIcon,
@@ -29,13 +36,16 @@ import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isApiError } from '../../lib/api/client'
 import { effortsOf, invalidateAgentCatalog, useAgentCatalog } from '../../lib/api/catalog'
+import { useAgentCommands } from '../../lib/api/commands'
 import { errText } from '../live/errors'
 import { cleanBotDutyText, formatEffortLabel, isBot, isBuiltinWorkerBot, isProjectBotAgent } from '../chat/botUi'
+import { derivePermissionTierFromModeId, resolveModeDesc, resolveModeLabel } from '../chat/modeControl'
 import { BotMcpBindingPicker } from '../../components/mcp/BotMcpBindingPicker'
 import {
   botRegistryIdOf,
   getBotRegistryDetail,
   updateBotRegistry,
+  type BotPermissionMode,
   type BotRegistryRecordView,
 } from '../../lib/api/botExecutors'
 import { BotExecutorPanel } from './BotExecutorModal'
@@ -51,6 +61,10 @@ function normalizeTab(tab: BotSettingsTab): ActiveBotTab {
   if (tab === 'model' || tab === 'executor' || tab === 'runtime') return 'runtime'
   if (tab === 'mcp') return 'mcp'
   return 'general'
+}
+
+function normalizeBotPermissionMode(raw: unknown): BotPermissionMode {
+  return raw === 'read' || raw === 'write' || raw === 'full' ? raw : 'full'
 }
 
 const DEMO_MODELS = [
@@ -107,12 +121,17 @@ export function BotSettingsModal({
   const [avatar, setAvatar] = useState<BotAvatarSpec>({ pose: 'scholar', tone: 'slate' })
   const [savingGeneral, setSavingGeneral] = useState(false)
 
-  // Model & effort form state
+  // Model, effort & native permission mode form state
   const [draftExecutor, setDraftExecutor] = useState<ExecutorAgentOption | null>(null)
   const [modelDraft, setModelDraft] = useState('')
   const [effortDraft, setEffortDraft] = useState('')
+  const [permissionDraft, setPermissionDraft] = useState<BotPermissionMode>('full')
+  const [permissionModeIdDraft, setPermissionModeIdDraft] = useState('')
+  const [permissionTouched, setPermissionTouched] = useState(false)
   const [savedModel, setSavedModel] = useState('')
   const [savedEffort, setSavedEffort] = useState('')
+  const [savedPermission, setSavedPermission] = useState<BotPermissionMode>('full')
+  const [savedPermissionModeId, setSavedPermissionModeId] = useState('')
   const [savingModel, setSavingModel] = useState(false)
 
   const syncFromAgent = useCallback((a: Agent, rec?: BotRegistryRecordView | null) => {
@@ -124,10 +143,17 @@ export function BotSettingsModal({
     setAvatar(resolveBotAvatar({ ...a, color: rec?.color ?? a.color }))
     const m = rec?.model ?? a.preferences?.model ?? ''
     const ef = rec?.effort ?? a.preferences?.effort ?? ''
+    const perm = normalizeBotPermissionMode(rec?.permissionMode ?? a.permissionMode ?? a.defaultPermission)
+    const modeId = (rec?.permissionModeId ?? a.permissionModeId ?? '').trim()
     setModelDraft(m)
     setEffortDraft(ef)
+    setPermissionDraft(perm)
+    setPermissionModeIdDraft(modeId)
+    setPermissionTouched(false)
     setSavedModel(m)
     setSavedEffort(ef)
+    setSavedPermission(perm)
+    setSavedPermissionModeId(modeId)
   }, [])
 
   const loadDetail = useCallback(async () => {
@@ -168,15 +194,22 @@ export function BotSettingsModal({
         if (next.isCurrent) {
           setModelDraft(savedModel)
           setEffortDraft(savedEffort)
+          setPermissionDraft(savedPermission)
+          setPermissionModeIdDraft(savedPermissionModeId)
+          setPermissionTouched(false)
         } else if (prev !== null) {
-          // Switching to a different target engine: clear stale model/effort from the previous engine
+          // Switching to a different target engine: clear stale model/effort & native modeId from the previous engine
           setModelDraft('')
           setEffortDraft('')
+          if (prev.executorEngine !== next.executorEngine) {
+            setPermissionModeIdDraft('')
+            setPermissionTouched(false)
+          }
         }
       }
       return next
     })
-  }, [savedModel, savedEffort])
+  }, [savedModel, savedEffort, savedPermission, savedPermissionModeId])
 
   const catalogTarget = useMemo(
     () => resolveBotCatalogTarget({
@@ -191,6 +224,10 @@ export function BotSettingsModal({
   const catalogDeviceId = catalogTarget.deviceId
   const catalogAgentId = catalogTarget.agentId
   const catalog = useAgentCatalog(
+    open && live && tab === 'runtime' ? catalogAgentId : undefined,
+    open && live && tab === 'runtime' ? catalogDeviceId : null,
+  )
+  const cmdState = useAgentCommands(
     open && live && tab === 'runtime' ? catalogAgentId : undefined,
     open && live && tab === 'runtime' ? catalogDeviceId : null,
   )
@@ -228,6 +265,105 @@ export function BotSettingsModal({
     }
     return list
   }, [allAgents, botId, isChief])
+
+  const effectiveExecutorKind = draftExecutor?.executorKind ?? record?.executorKind ?? agent?.executorKind
+  const canConfigurePermission = !isWorker
+    && effectiveExecutorKind !== 'external-mcp'
+    && (!isProjectKeeper || effectiveExecutorKind === 'local-cli' || effectiveExecutorKind === 'acp')
+
+  const activePermissionEngine = draftExecutor?.executorEngine
+    ?? record?.executorEngine
+    ?? agent?.executorEngine
+    ?? (agent?.runtime === 'dsh' ? 'dsh' : agent?.runtime)
+    ?? 'dsh'
+
+  const nativePermissionModes = useMemo<AgentModeDecl[]>(() => {
+    const staticCat = permissionCatalogFor(activePermissionEngine)
+    const staticModes: AgentModeDecl[] = staticCat
+      ? staticCat.modes.map((m) => ({
+          id: m.id,
+          label: m.label,
+          ...(m.description ? { description: m.description } : {}),
+        }))
+      : []
+    const liveModes = cmdState.data?.modes
+    if (liveModes && liveModes.length > 0) {
+      // If a DSH host only advertised fallback [default, plan] without permissionPresets, keep DSH's native preset catalog.
+      if (
+        activePermissionEngine === 'dsh'
+        && !liveModes.some((m) => m.id === 'danger-full-access' || m.id === 'workspace-write' || m.id === 'read-only')
+      ) {
+        return staticModes
+      }
+      // Ensure client-auto-approve engines (e.g. Antigravity `turbo`) always expose their full-access native mode.
+      const fullId = staticCat?.tierMode.full
+      if (fullId && !liveModes.some((m) => m.id === fullId)) {
+        const fullEntry = staticModes.find((m) => m.id === fullId)
+        if (fullEntry) return [...liveModes, fullEntry]
+      }
+      return liveModes
+    }
+    return staticModes
+  }, [activePermissionEngine, cmdState.data?.modes])
+
+  const effectivePermissionModeId = useMemo(() => {
+    if (nativePermissionModes.length === 0) return ''
+    if (permissionModeIdDraft && nativePermissionModes.some((m) => m.id === permissionModeIdDraft)) {
+      return permissionModeIdDraft
+    }
+    if (permissionDraft === 'full') {
+      const fullId = preferredFullModeId(nativePermissionModes, activePermissionEngine)
+      if (fullId && nativePermissionModes.some((m) => m.id === fullId)) return fullId
+    }
+    const mapped = nativeModeForTier(activePermissionEngine, permissionDraft)
+    if (mapped && nativePermissionModes.some((m) => m.id === mapped)) return mapped
+    return nativePermissionModes[0]?.id ?? ''
+  }, [nativePermissionModes, permissionModeIdDraft, permissionDraft, activePermissionEngine])
+
+  const savedEffectivePermissionModeId = useMemo(() => {
+    if (nativePermissionModes.length === 0) return ''
+    if (savedPermissionModeId && nativePermissionModes.some((m) => m.id === savedPermissionModeId)) {
+      return savedPermissionModeId
+    }
+    if (savedPermission === 'full') {
+      const fullId = preferredFullModeId(nativePermissionModes, activePermissionEngine)
+      if (fullId && nativePermissionModes.some((m) => m.id === fullId)) return fullId
+    }
+    const mapped = nativeModeForTier(activePermissionEngine, savedPermission)
+    if (mapped && nativePermissionModes.some((m) => m.id === mapped)) return mapped
+    return nativePermissionModes[0]?.id ?? ''
+  }, [nativePermissionModes, savedPermissionModeId, savedPermission, activePermissionEngine])
+
+  const selectedNativePermissionMode = useMemo(
+    () => nativePermissionModes.find((m) => m.id === effectivePermissionModeId),
+    [nativePermissionModes, effectivePermissionModeId],
+  )
+
+  const handleSelectNativePermissionMode = useCallback((nextModeId: string) => {
+    const clean = nextModeId.trim()
+    setPermissionModeIdDraft(clean)
+    const tier = resolveTierForNativeMode(activePermissionEngine, clean)
+      ?? derivePermissionTierFromModeId(clean, permissionDraft)
+    setPermissionDraft(tier)
+    setPermissionTouched(true)
+  }, [activePermissionEngine, permissionDraft])
+
+  const permissionOptions = useMemo(() => {
+    if (nativePermissionModes.length > 0) {
+      return nativePermissionModes.map((m) => ({
+        value: m.id,
+        label: resolveModeLabel(m, t),
+        meta: m.id,
+        hint: resolveModeDesc(m, t),
+      }))
+    }
+    return (['full', 'write', 'read'] as const).map((tier) => ({
+      value: tier,
+      label: t(`botSettings.permission.${tier}`),
+      meta: nativeModeForTier(activePermissionEngine, tier),
+      hint: t(`botSettings.permission.${tier}.desc`),
+    }))
+  }, [nativePermissionModes, activePermissionEngine, t])
 
   const tabOptions = useMemo(() => {
     const opts: Array<{ value: ActiveBotTab; label: string }> = [
@@ -297,22 +433,47 @@ export function BotSettingsModal({
     try {
       const cleanModel = modelDraft.trim() || null
       const cleanEffort = effortDraft.trim() || null
+      const cleanModeId = effectivePermissionModeId.trim() || null
+      const permChanged = canConfigurePermission && (
+        permissionTouched
+        || (!previewingOtherExecutor && (
+          permissionDraft !== savedPermission
+          || (Boolean(cleanModeId) && cleanModeId !== savedEffectivePermissionModeId)
+        ))
+      )
       if (live) {
         const switched = opts?.switchedBot
-        const alreadyMatchesSwitched = Boolean(
+        const modelOrEffortChanged = switched
+          ? ((switched.model ?? null) !== cleanModel || (switched.effort ?? null) !== cleanEffort)
+          : (modelDraft.trim() !== savedModel.trim() || effortDraft.trim() !== savedEffort.trim())
+        const switchedPermMatches = Boolean(
           switched
-          && (switched.model ?? null) === cleanModel
-          && (switched.effort ?? null) === cleanEffort,
+          && normalizeBotPermissionMode(switched.permissionMode) === permissionDraft
+          && (!cleanModeId || !switched.permissionModeId || switched.permissionModeId === cleanModeId),
         )
-        const finalBot = alreadyMatchesSwitched
-          ? switched!
+        const needPermPatch = permChanged && !switchedPermMatches
+        const finalBot = (!modelOrEffortChanged && !needPermPatch && switched)
+          ? switched
           : (await updateBotRegistry(botId, {
               model: cleanModel,
               effort: cleanEffort,
+              ...(needPermPatch
+                ? {
+                    permissionMode: permissionDraft,
+                    ...(cleanModeId ? { permissionModeId: cleanModeId } : {}),
+                  }
+                : {}),
             })).bot
+        const nextPerm = normalizeBotPermissionMode(finalBot.permissionMode ?? permissionDraft)
+        const nextModeId = (finalBot.permissionModeId ?? (needPermPatch ? cleanModeId : savedPermissionModeId) ?? '').trim()
         setRecord(finalBot)
         setSavedModel(cleanModel ?? '')
         setSavedEffort(cleanEffort ?? '')
+        setPermissionDraft(nextPerm)
+        setSavedPermission(nextPerm)
+        setPermissionModeIdDraft(nextModeId)
+        setSavedPermissionModeId(nextModeId)
+        setPermissionTouched(false)
         if (catalogAgentId) invalidateAgentCatalog(catalogAgentId, catalogDeviceId)
         if (finalBot.hostAgentId) invalidateAgentCatalog(finalBot.hostAgentId, finalBot.hostDeviceId ?? null)
         invalidateAgentCatalog(botId, finalBot.hostDeviceId ?? catalogDeviceId)
@@ -320,13 +481,23 @@ export function BotSettingsModal({
       } else {
         updateDemoAgent(agent.id, {
           model: cleanModel ?? DEMO_MODELS[0].id,
+          ...(canConfigurePermission
+            ? {
+                permissionMode: permissionDraft,
+                defaultPermission: permissionDraft,
+                ...(cleanModeId ? { permissionModeId: cleanModeId } : {}),
+              }
+            : {}),
         })
         setSavedModel(cleanModel ?? '')
         setSavedEffort(cleanEffort ?? '')
+        setSavedPermission(permissionDraft)
+        setSavedPermissionModeId(cleanModeId ?? '')
+        setPermissionTouched(false)
         await onUpdated?.()
       }
       if (!opts?.silentToast) {
-        toast(t('botSettings.modelSaved'), { tone: 'ok' })
+        toast(permChanged ? t('botSettings.runtimeSaved') : t('botSettings.modelSaved'), { tone: 'ok' })
       }
       if (opts?.closeOnSuccess) {
         onClose()
@@ -346,15 +517,22 @@ export function BotSettingsModal({
   if (!agent) return null
 
   const projectId = project?.id ?? record?.projectId ?? agent.projectId ?? null
+  const permissionDirty = canConfigurePermission && (
+    permissionTouched
+    || (!previewingOtherExecutor && (
+      permissionDraft !== savedPermission
+      || (Boolean(effectivePermissionModeId) && effectivePermissionModeId !== savedEffectivePermissionModeId)
+    ))
+  )
   const modelDirty = previewingOtherExecutor
-    ? Boolean(modelDraft.trim() || effortDraft.trim())
-    : (modelDraft.trim() !== savedModel.trim() || effortDraft.trim() !== savedEffort.trim())
+    ? Boolean(modelDraft.trim() || effortDraft.trim() || permissionDirty)
+    : (modelDraft.trim() !== savedModel.trim() || effortDraft.trim() !== savedEffort.trim() || permissionDirty)
   const displayName = name || agent.name
   const defaultModelDisplay = fallbackDefaultModel
     ? (models.find((m) => m.id === fallbackDefaultModel)?.name || fallbackDefaultModel)
     : ''
 
-  const modelControlsGrid = draftExecutor?.executorKind === 'external-mcp' ? null : (
+  const modelControlsGrid = effectiveExecutorKind === 'external-mcp' ? null : (
     <div className="bot-settings-model-block" data-testid="bot-settings-model">
       {live && catalog.error && (
         <div className="bot-exec-reject-box" role="alert">
@@ -442,6 +620,30 @@ export function BotSettingsModal({
           )}
         </label>
       </div>
+      {canConfigurePermission && (
+        <div className="bot-settings-field" data-testid="bot-settings-permission">
+          <span className="bot-settings-label">{t('botSettings.permission.label')}</span>
+          <SelectField
+            value={nativePermissionModes.length > 0 ? effectivePermissionModeId : permissionDraft}
+            onChange={(v) => {
+              if (nativePermissionModes.length > 0) {
+                handleSelectNativePermissionMode(v)
+              } else {
+                setPermissionDraft(normalizeBotPermissionMode(v))
+                setPermissionTouched(true)
+              }
+            }}
+            options={permissionOptions}
+            ariaLabel={t('botSettings.permission.label')}
+            sheetTitle={t('botSettings.permission.label')}
+            searchable={false}
+          />
+          <span className="settings-hint">
+            {(selectedNativePermissionMode && resolveModeDesc(selectedNativePermissionMode, t))
+              || t(`botSettings.permission.${permissionDraft}.desc`)}
+          </span>
+        </div>
+      )}
     </div>
   )
 
@@ -604,10 +806,17 @@ export function BotSettingsModal({
                 setRecord(updated)
                 const nextModel = updated.model ?? ''
                 const nextEffort = updated.effort ?? ''
+                const nextPerm = normalizeBotPermissionMode(updated.permissionMode)
+                const nextModeId = (updated.permissionModeId ?? '').trim()
                 setModelDraft(nextModel)
                 setSavedModel(nextModel)
                 setEffortDraft(nextEffort)
                 setSavedEffort(nextEffort)
+                setPermissionDraft(nextPerm)
+                setSavedPermission(nextPerm)
+                setPermissionModeIdDraft(nextModeId)
+                setSavedPermissionModeId(nextModeId)
+                setPermissionTouched(false)
                 if (catalogAgentId) invalidateAgentCatalog(catalogAgentId, catalogDeviceId)
                 if (updated.hostAgentId) invalidateAgentCatalog(updated.hostAgentId, updated.hostDeviceId ?? null)
                 invalidateAgentCatalog(botId, updated.hostDeviceId ?? null)
@@ -617,6 +826,10 @@ export function BotSettingsModal({
               extraDirty={modelDirty}
               extraSaving={savingModel}
               onSaveExtra={(opts) => handleSaveModel(undefined, opts)}
+              switchExtraParams={canConfigurePermission && permissionTouched ? {
+                permissionMode: permissionDraft,
+                permissionModeId: effectivePermissionModeId || null,
+              } : undefined}
               showCloseButton
             />
           ) : (

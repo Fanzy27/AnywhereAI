@@ -179,6 +179,17 @@ test('Context menu consolidation & creation modals wiring checks', () => {
   const uiSrc = readFileSync(resolve(here, '..', 'src/ui/index.tsx'), 'utf8')
   assert.ok(uiSrc.includes('useModalDrag') && uiSrc.includes('modal-head-drag'), 'Desktop Overlay modals support smooth header dragging')
   assert.ok(botSettingsSrc.includes('resolveBotCatalogTarget') && botSettingsSrc.includes('handleDraftExecutorChange'), 'BotSettingsModal updates model catalog when draft executor changes')
+  assert.ok(
+    botSettingsSrc.includes('data-testid="bot-settings-permission"')
+      && botSettingsSrc.includes("(!isProjectKeeper || effectiveExecutorKind === 'local-cli' || effectiveExecutorKind === 'acp')")
+      && botSettingsSrc.includes('permissionMode: permissionDraft')
+      && botSettingsSrc.includes("useState<BotPermissionMode>('full')"),
+    'BotSettingsModal exposes execution permission selector defaulting to full for Chief, custom bots, and non-DSH keepers',
+  )
+  assert.ok(
+    botInfoSrc.includes('data-testid="botinfo-permission-field"'),
+    'BotInfoTab renders active Bot permission mode tag in clickable runtime strip',
+  )
 })
 
 test('resolveBotCatalogTarget & visibleAgentsForEnginePicker sync model catalog on agent switch and hide locked placeholders', () => {

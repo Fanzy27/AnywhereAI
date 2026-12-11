@@ -515,7 +515,7 @@ test('pages/chat/index.tsx keeps mobile PhoneKeepers/PhoneChat intact and wires 
   // P0 regression: demo mode never churns session refs or triggers infinite markSeen updates
   assert.ok(src.includes('const demoBaseSessions = useMemo('), 'demoBaseSessions memoized separately from liveSessions.data')
   assert.ok(src.includes('if (!current || !activelyViewing || !liveOn) return'), 'markSeen effect skips demo mode and uses narrow primitive deps')
-  assert.ok(src.includes('[selectedSeenId, selectedSeenLastAt, selectedSeenLastReadAt, selectedSeenState, activelyViewing, liveOn, createdPending?.id, markSeen]'))
+  assert.ok(src.includes('[selectedSeenId, selectedSeenLastAt, selectedSeenLastReadAt, selectedSeenLastUnreadAt, selectedSeenState, selectedSeenWorkingMode, activelyViewing, liveOn, createdPending?.id, markSeen]'))
 
   // P1 regression: default desktop sidebar width widened to 268px to eliminate label truncation at 1280x800
   const chatCss = readFileSync(new URL('../src/pages/chat/chat.css', import.meta.url), 'utf8')

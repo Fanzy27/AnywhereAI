@@ -495,6 +495,7 @@ test('BotInfoTab SSR renders concise Project/Bot metadata & Memory switcher clea
   assert.equal(html.includes('data-testid="botinfo-memory-body"'), false, 'entries stay collapsed by default with zero inline prose clutter')
   assert.equal(html.includes('以后记住'), false, 'omits verbose empty-state hint text by default')
   assert.ok(html.includes('待验收 1'), 'renders concise pending acceptance pill')
+  assert.equal(html.includes('data-testid="botinfo-permission-field"'), false, 'Project Keeper omits Bot permission tag (Project Settings governs keeper policy)')
 
   const chatCss = readFileSync(resolve(webDir, 'src/pages/chat/chat.css'), 'utf8')
   const extCss = readFileSync(resolve(webDir, 'src/features/chat/chat-ext.css'), 'utf8')
@@ -642,6 +643,7 @@ test('BotInfoTab hides synthetic runtime strings from role and renders interacti
   assert.equal(chiefHtml.includes('个人总管 · '), false, 'Chief panel must not use middle-dot prefix style')
   assert.ok(chiefHtml.includes('data-testid="botinfo-model-field"') && chiefHtml.includes('DeepSeek-V4.1-Flash'), 'Chief renders switchable model picker')
   assert.ok(chiefHtml.includes('data-testid="botinfo-effort-field"') && chiefHtml.includes('思考强度') && chiefHtml.includes('高'), 'Chief renders localized Chinese thinking effort picker')
+  assert.ok(chiefHtml.includes('data-testid="botinfo-permission-field"') && chiefHtml.includes('完全访问'), 'Chief renders default DSH native full-access permission tag in runtime strip')
 
   const customHtml = mod.renderCustom()
   assert.equal(customHtml.includes('data-testid="botinfo-role-value"'), false, 'Custom Bot omits inline role prose paragraph (Profile doc owns full duty details)')

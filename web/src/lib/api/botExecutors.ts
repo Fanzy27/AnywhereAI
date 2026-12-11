@@ -10,6 +10,7 @@ import type {
   BotExecutorsResponse,
   BotHostSummaryView,
   BotInjectionReceiptView,
+  BotPermissionMode,
   BotRegistryRecordView,
   BotSwitchAuditEntryView,
   BotSwitchResultView,
@@ -47,6 +48,8 @@ export async function createBotViaRegistry(input: {
   hostAgentId?: string | null
   model?: string
   effort?: string
+  permissionMode?: BotPermissionMode
+  permissionModeId?: string | null
 }): Promise<{ bot: BotRegistryRecordView; sessionId?: string }> {
   return hubClient.post('/api/v1/bots/registry', { kind: 'custom', ...input }, { timeoutMs: 60_000 })
 }
@@ -81,6 +84,8 @@ export async function switchBotExecutor(
     gracefulHandoff?: boolean
     handoffTimeoutMs?: number
     notifyNewExecutor?: boolean
+    permissionMode?: BotPermissionMode
+    permissionModeId?: string | null
   },
 ): Promise<BotSwitchResultView> {
   return hubClient.post(`/api/v1/bots/${encodeURIComponent(botId)}/switch-mode`, req, { timeoutMs: 60_000 })

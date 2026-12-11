@@ -58,6 +58,7 @@ export function patchCachedSessionMeta(hk: string, meta: SessionMeta, persistKey
     workingMode: meta.workingMode,
     backgroundTasks: meta.backgroundTasks,
     ...((prev.lastReadAt ?? 0) > (meta.lastReadAt ?? 0) ? { lastReadAt: prev.lastReadAt } : {}),
+    ...((prev.lastUnreadAt ?? 0) > (meta.lastUnreadAt ?? 0) ? { lastUnreadAt: prev.lastUnreadAt } : {}),
   }
   if (merged.workingMode === undefined) delete merged.workingMode
   if (merged.backgroundTasks === undefined) delete merged.backgroundTasks

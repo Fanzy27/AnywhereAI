@@ -335,6 +335,11 @@ export async function patchAgentPreferences(
  * frames arriving immediately afterwards overwrite with full server truth.
  */
 export function patchCachedSessionLifecycle(hk: string, event: SessionEvent, persistKey?: string): boolean {
+  // Only root agent turns drive session state & lastAt; subagent/child-bot turns must never mutate the parent session.
+  // (Subagent `app_request` still blocks on the user, matching Hub `derive.ts`.)
+  if (Array.isArray(event.agentPath) && event.agentPath.length > 0 && event.kind !== 'app_request') {
+    return true
+  }
   let nextState: SessionMeta['state'] | null = null
   if (event.kind === 'turn_started') nextState = 'running'
   else if (event.kind === 'app_request') nextState = 'waiting_user'
