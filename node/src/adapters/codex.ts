@@ -1869,8 +1869,8 @@ class CodexHost {
     }
     const activeBotRt = t.rootSession().botRuntime
     if (activeBotRt && (NEW_APPROVALS.has(method) || LEGACY_APPROVALS.has(method) || method === PERMISSIONS)) {
-      // Native-tool-first Bot security boundary: allow native shell/file operations on non-sensitive paths
-      // while strictly blocking sensitive host credential/config/rc/system paths.
+      // Native-tool-first Bot security boundary: allow native shell/file operations per Bot permissionMode
+      // while strictly blocking sensitive host credential/config/rc/system paths in ALL modes.
       const toolLabel = method === PERMISSIONS
         ? 'permissions'
         : method.includes('file') || method === 'patchApproval'
@@ -1881,17 +1881,22 @@ class CodexHost {
         cwd: t.cwd ?? activeBotRt.workspaceDir,
         hostHomeDir: activeBotRt.hostHomeDir,
         botHomeDir: activeBotRt.homeDir,
+        botWorkspaceDir: activeBotRt.workspaceDir,
         engine: 'codex',
+        permissionMode: t.planMode ? 'read' : (tierForNativeMode('codex', t.modeId) ?? activeBotRt.permissionMode),
+        permissionModeId: t.planMode ? 'plan' : (t.modeId ?? activeBotRt.permissionModeId),
       })
-      if (!decision.allowed) {
+      if (decision.action === 'deny') {
         return Promise.resolve(refusalFor(method))
       }
-      if (method === PERMISSIONS) {
-        const reqPerms = (p?.permissions ?? {}) as Record<string, unknown>
-        const grantedPerms = Object.fromEntries(Object.entries(reqPerms).filter(([, v]) => v !== null && v !== undefined))
-        return Promise.resolve({ permissions: grantedPerms, scope: 'turn' })
+      if (decision.action === 'allow') {
+        if (method === PERMISSIONS) {
+          const reqPerms = (p?.permissions ?? {}) as Record<string, unknown>
+          const grantedPerms = Object.fromEntries(Object.entries(reqPerms).filter(([, v]) => v !== null && v !== undefined))
+          return Promise.resolve({ permissions: grantedPerms, scope: 'turn' })
+        }
+        return Promise.resolve({ decision: LEGACY_APPROVALS.has(method) ? 'approved' : 'accept' })
       }
-      return Promise.resolve({ decision: LEGACY_APPROVALS.has(method) ? 'approved' : 'accept' })
     }
 
     // approvals: the real decision enum of the method (no availableDecisions in the real schema; tolerated if a build adds it)
@@ -2125,8 +2130,10 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
     },
     async listCommands(opts?: { cwd?: string | undefined; sessionId?: string | undefined }): Promise<CommandListResult> {
       if (opts?.sessionId) {
-        const s = [...host.threads].find((t) => t.sessionId === opts.sessionId && !t.dead)
-        if (s) return s.listCommands()
+        for (const h of [host, ...botHosts.values()]) {
+          const s = [...h.threads].find((t) => t.sessionId === opts.sessionId && !t.dead)
+          if (s) return s.listCommands()
+        }
       }
       await host.ensure()
       const res = await host.listCommandsForCwd(opts?.cwd)
@@ -2134,9 +2141,14 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
     },
     async configure(opts: ConfigureSessionOptions): Promise<unknown> {
       if (opts.permissionMode !== undefined) return { hotSwitched: false }
-      const s = [...host.threads].find((t) => t.sessionId === opts.sessionId && !t.dead && t.threadId !== undefined)
+      let s: CodexSession | undefined
+      let targetHost: CodexHost = host
+      for (const h of [host, ...botHosts.values()]) {
+        const hit = [...h.threads].find((t) => t.sessionId === opts.sessionId && !t.dead && t.threadId !== undefined)
+        if (hit) { s = hit; targetHost = h; break }
+      }
       if (!s || !s.threadId) return { hotSwitched: false }
-      const rpc = await host.ensure()
+      const rpc = await targetHost.ensure()
       const updateParams: Record<string, unknown> = { threadId: s.threadId }
       if (opts.model !== undefined) {
         const nextModel = opts.model && opts.model !== 'default' ? opts.model : undefined
@@ -2165,21 +2177,21 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
             modeChanged = true
           }
           updateParams.sandbox = prof.sandbox
-          updateParams.approvalPolicy = prof.approvalPolicy
-          updateParams.collaborationMode = await host.buildCollaborationMode(s, 'default')
+          updateParams.approvalPolicy = s.botRuntime ? 'on-request' : prof.approvalPolicy
+          updateParams.collaborationMode = await targetHost.buildCollaborationMode(s, 'default')
         } else {
           const targetCollab: 'plan' | 'default' = opts.planMode === true || opts.modeId === 'plan' ? 'plan' : 'default'
           const nextModeId = targetCollab === 'plan'
             ? 'plan'
             : (opts.modeId === 'default'
               ? 'default'
-              : (s.lastPermissionModeId && host.hasPermissionProfiles() ? s.lastPermissionModeId : 'default'))
+              : (s.lastPermissionModeId && targetHost.hasPermissionProfiles() ? s.lastPermissionModeId : 'default'))
           if (s.planMode !== (targetCollab === 'plan') || s.modeId !== nextModeId) {
             s.planMode = targetCollab === 'plan'
             s.modeId = nextModeId
             modeChanged = true
           }
-          updateParams.collaborationMode = await host.buildCollaborationMode(s, targetCollab)
+          updateParams.collaborationMode = await targetHost.buildCollaborationMode(s, targetCollab)
         }
       }
       if (Object.keys(updateParams).length > 1) {
@@ -2257,7 +2269,7 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
           ...(spec.args ? { args: [...spec.args] } : {}),
           env: { ...opts.botRuntime.isolatedEnv },
         }
-        const hostKey = `${opts.botRuntime.botId}\u0000${opts.botRuntime.configDir}\u0000${opts.botRuntime.botToken.slice(-8)}`
+        const hostKey = `${opts.botRuntime.botId}\u0000${opts.botRuntime.configDir}\u0000${opts.botRuntime.botToken.slice(-8)}\u0000${opts.botRuntime.permissionMode}\u0000${opts.botRuntime.permissionModeId ?? ''}`
         let existingBotHost = botHosts.get(hostKey)
         if (!existingBotHost) {
           // Close any superseded host for this same botId (e.g. rotated token / config change)
@@ -2279,8 +2291,12 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
       targetHost.trackThread(s)
       const effectiveCwd = opts.botRuntime ? resolveBotWorkingDir(opts.botRuntime, opts.cwd) : opts.cwd
       if (!opts.botRuntime) lastSessionCwd = opts.cwd
-      const explicitProf = opts.botRuntime ? undefined : (isCodexPermissionModeId(opts.modeId) ? CODEX_PERMISSION_PROFILES[opts.modeId] : undefined)
-      const effectiveTier = opts.botRuntime ? 'full' : (opts.mode ?? 'full')
+      const requestedBotModeId = opts.botRuntime?.permissionModeId ?? opts.modeId
+      const explicitProf = isCodexPermissionModeId(requestedBotModeId) ? CODEX_PERMISSION_PROFILES[requestedBotModeId] : undefined
+      const botPermissionTier = opts.botRuntime?.permissionMode ?? 'full'
+      const effectiveTier = opts.botRuntime ? botPermissionTier : (opts.mode ?? 'full')
+      const botPlanOpen = Boolean(opts.botRuntime && (requestedBotModeId === 'plan' || opts.planMode === true))
+      const botSandbox = botPlanOpen ? 'read-only' : (explicitProf ? explicitProf.sandbox : SANDBOX[botPermissionTier])
       const effectiveModel = opts.model && opts.model !== 'default' ? opts.model : opts.botRuntime?.providerAuth?.model
       const effectiveInstructions = opts.botRuntime ? opts.botRuntime.systemContract : opts.system
       const params = {
@@ -2288,7 +2304,7 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
         ...(effectiveInstructions ? { developerInstructions: effectiveInstructions } : {}),
         ...(effectiveModel && effectiveModel !== 'default' ? { model: effectiveModel } : {}),
         ...(opts.botRuntime
-          ? { sandbox: 'danger-full-access', approvalPolicy: 'on-request' }
+          ? { sandbox: botSandbox, approvalPolicy: 'on-request' }
           : explicitProf
             ? { sandbox: explicitProf.sandbox, approvalPolicy: explicitProf.approvalPolicy }
             : { sandbox: SANDBOX[effectiveTier], approvalPolicy: effectiveTier === 'full' ? 'never' : 'on-request' }),
@@ -2296,8 +2312,11 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
       s.model = effectiveModel && effectiveModel !== 'default' ? effectiveModel : undefined
       s.effort = opts.effort
       s.cwd = effectiveCwd
-      s.lastPermissionModeId = opts.botRuntime ? 'danger-full-access' : (explicitProf ? explicitProf.sandbox : SANDBOX[effectiveTier])
-      if (!opts.botRuntime) {
+      s.lastPermissionModeId = opts.botRuntime ? botSandbox : (explicitProf ? explicitProf.sandbox : SANDBOX[effectiveTier])
+      if (opts.botRuntime) {
+        s.planMode = botPlanOpen
+        s.modeId = botPlanOpen ? 'plan' : botSandbox
+      } else {
         if (opts.planMode === true || opts.modeId === 'plan') {
           s.planMode = true
           s.modeId = 'plan'

@@ -64,7 +64,7 @@ const guardedAgents = new WeakMap()
  * Lock one monitor bot agent scope to strict native read-only (Vault-scoped when `vault` is provided) + its granted `mcp__anywhere__*` tools.
  * Idempotent per agent instance so repeated `open`/`bind`/`refresh` passes never stack listeners or prompt sections.
  */
-export function enforceMonitorReadOnly({ agent, rootTools, setSandboxMode, vault = null, contractText } = {}) {
+export function enforceMonitorReadOnly({ agent, rootTools, setSandboxMode, setApprovalPolicy, vault = null, contractText } = {}) {
   if (!agent || !agent.ctx) {
     return { alreadyApplied: false, allowedGlobal: [], deniedGlobal: [], sandboxReadOnly: false, guarded: false, promptOverridden: false }
   }
@@ -73,10 +73,14 @@ export function enforceMonitorReadOnly({ agent, rootTools, setSandboxMode, vault
   const existing = guardedAgents.get(agent)
   if (existing) {
     if (normalizedVault) existing.vault = normalizedVault
+    if (typeof setApprovalPolicy === 'function' && existing.approvalPolicy !== 'never') {
+      setApprovalPolicy(agent, 'never')
+      existing.approvalPolicy = 'never'
+    }
     const promptOverridden = syncContractSection(agent, contractText, 'anywhere: monitor platform contract')
     return { alreadyApplied: true, allowedGlobal: [], deniedGlobal: [], sandboxReadOnly: true, guarded: true, promptOverridden }
   }
-  const state = { vault: normalizedVault }
+  const state = { vault: normalizedVault, approvalPolicy: null }
   guardedAgents.set(agent, state)
 
   const { allowedGlobal, deniedGlobal } = attachGlobalToolRestriction(agent, {
@@ -89,6 +93,10 @@ export function enforceMonitorReadOnly({ agent, rootTools, setSandboxMode, vault
   if (typeof setSandboxMode === 'function' && agent.session) {
     setSandboxMode(agent.session, 'read-only')
     sandboxReadOnly = true
+  }
+  if (typeof setApprovalPolicy === 'function') {
+    setApprovalPolicy(agent, 'never')
+    state.approvalPolicy = 'never'
   }
 
   let guarded = false

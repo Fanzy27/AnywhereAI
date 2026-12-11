@@ -243,6 +243,7 @@ export class CodexSharedServerPool {
         command: bin,
         args,
         env: { ...(spec.env ?? {}) },
+        persistent: true,
       })
     } else {
       const bin = findExecutable(spec.command)
@@ -306,7 +307,10 @@ export class CodexSharedServerPool {
 
     proc.child.on('exit', (code) => {
       const detail = stderrTail.trim() ? `: ${stderrTail.trim().slice(-500)}` : ''
-      onGone(new Error(`codex exited${code === null ? '' : ` (${String(code)})`}${detail}`))
+      const msg = this.remote && code === 255
+        ? `SSH connection to ${this.remote.label} dropped (exit 255)${detail}`
+        : `codex exited${code === null ? '' : ` (${String(code)})`}${detail}`
+      onGone(new Error(msg))
     })
     proc.child.on('error', (err) => {
       onGone(new Error(`codex could not start: ${err.message}`))

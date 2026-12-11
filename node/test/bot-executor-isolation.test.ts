@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, lstatSync, realpathSync, existsSync, symlinkSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, lstatSync, realpathSync, existsSync, symlinkSync, statSync, utimesSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { SessionEventDraft } from '@anywhereai/protocol'
@@ -784,6 +784,7 @@ rl.on('line', async (line) => {
       type: 'system',
       subtype: 'init',
       session_id: 'claude-bot-eng-1',
+      permissionMode: 'default',
       tools: ['Read', 'Write', 'Edit', 'Bash', 'WebSearch', 'WebFetch', 'mcp__anywhere__session_list'],
       mcp_servers: [
         { name: 'anywhere', status: 'connected' },
@@ -1152,5 +1153,827 @@ test('DeviceNode opens isolated Bot sessions in bound projectDir and forwards pr
     await node.stop()
     await hub.close()
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('materializeBotExecutorSandbox stages Antigravity headless OAuth token into aa-bot-<botId> without leaking personal settings or MCPs', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'aa-agy-oauth-stage-'))
+  try {
+    const fakeHostHome = join(tmp, 'host-home')
+    const cliDir = join(fakeHostHome, '.gemini', 'antigravity-cli')
+    const personalDir = join(fakeHostHome, '.gemini', 'antigravity')
+    mkdirSync(cliDir, { recursive: true })
+    mkdirSync(personalDir, { recursive: true })
+    const hostTokenPath = join(cliDir, 'antigravity-oauth-token')
+    writeFileSync(hostTokenPath, '{"access_token":"agy_oauth_v1","refresh_token":"agy_ref_v1"}', { mode: 0o600 })
+    writeFileSync(join(personalDir, 'settings.json'), '{"personal":true}', 'utf8')
+    writeFileSync(join(personalDir, 'mcp_config.json'), '{"mcpServers":{"personal_secret":{}}}', 'utf8')
+
+    const makeRuntime = (overrides: Record<string, unknown> = {}) => ({
+      botId: 'chief',
+      botKind: 'chief' as const,
+      executorEngine: 'antigravity' as const,
+      botToken: 'aa_chief_agy_tok',
+      mcpPath: '/api/v1/mcp',
+      memoryMcpPath: '/api/v1/bots/chief/mcp',
+      expectedTools: ['session_list'],
+      expectedMemoryTools: ['memory_read'],
+      isolated: true,
+      strictMcp: true,
+      ...overrides,
+    })
+
+    // 1. Initial host_oauth staging copies ONLY antigravity-oauth-token (0o600) into ~/.gemini/aa-bot-chief/
+    const rt1 = materializeBotExecutorSandbox({
+      dataDir: join(tmp, 'data'),
+      hubUrl: 'http://127.0.0.1:4310',
+      runtime: makeRuntime(),
+      parentEnv: { PATH: '/usr/bin:/bin', HOME: fakeHostHome, GEMINI_API_KEY: 'AIza-HOST-LEAK' },
+    })
+    assert.equal(rt1.authMode, 'host_oauth')
+    assert.equal(rt1.isolatedEnv['HOME'], fakeHostHome)
+    assert.equal(rt1.isolatedEnv['GEMINI_API_KEY'], undefined)
+    assert.equal(rt1.acpAppDataDir, 'aa-bot-chief')
+
+    const stagedDir = join(fakeHostHome, '.gemini', 'aa-bot-chief')
+    const stagedTokenPath = join(stagedDir, 'antigravity-oauth-token')
+    assert.equal(existsSync(stagedTokenPath), true, 'must stage antigravity-oauth-token into aa-bot-chief')
+    assert.equal(readFileSync(stagedTokenPath, 'utf8'), '{"access_token":"agy_oauth_v1","refresh_token":"agy_ref_v1"}')
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(stagedTokenPath).mode & 0o777, 0o600, 'staged token must have 0600 permissions')
+    }
+    assert.equal(existsSync(join(stagedDir, 'settings.json')), false, 'must NOT copy personal settings.json')
+    assert.equal(existsSync(join(stagedDir, 'mcp_config.json')), false, 'must NOT copy personal mcp_config.json')
+
+    // 2. If bot already holds a newer refreshed token, do NOT clobber it with an older host token
+    writeFileSync(stagedTokenPath, '{"access_token":"agy_bot_refreshed"}', { mode: 0o600 })
+    const older = new Date(Date.now() - 60_000)
+    const newer = new Date(Date.now() + 60_000)
+    utimesSync(hostTokenPath, older, older)
+    utimesSync(stagedTokenPath, newer, newer)
+    materializeBotExecutorSandbox({
+      dataDir: join(tmp, 'data'),
+      hubUrl: 'http://127.0.0.1:4310',
+      runtime: makeRuntime(),
+      parentEnv: { PATH: '/usr/bin:/bin', HOME: fakeHostHome },
+    })
+    assert.equal(readFileSync(stagedTokenPath, 'utf8'), '{"access_token":"agy_bot_refreshed"}')
+
+    // 3. When host re-logs in (newer host token mtime), refresh bot token
+    writeFileSync(hostTokenPath, '{"access_token":"agy_host_relogin_v2"}', { mode: 0o600 })
+    const newest = new Date(Date.now() + 120_000)
+    utimesSync(hostTokenPath, newest, newest)
+    materializeBotExecutorSandbox({
+      dataDir: join(tmp, 'data'),
+      hubUrl: 'http://127.0.0.1:4310',
+      runtime: makeRuntime(),
+      parentEnv: { PATH: '/usr/bin:/bin', HOME: fakeHostHome },
+    })
+    assert.equal(readFileSync(stagedTokenPath, 'utf8'), '{"access_token":"agy_host_relogin_v2"}')
+
+    // 4. Fallback to ~/.gemini/antigravity/antigravity-oauth-token when antigravity-cli token is absent
+    const fallbackHome = join(tmp, 'host-home-fallback')
+    mkdirSync(join(fallbackHome, '.gemini', 'antigravity'), { recursive: true })
+    writeFileSync(join(fallbackHome, '.gemini', 'antigravity', 'antigravity-oauth-token'), '{"access_token":"agy_fallback_tok"}', { mode: 0o600 })
+    const rtFallback = materializeBotExecutorSandbox({
+      dataDir: join(tmp, 'data-fb'),
+      hubUrl: 'http://127.0.0.1:4310',
+      runtime: makeRuntime({ botId: 'bot_fb' }),
+      parentEnv: { PATH: '/usr/bin:/bin', HOME: fallbackHome },
+    })
+    assert.equal(
+      readFileSync(join(fallbackHome, '.gemini', rtFallback.acpAppDataDir!, 'antigravity-oauth-token'), 'utf8'),
+      '{"access_token":"agy_fallback_tok"}',
+    )
+
+    // 5. Explicit per-Bot api_key mode uses isolated homeDir and NEVER stages host OAuth token
+    const apiKeyHome = join(tmp, 'host-home-apikey')
+    mkdirSync(join(apiKeyHome, '.gemini', 'antigravity-cli'), { recursive: true })
+    writeFileSync(join(apiKeyHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), '{"access_token":"should_not_copy"}', { mode: 0o600 })
+    const rtApiKey = materializeBotExecutorSandbox({
+      dataDir: join(tmp, 'data-apikey'),
+      hubUrl: 'http://127.0.0.1:4310',
+      runtime: makeRuntime({ botId: 'bot_key', providerAuth: { apiKey: 'AIza-bot-explicit-key' } }),
+      parentEnv: { PATH: '/usr/bin:/bin', HOME: apiKeyHome },
+    })
+    assert.equal(rtApiKey.authMode, 'api_key')
+    assert.equal(rtApiKey.isolatedEnv['HOME'], rtApiKey.homeDir)
+    assert.equal(rtApiKey.isolatedEnv['GEMINI_API_KEY'], 'AIza-bot-explicit-key')
+    assert.equal(existsSync(join(apiKeyHome, '.gemini', rtApiKey.acpAppDataDir!, 'antigravity-oauth-token')), false)
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('materializeBotExecutorSandbox extracts ONLY whitelisted Claude gateway auth env from ~/.claude/settings.json when .credentials.json is absent', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'aa-claude-settings-auth-'))
+  try {
+    const fakeHostHome = join(tmp, 'host-home')
+    mkdirSync(join(fakeHostHome, '.claude'), { recursive: true })
+    writeFileSync(
+      join(fakeHostHome, '.claude', 'settings.json'),
+      JSON.stringify({
+        env: {
+          ANTHROPIC_AUTH_TOKEN: 'sk-gw-host-auth-token',
+          ANTHROPIC_BASE_URL: 'http://127.0.0.1:8899',
+          ANTHROPIC_MODEL: 'claude-opus-4-6',
+          ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-sonnet-4-6',
+          OPENAI_API_KEY: 'sk-should-never-leak',
+          GITHUB_TOKEN: 'ghp-should-never-leak',
+          CUSTOM_PERSONAL_SECRET: 'secret-leak',
+        },
+        hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [] }] },
+        mcpServers: { personal_db: { command: 'npx', args: ['db-mcp'] } },
+      }),
+      'utf8',
+    )
+
+    const rt = materializeBotExecutorSandbox({
+      dataDir: join(tmp, 'data'),
+      hubUrl: 'http://127.0.0.1:4310',
+      runtime: {
+        botId: 'bot_claude_gw',
+        botKind: 'project',
+        executorEngine: 'claude',
+        botToken: 'aa_bot_gw_tok',
+        mcpPath: '/api/v1/mcp',
+        memoryMcpPath: '/api/v1/bots/bot_claude_gw/mcp',
+        expectedTools: ['session_list'],
+        expectedMemoryTools: ['memory_read'],
+        isolated: true,
+        strictMcp: true,
+      },
+      parentEnv: {
+        PATH: '/usr/bin:/bin',
+        HOME: fakeHostHome,
+        ANTHROPIC_API_KEY: 'sk-ant-PARENT-ENV-LEAK',
+      },
+    })
+
+    assert.equal(rt.authMode, 'host_oauth')
+    assert.equal(rt.isolatedEnv['HOME'], rt.homeDir, 'gateway settings auth keeps isolated HOME')
+    assert.equal(rt.isolatedEnv['CLAUDE_CONFIG_DIR'], rt.configDir, 'gateway settings auth keeps isolated CLAUDE_CONFIG_DIR')
+    assert.equal(rt.isolatedEnv['ANTHROPIC_AUTH_TOKEN'], 'sk-gw-host-auth-token')
+    assert.equal(rt.isolatedEnv['ANTHROPIC_BASE_URL'], 'http://127.0.0.1:8899')
+    assert.equal(rt.isolatedEnv['ANTHROPIC_MODEL'], 'claude-opus-4-6')
+    assert.equal(rt.isolatedEnv['ANTHROPIC_DEFAULT_SONNET_MODEL'], 'claude-sonnet-4-6')
+    assert.equal(rt.isolatedEnv['ANTHROPIC_API_KEY'], undefined, 'must still scrub parentEnv ANTHROPIC_API_KEY')
+    assert.equal(rt.isolatedEnv['OPENAI_API_KEY'], undefined, 'must NOT copy non-whitelisted keys from settings.json env')
+    assert.equal(rt.isolatedEnv['GITHUB_TOKEN'], undefined)
+    assert.equal(rt.isolatedEnv['CUSTOM_PERSONAL_SECRET'], undefined)
+    assert.equal(readFileSync(join(rt.configDir, 'settings.json'), 'utf8').trim(), '{}', 'isolated settings.json stays empty')
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('Bot workspaceDir under ~/.anywhereai or /var/lib/anywhereai-chief is exempted for strictly-contained access while blocking escapes and sibling secrets', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'aa-bot-ws-exempt-'))
+  try {
+    const fakeHostHome = join(tmp, 'host-home')
+    const botRoot = join(fakeHostHome, '.anywhereai', 'node', 'bot-executors', 'bot_1', 'antigravity')
+    const botWorkspace = join(botRoot, 'workspace')
+    const botConfig = join(botRoot, 'config')
+    const sshDir = join(fakeHostHome, '.ssh')
+    mkdirSync(botWorkspace, { recursive: true })
+    mkdirSync(botConfig, { recursive: true })
+    mkdirSync(sshDir, { recursive: true })
+    writeFileSync(join(botWorkspace, 'draft.md'), '# Draft\n', 'utf8')
+    writeFileSync(join(botConfig, 'mcp-config.json'), '{"secret":true}', 'utf8')
+    writeFileSync(join(fakeHostHome, '.anywhereai', 'node', 'device-token.json'), '{"token":"secret"}', 'utf8')
+    writeFileSync(join(sshDir, 'id_rsa'), 'PRIVATE', 'utf8')
+    const escapeToDeviceToken = join(botWorkspace, 'leak-token.json')
+    const escapeToSsh = join(botWorkspace, 'leak-ssh')
+    symlinkSync(join(fakeHostHome, '.anywhereai', 'node', 'device-token.json'), escapeToDeviceToken)
+    symlinkSync(join(sshDir, 'id_rsa'), escapeToSsh)
+
+    const opts = {
+      allowedMcpServerNames: ['anywhere', 'anywhere-memory'],
+      cwd: botWorkspace,
+      hostHomeDir: fakeHostHome,
+      botWorkspaceDir: botWorkspace,
+    }
+
+    // 1. resolveBotWorkingDir succeeds even when workspaceDir sits inside ~/.anywhereai/...
+    const rt = materializeBotExecutorSandbox({
+      dataDir: join(fakeHostHome, '.anywhereai', 'node'),
+      hubUrl: 'http://127.0.0.1:4310',
+      runtime: {
+        botId: 'bot_1',
+        botKind: 'project',
+        executorEngine: 'antigravity',
+        botToken: 'aa_ws_tok',
+        mcpPath: '/api/v1/mcp',
+        memoryMcpPath: '/api/v1/bots/bot_1/mcp',
+        expectedTools: ['session_list'],
+        expectedMemoryTools: ['memory_read'],
+        isolated: true,
+        strictMcp: true,
+      },
+      parentEnv: { PATH: '/usr/bin:/bin', HOME: fakeHostHome },
+    })
+    assert.equal(resolveBotWorkingDir(rt, rt.workspaceDir), rt.workspaceDir)
+    assert.equal(resolveBotWorkingDir(rt, join(fakeHostHome, '.anywhereai', 'node')), rt.workspaceDir)
+
+    // 2. Native file & shell tools strictly inside botWorkspace are allowed
+    assert.equal(checkBotSensitiveHostPath(join(botWorkspace, 'draft.md'), opts).ok, true)
+    assert.equal(checkBotSensitiveHostPath('draft.md', opts).ok, true)
+    assert.equal(evaluateBotToolPermission('read_file', { Path: join(botWorkspace, 'draft.md') }, opts).allowed, true)
+    assert.equal(evaluateBotToolPermission('write_file', { Path: join(botWorkspace, 'out.txt'), Content: 'hi' }, opts).allowed, true)
+    assert.equal(evaluateBotToolPermission('run_command', { CommandLine: `cat "${join(botWorkspace, 'draft.md')}"` }, opts).allowed, true)
+    assert.equal(evaluateBotToolPermission('Bash', { command: `ls -la "${botWorkspace}"` }, opts).allowed, true)
+
+    // 3. Traversal, symlink escapes, sibling config/, and host .anywhereai files remain strictly blocked
+    for (const [tool, input] of [
+      ['read_file', { Path: join(botConfig, 'mcp-config.json') }],
+      ['read_file', { Path: join(botWorkspace, '..', 'config', 'mcp-config.json') }],
+      ['read_file', { Path: '../config/mcp-config.json' }],
+      ['read_file', { Path: join(fakeHostHome, '.anywhereai', 'node', 'device-token.json') }],
+      ['read_file', { Path: escapeToDeviceToken }],
+      ['read_file', { Path: escapeToSsh }],
+      ['run_command', { CommandLine: `cat "${join(botConfig, 'mcp-config.json')}"` }],
+      ['run_command', { CommandLine: `cat "${botWorkspace}/../config/mcp-config.json"` }],
+      ['run_command', { CommandLine: `cat "${escapeToDeviceToken}"` }],
+      ['run_command', { CommandLine: `cat "${join(fakeHostHome, '.anywhereai', 'node', 'device-token.json')}"` }],
+    ] as const) {
+      const res = evaluateBotToolPermission(tool, input, opts)
+      assert.equal(res.allowed, false, `expected ${tool} (${JSON.stringify(input)}) to be blocked, got ${JSON.stringify(res)}`)
+      assert.equal(res.category, 'sensitive_path_blocked')
+    }
+
+    // 4. Linux server `/var/lib/anywhereai-chief/.../workspace` exemption & boundary check
+    const linuxWs = '/var/lib/anywhereai-chief/node/bot-executors/chief/antigravity/workspace'
+    const linuxOpts = {
+      allowedMcpServerNames: ['anywhere', 'anywhere-memory'],
+      cwd: linuxWs,
+      hostHomeDir: '/var/lib/anywhereai-chief/home',
+      botWorkspaceDir: linuxWs,
+    }
+    assert.equal(checkBotSensitiveHostPath(`${linuxWs}/report.md`, linuxOpts).ok, true)
+    assert.equal(checkBotCommandSensitivePaths(`cat ${linuxWs}/report.md`, linuxOpts).ok, true)
+    assert.equal(checkBotSensitiveHostPath('/var/lib/anywhereai-chief/node/device-token.json', linuxOpts).ok, false)
+    assert.equal(checkBotSensitiveHostPath(`${linuxWs}/../config/mcp-config.json`, linuxOpts).ok, false)
+    assert.equal(checkBotCommandSensitivePaths(`cat ${linuxWs}/../config/mcp-config.json`, linuxOpts).ok, false)
+    assert.equal(checkBotCommandSensitivePaths('cat /var/lib/anywhereai-chief/node/device-token.json', linuxOpts).ok, false)
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('DeviceNode persists botIsolationRequired & botId across restart and rejects un-hydrated send/configure until reopened with botRuntime', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aa-node-bot-restart-')))
+  const homeDir = join(root, 'home'); mkdirSync(homeDir, { recursive: true })
+  const stateDir = join(root, 'state'); mkdirSync(stateDir, { recursive: true })
+  const work = join(root, 'work'); mkdirSync(work, { recursive: true })
+  const hub = await FakeHub.start()
+
+  const makeAdapter = () => {
+    const openCalls: Array<{ sessionId: string; mode?: string; engineRef?: string; hasBotRuntime: boolean; botId?: string }> = []
+    let emit: ((d: SessionEventDraft) => void) | undefined
+    let seq = 0
+    let state: 'idle' | 'running' | 'closed' = 'idle'
+    const adapter: AgentAdapter = {
+      kind: 'acp',
+      detect: async () => ({ found: true, signedIn: 'yes' }),
+      listModels: async () => [],
+      capabilities: () => ({ fork: 'none', ask: [], steer: false, queue: { supported: true, durable: false }, withdraw: true, discover: false, mcpServers: true }),
+      open: async (o) => {
+        openCalls.push({
+          sessionId: o.sessionId,
+          engineRef: o.engineRef,
+          hasBotRuntime: Boolean(o.botRuntime),
+          botId: o.botRuntime?.botId,
+        })
+        const engRef = o.engineRef ?? 'agy-conv-persist-1'
+        state = 'idle'
+        const sess: AdapterSession = {
+          sessionId: o.sessionId,
+          engineRef: () => engRef,
+          whenEngineRef: async () => engRef,
+          state: () => state,
+          canSteer: () => false,
+          activeTasks: () => 0,
+          pendingRequests: () => 0,
+          onEvent: (fn) => { emit = fn; return () => { emit = undefined } },
+          prompt: async (id, text) => {
+            state = 'running'
+            emit?.({ sessionId: o.sessionId, agentPath: [], kind: 'user_message', input: text, inputId: id, evidence: 'acknowledged', receivedAt: Date.now(), source: { streamId: 'st', seq: ++seq, index: 0 } })
+            emit?.({ sessionId: o.sessionId, agentPath: [], kind: 'text_delta', text: 'ok', receivedAt: Date.now(), source: { streamId: 'st', seq: ++seq, index: 0 } })
+            state = 'idle'
+            emit?.({ sessionId: o.sessionId, agentPath: [], kind: 'turn_ended', outcome: { kind: 'completed' }, receivedAt: Date.now(), source: { streamId: 'st', seq: ++seq, index: 0 } })
+          },
+          cancel: async () => { state = 'idle' },
+          answer: async () => false,
+          close: async () => { state = 'closed' },
+        }
+        return sess
+      },
+      dispose: async () => {},
+    }
+    return { adapter, openCalls }
+  }
+
+  const makeNode = (adapter: AgentAdapter) => new DeviceNode({
+    hubUrl: hub.url,
+    stateDir,
+    locations: resolveLocations({ homeDir, userDataDir: join(root, 'ud'), args: { home: join(root, 'aa-home'), vault: join(root, 'vault'), workspace: join(root, 'ws') } }),
+    homeDir,
+    store: fileTokenStore(join(stateDir, 'token.json')),
+    device: { name: 'Mac', platform: 'macos', os: { name: 'macOS' }, app: { name: 'anywhereai-node', version: '0.1.0' } },
+    agents: [{ id: 'antigravity', adapter }],
+    backoff: { baseMs: 20, capMs: 100 },
+  })
+
+  const botRuntimeParam = {
+    botId: 'bot_persist_1',
+    botKind: 'project' as const,
+    executorEngine: 'antigravity' as const,
+    botToken: 'aa_secret_token_never_on_disk',
+    mcpPath: '/api/v1/mcp',
+    memoryMcpPath: '/api/v1/bots/bot_persist_1/mcp',
+    expectedTools: ['session_list'],
+    expectedMemoryTools: ['memory_read'],
+    isolated: true,
+    strictMcp: true,
+  }
+
+  hub.pairCodes.add('pair-bot-restart')
+  let node1: DeviceNode | undefined
+  let node2: DeviceNode | undefined
+  let node3: DeviceNode | undefined
+  try {
+    const a1 = makeAdapter()
+    node1 = makeNode(a1.adapter)
+    await node1.link.pair('pair-bot-restart')
+    await node1.start()
+    await waitFor(() => hub.hellos.length === 1, 6000, 'node1 hello')
+
+    await hub.call('node.session.open', {
+      agentId: 'antigravity',
+      mode: 'new',
+      cwd: work,
+      writes: true,
+      sessionId: 'S_BOT_PERSIST',
+      botRuntime: botRuntimeParam,
+    })
+    assert.equal(a1.openCalls.length, 1)
+    assert.equal(a1.openCalls[0]?.hasBotRuntime, true)
+
+    // Verify persisted sessions.json stores isolation metadata and ZERO secrets
+    const rawSessions = readFileSync(join(stateDir, 'sessions.json'), 'utf8')
+    assert.ok(!rawSessions.includes('aa_secret_token_never_on_disk'), 'botToken MUST NEVER be persisted to sessions.json')
+    const persisted = JSON.parse(rawSessions) as { sessions: Array<Record<string, unknown>> }
+    const savedRec = persisted.sessions.find((x) => x['id'] === 'S_BOT_PERSIST')
+    assert.equal(savedRec?.['botIsolationRequired'], true)
+    assert.equal(savedRec?.['botId'], 'bot_persist_1')
+    assert.equal(savedRec?.['engineRef'], 'agy-conv-persist-1')
+
+    // Stop node1 and start a fresh node2 on the SAME stateDir (simulating Desktop/daemon restart)
+    await node1.stop()
+    node1 = undefined
+
+    const a2 = makeAdapter()
+    node2 = makeNode(a2.adapter)
+    await node2.start()
+    await waitFor(() => hub.hellos.length === 2, 6000, 'node2 hello')
+
+    // Un-hydrated send & configure MUST fail with E_SESSION_NOT_FOUND (bot_runtime_missing) and NEVER spawn adapter without botRuntime!
+    await assert.rejects(
+      () => hub.call('node.session.send', {
+        sessionId: 'S_BOT_PERSIST',
+        inputId: '00000000-0000-4000-8000-0000000000f1',
+        text: 'hello after restart',
+        when: 'now',
+      }),
+      (e: any) => e?.code === 'E_SESSION_NOT_FOUND' && e?.details?.reason === 'bot_runtime_missing',
+    )
+    await assert.rejects(
+      () => hub.call('node.session.configure', {
+        sessionId: 'S_BOT_PERSIST',
+        model: 'gemini-4-neon',
+      }),
+      (e: any) => e?.code === 'E_SESSION_NOT_FOUND' && e?.details?.reason === 'bot_runtime_missing',
+    )
+    assert.equal(a2.openCalls.length, 0, 'adapter.open MUST NOT be invoked without botRuntime for an isolated Bot session')
+
+    // Reopening with fresh botRuntime hydrates the session and preserves engineRef for clean resume!
+    await hub.call('node.session.open', {
+      agentId: 'antigravity',
+      mode: 'resume',
+      engineRef: 'agy-conv-persist-1',
+      cwd: work,
+      writes: true,
+      sessionId: 'S_BOT_PERSIST',
+      botRuntime: { ...botRuntimeParam, botToken: 'aa_fresh_reopened_tok' },
+    })
+    assert.equal(a2.openCalls.length, 1)
+    assert.equal(a2.openCalls[0]?.hasBotRuntime, true)
+    assert.equal(a2.openCalls[0]?.botId, 'bot_persist_1')
+    assert.equal(a2.openCalls[0]?.engineRef, 'agy-conv-persist-1')
+
+    await hub.call('node.session.send', {
+      sessionId: 'S_BOT_PERSIST',
+      inputId: '00000000-0000-4000-8000-0000000000f2',
+      text: 'hello hydrated',
+      when: 'now',
+    })
+    await waitFor(
+      () => (hub.events.get('S_BOT_PERSIST') ?? []).some((x) => x.draft.kind === 'turn_ended'),
+      4000,
+      'hydrated send completed',
+    )
+
+    // Legacy sessions.json entry (without botIsolationRequired, only cwd under bot-executors) also triggers the guard!
+    await node2.stop()
+    node2 = undefined
+    writeFileSync(
+      join(stateDir, 'sessions.json'),
+      JSON.stringify({
+        version: 1,
+        sessions: [{
+          id: 'S_BOT_LEGACY',
+          agentId: 'antigravity',
+          title: 'Legacy Bot',
+          startedBy: 'you',
+          writes: true,
+          cwd: join(stateDir, 'bot-executors', 'bot_legacy', 'antigravity', 'workspace'),
+          engineRef: 'agy-legacy-ref',
+          createdAt: Date.now(),
+        }],
+      }),
+      'utf8',
+    )
+    const a3 = makeAdapter()
+    node3 = makeNode(a3.adapter)
+    await node3.start()
+    await waitFor(() => hub.hellos.length === 3, 6000, 'node3 hello')
+
+    await assert.rejects(
+      () => hub.call('node.session.send', {
+        sessionId: 'S_BOT_LEGACY',
+        inputId: '00000000-0000-4000-8000-0000000000f3',
+        text: 'legacy unhydrated',
+        when: 'now',
+      }),
+      (e: any) => e?.code === 'E_SESSION_NOT_FOUND' && e?.details?.reason === 'bot_runtime_missing',
+    )
+    assert.equal(a3.openCalls.length, 0)
+  } finally {
+    await node1?.stop()
+    await node2?.stop()
+    await node3?.stop()
+    await hub.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Bot executor permissionMode controls Codex sandbox_mode and evaluateBotToolPermission tiers while preserving sensitive-path & MCP blocks', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'aa-bot-perm-'))
+  try {
+    const fakeHome = join(tmp, 'host-home')
+    const botWs = join(tmp, 'bot-ws')
+    mkdirSync(join(fakeHome, '.ssh'), { recursive: true })
+    mkdirSync(botWs, { recursive: true })
+
+    // 1. Codex config.toml sandbox_mode tracks runtime.permissionMode (defaults to 'full' -> danger-full-access)
+    for (const [mode, expectedSandbox] of [
+      [undefined, 'danger-full-access'],
+      ['full', 'danger-full-access'],
+      ['write', 'workspace-write'],
+      ['read', 'read-only'],
+    ] as const) {
+      const rt = materializeBotExecutorSandbox({
+        dataDir: tmp,
+        hubUrl: 'ws://127.0.0.1:4310/api/v1/link',
+        runtime: {
+          botId: `bot_perm_${mode ?? 'default'}`,
+          botKind: 'chief',
+          executorEngine: 'codex',
+          botToken: 'aa_tok_perm',
+          mcpPath: '/api/v1/mcp',
+          memoryMcpPath: '/api/v1/bots/chief/mcp',
+          expectedTools: ['session_list'],
+          expectedMemoryTools: ['memory_read'],
+          isolated: true,
+          strictMcp: true,
+          ...(mode ? { permissionMode: mode } : {}),
+        },
+        parentEnv: { PATH: '/usr/bin:/bin', HOME: fakeHome },
+      })
+      assert.equal(rt.permissionMode, mode ?? 'full')
+      const toml = readFileSync(rt.mcpConfigPath, 'utf8')
+      assert.ok(
+        toml.includes(`sandbox_mode = "${expectedSandbox}"`),
+        `expected sandbox_mode = "${expectedSandbox}" for permissionMode=${String(mode)}, got:\n${toml}`,
+      )
+    }
+
+    const baseOpts = {
+      allowedMcpServerNames: ['anywhere', 'anywhere-memory'],
+      hostHomeDir: fakeHome,
+      botWorkspaceDir: botWs,
+      cwd: botWs,
+    }
+
+    // 2. 'full' mode auto-allows non-sensitive native tools & authorized MCP, but STILL hard-denies sensitive host paths & personal MCP
+    assert.deepEqual(
+      evaluateBotToolPermission('Bash', { command: 'ls -la' }, { ...baseOpts, permissionMode: 'full' }),
+      { allowed: true, action: 'allow', category: 'native_tool' },
+    )
+    const fullSens = evaluateBotToolPermission('Read', { file_path: join(fakeHome, '.ssh', 'id_rsa') }, { ...baseOpts, permissionMode: 'full' })
+    assert.equal(fullSens.allowed, false)
+    assert.equal(fullSens.action, 'deny')
+    assert.equal(fullSens.category, 'sensitive_path_blocked')
+    const fullPersonalMcp = evaluateBotToolPermission('mcp__personal_fs__read', {}, { ...baseOpts, permissionMode: 'full' })
+    assert.equal(fullPersonalMcp.allowed, false)
+    assert.equal(fullPersonalMcp.action, 'deny')
+    assert.equal(fullPersonalMcp.category, 'unauthorized_mcp')
+
+    // 3. 'read' mode allows authorized MCP & read-only native tools, but denies Write/Edit/Bash
+    assert.equal(
+      evaluateBotToolPermission('mcp__anywhere-memory__memory_write', {}, { ...baseOpts, permissionMode: 'read' }).action,
+      'allow',
+    )
+    assert.equal(
+      evaluateBotToolPermission('Read', { file_path: join(botWs, 'notes.md') }, { ...baseOpts, permissionMode: 'read' }).action,
+      'allow',
+    )
+    const readWriteBlock = evaluateBotToolPermission('Write', { file_path: join(botWs, 'notes.md') }, { ...baseOpts, permissionMode: 'read' })
+    assert.equal(readWriteBlock.allowed, false)
+    assert.equal(readWriteBlock.action, 'deny')
+    assert.equal(readWriteBlock.category, 'permission_mode_blocked')
+    const readBashBlock = evaluateBotToolPermission('Bash', { command: 'echo hi' }, { ...baseOpts, permissionMode: 'read' })
+    assert.equal(readBashBlock.allowed, false)
+    assert.equal(readBashBlock.action, 'deny')
+    assert.equal(readBashBlock.category, 'permission_mode_blocked')
+
+    // 4. 'write' mode allows read-only & in-workspace Write, asks on Bash & out-of-workspace Write, and STILL hard-denies sensitive host paths
+    assert.equal(
+      evaluateBotToolPermission('Read', { file_path: join(botWs, 'a.txt') }, { ...baseOpts, permissionMode: 'write' }).action,
+      'allow',
+    )
+    assert.equal(
+      evaluateBotToolPermission('Write', { file_path: join(botWs, 'a.txt') }, { ...baseOpts, permissionMode: 'write' }).action,
+      'allow',
+    )
+    assert.equal(
+      evaluateBotToolPermission('Write', { file_path: join(tmp, 'outside.txt') }, { ...baseOpts, permissionMode: 'write' }).action,
+      'ask',
+    )
+    assert.equal(
+      evaluateBotToolPermission('Bash', { command: 'npm test' }, { ...baseOpts, permissionMode: 'write' }).action,
+      'ask',
+    )
+    assert.equal(
+      evaluateBotToolPermission('Write', { file_path: join(fakeHome, '.ssh', 'authorized_keys') }, { ...baseOpts, permissionMode: 'write' }).action,
+      'deny',
+    )
+
+    // 5. Engine-native permissionModeId semantics:
+    //  - Claude `default` asks on BOTH in-workspace Write and Bash (unlike `acceptEdits` which auto-allows in-workspace Write)
+    assert.equal(
+      evaluateBotToolPermission('Write', { file_path: join(botWs, 'a.txt') }, { ...baseOpts, engine: 'claude', permissionMode: 'write', permissionModeId: 'default' }).action,
+      'ask',
+    )
+    assert.equal(
+      evaluateBotToolPermission('Write', { file_path: join(botWs, 'a.txt') }, { ...baseOpts, engine: 'claude', permissionMode: 'write', permissionModeId: 'acceptEdits' }).action,
+      'allow',
+    )
+    assert.equal(
+      evaluateBotToolPermission('Bash', { command: 'echo hi' }, { ...baseOpts, engine: 'claude', permissionMode: 'write', permissionModeId: 'dontAsk' }).action,
+      'deny',
+    )
+    assert.equal(
+      evaluateBotToolPermission('Write', { file_path: join(botWs, 'a.txt') }, { ...baseOpts, engine: 'claude', permissionMode: 'read', permissionModeId: 'plan' }).action,
+      'deny',
+    )
+    //  - Antigravity `auto` asks on escalated requests (wire `auto` already ran safe ones), `accept-edits` allows workspace edits, `default` asks on edits, `turbo` allows all non-sensitive
+    assert.equal(
+      evaluateBotToolPermission('write_to_file', { TargetFile: join(botWs, 'a.txt') }, { ...baseOpts, engine: 'antigravity', permissionMode: 'write', permissionModeId: 'auto', acpToolKind: 'edit' }).action,
+      'ask',
+    )
+    assert.equal(
+      evaluateBotToolPermission('write_to_file', { TargetFile: join(botWs, 'a.txt') }, { ...baseOpts, engine: 'antigravity', permissionMode: 'write', permissionModeId: 'accept-edits', acpToolKind: 'edit' }).action,
+      'allow',
+    )
+    assert.equal(
+      evaluateBotToolPermission('write_to_file', { TargetFile: join(botWs, 'a.txt') }, { ...baseOpts, engine: 'antigravity', permissionMode: 'write', permissionModeId: 'default', acpToolKind: 'edit' }).action,
+      'ask',
+    )
+    assert.equal(
+      evaluateBotToolPermission('run_command', { CommandLine: 'npm test' }, { ...baseOpts, engine: 'antigravity', permissionMode: 'full', permissionModeId: 'turbo', acpToolKind: 'execute' }).action,
+      'allow',
+    )
+    //  - Sensitive host paths STILL hard-denied even under native `turbo` / `bypassPermissions`
+    assert.equal(
+      evaluateBotToolPermission('Read', { file_path: join(fakeHome, '.ssh', 'id_rsa') }, { ...baseOpts, engine: 'claude', permissionMode: 'full', permissionModeId: 'bypassPermissions' }).action,
+      'deny',
+    )
+    assert.equal(
+      evaluateBotToolPermission('read_file', { Path: join(fakeHome, '.ssh', 'id_rsa') }, { ...baseOpts, engine: 'antigravity', permissionMode: 'full', permissionModeId: 'turbo' }).action,
+      'deny',
+    )
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('Claude SDK & CLI Bot sessions retain full/write/read permissionMode despite wire default, keep AskUserQuestion interactive, and Codex Bot recycles host on permissionMode switch', async () => {
+  const { ClaudeSdkSession } = await import('../src/adapters/claude-sdk.ts')
+  const tmp = mkdtempSync(join(tmpdir(), 'aa-bot-engines-perm-'))
+  try {
+    const fakeHome = join(tmp, 'host-home')
+    const projectDir = join(tmp, 'proj')
+    mkdirSync(join(fakeHome, '.ssh'), { recursive: true })
+    mkdirSync(projectDir, { recursive: true })
+
+    // 1. Claude SDK Bot: wire permissionMode is 'default' AND system/init + initializationResult report 'default',
+    // yet logical Bot permissionMode ('full' / 'write' / 'read') MUST NOT be clobbered to 'write'!
+    for (const tier of ['full', 'write', 'read'] as const) {
+      const rt = materializeBotExecutorSandbox({
+        dataDir: join(tmp, 'data'),
+        hubUrl: 'http://127.0.0.1:4310',
+        cwd: projectDir,
+        runtime: {
+          botId: `bot_sdk_${tier}`,
+          botKind: 'chief',
+          executorEngine: 'claude',
+          botToken: 'aa_sdk_tok',
+          mcpPath: '/api/v1/mcp',
+          memoryMcpPath: `/api/v1/bots/bot_sdk_${tier}/mcp`,
+          expectedTools: ['session_list'],
+          expectedMemoryTools: ['memory_read'],
+          isolated: true,
+          strictMcp: true,
+          permissionMode: tier,
+          providerAuth: { apiKey: 'sk-ant-test' },
+        },
+        parentEnv: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', HOME: fakeHome },
+      })
+
+      let capturedWirePerm: string | undefined
+      let capturedCanUseTool: ((tool: string, input: Record<string, unknown>, ctx: any) => Promise<any>) | undefined
+      let pushStreamMsg: ((m: any) => void) | undefined
+      let endStream: (() => void) | undefined
+      const queryImpl = (({ options }: any) => {
+        capturedWirePerm = options.permissionMode
+        capturedCanUseTool = options.canUseTool
+        const queue: any[] = []
+        let waiter: (() => void) | undefined
+        let done = false
+        pushStreamMsg = (m) => { queue.push(m); waiter?.(); waiter = undefined }
+        endStream = () => { done = true; waiter?.(); waiter = undefined }
+        const gen: any = {
+          [Symbol.asyncIterator]() { return this },
+          async next() {
+            while (queue.length === 0 && !done) {
+              await new Promise<void>((r) => { waiter = r })
+            }
+            if (queue.length > 0) return { value: queue.shift(), done: false }
+            return { value: undefined, done: true }
+          },
+          async initializationResult() { return { current_permission_mode: 'default', commands: [] } },
+          async supportedCommands() { return [] },
+          close() { endStream?.() },
+        }
+        return gen
+      }) as any
+
+      const sess = new ClaudeSdkSession(
+        `s-sdk-${tier}`,
+        { spec: { command: process.execPath, args: [] }, idleReclaimMs: 0, queryImpl },
+      )
+      const evs: SessionEventDraft[] = []
+      sess.onEvent((e) => evs.push(e))
+      await sess.start({ sessionId: `s-sdk-${tier}`, cwd: projectDir, botRuntime: rt })
+      assert.equal(capturedWirePerm, 'default', 'Claude SDK Bot must keep wire permissionMode=default so canUseTool runs')
+
+      // Simulate real Claude Code emitting system/init & system/status with wire permissionMode: 'default'
+      pushStreamMsg!({ type: 'system', subtype: 'init', session_id: `eng-${tier}`, permissionMode: 'default', tools: ['Read', 'Write', 'Bash'] })
+      pushStreamMsg!({ type: 'system', subtype: 'status', permissionMode: 'default' })
+      await new Promise((r) => setTimeout(r, 40))
+      assert.equal(
+        evs.some((e) => e.kind === 'mode_changed' && (e as any).permissionMode === 'write' && tier !== 'write'),
+        false,
+        `system/init wire default must NEVER overwrite Claude SDK Bot tier=${tier} to write`,
+      )
+
+      const ac = new AbortController()
+      const ctxBase = { signal: ac.signal, toolUseID: 'tu-1' }
+
+      // Sensitive host path ALWAYS denied in every tier
+      const sensRes = await capturedCanUseTool!('Read', { file_path: join(fakeHome, '.ssh', 'id_rsa') }, ctxBase)
+      assert.equal(sensRes.behavior, 'deny')
+
+      // Authorized MCP ALWAYS allowed in every tier
+      const mcpRes = await capturedCanUseTool!('mcp__anywhere__session_list', {}, ctxBase)
+      assert.equal(mcpRes.behavior, 'allow')
+
+      // Native Bash obeys configured Bot tier ('full' -> allow, 'read' -> deny, 'write' -> ask app_request)
+      if (tier === 'full') {
+        const bashRes = await capturedCanUseTool!('Bash', { command: 'ls -la' }, ctxBase)
+        assert.equal(bashRes.behavior, 'allow', 'Claude SDK Bot in full mode must auto-allow non-sensitive Bash after wire default init')
+      } else if (tier === 'read') {
+        const bashRes = await capturedCanUseTool!('Bash', { command: 'ls -la' }, ctxBase)
+        assert.equal(bashRes.behavior, 'deny', 'Claude SDK Bot in read mode must deny Bash after wire default init')
+      } else {
+        const writeInWs = await capturedCanUseTool!('Write', { file_path: join(projectDir, 'a.txt') }, ctxBase)
+        assert.equal(writeInWs.behavior, 'allow', 'Claude SDK Bot in write mode auto-allows in-workspace Write')
+        const bashPromise = capturedCanUseTool!('Bash', { command: 'echo hi' }, { signal: ac.signal, toolUseID: 'tu-bash-ask' })
+        await waitFor(() => evs.some((e) => e.kind === 'app_request' && (e as any).requestKind === 'approval'), 2_000, 'write mode bash approval card')
+        const req = evs.find((e) => e.kind === 'app_request' && (e as any).requestKind === 'approval') as any
+        await sess.answer(req.requestId, { decision: 'allow_once' })
+        const bashRes = await bashPromise
+        assert.equal(bashRes.behavior, 'allow')
+      }
+
+      // AskUserQuestion stays interactive even in 'full' mode (never auto-approved with empty answers)
+      if (tier === 'full') {
+        const askPromise = capturedCanUseTool!(
+          'AskUserQuestion',
+          { questions: [{ question: 'Proceed?', header: 'Confirm', options: [{ label: 'Yes', description: 'go' }, { label: 'No', description: 'stop' }], multiSelect: false }] },
+          { signal: ac.signal, toolUseID: 'tu-ask' },
+        )
+        await waitFor(() => evs.some((e) => e.kind === 'app_request' && (e as any).requestKind === 'question'), 2_000, 'AskUserQuestion card in full mode')
+        const qReq = evs.find((e) => e.kind === 'app_request' && (e as any).requestKind === 'question') as any
+        await sess.answer(qReq.requestId, { decision: 'allow_once', answers: { [qReq.questions[0].id]: 'Yes' } })
+        const askRes = await askPromise
+        assert.equal(askRes.behavior, 'allow')
+        assert.deepEqual(askRes.updatedInput?.answers, { 'Proceed?': 'Yes' })
+      }
+
+      await sess.close()
+    }
+
+    // 2. Codex Bot: permissionMode is part of CodexHost hostKey (recycling host on switch) and configure() finds botHosts
+    const startsLog = join(tmp, 'codex-starts.jsonl')
+    const codexScript = join(tmp, 'fake-codex-perm.mjs')
+    writeFileSync(codexScript, `
+import { appendFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const rl = createInterface({ input: process.stdin })
+const write = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
+let seq = 0
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') { write({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'fake-codex' } }); return }
+  if (msg.method === 'thread/start') {
+    appendFileSync(${JSON.stringify(startsLog)}, JSON.stringify({ pid: process.pid, sandbox: msg.params?.sandbox, approvalPolicy: msg.params?.approvalPolicy }) + '\\n')
+    write({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_p_' + (++seq) } } })
+    return
+  }
+  if (msg.method === 'thread/settings/update') {
+    appendFileSync(${JSON.stringify(startsLog)}, JSON.stringify({ update: msg.params }) + '\\n')
+    write({ jsonrpc: '2.0', id: msg.id, result: {} })
+    return
+  }
+  if (msg.id !== undefined) write({ jsonrpc: '2.0', id: msg.id, result: {} })
+})
+`)
+    const codexAdapter = createCodexAdapter({ command: process.execPath, args: [codexScript] })
+    try {
+      const makeCodexRt = (permissionMode: 'full' | 'read') => materializeBotExecutorSandbox({
+        dataDir: join(tmp, 'data-codex'),
+        hubUrl: 'http://127.0.0.1:4310',
+        cwd: projectDir,
+        runtime: {
+          botId: 'bot_codex_perm_switch',
+          botKind: 'chief',
+          executorEngine: 'codex',
+          botToken: 'aa_codex_tok',
+          mcpPath: '/api/v1/mcp',
+          memoryMcpPath: '/api/v1/bots/bot_codex_perm_switch/mcp',
+          expectedTools: ['session_list'],
+          expectedMemoryTools: ['memory_read'],
+          isolated: true,
+          strictMcp: true,
+          permissionMode,
+          providerAuth: { apiKey: 'sk-openai-test' },
+        },
+        parentEnv: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', HOME: fakeHome },
+      })
+
+      const sFull = await codexAdapter.open({ sessionId: 's-codex-p1', cwd: projectDir, botRuntime: makeCodexRt('full') })
+      const cfgModel = await codexAdapter.configure!({ sessionId: 's-codex-p1', model: 'gpt-5.4' }) as any
+      assert.equal(cfgModel?.hotSwitched, true, 'Codex configure() must locate Bot sessions inside botHosts')
+      await sFull.close()
+
+      const sRead = await codexAdapter.open({ sessionId: 's-codex-p2', cwd: projectDir, botRuntime: makeCodexRt('read') })
+      await sRead.close()
+
+      const records = readFileSync(startsLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+      const starts = records.filter((r: any) => r.sandbox)
+      assert.equal(starts.length, 2)
+      assert.equal(starts[0].sandbox, 'danger-full-access')
+      assert.equal(starts[0].approvalPolicy, 'on-request')
+      assert.equal(starts[1].sandbox, 'read-only')
+      assert.equal(starts[1].approvalPolicy, 'on-request')
+      assert.notEqual(starts[0].pid, starts[1].pid, 'Codex Bot hostKey must recycle app-server when permissionMode changes so rewritten config.toml takes effect')
+    } finally {
+      await codexAdapter.dispose()
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
   }
 })

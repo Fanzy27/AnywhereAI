@@ -65,6 +65,12 @@ export interface RemoteSpawnTransport {
     args: string[]
     cwd?: string
     env?: Record<string, string>
+    /**
+     * When true, run inside a detached remote stdio bridge (when supported by the remote host) so
+     * transient SSH / Wi-Fi / VPN disconnects never kill the remote process or its background tasks
+     * and output is automatically replayed upon reconnect.
+     */
+    persistent?: boolean
   }): SupervisedProcess
   /** Run a short bounded command on the remote host. */
   exec(opts: {

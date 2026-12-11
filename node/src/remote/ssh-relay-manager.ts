@@ -206,6 +206,7 @@ export class SshRelayManager {
       ...(this.o.sshBinary ? { sshBinary: this.o.sshBinary } : {}),
       controlDir: this.controlDir,
       disableControlMaster: this.o.disableControlMaster ?? false,
+      ...(this.o.log ? { log: this.o.log } : {}),
     })
   }
 
@@ -629,6 +630,7 @@ export class SshRelayManager {
         // Preserve running remote sessions across transient disconnects or repeated connect() calls:
         // wake the existing DeviceNode link instead of tearing it down with `stopActive()`.
         existing.node.wake()
+        existing.transport.wakePersistentProcesses()
         const onlineDeadline = Date.now() + 5_000
         while (!isStale() && this.active.get(id) === existing && existing.node.link.state() !== 'online' && existing.node.link.state() !== 'revoked' && Date.now() < onlineDeadline) {
           await new Promise((r) => setTimeout(r, 25))
@@ -748,6 +750,9 @@ export class SshRelayManager {
       onRevoked: () => {
         revokedDuringConnect = true
         void this.purgeProfileLocal(profile.id, 'node_auth_revoked', entry)
+      },
+      onWake: () => {
+        transport.wakePersistentProcesses()
       },
       ...(this.o.log ? { log: this.o.log } : {}),
     })
@@ -1000,6 +1005,7 @@ export class SshRelayManager {
               // Active relay link is transiently reconnecting (`backoff` / `connecting` / `idle`):
               // wake it in place without stopping its DeviceNode so running remote sessions continue uninterrupted.
               act.node.wake()
+              act.transport.wakePersistentProcesses()
               continue
             }
           } else if (this.isConnectingCurrent(p.id)) {
@@ -1090,6 +1096,7 @@ export class SshRelayManager {
         hasStaleHub = true
       } else {
         relay.node.wake()
+        relay.transport.wakePersistentProcesses()
       }
     }
     const hasInactiveAuto = hasStaleHub || this.profiles.some(

@@ -847,7 +847,7 @@ export class ClaudeSdkSession implements AdapterSession {
 
   async start(opts: OpenOptions): Promise<void> {
     this.botRuntime = opts.botRuntime
-    this.mode = opts.botRuntime ? 'full' : (opts.mode ?? 'full')
+    this.mode = opts.botRuntime ? (opts.botRuntime.permissionMode ?? 'full') : (opts.mode ?? 'full')
     this.cwd = opts.botRuntime ? resolveBotWorkingDir(opts.botRuntime, opts.cwd) : opts.cwd
     this.effort = opts.effort
     this.planMode = opts.botRuntime ? false : (opts.planMode === true || opts.modeId === 'plan' || this.mode === 'read')
@@ -869,14 +869,29 @@ export class ClaudeSdkSession implements AdapterSession {
         : opts.modeId && validSdkModes.has(opts.modeId)
           ? (opts.modeId as ClaudePermissionMode)
           : mapPermissionTierToClaudeMode(this.mode)
-    this.modeId = permMode
-    if (!this.planMode) {
-      const impliedTier = tierForNativeMode('claude', permMode)
+    if (opts.botRuntime) {
+      const requestedBotModeId = opts.botRuntime.permissionModeId ?? opts.modeId
+      const logicalMode: ClaudePermissionMode = requestedBotModeId && validSdkModes.has(requestedBotModeId)
+        ? (requestedBotModeId as ClaudePermissionMode)
+        : mapPermissionTierToClaudeMode(this.mode)
+      this.planMode = logicalMode === 'plan' || opts.planMode === true
+      this.modeId = this.planMode ? 'plan' : logicalMode
+      const impliedTier = tierForNativeMode('claude', this.modeId)
       if (impliedTier !== undefined) this.mode = impliedTier
+      else if (this.modeId === 'auto' || this.modeId === 'dontAsk') this.mode = 'write'
+      this.lastNonPlanModeId = logicalMode !== 'plan'
+        ? logicalMode
+        : mapPermissionTierToClaudeMode(this.mode === 'read' ? 'full' : this.mode)
+    } else {
+      this.modeId = permMode
+      if (!this.planMode) {
+        const impliedTier = tierForNativeMode('claude', permMode)
+        if (impliedTier !== undefined) this.mode = impliedTier
+      }
+      this.lastNonPlanModeId = permMode !== 'plan'
+        ? permMode
+        : (this.mode === 'read' ? 'default' : mapPermissionTierToClaudeMode(this.mode))
     }
-    this.lastNonPlanModeId = permMode !== 'plan'
-      ? permMode
-      : (this.mode === 'read' ? 'default' : mapPermissionTierToClaudeMode(this.mode))
 
     const canUseTool: CanUseTool = (toolName, input, ctx) => this.handleCanUseTool(toolName, input, ctx)
 
@@ -973,26 +988,31 @@ export class ClaudeSdkSession implements AdapterSession {
       return { behavior: 'deny', message: 'Turn cancelled', interrupt: false, toolUseID: ctx.toolUseID }
     }
 
-    if (this.botRuntime) {
+    if (this.botRuntime && !mustAsk) {
       const decision = evaluateBotToolPermission(toolName, input, {
         allowedMcpServerNames: this.botRuntime.allowedMcpServerNames,
         cwd: this.cwd,
         hostHomeDir: this.botRuntime.hostHomeDir,
         botHomeDir: this.botRuntime.homeDir,
+        botWorkspaceDir: this.botRuntime.workspaceDir,
         engine: 'claude',
+        permissionMode: this.planMode ? 'read' : this.mode,
+        permissionModeId: this.planMode ? 'plan' : this.modeId,
       })
-      if (decision.allowed) {
+      if (decision.action === 'allow') {
         return { behavior: 'allow', updatedInput: input, toolUseID: ctx.toolUseID }
       }
-      return {
-        behavior: 'deny',
-        message: decision.reason ?? `Bot security boundary blocked tool "${toolName}".`,
-        interrupt: false,
-        toolUseID: ctx.toolUseID,
+      if (decision.action === 'deny') {
+        return {
+          behavior: 'deny',
+          message: decision.reason ?? `Bot security boundary blocked tool "${toolName}".`,
+          interrupt: false,
+          toolUseID: ctx.toolUseID,
+        }
       }
     }
 
-    if (!mustAsk && ((this.mode === 'full' && !this.planMode) || ((this.mode === 'read' || this.planMode) && CLAUDE_SDK_READ_TOOLS.has(toolName)))) {
+    if (!this.botRuntime && !mustAsk && ((this.mode === 'full' && !this.planMode) || ((this.mode === 'read' || this.planMode) && CLAUDE_SDK_READ_TOOLS.has(toolName)))) {
       return { behavior: 'allow', updatedInput: input, toolUseID: ctx.toolUseID }
     }
 
@@ -1211,7 +1231,7 @@ export class ClaudeSdkSession implements AdapterSession {
             }))
             .filter((s) => s.name !== '')
         }
-        if (typeof msg['permissionMode'] === 'string' && msg['permissionMode'] !== '') {
+        if (!this.botRuntime && typeof msg['permissionMode'] === 'string' && msg['permissionMode'] !== '') {
           const perm = msg['permissionMode']
           const nextPlan = perm === 'plan'
           if (!nextPlan) this.lastNonPlanModeId = perm as ClaudePermissionMode
@@ -1226,7 +1246,7 @@ export class ClaudeSdkSession implements AdapterSession {
       } else if (sub === 'status') {
         if (msg['status'] === 'requesting') this.resumeLateSteerTurnIfNeeded(path)
         if (msg['status'] === 'compacting') this.emitter.emit({ kind: 'compaction_started' })
-        if (typeof msg['permissionMode'] === 'string' && msg['permissionMode'] !== '') {
+        if (!this.botRuntime && typeof msg['permissionMode'] === 'string' && msg['permissionMode'] !== '') {
           const perm = msg['permissionMode']
           const nextPlan = perm === 'plan'
           if (!nextPlan) this.lastNonPlanModeId = perm as ClaudePermissionMode
@@ -1634,6 +1654,16 @@ export class ClaudeSdkSession implements AdapterSession {
 
   /** Live permission tier switching without restarting the process. */
   async setPermissionTier(tier: PermissionTier): Promise<void> {
+    if (this.botRuntime) {
+      // Keep wire permissionMode at 'default' so canUseTool always inspects sensitive host paths & personal MCPs.
+      this.mode = tier
+      this.planMode = false
+      const target = mapPermissionTierToClaudeMode(tier)
+      this.modeId = target
+      this.lastNonPlanModeId = target
+      this.emitter.emit({ kind: 'mode_changed', planMode: false, modeId: target, permissionMode: tier })
+      return
+    }
     const prevMode = this.mode
     this.mode = tier
     if (tier !== 'read') this.lastNonPlanModeId = mapPermissionTierToClaudeMode(tier)
@@ -1732,6 +1762,16 @@ export class ClaudeSdkSession implements AdapterSession {
 
   /** Live plan mode toggle without dropping the session or write lease. */
   async setPlanMode(enabled: boolean): Promise<void> {
+    if (this.botRuntime) {
+      // Keep wire permissionMode at 'default' so canUseTool always inspects sensitive host paths & personal MCPs.
+      this.planMode = enabled
+      const target: ClaudePermissionMode = enabled ? 'plan' : (this.lastNonPlanModeId || mapPermissionTierToClaudeMode(this.mode))
+      this.modeId = target
+      const tier = enabled ? undefined : tierForNativeMode('claude', target)
+      if (tier !== undefined) this.mode = tier
+      this.emitter.emit({ kind: 'mode_changed', planMode: enabled, modeId: target, ...(enabled ? {} : { permissionMode: this.mode }) })
+      return
+    }
     const target: ClaudePermissionMode = enabled ? 'plan' : this.lastNonPlanModeId
     if (this.queryHandle && !this.dead && typeof this.queryHandle.setPermissionMode === 'function') {
       await this.queryHandle.setPermissionMode(target)
@@ -1745,6 +1785,27 @@ export class ClaudeSdkSession implements AdapterSession {
 
   /** Live Claude permissionMode switch by mode id (`plan`, `acceptEdits`, `default`, `bypassPermissions`, ...). */
   async setModeId(modeId: string | null): Promise<void> {
+    if (this.botRuntime) {
+      if (modeId === 'plan') {
+        await this.setPlanMode(true)
+        return
+      }
+      if (modeId === null) {
+        await this.setPlanMode(false)
+        return
+      }
+      if (!isNativePermissionMode('claude', modeId) && modeId !== 'dontAsk' && modeId !== 'auto') {
+        this.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_CLAUDE_MODE_UNKNOWN', text: `Claude Code has no permission mode "${modeId}"; keeping ${this.modeId}.` })
+        return
+      }
+      this.planMode = false
+      this.modeId = modeId
+      this.lastNonPlanModeId = modeId as ClaudePermissionMode
+      const tier = tierForNativeMode('claude', modeId) ?? (modeId === 'auto' || modeId === 'dontAsk' ? 'write' : this.mode)
+      this.mode = tier
+      this.emitter.emit({ kind: 'mode_changed', planMode: false, modeId, permissionMode: tier })
+      return
+    }
     if (modeId === 'plan') {
       await this.setPlanMode(true)
       return
@@ -1817,7 +1878,7 @@ export class ClaudeSdkSession implements AdapterSession {
       this.sdkCommands = initRes.commands
     }
     this.fsCommands = fsCmds
-    if (typeof initRes?.current_permission_mode === 'string' && initRes.current_permission_mode !== '') {
+    if (!this.botRuntime && typeof initRes?.current_permission_mode === 'string' && initRes.current_permission_mode !== '') {
       const perm = initRes.current_permission_mode
       const nextPlan = perm === 'plan'
       if (!nextPlan) this.lastNonPlanModeId = perm as ClaudePermissionMode

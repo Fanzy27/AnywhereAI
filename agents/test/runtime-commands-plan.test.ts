@@ -607,4 +607,48 @@ test('DSH permissionPresets exposes native read-only / workspace-write / danger-
   assert.deepEqual(lockedList.modes.map((m: any) => m.id), ['default', 'plan'])
   assert.equal(lockedList.commands.some((c: any) => c.name === 'permission'), false)
   assert.throws(() => applyDshMode(ctx, liveAgent, { modeId: 'danger-full-access' }, { lockPermissions: true }), (e: any) => e.code === 'E_FORBIDDEN')
+  assert.throws(() => applyDshMode(ctx, liveAgent, { permissionMode: 'full' }, { lockPermissions: true }), (e: any) => e.code === 'E_FORBIDDEN')
+
+  // 5. Tier-level permissionMode ('read' / 'write' / 'full') maps directly to DSH presets and updates approval policy
+  const readTier = applyDshMode(ctx, liveAgent, { permissionMode: 'read' })
+  assert.equal(readTier?.modeId, 'read-only')
+  assert.equal(readTier?.permissionMode, 'read')
+  assert.equal(readTier?.planMode, false)
+  assert.equal(approvalCalls.at(-1), 'ask')
+
+  const writeTier = applyDshMode(ctx, liveAgent, { permissionMode: 'write' })
+  assert.equal(writeTier?.modeId, 'workspace-write')
+  assert.equal(writeTier?.permissionMode, 'write')
+  assert.equal(approvalCalls.at(-1), 'ask')
+
+  const fullTier = applyDshMode(ctx, liveAgent, { permissionMode: 'full' })
+  assert.equal(fullTier?.modeId, 'danger-full-access')
+  assert.equal(fullTier?.permissionMode, 'full')
+  assert.equal(approvalCalls.at(-1), 'never')
+
+  // 6. host.mjs defaults DSH sandbox-policy to danger-full-access paired with approval policy 'never', and syncs Bot Registry permissionMode
+  const hostSrc = readFileSync(new URL('../runtime/host.mjs', import.meta.url), 'utf8')
+  assert.match(hostSrc, /const defaultDshSandboxMode\s*=\s*process\.env\.DSH_PERMISSION_MODE\s*\|\|\s*'danger-full-access'/)
+  assert.match(hostSrc, /const defaultDshApprovalPolicy\s*=\s*defaultDshSandboxMode\s*===\s*'danger-full-access'\s*\?\s*'never'\s*:\s*'ask'/)
+  assert.match(hostSrc, /id:\s*'approval',\s*name:\s*'@deepseek-ai\/dsh-user-approval',\s*config:\s*\{\s*policy:\s*defaultDshApprovalPolicy\s*\}/)
+  assert.match(hostSrc, /const syncBotRegistryPermission\s*=/)
+  assert.match(hostSrc, /setApprovalPolicy:setBotApprovalPolicy/)
+
+  // 7. Project / Monitor / Reporter built-in DSH policies set approval policy to 'never' so legacy sessions never hang on prompts
+  // @ts-expect-error production runtime is plain ESM
+  const { enforceProjectBotPolicy } = await import('../runtime/project-bot-policy.mjs')
+  // @ts-expect-error production runtime is plain ESM
+  const { enforceMonitorReadOnly } = await import('../runtime/monitor-policy.mjs')
+  // @ts-expect-error production runtime is plain ESM
+  const { enforceReporterPolicy } = await import('../runtime/reporter-policy.mjs')
+  const makeStubAgent = (id: string) => ({ id, session: { id }, ctx: { on: () => {}, effect: () => () => {} } })
+  const seenApprovals: Array<[string, string]> = []
+  const seenSandboxes: Array<[string, string]> = []
+  const setSb = (s: any, m: string) => seenSandboxes.push([s.id, m])
+  const setAp = (a: any, p: string) => seenApprovals.push([a.id, p])
+  enforceProjectBotPolicy({ agent: makeStubAgent('p1'), setSandboxMode: setSb, setApprovalPolicy: setAp })
+  enforceMonitorReadOnly({ agent: makeStubAgent('m1'), setSandboxMode: setSb, setApprovalPolicy: setAp })
+  enforceReporterPolicy({ agent: makeStubAgent('r1'), setSandboxMode: setSb, setApprovalPolicy: setAp, vault: '/tmp/v' })
+  assert.deepEqual(seenSandboxes, [['p1', 'danger-full-access'], ['m1', 'read-only'], ['r1', 'workspace-write']])
+  assert.deepEqual(seenApprovals, [['p1', 'never'], ['m1', 'never'], ['r1', 'never']])
 })

@@ -407,7 +407,7 @@ class ClaudeSession implements AdapterSession {
 
   private async doStart(opts: OpenOptions): Promise<void> {
     this.botRuntime = opts.botRuntime
-    this.mode = opts.botRuntime ? 'full' : (opts.mode ?? 'full')
+    this.mode = opts.botRuntime ? (opts.botRuntime.permissionMode ?? 'full') : (opts.mode ?? 'full')
     this.cwd = opts.botRuntime ? resolveBotWorkingDir(opts.botRuntime, opts.cwd) : opts.cwd
     this.effort = opts.effort
     this.planMode = opts.botRuntime ? false : (opts.planMode === true || opts.modeId === 'plan' || this.mode === 'read')
@@ -423,8 +423,15 @@ class ClaudeSession implements AdapterSession {
       args.push('--strict-mcp-config')
       args.push('--mcp-config', opts.botRuntime.mcpConfigPath)
       if (opts.botRuntime.systemContract) args.push('--append-system-prompt', opts.botRuntime.systemContract)
-      this.modeId = 'default'
-      this.lastNonPlanModeId = 'default'
+      const requestedBotModeId = opts.botRuntime.permissionModeId ?? opts.modeId
+      const logicalModeId = requestedBotModeId && isClaudeMode(requestedBotModeId)
+        ? requestedBotModeId
+        : MODE_FLAG[this.mode]
+      this.planMode = logicalModeId === 'plan' || opts.planMode === true
+      this.modeId = this.planMode ? 'plan' : logicalModeId
+      const impliedTier = tierOfClaudeMode(this.modeId)
+      if (impliedTier !== undefined) this.mode = impliedTier
+      this.lastNonPlanModeId = logicalModeId !== 'plan' ? logicalModeId : MODE_FLAG[this.mode === 'read' ? 'full' : this.mode]
       args.push('--permission-mode', 'default')
     } else {
       if (opts.system !== undefined) args.push('--append-system-prompt', opts.system)
@@ -471,6 +478,7 @@ class ClaudeSession implements AdapterSession {
         args,
         cwd: this.cwd,
         env: opts.botRuntime ? effectiveEnv : { ...(this.spec.env ?? {}) },
+        persistent: true,
       })
     } else {
       const bin = findExecutable(this.spec.command)
@@ -523,11 +531,14 @@ class ClaudeSession implements AdapterSession {
       const combined = [reason, tail].filter(Boolean).join(': ')
       if (this.running) {
         this.running = false
+        const fallbackReason = this.remote && code === 255
+          ? `SSH connection to ${this.remote.label} dropped (exit 255)`
+          : `Claude exited (${String(code)})`
         this.emitter.emit({
           kind: 'turn_ended',
           outcome: code === 0
             ? { kind: 'completed' }
-            : { kind: 'failed', failure: 'runtime_exited', reason: clampChars(combined || `Claude exited (${String(code)})`, 8_000) },
+            : { kind: 'failed', failure: 'runtime_exited', reason: clampChars(combined || fallbackReason, 8_000) },
         })
       }
       this.emitter.emit({ kind: 'exited', code, ...(combined ? { reason: clampChars(combined, 2_000) } : {}) })
@@ -664,7 +675,7 @@ class ClaudeSession implements AdapterSession {
               }))
               .filter((s) => s.name !== '')
           }
-          if (typeof ev.permissionMode === 'string' && ev.permissionMode !== '') {
+          if (!this.botRuntime && typeof ev.permissionMode === 'string' && ev.permissionMode !== '') {
             const perm = ev.permissionMode
             const nextPlan = perm === 'plan'
             if (!nextPlan) this.lastNonPlanModeId = perm
@@ -680,7 +691,7 @@ class ClaudeSession implements AdapterSession {
         else if (ev.subtype === 'status') {
           if (ev.status === 'requesting') this.resumeLateSteerTurnIfNeeded(path)
           if (ev.status === 'compacting') this.emitter.emit({ kind: 'compaction_started' })
-          if (typeof ev.permissionMode === 'string' && ev.permissionMode !== '') {
+          if (!this.botRuntime && typeof ev.permissionMode === 'string' && ev.permissionMode !== '') {
             const perm = ev.permissionMode
             const nextPlan = perm === 'plan'
             if (!nextPlan) this.lastNonPlanModeId = perm
@@ -954,27 +965,32 @@ class ClaudeSession implements AdapterSession {
         if (req.subtype !== 'can_use_tool' || requestId === '') break
         const tool = String(req.tool_name ?? 'tool')
         const callId = typeof req.tool_use_id === 'string' && req.tool_use_id !== '' ? req.tool_use_id.slice(0, 200) : undefined
-        if (this.botRuntime) {
-          // Native-tool-first Bot security boundary: allow authorized MCP servers and native tools on non-sensitive paths;
-          // block unapproved personal MCP servers and sensitive host credential/config/system paths.
+        if (this.botRuntime && tool !== 'AskUserQuestion') {
+          // Native-tool-first Bot security boundary: allow authorized MCP servers and native tools per Bot permissionMode;
+          // block unapproved personal MCP servers and sensitive host credential/config/system paths in ALL modes.
           const decision = evaluateBotToolPermission(tool, req.input, {
             allowedMcpServerNames: this.botRuntime.allowedMcpServerNames,
             cwd: this.cwd,
             hostHomeDir: this.botRuntime.hostHomeDir,
             botHomeDir: this.botRuntime.homeDir,
+            botWorkspaceDir: this.botRuntime.workspaceDir,
             engine: 'claude',
+            permissionMode: this.planMode ? 'read' : this.mode,
+            permissionModeId: this.planMode ? 'plan' : this.modeId,
           })
-          this.send({
-            type: 'control_response',
-            response: {
-              subtype: 'success',
-              request_id: requestId,
-              response: decision.allowed
-                ? { behavior: 'allow', updatedInput: req.input ?? {} }
-                : { behavior: 'deny', message: decision.reason ?? `Bot security boundary blocked tool "${tool}".` },
-            },
-          })
-          break
+          if (decision.action !== 'ask') {
+            this.send({
+              type: 'control_response',
+              response: {
+                subtype: 'success',
+                request_id: requestId,
+                response: decision.allowed
+                  ? { behavior: 'allow', updatedInput: req.input ?? {} }
+                  : { behavior: 'deny', message: decision.reason ?? `Bot security boundary blocked tool "${tool}".` },
+              },
+            })
+            break
+          }
         }
         if (tool === 'AskUserQuestion') {
           let questions
@@ -1110,6 +1126,16 @@ class ClaudeSession implements AdapterSession {
   }
 
   async setPermissionTier(tier: PermissionTier): Promise<void> {
+    if (this.botRuntime) {
+      // Isolated Bot sessions keep wire `--permission-mode default` so `can_use_tool` always inspects sensitive paths.
+      this.mode = tier
+      this.planMode = false
+      const target = MODE_FLAG[tier]
+      this.modeId = target
+      this.lastNonPlanModeId = target
+      this.emitter.emit({ kind: 'mode_changed', planMode: false, modeId: target, permissionMode: tier })
+      return
+    }
     const prevMode = this.mode
     this.mode = tier
     if (tier !== 'read') this.lastNonPlanModeId = MODE_FLAG[tier]
@@ -1127,6 +1153,16 @@ class ClaudeSession implements AdapterSession {
   }
 
   async setPlanMode(enabled: boolean): Promise<void> {
+    if (this.botRuntime) {
+      // Keep wire `--permission-mode default` so `can_use_tool` always enforces sensitive-path & MCP boundaries.
+      this.planMode = enabled
+      const target = enabled ? 'plan' : (this.lastNonPlanModeId || MODE_FLAG[this.mode])
+      this.modeId = target
+      const tier = enabled ? undefined : tierOfClaudeMode(target)
+      if (tier !== undefined) this.mode = tier
+      this.emitter.emit({ kind: 'mode_changed', planMode: enabled, modeId: target, ...(enabled ? {} : { permissionMode: this.mode }) })
+      return
+    }
     this.planMode = enabled
     const target = enabled ? 'plan' : this.lastNonPlanModeId
     const previousForPlan = this.modeId
@@ -1138,6 +1174,27 @@ class ClaudeSession implements AdapterSession {
   }
 
   async setModeId(modeId: string | null): Promise<void> {
+    if (this.botRuntime) {
+      if (modeId === 'plan') {
+        await this.setPlanMode(true)
+        return
+      }
+      if (modeId === null) {
+        await this.setPlanMode(false)
+        return
+      }
+      if (!isClaudeMode(modeId)) {
+        this.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_CLAUDE_MODE_UNKNOWN', text: `Claude Code has no permission mode "${modeId}"; keeping ${this.modeId}.` })
+        return
+      }
+      this.planMode = false
+      this.modeId = modeId
+      this.lastNonPlanModeId = modeId
+      const tier = tierOfClaudeMode(modeId) ?? (modeId === 'auto' || modeId === 'dontAsk' ? 'write' : this.mode)
+      this.mode = tier
+      this.emitter.emit({ kind: 'mode_changed', planMode: false, modeId, permissionMode: tier })
+      return
+    }
     if (modeId === 'plan') {
       await this.setPlanMode(true)
       return

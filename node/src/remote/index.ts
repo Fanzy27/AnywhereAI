@@ -18,6 +18,14 @@ export {
   createRemoteAttachmentStager,
   RemoteTerminalRegistry,
 } from './ssh-remote-fs.ts'
+export {
+  PersistentSshProcess,
+  buildRemoteBridgeShellCommand,
+} from './ssh-persistent-bridge.ts'
+export type {
+  PersistentBridgeTuning,
+  PersistentSshSpawnSpec,
+} from './ssh-persistent-bridge.ts'
 export { SshRelayManager } from './ssh-relay-manager.ts'
 export type {
   SshRelayProfile,

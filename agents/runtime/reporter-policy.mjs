@@ -102,7 +102,7 @@ const guardedAgents = new WeakMap()
  * Lock one reporter bot agent scope to Vault-only native read + scoped Vault write + its granted `mcp__anywhere__*` tools.
  * Idempotent per agent instance so repeated `open`/`bind`/`refresh` passes never stack listeners or prompt sections.
  */
-export function enforceReporterPolicy({ agent, rootTools, setSandboxMode, vault, botId = null, contractText } = {}) {
+export function enforceReporterPolicy({ agent, rootTools, setSandboxMode, setApprovalPolicy, vault, botId = null, contractText } = {}) {
   if (!agent || !agent.ctx) {
     return { alreadyApplied: false, allowedGlobal: [], deniedGlobal: [], sandboxConfigured: false, guarded: false, promptOverridden: false }
   }
@@ -113,10 +113,14 @@ export function enforceReporterPolicy({ agent, rootTools, setSandboxMode, vault,
   if (existing) {
     if (normalizedVault) existing.vault = normalizedVault
     if (normalizedBotId) existing.botId = normalizedBotId
+    if (typeof setApprovalPolicy === 'function' && existing.approvalPolicy !== 'never') {
+      setApprovalPolicy(agent, 'never')
+      existing.approvalPolicy = 'never'
+    }
     const promptOverridden = syncContractSection(agent, contractText, 'anywhere: reporter platform contract')
     return { alreadyApplied: true, allowedGlobal: [], deniedGlobal: [], sandboxConfigured: true, guarded: true, promptOverridden }
   }
-  const state = { vault: normalizedVault, botId: normalizedBotId }
+  const state = { vault: normalizedVault, botId: normalizedBotId, approvalPolicy: null }
   guardedAgents.set(agent, state)
 
   const { allowedGlobal, deniedGlobal } = attachGlobalToolRestriction(agent, {
@@ -129,6 +133,10 @@ export function enforceReporterPolicy({ agent, rootTools, setSandboxMode, vault,
   if (typeof setSandboxMode === 'function' && agent.session) {
     setSandboxMode(agent.session, 'workspace-write')
     sandboxConfigured = true
+  }
+  if (typeof setApprovalPolicy === 'function') {
+    setApprovalPolicy(agent, 'never')
+    state.approvalPolicy = 'never'
   }
 
   let guarded = false

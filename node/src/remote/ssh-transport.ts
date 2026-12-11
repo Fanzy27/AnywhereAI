@@ -15,6 +15,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
+import { PersistentSshProcess, type PersistentBridgeTuning } from './ssh-persistent-bridge.ts'
 import { commandsForAcpSpec, isBundledDshRuntimePath, resolveAllAcpSpecs, type CustomAcpAgentConfig } from '../adapters/acp-dialects.ts'
 import { resolveStructuredProfile, type AgentProfileConfig } from '../adapters/agent-profiles.ts'
 import { listCustomStructuredProfiles } from '../adapters/registry.ts'
@@ -35,6 +36,12 @@ export interface SshTargetConfig {
   controlDir?: string | undefined
   /** Disable ControlMaster multiplexing (recommended for test shims or restricted hosts). */
   disableControlMaster?: boolean | undefined
+  /** Disable the detached Python 3 persistent stdio bridge for long-lived remote agents (fallback to raw `ssh -T`). */
+  disablePersistentBridge?: boolean | undefined
+  /** Optional timing/buffer tuning for persistent SSH bridges. */
+  persistentBridgeTuning?: PersistentBridgeTuning | undefined
+  /** Optional diagnostic logger for SSH transport & bridge reconnect events. */
+  log?: ((level: 'info' | 'warn' | 'error', msg: string, fields?: Record<string, unknown>) => void) | undefined
 }
 
 export interface RemoteProbedAgent {
@@ -151,23 +158,35 @@ export function resolveSshControlPath(controlDir: string | undefined, target: Ss
  * Build hardened OpenSSH CLI arguments.
  * Guarantees ZERO port forwarding (`ClearAllForwardings=yes`, never `-L/-R/-D`) and non-interactive `BatchMode=yes`.
  */
-export function buildSshBaseArgs(target: SshTargetConfig, opts: { tty?: boolean; connectTimeoutSec?: number } = {}): string[] {
+export function buildSshBaseArgs(
+  target: SshTargetConfig,
+  opts: {
+    tty?: boolean
+    connectTimeoutSec?: number
+    disableControlMaster?: boolean
+    serverAliveIntervalSec?: number
+    serverAliveCountMax?: number
+  } = {},
+): string[] {
   const clean = validateSshTarget(target)
+  const aliveInterval = opts.serverAliveIntervalSec ?? 15
+  const aliveCount = opts.serverAliveCountMax ?? 12
   const args: string[] = [
     opts.tty ? '-tt' : '-T',
     '-o', 'BatchMode=yes',
     '-o', 'ClearAllForwardings=yes',
     '-o', `ConnectTimeout=${String(opts.connectTimeoutSec ?? 10)}`,
-    '-o', 'ServerAliveInterval=15',
-    '-o', 'ServerAliveCountMax=12',
+    '-o', `ServerAliveInterval=${String(aliveInterval)}`,
+    '-o', `ServerAliveCountMax=${String(aliveCount)}`,
   ]
   if (clean.sshConfigPath) args.push('-F', clean.sshConfigPath)
   if (clean.port !== undefined) args.push('-p', String(clean.port))
   if (clean.identityFile) args.push('-i', clean.identityFile)
-  const controlPath = resolveSshControlPath(clean.controlDir, clean)
+  const effectiveDisableMux = opts.disableControlMaster === true || clean.disableControlMaster === true
+  const controlPath = effectiveDisableMux ? undefined : resolveSshControlPath(clean.controlDir, clean)
   if (controlPath) {
     args.push('-o', 'ControlMaster=auto', '-o', 'ControlPersist=600', '-o', `ControlPath=${controlPath}`)
-  } else if (clean.disableControlMaster || clean.controlDir !== undefined) {
+  } else if (effectiveDisableMux || clean.controlDir !== undefined) {
     // Explicitly override any `Host * ControlMaster auto` in the user's `~/.ssh/config` so disabled or
     // fallback connections never leak unmanaged mux sockets/daemons into `~/.ssh/`.
     args.push('-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'ControlPersist=no')
@@ -230,8 +249,10 @@ export class SshTransport implements RemoteSpawnTransport {
   readonly label: string
   readonly target: SshTargetConfig
   private readonly whichCache = new Map<string, { at: number; path: string | undefined }>()
+  private readonly persistentProcs = new Set<PersistentSshProcess>()
   private remoteExtraDirs: string[] = []
   private antigravityDesktopDetected = false
+  private remoteHasPython3: boolean | undefined
 
   constructor(target: SshTargetConfig) {
     this.target = validateSshTarget(target)
@@ -247,6 +268,18 @@ export class SshTransport implements RemoteSpawnTransport {
   /** Extra PATH directories learned from the remote user's login shell during `probeHost()`. */
   learnedRemoteDirs(): readonly string[] {
     return this.remoteExtraDirs
+  }
+
+  /** Wake all active persistent SSH stdio bridges immediately (e.g. after OS resume or network reconnect). */
+  wakePersistentProcesses(): void {
+    for (const proc of this.persistentProcs) {
+      try { proc.wake() } catch { /* ignore */ }
+    }
+  }
+
+  /** Active persistent SSH bridge handles (mainly for diagnostics and tests). */
+  activePersistentProcesses(): readonly PersistentSshProcess[] {
+    return [...this.persistentProcs]
   }
 
   private sshBin(): string {
@@ -317,7 +350,43 @@ export class SshTransport implements RemoteSpawnTransport {
     args: string[]
     cwd?: string
     env?: Record<string, string>
+    persistent?: boolean
   }): SupervisedProcess {
+    if (opts.persistent === true && !this.target.disablePersistentBridge && this.remoteHasPython3 !== false) {
+      const prefixParts: string[] = [REMOTE_PATH_PREAMBLE]
+      if (this.remoteExtraDirs.length > 0) {
+        const safeDirs = [...new Set(this.remoteExtraDirs.filter((d) => d && !/[\r\n\0]/.test(d)))].map(shellQuote).join(':')
+        if (safeDirs) prefixParts.push(`export PATH=${safeDirs}:"$PATH"`)
+      }
+      // Persistent agent bridges ALWAYS use a dedicated non-mux SSH connection so short-lived
+      // `execShell` bursts or a shared ControlMaster failure cannot disturb long-lived sessions.
+      const bridgeSshArgs = buildSshBaseArgs(this.target, {
+        tty: false,
+        disableControlMaster: true,
+        serverAliveIntervalSec: 10,
+        serverAliveCountMax: 3,
+      })
+      const proc = new PersistentSshProcess({
+        label: this.label,
+        sshBin: this.sshBin(),
+        sshBaseArgs: bridgeSshArgs,
+        destination: sshDestination(this.target),
+        localEnv: this.localEnv(),
+        directSsh: Boolean(this.target.sshBinary),
+        remotePathPrefix: prefixParts.join(' && '),
+        command: opts.command,
+        args: opts.args,
+        ...(opts.cwd ? { cwd: opts.cwd } : {}),
+        ...(opts.env ? { env: opts.env } : {}),
+        ...(this.target.persistentBridgeTuning ? { tuning: this.target.persistentBridgeTuning } : {}),
+        ...(this.target.log ? { log: this.target.log } : {}),
+        onTerminated: () => {
+          this.persistentProcs.delete(proc)
+        },
+      })
+      this.persistentProcs.add(proc)
+      return proc
+    }
     const remoteCmd = buildRemoteShellCommand({
       command: opts.command,
       args: opts.args,
@@ -416,6 +485,7 @@ export class SshTransport implements RemoteSpawnTransport {
       `printf 'OS\\t%s\\n' "$(uname -s 2>/dev/null || echo Linux)"`,
       `printf 'ARCH\\t%s\\n' "$(uname -m 2>/dev/null || echo x86_64)"`,
       `printf 'HOME\\t%s\\n' "$HOME"`,
+      `command -v python3 >/dev/null 2>&1 && printf 'PYTHON3\\t1\\n'`,
       `{ [ -d "$HOME/.gemini/antigravity/conversations" ] || [ -f "$HOME/.gemini/antigravity/antigravity-oauth-token" ]; } && printf 'AGY_DESKTOP\\t1\\n'`,
       ...checks,
     ].join('; ')
@@ -438,6 +508,7 @@ export class SshTransport implements RemoteSpawnTransport {
     let arch: string | undefined
     let home: string | undefined
     let hasAgyDesktop = false
+    let hasPython3 = false
     const learnedDirs = new Set<string>()
     const foundById = new Map<string, { path: string; version?: string }>()
 
@@ -447,6 +518,7 @@ export class SshTransport implements RemoteSpawnTransport {
       else if (parts[0] === 'OS' && parts[1]) osName = parts[1].trim()
       else if (parts[0] === 'ARCH' && parts[1]) arch = parts[1].trim()
       else if (parts[0] === 'HOME' && parts[1]) home = parts[1].trim()
+      else if (parts[0] === 'PYTHON3' && parts[1]?.trim() === '1') hasPython3 = true
       else if (parts[0] === 'AGY_DESKTOP' && parts[1]?.trim() === '1') hasAgyDesktop = true
       else if (parts[0] === 'RPATH' && parts[1]) {
         for (const dir of parts[1].split(':')) {
@@ -467,6 +539,7 @@ export class SshTransport implements RemoteSpawnTransport {
       this.remoteExtraDirs = [...learnedDirs]
     }
     this.antigravityDesktopDetected = hasAgyDesktop
+    this.remoteHasPython3 = hasPython3
     for (const [id, hit] of foundById) {
       const cand = candidates.find((c) => c.id === id)
       const cmd = cand?.command ?? id

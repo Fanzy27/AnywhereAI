@@ -323,13 +323,28 @@ export function readDshModeState(ctx, agent, { lockPermissions = false } = {}) {
   }
 }
 
+export function dshPresetForPermissionMode(permissionMode) {
+  if (permissionMode === 'read') return 'read-only'
+  if (permissionMode === 'write') return 'workspace-write'
+  if (permissionMode === 'full') return 'danger-full-access'
+  return undefined
+}
+
+export function permissionModeForDshPreset(preset) {
+  if (preset === 'read-only' || preset === 'plan') return 'read'
+  if (preset === 'workspace-write' || preset === 'auto') return 'write'
+  if (preset === 'danger-full-access') return 'full'
+  return undefined
+}
+
 export function hasModeIntent(p = {}) {
   return p.planMode !== undefined || p.modeId !== undefined
 }
 
 export function applyDshMode(ctx, agent, p = {}, { lockPermissions = false } = {}) {
-  if (!agent || !hasModeIntent(p)) return undefined
-  const rawModeId = cleanModeId(p.modeId)
+  const permPreset = p.modeId === undefined && p.planMode === undefined ? dshPresetForPermissionMode(p.permissionMode) : undefined
+  if (!agent || (!hasModeIntent(p) && permPreset === undefined)) return undefined
+  const rawModeId = cleanModeId(p.modeId) ?? permPreset
   const svc = readDshPermissionPresets(ctx, agent)
   const presetNames = svc && Array.isArray(svc.names) ? svc.names : []
 
@@ -364,10 +379,13 @@ export function applyDshMode(ctx, agent, p = {}, { lockPermissions = false } = {
     }
     const st = readDshModeState(ctx, agent, { lockPermissions })
     const active = st?.active ?? false
+    const effectiveModeId = st?.modeId ?? rawModeId
+    const effectivePerm = permissionModeForDshPreset(effectiveModeId)
     return {
       active,
       planMode: active,
-      modeId: st?.modeId ?? rawModeId,
+      modeId: effectiveModeId,
+      ...(effectivePerm ? { permissionMode: effectivePerm } : {}),
       hotSwitched: true,
     }
   }

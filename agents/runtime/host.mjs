@@ -34,11 +34,14 @@ import { createHostMcpSyncController } from './mcp-sync.mjs'
 import { attachRipgrepSubprocessFallback, ensureRipgrepSupport } from './ripgrep-shim.mjs'
 import {
   applyDshMode,
+  dshPresetForPermissionMode,
   executeDshCommand,
   hasModeIntent,
   listDshCommands,
   listDshSkills,
   parseSlashInput,
+  permissionModeForDshPreset,
+  readDshCurrentPreset,
   readDshModeState,
   readPlanState,
   resolveConfigureTargetSessionId,
@@ -111,9 +114,12 @@ if (role === 'agent') {
   if(mergedPatch.preservedModels.length>0){
     console.error(JSON.stringify({level:'warn',code:'W_CHIEF_PATCH_MANUAL_MODALITIES_PRESERVED',models:mergedPatch.preservedModels,message:'Preserved manual input modality overrides from anywhere-chief.patch.yml; configure model image input in Settings > Agents & models for managed persistence.'}))
   }
+  const defaultDshSandboxMode=process.env.DSH_PERMISSION_MODE || 'danger-full-access'
+  const defaultDshApprovalPolicy=defaultDshSandboxMode==='danger-full-access'?'never':'ask'
   writeFileSync(patch,serializeManagedPatchYaml([
     {id:'ui-settings-models',name:'@deepseek-ai/dsh-client-ui-settings-models',config:{credentialOnboarding:false}},
-    {id:'sandbox-policy',name:'@deepseek-ai/dsh-sandbox-policy',config:{mode:process.env.DSH_PERMISSION_MODE || 'workspace-write',workspaceRoot:process.cwd(),additionalWritableRoots:[vault]}},
+    {id:'sandbox-policy',name:'@deepseek-ai/dsh-sandbox-policy',config:{mode:defaultDshSandboxMode,workspaceRoot:process.cwd(),additionalWritableRoots:[vault]}},
+    {id:'approval',name:'@deepseek-ai/dsh-user-approval',config:{policy:defaultDshApprovalPolicy}},
     {id:'agent-default-model',name:'@deepseek-ai/dsh-agent-default-model',config:{provider,model}},
     {id:'tool-present',name:'@deepseek-ai/dsh-tool-present'},
     {id:'ui-sidebar-browser',disabled:false},
@@ -390,6 +396,14 @@ if (role === 'agent') {
     projectBotsByAgentId,
   })
 
+  const setBotApprovalPolicy=(targetAgent,policy)=>{
+    if(!targetAgent)return
+    try{
+      const approval=resolvePresetService(ctx,targetAgent,'approval')
+      if(approval&&typeof approval.setPolicy==='function')approval.setPolicy(targetAgent,policy)
+    }catch{}
+  }
+
   const pinBotTools=async(bot,hintMeta)=>{
     const monitor=isMonitorBot(bot)
     if(monitor){
@@ -399,7 +413,7 @@ if (role === 'agent') {
       const sid=typeof bot?.sessionId==='string'&&bot.sessionId!==''?bot.sessionId:bot?.id
       if(typeof sid==='string'&&sid!==''){
         const resolved=await ctx.get('sessionController').resolveAgent(sid).catch(()=>undefined)
-        if(resolved?.agent)enforceMonitorReadOnly({agent:resolved.agent,rootTools:ctx.get('tools'),setSandboxMode,vault,contractText:monitorContractText})
+        if(resolved?.agent)enforceMonitorReadOnly({agent:resolved.agent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,contractText:monitorContractText})
       }
       if(monitorMcpConfig===undefined&&typeof bot?.id==='string'&&bot.id!==''){
         const fetched=await provisionMonitorBotToken({hubUrl:chiefHubUrl,chiefToken:chiefAgentToken,agentId:bot.id})
@@ -407,7 +421,7 @@ if (role === 'agent') {
       }
       if(monitorMcpConfig===undefined)return {agent:undefined,toolNames:[]}
       const mounted=await mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:monitorMcpConfig,requiredTool:MONITOR_MCP_TOOL})
-      enforceMonitorReadOnly({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,vault,contractText:monitorContractText})
+      enforceMonitorReadOnly({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,contractText:monitorContractText})
       return mounted
     }
     const reporter=isReporterBot(bot)
@@ -416,7 +430,7 @@ if (role === 'agent') {
       const sid=typeof bot?.sessionId==='string'&&bot.sessionId!==''?bot.sessionId:bot?.id
       if(typeof sid==='string'&&sid!==''){
         const resolved=await ctx.get('sessionController').resolveAgent(sid).catch(()=>undefined)
-        if(resolved?.agent)enforceReporterPolicy({agent:resolved.agent,rootTools:ctx.get('tools'),setSandboxMode,vault,botId:bot?.id??null,contractText:reporterContractText})
+        if(resolved?.agent)enforceReporterPolicy({agent:resolved.agent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,botId:bot?.id??null,contractText:reporterContractText})
       }
       if(reporterMcpConfig===undefined&&typeof bot?.id==='string'&&bot.id!==''){
         const fetched=await provisionReporterBotToken({hubUrl:chiefHubUrl,chiefToken:chiefAgentToken,agentId:bot.id})
@@ -424,7 +438,7 @@ if (role === 'agent') {
       }
       if(reporterMcpConfig===undefined)return {agent:undefined,toolNames:[]}
       const mounted=await mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:reporterMcpConfig,requiredTool:REPORTER_MCP_TOOL})
-      enforceReporterPolicy({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,vault,botId:bot?.id??null,contractText:reporterContractText})
+      enforceReporterPolicy({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,botId:bot?.id??null,contractText:reporterContractText})
       return mounted
     }
     if(isProjectBot(bot,projectBotsByAgentId)||Boolean(hintMeta?.projectId)){
@@ -439,7 +453,7 @@ if (role === 'agent') {
         const preAdaptive=resolveAdaptiveToolOpts(`pbot:${sid}`,preMeta,findRegistryBot(bot))
         const preResolved=await ctx.get('sessionController').resolveAgent(sid).catch(()=>undefined)
         resolvedAgent=preResolved?.agent
-        if(resolvedAgent)enforceProjectBotPolicy({agent:resolvedAgent,rootTools:ctx.get('tools'),setSandboxMode,vault,docPath:preMeta.docPath??null,configDocPath:preMeta.configDocPath??null,rootPath:preMeta.rootPath??null,botId:preMeta.botId??null,codeWritePolicy:preMeta.codeWritePolicy??preMeta.code_write_policy,browserPlugin:browserCfg.plugin,nativeCapabilities:preAdaptive.nativeCapabilities,omittedAdaptiveTools:preAdaptive.omittedAdaptiveTools,excludedMcpTools:preAdaptive.excludedMcpTools,contractText:projectBotContract(vault,preMeta),isUserMcpTool})
+        if(resolvedAgent)enforceProjectBotPolicy({agent:resolvedAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:preMeta.docPath??null,configDocPath:preMeta.configDocPath??null,rootPath:preMeta.rootPath??null,botId:preMeta.botId??null,codeWritePolicy:preMeta.codeWritePolicy??preMeta.code_write_policy,browserPlugin:browserCfg.plugin,nativeCapabilities:preAdaptive.nativeCapabilities,omittedAdaptiveTools:preAdaptive.omittedAdaptiveTools,excludedMcpTools:preAdaptive.excludedMcpTools,contractText:projectBotContract(vault,preMeta),isUserMcpTool})
       }
       if(typeof bot?.id==='string'&&bot.id!=='')await syncProjectBotsRegistry(!projectBotsByAgentId.has(bot.id))
       const registryMeta=typeof bot?.id==='string'?projectBotsByAgentId.get(bot.id):undefined
@@ -451,7 +465,7 @@ if (role === 'agent') {
       if(typeof sid==='string'&&sid!==''){
         const resolved=resolvedAgent?{agent:resolvedAgent}:await ctx.get('sessionController').resolveAgent(sid).catch(()=>undefined)
         resolvedAgent=resolved?.agent
-        if(resolvedAgent)enforceProjectBotPolicy({agent:resolvedAgent,rootTools:ctx.get('tools'),setSandboxMode,vault,docPath:meta?.docPath??null,configDocPath:meta?.configDocPath??null,rootPath:meta?.rootPath??null,botId:meta?.botId??bot?.id??null,codeWritePolicy:meta?.codeWritePolicy??meta?.code_write_policy,browserPlugin:browserCfg.plugin,nativeCapabilities:pbotAdaptive.nativeCapabilities,omittedAdaptiveTools:pbotAdaptive.omittedAdaptiveTools,excludedMcpTools:pbotAdaptive.excludedMcpTools,contractText,isUserMcpTool})
+        if(resolvedAgent)enforceProjectBotPolicy({agent:resolvedAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:meta?.docPath??null,configDocPath:meta?.configDocPath??null,rootPath:meta?.rootPath??null,botId:meta?.botId??bot?.id??null,codeWritePolicy:meta?.codeWritePolicy??meta?.code_write_policy,browserPlugin:browserCfg.plugin,nativeCapabilities:pbotAdaptive.nativeCapabilities,omittedAdaptiveTools:pbotAdaptive.omittedAdaptiveTools,excludedMcpTools:pbotAdaptive.excludedMcpTools,contractText,isUserMcpTool})
       }
       if(!registryMeta?.projectId||typeof bot?.id!=='string'||bot.id==='')return {agent:resolvedAgent,toolNames:[]}
       let projectCfg=projectMcpConfigs.get(bot.id)
@@ -471,7 +485,7 @@ if (role === 'agent') {
       }
       if(!projectCfg)return {agent:resolvedAgent,toolNames:[]}
       const mounted=await mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:projectCfg.mcpConfig,requiredTool:ANYWHERE_MCP_TOOL,fingerprint:projectConfigFingerprint(registryMeta)})
-      enforceProjectBotPolicy({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,vault,docPath:registryMeta.docPath??null,configDocPath:registryMeta.configDocPath??null,rootPath:registryMeta.rootPath??null,botId:bot?.id??null,codeWritePolicy:registryMeta.codeWritePolicy??registryMeta.code_write_policy,browserPlugin:browserCfg.plugin,nativeCapabilities:pbotAdaptive.nativeCapabilities,omittedAdaptiveTools:pbotAdaptive.omittedAdaptiveTools,excludedMcpTools:pbotAdaptive.excludedMcpTools,contractText,isUserMcpTool})
+      enforceProjectBotPolicy({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:registryMeta.docPath??null,configDocPath:registryMeta.configDocPath??null,rootPath:registryMeta.rootPath??null,botId:bot?.id??null,codeWritePolicy:registryMeta.codeWritePolicy??registryMeta.code_write_policy,browserPlugin:browserCfg.plugin,nativeCapabilities:pbotAdaptive.nativeCapabilities,omittedAdaptiveTools:pbotAdaptive.omittedAdaptiveTools,excludedMcpTools:pbotAdaptive.excludedMcpTools,contractText,isUserMcpTool})
       void mcpSync.syncBot(bot,mounted.agent).catch(()=>emit({type:'status',code:'E_DSH_MCP_SYNC'}))
       return mounted
     }
@@ -585,14 +599,14 @@ if (role === 'agent') {
     const liveAgent=ctx.get('agents')?.get?.(sid)
     if(!liveAgent)return
     if(intent.kind==='monitor'){
-      enforceMonitorReadOnly({agent:liveAgent,rootTools:ctx.get('tools'),setSandboxMode,vault,contractText:buildMonitorContractText({id:sid,name:intent.name})})
+      enforceMonitorReadOnly({agent:liveAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,contractText:buildMonitorContractText({id:sid,name:intent.name})})
     }else if(intent.kind==='reporter'){
-      enforceReporterPolicy({agent:liveAgent,rootTools:ctx.get('tools'),setSandboxMode,vault,botId:sid,contractText:buildReporterContractText({id:sid,name:intent.name})})
+      enforceReporterPolicy({agent:liveAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,botId:sid,contractText:buildReporterContractText({id:sid,name:intent.name})})
     }else if(intent.kind==='project-bot'){
       const preOrgMeta=buildBotOrgPromptMeta({id:sid,name:intent.name,brief:intent.role},'project-bot')
       const preMeta={...preOrgMeta,...(intent.projectMeta??{}),botAgentId:sid,botId:sid,botName:intent.name}
       const preAdaptive=resolveAdaptiveToolOpts(`pbot:${sid}`,preMeta,findRegistryBot({id:sid,sessionId:sid}))
-      enforceProjectBotPolicy({agent:liveAgent,rootTools:ctx.get('tools'),setSandboxMode,vault,docPath:preMeta.docPath??null,configDocPath:preMeta.configDocPath??null,rootPath:preMeta.rootPath??null,botId:sid,codeWritePolicy:preMeta.codeWritePolicy??preMeta.code_write_policy,browserPlugin:browserCfg.plugin,nativeCapabilities:preAdaptive.nativeCapabilities,omittedAdaptiveTools:preAdaptive.omittedAdaptiveTools,excludedMcpTools:preAdaptive.excludedMcpTools,contractText:projectBotContract(vault,preMeta)})
+      enforceProjectBotPolicy({agent:liveAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:preMeta.docPath??null,configDocPath:preMeta.configDocPath??null,rootPath:preMeta.rootPath??null,botId:sid,codeWritePolicy:preMeta.codeWritePolicy??preMeta.code_write_policy,browserPlugin:browserCfg.plugin,nativeCapabilities:preAdaptive.nativeCapabilities,omittedAdaptiveTools:preAdaptive.omittedAdaptiveTools,excludedMcpTools:preAdaptive.excludedMcpTools,contractText:projectBotContract(vault,preMeta)})
     }else{
       const subMeta={...buildBotOrgPromptMeta({id:sid,name:intent.name,brief:intent.role},'custom'),botId:sid,botName:intent.name,...(intent.role?{role:intent.role}:{})}
       const subAdaptive=resolveAdaptiveToolOpts(`sub:${sid}`,subMeta,findRegistryBot({id:sid,sessionId:sid}))
@@ -782,6 +796,33 @@ if (role === 'agent') {
     })()
     return pendingStatePromise
   }
+  const lastAppliedRegistryPermission=new Map()
+  const syncBotRegistryPermission=async(bot,regEntry,isChiefBot,liveAgentHint)=>{
+    if(!bot)return
+    const key=isChiefBot?'chief':bot.id
+    const regPerm=regEntry?.permissionMode??'full'
+    const rawRegModeId=typeof regEntry?.permissionModeId==='string'&&regEntry.permissionModeId.trim()!==''?regEntry.permissionModeId.trim():undefined
+    const targetModeId=rawRegModeId??dshPresetForPermissionMode(regPerm)
+    if(!targetModeId)return
+    const sig=`${regPerm}:${targetModeId}`
+    if(lastAppliedRegistryPermission.get(key)===sig)return
+    // If registry hasn't returned an entry yet and this bot already received an explicit setting, don't clobber it.
+    if(!regEntry&&lastAppliedRegistryPermission.has(key))return
+    const sid=typeof bot.sessionId==='string'&&bot.sessionId!==''?bot.sessionId:bot.id
+    const liveAgent=liveAgentHint??(sid?await resolveLiveAgent(ctx,sid).catch(()=>undefined):undefined)
+    if(!liveAgent)return
+    const curState=readDshModeState(ctx,liveAgent,{lockPermissions:false})
+    const curModeId=curState?.modeId??readDshCurrentPreset(ctx,liveAgent)
+    if(curModeId!==targetModeId){
+      try{
+        applyDshMode(ctx,liveAgent,{modeId:targetModeId,planMode:targetModeId==='plan'},{lockPermissions:false})
+      }catch(err){
+        console.error(JSON.stringify({level:'warn',code:'E_BOT_SYNC_PERMISSION_FAILED',botId:key,permissionMode:regPerm,permissionModeId:targetModeId,reason:err instanceof Error?err.message.slice(0,300):String(err).slice(0,300)}))
+        return
+      }
+    }
+    if(regEntry||!lastAppliedRegistryPermission.has(key))lastAppliedRegistryPermission.set(key,sig)
+  }
   const deletedBotIds=new Set()
   const filterDeletedBots=bots=>{
     if(deletedBotIds.size===0||!bots)return bots
@@ -856,6 +897,7 @@ if (role === 'agent') {
         if(regSync.changed)Object.assign(botPatch,regSync.patch)
         await applyBotPatch(bot,botPatch)
         await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_SUBORDINATE_BOT_TOOLS'}))
+        await syncBotRegistryPermission(bot,regEntry,false)
       }else{
         const botPatch={}
         if(migratedModel!==undefined)botPatch.model=migratedModel
@@ -878,6 +920,7 @@ if (role === 'agent') {
         }else if(isChiefBot){
           // Ensure Chief keeps `mcp__anywhere__*` and its scoped Chief contract mounted after DS-Bot rotates to a fresh part.
           await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_CHIEF_TOOLS'}))
+          await syncBotRegistryPermission(bot,regEntry,true)
         }
       }
     }
@@ -982,7 +1025,7 @@ if (role === 'agent') {
                 return reporterMcpConfig
               },
             })
-            enforceReporterPolicy({agent:workerAgent,rootTools:ctx.get('tools'),setSandboxMode,vault,botId:targetReporter.id,contractText:buildReporterContractText(targetReporter)})
+            enforceReporterPolicy({agent:workerAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,botId:targetReporter.id,contractText:buildReporterContractText(targetReporter)})
             const wantPlan=targetPlanFromParams(p)
             if(wantPlan!==undefined&&workerAgent)setPlanState(ctx,workerAgent,wantPlan)
             const planState=workerAgent?readPlanState(ctx,workerAgent):undefined
@@ -1014,7 +1057,7 @@ if (role === 'agent') {
               },
             })
             // Lock the NEW agent scope BEFORE its first turn: native read-only tools + read-only sandbox + monitor contract.
-            enforceMonitorReadOnly({agent:workerAgent,rootTools:ctx.get('tools'),setSandboxMode,vault,contractText:buildMonitorContractText(workerBot)})
+            enforceMonitorReadOnly({agent:workerAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,contractText:buildMonitorContractText(workerBot)})
             const wantPlan=targetPlanFromParams(p)
             if(wantPlan!==undefined&&workerAgent)setPlanState(ctx,workerAgent,wantPlan)
             const planState=workerAgent?readPlanState(ctx,workerAgent):undefined
@@ -1043,7 +1086,14 @@ if (role === 'agent') {
           ??(typeof agent?.state==='function'?agent.state()==='running':undefined)
           ??agent?.running,
         )
-        if(agent&&hasModeIntent(p))applyDshMode(ctx,agent,p,{lockPermissions})
+        if(agent&&hasModeIntent(p)){
+          const applied=applyDshMode(ctx,agent,p,{lockPermissions})
+          const appliedPerm=applied?permissionModeForDshPreset(applied.modeId):undefined
+          if(!lockPermissions&&appliedPerm)lastAppliedRegistryPermission.set(bot.id===chief.id||bot.name==='Chief'?'chief':bot.id,appliedPerm)
+        }else if(agent&&!lockPermissions){
+          const isChiefOpen=bot.id===chief.id||bot.name==='Chief'
+          await syncBotRegistryPermission(bot,findRegistryBot(bot,isChiefOpen),isChiefOpen,agent)
+        }
         const modeState=agent?readDshModeState(ctx,agent,{lockPermissions}):undefined
         const contextWindow=readSessionContextWindow(agent,bot.model??p.model??model)
         value={engineRef:sessionId,botId:bot.id,...(running?{running:true}:{}),...(modeState!==undefined?{planMode:modeState.active,modeId:modeState.modeId}:{}),...(contextWindow!==undefined?{contextWindow}:{})};botRegistrySyncedAt=0;void update()
@@ -1083,14 +1133,21 @@ if (role === 'agent') {
           nextVal={...(p.model?{model:p.model}:{}),...(p.effort!==undefined?{effort:p.effort}:{}),...(cw!==undefined?{contextWindow:cw}:{})}
           void update()
         }
-        if(hasModeIntent(p)){
+        const permPreset=p.modeId===undefined&&p.planMode===undefined?dshPresetForPermissionMode(p.permissionMode):undefined
+        if(hasModeIntent(p)||permPreset!==undefined){
           const targetSessionId=resolveConfigureTargetSessionId({bindings,platformSessionId:p.platformSessionId,selectedBot,chiefId})
           const agent=await resolveLiveAgent(ctx,targetSessionId)
           if(agent){
             const held=bindings.get(p.platformSessionId)
             const lockPermissions=isPolicyLockedBot(selectedBot??{id:botId,sessionId:targetSessionId},held)
-            const applied=applyDshMode(ctx,agent,p,{lockPermissions})
-            if(applied!==undefined)nextVal={...nextVal,planMode:applied.planMode,modeId:applied.modeId,...(applied.hotSwitched?{hotSwitched:true}:{})}
+            const applied=applyDshMode(ctx,agent,permPreset!==undefined?{...p,modeId:permPreset}:p,{lockPermissions})
+            if(applied!==undefined){
+              const appliedPerm=p.permissionMode??permissionModeForDshPreset(applied.modeId)
+              if(!lockPermissions&&appliedPerm){
+                lastAppliedRegistryPermission.set(botId===chief?.id?'chief':botId,appliedPerm)
+              }
+              nextVal={...nextVal,planMode:applied.planMode,modeId:applied.modeId,...(appliedPerm?{permissionMode:appliedPerm}:{}),...(applied.hotSwitched?{hotSwitched:true}:{})}
+            }
           }
         }
         value=nextVal

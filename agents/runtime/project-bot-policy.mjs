@@ -187,6 +187,7 @@ export function enforceProjectBotPolicy({
   agent,
   rootTools,
   setSandboxMode,
+  setApprovalPolicy,
   vault = null,
   docPath = null,
   configDocPath = null,
@@ -238,6 +239,7 @@ export function enforceProjectBotPolicy({
     const nextExcludedMcpTools = excludedMcpTools !== undefined ? excludedMcpTools : existing.excludedMcpTools
     const nextOmittedAdaptiveTools = omittedAdaptiveTools !== undefined ? omittedAdaptiveTools : existing.omittedAdaptiveTools
     const nextSetSandboxMode = typeof setSandboxMode === 'function' ? setSandboxMode : existing.setSandboxMode
+    const nextSetApprovalPolicy = typeof setApprovalPolicy === 'function' ? setApprovalPolicy : existing.setApprovalPolicy
     const docChanged = existing.docPath !== normalizedDocPath
     const cfgChanged = existing.configDocPath !== normalizedConfigDocPath
     const rootChanged = existing.rootPath !== nextRootPath || existing.vault !== nextVault || existing.botId !== nextBotId
@@ -251,6 +253,11 @@ export function enforceProjectBotPolicy({
       nextOmittedAdaptiveTools !== existing.omittedAdaptiveTools
     registerSessionLlmToolFilter(agent, existing.checkToolAllowed, 'anywhere: project-bot llm tool filter')
     if (!docChanged && !cfgChanged && !rootChanged && !policyChanged && !promptChanged && !surfaceChanged) {
+      if (typeof nextSetApprovalPolicy === 'function' && existing.approvalPolicy !== 'never') {
+        nextSetApprovalPolicy(agent, 'never')
+        existing.setApprovalPolicy = nextSetApprovalPolicy
+        existing.approvalPolicy = 'never'
+      }
       return {
         alreadyApplied: true,
         updated: false,
@@ -276,11 +283,16 @@ export function enforceProjectBotPolicy({
     existing.omittedAdaptiveTools = nextOmittedAdaptiveTools
     existing.isUserMcpTool = nextUserMcpTool
     existing.setSandboxMode = nextSetSandboxMode
+    existing.setApprovalPolicy = nextSetApprovalPolicy
     const effectivePolicy = resolveEffectiveCodeWritePolicy(existing)
     const nextSandboxMode = resolveProjectBotSandboxMode(effectivePolicy)
     if (typeof existing.setSandboxMode === 'function' && agent.session && nextSandboxMode !== existing.sandboxMode) {
       existing.setSandboxMode(agent.session, nextSandboxMode)
       existing.sandboxMode = nextSandboxMode
+    }
+    if (typeof existing.setApprovalPolicy === 'function' && existing.approvalPolicy !== 'never') {
+      existing.setApprovalPolicy(agent, 'never')
+      existing.approvalPolicy = 'never'
     }
     if (surfaceChanged && typeof existing.reapplyRestriction === 'function') {
       existing.reapplyRestriction()
@@ -315,7 +327,9 @@ export function enforceProjectBotPolicy({
     excludedMcpTools,
     omittedAdaptiveTools,
     setSandboxMode: typeof setSandboxMode === 'function' ? setSandboxMode : undefined,
+    setApprovalPolicy: typeof setApprovalPolicy === 'function' ? setApprovalPolicy : undefined,
     sandboxMode: null,
+    approvalPolicy: null,
     contractText: typeof contractText === 'string' ? contractText : '',
     isUserMcpTool: typeof isUserMcpTool === 'function' ? isUserMcpTool : undefined,
     reapplyRestriction: undefined,
@@ -345,6 +359,10 @@ export function enforceProjectBotPolicy({
     state.setSandboxMode(agent.session, initialSandboxMode)
     state.sandboxMode = initialSandboxMode
     sandboxConfigured = true
+  }
+  if (typeof state.setApprovalPolicy === 'function') {
+    state.setApprovalPolicy(agent, 'never')
+    state.approvalPolicy = 'never'
   }
 
   let guarded = false

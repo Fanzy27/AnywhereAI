@@ -578,8 +578,11 @@ function buildAntigravityContinuationPrompt(errorReason: string, hadTurnActivity
     : `[System retry notice] The previous model call failed immediately due to a transient upstream API error (${cleanReason}). Please proceed with the user's latest request above.`
 }
 
-function buildAntigravitySandboxRecoveryPrompt(deniedTools: string): string {
+function buildAntigravitySandboxRecoveryPrompt(deniedTools: string, opts?: { readOnlyBlocked?: boolean }): string {
   const clean = clampChars(deniedTools.replace(/\s+/g, ' ').trim(), 240)
+  if (opts?.readOnlyBlocked) {
+    return `[System sandbox notice] Your previous tool call (${clean}) was blocked because this Bot is currently configured in read-only permission mode (file writes and shell commands are disabled), which halted the step before you could reply. Do NOT retry mutating or shell calls. Continue using read-only tools or authorized \`anywhere\` and \`anywhere-memory\` MCP tools, or reply concisely in text explaining the read-only limitation.`
+  }
   return `[System sandbox notice] Your previous tool call (${clean}) was blocked by AnywhereAI's Bot security boundary (sensitive host credential/config/system paths and unbound personal MCP servers are denied), which halted the step before you could reply. Do NOT retry the blocked call. Continue using your native tools on allowed non-sensitive paths or your authorized \`anywhere\` and \`anywhere-memory\` MCP tools, or reply concisely in text explaining the limitation.`
 }
 
@@ -601,6 +604,8 @@ class AcpSession implements AdapterSession {
   turnHadActivity = false
   /** Tools hard-denied by isolated Bot sandbox during the current `session/prompt` attempt. */
   botDeniedToolsInAttempt: string[] = []
+  /** True when the latest Bot denial in this attempt was due to read-only permission mode (not sensitive host path). */
+  botDeniedReadOnlyInAttempt = false
   /** True once non-whitespace assistant text arrived after the latest Bot-sandbox tool denial in this attempt. */
   producedTextSinceBotDenial = false
   /** Suppress replayed `session/update` frames while `session/load` is re-attaching an existing session. */
@@ -656,11 +661,14 @@ class AcpSession implements AdapterSession {
     this.emitter.emit({ kind: 'text_delta', text: txt })
   }
 
-  recordBotSandboxDenial(toolLabel: string): void {
+  recordBotSandboxDenial(toolLabel: string, category?: string): void {
     if (!this.running) return
     const clean = clampChars(toolLabel.replace(/\s+/g, ' ').trim() || 'tool', 160)
     if (this.botDeniedToolsInAttempt.length < 8) {
       this.botDeniedToolsInAttempt.push(clean)
+    }
+    if (category === 'permission_mode_blocked') {
+      this.botDeniedReadOnlyInAttempt = true
     }
     this.producedTextSinceBotDenial = false
   }
@@ -763,6 +771,7 @@ class AcpSession implements AdapterSession {
       this.turnTailText = ''
       this.pendingErrorBanner = ''
       this.botDeniedToolsInAttempt = []
+      this.botDeniedReadOnlyInAttempt = false
       this.producedTextSinceBotDenial = false
       void rpc.request('session/prompt', { sessionId: this.acpId, prompt: promptBlocks }, { timeoutMs: null }).then(
         (r) => {
@@ -793,10 +802,11 @@ class AcpSession implements AdapterSession {
             && !this.producedTextSinceBotDenial
           if (haltedByBotSandbox) {
             const deniedSummary = [...new Set(deniedInAttempt)].join(', ')
+            const readOnlyBlocked = this.botDeniedReadOnlyInAttempt
             if (sandboxRecoveryIdx < MAX_ANTIGRAVITY_SANDBOX_RECOVERY_ATTEMPTS && !this.dead && !rpc.closed) {
               this.calls.clear()
               this.toolCallDescriptions.clear()
-              const contPrompt = buildAntigravitySandboxRecoveryPrompt(deniedSummary)
+              const contPrompt = buildAntigravitySandboxRecoveryPrompt(deniedSummary, { readOnlyBlocked })
               runAttempt([{ type: 'text', text: contPrompt }], retryIdx, sandboxRecoveryIdx + 1)
               return
             }
@@ -804,7 +814,9 @@ class AcpSession implements AdapterSession {
               kind: 'notice',
               tone: 'warn',
               code: 'E_BOT_TOOL_BLOCKED',
-              text: `Bot 安全边界已拦截不允许的工具调用（${deniedSummary}）：仅拦截宿主机敏感凭据/系统配置路径及未授权的个人 MCP 服务；其他正常原生工具与已授权的 anywhere / anywhere-memory MCP 工具均可使用。`,
+              text: readOnlyBlocked
+                ? `当前 Bot 处于「仅只读」权限模式，已拦截写入或命令工具调用（${deniedSummary}）；如需执行修改或命令，请在 Bot 配置中切换权限模式。`
+                : `Bot 安全边界已拦截不允许的工具调用（${deniedSummary}）：仅拦截宿主机敏感凭据/系统配置路径及未授权的个人 MCP 服务；其他正常原生工具与已授权的 anywhere / anywhere-memory MCP 工具均可使用。`,
             })
           }
           this.clearRetryTimer()
@@ -812,6 +824,7 @@ class AcpSession implements AdapterSession {
           this.calls.clear()
           this.toolCallDescriptions.clear()
           this.botDeniedToolsInAttempt = []
+          this.botDeniedReadOnlyInAttempt = false
           this.producedTextSinceBotDenial = false
           this.flushPendingErrorBanner()
           const endedDraft = this.emitter.emit({
@@ -1493,6 +1506,7 @@ class AcpHost {
         args: finalArgs,
         ...(spawnCwd ? { cwd: spawnCwd } : {}),
         env,
+        persistent: true,
       })
     } else {
       const bin = resolveLocalAcpBinary(launchSpec.command, this.opts)
@@ -1609,6 +1623,14 @@ class AcpHost {
             error: new Error(`ACP agent terminated by ${exitSignal}${hint}${detail}`),
             code: exitCode,
             signal: exitSignal,
+            stderr: cleanStderr,
+          }
+        }
+        if (this.opts.remote && exitCode === 255) {
+          return {
+            error: new Error(`SSH connection to ${this.opts.remote.label} dropped (exit 255)${detail}`),
+            code: exitCode,
+            signal: null,
             stderr: cleanStderr,
           }
         }
@@ -2402,9 +2424,15 @@ class AcpHost {
       }
       return
     }
-    const wireMode = tier === 'full' && fullMode ? (fullMode.wireModeId ?? mapping?.full) : mapping?.[tier]
-    const logicalModeId = tier === 'full' && fullMode ? fullMode.id : wireMode
-    if (!wireMode || !logicalModeId) {
+    // For Antigravity Bot in 'write' mode, prefer native 'accept-edits' (auto-approves workspace edits while
+    // prompting on shell commands) and fall back to dialect 'write' ('auto') if rejected by an older/mock peer.
+    const preferBotWriteMode = Boolean(s.botRuntime && this.isAntigravity() && tier === 'write')
+    const primaryWireMode = preferBotWriteMode
+      ? 'accept-edits'
+      : (tier === 'full' && fullMode ? (fullMode.wireModeId ?? mapping?.full) : mapping?.[tier])
+    const fallbackWireMode = preferBotWriteMode ? mapping?.write : undefined
+    const logicalModeId = tier === 'full' && fullMode ? fullMode.id : primaryWireMode
+    if (!primaryWireMode || !logicalModeId) {
       s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_MODE_UNSUPPORTED', text: `This ACP agent has no native mode for the "${tier}" tier; the session keeps its current mode and the platform still applies the tier where it can.` })
       s.emitter.emit({ kind: 'mode_changed', permissionMode: tier })
       return
@@ -2417,15 +2445,24 @@ class AcpHost {
       s.planMode = isPlanModeId(logicalModeId)
     }
     try {
-      await this.setOption(s, configId, wireMode)
+      await this.setOption(s, configId, primaryWireMode)
       s.modeId = logicalModeId
       s.planMode = isPlanModeId(logicalModeId)
       s.emitter.emit({ kind: 'mode_changed', modeId: logicalModeId, planMode: s.planMode, permissionMode: tier })
     } catch {
+      if (fallbackWireMode && fallbackWireMode !== primaryWireMode) {
+        try {
+          await this.setOption(s, configId, fallbackWireMode)
+          s.modeId = fallbackWireMode
+          s.planMode = isPlanModeId(fallbackWireMode)
+          s.emitter.emit({ kind: 'mode_changed', modeId: fallbackWireMode, planMode: s.planMode, permissionMode: tier })
+          return
+        } catch { /* fall through to warning */ }
+      }
       s.modeId = prevModeId
       s.planMode = prevPlan
       // Older clients may not advertise mode switching: keep the native mode, but say so instead of pretending.
-      s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_MODE_REJECTED', text: `The agent rejected permission mode "${wireMode}"; it keeps its current native mode. Platform-side approvals for the "${tier}" tier still apply.` })
+      s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_MODE_REJECTED', text: `The agent rejected permission mode "${primaryWireMode}"; it keeps its current native mode. Platform-side approvals for the "${tier}" tier still apply.` })
       s.emitter.emit({ kind: 'mode_changed', permissionMode: tier })
     }
   }
@@ -3199,29 +3236,35 @@ class AcpHost {
       //  - Strictly allow authorized MCP servers (`anywhere`, `anywhere-memory`, bound `ext_<slug>`) and block unapproved personal MCPs.
       //  - Allow native executor tools (`read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, `schedule`, etc.)
       //    on non-sensitive paths, while blocking sensitive host credential/config/rc/system paths.
-      if (s.botRuntime) {
+      if (s.botRuntime && !isQuestion) {
         const toolName = permToolName
         const callInput = call['rawInput'] !== undefined ? call['rawInput'] : call['args']
-        const decision = !isQuestion
-          ? evaluateBotToolPermission(toolName, callInput, {
-              allowedMcpServerNames: s.botRuntime.allowedMcpServerNames,
-              cwd: s.cwd ?? s.botRuntime.workingDir ?? s.botRuntime.workspaceDir,
-              hostHomeDir: s.botRuntime.hostHomeDir,
-              botHomeDir: s.botRuntime.homeDir,
-              engine: s.botRuntime.executorEngine,
-            })
-          : { allowed: false as const, category: 'sensitive_path_blocked' as const, reason: 'interactive question requires inbox_request' }
-        if (decision.allowed) {
+        const permissionKindForBot = typeof call['kind'] === 'string' ? call['kind'] : ''
+        const decision = evaluateBotToolPermission(toolName, callInput, {
+          allowedMcpServerNames: s.botRuntime.allowedMcpServerNames,
+          cwd: s.cwd ?? s.botRuntime.workingDir ?? s.botRuntime.workspaceDir,
+          hostHomeDir: s.botRuntime.hostHomeDir,
+          botHomeDir: s.botRuntime.homeDir,
+          botWorkspaceDir: s.botRuntime.workspaceDir,
+          engine: s.botRuntime.executorEngine,
+          permissionMode: s.planMode ? 'read' : s.mode,
+          permissionModeId: s.planMode ? 'plan' : (s.modeId ?? s.botRuntime.permissionModeId),
+          ...(permissionKindForBot ? { acpToolKind: permissionKindForBot } : {}),
+        })
+        if (decision.action === 'allow') {
           const allowOpt = options.find((o) => o.kind === 'allow_once') ?? options.find((o) => o.kind === 'allow_always')
           if (allowOpt) return Promise.resolve({ outcome: { outcome: 'selected', optionId: allowOpt.id } })
         }
-        const deniedLabel = typeof call['title'] === 'string' && call['title'].trim()
-          ? call['title'].trim()
-          : (toolName || 'tool')
-        s.recordBotSandboxDenial(deniedLabel)
-        const denyOpt = options.find((o) => o.kind === 'deny')
-          ?? options.find((o) => o.nativeKind === 'reject_once' || o.nativeKind === 'reject_always')
-        return Promise.resolve(denyOpt ? { outcome: { outcome: 'selected', optionId: denyOpt.id } } : { outcome: { outcome: 'cancelled' } })
+        if (decision.action === 'deny') {
+          const deniedLabel = typeof call['title'] === 'string' && call['title'].trim()
+            ? call['title'].trim()
+            : (toolName || 'tool')
+          s.recordBotSandboxDenial(deniedLabel, decision.category)
+          const denyOpt = options.find((o) => o.kind === 'deny')
+            ?? options.find((o) => o.nativeKind === 'reject_once' || o.nativeKind === 'reject_always')
+          return Promise.resolve(denyOpt ? { outcome: { outcome: 'selected', optionId: denyOpt.id } } : { outcome: { outcome: 'cancelled' } })
+        }
+        // `action === 'ask'`: fall through to interactive user approval card
       }
       // Read-only tool calls never need a human: ACP clients classify them with `kind: read|search|think`.
       // This mirrors what the native "auto" modes do and keeps read/plan sessions from stalling on lookups.
@@ -3850,7 +3893,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       const s = located?.session
       const targetHost = located?.targetHost
       if (!s || !targetHost || s.dead) return { hotSwitched: false }
-      if (!s.botRuntime && opts.permissionMode !== undefined) {
+      if (opts.permissionMode !== undefined) {
         await targetHost.applyPermissionMode(s, opts.permissionMode)
       }
       if (!s.botRuntime && opts.modeId !== undefined) {
@@ -3925,7 +3968,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         const s = new AcpSession(opts.sessionId, activeHost, activeHost.currentProc())
         s.botRuntime = opts.botRuntime
         s.cwd = effectiveCwd
-        s.mode = opts.botRuntime ? 'write' : (opts.mode ?? 'full')
+        s.mode = opts.botRuntime ? (opts.botRuntime.permissionMode ?? 'full') : (opts.mode ?? 'full')
         let reply: Record<string, unknown> | undefined
         let loadedExisting = false
         let resumeErr: string | undefined
@@ -4075,9 +4118,21 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         activeHost.sessions.add(s)
 
         if (opts.botRuntime) {
-          // Use an execution-capable permission mode (`write`, never locking dialects like Cursor/Gemini/CodeBuddy
-          // into read-only `plan` mode) while keeping `session/request_permission` enforcement active.
-          await activeHost.applyPermissionMode(s, 'write')
+          // Apply the Bot's configured native permissionModeId (e.g. Antigravity 'turbo' / 'auto' / 'accept-edits' / 'default' / 'plan')
+          // or coarse permissionMode ('full' default | 'write' | 'read') while keeping `session/request_permission`
+          // security boundary enforcement active on every call.
+          const botTier = opts.botRuntime.permissionMode ?? 'full'
+          const requestedBotModeId = opts.botRuntime.permissionModeId ?? opts.modeId
+          if (requestedBotModeId) {
+            s.mode = botTier
+            try {
+              await activeHost.applyModeId(s, requestedBotModeId, { updateTier: true })
+            } catch {
+              await activeHost.applyPermissionMode(s, botTier)
+            }
+          } else {
+            await activeHost.applyPermissionMode(s, botTier)
+          }
         } else {
           // Apply requested modeId / planMode, else dialect permission mode (unless resume/load already populated modeId).
           // For dialects with a platform-synthesized fullAccessMode (e.g. Antigravity `turbo` over wire `auto`), the CLI
@@ -4113,10 +4168,10 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
           }
         }
 
-        const effectiveModel = opts.botRuntime
-          ? opts.botRuntime.providerAuth?.model
-          : (opts.model && opts.model !== 'default' ? opts.model : undefined)
-        const effectiveEffort = opts.botRuntime ? undefined : opts.effort
+        const effectiveModel = opts.model && opts.model !== 'default'
+          ? opts.model
+          : opts.botRuntime?.providerAuth?.model
+        const effectiveEffort = opts.effort
         if (effectiveModel !== undefined || effectiveEffort !== undefined) {
           try {
             await activeHost.applyModelAndEffort(s, effectiveModel, effectiveEffort)

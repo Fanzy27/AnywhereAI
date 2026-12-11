@@ -86,6 +86,15 @@ test('the Super Agent may change model/effort; its permissions and directory sta
     assert.deepEqual(configures.at(-1), { sessionId: 'SU1', model: 'm2', effort: 'low' })
     await assert.rejects(hub.call('node.session.configure', { sessionId: 'SU1', permissionMode: 'read' }), (e: any) => e.code === 'E_FORBIDDEN')
     await assert.rejects(hub.call('node.session.configure', { sessionId: 'SU1', cwd: workspace }), (e: any) => e.code === 'E_FORBIDDEN')
+    // Native DSH modeId (`danger-full-access` / `workspace-write` / `read-only`) updates Super Agent in-place without CLI write lease.
+    const suWrite = await hub.call('node.session.configure', { sessionId: 'SU1', modeId: 'workspace-write', planMode: false })
+    assert.equal(suWrite.session.modeId, 'workspace-write')
+    assert.equal(suWrite.session.permissionMode, 'write')
+    assert.equal(suWrite.session.writes, false, 'Super Agent DSH preset switch must not acquire CLI write flag/lease')
+    const suFull = await hub.call('node.session.configure', { sessionId: 'SU1', modeId: 'danger-full-access', planMode: false })
+    assert.equal(suFull.session.modeId, 'danger-full-access')
+    assert.equal(suFull.session.permissionMode, 'full')
+    assert.equal(suFull.session.writes, false)
   } finally { await node.stop(); await hub.close() }
 })
 

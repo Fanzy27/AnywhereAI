@@ -4,7 +4,7 @@
  * sends is ever interpreted as a command line.
  */
 import { randomUUID } from 'node:crypto'
-import { join, isAbsolute, dirname, basename } from 'node:path'
+import { join, isAbsolute, dirname, basename, sep } from 'node:path'
 import { existsSync, mkdirSync, readdirSync, statSync, watch, type Dirent, type FSWatcher } from 'node:fs'
 import { z } from 'zod'
 import {
@@ -219,6 +219,8 @@ export interface DeviceNodeOptions {
   now?: () => number
   /** Invoked when the Hub revokes this device's token (`node.auth.revoked` or `E_TOKEN_REVOKED` on hello). */
   onRevoked?: () => void
+  /** Invoked on explicit `wake()` and whenever the Hub link transitions to `'online'` (e.g. to wake persistent SSH bridges). */
+  onWake?: () => void
 }
 
 const PREFIXED_REVISION_RE = /^(.*)-(\d+)$/
@@ -271,6 +273,10 @@ interface Rec {
   lastEventAt?: number
   /** In-memory isolated per-Bot executor runtime (never persisted to sessions.json). */
   botRuntime?: ResolvedBotRuntime
+  /** Persisted marker indicating this session belongs to an isolated Bot executor and MUST NOT run without `botRuntime`. */
+  botIsolationRequired?: boolean
+  /** Persisted Bot ID for an isolated Bot session (metadata only; never persists secrets/tokens). */
+  botId?: string
   /** Clean user-visible input text & hidden flag keyed by inputId so pre-turn context envelopes never leak into user_message events. */
   displayInputs?: Map<string, { text: string; hidden: boolean }>
   /** True once an imported external (`startedBy === 'device'`) session has run a live turn in AnywhereAI (stops auto-sync retry loops because Hub skips auto-import after live turns). */
@@ -427,7 +433,7 @@ function fitCommandsAndModesBudget(
   return { commands: trimmed, ...(modes !== undefined ? { modes } : {}) }
 }
 
-const persistedShape = (r: Rec) => ({ id: r.meta.id, agentId: r.meta.agentId, cwd: r.meta.cwd, noProject:r.meta.noProject, engineRef: r.meta.engineRef, title: r.meta.title, titleSource: r.meta.titleSource, model: r.meta.model, effort: r.meta.effort, writes: r.meta.writes, permissionMode: r.meta.permissionMode, planMode: r.meta.planMode, modeId: r.meta.modeId, state: r.meta.state, startedBy: r.meta.startedBy, lastAt: r.meta.lastAt, worker: r.meta.worker, ...(r.liveTakenOver ? { liveTakenOver: true } : {}) })
+const persistedShape = (r: Rec) => ({ id: r.meta.id, agentId: r.meta.agentId, cwd: r.meta.cwd, noProject:r.meta.noProject, engineRef: r.meta.engineRef, title: r.meta.title, titleSource: r.meta.titleSource, model: r.meta.model, effort: r.meta.effort, writes: r.meta.writes, permissionMode: r.meta.permissionMode, planMode: r.meta.planMode, modeId: r.meta.modeId, state: r.meta.state, startedBy: r.meta.startedBy, lastAt: r.meta.lastAt, worker: r.meta.worker, ...(r.liveTakenOver ? { liveTakenOver: true } : {}), ...(r.botIsolationRequired ? { botIsolationRequired: true } : {}), ...(r.botId ? { botId: r.botId } : {}) })
 const WorkspaceState = z.object({ permissionMode: z.enum(['read', 'write', 'full']), recentProjects: z.array(z.string().min(1).max(4096)).max(20) })
 const AppliedPrefsState = z.object({
   version: z.literal(1),
@@ -2883,6 +2889,7 @@ export class DeviceNode {
   /** Wake the underlying hub WebSocket after OS sleep/resume or network change. */
   wake(): void {
     this.link.kick()
+    try { this.o.onWake?.() } catch { /* ignore */ }
   }
 
   private onLinkState(s: LinkState): void {
@@ -2913,6 +2920,7 @@ export class DeviceNode {
       this.staleLeasesExpired = false
       clearTimeout(this.leaseTimer)
       this.leaseTimer = undefined
+      try { this.o.onWake?.() } catch { /* ignore */ }
       for (const r of this.recs.values()) this.pushQueue(r)
       if (this.dirtyMetaSessions.size > 0) {
         for (const sid of [...this.dirtyMetaSessions]) {
@@ -3460,6 +3468,19 @@ export class DeviceNode {
       if (agent.kind === 'super' && [...this.recs.values()].some(r => r.agent.id === agent.id)) continue
       const r = this.newRec({ id: p.id, agentId: p.agentId, title: p.title, titleSource: p.titleSource ?? 'default', ...(p.model ? { model: p.model } : {}), ...(p.effort ? { effort: p.effort } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(p.engineRef ? { engineRef: p.engineRef } : {}), state: 'idle', startedBy: p.startedBy, writes: p.writes, noProject:p.noProject??false, permissionMode: p.permissionMode ?? (p.writes ? 'write' : 'read'), ...(typeof p.planMode === 'boolean' ? { planMode: p.planMode } : {}), ...(cleanModeId(p.modeId) ? { modeId: cleanModeId(p.modeId) } : {}), ...(p.lastAt ? { lastAt: p.lastAt } : {}), ...(p.worker ? { worker: true } : {}) }, agent)
       if (p.liveTakenOver === true) r.liveTakenOver = true
+      if (p.botIsolationRequired === true) r.botIsolationRequired = true
+      if (typeof p.botId === 'string' && p.botId.trim()) {
+        r.botId = p.botId.trim()
+        r.botIsolationRequired = true
+      }
+      // Legacy upgrade guard: sessions persisted prior to `botIsolationRequired` whose cwd sits inside
+      // `<stateDir>/bot-executors/...` MUST still require Hub to re-hydrate `botRuntime` after restart.
+      if (!r.botIsolationRequired && typeof p.cwd === 'string') {
+        const botExecRoot = join(this.o.stateDir, 'bot-executors')
+        if (p.cwd === botExecRoot || p.cwd.startsWith(botExecRoot + sep) || /[\\/]bot-executors[\\/]/.test(p.cwd)) {
+          r.botIsolationRequired = true
+        }
+      }
       this.recs.set(p.id, r)
       added.push(r)
     }
@@ -3543,6 +3564,20 @@ export class DeviceNode {
     const r = this.recs.get(id) ?? this.adoptDiscoveredRec(id)
     if (r === undefined) throw new ProtocolError('E_SESSION_NOT_FOUND', 'unknown session', { sessionId: id } as never)
     return r
+  }
+  /**
+   * Refuse to open/resume/prompt an isolated Bot session after a DeviceNode restart while `r.botRuntime` is missing.
+   * Returning `E_SESSION_NOT_FOUND` triggers Hub's `ensureDeviceSession({ forceOpen: true })`, which re-injects fresh
+   * `botRuntime` (`botToken`, `acpAppDataDir: aa-bot-<botId>`, strict MCP config, and sensitive-path guards) so the
+   * session resumes inside its isolated store rather than silently falling back to the personal CLI store.
+   */
+  private assertBotRuntimeHydrated(r: Rec): void {
+    if ((r.botIsolationRequired || r.botId) && !r.botRuntime) {
+      throw new ProtocolError('E_SESSION_NOT_FOUND', 'isolated bot session requires reopen with botRuntime', {
+        sessionId: r.meta.id,
+        reason: 'bot_runtime_missing',
+      } as never)
+    }
   }
   private agent(id: string): AgentEntry { const a = this.o.agents.find((x) => x.id === id); if (a === undefined) throw new ProtocolError('E_NO_AGENT', 'unknown agent', { agentId: id } as never); return a }
 
@@ -4344,6 +4379,15 @@ export class DeviceNode {
     L.handle('node.session.configure', (async (p: ParamsOf<'node.session.configure'>) => {
       const r = this.rec(p.sessionId)
       if (r.meta.state === 'archived') throw new ProtocolError('E_CONFLICT', 'the session is archived', { reason: 'session_archived' } as never)
+      const isPureTitleOnly = p.title !== undefined
+        && p.permissionMode === undefined
+        && p.model === undefined
+        && p.effort === undefined
+        && p.cwd === undefined
+        && p.noProject === undefined
+        && p.planMode === undefined
+        && p.modeId === undefined
+      if (!isPureTitleOnly) this.assertBotRuntimeHydrated(r)
       // Title sync is non-disruptive and allowed even while a turn runs.
       if (p.title !== undefined && p.title.trim() !== '') {
         r.meta.title = p.title.trim().slice(0, 500)
@@ -4352,8 +4396,10 @@ export class DeviceNode {
         this.syncNativeSession(r, { titleChanged: true })
       }
       const isSuper = r.agent.kind === 'super'
+      const isBuiltinDshBot = isSuper || r.agent.kind === 'server-bot'
       // The Super Agent has one permanent conversation: its model/thinking level ARE user-selectable (same provider
-      // catalogue as any other agent), but permissions/project are properties of its host, not of the session.
+      // catalogue as any other agent), while permissions are applied via native DSH modeId (`danger-full-access` /
+      // `workspace-write` / `read-only`) without CLI directory/write-lease changes.
       if (isSuper && (p.permissionMode !== undefined || p.cwd !== undefined || p.noProject !== undefined)) throw new ProtocolError('E_FORBIDDEN', 'Super Agent permissions and directory are configured on its host')
       const oldCwd = r.meta.cwd ?? this.o.locations.workspace.path
       const oldPermission = r.meta.permissionMode ?? (r.meta.writes ? 'write' : 'read')
@@ -4423,16 +4469,16 @@ export class DeviceNode {
             ? watcher.planMode
             : nextPlanMode
         const resolvedModeId = cleanModeId(cfgRes?.modeId) ?? watcher.modeId ?? nextModeId
-        const impliedInPlaceTier = !isSuper && p.permissionMode === undefined && watcher.permissionMode === undefined && resolvedPlanMode !== true && resolvedModeId !== undefined
-          ? (tierForNativeMode(r.agent.kind, resolvedModeId) ?? tierForNativeMode(r.agent.adapter.kind, resolvedModeId))
+        const impliedInPlaceTier = p.permissionMode === undefined && watcher.permissionMode === undefined && resolvedPlanMode !== true && resolvedModeId !== undefined
+          ? (tierForNativeMode(isBuiltinDshBot ? 'dsh' : r.agent.kind, resolvedModeId) ?? tierForNativeMode(r.agent.adapter.kind, resolvedModeId))
           : undefined
         const resolvedPermission = p.permissionMode !== undefined ? nextPermission : (watcher.permissionMode ?? impliedInPlaceTier ?? nextPermission)
         const permChanged = resolvedPermission !== oldPermission
         const explicitPermChanged = p.permissionMode !== undefined && nextPermission !== oldPermission
         const acceptedInPlace = cfgRes?.hotSwitched !== false && (!explicitPermChanged || cfgRes?.hotSwitched === true)
         if (acceptedInPlace) {
-          const writes = permChanged ? resolvedPermission !== 'read' : r.meta.writes
-          if (permChanged) {
+          const writes = isBuiltinDshBot ? r.meta.writes : (permChanged ? resolvedPermission !== 'read' : r.meta.writes)
+          if (permChanged && !isBuiltinDshBot) {
             this.leases.releaseBySession(r.meta.id)
             if (writes) this.leases.acquire(nextCwd, r.meta.id)
             if (p.permissionMode !== undefined) this.rememberWorkspace(nextCwd, resolvedPermission)
@@ -4540,6 +4586,7 @@ export class DeviceNode {
     L.handle('node.session.command', (async (p: ParamsOf<'node.session.command'>) => {
       const r = this.rec(p.sessionId)
       if (r.meta.state === 'archived') throw new ProtocolError('E_CONFLICT', 'the session is archived', { reason: 'session_archived' } as never)
+      this.assertBotRuntimeHydrated(r)
       const command = p.command.trim().replace(/^\/+/, '').slice(0, 120)
       if (!command) throw new ProtocolError('E_VALIDATION', 'command must not be empty')
       const cmdLower = command.toLowerCase()
@@ -4818,8 +4865,15 @@ export class DeviceNode {
         if (p.engineRef !== undefined) r.meta.engineRef = p.engineRef
         else delete r.meta.engineRef
       }
-      if (nextBotRuntime !== undefined) r.botRuntime = nextBotRuntime
-      else if (agentChanged) delete r.botRuntime
+      if (nextBotRuntime !== undefined) {
+        r.botRuntime = nextBotRuntime
+        r.botIsolationRequired = true
+        r.botId = nextBotRuntime.botId
+      } else if (agentChanged) {
+        delete r.botRuntime
+        delete r.botIsolationRequired
+        delete r.botId
+      }
       this.recs.set(id, r)
       if (typeof p.turnCount === 'number' && p.turnCount > 0) {
         this.digest.seedTurnCount(id, p.turnCount)
@@ -4827,7 +4881,8 @@ export class DeviceNode {
       const botRuntimeChanged = Boolean(
         (prevBotRuntime !== undefined && nextBotRuntime === undefined)
         || (nextBotRuntime && (
-          prevBotRuntime?.botToken !== nextBotRuntime.botToken
+          prevBotRuntime?.botId !== nextBotRuntime.botId
+          || prevBotRuntime?.botToken !== nextBotRuntime.botToken
           || prevBotRuntime?.configDir !== nextBotRuntime.configDir
           || prevBotRuntime?.mcpUrl !== nextBotRuntime.mcpUrl
           || prevBotRuntime?.memoryMcpUrl !== nextBotRuntime.memoryMcpUrl
@@ -4835,6 +4890,8 @@ export class DeviceNode {
           || prevBotRuntime?.providerAuth?.authToken !== nextBotRuntime.providerAuth?.authToken
           || prevBotRuntime?.providerAuth?.baseUrl !== nextBotRuntime.providerAuth?.baseUrl
           || prevBotRuntime?.authMode !== nextBotRuntime.authMode
+          || prevBotRuntime?.permissionMode !== nextBotRuntime.permissionMode
+          || prevBotRuntime?.permissionModeId !== nextBotRuntime.permissionModeId
         )),
       )
       // An explicit model/effort/mode/agent/botRuntime change on open reopens the engine session cleanly.
@@ -4890,6 +4947,7 @@ export class DeviceNode {
     }) as never)
     L.handle('node.session.send', (async (p: ParamsOf<'node.session.send'>) => {
       const r = this.rec(p.sessionId)
+      this.assertBotRuntimeHydrated(r)
       try {
         const s = await this.ensureOpen(r)
         const rawCaps = r.agent.adapter.capabilities()

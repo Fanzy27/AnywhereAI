@@ -12,7 +12,7 @@
  *  - Zero personal MCP servers and zero personal hooks/plugins/CLAUDE.md; preserves executor native tools on normal
  *    project/workspace paths while guarding sensitive host credential/config/rc/system paths.
  */
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
 import type { BotKind, ParamsOf } from '@anywhereai/protocol'
@@ -31,6 +31,8 @@ export interface ResolvedBotRuntime {
   readonly expectedMemoryTools: readonly string[]
   readonly isolated: true
   readonly strictMcp: true
+  readonly permissionMode: 'read' | 'write' | 'full'
+  readonly permissionModeId?: string | undefined
   readonly systemContract?: string | undefined
   readonly providerAuth?: {
     readonly apiKey?: string | undefined
@@ -336,6 +338,8 @@ export interface BotSensitivePathCheckOptions {
   readonly cwd?: string | undefined
   readonly hostHomeDir?: string | undefined
   readonly vaultRoot?: string | undefined
+  /** This Bot's own isolated workspace directory (exempted from ancestor `/var/lib/anywhereai-chief` / `~/.anywhereai` blocks unless escaped via symlink/`..`). */
+  readonly botWorkspaceDir?: string | undefined
 }
 
 export interface BotSensitivePathResult {
@@ -388,24 +392,37 @@ export function checkBotSensitiveHostPath(
     }
   }
 
-  // 2. Host system secret paths
-  const sysDenied = expandPathVariants(BOT_SENSITIVE_SYSTEM_PATHS)
-  for (const c of candidates) {
-    for (const root of sysDenied) {
-      if (pathWithin(c, root)) {
-        return { ok: false, reason: `blocked sensitive system path "${trimmed}"` }
+  // Exempt paths whose lexical AND symlink-canonical targets all remain strictly inside THIS Bot's own
+  // isolated workspace directory (e.g. `/var/lib/anywhereai-chief/node/bot-executors/<bot>/<engine>/workspace`
+  // on Linux servers or `~/.anywhereai/node/.../bot-executors/<bot>/<engine>/workspace` on macOS).
+  // Symlink escapes or `..` traversals out of `workspaceDir` produce a candidate outside `workspaceRoots`,
+  // so they are NOT exempted and remain strictly blocked below.
+  const workspaceRoots = opts.botWorkspaceDir?.trim() ? expandPathVariants([opts.botWorkspaceDir]) : []
+  const withinBotWorkspace =
+    workspaceRoots.length > 0
+    && candidates.size > 0
+    && [...candidates].every((c) => workspaceRoots.some((wr) => pathWithin(c, wr)))
+
+  if (!withinBotWorkspace) {
+    // 2. Host system secret paths
+    const sysDenied = expandPathVariants(BOT_SENSITIVE_SYSTEM_PATHS)
+    for (const c of candidates) {
+      for (const root of sysDenied) {
+        if (pathWithin(c, root)) {
+          return { ok: false, reason: `blocked sensitive system path "${trimmed}"` }
+        }
       }
     }
-  }
 
-  // 3. Host home credential dirs, personal agent config dirs, and shell rc files
-  const homeRoots = expandPathVariants([hostHome, homedir()])
-  for (const h of homeRoots) {
-    for (const rel of BOT_SENSITIVE_HOME_REL_PATHS) {
-      const deniedRoot = join(h, rel)
-      for (const c of candidates) {
-        if (pathWithin(c, deniedRoot)) {
-          return { ok: false, reason: `blocked sensitive host path "${rel}"` }
+    // 3. Host home credential dirs, personal agent config dirs, and shell rc files
+    const homeRoots = expandPathVariants([hostHome, homedir()])
+    for (const h of homeRoots) {
+      for (const rel of BOT_SENSITIVE_HOME_REL_PATHS) {
+        const deniedRoot = join(h, rel)
+        for (const c of candidates) {
+          if (pathWithin(c, deniedRoot)) {
+            return { ok: false, reason: `blocked sensitive host path "${rel}"` }
+          }
         }
       }
     }
@@ -553,6 +570,23 @@ export function extractBotToolInspectableInputs(
   return { paths: [...new Set(paths)], commands: [...new Set(commands)] }
 }
 
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function maskSafeBotWorkspaceRefs(commandText: string, botWorkspaceDir?: string): string {
+  if (!botWorkspaceDir?.trim()) return commandText
+  const roots = expandPathVariants([botWorkspaceDir]).sort((a, b) => b.length - a.length)
+  let out = commandText
+  for (const root of roots) {
+    const cleanRoot = root.replace(/[\\/]+$/, '')
+    if (!cleanRoot) continue
+    const re = new RegExp(`${escapeRegExp(cleanRoot)}(?:[\\\\/][^\\s"'\`;|&<>]*)?`, CASE_INSENSITIVE_FS ? 'gi' : 'g')
+    out = out.replace(re, (match) => (/(?:^|[\\/])\.\.(?:$|[\\/])/.test(match) ? match : '__AA_BOT_WS__'))
+  }
+  return out
+}
+
 /** Inspect a shell command string for direct references to sensitive host credential/config/system paths. */
 export function checkBotCommandSensitivePaths(
   commandText: string,
@@ -560,14 +594,8 @@ export function checkBotCommandSensitivePaths(
 ): BotSensitivePathResult {
   const clean = commandText.trim()
   if (!clean) return { ok: true }
-  if (
-    BOT_COMMAND_SENSITIVE_HOME_RE.test(clean)
-    || BOT_COMMAND_SENSITIVE_SUBPATH_RE.test(clean)
-    || BOT_COMMAND_SENSITIVE_SYS_RE.test(clean)
-  ) {
-    return { ok: false, reason: 'command references a sensitive host credential, config, or system path' }
-  }
-  // Tokenize simple path-like arguments (including quoted paths) and verify each via `checkBotSensitiveHostPath`.
+  // Tokenize simple path-like arguments (including quoted paths) first and verify each via `checkBotSensitiveHostPath`
+  // (catches `..` traversals and symlink escapes even when rooted inside `botWorkspaceDir`).
   const tokens = clean.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? []
   for (const rawTok of tokens) {
     const tok = rawTok.replace(/^["']|["']$/g, '').replace(/^[A-Za-z_][A-Za-z0-9_]*=/, '')
@@ -584,6 +612,14 @@ export function checkBotCommandSensitivePaths(
       if (!chk.ok) return chk
     }
   }
+  const regexSubject = maskSafeBotWorkspaceRefs(clean, opts.botWorkspaceDir)
+  if (
+    BOT_COMMAND_SENSITIVE_HOME_RE.test(regexSubject)
+    || BOT_COMMAND_SENSITIVE_SUBPATH_RE.test(regexSubject)
+    || BOT_COMMAND_SENSITIVE_SYS_RE.test(regexSubject)
+  ) {
+    return { ok: false, reason: 'command references a sensitive host credential, config, or system path' }
+  }
   return { ok: true }
 }
 
@@ -591,12 +627,94 @@ export interface BotToolPolicyOptions extends BotSensitivePathCheckOptions {
   readonly allowedMcpServerNames: readonly string[]
   readonly botHomeDir?: string | undefined
   readonly engine?: 'claude' | 'codex' | 'antigravity' | undefined
+  readonly permissionMode?: 'read' | 'write' | 'full' | undefined
+  /** Exact engine-native permission mode id (e.g. Antigravity 'turbo'/'auto'/'accept-edits'/'default'/'plan', Claude 'bypassPermissions'/'acceptEdits'/'default'/'plan', Codex 'danger-full-access'/'workspace-write'/'read-only'). */
+  readonly permissionModeId?: string | undefined
+  readonly acpToolKind?: string | undefined
 }
+
+export type BotToolPermissionAction = 'allow' | 'ask' | 'deny'
 
 export interface BotToolPermissionDecision {
   readonly allowed: boolean
-  readonly category: 'authorized_mcp' | 'unauthorized_mcp' | 'native_tool' | 'sensitive_path_blocked'
+  readonly action: BotToolPermissionAction
+  readonly category: 'authorized_mcp' | 'unauthorized_mcp' | 'native_tool' | 'sensitive_path_blocked' | 'permission_mode_blocked'
   readonly reason?: string | undefined
+}
+
+const BOT_READ_ONLY_NATIVE_TOOLS = new Set([
+  'read',
+  'read_file',
+  'view_file',
+  'view_file_outline',
+  'view_code_item',
+  'glob',
+  'grep',
+  'grep_search',
+  'find_by_name',
+  'list_dir',
+  'ls',
+  'websearch',
+  'webfetch',
+  'search_web',
+  'web_search',
+  'read_url_content',
+  'fetch',
+  'todoread',
+  'todo_read',
+  'toolsearch',
+  'taskget',
+  'tasklist',
+  'taskoutput',
+  'command_status',
+  'list_resources',
+  'read_resource',
+  'listmcpresourcestool',
+  'readmcpresourcetool',
+])
+
+const BOT_FILE_WRITE_NATIVE_TOOLS = new Set([
+  'write',
+  'edit',
+  'multiedit',
+  'notebookedit',
+  'write_file',
+  'write_to_file',
+  'edit_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'apply_patch',
+])
+
+function isBotPathWithinWorkspace(rawPath: string, opts: BotSensitivePathCheckOptions): boolean {
+  const trimmed = rawPath.trim()
+  if (!trimmed || trimmed.includes('\0') || /[\r\n]/.test(trimmed)) return false
+  const allowedRoots = expandPathVariants(
+    [opts.cwd, opts.botWorkspaceDir].filter((v): v is string => typeof v === 'string' && v.trim() !== ''),
+  )
+  if (allowedRoots.length === 0) return false
+  const baseCwd = opts.cwd?.trim() || opts.botWorkspaceDir?.trim() || process.cwd()
+  const hostHome = opts.hostHomeDir?.trim() || homedir()
+  const targets: string[] = []
+  const tildeMatch = /^~(?:[\\/](.*))?$/.exec(trimmed)
+  const envHomeMatch = /^\$(?:HOME|\{HOME\})(?:[\\/](.*))?$/.exec(trimmed)
+  if (tildeMatch || envHomeMatch) {
+    const rest = (tildeMatch?.[1] ?? envHomeMatch?.[1] ?? '').trim()
+    targets.push(rest ? join(hostHome, rest) : hostHome)
+  } else if (isAbsolute(trimmed)) {
+    targets.push(trimmed)
+  } else {
+    targets.push(resolve(baseCwd, trimmed))
+  }
+  for (const t of targets) {
+    const lexical = normalize(resolve(t))
+    let canonical = lexical
+    try { canonical = canonicalizeBotPath(lexical) } catch { /* ignore */ }
+    if (!allowedRoots.some((r) => pathWithin(lexical, r)) || !allowedRoots.some((r) => pathWithin(canonical, r))) {
+      return false
+    }
+  }
+  return true
 }
 
 function isMcpPrefixedOrDispatcherTool(toolName: string): boolean {
@@ -640,29 +758,31 @@ export function evaluateBotToolPermission(
 ): BotToolPermissionDecision {
   const clean = toolName.trim()
   if (!clean) {
-    return { allowed: false, category: 'unauthorized_mcp', reason: 'empty tool name' }
+    return { allowed: false, action: 'deny', category: 'unauthorized_mcp', reason: 'empty tool name' }
   }
 
   // 1. Strict MCP server allowlist
   if (isMcpPrefixedOrDispatcherTool(clean)) {
     const allowedMcp = isAllowedAcpBotMcpTool(clean, opts.allowedMcpServerNames, rawInput)
     if (allowedMcp) {
-      return { allowed: true, category: 'authorized_mcp' }
+      return { allowed: true, action: 'allow', category: 'authorized_mcp' }
     }
     return {
       allowed: false,
+      action: 'deny',
       category: 'unauthorized_mcp',
       reason: `Bot sandbox blocked unauthorized MCP tool "${clean}". Only authorized servers (${opts.allowedMcpServerNames.join(', ')}) are permitted.`,
     }
   }
 
-  // 2. Native executor tool: allow on non-sensitive paths; block sensitive host paths/commands.
+  // 2. Native executor tool: block sensitive host paths/commands in ALL permission modes.
   const { paths, commands } = extractBotToolInspectableInputs(clean, rawInput)
   for (const p of paths) {
     const res = checkBotSensitiveHostPath(p, opts)
     if (!res.ok) {
       return {
         allowed: false,
+        action: 'deny',
         category: 'sensitive_path_blocked',
         reason: `Bot security boundary blocked native tool "${clean}": ${res.reason ?? 'sensitive host path'}.`,
       }
@@ -673,13 +793,98 @@ export function evaluateBotToolPermission(
     if (!res.ok) {
       return {
         allowed: false,
+        action: 'deny',
         category: 'sensitive_path_blocked',
         reason: `Bot security boundary blocked native command "${clean}": ${res.reason ?? 'sensitive host path'}.`,
       }
     }
   }
 
-  return { allowed: true, category: 'native_tool' }
+  // 3. Configured Bot permission mode: honor exact engine-native modeId first, then coarse tier ('full' default | 'write' | 'read').
+  const modeId = opts.permissionModeId?.trim() || undefined
+  const mode = opts.permissionMode ?? 'full'
+  const isFullNative = modeId === 'turbo'
+    || modeId === 'bypassPermissions'
+    || modeId === 'bypass'
+    || modeId === 'danger-full-access'
+    || modeId === 'yolo'
+    || modeId === 'fullAccess'
+    || modeId === 'full_access'
+    || modeId === 'auto-high'
+    || modeId === 'session'
+    || (!modeId && mode === 'full')
+  if (isFullNative) {
+    return { allowed: true, action: 'allow', category: 'native_tool' }
+  }
+
+  const lower = clean.toLowerCase()
+  const isReadOnly =
+    BOT_READ_ONLY_NATIVE_TOOLS.has(lower)
+    || opts.acpToolKind === 'read'
+    || opts.acpToolKind === 'search'
+    || opts.acpToolKind === 'think'
+  if (isReadOnly) {
+    return { allowed: true, action: 'allow', category: 'native_tool' }
+  }
+
+  const isReadOnlyMode = modeId === 'read-only'
+    || modeId === 'readonly'
+    || modeId === 'plan'
+    || modeId === 'ask'
+    || (!modeId && mode === 'read')
+  if (isReadOnlyMode) {
+    return {
+      allowed: false,
+      action: 'deny',
+      category: 'permission_mode_blocked',
+      reason: `Bot is in read-only permission mode${modeId ? ` (${modeId})` : ''}; mutating or shell tool "${clean}" is blocked.`,
+    }
+  }
+
+  // Interactive ask-before-everything native modes ('default' / 'normal' / 'approve'): ask user for edits AND commands.
+  if (modeId === 'default' || modeId === 'normal' || modeId === 'approve') {
+    return {
+      allowed: false,
+      action: 'ask',
+      category: 'native_tool',
+      reason: `Bot native mode "${modeId}" requires user approval before executing "${clean}".`,
+    }
+  }
+
+  // Antigravity/ACP native 'auto' / 'smart' modes: the wire engine already handles edits & safe commands natively
+  // and only escalates irreversible/risky actions via session/request_permission — preserve that native prompt!
+  if (
+    opts.engine === 'antigravity'
+    && (modeId === 'auto' || modeId === 'smart' || modeId === 'smart_approve' || modeId === 'auto-medium')
+  ) {
+    return {
+      allowed: false,
+      action: 'ask',
+      category: 'native_tool',
+      reason: `Antigravity native "${modeId}" mode requested user approval for "${clean}".`,
+    }
+  }
+
+  // Edit-auto / workspace-write / Claude auto|dontAsk: auto-approve pure file writes strictly inside workspace/cwd;
+  // shell commands or out-of-workspace writes either deny ('dontAsk') or prompt ('acceptEdits' / 'accept-edits' / 'workspace-write').
+  const isFileWrite = BOT_FILE_WRITE_NATIVE_TOOLS.has(lower) || opts.acpToolKind === 'edit'
+  if (isFileWrite && commands.length === 0 && paths.length > 0 && paths.every((p) => isBotPathWithinWorkspace(p, opts))) {
+    return { allowed: true, action: 'allow', category: 'native_tool' }
+  }
+  if (modeId === 'dontAsk') {
+    return {
+      allowed: false,
+      action: 'deny',
+      category: 'permission_mode_blocked',
+      reason: `Bot is in Claude "dontAsk" mode; unapproved tool "${clean}" is denied without prompting.`,
+    }
+  }
+  return {
+    allowed: false,
+    action: 'ask',
+    category: 'native_tool',
+    reason: `Tool "${clean}" exceeds workspace-write mode and requires user approval.`,
+  }
 }
 
 export interface LiveMcpProbeResult {
@@ -770,10 +975,113 @@ export function resolveBotWorkingDir(
     } catch {
       continue
     }
-    if (!checkBotSensitiveHostPath(clean, { hostHomeDir: botRuntime.hostHomeDir }).ok) continue
+    if (!checkBotSensitiveHostPath(clean, { hostHomeDir: botRuntime.hostHomeDir, botWorkspaceDir: botRuntime.workspaceDir }).ok) continue
     return clean
   }
   return botRuntime.workspaceDir
+}
+
+const CLAUDE_HOST_SETTINGS_AUTH_ENV_KEYS = [
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_MODEL',
+  'ANTHROPIC_DEFAULT_OPUS_MODEL',
+  'ANTHROPIC_DEFAULT_SONNET_MODEL',
+  'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+  'ANTHROPIC_DEFAULT_OPUS_MODEL_NAME',
+  'ANTHROPIC_DEFAULT_SONNET_MODEL_NAME',
+  'ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME',
+  'ANTHROPIC_CUSTOM_MODEL_OPTION',
+  'ANTHROPIC_CUSTOM_MODEL_OPTION_NAME',
+  'ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION',
+  'CLAUDE_CODE_USE_BEDROCK',
+  'CLAUDE_CODE_USE_VERTEX',
+  'CLAUDE_CODE_USE_FOUNDRY',
+] as const
+
+/**
+ * Extract ONLY provider-auth & gateway-routing env keys from a host's `~/.claude/settings.json` `env` block
+ * (never hooks, plugins, CLAUDE.md, permissions, or personal MCP servers). Used as a fallback when Claude Code
+ * on this host authenticates via a gateway/custom provider configured in `settings.json` rather than `.credentials.json`
+ * or macOS Keychain, because isolated Bot mode passes `--setting-sources ""`.
+ */
+function extractClaudeHostSettingsAuthEnv(hostHome: string): Record<string, string> | undefined {
+  const settingsPath = join(hostHome, '.claude', 'settings.json')
+  if (!existsSync(settingsPath)) return undefined
+  try {
+    const parsed = JSON.parse(readFileSync(settingsPath, 'utf8')) as { env?: unknown }
+    if (!parsed || typeof parsed !== 'object' || !parsed.env || typeof parsed.env !== 'object' || Array.isArray(parsed.env)) {
+      return undefined
+    }
+    const rawEnv = parsed.env as Record<string, unknown>
+    const hasAuthCred = (
+      (typeof rawEnv['ANTHROPIC_AUTH_TOKEN'] === 'string' && rawEnv['ANTHROPIC_AUTH_TOKEN'].trim().length > 0)
+      || (typeof rawEnv['ANTHROPIC_API_KEY'] === 'string' && rawEnv['ANTHROPIC_API_KEY'].trim().length > 0)
+    )
+    if (!hasAuthCred) return undefined
+    const out: Record<string, string> = {}
+    for (const key of CLAUDE_HOST_SETTINGS_AUTH_ENV_KEYS) {
+      const val = rawEnv[key]
+      if (typeof val === 'string' && val.trim().length > 0 && !val.includes('\0')) {
+        out[key] = val
+      }
+    }
+    return Object.keys(out).length > 0 ? out : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * On headless Linux servers (no D-Bus / OS keychain), Antigravity (`agy acp --app-data-dir <dir>`) stores
+ * and reads its OAuth token file strictly inside `<HOME>/.gemini/<appDataDir>/antigravity-oauth-token`.
+ * Stage ONLY `antigravity-oauth-token` (never personal settings, rules, skills, conversations, or MCPs)
+ * into `<hostHome>/.gemini/<acpAppDataDir>/antigravity-oauth-token` when a host file token exists.
+ */
+function stageAntigravityHostOAuthToken(hostHome: string, acpAppDataDir: string): boolean {
+  const sources = [
+    join(hostHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+    join(hostHome, '.gemini', 'antigravity', 'antigravity-oauth-token'),
+  ]
+  let srcPath: string | undefined
+  let srcStat: ReturnType<typeof statSync> | undefined
+  for (const cand of sources) {
+    try {
+      if (!existsSync(cand)) continue
+      const st = statSync(cand)
+      if (st.isFile() && st.size > 2) {
+        srcPath = cand
+        srcStat = st
+        break
+      }
+    } catch { /* ignore */ }
+  }
+  if (!srcPath || !srcStat) return false
+
+  try {
+    const targetDir = join(hostHome, '.gemini', acpAppDataDir)
+    const targetPath = join(targetDir, 'antigravity-oauth-token')
+    mkdirSync(targetDir, { recursive: true, mode: 0o700 })
+    let shouldCopy = true
+    if (existsSync(targetPath)) {
+      try {
+        const dstStat = statSync(targetPath)
+        // Keep an existing non-empty bot token if it is at least as fresh as the host token (preserves refreshed tokens),
+        // and refresh from host whenever the host re-logged in (`srcStat.mtimeMs > dstStat.mtimeMs`) or target is empty.
+        if (dstStat.isFile() && dstStat.size > 2 && dstStat.mtimeMs >= srcStat.mtimeMs) {
+          shouldCopy = false
+        }
+      } catch { /* overwrite unreadable target */ }
+    }
+    if (shouldCopy) {
+      copyFileSync(srcPath, targetPath)
+      try { chmodSync(targetPath, 0o600) } catch { /* ignore on platforms without POSIX chmod */ }
+    }
+    return true
+  } catch {
+    return false
+  }
 }
 
 /** Materialize the per-Bot isolated config directory, MCP config, and scrubbed environment on disk (`0o700`/`0o600`). */
@@ -841,10 +1149,20 @@ export function materializeBotExecutorSandbox(opts: {
           isolatedEnv['HOME'] = hostHome
         }
       } else {
-        // macOS Keychain / default OAuth store: omit CLAUDE_CONFIG_DIR and use host HOME solely for OAuth lookup.
-        // `--setting-sources ""` and `--strict-mcp-config` still isolate all personal settings, CLAUDE.md, hooks,
-        // plugins, and personal MCPs while preserving executor native tools under `can_use_tool` sensitive-path guards.
-        isolatedEnv['HOME'] = hostHome
+        const hostSettingsAuthEnv = extractClaudeHostSettingsAuthEnv(hostHome)
+        if (hostSettingsAuthEnv) {
+          // Host Claude Code authenticates via a gateway / custom provider env block in `~/.claude/settings.json`.
+          // Since `--setting-sources ""` disables loading `~/.claude/settings.json` (keeping hooks, plugins,
+          // CLAUDE.md, permissions, and personal MCPs 100% isolated), carry over ONLY the whitelisted auth/routing
+          // env keys into our fully isolated sandbox (`HOME = homeDir`, `CLAUDE_CONFIG_DIR = configDir`).
+          isolatedEnv['CLAUDE_CONFIG_DIR'] = configDir
+          Object.assign(isolatedEnv, hostSettingsAuthEnv)
+        } else {
+          // macOS Keychain / default OAuth store: omit CLAUDE_CONFIG_DIR and use host HOME solely for OAuth lookup.
+          // `--setting-sources ""` and `--strict-mcp-config` still isolate all personal settings, CLAUDE.md, hooks,
+          // plugins, and personal MCPs while preserving executor native tools under `can_use_tool` sensitive-path guards.
+          isolatedEnv['HOME'] = hostHome
+        }
       }
     }
 
@@ -888,6 +1206,7 @@ export function materializeBotExecutorSandbox(opts: {
       isolatedEnv['GEMINI_API_KEY'] = geminiKey
     } else {
       isolatedEnv['HOME'] = hostHome
+      stageAntigravityHostOAuthToken(hostHome, acpAppDataDir)
     }
     const servers: Record<string, { type: 'http'; url: string; headers: Record<string, string> }> = {
       anywhere: {
@@ -959,9 +1278,22 @@ export function materializeBotExecutorSandbox(opts: {
       }
     }
 
+    const botPermissionMode: 'read' | 'write' | 'full' = runtime.permissionMode ?? 'full'
+    const rawCodexModeId = runtime.permissionModeId?.trim()
+    const codexSandboxMode = rawCodexModeId === 'read-only' || rawCodexModeId === 'plan'
+      ? 'read-only'
+      : rawCodexModeId === 'workspace-write' || rawCodexModeId === 'default'
+        ? 'workspace-write'
+        : rawCodexModeId === 'danger-full-access'
+          ? 'danger-full-access'
+          : botPermissionMode === 'read'
+            ? 'read-only'
+            : botPermissionMode === 'write'
+              ? 'workspace-write'
+              : 'danger-full-access'
     const tomlLines: string[] = [
       '# Isolated AnywhereAI Bot Codex runtime configuration (auto-generated).',
-      'sandbox_mode = "danger-full-access"',
+      `sandbox_mode = ${tomlString(codexSandboxMode)}`,
       'approval_policy = "on-request"',
       'web_search = "live"',
     ]
@@ -1021,6 +1353,8 @@ export function materializeBotExecutorSandbox(opts: {
     expectedMemoryTools: [...runtime.expectedMemoryTools],
     isolated: true,
     strictMcp: true,
+    permissionMode: runtime.permissionMode ?? 'full',
+    ...(runtime.permissionModeId ? { permissionModeId: runtime.permissionModeId } : {}),
     ...(runtime.systemContract ? { systemContract: runtime.systemContract } : {}),
     ...(auth ? { providerAuth: { ...auth } } : {}),
     rootDir,

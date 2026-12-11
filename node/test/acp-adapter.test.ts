@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { countDiffLines, SessionEventDraftSchema, type SessionEventDraft } from '@anywhereai/protocol'
 import { createAcpAdapter, detectAntigravityErrorText } from '../src/adapters/acp.ts'
+import { getAcpAgentSpec } from '../src/adapters/acp-dialects.ts'
 const FAKE = fileURLToPath(new URL('./fake/fake-acp.mjs', import.meta.url))
 const waitFor = async (pred: () => boolean, ms = 5000) => { const t = Date.now(); while (!pred()) { if (Date.now() - t > ms) throw new Error('timeout'); await new Promise((r) => setTimeout(r, 15)) } }
 
@@ -422,7 +423,9 @@ rl.on('line', async (line) => {
 })
 `)
   chmodSync(script, 0o755)
-  const a = createAcpAdapter({ command: script, args: [] }, { directSpawn: true, dialectId: 'antigravity' })
+  const agySpec = getAcpAgentSpec('antigravity')
+  assert.ok(agySpec?.dialect, 'antigravity ACP spec must expose dialect permissionModes')
+  const a = createAcpAdapter({ command: script, args: [] }, { directSpawn: true, dialectId: 'antigravity', dialect: agySpec.dialect })
   const fakeBotRuntime = {
     botId: 'bot_test_agy',
     botKind: 'project' as const,
@@ -435,6 +438,7 @@ rl.on('line', async (line) => {
     expectedMemoryTools: ['doc_list', 'doc_read'],
     isolated: true as const,
     strictMcp: true as const,
+    permissionMode: 'full' as const,
     rootDir: d,
     homeDir: d,
     configDir: d,
@@ -521,6 +525,211 @@ rl.on('line', async (line) => {
     await s.close()
   } finally {
     offBotCaps?.()
+    await a.dispose()
+    rmSync(d, { recursive: true, force: true })
+  }
+})
+
+test('acp adapter: Antigravity isolated bot honors full (turbo/auto), write (accept-edits + ask on shell), and read (default + deny edits/shell with read-only recovery)', async () => {
+  const d = mkdtempSync(join(tmpdir(), 'aa-acp-bot-tiers-'))
+  const projectDir = join(d, 'proj')
+  mkdirSync(projectDir, { recursive: true })
+  const log = join(d, 'rpc.jsonl')
+  const script = join(d, 'fake-agy-tiers.mjs')
+  writeFileSync(script, `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const write = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
+const notify = (sid, u) => write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: u } })
+const pending = new Map()
+let reqSeq = 500
+const askPerm = (sid, toolCall) => {
+  const id = ++reqSeq
+  write({
+    jsonrpc: '2.0',
+    id,
+    method: 'session/request_permission',
+    params: {
+      sessionId: sid,
+      toolCall,
+      options: [
+        { optionId: 'allow', kind: 'allow_once', name: 'Allow' },
+        { optionId: 'deny', kind: 'reject_once', name: 'Deny' },
+      ],
+    },
+  })
+  return new Promise((r) => pending.set(id, r))
+}
+const rl = createInterface({ input: process.stdin })
+rl.on('line', async (line) => {
+  if (!line.trim()) return
+  const msg = JSON.parse(line)
+  if (msg.id !== undefined && !msg.method && pending.has(msg.id)) {
+    const fn = pending.get(msg.id); pending.delete(msg.id); fn(msg.result); return
+  }
+  appendFileSync(${JSON.stringify(log)}, JSON.stringify({ method: msg.method, params: msg.params }) + '\\n')
+  if (msg.method === 'initialize') {
+    write({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } })
+    return
+  }
+  if (msg.method === 'session/new') {
+    write({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        sessionId: 'agy-tier-s-' + msg.id,
+        modes: {
+          currentModeId: 'default',
+          availableModes: [
+            { id: 'default', name: 'Default' },
+            { id: 'accept-edits', name: 'Accept Edits' },
+            { id: 'auto', name: 'Auto' },
+          ],
+        },
+      },
+    })
+    return
+  }
+  if (msg.method === 'session/set_mode') {
+    write({ jsonrpc: '2.0', id: msg.id, result: {} })
+    return
+  }
+  if (msg.method === 'session/prompt') {
+    const sid = msg.params.sessionId
+    const promptText = msg.params?.prompt?.[0]?.text ?? ''
+    if (promptText.startsWith('[System sandbox notice]')) {
+      notify(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'RECOVERY:' + promptText } })
+      write({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+      return
+    }
+    if (promptText === 'ask-question') {
+      const qCall = { sessionUpdate: 'tool_call', toolCallId: 'interaction_ask_1', name: 'interaction_ask', title: 'Confirm plan?', kind: 'other', status: 'in_progress' }
+      notify(sid, qCall)
+      const qPerm = await askPerm(sid, qCall)
+      notify(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Q_ANSWER:' + String(qPerm?.outcome?.optionId ?? 'none') } })
+      write({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+      return
+    }
+    if (promptText === 'run-write-and-shell') {
+      const editCall = { sessionUpdate: 'tool_call', toolCallId: 'tc-edit', name: 'write_to_file', title: 'Write note', kind: 'edit', status: 'in_progress', rawInput: { TargetFile: ${JSON.stringify(join(projectDir, 'ok.txt'))} } }
+      notify(sid, editCall)
+      const editPerm = await askPerm(sid, editCall)
+      notify(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'tc-edit', status: editPerm?.outcome?.optionId === 'allow' ? 'completed' : 'failed' })
+
+      const cmdCall = { sessionUpdate: 'tool_call', toolCallId: 'tc-cmd', name: 'run_command', title: 'echo hi', kind: 'execute', status: 'in_progress', rawInput: { CommandLine: 'echo hi' } }
+      notify(sid, cmdCall)
+      const cmdPerm = await askPerm(sid, cmdCall)
+      notify(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'tc-cmd', status: cmdPerm?.outcome?.optionId === 'allow' ? 'completed' : 'failed' })
+      if (cmdPerm?.outcome?.optionId === 'allow') {
+        notify(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'CMD_ALLOWED' } })
+      }
+      write({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+      return
+    }
+    write({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+  }
+})
+`)
+  chmodSync(script, 0o755)
+  const agySpec = getAcpAgentSpec('antigravity')
+  assert.ok(agySpec?.dialect, 'antigravity ACP spec must expose dialect permissionModes')
+  const a = createAcpAdapter({ command: script, args: [] }, { directSpawn: true, dialectId: 'antigravity', dialect: agySpec.dialect })
+  const makeRt = (permissionMode: 'full' | 'write' | 'read', permissionModeId?: string) => ({
+    botId: `bot_agy_${permissionMode}_${permissionModeId ?? 'tier'}`,
+    botKind: 'chief' as const,
+    executorEngine: 'antigravity' as const,
+    botToken: 'tok_bot_tier',
+    mcpUrl: 'http://127.0.0.1:4310/api/v1/mcp',
+    memoryMcpUrl: 'http://127.0.0.1:4310/api/v1/bots/chief/mcp',
+    externalMcpServers: [],
+    expectedTools: ['session_list'],
+    expectedMemoryTools: ['doc_list'],
+    isolated: true as const,
+    strictMcp: true as const,
+    permissionMode,
+    ...(permissionModeId ? { permissionModeId } : {}),
+    rootDir: d,
+    homeDir: d,
+    configDir: d,
+    workspaceDir: projectDir,
+    workingDir: projectDir,
+    mcpConfigPath: join(d, 'mcp.json'),
+    isolatedEnv: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', HOME: d },
+    allowedMcpServerNames: ['anywhere', 'anywhere-memory'],
+    acpAppDataDir: `aa-bot-tier-${permissionMode}`,
+    acpAuthMode: 'host_oauth' as const,
+  })
+  try {
+    // 0. 'turbo' (full): wire mode 'auto'; write_to_file & run_command auto-approved, while interactive questions still reach the user!
+    const sFull = await a.open({ sessionId: 'acp-tier-full', cwd: projectDir, botRuntime: makeRt('full', 'turbo') })
+    const evsF: SessionEventDraft[] = []
+    sFull.onEvent((e) => evsF.push(e))
+    await sFull.prompt('00000000-0000-4000-8000-0000000000f1', 'run-write-and-shell')
+    await waitFor(() => evsF.some((e) => e.kind === 'turn_ended'), 4_000)
+    assert.equal(evsF.some((e) => e.kind === 'app_request'), false, 'turbo mode must auto-approve non-sensitive edits & commands without approval cards')
+    assert.ok(evsF.some((e) => e.kind === 'text_delta' && (e as any).text.includes('CMD_ALLOWED')))
+    const pQ = sFull.prompt('00000000-0000-4000-8000-0000000000q1', 'ask-question')
+    await waitFor(() => evsF.some((e) => e.kind === 'app_request' && (e as any).requestKind === 'question'), 4_000)
+    const qReq = evsF.find((e) => e.kind === 'app_request' && (e as any).requestKind === 'question') as any
+    await sFull.answer(qReq.requestId, { decision: 'allow_once' })
+    await pQ
+    await waitFor(() => evsF.filter((e) => e.kind === 'turn_ended').length >= 2, 4_000)
+    assert.ok(evsF.some((e) => e.kind === 'text_delta' && (e as any).text.includes('Q_ANSWER:allow')), 'Antigravity interactive questions must reach user even in turbo mode')
+    await sFull.close()
+
+    // 1. 'accept-edits': wire mode 'accept-edits'; in-workspace write auto-approved, shell asks via app_request
+    const sWrite = await a.open({ sessionId: 'acp-tier-write', cwd: projectDir, botRuntime: makeRt('write', 'accept-edits') })
+    const evsW: SessionEventDraft[] = []
+    sWrite.onEvent((e) => evsW.push(e))
+    const pW = sWrite.prompt('00000000-0000-4000-8000-0000000000w1', 'run-write-and-shell')
+    await waitFor(() => evsW.some((e) => e.kind === 'app_request' && (e as any).requestKind === 'approval'), 4_000)
+    const editEndW = evsW.find((e) => e.kind === 'tool_call_ended' && (e as any).callId === 'tc-edit') as any
+    assert.equal(editEndW?.result, 'ok', 'accept-edits mode auto-approves in-workspace write_to_file')
+    const reqW = evsW.find((e) => e.kind === 'app_request' && (e as any).requestKind === 'approval') as any
+    await sWrite.answer(reqW.requestId, { decision: 'allow_once' })
+    await pW
+    await waitFor(() => evsW.some((e) => e.kind === 'turn_ended'), 4_000)
+    assert.ok(evsW.some((e) => e.kind === 'text_delta' && (e as any).text.includes('CMD_ALLOWED')))
+    await sWrite.close()
+
+    // 2. 'default': wire mode 'default'; BOTH edit AND shell ask via app_request
+    const sDefault = await a.open({ sessionId: 'acp-tier-default', cwd: projectDir, botRuntime: makeRt('write', 'default') })
+    const evsD: SessionEventDraft[] = []
+    sDefault.onEvent((e) => evsD.push(e))
+    const pD = sDefault.prompt('00000000-0000-4000-8000-0000000000d1', 'run-write-and-shell')
+    await waitFor(() => evsD.filter((e) => e.kind === 'app_request' && (e as any).requestKind === 'approval').length >= 1, 4_000)
+    const firstReqD = evsD.find((e) => e.kind === 'app_request' && (e as any).requestKind === 'approval') as any
+    assert.equal(firstReqD.callId, 'tc-edit', 'Antigravity native default mode must ask before file edits too')
+    await sDefault.answer(firstReqD.requestId, { decision: 'allow_once' })
+    await waitFor(() => evsD.filter((e) => e.kind === 'app_request' && (e as any).requestKind === 'approval').length >= 2, 4_000)
+    const secondReqD = evsD.filter((e) => e.kind === 'app_request' && (e as any).requestKind === 'approval')[1] as any
+    assert.equal(secondReqD.callId, 'tc-cmd')
+    await sDefault.answer(secondReqD.requestId, { decision: 'allow_once' })
+    await pD
+    await waitFor(() => evsD.some((e) => e.kind === 'turn_ended'), 4_000)
+    await sDefault.close()
+
+    // 3. 'plan' (read): wire mode 'plan'; edit & shell hard-denied, recovery prompt mentions read-only mode
+    const sRead = await a.open({ sessionId: 'acp-tier-read', cwd: projectDir, botRuntime: makeRt('read', 'plan') })
+    const evsR: SessionEventDraft[] = []
+    sRead.onEvent((e) => evsR.push(e))
+    await sRead.prompt('00000000-0000-4000-8000-0000000000r1', 'run-write-and-shell')
+    await waitFor(() => evsR.some((e) => e.kind === 'turn_ended'), 4_000)
+    assert.equal(evsR.some((e) => e.kind === 'app_request'), false, 'plan mode must hard-deny without approval cards')
+    const editEndR = evsR.find((e) => e.kind === 'tool_call_ended' && (e as any).callId === 'tc-edit') as any
+    const cmdEndR = evsR.find((e) => e.kind === 'tool_call_ended' && (e as any).callId === 'tc-cmd') as any
+    assert.equal(editEndR?.result, 'failed')
+    assert.equal(cmdEndR?.result, 'failed')
+    assert.ok(
+      evsR.some((e) => e.kind === 'text_delta' && String((e as any).text).includes('read-only permission mode')),
+      'read-only denial recovery prompt must explain read-only mode instead of sensitive host paths',
+    )
+    await sRead.close()
+
+    const rpcs = readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    const setModes = rpcs.filter((r: any) => r.method === 'session/set_mode').map((r: any) => r.params?.modeId)
+    assert.deepEqual(setModes, ['auto', 'accept-edits', 'default', 'plan'])
+  } finally {
     await a.dispose()
     rmSync(d, { recursive: true, force: true })
   }
