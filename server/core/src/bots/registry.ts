@@ -28,6 +28,7 @@ import {
   CHIEF_TOOL_NAMES,
   CUSTOM_BOT_DEFAULT_TOOL_NAMES,
   DEFAULT_BOT_EXECUTION_MODE,
+  DEFAULT_BOT_PERMISSION_MODE,
   ENABLED_ACP_BOT_EXECUTORS,
   EXTERNAL_BOT_ALLOWED_ROLES,
   PROJECT_BOT_TOOLS,
@@ -36,6 +37,8 @@ import {
   isBuiltinReporterBotName,
   isEnabledAcpBotExecutor,
   isExternalBotRoleAllowed,
+  nativeModeForTier,
+  resolveTierForNativeMode,
   type AgentDecl,
   type BotCircuitBreakerState,
   type BotExecutionMode,
@@ -44,6 +47,7 @@ import {
   type BotExecutorKind,
   type BotKind,
   type BotMemoryScope,
+  type BotPermissionMode,
   type BotPermissionProfile,
   type BotRegistryRecord,
   type BotRuntimeHealthStatus,
@@ -143,6 +147,8 @@ interface BotRow {
   primary_session_id: string | null
   model: string | null
   effort: string | null
+  permission_mode: BotPermissionMode | null
+  permission_mode_id: string | null
   declared_capabilities: Partial<ExecutorCapabilityDeclaration> | null
   capability_status: CapabilityParityStatus
   capability_report: CapabilityParityReport | null
@@ -175,6 +181,8 @@ export interface UpsertBotInput {
   primarySessionId?: string | null | undefined
   model?: string | null | undefined
   effort?: string | null | undefined
+  permissionMode?: BotPermissionMode | undefined
+  permissionModeId?: string | null | undefined
   declaredCapabilities?: Partial<ExecutorCapabilityDeclaration> | undefined
   legacyMirrorSource?: string | null | undefined
 }
@@ -186,6 +194,8 @@ export interface UpdateBotPatch {
   color?: string | null | undefined
   model?: string | null | undefined
   effort?: string | null | undefined
+  permissionMode?: BotPermissionMode | undefined
+  permissionModeId?: string | null | undefined
   reportsTo?: string | null | undefined
   status?: Exclude<BotStatus, 'deleted'> | undefined
 }
@@ -212,6 +222,8 @@ export interface HostBotExportItem {
   primarySessionId: string | null
   model: string | null
   effort: string | null
+  permissionMode: BotPermissionMode
+  permissionModeId: string | null
   permissionProfile: BotPermissionProfile
   capabilityStatus: CapabilityParityStatus
   version: number
@@ -225,7 +237,7 @@ export interface HostBotRegistryExport {
 
 const BOT_COLS = `id, kind, name, role, instructions, color, status, permission_profile, memory_path, profile_path, memory_scope,
   reports_to, project_id, execution_mode, executor_kind, executor_engine, host_device_id, host_agent_id, primary_session_id,
-  model, effort, declared_capabilities, capability_status, capability_report, runtime_health, circuit_breaker, executor_auth_meta,
+  model, effort, permission_mode, permission_mode_id, declared_capabilities, capability_status, capability_report, runtime_health, circuit_breaker, executor_auth_meta,
   legacy_mirror_source, legacy_mirror_at, version, created_at, updated_at, deleted_at`
 
 function maskSecretHint(secret: string): string {
@@ -265,6 +277,18 @@ export function defaultMemoryScopeForKind(kind: BotKind): BotMemoryScope {
     case 'custom':
     case 'external':
     default: return 'own_and_shared'
+  }
+}
+
+export function defaultPermissionModeForKind(kind: BotKind): BotPermissionMode {
+  switch (kind) {
+    case 'monitor': return 'read'
+    case 'reporter': return 'write'
+    case 'chief':
+    case 'project':
+    case 'custom':
+    case 'external':
+    default: return DEFAULT_BOT_PERMISSION_MODE
   }
 }
 
@@ -330,6 +354,14 @@ function rowToRecord(r: BotRow): BotRegistryRecord {
     primarySessionId: r.primary_session_id,
     model: r.model,
     effort: r.effort,
+    permissionMode: r.kind === 'monitor'
+      ? 'read'
+      : r.kind === 'reporter'
+        ? 'write'
+        : (r.permission_mode ?? defaultPermissionModeForKind(r.kind)),
+    permissionModeId: r.kind === 'monitor' || r.kind === 'reporter'
+      ? null
+      : (r.permission_mode_id ?? null),
     declaredCapabilities: r.declared_capabilities ?? {},
     capabilityStatus: r.capability_status,
     capabilityReport: r.capability_report,
@@ -515,9 +547,9 @@ export class BotRegistryService {
     const res = await this.db.query<BotRow>(
       `INSERT INTO bots(
          id, kind, name, role, status, permission_profile, memory_path, profile_path, memory_scope,
-         reports_to, execution_mode, executor_kind, declared_capabilities, capability_status, capability_report,
+         reports_to, execution_mode, executor_kind, permission_mode, declared_capabilities, capability_status, capability_report,
          version, created_at, updated_at
-       ) VALUES ($1,'chief',$2,'内置总管','active',$3::jsonb,$4,NULL,'chief_full',NULL,$5,'dsh-builtin',$6::jsonb,$7,$8::jsonb,1,$9,$9)
+       ) VALUES ($1,'chief',$2,'内置总管','active',$3::jsonb,$4,NULL,'chief_full',NULL,$5,'dsh-builtin','full',$6::jsonb,$7,$8::jsonb,1,$9,$9)
        ON CONFLICT (id) DO UPDATE SET updated_at = bots.updated_at
        RETURNING ${BOT_COLS}`,
       [
@@ -764,17 +796,36 @@ export class BotRegistryService {
     })
     const t = this.now()
     const status = input.status ?? (existing?.status === 'deleted' ? 'active' : existing?.status ?? 'active')
+    const permEngine = executorKind === 'dsh-builtin' ? 'dsh' : (executorEngine ?? 'dsh')
+    const rawUpsertModeId = input.permissionModeId === undefined
+      ? undefined
+      : (input.permissionModeId === null ? null : (input.permissionModeId.trim() || null))
+    const permissionMode: BotPermissionMode = input.kind === 'monitor'
+      ? 'read'
+      : input.kind === 'reporter'
+        ? 'write'
+        : (input.permissionMode
+          ?? (rawUpsertModeId ? resolveTierForNativeMode(permEngine, rawUpsertModeId) : undefined)
+          ?? existing?.permissionMode
+          ?? defaultPermissionModeForKind(input.kind))
+    const permissionModeId: string | null = input.kind === 'monitor' || input.kind === 'reporter'
+      ? null
+      : rawUpsertModeId !== undefined
+        ? rawUpsertModeId
+        : (input.permissionMode !== undefined
+          ? (nativeModeForTier(permEngine, permissionMode) ?? null)
+          : (existing?.permissionModeId ?? null))
 
     const res = await this.db.query<BotRow>(
       `INSERT INTO bots(
          id, kind, name, role, instructions, color, status, permission_profile, memory_path, profile_path, memory_scope,
          reports_to, project_id, execution_mode, executor_kind, executor_engine, host_device_id, host_agent_id, primary_session_id,
-         model, effort, declared_capabilities, capability_status, capability_report,
+         model, effort, permission_mode, permission_mode_id, declared_capabilities, capability_status, capability_report,
          legacy_mirror_source, legacy_mirror_at, version, created_at, updated_at, deleted_at
        ) VALUES (
          $1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,
          $12,$13,$14,$15,$16,$17,$18,$19,
-         $20,$21,$22::jsonb,$23,$24::jsonb,
+         $20,$21,$28,$29,$22::jsonb,$23,$24::jsonb,
          $25,$26,1,$27,$27,NULL
        )
        ON CONFLICT (id) DO UPDATE SET
@@ -814,6 +865,14 @@ export class BotRegistryService {
          primary_session_id = COALESCE(EXCLUDED.primary_session_id, bots.primary_session_id),
          model = COALESCE(EXCLUDED.model, bots.model),
          effort = COALESCE(EXCLUDED.effort, bots.effort),
+         permission_mode = CASE
+           WHEN EXCLUDED.legacy_mirror_source = 'node_hello' THEN bots.permission_mode
+           ELSE EXCLUDED.permission_mode
+         END,
+         permission_mode_id = CASE
+           WHEN EXCLUDED.legacy_mirror_source = 'node_hello' THEN bots.permission_mode_id
+           ELSE EXCLUDED.permission_mode_id
+         END,
          declared_capabilities = EXCLUDED.declared_capabilities,
          capability_status = CASE
            WHEN EXCLUDED.legacy_mirror_source = 'node_hello' AND bots.kind = 'project' AND EXCLUDED.kind = 'custom'
@@ -863,6 +922,8 @@ export class BotRegistryService {
         input.legacyMirrorSource ?? null,
         input.legacyMirrorSource ? t : null,
         t,
+        permissionMode,
+        permissionModeId,
       ],
     )
     const saved = rowToRecord(res.rows[0]!)
@@ -890,6 +951,9 @@ export class BotRegistryService {
     if (id === CHIEF_BOT_ID && patch.status === 'disabled') {
       throw new ProtocolError('E_CONFLICT', 'the built-in chief cannot be disabled')
     }
+    if ((patch.permissionMode !== undefined || patch.permissionModeId !== undefined) && (existing.kind === 'monitor' || existing.kind === 'reporter')) {
+      throw new ProtocolError('E_FORBIDDEN', 'built-in worker bot permission mode is locked', { botId: id, kind: existing.kind })
+    }
     let nextReportsTo = existing.reportsTo
     if (patch.reportsTo !== undefined && id !== CHIEF_BOT_ID) {
       const targetSup = patch.reportsTo === null || patch.reportsTo.trim() === '' ? CHIEF_BOT_ID : patch.reportsTo.trim()
@@ -913,6 +977,25 @@ export class BotRegistryService {
     }
 
     const nextName = patch.name !== undefined ? (patch.name.trim() || existing.name) : existing.name
+    const permEngine = existing.executorKind === 'dsh-builtin' ? 'dsh' : (existing.executorEngine ?? 'dsh')
+    const rawPatchModeId = patch.permissionModeId === undefined
+      ? undefined
+      : (patch.permissionModeId === null ? null : (patch.permissionModeId.trim() || null))
+    const nextPermissionMode: BotPermissionMode = existing.kind === 'monitor'
+      ? 'read'
+      : existing.kind === 'reporter'
+        ? 'write'
+        : (patch.permissionMode
+          ?? (rawPatchModeId ? resolveTierForNativeMode(permEngine, rawPatchModeId) : undefined)
+          ?? existing.permissionMode
+          ?? defaultPermissionModeForKind(existing.kind))
+    const nextPermissionModeId: string | null = existing.kind === 'monitor' || existing.kind === 'reporter'
+      ? null
+      : rawPatchModeId !== undefined
+        ? rawPatchModeId
+        : (patch.permissionMode !== undefined
+          ? (nativeModeForTier(permEngine, nextPermissionMode) ?? null)
+          : (existing.permissionModeId ?? null))
     const t = this.now()
     const res = await this.db.query<BotRow>(
       `UPDATE bots
@@ -922,6 +1005,8 @@ export class BotRegistryService {
               color = $5,
               model = $6,
               effort = $7,
+              permission_mode = $11,
+              permission_mode_id = $12,
               reports_to = $8,
               status = $9,
               legacy_mirror_source = 'server_api',
@@ -940,6 +1025,8 @@ export class BotRegistryService {
         nextReportsTo,
         patch.status ?? existing.status,
         t,
+        nextPermissionMode,
+        nextPermissionModeId,
       ],
     )
     const updated = rowToRecord(res.rows[0]!)
@@ -1235,6 +1322,8 @@ export class BotRegistryService {
         primarySessionId: b.primarySessionId ?? null,
         model: b.model ?? null,
         effort: b.effort ?? null,
+        permissionMode: b.permissionMode ?? defaultPermissionModeForKind(b.kind),
+        permissionModeId: b.permissionModeId ?? null,
         permissionProfile: b.permissionProfile,
         capabilityStatus: b.capabilityStatus,
         version: b.version,

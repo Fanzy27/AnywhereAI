@@ -10,6 +10,7 @@ import {
   BotExecutionModeSchema,
   BotExecutorKindSchema,
   BotKindSchema,
+  BotPermissionModeSchema,
   BotSwitchModeRequestSchema,
   ExecutorCapabilityDeclarationSchema,
   ExternalBotProviderSchema,
@@ -106,6 +107,8 @@ const BotRegistryCreateBody = z.object({
   hostAgentId: Id.nullable().optional(),
   model: z.string().max(200).optional(),
   effort: z.string().max(100).optional(),
+  permissionMode: BotPermissionModeSchema.optional(),
+  permissionModeId: z.string().min(1).max(80).nullable().optional(),
   declaredCapabilities: ExecutorCapabilityDeclarationSchema.partial().optional(),
   /** Issue an independent revocable bot token immediately (e.g. for external executors). */
   issueToken: z.boolean().optional(),
@@ -122,6 +125,8 @@ const BotRegistryPatchBody = z.object({
   color: z.string().max(40).nullable().optional(),
   model: z.string().max(200).nullable().optional(),
   effort: z.string().max(100).nullable().optional(),
+  permissionMode: BotPermissionModeSchema.optional(),
+  permissionModeId: z.string().min(1).max(80).nullable().optional(),
   reportsTo: Id.nullable().optional(),
   status: z.enum(['active', 'disabled']).optional(),
 }).strict()
@@ -386,6 +391,8 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
       hostAgentId: targetAgentId,
       model: b.model ?? null,
       effort: b.effort ?? null,
+      ...(b.permissionMode ? { permissionMode: b.permissionMode } : {}),
+      ...(b.permissionModeId !== undefined ? { permissionModeId: b.permissionModeId } : {}),
       declaredCapabilities: declared,
       legacyMirrorSource: 'server_api',
     })
@@ -405,12 +412,16 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
     if (!sessionId) {
       sessionId = newId('ses')
       const now = Date.now()
+      const initPerm = bot.executorKind === 'external-mcp' ? 'read' : (bot.permissionMode ?? 'full')
+      const initModeId = bot.executorKind === 'external-mcp' ? null : (bot.permissionModeId ?? null)
+      const initPlanMode = initModeId === 'plan'
+      const initWrites = initPerm !== 'read'
       await hub.db.query(
         `INSERT INTO sessions(
-           id, agent_id, device_id, title, title_source, state, started_by, writes, privacy, kind,
+           id, agent_id, device_id, title, title_source, state, started_by, writes, permission_mode, mode_id, plan_mode, privacy, kind,
            worker, created_at, last_at, last_read_at, bot_id, execution_mode, executor_kind
-         ) VALUES ($1,$2,$3,$4,'user','idle','you',false,'normal','normal',false,$5,$5,$5,$6,$7,$8)`,
-        [sessionId, bot.hostAgentId ?? bot.id, bot.hostDeviceId ?? null, bot.name, now, bot.id, bot.executionMode, bot.executorKind],
+         ) VALUES ($1,$2,$3,$4,'user','idle','you',$9,$10,$11,$12,'normal','normal',false,$5,$5,$5,$6,$7,$8)`,
+        [sessionId, bot.hostAgentId ?? bot.id, bot.hostDeviceId ?? null, bot.name, now, bot.id, bot.executionMode, bot.executorKind, initWrites, initPerm, initModeId, initPlanMode],
       )
       await registry.bindPrimarySession(bot.id, sessionId, bot.hostDeviceId ?? undefined, bot.hostAgentId ?? bot.id)
     }
@@ -573,6 +584,7 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
     const { agentId } = parse(AgentIdParam, req.params)
     const b = parse(BotExecutorAuthPutBody, req.body ?? {})
     const summary = await registry.setExecutorAuth(agentId, b)
+    hub.clearHydratedBotSessionsForBot(agentId)
     await hub.auth.audit(p, 'bot.executor_auth.update', 'bot', agentId, {
       engine: summary.engine,
       mode: summary.mode,
@@ -585,6 +597,7 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
     const p = await userAuth(req, 'write')
     const { agentId } = parse(AgentIdParam, req.params)
     await registry.clearExecutorAuth(agentId)
+    hub.clearHydratedBotSessionsForBot(agentId)
     await hub.auth.audit(p, 'bot.executor_auth.clear', 'bot', agentId, {})
     return { botId: agentId, executorAuth: { configured: false } }
   })

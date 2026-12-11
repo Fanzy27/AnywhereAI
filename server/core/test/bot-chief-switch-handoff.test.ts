@@ -6,7 +6,7 @@
  *  2. Fixed `buildPostRebindHandoffSnapshot` + durable one-time consumption (`handoff_acked_at`) surviving Core restart.
  *  3. Graceful outgoing handover (`gracefulHandoff: true`) capturing outgoing agent's handover memo + timeout fallback.
  *  4. Silent incoming takeover wake (`notifyNewExecutor: true`) enqueueing `executor_handoff` wake & delivering cleanly.
- *  5. Cold-start Chief switch auto-creating a durable primary session (`writes=true`, `permission_mode='write'`).
+ *  5. Cold-start Chief switch auto-creating a durable primary session (`writes=true`, `permission_mode='full'`).
  *  6. SSH Relay device hard rejection (`422 E_CAPABILITY_UNSUPPORTED`, `ssh_relay_unsupported`).
  *  7. DB-backed isolated executor token revocation surviving empty in-memory cache (Core restart).
  *  8. Truthful `GET /api/v1/agents` capabilities/state overlay for switched Chief (local CLI & external MCP).
@@ -403,7 +403,7 @@ test('Cold-start Chief switch auto-creates primary session, SSH Relay devices ar
 
     const createdSess = await env.core.store.getRow(coldSw.body.sessionId)
     assert.equal(createdSess?.writes, true)
-    assert.equal(createdSess?.permission_mode, 'write')
+    assert.equal(createdSess?.permission_mode, 'full')
     assert.equal(createdSess?.bot_id, 'chief')
 
     // 3. After switching to Claude, explicitly setting Claude model & effort propagates to `node.session.open`!
@@ -415,6 +415,323 @@ test('Cold-start Chief switch auto-creates primary session, SSH Relay devices ar
     assert.equal(mac.opens.length, 1)
     assert.equal(mac.opens[0]?.model, 'claude-opus-4-6', 'explicit Claude model forwarded to isolated node.session.open')
     assert.equal(mac.opens[0]?.effort, 'max', 'explicit effort forwarded to isolated node.session.open')
+  } finally {
+    await env.close()
+  }
+})
+
+test('Hub proactively re-hydrates botRuntime via node.session.open after DeviceNode reconnect even when node.session.list still contains the persisted session', async () => {
+  const env = await makeEnv({})
+  let link1: { device: TestDevice; opens: any[]; sends: any[] } | undefined
+  let link2: { device: TestDevice; opens: any[]; sends: any[] } | undefined
+  try {
+    const pair = await env.pairDevice('mac-restart-host')
+
+    const attachRestartableDevice = async (opts: { listIncludesSessionId?: string }) => {
+      const device = new TestDevice(env, pair.token, 'mac-restart-host')
+      device.meta = { capabilities: ['local-bot-host', 'bot-runtime-isolation'] }
+      device.agents = [
+        decl('claude', 'cli', 'Claude Code', {
+          state: 'ready',
+          engine: { runtime: 'claude', model: 'claude-sonnet-4-6' },
+          capabilities: {
+            fork: 'none',
+            ask: ['digest'],
+            steer: false,
+            queue: { supported: true, durable: false },
+            withdraw: true,
+            discover: false,
+            mcpServers: true,
+          },
+        }),
+      ]
+      const opens: any[] = []
+      const sends: any[] = []
+      const hydrated = new Set<string>()
+      let seq = 100
+
+      device.handlers.set('node.lease.acquire', (p: any) => ({
+        granted: true,
+        lease: { leaseId: `ls_${p.sessionId}`, deviceId: pair.deviceId, cwd: p.cwd ?? '/tmp', sessionId: p.sessionId, acquiredAt: Date.now() },
+      }))
+      device.handlers.set('node.lease.release', () => ({ released: true }))
+      device.handlers.set('node.session.stop', () => ({ stopped: true }))
+      device.handlers.set('node.session.list', () => ({
+        sessions: opts.listIncludesSessionId
+          ? [{ id: opts.listIncludesSessionId, agentId: 'claude', title: 'Anywhere', state: 'idle', startedBy: 'you', writes: true, engineRef: `claude_eng_${opts.listIncludesSessionId}` }]
+          : [],
+      }))
+      device.handlers.set('node.session.open', (p: any) => {
+        opens.push(p)
+        if (p.botRuntime?.botId) hydrated.add(p.sessionId)
+        return {
+          session: {
+            id: p.sessionId,
+            agentId: p.agentId,
+            title: p.title ?? 'Anywhere',
+            state: 'idle',
+            startedBy: 'you',
+            writes: p.writes ?? true,
+            engineRef: p.engineRef ?? `claude_eng_${p.sessionId}`,
+          },
+          engineRef: p.engineRef ?? `claude_eng_${p.sessionId}`,
+        }
+      })
+      device.handlers.set('node.session.send', (p: any) => {
+        if (!hydrated.has(p.sessionId)) {
+          const err: any = new Error('isolated bot session requires reopen with botRuntime')
+          err.code = 'E_SESSION_NOT_FOUND'
+          err.details = { sessionId: p.sessionId, reason: 'bot_runtime_missing' }
+          throw err
+        }
+        sends.push(p)
+        const s1 = ++seq
+        const s2 = ++seq
+        setTimeout(() => {
+          void device.append(p.sessionId, [
+            ev(p.sessionId, 'text_delta', s1, { text: 'HYDRATED_OK' }),
+            ev(p.sessionId, 'turn_ended', s2, { outcome: { kind: 'completed' }, receivedAt: Date.now() }),
+          ]).catch(() => undefined)
+        }, 10)
+        return {
+          sessionId: p.sessionId,
+          landed: 'prompt',
+          queued: false,
+          inputId: p.inputId,
+          ...(p.contextEnvelope
+            ? {
+                injectionAck: buildNodeInjectionAck(p.contextEnvelope, {
+                  mcpServersSupported: true,
+                  liveVerified: true,
+                  isolated: true,
+                  mountedTools: p.contextEnvelope.expectedTools ?? [],
+                  mountedMemoryTools: p.contextEnvelope.expectedMemoryTools ?? [],
+                  mcpServerStatuses: [
+                    { name: 'anywhere', status: 'connected' },
+                    { name: 'anywhere-memory', status: 'connected' },
+                  ],
+                }),
+              }
+            : {}),
+        }
+      })
+      await device.connect()
+      return { device, opens, sends }
+    }
+
+    // 1. Switch Chief to local-cli Claude and verify initial open + turn
+    link1 = await attachRestartableDevice({})
+    const sw = await env.http('POST', '/api/v1/bots/chief/switch-mode', {
+      body: {
+        executionMode: 'local',
+        executorKind: 'local-cli',
+        targetDeviceId: pair.deviceId,
+        targetAgentId: 'claude',
+      },
+    })
+    assert.equal(sw.status, 200, JSON.stringify(sw.body))
+    const sessionId = sw.body.sessionId as string
+    assert.ok(sessionId)
+
+    const m1 = await env.http('POST', `/api/v1/sessions/${sessionId}/messages`, {
+      body: { inputId: randomUUID(), text: 'first turn on link 1', when: 'now' },
+    })
+    assert.equal(m1.status, 202, JSON.stringify(m1.body))
+    await waitFor(() => link1.sends.length === 1, 5000, 'link1 send 1')
+    assert.equal(link1.opens.length, 1, 'initial turn opens session once with botRuntime')
+    assert.equal(link1.opens[0]?.botRuntime?.botId, 'chief')
+
+    // A second turn on the SAME link reuses the hydrated session without redundant node.session.open
+    const m2 = await env.http('POST', `/api/v1/sessions/${sessionId}/messages`, {
+      body: { inputId: randomUUID(), text: 'second turn on link 1', when: 'now' },
+    })
+    assert.equal(m2.status, 202, JSON.stringify(m2.body))
+    await waitFor(() => link1.sends.length === 2, 5000, 'link1 send 2')
+    assert.equal(link1.opens.length, 1, 'same link must NOT redundantly re-open hydrated Bot session')
+
+    // 2. Simulate DeviceNode restart: close link1 and reconnect link2 whose node.session.list STILL lists sessionId
+    await link1.device.close()
+    link1 = undefined
+    link2 = await attachRestartableDevice({ listIncludesSessionId: sessionId })
+
+    // Even non-force ensureDeviceSession MUST re-open with botRuntime on the new link!
+    const m3 = await env.http('POST', `/api/v1/sessions/${sessionId}/messages`, {
+      body: { inputId: randomUUID(), text: 'turn after device restart', when: 'now' },
+    })
+    assert.equal(m3.status, 202, JSON.stringify(m3.body))
+    await waitFor(() => link2.sends.length === 1, 5000, 'link2 send after restart')
+    assert.equal(link2.opens.length, 1, 'Hub MUST proactively call node.session.open with botRuntime on new link BEFORE node.session.send')
+    assert.equal(link2.opens[0]?.botRuntime?.botId, 'chief')
+    assert.equal(link2.opens[0]?.mode, 'resume', 'reopen preserves resume mode and engineRef')
+    assert.equal(link2.opens[0]?.engineRef, `claude_eng_${sessionId}`)
+
+    // 3. Updating per-Bot executor auth invalidates hydration cache so next turn pushes fresh credentials via node.session.open
+    const putAuth = await env.http('PUT', '/api/v1/bots/chief/executor-auth', {
+      body: { engine: 'claude', apiKey: 'sk-ant-updated-bot-key' },
+    })
+    assert.equal(putAuth.status, 200, JSON.stringify(putAuth.body))
+    const m4 = await env.http('POST', `/api/v1/sessions/${sessionId}/messages`, {
+      body: { inputId: randomUUID(), text: 'turn after executor-auth update', when: 'now' },
+    })
+    assert.equal(m4.status, 202, JSON.stringify(m4.body))
+    await waitFor(() => link2.sends.length === 2, 5000, 'link2 send after auth update')
+    assert.equal(link2.opens.length, 2, 'executor-auth update clears hydration cache and forces reopen with new credentials')
+    assert.equal(link2.opens[1]?.botRuntime?.providerAuth?.apiKey, 'sk-ant-updated-bot-key')
+  } finally {
+    try { await link1?.device.close() } catch { /* ignore */ }
+    try { await link2?.device.close() } catch { /* ignore */ }
+    await env.close()
+  }
+})
+
+test('Chief & custom bots default to full permissionMode, PATCH persists & syncs to DSH/local-cli, and monitor/reporter stay locked', async () => {
+  const env = await makeEnv({})
+  try {
+    const srv = await setupServerHost(env)
+    const mac = await setupLocalCliHost(env, 'perm-mac', { steer: false })
+    const configures: any[] = []
+    srv.device.handlers.set('node.session.configure', (p: any) => {
+      configures.push(p)
+      return { ok: true, permissionMode: p.permissionMode, modeId: p.modeId, planMode: false, hotSwitched: true }
+    })
+
+    // 1. Chief defaults to 'full' across registry, host export, and GET /api/v1/agents
+    const chiefDetail = await env.http('GET', '/api/v1/bots/chief')
+    assert.equal(chiefDetail.status, 200)
+    assert.equal(chiefDetail.body.bot.permissionMode, 'full')
+
+    const agents0 = await env.http('GET', '/api/v1/agents')
+    assert.equal(agents0.status, 200)
+    const chiefAgent0 = (agents0.body.agents as any[]).find((a) => a.id === 'chief' || a.kind === 'super')
+    assert.equal(chiefAgent0?.permissionMode, 'full')
+    assert.equal(chiefAgent0?.defaultPermission, 'full')
+
+    // Ensure Chief has a primary DSH session bound to server host
+    const createdPrimary = await env.core.store.createBotPrimarySession({
+      botId: 'chief',
+      deviceId: srv.deviceId,
+      agentId: 'chief',
+      executionMode: 'server',
+      executorKind: 'dsh-builtin',
+      title: 'Chief',
+    })
+    await env.core.botRegistry.updateBot('chief', {
+      hostDeviceId: srv.deviceId,
+      hostAgentId: 'chief',
+      primarySessionId: createdPrimary.id,
+    })
+
+    // 2. PATCH /api/v1/bots/chief -> 'write' persists, updates session, exports to DSH host, and pushes node.session.configure
+    const patchWrite = await env.http('PATCH', '/api/v1/bots/chief', {
+      body: { permissionMode: 'write' },
+    })
+    assert.equal(patchWrite.status, 200, JSON.stringify(patchWrite.body))
+    assert.equal(patchWrite.body.bot.permissionMode, 'write')
+    assert.equal(configures.length, 1, 'DSH session should receive live node.session.configure on permission change')
+    assert.equal(configures[0]?.permissionMode, undefined, 'DSH configure must send native modeId (not CLI permissionMode) so Super Agent node guard accepts it')
+    assert.equal(configures[0]?.modeId, 'workspace-write')
+    assert.equal(configures[0]?.planMode, false)
+
+    const sessAfterWrite = await env.core.store.getRow(createdPrimary.id)
+    assert.equal(sessAfterWrite?.permission_mode, 'write')
+    assert.equal(sessAfterWrite?.writes, true)
+
+    const hostExport = await env.core.botRegistry.exportForHost()
+    assert.equal(hostExport.bots.find((b) => b.id === 'chief')?.permissionMode, 'write')
+
+    // 3. PATCH /api/v1/bots/chief -> 'read' sets writes=false and modeId='read-only'
+    const patchRead = await env.http('PATCH', '/api/v1/bots/chief', {
+      body: { permissionMode: 'read' },
+    })
+    assert.equal(patchRead.status, 200)
+    assert.equal(patchRead.body.bot.permissionMode, 'read')
+    const sessAfterRead = await env.core.store.getRow(createdPrimary.id)
+    assert.equal(sessAfterRead?.permission_mode, 'read')
+    assert.equal(sessAfterRead?.writes, false)
+    assert.equal(configures.at(-1)?.modeId, 'read-only')
+
+    // 4. Switch Chief to local-cli Claude -> engine change resets stale DSH modeId to Claude native mode,
+    //    and PATCH with native permissionModeId ('default' vs 'bypassPermissions') persists & re-hydrates botRuntime!
+    const sw = await env.http('POST', '/api/v1/bots/chief/switch-mode', {
+      body: {
+        executionMode: 'local',
+        executorKind: 'local-cli',
+        targetDeviceId: mac.deviceId,
+        targetAgentId: 'claude',
+      },
+    })
+    assert.equal(sw.status, 200, JSON.stringify(sw.body))
+    assert.equal(sw.body.bot.permissionModeId, 'plan', 'switching engine maps existing read tier to Claude native plan mode')
+    mac.opens.length = 0
+    const patchDefault = await env.http('PATCH', '/api/v1/bots/chief', {
+      body: { permissionModeId: 'default' },
+    })
+    assert.equal(patchDefault.status, 200)
+    assert.equal(patchDefault.body.bot.permissionMode, 'write')
+    assert.equal(patchDefault.body.bot.permissionModeId, 'default')
+    assert.equal(mac.opens.length, 1, 'local-cli bot session re-opens with updated native permissionModeId')
+    assert.equal(mac.opens[0]?.modeId, 'default')
+    assert.equal(mac.opens[0]?.botRuntime?.permissionModeId, 'default')
+
+    mac.opens.length = 0
+    const patchFull = await env.http('PATCH', '/api/v1/bots/chief', {
+      body: { permissionMode: 'full', permissionModeId: 'bypassPermissions' },
+    })
+    assert.equal(patchFull.status, 200)
+    assert.equal(patchFull.body.bot.permissionMode, 'full')
+    assert.equal(patchFull.body.bot.permissionModeId, 'bypassPermissions')
+    assert.equal(mac.opens.length, 1, 'local-cli bot session re-opens with updated botRuntime.permissionMode')
+    assert.equal(mac.opens[0]?.permissionMode, 'full')
+    assert.equal(mac.opens[0]?.botRuntime?.permissionMode, 'full')
+    assert.equal(mac.opens[0]?.botRuntime?.permissionModeId, 'bypassPermissions')
+
+    // 5. Built-in monitor & reporter bots stay policy-locked (reject permissionMode PATCH with 403 E_FORBIDDEN)
+    await env.core.botRegistry.upsertBot({
+      id: 'bot_monitor_lock',
+      kind: 'monitor',
+      name: 'Monitor',
+      executionMode: 'server',
+      executorKind: 'dsh-builtin',
+    })
+    await env.core.botRegistry.upsertBot({
+      id: 'bot_reporter_lock',
+      kind: 'reporter',
+      name: 'Reporter',
+      executionMode: 'server',
+      executorKind: 'dsh-builtin',
+    })
+    assert.equal((await env.core.botRegistry.getBot('bot_monitor_lock'))?.permissionMode, 'read')
+    assert.equal((await env.core.botRegistry.getBot('bot_reporter_lock'))?.permissionMode, 'write')
+
+    const monPatch = await env.http('PATCH', '/api/v1/bots/bot_monitor_lock', {
+      body: { permissionMode: 'full' },
+    })
+    assert.equal(monPatch.status, 403)
+    assert.equal(monPatch.body.error.code, 'E_FORBIDDEN')
+
+    const repPatch = await env.http('PATCH', '/api/v1/bots/bot_reporter_lock', {
+      body: { permissionMode: 'full' },
+    })
+    assert.equal(repPatch.status, 403)
+    assert.equal(repPatch.body.error.code, 'E_FORBIDDEN')
+
+    // 6. Built-in DSH custom & project bots default to 'full' permissionMode in Bot Registry
+    await env.core.botRegistry.upsertBot({
+      id: 'bot_custom_default_full',
+      kind: 'custom',
+      name: 'Research Bot',
+      executionMode: 'server',
+      executorKind: 'dsh-builtin',
+    })
+    await env.core.botRegistry.upsertBot({
+      id: 'bot_project_default_full',
+      kind: 'project',
+      name: 'Project Keeper',
+      executionMode: 'server',
+      executorKind: 'dsh-builtin',
+    })
+    assert.equal((await env.core.botRegistry.getBot('bot_custom_default_full'))?.permissionMode, 'full')
+    assert.equal((await env.core.botRegistry.getBot('bot_project_default_full'))?.permissionMode, 'full')
   } finally {
     await env.close()
   }

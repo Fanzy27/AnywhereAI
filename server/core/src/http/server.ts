@@ -976,6 +976,8 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
             hostDeviceId: reg.hostDeviceId,
             hostAgentId: reg.hostAgentId,
             primarySessionId: reg.primarySessionId,
+            permissionMode: reg.permissionMode ?? 'full',
+            ...(reg.permissionModeId ? { permissionModeId: reg.permissionModeId } : {}),
             ...(reg.projectId ? { projectId: reg.projectId } : {}),
             ...(reg.runtimeHealth ? { runtimeHealth: reg.runtimeHealth } : {}),
             ...(reg.circuitBreaker ? { circuitBreaker: reg.circuitBreaker } : {}),
@@ -984,7 +986,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
           ...(effCaps ? { capabilities: effCaps } : {}),
           ...(reg ? { state: effState } : {}),
           delivery: deliveryCapabilitiesOf(effCaps),
-          ...(pref?.permissionMode ? { defaultPermission: pref.permissionMode } : {}),
+          ...(reg ? { defaultPermission: reg.permissionMode ?? 'full' } : (pref?.permissionMode ? { defaultPermission: pref.permissionMode } : {})),
           ...(hasPref ? {
             preferences: {
               ...(pref?.permissionMode ? { permissionMode: pref.permissionMode } : {}),
@@ -1048,6 +1050,9 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
         hostDeviceId: reg.hostDeviceId,
         hostAgentId: reg.hostAgentId,
         primarySessionId: reg.primarySessionId,
+        permissionMode: reg.permissionMode ?? 'full',
+        ...(reg.permissionModeId ? { permissionModeId: reg.permissionModeId } : {}),
+        defaultPermission: reg.permissionMode ?? 'full',
         ...(reg.projectId ? { projectId: reg.projectId } : {}),
         ...(reg.runtimeHealth ? { runtimeHealth: reg.runtimeHealth } : {}),
         ...(reg.circuitBreaker ? { circuitBreaker: reg.circuitBreaker } : {}),

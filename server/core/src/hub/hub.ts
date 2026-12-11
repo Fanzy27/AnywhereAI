@@ -4,7 +4,7 @@
  *  flight) is recorded as `unknown` and is NEVER re-sent automatically (dev-standards §4.7) - the caller must verify and use a new clientMessageId.
  */
 import { randomUUID, createHash } from 'node:crypto'
-import { ProtocolError, QUEUE_LIMIT, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, isBuiltinMonitorBotName, isBuiltinReporterBotName, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, isUserQueueOrigin, type AgentDeliveryCapabilities, type AskMode, type BotExecutionMode, type BotRegistryRecord, type BotSwitchModeRequest, type BotSwitchModeResult, type DeliveryMode, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
+import { ProtocolError, QUEUE_LIMIT, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, isBuiltinMonitorBotName, isBuiltinReporterBotName, nativeModeForTier, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, isUserQueueOrigin, type AgentDeliveryCapabilities, type AskMode, type BotExecutionMode, type BotPermissionMode, type BotRegistryRecord, type BotSwitchModeRequest, type BotSwitchModeResult, type DeliveryMode, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
 import { executeBotFallbackToDefault, executeBotModeSwitch, replayPendingRebindQueuesForDevice } from '../bots/switch.ts'
 import { expectedMemoryToolsForKind } from '../bots/memory-mcp.ts'
 import { resolveBotEffectiveTools } from '../bots/capabilities.ts'
@@ -465,6 +465,8 @@ export class Hub {
   private readonly hubInjectionState = new Map<string, { contractHash?: string | undefined; sectionHashes: Record<string, string> }>()
   /** In-memory cache of active per-Bot isolated executor bearer tokens (`claude`/`codex`/`antigravity`), revoked on switch or delete. */
   private readonly executorBotTokens = new Map<string, { token: string; tokenId: string; deviceId: string; engine: 'claude' | 'codex' | 'antigravity' }>()
+  /** Tracks which isolated Bot sessions (`local-cli`/`acp`) have already had `botRuntime` hydrated on the device's current live link. */
+  private readonly hydratedBotSessionLinks = new Map<string, { link: DeviceLink; botId: string; deviceId: string; agentId: string }>()
   /** Optional hook set by boot to kick the wake dispatcher when a Bot recovers from circuit_open or switches host. */
   onBotExecutorRecovered: ((botId: string) => void) | undefined
   /** User-configured custom prompt rules for built-in background bots (monitor / reporter). */
@@ -654,6 +656,7 @@ export class Hub {
       this.connectReconcileTimers.delete(deviceId)
     }
     this.pendingOutboxReconcile.delete(deviceId)
+    this.clearHydratedBotSessionsForDevice(deviceId)
     this.presence.set(deviceId, { state: 'offline' })
     this.offlineSince.set(deviceId, since)
     this.savePresence(deviceId, 'offline', since)
@@ -1592,12 +1595,50 @@ export class Hub {
    * the hub still has the durable row. Re-open it once through `engineRef` and retry the SAME inputId (idempotent on the device), then give up
    * (bugfix-contract §3.6). Any other error is passed through untouched.
    */
+  private isIsolatedBotSessionRow(s: Pick<SessionRow, 'bot_id' | 'executor_kind'>): boolean {
+    return Boolean(s.bot_id && (s.executor_kind === 'local-cli' || s.executor_kind === 'acp'))
+  }
+
+  private isBotSessionHydratedOnCurrentLink(sessionId: string, deviceId: string, agentId?: string): boolean {
+    const curLink = this.links.get(deviceId)
+    if (!curLink) return false
+    const rec = this.hydratedBotSessionLinks.get(sessionId)
+    return Boolean(rec && rec.deviceId === deviceId && rec.link === curLink && (!agentId || rec.agentId === agentId))
+  }
+
+  private markBotSessionHydrated(sessionId: string, botId: string, deviceId: string, agentId: string): void {
+    const curLink = this.links.get(deviceId)
+    if (curLink) {
+      this.hydratedBotSessionLinks.set(sessionId, { link: curLink, botId, deviceId, agentId })
+    }
+  }
+
+  clearHydratedBotSessionsForBot(botId: string): void {
+    for (const [sid, rec] of this.hydratedBotSessionLinks) {
+      if (rec.botId === botId) this.hydratedBotSessionLinks.delete(sid)
+    }
+  }
+
+  private clearHydratedBotSessionsForDevice(deviceId: string): void {
+    for (const [sid, rec] of this.hydratedBotSessionLinks) {
+      if (rec.deviceId === deviceId) this.hydratedBotSessionLinks.delete(sid)
+    }
+  }
+
   private async sendToDevice(s: SessionRow, params: DeliverParams): Promise<DeliverResult> {
     const deviceId = s.device_id as string
+    // Isolated Bot sessions (`local-cli` / `acp`) keep `botRuntime` strictly in-memory on the DeviceNode.
+    // After any DeviceNode restart or new link, proactively re-hydrate `botRuntime` via `node.session.open`
+    // BEFORE `node.session.send` so the session ALWAYS resumes inside its isolated sandbox (e.g. `aa-bot-<botId>`)
+    // even on older DeviceNodes that reload `sessions.json` without a `botIsolationRequired` guard.
+    if (this.isIsolatedBotSessionRow(s) && !this.isBotSessionHydratedOnCurrentLink(s.id, deviceId, s.agent_id)) {
+      await this.ensureDeviceSession(s.id, { forceOpen: true })
+    }
     try {
       return await this.callDevice(deviceId, 'node.session.send', params)
     } catch (e) {
       if (!(e instanceof ProtocolError) || e.code !== 'E_SESSION_NOT_FOUND') throw e
+      this.hydratedBotSessionLinks.delete(s.id)
       this.log.warn({ sessionId: s.id, deviceId }, 'device lost or has not yet opened the session; reopening it once before retrying the delivery')
       await this.ensureDeviceSession(s.id, { forceOpen: true })
       return await this.callDevice(deviceId, 'node.session.send', params)
@@ -1614,7 +1655,8 @@ export class Hub {
     const deviceId = s.device_id
     if (!deviceId) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     await this.ensureDeviceOnline(deviceId)
-    if (!opts.forceOpen) {
+    const needsBotRuntime = this.isIsolatedBotSessionRow(s)
+    if (!opts.forceOpen && (!needsBotRuntime || this.isBotSessionHydratedOnCurrentLink(s.id, deviceId, s.agent_id))) {
       let listed: ResultOf<'node.session.list'>
       try {
         listed = await this.callDevice(deviceId, 'node.session.list', { agentId: s.agent_id, limit: 200 })
@@ -1639,13 +1681,29 @@ export class Hub {
       [s.id],
     )).rows[0]?.next_turn ?? 0
     const knownTurnCount = Math.max(Number(s.turn_count) || 0, Number(digestNextTurn) || 0)
-    const permissionMode = s.permission_mode ?? (s.started_by === 'device' ? 'write' : s.writes ? 'write' : 'read')
-    const botRecord = s.bot_id && this.botRegistry
+    const botRecord = !s.worker && s.bot_id && this.botRegistry
       ? await this.botRegistry.getBot(s.bot_id).catch(() => undefined)
       : undefined
+    const permissionMode = botRecord && botRecord.executorKind !== 'external-mcp'
+      ? (botRecord.permissionMode ?? 'full')
+      : (s.permission_mode ?? (s.started_by === 'device' ? 'write' : s.writes ? 'write' : 'read'))
     const botRuntime = s.bot_id && (s.executor_kind === 'local-cli' || s.executor_kind === 'acp')
       ? await this.buildBotRuntimeOpenConfig(s.bot_id, deviceId)
       : undefined
+    const isConfigurableBot = Boolean(
+      botRecord
+      && botRecord.executorKind !== 'external-mcp'
+      && botRecord.kind !== 'monitor'
+      && botRecord.kind !== 'reporter'
+      && !(botRecord.kind === 'project' && botRecord.executorKind === 'dsh-builtin'),
+    )
+    const botPermEngine = botRecord?.executorKind === 'dsh-builtin' ? 'dsh' : (botRecord?.executorEngine ?? 'dsh')
+    const effectiveModeId = isConfigurableBot
+      ? (botRecord!.permissionModeId ?? nativeModeForTier(botPermEngine, permissionMode) ?? s.mode_id ?? undefined)
+      : (s.mode_id ?? undefined)
+    const effectivePlanMode = isConfigurableBot
+      ? effectiveModeId === 'plan'
+      : (typeof s.plan_mode === 'boolean' ? s.plan_mode : undefined)
     // Never forward a previous DSH default model (`dsh-default`) into a switched isolated CLI/ACP executor,
     // while still honoring an explicit per-executor auth model or user-chosen CLI/ACP model & effort.
     const nonDshModel = (m: string | null | undefined): string | undefined => {
@@ -1661,8 +1719,8 @@ export class Hub {
       agentId: s.agent_id, mode: (s.engine_ref ? 'resume' : 'new') as 'resume' | 'new', sessionId: s.id, writes: permissionMode !== 'read', permissionMode,
       ...(s.cwd ? { cwd: s.cwd } : {}), ...(s.title ? { title: s.title } : {}), ...(s.engine_ref ? { engineRef: s.engine_ref } : {}),
       ...(effectiveModel ? { model: effectiveModel } : {}), ...(effectiveEffort ? { effort: effectiveEffort } : {}),
-      ...(typeof s.plan_mode === 'boolean' ? { planMode: s.plan_mode } : {}),
-      ...(s.mode_id ? { modeId: s.mode_id } : {}),
+      ...(effectivePlanMode !== undefined ? { planMode: effectivePlanMode } : {}),
+      ...(effectiveModeId ? { modeId: effectiveModeId } : {}),
       ...(knownTurnCount > 0 ? { turnCount: knownTurnCount } : {}),
       // A worker session must be re-opened as a worker: falling back to the Bot's permanent conversation would mix the
       // window content into the monitor bot's main chat.
@@ -1707,6 +1765,9 @@ export class Hub {
       ...(res.session.planMode === undefined && typeof s.plan_mode === 'boolean' ? { planMode: s.plan_mode } : {}),
       ...(res.session.modeId === undefined && s.mode_id ? { modeId: s.mode_id } : {}),
     })
+    if (botRuntime && s.bot_id) {
+      this.markBotSessionHydrated(s.id, s.bot_id, deviceId, s.agent_id)
+    }
   }
 
   /**
@@ -2057,10 +2118,14 @@ export class Hub {
       ...(patch.modeId !== undefined ? { modeId: patch.modeId } : {}),
     }
     let result: ResultOf<'node.session.configure'>
+    if (this.isIsolatedBotSessionRow(s) && !this.isBotSessionHydratedOnCurrentLink(sessionId, deviceId, s.agent_id)) {
+      await this.ensureDeviceSession(sessionId, { forceOpen: true })
+    }
     try {
       result = await this.callDevice(deviceId, 'node.session.configure', configureParams)
     } catch (e) {
       if (e instanceof ProtocolError && e.code === 'E_SESSION_NOT_FOUND') {
+        this.hydratedBotSessionLinks.delete(sessionId)
         await this.ensureDeviceSession(sessionId, { forceOpen: true })
         result = await this.callDevice(deviceId, 'node.session.configure', configureParams)
       } else {
@@ -3754,7 +3819,11 @@ export class Hub {
       ? await this.digest.extractImportedSession(opened.session.id, { truncated: truncated || keepOpen })
       : undefined
 
-    const meta = (await this.store.getMeta(opened.session.id)) ?? currentMeta
+    let meta = (await this.store.getMeta(opened.session.id)) ?? currentMeta
+    // Historical turns imported during initial import start as read; only future turns trigger unread dots.
+    if (!keepOpen && meta.state === 'idle' && (meta.lastUnreadAt ?? 0) > (meta.lastReadAt ?? 0)) {
+      meta = await this.store.markRead(meta.id, meta.lastUnreadAt)
+    }
     const project = meta.projectId ? await this.projectSummaryById(meta.projectId) : null
     this.fanout.publish(meta.id, { type: 'meta', session: meta })
     if (meta.projectId) {
@@ -4353,6 +4422,7 @@ export class Hub {
     reason: 'runtime_restarted' | 'device_offline' = 'runtime_restarted',
     opts: { skipSessionIds?: ReadonlySet<string> } = {},
   ): Promise<number> {
+    this.clearHydratedBotSessionsForDevice(deviceId)
     const rows = (await this.db.query<{
       id: string; started_by: string; engine_ref: string | null; state: string; working_mode: string | null; background_tasks: Array<{ taskId: string }> | null; pending_requests: string[]; last_at: number; bot_id: string | null; executor_kind: string | null
     }>(
@@ -5249,6 +5319,7 @@ export class Hub {
 
   /** Revoke any cached or DB-persisted isolated executor token for `botId` (survives Core restarts). */
   async revokeExecutorBotToken(botId: string, reason = 'executor_switched'): Promise<void> {
+    this.clearHydratedBotSessionsForBot(botId)
     const cached = this.executorBotTokens.get(botId)
     this.executorBotTokens.delete(botId)
     const tokenIds = new Set<string>()
@@ -5343,6 +5414,11 @@ export class Hub {
       expectedMemoryTools,
       isolated: true,
       strictMcp: true,
+      permissionMode: bot.permissionMode ?? 'full',
+      ...((): { permissionModeId?: string } => {
+        const modeId = bot.permissionModeId ?? nativeModeForTier(engine, bot.permissionMode ?? 'full')
+        return modeId ? { permissionModeId: modeId } : {}
+      })(),
       systemContract,
       ...(providerAuth && Object.keys(providerAuth).length > 0 ? { providerAuth } : {}),
     }
@@ -5374,6 +5450,8 @@ export class Hub {
       color?: string | null | undefined
       model?: string | null | undefined
       effort?: string | null | undefined
+      permissionMode?: BotPermissionMode | undefined
+      permissionModeId?: string | null | undefined
       status?: string | undefined
     },
   ): Promise<void> {
@@ -5460,6 +5538,35 @@ export class Hub {
             ...(patch.model !== undefined ? { model: bot.model ?? null } : {}),
             ...(patch.effort !== undefined ? { effort: bot.effort ?? null } : {}),
           }).catch(() => undefined)
+        }
+      }
+    }
+
+    if ((patch.permissionMode !== undefined || patch.permissionModeId !== undefined) && bot.executorKind !== 'external-mcp') {
+      const nextPerm: BotPermissionMode = bot.permissionMode ?? patch.permissionMode ?? 'full'
+      const permEngine = bot.executorKind === 'dsh-builtin' ? 'dsh' : (bot.executorEngine ?? 'dsh')
+      const nextModeId = bot.permissionModeId ?? nativeModeForTier(permEngine, nextPerm)
+      const nextPlanMode = nextModeId === 'plan'
+      if (bot.executorKind === 'local-cli' || bot.executorKind === 'acp') {
+        this.clearHydratedBotSessionsForBot(bot.id)
+      }
+      if (primarySessionId) {
+        await this.store.applyConfigure(primarySessionId, {
+          permissionMode: nextPerm,
+          ...(nextModeId ? { modeId: nextModeId } : {}),
+          planMode: nextPlanMode,
+        }).catch(() => undefined)
+        const sRow = await this.store.getRow(primarySessionId).catch(() => undefined)
+        if (sRow?.device_id && sRow.state === 'idle' && this.isOnline(sRow.device_id)) {
+          if (bot.executorKind === 'local-cli' || bot.executorKind === 'acp') {
+            await this.ensureDeviceSession(primarySessionId, { forceOpen: true }).catch(() => undefined)
+          } else {
+            await this.callDevice(sRow.device_id, 'node.session.configure', {
+              sessionId: primarySessionId,
+              ...(nextModeId ? { modeId: nextModeId } : { permissionMode: nextPerm }),
+              planMode: nextPlanMode,
+            }).catch(() => undefined)
+          }
         }
       }
     }

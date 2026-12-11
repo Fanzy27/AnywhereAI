@@ -290,6 +290,30 @@ export function tierForNativeMode(engine: string | undefined, modeId: string | u
   return cat.modes.find((m) => m.id === modeId)?.tier
 }
 
+/**
+ * Resolve a coarse platform permission tier (`read` | `write` | `full`) for any native engine mode id,
+ * falling back to universal mode semantics (`plan`/`read-only` -> `read`, full-access ids -> `full`,
+ * interactive/edit/auto modes -> `write`) when the engine catalog does not list the mode explicitly.
+ */
+export function resolveTierForNativeMode(engine: string | undefined, modeId: string | undefined): SessionPermissionTier | undefined {
+  const direct = tierForNativeMode(engine, modeId)
+  if (direct) return direct
+  const id = modeId?.trim()
+  if (!id) return undefined
+  if (id === 'plan' || id === 'read-only' || id === 'readonly' || id === 'ask') return 'read'
+  if (FULL_ACCESS_MODE_IDS.includes(id)) return 'full'
+  if (
+    id === 'default' || id === 'normal' || id === 'approve'
+    || id === 'acceptEdits' || id === 'accept-edits' || id === 'autoEdit' || id === 'auto_edit' || id === 'auto-edit'
+    || id === 'workspace-write' || id === 'workspace_session'
+    || id === 'auto' || id === 'smart' || id === 'smart_approve' || id === 'auto-medium'
+    || id === 'dontAsk' || id === 'agent' || id === 'code'
+  ) {
+    return 'write'
+  }
+  return undefined
+}
+
 /** True when the engine's native mode list contains this id (no permissive guessing). */
 export function isNativePermissionMode(engine: string | undefined, modeId: string): boolean {
   const cat = permissionCatalogFor(engine)

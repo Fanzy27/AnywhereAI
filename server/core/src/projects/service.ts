@@ -794,7 +794,7 @@ export class ProjectsService {
       await this.db.query<SessionRow>(
         `SELECT id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id,
                 queued_count, privacy, kind, parent_session_id, no_project, permission_mode, worker, turn_count, turn_active,
-                last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at,
+                last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_read_at, last_unread_at,
                 last_turn_reason, last_preview, plan_mode, mode_id, available_modes, commands, project_id, project_pin,
                 last_human_turn_at, human_lease_until, human_presence_mode, last_human_stopped_at
            FROM sessions
@@ -1510,7 +1510,7 @@ export class ProjectsService {
         await c.query<SessionRow>(
           `SELECT id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id,
                   queued_count, privacy, kind, parent_session_id, no_project, permission_mode, worker, turn_count, turn_active,
-                  last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at,
+                  last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_read_at, last_unread_at,
                   last_turn_reason, last_preview, plan_mode, mode_id, available_modes, commands, project_id, project_pin
              FROM sessions WHERE id = $1 FOR UPDATE`,
           [sessionId],

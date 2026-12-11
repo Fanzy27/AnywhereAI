@@ -11,7 +11,7 @@ export interface SessionRow {
   /** An EXTRA conversation of a single-session Bot (monitor worker round); never its permanent one. */
   worker?: boolean
   turn_count: number; turn_active: boolean; last_seq: number; reset_seq: number; last_source: EventSource | null
-  pending_requests: string[]; queue: unknown[]; queue_revision: number; created_at: number; last_at: number; last_read_at?: number
+  pending_requests: string[]; queue: unknown[]; queue_revision: number; created_at: number; last_at: number; last_read_at?: number; last_unread_at?: number
   /** Subquery column: latest turn_ended reason (not a real sessions column). */
   last_turn_reason?: string | null
   /** Collapsed last visible message preview (only stored/exposed when privacy === 'normal'). */
@@ -44,6 +44,10 @@ export function rowToMeta(r: SessionRow): SessionMeta {
     projectPin: r.project_pin ?? 'auto',
   }
   if (typeof r.last_read_at === 'number' && r.last_read_at > 0) m.lastReadAt = r.last_read_at
+  if (r.last_unread_at !== undefined && r.last_unread_at !== null) {
+    const u = Number(r.last_unread_at)
+    if (Number.isFinite(u) && u >= 0) m.lastUnreadAt = Math.trunc(u)
+  }
   if (r.cwd !== null) m.cwd = r.cwd
   if (r.engine_ref !== null) m.engineRef = r.engine_ref
   if (r.task_id !== null) m.taskId = r.task_id

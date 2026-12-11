@@ -14,6 +14,12 @@ export type BotKind = z.infer<typeof BotKindSchema>
 export const BotStatusSchema = z.enum(['active', 'disabled', 'deleted'])
 export type BotStatus = z.infer<typeof BotStatusSchema>
 
+/** Execution permission tier for a Bot ('read' | 'write' | 'full'); defaults to 'full' (highest permission mode). */
+export const BotPermissionModeSchema = z.enum(['read', 'write', 'full'])
+export type BotPermissionMode = z.infer<typeof BotPermissionModeSchema>
+
+export const DEFAULT_BOT_PERMISSION_MODE: BotPermissionMode = 'full'
+
 /** Execution placement: `server` (default, 7x24 even while user laptop is offline/closed) or `local` (parallel option). */
 export const BotExecutionModeSchema = z.enum(['server', 'local'])
 export type BotExecutionMode = z.infer<typeof BotExecutionModeSchema>
@@ -426,6 +432,9 @@ export const BotRegistryRecordSchema = looseObject({
   primarySessionId: Id.nullable().optional(),
   model: z.string().max(200).nullable().optional(),
   effort: z.string().max(100).nullable().optional(),
+  permissionMode: BotPermissionModeSchema.optional(),
+  /** Engine-native permission mode id (e.g. Antigravity 'turbo'/'auto'/'accept-edits'/'default'/'plan', Claude 'bypassPermissions'/'acceptEdits'/'default'/'plan', Codex/DSH 'danger-full-access'/'workspace-write'/'read-only'). */
+  permissionModeId: z.string().min(1).max(80).nullable().optional(),
   declaredCapabilities: ExecutorCapabilityDeclarationSchema.partial().optional(),
   capabilityStatus: CapabilityParityStatusSchema,
   capabilityReport: CapabilityParityReportSchema.nullable().optional(),
@@ -606,6 +615,10 @@ export const BotSwitchModeRequestSchema = looseObject({
   handoffTimeoutMs: z.number().int().min(1_000).max(45_000).optional(),
   /** When true, enqueue an idempotent `executor_handoff` wake so the incoming executor reads the handoff doc & memory. */
   notifyNewExecutor: z.boolean().optional(),
+  /** Optional target Bot execution permission tier applied atomically with the executor switch. */
+  permissionMode: BotPermissionModeSchema.optional(),
+  /** Optional target engine-native permission mode id applied atomically with the executor switch. */
+  permissionModeId: z.string().min(1).max(80).nullable().optional(),
 })
 export type BotSwitchModeRequest = z.infer<typeof BotSwitchModeRequestSchema>
 

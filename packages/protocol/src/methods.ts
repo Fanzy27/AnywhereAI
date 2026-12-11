@@ -83,6 +83,8 @@ export const SessionOpenParamsSchema = looseObject({
     expectedMemoryTools: z.array(z.string().min(1).max(120)).max(50),
     isolated: z.literal(true).default(true),
     strictMcp: z.literal(true).default(true),
+    permissionMode: z.enum(['read', 'write', 'full']).optional(),
+    permissionModeId: z.string().min(1).max(80).optional(),
     systemContract: z.string().max(40_000).optional(),
     providerAuth: looseObject({
       apiKey: z.string().min(1).max(2_000).optional(),

@@ -37,7 +37,7 @@ export interface SessionListFilter { deviceId?: string | undefined; agentId?: st
   includeWorker?: boolean | undefined }
 
 const SESSION_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
-  no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_read_at, last_turn_reason, last_preview,
+  no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_read_at, last_unread_at, last_turn_reason, last_preview,
   plan_mode, mode_id, available_modes, commands, project_id, project_pin, working_mode, background_tasks, bot_id, execution_mode, executor_kind, rebound_at, rebound_switch_id,
   last_human_turn_at, human_lease_until, human_presence_mode, last_human_stopped_at`
 
@@ -47,13 +47,72 @@ const SESSION_COLS = `id, agent_id, device_id, title, title_source, model, effor
  * was most of the per-batch cost. They are loaded only when a batch changes them or when a full `onMeta` is emitted.
  */
 const APPEND_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
-  no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue_revision, created_at, last_at, last_read_at, last_turn_reason, last_preview,
+  no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue_revision, created_at, last_at, last_read_at, last_unread_at, last_turn_reason, last_preview,
   plan_mode, mode_id, project_id, project_pin, working_mode, background_tasks, bot_id, execution_mode, executor_kind, rebound_at, rebound_switch_id,
   last_human_turn_at, human_lease_until, human_presence_mode, last_human_stopped_at`
 
 /** Streaming kinds whose batches may leave the indexed `last_at` untouched for up to LAST_AT_COALESCE_MS (so the row update can be HOT). */
 const STREAMING_KINDS = new Set(['text_delta', 'tool_call_input_delta'])
 const LAST_AT_COALESCE_MS = 1000
+
+/**
+ * Passive metadata / lifecycle / bookkeeping events that never represent new conversation activity
+ * and must NEVER bump `sessions.last_at` (nor trigger unread indicators), e.g. startup eager-resume
+ * `mode_changed` / `commands_updated` / `session_linked`, usage reports, or doc write receipts.
+ */
+const PASSIVE_META_KINDS = new Set([
+  'commands_updated',
+  'mode_changed',
+  'state_changed',
+  'session_linked',
+  'usage',
+  'model',
+  'effort',
+  'service_tier',
+  'goal_changed',
+  'doc_written',
+  'app_request_cancelled',
+  'released',
+  'unknown_runtime_event',
+])
+
+const SILENT_NO_REPLY_RE = /^\[(?:NO_REPLY|PASS)\]$/i
+const isSilentNoReplyText = (s: string): boolean => {
+  const clean = s.trim().replace(/^`+|`+$/g, '').trim()
+  return SILENT_NO_REPLY_RE.test(clean)
+}
+
+function isPassiveActivityEvent(d: SessionEventDraft, turnActive: boolean): boolean {
+  if (PASSIVE_META_KINDS.has(d.kind)) return true
+  if (!turnActive) {
+    if (Array.isArray(d.agentPath) && d.agentPath.length > 0) return true
+    if (d.kind === 'task_started' || d.kind === 'task_updated' || d.kind === 'task_ended') return true
+    if (d.kind === 'notice') return true
+  }
+  return false
+}
+
+function isAbortedHubReconcileEvent(d: SessionEventDraft): boolean {
+  if (d.kind === 'task_ended' || d.kind === 'tool_call_ended' || d.kind === 'app_request_cancelled' || d.kind === 'notice' || d.kind === 'state_changed') {
+    return true
+  }
+  if (d.kind === 'turn_ended') {
+    return extractTurnReason({
+      kind: d.kind,
+      agentPath: d.agentPath,
+      reason: (d as { reason?: unknown }).reason,
+      outcome: (d as { outcome?: unknown }).outcome,
+    }) === 'cancelled'
+  }
+  return false
+}
+
+interface TurnTextState {
+  sawVisibleText: boolean
+  sawSilent: boolean
+  lastTextWasSilent: boolean
+  startedInMemory: boolean
+}
 
 const PRE_TURN_CTX_RE = /^\s*\[Anywhere Pre-Turn Context\]\r?\n[\s\S]*?\r?\n\[\/Anywhere Pre-Turn Context\](?:\r?\n)*/
 const stripPreTurnContext = (s: string): string => {
@@ -229,6 +288,7 @@ export class SessionStore {
   private readonly lanes = new KeyedQueue()
   private readonly listeners = new Set<StoreListener>()
   private readonly textStreams = new Map<string, { messageId?: string | undefined; buf: string }>()
+  private readonly turnTextStates = new Map<string, TurnTextState>()
   /** Bumped whenever a session's stored events are deleted or renumbered (reset, fork copy); see `timelineEpoch`. */
   private readonly timelineEpochs = new Map<string, number>()
   private readonly now: () => number
@@ -458,11 +518,12 @@ export class SessionStore {
     const out = await this.lanes.run(sessionId, () => this.db.tx(async (c) => {
       const cur = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
       if (!cur) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
-      const ceiling = Math.max(this.now(), cur.last_at)
+      const curUnread = Number(cur.last_unread_at ?? 0)
+      const ceiling = Math.max(this.now(), cur.last_at, Number.isFinite(curUnread) ? curUnread : 0)
       const requested = typeof readAt === 'number' && Number.isFinite(readAt) && readAt > 0
         ? Math.min(Math.trunc(readAt), ceiling)
         : ceiling
-      const prevReadAt = typeof cur.last_read_at === 'number' ? cur.last_read_at : 0
+      const prevReadAt = Number(cur.last_read_at ?? 0) || 0
       const nextReadAt = Math.max(prevReadAt, requested)
       if (nextReadAt <= prevReadAt) return { changed: false, meta: rowToMeta(cur) }
       await c.query(`UPDATE sessions SET last_read_at = GREATEST(last_read_at, $2) WHERE id=$1`, [sessionId, nextReadAt])
@@ -470,6 +531,83 @@ export class SessionStore {
     }))
     if (out.changed) this.emit('onMeta', out.meta)
     return out.meta
+  }
+
+  /** Determine whether a session row belongs to a permanent Bot (Chief, Project Keeper, Custom Bot, or builtin worker). */
+  private async isBotSessionInTx(c: Tx, cur: SessionRow): Promise<boolean> {
+    if (cur.bot_id != null && cur.bot_id !== '') return true
+    if (cur.agent_id === 'chief' || cur.agent_id === 'ag_monitor' || cur.agent_id === 'ag_reporter') return true
+    const projHit = (await c.query<{ id: string }>(
+      `SELECT id FROM projects WHERE bot_session_id=$1 OR bot_agent_id=$2 LIMIT 1`,
+      [cur.id, cur.agent_id],
+    )).rows[0]
+    if (projHit) return true
+    if (cur.device_id) {
+      const dev = (await c.query<{ node_hello: { agents?: { id: string; kind: string }[] } | null }>(
+        `SELECT node_hello FROM devices WHERE id=$1`,
+        [cur.device_id],
+      )).rows[0]
+      const decl = dev?.node_hello?.agents?.find((a) => a.id === cur.agent_id)
+      if (decl && (decl.kind === 'super' || decl.kind === 'server-bot')) return true
+    }
+    return false
+  }
+
+  /**
+   * Recover root-turn text classification from `session_events` when `turn_ended` arrives for a turn that started
+   * before this Hub process booted (rare mid-turn restart case). Uses the partial index `session_events_root_turn_ended`.
+   */
+  private async inspectPersistedTurnTextInTx(c: Tx, sessionId: string): Promise<{ sawVisibleText: boolean; sawSilent: boolean; lastTextWasSilent: boolean }> {
+    const prevEnd = (await c.query<{ max_seq: string | number | null }>(
+      `SELECT MAX(seq) AS max_seq FROM session_events WHERE session_id=$1 AND agent_path='[]'::jsonb AND kind='turn_ended'`,
+      [sessionId],
+    )).rows[0]
+    const afterSeq = prevEnd?.max_seq != null ? Number(prevEnd.max_seq) : 0
+    const rows = (await c.query<{ kind: string; payload: Record<string, unknown> }>(
+      `SELECT kind, payload
+         FROM session_events
+        WHERE session_id=$1 AND seq > $2 AND agent_path='[]'::jsonb
+          AND kind IN ('turn_started', 'tool_call_started', 'text_delta', 'text_end')
+        ORDER BY seq ASC`,
+      [sessionId, afterSeq],
+    )).rows
+    let sawVisibleText = false
+    let sawSilent = false
+    let lastTextWasSilent = false
+    let buf: { messageId?: string | undefined; text: string } | undefined
+    const flush = (): void => {
+      if (!buf) return
+      const trimmed = buf.text.trim()
+      if (trimmed !== '') {
+        if (isSilentNoReplyText(trimmed)) {
+          sawSilent = true
+          lastTextWasSilent = true
+        } else {
+          sawVisibleText = true
+          lastTextWasSilent = false
+        }
+      }
+      buf = undefined
+    }
+    for (const r of rows) {
+      if (r.kind === 'turn_started') {
+        buf = undefined
+        sawVisibleText = false
+        sawSilent = false
+        lastTextWasSilent = false
+      } else if (r.kind === 'tool_call_started' || r.kind === 'text_end') {
+        flush()
+      } else if (r.kind === 'text_delta') {
+        const msgId = typeof r.payload?.['messageId'] === 'string' ? (r.payload['messageId'] as string) : undefined
+        const text = typeof r.payload?.['text'] === 'string' ? (r.payload['text'] as string) : ''
+        if (buf && msgId !== undefined && buf.messageId !== undefined && buf.messageId !== msgId) flush()
+        if (!buf) buf = { messageId: msgId, text: '' }
+        else if (msgId !== undefined && buf.messageId === undefined) buf.messageId = msgId
+        if (buf.text.length < 600) buf.text += text
+      }
+    }
+    flush()
+    return { sawVisibleText, sawSilent, lastTextWasSilent }
   }
 
   /**
@@ -484,7 +622,10 @@ export class SessionStore {
     if (f.effort !== undefined) put('effort = ?', f.effort)
     if (f.cwd !== undefined) put('cwd = ?', f.cwd)
     if (f.noProject !== undefined) put('no_project = ?', f.noProject)
-    if (f.permissionMode !== undefined) put('permission_mode = ?', f.permissionMode)
+    if (f.permissionMode !== undefined) {
+      put('permission_mode = ?', f.permissionMode)
+      put('writes = ?', f.permissionMode !== 'read')
+    }
     if (f.planMode !== undefined) put('plan_mode = ?', f.planMode)
     if (f.modeId !== undefined && f.modeId !== '') put('mode_id = ?', f.modeId)
     if (sets.length === 0 && meta === undefined) return this.require(sessionId).then((r) => rowToMeta(r))
@@ -708,7 +849,7 @@ export class SessionStore {
         }
         const toInsert = fresh.filter((d) => { const k = sourceKey(d.source); return !k || !stored.has(`${k.stream}\u0000${k.seq}\u0000${k.index}`) })
         const duplicates = drafts.length - toInsert.length
-        if (toInsert.length === 0) return { cur, events: [] as SessionEvent[], duplicates, meta: rowToMeta(cur), accepted: 0, titled: false, metaChanged: false }
+        if (toInsert.length === 0) return { cur, events: [] as SessionEvent[], duplicates, meta: rowToMeta(cur), accepted: 0, titled: false, metaChanged: false, unreadAdvanced: false, nextStream: undefined as { messageId?: string | undefined; buf: string } | undefined | null, nextTurnText: undefined as TurnTextState | undefined | null }
         if (toInsert.some((d) => d.agentPath.length === 0 && d.kind === 'commands_updated')) await loadCatalogs()
 
         // 2) assign seq + fold derived state
@@ -732,6 +873,38 @@ export class SessionStore {
         let metaChanged = false
         let modesChanged = false
         let commandsChanged = false
+        let shouldAdvanceUnread = false
+        let botSessionCached: boolean | undefined
+        const checkIsBotSession = async (): Promise<boolean> => {
+          if (botSessionCached === undefined) botSessionCached = await this.isBotSessionInTx(c, cur)
+          return botSessionCached
+        }
+        const curStream = this.textStreams.get(sessionId)
+        let stagedStream: { messageId?: string | undefined; buf: string } | undefined = curStream ? { ...curStream } : undefined
+        const curTurnText = this.turnTextStates.get(sessionId)
+        let stagedTurnText: TurnTextState | undefined = curTurnText ? { ...curTurnText } : undefined
+        const ensureTurnText = (startedInMemory: boolean): TurnTextState => {
+          if (!stagedTurnText) {
+            stagedTurnText = { sawVisibleText: false, sawSilent: false, lastTextWasSilent: false, startedInMemory }
+          }
+          return stagedTurnText
+        }
+        const flushStagedStream = (): void => {
+          if (!stagedStream) return
+          const trimmed = stagedStream.buf.trim()
+          if (trimmed !== '') {
+            const ts = ensureTurnText(false)
+            if (isSilentNoReplyText(trimmed)) {
+              ts.sawSilent = true
+              ts.lastTextWasSilent = true
+            } else {
+              ts.sawVisibleText = true
+              ts.lastTextWasSilent = false
+            }
+          }
+          stagedStream = undefined
+        }
+        const canTrackUnread = cur.kind === 'normal' && cur.worker !== true && cur.state !== 'archived'
         const events: SessionEvent[] = []
         const cols = { seq: [] as number[], ap: [] as string[], kind: [] as string[], payload: [] as string[], src: [] as (string | null)[], ss: [] as (string | null)[], sq: [] as (number | null)[], ix: [] as (number | null)[], ra: [] as number[] }
         for (const rawDraft of toInsert) {
@@ -775,32 +948,83 @@ export class SessionStore {
               if (typeof d.planMode === 'boolean' && d.planMode !== nextPlanMode) { nextPlanMode = d.planMode; metaChanged = true }
               if (typeof d.modeId === 'string' && d.modeId !== '' && d.modeId !== nextModeId) { nextModeId = d.modeId; metaChanged = true }
             }
-          }
-          if (cur.privacy === 'normal' && d.agentPath.length === 0) {
-            if (d.kind === 'turn_started' || d.kind === 'tool_call_started') {
-              this.textStreams.delete(sessionId)
+
+            if (d.kind === 'turn_started' || d.kind === 'turn_active') {
+              stagedStream = undefined
+              stagedTurnText = { sawVisibleText: false, sawSilent: false, lastTextWasSilent: false, startedInMemory: true }
+            } else if (d.kind === 'tool_call_started' || d.kind === 'text_end') {
+              flushStagedStream()
             } else if (d.kind === 'user_message') {
-              this.textStreams.delete(sessionId)
-              const p = collapsePreview(d.input)
-              if (p !== '') nextPreview = p
-              else if (d.attachments?.length) {
-                const ap = collapsePreview(d.attachments.map((a) => `[${a.name}]`).join(' '))
-                if (ap !== '') nextPreview = ap
+              stagedStream = undefined
+              if (cur.privacy === 'normal') {
+                const p = collapsePreview(d.input)
+                if (p !== '') nextPreview = p
+                else if (d.attachments?.length) {
+                  const ap = collapsePreview(d.attachments.map((a) => `[${a.name}]`).join(' '))
+                  if (ap !== '') nextPreview = ap
+                }
               }
             } else if (d.kind === 'text_delta') {
-              let st = this.textStreams.get(sessionId)
-              if (!st || (d.messageId !== undefined && st.messageId !== undefined && st.messageId !== d.messageId)) {
-                st = { messageId: d.messageId, buf: '' }
-              } else if (d.messageId !== undefined && st.messageId === undefined) {
-                st.messageId = d.messageId
+              if (stagedStream && d.messageId !== undefined && stagedStream.messageId !== undefined && stagedStream.messageId !== d.messageId) {
+                flushStagedStream()
               }
-              if (st.buf.length < 600) st.buf += d.text
-              this.textStreams.set(sessionId, st)
-              const p = collapsePreview(st.buf)
-              const cleanP = p.replace(/^`+|`+$/g, '').trim()
-              if (p !== '' && !/^\[(?:NO_REPLY|PASS)\]$/i.test(cleanP)) nextPreview = p
+              if (!stagedStream) {
+                stagedStream = { messageId: d.messageId, buf: '' }
+              } else if (d.messageId !== undefined && stagedStream.messageId === undefined) {
+                stagedStream.messageId = d.messageId
+              }
+              if (stagedStream.buf.length < 600) stagedStream.buf += d.text
+              if (cur.privacy === 'normal') {
+                const p = collapsePreview(stagedStream.buf)
+                if (p !== '' && !isSilentNoReplyText(p)) nextPreview = p
+              }
+            } else if (d.kind === 'turn_yielded') {
+              flushStagedStream()
+              if (canTrackUnread && stagedTurnText?.sawVisibleText && !stagedTurnText.lastTextWasSilent) {
+                shouldAdvanceUnread = true
+              }
             } else if (d.kind === 'turn_ended') {
-              this.textStreams.delete(sessionId)
+              flushStagedStream()
+              const turnText = stagedTurnText
+              stagedTurnText = undefined
+              const outcomeReason = extractTurnReason({
+                kind: d.kind,
+                agentPath: d.agentPath,
+                reason: (d as { reason?: unknown }).reason,
+                outcome: (d as { outcome?: unknown }).outcome,
+              })
+              if (canTrackUnread && outcomeReason !== 'cancelled') {
+                let sawVisible = turnText?.sawVisibleText === true
+                let sawSilent = turnText?.sawSilent === true
+                let lastSilent = turnText?.lastTextWasSilent === true
+                if (!sawVisible && !sawSilent && turnText?.startedInMemory !== true) {
+                  const persisted = await this.inspectPersistedTurnTextInTx(c, sessionId)
+                  sawVisible = persisted.sawVisibleText
+                  sawSilent = persisted.sawSilent
+                  lastSilent = persisted.lastTextWasSilent
+                }
+                if (lastSilent) {
+                  // Explicit `[NO_REPLY]` / `[PASS]` silent absorption: never mark unread.
+                } else if (sawVisible) {
+                  shouldAdvanceUnread = true
+                } else if (!sawSilent && deviceId !== null) {
+                  // Zero-text completed/failed turn from a device runtime: non-Bot execution sessions still mark
+                  // unread on completion, while Bots only notify unread when they actually produce a visible reply.
+                  if (!(await checkIsBotSession())) shouldAdvanceUnread = true
+                }
+              }
+            } else if (d.kind === 'message') {
+              const isDispatchReceipt = d.source?.streamId === 'dispatch-receipts'
+                || (typeof d.id === 'string' && d.id.startsWith('receipt:'))
+              if (
+                canTrackUnread
+                && d.role === 'agent'
+                && !isDispatchReceipt
+                && !isSilentNoReplyText(d.text ?? '')
+                && ((typeof d.text === 'string' && d.text.trim() !== '') || d.card !== undefined)
+              ) {
+                shouldAdvanceUnread = true
+              }
             }
           }
           events.push({ ...(d as object), seq } as unknown as SessionEvent)
@@ -825,13 +1049,29 @@ export class SessionStore {
         const nextBgJson = JSON.stringify(nextBgTasks)
         if (nextWorkingMode !== prevWorkingMode || nextBgJson !== prevBgJson) metaChanged = true
         // `last_at` is indexed, so touching it makes every row update non-HOT (a new entry in each of the table's indexes).
-        // A batch of pure streaming deltas within LAST_AT_COALESCE_MS of the stored value leaves it as is; any other
-        // event (turn boundaries, messages, tool calls, requests) still moves it to the exact append time.
-        const coalesceLastAt = t - cur.last_at < LAST_AT_COALESCE_MS && state === cur.state && toInsert.every((d) => STREAMING_KINDS.has(d.kind))
+        // Leave `last_at` untouched for:
+        //  1) pure streaming deltas within LAST_AT_COALESCE_MS,
+        //  2) passive metadata/lifecycle/idle-subagent batches (e.g. startup eager-resume `mode_changed` / `session_linked`),
+        //  3) hub-synthesized aborted reconciliation closures (runtime restart / offline stale finalization).
+        const turnActiveEither = cur.turn_active || ds.turnActive
+        const passiveBatch = toInsert.every((d) => isPassiveActivityEvent(d, turnActiveEither))
+        const abortedReconcileBatch = deviceId === null && toInsert.every(isAbortedHubReconcileEvent)
+        const coalesceLastAt = (t - cur.last_at < LAST_AT_COALESCE_MS && state === cur.state && toInsert.every((d) => STREAMING_KINDS.has(d.kind)))
+          || passiveBatch
+          || abortedReconcileBatch
         const nextLastAt = coalesceLastAt ? cur.last_at : Math.max(cur.last_at, t)
+        const curLastUnread = Number(cur.last_unread_at ?? 0) || 0
+        const curLastRead = Number(cur.last_read_at ?? 0) || 0
+        let nextLastUnreadAt = curLastUnread
+        if (shouldAdvanceUnread && state !== 'archived') {
+          const candidate = Math.max(t, curLastUnread)
+          nextLastUnreadAt = candidate <= curLastRead ? curLastRead + 1 : candidate
+        }
+        const unreadAdvanced = nextLastUnreadAt > curLastUnread
         await c.query(
           `UPDATE sessions SET last_seq=$2, last_at=GREATEST(last_at,$3), last_source=$4, turn_active=$5, turn_count=$6, pending_requests=$7, state=$8,
                   last_turn_reason=$9, last_preview=$11, working_mode=$18, background_tasks=$19::jsonb,
+                  last_unread_at=GREATEST(last_unread_at,$20),
                   title=CASE WHEN $10::text IS NULL THEN title ELSE $10::text END,
                   title_source=CASE WHEN $10::text IS NULL THEN title_source ELSE 'auto' END,
                   plan_mode=CASE WHEN $12::boolean THEN $13::boolean ELSE plan_mode END,
@@ -844,10 +1084,10 @@ export class SessionStore {
             // A catalog is written only when this batch replaced it (catalogs are only ever replaced by another array).
             modesChanged && nextAvailableModes !== null ? JSON.stringify(nextAvailableModes) : null,
             commandsChanged && nextCommands !== null ? JSON.stringify(nextCommands) : null,
-            nextWorkingMode, nextBgJson])
+            nextWorkingMode, nextBgJson, nextLastUnreadAt])
         // A full meta (with catalogs) is needed only when it will be published through onMeta.
-        if (state !== cur.state || metaChanged || autoTitle !== undefined) await loadCatalogs()
-        const meta = rowToMeta({ ...cur, last_seq: seq, last_at: nextLastAt, turn_active: ds.turnActive, turn_count: ds.turnCount, pending_requests: ds.pending, state, last_turn_reason: nextLastTurnReason, last_preview: nextPreview,
+        if (state !== cur.state || metaChanged || autoTitle !== undefined || unreadAdvanced) await loadCatalogs()
+        const meta = rowToMeta({ ...cur, last_seq: seq, last_at: nextLastAt, last_unread_at: nextLastUnreadAt, turn_active: ds.turnActive, turn_count: ds.turnCount, pending_requests: ds.pending, state, last_turn_reason: nextLastTurnReason, last_preview: nextPreview,
           working_mode: nextWorkingMode, background_tasks: nextBgTasks,
           ...(metaChanged ? {
             plan_mode: nextPlanMode,
@@ -857,11 +1097,17 @@ export class SessionStore {
             ...(commandsChanged ? { commands: nextCommands } : {}),
           } : {}),
           ...(autoTitle !== undefined ? { title: autoTitle, title_source: 'auto' as TitleSource } : {}) })
-        return { cur, events, duplicates, meta, accepted: events.length, titled: autoTitle !== undefined, metaChanged }
+        return { cur, events, duplicates, meta, accepted: events.length, titled: autoTitle !== undefined, metaChanged, unreadAdvanced, nextStream: stagedStream ?? null, nextTurnText: stagedTurnText ?? null }
       })
+      if (res.accepted > 0) {
+        if (res.nextStream) this.textStreams.set(sessionId, res.nextStream)
+        else this.textStreams.delete(sessionId)
+        if (res.nextTurnText) this.turnTextStates.set(sessionId, res.nextTurnText)
+        else this.turnTextStates.delete(sessionId)
+      }
       this.stats.appendBatches++; this.stats.appended += res.accepted; this.stats.duplicates += res.duplicates
       if (res.events.length > 0) this.emit('onEvents', { sessionId, events: res.events, meta: res.meta })
-      if (res.events.length > 0 && (res.titled || res.meta.state !== res.cur.state || res.metaChanged)) this.emit('onMeta', res.meta)
+      if (res.events.length > 0 && (res.titled || res.meta.state !== res.cur.state || res.metaChanged || res.unreadAdvanced)) this.emit('onMeta', res.meta)
       return { lastSeq: res.meta.lastSeq ?? res.cur.last_seq, accepted: res.accepted, duplicates: res.duplicates }
     })
   }
@@ -1094,18 +1340,24 @@ export class SessionStore {
     title: string
     executionMode: 'server' | 'local'
     executorKind: 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp' | 'custom'
+    permissionMode?: 'read' | 'write' | 'full' | undefined
+    modeId?: string | null | undefined
     switchId?: string | null
     reboundAt?: number | undefined
   }): Promise<SessionRow> {
     const id = newId('ses')
     const now = input.reboundAt ?? this.now()
-    const writes = input.executorKind !== 'external-mcp'
-    const permissionMode = writes ? 'write' : 'read'
+    const permissionMode: 'read' | 'write' | 'full' = input.executorKind === 'external-mcp'
+      ? 'read'
+      : (input.permissionMode ?? 'full')
+    const modeId = input.executorKind === 'external-mcp' ? null : (input.modeId ?? null)
+    const planMode = modeId === 'plan'
+    const writes = permissionMode !== 'read'
     const row = (await this.db.query<SessionRow>(
       `INSERT INTO sessions(
-         id, agent_id, device_id, title, title_source, state, started_by, writes, permission_mode, privacy, kind,
+         id, agent_id, device_id, title, title_source, state, started_by, writes, permission_mode, mode_id, plan_mode, privacy, kind,
          worker, created_at, last_at, last_read_at, bot_id, execution_mode, executor_kind, rebound_at, rebound_switch_id
-       ) VALUES ($1,$2,$3,$4,'user','idle','you',$5,$6,'normal','normal',false,$7,$7,$7,$8,$9,$10,$11,$12)
+       ) VALUES ($1,$2,$3,$4,'user','idle','you',$5,$6,$13,$14,'normal','normal',false,$7,$7,$7,$8,$9,$10,$11,$12)
        RETURNING ${SESSION_COLS}`,
       [
         id,
@@ -1120,6 +1372,8 @@ export class SessionStore {
         input.executorKind,
         input.switchId ? now : null,
         input.switchId ?? null,
+        modeId,
+        planMode,
       ],
     )).rows[0]!
     this.emit('onMeta', rowToMeta(row))
@@ -1144,11 +1398,17 @@ export class SessionStore {
       reboundAt?: number | undefined
       switchId?: string | null | undefined
       clearModelEffort?: boolean | undefined
+      permissionMode?: 'read' | 'write' | 'full' | undefined
+      modeId?: string | null | undefined
       noticeText?: string | undefined
     },
   ): Promise<{ meta: SessionMeta; previous: { deviceId: string | null; agentId: string; engineRef: string | null; lastSeq: number; turnCount: number; queue: SessionQueueState['items'] } }> {
     const reboundAt = target.reboundAt ?? this.now()
     const clearModelEffort = target.clearModelEffort === true
+    const nextPerm = target.permissionMode ?? null
+    const hasExplicitModeId = target.modeId !== undefined
+    const nextModeId = target.modeId ?? null
+    const nextPlanMode = hasExplicitModeId ? nextModeId === 'plan' : null
     const out = await this.lanes.run(sessionId, () => this.db.tx(async (c) => {
       const cur = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
       if (!cur) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
@@ -1169,9 +1429,12 @@ export class SessionStore {
                 rebound_switch_id = COALESCE($11, rebound_switch_id),
                 model = CASE WHEN $12::boolean THEN NULL ELSE model END,
                 effort = CASE WHEN $12::boolean THEN NULL ELSE effort END,
+                mode_id = CASE WHEN $14::boolean THEN $15::text WHEN $12::boolean THEN NULL ELSE mode_id END,
+                plan_mode = CASE WHEN $16::boolean IS NOT NULL THEN $16::boolean WHEN $12::boolean THEN false ELSE plan_mode END,
+                permission_mode = COALESCE($13::text, permission_mode),
                 state = $9,
                 turn_active = false,
-                writes = false,
+                writes = CASE WHEN $13::text IS NOT NULL THEN ($13::text <> 'read') ELSE false END,
                 queue_revision = $10,
                 last_at = GREATEST(last_at, $8)
           WHERE id = $1
@@ -1189,6 +1452,10 @@ export class SessionStore {
           nextQueueRev,
           target.switchId ?? null,
           clearModelEffort,
+          nextPerm,
+          hasExplicitModeId,
+          nextModeId,
+          nextPlanMode,
         ],
       )).rows[0]!
       await c.query(
@@ -1315,8 +1582,9 @@ export class SessionStore {
       if (!s) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
       this.bumpTimelineEpoch(sessionId)
       await c.query(`DELETE FROM session_events WHERE session_id=$1`, [sessionId])
-      await c.query(`UPDATE sessions SET reset_seq=last_seq, turn_active=false, turn_count=0, pending_requests='[]', last_source=NULL, last_turn_reason=NULL, last_preview=NULL, working_mode=NULL, background_tasks='[]'::jsonb WHERE id=$1`, [sessionId])
+      await c.query(`UPDATE sessions SET reset_seq=last_seq, turn_active=false, turn_count=0, pending_requests='[]', last_source=NULL, last_turn_reason=NULL, last_preview=NULL, working_mode=NULL, background_tasks='[]'::jsonb, last_unread_at=0 WHERE id=$1`, [sessionId])
       this.textStreams.delete(sessionId)
+      this.turnTextStates.delete(sessionId)
       return s.last_seq
     }).finally(() => this.bumpTimelineEpoch(sessionId)))
     this.emit('onReset', sessionId, resetSeq)

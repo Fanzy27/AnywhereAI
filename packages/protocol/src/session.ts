@@ -52,6 +52,8 @@ export const SessionMetaSchema = looseObject({
   lastAt: EpochMs.optional(),
   /** Cross-device read watermark (epoch ms); synced across desktop & mobile clients. */
   lastReadAt: EpochMs.optional(),
+  /** Timestamp (epoch ms) of the latest user-facing reply/completion eligible to trigger an unread dot (0 = none yet). */
+  lastUnreadAt: EpochMs.optional(),
   /** Highest durable event seq stored for this session. */
   lastSeq: Seq.optional(),
   /** Number of completed turns. */

@@ -11,7 +11,10 @@ import { CHIEF_BOT_ID } from '@anywhereai/docs'
 import {
   ProtocolError,
   isExternalBotRoleAllowed,
+  nativeModeForTier,
+  resolveTierForNativeMode,
   type AgentDecl,
+  type BotPermissionMode,
   type BotSwitchHandoffMode,
   type BotSwitchHandoffSummary,
   type BotSwitchModeRequest,
@@ -423,6 +426,40 @@ export async function executeBotModeSwitch(
   // Cold-start safety: if this Bot/Chief had no primary session yet, provision one immediately so
   // wakes, Web/Mobile/Desktop Pet views, and future handoffs have a durable anchor.
   let createdPrimarySession = false
+  if ((req.permissionMode !== undefined || req.permissionModeId !== undefined) && (bot.kind === 'monitor' || bot.kind === 'reporter')) {
+    throw new ProtocolError('E_FORBIDDEN', 'built-in worker bot permission mode is locked', { botId: bot.id, kind: bot.kind })
+  }
+  const targetPermEngine = targetExecutorKind === 'dsh-builtin' ? 'dsh' : (targetExecutorEngine ?? 'dsh')
+  const rawReqModeId = req.permissionModeId === undefined
+    ? undefined
+    : (req.permissionModeId === null ? null : (req.permissionModeId.trim() || null))
+  let effectiveBotPermission: BotPermissionMode
+  let effectiveBotModeId: string | null
+  if (targetExecutorKind === 'external-mcp') {
+    effectiveBotPermission = 'read'
+    effectiveBotModeId = null
+  } else if (bot.kind === 'monitor') {
+    effectiveBotPermission = 'read'
+    effectiveBotModeId = null
+  } else if (bot.kind === 'reporter') {
+    effectiveBotPermission = 'write'
+    effectiveBotModeId = null
+  } else if (rawReqModeId !== undefined) {
+    effectiveBotModeId = rawReqModeId
+    effectiveBotPermission = req.permissionMode
+      ?? (rawReqModeId ? resolveTierForNativeMode(targetPermEngine, rawReqModeId) : undefined)
+      ?? bot.permissionMode
+      ?? 'full'
+  } else if (req.permissionMode !== undefined) {
+    effectiveBotPermission = req.permissionMode
+    effectiveBotModeId = nativeModeForTier(targetPermEngine, effectiveBotPermission) ?? null
+  } else if (engineChanged) {
+    effectiveBotPermission = bot.permissionMode ?? 'full'
+    effectiveBotModeId = nativeModeForTier(targetPermEngine, effectiveBotPermission) ?? null
+  } else {
+    effectiveBotPermission = bot.permissionMode ?? 'full'
+    effectiveBotModeId = bot.permissionModeId ?? nativeModeForTier(targetPermEngine, effectiveBotPermission) ?? null
+  }
   if (!sess) {
     sess = await hub.store.createBotPrimarySession({
       botId: bot.id,
@@ -431,6 +468,8 @@ export async function executeBotModeSwitch(
       title: bot.name,
       executionMode: targetMode,
       executorKind: targetExecutorKind,
+      permissionMode: effectiveBotPermission,
+      modeId: effectiveBotModeId,
       switchId: sameRuntime ? null : switchId,
       reboundAt: now,
     })
@@ -488,6 +527,8 @@ export async function executeBotModeSwitch(
       reboundAt: now,
       switchId: sameRuntime ? null : switchId,
       clearModelEffort: engineChanged,
+      permissionMode: effectiveBotPermission,
+      modeId: effectiveBotModeId,
       noticeText: `Execution mode switched: ${fromLabel} → ${toLabel}（${handoffMeta}会话历史、长期记忆、卡片与队列已无损保留${docHint}）。`,
     })
     sessionRebound = true
@@ -520,6 +561,8 @@ export async function executeBotModeSwitch(
               primary_session_id = COALESCE($7, primary_session_id),
               model = CASE WHEN $12::boolean THEN NULL ELSE model END,
               effort = CASE WHEN $12::boolean THEN NULL ELSE effort END,
+              permission_mode = $13,
+              permission_mode_id = $14,
               declared_capabilities = $8::jsonb,
               capability_status = $9,
               capability_report = $10::jsonb,
@@ -541,6 +584,8 @@ export async function executeBotModeSwitch(
         JSON.stringify(parity),
         now,
         engineChanged,
+        effectiveBotPermission,
+        effectiveBotModeId,
       ],
     )
     await c.query(
