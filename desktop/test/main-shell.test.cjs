@@ -687,3 +687,43 @@ test('main-shell: startDesktopShell boots cleanly on fresh install without prefe
   assert.ok(Array.isArray(enMenu), 'expected application menu template when preferences.json exists')
   assert.ok(enMenu.some((m) => m.label === 'File'), `expected en File menu when prefs lang=en, got ${JSON.stringify(enMenu.map((m) => m.label))}`)
 })
+
+// Regression: updater downloads used Node's global fetch, which ignores the OS
+// system proxy. The shell must hand both updaters an Electron net.fetch wrapper.
+test('main-shell: createSystemProxyFetch routes through net.fetch without cookies and falls back cleanly', async () => {
+  assert.equal(typeof mainShell.createSystemProxyFetch, 'function')
+
+  const calls = []
+  const fakeNet = {
+    fetch: async (input, init) => {
+      calls.push([input, init])
+      return { ok: true, status: 200 }
+    },
+  }
+  const fetchImpl = mainShell.createSystemProxyFetch(fakeNet, async () => ({ ok: false }))
+  const ctl = new AbortController()
+  const res = await fetchImpl('https://example.com/anywhereai.zip', {
+    method: 'GET',
+    headers: { accept: 'application/octet-stream' },
+    redirect: 'manual',
+    signal: ctl.signal,
+  })
+  assert.equal(res.status, 200)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0][0], 'https://example.com/anywhereai.zip')
+  assert.equal(calls[0][1].method, 'GET')
+  assert.equal(calls[0][1].redirect, 'manual', 'manual redirect handling must be preserved for safe-redirect checks')
+  assert.equal(calls[0][1].signal, ctl.signal, 'abort signal must be forwarded for download cancellation/timeouts')
+  assert.equal(calls[0][1].credentials, 'omit', 'public update downloads must not attach session cookies')
+  assert.equal(calls[0][1].bypassCustomProtocolHandlers, true)
+
+  // No net module (tests / non-Electron hosts): fall back to the provided fetch.
+  const fallback = async () => ({ ok: true, status: 204 })
+  assert.equal(mainShell.createSystemProxyFetch(null, fallback), fallback)
+  assert.equal(mainShell.createSystemProxyFetch({}, fallback), fallback)
+
+  // Both updaters in the shell are wired with the proxy-aware fetch.
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.cjs'), 'utf8')
+  assert.match(src, /const updaterFetch = createSystemProxyFetch\(net\)/)
+  assert.equal((src.match(/fetchImpl: updaterFetch/g) || []).length, 2, 'app updater and web hot updater both use updaterFetch')
+})

@@ -23,6 +23,22 @@ const ALLOWED_DEEP_PAGES = new Set(['today', 'inbox', 'chat', 'calendar', 'docs'
 const CONNECT_CODE_RE = /^[A-Za-z0-9-]{4,64}$/
 
 // ---------- pure shell helpers (exported for unit tests; zero Electron dependency) ----------
+// Node's global fetch (undici) ignores the OS system proxy, so updater downloads
+// crawl or fail on proxied networks (e.g. Windows system proxy). Electron's
+// net.fetch goes through Chromium's network stack, which honours the system
+// proxy / PAC / WPAD configuration. Wrap it as the fetchImpl the updaters
+// already accept; fall back to the global fetch when net is unavailable.
+function createSystemProxyFetch(netModule, fallbackFetch = globalThis.fetch) {
+  if (!netModule || typeof netModule.fetch !== 'function') return fallbackFetch
+  return (input, init = {}) => netModule.fetch(input, {
+    ...init,
+    // Update artifacts are public downloads: never attach session cookies,
+    // and never let a custom protocol handler intercept the request.
+    credentials: 'omit',
+    bypassCustomProtocolHandlers: true,
+  })
+}
+
 function parseWindowState(raw) {
   let obj = raw
   if (typeof raw === 'string') {
@@ -665,7 +681,7 @@ function createQuitCoordinator({
 }
 
 function startDesktopShell() {
-  const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, nativeTheme, powerMonitor, screen, shell, session, dialog, safeStorage, clipboard, systemPreferences, desktopCapturer, utilityProcess } = require('electron')
+  const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, nativeTheme, net, powerMonitor, screen, shell, session, dialog, safeStorage, clipboard, systemPreferences, desktopCapturer, utilityProcess } = require('electron')
   const { registerDeviceIpc } = require('./device-node.cjs')
   const { createSetupRuntime } = require('./setup.cjs')
   const { createBootstrapAgentManager } = require('./bootstrap-agent.cjs')
@@ -1065,9 +1081,12 @@ function startDesktopShell() {
 
   let appUpdater = null
   const enableWebHotUpdater = (!DEV && app.isPackaged) || process.env.AA_ENABLE_WEB_HOT_UPDATE === '1'
+  // Updater downloads must honour the OS system proxy (see createSystemProxyFetch).
+  const updaterFetch = createSystemProxyFetch(net)
   const webHotUpdater = enableWebHotUpdater
     ? createWebHotUpdater({
         app,
+        fetchImpl: updaterFetch,
         builtinWebDir: path.dirname(WEB_INDEX),
         onReloadWindow: () => {
           try { win?.webContents?.reloadIgnoringCache?.() } catch { /* window closed */ }
@@ -1212,6 +1231,7 @@ function startDesktopShell() {
   let serverUpdater = null
   appUpdater = createAppUpdater({
     app,
+    fetchImpl: updaterFetch,
     openExternal,
     webHotUpdater,
     autoDownload: process.env.AA_DISABLE_AUTO_UPDATE_DOWNLOAD !== '1',
@@ -1604,5 +1624,6 @@ module.exports = {
   shouldHideMainWindowOnClose,
   buildAppMenuTemplate,
   buildEditableContextMenuTemplate,
+  createSystemProxyFetch,
   startDesktopShell,
 }
