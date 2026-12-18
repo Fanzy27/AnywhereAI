@@ -266,6 +266,7 @@ export default {
   "mcp.cat.paypal": "查询订单、账单与交易记录",
   "mcp.cat.square": "收款订单、商品目录与门店数据",
   "mcp.cat.exa": "面向 AI 的高质量全网语义搜索",
+  "mcp.cat.healthvietnam": "只读 WHO 亚太临床计算器与多语言医学指南（仅供科普参考）",
   "mcp.cat.tavily": "联网研究、网页提取与深度抓取",
   "mcp.cat.firecrawl": "网页正文抓取与站点结构化爬取",
   "mcp.cat.filesystem": "读写本机指定目录下的文件",
