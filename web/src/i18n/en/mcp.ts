@@ -266,6 +266,7 @@ export default {
   "mcp.cat.paypal": "Look up orders, invoices, and transactions",
   "mcp.cat.square": "Access payments, catalog, and store operations",
   "mcp.cat.exa": "AI-native semantic web search and research",
+  "mcp.cat.healthvietnam": "Read-only WHO Asia-Pacific clinical calculators and medical guides (non-diagnostic)",
   "mcp.cat.tavily": "Web research, extraction, and site crawling",
   "mcp.cat.firecrawl": "Scrape and crawl web pages into clean Markdown",
   "mcp.cat.filesystem": "Read and write files in a local folder",

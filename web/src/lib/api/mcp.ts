@@ -1253,6 +1253,17 @@ export const MCP_CATALOG: readonly McpCatalogPreset[] = [
     keywords: ['search', 'web', 'research', 'ai', '搜索', '联网'],
   },
   {
+    id: 'healthvietnam',
+    slug: 'healthvietnam',
+    name: 'Health Vietnam',
+    category: 'research',
+    descKey: 'mcp.cat.healthvietnam',
+    transport: 'streamable-http',
+    url: 'https://healthvietnam.com/mcp',
+    authType: 'none',
+    keywords: ['health', 'medical', 'clinical', 'calculator', 'vietnam', 'who', '医疗', '健康'],
+  },
+  {
     id: 'tavily',
     slug: 'tavily',
     name: 'Tavily',
