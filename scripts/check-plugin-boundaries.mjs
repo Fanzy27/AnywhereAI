@@ -278,6 +278,17 @@ if (existsSync(MIG_DIR)) {
       }
     }
   }
+  const f102 = join(MIG_DIR, '0102_plugin_sidecar_and_sdui_phase2a.sql')
+  if (!existsSync(f102)) {
+    fail('migration-guard', f102, 'Missing 0.2.0 Phase 2A sidecar & storage migration 0102_plugin_sidecar_and_sdui_phase2a.sql')
+  } else {
+    const sql102 = readFileSync(f102, 'utf8')
+    for (const tbl of ['plugin_placements', 'plugin_kv_store', 'plugin_collections', 'plugin_blobs']) {
+      if (!new RegExp(`CREATE\\s+TABLE\\s+IF\\s+NOT\\s+EXISTS\\s+${tbl}\\b`, 'i').test(sql102)) {
+        fail('migration-guard', f102, `0102_plugin_sidecar_and_sdui_phase2a.sql missing idempotent table ${tbl}`)
+      }
+    }
+  }
 }
 
 // =========================================================================

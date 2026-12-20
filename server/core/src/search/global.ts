@@ -562,6 +562,7 @@ export async function runGlobalSearch(
 
   const searchSourcesBucket = async (): Promise<GlobalSearchSourceHit[]> => {
     if (!types.has('source')) return []
+    if (!deps.hub.plugins.isActiveOrUnbootstrapped('anywhere.sources')) return []
     const srcSvc = deps.hub.sources?.service ?? new SourcesService(deps.hub.db)
     const allSources = await srcSvc.list()
     return allSources

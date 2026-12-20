@@ -7,6 +7,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError, isApiError } from './client'
 import { hubClient } from './index'
 import { useHub } from './hub'
+import { usePluginEnabled } from '../../kernel/uiRegistry'
 
 export interface MonitorWindow {
   id: string
@@ -150,17 +151,19 @@ export interface LiveMonitor { data: MonitorData | null; loading: boolean; error
 /** Monitor status for the Sources screen (30 s poll while a hub is configured). */
 export function useMonitor(): LiveMonitor {
   const hub = useHub()
-  const on = hub !== null
+  const sourcesEnabled = usePluginEnabled('anywhere.sources')
+  const on = hub !== null && sourcesEnabled
   const [data, setData] = useState<MonitorData | null>(null)
   const [loading, setLoading] = useState(on)
   const [error, setError] = useState<ApiError | null>(null)
   const alive = useRef(true)
   const hubRef = useRef(hub); hubRef.current = hub
+  const sourcesEnabledRef = useRef(sourcesEnabled); sourcesEnabledRef.current = sourcesEnabled
   const lastAt = useRef(0)
   const hasData = useRef(false)
 
   const load = useCallback(async (opts: { silent?: boolean } = {}): Promise<void> => {
-    if (!hubRef.current) return
+    if (!hubRef.current || !sourcesEnabledRef.current) return
     if (!opts.silent) setLoading(true)
     try {
       const next = await getMonitor()
@@ -168,7 +171,12 @@ export function useMonitor(): LiveMonitor {
       setData(next); setError(null); lastAt.current = Date.now(); hasData.current = true
     } catch (e) {
       if (!alive.current) return
-      setError(isApiError(e) ? e : new ApiError('E_NETWORK', 'hub unreachable'))
+      const err = isApiError(e) ? e : new ApiError('E_NETWORK', 'hub unreachable')
+      if (err.code === 'E_PLUGIN_DISABLED') {
+        setData(null); setError(null); hasData.current = false
+      } else {
+        setError(err)
+      }
     } finally {
       if (alive.current && !opts.silent) setLoading(false)
     }

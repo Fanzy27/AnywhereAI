@@ -2029,6 +2029,8 @@ class CodexHost {
         permissionMode: t.planMode ? 'read' : (tierForNativeMode('codex', t.modeId) ?? activeBotRt.permissionMode),
         permissionModeId: t.planMode ? 'plan' : (t.modeId ?? activeBotRt.permissionModeId),
         ...(activeBotRt.executionStance ? { executionStance: activeBotRt.executionStance } : {}),
+        ...(activeBotRt.nativeToolPolicy ? { nativeToolPolicy: activeBotRt.nativeToolPolicy } : {}),
+        ...(activeBotRt.headless !== undefined ? { headless: activeBotRt.headless } : {}),
       })
       if (decision.action === 'deny') {
         return Promise.resolve(refusalFor(method))
@@ -2448,7 +2450,7 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
           ...(spec.args ? { args: [...spec.args] } : {}),
           env: { ...opts.botRuntime.isolatedEnv },
         }
-        const hostKey = `${opts.botRuntime.botId}\u0000${opts.botRuntime.configDir}\u0000${opts.botRuntime.botToken.slice(-8)}\u0000${opts.botRuntime.permissionMode}\u0000${opts.botRuntime.permissionModeId ?? ''}\u0000${opts.botRuntime.executionStance ?? ''}`
+        const hostKey = `${opts.botRuntime.botId}\u0000${opts.botRuntime.configDir}\u0000${opts.botRuntime.botToken.slice(-8)}\u0000${opts.botRuntime.permissionMode}\u0000${opts.botRuntime.permissionModeId ?? ''}\u0000${opts.botRuntime.executionStance ?? ''}\u0000${opts.botRuntime.nativeToolPolicy ?? ''}\u0000${opts.botRuntime.headless ? '1' : '0'}`
         let existingBotHost = botHosts.get(hostKey)
         if (!existingBotHost) {
           // Close any superseded host for this same botId (e.g. rotated token / config change)
@@ -2475,8 +2477,15 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
       const botPermissionTier = opts.botRuntime?.permissionMode ?? 'full'
       const effectiveTier = opts.botRuntime ? botPermissionTier : (opts.mode ?? 'full')
       const botPlanOpen = Boolean(opts.botRuntime && (requestedBotModeId === 'plan' || opts.planMode === true))
-      const isDelegateOnly = opts.botRuntime?.executionStance === 'delegate_only'
-      const botSandbox = isDelegateOnly ? 'read-only' : (botPlanOpen ? 'read-only' : (explicitProf ? explicitProf.sandbox : SANDBOX[botPermissionTier]))
+      const isReadonlyPolicyBot =
+        opts.botRuntime?.executionStance === 'delegate_only'
+        || opts.botRuntime?.executionStance === 'readonly_mcp'
+        || opts.botRuntime?.executionStance === 'vault_mcp_only'
+        || opts.botRuntime?.executionStance === 'scoped_mcp_only'
+        || opts.botRuntime?.nativeToolPolicy === 'deny_all'
+        || opts.botRuntime?.nativeToolPolicy === 'readonly_sandbox'
+        || (opts.botRuntime?.headless === true && opts.botRuntime?.nativeToolPolicy !== 'project_scoped' && opts.botRuntime?.nativeToolPolicy !== 'full')
+      const botSandbox = isReadonlyPolicyBot ? 'read-only' : (botPlanOpen ? 'read-only' : (explicitProf ? explicitProf.sandbox : SANDBOX[botPermissionTier]))
       const effectiveModel = opts.model && opts.model !== 'default' ? opts.model : opts.botRuntime?.providerAuth?.model
       const effectiveInstructions = opts.botRuntime ? opts.botRuntime.systemContract : opts.system
       const params = {

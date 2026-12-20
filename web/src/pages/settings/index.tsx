@@ -189,7 +189,12 @@ export default function Page({ param, query, go }: PageProps) {
   const hubOn = useLiveMode()
   const widgetConfig = useWidgetConfig()
   const reportsEnabled = usePluginEnabled('anywhere.reports')
-  const isSectionVisible = useCallback((id: SectionId): boolean => !(id === 'daily' && !reportsEnabled), [reportsEnabled])
+  const sourcesEnabled = usePluginEnabled('anywhere.sources')
+  const isSectionVisible = useCallback(
+    (id: SectionId): boolean =>
+      !(id === 'daily' && !reportsEnabled) && !(id === 'sources' && !sourcesEnabled),
+    [reportsEnabled, sourcesEnabled],
+  )
 
   const section: SectionId | undefined = (ALL as string[]).includes(param ?? '') ? (param as SectionId) : undefined
   const [navQuery, setNavQuery] = useState('')
@@ -209,6 +214,14 @@ export default function Page({ param, query, go }: PageProps) {
         <div className="settings-section" data-testid="settings-plugin-disabled">
           <p className="settings-hint"><strong>{t('plugins.disabled.sectionTitle')}</strong></p>
           <p className="settings-hint">{t('plugins.disabled.sectionBody', { plugin: 'anywhere.reports' })}</p>
+        </div>
+      )
+    }
+    if (sec === 'sources' && !sourcesEnabled) {
+      return (
+        <div className="settings-section" data-testid="settings-plugin-disabled">
+          <p className="settings-hint"><strong>{t('plugins.disabled.sectionTitle')}</strong></p>
+          <p className="settings-hint">{t('plugins.disabled.sectionBody', { plugin: 'anywhere.sources' })}</p>
         </div>
       )
     }
@@ -315,7 +328,7 @@ export default function Page({ param, query, go }: PageProps) {
                 {row('docs', FileText, 't-blue', t('nav.docs'), () => go('docs'))}
                 {row('calendar', CalendarDays, 't-red', t('nav.calendar'), () => go('calendar'))}
                 {row('command', Search, 't-gray', t('shell.search'), () => setCommandOpen(true))}
-                {row('sources', Radio, 't-teal', t('nav.sources'), () => go('sources'), sums.sources)}
+                {sourcesEnabled && row('sources', Radio, 't-teal', t('nav.sources'), () => go('sources'), sums.sources)}
                 {row('console', Activity, 't-orange', t('nav.console'), () => go('console'), sums.console)}
               </ul>
             </>

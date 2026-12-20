@@ -51,10 +51,20 @@ import type { KernelOutboxService } from './kernel/outbox.ts'
 import type { BotHandoffService } from './kernel/bot-handoffs.ts'
 import type { BotKvMemoryService } from './kernel/bot-kv-memory.ts'
 import type { ProjectBotBindingService } from './kernel/project-bot-bindings.ts'
-import type { PluginManager, PluginMcpGateway, ToolEpochService, WidgetSummaryCard } from './kernel/plugins/index.ts'
+import {
+  loadDevPluginsFromDirs,
+  type PluginManager,
+  type PluginMcpGateway,
+  type PluginStorageService,
+  type SidecarHostManager,
+  type ToolEpochService,
+  type WidgetSummaryCard,
+} from './kernel/plugins/index.ts'
 import { createAnywhereReportsPlugin } from './plugins/anywhere-reports/index.ts'
+import { createAnywhereSourcesPlugin } from './plugins/anywhere-sources/index.ts'
+import { upgradeBotsForPluginManifest } from './bots/template-upgrades.ts'
 
-export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; workLinks: WorkLinkService; outbox: KernelOutboxService; botHandoffs: BotHandoffService; botKvMemory: BotKvMemoryService; projectBotBindings: ProjectBotBindingService; plugins: PluginManager; toolEpochs: ToolEpochService; pluginGateway: PluginMcpGateway; chief: ChiefService; watchers: WatchersService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; botOrg: BotOrgService; botRegistry: BotRegistryService; botInjection: BotInjectionService; externalBots: ExternalBotService; builtinBotRules: BuiltinBotRulesService; speech: HubSpeechService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; memoryDistiller?: NightlyMemoryDistiller; docEmbedder?: DocEmbedder; stop(): Promise<void> }
+export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; workLinks: WorkLinkService; outbox: KernelOutboxService; botHandoffs: BotHandoffService; botKvMemory: BotKvMemoryService; projectBotBindings: ProjectBotBindingService; plugins: PluginManager; pluginStorage: PluginStorageService; sidecars: SidecarHostManager; toolEpochs: ToolEpochService; pluginGateway: PluginMcpGateway; chief: ChiefService; watchers: WatchersService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; botOrg: BotOrgService; botRegistry: BotRegistryService; botInjection: BotInjectionService; externalBots: ExternalBotService; builtinBotRules: BuiltinBotRulesService; speech: HubSpeechService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; memoryDistiller?: NightlyMemoryDistiller; docEmbedder?: DocEmbedder; stop(): Promise<void> }
 
 /** Print the one-time setup token. Goes to the server log exactly once; nothing else ever logs it. */
 export function printSetupToken(log: Log, raw: string): void {
@@ -294,13 +304,37 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
         }))
     },
   })
+  let coreStarted = false
+  hub.plugins.onPluginUpgraded = async (prev, next) => {
+    await upgradeBotsForPluginManifest(db, prev, next, opts.chiefNow?.() ?? Date.now())
+  }
   hub.plugins.registerBuiltin(createAnywhereReportsPlugin({ db, hub }))
+  hub.plugins.registerBuiltin(createAnywhereSourcesPlugin({
+    db,
+    hub,
+    sources,
+    monitor,
+    isCoreStarted: () => coreStarted,
+  }))
   await hub.plugins.bootstrap()
+  if (cfg.AA_PLUGIN_DEV_DIRS) {
+    await loadDevPluginsFromDirs({
+      rawDirs: cfg.AA_PLUGIN_DEV_DIRS,
+      plugins: hub.plugins,
+      sidecars: hub.sidecars,
+      log,
+    }).catch((err: unknown) => {
+      log.warn({ err: err instanceof Error ? err.message : String(err) }, 'failed to load dev plugins from AA_PLUGIN_DEV_DIRS')
+    })
+  }
   app = await buildServer({ hub, log, cfg, tokenize, docNow: opts.docNow, chiefNow: opts.chiefNow, chief, monitor, tasks: chief.tasks, embedder, projects, speech })
+  coreStarted = true
   proactive.start()
-  monitor.start()
+  if (hub.plugins.isEnabled('anywhere.sources')) {
+    monitor.start()
+    await sources.start()
+  }
   externalBots.start()
-  await sources.start()
   calendarSync.start()
   analytics.start()
   if (opts.listen !== false) await app.listen({ host: cfg.AA_HOST, port: cfg.AA_PORT })
@@ -321,7 +355,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
     }
   }
   return {
-    db, auth, store, hub, workLinks: hub.workLinks, outbox: hub.outbox, botHandoffs: hub.botHandoffs, botKvMemory: hub.botKvMemory, projectBotBindings: hub.projectBotBindings, plugins: hub.plugins, toolEpochs: hub.toolEpochs, pluginGateway: hub.pluginGateway, chief, watchers, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, botOrg, botRegistry, botInjection, externalBots, builtinBotRules, speech, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, memoryDistiller, docEmbedder,
+    db, auth, store, hub, workLinks: hub.workLinks, outbox: hub.outbox, botHandoffs: hub.botHandoffs, botKvMemory: hub.botKvMemory, projectBotBindings: hub.projectBotBindings, plugins: hub.plugins, pluginStorage: hub.pluginStorage, sidecars: hub.sidecars, toolEpochs: hub.toolEpochs, pluginGateway: hub.pluginGateway, chief, watchers, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, botOrg, botRegistry, botInjection, externalBots, builtinBotRules, speech, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, memoryDistiller, docEmbedder,
     async stop() {
       if (stopped) return
       stopped = true

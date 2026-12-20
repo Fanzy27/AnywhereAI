@@ -4,8 +4,9 @@
  * Strictly domain-agnostic: never imports any plugin business module.
  * Enforces Spike S1 wire-name length limit: `('mcp__aa__' + slug + '_' + name).length <= 64`.
  */
-import { ProtocolError } from '@anywhereai/protocol'
+import { ProtocolError, validateSduiViewSpec, type SduiViewSpec } from '@anywhereai/protocol'
 import type { SqlRunner, Tx } from '../../db/pool.ts'
+import { satisfiesHostEngine } from './semver.ts'
 
 export type PluginTrustTier = 'official' | 'verified' | 'community_local'
 export type BackendRuntimeKind = 'builtin-inproc' | 'out-of-proc-sidecar' | 'none'
@@ -161,6 +162,7 @@ export interface PluginUiInspectorTabContribution {
     botTemplates?: string[]
   }
   keepMounted?: boolean
+  sdui?: SduiViewSpec
 }
 
 export interface PluginUiContributions {
@@ -172,15 +174,17 @@ export interface PluginUiContributions {
     officialRouteAlias?: string
     placement: 'primary' | 'secondary' | 'mobile-more'
     order: number
+    sdui?: SduiViewSpec
   }>
   inspectorTabs?: PluginUiInspectorTabContribution[]
-  settingsSections?: PluginUiSettingsSectionContribution[]
+  settingsSections?: Array<PluginUiSettingsSectionContribution & { sdui?: SduiViewSpec }>
   homeWidgets?: Array<{
     id: string
     title: LocalizedText
     defaultEnabled?: boolean
     platforms?: Array<'desktop' | 'phone'>
     defaultSize: 'compact' | 'wide' | 'tall'
+    sdui?: SduiViewSpec
   }>
   mobileWidgets?: Array<{
     widgetId: string
@@ -231,11 +235,16 @@ export interface PluginManifest {
       stateScope?: 'hub_singleton' | 'device_workspace'
       defaultPlacement?: 'server-unit' | 'device-pinned' | 'device-workspace' | 'remote-http'
       transport?: 'stdio' | 'streamable-http'
+      command?: string
+      args?: string[]
       endpoint?: string
+      idleSuspendSec?: number
+      memoryLimitMb?: number
     }
     web?: {
       tier: 'builtin-chunk' | 'sdui' | 'sandboxed-webview'
       assetsDir?: string
+      sduiFile?: string
     }
   }
   permissions: PluginPermission[]
@@ -316,6 +325,9 @@ export interface BuiltinPluginRegistration {
   widgetProviders?: WidgetSummaryProvider[]
   onEnable?: (q?: SqlRunner) => Promise<void> | void
   onDisable?: (q?: SqlRunner) => Promise<void> | void
+  /** Post-commit lifecycle hooks (safe for starting/stopping background pollers or sidecars outside PG tx). */
+  onAfterEnable?: () => Promise<void> | void
+  onAfterDisable?: () => Promise<void> | void
   onUninstall?: (opts: { mode: 'keep_data' | 'purge'; tx: Tx }) => Promise<void> | void
   purge?: (tx: Tx) => Promise<void> | void
 }
@@ -391,48 +403,110 @@ export function hasExternalNetworkPermission(permissions: readonly PluginPermiss
   )
 }
 
+export function hasUntrustedContextProvider(manifest: Pick<PluginManifest, 'contributes'>): boolean {
+  return (manifest.contributes?.contextProviders ?? []).some((cp) => cp.minTaint === 'external_untrusted')
+}
+
+export interface BotSecurityFloorContext {
+  /** True when the Bot instance is bound to a dedicated isolated project worktree. */
+  hasProjectWorkspace?: boolean
+  /** True when any bound context provider or input stream is marked `external_untrusted`. */
+  hasUntrustedInput?: boolean
+}
+
 /**
- * Kernel-derived Bot template security floor (design-final.md §3.3):
- * Never trusts self-declared safety flags. Any unscoped headless Bot or any plugin with outbound network /
- * OAuth connectors is forcibly capped at `readonly_sandbox` with `allowExternalMcpRelay: false`.
+ * Kernel-derived Bot template security floor (`design-final.md` §3.3):
+ * NEVER trusts manifest self-declared safety text.
+ *  - Any Bot touching external untrusted sources (`network:outbound`, `oauth:connector`, or
+ *    `external_untrusted` context/input) OR any unscoped headless Bot (`headless && !hasProjectWorkspace`)
+ *    is forcibly locked to `readonly_sandbox` (or `deny_all` if declared) with `allowExternalMcpRelay: false`.
+ *  - ONLY an isolated worktree / project-scoped dev worker (without external untrusted sources) may
+ *    receive `project_scoped`.
+ *  - Plugin templates NEVER self-grant `'full'`.
  */
 export function deriveBotTemplateSecurityFloor(
   template: PluginBotTemplateContribution,
   permissions: readonly PluginPermission[],
-): { nativeToolPolicy: BotNativeToolPolicy; allowExternalMcpRelay: boolean; enforcedByKernel: boolean } {
-  const unscopedHeadless = template.headless && template.cardinality !== 'per_project'
-  const externalAccess = hasExternalNetworkPermission(permissions)
+  ctx: BotSecurityFloorContext = {},
+): { nativeToolPolicy: BotNativeToolPolicy; allowExternalMcpRelay: boolean; enforcedByKernel: boolean; reason?: string } {
+  const hasProjectWorkspace = ctx.hasProjectWorkspace ?? (template.cardinality === 'per_project')
+  const unscopedHeadless = template.headless && !hasProjectWorkspace
+  const externalAccess = hasExternalNetworkPermission(permissions) || ctx.hasUntrustedInput === true
+
   if (unscopedHeadless || externalAccess) {
     const cappedPolicy: BotNativeToolPolicy = template.nativeToolPolicy === 'deny_all' ? 'deny_all' : 'readonly_sandbox'
+    const reason = externalAccess
+      ? 'kernel_floor:external_untrusted_source'
+      : 'kernel_floor:unscoped_headless_bot'
     return {
       nativeToolPolicy: cappedPolicy,
       allowExternalMcpRelay: false,
       enforcedByKernel: cappedPolicy !== template.nativeToolPolicy || template.allowExternalMcpRelay !== false,
+      reason,
     }
   }
-  const safePolicy: BotNativeToolPolicy = template.nativeToolPolicy === 'deny_all' || template.nativeToolPolicy === 'readonly_sandbox' || template.nativeToolPolicy === 'project_scoped'
-    ? template.nativeToolPolicy
-    : 'project_scoped'
+  const safePolicy: BotNativeToolPolicy =
+    template.nativeToolPolicy === 'deny_all' || template.nativeToolPolicy === 'readonly_sandbox'
+      ? template.nativeToolPolicy
+      : (hasProjectWorkspace ? 'project_scoped' : 'readonly_sandbox')
   return {
     nativeToolPolicy: safePolicy,
     allowExternalMcpRelay: false,
-    enforcedByKernel: template.allowExternalMcpRelay !== false,
+    enforcedByKernel: safePolicy !== template.nativeToolPolicy || template.allowExternalMcpRelay !== false,
+    ...(safePolicy !== template.nativeToolPolicy ? { reason: 'kernel_floor:no_isolated_project_worktree' } : {}),
   }
 }
 
-/** Validate a full PluginManifest on register/install, including Spike S1 64-char wire-name gate. */
-export function validatePluginManifest(manifest: PluginManifest, trustTier: PluginTrustTier): void {
-  if (!PLUGIN_ID_RE.test(manifest.id)) {
-    throw new ProtocolError('E_VALIDATION', `invalid plugin id "${manifest.id}"`, { pluginId: manifest.id })
+/** Validate a full PluginManifest on register/install, including Spike S1 64-char wire-name, SDUI/v1, and SemVer engine gates. */
+export function validatePluginManifest(
+  manifest: PluginManifest,
+  trustTier: PluginTrustTier,
+  opts: { hostVersion?: string } = {},
+): void {
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    throw new ProtocolError('E_VALIDATION', 'plugin manifest must be an object')
   }
-  if (!PLUGIN_SLUG_RE.test(manifest.slug)) {
-    throw new ProtocolError('E_VALIDATION', `invalid plugin slug "${manifest.slug}"`, { slug: manifest.slug })
+  if (typeof manifest.id !== 'string' || !PLUGIN_ID_RE.test(manifest.id)) {
+    throw new ProtocolError('E_VALIDATION', `invalid plugin id "${String((manifest as { id?: unknown }).id)}"`, { pluginId: String((manifest as { id?: unknown }).id ?? '') })
   }
-  if (!manifest.version || manifest.version.length > 64) {
+  if (typeof manifest.slug !== 'string' || !PLUGIN_SLUG_RE.test(manifest.slug)) {
+    throw new ProtocolError('E_VALIDATION', `invalid plugin slug "${String((manifest as { slug?: unknown }).slug)}"`, { slug: String((manifest as { slug?: unknown }).slug ?? '') })
+  }
+  if (typeof manifest.version !== 'string' || !manifest.version.trim() || manifest.version.length > 64) {
     throw new ProtocolError('E_VALIDATION', 'plugin version is required', { pluginId: manifest.id })
+  }
+  if (!manifest.runtime || typeof manifest.runtime !== 'object' || Array.isArray(manifest.runtime)) {
+    throw new ProtocolError('E_VALIDATION', `plugin "${manifest.id}" manifest is missing runtime object`, { pluginId: manifest.id })
+  }
+  if (!Array.isArray(manifest.permissions)) {
+    throw new ProtocolError('E_VALIDATION', `plugin "${manifest.id}" manifest is missing permissions array`, { pluginId: manifest.id })
+  }
+  if (!manifest.contributes || typeof manifest.contributes !== 'object' || Array.isArray(manifest.contributes)) {
+    throw new ProtocolError('E_VALIDATION', `plugin "${manifest.id}" manifest is missing contributes object`, { pluginId: manifest.id })
+  }
+  if (manifest.contributes.tools !== undefined && !Array.isArray(manifest.contributes.tools)) {
+    throw new ProtocolError('E_VALIDATION', `plugin "${manifest.id}" contributes.tools must be an array`, { pluginId: manifest.id })
+  }
+  if (manifest.contributes.prompts !== undefined && !Array.isArray(manifest.contributes.prompts)) {
+    throw new ProtocolError('E_VALIDATION', `plugin "${manifest.id}" contributes.prompts must be an array`, { pluginId: manifest.id })
+  }
+  if (manifest.contributes.botTemplates !== undefined && !Array.isArray(manifest.contributes.botTemplates)) {
+    throw new ProtocolError('E_VALIDATION', `plugin "${manifest.id}" contributes.botTemplates must be an array`, { pluginId: manifest.id })
+  }
+  if (opts.hostVersion && manifest.engines?.anywhereai) {
+    if (!satisfiesHostEngine(opts.hostVersion, manifest.engines.anywhereai)) {
+      throw new ProtocolError(
+        'E_VALIDATION',
+        `plugin "${manifest.id}" requires anywhereai "${manifest.engines.anywhereai}", incompatible with host "${opts.hostVersion}"`,
+        { pluginId: manifest.id, requiredEngine: manifest.engines.anywhereai, hostVersion: opts.hostVersion },
+      )
+    }
   }
   const seenTools = new Set<string>()
   for (const tool of manifest.contributes.tools ?? []) {
+    if (!tool || typeof tool !== 'object' || typeof tool.name !== 'string') {
+      throw new ProtocolError('E_VALIDATION', `invalid tool declaration in plugin "${manifest.id}"`, { pluginId: manifest.id })
+    }
     if (seenTools.has(tool.name)) {
       throw new ProtocolError('E_VALIDATION', `duplicate tool name "${tool.name}" in plugin "${manifest.id}"`, {
         pluginId: manifest.id,
@@ -450,7 +524,7 @@ export function validatePluginManifest(manifest: PluginManifest, trustTier: Plug
     if (!tool.officialAlias || trustTier !== 'official') {
       validatePluginToolWireName(manifest.slug, tool.name)
     }
-    if (trustTier !== 'official' && tool.recommendedTargets.botTemplates?.includes('*')) {
+    if (trustTier !== 'official' && tool.recommendedTargets?.botTemplates?.includes('*')) {
       throw new ProtocolError('E_VALIDATION', `third-party plugin "${manifest.id}" may not specify wildcard "*" in botTemplates`, {
         pluginId: manifest.id,
         toolName: tool.name,
@@ -458,11 +532,33 @@ export function validatePluginManifest(manifest: PluginManifest, trustTier: Plug
     }
   }
   for (const prompt of manifest.contributes.prompts ?? []) {
-    if (trustTier !== 'official' && prompt.recommendedTargets.botTemplates?.includes('*')) {
+    if (!prompt || typeof prompt !== 'object') {
+      throw new ProtocolError('E_VALIDATION', `invalid prompt declaration in plugin "${manifest.id}"`, { pluginId: manifest.id })
+    }
+    if (trustTier !== 'official' && prompt.recommendedTargets?.botTemplates?.includes('*')) {
       throw new ProtocolError('E_VALIDATION', `third-party plugin "${manifest.id}" may not specify wildcard "*" in prompt botTemplates`, {
         pluginId: manifest.id,
         promptId: prompt.id,
       })
     }
+  }
+  // Validate any declared SDUI/v1 trees strictly against the closed 16-primitive schema.
+  const ui = manifest.contributes.ui
+  if (ui) {
+    const checkSdui = (label: string, spec: unknown): void => {
+      if (spec === undefined) return
+      const res = validateSduiViewSpec(spec)
+      if (!res.ok) {
+        throw new ProtocolError('E_VALIDATION', `invalid sdui/v1 spec in plugin "${manifest.id}" (${label}): ${res.issues.join('; ')}`, {
+          pluginId: manifest.id,
+          surface: label,
+          issues: res.issues,
+        })
+      }
+    }
+    for (const item of ui.navItems ?? []) checkSdui(`navItems:${item.id}`, item.sdui)
+    for (const tab of ui.inspectorTabs ?? []) checkSdui(`inspectorTabs:${tab.id}`, tab.sdui)
+    for (const sec of ui.settingsSections ?? []) checkSdui(`settingsSections:${sec.id}`, sec.sdui)
+    for (const w of ui.homeWidgets ?? []) checkSdui(`homeWidgets:${w.id}`, w.sdui)
   }
 }

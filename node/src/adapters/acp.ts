@@ -5347,7 +5347,11 @@ class AcpHost {
       //  - Strictly allow authorized MCP servers (`anywhere`, `anywhere-memory`, bound `ext_<slug>`) and block unapproved personal MCPs.
       //  - Allow native executor tools (`read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, `schedule`, etc.)
       //    on non-sensitive paths, while blocking sensitive host credential/config/rc/system paths.
-      const isHeadlessWorkerBot = s.botRuntime?.botKind === 'monitor' || s.botRuntime?.botKind === 'reporter'
+      const isHeadlessWorkerBot = s.botRuntime?.botKind === 'monitor'
+        || s.botRuntime?.botKind === 'reporter'
+        || s.botRuntime?.headless === true
+        || s.botRuntime?.nativeToolPolicy === 'deny_all'
+        || s.botRuntime?.nativeToolPolicy === 'readonly_sandbox'
       if (s.botRuntime && (!isQuestion || isHeadlessWorkerBot)) {
         const toolName = isQuestion ? 'AskUserQuestion' : permToolName
         const callInput = call['rawInput'] !== undefined ? call['rawInput'] : call['args']
@@ -5364,6 +5368,8 @@ class AcpHost {
           permissionMode: s.planMode ? 'read' : s.mode,
           permissionModeId: s.planMode ? 'plan' : (s.modeId ?? s.botRuntime.permissionModeId),
           ...(s.botRuntime.executionStance ? { executionStance: s.botRuntime.executionStance } : {}),
+          ...(s.botRuntime.nativeToolPolicy ? { nativeToolPolicy: s.botRuntime.nativeToolPolicy } : {}),
+          ...(s.botRuntime.headless !== undefined ? { headless: s.botRuntime.headless } : {}),
           ...(permissionKindForBot ? { acpToolKind: permissionKindForBot } : {}),
         })
         if (decision.action === 'allow') {

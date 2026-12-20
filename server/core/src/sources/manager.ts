@@ -115,19 +115,24 @@ export class SourceConnectorManager {
   }
 
   async start(): Promise<void> {
+    if (this.hub.plugins && !this.hub.plugins.isActiveOrUnbootstrapped('anywhere.sources')) {
+      return
+    }
     this.stopped = false
-    this.unsubscribeOnline = this.hub.onOnlineChange((deviceId, online) => {
-      if (online) {
-        void this.pushDeviceWatches(deviceId, { skipIfEmpty: true }).catch((err) => {
-          this.log.warn({ deviceId, err: safeErrMsg(err) }, 'failed to push local source watches on device online')
-        })
-      }
-    })
+    if (!this.unsubscribeOnline) {
+      this.unsubscribeOnline = this.hub.onOnlineChange((deviceId, online) => {
+        if (online && this.hub.plugins.isActiveOrUnbootstrapped('anywhere.sources')) {
+          void this.pushDeviceWatches(deviceId, { skipIfEmpty: true }).catch((err) => {
+            this.log.warn({ deviceId, err: safeErrMsg(err) }, 'failed to push local source watches on device online')
+          })
+        }
+      })
+    }
 
     if (this.autostart) {
       const cloudRows = await this.service.listActiveCloud()
       for (const row of cloudRows) {
-        this.startCloudRunner(row)
+        if (!this.runners.has(row.id)) this.startCloudRunner(row)
       }
       // Push watches to any devices already online at startup.
       for (const devId of this.hub.onlineDevices) {
@@ -156,6 +161,13 @@ export class SourceConnectorManager {
         Promise.allSettled(tasks),
         new Promise<void>((resolve) => setTimeout(resolve, 3_000).unref?.()),
       ])
+    }
+    // When `anywhere.sources` is disabled/uninstalled at runtime, clear active local-device watches
+    // so connected DeviceNodes stop polling and pushing dead ingest events.
+    if (this.hub.plugins && !this.hub.plugins.isActiveOrUnbootstrapped('anywhere.sources')) {
+      for (const devId of this.hub.onlineDevices) {
+        void this.hub.callDevice(devId, 'node.source.watch', { sources: [] }).catch(() => undefined)
+      }
     }
   }
 
@@ -1057,6 +1069,12 @@ export class SourceConnectorManager {
 
   /** Handle `core.source.push` sent by an authenticated DeviceNode over WSS. */
   async handleDevicePush(deviceId: string, params: CoreSourcePushParams): Promise<CoreSourcePushResult> {
+    if (this.hub.plugins && !this.hub.plugins.isActiveOrUnbootstrapped('anywhere.sources')) {
+      throw new ProtocolError('E_PLUGIN_DISABLED', 'Plugin "anywhere.sources" is disabled or uninstalled', {
+        pluginId: 'anywhere.sources',
+        feature_disabled: true,
+      })
+    }
     const row = await this.service.getRow(params.sourceId)
     if (row.placement !== 'local_device' || row.device_id !== deviceId) {
       throw new ProtocolError('E_FORBIDDEN', 'device is not bound to this source')

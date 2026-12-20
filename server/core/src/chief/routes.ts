@@ -269,6 +269,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     return chief.modelConfig.getRuntime()
   })
   const reportsGate = hub.plugins.routeGate('anywhere.reports')
+  const sourcesGate = hub.plugins.routeGate('anywhere.sources')
   // Always authenticate & rate-limit BEFORE evaluating the plugin switch gate so unauthenticated callers
   // never receive a plugin-state enumeration oracle (`401` vs `404 E_PLUGIN_DISABLED`).
   const reportsUserReadPre = [async (req: FastifyRequest) => { await userAuth(req) }, reportsGate]
@@ -279,6 +280,13 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       assertChiefRuntimeOnly(p, 'reports runtime endpoint')
     },
     reportsGate,
+  ]
+  const sourcesChiefPre = [
+    async (req: FastifyRequest) => {
+      const p = await chiefAuth(req)
+      assertChiefRuntimeOnly(p, 'provisioning monitor bot')
+    },
+    sourcesGate,
   ]
   app.get('/api/v1/digest/weekly', { preHandler: reportsUserReadPre }, async (req) => {
     const q = parse(WeeklyDigestQuery, req.query ?? {})
@@ -466,8 +474,8 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     const r = await hub.dailyDigest.prepareRun()
     return r ? { ok: true, date: r.date, prompt: r.prompt } : { ok: false }
   })
-  // ── Monitor bot self-provisioning (Chief runtime boots 监控员 automatically with restricted MCP tools) ──
-  app.post('/api/v1/chief/monitor-bot', async (req) => {
+  // ── Monitor bot self-provisioning (Chief runtime boots 监控员 automatically with restricted MCP tools; Tier 0 plugin `anywhere.sources`) ──
+  app.post('/api/v1/chief/monitor-bot', { preHandler: sourcesChiefPre }, async (req) => {
     const p = await chiefAuth(req)
     assertChiefRuntimeOnly(p, 'provisioning monitor bot')
     const b = parse(z.object({ agentId: Id }), req.body ?? {})

@@ -522,13 +522,19 @@ export class BotInjectionService {
     const expectedMemoryTools = [...expectedMemoryToolsForKind(bot.kind)]
     const kernelTools = allowedTools.filter((t) => !this.hub.plugins?.isPluginOwnedOfficialTool(t))
     const botScopes = injectionScopesForBotKind(bot.kind)
-    const botTemplateId = bot.templateId ?? (bot.kind === 'reporter' ? 'anywhere.reports:reporter' : null)
+    const botTemplateId = bot.templateId
+      ?? (bot.kind === 'reporter'
+        ? 'anywhere.reports:reporter'
+        : bot.kind === 'monitor'
+          ? 'anywhere.sources:monitor'
+          : null)
     let activeEpoch: SessionToolEpoch | null = null
     if (sessionId && this.hub.toolEpochs) {
       activeEpoch = await this.hub.toolEpochs.ensureActiveEpoch({
         sessionId,
         kernelTools,
         scopes: botScopes,
+        botId: bot.id,
         botTemplateId,
       }).catch(() => null)
     }

@@ -17,6 +17,7 @@ import {
 import { projectConfigDocPath, projectDirOf } from '@anywhereai/protocol'
 import { parseTodos, applyTodoPatch, appendTodo, validateTodos, TODO_SECTION, isRealDate, todoDetailOwnerDir, todoDetailPath, serializeTodoDetailDoc, PACK_IDS, packById, packList, diffAgainstPack, resetPlan, needsConfirm, isHtmlDocPath, extractHtmlTitle, type PackId, type ResetScope, type TodoItem } from '@anywhereai/docs'
 import { engineIdOfAgentDecl, isModeCompatibleWithEngine, isSuperAgent, stripDeviceAgentPrefix, type Hub } from '../hub/hub.ts'
+import { checkBotTemplateToolAccess } from '../bots/template-upgrades.ts'
 import type { Db } from '../db/pool.ts'
 import type { Config } from '../config.ts'
 import type { Principal } from '../auth/service.ts'
@@ -1648,6 +1649,25 @@ export class ToolRouter {
         pluginId: owner,
         tool: name,
       }))
+    }
+    if (principal.kind === 'token' && principal.agentId) {
+      const ownerPluginId = this.hub.plugins?.getOfficialToolOwner(name)
+      const ownerPlugin = ownerPluginId ? this.hub.plugins?.getPlugin(ownerPluginId) : undefined
+      const declaredDomains = (ownerPlugin?.manifest.permissions ?? [])
+        .flatMap((p) => (typeof p === 'object' && p !== null && p.kind === 'network:outbound' ? p.domains : []))
+      const tplAccess = await checkBotTemplateToolAccess(this.hub.db, principal.agentId, {
+        ...(ownerPluginId ? { pluginId: ownerPluginId } : {}),
+        toolName: name,
+        declaredOutboundDomains: declaredDomains,
+      }).catch(() => ({ allowed: true as const }))
+      if (!tplAccess.allowed) {
+        return toToolError(new ProtocolError(tplAccess.code ?? 'E_APPROVAL_REQUIRED', tplAccess.reason ?? `tool "${name}" requires user approval`, {
+          tool: name,
+          ...(tplAccess.approvalId ? { approvalId: tplAccess.approvalId } : {}),
+          ...(tplAccess.kind ? { approvalKind: tplAccess.kind } : {}),
+          ...(tplAccess.target ? { approvalTarget: tplAccess.target } : {}),
+        }))
+      }
     }
     const customBotId = this.customSubordinateBotIdOf(principal)
     if (principal.kind === 'token' && principal.projectId !== undefined) {

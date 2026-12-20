@@ -6,11 +6,14 @@
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { z } from 'zod'
-import { Id, ProtocolError, issuesOf, type JsonValue } from '@anywhereai/protocol'
+import { Id, ProtocolError, isSafeSduiApiPath, issuesOf, type JsonValue } from '@anywhereai/protocol'
 import type { Principal } from '../../auth/service.ts'
 import { compilePrompt } from '../prompt-compiler.ts'
+import { assertDevDirsWithinAllowedRoots, loadDevPluginsFromDirs } from './dev-loader.ts'
 import type { PluginMcpGateway } from './mcp-gateway.ts'
 import type { PluginManager } from './manager.ts'
+import type { SidecarHostManager } from './sidecar.ts'
+import type { PluginStorageService } from './storage.ts'
 import { injectionScopesForBotKind, type ToolEpochService } from './tool-epochs.ts'
 import type { PluginInjectionScope, PluginManifest, PluginTrustTier } from './types.ts'
 
@@ -57,6 +60,9 @@ export interface PluginRouteDeps {
   plugins: PluginManager
   epochs: ToolEpochService
   gateway: PluginMcpGateway
+  sidecars?: SidecarHostManager | undefined
+  storage?: PluginStorageService | undefined
+  devPluginDirs?: string | undefined
   clientAuth: (req: FastifyRequest, need?: 'read' | 'write' | 'full') => Promise<Principal>
   chiefOrClientAuth: (req: FastifyRequest) => Promise<Principal>
   /** Optional rate-limit hook applied to `/api/v1/mcp/gateway` to prevent token brute-forcing. */
@@ -234,6 +240,7 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
     const reloaded = await epochs.reloadEpoch(id, {
       reason: 'user_reload',
       sessionPrivacy: info.privacy,
+      botId: info.botId,
       botTemplateId: info.botTemplateId,
       scopes,
     })
@@ -301,4 +308,217 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
       includePrivate,
     })
   })
+
+  // ── 6. Phase 2A Sidecar Placement, Local-Exec Confirmation, Resume, Storage & Dev Reload ───────
+  app.get('/api/v1/plugins/:id/placement', async (req) => {
+    await clientAuth(req, 'read')
+    const { id } = parse(PluginIdParam, req.params)
+    if (!plugins.getPlugin(id)) throw new ProtocolError('E_NOT_FOUND', `plugin "${id}" not found`, { pluginId: id })
+    const sidecars = d.sidecars ?? plugins.sidecars
+    const placement = sidecars ? await sidecars.getPlacement(id) : null
+    return { placement }
+  })
+
+  app.put('/api/v1/plugins/:id/placement', async (req) => {
+    const p = await clientAuth(req, 'full')
+    const { id } = parse(PluginIdParam, req.params)
+    const sidecars = d.sidecars ?? plugins.sidecars
+    if (!sidecars) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'sidecar runtime is not configured')
+    const body = parse(
+      z.object({
+        stateScope: z.enum(['hub_singleton', 'device_workspace']).optional(),
+        placementMode: z.enum(['server-unit', 'device-pinned', 'device-workspace', 'remote-http']).optional(),
+        hostDeviceId: z.string().min(1).max(120).nullable().optional(),
+        endpoint: z.string().url().max(500).nullable().optional(),
+        confirmLocalExec: z.boolean().optional(),
+      }).strict(),
+      req.body ?? {},
+    )
+    const placement = await sidecars.configurePlacement(id, {
+      ...body,
+      confirmedBy: p.kind === 'admin' ? 'admin' : p.deviceId,
+    })
+    await audit(p, 'plugin.placement.update', 'plugin', id, {
+      stateScope: placement.stateScope,
+      placementMode: placement.placementMode,
+      hostDeviceId: placement.hostDeviceId,
+    })
+    return { ok: true, placement }
+  })
+
+  app.post('/api/v1/plugins/:id/confirm-local-exec', async (req) => {
+    const p = await clientAuth(req, 'full')
+    const { id } = parse(PluginIdParam, req.params)
+    const sidecars = d.sidecars ?? plugins.sidecars
+    if (!sidecars) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'sidecar runtime is not configured')
+    const placement = await sidecars.confirmLocalExecution(id, p.kind === 'admin' ? 'admin' : p.deviceId)
+    await audit(p, 'plugin.confirm_local_exec', 'plugin', id, { placementMode: placement.placementMode })
+    return { ok: true, placement }
+  })
+
+  app.post('/api/v1/plugins/:id/resume', async (req) => {
+    const p = await clientAuth(req, 'full')
+    const { id } = parse(PluginIdParam, req.params)
+    const sidecars = d.sidecars ?? plugins.sidecars
+    if (!sidecars) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'sidecar runtime is not configured')
+    const placement = await sidecars.resume(id)
+    await audit(p, 'plugin.sidecar.resume', 'plugin', id, { status: placement.status })
+    return { ok: true, placement }
+  })
+
+  app.post('/api/v1/plugins/:id/health', async (req) => {
+    await clientAuth(req, 'read')
+    const { id } = parse(PluginIdParam, req.params)
+    if (!plugins.getPlugin(id)) throw new ProtocolError('E_NOT_FOUND', `plugin "${id}" not found`, { pluginId: id })
+    const sidecars = d.sidecars ?? plugins.sidecars
+    if (!sidecars) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'sidecar runtime is not configured')
+    return sidecars.healthCheck(id)
+  })
+
+  app.get('/api/v1/plugins/:id/storage/usage', async (req) => {
+    await clientAuth(req, 'read')
+    const { id } = parse(PluginIdParam, req.params)
+    if (!plugins.getPlugin(id)) throw new ProtocolError('E_NOT_FOUND', `plugin "${id}" not found`, { pluginId: id })
+    const storage = d.storage ?? plugins.storage
+    if (!storage) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'plugin storage is not configured')
+    return { usage: await storage.getPluginStorageUsage(id) }
+  })
+
+  app.get('/api/v1/plugins/:id/blobs/:blobId', async (req, reply) => {
+    await clientAuth(req, 'read')
+    const { id, blobId } = parse(
+      z.object({ id: z.string().min(3).max(85), blobId: z.string().min(1).max(128) }),
+      req.params,
+    )
+    if (!plugins.isEnabled(id)) {
+      throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${id}" is disabled or uninstalled`, { pluginId: id })
+    }
+    const storage = d.storage ?? plugins.storage
+    if (!storage) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'plugin storage is not configured')
+    const rawRange = typeof req.headers.range === 'string' ? req.headers.range.trim() : ''
+    const rangeMatch = /^bytes=(\d+)-(\d*)$/.exec(rawRange)
+    if (rangeMatch) {
+      const start = Number(rangeMatch[1])
+      const end = rangeMatch[2] ? Number(rangeMatch[2]) : undefined
+      if (!Number.isSafeInteger(start) || (end !== undefined && (!Number.isSafeInteger(end) || end < start))) {
+        return reply.code(416).send({ error: { code: 'E_VALIDATION', message: 'invalid byte range' } })
+      }
+      const reqLen = end !== undefined ? Math.min(4 * 1024 * 1024, end - start + 1) : 1024 * 1024
+      const sliced = await storage.blobReadRange(id, blobId, start, reqLen)
+      if (!sliced) throw new ProtocolError('E_NOT_FOUND', 'plugin blob not found', { pluginId: id, blobId })
+      if (sliced.totalBytes === 0 || start >= sliced.totalBytes) {
+        return reply.code(416).header('content-range', `bytes */${sliced.totalBytes}`).send()
+      }
+      const actualEnd = sliced.chunk.length > 0 ? sliced.offset + sliced.chunk.length - 1 : sliced.offset
+      void reply
+        .code(206)
+        .header('content-type', sliced.meta.mimeType)
+        .header('accept-ranges', 'bytes')
+        .header('content-range', `bytes ${sliced.offset}-${actualEnd}/${sliced.totalBytes}`)
+        .header('content-length', String(sliced.chunk.length))
+        .header('x-content-type-options', 'nosniff')
+        .header('content-security-policy', "default-src 'none'; sandbox")
+        .header('cache-control', 'private, max-age=300')
+      return reply.send(sliced.chunk)
+    }
+    const found = await storage.blobGet(id, blobId)
+    if (!found) throw new ProtocolError('E_NOT_FOUND', 'plugin blob not found', { pluginId: id, blobId })
+    void reply
+      .header('content-type', found.meta.mimeType)
+      .header('accept-ranges', 'bytes')
+      .header('x-content-type-options', 'nosniff')
+      .header('content-security-policy', "default-src 'none'; sandbox")
+      .header('cache-control', 'private, max-age=300')
+    return reply.send(found.data)
+  })
+
+  app.post('/api/v1/plugins/dev/reload', async (req) => {
+    const p = await clientAuth(req, 'full')
+    const body = parse(z.object({ dirs: z.string().max(4_000).optional() }).strict(), req.body ?? {})
+    if (!d.devPluginDirs || !d.devPluginDirs.trim()) {
+      throw new ProtocolError('E_FORBIDDEN', 'AA_PLUGIN_DEV_DIRS is not configured on this server')
+    }
+    if (body.dirs !== undefined) {
+      assertDevDirsWithinAllowedRoots(body.dirs, d.devPluginDirs)
+    }
+    const rawDirs = body.dirs ?? d.devPluginDirs
+    const result = await loadDevPluginsFromDirs({
+      rawDirs,
+      plugins,
+      sidecars: d.sidecars ?? plugins.sidecars,
+    })
+    await audit(p, 'plugin.dev.reload', 'plugin', null, {
+      scannedCount: result.scannedDirs.length,
+      loadedCount: result.loaded.length,
+      errorCount: result.errors.length,
+    })
+    return { ok: true, ...result }
+  })
+
+  // ── 7. Phase 2A Declarative SDUI Views & Plugin API Action Dispatch ────────────────────────────
+  app.get('/api/v1/plugins/:id/views', async (req) => {
+    await clientAuth(req, 'read')
+    const { id } = parse(PluginIdParam, req.params)
+    const rec = plugins.getPlugin(id)
+    if (!rec) throw new ProtocolError('E_NOT_FOUND', `plugin "${id}" not found`, { pluginId: id })
+    if (!rec.enabled) throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${id}" is disabled`, { pluginId: id })
+    const ui = rec.manifest.contributes?.ui
+    return {
+      pluginId: id,
+      navItems: (ui?.navItems ?? []).filter((n) => Boolean(n.sdui)).map((n) => ({ id: n.id, label: n.label, route: n.route, sdui: n.sdui })),
+      inspectorTabs: (ui?.inspectorTabs ?? []).filter((t) => Boolean(t.sdui)).map((t) => ({ id: t.id, title: t.title, order: t.order, when: t.when, sdui: t.sdui })),
+      homeWidgets: (ui?.homeWidgets ?? []).filter((w) => Boolean(w.sdui)).map((w) => ({ id: w.id, title: w.title, defaultSize: w.defaultSize, sdui: w.sdui })),
+      settingsSections: (ui?.settingsSections ?? []).filter((s) => Boolean(s.sdui)).map((s) => ({ id: s.id, title: s.title, group: s.group, sdui: s.sdui })),
+    }
+  })
+
+  const handlePluginApiRoute = async (req: FastifyRequest): Promise<unknown> => {
+    const method = req.method.toUpperCase()
+    await clientAuth(req, method === 'GET' ? 'read' : 'write')
+    const params = req.params as { id?: string; '*': string }
+    const { id } = parse(PluginIdParam, { id: params.id })
+    const subPath = String(params['*'] ?? '').replace(/^\/+/, '')
+    if (!subPath || !isSafeSduiApiPath(subPath)) {
+      throw new ProtocolError('E_VALIDATION', 'invalid plugin API sub-path', { path: subPath })
+    }
+    const rec = plugins.getPlugin(id)
+    if (!rec) throw new ProtocolError('E_NOT_FOUND', `plugin "${id}" not found`, { pluginId: id })
+    if (!rec.enabled) {
+      throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${id}" is disabled or uninstalled`, { pluginId: id })
+    }
+    // Try registered in-process HTTP/SDUI handler first (`http:<METHOD>:<path>` or `http:<path>`), then Sidecar RPC `http.handle`.
+    const inProcHandler =
+      plugins.getToolHandler(id, `http:${method}:${subPath}`)
+      ?? plugins.getToolHandler(id, `http:${subPath}`)
+    if (inProcHandler) {
+      return inProcHandler(
+        {
+          method,
+          path: subPath,
+          query: (req.query ?? {}) as Record<string, unknown>,
+          body: (req.body ?? {}) as Record<string, unknown>,
+        },
+        { callerActor: 'kernel' },
+      )
+    }
+    const sidecars = d.sidecars ?? plugins.sidecars
+    if (rec.runtimeKind === 'out-of-proc-sidecar' && sidecars) {
+      return sidecars.callMethod(id, 'http.handle', {
+        method,
+        path: subPath,
+        query: (req.query ?? {}) as Record<string, unknown>,
+        body: (req.body ?? {}) as Record<string, unknown>,
+      })
+    }
+    throw new ProtocolError('E_NOT_FOUND', `plugin "${id}" has no handler for ${method} /api/${subPath}`, {
+      pluginId: id,
+      method,
+      path: subPath,
+    })
+  }
+
+  app.get('/api/v1/plugins/:id/api/*', handlePluginApiRoute)
+  app.post('/api/v1/plugins/:id/api/*', handlePluginApiRoute)
+  app.patch('/api/v1/plugins/:id/api/*', handlePluginApiRoute)
+  app.delete('/api/v1/plugins/:id/api/*', handlePluginApiRoute)
 }

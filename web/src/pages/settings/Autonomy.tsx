@@ -25,11 +25,21 @@ import {
   type PermissionTier,
 } from '../../lib/api/autonomy'
 import { errText } from '../../features/live/errors'
+import { registerAutonomySubCard, usePluginEnabled, useUiContributions } from '../../kernel/uiRegistry'
 import { flashSaved } from './prefs'
 import { Advanced, Saved } from './shared'
 
 const PRESETS: readonly PolicyPreset[] = ['conservative', 'daily', 'hands_off']
 const TIERS: readonly PermissionTier[] = ['none', 'read', 'act']
+
+// Register the `anywhere.sources` extraction quota sub-card via the kernel UI contribution registry
+// so disabling/uninstalling `anywhere.sources` leaves the kernel permission matrix completely intact.
+registerAutonomySubCard({
+  id: 'anywhere.sources:extraction-quotas',
+  pluginId: 'anywhere.sources',
+  title: { zh: '信息源提取策略', en: 'Source extraction policies' },
+  order: 10,
+})
 
 export function Autonomy({ go }: { go?: PageProps['go'] }) {
   const t = useT()
@@ -37,6 +47,9 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
   const live = useLiveMode()
   const hub = useHub()
   const activeHub = hub ? hubKey(hub) : ''
+  const sourcesEnabled = usePluginEnabled('anywhere.sources')
+  const uiSnap = useUiContributions()
+  const hasSourcesSubCard = sourcesEnabled && uiSnap.autonomySubCards.some((c) => c.pluginId === 'anywhere.sources')
 
   const [summary, setSummary] = useState<AutonomySummary | null>(null)
   const [matrixDevices, setMatrixDevices] = useState<AutonomyDevice[] | null>(null)
@@ -54,8 +67,13 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
   >(null)
   const [capDrafts, setCapDrafts] = useState<Record<string, string>>({})
   const [forbiddenHint, setForbiddenHint] = useState(false)
-  const [subTab, setSubTab] = useState<'sources' | 'matrix'>('sources')
+  const [subTab, setSubTab] = useState<'sources' | 'matrix'>(() => (hasSourcesSubCard ? 'sources' : 'matrix'))
   const [pendingSubTab, setPendingSubTab] = useState<'sources' | 'matrix' | null>(null)
+  useEffect(() => {
+    if (!hasSourcesSubCard && subTab === 'sources') {
+      setSubTab('matrix')
+    }
+  }, [hasSourcesSubCard, subTab])
   const [expandedDevices, setExpandedDevices] = useState<ReadonlySet<string>>(() => new Set())
   const toggleExpandDevice = (deviceId: string) => {
     setExpandedDevices((prev) => {
@@ -116,7 +134,7 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
     try {
       const [matrixRes, summaryRes] = await Promise.allSettled([
         fetchPermissionsMatrix(),
-        fetchAutonomySummary(7),
+        sourcesEnabled ? fetchAutonomySummary(7) : Promise.resolve(null),
       ])
       if (!alive.current || req !== loadReqRef.current) return
       const nextSummary = summaryRes.status === 'fulfilled' ? summaryRes.value : null
@@ -141,7 +159,8 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
           const sourcesDisabled =
             (isApiError(err) && err.status === 404) ||
             code === 'E_NOT_FOUND' ||
-            code === 'E_FEATURE_DISABLED'
+            code === 'E_FEATURE_DISABLED' ||
+            code === 'E_PLUGIN_DISABLED'
           setSourcesError(sourcesDisabled ? null : code)
         }
         setSummary({
@@ -166,7 +185,7 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
     } finally {
       if (alive.current && req === loadReqRef.current) setLoading(false)
     }
-  }, [live, activeHub])
+  }, [live, activeHub, sourcesEnabled])
 
   useEffect(() => {
     alive.current = true
@@ -350,23 +369,26 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
   const devices = matrixDevices ?? summary?.devices ?? []
   const cal = summary?.calibration
   const days = summary?.windowDays ?? 7
+  const activeTab: 'sources' | 'matrix' = hasSourcesSubCard ? subTab : 'matrix'
 
   return (
     <div className="settings-stack">
-      <div className="settings-subtabs">
-        <Segmented<'sources' | 'matrix'>
-          label={t('settings.auto.tabs')}
-          value={subTab}
-          onChange={requestSubTab}
-          options={[
-            { value: 'sources', label: t('settings.auto.tab.sources') },
-            { value: 'matrix', label: t('settings.auto.tab.matrix') },
-          ]}
-        />
-      </div>
+      {hasSourcesSubCard && (
+        <div className="settings-subtabs">
+          <Segmented<'sources' | 'matrix'>
+            label={t('settings.auto.tabs')}
+            value={activeTab}
+            onChange={requestSubTab}
+            options={[
+              { value: 'sources', label: t('settings.auto.tab.sources') },
+              { value: 'matrix', label: t('settings.auto.tab.matrix') },
+            ]}
+          />
+        </div>
+      )}
 
-      {/* (a) Source Extraction Autonomy */}
-      {subTab === 'sources' && (
+      {/* (a) Source Extraction Autonomy (contributed by `anywhere.sources` plugin) */}
+      {hasSourcesSubCard && activeTab === 'sources' && (
       <Card className="settings-card" data-testid="autonomy-sources">
         <SectionHeader
           title={t('settings.auto.sources.title')}
@@ -464,8 +486,8 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
       </Card>
       )}
 
-      {/* (b) Agent × Device Permission Matrix */}
-      {subTab === 'matrix' && (
+      {/* (b) Agent × Device Permission Matrix (permanent microkernel capability) */}
+      {activeTab === 'matrix' && (
       <Card className="settings-card" data-testid="autonomy-matrix">
         <SectionHeader title={t('settings.auto.matrix.title')} />
         {forbiddenHint && (
@@ -595,8 +617,8 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
       </Card>
       )}
 
-      {/* (c) 7-Day Calibration */}
-      {subTab === 'sources' && (
+      {/* (c) 7-Day Calibration (contributed by `anywhere.sources` plugin) */}
+      {hasSourcesSubCard && activeTab === 'sources' && (
       <Card className="settings-card" flat data-testid="autonomy-calibration">
         <div className="eyebrow">{t('settings.auto.calib.title')}</div>
         {!cal || cal.approvalRate === null || cal.reviewedTotal === 0 ? (

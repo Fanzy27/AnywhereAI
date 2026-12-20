@@ -30,6 +30,7 @@ import { useDesktopTraySync } from '../features/notifications/useDesktopTraySync
 import { useWindowBarHost, WindowBarProvider } from './WindowBar'
 import { setShellInboxBadge, sidebarScopeForPage, toggleSidebarCollapsed, useSidebarCollapsed } from './sidebarState'
 import { usePrefs } from '../kernel/prefs'
+import { usePluginEnabled } from '../kernel/uiRegistry'
 import { computeNativeKeyboardViewport, phoneBackOf, phoneHasLargeTitle, phoneImmersive, phoneOwnBar, phoneTabLabelKey, phoneTabOf, phoneTabsFor, usePhoneDirectPushed } from './phone'
 
 export type NavGroup = 'core' | 'library' | 'system'
@@ -141,6 +142,7 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   // Live mode: the pending list is hub state (agent questions/approvals) and the shell notifies + badges it, on every page.
   const live = useLiveMode()
   const demo = useDemoMode()
+  const sourcesEnabled = usePluginEnabled('anywhere.sources')
   const livePending = usePendingNotifications({ manageBadge: false })
   const serverReminders = useServerReminders()
   useReminderAlerts()
@@ -454,7 +456,7 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
         <div className="grow" />
         <nav className="side-nav" data-nav-group="bottom" aria-label={t('nav.more')}>
           <div className="side-sep" role="separator" aria-hidden="true" />
-          {NAV.filter((n) => n.group === 'system').map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={navGo} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
+          {NAV.filter((n) => n.group === 'system' && (n.id !== 'sources' || sourcesEnabled)).map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={navGo} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
         </nav>
       </aside>
       <div className="content">

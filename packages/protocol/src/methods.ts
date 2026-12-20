@@ -89,6 +89,9 @@ export const SessionOpenParamsSchema = looseObject({
     permissionMode: z.enum(['read', 'write', 'full']).optional(),
     permissionModeId: z.string().min(1).max(80).optional(),
     executionStance: BotExecutionStanceSchema.optional(),
+    templateId: z.string().min(1).max(160).optional(),
+    nativeToolPolicy: z.enum(['deny_all', 'readonly_sandbox', 'project_scoped', 'full']).optional(),
+    headless: z.boolean().optional(),
     codeWritePolicy: z.enum(['vault_only', 'repo_markdown', 'project_code']).optional(),
     systemContract: z.string().max(40_000).optional(),
     providerAuth: looseObject({

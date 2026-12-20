@@ -43,6 +43,13 @@ export interface RegisteredSettingsSection {
   icon?: string
 }
 
+export interface RegisteredAutonomySubCard {
+  id: string
+  pluginId: string
+  title: LocalizedText
+  order: number
+}
+
 export interface UiContributionSnapshot {
   loadedFromHub: boolean
   hubUrl: string | null
@@ -50,12 +57,16 @@ export interface UiContributionSnapshot {
   disabledPluginIds: ReadonlySet<string>
   inspectorTabs: readonly RegisteredInspectorTab[]
   settingsSections: readonly RegisteredSettingsSection[]
+  autonomySubCards: readonly RegisteredAutonomySubCard[]
   serverManifest: PluginUiManifestSnapshot | null
 }
 
+const DEFAULT_ENABLED_BUILTINS = ['anywhere.reports', 'anywhere.sources'] as const
+
 const inspectorTabMap = new Map<string, RegisteredInspectorTab>()
 const settingsSectionMap = new Map<string, RegisteredSettingsSection>()
-let enabledSet = new Set<string>(['anywhere.reports'])
+const autonomySubCardMap = new Map<string, RegisteredAutonomySubCard>()
+let enabledSet = new Set<string>(DEFAULT_ENABLED_BUILTINS)
 let disabledSet = new Set<string>()
 let loadedFromHub = false
 let loadedHubUrl: string | null = null
@@ -78,6 +89,9 @@ export function getUiContributionsSnapshot(): UiContributionSnapshot {
     .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
   const sections = [...settingsSectionMap.values()]
     .filter((s) => s.pluginId === 'kernel' || isPluginEnabled(s.pluginId))
+  const autonomySubCards = [...autonomySubCardMap.values()]
+    .filter((c) => c.pluginId === 'kernel' || isPluginEnabled(c.pluginId))
+    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
   cachedSnapshot = {
     loadedFromHub,
     hubUrl: loadedHubUrl,
@@ -85,6 +99,7 @@ export function getUiContributionsSnapshot(): UiContributionSnapshot {
     disabledPluginIds: new Set(disabledSet),
     inspectorTabs: tabs,
     settingsSections: sections,
+    autonomySubCards,
     serverManifest,
   }
   return cachedSnapshot
@@ -120,9 +135,10 @@ export function setPluginsUiState(input: {
 export function resetUiContributionsForTest(): void {
   inspectorTabMap.clear()
   settingsSectionMap.clear()
+  autonomySubCardMap.clear()
   refreshSeq++
   inFlightRefresh = null
-  enabledSet = new Set(['anywhere.reports'])
+  enabledSet = new Set(DEFAULT_ENABLED_BUILTINS)
   disabledSet = new Set()
   loadedFromHub = false
   loadedHubUrl = null
@@ -156,6 +172,17 @@ export function registerSettingsSection(section: RegisteredSettingsSection): () 
   }
 }
 
+export function registerAutonomySubCard(card: RegisteredAutonomySubCard): () => void {
+  autonomySubCardMap.set(card.id, card)
+  emit()
+  return () => {
+    if (autonomySubCardMap.get(card.id) === card) {
+      autonomySubCardMap.delete(card.id)
+      emit()
+    }
+  }
+}
+
 /** Match a plugin Inspector tab against current surface & project context. */
 export function matchesInspectorTabContext(
   tab: RegisteredInspectorTab,
@@ -174,7 +201,7 @@ let inFlightRefresh: { hubKey: string; seq: number; promise: Promise<void> } | n
 let refreshSeq = 0
 
 function resetPluginStateToDefaults(): void {
-  enabledSet = new Set(['anywhere.reports'])
+  enabledSet = new Set(DEFAULT_ENABLED_BUILTINS)
   disabledSet = new Set()
   loadedFromHub = false
   loadedHubUrl = null

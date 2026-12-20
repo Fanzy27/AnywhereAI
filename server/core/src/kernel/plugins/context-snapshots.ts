@@ -433,6 +433,28 @@ export class PluginContextSnapshotStore {
     }
   }
 
+  /** Read cached snapshots across the given scopes with kernel-enforced effective taint levels. */
+  readForScopes(scopeKeys: readonly string[]): ContextSnapshotRecord[] {
+    const out: ContextSnapshotRecord[] = []
+    const seen = new Set<string>()
+    for (const scopeKey of scopeKeys) {
+      const bucket = this.byScope.get(scopeKey)
+      if (!bucket) continue
+      for (const rec of bucket.values()) {
+        const key = `${rec.pluginId}:${rec.providerId}:${rec.scopeKey}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        const kernelFloor = this.resolvePluginTaintFloor?.(rec.pluginId, rec.providerId)
+        const effectiveTaint = promoteTaintLevel(rec.taintLevel, {
+          ...(kernelFloor?.minTaint ? { minTaint: kernelFloor.minTaint } : {}),
+          hasExternalSource: Boolean(kernelFloor?.hasExternalSource),
+        })
+        out.push(effectiveTaint === rec.taintLevel ? rec : { ...rec, taintLevel: effectiveTaint })
+      }
+    }
+    return out
+  }
+
   /** Inspect total cached snapshot tokens per plugin for given scopes (used by Injection Summary Pill). */
   estimateScopeTokensByPlugin(scopeKeys: readonly string[]): Record<string, number> {
     const out: Record<string, number> = {}

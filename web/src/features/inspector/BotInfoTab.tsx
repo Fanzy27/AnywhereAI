@@ -25,6 +25,7 @@ import { executorEngineDisplayName } from '../../lib/api/botExecutors'
 import type { BotSettingsTab } from '../bots/BotSettingsModal'
 import { openDocQuickPreview } from '../docs/docQuickPreview'
 import { Markdown } from '../../kernel/markdownBridge'
+import { BotTemplateApprovalsPanel } from '../plugins/BotTemplateApprovalsPanel'
 
 export interface BotModelConfigContext {
   model?: string
@@ -668,6 +669,11 @@ export function BotInfoTab({
           })}
         </div>
       </section>
+      {liveOn && !isChief && (
+        <section className="aa-botinfo-section">
+          <BotTemplateApprovalsPanel botId={wireId} />
+        </section>
+      )}
     </div>
   )
 }

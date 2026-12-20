@@ -6,16 +6,19 @@
  * `isEnabled()` / `isOfficialToolDisabled()` / `routeGate()` checks.
  */
 import type { FastifyReply, FastifyRequest } from 'fastify'
-import { ProtocolError } from '@anywhereai/protocol'
+import { ProtocolError, type SduiViewSpec } from '@anywhereai/protocol'
 import type { Db, Tx } from '../../db/pool.ts'
 import type { Log } from '../../util/logger.ts'
 import type { KernelOutboxService } from '../outbox.ts'
 import { CapabilityRegistry } from './capability-registry.ts'
 import { PluginContextSnapshotStore } from './context-snapshots.ts'
+import type { SidecarHostManager } from './sidecar.ts'
+import type { PluginStorageService } from './storage.ts'
 import { WidgetSummaryService } from './widgets.ts'
 import {
   deriveBotTemplateSecurityFloor,
   hasExternalNetworkPermission,
+  hasUntrustedContextProvider,
   validatePluginManifest,
   type BackendRuntimeKind,
   type BotNativeToolPolicy,
@@ -95,9 +98,13 @@ export class PluginManager {
   private readonly log: Log | undefined
   private readonly outbox: KernelOutboxService | undefined
   private readonly now: () => number
+  private readonly hostVersion: string | undefined
   readonly capabilities: CapabilityRegistry
   readonly snapshots: PluginContextSnapshotStore
   readonly widgets: WidgetSummaryService
+  storage: PluginStorageService | undefined
+  sidecars: SidecarHostManager | undefined
+  onPluginUpgraded: ((prev: InstalledPluginRecord, next: InstalledPluginRecord) => Promise<void> | void) | undefined
 
   private readonly builtins = new Map<string, BuiltinPluginRegistration>()
   private readonly records = new Map<string, InstalledPluginRecord>()
@@ -112,11 +119,13 @@ export class PluginManager {
     log?: Log | undefined
     outbox?: KernelOutboxService | undefined
     now?: (() => number) | undefined
+    hostVersion?: string | undefined
   }) {
     this.db = opts.db
     this.log = opts.log
     this.outbox = opts.outbox
     this.now = opts.now ?? Date.now
+    this.hostVersion = opts.hostVersion
     this.capabilities = new CapabilityRegistry({
       isPluginEnabled: (pluginId) => this.isEnabled(pluginId),
     })
@@ -253,8 +262,10 @@ export class PluginManager {
       const rec = this.records.get(id)
       if (rec?.enabled) {
         await reg.onEnable?.()
+        await reg.onAfterEnable?.()
       } else if (rec && !rec.enabled) {
         await reg.onDisable?.()
+        await reg.onAfterDisable?.()
       }
     }
     this.bootstrapped = true
@@ -340,36 +351,50 @@ export class PluginManager {
 
   /** Install or reinstall a plugin (builtin or third-party manifest). Enforces 64-char wire-name gate. */
   async installPlugin(input: InstallPluginInput): Promise<InstalledPluginRecord> {
-    const builtinReg = this.builtins.get(input.manifest.id)
-    if (!builtinReg && input.trustTier === 'official') {
-      throw new ProtocolError('E_FORBIDDEN', `non-builtin plugin "${input.manifest.id}" cannot claim trustTier "official"`, {
-        pluginId: input.manifest.id,
+    if (!input.manifest || typeof input.manifest !== 'object' || Array.isArray(input.manifest)) {
+      throw new ProtocolError('E_VALIDATION', 'plugin manifest must be an object')
+    }
+    const manifestId = typeof input.manifest.id === 'string' ? input.manifest.id : ''
+    const builtinReg = this.builtins.get(manifestId)
+    if (builtinReg) {
+      // Never allow external/non-official callers (HTTP POST /plugins or AA_PLUGIN_DEV_DIRS) to hijack a
+      // built-in official plugin ID, overwrite its manifest, or escalate into `trustTier: 'official'`.
+      if (input.trustTier !== 'official') {
+        throw new ProtocolError('E_FORBIDDEN', `cannot overwrite built-in official plugin "${manifestId}"`, {
+          pluginId: manifestId,
+        })
+      }
+    } else if (input.trustTier === 'official' || manifestId.startsWith('anywhere.')) {
+      throw new ProtocolError('E_FORBIDDEN', `non-builtin plugin "${manifestId}" cannot claim trustTier "official" or reserved "anywhere.*" namespace`, {
+        pluginId: manifestId,
       })
     }
     const trustTier: PluginTrustTier = builtinReg?.trustTier ?? input.trustTier ?? 'community_local'
-    validatePluginManifest(input.manifest, trustTier)
+    const effectiveManifest: PluginManifest = builtinReg ? builtinReg.manifest : input.manifest
+    validatePluginManifest(effectiveManifest, trustTier, { ...(this.hostVersion ? { hostVersion: this.hostVersion } : {}) })
+    const previousRecord = this.records.get(effectiveManifest.id)
 
     // Ensure slug does not collide with a different plugin_id
     for (const existing of this.records.values()) {
-      if (existing.slug === input.manifest.slug && existing.pluginId !== input.manifest.id) {
-        throw new ProtocolError('E_CONFLICT', `plugin slug "${input.manifest.slug}" is already used by "${existing.pluginId}"`, {
-          slug: input.manifest.slug,
+      if (existing.slug === effectiveManifest.slug && existing.pluginId !== effectiveManifest.id) {
+        throw new ProtocolError('E_CONFLICT', `plugin slug "${effectiveManifest.slug}" is already used by "${existing.pluginId}"`, {
+          slug: effectiveManifest.slug,
           existingPluginId: existing.pluginId,
         })
       }
     }
     if (trustTier === 'official') {
-      for (const tool of input.manifest.contributes?.tools ?? []) {
+      for (const tool of effectiveManifest.contributes?.tools ?? []) {
         if (tool.officialAlias) {
           const existingOwner = this.officialToolOwners.get(tool.officialAlias)
-          if (existingOwner && existingOwner !== input.manifest.id) {
+          if (existingOwner && existingOwner !== effectiveManifest.id) {
             throw new ProtocolError('E_CONFLICT', `official tool alias "${tool.officialAlias}" already owned by "${existingOwner}"`)
           }
         }
       }
     }
 
-    const runtimeKind: BackendRuntimeKind = input.manifest.runtime.core?.kind ?? (builtinReg ? 'builtin-inproc' : 'out-of-proc-sidecar')
+    const runtimeKind: BackendRuntimeKind = effectiveManifest.runtime.core?.kind ?? (builtinReg ? 'builtin-inproc' : 'out-of-proc-sidecar')
     const enabled = input.enabled !== false
     const now = this.now()
     const configJson = input.config ?? {}
@@ -391,15 +416,15 @@ export class PluginManager {
          updated_at = EXCLUDED.updated_at
        RETURNING *`,
       [
-        input.manifest.id,
-        input.manifest.slug,
-        input.manifest.version,
+        effectiveManifest.id,
+        effectiveManifest.slug,
+        effectiveManifest.version,
         trustTier,
         runtimeKind,
         enabled,
         now,
         JSON.stringify(configJson),
-        JSON.stringify(input.manifest),
+        JSON.stringify(effectiveManifest),
       ],
     )).rows[0]!
 
@@ -424,6 +449,7 @@ export class PluginManager {
 
     if (rec.enabled) {
       await builtinReg?.onEnable?.()
+      await builtinReg?.onAfterEnable?.()
       await this.outbox?.emit('plugin.enabled', { pluginId: rec.pluginId, slug: rec.slug, version: rec.version }, {
         aggregateKind: 'plugin',
         aggregateId: rec.pluginId,
@@ -431,6 +457,12 @@ export class PluginManager {
       }).catch(() => undefined)
     } else {
       await builtinReg?.onDisable?.()
+      await builtinReg?.onAfterDisable?.()
+    }
+    if (previousRecord && previousRecord.version !== rec.version) {
+      await Promise.resolve(this.onPluginUpgraded?.(previousRecord, rec)).catch((err: unknown) => {
+        this.log?.warn({ pluginId: rec.pluginId, err: err instanceof Error ? err.message : String(err) }, 'onPluginUpgraded hook failed')
+      })
     }
     return rec
   }
@@ -466,6 +498,7 @@ export class PluginManager {
     })
     const rec = rowToRecord(row, this.builtins.has(pluginId))
     this.records.set(pluginId, rec)
+    await builtinReg?.onAfterEnable?.()
     await this.outbox?.drainMatchingConsumers('plugin.enabled').catch(() => undefined)
     return rec
   }
@@ -500,6 +533,10 @@ export class PluginManager {
     })
     const rec = rowToRecord(row, this.builtins.has(pluginId))
     this.records.set(pluginId, rec)
+    await builtinReg?.onAfterDisable?.()
+    if (rec.runtimeKind === 'out-of-proc-sidecar') {
+      await this.sidecars?.stop(pluginId).catch(() => undefined)
+    }
     await this.outbox?.drainMatchingConsumers('plugin.disabled').catch(() => undefined)
     return rec
   }
@@ -528,6 +565,10 @@ export class PluginManager {
       await builtinReg?.onUninstall?.({ mode, tx })
       if (mode === 'purge') {
         await builtinReg?.purge?.(tx)
+        await this.storage?.purgePluginDbRows(pluginId, tx)
+        // Clear sidecar placement state (including local_exec_confirmed_at, endpoint, crash history) so purged
+        // plugins never retain stale local-execution approvals or endpoints across reinstall.
+        await tx.query(`DELETE FROM plugin_placements WHERE plugin_id = $1`, [pluginId])
         purgedSnapshots = await this.snapshots.purgePlugin(pluginId, tx, { deferCacheEvict: true })
         const ovRes = await tx.query(`DELETE FROM session_plugin_overrides WHERE plugin_id = $1`, [pluginId])
         purgedOverrides = ovRes.rowCount ?? 0
@@ -550,8 +591,13 @@ export class PluginManager {
       )
     })
 
+    await builtinReg?.onAfterDisable?.()
+    if (existing.runtimeKind === 'out-of-proc-sidecar') {
+      await this.sidecars?.stop(pluginId).catch(() => undefined)
+    }
     if (mode === 'purge') {
       this.snapshots.evictPluginCache(pluginId)
+      this.storage?.cleanupPluginFiles(pluginId)
     }
     if (updatedRow) {
       this.records.set(pluginId, rowToRecord(updatedRow, this.builtins.has(pluginId)))
@@ -594,7 +640,9 @@ export class PluginManager {
     for (const rec of this.records.values()) {
       if (!rec.enabled) continue
       for (const tpl of rec.manifest.contributes?.botTemplates ?? []) {
-        const floor = deriveBotTemplateSecurityFloor(tpl, rec.manifest.permissions ?? [])
+        const floor = deriveBotTemplateSecurityFloor(tpl, rec.manifest.permissions ?? [], {
+          hasUntrustedInput: hasUntrustedContextProvider(rec.manifest),
+        })
         out.push({
           templateId: `${rec.pluginId}:${tpl.key}`,
           pluginId: rec.pluginId,
@@ -675,19 +723,24 @@ export class PluginManager {
   getUiManifestSnapshot(): {
     enabledPluginIds: string[]
     disabledPluginIds: string[]
-    settingsSections: Array<{ pluginId: string; id: string; group: string; title: { zh: string; en: string } | string; icon: string; mode: string }>
-    inspectorTabs: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; icon: string; order: number; when?: Record<string, unknown>; keepMounted?: boolean }>
-    homeWidgets: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; defaultSize: string }>
+    navItems: Array<{ pluginId: string; id: string; label: { zh: string; en: string } | string; icon: string; route: string; officialRouteAlias?: string; placement: string; order: number; sdui?: SduiViewSpec }>
+    settingsSections: Array<{ pluginId: string; id: string; group: string; title: { zh: string; en: string } | string; icon: string; mode: string; sdui?: SduiViewSpec }>
+    inspectorTabs: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; icon: string; order: number; when?: Record<string, unknown>; keepMounted?: boolean; sdui?: SduiViewSpec }>
+    homeWidgets: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; defaultSize: string; sdui?: SduiViewSpec }>
   } {
     const enabledPluginIds: string[] = []
     const disabledPluginIds: string[] = []
-    const settingsSections: Array<{ pluginId: string; id: string; group: string; title: { zh: string; en: string } | string; icon: string; mode: string }> = []
-    const inspectorTabs: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; icon: string; order: number; when?: Record<string, unknown>; keepMounted?: boolean }> = []
-    const homeWidgets: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; defaultSize: string }> = []
+    const navItems: Array<{ pluginId: string; id: string; label: { zh: string; en: string } | string; icon: string; route: string; officialRouteAlias?: string; placement: string; order: number; sdui?: SduiViewSpec }> = []
+    const settingsSections: Array<{ pluginId: string; id: string; group: string; title: { zh: string; en: string } | string; icon: string; mode: string; sdui?: SduiViewSpec }> = []
+    const inspectorTabs: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; icon: string; order: number; when?: Record<string, unknown>; keepMounted?: boolean; sdui?: SduiViewSpec }> = []
+    const homeWidgets: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; defaultSize: string; sdui?: SduiViewSpec }> = []
 
     for (const rec of this.listPlugins({ includeUninstalled: true })) {
       if (rec.enabled) {
         enabledPluginIds.push(rec.pluginId)
+        for (const nav of rec.manifest.contributes?.ui?.navItems ?? []) {
+          navItems.push({ pluginId: rec.pluginId, ...nav })
+        }
         for (const s of rec.manifest.contributes?.ui?.settingsSections ?? []) {
           settingsSections.push({ pluginId: rec.pluginId, ...s })
         }
@@ -700,16 +753,24 @@ export class PluginManager {
             order: tab.order,
             ...(tab.when ? { when: tab.when as Record<string, unknown> } : {}),
             ...(tab.keepMounted !== undefined ? { keepMounted: tab.keepMounted } : {}),
+            ...(tab.sdui ? { sdui: tab.sdui } : {}),
           })
         }
         for (const w of rec.manifest.contributes?.ui?.homeWidgets ?? []) {
-          homeWidgets.push({ pluginId: rec.pluginId, id: w.id, title: w.title, defaultSize: w.defaultSize })
+          homeWidgets.push({
+            pluginId: rec.pluginId,
+            id: w.id,
+            title: w.title,
+            defaultSize: w.defaultSize,
+            ...(w.sdui ? { sdui: w.sdui } : {}),
+          })
         }
       } else {
         disabledPluginIds.push(rec.pluginId)
       }
     }
+    navItems.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
     inspectorTabs.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
-    return { enabledPluginIds, disabledPluginIds, settingsSections, inspectorTabs, homeWidgets }
+    return { enabledPluginIds, disabledPluginIds, navItems, settingsSections, inspectorTabs, homeWidgets }
   }
 }

@@ -929,7 +929,13 @@ export async function executeBotModeSwitch(
     await hub.toolEpochs.reloadEpoch(sessionId, {
       reason: 'executor_switch',
       sessionPrivacy: sessRow?.privacy ?? 'normal',
-      botTemplateId: bot.templateId ?? (bot.kind === 'reporter' ? 'anywhere.reports:reporter' : null),
+      botId: bot.id,
+      botTemplateId: bot.templateId
+        ?? (bot.kind === 'reporter'
+          ? 'anywhere.reports:reporter'
+          : bot.kind === 'monitor'
+            ? 'anywhere.sources:monitor'
+            : null),
       scopes: injectionScopesForBotKind(bot.kind),
     }).catch(() => undefined)
   }

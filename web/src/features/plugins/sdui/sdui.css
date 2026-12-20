@@ -1,0 +1,282 @@
+.sdui-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.sdui-root {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sdui-stack {
+  display: flex;
+}
+.sdui-dir-row {
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.sdui-dir-col {
+  flex-direction: column;
+}
+.sdui-gap-xs { gap: 4px; }
+.sdui-gap-sm { gap: 8px; }
+.sdui-gap-md { gap: 12px; }
+.sdui-gap-lg { gap: 16px; }
+
+.sdui-split-pane {
+  display: grid;
+  gap: 12px;
+  align-items: start;
+}
+
+.sdui-grid {
+  display: grid;
+  gap: 10px;
+}
+.sdui-grid-cols-1 { grid-template-columns: 1fr; }
+.sdui-grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.sdui-grid-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+.sdui-tablist {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--hairline);
+  margin-bottom: 8px;
+}
+.sdui-tab-btn {
+  padding: 6px 10px;
+  border: none;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 12.5px;
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+}
+.sdui-tab-btn.is-active {
+  color: var(--ink);
+  border-bottom-color: var(--accent);
+}
+
+.sdui-text-title { font-size: 14px; font-weight: 500; }
+.sdui-text-body { font-size: 13px; }
+.sdui-text-muted { font-size: 12px; color: var(--ink-muted); }
+.sdui-text-mono { font-family: var(--font-mono); font-size: 12px; }
+
+.sdui-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  background: var(--surface-2);
+  color: var(--ink-muted);
+}
+.sdui-tone-info { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+.sdui-tone-ok { background: color-mix(in srgb, var(--ok, #1a7f37) 14%, transparent); color: var(--ok, #1a7f37); }
+.sdui-tone-warn { background: color-mix(in srgb, var(--warn, #9a6700) 14%, transparent); color: var(--warn, #9a6700); }
+.sdui-tone-alert { background: color-mix(in srgb, var(--danger, #cf222e) 14%, transparent); color: var(--danger, #cf222e); }
+
+.sdui-kv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+}
+.sdui-kv-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--hairline);
+}
+.sdui-kv-key { color: var(--ink-muted); font-size: 12px; }
+.sdui-kv-val { margin: 0; font-size: 12.5px; }
+.sdui-kv-val.is-mono { font-family: var(--font-mono); }
+
+.sdui-datalist {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sdui-datalist-items {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sdui-datalist-row {
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--surface-1);
+}
+.sdui-datalist-item-btn {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  cursor: pointer;
+}
+.sdui-datalist-group-title {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  margin-bottom: 4px;
+}
+
+.sdui-diff-block {
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.sdui-diff-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 10px;
+  background: var(--surface-2);
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+.sdui-diff-pre {
+  margin: 0;
+  padding: 8px 10px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow-x: auto;
+}
+.sdui-diff-line.is-add { background: color-mix(in srgb, #1a7f37 14%, transparent); }
+.sdui-diff-line.is-del { background: color-mix(in srgb, #cf222e 14%, transparent); }
+.sdui-diff-line.is-hunk { color: var(--accent); }
+
+.sdui-stat {
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.sdui-stat-label { font-size: 11.5px; color: var(--ink-muted); }
+.sdui-stat-value { font-size: 20px; margin-top: 2px; }
+.sdui-stat-delta { font-size: 11.5px; margin-top: 2px; color: var(--ink-muted); }
+
+.sdui-image {
+  max-width: 100%;
+  border-radius: 6px;
+  object-fit: contain;
+}
+.sdui-image-placeholder,
+.sdui-image-loading {
+  padding: 12px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--ink-muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+.sdui-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.sdui-form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sdui-form-label { font-size: 12.5px; }
+.sdui-form-desc { font-size: 11.5px; color: var(--ink-muted); }
+
+.sdui-input,
+.sdui-textarea,
+.sdui-search-input,
+.sdui-select-filter {
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  padding: 6px 8px;
+  background: var(--surface-1);
+  color: var(--ink);
+  font-size: 12.5px;
+}
+
+.sdui-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 12.5px;
+  cursor: pointer;
+  border: 1px solid var(--hairline);
+  background: var(--surface-1);
+  color: var(--ink);
+}
+.sdui-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.sdui-btn-danger {
+  border-color: var(--danger, #cf222e);
+  color: var(--danger, #cf222e);
+}
+.sdui-btn-ghost {
+  border-color: transparent;
+  background: transparent;
+}
+.sdui-confirm-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 8px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.sdui-empty-state {
+  padding: 20px 12px;
+  text-align: center;
+  color: var(--ink-muted);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+.sdui-empty-title { color: var(--ink); font-size: 13.5px; }
+
+.sdui-error {
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--danger, #cf222e);
+  color: var(--danger, #cf222e);
+  font-size: 12.5px;
+}
+
+.sdui-markdown p { margin: 0 0 6px; }
+.sdui-md-h1 { font-size: 15px; font-weight: 500; margin-bottom: 6px; }
+.sdui-md-h2 { font-size: 14px; font-weight: 500; margin-bottom: 4px; }
+.sdui-md-h3 { font-size: 13px; font-weight: 500; margin-bottom: 4px; }
+.sdui-md-pre {
+  background: var(--surface-2);
+  padding: 8px;
+  border-radius: 6px;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.sdui-inline-code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  background: var(--surface-2);
+  padding: 1px 4px;
+  border-radius: 4px;
+}

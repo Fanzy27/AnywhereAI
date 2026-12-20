@@ -43,6 +43,12 @@ import { BotMemoryMcpServer } from './memory-mcp.ts'
 import type { BotRegistryService } from './registry.ts'
 import type { BotInjectionService } from './injection.ts'
 import type { ExternalBotService } from './external.ts'
+import {
+  applyBotTemplateUpgrade,
+  decideBotTemplateApproval,
+  getBotTemplateState,
+  updateBotTemplatePrompt,
+} from './template-upgrades.ts'
 
 const FAIL_STATUS: Record<CommitFail['code'], number> = {
   E_CONFLICT: 409,
@@ -919,5 +925,83 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
       void reply.status(FAIL_STATUS[result.code])
     }
     return result
+  })
+
+  // ── Bot Template Upgrade Governance & `merge3` Three-Way Merge (`0.2.0` Phase 2A) ──────────────
+  app.get('/api/v1/bots/:agentId/template-state', async (req) => {
+    await userAuth(req, 'read')
+    const { agentId } = parse(AgentIdParam, req.params)
+    const bot = await resolveBotOrThrow(agentId)
+    return { state: await getBotTemplateState(hub.db, bot.id) }
+  })
+
+  app.patch('/api/v1/bots/:agentId/template-prompt', async (req) => {
+    const p = await userAuth(req, 'write')
+    const { agentId } = parse(AgentIdParam, req.params)
+    const bot = await resolveBotOrThrow(agentId)
+    const body = parse(
+      z.object({
+        userPromptMode: z.enum(['append_rules', 'fork_override']).optional(),
+        userRulesText: z.string().max(20_000).nullable().optional(),
+        userForkedPrompt: z.string().max(40_000).nullable().optional(),
+        templateBasePrompt: z.string().max(40_000).nullable().optional(),
+        resolveConflict: z.boolean().optional(),
+      }).strict(),
+      req.body ?? {},
+    )
+    const state = await updateBotTemplatePrompt(hub.db, bot.id, body)
+    await hub.auth.audit(p, 'bot.template_prompt.update', 'bot', bot.id, {
+      userPromptMode: state.userPromptMode,
+      hasPromptConflict: state.hasPromptConflict,
+    })
+    return { ok: true, state }
+  })
+
+  app.post('/api/v1/bots/:agentId/template-upgrade', async (req) => {
+    const p = await userAuth(req, 'full')
+    const { agentId } = parse(AgentIdParam, req.params)
+    const bot = await resolveBotOrThrow(agentId)
+    const body = parse(
+      z.object({
+        pluginId: z.string().min(3).max(120),
+        templateId: z.string().min(3).max(160),
+        fromVersion: z.string().max(64).nullable().optional(),
+        toVersion: z.string().min(1).max(64),
+        newBasePrompt: z.string().max(40_000),
+        prevActTools: z.array(z.string().min(1).max(120)).max(100).optional(),
+        nextActTools: z.array(z.string().min(1).max(120)).max(100).optional(),
+        prevReadTools: z.array(z.string().min(1).max(120)).max(100).optional(),
+        nextReadTools: z.array(z.string().min(1).max(120)).max(100).optional(),
+        prevOutboundDomains: z.array(z.string().min(1).max(256)).max(100).optional(),
+        nextOutboundDomains: z.array(z.string().min(1).max(256)).max(100).optional(),
+      }).strict(),
+      req.body ?? {},
+    )
+    const outcome = await applyBotTemplateUpgrade(hub.db, bot.id, body)
+    await hub.auth.audit(p, 'bot.template_upgrade', 'bot', bot.id, {
+      templateId: body.templateId,
+      toVersion: body.toVersion,
+      promptMergeStatus: outcome.promptMergeStatus,
+      addedPendingApprovals: outcome.addedPendingApprovals.length,
+    })
+    return { ok: true, outcome }
+  })
+
+  app.post('/api/v1/bots/:agentId/template-approvals/:approvalId/decide', async (req) => {
+    const p = await userAuth(req, 'full')
+    const { agentId, approvalId } = parse(
+      z.object({ agentId: Id, approvalId: Id }),
+      req.params,
+    )
+    const bot = await resolveBotOrThrow(agentId)
+    const { decision } = parse(z.object({ decision: z.enum(['approve', 'reject']) }).strict(), req.body ?? {})
+    const res = await decideBotTemplateApproval(hub.db, bot.id, approvalId, decision)
+    await hub.auth.audit(p, 'bot.template_approval.decide', 'bot', bot.id, {
+      approvalId,
+      kind: res.approval.kind,
+      target: res.approval.target,
+      decision,
+    })
+    return res
   })
 }

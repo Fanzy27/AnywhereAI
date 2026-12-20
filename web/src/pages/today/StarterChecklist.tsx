@@ -15,6 +15,7 @@ import { ProjectModal } from '../../features/chat/ProjectModal'
 import { projectParamOf } from '../../features/chat/workspaces'
 import { shouldShowStarterChecklist } from '../../features/guide/guideModel'
 import { getPrefs, setPrefs, usePrefs } from '../settings/prefs'
+import { usePluginEnabled } from '../../kernel/uiRegistry'
 import { BrandIcon, cx } from '../../ui'
 
 type StarterKey = 'chat' | 'project' | 'source'
@@ -30,6 +31,7 @@ function StarterChecklistBody({ go }: { go: (p: PageId, param?: string) => void 
   const prefs = usePrefs()
   const { toast } = useStore()
   const live = useLiveMode()
+  const sourcesEnabled = usePluginEnabled('anywhere.sources')
   const liveAgents = useLiveAgents()
   const liveSessions = useLiveSessions()
   const liveProjects = useLiveProjects({ status: 'active', includeStats: false })
@@ -41,7 +43,8 @@ function StarterChecklistBody({ go }: { go: (p: PageId, param?: string) => void 
     project: Boolean(prefs.starterSteps.project || (live && liveProjects.data.length > 0)),
     source: Boolean(prefs.starterSteps.source),
   }
-  const doneCount = Number(done.chat) + Number(done.project) + Number(done.source)
+  const totalCount = sourcesEnabled ? 3 : 2
+  const doneCount = Number(done.chat) + Number(done.project) + (sourcesEnabled ? Number(done.source) : 0)
 
   const markStep = (key: StarterKey) => {
     const cur = getPrefs()
@@ -49,7 +52,7 @@ function StarterChecklistBody({ go }: { go: (p: PageId, param?: string) => void 
     const allDone = Boolean(
       nextSteps.chat
       && (nextSteps.project || (live && liveProjects.data.length > 0))
-      && nextSteps.source,
+      && (!sourcesEnabled || nextSteps.source),
     )
     setPrefs({
       starterSteps: nextSteps,
@@ -127,13 +130,15 @@ function StarterChecklistBody({ go }: { go: (p: PageId, param?: string) => void 
       sub: t('today.starter.project.sub'),
       onClick: startProject,
     },
-    {
-      key: 'source',
-      icon: Radio,
-      title: t('today.starter.source.title'),
-      sub: t('today.starter.source.sub'),
-      onClick: startSource,
-    },
+    ...(sourcesEnabled
+      ? [{
+          key: 'source' as StarterKey,
+          icon: Radio,
+          title: t('today.starter.source.title'),
+          sub: t('today.starter.source.sub'),
+          onClick: startSource,
+        }]
+      : []),
   ]
 
   return (
@@ -147,7 +152,7 @@ function StarterChecklistBody({ go }: { go: (p: PageId, param?: string) => void 
             <div className="wb-starter-copy">
               <div className="wb-starter-title-row">
                 <strong className="wb-starter-title">{t('today.starter.title')}</strong>
-                <span className="wb-starter-count">{doneCount}/3</span>
+                <span className="wb-starter-count">{doneCount}/{totalCount}</span>
               </div>
               <span className="wb-starter-sub">{t('today.starter.sub')}</span>
             </div>

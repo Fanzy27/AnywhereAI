@@ -79,9 +79,12 @@ export interface ResolvedMonitorBot {
  */
 export async function resolveMonitorBot(
   db: Db,
-  hub: Pick<Hub, 'isOnline'> & { botRegistry?: Hub['botRegistry'] | undefined },
+  hub: Pick<Hub, 'isOnline'> & { botRegistry?: Hub['botRegistry'] | undefined; plugins?: Hub['plugins'] | undefined },
   cfg: Pick<Config, 'AA_MONITOR_AGENT_ID'>,
 ): Promise<ResolvedMonitorBot | null> {
+  if (hub.plugins && !hub.plugins.isActiveOrUnbootstrapped('anywhere.sources')) {
+    return null
+  }
   const regBot = hub.botRegistry
     ? await hub.botRegistry.findBuiltinWorkerBot('monitor').catch(() => undefined)
     : undefined
@@ -211,6 +214,18 @@ export class ExtractionWorker {
    */
   async status(): Promise<{ mode: 'bot' | 'worker' | 'idle'; enabled: boolean; configured: boolean; botKnown: boolean; botAvailable: boolean; botAgentId: string; requested: 'auto' | 'worker' | 'bot'; bot: ResolvedMonitorBot | null }> {
     const requested = this.d.cfg.AA_MONITOR_MODE
+    if (this.d.hub.plugins && !this.d.hub.plugins.isActiveOrUnbootstrapped('anywhere.sources')) {
+      return {
+        mode: 'idle',
+        enabled: false,
+        configured: false,
+        botKnown: false,
+        botAvailable: false,
+        botAgentId: this.d.cfg.AA_MONITOR_AGENT_ID,
+        requested,
+        bot: null,
+      }
+    }
     const bot = await resolveMonitorBot(this.d.db, this.d.hub, this.d.cfg)
     const botKnown = bot !== null
     const botAvailable = bot?.online === true
@@ -225,6 +240,9 @@ export class ExtractionWorker {
 
   start(): void {
     if (this.timer !== undefined) return
+    if (this.d.hub.plugins && !this.d.hub.plugins.isActiveOrUnbootstrapped('anywhere.sources')) {
+      return
+    }
     if (!this.enabled) {
       this.d.log.info('monitor disabled (AA_EXTRACT_ENABLED=false)')
       return
@@ -247,6 +265,9 @@ export class ExtractionWorker {
 
   /** One pass: build windows, process up to `maxWindows`, assess task candidates, sweep deliveries. Exposed for tests/API. */
   async runOnce(o: { maxWindows?: number; forceSource?: string | undefined } = {}): Promise<{ windows: number; candidates: number; proposals: number; autoApplied: number; errors: number }> {
+    if (this.d.hub.plugins && !this.d.hub.plugins.isActiveOrUnbootstrapped('anywhere.sources')) {
+      return { windows: 0, candidates: 0, proposals: 0, autoApplied: 0, errors: 0 }
+    }
     if (this.running) return { windows: 0, candidates: 0, proposals: 0, autoApplied: 0, errors: 0 }
     this.running = true
     const out = { windows: 0, candidates: 0, proposals: 0, autoApplied: 0, errors: 0 }

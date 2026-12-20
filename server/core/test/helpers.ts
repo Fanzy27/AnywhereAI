@@ -1,7 +1,7 @@
 import WebSocket from 'ws'
 import { randomBytes } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
-import { PROTOCOL_VERSION, type SessionEventDraft, type NodeHello, type Frame } from '@anywhereai/protocol'
+import { PROTOCOL_VERSION, FEATURES, type SessionEventDraft, type NodeHello, type Frame } from '@anywhereai/protocol'
 import { createRootLogger } from '../src/util/logger.ts'
 import { Db, runMigrations } from '../src/db/pool.ts'
 import { startEmbedded, createDatabase, type EmbeddedDb } from '../src/db/embedded.ts'
@@ -96,7 +96,7 @@ export class TestDevice {
   tools: unknown[] | undefined
   /** optional extra `node.hello.meta` fields (e.g. `machineFingerprint` or `ssh-relay` metadata) */
   meta: Record<string, unknown> | undefined
-  /** optional protocol feature flags advertised in `core.hello` */
+  /** optional protocol feature flags advertised in `core.hello` (defaults to current DeviceNode features unless overridden) */
   features: string[] | undefined
   constructor(env: Env, token: string, name = 'test-dev') { this.env = env; this.token = token; this.name = name }
   async connect(opts: { hello?: boolean; revision?: number } = {}): Promise<any> {
@@ -111,11 +111,14 @@ export class TestDevice {
   hello(revision = 1) {
     const base = nodeHello(this.name, revision, this.agents, this.tools ?? [])
     const node = this.meta ? { ...base, meta: { ...(base.meta ?? {}), ...this.meta } } : base
+    const advertisedFeatures = this.features !== undefined
+      ? this.features
+      : [FEATURES.eventsAfter, FEATURES.lease, FEATURES.deliver, FEATURES.idempotency, FEATURES.pluginsV1, FEATURES.botTemplatesV1]
     return this.rpc('core.hello', {
       protocolVersions: ['1.0'],
       deviceToken: this.token,
       client: { kind: 'node', version: '0' },
-      ...(this.features ? { features: this.features } : {}),
+      features: advertisedFeatures,
       node,
     })
   }

@@ -1059,14 +1059,17 @@ export function WidgetWeeklyDigest({ go }: { go: PageProps['go'] }) {
   const t = useT()
   const live = useLiveMode()
   const reportsEnabled = usePluginEnabled('anywhere.reports')
+  const sourcesEnabled = usePluginEnabled('anywhere.sources')
   const digest = useWeeklyDigest(7, live)
   const [exporting, setExporting] = useState(false)
   const [revertingId, setRevertingId] = useState<string | null>(null)
   const askingRef = useRef(false)
 
   const silentSources = useMemo(
-    () => computeSilentSources({ live, digest: digest.data, demoSources: sources, nowMs: live ? undefined : NOW.getTime() }),
-    [live, digest.data, sources],
+    () =>
+      computeSilentSources({ live, digest: digest.data, demoSources: sources, nowMs: live ? undefined : NOW.getTime() })
+        .filter((s) => sourcesEnabled || s.entityKind === 'calendar_sync'),
+    [live, digest.data, sources, sourcesEnabled],
   )
 
   if (live && !reportsEnabled) return null

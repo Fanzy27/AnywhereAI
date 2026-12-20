@@ -22,6 +22,7 @@ import type { ConnState } from '../../lib/api/stream'
 import { clientStream, type ClientStreamState } from '../../lib/api/clientStream'
 import { onNativeAppState } from '../../lib/native'
 import { ensureOpeningBlock, ensureSnapshot, hydrateFromCache, revealOlder, storeEnsure, storeGet, storeOptimisticQueue, storeSetMeta, storeSetQueue, storeView, subscribeSession } from './sessionStore'
+import { usePluginEnabled } from '../../kernel/uiRegistry'
 
 const REFRESH_DEGRADED_MS = 15_000
 const REFRESH_LIVE_MS = 45_000
@@ -94,10 +95,10 @@ function useLiveList<R, T>(
   name: string,
   path: string,
   pick: (r: R) => T[],
-  opts: { persist?: boolean; skipRefreshOnCursorReplay?: boolean; staggerMs?: number } = {},
+  opts: { persist?: boolean; skipRefreshOnCursorReplay?: boolean; staggerMs?: number; enabled?: boolean } = {},
 ): LiveList<T> {
-  const { persist = false, skipRefreshOnCursorReplay = true, staggerMs = 0 } = opts
-  const hub = useHub(); const on = hub !== null
+  const { persist = false, skipRefreshOnCursorReplay = true, staggerMs = 0, enabled = true } = opts
+  const hub = useHub(); const on = hub !== null && enabled
   const cacheKey = `live:${hubKey(hub)}:${name}`
   const persistKey = persist && on ? `live:${stableHubKey(hub)}:${name}` : undefined
   const c = useCached<T[]>(cacheKey, async () => pick(await hubClient.get<R>(path)), { ttl: 8_000, persist: persist && on, persistKey, enabled: on })
@@ -450,13 +451,14 @@ export function useLiveTasks(): LiveList<MappedTask> {
 }
 /** Home/settings show the same real metadata as the Sources page; no connector simulations. */
 export function useLiveSources(): LiveList<Source> {
-  const l = useLiveList<{ sources: InfoSource[] }, InfoSource>('sources', '/api/v1/sources', (r) => r.sources, { staggerMs: 1_800 })
-  return { ...l, data: useMemo(() => l.data.map((s): Source => ({
+  const sourcesEnabled = usePluginEnabled('anywhere.sources')
+  const l = useLiveList<{ sources: InfoSource[] }, InfoSource>('sources', '/api/v1/sources', (r) => r.sources, { staggerMs: 1_800, enabled: sourcesEnabled })
+  return { ...l, data: useMemo(() => (sourcesEnabled ? l.data.map((s): Source => ({
     id: s.id, name: s.name, kind: 'protocol',
     state: s.state === 'fresh' ? 'ok' : s.state === 'error' ? 'error' : s.state === 'paused' ? 'off' : 'quiet',
     last: s.lastReceivedAt ? new Date(s.lastReceivedAt).toISOString() : '', perDay: s.events24h,
     screening: false,
-  })), [l.data]) }
+  })) : EMPTY_LIST), [l.data, sourcesEnabled]) }
 }
 
 export function useLiveProjects(opts?: { status?: ProjectStatus | 'all'; deviceId?: string; includeStats?: boolean }): LiveList<ProjectView> {

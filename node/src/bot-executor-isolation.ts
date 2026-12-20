@@ -52,6 +52,9 @@ export interface ResolvedBotRuntime {
   readonly permissionMode: 'read' | 'write' | 'full'
   readonly permissionModeId?: string | undefined
   readonly executionStance?: BotExecutionStance | undefined
+  readonly templateId?: string | undefined
+  readonly nativeToolPolicy?: 'deny_all' | 'readonly_sandbox' | 'project_scoped' | 'full' | undefined
+  readonly headless?: boolean | undefined
   readonly codeWritePolicy?: 'vault_only' | 'repo_markdown' | 'project_code' | undefined
   readonly systemContract?: string | undefined
   readonly providerAuth?: {
@@ -685,6 +688,10 @@ export interface BotToolPolicyOptions extends BotSensitivePathCheckOptions {
   readonly permissionModeId?: string | undefined
   /** Behavioral stance (`delegate_only` restricts stewards from directly doing research, code reading, code edits, or shell execution). */
   readonly executionStance?: BotExecutionStance | undefined
+  /** Kernel-derived native tool policy (`bot.templates.v1`). */
+  readonly nativeToolPolicy?: 'deny_all' | 'readonly_sandbox' | 'project_scoped' | 'full' | undefined
+  /** Whether the Bot runs strictly as a headless background worker (`bot.templates.v1`). */
+  readonly headless?: boolean | undefined
   readonly acpToolKind?: string | undefined
 }
 
@@ -855,22 +862,38 @@ export function evaluateBotToolPermission(
     }
   }
 
-  // 2b. Headless background worker bots (`monitor` / `reporter`):
-  //     Strictly operate through `anywhere` & `anywhere-memory` MCP (already allowed in step 1 above).
-  //     Never prompt a human (`action: 'ask'` would deadlock a headless worker), never run shell commands,
-  //     never read arbitrary host files outside the isolated bot sandbox, and never write local files instead of Vault MCP.
-  if (opts.botKind === 'monitor' || opts.botKind === 'reporter') {
+  // 2a. Kernel-enforced `bot.templates.v1` `nativeToolPolicy` & `scoped_mcp_only` enforcement
+  //     (independent of hardcoded `botKind` literals so plugin template Bots are enforced uniformly!).
+  const effectivePolicy = opts.nativeToolPolicy
+  if (effectivePolicy === 'deny_all' || opts.executionStance === 'scoped_mcp_only') {
+    return {
+      allowed: false,
+      action: 'deny',
+      category: 'permission_mode_blocked',
+      reason: `Bot sandbox (${effectivePolicy ?? opts.executionStance}) blocked native tool "${clean}". Only authorized MCP tools are permitted.`,
+    }
+  }
+  if (
+    effectivePolicy === 'readonly_sandbox'
+    || (opts.headless === true && effectivePolicy !== 'project_scoped' && effectivePolicy !== 'full')
+    || opts.botKind === 'monitor'
+    || opts.botKind === 'reporter'
+  ) {
     const lowerWorkerTool = clean.toLowerCase()
     const isInteractiveAsk = lowerWorkerTool === 'askuserquestion' || lowerWorkerTool === 'ask_question'
-    const isReadOnlyTool =
-      BOT_READ_ONLY_NATIVE_TOOLS.has(lowerWorkerTool)
-      || opts.acpToolKind === 'read'
-      || opts.acpToolKind === 'search'
-      || opts.acpToolKind === 'think'
+    const isWebTool = lowerWorkerTool === 'websearch' || lowerWorkerTool === 'webfetch' || lowerWorkerTool === 'search_web' || lowerWorkerTool === 'web_search'
+    const isReadOnlyFileTool =
+      !isWebTool
+      && (
+        BOT_READ_ONLY_NATIVE_TOOLS.has(lowerWorkerTool)
+        || opts.acpToolKind === 'read'
+        || opts.acpToolKind === 'search'
+        || opts.acpToolKind === 'think'
+      )
     if (
       !isInteractiveAsk
       && commands.length === 0
-      && isReadOnlyTool
+      && isReadOnlyFileTool
       && (paths.length === 0 || paths.every((p) => isBotPathWithinWorkspace(p, opts)))
     ) {
       return { allowed: true, action: 'allow', category: 'native_tool' }
@@ -879,8 +902,37 @@ export function evaluateBotToolPermission(
       allowed: false,
       action: 'deny',
       category: 'permission_mode_blocked',
-      reason: `Headless ${opts.botKind} worker blocked native tool "${clean}". Use anywhere / anywhere-memory MCP tools (doc_list, doc_read${opts.botKind === 'reporter' ? ', doc_write, report_deliver' : ', candidate_write, window_skip'}) instead.`,
+      reason: `Bot sandbox (${effectivePolicy ?? opts.executionStance ?? opts.botKind ?? 'headless'}) blocked native tool "${clean}". Use authorized MCP tools instead.`,
     }
+  }
+  if (effectivePolicy === 'project_scoped') {
+    const lowerTool = clean.toLowerCase()
+    if (opts.headless === true && (lowerTool === 'askuserquestion' || lowerTool === 'ask_question')) {
+      return {
+        allowed: false,
+        action: 'deny',
+        category: 'permission_mode_blocked',
+        reason: `Headless project_scoped worker blocked interactive tool "${clean}".`,
+      }
+    }
+    if (opts.headless === true && (lowerTool === 'websearch' || lowerTool === 'webfetch' || lowerTool === 'search_web' || lowerTool === 'web_search')) {
+      return {
+        allowed: false,
+        action: 'deny',
+        category: 'permission_mode_blocked',
+        reason: `Headless project_scoped worker blocked web tool "${clean}".`,
+      }
+    }
+    if (paths.length > 0 && !paths.every((p) => isBotPathWithinWorkspace(p, opts))) {
+      return {
+        allowed: false,
+        action: 'deny',
+        category: 'permission_mode_blocked',
+        reason: `Bot nativeToolPolicy "project_scoped" blocked native tool "${clean}" targeting a path outside its isolated project workspace.`,
+      }
+    }
+    // Fall through to executionStance (`delegate_only`), `codeWritePolicy`, and `permissionMode` checks so
+    // `project_scoped` NEVER weakens read/plan mode or steward delegation boundaries!
   }
 
   // 2c. Pure-orchestrator stewards (`delegate_only`, default for Chief & Project Bots):
@@ -1112,16 +1164,19 @@ export async function probeLiveMcpServerTools(
  * - Falls back cleanly to `botRuntime.workingDir` or `botRuntime.workspaceDir` when no valid directory is provided.
  */
 export function resolveBotWorkingDir(
-  botRuntime: Pick<ResolvedBotRuntime, 'workspaceDir' | 'workingDir' | 'hostHomeDir' | 'executionStance'>,
+  botRuntime: Pick<ResolvedBotRuntime, 'workspaceDir' | 'workingDir' | 'hostHomeDir' | 'executionStance' | 'nativeToolPolicy'>,
   requestedCwd?: string | null | undefined,
 ): string {
-  // Pure-orchestrator stewards (`delegate_only`) and headless MCP workers MUST stay anchored in their
+  // Pure-orchestrator stewards (`delegate_only`) and headless/restricted MCP workers MUST stay anchored in their
   // isolated workspace directory (containing materialized AGENTS.md/CLAUDE.md), never directly inside a
   // business code repository where coding agents reflexively scan/edit files instead of dispatching.
   if (
     botRuntime.executionStance === 'delegate_only'
     || botRuntime.executionStance === 'readonly_mcp'
     || botRuntime.executionStance === 'vault_mcp_only'
+    || botRuntime.executionStance === 'scoped_mcp_only'
+    || botRuntime.nativeToolPolicy === 'deny_all'
+    || botRuntime.nativeToolPolicy === 'readonly_sandbox'
   ) {
     return botRuntime.workspaceDir
   }
@@ -1547,7 +1602,12 @@ export function materializeBotExecutorSandbox(opts: {
   }
 
   const workingDir = resolveBotWorkingDir(
-    { workspaceDir, hostHomeDir: hostHome, executionStance: runtime.executionStance },
+    {
+      workspaceDir,
+      hostHomeDir: hostHome,
+      executionStance: runtime.executionStance,
+      nativeToolPolicy: runtime.nativeToolPolicy,
+    },
     opts.cwd,
   )
 
@@ -1567,6 +1627,9 @@ export function materializeBotExecutorSandbox(opts: {
     permissionMode: runtime.permissionMode ?? 'full',
     ...(runtime.permissionModeId ? { permissionModeId: runtime.permissionModeId } : {}),
     ...(runtime.executionStance ? { executionStance: runtime.executionStance } : {}),
+    ...(runtime.templateId ? { templateId: runtime.templateId } : {}),
+    ...(runtime.nativeToolPolicy ? { nativeToolPolicy: runtime.nativeToolPolicy } : {}),
+    ...(runtime.headless !== undefined ? { headless: runtime.headless } : {}),
     ...(runtime.codeWritePolicy ? { codeWritePolicy: runtime.codeWritePolicy } : {}),
     ...(runtime.systemContract ? { systemContract: runtime.systemContract } : {}),
     ...(auth ? { providerAuth: { ...auth } } : {}),

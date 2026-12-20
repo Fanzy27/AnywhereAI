@@ -17,6 +17,7 @@ import { freezeVerifiedContext, sanitizeCapabilityPayload } from './capability-r
 import type { PluginManager } from './manager.ts'
 import {
   injectionScopesForBotKind,
+  type BotTemplateToolAccessChecker,
   type FrozenPluginToolEntry,
   type SessionToolEpoch,
   type ToolEpochService,
@@ -24,8 +25,10 @@ import {
 import {
   AA_GATEWAY_SERVER_NAME,
   DEFAULT_PLUGIN_TOOL_MAX_RESULT_BYTES,
+  hasExternalNetworkPermission,
   type PluginContentPart,
   type PluginInjectionScope,
+  type TaintLevel,
 } from './types.ts'
 
 export const GATEWAY_MCP_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26'] as const
@@ -44,7 +47,7 @@ const MetaToolArgsSchema = z.object({
   query: z.string().max(200).optional(),
   tool: z.string().max(64).optional(),
   args: z.record(z.string(), z.unknown()).optional(),
-})
+}).strict()
 
 type RpcResp = {
   jsonrpc: '2.0'
@@ -68,6 +71,72 @@ export interface GatewayCallAuditEntry {
   viaMetaTool: boolean
   status: string
   durationMs: number
+  taintLevel: TaintLevel
+}
+
+/** Validate JSON tool arguments against a JSON Schema object before dispatching direct or meta-tool calls. */
+export function validateToolArgsAgainstSchema(
+  args: Record<string, unknown>,
+  schema: Record<string, unknown> | undefined,
+): { ok: true } | { ok: false; issues: string[] } {
+  if (!schema || typeof schema !== 'object') return { ok: true }
+  const issues: string[] = []
+  const required = Array.isArray(schema['required']) ? (schema['required'] as unknown[]).filter((r): r is string => typeof r === 'string') : []
+  for (const key of required) {
+    if (!(key in args) || args[key] === undefined) {
+      issues.push(`missing required argument "${key}"`)
+    }
+  }
+  const props = schema['properties'] && typeof schema['properties'] === 'object'
+    ? (schema['properties'] as Record<string, Record<string, unknown>>)
+    : undefined
+  if (schema['additionalProperties'] === false && props) {
+    for (const key of Object.keys(args)) {
+      if (!Object.hasOwn(props, key)) {
+        issues.push(`unexpected argument "${key}"`)
+      }
+    }
+  }
+  if (props) {
+    for (const [key, val] of Object.entries(args)) {
+      if (val === undefined) continue
+      const propSchema = props[key]
+      if (!propSchema || typeof propSchema !== 'object') continue
+      const expectedType = propSchema['type']
+      if (typeof expectedType === 'string') {
+        const typeOk =
+          (expectedType === 'string' && typeof val === 'string')
+          || (expectedType === 'number' && typeof val === 'number' && Number.isFinite(val))
+          || (expectedType === 'integer' && typeof val === 'number' && Number.isInteger(val))
+          || (expectedType === 'boolean' && typeof val === 'boolean')
+          || (expectedType === 'array' && Array.isArray(val))
+          || (expectedType === 'object' && val !== null && typeof val === 'object' && !Array.isArray(val))
+        if (!typeOk) {
+          issues.push(`argument "${key}" must be of type ${expectedType}`)
+        }
+      }
+      if (Array.isArray(propSchema['enum']) && !propSchema['enum'].includes(val)) {
+        issues.push(`argument "${key}" must be one of [${propSchema['enum'].map(String).join(', ')}]`)
+      }
+      if (typeof val === 'number') {
+        if (typeof propSchema['minimum'] === 'number' && val < propSchema['minimum']) {
+          issues.push(`argument "${key}" must be >= ${propSchema['minimum']}`)
+        }
+        if (typeof propSchema['maximum'] === 'number' && val > propSchema['maximum']) {
+          issues.push(`argument "${key}" must be <= ${propSchema['maximum']}`)
+        }
+      }
+      if (typeof val === 'string') {
+        if (typeof propSchema['minLength'] === 'number' && val.length < propSchema['minLength']) {
+          issues.push(`argument "${key}" length must be >= ${propSchema['minLength']}`)
+        }
+        if (typeof propSchema['maxLength'] === 'number' && val.length > propSchema['maxLength']) {
+          issues.push(`argument "${key}" length must be <= ${propSchema['maxLength']}`)
+        }
+      }
+    }
+  }
+  return issues.length === 0 ? { ok: true } : { ok: false, issues }
 }
 
 export interface PluginMcpGatewayDeps {
@@ -75,10 +144,12 @@ export interface PluginMcpGatewayDeps {
   epochs: ToolEpochService
   resolveSessionMeta?: (sessionId: string) => Promise<{
     privacy?: 'normal' | 'private' | 'sensitive'
+    projectId?: string | null
     botId?: string | null
     botKind?: string | null
     botTemplateId?: string | null
   } | null>
+  checkBotToolAccess?: BotTemplateToolAccessChecker | undefined
   onAudit?: (entry: GatewayCallAuditEntry) => void
   now?: () => number
 }
@@ -148,6 +219,7 @@ export class PluginMcpGateway {
   private readonly plugins: PluginManager
   private readonly epochs: ToolEpochService
   private readonly resolveSessionMeta: PluginMcpGatewayDeps['resolveSessionMeta']
+  private readonly checkBotToolAccess: BotTemplateToolAccessChecker | undefined
   private readonly onAudit: PluginMcpGatewayDeps['onAudit']
   private readonly now: () => number
 
@@ -155,6 +227,7 @@ export class PluginMcpGateway {
     this.plugins = deps.plugins
     this.epochs = deps.epochs
     this.resolveSessionMeta = deps.resolveSessionMeta
+    this.checkBotToolAccess = deps.checkBotToolAccess
     this.onAudit = deps.onAudit
     this.now = deps.now ?? Date.now
   }
@@ -182,14 +255,34 @@ export class PluginMcpGateway {
   private async executeEpochTool(
     entry: FrozenPluginToolEntry,
     args: Record<string, unknown>,
-    ctx: { sessionId: string; epoch: SessionToolEpoch; sessionPrivacy: 'normal' | 'private' | 'sensitive'; botId?: string | null; viaMetaTool: boolean },
+    ctx: {
+      sessionId: string
+      epoch: SessionToolEpoch
+      sessionPrivacy: 'normal' | 'private' | 'sensitive'
+      projectId?: string | null
+      botId?: string | null
+      viaMetaTool: boolean
+    },
   ): Promise<{ content: Array<Record<string, unknown>>; structuredContent: Record<string, unknown>; isError: boolean }> {
     const startedAt = this.now()
     let status = 'ok'
+    const pluginRec = this.plugins.getPlugin(entry.pluginId)
+    const liveTool = pluginRec?.manifest.contributes?.tools?.find((t) => t.name === entry.toolName)
+    const taintScopeKeys = [`session:${ctx.sessionId}`, 'global']
+    if (ctx.projectId) taintScopeKeys.push(`project:${ctx.projectId}`)
+    if (ctx.botId) taintScopeKeys.push(`bot:${ctx.botId}`)
+    const sessionSnapshots = this.plugins.snapshots.readForScopes(taintScopeKeys).filter((s) => {
+      if (!this.plugins.isEnabled(s.pluginId)) return false
+      if (ctx.sessionPrivacy === 'sensitive' && this.plugins.getPlugin(s.pluginId)?.trustTier !== 'official') return false
+      return true
+    })
+    const hasUntrustedSessionTaint = sessionSnapshots.some((s) => s.taintLevel === 'external_untrusted')
+    const hasPluginExternalPerm = pluginRec ? hasExternalNetworkPermission(pluginRec.manifest.permissions ?? []) : false
+    const taintLevel: TaintLevel = (hasUntrustedSessionTaint || hasPluginExternalPerm) ? 'external_untrusted' : 'user_local'
+
     try {
-      // 1. Tombstone check: plugin disabled globally or overridden off for this session mid-epoch.
+      // 1. Tombstone check: plugin disabled globally, uninstalled, or overridden off for this session mid-epoch.
       const overrides = await this.epochs.listSessionOverrides(ctx.sessionId)
-      const pluginRec = this.plugins.getPlugin(entry.pluginId)
       const disabledGlobally = !this.plugins.isEnabled(entry.pluginId)
       const disabledInSession = overrides.get(entry.pluginId) === false
       if (disabledGlobally || disabledInSession) {
@@ -210,7 +303,24 @@ export class PluginMcpGateway {
         )
       }
 
-      // 2. Privacy hard gate (re-checked at call time in case session privacy was upgraded mid-session).
+      // 2. Re-verify trust/tier: write/act tools may NEVER execute through `aa_plugin_tools`, even if manifest changed mid-epoch.
+      const effectiveTier = liveTool?.tier ?? entry.tier
+      if (ctx.viaMetaTool && effectiveTier === 'act') {
+        status = 'E_FORBIDDEN'
+        return toMcpToolResult(
+          {
+            ok: false,
+            code: 'E_FORBIDDEN',
+            retryable: false,
+            pluginId: entry.pluginId,
+            tool: entry.gatewayToolName,
+            message: 'Write/act tools may never be executed via aa_plugin_tools.',
+          },
+          { isError: true },
+        )
+      }
+
+      // 3. Privacy hard gate (re-checked at call time in case session privacy changed mid-session).
       if (ctx.sessionPrivacy === 'sensitive' && pluginRec?.trustTier !== 'official') {
         status = 'E_FORBIDDEN'
         return toMcpToolResult(
@@ -225,10 +335,110 @@ export class PluginMcpGateway {
           { isError: true },
         )
       }
+      if (
+        ctx.sessionPrivacy === 'private'
+        && liveTool?.recommendedTargets?.allowedPrivacy
+        && !liveTool.recommendedTargets.allowedPrivacy.includes('private')
+      ) {
+        status = 'E_FORBIDDEN'
+        return toMcpToolResult(
+          {
+            ok: false,
+            code: 'E_FORBIDDEN',
+            retryable: false,
+            pluginId: entry.pluginId,
+            tool: entry.gatewayToolName,
+            message: `Tool "${entry.gatewayToolName}" is not permitted in private sessions.`,
+          },
+          { isError: true },
+        )
+      }
 
-      // 3. Handler / sidecar availability check.
+      // 3b. Bot template upgrade governance gate: enforce `pending_user_approval` and `user_tool_overrides`
+      //     for elevated `act` tools and newly introduced `network:outbound` domains on the live call path!
+      if (ctx.botId && this.checkBotToolAccess) {
+        const declaredDomains = (pluginRec?.manifest.permissions ?? [])
+          .flatMap((p) => (typeof p === 'object' && p !== null && p.kind === 'network:outbound' ? p.domains : []))
+        const botAccess = await this.checkBotToolAccess(ctx.botId, {
+          pluginId: entry.pluginId,
+          toolName: entry.toolName,
+          gatewayToolName: entry.gatewayToolName,
+          declaredOutboundDomains: declaredDomains,
+        })
+        if (!botAccess.allowed) {
+          status = botAccess.code ?? 'E_APPROVAL_REQUIRED'
+          return toMcpToolResult(
+            {
+              ok: false,
+              code: status,
+              retryable: false,
+              pluginId: entry.pluginId,
+              tool: entry.gatewayToolName,
+              ...(botAccess.approvalId ? { approvalId: botAccess.approvalId } : {}),
+              ...(botAccess.kind ? { approvalKind: botAccess.kind } : {}),
+              ...(botAccess.target ? { approvalTarget: botAccess.target } : {}),
+              message: botAccess.reason ?? `Tool "${entry.gatewayToolName}" is blocked pending Bot template upgrade approval.`,
+            },
+            { isError: true },
+          )
+        }
+      }
+
+      // 4. Taint policy gate for direct `act` tools under `external_untrusted` taint.
+      const effectiveTaintPolicy = liveTool?.taintPolicy ?? entry.taintPolicy ?? 'strict_confirm'
+      if (effectiveTier === 'act' && hasUntrustedSessionTaint && effectiveTaintPolicy !== 'safe_scoped_sink') {
+        status = 'E_APPROVAL_REQUIRED'
+        return toMcpToolResult(
+          {
+            ok: false,
+            code: 'E_APPROVAL_REQUIRED',
+            retryable: false,
+            pluginId: entry.pluginId,
+            tool: entry.gatewayToolName,
+            taintLevel,
+            message: `Tool "${entry.gatewayToolName}" requires explicit human confirmation while session contains external_untrusted context.`,
+          },
+          { isError: true },
+        )
+      }
+
+      // 5. Re-validate tool arguments against declared JSON Schema before execution.
+      const safeArgs = (sanitizeCapabilityPayload(args) ?? {}) as Record<string, unknown>
+      const argCheck = validateToolArgsAgainstSchema(safeArgs, liveTool?.inputSchema ?? entry.inputSchema)
+      if (!argCheck.ok) {
+        status = 'E_VALIDATION'
+        return toMcpToolResult(
+          {
+            ok: false,
+            code: 'E_VALIDATION',
+            retryable: false,
+            pluginId: entry.pluginId,
+            tool: entry.gatewayToolName,
+            issues: argCheck.issues,
+            message: `Invalid arguments for "${entry.gatewayToolName}": ${argCheck.issues.join('; ')}`,
+          },
+          { isError: true },
+        )
+      }
+
+      // Never stamp AI tool calls as `'kernel'`; bind actor strictly to the bot or user session.
+      const verifiedCtx = freezeVerifiedContext({
+        callerActor: ctx.botId ? `bot:${ctx.botId}` : `bot:session:${ctx.sessionId}`,
+        sessionId: ctx.sessionId,
+        sessionPrivacy: ctx.sessionPrivacy,
+      })
+
+      // 6. Dispatch to in-process handler OR out-of-process Sidecar host manager.
       const handler = this.plugins.getToolHandler(entry.pluginId, entry.toolName)
-      if (!handler) {
+      let out: Record<string, unknown>
+      if (handler) {
+        out = await handler(safeArgs, verifiedCtx)
+      } else if (pluginRec?.runtimeKind === 'out-of-proc-sidecar' && this.plugins.sidecars) {
+        const sidecarToolName = liveTool?.executor?.kind === 'sidecar_mcp'
+          ? liveTool.executor.toolName
+          : entry.toolName
+        out = await this.plugins.sidecars.callTool(entry.pluginId, sidecarToolName, safeArgs, verifiedCtx)
+      } else {
         status = 'E_PLUGIN_HOST_OFFLINE'
         return toMcpToolResult(
           {
@@ -244,15 +454,6 @@ export class PluginMcpGateway {
         )
       }
 
-      // Never stamp AI tool calls as `'kernel'`; bind actor strictly to the bot or user session.
-      const verifiedCtx = freezeVerifiedContext({
-        callerActor: ctx.botId ? `bot:${ctx.botId}` : `bot:session:${ctx.sessionId}`,
-        sessionId: ctx.sessionId,
-        sessionPrivacy: ctx.sessionPrivacy,
-      })
-
-      const safeArgs = (sanitizeCapabilityPayload(args) ?? {}) as Record<string, unknown>
-      const out = await handler(safeArgs, verifiedCtx)
       const { contentParts, ...rest } = out as { contentParts?: PluginContentPart[]; [k: string]: unknown }
       const payload: Record<string, unknown> = { ok: true, ...rest }
       if (payload['ok'] === false) status = String(payload['code'] ?? 'E_VALIDATION')
@@ -275,7 +476,8 @@ export class PluginMcpGateway {
         { isError: true },
       )
     } finally {
-      this.onAudit?.({
+      const durationMs = Math.max(0, this.now() - startedAt)
+      const auditEntry: GatewayCallAuditEntry = {
         sessionId: ctx.sessionId,
         epochId: ctx.epoch.epochId,
         pluginId: entry.pluginId,
@@ -283,8 +485,14 @@ export class PluginMcpGateway {
         gatewayToolName: entry.gatewayToolName,
         viaMetaTool: ctx.viaMetaTool,
         status,
-        durationMs: Math.max(0, this.now() - startedAt),
-      })
+        durationMs,
+        taintLevel,
+      }
+      // Persist real underlying tool name (never just `aa_plugin_tools`) to `session_injection_audits`.
+      if (ctx.sessionPrivacy !== 'sensitive' || pluginRec?.trustTier === 'official') {
+        await this.epochs.recordToolCallAudit(auditEntry).catch(() => undefined)
+      }
+      this.onAudit?.(auditEntry)
     }
   }
 
@@ -339,6 +547,7 @@ export class PluginMcpGateway {
             sessionId,
             sessionPrivacy: sessMeta?.privacy ?? 'normal',
             scopes,
+            ...(sessMeta?.botId !== undefined ? { botId: sessMeta.botId } : {}),
             ...(sessMeta?.botTemplateId !== undefined ? { botTemplateId: sessMeta.botTemplateId } : {}),
           })
           const tools: Array<Record<string, unknown>> = epoch.directPluginTools.map((t) => ({
@@ -375,6 +584,7 @@ export class PluginMcpGateway {
             sessionId,
             sessionPrivacy,
             scopes,
+            ...(sessMeta?.botId !== undefined ? { botId: sessMeta.botId } : {}),
             ...(sessMeta?.botTemplateId !== undefined ? { botTemplateId: sessMeta.botTemplateId } : {}),
           })
           const toolName = callParams.data.name
@@ -391,11 +601,18 @@ export class PluginMcpGateway {
             if (m.action === 'search') {
               const q = (m.query ?? '').trim().toLowerCase()
               const dom = (m.domain ?? '').trim().toLowerCase()
-              const matched = epoch.foldedReadonlyTools.filter((t) => {
-                if (dom && t.slug.toLowerCase() !== dom) return false
-                if (!q) return true
-                return t.gatewayToolName.toLowerCase().includes(q) || t.description.toLowerCase().includes(q)
-              })
+              const overrides = await this.epochs.listSessionOverrides(sessionId)
+              const matched: FrozenPluginToolEntry[] = []
+              for (const t of epoch.foldedReadonlyTools) {
+                const pRec = this.plugins.getPlugin(t.pluginId)
+                if (!this.plugins.isEnabled(t.pluginId) || overrides.get(t.pluginId) === false) continue
+                if (sessionPrivacy === 'sensitive' && pRec?.trustTier !== 'official') continue
+                const liveT = pRec?.manifest.contributes?.tools?.find((x) => x.name === t.toolName)
+                if ((liveT?.tier ?? t.tier) === 'act') continue
+                if (dom && t.slug.toLowerCase() !== dom) continue
+                if (q && !t.gatewayToolName.toLowerCase().includes(q) && !t.description.toLowerCase().includes(q)) continue
+                matched.push(t)
+              }
               return {
                 jsonrpc: '2.0',
                 id,
@@ -413,8 +630,8 @@ export class PluginMcpGateway {
               }
             }
             // action === 'call'
-            if (!m.tool) {
-              return rpcErr(id, -32602, 'aa_plugin_tools(action="call") requires "tool"')
+            if (!m.tool || m.tool === META_TOOL_NAME) {
+              return rpcErr(id, -32602, 'aa_plugin_tools(action="call") requires a valid folded "tool" name')
             }
             const target = epoch.foldedReadonlyTools.find((t) => t.gatewayToolName === m.tool)
             if (!target) {
@@ -454,6 +671,7 @@ export class PluginMcpGateway {
               sessionId,
               epoch,
               sessionPrivacy,
+              projectId: sessMeta?.projectId,
               botId: sessMeta?.botId,
               viaMetaTool: true,
             })
@@ -483,6 +701,7 @@ export class PluginMcpGateway {
             sessionId,
             epoch,
             sessionPrivacy,
+            projectId: sessMeta?.projectId,
             botId: sessMeta?.botId,
             viaMetaTool: false,
           })

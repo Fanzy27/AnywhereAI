@@ -1018,7 +1018,11 @@ export class ClaudeSdkSession implements AdapterSession {
       return { behavior: 'deny', message: 'Turn cancelled', interrupt: false, toolUseID: ctx.toolUseID }
     }
 
-    const isHeadlessWorkerBot = this.botRuntime?.botKind === 'monitor' || this.botRuntime?.botKind === 'reporter'
+    const isHeadlessWorkerBot = this.botRuntime?.botKind === 'monitor'
+      || this.botRuntime?.botKind === 'reporter'
+      || this.botRuntime?.headless === true
+      || this.botRuntime?.nativeToolPolicy === 'deny_all'
+      || this.botRuntime?.nativeToolPolicy === 'readonly_sandbox'
     if (this.botRuntime && (!mustAsk || isHeadlessWorkerBot)) {
       const decision = evaluateBotToolPermission(toolName, input, {
         allowedMcpServerNames: this.botRuntime.allowedMcpServerNames,
@@ -1031,6 +1035,8 @@ export class ClaudeSdkSession implements AdapterSession {
         permissionMode: this.planMode ? 'read' : this.mode,
         permissionModeId: this.planMode ? 'plan' : this.modeId,
         ...(this.botRuntime.executionStance ? { executionStance: this.botRuntime.executionStance } : {}),
+        ...(this.botRuntime.nativeToolPolicy ? { nativeToolPolicy: this.botRuntime.nativeToolPolicy } : {}),
+        ...(this.botRuntime.headless !== undefined ? { headless: this.botRuntime.headless } : {}),
       })
       if (decision.action === 'allow') {
         return { behavior: 'allow', updatedInput: input, toolUseID: ctx.toolUseID }

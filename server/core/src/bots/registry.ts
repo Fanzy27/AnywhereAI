@@ -44,10 +44,12 @@ import {
   type BotRegistryRecord,
   type BotRuntimeHealthStatus,
   type BotStatus,
+  type BotUserPromptMode,
   type BotVaultWriteScope,
   type CapabilityParityReport,
   type CapabilityParityStatus,
   type ExecutorCapabilityDeclaration,
+  type PendingBotTemplateApproval,
   type NodeHello,
 } from '@anywhereai/protocol'
 import type { Db, Tx } from '../db/pool.ts'
@@ -147,6 +149,14 @@ interface BotRow {
   template_id: string | null
   native_tool_policy: 'deny_all' | 'readonly_sandbox' | 'project_scoped' | 'full' | null
   headless: boolean | null
+  template_base_prompt: string | null
+  template_base_snapshot: string | null
+  user_prompt_mode: BotUserPromptMode | null
+  user_rules_text: string | null
+  user_forked_prompt: string | null
+  user_tool_overrides: Record<string, 'allow' | 'deny'> | null
+  approved_template_version: string | null
+  pending_tool_approvals_json: PendingBotTemplateApproval[] | null
   declared_capabilities: Partial<ExecutorCapabilityDeclaration> | null
   capability_status: CapabilityParityStatus
   capability_report: CapabilityParityReport | null
@@ -242,7 +252,9 @@ export interface HostBotRegistryExport {
 
 const BOT_COLS = `id, kind, name, role, instructions, color, status, permission_profile, memory_path, profile_path, memory_scope,
   reports_to, project_id, execution_mode, executor_kind, executor_engine, host_device_id, host_agent_id, primary_session_id,
-  model, effort, follow_chief_config, permission_mode, permission_mode_id, execution_stance, template_id, native_tool_policy, headless, declared_capabilities, capability_status, capability_report, runtime_health, circuit_breaker, executor_auth_meta,
+  model, effort, follow_chief_config, permission_mode, permission_mode_id, execution_stance, template_id, native_tool_policy, headless,
+  template_base_prompt, template_base_snapshot, user_prompt_mode, user_rules_text, user_forked_prompt, user_tool_overrides, approved_template_version, pending_tool_approvals_json,
+  declared_capabilities, capability_status, capability_report, runtime_health, circuit_breaker, executor_auth_meta,
   legacy_mirror_source, legacy_mirror_at, version, created_at, updated_at, deleted_at`
 
 function maskSecretHint(secret: string): string {
@@ -392,6 +404,14 @@ function rowToRecord(r: BotRow): BotRegistryRecord {
     ...(r.template_id !== null && r.template_id !== undefined ? { templateId: r.template_id } : {}),
     ...(r.native_tool_policy !== null && r.native_tool_policy !== undefined ? { nativeToolPolicy: r.native_tool_policy } : {}),
     ...(r.headless === true ? { headless: true } : {}),
+    ...(r.template_base_prompt !== null && r.template_base_prompt !== undefined ? { templateBasePrompt: r.template_base_prompt } : {}),
+    ...(r.template_base_snapshot !== null && r.template_base_snapshot !== undefined ? { templateBaseSnapshot: r.template_base_snapshot } : {}),
+    ...(r.user_prompt_mode ? { userPromptMode: r.user_prompt_mode } : {}),
+    ...(r.user_rules_text !== null && r.user_rules_text !== undefined ? { userRulesText: r.user_rules_text } : {}),
+    ...(r.user_forked_prompt !== null && r.user_forked_prompt !== undefined ? { userForkedPrompt: r.user_forked_prompt } : {}),
+    ...(r.user_tool_overrides && Object.keys(r.user_tool_overrides).length > 0 ? { userToolOverrides: r.user_tool_overrides } : {}),
+    ...(r.approved_template_version !== null && r.approved_template_version !== undefined ? { approvedTemplateVersion: r.approved_template_version } : {}),
+    ...(Array.isArray(r.pending_tool_approvals_json) && r.pending_tool_approvals_json.length > 0 ? { pendingToolApprovals: r.pending_tool_approvals_json } : {}),
     declaredCapabilities: r.declared_capabilities ?? {},
     capabilityStatus: r.capability_status,
     capabilityReport: r.capability_report,
@@ -834,6 +854,9 @@ export class BotRegistryService {
   /** Resolve the active built-in system worker bot (`monitor` or `reporter`), hydrated with Chief config when following Chief. */
   async findBuiltinWorkerBot(kind: 'monitor' | 'reporter', q?: Tx): Promise<BotRegistryRecord | undefined> {
     if (kind === 'reporter' && this.hub.plugins && !this.hub.plugins.isActiveOrUnbootstrapped('anywhere.reports')) {
+      return undefined
+    }
+    if (kind === 'monitor' && this.hub.plugins && !this.hub.plugins.isActiveOrUnbootstrapped('anywhere.sources')) {
       return undefined
     }
     const raw = await this.findRawBuiltinWorkerBot(kind, q)

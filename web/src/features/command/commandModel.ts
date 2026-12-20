@@ -643,9 +643,11 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
   }
 
   // 1. Navigation items
+  const sourcesEnabled = isPluginEnabled('anywhere.sources')
   const navItems: CommandItem[] = []
   if (allow('nav')) {
     for (const def of NAV_DEFS) {
+      if (def.page === 'sources' && !sourcesEnabled) continue
       const label = t(`nav.${def.page}`)
       const sc = scoreMatch(ql, [label, ...def.aliases])
       if (ql && sc === 0) continue
@@ -660,11 +662,12 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
     navItems.sort((a, b) => b.score - a.score)
   }
 
-  // 1.5 Settings subpages (dynamically filters out disabled plugin sections such as `anywhere.reports` -> `daily`)
+  // 1.5 Settings subpages (dynamically filters out disabled plugin sections such as `anywhere.reports` -> `daily` and `anywhere.sources` -> `sources`)
   const settingsItems: CommandItem[] = []
   if (allow('settings') && (scope === 'settings' || Boolean(ql))) {
     for (const sub of SETTINGS_SUBPAGE_DEFS) {
       if (sub.id === 'daily' && !isPluginEnabled('anywhere.reports')) continue
+      if (sub.id === 'sources' && !sourcesEnabled) continue
       const label = t(sub.titleKey)
       const subtitle = t(sub.subKey)
       const sc = scoreMatch(ql, [label, subtitle, sub.id, ...sub.aliases])
@@ -1126,7 +1129,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
 
   // 8. Information Sources (local + remote deduped by id, ALWAYS routing to `sources` page, never `/monitor`)
   const sourceMap = new Map<string, CommandItem>()
-  if (allow('source') && ql) {
+  if (allow('source') && ql && sourcesEnabled) {
     for (const src of input.sources) {
       const sc = scoreMatch(ql, [src.name, src.kind, src.id])
       if (sc === 0) continue

@@ -60,11 +60,29 @@ export interface FreezeEpochInput {
   kernelTools?: readonly string[] | undefined
   sessionPrivacy?: 'normal' | 'private' | 'sensitive' | undefined
   scopes?: readonly PluginInjectionScope[] | undefined
+  botId?: string | null | undefined
   botTemplateId?: string | null | undefined
   workspaceHints?: readonly string[] | undefined
   maxDirectTools?: number | undefined
   maxSchemaTokens?: number | undefined
 }
+
+export type BotTemplateToolAccessChecker = (
+  botId: string,
+  opts: {
+    pluginId?: string | undefined
+    toolName: string
+    gatewayToolName?: string | undefined
+    declaredOutboundDomains?: readonly string[] | undefined
+  },
+) => Promise<{
+  allowed: boolean
+  code?: 'E_APPROVAL_REQUIRED' | 'E_FORBIDDEN'
+  reason?: string
+  approvalId?: string
+  kind?: 'act_tool' | 'outbound_domain'
+  target?: string
+}>
 
 export interface SessionPluginInjectionItem {
   pluginId: string
@@ -84,6 +102,18 @@ export interface SessionPluginInjectionItem {
   totalTokens: number
 }
 
+export interface RecordedToolCallAudit {
+  ts: number
+  epochId: string
+  pluginId: string
+  toolName: string
+  gatewayToolName: string
+  viaMetaTool: boolean
+  status: string
+  durationMs: number
+  taintLevel?: 'trusted_metadata' | 'user_local' | 'external_untrusted'
+}
+
 export interface SessionInjectionSummary {
   sessionId: string
   privacy: 'normal' | 'private' | 'sensitive'
@@ -98,6 +128,7 @@ export interface SessionInjectionSummary {
   contextTokens: number
   totalTokens: number
   plugins: SessionPluginInjectionItem[]
+  recentToolCalls?: RecordedToolCallAudit[]
   updatedAt: number
 }
 
@@ -135,6 +166,7 @@ interface AuditRow {
   context_tokens: number
   total_tokens: number
   plugins_json: Array<{ pluginId: string; promptTokens?: number; contextTokens?: number }>
+  tool_calls_json?: RecordedToolCallAudit[] | null
   updated_at: number
 }
 
@@ -232,8 +264,17 @@ export function partitionToolsWithBudget(
   const excludedAct: FrozenPluginToolEntry[] = []
   let usedTokens = 0
 
+  const metaToolReserveTokens = 160
+  const totalCandidateTokens = candidates.reduce((s, c) => s + c.schemaTokens, 0)
+  const needsMetaReserve =
+    roCandidates.length > 0
+    && (candidates.length > maxTools || totalCandidateTokens > maxTokens)
+
+  const directSlotBudget = needsMetaReserve ? Math.max(0, maxTools - 1) : maxTools
+  const directTokenBudget = needsMetaReserve ? Math.max(0, maxTokens - metaToolReserveTokens) : maxTokens
+
   for (const act of actCandidates) {
-    if (direct.length + 1 <= maxTools && usedTokens + act.schemaTokens <= maxTokens) {
+    if (direct.length + 1 <= directSlotBudget && usedTokens + act.schemaTokens <= directTokenBudget) {
       direct.push(act)
       usedTokens += act.schemaTokens
     } else {
@@ -242,8 +283,6 @@ export function partitionToolsWithBudget(
     }
   }
 
-  // Reserve 1 tool slot for `aa_plugin_tools` if any readonly tool overflows!
-  const remainingSlotsIfFolded = Math.max(0, maxTools - direct.length - 1)
   const roTotalTokens = roCandidates.reduce((s, c) => s + c.schemaTokens, 0)
   const allRoFit = direct.length + roCandidates.length <= maxTools && usedTokens + roTotalTokens <= maxTokens
 
@@ -253,14 +292,10 @@ export function partitionToolsWithBudget(
       usedTokens += ro.schemaTokens
     }
   } else {
-    const metaToolReserveTokens = 160
-    const tokenCap = Math.max(0, maxTokens - metaToolReserveTokens)
-    let roDirectCount = 0
     for (const ro of roCandidates) {
-      if (roDirectCount < remainingSlotsIfFolded && usedTokens + ro.schemaTokens <= tokenCap) {
+      if (direct.length + 1 <= directSlotBudget && usedTokens + ro.schemaTokens <= directTokenBudget) {
         direct.push(ro)
         usedTokens += ro.schemaTokens
-        roDirectCount++
       } else {
         foldedReadonly.push(ro)
       }
@@ -274,13 +309,20 @@ export class ToolEpochService {
   private readonly db: Db
   private readonly plugins: PluginManager
   private readonly now: () => number
+  private readonly checkBotToolAccess: BotTemplateToolAccessChecker | undefined
   /** Bounded cache of raw `tok_sess_*` tokens by `sessionId` for reuse across open/rehydrate. */
   private readonly rawSessionTokens = new Map<string, { token: string; tokenId: string }>()
 
-  constructor(opts: { db: Db; plugins: PluginManager; now?: (() => number) | undefined }) {
+  constructor(opts: {
+    db: Db
+    plugins: PluginManager
+    now?: (() => number) | undefined
+    checkBotToolAccess?: BotTemplateToolAccessChecker | undefined
+  }) {
     this.db = opts.db
     this.plugins = opts.plugins
     this.now = opts.now ?? Date.now
+    this.checkBotToolAccess = opts.checkBotToolAccess
   }
 
   async listSessionOverrides(sessionId: string, q: SqlRunner = this.db): Promise<Map<string, boolean>> {
@@ -346,6 +388,18 @@ export class ToolEpochService {
       })
       if (!matched) continue
       const { gatewayToolName, wireName } = validatePluginToolWireName(item.slug, item.tool.name)
+      if (input.botId && this.checkBotToolAccess) {
+        const pluginRec = this.plugins.getPlugin(item.pluginId)
+        const declaredDomains = (pluginRec?.manifest.permissions ?? [])
+          .flatMap((p) => (typeof p === 'object' && p !== null && p.kind === 'network:outbound' ? p.domains : []))
+        const access = await this.checkBotToolAccess(input.botId, {
+          pluginId: item.pluginId,
+          toolName: item.tool.name,
+          gatewayToolName,
+          declaredOutboundDomains: declaredDomains,
+        })
+        if (!access.allowed) continue
+      }
       const schemaTokens = estimateTokens(
         JSON.stringify({
           name: gatewayToolName,
@@ -659,6 +713,60 @@ export class ToolEpochService {
     )
   }
 
+  /** Record a real underlying plugin tool invocation (direct or via `aa_plugin_tools`) in `session_injection_audits`. */
+  async recordToolCallAudit(input: {
+    sessionId: string
+    epochId: string
+    pluginId: string
+    toolName: string
+    gatewayToolName: string
+    viaMetaTool: boolean
+    status: string
+    durationMs: number
+    taintLevel?: 'trusted_metadata' | 'user_local' | 'external_untrusted' | undefined
+  }): Promise<void> {
+    const now = this.now()
+    const entry: RecordedToolCallAudit = {
+      ts: now,
+      epochId: input.epochId,
+      pluginId: input.pluginId,
+      toolName: input.toolName,
+      gatewayToolName: input.gatewayToolName,
+      viaMetaTool: input.viaMetaTool,
+      status: input.status,
+      durationMs: Math.max(0, Math.round(input.durationMs)),
+      ...(input.taintLevel ? { taintLevel: input.taintLevel } : {}),
+    }
+    await this.db.tx(async (tx) => {
+      await tx.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`aa_audit:${input.sessionId}`])
+      const existing = (await tx.query<{ tool_calls_json: RecordedToolCallAudit[] | null }>(
+        `SELECT tool_calls_json FROM session_injection_audits WHERE session_id = $1 LIMIT 1`,
+        [input.sessionId],
+      )).rows[0]
+      const prev = Array.isArray(existing?.tool_calls_json) ? existing.tool_calls_json : []
+      const next = [...prev, entry].slice(-100)
+      await tx.query(
+        `INSERT INTO session_injection_audits (
+           session_id, epoch_id, prompt_tokens, context_tokens, total_tokens,
+           plugins_json, tool_calls_json, updated_at
+         ) VALUES ($1, $2, 0, 0, 0, '[]'::jsonb, $3::jsonb, $4)
+         ON CONFLICT (session_id) DO UPDATE SET
+           epoch_id = COALESCE(session_injection_audits.epoch_id, EXCLUDED.epoch_id),
+           tool_calls_json = EXCLUDED.tool_calls_json,
+           updated_at = EXCLUDED.updated_at`,
+        [input.sessionId, input.epochId, JSON.stringify(next), now],
+      )
+    })
+  }
+
+  async getToolCallAudits(sessionId: string): Promise<RecordedToolCallAudit[]> {
+    const row = (await this.db.query<{ tool_calls_json: RecordedToolCallAudit[] | null }>(
+      `SELECT tool_calls_json FROM session_injection_audits WHERE session_id = $1 LIMIT 1`,
+      [sessionId],
+    )).rows[0]
+    return Array.isArray(row?.tool_calls_json) ? row.tool_calls_json : []
+  }
+
   /** Build real-time summary powering the Chat top bar Injection Pill (`GET /api/v1/sessions/:id/injection-summary`). */
   async buildInjectionSummary(
     sessionId: string,
@@ -800,6 +908,7 @@ export class ToolEpochService {
       contextTokens: totalContextTokens,
       totalTokens: totalSchemaTokens + totalPromptTokens + totalContextTokens,
       plugins,
+      recentToolCalls: Array.isArray(auditRow?.tool_calls_json) ? auditRow.tool_calls_json.slice(-25) : [],
       updatedAt: auditRow ? Number(auditRow.updated_at) : this.now(),
     }
   }

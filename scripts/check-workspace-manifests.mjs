@@ -292,6 +292,60 @@ for (const pkgName of coreOnlyClosure) {
   }
 }
 
+// 9. Validate Phase 2A Plugin SDK & TestKit workspace packages + built-in/repo plugin manifests
+for (const requiredSdkPkg of ['@anywhereai/plugin-sdk', '@anywhereai/plugin-test-kit']) {
+  const info = discovered.get(requiredSdkPkg)
+  if (!info) {
+    fail('plugin-sdk-workspace', join(REPO_ROOT, 'package.json'), `Required Phase 2A workspace package "${requiredSdkPkg}" is missing`)
+    continue
+  }
+  const pkgJson = readJson(`${info.relDir}/package.json`)
+  if (!pkgJson) continue
+  for (const scriptName of ['build', 'typecheck', 'test']) {
+    if (!pkgJson.scripts?.[scriptName]) {
+      fail('plugin-sdk-workspace', join(REPO_ROOT, `${info.relDir}/package.json`), `Package "${requiredSdkPkg}" missing required script "${scriptName}"`)
+    }
+  }
+  if (!pkgJson.exports || !pkgJson.main || !pkgJson.types) {
+    fail('plugin-sdk-workspace', join(REPO_ROOT, `${info.relDir}/package.json`), `Package "${requiredSdkPkg}" must declare main, types, and exports`)
+  }
+}
+
+// Validate any standalone `plugins/*/manifest.json` files (wire tool names <= 64 chars, valid IDs/slugs)
+const PLUGINS_ROOT = join(REPO_ROOT, 'plugins')
+const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{2,80}$/
+const PLUGIN_SLUG_RE = /^[a-z0-9]{2,16}$/
+if (existsSync(PLUGINS_ROOT) && statSync(PLUGINS_ROOT).isDirectory()) {
+  for (const ent of readdirSync(PLUGINS_ROOT, { withFileTypes: true })) {
+    if (!ent.isDirectory()) continue
+    const mPath = join(PLUGINS_ROOT, ent.name, 'manifest.json')
+    if (!existsSync(mPath)) continue
+    const mJson = readJson(relative(REPO_ROOT, mPath))
+    if (!mJson) continue
+    if (typeof mJson.id !== 'string' || !PLUGIN_ID_RE.test(mJson.id)) {
+      fail('plugin-manifest', mPath, `Invalid plugin manifest id "${mJson.id}"`)
+    }
+    if (typeof mJson.slug !== 'string' || !PLUGIN_SLUG_RE.test(mJson.slug)) {
+      fail('plugin-manifest', mPath, `Invalid plugin manifest slug "${mJson.slug}"`)
+    }
+    for (const tool of mJson.contributes?.tools ?? []) {
+      if (tool?.officialAlias && mJson.distribution?.builtin === true) continue
+      const wireName = `mcp__aa__${mJson.slug}_${tool?.name ?? ''}`
+      if (wireName.length > 64) {
+        fail('plugin-manifest', mPath, `Plugin tool wire name "${wireName}" exceeds 64 chars (${wireName.length})`)
+      }
+    }
+  }
+}
+
+// Verify built-in Tier 0 official plugins are present under `server/core/src/plugins/`
+for (const builtinDir of ['anywhere-reports', 'anywhere-sources']) {
+  const entry = join(REPO_ROOT, 'server/core/src/plugins', builtinDir, 'index.ts')
+  if (!existsSync(entry)) {
+    fail('builtin-plugin-missing', entry, `Expected built-in official plugin module at server/core/src/plugins/${builtinDir}/index.ts`)
+  }
+}
+
 if (violations.length > 0) {
   console.error(`\n[check-workspace-manifests] FAILED with ${violations.length} violation(s):\n`)
   for (const v of violations) {
@@ -302,5 +356,5 @@ if (violations.length > 0) {
 }
 
 console.log(
-  `[check-workspace-manifests] OK: version=${rootVersion}, fullRuntime=${fullRuntimeClosure.length} pkgs (${fullRuntimeClosure.join(', ')}), coreOnly=${coreOnlyClosure.length} pkgs; all 6 packaging manifests, lockfiles & verifiers are in sync.`,
+  `[check-workspace-manifests] OK: version=${rootVersion}, workspacePkgs=${discovered.size}, fullRuntime=${fullRuntimeClosure.length} pkgs (${fullRuntimeClosure.join(', ')}), coreOnly=${coreOnlyClosure.length} pkgs; all 6 packaging manifests, lockfiles, SDK/TestKit & verifiers are in sync.`,
 )

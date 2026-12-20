@@ -11,6 +11,7 @@ import { loadActiveBuiltinBotPrompt } from '../bots/builtin-rules.ts'
 import { expectedMemoryToolsForKind } from '../bots/memory-mcp.ts'
 import { resolveBotEffectiveTools } from '../bots/capabilities.ts'
 import { buildUnifiedRoleContract, resolveEffectiveExecutionStance, type ProjectContractMeta } from '../bots/contract.ts'
+import { checkBotTemplateToolAccess } from '../bots/template-upgrades.ts'
 import { MessageLedger } from '../chief/ledger.ts'
 import { WorkLinkService } from '../kernel/work-links.ts'
 import { KernelOutboxService } from '../kernel/outbox.ts'
@@ -20,8 +21,13 @@ import { ProjectBotBindingService } from '../kernel/project-bot-bindings.ts'
 import {
   PluginManager,
   PluginMcpGateway,
+  PluginStorageService,
+  SidecarHostManager,
   ToolEpochService,
+  deriveBotTemplateSecurityFloor,
+  hasUntrustedContextProvider,
   injectionScopesForBotKind,
+  type BotNativeToolPolicy,
   type ContextSnapshotBudget,
   type PluginInjectionScope,
 } from '../kernel/plugins/index.ts'
@@ -605,8 +611,10 @@ export class Hub {
   readonly botKvMemory: BotKvMemoryService
   /** Kernel multi-plugin project Bot bindings (`project_bot_bindings`). */
   readonly projectBotBindings: ProjectBotBindingService
-  /** Microkernel Plugin Manager, Tool Surface Epochs & Stateless Third-Party MCP Gateway (`aa`). */
+  /** Microkernel Plugin Manager, Isolated Storage, Out-of-Proc Sidecars, Tool Epochs & MCP Gateway (`aa`). */
   readonly plugins: PluginManager
+  readonly pluginStorage: PluginStorageService
+  readonly sidecars: SidecarHostManager
   readonly toolEpochs: ToolEpochService
   readonly pluginGateway: PluginMcpGateway
   /** Per-session SHA-256 delta cache for O(1) Push `plugin_context_snapshots` reads in `deliver()`. */
@@ -627,11 +635,42 @@ export class Hub {
     this.botKvMemory = new BotKvMemoryService(d.db, () => this.nowMs())
     this.projectBotBindings = new ProjectBotBindingService(d.db, () => this.nowMs())
     this.plugins = new PluginManager({ db: d.db, log: d.log, outbox: this.outbox, now: () => this.nowMs() })
-    this.toolEpochs = new ToolEpochService({ db: d.db, plugins: this.plugins, now: () => this.nowMs() })
+    this.pluginStorage = new PluginStorageService({
+      db: d.db,
+      dataDir: d.cfg.AA_DATA_DIR,
+      getPluginPermissions: (pluginId) => this.plugins.getPlugin(pluginId)?.manifest.permissions,
+      now: () => this.nowMs(),
+    })
+    this.sidecars = new SidecarHostManager({
+      db: d.db,
+      storage: this.pluginStorage,
+      getPlugin: (pluginId) => this.plugins.getPlugin(pluginId),
+      isDeviceOnline: (deviceId) => this.isOnline(deviceId),
+      log: d.log,
+      now: () => this.nowMs(),
+    })
+    this.plugins.storage = this.pluginStorage
+    this.plugins.sidecars = this.sidecars
+    const botToolAccessChecker = (
+      botId: string,
+      opts: {
+        pluginId?: string | undefined
+        toolName: string
+        gatewayToolName?: string | undefined
+        declaredOutboundDomains?: readonly string[] | undefined
+      },
+    ) => checkBotTemplateToolAccess(d.db, botId, opts)
+    this.toolEpochs = new ToolEpochService({
+      db: d.db,
+      plugins: this.plugins,
+      now: () => this.nowMs(),
+      checkBotToolAccess: botToolAccessChecker,
+    })
     this.pluginGateway = new PluginMcpGateway({
       plugins: this.plugins,
       epochs: this.toolEpochs,
       now: () => this.nowMs(),
+      checkBotToolAccess: botToolAccessChecker,
       resolveSessionMeta: async (sessionId) => {
         const row = await this.store.getRow(sessionId).catch(() => undefined)
         if (!row) return null
@@ -645,7 +684,7 @@ export class Hub {
           botKind = bRow?.kind ?? null
           botTemplateId = bRow?.template_id ?? null
         }
-        return { privacy: row.privacy, botId: row.bot_id, botKind, botTemplateId }
+        return { privacy: row.privacy, projectId: row.project_id, botId: row.bot_id, botKind, botTemplateId }
       },
       onAudit: (entry) => {
         this.log.debug({ ...entry }, 'plugin mcp gateway call')
@@ -674,6 +713,7 @@ export class Hub {
               await this.toolEpochs.reloadEpoch(c.sessionId, {
                 reason: 'compaction_ended',
                 sessionPrivacy: c.meta.privacy ?? 'normal',
+                botId: c.meta.botId ?? null,
                 botTemplateId,
                 scopes,
               })
@@ -1523,6 +1563,9 @@ export class Hub {
     }
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     await this.ensureDeviceOnline(s.device_id)
+    if (regBot && regBot.status !== 'deleted') {
+      this.assertDeviceSupportsBotPolicy(s.device_id, regBot)
+    }
     const { decl, delivery: deliveryCaps } = preDelivery ?? await this.resolveAgentDelivery(s.device_id, s.agent_id)
     // Defense-in-depth: reject explicit interrupt on a running non-steer agent before touching the device or ledger,
     // so older/remote nodes can never silently queue or silently cancel the active turn.
@@ -1973,6 +2016,9 @@ export class Hub {
     const botRecord = s.bot_id && this.botRegistry
       ? await this.botRegistry.getBot(s.bot_id).catch(() => undefined)
       : undefined
+    if (botRecord) {
+      this.assertDeviceSupportsBotPolicy(deviceId, botRecord)
+    }
     const permissionMode = botRecord && botRecord.executorKind !== 'external-mcp'
       ? (botRecord.permissionMode ?? 'full')
       : (s.permission_mode ?? (s.started_by === 'device' ? 'write' : s.writes ? 'write' : 'read'))
@@ -2189,6 +2235,16 @@ export class Hub {
     const workerBotRuntime = workerBot
       ? await this.buildBotRuntimeOpenConfig(workerBot.id, input.deviceId)
       : undefined
+    // Phase 2A fail-closed security gate (`bot.templates.v1`):
+    // Check ANY Bot session (`workerBot`, `input.botId`, or single-session `server-bot`) BEFORE opening on target DeviceNode.
+    if (this.botRegistry) {
+      const targetBotForGate = workerBot
+        ?? (input.botId ? await this.botRegistry.resolveBotIdOrAlias(input.botId).catch(() => undefined) : undefined)
+        ?? (decl.kind === 'server-bot' ? await this.botRegistry.resolveBotIdOrAlias(input.agentId).catch(() => undefined) : undefined)
+      if (targetBotForGate && targetBotForGate.status !== 'deleted') {
+        this.assertDeviceSupportsBotPolicy(input.deviceId, targetBotForGate)
+      }
+    }
     if (workerBot && !workerBotRuntime) {
       throw new ProtocolError('E_VALIDATION', 'isolated worker bot runtime could not be built for this executor', {
         botId: workerBot.id,
@@ -2208,7 +2264,11 @@ export class Hub {
           const primaryRow = await this.store.getRow(regBot.primarySessionId)
           if (primaryRow && primaryRow.state !== 'archived') {
             if (primaryRow.device_id && this.isOnline(primaryRow.device_id)) {
-              await this.ensureDeviceSession(primaryRow.id).catch(() => undefined)
+              this.assertDeviceSupportsBotPolicy(primaryRow.device_id, regBot)
+              await this.ensureDeviceSession(primaryRow.id).catch((err) => {
+                if (err instanceof ProtocolError && err.code === 'E_DEVICE_UPGRADE_REQUIRED') throw err
+                return undefined
+              })
             }
             return { session: (await this.store.getMeta(primaryRow.id))! }
           }
@@ -2217,7 +2277,11 @@ export class Hub {
         if (existingByBot) {
           const row = await this.store.getRow(existingByBot)
           if (row?.device_id && this.isOnline(row.device_id)) {
-            await this.ensureDeviceSession(existingByBot).catch(() => undefined)
+            this.assertDeviceSupportsBotPolicy(row.device_id, regBot)
+            await this.ensureDeviceSession(existingByBot).catch((err) => {
+              if (err instanceof ProtocolError && err.code === 'E_DEVICE_UPGRADE_REQUIRED') throw err
+              return undefined
+            })
           }
           return { session: (await this.store.getMeta(existingByBot))! }
         }
@@ -2229,10 +2293,12 @@ export class Hub {
           && regBot.hostAgentId
           && (regBot.hostDeviceId !== input.deviceId || regBot.hostAgentId !== input.agentId)
         ) {
+          this.assertDeviceSupportsBotPolicy(regBot.hostDeviceId, regBot)
           const opened = await this.openSession({
             ...input,
             deviceId: regBot.hostDeviceId,
             agentId: regBot.hostAgentId,
+            botId: regBot.id,
             ...(input.title ? {} : { title: regBot.name }),
           })
           await this.botRegistry!.bindPrimarySession(regBot.id, opened.session.id, regBot.hostDeviceId, regBot.hostAgentId).catch(() => undefined)
@@ -6029,6 +6095,85 @@ export class Hub {
     })
   }
 
+  /**
+   * Kernel-derived effective `nativeToolPolicy` for a Bot record (Phase 2A, `design-final.md` §3.3).
+   * Never trusts manifest or DB self-declarations alone:
+   *  - Plugin template Bots are capped by `deriveBotTemplateSecurityFloor` (external untrusted sources
+   *    or unscoped headless Bots are locked to `readonly_sandbox` / `deny_all`).
+   *  - Built-in `monitor`/`reporter` and any headless non-project Bot are locked to `readonly_sandbox` (or `deny_all`).
+   */
+  resolveEffectiveBotNativeToolPolicy(bot: BotRegistryRecord): BotNativeToolPolicy {
+    const order: Record<BotNativeToolPolicy, number> = {
+      deny_all: 0,
+      readonly_sandbox: 1,
+      project_scoped: 2,
+      full: 3,
+    }
+    if (bot.templateId) {
+      const sepIdx = bot.templateId.indexOf(':')
+      const pluginId = sepIdx > 0 ? bot.templateId.slice(0, sepIdx) : ''
+      const tplKey = sepIdx > 0 ? bot.templateId.slice(sepIdx + 1) : ''
+      const pluginRec = pluginId ? this.plugins.getPlugin(pluginId) : undefined
+      const manifestTpl = pluginRec?.manifest.contributes?.botTemplates?.find((t) => t.key === tplKey)
+      if (manifestTpl && pluginRec) {
+        const floor = deriveBotTemplateSecurityFloor(
+          manifestTpl,
+          pluginRec.manifest.permissions ?? [],
+          {
+            hasProjectWorkspace: Boolean(bot.projectId),
+            hasUntrustedInput: hasUntrustedContextProvider(pluginRec.manifest),
+          },
+        )
+        const stored = bot.nativeToolPolicy ?? floor.nativeToolPolicy
+        // Kernel floor ALWAYS caps stored policy for untrusted/unscoped templates.
+        if (floor.enforcedByKernel || order[stored] > order[floor.nativeToolPolicy]) {
+          return floor.nativeToolPolicy
+        }
+        return stored
+      }
+      // Fail-closed when a Bot declares a templateId whose plugin/template is unavailable or uninstalled:
+      // NEVER silently widen to `'full'`.
+      return bot.nativeToolPolicy === 'deny_all' ? 'deny_all' : 'readonly_sandbox'
+    }
+    if (
+      bot.kind === 'monitor'
+      || bot.kind === 'reporter'
+      || (bot.headless === true && !bot.projectId)
+      || bot.executionStance === 'readonly_mcp'
+      || bot.executionStance === 'vault_mcp_only'
+      || bot.executionStance === 'scoped_mcp_only'
+    ) {
+      return bot.nativeToolPolicy === 'deny_all' ? 'deny_all' : 'readonly_sandbox'
+    }
+    if (bot.headless === true && !bot.nativeToolPolicy) {
+      return 'project_scoped'
+    }
+    return bot.nativeToolPolicy ?? 'full'
+  }
+
+  /**
+   * Fail-closed `bot.templates.v1` protocol capability gate (Phase 2A, ADR-6):
+   * Refuses to open any Bot with `nativeToolPolicy !== 'full'` on a DeviceNode that has not
+   * negotiated `FEATURES.botTemplatesV1`, returning `E_DEVICE_UPGRADE_REQUIRED`.
+   */
+  assertDeviceSupportsBotPolicy(deviceId: string, bot: BotRegistryRecord): BotNativeToolPolicy {
+    const effectivePolicy = this.resolveEffectiveBotNativeToolPolicy(bot)
+    if (effectivePolicy !== 'full' && !this.deviceHasFeature(deviceId, FEATURES.botTemplatesV1)) {
+      throw new ProtocolError(
+        'E_DEVICE_UPGRADE_REQUIRED',
+        `Target device "${deviceId}" does not support protocol feature "${FEATURES.botTemplatesV1}" required to enforce Bot security policy "${effectivePolicy}". Please upgrade the DeviceNode.`,
+        {
+          deviceId,
+          botId: bot.id,
+          ...(bot.templateId ? { templateId: bot.templateId } : {}),
+          requiredFeature: FEATURES.botTemplatesV1,
+          nativeToolPolicy: effectivePolicy,
+        },
+      )
+    }
+    return effectivePolicy
+  }
+
   /** Build isolated per-Bot `botRuntime` config for `node.session.open` on `claude` / `codex` / verified ACP (`antigravity`) executors. */
   private async buildBotRuntimeOpenConfig(
     botId: string,
@@ -6037,6 +6182,7 @@ export class Hub {
     if (!this.botRegistry) return undefined
     const bot = await this.botRegistry.getBot(botId)
     if (!bot || bot.status === 'deleted') return undefined
+    const effectiveNativeToolPolicy = this.assertDeviceSupportsBotPolicy(deviceId, bot)
     if (bot.runtimeHealth === 'circuit_open' || bot.circuitBreaker?.open === true) {
       throw new ProtocolError('E_BOT_CIRCUIT_OPEN', bot.circuitBreaker?.reason ?? 'Bot executor circuit breaker is open', {
         botId: bot.id,
@@ -6089,7 +6235,11 @@ export class Hub {
       persistedDeclared: bot.declaredCapabilities,
       botKind: bot.kind,
     }).tools
-    const executionStance = resolveEffectiveExecutionStance(bot)
+    const rawExecutionStance = resolveEffectiveExecutionStance(bot)
+    const executionStance: BotExecutionStance =
+      rawExecutionStance === 'scoped_mcp_only' && !this.deviceHasFeature(deviceId, FEATURES.botTemplatesV1)
+        ? 'readonly_mcp'
+        : rawExecutionStance
     let projectMeta: ProjectContractMeta | null = null
     if (bot.kind === 'project' && bot.projectId) {
       const pRow = (await this.db.query<{
@@ -6167,6 +6317,9 @@ export class Hub {
         return modeId ? { permissionModeId: modeId } : {}
       })(),
       executionStance,
+      ...(bot.templateId ? { templateId: bot.templateId } : {}),
+      nativeToolPolicy: effectiveNativeToolPolicy,
+      headless: Boolean(bot.headless || bot.kind === 'monitor' || bot.kind === 'reporter'),
       ...(codeWritePolicy ? { codeWritePolicy } : {}),
       systemContract,
       ...(providerAuth && Object.keys(providerAuth).length > 0 ? { providerAuth } : {}),
@@ -8694,6 +8847,8 @@ export class Hub {
     for (const l of this.links.values()) { l.notify('node.hub.closing', { reason: 'shutdown', reconnectAfterMs: 2000 }); l.close(CLOSE.shutdown, 'server shutdown') }
     this.onlineListeners.clear()
     this.fanout.closeAll('shutdown')
+    await this.sidecars.stopAll().catch(() => undefined)
+    this.pluginStorage.closeAll()
     await Promise.allSettled([...this.presenceJobs, ...this.pendingConfigFlushes])
     await this.sseReplay?.flush()
   }

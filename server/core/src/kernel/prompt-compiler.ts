@@ -243,18 +243,26 @@ export function expandToolTemplates(
   const officialStyle = opts.officialToolStyle ?? 'mcp'
   const directByGateway = new Map<string, string>()
   const directByLocal = new Map<string, string>()
+  const directByBare = new Map<string, string[]>()
   const foldedByGateway = new Map<string, string>()
   const foldedByLocal = new Map<string, string>()
+  const foldedByBare = new Map<string, string[]>()
 
   if (opts.epoch) {
     for (const t of opts.epoch.directPluginTools) {
       directByGateway.set(t.gatewayToolName, t.wireName)
+      const list = directByBare.get(t.toolName) ?? []
+      list.push(t.wireName)
+      directByBare.set(t.toolName, list)
       if (opts.ownerSlug && t.slug === opts.ownerSlug) {
         directByLocal.set(t.toolName, t.wireName)
       }
     }
     for (const t of opts.epoch.foldedReadonlyTools) {
       foldedByGateway.set(t.gatewayToolName, t.gatewayToolName)
+      const list = foldedByBare.get(t.toolName) ?? []
+      list.push(t.gatewayToolName)
+      foldedByBare.set(t.toolName, list)
       if (opts.ownerSlug && t.slug === opts.ownerSlug) {
         foldedByLocal.set(t.toolName, t.gatewayToolName)
       }
@@ -264,12 +272,18 @@ export function expandToolTemplates(
   return text.replace(/\{\{tool:([a-zA-Z0-9_.-]+)\}\}/g, (_match, rawName: string) => {
     const name = rawName.trim()
 
-    // 1. Third-party direct tool match (preferring owner plugin's own namespace first)
-    const directHit = directByLocal.get(name) ?? directByGateway.get(name)
+    // 1. Third-party direct tool match (preferring owner plugin's own namespace, then gateway name, then unambiguous bare name)
+    const directBareHits = directByBare.get(name)
+    const directHit = directByLocal.get(name)
+      ?? directByGateway.get(name)
+      ?? (directBareHits?.length === 1 ? directBareHits[0] : undefined)
     if (directHit) return directHit
 
     // 2. Third-party folded readonly tool match -> rewrite to meta-tool invocation!
-    const foldedHit = foldedByLocal.get(name) ?? foldedByGateway.get(name)
+    const foldedBareHits = foldedByBare.get(name)
+    const foldedHit = foldedByLocal.get(name)
+      ?? foldedByGateway.get(name)
+      ?? (foldedBareHits?.length === 1 ? foldedBareHits[0] : undefined)
     if (foldedHit) {
       return `${AA_GATEWAY_WIRE_PREFIX}aa_plugin_tools(action="call", tool="${foldedHit}")`
     }

@@ -37,6 +37,14 @@ export async function registerSourceRoutes(
       ? h.slice(7).trim()
       : undefined
   }
+  const assertSourcesEnabled = (): void => {
+    if (!hub.plugins.isActiveOrUnbootstrapped('anywhere.sources')) {
+      throw new ProtocolError('E_PLUGIN_DISABLED', 'Plugin "anywhere.sources" is disabled or uninstalled', {
+        pluginId: 'anywhere.sources',
+        feature_disabled: true,
+      })
+    }
+  }
   const client = async (req: FastifyRequest, write = false) => {
     rates.hit(req.ip)
     const p = await hub.auth.authenticate(bearer(req), req.ip)
@@ -44,6 +52,7 @@ export async function registerSourceRoutes(
       throw new ProtocolError('E_FORBIDDEN', 'client token required')
     }
     if (write) requireScope(p, 'write', 'source configuration')
+    assertSourcesEnabled()
     return p
   }
   const parse = <T extends z.ZodType>(schema: T, v: unknown): z.output<T> => {
@@ -59,7 +68,9 @@ export async function registerSourceRoutes(
     parse(z.object({ id: SourceId }), req.params).id
   const sourceAuth = async (req: FastifyRequest) => {
     rates.hit(req.ip)
-    return service.tokenSource(bearer(req))
+    const sourceId = await service.tokenSource(bearer(req))
+    assertSourcesEnabled()
+    return sourceId
   }
 
   const requestOrigin = (req: FastifyRequest, hint?: string): string => {
@@ -202,9 +213,15 @@ export async function registerSourceRoutes(
     rates.hit(req.ip)
     const provider = oauthProviderOf(req)
     const q = (req.query ?? {}) as Record<string, unknown>
+    const state = typeof q.state === 'string' ? q.state.trim() : ''
+    // Reject missing/empty state before plugin gate so unauthenticated probes cannot enumerate plugin status.
+    if (!state) {
+      throw new ProtocolError('E_VALIDATION', 'missing OAuth state parameter')
+    }
+    assertSourcesEnabled()
     const out = await mgr.handleOAuthCallback(provider, {
       code: typeof q.code === 'string' ? q.code : undefined,
-      state: typeof q.state === 'string' ? q.state : undefined,
+      state,
       error: typeof q.error === 'string' ? q.error : undefined,
       error_description: typeof q.error_description === 'string' ? q.error_description : undefined,
       guild_id: typeof q.guild_id === 'string' ? q.guild_id : undefined,

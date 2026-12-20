@@ -6,6 +6,8 @@ import { hubClient } from './index'
 import type { HubClient } from './client'
 import { getHub } from './hub'
 
+import type { SduiViewSpec } from '../../features/plugins/sdui/types'
+
 export type LocalizedText = string | { zh: string; en: string }
 export type PluginTrustTier = 'official' | 'verified' | 'community_local'
 export type PluginDataState = 'active' | 'kept' | 'purged'
@@ -36,6 +38,17 @@ export interface InstalledPluginView {
 export interface PluginUiManifestSnapshot {
   enabledPluginIds: string[]
   disabledPluginIds: string[]
+  navItems?: Array<{
+    pluginId: string
+    id: string
+    label: LocalizedText
+    icon: string
+    route: string
+    officialRouteAlias?: string
+    placement: string
+    order: number
+    sdui?: SduiViewSpec
+  }>
   settingsSections: Array<{
     pluginId: string
     id: string
@@ -43,6 +56,7 @@ export interface PluginUiManifestSnapshot {
     title: LocalizedText
     icon: string
     mode: string
+    sdui?: SduiViewSpec
   }>
   inspectorTabs: Array<{
     pluginId: string
@@ -52,13 +66,44 @@ export interface PluginUiManifestSnapshot {
     order: number
     when?: Record<string, unknown>
     keepMounted?: boolean
+    sdui?: SduiViewSpec
   }>
   homeWidgets: Array<{
     pluginId: string
     id: string
     title: LocalizedText
     defaultSize: string
+    sdui?: SduiViewSpec
   }>
+}
+
+export interface PendingBotTemplateApproval {
+  id: string
+  kind: 'act_tool' | 'outbound_domain'
+  target: string
+  pluginId: string
+  templateId: string
+  fromVersion?: string | null
+  toVersion: string
+  status: 'pending_user_approval' | 'approved' | 'rejected'
+  reason?: string
+  createdAt: number
+  decidedAt?: number
+}
+
+export interface BotTemplatePromptState {
+  botId: string
+  templateId: string | null
+  templateBasePrompt: string | null
+  templateBaseSnapshot: string | null
+  userPromptMode: 'append_rules' | 'fork_override'
+  userRulesText: string | null
+  userForkedPrompt: string | null
+  userToolOverrides: Record<string, 'allow' | 'deny'>
+  approvedTemplateVersion: string | null
+  pendingToolApprovals: PendingBotTemplateApproval[]
+  hasPromptConflict: boolean
+  effectivePrompt: string
 }
 
 export interface PluginsListResponse {
@@ -201,4 +246,39 @@ export async function fetchWidgetsSummary(
     ...(opts.includePrivate !== undefined ? { includePrivate: opts.includePrivate ? 'true' : 'false' } : {}),
   }
   return client.get<WidgetsSummaryResponse>('/api/v1/widgets/summary', { query })
+}
+
+export async function fetchBotTemplateState(
+  botId: string,
+  client: ClientLike = hubClient,
+): Promise<{ state: BotTemplatePromptState }> {
+  return client.get<{ state: BotTemplatePromptState }>(`/api/v1/bots/${encodeURIComponent(botId)}/template-state`)
+}
+
+export async function updateBotTemplatePromptApi(
+  botId: string,
+  patch: {
+    userPromptMode?: 'append_rules' | 'fork_override'
+    userRulesText?: string | null
+    userForkedPrompt?: string | null
+    resolveConflict?: boolean
+  },
+  client: ClientLike = hubClient,
+): Promise<{ ok: true; state: BotTemplatePromptState }> {
+  return client.patch<{ ok: true; state: BotTemplatePromptState }>(
+    `/api/v1/bots/${encodeURIComponent(botId)}/template-prompt`,
+    patch,
+  )
+}
+
+export async function decideBotTemplateApprovalApi(
+  botId: string,
+  approvalId: string,
+  decision: 'approve' | 'reject',
+  client: ClientLike = hubClient,
+): Promise<{ ok: true; approval: PendingBotTemplateApproval; state: BotTemplatePromptState }> {
+  return client.post<{ ok: true; approval: PendingBotTemplateApproval; state: BotTemplatePromptState }>(
+    `/api/v1/bots/${encodeURIComponent(botId)}/template-approvals/${encodeURIComponent(approvalId)}/decide`,
+    { decision },
+  )
 }

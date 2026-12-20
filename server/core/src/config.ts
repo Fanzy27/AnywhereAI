@@ -145,6 +145,8 @@ export const ConfigSchema = z.object({
   AA_ANALYTICS_BACKFILL_DELAY_MS: int(5_000, 0, 3_600_000),
   /** Write atomic JSON snapshot files under ${AA_DATA_DIR}/analytics/ alongside DB snapshots. */
   AA_ANALYTICS_FILE_EXPORT: bool.default(true),
+  /** Optional colon/comma-separated local developer plugin directories loaded at startup (`0.2.0` Phase 2A). */
+  AA_PLUGIN_DEV_DIRS: z.string().max(4_000).optional(),
 })
 export type Config = Omit<z.infer<typeof ConfigSchema>, 'AA_DB_URL' | 'AA_ADMIN_TOKEN'> & { AA_DB_URL: string | undefined; AA_ADMIN_TOKEN: string | undefined }
 

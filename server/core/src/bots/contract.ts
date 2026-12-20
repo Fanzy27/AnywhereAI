@@ -130,6 +130,9 @@ export function formatToolDivisionNote(
   if (stance === 'vault_mcp_only') {
     return '[MCP 文档读写边界] 必须通过 anywhere-memory MCP (doc_list/doc_read/doc_write/memory_read/memory_write) 读取上下文并将报告写入受控目录（journal/** 与自身记忆目录），写完后必须调用 anywhere MCP 的 report_deliver 结束任务；严禁写入本地临时路径代替文档库，严禁调用终端命令。'
   }
+  if (stance === 'scoped_mcp_only') {
+    return '[受控 MCP 工具边界] 仅允许通过已授权的 MCP 端点（anywhere / aa 插件网关）完成当前插件模板规定的受控操作；严禁绕过 MCP 调用本机 Shell、修改未授权文件或访问外部未授权工具。'
+  }
   if (stance === 'delegate_only') {
     const dispatchVia = botKind === 'chief'
       ? '托管项目一律调 `project_dispatch`，非托管项目/单会话调 `agent_send`'

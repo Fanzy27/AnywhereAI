@@ -7,6 +7,7 @@ import { useT, useLang, type TFn } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { useLiveMode } from '../../lib/api'
 import { getHub, useHub, hubKey } from '../../lib/api/hub'
+import { usePluginEnabled } from '../../kernel/uiRegistry'
 import { isApiError } from '../../lib/api/client'
 import { openLiveSession } from '../../features/live/useLive'
 import { CHIEF_SESSION, prefillDraft } from '../../features/chat/prefill'
@@ -79,6 +80,7 @@ export default function Sources({ param, go }: PageProps) {
   const lang = useLang()
   const hub = useHub()
   const live = useLiveMode()
+  const sourcesEnabled = usePluginEnabled('anywhere.sources')
   const bp = useBreakpoint()
   const phone = bp === 'phone'
   const { toast, agents, sessions } = useStore()
@@ -105,7 +107,7 @@ export default function Sources({ param, go }: PageProps) {
   }
 
   const refresh = useCallback(async (silent = false) => {
-    if (!getHub()) return
+    if (!getHub() || !sourcesEnabled) return
     const g = ++generation.current
     if (!silent) setLoading(true)
     try {
@@ -126,10 +128,16 @@ export default function Sources({ param, go }: PageProps) {
     } finally {
       if (!silent && g === generation.current) setLoading(false)
     }
-  }, [])
+  }, [sourcesEnabled])
 
   useEffect(() => {
-    if (!hubId) return
+    if (!hubId || !sourcesEnabled) {
+      sourcesRef.current = []
+      setSources([])
+      setReady(false)
+      setError('')
+      return
+    }
     picked.current = false
     sourcesRef.current = []
     setSources([])
@@ -143,7 +151,7 @@ export default function Sources({ param, go }: PageProps) {
       generation.current++
       clearInterval(timer)
     }
-  }, [hubId, refresh])
+  }, [hubId, sourcesEnabled, refresh])
 
   // Choose the main panel once. Later list changes only update the sidebar.
   useEffect(() => {
@@ -217,6 +225,18 @@ export default function Sources({ param, go }: PageProps) {
               {t('sources.server')}
             </Button>
           }
+        />
+      </div>
+    )
+  }
+
+  if (!sourcesEnabled) {
+    return (
+      <div className="page" data-testid="sources-plugin-disabled">
+        <EmptyState
+          icon={Radio}
+          title={t('plugins.disabled.sectionTitle')}
+          body={t('plugins.disabled.sectionBody', { plugin: 'anywhere.sources' })}
         />
       </div>
     )

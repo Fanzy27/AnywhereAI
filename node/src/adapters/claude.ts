@@ -1124,7 +1124,11 @@ class ClaudeSession implements AdapterSession {
         if (req.subtype !== 'can_use_tool' || requestId === '') break
         const tool = String(req.tool_name ?? 'tool')
         const callId = typeof req.tool_use_id === 'string' && req.tool_use_id !== '' ? req.tool_use_id.slice(0, 200) : undefined
-        const isHeadlessWorkerBot = this.botRuntime?.botKind === 'monitor' || this.botRuntime?.botKind === 'reporter'
+        const isHeadlessWorkerBot = this.botRuntime?.botKind === 'monitor'
+          || this.botRuntime?.botKind === 'reporter'
+          || this.botRuntime?.headless === true
+          || this.botRuntime?.nativeToolPolicy === 'deny_all'
+          || this.botRuntime?.nativeToolPolicy === 'readonly_sandbox'
         if (this.botRuntime && (tool !== 'AskUserQuestion' || isHeadlessWorkerBot)) {
           // Native-tool-first Bot security boundary: allow authorized MCP servers and native tools per Bot permissionMode;
           // block unapproved personal MCP servers and sensitive host credential/config/system paths in ALL modes.
@@ -1139,6 +1143,8 @@ class ClaudeSession implements AdapterSession {
             permissionMode: this.planMode ? 'read' : this.mode,
             permissionModeId: this.planMode ? 'plan' : this.modeId,
             ...(this.botRuntime.executionStance ? { executionStance: this.botRuntime.executionStance } : {}),
+            ...(this.botRuntime.nativeToolPolicy ? { nativeToolPolicy: this.botRuntime.nativeToolPolicy } : {}),
+            ...(this.botRuntime.headless !== undefined ? { headless: this.botRuntime.headless } : {}),
           })
           if (decision.action !== 'ask') {
             this.send({

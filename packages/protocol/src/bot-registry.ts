@@ -26,9 +26,28 @@ export const DEFAULT_BOT_PERMISSION_MODE: BotPermissionMode = 'full'
  * - `hands_on`: Specialist/custom Bots (or explicitly opted-in stewards) — may use executor native tools within scope alongside platform MCP control plane.
  * - `readonly_mcp`: Headless read-only workers (`monitor`).
  * - `vault_mcp_only`: Headless report writers (`reporter`).
+ * - `scoped_mcp_only`: Scoped MCP-only plugin workers (only sent on wire when `bot.templates.v1` is negotiated).
  */
-export const BotExecutionStanceSchema = z.enum(['delegate_only', 'hands_on', 'readonly_mcp', 'vault_mcp_only'])
+export const BotExecutionStanceSchema = z.enum(['delegate_only', 'hands_on', 'readonly_mcp', 'vault_mcp_only', 'scoped_mcp_only'])
 export type BotExecutionStance = z.infer<typeof BotExecutionStanceSchema>
+
+export const BotUserPromptModeSchema = z.enum(['append_rules', 'fork_override'])
+export type BotUserPromptMode = z.infer<typeof BotUserPromptModeSchema>
+
+export const PendingBotTemplateApprovalSchema = looseObject({
+  id: Id,
+  kind: z.enum(['act_tool', 'outbound_domain']),
+  target: z.string().min(1).max(256),
+  pluginId: z.string().min(1).max(120),
+  templateId: z.string().min(1).max(160),
+  fromVersion: z.string().max(64).nullable().optional(),
+  toVersion: z.string().min(1).max(64),
+  status: z.enum(['pending_user_approval', 'approved', 'rejected']).default('pending_user_approval'),
+  reason: z.string().max(500).optional(),
+  createdAt: EpochMs,
+  decidedAt: EpochMs.optional(),
+})
+export type PendingBotTemplateApproval = z.infer<typeof PendingBotTemplateApprovalSchema>
 
 export function defaultExecutionStanceForKind(kind: BotKind): BotExecutionStance {
   switch (kind) {
@@ -474,6 +493,22 @@ export const BotRegistryRecordSchema = looseObject({
   nativeToolPolicy: z.enum(['deny_all', 'readonly_sandbox', 'project_scoped', 'full']).nullable().optional(),
   /** Whether this Bot runs strictly as a headless background worker. */
   headless: z.boolean().optional(),
+  /** Plugin template base prompt (authoritative current plugin version). */
+  templateBasePrompt: LongText.nullable().optional(),
+  /** Snapshot of the template base prompt at the time the user forked it (`fork_override`). */
+  templateBaseSnapshot: LongText.nullable().optional(),
+  /** User prompt governance mode: `append_rules` (default auto-upgrade base) or `fork_override` (`merge3`). */
+  userPromptMode: BotUserPromptModeSchema.optional(),
+  /** User-appended rules layered on top of `templateBasePrompt` in `append_rules` mode. */
+  userRulesText: LongText.nullable().optional(),
+  /** User-forked prompt text merged via `merge3` in `fork_override` mode. */
+  userForkedPrompt: LongText.nullable().optional(),
+  /** Per-tool allow/deny overrides (`{ [toolName]: 'allow' | 'deny' }`). */
+  userToolOverrides: z.record(z.string().min(1).max(120), z.enum(['allow', 'deny'])).optional(),
+  /** Highest template version approved by the user for elevated tools/domains. */
+  approvedTemplateVersion: z.string().max(64).nullable().optional(),
+  /** Elevated `act` tools or outbound domains awaiting explicit human approval after template upgrade. */
+  pendingToolApprovals: z.array(PendingBotTemplateApprovalSchema).max(100).optional(),
   declaredCapabilities: ExecutorCapabilityDeclarationSchema.partial().optional(),
   capabilityStatus: CapabilityParityStatusSchema,
   capabilityReport: CapabilityParityReportSchema.nullable().optional(),

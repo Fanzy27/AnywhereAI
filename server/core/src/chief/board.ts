@@ -169,9 +169,17 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
   if (notices.length > 0) head.push(`notices(${String(notices.length)}): ${notices.map((n) => `${n.from_agent}/${n.kind} ${truncateText(n.subject, 40)}${n.text ? ': ' + truncateText(n.text, 80) : ''}`).join('; ')}`)
   if (o.markRead === true && notices.length > 0) await db.query(`UPDATE chief_notices SET read_at=$1 WHERE id = ANY($2::text[])`, [now, notices.map((n) => n.id)])
   // Extraction pipeline: candidates waiting for Anywhere's decision, and proposals stuck before/after dispatch.
-  const candidates = (await db.query<{ id: string; title: string; kind: string }>(
-    `SELECT id, title, kind FROM candidates WHERE status='pending' ORDER BY created_at, id LIMIT 5`)).rows
-  const candidateTotal = (await db.query<{ n: string }>(`SELECT count(*)::text AS n FROM candidates WHERE status='pending'`)).rows[0]
+  const sourcesRow = (await db.query<{ enabled: boolean; data_state: string }>(
+    `SELECT enabled, data_state FROM installed_plugins WHERE plugin_id = 'anywhere.sources' LIMIT 1`,
+  ).catch(() => ({ rows: [] as Array<{ enabled: boolean; data_state: string }> }))).rows[0]
+  const sourcesActive = !sourcesRow || (sourcesRow.enabled === true && sourcesRow.data_state === 'active')
+  const candidates = sourcesActive
+    ? (await db.query<{ id: string; title: string; kind: string }>(
+        `SELECT id, title, kind FROM candidates WHERE status='pending' ORDER BY created_at, id LIMIT 5`)).rows
+    : []
+  const candidateTotal = sourcesActive
+    ? (await db.query<{ n: string }>(`SELECT count(*)::text AS n FROM candidates WHERE status='pending'`)).rows[0]
+    : { n: '0' }
   const proposalCounts = (await db.query<{ pending: string; dispatching: string; awaiting: string }>(
     `SELECT count(*) FILTER (WHERE status='pending')::text AS pending,
             count(*) FILTER (WHERE status IN ('approved','dispatched','running'))::text AS dispatching,

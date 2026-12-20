@@ -414,7 +414,15 @@ export class HubLink {
       const res = await this.rawRequest(ws, 'core.hello', {
         protocolVersions: [...SUPPORTED_PROTOCOL_VERSIONS], deviceToken: creds.deviceToken,
         client: { kind: 'node', name: 'anywhereai-node', version: this.o.clientVersion ?? '0.1.0' },
-        features: [FEATURES.eventsAfter, FEATURES.lease, FEATURES.deliver, FEATURES.idempotency, FEATURES.queueSteerText], node,
+        features: [
+          FEATURES.eventsAfter,
+          FEATURES.lease,
+          FEATURES.deliver,
+          FEATURES.idempotency,
+          FEATURES.queueSteerText,
+          FEATURES.pluginsV1,
+          FEATURES.botTemplatesV1,
+        ], node,
       })
       if (gen !== this.connectGeneration || ws !== this.ws || this.stopped) {
         try { ws.terminate() } catch { /* ignore */ }

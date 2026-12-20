@@ -34,6 +34,7 @@ import { formatShortcut } from '../../lib/platform'
 import { IconButton, cx } from '../../ui'
 import { PaneErrorBoundary } from '../../ui/PaneErrorBoundary'
 import { resolvePluginText } from '../../lib/api/plugins'
+import { SduiPanel } from '../plugins/sdui'
 import {
   matchesInspectorTabContext,
   useUiContributions,
@@ -603,10 +604,45 @@ export const Inspector = memo(function Inspector({
   const uiContrib = useUiContributions()
   const inspectorSurface: 'chat' | 'inbox' = fullscreenOverlay ? 'inbox' : 'chat'
   const hasProject = Boolean(acceptanceCtx?.projectId || botInfoCtx?.project)
-  const pluginInspectorTabs = useMemo(
-    () => uiContrib.inspectorTabs.filter((tab) => matchesInspectorTabContext(tab, { surface: inspectorSurface, hasProject })),
-    [uiContrib.inspectorTabs, inspectorSurface, hasProject],
-  )
+  const pluginInspectorTabs = useMemo(() => {
+    const codeTabs = uiContrib.inspectorTabs.filter((tab) =>
+      matchesInspectorTabContext(tab, { surface: inspectorSurface, hasProject }),
+    )
+    const seenIds = new Set(codeTabs.map((tab) => tab.id))
+    const sduiTabs: RegisteredInspectorTab[] = []
+    for (const raw of uiContrib.serverManifest?.inspectorTabs ?? []) {
+      if (!raw.sdui) continue
+      const qualifiedId = `${raw.pluginId}:${raw.id}`
+      if (seenIds.has(qualifiedId) || seenIds.has(raw.id)) continue
+      const when = raw.when as RegisteredInspectorTab['when'] | undefined
+      const spec = raw.sdui
+      const pluginId = raw.pluginId
+      const tabDef: RegisteredInspectorTab = {
+        id: qualifiedId,
+        pluginId,
+        title: raw.title,
+        icon: raw.icon,
+        order: raw.order,
+        keepMounted: raw.keepMounted,
+        when,
+        render: ({ ctx }) => (
+          <SduiPanel
+            pluginId={pluginId}
+            spec={spec}
+            routeParams={{
+              sessionId: ctx.sessionId,
+              deviceId: ctx.deviceId,
+              agentId: ctx.agentId,
+            }}
+          />
+        ),
+      }
+      if (matchesInspectorTabContext(tabDef, { surface: inspectorSurface, hasProject })) {
+        sduiTabs.push(tabDef)
+      }
+    }
+    return [...codeTabs, ...sduiTabs].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
+  }, [uiContrib.inspectorTabs, uiContrib.serverManifest, inspectorSurface, hasProject])
   const pluginTabById = useMemo(
     () => new Map(pluginInspectorTabs.map((pt) => [pt.id, pt])),
     [pluginInspectorTabs],

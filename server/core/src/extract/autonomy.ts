@@ -10,6 +10,7 @@ import { buildPermissionsMatrix, type PermissionsMatrixDevice } from '../kernel/
 
 export interface AutonomySummary {
   windowDays: number
+  sourcesPluginEnabled: boolean
   calibration: {
     reviewedTotal: number
     approvedCount: number
@@ -41,15 +42,18 @@ export async function buildAutonomySummary(
   now = Date.now(),
 ): Promise<AutonomySummary> {
   const cutoff = now - windowDays * 86_400_000
+  const sourcesPluginEnabled = hub.plugins.isActiveOrUnbootstrapped('anywhere.sources')
 
-  const candStats = (await db.query<{ approved: number; rejected: number }>(
-    `SELECT
-       count(*) FILTER (WHERE status IN ('applied','approved') AND decided_by = 'user')::int AS approved,
-       count(*) FILTER (WHERE status = 'rejected' AND decided_by = 'user')::int AS rejected
-     FROM candidates
-     WHERE COALESCE(decided_at, 0) >= $1`,
-    [cutoff],
-  )).rows[0]
+  const candStats = sourcesPluginEnabled
+    ? (await db.query<{ approved: number; rejected: number }>(
+        `SELECT
+           count(*) FILTER (WHERE status IN ('applied','approved') AND decided_by = 'user')::int AS approved,
+           count(*) FILTER (WHERE status = 'rejected' AND decided_by = 'user')::int AS rejected
+         FROM candidates
+         WHERE COALESCE(decided_at, 0) >= $1`,
+        [cutoff],
+      )).rows[0]
+    : { approved: 0, rejected: 0 }
 
   const propStats = (await db.query<{ approved: number; rejected: number }>(
     `SELECT
@@ -69,17 +73,19 @@ export async function buildAutonomySummary(
     [cutoff],
   )).rows[0]
 
-  const autoStats = (await db.query<{ auto_applied: number; auto_undone: number }>(
-    `SELECT
-       count(*)::int AS auto_applied,
-       count(*) FILTER (WHERE ch.reverted_at IS NOT NULL)::int AS auto_undone
-     FROM candidates c
-     LEFT JOIN changesets ch ON ch.id = c.applied_changeset_id
-     WHERE c.status = 'applied'
-       AND c.decided_by = 'system'
-       AND COALESCE(c.decided_at, 0) >= $1`,
-    [cutoff],
-  )).rows[0]
+  const autoStats = sourcesPluginEnabled
+    ? (await db.query<{ auto_applied: number; auto_undone: number }>(
+        `SELECT
+           count(*)::int AS auto_applied,
+           count(*) FILTER (WHERE ch.reverted_at IS NOT NULL)::int AS auto_undone
+         FROM candidates c
+         LEFT JOIN changesets ch ON ch.id = c.applied_changeset_id
+         WHERE c.status = 'applied'
+           AND c.decided_by = 'system'
+           AND COALESCE(c.decided_at, 0) >= $1`,
+        [cutoff],
+      )).rows[0]
+    : { auto_applied: 0, auto_undone: 0 }
 
   const candApproved = candStats?.approved ?? 0
   const candRejected = candStats?.rejected ?? 0
@@ -92,23 +98,25 @@ export async function buildAutonomySummary(
   const reviewedTotal = approvedCount + candRejected + propRejected + accRejected
   const approvalRate = reviewedTotal > 0 ? Math.round((approvedCount / reviewedTotal) * 100) : null
 
-  const sourceRows = (await db.query<{
-    id: string
-    name: string
-    kind: string
-    paused: boolean
-    cloud_analysis: boolean
-    default_level: string | null
-    rules: PolicyRule[] | null
-    daily_cap: number | null
-    policy_updated_at: number | null
-  }>(
-    `SELECT s.id, s.name, s.kind, s.paused, s.cloud_analysis,
-            p.default_level, p.rules, p.daily_cap, p.updated_at AS policy_updated_at
-       FROM information_sources s
-       LEFT JOIN extraction_policies p ON p.source_id = s.id
-      ORDER BY s.created_at ASC, s.id ASC`,
-  )).rows
+  const sourceRows = sourcesPluginEnabled
+    ? (await db.query<{
+        id: string
+        name: string
+        kind: string
+        paused: boolean
+        cloud_analysis: boolean
+        default_level: string | null
+        rules: PolicyRule[] | null
+        daily_cap: number | null
+        policy_updated_at: number | null
+      }>(
+        `SELECT s.id, s.name, s.kind, s.paused, s.cloud_analysis,
+                p.default_level, p.rules, p.daily_cap, p.updated_at AS policy_updated_at
+           FROM information_sources s
+           LEFT JOIN extraction_policies p ON p.source_id = s.id
+          ORDER BY s.created_at ASC, s.id ASC`,
+      )).rows
+    : []
 
   const sources = sourceRows.map((s) => ({
     sourceId: s.id,
@@ -129,6 +137,7 @@ export async function buildAutonomySummary(
 
   return {
     windowDays,
+    sourcesPluginEnabled,
     calibration: {
       reviewedTotal,
       approvedCount,
