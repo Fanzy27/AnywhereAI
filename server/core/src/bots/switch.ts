@@ -507,7 +507,8 @@ export async function executeBotModeSwitch(
   }
   if (provisionDsh && targetDeviceId) {
     const agent = await registry.provisionDshAgent(bot, targetDeviceId, agents).catch((err: unknown) => {
-      if (err instanceof ProtocolError && err.message === 'E_BOT_NAME_TAKEN') {
+      const reason = err instanceof ProtocolError ? (err.details as { reason?: string } | undefined)?.reason : undefined
+      if (err instanceof ProtocolError && (err.message === 'E_BOT_NAME_TAKEN' || (err.code === 'E_CONFLICT' && reason === 'bot_name_taken'))) {
         throw new ProtocolError('E_CONFLICT', 'DSH Bot binding could not be verified on the target device', {
           reason: 'dsh_bot_binding_unavailable', deviceId: targetDeviceId,
         })

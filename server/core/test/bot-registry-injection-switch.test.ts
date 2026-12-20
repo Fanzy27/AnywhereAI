@@ -1331,3 +1331,72 @@ test('keeper history before hello prevents duplicate registry entries, preserves
     await env.close()
   }
 })
+
+test('GET /api/v1/agents prefers logical botId preferences over hostAgentId for project keepers, and switch maps structured bot_name_taken', async () => {
+  const env = await makeEnv({})
+  const local = await setupLaptopDevice(env, 'pref-and-name-taken', { withLocalDsh: true, withMcpCli: true })
+  const registry = env.core.botRegistry
+  try {
+    const projectId = randomUUID(), botId = randomUUID(), runtimeId = randomUUID()
+    await env.hub.db.query(
+      `INSERT INTO projects(id,name,slug,device_id,root_path,bot_agent_id,created_at,updated_at)
+       VALUES ($1,'Pref Keeper','pref-keeper',$2,$3,$4,1,1)`,
+      [projectId, local.deviceId, join(tmpdir(), 'pref-keeper'), botId],
+    )
+    await registry.upsertBot({
+      id: botId, kind: 'project', projectId, name: 'Pref Keeper', executionMode: 'local',
+      executorKind: 'dsh-builtin', executorEngine: 'dsh',
+      hostDeviceId: local.deviceId, hostAgentId: runtimeId,
+    })
+    await env.hub.db.query(
+      'INSERT INTO bot_dsh_bindings (bot_id, device_id, agent_id) VALUES ($1,$2,$3)',
+      [botId, local.deviceId, runtimeId],
+    )
+    const primary = await env.store.createBotPrimarySession({
+      botId, agentId: runtimeId, deviceId: local.deviceId, title: 'Pref Keeper',
+      executionMode: 'local', executorKind: 'dsh-builtin',
+    })
+    await registry.bindPrimarySession(botId, primary.id, local.deviceId, runtimeId)
+    local.device.agents = [...(local.device.agents ?? []), serverBotDecl(runtimeId, 'Pref Keeper')]
+    await local.device.rpc('core.node.update', {
+      node: { ...nodeHello(local.device.name, 30, local.device.agents), meta: local.device.meta },
+    })
+
+    // 1a) When only hostAgentId preference exists, GET /api/v1/agents falls back to hostAgentId.
+    await env.hub.agentPreferences.upsert(local.deviceId, runtimeId, { model: 'runtime-fallback-model', effort: 'low' })
+    const resFallback = await env.http('GET', '/api/v1/agents')
+    assert.equal(resFallback.status, 200)
+    const keeperFallback = resFallback.body.agents.find((row: { id: string }) => row.id === botId)
+    assert.equal(keeperFallback?.preferences?.model, 'runtime-fallback-model')
+    assert.equal(keeperFallback?.preferences?.effort, 'low')
+
+    // 1b) When logical botId preference also exists, GET /api/v1/agents prefers reg.id over hostAgentId.
+    await env.hub.agentPreferences.upsert(local.deviceId, botId, { model: 'logical-bot-model', effort: 'high' })
+    const resLogical = await env.http('GET', '/api/v1/agents')
+    assert.equal(resLogical.status, 200)
+    const keeperLogical = resLogical.body.agents.find((row: { id: string }) => row.id === botId)
+    assert.equal(keeperLogical?.preferences?.model, 'logical-bot-model')
+    assert.equal(keeperLogical?.preferences?.effort, 'high')
+
+    // 2) Structured E_CONFLICT(reason='bot_name_taken') with a non-legacy message maps to dsh_bot_binding_unavailable.
+    const dupBotId = randomUUID()
+    await registry.upsertBot({
+      id: dupBotId, kind: 'custom', name: 'Duplicate Structured Keeper', executionMode: 'local',
+      executorKind: 'local-cli', hostDeviceId: local.deviceId, hostAgentId: 'claude-mcp',
+    })
+    local.device.handlers.set('node.bot.create', () => {
+      throw Object.assign(new Error('duplicate keeper name on host'), {
+        code: 'E_CONFLICT', details: { reason: 'bot_name_taken' },
+      })
+    })
+    const sw = await env.http('POST', `/api/v1/bots/${dupBotId}/switch-mode`, {
+      body: { executionMode: 'local', executorKind: 'dsh-builtin', targetDeviceId: local.deviceId, targetAgentId: dupBotId },
+    })
+    assert.equal(sw.status, 409, JSON.stringify(sw.body))
+    assert.equal(sw.body.error?.code, 'E_CONFLICT')
+    assert.equal(sw.body.error?.details?.reason, 'dsh_bot_binding_unavailable')
+  } finally {
+    local.device.close()
+    await env.close()
+  }
+})

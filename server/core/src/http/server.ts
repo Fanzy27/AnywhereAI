@@ -1128,7 +1128,9 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
           : !effOnline
             ? 'offline'
             : (effDeclState === 'needs_login' && reg.executorAuth?.configured === true ? 'ready' : (effDeclState ?? 'ready'))
-      const pref = effDeviceId ? prefByKey.get(`${effDeviceId}\u0000${reg.hostAgentId ?? reg.id}`) : undefined
+      const pref = effDeviceId
+        ? (prefByKey.get(`${effDeviceId}\u0000${reg.id}`) ?? prefByKey.get(`${effDeviceId}\u0000${reg.hostAgentId ?? reg.id}`))
+        : undefined
       const mergedModel = reg.model ?? pref?.model
       const mergedEffort = reg.effort ?? pref?.effort
       const hasPref = Boolean(mergedModel || mergedEffort)
