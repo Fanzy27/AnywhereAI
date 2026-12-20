@@ -1,17 +1,15 @@
-## AnywhereAI v0.1.8
+## AnywhereAI v0.1.9
 
 Personal, self-hosted AI chief of staff for work and life — across macOS, Windows, Linux, Android, iOS, and 24/7 Linux servers.
 
 ---
 
-### What's New in v0.1.8 / 更新内容
+### What's New in v0.1.9 / 更新内容
 
-- **Cross-Executor Steward Boundaries, ACP Keepalive & Wake Reliability (`0092`)**: Decoupled `bot_id` from `agent_id` for ACP/cross-agent stewards, fixed ACP steward completion-receipt wakeup drops with hard enqueue guards and startup self-healing, and added persistent interactive ACP keepalive with priority LRU pooling. Unified `delegate_only` steward boundaries across DSH, Claude, Codex, and Antigravity with per-turn `steward_anchor` drift correction, runtime hard fences, CJK/mixed-language session routing reuse, `session="new"` soft guards, `git_common_dir` / `legacy_root_paths` session preservation, and Web execution-stance settings.
-- **Sub-Agent Tool Rendering & Read-Only Inspector Across All Agents**: Fixed end-to-end sub-agent tool display and read-only right-sidebar inspection across Antigravity/ACP, Claude Code, and Codex, including path-traversal hardening and incremental `source.seq` synchronization.
-- **Session Scroll Memory & Wider Resizable Inspector**: Remembered and restored per-session reading scroll positions independently across session switches; expanded the horizontal drag-resize range for the Chat and Inbox right-hand Inspector.
-- **Windows In-App Self-Update & Directory Browser Fixes**: Resolved four root causes behind silent exits when clicking restart after a Windows online update (case-duplicate env keys crashing PowerShell/.NET, premature exit before handoff handshake, child/embedded-PG lock release, and `cmd.exe` fallback with zero-traffic retry); fixed Windows project directory browser duplicate/junction entries and added a `This PC` drive-switching hierarchy.
-- **Permanent Delete, Project Agent Override & Observer Session Filter (#37)**: Added permanent delete for direct sessions and projects (preserving archive history, local code, and Vault docs); fixed overriding a project's default Agent when creating new sessions or proposals; filtered `claude-mem` and other background plugin observer sessions by default during external session import with a toggle and `-keyword` exclusion syntax.
-- **macOS Topbar & Update Convergence Polish**: Fixed macOS `hiddenInset` traffic-light overlap with top-left controls and fullscreen synchronization; fixed post-restart server update state convergence in one-click updates and tuned periodic/focus/wake update checks.
+- **Codex ACP Model & Reasoning Effort Split (`E_MODEL_UNSUPPORTED` / `E_EFFORT_UNSUPPORTED`)**: Properly splits Codex ACP composite `model[effort]` / `reasoning_effort` configurations and preserves structured `E_MODEL_UNSUPPORTED` and `E_EFFORT_UNSUPPORTED` error codes end-to-end with localized messages in Desktop & Web.
+- **Clean Session Detach from Projects**: Removing a session from a project now clears ownership completely (`project_id = NULL`, `project_pin = 'detached'`, `no_project = true`) so it is never re-captured by `cwd`, while keeping existing historical session working directories untouched.
+- **Upgraded `@` Session Mention Picker & Structured `sessionId` References**: Searches all non-archived sessions before truncating, gives Agents and Sessions independent result quotas so neither crowds out the other, passes structured real `sessionId` references end-to-end through Hub/queue/delivery, and hardens privacy and project-bot isolation.
+- **Reuse Original DSH Project Keeper When Switching Back from ACP (#46, thanks `@DobyChao`)**: Recovers device-scoped DSH keeper ownership from switch history for pre-migration installations, rejects unverified aliases, rechecks session activity under row locks before rebinding, prefers logical `botId` preferences on `/api/v1/agents`, and maps structured `E_CONFLICT(reason='bot_name_taken')` cleanly.
 
 ---
 
