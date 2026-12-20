@@ -1,11 +1,13 @@
 /**
- * Flagship Community Plugin: `community.orca-git` v0.9.0 (Pure `sdui/1` Architecture Validation).
+ * Flagship Community Plugin: `community.orca-git` v1.0.0 (Sandboxed Webview Diff + `replacesCoreTab: "changes"` + SDUI Fallback).
  *
  * Built strictly with `@anywhereai/plugin-sdk` (`definePlugin` + closed 16-primitive `sdui` builders).
  * Distinct from Tier 0 official built-in plugins (`trustTier: 'community_local'`, `builtin: false`):
  *  - Loadable via `AA_PLUGIN_DEV_DIRS` or plugin installation API, freely disableable and uninstallable
  *  - Declares `engines: { anywhereai: '>=0.2.0-0', protocolFeatures: ['plugins.v1', 'bot.templates.v1', 'device.verbs.git.v1'] }`
- *  - Contributes independent `Worktree & PR` Inspector Tab (pure `sdui/1`, NO Webview, does NOT replace core Changes tab)
+ *  - Upgrades `Worktree & PR` Inspector Tab with sandboxed Webview Diff (`aa-plugin://` + line-level `Selection <-> Reveal`)
+ *    and declares `replacesCoreTab: "changes"` (Core `Changes` tab seamlessly recovers when disabled/uninstalled!)
+ *  - Contributes `ui.workspaceViewers` (`worktree-diff`) & `ui.linkSchemes` (`worktree://`)
  *  - Contributes `ui.draftSessionOptions` ("Isolated Git Worktree" toggle, base ref, branch name, read-only dirty fork)
  *  - Contributes per-project headless `PR Reviewer` Bot template (`community.orca-git:reviewer`)
  *  - Contributes read-only Git inspection tools, `safe_scoped_sink` tools (`commit_worktree`, `post_review_comment`),
@@ -22,7 +24,7 @@ import {
 
 export const ORCA_GIT_PLUGIN_ID = 'community.orca-git' as const
 export const ORCA_GIT_PLUGIN_SLUG = 'orcagit' as const
-export const ORCA_GIT_VERSION = '0.9.0' as const
+export const ORCA_GIT_VERSION = '1.0.0' as const
 export const ORCA_GIT_REVIEWER_TEMPLATE_ID = `${ORCA_GIT_PLUGIN_ID}:reviewer` as const
 
 /** Closed 16-primitive `sdui/1` view for the independent `Worktree & PR` Inspector tab. */
@@ -206,11 +208,11 @@ export const orcaGitPlugin = definePlugin({
     id: ORCA_GIT_PLUGIN_ID,
     slug: ORCA_GIT_PLUGIN_SLUG,
     version: ORCA_GIT_VERSION,
-    pluginApiVersion: '0.2-beta',
+    pluginApiVersion: '0.3-rc',
     displayName: { zh: 'Orca Git & Worktree 工作流', en: 'Orca Git & Worktree DevOps' },
     description: {
-      zh: '每会话隔离 Git Worktree、纯 SDUI Worktree & PR 面板、安全 Git 动词与每项目 PR 审查 Bot（v0.9 纯 SDUI 版）。',
-      en: 'Isolated git worktrees per session, pure sdui/1 Worktree & PR inspector tab, hardened git verbs, and per-project PR Reviewer Bot (v0.9).',
+      zh: '每会话隔离 Git Worktree、沙箱 Webview Diff 查看器（替换核心 Changes 并在停用时自动恢复）、安全 Git 动词与每项目 PR 审查 Bot（v1.0）。',
+      en: 'Isolated git worktrees per session, sandboxed Webview Diff viewer replacing Core Changes (with graceful disable fallback), hardened git verbs, and PR Reviewer Bot (v1.0).',
     },
     author: { name: 'AnywhereAI Community', url: 'https://github.com/Fanzy27/anywhereai-plugins' },
     license: 'Apache-2.0',
@@ -236,7 +238,8 @@ export const orcaGitPlugin = definePlugin({
         memoryLimitMb: 160,
       },
       web: {
-        tier: 'sdui',
+        tier: 'sandboxed-webview',
+        assetsDir: './web-dist',
         sduiFile: './manifest.json',
       },
     },
@@ -260,7 +263,7 @@ export const orcaGitPlugin = definePlugin({
       provides: [
         {
           id: 'git.devops',
-          version: '0.9.0',
+          version: '1.0.0',
           methods: ['listWorktrees', 'getSessionBranch', 'preparePr'],
         },
       ],
@@ -310,9 +313,37 @@ export const orcaGitPlugin = definePlugin({
             title: { zh: 'Worktree & PR', en: 'Worktree & PR' },
             icon: 'git-branch',
             order: 25,
-            when: { surfaces: ['chat'] },
+            replacesCoreTab: 'changes',
+            when: { surfaces: ['chat'], workspaceContains: ['.git'] },
             keepMounted: false,
             sdui: ORCA_GIT_WORKTREE_PR_VIEW,
+            view: {
+              tier: 'sandboxed-webview',
+              entry: 'worktree-diff.html',
+              mobileFallback: ORCA_GIT_WORKTREE_PR_VIEW,
+            },
+          },
+        ],
+        workspaceViewers: [
+          {
+            id: 'worktree-diff',
+            title: { zh: 'Worktree Diff 伴读', en: 'Worktree Diff' },
+            icon: 'git-branch',
+            resourceSchemes: ['worktree'],
+            defaultSplitRatio: 0.5,
+            keepMounted: false,
+            view: {
+              tier: 'sandboxed-webview',
+              entry: 'worktree-diff.html',
+              mobileFallback: ORCA_GIT_WORKTREE_PR_VIEW,
+            },
+          },
+        ],
+        linkSchemes: [
+          {
+            scheme: 'worktree',
+            icon: 'git-branch',
+            onClick: { kind: 'open_viewer', viewerId: 'worktree-diff' },
           },
         ],
       },

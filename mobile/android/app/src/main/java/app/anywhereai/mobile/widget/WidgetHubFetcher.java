@@ -13,7 +13,6 @@ import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Date;
-import java.util.List;
 
 import app.anywhereai.mobile.widget.WidgetModels.WidgetConfig;
 import app.anywhereai.mobile.widget.WidgetModels.WidgetSnapshot;
@@ -101,36 +100,43 @@ public final class WidgetHubFetcher {
         }
 
         String origin = extractOrigin(baseUrl);
+        String todayYmd = WidgetModels.formatYmd(now, 0);
 
-        // 1. Primary document library snapshot (Todos + Calendar Events + Projects)
-        HttpOutcome docsRes = getJson(baseUrl + "/api/v1/docs/sync", token, timeoutMs);
-        if (docsRes.errorCode != null) {
-            return failWithPreserved(previousSnapshot, docsRes.errorCode, docsRes.errorMessage, now);
+        // 1. Structured SQL Daily Summary (`/api/v1/daily/summary`) — ONLY 404 (`E_NOT_FOUND` / `E_PLUGIN_DISABLED`)
+        // degrades gracefully when `anywhere.daily` is disabled; 5xx/429/3xx/auth/network errors fail & preserve cache.
+        HttpOutcome dailyRes = getJson(baseUrl + "/api/v1/daily/summary?limit=50&today=" + todayYmd, token, timeoutMs);
+        if (dailyRes.errorCode != null && !isDisabledOrMissing(dailyRes)) {
+            return failWithPreserved(previousSnapshot, dailyRes.errorCode, dailyRes.errorMessage, now);
         }
-        JsonObject docsJson = parseObject(docsRes.body);
-        if (docsJson == null) {
-            return failWithPreserved(previousSnapshot, "E_PARSE", "Invalid /api/v1/docs/sync JSON", now);
+        JsonObject dailyJson = dailyRes.errorCode == null ? parseObject(dailyRes.body) : null;
+        if (dailyRes.errorCode == null && dailyJson == null) {
+            return failWithPreserved(previousSnapshot, "E_PARSE", "Invalid daily summary JSON", now);
         }
 
-        // 2. Pending agent approvals / questions (`/api/v1/inbox`)
-        HttpOutcome inboxRes = getJson(baseUrl + "/api/v1/inbox?limit=50", token, timeoutMs);
-        if (inboxRes.errorCode != null && isAuthError(inboxRes.errorCode)) {
-            return failWithPreserved(previousSnapshot, inboxRes.errorCode, inboxRes.errorMessage, now);
+        // 2. Permanent Core Microkernel HITL (`/api/v1/hitl/pending`)
+        HttpOutcome hitlRes = getJson(baseUrl + "/api/v1/hitl/pending?limit=50", token, timeoutMs);
+        if (hitlRes.errorCode != null && (isAuthError(hitlRes.errorCode) || hitlRes.errorCode.startsWith("E_HTTP_3"))) {
+            return failWithPreserved(previousSnapshot, hitlRes.errorCode, hitlRes.errorMessage, now);
         }
-        JsonObject liveInboxJson = inboxRes.errorCode == null ? parseObject(inboxRes.body) : null;
+        JsonObject hitlJson = hitlRes.errorCode == null ? parseObject(hitlRes.body) : null;
 
-        // 3. Extraction inbox (candidates, proposals, acceptances, confirmations) — tolerate 404 on older hubs
-        HttpOutcome extRes = getJson(baseUrl + "/api/v1/extraction/inbox", token, timeoutMs);
-        if (extRes.errorCode != null && isAuthError(extRes.errorCode)) {
-            return failWithPreserved(previousSnapshot, extRes.errorCode, extRes.errorMessage, now);
+        // 3. Unified Widget Summary (`/api/v1/widgets/summary`)
+        HttpOutcome widgetsRes = getJson(baseUrl + "/api/v1/widgets/summary?widgets=inbox.pending,daily.todos,daily.schedule&limit=30", token, timeoutMs);
+        if (widgetsRes.errorCode != null && (isAuthError(widgetsRes.errorCode) || widgetsRes.errorCode.startsWith("E_HTTP_3"))) {
+            return failWithPreserved(previousSnapshot, widgetsRes.errorCode, widgetsRes.errorMessage, now);
         }
-        JsonObject extractionJson = extRes.errorCode == null ? parseObject(extRes.body) : null;
+        JsonObject widgetsJson = widgetsRes.errorCode == null ? parseObject(widgetsRes.body) : null;
 
-        List<WidgetMarkdownParser.RawDoc> docs = WidgetMarkdownParser.parseDocsSyncResponse(docsJson);
-        WidgetSnapshot fresh = WidgetMarkdownParser.buildFromHubPayloads(
-                docs,
-                liveInboxJson,
-                extractionJson,
+        if (dailyJson == null && hitlJson == null && widgetsJson == null) {
+            String code = dailyRes.errorCode != null ? dailyRes.errorCode : (hitlRes.errorCode != null ? hitlRes.errorCode : "E_PARSE");
+            String msg = dailyRes.errorMessage != null ? dailyRes.errorMessage : (hitlRes.errorMessage != null ? hitlRes.errorMessage : "Failed to fetch structured widget summary");
+            return failWithPreserved(previousSnapshot, code, msg, now);
+        }
+
+        WidgetSnapshot fresh = WidgetModels.buildFromStructuredApi(
+                dailyJson,
+                hitlJson,
+                widgetsJson,
                 config,
                 lang,
                 theme,
@@ -138,13 +144,13 @@ public final class WidgetHubFetcher {
                 source,
                 now
         );
-        // Surface partial inbox failure softly only if both inbox calls failed for non-404 network reasons
-        if (inboxRes.errorCode != null && !"E_NOT_FOUND".equals(inboxRes.errorCode)) {
-            fresh.lastErrorCode = inboxRes.errorCode;
-            fresh.lastErrorMessage = inboxRes.errorMessage;
-            fresh.lastErrorAt = now.getTime();
-        }
         return FetchResult.success(fresh);
+    }
+
+    private static boolean isDisabledOrMissing(HttpOutcome outcome) {
+        return outcome != null && (outcome.status == 404
+                || "E_NOT_FOUND".equals(outcome.errorCode)
+                || "E_PLUGIN_DISABLED".equals(outcome.errorCode));
     }
 
     private static FetchResult failWithPreserved(WidgetSnapshot prev, String code, String message, Date now) {

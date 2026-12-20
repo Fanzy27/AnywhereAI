@@ -718,6 +718,7 @@ export class BotRegistryService {
       declared,
       allowedTools: filterAdaptivePlatformTools(perm.allowedTools, declared),
       vaultWriteScope: perm.vaultWriteScope,
+      inboxEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
       now: this.now(),
     })
     const t = this.now()
@@ -1012,6 +1013,7 @@ export class BotRegistryService {
       declared,
       allowedTools: filterAdaptivePlatformTools(bot.permissionProfile.allowedTools, declared),
       vaultWriteScope: bot.permissionProfile.vaultWriteScope,
+      inboxEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
       now: this.now(),
     })
     const now = this.now()
@@ -1195,6 +1197,7 @@ export class BotRegistryService {
       declared,
       allowedTools: filterAdaptivePlatformTools(perm.allowedTools, declared),
       vaultWriteScope: perm.vaultWriteScope,
+      inboxEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
       now: this.now(),
     })
     const t = this.now()
@@ -2245,6 +2248,7 @@ export class BotRegistryService {
           declared,
           allowedTools: filterAdaptivePlatformTools(bot.permissionProfile.allowedTools, declared),
           vaultWriteScope: bot.permissionProfile.vaultWriteScope,
+          inboxEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
           now: this.now(),
         })
         const isCurrent = configuredHere && (bot.hostAgentId ?? bot.id) === targetAgentId
@@ -2301,6 +2305,7 @@ export class BotRegistryService {
           ...(dialectId ? { dialectId } : {}),
           allowedTools: filterAdaptivePlatformTools(bot.permissionProfile.allowedTools, declared),
           vaultWriteScope: bot.permissionProfile.vaultWriteScope,
+          inboxEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
           now: this.now(),
         })
         const isCurrent = bot.executorKind === execKind
@@ -2356,6 +2361,7 @@ export class BotRegistryService {
           declared,
           allowedTools: filterAdaptivePlatformTools(bot.permissionProfile.allowedTools, declared),
           vaultWriteScope: bot.permissionProfile.vaultWriteScope,
+          inboxEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
           now: this.now(),
         })
         parity.rejectedReasons.unshift(`executor_not_installed: no online server or local device advertises "${engine}"`)
@@ -2416,6 +2422,7 @@ export class BotRegistryService {
       declared: extDeclared,
       allowedTools: filterAdaptivePlatformTools(bot.permissionProfile.allowedTools, extDeclared),
       vaultWriteScope: bot.permissionProfile.vaultWriteScope,
+      inboxEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
       now: this.now(),
     })
     const extProviderLabel = extConn?.provider === 'grok_bot'

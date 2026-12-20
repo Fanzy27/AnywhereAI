@@ -15,6 +15,7 @@ import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebChromeClient;
 
+import app.anywhereai.mobile.pdf.AnywherePdfRangePlugin;
 import app.anywhereai.mobile.widget.AnywhereWidgetPlugin;
 
 public class MainActivity extends BridgeActivity {
@@ -26,6 +27,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(AnywhereSpeechPlugin.class);
         registerPlugin(AnywhereWidgetPlugin.class);
         registerPlugin(AnywhereUpdaterPlugin.class);
+        registerPlugin(AnywherePdfRangePlugin.class);
         super.onCreate(savedInstanceState);
         // Remote inspection only in debug builds; release APKs keep the WebView closed to DevTools.
         boolean debuggable = (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;

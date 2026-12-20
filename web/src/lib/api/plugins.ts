@@ -47,6 +47,39 @@ export interface PluginDraftSessionOptionView {
   fields: Record<string, SduiFormField>
 }
 
+export interface PluginViewRefView {
+  tier: 'builtin-chunk' | 'sdui' | 'sandboxed-webview'
+  entry?: string
+  hostNativeViewer?: 'pdf' | 'markdown' | 'code'
+  sdui?: SduiViewSpec
+  mobileFallback?: SduiViewSpec
+}
+
+export interface PluginWorkspaceViewerView {
+  pluginId: string
+  slug: string
+  trustTier: PluginTrustTier
+  id: string
+  title: LocalizedText
+  icon: string
+  resourceSchemes: string[]
+  defaultSplitRatio?: number
+  keepMounted?: boolean
+  view: PluginViewRefView
+}
+
+export interface PluginLinkSchemeView {
+  pluginId: string
+  slug: string
+  trustTier: PluginTrustTier
+  scheme: string
+  icon: string
+  hoverCardEndpoint?: string
+  onClick:
+    | { kind: 'open_viewer'; viewerId: string }
+    | { kind: 'navigate'; routeTemplate: string }
+}
+
 export interface PluginUiManifestSnapshot {
   enabledPluginIds: string[]
   disabledPluginIds: string[]
@@ -60,7 +93,10 @@ export interface PluginUiManifestSnapshot {
     placement: string
     order: number
     sdui?: SduiViewSpec
+    view?: PluginViewRefView
   }>
+  workspaceViewers?: PluginWorkspaceViewerView[]
+  linkSchemes?: PluginLinkSchemeView[]
   settingsSections: Array<{
     pluginId: string
     id: string
@@ -72,13 +108,17 @@ export interface PluginUiManifestSnapshot {
   }>
   inspectorTabs: Array<{
     pluginId: string
+    slug?: string
+    trustTier?: PluginTrustTier
     id: string
     title: LocalizedText
     icon: string
     order: number
+    replacesCoreTab?: 'changes'
     when?: Record<string, unknown>
     keepMounted?: boolean
     sdui?: SduiViewSpec
+    view?: PluginViewRefView
   }>
   draftSessionOptions?: PluginDraftSessionOptionView[]
   homeWidgets: Array<{
@@ -88,6 +128,7 @@ export interface PluginUiManifestSnapshot {
     defaultSize: string
     sdui?: SduiViewSpec
   }>
+  pluginRuntimeWeb?: Record<string, { slug: string; trustTier: PluginTrustTier; tier: string; hasWebAssets: boolean }>
 }
 
 export interface WorkspaceAllocationView {
@@ -221,26 +262,55 @@ export function formatCompactTokens(tokens: number): string {
   return k >= 10 ? `${Math.round(k)}k` : `${k.toFixed(1).replace(/\.0$/, '')}k`
 }
 
+const cachedPluginSlugs = new Map<string, string>()
+
+async function clearDesktopPluginWebviewStorage(pluginId: string, slugOverride?: string): Promise<void> {
+  if (typeof window === 'undefined') return
+  const api = (window as unknown as {
+    aaPlugin?: { clearStorage?: (input: { slug: string; hubUrl?: string }) => Promise<unknown> }
+  }).aaPlugin
+  if (!api || typeof api.clearStorage !== 'function') return
+  const slug = (slugOverride ?? cachedPluginSlugs.get(pluginId) ?? '').trim().toLowerCase()
+  if (!slug) return
+  const hubUrl = getHub()?.url
+  await api.clearStorage({ slug, ...(hubUrl ? { hubUrl } : {}) }).catch(() => undefined)
+}
+
 export async function fetchPlugins(client: ClientLike = hubClient): Promise<PluginsListResponse | null> {
   if (client === hubClient && !getHub()) return null
   const r = await client.get<PluginsListResponse>('/api/v1/plugins')
+  for (const p of r.plugins ?? []) {
+    if (p.pluginId && p.slug) cachedPluginSlugs.set(p.pluginId, p.slug)
+  }
   return r
 }
 
 export async function enablePlugin(pluginId: string, client: ClientLike = hubClient): Promise<{ ok: true; plugin: InstalledPluginView }> {
-  return client.post(`/api/v1/plugins/${encodeURIComponent(pluginId)}/enable`)
+  const res = await client.post<{ ok: true; plugin: InstalledPluginView }>(`/api/v1/plugins/${encodeURIComponent(pluginId)}/enable`)
+  if (res.plugin?.slug) cachedPluginSlugs.set(pluginId, res.plugin.slug)
+  return res
 }
 
 export async function disablePlugin(pluginId: string, client: ClientLike = hubClient): Promise<{ ok: true; plugin: InstalledPluginView }> {
-  return client.post(`/api/v1/plugins/${encodeURIComponent(pluginId)}/disable`)
+  const res = await client.post<{ ok: true; plugin: InstalledPluginView }>(`/api/v1/plugins/${encodeURIComponent(pluginId)}/disable`)
+  if (res.plugin?.slug) cachedPluginSlugs.set(pluginId, res.plugin.slug)
+  await clearDesktopPluginWebviewStorage(pluginId, res.plugin?.slug)
+  return res
 }
 
 export async function uninstallPlugin(
   pluginId: string,
   mode: 'keep_data' | 'purge' = 'keep_data',
   client: ClientLike = hubClient,
+  opts?: { slug?: string },
 ): Promise<{ ok: true; pluginId: string; mode: 'keep_data' | 'purge'; dataState: 'kept' | 'purged' }> {
-  return client.post(`/api/v1/plugins/${encodeURIComponent(pluginId)}/uninstall`, { mode })
+  const res = await client.post<{ ok: true; pluginId: string; mode: 'keep_data' | 'purge'; dataState: 'kept' | 'purged' }>(
+    `/api/v1/plugins/${encodeURIComponent(pluginId)}/uninstall`,
+    { mode },
+  )
+  await clearDesktopPluginWebviewStorage(pluginId, opts?.slug)
+  if (mode === 'purge') cachedPluginSlugs.delete(pluginId)
+  return res
 }
 
 export async function fetchSessionInjectionSummary(

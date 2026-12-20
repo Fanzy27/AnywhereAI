@@ -27,6 +27,8 @@ import zhCalendar from '../src/i18n/zh/calendar.ts'
 import enCalendar from '../src/i18n/en/calendar.ts'
 import zhInbox from '../src/i18n/zh/inbox.ts'
 import enInbox from '../src/i18n/en/inbox.ts'
+import zhLive from '../src/i18n/zh/live.ts'
+import enLive from '../src/i18n/en/live.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const calDir = resolve(here, '../src/pages/calendar')
@@ -520,8 +522,8 @@ test('REGRESSION C1/C2/C7/C8: calendar UI source contracts, live clock usage, al
 })
 
 test('Calendar i18n completeness: every static and dynamic calendar/inbox.sync key exists in both zh and en', () => {
-  const zh: Record<string, string> = { ...zhCalendar, ...zhInbox }
-  const en: Record<string, string> = { ...enCalendar, ...enInbox }
+  const zh: Record<string, string> = { ...zhCalendar, ...zhInbox, ...zhLive }
+  const en: Record<string, string> = { ...enCalendar, ...enInbox, ...enLive }
   const files = readdirSync(calDir).filter((f) => /\.(ts|tsx)$/.test(f))
   for (const f of files) {
     const src = readFileSync(join(calDir, f), 'utf8')

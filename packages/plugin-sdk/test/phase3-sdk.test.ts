@@ -1,0 +1,104 @@
+import { describe, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { definePlugin, validatePluginManifest } from '../src/index.ts'
+import { literaturePlugin } from '../../../plugins/community-literature/index.ts'
+import { orcaGitPlugin } from '../../../plugins/community-orca-git/index.ts'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const repoRoot = resolve(here, '../../..')
+
+describe('0.2.0 Phase 3 Plugin SDK & flagship community plugins', () => {
+  test('community.literature v1.0.0 manifest matches checked-in manifest.json and enforces community tier', () => {
+    const diskManifest = JSON.parse(readFileSync(resolve(repoRoot, 'plugins/community-literature/manifest.json'), 'utf8'))
+    assert.deepEqual(diskManifest, literaturePlugin.manifest)
+    assert.equal(literaturePlugin.trustTier, 'community_local')
+    assert.equal(literaturePlugin.manifest.id, 'community.literature')
+    assert.equal(literaturePlugin.manifest.version, '1.0.0')
+    assert.equal(literaturePlugin.manifest.distribution?.builtin, false)
+    assert.equal(literaturePlugin.manifest.engines?.anywhereai, '>=0.2.0-0')
+    assert.equal(literaturePlugin.manifest.contributes.ui?.workspaceViewers?.length, 1)
+    assert.equal(literaturePlugin.manifest.contributes.ui?.workspaceViewers?.[0]?.id, 'paper-reader')
+    assert.deepEqual(literaturePlugin.manifest.contributes.ui?.workspaceViewers?.[0]?.resourceSchemes, ['paper'])
+    assert.equal(literaturePlugin.manifest.contributes.ui?.linkSchemes?.[0]?.scheme, 'paper')
+    for (const tool of literaturePlugin.manifest.contributes.tools ?? []) {
+      const wire = `mcp__aa__${literaturePlugin.manifest.slug}_${tool.name}`
+      assert.ok(wire.length <= 64, `wire tool name ${wire} exceeds 64 chars`)
+    }
+  })
+
+  test('community.orca-git v1.0.0 upgrades to sandboxed-webview Diff with replacesCoreTab: "changes" & SDUI fallback', () => {
+    const diskManifest = JSON.parse(readFileSync(resolve(repoRoot, 'plugins/community-orca-git/manifest.json'), 'utf8'))
+    assert.deepEqual(diskManifest, orcaGitPlugin.manifest)
+    assert.equal(orcaGitPlugin.trustTier, 'community_local')
+    assert.equal(orcaGitPlugin.manifest.id, 'community.orca-git')
+    assert.equal(orcaGitPlugin.manifest.version, '1.0.0')
+    assert.equal(orcaGitPlugin.manifest.distribution?.builtin, false)
+    assert.equal(orcaGitPlugin.manifest.engines?.anywhereai, '>=0.2.0-0')
+    assert.equal(orcaGitPlugin.manifest.runtime.web?.tier, 'sandboxed-webview')
+    const tab = orcaGitPlugin.manifest.contributes.ui?.inspectorTabs?.find((t) => t.id === 'worktree-pr')
+    assert.ok(tab)
+    assert.equal(tab.replacesCoreTab, 'changes')
+    assert.equal(tab.view?.tier, 'sandboxed-webview')
+    assert.equal(tab.view?.entry, 'worktree-diff.html')
+    assert.ok(tab.view?.mobileFallback, 'must preserve closed 16-primitive sdui/1 mobileFallback')
+    assert.equal(orcaGitPlugin.manifest.contributes.ui?.linkSchemes?.[0]?.scheme, 'worktree')
+  })
+
+  test('SDK validatePluginManifest rejects dangerous linkSchemes and webview path traversal', () => {
+    assert.throws(() => {
+      definePlugin({
+        trustTier: 'community_local',
+        manifest: {
+          id: 'community.bad-scheme',
+          slug: 'badsc',
+          version: '1.0.0',
+          pluginApiVersion: '0.3-rc',
+          displayName: 'Bad',
+          description: 'Bad',
+          author: { name: 'Attacker' },
+          license: 'MIT',
+          icon: 'x',
+          engines: { anywhereai: '>=0.2.0-0' },
+          runtime: { core: { kind: 'none' } },
+          permissions: [],
+          contributes: {
+            ui: {
+              linkSchemes: [{ scheme: 'javascript', icon: 'x', onClick: { kind: 'open_viewer', viewerId: 'v1' } }],
+            },
+          },
+        },
+      })
+    })
+
+    assert.throws(() => {
+      validatePluginManifest({
+        id: 'community.bad-webview',
+        slug: 'badwv',
+        version: '1.0.0',
+        pluginApiVersion: '0.3-rc',
+        displayName: 'Bad',
+        description: 'Bad',
+        author: { name: 'Attacker' },
+        license: 'MIT',
+        icon: 'x',
+        engines: { anywhereai: '>=0.2.0-0' },
+        runtime: { core: { kind: 'none' } },
+        permissions: [],
+        contributes: {
+          ui: {
+            workspaceViewers: [{
+              id: 'v1',
+              title: 'V1',
+              icon: 'x',
+              resourceSchemes: ['paper'],
+              view: { tier: 'sandboxed-webview', entry: '../../etc/passwd' },
+            }],
+          },
+        },
+      })
+    })
+  })
+})

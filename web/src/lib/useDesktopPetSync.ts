@@ -19,6 +19,7 @@ import { compressImageIfNeeded, uploadAttachment } from './api/attachments'
 import { useLiveInbox } from './api/inbox'
 import { newAnswerKey, submitAnswer, type AnswerPayload } from './api/answers'
 import { useServerReminders } from './reminders'
+import { usePluginEnabled } from '../kernel/uiRegistry'
 import {
   buildDesktopPetSnapshot,
   electronPet,
@@ -76,7 +77,8 @@ export function useDesktopPetSync(): void {
   const demo = useDemoMode()
   const store = useStore()
   const liveInbox = useLiveInbox()
-  const serverReminders = useServerReminders()
+  const dailyEnabled = usePluginEnabled('anywhere.daily')
+  const serverReminders = useServerReminders(dailyEnabled)
   const prefs = usePrefs()
 
   const [minuteTick, setMinuteTick] = useState(0)

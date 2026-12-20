@@ -43,6 +43,7 @@ export async function buildAutonomySummary(
 ): Promise<AutonomySummary> {
   const cutoff = now - windowDays * 86_400_000
   const sourcesPluginEnabled = hub.plugins.isActiveOrUnbootstrapped('anywhere.sources')
+  const inboxPluginEnabled = hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
 
   const candStats = sourcesPluginEnabled
     ? (await db.query<{ approved: number; rejected: number }>(
@@ -55,23 +56,27 @@ export async function buildAutonomySummary(
       )).rows[0]
     : { approved: 0, rejected: 0 }
 
-  const propStats = (await db.query<{ approved: number; rejected: number }>(
-    `SELECT
-       count(*) FILTER (WHERE status IN ('approved','dispatched','running','awaiting_acceptance','done','failed'))::int AS approved,
-       count(*) FILTER (WHERE status = 'rejected')::int AS rejected
-     FROM proposals
-     WHERE updated_at >= $1 AND status IN ('approved','dispatched','running','awaiting_acceptance','done','failed','rejected')`,
-    [cutoff],
-  )).rows[0]
+  const propStats = inboxPluginEnabled
+    ? (await db.query<{ approved: number; rejected: number }>(
+        `SELECT
+           count(*) FILTER (WHERE status IN ('approved','dispatched','running','awaiting_acceptance','done','failed'))::int AS approved,
+           count(*) FILTER (WHERE status = 'rejected')::int AS rejected
+         FROM proposals
+         WHERE updated_at >= $1 AND status IN ('approved','dispatched','running','awaiting_acceptance','done','failed','rejected')`,
+        [cutoff],
+      )).rows[0]
+    : { approved: 0, rejected: 0 }
 
-  const accStats = (await db.query<{ accepted: number; rejected: number }>(
-    `SELECT
-       count(*) FILTER (WHERE status = 'accepted' AND decided_by = 'user')::int AS accepted,
-       count(*) FILTER (WHERE status = 'rejected' AND decided_by = 'user')::int AS rejected
-     FROM acceptances
-     WHERE COALESCE(decided_at, 0) >= $1 AND status IN ('accepted','rejected')`,
-    [cutoff],
-  )).rows[0]
+  const accStats = inboxPluginEnabled
+    ? (await db.query<{ accepted: number; rejected: number }>(
+        `SELECT
+           count(*) FILTER (WHERE status = 'accepted' AND decided_by = 'user')::int AS accepted,
+           count(*) FILTER (WHERE status = 'rejected' AND decided_by = 'user')::int AS rejected
+         FROM acceptances
+         WHERE COALESCE(decided_at, 0) >= $1 AND status IN ('accepted','rejected')`,
+        [cutoff],
+      )).rows[0]
+    : { accepted: 0, rejected: 0 }
 
   const autoStats = sourcesPluginEnabled
     ? (await db.query<{ auto_applied: number; auto_undone: number }>(

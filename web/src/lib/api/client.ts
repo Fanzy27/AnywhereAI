@@ -69,6 +69,7 @@ export interface ClientOptions {
 }
 export interface ReqOptions {
   query?: Record<string, string | number | boolean | undefined>
+  headers?: Record<string, string>
   body?: unknown
   signal?: AbortSignal
   retries?: number
@@ -157,7 +158,16 @@ export class HubClient {
       let timedOut = false
       const timer = setTimeout(() => { timedOut = true; ctl.abort() }, o.timeoutMs ?? this.o.timeoutMs)
       try {
-        const headers: Record<string, string> = { accept: 'application/json' }
+        const headers: Record<string, string> = {}
+        if (o.headers) {
+          for (const [hk, hv] of Object.entries(o.headers)) {
+            const lower = hk.toLowerCase()
+            if (lower === 'authorization' || lower === 'host' || lower === 'cookie') continue
+            if (/[\r\n\x00]/.test(hk) || /[\r\n\x00]/.test(hv)) continue
+            headers[hk] = hv
+          }
+        }
+        headers.accept = 'application/json'
         if (o.auth !== false) headers.authorization = `Bearer ${token}`
         if (o.body !== undefined) headers['content-type'] = 'application/json'
         const res = await f(this.urlOf(path, effectiveQuery), { method, headers, body: o.body === undefined ? undefined : JSON.stringify(o.body), signal: ctl.signal, cache: 'no-store' })

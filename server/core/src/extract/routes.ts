@@ -96,6 +96,15 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
       })
     }
   }
+  const inboxClient = async (req: FastifyRequest, write = false): Promise<void> => {
+    await client(req, write)
+    if (!hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')) {
+      throw new ProtocolError('E_PLUGIN_DISABLED', 'Plugin "anywhere.inbox" is disabled or uninstalled', {
+        pluginId: 'anywhere.inbox',
+        feature_disabled: true,
+      })
+    }
+  }
   const parse = <T extends z.ZodType>(schema: T, v: unknown): z.output<T> => {
     const r = schema.safeParse(v)
     if (!r.success) throw new ProtocolError('E_VALIDATION', 'invalid input', { issues: issuesOf(r.error) as unknown as JsonValue })
@@ -353,13 +362,13 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
 
   // ── proposals (gate 1) ──────────────────────────────────────────────────────────────────────────────────
   app.get('/api/v1/proposals', async (req) => {
-    await client(req)
+    await inboxClient(req)
     const q = parse(ProposalQ, req.query)
     return { proposals: await listProposals(hub.db, { limit: q.limit, ...(q.status !== undefined ? { status: q.status } : {}) }) }
   })
 
   app.get('/api/v1/proposals/:id', async (req) => {
-    await client(req)
+    await inboxClient(req)
     const id = parse(z.object({ id: Id }), req.params).id
     const row = await getProposalRow(hub.db, id)
     if (row === undefined) throw new ProtocolError('E_NOT_FOUND', 'proposal not found')
@@ -368,7 +377,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   })
 
   app.post('/api/v1/proposals/:id/decide', async (req) => {
-    await client(req, true)
+    await inboxClient(req, true)
     const id = parse(z.object({ id: Id }), req.params).id
     const body = parse(DecideProposalBody, req.body)
     const r = await decideProposal({ db: hub.db, hub, tasks: d.tasks, ...(log ? { log } : {}), ...(d.events !== undefined ? { events: d.events } : {}) }, id, body)
@@ -382,7 +391,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
 
   // ── delivery & Super Agent acceptances ─────────────────────────────────────────────────────────────────
   app.get('/api/v1/acceptances', async (req) => {
-    await client(req)
+    await inboxClient(req)
     await sweepStale()
     const q = parse(z.object({
       status: z.string().max(40).optional(),
@@ -399,7 +408,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   })
 
   app.get('/api/v1/acceptances/:id', async (req) => {
-    await client(req)
+    await inboxClient(req)
     await sweepStale()
     const id = parse(z.object({ id: Id }), req.params).id
     const acceptance = await getAcceptanceView(hub.db, id)
@@ -408,7 +417,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   })
 
   app.post('/api/v1/acceptances/:id/read', async (req) => {
-    await client(req, true)
+    await inboxClient(req, true)
     const id = parse(z.object({ id: Id }), req.params).id
     const ok = await markAcceptanceRead(hub.db, id, nowFn())
     await hub.notifications?.markReadByRef(`#/inbox/${id}`)
@@ -416,7 +425,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   })
 
   app.post('/api/v1/acceptances/:id/reopen', async (req) => {
-    await client(req, true)
+    await inboxClient(req, true)
     const id = parse(z.object({ id: Id }), req.params).id
     const body = parse(z.object({ note: z.string().max(2000).optional() }).default({}), req.body ?? {})
     const acceptance = await reopenAcceptance(hub.db, id, { ...(body.note !== undefined ? { note: body.note } : {}), now: nowFn() })
@@ -424,7 +433,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   })
 
   app.post('/api/v1/acceptances/:id/retry', async (req) => {
-    await client(req, true)
+    await inboxClient(req, true)
     const id = parse(z.object({ id: Id }), req.params).id
     const body = parse(z.object({ note: z.string().max(2000).optional() }).default({}), req.body ?? {})
     return retryAcceptanceRework(
@@ -443,7 +452,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   })
 
   app.post('/api/v1/acceptances/:id/sync-doc', async (req) => {
-    await client(req, true)
+    await inboxClient(req, true)
     const id = parse(z.object({ id: Id }), req.params).id
     const body = parse(
       z.object({
@@ -476,7 +485,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   })
 
   app.post('/api/v1/acceptances/:id/decide', async (req) => {
-    await client(req, true)
+    await inboxClient(req, true)
     const id = parse(z.object({ id: Id }), req.params).id
     const body = parse(DecideAcceptanceBody, req.body)
     const r = await decideAcceptance(
@@ -590,16 +599,20 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     await client(req)
     const now = nowFn()
     const sourcesActive = hub.plugins.isActiveOrUnbootstrapped('anywhere.sources')
+    const inboxActive = hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
+    const dailyActive = hub.plugins.isActiveOrUnbootstrapped('anywhere.daily')
     const candidates = sourcesActive
       ? [...(await listCandidates(hub.db, { status: 'pending', limit: 100 })), ...(await listCandidates(hub.db, { status: 'needs_review', limit: 50 }))]
       : []
-    const proposals = await listProposals(hub.db, { status: 'pending', limit: 50 })
-    await sweepAcceptances({ db: hub.db, hub, tasks: d.tasks, ...(log ? { log } : {}), ...(d.events !== undefined ? { events: d.events } : {}) }, now)
-    await sweepStale()
-    const acceptances = await listAcceptances(hub.db, { status: 'pending', includeDrafting: false, limit: 50 })
-    const draftingAcceptances = await listDraftingAcceptances(hub.db, 20)
+    const proposals = inboxActive ? await listProposals(hub.db, { status: 'pending', limit: 50 }) : []
+    if (inboxActive) {
+      await sweepAcceptances({ db: hub.db, hub, tasks: d.tasks, ...(log ? { log } : {}), ...(d.events !== undefined ? { events: d.events } : {}) }, now)
+      await sweepStale()
+    }
+    const acceptances = inboxActive ? await listAcceptances(hub.db, { status: 'pending', includeDrafting: false, limit: 50 }) : []
+    const draftingAcceptances = inboxActive ? await listDraftingAcceptances(hub.db, 20) : []
     const confirmations = await listSessionConfirmations(hub.db, { status: 'pending', limit: 50 })
-    const calendarConflicts = hub.calendarSync ? await hub.calendarSync.listConflicts({ status: 'pending', limit: 50 }) : []
+    const calendarConflicts = (dailyActive && hub.calendarSync) ? await hub.calendarSync.listConflicts({ status: 'pending', limit: 50 }) : []
     const [inProgressTasks, waitingLeaseRows] = await Promise.all([
       d.tasks.list({ open: true, limit: 50 }).catch(() => []),
       hub.db.query<{ id: string; session_id: string; project_id: string | null; task_id: string | null; title: string; created_at: number }>(
@@ -618,6 +631,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
       }))).catch(() => []),
     ])
     return {
+      ...(!inboxActive ? { feature_disabled: true, inbox_disabled: true } : {}),
       candidates,
       proposals,
       acceptances,
@@ -632,10 +646,11 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   // ── completed archive for the inbox page (acceptances + agent-initiated approvals only) ───────────────
   app.get('/api/v1/inbox/completed', async (req) => {
     await client(req)
+    const inboxActive = hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
     const q = parse(z.object({ limit: z.coerce.number().int().min(1).max(100).default(50) }), req.query ?? {})
     const [acceptances, proposals, confirmations] = await Promise.all([
-      listCompletedAcceptances(hub.db, q.limit),
-      listCompletedProposals(hub.db, q.limit),
+      inboxActive ? listCompletedAcceptances(hub.db, q.limit) : Promise.resolve([]),
+      inboxActive ? listCompletedProposals(hub.db, q.limit) : Promise.resolve([]),
       listCompletedSessionConfirmations(hub.db, q.limit),
     ])
     type CompletedEntry =
@@ -667,6 +682,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     ]
     merged.sort((a, b) => (b.decidedAt - a.decidedAt) || (b.createdAt - a.createdAt) || b.id.localeCompare(a.id))
     return {
+      ...(!inboxActive ? { feature_disabled: true, inbox_disabled: true } : {}),
       items: merged.slice(0, q.limit).map(({ createdAt: _createdAt, ...rest }) => rest),
     }
   })

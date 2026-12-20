@@ -13,7 +13,7 @@
  */
 import { posix as posixPath } from 'node:path'
 import { z } from 'zod'
-import { ProtocolError, type DeviceVerbParams, type DeviceVerbResult } from '@anywhereai/protocol'
+import { ProtocolError, validatePluginContentParts, type DeviceVerbParams, type DeviceVerbResult } from '@anywhereai/protocol'
 import { evaluateSafeScopedSinkPolicy, freezeVerifiedContext, sanitizeCapabilityPayload } from './capability-registry.ts'
 import type { PluginManager } from './manager.ts'
 import {
@@ -165,6 +165,14 @@ export interface PluginMcpGatewayDeps {
     params: DeviceVerbParams,
     opts: { pluginId: string; projectId?: string | null | undefined },
   ) => Promise<DeviceVerbResult>
+  /** Validate an `attachment_ref` part against session ownership, privacy, and stored MIME type. */
+  validateAttachmentRef?: (opts: {
+    attachmentId: string
+    declaredMimeType: string
+    pluginId: string
+    sessionId: string
+    sessionPrivacy: 'normal' | 'private' | 'sensitive'
+  }) => Promise<{ ok: true } | { ok: false; reason: string }>
   checkBotToolAccess?: BotTemplateToolAccessChecker | undefined
   onAudit?: (entry: GatewayCallAuditEntry) => void
   now?: () => number
@@ -218,6 +226,32 @@ function toMcpToolResult(
           type: 'text',
           text: JSON.stringify({ type: 'attachment_ref', attachmentId: part.attachmentId, mimeType: part.mimeType, ...(part.caption ? { caption: part.caption } : {}) }),
         })
+      } else if (part.type === 'citation') {
+        content.push({
+          type: 'text',
+          text: JSON.stringify({
+            type: 'citation',
+            scheme: part.scheme,
+            resourceId: part.resourceId,
+            label: part.label,
+            ...(part.quote ? { quote: part.quote } : {}),
+            ...(part.locator ? { locator: part.locator } : {}),
+          }),
+        })
+      } else if (part.type === 'file_ref') {
+        content.push({
+          type: 'text',
+          text: JSON.stringify({
+            type: 'file_ref',
+            ...(part.path ? { path: part.path } : {}),
+            ...(part.blobId ? { blobId: part.blobId } : {}),
+            ...(part.pluginId ? { pluginId: part.pluginId } : {}),
+            ...(part.mimeType ? { mimeType: part.mimeType } : {}),
+            ...(part.label ? { label: part.label } : {}),
+            ...(part.lineStart !== undefined ? { lineStart: part.lineStart } : {}),
+            ...(part.lineEnd !== undefined ? { lineEnd: part.lineEnd } : {}),
+          }),
+        })
       }
     }
   }
@@ -237,6 +271,7 @@ export class PluginMcpGateway {
   private readonly resolveSessionMeta: PluginMcpGatewayDeps['resolveSessionMeta']
   private readonly resolveSessionBoundScope: PluginMcpGatewayDeps['resolveSessionBoundScope']
   private readonly callDeviceVerb: PluginMcpGatewayDeps['callDeviceVerb']
+  private readonly validateAttachmentRef: PluginMcpGatewayDeps['validateAttachmentRef']
   private readonly checkBotToolAccess: BotTemplateToolAccessChecker | undefined
   private readonly onAudit: PluginMcpGatewayDeps['onAudit']
   private readonly now: () => number
@@ -247,6 +282,7 @@ export class PluginMcpGateway {
     this.resolveSessionMeta = deps.resolveSessionMeta
     this.resolveSessionBoundScope = deps.resolveSessionBoundScope
     this.callDeviceVerb = deps.callDeviceVerb
+    this.validateAttachmentRef = deps.validateAttachmentRef
     this.checkBotToolAccess = deps.checkBotToolAccess
     this.onAudit = deps.onAudit
     this.now = deps.now ?? Date.now
@@ -348,15 +384,16 @@ export class PluginMcpGateway {
 
       // 3. Privacy hard gate (re-checked at call time in case session privacy changed mid-session).
       if (ctx.sessionPrivacy === 'sensitive' && pluginRec?.trustTier !== 'official') {
-        status = 'E_FORBIDDEN'
+        status = 'E_FORBIDDEN_SENSITIVE_PRIVACY'
         return toMcpToolResult(
           {
             ok: false,
             code: 'E_FORBIDDEN',
+            reason: 'sensitive_session_privacy_gate',
             retryable: false,
             pluginId: entry.pluginId,
             tool: entry.gatewayToolName,
-            message: 'Third-party plugin tools are blocked in sensitive sessions.',
+            message: 'Third-party plugin tools and multimodal outputs are blocked in sensitive sessions.',
           },
           { isError: true },
         )
@@ -607,12 +644,104 @@ export class PluginMcpGateway {
       }
 
       const { contentParts, ...rest } = out as { contentParts?: PluginContentPart[]; [k: string]: unknown }
+      let validatedParts: PluginContentPart[] | undefined
+      if (contentParts !== undefined) {
+        const partCheck = validatePluginContentParts(contentParts)
+        if (!partCheck.ok) {
+          status = 'E_VALIDATION'
+          return toMcpToolResult(
+            {
+              ok: false,
+              code: 'E_VALIDATION',
+              retryable: false,
+              pluginId: entry.pluginId,
+              tool: entry.gatewayToolName,
+              issues: partCheck.issues,
+              message: `Plugin tool returned invalid contentParts: ${partCheck.issues.join('; ')}`,
+            },
+            { isError: true },
+          )
+        }
+        validatedParts = partCheck.value
+        for (const part of validatedParts) {
+          if (part.type === 'attachment_ref') {
+            if (!this.validateAttachmentRef) {
+              status = 'E_FORBIDDEN'
+              return toMcpToolResult(
+                {
+                  ok: false,
+                  code: 'E_FORBIDDEN',
+                  retryable: false,
+                  pluginId: entry.pluginId,
+                  tool: entry.gatewayToolName,
+                  message: 'attachment_ref validation is unavailable in this gateway configuration',
+                },
+                { isError: true },
+              )
+            }
+            const attCheck = await this.validateAttachmentRef({
+              attachmentId: part.attachmentId,
+              declaredMimeType: part.mimeType,
+              pluginId: entry.pluginId,
+              sessionId: ctx.sessionId,
+              sessionPrivacy: ctx.sessionPrivacy,
+            })
+            if (!attCheck.ok) {
+              status = 'E_FORBIDDEN'
+              return toMcpToolResult(
+                {
+                  ok: false,
+                  code: 'E_FORBIDDEN',
+                  retryable: false,
+                  pluginId: entry.pluginId,
+                  tool: entry.gatewayToolName,
+                  message: `Blocked unauthorized attachment_ref "${part.attachmentId}": ${attCheck.reason}`,
+                },
+                { isError: true },
+              )
+            }
+          } else if (part.type === 'file_ref') {
+            if (part.pluginId && part.pluginId !== entry.pluginId) {
+              status = 'E_FORBIDDEN'
+              return toMcpToolResult(
+                {
+                  ok: false,
+                  code: 'E_FORBIDDEN',
+                  retryable: false,
+                  pluginId: entry.pluginId,
+                  tool: entry.gatewayToolName,
+                  message: `file_ref pluginId "${part.pluginId}" does not match owning plugin "${entry.pluginId}"`,
+                },
+                { isError: true },
+              )
+            }
+            if (part.blobId && !part.pluginId) {
+              part.pluginId = entry.pluginId
+            }
+          }
+        }
+      }
       const payload: Record<string, unknown> = { ok: true, ...rest }
+      if (validatedParts && validatedParts.length > 0) {
+        // Avoid doubling inline base64 image payloads in both `content` and `structuredContent`.
+        payload['contentParts'] = validatedParts.map((part) =>
+          part.type === 'image'
+            ? {
+                type: 'image',
+                mimeType: part.mimeType,
+                ...(part.alt ? { alt: part.alt } : {}),
+                ...(part.width !== undefined ? { width: part.width } : {}),
+                ...(part.height !== undefined ? { height: part.height } : {}),
+                inlineOmitted: true,
+              }
+            : part,
+        )
+      }
       if (payload['ok'] === false) status = String(payload['code'] ?? 'E_VALIDATION')
       return toMcpToolResult(payload, {
         isError: payload['ok'] === false,
         maxBytes: entry.maxResultBytes ?? DEFAULT_PLUGIN_TOOL_MAX_RESULT_BYTES,
-        ...(Array.isArray(contentParts) ? { contentParts } : {}),
+        ...(validatedParts ? { contentParts: validatedParts } : {}),
       })
     } catch (err) {
       status = err instanceof ProtocolError ? err.code : 'E_INTERNAL'
@@ -645,7 +774,13 @@ export class PluginMcpGateway {
         ...(taintReason ? { taintReason } : {}),
       }
       // Persist real underlying tool name (never just `aa_plugin_tools`) to `session_injection_audits`.
-      if (ctx.sessionPrivacy !== 'sensitive' || pluginRec?.trustTier === 'official') {
+      // For `sensitive` sessions, never record non-official plaintext/invocation traces unless it is a
+      // metadata-only privacy block denial (`E_FORBIDDEN_SENSITIVE_PRIVACY`).
+      if (
+        ctx.sessionPrivacy !== 'sensitive'
+        || pluginRec?.trustTier === 'official'
+        || status === 'E_FORBIDDEN_SENSITIVE_PRIVACY'
+      ) {
         await this.epochs.recordToolCallAudit(auditEntry).catch(() => undefined)
       }
       this.onAudit?.(auditEntry)

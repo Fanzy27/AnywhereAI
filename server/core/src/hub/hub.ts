@@ -548,6 +548,8 @@ export class Hub {
   botInjection: import('../bots/injection.ts').BotInjectionService | undefined
   /** External Bot integration service (Routine Webhook wakeup + Unified Remote MCP callback). */
   externalBots: import('../bots/external.ts').ExternalBotService | undefined
+  /** SQL Single-SSOT Daily Service (`anywhere.daily` todos, events, aliases, OAuth tokens). */
+  daily: import('../daily/service.ts').DailyService | undefined
   /** Per-session incremental injection hash cache for non-DSH executors (local CLI/ACP). */
   private readonly hubInjectionState = new Map<string, { contractHash?: string | undefined; sectionHashes: Record<string, string> }>()
   /** Tracks consecutive non-MCP native tool invocations per Bot session so `delegate_only` stewards receive an automatic next-turn corrective nudge on drift. */
@@ -745,6 +747,40 @@ export class Hub {
       },
       callDeviceVerb: (deviceId, params, opts) =>
         this.workspaces.callDeviceVerb(deviceId, params as never, opts),
+      validateAttachmentRef: async ({ attachmentId, declaredMimeType, pluginId, sessionId, sessionPrivacy }) => {
+        if (sessionPrivacy === 'sensitive' && this.plugins.getPlugin(pluginId)?.trustTier !== 'official') {
+          return { ok: false, reason: 'non-official attachment_ref blocked in sensitive session' }
+        }
+        const row = (await this.db.query<{
+          id: string
+          media_type: string
+          session_id: string | null
+          created_by: string | null
+          session_privacy: string | null
+        }>(
+          `SELECT a.id, a.media_type, a.session_id, a.created_by, s.privacy AS session_privacy
+             FROM attachments a
+             LEFT JOIN sessions s ON s.id = a.session_id
+            WHERE a.id = $1
+            LIMIT 1`,
+          [attachmentId],
+        )).rows[0]
+        if (!row) return { ok: false, reason: 'attachment not found' }
+        if (row.session_privacy === 'sensitive') {
+          return { ok: false, reason: 'attachment belongs to a sensitive session' }
+        }
+        const sameSession = row.session_id === sessionId
+        const ownedByPlugin = row.created_by === `plugin:${pluginId}`
+        if (!sameSession && !ownedByPlugin) {
+          return { ok: false, reason: 'attachment belongs to another session or actor' }
+        }
+        const actualMime = row.media_type.split(';')[0]!.trim().toLowerCase()
+        const expectedMime = declaredMimeType.split(';')[0]!.trim().toLowerCase()
+        if (actualMime !== expectedMime) {
+          return { ok: false, reason: `mimeType mismatch (declared "${expectedMime}", actual "${actualMime}")` }
+        }
+        return { ok: true }
+      },
       onAudit: (entry) => {
         this.log.debug({ ...entry }, 'plugin mcp gateway call')
       },
@@ -2459,6 +2495,16 @@ export class Hub {
       if (!existingAlloc) {
         throw new ProtocolError('E_NOT_FOUND', `workspace allocation "${input.allocationId}" not found`, { allocationId: input.allocationId })
       }
+      if ((input.privacy ?? 'normal') === 'sensitive' && existingAlloc.pluginId && existingAlloc.pluginId !== 'kernel') {
+        const allocPlugin = this.plugins.getPlugin(existingAlloc.pluginId)
+        if (allocPlugin?.trustTier !== 'official') {
+          throw new ProtocolError('E_FORBIDDEN', `non-official plugin workspace allocation "${input.allocationId}" is blocked in sensitive sessions`, {
+            allocationId: input.allocationId,
+            pluginId: existingAlloc.pluginId,
+            reason: 'sensitive_session_privacy_gate',
+          })
+        }
+      }
       if (existingAlloc.status !== 'ready') {
         throw new ProtocolError('E_CONFLICT', `workspace allocation "${input.allocationId}" is not ready (status=${existingAlloc.status})`, { allocationId: input.allocationId, status: existingAlloc.status })
       }
@@ -2490,6 +2536,12 @@ export class Hub {
         const optRec = this.plugins.getPlugin(optPluginId)
         if (!optRec || !this.plugins.isEnabled(optPluginId)) {
           throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${optPluginId}" is disabled or not installed`, { pluginId: optPluginId })
+        }
+        if ((input.privacy ?? 'normal') === 'sensitive' && optRec.trustTier !== 'official') {
+          throw new ProtocolError('E_FORBIDDEN', `non-official pluginOptions ("${optPluginId}") are blocked in sensitive sessions`, {
+            pluginId: optPluginId,
+            reason: 'sensitive_session_privacy_gate',
+          })
         }
         if (!(optRec.manifest.contributes?.ui?.draftSessionOptions?.length)) {
           throw new ProtocolError('E_FORBIDDEN', `plugin "${optPluginId}" does not contribute draftSessionOptions`, { pluginId: optPluginId })
@@ -8607,14 +8659,16 @@ export class Hub {
    */
   async answerRequest(sessionId: string, input: AnswerInput): Promise<{ accepted: boolean; reply?: AnswerReply }> {
     const s = await this.store.require(sessionId)
-    if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
+    const pendingDetail = await this.store.pendingRequestDetail(sessionId, input.requestId)
+    const isKernelAskUser = pendingDetail?.['type'] === 'kernel.ask_user'
+    if (!isKernelAskUser && !s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
 
     // API convenience: a single-choice question may be answered with only `optionId` (the Web UI uses the answers
     // map, but external scripts tend to send optionId). DSH/Claude native answers need `{questionId: label}`, so
     // normalize here from the durable app_request payload. Approvals keep optionId unchanged.
     let answers = input.answers
     if (!answers && input.optionId) {
-      const detail = await this.store.pendingRequestDetail(sessionId, input.requestId)
+      const detail = pendingDetail
       const questions = Array.isArray(detail?.['questions']) ? detail['questions'] as Array<Record<string, unknown>> : []
       const kind = typeof detail?.['requestKind'] === 'string' ? detail['requestKind'] : undefined
       if (kind === 'question') {
@@ -8622,6 +8676,31 @@ export class Hub {
         const opts = Array.isArray(questions[0]?.['options']) ? questions[0]['options'] as Array<Record<string, unknown>> : []
         if (!opts.some((o) => o['id'] === input.optionId || o['label'] === input.optionId)) throw new ProtocolError('E_VALIDATION', 'optionId is not one of the question options')
         answers = { [String(questions[0]['id'])]: input.optionId }
+      }
+    }
+
+    // Enforce non-empty answer payload & option validation for kernel.ask_user
+    if (
+      !input.decision
+      && !input.optionId
+      && (!answers || Object.keys(answers).length === 0)
+      && !(input.message && input.message.trim())
+    ) {
+      throw new ProtocolError('E_VALIDATION', 'answer payload must include decision, optionId, answers, or message')
+    }
+    if (isKernelAskUser && answers) {
+      const questions = Array.isArray(pendingDetail?.['questions']) ? pendingDetail['questions'] as Array<Record<string, unknown>> : []
+      for (const q of questions) {
+        const qid = typeof q['id'] === 'string' ? q['id'] : ''
+        if (!qid || !(qid in answers)) continue
+        const ansVal = String(answers[qid] ?? '').trim()
+        if (!ansVal) throw new ProtocolError('E_VALIDATION', `answer for "${qid}" must not be empty`)
+        if (q['allowFreeText'] === false) {
+          const opts = Array.isArray(q['options']) ? q['options'] as Array<Record<string, unknown>> : []
+          if (opts.length > 0 && !opts.some((o) => o['id'] === ansVal || o['label'] === ansVal)) {
+            throw new ProtocolError('E_VALIDATION', `answer "${ansVal}" is not an allowed option for question "${qid}"`)
+          }
+        }
       }
     }
 
@@ -8655,7 +8734,9 @@ export class Hub {
       }
     }
     if (!s.pending_requests.includes(input.requestId)) throw new ProtocolError('E_CONFLICT', `requestId ${input.requestId} is not a pending app_request for this session (unknown or already resolved)`)
-    await this.ensureDeviceOnline(s.device_id)
+    if (!isKernelAskUser) {
+      await this.ensureDeviceOnline(s.device_id!)
+    }
 
     // ledger: insert-or-reclaim-failed (idempotencyKey)
     if (input.idempotencyKey) {
@@ -8679,8 +8760,59 @@ export class Hub {
       }
     }
 
+    if (isKernelAskUser) {
+      try {
+        await this.store.append(
+          null,
+          sessionId,
+          [{
+            sessionId,
+            agentPath: [],
+            kind: 'app_resolved',
+            requestId: input.requestId,
+            by: input.by,
+            ...(input.decision ? { decision: input.decision } : {}),
+            ...(input.optionId ? { optionId: input.optionId } : {}),
+            ...(answers ? { answers } : {}),
+            ...(input.message ? { message: input.message } : {}),
+            receivedAt: Date.now(),
+          }],
+          undefined,
+          { requirePendingRequestId: input.requestId },
+        )
+        inboxBus.emit()
+        const result: { accepted: boolean; reply?: AnswerReply } = { accepted: true, ...(input.message ? { reply: 'native' as const } : {}) }
+        if (input.idempotencyKey) {
+          await this.db.query(
+            `UPDATE answer_ledger SET status='acked', result=$3, updated_at=$4 WHERE session_id=$1 AND idempotency_key=$2`,
+            [sessionId, input.idempotencyKey, JSON.stringify(result), Date.now()],
+          )
+        }
+        this.analytics?.recordSessionAnswer({
+          sessionId,
+          requestId: input.requestId,
+          by: input.by,
+          decision: input.decision,
+          optionId: input.optionId,
+          answers,
+          message: input.message,
+          replyDelivery: result.reply,
+          at: Date.now(),
+        })
+        return result
+      } catch (e) {
+        if (input.idempotencyKey) {
+          await this.db.query(
+            `UPDATE answer_ledger SET status='failed', updated_at=$3 WHERE session_id=$1 AND idempotency_key=$2`,
+            [sessionId, input.idempotencyKey, Date.now()],
+          )
+        }
+        throw e
+      }
+    }
+
     try {
-      const res = await this.callDevice(s.device_id, 'node.session.answer', params)
+      const res = await this.callDevice(s.device_id!, 'node.session.answer', params)
       if (!res.accepted) throw new ProtocolError('E_CONFLICT','the request is no longer pending on the device')
       // The reply did not travel with the decision (engine has no reason field, or an older device): send it as the next
       // user message of the session. Idempotent per answer key; a failed follow-up never undoes the decision.

@@ -4,6 +4,8 @@
  *
  * Strictly domain-agnostic microkernel routes (0.2.0 Phase 1).
  */
+import { existsSync, realpathSync, statSync, createReadStream } from 'node:fs'
+import { extname, isAbsolute, relative, resolve, sep } from 'node:path'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { z } from 'zod'
 import { Id, ProtocolError, isSafeSduiApiPath, issuesOf, type JsonValue } from '@anywhereai/protocol'
@@ -83,6 +85,172 @@ export interface PluginRouteDeps {
 function bearerOf(req: FastifyRequest): string | undefined {
   const h = req.headers.authorization
   return typeof h === 'string' && h.toLowerCase().startsWith('bearer ') ? h.slice(7).trim() : undefined
+}
+
+const PLUGIN_WEB_MIME_MAP: Readonly<Record<string, string>> = {
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.woff2': 'font/woff2',
+  '.wasm': 'application/wasm',
+}
+
+const SAFE_INLINE_BLOB_MIMES: ReadonlySet<string> = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+  'text/plain',
+  'application/json',
+  'audio/mpeg',
+  'audio/ogg',
+  'audio/wav',
+  'video/mp4',
+  'video/webm',
+])
+
+function parseSingleByteRange(rawRange: string, totalBytes: number): { kind: 'ok'; start: number; end: number } | { kind: 'invalid' } {
+  const clean = rawRange.trim()
+  if (!/^bytes=/i.test(clean)) return { kind: 'invalid' }
+  const spec = clean.slice('bytes='.length).trim()
+  // Reject multi-range specs or empty spec
+  if (!spec || spec.includes(',')) return { kind: 'invalid' }
+  if (totalBytes <= 0) return { kind: 'invalid' }
+
+  // Suffix range: bytes=-N
+  const suffixMatch = /^-(\d+)$/.exec(spec)
+  if (suffixMatch) {
+    const suffixLen = Number(suffixMatch[1])
+    if (!Number.isSafeInteger(suffixLen) || suffixLen <= 0) return { kind: 'invalid' }
+    const start = Math.max(0, totalBytes - suffixLen)
+    return { kind: 'ok', start, end: totalBytes - 1 }
+  }
+
+  // Standard or open-ended range: bytes=start-end or bytes=start-
+  const stdMatch = /^(\d+)-(\d*)$/.exec(spec)
+  if (!stdMatch) return { kind: 'invalid' }
+  const start = Number(stdMatch[1])
+  if (!Number.isSafeInteger(start) || start < 0 || start >= totalBytes) return { kind: 'invalid' }
+  const end = stdMatch[2] ? Math.min(totalBytes - 1, Number(stdMatch[2])) : totalBytes - 1
+  if (!Number.isSafeInteger(end) || end < start) return { kind: 'invalid' }
+  return { kind: 'ok', start, end }
+}
+
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
+
+function extractAllSessionIdsFromPluginRequest(req: FastifyRequest, subPath?: string): {
+  sessionIds: string[]
+  primarySessionId?: string
+} {
+  const found: string[] = []
+  const pushValid = (raw: string, source: string): void => {
+    const trimmed = raw.trim()
+    if (!trimmed) return
+    if (trimmed.includes(',') || !SAFE_SESSION_ID_RE.test(trimmed)) {
+      throw new ProtocolError('E_VALIDATION', `invalid sessionId in ${source}`)
+    }
+    found.push(trimmed)
+  }
+
+  if (subPath) {
+    const re = /(?:^|\/)sessions\/([^/]+)(?:\/|$)/g
+    let m: RegExpExecArray | null
+    while ((m = re.exec(subPath)) !== null) {
+      if (m[1]) {
+        let decoded: string
+        try {
+          decoded = decodeURIComponent(m[1])
+        } catch {
+          throw new ProtocolError('E_VALIDATION', 'malformed sessionId encoding in path')
+        }
+        pushValid(decoded, 'path')
+      }
+    }
+  }
+
+  const q = req.query as Record<string, unknown> | undefined
+  if (q && q['sessionId'] !== undefined) {
+    const qv = q['sessionId']
+    if (typeof qv === 'string') {
+      pushValid(qv, 'query')
+    } else if (Array.isArray(qv)) {
+      for (const item of qv) {
+        if (typeof item !== 'string') throw new ProtocolError('E_VALIDATION', 'invalid query sessionId')
+        pushValid(item, 'query')
+      }
+    } else {
+      throw new ProtocolError('E_VALIDATION', 'invalid query sessionId')
+    }
+  }
+
+  for (const hdrName of ['x-aa-session-id', 'x-session-id'] as const) {
+    const hdr = req.headers[hdrName]
+    if (hdr === undefined) continue
+    if (Array.isArray(hdr)) {
+      throw new ProtocolError('E_VALIDATION', `duplicate ${hdrName} header is forbidden`)
+    }
+    if (typeof hdr === 'string' && hdr.trim()) {
+      pushValid(hdr, `header:${hdrName}`)
+    }
+  }
+
+  const body = req.body as Record<string, unknown> | undefined
+  if (body && typeof body === 'object' && !Array.isArray(body) && body['sessionId'] !== undefined && body['sessionId'] !== null) {
+    if (typeof body['sessionId'] !== 'string') {
+      throw new ProtocolError('E_VALIDATION', 'invalid body sessionId')
+    }
+    pushValid(body['sessionId'], 'body')
+  }
+
+  const unique = [...new Set(found)]
+  if (unique.length > 1) {
+    throw new ProtocolError('E_FORBIDDEN', 'conflicting sessionId values across path, query, headers, and body', {
+      sessionIds: unique,
+    })
+  }
+  return {
+    sessionIds: unique,
+    ...(unique[0] ? { primarySessionId: unique[0] } : {}),
+  }
+}
+
+function resolveSafeStaticWebAsset(webRoot: string, rawSubPath: string): string | null {
+  const clean = rawSubPath.replace(/^\/+/, '')
+  if (!clean || clean.length > 512) return null
+  if (/[\x00-\x1f\x7f\\:]/.test(clean)) return null
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(clean)
+  } catch {
+    return null
+  }
+  if (/[\x00-\x1f\x7f\\:]/.test(decoded) || decoded.startsWith('/')) return null
+  const segments = decoded.split('/')
+  if (segments.some((seg) => !seg || seg === '.' || seg === '..' || seg.startsWith('.'))) return null
+  try {
+    if (!existsSync(webRoot)) return null
+    const realRoot = realpathSync(webRoot)
+    const candidate = resolve(realRoot, decoded)
+    if (!existsSync(candidate)) return null
+    const realCandidate = realpathSync(candidate)
+    const rel = relative(realRoot, realCandidate)
+    if (!rel || rel.startsWith('..') || isAbsolute(rel) || rel.startsWith(sep)) return null
+    const st = statSync(realCandidate)
+    if (!st.isFile()) return null
+    return realCandidate
+  } catch {
+    return null
+  }
 }
 
 function parse<T extends z.ZodType>(schema: T, data: unknown): z.infer<T> {
@@ -272,6 +440,9 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
     const caller = await chiefOrClientAuth(req)
     const b = parse(CompilePromptBody, req.body ?? {})
     const info = b.sessionId ? await resolveSessionInfo(b.sessionId) : null
+    if (b.sessionId && !info) {
+      throw new ProtocolError('E_NOT_FOUND', `session "${b.sessionId}" not found`, { sessionId: b.sessionId })
+    }
     if (caller.kind === 'token' && caller.agent === true && caller.agentId !== undefined) {
       if (b.botId !== undefined && b.botId !== caller.agentId) {
         throw new ProtocolError('E_FORBIDDEN', 'subordinate bot token may only compile prompts for itself')
@@ -385,52 +556,198 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
     return { usage: await storage.getPluginStorageUsage(id) }
   })
 
-  app.get('/api/v1/plugins/:id/blobs/:blobId', async (req, reply) => {
-    await clientAuth(req, 'read')
+  const assertPluginSessionPrivacyAllowed = async (
+    principal: Principal,
+    pluginId: string,
+    sessionIds: readonly string[],
+    surface: 'api' | 'blob' | 'web',
+  ): Promise<'normal' | 'private' | 'sensitive' | undefined> => {
+    if (sessionIds.length === 0) return undefined
+    const rec = plugins.getPlugin(pluginId)
+    let resolvedPrivacy: 'normal' | 'private' | 'sensitive' | undefined
+    for (const sessionId of sessionIds) {
+      const info = await resolveSessionInfo(sessionId)
+      if (!info) {
+        throw new ProtocolError('E_NOT_FOUND', `session "${sessionId}" not found`, { sessionId, pluginId, surface })
+      }
+      if (info.privacy === 'sensitive' && rec?.trustTier !== 'official') {
+        await audit(principal, 'plugin.privacy_blocked', 'session', sessionId, {
+          pluginId,
+          surface,
+          sessionPrivacy: 'sensitive',
+          reason: 'sensitive_session_privacy_gate',
+        }).catch(() => undefined)
+        throw new ProtocolError(
+          'E_FORBIDDEN',
+          `Non-official plugin "${pluginId}" access (${surface}) is blocked in sensitive sessions`,
+          {
+            pluginId,
+            sessionId,
+            surface,
+            sessionPrivacy: 'sensitive',
+            reason: 'sensitive_session_privacy_gate',
+          },
+        )
+      }
+      resolvedPrivacy = info.privacy
+    }
+    return resolvedPrivacy
+  }
+
+  const handlePluginBlob = async (req: FastifyRequest, reply: FastifyReply, isHead: boolean): Promise<unknown> => {
+    const p = await clientAuth(req, 'read')
     const { id, blobId } = parse(
-      z.object({ id: z.string().min(3).max(85), blobId: z.string().min(1).max(128) }),
+      z.object({ id: z.string().min(3).max(85), blobId: z.string().min(2).max(128) }),
       req.params,
     )
     if (!plugins.isEnabled(id)) {
       throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${id}" is disabled or uninstalled`, { pluginId: id })
     }
+    const { sessionIds } = extractAllSessionIdsFromPluginRequest(req)
+    await assertPluginSessionPrivacyAllowed(p, id, sessionIds, 'blob')
     const storage = d.storage ?? plugins.storage
     if (!storage) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'plugin storage is not configured')
+
+    const info = await storage.blobMeta(id, blobId)
+    if (!info) throw new ProtocolError('E_NOT_FOUND', 'plugin blob not found', { pluginId: id, blobId })
+
+    const etag = `"${info.meta.sha256}"`
     const rawRange = typeof req.headers.range === 'string' ? req.headers.range.trim() : ''
-    const rangeMatch = /^bytes=(\d+)-(\d*)$/.exec(rawRange)
-    if (rangeMatch) {
-      const start = Number(rangeMatch[1])
-      const end = rangeMatch[2] ? Number(rangeMatch[2]) : undefined
-      if (!Number.isSafeInteger(start) || (end !== undefined && (!Number.isSafeInteger(end) || end < start))) {
-        return reply.code(416).send({ error: { code: 'E_VALIDATION', message: 'invalid byte range' } })
-      }
-      const reqLen = end !== undefined ? Math.min(4 * 1024 * 1024, end - start + 1) : 1024 * 1024
-      const sliced = await storage.blobReadRange(id, blobId, start, reqLen)
-      if (!sliced) throw new ProtocolError('E_NOT_FOUND', 'plugin blob not found', { pluginId: id, blobId })
-      if (sliced.totalBytes === 0 || start >= sliced.totalBytes) {
-        return reply.code(416).header('content-range', `bytes */${sliced.totalBytes}`).send()
-      }
-      const actualEnd = sliced.chunk.length > 0 ? sliced.offset + sliced.chunk.length - 1 : sliced.offset
-      void reply
-        .code(206)
-        .header('content-type', sliced.meta.mimeType)
+    const ifNoneMatch = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'].trim() : ''
+    if (!rawRange && ifNoneMatch && (ifNoneMatch === etag || ifNoneMatch === `W/${etag}` || ifNoneMatch === '*')) {
+      return reply
+        .code(304)
+        .header('etag', etag)
         .header('accept-ranges', 'bytes')
-        .header('content-range', `bytes ${sliced.offset}-${actualEnd}/${sliced.totalBytes}`)
-        .header('content-length', String(sliced.chunk.length))
+        .header('vary', 'Authorization')
+        .header('cache-control', 'private, max-age=300')
+        .send()
+    }
+
+    const mimeLower = info.meta.mimeType.split(';')[0]!.trim().toLowerCase()
+    const forceAttachment = !SAFE_INLINE_BLOB_MIMES.has(mimeLower)
+
+    if (isHead) {
+      void reply
+        .code(200)
+        .header('content-type', info.meta.mimeType)
+        .header('content-length', String(info.totalBytes))
+        .header('accept-ranges', 'bytes')
+        .header('etag', etag)
+        .header('x-content-sha256', info.meta.sha256)
         .header('x-content-type-options', 'nosniff')
         .header('content-security-policy', "default-src 'none'; sandbox")
+        .header('vary', 'Authorization')
         .header('cache-control', 'private, max-age=300')
-      return reply.send(sliced.chunk)
+      if (forceAttachment) void reply.header('content-disposition', 'attachment')
+      return reply.send()
     }
-    const found = await storage.blobGet(id, blobId)
-    if (!found) throw new ProtocolError('E_NOT_FOUND', 'plugin blob not found', { pluginId: id, blobId })
+
+    if (rawRange) {
+      const parsedRange = parseSingleByteRange(rawRange, info.totalBytes)
+      if (parsedRange.kind === 'invalid') {
+        return reply
+          .code(416)
+          .header('accept-ranges', 'bytes')
+          .header('content-range', `bytes */${info.totalBytes}`)
+          .header('x-content-type-options', 'nosniff')
+          .header('cache-control', 'no-store')
+          .send({ error: { code: 'E_VALIDATION', message: 'invalid or unsatisfiable byte range' } })
+      }
+      const opened = await storage.openBlobReadStream(id, blobId, {
+        start: parsedRange.start,
+        end: parsedRange.end,
+      })
+      if (!opened) throw new ProtocolError('E_NOT_FOUND', 'plugin blob not found', { pluginId: id, blobId })
+      const chunkLen = opened.end - opened.start + 1
+      const streamEtag = `"${opened.meta.sha256}"`
+      void reply
+        .code(206)
+        .header('content-type', opened.meta.mimeType)
+        .header('accept-ranges', 'bytes')
+        .header('content-range', `bytes ${opened.start}-${opened.end}/${opened.totalBytes}`)
+        .header('content-length', String(chunkLen))
+        .header('etag', streamEtag)
+        .header('x-content-sha256', opened.meta.sha256)
+        .header('x-content-type-options', 'nosniff')
+        .header('content-security-policy', "default-src 'none'; sandbox")
+        .header('vary', 'Authorization')
+        .header('cache-control', 'private, max-age=300')
+      if (forceAttachment) void reply.header('content-disposition', 'attachment')
+      return reply.send(opened.stream)
+    }
+
+    const opened = await storage.openBlobReadStream(id, blobId)
+    if (!opened) throw new ProtocolError('E_NOT_FOUND', 'plugin blob not found', { pluginId: id, blobId })
+    const streamEtag = `"${opened.meta.sha256}"`
     void reply
-      .header('content-type', found.meta.mimeType)
+      .code(200)
+      .header('content-type', opened.meta.mimeType)
+      .header('content-length', String(opened.totalBytes))
       .header('accept-ranges', 'bytes')
+      .header('etag', streamEtag)
+      .header('x-content-sha256', opened.meta.sha256)
       .header('x-content-type-options', 'nosniff')
       .header('content-security-policy', "default-src 'none'; sandbox")
+      .header('vary', 'Authorization')
       .header('cache-control', 'private, max-age=300')
-    return reply.send(found.data)
+    if (forceAttachment) void reply.header('content-disposition', 'attachment')
+    return reply.send(opened.stream)
+  }
+
+  app.route({
+    method: 'HEAD',
+    url: '/api/v1/plugins/:id/blobs/:blobId',
+    handler: async (req, reply) => handlePluginBlob(req, reply, true),
+  })
+  app.route({
+    method: 'GET',
+    url: '/api/v1/plugins/:id/blobs/:blobId',
+    exposeHeadRoute: false,
+    handler: async (req, reply) => handlePluginBlob(req, reply, false),
+  })
+
+  // Static web assets for `sandboxed-webview` plugins (consumed by Desktop `aa-plugin://` proxy & Web sandbox host).
+  // Served strictly with `sandbox` CSP + `Content-Disposition: attachment` + `no-store` so plugin HTML/SVG can NEVER
+  // execute scripts directly on the Core / Web UI origin.
+  app.get('/api/v1/plugins/:id/web/*', async (req, reply) => {
+    const p = await clientAuth(req, 'read')
+    const params = req.params as { id?: string; '*': string }
+    const { id } = parse(PluginIdParam, { id: params.id })
+    if (!plugins.isEnabled(id)) {
+      throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${id}" is disabled or uninstalled`, { pluginId: id })
+    }
+    const { sessionIds } = extractAllSessionIdsFromPluginRequest(req)
+    await assertPluginSessionPrivacyAllowed(p, id, sessionIds, 'web')
+    const webRoot = plugins.getPluginWebAssetsDir(id)
+    if (!webRoot) {
+      throw new ProtocolError('E_NOT_FOUND', `plugin "${id}" has no registered web assets`, { pluginId: id })
+    }
+    const subPath = String(params['*'] ?? '')
+    const resolvedFile = resolveSafeStaticWebAsset(webRoot, subPath)
+    if (!resolvedFile) {
+      throw new ProtocolError('E_NOT_FOUND', 'plugin web asset not found', { pluginId: id, path: subPath })
+    }
+    const ext = extname(resolvedFile).toLowerCase()
+    const mime = PLUGIN_WEB_MIME_MAP[ext] ?? 'application/octet-stream'
+    let size: number
+    try {
+      size = statSync(resolvedFile).size
+    } catch {
+      throw new ProtocolError('E_NOT_FOUND', 'plugin web asset not found', { pluginId: id, path: subPath })
+    }
+    void reply
+      .code(200)
+      .header('content-type', mime)
+      .header('content-length', String(size))
+      .header('content-disposition', 'attachment')
+      .header('x-content-type-options', 'nosniff')
+      .header('cross-origin-resource-policy', 'same-origin')
+      .header('referrer-policy', 'no-referrer')
+      .header('content-security-policy', "default-src 'none'; sandbox")
+      .header('vary', 'Authorization')
+      .header('cache-control', 'private, no-store')
+    return reply.send(createReadStream(resolvedFile))
   })
 
   app.post('/api/v1/plugins/dev/reload', async (req) => {
@@ -466,8 +783,18 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
     const ui = rec.manifest.contributes?.ui
     return {
       pluginId: id,
-      navItems: (ui?.navItems ?? []).filter((n) => Boolean(n.sdui)).map((n) => ({ id: n.id, label: n.label, route: n.route, sdui: n.sdui })),
-      inspectorTabs: (ui?.inspectorTabs ?? []).filter((t) => Boolean(t.sdui)).map((t) => ({ id: t.id, title: t.title, order: t.order, when: t.when, sdui: t.sdui })),
+      navItems: (ui?.navItems ?? []).filter((n) => Boolean(n.sdui || n.view)).map((n) => ({ id: n.id, label: n.label, route: n.route, ...(n.sdui ? { sdui: n.sdui } : {}), ...(n.view ? { view: n.view } : {}) })),
+      workspaceViewers: ui?.workspaceViewers ?? [],
+      linkSchemes: ui?.linkSchemes ?? [],
+      inspectorTabs: (ui?.inspectorTabs ?? []).filter((t) => Boolean(t.sdui || t.view)).map((t) => ({
+        id: t.id,
+        title: t.title,
+        order: t.order,
+        ...(t.replacesCoreTab ? { replacesCoreTab: t.replacesCoreTab } : {}),
+        ...(t.when ? { when: t.when } : {}),
+        ...(t.sdui ? { sdui: t.sdui } : {}),
+        ...(t.view ? { view: t.view } : {}),
+      })),
       draftSessionOptions: ui?.draftSessionOptions ?? [],
       homeWidgets: (ui?.homeWidgets ?? []).filter((w) => Boolean(w.sdui)).map((w) => ({ id: w.id, title: w.title, defaultSize: w.defaultSize, sdui: w.sdui })),
       settingsSections: (ui?.settingsSections ?? []).filter((s) => Boolean(s.sdui)).map((s) => ({ id: s.id, title: s.title, group: s.group, sdui: s.sdui })),
@@ -476,7 +803,7 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
 
   const handlePluginApiRoute = async (req: FastifyRequest): Promise<unknown> => {
     const method = req.method.toUpperCase()
-    await clientAuth(req, method === 'GET' ? 'read' : 'write')
+    const p = await clientAuth(req, method === 'GET' ? 'read' : 'write')
     const params = req.params as { id?: string; '*': string }
     const { id } = parse(PluginIdParam, { id: params.id })
     const subPath = String(params['*'] ?? '').replace(/^\/+/, '')
@@ -494,8 +821,15 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
         permission: 'routes:http',
       })
     }
+    const { sessionIds, primarySessionId: sessionId } = extractAllSessionIdsFromPluginRequest(req, subPath)
+    const sessionPrivacy = await assertPluginSessionPrivacyAllowed(p, id, sessionIds, 'api')
     const safeQuery = (sanitizeCapabilityPayload(req.query ?? {}) ?? {}) as Record<string, unknown>
     const safeBody = (sanitizeCapabilityPayload(req.body ?? {}) ?? {}) as Record<string, unknown>
+    const verifiedCtx = freezeVerifiedContext({
+      callerActor: `plugin:${id}`,
+      ...(sessionId ? { sessionId } : {}),
+      ...(sessionPrivacy ? { sessionPrivacy } : {}),
+    })
     // Try registered in-process HTTP/SDUI handler first (`http:<METHOD>:<path>`, `http:<path>`, or wildcard `http:*`), then Sidecar RPC `http.handle`.
     const inProcHandler =
       plugins.getToolHandler(id, `http:${method}:${subPath}`)
@@ -510,7 +844,7 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
           query: safeQuery,
           body: safeBody,
         },
-        freezeVerifiedContext({ callerActor: `plugin:${id}` }),
+        verifiedCtx,
       )
     }
     const sidecars = d.sidecars ?? plugins.sidecars
@@ -520,6 +854,7 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
         path: subPath,
         query: safeQuery,
         body: safeBody,
+        _verifiedContext: verifiedCtx,
       })
     }
     throw new ProtocolError('E_NOT_FOUND', `plugin "${id}" has no handler for ${method} /api/${subPath}`, {

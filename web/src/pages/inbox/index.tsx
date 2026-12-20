@@ -13,6 +13,7 @@ import { Inbox as InboxIcon, RefreshCw, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { useStore } from '../../lib/store'
 import { useLang, useT, type TFn } from '../../lib/i18n'
+import { usePluginEnabled } from '../../kernel/uiRegistry'
 import { useBreakpoint } from '../../lib/router'
 import { relTime, clock, dayLabel } from '../../lib/format'
 import { useActivePage } from '../../lib/active'
@@ -145,6 +146,20 @@ const matches = (f: Filter, i: InboxItem) =>
 
 /** Proposal cards read projects/agents/devices from one provider instead of subscribing per card. */
 export default function Page(props: PageProps) {
+  const inboxEnabled = usePluginEnabled('anywhere.inbox')
+  const t = useT()
+  if (!inboxEnabled) {
+    return (
+      <div className="page-pad" data-testid="plugin-disabled-inbox">
+        <EmptyState
+          icon={InboxIcon}
+          title={t('plugins.disabled.inboxTitle')}
+          body={t('plugins.disabled.inboxBody')}
+          action={<Button onClick={() => props.go('settings', 'mcp')}>{t('plugins.disabled.manageAction')}</Button>}
+        />
+      </div>
+    )
+  }
   return <ProposalLiveProvider><InboxPage {...props} /></ProposalLiveProvider>
 }
 

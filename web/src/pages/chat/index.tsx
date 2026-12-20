@@ -59,6 +59,16 @@ import { ChiefModelSetupCard } from '../../features/chat/ChiefModelSetupCard'
 import { bindChiefToLocalAgent, findReadyChiefLocalOptions, type ReadyChiefLocalOption } from '../settings/onboardingChief'
 import { ChiefStarterPrompts, findReadyLocalWorkAgent } from '../../features/chat/ChiefStarterPrompts'
 import { PluginInjectionPill } from '../../features/plugins/PluginInjectionPill'
+import { WorkspaceViewerPane } from '../../features/plugins/WorkspaceViewerPane'
+import { usePluginEnabled, useUiContributions } from '../../kernel/uiRegistry'
+import { isSafeCustomLinkScheme } from '../../kernel/linkSchemes'
+import {
+  closeWorkspaceViewer,
+  openWorkspaceViewer,
+  subscribeChatInsertRef,
+  syncWorkspaceViewerSessionContext,
+  useWorkspaceViewerState,
+} from '../../kernel/selectionRevealBus'
 import { ImportSessionModal, type ImportSessionLaunchOpts } from '../../features/chat/ImportSession'
 import { ProjectModal } from '../../features/chat/ProjectModal'
 import { DeleteProjectDialog } from '../../features/chat/DeleteProjectDialog'
@@ -4785,12 +4795,15 @@ export const SessionList = memo(function SessionList({
     return false
   })()
 
+  const inboxEnabled = usePluginEnabled('anywhere.inbox')
+  const dailyEnabled = usePluginEnabled('anywhere.daily')
+  const sourcesEnabled = usePluginEnabled('anywhere.sources')
   const dockNavItems: { id: PageId; icon: typeof MessageCircle; label: string; badge?: number }[] = [
     { id: 'chat', icon: MessageCircle, label: t('nav.chat') },
-    { id: 'inbox', icon: Inbox, label: t('nav.inbox'), badge: inboxBadgeCount > 0 ? inboxBadgeCount : undefined },
-    { id: 'today', icon: CalendarDays, label: t('nav.today') },
+    ...(inboxEnabled ? [{ id: 'inbox' as PageId, icon: Inbox, label: t('nav.inbox'), badge: inboxBadgeCount > 0 ? inboxBadgeCount : undefined }] : []),
+    ...(dailyEnabled ? [{ id: 'today' as PageId, icon: CalendarDays, label: t('nav.today') }] : []),
     { id: 'docs', icon: FileText, label: t('nav.docs') },
-    { id: 'sources', icon: Radio, label: t('nav.sources') },
+    ...(sourcesEnabled ? [{ id: 'sources' as PageId, icon: Radio, label: t('nav.sources') }] : []),
     { id: 'settings', icon: Settings, label: t('nav.settings') },
   ]
   const dockServerIsRemote = serverDockMode?.kind === 'remote'
@@ -8056,6 +8069,50 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       setNarrowBotInfoOpen((open) => !open)
     }
   }
+  const uiContrib = useUiContributions()
+  const viewerState = useWorkspaceViewerState()
+  const sessionPrivacy = session.privacy ?? 'normal'
+  const activeWorkspaceViewer = useMemo(() => {
+    if (!viewerState.open) return null
+    if (viewerState.pluginId && viewerState.viewerId) {
+      return uiContrib.workspaceViewers.find(
+        (v) => v.pluginId === viewerState.pluginId && v.id === viewerState.viewerId,
+      ) ?? null
+    }
+    if (viewerState.scheme) {
+      return uiContrib.workspaceViewers.find((v) => v.resourceSchemes.includes(viewerState.scheme!)) ?? null
+    }
+    return uiContrib.workspaceViewers[0] ?? null
+  }, [viewerState.open, viewerState.pluginId, viewerState.viewerId, viewerState.scheme, uiContrib.workspaceViewers])
+  const draftRef = useRef(draft)
+  draftRef.current = draft
+  useEffect(() => {
+    syncWorkspaceViewerSessionContext(sid, sessionPrivacy)
+  }, [sid, sessionPrivacy])
+  useEffect(() => {
+    return subscribeChatInsertRef((ref) => {
+      if (ref.sessionId && ref.sessionId !== sid) return
+      if (sessionPrivacy === 'sensitive' && ref.pluginId !== 'kernel' && ref.trustTier !== 'official') return
+      const safeLabel = ref.label.replace(/[\x00-\x1f\x7f[\]()]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)
+      if (!safeLabel) return
+      const locSuffix = ref.locator?.page
+        ? `#p=${ref.locator.page}`
+        : ref.locator?.lineStart
+          ? `#L${ref.locator.lineStart}${ref.locator.lineEnd ? `-L${ref.locator.lineEnd}` : ''}`
+          : ''
+      const safeScheme = ref.scheme && isSafeCustomLinkScheme(ref.scheme) ? ref.scheme : null
+      const uriLine = safeScheme ? `[${safeLabel}](${safeScheme}://${encodeURIComponent(ref.resourceId)}${locSuffix})` : `[${safeLabel}]`
+      const quoteBlock = ref.quote ? `> ${ref.quote.replace(/\r?\n/g, '\n> ')}\n` : ''
+      const snippet = `${quoteBlock}${uriLine}\n\n`
+      const cur = draftRef.current
+      const nextText = cur.text ? `${cur.text.trimEnd()}\n\n${snippet}` : snippet
+      handleComposerDraft({ ...cur, text: nextText })
+      window.setTimeout(() => {
+        const el = document.querySelector<HTMLTextAreaElement>('.chat-conv textarea.chat-input')
+        el?.focus()
+      }, 20)
+    })
+  }, [sid, sessionPrivacy, handleComposerDraft])
   const effectiveConn = !online && liveConn === 'live' ? 'offline' : liveConn
   return (
     <>
@@ -8090,6 +8147,34 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     )}
     <WindowBarContent slot="tools">
       {effectiveConn && effectiveConn !== 'live' && <ConnBadge state={effectiveConn} lastLiveAt={liveLastLiveAt ?? undefined} onRetry={() => ls.retry()} />}
+      {!phone && uiContrib.workspaceViewers.length > 0 && (
+        <button
+          type="button"
+          className="strip-action"
+          data-testid="workspace-viewer-toggle-btn"
+          aria-pressed={Boolean(activeWorkspaceViewer)}
+          title={t('plugins.viewer.openCompanion')}
+          onClick={() => {
+            if (activeWorkspaceViewer) {
+              closeWorkspaceViewer()
+            } else {
+              const first = uiContrib.workspaceViewers[0]!
+              openWorkspaceViewer({
+                pluginId: first.pluginId,
+                viewerId: first.id,
+                scheme: first.resourceSchemes[0],
+                sessionId: sid,
+                splitRatio: first.defaultSplitRatio ?? 0.5,
+                trustTier: first.trustTier,
+                sessionPrivacy,
+              })
+            }
+          }}
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, padding: '2px 7px' }}
+        >
+          <LayoutGrid size={14} aria-hidden />
+        </button>
+      )}
       {!phone && <PluginInjectionPill sessionId={sid} live={liveOn} />}
     </WindowBarContent>
     <WindowBarContent slot="panel">
@@ -8106,6 +8191,20 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         />
       )}
     </WindowBarContent>
+    {activeWorkspaceViewer && viewerState.side === 'left' && !inspector.expanded && (
+      <div
+        className="chat-companion-slot is-left"
+        style={{ flex: `0 0 ${Math.round(viewerState.splitRatio * 100)}%`, minWidth: 280, height: '100%' }}
+      >
+        <WorkspaceViewerPane
+          viewer={activeWorkspaceViewer}
+          state={viewerState}
+          sessionId={sid}
+          sessionPrivacy={sessionPrivacy}
+          onNavigate={(hashRoute) => { if (typeof window !== 'undefined') window.location.hash = hashRoute }}
+        />
+      </div>
+    )}
     <section
       className={cx('chat-conv', inspector.expanded && 'is-hidden-by-inspector')}
       hidden={inspector.expanded}
@@ -8201,6 +8300,8 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       )}
       <PageActiveProvider value={activePage && !inspector.expanded}>
       <Transcript nodes={viewNodes} turns={displayTurns} sessions={sessions} running={running} pendingSend={pendingForTranscript} pendingTurn={matchedTurn} chiefSession={isBotAgent} canResult={todos.length > 0} onResult={onResult} onForkMessage={onForkMessage} onReplyMessage={setReplyTo} go={go}
+        sessionId={sid}
+        sessionPrivacy={sessionPrivacy}
         scrollMemoryKey={makeChatScrollMemoryKey(liveOn && hub ? stableHubKey(hub) : 'demo', sid)}
         scrollTarget={scrollTarget}
         onConsumeScrollTarget={onConsumeScrollTarget}
@@ -8408,6 +8509,20 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         )}
       </Overlay>
     </section>
+    {activeWorkspaceViewer && viewerState.side === 'right' && !inspector.expanded && (
+      <div
+        className="chat-companion-slot is-right"
+        style={{ flex: `0 0 ${Math.round(viewerState.splitRatio * 100)}%`, minWidth: 280, height: '100%' }}
+      >
+        <WorkspaceViewerPane
+          viewer={activeWorkspaceViewer}
+          state={viewerState}
+          sessionId={sid}
+          sessionPrivacy={sessionPrivacy}
+          onNavigate={(hashRoute) => { if (typeof window !== 'undefined') window.location.hash = hashRoute }}
+        />
+      </div>
+    )}
     {inspector.wide && inspector.visible && !inspector.expanded && onResizeInspector && <div className="chat-resizer" role="separator" aria-orientation="vertical" aria-label={t('chat.resize.inspector')} onPointerDown={onResizeInspector} />}
     {inspector.drawerMode && inspector.visible && !phone && (
       <div className="orca-drawer-scrim" data-testid="inspector-drawer-scrim" onClick={inspector.closePanel} />
@@ -8428,6 +8543,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         acceptanceCtx={acceptanceCtx}
         botInfoCtx={showDesktopBotPill ? botInfoCtx : undefined}
         pendingAcceptancesCount={pendingAcceptancesCount}
+        sessionPrivacy={sessionPrivacy}
         go={go}
       />
     )}

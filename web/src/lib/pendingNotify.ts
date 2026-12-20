@@ -18,6 +18,7 @@ import { useEffect, useRef } from 'react'
 import { useT } from './i18n'
 import { notifyNow, setBadge } from './native'
 import { useHub, useLiveMode } from './api'
+import { isPluginEnabled } from '../kernel/uiRegistry'
 
 declare global { interface Window { aaPendingSeen?: { get(): string | null; set(value: string): boolean } } }
 import { inboxItemKey, useLiveInbox } from './api/inbox'
@@ -145,7 +146,9 @@ export function usePendingNotifications(opts: { manageBadge?: boolean } = {}): n
       const firstKey = sameSession ? `inbox:session:${first.sessionId}` : `inbox:${inboxItemKey(first)}`
       const tags = unreadFresh.flatMap((i) => [`inbox:${inboxItemKey(i)}`, `req:${i.requestId}`, `inbox:session:${i.sessionId}`])
       void notifyNow(title, body, {
-        hash: `#/inbox/${encodeURIComponent(inboxItemKey(first))}`,
+        hash: isPluginEnabled('anywhere.inbox')
+          ? `#/inbox/${encodeURIComponent(inboxItemKey(first))}`
+          : `#/chat/${encodeURIComponent(first.sessionId)}`,
         key: firstKey,
         tags,
         category: 'approval',
@@ -170,6 +173,7 @@ export function usePendingNotifications(opts: { manageBadge?: boolean } = {}): n
       .filter((c) => currentSeen[`ext:conf:${c.id}`] === undefined)
       .map((c) => ({
         id: c.id,
+        sessionId: c.sessionId,
         key: `ext:conf:${c.id}`,
         createdAt: c.createdAt,
         title: c.privacy === 'normal' ? (c.sessionTitle.trim() || t('inbox.live.untitled')) : t('inbox.extract.confirm.privateTitle'),
@@ -207,8 +211,14 @@ export function usePendingNotifications(opts: { manageBadge?: boolean } = {}): n
         }
         return list
       })
+      const inboxOn = isPluginEnabled('anywhere.inbox')
+      const fallbackHash = first.kind === 'candidate'
+        ? (isPluginEnabled('anywhere.sources') ? '#/sources' : '#/home')
+        : '#/chat'
       void notifyNow(title, body, {
-        hash: first.entityId ? `#/inbox/${encodeURIComponent(first.entityId)}` : '#/inbox',
+        hash: inboxOn
+          ? (first.entityId ? `#/inbox/${encodeURIComponent(first.entityId)}` : '#/inbox')
+          : fallbackHash,
         key: first.key,
         tags,
         category: 'proactive',
@@ -222,7 +232,9 @@ export function usePendingNotifications(opts: { manageBadge?: boolean } = {}): n
         ? t('inbox.notify.ext.more', { n: total, first: first.title || first.label })
         : t('inbox.notify.ext.body', { kind: first.label, title: first.title })
       void notifyNow(title, body, {
-        hash: `#/inbox/${encodeURIComponent(first.id)}`,
+        hash: isPluginEnabled('anywhere.inbox')
+          ? `#/inbox/${encodeURIComponent(first.id)}`
+          : (first.sessionId ? `#/chat/${encodeURIComponent(first.sessionId)}` : '#/chat'),
         key: first.key,
         tags: unreadConfs.flatMap((c) => [c.key, `conf:${c.id}`]),
         category: 'approval',
@@ -266,7 +278,9 @@ export function usePendingNotifications(opts: { manageBadge?: boolean } = {}): n
         ? t('inbox.notify.sync.more', { n: unreadUnseen.length, first: firstTitle })
         : t('inbox.notify.sync.body', { title: firstTitle, provider })
       void notifyNow(title, body, {
-        hash: `#/inbox/${encodeURIComponent(first.id)}`,
+        hash: isPluginEnabled('anywhere.inbox')
+          ? `#/inbox/${encodeURIComponent(first.id)}`
+          : (isPluginEnabled('anywhere.daily') ? '#/calendar' : '#/home'),
         key: `calsync:${first.id}`,
         tags: unreadUnseen.map((c) => `calsync:${c.id}`),
         category: 'approval',

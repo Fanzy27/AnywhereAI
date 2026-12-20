@@ -577,17 +577,23 @@ export async function buildContextTransferPacket(
   }
 
   if (accClauses.length > 0) {
-    const accRows = (await db.query<AcceptanceContextRow>(
-      `SELECT a.id, a.task_id, a.session_id, a.status, a.title, a.summary, a.reason, a.decision_note, a.decided_by, a.decided_at,
-              a.replies, a.files, a.docs, a.images
-         FROM acceptances a
-         LEFT JOIN sessions s ON s.id = a.session_id
-        WHERE (${accClauses.join(' OR ')})
-          AND (a.session_id IS NULL OR s.privacy = 'normal')
-        ORDER BY COALESCE(a.updated_at, a.created_at) DESC
-        LIMIT 6`,
-      accArgs,
-    )).rows
+    const inboxRow = (await db.query<{ enabled: boolean; data_state: string }>(
+      `SELECT enabled, data_state FROM installed_plugins WHERE plugin_id = 'anywhere.inbox' LIMIT 1`,
+    ).catch(() => ({ rows: [] as Array<{ enabled: boolean; data_state: string }> }))).rows[0]
+    const inboxActive = !inboxRow || (inboxRow.enabled === true && inboxRow.data_state === 'active')
+    const accRows = inboxActive
+      ? (await db.query<AcceptanceContextRow>(
+          `SELECT a.id, a.task_id, a.session_id, a.status, a.title, a.summary, a.reason, a.decision_note, a.decided_by, a.decided_at,
+                  a.replies, a.files, a.docs, a.images
+             FROM acceptances a
+             LEFT JOIN sessions s ON s.id = a.session_id
+            WHERE (${accClauses.join(' OR ')})
+              AND (a.session_id IS NULL OR s.privacy = 'normal')
+            ORDER BY COALESCE(a.updated_at, a.created_at) DESC
+            LIMIT 6`,
+          accArgs,
+        )).rows
+      : []
 
     for (const card of accRows) {
       // Verbatim user replies on acceptance card

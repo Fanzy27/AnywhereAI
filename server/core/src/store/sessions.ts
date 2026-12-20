@@ -142,6 +142,7 @@ export interface InboxItem {
   persistent?: boolean
   askedAt: number
   title?: string
+  privacy?: 'normal' | 'private' | 'sensitive'
 }
 
 export interface ForkTimelineRow {
@@ -880,7 +881,13 @@ export class SessionStore {
    * Idempotent append of a device batch. `deviceId = null` is for hub-generated events (no source, never deduped).
    * Returns after COMMIT; live fan-out happens afterwards, in seq order per session.
    */
-  async append(deviceId: string | null, sessionId: string, drafts: SessionEventDraft[], raw?: JsonValue[]): Promise<AppendResult> {
+  async append(
+    deviceId: string | null,
+    sessionId: string,
+    drafts: SessionEventDraft[],
+    raw?: JsonValue[],
+    opts?: { requirePendingRequestId?: string },
+  ): Promise<AppendResult> {
     if (drafts.length === 0) throw new ProtocolError('E_VALIDATION', 'empty batch')
     if (drafts.length > LIMITS.maxBatchEvents) throw new ProtocolError('E_PAYLOAD_TOO_LARGE', 'batch too large', { max: LIMITS.maxBatchEvents })
     for (const d of drafts) if (d.sessionId !== sessionId) throw new ProtocolError('E_VALIDATION', 'event.sessionId does not match the batch sessionId')
@@ -889,6 +896,9 @@ export class SessionStore {
       const res = await this.db.tx(async (c) => {
         const cur = (await c.query<SessionRow>(`SELECT ${APPEND_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
         if (!cur || (deviceId !== null && cur.device_id !== deviceId)) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
+        if (opts?.requirePendingRequestId && !cur.pending_requests.includes(opts.requirePendingRequestId)) {
+          throw new ProtocolError('E_CONFLICT', `requestId ${opts.requirePendingRequestId} is no longer pending for this session`)
+        }
         // Catalog columns are not in APPEND_COLS; fetch them (row already locked) only when this batch needs them.
         let catalogsLoaded = false
         const loadCatalogs = async (): Promise<void> => {
@@ -1422,8 +1432,8 @@ export class SessionStore {
    */
   async inbox(limit = 50): Promise<InboxItem[]> {
     const lim = Math.min(Math.max(1, limit), 200)
-    const rows = (await this.db.query<Pick<SessionRow, 'id' | 'agent_id' | 'device_id' | 'title' | 'pending_requests' | 'last_at'>>(
-      `SELECT id, agent_id, device_id, title, pending_requests, last_at FROM sessions
+    const rows = (await this.db.query<Pick<SessionRow, 'id' | 'agent_id' | 'device_id' | 'title' | 'privacy' | 'pending_requests' | 'last_at'>>(
+      `SELECT id, agent_id, device_id, title, privacy, pending_requests, last_at FROM sessions
         WHERE kind = 'normal' AND worker = false AND state <> 'archived' AND jsonb_array_length(pending_requests) > 0
         ORDER BY last_at DESC, id LIMIT $1`, [lim])).rows
     if (rows.length === 0) return []
@@ -1443,7 +1453,7 @@ export class SessionStore {
         const p = (ev?.payload ?? {}) as Record<string, unknown>
         const rawKind = typeof p['requestKind'] === 'string' ? p['requestKind'] : typeof p['type'] === 'string' ? p['type'] : 'unknown'
         const kind: InboxItem['kind'] = rawKind === 'approval' || rawKind === 'question' ? rawKind : 'unknown'
-        const item: InboxItem = { sessionId: r.id, agentId: r.agent_id, requestId, kind, askedAt: ev?.received_at ?? r.last_at }
+        const item: InboxItem = { sessionId: r.id, agentId: r.agent_id, requestId, kind, askedAt: ev?.received_at ?? r.last_at, privacy: r.privacy }
         if (r.device_id !== null) item.deviceId = r.device_id
         if (typeof p['action'] === 'string') item.action = p['action']
         if (typeof p['detail'] === 'string') item.detail = p['detail']

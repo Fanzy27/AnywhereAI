@@ -379,6 +379,7 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
       ...(executorKind === 'acp' ? { dialectId: resolveAcpDialectId(createAgentDecl, targetAgentId) } : {}),
       allowedTools: perm.allowedTools,
       vaultWriteScope: perm.vaultWriteScope,
+      inboxEnabled: hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
     })
     if (parity.status === 'rejected') {
       throw new ProtocolError('E_CAPABILITY_UNSUPPORTED', `executor (${executorKind}/${executionMode}) cannot run this ${b.kind} bot`, {
@@ -547,6 +548,7 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
       ...(executorKind === 'acp' ? { dialectId: resolveAcpDialectId(agentDecl, targetAgentId) } : {}),
       allowedTools: bot.permissionProfile.allowedTools,
       vaultWriteScope: bot.permissionProfile.vaultWriteScope,
+      inboxEnabled: hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
     })
     return { botId: bot.id, declaredCapabilities: declared, capabilityParity: parity }
   })

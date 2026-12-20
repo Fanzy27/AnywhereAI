@@ -4,7 +4,30 @@
  * Strictly domain-agnostic: never imports any plugin business module.
  * Enforces Spike S1 wire-name length limit: `('mcp__aa__' + slug + '_' + name).length <= 64`.
  */
-import { ProtocolError, validateDraftSessionOption, validateSduiViewSpec, type SduiDraftSessionOption, type SduiViewSpec } from '@anywhereai/protocol'
+import {
+  ProtocolError,
+  ReplacesCoreTabSchema,
+  validateDraftSessionOption,
+  validateLinkSchemeContribution,
+  validatePluginViewRef,
+  validateSduiViewSpec,
+  validateWorkspaceViewerContribution,
+  type LinkSchemeContribution,
+  type PluginContentPart,
+  type PluginViewRef,
+  type ReplacesCoreTab,
+  type SduiDraftSessionOption,
+  type SduiViewSpec,
+  type WorkspaceViewerContribution,
+} from '@anywhereai/protocol'
+
+export type {
+  LinkSchemeContribution,
+  PluginContentPart,
+  PluginViewRef,
+  ReplacesCoreTab,
+  WorkspaceViewerContribution,
+}
 import type { SqlRunner, Tx } from '../../db/pool.ts'
 import { satisfiesHostEngine } from './semver.ts'
 
@@ -168,6 +191,7 @@ export interface PluginUiInspectorTabContribution {
   title: LocalizedText
   icon: string
   order: number
+  replacesCoreTab?: ReplacesCoreTab
   when?: {
     surfaces?: Array<'chat' | 'inbox'>
     hasProject?: boolean
@@ -176,6 +200,7 @@ export interface PluginUiInspectorTabContribution {
   }
   keepMounted?: boolean
   sdui?: SduiViewSpec
+  view?: PluginViewRef
 }
 
 export interface PluginUiContributions {
@@ -188,9 +213,12 @@ export interface PluginUiContributions {
     placement: 'primary' | 'secondary' | 'mobile-more'
     order: number
     sdui?: SduiViewSpec
+    view?: PluginViewRef
   }>
+  workspaceViewers?: WorkspaceViewerContribution[]
   inspectorTabs?: PluginUiInspectorTabContribution[]
   draftSessionOptions?: SduiDraftSessionOption[]
+  linkSchemes?: LinkSchemeContribution[]
   settingsSections?: Array<PluginUiSettingsSectionContribution & { sdui?: SduiViewSpec }>
   homeWidgets?: Array<{
     id: string
@@ -287,11 +315,6 @@ export interface InstalledPluginRecord {
   manifest: PluginManifest
 }
 
-export type PluginContentPart =
-  | { type: 'text'; text: string }
-  | { type: 'attachment_ref'; attachmentId: string; mimeType: string; caption?: string }
-  | { type: 'image'; mimeType: 'image/png' | 'image/jpeg' | 'image/webp'; base64: string }
-
 /** Fixed mobile/desktop widget summary card contract (design-final.md §3.2.A). */
 export interface WidgetSummaryCard {
   id: string
@@ -352,6 +375,8 @@ export interface BuiltinPluginRegistration {
   widgetProviders?: WidgetSummaryProvider[]
   onEnable?: (q?: SqlRunner) => Promise<void> | void
   onDisable?: (q?: SqlRunner) => Promise<void> | void
+  /** Pre-transaction disable hook (safe for stopping background pollers before transactional `purge(tx)`). */
+  onBeforeDisable?: () => Promise<void> | void
   /** Post-commit lifecycle hooks (safe for starting/stopping background pollers or sidecars outside PG tx). */
   onAfterEnable?: () => Promise<void> | void
   onAfterDisable?: () => Promise<void> | void
@@ -529,6 +554,18 @@ export function validatePluginManifest(
       )
     }
   }
+  const ALLOWED_PLUGIN_API_VERSIONS = new Set(['0.1-alpha', '0.2-beta', '0.3-rc', '1.0'])
+  if (!ALLOWED_PLUGIN_API_VERSIONS.has(String(manifest.pluginApiVersion ?? ''))) {
+    throw new ProtocolError('E_VALIDATION', `unsupported pluginApiVersion "${String(manifest.pluginApiVersion ?? '')}" in plugin "${manifest.id}"`, {
+      pluginId: manifest.id,
+      pluginApiVersion: String(manifest.pluginApiVersion ?? ''),
+    })
+  }
+  if (trustTier !== 'official' && manifest.distribution?.builtin === true) {
+    throw new ProtocolError('E_FORBIDDEN', `non-official plugin "${manifest.id}" may not declare distribution.builtin=true`, {
+      pluginId: manifest.id,
+    })
+  }
   const seenTools = new Set<string>()
   for (const tool of manifest.contributes.tools ?? []) {
     if (!tool || typeof tool !== 'object' || typeof tool.name !== 'string') {
@@ -592,8 +629,56 @@ export function validatePluginManifest(
         })
       }
     }
-    for (const item of ui.navItems ?? []) checkSdui(`navItems:${item.id}`, item.sdui)
-    for (const tab of ui.inspectorTabs ?? []) checkSdui(`inspectorTabs:${tab.id}`, tab.sdui)
+    for (const item of ui.navItems ?? []) {
+      checkSdui(`navItems:${item.id}`, item.sdui)
+      if (item.view !== undefined) {
+        const res = validatePluginViewRef(item.view)
+        if (!res.ok) {
+          throw new ProtocolError('E_VALIDATION', `invalid view in plugin "${manifest.id}" (navItems:${item.id}): ${res.issues.join('; ')}`, {
+            pluginId: manifest.id,
+            surface: `navItems:${item.id}`,
+            issues: res.issues,
+          })
+        }
+      }
+    }
+    for (const tab of ui.inspectorTabs ?? []) {
+      checkSdui(`inspectorTabs:${tab.id}`, tab.sdui)
+      if (tab.replacesCoreTab !== undefined && !ReplacesCoreTabSchema.safeParse(tab.replacesCoreTab).success) {
+        throw new ProtocolError('E_VALIDATION', `invalid replacesCoreTab "${String(tab.replacesCoreTab)}" in plugin "${manifest.id}" (inspectorTabs:${tab.id})`, {
+          pluginId: manifest.id,
+          surface: `inspectorTabs:${tab.id}`,
+        })
+      }
+      if (tab.view !== undefined) {
+        const res = validatePluginViewRef(tab.view)
+        if (!res.ok) {
+          throw new ProtocolError('E_VALIDATION', `invalid view in plugin "${manifest.id}" (inspectorTabs:${tab.id}): ${res.issues.join('; ')}`, {
+            pluginId: manifest.id,
+            surface: `inspectorTabs:${tab.id}`,
+            issues: res.issues,
+          })
+        }
+      }
+    }
+    for (const viewer of ui.workspaceViewers ?? []) {
+      const res = validateWorkspaceViewerContribution(viewer)
+      if (!res.ok) {
+        throw new ProtocolError('E_VALIDATION', `invalid workspaceViewers entry in plugin "${manifest.id}": ${res.issues.join('; ')}`, {
+          pluginId: manifest.id,
+          issues: res.issues,
+        })
+      }
+    }
+    for (const ls of ui.linkSchemes ?? []) {
+      const res = validateLinkSchemeContribution(ls)
+      if (!res.ok) {
+        throw new ProtocolError('E_VALIDATION', `invalid linkSchemes entry in plugin "${manifest.id}": ${res.issues.join('; ')}`, {
+          pluginId: manifest.id,
+          issues: res.issues,
+        })
+      }
+    }
     for (const sec of ui.settingsSections ?? []) checkSdui(`settingsSections:${sec.id}`, sec.sdui)
     for (const w of ui.homeWidgets ?? []) checkSdui(`homeWidgets:${w.id}`, w.sdui)
     for (const opt of ui.draftSessionOptions ?? []) {

@@ -50,6 +50,8 @@ import { inboxBus } from '../kernel/event-bus.ts'
 import { buildPermissionsMatrix } from '../kernel/permissions.ts'
 import { registerPluginKernelRoutes } from '../kernel/plugins/routes.ts'
 import { registerWorkspaceRoutes } from '../kernel/workspace-routes.ts'
+import { buildKernelHitlPending, raiseKernelAskUser } from '../kernel/hitl.ts'
+import { listSessionConfirmations } from '../chief/confirmations.ts'
 import { cancelTicketSafe, decideAcceptance, previewCancelTicket, sweepStaleAcceptances } from '../proposals/service.ts'
 import { getCollabFlags, getCollabMetricsSummary } from '../chief/collab-flags.ts'
 import type { ExtractionWorker } from '../extract/worker.ts'
@@ -57,6 +59,8 @@ import type { TaskService } from '../chief/tasks.ts'
 import { registerPushRoutes } from '../push/routes.ts'
 import { registerAttachmentRoutes } from '../attachments/routes.ts'
 import { registerCalendarSyncRoutes } from '../calendar-sync/routes.ts'
+import { registerDailyRoutes } from '../daily/routes.ts'
+import { DailyService } from '../daily/service.ts'
 import { registerMcpRoutes } from '../mcp/routes.ts'
 import { registerProjectRoutes } from '../projects/routes.ts'
 import { ProjectsService } from '../projects/service.ts'
@@ -539,9 +543,9 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
   //    token-authenticated and never uses cookies, so a permissive origin is safe and required for a browser client) ──
   app.addHook('onRequest', async (req, reply) => {
     reply.header('access-control-allow-origin', '*')
-    reply.header('access-control-allow-methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS')
-    reply.header('access-control-allow-headers', 'authorization,content-type,accept,last-event-id,range,if-none-match,x-attachment-name,x-attachment-kind,x-session-id,x-asset-path,x-doc-path,x-asset-name,x-watcher-token,x-aa-app-version')
-    reply.header('access-control-expose-headers', 'content-disposition,content-length,content-range,etag,x-content-sha256,x-file-size,x-file-mtime,x-file-path,x-aa-manifest-cached,x-aa-manifest-fetched-at,x-aa-manifest-trust')
+    reply.header('access-control-allow-methods', 'GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS')
+    reply.header('access-control-allow-headers', 'authorization,content-type,accept,last-event-id,range,if-none-match,x-attachment-name,x-attachment-kind,x-session-id,x-aa-session-id,x-asset-path,x-doc-path,x-asset-name,x-watcher-token,x-aa-app-version')
+    reply.header('access-control-expose-headers', 'accept-ranges,content-disposition,content-length,content-range,etag,x-content-sha256,x-file-size,x-file-mtime,x-file-path,x-aa-manifest-cached,x-aa-manifest-fetched-at,x-aa-manifest-trust')
     reply.header('access-control-max-age', '600')
   })
   // Explicit OPTIONS routes: Fastify runs request hooks only after a route matches, so the wildcard hook above
@@ -959,7 +963,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
       ...(kinds ? { kinds } : {}),
       ...(briefs ? { briefs } : {}),
     })
-    if (b.acceptanceReplyTimeoutHours !== undefined) {
+    if (b.acceptanceReplyTimeoutHours !== undefined && hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')) {
       await sweepStaleAcceptances(
         {
           db: hub.db,
@@ -1005,9 +1009,18 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     return { ok: true, count }
   })
 
-  // ── reminders (2026-11-23): server-owned time-based alerts ───────────────────────────────────────────────
+  // ── reminders (2026-11-23): server-owned time-based alerts (owned by `anywhere.daily`) ──────────────────
+  const assertDailyEnabled = (): void => {
+    if (!hub.plugins.isActiveOrUnbootstrapped('anywhere.daily')) {
+      throw new ProtocolError('E_PLUGIN_DISABLED', 'Plugin "anywhere.daily" is disabled or uninstalled', {
+        pluginId: 'anywhere.daily',
+        feature_disabled: true,
+      })
+    }
+  }
   app.get('/api/v1/reminders', async (req) => {
     await clientAuth(req)
+    assertDailyEnabled()
     if (!hub.reminders) return { reminders: [] }
     const q = (req.query ?? {}) as Record<string, string | undefined>
     const limit = Math.min(Math.max(Number(q['limit'] ?? 50) || 50, 1), 200)
@@ -1017,6 +1030,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
   })
   app.post('/api/v1/reminders/:id/cancel', async (req) => {
     const p = await clientAuth(req, 'write')
+    assertDailyEnabled()
     if (!hub.reminders) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'reminders are not configured')
     const { id } = parse(z.object({ id: Id }), req.params)
     const reminder = await hub.reminders.cancel(id)
@@ -1026,6 +1040,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
   })
   app.post('/api/v1/reminders/:id/ack', async (req) => {
     const p = await clientAuth(req, 'write')
+    assertDailyEnabled()
     if (!hub.reminders) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'reminders are not configured')
     const { id } = parse(z.object({ id: Id }), req.params)
     const reminder = await hub.reminders.ack(id)
@@ -1288,6 +1303,53 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     await clientAuth(req)
     const q = parse(InboxQuery, req.query)
     return { items: await hub.store.inbox(q.limit) }
+  })
+  /**
+   * Permanent Core Microkernel HITL aggregation ("Needs You (N)" drawer):
+   * aggregates durable `app_request`s, `session_action_confirmations`, and `human_lease_wait_queue`.
+   * NEVER gated by `anywhere.inbox` — always 100% available even when `anywhere.inbox` is disabled/uninstalled!
+   */
+  app.get('/api/v1/hitl/pending', async (req) => {
+    await clientAuth(req)
+    const q = parse(InboxQuery, req.query)
+    return buildKernelHitlPending({
+      db: hub.db,
+      store: hub.store,
+      listConfirmations: (limit) => listSessionConfirmations(hub.db, { status: 'pending', limit }),
+      limit: q.limit,
+    })
+  })
+  /**
+   * Permanent Core Microkernel `ask_user` HTTP endpoint: raises a durable `app_request` (`requestKind: 'question'`)
+   * on a session timeline, 100% independent of `anywhere.inbox`.
+   */
+  app.post('/api/v1/hitl/ask-user', async (req, reply) => {
+    const p = await clientAuth(req, 'write')
+    const b = parse(z.object({
+      sessionId: Id,
+      question: z.string().min(1).max(4_000),
+      title: z.string().max(120).optional(),
+      options: z.array(z.object({
+        id: z.string().max(64).optional(),
+        label: z.string().min(1).max(200),
+        description: z.string().max(500).optional(),
+      })).max(10).optional(),
+      allowFreeText: z.boolean().optional(),
+    }).strict(), req.body ?? {})
+    const res = await raiseKernelAskUser(
+      { store: hub.store, fanout: hub.fanout, now: nowFn },
+      {
+        sessionId: b.sessionId,
+        question: b.question,
+        ...(b.title !== undefined ? { title: b.title } : {}),
+        ...(b.options !== undefined ? { options: b.options } : {}),
+        ...(b.allowFreeText !== undefined ? { allowFreeText: b.allowFreeText } : {}),
+        actor: p.kind === 'admin' ? 'admin' : p.tokenId,
+      },
+    )
+    await hub.auth.audit(p, 'hitl.ask_user', 'session', b.sessionId, { requestId: res.requestId })
+    void reply.status(201)
+    return res
   })
 
   // ── bots (2026-11-22 bot round) ────────────────────────────────────────────────────────────────────────
@@ -2599,7 +2661,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
   app.get('/api/v1/tasks/:id/cancel-preview', async (req) => {
     await clientAuth(req)
     const { id } = parse(z.object({ id: Id }), req.params)
-    return previewCancelTicket(hub.db, id)
+    return previewCancelTicket(hub.db, id, { inboxActive: hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox') })
   })
   app.post('/api/v1/tasks/:id/cancel', async (req) => {
     const p = await clientAuth(req, 'write')
@@ -2617,7 +2679,12 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
         emit: timelineSink(hub.store),
       },
       id,
-      { ...(b.reason !== undefined ? { reason: b.reason } : {}), cancelTodos: b.cancelTodos, now: nowFn() },
+      {
+        ...(b.reason !== undefined ? { reason: b.reason } : {}),
+        cancelTodos: b.cancelTodos,
+        inboxActive: hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
+        now: nowFn(),
+      },
     )
     await hub.auth.audit(p, 'task.cancel', 'task', id, { cancelTodos: b.cancelTodos, stoppedSessions: res.stoppedSessions.length, closedAcceptances: res.closedAcceptances.length })
     return res
@@ -2639,10 +2706,13 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const { id } = parse(z.object({ id: z.string().min(1) }), req.params)
     const b = parse(z.object({ decision: z.enum(['accept', 'reject']), evidence: z.array(z.union([z.number().int(), z.string().max(2_000)])).max(50).optional(), result: z.string().max(20_000).optional(), notification_id: z.number().int().positive().optional() }), req.body ?? {})
     const now = nowFn()
-    const pendingAcc = (await hub.db.query<{ id: string }>(
-      `SELECT id FROM acceptances WHERE task_id = $1 AND proposal_id IS NULL AND status = 'pending' AND COALESCE(card_kind, 'acceptance') <> 'blocker' ORDER BY created_at DESC LIMIT 1`,
-      [id],
-    )).rows[0]
+    const inboxActive = hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
+    const pendingAcc = inboxActive
+      ? (await hub.db.query<{ id: string }>(
+          `SELECT id FROM acceptances WHERE task_id = $1 AND proposal_id IS NULL AND status = 'pending' AND COALESCE(card_kind, 'acceptance') <> 'blocker' ORDER BY created_at DESC LIMIT 1`,
+          [id],
+        )).rows[0]
+      : undefined
     const note = (b.result ?? '').trim().slice(0, 2_000)
     if (pendingAcc) {
       const r = await decideAcceptance(
@@ -2720,7 +2790,24 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     })
     await registerAttachmentRoutes(app, { store: hub.attachments, clientAuth, anyAuth, verifyDownloadTicket })
   }
-  if (hub.calendarSync) registerCalendarSyncRoutes(app, { service: hub.calendarSync, clientAuth })
+  const dailySvc = hub.daily ?? new DailyService({ db: hub.db, now: nowFn })
+  hub.daily = dailySvc
+  registerDailyRoutes(app, {
+    daily: dailySvc,
+    plugins: hub.plugins,
+    calendarSync: hub.calendarSync,
+    vault: hub.sources?.service.vault,
+    commitDeps: { db: hub.db, log, emit: timelineSink(hub.store), ...(tokenize ? { tokenize } : {}), ...(docNow ? { now: docNow } : {}) },
+    clientAuth,
+    now: nowFn,
+  })
+  if (hub.calendarSync) {
+    registerCalendarSyncRoutes(app, {
+      service: hub.calendarSync,
+      clientAuth,
+      assertEnabled: assertDailyEnabled,
+    })
+  }
   if (hub.mcp) {
     registerMcpRoutes(app, {
       service: hub.mcp,

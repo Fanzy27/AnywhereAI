@@ -193,14 +193,18 @@ export async function buildWeeklyDigest(
           [fromAt, toAt],
         )
       : Promise.resolve({ rows: [{ applied: 0, auto_applied: 0, rejected: 0, pending: 0 }] }),
-    db.query<{ done: number }>(
-      `SELECT count(*)::int AS done FROM proposals WHERE status = 'done' AND updated_at >= $1 AND updated_at <= $2`,
-      [fromAt, toAt],
-    ),
-    db.query<{ accepted: number }>(
-      `SELECT count(*)::int AS accepted FROM acceptances WHERE status = 'accepted' AND COALESCE(decided_at, created_at) >= $1 AND COALESCE(decided_at, created_at) <= $2`,
-      [fromAt, toAt],
-    ),
+    (hub?.plugins?.isActiveOrUnbootstrapped('anywhere.inbox') ?? true)
+      ? db.query<{ done: number }>(
+          `SELECT count(*)::int AS done FROM proposals WHERE status = 'done' AND updated_at >= $1 AND updated_at <= $2`,
+          [fromAt, toAt],
+        )
+      : Promise.resolve({ rows: [{ done: 0 }] }),
+    (hub?.plugins?.isActiveOrUnbootstrapped('anywhere.inbox') ?? true)
+      ? db.query<{ accepted: number }>(
+          `SELECT count(*)::int AS accepted FROM acceptances WHERE status = 'accepted' AND COALESCE(decided_at, created_at) >= $1 AND COALESCE(decided_at, created_at) <= $2`,
+          [fromAt, toAt],
+        )
+      : Promise.resolve({ rows: [{ accepted: 0 }] }),
     db.query<{ done: number; active: number }>(
       `SELECT
          count(*) FILTER (WHERE state = 'done' AND updated_at >= $1 AND updated_at <= $2)::int AS done,

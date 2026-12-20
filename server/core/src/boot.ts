@@ -32,6 +32,7 @@ import { PeriodicReportRunner } from './reports/runner.ts'
 import { PushService } from './push/service.ts'
 import { AttachmentStore } from './attachments/store.ts'
 import { CalendarSyncService } from './calendar-sync/service.ts'
+import { DailyService } from './daily/service.ts'
 import { AnalyticsService } from './analytics/service.ts'
 import { McpRegistryService } from './mcp/store.ts'
 import { McpOAuthService } from './mcp/oauth.ts'
@@ -45,7 +46,7 @@ import { BotInjectionService } from './bots/injection.ts'
 import { ExternalBotService } from './bots/external.ts'
 import { BuiltinBotRulesService } from './bots/builtin-rules.ts'
 import { HubSpeechService } from './speech/service.ts'
-import { dispatchPendingProposals, registerProposalsOutboxConsumer, sweepAcceptances } from './proposals/service.ts'
+import { dispatchPendingProposals, sweepAcceptances } from './proposals/service.ts'
 import type { WorkLinkService } from './kernel/work-links.ts'
 import type { KernelOutboxService } from './kernel/outbox.ts'
 import type { BotHandoffService } from './kernel/bot-handoffs.ts'
@@ -63,6 +64,8 @@ import {
 } from './kernel/plugins/index.ts'
 import { createAnywhereReportsPlugin } from './plugins/anywhere-reports/index.ts'
 import { createAnywhereSourcesPlugin } from './plugins/anywhere-sources/index.ts'
+import { createAnywhereInboxPlugin } from './plugins/anywhere-inbox/index.ts'
+import { createAnywhereDailyPlugin } from './plugins/anywhere-daily/index.ts'
 import { upgradeBotsForPluginManifest } from './bots/template-upgrades.ts'
 
 export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; workLinks: WorkLinkService; outbox: KernelOutboxService; botHandoffs: BotHandoffService; botKvMemory: BotKvMemoryService; projectBotBindings: ProjectBotBindingService; workspaces: WorkspaceAllocationService; plugins: PluginManager; pluginStorage: PluginStorageService; sidecars: SidecarHostManager; toolEpochs: ToolEpochService; pluginGateway: PluginMcpGateway; chief: ChiefService; watchers: WatchersService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; botOrg: BotOrgService; botRegistry: BotRegistryService; botInjection: BotInjectionService; externalBots: ExternalBotService; builtinBotRules: BuiltinBotRulesService; speech: HubSpeechService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; memoryDistiller?: NightlyMemoryDistiller; docEmbedder?: DocEmbedder; stop(): Promise<void> }
@@ -87,10 +90,6 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   const fanout = new Fanout({ coalesceMs: cfg.AA_COALESCE_MS, maxBacklog: cfg.AA_STREAM_MAX_BACKLOG, maxBuffered: 5_000 }, sseReplay)
   const hub = new Hub({ db, log, cfg, auth, store, fanout, serverVersion: PROTOCOL_VERSION })
   hub.sseReplay = sseReplay
-  const offProposalsOutbox = registerProposalsOutboxConsumer(hub.outbox, db)
-  await hub.outbox.drainMatchingConsumers().catch((err: unknown) => {
-    log.warn({ err: err instanceof Error ? err.message : String(err) }, 'startup kernel outbox drain failed')
-  })
   const attachments = new AttachmentStore({ db, cfg, now: opts.chiefNow })
   hub.attachments = attachments
   const docAssets = new DocAssetStore({ db, dataDir: cfg.AA_DATA_DIR, log, now: opts.docNow })
@@ -167,11 +166,13 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
     ...(opts.allowLoopbackWatchers === true ? { allowLoopbackForTest: true } : {}),
   })
   hub.watchers = watchers
-  const proactive=new ProactiveScheduler({db,log,wakes:hub.wakes!, ...(hub.reminders?{reminders:hub.reminders}:{}), ...(hub.dailyDigest?{daily:hub.dailyDigest}:{}), ...(hub.proactivity?{policy:hub.proactivity}:{}), ...(hub.rules?{rules:hub.rules}:{}), watchers, reports, memoryDistiller, push, ...(hub.notifications?{notifications:hub.notifications}:{}), enqueueManagedDailyDigest: () => chief.wakeDispatcher.enqueueDueDailyDigestIfManaged(), isReportsEnabled: () => hub.plugins.isEnabled('anywhere.reports'), drainExpiredHumanLeases: (now) => hub.drainExpiredHumanLeaseWaitQueues(now), drainOutbox: () => hub.outbox.drainMatchingConsumers(), sweepProposals: async (now) => { await dispatchPendingProposals({ db, hub, tasks: chief.tasks, log, events: chief.events }, now); await sweepAcceptances({ db, hub, tasks: chief.tasks, log, events: chief.events }, now) }, ...(opts.chiefNow?{now:opts.chiefNow}:{})})
+  const proactive=new ProactiveScheduler({db,log,wakes:hub.wakes!, ...(hub.reminders?{reminders:hub.reminders}:{}), ...(hub.dailyDigest?{daily:hub.dailyDigest}:{}), ...(hub.proactivity?{policy:hub.proactivity}:{}), ...(hub.rules?{rules:hub.rules}:{}), watchers, reports, memoryDistiller, push, ...(hub.notifications?{notifications:hub.notifications}:{}), enqueueManagedDailyDigest: () => chief.wakeDispatcher.enqueueDueDailyDigestIfManaged(), isReportsEnabled: () => hub.plugins.isEnabled('anywhere.reports'), isInboxEnabled: () => hub.plugins.isEnabled('anywhere.inbox'), isDailyEnabled: () => hub.plugins.isEnabled('anywhere.daily'), drainExpiredHumanLeases: (now) => hub.drainExpiredHumanLeaseWaitQueues(now), drainOutbox: () => hub.outbox.drainMatchingConsumers(), sweepProposals: async (now) => { await dispatchPendingProposals({ db, hub, tasks: chief.tasks, log, events: chief.events }, now); await sweepAcceptances({ db, hub, tasks: chief.tasks, log, events: chief.events }, now) }, ...(opts.chiefNow?{now:opts.chiefNow}:{})})
   hub.proactive=proactive
   const monitor = new ExtractionWorker({ db, log, cfg, hub, tasks: chief.tasks, tokenize, emit: timelineSink(store), llm: llmFromConfig(cfg), events: chief.events, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
   const sources = new SourceConnectorManager({ hub, log })
   hub.sources = sources
+  const daily = new DailyService({ db, vault: secretVault, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
+  hub.daily = daily
   const calendarSync = new CalendarSyncService({
     db,
     cfg,
@@ -317,7 +318,26 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
     monitor,
     isCoreStarted: () => coreStarted,
   }))
+  hub.plugins.registerBuiltin(createAnywhereInboxPlugin({
+    db,
+    hub,
+    tasks: chief.tasks,
+    log,
+    events: chief.events,
+    tokenize,
+    emit: timelineSink(store),
+    now: opts.chiefNow,
+  }))
+  hub.plugins.registerBuiltin(createAnywhereDailyPlugin({
+    db,
+    daily,
+    calendarSync,
+    isCoreStarted: () => coreStarted,
+  }))
   await hub.plugins.bootstrap()
+  await hub.outbox.drainMatchingConsumers().catch((err: unknown) => {
+    log.warn({ err: err instanceof Error ? err.message : String(err) }, 'startup kernel outbox drain failed')
+  })
   if (cfg.AA_PLUGIN_DEV_DIRS) {
     await loadDevPluginsFromDirs({
       rawDirs: cfg.AA_PLUGIN_DEV_DIRS,
@@ -336,7 +356,9 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
     await sources.start()
   }
   externalBots.start()
-  calendarSync.start()
+  if (hub.plugins.isEnabled('anywhere.daily')) {
+    calendarSync.start()
+  }
   analytics.start()
   if (opts.listen !== false) await app.listen({ host: cfg.AA_HOST, port: cfg.AA_PORT })
   let stopped = false
@@ -360,7 +382,6 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
     async stop() {
       if (stopped) return
       stopped = true
-      offProposalsOutbox()
       speech.stop()
       offMcpOnline()
       botOrg.stop()
@@ -378,6 +399,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
       await withStopBudget(memoryAtlas.stop(), 2_000)
       await withStopBudget(vault?.stop(), 2_000)
       await withStopBudget(chief.stop(), 3_500)
+      await withStopBudget(hub.plugins.stop(), 2_000)
       await withStopBudget(hub.shutdown(), 2_000)
       await withStopBudget(app.close(), 2_500)
       await withStopBudget(mcpSync.close(), 2_000)

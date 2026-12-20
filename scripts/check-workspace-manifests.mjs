@@ -315,6 +315,7 @@ for (const requiredSdkPkg of ['@anywhereai/plugin-sdk', '@anywhereai/plugin-test
 const PLUGINS_ROOT = join(REPO_ROOT, 'plugins')
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{2,80}$/
 const PLUGIN_SLUG_RE = /^[a-z0-9]{2,16}$/
+const ALLOWED_PLUGIN_API_VERSIONS = new Set(['0.1-alpha', '0.2-beta', '0.3-rc', '1.0'])
 if (existsSync(PLUGINS_ROOT) && statSync(PLUGINS_ROOT).isDirectory()) {
   for (const ent of readdirSync(PLUGINS_ROOT, { withFileTypes: true })) {
     if (!ent.isDirectory()) continue
@@ -328,6 +329,12 @@ if (existsSync(PLUGINS_ROOT) && statSync(PLUGINS_ROOT).isDirectory()) {
     if (typeof mJson.slug !== 'string' || !PLUGIN_SLUG_RE.test(mJson.slug)) {
       fail('plugin-manifest', mPath, `Invalid plugin manifest slug "${mJson.slug}"`)
     }
+    if (typeof mJson.pluginApiVersion !== 'string' || !ALLOWED_PLUGIN_API_VERSIONS.has(mJson.pluginApiVersion)) {
+      fail('plugin-manifest', mPath, `Invalid pluginApiVersion "${mJson.pluginApiVersion}"`)
+    }
+    if (typeof mJson.id === 'string' && !mJson.id.startsWith('anywhere.') && mJson.distribution?.builtin === true) {
+      fail('plugin-manifest', mPath, `Community plugin "${mJson.id}" MUST NOT declare distribution.builtin === true`)
+    }
     for (const tool of mJson.contributes?.tools ?? []) {
       if (tool?.officialAlias && mJson.distribution?.builtin === true) continue
       const wireName = `mcp__aa__${mJson.slug}_${tool?.name ?? ''}`
@@ -339,7 +346,7 @@ if (existsSync(PLUGINS_ROOT) && statSync(PLUGINS_ROOT).isDirectory()) {
 }
 
 // Verify built-in Tier 0 official plugins are present under `server/core/src/plugins/`
-for (const builtinDir of ['anywhere-reports', 'anywhere-sources']) {
+for (const builtinDir of ['anywhere-reports', 'anywhere-sources', 'anywhere-inbox', 'anywhere-daily']) {
   const entry = join(REPO_ROOT, 'server/core/src/plugins', builtinDir, 'index.ts')
   if (!existsSync(entry)) {
     fail('builtin-plugin-missing', entry, `Expected built-in official plugin module at server/core/src/plugins/${builtinDir}/index.ts`)

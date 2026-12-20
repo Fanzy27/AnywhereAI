@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Literature Companion Reader</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; padding: 14px; background: Canvas; color: CanvasText; font-size: 13px; line-height: 1.55; }
+    .head { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding-bottom: 10px; border-bottom: 1px solid color-mix(in srgb, CanvasText 14%, transparent); }
+    .title { font-weight: 600; font-size: 14px; }
+    .meta { font-size: 12px; opacity: 0.72; }
+    .page-stage { position: relative; margin-top: 12px; padding: 14px; border: 1px solid color-mix(in srgb, CanvasText 16%, transparent); border-radius: 8px; min-height: 220px; }
+    .reveal-box { position: absolute; border: 2px solid #d97706; background: rgba(245, 158, 11, 0.22); pointer-events: none; border-radius: 3px; }
+    .toolbar { display: flex; gap: 6px; margin-top: 10px; align-items: center; flex-wrap: wrap; }
+    button { font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 6px; border: 1px solid color-mix(in srgb, CanvasText 22%, transparent); background: transparent; color: inherit; cursor: pointer; }
+    button.primary { background: #2563eb; color: #fff; border-color: #2563eb; }
+    .range-badge { font-family: ui-monospace, monospace; font-size: 11px; opacity: 0.75; }
+  </style>
+</head>
+<body>
+  <div class="head">
+    <div>
+      <div class="title" id="paper-title">Paper Companion</div>
+      <div class="meta" id="paper-meta">Waiting for paper resource…</div>
+    </div>
+    <span class="range-badge" id="range-status">Range 206 ready</span>
+  </div>
+  <div class="toolbar">
+    <button type="button" id="btn-prev">Prev Page</button>
+    <span id="page-indicator">p.1</span>
+    <button type="button" id="btn-next">Next Page</button>
+    <button type="button" class="primary" id="btn-quote">Quote Selection in Chat</button>
+  </div>
+  <div class="page-stage" id="page-stage">
+    <div id="page-content">Select text or open a paper:// link from Chat.</div>
+    <div id="reveal-highlight" class="reveal-box" style="display:none"></div>
+  </div>
+  <script>
+    (function () {
+      let initialized = false
+      let channelToken = ''
+      let hostOrigin = ''
+      let bridgePort = null
+      let currentPaperId = ''
+      let currentPaper = null
+      let currentPage = 1
+      let reqSeq = 0
+      let loadSeq = 0
+      const pending = new Map()
+      const REQUEST_TIMEOUT_MS = 15000
+
+      function clampPage(n) {
+        const num = Math.floor(Number(n))
+        if (!Number.isFinite(num) || num < 1) return 1
+        return Math.min(100000, num)
+      }
+
+      function clampCoord(n, fallback, min, max) {
+        const num = Number(n)
+        if (!Number.isFinite(num)) return fallback
+        return Math.min(max, Math.max(min, num))
+      }
+
+      function postHost(msg) {
+        if (!initialized || !channelToken) return
+        const payload = { channel: 'aa-plugin-bridge/1', token: channelToken, ...msg }
+        if (bridgePort) {
+          bridgePort.postMessage(payload)
+          return
+        }
+        if (hostOrigin && hostOrigin !== 'null') {
+          window.parent.postMessage(payload, hostOrigin)
+        }
+      }
+
+      function requestHost(type, payload) {
+        if (!initialized || !channelToken) {
+          return Promise.reject(new Error('bridge not initialized'))
+        }
+        const id = 'req_' + (++reqSeq)
+        return new Promise((resolve, reject) => {
+          const timer = window.setTimeout(() => {
+            if (pending.delete(id)) reject(new Error('bridge request timeout'))
+          }, REQUEST_TIMEOUT_MS)
+          pending.set(id, { resolve, reject, timer })
+          postHost({ id, type, payload })
+        })
+      }
+
+      function renderPage(rect) {
+        document.getElementById('page-indicator').textContent = 'p.' + currentPage
+        const contentEl = document.getElementById('page-content')
+        if (currentPaper) {
+          const pages = currentPaper.pages || {}
+          contentEl.textContent = pages[String(currentPage)] || currentPaper.abstract || ''
+        }
+        const hl = document.getElementById('reveal-highlight')
+        if (rect && typeof rect === 'object' && Number.isFinite(Number(rect.x)) && Number.isFinite(Number(rect.y))) {
+          hl.style.display = 'block'
+          hl.style.left = clampCoord(rect.x, 0, 0, 4000) + 'px'
+          hl.style.top = clampCoord(rect.y, 0, 0, 4000) + 'px'
+          hl.style.width = clampCoord(rect.width, 120, 24, 4000) + 'px'
+          hl.style.height = clampCoord(rect.height, 24, 18, 4000) + 'px'
+        } else {
+          hl.style.display = 'none'
+        }
+      }
+
+      async function loadPaper(paperId, page, rect) {
+        if (!paperId) return
+        const seq = ++loadSeq
+        currentPaperId = paperId
+        currentPage = clampPage(page)
+        try {
+          const data = await requestHost('pluginApi.request', { method: 'GET', path: 'papers/' + encodeURIComponent(paperId) })
+          if (seq !== loadSeq) return
+          currentPaper = data && data.paper ? data.paper : null
+          if (currentPaper) {
+            document.getElementById('paper-title').textContent = currentPaper.title || paperId
+            document.getElementById('paper-meta').textContent = [currentPaper.authors, currentPaper.venue].filter(Boolean).join(' · ')
+            if (currentPaper.blobId) {
+              const rangeRes = await requestHost('blob.readRange', { blobId: currentPaper.blobId, offset: 0, length: 1024 })
+              if (seq !== loadSeq) return
+              const bytes = rangeRes && rangeRes.buffer ? rangeRes.buffer.byteLength : 0
+              document.getElementById('range-status').textContent = 'HTTP ' + (rangeRes.status || 206) + ' · ' + bytes + '/' + (rangeRes.totalBytes || bytes) + ' B'
+            }
+          }
+          renderPage(rect)
+        } catch (err) {
+          if (seq !== loadSeq) return
+          document.getElementById('page-content').textContent = String(err)
+        }
+      }
+
+      function handleBridgeMessage(msg) {
+        if (!msg || typeof msg !== 'object' || msg.channel !== 'aa-plugin-bridge/1') return
+        if (!initialized || msg.token !== channelToken) return
+        if (msg.type === 'response' && msg.id && pending.has(msg.id)) {
+          const entry = pending.get(msg.id)
+          pending.delete(msg.id)
+          window.clearTimeout(entry.timer)
+          if (msg.ok) entry.resolve(msg.result)
+          else entry.reject(new Error(msg.error || 'bridge error'))
+          return
+        }
+        if (msg.type === 'view.revealTarget' && msg.payload) {
+          const loc = msg.payload.locator || {}
+          void loadPaper(String(msg.payload.resourceId || currentPaperId), clampPage(loc.page), loc.rect || null)
+        }
+      }
+
+      document.getElementById('btn-prev').addEventListener('click', () => {
+        if (currentPage > 1) { currentPage -= 1; renderPage(null) }
+      })
+      document.getElementById('btn-next').addEventListener('click', () => {
+        currentPage = clampPage(currentPage + 1)
+        renderPage(null)
+      })
+      document.getElementById('btn-quote').addEventListener('click', () => {
+        const sel = (window.getSelection && window.getSelection().toString().trim()) || document.getElementById('page-content').textContent.slice(0, 240)
+        if (!currentPaperId || !sel) return
+        void requestHost('chat.insertReference', {
+          kind: 'paper',
+          viewerId: 'paper-reader',
+          scheme: 'paper',
+          resourceId: currentPaperId,
+          label: (currentPaper && currentPaper.title ? currentPaper.title : currentPaperId) + ' p.' + currentPage,
+          quote: sel,
+          locator: { page: currentPage },
+        })
+      })
+      document.getElementById('page-stage').addEventListener('mouseup', () => {
+        const sel = window.getSelection && window.getSelection().toString().trim()
+        if (!sel || !currentPaperId) return
+        void requestHost('selection.changed', {
+          kind: 'paper',
+          viewerId: 'paper-reader',
+          scheme: 'paper',
+          resourceId: currentPaperId,
+          label: (currentPaper && currentPaper.title ? currentPaper.title : currentPaperId) + ' p.' + currentPage,
+          quote: sel,
+          locator: { page: currentPage },
+        })
+      })
+
+      window.addEventListener('message', (ev) => {
+        if (ev.source !== window.parent) return
+        const msg = ev.data
+        if (!msg || typeof msg !== 'object' || msg.channel !== 'aa-plugin-bridge/1') return
+        if (msg.type === 'init') {
+          if (initialized) return
+          const tok = typeof msg.token === 'string' ? msg.token.trim() : ''
+          if (tok.length < 16) return
+          const port = ev.ports && ev.ports[0] ? ev.ports[0] : null
+          if (!port && (!ev.origin || ev.origin === 'null')) return
+          initialized = true
+          channelToken = tok
+          hostOrigin = ev.origin && ev.origin !== 'null' ? ev.origin : ''
+          if (port) {
+            bridgePort = port
+            bridgePort.onmessage = (portEv) => handleBridgeMessage(portEv.data)
+            bridgePort.start?.()
+          }
+          postHost({ type: 'ready' })
+          const p = msg.payload || {}
+          if (p.resourceId) void loadPaper(String(p.resourceId), 1, null)
+          return
+        }
+        if (hostOrigin && ev.origin !== hostOrigin) return
+        handleBridgeMessage(msg)
+      })
+    })()
+  </script>
+</body>
+</html>

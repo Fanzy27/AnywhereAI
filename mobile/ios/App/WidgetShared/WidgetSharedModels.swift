@@ -121,6 +121,83 @@ public struct WidgetSnapshot: Codable, Equatable {
     }
 }
 
+public enum WidgetSharedHelpers {
+    public static func formatYmd(_ date: Date, offsetDays: Int = 0) -> String {
+        let cal = Calendar(identifier: .gregorian)
+        let target = offsetDays == 0 ? date : (cal.date(byAdding: .day, value: offsetDays, to: date) ?? date)
+        let comps = cal.dateComponents([.year, .month, .day], from: target)
+        return String(format: "%04d-%02d-%02d", comps.year ?? 1970, comps.month ?? 1, comps.day ?? 1)
+    }
+
+    public static func matchesProject(
+        filter rawFilter: String,
+        label rawLabel: String,
+        project: String?,
+        projectPath: String?,
+        docPath: String?
+    ) -> Bool {
+        let filter = rawFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let label = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if filter.isEmpty && label.isEmpty { return true }
+        let candidates = [project, projectPath, docPath].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+        for c in candidates {
+            if !filter.isEmpty && (c == filter || c.hasPrefix(filter + "/") || c.hasSuffix("/" + filter)) {
+                return true
+            }
+            if !label.isEmpty && (c == label || c.contains(label)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func encodeQueryValue(_ value: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
+    public static func sanitizeDeepLink(_ raw: String?, fallbackPage: String) -> String {
+        let allowedPages: Set<String> = ["today", "inbox", "calendar", "docs", "chat", "settings"]
+        guard let raw, !raw.isEmpty else { return "anywhereai://open?page=\(fallbackPage)" }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) {
+            return "anywhereai://open?page=\(fallbackPage)"
+        }
+        if trimmed.hasPrefix("anywhereai://open?") {
+            let query = String(trimmed.dropFirst("anywhereai://open?".count))
+            var page: String?
+            for part in query.split(separator: "&") {
+                let kv = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                if kv.first == "page" {
+                    page = kv.count > 1 ? String(kv[1]) : ""
+                    break
+                }
+            }
+            if let p = page, allowedPages.contains(p) {
+                return trimmed
+            }
+            return "anywhereai://open?page=\(fallbackPage)"
+        }
+        if trimmed.hasPrefix("#/") {
+            let body = String(trimmed.dropFirst(2))
+            let parts = body.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+            let pathSegs = String(parts[0]).split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+            let page = String(pathSegs.first ?? Substring(fallbackPage))
+            guard allowedPages.contains(page) else { return "anywhereai://open?page=\(fallbackPage)" }
+            var out = "anywhereai://open?page=\(page)"
+            if pathSegs.count > 1 && !pathSegs[1].isEmpty {
+                out += "&param=\(encodeQueryValue(String(pathSegs[1])))"
+            }
+            if parts.count > 1 && !parts[1].isEmpty {
+                out += "&\(parts[1])"
+            }
+            return out
+        }
+        return "anywhereai://open?page=\(fallbackPage)"
+    }
+}
+
 public struct WidgetHubCredentials: Codable, Equatable {
     public var url: String
     public var token: String

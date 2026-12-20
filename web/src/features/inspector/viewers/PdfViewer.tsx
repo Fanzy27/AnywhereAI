@@ -25,6 +25,11 @@ import { useT } from '../../../lib/i18n'
 import { baseName } from '../model'
 import { formatFileBytes } from './fileKind'
 import { fetchSessionFileRange } from './fileLoader'
+import {
+  bindRangeTransportRequests,
+  probePdfRangeSource,
+  type PdfRangeEndpointSource,
+} from './pdfRangeTransport'
 
 function resolvePdfAssetBase(): string {
   if (typeof document !== 'undefined' && document.baseURI) return document.baseURI
@@ -47,12 +52,40 @@ export interface PdfRangeSource {
   size: number
 }
 
+export interface PdfRevealTarget {
+  page?: number
+  rect?: { x: number; y: number; width: number; height: number }
+  seq?: number
+}
+
 export interface PdfViewerProps {
   filePath: string
   bytes?: Uint8Array
   rangeSource?: PdfRangeSource
+  endpointRangeSource?: PdfRangeEndpointSource
   byteSize?: number
+  revealTarget?: PdfRevealTarget | null
+  onSelectionChange?: (selection: { page: number; text: string }) => void
   onDownload?: () => void
+}
+
+function createEndpointRangeTransport(
+  source: PdfRangeEndpointSource,
+  totalLength: number,
+  onFailure: (error: unknown) => void,
+): pdfjsLib.PDFDataRangeTransport {
+  let bound: { requestDataRange(begin: number, end: number): void; abort(): void } | null = null
+  class EndpointRangeTransport extends pdfjsLib.PDFDataRangeTransport {
+    override requestDataRange(begin: number, end: number): void {
+      bound?.requestDataRange(begin, end)
+    }
+    override abort(): void {
+      bound?.abort()
+    }
+  }
+  const transport = new EndpointRangeTransport(totalLength, null)
+  bound = bindRangeTransportRequests(transport, source, { onError: onFailure })
+  return transport
 }
 
 function createHubRangeTransport(
@@ -96,7 +129,16 @@ function buildDocumentOptions(
   }
 }
 
-export default function PdfViewer({ filePath, bytes, rangeSource, byteSize, onDownload }: PdfViewerProps) {
+export default function PdfViewer({
+  filePath,
+  bytes,
+  rangeSource,
+  endpointRangeSource,
+  byteSize,
+  revealTarget,
+  onSelectionChange,
+  onDownload,
+}: PdfViewerProps) {
   const t = useT()
   const rootRef = useRef<HTMLDivElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -133,7 +175,7 @@ export default function PdfViewer({ filePath, bytes, rangeSource, byteSize, onDo
     const container = containerRef.current
     const viewerDiv = viewerDivRef.current
     if (!container || !viewerDiv) return
-    if (!bytes && !rangeSource) {
+    if (!bytes && !rangeSource && !endpointRangeSource) {
       setLoading(false)
       setError(t('wb.preview.pdfError'))
       return
@@ -224,28 +266,48 @@ export default function PdfViewer({ filePath, bytes, rangeSource, byteSize, onDo
       setError(isPassword ? t('wb.preview.pdfPassword') : t('wb.preview.pdfError'))
     }
 
-    const docSource = bytes
-      ? { data: bytes.slice() }
-      : { range: createHubRangeTransport(rangeSource!, fail) }
-
     let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null
-    try {
-      loadingTask = pdfjsLib.getDocument(buildDocumentOptions(docSource))
-      void loadingTask.promise.then(
-        (doc) => {
-          if (disposed) return
-          viewer.setDocument(doc)
-          linkService.setDocument(doc, null)
-          setPagesCount(doc.numPages)
-          setPageNumber(1)
-          setLoading(false)
-          setError(null)
-        },
-        fail,
-      )
-    } catch (err) {
-      fail(err)
+    let activeTransport: pdfjsLib.PDFDataRangeTransport | null = null
+
+    const startLoad = async () => {
+      try {
+        let docSource: { data: Uint8Array } | { range: pdfjsLib.PDFDataRangeTransport }
+        if (bytes) {
+          docSource = { data: bytes.slice() }
+        } else if (endpointRangeSource) {
+          let totalBytes = endpointRangeSource.size
+          if (typeof totalBytes !== 'number' || !Number.isFinite(totalBytes) || totalBytes <= 0) {
+            const probed = await probePdfRangeSource(endpointRangeSource, { signal: abortController.signal })
+            if (disposed) return
+            totalBytes = probed.totalBytes
+          }
+          if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
+            throw new Error('Unable to determine PDF byte length for range streaming')
+          }
+          activeTransport = createEndpointRangeTransport(endpointRangeSource, totalBytes, fail)
+          docSource = { range: activeTransport }
+        } else {
+          activeTransport = createHubRangeTransport(rangeSource!, fail)
+          docSource = { range: activeTransport }
+        }
+        if (disposed) {
+          try { activeTransport?.abort() } catch { /* ignore */ }
+          return
+        }
+        loadingTask = pdfjsLib.getDocument(buildDocumentOptions(docSource))
+        const doc = await loadingTask.promise
+        if (disposed) return
+        viewer.setDocument(doc)
+        linkService.setDocument(doc, null)
+        setPagesCount(doc.numPages)
+        setPageNumber(1)
+        setLoading(false)
+        setError(null)
+      } catch (err) {
+        fail(err)
+      }
     }
+    void startLoad()
 
     return () => {
       disposed = true
@@ -259,13 +321,40 @@ export default function PdfViewer({ filePath, bytes, rangeSource, byteSize, onDo
       eventBus.off('updatefindcontrolstate', onFindCount)
       eventBusRef.current = null
       pdfViewerRef.current = null
+      try { activeTransport?.abort() } catch { /* ignore */ }
       try { viewer.cleanup() } catch { /* ignore */ }
       if (loadingTask) {
         void loadingTask.destroy().catch(() => {})
       }
       viewerDiv.replaceChildren()
     }
-  }, [bytes, rangeSource, filePath, t])
+  }, [bytes, rangeSource, endpointRangeSource, filePath, t])
+
+  // Apply Selection <-> Reveal jump to target page when `revealTarget` changes.
+  useEffect(() => {
+    if (!revealTarget?.page || pagesCount <= 0) return
+    const viewer = pdfViewerRef.current
+    if (!viewer) return
+    const clamped = Math.min(pagesCount, Math.max(1, Math.floor(revealTarget.page)))
+    viewer.currentPageNumber = clamped
+  }, [revealTarget?.page, revealTarget?.seq, pagesCount])
+
+  // Emit text selection events from the PDF text layer to the `Selection <-> Reveal` bus.
+  useEffect(() => {
+    if (!onSelectionChange) return
+    const container = containerRef.current
+    if (!container) return
+    const onMouseUp = () => {
+      const sel = typeof window !== 'undefined' ? window.getSelection() : null
+      const text = sel?.toString().trim() ?? ''
+      if (!text) return
+      const anchor = sel?.anchorNode
+      if (anchor && !container.contains(anchor)) return
+      onSelectionChange({ page: pdfViewerRef.current?.currentPageNumber || pageNumber || 1, text })
+    }
+    container.addEventListener('mouseup', onMouseUp)
+    return () => container.removeEventListener('mouseup', onMouseUp)
+  }, [onSelectionChange, pageNumber])
 
   // Dispatch search query changes to pdf.js findController.
   useEffect(() => {

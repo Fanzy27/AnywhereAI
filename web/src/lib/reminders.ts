@@ -191,24 +191,24 @@ const subscribeServerReminders = (fn: () => void) => {
   }
 }
 
-/** Pending reminders, shared across all callers (single 60s poller, stable array reference when unchanged); empty without a hub. */
-export function useServerReminders(): ServerReminder[] {
+/** Pending reminders, shared across all callers (single 60s poller, stable array reference when unchanged); empty without a hub or when `anywhere.daily` is disabled. */
+export function useServerReminders(enabled = true): ServerReminder[] {
   const hub = useHub()
   const items = useSyncExternalStore(subscribeServerReminders, () => serverRemindersStore, () => EMPTY_SERVER_REMINDERS)
   useEffect(() => {
-    syncServerRemindersPoller(hub)
-  }, [hub])
-  return hub ? items : EMPTY_SERVER_REMINDERS
+    syncServerRemindersPoller(enabled ? hub : null)
+  }, [hub, enabled])
+  return hub && enabled ? items : EMPTY_SERVER_REMINDERS
 }
 
 /** Alert due reminders exactly once and ack them on the hub. Mount once in the shell. */
-export function useReminderAlerts(): void {
+export function useReminderAlerts(enabled = true): void {
   const hub = useHub()
   const t = useT()
   const { toast } = useStore()
   const alerted = useRef(new Set<string>())
   useEffect(() => {
-    if (!hub) return
+    if (!hub || !enabled) return
     let stop = false
     const tick = async () => {
       try {
@@ -239,5 +239,5 @@ export function useReminderAlerts(): void {
     void tick()
     const id = window.setInterval(() => { void tick() }, 20_000)
     return () => { stop = true; window.clearInterval(id) }
-  }, [hub, t, toast])
+  }, [hub, enabled, t, toast])
 }

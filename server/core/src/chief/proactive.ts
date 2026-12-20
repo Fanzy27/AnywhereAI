@@ -190,14 +190,16 @@ export class ProactiveScheduler {
   private readonly notifications: Notifications | undefined
   private readonly enqueueManagedDailyDigest: (() => Promise<boolean>) | undefined
   private readonly isReportsEnabled: (() => boolean) | undefined
+  private readonly isInboxEnabled: (() => boolean) | undefined
+  private readonly isDailyEnabled: (() => boolean) | undefined
   private readonly drainExpiredHumanLeases: ((now: number) => Promise<number>) | undefined
   private readonly drainOutbox: (() => Promise<number>) | undefined
   private readonly sweepProposals: ((now: number) => Promise<void>) | undefined
   private readonly now: () => number
   private readonly calendarDocCache = new Map<string, { revision: number; events: CalEvent[] }>()
   private lastTodoDigestDay: string | undefined
-  constructor(o: { db: Db; log: Log; wakes: ChiefWakes; reminders?: Reminders; daily?: DailyDigest; policy?: ProactivitySettings; rules?: Rules; watchers?: WatchersService; reports?: PeriodicReportRunner; memoryDistiller?: NightlyMemoryDistiller; push?: PushService; notifications?: Notifications; enqueueManagedDailyDigest?: () => Promise<boolean>; isReportsEnabled?: () => boolean; drainExpiredHumanLeases?: (now: number) => Promise<number>; drainOutbox?: () => Promise<number>; sweepProposals?: (now: number) => Promise<void>; now?: () => number }) {
-    this.db = o.db; this.log = o.log; this.wakes = o.wakes; this.reminders = o.reminders; this.daily = o.daily; this.policy = o.policy; this.rules = o.rules; this.watchers = o.watchers; this.reports = o.reports; this.memoryDistiller = o.memoryDistiller; this.push = o.push; this.notifications = o.notifications; this.enqueueManagedDailyDigest = o.enqueueManagedDailyDigest; this.isReportsEnabled = o.isReportsEnabled; this.drainExpiredHumanLeases = o.drainExpiredHumanLeases; this.drainOutbox = o.drainOutbox; this.sweepProposals = o.sweepProposals; this.now = o.now ?? Date.now
+  constructor(o: { db: Db; log: Log; wakes: ChiefWakes; reminders?: Reminders; daily?: DailyDigest; policy?: ProactivitySettings; rules?: Rules; watchers?: WatchersService; reports?: PeriodicReportRunner; memoryDistiller?: NightlyMemoryDistiller; push?: PushService; notifications?: Notifications; enqueueManagedDailyDigest?: () => Promise<boolean>; isReportsEnabled?: () => boolean; isInboxEnabled?: () => boolean; isDailyEnabled?: () => boolean; drainExpiredHumanLeases?: (now: number) => Promise<number>; drainOutbox?: () => Promise<number>; sweepProposals?: (now: number) => Promise<void>; now?: () => number }) {
+    this.db = o.db; this.log = o.log; this.wakes = o.wakes; this.reminders = o.reminders; this.daily = o.daily; this.policy = o.policy; this.rules = o.rules; this.watchers = o.watchers; this.reports = o.reports; this.memoryDistiller = o.memoryDistiller; this.push = o.push; this.notifications = o.notifications; this.enqueueManagedDailyDigest = o.enqueueManagedDailyDigest; this.isReportsEnabled = o.isReportsEnabled; this.isInboxEnabled = o.isInboxEnabled; this.isDailyEnabled = o.isDailyEnabled; this.drainExpiredHumanLeases = o.drainExpiredHumanLeases; this.drainOutbox = o.drainOutbox; this.sweepProposals = o.sweepProposals; this.now = o.now ?? Date.now
   }
 
   start(): void {
@@ -247,25 +249,29 @@ export class ProactiveScheduler {
       await this.wakes.flushQuietQueue(now)
       await this.push?.flushQuietQueue(now)
       if (this.stopped) return
-      await this.remindersTick()
-      if (this.stopped) return
-      await this.todosTick(today, tz, settings)
-      if (this.stopped) return
-      await this.calendarTick(tz, settings)
-      if (this.stopped) return
+      if (this.isDailyEnabled?.() !== false) {
+        await this.remindersTick()
+        if (this.stopped) return
+        await this.todosTick(today, tz, settings)
+        if (this.stopped) return
+        await this.calendarTick(tz, settings)
+        if (this.stopped) return
+      }
       await this.approvalTick(settings)
       if (this.stopped) return
-      await sweepStaleAcceptances(
-        {
-          db: this.db,
-          ...(this.notifications ? { notifications: this.notifications } : {}),
-          ...(this.push ? { push: this.push } : {}),
-          ...(this.policy ? { proactivity: this.policy } : {}),
-          log: this.log,
-        },
-        this.now(),
-      )
-      if (this.stopped) return
+      if (this.isInboxEnabled?.() !== false) {
+        await sweepStaleAcceptances(
+          {
+            db: this.db,
+            ...(this.notifications ? { notifications: this.notifications } : {}),
+            ...(this.push ? { push: this.push } : {}),
+            ...(this.policy ? { proactivity: this.policy } : {}),
+            log: this.log,
+          },
+          this.now(),
+        )
+        if (this.stopped) return
+      }
       if (this.drainExpiredHumanLeases) {
         await this.drainExpiredHumanLeases(this.now()).catch((err: unknown) => {
           this.log.warn({ err: (err as Error).message }, 'drainExpiredHumanLeases failed')
@@ -278,7 +284,7 @@ export class ProactiveScheduler {
         })
       }
       if (this.stopped) return
-      if (this.sweepProposals) {
+      if (this.sweepProposals && this.isInboxEnabled?.() !== false) {
         await this.sweepProposals(this.now()).catch((err: unknown) => {
           this.log.warn({ err: (err as Error).message }, 'sweepProposals failed')
         })

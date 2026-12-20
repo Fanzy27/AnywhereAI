@@ -14,8 +14,9 @@
  *  - Purging deletes DB rows inside the PG transaction and removes disk files AFTER commit so rollbacks never lose files.
  */
 import { createHash } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, openSync, closeSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { constants as fsConstants, createReadStream, existsSync, lstatSync, mkdirSync, openSync, closeSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type ReadStream } from 'node:fs'
+import { open as fsOpen } from 'node:fs/promises'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { ProtocolError } from '@anywhereai/protocol'
 import type { Db, Tx } from '../../db/pool.ts'
@@ -25,6 +26,7 @@ import { PLUGIN_ID_RE, type DataSensitivity, type PluginPermission } from './typ
 const SAFE_KEY_RE = /^[A-Za-z0-9._:/-]{1,256}$/
 const SAFE_COLLECTION_RE = /^[A-Za-z0-9._-]{1,120}$/
 const SAFE_BLOB_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{1,128}$/
+const SAFE_MIME_RE = /^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/i
 const MAX_KV_BYTES = 256 * 1024
 const MAX_DOC_BYTES = 512 * 1024
 const MAX_BLOB_BYTES = 50 * 1024 * 1024
@@ -87,31 +89,53 @@ function assertWithinRoot(root: string, target: string): string {
   const absRoot = resolve(root)
   const absTarget = resolve(target)
   const rel = relative(absRoot, absTarget)
-  if (!rel || rel.startsWith('..') || rel.includes(`..${sep}`) || absTarget === absRoot) {
+  if (!rel || rel.startsWith('..') || rel.includes(`..${sep}`) || isAbsolute(rel) || absTarget === absRoot) {
     throw new ProtocolError('E_FORBIDDEN', 'plugin storage path escaped isolated root')
   }
   // Defense against symlinks placed inside `<AA_DATA_DIR>/plugins/` escaping to arbitrary host files.
-  const realRoot = existsSync(absRoot) ? realpathSync(absRoot) : absRoot
+  const realRoot = (() => {
+    try { return existsSync(absRoot) ? realpathSync(absRoot) : absRoot } catch { return absRoot }
+  })()
   if (existsSync(absTarget)) {
-    if (lstatSync(absTarget).isSymbolicLink()) {
-      throw new ProtocolError('E_FORBIDDEN', 'symlinks are forbidden in plugin storage')
+    let lst
+    let realTarget: string
+    try {
+      lst = lstatSync(absTarget)
+      if (lst.isSymbolicLink()) {
+        throw new ProtocolError('E_FORBIDDEN', 'symlinks are forbidden in plugin storage')
+      }
+      realTarget = realpathSync(absTarget)
+    } catch (err) {
+      if (err instanceof ProtocolError) throw err
+      throw new ProtocolError('E_FORBIDDEN', 'plugin storage path could not be verified')
     }
-    const realTarget = realpathSync(absTarget)
     const realRel = relative(realRoot, realTarget)
-    if (!realRel || realRel.startsWith('..') || realRel.includes(`..${sep}`) || realTarget === realRoot) {
+    if (!realRel || realRel.startsWith('..') || realRel.includes(`..${sep}`) || isAbsolute(realRel) || realTarget === realRoot) {
       throw new ProtocolError('E_FORBIDDEN', 'plugin storage realpath escaped isolated root')
     }
   } else {
-    const parent = dirname(absTarget)
-    if (existsSync(parent)) {
-      if (lstatSync(parent).isSymbolicLink()) {
-        throw new ProtocolError('E_FORBIDDEN', 'symlinks are forbidden in plugin storage')
+    // Walk up to nearest existing ancestor to catch symlinked intermediate directories
+    let cur = dirname(absTarget)
+    while (cur && cur !== dirname(cur)) {
+      if (existsSync(cur)) {
+        let realAncestor: string
+        try {
+          if (lstatSync(cur).isSymbolicLink()) {
+            throw new ProtocolError('E_FORBIDDEN', 'symlinks are forbidden in plugin storage')
+          }
+          realAncestor = realpathSync(cur)
+        } catch (err) {
+          if (err instanceof ProtocolError) throw err
+          throw new ProtocolError('E_FORBIDDEN', 'plugin storage ancestor could not be verified')
+        }
+        const ancestorRel = relative(realRoot, realAncestor)
+        if (realAncestor !== realRoot && (ancestorRel.startsWith('..') || ancestorRel.includes(`..${sep}`) || isAbsolute(ancestorRel))) {
+          throw new ProtocolError('E_FORBIDDEN', 'plugin storage parent realpath escaped isolated root')
+        }
+        break
       }
-      const realParent = realpathSync(parent)
-      const parentRel = relative(realRoot, realParent)
-      if (realParent !== realRoot && (parentRel.startsWith('..') || parentRel.includes(`..${sep}`))) {
-        throw new ProtocolError('E_FORBIDDEN', 'plugin storage parent realpath escaped isolated root')
-      }
+      if (cur === absRoot) break
+      cur = dirname(cur)
     }
   }
   return absTarget
@@ -407,7 +431,11 @@ export class PluginStorageService {
     if (!SAFE_BLOB_ID_RE.test(blobId)) {
       throw new ProtocolError('E_VALIDATION', `invalid blobId "${blobId}"`)
     }
-    const cleanMime = mimeType.trim().slice(0, 120) || 'application/octet-stream'
+    const trimmedMime = mimeType.trim().slice(0, 120)
+    if (trimmedMime && !SAFE_MIME_RE.test(trimmedMime)) {
+      throw new ProtocolError('E_VALIDATION', `invalid blob mimeType "${trimmedMime}"`)
+    }
+    const cleanMime = trimmedMime || 'application/octet-stream'
     const sha256 = createHash('sha256').update(data).digest('hex')
     const blobDir = this.getPluginBlobsDir(pluginId)
     mkdirSync(blobDir, { recursive: true })
@@ -448,6 +476,79 @@ export class PluginStorageService {
       sensitivity,
       meta,
       createdAt: now,
+    }
+  }
+
+  async blobMeta(pluginId: string, blobId: string): Promise<{ meta: PluginBlobMeta; filePath: string; totalBytes: number } | null> {
+    this.assertPermission(pluginId, 'storage:blobs')
+    if (!SAFE_BLOB_ID_RE.test(blobId)) throw new ProtocolError('E_VALIDATION', 'invalid blobId')
+    const row = (await this.db.query<{
+      plugin_id: string; blob_id: string; mime_type: string; size_bytes: number; sha256: string; storage_rel_path: string; sensitivity: DataSensitivity; meta_json: Record<string, unknown>; created_at: number
+    }>(
+      `SELECT plugin_id, blob_id, mime_type, size_bytes, sha256, storage_rel_path, sensitivity, meta_json, created_at
+         FROM plugin_blobs
+        WHERE plugin_id = $1 AND blob_id = $2
+        LIMIT 1`,
+      [pluginId, blobId],
+    )).rows[0]
+    if (!row) return null
+    const blobDir = this.getPluginBlobsDir(pluginId)
+    const filePath = assertWithinRoot(blobDir, join(blobDir, row.blob_id))
+    if (!existsSync(filePath)) return null
+    const totalBytes = statSync(filePath).size
+    return {
+      meta: {
+        pluginId: row.plugin_id,
+        blobId: row.blob_id,
+        mimeType: row.mime_type,
+        sizeBytes: totalBytes,
+        sha256: row.sha256,
+        storageRelPath: row.storage_rel_path,
+        sensitivity: row.sensitivity,
+        meta: row.meta_json ?? {},
+        createdAt: Number(row.created_at),
+      },
+      filePath,
+      totalBytes,
+    }
+  }
+
+  async openBlobReadStream(
+    pluginId: string,
+    blobId: string,
+    range?: { start: number; end: number },
+  ): Promise<{ meta: PluginBlobMeta; totalBytes: number; start: number; end: number; stream: ReadStream } | null> {
+    const info = await this.blobMeta(pluginId, blobId)
+    if (!info) return null
+    const openFlags = fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0)
+    let fh: Awaited<ReturnType<typeof fsOpen>> | undefined
+    try {
+      fh = await fsOpen(info.filePath, openFlags)
+      const st = await fh.stat()
+      if (!st.isFile()) {
+        await fh.close().catch(() => undefined)
+        return null
+      }
+      const totalBytes = st.size
+      const meta: PluginBlobMeta = { ...info.meta, sizeBytes: totalBytes }
+      if (range) {
+        if (range.start < 0 || range.end < range.start || range.end >= totalBytes) {
+          await fh.close().catch(() => undefined)
+          throw new ProtocolError('E_VALIDATION', 'invalid blob byte range')
+        }
+        const stream = fh.createReadStream({ start: range.start, end: range.end, autoClose: true })
+        return { meta, totalBytes, start: range.start, end: range.end, stream }
+      }
+      const end = Math.max(0, totalBytes - 1)
+      const stream = fh.createReadStream({ autoClose: true })
+      return { meta, totalBytes, start: 0, end, stream }
+    } catch (err) {
+      await fh?.close().catch(() => undefined)
+      if (err instanceof ProtocolError) throw err
+      const code = (err as NodeJS.ErrnoException | null)?.code
+      if (code === 'ENOENT' || code === 'ENOTDIR') return null
+      if (code === 'ELOOP') throw new ProtocolError('E_FORBIDDEN', 'symlinks are forbidden in plugin storage')
+      throw err
     }
   }
 

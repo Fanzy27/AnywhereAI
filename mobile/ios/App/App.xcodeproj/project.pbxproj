@@ -15,12 +15,10 @@
 		AA51E3032F0000010016851F /* MainViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA51E3022F0000010016851F /* MainViewController.swift */; };
 		AA7701012F0000010016851F /* AnywhereWidgetPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7700012F0000010016851F /* AnywhereWidgetPlugin.swift */; };
 		AA7701022F0000010016851F /* WidgetSharedModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7700022F0000010016851F /* WidgetSharedModels.swift */; };
-		AA7701032F0000010016851F /* WidgetMarkdownParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7700032F0000010016851F /* WidgetMarkdownParser.swift */; };
 		AA7701042F0000010016851F /* WidgetSharedStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7700042F0000010016851F /* WidgetSharedStore.swift */; };
 		AA7701052F0000010016851F /* WidgetHubFetcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7700052F0000010016851F /* WidgetHubFetcher.swift */; };
 		AA7701112F0000010016851F /* AnywhereAIWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7700062F0000010016851F /* AnywhereAIWidgets.swift */; };
 		AA7701122F0000010016851F /* WidgetSharedModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7700022F0000010016851F /* WidgetSharedModels.swift */; };
-		AA7701132F0000010016851F /* WidgetMarkdownParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7700032F0000010016851F /* WidgetMarkdownParser.swift */; };
 		AA7701142F0000010016851F /* WidgetSharedStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7700042F0000010016851F /* WidgetSharedStore.swift */; };
 		AA7701152F0000010016851F /* WidgetHubFetcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7700052F0000010016851F /* WidgetHubFetcher.swift */; };
 		AA7701202F0000010016851F /* AnywhereAIWidgetExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = AA7700102F0000010016851F /* AnywhereAIWidgetExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -64,7 +62,6 @@
 		AA51E3022F0000010016851F /* MainViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainViewController.swift; sourceTree = "<group>"; };
 		AA7700012F0000010016851F /* AnywhereWidgetPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnywhereWidgetPlugin.swift; sourceTree = "<group>"; };
 		AA7700022F0000010016851F /* WidgetSharedModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetSharedModels.swift; sourceTree = "<group>"; };
-		AA7700032F0000010016851F /* WidgetMarkdownParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetMarkdownParser.swift; sourceTree = "<group>"; };
 		AA7700042F0000010016851F /* WidgetSharedStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetSharedStore.swift; sourceTree = "<group>"; };
 		AA7700052F0000010016851F /* WidgetHubFetcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetHubFetcher.swift; sourceTree = "<group>"; };
 		AA7700062F0000010016851F /* AnywhereAIWidgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnywhereAIWidgets.swift; sourceTree = "<group>"; };
@@ -144,7 +141,6 @@
 			isa = PBXGroup;
 			children = (
 				AA7700022F0000010016851F /* WidgetSharedModels.swift */,
-				AA7700032F0000010016851F /* WidgetMarkdownParser.swift */,
 				AA7700042F0000010016851F /* WidgetSharedStore.swift */,
 				AA7700052F0000010016851F /* WidgetHubFetcher.swift */,
 			);
@@ -279,7 +275,6 @@
 				AA51E3032F0000010016851F /* MainViewController.swift in Sources */,
 				AA7701012F0000010016851F /* AnywhereWidgetPlugin.swift in Sources */,
 				AA7701022F0000010016851F /* WidgetSharedModels.swift in Sources */,
-				AA7701032F0000010016851F /* WidgetMarkdownParser.swift in Sources */,
 				AA7701042F0000010016851F /* WidgetSharedStore.swift in Sources */,
 				AA7701052F0000010016851F /* WidgetHubFetcher.swift in Sources */,
 			);
@@ -291,7 +286,6 @@
 			files = (
 				AA7701112F0000010016851F /* AnywhereAIWidgets.swift in Sources */,
 				AA7701122F0000010016851F /* WidgetSharedModels.swift in Sources */,
-				AA7701132F0000010016851F /* WidgetMarkdownParser.swift in Sources */,
 				AA7701142F0000010016851F /* WidgetSharedStore.swift in Sources */,
 				AA7701152F0000010016851F /* WidgetHubFetcher.swift in Sources */,
 			);

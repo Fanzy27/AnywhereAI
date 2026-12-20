@@ -31,6 +31,7 @@ import { useWindowBarHost, WindowBarProvider } from './WindowBar'
 import { setShellInboxBadge, sidebarScopeForPage, toggleSidebarCollapsed, useSidebarCollapsed } from './sidebarState'
 import { usePrefs } from '../kernel/prefs'
 import { usePluginEnabled } from '../kernel/uiRegistry'
+import { NeedsYouDrawer } from '../features/kernel/NeedsYouDrawer'
 import { computeNativeKeyboardViewport, phoneBackOf, phoneHasLargeTitle, phoneImmersive, phoneOwnBar, phoneTabLabelKey, phoneTabOf, phoneTabsFor, usePhoneDirectPushed } from './phone'
 
 export type NavGroup = 'core' | 'library' | 'system'
@@ -143,9 +144,15 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   const live = useLiveMode()
   const demo = useDemoMode()
   const sourcesEnabled = usePluginEnabled('anywhere.sources')
+  const inboxEnabled = usePluginEnabled('anywhere.inbox')
+  const dailyEnabled = usePluginEnabled('anywhere.daily')
+  const visibleCoreNav = useMemo(
+    () => NAV.filter((n) => n.group === 'core' && (n.id !== 'inbox' || inboxEnabled) && (n.id !== 'today' || dailyEnabled)),
+    [inboxEnabled, dailyEnabled],
+  )
   const livePending = usePendingNotifications({ manageBadge: false })
-  const serverReminders = useServerReminders()
-  useReminderAlerts()
+  const serverReminders = useServerReminders(dailyEnabled)
+  useReminderAlerts(dailyEnabled)
   useWidgetSync()
   useDesktopPetSync()
   const pending = live ? livePending : demo ? inbox.length : 0
@@ -312,12 +319,12 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
         // SHELL-04: Any open overlay, menu, sheet, or mobile pushed layer owns the keyboard — don't switch pages underneath it.
         if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], .ctx-menu, .sheet, .mob-inbox-sheet, .ph-push')) return
         if (e.key === '?') { e.preventDefault(); setShortcutsOpen((v) => !v); return }
-        const idx = Number(e.key); if (idx >= 1 && idx <= 4) navGo(PAGES[idx - 1])
+        const idx = Number(e.key); if (idx >= 1 && idx <= visibleCoreNav.length) navGo(visibleCoreNav[idx - 1]!.id)
         if (e.key === 'c') { e.preventDefault(); setCaptureOpen(true) }
       }
     }
     window.addEventListener('keydown', k); return () => window.removeEventListener('keydown', k)
-  }, [navGo, setCaptureOpen, setCommandOpen])
+  }, [navGo, setCaptureOpen, setCommandOpen, visibleCoreNav])
 
   // Badge as primitives (not an element): the memoized nav items then skip re-rendering on every route change.
   const badgeOf = (id: PageId): { n?: number; tone?: 'alert' | 'plain'; dot?: boolean } => {
@@ -379,7 +386,9 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
       if (window.aaNative?.platform === 'linux') window.aaNative.toggleMaximize?.()
     }
     const tab = phoneTabOf(page, mobileLayoutStyle)
-    const primaryTabs = phoneTabsFor(mobileLayoutStyle)
+    const primaryTabs = phoneTabsFor(mobileLayoutStyle).filter((id) =>
+      (id !== 'inbox' || inboxEnabled) && (id !== 'today' || dailyEnabled),
+    )
     const handlePhoneTabTap = (targetId: PageId, isActiveTab: boolean) => {
       triggerHaptic('light')
       if (isActiveTab) {
@@ -447,7 +456,7 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
       <aside className="sidebar" aria-label={t('shell.nav')}>
         <div className="brand" title="AnywhereAI" aria-hidden><span className="brand-mark"><BrandIcon brand="anywhere" variant="mono" size={18} /></span></div>
         <nav className="side-nav" data-nav-group="core">
-          {NAV.filter((n) => n.group === 'core').map((n) => {
+          {visibleCoreNav.map((n) => {
             const b = badgeOf(n.id)
             const active = page === n.id || (n.id === 'today' && page === 'calendar')
             return <SideItem key={n.id} n={n} active={active} go={navGo} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} />
@@ -600,6 +609,9 @@ function TopStrip({
       <div className="strip-actions" role="group" aria-label={t('shell.pageActions')}>
         <div className="strip-slot strip-tools" ref={refs.tools} />
         <div className="strip-slot strip-primary" ref={refs.primary} />
+        {!phone && (
+          <NeedsYouDrawer go={go} />
+        )}
         {!phone && (
           <TopBarUpdateBadge
             panelWidth={panelWidth}
@@ -756,6 +768,7 @@ function PhoneTopBar({ page, param, fullscreen = false, go, onOpenCommand, refs,
         >
           <Search size={16} strokeWidth={1.9} aria-hidden />
         </button>
+        <NeedsYouDrawer go={go} compact />
         <TopBarUpdateBadge
           panelWidth={0}
           phone

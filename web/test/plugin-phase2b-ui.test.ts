@@ -182,15 +182,15 @@ describe('Phase 2B Frontend ui.draftSessionOptions & community.orca-git v0.9 Pur
     assert.equal(B.buildActiveDraftPluginOptionsPayload(snapDisabled.draftSessionOptions, userEnabled), undefined)
   })
 
-  test('community.orca-git v0.9 Worktree & PR tab validates cleanly as closed 16-primitive sdui/1', () => {
+  test('community.orca-git v1.0 Worktree & PR tab validates cleanly as closed 16-primitive sdui/1 fallback & declares replacesCoreTab', () => {
     const manifest = JSON.parse(readFileSync(resolve(repoRoot, 'plugins/community-orca-git/manifest.json'), 'utf8'))
     assert.equal(manifest.id, 'community.orca-git')
-    assert.equal(manifest.version, '0.9.0')
-    assert.equal(manifest.runtime.web.tier, 'sdui')
+    assert.equal(manifest.version, '1.0.0')
+    assert.equal(manifest.runtime.web.tier, 'sandboxed-webview')
 
     const tab = manifest.contributes.ui.inspectorTabs.find((t: { id: string }) => t.id === 'worktree-pr')
     assert.ok(tab, 'Worktree & PR tab must exist')
-    assert.equal(tab.replacesCoreTab, undefined, 'v0.9 must stay an independent tab (no replacesCoreTab)')
+    assert.equal(tab.replacesCoreTab, 'changes', 'v1.0 replaces core Changes tab (with graceful disable fallback)')
 
     const validation = B.validateSduiViewSpecClient(tab.sdui)
     assert.equal(validation.ok, true, `SDUI validation failed: ${validation.issues.join('; ')}`)

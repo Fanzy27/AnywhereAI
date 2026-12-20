@@ -68,9 +68,15 @@ const IdParam = z.object({ id: Id })
 export interface CalendarSyncRoutesDeps {
   service: CalendarSyncService
   clientAuth: (req: FastifyRequest, need?: 'read' | 'write' | 'full') => Promise<unknown>
+  /** Plugin switch gate invoked STRICTLY AFTER `clientAuth` (no unauthenticated 401/404 oracle). */
+  assertEnabled?: () => void
 }
 
 export function registerCalendarSyncRoutes(app: FastifyInstance, d: CalendarSyncRoutesDeps): void {
+  const auth = async (req: FastifyRequest, need?: 'read' | 'write' | 'full'): Promise<void> => {
+    await d.clientAuth(req, need)
+    d.assertEnabled?.()
+  }
   const parse = <T extends z.ZodType>(schema: T, v: unknown): z.output<T> => {
     const r = schema.safeParse(v)
     if (!r.success) throw new ProtocolError('E_VALIDATION', 'invalid calendar sync request', { issues: issuesOf(r.error) as unknown as JsonValue })
@@ -78,12 +84,12 @@ export function registerCalendarSyncRoutes(app: FastifyInstance, d: CalendarSync
   }
 
   app.get('/api/v1/calendar-sync/sources', async (req) => {
-    await d.clientAuth(req)
+    await auth(req)
     return { accounts: await d.service.listAccounts() }
   })
 
   app.post('/api/v1/calendar-sync/sources', async (req, reply) => {
-    await d.clientAuth(req, 'write')
+    await auth(req, 'write')
     const b = parse(CreateAccountBody, req.body ?? {})
     const account = await d.service.createAccount(b)
     void reply.status(201)
@@ -91,7 +97,7 @@ export function registerCalendarSyncRoutes(app: FastifyInstance, d: CalendarSync
   })
 
   app.patch('/api/v1/calendar-sync/sources/:id', async (req) => {
-    await d.clientAuth(req, 'write')
+    await auth(req, 'write')
     const { id } = parse(IdParam, req.params)
     const b = parse(PatchAccountBody, req.body ?? {})
     const account = await d.service.patchAccount(id, b)
@@ -99,26 +105,26 @@ export function registerCalendarSyncRoutes(app: FastifyInstance, d: CalendarSync
   })
 
   app.delete('/api/v1/calendar-sync/sources/:id', async (req) => {
-    await d.clientAuth(req, 'write')
+    await auth(req, 'write')
     const { id } = parse(IdParam, req.params)
     await d.service.deleteAccount(id)
     return { ok: true }
   })
 
   app.post('/api/v1/calendar-sync/sources/:id/sync', async (req) => {
-    await d.clientAuth(req, 'write')
+    await auth(req, 'write')
     const { id } = parse(IdParam, req.params)
     return d.service.syncAccount(id)
   })
 
   app.get('/api/v1/calendar-sync/conflicts', async (req) => {
-    await d.clientAuth(req)
+    await auth(req)
     const q = parse(ConflictsQuery, req.query ?? {})
     return { conflicts: await d.service.listConflicts({ status: q.status, limit: q.limit }) }
   })
 
   app.post('/api/v1/calendar-sync/conflicts/:id/resolve', async (req) => {
-    await d.clientAuth(req, 'write')
+    await auth(req, 'write')
     const { id } = parse(IdParam, req.params)
     const b = parse(ResolveBody, req.body ?? {})
     const res = await d.service.resolveConflict(id, b.resolution)

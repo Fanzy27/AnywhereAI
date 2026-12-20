@@ -644,10 +644,14 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
 
   // 1. Navigation items
   const sourcesEnabled = isPluginEnabled('anywhere.sources')
+  const inboxEnabled = isPluginEnabled('anywhere.inbox')
+  const dailyEnabled = isPluginEnabled('anywhere.daily')
   const navItems: CommandItem[] = []
   if (allow('nav')) {
     for (const def of NAV_DEFS) {
       if (def.page === 'sources' && !sourcesEnabled) continue
+      if (def.page === 'inbox' && !inboxEnabled) continue
+      if ((def.page === 'today' || def.page === 'calendar') && !dailyEnabled) continue
       const label = t(`nav.${def.page}`)
       const sc = scoreMatch(ql, [label, ...def.aliases])
       if (ql && sc === 0) continue
@@ -731,7 +735,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
         ? t('cmd.action.syncCalendarsSub', { n: input.calendarAccountCount ?? 0 })
         : t('cmd.action.syncCalendarsEmpty'),
       aliases: ['sync', 'calendar sync', '同步日历', '外部日历', 'caldav', 'ics', 'feishu'],
-      visible: true,
+      visible: dailyEnabled,
     },
     {
       id: 'action:toggle-theme',

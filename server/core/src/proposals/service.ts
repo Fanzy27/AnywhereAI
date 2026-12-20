@@ -3628,6 +3628,7 @@ export async function syncAcceptanceFileToVault(
 export async function previewCancelTicket(
   db: Db,
   taskId: string,
+  opts: { inboxActive?: boolean | undefined } = {},
 ): Promise<{
   taskId: string
   linkedTodos: AcceptanceTodoLink[]
@@ -3642,12 +3643,14 @@ export async function previewCancelTicket(
   )).rows
   const allSids = [...new Set([...taskSids, ...boundSess.map((s) => s.id)])]
 
-  const accRows = (await db.query<{ linked_todos: unknown }>(
-    `SELECT linked_todos FROM acceptances
-      WHERE task_id = $1
-         OR EXISTS (SELECT 1 FROM acceptance_tickets at WHERE at.acceptance_id = acceptances.id AND at.ticket_id = $1)`,
-    [taskId],
-  )).rows
+  const accRows = opts.inboxActive !== false
+    ? (await db.query<{ linked_todos: unknown }>(
+        `SELECT linked_todos FROM acceptances
+          WHERE task_id = $1
+             OR EXISTS (SELECT 1 FROM acceptance_tickets at WHERE at.acceptance_id = acceptances.id AND at.ticket_id = $1)`,
+        [taskId],
+      )).rows
+    : []
   let linkedTodos: AcceptanceTodoLink[] = []
   for (const a of accRows) {
     linkedTodos = mergeTodoLinks(linkedTodos, normalizeTodoLinks(a.linked_todos))
@@ -3729,7 +3732,7 @@ export async function previewCancelTicket(
 export async function cancelTicketSafe(
   deps: DecideProposalDeps,
   taskId: string,
-  opts: { reason?: string | undefined; cancelTodos?: boolean | undefined; now?: number | undefined } = {},
+  opts: { reason?: string | undefined; cancelTodos?: boolean | undefined; inboxActive?: boolean | undefined; now?: number | undefined } = {},
 ): Promise<{
   ok: true
   task: Awaited<ReturnType<TaskService['cancel']>>['task']
@@ -3739,7 +3742,8 @@ export async function cancelTicketSafe(
   dirtyFiles: { count: number; files: string[] }
 }> {
   const now = opts.now ?? Date.now()
-  const preview = await previewCancelTicket(deps.db, taskId)
+  const inboxActive = opts.inboxActive ?? deps.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
+  const preview = await previewCancelTicket(deps.db, taskId, { inboxActive })
   const { task } = await deps.tasks.cancel(taskId, opts.reason ?? 'cancelled_by_user')
 
   // 1) Stop bound active sessions and clear wait queue
@@ -3764,22 +3768,24 @@ export async function cancelTicketSafe(
     [taskId, now],
   ).catch(() => undefined)
 
-  // 2) Close any pending acceptance cards for this ticket
-  const closedAcc = (await deps.db.query<{ id: string }>(
-    `UPDATE acceptances
-        SET status = 'rejected',
-            reason = $2,
-            decided_by = 'user',
-            decided_at = $3,
-            updated_at = $3
-      WHERE status = 'pending'
-        AND (
-          task_id = $1
-          OR EXISTS (SELECT 1 FROM acceptance_tickets at WHERE at.acceptance_id = acceptances.id AND at.ticket_id = $1)
-        )
-      RETURNING id`,
-    [taskId, opts.reason ?? '工单已取消', now],
-  )).rows
+  // 2) Close any pending acceptance cards for this ticket (only when `anywhere.inbox` is active)
+  const closedAcc = inboxActive
+    ? (await deps.db.query<{ id: string }>(
+        `UPDATE acceptances
+            SET status = 'rejected',
+                reason = $2,
+                decided_by = 'user',
+                decided_at = $3,
+                updated_at = $3
+          WHERE status = 'pending'
+            AND (
+              task_id = $1
+              OR EXISTS (SELECT 1 FROM acceptance_tickets at WHERE at.acceptance_id = acceptances.id AND at.ticket_id = $1)
+            )
+          RETURNING id`,
+        [taskId, opts.reason ?? '工单已取消', now],
+      )).rows
+    : []
   const closedAcceptances = closedAcc.map((r) => r.id)
 
   // 3) Linked Vault todos: default back to `open` (`state: undefined`), cancel ONLY if `cancelTodos === true`

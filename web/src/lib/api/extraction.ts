@@ -23,6 +23,7 @@ import { hubClient } from './index'
 import { useHub } from './hub'
 import { clientStream } from './clientStream'
 import { markReminderKeysRead } from '../../features/notifications/reminderReadStore'
+import { usePluginEnabled } from '../../kernel/uiRegistry'
 
 // ── mirrored protocol types ───────────────────────────────────────────────────────────────────────────────
 export type CandidateKind = 'doc_patch' | 'todo' | 'task'
@@ -2044,10 +2045,11 @@ const completedInboxStore = new CompletedInboxStore()
 /** Flat completed archive for the Inbox "已完成" tab (acceptances + agent-initiated proposals/confirmations only). */
 export function useCompletedInbox(): LiveCompletedInbox {
   const hub = useHub()
-  const key = hub ? `${hub.url}\u0000${hub.token}` : ''
+  const inboxEnabled = usePluginEnabled('anywhere.inbox')
+  const key = hub && inboxEnabled ? `${hub.url}\u0000${hub.token}` : ''
   useEffect(() => (key ? completedInboxStore.acquire(key) : undefined), [key])
   const snap = useSyncExternalStore(completedInboxStore.subscribe, completedInboxStore.getSnapshot)
-  const refresh = useCallback(() => completedInboxStore.load(), [])
+  const refresh = useCallback(() => (inboxEnabled ? completedInboxStore.load() : Promise.resolve()), [inboxEnabled])
   const live = key !== ''
   return {
     items: live ? snap.items : EMPTY_COMPLETED,

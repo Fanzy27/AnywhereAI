@@ -35,6 +35,8 @@ export interface WorkspaceTab {
   kind: WorkspaceTabKind
   /** Registered plugin Inspector tab id when `kind === 'plugin'`. */
   pluginTabId?: string
+  /** If this plugin tab replaced a core tab (e.g. `"changes"`), persist it so cold-mount fallback always restores Core `Changes`. */
+  replacesCoreTab?: 'changes'
   /** In-tab navigation stack for `files` tabs (`hub` ↔ `changes` ↔ `file`). */
   fileHistory?: FileHistoryEntry[]
   fileHistoryIdx?: number
@@ -385,7 +387,7 @@ export function convertTabTo(
     | { kind: 'subagents' }
     | { kind: 'acceptance' }
     | { kind: 'info' }
-    | { kind: 'plugin'; pluginTabId: string }
+    | { kind: 'plugin'; pluginTabId: string; replacesCoreTab?: 'changes' }
     | { kind: 'browser'; url?: string },
 ): WorkspaceTabMutation {
   const index = state.tabs.findIndex((t) => t.id === tabId)
@@ -445,7 +447,12 @@ export function convertTabTo(
   } else if (target.kind === 'info') {
     replacement = { id: tabId, kind: 'info' }
   } else if (target.kind === 'plugin') {
-    replacement = { id: tabId, kind: 'plugin', pluginTabId: target.pluginTabId }
+    replacement = {
+      id: tabId,
+      kind: 'plugin',
+      pluginTabId: target.pluginTabId,
+      ...(target.replacesCoreTab ? { replacesCoreTab: target.replacesCoreTab } : {}),
+    }
   } else {
     replacement = { id: tabId, kind: 'subagents' }
   }

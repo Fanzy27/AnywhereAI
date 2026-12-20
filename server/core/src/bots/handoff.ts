@@ -409,21 +409,24 @@ export async function writeSwitchHandoffDocument(
   const dateStr = formatDateIso(switchedAt)
   const docPath = `bots/${seg}/handoffs/${dateStr}-${switchId}`
 
+  const inboxActive = hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
   const [turns, accRes, taskRes, wakeRes, recentDocsRes] = await Promise.all([
     sessionId ? extractRecentConversationTurns(hub.db, sessionId, { maxDigests: 10, maxTailEvents: 300, maxCombined: 12 }) : Promise.resolve([]),
-    hub.db.query<{ id: string; title: string; card_kind: string; turn_state: string; updated_at: number }>(
-      `SELECT id, title, card_kind, turn_state, updated_at
-         FROM acceptances
-        WHERE status = 'pending'
-          AND (
-            ($1::text IS NOT NULL AND owner_session_id = $1)
-            OR ($2 = 'chief' AND owner_agent_id IS NULL)
-            OR owner_agent_id = $2
-          )
-        ORDER BY updated_at DESC
-        LIMIT 10`,
-      [sessionId, bot.id],
-    ).catch(() => ({ rows: [] as Array<{ id: string; title: string; card_kind: string; turn_state: string; updated_at: number }> })),
+    inboxActive
+      ? hub.db.query<{ id: string; title: string; card_kind: string; turn_state: string; updated_at: number }>(
+          `SELECT id, title, card_kind, turn_state, updated_at
+             FROM acceptances
+            WHERE status = 'pending'
+              AND (
+                ($1::text IS NOT NULL AND owner_session_id = $1)
+                OR ($2 = 'chief' AND owner_agent_id IS NULL)
+                OR owner_agent_id = $2
+              )
+            ORDER BY updated_at DESC
+            LIMIT 10`,
+          [sessionId, bot.id],
+        ).catch(() => ({ rows: [] as Array<{ id: string; title: string; card_kind: string; turn_state: string; updated_at: number }> }))
+      : Promise.resolve({ rows: [] as Array<{ id: string; title: string; card_kind: string; turn_state: string; updated_at: number }> }),
     hub.db.query<{ id: string; title: string; state: string; progress: number | null; updated_at: number }>(
       `SELECT id, title, state, progress, updated_at
          FROM tasks
@@ -637,17 +640,24 @@ export async function buildPostRebindHandoffSnapshot(
     if (legacyReboundAt <= 0) return undefined
   }
 
+  const inboxRow = (await db.query<{ enabled: boolean; data_state: string }>(
+    `SELECT enabled, data_state FROM installed_plugins WHERE plugin_id = 'anywhere.inbox' LIMIT 1`,
+  ).catch(() => ({ rows: [] as Array<{ enabled: boolean; data_state: string }> }))).rows[0]
+  const inboxActive = !inboxRow || (inboxRow.enabled === true && inboxRow.data_state === 'active')
+
   const [turns, accRes, taskRes] = await Promise.all([
     extractRecentConversationTurns(db, sessionId, { maxDigests: 6, maxTailEvents: 200, maxCombined: 6 }),
-    db.query<{ id: string; title: string; card_kind: string; turn_state: string }>(
-      `SELECT id, title, card_kind, turn_state
-         FROM acceptances
-        WHERE status = 'pending'
-          AND (owner_session_id = $1 OR ($2 = 'chief' AND owner_agent_id IS NULL) OR owner_agent_id = $2)
-        ORDER BY updated_at DESC
-        LIMIT 5`,
-      [sessionId, bot.id],
-    ),
+    inboxActive
+      ? db.query<{ id: string; title: string; card_kind: string; turn_state: string }>(
+          `SELECT id, title, card_kind, turn_state
+             FROM acceptances
+            WHERE status = 'pending'
+              AND (owner_session_id = $1 OR ($2 = 'chief' AND owner_agent_id IS NULL) OR owner_agent_id = $2)
+            ORDER BY updated_at DESC
+            LIMIT 5`,
+          [sessionId, bot.id],
+        ).catch(() => ({ rows: [] as Array<{ id: string; title: string; card_kind: string; turn_state: string }> }))
+      : Promise.resolve({ rows: [] as Array<{ id: string; title: string; card_kind: string; turn_state: string }> }),
     db.query<{ id: string; title: string; state: string }>(
       `SELECT id, title, state
          FROM tasks

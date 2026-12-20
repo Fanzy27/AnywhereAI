@@ -9,6 +9,7 @@ import { hubClient } from './index'
 import { useHub } from './hub'
 import { clientStream } from './clientStream'
 import { docSync } from '../../features/live/docSync'
+import { usePluginEnabled } from '../../kernel/uiRegistry'
 import type { TFn } from '../i18n'
 
 export type CalSyncProvider = 'ics' | 'caldav' | 'feishu' | 'lark' | 'unknown'
@@ -486,17 +487,18 @@ const calendarSyncStore = new CalendarSyncStore()
 
 export function useCalendarSync(): LiveCalendarSyncState {
   const hub = useHub()
-  const key = hub ? `${hub.url}\u0000${hub.token}` : ''
+  const dailyEnabled = usePluginEnabled('anywhere.daily')
+  const key = hub && dailyEnabled ? `${hub.url}\u0000${hub.token}` : ''
   useEffect(() => (key ? calendarSyncStore.acquire(key) : undefined), [key])
   const snap = useSyncExternalStore(calendarSyncStore.subscribe, calendarSyncStore.getSnapshot)
-  const refresh = useCallback(() => calendarSyncStore.load(), [])
+  const refresh = useCallback(() => (dailyEnabled ? calendarSyncStore.load() : Promise.resolve()), [dailyEnabled])
   const live = key !== ''
   const sameHub = live && snap.hubKey === key
   return {
     accounts: sameHub ? snap.data.accounts : [],
     conflicts: sameHub ? snap.data.conflicts : [],
     loading: live ? (sameHub ? snap.loading : true) : false,
-    hydrated: sameHub ? snap.hydrated : false,
+    hydrated: dailyEnabled ? (sameHub ? snap.hydrated : false) : true,
     error: sameHub ? snap.error : null,
     refresh,
     count: sameHub ? snap.data.conflicts.length : 0,

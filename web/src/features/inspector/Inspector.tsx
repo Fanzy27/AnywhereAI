@@ -35,8 +35,12 @@ import { IconButton, cx } from '../../ui'
 import { PaneErrorBoundary } from '../../ui/PaneErrorBoundary'
 import { resolvePluginText } from '../../lib/api/plugins'
 import { SduiPanel } from '../plugins/sdui'
+import { SandboxedPluginWebview } from '../plugins/SandboxedPluginWebview'
+import { emitViewerReveal, emitViewerSelection, requestChatInsertRef } from '../../kernel/selectionRevealBus'
 import {
   matchesInspectorTabContext,
+  resolveCoreTabReplacement,
+  usePluginEnabled,
   useUiContributions,
   type InspectorPluginTabContext,
   type RegisteredInspectorTab,
@@ -565,6 +569,7 @@ export const Inspector = memo(function Inspector({
   acceptanceCtx,
   botInfoCtx,
   pendingAcceptancesCount = 0,
+  sessionPrivacy = 'normal',
   go,
 }: {
   store: InspectorStore
@@ -597,53 +602,149 @@ export const Inspector = memo(function Inspector({
   botInfoCtx?: BotInfoContext
   /** Pending acceptances badge count shown on the Acceptance workspace tab & launcher card. */
   pendingAcceptancesCount?: number
+  /** Active session privacy level for enforcing `session.privacy === 'sensitive'` gate on plugin views. */
+  sessionPrivacy?: 'normal' | 'private' | 'sensitive'
   go: PageProps['go']
 }) {
   const t = useT()
   const lang = useLang()
   const uiContrib = useUiContributions()
+  const inboxEnabled = usePluginEnabled('anywhere.inbox')
   const inspectorSurface: 'chat' | 'inbox' = fullscreenOverlay ? 'inbox' : 'chat'
   const hasProject = Boolean(acceptanceCtx?.projectId || botInfoCtx?.project)
+  const changesReplacement = useMemo(
+    () => resolveCoreTabReplacement('changes', { surface: inspectorSurface, hasProject, sessionPrivacy }, uiContrib),
+    [inspectorSurface, hasProject, sessionPrivacy, uiContrib],
+  )
+  const replacedChangesTabIdsRef = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    if (changesReplacement) {
+      replacedChangesTabIdsRef.current.add(changesReplacement.qualifiedId)
+    }
+  }, [changesReplacement])
   const pluginInspectorTabs = useMemo(() => {
-    const codeTabs = uiContrib.inspectorTabs.filter((tab) =>
-      matchesInspectorTabContext(tab, { surface: inspectorSurface, hasProject }),
-    )
+    const isEnabled = (pid: string) => {
+      if (pid === 'kernel') return true
+      if (uiContrib.disabledPluginIds.has(pid)) return false
+      if (uiContrib.enabledPluginIds.has(pid)) return true
+      if (!uiContrib.loadedFromHub && pid.startsWith('anywhere.')) return true
+      return false
+    }
+    const codeTabs = uiContrib.inspectorTabs.filter((tab) => {
+      if (!isEnabled(tab.pluginId)) return false
+      const tier = tab.trustTier ?? (tab.pluginId.startsWith('anywhere.') ? 'official' : 'community_local')
+      if (sessionPrivacy === 'sensitive' && tier !== 'official') return false
+      return matchesInspectorTabContext(tab, { surface: inspectorSurface, hasProject, sessionPrivacy })
+    })
     const seenIds = new Set(codeTabs.map((tab) => tab.id))
-    const sduiTabs: RegisteredInspectorTab[] = []
+    const manifestTabs: RegisteredInspectorTab[] = []
     for (const raw of uiContrib.serverManifest?.inspectorTabs ?? []) {
-      if (!raw.sdui) continue
+      if (!isEnabled(raw.pluginId)) continue
+      const hasWebview = raw.view?.tier === 'sandboxed-webview' && Boolean(raw.view.entry)
+      const fallbackSdui = raw.sdui ?? raw.view?.mobileFallback ?? raw.view?.sdui
+      if (!hasWebview && !fallbackSdui) continue
       const qualifiedId = `${raw.pluginId}:${raw.id}`
       if (seenIds.has(qualifiedId) || seenIds.has(raw.id)) continue
       const when = raw.when as RegisteredInspectorTab['when'] | undefined
-      const spec = raw.sdui
       const pluginId = raw.pluginId
+      const slug = raw.slug ?? pluginId.split('.').pop() ?? pluginId
+      const trustTier = raw.trustTier ?? (pluginId.startsWith('anywhere.') ? 'official' : 'community_local')
+      if (sessionPrivacy === 'sensitive' && trustTier !== 'official') continue
       const tabDef: RegisteredInspectorTab = {
         id: qualifiedId,
         pluginId,
+        trustTier,
+        replacesCoreTab: raw.replacesCoreTab,
         title: raw.title,
         icon: raw.icon,
         order: raw.order,
         keepMounted: raw.keepMounted,
         when,
-        render: ({ ctx }) => (
-          <SduiPanel
-            pluginId={pluginId}
-            spec={spec}
-            routeParams={{
-              sessionId: ctx.sessionId,
-              deviceId: ctx.deviceId,
-              projectId: ctx.projectId,
-              agentId: ctx.agentId,
-            }}
-          />
-        ),
+        render: ({ ctx }) => {
+          if (hasWebview && raw.view?.entry) {
+            return (
+              <SandboxedPluginWebview
+                pluginId={pluginId}
+                slug={slug}
+                trustTier={trustTier}
+                entry={raw.view.entry}
+                title={resolvePluginText(raw.title, lang) || raw.id}
+                sessionId={ctx.sessionId}
+                sessionPrivacy={ctx.sessionPrivacy ?? 'normal'}
+                mobileFallback={fallbackSdui}
+                routeParams={{
+                  sessionId: ctx.sessionId,
+                  deviceId: ctx.deviceId,
+                  projectId: ctx.projectId,
+                  agentId: ctx.agentId,
+                }}
+                onSelection={(ref) => emitViewerSelection(ref, { sessionPrivacy: ctx.sessionPrivacy })}
+                onNavigate={(hashRoute) => {
+                  if (typeof window !== 'undefined') window.location.hash = hashRoute
+                }}
+              />
+            )
+          }
+          return (
+            <SduiPanel
+              pluginId={pluginId}
+              spec={fallbackSdui!}
+              sessionId={ctx.sessionId}
+              sessionPrivacy={ctx.sessionPrivacy ?? 'normal'}
+              trustTier={trustTier}
+              routeParams={{
+                sessionId: ctx.sessionId,
+                deviceId: ctx.deviceId,
+                projectId: ctx.projectId,
+                agentId: ctx.agentId,
+              }}
+              onHostAction={(action, resolved) => {
+                if (action.kind === 'open_viewer') {
+                  const viewerId = typeof resolved['viewerId'] === 'string' ? resolved['viewerId'] : undefined
+                  const resourceId = typeof resolved['resourceId'] === 'string' ? resolved['resourceId'] : ''
+                  if (viewerId && resourceId) {
+                    emitViewerReveal(
+                      {
+                        pluginId,
+                        trustTier,
+                        viewerId,
+                        resourceId,
+                        locator: resolved['locator'] as Record<string, unknown> | undefined,
+                        sessionId: ctx.sessionId,
+                        openSplit: true,
+                      },
+                      { sessionPrivacy: ctx.sessionPrivacy },
+                    )
+                  }
+                } else if (action.kind === 'chat_insert_ref') {
+                  const ref = resolved['ref'] as Record<string, unknown> | undefined
+                  if (ref && typeof ref['id'] === 'string' && typeof ref['label'] === 'string') {
+                    requestChatInsertRef(
+                      {
+                        kind: typeof ref['kind'] === 'string' ? ref['kind'] : slug,
+                        pluginId,
+                        trustTier,
+                        resourceId: ref['id'],
+                        label: ref['label'],
+                        ...(typeof ref['quote'] === 'string' ? { quote: ref['quote'] } : {}),
+                        ...(ref['locator'] && typeof ref['locator'] === 'object' ? { locator: ref['locator'] as Record<string, unknown> } : {}),
+                        sessionId: ctx.sessionId,
+                      },
+                      { sessionPrivacy: ctx.sessionPrivacy },
+                    )
+                  }
+                }
+              }}
+            />
+          )
+        },
       }
-      if (matchesInspectorTabContext(tabDef, { surface: inspectorSurface, hasProject })) {
-        sduiTabs.push(tabDef)
+      if (matchesInspectorTabContext(tabDef, { surface: inspectorSurface, hasProject, sessionPrivacy })) {
+        manifestTabs.push(tabDef)
       }
     }
-    return [...codeTabs, ...sduiTabs].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
-  }, [uiContrib.inspectorTabs, uiContrib.serverManifest, inspectorSurface, hasProject])
+    return [...codeTabs, ...manifestTabs].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
+  }, [uiContrib, inspectorSurface, hasProject, sessionPrivacy, lang])
   const pluginTabById = useMemo(
     () => new Map(pluginInspectorTabs.map((pt) => [pt.id, pt])),
     [pluginInspectorTabs],
@@ -654,9 +755,10 @@ export const Inspector = memo(function Inspector({
     projectId: acceptanceCtx?.projectId ?? botInfoCtx?.project?.id,
     agentId,
     cwd,
+    sessionPrivacy,
     surface: inspectorSurface,
     hasProject,
-  }), [sessionId, deviceId, acceptanceCtx?.projectId, botInfoCtx?.project?.id, agentId, cwd, inspectorSurface, hasProject])
+  }), [sessionId, deviceId, acceptanceCtx?.projectId, botInfoCtx?.project?.id, agentId, cwd, sessionPrivacy, inspectorSurface, hasProject])
   const activePage = useActivePage()
   const panelRef = useRef<HTMLElement>(null)
   const emptyPanelRef = useRef<HTMLElement>(null)
@@ -676,7 +778,7 @@ export const Inspector = memo(function Inspector({
   const allowSubagents = hasTab('subagents')
   const allowTerminal = hasTab('terminal')
   const allowBrowser = hasTab('browser')
-  const allowAcceptance = hasTab('acceptance')
+  const allowAcceptance = inboxEnabled && hasTab('acceptance')
   const allowInfo = Boolean(botInfoCtx) && hasTab('info')
 
   const [wsState, setWsState] = useState<WorkspaceTabsState>(() =>
@@ -802,14 +904,55 @@ export const Inspector = memo(function Inspector({
   }, [store.fileReq, allowFiles])
 
   // Consume deep-link: openDiff from chat TurnDiffRollup.
+  // When an enabled plugin declares `replacesCoreTab: "changes"` (e.g. `community.orca-git` v1.0),
+  // seamlessly route to that plugin tab; when disabled/uninstalled, falls back to Core `Changes`.
   useEffect(() => {
     const req = store.diffReq
     if (!req || req.id <= lastDiffReqRef.current) return
     lastDiffReqRef.current = req.id
     if (!allowFiles || !allowChanges) return
     setLimitNotice(null)
+    if (changesReplacement) {
+      setWsState((prev) => {
+        const existing = prev.tabs.find((tab) => tab.kind === 'plugin' && tab.pluginTabId === changesReplacement.qualifiedId)
+        if (existing) return selectWorkspaceTab(prev, existing.id)
+        const nextSeq = prev.seq + 1
+        const created: WorkspaceTab = {
+          id: `wt_${nextSeq}`,
+          kind: 'plugin',
+          pluginTabId: changesReplacement.qualifiedId,
+          replacesCoreTab: 'changes',
+        }
+        return { ...prev, tabs: [...prev.tabs, created], activeId: created.id, seq: nextSeq }
+      })
+      return
+    }
     setWsState((prev) => openChangesWorkspaceTab(prev).state)
-  }, [store.diffReq, allowFiles, allowChanges])
+  }, [store.diffReq, allowFiles, allowChanges, changesReplacement])
+
+  // Graceful fallback: if a plugin that replaced Core `Changes` (`replacesCoreTab: "changes"`) is
+  // disabled, uninstalled, or blocked by `session.privacy === 'sensitive'` while its tab is open,
+  // idempotently restore Core `Changes` in place WITHOUT stealing focus if it is a background tab!
+  useEffect(() => {
+    if (!allowFiles || !allowChanges) return
+    const replacedIds = replacedChangesTabIdsRef.current
+    setWsState((prev) => {
+      let next = prev
+      const savedActiveId = prev.activeId
+      let changed = false
+      for (const tab of prev.tabs) {
+        if (tab.kind !== 'plugin' || !tab.pluginTabId) continue
+        const wasReplacedChanges = tab.replacesCoreTab === 'changes' || replacedIds.has(tab.pluginTabId)
+        if (!wasReplacedChanges) continue
+        const stillValidReplacement = changesReplacement?.qualifiedId === tab.pluginTabId && pluginTabById.has(tab.pluginTabId)
+        if (stillValidReplacement) continue
+        next = convertTabTo(next, tab.id, sessionId, { kind: 'files', entry: { view: 'changes' } }).state
+        changed = true
+      }
+      if (!changed) return prev
+      return { ...next, activeId: savedActiveId }
+    })
+  }, [allowFiles, allowChanges, changesReplacement, pluginTabById, sessionId])
 
   // Consume deep-link: openDirectory from chat or folder citations.
   useEffect(() => {
@@ -982,7 +1125,7 @@ export const Inspector = memo(function Inspector({
       | { kind: 'subagents' }
       | { kind: 'acceptance' }
       | { kind: 'info' }
-      | { kind: 'plugin'; pluginTabId: string }
+      | { kind: 'plugin'; pluginTabId: string; replacesCoreTab?: 'changes' }
       | { kind: 'browser'; url?: string },
   ) => {
     setWsState((prev) => {
@@ -1264,7 +1407,14 @@ export const Inspector = memo(function Inspector({
               onPickBrowser={(url) => handleConvertActive({ kind: 'browser', ...(url ? { url } : {}) })}
               onPickSubagents={() => handleConvertActive({ kind: 'subagents' })}
               onPickAcceptance={() => handleConvertActive({ kind: 'acceptance' })}
-              onPickPluginTab={(pluginTabId) => handleConvertActive({ kind: 'plugin', pluginTabId })}
+              onPickPluginTab={(pluginTabId) => {
+                const reg = pluginTabById.get(pluginTabId)
+                handleConvertActive({
+                  kind: 'plugin',
+                  pluginTabId,
+                  ...(reg?.replacesCoreTab ? { replacesCoreTab: reg.replacesCoreTab } : {}),
+                })
+              }}
               onPickFile={(req) => store.openFile(req, { inCurrentTab: true })}
               onPickPresented={(key) => store.openPresented(key, { inCurrentTab: true })}
               onJumpPath={(path) => {
@@ -1292,6 +1442,21 @@ export const Inspector = memo(function Inspector({
               searchFocusTick={filesSearchTick}
               dirJumpReq={dirJumpReq}
               onNavigate={(next) => {
+                if (next.view === 'changes' && changesReplacement) {
+                  setWsState((prev) => {
+                    const existing = prev.tabs.find((tab) => tab.kind === 'plugin' && tab.pluginTabId === changesReplacement.qualifiedId)
+                    if (existing) return selectWorkspaceTab(prev, existing.id)
+                    const nextSeq = prev.seq + 1
+                    const created: WorkspaceTab = {
+                      id: `wt_${nextSeq}`,
+                      kind: 'plugin',
+                      pluginTabId: changesReplacement.qualifiedId,
+                      replacesCoreTab: 'changes',
+                    }
+                    return { ...prev, tabs: [...prev.tabs, created], activeId: created.id, seq: nextSeq }
+                  })
+                  return
+                }
                 if (activeWsTab.kind === 'files') setWsState((prev) => pushFileTabEntry(prev, activeWsTab.id, next))
               }}
               onStepHistory={(delta) => {

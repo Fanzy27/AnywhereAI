@@ -364,3 +364,24 @@ contextBridge.exposeInMainWorld('aaDiagnostics', {
     ...(typeof entry.stack === 'string' ? { stack: entry.stack.slice(0, 1200) } : {}),
   } : {}),
 })
+
+// Hardened `aa-plugin://` sandboxed Webview protocol bridge (separate global so `aaNative` 21-key allowlist stays intact; main-frame only).
+contextBridge.exposeInMainWorld('aaPlugin', {
+  prepareWebview: (input) => call('aa:plugin:prepare-webview', input && typeof input === 'object' ? {
+    pluginId: typeof input.pluginId === 'string' ? input.pluginId.slice(0, 85) : '',
+    slug: typeof input.slug === 'string' ? input.slug.slice(0, 24) : '',
+    hubUrl: typeof input.hubUrl === 'string' ? input.hubUrl.slice(0, 500) : '',
+    token: typeof input.token === 'string' ? input.token.slice(0, 500) : '',
+    sessionId: typeof input.sessionId === 'string' ? input.sessionId.slice(0, 128) : '',
+    sessionPrivacy: typeof input.sessionPrivacy === 'string' ? input.sessionPrivacy.slice(0, 24) : 'normal',
+    trustTier: typeof input.trustTier === 'string' ? input.trustTier.slice(0, 24) : 'community_local',
+  } : {}),
+  revokeWebview: (input) => call('aa:plugin:revoke-webview', input && typeof input === 'object' ? {
+    origin: typeof input.origin === 'string' ? input.origin.slice(0, 160) : '',
+    nonce: typeof input.nonce === 'string' ? input.nonce.slice(0, 128) : '',
+  } : {}),
+  clearStorage: (input) => call('aa:plugin:clear-storage', input && typeof input === 'object' ? {
+    slug: typeof input.slug === 'string' ? input.slug.slice(0, 24) : '',
+    hubUrl: typeof input.hubUrl === 'string' ? input.hubUrl.slice(0, 500) : '',
+  } : {}),
+})

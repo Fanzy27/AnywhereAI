@@ -1,15 +1,15 @@
 {
   "id": "community.orca-git",
   "slug": "orcagit",
-  "version": "0.9.0",
-  "pluginApiVersion": "0.2-beta",
+  "version": "1.0.0",
+  "pluginApiVersion": "0.3-rc",
   "displayName": {
     "zh": "Orca Git & Worktree 工作流",
     "en": "Orca Git & Worktree DevOps"
   },
   "description": {
-    "zh": "每会话隔离 Git Worktree、纯 SDUI Worktree & PR 面板、安全 Git 动词与每项目 PR 审查 Bot（v0.9 纯 SDUI 版）。",
-    "en": "Isolated git worktrees per session, pure sdui/1 Worktree & PR inspector tab, hardened git verbs, and per-project PR Reviewer Bot (v0.9)."
+    "zh": "每会话隔离 Git Worktree、沙箱 Webview Diff 查看器（替换核心 Changes 并在停用时自动恢复）、安全 Git 动词与每项目 PR 审查 Bot（v1.0）。",
+    "en": "Isolated git worktrees per session, sandboxed Webview Diff viewer replacing Core Changes (with graceful disable fallback), hardened git verbs, and PR Reviewer Bot (v1.0)."
   },
   "author": {
     "name": "AnywhereAI Community",
@@ -44,7 +44,8 @@
       "memoryLimitMb": 160
     },
     "web": {
-      "tier": "sdui",
+      "tier": "sandboxed-webview",
+      "assetsDir": "./web-dist",
       "sduiFile": "./manifest.json"
     }
   },
@@ -94,7 +95,7 @@
     "provides": [
       {
         "id": "git.devops",
-        "version": "0.9.0",
+        "version": "1.0.0",
         "methods": [
           "listWorktrees",
           "getSessionBranch",
@@ -176,9 +177,13 @@
           },
           "icon": "git-branch",
           "order": 25,
+          "replacesCoreTab": "changes",
           "when": {
             "surfaces": [
               "chat"
+            ],
+            "workspaceContains": [
+              ".git"
             ]
           },
           "keepMounted": false,
@@ -525,6 +530,727 @@
                 }
               ]
             }
+          },
+          "view": {
+            "tier": "sandboxed-webview",
+            "entry": "worktree-diff.html",
+            "mobileFallback": {
+              "schemaVersion": "sdui/1",
+              "dataEndpoint": "sessions/:sessionId/worktree-pr",
+              "root": {
+                "type": "Tabs",
+                "tabs": [
+                  {
+                    "id": "status",
+                    "label": {
+                      "zh": "状态与 Diff",
+                      "en": "Status & Diff"
+                    },
+                    "content": {
+                      "type": "Stack",
+                      "direction": "col",
+                      "gap": "md",
+                      "children": [
+                        {
+                          "type": "Grid",
+                          "cols": 3,
+                          "children": [
+                            {
+                              "type": "StatMetric",
+                              "label": {
+                                "zh": "当前分支",
+                                "en": "Branch"
+                              },
+                              "value": "$.branch",
+                              "tone": "ok"
+                            },
+                            {
+                              "type": "StatMetric",
+                              "label": {
+                                "zh": "未提交改动",
+                                "en": "Changed Files"
+                              },
+                              "value": "$.changedCount",
+                              "tone": "warn"
+                            },
+                            {
+                              "type": "StatMetric",
+                              "label": {
+                                "zh": "领先 / 落后",
+                                "en": "Ahead / Behind"
+                              },
+                              "value": "$.aheadBehind",
+                              "tone": "neutral"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "KeyValueList",
+                          "items": [
+                            {
+                              "label": {
+                                "zh": "基线分支",
+                                "en": "Base Ref"
+                              },
+                              "value": "$.baseRef",
+                              "mono": true
+                            },
+                            {
+                              "label": {
+                                "zh": "工作区路径",
+                                "en": "Worktree Path"
+                              },
+                              "value": "$.worktreePath",
+                              "mono": true
+                            },
+                            {
+                              "label": {
+                                "zh": "分配状态",
+                                "en": "Allocation"
+                              },
+                              "value": "$.allocationStatus"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "CodeDiffBlock",
+                          "diffPath": "$.unifiedDiff",
+                          "language": "diff",
+                          "maxLines": 200
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "worktrees",
+                    "label": {
+                      "zh": "Worktrees",
+                      "en": "Worktrees"
+                    },
+                    "content": {
+                      "type": "Stack",
+                      "direction": "col",
+                      "gap": "md",
+                      "children": [
+                        {
+                          "type": "DataList",
+                          "itemsPath": "$.worktrees",
+                          "itemTemplate": {
+                            "type": "Stack",
+                            "direction": "row",
+                            "gap": "sm",
+                            "children": [
+                              {
+                                "type": "Stack",
+                                "direction": "col",
+                                "gap": "xs",
+                                "children": [
+                                  {
+                                    "type": "Text",
+                                    "value": "$.branch",
+                                    "variant": "title",
+                                    "maxLines": 1
+                                  },
+                                  {
+                                    "type": "Text",
+                                    "value": "$.worktreePath",
+                                    "variant": "mono",
+                                    "maxLines": 1
+                                  }
+                                ]
+                              },
+                              {
+                                "type": "Badge",
+                                "label": "$.status",
+                                "tone": "info"
+                              },
+                              {
+                                "type": "ActionButton",
+                                "label": {
+                                  "zh": "移除",
+                                  "en": "Remove"
+                                },
+                                "action": {
+                                  "kind": "api",
+                                  "method": "POST",
+                                  "path": "sessions/:sessionId/worktrees/$.id/remove",
+                                  "bodyTemplate": {
+                                    "confirmDestructive": true
+                                  },
+                                  "confirm": {
+                                    "zh": "确认移除该 Worktree？",
+                                    "en": "Remove this git worktree?"
+                                  }
+                                },
+                                "variant": "danger"
+                              }
+                            ]
+                          },
+                          "searchable": true,
+                          "emptyText": {
+                            "zh": "当前项目暂无活跃隔离 Worktree",
+                            "en": "No active isolated worktrees yet"
+                          }
+                        },
+                        {
+                          "type": "Form",
+                          "fields": {
+                            "branchName": {
+                              "type": "string",
+                              "title": {
+                                "zh": "新分支名",
+                                "en": "Branch Name"
+                              },
+                              "uiWidget": "text"
+                            },
+                            "baseRef": {
+                              "type": "string",
+                              "title": {
+                                "zh": "基线引用",
+                                "en": "Base Ref"
+                              },
+                              "default": "HEAD",
+                              "uiWidget": "text"
+                            },
+                            "forkDirty": {
+                              "type": "boolean",
+                              "title": {
+                                "zh": "复制未提交改动（只读 stash create）",
+                                "en": "Fork uncommitted changes (read-only stash create)"
+                              },
+                              "default": false,
+                              "uiWidget": "toggle"
+                            }
+                          },
+                          "submitLabel": {
+                            "zh": "创建隔离 Worktree",
+                            "en": "Create Worktree"
+                          },
+                          "submitAction": {
+                            "kind": "api",
+                            "method": "POST",
+                            "path": "sessions/:sessionId/worktrees",
+                            "bodyTemplate": {
+                              "branchName": "$.branchName",
+                              "baseRef": "$.baseRef",
+                              "forkDirty": "$.forkDirty"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "pr",
+                    "label": {
+                      "zh": "提交与 PR",
+                      "en": "Commit & PR"
+                    },
+                    "content": {
+                      "type": "Stack",
+                      "direction": "col",
+                      "gap": "md",
+                      "children": [
+                        {
+                          "type": "Form",
+                          "fields": {
+                            "message": {
+                              "type": "string",
+                              "title": {
+                                "zh": "提交说明",
+                                "en": "Commit Message"
+                              },
+                              "uiWidget": "textarea"
+                            },
+                            "stageAll": {
+                              "type": "boolean",
+                              "title": {
+                                "zh": "暂存全部改动",
+                                "en": "Stage all changes"
+                              },
+                              "default": true,
+                              "uiWidget": "toggle"
+                            }
+                          },
+                          "submitLabel": {
+                            "zh": "提交改动",
+                            "en": "Commit Changes"
+                          },
+                          "submitAction": {
+                            "kind": "api",
+                            "method": "POST",
+                            "path": "sessions/:sessionId/commit",
+                            "bodyTemplate": {
+                              "message": "$.message",
+                              "stageAll": "$.stageAll"
+                            }
+                          }
+                        },
+                        {
+                          "type": "Form",
+                          "fields": {
+                            "remoteUrl": {
+                              "type": "string",
+                              "title": {
+                                "zh": "远端 HTTPS 仓库地址",
+                                "en": "Remote HTTPS URL"
+                              },
+                              "uiWidget": "text"
+                            },
+                            "remoteBranch": {
+                              "type": "string",
+                              "title": {
+                                "zh": "远端分支名（可选）",
+                                "en": "Remote Branch (optional)"
+                              },
+                              "uiWidget": "text"
+                            }
+                          },
+                          "submitLabel": {
+                            "zh": "推送当前分支",
+                            "en": "Push Branch"
+                          },
+                          "submitAction": {
+                            "kind": "api",
+                            "method": "POST",
+                            "path": "sessions/:sessionId/push",
+                            "bodyTemplate": {
+                              "remoteUrl": "$.remoteUrl",
+                              "remoteBranch": "$.remoteBranch"
+                            },
+                            "confirm": {
+                              "zh": "确认将当前 Worktree 分支推送至远端？",
+                              "en": "Push the current worktree branch to remote?"
+                            }
+                          }
+                        },
+                        {
+                          "type": "Form",
+                          "fields": {
+                            "title": {
+                              "type": "string",
+                              "title": {
+                                "zh": "PR 标题",
+                                "en": "PR Title"
+                              },
+                              "uiWidget": "text"
+                            },
+                            "baseRef": {
+                              "type": "string",
+                              "title": {
+                                "zh": "目标分支",
+                                "en": "Target Base Branch"
+                              },
+                              "default": "main",
+                              "uiWidget": "text"
+                            },
+                            "body": {
+                              "type": "string",
+                              "title": {
+                                "zh": "PR 描述",
+                                "en": "PR Description"
+                              },
+                              "uiWidget": "textarea"
+                            }
+                          },
+                          "submitLabel": {
+                            "zh": "准备并创建 PR",
+                            "en": "Prepare & Open PR"
+                          },
+                          "submitAction": {
+                            "kind": "api",
+                            "method": "POST",
+                            "path": "sessions/:sessionId/pr",
+                            "bodyTemplate": {
+                              "title": "$.title",
+                              "baseRef": "$.baseRef",
+                              "body": "$.body"
+                            },
+                            "confirm": {
+                              "zh": "确认创建 Pull Request？",
+                              "en": "Create this Pull Request?"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "workspaceViewers": [
+        {
+          "id": "worktree-diff",
+          "title": {
+            "zh": "Worktree Diff 伴读",
+            "en": "Worktree Diff"
+          },
+          "icon": "git-branch",
+          "resourceSchemes": [
+            "worktree"
+          ],
+          "defaultSplitRatio": 0.5,
+          "keepMounted": false,
+          "view": {
+            "tier": "sandboxed-webview",
+            "entry": "worktree-diff.html",
+            "mobileFallback": {
+              "schemaVersion": "sdui/1",
+              "dataEndpoint": "sessions/:sessionId/worktree-pr",
+              "root": {
+                "type": "Tabs",
+                "tabs": [
+                  {
+                    "id": "status",
+                    "label": {
+                      "zh": "状态与 Diff",
+                      "en": "Status & Diff"
+                    },
+                    "content": {
+                      "type": "Stack",
+                      "direction": "col",
+                      "gap": "md",
+                      "children": [
+                        {
+                          "type": "Grid",
+                          "cols": 3,
+                          "children": [
+                            {
+                              "type": "StatMetric",
+                              "label": {
+                                "zh": "当前分支",
+                                "en": "Branch"
+                              },
+                              "value": "$.branch",
+                              "tone": "ok"
+                            },
+                            {
+                              "type": "StatMetric",
+                              "label": {
+                                "zh": "未提交改动",
+                                "en": "Changed Files"
+                              },
+                              "value": "$.changedCount",
+                              "tone": "warn"
+                            },
+                            {
+                              "type": "StatMetric",
+                              "label": {
+                                "zh": "领先 / 落后",
+                                "en": "Ahead / Behind"
+                              },
+                              "value": "$.aheadBehind",
+                              "tone": "neutral"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "KeyValueList",
+                          "items": [
+                            {
+                              "label": {
+                                "zh": "基线分支",
+                                "en": "Base Ref"
+                              },
+                              "value": "$.baseRef",
+                              "mono": true
+                            },
+                            {
+                              "label": {
+                                "zh": "工作区路径",
+                                "en": "Worktree Path"
+                              },
+                              "value": "$.worktreePath",
+                              "mono": true
+                            },
+                            {
+                              "label": {
+                                "zh": "分配状态",
+                                "en": "Allocation"
+                              },
+                              "value": "$.allocationStatus"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "CodeDiffBlock",
+                          "diffPath": "$.unifiedDiff",
+                          "language": "diff",
+                          "maxLines": 200
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "worktrees",
+                    "label": {
+                      "zh": "Worktrees",
+                      "en": "Worktrees"
+                    },
+                    "content": {
+                      "type": "Stack",
+                      "direction": "col",
+                      "gap": "md",
+                      "children": [
+                        {
+                          "type": "DataList",
+                          "itemsPath": "$.worktrees",
+                          "itemTemplate": {
+                            "type": "Stack",
+                            "direction": "row",
+                            "gap": "sm",
+                            "children": [
+                              {
+                                "type": "Stack",
+                                "direction": "col",
+                                "gap": "xs",
+                                "children": [
+                                  {
+                                    "type": "Text",
+                                    "value": "$.branch",
+                                    "variant": "title",
+                                    "maxLines": 1
+                                  },
+                                  {
+                                    "type": "Text",
+                                    "value": "$.worktreePath",
+                                    "variant": "mono",
+                                    "maxLines": 1
+                                  }
+                                ]
+                              },
+                              {
+                                "type": "Badge",
+                                "label": "$.status",
+                                "tone": "info"
+                              },
+                              {
+                                "type": "ActionButton",
+                                "label": {
+                                  "zh": "移除",
+                                  "en": "Remove"
+                                },
+                                "action": {
+                                  "kind": "api",
+                                  "method": "POST",
+                                  "path": "sessions/:sessionId/worktrees/$.id/remove",
+                                  "bodyTemplate": {
+                                    "confirmDestructive": true
+                                  },
+                                  "confirm": {
+                                    "zh": "确认移除该 Worktree？",
+                                    "en": "Remove this git worktree?"
+                                  }
+                                },
+                                "variant": "danger"
+                              }
+                            ]
+                          },
+                          "searchable": true,
+                          "emptyText": {
+                            "zh": "当前项目暂无活跃隔离 Worktree",
+                            "en": "No active isolated worktrees yet"
+                          }
+                        },
+                        {
+                          "type": "Form",
+                          "fields": {
+                            "branchName": {
+                              "type": "string",
+                              "title": {
+                                "zh": "新分支名",
+                                "en": "Branch Name"
+                              },
+                              "uiWidget": "text"
+                            },
+                            "baseRef": {
+                              "type": "string",
+                              "title": {
+                                "zh": "基线引用",
+                                "en": "Base Ref"
+                              },
+                              "default": "HEAD",
+                              "uiWidget": "text"
+                            },
+                            "forkDirty": {
+                              "type": "boolean",
+                              "title": {
+                                "zh": "复制未提交改动（只读 stash create）",
+                                "en": "Fork uncommitted changes (read-only stash create)"
+                              },
+                              "default": false,
+                              "uiWidget": "toggle"
+                            }
+                          },
+                          "submitLabel": {
+                            "zh": "创建隔离 Worktree",
+                            "en": "Create Worktree"
+                          },
+                          "submitAction": {
+                            "kind": "api",
+                            "method": "POST",
+                            "path": "sessions/:sessionId/worktrees",
+                            "bodyTemplate": {
+                              "branchName": "$.branchName",
+                              "baseRef": "$.baseRef",
+                              "forkDirty": "$.forkDirty"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "pr",
+                    "label": {
+                      "zh": "提交与 PR",
+                      "en": "Commit & PR"
+                    },
+                    "content": {
+                      "type": "Stack",
+                      "direction": "col",
+                      "gap": "md",
+                      "children": [
+                        {
+                          "type": "Form",
+                          "fields": {
+                            "message": {
+                              "type": "string",
+                              "title": {
+                                "zh": "提交说明",
+                                "en": "Commit Message"
+                              },
+                              "uiWidget": "textarea"
+                            },
+                            "stageAll": {
+                              "type": "boolean",
+                              "title": {
+                                "zh": "暂存全部改动",
+                                "en": "Stage all changes"
+                              },
+                              "default": true,
+                              "uiWidget": "toggle"
+                            }
+                          },
+                          "submitLabel": {
+                            "zh": "提交改动",
+                            "en": "Commit Changes"
+                          },
+                          "submitAction": {
+                            "kind": "api",
+                            "method": "POST",
+                            "path": "sessions/:sessionId/commit",
+                            "bodyTemplate": {
+                              "message": "$.message",
+                              "stageAll": "$.stageAll"
+                            }
+                          }
+                        },
+                        {
+                          "type": "Form",
+                          "fields": {
+                            "remoteUrl": {
+                              "type": "string",
+                              "title": {
+                                "zh": "远端 HTTPS 仓库地址",
+                                "en": "Remote HTTPS URL"
+                              },
+                              "uiWidget": "text"
+                            },
+                            "remoteBranch": {
+                              "type": "string",
+                              "title": {
+                                "zh": "远端分支名（可选）",
+                                "en": "Remote Branch (optional)"
+                              },
+                              "uiWidget": "text"
+                            }
+                          },
+                          "submitLabel": {
+                            "zh": "推送当前分支",
+                            "en": "Push Branch"
+                          },
+                          "submitAction": {
+                            "kind": "api",
+                            "method": "POST",
+                            "path": "sessions/:sessionId/push",
+                            "bodyTemplate": {
+                              "remoteUrl": "$.remoteUrl",
+                              "remoteBranch": "$.remoteBranch"
+                            },
+                            "confirm": {
+                              "zh": "确认将当前 Worktree 分支推送至远端？",
+                              "en": "Push the current worktree branch to remote?"
+                            }
+                          }
+                        },
+                        {
+                          "type": "Form",
+                          "fields": {
+                            "title": {
+                              "type": "string",
+                              "title": {
+                                "zh": "PR 标题",
+                                "en": "PR Title"
+                              },
+                              "uiWidget": "text"
+                            },
+                            "baseRef": {
+                              "type": "string",
+                              "title": {
+                                "zh": "目标分支",
+                                "en": "Target Base Branch"
+                              },
+                              "default": "main",
+                              "uiWidget": "text"
+                            },
+                            "body": {
+                              "type": "string",
+                              "title": {
+                                "zh": "PR 描述",
+                                "en": "PR Description"
+                              },
+                              "uiWidget": "textarea"
+                            }
+                          },
+                          "submitLabel": {
+                            "zh": "准备并创建 PR",
+                            "en": "Prepare & Open PR"
+                          },
+                          "submitAction": {
+                            "kind": "api",
+                            "method": "POST",
+                            "path": "sessions/:sessionId/pr",
+                            "bodyTemplate": {
+                              "title": "$.title",
+                              "baseRef": "$.baseRef",
+                              "body": "$.body"
+                            },
+                            "confirm": {
+                              "zh": "确认创建 Pull Request？",
+                              "en": "Create this Pull Request?"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "linkSchemes": [
+        {
+          "scheme": "worktree",
+          "icon": "git-branch",
+          "onClick": {
+            "kind": "open_viewer",
+            "viewerId": "worktree-diff"
           }
         }
       ]

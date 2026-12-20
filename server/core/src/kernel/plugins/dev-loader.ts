@@ -7,7 +7,7 @@
  * never grants `trustTier: 'official'`, and wires Sidecar placement metadata (`devDir`).
  */
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { delimiter, join, relative, resolve, sep } from 'node:path'
+import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { ProtocolError } from '@anywhereai/protocol'
 import type { Log } from '../../util/logger.ts'
 import type { PluginManager } from './manager.ts'
@@ -113,10 +113,32 @@ export async function loadDevPluginsFromDirs(opts: {
           ? { distribution: { ...raw.distribution, builtin: false } }
           : {}),
       }
+      const webAssetsDirRel = sanitizedManifest.runtime?.web?.assetsDir
+      let resolvedWebAssetsDir: string | undefined
+      if (typeof webAssetsDirRel === 'string' && webAssetsDirRel.trim()) {
+        if (webAssetsDirRel.includes('\0') || webAssetsDirRel.includes('\\') || isAbsolute(webAssetsDirRel)) {
+          throw new ProtocolError('E_FORBIDDEN', `dev plugin "${sanitizedManifest.id}" assetsDir must be a relative path within plugin root`)
+        }
+        const candidate = resolve(dir, webAssetsDirRel)
+        const realDir = realpathSync(dir)
+        const lexicalRel = relative(realDir, candidate)
+        if (!lexicalRel || lexicalRel.startsWith('..') || isAbsolute(lexicalRel)) {
+          throw new ProtocolError('E_FORBIDDEN', `dev plugin "${sanitizedManifest.id}" assetsDir escapes plugin directory`)
+        }
+        if (existsSync(candidate)) {
+          const realCandidate = realpathSync(candidate)
+          const rel = relative(realDir, realCandidate)
+          if (!rel || rel.startsWith('..') || isAbsolute(rel) || rel.startsWith('/') || rel.startsWith('\\')) {
+            throw new ProtocolError('E_FORBIDDEN', `dev plugin "${sanitizedManifest.id}" assetsDir symlink escapes plugin directory`)
+          }
+          resolvedWebAssetsDir = realCandidate
+        }
+      }
       const installed = await opts.plugins.installPlugin({
         manifest: sanitizedManifest,
         trustTier: 'community_local',
         enabled: true,
+        ...(resolvedWebAssetsDir ? { webAssetsDir: resolvedWebAssetsDir } : {}),
       })
       if (opts.sidecars && installed.runtimeKind === 'out-of-proc-sidecar') {
         const coreRt = installed.manifest.runtime?.core

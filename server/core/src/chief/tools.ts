@@ -17,6 +17,7 @@ import {
 import { projectConfigDocPath, projectDirOf } from '@anywhereai/protocol'
 import { parseTodos, applyTodoPatch, appendTodo, validateTodos, TODO_SECTION, isRealDate, todoDetailOwnerDir, todoDetailPath, serializeTodoDetailDoc, PACK_IDS, packById, packList, diffAgainstPack, resetPlan, needsConfirm, isHtmlDocPath, extractHtmlTitle, type PackId, type ResetScope, type TodoItem } from '@anywhereai/docs'
 import { engineIdOfAgentDecl, isModeCompatibleWithEngine, isSuperAgent, stripDeviceAgentPrefix, type Hub } from '../hub/hub.ts'
+import { raiseKernelAskUser } from '../kernel/hitl.ts'
 import { checkBotTemplateToolAccess } from '../bots/template-upgrades.ts'
 import type { Db } from '../db/pool.ts'
 import type { Config } from '../config.ts'
@@ -680,26 +681,26 @@ export class ToolRouter {
           limit: z.number().int().min(1).max(100).default(15),
           cursor: z.number().int().min(0).optional(),
         }), (c, a) => this.sessionGrepCall(c, a), DRILLDOWN_CAP),
-      t('agent_send', 'Dispatch to existing/new session (QUEUE-ONLY; agent_stop to interrupt; use agent_ask for read-only questions). Prefer omitting `session` (Smart Router auto-reuses warm sessions) or passing an existing `session` id from `session_list(query=..., include_archived=true)`. Only pass `session="new"` after checking `session_list(query=...)`; overriding a same-task/high-overlap idle session requires `new_session_reason` (otherwise E_WARM_SESSION_EXISTS). Call todo_add first + pass todo_id for deliverable tasks (no_todo_reason for read-only/rework). Never post a progress reply on a pending card right after dispatch—wait for receipt. Give goal/context/constraints/criteria only (never prescribe implementation steps). Managed Projects need project_dispatch.', 'act',
+      t('agent_send', 'Dispatch to existing/new session (QUEUE-ONLY; agent_stop interrupts; agent_ask for read-only). Omit session to auto-reuse warm sessions, or pass an existing id from session_list(query=..., include_archived=true). session="new" over an idle match needs new_session_reason (else E_WARM_SESSION_EXISTS). Pass todo_id for deliverables (or no_todo_reason). Wait for receipt before replying on pending cards. Give goal/constraints/criteria only. Managed Projects use project_dispatch.', 'act',
         z.object({
           ...Opt,
           ...ModelPick,
-          session: z.string().min(1).max(200).optional().describe("Existing session id to continue, omit to let Smart Router auto-reuse warm sessions, or 'new' only after checking session_list(query=...)"),
-          new_session_reason: z.string().trim().min(1).max(400).optional().describe('Required when session="new" intentionally overrides a same-task or high-overlap idle warm session'),
-          message: z.string().min(1).max(20_000).optional().describe('Task prompt (required unless open_only=true or todo_id auto-prompt)'),
-          open_only: z.boolean().default(false).describe('Only open/resume/attach without sending prompt'),
-          open_mode: z.enum(['new', 'resume', 'attach']).optional().describe('With open_only=true or todo_id'),
-          engine_ref: z.string().max(500).optional().describe('Engine ref for resume|attach'),
+          session: z.string().min(1).max(200).optional().describe("Existing session id, omit for auto-reuse, or 'new'"),
+          new_session_reason: z.string().trim().min(1).max(400).optional().describe('Required when session="new" overrides an idle warm session'),
+          message: z.string().min(1).max(20_000).optional().describe('Task prompt (required unless open_only or todo_id auto-prompt)'),
+          open_only: z.boolean().default(false).describe('Open/resume/attach only'),
+          open_mode: z.enum(['new', 'resume', 'attach']).optional(),
+          engine_ref: z.string().max(500).optional(),
           cwd: z.string().min(1).max(4096).optional(),
           title: z.string().max(500).optional(),
           ...PermissionPick,
-          task: Id.optional().describe('Existing Core tk_* task ID only'),
-          todo_id: z.string().min(1).max(100).optional().describe('Vault td_* todo ID (call todo_add first for deliverable tasks)'),
-          no_todo_reason: z.string().trim().min(1).max(300).optional().describe('Reason when omitting todo_id (read-only/rework)'),
-          doc_path: z.string().max(400).optional().describe('Optional Vault doc path hint'),
+          task: Id.optional().describe('Core tk_* task ID'),
+          todo_id: z.string().min(1).max(100).optional().describe('Vault td_* todo ID'),
+          no_todo_reason: z.string().trim().min(1).max(300).optional().describe('Reason when omitting todo_id'),
+          doc_path: z.string().max(400).optional(),
           when: z.enum(['after_turn', 'when_idle']).default('after_turn'),
-          reuse_sessions: z.array(Id).max(5).optional().describe('Historical session IDs whose files_touched + findings are injected into a newly opened session'),
-          auto_reuse_context: z.boolean().optional().describe('Default true: automatically merge relevant prior exploration summaries into newly opened sessions'),
+          reuse_sessions: z.array(Id).max(5).optional().describe('Prior session IDs for context reuse'),
+          auto_reuse_context: z.boolean().optional().describe('Auto-merge prior exploration summaries (default true)'),
           reply_to: z.enum(['chief', 'bot', 'user']).optional(),
           from_session: Id.optional(),
           ...OutboundAttachmentsPick,
@@ -1265,6 +1266,18 @@ export class ToolRouter {
           id: Id.optional(),
           params: z.record(z.string(), z.unknown()).optional(),
         }), (c, a) => this.customSourceCall(c, a)),
+      t('ask_user', 'Microkernel HITL tool: ask the human a durable structured question on a session timeline (always available even when anywhere.inbox is disabled or uninstalled).', 'act',
+        z.object({
+          session: Id.optional().describe('Target session id (aliases: session_id; defaults to caller active session when omitted)'),
+          question: z.string().min(1).max(4_000),
+          title: z.string().max(120).optional(),
+          options: z.array(z.object({
+            id: z.string().max(64).optional(),
+            label: z.string().min(1).max(200),
+            description: z.string().max(500).optional(),
+          })).max(10).optional(),
+          allow_free_text: z.boolean().optional(),
+        }), (c, a) => this.askUserCall(c, a)),
       t('notify_anywhere', 'Send a short one-way note to your configured supervisor (default: built-in Chief Anywhere, or the supervisor configured in bots/org.md). Bounded and rate-limited.', 'act',
         z.object({ kind: z.enum(['note', 'question', 'blocker', 'done']), subject: z.string().min(1).max(200), text: z.string().min(1).max(2_000), refs: z.array(z.record(z.string(), z.unknown())).max(10).default([]) }), async (c, a) => {
           const from = this.callerAgentIdOf(c) ?? 'anywhere'
@@ -1550,8 +1563,26 @@ export class ToolRouter {
   async listFor(principal: Principal, opts?: { skipAdaptiveFilter?: boolean }): Promise<ToolInfo[]> {
     const skipAdaptive = opts?.skipAdaptiveFilter === true
       || (principal.kind === 'token' && principal.tokenId.startsWith('tok_injection_'))
-    const filterPluginEnabled = (tools: ToolInfo[]): ToolInfo[] =>
-      tools.filter((t) => !this.hub.plugins?.isOfficialToolDisabled(t.name))
+    const inboxDisabled = this.hub.plugins?.isBootstrapped === true && !this.hub.plugins.isEnabled('anywhere.inbox')
+    const canAutoExposeAskUser =
+      principal.kind === 'admin'
+      || (principal.kind === 'token' && (
+        principal.botKind === undefined
+        || principal.botKind === 'chief'
+        || principal.botKind === 'project'
+        || principal.botKind === 'custom'
+        || principal.botKind === 'external'
+      ))
+    const filterPluginEnabled = (tools: ToolInfo[]): ToolInfo[] => {
+      const active = tools.filter((t) => !this.hub.plugins?.isOfficialToolDisabled(t.name))
+      // When `anywhere.inbox` is disabled/uninstalled, automatically expose permanent Kernel `ask_user`
+      // to interactive principals (never monitor/reporter) without breaking legacy tool count assertions when Inbox is enabled.
+      if (inboxDisabled && canAutoExposeAskUser && !active.some((t) => t.name === 'ask_user')) {
+        const askTool = this.list().find((t) => t.name === 'ask_user')
+        if (askTool) active.push(askTool)
+      }
+      return active
+    }
     const applyAdaptive = async (rawTools: ToolInfo[]): Promise<ToolInfo[]> => {
       const tools = filterPluginEnabled(rawTools)
       if (skipAdaptive) return tools
@@ -1619,6 +1650,14 @@ export class ToolRouter {
   }
 
   private async toolAllowed(principal: Principal, name: string): Promise<boolean> {
+    // Kernel HITL `ask_user` is ALWAYS permitted for interactive bots and admin callers regardless of `anywhere.inbox`.
+    if (name === 'ask_user') {
+      if (principal.kind === 'admin') return true
+      if (principal.kind === 'token') {
+        const bk = principal.botKind
+        return bk === undefined || bk === 'chief' || bk === 'project' || bk === 'custom' || bk === 'external'
+      }
+    }
     const customBotId = this.customSubordinateBotIdOf(principal)
     if (customBotId !== undefined) {
       if (CUSTOM_BOT_DEFAULT_TOOL_SET.has(name)) return true
@@ -1671,7 +1710,7 @@ export class ToolRouter {
     }
     const customBotId = this.customSubordinateBotIdOf(principal)
     if (principal.kind === 'token' && principal.projectId !== undefined) {
-      if (!PROJECT_BOT_TOOL_SET.has(name)) {
+      if (name !== 'ask_user' && !PROJECT_BOT_TOOL_SET.has(name)) {
         return toToolError(new ProtocolError('E_FORBIDDEN', `tool ${name} is forbidden for project bots`))
       }
       try {
@@ -5391,11 +5430,11 @@ export class ToolRouter {
         })
         this.clearChannelFault(deviceId, agentId)
         if (a.task) await this.d.tasks.bindSession(a.task, sess.id, { userInitiated: callerIsUserInitiated })
-        await markCardReworkingForDispatch(this.hub.db, {
+        await this.hub.outbox.emit('dispatch.created', {
           sessionId: sess.id,
-          taskId: finalTaskId,
-          now: this.now(),
-        }).catch(() => undefined)
+          ...(finalTaskId ? { taskId: finalTaskId } : {}),
+          source: 'agent_send',
+        }, { aggregateKind: 'session', aggregateId: sess.id, now: this.now() }).catch(() => undefined)
         let exemption: Record<string, unknown> | undefined
         const hints: string[] = []
         if (res.landed === 'queue') {
@@ -6927,6 +6966,7 @@ export class ToolRouter {
   }): Promise<{ id: string; title: string; cardKind: string; turnState: string } | undefined> {
     const clauses: string[] = []
     const params: unknown[] = []
+    if (!this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')) return undefined
     const add = (v: unknown): string => {
       params.push(v)
       return `$${String(params.length)}`
@@ -9079,12 +9119,12 @@ export class ToolRouter {
         deliveryLanded = true
         this.clearChannelFault(dev.id, agentId)
         await this.d.tasks.bindSession(task.id, sessionId, { userInitiated: callerIsUserInitiated })
-        await markCardReworkingForDispatch(this.hub.db, {
+        await this.hub.outbox.emit('dispatch.created', {
           sessionId,
           taskId: task.id,
           todoIds: [todo.id],
-          now: this.now(),
-        }).catch(() => undefined)
+          source: 'todo_launch',
+        }, { aggregateKind: 'task', aggregateId: task.id, now: this.now() }).catch(() => undefined)
         await this.d.ledger.outcome(lc, 'delivered', intent, `landed: ${delivered.landed}`, {
           landed: delivered.landed,
           input_id: delivered.inputId,
@@ -10817,6 +10857,102 @@ export class ToolRouter {
       }
       })
     })
+  }
+  private async askUserCall(c: Ctx, raw: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const question = typeof raw['question'] === 'string' ? raw['question'].trim() : ''
+    if (!question) throw new ProtocolError('E_VALIDATION', 'question is required')
+    const explicitSession = typeof raw['session'] === 'string' && raw['session'].trim()
+      ? raw['session'].trim()
+      : (typeof raw['session_id'] === 'string' && raw['session_id'].trim() ? raw['session_id'].trim() : undefined)
+
+    const scope = await this.requireProjectScope(c.principal)
+    const customBotId = this.customSubordinateBotIdOf(c.principal)
+    const callerBotId = this.callerAgentIdOf(c)
+
+    let sessionId = explicitSession
+    if (sessionId) {
+      const targetRow = await this.hub.store.require(sessionId)
+      if (scope) {
+        const sameProject = targetRow.project_id === scope.projectId || targetRow.id === scope.botSessionId
+        if (!sameProject) {
+          throw new ProtocolError('E_FORBIDDEN', `project bot cannot raise ask_user on session "${sessionId}" outside its project`)
+        }
+        if (targetRow.privacy !== 'normal' && targetRow.id !== scope.botSessionId) {
+          throw new ProtocolError('E_FORBIDDEN', `project bot cannot raise ask_user on non-normal privacy session "${sessionId}"`)
+        }
+      } else if (customBotId !== undefined) {
+        const owned = targetRow.bot_id === customBotId || targetRow.agent_id === customBotId
+        if (!owned) {
+          throw new ProtocolError('E_FORBIDDEN', `subordinate bot "${customBotId}" cannot raise ask_user on unrelated session "${sessionId}"`)
+        }
+      } else if (c.principal.kind === 'token' && c.principal.agent === true && targetRow.privacy === 'sensitive') {
+        const owned = callerBotId !== undefined && (targetRow.bot_id === callerBotId || targetRow.agent_id === callerBotId)
+        if (!owned) {
+          throw new ProtocolError('E_FORBIDDEN', `agent cannot raise ask_user on sensitive session "${sessionId}"`)
+        }
+      }
+    } else {
+      if (scope) {
+        if (scope.botSessionId) {
+          sessionId = scope.botSessionId
+        } else {
+          const projSess = (await this.hub.db.query<{ id: string }>(
+            `SELECT id FROM sessions
+              WHERE kind = 'normal' AND worker = false AND state <> 'archived'
+                AND privacy = 'normal' AND project_id = $1
+              ORDER BY last_at DESC LIMIT 1`,
+            [scope.projectId],
+          )).rows[0]
+          sessionId = projSess?.id
+        }
+      } else if (customBotId !== undefined) {
+        if (this.hub.botRegistry) {
+          const bot = await this.hub.botRegistry.getBot(customBotId).catch(() => undefined)
+          if (bot?.primarySessionId) sessionId = bot.primarySessionId
+        }
+        if (!sessionId) {
+          const ownedSess = (await this.hub.db.query<{ id: string }>(
+            `SELECT id FROM sessions
+              WHERE kind = 'normal' AND worker = false AND state <> 'archived'
+                AND privacy = 'normal' AND (bot_id = $1 OR agent_id = $1)
+              ORDER BY last_at DESC LIMIT 1`,
+            [customBotId],
+          )).rows[0]
+          sessionId = ownedSess?.id
+        }
+      } else {
+        if (callerBotId && this.hub.botRegistry) {
+          const bot = await this.hub.botRegistry.getBot(callerBotId).catch(() => undefined)
+          if (bot?.primarySessionId) sessionId = bot.primarySessionId
+        }
+        if (!sessionId) {
+          const latest = (await this.hub.db.query<{ id: string }>(
+            `SELECT id FROM sessions
+              WHERE kind = 'normal' AND worker = false AND state <> 'archived'
+                AND privacy = 'normal'
+              ORDER BY last_at DESC LIMIT 1`,
+          )).rows[0]
+          sessionId = latest?.id
+        }
+      }
+    }
+    if (!sessionId) {
+      throw new ProtocolError('E_NOT_FOUND', 'no authorized target session found for ask_user')
+    }
+    const opts = Array.isArray(raw['options'])
+      ? (raw['options'] as Array<{ id?: string; label: string; description?: string }>)
+      : undefined
+    return raiseKernelAskUser(
+      { store: this.hub.store, fanout: this.hub.fanout, now: this.now },
+      {
+        sessionId,
+        question,
+        ...(typeof raw['title'] === 'string' ? { title: raw['title'] } : {}),
+        ...(opts ? { options: opts } : {}),
+        ...(typeof raw['allow_free_text'] === 'boolean' ? { allowFreeText: raw['allow_free_text'] } : {}),
+        actor: c.actor,
+      },
+    ) as unknown as Record<string, unknown>
   }
 }
 

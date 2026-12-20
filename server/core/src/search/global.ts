@@ -493,7 +493,40 @@ export async function runGlobalSearch(
 
   const searchTodosBucket = async (): Promise<GlobalSearchTodoHit[]> => {
     if (!types.has('todo')) return []
+    if (!deps.hub.plugins.isActiveOrUnbootstrapped('anywhere.daily')) return []
     const todos: GlobalSearchTodoHit[] = []
+    const seenIds = new Set<string>()
+    // Query SQL single-SSOT `daily_todos` first (excluding sealed/private)
+    if (deps.hub.daily) {
+      const sqlTodos = await deps.hub.daily.listTodos({
+        search: ql,
+        includePrivate: false,
+        includeSealed: false,
+        limit,
+      }).catch(() => [])
+      for (const item of sqlTodos) {
+        seenIds.add(item.id)
+        const mappedPrio: 'high' | 'medium' | 'low' | undefined =
+          item.priority === 'p0' || item.priority === 'p1'
+            ? 'high'
+            : item.priority === 'p2'
+              ? 'medium'
+              : item.priority === 'p3'
+                ? 'low'
+                : undefined
+        todos.push({
+          id: item.id,
+          text: item.title,
+          done: item.done,
+          ...(item.dueDate ? { due: item.dueDate } : {}),
+          ...(mappedPrio ? { priority: mappedPrio } : {}),
+          ...(item.projectId ? { project: item.projectId } : {}),
+          docPath: item.sourceDocPath ?? 'daily/sql',
+          line: 1,
+        })
+        if (todos.length >= limit) return todos
+      }
+    }
     // Always exclude sealed/ and agent_access='none' documents regardless of includeSealed
     const todoDocs = await cachedDocItems(deps.hub.db, 'todo',
       `body LIKE '%[ ]%' OR body LIKE '%[x]%' OR body LIKE '%[X]%'`,
@@ -503,12 +536,14 @@ export async function runGlobalSearch(
       })
     for (const doc of todoDocs) {
       for (const item of doc.items) {
+        if (seenIds.has(item.id)) continue
         const match =
           item.text.toLowerCase().includes(ql) ||
           (item.project?.toLowerCase().includes(ql) ?? false) ||
           (item.due?.toLowerCase().includes(ql) ?? false) ||
           doc.path.toLowerCase().includes(ql)
         if (!match) continue
+        seenIds.add(item.id)
         todos.push({
           id: item.id,
           text: item.text,
@@ -528,13 +563,40 @@ export async function runGlobalSearch(
 
   const searchEventsBucket = async (): Promise<GlobalSearchEventHit[]> => {
     if (!types.has('event')) return []
+    if (!deps.hub.plugins.isActiveOrUnbootstrapped('anywhere.daily')) return []
     const events: GlobalSearchEventHit[] = []
+    const seenIds = new Set<string>()
+    // Query SQL single-SSOT `daily_events` first (excluding sealed/private)
+    if (deps.hub.daily) {
+      const sqlEvents = await deps.hub.daily.listEvents({
+        search: ql,
+        includePrivate: false,
+        includeSealed: false,
+        limit,
+      }).catch(() => [])
+      for (const ev of sqlEvents) {
+        seenIds.add(ev.id)
+        if (ev.legacyEventId) seenIds.add(ev.legacyEventId)
+        events.push({
+          id: ev.id,
+          title: ev.title,
+          start: ev.startAt,
+          end: ev.endAt ?? ev.startAt,
+          ...(ev.allDay ? { allDay: true } : {}),
+          status: ev.status === 'tentative' ? 'pending' : ev.status,
+          docPath: ev.sourceDocPath ?? 'daily/sql',
+          line: 1,
+        })
+        if (events.length >= limit) return events
+      }
+    }
     // Always exclude sealed/ and agent_access='none' documents regardless of includeSealed
     const eventDocs = await cachedDocItems(deps.hub.db, 'event',
       `path LIKE 'calendar/%' OR body LIKE '%<!-- event:%'`,
       (path, body) => parseEvents(path, body))
     for (const doc of eventDocs) {
       for (const ev of doc.items) {
+        if (seenIds.has(ev.id)) continue
         const match =
           ev.title.toLowerCase().includes(ql) ||
           (ev.location?.toLowerCase().includes(ql) ?? false) ||
@@ -543,6 +605,7 @@ export async function runGlobalSearch(
           ev.start.toLowerCase().includes(ql) ||
           doc.path.toLowerCase().includes(ql)
         if (!match) continue
+        seenIds.add(ev.id)
         events.push({
           id: ev.id,
           title: ev.title,

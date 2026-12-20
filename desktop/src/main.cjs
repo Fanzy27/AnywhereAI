@@ -929,7 +929,22 @@ function createQuitCoordinator({
 }
 
 function startDesktopShell() {
-  const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, nativeTheme, net, powerMonitor, screen, shell, session, dialog, safeStorage, clipboard, systemPreferences, desktopCapturer, utilityProcess } = require('electron')
+  const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, nativeTheme, net, powerMonitor, protocol, screen, shell, session, dialog, safeStorage, clipboard, systemPreferences, desktopCapturer, utilityProcess } = require('electron')
+  const {
+    AA_PLUGIN_SCHEME,
+    AA_PLUGIN_PRIVILEGES,
+    buildPluginOrigin,
+    computeHubOriginHash,
+    createPluginNonceStore,
+    createPluginProtocolHandler,
+    isAllowedAnySubframeNavigation,
+    isAllowedPluginFrameNavigation,
+  } = require('./plugin-protocol.cjs')
+  // MUST be called synchronously before `app.whenReady()` so `aa-plugin://` has standard secure origins without SWs.
+  protocol?.registerSchemesAsPrivileged?.([AA_PLUGIN_PRIVILEGES])
+  const pluginNonceStore = createPluginNonceStore()
+  const activePluginWebviews = new Map()
+  let lastPluginHubKey = ''
   const { registerDeviceIpc } = require('./device-node.cjs')
   const { createSetupRuntime } = require('./setup.cjs')
   const { createBootstrapAgentManager } = require('./bootstrap-agent.cjs')
@@ -1119,6 +1134,7 @@ function startDesktopShell() {
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
+        webviewTag: false,
         spellcheck: false,
         backgroundThrottling: false,
       },
@@ -1145,7 +1161,45 @@ function startDesktopShell() {
     createdWin.once('closed', () => clearTimeout(revealFallbackTimer))
 
     // Navigation lock: the window may only ever show our own UI. Everything else opens in the system browser.
+    const allowedAppOrigins = () => {
+      const origins = []
+      if (uiOrigin) origins.push(uiOrigin)
+      if (DEV) {
+        try { origins.push(new URL(DEV_URL).origin) } catch { /* ignore */ }
+      }
+      return origins
+    }
+    win.webContents.on('will-attach-webview', (e) => { e.preventDefault() })
     win.webContents.on('will-navigate', (e, url) => { if (!isAppUrl(url)) { e.preventDefault(); openExternal(url) } })
+    // Subframe navigation & redirect lock: ALL non-main frames (including `aa-plugin://` and `about:srcdoc`)
+    // are strictly confined to their permitted origin (never external URLs, host UI, or cross-plugin origins).
+    win.webContents.on('will-frame-navigate', (details) => {
+      const targetUrl = typeof details?.url === 'string' ? details.url : ''
+      const frame = details?.frame
+      if (!frame || frame === win?.webContents?.mainFrame) return
+      const frameUrl = typeof frame.url === 'string' ? frame.url : ''
+      if (frameUrl.startsWith(`${AA_PLUGIN_SCHEME}://`) || targetUrl.startsWith(`${AA_PLUGIN_SCHEME}://`)) {
+        if (!isAllowedPluginFrameNavigation(frameUrl, targetUrl)) {
+          details.preventDefault?.()
+        }
+        return
+      }
+      if (!isAllowedAnySubframeNavigation(frameUrl, targetUrl, allowedAppOrigins())) {
+        details.preventDefault?.()
+      }
+    })
+    win.webContents.on('will-redirect', (details, legacyUrl, _legacyInPlace, legacyIsMainFrame) => {
+      const isMain = typeof details?.isMainFrame === 'boolean' ? details.isMainFrame : Boolean(legacyIsMainFrame)
+      const targetUrl = typeof details?.url === 'string' ? details.url : (typeof legacyUrl === 'string' ? legacyUrl : '')
+      if (isMain) {
+        if (!isAppUrl(targetUrl)) details.preventDefault?.()
+        return
+      }
+      const frameUrl = typeof details?.frame?.url === 'string' ? details.frame.url : ''
+      if (!isAllowedAnySubframeNavigation(frameUrl, targetUrl, allowedAppOrigins())) {
+        details.preventDefault?.()
+      }
+    })
     win.webContents.setWindowOpenHandler(({ url }) => { openExternal(url); return { action: 'deny' } })
     win.webContents.on('console-message', (event, level, message, line, sourceId) => {
       const parsed = parseElectronConsoleMessageArgs(event, level, message, line, sourceId)
@@ -1281,8 +1335,8 @@ function startDesktopShell() {
   const trusted = e => { if (!win || win.isDestroyed() || e.sender !== win.webContents || e.senderFrame !== win.webContents.mainFrame || !isAppUrl(e.senderFrame.url)) throw new Error('forbidden') }
 
   // ---------- IPC (validated: the page is untrusted input to main) ----------
-  ipcMain.on('aa:version', (e) => { e.returnValue = (win && !win.isDestroyed() && e.sender === win.webContents) ? app.getVersion() : '' })
-  ipcMain.on('aa:is-fullscreen', (e) => { e.returnValue = !!win && !win.isDestroyed() && e.sender === win.webContents && isWindowFullscreen(win) })
+  ipcMain.on('aa:version', (e) => { try { trusted(e) } catch { e.returnValue = ''; return } e.returnValue = app.getVersion() })
+  ipcMain.on('aa:is-fullscreen', (e) => { try { trusted(e) } catch { e.returnValue = false; return } e.returnValue = isWindowFullscreen(win) })
   ipcMain.on('aa:toggle-maximize', (e) => { try { trusted(e) } catch { return } if (!win || win.isDestroyed()) return; win.isMaximized() ? win.unmaximize() : win.maximize() })
   // Sync desktop window backing color (all platforms) and Windows/Linux OS caption buttons with the page theme.
   ipcMain.on('aa:titlebar-overlay', (e, opts) => {
@@ -1782,6 +1836,98 @@ function startDesktopShell() {
     // Scoped permissions: notifications, clipboard-sanitized-write, and audio-only microphone access
     // for the owned main window (triggering macOS systemPreferences.askForMediaAccess when needed).
     installMicrophonePermissions({ session: session.defaultSession, getWindow: () => win, isAppUrl, systemPreferences })
+    // Register hardened `aa-plugin://<slug>.<hubHash>.plugin.local` custom protocol handler (anti-CSRF, strict CSP, symlink-safe)
+    const resolveAuthoritativePluginHub = () => {
+      const ident = setup.getActiveHubIdentity?.() || { mode: '', canonicalKey: '', baseUrl: '', token: '' }
+      const canonicalKey = typeof ident.canonicalKey === 'string' ? ident.canonicalKey.trim() : ''
+      if (canonicalKey !== lastPluginHubKey) {
+        lastPluginHubKey = canonicalKey
+        pluginNonceStore.revokeAll()
+        activePluginWebviews.clear()
+      }
+      return {
+        canonicalKey,
+        baseUrl: typeof ident.baseUrl === 'string' ? ident.baseUrl.trim() : '',
+        token: typeof ident.token === 'string' ? ident.token.trim() : '',
+      }
+    }
+    protocol?.handle?.(
+      AA_PLUGIN_SCHEME,
+      createPluginProtocolHandler({
+        getActiveHub: () => {
+          const h = resolveAuthoritativePluginHub()
+          return { baseUrl: h.baseUrl, token: h.token }
+        },
+        getUiOrigin: () => uiOrigin || '',
+        resolvePluginBySlug: (slug, hubHash) => activePluginWebviews.get(`${slug}:${hubHash}`) || null,
+        verifyNonce: (origin, nonce) => pluginNonceStore.verify(origin, nonce),
+        fetchHub: (url, init) => fetch(url, { ...init, redirect: 'error' }),
+      }),
+    )
+    ipcMain.handle('aa:plugin:prepare-webview', (e, input) => {
+      trusted(e)
+      const pluginId = typeof input?.pluginId === 'string' ? input.pluginId.trim() : ''
+      const slug = typeof input?.slug === 'string' ? input.slug.trim().toLowerCase() : ''
+      const sessionId = typeof input?.sessionId === 'string' ? input.sessionId.trim() : ''
+      const sessionPrivacy = input?.sessionPrivacy === 'sensitive' || input?.sessionPrivacy === 'private'
+        ? input.sessionPrivacy
+        : 'normal'
+      const trustTier = input?.trustTier === 'official' || input?.trustTier === 'verified'
+        ? input.trustTier
+        : 'community_local'
+      if (!pluginId || !slug) throw new Error('invalid plugin webview parameters')
+      if (sessionPrivacy === 'sensitive' && trustTier !== 'official') {
+        throw new Error('E_FORBIDDEN: Non-official plugin webviews are blocked in sensitive sessions')
+      }
+      const hub = resolveAuthoritativePluginHub()
+      if (!hub.canonicalKey || !hub.baseUrl) {
+        throw new Error('active hub is not configured')
+      }
+      const hubHash = computeHubOriginHash(hub.canonicalKey)
+      // Validate slug & hubHash via `buildPluginOrigin` BEFORE mutating activePluginWebviews or issuing nonces
+      buildPluginOrigin(slug, hubHash)
+      const issued = pluginNonceStore.issue(pluginId, slug, hubHash, {
+        ...(sessionId ? { sessionId } : {}),
+        sessionPrivacy,
+        trustTier,
+      })
+      activePluginWebviews.set(`${slug}:${hubHash}`, {
+        pluginId,
+        slug,
+        hubHash,
+        ...(sessionId ? { sessionId } : {}),
+        sessionPrivacy,
+        trustTier,
+      })
+      return issued
+    })
+    ipcMain.handle('aa:plugin:revoke-webview', (e, input) => {
+      trusted(e)
+      const origin = typeof input?.origin === 'string' ? input.origin.trim() : ''
+      const nonce = typeof input?.nonce === 'string' ? input.nonce.trim() : undefined
+      if (!origin || !origin.startsWith(`${AA_PLUGIN_SCHEME}://`)) return { ok: false }
+      pluginNonceStore.revoke(origin, nonce)
+      return { ok: true }
+    })
+    ipcMain.handle('aa:plugin:clear-storage', async (e, input) => {
+      trusted(e)
+      const slug = typeof input?.slug === 'string' ? input.slug.trim().toLowerCase() : ''
+      const hub = resolveAuthoritativePluginHub()
+      const hubKey = hub.canonicalKey || (typeof input?.hubUrl === 'string' ? input.hubUrl.trim() : '')
+      if (!slug || !hubKey) return { ok: false }
+      let origin
+      let hubHash
+      try {
+        hubHash = computeHubOriginHash(hubKey)
+        origin = buildPluginOrigin(slug, hubHash)
+      } catch {
+        return { ok: false }
+      }
+      pluginNonceStore.revoke(origin)
+      activePluginWebviews.delete(`${slug}:${hubHash}`)
+      await session.defaultSession.clearStorageData({ origin })
+      return { ok: true, origin }
+    })
     // Tight CSP for the packaged UI: only own files, inline styles (React style props), data:/blob: images; preserve existing CSP & /api/ responses.
     if (!DEV) session.defaultSession.webRequest.onHeadersReceived((d, cb) => cb({ responseHeaders: applyPackagedUiCsp(d.responseHeaders, d.url) }))
     shortcutManager.register(SHORTCUT, [DEFAULT_CAPTURE_SHORTCUT, ...FALLBACK_CAPTURE_SHORTCUTS])

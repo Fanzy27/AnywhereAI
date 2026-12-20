@@ -155,7 +155,7 @@ struct AnywhereWidgetView: View {
     }
 
     private var todayYmd: String {
-        WidgetMarkdownParser.formatYmd(entry.date, offsetDays: 0)
+        WidgetSharedHelpers.formatYmd(entry.date, offsetDays: 0)
     }
 
     private var visibleTodos: [WidgetTodoEntry] {

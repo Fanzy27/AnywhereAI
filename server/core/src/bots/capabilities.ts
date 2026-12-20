@@ -725,6 +725,8 @@ export interface EvaluateParityInput {
   dialectId?: string | undefined
   allowedTools?: readonly string[] | undefined
   vaultWriteScope?: BotVaultWriteScope | undefined
+  /** Whether the uninstallable official `anywhere.inbox` plugin is currently enabled (default true). */
+  inboxEnabled?: boolean | undefined
   now?: number | undefined
 }
 
@@ -871,10 +873,11 @@ export function evaluateCapabilityParity(input: EvaluateParityInput): Capability
   }
 
   // 3. task_dispatch (派活与停止)
+  const inboxEnabled = input.inboxEnabled !== false
   const needDispatch = requiresTaskDispatch(botKind)
   const needStop = botKind === 'chief' || botKind === 'project'
   const canDispatch = needDispatch
-    ? (hasTool('agent_send') && hasTool('proposal_create') && (!needStop || hasTool('agent_stop')))
+    ? (hasTool('agent_send') && (!inboxEnabled || hasTool('proposal_create')) && (!needStop || hasTool('agent_stop')))
     : true
   items.push({
     capability: 'task_dispatch',
@@ -884,7 +887,9 @@ export function evaluateCapabilityParity(input: EvaluateParityInput): Capability
     via: !needDispatch
       ? 'not_applicable_for_worker_role'
       : canDispatch
-        ? (needStop ? 'mcp:/api/v1/mcp (agent_send/agent_stop/proposal_create/project_dispatch)' : 'mcp:/api/v1/mcp (agent_send/proposal_create)')
+        ? (inboxEnabled
+            ? (needStop ? 'mcp:/api/v1/mcp (agent_send/agent_stop/proposal_create/project_dispatch)' : 'mcp:/api/v1/mcp (agent_send/proposal_create)')
+            : (needStop ? 'mcp:/api/v1/mcp (agent_send/agent_stop/project_dispatch)' : 'mcp:/api/v1/mcp (agent_send)'))
         : 'none',
     ...(needDispatch && !canDispatch
       ? { reason: needStop ? 'executor cannot invoke Hub MCP dispatch/stop tools (agent_send/agent_stop/proposal_create)' : 'executor cannot invoke Hub MCP dispatch tools (agent_send/proposal_create)' }
@@ -898,8 +903,8 @@ export function evaluateCapabilityParity(input: EvaluateParityInput): Capability
     )
   }
 
-  // 4. inbox_cards (发卡与提问)
-  const needCards = requiresInboxCards(botKind)
+  // 4. inbox_cards (发卡与提问 — gracefully falls back to Kernel `ask_user` when `anywhere.inbox` is disabled)
+  const needCards = requiresInboxCards(botKind) && inboxEnabled
   const askBlocked = executorKind === 'external-mcp' && declared.interactiveAsk === 'none'
   const canCards = needCards
     ? (hasTool('review_request') && hasTool('inbox_request') && !askBlocked)
@@ -910,7 +915,7 @@ export function evaluateCapabilityParity(input: EvaluateParityInput): Capability
     available: canCards,
     required: needCards,
     via: !needCards
-      ? 'not_applicable_for_worker_role'
+      ? (inboxEnabled ? 'not_applicable_for_worker_role' : 'kernel_hitl:ask_user (anywhere.inbox disabled)')
       : canCards
         ? (declared.interactiveAsk === 'native'
             ? 'mcp:/api/v1/mcp (review_request/inbox_request) + native ask_user'

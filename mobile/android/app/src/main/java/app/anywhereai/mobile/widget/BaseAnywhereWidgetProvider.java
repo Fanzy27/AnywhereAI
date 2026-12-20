@@ -283,7 +283,7 @@ public abstract class BaseAnywhereWidgetProvider extends AppWidgetProvider {
         String effectiveFilter = (ov != null && ov.projectFilter != null) ? ov.projectFilter : cfg.projectFilter;
         String effectiveLabel = (ov != null && ov.projectFilter != null) ? ov.projectFilterLabel : cfg.projectFilterLabel;
         Date now = new Date();
-        String today = WidgetMarkdownParser.formatYmd(now, 0);
+        String today = WidgetModels.formatYmd(now, 0);
         if (WidgetModels.CAT_TODOS.equals(category)) {
             if (ov == null || ov.projectFilter == null) {
                 int dropped = 0;
@@ -299,12 +299,12 @@ public abstract class BaseAnywhereWidgetProvider extends AppWidgetProvider {
             for (WidgetModels.TodoEntry t : snap.todos) {
                 boolean isOverdue = (t.due != null && !t.due.isEmpty()) ? t.due.compareTo(today) < 0 : t.overdue;
                 if (!cfg.includeOverdueTodos && isOverdue) continue;
-                if (WidgetMarkdownParser.matchesProject(effectiveFilter, effectiveLabel, t.project, t.projectPath, t.docPath)) n++;
+                if (WidgetModels.matchesProject(effectiveFilter, effectiveLabel, t.project, t.projectPath, t.docPath)) n++;
             }
             return n;
         }
         int scheduleDays = (ov != null && ov.scheduleDays > 0) ? ov.scheduleDays : cfg.scheduleDays;
-        String lastDay = WidgetMarkdownParser.formatYmd(now, Math.max(0, scheduleDays - 1));
+        String lastDay = WidgetModels.formatYmd(now, Math.max(0, scheduleDays - 1));
         boolean hasInstanceFilter = ov != null && (ov.projectFilter != null || ov.scheduleDays > 0);
         int visible = 0;
         int expired = 0;
@@ -316,7 +316,7 @@ public abstract class BaseAnywhereWidgetProvider extends AppWidgetProvider {
                 continue;
             }
             if (!startDay.isEmpty() && startDay.compareTo(lastDay) > 0) continue;
-            if (WidgetMarkdownParser.matchesProject(effectiveFilter, effectiveLabel, e.project, null, null)) visible++;
+            if (WidgetModels.matchesProject(effectiveFilter, effectiveLabel, e.project, null, null)) visible++;
         }
         if (hasInstanceFilter) return visible;
         return Math.max(0, snap.eventsTotalCount - expired);

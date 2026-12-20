@@ -612,6 +612,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
           u.pathname === "/api/v1/chief/events";
         const isLargeTransfer =
           u.pathname.startsWith("/api/v1/attachments") ||
+          /^\/api\/v1\/plugins\/[^/]+\/blobs\//.test(u.pathname) ||
           u.pathname.endsWith("/files/raw") ||
           u.pathname.endsWith("/files/chunk");
         const isLongRest =
@@ -4255,6 +4256,18 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
     startGateway,
     prepareShell,
     gatewayTarget: () => target,
+    getActiveHubIdentity: () => {
+      try { load(); } catch { /* ignore */ }
+      const mode = data.mode || "";
+      const canonicalKey = mode === "local"
+        ? "local-core"
+        : (typeof data.target === "string" && data.target.trim()
+          ? data.target.trim()
+          : (typeof target === "string" ? target.trim() : ""));
+      const baseUrl = (typeof target === "string" && target.trim()) ? target.trim() : (origin || "");
+      const token = hubAuthToken() || "";
+      return { mode, canonicalKey, baseUrl, token };
+    },
     wakeConnections: () => {
       if (disposed) return;
       if (typeof hasManager !== "function" || hasManager()) {

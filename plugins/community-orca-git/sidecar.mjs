@@ -9,7 +9,7 @@
 import { createInterface } from 'node:readline'
 
 const PLUGIN_ID = 'community.orca-git'
-const PLUGIN_VERSION = '0.9.0'
+const PLUGIN_VERSION = '1.0.0'
 
 /** In-memory sidecar state for review comments, PR drafts, and local UI state. */
 const reviewComments = []
@@ -20,28 +20,42 @@ function writeJson(obj) {
   process.stdout.write(JSON.stringify(obj) + '\n')
 }
 
+function decodeSegment(raw) {
+  try {
+    const decoded = decodeURIComponent(raw)
+    if (!decoded || /[\x00-\x1f\x7f]/.test(decoded)) return null
+    return decoded
+  } catch {
+    return null
+  }
+}
+
 function handleToolsCall(params) {
   const name = String(params?.name ?? '')
   const args = (params?.arguments && typeof params.arguments === 'object') ? params.arguments : {}
   const ctx = (params?._verifiedContext && typeof params._verifiedContext === 'object') ? params._verifiedContext : {}
+  if (ctx.sessionPrivacy === 'sensitive') {
+    return { ok: false, code: 'E_FORBIDDEN', message: 'community.orca-git is blocked in sensitive sessions' }
+  }
 
   switch (name) {
     case 'post_review_comment': {
       const prNumber = Number(args.prNumber)
-      const summary = String(args.summary ?? '').trim()
+      const summary = String(args.summary ?? '').trim().slice(0, 4000)
       if (!Number.isInteger(prNumber) || prNumber < 1 || !summary) {
         return { ok: false, code: 'E_VALIDATION', message: 'prNumber and summary are required' }
       }
       const entry = {
         id: `rc_${Date.now()}_${reviewComments.length + 1}`,
-        repo: String(args.repo ?? ctx?.boundScope?.repo ?? 'bound-repo'),
+        repo: String(args.repo ?? ctx?.boundScope?.repo ?? 'bound-repo').slice(0, 200),
         prNumber,
-        verdict: String(args.verdict ?? 'COMMENT').toUpperCase(),
+        verdict: String(args.verdict ?? 'COMMENT').toUpperCase().slice(0, 32),
         summary,
-        comments: Array.isArray(args.comments) ? args.comments : [],
+        comments: Array.isArray(args.comments) ? args.comments.slice(0, 100) : [],
         createdAt: Date.now(),
       }
       reviewComments.push(entry)
+      if (reviewComments.length > 500) reviewComments.splice(0, reviewComments.length - 500)
       return { ok: true, comment: entry }
     }
 
@@ -53,13 +67,14 @@ function handleToolsCall(params) {
       }
       const entry = {
         id: `pv_${Date.now()}_${prVerdicts.length + 1}`,
-        repo: String(args.repo ?? ctx?.boundScope?.repo ?? 'bound-repo'),
+        repo: String(args.repo ?? ctx?.boundScope?.repo ?? 'bound-repo').slice(0, 200),
         prNumber,
         verdict,
-        body: String(args.body ?? ''),
+        body: String(args.body ?? '').slice(0, 4000),
         createdAt: Date.now(),
       }
       prVerdicts.push(entry)
+      if (prVerdicts.length > 500) prVerdicts.splice(0, prVerdicts.length - 500)
       return { ok: true, verdict: entry }
     }
 
@@ -69,14 +84,20 @@ function handleToolsCall(params) {
 }
 
 function handleHttp(params) {
+  const ctx = (params?._verifiedContext && typeof params._verifiedContext === 'object') ? params._verifiedContext : {}
+  if (ctx.sessionPrivacy === 'sensitive') {
+    return { ok: false, code: 'E_FORBIDDEN', message: 'community.orca-git is blocked in sensitive sessions' }
+  }
   const method = String(params?.method ?? 'GET').toUpperCase()
   const path = String(params?.path ?? '').replace(/^\/+/, '')
   const body = (params?.body && typeof params.body === 'object') ? params.body : {}
 
   const mOverview = /^sessions\/([^/]+)\/worktree-pr$/.exec(path)
   if (method === 'GET' && mOverview) {
+    const sid = decodeSegment(mOverview[1])
+    if (!sid) return { ok: false, code: 'E_VALIDATION', message: 'invalid sessionId' }
     return {
-      sessionId: mOverview[1],
+      sessionId: sid,
       branch: '(none)',
       changedCount: '0',
       aheadBehind: '+0 / -0',
@@ -86,24 +107,27 @@ function handleHttp(params) {
       unifiedDiff: '',
       worktrees: [],
       reviewComments: reviewComments.slice(-20),
-      prs: createdPrs.slice(-20),
+      prs: createdPrs.filter((p) => p.sessionId === sid).slice(-20),
     }
   }
 
   const mPr = /^sessions\/([^/]+)\/pr$/.exec(path)
   if (method === 'POST' && mPr) {
-    const title = String(body.title ?? '').trim()
+    const sid = decodeSegment(mPr[1])
+    if (!sid) return { ok: false, code: 'E_VALIDATION', message: 'invalid sessionId' }
+    const title = String(body.title ?? '').trim().slice(0, 200)
     if (!title) return { ok: false, code: 'E_VALIDATION', message: 'PR title is required' }
     const pr = {
       id: `pr_${createdPrs.length + 1}`,
-      sessionId: mPr[1],
+      sessionId: sid,
       title,
-      baseRef: String(body.baseRef ?? 'main'),
-      body: String(body.body ?? ''),
+      baseRef: String(body.baseRef ?? 'main').slice(0, 128),
+      body: String(body.body ?? '').slice(0, 4000),
       status: 'prepared',
       createdAt: Date.now(),
     }
     createdPrs.push(pr)
+    if (createdPrs.length > 500) createdPrs.splice(0, createdPrs.length - 500)
     return { ok: true, pr }
   }
 

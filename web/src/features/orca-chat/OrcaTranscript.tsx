@@ -102,6 +102,8 @@ import {
   collectTurnAcceptances,
   type TurnAcceptanceAttachment,
 } from './ChatInlineAcceptanceCard'
+import { usePluginEnabled, useUiContributions } from '../../kernel/uiRegistry'
+import { dispatchPluginLinkClick } from '../../kernel/linkSchemes'
 
 type Block = { k: 'node'; n: TNode; key: string } | { k: 'proc'; nodes: ProcNode[]; key: string }
 type RenderBlockEntry = Block | SilentRunBlock
@@ -541,7 +543,8 @@ function TurnAcceptanceSlot({
   onOpenAcceptance?: (acceptanceId?: string) => void
 }) {
   const env = useContext(ProjectTranscriptContext)
-  if (!attachments || attachments.length === 0) return null
+  const inboxEnabled = usePluginEnabled('anywhere.inbox')
+  if (!inboxEnabled || !attachments || attachments.length === 0) return null
   return (
     <ChatTurnAcceptanceList
       attachments={attachments}
@@ -949,6 +952,9 @@ export interface OrcaTranscriptProps {
   scrollTarget?: ChatScrollTarget | null
   /** Called once an explicit one-shot `scrollTarget` has been applied/dismissed so the caller can strip stale query params. */
   onConsumeScrollTarget?: (token: string) => void
+  /** Active session id & privacy level for `ui.linkSchemes` & `Selection <-> Reveal` privacy gate. */
+  sessionId?: string
+  sessionPrivacy?: 'normal' | 'private' | 'sensitive'
 }
 
 export const OrcaTranscript = memo(function OrcaTranscript({
@@ -981,9 +987,12 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   scrollMemoryKey,
   scrollTarget = null,
   onConsumeScrollTarget,
+  sessionId,
+  sessionPrivacy = 'normal',
 }: OrcaTranscriptProps) {
   const t = useT()
-  const { lang } = useStore()
+  const { lang, toast } = useStore()
+  const uiContrib = useUiContributions()
   const activePage = useActivePage()
   const activePageRef = useRef(activePage); activePageRef.current = activePage
   const scroller = useRef<HTMLDivElement>(null)
@@ -3139,8 +3148,22 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     if (docPath !== undefined) {
       e.preventDefault()
       openDocQuickPreview({ path: docPath })
+      return
     }
-  }, [go])
+    const handledPluginLink = dispatchPluginLinkClick(href, uiContrib.linkSchemes, {
+      sessionId,
+      sessionPrivacy,
+      onNavigate: (route) => {
+        if (typeof window !== 'undefined') window.location.hash = route
+      },
+      onPrivacyBlocked: () => {
+        toast(t('plugins.privacyBlocked.title'), { tone: 'danger' })
+      },
+    })
+    if (handledPluginLink) {
+      e.preventDefault()
+    }
+  }, [go, uiContrib.linkSchemes, sessionId, sessionPrivacy, toast, t])
 
   return (
     <MarkdownDelegateProvider openFile={handleMarkdownOpenFile} openExternalLink={handleMarkdownExternalLink}>

@@ -99,6 +99,7 @@ export const ERROR_REGISTRY = {
   E_GIT_UNSAFE_CONFIG: spec(403, false, 'own', 'Target repository .git/config or worktree config contains dangerous hooks, filters, drivers, credentials, or includes.'),
   E_GIT_TOO_OLD: spec(422, false, 'own', 'Device git binary is unavailable or older than the minimum required version (>= 2.45.1).'),
   E_WORKTREE_BUSY: spec(409, false, 'own', 'Git worktree or branch is currently locked, dirty, or bound to an active session.'),
+  E_AGENT_TODO_DONE: spec(403, false, 'own', 'Agents may not mark todos done directly without human confirmation or a verified humanDecisionId.'),
 } as const satisfies Record<string, ErrorSpec>
 
 export type ErrorCode = keyof typeof ERROR_REGISTRY

@@ -89,6 +89,7 @@ function WidgetShell({
 // ---- WidgetSchedule --------------------------------------------------------
 
 export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeader, onResetToday, railVariant }: WidgetProps) {
+  const dailyEnabled = usePluginEnabled('anywhere.daily')
   const { events, putEvent, toast } = useStore()
   const t = useT(); const lang = useLang()
   const [contextMenu, setContextMenu] = useState<{ event: CalEvent; anchor: ContextMenuAnchor } | null>(null)
@@ -179,6 +180,7 @@ export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeade
     </div>
   )
 
+  if (!dailyEnabled) return null
   if (!matchingEvs.length) return (
     <WidgetShell id="schedule" title={t('home.widget.schedule')} action={headerAction} hideHeader={hideHeader}>
       {railVariant ? (
@@ -308,6 +310,7 @@ export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeade
 // ---- WidgetTodos -----------------------------------------------------------
 
 export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader, weekFilter, onWeekFilterChange }: WidgetProps) {
+  const dailyEnabled = usePluginEnabled('anywhere.daily')
   const { todos, toggleTodo, addTodo, updateTodo, deleteTodo, toast } = useStore()
   const t = useT()
   const phone = useBreakpoint() === 'phone'
@@ -381,6 +384,8 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
       </button>
     </div>
   ) : null
+
+  if (!dailyEnabled) return null
 
   return (
     <WidgetShell
@@ -492,8 +497,10 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
 // ---- WidgetInbox -----------------------------------------------------------
 
 export function WidgetInbox({ go }: { go: PageProps['go'] }) {
+  const inboxEnabled = usePluginEnabled('anywhere.inbox')
   const { inbox } = useStore()
   const t = useT()
+  if (!inboxEnabled) return null
   const blocking = inbox.filter((i) => i.urgency === 'blocking')
   const pending  = inbox.filter((i) => i.urgency === 'pending')
 
@@ -926,6 +933,7 @@ export function WidgetCapture({ go, hideHeader }: WidgetProps) {
 // ---- WidgetCalendar (mini month grid) -------------------------------------
 
 export function WidgetCalendar({ go }: { go: PageProps['go'] }) {
+  const dailyEnabled = usePluginEnabled('anywhere.daily')
   const { events } = useStore()
   const t = useT(); const lang = useLang()
   const [offset, setOffset] = useState(0) // months from now
@@ -960,6 +968,8 @@ export function WidgetCalendar({ go }: { go: PageProps['go'] }) {
 
     return { year, month, days, eventDays, monthLabel }
   }, [offset, events, lang])
+
+  if (!dailyEnabled) return null
 
   const todayD = NOW.getFullYear() === year && NOW.getMonth() === month ? NOW.getDate() : -1
 

@@ -503,6 +503,7 @@ export class BotInjectionService {
       ...(executorKind === 'acp' ? { dialectId: resolveAcpDialectId(agentDecl, bot.hostAgentId ?? bot.id) } : {}),
       allowedTools,
       vaultWriteScope: bot.permissionProfile.vaultWriteScope,
+      inboxEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
       now: this.now(),
     })
 
@@ -804,10 +805,10 @@ export class BotInjectionService {
 
     // Circuit Breaker Isolation (design-final.md §3.4.B):
     // Distinguish `kernel_tools` from plugin-owned tools (both Tier 0 plugin aliases and `mcp__aa__*`
-    // third-party gateway tools). Plugin enable/disable churn or plugin gateway errors MUST NEVER trip
-    // the host Bot's `E_BOT_CIRCUIT_OPEN` breaker!
+    // third-party gateway tools) and dynamic HITL fallback (`ask_user`). Plugin enable/disable churn
+    // or plugin gateway errors MUST NEVER trip the host Bot's `E_BOT_CIRCUIT_OPEN` breaker!
     const isPluginToolName = (t: string): boolean =>
-      t.startsWith('mcp__aa__') || this.hub.plugins?.isPluginOwnedOfficialTool(t) === true
+      t === 'ask_user' || t.startsWith('mcp__aa__') || this.hub.plugins?.isPluginOwnedOfficialTool(t) === true
 
     const normalizedMountedHubTools = new Set<string>()
     for (const rawName of input.mountedTools) {

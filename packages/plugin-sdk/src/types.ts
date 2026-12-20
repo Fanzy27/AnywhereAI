@@ -1,9 +1,37 @@
 /**
- * Strongly typed contracts for `@anywhereai/plugin-sdk` (`0.2.0` Phase 2A, `pluginApiVersion: '0.2-beta'`).
+ * Strongly typed contracts for `@anywhereai/plugin-sdk` (`0.2.0` Phase 3, `pluginApiVersion: '0.3-rc'`).
  */
-import type { SduiAction, SduiDraftSessionOption, SduiFormField, SduiNode, SduiViewSpec } from '@anywhereai/protocol'
+import type {
+  LinkSchemeContribution,
+  PluginContentPart,
+  PluginLocator,
+  PluginRevealRequest,
+  PluginSelectionRef,
+  PluginViewRef,
+  ReplacesCoreTab,
+  SduiAction,
+  SduiDraftSessionOption,
+  SduiFormField,
+  SduiNode,
+  SduiViewSpec,
+  WorkspaceViewerContribution,
+} from '@anywhereai/protocol'
 
-export type { SduiAction, SduiDraftSessionOption, SduiFormField, SduiNode, SduiViewSpec }
+export type {
+  LinkSchemeContribution,
+  PluginContentPart,
+  PluginLocator,
+  PluginRevealRequest,
+  PluginSelectionRef,
+  PluginViewRef,
+  ReplacesCoreTab,
+  SduiAction,
+  SduiDraftSessionOption,
+  SduiFormField,
+  SduiNode,
+  SduiViewSpec,
+  WorkspaceViewerContribution,
+}
 
 export type PluginTrustTier = 'official' | 'verified' | 'community_local'
 export type BackendRuntimeKind = 'builtin-inproc' | 'out-of-proc-sidecar' | 'none'
@@ -147,12 +175,15 @@ export interface PluginUiContributions {
     placement: 'primary' | 'secondary' | 'mobile-more'
     order: number
     sdui?: SduiViewSpec
+    view?: PluginViewRef
   }>
+  workspaceViewers?: WorkspaceViewerContribution[]
   inspectorTabs?: Array<{
     id: string
     title: LocalizedText
     icon: string
     order: number
+    replacesCoreTab?: ReplacesCoreTab
     when?: {
       surfaces?: Array<'chat' | 'inbox'>
       hasProject?: boolean
@@ -161,8 +192,10 @@ export interface PluginUiContributions {
     }
     keepMounted?: boolean
     sdui?: SduiViewSpec
+    view?: PluginViewRef
   }>
   draftSessionOptions?: SduiDraftSessionOption[]
+  linkSchemes?: LinkSchemeContribution[]
   settingsSections?: Array<{
     id: string
     group: 'connect' | 'control' | 'plugins' | 'app'
@@ -299,7 +332,10 @@ export interface PluginRuntimeContext {
 export type PluginToolHandler = (
   args: Record<string, unknown>,
   ctx: PluginRuntimeContext,
-) => Promise<Record<string, unknown>> | Record<string, unknown>
+) =>
+  | Promise<Record<string, unknown> | { ok?: boolean; contentParts?: PluginContentPart[]; [k: string]: unknown }>
+  | Record<string, unknown>
+  | { ok?: boolean; contentParts?: PluginContentPart[]; [k: string]: unknown }
 
 export type PluginRouteHandler = (
   req: { method: string; path: string; query: Record<string, unknown>; body: Record<string, unknown> },

@@ -6,7 +6,15 @@
  * `isEnabled()` / `isOfficialToolDisabled()` / `routeGate()` checks.
  */
 import type { FastifyReply, FastifyRequest } from 'fastify'
-import { ProtocolError, type SduiDraftSessionOption, type SduiViewSpec } from '@anywhereai/protocol'
+import {
+  ProtocolError,
+  type LinkSchemeContribution,
+  type PluginViewRef,
+  type ReplacesCoreTab,
+  type SduiDraftSessionOption,
+  type SduiViewSpec,
+  type WorkspaceViewerContribution,
+} from '@anywhereai/protocol'
 import type { Db, Tx } from '../../db/pool.ts'
 import type { Log } from '../../util/logger.ts'
 import type { KernelOutboxService } from '../outbox.ts'
@@ -63,6 +71,7 @@ export interface InstallPluginInput {
   enabled?: boolean | undefined
   config?: Record<string, unknown> | undefined
   toolHandlers?: Record<string, PluginToolHandler> | undefined
+  webAssetsDir?: string | undefined
 }
 
 export interface UninstallPluginResult {
@@ -84,7 +93,7 @@ function rowToRecord(r: InstalledPluginRow, isBuiltin: boolean): InstalledPlugin
     runtimeKind: r.runtime_kind,
     enabled: r.enabled === true && r.data_state === 'active',
     installed: r.data_state === 'active',
-    builtin: isBuiltin || manifest.distribution?.builtin === true,
+    builtin: isBuiltin,
     installedAt: Number(r.installed_at),
     updatedAt: Number(r.updated_at),
     config: r.config_json && typeof r.config_json === 'object' ? r.config_json : {},
@@ -112,6 +121,8 @@ export class PluginManager {
   private readonly toolHandlers = new Map<string, PluginToolHandler>()
   /** Official `anywhere` endpoint tool aliases owned by a Tier 0 plugin: `officialAlias -> pluginId`. */
   private readonly officialToolOwners = new Map<string, string>()
+  /** Optional verified absolute static web assets directories per plugin (for sandboxed webviews & `aa-plugin://`). */
+  private readonly webAssetsDirs = new Map<string, string>()
   private bootstrapped = false
 
   constructor(opts: {
@@ -128,6 +139,7 @@ export class PluginManager {
     this.hostVersion = opts.hostVersion
     this.capabilities = new CapabilityRegistry({
       isPluginEnabled: (pluginId) => this.isEnabled(pluginId),
+      isPluginOfficial: (pluginId) => this.records.get(pluginId)?.trustTier === 'official',
     })
     this.snapshots = new PluginContextSnapshotStore({
       db: opts.db,
@@ -190,6 +202,14 @@ export class PluginManager {
 
   getToolHandler(pluginId: string, toolName: string): PluginToolHandler | undefined {
     return this.toolHandlers.get(`${pluginId}:${toolName}`)
+  }
+
+  setPluginWebAssetsDir(pluginId: string, absDir: string): void {
+    this.webAssetsDirs.set(pluginId, absDir)
+  }
+
+  getPluginWebAssetsDir(pluginId: string): string | undefined {
+    return this.webAssetsDirs.get(pluginId)
   }
 
   /**
@@ -382,6 +402,19 @@ export class PluginManager {
           existingPluginId: existing.pluginId,
         })
       }
+      // Prevent a newly installed plugin from hijacking an active plugin's declared `ui.linkSchemes`
+      if (existing.installed && existing.pluginId !== effectiveManifest.id) {
+        const existingSchemes = new Set((existing.manifest.contributes?.ui?.linkSchemes ?? []).map((s) => s.scheme.toLowerCase()))
+        for (const ls of effectiveManifest.contributes?.ui?.linkSchemes ?? []) {
+          const sc = ls.scheme.toLowerCase()
+          if (existingSchemes.has(sc)) {
+            throw new ProtocolError('E_CONFLICT', `link scheme "${sc}" is already registered by "${existing.pluginId}"`, {
+              scheme: sc,
+              existingPluginId: existing.pluginId,
+            })
+          }
+        }
+      }
     }
     if (trustTier === 'official') {
       for (const tool of effectiveManifest.contributes?.tools ?? []) {
@@ -435,6 +468,9 @@ export class PluginManager {
       for (const [toolName, handler] of Object.entries(input.toolHandlers)) {
         this.toolHandlers.set(`${rec.pluginId}:${toolName}`, handler)
       }
+    }
+    if (input.webAssetsDir) {
+      this.webAssetsDirs.set(rec.pluginId, input.webAssetsDir)
     }
     if (rec.trustTier === 'official') {
       for (const tool of rec.manifest.contributes?.tools ?? []) {
@@ -510,6 +546,7 @@ export class PluginManager {
     }
     const now = this.now()
     const builtinReg = this.builtins.get(pluginId)
+    await builtinReg?.onBeforeDisable?.()
     const row = await this.db.tx(async (tx: Tx) => {
       const updated = (await tx.query<InstalledPluginRow>(
         `UPDATE installed_plugins
@@ -556,6 +593,10 @@ export class PluginManager {
     const now = this.now()
     const builtinReg = this.builtins.get(pluginId)
 
+    // Stop active background loops/sync workers BEFORE entering transactional `purge(tx)`
+    // so in-flight jobs cannot race or insert rows against purged tables.
+    await builtinReg?.onBeforeDisable?.()
+
     let purgedSnapshots = 0
     let purgedOverrides = 0
     let updatedRow: InstalledPluginRow | undefined
@@ -591,6 +632,11 @@ export class PluginManager {
       )
     })
 
+    // Flip in-memory record state IMMEDIATELY after commit (before async teardown/sidecar stop)
+    // so concurrent requests cannot pass `isEnabled()` during teardown and recreate purged rows.
+    if (updatedRow) {
+      this.records.set(pluginId, rowToRecord(updatedRow, this.builtins.has(pluginId)))
+    }
     await builtinReg?.onAfterDisable?.()
     if (existing.runtimeKind === 'out-of-proc-sidecar') {
       await this.sidecars?.stop(pluginId).catch(() => undefined)
@@ -603,10 +649,8 @@ export class PluginManager {
         for (const k of [...this.toolHandlers.keys()]) {
           if (k.startsWith(prefix)) this.toolHandlers.delete(k)
         }
+        this.webAssetsDirs.delete(pluginId)
       }
-    }
-    if (updatedRow) {
-      this.records.set(pluginId, rowToRecord(updatedRow, this.builtins.has(pluginId)))
     }
     await this.outbox?.drainMatchingConsumers('plugin.disabled').catch(() => undefined)
 
@@ -618,6 +662,17 @@ export class PluginManager {
       purgedSnapshots,
       purgedOverrides,
     }
+  }
+
+  /** Gracefully detach active builtin hooks and stop running sidecars during Core shutdown. */
+  async stop(): Promise<void> {
+    for (const [pluginId, reg] of this.builtins.entries()) {
+      if (this.isEnabled(pluginId)) {
+        try { await reg.onBeforeDisable?.() } catch { /* best effort */ }
+        try { await reg.onAfterDisable?.() } catch { /* best effort */ }
+      }
+    }
+    await this.sidecars?.stopAll?.().catch(() => undefined)
   }
 
   async updateConfig(pluginId: string, patch: Record<string, unknown>): Promise<InstalledPluginRecord> {
@@ -729,25 +784,55 @@ export class PluginManager {
   getUiManifestSnapshot(): {
     enabledPluginIds: string[]
     disabledPluginIds: string[]
-    navItems: Array<{ pluginId: string; id: string; label: { zh: string; en: string } | string; icon: string; route: string; officialRouteAlias?: string; placement: string; order: number; sdui?: SduiViewSpec }>
+    navItems: Array<{ pluginId: string; id: string; label: { zh: string; en: string } | string; icon: string; route: string; officialRouteAlias?: string; placement: string; order: number; sdui?: SduiViewSpec; view?: PluginViewRef }>
+    workspaceViewers: Array<WorkspaceViewerContribution & { pluginId: string; slug: string; trustTier: PluginTrustTier }>
+    linkSchemes: Array<LinkSchemeContribution & { pluginId: string; slug: string; trustTier: PluginTrustTier }>
     settingsSections: Array<{ pluginId: string; id: string; group: string; title: { zh: string; en: string } | string; icon: string; mode: string; sdui?: SduiViewSpec }>
-    inspectorTabs: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; icon: string; order: number; when?: Record<string, unknown>; keepMounted?: boolean; sdui?: SduiViewSpec }>
+    inspectorTabs: Array<{ pluginId: string; slug: string; trustTier: PluginTrustTier; id: string; title: { zh: string; en: string } | string; icon: string; order: number; replacesCoreTab?: ReplacesCoreTab; when?: Record<string, unknown>; keepMounted?: boolean; sdui?: SduiViewSpec; view?: PluginViewRef }>
     draftSessionOptions: Array<SduiDraftSessionOption & { pluginId: string }>
     homeWidgets: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; defaultSize: string; sdui?: SduiViewSpec }>
+    pluginRuntimeWeb: Record<string, { slug: string; trustTier: PluginTrustTier; tier: string; hasWebAssets: boolean }>
   } {
     const enabledPluginIds: string[] = []
     const disabledPluginIds: string[] = []
-    const navItems: Array<{ pluginId: string; id: string; label: { zh: string; en: string } | string; icon: string; route: string; officialRouteAlias?: string; placement: string; order: number; sdui?: SduiViewSpec }> = []
+    const navItems: Array<{ pluginId: string; id: string; label: { zh: string; en: string } | string; icon: string; route: string; officialRouteAlias?: string; placement: string; order: number; sdui?: SduiViewSpec; view?: PluginViewRef }> = []
+    const workspaceViewers: Array<WorkspaceViewerContribution & { pluginId: string; slug: string; trustTier: PluginTrustTier }> = []
+    const linkSchemes: Array<LinkSchemeContribution & { pluginId: string; slug: string; trustTier: PluginTrustTier }> = []
     const settingsSections: Array<{ pluginId: string; id: string; group: string; title: { zh: string; en: string } | string; icon: string; mode: string; sdui?: SduiViewSpec }> = []
-    const inspectorTabs: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; icon: string; order: number; when?: Record<string, unknown>; keepMounted?: boolean; sdui?: SduiViewSpec }> = []
+    const inspectorTabs: Array<{ pluginId: string; slug: string; trustTier: PluginTrustTier; id: string; title: { zh: string; en: string } | string; icon: string; order: number; replacesCoreTab?: ReplacesCoreTab; when?: Record<string, unknown>; keepMounted?: boolean; sdui?: SduiViewSpec; view?: PluginViewRef }> = []
     const draftSessionOptions: Array<SduiDraftSessionOption & { pluginId: string }> = []
     const homeWidgets: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; defaultSize: string; sdui?: SduiViewSpec }> = []
+    const pluginRuntimeWeb: Record<string, { slug: string; trustTier: PluginTrustTier; tier: string; hasWebAssets: boolean }> = {}
 
     for (const rec of this.listPlugins({ includeUninstalled: true })) {
       if (rec.enabled) {
         enabledPluginIds.push(rec.pluginId)
+        if (rec.manifest.runtime?.web) {
+          pluginRuntimeWeb[rec.pluginId] = {
+            slug: rec.slug,
+            trustTier: rec.trustTier,
+            tier: rec.manifest.runtime.web.tier,
+            hasWebAssets: this.webAssetsDirs.has(rec.pluginId),
+          }
+        }
         for (const nav of rec.manifest.contributes?.ui?.navItems ?? []) {
           navItems.push({ pluginId: rec.pluginId, ...nav })
+        }
+        for (const viewer of rec.manifest.contributes?.ui?.workspaceViewers ?? []) {
+          workspaceViewers.push({
+            pluginId: rec.pluginId,
+            slug: rec.slug,
+            trustTier: rec.trustTier,
+            ...viewer,
+          })
+        }
+        for (const ls of rec.manifest.contributes?.ui?.linkSchemes ?? []) {
+          linkSchemes.push({
+            pluginId: rec.pluginId,
+            slug: rec.slug,
+            trustTier: rec.trustTier,
+            ...ls,
+          })
         }
         for (const s of rec.manifest.contributes?.ui?.settingsSections ?? []) {
           settingsSections.push({ pluginId: rec.pluginId, ...s })
@@ -755,13 +840,17 @@ export class PluginManager {
         for (const tab of rec.manifest.contributes?.ui?.inspectorTabs ?? []) {
           inspectorTabs.push({
             pluginId: rec.pluginId,
+            slug: rec.slug,
+            trustTier: rec.trustTier,
             id: tab.id,
             title: tab.title,
             icon: tab.icon,
             order: tab.order,
+            ...(tab.replacesCoreTab ? { replacesCoreTab: tab.replacesCoreTab } : {}),
             ...(tab.when ? { when: tab.when as Record<string, unknown> } : {}),
             ...(tab.keepMounted !== undefined ? { keepMounted: tab.keepMounted } : {}),
             ...(tab.sdui ? { sdui: tab.sdui } : {}),
+            ...(tab.view ? { view: tab.view } : {}),
           })
         }
         for (const opt of rec.manifest.contributes?.ui?.draftSessionOptions ?? []) {
@@ -782,6 +871,17 @@ export class PluginManager {
     }
     navItems.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
     inspectorTabs.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
-    return { enabledPluginIds, disabledPluginIds, navItems, settingsSections, inspectorTabs, draftSessionOptions, homeWidgets }
+    return {
+      enabledPluginIds,
+      disabledPluginIds,
+      navItems,
+      workspaceViewers,
+      linkSchemes,
+      settingsSections,
+      inspectorTabs,
+      draftSessionOptions,
+      homeWidgets,
+      pluginRuntimeWeb,
+    }
   }
 }

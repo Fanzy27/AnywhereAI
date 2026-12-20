@@ -12,9 +12,13 @@ import {
   fetchPlugins,
   type LocalizedText,
   type PluginDraftSessionOptionView,
+  type PluginLinkSchemeView,
+  type PluginTrustTier,
   type PluginUiManifestSnapshot,
+  type PluginWorkspaceViewerView,
 } from '../lib/api/plugins'
 import { getHub } from '../lib/api/hub'
+import { isSafeCustomLinkScheme } from './linkSchemes'
 
 export interface InspectorPluginTabContext {
   sessionId?: string
@@ -22,16 +26,21 @@ export interface InspectorPluginTabContext {
   projectId?: string
   agentId?: string
   cwd?: string
+  sessionPrivacy?: 'normal' | 'private' | 'sensitive'
   surface: 'chat' | 'inbox'
   hasProject: boolean
 }
 
 export type RegisteredDraftSessionOption = PluginDraftSessionOptionView
+export type RegisteredWorkspaceViewer = PluginWorkspaceViewerView
+export type RegisteredLinkSchemeContribution = PluginLinkSchemeView
 
 export interface RegisteredInspectorTab {
   /** Unique qualified id, e.g. `community.orca-git:worktree-diff` or `demo:notes`. */
   id: string
   pluginId: string
+  trustTier?: PluginTrustTier
+  replacesCoreTab?: 'changes'
   title: LocalizedText
   icon?: string
   order: number
@@ -39,6 +48,8 @@ export interface RegisteredInspectorTab {
   when?: {
     surfaces?: Array<'chat' | 'inbox'>
     hasProject?: boolean
+    workspaceContains?: string[]
+    botTemplates?: string[]
   }
   render: ComponentType<{ ctx: InspectorPluginTabContext }>
 }
@@ -65,15 +76,24 @@ export interface UiContributionSnapshot {
   disabledPluginIds: ReadonlySet<string>
   inspectorTabs: readonly RegisteredInspectorTab[]
   draftSessionOptions: readonly RegisteredDraftSessionOption[]
+  workspaceViewers: readonly RegisteredWorkspaceViewer[]
+  linkSchemes: readonly RegisteredLinkSchemeContribution[]
   settingsSections: readonly RegisteredSettingsSection[]
   autonomySubCards: readonly RegisteredAutonomySubCard[]
   serverManifest: PluginUiManifestSnapshot | null
 }
 
-const DEFAULT_ENABLED_BUILTINS = ['anywhere.reports', 'anywhere.sources'] as const
+const DEFAULT_ENABLED_BUILTINS = [
+  'anywhere.reports',
+  'anywhere.sources',
+  'anywhere.inbox',
+  'anywhere.daily',
+] as const
 
 const inspectorTabMap = new Map<string, RegisteredInspectorTab>()
 const draftSessionOptionMap = new Map<string, RegisteredDraftSessionOption>()
+const workspaceViewerMap = new Map<string, RegisteredWorkspaceViewer>()
+const linkSchemeMap = new Map<string, RegisteredLinkSchemeContribution>()
 const settingsSectionMap = new Map<string, RegisteredSettingsSection>()
 const autonomySubCardMap = new Map<string, RegisteredAutonomySubCard>()
 let enabledSet = new Set<string>(DEFAULT_ENABLED_BUILTINS)
@@ -117,6 +137,33 @@ export function getUiContributionsSnapshot(): UiContributionSnapshot {
   const draftSessionOptions = [...mergedDraftOptions.values()].sort((a, b) =>
     `${a.pluginId}:${a.id}`.localeCompare(`${b.pluginId}:${b.id}`),
   )
+  const mergedViewers = new Map<string, RegisteredWorkspaceViewer>()
+  for (const v of workspaceViewerMap.values()) {
+    if (v.pluginId === 'kernel' || isPluginEnabled(v.pluginId)) {
+      mergedViewers.set(`${v.pluginId}:${v.id}`, v)
+    }
+  }
+  for (const v of serverManifest?.workspaceViewers ?? []) {
+    if (isPluginEnabled(v.pluginId)) {
+      const key = `${v.pluginId}:${v.id}`
+      if (!mergedViewers.has(key)) mergedViewers.set(key, v)
+    }
+  }
+  const workspaceViewers = [...mergedViewers.values()].sort((a, b) =>
+    `${a.pluginId}:${a.id}`.localeCompare(`${b.pluginId}:${b.id}`),
+  )
+  const mergedSchemes = new Map<string, RegisteredLinkSchemeContribution>()
+  for (const ls of linkSchemeMap.values()) {
+    if ((ls.pluginId === 'kernel' || isPluginEnabled(ls.pluginId)) && isSafeCustomLinkScheme(ls.scheme)) {
+      if (!mergedSchemes.has(ls.scheme)) mergedSchemes.set(ls.scheme, ls)
+    }
+  }
+  for (const ls of serverManifest?.linkSchemes ?? []) {
+    if (isPluginEnabled(ls.pluginId) && isSafeCustomLinkScheme(ls.scheme)) {
+      if (!mergedSchemes.has(ls.scheme)) mergedSchemes.set(ls.scheme, ls)
+    }
+  }
+  const linkSchemes = [...mergedSchemes.values()].sort((a, b) => a.scheme.localeCompare(b.scheme))
   cachedSnapshot = {
     loadedFromHub,
     hubUrl: loadedHubUrl,
@@ -124,6 +171,8 @@ export function getUiContributionsSnapshot(): UiContributionSnapshot {
     disabledPluginIds: new Set(disabledSet),
     inspectorTabs: tabs,
     draftSessionOptions,
+    workspaceViewers,
+    linkSchemes,
     settingsSections: sections,
     autonomySubCards,
     serverManifest,
@@ -161,6 +210,8 @@ export function setPluginsUiState(input: {
 export function resetUiContributionsForTest(): void {
   inspectorTabMap.clear()
   draftSessionOptionMap.clear()
+  workspaceViewerMap.clear()
+  linkSchemeMap.clear()
   settingsSectionMap.clear()
   autonomySubCardMap.clear()
   refreshSeq++
@@ -226,6 +277,112 @@ export function unregisterDraftSessionOption(pluginId: string, optionId: string)
   if (draftSessionOptionMap.delete(`${pluginId}:${optionId}`)) emit()
 }
 
+export function registerWorkspaceViewer(viewer: RegisteredWorkspaceViewer): () => void {
+  const key = `${viewer.pluginId}:${viewer.id}`
+  workspaceViewerMap.set(key, viewer)
+  emit()
+  return () => {
+    if (workspaceViewerMap.get(key) === viewer) {
+      workspaceViewerMap.delete(key)
+      emit()
+    }
+  }
+}
+
+export function unregisterWorkspaceViewer(pluginId: string, viewerId: string): void {
+  if (workspaceViewerMap.delete(`${pluginId}:${viewerId}`)) emit()
+}
+
+export function registerLinkScheme(scheme: RegisteredLinkSchemeContribution): () => void {
+  if (!isSafeCustomLinkScheme(scheme.scheme)) {
+    return () => {}
+  }
+  const key = `${scheme.pluginId}:${scheme.scheme}`
+  linkSchemeMap.set(key, scheme)
+  emit()
+  return () => {
+    if (linkSchemeMap.get(key) === scheme) {
+      linkSchemeMap.delete(key)
+      emit()
+    }
+  }
+}
+
+export function unregisterLinkScheme(pluginId: string, scheme: string): void {
+  if (linkSchemeMap.delete(`${pluginId}:${scheme}`)) emit()
+}
+
+export interface CoreTabReplacementMatch {
+  qualifiedId: string
+  pluginId: string
+  trustTier: PluginTrustTier
+}
+
+export interface InspectorTabMatchContext {
+  surface: 'chat' | 'inbox'
+  hasProject: boolean
+  sessionPrivacy?: 'normal' | 'private' | 'sensitive'
+  workspaceHints?: readonly string[] | undefined
+  botTemplate?: string | null | undefined
+  disableExternalWebview?: boolean
+}
+
+function isEnabledInSnapshot(pluginId: string, snap: UiContributionSnapshot): boolean {
+  if (pluginId === 'kernel') return true
+  if (snap.disabledPluginIds.has(pluginId)) return false
+  if (snap.enabledPluginIds.has(pluginId)) return true
+  if (!snap.loadedFromHub && pluginId.startsWith('anywhere.')) return true
+  return false
+}
+
+/**
+ * Resolve whether an enabled plugin replaces a core Inspector tab (e.g. `community.orca-git` v1.0 replacing `"changes"`).
+ * Merges and deterministically orders code-registered + manifest-declared candidates by `(order, qualifiedId)`.
+ * Automatically returns `null` when the plugin is disabled/uninstalled OR in a `sensitive` session for non-official plugins,
+ * OR when `when.workspaceContains` / `when.botTemplates` / platform webview gates do not match,
+ * guaranteeing seamless Core tab fallback!
+ */
+export function resolveCoreTabReplacement(
+  coreTab: 'changes',
+  ctx: InspectorTabMatchContext,
+  snap: UiContributionSnapshot = getUiContributionsSnapshot(),
+): CoreTabReplacementMatch | null {
+  const candidates: Array<CoreTabReplacementMatch & { order: number }> = []
+  const seen = new Set<string>()
+
+  for (const tab of snap.inspectorTabs) {
+    if (tab.replacesCoreTab !== coreTab) continue
+    if (!isEnabledInSnapshot(tab.pluginId, snap)) continue
+    const tier: PluginTrustTier = tab.trustTier ?? (tab.pluginId.startsWith('anywhere.') ? 'official' : 'community_local')
+    if (ctx.sessionPrivacy === 'sensitive' && tier !== 'official') continue
+    if (!matchesInspectorTabContext(tab, ctx)) continue
+    seen.add(tab.id)
+    candidates.push({ qualifiedId: tab.id, pluginId: tab.pluginId, trustTier: tier, order: tab.order })
+  }
+
+  for (const raw of snap.serverManifest?.inspectorTabs ?? []) {
+    if (raw.replacesCoreTab !== coreTab) continue
+    if (!isEnabledInSnapshot(raw.pluginId, snap)) continue
+    const qualifiedId = `${raw.pluginId}:${raw.id}`
+    if (seen.has(qualifiedId) || seen.has(raw.id)) continue
+    const tier: PluginTrustTier = raw.trustTier ?? (raw.pluginId.startsWith('anywhere.') ? 'official' : 'community_local')
+    if (ctx.sessionPrivacy === 'sensitive' && tier !== 'official') continue
+    const hasWebview = raw.view?.tier === 'sandboxed-webview' && Boolean(raw.view.entry)
+    const fallbackSdui = raw.sdui ?? raw.view?.mobileFallback ?? raw.view?.sdui
+    if (!hasWebview && !fallbackSdui) continue
+    if (ctx.disableExternalWebview && hasWebview && !fallbackSdui) continue
+    const when = raw.when as RegisteredInspectorTab['when'] | undefined
+    if (!matchesInspectorTabContext({ when }, ctx)) continue
+    seen.add(qualifiedId)
+    candidates.push({ qualifiedId, pluginId: raw.pluginId, trustTier: tier, order: raw.order })
+  }
+
+  if (candidates.length === 0) return null
+  candidates.sort((a, b) => a.order - b.order || a.qualifiedId.localeCompare(b.qualifiedId))
+  const winner = candidates[0]!
+  return { qualifiedId: winner.qualifiedId, pluginId: winner.pluginId, trustTier: winner.trustTier }
+}
+
 /** Match a plugin DraftSession option contribution against current workspace/project context. */
 export function matchesDraftSessionOptionContext(
   option: RegisteredDraftSessionOption,
@@ -242,10 +399,10 @@ export function matchesDraftSessionOptionContext(
   return true
 }
 
-/** Match a plugin Inspector tab against current surface & project context. */
+/** Match a plugin Inspector tab against current surface, project, workspace, and bot-template context. */
 export function matchesInspectorTabContext(
-  tab: RegisteredInspectorTab,
-  ctx: { surface: 'chat' | 'inbox'; hasProject: boolean },
+  tab: Pick<RegisteredInspectorTab, 'when'>,
+  ctx: InspectorTabMatchContext,
 ): boolean {
   if (!tab.when) return true
   if (tab.when.surfaces && tab.when.surfaces.length > 0 && !tab.when.surfaces.includes(ctx.surface)) {
@@ -253,6 +410,13 @@ export function matchesInspectorTabContext(
   }
   if (tab.when.hasProject === true && !ctx.hasProject) return false
   if (tab.when.hasProject === false && ctx.hasProject) return false
+  if (tab.when.workspaceContains && tab.when.workspaceContains.length > 0 && ctx.workspaceHints !== undefined) {
+    const hints = new Set(ctx.workspaceHints)
+    if (!tab.when.workspaceContains.some((pat) => hints.has(pat))) return false
+  }
+  if (tab.when.botTemplates && tab.when.botTemplates.length > 0) {
+    if (!ctx.botTemplate || !tab.when.botTemplates.includes(ctx.botTemplate)) return false
+  }
   return true
 }
 

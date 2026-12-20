@@ -22,7 +22,7 @@ import type { InstalledPluginRecord, PluginManifest } from '../../kernel/plugins
 
 export const ORCA_GIT_PLUGIN_ID = 'community.orca-git' as const
 export const ORCA_GIT_PLUGIN_SLUG = 'orcagit' as const
-export const ORCA_GIT_VERSION = '0.9.0' as const
+export const ORCA_GIT_VERSION = '1.0.0' as const
 export const ORCA_GIT_REVIEWER_TEMPLATE_ID = `${ORCA_GIT_PLUGIN_ID}:reviewer` as const
 
 /** Resolve the repo-checked-in `plugins/community-orca-git` directory. */
@@ -138,33 +138,41 @@ export async function installOrcaGitPlugin(
     manifest,
     trustTier: 'community_local',
     enabled: opts.enabled !== false,
+    webAssetsDir: resolve(resolveOrcaGitPluginDir(), 'web-dist'),
     ...(opts.config ? { config: opts.config } : {}),
     toolHandlers: {
       post_review_comment: async (args, ctx) => {
+        if (ctx.sessionPrivacy === 'sensitive') {
+          throw new ProtocolError('E_FORBIDDEN', 'community.orca-git is blocked in sensitive sessions')
+        }
         const prNumber = Number(args['prNumber'])
-        const summary = typeof args['summary'] === 'string' ? args['summary'].trim() : ''
+        const summary = typeof args['summary'] === 'string' ? args['summary'].trim().slice(0, 4_000) : ''
         if (!Number.isInteger(prNumber) || prNumber < 1 || !summary) {
           throw new ProtocolError('E_VALIDATION', 'prNumber and summary are required')
         }
         const entry: OrcaGitReviewCommentRecord = {
           id: `rc_${Date.now()}_${state.reviewComments.length + 1}`,
           repo: typeof args['repo'] === 'string' && args['repo'].trim()
-            ? args['repo'].trim()
+            ? args['repo'].trim().slice(0, 200)
             : (ctx.boundScope?.repo ?? 'bound-repo'),
           prNumber,
           verdict: typeof args['verdict'] === 'string' && args['verdict'].trim()
-            ? args['verdict'].trim().toUpperCase()
+            ? args['verdict'].trim().toUpperCase().slice(0, 32)
             : 'COMMENT',
           summary,
-          comments: Array.isArray(args['comments']) ? args['comments'] : [],
+          comments: Array.isArray(args['comments']) ? args['comments'].slice(0, 100) : [],
           ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
           createdAt: Date.now(),
         }
         state.reviewComments.push(entry)
+        if (state.reviewComments.length > 500) state.reviewComments.splice(0, state.reviewComments.length - 500)
         return { ok: true, comment: entry }
       },
 
       submit_pr_verdict: async (args, ctx) => {
+        if (ctx.sessionPrivacy === 'sensitive') {
+          throw new ProtocolError('E_FORBIDDEN', 'community.orca-git is blocked in sensitive sessions')
+        }
         const prNumber = Number(args['prNumber'])
         const verdict = typeof args['verdict'] === 'string' ? args['verdict'].trim().toUpperCase() : ''
         if (!Number.isInteger(prNumber) || prNumber < 1 || !['APPROVE', 'REQUEST_CHANGES'].includes(verdict)) {
@@ -173,18 +181,22 @@ export async function installOrcaGitPlugin(
         const entry = {
           id: `pv_${Date.now()}_${state.prVerdicts.length + 1}`,
           repo: typeof args['repo'] === 'string' && args['repo'].trim()
-            ? args['repo'].trim()
+            ? args['repo'].trim().slice(0, 200)
             : (ctx.boundScope?.repo ?? 'bound-repo'),
           prNumber,
           verdict,
-          body: typeof args['body'] === 'string' ? args['body'] : '',
+          body: typeof args['body'] === 'string' ? args['body'].slice(0, 4_000) : '',
           createdAt: Date.now(),
         }
         state.prVerdicts.push(entry)
+        if (state.prVerdicts.length > 500) state.prVerdicts.splice(0, state.prVerdicts.length - 500)
         return { ok: true, verdict: entry }
       },
 
-      'http:*': async (args) => {
+      'http:*': async (args, ctx) => {
+        if (ctx.sessionPrivacy === 'sensitive') {
+          throw new ProtocolError('E_FORBIDDEN', 'community.orca-git is blocked in sensitive sessions')
+        }
         const method = String(args['method'] ?? 'GET').toUpperCase()
         const path = String(args['path'] ?? '').replace(/^\/+/, '')
         const body = (args['body'] && typeof args['body'] === 'object' ? args['body'] : {}) as Record<string, unknown>
@@ -322,6 +334,9 @@ export async function installOrcaGitPlugin(
           if (!remoteUrl || !branchName) {
             throw new ProtocolError('E_VALIDATION', 'remoteUrl and branchName are required to push')
           }
+          if (target.branchName && branchName !== target.branchName) {
+            throw new ProtocolError('E_FORBIDDEN', `push branch "${branchName}" does not match bound worktree branch "${target.branchName}"`)
+          }
           const res = await hub.workspaces.callDeviceVerb(target.deviceId, {
             verb: 'git.push',
             repoPath: target.repoPath,
@@ -369,6 +384,7 @@ export async function installOrcaGitPlugin(
             createdAt: Date.now(),
           }
           state.prs.push(pr)
+          if (state.prs.length > 500) state.prs.splice(0, state.prs.length - 500)
           return { ok: true, pr, prepared }
         }
 

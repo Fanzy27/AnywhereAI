@@ -80,6 +80,8 @@ const KERNEL_FORBIDDEN_PLUGIN_DOMAINS = [
   'extract',
   'proposals',
   'docs',
+  'daily',
+  'plugins',
   'calendar-sync',
   'reminders',
   'reports',
@@ -297,6 +299,17 @@ if (existsSync(MIG_DIR)) {
     for (const tbl of ['workspace_allocations', 'session_workspace_bindings']) {
       if (!new RegExp(`CREATE\\s+TABLE\\s+IF\\s+NOT\\s+EXISTS\\s+${tbl}\\b`, 'i').test(sql103)) {
         fail('migration-guard', f103, `0103_git_worktree_saga_phase2b.sql missing idempotent table ${tbl}`)
+      }
+    }
+  }
+  const f104 = join(MIG_DIR, '0104_daily_sql_ssot_phase3.sql')
+  if (!existsSync(f104)) {
+    fail('migration-guard', f104, 'Missing 0.2.0 Phase 3 Daily SQL SSOT migration 0104_daily_sql_ssot_phase3.sql')
+  } else {
+    const sql104 = readFileSync(f104, 'utf8')
+    for (const tbl of ['daily_todos', 'daily_todo_aliases', 'daily_events', 'daily_oauth_tokens', 'daily_migration_state']) {
+      if (!new RegExp(`CREATE\\s+TABLE\\s+IF\\s+NOT\\s+EXISTS\\s+${tbl}\\b`, 'i').test(sql104)) {
+        fail('migration-guard', f104, `0104_daily_sql_ssot_phase3.sql missing idempotent table ${tbl}`)
       }
     }
   }

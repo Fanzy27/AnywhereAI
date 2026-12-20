@@ -38,6 +38,8 @@ export interface SduiRendererProps {
   node: SduiNode
   data?: unknown
   routeParams?: Record<string, string | undefined>
+  sessionId?: string
+  trustTier?: 'official' | 'verified' | 'community_local'
   filterValues?: Record<string, string>
   onFilterChange?: (paramKey: string, value: string) => void
   onAction?: (action: SduiAction, ctx: SduiActionDispatchContext) => Promise<void> | void
@@ -167,18 +169,38 @@ function SafeMarkdownBlock({ text, maxHeightPx }: { text: string; maxHeightPx?: 
   )
 }
 
+const SAFE_SDUI_IMAGE_MIMES: ReadonlySet<string> = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+])
+
 function SduiSafeImage({
   pluginId,
   node,
   data,
+  sessionId,
+  trustTier,
   loadBlobUrl,
 }: {
   pluginId: string
   node: Extract<SduiNode, { type: 'Image' }>
   data: unknown
+  sessionId?: string
+  trustTier?: 'official' | 'verified' | 'community_local'
   loadBlobUrl?: (whitelistedApiPath: string) => Promise<string | null>
 }) {
-  const apiPath = useMemo(() => resolveWhitelistedSduiImagePath(pluginId, node, data), [pluginId, node, data])
+  const isOfficial = trustTier === 'official' || (trustTier === undefined && pluginId.startsWith('anywhere.'))
+  const apiPath = useMemo(() => {
+    const resolved = resolveWhitelistedSduiImagePath(pluginId, node, data)
+    // Third-party plugins may ONLY load their own plugin-scoped blobs, never arbitrary Core attachments
+    if (resolved && resolved.startsWith('/api/v1/attachments/') && !isOfficial) {
+      return null
+    }
+    return resolved
+  }, [pluginId, node, data, isOfficial])
   const [src, setSrc] = useState<string | null>(null)
   const [failed, setFailed] = useState(false)
 
@@ -206,10 +228,17 @@ function SduiSafeImage({
           if (!cancelled) setFailed(true)
           return
         }
+        const headers: Record<string, string> = { Authorization: `Bearer ${hub.token}` }
+        if (sessionId) headers['X-AA-Session-Id'] = sessionId
         const resp = await fetch(`${hub.url.replace(/\/+$/, '')}${apiPath}`, {
-          headers: { Authorization: `Bearer ${hub.token}` },
+          headers,
+          redirect: 'error',
         })
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+        const ct = (resp.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase()
+        if (ct && !SAFE_SDUI_IMAGE_MIMES.has(ct)) {
+          throw new Error(`Unsafe SDUI image content-type: ${ct}`)
+        }
         const blob = await resp.blob()
         objectUrl = URL.createObjectURL(blob)
         if (!cancelled) setSrc(objectUrl)
@@ -222,7 +251,7 @@ function SduiSafeImage({
       cancelled = true
       if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
-  }, [apiPath, loadBlobUrl])
+  }, [apiPath, loadBlobUrl, sessionId])
 
   const alt = node.alt ? interpolateSduiString(node.alt, data) : ''
   if (!apiPath || failed) {
@@ -518,6 +547,8 @@ function renderNodeInternal(
     pluginId: string
     lang: 'zh' | 'en'
     routeParams?: Record<string, string | undefined>
+    sessionId?: string
+    trustTier?: 'official' | 'verified' | 'community_local'
     filterValues?: Record<string, string>
     onFilterChange?: (paramKey: string, value: string) => void
     onAction?: (action: SduiAction, actionCtx: SduiActionDispatchContext) => Promise<void> | void
@@ -674,7 +705,17 @@ function renderNodeInternal(
       )
 
     case 'Image':
-      return <SduiSafeImage key={key} pluginId={ctx.pluginId} node={node} data={data} loadBlobUrl={ctx.loadBlobUrl} />
+      return (
+        <SduiSafeImage
+          key={key}
+          pluginId={ctx.pluginId}
+          node={node}
+          data={data}
+          sessionId={ctx.sessionId}
+          trustTier={ctx.trustTier}
+          loadBlobUrl={ctx.loadBlobUrl}
+        />
+      )
 
     // ── 4 Interactive Primitives ─────────────────────────────────────────────────────────────
     case 'Form':
@@ -725,6 +766,8 @@ export function SduiRenderer({
   node,
   data = {},
   routeParams,
+  sessionId,
+  trustTier,
   filterValues,
   onFilterChange,
   onAction,
@@ -750,6 +793,8 @@ export function SduiRenderer({
         pluginId,
         lang,
         routeParams,
+        sessionId,
+        trustTier,
         filterValues,
         onFilterChange,
         onAction,

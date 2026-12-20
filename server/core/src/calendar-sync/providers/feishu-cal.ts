@@ -140,7 +140,27 @@ export async function resolveAccountFeishuContext(opts: {
   let secret: Record<string, unknown> = {}
   let onRefresh: (patch: Record<string, unknown>) => Promise<void>
 
-  if (opts.sourceId) {
+  // Prefer `daily_oauth_tokens` (0104 SQL SSOT) so `anywhere.daily` has zero runtime dependency on `anywhere.sources`!
+  const dailyTok = (
+    await opts.db.query<{ id: string; config_json: Record<string, unknown> | null; secret_enc: string }>(
+      `SELECT id, config_json, secret_enc FROM daily_oauth_tokens WHERE provider = 'feishu' AND account_id = $1 LIMIT 1`,
+      [opts.accountId],
+    ).catch(() => ({ rows: [] as Array<{ id: string; config_json: Record<string, unknown> | null; secret_enc: string }> }))
+  ).rows[0]
+
+  if (dailyTok) {
+    config = dailyTok.config_json && typeof dailyTok.config_json === 'object' ? { ...dailyTok.config_json } : {}
+    secret = opts.vault.decryptJson(dailyTok.secret_enc)
+    onRefresh = async (patch) => {
+      Object.assign(secret, patch)
+      const enc = opts.vault.encryptJson(secret)
+      await opts.db.query(`UPDATE daily_oauth_tokens SET secret_enc = $2, updated_at = $3 WHERE id = $1`, [
+        dailyTok.id,
+        enc,
+        Date.now(),
+      ])
+    }
+  } else if (opts.sourceId) {
     const src = (
       await opts.db.query<{ connector_config: Record<string, unknown> | null; connector_secret_enc: string | null }>(
         `SELECT connector_config, connector_secret_enc FROM information_sources WHERE id = $1`,

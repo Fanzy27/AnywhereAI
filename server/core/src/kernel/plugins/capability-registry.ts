@@ -90,7 +90,12 @@ export function sanitizeCapabilityPayload(payload: unknown): unknown {
   const seen = new WeakSet<object>()
   const walk = (value: unknown, depth: number): unknown => {
     if (value === null || typeof value !== 'object') return value
-    if (depth > 16 || seen.has(value)) return value
+    if (depth > 16) {
+      throw new ProtocolError('E_VALIDATION', 'capability payload exceeds maximum nesting depth (16)')
+    }
+    if (seen.has(value)) {
+      throw new ProtocolError('E_VALIDATION', 'capability payload contains circular reference')
+    }
     seen.add(value)
     if (Array.isArray(value)) {
       return value.map((item) => walk(item, depth + 1))
@@ -468,20 +473,23 @@ export function evaluateSafeScopedSinkPolicy(opts: {
           reason: 'safe_scoped_sink(project_scope) requires a kernel-bound projectId',
         }
       }
-      if (typeof opts.args['projectId'] === 'string' && opts.args['projectId'] !== bound.projectId) {
-        return {
-          allowed: false,
-          code: 'E_FORBIDDEN',
-          decision: 'blocked_project_out_of_scope',
-          boundary: scope.boundary,
-          reason: `projectId "${opts.args['projectId']}" does not match bound project "${bound.projectId}"`,
+      if (opts.args['projectId'] !== undefined && opts.args['projectId'] !== null) {
+        if (typeof opts.args['projectId'] !== 'string' || opts.args['projectId'] !== bound.projectId) {
+          return {
+            allowed: false,
+            code: 'E_FORBIDDEN',
+            decision: 'blocked_project_out_of_scope',
+            boundary: scope.boundary,
+            reason: `projectId "${String(opts.args['projectId'])}" does not match bound project "${bound.projectId}"`,
+          }
         }
       }
       const rootBound = bound.worktreePath ?? bound.repoRoot
       if (rootBound) {
         for (const pk of scope.pathArgKeys ?? ['repoPath', 'path']) {
           const val = opts.args[pk]
-          if (typeof val === 'string' && val.trim() && !isWithinNormalizedPath(val, rootBound)) {
+          if (val === undefined || val === null) continue
+          if (typeof val !== 'string' || (val.trim() && !isWithinNormalizedPath(val, rootBound))) {
             return {
               allowed: false,
               code: 'E_FORBIDDEN',
@@ -514,13 +522,15 @@ export function evaluateSafeScopedSinkPolicy(opts: {
           reason: 'safe_scoped_sink(session_scope) requires a kernel-bound sessionId',
         }
       }
-      if (typeof opts.args['sessionId'] === 'string' && opts.args['sessionId'] !== bound.sessionId) {
-        return {
-          allowed: false,
-          code: 'E_FORBIDDEN',
-          decision: 'blocked_session_out_of_scope',
-          boundary: scope.boundary,
-          reason: `sessionId "${opts.args['sessionId']}" does not match bound session "${bound.sessionId}"`,
+      if (opts.args['sessionId'] !== undefined && opts.args['sessionId'] !== null) {
+        if (typeof opts.args['sessionId'] !== 'string' || opts.args['sessionId'] !== bound.sessionId) {
+          return {
+            allowed: false,
+            code: 'E_FORBIDDEN',
+            decision: 'blocked_session_out_of_scope',
+            boundary: scope.boundary,
+            reason: `sessionId "${String(opts.args['sessionId'])}" does not match bound session "${bound.sessionId}"`,
+          }
         }
       }
       if (containsExternalUrl(opts.args)) {
@@ -540,9 +550,14 @@ export function evaluateSafeScopedSinkPolicy(opts: {
 export class CapabilityRegistry {
   private readonly providers = new Map<string, RegisteredCapability[]>()
   private readonly isPluginEnabled: (pluginId: string) => boolean
+  private readonly isPluginOfficial: ((pluginId: string) => boolean) | undefined
 
-  constructor(opts: { isPluginEnabled: (pluginId: string) => boolean }) {
+  constructor(opts: {
+    isPluginEnabled: (pluginId: string) => boolean
+    isPluginOfficial?: (pluginId: string) => boolean
+  }) {
     this.isPluginEnabled = opts.isPluginEnabled
+    this.isPluginOfficial = opts.isPluginOfficial
   }
 
   register(
@@ -620,6 +635,19 @@ export class CapabilityRegistry {
         method,
         providerPluginIds: allProviders.map((p) => p.pluginId),
       })
+    }
+    if (verifiedCtx.sessionPrivacy === 'sensitive' && !(this.isPluginOfficial?.(active.pluginId) ?? false)) {
+      throw new ProtocolError(
+        'E_FORBIDDEN',
+        `capability "${capabilityId}" provided by non-official plugin "${active.pluginId}" is blocked in sensitive sessions`,
+        {
+          capabilityId,
+          method,
+          pluginId: active.pluginId,
+          sessionPrivacy: 'sensitive',
+          reason: 'sensitive_session_privacy_gate',
+        },
+      )
     }
     const declaredMethods = active.declaration.methods
     if (Array.isArray(declaredMethods) && declaredMethods.length > 0 && !declaredMethods.includes(method)) {

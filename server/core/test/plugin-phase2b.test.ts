@@ -487,10 +487,10 @@ describe('Phase 2B Hardened Git Verbs, Worktree Allocation Saga, Safe Scoped Sin
     assert.equal(diskManifest.version, ORCA_GIT_VERSION)
     assert.equal(diskManifest.engines?.anywhereai, '>=0.2.0-0')
     assert.equal(diskManifest.distribution?.builtin, false)
-    assert.equal(diskManifest.runtime.web?.tier, 'sdui')
+    assert.equal(diskManifest.runtime.web?.tier, 'sandboxed-webview')
     const worktreeTab = diskManifest.contributes.ui?.inspectorTabs?.find((t) => t.id === 'worktree-pr')
-    assert.ok(worktreeTab?.sdui, 'Worktree & PR tab must be pure sdui/1')
-    assert.equal((worktreeTab as Record<string, unknown>)['replacesCoreTab'], undefined, 'v0.9 must NOT replace core Changes tab')
+    assert.ok(worktreeTab?.sdui, 'Worktree & PR tab must preserve sdui/1 fallback')
+    assert.equal((worktreeTab as Record<string, unknown>)['replacesCoreTab'], 'changes', 'v1.0 replaces core Changes tab when enabled')
     assert.equal(diskManifest.contributes.ui?.draftSessionOptions?.length, 1)
 
     // 2) Load real `plugins/community-orca-git` via `AA_PLUGIN_DEV_DIRS` and spawn out-of-proc `sidecar.mjs`

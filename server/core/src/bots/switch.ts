@@ -454,6 +454,7 @@ export async function executeBotModeSwitch(
       ...(targetExecutorKind === 'acp' ? { dialectId: resolveAcpDialectId(targetDecl, targetAgentId) } : {}),
       allowedTools: filterAdaptivePlatformTools(bot.permissionProfile.allowedTools, declared),
       vaultWriteScope: bot.permissionProfile.vaultWriteScope,
+      inboxEnabled: hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
     })
 
     if (parity.status === 'rejected') {
@@ -539,18 +540,21 @@ export async function executeBotModeSwitch(
     preservedQueue = await loadPreservedQueueEntries(hub, sess)
   }
 
+  const inboxActive = hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
   const [accCountRes, wakeCountRes] = await Promise.all([
-    hub.db.query<{ n: string }>(
-      `SELECT count(*)::text AS n
-         FROM acceptances
-        WHERE status = 'pending'
-          AND (
-            ($1::text IS NOT NULL AND owner_session_id = $1)
-            OR ($2 = 'chief' AND owner_agent_id IS NULL)
-            OR owner_agent_id = $2
-          )`,
-      [sessionId, bot.id],
-    ),
+    inboxActive
+      ? hub.db.query<{ n: string }>(
+          `SELECT count(*)::text AS n
+             FROM acceptances
+            WHERE status = 'pending'
+              AND (
+                ($1::text IS NOT NULL AND owner_session_id = $1)
+                OR ($2 = 'chief' AND owner_agent_id IS NULL)
+                OR owner_agent_id = $2
+              )`,
+          [sessionId, bot.id],
+        )
+      : Promise.resolve({ rows: [{ n: '0' }] }),
     hub.db.query<{ n: string }>(
       `SELECT count(*)::text AS n
          FROM chief_wakes
