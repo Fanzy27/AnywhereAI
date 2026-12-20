@@ -169,16 +169,18 @@ test('node.session.configure throws E_CONFLICT with reason=turn_active and exact
   }
 })
 
-test('configure reports unsupported model or effort to the Hub without committing rejected metadata', async () => {
+test('configure and open preserve E_MODEL_UNSUPPORTED and E_EFFORT_UNSUPPORTED instead of collapsing to E_AGENT_UNAVAILABLE', async () => {
   const { root, workspace, hub, node } = await setup(async ({ model }) => {
     throw Object.assign(new Error('rejected'), { code: model === 'bad' ? 'E_MODEL_UNSUPPORTED' : 'E_EFFORT_UNSUPPORTED' })
   })
   try {
     const sessionId = randomUUID()
     await hub.call('node.session.open', { sessionId, agentId: 'a1', mode: 'new', cwd: workspace, writes: false, model: 'm1', effort: 'low' })
-    for (const [patch, reason] of [[{ model: 'bad' }, 'E_MODEL_UNSUPPORTED'], [{ effort: 'bad' }, 'E_EFFORT_UNSUPPORTED']] as const) {
-      await assert.rejects(hub.call('node.session.configure', { sessionId, ...patch }),
-        (e: any) => e.code === 'E_VALIDATION' && e.details?.reason === reason)
+    for (const [patch, code] of [[{ model: 'bad' }, 'E_MODEL_UNSUPPORTED'], [{ effort: 'bad' }, 'E_EFFORT_UNSUPPORTED']] as const) {
+      await assert.rejects(
+        hub.call('node.session.configure', { sessionId, ...patch }),
+        (e: any) => e.code === code && e.details?.reason === code,
+      )
     }
     assert.equal(node.sessionMeta(sessionId)?.model, 'm1')
     assert.equal(node.sessionMeta(sessionId)?.effort, 'low')

@@ -3,12 +3,14 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
   Activity,
+  Bot,
   Code2,
   Cpu,
   FileCode2,
   FileSearch,
   Gauge,
   LayoutList,
+  MessageSquare,
   Minimize2,
   Paperclip,
   Pencil,
@@ -43,7 +45,8 @@ import {
   uploadAttachment,
 } from '../../lib/api/attachments'
 import { isApiError } from '../../lib/api/client'
-import type { AgentModeDecl, SlashCommandDecl } from '../../lib/api/protocol'
+import type { AgentModeDecl, MessageMentionRef, SlashCommandDecl } from '../../lib/api/protocol'
+import type { Agent, ProjectView, Session } from '../../data/types'
 import { ATTACHMENT_LIMITS } from '../../../../packages/protocol/src/limits.ts'
 import { errText, formatBytes } from '../live/errors'
 import type { UserAttachment } from '../../lib/agentEvents'
@@ -59,6 +62,14 @@ import {
   resolveSlashTabCompletion,
   type SlashEntryDesc,
 } from './slashCommands'
+import {
+  applyMentionPick,
+  buildMentionMenu,
+  reconcileMentionReferences,
+  removeMentionReference,
+  sessionRefChipMeta,
+  type MentionCandidate,
+} from './mentionRefs'
 import { SKILLS } from '../../lib/skills'
 import { ModelPopover, type EffortOption, type ModelOption } from './ModelPopover'
 import { ModeIcon, ModePicker } from './ModePicker'
@@ -86,6 +97,9 @@ const MAX_LIVE_IMAGE = ATTACHMENT_LIMITS.maxImageBytes
 const MAX_LIVE_FILE = ATTACHMENT_LIMITS.maxBytes
 const MAX_ATTACHMENTS = ATTACHMENT_LIMITS.maxCount
 const PASTE_AS_ATTACHMENT = 2000
+const EMPTY_MENTION_REFS: MessageMentionRef[] = []
+const mentionRefsFingerprint = (refs: readonly MessageMentionRef[] | undefined): string =>
+  refs && refs.length > 0 ? refs.map((r) => `${r.kind}:${r.id}:${r.label}`).join('\0') : ''
 let seq = 0
 const aid = () => `at_${Date.now().toString(36)}_${seq++}`
 
@@ -228,11 +242,11 @@ export function reconcileComposerDraft(input: {
   return { nextText: propText, nextPrevPropText: propText, nextPendingFlushed: [], externalSync: true }
 }
 
-export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, monitoring = false, canSteer = false, canCompact, disabled, disabledReason, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand, hidePhoneOptions = false, openOptionsSeq = 0, botMinimal = false, botMinimalHint, botPlusMenu }: {
+export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, monitoring = false, canSteer = false, canCompact, disabled, disabledReason, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand, hidePhoneOptions = false, openOptionsSeq = 0, botMinimal = false, botMinimalHint, botPlusMenu, mentionAgents, mentionSessions, mentionProjects }: {
   name: string; agentLabel?: string; cli: boolean; engineId?: string; sessionId?: string; liveUpload?: boolean; draft: Draft; onDraft: (d: Draft) => void
   prefs: SessionPrefs; onPrefs: (p: Partial<SessionPrefs>) => void
   busy: boolean; monitoring?: boolean; canSteer?: boolean; canCompact?: boolean; disabled: boolean; disabledReason?: string; notes: string[]
-  onSend: (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn' | 'interrupt', opts?: { mode?: 'interrupt' | 'queue'; stopAndSend?: boolean }) => void
+  onSend: (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn' | 'interrupt', opts?: { mode?: 'interrupt' | 'queue'; stopAndSend?: boolean; references?: MessageMentionRef[] }) => void
   onStop: () => void; onCommand: (c: SlashCmd['id']) => void
   usage?: { used: number; window: number; real?: boolean }
   /** When set, the attachment button, drag-drop, paste-of-files, and long text paste (>2000 chars → card) are disabled with this string as the tooltip/reason. */
@@ -273,9 +287,15 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   botMinimalHint?: string
   /** Optional Bot "+" menu (Attachments + MCP) replacing the direct attachment picker on the bottom-left "+" button. */
   botPlusMenu?: BotPlusMenuConfig
+  /** Optional override lists for `@` mentions (e.g. visible agents, full cross-project sessions, and project directory metadata). */
+  mentionAgents?: readonly Agent[]
+  mentionSessions?: readonly Session[]
+  mentionProjects?: readonly ProjectView[]
 }) {
   const t = useT()
-  const { toast, agents, sessions, lang } = useStore()
+  const { toast, agents: storeAgents, sessions: storeSessions, lang } = useStore()
+  const agents = mentionAgents ?? storeAgents
+  const sessions = mentionSessions ?? storeSessions
   const { voiceInput } = usePrefs()
   const [voicePhase, setVoicePhase] = useState<VoicePhase>('idle')
   const [voiceInterim, setVoiceInterim] = useState('')
@@ -295,11 +315,15 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const voicePhaseRef = useRef<VoicePhase>('idle')
   voicePhaseRef.current = voicePhase
   const [mentionIdx, setMentionIdx] = useState(0)
+  const [mentionCaret, setMentionCaret] = useState<number | undefined>(undefined)
+  const [expandMentionAgents, setExpandMentionAgents] = useState(false)
+  const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null)
   const ta = useRef<HTMLTextAreaElement>(null)
   const imeRef = useRef<ImeGuard>(createImeGuard())
   const file = useRef<HTMLInputElement>(null)
   const composerRef = useRef<HTMLDivElement>(null)
   const slashListRef = useRef<HTMLUListElement>(null)
+  const mentionListRef = useRef<HTMLUListElement>(null)
   const [drag, setDrag] = useState(false)
   const [slashIdx, setSlashIdx] = useState(0)
   const [confirmFull, setConfirmFull] = useState(false)
@@ -320,10 +344,14 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     if ((disabled || !phone) && phoneModeOpen) setPhoneModeOpen(false)
   }, [disabled, phone, phoneModeOpen])
   const { attachments } = draft
+  const propRefs = draft.references ?? EMPTY_MENTION_REFS
   const sessionKey = sessionId ?? '__draft__'
   const [localText, setLocalText] = useState(draft.text)
+  const [localRefs, setLocalRefs] = useState<MessageMentionRef[]>(propRefs)
   const prevPropTextRef = useRef(draft.text)
+  const prevPropRefsRef = useRef(propRefs)
   const pendingFlushedTextsRef = useRef<string[]>([])
+  const pendingFlushedRefsRef = useRef<string[]>([])
   const prevSessionKeyRef = useRef(sessionKey)
   const draftFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const dirtyTextRef = useRef(false)
@@ -351,6 +379,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     localText,
     pendingFlushed: pendingFlushedTextsRef.current,
   })
+  let activeRefs = localRefs
   if (sessionChanged) {
     if (dirtyTextRef.current) {
       const prevSnap = sessionDraftsRef.current.get(prevSessionKeyRef.current)
@@ -360,8 +389,15 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     cancelPendingDraftFlush()
     prevSessionKeyRef.current = sessionKey
     prevPropTextRef.current = reconciled.nextPrevPropText
+    prevPropRefsRef.current = propRefs
     pendingFlushedTextsRef.current = reconciled.nextPendingFlushed
+    pendingFlushedRefsRef.current = []
     if (localText !== reconciled.nextText) setLocalText(reconciled.nextText)
+    if (localRefs !== propRefs) setLocalRefs(propRefs)
+    activeRefs = propRefs
+    if (mentionCaret !== undefined) setMentionCaret(undefined)
+    if (expandMentionAgents) setExpandMentionAgents(false)
+    if (dismissedMentionKey !== null) setDismissedMentionKey(null)
   } else {
     prevPropTextRef.current = reconciled.nextPrevPropText
     pendingFlushedTextsRef.current = reconciled.nextPendingFlushed
@@ -369,12 +405,27 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       cancelPendingDraftFlush()
       dirtyTextRef.current = false
       if (localText !== reconciled.nextText) setLocalText(reconciled.nextText)
+      if (mentionCaret !== undefined) setMentionCaret(undefined)
+    }
+    if (propRefs !== prevPropRefsRef.current) {
+      prevPropRefsRef.current = propRefs
+      const fp = mentionRefsFingerprint(propRefs)
+      const echoIdx = pendingFlushedRefsRef.current.indexOf(fp)
+      if (echoIdx >= 0 && !reconciled.externalSync) {
+        pendingFlushedRefsRef.current = pendingFlushedRefsRef.current.slice(echoIdx + 1)
+      } else {
+        pendingFlushedRefsRef.current = []
+        if (localRefs !== propRefs) setLocalRefs(propRefs)
+        activeRefs = propRefs
+      }
     }
   }
 
   const text = reconciled.nextText
-  const draftRef = useRef<Draft>({ text, attachments })
-  draftRef.current = { text, attachments }
+  const references = reconcileMentionReferences(text, activeRefs)
+  const sessionRefs = useMemo(() => references.filter((r) => r.kind === 'session'), [references])
+  const draftRef = useRef<Draft>({ text, attachments, ...(references.length ? { references } : {}) })
+  draftRef.current = { text, attachments, ...(references.length ? { references } : {}) }
   sessionDraftsRef.current.set(sessionKey, { draft: draftRef.current, onDraft })
   const rawBlobs = useRef(new Map<string, { blob: Blob; kind: 'image' | 'file' | 'paste'; name: string; mediaType?: string; isFile?: File }>())
   const ownedBlobUrls = useRef(new Set<string>())
@@ -390,25 +441,46 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     list.push(val)
     if (list.length > 8) list.splice(0, list.length - 8)
   }
+  const recordPendingRefFlush = (refs: readonly MessageMentionRef[] | undefined) => {
+    const list = pendingFlushedRefsRef.current
+    list.push(mentionRefsFingerprint(refs))
+    if (list.length > 8) list.splice(0, list.length - 8)
+  }
   const flushDraftNow = () => {
     cancelPendingDraftFlush()
     if (!dirtyTextRef.current) return
     dirtyTextRef.current = false
     const snap = draftRef.current
     recordPendingFlush(snap.text, false)
+    recordPendingRefFlush(snap.references)
     sessionDraftsRef.current.set(sessionKey, { draft: snap, onDraft: onDraftRef.current })
     onDraftRef.current(snap)
   }
   const commitDraft = (nextDraft: Draft) => {
     cancelPendingDraftFlush()
     dirtyTextRef.current = false
-    draftRef.current = nextDraft
-    recordPendingFlush(nextDraft.text, true)
-    setLocalText(nextDraft.text)
-    sessionDraftsRef.current.set(sessionKey, { draft: nextDraft, onDraft: onDraftRef.current })
-    onDraftRef.current(nextDraft)
+    const nextRefs = reconcileMentionReferences(nextDraft.text, nextDraft.references)
+    const cleanDraft: Draft = {
+      text: nextDraft.text,
+      attachments: nextDraft.attachments,
+      ...(nextRefs.length ? { references: nextRefs } : {}),
+    }
+    draftRef.current = cleanDraft
+    recordPendingFlush(cleanDraft.text, true)
+    recordPendingRefFlush(cleanDraft.references)
+    setLocalText(cleanDraft.text)
+    setLocalRefs(nextRefs.length ? nextRefs : EMPTY_MENTION_REFS)
+    sessionDraftsRef.current.set(sessionKey, { draft: cleanDraft, onDraft: onDraftRef.current })
+    onDraftRef.current(cleanDraft)
   }
-  const setTextLocal = (nextText: string) => {
+  const setTextLocal = (nextText: string, nextCaret?: number) => {
+    setMentionCaret(nextCaret)
+    const prevRefs = draftRef.current.references ?? EMPTY_MENTION_REFS
+    const nextRefs = reconcileMentionReferences(nextText, prevRefs)
+    if (nextRefs !== prevRefs) {
+      commitDraft({ ...draftRef.current, text: nextText, references: nextRefs })
+      return
+    }
     const nextDraft: Draft = { ...draftRef.current, text: nextText }
     draftRef.current = nextDraft
     dirtyTextRef.current = true
@@ -533,19 +605,56 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     }))
   }, [isAcceptanceRework, text, runtime, cli, commands, includeDocsSkills, lang, allowCompact, allowNew, showPlanControl, engine, planActive, prefs.plan, prefs.permission]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // @ menu: agents and recent sessions; inserts a plain "@name " reference.
-  const mention = useMemo(() => {
-    const m = /(?:^|\s)@([^\s@]*)$/.exec(text)
-    if (!m) return null
-    const q = m[1].toLowerCase()
-    const items = [
-      ...agents.map((a) => ({ id: a.id, label: a.name, hint: 'agent' as const })),
-      ...sessions.filter((x) => x.state !== 'archived').slice(0, 12).map((x) => ({ id: x.id, label: x.title, hint: 'session' as const })),
-    ].filter((i) => i.label.toLowerCase().includes(q)).slice(0, 8)
-    return items.length ? { start: text.length - m[1].length - 1, items } : null
-  }, [text, agents, sessions])
-  useEffect(() => setMentionIdx(0), [mention?.items.length])
-  const pickMention = (label: string) => { if (!mention) return; set({ text: `${text.slice(0, mention.start)}@${label} ` }); ta.current?.focus() }
+  // @ menu: grouped agents & ALL non-archived sessions (filtered before slicing, independent quotas, structured sessionId refs).
+  const untitledSessionLabel = t('chat.new.untitled')
+  const rawMention = useMemo(() => buildMentionMenu({
+    text,
+    caret: mentionCaret,
+    agents,
+    sessions,
+    projects: mentionProjects,
+    untitledLabel: untitledSessionLabel,
+    currentSessionId: sessionId,
+    expandAgents: expandMentionAgents,
+  }), [text, mentionCaret, agents, sessions, mentionProjects, untitledSessionLabel, sessionId, expandMentionAgents])
+  const mentionKey = rawMention ? `${rawMention.start}:${rawMention.query}` : null
+  const mention = rawMention && mentionKey !== dismissedMentionKey ? rawMention : null
+  const activeMentionIdx = mention ? Math.min(mentionIdx, Math.max(0, mention.items.length - 1)) : 0
+  useEffect(() => {
+    setMentionIdx(0)
+  }, [mention?.query, mention?.items.length])
+  useEffect(() => {
+    if (!rawMention) {
+      if (expandMentionAgents) setExpandMentionAgents(false)
+      if (dismissedMentionKey !== null) setDismissedMentionKey(null)
+    } else if (dismissedMentionKey !== null && mentionKey !== dismissedMentionKey) {
+      setDismissedMentionKey(null)
+    }
+  }, [rawMention, mentionKey, expandMentionAgents, dismissedMentionKey])
+  useEffect(() => {
+    const el = mentionListRef.current?.querySelector<HTMLElement>('li[aria-selected="true"]')
+    el?.scrollIntoView?.({ block: 'nearest' })
+  }, [activeMentionIdx, mention?.items.length])
+  const pickMention = (candidate: MentionCandidate) => {
+    if (!mention) return
+    const res = applyMentionPick(draftRef.current.text, mention, candidate, draftRef.current.references)
+    setDismissedMentionKey(null)
+    setExpandMentionAgents(false)
+    setMentionCaret(res.caret)
+    commitDraft({ ...draftRef.current, text: res.text, references: res.references })
+    requestAnimationFrame(() => {
+      const el = ta.current
+      if (!el) return
+      el.focus()
+      try { el.setSelectionRange(res.caret, res.caret) } catch { /* ignore */ }
+    })
+  }
+  const removeMentionRef = (target: MessageMentionRef) => {
+    const res = removeMentionReference(draftRef.current.text, draftRef.current.references, target)
+    setMentionCaret(undefined)
+    commitDraft({ ...draftRef.current, text: res.text, references: res.references })
+    ta.current?.focus()
+  }
 
   const captureVoiceSpan = (): VoiceInsertionSpan => {
     const curText = draftRef.current.text
@@ -1199,15 +1308,19 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       return
     }
     releaseSentAttachments(attachments)
+    const sentRefs = reconcileMentionReferences(v, draftRef.current.references)
     if (busy) {
       if (when === 'interrupt' && canSteer) {
-        onSend(v, attachments, 'interrupt', { mode: 'interrupt' })
+        onSend(v, attachments, 'interrupt', { mode: 'interrupt', ...(sentRefs.length ? { references: sentRefs } : {}) })
       } else {
-        onSend(v, attachments, 'after_turn', { mode: 'queue' })
+        onSend(v, attachments, 'after_turn', { mode: 'queue', ...(sentRefs.length ? { references: sentRefs } : {}) })
       }
     } else {
-      onSend(v, attachments, when)
+      onSend(v, attachments, when, sentRefs.length ? { references: sentRefs } : undefined)
     }
+    setMentionCaret(undefined)
+    setExpandMentionAgents(false)
+    setDismissedMentionKey(null)
     commitDraft({ text: '', attachments: [] })
   }
   const canSend = !disabled && !hasUploading && !hasUploadError && !hasUnreadyAttachment && (isAcceptanceRework ? !!text.trim() : (!!text.trim() || attachments.length > 0))
@@ -1409,7 +1522,59 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
           })}
         </ul>
       )}
-      {mention && !slash.length && <ul className="cx-slash cx-mention-list" role="listbox" aria-label={t('cx.mention.label')}>{mention.items.map((m, i) => <li key={m.id} role="option" aria-selected={i === mentionIdx}><button type="button" className={cx('cx-slash-item', i === mentionIdx && 'is-on')} onMouseMove={() => { if (mentionIdx !== i) setMentionIdx(i) }} onMouseDown={(e) => { e.preventDefault(); pickMention(m.label) }}><code className="cx-slash-cmd">@</code><span className="cx-slash-desc">{m.label}</span><span className="faint cx-slash-src">{t(`cx.mention.${m.hint}`)}</span></button></li>)}</ul>}
+      {mention && !slash.length && (
+        <ul ref={mentionListRef} className="cx-slash cx-mention-list" role="listbox" aria-label={t('cx.mention.label')}>
+          {(() => {
+            let flatIdx = 0
+            return mention.groups.map((group) => (
+              <li key={`grp:${group.kind}`} role="presentation">
+                <div className="cx-mention-group-head" data-mention-group={group.kind}>
+                  <span className="cx-mention-group-title">
+                    <span>{t(`cx.mention.group.${group.kind}`)}</span>
+                    <span className="cx-mention-group-count">
+                      {group.truncated ? `${group.items.length}/${group.totalMatching}` : group.totalMatching}
+                    </span>
+                  </span>
+                  {group.kind === 'agent' && group.truncated && mention.query === '' && (
+                    <button
+                      type="button"
+                      className="cx-mention-expand-btn"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => setExpandMentionAgents(true)}
+                    >
+                      {t('cx.mention.showAll', { n: group.totalMatching })}
+                    </button>
+                  )}
+                </div>
+                <ul className="cx-mention-group-items" role="group" aria-label={t(`cx.mention.group.${group.kind}`)} style={{ listStyle: 'none', margin: 0, padding: 0 }}>
+                  {group.items.map((m) => {
+                    const idx = flatIdx++
+                    const selected = idx === activeMentionIdx
+                    const Icon = m.kind === 'agent' ? Bot : MessageSquare
+                    return (
+                      <li key={`${m.kind}:${m.id}`} role="option" aria-selected={selected} data-mention-kind={m.kind} data-mention-id={m.id}>
+                        <button
+                          type="button"
+                          className={cx('cx-slash-item', selected && 'is-on')}
+                          title={m.titleAttr}
+                          onMouseMove={() => { if (activeMentionIdx !== idx) setMentionIdx(idx) }}
+                          onMouseDown={(e) => { e.preventDefault(); pickMention(m) }}
+                        >
+                          <Icon size={14} strokeWidth={1.75} className="cx-slash-ic" aria-hidden />
+                          <span className="cx-mention-title">{m.label}</span>
+                          {m.subtitle ? <span className="cx-mention-meta">{m.subtitle}</span> : null}
+                          {m.showShortId && m.shortId ? <span className="cx-mention-id">#{m.shortId}</span> : null}
+                          {!m.subtitle && <span className="faint cx-slash-src">{t(`cx.mention.${m.kind}`)}</span>}
+                        </button>
+                      </li>
+                    )
+                  })}
+                </ul>
+              </li>
+            ))
+          })()}
+        </ul>
+      )}
   </>)
   const firstAttError = attachments.find((a) => a.status === 'error')
   const quoteAndFiles = (<>
@@ -1434,6 +1599,29 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             <button type="button" className="cx-reply-quote-x" onClick={quote.onClear} aria-label={t('cx.reply.cancel')} title={t('cx.reply.cancel')}><X size={14} aria-hidden /></button>
           </div>
         )}
+        {sessionRefs.length > 0 && (
+          <div className="cx-ref-row" role="list" aria-label={t('cx.mention.refsLabel')} data-testid="composer-mention-refs">
+            {sessionRefs.map((ref) => {
+              const meta = sessionRefChipMeta(ref, sessionRefs)
+              return (
+                <span key={`${ref.kind}:${ref.id}`} className="cx-ref-chip" role="listitem" title={meta.titleAttr} data-ref-session-id={ref.id}>
+                  <MessageSquare size={12} strokeWidth={1.8} className="cx-ref-chip-ic" aria-hidden />
+                  <span className="cx-ref-chip-title">@{meta.label}</span>
+                  {meta.context && <span className="cx-ref-chip-ctx">{meta.context}</span>}
+                  {meta.shortId && <span className="cx-ref-chip-id">#{meta.shortId}</span>}
+                  <button
+                    type="button"
+                    aria-label={t('cx.mention.refRemove', { label: meta.label })}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => removeMentionRef(ref)}
+                  >
+                    <X size={11} aria-hidden />
+                  </button>
+                </span>
+              )
+            })}
+          </div>
+        )}
         {attachments.length > 0 && (
           <div className="cx-att-row cx-att-draft">
             {attachments.map((a) => (
@@ -1455,9 +1643,29 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
 
   const input = (
 <textarea ref={ta} className="chat-input" rows={1} value={text} enterKeyHint={newlineOnEnter ? 'enter' : 'send'} aria-label={t('chat.input.label', { name })} placeholder={isAcceptanceRework && quote ? t('wb.chatAcc.reworkQuotePlaceholder', { title: quote.text.replace(/\s+/g, ' ').trim().slice(0, 60) }) : t('chat.workspace.placeholder')}
-          onChange={(e) => setTextLocal(e.target.value)}
+          onChange={(e) => setTextLocal(e.target.value, typeof e.target.selectionStart === 'number' ? e.target.selectionStart : undefined)}
+          onSelect={(e) => {
+            const pos = e.currentTarget.selectionStart
+            if (typeof pos === 'number' && pos !== mentionCaret) setMentionCaret(pos)
+          }}
+          onClick={(e) => {
+            const pos = e.currentTarget.selectionStart
+            if (typeof pos === 'number' && pos !== mentionCaret) setMentionCaret(pos)
+          }}
+          onKeyUp={(e) => {
+            const pos = e.currentTarget.selectionStart
+            if (typeof pos === 'number' && pos !== mentionCaret) setMentionCaret(pos)
+          }}
           onCompositionStart={(e) => imeRef.current.onCompositionStart(e.currentTarget)}
-          onCompositionEnd={() => imeRef.current.onCompositionEnd()}
+          onCompositionEnd={(e) => {
+            imeRef.current.onCompositionEnd()
+            const pos = typeof e.currentTarget.selectionStart === 'number' ? e.currentTarget.selectionStart : undefined
+            if (e.currentTarget.value !== draftRef.current.text) {
+              setTextLocal(e.currentTarget.value, pos)
+            } else if (pos !== undefined && pos !== mentionCaret) {
+              setMentionCaret(pos)
+            }
+          }}
           onBlur={() => { imeRef.current.reset(); flushDraftNow() }}
           onPaste={(e) => {
             const files = extractFilesFromDataTransfer(e.clipboardData)
@@ -1488,9 +1696,20 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
               }
             }
             if (mention && !slash.length) {
-              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setMentionIdx((i) => (i + (e.key === 'ArrowDown' ? 1 : mention.items.length - 1)) % mention.items.length); return }
-              if ((!newlineOnEnter && e.key === 'Enter') || e.key === 'Tab') { e.preventDefault(); pickMention((mention.items[mentionIdx] ?? mention.items[0]).label); return }
-              if (e.key === 'Escape') { e.preventDefault(); set({ text: text.slice(0, mention.start) }); return }
+              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault()
+                const len = mention.items.length
+                setMentionIdx((i) => {
+                  const cur = Math.min(Math.max(0, i), len - 1)
+                  return (cur + (e.key === 'ArrowDown' ? 1 : len - 1)) % len
+                })
+                return
+              }
+              if (
+                (!newlineOnEnter && e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey)
+                || (e.key === 'Tab' && !e.shiftKey)
+              ) { e.preventDefault(); pickMention(mention.items[activeMentionIdx] ?? mention.items[0]!); return }
+              if (e.key === 'Escape') { e.preventDefault(); if (mentionKey) setDismissedMentionKey(mentionKey); return }
             }
             if (e.key === 'Backspace' && quote && text === '' && e.currentTarget.selectionStart === 0 && e.currentTarget.selectionEnd === 0) { e.preventDefault(); quote.onClear(); return }
             if (e.key === 'Escape' && slash.length) { set({ text: '' }); return }

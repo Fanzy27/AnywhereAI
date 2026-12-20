@@ -36,6 +36,7 @@ export default {
   "projects.menu.detachSession": "Detach from project",
   "projects.menu.movedIn": "Moved into project",
   "projects.menu.movedOut": "Removed from project",
+  "projects.menu.movedOutDeferredWorkspace": "Removed from project; workspace will switch to default after the current turn",
   "projects.archive.title": "Archive project “{name}”",
   "projects.archive.body": "Archiving disables this project’s Keeper (if any), detaches child sessions to standalone, and keeps the linked project note intact.",
   "projects.delete.title": "Permanently delete project “{name}”",

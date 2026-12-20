@@ -9,7 +9,7 @@
 export type {
   StreamMsg, SessionEvent, SessionMeta, SessionState, SnapshotResponse, EventsAfterResponse, SessionQueueState, DeliverResult, ErrorObject, AgentDecl, Presence,
   SlashCommandDecl, AgentModeDecl, CommandSource, CommandScope, AgentCommandsResult, SessionCommandsResult, SessionCommandResult, AgentCapabilities,
-  DeliveryMode, AgentDeliveryCapabilities, InterruptFallbackAction, AskMode,
+  DeliveryMode, AgentDeliveryCapabilities, InterruptFallbackAction, AskMode, MessageMentionRef,
   WorkingMode, BackgroundTaskSummary, TurnTrigger, TurnYieldMode,
 } from '../../../../packages/protocol/src/index.ts'
 export type { AgentEvent as ProtocolAgentEvent } from '../../../../packages/protocol/src/agent-event.ts'

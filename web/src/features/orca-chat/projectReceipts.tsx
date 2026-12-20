@@ -148,6 +148,9 @@ const BotRouteReceiptRow = memo(function BotRouteReceiptRow({
       const bySess = env.projects.find((p) => p.id === targetSession.projectId)
       if (bySess) return bySess
     }
+    if (targetSession && !targetSession.projectId && targetSession.projectPin === 'detached') {
+      return undefined
+    }
     if (parsed.projectId) {
       const byId = env.projects.find((p) => p.id === parsed.projectId)
       if (byId) return byId

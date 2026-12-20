@@ -3978,6 +3978,14 @@ export class DeviceNode {
       throw new ProtocolError('E_FORBIDDEN', 'session was archived or node stopped while opening')
     }
     r.session = s
+    const liveModel = s.currentModel?.()?.trim()
+    const liveEffort = s.currentEffort?.()?.trim()
+    if (r.meta.model !== undefined && liveModel && liveModel !== r.meta.model) {
+      r.meta.model = liveModel
+    }
+    if ((r.meta.effort !== undefined || r.meta.model !== undefined) && liveEffort && liveEffort !== r.meta.effort) {
+      r.meta.effort = liveEffort
+    }
     // Opening a live session with host credentials proves the CLI is authenticated and may also discover late capabilities (e.g. ACP fork).
     // Sessions authenticated solely with an isolated per-Bot API key must not falsely promote a signed-out personal host CLI.
     if (!r.botRuntime?.providerAuth) {
@@ -4093,6 +4101,47 @@ export class DeviceNode {
     return typeof code === 'string' && isKnownErrorCode(code)
       ? new ProtocolError(code, message, details as never)
       : new ProtocolError('E_INTERNAL', message)
+  }
+
+  /**
+   * Preserve exact protocol/adapter error codes (`E_MODEL_UNSUPPORTED`, `E_EFFORT_UNSUPPORTED`, `E_VALIDATION`,
+   * `E_UNAUTHENTICATED`, JSON-RPC `-32602` invalid params, etc.) across `node.session.open` / `configure` / `send`
+   * instead of collapsing model/effort/parameter rejections into `E_AGENT_UNAVAILABLE` or `E_INTERNAL`.
+   */
+  private sessionFailure(
+    e: unknown,
+    fallbackCode: 'E_AGENT_UNAVAILABLE' | 'E_INTERNAL',
+    fallbackMessage: string,
+  ): ProtocolError {
+    if (e instanceof ProtocolError) return e
+    const message = e instanceof Error && e.message ? e.message : fallbackMessage
+    if (isRuntimeAuthFailure(e)) {
+      return new ProtocolError('E_UNAUTHENTICATED', message)
+    }
+    const rawCode = (e as { code?: unknown } | null)?.code
+    const rawDetails = (e as { details?: unknown } | null)?.details
+    const details = rawDetails && typeof rawDetails === 'object' && !Array.isArray(rawDetails)
+      ? { ...(rawDetails as Record<string, unknown>) }
+      : undefined
+    if (typeof rawCode === 'string' && isKnownErrorCode(rawCode)) {
+      const mergedDetails = (rawCode === 'E_MODEL_UNSUPPORTED' || rawCode === 'E_EFFORT_UNSUPPORTED')
+        ? { reason: rawCode, ...(details ?? {}) }
+        : details
+      return new ProtocolError(rawCode, message, mergedDetails as never)
+    }
+    if (rawCode === -32602) {
+      return new ProtocolError('E_VALIDATION', message, { reason: 'invalid_params', ...(details ?? {}) } as never)
+    }
+    const isUnavailableTransport =
+      (e instanceof Error && e.name === 'AcpConnectionClosedError')
+      || rawCode === 'ENOENT'
+      || rawCode === 'EPIPE'
+      || rawCode === 'ECONNRESET'
+      || /ACP agent (?:exited|terminated|is not running|could not start)|ACP std(?:out|in) closed|SSH connection .* dropped|ACP request .* timed out|connection closed/i.test(message)
+    if (isUnavailableTransport) {
+      return new ProtocolError('E_AGENT_UNAVAILABLE', message, details as never)
+    }
+    return new ProtocolError(fallbackCode, message, details as never)
   }
 
   /**
@@ -4821,13 +4870,7 @@ export class DeviceNode {
         try {
           cfgRes = (await r.agent.adapter.configure!(cfgOpts)) as ConfigureSessionResult | undefined
         } catch (err) {
-          // Preserve adapter rejections across RPC without adding new protocol error codes.
-          const reason = err instanceof Error && 'code' in err ? err.code : undefined
-          if (reason === 'E_MODEL_UNSUPPORTED' || reason === 'E_EFFORT_UNSUPPORTED') {
-            throw new ProtocolError('E_VALIDATION', reason === 'E_MODEL_UNSUPPORTED'
-              ? 'The agent rejected the requested model' : 'The agent rejected the requested effort', { reason })
-          }
-          throw err
+          throw this.sessionFailure(err, 'E_INTERNAL', 'session configure failed')
         } finally {
           this.activeModeWatchers.delete(r.meta.id)
         }
@@ -4851,10 +4894,16 @@ export class DeviceNode {
             if (writes) this.leases.acquire(nextCwd, r.meta.id)
             if (p.permissionMode !== undefined) this.rememberWorkspace(nextCwd, resolvedPermission)
           }
+          const resolvedModel = p.model === null
+            ? undefined
+            : (typeof cfgRes?.model === 'string' && cfgRes.model.trim() ? cfgRes.model.trim() : nextModel)
+          const resolvedEffort = p.effort === null
+            ? undefined
+            : (typeof cfgRes?.effort === 'string' && cfgRes.effort.trim() ? cfgRes.effort.trim() : nextEffort)
           const nextMeta: SessionMeta = { ...r.meta, permissionMode: resolvedPermission, writes }
           delete nextMeta.model; delete nextMeta.effort; delete nextMeta.planMode; delete nextMeta.modeId
-          if (nextModel !== undefined) nextMeta.model = nextModel
-          if (nextEffort !== undefined) nextMeta.effort = nextEffort
+          if (resolvedModel !== undefined) nextMeta.model = resolvedModel
+          if (resolvedEffort !== undefined) nextMeta.effort = resolvedEffort
           if (resolvedPlanMode !== undefined) nextMeta.planMode = resolvedPlanMode
           if (resolvedModeId !== undefined) nextMeta.modeId = resolvedModeId
           if (cfgRes?.availableModes !== undefined) {
@@ -4862,7 +4911,7 @@ export class DeviceNode {
             if (modes !== undefined) nextMeta.availableModes = modes
           }
           r.meta = nextMeta
-          if (!r.botRuntime) this.recordApplied(r.meta.agentId, { ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort !== undefined ? { effort: p.effort } : {}) })
+          if (!r.botRuntime) this.recordApplied(r.meta.agentId, { ...(p.model !== undefined ? { model: p.model === null ? null : (resolvedModel ?? p.model) } : {}), ...(p.effort !== undefined ? { effort: p.effort === null ? null : (resolvedEffort ?? p.effort) } : {}) })
           this.persist()
           if (!watcher.sawModeChanged && (resolvedPlanMode !== prevPlanMode || resolvedModeId !== prevModeId || permChanged)) {
             this.nodeEvent(r, {
@@ -4906,12 +4955,12 @@ export class DeviceNode {
         r.meta = old
         this.leases.releaseBySession(r.meta.id)
         if (old.writes) this.leases.acquire(oldCwd, r.meta.id)
-        throw e
+        throw this.sessionFailure(e, 'E_AGENT_UNAVAILABLE', 'session reopen failed')
       } finally {
         this.activeModeWatchers.delete(r.meta.id)
       }
       if (!writes) this.leases.releaseBySession(r.meta.id)
-      if (!r.botRuntime) this.recordApplied(r.meta.agentId, { ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort !== undefined ? { effort: p.effort } : {}) })
+      if (!r.botRuntime) this.recordApplied(r.meta.agentId, { ...(p.model !== undefined ? { model: p.model === null ? null : (r.meta.model ?? p.model) } : {}), ...(p.effort !== undefined ? { effort: p.effort === null ? null : (r.meta.effort ?? p.effort) } : {}) })
       if (p.permissionMode !== undefined || nextCwd !== oldCwd) this.rememberWorkspace(nextCwd, reopenPermission)
       this.persist()
       if (!watcher.sawModeChanged && (r.meta.planMode !== prevPlanMode || r.meta.modeId !== prevModeId || reopenPermission !== oldPermission)) {
@@ -5310,7 +5359,7 @@ export class DeviceNode {
             this.leases.releaseBySession(id)
             if (prevWrites && prevCwd !== undefined) this.leases.acquire(prevCwd, id)
           }
-          throw new ProtocolError(isRuntimeAuthFailure(e) ? 'E_UNAUTHENTICATED' : 'E_AGENT_UNAVAILABLE', e instanceof Error ? e.message : 'open failed')
+          throw this.sessionFailure(e, 'E_AGENT_UNAVAILABLE', 'open failed')
         }
         if (p.startedBy === 'device' && r.meta.engineRef) {
           this.lineage.record(id, r.meta.engineRef)
@@ -5318,7 +5367,7 @@ export class DeviceNode {
         }
       }
       if (!nextBotRuntime && (p.model !== undefined || p.effort !== undefined)) {
-        this.recordApplied(p.agentId, { ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort !== undefined ? { effort: p.effort } : {}) })
+        this.recordApplied(p.agentId, { ...(p.model !== undefined ? { model: r.meta.model ?? p.model } : {}), ...(p.effort !== undefined ? { effort: r.meta.effort ?? p.effort } : {}) })
       }
       this.persist()
       // A programmatic read-only session (or isolated Bot sandbox) must not overwrite the user's saved
@@ -5547,12 +5596,9 @@ export class DeviceNode {
           ...(injectionAck ? { injectionAck } : {}),
         }
       } catch (e) {
-        if (isRuntimeAuthFailure(e)) {
-          throw new ProtocolError('E_UNAUTHENTICATED', e instanceof Error ? e.message : 'authentication required')
-        }
-        // A runtime-side stable code (e.g. E_SESSION_ARCHIVED for a stopped worker session) must reach the hub
-        // instead of collapsing to E_INTERNAL; unknown failures stay E_INTERNAL.
-        throw this.subagentFailure(e, 'session send failed')
+        // A runtime-side stable code (e.g. E_SESSION_ARCHIVED, E_MODEL_UNSUPPORTED, E_EFFORT_UNSUPPORTED) must reach
+        // the hub instead of collapsing to E_INTERNAL; unknown failures stay E_INTERNAL.
+        throw this.sessionFailure(e, 'E_INTERNAL', 'session send failed')
       }
     }) as never)
     L.handle('node.session.withdraw', ((p: ParamsOf<'node.session.withdraw'>) => {

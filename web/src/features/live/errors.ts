@@ -100,6 +100,18 @@ export function errText(t: TFn, code: string, details?: unknown, message?: strin
       return t('live.err.project.agentNotOnDevice', { agent: String(d?.agentId ?? '') })
     }
   }
+  if (code === 'E_MODEL_UNSUPPORTED' || (code === 'E_VALIDATION' && reason === 'E_MODEL_UNSUPPORTED')) {
+    const model = typeof d?.model === 'string' && d.model.trim() ? d.model.trim() : undefined
+    return model
+      ? t('live.err.modelUnsupported.withModel', { model })
+      : t('live.err.E_MODEL_UNSUPPORTED')
+  }
+  if (code === 'E_EFFORT_UNSUPPORTED' || (code === 'E_VALIDATION' && reason === 'E_EFFORT_UNSUPPORTED')) {
+    const effort = typeof d?.effort === 'string' && d.effort.trim() ? d.effort.trim() : undefined
+    return effort
+      ? t('live.err.effortUnsupported.withEffort', { effort })
+      : t('live.err.E_EFFORT_UNSUPPORTED')
+  }
   if (code === 'E_VALIDATION') {
     if (reason === 'blocked_mime') return t('live.err.attachment.blockedMime', { mime: mime ?? 'unknown' })
     if (reason === 'unsupported_mime' || reason === 'mime_too_long') return t('live.err.attachment.unsupportedMime', { mime: mime ?? 'unknown' })

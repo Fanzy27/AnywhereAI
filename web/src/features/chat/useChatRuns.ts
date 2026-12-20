@@ -6,6 +6,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Lang } from '../../data/types'
 import { appendEvent, foldEvents, sealInterrupted, type AgentEvent, type ApprovalDecision, type Transcript, type UserAttachment } from '../../lib/agentEvents'
+import type { MessageMentionRef } from '../../lib/api/protocol'
+import { normalizeMentionRefs } from './mentionRefs'
 import { startMockRun, type MockRun } from '../../lib/mockAgentRun'
 import type { Effort, PermissionMode } from '../../lib/agentAdapter'
 import { onIdle } from '../../lib/cache'
@@ -24,7 +26,7 @@ export interface QueuedMsg {
   /** True when the user may cancel or force-send this queued input (defaults to true for both user and system items). */
   cancellable?: boolean
 }
-export interface Draft { text: string; attachments: UserAttachment[] }
+export interface Draft { text: string; attachments: UserAttachment[]; references?: MessageMentionRef[] }
 interface Persisted { events: Record<string, AgentEvent[]>; queue: Record<string, QueuedMsg[]>; drafts: Record<string, Draft>; prefs: Record<string, SessionPrefs>; agentPrefs: Record<string, SessionPrefs>; unread: Record<string, true> }
 
 const KEY = 'anywhereai.chat.v2'
@@ -32,6 +34,7 @@ const MAX_EVENTS = 600
 const empty = (): Persisted => ({ events: {}, queue: {}, drafts: {}, prefs: {}, agentPrefs: {}, unread: {} })
 
 export function serializeDraftForStorage(d: Draft): Draft {
+  const refs = normalizeMentionRefs(d.references)
   return {
     text: d.text,
     attachments: d.attachments.map((a) => {
@@ -40,15 +43,18 @@ export function serializeDraftForStorage(d: Draft): Draft {
       void _p
       return rest
     }),
+    ...(refs.length > 0 ? { references: refs } : {}),
   }
 }
 
 export function normalizeLoadedDraft(d: Draft): Draft {
+  const refs = normalizeMentionRefs(d.references)
   return {
     text: typeof d.text === 'string' ? d.text : '',
     attachments: Array.isArray(d.attachments)
       ? d.attachments.map((a) => (a.status === 'uploading' && !a.ref ? { ...a, status: 'error' as const, progress: undefined } : a))
       : [],
+    ...(refs.length > 0 ? { references: refs } : {}),
   }
 }
 
@@ -88,7 +94,7 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
     const cur = dataRef.current
     try {
       const events = Object.fromEntries(Object.entries(cur.events).map(([k, l]) => [k, l.slice(-MAX_EVENTS)]))
-      const drafts = Object.fromEntries(Object.entries(cur.drafts).filter(([, d]) => d.text || d.attachments.length).map(([k, d]) => [k, serializeDraftForStorage(d)]))
+      const drafts = Object.fromEntries(Object.entries(cur.drafts).filter(([, d]) => d.text || d.attachments.length || (d.references?.length ?? 0) > 0).map(([k, d]) => [k, serializeDraftForStorage(d)]))
       localStorage.setItem(KEY, JSON.stringify({ ...cur, events, drafts }))
     } catch { /* storage full/unavailable: keep working in memory */ }
   }, [])
@@ -183,7 +189,7 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
 
   const setDraft = useCallback((sid: string, dr: Draft) => setData((d) => {
     const prev = d.drafts[sid]
-    if (prev && prev.text === dr.text && prev.attachments === dr.attachments) return d
+    if (prev && prev.text === dr.text && prev.attachments === dr.attachments && prev.references === dr.references) return d
     return { ...d, drafts: { ...d.drafts, [sid]: dr } }
   }), [])
   const restoreDraftIfEmpty = useCallback((sid: string, fallback: Draft) => setData((d) => {

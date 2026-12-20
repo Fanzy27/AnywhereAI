@@ -464,7 +464,11 @@ export class SessionStore {
             m.availableModes !== undefined ? JSON.stringify(m.availableModes) : null,
             m.commands !== undefined ? JSON.stringify(m.commands) : null])
       }
-      if(m.noProject!==undefined)await c.query('UPDATE sessions SET no_project=$2 WHERE id=$1',[m.id,m.noProject])
+      // `no_project` is Hub-authoritative once a session exists: device upserts/syncs only seed it on initial insert,
+      // while explicit changes apply via `configure.noProject` (below) or `ProjectsService.setSessionProject`.
+      if (m.noProject !== undefined && !cur) {
+        await c.query('UPDATE sessions SET no_project=$2 WHERE id=$1', [m.id, m.noProject])
+      }
       if(m.permissionMode)await c.query('UPDATE sessions SET permission_mode=$2 WHERE id=$1',[m.id,m.permissionMode])
       if (leases) {
         const archivedNow = (cur?.state === 'archived') || m.state === 'archived'
@@ -491,6 +495,12 @@ export class SessionStore {
         nextProjectId = projectOverride.projectId
         nextProjectPin = projectOverride.pin
         await c.query(`UPDATE sessions SET project_id=$2, project_pin=$3 WHERE id=$1`, [m.id, nextProjectId, nextProjectPin])
+      } else if (nextProjectPin === 'detached') {
+        // Explicit user detach is Hub-authoritative: never let device sync/upsert re-bind it back to a project.
+        if (nextProjectId !== null) {
+          nextProjectId = null
+          await c.query(`UPDATE sessions SET project_id=NULL WHERE id=$1`, [m.id])
+        }
       } else if (!cur || nextProjectPin === 'auto') {
         nextProjectId = await this.resolveAutoProjectInTx(
           c,

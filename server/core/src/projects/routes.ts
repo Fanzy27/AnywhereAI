@@ -231,7 +231,10 @@ export function registerProjectRoutes(app: FastifyInstance, d: ProjectRoutesDeps
     const p = await userAuth(req, 'write')
     const { id } = parse(IdParam, req.params)
     const raw = (req.body ?? {}) as Record<string, unknown>
-    const normalized = pickDefined(raw, [['projectId', 'project_id']])
+    const normalized = pickDefined(raw, [
+      ['projectId', 'project_id'],
+      ['resetWorkspace', 'reset_workspace'],
+    ])
     const body = parse(PatchSessionProjectInputSchema, normalized)
     return projects.setSessionProject(id, body, p)
   })

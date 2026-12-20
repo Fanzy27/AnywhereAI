@@ -216,7 +216,7 @@ export function recordSubSessionHumanTurn(opts: {
     : (prev?.turns ?? 0) + 1
   recentSubSessions.set(opts.sessionId, {
     sessionId: opts.sessionId,
-    projectId: opts.projectId ?? prev?.projectId ?? null,
+    projectId: opts.projectId !== undefined ? opts.projectId : (prev?.projectId ?? null),
     title: opts.title.trim() || prev?.title || opts.sessionId,
     turns: nextTurns,
     updatedAt: now,
@@ -265,6 +265,21 @@ export function dismissSubSessionHandback(sessionId: string): void {
 
 export function clearSubSessionInteraction(sessionId: string): void {
   if (recentSubSessions.delete(sessionId)) notifyTracker()
+}
+
+/** Sync or clear tracked sub-session project attribution when a session is moved out of or between projects. */
+export function updateSubSessionProject(sessionId: string, projectId: string | null): void {
+  const rec = recentSubSessions.get(sessionId)
+  if (!rec) return
+  if (projectId === null) {
+    recentSubSessions.delete(sessionId)
+    notifyTracker()
+    return
+  }
+  if (rec.projectId !== projectId) {
+    rec.projectId = projectId
+    notifyTracker()
+  }
 }
 
 export function resetAllSubSessionInteractionsForTest(): void {

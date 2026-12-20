@@ -105,6 +105,8 @@ export interface AcpDialectHooks {
     effort: string | undefined,
     rawModels: readonly ModelInfo[],
   ): { modelId: string; separateEffort: boolean } | undefined
+  /** Fallback ACP configOption id for reasoning effort when the session's `configOptions` do not advertise one (default `'thought_level'`). */
+  effortConfigId?: string
   /** Session-free RPC model discovery run right after `initialize` (e.g. Cursor `cursor/list_available_models`, Grok `x.ai/models/list`). */
   probeInitializeCatalog?(
     init: Record<string, unknown> | undefined,
@@ -850,6 +852,13 @@ const GENERIC_RESUMABLE_DIALECT: AcpDialectHooks = {
   autoApproveInFullMode: true,
 }
 
+const CODEX_ACP_DIALECT: AcpDialectHooks = {
+  ...GENERIC_RESUMABLE_DIALECT,
+  // Codex ACP exposes base model IDs via `configOptions[model]` and reasoning depth via `configOptions[reasoning_effort]`
+  // (while legacy `models.availableModels` / `currentModelId` may still carry composite `model[effort]` or `model/effort` IDs).
+  effortConfigId: 'reasoning_effort',
+}
+
 export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
   {
     id: 'gemini',
@@ -1442,7 +1451,7 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
       nativeReminder: false,
       nativeMonitor: false,
     },
-    dialect: GENERIC_RESUMABLE_DIALECT,
+    dialect: CODEX_ACP_DIALECT,
   },
   {
     id: 'dsh-acp',

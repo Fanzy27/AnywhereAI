@@ -37,6 +37,7 @@ interface PreservedQueueEntry {
   text: string
   when: DeliverParams['when']
   attachments?: DeliverParams['attachments'] | undefined
+  references?: DeliverParams['references'] | undefined
   origin?: DeliverParams['origin'] | undefined
   preview?: string | undefined
   hidden?: boolean | undefined
@@ -73,6 +74,9 @@ async function loadPreservedQueueEntries(hub: Hub, sess: SessionRow): Promise<Pr
     const attachments = Array.isArray(stored?.['attachments'])
       ? (stored['attachments'] as DeliverParams['attachments'])
       : undefined
+    const references = Array.isArray(stored?.['references'])
+      ? (stored['references'] as DeliverParams['references'])
+      : undefined
     if (!text && (!attachments || attachments.length === 0)) continue
     const origin = (stored?.['origin'] ?? item['origin']) as DeliverParams['origin'] | undefined
     const preview = typeof stored?.['preview'] === 'string'
@@ -86,6 +90,7 @@ async function loadPreservedQueueEntries(hub: Hub, sess: SessionRow): Promise<Pr
       text,
       when: rawWhen ?? 'after_turn',
       ...(attachments ? { attachments } : {}),
+      ...(references?.length ? { references } : {}),
       ...(origin ? { origin } : {}),
       ...(preview ? { preview } : {}),
       ...(hidden ? { hidden: true } : {}),
@@ -110,6 +115,7 @@ export async function replayReboundSessionQueue(
         inputId: item.inputId,
         clientMessageId: replayCmid,
         ...(item.attachments ? { attachments: item.attachments } : {}),
+        ...(item.references?.length ? { references: item.references } : {}),
         ...(item.origin ? { origin: item.origin } : {}),
         ...(item.preview ? { preview: item.preview } : {}),
         ...(item.hidden === true ? { hidden: true } : {}),

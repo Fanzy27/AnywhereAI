@@ -225,7 +225,7 @@ test('CUX-07 [Composer]: Composer.tsx wires ui/ime createImeGuard + isImeEvent w
   assert.match(src, /import\s*\{[^}]*\bcreateImeGuard\b[^}]*\bisImeEvent\b[^}]*\}\s*from\s*'\.\.\/\.\.\/ui\/ime'/, 'Composer.tsx must import createImeGuard and isImeEvent from ui/ime')
   assert.match(src, /const\s+imeRef\s*=\s*useRef<ImeGuard>\(createImeGuard\(\)\)/, 'Composer.tsx must instantiate a per-textarea createImeGuard ref')
   assert.match(src, /onCompositionStart=\{\(e\)\s*=>\s*imeRef\.current\.onCompositionStart\(e\.currentTarget\)\}/, 'Composer textarea must wire onCompositionStart')
-  assert.match(src, /onCompositionEnd=\{\(\)\s*=>\s*imeRef\.current\.onCompositionEnd\(\)\}/, 'Composer textarea must wire onCompositionEnd')
+  assert.match(src, /onCompositionEnd=\{\([^)]*\)\s*=>\s*(?:\{\s*)?imeRef\.current\.onCompositionEnd\(\)/, 'Composer textarea must wire onCompositionEnd')
   assert.match(src, /onBlur=\{\(\)\s*=>\s*\{\s*imeRef\.current\.reset\(\);\s*flushDraftNow\(\)\s*\}\}/, 'Composer textarea onBlur must reset IME guard and flush draft')
   assert.match(src, /if\s*\(isImeEvent\(e\)\s*\|\|\s*imeRef\.current\.shouldIgnore\(e\)\)\s*return/, 'Composer onKeyDown must guard against IME events and Safari compositionend grace window')
   assert.match(src, /shouldSubmitOnEnterKey\([\s\S]*?imeRef\.current\)/, 'Composer must pass imeRef.current into shouldSubmitOnEnterKey')

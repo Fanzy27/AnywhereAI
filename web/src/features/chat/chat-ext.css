@@ -365,6 +365,148 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* Grouped `@` mention menu (Agents + Sessions with independent quotas & project/dir disambiguation) */
+.cx-mention-list {
+  max-height: 336px;
+}
+.cx-mention-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px 3px;
+  margin-top: 4px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-3);
+  letter-spacing: 0.01em;
+  user-select: none;
+}
+.cx-mention-group-head:first-child {
+  margin-top: 0;
+}
+.cx-mention-group-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.cx-mention-group-count {
+  font-size: 10.5px;
+  color: var(--text-3);
+  opacity: 0.78;
+}
+.cx-slash button.cx-mention-expand-btn {
+  width: auto;
+  min-height: 22px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  color: var(--text-2);
+  background: transparent;
+}
+.cx-slash button.cx-mention-expand-btn:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.cx-mention-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--text);
+}
+.cx-mention-meta {
+  flex: 0 1 auto;
+  max-width: 185px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.45;
+}
+:root[data-theme="dark"] .cx-mention-meta {
+  background: rgba(255, 255, 255, 0.07);
+}
+.cx-mention-id {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-3);
+  opacity: 0.8;
+}
+/* Compact referenced-session chips inside Composer (preserves exact sessionId across duplicate titles) */
+.cx-ref-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: var(--s1);
+}
+.cx-ref-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: min(300px, 100%);
+  padding: 2px 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r1, 6px);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.4;
+}
+:root[data-theme="dark"] .cx-ref-chip {
+  background: rgba(255, 255, 255, 0.06);
+}
+.cx-ref-chip-ic {
+  flex: none;
+  color: var(--text-3);
+}
+.cx-ref-chip-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cx-ref-chip-ctx {
+  flex: 0 1 auto;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
+  font-size: 11px;
+}
+.cx-ref-chip-id {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+.cx-ref-chip button {
+  flex: none;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  color: var(--text-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  border-radius: 4px;
+}
+.cx-ref-chip button:hover {
+  color: var(--text);
+  background: var(--surface);
+}
 .cx-dock { border: 1px solid var(--border); border-radius: var(--r3, 12px); background: var(--surface-card); padding: var(--s3) var(--s4); margin: 0 var(--s4) var(--s3); display: flex; flex-direction: column; gap: var(--s3); }
 .cx-dock-head { display: flex; align-items: center; gap: var(--s2); }
 .cx-dock-note { margin: 0; color: var(--text-muted, inherit); font-size: var(--fs-sm); }
@@ -491,7 +633,10 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
   .cx-select { max-width: 110px; }
   .cx-select-model { max-width: 68vw; }
   .cx-slash { max-height: min(44vh, 260px); padding: 5px; }
+  .cx-mention-list { max-height: min(48vh, 300px); }
   .cx-slash button, .cx-slash-item { min-height: 44px; padding: 8px 10px; gap: 8px; }
+  .cx-slash button.cx-mention-expand-btn { min-height: 32px; padding: 4px 10px; }
+  .cx-mention-meta { max-width: 112px; font-size: 10.5px; }
   .cx-slash .faint, .cx-slash-src { max-width: 82px; font-size: 11px; padding-left: 8px; }
 }
 
