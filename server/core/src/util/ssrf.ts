@@ -82,8 +82,8 @@ export const DEFAULT_SSRF_MAX_BYTES = 1_048_576
 export const DEFAULT_SSRF_TIMEOUT_MS = 20_000
 
 function stripBracketsAndZone(raw: string): string {
-  const noZone = raw.split('%')[0] ?? ''
-  return noZone.startsWith('[') && noZone.endsWith(']') ? noZone.slice(1, -1) : noZone
+  const unbracketed = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw
+  return unbracketed.split('%')[0] ?? ''
 }
 
 function parseIpv6Hextets(ip: string): number[] | null {
@@ -179,6 +179,30 @@ export function isPublicIp(rawIp: string): boolean {
       return false
     }
     return true
+  }
+  return false
+}
+
+/**
+ * True iff `rawIp` is a valid IPv4/IPv6 literal in a non-public, loopback, link-local,
+ * cloud-metadata, CGNAT, ULA, or encapsulated private range. Returns `false` for non-IP hostnames.
+ */
+export function isPrivateOrMetadataIp(rawIp: string): boolean {
+  const ip = stripBracketsAndZone(rawIp).toLowerCase()
+  const kind = isIP(ip)
+  if (kind === 0) return false
+  if (kind === 4) return NOT_PUBLIC.check(ip, 'ipv4')
+  if (kind === 6) {
+    if (NOT_PUBLIC.check(ip, 'ipv6')) return true
+    const h = parseIpv6Hextets(ip)
+    if (!h) return true
+    const [h0, h1, h2, h3, h4, h5] = h as [number, number, number, number, number, number, number, number]
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) return true
+    if (h0 === 0x2001 && h1 === 0x0000) return true // Teredo tunneling
+    if (h0 === 0x0064 && h1 === 0xff9b && h2 === 0x0001) return true // RFC 8215 local-use NAT64
+    const embedded = extractEncapsulatedIpv4(h)
+    if (embedded && NOT_PUBLIC.check(embedded, 'ipv4')) return true
+    return false
   }
   return false
 }

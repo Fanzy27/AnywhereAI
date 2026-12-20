@@ -6,7 +6,7 @@ import { CalendarCheck2, Check, FolderPlus, Radio, Sparkles, Terminal } from 'lu
 import type { Agent, Device } from '../../data/types'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
-import { getPrefs, setPrefs, usePrefs } from '../../pages/settings/prefs'
+import { getPrefs, setPrefs, usePrefs } from '../../kernel/prefs'
 import { cx } from '../../ui'
 import { isBot, isBuiltinWorkerBot, isProjectBotAgent } from './botUi'
 

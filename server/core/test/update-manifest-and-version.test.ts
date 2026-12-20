@@ -491,4 +491,35 @@ describe('server version visibility & update manifest proxy', () => {
       else process.env['AA_DISABLE_AUTO_SERVER_STAGE'] = prevAuto
     }
   })
+
+  test('updateManifest proxy rejects prerelease manifests (0.2.0-dev.1 / -alpha / -beta / -rc) on stable channel', async () => {
+    const prePayloads = [
+      { schemaVersion: 1, version: '0.2.0-dev.1', tag: 'v0.2.0-dev.1', prerelease: true, platforms: {} },
+      { schemaVersion: 1, version: '0.2.0-alpha.1', tag: 'v0.2.0-alpha.1', platforms: {} },
+      { schemaVersion: 1, version: '0.2.0-beta.2', tag: 'v0.2.0-beta.2', platforms: {} },
+      { schemaVersion: 1, version: '0.2.0-rc.1', tag: 'v0.2.0-rc.1', platforms: {} },
+      { schemaVersion: 1, version: '0.2.0', tag: 'v0.2.0', prerelease: true, platforms: {} },
+      { schemaVersion: 1, version: '0.2.0', tag: 'v0.2.0-dev.1', platforms: {} },
+    ]
+    for (const payload of prePayloads) {
+      const stableProxy = createUpdateManifestProxy({
+        env: { AA_GITHUB_REPO: 'Fanzy27/AnywhereAI' },
+        fetchImpl: (async (url: string | URL) => {
+          if (String(url).includes('api.github.com')) {
+            return new Response(JSON.stringify({ tag_name: 'v0.2.0-dev.1', prerelease: true, assets: [] }), { status: 200 })
+          }
+          return new Response(JSON.stringify(payload), { status: 200 })
+        }) as typeof fetch,
+      })
+      await assert.rejects(() => stableProxy.getManifest(), `stable proxy must reject ${payload.version}`)
+    }
+
+    // Opt-in prerelease channel explicitly accepts 0.2.0-dev.1
+    const preProxy = createUpdateManifestProxy({
+      env: { AA_GITHUB_REPO: 'Fanzy27/AnywhereAI', AA_UPDATE_CHANNEL: 'prerelease' },
+      fetchImpl: (async () => new Response(JSON.stringify(prePayloads[0]), { status: 200 })) as typeof fetch,
+    })
+    const allowed = await preProxy.getManifest()
+    assert.equal(allowed.manifest['version'], '0.2.0-dev.1')
+  })
 })

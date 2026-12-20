@@ -37,7 +37,7 @@ import { requestSessionConfirmation } from '../src/chief/confirmations.ts'
 import { commit } from '../src/docs/commit.ts'
 import { getDoc } from '../src/docs/query.ts'
 import { parseTodos, extractHtmlTitle, htmlHasScripts } from '@anywhereai/docs'
-import { inboxBus } from '../src/extract/inbox-bus.ts'
+import { inboxBus } from '../src/kernel/event-bus.ts'
 
 const qaDataDir = (tag: string): string =>
   join(process.env['AA_QA_DATA_DIR'] ?? join(tmpdir(), 'aa-qa-inbox'), `${tag}-${randomBytes(4).toString('hex')}`)

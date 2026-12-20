@@ -5,7 +5,7 @@
  * Zero DOM / React / network dependencies so every edge case is unit-testable directly in Node.
  */
 import { dirnameOfPath, parseFileUri, resolveChatFilePath } from '../../chat/fileLinks.ts'
-import { imageMimeFromPath } from '../../../pages/docs/docMedia.ts'
+import { imageMimeFromPath } from '../../../kernel/docMedia.ts'
 
 /** Hard per-image inline preview size ceiling (10 MiB, matching platform attachment image cap). */
 export const MAX_MD_LOCAL_IMAGE_BYTES = 10 * 1024 * 1024

@@ -1,0 +1,312 @@
+#!/usr/bin/env node
+/**
+ * Phase 0+ CI architecture boundary & release-safety gate for AnywhereAI 0.2.0.
+ *
+ * Checks:
+ *  1. Relocated backend common base: forbids stale imports of moved modules (`sources/secrets`,
+ *     `extract/inbox-bus`, `extract/structure`, `digest/scrub`, `extract/llm`, `proposals/model-select`,
+ *     `mcp/ssrf`, cross-domain `sources/connectors/types`, `calendar-sync/http-guard`, pure time helpers
+ *     from `digest/daily`, and Bot/Project identity constants from `@anywhereai/docs` in kernel dirs).
+ *  2. Backend microkernel isolation: `kernel/**` & `util/**` must not reverse-depend on plugin business
+ *     modules; `docs/**` must not import `extract/**`; `hub.ts` must not hard-couple to `proposals/service`
+ *     (`markCardReworkingForDispatch`) or query `acceptances` inside `assertNotHumanStopped`;
+ *     `extract/worker.ts` must not drive `proposals` sweeps (`dispatchPending`/`sweepAcceptances`).
+ *  3. Frontend layer isolation: `web/src/{kernel,shell,lib}/` must not reverse-import `pages/*`
+ *     (except router `pagePreload.ts` lazy glob); `web/src/{features,widgets,main.tsx,App.tsx}` must not
+ *     reverse-import relocated `pages/settings/{prefs,quietHours}` or `pages/docs/{data,docMedia,markdown,validate,userDocs}`.
+ *  4. SQL migration numbering guard: `0093–0099` reserved exclusively for `v0.1.x` hotfixes; `0.2.0`
+ *     migrations start at `0100_` with no duplicate numeric prefixes and valid naming.
+ *  5. Release workflow safety guard: `release.yml` marks prerelease tags with `prerelease` + `make_latest: false`,
+ *     sets `REQUIRE_SIGNING: "1"`, and keeps `AA_RELEASE_SIGN_KEY` and `AA_WEB_BUNDLE_SIGN_KEY` strictly separate.
+ */
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { join, relative, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const REPO_ROOT = resolve(fileURLToPath(new URL('../', import.meta.url)))
+const violations = []
+
+function fail(category, file, detail) {
+  violations.push({ category, file: relative(REPO_ROOT, file), detail })
+}
+
+function walkTs(dir, out = []) {
+  if (!existsSync(dir)) return out
+  for (const name of readdirSync(dir)) {
+    const full = join(dir, name)
+    const st = statSync(full)
+    if (st.isDirectory()) {
+      if (name === 'dist' || name === 'node_modules') continue
+      walkTs(full, out)
+    } else if (name.endsWith('.ts') || name.endsWith('.tsx')) {
+      out.push(full)
+    }
+  }
+  return out
+}
+
+function extractImports(content) {
+  const results = []
+  const re = /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g
+  let m
+  while ((m = re.exec(content)) !== null) {
+    results.push({ full: m[0], spec: m[1] })
+  }
+  const dynRe = /import\(\s*['"]([^'"]+)['"]\s*\)/g
+  while ((m = dynRe.exec(content)) !== null) {
+    results.push({ full: m[0], spec: m[1] })
+  }
+  return results
+}
+
+// =========================================================================
+// 1 & 2. Backend boundary checks (`server/core`)
+// =========================================================================
+const CORE_SRC = join(REPO_ROOT, 'server/core/src')
+const CORE_TEST = join(REPO_ROOT, 'server/core/test')
+
+const REMOVED_LEGACY_MODULES = [
+  { pattern: /(?:^|\/)sources\/secrets(?:\.ts)?$/, msg: 'Import SecretVault from kernel/secrets.ts instead of sources/secrets.ts' },
+  { pattern: /(?:^|\/)extract\/inbox-bus(?:\.ts)?$/, msg: 'Import inboxBus from kernel/event-bus.ts instead of extract/inbox-bus.ts' },
+  { pattern: /(?:^|\/)extract\/structure(?:\.ts)?$/, msg: 'Import Vault structure helpers from docs/structure.ts instead of extract/structure.ts' },
+  { pattern: /(?:^|\/)digest\/scrub(?:\.ts)?$/, msg: 'Import scrubText from util/scrub.ts instead of digest/scrub.ts' },
+  { pattern: /(?:^|\/)extract\/llm(?:\.ts)?$/, msg: 'Import LlmClient/extractJson from kernel/llm.ts instead of extract/llm.ts' },
+  { pattern: /(?:^|\/)proposals\/model-select(?:\.ts)?$/, msg: 'Import model-select helpers from kernel/model-select.ts instead of proposals/model-select.ts' },
+  { pattern: /(?:^|\/)mcp\/ssrf(?:\.ts)?$/, msg: 'Import SSRF helpers from util/ssrf.ts instead of mcp/ssrf.ts' },
+]
+
+const KERNEL_FORBIDDEN_PLUGIN_DOMAINS = [
+  'sources',
+  'extract',
+  'proposals',
+  'docs',
+  'calendar-sync',
+  'reminders',
+  'reports',
+  'digest',
+]
+
+const PURE_TIME_SYMS = [
+  'cachedDateTimeFormat', 'localParts', 'localDayStart', 'nextDate', 'prevDate',
+  'isoWeekKey', 'isoWeekDates', 'monthKey', 'isLastDayOfMonth', 'monthRangeDates',
+  'journalDayPath', 'journalWeekPath', 'journalMonthPath',
+]
+
+const KERNEL_BOT_IDENTITY_SYMS = [
+  'CHIEF_BOT_ID', 'CHIEF_BOT_NAME', 'CHIEF_MEMORY_PATH', 'BOTS_DIR', 'BOT_ORG_PATH', 'BOT_GUIDE_PATH',
+  'botDirSegment', 'botProfilePath', 'botMemoryPath', 'isBotDocPath', 'projectDirOf', 'projectConfigDocPath',
+]
+
+for (const file of [...walkTs(CORE_SRC), ...walkTs(CORE_TEST)]) {
+  const rel = relative(join(REPO_ROOT, 'server/core'), file).split('\\').join('/')
+  const content = readFileSync(file, 'utf8')
+  const imports = extractImports(content)
+
+  for (const imp of imports) {
+    const spec = imp.spec
+
+    // Check moved legacy paths anywhere in server/core/{src,test}
+    for (const rule of REMOVED_LEGACY_MODULES) {
+      if (rule.pattern.test(spec)) {
+        fail('backend-relocation', file, `${rule.msg} (found: ${spec})`)
+      }
+    }
+
+    // Check cross-domain imports of sources/connectors/types (only allowed inside sources/ or connector tests)
+    if (/(?:^|\/)sources\/connectors\/types(?:\.ts)?$/.test(spec)) {
+      if (!rel.startsWith('src/sources/') && !rel.startsWith('test/qa-connectors') && !rel.startsWith('test/sources')) {
+        fail('backend-relocation', file, `Import HTTP/safeErrMsg helpers from util/http.ts instead of ${spec}`)
+      }
+    }
+
+    // Check cross-domain imports of calendar-sync/http-guard (only allowed inside calendar-sync/ or calendar tests)
+    if (/(?:^|\/)calendar-sync\/http-guard(?:\.ts)?$/.test(spec)) {
+      if (!rel.startsWith('src/calendar-sync/') && !rel.includes('calendar-sync')) {
+        fail('backend-relocation', file, `Import SSRF helpers from util/ssrf.ts instead of ${spec}`)
+      }
+    }
+
+    // Pure time helpers from digest/daily outside digest/
+    if (rel.startsWith('src/') && !rel.startsWith('src/digest/') && /(?:^|\/)digest\/daily(?:\.ts)?$/.test(spec)) {
+      for (const sym of PURE_TIME_SYMS) {
+        if (new RegExp(`\\b${sym}\\b`).test(imp.full)) {
+          fail('backend-relocation', file, `Import pure time helper ${sym} from util/time.ts instead of digest/daily.ts`)
+        }
+      }
+    }
+
+    // Kernel dirs must not import Bot/Project identity constants from @anywhereai/docs
+    if (
+      (rel.startsWith('src/hub/') ||
+        rel.startsWith('src/kernel/') ||
+        rel.startsWith('src/util/') ||
+        rel.startsWith('src/bots/') ||
+        rel.startsWith('src/chief/') ||
+        rel.startsWith('src/projects/')) &&
+      spec === '@anywhereai/docs'
+    ) {
+      for (const sym of KERNEL_BOT_IDENTITY_SYMS) {
+        if (new RegExp(`\\b${sym}\\b`).test(imp.full)) {
+          fail('backend-relocation', file, `Import ${sym} from @anywhereai/protocol instead of @anywhereai/docs`)
+        }
+      }
+    }
+
+    // `kernel/**` and `util/**` MUST NEVER depend on plugin business modules
+    if (rel.startsWith('src/kernel/') || rel.startsWith('src/util/')) {
+      for (const domain of KERNEL_FORBIDDEN_PLUGIN_DOMAINS) {
+        if (new RegExp(`(?:^|\\.\\./)${domain}(?:/|$)`).test(spec)) {
+          fail('kernel-isolation', file, `Kernel module must not reverse-depend on plugin domain "${domain}" (found: ${spec})`)
+        }
+      }
+    }
+
+    // `docs/**` MUST NEVER import `extract/**` (circular dependency permanently severed)
+    if (rel.startsWith('src/docs/') && /(?:^|\.\.\/)extract(?:\/|$)/.test(spec)) {
+      fail('docs-extract-cycle', file, `docs/ must never import extract/ (found: ${spec})`)
+    }
+  }
+}
+
+// Specific Phase 0 decoupling invariants in hub.ts and extract/worker.ts
+const hubPath = join(CORE_SRC, 'hub/hub.ts')
+if (existsSync(hubPath)) {
+  const hubSrc = readFileSync(hubPath, 'utf8')
+  if (/from\s+['"]\.\.\/proposals\/service\.ts['"]/.test(hubSrc)) {
+    fail('hub-decoupling', hubPath, 'hub.ts must not directly import ../proposals/service.ts; emit kernel outbox dispatch.created instead')
+  }
+  const stopFnMatch = /async\s+assertNotHumanStopped\([\s\S]*?\n  \}/.exec(hubSrc)
+  if (stopFnMatch && /\bFROM\s+acceptances\b/i.test(stopFnMatch[0])) {
+    fail('hub-decoupling', hubPath, 'hub.assertNotHumanStopped() must query kernel work_links instead of acceptances directly')
+  }
+}
+
+const extractWorkerPath = join(CORE_SRC, 'extract/worker.ts')
+if (existsSync(extractWorkerPath)) {
+  const workerSrc = readFileSync(extractWorkerPath, 'utf8')
+  if (/\bsweepAcceptances\s*\(/.test(workerSrc) || /\bdispatchPending\s*\(/.test(workerSrc)) {
+    fail('extract-proposals-decoupling', extractWorkerPath, 'extract/worker.ts must not run proposals sweepAcceptances/dispatchPending; kernel scheduler drives them independently')
+  }
+}
+
+// =========================================================================
+// 3. Frontend reverse-import boundary checks (`web/src`)
+// =========================================================================
+const WEB_SRC = join(REPO_ROOT, 'web/src')
+const RELOCATED_PAGE_SPECS = [
+  /pages\/settings\/prefs(?:\.tsx?)?$/,
+  /pages\/settings\/quietHours(?:\.tsx?)?$/,
+  /pages\/docs\/data(?:\.tsx?)?$/,
+  /pages\/docs\/docMedia(?:\.tsx?)?$/,
+  /pages\/docs\/markdown(?:\.tsx?)?$/,
+  /pages\/docs\/validate(?:\.tsx?)?$/,
+  /pages\/docs\/userDocs(?:\.tsx?)?$/,
+]
+
+for (const file of walkTs(WEB_SRC)) {
+  const rel = relative(WEB_SRC, file).split('\\').join('/')
+  if (rel.startsWith('pages/')) continue
+  const content = readFileSync(file, 'utf8')
+  const imports = extractImports(content)
+
+  // `web/src/kernel/**`, `web/src/shell/**`, `web/src/lib/**` must never reverse-import `pages/*`
+  const isStrictKernelLayer =
+    rel.startsWith('kernel/') ||
+    rel.startsWith('shell/') ||
+    (rel.startsWith('lib/') && rel !== 'lib/pagePreload.ts')
+
+  for (const imp of imports) {
+    const spec = imp.spec
+    if (isStrictKernelLayer && /(?:^|\/)pages\//.test(spec)) {
+      fail('web-reverse-import', file, `Lower layer ${rel} must not reverse-import pages/* (found: ${spec})`)
+      continue
+    }
+    // Across all non-page files (features/, widgets/, App.tsx, main.tsx except lazy markdown loader in main.tsx):
+    for (const pat of RELOCATED_PAGE_SPECS) {
+      if (pat.test(spec)) {
+        if (rel === 'main.tsx' && /registerMarkdownRendererLoader/.test(content) && spec === './pages/docs/markdown') {
+          continue
+        }
+        fail('web-reverse-import', file, `Import from web/src/kernel/* instead of ${spec}`)
+      }
+    }
+  }
+}
+
+// =========================================================================
+// 4. SQL migration numbering isolation guard (`server/core/migrations`)
+// =========================================================================
+const MIG_DIR = join(REPO_ROOT, 'server/core/migrations')
+if (existsSync(MIG_DIR)) {
+  const files = readdirSync(MIG_DIR).filter((f) => f.endsWith('.sql')).sort()
+  const seenNums = new Map()
+  for (const f of files) {
+    const m = /^(\d{4})_([a-z0-9_]+)\.sql$/.exec(f)
+    if (!m) {
+      fail('migration-guard', join(MIG_DIR, f), `Invalid migration filename format: ${f}`)
+      continue
+    }
+    const num = Number(m[1])
+    if (seenNums.has(num)) {
+      fail('migration-guard', join(MIG_DIR, f), `Duplicate migration sequence number ${m[1]} (conflicts with ${seenNums.get(num)})`)
+    }
+    seenNums.set(num, f)
+    // 0093–0099 are strictly reserved for v0.1.x stable hotfixes; 0.2.0 starts at 0100.
+    if (num >= 93 && num <= 99) {
+      fail('migration-guard', join(MIG_DIR, f), `Migration ${f} uses reserved v0.1.x hotfix range 0093-0099; 0.2.0 migrations must start at 0100`)
+    }
+  }
+  const f100 = join(MIG_DIR, '0100_plugin_kernel_foundation.sql')
+  if (!existsSync(f100)) {
+    fail('migration-guard', f100, 'Missing 0.2.0 kernel foundation migration 0100_plugin_kernel_foundation.sql')
+  } else {
+    const sql = readFileSync(f100, 'utf8')
+    for (const tbl of ['work_links', 'bot_handoffs', 'bot_kv_memory', 'project_bot_bindings', 'kernel_events', 'plugin_event_cursors']) {
+      if (!new RegExp(`CREATE\\s+TABLE\\s+IF\\s+NOT\\s+EXISTS\\s+${tbl}\\b`, 'i').test(sql)) {
+        fail('migration-guard', f100, `0100_plugin_kernel_foundation.sql missing idempotent table ${tbl}`)
+      }
+    }
+  }
+}
+
+// =========================================================================
+// 5. Release workflow & updater key-isolation guard
+// =========================================================================
+const releaseYmlPath = join(REPO_ROOT, '.github/workflows/release.yml')
+if (existsSync(releaseYmlPath)) {
+  const yml = readFileSync(releaseYmlPath, 'utf8')
+  if (!yml.includes("prerelease: ${{ steps.tag.outputs.prerelease == 'true' }}")) {
+    fail('release-gate', releaseYmlPath, 'release.yml must pass prerelease flag to softprops/action-gh-release')
+  }
+  if (!yml.includes('make_latest: ${{ steps.tag.outputs.make_latest }}')) {
+    fail('release-gate', releaseYmlPath, 'release.yml must pass make_latest flag to prevent prereleases from hijacking /releases/latest')
+  }
+  if (!yml.includes('REQUIRE_SIGNING: "1"')) {
+    fail('release-gate', releaseYmlPath, 'release.yml must enable REQUIRE_SIGNING="1" for manifest and web-bundle signing')
+  }
+  if (yml.includes('secrets.AA_WEB_BUNDLE_SIGN_KEY || secrets.AA_RELEASE_SIGN_KEY') ||
+      yml.includes('secrets.AA_RELEASE_SIGN_KEY || secrets.AA_WEB_BUNDLE_SIGN_KEY')) {
+    fail('release-gate', releaseYmlPath, 'release.yml must keep AA_RELEASE_SIGN_KEY and AA_WEB_BUNDLE_SIGN_KEY strictly separate')
+  }
+}
+
+const webHotUpdaterPath = join(REPO_ROOT, 'desktop/src/web-hot-updater.cjs')
+if (existsSync(webHotUpdaterPath)) {
+  const src = readFileSync(webHotUpdaterPath, 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/[^\n]*/g, '')
+  if (/\bAA_RELEASE_PUBLIC_KEY\b/.test(src) || /\bPINNED_RELEASE_PUBLIC_KEY_PEM\b/.test(src)) {
+    fail('release-gate', webHotUpdaterPath, 'web-hot-updater.cjs must never fall back to AA_RELEASE_PUBLIC_KEY / PINNED_RELEASE_PUBLIC_KEY_PEM')
+  }
+}
+
+if (violations.length > 0) {
+  console.error(`\n[check-plugin-boundaries] FAILED with ${violations.length} violation(s):\n`)
+  for (const v of violations) {
+    console.error(`  - [${v.category}] ${v.file}: ${v.detail}`)
+  }
+  console.error('')
+  process.exit(1)
+}
+
+console.log('[check-plugin-boundaries] OK: all backend relocations, kernel isolation, web layer boundaries, migration range (0100+), and release safety gates passed.')

@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url'
 
 import { packDocs, parseTodos, parseEvents } from '../../../packages/docs/src/index.ts'
 import { validateDocBody } from '../../../server/core/src/docs/validate.ts'
-import { zoneOf } from '../../../server/core/src/extract/structure.ts'
+import { zoneOf } from '../../../server/core/src/docs/structure.ts'
 import { resolveLevel } from '../../../server/core/src/extract/policy.ts'
 import { CreateSource, EventInput } from '../../../server/core/src/sources/types.ts'
 

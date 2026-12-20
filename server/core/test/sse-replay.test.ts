@@ -11,7 +11,7 @@ import { Db } from '../src/db/pool.ts'
 import { startEmbedded, createDatabase } from '../src/db/embedded.ts'
 import { bootCore } from '../src/boot.ts'
 import { ADMIN, TestDevice, ev, waitFor } from './helpers.ts'
-import { inboxBus } from '../src/extract/inbox-bus.ts'
+import { inboxBus } from '../src/kernel/event-bus.ts'
 import { pruneSseReplay } from '../src/hub/sse-replay.ts'
 
 interface RawSseFrame {

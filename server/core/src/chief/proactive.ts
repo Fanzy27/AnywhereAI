@@ -1,5 +1,6 @@
 /** Core-side proactive scheduler (P0-3): scans reminders and due/overdue Markdown todos, enqueues durable wakes. */
-import { isTemplatePlaceholderText, parseTodos, parseEvents, projectDirOf, type CalEvent } from '@anywhereai/docs'
+import { projectDirOf } from '@anywhereai/protocol'
+import { isTemplatePlaceholderText, parseTodos, parseEvents, type CalEvent } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { ChiefWakes } from './wakes.ts'
@@ -13,7 +14,7 @@ import type { PeriodicReportRunner } from '../reports/runner.ts'
 import type { PushService } from '../push/service.ts'
 import type { Notifications } from '../notifications/service.ts'
 import { sweepStaleAcceptances } from '../proposals/service.ts'
-import { isLastDayOfMonth, isoWeekKey, localParts, localDayStart, monthKey } from '../digest/daily.ts'
+import { isLastDayOfMonth, isoWeekKey, localParts, localDayStart, monthKey } from '../util/time.ts'
 import { fmValue } from '../docs/module.ts'
 import { AGENT_VISIBLE_DOC_SQL } from '../docs/query.ts'
 import { sessionNotChiefSql } from '../bots/session-identity.ts'
@@ -189,11 +190,13 @@ export class ProactiveScheduler {
   private readonly notifications: Notifications | undefined
   private readonly enqueueManagedDailyDigest: (() => Promise<boolean>) | undefined
   private readonly drainExpiredHumanLeases: ((now: number) => Promise<number>) | undefined
+  private readonly drainOutbox: (() => Promise<number>) | undefined
+  private readonly sweepProposals: ((now: number) => Promise<void>) | undefined
   private readonly now: () => number
   private readonly calendarDocCache = new Map<string, { revision: number; events: CalEvent[] }>()
   private lastTodoDigestDay: string | undefined
-  constructor(o: { db: Db; log: Log; wakes: ChiefWakes; reminders?: Reminders; daily?: DailyDigest; policy?: ProactivitySettings; rules?: Rules; watchers?: WatchersService; reports?: PeriodicReportRunner; memoryDistiller?: NightlyMemoryDistiller; push?: PushService; notifications?: Notifications; enqueueManagedDailyDigest?: () => Promise<boolean>; drainExpiredHumanLeases?: (now: number) => Promise<number>; now?: () => number }) {
-    this.db = o.db; this.log = o.log; this.wakes = o.wakes; this.reminders = o.reminders; this.daily = o.daily; this.policy = o.policy; this.rules = o.rules; this.watchers = o.watchers; this.reports = o.reports; this.memoryDistiller = o.memoryDistiller; this.push = o.push; this.notifications = o.notifications; this.enqueueManagedDailyDigest = o.enqueueManagedDailyDigest; this.drainExpiredHumanLeases = o.drainExpiredHumanLeases; this.now = o.now ?? Date.now
+  constructor(o: { db: Db; log: Log; wakes: ChiefWakes; reminders?: Reminders; daily?: DailyDigest; policy?: ProactivitySettings; rules?: Rules; watchers?: WatchersService; reports?: PeriodicReportRunner; memoryDistiller?: NightlyMemoryDistiller; push?: PushService; notifications?: Notifications; enqueueManagedDailyDigest?: () => Promise<boolean>; drainExpiredHumanLeases?: (now: number) => Promise<number>; drainOutbox?: () => Promise<number>; sweepProposals?: (now: number) => Promise<void>; now?: () => number }) {
+    this.db = o.db; this.log = o.log; this.wakes = o.wakes; this.reminders = o.reminders; this.daily = o.daily; this.policy = o.policy; this.rules = o.rules; this.watchers = o.watchers; this.reports = o.reports; this.memoryDistiller = o.memoryDistiller; this.push = o.push; this.notifications = o.notifications; this.enqueueManagedDailyDigest = o.enqueueManagedDailyDigest; this.drainExpiredHumanLeases = o.drainExpiredHumanLeases; this.drainOutbox = o.drainOutbox; this.sweepProposals = o.sweepProposals; this.now = o.now ?? Date.now
   }
 
   start(): void {
@@ -265,6 +268,18 @@ export class ProactiveScheduler {
       if (this.drainExpiredHumanLeases) {
         await this.drainExpiredHumanLeases(this.now()).catch((err: unknown) => {
           this.log.warn({ err: (err as Error).message }, 'drainExpiredHumanLeases failed')
+        })
+      }
+      if (this.stopped) return
+      if (this.drainOutbox) {
+        await this.drainOutbox().catch((err: unknown) => {
+          this.log.warn({ err: (err as Error).message }, 'drainOutbox failed')
+        })
+      }
+      if (this.stopped) return
+      if (this.sweepProposals) {
+        await this.sweepProposals(this.now()).catch((err: unknown) => {
+          this.log.warn({ err: (err as Error).message }, 'sweepProposals failed')
         })
       }
       if (this.stopped) return

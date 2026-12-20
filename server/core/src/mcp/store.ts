@@ -31,7 +31,7 @@ import {
 import type { Config } from '../config.ts'
 import type { Db } from '../db/pool.ts'
 import type { Hub } from '../hub/hub.ts'
-import type { SecretVault } from '../sources/secrets.ts'
+import type { SecretVault } from '../kernel/secrets.ts'
 import { newId } from '../util/ids.ts'
 import type { Log } from '../util/logger.ts'
 import {

@@ -52,7 +52,7 @@ import { RichFilePreview } from './viewers/RichFilePreview'
 import type { BinaryDownloadState } from './viewers/BinaryViewer'
 import { dirnameOfPath, resolveChatFilePath } from '../chat/fileLinks'
 import { fetchDocAssetDataUrl } from '../../lib/api/docAssets'
-import { imageMimeFromPath } from '../../pages/docs/docMedia'
+import { imageMimeFromPath } from '../../kernel/docMedia'
 import { ChangesTab } from './ChangesTab'
 import type { FileHistoryEntry } from './workspaceTabs'
 

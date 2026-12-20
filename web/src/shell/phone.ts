@@ -1,7 +1,7 @@
 // Phone (iOS-first) chrome rules shared by the shell (top bar) and the page slots (large titles).
 import { useSyncExternalStore } from 'react'
 import type { PageId } from '../lib/router'
-import type { MobileLayoutStyle } from '../pages/settings/prefs'
+import type { MobileLayoutStyle } from '../kernel/prefs'
 
 const SETTINGS_SECTIONS = new Set(['server', 'notifications', 'widgets', 'voice', 'autonomy', 'daily', 'devices', 'agents', 'mcp', 'console', 'tokens', 'sources', 'home', 'appearance', 'data', 'about'])
 

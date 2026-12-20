@@ -25,7 +25,7 @@ const {
   runSshCommand,
   uploadFileToServer,
 } = require("./server-provisioner.cjs");
-const { isNewerVersion, compareSemver } = require("./updater.cjs");
+const { isNewerVersion, compareSemver, isPrereleaseVersion } = require("./updater.cjs");
 const { DEFAULT_RELEASES_PAGE_URL, normalizeMirrorPrefix } = require("./release-config.cjs");
 
 const NEEDS_AUTH_ERROR_CODES = new Set([
@@ -327,7 +327,10 @@ function createServerUpdater(deps = {}) {
     onProgress,
     onStateChange,
     hooks = {},
+    env = process.env,
   } = deps;
+  const updateChannel = String(deps.updateChannel || env?.AA_UPDATE_CHANNEL || "stable").trim().toLowerCase();
+  const allowPrerelease = deps.allowPrerelease === true || updateChannel === "prerelease" || updateChannel === "beta";
 
   let activeManualAbort = null;
   let activeAutoRun = null; // { id, ctl, promise }
@@ -407,7 +410,7 @@ function createServerUpdater(deps = {}) {
       autoState.phase === "done" &&
       latestVersion &&
       autoState.toVersion &&
-      isNewerVersion(latestVersion, autoState.toVersion),
+      isNewerVersion(latestVersion, autoState.toVersion, { allowPrerelease }),
     );
     if (mode !== "remote" || !connected || serverChanged || newerReleaseArrived) {
       autoState = makeIdleAutoState();
@@ -529,6 +532,14 @@ function createServerUpdater(deps = {}) {
     if (manifest?.manifestTrust === "mirror-unsigned") {
       return null;
     }
+    // Fail closed on stable channel: never push prerelease server builds (e.g. 0.2.0-dev.1) to stable servers.
+    if (
+      !allowPrerelease &&
+      manifest &&
+      (manifest.prerelease === true || isPrereleaseVersion(manifest.version) || isPrereleaseVersion(manifest.tag))
+    ) {
+      return null;
+    }
     return manifest;
   }
 
@@ -557,13 +568,16 @@ function createServerUpdater(deps = {}) {
     const currentLatestMig = kv.AA_LATEST_MIGRATION || null;
 
     const manifest = await ensureLatestServerManifest(safeMirror);
-    const latestVersion = manifest?.version || null;
-    const serverAsset = manifest?.server?.[serverArch] || null;
-    const targetMigrationCount = typeof manifest?.server?.migrationCount === "number" ? manifest.server.migrationCount : null;
-    const targetLatestMig = manifest?.server?.latestMigration || null;
+    const rawLatestVersion = manifest?.version || null;
+    const latestVersion = rawLatestVersion && (allowPrerelease || !isPrereleaseVersion(rawLatestVersion))
+      ? rawLatestVersion
+      : null;
+    const serverAsset = latestVersion ? (manifest?.server?.[serverArch] || null) : null;
+    const targetMigrationCount = latestVersion && typeof manifest?.server?.migrationCount === "number" ? manifest.server.migrationCount : null;
+    const targetLatestMig = latestVersion ? (manifest?.server?.latestMigration || null) : null;
 
     const updateAvailable = Boolean(
-      latestVersion && (!currentVersion || isNewerVersion(latestVersion, currentVersion)),
+      latestVersion && (!currentVersion || isNewerVersion(latestVersion, currentVersion, { allowPrerelease })),
     );
     const hasNewMigrations = Boolean(
       (targetMigrationCount !== null && targetMigrationCount > currentMigrations) ||
@@ -590,9 +604,9 @@ function createServerUpdater(deps = {}) {
       serviceManager: kv.AA_SERVICE_MANAGER === "systemd" ? "systemd" : "supervisor",
       currentVersion,
       latestVersion,
-      tag: manifest?.tag || null,
-      releaseNotes: manifest?.releaseNotes || "",
-      releaseUrl: manifest?.releaseUrl || DEFAULT_RELEASES_PAGE_URL,
+      tag: latestVersion ? (manifest?.tag || null) : null,
+      releaseNotes: latestVersion ? (manifest?.releaseNotes || "") : "",
+      releaseUrl: latestVersion ? (manifest?.releaseUrl || DEFAULT_RELEASES_PAGE_URL) : DEFAULT_RELEASES_PAGE_URL,
       updateAvailable,
       alreadyUpToDate: Boolean(currentVersion && latestVersion && compareSemver(currentVersion, latestVersion) >= 0),
       dbMode: kv.AA_DB_MODE || "embedded",
@@ -700,6 +714,13 @@ function createServerUpdater(deps = {}) {
       const targetArch = input.serverArch === "linux-arm64" ? "linux-arm64" : "linux-x64";
       const asset = manifest?.server?.[targetArch] || null;
       const bundleUrl = String(input.bundleUrl || asset?.url || "").trim();
+      const bundleUrlHasPrereleaseTag = /\/releases\/download\/v?\d+\.\d+\.\d+-[0-9A-Za-z.-]+\//i.test(bundleUrl);
+      if (!allowPrerelease && ((targetVersion && isPrereleaseVersion(targetVersion)) || bundleUrlHasPrereleaseTag)) {
+        const err = new Error("E_PRERELEASE_REJECTED");
+        err.code = "E_PRERELEASE_REJECTED";
+        err.detail = `Refusing prerelease server upgrade (${targetVersion || bundleUrl}) on stable update channel.`;
+        throw err;
+      }
       const bundleSha256 = String(input.bundleSha256 || asset?.sha256 || "").trim();
 
       if (ctl.signal.aborted) {

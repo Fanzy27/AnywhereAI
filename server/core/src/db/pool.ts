@@ -11,6 +11,7 @@ import type { Log } from '../util/logger.ts'
 
 export type Queryable = Pick<pg.Pool, 'query'>
 export type Tx = pg.PoolClient
+export type SqlRunner = Pick<Db, 'query'>
 
 const types = {
   getTypeParser: ((oid: number, format?: 'text' | 'binary') => (oid === 20 ? (v: string) => Number(v) : pg.types.getTypeParser(oid, format as 'text'))) as typeof pg.types.getTypeParser,

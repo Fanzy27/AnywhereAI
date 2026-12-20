@@ -29,7 +29,7 @@ import {
   type VoiceDownloadSource,
   type VoiceInputPrefs,
   type VoiceLanguage,
-} from '../pages/settings/prefs'
+} from '../kernel/prefs'
 
 export type VoiceBackendKind = 'electron' | 'hub' | 'none'
 

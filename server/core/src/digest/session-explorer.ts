@@ -12,7 +12,7 @@ import { ProtocolError } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { SessionRow } from '../store/rows.ts'
 import { nativeQuestionReply } from '@anywhereai/protocol'
-import { scrubText } from './scrub.ts'
+import { scrubText } from '../util/scrub.ts'
 import { compressText } from './summarize.ts'
 import { originLabel } from './capture.ts'
 

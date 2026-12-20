@@ -11,7 +11,7 @@
 import type { SessionEvent, SessionMeta } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
-import { scrubText } from '../digest/scrub.ts'
+import { scrubText } from '../util/scrub.ts'
 import { newId } from '../util/ids.ts'
 import type {
   AnalyticsEventInput,

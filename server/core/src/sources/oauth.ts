@@ -20,7 +20,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { ProtocolError } from '@anywhereai/protocol'
 import type { Config } from '../config.ts'
 import type { Db } from '../db/pool.ts'
-import type { SecretVault } from './secrets.ts'
+import type { SecretVault } from '../kernel/secrets.ts'
 import type { SourceProviderType, SourceSubject } from './types.ts'
 import { fetchSignal, parseRetryAfterMs, safeErrMsg, str } from './connectors/types.ts'
 

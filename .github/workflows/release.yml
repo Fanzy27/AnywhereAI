@@ -106,7 +106,8 @@ jobs:
       - name: Build lightweight Web UI hot-update bundle
         shell: bash
         env:
-          AA_WEB_BUNDLE_SIGN_KEY: ${{ secrets.AA_WEB_BUNDLE_SIGN_KEY || secrets.AA_RELEASE_SIGN_KEY }}
+          AA_WEB_BUNDLE_SIGN_KEY: ${{ secrets.AA_WEB_BUNDLE_SIGN_KEY }}
+          REQUIRE_SIGNING: "1"
           AA_WEB_MIN_NATIVE_VERSION: ${{ vars.AA_WEB_MIN_NATIVE_VERSION }}
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
@@ -436,11 +437,15 @@ jobs:
             RAW_TAG="$REF_NAME"
           fi
           VERSION="${RAW_TAG#v}"
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
             VERSION="$(node -p "require('./package.json').version")"
           fi
-          VERSION_CODE="$(node -e 'const [a=0,b=0,c=0]=process.argv[1].split(".").map(Number); console.log(Math.max(1, a*10000 + b*100 + c));' "$VERSION")"
-          echo "Building Android release versionName=${VERSION} versionCode=${VERSION_CODE}"
+          IS_PRERELEASE=false
+          if printf '%s' "$VERSION" | grep -q '-'; then
+            IS_PRERELEASE=true
+          fi
+          VERSION_CODE="$(node -e 'const core=process.argv[1].split("-")[0]; const [a=0,b=0,c=0]=core.split(".").map(Number); console.log(Math.max(1, a*10000 + b*100 + c));' "$VERSION")"
+          echo "Building Android release versionName=${VERSION} versionCode=${VERSION_CODE} prerelease=${IS_PRERELEASE} track=$([ "$IS_PRERELEASE" = "true" ] && echo internal || echo release)"
           (cd mobile/android && chmod +x gradlew && ./gradlew assembleRelease -PaaVersionName="$VERSION" -PaaVersionCode="$VERSION_CODE")
 
           UNSIGNED_APK="mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk"
@@ -584,10 +589,16 @@ jobs:
           if [ -z "$RAW_TAG" ] && [ "$REF_TYPE" = "tag" ]; then
             RAW_TAG="$REF_NAME"
           fi
-          VERSION="${RAW_TAG#v}"
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
-            VERSION="$(node -p "require('./package.json').version")"
+          RAW_VERSION="${RAW_TAG#v}"
+          IS_PRERELEASE=false
+          if printf '%s' "$RAW_VERSION" | grep -q '-'; then
+            IS_PRERELEASE=true
           fi
+          VERSION="${RAW_VERSION%%-*}"
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
+            VERSION="$(node -p "require('./package.json').version.split('-')[0]")"
+          fi
+          echo "Archiving iOS build version=${VERSION} (raw=${RAW_VERSION}, prerelease=${IS_PRERELEASE}; TestFlight internal beta track only, never App Store production)"
           BUILD_NUM="$((100 + RUN_NUMBER))"
           BUNDLE_ID="${IOS_BUNDLE_ID:-app.anywhereai.mobile}"
           WIDGET_ID="${BUNDLE_ID}.widgets"
@@ -663,8 +674,17 @@ jobs:
             echo "Invalid release tag format: $TAG" >&2
             exit 1
           fi
+          if printf '%s' "$TAG" | grep -q '-'; then
+            IS_PRERELEASE=true
+            MAKE_LATEST=false
+          else
+            IS_PRERELEASE=false
+            MAKE_LATEST=true
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "Publishing release tag: $TAG"
+          echo "prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "make_latest=$MAKE_LATEST" >> "$GITHUB_OUTPUT"
+          echo "Publishing release tag: $TAG (prerelease=$IS_PRERELEASE, make_latest=$MAKE_LATEST)"
 
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
@@ -676,7 +696,8 @@ jobs:
         shell: bash
         env:
           AA_IOS_TESTFLIGHT_URL: ${{ vars.AA_IOS_TESTFLIGHT_URL || secrets.AA_IOS_TESTFLIGHT_URL || '' }}
-          AA_RELEASE_SIGN_KEY: ${{ secrets.AA_RELEASE_SIGN_KEY || secrets.AA_WEB_BUNDLE_SIGN_KEY || '' }}
+          AA_RELEASE_SIGN_KEY: ${{ secrets.AA_RELEASE_SIGN_KEY }}
+          REQUIRE_SIGNING: "1"
           RELEASE_TAG_OUT: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
@@ -713,6 +734,8 @@ jobs:
           name: AnywhereAI ${{ steps.tag.outputs.tag }}
           body_path: ops/release-notes.md
           generate_release_notes: false
+          prerelease: ${{ steps.tag.outputs.prerelease == 'true' }}
+          make_latest: ${{ steps.tag.outputs.make_latest }}
           files: collected/*
 
       - name: Verify all build jobs succeeded

@@ -3,7 +3,7 @@ import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import { QUEUE_LIMIT, type ChiefEvent } from '@anywhereai/protocol'
 import type { ProactivityData, ProactivitySettings, QuietCategory } from './proactivity.ts'
-import { localParts } from '../digest/daily.ts'
+import { localParts } from '../util/time.ts'
 import { isRawExecutorAgentId, RAW_EXECUTOR_AGENT_IDS, sessionIsChiefSql, sessionMatchesBotSql } from '../bots/session-identity.ts'
 
 export interface WakeRow {

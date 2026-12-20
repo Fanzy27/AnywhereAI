@@ -23,7 +23,7 @@ import type { Log } from '../util/logger.ts'
 import type { ChiefWakes } from '../chief/wakes.ts'
 import type { ProactivitySettings } from '../chief/proactivity.ts'
 import type { DailyDigest } from '../digest/daily.ts'
-import { isoWeekKey, journalDayPath, journalMonthPath, journalWeekPath, localParts, monthKey } from '../digest/daily.ts'
+import { isoWeekKey, journalDayPath, journalMonthPath, journalWeekPath, localParts, monthKey } from '../util/time.ts'
 import { loadActiveBuiltinBotPrompt } from '../bots/builtin-rules.ts'
 import { newId } from '../util/ids.ts'
 import {

@@ -16,7 +16,7 @@ import { isBuiltinMonitorBotName, isBuiltinReporterBotName, sanitizePgText } fro
 import type { Config } from '../config.ts'
 import type { Db } from '../db/pool.ts'
 import { isValidTimezone } from '../chief/proactivity.ts'
-import { localDayStart, localParts, nextDate, prevDate } from '../digest/daily.ts'
+import { localDayStart, localParts, nextDate, prevDate } from '../util/time.ts'
 import { resolveTimezone } from './aggregator.ts'
 
 export type TokenOwnerCategory = 'system' | 'work_agent'

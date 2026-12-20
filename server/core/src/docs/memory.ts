@@ -26,7 +26,7 @@ import {
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import { commit, onAgentAccessRevoked, onDocCommitted, SYSTEM_SESSION, type DocDeps } from './commit.ts'
-import { loadStructure, type DocStructure, type StructureDoc } from '../extract/structure.ts'
+import { loadStructure, type DocStructure, type StructureDoc } from './structure.ts'
 
 const isMetaPath = (p: string): boolean =>
   p === 'AGENTS.md' || p.endsWith('/AGENTS.md') || p === '_module.md' || p.endsWith('/_module.md')

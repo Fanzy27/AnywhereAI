@@ -15,7 +15,7 @@ import { AutoGrowTextarea, Badge, BrandIcon, Button, Kbd, Overlay, Toasts, creat
 import { isFullscreen, kind, nativePlatform, onFullscreenChange, onNativeCapture, onNativeKeyboard, onNativeNavigate, onNativeNotificationClick, scheduleReminders, setActiveQuietHours, setBadge, setStatusBarDark, triggerHaptic, type Reminder } from '../lib/native'
 import { formatShortcut, isApplePlatform } from '../lib/platform'
 import { ShellNotificationProvider } from './ShellNotificationContext'
-import { DEFAULT_QUIET_CATEGORIES, detectLocalTimezone, normalizeQuietHours, shouldSilenceInQuietHours, type ProactivitySettingsView, type QuietHoursConfig } from '../pages/settings/quietHours'
+import { DEFAULT_QUIET_CATEGORIES, detectLocalTimezone, normalizeQuietHours, shouldSilenceInQuietHours, type ProactivitySettingsView, type QuietHoursConfig } from '../kernel/quietHours'
 import { isWebPushSupported, syncExistingWebPushSubscription } from '../lib/webPush'
 import { NOW } from '../data/mock'
 import { CommandPalette } from '../features/command/CommandPalette'
@@ -29,7 +29,7 @@ import { useReminderCenter, type ReminderCenterController } from '../features/no
 import { useDesktopTraySync } from '../features/notifications/useDesktopTraySync'
 import { useWindowBarHost, WindowBarProvider } from './WindowBar'
 import { setShellInboxBadge, sidebarScopeForPage, toggleSidebarCollapsed, useSidebarCollapsed } from './sidebarState'
-import { usePrefs } from '../pages/settings/prefs'
+import { usePrefs } from '../kernel/prefs'
 import { computeNativeKeyboardViewport, phoneBackOf, phoneHasLargeTitle, phoneImmersive, phoneOwnBar, phoneTabLabelKey, phoneTabOf, phoneTabsFor, usePhoneDirectPushed } from './phone'
 
 export type NavGroup = 'core' | 'library' | 'system'

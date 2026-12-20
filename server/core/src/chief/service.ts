@@ -5,7 +5,7 @@
  *  Device presence is NOT a wake event (bugfix-contract §3.8): it lives in `device_presence` and is read on demand by the board / `device_list`, so a
  *  flapping laptop never starts a model turn or lands a user-visible message in the Chief's conversation.
  */
-import { projectDirOf } from '@anywhereai/docs'
+import { projectDirOf } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
 import type { Config } from '../config.ts'
 import type { Log } from '../util/logger.ts'
@@ -13,7 +13,7 @@ import { DigestService, type EntryEvent } from '../digest/service.ts'
 import type { Summarizer } from '../digest/summarize.ts'
 import type { Tokenizer } from '../docs/tokenize.ts'
 import type { EmbeddingClient } from '../docs/embeddings.ts'
-import type { SecretVault } from '../sources/secrets.ts'
+import type { SecretVault } from '../kernel/secrets.ts'
 import { MessageLedger } from './ledger.ts'
 import { TaskService } from './tasks.ts'
 import { ChiefEvents } from './events.ts'

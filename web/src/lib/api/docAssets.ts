@@ -7,7 +7,7 @@ import { ApiError, errorFromResponse } from './client'
 import { getHub } from './hub'
 import { hubClient } from './index'
 import { compressImageIfNeeded, inferAttachmentMediaType, normalizeAttachmentName } from './attachments'
-import { classifyImageSource, encodeAssetUrlPath } from '../../pages/docs/docMedia'
+import { classifyImageSource, encodeAssetUrlPath } from '../../kernel/docMedia'
 
 const BLOB_LRU_MAX = 120
 const DATA_LRU_MAX = 60

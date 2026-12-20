@@ -12,7 +12,7 @@ import { commit, type DocDeps } from '../docs/commit.ts'
 import { getDoc } from '../docs/query.ts'
 import { timelineSink } from '../docs/timeline.ts'
 import { sourceView, type SourceRow } from '../sources/types.ts'
-import { isoWeekKey, journalWeekPath, localParts } from './daily.ts'
+import { isoWeekKey, journalWeekPath, localParts } from '../util/time.ts'
 
 export const WeeklyDigestQuery = z.object({
   days: z.coerce.number().int().min(1).max(90).default(7),

@@ -7,7 +7,7 @@
  * Switching ONLY rebinds the execution layer `(execution_mode, executor_kind, host_device_id, host_agent_id, engine_ref)`
  * after passing the mandatory Capability Parity Gate (`evaluateCapabilityParity`).
  */
-import { CHIEF_BOT_ID } from '@anywhereai/docs'
+import { CHIEF_BOT_ID } from '@anywhereai/protocol'
 import {
   ProtocolError,
   isExternalBotRoleAllowed,

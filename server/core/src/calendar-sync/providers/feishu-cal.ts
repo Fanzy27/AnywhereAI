@@ -5,7 +5,7 @@
 import type { CalEvent } from '@anywhereai/docs'
 import { ProtocolError } from '@anywhereai/protocol'
 import type { Db } from '../../db/pool.ts'
-import type { SecretVault } from '../../sources/secrets.ts'
+import type { SecretVault } from '../../kernel/secrets.ts'
 import { baseUrlOf, resolveFeishuToken } from '../../sources/connectors/feishu.ts'
 import { safeCalendarFetch, validateCalendarUrl, type CalendarUrlOpts } from '../http-guard.ts'
 

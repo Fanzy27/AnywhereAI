@@ -16,7 +16,7 @@
  * - Tool surface strictly mirrors `ToolRouter.listFor(principal)` and blocks external MCP for `monitor`/`reporter`.
  */
 import { createHash } from 'node:crypto'
-import { CHIEF_BOT_ID, CHIEF_BOT_NAME, projectConfigDocPath } from '@anywhereai/docs'
+import { CHIEF_BOT_ID, CHIEF_BOT_NAME, projectConfigDocPath } from '@anywhereai/protocol'
 import {
   AGENT_TOOL_NAMES,
   BOT_MEMORY_ALL_TOOLS,
@@ -44,7 +44,7 @@ import type { Hub } from '../hub/hub.ts'
 import type { Principal } from '../auth/service.ts'
 import type { ToolRouter } from '../chief/tools.ts'
 import { buildChiefBoard } from '../chief/board.ts'
-import { buildVaultOverview } from '../extract/structure.ts'
+import { buildVaultOverview } from '../docs/structure.ts'
 import { buildBotMemoryContext } from '../docs/memory.ts'
 import { newId } from '../util/ids.ts'
 import {

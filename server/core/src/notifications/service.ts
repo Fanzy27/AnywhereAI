@@ -2,7 +2,7 @@
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { PushService, WebPushKind } from '../push/service.ts'
-import { inboxBus } from '../extract/inbox-bus.ts'
+import { inboxBus } from '../kernel/event-bus.ts'
 
 export interface NotificationView { id: number; kind: string; title: string; body: string; ref: string | null; priority: number; agentId: string | null; createdAt: number; readAt: number | null }
 export interface CreateNotification { kind: string; title: string; body: string; ref?: string; priority?: number; agentId?: string; expiresAt?: number; dedupeKey?: string; bypassQuiet?: boolean }

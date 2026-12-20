@@ -1,7 +1,7 @@
 /**
- * Minimal OpenAI-compatible chat client used by the extraction/screening/assessment workers. Own work.
+ * Minimal OpenAI-compatible JSON chat client shared by kernel and plugin workers (extraction, memory AI, etc.).
  * No SDK dependency: one POST /chat/completions, JSON-only replies, bounded time and size. When no model is
- * configured the worker stays off (analysis shows `configured: false`) instead of pretending to analyse.
+ * configured the client reports `configured: false` instead of pretending to analyse.
  */
 export type LlmFetch = typeof fetch
 

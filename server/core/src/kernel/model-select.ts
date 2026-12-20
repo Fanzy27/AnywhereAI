@@ -1,5 +1,5 @@
 /**
- * Model / reasoning-effort selection for dispatched work (proposals, agent_send, session_open).
+ * Kernel model / reasoning-effort selection for dispatched work (proposals, agent_send, session_open).
  *
  * The device is the only place that knows what an engine really offers (`node.agent.catalog`), so a requested model or effort is
  * checked against that live catalogue. Nothing is ever invented: an unknown value, an effort the model does not accept, or an agent

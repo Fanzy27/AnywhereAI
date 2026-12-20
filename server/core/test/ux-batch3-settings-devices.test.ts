@@ -13,7 +13,7 @@ import assert from 'node:assert/strict'
 import { makeEnv, nodeHello, stopShared, TestDevice } from './helpers.ts'
 import { maskApiKey } from '../src/chief/model-config.ts'
 import { listHubGatewayModels, verifyHubGatewayModel } from '../src/chief/model-gateway.ts'
-import { createSsrfGuardedFetch, McpSsrfError } from '../src/mcp/ssrf.ts'
+import { createSsrfGuardedFetch, McpSsrfError } from '../src/util/ssrf.ts'
 
 test('Batch 3 backend: maskApiKey + SSRF-guarded model gateway discovery & verification (pure unit)', async () => {
   assert.equal(maskApiKey('sk-ant-api03-abcdef123456a8f2'), 'sk-...a8f2')

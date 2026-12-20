@@ -41,7 +41,7 @@ import { checkServer, resolveDesktopModelConfigured, setupValue, subscribeDeskto
 import { copyText, readClipboardText } from '../../lib/clipboard'
 import { docSync } from '../live/docSync'
 import { errText } from '../live/errors'
-import { getPrefs, setPrefs, usePrefs } from '../../pages/settings/prefs'
+import { getPrefs, setPrefs, usePrefs } from '../../kernel/prefs'
 import { QuickApiModal } from '../../pages/settings/QuickApiModal'
 import { SetupAgentModal } from '../../pages/settings/SetupAgentModal'
 import { formatMigrationReportToast } from '../../lib/migration'

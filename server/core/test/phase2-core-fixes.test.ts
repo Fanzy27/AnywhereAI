@@ -27,7 +27,7 @@ import { getDoc } from '../src/docs/query.ts'
 import { SourcesService } from '../src/sources/service.ts'
 import { buildWindows } from '../src/extract/windows.ts'
 import { insertCandidates, getCandidate } from '../src/extract/candidates.ts'
-import { loadStructure } from '../src/extract/structure.ts'
+import { loadStructure } from '../src/docs/structure.ts'
 import { savePolicy } from '../src/extract/policy.ts'
 import { createAcceptance } from '../src/proposals/service.ts'
 

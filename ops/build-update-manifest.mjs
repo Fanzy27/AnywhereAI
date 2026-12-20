@@ -204,10 +204,12 @@ export function buildUpdateManifest(opts = {}) {
     ...(webOnlyRelease ? { webOnly: true } : {}),
   })
 
+  const isPrerelease = version.split('+')[0].includes('-')
   const manifest = {
     schemaVersion: 1,
     version,
     tag,
+    ...(isPrerelease ? { prerelease: true } : {}),
     publishedAt: opts.publishedAt || new Date().toISOString(),
     repo,
     releaseUrl,
@@ -217,7 +219,16 @@ export function buildUpdateManifest(opts = {}) {
     server,
   }
 
-  const signKeyPem = String(opts.signKeyPem || process.env.AA_RELEASE_SIGN_KEY || process.env.AA_WEB_BUNDLE_SIGN_KEY || '').trim()
+  // Strictly isolated signing key: never fall back to AA_WEB_BUNDLE_SIGN_KEY (OPUS-M-P0-3 / P2-7).
+  const signKeyPem = String(opts.signKeyPem || process.env.AA_RELEASE_SIGN_KEY || '').trim()
+  const requireSigning = Boolean(
+    opts.requireSigning === true ||
+    process.env.REQUIRE_SIGNING === '1' ||
+    String(process.env.REQUIRE_SIGNING || '').toLowerCase() === 'true',
+  )
+  if (requireSigning && !signKeyPem) {
+    throw new Error('AA_RELEASE_SIGN_KEY is required when REQUIRE_SIGNING=1')
+  }
   if (signKeyPem) {
     const sig = cryptoSign(null, Buffer.from(canonicalUpdateManifestPayload(manifest), 'utf8'), signKeyPem)
     manifest.signatureAlg = 'ed25519'
@@ -241,6 +252,7 @@ if (isDirectRun) {
   let outPath = ''
   let baseUrl = ''
   let webOnly = false
+  let requireSigning = false
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
@@ -252,6 +264,7 @@ if (isDirectRun) {
     else if (a === '--base-url' && argv[i + 1]) baseUrl = argv[++i]
     else if (a === '--out' && argv[i + 1]) outPath = argv[++i]
     else if (a === '--web-only') webOnly = true
+    else if (a === '--require-signing') requireSigning = true
     else if (a === '--keygen') {
       const { publicKey, privateKey } = generateKeyPairSync('ed25519')
       console.log('# Store AA_RELEASE_SIGN_KEY in GitHub Repository Secrets:')
@@ -274,6 +287,7 @@ if (isDirectRun) {
     migrationsDir,
     ...(baseUrl ? { baseUrl } : {}),
     ...(webOnly ? { webOnly: true } : {}),
+    ...(requireSigning ? { requireSigning: true } : {}),
   })
   const json = JSON.stringify(manifest, null, 2) + '\n'
   if (outPath) {

@@ -1,5 +1,5 @@
 import type { Lang } from '../data/types'
-import { getPrefs } from '../pages/settings/prefs'
+import { getPrefs } from '../kernel/prefs'
 
 const CHINESE_PRIMARY_SUBTAGS = new Set(['zh', 'yue', 'cmn', 'wuu', 'nan', 'hak'])
 const GREATER_CHINA_REGIONS = new Set(['cn', 'hk', 'mo', 'tw'])

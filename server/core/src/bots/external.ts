@@ -26,7 +26,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { isIP } from 'node:net'
 import { z } from 'zod'
-import { CHIEF_BOT_ID } from '@anywhereai/docs'
+import { CHIEF_BOT_ID } from '@anywhereai/protocol'
 import {
   EXTERNAL_BOT_LIFECYCLE_TOOLS,
   PROJECT_BOT_TOOLS,
@@ -54,7 +54,7 @@ import type { ToolRouter } from '../chief/tools.ts'
 import type { WakeRow } from '../chief/wakes.ts'
 import { notifyForAckedWake } from '../chief/wake-dispatcher.ts'
 import { MCP_VERSIONS, toMcpResult } from '../chief/mcp.ts'
-import { SecretVault } from '../sources/secrets.ts'
+import { SecretVault } from '../kernel/secrets.ts'
 import {
   McpSsrfError,
   createSsrfGuardedFetch,
@@ -62,7 +62,7 @@ import {
   isMetadataIp,
   isPublicIp,
   type AddressLookup,
-} from '../mcp/ssrf.ts'
+} from '../util/ssrf.ts'
 import { newId } from '../util/ids.ts'
 import type { BotRegistryService } from './registry.ts'
 import type { BotInjectionService } from './injection.ts'

@@ -13,7 +13,7 @@ import { createHash } from 'node:crypto'
 import { ProtocolError, type NodeHello } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
 import type { Log } from '../util/logger.ts'
-import { journalDayPath, journalMonthPath, journalWeekPath } from '../digest/daily.ts'
+import { journalDayPath, journalMonthPath, journalWeekPath } from '../util/time.ts'
 import { formatWakeQueuePreview, QUIET_KIND_LABELS, wakeOriginSource, type ChiefWakes, type WakeRow } from './wakes.ts'
 
 /** Chief-targeted internal coordination wakes eligible for multi-item batch coalescing & silent-absorption hints. */

@@ -45,8 +45,10 @@ import { isCollabFlagEnabled, recordCollabMetric } from '../chief/collab-flags.t
 import { newId } from '../util/ids.ts'
 import { KeyedQueue } from '../util/sync.ts'
 import type { CandidateRow } from '../extract/candidates.ts'
-import { inboxBus } from '../extract/inbox-bus.ts'
-import { resolveModelEffort } from './model-select.ts'
+import { inboxBus } from '../kernel/event-bus.ts'
+import { resolveModelEffort } from '../kernel/model-select.ts'
+import { markWorkLinksHumanUnlocked } from '../kernel/work-links.ts'
+import type { KernelOutboxService } from '../kernel/outbox.ts'
 import type { PushService } from '../push/service.ts'
 import type { Notifications } from '../notifications/service.ts'
 import { isPathWithinRoot, normalizeProjectPath, pickDeepestProject } from '../projects/paths.ts'
@@ -2832,7 +2834,8 @@ export async function decideAcceptance(deps: DecideProposalDeps, id: string, inp
           WHERE id=$1 AND status='pending'`,
         [id, JSON.stringify(replies.slice(-100)), cardReplyText, now],
       )
-      // User rework reply is a `user_initiated` turn: unlock any `paused_by_human` lock on the linked task/session.
+      // User rework reply is a `user_initiated` turn: unlock any `paused_by_human` lock on the linked task/session
+      // and stamp kernel `work_links` so `Hub.assertNotHumanStopped()` sees the unlock without querying `acceptances`.
       if (cur.task_id) {
         await tx.query(
           `UPDATE tasks SET state = CASE WHEN state = 'paused_by_human' THEN 'running' ELSE state END, human_stopped_at = NULL, updated_at = $2 WHERE id = $1`,
@@ -2841,6 +2844,17 @@ export async function decideAcceptance(deps: DecideProposalDeps, id: string, inp
       }
       if (cur.session_id) {
         await tx.query(`UPDATE sessions SET last_human_stopped_at = NULL WHERE id = $1`, [cur.session_id])
+      }
+      const replyTodoIds = normalizeTodoLinks(cur.linked_todos).map((t) => t.todoId)
+      if (replyTodoIds.length > 0) {
+        await markWorkLinksHumanUnlocked(tx, {
+          entityKind: 'daily.todo',
+          entityIds: replyTodoIds,
+          sessionId: cur.session_id,
+          taskId: cur.task_id,
+          unlockedAt: now,
+          entityMeta: { source: 'acceptance_reply', acceptanceId: id },
+        })
       }
       return { ok: true }
     })
@@ -3435,18 +3449,50 @@ export async function retryAcceptanceRework(
 
   const lastUserReply = [...(cur.replies ?? [])].reverse().find((r) => r.by === 'user')?.text ?? cur.decisionNote ?? ''
   const retryNote = (opts.note?.trim() || lastUserReply || '请继续推进并回复此验收卡').slice(0, 2_000)
-  await deps.db.query(
-    `UPDATE acceptances
-        SET turn_state = 'waiting_agent',
-            user_replied_at = $2,
-            stale_notified_at = NULL,
-            liveness_state = 'ok',
-            liveness_detail = NULL,
-            liveness_checked_at = $2,
-            updated_at = $2
-      WHERE id = $1 AND status = 'pending'`,
-    [id, now],
-  )
+  const retryClaim = await deps.db.tx(async (tx): Promise<{ ok: true } | { ok: false; code: 'E_NOT_FOUND' | 'E_CANDIDATE_DECIDED'; status?: string }> => {
+    const row = (await tx.query<AcceptanceRow>(`SELECT * FROM acceptances WHERE id = $1 FOR UPDATE`, [id])).rows[0]
+    if (!row) return { ok: false, code: 'E_NOT_FOUND' }
+    if (row.status !== 'pending') return { ok: false, code: 'E_CANDIDATE_DECIDED', status: row.status }
+    await tx.query(
+      `UPDATE acceptances
+          SET turn_state = 'waiting_agent',
+              user_replied_at = $2,
+              stale_notified_at = NULL,
+              liveness_state = 'ok',
+              liveness_detail = NULL,
+              liveness_checked_at = $2,
+              updated_at = $2
+        WHERE id = $1 AND status = 'pending'`,
+      [id, now],
+    )
+    if (row.task_id) {
+      await tx.query(
+        `UPDATE tasks SET state = CASE WHEN state = 'paused_by_human' THEN 'running' ELSE state END, human_stopped_at = NULL, updated_at = $2 WHERE id = $1`,
+        [row.task_id, now],
+      )
+    }
+    if (row.session_id) {
+      await tx.query(`UPDATE sessions SET last_human_stopped_at = NULL WHERE id = $1`, [row.session_id])
+    }
+    const retryTodoIds = normalizeTodoLinks(row.linked_todos).map((t) => t.todoId)
+    if (retryTodoIds.length > 0) {
+      await markWorkLinksHumanUnlocked(tx, {
+        entityKind: 'daily.todo',
+        entityIds: retryTodoIds,
+        sessionId: row.session_id,
+        taskId: row.task_id,
+        unlockedAt: now,
+        entityMeta: { source: 'acceptance_retry', acceptanceId: id },
+      })
+    }
+    return { ok: true }
+  })
+  if (!retryClaim.ok) {
+    throw new ProtocolError(
+      retryClaim.code,
+      retryClaim.code === 'E_NOT_FOUND' ? 'acceptance card not found' : `acceptance card is ${retryClaim.status ?? 'decided'}`,
+    )
+  }
   inboxBus.emit()
   const updated = (await getAcceptanceView(deps.db, id)) ?? cur
   const wake = await enqueueAcceptanceActionWake(deps.hub, updated, 'reply', {
@@ -3802,5 +3848,44 @@ export async function cancelTicketSafe(
     updatedTodos,
     dirtyFiles: preview.dirtyFiles,
   }
+}
+
+/**
+ * Approved proposals whose dispatch failed earlier (device offline, session gone) are retried here.
+ * Driven independently by the kernel scheduler (decoupled from `extract/worker.ts`).
+ */
+export async function dispatchPendingProposals(deps: DecideProposalDeps, now = Date.now()): Promise<number> {
+  const rows = (await deps.db.query<ProposalRow>(
+    `SELECT * FROM proposals WHERE status='approved' AND task_id IS NULL AND updated_at <= $1 ORDER BY updated_at LIMIT 5`,
+    [now - 60_000],
+  )).rows
+  let attempted = 0
+  for (const prop of rows) {
+    attempted++
+    await dispatchProposal(deps, prop, now)
+  }
+  return attempted
+}
+
+/**
+ * Subscribe the proposals/acceptances domain to the kernel durable Outbox (`dispatch.created`)
+ * so `Hub` never imports or directly calls `markCardReworkingForDispatch`.
+ */
+export function registerProposalsOutboxConsumer(outbox: KernelOutboxService, db: Db): () => void {
+  return outbox.registerConsumer('inbox.proposals', ['dispatch.created'], async (evt) => {
+    const p = evt.payload ?? {}
+    const sessionId = typeof p['sessionId'] === 'string' ? p['sessionId'] : null
+    const taskId = typeof p['taskId'] === 'string' ? p['taskId'] : null
+    const rawTodoIds = Array.isArray(p['todoIds'])
+      ? p['todoIds'].filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : undefined
+    const now = typeof p['now'] === 'number' && Number.isFinite(p['now']) ? p['now'] : evt.createdAt
+    await markCardReworkingForDispatch(db, {
+      sessionId,
+      taskId,
+      ...(rawTodoIds && rawTodoIds.length > 0 ? { todoIds: rawTodoIds } : {}),
+      now,
+    })
+  })
 }
 

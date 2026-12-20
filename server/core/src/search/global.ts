@@ -14,10 +14,10 @@ import type { Config } from '../config.ts'
 import { findFirstMatchLine, searchDocs, type DegradedReason } from '../docs/query.ts'
 import type { EmbeddingClient } from '../docs/embeddings.ts'
 import type { Tokenizer } from '../docs/tokenize.ts'
-import { scrubText } from '../digest/scrub.ts'
+import { scrubText } from '../util/scrub.ts'
 import { resolveMonitorBot } from '../extract/worker.ts'
 import { resolveReporterBot } from '../reports/runner.ts'
-import { structureVersionKey } from '../extract/structure.ts'
+import { structureVersionKey } from '../docs/structure.ts'
 import type { DocQ } from '../docs/types.ts'
 
 export const GLOBAL_SEARCH_TYPES = ['doc', 'session', 'task', 'todo', 'event', 'source', 'project'] as const

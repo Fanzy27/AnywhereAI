@@ -20,9 +20,9 @@ import {
 import type { Config } from '../config.ts'
 import type { Db } from '../db/pool.ts'
 import type { Hub } from '../hub/hub.ts'
-import type { SecretVault } from '../sources/secrets.ts'
+import type { SecretVault } from '../kernel/secrets.ts'
 import type { Log } from '../util/logger.ts'
-import { safeErrMsg } from '../sources/connectors/types.ts'
+import { safeErrMsg } from '../util/http.ts'
 import {
   buildEffectiveAuthHeaders,
   decryptOAuthTokens,
@@ -32,7 +32,7 @@ import {
 } from './credentials.ts'
 import { isMcpHttpAuthError, probeRemoteMcpServer } from './client.ts'
 import type { McpOAuthService } from './oauth.ts'
-import type { AddressLookup } from './ssrf.ts'
+import type { AddressLookup } from '../util/ssrf.ts'
 import { normalizeCachedTools, type McpRegistryService } from './store.ts'
 
 export interface McpProbeServiceDeps {

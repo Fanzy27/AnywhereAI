@@ -14,12 +14,8 @@ import {
   deliveryCapabilitiesOf, type AgentDecl, type NodeHello, type PermissionTier, type AgentToolError, type JsonValue, type AskMode, type DeliveryMode,
   type ToolDecl, type ErrorCode, type InputAttachment,
 } from '@anywhereai/protocol'
-import {
-  parseTodos, applyTodoPatch, appendTodo, validateTodos, TODO_SECTION, isRealDate, todoDetailOwnerDir, todoDetailPath, serializeTodoDetailDoc,
-  PACK_IDS, packById, packList, diffAgainstPack, resetPlan, needsConfirm, projectConfigDocPath, projectDirOf,
-  isHtmlDocPath, extractHtmlTitle,
-  type PackId, type ResetScope, type TodoItem,
-} from '@anywhereai/docs'
+import { projectConfigDocPath, projectDirOf } from '@anywhereai/protocol'
+import { parseTodos, applyTodoPatch, appendTodo, validateTodos, TODO_SECTION, isRealDate, todoDetailOwnerDir, todoDetailPath, serializeTodoDetailDoc, PACK_IDS, packById, packList, diffAgainstPack, resetPlan, needsConfirm, isHtmlDocPath, extractHtmlTitle, type PackId, type ResetScope, type TodoItem } from '@anywhereai/docs'
 import { engineIdOfAgentDecl, isModeCompatibleWithEngine, isSuperAgent, stripDeviceAgentPrefix, type Hub } from '../hub/hub.ts'
 import type { Db } from '../db/pool.ts'
 import type { Config } from '../config.ts'
@@ -28,7 +24,7 @@ import type { SessionRow } from '../store/rows.ts'
 import type { DigestService, EntryView, DigestItem } from '../digest/service.ts'
 import { compressText, truncateText } from '../digest/summarize.ts'
 import { sessionOutline, sessionRead, sessionGrep } from '../digest/session-explorer.ts'
-import { scrubText } from '../digest/scrub.ts'
+import { scrubText } from '../util/scrub.ts'
 import { MessageLedger, ledgerText, type LedgerCtx } from './ledger.ts'
 import { TaskService, TERMINAL } from './tasks.ts'
 import type { ChiefEvents } from './events.ts'
@@ -62,7 +58,7 @@ import { SourcesService } from '../sources/service.ts'
 import { insertCandidates, listCandidates, getCandidate, markCandidate, applyCandidate, type CandidateRow } from '../extract/candidates.ts'
 import { resolveMonitorBot } from '../extract/worker.ts'
 import { resolveReporterBot } from '../reports/runner.ts'
-import { loadStructure, vaultOverviewText, buildVaultOverview, pickTodoDoc, zoneOf } from '../extract/structure.ts'
+import { loadStructure, vaultOverviewText, buildVaultOverview, pickTodoDoc, zoneOf } from '../docs/structure.ts'
 import { findSimilarDocs } from '../extract/dedupe.ts'
 import { completeWindow, windowEvents } from '../extract/windows.ts'
 import {
@@ -77,7 +73,7 @@ import {
 import { isCollabFlagEnabled, recordCollabMetric } from './collab-flags.ts'
 import { isPermissionCompatible, routeExecutionSession, type SessionRouteDecision } from '../projects/session-router.ts'
 import { buildContextTransferPacket } from '../projects/context-handoff.ts'
-import { catalogOptions, resolveModelEffort } from '../proposals/model-select.ts'
+import { catalogOptions, resolveModelEffort } from '../kernel/model-select.ts'
 import {
   ProposalTarget, ProposalRisk, SideEffectKind, isSourceCodeFilePath, fileMimeTypeForPath,
   type AcceptanceDiffSnapshot, type AcceptanceDocLink, type AcceptanceFileLink, type AcceptanceImage, type AcceptanceTodoLink, type AcceptanceUrlLink, type AssessmentDraft, type BlockerKind, type InboxInputOption, type SideEffect, type TaskIntent,
@@ -93,7 +89,7 @@ import { ApprovalStore } from '../docs/approvals.ts'
 import { createFolder } from '../docs/folders.ts'
 import { getDoc, AGENT_VISIBLE_DOC_SQL } from '../docs/query.ts'
 import { requestSessionConfirmation } from './confirmations.ts'
-import { localParts } from '../digest/daily.ts'
+import { localParts } from '../util/time.ts'
 import { isPathWithinRoot, normalizeProjectPath, pickDeepestProject } from '../projects/paths.ts'
 import {
   searchProjectRelatedSessions,

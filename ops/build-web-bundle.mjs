@@ -126,7 +126,16 @@ export function buildWebBundle(opts = {}) {
       files,
     }
 
-    const signKeyPem = String(opts.signKeyPem || process.env.AA_WEB_BUNDLE_SIGN_KEY || process.env.AA_RELEASE_SIGN_KEY || '').trim()
+    // Strictly isolated signing key: never fall back to AA_RELEASE_SIGN_KEY (OPUS-M-P0-3 / P2-7).
+    const signKeyPem = String(opts.signKeyPem || process.env.AA_WEB_BUNDLE_SIGN_KEY || '').trim()
+    const requireSigning = Boolean(
+      opts.requireSigning === true ||
+      process.env.REQUIRE_SIGNING === '1' ||
+      String(process.env.REQUIRE_SIGNING || '').toLowerCase() === 'true',
+    )
+    if (requireSigning && !signKeyPem) {
+      throw new Error('AA_WEB_BUNDLE_SIGN_KEY is required when REQUIRE_SIGNING=1')
+    }
     if (signKeyPem) {
       const payload = Buffer.from(canonicalManifestPayload(manifest), 'utf8')
       const sig = cryptoSign(null, payload, signKeyPem)
@@ -180,6 +189,7 @@ if (isDirectRun) {
   let outDir = ''
   let version = ''
   let minNativeVersion = ''
+  let requireSigning = false
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
@@ -187,8 +197,9 @@ if (isDirectRun) {
     else if (a === '--out' && argv[i + 1]) outDir = argv[++i]
     else if (a === '--version' && argv[i + 1]) version = argv[++i]
     else if (a === '--min-native-version' && argv[i + 1]) minNativeVersion = argv[++i]
+    else if (a === '--require-signing') requireSigning = true
     else if (a === '-h' || a === '--help') {
-      console.log('Usage: node ops/build-web-bundle.mjs [--web-dir web/dist] [--version X.Y.Z] [--min-native-version X.Y.Z] [--out dir]')
+      console.log('Usage: node ops/build-web-bundle.mjs [--web-dir web/dist] [--version X.Y.Z] [--min-native-version X.Y.Z] [--require-signing] [--out dir]')
       process.exit(0)
     }
   }
@@ -198,6 +209,7 @@ if (isDirectRun) {
     ...(outDir ? { outDir } : {}),
     ...(version ? { version } : {}),
     ...(minNativeVersion ? { minNativeVersion } : {}),
+    ...(requireSigning ? { requireSigning: true } : {}),
   })
   console.log(JSON.stringify({
     ok: true,

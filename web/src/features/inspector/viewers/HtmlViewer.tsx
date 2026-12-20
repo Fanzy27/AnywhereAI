@@ -31,7 +31,7 @@ import {
   inlineHtmlLocalAssets,
   rebaseCssRelativeUrls,
   rewriteJsRelativeImports,
-} from '../../../pages/docs/docMedia'
+} from '../../../kernel/docMedia'
 import { SandboxedHtmlFrame, type HtmlSandboxDiagnostic } from './SandboxedHtmlFrame'
 
 const MAX_INLINE_IMGS = 20

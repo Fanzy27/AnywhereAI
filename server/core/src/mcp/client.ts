@@ -11,7 +11,7 @@ import { SSEClientTransport, SseError } from '@modelcontextprotocol/sdk/client/s
 import { StreamableHTTPClientTransport, StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 import type { Implementation } from '@modelcontextprotocol/sdk/types.js'
-import { createSsrfGuardedStreamFetch, type AddressLookup } from './ssrf.ts'
+import { createSsrfGuardedStreamFetch, type AddressLookup } from '../util/ssrf.ts'
 
 export const DEFAULT_CONNECT_TIMEOUT_MS = 15_000
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000

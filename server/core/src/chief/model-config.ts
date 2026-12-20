@@ -6,7 +6,7 @@
  */
 import { randomBytes } from 'node:crypto'
 import type { Db } from '../db/pool.ts'
-import { SecretVault } from '../sources/secrets.ts'
+import { SecretVault } from '../kernel/secrets.ts'
 import { ProtocolError } from '@anywhereai/protocol'
 
 export type ChiefModelProtocol = 'anthropic' | 'openai'

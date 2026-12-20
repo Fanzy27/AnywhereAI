@@ -1778,3 +1778,142 @@ test("Windows self-update: deduplicated env (no .NET Hashtable crash), ready han
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("updater: stable channel strictly rejects prerelease versions (0.2.0-dev.1/alpha/beta/rc) and signing keys stay isolated", async () => {
+  // 1. Semver prerelease guard on stable channel
+  assert.equal(updater.isPrereleaseVersion("0.2.0-dev.1"), true);
+  assert.equal(updater.isPrereleaseVersion("0.2.0-alpha.1"), true);
+  assert.equal(updater.isPrereleaseVersion("0.2.0-beta.2"), true);
+  assert.equal(updater.isPrereleaseVersion("0.2.0-rc.1"), true);
+  assert.equal(updater.isPrereleaseVersion("0.2.0"), false);
+
+  assert.equal(updater.isNewerVersion("0.2.0-dev.1", "0.1.9"), false);
+  assert.equal(updater.isNewerVersion("0.2.0-alpha.1", "0.1.9"), false);
+  assert.equal(updater.isNewerVersion("0.2.0-beta.1", "0.1.9"), false);
+  assert.equal(updater.isNewerVersion("0.2.0-rc.1", "0.1.9"), false);
+  assert.equal(updater.isNewerVersion("0.2.0", "0.1.9"), true);
+  assert.equal(updater.isNewerVersion("0.2.0", "0.2.0-rc.1"), true);
+  assert.equal(updater.isNewerVersion("0.2.0-dev.1", "0.1.9", { allowPrerelease: true }), true);
+
+  // 2. normalizeReleaseManifest rejects prerelease update-manifest.json and GitHub Releases payloads on stable channel
+  const preManifest = {
+    schemaVersion: 1,
+    version: "0.2.0-dev.1",
+    tag: "v0.2.0-dev.1",
+    prerelease: true,
+    platforms: {
+      "darwin-arm64": {
+        filename: "AnywhereAI-mac-arm64.zip",
+        url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.2.0-dev.1/AnywhereAI-mac-arm64.zip",
+        sha256: "a".repeat(64),
+        strategy: "in-app",
+      },
+    },
+  };
+  assert.equal(updater.normalizeReleaseManifest(preManifest), null);
+  assert.equal(updater.normalizeReleaseManifest({ ...preManifest, version: "0.2.0", prerelease: true }), null);
+  assert.ok(updater.normalizeReleaseManifest(preManifest, { allowPrerelease: true }));
+
+  const preGhRelease = {
+    tag_name: "v0.2.0-alpha.1",
+    prerelease: true,
+    assets: [
+      {
+        name: "AnywhereAI-mac-arm64.zip",
+        browser_download_url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.2.0-alpha.1/AnywhereAI-mac-arm64.zip",
+        size: 1234,
+      },
+    ],
+  };
+  assert.equal(updater.normalizeReleaseManifest(preGhRelease), null);
+  assert.equal(updater.normalizeReleaseManifest({ ...preGhRelease, prerelease: false }), null);
+  assert.ok(updater.normalizeReleaseManifest(preGhRelease, { allowPrerelease: true }));
+
+  // 3. Web hot-updater rejects prerelease webVersion on stable channel
+  const webHot = require("../src/web-hot-updater.cjs");
+  const webRes = webHot.evaluateWebBundleCandidate(
+    {
+      webVersion: "0.2.0-dev.1",
+      minNativeVersion: "0.1.2",
+      url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.2.0-dev.1/anywhereai-web-bundle.tar.gz",
+      sha256: "b".repeat(64),
+      size: 1024,
+    },
+    { nativeVersion: "0.1.9", activeWebVersion: "0.1.9" },
+  );
+  assert.equal(webRes.available, false);
+  assert.equal(webRes.reason, "prerelease_blocked");
+
+  // 4. build-update-manifest.mjs & build-web-bundle.mjs enforce isolated signing keys & REQUIRE_SIGNING=1
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aa-phase0-sign-"));
+  try {
+    const manifestMod = await import(pathToFileURL(path.join(REPO_ROOT, "ops", "build-update-manifest.mjs")).href);
+    const webBundleMod = await import(pathToFileURL(path.join(REPO_ROOT, "ops", "build-web-bundle.mjs")).href);
+    const { privateKey } = crypto.generateKeyPairSync("ed25519");
+    const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+
+    const webDir = path.join(tmp, "web-dist");
+    fs.mkdirSync(webDir, { recursive: true });
+    fs.writeFileSync(path.join(webDir, "index.html"), "<html>ok</html>");
+
+    const prevRelKey = process.env.AA_RELEASE_SIGN_KEY;
+    const prevWebKey = process.env.AA_WEB_BUNDLE_SIGN_KEY;
+    const prevReq = process.env.REQUIRE_SIGNING;
+    try {
+      // Setting only AA_WEB_BUNDLE_SIGN_KEY MUST NOT satisfy buildUpdateManifest!
+      delete process.env.AA_RELEASE_SIGN_KEY;
+      process.env.AA_WEB_BUNDLE_SIGN_KEY = pem;
+      process.env.REQUIRE_SIGNING = "1";
+      assert.throws(
+        () => manifestMod.buildUpdateManifest({ dir: tmp, tag: "v0.2.0-dev.1", notesPath: "", migrationsDir: tmp }),
+        /AA_RELEASE_SIGN_KEY is required/,
+      );
+
+      // Setting only AA_RELEASE_SIGN_KEY MUST NOT satisfy buildWebBundle!
+      process.env.AA_RELEASE_SIGN_KEY = pem;
+      delete process.env.AA_WEB_BUNDLE_SIGN_KEY;
+      assert.throws(
+        () => webBundleMod.buildWebBundle({ webDir, outDir: path.join(tmp, "out1"), version: "0.2.0-dev.1" }),
+        /AA_WEB_BUNDLE_SIGN_KEY is required/,
+      );
+
+      // Setting matching key succeeds and tags prerelease: true on prerelease tags
+      const builtManifest = manifestMod.buildUpdateManifest({
+        dir: tmp,
+        tag: "v0.2.0-dev.1",
+        notesPath: "",
+        migrationsDir: tmp,
+        requireSigning: true,
+      });
+      assert.equal(builtManifest.prerelease, true);
+      assert.equal(builtManifest.signatureAlg, "ed25519");
+      assert.ok(builtManifest.signature);
+
+      process.env.AA_WEB_BUNDLE_SIGN_KEY = pem;
+      const builtBundle = webBundleMod.buildWebBundle({
+        webDir,
+        outDir: path.join(tmp, "out2"),
+        version: "0.2.0-dev.1",
+        requireSigning: true,
+      });
+      assert.equal(builtBundle.meta.signed, true);
+    } finally {
+      if (prevRelKey === undefined) delete process.env.AA_RELEASE_SIGN_KEY;
+      else process.env.AA_RELEASE_SIGN_KEY = prevRelKey;
+      if (prevWebKey === undefined) delete process.env.AA_WEB_BUNDLE_SIGN_KEY;
+      else process.env.AA_WEB_BUNDLE_SIGN_KEY = prevWebKey;
+      if (prevReq === undefined) delete process.env.REQUIRE_SIGNING;
+      else process.env.REQUIRE_SIGNING = prevReq;
+    }
+
+    // 5. release.yml must enforce prerelease + make_latest=false + REQUIRE_SIGNING=1 without cross-key fallback
+    const releaseYml = fs.readFileSync(path.join(REPO_ROOT, ".github", "workflows", "release.yml"), "utf8");
+    assert.ok(releaseYml.includes("prerelease: ${{ steps.tag.outputs.prerelease == 'true' }}"));
+    assert.ok(releaseYml.includes("make_latest: ${{ steps.tag.outputs.make_latest }}"));
+    assert.ok(releaseYml.includes('REQUIRE_SIGNING: "1"'));
+    assert.ok(!releaseYml.includes("secrets.AA_WEB_BUNDLE_SIGN_KEY || secrets.AA_RELEASE_SIGN_KEY"));
+    assert.ok(!releaseYml.includes("secrets.AA_RELEASE_SIGN_KEY || secrets.AA_WEB_BUNDLE_SIGN_KEY"));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

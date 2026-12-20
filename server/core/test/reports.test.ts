@@ -17,8 +17,9 @@ import { makeEnv, TestDevice, nodeHello, type Env } from './helpers.ts'
 import { PeriodicReportRunner, REPORTER_BOT_NAME, REPORTER_BOT_TOOLS } from '../src/reports/runner.ts'
 import { buildReportHandoffWakeText, buildReportWorkerPrompt, buildUserRhythmContext, extractMeaningfulDocNotes } from '../src/reports/prompts.ts'
 import { ProactiveScheduler } from '../src/chief/proactive.ts'
-import { DailyDigest, localDayStart } from '../src/digest/daily.ts'
-import { inboxBus } from '../src/extract/inbox-bus.ts'
+import { DailyDigest } from '../src/digest/daily.ts'
+import { localDayStart } from '../src/util/time.ts'
+import { inboxBus } from '../src/kernel/event-bus.ts'
 import { mapPushNotification } from '../src/notifications/service.ts'
 
 const decl = (id: string, kind: string, name: string) => ({

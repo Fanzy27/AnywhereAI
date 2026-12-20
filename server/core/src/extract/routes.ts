@@ -39,7 +39,7 @@ import {
   sweepStaleAcceptances,
 } from '../proposals/service.ts'
 import { type ExtractionWorker, resolveMonitorBot } from './worker.ts'
-import { inboxBus } from './inbox-bus.ts'
+import { inboxBus } from '../kernel/event-bus.ts'
 import { emitTaskCandidate } from './notify.ts'
 import { buildAutonomySummary } from './autonomy.ts'
 import { listCompletedSessionConfirmations, listSessionConfirmations } from '../chief/confirmations.ts'

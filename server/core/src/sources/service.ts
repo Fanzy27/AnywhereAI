@@ -2,7 +2,7 @@
 import { randomBytes, randomUUID, createHash } from 'node:crypto'
 import { ProtocolError, issuesOf, type JsonValue } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
-import { SecretVault } from './secrets.ts'
+import { SecretVault } from '../kernel/secrets.ts'
 import {
   CreateSource,
   PatchSource,

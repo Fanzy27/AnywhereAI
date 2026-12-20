@@ -6,7 +6,8 @@
  * Nothing here talks to the hub.
  */
 import type { DocNode } from '../../data/types'
-import { isFenceClose, parseFenceOpen } from './liveEdit'
+import { readableSegment, rewriteWikilinks, uniqueDocPath } from '../../kernel/docPrimitives.ts'
+export { readableSegment, rewriteWikilinks, uniqueDocPath }
 
 export interface LocalDoc {
   path: string
@@ -33,53 +34,6 @@ export function loadLocalDocs(): LocalDoc[] {
 
 export function saveLocalDocs(docs: LocalDoc[]): void {
   try { localStorage.setItem(KEY, JSON.stringify(docs)) } catch { /* storage blocked: the session still shows them */ }
-}
-
-/** Readable UTF-8 path segment from a title (preserves Chinese/Unicode, strips filesystem-unsafe chars). */
-export function readableSegment(title: string, fallback = 'untitled'): string {
-  const clean = title
-    .trim()
-    .replace(/[\u0000-\u001f\u007f/\\:*?"<>|#^\[\]]+/g, ' ')
-    .replace(/\s+/g, '-')
-    .replace(/^[.-]+|[.-]+$/g, '')
-    .slice(0, 48)
-  return clean && clean !== '.' && clean !== '..' ? clean : fallback
-}
-
-/** Unique in-place path under `parent` using readable UTF-8 naming (`未命名`, `未命名-2`, …). */
-export function uniqueDocPath(parent: string, title: string, taken: ReadonlySet<string>, fallback = 'untitled'): string {
-  const prefix = parent.trim().replace(/^\/+|\/+$/g, '')
-  const seg = readableSegment(title, fallback)
-  const base = prefix ? `${prefix}/${seg}` : seg
-  if (!taken.has(base)) return base
-  for (let i = 2; i < 1_000; i++) if (!taken.has(`${base}-${i}`)) return `${base}-${i}`
-  return `${base}-${Date.now().toString(36)}`
-}
-
-/** Rewrite `[[old]]`, `[[old|alias]]`, `[[old#sec]]`, `![[old#sec]]` outside fenced code blocks (demo-mode mirror of server/core move.ts). */
-export function rewriteWikilinks(body: string, rewrites: ReadonlyMap<string, string>): string {
-  if (rewrites.size === 0 || !body.includes('[[')) return body
-  const lines = body.split('\n')
-  let fence: { ch: '`' | '~'; len: number } | null = null
-  let changed = false
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!
-    if (fence !== null) {
-      if (isFenceClose(line, fence.ch, fence.len)) fence = null
-      continue
-    }
-    const fo = parseFenceOpen(line)
-    if (fo) { fence = { ch: fo.ch, len: fo.len }; continue }
-    if (!line.includes('[[')) continue
-    const next = line.replace(/(!?\[\[)([^\]#|]+?)((?:#[^\]|]*)?)((?:\|[^\]]*)?)(\]\])/g, (full, open: string, rawTarget: string, sec: string, alias: string, close: string) => {
-      const mapped = rewrites.get(rawTarget.trim())
-      if (!mapped) return full
-      changed = true
-      return `${open}${mapped}${sec}${alias}${close}`
-    })
-    if (next !== line) lines[i] = next
-  }
-  return changed ? lines.join('\n') : body
 }
 
 /** ASCII path segment from a title; CJK and punctuation fall back to a timestamp. */

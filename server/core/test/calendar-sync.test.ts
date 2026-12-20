@@ -10,7 +10,7 @@ import { validateCalendarUrl, safeCalendarFetch, isPrivateOrMetadataIp } from '.
 import { pullIcsFeed } from '../src/calendar-sync/providers/ics.ts'
 import { pullCaldav, putCaldavEvent, deleteCaldavEvent } from '../src/calendar-sync/providers/caldav.ts'
 import { resolveAccountFeishuContext } from '../src/calendar-sync/providers/feishu-cal.ts'
-import { SecretVault } from '../src/sources/secrets.ts'
+import { SecretVault } from '../src/kernel/secrets.ts'
 
 let tmpDir: string
 let env: Env

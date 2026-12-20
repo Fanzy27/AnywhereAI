@@ -37,7 +37,7 @@ import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from 
 import { errText, formatBytes } from '../live/errors'
 import { PlainTextWithLinks } from '../chat/PlainTextWithLinks'
 import { openDocQuickPreview } from '../docs/docQuickPreview'
-import { isHtmlDocPath } from '../../pages/docs/docMedia'
+import { isHtmlDocPath } from '../../kernel/docMedia'
 import { AcceptanceImageThumb, AcceptanceMarkdown, linkDisplayLabel, readSyncedDocsMap, safeExternalHref, safeRelTime, writeSyncedDocEntry } from './ExtractionCards'
 import { buildSyncToDocsBody, buildSyncToDocsTarget, partitionAcceptanceDocs } from './acceptanceCollabModel'
 import { DiffSnapshotBlock } from './DiffSnapshotBlock'

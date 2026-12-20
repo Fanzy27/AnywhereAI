@@ -413,3 +413,129 @@ test("web-hot-updater: deferReload stages bundle without reloading or premature 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("web-hot-updater: strict prerelease channel gate & AA_WEB_BUNDLE_PUBLIC_KEY isolation (no AA_RELEASE_PUBLIC_KEY fallback)", async () => {
+  const buildMod = await import(pathToFileURL(path.join(REPO_ROOT, "ops", "build-web-bundle.mjs")).href);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aa-web-hot-pre-"));
+  const builtinWeb = path.join(tmp, "builtin");
+  const preWebSrc = path.join(tmp, "pre-web");
+  const stableWebSrc = path.join(tmp, "stable-web");
+  const outPre = path.join(tmp, "out-pre");
+  const outStable = path.join(tmp, "out-stable");
+  const userData = path.join(tmp, "ud");
+
+  fs.mkdirSync(builtinWeb, { recursive: true });
+  fs.writeFileSync(path.join(builtinWeb, "index.html"), "<html>builtin-0.1.9</html>");
+  fs.mkdirSync(preWebSrc, { recursive: true });
+  fs.writeFileSync(path.join(preWebSrc, "index.html"), "<html>pre-0.2.0-dev.1</html>");
+  fs.mkdirSync(stableWebSrc, { recursive: true });
+  fs.writeFileSync(path.join(stableWebSrc, "index.html"), "<html>stable-0.2.0</html>");
+
+  const webKp = crypto.generateKeyPairSync("ed25519");
+  const relKp = crypto.generateKeyPairSync("ed25519");
+  const webPriv = webKp.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  const webPub = webKp.publicKey.export({ type: "spki", format: "pem" }).toString();
+  const relPub = relKp.publicKey.export({ type: "spki", format: "pem" }).toString();
+
+  const builtPre = buildMod.buildWebBundle({
+    webDir: preWebSrc,
+    outDir: outPre,
+    version: "0.2.0-dev.1",
+    minNativeVersion: "0.1.2",
+    signKeyPem: webPriv,
+  });
+  const builtStable = buildMod.buildWebBundle({
+    webDir: stableWebSrc,
+    outDir: outStable,
+    version: "0.2.0",
+    minNativeVersion: "0.1.2",
+    signKeyPem: webPriv,
+  });
+
+  const preTar = fs.readFileSync(builtPre.tarballPath);
+  const stableTar = fs.readFileSync(builtStable.tarballPath);
+  const srv = http.createServer((req, res) => {
+    const buf = req.url === "/pre.tar.gz" ? preTar : stableTar;
+    res.writeHead(200, { "content-type": "application/gzip", "content-length": String(buf.length) });
+    res.end(buf);
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const port = srv.address().port;
+
+  try {
+    // 1. Stable channel rejects 0.2.0-dev.1 both at evaluateManifest AND verifyExtractedWebBundle
+    const hotStable = hotMod.createWebHotUpdater({
+      userDataDir: userData,
+      builtinWebDir: builtinWeb,
+      nativeVersion: "0.1.9",
+      // Setting AA_RELEASE_PUBLIC_KEY to an unrelated key MUST NOT break web bundle verification (strict key isolation!)
+      env: {
+        AA_UPDATE_FEED_URL: `http://127.0.0.1:${port}/update-manifest.json`,
+        AA_RELEASE_PUBLIC_KEY: relPub,
+      },
+    });
+    const blocked = hotStable.evaluateManifest({
+      url: `http://127.0.0.1:${port}/pre.tar.gz`,
+      sha256: builtPre.sha256,
+      size: builtPre.size,
+      webVersion: "0.2.0-dev.1",
+      minNativeVersion: "0.1.2",
+    });
+    assert.equal(blocked.available, false);
+    assert.equal(blocked.unavailableReason, "prerelease_blocked");
+
+    const extractPre = path.join(tmp, "extracted-pre");
+    fs.mkdirSync(extractPre, { recursive: true });
+    execFileSync("tar", ["-xzf", builtPre.tarballPath, "-C", extractPre]);
+    const verBlocked = hotMod.verifyExtractedWebBundle({
+      bundleDir: extractPre,
+      expectedVersion: "0.2.0-dev.1",
+      nativeVersion: "0.1.9",
+      publicKeyPem: webPub,
+      allowPrerelease: false,
+    });
+    assert.equal(verBlocked.ok, false);
+    assert.equal(verBlocked.code, "E_WEB_BUNDLE_PRERELEASE_REJECTED");
+
+    // Stable 0.2.0 upgrades cleanly over 0.1.9 even when unrelated AA_RELEASE_PUBLIC_KEY is set in env
+    const okStableEval = hotStable.evaluateManifest({
+      url: `http://127.0.0.1:${port}/stable.tar.gz`,
+      sha256: builtStable.sha256,
+      size: builtStable.size,
+      webVersion: "0.2.0",
+      minNativeVersion: "0.1.2",
+    });
+    assert.equal(okStableEval.available, true);
+    const appliedStable = await hotStable.downloadAndApply(null, { deferReload: true });
+    assert.equal(appliedStable.phase, "staged", JSON.stringify(appliedStable.error));
+    hotStable.dispose();
+
+    // 2. Opt-in prerelease channel (AA_UPDATE_CHANNEL=prerelease) accepts 0.2.0-dev.1 verified with AA_WEB_BUNDLE_PUBLIC_KEY
+    const hotPre = hotMod.createWebHotUpdater({
+      userDataDir: path.join(tmp, "ud-pre"),
+      builtinWebDir: builtinWeb,
+      nativeVersion: "0.1.9",
+      env: {
+        AA_UPDATE_FEED_URL: `http://127.0.0.1:${port}/update-manifest.json`,
+        AA_UPDATE_CHANNEL: "prerelease",
+        AA_WEB_BUNDLE_PUBLIC_KEY: webPub,
+        AA_RELEASE_PUBLIC_KEY: relPub,
+      },
+    });
+    const okPreEval = hotPre.evaluateManifest({
+      url: `http://127.0.0.1:${port}/pre.tar.gz`,
+      sha256: builtPre.sha256,
+      size: builtPre.size,
+      webVersion: "0.2.0-dev.1",
+      minNativeVersion: "0.1.2",
+    });
+    assert.equal(okPreEval.available, true);
+    const stagedPre = await hotPre.downloadAndApply(null, { deferReload: true });
+    assert.equal(stagedPre.phase, "staged", JSON.stringify(stagedPre.error));
+    assert.equal(stagedPre.stagedVersion, "0.2.0-dev.1");
+    hotPre.dispose();
+  } finally {
+    srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

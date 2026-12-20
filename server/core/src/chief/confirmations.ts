@@ -3,7 +3,7 @@
  */
 import type { Db } from '../db/pool.ts'
 import { newId } from '../util/ids.ts'
-import { inboxBus } from '../extract/inbox-bus.ts'
+import { inboxBus } from '../kernel/event-bus.ts'
 
 export type ConfirmationAction = 'agent_stop' | 'session_archive'
 export type ConfirmationStatus = 'pending' | 'approved' | 'rejected' | 'expired'

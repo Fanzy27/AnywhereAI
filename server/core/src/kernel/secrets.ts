@@ -1,7 +1,9 @@
 /**
- * AES-256-GCM at-rest encryption for information-source connector credentials (tokens, app secrets, IMAP passwords).
+ * Kernel AES-256-GCM at-rest encryption vault for platform credentials (connector tokens, OAuth secrets,
+ * MCP credentials, Bot/model keys, plugin secrets).
  * Master key is derived from `AA_SOURCE_SECRET_KEY` when provided, or lazily generated with mode 0600 inside
- * `${AA_DATA_DIR}/keys/source-secrets.key`. Plaintext secrets are never logged or returned over REST.
+ * `${AA_DATA_DIR}/keys/source-secrets.key` (preserved filename for full backward compatibility).
+ * Plaintext secrets are never logged or returned over REST.
  */
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync, chmodSync, existsSync } from 'node:fs'

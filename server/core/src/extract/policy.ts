@@ -6,7 +6,7 @@
  */
 import type { Db } from '../db/pool.ts'
 import { PolicyLevel, type CandidateKind, type ExtractionPolicy, type PolicyRule } from '@anywhereai/protocol'
-import { zoneOf } from './structure.ts'
+import { zoneOf } from '../docs/structure.ts'
 
 export interface ResolvedPolicy {
   level: 'off' | 'approve' | 'auto_append' | 'auto_all'

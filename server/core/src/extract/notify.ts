@@ -4,7 +4,7 @@
  * documents for full context first, then decides whether to delegate to a Managed Project Bot, add a todo,
  * execute directly, or propose delegating to another agent.
  */
-import { projectDirOf } from '@anywhereai/docs'
+import { projectDirOf } from '@anywhereai/protocol'
 import type { Candidate, CandidateKind, PolicyLevel, TaskUrgency } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { ChiefEvents } from '../chief/events.ts'

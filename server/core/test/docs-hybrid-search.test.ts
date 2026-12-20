@@ -4,7 +4,7 @@ import { makeEnv, stopShared, type Env } from './helpers.ts'
 import { OpenAiEmbeddingClient, vectorLiteral, type EmbeddingClient } from '../src/docs/embeddings.ts'
 import { searchDocs } from '../src/docs/query.ts'
 import { backfillDocs } from '../src/docs/backfill.ts'
-import { loadStructure } from '../src/extract/structure.ts'
+import { loadStructure } from '../src/docs/structure.ts'
 import type { DocQ } from '../src/docs/types.ts'
 
 let env: Env

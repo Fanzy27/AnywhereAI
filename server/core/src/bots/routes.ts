@@ -5,7 +5,8 @@
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
-import { CHIEF_BOT_ID, isGuidePath } from '@anywhereai/docs'
+import { CHIEF_BOT_ID } from '@anywhereai/protocol'
+import { isGuidePath } from '@anywhereai/docs'
 import {
   BotExecutionModeSchema,
   BotExecutionStanceSchema,

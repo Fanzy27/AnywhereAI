@@ -711,6 +711,8 @@ export class DeviceNode {
   private readonly applied = new Map<string, { model?: string; effort?: string }>()
   private readonly appliedPrefsFile: string
   private lastPresenceActive: boolean | undefined
+  private lastHelloPresenceActive: boolean | undefined
+  private hadInitialOnline = false
   private lastActivityAt: number | undefined
   private _latestMcpSync: NodeMcpSyncParams | null = null
   private _lastMcpRevision: string | null = null
@@ -1651,9 +1653,11 @@ export class DeviceNode {
 
   buildHello(): NodeHello {
     const l = this.o.locations
+    const presence = this.presence()
+    this.lastHelloPresenceActive = presence.active
     return {
       device: this.deviceInfo(),
-      presence: this.presence(),
+      presence,
       tools: [...this.tools.values()].map((t) => t.decl),
       agents: this.agentDecls,
       paths: {
@@ -3167,9 +3171,17 @@ export class DeviceNode {
       if (this.nodeUpdatePending) {
         void this.pushNodeUpdate({ bumpRevision: true })
       }
-      // Force-republish current active/idle presence so transitions that happened while offline reach the hub immediately.
-      this.lastPresenceActive = undefined
-      this.maybePresence()
+      // Force-republish current active/idle presence on reconnect so transitions that happened while offline reach the hub immediately.
+      // On initial connect, `node.hello` already carries the authoritative initial presence; seed from what `buildHello()` sent and only
+      // notify if `agentWorkActive()` changed while the handshake was in flight.
+      if (this.hadInitialOnline) {
+        this.lastPresenceActive = undefined
+        this.maybePresence()
+      } else {
+        this.hadInitialOnline = true
+        this.lastPresenceActive = this.lastHelloPresenceActive ?? this.agentWorkActive()
+        this.maybePresence()
+      }
       if (this.o.discovery && this.o.discovery.autoSync === true) void this.syncDiscovered()
     } else if (this.offlineSince === undefined && s !== 'idle') {
       this.offlineSince = Date.now()

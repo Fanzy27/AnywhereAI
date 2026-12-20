@@ -12,17 +12,7 @@
  * - Legacy `node_hello` mirroring NEVER resurrects deleted bots and NEVER overwrites server-authoritative
  *   `reports_to`, `execution_mode`, or `permission_profile`.
  */
-import {
-  CHIEF_BOT_ID,
-  CHIEF_BOT_NAME,
-  CHIEF_MEMORY_PATH,
-  botDirSegment,
-  botMemoryPath,
-  botProfilePath,
-  projectConfigDocPath,
-  projectDirOf,
-  type BotOrgKind,
-} from '@anywhereai/docs'
+import { CHIEF_BOT_ID, CHIEF_BOT_NAME, CHIEF_MEMORY_PATH, botDirSegment, botMemoryPath, botProfilePath, projectConfigDocPath, projectDirOf, type BotOrgKind } from '@anywhereai/protocol'
 import {
   BATCH3_ENABLED_CLI_EXECUTORS,
   CHIEF_TOOL_NAMES,
@@ -66,7 +56,7 @@ import type { Log } from '../util/logger.ts'
 import { KeyedQueue } from '../util/sync.ts'
 import type { DeferredSessionConfig, Hub } from '../hub/hub.ts'
 import type { DocWriter } from '../docs/paths.ts'
-import { SecretVault } from '../sources/secrets.ts'
+import { SecretVault } from '../kernel/secrets.ts'
 import { MONITOR_BOT_NAME, MONITOR_BOT_TOOLS } from '../extract/worker.ts'
 import { REPORTER_BOT_NAME, REPORTER_BOT_TOOLS } from '../reports/runner.ts'
 import {

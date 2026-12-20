@@ -373,10 +373,16 @@ function compareSemver(aRaw, bRaw) {
   return 0;
 }
 
-function isNewerVersion(candidate, current) {
+function isPrereleaseVersion(raw) {
+  const parsed = parseSemver(raw);
+  return Boolean(parsed && parsed.prerelease.length > 0);
+}
+
+function isNewerVersion(candidate, current, opts = {}) {
   const c = parseSemver(candidate);
   const cur = parseSemver(current);
   if (!c || !cur) return false;
+  if (opts.allowPrerelease !== true && c.prerelease.length > 0) return false;
   return compareSemver(c.raw, cur.raw) > 0;
 }
 
@@ -642,10 +648,14 @@ function detectInstallCapability(opts = {}) {
 function normalizeReleaseManifest(raw, opts = {}) {
   if (!raw || typeof raw !== "object") return null;
 
+  const allowPrerelease = opts.allowPrerelease === true;
+
   // Format 1: update-manifest.json
   if (raw.schemaVersion === 1 && typeof raw.version === "string" && raw.platforms && typeof raw.platforms === "object" && !Array.isArray(raw.platforms)) {
     const parsed = parseSemver(raw.version);
     if (!parsed) return null;
+    const isPre = raw.prerelease === true || parsed.prerelease.length > 0 || (typeof raw.tag === "string" && isPrereleaseVersion(raw.tag));
+    if (!allowPrerelease && isPre) return null;
     const tag = typeof raw.tag === "string" && raw.tag.trim() ? raw.tag.trim() : `v${parsed.raw}`;
     const urlCheckOpts = {
       repo: opts.repo || GITHUB_REPO,
@@ -677,7 +687,9 @@ function normalizeReleaseManifest(raw, opts = {}) {
     }
     let cleanWebBundle = null;
     if (raw.webBundle && typeof raw.webBundle === "object" && !Array.isArray(raw.webBundle)) {
-      if (typeof raw.webBundle.url === "string" && isAllowedReleaseAssetUrl(raw.webBundle.url, urlCheckOpts)) {
+      const wbVer = typeof raw.webBundle.webVersion === "string" ? raw.webBundle.webVersion : "";
+      const wbPrereleaseBlocked = !allowPrerelease && (raw.webBundle.prerelease === true || isPrereleaseVersion(wbVer));
+      if (!wbPrereleaseBlocked && typeof raw.webBundle.url === "string" && isAllowedReleaseAssetUrl(raw.webBundle.url, urlCheckOpts)) {
         cleanWebBundle = raw.webBundle;
       }
     }
@@ -701,6 +713,7 @@ function normalizeReleaseManifest(raw, opts = {}) {
       schemaVersion: 1,
       version: parsed.raw,
       tag,
+      ...(isPre ? { prerelease: true } : {}),
       publishedAt: typeof raw.publishedAt === "string" ? raw.publishedAt : null,
       releaseUrl: safeReleaseUrl,
       releaseNotes: extractReleaseNotesBody(raw.releaseNotes || ""),
@@ -714,6 +727,8 @@ function normalizeReleaseManifest(raw, opts = {}) {
   if (typeof raw.tag_name === "string" && Array.isArray(raw.assets)) {
     const parsed = parseSemver(raw.tag_name);
     if (!parsed) return null;
+    const isPre = raw.prerelease === true || parsed.prerelease.length > 0;
+    if (!allowPrerelease && (isPre || raw.draft === true)) return null;
     const checksums = opts.checksums instanceof Map ? opts.checksums : new Map();
     const byName = new Map();
     for (const asset of raw.assets) {
@@ -784,6 +799,7 @@ function normalizeReleaseManifest(raw, opts = {}) {
       schemaVersion: 1,
       version: parsed.raw,
       tag: raw.tag_name,
+      ...(isPre ? { prerelease: true } : {}),
       publishedAt: typeof raw.published_at === "string" ? raw.published_at : null,
       releaseUrl: typeof raw.html_url === "string" ? raw.html_url : DEFAULT_RELEASES_PAGE_URL,
       releaseNotes: extractReleaseNotesBody(raw.body || ""),
@@ -1631,6 +1647,8 @@ function createAppUpdater(deps = {}) {
   const allowLoopbackHttp = isLoopbackFeedUrl(customFeedUrl);
   const allowCustomFeedHost = Boolean(customFeedUrl);
   const githubRepo = String(env.AA_GITHUB_REPO || GITHUB_REPO).trim();
+  const updateChannel = String(deps.updateChannel || env.AA_UPDATE_CHANNEL || "stable").trim().toLowerCase();
+  const allowPrerelease = deps.allowPrerelease === true || updateChannel === "prerelease" || updateChannel === "beta";
 
   const readJsonSafe = (file, fallback) => {
     try {
@@ -1973,7 +1991,7 @@ function createAppUpdater(deps = {}) {
       mirrorPrefix,
     });
 
-    const normalizeOpts = { repo: githubRepo, allowLoopbackHttp, allowCustomFeedHost };
+    const normalizeOpts = { repo: githubRepo, allowLoopbackHttp, allowCustomFeedHost, allowPrerelease };
     let lastErr = null;
     let signatureErr = null;
     let fallbackUnsignedMirror = null;
@@ -2156,7 +2174,7 @@ function createAppUpdater(deps = {}) {
       state.inAppUnavailableReason = capability.reason;
     }
 
-    if (!isNewerVersion(manifest.version, currentVersion)) {
+    if (!isNewerVersion(manifest.version, currentVersion, { allowPrerelease })) {
       failedInstallVersion = null;
       state.phase = "up-to-date";
       state.error = null;
@@ -2328,13 +2346,13 @@ function createAppUpdater(deps = {}) {
     const userAbort = opts.userAbort || new AbortController();
     const isStaleRun = () => userAbort.signal.aborted || activeDownloadRunId !== runId;
 
-    if (!state.latestVersion || !isNewerVersion(state.latestVersion, currentVersion)) {
+    if (!state.latestVersion || !isNewerVersion(state.latestVersion, currentVersion, { allowPrerelease })) {
       await check({ silent: false, mirrorPrefix: opts.mirrorPrefix });
     }
     if (isStaleRun()) {
       return getPublicState();
     }
-    if (!state.latestVersion || !isNewerVersion(state.latestVersion, currentVersion)) {
+    if (!state.latestVersion || !isNewerVersion(state.latestVersion, currentVersion, { allowPrerelease })) {
       return getPublicState();
     }
     if (!state.canInstallInApp || !state.downloadUrl || !state.downloadSha256) {
@@ -3315,6 +3333,7 @@ module.exports = {
   REMINDER_BACKOFF_MS,
   parseSemver,
   compareSemver,
+  isPrereleaseVersion,
   isNewerVersion,
   isSafeDownloadUrl,
   parseSha256Sums,

@@ -21,10 +21,10 @@ import { newId } from '../util/ids.ts'
 import { KeyedQueue } from '../util/sync.ts'
 import { applyPatch, appendTodoLine, renderDiff } from './patch.ts'
 import { decide, findSimilarDocs, similarTodoLines, similarity, type SimilarDocHit } from './dedupe.ts'
-import { pickTodoDoc, zoneOf, type DocStructure } from './structure.ts'
+import { pickTodoDoc, zoneOf, type DocStructure } from '../docs/structure.ts'
 import type { EventRow } from './windows.ts'
 import { forbiddenTarget } from './policy.ts'
-import { inboxBus } from './inbox-bus.ts'
+import { inboxBus } from '../kernel/event-bus.ts'
 
 export interface CandidateRow {
   id: string; source_id: string; window_id: string | null; kind: CandidateKind; title: string; payload: Record<string, unknown>

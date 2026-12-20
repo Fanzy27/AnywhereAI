@@ -5,7 +5,7 @@
 //                                toggleMaximize, setTitleBarOverlay, notify, setBadge, onCapture, onNavigate, openExternal }
 //   Capacitor injects          window.Capacitor + plugins (LocalNotifications, Badge via app plugin) — loaded lazily by name.
 
-import { shouldSilenceInQuietHours, type QuietCategory, type QuietHoursConfig } from '../pages/settings/quietHours'
+import { shouldSilenceInQuietHours, type QuietCategory, type QuietHoursConfig } from '../kernel/quietHours'
 
 type Kind = 'electron' | 'capacitor' | 'web'
 export interface TitleBarInfo {

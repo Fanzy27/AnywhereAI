@@ -55,12 +55,57 @@ export interface AutonomySummary {
   devices: AutonomyDevice[]
 }
 
+export interface PermissionsMatrix {
+  defaultTier: PermissionTier
+  devices: AutonomyDevice[]
+}
+
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined)
 const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
 const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : [])
 const tierOf = (v: unknown, fallback: PermissionTier = 'none'): PermissionTier =>
   v === 'none' || v === 'read' || v === 'act' ? v : fallback
+
+function parseMatrixDevices(rawDevices: unknown): AutonomyDevice[] {
+  const devices: AutonomyDevice[] = []
+  for (const d of arr(rawDevices)) {
+    if (!isObj(d)) continue
+    const deviceId = str(d.deviceId)
+    if (!deviceId) continue
+    const chiefTier = tierOf(d.chiefTier, 'read')
+    const agents: AutonomyDeviceAgent[] = []
+    for (const ag of arr(d.agents)) {
+      if (!isObj(ag)) continue
+      const agentId = str(ag.agentId)
+      if (!agentId) continue
+      agents.push({
+        agentId,
+        name: str(ag.name) ?? agentId,
+        kind: str(ag.kind) ?? 'cli',
+        tier: tierOf(ag.tier, chiefTier),
+        inherited: ag.inherited !== false,
+      })
+    }
+    devices.push({
+      deviceId,
+      name: str(d.name) ?? deviceId,
+      platform: str(d.platform) ?? 'linux',
+      online: d.online === true,
+      chiefTier,
+      agents,
+    })
+  }
+  return devices
+}
+
+export function parsePermissionsMatrix(raw: unknown): PermissionsMatrix {
+  const o = isObj(raw) ? raw : {}
+  return {
+    defaultTier: tierOf(o.defaultTier, 'read'),
+    devices: parseMatrixDevices(o.devices),
+  }
+}
 
 export function parseAutonomySummary(raw: unknown): AutonomySummary {
   const o = isObj(raw) ? raw : {}
@@ -88,34 +133,7 @@ export function parseAutonomySummary(raw: unknown): AutonomySummary {
     })
   }
 
-  const devices: AutonomyDevice[] = []
-  for (const d of arr(o.devices)) {
-    if (!isObj(d)) continue
-    const deviceId = str(d.deviceId)
-    if (!deviceId) continue
-    const chiefTier = tierOf(d.chiefTier, 'read')
-    const agents: AutonomyDeviceAgent[] = []
-    for (const ag of arr(d.agents)) {
-      if (!isObj(ag)) continue
-      const agentId = str(ag.agentId)
-      if (!agentId) continue
-      agents.push({
-        agentId,
-        name: str(ag.name) ?? agentId,
-        kind: str(ag.kind) ?? 'cli',
-        tier: tierOf(ag.tier, chiefTier),
-        inherited: ag.inherited !== false,
-      })
-    }
-    devices.push({
-      deviceId,
-      name: str(d.name) ?? deviceId,
-      platform: str(d.platform) ?? 'linux',
-      online: d.online === true,
-      chiefTier,
-      agents,
-    })
-  }
+  const devices = parseMatrixDevices(o.devices)
 
   return {
     windowDays: num(o.windowDays) ?? 7,
@@ -131,6 +149,11 @@ export function parseAutonomySummary(raw: unknown): AutonomySummary {
     sources,
     devices,
   }
+}
+
+export async function fetchPermissionsMatrix(client: Pick<HubClient, 'get'> = hubClient): Promise<PermissionsMatrix> {
+  const raw = await client.get<unknown>('/api/v1/permissions/matrix')
+  return parsePermissionsMatrix(raw)
 }
 
 export async function fetchAutonomySummary(days = 7, client: Pick<HubClient, 'get'> = hubClient): Promise<AutonomySummary> {

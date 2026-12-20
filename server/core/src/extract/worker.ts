@@ -11,7 +11,8 @@ import {
   type BotExecutorEngine,
   type BotExecutorKind,
 } from '@anywhereai/protocol'
-import { botMemoryPath, extractBotMemoryText } from '@anywhereai/docs'
+import { botMemoryPath } from '@anywhereai/protocol'
+import { extractBotMemoryText } from '@anywhereai/docs'
 import type { Config } from '../config.ts'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
@@ -19,15 +20,15 @@ import type { Hub } from '../hub/hub.ts'
 import type { Tokenizer } from '../docs/tokenize.ts'
 import type { DocEventSink } from '../docs/types.ts'
 import { TaskService } from '../chief/tasks.ts'
-import { LlmClient, LlmError } from './llm.ts'
+import { LlmClient, LlmError } from '../kernel/llm.ts'
 import { buildExtractMessages, buildScreenMessages, buildAssessMessages, candidatesOf, assessmentsOf, type WindowPacket } from './prompts.ts'
 import { buildWindows, claimWindow, completeWindow, windowEvents, requeueStaleWindows, type WindowRow } from './windows.ts'
 import { previousWindowBrief, openWindowSession, archiveWindowSession, sweepWindowSessions, type WorkerSessionDeps, type PreviousWindowBrief } from './worker-session.ts'
-import { loadStructure, structureText, vaultOverviewText, pickTodoDoc, zoneOf } from './structure.ts'
+import { loadStructure, structureText, vaultOverviewText, pickTodoDoc, zoneOf } from '../docs/structure.ts'
 import { findSimilarDocs } from './dedupe.ts'
 import { insertCandidates, applyCandidate, markCandidate, type CandidateRow } from './candidates.ts'
 import { loadPolicy, resolveLevel, autoAppliedToday } from './policy.ts'
-import { buildInventory, createProposal, dispatchProposal, decideProposal, decideAcceptance, sweepAcceptances, type DecideProposalDeps } from '../proposals/service.ts'
+import { buildInventory, createProposal, decideProposal, decideAcceptance } from '../proposals/service.ts'
 import { newId } from '../util/ids.ts'
 import type { ChiefEvents } from '../chief/events.ts'
 import { buildMonitorSessionContext } from '../chief/board.ts'
@@ -289,8 +290,6 @@ export class ExtractionWorker {
             if (!(await this.handToBot(win))) out.errors++
           }
         }
-        await this.dispatchPending()
-        await sweepAcceptances({ db: this.d.db, hub: this.d.hub, tasks: this.d.tasks, ...(this.d.log ? { log: this.d.log } : {}), ...(this.d.events !== undefined ? { events: this.d.events } : {}) }, this.now())
         return out
       }
       for (let i = 0; i < (o.maxWindows ?? 3); i++) {
@@ -308,8 +307,6 @@ export class ExtractionWorker {
         }
       }
       if (this.d.cfg.AA_MONITOR_ASSESS === 'worker') out.proposals += await this.assessPending()
-      await this.dispatchPending()
-      await sweepAcceptances({ db: this.d.db, hub: this.d.hub, tasks: this.d.tasks, ...(this.d.log ? { log: this.d.log } : {}), ...(this.d.events !== undefined ? { events: this.d.events } : {}) }, this.now())
       return out
     } finally {
       this.running = false
@@ -885,18 +882,6 @@ export class ExtractionWorker {
     const structure = rows.length > 0 ? await loadStructure(this.d.db, {}) : undefined
     for (const row of rows) if (await this.assessOne(row, structure)) n++
     return n
-  }
-
-  /** Approved proposals whose dispatch failed earlier (device offline, session gone) are retried here. */
-  private async dispatchPending(): Promise<void> {
-    const rows = (await this.d.db.query<{ id: string }>(
-      `SELECT id FROM proposals WHERE status='approved' AND task_id IS NULL AND updated_at <= $1 ORDER BY updated_at LIMIT 5`,
-      [this.now() - 60_000])).rows
-    for (const r of rows) {
-      const deps: DecideProposalDeps = { db: this.d.db, hub: this.d.hub, tasks: this.d.tasks, ...(this.d.log ? { log: this.d.log } : {}), ...(this.d.events !== undefined ? { events: this.d.events } : {}) }
-      const prop = (await this.d.db.query<import('../proposals/service.ts').ProposalRow>(`SELECT * FROM proposals WHERE id=$1`, [r.id])).rows[0]
-      if (prop !== undefined) await dispatchProposal(deps, prop, this.now())
-    }
   }
 }
 

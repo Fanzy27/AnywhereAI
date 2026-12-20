@@ -27,7 +27,7 @@ import type { Config } from '../config.ts'
 import type { Db } from '../db/pool.ts'
 import type { Hub } from '../hub/hub.ts'
 import { requireScope } from '../auth/service.ts'
-import type { SecretVault } from '../sources/secrets.ts'
+import type { SecretVault } from '../kernel/secrets.ts'
 import type { Log } from '../util/logger.ts'
 import {
   buildEffectiveAuthHeaders,
@@ -40,7 +40,7 @@ import {
   McpSsrfError,
   createSsrfGuardedStreamFetch,
   type AddressLookup,
-} from './ssrf.ts'
+} from '../util/ssrf.ts'
 import type { McpRegistryService } from './store.ts'
 import { MCP_RELAY_HMAC_PURPOSE, MCP_RELAY_TOKEN_PREFIX, type McpRelayTokenClaims } from './sync.ts'
 

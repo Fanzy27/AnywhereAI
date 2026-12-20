@@ -46,7 +46,8 @@ import {
 import { registerChiefRoutes } from '../chief/routes.ts'
 import { registerSourceRoutes } from '../sources/routes.ts'
 import { registerExtractRoutes } from '../extract/routes.ts'
-import { inboxBus } from '../extract/inbox-bus.ts'
+import { inboxBus } from '../kernel/event-bus.ts'
+import { buildPermissionsMatrix } from '../kernel/permissions.ts'
 import { cancelTicketSafe, decideAcceptance, previewCancelTicket, sweepStaleAcceptances } from '../proposals/service.ts'
 import { getCollabFlags, getCollabMetricsSummary } from '../chief/collab-flags.ts'
 import type { ExtractionWorker } from '../extract/worker.ts'
@@ -468,6 +469,12 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
       slowConsumers: hub.fanout.stats.slowConsumers, slowDeviceSockets: hub.metrics.slowDeviceSockets, streamSubscribers: hub.fanout.subscribers,
       deviceConnects: hub.metrics.connects,
     }
+  })
+
+  // ── Kernel Agent × Device permission matrix (decoupled from information-source routes) ──────────────────
+  app.get('/api/v1/permissions/matrix', async (req) => {
+    await clientAuth(req)
+    return buildPermissionsMatrix(hub.db, hub, cfg)
   })
 
   // ── CORS (personal edition: the desktop/mobile app's WebView origin differs from the hub URL; the API is

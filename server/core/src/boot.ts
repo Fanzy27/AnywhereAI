@@ -27,7 +27,7 @@ import { ProactiveScheduler } from './chief/proactive.ts'
 import { WatchersService, type SafeFetchImpl } from './chief/watchers.ts'
 import { Notifications } from './notifications/service.ts'
 import { SourceConnectorManager } from './sources/manager.ts'
-import { SecretVault } from './sources/secrets.ts'
+import { SecretVault } from './kernel/secrets.ts'
 import { PeriodicReportRunner } from './reports/runner.ts'
 import { PushService } from './push/service.ts'
 import { AttachmentStore } from './attachments/store.ts'
@@ -45,8 +45,14 @@ import { BotInjectionService } from './bots/injection.ts'
 import { ExternalBotService } from './bots/external.ts'
 import { BuiltinBotRulesService } from './bots/builtin-rules.ts'
 import { HubSpeechService } from './speech/service.ts'
+import { dispatchPendingProposals, registerProposalsOutboxConsumer, sweepAcceptances } from './proposals/service.ts'
+import type { WorkLinkService } from './kernel/work-links.ts'
+import type { KernelOutboxService } from './kernel/outbox.ts'
+import type { BotHandoffService } from './kernel/bot-handoffs.ts'
+import type { BotKvMemoryService } from './kernel/bot-kv-memory.ts'
+import type { ProjectBotBindingService } from './kernel/project-bot-bindings.ts'
 
-export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; watchers: WatchersService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; botOrg: BotOrgService; botRegistry: BotRegistryService; botInjection: BotInjectionService; externalBots: ExternalBotService; builtinBotRules: BuiltinBotRulesService; speech: HubSpeechService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; memoryDistiller?: NightlyMemoryDistiller; docEmbedder?: DocEmbedder; stop(): Promise<void> }
+export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; workLinks: WorkLinkService; outbox: KernelOutboxService; botHandoffs: BotHandoffService; botKvMemory: BotKvMemoryService; projectBotBindings: ProjectBotBindingService; chief: ChiefService; watchers: WatchersService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; botOrg: BotOrgService; botRegistry: BotRegistryService; botInjection: BotInjectionService; externalBots: ExternalBotService; builtinBotRules: BuiltinBotRulesService; speech: HubSpeechService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; memoryDistiller?: NightlyMemoryDistiller; docEmbedder?: DocEmbedder; stop(): Promise<void> }
 
 /** Print the one-time setup token. Goes to the server log exactly once; nothing else ever logs it. */
 export function printSetupToken(log: Log, raw: string): void {
@@ -68,6 +74,10 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   const fanout = new Fanout({ coalesceMs: cfg.AA_COALESCE_MS, maxBacklog: cfg.AA_STREAM_MAX_BACKLOG, maxBuffered: 5_000 }, sseReplay)
   const hub = new Hub({ db, log, cfg, auth, store, fanout, serverVersion: PROTOCOL_VERSION })
   hub.sseReplay = sseReplay
+  const offProposalsOutbox = registerProposalsOutboxConsumer(hub.outbox, db)
+  await hub.outbox.drainMatchingConsumers().catch((err: unknown) => {
+    log.warn({ err: err instanceof Error ? err.message : String(err) }, 'startup kernel outbox drain failed')
+  })
   const attachments = new AttachmentStore({ db, cfg, now: opts.chiefNow })
   hub.attachments = attachments
   const docAssets = new DocAssetStore({ db, dataDir: cfg.AA_DATA_DIR, log, now: opts.docNow })
@@ -81,7 +91,16 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   await hub.reconcileStaleSessions({ startupOnlyOffline: true }).catch((err: unknown) => {
     log.warn({ err: err instanceof Error ? err.message : String(err) }, 'startup stale session reconciliation failed')
   })
-  const maint = new Maintenance({ db, log, store, auth, tickets: hub.tickets, downloadTickets: hub.downloadTickets, reconcileSessions: () => hub.reconcileStaleSessions() }, {
+  const maint = new Maintenance({
+    db,
+    log,
+    store,
+    auth,
+    tickets: hub.tickets,
+    downloadTickets: hub.downloadTickets,
+    reconcileSessions: () => hub.reconcileStaleSessions(),
+    pruneOutbox: async (now) => (await hub.outbox.prune({ now })).deleted,
+  }, {
     sources: true, dataDir: cfg.AA_DATA_DIR, intervalMs: cfg.AA_MAINT_INTERVAL_MS, ticketSweepMs: cfg.AA_TICKET_SWEEP_MS, rawRetentionDays: cfg.AA_RAW_RETENTION_DAYS,
     idempotencyTtlHours: cfg.AA_IDEMPOTENCY_TTL_HOURS, pairingRetentionHours: cfg.AA_PAIRING_RETENTION_HOURS, ledgerTtlDays: cfg.AA_LEDGER_TTL_DAYS,
     sseReplay: { retentionHours: cfg.AA_SSE_REPLAY_RETENTION_HOURS, maxRows: cfg.AA_SSE_REPLAY_MAX_ROWS },
@@ -135,7 +154,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
     ...(opts.allowLoopbackWatchers === true ? { allowLoopbackForTest: true } : {}),
   })
   hub.watchers = watchers
-  const proactive=new ProactiveScheduler({db,log,wakes:hub.wakes!, ...(hub.reminders?{reminders:hub.reminders}:{}), ...(hub.dailyDigest?{daily:hub.dailyDigest}:{}), ...(hub.proactivity?{policy:hub.proactivity}:{}), ...(hub.rules?{rules:hub.rules}:{}), watchers, reports, memoryDistiller, push, ...(hub.notifications?{notifications:hub.notifications}:{}), enqueueManagedDailyDigest: () => chief.wakeDispatcher.enqueueDueDailyDigestIfManaged(), drainExpiredHumanLeases: (now) => hub.drainExpiredHumanLeaseWaitQueues(now), ...(opts.chiefNow?{now:opts.chiefNow}:{})})
+  const proactive=new ProactiveScheduler({db,log,wakes:hub.wakes!, ...(hub.reminders?{reminders:hub.reminders}:{}), ...(hub.dailyDigest?{daily:hub.dailyDigest}:{}), ...(hub.proactivity?{policy:hub.proactivity}:{}), ...(hub.rules?{rules:hub.rules}:{}), watchers, reports, memoryDistiller, push, ...(hub.notifications?{notifications:hub.notifications}:{}), enqueueManagedDailyDigest: () => chief.wakeDispatcher.enqueueDueDailyDigestIfManaged(), drainExpiredHumanLeases: (now) => hub.drainExpiredHumanLeaseWaitQueues(now), drainOutbox: () => hub.outbox.drainMatchingConsumers(), sweepProposals: async (now) => { await dispatchPendingProposals({ db, hub, tasks: chief.tasks, log, events: chief.events }, now); await sweepAcceptances({ db, hub, tasks: chief.tasks, log, events: chief.events }, now) }, ...(opts.chiefNow?{now:opts.chiefNow}:{})})
   hub.proactive=proactive
   const monitor = new ExtractionWorker({ db, log, cfg, hub, tasks: chief.tasks, tokenize, emit: timelineSink(store), llm: llmFromConfig(cfg), events: chief.events, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
   const sources = new SourceConnectorManager({ hub, log })
@@ -273,10 +292,11 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
     }
   }
   return {
-    db, auth, store, hub, chief, watchers, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, botOrg, botRegistry, botInjection, externalBots, builtinBotRules, speech, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, memoryDistiller, docEmbedder,
+    db, auth, store, hub, workLinks: hub.workLinks, outbox: hub.outbox, botHandoffs: hub.botHandoffs, botKvMemory: hub.botKvMemory, projectBotBindings: hub.projectBotBindings, chief, watchers, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, botOrg, botRegistry, botInjection, externalBots, builtinBotRules, speech, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, memoryDistiller, docEmbedder,
     async stop() {
       if (stopped) return
       stopped = true
+      offProposalsOutbox()
       speech.stop()
       offMcpOnline()
       botOrg.stop()

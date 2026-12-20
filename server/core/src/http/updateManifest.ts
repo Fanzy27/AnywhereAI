@@ -27,6 +27,12 @@ const MAX_REDIRECT_HOPS = 5
 const MAX_MANIFEST_BYTES = 2 * 1024 * 1024 // 2 MB
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
 
+export function isPrereleaseVersion(raw: string | null | undefined): boolean {
+  const s = String(raw ?? '').trim().replace(/^v/i, '')
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(s)
+  return Boolean(m && m[4] && m[4].length > 0)
+}
+
 export interface UpdateManifestProxyOptions {
   env?: NodeJS.ProcessEnv
   fetchImpl?: typeof fetch
@@ -34,6 +40,8 @@ export interface UpdateManifestProxyOptions {
   minRefreshCooldownMs?: number
   fetchTimeoutMs?: number
   nowFn?: () => number
+  /** Explicitly opt in to prerelease manifests (default: false — stable channel rejects all `-` prerelease versions). */
+  allowPrerelease?: boolean
 }
 
 function isLoopbackHost(hostname: string): boolean {
@@ -254,7 +262,7 @@ function sanitizeServerBlock(
 
 function validateSignedManifestInPlace(
   obj: Record<string, unknown>,
-  opts: { allowLoopbackHttp: boolean; repo: string; allowCustomFeedHost: boolean },
+  opts: { allowLoopbackHttp: boolean; repo: string; allowCustomFeedHost: boolean; allowPrerelease?: boolean },
 ): Record<string, unknown> | null {
   if (obj['releaseUrl'] !== undefined && (typeof obj['releaseUrl'] !== 'string' || !isSafeManifestUrl(obj['releaseUrl'], opts.allowLoopbackHttp))) {
     return null
@@ -276,6 +284,9 @@ function validateSignedManifestInPlace(
   if (obj['webBundle'] !== undefined && obj['webBundle'] !== null) {
     if (typeof obj['webBundle'] !== 'object' || Array.isArray(obj['webBundle'])) return null
     const wb = obj['webBundle'] as Record<string, unknown>
+    if (opts.allowPrerelease !== true && (wb['prerelease'] === true || (typeof wb['webVersion'] === 'string' && isPrereleaseVersion(wb['webVersion'])))) {
+      return null
+    }
     if (typeof wb['url'] === 'string' && !isAllowedReleaseAssetUrl(wb['url'], opts.repo, opts.allowLoopbackHttp, opts.allowCustomFeedHost)) {
       return null
     }
@@ -298,13 +309,19 @@ function validateSignedManifestInPlace(
 
 function sanitizeValidatedManifest(
   raw: unknown,
-  opts: { allowLoopbackHttp: boolean; repo: string; allowCustomFeedHost: boolean; preserveSigned?: boolean },
+  opts: { allowLoopbackHttp: boolean; repo: string; allowCustomFeedHost: boolean; preserveSigned?: boolean; allowPrerelease?: boolean },
 ): Record<string, unknown> | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const obj = raw as Record<string, unknown>
   if (obj['schemaVersion'] !== 1) return null
   const version = typeof obj['version'] === 'string' ? obj['version'].trim().replace(/^v/i, '') : ''
   if (!SEMVER_RE.test(version)) return null
+  if (
+    opts.allowPrerelease !== true &&
+    (obj['prerelease'] === true || isPrereleaseVersion(version) || (typeof obj['tag'] === 'string' && isPrereleaseVersion(obj['tag'])))
+  ) {
+    return null
+  }
   const platforms = obj['platforms']
   if (!platforms || typeof platforms !== 'object' || Array.isArray(platforms)) return null
 
@@ -340,7 +357,8 @@ function sanitizeValidatedManifest(
   let cleanWebBundle: Record<string, unknown> | undefined
   if (obj['webBundle'] && typeof obj['webBundle'] === 'object' && !Array.isArray(obj['webBundle'])) {
     const wb = obj['webBundle'] as Record<string, unknown>
-    if (typeof wb['url'] === 'string' && isAllowedReleaseAssetUrl(wb['url'], opts.repo, opts.allowLoopbackHttp, opts.allowCustomFeedHost)) {
+    const wbPrereleaseBlocked = opts.allowPrerelease !== true && (wb['prerelease'] === true || (typeof wb['webVersion'] === 'string' && isPrereleaseVersion(wb['webVersion'])))
+    if (!wbPrereleaseBlocked && typeof wb['url'] === 'string' && isAllowedReleaseAssetUrl(wb['url'], opts.repo, opts.allowLoopbackHttp, opts.allowCustomFeedHost)) {
       cleanWebBundle = wb
     }
   }
@@ -361,6 +379,7 @@ function normalizeGitHubReleasePayload(
   checksums: Map<string, string>,
   repo: string,
   env: NodeJS.ProcessEnv,
+  allowPrerelease = false,
 ): Record<string, unknown> | null {
   const tagName = typeof raw['tag_name'] === 'string' ? raw['tag_name'].trim() : ''
   const assets = Array.isArray(raw['assets']) ? raw['assets'] as Array<Record<string, unknown>> : null
@@ -368,6 +387,9 @@ function normalizeGitHubReleasePayload(
   const version = tagName.replace(/^v/i, '')
   const verParts = /^(\d+)\.(\d+)\.(\d+)/.exec(version)
   if (!SEMVER_RE.test(version) || !verParts) return null
+  if (!allowPrerelease && (raw['prerelease'] === true || raw['draft'] === true || isPrereleaseVersion(version))) {
+    return null
+  }
 
   const byName = new Map<string, { filename: string; url: string; size: number; sha256: string | null }>()
   for (const a of assets) {
@@ -431,10 +453,12 @@ function normalizeGitHubReleasePayload(
       }
     : undefined
 
+  const isPre = raw['prerelease'] === true || isPrereleaseVersion(version)
   return {
     schemaVersion: 1,
     version,
     tag: tagName,
+    ...(isPre ? { prerelease: true } : {}),
     publishedAt: typeof raw['published_at'] === 'string' ? raw['published_at'] : null,
     repo,
     releaseUrl,
@@ -477,6 +501,8 @@ export function createUpdateManifestProxy(opts: UpdateManifestProxyOptions = {})
   const minRefreshCooldownMs = opts.minRefreshCooldownMs ?? DEFAULT_MIN_REFRESH_COOLDOWN_MS
   const fetchTimeoutMs = opts.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS
   const nowFn = opts.nowFn ?? (() => Date.now())
+  const updateChannel = String(env['AA_UPDATE_CHANNEL'] || 'stable').trim().toLowerCase()
+  const allowPrerelease = opts.allowPrerelease === true || updateChannel === 'prerelease' || updateChannel === 'beta'
 
   let cachedManifest: Record<string, unknown> | null = null
   let cachedTrust: ManifestTrust = 'mirror-unsigned'
@@ -570,6 +596,7 @@ export function createUpdateManifestProxy(opts: UpdateManifestProxyOptions = {})
           repo,
           allowCustomFeedHost,
           preserveSigned: sigCheck.valid,
+          allowPrerelease,
         })
         if (validated) {
           const trust: ManifestTrust = sigCheck.valid
@@ -610,7 +637,7 @@ export function createUpdateManifestProxy(opts: UpdateManifestProxyOptions = {})
               } catch { /* best-effort */ }
             }
           }
-          const normalized = normalizeGitHubReleasePayload(rec, checksums, repo, env)
+          const normalized = normalizeGitHubReleasePayload(rec, checksums, repo, env, allowPrerelease)
           if (normalized) return { manifest: normalized, trust: 'direct-github' }
         }
       } catch (err) {

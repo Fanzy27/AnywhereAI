@@ -4,7 +4,7 @@
  *  flight) is recorded as `unknown` and is NEVER re-sent automatically (dev-standards §4.7) - the caller must verify and use a new clientMessageId.
  */
 import { randomUUID, createHash } from 'node:crypto'
-import { projectConfigDocPath } from '@anywhereai/docs'
+import { projectConfigDocPath } from '@anywhereai/protocol'
 import { ProtocolError, QUEUE_LIMIT, FEATURES, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, isBuiltinMonitorBotName, isBuiltinReporterBotName, ENGINE_PERMISSION_CATALOGS, isNativePermissionMode, nativeModeForTier, permissionCatalogFor, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, isUserQueueOrigin, type AgentDeliveryCapabilities, type AskMode, type BotExecutionMode, type BotExecutionStance, type BotPermissionMode, type BotRegistryRecord, type BotSwitchModeRequest, type BotSwitchModeResult, type DeliveryMode, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
 import { executeBotFallbackToDefault, executeBotModeSwitch, replayPendingRebindQueuesForDevice } from '../bots/switch.ts'
 import { loadActiveBuiltinBotPrompt } from '../bots/builtin-rules.ts'
@@ -12,10 +12,14 @@ import { expectedMemoryToolsForKind } from '../bots/memory-mcp.ts'
 import { resolveBotEffectiveTools } from '../bots/capabilities.ts'
 import { buildUnifiedRoleContract, resolveEffectiveExecutionStance, type ProjectContractMeta } from '../bots/contract.ts'
 import { MessageLedger } from '../chief/ledger.ts'
-import { markCardReworkingForDispatch } from '../proposals/service.ts'
+import { WorkLinkService } from '../kernel/work-links.ts'
+import { KernelOutboxService } from '../kernel/outbox.ts'
+import { BotHandoffService } from '../kernel/bot-handoffs.ts'
+import { BotKvMemoryService } from '../kernel/bot-kv-memory.ts'
+import { ProjectBotBindingService } from '../kernel/project-bot-bindings.ts'
 import type { DigestService } from '../digest/service.ts'
 import { truncateText } from '../digest/summarize.ts'
-import { scrubText } from '../digest/scrub.ts'
+import { scrubText } from '../util/scrub.ts'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { Config } from '../config.ts'
@@ -31,7 +35,7 @@ import {
   formatConsumedUserTurnReportsBlock,
   restoreConsumedUserTurnReports,
 } from '../chief/user-turn-report.ts'
-import { inboxBus } from '../extract/inbox-bus.ts'
+import { inboxBus } from '../kernel/event-bus.ts'
 import { DeviceLink, CLOSE } from './link.ts'
 import { DownloadTicketStore, TicketStore } from '../auth/tickets.ts'
 import { leases } from '../store/leases.ts'
@@ -583,6 +587,16 @@ export class Hub {
   mcpSync: import('../mcp/sync.ts').McpSyncService | undefined
   /** Project lifecycle, session attribution & board service. */
   projects: import('../projects/service.ts').ProjectsService | undefined
+  /** Kernel cross-entity work links (sessions/tasks/receipts <-> plugin entities & human-unlock stamps). */
+  readonly workLinks: WorkLinkService
+  /** Bounded durable Kernel Outbox (`kernel_events` + `plugin_event_cursors`). */
+  readonly outbox: KernelOutboxService
+  /** Kernel Bot executor-switch handoff storage (`bot_handoffs`). */
+  readonly botHandoffs: BotHandoffService
+  /** Kernel lightweight Bot KV memory fallback (`bot_kv_memory`). */
+  readonly botKvMemory: BotKvMemoryService
+  /** Kernel multi-plugin project Bot bindings (`project_bot_bindings`). */
+  readonly projectBotBindings: ProjectBotBindingService
 
   /** `hasOnlyImportEvents` results: checked through `through` (a committed last_seq) at store timeline `epoch`. */
   private readonly importOnlyCache = new Map<string, { engineRef: string; epoch: number; through: number; result: boolean }>()
@@ -593,6 +607,11 @@ export class Hub {
     this.externalCatchupBatchPerDevice = Math.max(1, Math.min(200, Math.trunc(d.externalCatchupBatchPerDevice ?? DEFAULT_EXTERNAL_CATCHUP_BATCH_PER_DEVICE)))
     this.externalSyncNoticeCooldownMs = Math.max(0, d.externalSyncNoticeCooldownMs ?? DEFAULT_EXTERNAL_SYNC_NOTICE_COOLDOWN_MS)
     this.agentPreferences = new AgentPreferencesStore(d.db)
+    this.workLinks = new WorkLinkService(d.db, () => this.nowMs())
+    this.outbox = new KernelOutboxService({ db: d.db, log: d.log, now: () => this.nowMs() })
+    this.botHandoffs = new BotHandoffService(d.db, () => this.nowMs())
+    this.botKvMemory = new BotKvMemoryService(d.db, () => this.nowMs())
+    this.projectBotBindings = new ProjectBotBindingService(d.db, () => this.nowMs())
     d.auth.onRevoked((deviceId, reason) => this.kick(deviceId, reason))
     // post-commit fan-out to client streams
     d.store.addListener({
@@ -6822,16 +6841,54 @@ export class Hub {
           [effectiveTaskId, now],
         ).catch(() => undefined)
       }
-      if (todoIds.length > 0) {
+      // Also collect any `daily.todo` entities associated with this session/task so direct human
+      // replies in a stopped session/task unlock its linked todos in `work_links` as well.
+      let effectiveTodoIds = [...todoIds]
+      if (opts.sessionId || effectiveTaskId) {
+        const unitLinks = await this.workLinks.findByWorkUnit({
+          sessionId: opts.sessionId ?? null,
+          taskId: effectiveTaskId,
+        }).catch(() => [])
+        const receiptTodos = (await this.db.query<{ todo_id: string }>(
+          `SELECT DISTINCT l.details->>'todo_id' AS todo_id
+             FROM agent_dispatch_receipts r
+             JOIN message_ledger l ON l.id = r.intent_id
+            WHERE ($1::text IS NOT NULL AND r.session_id = $1::text
+               OR  $2::text IS NOT NULL AND r.task_id = $2::text)
+              AND l.details->>'todo_id' IS NOT NULL
+              AND l.details->>'todo_id' <> ''`,
+          [opts.sessionId ?? null, effectiveTaskId],
+        ).catch(() => ({ rows: [] as Array<{ todo_id: string }> }))).rows
+        effectiveTodoIds = [...new Set([
+          ...effectiveTodoIds,
+          ...unitLinks.filter((w) => w.entityKind === 'daily.todo').map((w) => w.entityId),
+          ...receiptTodos.map((r) => r.todo_id),
+        ])]
+      }
+      if (effectiveTodoIds.length > 0) {
+        await this.workLinks.markHumanUnlocked({
+          entityKind: 'daily.todo',
+          entityIds: effectiveTodoIds,
+          sessionId: opts.sessionId ?? null,
+          taskId: effectiveTaskId,
+          unlockedAt: now,
+        }).catch(() => undefined)
+        const wlRows = await this.workLinks.findByEntity('daily.todo', effectiveTodoIds).catch(() => [])
         const linked = (await this.db.query<{ session_id: string | null; task_id: string | null }>(
           `SELECT DISTINCT r.session_id, r.task_id
              FROM agent_dispatch_receipts r
              JOIN message_ledger l ON l.id = r.intent_id
             WHERE l.details->>'todo_id' = ANY($1::text[])`,
-          [todoIds],
+          [effectiveTodoIds],
         )).rows
-        const linkedSids = [...new Set(linked.map((x) => x.session_id).filter((x): x is string => Boolean(x)))]
-        const linkedTids = [...new Set(linked.map((x) => x.task_id).filter((x): x is string => Boolean(x)))]
+        const linkedSids = [...new Set([
+          ...linked.map((x) => x.session_id),
+          ...wlRows.map((x) => x.sessionId),
+        ].filter((x): x is string => Boolean(x)))]
+        const linkedTids = [...new Set([
+          ...linked.map((x) => x.task_id),
+          ...wlRows.map((x) => x.taskId),
+        ].filter((x): x is string => Boolean(x)))]
         if (linkedSids.length > 0) {
           await this.db.query(`UPDATE sessions SET last_human_stopped_at = NULL WHERE id = ANY($1::text[]) AND last_human_stopped_at IS NOT NULL`, [linkedSids]).catch(() => undefined)
         }
@@ -6921,14 +6978,8 @@ export class Hub {
       )).rows[0]
       if (hit) {
         const stopTs = Number(hit.stopped_at)
-        const userCardReply = (await this.db.query<{ user_replied_at: number | null }>(
-          `SELECT MAX(user_replied_at) AS user_replied_at
-             FROM acceptances a,
-                  LATERAL jsonb_array_elements(COALESCE(a.linked_todos, '[]'::jsonb)) elem
-            WHERE elem->>'todoId' = $1 AND a.user_replied_at > $2`,
-          [hit.todo_id, stopTs],
-        )).rows[0]
-        if (!(userCardReply?.user_replied_at && Number(userCardReply.user_replied_at) > stopTs)) {
+        const unlockedAt = await this.workLinks.latestHumanUnlockAt('daily.todo', hit.todo_id)
+        if (!(unlockedAt !== null && unlockedAt > stopTs)) {
           await throwHumanStopped(stopTs, 'todo', hit.todo_id, hit.task_id)
         }
       }
@@ -7293,17 +7344,36 @@ export class Hub {
           await this.db.query(`UPDATE sessions SET task_id = $2 WHERE id = $1 AND task_id IS NULL`, [sessionId, effectiveTaskId]).catch(() => undefined)
         }
 
-        await markCardReworkingForDispatch(this.db, {
-          sessionId,
-          taskId: effectiveTaskId,
-          ...(todoId ? { todoIds: [todoId] } : {}),
-          now,
-        }).catch(() => undefined)
-
-        await this.db.query(
-          `UPDATE human_lease_wait_queue SET status = 'dispatched', updated_at = $2::bigint WHERE id = $1`,
-          [item.id, now],
-        )
+        await this.db.tx(async (tx) => {
+          if (todoId) {
+            await this.workLinks.upsert({
+              entityKind: 'daily.todo',
+              entityId: todoId,
+              sessionId,
+              taskId: effectiveTaskId,
+              dispatchReceiptId: receiptRequestId,
+              now,
+            }, tx)
+          }
+          await this.outbox.emit(
+            'dispatch.created',
+            {
+              sessionId,
+              taskId: effectiveTaskId,
+              ...(todoId ? { todoIds: [todoId] } : {}),
+              source: 'human_lease_wait_queue',
+              now,
+            },
+            { aggregateKind: 'session', aggregateId: sessionId, now, q: tx },
+          )
+          await tx.query(
+            `UPDATE human_lease_wait_queue SET status = 'dispatched', updated_at = $2::bigint WHERE id = $1`,
+            [item.id, now],
+          )
+        })
+        await this.outbox.drainMatchingConsumers('dispatch.created').catch((err: unknown) => {
+          this.log.warn({ waitId: item.id, sessionId, err: err instanceof Error ? err.message : String(err) }, 'post-commit dispatch.created outbox drain failed; will retry on sweep')
+        })
         dispatched++
       } catch (err) {
         this.log.warn({ waitId: item.id, sessionId, err: err instanceof Error ? err.message : String(err) }, 'failed to drain waiting_human_lease task')

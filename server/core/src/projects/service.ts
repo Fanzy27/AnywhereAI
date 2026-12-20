@@ -19,13 +19,8 @@ import {
   type ProjectView,
   type SessionMeta,
 } from '@anywhereai/protocol'
-import {
-  parseProjectConfigDoc,
-  projectConfigDocPath,
-  projectDirOf,
-  renderProjectConfigDoc,
-  renderProjectTemplateDoc,
-} from '@anywhereai/docs'
+import { projectConfigDocPath, projectDirOf } from '@anywhereai/protocol'
+import { parseProjectConfigDoc, renderProjectConfigDoc, renderProjectTemplateDoc } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { Config } from '../config.ts'

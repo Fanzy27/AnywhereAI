@@ -30,7 +30,7 @@ import {
 import { openLiveSession } from '../features/live/useLive'
 import { findLatestAgentSession } from '../features/chat/botUi'
 import { ensureSnapshot, storeView, subscribeSession } from '../features/live/sessionStore'
-import { getPrefs, setPrefs, usePrefs } from '../pages/settings/prefs'
+import { getPrefs, setPrefs, usePrefs } from '../kernel/prefs'
 import type { InputAttachment } from '../../../packages/protocol/src/deliver.ts'
 
 function base64ToFile(att: PetUploadAttachment): File {

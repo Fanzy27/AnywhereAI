@@ -1,7 +1,7 @@
 /** Server-owned proactivity & quiet-hours policy (P0-2/P0-3): configurable quiet window, category scope, post-quiet action, daily caps, per-kind toggles/lead times. */
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
-import { localParts, localDayStart, nextDate, cachedDateTimeFormat } from '../digest/daily.ts'
+import { localParts, localDayStart, nextDate, cachedDateTimeFormat } from '../util/time.ts'
 
 export interface KindRule { enabled?: boolean; cooldownSec?: number; leadMin?: number }
 export interface BriefRule { enabled?: boolean; time?: string; weekday?: number; dayOfMonth?: 'last' | number }

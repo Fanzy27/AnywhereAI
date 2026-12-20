@@ -10,8 +10,8 @@
  */
 import type { DocNode } from '../../data/types'
 import { classifyDocDisplayTier, isProjectLogDoc } from '../../pages/docs/docsLayering'
-import { isHtmlDocPath } from '../../pages/docs/docMedia'
-import { parseFrontmatter, validate } from '../../pages/docs/validate'
+import { isHtmlDocPath } from '../../kernel/docMedia'
+import { parseFrontmatter, validate } from '../../kernel/docPrimitives'
 
 export const CLEANUP_MAX_BATCH = 200
 

@@ -6,9 +6,9 @@
  */
 import { createHash } from 'node:crypto'
 import { MEMORY_PATH, extractCuratedMemoryText, extractHtmlHeadings, extractHtmlTitle, isHtmlDocPath, isTemplatePlaceholderText, isTodoDetailDoc, stripHtmlToText } from '@anywhereai/docs'
-import type { DocQ } from '../docs/types.ts'
-import { fmValue } from '../docs/module.ts'
-import { AGENT_VISIBLE_DOC_SQL, searchDocs, type SearchHit, type SearchResult } from '../docs/query.ts'
+import type { DocQ } from './types.ts'
+import { fmValue } from './module.ts'
+import { AGENT_VISIBLE_DOC_SQL, searchDocs, type SearchHit, type SearchResult } from './query.ts'
 
 export const TODO_SECTIONS = ['## 待办', '## Open tasks', '## Tasks'] as const
 const CORE_DIRS = ['inbox', 'journal', 'calendar', 'projects', 'people', 'system'] as const

@@ -10,7 +10,7 @@
  *   guidance for in-scope work while keeping platform control plane & persisted timers strictly on MCP.
  * - `readonly_mcp` (`monitor`) & `vault_mcp_only` (`reporter`): strict MCP-only headless worker contracts.
  */
-import { CHIEF_BOT_NAME } from '@anywhereai/docs'
+import { CHIEF_BOT_NAME } from '@anywhereai/protocol'
 import {
   defaultExecutionStanceForKind,
   type BotExecutionStance,

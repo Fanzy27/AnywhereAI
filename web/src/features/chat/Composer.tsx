@@ -76,7 +76,7 @@ import { ModeIcon, ModePicker } from './ModePicker'
 import { ComposerPlusMenu, type BotPlusMenuConfig } from './ComposerPlusMenu'
 import { modeToneOf, resolveComposerModeState, resolveModeDesc, resolveModeLabel, type ModeTone } from './modeControl'
 import { shouldEnterInsertNewline, shouldSubmitOnEnterKey } from './composerKeys'
-import { usePrefs } from '../../pages/settings/prefs'
+import { usePrefs } from '../../kernel/prefs'
 import { VoiceBar } from './VoiceBar'
 import {
   insertVoiceTranscript,

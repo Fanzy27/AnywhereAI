@@ -13,7 +13,7 @@ import { ProtocolError } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import { newId } from '../util/ids.ts'
-import { localParts, localDayStart, nextDate } from '../digest/daily.ts'
+import { localParts, localDayStart, nextDate } from '../util/time.ts'
 
 export const TRIGGER_KINDS = ['schedule', 'doc_change', 'event'] as const
 export type TriggerKind = (typeof TRIGGER_KINDS)[number]

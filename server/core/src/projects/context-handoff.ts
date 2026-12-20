@@ -17,7 +17,7 @@
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { nativeQuestionReply } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
-import { scrubText } from '../digest/scrub.ts'
+import { scrubText } from '../util/scrub.ts'
 import { truncateText } from '../digest/summarize.ts'
 
 export const MAX_CONTEXT_TRANSFER_TOKENS = 2_000

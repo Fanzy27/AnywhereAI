@@ -12,30 +12,8 @@
  * All documents live in the normal Vault (`bots/` is outside `CORE_ROOTS`), so humans and bots can edit
  * them directly with native file tools (`read` / `write` / `edit` / `apply_patch`), validated on write.
  */
-import {
-  BOTS_DIR,
-  BOT_GUIDE_PATH,
-  BOT_ORG_PATH,
-  CHIEF_BOT_ID,
-  CHIEF_BOT_NAME,
-  CHIEF_MEMORY_PATH,
-  botMemoryPath,
-  botProfilePath,
-  extractBotProfileSummary,
-  isOrgAncestor,
-  listDirectSubordinates,
-  parseBotOrgDoc,
-  reconcileBotOrgMembers,
-  renderBotMemoryDoc,
-  renderBotOrgDoc,
-  renderBotProfileDoc,
-  renderBotsGuideDoc,
-  resolveOrgSupervisor,
-  type BotOrgKind,
-  type BotOrgMember,
-  type Lang,
-  type LiveBotOrgInput,
-} from '@anywhereai/docs'
+import { BOTS_DIR, BOT_GUIDE_PATH, BOT_ORG_PATH, CHIEF_BOT_ID, CHIEF_BOT_NAME, CHIEF_MEMORY_PATH, botMemoryPath, botProfilePath, type BotOrgKind } from '@anywhereai/protocol'
+import { extractBotProfileSummary, isOrgAncestor, listDirectSubordinates, parseBotOrgDoc, reconcileBotOrgMembers, renderBotMemoryDoc, renderBotOrgDoc, renderBotProfileDoc, renderBotsGuideDoc, resolveOrgSupervisor, type BotOrgMember, type Lang, type LiveBotOrgInput } from '@anywhereai/docs'
 import { isBuiltinMonitorBotName, isBuiltinReporterBotName, type NodeHello } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Config } from '../config.ts'

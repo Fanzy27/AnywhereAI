@@ -24,7 +24,7 @@ import { resolveModeLabel } from '../chat/modeControl'
 import { executorEngineDisplayName } from '../../lib/api/botExecutors'
 import type { BotSettingsTab } from '../bots/BotSettingsModal'
 import { openDocQuickPreview } from '../docs/docQuickPreview'
-import { Markdown } from '../../pages/docs/markdown'
+import { Markdown } from '../../kernel/markdownBridge'
 
 export interface BotModelConfigContext {
   model?: string

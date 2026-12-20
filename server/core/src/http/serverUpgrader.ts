@@ -127,10 +127,15 @@ function compareSemver(aRaw: string | null | undefined, bRaw: string | null | un
   return 0
 }
 
-function isNewerVersion(candidate: string | null | undefined, current: string | null | undefined): boolean {
+function isNewerVersion(
+  candidate: string | null | undefined,
+  current: string | null | undefined,
+  allowPrerelease = false,
+): boolean {
   const c = parseSemver(candidate)
   const cur = parseSemver(current)
   if (!c || !cur) return false
+  if (!allowPrerelease && c.prerelease.length > 0) return false
   return compareSemver(c.raw, cur.raw) > 0
 }
 
@@ -195,6 +200,8 @@ export function createServerUpgrader(opts: ServerUpgraderOptions) {
   const socketTimeoutMs = opts.socketTimeoutMs ?? DEFAULT_SOCKET_TIMEOUT_MS
   const initialStageDelayMs = opts.initialStageDelayMs ?? DEFAULT_INITIAL_STAGE_DELAY_MS
   const stageIntervalMs = opts.stageIntervalMs ?? DEFAULT_STAGE_INTERVAL_MS
+  const updateChannel = String(env['AA_UPDATE_CHANNEL'] || 'stable').trim().toLowerCase()
+  const allowPrerelease = updateChannel === 'prerelease' || updateChannel === 'beta'
 
   let initialTimer: ReturnType<typeof setTimeout> | null = null
   let periodicTimer: ReturnType<typeof setInterval> | null = null
@@ -396,10 +403,16 @@ export function createServerUpgrader(opts: ServerUpgraderOptions) {
     }
     const manifest = fetched.manifest
     const version = typeof manifest['version'] === 'string' ? manifest['version'].trim() : ''
-    if (!parseSemver(version)) {
+    const parsedVer = parseSemver(version)
+    if (!parsedVer) {
       return { ok: false, code: 'E_UPDATE_CHECK_FAILED', message: 'Manifest missing valid semver version' }
     }
-    if (!isNewerVersion(version, opts.currentVersion)) {
+    const rawTag = typeof manifest['tag'] === 'string' ? manifest['tag'].trim() : ''
+    const parsedTag = rawTag ? parseSemver(rawTag) : null
+    if (!allowPrerelease && (manifest['prerelease'] === true || parsedVer.prerelease.length > 0 || (parsedTag && parsedTag.prerelease.length > 0))) {
+      return { ok: true, alreadyUpToDate: true, currentVersion: opts.currentVersion, latestVersion: opts.currentVersion }
+    }
+    if (!isNewerVersion(version, opts.currentVersion, allowPrerelease)) {
       return { ok: true, alreadyUpToDate: true, currentVersion: opts.currentVersion, latestVersion: version }
     }
     const serverBlock = manifest['server'] && typeof manifest['server'] === 'object'

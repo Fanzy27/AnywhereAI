@@ -17,7 +17,7 @@ import {
 import type { Hub } from '../hub/hub.ts'
 import type { Log } from '../util/logger.ts'
 import { SourcesService } from './service.ts'
-import { SecretVault } from './secrets.ts'
+import { SecretVault } from '../kernel/secrets.ts'
 import {
   OAuthAppConfigStore,
   OAUTH_SPECS,

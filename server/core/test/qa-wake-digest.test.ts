@@ -36,11 +36,8 @@ import { ProtocolError } from '@anywhereai/protocol'
 import { makeEnv, TestDevice, nodeHello, sleep, type Env } from './helpers.ts'
 import { PeriodicReportRunner, REPORTER_BOT_NAME } from '../src/reports/runner.ts'
 import { notifyForAckedWake } from '../src/chief/wake-dispatcher.ts'
-import {
-  isoWeekKey,
-  localDayStart,
-  loadCompressedSessionBriefing,
-} from '../src/digest/daily.ts'
+import { loadCompressedSessionBriefing } from '../src/digest/daily.ts'
+import { isoWeekKey, localDayStart } from '../src/util/time.ts'
 import {
   formatOutcomeLabel,
   summarizeUserTurnQuery,
@@ -50,7 +47,7 @@ import {
 import { createAcceptance } from '../src/proposals/service.ts'
 import { commit } from '../src/docs/commit.ts'
 import { getDoc } from '../src/docs/query.ts'
-import { inboxBus } from '../src/extract/inbox-bus.ts'
+import { inboxBus } from '../src/kernel/event-bus.ts'
 
 const qaDataDir = (tag: string): string =>
   join(process.env['AA_QA_DATA_DIR'] ?? join(tmpdir(), 'aa-qa-inbox'), `${tag}-${randomBytes(4).toString('hex')}`)

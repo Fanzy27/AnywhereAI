@@ -53,7 +53,7 @@ import { Rich } from '../orca-chat/OrcaRichText'
 import { PlainTextWithLinks } from '../chat/PlainTextWithLinks'
 import { docPathFromHref, workerSessionFromHref } from '../chat/wikilinks'
 import { openWorkerDrawer } from '../../lib/api/reports'
-import { isHtmlDocPath } from '../../pages/docs/docMedia'
+import { isHtmlDocPath } from '../../kernel/docMedia'
 import { orderAcceptanceRepliesForMobile, orderAttachmentsNewestFirst } from '../../pages/inbox/mobileInboxModel'
 import './extraction.css'
 

@@ -7,9 +7,10 @@ import {
   createSsrfGuardedStreamFetch,
   isLoopbackHost,
   isMetadataIp,
+  isPrivateOrMetadataIp,
   isPublicIp,
   isSecureMcpEndpoint,
-} from '../src/mcp/ssrf.ts'
+} from '../src/util/ssrf.ts'
 
 async function startHttpServer(
   handler: (req: IncomingMessage, res: ServerResponse) => void,
@@ -80,7 +81,11 @@ describe('MCP SSRF guard', () => {
     assert.equal(isLoopbackHost('sub.localhost'), true)
     assert.equal(isLoopbackHost('127.0.0.1'), true)
     assert.equal(isLoopbackHost('[::1]'), true)
+    assert.equal(isLoopbackHost('[::1%lo0]'), true)
     assert.equal(isLoopbackHost('example.com'), false)
+    assert.equal(isPrivateOrMetadataIp('[fe80::1%eth0]'), true)
+    assert.equal(isPrivateOrMetadataIp('[::1%lo0]'), true)
+    assert.equal(isPrivateOrMetadataIp('1.1.1.1'), false)
 
     assert.equal(isSecureMcpEndpoint(new URL('https://mcp.example.com/mcp')), true)
     assert.equal(isSecureMcpEndpoint(new URL('http://127.0.0.1:8787/mcp')), true)

@@ -35,11 +35,13 @@ const DEFAULT_SERVER_BUNDLE_URL =
 
 const DEFAULT_MIRROR_PREFIX = (process.env.AA_MIRROR_PREFIX || "").trim();
 
-// Optional pinned Ed25519 release public key (SPKI PEM) for verifying `update-manifest.json`
-// and `web-bundle-manifest.json` across untrusted download mirrors.
+// Optional pinned Ed25519 public keys (SPKI PEM) for verifying `update-manifest.json`
+// (`AA_RELEASE_PUBLIC_KEY`) and `web-bundle-manifest.json` (`AA_WEB_BUNDLE_PUBLIC_KEY`) independently
+// across untrusted download mirrors. Keep these two keys strictly isolated (OPUS-M-P0-3 / P2-7).
 // Generate a keypair with `node ops/build-update-manifest.mjs --keygen` and configure
-// `AA_RELEASE_SIGN_KEY` in GitHub Actions Secrets, then embed the SPKI public key below.
+// `AA_RELEASE_SIGN_KEY` / `AA_WEB_BUNDLE_SIGN_KEY` in GitHub Actions Secrets.
 const PINNED_RELEASE_PUBLIC_KEY_PEM = (process.env.AA_RELEASE_PUBLIC_KEY || "").trim();
+const PINNED_WEB_BUNDLE_PUBLIC_KEY_PEM = (process.env.AA_WEB_BUNDLE_PUBLIC_KEY || "").trim();
 
 const DEFAULT_MIRROR_FALLBACKS = (
   process.env.AA_MIRROR_FALLBACKS ||
@@ -109,6 +111,7 @@ module.exports = {
   DEFAULT_MIRROR_PREFIX,
   DEFAULT_MIRROR_FALLBACKS,
   PINNED_RELEASE_PUBLIC_KEY_PEM,
+  PINNED_WEB_BUNDLE_PUBLIC_KEY_PEM,
   normalizeMirrorPrefix,
   buildMirrorCandidateUrls,
 };

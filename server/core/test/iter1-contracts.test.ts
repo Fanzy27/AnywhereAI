@@ -6,7 +6,7 @@ import { makeEnv, TestDevice, ev, waitFor, type Env } from './helpers.ts'
 import { SourcesService } from '../src/sources/service.ts'
 import { buildWindows, claimWindow, windowEvents } from '../src/extract/windows.ts'
 import { insertCandidates, markCandidate } from '../src/extract/candidates.ts'
-import { loadStructure } from '../src/extract/structure.ts'
+import { loadStructure } from '../src/docs/structure.ts'
 
 let env: Env
 before(async () => { env = await makeEnv({ AA_MONITOR_ASSESS: 'anywhere' }) })

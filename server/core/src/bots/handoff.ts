@@ -11,7 +11,7 @@
  *  4. One-time post-rebind injection snapshot (`handoff_acked_at` tracked in Postgres so Core restarts
  *     never re-inject stale handoffs indefinitely).
  */
-import { botDirSegment } from '@anywhereai/docs'
+import { botDirSegment } from '@anywhereai/protocol'
 import type { BotRegistryRecord, BotSwitchHandoffMode, SessionEvent } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import { commit, type DocDeps } from '../docs/commit.ts'

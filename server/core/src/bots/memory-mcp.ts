@@ -13,7 +13,8 @@
  *             `journal_and_self` enforced, `E_AGENT_TODO_DONE` & `E_GUIDE_UNREAD` & `E_HTML_INJECTION` enforced).
  */
 import { z } from 'zod'
-import { CHIEF_BOT_ID, isGuidePath } from '@anywhereai/docs'
+import { CHIEF_BOT_ID } from '@anywhereai/protocol'
+import { isGuidePath } from '@anywhereai/docs'
 import {
   BOT_MEMORY_ALL_TOOLS,
   BOT_MEMORY_READ_TOOLS,
