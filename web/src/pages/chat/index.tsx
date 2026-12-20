@@ -20,7 +20,7 @@ import { AlertCircle, Archive, Bot, CalendarDays, Check, ChevronDown, ChevronRig
 import './chat.css'
 import type { PageProps } from '../../App'
 import type { Agent, ChatMsg, Device, DeviceState, ProjectView, Session } from '../../data/types'
-import type { SessionMeta, WorkingMode } from '../../lib/api/protocol'
+import type { MessageMentionRef, SessionMeta, WorkingMode } from '../../lib/api/protocol'
 import { NOW, localIso } from '../../data/mock'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
@@ -94,6 +94,7 @@ import {
   subscribeOpenSessionDiff,
   subscribeRecentSubSessions,
   toggleSubSessionKeepExclusive,
+  updateSubSessionProject,
 } from '../../features/chat/sessionLeaseModel'
 import {
   HumanStopToast,
@@ -112,7 +113,7 @@ import { invalidateAgentCatalog, modelOf, useAgentCatalog } from '../../lib/api/
 import { findMatchingSlashCommand, isCompactSlashCommand, pickNonEmptyList } from '../../features/chat/slashCommands'
 import { executeSessionCommand, useAgentCommands, useSessionCommands } from '../../lib/api/commands'
 import { projectsApi } from '../../lib/api/projects'
-import { mcpWireAgentId, uiAgentId } from '../../lib/api/mappers'
+import { mapSession, mcpWireAgentId, uiAgentId } from '../../lib/api/mappers'
 import { isMcpEligibleBot } from '../../lib/api/mcp'
 import { isQueuedItemCancellable, isQueuedItemEditable, QueueDock, ReadOnlyDock, TodoStrip } from '../../features/chat/docks'
 import { PendingDecisions, type DecisionHandlers, type DecisionItem } from '../../features/chat/decisionCards'
@@ -323,7 +324,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
       : demoSessions.map((s) => {
           if (Object.prototype.hasOwnProperty.call(demoSessionProjects, s.id)) {
             const ov = demoSessionProjects[s.id]
-            return { ...s, projectId: ov ?? undefined }
+            return { ...s, projectId: ov ?? undefined, projectPin: ov ? 'manual' as const : 'detached' as const }
           }
           if (s.id === 'se_cc1' || s.id === 'se_cc3' || s.id === 'se_rs1') return { ...s, projectId: 'prj_demo_paper' }
           if (s.id === 'se_cc2') return { ...s, projectId: 'prj_demo_eval' }
@@ -390,6 +391,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
     projectId?: string
     text: string
     attachments?: UserAttachment[]
+    references?: MessageMentionRef[]
     sessionId: string
     cwd?: string
     permissionMode?: 'read' | 'write' | 'full'
@@ -1199,7 +1201,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
    * Draft → conversation without an intermediate "opening" screen: the session id is chosen here, the conversation (optimistic
    * row + the sent bubble with its working timer) is entered at once, and the hub/device round trips run behind it.
    */
-  const startFromDraft = (a: Agent, start: DraftStart, firstMessage: string, attachments?: UserAttachment[]) => {
+  const startFromDraft = (a: Agent, start: DraftStart, firstMessage: string, attachments?: UserAttachment[], references?: MessageMentionRef[]) => {
     if (!liveOn) {
       const previous = Math.max(NOW.getTime(), ...sessions.map((session) => new Date(session.lastAt).getTime()).filter(Number.isFinite))
       const prior = sessions.filter((s) => s.agentId === a.id).sort((x, y) => y.lastAt.localeCompare(x.lastAt))[0]
@@ -1270,6 +1272,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
           ...(start.projectId ? { projectId: start.projectId } : {}),
           text: firstMessage,
           ...(attachments?.length ? { attachments } : {}),
+          ...(references?.length ? { references } : {}),
           sessionId,
           ...(start.cwd ? { cwd: start.cwd } : {}),
           permissionMode: start.permissionMode,
@@ -1297,7 +1300,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
         // optimistic bubble/working header and put the text + attachments in THIS conversation's composer.
         setDraftPendingSend((cur) => (cur?.sid === sessionId ? null : cur))
         setDraftAbort({ sid: sessionId, at: Date.now() })
-        runs.restoreDraftIfEmpty(sessionId, { text: firstMessage, attachments: attachments ?? [] })
+        runs.restoreDraftIfEmpty(sessionId, { text: firstMessage, attachments: attachments ?? [], ...(references?.length ? { references } : {}) })
         toast(reasonText, { tone: 'danger' })
       }
       return hubClient.post<{ landed?: 'sent' | 'queue' | 'steered' | 'rejected'; reason?: string; code?: string }>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/messages`, {
@@ -1307,6 +1310,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
         clientMessageId: `cm_${inputId}`,
         origin: { kind: 'user' },
         ...(wireAttachments.length ? { attachments: wireAttachments } : {}),
+        ...(references?.length ? { references } : {}),
       }, { idempotentRetry: true, retries: 2 }).then((res) => {
         if (res?.landed === 'rejected') {
           restoreFirstMessage(t('live.chat.rejected', { reason: res.reason ?? res.code ?? '' }))
@@ -1988,17 +1992,33 @@ function ChatPageInner({ param, query, go }: PageProps) {
   const assignSessionProject = useCallback(async (sessionId: string, projectId: string | null) => {
     if (!liveOn) {
       setDemoSessionProjects((cur) => ({ ...cur, [sessionId]: projectId }))
+      updateSubSessionProject(sessionId, projectId)
       toast(t(projectId ? 'projects.menu.movedIn' : 'projects.menu.movedOut'), { tone: 'ok' })
       return
     }
     try {
-      await projectsApi.setSessionProject(sessionId, { projectId, pin: projectId ? 'manual' : 'detached' })
+      const res = await projectsApi.setSessionProjectDetailed(sessionId, {
+        projectId,
+        pin: projectId ? 'manual' : 'detached',
+      })
+      if (hub) {
+        const hk = hubKey(hub)
+        patchCachedSessionMeta(hk, res.session, `live:${stableHubKey(hub)}:sessions`)
+        storeSetMeta(hk, sessionId, res.session)
+      }
+      const mapped = mapSession(res.session)
+      setHydratedSessions((cur) => (cur[sessionId] ? { ...cur, [sessionId]: mapped } : cur))
+      updateSubSessionProject(sessionId, mapped.projectId ?? null)
       await Promise.all([liveSessions.refresh(), liveProjects.refresh()])
-      toast(t(projectId ? 'projects.menu.movedIn' : 'projects.menu.movedOut'), { tone: 'ok' })
+      if (projectId === null && res.workspaceReset === 'deferred') {
+        toast(t('projects.menu.movedOutDeferredWorkspace'), { tone: 'ok' })
+      } else {
+        toast(t(projectId ? 'projects.menu.movedIn' : 'projects.menu.movedOut'), { tone: 'ok' })
+      }
     } catch (e) {
       toast(isApiError(e) ? errText(t, e.code, { ...(typeof e.details === 'object' && e.details ? e.details as Record<string, unknown> : {}), scope: 'project' }, e.message) : errText(t, 'E_NETWORK'), { tone: 'danger' })
     }
-  }, [liveOn, liveSessions, liveProjects, toast, t])
+  }, [liveOn, hub, liveSessions, liveProjects, toast, t])
 
   const renameProjectById = useCallback(async (project: ProjectView, nextName: string) => {
     if (!liveOn) return
@@ -2180,10 +2200,13 @@ function ChatPageInner({ param, query, go }: PageProps) {
           key={draftKey}
           agent={draftAgent}
           availableAgents={draftSwitchableAgents}
+          mentionAgents={agents}
+          mentionSessions={sessions}
           projects={projects}
           lockedProject={draftLockedProject}
           initialText={retryForDraft?.text ?? carryForDraft?.text}
           initialAttachments={retryForDraft?.attachments ?? carryForDraft?.attachments}
+          initialReferences={retryForDraft?.references ?? carryForDraft?.references}
           initialCwd={retryForDraft?.cwd ?? carryForDraft?.cwd}
           initialPermissionMode={retryForDraft?.permissionMode}
           initialModel={retryForDraft?.model}
@@ -2194,7 +2217,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
           onTargetProjectChange={(pid) => {
             setDraftTargetProject((cur) => (cur?.key === draftKey && cur.projectId === pid ? cur : { key: draftKey, projectId: pid }))
           }}
-          onStart={(start, firstMessage, attachments) => startFromDraft(draftAgent, start, firstMessage, attachments)}
+          onStart={(start, firstMessage, attachments, references) => startFromDraft(draftAgent, start, firstMessage, attachments, references)}
           onAgentsChanged={() => { void liveAgents.refresh() }} />
   ) : null
   const confirmDisableKeeper = useCallback(async () => {
@@ -2402,9 +2425,11 @@ function ChatPageInner({ param, query, go }: PageProps) {
           activatingChiefKey={activatingChiefKey}
           onUseLocalChief={handleUseLocalChief}
           onCwd={(cwd) => {
-            void patchSession(selected.id, { cwd, noProject: false, whenIdle: true })
+            const keepNoProject = selected.projectPin === 'detached'
+            const patch = keepNoProject ? { cwd, noProject: true, whenIdle: true } : { cwd, noProject: false, whenIdle: true }
+            void patchSession(selected.id, patch)
               .then((res) => {
-                if (res.deferred) toast(deferredConfigToastText(t, { cwd, noProject: false }, res.pendingConfig))
+                if (res.deferred) toast(deferredConfigToastText(t, patch, res.pendingConfig))
                 else void liveSessions.refresh()
               })
               .catch((e) => toast(apiErrorText(t, e), { tone: 'danger' }))
@@ -6545,13 +6570,19 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   const tl = useTodoLaunch()
   const patchSession = useDeferredSessionPatch()
   const sid = session.id
+  const liveOn = useLiveMode()
+  const ls = useLiveSession(liveOn ? sid : undefined, { pendingOpen })
+  const effectiveMeta = ls.meta ?? ls.pendingMeta
+  const effectiveProjectId = liveOn && effectiveMeta && effectiveMeta.projectId !== undefined
+    ? effectiveMeta.projectId
+    : session.projectId
   const botProject = useMemo(
     () => projects.find((p) => p.status !== 'archived' && (p.botSessionId === session.id || (Boolean(agent.projectId) && p.id === agent.projectId))),
     [projects, session.id, agent.projectId],
   )
   const ownerProject = useMemo(
-    () => (!botProject && session.projectId ? projects.find((p) => p.status !== 'archived' && p.id === session.projectId) : undefined),
-    [botProject, projects, session.projectId],
+    () => (!botProject && effectiveProjectId ? projects.find((p) => p.status !== 'archived' && p.id === effectiveProjectId) : undefined),
+    [botProject, projects, effectiveProjectId],
   )
   const ownerKeeperAgent = useMemo(
     () => (ownerProject ? findProjectBotAgent(ownerProject, allAgents) : undefined),
@@ -6673,8 +6704,6 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   const [replyTo, setReplyTo] = useState<{ id: string; text: string } | null>(null)
   const [renameOpen, setRenameOpen] = useState(false)
   const [renameText, setRenameText] = useState('')
-  const liveOn = useLiveMode()
-  const ls = useLiveSession(liveOn ? sid : undefined, { pendingOpen })
   const events = liveOn ? ls.events : runs.data.events[sid]
   // Live sessions consume the incrementally folded, reference-stable `Transcript` straight from `sessionStore`
   // (0ms switch, zero O(N) full re-fold per 33ms streaming delta).
@@ -6852,7 +6881,6 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   const isBusy = running || extBusy || showPendingHeader
   // While monitoring background tasks, the foreground model is yielded and ready for immediate human input (`when: 'now'`).
   const foregroundBusy = (running && !isMonitoring) || extBusy || showPendingHeader
-  const effectiveMeta = ls.meta ?? ls.pendingMeta
   const sessionCwd = effectiveMeta?.cwd ?? session.cwd
   const sessionCmds = useSessionCommands(liveOn ? sid : undefined, { enabled: liveOn && deviceOnline && !pendingOpen, hubKey: hk || undefined })
   const agentCmds = useAgentCommands(
@@ -7241,7 +7269,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     if (trigger === 'takeover') {
       recordSubSessionHumanTurn({
         sessionId: sid,
-        projectId: ownerProject?.id ?? session.projectId ?? null,
+        projectId: ownerProject?.id ?? effectiveProjectId ?? null,
         title: sessionTitle(session.title, t),
         incrementTurns: false,
       })
@@ -7261,7 +7289,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       })
       .catch(() => { /* ignore on older hubs */ })
       .finally(() => { if (trigger === 'takeover') setLeaseBusy(false) })
-  }, [isBotConversation, session.startedBy, session.taskId, session.projectId, session.title, ownership.hasHumanLease, sid, ownerProject?.id, liveOn, toast, t])
+  }, [isBotConversation, session.startedBy, session.taskId, effectiveProjectId, session.title, ownership.hasHumanLease, sid, ownerProject?.id, liveOn, toast, t])
 
   const handleKeepContinuing = useCallback(() => {
     setSnoozedWaitingIds((prev) => {
@@ -7378,7 +7406,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       acquireOrRenewHumanLease('send')
       recordSubSessionHumanTurn({
         sessionId: sid,
-        projectId: ownerProject?.id ?? session.projectId ?? null,
+        projectId: ownerProject?.id ?? effectiveProjectId ?? null,
         title: sessionTitle(session.title, t),
         incrementTurns: true,
       })
@@ -7425,7 +7453,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         })
       }
       const restoreDraftOnFail = () => {
-        runs.restoreDraftIfEmpty(sid, { text: body || text, attachments })
+        runs.restoreDraftIfEmpty(sid, { text: body || text, attachments, ...(opts?.references?.length ? { references: opts.references } : {}) })
       }
       const sendOpts: LiveSendOptions | undefined = keepHumanLeaseOnSend
         ? { ...(opts ?? {}), keepHumanLease: true }
@@ -7703,8 +7731,17 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     />
   ) : null
 
+  const mentionSessionsForComposer = useMemo(
+    () => (botProject
+      ? sessions.filter((s) => s.projectId === botProject.id && !s.noProject && s.projectPin !== 'detached')
+      : sessions),
+    [botProject, sessions],
+  )
   const composer = (
       <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} agentLabel={agent.name} cli={cli} engineId={engine.id} sessionId={sid} liveUpload={liveOn} draft={draft} onDraft={handleComposerDraft} prefs={prefs}
+        mentionAgents={allAgents}
+        mentionSessions={mentionSessionsForComposer}
+        mentionProjects={projects}
         // Live sessions use each agent's native permission/mode catalog (Claude, Codex, DSH/Super Agent, ACP) instead of a hardcoded 3-tier selector.
         // `permission` only renders when the agent advertised no native modes; it then shows tier + the native mode in use.
         runtime={liveOn ? { model: awaitingChiefModel ? t('chat.chief.modelNotSet') : (liveModelValue ?? agent.model), permission: cli ? permissionLabel(permissionView({ engine: permissionEngineOf(agent), tier: effectiveMeta?.permissionMode ?? session.permissionMode, modeId: liveModeId, planMode: livePlanMode }), t) : '', hint: t('cx.model.current') } : undefined}

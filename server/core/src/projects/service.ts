@@ -1664,7 +1664,7 @@ export class ProjectsService {
     sessionId: string,
     input: PatchSessionProjectInput,
     principal?: Principal,
-  ): Promise<{ session: SessionMeta }> {
+  ): Promise<{ session: SessionMeta; workspaceReset?: 'applied' | 'deferred' | undefined }> {
     if (input.projectId !== null) {
       return this.lanes.run(input.projectId, () => this.setSessionProjectInternal(sessionId, input, principal))
     }
@@ -1675,7 +1675,11 @@ export class ProjectsService {
     sessionId: string,
     input: PatchSessionProjectInput,
     principal?: Principal,
-  ): Promise<{ session: SessionMeta }> {
+  ): Promise<{ session: SessionMeta; workspaceReset?: 'applied' | 'deferred' | undefined }> {
+    if (input.projectId !== null || input.pin === 'auto' || input.resetWorkspace === false) {
+      this.hub.clearPendingWorkspaceReset(sessionId)
+    }
+    const now = this.now()
     const out = await this.db.tx(async (c) => {
       // Maintain strict `projects -> sessions` lock order to prevent AB-BA deadlocks with archiveInternal.
       let lockedProj: { id: string; status: string; device_id: string } | undefined
@@ -1707,7 +1711,7 @@ export class ProjectsService {
 
       const cur = (
         await c.query<SessionRow>(
-          `SELECT id, agent_id, device_id, title, title_source, model, effort, cwd, git_common_dir, engine_ref, state, started_by, writes, task_id,
+          `SELECT id, agent_id, bot_id, device_id, title, title_source, model, effort, cwd, git_common_dir, engine_ref, state, started_by, writes, task_id,
                   queued_count, privacy, kind, parent_session_id, no_project, permission_mode, worker, turn_count, turn_active,
                   last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_read_at, last_unread_at,
                   last_turn_reason, last_preview, plan_mode, mode_id, available_modes, commands, project_id, project_pin
@@ -1718,6 +1722,9 @@ export class ProjectsService {
       if (!cur) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found', { sessionId })
       if (cur.worker === true || cur.kind !== 'normal') {
         throw new ProtocolError('E_FORBIDDEN', 'worker or ask-fork sessions cannot belong to a project')
+      }
+      if (cur.bot_id) {
+        throw new ProtocolError('E_FORBIDDEN', 'bot sessions cannot be attached to a project')
       }
       const reservedBotIds = new Set<string>([
         'chief',
@@ -1750,6 +1757,7 @@ export class ProjectsService {
 
       let nextProjectId: string | null = null
       let nextPin: 'auto' | 'manual' | 'detached' = 'auto'
+      let nextNoProject = cur.no_project === true
 
       if (lockedProj !== undefined) {
         if (cur.device_id !== lockedProj.device_id) {
@@ -1761,15 +1769,17 @@ export class ProjectsService {
         }
         nextProjectId = lockedProj.id
         nextPin = input.pin === 'auto' ? 'auto' : 'manual'
+        nextNoProject = false
       } else if (input.pin === 'auto') {
         nextPin = 'auto'
+        nextNoProject = false
         nextProjectId = cur.device_id
           ? await this.hub.store.resolveAutoProjectInTx(
               c,
               cur.device_id,
               cur.agent_id,
               cur.cwd,
-              cur.no_project === true,
+              false,
               cur.kind,
               false,
               lockedDeviceProjects,
@@ -1779,34 +1789,144 @@ export class ProjectsService {
       } else {
         nextProjectId = null
         nextPin = 'detached'
+        nextNoProject = true
       }
 
-      await c.query(`UPDATE sessions SET project_id = $2, project_pin = $3 WHERE id = $1`, [
+      await c.query(`UPDATE sessions SET project_id = $2, project_pin = $3, no_project = $4 WHERE id = $1`, [
         sessionId,
         nextProjectId,
         nextPin,
+        nextNoProject,
       ])
       await c.query(`UPDATE session_digest_head SET project_id = $2 WHERE session_id = $1`, [sessionId, nextProjectId])
 
+      const prevProjectId = cur.project_id ?? null
+      if (prevProjectId && prevProjectId !== nextProjectId) {
+        // Cancel stale debounced turn reports and waiting project-bot dispatches tied to the previous project so
+        // detaching/re-assigning a session never leaks context back to the old Project Keeper.
+        await c.query(
+          `UPDATE chief_wakes
+              SET status = 'acked',
+                  acked_at = $3::bigint,
+                  payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('cancelledByProjectChange', true)
+            WHERE kind = 'user_turn_report'
+              AND status = 'pending'
+              AND payload->>'sessionId' = $1
+              AND payload->>'projectId' = $2`,
+          [sessionId, prevProjectId, now],
+        )
+        await c.query(
+          `UPDATE human_lease_wait_queue
+              SET status = 'cancelled',
+                  updated_at = $3::bigint
+            WHERE session_id = $1
+              AND project_id = $2
+              AND status = 'waiting_human_lease'`,
+          [sessionId, prevProjectId, now],
+        )
+      }
+
+      const hasEvents = (
+        await c.query<{ ok: number }>(
+          `SELECT 1 AS ok
+             FROM session_events
+            WHERE session_id = $1
+              AND kind IN ('user_message', 'turn_started', 'text_delta', 'message')
+            LIMIT 1`,
+          [sessionId],
+        )
+      ).rows.length > 0
+      const hasConversationContext =
+        Number(cur.turn_count ?? 0) > 0
+        || cur.turn_active === true
+        || cur.state === 'running'
+        || cur.state === 'waiting_user'
+        || cur.started_by === 'device'
+        || hasEvents
+
       const updated = (await this.hub.store.getRow(sessionId, c)) as SessionRow
-      return { meta: rowToMeta(updated), prevProjectId: cur.project_id ?? null, nextProjectId }
+      return {
+        meta: rowToMeta(updated),
+        prevProjectId,
+        nextProjectId,
+        nextPin,
+        curCwd: cur.cwd,
+        deviceId: cur.device_id,
+        state: cur.state,
+        hasConversationContext,
+      }
     })
 
-    this.hub.fanout.publish(out.meta.id, { type: 'meta', session: out.meta })
-    const now = this.now()
+    let finalMeta = out.meta
+    let workspaceReset: 'applied' | 'deferred' | undefined
+    const wantWorkspaceReset =
+      out.nextPin === 'detached'
+      && (input.resetWorkspace === true || (input.resetWorkspace === undefined && !out.hasConversationContext))
+    if (out.nextPin !== 'detached' || input.resetWorkspace === false) {
+      await this.hub.cancelPendingWorkspaceResetAndDrain(sessionId)
+    } else if (
+      wantWorkspaceReset
+      && out.prevProjectId
+      && out.deviceId
+      && out.curCwd
+      && out.state !== 'archived'
+    ) {
+      const [prevProj, defaultCwd] = await Promise.all([
+        this.db.query<{ id: string; root_path: string; legacy_root_paths: unknown }>(
+          `SELECT id, root_path, legacy_root_paths FROM projects WHERE id = $1`,
+          [out.prevProjectId],
+        ).then((r) => r.rows[0]).catch(() => undefined),
+        this.hub.getDeviceDefaultCwd(out.deviceId).catch(() => undefined),
+      ])
+      if (prevProj && defaultCwd) {
+        let shouldReset = false
+        try {
+          const curInPrev = Boolean(pickDeepestProject([prevProj], out.curCwd))
+          const defaultInPrev = Boolean(pickDeepestProject([prevProj], defaultCwd))
+          const sameAsDefault = normalizeProjectPath(out.curCwd) === normalizeProjectPath(defaultCwd)
+          shouldReset = curInPrev && !defaultInPrev && !sameAsDefault
+        } catch {
+          shouldReset = false
+        }
+        if (shouldReset) {
+          try {
+            const patched = await this.hub.patchSession(sessionId, {
+              cwd: defaultCwd,
+              noProject: true,
+              whenIdle: true,
+              deferWhenOffline: true,
+              detachWorkspaceReset: true,
+            })
+            finalMeta = patched.session
+            workspaceReset = patched.deferred ? 'deferred' : 'applied'
+          } catch (err) {
+            this.log.debug(
+              { sessionId, prevProjectId: out.prevProjectId, err: err instanceof Error ? err.message : String(err) },
+              'best-effort workspace reset after project detach skipped',
+            )
+          }
+        }
+      }
+    }
+
+    if (workspaceReset !== 'applied') {
+      this.hub.fanout.publish(finalMeta.id, { type: 'meta', session: finalMeta })
+    }
+    const emitAt = this.now()
     if (out.prevProjectId && out.prevProjectId !== out.nextProjectId) {
-      this.hub.fanout.publishGlobal({ type: 'project_updated', projectId: out.prevProjectId, at: now })
+      this.hub.fanout.publishGlobal({ type: 'project_updated', projectId: out.prevProjectId, at: emitAt })
     }
     if (out.nextProjectId && out.nextProjectId !== out.prevProjectId) {
-      this.hub.fanout.publishGlobal({ type: 'project_updated', projectId: out.nextProjectId, at: now })
+      this.hub.fanout.publishGlobal({ type: 'project_updated', projectId: out.nextProjectId, at: emitAt })
     }
     if (principal) {
       await this.hub.auth.audit(principal, 'session.project_set', 'session', sessionId, {
-        projectId: out.meta.projectId ?? null,
-        pin: out.meta.projectPin ?? 'auto',
+        projectId: finalMeta.projectId ?? null,
+        pin: finalMeta.projectPin ?? 'auto',
+        ...(workspaceReset ? { workspaceReset } : {}),
       })
     }
-    return { session: out.meta }
+    return { session: finalMeta, ...(workspaceReset ? { workspaceReset } : {}) }
   }
 
   async getBoard(id: string, principal: Principal): Promise<ProjectBoard> {

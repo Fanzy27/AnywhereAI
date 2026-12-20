@@ -40,6 +40,7 @@ import { resolveMonitorBot } from '../extract/worker.ts'
 import { resolveReporterBot } from '../reports/runner.ts'
 import { KeyedQueue } from '../util/sync.ts'
 import { isPathWithinRoot, normalizeProjectPath, pickDeepestProject } from '../projects/paths.ts'
+import { dedupeMentionRefs, mergePreTurnContextBlocks, resolveMentionRefs } from './mention-refs.ts'
 
 const IMPORT_MAX_PAGES = 400
 const IMPORT_RPC_TIMEOUT_MS = 90_000
@@ -221,6 +222,8 @@ export interface DeliverInput {
   preview?: string | undefined
   hidden?: boolean | undefined
   attachments?: DeliverParams['attachments'] | undefined
+  /** Optional structured `@` mention references (exact `sessionId` / `agentId`) attached by the composer. */
+  references?: DeliverParams['references'] | undefined
   /** User opted out of implicit soft-lease release (`[保持独占]`) when messaging Project Bot/Chief. */
   keepHumanLease?: boolean | undefined
 }
@@ -274,6 +277,8 @@ export interface OpenSessionInput {
   planMode?: boolean | undefined; modeId?: string | undefined
   privacy?: 'normal' | 'private' | 'sensitive' | undefined
   projectId?: string | undefined
+  /** Explicit initial project pin override (e.g. `'detached'` when forking a detached session so its cwd is not re-absorbed). */
+  projectPin?: 'auto' | 'manual' | 'detached' | undefined
   /** Open an EXTRA worker conversation instead of the single-session Bot's permanent one (monitor worker round). */
   worker?: boolean | undefined
   /** Optional canonical Bot Registry id when opening a background worker session on a CLI/ACP executor (`monitor` / `reporter`). */
@@ -302,6 +307,10 @@ export interface SessionPatch extends DeferredSessionConfig {
   title?: string | undefined
   /** When true, queue runtime config changes during an active turn and apply them automatically once the session settles to `idle`. */
   whenIdle?: boolean | undefined
+  /** Internal: also queue deferred runtime config when the host device is temporarily offline (flushed on reconnect). */
+  deferWhenOffline?: boolean | undefined
+  /** Internal: marks a `cwd`/`noProject` change as originating from a project-detach workspace reset so re-attaching cancels only detach resets without dropping user-queued workspace changes. */
+  detachWorkspaceReset?: boolean | undefined
 }
 
 export interface SessionPatchResult {
@@ -451,7 +460,7 @@ export class Hub {
   private shuttingDown = false
   private readonly presenceJobs = new Set<Promise<unknown>>()
   /** Per-session deferred runtime configuration queued during an active turn (`whenIdle: true`), flushed once `idle`. */
-  private readonly pendingSessionConfigs = new Map<string, { deviceId: string; config: DeferredSessionConfig; retries: number }>()
+  private readonly pendingSessionConfigs = new Map<string, { deviceId: string; config: DeferredSessionConfig; retries: number; detachWorkspaceReset?: boolean }>()
   private readonly pendingConfigFlushTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; immediate: boolean }>()
   private readonly pendingConfigFlushes = new Set<Promise<unknown>>()
   /** 60 s cache of `node.agent.catalog` (bugfix-contract §3.1); keyed by device+agent. */
@@ -1337,10 +1346,12 @@ export class Hub {
   async deliver(sessionId: string, input: DeliverInput): Promise<DeliverResult & { delivery: 'landed' | 'rejected' }> {
     const s = await this.store.require(sessionId)
     if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
+    const mentionRefs = dedupeMentionRefs(input.references)
     if (s.bot_id && s.executor_kind === 'external-mcp' && this.externalBots) {
-      let extInput: DeliverInput = input
+      const extInput: DeliverInput = mentionRefs.length > 0 ? { ...input, references: mentionRefs } : input
       let extConsumedIds: number[] = []
       let extConsumedHandled = false
+      const extPreTurnBlocks: string[] = []
       if (input.origin?.kind === 'user') {
         const mgr = await this.resolveManagerSessionScope(s).catch(() => ({ isManager: false as const }))
         if (mgr.isManager) {
@@ -1353,18 +1364,24 @@ export class Hub {
           if (consumed.flushedTexts.length > 0) {
             extConsumedIds = consumed.wakeIds
             const handbackBlock = formatConsumedUserTurnReportsBlock(consumed.flushedTexts)
-            if (handbackBlock) {
-              extInput = {
-                ...input,
-                ...(input.preview ? {} : { preview: input.text.trim().slice(0, 400) }),
-                text: `[Anywhere Pre-Turn Context]\n${handbackBlock}\n[/Anywhere Pre-Turn Context]\n\n${input.text}`,
-              }
-            }
+            if (handbackBlock) extPreTurnBlocks.push(handbackBlock)
           }
         }
       }
+      const resolvedExtMentions = mentionRefs.length > 0
+        ? await resolveMentionRefs(this.db, mentionRefs, { targetSession: s }).catch(() => ({ text: '', references: [] }))
+        : { text: '', references: [] }
+      if (resolvedExtMentions.text) extPreTurnBlocks.push(resolvedExtMentions.text)
+      const extPreTurnContext = mergePreTurnContextBlocks(extPreTurnBlocks)
       try {
-        const extRes = await this.externalBots.deliverToSession(s, extInput)
+        const extRes = await this.externalBots.deliverToSession(
+          s,
+          extInput,
+          {
+            ...(extPreTurnContext ? { preTurnContext: extPreTurnContext } : {}),
+            ...(mentionRefs.length > 0 ? { authorizedReferences: resolvedExtMentions.references } : {}),
+          },
+        )
         if (extRes.delivery === 'rejected' && extConsumedIds.length > 0) {
           await restoreConsumedUserTurnReports(this.db, extConsumedIds, this.nowMs()).catch(() => undefined)
         }
@@ -1441,6 +1458,7 @@ export class Hub {
       when: input.when,
       ...(input.stopAndSend === true ? { stopAndSend: true } : {}),
       ...(input.attachments ? { attachments: input.attachments } : {}),
+      ...(mentionRefs.length > 0 ? { references: mentionRefs } : {}),
       ...(input.origin ? { origin: input.origin } : {}),
       ...(input.preview !== undefined && input.preview.trim() !== '' ? { preview: input.preview.trim().slice(0, 400) } : {}),
       ...(input.hidden === true ? { hidden: true } : {}),
@@ -1451,6 +1469,7 @@ export class Hub {
       w: input.when,
       ...(input.stopAndSend === true ? { s: true } : {}),
       a: input.attachments ?? null,
+      ...(mentionRefs.length > 0 ? { r: mentionRefs } : {}),
       o: input.origin ?? null,
       ...(input.preview !== undefined && input.preview.trim() !== '' ? { p: input.preview.trim().slice(0, 400) } : {}),
       ...(input.hidden === true ? { h: true } : {}),
@@ -1463,6 +1482,7 @@ export class Hub {
       text: input.text,
       when: input.when,
       ...(input.attachments ? { attachments: input.attachments } : {}),
+      ...(mentionRefs.length > 0 ? { references: mentionRefs } : {}),
       ...(input.origin ? { origin: input.origin } : {}),
       ...(input.preview !== undefined && input.preview.trim() !== '' ? { preview: input.preview.trim().slice(0, 400) } : {}),
       ...(input.hidden === true ? { hidden: true } : {}),
@@ -1529,6 +1549,7 @@ export class Hub {
         }
       }
       let consumedReportsHandled = false
+      const extraPreTurnSections: Array<{ kind: string; sourceKind: string; text: string }> = []
       if (input.origin?.kind === 'user') {
         const mgr = preMgr ?? await this.resolveManagerSessionScope(s).catch(() => ({ isManager: false as const }))
         if (mgr.isManager) {
@@ -1542,21 +1563,38 @@ export class Hub {
             consumedReportIds = consumed.wakeIds
             const handbackBlock = formatConsumedUserTurnReportsBlock(consumed.flushedTexts)
             if (handbackBlock) {
-              if (params.contextEnvelope) {
-                params.contextEnvelope = {
-                  ...params.contextEnvelope,
-                  sections: [
-                    ...params.contextEnvelope.sections,
-                    { kind: 'user_turn_report_handback', sourceKind: 'anywhere-user-turn-report', text: handbackBlock },
-                  ],
-                }
-              } else {
-                if (!params.preview) {
-                  params.preview = input.text.trim().slice(0, 400)
-                }
-                params.text = `[Anywhere Pre-Turn Context]\n${handbackBlock}\n[/Anywhere Pre-Turn Context]\n\n${params.text}`
-              }
+              extraPreTurnSections.push({ kind: 'user_turn_report_handback', sourceKind: 'anywhere-user-turn-report', text: handbackBlock })
             }
+          }
+        }
+      }
+      if (mentionRefs.length > 0) {
+        const resolvedMentions = await resolveMentionRefs(this.db, mentionRefs, { targetSession: s }).catch(() => ({ text: '', references: [] }))
+        if (resolvedMentions.references.length > 0) {
+          params.references = resolvedMentions.references
+        } else {
+          delete params.references
+        }
+        if (resolvedMentions.text) {
+          extraPreTurnSections.push({ kind: 'mentioned_sessions', sourceKind: 'anywhere-mention-ref', text: resolvedMentions.text })
+        }
+      }
+      if (extraPreTurnSections.length > 0) {
+        if (params.contextEnvelope) {
+          params.contextEnvelope = {
+            ...params.contextEnvelope,
+            sections: [
+              ...params.contextEnvelope.sections,
+              ...extraPreTurnSections,
+            ],
+          }
+        } else {
+          const mergedPrefix = mergePreTurnContextBlocks(extraPreTurnSections.map((sec) => sec.text))
+          if (mergedPrefix) {
+            if (!params.preview) {
+              params.preview = input.text.trim().slice(0, 400)
+            }
+            params.text = `${mergedPrefix}\n\n${params.text}`
           }
         }
       }
@@ -2084,7 +2122,7 @@ export class Hub {
       ? await this.agentPreferences.get(input.deviceId, input.agentId)
       : null
     const defaultCwd=hello?.workspaceDefaults?.cwd??hello?.paths?.workspace?.path??hello?.paths?.home?.path
-    const effectiveCwd = input.noProject ? defaultCwd : input.cwd ?? defaultCwd
+    const effectiveCwd = (input.noProject && input.projectPin !== 'detached') ? defaultCwd : input.cwd ?? defaultCwd
     const inheritedPermission = lockedProject?.default_permission ?? agentPref?.permissionMode ?? decl.defaultPermission ?? hello?.workspaceDefaults?.permissionMode ?? 'full'
     const explicitPermission = input.permissionMode !== undefined || input.writes === false
     let permissionMode = input.permissionMode ?? (
@@ -2177,7 +2215,8 @@ export class Hub {
       if (res.session.id !== sessionId) throw new ProtocolError('E_INTERNAL', 'device opened a different session id than requested', { expected: sessionId })
       deviceSessionOpened = true
       const meta: SessionMeta = { ...res.session, writes, permissionMode, ...(input.worker === true ? { worker: true } : {}), ...(openEngineRef && !res.session.engineRef ? { engineRef: openEngineRef } : {}), ...(input.cwd && !workerBotRuntime && !res.session.cwd ? { cwd: input.cwd } : {}),
-        ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}),
+        ...(input.projectPin === 'detached' ? { noProject: true } : {}),
+        ...(res.session.model === undefined && input.model ? { model: input.model } : {}), ...(res.session.effort === undefined && input.effort ? { effort: input.effort } : {}),
         ...(res.session.planMode === undefined && input.planMode !== undefined ? { planMode: input.planMode } : {}),
         ...(res.session.modeId === undefined && input.modeId !== undefined ? { modeId: input.modeId } : {}),
         ...(input.privacy ? { privacy: input.privacy } : {}),
@@ -2194,6 +2233,8 @@ export class Hub {
           projectId: lockedProject.id,
           pin: deepest && deepest.id === lockedProject.id ? 'auto' : 'manual',
         }
+      } else if (input.projectPin === 'detached') {
+        projectOverride = { projectId: null, pin: 'detached' }
       }
       const saved = await this.store.upsertSession(input.deviceId, meta, needsUserWriteLease ? mirror : undefined, undefined, projectOverride)
       sessionPersisted = true
@@ -2282,6 +2323,33 @@ export class Hub {
     return entry ? { ...entry.config } : undefined
   }
 
+  /** Clear queued detach-originated deferred workspace (`cwd` / `noProject`) changes when a session leaves detached state or opts out of reset before flush. */
+  clearPendingWorkspaceReset(sessionId: string): void {
+    const entry = this.pendingSessionConfigs.get(sessionId)
+    if (!entry || !entry.detachWorkspaceReset) return
+    const next: DeferredSessionConfig = { ...entry.config }
+    delete next.cwd
+    delete next.noProject
+    if (Object.keys(next).length === 0) {
+      this.clearPendingSessionConfig(sessionId)
+    } else {
+      this.pendingSessionConfigs.set(sessionId, { deviceId: entry.deviceId, config: next, retries: entry.retries })
+    }
+  }
+
+  /** Serialize a project-detach cancel with any in-flight `configure:<sessionId>` flush so a stale detach reset cannot race with re-attaching. */
+  async cancelPendingWorkspaceResetAndDrain(sessionId: string): Promise<void> {
+    this.clearPendingWorkspaceReset(sessionId)
+    await this.openLanes.run(`configure:${sessionId}`, async () => {
+      this.clearPendingWorkspaceReset(sessionId)
+    })
+  }
+
+  /** Return the device's advertised default workspace directory (used when detaching a session from a project). */
+  async getDeviceDefaultCwd(deviceId: string): Promise<string | undefined> {
+    return this.deviceDefaultCwd(deviceId)
+  }
+
   private clearPendingSessionConfig(sessionId: string): void {
     const scheduled = this.pendingConfigFlushTimers.get(sessionId)
     if (scheduled) {
@@ -2291,10 +2359,26 @@ export class Hub {
     this.pendingSessionConfigs.delete(sessionId)
   }
 
-  private queueDeferredConfig(sessionId: string, deviceId: string, patch: DeferredSessionConfig): DeferredSessionConfig {
+  private queueDeferredConfig(
+    sessionId: string,
+    deviceId: string,
+    patch: DeferredSessionConfig,
+    opts?: { detachWorkspaceReset?: boolean | undefined },
+  ): DeferredSessionConfig {
     const prev = this.pendingSessionConfigs.get(sessionId)
     const merged = mergeDeferredConfig(prev?.config, patch)
-    this.pendingSessionConfigs.set(sessionId, { deviceId, config: merged, retries: 0 })
+    const userOverrodeWorkspace = opts?.detachWorkspaceReset !== true && (patch.cwd !== undefined || patch.noProject !== undefined)
+    const detachWorkspaceReset = opts?.detachWorkspaceReset === true
+      ? true
+      : userOverrodeWorkspace
+        ? false
+        : prev?.detachWorkspaceReset === true
+    this.pendingSessionConfigs.set(sessionId, {
+      deviceId,
+      config: merged,
+      retries: 0,
+      ...(detachWorkspaceReset ? { detachWorkspaceReset: true } : {}),
+    })
     return { ...merged }
   }
 
@@ -2358,13 +2442,26 @@ export class Hub {
       }
     }
     const mirror = { acquire: (c: Parameters<typeof leases.acquire>[0], d: string, cwd: string, sid: string, title: string) => leases.acquire(c, d, cwd, sid, title, Date.now(), true), release: leases.release }
+    // If a detach-originated workspace reset raced with a concurrent project re-attach while the device RPC
+    // was in flight, never overwrite the re-attached session's `no_project = false` or project binding.
+    let effectiveNoProject = patch.noProject
+    if (patch.detachWorkspaceReset === true) {
+      const latest = await this.store.getRow(sessionId)
+      if (!latest || latest.project_pin !== 'detached' || latest.project_id !== null) {
+        effectiveNoProject = undefined
+      }
+    }
     // Apply explicit null clears and user title inside the same upsert transaction so only one final `meta` SSE frame is emitted.
+    // Prefer device-normalized model/effort/cwd values over raw request strings (e.g. ACP composite `gpt-5.4[high]` -> `gpt-5.4`, or `cwd: null` -> resolved default cwd).
+    const resolvedModel = patch.model === null ? null : (patch.model !== undefined ? (result.session.model ?? patch.model) : undefined)
+    const resolvedEffort = patch.effort === null ? null : (patch.effort !== undefined ? (result.session.effort ?? patch.effort) : undefined)
+    const resolvedCwd = patch.cwd === null ? (result.session.cwd ?? null) : (patch.cwd !== undefined ? (result.session.cwd ?? patch.cwd) : undefined)
     const saved = await this.store.upsertSession(deviceId, result.session, mirror, {
       ...(patch.title !== undefined ? { title: patch.title } : {}),
-      model: patch.model,
-      effort: patch.effort,
-      cwd: patch.cwd,
-      noProject: patch.noProject,
+      model: resolvedModel,
+      effort: resolvedEffort,
+      cwd: resolvedCwd,
+      noProject: effectiveNoProject,
       permissionMode: patch.permissionMode,
       planMode: patch.planMode,
       modeId: patch.modeId,
@@ -2437,12 +2534,21 @@ export class Hub {
       if (!this.isOnline(s.device_id)) {
         return
       }
-      const pending = entry.config
+      let pending = entry.config
+      let isDetachReset = entry.detachWorkspaceReset === true
       const prevRetries = entry.retries
       this.pendingSessionConfigs.delete(sessionId)
+      if (isDetachReset && (s.project_pin !== 'detached' || s.project_id !== null)) {
+        const stripped: DeferredSessionConfig = { ...pending }
+        delete stripped.cwd
+        delete stripped.noProject
+        isDetachReset = false
+        if (Object.keys(stripped).length === 0) return
+        pending = stripped
+      }
       const summary = formatDeferredConfigSummary(pending)
       try {
-        await this.applyDeviceConfigureLocked(s, pending)
+        await this.applyDeviceConfigureLocked(s, { ...pending, ...(isDetachReset ? { detachWorkspaceReset: true } : {}) })
         await this.store.append(null, sessionId, [{
           sessionId,
           agentPath: [],
@@ -2457,20 +2563,24 @@ export class Hub {
         if (isTurnActiveConflictError(err).matched) {
           const cur = this.pendingSessionConfigs.get(sessionId)
           const nextRetries = prevRetries + 1
+          const nextDetach = cur?.detachWorkspaceReset === true || (isDetachReset && cur?.config.cwd === undefined && cur?.config.noProject === undefined)
           this.pendingSessionConfigs.set(sessionId, {
             deviceId: s.device_id,
             config: cur ? mergeDeferredConfig(pending, cur.config) : pending,
             retries: nextRetries,
+            ...(nextDetach ? { detachWorkspaceReset: true } : {}),
           })
           if (nextRetries <= 3) this.schedulePendingConfigFlush(sessionId, 500)
           return
         }
         if (err instanceof ProtocolError && err.code === 'E_DEVICE_OFFLINE') {
           const cur = this.pendingSessionConfigs.get(sessionId)
+          const nextDetach = cur?.detachWorkspaceReset === true || (isDetachReset && cur?.config.cwd === undefined && cur?.config.noProject === undefined)
           this.pendingSessionConfigs.set(sessionId, {
             deviceId: s.device_id,
             config: cur ? mergeDeferredConfig(pending, cur.config) : pending,
             retries: 0,
+            ...(nextDetach ? { detachWorkspaceReset: true } : {}),
           })
           return
         }
@@ -2519,9 +2629,9 @@ export class Hub {
       }
       if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
       const isBusy = s.state !== 'idle' || s.turn_active === true || (Array.isArray(s.pending_requests) && s.pending_requests.length > 0)
-      // An offline Bot can accept settings for the next link, but cannot acknowledge them yet.
-      const offlineBot = patch.whenIdle === true && s.bot_id && !this.isOnline(s.device_id)
-      if (isBusy || offlineBot) {
+      // An offline Bot (or explicit offline-deferral such as project detach) queues settings for the next link.
+      const offlineDeferred = patch.whenIdle === true && !this.isOnline(s.device_id) && (Boolean(s.bot_id) || patch.deferWhenOffline === true)
+      if (isBusy || offlineDeferred) {
         if (patch.whenIdle !== true) {
           throw new ProtocolError(
             'E_CONFLICT',
@@ -2544,7 +2654,7 @@ export class Hub {
             try { link.notify('node.session.title_sync', { sessionId, title: patch.title }) } catch { /* best-effort */ }
           }
         }
-        const merged = this.queueDeferredConfig(sessionId, s.device_id, devicePatch)
+        const merged = this.queueDeferredConfig(sessionId, s.device_id, devicePatch, { detachWorkspaceReset: patch.detachWorkspaceReset })
         return {
           session: titleMeta ?? ((await this.store.getMeta(sessionId)) as SessionMeta),
           deferred: true,
@@ -2556,8 +2666,17 @@ export class Hub {
         const existing = this.pendingSessionConfigs.get(sessionId)
         if (existing) {
           const remaining = subtractAppliedConfig(existing.config, devicePatch)
-          if (remaining) this.pendingSessionConfigs.set(sessionId, { deviceId: s.device_id, config: remaining, retries: 0 })
-          else this.clearPendingSessionConfig(sessionId)
+          const keepDetach = existing.detachWorkspaceReset === true && remaining?.cwd !== undefined
+          if (remaining) {
+            this.pendingSessionConfigs.set(sessionId, {
+              deviceId: s.device_id,
+              config: remaining,
+              retries: 0,
+              ...(keepDetach ? { detachWorkspaceReset: true } : {}),
+            })
+          } else {
+            this.clearPendingSessionConfig(sessionId)
+          }
         }
         return { session: saved }
       } catch (e) {
@@ -2572,7 +2691,7 @@ export class Hub {
                 try { link.notify('node.session.title_sync', { sessionId, title: patch.title }) } catch { /* best-effort */ }
               }
             }
-            const merged = this.queueDeferredConfig(sessionId, s.device_id, devicePatch)
+            const merged = this.queueDeferredConfig(sessionId, s.device_id, devicePatch, { detachWorkspaceReset: patch.detachWorkspaceReset })
             this.schedulePendingConfigFlush(sessionId, 500)
             return {
               session: titleMeta ?? ((await this.store.getMeta(sessionId)) as SessionMeta),
@@ -3816,8 +3935,8 @@ export class Hub {
       30_000,
     )
     const [rows, archivedRows, projects] = await Promise.all([
-      this.db.query<{ id: string; agent_id: string; engine_ref: string; project_id: string | null }>(
-        `SELECT id, agent_id, engine_ref, project_id FROM sessions WHERE device_id=$1 AND engine_ref IS NOT NULL AND state <> 'archived'`,
+      this.db.query<{ id: string; agent_id: string; engine_ref: string; project_id: string | null; project_pin: string | null }>(
+        `SELECT id, agent_id, engine_ref, project_id, project_pin FROM sessions WHERE device_id=$1 AND engine_ref IS NOT NULL AND state <> 'archived'`,
         [deviceId],
       ).then((r) => r.rows),
       this.db.query<{ id: string }>(
@@ -3829,8 +3948,8 @@ export class Hub {
         [deviceId],
       ).then((r) => r.rows),
     ])
-    const existingByRef = new Map<string, { id: string; projectId: string | null }>()
-    for (const r of rows) existingByRef.set(`${r.agent_id}\u0000${r.engine_ref}`, { id: r.id, projectId: r.project_id })
+    const existingByRef = new Map<string, { id: string; projectId: string | null; projectPin: string | null }>()
+    for (const r of rows) existingByRef.set(`${r.agent_id}\u0000${r.engine_ref}`, { id: r.id, projectId: r.project_id, projectPin: r.project_pin })
     const archivedIds = new Set(archivedRows.map((r) => r.id))
     const projectById = new Map(projects.map((p) => [p.id, p]))
     return {
@@ -3839,8 +3958,10 @@ export class Hub {
         const rawImportedId = s.importedSessionId && !archivedIds.has(s.importedSessionId) ? s.importedSessionId : undefined
         const linkedId = linked?.id ?? rawImportedId
         const { importedSessionId: _drop, ...rest } = s
-        const matchedProj = (linked?.projectId ? projectById.get(linked.projectId) : undefined)
-          ?? (s.cwd ? pickDeepestProject(projects, s.cwd) : undefined)
+        const matchedProj = linked?.projectPin === 'detached'
+          ? undefined
+          : (linked?.projectId ? projectById.get(linked.projectId) : undefined)
+            ?? (s.cwd ? pickDeepestProject(projects, s.cwd) : undefined)
         return {
           ...rest,
           ...(linkedId ? { importedSessionId: linkedId } : {}),
@@ -4584,7 +4705,13 @@ export class Hub {
       deviceId, agentId: s.agent_id, mode: 'resume', engineRef: forkRef, sessionId: newId('ses'),
       ...(s.title ? { title: `${s.title} (fork)` } : {}), startedBy: 'you', permissionMode: 'read', writes: false,
       ...(s.cwd ? { cwd: s.cwd } : {}),
-      ...(forkProjectId ? { projectId: forkProjectId } : s.no_project ? { noProject: true } : {}),
+      ...(forkProjectId
+        ? { projectId: forkProjectId }
+        : s.project_pin === 'detached'
+          ? { projectPin: 'detached' as const, noProject: true }
+          : s.no_project
+            ? { noProject: true }
+            : {}),
       ...(s.model ? { model: s.model } : {}),
       ...(s.effort ? { effort: s.effort } : {}),
       lazy: true,

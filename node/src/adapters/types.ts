@@ -235,6 +235,8 @@ export interface ConfigureSessionOptions {
 
 export interface ConfigureSessionResult {
   hotSwitched?: boolean | undefined
+  model?: string | undefined
+  effort?: string | undefined
   planMode?: boolean | undefined
   modeId?: string | undefined
   permissionMode?: PermissionTier | undefined
@@ -266,6 +268,10 @@ export interface AdapterSession {
   engineRef(): string | undefined
   /** Resolves when the engine ref is known (or `undefined` if the engine died first). */
   whenEngineRef(): Promise<string | undefined>
+  /** Effective canonical model currently active on this live session (e.g. after ACP composite-ID normalization). */
+  currentModel?(): string | undefined
+  /** Effective reasoning effort currently active on this live session. */
+  currentEffort?(): string | undefined
   state(): AdapterSessionState
   /** True while a turn runs (steer possible). */
   canSteer(): boolean

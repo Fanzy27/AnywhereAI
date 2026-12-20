@@ -79,12 +79,38 @@ export const InputAttachmentSchema = looseObject({
 })
 export type InputAttachment = z.infer<typeof InputAttachmentSchema>
 
+export const MESSAGE_MENTION_LIMIT = 20
+
+/** Structured `@` mention reference attached to a user message so exact `sessionId` / `agentId` survives end-to-end across duplicate titles. */
+export const MessageMentionRefSchema = looseObject({
+  kind: z.enum(['session', 'agent']),
+  /** Exact target ID: sessionId (`ses_...`) for `session`, or agentId for `agent`. */
+  id: Id,
+  /** Clean display label inserted into user-visible text (session title or agent name). */
+  label: z.string().min(1).max(500),
+  /** Optional owning project id for cross-project disambiguation. */
+  projectId: Id.optional(),
+  /** Optional owning project name. */
+  projectName: z.string().max(200).optional(),
+  /** Optional working directory of the referenced session. */
+  cwd: z.string().max(2_000).optional(),
+  /** Optional owning agent id of the referenced session. */
+  agentId: Id.optional(),
+  /** Optional owning agent name of the referenced session. */
+  agentName: z.string().max(200).optional(),
+  /** Optional device name for multi-device disambiguation. */
+  deviceName: z.string().max(200).optional(),
+})
+export type MessageMentionRef = z.infer<typeof MessageMentionRefSchema>
+
 export const DeliverParamsSchema = looseObject({
   sessionId: Id,
   /** UUID; retries of one logical input MUST reuse it (OAR rule). */
   inputId: Uuid,
   text: LongText,
   attachments: z.array(InputAttachmentSchema).max(50).optional(),
+  /** Optional structured `@` mention targets (e.g. referenced sessions with exact `sessionId`) attached to this user message. */
+  references: z.array(MessageMentionRefSchema).max(MESSAGE_MENTION_LIMIT).optional(),
   when: DeliverWhenSchema.default('now'),
   /** Explicit opt-in for `steer=false` runtimes when `when='interrupt'`: cancel the current turn first, then send. */
   stopAndSend: z.boolean().optional(),

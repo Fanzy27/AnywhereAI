@@ -16,6 +16,8 @@ const HINTS: Partial<Record<string, string>> = {
   E_FORBIDDEN: 'Not allowed for this token or device permission tier. Ask the user.',
   E_RATE_LIMITED: 'Too many calls; slow down and retry after details.retryAfterMs.',
   E_AGENT_UNAVAILABLE: 'Executor/channel unavailable (infrastructure or auth issue, not a task bug). Do NOT repeatedly create new tasks; switch to another healthy executor or report once.',
+  E_MODEL_UNSUPPORTED: 'The requested model is not supported by this agent. Check the agent catalog and choose a supported model instead of treating the agent as offline.',
+  E_EFFORT_UNSUPPORTED: 'The requested reasoning effort is not supported by the selected model or agent. Choose a supported effort level from the agent catalog or omit effort.',
   E_ALREADY_LAUNCHED: 'This todo already has an active bound session/task. Inspect or continue that session instead of launching a duplicate task.',
 }
 

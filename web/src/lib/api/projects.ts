@@ -241,6 +241,11 @@ export interface CreateProjectResponse {
   collectedSessionIds: string[]
 }
 
+export interface SetSessionProjectResponse {
+  session: SessionMeta
+  workspaceReset?: 'applied' | 'deferred'
+}
+
 export interface DeleteProjectResponse {
   deleted: true
   alreadyDeleted?: boolean
@@ -349,8 +354,21 @@ export function createProjectsApi(client: HubClient) {
       )
     },
 
+    async setSessionProjectDetailed(sessionId: string, input: PatchSessionProjectInput): Promise<SetSessionProjectResponse> {
+      const res = await client.patch<{ session: SessionMeta; workspaceReset?: 'applied' | 'deferred' }>(
+        `/api/v1/sessions/${encodeURIComponent(sessionId)}/project`,
+        input,
+      )
+      return {
+        session: res.session,
+        ...(res.workspaceReset === 'applied' || res.workspaceReset === 'deferred'
+          ? { workspaceReset: res.workspaceReset }
+          : {}),
+      }
+    },
+
     async setSessionProject(sessionId: string, input: PatchSessionProjectInput): Promise<SessionMeta> {
-      const res = await client.patch<{ session: SessionMeta }>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/project`, input)
+      const res = await this.setSessionProjectDetailed(sessionId, input)
       return res.session
     },
 

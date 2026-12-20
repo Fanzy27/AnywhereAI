@@ -1087,7 +1087,11 @@ export class ExternalBotService {
    * Deliver a chat message into an External Bot's durable session timeline and schedule a cold wakeup job.
    * Called from `Hub.deliver` when `s.bot_id && s.executor_kind === 'external-mcp'`.
    */
-  async deliverToSession(s: SessionRow, input: DeliverInput): Promise<DeliverResult & { delivery: 'landed' | 'rejected' }> {
+  async deliverToSession(
+    s: SessionRow,
+    input: DeliverInput,
+    opts?: { preTurnContext?: string; authorizedReferences?: DeliverInput['references'] },
+  ): Promise<DeliverResult & { delivery: 'landed' | 'rejected' }> {
     const botId = s.bot_id
     if (!botId) {
       throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no bound external bot')
@@ -1100,6 +1104,7 @@ export class ExternalBotService {
       t: input.text,
       w: input.when,
       a: input.attachments ?? null,
+      ...(input.references?.length ? { r: input.references } : {}),
       o: input.origin ?? null,
       ...(input.preview !== undefined && input.preview.trim() !== '' ? { p: input.preview.trim().slice(0, 400) } : {}),
       ...(input.hidden === true ? { h: true } : {}),
@@ -1110,6 +1115,7 @@ export class ExternalBotService {
       text: input.text,
       when: input.when,
       ...(input.attachments ? { attachments: input.attachments } : {}),
+      ...(input.references?.length ? { references: input.references } : {}),
       ...(input.origin ? { origin: input.origin } : {}),
       ...(input.preview !== undefined && input.preview.trim() !== '' ? { preview: input.preview.trim().slice(0, 400) } : {}),
       ...(input.hidden === true ? { hidden: true } : {}),
@@ -1147,16 +1153,23 @@ export class ExternalBotService {
       }])
     }
 
+    const preTurnPrefix = opts?.preTurnContext?.trim()
+    const effectivePromptText = preTurnPrefix
+      ? (input.text.trim() === '' ? preTurnPrefix : `${preTurnPrefix}\n\n${input.text}`)
+      : input.text
+
+    const jobReferences = opts && 'authorizedReferences' in opts ? opts.authorizedReferences : input.references
     const job = await this.enqueueJob({
       botId,
       sessionId: s.id,
       clientMessageId: cmid,
       sourceKind: 'user_message',
-      promptText: input.text,
+      promptText: effectivePromptText,
       maxAttempts: 1 + Number(conn.max_retries),
       metadata: {
         inputId,
         ...(input.origin ? { origin: input.origin } : {}),
+        ...(jobReferences?.length ? { references: jobReferences } : {}),
         ...(input.hidden === true ? { hidden: true } : {}),
       },
     })

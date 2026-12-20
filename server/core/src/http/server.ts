@@ -17,7 +17,7 @@ import fastifyWebsocket from '@fastify/websocket'
 import { z } from 'zod'
 import { terminalRoutes } from './terminals.ts'
 import {
-  ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, ATTACHMENT_LIMITS, ATTACHMENT_RETENTION_LIMITS, DeliverWhenSchema, DeliveryModeSchema, AskModeSchema, deliveryCapabilitiesOf, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema, BotCreateParamsSchema, TaskStateSchema, SessionPrivacySchema,
+  ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, ATTACHMENT_LIMITS, ATTACHMENT_RETENTION_LIMITS, MESSAGE_MENTION_LIMIT, MessageMentionRefSchema, DeliverWhenSchema, DeliveryModeSchema, AskModeSchema, deliveryCapabilitiesOf, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema, BotCreateParamsSchema, TaskStateSchema, SessionPrivacySchema,
   AgentScanParamsSchema, AgentSetEnabledParamsSchema,
   FILE_CHUNK_DEFAULT_BYTES, FILE_CHUNK_MAX_BYTES, FILE_RAW_MAX_BYTES, FILE_DOWNLOAD_MAX_BYTES, fileMimeTypeForPath,
   type AgentCapabilities, type ErrorObject, type JsonValue, type ResultOf, type StreamMsg,
@@ -91,6 +91,7 @@ const MessageBody = z.object({
   clientMessageId: Id.optional(),
   inputId: z.uuid().optional(),
   attachments: z.array(InputAttachmentSchema).max(ATTACHMENT_LIMITS.maxCount).optional(),
+  references: z.array(MessageMentionRefSchema).max(MESSAGE_MENTION_LIMIT).optional(),
   origin: InputOriginSchema.optional(),
   keepHumanLease: z.boolean().optional(),
 }).refine((v) => v.text.trim().length > 0 || (v.attachments?.length ?? 0) > 0, {
@@ -1897,6 +1898,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       ...(b.clientMessageId !== undefined ? { clientMessageId: b.clientMessageId } : {}),
       ...(b.inputId !== undefined ? { inputId: b.inputId } : {}),
       ...(b.attachments !== undefined ? { attachments: b.attachments } : {}),
+      ...(b.references?.length ? { references: b.references } : {}),
       ...(b.keepHumanLease !== undefined ? { keepHumanLease: b.keepHumanLease } : {}),
       origin: b.origin ?? { kind: 'user' },
     })

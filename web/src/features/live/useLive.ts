@@ -16,7 +16,7 @@ import type { PendingRequestSummary } from '../../../../packages/protocol/src/re
 import { mapAgent, mapDevice, mapProjectBoard, mapSession, parseProjectsResponse, parseTasks, wireAgentId, type HubAgent, type HubDevice, type MappedSession, type MappedTask } from '../../lib/api/mappers'
 import { isVisibleLiveSession, patchCachedSessionMeta, removeCachedSession, sessionAnswerKey, stripHeavySessionListFields } from './liveSessionHelpers'
 export { isVisibleLiveSession, patchCachedSessionMeta, removeCachedSession, sessionAnswerKey, stripHeavySessionListFields }
-import type { DeliverResult, SessionEvent, SessionMeta, SessionQueueState } from '../../lib/api/protocol'
+import type { DeliverResult, MessageMentionRef, SessionEvent, SessionMeta, SessionQueueState } from '../../lib/api/protocol'
 import type { InputAttachment } from '../../../../packages/protocol/src/deliver.ts'
 import type { ConnState } from '../../lib/api/stream'
 import { clientStream, type ClientStreamState } from '../../lib/api/clientStream'
@@ -615,6 +615,7 @@ export interface LiveSendOptions {
   mode?: 'interrupt' | 'queue'
   stopAndSend?: boolean
   keepHumanLease?: boolean
+  references?: MessageMentionRef[]
 }
 
 export interface LiveSession {
@@ -894,6 +895,7 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
       clientMessageId: `cm_${inputId}`,
       origin: { kind: 'user' },
       ...(attachments?.length ? { attachments } : {}),
+      ...(opts?.references?.length ? { references: opts.references } : {}),
     }, { idempotentRetry: true, retries: 2 })
     if (isQueueIntent) {
       const outcome = req.then<'queued' | 'not_queued', 'not_queued'>(

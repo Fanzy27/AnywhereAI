@@ -8,7 +8,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, ChevronDown, Copy, KeyRound, RefreshCw, Terminal } from 'lucide-react'
-import type { Agent, Device, ProjectView } from '../../data/types'
+import type { Agent, Device, ProjectView, Session } from '../../data/types'
 import type { Effort } from '../../lib/agentAdapter'
 import type { UserAttachment } from '../../lib/agentEvents'
 import { useT } from '../../lib/i18n'
@@ -19,7 +19,7 @@ import { errText } from '../live/errors'
 import { patchAgentPreferences, recheckAgentAuth, type AgentPreferencePatch } from '../live/useLive'
 import { useAgentCatalog } from '../../lib/api/catalog'
 import { useAgentCommands } from '../../lib/api/commands'
-import type { AgentModeDecl } from '../../lib/api/protocol'
+import type { AgentModeDecl, MessageMentionRef } from '../../lib/api/protocol'
 import { permissionCatalogFor } from '../../../../packages/protocol/src/permission-modes.ts'
 import { AgentLoginModal } from './AgentLoginModal'
 import { Composer } from './Composer'
@@ -29,6 +29,7 @@ import { deriveDraftPermissionTier, matchesProjectDefaultAgent, resolveDraftMatc
 import { permissionEngineOf, permissionLabel, permissionView } from './permissionLabel'
 import { buildLoginTerminalCommand } from './terminalHandoff'
 import { defaultPrefs, type Draft } from './useChatRuns'
+import { normalizeMentionRefs, reconcileMentionReferences } from './mentionRefs'
 import { BrandIcon, Button, Dot, brandOfAgent, cx, platformIcon } from '../../ui'
 import { isBot } from './botUi'
 import './chat-draft.css'
@@ -41,6 +42,7 @@ export interface DraftStart { cwd?: string; projectId?: string; permissionMode: 
 export interface DraftAgentSwitchCarry {
   text: string
   attachments: UserAttachment[]
+  references?: MessageMentionRef[]
   cwd?: string
   matchedProjectId?: string
 }
@@ -54,10 +56,13 @@ function presenceOf(agent: Agent, device: Device | undefined, online: boolean): 
 export function DraftSession({
   agent,
   availableAgents,
+  mentionAgents,
+  mentionSessions,
   projects,
   lockedProject,
   initialText,
   initialAttachments,
+  initialReferences,
   initialCwd,
   initialPermissionMode,
   initialModel,
@@ -72,6 +77,9 @@ export function DraftSession({
   agent: Agent
   /** Selectable execution agents surfaced in the top Agent switcher capsule. */
   availableAgents?: readonly Agent[]
+  /** Optional full visible agent/session lists for `@` mention autocomplete. */
+  mentionAgents?: readonly Agent[]
+  mentionSessions?: readonly Session[]
   /** Active projects used to populate unlocked workspace choices and auto-attribute the created session by `cwd`. */
   projects?: readonly ProjectView[]
   /** Initial seed project when opened from a project's `+` button (pre-fills `cwd` & defaults without locking workspace). */
@@ -79,6 +87,7 @@ export function DraftSession({
   /** A first message whose session failed to open or carried across agent switch. */
   initialText?: string
   initialAttachments?: UserAttachment[]
+  initialReferences?: MessageMentionRef[]
   initialCwd?: string
   initialPermissionMode?: 'read' | 'write' | 'full'
   initialModel?: string
@@ -86,7 +95,7 @@ export function DraftSession({
   initialPlanMode?: boolean
   initialModeId?: string
   /** Send pressed: the chat page enters the conversation at once, then creates the session and delivers the message. */
-  onStart: (start: DraftStart, firstMessage: string, attachments?: UserAttachment[]) => void
+  onStart: (start: DraftStart, firstMessage: string, attachments?: UserAttachment[], references?: MessageMentionRef[]) => void
   /** Switch to another execution agent while preserving unsent text, attachments, and same-device working directory. */
   onSelectAgent?: (nextAgent: Agent, carry: DraftAgentSwitchCarry) => void
   /** Notifies the chat page whenever the chosen working directory resolves to a different real project (or none). */
@@ -103,18 +112,29 @@ export function DraftSession({
   const engine = useMemo(() => permissionEngineOf(agent), [agent])
 
   const draftStorageKey = `aa.draft-session.v1:${agent.id}:${lockedProject?.id ?? ''}`
+  const draftRefsStorageKey = `${draftStorageKey}:refs`
   const [draft, setDraft] = useState<Draft>(() => {
-    if (initialText || initialAttachments?.length) {
-      return { text: initialText ?? '', attachments: initialAttachments ?? [] }
+    if (initialText || initialAttachments?.length || initialReferences?.length) {
+      const refs = normalizeMentionRefs(initialReferences)
+      return { text: initialText ?? '', attachments: initialAttachments ?? [], ...(refs.length ? { references: refs } : {}) }
     }
     try {
       const savedText = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(draftStorageKey) : null
-      if (savedText) return { text: savedText, attachments: [] }
+      if (savedText) {
+        let savedRefs: MessageMentionRef[] = []
+        try {
+          const savedRefsRaw = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(draftRefsStorageKey) : null
+          if (savedRefsRaw) savedRefs = reconcileMentionReferences(savedText, normalizeMentionRefs(JSON.parse(savedRefsRaw)))
+        } catch { /* ignore corrupt ref payload without losing draft text */ }
+        return { text: savedText, attachments: [], ...(savedRefs.length ? { references: savedRefs } : {}) }
+      }
     } catch { /* storage blocked */ }
     return { text: '', attachments: [] }
   })
   const draftTextRef = useRef(draft.text)
   draftTextRef.current = draft.text
+  const draftRefsRef = useRef(draft.references)
+  draftRefsRef.current = draft.references
   const submittedRef = useRef(false)
   const switchedOutRef = useRef(false)
   const flushDraftSession = () => {
@@ -122,14 +142,21 @@ export function DraftSession({
     try {
       if (typeof sessionStorage === 'undefined') return
       const cur = draftTextRef.current
-      if (cur.trim()) sessionStorage.setItem(draftStorageKey, cur)
-      else sessionStorage.removeItem(draftStorageKey)
+      const refs = normalizeMentionRefs(draftRefsRef.current)
+      if (cur.trim()) {
+        sessionStorage.setItem(draftStorageKey, cur)
+        if (refs.length > 0) sessionStorage.setItem(draftRefsStorageKey, JSON.stringify(refs))
+        else sessionStorage.removeItem(draftRefsStorageKey)
+      } else {
+        sessionStorage.removeItem(draftStorageKey)
+        sessionStorage.removeItem(draftRefsStorageKey)
+      }
     } catch { /* storage blocked */ }
   }
   useEffect(() => {
     flushDraftSession()
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draft.text, draftStorageKey])
+  }, [draft.text, draft.references, draftStorageKey])
   useEffect(() => {
     const onPageHide = () => flushDraftSession()
     window.addEventListener('pagehide', onPageHide)
@@ -341,11 +368,17 @@ export function DraftSession({
     closeAgentMenu(true)
     if (candidate.id === agent.id || !onSelectAgent) return
     switchedOutRef.current = true
-    try { if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(draftStorageKey) } catch { /* ignore */ }
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.removeItem(draftStorageKey)
+        sessionStorage.removeItem(draftRefsStorageKey)
+      }
+    } catch { /* ignore */ }
     const sameDevice = (!candidate.deviceId && !agent.deviceId) || Boolean(candidate.deviceId && agent.deviceId && candidate.deviceId === agent.deviceId)
     onSelectAgent(candidate, {
       text: draft.text,
       attachments: draft.attachments,
+      ...(draft.references?.length ? { references: draft.references } : {}),
       ...(sameDevice && cwd ? { cwd } : {}),
       ...(sameDevice && matchedProject ? { matchedProjectId: matchedProject.id } : {}),
     })
@@ -387,12 +420,18 @@ export function DraftSession({
     toast(t('cx.cmd.needsSession', { command: '/' + command }), { tone: 'danger' })
   }
 
-  const submit = (text: string, attachments: UserAttachment[]) => {
+  const submit = (text: string, attachments: UserAttachment[], _when?: 'now' | 'after_turn' | 'interrupt', opts?: { references?: MessageMentionRef[] }) => {
     const body = text.trim()
     if (!body && attachments.length === 0) return
     if (liveOn && !agent.deviceId) { toast(t('live.chat.noDevice'), { tone: 'danger' }); return }
     submittedRef.current = true
-    try { if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(draftStorageKey) } catch { /* ignore */ }
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.removeItem(draftStorageKey)
+        sessionStorage.removeItem(draftRefsStorageKey)
+      }
+    } catch { /* ignore */ }
+    const refs = opts?.references?.length ? opts.references : undefined
     // No waiting here: the chat page opens the conversation immediately, so there is no intermediate "opening" screen.
     onStart(
       {
@@ -406,6 +445,7 @@ export function DraftSession({
       },
       body,
       attachments.length ? attachments : undefined,
+      refs,
     )
   }
 
@@ -692,6 +732,9 @@ export function DraftSession({
             hint: t('cx.model.current'),
           }}
           footerControls={liveOn && agent.deviceId ? <WorkspaceControl deviceId={agent.deviceId} cwd={cwd} disabled={false} projects={deviceProjects} onChange={setCwd} /> : undefined}
+          mentionAgents={mentionAgents}
+          mentionSessions={mentionSessions}
+          mentionProjects={projects}
           attachDisabled={offlineReason}
           allowNew={false}
         />

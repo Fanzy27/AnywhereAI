@@ -177,6 +177,8 @@ export type CollectProjectSessionsInput = z.infer<typeof CollectProjectSessionsI
 export const PatchSessionProjectInputSchema = looseObject({
   projectId: Id.nullable(),
   pin: ProjectPinSchema.optional(),
+  /** When detaching (`projectId: null`, `pin: 'detached'`), reset `cwd` back to the device default workspace if it still sits inside the previous project. When omitted, automatically resets only fresh 0-turn idle sessions (preserving `cwd` and engine context for active or multi-turn sessions); pass `true` to force reset or `false` to keep `cwd`. */
+  resetWorkspace: z.boolean().optional(),
 })
 export type PatchSessionProjectInput = z.infer<typeof PatchSessionProjectInputSchema>
 

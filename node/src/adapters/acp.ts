@@ -39,7 +39,7 @@ import {
 import { cleanEnv, findExecutable, probeVersion, resolveSpawnLaunch } from './env.ts'
 import { DraftEmitter } from './emitter.ts'
 import { clampChars } from '../link/sanitize.ts'
-import { AcpJsonRpcPeer, type AcpRequestContext } from './acp-peer.ts'
+import { AcpConnectionClosedError, AcpJsonRpcPeer, AcpRpcError, type AcpRequestContext } from './acp-peer.ts'
 import {
   commandsForAcpSpec,
   getAcpAgentSpec,
@@ -444,6 +444,106 @@ function configOptionsOf(raw: unknown): ConfigOption[] {
 const categoryOf = (o: ConfigOption): string => o.category ?? o.id
 const findOption = (opts: readonly ConfigOption[], category: string): ConfigOption | undefined =>
   opts.find((o) => categoryOf(o) === category || o.id === category)
+
+const EFFORT_OPTION_KEYS = ['thought_level', 'reasoning_effort', 'model_reasoning_effort', 'effort', 'reasoning'] as const
+const EFFORT_OPTION_KEY_SET = new Set<string>(EFFORT_OPTION_KEYS)
+const KNOWN_REASONING_EFFORT_VALUES = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+
+function findEffortOption(opts: readonly ConfigOption[]): ConfigOption | undefined {
+  for (const key of EFFORT_OPTION_KEYS) {
+    const found = findOption(opts, key)
+    if (found) return found
+  }
+  return undefined
+}
+
+/**
+ * Split composite ACP model IDs such as `gpt-5.4[xhigh]` or `gpt-5.4/xhigh` into base model + reasoning effort
+ * when the session advertises `configOptions` (e.g. `codex-acp` where `configOptions[model]` only accepts base IDs
+ * and effort must be sent via `reasoning_effort`). Never splits exact advertised model IDs, Claude `[1m]` context
+ * suffixes, or legitimate `provider/model` IDs such as `qwen/max`, `google/ultra`, or `openrouter/auto`.
+ */
+export function parseCompositeModelEffort(
+  modelId: string,
+  config: readonly ConfigOption[] = [],
+  opts: { allowWithoutConfig?: boolean; knownBaseIds?: ReadonlySet<string>; ignoreExactModelOption?: boolean } = {},
+): { baseModel: string; effort: string } | undefined {
+  const trimmed = modelId.trim()
+  if (!trimmed) return undefined
+  const modelOpt = findOption(config, 'model')
+  if (!opts.ignoreExactModelOption && modelOpt?.options?.some((o) => o.value === trimmed)) return undefined
+
+  const bracketMatch = /^(.+)\[([A-Za-z0-9_-]+)\]$/.exec(trimmed)
+  const slashMatch = bracketMatch ? null : /^(.+)\/([A-Za-z0-9_-]+)$/.exec(trimmed)
+  const match = bracketMatch ?? slashMatch
+  if (!match) return undefined
+  const isSlash = slashMatch !== null
+  const baseModel = match[1]!.trim()
+  const rawEffort = match[2]!.trim()
+  if (!baseModel || !rawEffort) return undefined
+
+  const effortOpt = findEffortOption(config)
+  const effortLower = rawEffort.toLowerCase()
+  const effortOptions = effortOpt?.options ?? []
+  const matchedAdvertised = effortOptions.find((o) => o.value.toLowerCase() === effortLower)?.value
+  const isKnownEffort = KNOWN_REASONING_EFFORT_VALUES.has(effortLower)
+  if (matchedAdvertised === undefined && !isKnownEffort) return undefined
+
+  const baseKnownInConfig = Boolean(modelOpt?.options?.some((o) => o.value === baseModel))
+  const baseKnownInSet = Boolean(opts.knownBaseIds?.has(baseModel))
+  const hasSeparateConfig = effortOpt !== undefined || modelOpt !== undefined
+  if (isSlash) {
+    // Single-slash IDs like `qwen/max`, `google/ultra`, `openrouter/auto`, `deepseek/high` are legitimate
+    // `provider/model` identifiers and must NEVER be split unless `baseModel` is a known base model
+    // (or `provider/model/effort` already carries a provider prefix AND a known reasoning effort suffix).
+    if (!baseKnownInConfig && !baseKnownInSet) {
+      if (!baseModel.includes('/') || !isKnownEffort) return undefined
+      if (!hasSeparateConfig && !opts.allowWithoutConfig) return undefined
+    }
+  } else if (!baseKnownInConfig && !baseKnownInSet && !hasSeparateConfig && !opts.allowWithoutConfig) {
+    return undefined
+  }
+
+  return {
+    baseModel,
+    effort: matchedAdvertised ?? effortLower,
+  }
+}
+
+function collectCompositeSlashBases(ids: readonly string[], effortOpt: ConfigOption | undefined): Set<string> {
+  const exactSet = new Set(ids)
+  const counts = new Map<string, number>()
+  const effortOpts = effortOpt?.options ?? []
+  for (const id of ids) {
+    const m = /^(.+)\/([A-Za-z0-9_-]+)$/.exec(id.trim())
+    if (!m) continue
+    const base = m[1]!.trim()
+    const eff = m[2]!.trim().toLowerCase()
+    if (!base || !eff) continue
+    const validEff = KNOWN_REASONING_EFFORT_VALUES.has(eff) || effortOpts.some((o) => o.value.toLowerCase() === eff)
+    if (!validEff) continue
+    counts.set(base, (counts.get(base) ?? 0) + 1)
+  }
+  const known = new Set<string>()
+  for (const [base, count] of counts) {
+    if (count >= 2 || exactSet.has(base)) known.add(base)
+  }
+  return known
+}
+
+function isAcpTransportOrAuthError(e: unknown): boolean {
+  // Any non-JSON-RPC error from `setOption` (process crash/exit, SIGKILL, SSH drop, peer not running,
+  // stream close, timeout, capacity error) is a transport/runtime failure — never an unsupported model/effort.
+  if (!(e instanceof AcpRpcError)) return true
+  if (
+    e.code === -32000
+    || /auth(?:entication)?\s+required|not logged in|unauthenticated|login\s+required|token[_\s-]?(?:expired|revoked)|invalid[_\s-]?api[_\s-]?key/i.test(e.message)
+  ) {
+    return true
+  }
+  if (/ACP request timed out|timed?\s*out/i.test(e.message)) return true
+  return false
+}
 
 interface Listed {
   models: ModelInfo[]
@@ -1359,6 +1459,8 @@ class AcpSession implements AdapterSession {
 
   engineRef(): string | undefined { return this.acpId }
   whenEngineRef(): Promise<string | undefined> { return Promise.resolve(this.acpId) }
+  currentModel(): string | undefined { return this.model }
+  currentEffort(): string | undefined { return this.effort }
   state(): 'idle' | 'running' | 'closed' { return this.dead ? 'closed' : this.running ? 'running' : 'idle' }
   canSteer(): boolean { return false }
   activeTasks(): number { return this.bgTasks.size }
@@ -3026,34 +3128,117 @@ class AcpHost {
     const config = configOptionsOf(reply?.['configOptions'])
     const modelOption = findOption(config, 'model')
     const fromConfig = (modelOption?.options ?? []).map((o): ModelInfo => ({ id: o.value, name: o.name ?? o.value }))
-    const rawModels = fromList.length > 0 ? fromList : fromConfig
-    const rawCurrentModel =
-      (typeof modelsRaw?.['currentModelId'] === 'string' && modelsRaw['currentModelId'])
-      || modelOption?.currentValue
-      || undefined
-    if (rawModels.length === 0 && config.length === 0 && !rawCurrentModel) return
+    const legacyCurrentModel =
+      typeof modelsRaw?.['currentModelId'] === 'string' && modelsRaw['currentModelId']
+        ? modelsRaw['currentModelId']
+        : undefined
 
     const nextConfig = config.length > 0 ? config : this.listed.config
-    const nextRawModels = rawModels.length > 0 ? rawModels : this.listed.rawModels
+    const effortOpt = findEffortOption(nextConfig)
 
-    if (this.opts.dialect?.transformModels && nextRawModels.length > 0) {
-      const transformed = this.opts.dialect.transformModels(nextRawModels, rawCurrentModel)
-      this.listed = {
-        models: transformed.models,
-        rawModels: nextRawModels,
-        config: nextConfig,
-        ...(transformed.model ? { currentModel: transformed.model } : this.listed.currentModel ? { currentModel: this.listed.currentModel } : {}),
-        ...(transformed.effort ? { currentEffort: transformed.effort } : this.listed.currentEffort ? { currentEffort: this.listed.currentEffort } : {}),
+    if (this.opts.dialect?.transformModels) {
+      const rawModels = fromList.length > 0 ? fromList : fromConfig
+      const rawCurrentModel = legacyCurrentModel || modelOption?.currentValue || undefined
+      if (rawModels.length === 0 && config.length === 0 && !rawCurrentModel) return
+      const nextRawModels = rawModels.length > 0 ? rawModels : this.listed.rawModels
+      if (nextRawModels.length > 0) {
+        const transformed = this.opts.dialect.transformModels(nextRawModels, rawCurrentModel)
+        this.listed = {
+          models: transformed.models,
+          rawModels: nextRawModels,
+          config: nextConfig,
+          ...(transformed.model ? { currentModel: transformed.model } : this.listed.currentModel ? { currentModel: this.listed.currentModel } : {}),
+          ...(transformed.effort ? { currentEffort: transformed.effort } : this.listed.currentEffort ? { currentEffort: this.listed.currentEffort } : {}),
+        }
+        return
       }
-      return
     }
+
+    // Modern ACP servers (e.g. codex-acp) may send BOTH legacy `models.availableModels` with composite IDs
+    // (`gpt-5.4[high]` / `gpt-5.4/high`) AND canonical `configOptions[model]` with base IDs (`gpt-5.4`) plus a
+    // separate `reasoning_effort` / `thought_level` option. Prefer `configOptions[model]` whenever present because
+    // `session/set_config_option` only accepts values from `configOptions[model]`.
+    const fromListById = new Map(fromList.map((m) => [m.id, m]))
+    const compositeEffortsByBase = new Map<string, string[]>()
+    let effectiveRawModels: ModelInfo[]
+    if (fromConfig.length > 0) {
+      const configIds = new Set(fromConfig.map((m) => m.id))
+      for (const m of fromList) {
+        const split = parseCompositeModelEffort(m.id, nextConfig, { knownBaseIds: configIds })
+        if (!split || !configIds.has(split.baseModel)) continue
+        let list = compositeEffortsByBase.get(split.baseModel)
+        if (!list) {
+          list = []
+          compositeEffortsByBase.set(split.baseModel, list)
+        }
+        if (!list.includes(split.effort)) list.push(split.effort)
+      }
+      effectiveRawModels = fromConfig.map((m): ModelInfo => {
+        const exact = fromListById.get(m.id)
+        if (exact && m.name === m.id && exact.name && exact.name !== exact.id) {
+          return { ...m, name: exact.name }
+        }
+        return m
+      })
+    } else if (fromList.length > 0 && effortOpt !== undefined) {
+      // `configOptions[model]` omitted `options`, but a separate effort option exists and legacy `availableModels`
+      // may still list composite `model[effort]` / `model/effort` entries: collapse them cleanly into base models
+      // without splitting standalone `provider/model` IDs such as `qwen/max` or `openrouter/auto`.
+      const slashBaseIds = collectCompositeSlashBases(fromList.map((m) => m.id), effortOpt)
+      const grouped: ModelInfo[] = []
+      const seenBase = new Map<string, ModelInfo>()
+      for (const m of fromList) {
+        const split = parseCompositeModelEffort(m.id, nextConfig, { knownBaseIds: slashBaseIds })
+        if (!split) {
+          if (!seenBase.has(m.id)) {
+            const copy = { ...m }
+            seenBase.set(m.id, copy)
+            grouped.push(copy)
+          }
+          continue
+        }
+        let list = compositeEffortsByBase.get(split.baseModel)
+        if (!list) {
+          list = []
+          compositeEffortsByBase.set(split.baseModel, list)
+        }
+        if (!list.includes(split.effort)) list.push(split.effort)
+        if (!seenBase.has(split.baseModel)) {
+          const cleanName = (m.name ?? split.baseModel)
+            .replace(/\s*(?:\([^()]+\)|\[[^\]]+\])\s*$/, '')
+            .trim() || split.baseModel
+          const entry: ModelInfo = { id: split.baseModel, name: cleanName }
+          seenBase.set(split.baseModel, entry)
+          grouped.push(entry)
+        }
+      }
+      effectiveRawModels = grouped
+    } else {
+      effectiveRawModels = fromList
+    }
+
+    const parsedLegacyCurrent = legacyCurrentModel
+      ? parseCompositeModelEffort(legacyCurrentModel, nextConfig, {
+          knownBaseIds: new Set(effectiveRawModels.map((m) => m.id)),
+        })
+      : undefined
+    const rawCurrentModel =
+      modelOption?.currentValue
+      || parsedLegacyCurrent?.baseModel
+      || legacyCurrentModel
+      || undefined
+    const parsedCurrentEffort = effortOpt?.currentValue ?? parsedLegacyCurrent?.effort
+
+    if (effectiveRawModels.length === 0 && config.length === 0 && !rawCurrentModel) return
+
+    const nextRawModels = fromList.length > 0 ? fromList : (effectiveRawModels.length > 0 ? effectiveRawModels : this.listed.rawModels)
 
     // Preserve per-model effort lists discovered earlier (e.g. Cursor `cursor/list_available_models`,
     // Grok `x.ai/models/list`) so a `session/new` response for a single active model never strips or
     // smears that one model's `thought_level` options across every other model.
     const prevById = new Map(this.listed.models.map((m) => [m.id, m]))
-    const nextModels = rawModels.length > 0
-      ? rawModels.map((m): ModelInfo => {
+    const nextModels = effectiveRawModels.length > 0
+      ? effectiveRawModels.map((m): ModelInfo => {
           const prev = prevById.get(m.id)
           if (!prev) return m
           return {
@@ -3065,17 +3250,36 @@ class AcpHost {
           }
         })
       : this.listed.models
-    const effortOpt = findOption(nextConfig, 'thought_level') ?? findOption(nextConfig, 'effort')
-    const finalModels = effortOpt && (effortOpt.options ?? []).length > 0
+    const hasCompositePerModelEfforts = compositeEffortsByBase.size > 0
+    if (hasCompositePerModelEfforts) this.hasPerModelEfforts = true
+    const finalModels = (effortOpt && (effortOpt.options ?? []).length > 0) || hasCompositePerModelEfforts
       ? nextModels.map((m) => {
-          if (this.hasPerModelEfforts && rawCurrentModel && m.id !== rawCurrentModel) {
-            return m
+          const compositeEfforts = compositeEffortsByBase.get(m.id)
+          if (effortOpt && (effortOpt.options ?? []).length > 0 && (!this.hasPerModelEfforts || !rawCurrentModel || m.id === rawCurrentModel)) {
+            return {
+              ...m,
+              efforts: (effortOpt.options ?? []).map((o) => o.value),
+              ...(effortOpt.currentValue !== undefined ? { defaultEffort: effortOpt.currentValue } : {}),
+            }
           }
-          return {
-            ...m,
-            efforts: (effortOpt.options ?? []).map((o) => o.value),
-            ...(effortOpt.currentValue !== undefined ? { defaultEffort: effortOpt.currentValue } : {}),
+          if (compositeEfforts && compositeEfforts.length > 0) {
+            const defEff =
+              (m.id === rawCurrentModel && parsedCurrentEffort && compositeEfforts.includes(parsedCurrentEffort) ? parsedCurrentEffort : undefined)
+              ?? (compositeEfforts.includes('high') ? 'high' : compositeEfforts.includes('medium') ? 'medium' : compositeEfforts[0])
+            return {
+              ...m,
+              efforts: [...compositeEfforts],
+              ...(defEff !== undefined ? { defaultEffort: defEff } : {}),
+            }
           }
+          if (effortOpt && (effortOpt.options ?? []).length > 0 && !this.hasPerModelEfforts) {
+            return {
+              ...m,
+              efforts: (effortOpt.options ?? []).map((o) => o.value),
+              ...(effortOpt.currentValue !== undefined ? { defaultEffort: effortOpt.currentValue } : {}),
+            }
+          }
+          return m
         })
       : nextModels
 
@@ -3084,7 +3288,7 @@ class AcpHost {
       rawModels: nextRawModels,
       config: nextConfig,
       ...(rawCurrentModel ? { currentModel: rawCurrentModel } : this.listed.currentModel ? { currentModel: this.listed.currentModel } : {}),
-      ...(effortOpt?.currentValue ? { currentEffort: effortOpt.currentValue } : this.listed.currentEffort ? { currentEffort: this.listed.currentEffort } : {}),
+      ...(parsedCurrentEffort ? { currentEffort: parsedCurrentEffort } : this.listed.currentEffort ? { currentEffort: this.listed.currentEffort } : {}),
     }
   }
 
@@ -3578,7 +3782,10 @@ class AcpHost {
 
   async setOption(s: AcpSession, category: string, value: string): Promise<void> {
     const rpc = this.peer()
-    const option = findOption(s.config, category)
+    const isEffort = EFFORT_OPTION_KEY_SET.has(category)
+    const option = isEffort
+      ? (findEffortOption(s.config) ?? (s.config.length === 0 ? findEffortOption(this.listed.config) : undefined))
+      : findOption(s.config, category)
     if (option === undefined && category === 'model') {
       await rpc.request('session/set_model', { sessionId: s.acpId, modelId: value }, { timeoutMs: 15_000 })
       return
@@ -3587,9 +3794,17 @@ class AcpHost {
       await rpc.request('session/set_mode', { sessionId: s.acpId, modeId: value }, { timeoutMs: 15_000 })
       return
     }
+    let effectiveValue = value
+    if (category === 'model' && option !== undefined && !this.opts.dialect?.resolveWireModel) {
+      const split = parseCompositeModelEffort(value, s.config)
+      if (split && (!option.options || option.options.length === 0 || option.options.some((o) => o.value === split.baseModel))) {
+        effectiveValue = split.baseModel
+      }
+    }
+    const configId = option?.id ?? (isEffort ? (this.opts.dialect?.effortConfigId ?? category) : category)
     const reply = (await rpc.request(
       'session/set_config_option',
-      { sessionId: s.acpId, configId: option?.id ?? category, value },
+      { sessionId: s.acpId, configId, value: effectiveValue },
       { timeoutMs: 15_000 },
     )) as Record<string, unknown> | undefined
     const next = configOptionsOf(reply?.['configOptions'])
@@ -3790,9 +4005,10 @@ class AcpHost {
           s.model = targetModel
           if (targetEffort !== undefined) s.effort = targetEffort
         } catch (e) {
+          if (isAcpTransportOrAuthError(e)) throw e
           throw Object.assign(
             new Error(`ACP agent did not switch to model ${wireModelId}: ${e instanceof Error ? e.message : String(e)}`),
-            { code: 'E_MODEL_UNSUPPORTED' },
+            { code: 'E_MODEL_UNSUPPORTED', details: { model: wireModelId } },
           )
         }
         if (resolved?.separateEffort && targetEffort !== undefined) {
@@ -3800,9 +4016,10 @@ class AcpHost {
             await this.setOption(s, 'thought_level', targetEffort)
             s.effort = targetEffort
           } catch (e) {
+            if (isAcpTransportOrAuthError(e)) throw e
             throw Object.assign(
               new Error(`ACP agent did not accept effort ${targetEffort}: ${e instanceof Error ? e.message : String(e)}`),
-              { code: 'E_EFFORT_UNSUPPORTED' },
+              { code: 'E_EFFORT_UNSUPPORTED', details: { effort: targetEffort, ...(s.model ? { model: s.model } : {}) } },
             )
           }
         }
@@ -3810,25 +4027,85 @@ class AcpHost {
       return
     }
 
-    if (wantModel !== undefined && wantModel !== s.model) {
-      try {
-        await this.setOption(s, 'model', wantModel)
-        s.model = wantModel
-      } catch (e) {
-        throw Object.assign(
-          new Error(`ACP agent did not switch to model ${wantModel}: ${e instanceof Error ? e.message : String(e)}`),
-          { code: 'E_MODEL_UNSUPPORTED' },
-        )
+    const activeConfig = s.config.length > 0 ? s.config : this.listed.config
+    const knownBaseIds = new Set<string>(this.listed.models.map((m) => m.id))
+    const activeModelOpt = findOption(activeConfig, 'model')
+    if (activeModelOpt?.options?.length) {
+      for (const b of collectCompositeSlashBases(activeModelOpt.options.map((o) => o.value), findEffortOption(activeConfig))) {
+        knownBaseIds.add(b)
       }
     }
-    if (wantEffort !== undefined && wantEffort !== s.effort) {
+    const composite = wantModel !== undefined
+      ? parseCompositeModelEffort(wantModel, activeConfig, { knownBaseIds })
+      : undefined
+    let effectiveModel = composite ? composite.baseModel : wantModel
+    let effectiveEffort = wantEffort ?? composite?.effort
+    const normalizeReportedModel = (reported: string | undefined, sentModel: string): string => {
+      if (!reported) return sentModel
+      if (reported === sentModel) return reported
+      const parsed = parseCompositeModelEffort(reported, s.config, {
+        allowWithoutConfig: true,
+        ignoreExactModelOption: true,
+        knownBaseIds: new Set([sentModel, ...knownBaseIds]),
+      })
+      return parsed?.baseModel === sentModel ? sentModel : reported
+    }
+
+    if (effectiveModel !== undefined && effectiveModel !== s.model) {
       try {
-        await this.setOption(s, 'thought_level', wantEffort)
-        s.effort = wantEffort
+        await this.setOption(s, 'model', effectiveModel)
+        const updatedModel = findOption(s.config, 'model')?.currentValue
+        s.model = normalizeReportedModel(updatedModel, effectiveModel)
+        const updatedEffort = findEffortOption(s.config)?.currentValue
+        if (updatedEffort !== undefined) s.effort = updatedEffort
       } catch (e) {
+        if (isAcpTransportOrAuthError(e)) throw e
+        // Fallback: if the agent advertised a composite ID (`model[effort]` / `model/effort`) in options
+        // yet rejected it on `session/set_config_option` (`Invalid params`), split into base model + effort and retry once.
+        const fallbackConfig = s.config.length > 0 ? s.config : this.listed.config
+        const fallbackSplit = composite === undefined
+          ? parseCompositeModelEffort(effectiveModel, fallbackConfig, {
+              allowWithoutConfig: true,
+              ignoreExactModelOption: true,
+              knownBaseIds,
+            })
+          : undefined
+        if (fallbackSplit && fallbackSplit.baseModel !== effectiveModel) {
+          effectiveModel = fallbackSplit.baseModel
+          effectiveEffort = wantEffort ?? fallbackSplit.effort
+          if (effectiveModel !== s.model) {
+            try {
+              await this.setOption(s, 'model', effectiveModel)
+              const updatedModel = findOption(s.config, 'model')?.currentValue
+              s.model = normalizeReportedModel(updatedModel, effectiveModel)
+              const updatedEffort = findEffortOption(s.config)?.currentValue
+              if (updatedEffort !== undefined) s.effort = updatedEffort
+            } catch (retryErr) {
+              if (isAcpTransportOrAuthError(retryErr)) throw retryErr
+              throw Object.assign(
+                new Error(`ACP agent did not switch to model ${effectiveModel}: ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`),
+                { code: 'E_MODEL_UNSUPPORTED', details: { model: effectiveModel } },
+              )
+            }
+          }
+        } else {
+          throw Object.assign(
+            new Error(`ACP agent did not switch to model ${effectiveModel}: ${e instanceof Error ? e.message : String(e)}`),
+            { code: 'E_MODEL_UNSUPPORTED', details: { model: effectiveModel } },
+          )
+        }
+      }
+    }
+    if (effectiveEffort !== undefined && effectiveEffort !== s.effort) {
+      try {
+        await this.setOption(s, 'thought_level', effectiveEffort)
+        const updatedEffort = findEffortOption(s.config)?.currentValue
+        s.effort = updatedEffort ?? effectiveEffort
+      } catch (e) {
+        if (isAcpTransportOrAuthError(e)) throw e
         throw Object.assign(
-          new Error(`ACP agent did not accept effort ${wantEffort}: ${e instanceof Error ? e.message : String(e)}`),
-          { code: 'E_EFFORT_UNSUPPORTED' },
+          new Error(`ACP agent did not accept effort ${effectiveEffort}: ${e instanceof Error ? e.message : String(e)}`),
+          { code: 'E_EFFORT_UNSUPPORTED', details: { effort: effectiveEffort, ...(s.model ? { model: s.model } : {}) } },
         )
       }
     }
@@ -4973,12 +5250,16 @@ class AcpHost {
             const nextModel = tr.model ?? rawModel
             if (nextModel !== s.model) { s.model = nextModel; s.emitter.emit({ kind: 'model', model: nextModel }) }
             if (tr.effort !== undefined && tr.effort !== s.effort) { s.effort = tr.effort; s.emitter.emit({ kind: 'effort', effort: tr.effort }) }
-          } else if (rawModel !== s.model) {
-            s.model = rawModel
-            s.emitter.emit({ kind: 'model', model: rawModel })
+          } else {
+            const parsedModel = parseCompositeModelEffort(rawModel, next)
+            const nextModel = parsedModel?.baseModel ?? rawModel
+            if (nextModel !== s.model) {
+              s.model = nextModel
+              s.emitter.emit({ kind: 'model', model: nextModel })
+            }
           }
         }
-        const effort = (findOption(next, 'thought_level') ?? findOption(next, 'effort'))?.currentValue
+        const effort = findEffortOption(next)?.currentValue
         if (effort !== undefined && effort !== s.effort) { s.effort = effort; s.emitter.emit({ kind: 'effort', effort }) }
         const modeVal = findOption(next, 'mode')?.currentValue?.trim()
         if (modeVal) {
@@ -5315,7 +5596,7 @@ class AcpHost {
   catalog(): CatalogInfo {
     const models = this.listed.models.map((m) => ({ ...m, ...(m.efforts !== undefined ? { efforts: [...m.efforts] } : {}) }))
     const model = this.listed.currentModel ?? findOption(this.listed.config, 'model')?.currentValue
-    const effort = this.listed.currentEffort ?? (findOption(this.listed.config, 'thought_level') ?? findOption(this.listed.config, 'effort'))?.currentValue
+    const effort = this.listed.currentEffort ?? findEffortOption(this.listed.config)?.currentValue
     return {
       models,
       ...(model !== undefined ? { model } : {}),
@@ -5922,16 +6203,24 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
           activeHost.listed.config = s.config
         }
         const activeDialect = activeHost.currentDialect()
-        const rawSessionModel =
-          (isRec(reply?.['models']) && typeof reply!['models']['currentModelId'] === 'string' ? reply!['models']['currentModelId'] : undefined)
-          ?? findOption(s.config, 'model')?.currentValue
+        const modelOptVal = findOption(s.config, 'model')?.currentValue
+        const legacySessionModel =
+          isRec(reply?.['models']) && typeof reply!['models']['currentModelId'] === 'string'
+            ? reply!['models']['currentModelId']
+            : undefined
+        const rawSessionModel = activeDialect?.transformModels
+          ? (legacySessionModel ?? modelOptVal)
+          : (modelOptVal ?? legacySessionModel)
         if (rawSessionModel !== undefined && activeDialect?.transformModels && activeHost.listed.rawModels.length > 0) {
           const tr = activeDialect.transformModels(activeHost.listed.rawModels, rawSessionModel)
           s.model = tr.model ?? rawSessionModel
-          s.effort = tr.effort ?? (findOption(s.config, 'thought_level') ?? findOption(s.config, 'effort'))?.currentValue
+          s.effort = tr.effort ?? findEffortOption(s.config)?.currentValue
         } else {
-          s.model = rawSessionModel ?? activeHost.listed.currentModel
-          s.effort = (findOption(s.config, 'thought_level') ?? findOption(s.config, 'effort'))?.currentValue ?? activeHost.listed.currentEffort
+          const parsedCurrent = rawSessionModel !== undefined
+            ? parseCompositeModelEffort(rawSessionModel, s.config)
+            : undefined
+          s.model = parsedCurrent?.baseModel ?? rawSessionModel ?? activeHost.listed.currentModel
+          s.effort = findEffortOption(s.config)?.currentValue ?? parsedCurrent?.effort ?? activeHost.listed.currentEffort
         }
         const { availableModes, currentModeId } = parseAcpModes(reply, s.config)
         if (availableModes.length > 0) {

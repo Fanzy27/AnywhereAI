@@ -42,6 +42,14 @@ test('iteration 3 pack and todo error codes have expected HTTP status and retrya
     assert.equal(isRetryable(code), false, `${code} retryable`)
   }
 })
+test('model and effort unsupported codes are registered as non-retryable HTTP 422 errors', () => {
+  for (const code of ['E_MODEL_UNSUPPORTED', 'E_EFFORT_UNSUPPORTED'] as const) {
+    assert.ok(isKnownErrorCode(code), code)
+    assert.equal(httpStatusOf(code), 422, `${code} http`)
+    assert.equal(isRetryable(code), false, `${code} retryable`)
+    assert.equal(ERROR_REGISTRY[code].origin, 'own')
+  }
+})
 test('unknown code (newer peer) parses and is treated conservatively', () => {
   const e = ErrorObjectSchema.parse({ code: 'E_FUTURE_THING', message: 'x', extra: 1 })
   assert.equal(e.code, 'E_FUTURE_THING'); assert.equal((e as Record<string, unknown>).extra, 1)

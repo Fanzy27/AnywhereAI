@@ -36,6 +36,7 @@ export default {
   "projects.menu.detachSession": "移出项目",
   "projects.menu.movedIn": "已移入项目",
   "projects.menu.movedOut": "已移出项目",
+  "projects.menu.movedOutDeferredWorkspace": "已移出项目；当前回合结束后将切换回默认工作区",
   "projects.archive.title": "归档项目「{name}」",
   "projects.archive.body": "归档后将停用该项目的管家（如有），子会话将转为独立会话，关联的项目笔记会完整保留。",
   "projects.delete.title": "彻底删除项目「{name}」",
