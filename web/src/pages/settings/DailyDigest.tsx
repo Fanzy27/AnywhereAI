@@ -16,7 +16,6 @@ import { fetchRecentReports, openWorkerDrawer, retryReportHandoff, type RecentRe
 import { useLiveAgents } from '../../features/live/useLive'
 import { isReporterAgent } from '../../features/chat/botUi'
 import { useLang, useT } from '../../lib/i18n'
-import { relTime } from '../../lib/format'
 import { useStore } from '../../lib/store'
 import { Button, Card, Pill, SectionHeader, Switch, TimeField, cx } from '../../ui'
 import { DAILY_TIME_PRESETS } from './lookControls'
@@ -24,6 +23,8 @@ import { Advanced } from './shared'
 import { BuiltinBotRulesCard } from '../../features/bots/BuiltinBotRules'
 import { BotCircuitBreakerBanner } from '../../features/bots/BotCircuitBreakerBanner'
 import { BotSettingsModal } from '../../features/bots/BotSettingsModal'
+import { KernelWorkerRunsList } from '../../features/kernel/KernelWorkerRunsDrawer'
+import type { KernelWorkerRunItem } from '../../kernel/workerRuns'
 
 interface Settings { enabled: boolean; localTime: string; timezone: string; lastRunDate: string | null }
 
@@ -254,72 +255,44 @@ export function DailyDigestSettings({ go }: { go?: PageProps['go'] }) {
               )}
 
               <Advanced title={t('settings.daily.history.title')}>
-                <div className="stack gap-3">
-                  <div className="row between gap-2">
-                    <span className="settings-hint">{t('settings.daily.history.sub')}</span>
-                    <Button size="sm" variant="ghost" icon={RefreshCw} disabled={loadingRecent} onClick={loadRecent}>
-                      {t('live.server.browser.refresh')}
-                    </Button>
-                  </div>
-                  {recent.length === 0 ? (
-                    <p className="settings-hint">{t('settings.daily.history.empty')}</p>
-                  ) : (
-                    <ul className="settings-home-blocks">
-                      {recent.map((r) => (
-                        <li key={r.id} className="settings-home-block">
-                          <div className="grow stack gap-1">
-                            <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
-                              <Pill tone={reportStateTone(r.state)}>{t(`reports.runState.${r.state}`)}</Pill>
-                              {r.handoffStatus && (
-                                <Pill tone={handoffStateTone(r.handoffStatus)}>
-                                  {t(`reports.handoff.${r.handoffStatus}`)}
-                                </Pill>
-                              )}
-                              <span>{t(`cx.hub.type.${r.reportKind}`)} · {r.periodKey}</span>
-                              <span className="muted">{relTime(new Date(r.deliveredAt ?? r.startedAt).toISOString(), lang)}</span>
-                            </span>
-                            {r.headline && <span className="settings-hint clamp-2">{r.headline}</span>}
-                            {(r.handoffError || r.error) && (
-                              <span className="settings-hint clamp-1" title={r.handoffError || r.error || undefined}>
-                                {r.handoffError || r.error}
-                              </span>
-                            )}
-                          </div>
-                          <div className="row gap-1" style={{ alignItems: 'center' }}>
-                            {r.canRetryHandoff && (
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                icon={RefreshCw}
-                                disabled={retryingId === r.id}
-                                onClick={() => void retryHandoff(r.id)}
-                              >
-                                {t('reports.handoff.retry')}
-                              </Button>
-                            )}
-                            {r.workerSessionId && (
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                icon={FileText}
-                                onClick={() => openWorkerDrawer(r.workerSessionId!, {
-                                  title: `${t(`cx.hub.type.${r.reportKind}`)} · ${r.periodKey}`,
-                                  scopeKind: r.scopeKind,
-                                  periodLabel: r.periodKey,
-                                  reportsIncluded: [r.reportKind],
-                                  targetDocPath: r.targetDocPath,
-                                  workerState: r.workerState,
-                                })}
-                              >
-                                {t('reports.drawer.inspectBtn')}
-                              </Button>
-                            )}
-                          </div>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
+                <KernelWorkerRunsList
+                  runs={recent.map((r): KernelWorkerRunItem => ({
+                    id: r.id,
+                    botTemplateId: 'anywhere.reports:reporter',
+                    statusLabel: t(`reports.runState.${r.state}`),
+                    statusTone: reportStateTone(r.state),
+                    ...(r.handoffStatus ? {
+                      secondaryLabel: t(`reports.handoff.${r.handoffStatus}`),
+                      secondaryTone: handoffStateTone(r.handoffStatus),
+                    } : {}),
+                    title: `${t(`cx.hub.type.${r.reportKind}`)} · ${r.periodKey}`,
+                    timestampMs: r.deliveredAt ?? r.startedAt,
+                    summary: r.headline,
+                    error: r.handoffError || r.error,
+                    workerSessionId: r.workerSessionId,
+                    workerState: r.workerState,
+                    targetDocPath: r.targetDocPath,
+                    canRetry: r.canRetryHandoff === true,
+                  }))}
+                  loading={loadingRecent}
+                  subtitle={t('settings.daily.history.sub')}
+                  emptyText={t('settings.daily.history.empty')}
+                  retryingId={retryingId}
+                  onRefresh={loadRecent}
+                  onRetry={(runId) => void retryHandoff(runId)}
+                  onInspect={(run) => {
+                    const orig = recent.find((x) => x.id === run.id)
+                    if (!orig?.workerSessionId) return
+                    openWorkerDrawer(orig.workerSessionId, {
+                      title: run.title,
+                      scopeKind: orig.scopeKind,
+                      periodLabel: orig.periodKey,
+                      reportsIncluded: [orig.reportKind],
+                      targetDocPath: orig.targetDocPath,
+                      workerState: orig.workerState,
+                    })
+                  }}
+                />
               </Advanced>
             </>
           )}

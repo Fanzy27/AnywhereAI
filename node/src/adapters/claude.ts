@@ -10,7 +10,10 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type * as ClaudeSdkModule from '@anthropic-ai/claude-agent-sdk'
 import { boundText, classifyFailure, classifyTool, DEFAULT_TOOL_OUTPUT_MAX_BYTES, isNativePermissionMode, subagentCallOf, tierForNativeMode, type AgentCapabilities, type InputOrigin, type SessionEventDraft, type SlashCommandDecl } from '@anywhereai/protocol'
 import { cleanEnv, findExecutable, probeVersion } from './env.ts'
@@ -276,6 +279,8 @@ class ClaudeSession implements AdapterSession {
   private readonly pendingContextRequests = new Set<string>()
   /** Isolated per-Bot runtime configuration (Batch 3). Keeps native tools enabled while enforcing sensitive-path & MCP allowlist guards. */
   private botRuntime: ResolvedBotRuntime | undefined
+  /** Temporary 0o600 MCP config file written for incremental `aa` plugin gateway mounting on CLI sessions. */
+  private ephemeralPluginMcpPath: string | undefined
   private readonly onToolsUpdated: ((tools: readonly string[]) => void) | undefined
   /** Live MCP server statuses and tool list observed from `system/init` or `mcp_status` control responses. */
   private initTools: string[] = []
@@ -495,12 +500,34 @@ class ClaudeSession implements AdapterSession {
     // A resumed CLI does not emit system/init until its first user message. The platform's engineRef is already the
     // authoritative id, so publish it immediately; waiting for init made `fork` (and any whenEngineRef caller) time out.
     if (opts.engineRef !== undefined) { this.cliSessionId = opts.engineRef; args.push('--resume', opts.engineRef) }
+    let pluginMcpFile: string | undefined
+    if (opts.pluginMcp && !this.remote) {
+      const serverName = opts.pluginMcp.serverName || 'aa'
+      pluginMcpFile = join(tmpdir(), `aa-plugin-mcp-${randomUUID().slice(0, 12)}.json`)
+      writeFileSync(
+        pluginMcpFile,
+        JSON.stringify({
+          mcpServers: {
+            [serverName]: {
+              type: 'http',
+              url: opts.pluginMcp.url,
+              headers: { Authorization: `Bearer ${opts.pluginMcp.token}` },
+            },
+          },
+        }),
+        { mode: 0o600, flag: 'wx' },
+      )
+      this.ephemeralPluginMcpPath = pluginMcpFile
+    }
     if (opts.botRuntime) {
       // Isolated Bot mode: zero personal settings/hooks/CLAUDE.md and strict MCP server allowlist;
       // keep Claude Code native tools enabled and enforce sensitive-path & MCP boundaries via `can_use_tool`.
       args.push('--setting-sources', '')
       args.push('--strict-mcp-config')
       args.push('--mcp-config', opts.botRuntime.mcpConfigPath)
+      if (pluginMcpFile) {
+        args.push('--mcp-config', pluginMcpFile)
+      }
       if (opts.botRuntime.executionStance === 'delegate_only') {
         args.push('--disallowedTools', CLAUDE_STEWARD_DISALLOWED_TOOLS.join(','))
       }
@@ -516,6 +543,11 @@ class ClaudeSession implements AdapterSession {
       this.lastNonPlanModeId = logicalModeId !== 'plan' ? logicalModeId : MODE_FLAG[this.mode === 'read' ? 'full' : this.mode]
       args.push('--permission-mode', 'default')
     } else {
+      // Ordinary user session (Spike S1): incrementally attach `aa` gateway WITHOUT `--strict-mcp-config`
+      // and WITHOUT clearing `--setting-sources`, preserving the user's own `.mcp.json` & local settings.
+      if (pluginMcpFile) {
+        args.push('--mcp-config', pluginMcpFile)
+      }
       if (opts.system !== undefined) args.push('--append-system-prompt', opts.system)
       if (this.planMode) {
         this.modeId = 'plan'
@@ -552,27 +584,32 @@ class ClaudeSession implements AdapterSession {
       : cleanEnv(process.env, this.spec.env ?? {})
 
     let proc: SupervisedProcess
-    if (this.remote) {
-      const bin = await this.remote.which(this.spec.command)
-      if (!bin) throw Object.assign(new Error(`${this.spec.command}: not found on ${this.remote.label}`), { code: 'NOT_FOUND' })
-      proc = this.remote.spawn({
-        command: bin,
-        args,
-        cwd: this.cwd,
-        env: opts.botRuntime ? effectiveEnv : { ...(this.spec.env ?? {}) },
-        persistent: true,
-      })
-    } else {
-      const bin = findExecutable(this.spec.command)
-      if (bin === undefined) throw Object.assign(new Error(`${this.spec.command}: not found`), { code: 'NOT_FOUND' })
-      proc = spawnSupervisedProcess({
-        command: bin,
-        args,
-        cwd: this.cwd,
-        env: effectiveEnv,
-        lifetime: 'session',
-        closeRequest: 'stdin-end-and-sigterm',
-      })
+    try {
+      if (this.remote) {
+        const bin = await this.remote.which(this.spec.command)
+        if (!bin) throw Object.assign(new Error(`${this.spec.command}: not found on ${this.remote.label}`), { code: 'NOT_FOUND' })
+        proc = this.remote.spawn({
+          command: bin,
+          args,
+          cwd: this.cwd,
+          env: opts.botRuntime ? effectiveEnv : { ...(this.spec.env ?? {}) },
+          persistent: true,
+        })
+      } else {
+        const bin = findExecutable(this.spec.command)
+        if (bin === undefined) throw Object.assign(new Error(`${this.spec.command}: not found`), { code: 'NOT_FOUND' })
+        proc = spawnSupervisedProcess({
+          command: bin,
+          args,
+          cwd: this.cwd,
+          env: effectiveEnv,
+          lifetime: 'session',
+          closeRequest: 'stdin-end-and-sigterm',
+        })
+      }
+    } catch (err) {
+      this.cleanupEphemeralPluginMcp()
+      throw err
     }
     this.supervised = proc
     const child = proc.child
@@ -611,6 +648,7 @@ class ClaudeSession implements AdapterSession {
       this.tasks.clear()
       this.fgTasks.clear()
       this.settleAllRunningSubagents(code === 0 ? 'done' : 'failed')
+      this.cleanupEphemeralPluginMcp()
       this.ownershipHandle?.remove()
       this.ownershipHandle = undefined
       const tail = stderr.trim().split('\n').slice(-3).join(' ')
@@ -633,10 +671,21 @@ class ClaudeSession implements AdapterSession {
     child.on('exit', (code, sig) => { exited(code, sig ? `signal ${sig}` : undefined) })
     child.stdout?.setEncoding('utf8')
     child.stdout?.on('data', lineSplitter((line) => this.onLine(line)))
-    await new Promise<void>((resolve, reject) => {
-      child.once('spawn', () => { resolve() })
-      child.once('error', (e) => { this.dead = true; reject(new Error(`${this.spec.command} could not start: ${e.message}`)) })
-    })
+    try {
+      await new Promise<void>((resolve, reject) => {
+        child.once('spawn', () => { resolve() })
+        child.once('error', (e) => { this.dead = true; reject(new Error(`${this.spec.command} could not start: ${e.message}`)) })
+      })
+    } catch (err) {
+      this.cleanupEphemeralPluginMcp()
+      throw err
+    }
+  }
+
+  private cleanupEphemeralPluginMcp(): void {
+    if (!this.ephemeralPluginMcpPath) return
+    try { unlinkSync(this.ephemeralPluginMcpPath) } catch { /* best-effort cleanup */ }
+    this.ephemeralPluginMcpPath = undefined
   }
 
   private onLine(line: string): void {
@@ -1692,6 +1741,7 @@ class ClaudeSession implements AdapterSession {
     const sup = this.supervised
     this.supervised = undefined
     if (sup) await sup.stop().catch(() => undefined)
+    this.cleanupEphemeralPluginMcp()
     this.ownershipHandle?.remove()
     this.ownershipHandle = undefined
   }

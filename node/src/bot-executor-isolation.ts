@@ -1256,6 +1256,8 @@ export function materializeBotExecutorSandbox(opts: {
   runtime: RawBotRuntimeParam
   cwd?: string | undefined
   parentEnv?: NodeJS.ProcessEnv | undefined
+  /** Optional Core-granted plugin MCP gateway server name (e.g. `'aa'`) to include in the Bot MCP allowlist. */
+  pluginMcpServerName?: string | undefined
 }): ResolvedBotRuntime {
   const { runtime } = opts
   const hubBase = deriveHubHttpBase(opts.hubUrl)
@@ -1280,7 +1282,12 @@ export function materializeBotExecutorSandbox(opts: {
     mkdirSync(d, { recursive: true, mode: 0o700 })
   }
 
-  const allowedMcpServerNames = ['anywhere', 'anywhere-memory', ...externalMcpServers.map((s) => s.name)]
+  const allowedMcpServerNames = [
+    'anywhere',
+    'anywhere-memory',
+    ...externalMcpServers.map((s) => s.name),
+    ...(opts.pluginMcpServerName ? [opts.pluginMcpServerName] : []),
+  ]
   const isolatedEnv = buildScrubbedBotEnv(homeDir, opts.parentEnv)
   const auth = runtime.providerAuth
 

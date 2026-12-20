@@ -267,6 +267,17 @@ if (existsSync(MIG_DIR)) {
       }
     }
   }
+  const f101 = join(MIG_DIR, '0101_plugin_runtime_phase1.sql')
+  if (!existsSync(f101)) {
+    fail('migration-guard', f101, 'Missing 0.2.0 Phase 1 runtime migration 0101_plugin_runtime_phase1.sql')
+  } else {
+    const sql101 = readFileSync(f101, 'utf8')
+    for (const tbl of ['installed_plugins', 'session_tool_epochs', 'plugin_context_snapshots', 'session_plugin_overrides', 'session_gateway_tokens', 'session_injection_audits']) {
+      if (!new RegExp(`CREATE\\s+TABLE\\s+IF\\s+NOT\\s+EXISTS\\s+${tbl}\\b`, 'i').test(sql101)) {
+        fail('migration-guard', f101, `0101_plugin_runtime_phase1.sql missing idempotent table ${tbl}`)
+      }
+    }
+  }
 }
 
 // =========================================================================

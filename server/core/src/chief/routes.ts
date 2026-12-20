@@ -268,13 +268,23 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     assertChiefRuntimeOnly(p, 'chief runtime model config')
     return chief.modelConfig.getRuntime()
   })
-  app.get('/api/v1/digest/weekly', async (req) => {
-    await userAuth(req)
+  const reportsGate = hub.plugins.routeGate('anywhere.reports')
+  // Always authenticate & rate-limit BEFORE evaluating the plugin switch gate so unauthenticated callers
+  // never receive a plugin-state enumeration oracle (`401` vs `404 E_PLUGIN_DISABLED`).
+  const reportsUserReadPre = [async (req: FastifyRequest) => { await userAuth(req) }, reportsGate]
+  const reportsUserWritePre = [async (req: FastifyRequest) => { await userAuth(req, 'write') }, reportsGate]
+  const reportsChiefPre = [
+    async (req: FastifyRequest) => {
+      const p = await chiefAuth(req)
+      assertChiefRuntimeOnly(p, 'reports runtime endpoint')
+    },
+    reportsGate,
+  ]
+  app.get('/api/v1/digest/weekly', { preHandler: reportsUserReadPre }, async (req) => {
     const q = parse(WeeklyDigestQuery, req.query ?? {})
     return buildWeeklyDigest(hub.db, hub, q)
   })
-  app.post('/api/v1/digest/weekly/export', async (req) => {
-    await userAuth(req, 'write')
+  app.post('/api/v1/digest/weekly/export', { preHandler: reportsUserWritePre }, async (req) => {
     const b = parse(WeeklyDigestExportBody, req.body ?? {})
     return exportWeeklyDigestDoc({ db: hub.db, hub, log: hub.log }, b)
   })
@@ -423,22 +433,18 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   })
 
   // ── Chief runtime ───────────────────────────────────────────────────────────────────────────────────────
-  // ── daily journal automation (2026-11-24) ────────────────────────────────────────────────────────────────
-  app.get('/api/v1/daily-digest', async (req) => {
-    await userAuth(req)
+  // ── daily journal automation (2026-11-24; Tier 0 plugin `anywhere.reports`) ──────────────────────────────
+  app.get('/api/v1/daily-digest', { preHandler: reportsUserReadPre }, async () => {
     if (!hub.dailyDigest) return { enabled: false, localTime: '22:00', timezone: 'Asia/Shanghai', lastRunDate: null }
     return hub.dailyDigest.get()
   })
-  app.patch('/api/v1/daily-digest', async (req) => {
-    await userAuth(req, 'write')
+  app.patch('/api/v1/daily-digest', { preHandler: reportsUserWritePre }, async (req) => {
     if (!hub.dailyDigest) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'daily digest is not configured')
     const b = z.object({ enabled: z.boolean().optional(), localTime: z.string().max(5).optional(), timezone: z.string().min(1).max(80).optional() }).strict().parse(req.body ?? {})
     return hub.dailyDigest.update(b)
   })
-  // The Chief runtime polls this; Core claims the run atomically, so duplicate ticks/restarts cannot produce two reports.
-  app.post('/api/v1/daily-digest/run', async (req) => {
-    const p = await chiefAuth(req)
-    assertChiefRuntimeOnly(p, 'daily-digest/run')
+  // Core-scheduled fallback run endpoint (legacy bridge 30s poll abolished in 0.2.0 Phase 1).
+  app.post('/api/v1/daily-digest/run', { preHandler: reportsChiefPre }, async () => {
     if (!hub.dailyDigest) return { ok: false }
     if (hub.reports?.enabled && await hub.reports.isAvailable()) return { ok: false }
     // When Super Agent is connected via DeviceNode, route due daily digests through the unified WakeDispatcher -> SessionQueue
@@ -490,7 +496,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     return { agentId: b.agentId, botKind: 'monitor' as const, token: issued.token, tools: [...MONITOR_BOT_TOOLS] }
   })
   // ── Reporter bot self-provisioning (Chief runtime boots 报告员 automatically with restricted MCP tools) ──
-  app.post('/api/v1/chief/reporter-bot', async (req) => {
+  app.post('/api/v1/chief/reporter-bot', { preHandler: reportsChiefPre }, async (req) => {
     const p = await chiefAuth(req)
     assertChiefRuntimeOnly(p, 'provisioning reporter bot')
     const b = parse(z.object({ agentId: Id }), req.body ?? {})
@@ -770,8 +776,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     }
   })
   // ── Periodic report worker sessions & history (read-only UI drawer / journal backlinks / settings) ──
-  app.get('/api/v1/reports/workers', async (req) => {
-    await userAuth(req)
+  app.get('/api/v1/reports/workers', { preHandler: reportsUserReadPre }, async (req) => {
     if (!hub.reports) return { workers: [] }
     const q = parse(z.object({
       doc_path: z.string().max(500).optional(),
@@ -787,13 +792,12 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     })
     return { workers }
   })
-  app.get('/api/v1/reports/recent', async (req) => {
-    await userAuth(req)
+  app.get('/api/v1/reports/recent', { preHandler: reportsUserReadPre }, async (req) => {
     if (!hub.reports) return { reports: [] }
     const q = parse(z.object({ limit: z.coerce.number().int().min(1).max(100).default(30) }), req.query)
     return { reports: await hub.reports.listRecentReports(q.limit) }
   })
-  app.post('/api/v1/reports/:id/retry-handoff', async (req) => {
+  app.post('/api/v1/reports/:id/retry-handoff', { preHandler: reportsUserWritePre }, async (req) => {
     const p = await userAuth(req, 'write')
     if (!hub.reports) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'periodic report runner is not configured')
     const { id } = parse(IdParam, req.params)

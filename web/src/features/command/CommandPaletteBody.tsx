@@ -16,6 +16,7 @@ import { useLang, useT } from '../../lib/i18n'
 import { useLiveMode } from '../../lib/api'
 import { useDemoMode } from '../../lib/api/hub'
 import { BODIES } from '../../kernel/demoDocs'
+import { useUiContributions } from '../../kernel/uiRegistry'
 import { useLiveProjects } from '../live/useLive'
 import { parseSnippetSegments } from '../../lib/api/docBackend'
 import { calendarSyncApi, useCalendarSync } from '../../lib/api/calendarSync'
@@ -205,6 +206,7 @@ export function CommandPaletteBody({ go }: { go: (page: PageId, param?: string, 
   const resolvedTheme: 'light' | 'dark' =
     typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light'
 
+  const uiContrib = useUiContributions()
   // Local filtering scans every doc/session/todo; render it from a deferred query so keystrokes paint first.
   const listQuery = useDeferredValue(query)
   const built = useMemo(
@@ -228,7 +230,7 @@ export function CommandPaletteBody({ go }: { go: (page: PageId, param?: string, 
         calendarAccountCount: calSync.accounts.length,
         remote,
       }),
-    [listQuery, scope, lang, t, live, docs, effectiveDocumentBodies, recentVisits, sessions, agents, projects, todos, events, sources, resolvedTheme, calSync.accounts.length, remote],
+    [listQuery, scope, lang, t, live, docs, effectiveDocumentBodies, recentVisits, sessions, agents, projects, todos, events, sources, resolvedTheme, calSync.accounts.length, remote, uiContrib],
   )
 
   const trimmedQuery = query.trim()

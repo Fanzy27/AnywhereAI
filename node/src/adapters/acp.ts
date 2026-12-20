@@ -6086,7 +6086,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         bh.touchActivity()
         activeHost = bh
       }
-      const acpMcpServers: Array<{ type: 'http'; name: string; url: string; headers: Array<{ name: string; value: string }> }> = opts.botRuntime
+      const botAcpMcpServers: Array<{ type: 'http'; name: string; url: string; headers: Array<{ name: string; value: string }> }> = opts.botRuntime
         ? [
             {
               type: 'http',
@@ -6111,6 +6111,32 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       activeHost.openingCount++
       try {
         const rpc = await activeHost.ensure()
+        // Spike S3 gate: for ordinary sessions, ONLY attach incremental HTTP `aa` gateway during `session/new`
+        // when `initialize` explicitly advertised `agentCapabilities.mcpCapabilities.http === true`.
+        // NEVER pass plugin MCP into `session/load` or replay `session/load` to refresh plugin tools!
+        const ordinaryNewMcpServers: Array<{ type: 'http'; name: string; url: string; headers: Array<{ name: string; value: string }> }> =
+          !opts.botRuntime && opts.pluginMcp && activeHost.mcpHttpAdvertised === true
+            ? [{
+                type: 'http',
+                name: opts.pluginMcp.serverName || 'aa',
+                url: opts.pluginMcp.url,
+                headers: [{ name: 'Authorization', value: `Bearer ${opts.pluginMcp.token}` }],
+              }]
+            : []
+        const resumeMcpServers = botAcpMcpServers
+        const newSessionMcpServers = opts.botRuntime
+          ? [
+              ...botAcpMcpServers,
+              ...(opts.pluginMcp && activeHost.mcpHttpAdvertised === true
+                ? [{
+                    type: 'http' as const,
+                    name: opts.pluginMcp.serverName || 'aa',
+                    url: opts.pluginMcp.url,
+                    headers: [{ name: 'Authorization', value: `Bearer ${opts.pluginMcp.token}` }],
+                  }]
+                : []),
+            ]
+          : ordinaryNewMcpServers
         const s = new AcpSession(opts.sessionId, activeHost, activeHost.currentProc())
         s.botRuntime = opts.botRuntime
         s.cwd = effectiveCwd
@@ -6131,9 +6157,9 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
               activeHost.sessions.add(s)
             }
             try {
-              reply = (await rpc.request(method, { sessionId: opts.engineRef, cwd: effectiveCwd, mcpServers: acpMcpServers }, { timeoutMs: 60_000 })) as Record<string, unknown> | undefined
+              reply = (await rpc.request(method, { sessionId: opts.engineRef, cwd: effectiveCwd, mcpServers: resumeMcpServers }, { timeoutMs: 60_000 })) as Record<string, unknown> | undefined
               s.acpId = typeof reply?.['sessionId'] === 'string' ? reply['sessionId'] : opts.engineRef
-              s.mountedAcpMcpServers = acpMcpServers.map((m) => m.name)
+              s.mountedAcpMcpServers = resumeMcpServers.map((m) => m.name)
               if (method === 'session/load') s.finishReplayTracking()
               loadedExisting = true
               break
@@ -6165,7 +6191,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
           const effectiveSystem = opts.botRuntime ? (opts.botRuntime.systemContract ?? opts.system) : opts.system
           const newParams: Record<string, unknown> = {
             cwd: effectiveCwd,
-            mcpServers: acpMcpServers,
+            mcpServers: newSessionMcpServers,
             ...(effectiveSystem && effectiveSystem.trim() ? { _meta: { systemPrompt: effectiveSystem } } : {}),
           }
           try {
@@ -6187,7 +6213,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
           }
           if (reply?.['sessionId'] === undefined) throw new Error('session/new returned no sessionId')
           s.acpId = String(reply['sessionId'])
-          s.mountedAcpMcpServers = acpMcpServers.map((m) => m.name)
+          s.mountedAcpMcpServers = newSessionMcpServers.map((m) => m.name)
           if (opts.engineRef) {
             const detail = resumeErr
               ? `Could not resume ACP session ${opts.engineRef}; started a fresh session instead (${resumeErr.slice(0, 160)})`

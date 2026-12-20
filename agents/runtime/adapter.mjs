@@ -669,6 +669,7 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
             ...(opts.worker===true?{worker:true}:{}),
             ...(opts.planMode!==undefined?{planMode:opts.planMode}:{}),
             ...(opts.modeId!==undefined?{modeId:opts.modeId}:{}),
+            ...(opts.pluginMcp?{pluginMcp:opts.pluginMcp}:{}),
             ...botParam,
           })
         } catch(error) { sessions.delete(s.sessionId);throw error }

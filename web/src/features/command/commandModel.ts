@@ -10,6 +10,7 @@ import type { HubClient } from '../../lib/api/client'
 import type { DocSearchMode } from '../../lib/api/docBackend'
 import { cleanBotDutyText, collectProjectBotIds, findLatestAgentSession, isBot, isBuiltinWorkerBot, isProjectBotAgent } from '../chat/botUi'
 import { sessionTitle } from '../chat/sessionTitle'
+import { isPluginEnabled } from '../../kernel/uiRegistry'
 
 export type CommandGroup = 'nav' | 'action' | 'settings' | 'bot' | 'project' | 'session' | 'doc' | 'task' | 'todo' | 'event' | 'source'
 
@@ -659,10 +660,11 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
     navItems.sort((a, b) => b.score - a.score)
   }
 
-  // 1.5 All 16 Settings subpages (always shown in `settings` scope; matched on any non-empty query in `all` scope)
+  // 1.5 Settings subpages (dynamically filters out disabled plugin sections such as `anywhere.reports` -> `daily`)
   const settingsItems: CommandItem[] = []
   if (allow('settings') && (scope === 'settings' || Boolean(ql))) {
     for (const sub of SETTINGS_SUBPAGE_DEFS) {
+      if (sub.id === 'daily' && !isPluginEnabled('anywhere.reports')) continue
       const label = t(sub.titleKey)
       const subtitle = t(sub.subKey)
       const sc = scoreMatch(ql, [label, subtitle, sub.id, ...sub.aliases])

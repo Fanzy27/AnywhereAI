@@ -468,6 +468,12 @@ export const BotRegistryRecordSchema = looseObject({
   permissionModeId: z.string().min(1).max(80).nullable().optional(),
   /** Role behavioral stance (`delegate_only` default for chief/project, `hands_on` for custom, `readonly_mcp` for monitor, `vault_mcp_only` for reporter). */
   executionStance: BotExecutionStanceSchema.optional(),
+  /** Optional plugin Bot template identifier (e.g. `anywhere.reports:reporter`). */
+  templateId: z.string().min(1).max(160).nullable().optional(),
+  /** Kernel-enforced native tool policy (`deny_all` | `readonly_sandbox` | `project_scoped` | `full`). */
+  nativeToolPolicy: z.enum(['deny_all', 'readonly_sandbox', 'project_scoped', 'full']).nullable().optional(),
+  /** Whether this Bot runs strictly as a headless background worker. */
+  headless: z.boolean().optional(),
   declaredCapabilities: ExecutorCapabilityDeclarationSchema.partial().optional(),
   capabilityStatus: CapabilityParityStatusSchema,
   capabilityReport: CapabilityParityReportSchema.nullable().optional(),
@@ -496,6 +502,7 @@ export const InjectionSectionKindSchema = z.enum([
   'conventions',
   'org_delta',
   'handoff',
+  'plugin_context',
 ])
 export type InjectionSectionKind = z.infer<typeof InjectionSectionKindSchema>
 
@@ -533,6 +540,14 @@ export const InjectionToolSurfaceSchema = looseObject({
   nativeCapabilities: ExecutorNativeCapabilitiesSchema.optional(),
   /** Overlapping platform tools adaptively omitted because the executor natively provides them. */
   omittedAdaptiveTools: z.array(z.string().min(1).max(100)).max(50).optional(),
+  /** Active frozen Tool Surface Epoch ID for this session (0.2.0 Phase 1). */
+  epochId: z.string().min(1).max(128).optional(),
+  /** Kernel-only tools guarded by the host Bot circuit breaker (plugin tools never trip E_BOT_CIRCUIT_OPEN). */
+  kernelTools: z.array(z.string().min(1).max(100)).max(200).optional(),
+  /** Direct third-party plugin tools exposed on gateway `aa`. */
+  directPluginTools: z.array(z.string().min(1).max(64)).max(64).optional(),
+  /** Folded readonly plugin tools accessible via `aa_plugin_tools`. */
+  foldedReadonlyTools: z.array(z.string().min(1).max(64)).max(200).optional(),
 })
 export type InjectionToolSurface = z.infer<typeof InjectionToolSurfaceSchema>
 

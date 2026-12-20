@@ -7,7 +7,6 @@ import type { BridgeConfig } from './config.ts'
 
 /** Source kind for the hidden daily-digest prompt; the Web transcript drops it (the assistant reply stays). */
 export const DAILY_DIGEST_SOURCE_KIND = 'anywhere-daily-digest'
-const DAILY_POLL_MS = 30_000
 const PROJECT_BOT_SYNC_TTL_MS = 10_000
 import { EVENT_SOURCE_KIND, isChiefDelivery, parseHubEvent, WakeQueue, type HubEvent } from './events.ts'
 import { createHubClient, mcpServerConfig, type FetchLike, type HubClient, type ProjectBotDescriptor, type WakeItem } from './hub-client.ts'
@@ -79,8 +78,6 @@ export class AnywhereBridge {
   private abort: AbortController | undefined
   private delivering: Promise<void> = Promise.resolve()
   private loop: Promise<void> | undefined
-  private dailyTimer: ReturnType<typeof setInterval> | undefined
-  private dailyBusy = false
   private wakeTimer: ReturnType<typeof setInterval> | undefined
   private wakeBusy = false
   private readonly activeSessions = new Set<string>()
@@ -361,14 +358,13 @@ export class AnywhereBridge {
     return held
   }
 
-  /** Start the events subscription + the Core-owned daily journal poll. Idempotent. */
+  /** Start the Core wake transport & events subscription. Idempotent.
+   *  Note (0.2.0 Phase 1): daily digest scheduling moved exclusively to Core (`anywhere.reports` plugin ->
+   *  Core ProactiveScheduler / WakeDispatcher); the legacy 30s `/api/v1/daily-digest/run` poll is abolished. */
   start(): void {
     if (this.abort !== undefined) return
     const abort = new AbortController()
     this.abort = abort
-    // Daily digest runs independently of the wake stream: the Core decides due-ness; this poll only carries the prompt.
-    this.dailyTimer ??= setInterval(() => void this.dailyTick(), DAILY_POLL_MS)
-    this.dailyTimer.unref?.()
     // Durable wake queue: this is now the wake transport. The SSE subscription below is still used for the board's
     // event freshness counters, but it no longer starts extra turns (otherwise a queued wake and its SSE copy would both
     // deliver). Existing dispatch receipts are enqueued by Core and arrive here exactly once.
@@ -476,7 +472,6 @@ export class AnywhereBridge {
 
   async stop(): Promise<void> {
     this.wake.dispose()
-    if (this.dailyTimer !== undefined) { clearInterval(this.dailyTimer); this.dailyTimer = undefined }
     if (this.wakeTimer !== undefined) { clearInterval(this.wakeTimer); this.wakeTimer = undefined }
     this.abort?.abort()
     await this.delivering
@@ -486,33 +481,6 @@ export class AnywhereBridge {
     this.activeSessions.clear()
     this.pendingMessages.clear()
     this.streamState = 'idle'
-  }
-
-  /** Poll the Core schedule; deliver a due hidden prompt to the Chief's normal session. */
-  private async dailyTick(): Promise<void> {
-    if (this.dailyBusy || this.abort?.signal.aborted === true) return
-    const chiefIds = this.locator.chiefSessionIds()
-    if (chiefIds.some((sid) => this.isSessionBusy(sid))) return
-    this.dailyBusy = true
-    try {
-      const r = await this.hub.dailyRun(this.abort?.signal)
-      if (typeof r.prompt !== 'string' || r.prompt === '') return
-      for (const sessionId of this.locator.chiefSessionIds()) {
-        if (this.isSessionBusy(sessionId)) {
-          this.enqueuePendingMessage(sessionId, { text: r.prompt, kind: DAILY_DIGEST_SOURCE_KIND, count: 1, stat: 'daily' })
-          return
-        }
-        const agent = await this.host.agentOf(sessionId)
-        if (agent === undefined) continue
-        agent.followup(this.host.makeMessage(r.prompt, DAILY_DIGEST_SOURCE_KIND))
-        this.stats.dailyDelivered++
-        return
-      }
-      this.stats.dailySkipped++
-      this.log.warn('anywhere-bridge: daily digest due but no Chief session could take it')
-    } finally {
-      this.dailyBusy = false
-    }
   }
 
   private deliverWake(text: string, events: HubEvent[]): void {

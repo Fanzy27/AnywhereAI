@@ -144,6 +144,9 @@ interface BotRow {
   permission_mode: BotPermissionMode | null
   permission_mode_id: string | null
   execution_stance: BotExecutionStance | null
+  template_id: string | null
+  native_tool_policy: 'deny_all' | 'readonly_sandbox' | 'project_scoped' | 'full' | null
+  headless: boolean | null
   declared_capabilities: Partial<ExecutorCapabilityDeclaration> | null
   capability_status: CapabilityParityStatus
   capability_report: CapabilityParityReport | null
@@ -239,7 +242,7 @@ export interface HostBotRegistryExport {
 
 const BOT_COLS = `id, kind, name, role, instructions, color, status, permission_profile, memory_path, profile_path, memory_scope,
   reports_to, project_id, execution_mode, executor_kind, executor_engine, host_device_id, host_agent_id, primary_session_id,
-  model, effort, follow_chief_config, permission_mode, permission_mode_id, execution_stance, declared_capabilities, capability_status, capability_report, runtime_health, circuit_breaker, executor_auth_meta,
+  model, effort, follow_chief_config, permission_mode, permission_mode_id, execution_stance, template_id, native_tool_policy, headless, declared_capabilities, capability_status, capability_report, runtime_health, circuit_breaker, executor_auth_meta,
   legacy_mirror_source, legacy_mirror_at, version, created_at, updated_at, deleted_at`
 
 function maskSecretHint(secret: string): string {
@@ -386,6 +389,9 @@ function rowToRecord(r: BotRow): BotRegistryRecord {
       : r.kind === 'reporter'
         ? 'vault_mcp_only'
         : (r.execution_stance ?? defaultExecutionStanceForKind(r.kind)),
+    ...(r.template_id !== null && r.template_id !== undefined ? { templateId: r.template_id } : {}),
+    ...(r.native_tool_policy !== null && r.native_tool_policy !== undefined ? { nativeToolPolicy: r.native_tool_policy } : {}),
+    ...(r.headless === true ? { headless: true } : {}),
     declaredCapabilities: r.declared_capabilities ?? {},
     capabilityStatus: r.capability_status,
     capabilityReport: r.capability_report,
@@ -827,8 +833,11 @@ export class BotRegistryService {
 
   /** Resolve the active built-in system worker bot (`monitor` or `reporter`), hydrated with Chief config when following Chief. */
   async findBuiltinWorkerBot(kind: 'monitor' | 'reporter', q?: Tx): Promise<BotRegistryRecord | undefined> {
+    if (kind === 'reporter' && this.hub.plugins && !this.hub.plugins.isActiveOrUnbootstrapped('anywhere.reports')) {
+      return undefined
+    }
     const raw = await this.findRawBuiltinWorkerBot(kind, q)
-    if (!raw) return undefined
+    if (!raw || raw.status === 'disabled') return undefined
     const chief = raw.followChiefConfig ? await this.getRawBot(CHIEF_BOT_ID, q) : undefined
     return this.resolveEffectiveRecord(raw, chief)
   }

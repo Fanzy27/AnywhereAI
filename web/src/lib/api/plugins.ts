@@ -1,0 +1,204 @@
+/**
+ * Microkernel Plugin Registry, Session Injection Pill, & Unified Widget Summary API client (0.2.0 Phase 1).
+ * React-free and tree-shakeable; accepts injectable HubClient for unit tests.
+ */
+import { hubClient } from './index'
+import type { HubClient } from './client'
+import { getHub } from './hub'
+
+export type LocalizedText = string | { zh: string; en: string }
+export type PluginTrustTier = 'official' | 'verified' | 'community_local'
+export type PluginDataState = 'active' | 'kept' | 'purged'
+
+export interface InstalledPluginView {
+  pluginId: string
+  slug: string
+  version: string
+  trustTier: PluginTrustTier
+  runtimeKind: 'builtin-inproc' | 'out-of-proc-sidecar' | 'none'
+  enabled: boolean
+  installed: boolean
+  builtin: boolean
+  installedAt: number
+  updatedAt: number
+  config: Record<string, unknown>
+  dataState: PluginDataState
+  manifest: {
+    id: string
+    slug: string
+    version: string
+    displayName: LocalizedText
+    description: LocalizedText
+    contributes?: Record<string, unknown>
+  }
+}
+
+export interface PluginUiManifestSnapshot {
+  enabledPluginIds: string[]
+  disabledPluginIds: string[]
+  settingsSections: Array<{
+    pluginId: string
+    id: string
+    group: string
+    title: LocalizedText
+    icon: string
+    mode: string
+  }>
+  inspectorTabs: Array<{
+    pluginId: string
+    id: string
+    title: LocalizedText
+    icon: string
+    order: number
+    when?: Record<string, unknown>
+    keepMounted?: boolean
+  }>
+  homeWidgets: Array<{
+    pluginId: string
+    id: string
+    title: LocalizedText
+    defaultSize: string
+  }>
+}
+
+export interface PluginsListResponse {
+  plugins: InstalledPluginView[]
+  ui: PluginUiManifestSnapshot
+  capabilities: Array<{ capabilityId: string; version: string; pluginId: string; methods: string[] }>
+}
+
+export interface SessionPluginInjectionItem {
+  pluginId: string
+  slug: string
+  displayName: LocalizedText
+  trustTier: PluginTrustTier
+  globalEnabled: boolean
+  sessionOverride: boolean | null
+  effectiveEnabled: boolean
+  status: 'active' | 'folded' | 'skipped_privacy' | 'disabled_session' | 'disabled_global' | 'pending_reload'
+  directToolCount: number
+  foldedToolCount: number
+  officialToolCount: number
+  schemaTokens: number
+  promptTokens: number
+  contextTokens: number
+  totalTokens: number
+}
+
+export interface SessionInjectionSummary {
+  sessionId: string
+  privacy: 'normal' | 'private' | 'sensitive'
+  epochId: string | null
+  surfaceHash: string | null
+  needsReload: boolean
+  activePluginCount: number
+  directToolCount: number
+  foldedToolCount: number
+  schemaTokens: number
+  promptTokens: number
+  contextTokens: number
+  totalTokens: number
+  plugins: SessionPluginInjectionItem[]
+  updatedAt: number
+}
+
+export interface WidgetSummaryCard {
+  id: string
+  title: string
+  subtitle?: string
+  badge?: { text: string; tone: 'neutral' | 'info' | 'warn' | 'alert' }
+  timestamp?: number
+  sensitivity: 'public' | 'private' | 'sealed'
+  deepLink: string
+}
+
+export interface WidgetsSummaryResponse {
+  schemaVersion: 'widgets-summary/1'
+  generatedAt: number
+  widgets: Record<string, {
+    widgetId: string
+    pluginId: string
+    title: LocalizedText
+    status: 'ok' | 'disabled' | 'error'
+    cards: WidgetSummaryCard[]
+    error?: string
+  }>
+  cards: Array<WidgetSummaryCard & { widgetId: string; pluginId: string }>
+}
+
+type ClientLike = Pick<HubClient, 'get' | 'post' | 'patch'>
+
+export function resolvePluginText(text: LocalizedText | undefined, lang: 'zh' | 'en'): string {
+  if (!text) return ''
+  if (typeof text === 'string') return text
+  return lang === 'en' ? (text.en || text.zh) : (text.zh || text.en)
+}
+
+export function formatCompactTokens(tokens: number): string {
+  const n = Math.max(0, Math.round(Number.isFinite(tokens) ? tokens : 0))
+  if (n < 1000) return String(n)
+  const k = n / 1000
+  return k >= 10 ? `${Math.round(k)}k` : `${k.toFixed(1).replace(/\.0$/, '')}k`
+}
+
+export async function fetchPlugins(client: ClientLike = hubClient): Promise<PluginsListResponse | null> {
+  if (client === hubClient && !getHub()) return null
+  const r = await client.get<PluginsListResponse>('/api/v1/plugins')
+  return r
+}
+
+export async function enablePlugin(pluginId: string, client: ClientLike = hubClient): Promise<{ ok: true; plugin: InstalledPluginView }> {
+  return client.post(`/api/v1/plugins/${encodeURIComponent(pluginId)}/enable`)
+}
+
+export async function disablePlugin(pluginId: string, client: ClientLike = hubClient): Promise<{ ok: true; plugin: InstalledPluginView }> {
+  return client.post(`/api/v1/plugins/${encodeURIComponent(pluginId)}/disable`)
+}
+
+export async function uninstallPlugin(
+  pluginId: string,
+  mode: 'keep_data' | 'purge' = 'keep_data',
+  client: ClientLike = hubClient,
+): Promise<{ ok: true; pluginId: string; mode: 'keep_data' | 'purge'; dataState: 'kept' | 'purged' }> {
+  return client.post(`/api/v1/plugins/${encodeURIComponent(pluginId)}/uninstall`, { mode })
+}
+
+export async function fetchSessionInjectionSummary(
+  sessionId: string,
+  client: ClientLike = hubClient,
+): Promise<SessionInjectionSummary> {
+  return client.get<SessionInjectionSummary>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/injection-summary`)
+}
+
+export async function setSessionPluginOverride(
+  sessionId: string,
+  pluginId: string,
+  enabled: boolean,
+  client: ClientLike = hubClient,
+): Promise<{ ok: true; summary: SessionInjectionSummary }> {
+  return client.patch<{ ok: true; summary: SessionInjectionSummary }>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/plugin-overrides`,
+    { pluginId, enabled },
+  )
+}
+
+export async function reloadSessionTools(
+  sessionId: string,
+  client: ClientLike = hubClient,
+): Promise<{ ok: true; changed: boolean; summary: SessionInjectionSummary }> {
+  return client.post<{ ok: true; changed: boolean; summary: SessionInjectionSummary }>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/reload-tools`,
+  )
+}
+
+export async function fetchWidgetsSummary(
+  opts: { widgets?: string[]; limit?: number; includePrivate?: boolean } = {},
+  client: ClientLike = hubClient,
+): Promise<WidgetsSummaryResponse> {
+  const query: Record<string, string | number | undefined> = {
+    ...(opts.widgets && opts.widgets.length > 0 ? { widgets: opts.widgets.join(',') } : {}),
+    ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+    ...(opts.includePrivate !== undefined ? { includePrivate: opts.includePrivate ? 'true' : 'false' } : {}),
+  }
+  return client.get<WidgetsSummaryResponse>('/api/v1/widgets/summary', { query })
+}

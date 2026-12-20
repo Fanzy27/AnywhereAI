@@ -16,7 +16,7 @@ import { resolveDshForkAtSeq } from './fork-boundary.mjs'
 import { providerConfig, webSearchPatchEntries } from './provider.mjs'
 import { discoverProviderModels } from './models.mjs'
 import { installVaultObserver } from './vault-observer.mjs'
-import { platformContract } from './platform-prompt.mjs'
+import { platformContract, resolveCompiledPlatformPrompt } from './platform-prompt.mjs'
 import { resolveSharedSkillsDir, syncSharedSkills } from './builtin-skills.mjs'
 import { mapDshCommandErrorCode, sendPromptWithAttachments } from './host-attachments.mjs'
 import { askDshSideQuestion } from './host-side-ask.mjs'
@@ -122,8 +122,39 @@ try {
   const {ctx}=app,controller=ctx.get('sessionController')
   attachRipgrepSubprocessFallback(ctx,ripgrepStatus)
   try { emit({type:'dsh-web',url:ctx.get('connection').authenticatedUrl(`http://127.0.0.1:${ctx.get('webServer').port}`)}) } catch {}
-  // Keep native DSH identity/tools. Only add the shared Markdown location.
-  ctx.effect(()=>ctx.systemPrompt.section({name:'anywhere-platform-contract',order:640,interpolate:false,text:platformContract(vault,'agent')}), 'anywhere: platform contract')
+  // Prefer Core's single-source slotted prompt compiler; fall back to local contract with hash warning when offline.
+  const compiledPrompt = await resolveCompiledPlatformPrompt({
+    hubUrl: process.env.ANYWHERE_HUB_URL,
+    token: process.env.ANYWHERE_AGENT_TOKEN || process.env.ANYWHERE_CLIENT_TOKEN,
+    role: 'agent',
+    vault,
+    scopes: ['workspace_sessions', 'all_user_sessions'],
+  }).catch(() => ({ source: 'local-fallback', text: platformContract(vault, 'agent') }))
+  ctx.effect(()=>ctx.systemPrompt.section({name:'anywhere-platform-contract',order:640,interpolate:false,text:compiledPrompt.text}), 'anywhere: platform contract')
+  const mountedPluginMcp = new WeakSet()
+  const mountOrdinaryPluginMcp = async (agent, pluginMcp) => {
+    if (!pluginMcp || typeof pluginMcp.url !== 'string' || !pluginMcp.url || typeof pluginMcp.token !== 'string' || !pluginMcp.token) return
+    if (mountedPluginMcp.has(agent)) return
+    mountedPluginMcp.add(agent)
+    try {
+      const mcpClientMod = await import('@deepseek-ai/dsh-mcp-client')
+      const serverName = typeof pluginMcp.serverName === 'string' && pluginMcp.serverName.trim() ? pluginMcp.serverName.trim() : 'aa'
+      const cfg = {
+        transport: 'streamable-http',
+        serverName,
+        url: pluginMcp.url,
+        headers: { authorization: 'Bearer ' + pluginMcp.token },
+        failOnStartupError: false,
+        toolCallTimeoutMs: 120_000,
+      }
+      if (agent?.ctx && typeof agent.ctx.plugin === 'function') {
+        const fiber = agent.ctx.plugin(mcpClientMod, cfg)
+        if (fiber && typeof fiber.await === 'function') await fiber.await().catch(() => undefined)
+      }
+    } catch {
+      // Fail-open on ordinary DSH sessions: native DSH tools continue unaffected.
+    }
+  }
   installVaultObserver(ctx,{root:vault,emit,requestObserve})
   await ctx.plugin(bridge,{hubUrl:'',token:'',onSessionEvent:(id,event)=>{
     if(event.type==='subagent/catalog'&&event.data?.childId){childParents.set(event.data.childId,id);emit({type:'subagent-linked',id,childId:event.data.childId,info:{label:event.data.label}})}
@@ -167,6 +198,7 @@ try {
         // DSH's `never` means reject every escalation, not auto-approve.
         // Full file access is the sandbox mode; other privileged tools still ask.
         setApprovalPolicy(agent.session,'ask')
+        if(p.pluginMcp)await mountOrdinaryPluginMcp(agent,p.pluginMcp)
         if(hasModeIntent(p))applyDshMode(ctx,agent,p)
         const modeState=readDshModeState(ctx,agent)
         const contextWindow=readSessionContextWindow(agent,wantModel)

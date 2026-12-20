@@ -32,6 +32,8 @@ export class McpServer {
     const isNotification = id === undefined
     try {
       switch (method) {
+        case 'server/discover':
+          return isNotification ? undefined : { jsonrpc: '2.0', id, result: {} }
         case 'initialize': {
           const want = (params as { protocolVersion?: string } | undefined)?.protocolVersion
           const v = (MCP_VERSIONS as readonly string[]).includes(want ?? '') ? (want as string) : MCP_VERSIONS[0]

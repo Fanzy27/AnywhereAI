@@ -941,11 +941,21 @@ export class ClaudeSdkSession implements AdapterSession {
       return proc.child as unknown as SpawnedProcess
     }
 
+    const pluginGatewayEntry = opts.pluginMcp
+      ? {
+          [opts.pluginMcp.serverName || 'aa']: {
+            type: 'http' as const,
+            url: opts.pluginMcp.url,
+            headers: { Authorization: `Bearer ${opts.pluginMcp.token}` },
+          },
+        }
+      : undefined
     const botMcpServers: Record<string, { type: 'http'; url: string; headers: Record<string, string> }> | undefined = opts.botRuntime
       ? {
           anywhere: { type: 'http', url: opts.botRuntime.mcpUrl, headers: { Authorization: `Bearer ${opts.botRuntime.botToken}` } },
           'anywhere-memory': { type: 'http', url: opts.botRuntime.memoryMcpUrl, headers: { Authorization: `Bearer ${opts.botRuntime.botToken}` } },
           ...Object.fromEntries(opts.botRuntime.externalMcpServers.map((s) => [s.name, { type: 'http' as const, url: s.url, headers: { Authorization: `Bearer ${opts.botRuntime!.botToken}` } }])),
+          ...(pluginGatewayEntry ?? {}),
         }
       : undefined
     const effectiveModel = opts.model && opts.model !== 'default' ? opts.model : opts.botRuntime?.providerAuth?.model
@@ -957,8 +967,16 @@ export class ClaudeSdkSession implements AdapterSession {
       env,
       includePartialMessages: true,
       permissionMode: permMode,
+      // Ordinary user sessions (Spike S1): keep `settingSources: ['user','project','local']` + `strictMcpConfig: false`
+      // so user `.mcp.json` is preserved while incrementally mounting the `aa` plugin MCP gateway.
       settingSources: opts.botRuntime ? [] : ['user', 'project', 'local'],
-      ...(opts.botRuntime ? { strictMcpConfig: true, mcpServers: botMcpServers } : { skills: 'all' }),
+      ...(opts.botRuntime
+        ? { strictMcpConfig: true, mcpServers: botMcpServers }
+        : {
+            strictMcpConfig: false,
+            skills: 'all',
+            ...(pluginGatewayEntry ? { mcpServers: pluginGatewayEntry } : {}),
+          }),
       ...(isDelegateOnly ? { disallowedTools: [...CLAUDE_STEWARD_DISALLOWED_TOOLS] } : {}),
       // Enables `bypassPermissions` as an available target for live `setPermissionMode()` switches
       // without activating it until `permissionMode` is explicitly `bypassPermissions`.

@@ -1549,7 +1549,10 @@ export class ToolRouter {
   async listFor(principal: Principal, opts?: { skipAdaptiveFilter?: boolean }): Promise<ToolInfo[]> {
     const skipAdaptive = opts?.skipAdaptiveFilter === true
       || (principal.kind === 'token' && principal.tokenId.startsWith('tok_injection_'))
-    const applyAdaptive = async (tools: ToolInfo[]): Promise<ToolInfo[]> => {
+    const filterPluginEnabled = (tools: ToolInfo[]): ToolInfo[] =>
+      tools.filter((t) => !this.hub.plugins?.isOfficialToolDisabled(t.name))
+    const applyAdaptive = async (rawTools: ToolInfo[]): Promise<ToolInfo[]> => {
+      const tools = filterPluginEnabled(rawTools)
       if (skipAdaptive) return tools
       if (principal.kind !== 'token' || !this.hub.botRegistry) return tools
       const botId = principal.agentId
@@ -1639,6 +1642,13 @@ export class ToolRouter {
     const def = this.defs.find((x) => x.name === name)
     const actor = principal.kind === 'admin' ? 'admin' : principal.tokenId
     if (!def) return toToolError(new ProtocolError('E_UNSUPPORTED_METHOD', `unknown tool ${name}`))
+    if (this.hub.plugins?.isOfficialToolDisabled(name)) {
+      const owner = this.hub.plugins.getOfficialToolOwner(name) ?? 'unknown'
+      return toToolError(new ProtocolError('E_PLUGIN_DISABLED', `tool "${name}" is unavailable because plugin "${owner}" is disabled or uninstalled`, {
+        pluginId: owner,
+        tool: name,
+      }))
+    }
     const customBotId = this.customSubordinateBotIdOf(principal)
     if (principal.kind === 'token' && principal.projectId !== undefined) {
       if (!PROJECT_BOT_TOOL_SET.has(name)) {

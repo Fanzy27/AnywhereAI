@@ -20,6 +20,7 @@ import {
   Minimize2,
   PackageCheck,
   Plus,
+  Puzzle,
   Search,
   Sparkles,
   TerminalSquare,
@@ -28,9 +29,17 @@ import { Bot, Globe, X } from '../../ui/icons'
 import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useWindowBarPanel, WindowBarContent } from '../../shell/WindowBar'
 import { useActivePage } from '../../lib/active'
-import { useT } from '../../lib/i18n'
+import { useLang, useT } from '../../lib/i18n'
 import { formatShortcut } from '../../lib/platform'
 import { IconButton, cx } from '../../ui'
+import { PaneErrorBoundary } from '../../ui/PaneErrorBoundary'
+import { resolvePluginText } from '../../lib/api/plugins'
+import {
+  matchesInspectorTabContext,
+  useUiContributions,
+  type InspectorPluginTabContext,
+  type RegisteredInspectorTab,
+} from '../../kernel/uiRegistry'
 import type { PageProps } from '../../App'
 import type { AgentEvent } from '../../lib/agentEvents'
 import { baseName, entryStatus, type FileOpenRequest } from './model'
@@ -133,6 +142,7 @@ interface WorkspaceLauncherProps {
   allowBrowser: boolean
   allowSubagents: boolean
   allowAcceptance: boolean
+  pluginTabs: readonly RegisteredInspectorTab[]
   pendingAcceptancesCount: number
   runningSubagents: number
   focusTick: number
@@ -141,6 +151,7 @@ interface WorkspaceLauncherProps {
   onPickBrowser: (url?: string) => void
   onPickSubagents: () => void
   onPickAcceptance: () => void
+  onPickPluginTab: (pluginTabId: string) => void
   onPickFile: (req: FileOpenRequest) => void
   onPickPresented: (keyOrPath: string) => void
   onJumpPath: (path: string) => void
@@ -155,6 +166,7 @@ function WorkspaceLauncher({
   allowBrowser,
   allowSubagents,
   allowAcceptance,
+  pluginTabs,
   pendingAcceptancesCount,
   runningSubagents,
   focusTick,
@@ -163,11 +175,13 @@ function WorkspaceLauncher({
   onPickBrowser,
   onPickSubagents,
   onPickAcceptance,
+  onPickPluginTab,
   onPickFile,
   onPickPresented,
   onJumpPath,
 }: WorkspaceLauncherProps) {
   const t = useT()
+  const lang = useLang()
   const [query, setQuery] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
 
@@ -476,6 +490,25 @@ function WorkspaceLauncher({
               </div>
             </button>
           )}
+
+          {pluginTabs.map((pt) => {
+            const title = resolvePluginText(pt.title, lang) || pt.id
+            return (
+              <button
+                key={pt.id}
+                type="button"
+                className="aa-launcher-card"
+                data-testid={`launcher-open-plugin-${pt.id}`}
+                onClick={() => onPickPluginTab(pt.id)}
+              >
+                <div className="aa-launcher-card-top">
+                  <span className="aa-launcher-card-ic"><Puzzle size={15} strokeWidth={1.75} aria-hidden /></span>
+                </div>
+                <div className="aa-launcher-card-title">{title}</div>
+                <div className="aa-launcher-card-desc">{pt.pluginId}</div>
+              </button>
+            )
+          })}
         </div>
 
         {/* Quick Jump section for deliverables / recent / changed files */}
@@ -566,6 +599,26 @@ export const Inspector = memo(function Inspector({
   go: PageProps['go']
 }) {
   const t = useT()
+  const lang = useLang()
+  const uiContrib = useUiContributions()
+  const inspectorSurface: 'chat' | 'inbox' = fullscreenOverlay ? 'inbox' : 'chat'
+  const hasProject = Boolean(acceptanceCtx?.projectId || botInfoCtx?.project)
+  const pluginInspectorTabs = useMemo(
+    () => uiContrib.inspectorTabs.filter((tab) => matchesInspectorTabContext(tab, { surface: inspectorSurface, hasProject })),
+    [uiContrib.inspectorTabs, inspectorSurface, hasProject],
+  )
+  const pluginTabById = useMemo(
+    () => new Map(pluginInspectorTabs.map((pt) => [pt.id, pt])),
+    [pluginInspectorTabs],
+  )
+  const pluginTabCtx = useMemo<InspectorPluginTabContext>(() => ({
+    sessionId,
+    deviceId,
+    agentId,
+    cwd,
+    surface: inspectorSurface,
+    hasProject,
+  }), [sessionId, deviceId, agentId, cwd, inspectorSurface, hasProject])
   const activePage = useActivePage()
   const panelRef = useRef<HTMLElement>(null)
   const emptyPanelRef = useRef<HTMLElement>(null)
@@ -891,6 +944,7 @@ export const Inspector = memo(function Inspector({
       | { kind: 'subagents' }
       | { kind: 'acceptance' }
       | { kind: 'info' }
+      | { kind: 'plugin'; pluginTabId: string }
       | { kind: 'browser'; url?: string },
   ) => {
     setWsState((prev) => {
@@ -973,6 +1027,11 @@ export const Inspector = memo(function Inspector({
       const label = t('wb.tabs.info')
       return { label, title: botInfoCtx?.agent.name ? `${botInfoCtx.agent.name} · ${label}` : label }
     }
+    if (tab.kind === 'plugin') {
+      const reg = tab.pluginTabId ? pluginTabById.get(tab.pluginTabId) : undefined
+      const label = reg ? (resolvePluginText(reg.title, lang) || reg.id) : (tab.pluginTabId ?? t('plugins.inspector.pluginTab'))
+      return { label, title: label }
+    }
     const label = browserTabLabel(
       { title: tab.browserTitle ?? '', url: tab.url ?? '', initialUrl: tab.initialUrl ?? '' },
       t('wb.tabs.browser'),
@@ -993,6 +1052,7 @@ export const Inspector = memo(function Inspector({
     if (tab.kind === 'subagents') return <Bot size={13} strokeWidth={1.75} aria-hidden />
     if (tab.kind === 'acceptance') return <PackageCheck size={13} strokeWidth={1.75} aria-hidden />
     if (tab.kind === 'info') return <BookOpen size={13} strokeWidth={1.75} aria-hidden />
+    if (tab.kind === 'plugin') return <Puzzle size={13} strokeWidth={1.75} aria-hidden />
     if (tab.browserLoading) return <Loader2 size={12} className="cx-spin" aria-hidden />
     if (tab.browserError) return <AlertCircle size={12} className="aa-ws-tab-err-ic" aria-hidden />
     return <Globe size={13} strokeWidth={1.75} aria-hidden />
@@ -1157,6 +1217,7 @@ export const Inspector = memo(function Inspector({
               allowBrowser={allowBrowser}
               allowSubagents={allowSubagents}
               allowAcceptance={allowAcceptance}
+              pluginTabs={pluginInspectorTabs}
               pendingAcceptancesCount={pendingAcceptancesCount}
               runningSubagents={runningSubagents}
               focusTick={launcherFocusTick}
@@ -1165,6 +1226,7 @@ export const Inspector = memo(function Inspector({
               onPickBrowser={(url) => handleConvertActive({ kind: 'browser', ...(url ? { url } : {}) })}
               onPickSubagents={() => handleConvertActive({ kind: 'subagents' })}
               onPickAcceptance={() => handleConvertActive({ kind: 'acceptance' })}
+              onPickPluginTab={(pluginTabId) => handleConvertActive({ kind: 'plugin', pluginTabId })}
               onPickFile={(req) => store.openFile(req, { inCurrentTab: true })}
               onPickPresented={(key) => store.openPresented(key, { inCurrentTab: true })}
               onJumpPath={(path) => {
@@ -1285,6 +1347,47 @@ export const Inspector = memo(function Inspector({
                 onStateChange={(update) => handleBrowserStateChange(tab.id, update)}
                 onOpenRequested={handleBrowserOpenRequested}
               />
+            </div>
+          )
+        })}
+        {/* Plugin-contributed Inspector tabs from UiContributionRegistry */}
+        {wsState.tabs.filter((tab) => tab.kind === 'plugin' && tab.pluginTabId).map((tab) => {
+          const isActive = tab.id === activeWsTab.id
+          const reg = pluginTabById.get(tab.pluginTabId!)
+          if (!reg) {
+            if (!isActive) return null
+            return (
+              <div
+                key={tab.id}
+                className="orca-sidebar-pane"
+                role="tabpanel"
+                data-plugin-inspector-tab-disabled={tab.pluginTabId}
+              >
+                <div className="empty-state" style={{ padding: 24 }}>
+                  <p className="muted"><strong>{t('plugins.disabled.sectionTitle')}</strong></p>
+                  <p className="muted">{t('plugins.disabled.sectionBody', { plugin: tab.pluginTabId! })}</p>
+                </div>
+              </div>
+            )
+          }
+          if (!isActive && !reg.keepMounted) return null
+          const Comp = reg.render
+          return (
+            <div
+              key={tab.id}
+              className="orca-sidebar-pane"
+              role="tabpanel"
+              hidden={!isActive}
+              data-plugin-inspector-tab={reg.id}
+            >
+              <PaneErrorBoundary
+                resetKey={`${sessionId}:${reg.id}`}
+                title={t('common.errorBoundary.title')}
+                body={t('common.errorBoundary.body')}
+                retryLabel={t('common.retry')}
+              >
+                <Comp ctx={pluginTabCtx} />
+              </PaneErrorBoundary>
             </div>
           )
         })}

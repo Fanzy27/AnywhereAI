@@ -93,6 +93,9 @@ export const ERROR_REGISTRY = {
   E_WARM_SESSION_EXISTS: spec(409, false, 'own', 'An idle reusable warm session already exists for this task/todo; continue it via session="ses_xxx" or provide an explicit new_session_reason to force a new session.'),
   E_MODEL_UNSUPPORTED: spec(422, false, 'own', 'Requested model is not supported by this agent or runtime; never misreport as E_AGENT_UNAVAILABLE.'),
   E_EFFORT_UNSUPPORTED: spec(422, false, 'own', 'Requested reasoning effort is not supported for this model or agent; never misreport as E_AGENT_UNAVAILABLE.'),
+  E_PLUGIN_DISABLED: spec(404, false, 'own', 'The requested plugin or plugin-backed feature is disabled or uninstalled.'),
+  E_PLUGIN_HOST_OFFLINE: spec(503, true, 'own', 'The plugin sidecar host is currently offline.'),
+  E_DEVICE_UPGRADE_REQUIRED: spec(409, false, 'own', 'Target device node must be upgraded to support required protocol features.'),
 } as const satisfies Record<string, ErrorSpec>
 
 export type ErrorCode = keyof typeof ERROR_REGISTRY

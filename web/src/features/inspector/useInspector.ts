@@ -44,7 +44,8 @@ import type { PdfRangeSource } from './viewers/PdfViewer'
 const NO_EVENTS: AgentEvent[] = []
 const NO_CHANGES: SessionFileChange[] = []
 
-export type InspectorTab = 'files' | 'changes' | 'subagents' | 'terminal' | 'browser' | 'acceptance' | 'info'
+export type CoreInspectorTab = 'files' | 'changes' | 'subagents' | 'terminal' | 'browser' | 'acceptance' | 'info'
+export type InspectorTab = CoreInspectorTab | `plugin:${string}`
 /** Why a file is open in preview: the owner opened it, or the agent presented it. */
 export type FileSource = 'user' | 'agent'
 

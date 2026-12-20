@@ -20,6 +20,7 @@
     "build": "npm run build --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present",
-    "check:plugin-boundaries": "node scripts/check-plugin-boundaries.mjs"
+    "check:plugin-boundaries": "node scripts/check-plugin-boundaries.mjs",
+    "check:manifests": "node scripts/check-workspace-manifests.mjs"
   }
 }

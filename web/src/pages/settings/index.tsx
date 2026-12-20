@@ -3,7 +3,7 @@
  * Groups: Connection & runtime (Server, Devices, Agents) · Rhythm & inputs (Notifications, Daily digest, Sources) · Workspace & app (Home, Appearance, Data & privacy, About).
  * `#/settings/onboarding` renders the first-run wizard as a full-screen layer.
  */
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Activity, BarChart3, CalendarClock, Compass, Cloud, Database, LayoutDashboard, LayoutGrid, Palette, ShieldCheck, type LucideIcon } from 'lucide-react'
 import { Bell, Bot, CalendarDays, ChevronRight, FileText, Info, Mic, Plug, Radio, Search, Smartphone, AiMark, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
@@ -40,6 +40,7 @@ import { usePrefs, applyFontSize, getPrefs } from './prefs'
 import { openFeatureGuide } from '../../features/guide/guideModel'
 import { APP_VERSION } from './data'
 import { WORKBENCH_PATH, defaultWorkbenchText, parseWorkbench } from '../../lib/workbenchDoc'
+import { usePluginEnabled } from '../../kernel/uiRegistry'
 
 export type SectionId = 'server' | 'devices' | 'agents' | 'mcp' | 'console' | 'tokens' | 'notifications' | 'autonomy' | 'daily' | 'sources' | 'home' | 'widgets' | 'voice' | 'appearance' | 'data' | 'about'
 
@@ -187,15 +188,32 @@ export default function Page({ param, query, go }: PageProps) {
   const sums = useSummaries()
   const hubOn = useLiveMode()
   const widgetConfig = useWidgetConfig()
+  const reportsEnabled = usePluginEnabled('anywhere.reports')
+  const isSectionVisible = useCallback((id: SectionId): boolean => !(id === 'daily' && !reportsEnabled), [reportsEnabled])
 
   const section: SectionId | undefined = (ALL as string[]).includes(param ?? '') ? (param as SectionId) : undefined
   const [navQuery, setNavQuery] = useState('')
-  const desktopSectionIds = useMemo(() => DESKTOP_SETTINGS_GROUPS.flatMap((g) => g.items), [])
+  const visibleDesktopGroups = useMemo(
+    () => DESKTOP_SETTINGS_GROUPS.map((g) => ({ ...g, items: g.items.filter(isSectionVisible) })).filter((g) => g.items.length > 0),
+    [isSectionVisible],
+  )
+  const desktopSectionIds = useMemo(() => visibleDesktopGroups.flatMap((g) => g.items), [visibleDesktopGroups])
   const filteredDesktopIds = useMemo(
     () => filterSettingsSections(desktopSectionIds, navQuery, t),
     [desktopSectionIds, navQuery, t],
   )
   const navFiltering = navQuery.trim().length > 0
+  const renderSectionBody = (sec: SectionId): ReactNode => {
+    if (sec === 'daily' && !reportsEnabled) {
+      return (
+        <div className="settings-section" data-testid="settings-plugin-disabled">
+          <p className="settings-hint"><strong>{t('plugins.disabled.sectionTitle')}</strong></p>
+          <p className="settings-hint">{t('plugins.disabled.sectionBody', { plugin: 'anywhere.reports' })}</p>
+        </div>
+      )
+    }
+    return BODY[sec](go, query)
+  }
 
   const phoneShell = typeof window !== 'undefined' && (Boolean(window.Capacitor?.isNativePlatform?.()) || (typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) && !window.aaNative))
   const closeWizard = prefs.onboardingDone ? () => go('settings') : undefined
@@ -238,7 +256,7 @@ export default function Page({ param, query, go }: PageProps) {
         }
         return undefined
       }
-      const rawPhoneGroups = GROUPS.map((g) => ({ ...g, items: g.items.filter((i) => i.id !== 'server' && i.id !== 'sources' && i.id !== 'console') })).filter((g) => g.items.length)
+      const rawPhoneGroups = GROUPS.map((g) => ({ ...g, items: g.items.filter((i) => i.id !== 'server' && i.id !== 'sources' && i.id !== 'console' && isSectionVisible(i.id)) })).filter((g) => g.items.length)
       const phoneMatchSet = navFiltering
         ? new Set(filterSettingsSections(rawPhoneGroups.flatMap((g) => g.items.map((i) => i.id)), navQuery, t))
         : null
@@ -330,7 +348,7 @@ export default function Page({ param, query, go }: PageProps) {
       <SwipeBackLayer mode="inline" active onBack={() => go('settings')}>
         <div className="page settings ph-sub">
           <p className="muted settings-sub-lead">{t(`settings.sec.${section}.sub`)}</p>
-          <div className="settings-content">{BODY[section](go, query)}</div>
+          <div className="settings-content">{renderSectionBody(section)}</div>
         </div>
       </SwipeBackLayer>
     )
@@ -389,7 +407,7 @@ export default function Page({ param, query, go }: PageProps) {
               </div>
             )
           ) : (
-            DESKTOP_SETTINGS_GROUPS.map((group) => (
+            visibleDesktopGroups.map((group) => (
               <div key={group.id} className="settings-nav-group" data-testid={`settings-group-${group.id}`}>
                 <div className="eyebrow settings-group-title">{t(`settings.group.${group.id}`)}</div>
                 {group.items.map(renderNavItem)}
@@ -399,7 +417,7 @@ export default function Page({ param, query, go }: PageProps) {
         </nav>
         <section className="settings-pane" aria-labelledby="settings-title">
           <header className="settings-pane-head"><h2 id="settings-title">{t(`settings.sec.${cur}`)}</h2><p className="muted">{t(`settings.sec.${cur}.sub`)}</p></header>
-          <div className="settings-content">{BODY[cur](go, query)}</div>
+          <div className="settings-content">{renderSectionBody(cur)}</div>
         </section>
       </div>
     </div>

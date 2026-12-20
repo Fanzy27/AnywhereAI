@@ -8,6 +8,7 @@ import { useCached } from '../cache'
 import { hubClient, hubKey, useHub } from './index'
 import { ApiError, isApiError, type HubClient } from './client'
 import { clientStream } from './clientStream'
+import { usePluginEnabled } from '../../kernel/uiRegistry'
 
 export interface WeeklyDigestHighlight {
   changesetId: string
@@ -251,13 +252,21 @@ export interface LiveWeeklyDigestState {
 
 export function useWeeklyDigest(days = 7, enabled = true): LiveWeeklyDigestState {
   const hub = useHub()
-  const on = hub !== null && enabled
+  const reportsEnabled = usePluginEnabled('anywhere.reports')
+  const on = hub !== null && enabled && reportsEnabled
   const timezone = useMemo(() => {
     try { return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined } catch { return undefined }
   }, [])
-  const c = useCached<WeeklyDigestResponse>(
+  const c = useCached<WeeklyDigestResponse | null>(
     `live:${hubKey(hub)}:weekly-digest:${days}`,
-    () => fetchWeeklyDigest({ days, timezone }),
+    async () => {
+      try {
+        return await fetchWeeklyDigest({ days, timezone })
+      } catch (err) {
+        if (isApiError(err) && (err.status === 404 || err.code === 'E_PLUGIN_DISABLED')) return null
+        throw err
+      }
+    },
     { ttl: 15_000, enabled: on },
   )
 

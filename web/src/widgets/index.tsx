@@ -20,6 +20,7 @@ import { isTemplatePlaceholderText } from '../lib/templates'
 import { CHIEF_SESSION, prefillDraft } from '../features/chat/prefill'
 import { findLatestAgentSession } from '../features/chat/botUi'
 import { computeSilentSources, exportWeeklyDigest, useWeeklyDigest, type WeeklySilentSource } from '../lib/api/weeklyDigest'
+import { usePluginEnabled } from '../kernel/uiRegistry'
 import { openDocQuickPreview } from '../features/docs/docQuickPreview'
 import { useLang, useT } from '../lib/i18n'
 import { TodoLaunchPopover, TodoDetailSheet, TodoRow } from '../features/todo-launch'
@@ -1057,6 +1058,7 @@ export function WidgetWeeklyDigest({ go }: { go: PageProps['go'] }) {
   const { settled, undoSettled, sources, lang, toast, agents, sessions } = useStore()
   const t = useT()
   const live = useLiveMode()
+  const reportsEnabled = usePluginEnabled('anywhere.reports')
   const digest = useWeeklyDigest(7, live)
   const [exporting, setExporting] = useState(false)
   const [revertingId, setRevertingId] = useState<string | null>(null)
@@ -1066,6 +1068,8 @@ export function WidgetWeeklyDigest({ go }: { go: PageProps['go'] }) {
     () => computeSilentSources({ live, digest: digest.data, demoSources: sources, nowMs: live ? undefined : NOW.getTime() }),
     [live, digest.data, sources],
   )
+
+  if (live && !reportsEnabled) return null
 
   const askChief = async () => {
     const prompt = t('home.digest.askPrompt')

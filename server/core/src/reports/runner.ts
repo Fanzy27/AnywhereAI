@@ -75,9 +75,12 @@ export interface ResolvedReporterBot {
  */
 export async function resolveReporterBot(
   db: Db,
-  hub: Pick<Hub, 'isOnline'> & { botRegistry?: Hub['botRegistry'] | undefined },
+  hub: Pick<Hub, 'isOnline'> & { botRegistry?: Hub['botRegistry'] | undefined; plugins?: Hub['plugins'] | undefined },
   cfg: Pick<Config, 'AA_REPORTER_AGENT_ID'>,
 ): Promise<ResolvedReporterBot | null> {
+  if (hub.plugins && !hub.plugins.isActiveOrUnbootstrapped('anywhere.reports')) {
+    return null
+  }
   const regBot = hub.botRegistry
     ? await hub.botRegistry.findBuiltinWorkerBot('reporter').catch(() => undefined)
     : undefined
@@ -398,6 +401,7 @@ export interface ReportRunnerDeps {
   hub: Pick<Hub, 'isOnline' | 'openSession' | 'deliver' | 'archiveSession' | 'ensureDeviceSession' | 'store'> & {
     botOrg?: Hub['botOrg']
     notifications?: Hub['notifications']
+    plugins?: Hub['plugins']
   }
   cfg: Pick<Config, 'AA_REPORT_WORKER_SESSIONS' | 'AA_REPORTER_AGENT_ID' | 'AA_REPORT_WORKER_ARCHIVE_MIN' | 'AA_REPORT_TIMEOUT_MIN'>
   wakes: ChiefWakes
@@ -416,7 +420,12 @@ export class PeriodicReportRunner {
     this.now = d.now ?? Date.now
   }
 
-  get enabled(): boolean { return this.d.cfg.AA_REPORT_WORKER_SESSIONS === true }
+  get enabled(): boolean {
+    if (this.d.hub.plugins && !this.d.hub.plugins.isActiveOrUnbootstrapped('anywhere.reports')) {
+      return false
+    }
+    return this.d.cfg.AA_REPORT_WORKER_SESSIONS === true
+  }
 
   async isAvailable(): Promise<boolean> {
     if (!this.enabled) return false
@@ -441,6 +450,9 @@ export class PeriodicReportRunner {
     force?: boolean | undefined
   }): Promise<{ dispatched: boolean; runId?: string; workerSessionId?: string; scopeKey: string; reason?: string }> {
     const scope = scopeForReport(opts.reportKind, opts.date)
+    if (this.d.hub.plugins && !this.d.hub.plugins.isActiveOrUnbootstrapped('anywhere.reports')) {
+      return { dispatched: false, scopeKey: scope.scopeKey, reason: 'plugin_disabled' }
+    }
     const dedupeKey = opts.dedupeKey ?? `${opts.reportKind}:${scope.periodLabel}`
 
     if (opts.force !== true) {
@@ -1023,6 +1035,9 @@ export class PeriodicReportRunner {
    * Sweep running timeouts (1 nudge, then fail + notify Chief) and archive completed/rolled-over worker sessions.
    */
   async sweep(now = this.now()): Promise<{ nudged: number; failed: number; archived: number }> {
+    if (this.d.hub.plugins && !this.d.hub.plugins.isActiveOrUnbootstrapped('anywhere.reports')) {
+      return { nudged: 0, failed: 0, archived: 0 }
+    }
     let nudged = 0
     let failed = 0
     let archived = 0

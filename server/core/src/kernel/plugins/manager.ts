@@ -1,0 +1,715 @@
+/**
+ * Microkernel Plugin Manager (`installed_plugins` table + Tier 0 builtins + route gates + lifecycle).
+ *
+ * Strictly domain-agnostic: plugins register themselves via `registerBuiltin()` or `installPlugin()`.
+ * Enforces Spike S1 64-char wire tool name limit on install/register and exposes O(1) synchronous
+ * `isEnabled()` / `isOfficialToolDisabled()` / `routeGate()` checks.
+ */
+import type { FastifyReply, FastifyRequest } from 'fastify'
+import { ProtocolError } from '@anywhereai/protocol'
+import type { Db, Tx } from '../../db/pool.ts'
+import type { Log } from '../../util/logger.ts'
+import type { KernelOutboxService } from '../outbox.ts'
+import { CapabilityRegistry } from './capability-registry.ts'
+import { PluginContextSnapshotStore } from './context-snapshots.ts'
+import { WidgetSummaryService } from './widgets.ts'
+import {
+  deriveBotTemplateSecurityFloor,
+  hasExternalNetworkPermission,
+  validatePluginManifest,
+  type BackendRuntimeKind,
+  type BotNativeToolPolicy,
+  type BuiltinPluginRegistration,
+  type InstalledPluginRecord,
+  type PluginBotTemplateContribution,
+  type PluginDataState,
+  type PluginManifest,
+  type PluginPromptContribution,
+  type PluginToolContribution,
+  type PluginToolHandler,
+  type PluginTrustTier,
+} from './types.ts'
+
+interface InstalledPluginRow {
+  plugin_id: string
+  slug: string
+  version: string
+  trust_tier: PluginTrustTier
+  runtime_kind: BackendRuntimeKind
+  enabled: boolean
+  installed_at: number
+  updated_at: number
+  config_json: Record<string, unknown>
+  data_state: PluginDataState
+  manifest_json: PluginManifest
+}
+
+export interface ActiveBotTemplateEntry {
+  templateId: string
+  pluginId: string
+  slug: string
+  trustTier: PluginTrustTier
+  template: PluginBotTemplateContribution
+  enforcedNativeToolPolicy: BotNativeToolPolicy
+  enforcedAllowExternalMcpRelay: boolean
+}
+
+export interface InstallPluginInput {
+  manifest: PluginManifest
+  trustTier?: PluginTrustTier | undefined
+  enabled?: boolean | undefined
+  config?: Record<string, unknown> | undefined
+  toolHandlers?: Record<string, PluginToolHandler> | undefined
+}
+
+export interface UninstallPluginResult {
+  ok: true
+  pluginId: string
+  mode: 'keep_data' | 'purge'
+  dataState: 'kept' | 'purged'
+  purgedSnapshots: number
+  purgedOverrides: number
+}
+
+function rowToRecord(r: InstalledPluginRow, isBuiltin: boolean): InstalledPluginRecord {
+  const manifest = (r.manifest_json && typeof r.manifest_json === 'object' ? r.manifest_json : {}) as PluginManifest
+  return {
+    pluginId: r.plugin_id,
+    slug: r.slug,
+    version: r.version,
+    trustTier: r.trust_tier,
+    runtimeKind: r.runtime_kind,
+    enabled: r.enabled === true && r.data_state === 'active',
+    installed: r.data_state === 'active',
+    builtin: isBuiltin || manifest.distribution?.builtin === true,
+    installedAt: Number(r.installed_at),
+    updatedAt: Number(r.updated_at),
+    config: r.config_json && typeof r.config_json === 'object' ? r.config_json : {},
+    dataState: r.data_state,
+    manifest,
+  }
+}
+
+export class PluginManager {
+  private readonly db: Db
+  private readonly log: Log | undefined
+  private readonly outbox: KernelOutboxService | undefined
+  private readonly now: () => number
+  readonly capabilities: CapabilityRegistry
+  readonly snapshots: PluginContextSnapshotStore
+  readonly widgets: WidgetSummaryService
+
+  private readonly builtins = new Map<string, BuiltinPluginRegistration>()
+  private readonly records = new Map<string, InstalledPluginRecord>()
+  /** In-process tool handlers keyed by `${pluginId}:${toolName}`. */
+  private readonly toolHandlers = new Map<string, PluginToolHandler>()
+  /** Official `anywhere` endpoint tool aliases owned by a Tier 0 plugin: `officialAlias -> pluginId`. */
+  private readonly officialToolOwners = new Map<string, string>()
+  private bootstrapped = false
+
+  constructor(opts: {
+    db: Db
+    log?: Log | undefined
+    outbox?: KernelOutboxService | undefined
+    now?: (() => number) | undefined
+  }) {
+    this.db = opts.db
+    this.log = opts.log
+    this.outbox = opts.outbox
+    this.now = opts.now ?? Date.now
+    this.capabilities = new CapabilityRegistry({
+      isPluginEnabled: (pluginId) => this.isEnabled(pluginId),
+    })
+    this.snapshots = new PluginContextSnapshotStore({
+      db: opts.db,
+      now: this.now,
+      resolvePluginTaintFloor: (pluginId, providerId) => {
+        const rec = this.records.get(pluginId)
+        if (!rec) return undefined
+        const perms = rec.manifest.permissions ?? []
+        const provider = rec.manifest.contributes?.contextProviders?.find((p) => p.id === providerId)
+        return {
+          hasExternalSource: hasExternalNetworkPermission(perms),
+          ...(provider?.minTaint ? { minTaint: provider.minTaint } : {}),
+        }
+      },
+    })
+    this.widgets = new WidgetSummaryService({
+      isPluginEnabled: (pluginId) => this.isEnabled(pluginId),
+      isPluginInstalled: (pluginId) => this.isInstalled(pluginId),
+      now: this.now,
+    })
+  }
+
+  /**
+   * Statically register a Tier 0 built-in plugin before `bootstrap()`.
+   * Validates manifest & Spike S1 64-char wire tool name constraints immediately.
+   */
+  registerBuiltin(reg: BuiltinPluginRegistration): void {
+    validatePluginManifest(reg.manifest, reg.trustTier)
+    const id = reg.manifest.id
+    // Check officialAlias collisions across builtins
+    for (const tool of reg.manifest.contributes.tools ?? []) {
+      if (tool.officialAlias) {
+        const existingOwner = this.officialToolOwners.get(tool.officialAlias)
+        if (existingOwner && existingOwner !== id) {
+          throw new ProtocolError('E_CONFLICT', `official tool alias "${tool.officialAlias}" already owned by "${existingOwner}"`)
+        }
+        this.officialToolOwners.set(tool.officialAlias, id)
+      }
+    }
+    this.builtins.set(id, reg)
+
+    if (reg.toolHandlers) {
+      for (const [toolName, handler] of Object.entries(reg.toolHandlers)) {
+        this.toolHandlers.set(`${id}:${toolName}`, handler)
+      }
+    }
+    for (const cap of reg.manifest.capabilities?.provides ?? []) {
+      const handlers = reg.capabilityHandlers?.[cap.id] ?? {}
+      this.capabilities.register(id, cap, handlers)
+    }
+    for (const wp of reg.widgetProviders ?? []) {
+      this.widgets.registerProvider(wp)
+    }
+  }
+
+  /** Register or update an in-process tool handler (useful for Tier 0 plugins & Phase 1 tests). */
+  registerToolHandler(pluginId: string, toolName: string, handler: PluginToolHandler): void {
+    this.toolHandlers.set(`${pluginId}:${toolName}`, handler)
+  }
+
+  getToolHandler(pluginId: string, toolName: string): PluginToolHandler | undefined {
+    return this.toolHandlers.get(`${pluginId}:${toolName}`)
+  }
+
+  /**
+   * Hydrate persisted `installed_plugins` rows, seed registered Tier 0 builtins (preserving user
+   * disabled/uninstalled state across restarts), warm `plugin_context_snapshots`, and invoke
+   * `onEnable()` for active builtins.
+   */
+  async bootstrap(): Promise<void> {
+    const now = this.now()
+    const existingRows = (await this.db.query<InstalledPluginRow>(
+      `SELECT * FROM installed_plugins ORDER BY installed_at ASC, plugin_id ASC`,
+    )).rows
+    const existingById = new Map(existingRows.map((r) => [r.plugin_id, r]))
+
+    for (const [id, reg] of this.builtins.entries()) {
+      const runtimeKind: BackendRuntimeKind = reg.manifest.runtime.core?.kind ?? 'builtin-inproc'
+      const prev = existingById.get(id)
+      if (!prev) {
+        const ins = await this.db.query<InstalledPluginRow>(
+          `INSERT INTO installed_plugins (
+             plugin_id, slug, version, trust_tier, runtime_kind, enabled,
+             installed_at, updated_at, config_json, data_state, manifest_json
+           ) VALUES ($1,$2,$3,$4,$5,TRUE,$6,$6,'{}'::jsonb,'active',$7::jsonb)
+           ON CONFLICT (plugin_id) DO UPDATE SET
+             slug = EXCLUDED.slug,
+             version = EXCLUDED.version,
+             trust_tier = EXCLUDED.trust_tier,
+             runtime_kind = EXCLUDED.runtime_kind,
+             manifest_json = EXCLUDED.manifest_json,
+             updated_at = EXCLUDED.updated_at
+           RETURNING *`,
+          [id, reg.manifest.slug, reg.manifest.version, reg.trustTier, runtimeKind, now, JSON.stringify(reg.manifest)],
+        )
+        if (ins.rows[0]) existingById.set(id, ins.rows[0])
+      } else {
+        // Preserve user's `enabled`, `config_json`, and `data_state` across restarts; refresh manifest & version.
+        const upd = await this.db.query<InstalledPluginRow>(
+          `UPDATE installed_plugins
+              SET slug = $2,
+                  version = $3,
+                  trust_tier = $4,
+                  runtime_kind = $5,
+                  manifest_json = $6::jsonb,
+                  updated_at = $7
+            WHERE plugin_id = $1
+            RETURNING *`,
+          [id, reg.manifest.slug, reg.manifest.version, reg.trustTier, runtimeKind, JSON.stringify(reg.manifest), now],
+        )
+        if (upd.rows[0]) existingById.set(id, upd.rows[0])
+      }
+    }
+
+    this.records.clear()
+    for (const [id, row] of existingById.entries()) {
+      const rec = rowToRecord(row, this.builtins.has(id))
+      this.records.set(id, rec)
+      // Re-index officialToolOwners from persisted official plugins too
+      if (rec.trustTier === 'official') {
+        for (const tool of rec.manifest.contributes?.tools ?? []) {
+          if (tool.officialAlias) this.officialToolOwners.set(tool.officialAlias, id)
+        }
+      }
+    }
+
+    await this.snapshots.warmFromDb().catch((err: unknown) => {
+      this.log?.warn({ err: err instanceof Error ? err.message : String(err) }, 'failed to warm plugin_context_snapshots')
+    })
+
+    for (const [id, reg] of this.builtins.entries()) {
+      const rec = this.records.get(id)
+      if (rec?.enabled) {
+        await reg.onEnable?.()
+      } else if (rec && !rec.enabled) {
+        await reg.onDisable?.()
+      }
+    }
+    this.bootstrapped = true
+  }
+
+  get isBootstrapped(): boolean {
+    return this.bootstrapped
+  }
+
+  /** Fast synchronous enabled check (active + enabled). */
+  isEnabled(pluginId: string): boolean {
+    const rec = this.records.get(pluginId)
+    if (!rec) return false
+    return rec.enabled && rec.dataState === 'active'
+  }
+
+  isInstalled(pluginId: string): boolean {
+    const rec = this.records.get(pluginId)
+    if (!rec) return false
+    return rec.dataState === 'active'
+  }
+
+  getPlugin(pluginId: string): InstalledPluginRecord | undefined {
+    return this.records.get(pluginId)
+  }
+
+  listPlugins(opts: { includeUninstalled?: boolean } = {}): InstalledPluginRecord[] {
+    const includeUninstalled = opts.includeUninstalled !== false
+    return [...this.records.values()]
+      .filter((r) => includeUninstalled || r.installed)
+      .sort((a, b) => {
+        if (a.builtin !== b.builtin) return a.builtin ? -1 : 1
+        return a.pluginId.localeCompare(b.pluginId)
+      })
+  }
+
+  /** Official Tier 0 tool ownership lookup (used by `ToolRouter` & `BotInjectionService`). */
+  getOfficialToolOwner(toolName: string): string | undefined {
+    return this.officialToolOwners.get(toolName)
+  }
+
+  /** True iff `toolName` is owned by a registered Tier 0 plugin that is currently disabled or uninstalled. */
+  isOfficialToolDisabled(toolName: string): boolean {
+    const owner = this.officialToolOwners.get(toolName)
+    if (!owner) return false
+    return !this.isEnabled(owner)
+  }
+
+  /** True iff `toolName` belongs to ANY registered plugin (official or third-party) rather than the microkernel. */
+  isPluginOwnedOfficialTool(toolName: string): boolean {
+    return this.officialToolOwners.has(toolName)
+  }
+
+  /** True if plugin is enabled, or if PluginManager has never bootstrapped in lightweight test fixtures. */
+  isActiveOrUnbootstrapped(pluginId: string): boolean {
+    if (this.records.has(pluginId)) return this.isEnabled(pluginId)
+    return !this.bootstrapped
+  }
+
+  /**
+   * Fastify `preHandler` switch gate for Tier 0 plugin HTTP routes.
+   * When the plugin is disabled/uninstalled, short-circuits with HTTP 404 (or 409) and `feature_disabled: true`.
+   */
+  routeGate(
+    pluginId: string,
+    opts: { statusCode?: 404 | 409 } = {},
+  ): (req: FastifyRequest, reply: FastifyReply) => Promise<void> {
+    const statusCode = opts.statusCode ?? 404
+    return async (_req: FastifyRequest, reply: FastifyReply): Promise<void> => {
+      if (this.isActiveOrUnbootstrapped(pluginId)) return
+      reply.code(statusCode).send({
+        feature_disabled: true,
+        plugin_id: pluginId,
+        error: {
+          code: 'E_PLUGIN_DISABLED',
+          message: `Plugin "${pluginId}" is disabled or uninstalled`,
+          details: { pluginId, feature_disabled: true },
+        },
+      })
+      return reply
+    }
+  }
+
+  /** Install or reinstall a plugin (builtin or third-party manifest). Enforces 64-char wire-name gate. */
+  async installPlugin(input: InstallPluginInput): Promise<InstalledPluginRecord> {
+    const builtinReg = this.builtins.get(input.manifest.id)
+    if (!builtinReg && input.trustTier === 'official') {
+      throw new ProtocolError('E_FORBIDDEN', `non-builtin plugin "${input.manifest.id}" cannot claim trustTier "official"`, {
+        pluginId: input.manifest.id,
+      })
+    }
+    const trustTier: PluginTrustTier = builtinReg?.trustTier ?? input.trustTier ?? 'community_local'
+    validatePluginManifest(input.manifest, trustTier)
+
+    // Ensure slug does not collide with a different plugin_id
+    for (const existing of this.records.values()) {
+      if (existing.slug === input.manifest.slug && existing.pluginId !== input.manifest.id) {
+        throw new ProtocolError('E_CONFLICT', `plugin slug "${input.manifest.slug}" is already used by "${existing.pluginId}"`, {
+          slug: input.manifest.slug,
+          existingPluginId: existing.pluginId,
+        })
+      }
+    }
+    if (trustTier === 'official') {
+      for (const tool of input.manifest.contributes?.tools ?? []) {
+        if (tool.officialAlias) {
+          const existingOwner = this.officialToolOwners.get(tool.officialAlias)
+          if (existingOwner && existingOwner !== input.manifest.id) {
+            throw new ProtocolError('E_CONFLICT', `official tool alias "${tool.officialAlias}" already owned by "${existingOwner}"`)
+          }
+        }
+      }
+    }
+
+    const runtimeKind: BackendRuntimeKind = input.manifest.runtime.core?.kind ?? (builtinReg ? 'builtin-inproc' : 'out-of-proc-sidecar')
+    const enabled = input.enabled !== false
+    const now = this.now()
+    const configJson = input.config ?? {}
+
+    const row = (await this.db.query<InstalledPluginRow>(
+      `INSERT INTO installed_plugins (
+         plugin_id, slug, version, trust_tier, runtime_kind, enabled,
+         installed_at, updated_at, config_json, data_state, manifest_json
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8::jsonb,'active',$9::jsonb)
+       ON CONFLICT (plugin_id) DO UPDATE SET
+         slug = EXCLUDED.slug,
+         version = EXCLUDED.version,
+         trust_tier = EXCLUDED.trust_tier,
+         runtime_kind = EXCLUDED.runtime_kind,
+         enabled = EXCLUDED.enabled,
+         config_json = CASE WHEN $8::jsonb = '{}'::jsonb THEN installed_plugins.config_json ELSE EXCLUDED.config_json END,
+         data_state = 'active',
+         manifest_json = EXCLUDED.manifest_json,
+         updated_at = EXCLUDED.updated_at
+       RETURNING *`,
+      [
+        input.manifest.id,
+        input.manifest.slug,
+        input.manifest.version,
+        trustTier,
+        runtimeKind,
+        enabled,
+        now,
+        JSON.stringify(configJson),
+        JSON.stringify(input.manifest),
+      ],
+    )).rows[0]!
+
+    const rec = rowToRecord(row, Boolean(builtinReg))
+    this.records.set(rec.pluginId, rec)
+
+    if (input.toolHandlers) {
+      for (const [toolName, handler] of Object.entries(input.toolHandlers)) {
+        this.toolHandlers.set(`${rec.pluginId}:${toolName}`, handler)
+      }
+    }
+    if (rec.trustTier === 'official') {
+      for (const tool of rec.manifest.contributes?.tools ?? []) {
+        if (tool.officialAlias) this.officialToolOwners.set(tool.officialAlias, rec.pluginId)
+      }
+    }
+    if (builtinReg) {
+      for (const cap of builtinReg.manifest.capabilities?.provides ?? []) {
+        this.capabilities.register(rec.pluginId, cap, builtinReg.capabilityHandlers?.[cap.id] ?? {})
+      }
+    }
+
+    if (rec.enabled) {
+      await builtinReg?.onEnable?.()
+      await this.outbox?.emit('plugin.enabled', { pluginId: rec.pluginId, slug: rec.slug, version: rec.version }, {
+        aggregateKind: 'plugin',
+        aggregateId: rec.pluginId,
+        now,
+      }).catch(() => undefined)
+    } else {
+      await builtinReg?.onDisable?.()
+    }
+    return rec
+  }
+
+  async enable(pluginId: string): Promise<InstalledPluginRecord> {
+    const existing = this.records.get(pluginId)
+    if (!existing) {
+      throw new ProtocolError('E_NOT_FOUND', `plugin "${pluginId}" not found`, { pluginId })
+    }
+    const now = this.now()
+    const builtinReg = this.builtins.get(pluginId)
+    const row = await this.db.tx(async (tx: Tx) => {
+      const updated = (await tx.query<InstalledPluginRow>(
+        `UPDATE installed_plugins
+            SET enabled = TRUE,
+                data_state = 'active',
+                updated_at = $2
+          WHERE plugin_id = $1
+          RETURNING *`,
+        [pluginId, now],
+      )).rows[0]
+      if (!updated) {
+        throw new ProtocolError('E_NOT_FOUND', `plugin "${pluginId}" not found`, { pluginId })
+      }
+      await builtinReg?.onEnable?.(tx)
+      await this.outbox?.emit('plugin.enabled', { pluginId: updated.plugin_id, slug: updated.slug, version: updated.version }, {
+        aggregateKind: 'plugin',
+        aggregateId: updated.plugin_id,
+        now,
+        q: tx,
+      })
+      return updated
+    })
+    const rec = rowToRecord(row, this.builtins.has(pluginId))
+    this.records.set(pluginId, rec)
+    await this.outbox?.drainMatchingConsumers('plugin.enabled').catch(() => undefined)
+    return rec
+  }
+
+  async disable(pluginId: string): Promise<InstalledPluginRecord> {
+    const existing = this.records.get(pluginId)
+    if (!existing) {
+      throw new ProtocolError('E_NOT_FOUND', `plugin "${pluginId}" not found`, { pluginId })
+    }
+    const now = this.now()
+    const builtinReg = this.builtins.get(pluginId)
+    const row = await this.db.tx(async (tx: Tx) => {
+      const updated = (await tx.query<InstalledPluginRow>(
+        `UPDATE installed_plugins
+            SET enabled = FALSE,
+                updated_at = $2
+          WHERE plugin_id = $1
+          RETURNING *`,
+        [pluginId, now],
+      )).rows[0]
+      if (!updated) {
+        throw new ProtocolError('E_NOT_FOUND', `plugin "${pluginId}" not found`, { pluginId })
+      }
+      await builtinReg?.onDisable?.(tx)
+      await this.outbox?.emit('plugin.disabled', { pluginId: updated.plugin_id, slug: updated.slug, version: updated.version }, {
+        aggregateKind: 'plugin',
+        aggregateId: updated.plugin_id,
+        now,
+        q: tx,
+      })
+      return updated
+    })
+    const rec = rowToRecord(row, this.builtins.has(pluginId))
+    this.records.set(pluginId, rec)
+    await this.outbox?.drainMatchingConsumers('plugin.disabled').catch(() => undefined)
+    return rec
+  }
+
+  /**
+   * Uninstall a plugin with transactional `keep_data` vs `purge` cleanup semantics.
+   * Builtin plugins keep a persisted tombstone row (`data_state = 'kept' | 'purged'`, `enabled = false`)
+   * so restarts never silently resurrect an uninstalled builtin plugin, and re-installing restores it cleanly.
+   */
+  async uninstall(pluginId: string, opts: { mode: 'keep_data' | 'purge' }): Promise<UninstallPluginResult> {
+    const existing = this.records.get(pluginId)
+    if (!existing) {
+      throw new ProtocolError('E_NOT_FOUND', `plugin "${pluginId}" not found`, { pluginId })
+    }
+    const mode = opts.mode
+    const nextDataState: 'kept' | 'purged' = mode === 'purge' ? 'purged' : 'kept'
+    const now = this.now()
+    const builtinReg = this.builtins.get(pluginId)
+
+    let purgedSnapshots = 0
+    let purgedOverrides = 0
+    let updatedRow: InstalledPluginRow | undefined
+
+    await this.db.tx(async (tx: Tx) => {
+      await builtinReg?.onDisable?.(tx)
+      await builtinReg?.onUninstall?.({ mode, tx })
+      if (mode === 'purge') {
+        await builtinReg?.purge?.(tx)
+        purgedSnapshots = await this.snapshots.purgePlugin(pluginId, tx, { deferCacheEvict: true })
+        const ovRes = await tx.query(`DELETE FROM session_plugin_overrides WHERE plugin_id = $1`, [pluginId])
+        purgedOverrides = ovRes.rowCount ?? 0
+      }
+      const res = await tx.query<InstalledPluginRow>(
+        `UPDATE installed_plugins
+            SET enabled = FALSE,
+                data_state = $2,
+                config_json = CASE WHEN $2 = 'purged' THEN '{}'::jsonb ELSE config_json END,
+                updated_at = $3
+          WHERE plugin_id = $1
+          RETURNING *`,
+        [pluginId, nextDataState, now],
+      )
+      updatedRow = res.rows[0]
+      await this.outbox?.emit(
+        'plugin.disabled',
+        { pluginId, slug: existing.slug, uninstalled: true, mode, dataState: nextDataState },
+        { aggregateKind: 'plugin', aggregateId: pluginId, now, q: tx },
+      )
+    })
+
+    if (mode === 'purge') {
+      this.snapshots.evictPluginCache(pluginId)
+    }
+    if (updatedRow) {
+      this.records.set(pluginId, rowToRecord(updatedRow, this.builtins.has(pluginId)))
+    }
+    await this.outbox?.drainMatchingConsumers('plugin.disabled').catch(() => undefined)
+
+    return {
+      ok: true,
+      pluginId,
+      mode,
+      dataState: nextDataState,
+      purgedSnapshots,
+      purgedOverrides,
+    }
+  }
+
+  async updateConfig(pluginId: string, patch: Record<string, unknown>): Promise<InstalledPluginRecord> {
+    const existing = this.records.get(pluginId)
+    if (!existing) {
+      throw new ProtocolError('E_NOT_FOUND', `plugin "${pluginId}" not found`, { pluginId })
+    }
+    const now = this.now()
+    const merged = { ...existing.config, ...patch }
+    const row = (await this.db.query<InstalledPluginRow>(
+      `UPDATE installed_plugins
+          SET config_json = $2::jsonb,
+              updated_at = $3
+        WHERE plugin_id = $1
+        RETURNING *`,
+      [pluginId, JSON.stringify(merged), now],
+    )).rows[0]!
+    const rec = rowToRecord(row, this.builtins.has(pluginId))
+    this.records.set(pluginId, rec)
+    return rec
+  }
+
+  /** Collect active Bot templates across all enabled plugins with kernel-derived security floors applied. */
+  listActiveBotTemplates(): ActiveBotTemplateEntry[] {
+    const out: ActiveBotTemplateEntry[] = []
+    for (const rec of this.records.values()) {
+      if (!rec.enabled) continue
+      for (const tpl of rec.manifest.contributes?.botTemplates ?? []) {
+        const floor = deriveBotTemplateSecurityFloor(tpl, rec.manifest.permissions ?? [])
+        out.push({
+          templateId: `${rec.pluginId}:${tpl.key}`,
+          pluginId: rec.pluginId,
+          slug: rec.slug,
+          trustTier: rec.trustTier,
+          template: tpl,
+          enforcedNativeToolPolicy: floor.nativeToolPolicy,
+          enforcedAllowExternalMcpRelay: floor.allowExternalMcpRelay,
+        })
+      }
+    }
+    return out
+  }
+
+  getActiveBotTemplate(templateId: string): ActiveBotTemplateEntry | undefined {
+    return this.listActiveBotTemplates().find((t) => t.templateId === templateId)
+  }
+
+  /** Collect all enabled plugins' prompt contributions for the Core Slotted Prompt Compiler. */
+  listActivePromptContributions(): Array<{
+    pluginId: string
+    slug: string
+    trustTier: PluginTrustTier
+    contribution: PluginPromptContribution
+  }> {
+    const out: Array<{
+      pluginId: string
+      slug: string
+      trustTier: PluginTrustTier
+      contribution: PluginPromptContribution
+    }> = []
+    for (const rec of this.records.values()) {
+      if (!rec.enabled) continue
+      for (const p of rec.manifest.contributes?.prompts ?? []) {
+        out.push({
+          pluginId: rec.pluginId,
+          slug: rec.slug,
+          trustTier: rec.trustTier,
+          contribution: p,
+        })
+      }
+    }
+    return out
+  }
+
+  /** Collect all enabled plugins' third-party / gateway tool declarations (excluding officialAlias-only tools). */
+  listActiveGatewayTools(): Array<{
+    pluginId: string
+    slug: string
+    trustTier: PluginTrustTier
+    runtimeKind: BackendRuntimeKind
+    tool: PluginToolContribution
+  }> {
+    const out: Array<{
+      pluginId: string
+      slug: string
+      trustTier: PluginTrustTier
+      runtimeKind: BackendRuntimeKind
+      tool: PluginToolContribution
+    }> = []
+    for (const rec of this.records.values()) {
+      if (!rec.enabled) continue
+      for (const tool of rec.manifest.contributes?.tools ?? []) {
+        if (rec.trustTier === 'official' && tool.officialAlias) continue
+        out.push({
+          pluginId: rec.pluginId,
+          slug: rec.slug,
+          trustTier: rec.trustTier,
+          runtimeKind: rec.runtimeKind,
+          tool,
+        })
+      }
+    }
+    return out
+  }
+
+  /** Aggregate UI contributions for enabled plugins + disabled plugin IDs for frontend open base. */
+  getUiManifestSnapshot(): {
+    enabledPluginIds: string[]
+    disabledPluginIds: string[]
+    settingsSections: Array<{ pluginId: string; id: string; group: string; title: { zh: string; en: string } | string; icon: string; mode: string }>
+    inspectorTabs: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; icon: string; order: number; when?: Record<string, unknown>; keepMounted?: boolean }>
+    homeWidgets: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; defaultSize: string }>
+  } {
+    const enabledPluginIds: string[] = []
+    const disabledPluginIds: string[] = []
+    const settingsSections: Array<{ pluginId: string; id: string; group: string; title: { zh: string; en: string } | string; icon: string; mode: string }> = []
+    const inspectorTabs: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; icon: string; order: number; when?: Record<string, unknown>; keepMounted?: boolean }> = []
+    const homeWidgets: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; defaultSize: string }> = []
+
+    for (const rec of this.listPlugins({ includeUninstalled: true })) {
+      if (rec.enabled) {
+        enabledPluginIds.push(rec.pluginId)
+        for (const s of rec.manifest.contributes?.ui?.settingsSections ?? []) {
+          settingsSections.push({ pluginId: rec.pluginId, ...s })
+        }
+        for (const tab of rec.manifest.contributes?.ui?.inspectorTabs ?? []) {
+          inspectorTabs.push({
+            pluginId: rec.pluginId,
+            id: tab.id,
+            title: tab.title,
+            icon: tab.icon,
+            order: tab.order,
+            ...(tab.when ? { when: tab.when as Record<string, unknown> } : {}),
+            ...(tab.keepMounted !== undefined ? { keepMounted: tab.keepMounted } : {}),
+          })
+        }
+        for (const w of rec.manifest.contributes?.ui?.homeWidgets ?? []) {
+          homeWidgets.push({ pluginId: rec.pluginId, id: w.id, title: w.title, defaultSize: w.defaultSize })
+        }
+      } else {
+        disabledPluginIds.push(rec.pluginId)
+      }
+    }
+    inspectorTabs.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
+    return { enabledPluginIds, disabledPluginIds, settingsSections, inspectorTabs, homeWidgets }
+  }
+}

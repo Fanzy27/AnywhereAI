@@ -17,6 +17,14 @@ import { KernelOutboxService } from '../kernel/outbox.ts'
 import { BotHandoffService } from '../kernel/bot-handoffs.ts'
 import { BotKvMemoryService } from '../kernel/bot-kv-memory.ts'
 import { ProjectBotBindingService } from '../kernel/project-bot-bindings.ts'
+import {
+  PluginManager,
+  PluginMcpGateway,
+  ToolEpochService,
+  injectionScopesForBotKind,
+  type ContextSnapshotBudget,
+  type PluginInjectionScope,
+} from '../kernel/plugins/index.ts'
 import type { DigestService } from '../digest/service.ts'
 import { truncateText } from '../digest/summarize.ts'
 import { scrubText } from '../util/scrub.ts'
@@ -597,6 +605,12 @@ export class Hub {
   readonly botKvMemory: BotKvMemoryService
   /** Kernel multi-plugin project Bot bindings (`project_bot_bindings`). */
   readonly projectBotBindings: ProjectBotBindingService
+  /** Microkernel Plugin Manager, Tool Surface Epochs & Stateless Third-Party MCP Gateway (`aa`). */
+  readonly plugins: PluginManager
+  readonly toolEpochs: ToolEpochService
+  readonly pluginGateway: PluginMcpGateway
+  /** Per-session SHA-256 delta cache for O(1) Push `plugin_context_snapshots` reads in `deliver()`. */
+  private readonly pluginContextHashes = new Map<string, Record<string, string>>()
 
   /** `hasOnlyImportEvents` results: checked through `through` (a committed last_seq) at store timeline `epoch`. */
   private readonly importOnlyCache = new Map<string, { engineRef: string; epoch: number; through: number; result: boolean }>()
@@ -612,11 +626,61 @@ export class Hub {
     this.botHandoffs = new BotHandoffService(d.db, () => this.nowMs())
     this.botKvMemory = new BotKvMemoryService(d.db, () => this.nowMs())
     this.projectBotBindings = new ProjectBotBindingService(d.db, () => this.nowMs())
+    this.plugins = new PluginManager({ db: d.db, log: d.log, outbox: this.outbox, now: () => this.nowMs() })
+    this.toolEpochs = new ToolEpochService({ db: d.db, plugins: this.plugins, now: () => this.nowMs() })
+    this.pluginGateway = new PluginMcpGateway({
+      plugins: this.plugins,
+      epochs: this.toolEpochs,
+      now: () => this.nowMs(),
+      resolveSessionMeta: async (sessionId) => {
+        const row = await this.store.getRow(sessionId).catch(() => undefined)
+        if (!row) return null
+        let botKind: string | null = null
+        let botTemplateId: string | null = null
+        if (row.bot_id) {
+          const bRow = (await this.db.query<{ kind: string; template_id: string | null }>(
+            `SELECT kind, template_id FROM bots WHERE id = $1 LIMIT 1`,
+            [row.bot_id],
+          ).catch(() => ({ rows: [] }))).rows[0]
+          botKind = bRow?.kind ?? null
+          botTemplateId = bRow?.template_id ?? null
+        }
+        return { privacy: row.privacy, botId: row.bot_id, botKind, botTemplateId }
+      },
+      onAudit: (entry) => {
+        this.log.debug({ ...entry }, 'plugin mcp gateway call')
+      },
+    })
     d.auth.onRevoked((deviceId, reason) => this.kick(deviceId, reason))
     // post-commit fan-out to client streams
     d.store.addListener({
       onEvents: (c) => {
         for (const e of c.events) d.fanout.publish(c.sessionId, { type: 'event', event: e })
+        // Compaction boundary: refresh frozen session tool epoch & reset pushed context snapshot deltas (NO live_notify).
+        for (const e of c.events) {
+          if (e.kind === 'compaction_ended' && e.outcome === 'completed') {
+            this.clearSessionInjectionState(c.sessionId)
+            void (async () => {
+              let scopes: PluginInjectionScope[] = ['workspace_sessions', 'all_user_sessions']
+              let botTemplateId: string | null = null
+              if (c.meta.botId) {
+                const bRow = (await this.db.query<{ kind: string; template_id: string | null }>(
+                  `SELECT kind, template_id FROM bots WHERE id = $1 LIMIT 1`,
+                  [c.meta.botId],
+                ).catch(() => ({ rows: [] }))).rows[0]
+                scopes = injectionScopesForBotKind(bRow?.kind)
+                botTemplateId = bRow?.template_id ?? null
+              }
+              await this.toolEpochs.reloadEpoch(c.sessionId, {
+                reason: 'compaction_ended',
+                sessionPrivacy: c.meta.privacy ?? 'normal',
+                botTemplateId,
+                scopes,
+              })
+            })().catch(() => undefined)
+            break
+          }
+        }
         // Detect mid-run auth expiration or process crash/disconnect on non-DSH Bot executors and trip circuit breaker!
         if (this.botRegistry && c.meta.worker !== true && c.meta.kind !== 'ask-fork') {
           const isManagedBotSession = Boolean(c.meta.botId)
@@ -1598,6 +1662,59 @@ export class Hub {
           extraPreTurnSections.push({ kind: 'mentioned_sessions', sourceKind: 'anywhere-mention-ref', text: resolvedMentions.text })
         }
       }
+      // O(1) Push-first plugin context snapshot read (SHA-256 delta gated, water-bucket token budgeted, privacy gated).
+      if (this.plugins.isBootstrapped) {
+        const sessOverrides = await this.toolEpochs.listSessionOverrides(sessionId).catch(() => new Map<string, boolean>())
+        const activePluginIds = new Set<string>()
+        const officialPluginIds = new Set<string>()
+        const snapshotBudgets = new Map<string, ContextSnapshotBudget>()
+        for (const rec of this.plugins.listPlugins({ includeUninstalled: false })) {
+          if (rec.trustTier === 'official') officialPluginIds.add(rec.pluginId)
+          if (rec.enabled && sessOverrides.get(rec.pluginId) !== false) {
+            activePluginIds.add(rec.pluginId)
+            for (const cp of rec.manifest.contributes?.contextProviders ?? []) {
+              if (cp.tokenBudget) {
+                snapshotBudgets.set(`${rec.pluginId}:${cp.id}`, cp.tokenBudget)
+              }
+            }
+          }
+        }
+        const scopeKeys = [`session:${sessionId}`, 'global']
+        if (s.project_id) scopeKeys.push(`project:${s.project_id}`)
+        if (s.bot_id) scopeKeys.push(`bot:${s.bot_id}`)
+        const sessionPrivacy = s.privacy ?? 'normal'
+        const snapRes = this.plugins.snapshots.readForTurn({
+          scopeKeys,
+          activePluginIds,
+          officialPluginIds,
+          sessionPrivacy,
+          prevHashes: this.pluginContextHashes.get(sessionId),
+          budgets: snapshotBudgets,
+        })
+        if (snapRes.chunks.length > 0) {
+          this.pluginContextHashes.set(sessionId, snapRes.nextHashes)
+          if (this.pluginContextHashes.size > 2_000) this.pluginContextHashes.clear()
+          extraPreTurnSections.push({
+            kind: 'plugin_context',
+            sourceKind: 'anywhere-plugin-context',
+            text: snapRes.chunks.map((c) => c.text).join('\n\n'),
+          })
+          // Sensitive sessions never persist extra turn-level audit receipts.
+          if (sessionPrivacy !== 'sensitive') {
+            const activeEpoch = await this.toolEpochs.getActiveEpoch(sessionId).catch(() => null)
+            void this.toolEpochs.recordInjectionAudit({
+              sessionId,
+              epochId: activeEpoch?.epochId ?? null,
+              surfaceHash: activeEpoch?.surfaceHash ?? null,
+              contextTokens: snapRes.totalTokens,
+              plugins: Object.entries(snapRes.perPluginTokens).map(([pluginId, contextTokens]) => ({
+                pluginId,
+                contextTokens,
+              })),
+            }).catch(() => undefined)
+          }
+        }
+      }
       if (extraPreTurnSections.length > 0) {
         if (params.contextEnvelope) {
           params.contextEnvelope = {
@@ -2220,6 +2337,30 @@ export class Hub {
     let sessionPersisted = false
     try {
       const openEngineRef = workerBotRuntime && input.mode === 'new' ? undefined : input.engineRef
+      const openScopes: PluginInjectionScope[] = workerBot
+        ? injectionScopesForBotKind(workerBot.kind)
+        : ['workspace_sessions', 'all_user_sessions']
+      let openPluginMcp: { serverName: string; mcpPath: string; token: string; epochId: string } | undefined
+      try {
+        const epoch = await this.toolEpochs.freezeEpoch({
+          sessionId,
+          sessionPrivacy: input.privacy ?? 'normal',
+          scopes: openScopes,
+          ...(workerBot?.templateId ? { botTemplateId: workerBot.templateId } : {}),
+          ...(workerBotRuntime?.expectedTools ? { kernelTools: workerBotRuntime.expectedTools.filter((t) => !this.plugins.isPluginOwnedOfficialTool(t)) } : {}),
+        })
+        if ((input.privacy ?? 'normal') !== 'sensitive' && (epoch.directPluginTools.length > 0 || epoch.foldedReadonlyTools.length > 0)) {
+          const gwTok = await this.toolEpochs.ensureSessionGatewayToken(sessionId)
+          openPluginMcp = {
+            serverName: 'aa',
+            mcpPath: '/api/v1/mcp/gateway',
+            token: gwTok.token,
+            epochId: epoch.epochId,
+          }
+        }
+      } catch (err) {
+        this.log.warn({ sessionId, err: err instanceof Error ? err.message : String(err) }, 'failed to freeze initial session tool epoch')
+      }
       const res = await this.callDevice(input.deviceId, 'node.session.open', {
         agentId: input.agentId, mode: input.mode, writes, permissionMode, sessionId, ...(input.noProject === undefined ? {} : {noProject:input.noProject}),
         ...(input.cwd && !workerBotRuntime ? { cwd: input.cwd } : {}), ...(input.title ? { title: input.title } : {}), ...(input.taskId ? { taskId: input.taskId } : {}),
@@ -2230,6 +2371,7 @@ export class Hub {
         ...(input.worker === true ? { worker: true } : {}),
         ...(input.lazy === true ? { lazy: true } : {}),
         ...(workerBotRuntime ? { botRuntime: workerBotRuntime } : {}),
+        ...(openPluginMcp ? { pluginMcp: openPluginMcp } : {}),
       })
       if (res.session.id !== sessionId) throw new ProtocolError('E_INTERNAL', 'device opened a different session id than requested', { expected: sessionId })
       deviceSessionOpened = true
@@ -2323,6 +2465,9 @@ export class Hub {
       })
       return { session: saved }
     } catch (e) {
+      if (!sessionPersisted) {
+        await this.toolEpochs.revokeSessionGatewayTokens(sessionId, 'open_failed').catch(() => undefined)
+      }
       if (deviceSessionOpened && !sessionPersisted && this.isOnline(input.deviceId)) {
         await this.callDevice(input.deviceId, 'node.session.archive', { sessionId }).catch(() => undefined)
       }
@@ -5601,6 +5746,7 @@ export class Hub {
 
   clearSessionInjectionState(sessionId: string): void {
     this.hubInjectionState.delete(sessionId)
+    this.pluginContextHashes.delete(sessionId)
   }
 
   private recordTransientBotFailure(botId: string): number {
@@ -7954,6 +8100,8 @@ export class Hub {
     }
     if (r.archived) {
       this.clearPendingSessionConfig(sessionId)
+      this.clearSessionInjectionState(sessionId)
+      await this.toolEpochs.revokeSessionGatewayTokens(sessionId, 'session_archived').catch(() => undefined)
       if (s.writes && !deviceOfflineFallback) await this.releaseOnDevice(s.device_id, sessionId, 'archived').catch(() => undefined)
       await this.store.archive(sessionId)
       if (s.project_id) {
@@ -8089,7 +8237,8 @@ export class Hub {
     this.externalAutoImportQueued.delete(sessionId)
     this.importOnlyCache.delete(sessionId)
     this.hydratedBotSessionLinks.delete(sessionId)
-    this.hubInjectionState.delete(sessionId)
+    this.clearSessionInjectionState(sessionId)
+    await this.toolEpochs.purgeSessionState(sessionId).catch(() => undefined)
     for (const key of [...this.externalSyncNoticeAt.keys()]) {
       if (key.startsWith(`${sessionId}\u0000`)) this.externalSyncNoticeAt.delete(key)
     }

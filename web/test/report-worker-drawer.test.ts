@@ -253,8 +253,10 @@ test('loadWorkerSessionTrace preserves loaded events on transient error and load
 
 test('ReportWorkerDrawer & MonitorSessionDrawer CSS and component regression guards', () => {
   const css = readFileSync(resolve(webRoot, 'src/features/reports/report-worker-drawer.css'), 'utf8')
-  const reportDrawer = readFileSync(resolve(webRoot, 'src/features/reports/ReportWorkerDrawer.tsx'), 'utf8')
+  const reportAlias = readFileSync(resolve(webRoot, 'src/features/reports/ReportWorkerDrawer.tsx'), 'utf8')
+  const reportDrawer = readFileSync(resolve(webRoot, 'src/features/kernel/KernelWorkerRunsDrawer.tsx'), 'utf8')
   const monitorDrawer = readFileSync(resolve(webRoot, 'src/features/extraction/MonitorSessionDrawer.tsx'), 'utf8')
+  assert.match(reportAlias, /KernelWorkerRunsDrawer/)
 
   // CSS: `.rw-drawer .rw-body.page.chat` must outrank `.page.chat` (`flex-direction: row`) and `.page.chat:not(.chat-phone)`.
   assert.match(css, /\.rw-drawer\s+\.rw-body\.page\.chat\s*\{[^}]*flex-direction:\s*column/s)

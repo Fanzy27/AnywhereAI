@@ -58,6 +58,7 @@ import { AgentLoginModal } from '../../features/chat/AgentLoginModal'
 import { ChiefModelSetupCard } from '../../features/chat/ChiefModelSetupCard'
 import { bindChiefToLocalAgent, findReadyChiefLocalOptions, type ReadyChiefLocalOption } from '../settings/onboardingChief'
 import { ChiefStarterPrompts, findReadyLocalWorkAgent } from '../../features/chat/ChiefStarterPrompts'
+import { PluginInjectionPill } from '../../features/plugins/PluginInjectionPill'
 import { ImportSessionModal, type ImportSessionLaunchOpts } from '../../features/chat/ImportSession'
 import { ProjectModal } from '../../features/chat/ProjectModal'
 import { DeleteProjectDialog } from '../../features/chat/DeleteProjectDialog'
@@ -8060,6 +8061,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     )}
     <WindowBarContent slot="tools">
       {effectiveConn && effectiveConn !== 'live' && <ConnBadge state={effectiveConn} lastLiveAt={liveLastLiveAt ?? undefined} onRetry={() => ls.retry()} />}
+      {!phone && <PluginInjectionPill sessionId={sid} live={liveOn} />}
     </WindowBarContent>
     <WindowBarContent slot="panel">
       {(inspector.wide || inspector.drawerMode) && !phone && (

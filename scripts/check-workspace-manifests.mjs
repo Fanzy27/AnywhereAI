@@ -1,0 +1,306 @@
+#!/usr/bin/env node
+/**
+ * Packaging & Workspace Manifest Consistency Guard (`0.2.0` Phase 1, design-final.md §5.4 / §8).
+ *
+ * Ensures that adding or updating any `@anywhereai/*` workspace package (including future
+ * `@anywhereai/plugin-sdk`) keeps ALL 6 independent packaging manifests, staging scripts,
+ * lockfiles, and verifiers in strict lockstep:
+ *
+ *   1. `desktop/runtime-package.json` (+ `desktop/runtime-package-lock.json`)
+ *   2. `desktop/scripts/runtime.mjs` (`WORKSPACE_PACKAGES`)
+ *   3. `ops/server-runtime-package.json`
+ *   4. `ops/build-server-bundle.mjs` (`requiredBuilds`)
+ *   5. `ops/runtime-package.json` (+ `ops/runtime-package-lock.json`)
+ *   6. `ops/build-release.mjs` (Core-only release package list)
+ *
+ * Plus verifier sync checks (`desktop/scripts/check-runtime.cjs`, `desktop/scripts/verify-package.mjs`,
+ * `ops/verify-server-bundle.mjs`) and semver version alignment across all workspace & app manifests.
+ */
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { join, relative, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const REPO_ROOT = resolve(fileURLToPath(new URL('../', import.meta.url)))
+const violations = []
+
+function fail(category, file, detail) {
+  violations.push({ category, file: relative(REPO_ROOT, file), detail })
+}
+
+function readJson(relPath) {
+  const full = join(REPO_ROOT, relPath)
+  if (!existsSync(full)) {
+    fail('missing-file', full, `Required manifest file is missing: ${relPath}`)
+    return null
+  }
+  try {
+    return JSON.parse(readFileSync(full, 'utf8'))
+  } catch (err) {
+    fail('invalid-json', full, `Invalid JSON: ${err instanceof Error ? err.message : String(err)}`)
+    return null
+  }
+}
+
+function readText(relPath) {
+  const full = join(REPO_ROOT, relPath)
+  if (!existsSync(full)) {
+    fail('missing-file', full, `Required packaging script is missing: ${relPath}`)
+    return ''
+  }
+  return readFileSync(full, 'utf8')
+}
+
+// 1. Discover workspace packages from root package.json + standalone `agents/`
+const rootPkg = readJson('package.json')
+if (!rootPkg) process.exit(1)
+
+const rootVersion = rootPkg.version
+const discovered = new Map() // pkgName -> { name, shortName, relDir, version, deps }
+
+function registerPkg(relDir) {
+  const pkgPath = join(relDir, 'package.json')
+  const json = readJson(pkgPath)
+  if (!json || typeof json.name !== 'string') return
+  const shortName = json.name.startsWith('@anywhereai/') ? json.name.slice('@anywhereai/'.length) : json.name
+  discovered.set(json.name, {
+    name: json.name,
+    shortName,
+    relDir: relDir.split('\\').join('/'),
+    version: json.version,
+    deps: { ...(json.dependencies ?? {}) },
+  })
+}
+
+for (const wsPattern of rootPkg.workspaces ?? []) {
+  if (wsPattern.endsWith('/*')) {
+    const parent = wsPattern.slice(0, -2)
+    const fullParent = join(REPO_ROOT, parent)
+    if (!existsSync(fullParent)) continue
+    for (const entry of readdirSync(fullParent)) {
+      const candidate = join(fullParent, entry)
+      if (statSync(candidate).isDirectory() && existsSync(join(candidate, 'package.json'))) {
+        registerPkg(join(parent, entry))
+      }
+    }
+  } else if (existsSync(join(REPO_ROOT, wsPattern, 'package.json'))) {
+    registerPkg(wsPattern)
+  }
+}
+if (existsSync(join(REPO_ROOT, 'agents/package.json'))) {
+  registerPkg('agents')
+}
+
+// Compute transitive `@anywhereai/*` runtime closures
+function transitiveClosure(roots) {
+  const seen = new Set()
+  const queue = [...roots]
+  while (queue.length > 0) {
+    const cur = queue.shift()
+    if (seen.has(cur)) continue
+    const pkg = discovered.get(cur)
+    if (!pkg) {
+      fail('unresolved-dep', join(REPO_ROOT, 'package.json'), `Transitive runtime package "${cur}" not found in workspace`)
+      continue
+    }
+    seen.add(cur)
+    for (const depName of Object.keys(pkg.deps)) {
+      if (depName.startsWith('@anywhereai/')) queue.push(depName)
+    }
+  }
+  return [...seen].sort()
+}
+
+const fullRuntimeClosure = transitiveClosure(['@anywhereai/core', '@anywhereai/node', '@anywhereai/agents'])
+const coreOnlyClosure = transitiveClosure(['@anywhereai/core'])
+
+// 2. Version alignment across all workspace & packaging manifests
+const VERSION_ALIGNED_MANIFESTS = [
+  'package.json',
+  ...([...discovered.values()].map((p) => `${p.relDir}/package.json`)),
+  'web/package.json',
+  'desktop/package.json',
+  'mobile/package.json',
+  'desktop/runtime-package.json',
+  'ops/server-runtime-package.json',
+  'ops/runtime-package.json',
+]
+
+for (const rel of new Set(VERSION_ALIGNED_MANIFESTS)) {
+  const json = readJson(rel)
+  if (!json) continue
+  if (json.version !== rootVersion) {
+    fail('version-drift', join(REPO_ROOT, rel), `Expected version "${rootVersion}", found "${json.version}"`)
+  }
+  for (const [dep, ver] of Object.entries(json.dependencies ?? {})) {
+    if (!dep.startsWith('@anywhereai/')) continue
+    if (typeof ver === 'string' && !ver.startsWith('file:') && ver !== rootVersion && ver !== `^${rootVersion}`) {
+      fail('dep-version-drift', join(REPO_ROOT, rel), `Dependency ${dep} version "${ver}" diverges from root "${rootVersion}"`)
+    }
+  }
+}
+
+function checkNoStaleAnywhereDeps(relPath, pkgJson, expectedClosure, category) {
+  const expectedSet = new Set(expectedClosure)
+  for (const dep of Object.keys(pkgJson?.dependencies ?? {})) {
+    if (!dep.startsWith('@anywhereai/')) continue
+    if (!expectedSet.has(dep)) {
+      fail(
+        category,
+        join(REPO_ROOT, relPath),
+        `Stale workspace dependency "${dep}" is not in expected runtime closure [${expectedClosure.join(', ')}]`,
+      )
+    }
+  }
+}
+
+function checkRuntimeLockfile(relPath, lockJson, closure, category) {
+  if (!lockJson) return
+  if (lockJson.version !== rootVersion) {
+    fail(category, join(REPO_ROOT, relPath), `Lockfile top-level version "${lockJson.version}" diverges from root "${rootVersion}"`)
+  }
+  const pkgs = lockJson.packages
+  if (!pkgs || typeof pkgs !== 'object') {
+    fail(category, join(REPO_ROOT, relPath), 'Lockfile is missing "packages" map')
+    return
+  }
+  if (pkgs['']?.version !== rootVersion) {
+    fail(category, join(REPO_ROOT, relPath), `Lockfile root package version "${pkgs['']?.version}" diverges from root "${rootVersion}"`)
+  }
+  const lockRootDeps = pkgs['']?.dependencies ?? {}
+  const expectedSet = new Set(closure)
+  for (const dep of Object.keys(lockRootDeps)) {
+    if (dep.startsWith('@anywhereai/') && !expectedSet.has(dep)) {
+      fail(category, join(REPO_ROOT, relPath), `Lockfile root contains stale workspace dependency "${dep}"`)
+    }
+  }
+  for (const pkgName of closure) {
+    const info = discovered.get(pkgName)
+    if (!info) continue
+    const expectedRef = `file:packages/${info.shortName}`
+    if (lockRootDeps[pkgName] !== expectedRef) {
+      fail(category, join(REPO_ROOT, relPath), `Lockfile root missing "${pkgName}": expected "${expectedRef}"`)
+    }
+    const lockPkgKey = `packages/${info.shortName}`
+    const pkgEntry = pkgs[lockPkgKey]
+    if (!pkgEntry) {
+      fail(category, join(REPO_ROOT, relPath), `Lockfile missing entry "${lockPkgKey}"`)
+    } else if (pkgEntry.version && pkgEntry.version !== info.version) {
+      fail(category, join(REPO_ROOT, relPath), `Lockfile entry "${lockPkgKey}" version "${pkgEntry.version}" diverges from "${info.version}"`)
+    }
+    const linkKey = `node_modules/${pkgName}`
+    const linkEntry = pkgs[linkKey]
+    if (!linkEntry || linkEntry.resolved !== lockPkgKey || linkEntry.link !== true) {
+      fail(category, join(REPO_ROOT, relPath), `Lockfile missing symlink entry "${linkKey}" -> "${lockPkgKey}"`)
+    }
+  }
+}
+
+// 3. Validate Manifest #1: `desktop/runtime-package.json` & lockfile
+const desktopRuntimePkg = readJson('desktop/runtime-package.json')
+const desktopRuntimeLock = readJson('desktop/runtime-package-lock.json')
+checkNoStaleAnywhereDeps('desktop/runtime-package.json', desktopRuntimePkg, fullRuntimeClosure, 'manifest-1-desktop-runtime')
+for (const pkgName of fullRuntimeClosure) {
+  const info = discovered.get(pkgName)
+  if (!info) continue
+  const expectedRef = `file:packages/${info.shortName}`
+  if (desktopRuntimePkg?.dependencies?.[pkgName] !== expectedRef) {
+    fail(
+      'manifest-1-desktop-runtime',
+      join(REPO_ROOT, 'desktop/runtime-package.json'),
+      `Missing or mismatched dependency "${pkgName}": expected "${expectedRef}", got "${desktopRuntimePkg?.dependencies?.[pkgName] ?? '(missing)'}"`,
+    )
+  }
+}
+checkRuntimeLockfile('desktop/runtime-package-lock.json', desktopRuntimeLock, fullRuntimeClosure, 'manifest-1-desktop-lock')
+
+// 4. Validate Manifest #2: `desktop/scripts/runtime.mjs` (`WORKSPACE_PACKAGES`) + desktop verifiers
+const desktopRuntimeMjs = readText('desktop/scripts/runtime.mjs')
+const checkRuntimeCjs = readText('desktop/scripts/check-runtime.cjs')
+const verifyPkgMjs = readText('desktop/scripts/verify-package.mjs')
+for (const pkgName of fullRuntimeClosure) {
+  const info = discovered.get(pkgName)
+  if (!info) continue
+  const pairRe = new RegExp(`\\[\\s*['"]${info.shortName}['"]\\s*,\\s*['"]${info.relDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}['"]\\s*\\]`)
+  if (!pairRe.test(desktopRuntimeMjs)) {
+    fail('manifest-2-desktop-script', join(REPO_ROOT, 'desktop/scripts/runtime.mjs'), `WORKSPACE_PACKAGES missing ["${info.shortName}", "${info.relDir}"]`)
+  }
+  if (!checkRuntimeCjs.includes(`'${pkgName}'`) && !checkRuntimeCjs.includes(`"${pkgName}"`)) {
+    fail('verifier-desktop-check', join(REPO_ROOT, 'desktop/scripts/check-runtime.cjs'), `REQUIRED_RUNTIME_PACKAGES missing "${pkgName}"`)
+  }
+  if (!verifyPkgMjs.includes(`'${pkgName}'`) && !verifyPkgMjs.includes(`"${pkgName}"`)) {
+    fail('verifier-desktop-verify', join(REPO_ROOT, 'desktop/scripts/verify-package.mjs'), `requiredPkgs missing "${pkgName}"`)
+  }
+}
+
+// 5. Validate Manifest #3: `ops/server-runtime-package.json`
+const serverRuntimePkg = readJson('ops/server-runtime-package.json')
+checkNoStaleAnywhereDeps('ops/server-runtime-package.json', serverRuntimePkg, fullRuntimeClosure, 'manifest-3-server-runtime')
+for (const pkgName of fullRuntimeClosure) {
+  const info = discovered.get(pkgName)
+  if (!info) continue
+  const expectedRef = `file:packages/${info.shortName}`
+  if (serverRuntimePkg?.dependencies?.[pkgName] !== expectedRef) {
+    fail(
+      'manifest-3-server-runtime',
+      join(REPO_ROOT, 'ops/server-runtime-package.json'),
+      `Missing or mismatched dependency "${pkgName}": expected "${expectedRef}", got "${serverRuntimePkg?.dependencies?.[pkgName] ?? '(missing)'}"`,
+    )
+  }
+}
+
+// 6. Validate Manifest #4: `ops/build-server-bundle.mjs` (`requiredBuilds`) + `ops/verify-server-bundle.mjs`
+const buildServerMjs = readText('ops/build-server-bundle.mjs')
+const verifyServerMjs = readText('ops/verify-server-bundle.mjs')
+for (const pkgName of fullRuntimeClosure) {
+  const info = discovered.get(pkgName)
+  if (!info) continue
+  const pairRe = new RegExp(`\\[\\s*['"]${info.shortName}['"]\\s*,\\s*['"]${info.relDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}['"]\\s*\\]`)
+  if (!pairRe.test(buildServerMjs)) {
+    fail('manifest-4-server-bundle', join(REPO_ROOT, 'ops/build-server-bundle.mjs'), `requiredBuilds missing ["${info.shortName}", "${info.relDir}"]`)
+  }
+  if (!verifyServerMjs.includes(`'${pkgName}'`) && !verifyServerMjs.includes(`"${pkgName}"`)) {
+    fail('verifier-server-bundle', join(REPO_ROOT, 'ops/verify-server-bundle.mjs'), `REQUIRED_SERVER_PACKAGES missing "${pkgName}"`)
+  }
+}
+
+// 7. Validate Manifest #5: `ops/runtime-package.json` & lockfile (Core-only release closure)
+const opsRuntimePkg = readJson('ops/runtime-package.json')
+const opsRuntimeLock = readJson('ops/runtime-package-lock.json')
+checkNoStaleAnywhereDeps('ops/runtime-package.json', opsRuntimePkg, coreOnlyClosure, 'manifest-5-ops-runtime')
+for (const pkgName of coreOnlyClosure) {
+  const info = discovered.get(pkgName)
+  if (!info) continue
+  const expectedRef = `file:packages/${info.shortName}`
+  if (opsRuntimePkg?.dependencies?.[pkgName] !== expectedRef) {
+    fail(
+      'manifest-5-ops-runtime',
+      join(REPO_ROOT, 'ops/runtime-package.json'),
+      `Missing or mismatched dependency "${pkgName}": expected "${expectedRef}", got "${opsRuntimePkg?.dependencies?.[pkgName] ?? '(missing)'}"`,
+    )
+  }
+}
+checkRuntimeLockfile('ops/runtime-package-lock.json', opsRuntimeLock, coreOnlyClosure, 'manifest-5-ops-lock')
+
+// 8. Validate Manifest #6: `ops/build-release.mjs` (Core-only release script)
+const buildReleaseMjs = readText('ops/build-release.mjs')
+for (const pkgName of coreOnlyClosure) {
+  const info = discovered.get(pkgName)
+  if (!info) continue
+  const pairRe = new RegExp(`\\[\\s*['"]${info.shortName}['"]\\s*,\\s*['"]${info.relDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}['"]\\s*\\]`)
+  if (!pairRe.test(buildReleaseMjs)) {
+    fail('manifest-6-build-release', join(REPO_ROOT, 'ops/build-release.mjs'), `Release staging loop missing ["${info.shortName}", "${info.relDir}"]`)
+  }
+}
+
+if (violations.length > 0) {
+  console.error(`\n[check-workspace-manifests] FAILED with ${violations.length} violation(s):\n`)
+  for (const v of violations) {
+    console.error(`  - [${v.category}] ${v.file}: ${v.detail}`)
+  }
+  console.error('')
+  process.exit(1)
+}
+
+console.log(
+  `[check-workspace-manifests] OK: version=${rootVersion}, fullRuntime=${fullRuntimeClosure.length} pkgs (${fullRuntimeClosure.join(', ')}), coreOnly=${coreOnlyClosure.length} pkgs; all 6 packaging manifests, lockfiles & verifiers are in sync.`,
+)

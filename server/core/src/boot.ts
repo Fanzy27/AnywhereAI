@@ -51,8 +51,10 @@ import type { KernelOutboxService } from './kernel/outbox.ts'
 import type { BotHandoffService } from './kernel/bot-handoffs.ts'
 import type { BotKvMemoryService } from './kernel/bot-kv-memory.ts'
 import type { ProjectBotBindingService } from './kernel/project-bot-bindings.ts'
+import type { PluginManager, PluginMcpGateway, ToolEpochService, WidgetSummaryCard } from './kernel/plugins/index.ts'
+import { createAnywhereReportsPlugin } from './plugins/anywhere-reports/index.ts'
 
-export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; workLinks: WorkLinkService; outbox: KernelOutboxService; botHandoffs: BotHandoffService; botKvMemory: BotKvMemoryService; projectBotBindings: ProjectBotBindingService; chief: ChiefService; watchers: WatchersService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; botOrg: BotOrgService; botRegistry: BotRegistryService; botInjection: BotInjectionService; externalBots: ExternalBotService; builtinBotRules: BuiltinBotRulesService; speech: HubSpeechService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; memoryDistiller?: NightlyMemoryDistiller; docEmbedder?: DocEmbedder; stop(): Promise<void> }
+export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; workLinks: WorkLinkService; outbox: KernelOutboxService; botHandoffs: BotHandoffService; botKvMemory: BotKvMemoryService; projectBotBindings: ProjectBotBindingService; plugins: PluginManager; toolEpochs: ToolEpochService; pluginGateway: PluginMcpGateway; chief: ChiefService; watchers: WatchersService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; botOrg: BotOrgService; botRegistry: BotRegistryService; botInjection: BotInjectionService; externalBots: ExternalBotService; builtinBotRules: BuiltinBotRulesService; speech: HubSpeechService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; memoryDistiller?: NightlyMemoryDistiller; docEmbedder?: DocEmbedder; stop(): Promise<void> }
 
 /** Print the one-time setup token. Goes to the server log exactly once; nothing else ever logs it. */
 export function printSetupToken(log: Log, raw: string): void {
@@ -154,7 +156,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
     ...(opts.allowLoopbackWatchers === true ? { allowLoopbackForTest: true } : {}),
   })
   hub.watchers = watchers
-  const proactive=new ProactiveScheduler({db,log,wakes:hub.wakes!, ...(hub.reminders?{reminders:hub.reminders}:{}), ...(hub.dailyDigest?{daily:hub.dailyDigest}:{}), ...(hub.proactivity?{policy:hub.proactivity}:{}), ...(hub.rules?{rules:hub.rules}:{}), watchers, reports, memoryDistiller, push, ...(hub.notifications?{notifications:hub.notifications}:{}), enqueueManagedDailyDigest: () => chief.wakeDispatcher.enqueueDueDailyDigestIfManaged(), drainExpiredHumanLeases: (now) => hub.drainExpiredHumanLeaseWaitQueues(now), drainOutbox: () => hub.outbox.drainMatchingConsumers(), sweepProposals: async (now) => { await dispatchPendingProposals({ db, hub, tasks: chief.tasks, log, events: chief.events }, now); await sweepAcceptances({ db, hub, tasks: chief.tasks, log, events: chief.events }, now) }, ...(opts.chiefNow?{now:opts.chiefNow}:{})})
+  const proactive=new ProactiveScheduler({db,log,wakes:hub.wakes!, ...(hub.reminders?{reminders:hub.reminders}:{}), ...(hub.dailyDigest?{daily:hub.dailyDigest}:{}), ...(hub.proactivity?{policy:hub.proactivity}:{}), ...(hub.rules?{rules:hub.rules}:{}), watchers, reports, memoryDistiller, push, ...(hub.notifications?{notifications:hub.notifications}:{}), enqueueManagedDailyDigest: () => chief.wakeDispatcher.enqueueDueDailyDigestIfManaged(), isReportsEnabled: () => hub.plugins.isEnabled('anywhere.reports'), drainExpiredHumanLeases: (now) => hub.drainExpiredHumanLeaseWaitQueues(now), drainOutbox: () => hub.outbox.drainMatchingConsumers(), sweepProposals: async (now) => { await dispatchPendingProposals({ db, hub, tasks: chief.tasks, log, events: chief.events }, now); await sweepAcceptances({ db, hub, tasks: chief.tasks, log, events: chief.events }, now) }, ...(opts.chiefNow?{now:opts.chiefNow}:{})})
   hub.proactive=proactive
   const monitor = new ExtractionWorker({ db, log, cfg, hub, tasks: chief.tasks, tokenize, emit: timelineSink(store), llm: llmFromConfig(cfg), events: chief.events, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
   const sources = new SourceConnectorManager({ hub, log })
@@ -267,6 +269,33 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
     }
   }
   const speech = new HubSpeechService({ dataDir: cfg.AA_DATA_DIR })
+  // Register kernel-owned widget summary provider (active/waiting sessions) + Tier 0 builtin plugins, then bootstrap!
+  hub.plugins.widgets.registerProvider({
+    widgetId: 'kernel.sessions',
+    pluginId: 'kernel',
+    title: { zh: '活跃会话', en: 'Active Sessions' },
+    async fetchCards({ limit, includePrivate }): Promise<WidgetSummaryCard[]> {
+      const list = await hub.store.list({ limit: Math.min(limit * 2, 50) })
+      return list.sessions
+        .filter((s) => s.state === 'running' || s.state === 'waiting_user' || s.state === 'queued')
+        .filter((s) => s.privacy !== 'sensitive' && (includePrivate || s.privacy !== 'private'))
+        .slice(0, limit)
+        .map((s): WidgetSummaryCard => ({
+          id: `session:${s.id}`,
+          title: s.privacy === 'normal' ? (s.title || s.id) : 'Private session',
+          subtitle: s.agentId,
+          badge: {
+            text: s.state === 'waiting_user' ? 'needs_input' : s.state,
+            tone: s.state === 'waiting_user' ? 'warn' : 'info',
+          },
+          timestamp: s.lastAt,
+          sensitivity: s.privacy === 'private' ? 'private' : 'public',
+          deepLink: `#/chat/${encodeURIComponent(s.id)}`,
+        }))
+    },
+  })
+  hub.plugins.registerBuiltin(createAnywhereReportsPlugin({ db, hub }))
+  await hub.plugins.bootstrap()
   app = await buildServer({ hub, log, cfg, tokenize, docNow: opts.docNow, chiefNow: opts.chiefNow, chief, monitor, tasks: chief.tasks, embedder, projects, speech })
   proactive.start()
   monitor.start()
@@ -292,7 +321,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
     }
   }
   return {
-    db, auth, store, hub, workLinks: hub.workLinks, outbox: hub.outbox, botHandoffs: hub.botHandoffs, botKvMemory: hub.botKvMemory, projectBotBindings: hub.projectBotBindings, chief, watchers, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, botOrg, botRegistry, botInjection, externalBots, builtinBotRules, speech, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, memoryDistiller, docEmbedder,
+    db, auth, store, hub, workLinks: hub.workLinks, outbox: hub.outbox, botHandoffs: hub.botHandoffs, botKvMemory: hub.botKvMemory, projectBotBindings: hub.projectBotBindings, plugins: hub.plugins, toolEpochs: hub.toolEpochs, pluginGateway: hub.pluginGateway, chief, watchers, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, botOrg, botRegistry, botInjection, externalBots, builtinBotRules, speech, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, memoryDistiller, docEmbedder,
     async stop() {
       if (stopped) return
       stopped = true

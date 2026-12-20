@@ -341,7 +341,9 @@ test('QA-7 Inbox: pruneOptimisticDoneKeys frees resolved keys; LightboxImageCont
 // 8. ReportWorkerDrawer loadingOlder reset & Escape IME guard
 // ---------------------------------------------------------------------------
 test('QA-8 ReportWorkerDrawer: resets loadingOlder on snapshot/target change and guards Escape against IME/defaultPrevented', () => {
-  const src = readSrc('src/features/reports/ReportWorkerDrawer.tsx')
+  const aliasSrc = readSrc('src/features/reports/ReportWorkerDrawer.tsx')
+  assert.match(aliasSrc, /KernelWorkerRunsDrawer/, 'ReportWorkerDrawer must delegate to microkernel KernelWorkerRunsDrawer')
+  const src = readSrc('src/features/kernel/KernelWorkerRunsDrawer.tsx')
   const snapBlock = src.slice(src.indexOf('const loadSnapshot'), src.indexOf('useEffect(() => {\n    if (!target)'))
   assert.match(snapBlock, /setLoadingOlder\(false\)/, 'loadSnapshot must reset loadingOlder so target switches never wedge pagination')
   const keyBlock = src.slice(src.indexOf('const onKey = (e: KeyboardEvent)'), src.indexOf('document.addEventListener(\'keydown\', onKey)'))

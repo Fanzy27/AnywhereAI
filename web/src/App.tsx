@@ -10,7 +10,9 @@ import { useT } from './lib/i18n'
 import { Button, Toasts } from './ui'
 import { PaneErrorBoundary } from './ui/PaneErrorBoundary'
 import { useStore } from './lib/store'
-import { subscribeWorkerDrawer } from './lib/api/reports'
+import { subscribeKernelWorkerDrawer } from './kernel/workerRuns'
+import { refreshPluginsFromHub } from './kernel/uiRegistry'
+import { onHubChange } from './lib/api/hub'
 import { subscribeDocQuickPreview } from './features/docs/docQuickPreview'
 import { isNativeApp, kind } from './lib/native'
 import { subscribePendingConnectCode } from './lib/api/join'
@@ -18,18 +20,18 @@ import { PendingMigrationHost } from './features/devices/PendingMigrationHost'
 
 const FirstRun = lazy(() => import('./pages/settings/Onboarding'))
 const MobileFirstRun = lazy(() => import('./pages/settings/MobileOnboarding').then((m) => ({ default: m.MobileOnboarding })))
-const ReportWorkerDrawer = lazy(() => import('./features/reports/ReportWorkerDrawer').then((m) => ({ default: m.ReportWorkerDrawer })))
+const KernelWorkerRunsDrawer = lazy(() => import('./features/kernel/KernelWorkerRunsDrawer').then((m) => ({ default: m.KernelWorkerRunsDrawer })))
 const DocQuickPreviewSheet = lazy(() => import('./features/docs/DocQuickPreviewSheet').then((m) => ({ default: m.DocQuickPreviewSheet })))
 
-function ReportWorkerDrawerHost({ go }: { go: PageProps['go'] }) {
+function KernelWorkerRunsDrawerHost({ go }: { go: PageProps['go'] }) {
   const [mounted, setMounted] = useState(false)
-  useEffect(() => subscribeWorkerDrawer((target) => {
+  useEffect(() => subscribeKernelWorkerDrawer((target) => {
     if (target) setMounted(true)
   }), [])
   if (!mounted) return null
   return (
     <Suspense fallback={null}>
-      <ReportWorkerDrawer go={go} />
+      <KernelWorkerRunsDrawer go={go} />
     </Suspense>
   )
 }
@@ -106,6 +108,12 @@ export function App() {
     }
     go(target)
   }, [go, bp, prefs.mobileLayoutStyle])
+
+  // Sync active plugin registry & UI contributions on boot and whenever Hub connection changes.
+  useEffect(() => {
+    void refreshPluginsFromHub()
+    return onHubChange(() => { void refreshPluginsFromHub() })
+  }, [])
 
   // Confirm clean UI boot immediately on top-level mount (including onboarding screens) so a freshly
   // applied desktop Web UI hot-update cancels its 15s rollback watchdog even before Shell mounts.
@@ -190,7 +198,7 @@ export function App() {
         ))}
       </Shell>
       <PendingMigrationHost />
-      <ReportWorkerDrawerHost go={go} />
+      <KernelWorkerRunsDrawerHost go={go} />
       <DocQuickPreviewHost go={go} />
     </PaneErrorBoundary>
   )

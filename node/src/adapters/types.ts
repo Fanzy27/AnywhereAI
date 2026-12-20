@@ -173,6 +173,13 @@ export interface EngineSessionMeta {
   backgroundPlugin?: string | undefined
 }
 
+export interface PluginMcpMountConfig {
+  serverName: string
+  url: string
+  token: string
+  epochId?: string | undefined
+}
+
 export interface OpenOptions {
   /** Platform session id; every emitted draft carries it. */
   sessionId: string
@@ -192,6 +199,8 @@ export interface OpenOptions {
    * session with its own context instead of binding the agent's permanent conversation. `server-bot` agents only.
    */
   worker?: boolean | undefined
+  /** Optional incremental third-party plugin HTTP MCP gateway (`aa`) binding (0.2.0 Phase 1). */
+  pluginMcp?: PluginMcpMountConfig | undefined
   /** Initial plan mode / agent mode selection. */
   planMode?: boolean | undefined
   modeId?: string | undefined

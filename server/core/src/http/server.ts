@@ -48,6 +48,7 @@ import { registerSourceRoutes } from '../sources/routes.ts'
 import { registerExtractRoutes } from '../extract/routes.ts'
 import { inboxBus } from '../kernel/event-bus.ts'
 import { buildPermissionsMatrix } from '../kernel/permissions.ts'
+import { registerPluginKernelRoutes } from '../kernel/plugins/routes.ts'
 import { cancelTicketSafe, decideAcceptance, previewCancelTicket, sweepStaleAcceptances } from '../proposals/service.ts'
 import { getCollabFlags, getCollabMetricsSummary } from '../chief/collab-flags.ts'
 import type { ExtractionWorker } from '../extract/worker.ts'
@@ -475,6 +476,51 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
   app.get('/api/v1/permissions/matrix', async (req) => {
     await clientAuth(req)
     return buildPermissionsMatrix(hub.db, hub, cfg)
+  })
+
+  // ── Microkernel Plugin Registry, Third-Party MCP Gateway (`aa`), Tool Epochs, Prompt Compiler & Widgets ──
+  const promptCompileAuth = async (req: FastifyRequest): Promise<Principal> => {
+    rest.hit(req.ip)
+    const p = await hub.auth.authenticate(bearerOf(req), req.ip, { allowAgent: true })
+    if (p.kind === 'token' && p.role !== 'client') {
+      throw new ProtocolError('E_FORBIDDEN', 'a client, agent, or admin token is required')
+    }
+    principalOf.set(req, p)
+    return p
+  }
+  registerPluginKernelRoutes(app, {
+    plugins: hub.plugins,
+    epochs: hub.toolEpochs,
+    gateway: hub.pluginGateway,
+    clientAuth,
+    chiefOrClientAuth: promptCompileAuth,
+    rateLimitHit: (key) => rest.hit(key),
+    audit: (p, action, targetKind, targetId, details) => hub.auth.audit(p, action, targetKind, targetId, details),
+    resolveSessionInfo: async (sessionId) => {
+      const row = await hub.store.getRow(sessionId)
+      if (!row) return null
+      let botKind: string | null = null
+      let botTemplateId: string | null = null
+      if (row.bot_id) {
+        const bRow = (await hub.db.query<{ kind: string; template_id: string | null }>(
+          `SELECT kind, template_id FROM bots WHERE id = $1 LIMIT 1`,
+          [row.bot_id],
+        ).catch(() => ({ rows: [] }))).rows[0]
+        botKind = bRow?.kind ?? null
+        botTemplateId = bRow?.template_id ?? null
+      }
+      return {
+        id: row.id,
+        privacy: row.privacy,
+        projectId: row.project_id ?? null,
+        botId: row.bot_id ?? null,
+        botKind,
+        botTemplateId,
+      }
+    },
+    onSessionEpochReloaded: async (sessionId) => {
+      hub.clearSessionInjectionState(sessionId)
+    },
   })
 
   // ── CORS (personal edition: the desktop/mobile app's WebView origin differs from the hub URL; the API is

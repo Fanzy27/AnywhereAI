@@ -2201,6 +2201,38 @@ export interface CodexAdapterOptions {
   remote?: RemoteSpawnTransport
 }
 
+/**
+ * Version/flag gate for Codex `app-server` thread-scoped `config.mcp_servers` injection (Spike S2).
+ * Never mutates or overlays `CODEX_HOME`; always retains `developerInstructions` as baseline and fails open.
+ */
+export function supportsCodexThreadMcp(version: string | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env['AA_CODEX_THREAD_MCP'] === '0' || env['AA_CODEX_THREAD_MCP'] === 'false') return false
+  if (env['AA_CODEX_THREAD_MCP'] === '1' || env['AA_CODEX_THREAD_MCP'] === 'true') return true
+  if (!version) return true
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(version)
+  if (!m) return true
+  const major = Number(m[1])
+  const minor = Number(m[2])
+  // Verified on codex-cli 0.179.0-alpha.5.1 (Spike S2); gate out legacy < 0.100.x pre-config builds.
+  return major > 0 || minor >= 100
+}
+
+export function buildCodexThreadMcpConfig(pluginMcp: NonNullable<OpenOptions['pluginMcp']>): {
+  mcp_servers: Record<string, { url: string; http_headers: Record<string, string> }>
+} {
+  const serverName = pluginMcp.serverName || 'aa'
+  return {
+    mcp_servers: {
+      [serverName]: {
+        url: pluginMcp.url,
+        http_headers: {
+          Authorization: `Bearer ${pluginMcp.token}`,
+        },
+      },
+    },
+  }
+}
+
 export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOptions = {}): AgentAdapter {
   const pool = options.pool ?? new CodexSharedServerPool({
     featureArgs: CODEX_FEATURE_ARGS,
@@ -2221,6 +2253,7 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
   host.onCapabilitiesChanged(notifyAdapterCapChanged)
   const idleMs = options.idleReclaimMs ?? 600_000
   let lastSessionCwd: string | undefined
+  let detectedVersion: string | undefined
   const allCodexHosts = (): CodexHost[] => [host, ...botHosts.values()]
   return {
     kind: 'codex',
@@ -2230,11 +2263,13 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
         if (!path) return { found: false, signedIn: 'unknown' }
         const res = await options.remote.exec({ command: path, args: ['--version'], timeoutMs: 10_000 }).catch(() => ({ code: 1, stdout: '', stderr: '' }))
         const version = `${res.stdout}${res.stderr}`.split('\n').map((l) => l.trim()).find(Boolean)
+        if (version) detectedVersion = version.slice(0, 200)
         return { found: true, path, signedIn: 'unknown', ...(version ? { version: version.slice(0, 200) } : {}) }
       }
       const path = findExecutable(spec.command)
       if (path === undefined) return { found: false, signedIn: 'unknown' }
       const { version } = await probeVersion(path)
+      if (version) detectedVersion = version
       return { found: true, path, signedIn: 'unknown', ...(version ? { version } : {}) }
     },
     async listModels(): Promise<ModelInfo[]> { return (await readCodexModels(host)).models },
@@ -2499,14 +2534,56 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
         }
       }
       // Mark `threadSource: 'user'` so Codex Desktop recognizes sessions created here as normal user threads;
-      // fall back cleanly if an older `codex app-server` rejects the newer parameter.
+      // per Spike S2, optionally pass thread-scoped `config.mcp_servers.aa` for ordinary sessions (NEVER touch CODEX_HOME!)
+      // and fail-open to `developerInstructions`-only `thread/start` if the server rejects `config` or `threadSource`.
+      const threadMcpConfig = !opts.botRuntime && opts.pluginMcp && supportsCodexThreadMcp(detectedVersion)
+        ? buildCodexThreadMcpConfig(opts.pluginMcp)
+        : undefined
+      const startParamsWithConfig = threadMcpConfig
+        ? { ...params, config: threadMcpConfig, threadSource: 'user' }
+        : { ...params, threadSource: 'user' }
       let r: { thread?: { id?: string }; threadId?: string; model?: string } | undefined
       try {
-        r = (await rpc.request('thread/start', { ...params, threadSource: 'user' }, { timeout: 60_000 })) as { thread?: { id?: string }; threadId?: string; model?: string } | undefined
+        r = (await rpc.request('thread/start', startParamsWithConfig, { timeout: 60_000 })) as { thread?: { id?: string }; threadId?: string; model?: string } | undefined
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
-        if (/unknown field|invalid params|-32602|threadSource/i.test(msg)) {
-          r = (await rpc.request('thread/start', params, { timeout: 60_000 })) as { thread?: { id?: string }; threadId?: string; model?: string } | undefined
+        const recoverableStartErr = /unknown field|invalid params|-32602|threadSource|mcp_servers|config/i.test(msg)
+          || (Boolean(threadMcpConfig) && /timed out|timeout|\bmcp\b/i.test(msg))
+        if (recoverableStartErr) {
+          if (threadMcpConfig) {
+            // Try once without threadSource (keeping config) if the rejection wasn't an MCP timeout,
+            // then fail-open without config (keeping developerInstructions baseline).
+            const tryKeepConfig = /threadSource/i.test(msg) && !/mcp_servers|config|timed out|timeout|\bmcp\b/i.test(msg)
+            if (tryKeepConfig) {
+              try {
+                r = (await rpc.request('thread/start', { ...params, config: threadMcpConfig }, { timeout: 60_000 })) as { thread?: { id?: string }; threadId?: string; model?: string } | undefined
+              } catch (err2) {
+                const msg2 = err2 instanceof Error ? err2.message : String(err2)
+                if (/unknown field|invalid params|-32602|mcp_servers|config|timed out|timeout|\bmcp\b/i.test(msg2)) {
+                  s.emit({ kind: 'notice', tone: 'info', code: 'W_CODEX_THREAD_MCP_FALLBACK', text: 'Codex app-server declined thread-scoped plugin MCP config; continuing with developerInstructions baseline.' })
+                  r = (await rpc.request('thread/start', params, { timeout: 60_000 })) as { thread?: { id?: string }; threadId?: string; model?: string } | undefined
+                } else {
+                  targetHost.forget(s)
+                  throw err2
+                }
+              }
+            } else {
+              s.emit({ kind: 'notice', tone: 'info', code: 'W_CODEX_THREAD_MCP_FALLBACK', text: 'Codex app-server declined thread-scoped plugin MCP config; continuing with developerInstructions baseline.' })
+              try {
+                r = (await rpc.request('thread/start', { ...params, threadSource: 'user' }, { timeout: 60_000 })) as { thread?: { id?: string }; threadId?: string; model?: string } | undefined
+              } catch (err2) {
+                const msg2 = err2 instanceof Error ? err2.message : String(err2)
+                if (/unknown field|invalid params|-32602|threadSource/i.test(msg2)) {
+                  r = (await rpc.request('thread/start', params, { timeout: 60_000 })) as { thread?: { id?: string }; threadId?: string; model?: string } | undefined
+                } else {
+                  targetHost.forget(s)
+                  throw err2
+                }
+              }
+            }
+          } else {
+            r = (await rpc.request('thread/start', params, { timeout: 60_000 })) as { thread?: { id?: string }; threadId?: string; model?: string } | undefined
+          }
         } else {
           targetHost.forget(s)
           throw err

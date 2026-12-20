@@ -19,13 +19,13 @@ import {
 import { HubLink, type LinkState } from './link/client.ts'
 import { Outbox } from './link/outbox.ts'
 import type { TokenStore } from './link/token-store.ts'
-import type { AgentAdapter, AdapterSession, CatalogInfo, ConfigureSessionOptions, ConfigureSessionResult, CommandListResult, ForkOptions, LocalAttachment } from './adapters/types.ts'
+import type { AgentAdapter, AdapterSession, CatalogInfo, ConfigureSessionOptions, ConfigureSessionResult, CommandListResult, ForkOptions, LocalAttachment, PluginMcpMountConfig } from './adapters/types.ts'
 import { getAcpAgentSpec } from './adapters/acp-dialects.ts'
 import { DraftEmitter } from './adapters/emitter.ts'
 import { LeaseStore } from './leases.ts'
 import { SessionQueue, effectiveQueueText, type QueueEntry } from './queue.ts'
 import { buildNodeInjectionAck, formatContextEnvelope, splitContextEnvelopePrefix, stripContextEnvelopePrefix } from './bot-runtime-client.ts'
-import { extractNonMcpNativeTools, materializeBotExecutorSandbox, probeLiveMcpServerTools, resolveBotWorkingDir, type ResolvedBotRuntime } from './bot-executor-isolation.ts'
+import { deriveHubHttpBase, extractNonMcpNativeTools, materializeBotExecutorSandbox, probeLiveMcpServerTools, resolveBotWorkingDir, type ResolvedBotRuntime } from './bot-executor-isolation.ts'
 import {
   buildDynamicCliAgent,
   buildHostCliSearchDirs,
@@ -329,6 +329,8 @@ interface Rec {
   lastEventAt?: number
   /** In-memory isolated per-Bot executor runtime (never persisted to sessions.json). */
   botRuntime?: ResolvedBotRuntime
+  /** In-memory incremental third-party plugin HTTP MCP gateway (`aa`) binding (never persisted to sessions.json). */
+  pluginMcp?: PluginMcpMountConfig
   /** Persisted marker indicating this session belongs to an isolated Bot executor and MUST NOT run without `botRuntime`. */
   botIsolationRequired?: boolean
   /** Persisted Bot ID for an isolated Bot session (metadata only; never persists secrets/tokens). */
@@ -3971,6 +3973,7 @@ export class DeviceNode {
         // permanent conversation, mixing the window content into the monitor bot's main chat.
         ...(r.meta.worker === true ? { worker: true } : {}),
         ...(r.botRuntime ? { botRuntime: r.botRuntime } : {}),
+        ...(r.pluginMcp ? { pluginMcp: r.pluginMcp } : {}),
         system: r.botRuntime
           ? (r.botRuntime.systemContract ?? (
             r.botRuntime.executionStance === 'delegate_only'
@@ -5205,6 +5208,7 @@ export class DeviceNode {
             hubUrl: this.o.hubUrl,
             runtime: p.botRuntime,
             ...(p.cwd ? { cwd: p.cwd } : {}),
+            ...(p.pluginMcp ? { pluginMcpServerName: p.pluginMcp.serverName || 'aa' } : {}),
             parentEnv: this.o.cliAgentHost?.enabled
               ? this.buildCliTerminalEnv(this.cliHomeDir())
               : (this.o.homeDir ? { ...process.env, HOME: this.o.homeDir } : process.env),
@@ -5318,6 +5322,28 @@ export class DeviceNode {
         delete r.botIsolationRequired
         delete r.botId
       }
+      const prevPluginMcp = existing?.pluginMcp
+      const resolvePluginMcpUrl = (rawUrl?: string, rawPath?: string): string => {
+        if (rawUrl && /^https?:\/\//i.test(rawUrl)) return rawUrl
+        const httpBase = deriveHubHttpBase(this.o.hubUrl)
+        const path = rawPath || '/api/v1/mcp/gateway'
+        return `${httpBase}${path.startsWith('/') ? path : `/${path}`}`
+      }
+      const nextPluginMcp: PluginMcpMountConfig | undefined = p.pluginMcp !== undefined
+        ? {
+            serverName: p.pluginMcp.serverName || 'aa',
+            url: resolvePluginMcpUrl(p.pluginMcp.url, p.pluginMcp.mcpPath),
+            token: p.pluginMcp.token,
+            ...(p.pluginMcp.epochId ? { epochId: p.pluginMcp.epochId } : {}),
+          }
+        : (agentChanged ? undefined : existing?.pluginMcp)
+      if (nextPluginMcp !== undefined) r.pluginMcp = nextPluginMcp
+      else delete r.pluginMcp
+      const pluginMcpChanged = Boolean(
+        prevPluginMcp?.url !== nextPluginMcp?.url
+        || prevPluginMcp?.token !== nextPluginMcp?.token
+        || prevPluginMcp?.serverName !== nextPluginMcp?.serverName,
+      )
       this.recs.set(id, r)
       if (typeof p.turnCount === 'number' && p.turnCount > 0) {
         this.digest.seedTurnCount(id, p.turnCount)
@@ -5350,6 +5376,7 @@ export class DeviceNode {
         || (prevCwd !== undefined && cwd !== prevCwd)
         || (p.writes !== prevWrites)
         || botRuntimeChanged
+        || pluginMcpChanged
       )) {
         r.off?.(); await r.session.close(); r.session = undefined
       }

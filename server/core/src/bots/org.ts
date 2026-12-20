@@ -283,7 +283,10 @@ export class BotOrgService {
     // Include active registry bots running on ACP / local-cli / external-mcp (not declared as `server-bot` in node_hello)
     for (const reg of regBots) {
       const id = reg.id.trim()
-      if (!id || id === CHIEF_BOT_ID || reg.status === 'deleted' || deletedBotIds.has(id) || byId.has(id)) continue
+      if (!id || id === CHIEF_BOT_ID || reg.status !== 'active' || deletedBotIds.has(id) || byId.has(id)) continue
+      // Legacy `node_hello` / `bots/org` mirrors for DSH built-in bots are derived from live `node_hello`
+      // or `bots/org`; once removed from their source, do not resurrect stale mirrors back into `bots/org`.
+      if (reg.executorKind === 'dsh-builtin' && (reg.legacyMirrorSource === 'node_hello' || reg.legacyMirrorSource === 'bots/org')) continue
       const proj = projectByBotId.get(id)
       const kind: BotOrgKind = proj
         ? 'project-bot'

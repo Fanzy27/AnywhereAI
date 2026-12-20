@@ -25,6 +25,7 @@ import {
 } from '@anywhereai/protocol'
 import type { DocDeps } from '../docs/commit.ts'
 import type { Hub } from '../hub/hub.ts'
+import { injectionScopesForBotKind } from '../kernel/plugins/index.ts'
 import type { SessionRow } from '../store/rows.ts'
 import { newId } from '../util/ids.ts'
 import { evaluateCapabilityParity, filterAdaptivePlatformTools, resolveAcpDialectId, resolveExecutorCapabilities, resolveExecutorEngine } from './capabilities.ts'
@@ -922,6 +923,16 @@ export async function executeBotModeSwitch(
 
   // Kick wake dispatcher so any wakes held while the previous executor was offline or circuit_open (plus takeover wake) resume immediately!
   hub.onBotExecutorRecovered?.(bot.id)
+  // Refresh frozen session tool epoch on executor switch (design-final.md §3.4.B; no live_notify).
+  if (sessionId && hub.toolEpochs) {
+    const sessRow = await hub.store.getRow(sessionId).catch(() => undefined)
+    await hub.toolEpochs.reloadEpoch(sessionId, {
+      reason: 'executor_switch',
+      sessionPrivacy: sessRow?.privacy ?? 'normal',
+      botTemplateId: bot.templateId ?? (bot.kind === 'reporter' ? 'anywhere.reports:reporter' : null),
+      scopes: injectionScopesForBotKind(bot.kind),
+    }).catch(() => undefined)
+  }
   // Built-in system worker bots following Chief dynamically inherit Chief's new executor on next run.
   if (bot.id === CHIEF_BOT_ID) {
     await registry.notifyChiefFollowers({ revokeStaleTokens: !sameRuntime, retireReporterWorkers: true }).catch(() => undefined)

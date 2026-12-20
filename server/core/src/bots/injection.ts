@@ -46,6 +46,8 @@ import type { ToolRouter } from '../chief/tools.ts'
 import { buildChiefBoard } from '../chief/board.ts'
 import { buildVaultOverview } from '../docs/structure.ts'
 import { buildBotMemoryContext } from '../docs/memory.ts'
+import { compilePrompt } from '../kernel/prompt-compiler.ts'
+import { injectionScopesForBotKind, type SessionToolEpoch } from '../kernel/plugins/index.ts'
 import { newId } from '../util/ids.ts'
 import {
   evaluateCapabilityParity,
@@ -518,12 +520,30 @@ export class BotInjectionService {
     }
 
     const expectedMemoryTools = [...expectedMemoryToolsForKind(bot.kind)]
+    const kernelTools = allowedTools.filter((t) => !this.hub.plugins?.isPluginOwnedOfficialTool(t))
+    const botScopes = injectionScopesForBotKind(bot.kind)
+    const botTemplateId = bot.templateId ?? (bot.kind === 'reporter' ? 'anywhere.reports:reporter' : null)
+    let activeEpoch: SessionToolEpoch | null = null
+    if (sessionId && this.hub.toolEpochs) {
+      activeEpoch = await this.hub.toolEpochs.ensureActiveEpoch({
+        sessionId,
+        kernelTools,
+        scopes: botScopes,
+        botTemplateId,
+      }).catch(() => null)
+    }
     const toolSurfaceCore = {
       mcpEndpoint: '/api/v1/mcp',
       memoryMcpEndpoint: `/api/v1/bots/${encodeURIComponent(bot.id)}/mcp`,
       memoryEndpoint: `/api/v1/bots/${encodeURIComponent(bot.id)}/memory`,
       docsEndpoint: `/api/v1/bots/${encodeURIComponent(bot.id)}/docs`,
       allowedTools,
+      kernelTools,
+      ...(activeEpoch ? {
+        epochId: activeEpoch.epochId,
+        directPluginTools: activeEpoch.directPluginTools.map((t) => t.gatewayToolName),
+        foldedReadonlyTools: activeEpoch.foldedReadonlyTools.map((t) => t.gatewayToolName),
+      } : {}),
       expectedMemoryTools,
       externalMcpServers,
       docWriteScope: bot.permissionProfile.vaultWriteScope,
@@ -545,12 +565,28 @@ export class BotInjectionService {
 
     const diskless = !declared.localVaultMirror
     const projectMeta = bot.kind === 'project' ? await this.loadProjectContractMeta(bot.projectId) : null
-    const contractText = this.buildRoleContract(bot, toolSurface, {
+    const rawRoleContract = this.buildRoleContract(bot, toolSurface, {
       supervisorName: supervisor?.name ?? (bot.reportsTo === CHIEF_BOT_ID ? CHIEF_BOT_NAME : bot.reportsTo),
       subordinates,
       diskless,
       projectMeta,
     })
+    // Compile through Core's single slotted Prompt Compiler when plugins have prompt contributions for this bot.
+    const compiled = this.hub.plugins?.isBootstrapped
+      ? compilePrompt({
+          lang: 'zh',
+          botIdentityText: rawRoleContract,
+          epoch: activeEpoch,
+          officialAllowedTools: allowedTools,
+          officialToolStyle: executorKind === 'dsh-builtin' ? 'bare' : 'mcp',
+          scopes: botScopes,
+          botTemplateId,
+          plugins: this.hub.plugins,
+        })
+      : null
+    const contractText = compiled && Object.keys(compiled.perPluginTokens).length > 0
+      ? compiled.text
+      : rawRoleContract
     const contractHash = sha256(contractText)
     const reset = rawReq.clientState?.reset === true
     const prevHashes = reset ? {} : (rawReq.clientState?.sectionHashes ?? {})
@@ -760,8 +796,19 @@ export class BotInjectionService {
     const expectedTools = Array.isArray(row.expected_tools) ? row.expected_tools : []
     const expectedSet = new Set(expectedTools)
 
+    // Circuit Breaker Isolation (design-final.md §3.4.B):
+    // Distinguish `kernel_tools` from plugin-owned tools (both Tier 0 plugin aliases and `mcp__aa__*`
+    // third-party gateway tools). Plugin enable/disable churn or plugin gateway errors MUST NEVER trip
+    // the host Bot's `E_BOT_CIRCUIT_OPEN` breaker!
+    const isPluginToolName = (t: string): boolean =>
+      t.startsWith('mcp__aa__') || this.hub.plugins?.isPluginOwnedOfficialTool(t) === true
+
     const normalizedMountedHubTools = new Set<string>()
     for (const rawName of input.mountedTools) {
+      if (rawName.startsWith('mcp__aa__')) {
+        // Third-party plugin gateway tools (`aa`) are isolated from the `anywhere` hub surface check.
+        continue
+      }
       if (rawName.startsWith('mcp__anywhere__')) {
         normalizedMountedHubTools.add(rawName.slice('mcp__anywhere__'.length))
       } else if (ALL_HUB_TOOL_SET.has(rawName)) {
@@ -770,7 +817,12 @@ export class BotInjectionService {
     }
 
     const missingTools = expectedTools.filter((t) => !normalizedMountedHubTools.has(t))
+    const missingKernelTools = missingTools.filter((t) => !isPluginToolName(t))
+    const missingPluginTools = missingTools.filter((t) => isPluginToolName(t))
+
     const unauthorizedExtraTools = [...normalizedMountedHubTools].filter((t) => !expectedSet.has(t))
+    const unauthorizedExtraKernelTools = unauthorizedExtraTools.filter((t) => !isPluginToolName(t))
+    const unauthorizedExtraPluginTools = unauthorizedExtraTools.filter((t) => isPluginToolName(t))
 
     // Verify per-Bot Memory MCP tools when reported by live-verified non-DSH executors (`claude`/`codex`)
     const expectedMemoryTools = Array.isArray(row.expected_memory_tools) ? row.expected_memory_tools : []
@@ -789,15 +841,24 @@ export class BotInjectionService {
       ? expectedMemoryTools.filter((t) => !normalizedMountedMemoryTools.has(t))
       : []
 
-    // Verify live MCP server connection statuses when reported
+    // Verify live MCP server connection statuses when reported.
+    // Plugin gateway (`aa`) or plugin sidecar errors are recorded as warnings, NEVER fatal kernel errors!
     const mcpServerErrors: string[] = []
+    const pluginMcpWarnings: string[] = []
+    const isPluginMcpServerName = (name: string): boolean => {
+      const lower = name.trim().toLowerCase()
+      return lower === 'aa' || lower.startsWith('plugin_') || lower.startsWith('aa_')
+    }
     if (Array.isArray(input.mcpServerStatuses)) {
       for (const st of input.mcpServerStatuses) {
         const statusLower = st.status.toLowerCase()
-        if (statusLower !== 'connected' && statusLower !== 'ok' && statusLower !== 'ready') {
-          mcpServerErrors.push(`${st.name}: ${st.status}${st.error ? ` (${st.error})` : ''}`)
-        } else if (st.error) {
-          mcpServerErrors.push(`${st.name}: ${st.error}`)
+        const bad = (statusLower !== 'connected' && statusLower !== 'ok' && statusLower !== 'ready') || Boolean(st.error)
+        if (!bad) continue
+        const msg = `${st.name}: ${st.status}${st.error ? ` (${st.error})` : ''}`
+        if (isPluginMcpServerName(st.name)) {
+          pluginMcpWarnings.push(msg)
+        } else {
+          mcpServerErrors.push(msg)
         }
       }
     }
@@ -805,18 +866,18 @@ export class BotInjectionService {
     const driftDetected = contractDrift
       || bundleDrift
       || missingSections.length > 0
-      || missingTools.length > 0
+      || missingKernelTools.length > 0
       || missingMemoryTools.length > 0
-      || unauthorizedExtraTools.length > 0
+      || unauthorizedExtraKernelTools.length > 0
       || mcpServerErrors.length > 0
 
     const issues: string[] = []
     if (contractDrift) issues.push('contract_hash_mismatch')
     if (bundleDrift) issues.push('bundle_hash_mismatch')
     if (missingSections.length > 0) issues.push(`missing_sections:${missingSections.join(',')}`)
-    if (missingTools.length > 0) issues.push(`missing_tools:${missingTools.join(',')}`)
+    if (missingKernelTools.length > 0) issues.push(`missing_tools:${missingKernelTools.join(',')}`)
     if (missingMemoryTools.length > 0) issues.push(`missing_memory_tools:${missingMemoryTools.join(',')}`)
-    if (unauthorizedExtraTools.length > 0) issues.push(`unauthorized_extra_tools:${unauthorizedExtraTools.join(',')}`)
+    if (unauthorizedExtraKernelTools.length > 0) issues.push(`unauthorized_extra_tools:${unauthorizedExtraKernelTools.join(',')}`)
     if (mcpServerErrors.length > 0) issues.push(`mcp_server_errors:${mcpServerErrors.join('; ')}`)
     const summary = driftDetected ? `drift detected: ${issues.join('; ')}` : 'ok: injection & tool surface verified'
 
@@ -828,10 +889,13 @@ export class BotInjectionService {
       contractDrift,
       bundleDrift,
       missingSections,
-      missingTools,
+      missingTools: missingKernelTools,
+      ...(missingPluginTools.length > 0 ? { missingPluginTools } : {}),
       missingMemoryTools,
-      unauthorizedExtraTools,
+      unauthorizedExtraTools: unauthorizedExtraKernelTools,
+      ...(unauthorizedExtraPluginTools.length > 0 ? { unauthorizedExtraPluginTools } : {}),
       mcpServerErrors,
+      ...(pluginMcpWarnings.length > 0 ? { pluginMcpWarnings } : {}),
       liveVerified: input.liveVerified === true,
       ...(input.isolated !== undefined ? { isolated: input.isolated } : {}),
       ...(Array.isArray(input.probedNativeTools) && input.probedNativeTools.length > 0
@@ -878,13 +942,13 @@ export class BotInjectionService {
       ).catch(() => undefined)
     }
 
-    // Runtime capability-loss circuit breaker (Rule #5):
-    // When a live-verified CLI executor (`claude` / `codex`) loses required tools, memory tools, MCP connection,
-    // unauthorized extra tools appear, or injected sections are dropped, trip the breaker immediately rather than
-    // silently degrading into a crippled chatbot!
-    const hasFatalCapabilityLoss = missingTools.length > 0
+    // Runtime capability-loss circuit breaker (Rule #5 + Phase 1 Isolation):
+    // ONLY kernel tool / memory tool / core MCP server (`anywhere` / `anywhere-memory`) loss,
+    // unauthorized extra kernel tools, dropped sections, or contract drift trips `E_BOT_CIRCUIT_OPEN`.
+    // Plugin enable/disable churn or `aa` gateway failures NEVER kill the host Bot!
+    const hasFatalCapabilityLoss = missingKernelTools.length > 0
       || missingMemoryTools.length > 0
-      || unauthorizedExtraTools.length > 0
+      || unauthorizedExtraKernelTools.length > 0
       || mcpServerErrors.length > 0
       || missingSections.length > 0
       || contractDrift
@@ -898,9 +962,9 @@ export class BotInjectionService {
         code: 'E_BOT_CIRCUIT_OPEN',
         reason: summary,
         receiptId: row.id,
-        missingTools,
+        missingTools: missingKernelTools,
         missingMemoryTools,
-        unauthorizedExtraTools,
+        unauthorizedExtraTools: unauthorizedExtraKernelTools,
         missingSections,
         mcpServerErrors,
       })
@@ -909,6 +973,8 @@ export class BotInjectionService {
 
     if (driftDetected) {
       this.log.warn({ botId, receiptId: row.id, issues, circuitTripped }, 'bot injection drift detected')
+    } else if (missingPluginTools.length > 0 || unauthorizedExtraPluginTools.length > 0 || pluginMcpWarnings.length > 0) {
+      this.log.info({ botId, receiptId: row.id, missingPluginTools, unauthorizedExtraPluginTools, pluginMcpWarnings }, 'plugin tool surface changed; host bot circuit breaker isolated')
     }
 
     return {
@@ -919,9 +985,9 @@ export class BotInjectionService {
       contractDrift,
       bundleDrift,
       missingSections,
-      missingTools,
+      missingTools: missingKernelTools,
       ...(missingMemoryTools.length > 0 ? { missingMemoryTools } : {}),
-      unauthorizedExtraTools,
+      unauthorizedExtraTools: unauthorizedExtraKernelTools,
       ...(mcpServerErrors.length > 0 ? { mcpServerErrors } : {}),
       ...(circuitTripped ? { circuitTripped, circuitBreaker } : {}),
       summary,

@@ -98,6 +98,14 @@ export const SessionOpenParamsSchema = looseObject({
       model: z.string().min(1).max(200).optional(),
     }).optional(),
   }).optional(),
+  /** Optional incremental third-party plugin MCP gateway (`aa`) binding for ordinary or bot sessions (0.2.0 Phase 1). */
+  pluginMcp: looseObject({
+    serverName: z.string().min(1).max(32).default('aa'),
+    mcpPath: z.string().min(1).max(500).default('/api/v1/mcp/gateway'),
+    url: z.string().min(1).max(1_000).optional(),
+    token: z.string().min(1).max(512),
+    epochId: z.string().min(1).max(128).optional(),
+  }).optional(),
 })
 export const SessionOpenResultSchema = looseObject({ session: SessionMetaSchema, engineRef: z.string().max(500).optional() })
 

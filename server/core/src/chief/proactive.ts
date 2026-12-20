@@ -189,14 +189,15 @@ export class ProactiveScheduler {
   private readonly push: PushService | undefined
   private readonly notifications: Notifications | undefined
   private readonly enqueueManagedDailyDigest: (() => Promise<boolean>) | undefined
+  private readonly isReportsEnabled: (() => boolean) | undefined
   private readonly drainExpiredHumanLeases: ((now: number) => Promise<number>) | undefined
   private readonly drainOutbox: (() => Promise<number>) | undefined
   private readonly sweepProposals: ((now: number) => Promise<void>) | undefined
   private readonly now: () => number
   private readonly calendarDocCache = new Map<string, { revision: number; events: CalEvent[] }>()
   private lastTodoDigestDay: string | undefined
-  constructor(o: { db: Db; log: Log; wakes: ChiefWakes; reminders?: Reminders; daily?: DailyDigest; policy?: ProactivitySettings; rules?: Rules; watchers?: WatchersService; reports?: PeriodicReportRunner; memoryDistiller?: NightlyMemoryDistiller; push?: PushService; notifications?: Notifications; enqueueManagedDailyDigest?: () => Promise<boolean>; drainExpiredHumanLeases?: (now: number) => Promise<number>; drainOutbox?: () => Promise<number>; sweepProposals?: (now: number) => Promise<void>; now?: () => number }) {
-    this.db = o.db; this.log = o.log; this.wakes = o.wakes; this.reminders = o.reminders; this.daily = o.daily; this.policy = o.policy; this.rules = o.rules; this.watchers = o.watchers; this.reports = o.reports; this.memoryDistiller = o.memoryDistiller; this.push = o.push; this.notifications = o.notifications; this.enqueueManagedDailyDigest = o.enqueueManagedDailyDigest; this.drainExpiredHumanLeases = o.drainExpiredHumanLeases; this.drainOutbox = o.drainOutbox; this.sweepProposals = o.sweepProposals; this.now = o.now ?? Date.now
+  constructor(o: { db: Db; log: Log; wakes: ChiefWakes; reminders?: Reminders; daily?: DailyDigest; policy?: ProactivitySettings; rules?: Rules; watchers?: WatchersService; reports?: PeriodicReportRunner; memoryDistiller?: NightlyMemoryDistiller; push?: PushService; notifications?: Notifications; enqueueManagedDailyDigest?: () => Promise<boolean>; isReportsEnabled?: () => boolean; drainExpiredHumanLeases?: (now: number) => Promise<number>; drainOutbox?: () => Promise<number>; sweepProposals?: (now: number) => Promise<void>; now?: () => number }) {
+    this.db = o.db; this.log = o.log; this.wakes = o.wakes; this.reminders = o.reminders; this.daily = o.daily; this.policy = o.policy; this.rules = o.rules; this.watchers = o.watchers; this.reports = o.reports; this.memoryDistiller = o.memoryDistiller; this.push = o.push; this.notifications = o.notifications; this.enqueueManagedDailyDigest = o.enqueueManagedDailyDigest; this.isReportsEnabled = o.isReportsEnabled; this.drainExpiredHumanLeases = o.drainExpiredHumanLeases; this.drainOutbox = o.drainOutbox; this.sweepProposals = o.sweepProposals; this.now = o.now ?? Date.now
   }
 
   start(): void {
@@ -287,7 +288,7 @@ export class ProactiveScheduler {
       if (this.stopped) return
       await this.rhythmsTick(today, tz, settings)
       if (this.stopped) return
-      if (this.reports) await this.reports.sweep(this.now())
+      if (this.reports && this.isReportsEnabled?.() !== false) await this.reports.sweep(this.now())
       if (this.stopped) return
       if (this.rules) {
         for (const a of await this.rules.fireDue(this.now(), tz, { lookbackMs: 120_000 })) {
@@ -395,10 +396,11 @@ export class ProactiveScheduler {
       const at = h * 60 + min
       return mins >= at && mins <= at + window
     }
-    const useWorkers = this.reports?.enabled === true
+    const reportsActive = this.isReportsEnabled?.() !== false
+    const useWorkers = reportsActive && this.reports?.enabled === true
 
     const morning = briefs.morning
-    if (morning?.enabled !== false && due(morning?.time ?? '08:30')) {
+    if (reportsActive && morning?.enabled !== false && due(morning?.time ?? '08:30')) {
       if (useWorkers && this.reports) {
         await this.reports.dispatchReport({ reportKind: 'morning_brief', date: today, timezone: tz, dedupeKey: `morning_brief:${today}` })
       } else {
@@ -410,7 +412,7 @@ export class ProactiveScheduler {
 
     // Daily digest: routed into the daily report worker session when enabled & available, else into Chief's unified wake queue.
     // (The legacy overlapping `evening_brief` schedule is retired; `daily_digest` is the sole evening summary.)
-    if (this.daily) {
+    if (reportsActive && this.daily) {
       const ds = await this.daily.get()
       if (ds.enabled) {
         const dLocal = localParts(now, ds.timezone)
@@ -455,7 +457,7 @@ export class ProactiveScheduler {
     const weekly = briefs.weekly
     const weekday = weekly?.weekday ?? 0
     const dow = new Date(`${today}T00:00:00Z`).getUTCDay()
-    if (weekly?.enabled !== false && dow === weekday && due(weekly?.time ?? '20:00')) {
+    if (reportsActive && weekly?.enabled !== false && dow === weekday && due(weekly?.time ?? '20:00')) {
       const wk = isoWeekKey(today)
       if (useWorkers && this.reports) {
         await this.reports.dispatchReport({ reportKind: 'weekly_review', date: today, timezone: tz, dedupeKey: `weekly_review:${wk}` })
@@ -470,7 +472,7 @@ export class ProactiveScheduler {
     const dom = monthly?.dayOfMonth ?? 'last'
     const dayNum = Number(today.slice(8, 10))
     const isMonthlyDay = dom === 'last' ? isLastDayOfMonth(today) : dayNum === dom
-    if (monthly?.enabled !== false && isMonthlyDay && due(monthly?.time ?? '20:30')) {
+    if (reportsActive && monthly?.enabled !== false && isMonthlyDay && due(monthly?.time ?? '20:30')) {
       const ym = monthKey(today)
       if (useWorkers && this.reports) {
         await this.reports.dispatchReport({ reportKind: 'monthly_review', date: today, timezone: tz, dedupeKey: `monthly_review:${ym}` })
