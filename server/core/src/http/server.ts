@@ -985,6 +985,10 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
       const summary = m.summary?.trim() || m.roleLines?.[0]?.trim()
       if (summary) orgRoleById.set(m.id, summary)
     }
+    const dshOwnerCandidates = new Set(regBots.filter(b => b.kind === 'project').map(b => b.id))
+    const runtimeOwnersByDevice = new Map(await Promise.all(r.rows
+      .filter(d => dshOwnerCandidates.size > 0 && d.node_hello?.agents?.some(a => a['kind'] === 'server-bot'))
+      .map(async d => [d.id, await hub.botRegistry?.dshOwners(d.id).catch(() => undefined)] as const)))
     const seenBotIds = new Set<string>()
     const out: Record<string, unknown>[] = []
     for (const d of r.rows) {
@@ -992,6 +996,8 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
         const aid = typeof a['id'] === 'string' ? a['id'] : ''
         const kind = typeof a['kind'] === 'string' ? a['kind'] : ''
         if (kind === 'server-bot' && aid && deletedBotIds.has(aid)) continue
+        const logicalOwner = kind === 'server-bot' ? runtimeOwnersByDevice.get(d.id)?.get(aid) : undefined
+        if (logicalOwner && dshOwnerCandidates.has(logicalOwner)) continue
         const isBotKind = kind === 'super' || kind === 'server-bot'
         const regId = kind === 'super' ? 'chief' : aid
         const reg = isBotKind && regId ? regById.get(regId) : undefined
@@ -1106,7 +1112,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
         && reg.runtimeHealth !== 'circuit_open'
         && reg.status === 'active'
       const effOnline = isExternal ? extReady : (effDeviceId ? hub.isOnlineOrReconnecting(effDeviceId) : false)
-      const effDecl = !isExternal && reg.executorKind !== 'dsh-builtin'
+      const effDecl = !isExternal && (reg.executorKind !== 'dsh-builtin' || reg.kind === 'project')
         ? effDeviceRow?.node_hello?.agents?.find((x) => x['id'] === (reg.hostAgentId ?? reg.id))
         : undefined
       const effCaps: Partial<AgentCapabilities> = isExternal
@@ -1122,7 +1128,9 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
           : !effOnline
             ? 'offline'
             : (effDeclState === 'needs_login' && reg.executorAuth?.configured === true ? 'ready' : (effDeclState ?? 'ready'))
-      const pref = effDeviceId ? prefByKey.get(`${effDeviceId}\u0000${reg.hostAgentId ?? reg.id}`) : undefined
+      const pref = effDeviceId
+        ? (prefByKey.get(`${effDeviceId}\u0000${reg.id}`) ?? prefByKey.get(`${effDeviceId}\u0000${reg.hostAgentId ?? reg.id}`))
+        : undefined
       const mergedModel = reg.model ?? pref?.model
       const mergedEffort = reg.effort ?? pref?.effort
       const hasPref = Boolean(mergedModel || mergedEffort)
