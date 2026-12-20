@@ -37,6 +37,7 @@ import {
   type HostCliScanOptions,
 } from './agent-host-scanner.ts'
 import { BackgroundTurnGate } from './background-turn-gate.ts'
+import { GitVerbExecutor, type GitVerbExecutorOptions } from './git-verbs.ts'
 import { AttachmentCache, type RemoteAttachmentStager } from './attachments.ts'
 import { LineageTable } from './discovery/lineage.ts'
 import { DiscoveryBaselineStore } from './discovery/baseline.ts'
@@ -161,6 +162,7 @@ export interface RemoteFsBridge {
   create(name: string, parent: string | undefined): Promise<{ cwd: string }>
   statFile?(path: string): Promise<ResultOf<'node.file.stat'>>
   readFileChunk?(path: string, offset: number, length: number): Promise<ResultOf<'node.file.read_chunk'>>
+  executeDeviceVerb?(params: ParamsOf<'node.device.verb'>): Promise<ResultOf<'node.device.verb'>>
 }
 
 export interface RemoteDiscoveryBridge {
@@ -263,6 +265,9 @@ export interface DeviceNodeOptions {
   /** Optional built-in monitor/reporter agent IDs for defense-in-depth MCP sync filtering. */
   monitorAgentId?: string | undefined
   reporterAgentId?: string | undefined
+  /** Optional custom hardened Git Verb executor / options (for tests or custom worktrees root). */
+  gitVerbs?: GitVerbExecutor | undefined
+  gitVerbOptions?: Partial<GitVerbExecutorOptions> | undefined
   /** How long a stalled online outbox may suppress `node.sessions.status` terminal fallback (default 120_000 ms). */
   outboxFlushStallMs?: number
   /** Grace window (ms) before an open foreground turn whose adapter reports idle without `turn_ended` is reconciled as aborted (default 15_000 ms). */
@@ -633,6 +638,7 @@ export class DeviceNode {
   readonly lineage: LineageTable
   readonly discoveryBaseline: DiscoveryBaselineStore
   readonly digest: DigestLedger
+  readonly gitVerbs: GitVerbExecutor
   private readonly o: DeviceNodeOptions
   private readonly recs = new Map<string, Rec>()
   private readonly deltaCoalescer = new Map<string, { draft?: SessionEventDraft; timer?: NodeJS.Timeout }>()
@@ -758,6 +764,11 @@ export class DeviceNode {
     this.localId = o.device.id ?? saved?.id ?? `dev_${randomUUID()}`
     if (saved?.id !== this.localId) writeFileAtomic(devFile, JSON.stringify({ id: this.localId }))
     this.tools = new Map((o.tools ?? []).map((t) => [t.decl.name, t]))
+    this.gitVerbs = o.gitVerbs ?? new GitVerbExecutor({
+      homeDir: o.homeDir,
+      locations: o.locations,
+      ...o.gitVerbOptions,
+    })
     this.leases = new LeaseStore(this.localId, join(o.stateDir, 'leases.json'))
     this.lineage = new LineageTable(join(o.stateDir, 'lineage.json'))
     this.discoveryBaseline = new DiscoveryBaselineStore(join(o.stateDir, 'discovery-baseline.json'))
@@ -3091,6 +3102,7 @@ export class DeviceNode {
     clearTimeout(this.terminalCloseTimer)
     this.terminalCloseTimer = undefined
     this.localSources.stop()
+    this.gitVerbs.dispose()
     await this.terminals.closeAll()
     // Close active running sessions concurrently BEFORE detaching `r.off` and stopping the link so terminal `turn_ended(aborted)`
     // events are durably persisted into `outbox.jsonl` (and flushed best-effort before socket close).
@@ -6033,6 +6045,12 @@ export class DeviceNode {
         this.agentActiveUntil = Math.max(this.agentActiveUntil, Date.now() + 30_000)
       }
       return { result: (await t.run(p.args)) ?? null }
+    }) as never)
+    L.handle('node.device.verb', (async (p: ParamsOf<'node.device.verb'>) => {
+      if (this.o.remoteFs?.executeDeviceVerb) {
+        return this.o.remoteFs.executeDeviceVerb(p)
+      }
+      return this.gitVerbs.execute(p)
     }) as never)
     L.handle('node.source.probe', (async (p: ParamsOf<'node.source.probe'>) => this.localSources.probe(p)) as never)
     L.handle('node.source.sync', (async (p: ParamsOf<'node.source.sync'>) => this.localSources.sync(p)) as never)

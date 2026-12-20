@@ -6,7 +6,7 @@ import { hubClient } from './index'
 import type { HubClient } from './client'
 import { getHub } from './hub'
 
-import type { SduiViewSpec } from '../../features/plugins/sdui/types'
+import type { SduiFormField, SduiViewSpec } from '../../features/plugins/sdui/types'
 
 export type LocalizedText = string | { zh: string; en: string }
 export type PluginTrustTier = 'official' | 'verified' | 'community_local'
@@ -33,6 +33,18 @@ export interface InstalledPluginView {
     description: LocalizedText
     contributes?: Record<string, unknown>
   }
+}
+
+export interface PluginDraftSessionOptionView {
+  pluginId: string
+  id: string
+  label: LocalizedText
+  icon?: string
+  when?: {
+    workspaceContains?: string[]
+    hasProject?: boolean
+  }
+  fields: Record<string, SduiFormField>
 }
 
 export interface PluginUiManifestSnapshot {
@@ -68,6 +80,7 @@ export interface PluginUiManifestSnapshot {
     keepMounted?: boolean
     sdui?: SduiViewSpec
   }>
+  draftSessionOptions?: PluginDraftSessionOptionView[]
   homeWidgets: Array<{
     pluginId: string
     id: string
@@ -75,6 +88,28 @@ export interface PluginUiManifestSnapshot {
     defaultSize: string
     sdui?: SduiViewSpec
   }>
+}
+
+export interface WorkspaceAllocationView {
+  id: string
+  projectId: string | null
+  deviceId: string
+  pluginId: string
+  repoRoot: string
+  gitCommonDir: string | null
+  worktreePath: string
+  branchName: string
+  baseRef: string
+  forkPolicy: 'clone' | 'share' | 'deny'
+  dirtyForkStashSha: string | null
+  refcount: number
+  status: 'preparing' | 'ready' | 'failed' | 'releasing' | 'released'
+  errorCode: string | null
+  errorMessage: string | null
+  meta: Record<string, unknown>
+  createdAt: number
+  updatedAt: number
+  releasedAt: number | null
 }
 
 export interface PendingBotTemplateApproval {
@@ -246,6 +281,38 @@ export async function fetchWidgetsSummary(
     ...(opts.includePrivate !== undefined ? { includePrivate: opts.includePrivate ? 'true' : 'false' } : {}),
   }
   return client.get<WidgetsSummaryResponse>('/api/v1/widgets/summary', { query })
+}
+
+export async function listWorkspaceAllocations(
+  opts: { projectId?: string; deviceId?: string; sessionId?: string; status?: string } = {},
+  client: ClientLike = hubClient,
+): Promise<WorkspaceAllocationView[]> {
+  const r = await client.get<{ allocations: WorkspaceAllocationView[] }>('/api/v1/workspaces/allocations', { query: opts })
+  return r.allocations ?? []
+}
+
+export async function createWorkspaceAllocation(
+  body: {
+    deviceId: string
+    projectId?: string
+    pluginId: string
+    repoRoot?: string
+    branchName?: string
+    baseRef?: string
+    forkDirty?: boolean
+    sessionId?: string
+  },
+  client: ClientLike = hubClient,
+): Promise<{ ok: true; allocation: WorkspaceAllocationView }> {
+  return client.post('/api/v1/workspaces/allocations', body)
+}
+
+export async function releaseWorkspaceAllocation(
+  allocationId: string,
+  opts: { deleteBranch?: boolean; confirmDestructive?: boolean; force?: boolean } = {},
+  client: ClientLike = hubClient,
+): Promise<{ ok: true; allocation: WorkspaceAllocationView; removed: boolean; branchDeleted: boolean }> {
+  return client.post(`/api/v1/workspaces/allocations/${encodeURIComponent(allocationId)}/release`, opts)
 }
 
 export async function fetchBotTemplateState(

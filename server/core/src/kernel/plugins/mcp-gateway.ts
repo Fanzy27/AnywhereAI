@@ -11,9 +11,10 @@
  *     returning structured tombstone `E_PLUGIN_DISABLED` when disabled mid-epoch (preserving KV prefix cache!)
  *   - `GET` / `DELETE` -> HTTP 405
  */
+import { posix as posixPath } from 'node:path'
 import { z } from 'zod'
-import { ProtocolError } from '@anywhereai/protocol'
-import { freezeVerifiedContext, sanitizeCapabilityPayload } from './capability-registry.ts'
+import { ProtocolError, type DeviceVerbParams, type DeviceVerbResult } from '@anywhereai/protocol'
+import { evaluateSafeScopedSinkPolicy, freezeVerifiedContext, sanitizeCapabilityPayload } from './capability-registry.ts'
 import type { PluginManager } from './manager.ts'
 import {
   injectionScopesForBotKind,
@@ -29,6 +30,7 @@ import {
   type PluginContentPart,
   type PluginInjectionScope,
   type TaintLevel,
+  type VerifiedSessionBoundScope,
 } from './types.ts'
 
 export const GATEWAY_MCP_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26'] as const
@@ -72,6 +74,10 @@ export interface GatewayCallAuditEntry {
   status: string
   durationMs: number
   taintLevel: TaintLevel
+  taintPolicy?: 'strict_confirm' | 'safe_scoped_sink' | undefined
+  taintDecision?: string | undefined
+  taintBoundary?: string | undefined
+  taintReason?: string | undefined
 }
 
 /** Validate JSON tool arguments against a JSON Schema object before dispatching direct or meta-tool calls. */
@@ -145,10 +151,20 @@ export interface PluginMcpGatewayDeps {
   resolveSessionMeta?: (sessionId: string) => Promise<{
     privacy?: 'normal' | 'private' | 'sensitive'
     projectId?: string | null
+    deviceId?: string | null
+    cwd?: string | null
     botId?: string | null
     botKind?: string | null
     botTemplateId?: string | null
   } | null>
+  /** Kernel-derived bound scope (worktree allocation, bound PR metadata, project/session) for `safe_scoped_sink` enforcement. */
+  resolveSessionBoundScope?: (sessionId: string) => Promise<VerifiedSessionBoundScope | null>
+  /** Hardened kernel dispatcher for plugin tools with `executor: { kind: 'device_verb', verb }`. */
+  callDeviceVerb?: (
+    deviceId: string,
+    params: DeviceVerbParams,
+    opts: { pluginId: string; projectId?: string | null | undefined },
+  ) => Promise<DeviceVerbResult>
   checkBotToolAccess?: BotTemplateToolAccessChecker | undefined
   onAudit?: (entry: GatewayCallAuditEntry) => void
   now?: () => number
@@ -219,6 +235,8 @@ export class PluginMcpGateway {
   private readonly plugins: PluginManager
   private readonly epochs: ToolEpochService
   private readonly resolveSessionMeta: PluginMcpGatewayDeps['resolveSessionMeta']
+  private readonly resolveSessionBoundScope: PluginMcpGatewayDeps['resolveSessionBoundScope']
+  private readonly callDeviceVerb: PluginMcpGatewayDeps['callDeviceVerb']
   private readonly checkBotToolAccess: BotTemplateToolAccessChecker | undefined
   private readonly onAudit: PluginMcpGatewayDeps['onAudit']
   private readonly now: () => number
@@ -227,6 +245,8 @@ export class PluginMcpGateway {
     this.plugins = deps.plugins
     this.epochs = deps.epochs
     this.resolveSessionMeta = deps.resolveSessionMeta
+    this.resolveSessionBoundScope = deps.resolveSessionBoundScope
+    this.callDeviceVerb = deps.callDeviceVerb
     this.checkBotToolAccess = deps.checkBotToolAccess
     this.onAudit = deps.onAudit
     this.now = deps.now ?? Date.now
@@ -260,6 +280,8 @@ export class PluginMcpGateway {
       epoch: SessionToolEpoch
       sessionPrivacy: 'normal' | 'private' | 'sensitive'
       projectId?: string | null
+      deviceId?: string | null
+      cwd?: string | null
       botId?: string | null
       viaMetaTool: boolean
     },
@@ -279,6 +301,10 @@ export class PluginMcpGateway {
     const hasUntrustedSessionTaint = sessionSnapshots.some((s) => s.taintLevel === 'external_untrusted')
     const hasPluginExternalPerm = pluginRec ? hasExternalNetworkPermission(pluginRec.manifest.permissions ?? []) : false
     const taintLevel: TaintLevel = (hasUntrustedSessionTaint || hasPluginExternalPerm) ? 'external_untrusted' : 'user_local'
+    const effectiveTaintPolicy = liveTool?.taintPolicy ?? entry.taintPolicy ?? 'strict_confirm'
+    let taintDecision: string | undefined
+    let taintBoundary: string | undefined
+    let taintReason: string | undefined
 
     try {
       // 1. Tombstone check: plugin disabled globally, uninstalled, or overridden off for this session mid-epoch.
@@ -384,25 +410,7 @@ export class PluginMcpGateway {
         }
       }
 
-      // 4. Taint policy gate for direct `act` tools under `external_untrusted` taint.
-      const effectiveTaintPolicy = liveTool?.taintPolicy ?? entry.taintPolicy ?? 'strict_confirm'
-      if (effectiveTier === 'act' && hasUntrustedSessionTaint && effectiveTaintPolicy !== 'safe_scoped_sink') {
-        status = 'E_APPROVAL_REQUIRED'
-        return toMcpToolResult(
-          {
-            ok: false,
-            code: 'E_APPROVAL_REQUIRED',
-            retryable: false,
-            pluginId: entry.pluginId,
-            tool: entry.gatewayToolName,
-            taintLevel,
-            message: `Tool "${entry.gatewayToolName}" requires explicit human confirmation while session contains external_untrusted context.`,
-          },
-          { isError: true },
-        )
-      }
-
-      // 5. Re-validate tool arguments against declared JSON Schema before execution.
+      // 4. Sanitize & validate arguments against declared JSON Schema BEFORE taint scope & dispatch.
       const safeArgs = (sanitizeCapabilityPayload(args) ?? {}) as Record<string, unknown>
       const argCheck = validateToolArgsAgainstSchema(safeArgs, liveTool?.inputSchema ?? entry.inputSchema)
       if (!argCheck.ok) {
@@ -421,21 +429,165 @@ export class PluginMcpGateway {
         )
       }
 
+      // 5. Kernel-enforced `taintPolicy: 'safe_scoped_sink'` gate for direct `act` tools under `external_untrusted` taint.
+      const resolvedBoundScope = this.resolveSessionBoundScope
+        ? await this.resolveSessionBoundScope(ctx.sessionId).catch(() => null)
+        : null
+      const boundScope: VerifiedSessionBoundScope = {
+        sessionId: ctx.sessionId,
+        ...(ctx.projectId !== undefined ? { projectId: ctx.projectId } : {}),
+        ...(ctx.deviceId !== undefined ? { deviceId: ctx.deviceId } : {}),
+        ...(resolvedBoundScope ?? {}),
+      }
+      const effectiveTaintScope = liveTool?.taintScope ?? entry.taintScope
+      if (effectiveTier === 'act' && hasUntrustedSessionTaint) {
+        const taintEval = evaluateSafeScopedSinkPolicy({
+          tier: effectiveTier,
+          taintLevel: 'external_untrusted',
+          taintPolicy: effectiveTaintPolicy,
+          taintScope: effectiveTaintScope,
+          trustTier: pluginRec?.trustTier,
+          args: safeArgs,
+          boundScope,
+        })
+        taintDecision = taintEval.decision
+        taintBoundary = taintEval.boundary
+        taintReason = taintEval.reason
+        if (!taintEval.allowed) {
+          status = taintEval.code ?? 'E_APPROVAL_REQUIRED'
+          return toMcpToolResult(
+            {
+              ok: false,
+              code: status,
+              retryable: false,
+              pluginId: entry.pluginId,
+              tool: entry.gatewayToolName,
+              taintLevel: 'external_untrusted',
+              taintPolicy: effectiveTaintPolicy,
+              taintDecision: taintEval.decision,
+              ...(taintEval.boundary ? { taintBoundary: taintEval.boundary } : {}),
+              message: taintEval.reason ?? `Tool "${entry.gatewayToolName}" blocked under external_untrusted taint.`,
+            },
+            { isError: true },
+          )
+        }
+      }
+
       // Never stamp AI tool calls as `'kernel'`; bind actor strictly to the bot or user session.
       const verifiedCtx = freezeVerifiedContext({
         callerActor: ctx.botId ? `bot:${ctx.botId}` : `bot:session:${ctx.sessionId}`,
         sessionId: ctx.sessionId,
         sessionPrivacy: ctx.sessionPrivacy,
+        taintLevel,
+        boundScope,
       })
 
-      // 6. Dispatch to in-process handler OR out-of-process Sidecar host manager.
+      // 6. Dispatch to in-process handler, hardened `device_verb`, OR out-of-process Sidecar host manager.
       const handler = this.plugins.getToolHandler(entry.pluginId, entry.toolName)
+      const effectiveExecutor = liveTool?.executor ?? entry.executor
       let out: Record<string, unknown>
       if (handler) {
         out = await handler(safeArgs, verifiedCtx)
+      } else if (effectiveExecutor?.kind === 'device_verb' && this.callDeviceVerb) {
+        const targetDeviceId = boundScope.deviceId ?? ctx.deviceId
+        if (!targetDeviceId) {
+          status = 'E_DEVICE_OFFLINE'
+          return toMcpToolResult(
+            {
+              ok: false,
+              code: 'E_DEVICE_OFFLINE',
+              retryable: true,
+              pluginId: entry.pluginId,
+              tool: entry.gatewayToolName,
+              message: 'No target device is bound to this session for device_verb execution.',
+            },
+            { isError: true },
+          )
+        }
+        const defaultRepoPath = boundScope.worktreePath ?? boundScope.repoRoot ?? ctx.cwd ?? undefined
+        if (!defaultRepoPath) {
+          status = 'E_FORBIDDEN'
+          return toMcpToolResult(
+            {
+              ok: false,
+              code: 'E_FORBIDDEN',
+              retryable: false,
+              pluginId: entry.pluginId,
+              tool: entry.gatewayToolName,
+              message: 'Session has no bound worktree or working directory for device_verb execution.',
+            },
+            { isError: true },
+          )
+        }
+        const normPosix = (p: string): string | null => {
+          if (!p || /[\x00-\x1f\x7f]/.test(p)) return null
+          const s = p.replace(/\\/g, '/')
+          if (s.split('/').includes('..')) return null
+          const n = posixPath.normalize(s)
+          return n === '/' ? '/' : n.replace(/\/+$/, '')
+        }
+        const verbArgs: Record<string, unknown> = { ...safeArgs }
+        // Confine EVERY `device_verb` call (read OR act, tainted OR untainted) to the session's bound workspace!
+        if (typeof verbArgs['repoPath'] === 'string' && verbArgs['repoPath'].trim()) {
+          const reqNorm = normPosix(verbArgs['repoPath'].trim())
+          const boundNorm = normPosix(defaultRepoPath)
+          const withinBound = Boolean(
+            reqNorm && boundNorm && (
+              boundScope.worktreePath
+                ? reqNorm === boundNorm
+                : (reqNorm === boundNorm || reqNorm.startsWith(`${boundNorm}/`))
+            ),
+          )
+          if (!withinBound) {
+            status = 'E_FORBIDDEN'
+            return toMcpToolResult(
+              {
+                ok: false,
+                code: 'E_FORBIDDEN',
+                retryable: false,
+                pluginId: entry.pluginId,
+                tool: entry.gatewayToolName,
+                message: `repoPath "${verbArgs['repoPath']}" escapes session-bound workspace "${defaultRepoPath}"`,
+              },
+              { isError: true },
+            )
+          }
+          verbArgs['repoPath'] = boundScope.worktreePath ?? verbArgs['repoPath'].trim()
+        } else {
+          verbArgs['repoPath'] = defaultRepoPath
+        }
+        if (effectiveExecutor.verb === 'git.commit' || effectiveExecutor.verb === 'git.push') {
+          if (typeof verbArgs['branchName'] === 'string' && boundScope.branchName && verbArgs['branchName'].trim() !== boundScope.branchName) {
+            status = 'E_FORBIDDEN'
+            return toMcpToolResult(
+              {
+                ok: false,
+                code: 'E_FORBIDDEN',
+                retryable: false,
+                pluginId: entry.pluginId,
+                tool: entry.gatewayToolName,
+                message: `branchName "${verbArgs['branchName']}" does not match bound worktree branch "${boundScope.branchName}"`,
+              },
+              { isError: true },
+            )
+          }
+          if (effectiveExecutor.verb === 'git.commit') {
+            delete verbArgs['branchName']
+            delete verbArgs['force']
+          }
+        }
+        const verbPayload: Record<string, unknown> = {
+          ...verbArgs,
+          verb: effectiveExecutor.verb,
+        }
+        const verbRes = await this.callDeviceVerb(targetDeviceId, verbPayload as DeviceVerbParams, {
+          pluginId: entry.pluginId,
+          projectId: boundScope.projectId ?? ctx.projectId,
+        })
+        out = verbRes as unknown as Record<string, unknown>
       } else if (pluginRec?.runtimeKind === 'out-of-proc-sidecar' && this.plugins.sidecars) {
-        const sidecarToolName = liveTool?.executor?.kind === 'sidecar_mcp'
-          ? liveTool.executor.toolName
+        const sidecarToolName = effectiveExecutor?.kind === 'sidecar_mcp'
+          ? effectiveExecutor.toolName
           : entry.toolName
         out = await this.plugins.sidecars.callTool(entry.pluginId, sidecarToolName, safeArgs, verifiedCtx)
       } else {
@@ -487,6 +639,10 @@ export class PluginMcpGateway {
         status,
         durationMs,
         taintLevel,
+        taintPolicy: effectiveTaintPolicy,
+        ...(taintDecision ? { taintDecision } : {}),
+        ...(taintBoundary ? { taintBoundary } : {}),
+        ...(taintReason ? { taintReason } : {}),
       }
       // Persist real underlying tool name (never just `aa_plugin_tools`) to `session_injection_audits`.
       if (ctx.sessionPrivacy !== 'sensitive' || pluginRec?.trustTier === 'official') {
@@ -672,6 +828,8 @@ export class PluginMcpGateway {
               epoch,
               sessionPrivacy,
               projectId: sessMeta?.projectId,
+              deviceId: sessMeta?.deviceId,
+              cwd: sessMeta?.cwd,
               botId: sessMeta?.botId,
               viaMetaTool: true,
             })
@@ -702,6 +860,8 @@ export class PluginMcpGateway {
             epoch,
             sessionPrivacy,
             projectId: sessMeta?.projectId,
+            deviceId: sessMeta?.deviceId,
+            cwd: sessMeta?.cwd,
             botId: sessMeta?.botId,
             viaMetaTool: false,
           })

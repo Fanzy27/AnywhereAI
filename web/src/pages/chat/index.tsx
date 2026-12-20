@@ -400,6 +400,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
     effort?: string
     planMode?: boolean
     modeId?: string
+    pluginOptions?: Record<string, Record<string, unknown>>
   } | null>(null)
   /** A first message whose session opened but whose delivery failed: clear the optimistic send before returning it to the composer. */
   const [draftAbort, setDraftAbort] = useState<{ sid: string; at: number } | null>(null)
@@ -658,7 +659,10 @@ function ChatPageInner({ param, query, go }: PageProps) {
   }, [baseSessions, createdPending])
   // Clear hydrated sessions when switching hubs
   const hubKeyId = liveOn && hub ? hubKey(hub) : 'demo'
-  useEffect(() => { setHydratedSessions({}) }, [hubKeyId])
+  useEffect(() => {
+    setHydratedSessions({})
+    setDraftRetry(null)
+  }, [hubKeyId])
   useEffect(() => {
     if (!draftPendingSend) return
     const id = window.setTimeout(() => setDraftPendingSend((cur) => (cur === draftPendingSend ? null : cur)), 5_000)
@@ -1281,6 +1285,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
           ...(start.effort ? { effort: start.effort } : {}),
           ...(start.planMode !== undefined ? { planMode: start.planMode } : {}),
           ...(start.modeId ? { modeId: start.modeId } : {}),
+          ...(start.pluginOptions ? { pluginOptions: start.pluginOptions } : {}),
         }) // give the message back instead of losing it
         go('chat', draftRouteParam, phone ? { replace: true } : undefined)
       }
@@ -1293,6 +1298,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
       permissionMode: start.permissionMode,
       ...(start.model ? { model: start.model } : {}), ...(start.effort ? { effort: start.effort } : {}),
       ...(start.planMode !== undefined ? { planMode: start.planMode } : {}), ...(start.modeId ? { modeId: start.modeId } : {}),
+      ...(start.pluginOptions ? { pluginOptions: start.pluginOptions } : {}),
     }).then(() => {
       void liveSessions.refresh()
       if (hub) void ensureSnapshot(hubKey(hub), sessionId, { history: false }).catch(() => { /* the live stream fills it in */ })
@@ -2173,7 +2179,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
     }
   }, [liveOn, updateDemoAgent, liveAgents, liveSessions, toast, t])
 
-  const draftKey = draftAgent ? draftAgent.id + (draftLockedProject ? ':' + draftLockedProject.id : '') : ''
+  const draftKey = draftAgent ? `${hubKeyId}:${draftAgent.id}${draftLockedProject ? ':' + draftLockedProject.id : ''}` : ''
   const activeDraftProjectId = isDraft
     ? (draftTargetProject?.key === draftKey ? draftTargetProject.projectId : (draftLockedProject?.id ?? null))
     : null
@@ -2214,6 +2220,7 @@ function ChatPageInner({ param, query, go }: PageProps) {
           initialEffort={retryForDraft?.effort}
           initialPlanMode={retryForDraft?.planMode}
           initialModeId={retryForDraft?.modeId}
+          initialPluginOptions={retryForDraft?.pluginOptions}
           onSelectAgent={handleSwitchDraftAgent}
           onTargetProjectChange={(pid) => {
             setDraftTargetProject((cur) => (cur?.key === draftKey && cur.projectId === pid ? cur : { key: draftKey, projectId: pid }))
@@ -6614,6 +6621,22 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   const [leaseBusy, setLeaseBusy] = useState(false)
   const [localLeaseUntil, setLocalLeaseUntil] = useState<number | null>(null)
   const [leaseWaitingTasks, setLeaseWaitingTasks] = useState<WaitingLeaseTaskDto[]>([])
+  const [allocPreparing, setAllocPreparing] = useState<{ branchName?: string } | null>(null)
+  useEffect(() => {
+    if (!liveOn) { setAllocPreparing(null); return }
+    const unsub = clientStream().subscribeWorkspaceAllocations((ev) => {
+      if (ev.sessionId !== sid) return
+      if (ev.status === 'preparing') {
+        setAllocPreparing({ ...(ev.branchName ? { branchName: ev.branchName } : {}) })
+      } else {
+        setAllocPreparing(null)
+      }
+    })
+    return () => { unsub() }
+  }, [liveOn, sid])
+  useEffect(() => {
+    if (!pendingOpen) setAllocPreparing(null)
+  }, [pendingOpen, sid])
   const [snoozedWaitingIds, setSnoozedWaitingIds] = useState<Set<string>>(() => new Set())
   const [leaseServerMode, setLeaseServerMode] = useState<'observer' | 'active' | 'none'>('none')
   const [leaseServerStoppedAt, setLeaseServerStoppedAt] = useState<number | null>(null)
@@ -7049,7 +7072,13 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   const roReason = !isBotAgent && cli && offline ? t('cx.ro.offline', { name: agent.name }) : ''
   const showOfflineDock = Boolean(!isArchived && !awaitingChiefModel && roReason && !running)
   const showChiefModelDock = Boolean(!isArchived && awaitingChiefModel && viewNodes.length > 0 && !running)
+  const allocPreparingNote = allocPreparing
+    ? (allocPreparing.branchName
+      ? t('live.workspace.preparingBranch', { branch: allocPreparing.branchName })
+      : t('live.workspace.preparing'))
+    : ''
   const notes = [
+    allocPreparingNote,
     isArchived ? t('chat.archived.banner') : awaitingChiefModel ? t('chat.chief.needModelDock') : !online ? t('chat.netOffline', { name: agent.name }) : (offline && !showOfflineDock) ? t(liveOn ? 'live.chat.offline' : 'chat.offlineQueue', { name: agent.name }) : extBusy ? t('chat.runningQueue') : awaitingStart ? t('chat.waitingStart', { name: agent.name }) : '',
   ].filter(Boolean)
   const sendDisabled = isArchived || !online || showOfflineDock || awaitingChiefModel

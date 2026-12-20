@@ -1,9 +1,9 @@
 /**
  * Strongly typed contracts for `@anywhereai/plugin-sdk` (`0.2.0` Phase 2A, `pluginApiVersion: '0.2-beta'`).
  */
-import type { SduiAction, SduiFormField, SduiNode, SduiViewSpec } from '@anywhereai/protocol'
+import type { SduiAction, SduiDraftSessionOption, SduiFormField, SduiNode, SduiViewSpec } from '@anywhereai/protocol'
 
-export type { SduiAction, SduiFormField, SduiNode, SduiViewSpec }
+export type { SduiAction, SduiDraftSessionOption, SduiFormField, SduiNode, SduiViewSpec }
 
 export type PluginTrustTier = 'official' | 'verified' | 'community_local'
 export type BackendRuntimeKind = 'builtin-inproc' | 'out-of-proc-sidecar' | 'none'
@@ -58,6 +58,18 @@ export interface InjectionTargetRecommendation {
   allowedPrivacy?: Array<'normal' | 'private'>
 }
 
+export interface SafeScopedSinkPolicy {
+  /** Kernel-enforced target boundary when executing an `act` tool under `external_untrusted` taint. */
+  boundary: 'bound_worktree' | 'bound_pr' | 'session_scope' | 'project_scope'
+  pathArgKeys?: string[]
+  branchArgKeys?: string[]
+  repoArgKeys?: string[]
+  prNumberArgKeys?: string[]
+  verdictArgKey?: string
+  allowedVerdicts?: string[]
+  forbidTrueArgKeys?: string[]
+}
+
 export interface ToolContribution {
   name: string
   officialAlias?: string
@@ -65,6 +77,7 @@ export interface ToolContribution {
   inputSchema: Record<string, unknown>
   tier: 'none' | 'read' | 'act'
   taintPolicy?: 'strict_confirm' | 'safe_scoped_sink'
+  taintScope?: SafeScopedSinkPolicy
   stewardControlPlane?: boolean
   idempotent?: boolean
   maxResultBytes?: number
@@ -149,6 +162,7 @@ export interface PluginUiContributions {
     keepMounted?: boolean
     sdui?: SduiViewSpec
   }>
+  draftSessionOptions?: SduiDraftSessionOption[]
   settingsSections?: Array<{
     id: string
     group: 'connect' | 'control' | 'plugins' | 'app'

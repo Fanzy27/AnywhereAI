@@ -422,6 +422,7 @@ export class HubLink {
           FEATURES.queueSteerText,
           FEATURES.pluginsV1,
           FEATURES.botTemplatesV1,
+          FEATURES.deviceVerbsGitV1,
         ], node,
       })
       if (gen !== this.connectGeneration || ws !== this.ws || this.stopped) {

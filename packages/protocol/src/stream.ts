@@ -54,5 +54,18 @@ export const StreamMsgSchema = z.discriminatedUnion('type', [
     receiptId: Id.optional(),
     at: z.number().int().optional(),
   }),
+  /** Worktree Allocation Saga state transition (`preparing` -> `ready` | `failed` -> `releasing` -> `released`). */
+  looseObject({
+    type: z.literal('workspace_allocation_progress'),
+    allocationId: Id,
+    sessionId: Id.optional(),
+    projectId: Id.nullable().optional(),
+    deviceId: Id,
+    status: z.enum(['preparing', 'ready', 'failed', 'releasing', 'released']),
+    worktreePath: z.string().max(4_096).optional(),
+    branchName: z.string().max(256).optional(),
+    errorCode: z.string().max(64).optional(),
+    at: z.number().int().optional(),
+  }),
 ])
 export type StreamMsg = z.infer<typeof StreamMsgSchema>

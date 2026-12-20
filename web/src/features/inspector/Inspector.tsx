@@ -632,6 +632,7 @@ export const Inspector = memo(function Inspector({
             routeParams={{
               sessionId: ctx.sessionId,
               deviceId: ctx.deviceId,
+              projectId: ctx.projectId,
               agentId: ctx.agentId,
             }}
           />
@@ -650,11 +651,12 @@ export const Inspector = memo(function Inspector({
   const pluginTabCtx = useMemo<InspectorPluginTabContext>(() => ({
     sessionId,
     deviceId,
+    projectId: acceptanceCtx?.projectId ?? botInfoCtx?.project?.id,
     agentId,
     cwd,
     surface: inspectorSurface,
     hasProject,
-  }), [sessionId, deviceId, agentId, cwd, inspectorSurface, hasProject])
+  }), [sessionId, deviceId, acceptanceCtx?.projectId, botInfoCtx?.project?.id, agentId, cwd, inspectorSurface, hasProject])
   const activePage = useActivePage()
   const panelRef = useRef<HTMLElement>(null)
   const emptyPanelRef = useRef<HTMLElement>(null)

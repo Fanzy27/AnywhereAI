@@ -5,7 +5,7 @@
  */
 import { randomUUID, createHash } from 'node:crypto'
 import { projectConfigDocPath } from '@anywhereai/protocol'
-import { ProtocolError, QUEUE_LIMIT, FEATURES, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, isBuiltinMonitorBotName, isBuiltinReporterBotName, ENGINE_PERMISSION_CATALOGS, isNativePermissionMode, nativeModeForTier, permissionCatalogFor, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, isUserQueueOrigin, type AgentDeliveryCapabilities, type AskMode, type BotExecutionMode, type BotExecutionStance, type BotPermissionMode, type BotRegistryRecord, type BotSwitchModeRequest, type BotSwitchModeResult, type DeliveryMode, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
+import { ProtocolError, QUEUE_LIMIT, FEATURES, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, isBuiltinMonitorBotName, isBuiltinReporterBotName, ENGINE_PERMISSION_CATALOGS, isNativePermissionMode, nativeModeForTier, permissionCatalogFor, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, isUserQueueOrigin, type AgentDeliveryCapabilities, type AskMode, type BotExecutionMode, type BotExecutionStance, type BotPermissionMode, type BotRegistryRecord, type BotSwitchModeRequest, type BotSwitchModeResult, type DeliveryMode, type DeviceVerbParams, type DeviceVerbResultOf, type GitVerbName, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
 import { executeBotFallbackToDefault, executeBotModeSwitch, replayPendingRebindQueuesForDevice } from '../bots/switch.ts'
 import { loadActiveBuiltinBotPrompt } from '../bots/builtin-rules.ts'
 import { expectedMemoryToolsForKind } from '../bots/memory-mcp.ts'
@@ -18,6 +18,7 @@ import { KernelOutboxService } from '../kernel/outbox.ts'
 import { BotHandoffService } from '../kernel/bot-handoffs.ts'
 import { BotKvMemoryService } from '../kernel/bot-kv-memory.ts'
 import { ProjectBotBindingService } from '../kernel/project-bot-bindings.ts'
+import { WorkspaceAllocationService, type WorkspaceAllocationRecord } from '../kernel/workspace-allocations.ts'
 import {
   PluginManager,
   PluginMcpGateway,
@@ -305,6 +306,10 @@ export interface OpenSessionInput {
   persistPreferences?: boolean | undefined
   /** Register metadata & lineage on the device immediately without spawning/resuming the engine process until first input (e.g. fork). */
   lazy?: boolean | undefined
+  /** Optional pre-allocated worktree id (`workspace_allocations.id`) to bind this session to. */
+  allocationId?: string | undefined
+  /** Optional per-plugin DraftSession options (e.g. `{ 'community.orca-git': { useWorktree: true, baseRef: 'main', forkDirty: true } }`). */
+  pluginOptions?: Record<string, Record<string, unknown>> | undefined
 }
 
 export type SessionConfigureField = 'permissionMode' | 'model' | 'effort' | 'cwd' | 'planMode' | 'modeId'
@@ -617,6 +622,8 @@ export class Hub {
   readonly sidecars: SidecarHostManager
   readonly toolEpochs: ToolEpochService
   readonly pluginGateway: PluginMcpGateway
+  /** Microkernel Worktree Allocation Saga & Hardened Device Verb service (`workspace_allocations`). */
+  readonly workspaces: WorkspaceAllocationService
   /** Per-session SHA-256 delta cache for O(1) Push `plugin_context_snapshots` reads in `deliver()`. */
   private readonly pluginContextHashes = new Map<string, Record<string, string>>()
 
@@ -651,6 +658,30 @@ export class Hub {
     })
     this.plugins.storage = this.pluginStorage
     this.plugins.sidecars = this.sidecars
+    this.workspaces = new WorkspaceAllocationService({
+      db: d.db,
+      plugins: this.plugins,
+      outbox: this.outbox,
+      log: d.log,
+      now: () => this.nowMs(),
+      transport: {
+        isDeviceOnline: (deviceId) => this.isOnline(deviceId),
+        deviceHasFeature: (deviceId, feature) => this.deviceHasFeature(deviceId, feature),
+        getDeviceHello: async (deviceId) => {
+          const dev = await this.auth.getDevice(deviceId)
+          return dev?.node_hello as NodeHello | undefined
+        },
+        callDeviceVerbRaw: (deviceId, params, timeoutMs) =>
+          this.callDevice(deviceId, 'node.device.verb', params, timeoutMs ?? 30_000),
+        emitProvisioningProgress: (payload) => {
+          this.fanout.publishGlobal({
+            type: 'workspace_allocation_progress',
+            ...payload,
+            at: this.nowMs(),
+          })
+        },
+      },
+    })
     const botToolAccessChecker = (
       botId: string,
       opts: {
@@ -684,8 +715,36 @@ export class Hub {
           botKind = bRow?.kind ?? null
           botTemplateId = bRow?.template_id ?? null
         }
-        return { privacy: row.privacy, projectId: row.project_id, botId: row.bot_id, botKind, botTemplateId }
+        return {
+          privacy: row.privacy,
+          projectId: row.project_id,
+          deviceId: row.device_id,
+          cwd: row.cwd,
+          botId: row.bot_id,
+          botKind,
+          botTemplateId,
+        }
       },
+      resolveSessionBoundScope: async (sessionId) => {
+        const bound = await this.workspaces.getActiveSessionBinding(sessionId).catch(() => null)
+        if (!bound) return null
+        const meta = bound.allocation.meta ?? {}
+        const repo = typeof meta['repo'] === 'string' && meta['repo'].trim() ? meta['repo'].trim() : undefined
+        const rawPr = meta['prNumber']
+        const prNumber = typeof rawPr === 'number' && Number.isInteger(rawPr) ? rawPr : undefined
+        return {
+          sessionId,
+          projectId: bound.allocation.projectId,
+          deviceId: bound.binding.deviceId,
+          worktreePath: bound.binding.effectiveCwd,
+          repoRoot: bound.allocation.repoRoot,
+          branchName: bound.allocation.branchName,
+          ...(repo ? { repo } : {}),
+          ...(prNumber !== undefined ? { prNumber } : {}),
+        }
+      },
+      callDeviceVerb: (deviceId, params, opts) =>
+        this.workspaces.callDeviceVerb(deviceId, params as never, opts),
       onAudit: (entry) => {
         this.log.debug({ ...entry }, 'plugin mcp gateway call')
       },
@@ -2171,11 +2230,14 @@ export class Hub {
       if (input.cwd !== undefined) {
         const normCwd = normalizeProjectPath(input.cwd)
         if (!isPathWithinRoot(normCwd, proj.root_path)) {
-          throw new ProtocolError('E_FORBIDDEN', 'cwd must be inside project root_path', {
-            projectId: proj.id,
-            rootPath: proj.root_path,
-            cwd: input.cwd,
-          })
+          const allocMatch = await this.workspaces.getActiveAllocationForCwd(input.deviceId, normCwd, proj.id)
+          if (!allocMatch) {
+            throw new ProtocolError('E_FORBIDDEN', 'cwd must be inside project root_path', {
+              projectId: proj.id,
+              rootPath: proj.root_path,
+              cwd: input.cwd,
+            })
+          }
         }
         input = { ...input, cwd: normCwd }
       } else {
@@ -2385,11 +2447,78 @@ export class Hub {
     }
     const writes = permissionMode!=='read'
     const needsUserWriteLease = writes && !workerBotRuntime
-    if (needsUserWriteLease && !input.cwd) throw new ProtocolError('E_VALIDATION', 'a write session needs a cwd', { reason: 'missing_cwd' })
     const sessionId = input.sessionId ?? newId('ses')
+
+    // Phase 2B Worktree Allocation Saga integration:
+    //  1) Explicit `allocationId`: verify ready & same device/project, adopt its `worktreePath` as `cwd`.
+    //  2) `pluginOptions` requesting `useWorktree: true`: run Worktree Allocation Saga BEFORE acquiring lease / opening device session.
+    let boundAllocation: WorkspaceAllocationRecord | undefined
+    let createdAllocationForSession = false
+    if (input.allocationId) {
+      const existingAlloc = await this.workspaces.getAllocation(input.allocationId)
+      if (!existingAlloc) {
+        throw new ProtocolError('E_NOT_FOUND', `workspace allocation "${input.allocationId}" not found`, { allocationId: input.allocationId })
+      }
+      if (existingAlloc.status !== 'ready') {
+        throw new ProtocolError('E_CONFLICT', `workspace allocation "${input.allocationId}" is not ready (status=${existingAlloc.status})`, { allocationId: input.allocationId, status: existingAlloc.status })
+      }
+      if (existingAlloc.deviceId !== input.deviceId) {
+        throw new ProtocolError('E_FORBIDDEN', 'workspace allocation belongs to a different device', { allocationId: input.allocationId, deviceId: input.deviceId })
+      }
+      if (lockedProject) {
+        const sameProject = existingAlloc.projectId === lockedProject.id
+        const unscopedInsideRoot = !existingAlloc.projectId && isPathWithinRoot(normalizeProjectPath(existingAlloc.repoRoot), lockedProject.root_path)
+        if (!sameProject && !unscopedInsideRoot) {
+          throw new ProtocolError('E_FORBIDDEN', 'workspace allocation belongs to a different project or repository', { allocationId: input.allocationId, projectId: lockedProject.id })
+        }
+      }
+      if (existingAlloc.forkPolicy === 'deny' && existingAlloc.refcount > 0) {
+        throw new ProtocolError('E_WORKTREE_BUSY', `workspace allocation "${existingAlloc.id}" does not allow sharing (fork_policy=deny)`, {
+          allocationId: existingAlloc.id,
+        })
+      }
+      boundAllocation = existingAlloc
+      input = { ...input, cwd: existingAlloc.worktreePath }
+    } else if (input.mode === 'new' && input.pluginOptions && typeof input.pluginOptions === 'object') {
+      for (const [optPluginId, rawOpts] of Object.entries(input.pluginOptions)) {
+        if (!rawOpts || typeof rawOpts !== 'object' || Array.isArray(rawOpts)) continue
+        const optsObj = rawOpts as Record<string, unknown>
+        if (optsObj['useWorktree'] !== true) continue
+        if (optPluginId === 'kernel') {
+          throw new ProtocolError('E_FORBIDDEN', 'pluginOptions must reference an enabled plugin, not "kernel"', { pluginId: optPluginId })
+        }
+        const optRec = this.plugins.getPlugin(optPluginId)
+        if (!optRec || !this.plugins.isEnabled(optPluginId)) {
+          throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${optPluginId}" is disabled or not installed`, { pluginId: optPluginId })
+        }
+        if (!(optRec.manifest.contributes?.ui?.draftSessionOptions?.length)) {
+          throw new ProtocolError('E_FORBIDDEN', `plugin "${optPluginId}" does not contribute draftSessionOptions`, { pluginId: optPluginId })
+        }
+        const allocOut = await this.workspaces.allocate({
+          deviceId: input.deviceId,
+          projectId: lockedProject?.id ?? null,
+          pluginId: optPluginId,
+          repoRoot: input.cwd ?? lockedProject?.root_path,
+          progressSessionId: sessionId,
+          ...(typeof optsObj['branchName'] === 'string' && optsObj['branchName'].trim() ? { branchName: optsObj['branchName'].trim() } : {}),
+          ...(typeof optsObj['baseRef'] === 'string' && optsObj['baseRef'].trim() ? { baseRef: optsObj['baseRef'].trim() } : {}),
+          ...(optsObj['forkDirty'] === true ? { forkDirty: true } : {}),
+          meta: { requestedFrom: 'draft_session_options' },
+        })
+        boundAllocation = allocOut.allocation
+        createdAllocationForSession = true
+        input = { ...input, cwd: allocOut.allocation.worktreePath }
+        break
+      }
+    }
+
+    if (needsUserWriteLease && !input.cwd) throw new ProtocolError('E_VALIDATION', 'a write session needs a cwd', { reason: 'missing_cwd' })
     if (needsUserWriteLease) {
       try { await this.callDevice(input.deviceId, 'node.lease.acquire', { cwd: input.cwd as string, sessionId }) }
       catch (e) {
+        if (createdAllocationForSession && boundAllocation) {
+          await this.workspaces.release({ allocationId: boundAllocation.id, force: true, deleteBranch: true, confirmDestructive: true }).catch(() => undefined)
+        }
         if (e instanceof ProtocolError && e.code === 'E_WRITE_LEASE_TAKEN') {
           const h = LeaseTakenDetailsSchema.safeParse(e.details)
           throw new ProtocolError('E_WRITE_LEASE_TAKEN', 'the device refused the write lease: the directory already has a writer', h.success ? { holder: { sessionId: h.data.holder.sessionId, ...(h.data.holder.title ? { title: h.data.holder.title } : {}), ...(h.data.holder.leaseId ? { leaseId: h.data.holder.leaseId } : {}) } } : undefined)
@@ -2464,6 +2593,15 @@ export class Hub {
         projectOverride = { projectId: null, pin: 'detached' }
       }
       const saved = await this.store.upsertSession(input.deviceId, meta, needsUserWriteLease ? mirror : undefined, undefined, projectOverride)
+      if (boundAllocation) {
+        try {
+          await this.workspaces.bindSession(boundAllocation.id, saved.id)
+        } catch (bindErr) {
+          // Roll back half-opened session cleanly so refcount & locked_cwd invariants are never violated.
+          await this.store.archive(saved.id).catch(() => undefined)
+          throw bindErr
+        }
+      }
       sessionPersisted = true
       if (workerBot && workerBotRuntime) {
         await this.db.query(
@@ -2533,6 +2671,9 @@ export class Hub {
     } catch (e) {
       if (!sessionPersisted) {
         await this.toolEpochs.revokeSessionGatewayTokens(sessionId, 'open_failed').catch(() => undefined)
+        if (createdAllocationForSession && boundAllocation) {
+          await this.workspaces.release({ allocationId: boundAllocation.id, force: true, deleteBranch: true, confirmDestructive: true }).catch(() => undefined)
+        }
       }
       if (deviceSessionOpened && !sessionPersisted && this.isOnline(input.deviceId)) {
         await this.callDevice(input.deviceId, 'node.session.archive', { sessionId }).catch(() => undefined)
@@ -2840,6 +2981,19 @@ export class Hub {
     return this.openLanes.run(`configure:${sessionId}`, async () => {
       const s = await this.store.require(sessionId)
       if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived', { reason: 'session_archived' })
+      if (patch.cwd !== undefined) {
+        const activeBinding = await this.workspaces.getActiveSessionBinding(sessionId)
+        if (
+          activeBinding
+          && activeBinding.binding.lockedCwd
+          && (patch.cwd === null || normalizeProjectPath(patch.cwd) !== normalizeProjectPath(activeBinding.binding.effectiveCwd))
+        ) {
+          throw new ProtocolError('E_FORBIDDEN', 'session cwd is locked to an allocated git worktree', {
+            allocationId: activeBinding.binding.allocationId,
+            effectiveCwd: activeBinding.binding.effectiveCwd,
+          })
+        }
+      }
       const devicePatch = extractDeferredConfig(patch)
       const deviceFields = Object.keys(devicePatch).length > 0
       if (!deviceFields) {
@@ -5708,6 +5862,15 @@ export class Hub {
     return targetId
   }
 
+  /** Invoke a six-layer hardened typed Git Verb on a connected device via `WorkspaceAllocationService`. */
+  async callDeviceVerb<V extends GitVerbName>(
+    deviceId: string,
+    params: Extract<DeviceVerbParams, { verb: V }>,
+    opts: { pluginId?: string | undefined; projectId?: string | null | undefined; timeoutMs?: number | undefined } = {},
+  ): Promise<DeviceVerbResultOf<V>> {
+    return this.workspaces.callDeviceVerb(deviceId, params, opts)
+  }
+
   /** Read one file directly from a paired device (read-only; subject to existing device path permissions). */
   async readDeviceFile(deviceId: string, path: string, maxBytes?: number): Promise<ResultOf<'node.file.read'>> {
     const devId = await this.resolveDeviceForRead(deviceId)
@@ -8255,6 +8418,7 @@ export class Hub {
       this.clearPendingSessionConfig(sessionId)
       this.clearSessionInjectionState(sessionId)
       await this.toolEpochs.revokeSessionGatewayTokens(sessionId, 'session_archived').catch(() => undefined)
+      await this.workspaces.unbindSession(sessionId).catch(() => undefined)
       if (s.writes && !deviceOfflineFallback) await this.releaseOnDevice(s.device_id, sessionId, 'archived').catch(() => undefined)
       await this.store.archive(sessionId)
       if (s.project_id) {
@@ -8392,6 +8556,7 @@ export class Hub {
     this.hydratedBotSessionLinks.delete(sessionId)
     this.clearSessionInjectionState(sessionId)
     await this.toolEpochs.purgeSessionState(sessionId).catch(() => undefined)
+    await this.workspaces.unbindSession(sessionId).catch(() => undefined)
     for (const key of [...this.externalSyncNoticeAt.keys()]) {
       if (key.startsWith(`${sessionId}\u0000`)) this.externalSyncNoticeAt.delete(key)
     }

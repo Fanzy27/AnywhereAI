@@ -1,0 +1,69 @@
+.draft-plugin-opts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  margin-bottom: 10px;
+}
+
+.draft-plugin-opt-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--r-md, 10px);
+  border: 1px solid var(--border-subtle, rgba(128, 128, 128, 0.22));
+  background: var(--bg-elev, rgba(128, 128, 128, 0.05));
+}
+
+.draft-plugin-opt-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-1, inherit);
+}
+
+.draft-plugin-opt-plugin {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--ink-3, #888);
+  font-family: var(--font-mono, monospace);
+}
+
+.draft-plugin-opt-fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+}
+
+.draft-plugin-opt-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--ink-2, inherit);
+  cursor: pointer;
+}
+
+.draft-plugin-opt-input {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-2, inherit);
+}
+
+.draft-plugin-opt-input input,
+.draft-plugin-opt-input select {
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle, rgba(128, 128, 128, 0.28));
+  background: var(--bg-surface, transparent);
+  color: var(--ink-1, inherit);
+  font-size: 12px;
+  min-width: 120px;
+}

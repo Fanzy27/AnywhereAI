@@ -49,6 +49,7 @@ import { registerExtractRoutes } from '../extract/routes.ts'
 import { inboxBus } from '../kernel/event-bus.ts'
 import { buildPermissionsMatrix } from '../kernel/permissions.ts'
 import { registerPluginKernelRoutes } from '../kernel/plugins/routes.ts'
+import { registerWorkspaceRoutes } from '../kernel/workspace-routes.ts'
 import { cancelTicketSafe, decideAcceptance, previewCancelTicket, sweepStaleAcceptances } from '../proposals/service.ts'
 import { getCollabFlags, getCollabMetricsSummary } from '../chief/collab-flags.ts'
 import type { ExtractionWorker } from '../extract/worker.ts'
@@ -153,6 +154,8 @@ const OpenBody = z.object({
   model: z.string().max(200).optional(), effort: z.string().max(100).optional(),
   planMode: z.boolean().optional(), modeId: z.string().min(1).max(120).optional(),
   privacy: SessionPrivacySchema.optional(),
+  allocationId: Id.optional(),
+  pluginOptions: z.record(z.string().min(3).max(85), z.record(z.string().max(64), z.unknown())).optional(),
 }).refine((v) => Boolean(v.deviceId || v.projectId), {
   message: 'deviceId or projectId is required',
 }).refine((v) => Boolean(v.agentId || v.projectId), {
@@ -524,6 +527,12 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     onSessionEpochReloaded: async (sessionId) => {
       hub.clearSessionInjectionState(sessionId)
     },
+  })
+
+  registerWorkspaceRoutes(app, {
+    workspaces: hub.workspaces,
+    clientAuth,
+    audit: (p, action, targetKind, targetId, details) => hub.auth.audit(p, action, targetKind, targetId, details),
   })
 
   // ── CORS (personal edition: the desktop/mobile app's WebView origin differs from the hub URL; the API is

@@ -37,6 +37,7 @@ import {
 import { LIMITS } from './limits.ts'
 import { EventsAfterRequestSchema, EventsAfterResponseSchema } from './recovery.ts'
 import { BotExecutionStanceSchema, BotKindSchema } from './bot-registry.ts'
+import { DeviceVerbParamsSchema, DeviceVerbResultSchema } from './device-verbs.ts'
 
 // ── event ingestion ────────────────────────────────────────────────────────────────────────────────────────────────
 /** Every appended draft MUST carry `source` so replays after a reconnect are de-duplicated by (streamId, source.seq, source.index). */
@@ -577,6 +578,8 @@ export const METHODS = {
   'node.lease.acquire': m('hub_to_device', LeaseAcquireParamsSchema, LeaseAcquireResultSchema, 'device', true),
   'node.lease.release': m('hub_to_device', LeaseReleaseParamsSchema, LeaseReleaseResultSchema, 'device', true),
   'node.tool.call': m('hub_to_device', ToolCallParamsSchema, ToolCallResultSchema, 'device', true),
+  /** Strictly whitelisted, six-layer hardened typed device verbs (e.g. git.status, git.worktree.create). */
+  'node.device.verb': m('hub_to_device', DeviceVerbParamsSchema, DeviceVerbResultSchema, 'device', true),
   // ── local-device information sources (e.g. WeFlow local API / local files) ────────────────────────────────────
   'node.source.probe': m('hub_to_device', NodeSourceProbeParamsSchema, NodeSourceProbeResultSchema, 'device', false),
   'node.source.sync': m('hub_to_device', NodeSourceSyncParamsSchema, NodeSourceSyncResultSchema, 'device', false),

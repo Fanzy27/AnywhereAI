@@ -1,0 +1,224 @@
+/**
+ * Phase 2B (0.2.0) Frontend Verification Suite:
+ *  - `ui.draftSessionOptions` registration, `serverManifest.draftSessionOptions` hydration, context matching,
+ *    default merging / payload filtering, and clean disappearance when a plugin is disabled or uninstalled.
+ *  - `community.orca-git` v0.9.0 pure `sdui/1` `Worktree & PR` Inspector tab passes strict 16-primitive client
+ *    validation with zero custom Webview and zero `replacesCoreTab` override.
+ *  - `DraftSession`, `useLive`, `pages/chat`, and `Inspector` wire `pluginOptions` & `projectId` cleanly.
+ */
+import { describe, test, before, beforeEach } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { build } from 'esbuild'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const webRoot = resolve(here, '..')
+const repoRoot = resolve(webRoot, '..')
+
+type Bundle = {
+  getUiContributionsSnapshot: typeof import('../src/kernel/uiRegistry.ts').getUiContributionsSnapshot
+  registerDraftSessionOption: typeof import('../src/kernel/uiRegistry.ts').registerDraftSessionOption
+  unregisterDraftSessionOption: typeof import('../src/kernel/uiRegistry.ts').unregisterDraftSessionOption
+  matchesDraftSessionOptionContext: typeof import('../src/kernel/uiRegistry.ts').matchesDraftSessionOptionContext
+  resetUiContributionsForTest: typeof import('../src/kernel/uiRegistry.ts').resetUiContributionsForTest
+  setPluginsUiState: typeof import('../src/kernel/uiRegistry.ts').setPluginsUiState
+  mergeDraftSessionOptionDefaults: typeof import('../src/features/plugins/DraftSessionOptionsSlot.tsx').mergeDraftSessionOptionDefaults
+  buildActiveDraftPluginOptionsPayload: typeof import('../src/features/plugins/DraftSessionOptionsSlot.tsx').buildActiveDraftPluginOptionsPayload
+  validateSduiViewSpecClient: typeof import('../src/features/plugins/sdui/validate.ts').validateSduiViewSpecClient
+}
+
+let B!: Bundle
+
+async function loadBundle(): Promise<Bundle> {
+  const out = await build({
+    stdin: {
+      contents: `
+        export {
+          getUiContributionsSnapshot,
+          registerDraftSessionOption,
+          unregisterDraftSessionOption,
+          matchesDraftSessionOptionContext,
+          resetUiContributionsForTest,
+          setPluginsUiState,
+        } from './src/kernel/uiRegistry.ts'
+        export {
+          mergeDraftSessionOptionDefaults,
+          buildActiveDraftPluginOptionsPayload,
+        } from './src/features/plugins/DraftSessionOptionsSlot.tsx'
+        export { validateSduiViewSpecClient } from './src/features/plugins/sdui/validate.ts'
+      `,
+      resolveDir: webRoot,
+      loader: 'ts',
+    },
+    bundle: true,
+    format: 'esm',
+    write: false,
+    platform: 'node',
+    plugins: [
+      {
+        name: 'stub-react-and-css',
+        setup(buildApi) {
+          buildApi.onResolve({ filter: /\.css$/ }, () => ({ path: 'empty.css', namespace: 'stub-css' }))
+          buildApi.onLoad({ filter: /.*/, namespace: 'stub-css' }, () => ({ contents: '', loader: 'js' }))
+          buildApi.onResolve({ filter: /^lucide-react$/ }, () => ({ path: 'lucide-react', namespace: 'stub-lucide' }))
+          buildApi.onLoad({ filter: /.*/, namespace: 'stub-lucide' }, () => ({
+            contents: 'export const GitBranch = () => null; export const Puzzle = () => null;',
+            loader: 'js',
+          }))
+          buildApi.onResolve({ filter: /\/lib\/i18n(?:\.tsx?)?$/ }, () => ({ path: 'i18n', namespace: 'stub-i18n' }))
+          buildApi.onLoad({ filter: /.*/, namespace: 'stub-i18n' }, () => ({
+            contents: 'export const useLang = () => "en"; export const useT = () => (k) => k;',
+            loader: 'js',
+          }))
+          buildApi.onResolve({ filter: /^react(\/jsx-runtime)?$/ }, (args) => ({ path: args.path, namespace: 'stub-react' }))
+          buildApi.onLoad({ filter: /.*/, namespace: 'stub-react' }, () => ({
+            contents: [
+              'export const useSyncExternalStore = (_sub, getSnap) => getSnap();',
+              'export const useState = (v) => [typeof v === "function" ? v() : v, () => {}];',
+              'export const useEffect = () => {};',
+              'export const useCallback = (fn) => fn;',
+              'export const useRef = (v) => ({ current: v });',
+              'export const useMemo = (fn) => fn();',
+              'export const useContext = () => ({});',
+              'export const createContext = (v) => ({ Provider: () => null, _currentValue: v });',
+              'export const jsx = () => null; export const jsxs = () => null; export const Fragment = () => null;',
+              'export default {};',
+            ].join('\n'),
+            loader: 'js',
+          }))
+        },
+      },
+    ],
+    logLevel: 'silent',
+    define: { 'import.meta.env': '{}' },
+  })
+  return import('data:text/javascript;base64,' + Buffer.from(out.outputFiles[0]!.text).toString('base64')) as Promise<Bundle>
+}
+
+describe('Phase 2B Frontend ui.draftSessionOptions & community.orca-git v0.9 Pure SDUI', () => {
+  before(async () => {
+    B = await loadBundle()
+  })
+
+  beforeEach(() => {
+    B.resetUiContributionsForTest()
+  })
+
+  test('ui.draftSessionOptions hydrates from serverManifest, filters by context, and vanishes cleanly when disabled', () => {
+    const manifest = JSON.parse(readFileSync(resolve(repoRoot, 'plugins/community-orca-git/manifest.json'), 'utf8'))
+    const serverOpt = { pluginId: manifest.id, ...manifest.contributes.ui.draftSessionOptions[0] }
+
+    // 1) Enabled plugin surfaces option in uiRegistry snapshot
+    B.setPluginsUiState({
+      enabledPluginIds: ['anywhere.reports', 'anywhere.sources', 'community.orca-git'],
+      disabledPluginIds: [],
+      serverManifest: {
+        enabledPluginIds: ['anywhere.reports', 'anywhere.sources', 'community.orca-git'],
+        disabledPluginIds: [],
+        settingsSections: [],
+        inspectorTabs: [],
+        draftSessionOptions: [serverOpt],
+        homeWidgets: [],
+      },
+    })
+    const snapEnabled = B.getUiContributionsSnapshot()
+    assert.equal(snapEnabled.draftSessionOptions.length, 1)
+    assert.equal(snapEnabled.draftSessionOptions[0]!.pluginId, 'community.orca-git')
+    assert.equal(snapEnabled.draftSessionOptions[0]!.id, 'worktree-opts')
+
+    // Context matching (`workspaceContains: ['.git']`)
+    assert.equal(
+      B.matchesDraftSessionOptionContext(snapEnabled.draftSessionOptions[0]!, { hasProject: true, workspaceHints: ['.git'] }),
+      true,
+    )
+    assert.equal(
+      B.matchesDraftSessionOptionContext(snapEnabled.draftSessionOptions[0]!, { hasProject: true, workspaceHints: ['README.md'] }),
+      false,
+    )
+
+    // Defaults merging preserves explicit user false toggles and strips empty fields
+    const defaults = B.mergeDraftSessionOptionDefaults(snapEnabled.draftSessionOptions, {})
+    assert.equal(defaults['community.orca-git']?.['useWorktree'], false)
+    assert.equal(defaults['community.orca-git']?.['baseRef'], 'HEAD')
+    assert.equal(defaults['community.orca-git']?.['forkDirty'], false)
+
+    const userEnabled = B.mergeDraftSessionOptionDefaults(snapEnabled.draftSessionOptions, {
+      'community.orca-git': { useWorktree: true, baseRef: 'main', branchName: 'feat/x', forkDirty: true, staleKey: 'drop-me' },
+    })
+    assert.equal('staleKey' in (userEnabled['community.orca-git'] ?? {}), false, 'undeclared keys must be pruned')
+    const payload = B.buildActiveDraftPluginOptionsPayload(snapEnabled.draftSessionOptions, userEnabled, {
+      hasProject: true,
+      workspaceHints: ['.git'],
+    })
+    assert.deepEqual(payload, {
+      'community.orca-git': { useWorktree: true, baseRef: 'main', branchName: 'feat/x', forkDirty: true },
+    })
+    // Non-matching workspace context strips pluginOptions completely!
+    assert.equal(
+      B.buildActiveDraftPluginOptionsPayload(snapEnabled.draftSessionOptions, userEnabled, {
+        hasProject: true,
+        workspaceHints: ['README.md'],
+      }),
+      undefined,
+    )
+
+    // 2) Disabling `community.orca-git` immediately removes its draftSessionOptions and strips its payload!
+    B.setPluginsUiState({
+      enabledPluginIds: ['anywhere.reports', 'anywhere.sources'],
+      disabledPluginIds: ['community.orca-git'],
+      serverManifest: {
+        enabledPluginIds: ['anywhere.reports', 'anywhere.sources'],
+        disabledPluginIds: ['community.orca-git'],
+        settingsSections: [],
+        inspectorTabs: [],
+        draftSessionOptions: [serverOpt],
+        homeWidgets: [],
+      },
+    })
+    const snapDisabled = B.getUiContributionsSnapshot()
+    assert.equal(snapDisabled.draftSessionOptions.length, 0)
+    assert.equal(B.buildActiveDraftPluginOptionsPayload(snapDisabled.draftSessionOptions, userEnabled), undefined)
+  })
+
+  test('community.orca-git v0.9 Worktree & PR tab validates cleanly as closed 16-primitive sdui/1', () => {
+    const manifest = JSON.parse(readFileSync(resolve(repoRoot, 'plugins/community-orca-git/manifest.json'), 'utf8'))
+    assert.equal(manifest.id, 'community.orca-git')
+    assert.equal(manifest.version, '0.9.0')
+    assert.equal(manifest.runtime.web.tier, 'sdui')
+
+    const tab = manifest.contributes.ui.inspectorTabs.find((t: { id: string }) => t.id === 'worktree-pr')
+    assert.ok(tab, 'Worktree & PR tab must exist')
+    assert.equal(tab.replacesCoreTab, undefined, 'v0.9 must stay an independent tab (no replacesCoreTab)')
+
+    const validation = B.validateSduiViewSpecClient(tab.sdui)
+    assert.equal(validation.ok, true, `SDUI validation failed: ${validation.issues.join('; ')}`)
+    assert.ok(validation.nodeCount > 5 && validation.nodeCount <= 250)
+  })
+
+  test('DraftSession, Chat page, clientStream, useLive, and Inspector wire pluginOptions, state reset, allocation progress & projectId cleanly', () => {
+    const draftSrc = readFileSync(resolve(webRoot, 'src/features/chat/DraftSession.tsx'), 'utf8')
+    const chatSrc = readFileSync(resolve(webRoot, 'src/pages/chat/index.tsx'), 'utf8')
+    const streamSrc = readFileSync(resolve(webRoot, 'src/lib/api/clientStream.ts'), 'utf8')
+    const liveSrc = readFileSync(resolve(webRoot, 'src/features/live/useLive.ts'), 'utf8')
+    const inspSrc = readFileSync(resolve(webRoot, 'src/features/inspector/Inspector.tsx'), 'utf8')
+    const enLive = readFileSync(resolve(webRoot, 'src/i18n/en/live.ts'), 'utf8')
+    const zhLive = readFileSync(resolve(webRoot, 'src/i18n/zh/live.ts'), 'utf8')
+
+    assert.match(draftSrc, /DraftSessionOptionsSlot/)
+    assert.match(draftSrc, /pluginOptionsScopeKey/)
+    assert.match(draftSrc, /setPluginOptions\(\{\}\)/)
+    assert.match(chatSrc, /start\.pluginOptions/)
+    assert.match(chatSrc, /subscribeWorkspaceAllocations/)
+    assert.match(chatSrc, /\$\{hubKeyId\}:\$\{draftAgent\.id\}/)
+    assert.match(streamSrc, /'workspace_allocation_progress'/)
+    assert.match(streamSrc, /subscribeWorkspaceAllocations/)
+    assert.match(liveSrc, /pluginOptions\?:/)
+    assert.match(inspSrc, /projectId: ctx\.projectId/)
+    for (const key of ['E_GIT_UNSAFE_CONFIG', 'E_GIT_TOO_OLD', 'E_WORKTREE_BUSY', 'E_DEVICE_OFFLINE', 'E_PLUGIN_HOST_OFFLINE', 'live.workspace.preparing']) {
+      assert.ok(enLive.includes(key), `en/live.ts missing ${key}`)
+      assert.ok(zhLive.includes(key), `zh/live.ts missing ${key}`)
+    }
+  })
+})

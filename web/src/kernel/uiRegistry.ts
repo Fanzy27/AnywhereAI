@@ -8,17 +8,25 @@
  *  - Graceful demo-mode fallback (all official built-ins enabled until Core reports otherwise)
  */
 import { useSyncExternalStore, type ComponentType } from 'react'
-import { fetchPlugins, type LocalizedText, type PluginUiManifestSnapshot } from '../lib/api/plugins'
+import {
+  fetchPlugins,
+  type LocalizedText,
+  type PluginDraftSessionOptionView,
+  type PluginUiManifestSnapshot,
+} from '../lib/api/plugins'
 import { getHub } from '../lib/api/hub'
 
 export interface InspectorPluginTabContext {
   sessionId?: string
   deviceId?: string
+  projectId?: string
   agentId?: string
   cwd?: string
   surface: 'chat' | 'inbox'
   hasProject: boolean
 }
+
+export type RegisteredDraftSessionOption = PluginDraftSessionOptionView
 
 export interface RegisteredInspectorTab {
   /** Unique qualified id, e.g. `community.orca-git:worktree-diff` or `demo:notes`. */
@@ -56,6 +64,7 @@ export interface UiContributionSnapshot {
   enabledPluginIds: ReadonlySet<string>
   disabledPluginIds: ReadonlySet<string>
   inspectorTabs: readonly RegisteredInspectorTab[]
+  draftSessionOptions: readonly RegisteredDraftSessionOption[]
   settingsSections: readonly RegisteredSettingsSection[]
   autonomySubCards: readonly RegisteredAutonomySubCard[]
   serverManifest: PluginUiManifestSnapshot | null
@@ -64,6 +73,7 @@ export interface UiContributionSnapshot {
 const DEFAULT_ENABLED_BUILTINS = ['anywhere.reports', 'anywhere.sources'] as const
 
 const inspectorTabMap = new Map<string, RegisteredInspectorTab>()
+const draftSessionOptionMap = new Map<string, RegisteredDraftSessionOption>()
 const settingsSectionMap = new Map<string, RegisteredSettingsSection>()
 const autonomySubCardMap = new Map<string, RegisteredAutonomySubCard>()
 let enabledSet = new Set<string>(DEFAULT_ENABLED_BUILTINS)
@@ -92,12 +102,28 @@ export function getUiContributionsSnapshot(): UiContributionSnapshot {
   const autonomySubCards = [...autonomySubCardMap.values()]
     .filter((c) => c.pluginId === 'kernel' || isPluginEnabled(c.pluginId))
     .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
+  const mergedDraftOptions = new Map<string, RegisteredDraftSessionOption>()
+  for (const opt of draftSessionOptionMap.values()) {
+    if (opt.pluginId === 'kernel' || isPluginEnabled(opt.pluginId)) {
+      mergedDraftOptions.set(`${opt.pluginId}:${opt.id}`, opt)
+    }
+  }
+  for (const opt of serverManifest?.draftSessionOptions ?? []) {
+    if (isPluginEnabled(opt.pluginId)) {
+      const key = `${opt.pluginId}:${opt.id}`
+      if (!mergedDraftOptions.has(key)) mergedDraftOptions.set(key, opt)
+    }
+  }
+  const draftSessionOptions = [...mergedDraftOptions.values()].sort((a, b) =>
+    `${a.pluginId}:${a.id}`.localeCompare(`${b.pluginId}:${b.id}`),
+  )
   cachedSnapshot = {
     loadedFromHub,
     hubUrl: loadedHubUrl,
     enabledPluginIds: new Set(enabledSet),
     disabledPluginIds: new Set(disabledSet),
     inspectorTabs: tabs,
+    draftSessionOptions,
     settingsSections: sections,
     autonomySubCards,
     serverManifest,
@@ -134,6 +160,7 @@ export function setPluginsUiState(input: {
 
 export function resetUiContributionsForTest(): void {
   inspectorTabMap.clear()
+  draftSessionOptionMap.clear()
   settingsSectionMap.clear()
   autonomySubCardMap.clear()
   refreshSeq++
@@ -181,6 +208,38 @@ export function registerAutonomySubCard(card: RegisteredAutonomySubCard): () => 
       emit()
     }
   }
+}
+
+export function registerDraftSessionOption(option: RegisteredDraftSessionOption): () => void {
+  const key = `${option.pluginId}:${option.id}`
+  draftSessionOptionMap.set(key, option)
+  emit()
+  return () => {
+    if (draftSessionOptionMap.get(key) === option) {
+      draftSessionOptionMap.delete(key)
+      emit()
+    }
+  }
+}
+
+export function unregisterDraftSessionOption(pluginId: string, optionId: string): void {
+  if (draftSessionOptionMap.delete(`${pluginId}:${optionId}`)) emit()
+}
+
+/** Match a plugin DraftSession option contribution against current workspace/project context. */
+export function matchesDraftSessionOptionContext(
+  option: RegisteredDraftSessionOption,
+  ctx: { hasProject: boolean; cwd?: string | undefined; workspaceHints?: readonly string[] | undefined },
+): boolean {
+  if (!option.when) return true
+  if (option.when.hasProject === true && !ctx.hasProject) return false
+  if (option.when.hasProject === false && ctx.hasProject) return false
+  if (option.when.workspaceContains && option.when.workspaceContains.length > 0 && ctx.workspaceHints && ctx.workspaceHints.length > 0) {
+    const hints = new Set(ctx.workspaceHints)
+    const hit = option.when.workspaceContains.some((pat) => hints.has(pat))
+    if (!hit) return false
+  }
+  return true
 }
 
 /** Match a plugin Inspector tab against current surface & project context. */

@@ -6,7 +6,7 @@
  * `isEnabled()` / `isOfficialToolDisabled()` / `routeGate()` checks.
  */
 import type { FastifyReply, FastifyRequest } from 'fastify'
-import { ProtocolError, type SduiViewSpec } from '@anywhereai/protocol'
+import { ProtocolError, type SduiDraftSessionOption, type SduiViewSpec } from '@anywhereai/protocol'
 import type { Db, Tx } from '../../db/pool.ts'
 import type { Log } from '../../util/logger.ts'
 import type { KernelOutboxService } from '../outbox.ts'
@@ -598,6 +598,12 @@ export class PluginManager {
     if (mode === 'purge') {
       this.snapshots.evictPluginCache(pluginId)
       this.storage?.cleanupPluginFiles(pluginId)
+      if (!this.builtins.has(pluginId)) {
+        const prefix = `${pluginId}:`
+        for (const k of [...this.toolHandlers.keys()]) {
+          if (k.startsWith(prefix)) this.toolHandlers.delete(k)
+        }
+      }
     }
     if (updatedRow) {
       this.records.set(pluginId, rowToRecord(updatedRow, this.builtins.has(pluginId)))
@@ -726,6 +732,7 @@ export class PluginManager {
     navItems: Array<{ pluginId: string; id: string; label: { zh: string; en: string } | string; icon: string; route: string; officialRouteAlias?: string; placement: string; order: number; sdui?: SduiViewSpec }>
     settingsSections: Array<{ pluginId: string; id: string; group: string; title: { zh: string; en: string } | string; icon: string; mode: string; sdui?: SduiViewSpec }>
     inspectorTabs: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; icon: string; order: number; when?: Record<string, unknown>; keepMounted?: boolean; sdui?: SduiViewSpec }>
+    draftSessionOptions: Array<SduiDraftSessionOption & { pluginId: string }>
     homeWidgets: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; defaultSize: string; sdui?: SduiViewSpec }>
   } {
     const enabledPluginIds: string[] = []
@@ -733,6 +740,7 @@ export class PluginManager {
     const navItems: Array<{ pluginId: string; id: string; label: { zh: string; en: string } | string; icon: string; route: string; officialRouteAlias?: string; placement: string; order: number; sdui?: SduiViewSpec }> = []
     const settingsSections: Array<{ pluginId: string; id: string; group: string; title: { zh: string; en: string } | string; icon: string; mode: string; sdui?: SduiViewSpec }> = []
     const inspectorTabs: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; icon: string; order: number; when?: Record<string, unknown>; keepMounted?: boolean; sdui?: SduiViewSpec }> = []
+    const draftSessionOptions: Array<SduiDraftSessionOption & { pluginId: string }> = []
     const homeWidgets: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; defaultSize: string; sdui?: SduiViewSpec }> = []
 
     for (const rec of this.listPlugins({ includeUninstalled: true })) {
@@ -756,6 +764,9 @@ export class PluginManager {
             ...(tab.sdui ? { sdui: tab.sdui } : {}),
           })
         }
+        for (const opt of rec.manifest.contributes?.ui?.draftSessionOptions ?? []) {
+          draftSessionOptions.push({ pluginId: rec.pluginId, ...opt })
+        }
         for (const w of rec.manifest.contributes?.ui?.homeWidgets ?? []) {
           homeWidgets.push({
             pluginId: rec.pluginId,
@@ -771,6 +782,6 @@ export class PluginManager {
     }
     navItems.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
     inspectorTabs.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
-    return { enabledPluginIds, disabledPluginIds, navItems, settingsSections, inspectorTabs, homeWidgets }
+    return { enabledPluginIds, disabledPluginIds, navItems, settingsSections, inspectorTabs, draftSessionOptions, homeWidgets }
   }
 }

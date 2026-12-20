@@ -191,6 +191,34 @@ function isInsideSealedVault(candidate: string, vaultRoots: string[]): boolean {
 }
 
 /**
+ * Resolve the platform-managed isolated git worktrees root (`<AA_HOME>/worktrees`).
+ * Only paths strictly nested INSIDE this root (with no symlink escaping outside) are exempted from
+ * the `.anywhereai` / runtime-state block so allocated worktrees can be used as session `cwd`s
+ * while all other runtime state (`tokens`, `state.json`, `hubs/`, etc.) stays strictly forbidden.
+ */
+export function resolveWorktreesRoot(homeDir: string, locations?: ResolvedLocations): string {
+  if (locations) {
+    const aaHome = normKey(locations.home.path) === normKey(homeDir)
+      ? locations.shellData.path
+      : locations.home.path
+    return join(aaHome, 'worktrees')
+  }
+  return join(homeDir, '.anywhereai', 'worktrees')
+}
+
+export function isStrictIsolatedWorktreePath(
+  lexical: string,
+  canonical: string,
+  homeDir: string,
+  locations?: ResolvedLocations,
+): boolean {
+  const roots = expandVariants([resolveWorktreesRoot(homeDir, locations)])
+  const lexIn = roots.some((r) => isPathWithin(lexical, r) && normKey(lexical) !== normKey(r))
+  const canIn = roots.some((r) => isPathWithin(canonical, r) && normKey(canonical) !== normKey(r))
+  return lexIn && canIn
+}
+
+/**
  * Validate a device path against lexical rules, symlink escape, sensitive credential/host directories,
  * runtime state dirs, and (for writes) the Vault replica boundary & shell rc files.
  *
@@ -220,6 +248,7 @@ export function assertDevicePathAllowed(
 
   const canonical = canonicalizePath(lexical)
   const candidates = lexical === canonical ? [canonical] : [lexical, canonical]
+  const inIsolatedWorktree = isStrictIsolatedWorktreePath(lexical, canonical, opts.homeDir, opts.locations)
 
   // 1. /proc process memory/environ guards (Linux)
   for (const c of candidates) {
@@ -243,6 +272,7 @@ export function assertDevicePathAllowed(
   const homeRoots = expandVariants([opts.homeDir, homedir()])
   for (const h of homeRoots) {
     for (const rel of SENSITIVE_HOME_REL_PATHS) {
+      if (rel === '.anywhereai' && inIsolatedWorktree) continue
       const deniedRoot = join(h, rel)
       for (const c of candidates) {
         if (isPathWithin(c, deniedRoot)) {
@@ -271,10 +301,12 @@ export function assertDevicePathAllowed(
       return !wsVariants.some((w) => dv.some((dr) => isPathWithin(w, dr)))
     })
     const runtimeDenied = expandVariants(runtimeDirs)
-    for (const c of candidates) {
-      for (const root of runtimeDenied) {
-        if (isPathWithin(c, root)) {
-          throw forbidden('access to AnywhereAI runtime state is forbidden', { field, path: lexical, reason: 'runtime_state_path' })
+    if (!inIsolatedWorktree) {
+      for (const c of candidates) {
+        for (const root of runtimeDenied) {
+          if (isPathWithin(c, root)) {
+            throw forbidden('access to AnywhereAI runtime state is forbidden', { field, path: lexical, reason: 'runtime_state_path' })
+          }
         }
       }
     }

@@ -123,6 +123,19 @@ export type BotStreamEvent =
       at?: number
     }
 
+export type WorkspaceAllocationProgressEvent = {
+  type: 'workspace_allocation_progress'
+  allocationId: string
+  sessionId?: string
+  projectId?: string | null
+  deviceId: string
+  status: 'preparing' | 'ready' | 'failed' | 'releasing' | 'released'
+  worktreePath?: string
+  branchName?: string
+  errorCode?: string
+  at?: number
+}
+
 type FrameListener = (frame: ClientFrame) => void
 type StateListener = (state: ClientStreamState, info: ClientStreamInfo) => void
 type PresenceListener = (frame: DevicePresenceFrame) => void
@@ -130,6 +143,7 @@ type McpChangedListener = (ev: McpChangedEvent) => void
 type ProjectListener = (ev: ProjectStreamEvent) => void
 type AgentPreferencesListener = (ev: AgentPreferencesUpdatedEvent) => void
 type BotStreamListener = (ev: BotStreamEvent) => void
+type WorkspaceAllocationProgressListener = (ev: WorkspaceAllocationProgressEvent) => void
 export type ResetListener = (seq?: number) => void
 
 const FRAME_TYPES = [
@@ -150,6 +164,7 @@ const FRAME_TYPES = [
   'agent_preferences_updated',
   'bot_registry_updated',
   'bot_circuit_breaker',
+  'workspace_allocation_progress',
   'closing',
 ] as const
 const CONNECT_TIMEOUT_MS = 12_000
@@ -238,6 +253,7 @@ export class ClientEventStream {
   private readonly projectListeners = new Set<ProjectListener>()
   private readonly agentPrefListeners = new Set<AgentPreferencesListener>()
   private readonly botListeners = new Set<BotStreamListener>()
+  private readonly workspaceAllocationListeners = new Set<WorkspaceAllocationProgressListener>()
   private readonly resetListeners = new Set<ResetListener>()
   private readonly waiters: (() => void)[] = []
   private readonly openSse: typeof openFetchSse
@@ -612,6 +628,11 @@ export class ClientEventStream {
   subscribeAgentPreferences(fn: AgentPreferencesListener): () => void { this.agentPrefListeners.add(fn); return () => { this.agentPrefListeners.delete(fn) } }
   /** The hub says a Bot's executor registry entry or runtime circuit breaker state changed. */
   subscribeBots(fn: BotStreamListener): () => void { this.botListeners.add(fn); return () => { this.botListeners.delete(fn) } }
+  /** The hub pushed a Worktree Allocation Saga state transition (`preparing` -> `ready` | `failed` -> `releasing` -> `released`). */
+  subscribeWorkspaceAllocations(fn: WorkspaceAllocationProgressListener): () => void {
+    this.workspaceAllocationListeners.add(fn)
+    return () => { this.workspaceAllocationListeners.delete(fn) }
+  }
   /** Hub-wide `reset` (no `sessionId`) or `snapshot_required` arrived; listeners should realign caches via snapshots. */
   subscribeReset(fn: ResetListener): () => void { this.resetListeners.add(fn); return () => { this.resetListeners.delete(fn) } }
   onState(fn: StateListener): () => void { this.states.add(fn); return () => { this.states.delete(fn) } }
@@ -905,6 +926,22 @@ export class ClientEventStream {
         ...(typeof msg.at === 'number' ? { at: msg.at } : {}),
       }
       for (const fn of this.botListeners) { try { fn(ev) } catch { /* isolate bad listener */ } }
+      return
+    }
+    if (msg.type === 'workspace_allocation_progress') {
+      const ev: WorkspaceAllocationProgressEvent = {
+        type: 'workspace_allocation_progress',
+        allocationId: msg.allocationId,
+        ...(typeof msg.sessionId === 'string' ? { sessionId: msg.sessionId } : {}),
+        ...(msg.projectId !== undefined ? { projectId: msg.projectId } : {}),
+        deviceId: msg.deviceId,
+        status: msg.status,
+        ...(typeof msg.worktreePath === 'string' ? { worktreePath: msg.worktreePath } : {}),
+        ...(typeof msg.branchName === 'string' ? { branchName: msg.branchName } : {}),
+        ...(typeof msg.errorCode === 'string' ? { errorCode: msg.errorCode } : {}),
+        ...(typeof msg.at === 'number' ? { at: msg.at } : {}),
+      }
+      for (const fn of this.workspaceAllocationListeners) { try { fn(ev) } catch { /* isolate bad listener */ } }
       return
     }
     if (msg.type === 'subscribed') return

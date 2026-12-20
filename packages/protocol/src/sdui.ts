@@ -452,3 +452,33 @@ export function validateSduiViewSpec(input: unknown): SduiValidationResult<SduiV
   }
   return { ok: true, value: parsed.data, nodeCount: stats.count, maxDepth: stats.maxDepth, issues: [] }
 }
+
+/** Schema for plugin `contributes.ui.draftSessionOptions` entries (`0.2.0` Phase 2B). */
+export const SduiDraftSessionOptionSchema = z.object({
+  id: z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]{0,63}$/i),
+  label: SduiLocalizedTextSchema,
+  icon: SafeString(64).optional(),
+  when: z.object({
+    workspaceContains: z.array(SafeString(120)).max(20).optional(),
+    hasProject: z.boolean().optional(),
+  }).strict().optional(),
+  fields: z.record(
+    z.string().min(1).max(64).refine((k) => !FORBIDDEN_PROP_KEYS.has(k), 'forbidden field key'),
+    SduiFormFieldSchema,
+  ).refine((rec) => Object.keys(rec).length >= 1 && Object.keys(rec).length <= 16, {
+    message: 'draftSessionOptions.fields must declare between 1 and 16 fields',
+  }),
+}).strict()
+
+export type SduiDraftSessionOption = z.infer<typeof SduiDraftSessionOptionSchema>
+
+export function validateDraftSessionOption(input: unknown): { ok: true; value: SduiDraftSessionOption; issues: [] } | { ok: false; issues: string[] } {
+  const parsed = SduiDraftSessionOptionSchema.safeParse(input)
+  if (!parsed.success) {
+    return {
+      ok: false,
+      issues: parsed.error.issues.map((i) => `${i.path.join('.') || '<root>'}: ${i.message}`),
+    }
+  }
+  return { ok: true, value: parsed.data, issues: [] }
+}

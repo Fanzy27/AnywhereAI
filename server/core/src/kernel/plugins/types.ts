@@ -4,7 +4,7 @@
  * Strictly domain-agnostic: never imports any plugin business module.
  * Enforces Spike S1 wire-name length limit: `('mcp__aa__' + slug + '_' + name).length <= 64`.
  */
-import { ProtocolError, validateSduiViewSpec, type SduiViewSpec } from '@anywhereai/protocol'
+import { ProtocolError, validateDraftSessionOption, validateSduiViewSpec, type SduiDraftSessionOption, type SduiViewSpec } from '@anywhereai/protocol'
 import type { SqlRunner, Tx } from '../../db/pool.ts'
 import { satisfiesHostEngine } from './semver.ts'
 
@@ -75,6 +75,18 @@ export interface InjectionTargetRecommendation {
   allowedPrivacy?: Array<'normal' | 'private'>
 }
 
+export interface SafeScopedSinkPolicy {
+  /** Kernel-enforced target boundary for `act` tools running under `external_untrusted` taint. */
+  boundary: 'bound_worktree' | 'bound_pr' | 'session_scope' | 'project_scope'
+  pathArgKeys?: string[]
+  branchArgKeys?: string[]
+  repoArgKeys?: string[]
+  prNumberArgKeys?: string[]
+  verdictArgKey?: string
+  allowedVerdicts?: string[]
+  forbidTrueArgKeys?: string[]
+}
+
 export interface PluginToolContribution {
   name: string
   /** Official Tier 0 plugins retain original tool names on the existing `anywhere` MCP endpoint. */
@@ -83,6 +95,7 @@ export interface PluginToolContribution {
   inputSchema: Record<string, unknown>
   tier: 'none' | 'read' | 'act'
   taintPolicy?: 'strict_confirm' | 'safe_scoped_sink'
+  taintScope?: SafeScopedSinkPolicy
   stewardControlPlane?: boolean
   idempotent?: boolean
   maxResultBytes?: number
@@ -177,6 +190,7 @@ export interface PluginUiContributions {
     sdui?: SduiViewSpec
   }>
   inspectorTabs?: PluginUiInspectorTabContribution[]
+  draftSessionOptions?: SduiDraftSessionOption[]
   settingsSections?: Array<PluginUiSettingsSectionContribution & { sdui?: SduiViewSpec }>
   homeWidgets?: Array<{
     id: string
@@ -296,12 +310,25 @@ export interface WidgetSummaryProvider {
   fetchCards: (opts: { limit: number; includePrivate: boolean }) => Promise<WidgetSummaryCard[]>
 }
 
+export interface VerifiedSessionBoundScope {
+  readonly sessionId?: string | undefined
+  readonly projectId?: string | null | undefined
+  readonly deviceId?: string | null | undefined
+  readonly worktreePath?: string | undefined
+  readonly repoRoot?: string | undefined
+  readonly branchName?: string | undefined
+  readonly repo?: string | undefined
+  readonly prNumber?: number | undefined
+}
+
 /** Kernel-stamped verified context for capability and plugin tool invocations. */
 export interface VerifiedCapabilityCallContext {
   readonly callerActor: `plugin:${string}` | `bot:${string}` | 'kernel'
   readonly humanDecisionId?: string
   readonly sessionId?: string
   readonly sessionPrivacy?: 'normal' | 'private' | 'sensitive'
+  readonly taintLevel?: TaintLevel
+  readonly boundScope?: VerifiedSessionBoundScope
 }
 
 export type PluginToolHandler = (
@@ -530,6 +557,15 @@ export function validatePluginManifest(
         toolName: tool.name,
       })
     }
+    if (tool.taintScope !== undefined) {
+      const validBoundaries = new Set(['bound_worktree', 'bound_pr', 'session_scope', 'project_scope'])
+      if (!tool.taintScope || typeof tool.taintScope !== 'object' || !validBoundaries.has(tool.taintScope.boundary)) {
+        throw new ProtocolError('E_VALIDATION', `invalid taintScope boundary on tool "${tool.name}" in plugin "${manifest.id}"`, {
+          pluginId: manifest.id,
+          toolName: tool.name,
+        })
+      }
+    }
   }
   for (const prompt of manifest.contributes.prompts ?? []) {
     if (!prompt || typeof prompt !== 'object') {
@@ -560,5 +596,14 @@ export function validatePluginManifest(
     for (const tab of ui.inspectorTabs ?? []) checkSdui(`inspectorTabs:${tab.id}`, tab.sdui)
     for (const sec of ui.settingsSections ?? []) checkSdui(`settingsSections:${sec.id}`, sec.sdui)
     for (const w of ui.homeWidgets ?? []) checkSdui(`homeWidgets:${w.id}`, w.sdui)
+    for (const opt of ui.draftSessionOptions ?? []) {
+      const res = validateDraftSessionOption(opt)
+      if (!res.ok) {
+        throw new ProtocolError('E_VALIDATION', `invalid draftSessionOptions entry in plugin "${manifest.id}": ${res.issues.join('; ')}`, {
+          pluginId: manifest.id,
+          issues: res.issues,
+        })
+      }
+    }
   }
 }

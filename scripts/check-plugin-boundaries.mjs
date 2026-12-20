@@ -289,6 +289,17 @@ if (existsSync(MIG_DIR)) {
       }
     }
   }
+  const f103 = join(MIG_DIR, '0103_git_worktree_saga_phase2b.sql')
+  if (!existsSync(f103)) {
+    fail('migration-guard', f103, 'Missing 0.2.0 Phase 2B Git worktree saga migration 0103_git_worktree_saga_phase2b.sql')
+  } else {
+    const sql103 = readFileSync(f103, 'utf8')
+    for (const tbl of ['workspace_allocations', 'session_workspace_bindings']) {
+      if (!new RegExp(`CREATE\\s+TABLE\\s+IF\\s+NOT\\s+EXISTS\\s+${tbl}\\b`, 'i').test(sql103)) {
+        fail('migration-guard', f103, `0103_git_worktree_saga_phase2b.sql missing idempotent table ${tbl}`)
+      }
+    }
+  }
 }
 
 // =========================================================================

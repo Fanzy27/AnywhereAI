@@ -1,7 +1,7 @@
 /**
  * Static Plugin Manifest, Tool Wire-Name (Spike S1 64-char limit), & SDUI/v1 Validators (`@anywhereai/plugin-sdk`).
  */
-import { ProtocolError, validateSduiViewSpec } from '@anywhereai/protocol'
+import { ProtocolError, validateDraftSessionOption, validateSduiViewSpec } from '@anywhereai/protocol'
 import type { PluginManifest, PluginTrustTier } from './types.ts'
 
 export const AA_GATEWAY_WIRE_PREFIX = 'mcp__aa__'
@@ -60,6 +60,12 @@ export function validatePluginManifest(
     if (trustTier !== 'official' && tool.recommendedTargets?.botTemplates?.includes('*')) {
       throw new ProtocolError('E_VALIDATION', `third-party plugin "${manifest.id}" may not use wildcard "*" in botTemplates`)
     }
+    if (tool.taintScope !== undefined) {
+      const validBoundaries = new Set(['bound_worktree', 'bound_pr', 'session_scope', 'project_scope'])
+      if (!tool.taintScope || typeof tool.taintScope !== 'object' || !validBoundaries.has(tool.taintScope.boundary)) {
+        throw new ProtocolError('E_VALIDATION', `invalid taintScope boundary on tool "${tool.name}"`)
+      }
+    }
   }
   for (const prompt of manifest.contributes?.prompts ?? []) {
     if (trustTier !== 'official' && prompt.recommendedTargets?.botTemplates?.includes('*')) {
@@ -79,6 +85,12 @@ export function validatePluginManifest(
     for (const tab of ui.inspectorTabs ?? []) check(`inspectorTabs:${tab.id}`, tab.sdui)
     for (const s of ui.settingsSections ?? []) check(`settingsSections:${s.id}`, s.sdui)
     for (const w of ui.homeWidgets ?? []) check(`homeWidgets:${w.id}`, w.sdui)
+    for (const opt of ui.draftSessionOptions ?? []) {
+      const res = validateDraftSessionOption(opt)
+      if (!res.ok) {
+        throw new ProtocolError('E_VALIDATION', `invalid draftSessionOptions entry "${String(opt?.id ?? '')}": ${res.issues.join('; ')}`)
+      }
+    }
   }
   return { ok: true, wireToolNames }
 }

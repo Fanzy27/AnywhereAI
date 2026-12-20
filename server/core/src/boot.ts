@@ -51,6 +51,7 @@ import type { KernelOutboxService } from './kernel/outbox.ts'
 import type { BotHandoffService } from './kernel/bot-handoffs.ts'
 import type { BotKvMemoryService } from './kernel/bot-kv-memory.ts'
 import type { ProjectBotBindingService } from './kernel/project-bot-bindings.ts'
+import type { WorkspaceAllocationService } from './kernel/workspace-allocations.ts'
 import {
   loadDevPluginsFromDirs,
   type PluginManager,
@@ -64,7 +65,7 @@ import { createAnywhereReportsPlugin } from './plugins/anywhere-reports/index.ts
 import { createAnywhereSourcesPlugin } from './plugins/anywhere-sources/index.ts'
 import { upgradeBotsForPluginManifest } from './bots/template-upgrades.ts'
 
-export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; workLinks: WorkLinkService; outbox: KernelOutboxService; botHandoffs: BotHandoffService; botKvMemory: BotKvMemoryService; projectBotBindings: ProjectBotBindingService; plugins: PluginManager; pluginStorage: PluginStorageService; sidecars: SidecarHostManager; toolEpochs: ToolEpochService; pluginGateway: PluginMcpGateway; chief: ChiefService; watchers: WatchersService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; botOrg: BotOrgService; botRegistry: BotRegistryService; botInjection: BotInjectionService; externalBots: ExternalBotService; builtinBotRules: BuiltinBotRulesService; speech: HubSpeechService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; memoryDistiller?: NightlyMemoryDistiller; docEmbedder?: DocEmbedder; stop(): Promise<void> }
+export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; workLinks: WorkLinkService; outbox: KernelOutboxService; botHandoffs: BotHandoffService; botKvMemory: BotKvMemoryService; projectBotBindings: ProjectBotBindingService; workspaces: WorkspaceAllocationService; plugins: PluginManager; pluginStorage: PluginStorageService; sidecars: SidecarHostManager; toolEpochs: ToolEpochService; pluginGateway: PluginMcpGateway; chief: ChiefService; watchers: WatchersService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; botOrg: BotOrgService; botRegistry: BotRegistryService; botInjection: BotInjectionService; externalBots: ExternalBotService; builtinBotRules: BuiltinBotRulesService; speech: HubSpeechService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; memoryDistiller?: NightlyMemoryDistiller; docEmbedder?: DocEmbedder; stop(): Promise<void> }
 
 /** Print the one-time setup token. Goes to the server log exactly once; nothing else ever logs it. */
 export function printSetupToken(log: Log, raw: string): void {
@@ -355,7 +356,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
     }
   }
   return {
-    db, auth, store, hub, workLinks: hub.workLinks, outbox: hub.outbox, botHandoffs: hub.botHandoffs, botKvMemory: hub.botKvMemory, projectBotBindings: hub.projectBotBindings, plugins: hub.plugins, pluginStorage: hub.pluginStorage, sidecars: hub.sidecars, toolEpochs: hub.toolEpochs, pluginGateway: hub.pluginGateway, chief, watchers, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, botOrg, botRegistry, botInjection, externalBots, builtinBotRules, speech, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, memoryDistiller, docEmbedder,
+    db, auth, store, hub, workLinks: hub.workLinks, outbox: hub.outbox, botHandoffs: hub.botHandoffs, botKvMemory: hub.botKvMemory, projectBotBindings: hub.projectBotBindings, workspaces: hub.workspaces, plugins: hub.plugins, pluginStorage: hub.pluginStorage, sidecars: hub.sidecars, toolEpochs: hub.toolEpochs, pluginGateway: hub.pluginGateway, chief, watchers, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, botOrg, botRegistry, botInjection, externalBots, builtinBotRules, speech, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, memoryDistiller, docEmbedder,
     async stop() {
       if (stopped) return
       stopped = true

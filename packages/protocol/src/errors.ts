@@ -96,6 +96,9 @@ export const ERROR_REGISTRY = {
   E_PLUGIN_DISABLED: spec(404, false, 'own', 'The requested plugin or plugin-backed feature is disabled or uninstalled.'),
   E_PLUGIN_HOST_OFFLINE: spec(503, true, 'own', 'The plugin sidecar host is currently offline.'),
   E_DEVICE_UPGRADE_REQUIRED: spec(409, false, 'own', 'Target device node must be upgraded to support required protocol features.'),
+  E_GIT_UNSAFE_CONFIG: spec(403, false, 'own', 'Target repository .git/config or worktree config contains dangerous hooks, filters, drivers, credentials, or includes.'),
+  E_GIT_TOO_OLD: spec(422, false, 'own', 'Device git binary is unavailable or older than the minimum required version (>= 2.45.1).'),
+  E_WORKTREE_BUSY: spec(409, false, 'own', 'Git worktree or branch is currently locked, dirty, or bound to an active session.'),
 } as const satisfies Record<string, ErrorSpec>
 
 export type ErrorCode = keyof typeof ERROR_REGISTRY

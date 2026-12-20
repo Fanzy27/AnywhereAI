@@ -9,8 +9,17 @@
  *   with a verified `humanDecisionId`. Plugin-scoped clients ALWAYS receive `callerActor: 'plugin:<id>'`
  *   with `humanDecisionId: undefined`.
  */
+import { posix as posixPath } from 'node:path'
 import { ProtocolError } from '@anywhereai/protocol'
-import type { CapabilityDeclaration, CapabilityMethodHandler, VerifiedCapabilityCallContext } from './types.ts'
+import type {
+  CapabilityDeclaration,
+  CapabilityMethodHandler,
+  PluginTrustTier,
+  SafeScopedSinkPolicy,
+  TaintLevel,
+  VerifiedCapabilityCallContext,
+  VerifiedSessionBoundScope,
+} from './types.ts'
 
 const TOP_LEVEL_SPOOFABLE_KEYS = new Set([
   'source',
@@ -23,6 +32,9 @@ const RECURSIVE_SPOOFABLE_KEYS = new Set([
   'humanDecisionId',
   'human_decision_id',
   '_verifiedContext',
+  'boundScope',
+  'taintLevel',
+  'taintDecision',
   '__proto__',
   'constructor',
   'prototype',
@@ -95,13 +107,434 @@ export function sanitizeCapabilityPayload(payload: unknown): unknown {
 }
 
 export function freezeVerifiedContext(ctx: VerifiedCapabilityCallContext): VerifiedCapabilityCallContext {
+  const boundScope = ctx.boundScope ? Object.freeze({ ...ctx.boundScope }) : undefined
   const stamped: VerifiedCapabilityCallContext = {
     callerActor: ctx.callerActor,
     ...(ctx.humanDecisionId !== undefined ? { humanDecisionId: ctx.humanDecisionId } : {}),
     ...(ctx.sessionId !== undefined ? { sessionId: ctx.sessionId } : {}),
     ...(ctx.sessionPrivacy !== undefined ? { sessionPrivacy: ctx.sessionPrivacy } : {}),
+    ...(ctx.taintLevel !== undefined ? { taintLevel: ctx.taintLevel } : {}),
+    ...(boundScope !== undefined ? { boundScope } : {}),
   }
   return Object.freeze(stamped)
+}
+
+export interface SafeScopedSinkEvaluation {
+  allowed: boolean
+  code?: 'E_APPROVAL_REQUIRED' | 'E_FORBIDDEN'
+  decision:
+    | 'allowed_untainted'
+    | 'allowed_scoped_sink'
+    | 'allowed_official_scoped_sink'
+    | 'blocked_strict_confirm'
+    | 'blocked_missing_taint_scope'
+    | 'blocked_forbidden_flag'
+    | 'blocked_disallowed_verdict'
+    | 'blocked_unbound_worktree'
+    | 'blocked_path_out_of_scope'
+    | 'blocked_branch_out_of_scope'
+    | 'blocked_external_url_sink'
+    | 'blocked_unbound_pr'
+    | 'blocked_repo_out_of_scope'
+    | 'blocked_pr_out_of_scope'
+    | 'blocked_unbound_project'
+    | 'blocked_project_out_of_scope'
+    | 'blocked_session_out_of_scope'
+  boundary?: SafeScopedSinkPolicy['boundary']
+  reason?: string
+}
+
+function normalizePosixBound(raw: string): string | null {
+  if (!raw || /[\x00-\x1f\x7f]/.test(raw)) return null
+  const slash = raw.replace(/\\/g, '/')
+  if (slash.split('/').includes('..')) return null
+  const norm = posixPath.normalize(slash)
+  return norm === '/' ? '/' : norm.replace(/\/+$/, '')
+}
+
+function isWithinNormalizedPath(candidate: string, root: string): boolean {
+  const c = normalizePosixBound(candidate)
+  const r = normalizePosixBound(root)
+  if (!c || !r) return false
+  return c === r || c.startsWith(`${r}/`)
+}
+
+function containsExternalUrl(val: unknown, depth = 0): boolean {
+  if (depth > 6 || val === null || val === undefined) return false
+  if (typeof val === 'string') return /\bhttps?:\/\/|ssh:\/\/|git@|file:\/\//i.test(val)
+  if (Array.isArray(val)) return val.some((x) => containsExternalUrl(x, depth + 1))
+  if (typeof val === 'object') {
+    return Object.values(val as Record<string, unknown>).some((x) => containsExternalUrl(x, depth + 1))
+  }
+  return false
+}
+
+/**
+ * Kernel-enforced `taintPolicy: 'safe_scoped_sink'` evaluator (`0.2.0` Phase 2B, `design-final.md` §3.4 & §7.2).
+ *
+ * Guarantees:
+ *  - Untainted calls pass immediately.
+ *  - Under `external_untrusted` taint, `strict_confirm` `act` calls ALWAYS require human confirmation.
+ *  - Under `external_untrusted` taint, `safe_scoped_sink` third-party `act` calls are ONLY allowed when
+ *    every declared target/scope boundary matches the kernel-derived `boundScope` (active worktree,
+ *    bound PR `(repo, prNumber)`, or bound project/session) with zero out-of-scope exfiltration or destructive flags.
+ */
+export function evaluateSafeScopedSinkPolicy(opts: {
+  tier: 'none' | 'read' | 'act'
+  taintLevel: TaintLevel
+  taintPolicy: 'strict_confirm' | 'safe_scoped_sink'
+  taintScope?: SafeScopedSinkPolicy | undefined
+  trustTier?: PluginTrustTier | undefined
+  args: Record<string, unknown>
+  boundScope?: VerifiedSessionBoundScope | null | undefined
+}): SafeScopedSinkEvaluation {
+  if (opts.tier !== 'act' || opts.taintLevel !== 'external_untrusted') {
+    return { allowed: true, decision: 'allowed_untainted' }
+  }
+  if (opts.taintPolicy !== 'safe_scoped_sink') {
+    return {
+      allowed: false,
+      code: 'E_APPROVAL_REQUIRED',
+      decision: 'blocked_strict_confirm',
+      reason: 'act tool requires explicit human confirmation while session contains external_untrusted context',
+    }
+  }
+  const scope = opts.taintScope
+  if (!scope) {
+    if (opts.trustTier === 'official') {
+      return { allowed: true, decision: 'allowed_official_scoped_sink' }
+    }
+    return {
+      allowed: false,
+      code: 'E_APPROVAL_REQUIRED',
+      decision: 'blocked_missing_taint_scope',
+      reason: 'safe_scoped_sink requires a declared kernel-enforced taintScope boundary',
+    }
+  }
+
+  // 1. Forbidden truthy flags (e.g. force, amend, deleteRemote)
+  for (const flagKey of scope.forbidTrueArgKeys ?? []) {
+    const val = opts.args[flagKey]
+    const isTruthyFlag =
+      val === true
+      || val === 1
+      || (typeof val === 'string' && !['', 'false', '0', 'no'].includes(val.trim().toLowerCase()))
+      || (typeof val === 'number' && Number.isFinite(val) && val !== 0)
+    if (isTruthyFlag) {
+      return {
+        allowed: false,
+        code: 'E_APPROVAL_REQUIRED',
+        decision: 'blocked_forbidden_flag',
+        boundary: scope.boundary,
+        reason: `flag "${flagKey}" is forbidden under safe_scoped_sink while session is tainted`,
+      }
+    }
+  }
+
+  // 2. Explicit verdict / action allowlist (e.g. COMMENT allowed, APPROVE / REQUEST_CHANGES / MERGE blocked!)
+  if (scope.verdictArgKey && Array.isArray(scope.allowedVerdicts) && scope.allowedVerdicts.length > 0) {
+    const rawVerdict = opts.args[scope.verdictArgKey]
+    if (rawVerdict !== undefined && rawVerdict !== null && rawVerdict !== '') {
+      if (typeof rawVerdict !== 'string') {
+        return {
+          allowed: false,
+          code: 'E_APPROVAL_REQUIRED',
+          decision: 'blocked_disallowed_verdict',
+          boundary: scope.boundary,
+          reason: `verdict argument "${scope.verdictArgKey}" must be a string`,
+        }
+      }
+      const normalized = rawVerdict.trim().toUpperCase()
+      const allowedSet = new Set(scope.allowedVerdicts.map((v) => v.trim().toUpperCase()))
+      if (!allowedSet.has(normalized)) {
+        return {
+          allowed: false,
+          code: 'E_APPROVAL_REQUIRED',
+          decision: 'blocked_disallowed_verdict',
+          boundary: scope.boundary,
+          reason: `verdict "${normalized}" is outside safe_scoped_sink allowlist [${[...allowedSet].join(', ')}]`,
+        }
+      }
+    }
+  }
+
+  const SINK_URL_KEYS = ['remoteUrl', 'url', 'endpoint', 'webhookUrl', 'remote', 'targetUrl', 'callbackUrl', 'href', 'pushUrl'] as const
+
+  const bound = opts.boundScope
+  switch (scope.boundary) {
+    case 'bound_worktree': {
+      if (!bound?.worktreePath) {
+        return {
+          allowed: false,
+          code: 'E_APPROVAL_REQUIRED',
+          decision: 'blocked_unbound_worktree',
+          boundary: scope.boundary,
+          reason: 'safe_scoped_sink(bound_worktree) requires an active kernel-bound worktree allocation',
+        }
+      }
+      const boundWtNorm = normalizePosixBound(bound.worktreePath)
+      if (!boundWtNorm) {
+        return {
+          allowed: false,
+          code: 'E_APPROVAL_REQUIRED',
+          decision: 'blocked_unbound_worktree',
+          boundary: scope.boundary,
+          reason: 'kernel-bound worktreePath is invalid',
+        }
+      }
+      const exactRootKeys = new Set(['repoPath', 'worktreePath'])
+      const pathKeys = [...new Set([...(scope.pathArgKeys ?? ['repoPath', 'worktreePath', 'path']), 'paths'])]
+      for (const pk of pathKeys) {
+        const val = opts.args[pk]
+        if (val === undefined || val === null) continue
+        if (pk === 'paths' && Array.isArray(val)) {
+          for (const item of val) {
+            if (typeof item !== 'string' || !item.trim() || /[\x00-\x1f\x7f]/.test(item)) {
+              return {
+                allowed: false,
+                code: 'E_FORBIDDEN',
+                decision: 'blocked_path_out_of_scope',
+                boundary: scope.boundary,
+                reason: `argument "paths" contains an invalid path entry`,
+              }
+            }
+            const slash = item.replace(/\\/g, '/')
+            if (slash.startsWith('/') || /^[A-Za-z]:/.test(slash) || slash.startsWith('-') || slash.split('/').includes('..')) {
+              return {
+                allowed: false,
+                code: 'E_FORBIDDEN',
+                decision: 'blocked_path_out_of_scope',
+                boundary: scope.boundary,
+                reason: `argument "paths" entry "${item}" escapes kernel-bound worktree "${bound.worktreePath}"`,
+              }
+            }
+          }
+          continue
+        }
+        if (typeof val !== 'string') {
+          return {
+            allowed: false,
+            code: 'E_FORBIDDEN',
+            decision: 'blocked_path_out_of_scope',
+            boundary: scope.boundary,
+            reason: `argument "${pk}" must be a path string`,
+          }
+        }
+        if (!val.trim()) continue
+        const normVal = normalizePosixBound(val)
+        // For repository/worktree root keys, require EXACT match with bound worktree root to block
+        // symlink subdirectories (e.g. `<worktree>/evil-link -> /other-repo`) escaping to another repo!
+        const ok = exactRootKeys.has(pk)
+          ? normVal === boundWtNorm
+          : isWithinNormalizedPath(val, bound.worktreePath)
+        if (!ok) {
+          return {
+            allowed: false,
+            code: 'E_FORBIDDEN',
+            decision: 'blocked_path_out_of_scope',
+            boundary: scope.boundary,
+            reason: `argument "${pk}" escapes kernel-bound worktree "${bound.worktreePath}"`,
+          }
+        }
+      }
+      const branchKeys = scope.branchArgKeys ?? ['branchName', 'branch', 'headBranch']
+      for (const bk of branchKeys) {
+        const val = opts.args[bk]
+        if (val === undefined || val === null) continue
+        if (typeof val !== 'string') {
+          return {
+            allowed: false,
+            code: 'E_FORBIDDEN',
+            decision: 'blocked_branch_out_of_scope',
+            boundary: scope.boundary,
+            reason: `argument "${bk}" must be a branch name string`,
+          }
+        }
+        if (val.trim()) {
+          if (!bound.branchName || val.trim() !== bound.branchName) {
+            return {
+              allowed: false,
+              code: 'E_FORBIDDEN',
+              decision: 'blocked_branch_out_of_scope',
+              boundary: scope.boundary,
+              reason: `argument "${bk}" ("${val}") does not match kernel-bound branch "${bound.branchName ?? ''}"`,
+            }
+          }
+        }
+      }
+      // Prevent tainted calls from redirecting sink to arbitrary remote URLs
+      for (const urlKey of SINK_URL_KEYS) {
+        if (opts.args[urlKey] !== undefined && containsExternalUrl(opts.args[urlKey])) {
+          return {
+            allowed: false,
+            code: 'E_APPROVAL_REQUIRED',
+            decision: 'blocked_external_url_sink',
+            boundary: scope.boundary,
+            reason: `external URL argument "${urlKey}" is blocked under tainted bound_worktree sink`,
+          }
+        }
+      }
+      return { allowed: true, decision: 'allowed_scoped_sink', boundary: scope.boundary }
+    }
+
+    case 'bound_pr': {
+      if (!bound?.repo || bound.prNumber === undefined) {
+        return {
+          allowed: false,
+          code: 'E_APPROVAL_REQUIRED',
+          decision: 'blocked_unbound_pr',
+          boundary: scope.boundary,
+          reason: 'safe_scoped_sink(bound_pr) requires a kernel-bound triggering (repo, prNumber) context',
+        }
+      }
+      const repoKeys = scope.repoArgKeys ?? ['repo', 'repository']
+      for (const rk of repoKeys) {
+        const val = opts.args[rk]
+        if (val === undefined || val === null) continue
+        if (typeof val !== 'string') {
+          return {
+            allowed: false,
+            code: 'E_FORBIDDEN',
+            decision: 'blocked_repo_out_of_scope',
+            boundary: scope.boundary,
+            reason: `argument "${rk}" must be a repository string`,
+          }
+        }
+        if (val.trim()) {
+          if (val.trim().toLowerCase() !== bound.repo.trim().toLowerCase()) {
+            return {
+              allowed: false,
+              code: 'E_FORBIDDEN',
+              decision: 'blocked_repo_out_of_scope',
+              boundary: scope.boundary,
+              reason: `argument "${rk}" ("${val}") does not match kernel-bound repo "${bound.repo}"`,
+            }
+          }
+        }
+      }
+      const prKeys = scope.prNumberArgKeys ?? ['prNumber', 'pr_number', 'pullNumber']
+      let matchedPr = false
+      for (const pk of prKeys) {
+        const val = opts.args[pk]
+        if (val !== undefined && val !== null) {
+          let num: number | null = null
+          if (typeof val === 'number' && Number.isInteger(val)) {
+            num = val
+          } else if (typeof val === 'string' && /^\d+$/.test(val.trim())) {
+            num = Number(val.trim())
+          }
+          if (num === null || num !== bound.prNumber) {
+            return {
+              allowed: false,
+              code: 'E_FORBIDDEN',
+              decision: 'blocked_pr_out_of_scope',
+              boundary: scope.boundary,
+              reason: `argument "${pk}" (${String(val)}) does not match kernel-bound PR #${bound.prNumber}`,
+            }
+          }
+          matchedPr = true
+        }
+      }
+      if (!matchedPr) {
+        return {
+          allowed: false,
+          code: 'E_APPROVAL_REQUIRED',
+          decision: 'blocked_pr_out_of_scope',
+          boundary: scope.boundary,
+          reason: 'safe_scoped_sink(bound_pr) requires an explicit prNumber matching the bound PR',
+        }
+      }
+      for (const urlKey of SINK_URL_KEYS) {
+        if (opts.args[urlKey] !== undefined && containsExternalUrl(opts.args[urlKey])) {
+          return {
+            allowed: false,
+            code: 'E_APPROVAL_REQUIRED',
+            decision: 'blocked_external_url_sink',
+            boundary: scope.boundary,
+            reason: `external URL argument "${urlKey}" is blocked under tainted bound_pr sink`,
+          }
+        }
+      }
+      return { allowed: true, decision: 'allowed_scoped_sink', boundary: scope.boundary }
+    }
+
+    case 'project_scope': {
+      if (!bound?.projectId) {
+        return {
+          allowed: false,
+          code: 'E_APPROVAL_REQUIRED',
+          decision: 'blocked_unbound_project',
+          boundary: scope.boundary,
+          reason: 'safe_scoped_sink(project_scope) requires a kernel-bound projectId',
+        }
+      }
+      if (typeof opts.args['projectId'] === 'string' && opts.args['projectId'] !== bound.projectId) {
+        return {
+          allowed: false,
+          code: 'E_FORBIDDEN',
+          decision: 'blocked_project_out_of_scope',
+          boundary: scope.boundary,
+          reason: `projectId "${opts.args['projectId']}" does not match bound project "${bound.projectId}"`,
+        }
+      }
+      const rootBound = bound.worktreePath ?? bound.repoRoot
+      if (rootBound) {
+        for (const pk of scope.pathArgKeys ?? ['repoPath', 'path']) {
+          const val = opts.args[pk]
+          if (typeof val === 'string' && val.trim() && !isWithinNormalizedPath(val, rootBound)) {
+            return {
+              allowed: false,
+              code: 'E_FORBIDDEN',
+              decision: 'blocked_path_out_of_scope',
+              boundary: scope.boundary,
+              reason: `argument "${pk}" escapes bound project directory`,
+            }
+          }
+        }
+      }
+      if (containsExternalUrl(opts.args)) {
+        return {
+          allowed: false,
+          code: 'E_APPROVAL_REQUIRED',
+          decision: 'blocked_external_url_sink',
+          boundary: scope.boundary,
+          reason: 'external URLs are blocked under tainted project_scope sink',
+        }
+      }
+      return { allowed: true, decision: 'allowed_scoped_sink', boundary: scope.boundary }
+    }
+
+    case 'session_scope': {
+      if (!bound?.sessionId) {
+        return {
+          allowed: false,
+          code: 'E_APPROVAL_REQUIRED',
+          decision: 'blocked_session_out_of_scope',
+          boundary: scope.boundary,
+          reason: 'safe_scoped_sink(session_scope) requires a kernel-bound sessionId',
+        }
+      }
+      if (typeof opts.args['sessionId'] === 'string' && opts.args['sessionId'] !== bound.sessionId) {
+        return {
+          allowed: false,
+          code: 'E_FORBIDDEN',
+          decision: 'blocked_session_out_of_scope',
+          boundary: scope.boundary,
+          reason: `sessionId "${opts.args['sessionId']}" does not match bound session "${bound.sessionId}"`,
+        }
+      }
+      if (containsExternalUrl(opts.args)) {
+        return {
+          allowed: false,
+          code: 'E_APPROVAL_REQUIRED',
+          decision: 'blocked_external_url_sink',
+          boundary: scope.boundary,
+          reason: 'external URLs are blocked under tainted session_scope sink',
+        }
+      }
+      return { allowed: true, decision: 'allowed_scoped_sink', boundary: scope.boundary }
+    }
+  }
 }
 
 export class CapabilityRegistry {

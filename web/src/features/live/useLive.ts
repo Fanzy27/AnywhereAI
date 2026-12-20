@@ -1139,7 +1139,7 @@ export type { ConnState }
  * `model`/`effort` are the device catalogue ids chosen in the new-session dialog; `title` is an optional user title
  * (the hub still auto-names from the first message when it is omitted).
  */
-export async function openLiveSession(o: { deviceId: string; agentId: string; /** client-chosen id: lets the UI enter the conversation before the device has opened its engine session */ sessionId?: string; cwd?: string; projectId?: string; noProject?: boolean; writes?: boolean; permissionMode?: 'read' | 'write' | 'full'; title?: string; model?: string; effort?: string; planMode?: boolean; modeId?: string }): Promise<Session> {
+export async function openLiveSession(o: { deviceId: string; agentId: string; /** client-chosen id: lets the UI enter the conversation before the device has opened its engine session */ sessionId?: string; cwd?: string; projectId?: string; noProject?: boolean; writes?: boolean; permissionMode?: 'read' | 'write' | 'full'; title?: string; model?: string; effort?: string; planMode?: boolean; modeId?: string; allocationId?: string; pluginOptions?: Record<string, Record<string, unknown>> }): Promise<Session> {
   const agentId = wireAgentId(o.deviceId, o.agentId)
   const r = await hubClient.post<{ session: SessionMeta }>(
     '/api/v1/sessions',

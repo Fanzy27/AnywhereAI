@@ -10,15 +10,31 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join, posix } from 'node:path'
 import type { IPty } from 'node-pty'
 import {
+  DeviceVerbParamsSchema,
   FILE_CHUNK_DEFAULT_BYTES,
   FILE_CHUNK_MAX_BYTES,
   ProtocolError,
   fileMimeTypeForPath,
+  isSafeGitRef,
+  isSafeGitRelPath,
+  isSafeGitRemoteUrl,
+  type DeviceVerbParams,
+  type DeviceVerbResult,
   type ParamsOf,
   type ResultOf,
   type TerminalInfo,
   type TerminalReadResult,
 } from '@anywhereai/protocol'
+import {
+  HARDENED_GIT_BASE_ARGS,
+  MIN_GIT_VERSION,
+  isGitVersionAtLeast,
+  parseGitVersion,
+  scanGitConfigListOutput,
+  scanGitConfigNullListOutput,
+  scanGitConfigText,
+  scrubSecrets,
+} from '../git-verbs.ts'
 import { buildSshBaseArgs, buildRemoteTerminalCommand, shellQuote, sshDestination, type SshTransport } from './ssh-transport.ts'
 import {
   importAntigravityTranscript,
@@ -84,13 +100,21 @@ const REMOTE_SENSITIVE_SYS_PATHS = [
 
 const REMOTE_PROC_SECRET_RE = /^\/proc\/(?:\d+|self|thread-self)\/(?:environ|mem|maps|pagemap|fd(?:\/|$)|root(?:\/|$))/
 
+function isRemoteWorktreePath(p: string, cleanHome: string): boolean {
+  const norm = posix.normalize(p)
+  const wtRoot = posix.join(cleanHome, '.anywhereai', 'worktrees')
+  return norm !== wtRoot && isWithinPosix(norm, wtRoot)
+}
+
 function isRemotePathForbidden(p: string, cleanHome: string): boolean {
   const norm = posix.normalize(p)
+  const inWorktree = isRemoteWorktreePath(norm, cleanHome)
   if (REMOTE_PROC_SECRET_RE.test(norm)) return true
   for (const sys of REMOTE_SENSITIVE_SYS_PATHS) {
     if (isWithinPosix(norm, sys)) return true
   }
   for (const rel of REMOTE_SENSITIVE_HOME_RELS) {
+    if (rel === '.anywhereai' && inWorktree) continue
     if (isWithinPosix(norm, posix.join(cleanHome, rel))) return true
   }
   return false
@@ -112,7 +136,11 @@ const PY_SENSITIVE_GUARD = [
   '    return True',
   '  shome = os.path.dirname(ssh_dir)',
   '  rhome = os.path.realpath(shome)',
+  '  wt_roots = (os.path.join(shome, ".anywhereai", "worktrees"), os.path.join(rhome, ".anywhereai", "worktrees"), os.path.realpath(os.path.join(rhome, ".anywhereai", "worktrees")))',
+  '  in_wt = any(rp != w and inside(rp, w) for w in wt_roots)',
   `  for rel in (${REMOTE_SENSITIVE_HOME_RELS.map((p) => JSON.stringify(p)).join(', ')}):`,
+  '    if rel == ".anywhereai" and in_wt:',
+  '      continue',
   '    if inside(rp, os.path.join(shome, rel)) or inside(rp, os.path.join(rhome, rel)) or inside(rp, os.path.realpath(os.path.join(rhome, rel))):',
   '      return True',
   '  return False',
@@ -168,7 +196,12 @@ const POSIX_SH_SSH_GUARD = [
   '  case "$_rt" in /etc/anywhereai|/etc/anywhereai/*|/etc/shadow|/etc/gshadow|/etc/sudoers|/etc/sudoers.d|/etc/sudoers.d/*|/etc/ssl/private|/etc/ssl/private/*|/var/lib/anywhereai/data|/var/lib/anywhereai/data/*|/var/lib/anywhereai-chief|/var/lib/anywhereai-chief/*|/proc/*/environ|/proc/*/mem|/proc/*/maps|/proc/*/pagemap|/proc/*/fd|/proc/*/fd/*|/proc/*/root|/proc/*/root/*) echo "__AA_FORBIDDEN__"; exit 5 ;; esac',
   '  _shome=$(dirname "$_ssh")',
   '  _rshome=$(aa_resolve_path "$_shome") || _rshome="$_shome"',
+  '  _wt1="$_shome/.anywhereai/worktrees"; _wt2="$_rshome/.anywhereai/worktrees"',
+  '  _rwt=$(aa_resolve_path "$_wt2") || _rwt="$_wt2"',
+  '  _in_wt=0',
+  '  case "$_rt" in "$_wt1"/*|"$_wt2"/*|"$_rwt"/*) _in_wt=1 ;; esac',
   `  for _rel in ${REMOTE_SENSITIVE_HOME_RELS.join(' ')}; do`,
+  '    if [ "$_rel" = ".anywhereai" ] && [ "$_in_wt" = "1" ]; then continue; fi',
   '    _p1="$_shome/$_rel"; _p2="$_rshome/$_rel"',
   '    case "$_rt" in "$_p1"|"$_p1"/*|"$_p2"|"$_p2"/*) echo "__AA_FORBIDDEN__"; exit 5 ;; esac',
   '  done',
@@ -602,6 +635,486 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         mtimeMs,
         eof: offset + bytesRead >= size || bytesRead === 0,
         contentBase64: b64,
+      }
+    },
+
+    async executeDeviceVerb(rawParams: DeviceVerbParams): Promise<DeviceVerbResult> {
+      const parsed = DeviceVerbParamsSchema.safeParse(rawParams)
+      if (!parsed.success) {
+        throw new ProtocolError('E_VALIDATION', 'invalid remote device verb parameters', {
+          issues: parsed.error.issues.map((i) => `${i.path.join('.') || '<root>'}: ${i.message}`),
+        })
+      }
+      const p = parsed.data
+      const remoteWtRoot = posix.join(cleanHome, '.anywhereai', 'worktrees')
+      const repoInput = assertRemotePath(p.repoPath, 'repoPath', cleanHome)
+      if (isRemotePathForbidden(repoInput, cleanHome)) {
+        throw new ProtocolError('E_FORBIDDEN', 'remote repoPath is in a forbidden directory', { repoPath: repoInput })
+      }
+
+      // Layer 1: Remote git version >= 2.45.1
+      const verRes = await transport.execShell(
+        'GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 git --version',
+        { timeoutMs: 10_000 },
+      )
+      if (verRes.code !== 0) {
+        throw new ProtocolError('E_GIT_TOO_OLD', 'git is unavailable on remote SSH host')
+      }
+      const parsedVer = parseGitVersion(verRes.stdout)
+      if (!parsedVer || !isGitVersionAtLeast(parsedVer, MIN_GIT_VERSION)) {
+        throw new ProtocolError(
+          'E_GIT_TOO_OLD',
+          `remote git version "${verRes.stdout.trim()}" is below minimum ${MIN_GIT_VERSION.join('.')}`,
+        )
+      }
+
+      // Layer 5 + Layer 2: Remote realpath resolution + `.git/config` & worktree config pre-scan via Python3
+      const inspectPy = [
+        'import json, os, sys',
+        PY_SENSITIVE_GUARD,
+        'target, ssh_dir = sys.argv[1], sys.argv[2]',
+        'rp = os.path.realpath(target)',
+        'if aa_is_forbidden(rp, ssh_dir): print("__AA_FORBIDDEN__"); sys.exit(43)',
+        'if not os.path.isdir(rp): print("__AA_NOT_FOUND__"); sys.exit(44)',
+        'cur = rp',
+        'root = None; gdir = None; cdir = None',
+        'for _ in range(32):',
+        '  dg = os.path.join(cur, ".git")',
+        '  if os.path.lexists(dg):',
+        '    if os.path.islink(dg): print("__AA_UNSAFE_CFG__:.git symlink"); sys.exit(45)',
+        '    if os.path.isdir(dg):',
+        '      root = os.path.realpath(cur); gdir = os.path.realpath(dg); cdir = gdir; break',
+        '    if os.path.isfile(dg):',
+        '      if os.path.getsize(dg) > 16384: print("__AA_UNSAFE_CFG__:.git too large"); sys.exit(45)',
+        '      raw = open(dg, "r", encoding="utf-8", errors="replace").read()',
+        '      first = raw.splitlines()[0] if raw.splitlines() else ""',
+        '      if not first.startswith("gitdir:"): print("__AA_UNSAFE_CFG__:malformed .git"); sys.exit(45)',
+        '      gd = first.split(":", 1)[1].strip()',
+        '      if not gd or any(ord(ch) < 32 or ord(ch) == 127 for ch in gd): print("__AA_UNSAFE_CFG__:malformed .git"); sys.exit(45)',
+        '      gd_abs = gd if os.path.isabs(gd) else os.path.normpath(os.path.join(cur, gd))',
+        '      gdir = os.path.realpath(gd_abs)',
+        '      if aa_is_forbidden(gdir, ssh_dir): print("__AA_FORBIDDEN__"); sys.exit(43)',
+        '      if not os.path.isdir(gdir): print("__AA_UNSAFE_CFG__:gitdir not dir"); sys.exit(45)',
+        '      cdir = gdir',
+        '      cf = os.path.join(gdir, "commondir")',
+        '      if os.path.lexists(cf):',
+        '        if os.path.islink(cf): print("__AA_UNSAFE_CFG__:commondir symlink"); sys.exit(45)',
+        '        if not os.path.isfile(cf) or os.path.getsize(cf) > 16384: print("__AA_UNSAFE_CFG__:invalid commondir"); sys.exit(45)',
+        '        rel = open(cf, "r", encoding="utf-8", errors="replace").read().strip()',
+        '        if rel:',
+        '          if any(ord(ch) < 32 or ord(ch) == 127 for ch in rel): print("__AA_UNSAFE_CFG__:malformed commondir"); sys.exit(45)',
+        '          c_abs = rel if os.path.isabs(rel) else os.path.normpath(os.path.join(gdir, rel))',
+        '          cdir = os.path.realpath(c_abs)',
+        '          if aa_is_forbidden(cdir, ssh_dir): print("__AA_FORBIDDEN__"); sys.exit(43)',
+        '          if not os.path.isdir(cdir): print("__AA_UNSAFE_CFG__:commondir not dir"); sys.exit(45)',
+        '      root = os.path.realpath(cur); break',
+        '  par = os.path.dirname(cur)',
+        '  if par == cur: break',
+        '  cur = par',
+        'if not root: print("__AA_NOT_GIT__"); sys.exit(46)',
+        'cfgs = {}',
+        'for cp in dict.fromkeys([os.path.join(cdir, "config"), os.path.join(gdir, "config"), os.path.join(gdir, "config.worktree")]):',
+        '  if os.path.lexists(cp):',
+        '    if os.path.islink(cp): print("__AA_UNSAFE_CFG__:config symlink"); sys.exit(45)',
+        '    if not os.path.isfile(cp): print("__AA_UNSAFE_CFG__:config not file"); sys.exit(45)',
+        '    if os.path.getsize(cp) > 1048576: print("__AA_UNSAFE_CFG__:config too large"); sys.exit(45)',
+        '    cfgs[cp] = open(cp, "r", encoding="utf-8", errors="replace").read()',
+        'print(json.dumps({"repoRoot": root, "gitDir": gdir, "commonGitDir": cdir, "configs": cfgs}))',
+      ].join('\n')
+      const insp = await transport.execShell(
+        `python3 -c ${shellQuote(inspectPy)} ${shellQuote(repoInput)} ${shellQuote(sshDir)}`,
+        { timeoutMs: 15_000 },
+      )
+      if (hasErrorSentinel(insp, '__AA_FORBIDDEN__', 43)) {
+        throw new ProtocolError('E_FORBIDDEN', 'remote repository path escapes allowed boundaries', { repoPath: repoInput })
+      }
+      if (hasErrorSentinel(insp, '__AA_NOT_FOUND__', 44)) {
+        throw new ProtocolError('E_NOT_FOUND', `remote repository directory not found: ${repoInput}`)
+      }
+      if (insp.code === 45 || insp.stdout.includes('__AA_UNSAFE_CFG__')) {
+        throw new ProtocolError('E_GIT_UNSAFE_CONFIG', 'remote repository .git or config failed security pre-scan')
+      }
+      if (hasErrorSentinel(insp, '__AA_NOT_GIT__', 46) || insp.code !== 0) {
+        throw new ProtocolError('E_VALIDATION', `remote directory is not a git repository: ${repoInput}`)
+      }
+      const meta = JSON.parse(insp.stdout.trim()) as {
+        repoRoot: string
+        gitDir: string
+        commonGitDir: string
+        configs: Record<string, string>
+      }
+      for (const [cfgPath, cfgText] of Object.entries(meta.configs)) {
+        const findings = scanGitConfigText(cfgText, cfgPath)
+        if (findings.length > 0) {
+          throw new ProtocolError(
+            'E_GIT_UNSAFE_CONFIG',
+            `remote git config blocked (${findings.map((f) => f.directive).slice(0, 5).join(', ')})`,
+            { findings: findings.slice(0, 20) as never },
+          )
+        }
+      }
+
+      const envPrefix = 'GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 XDG_CONFIG_HOME=/dev/null GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1 GIT_ASKPASS= SSH_ASKPASS= GIT_SSH_COMMAND=false GIT_EXTERNAL_DIFF= GIT_PAGER=cat GIT_EDITOR=false'
+      const runRemoteGit = async (cwdPath: string, subArgs: readonly string[], allowNonZero = false) => {
+        const cmd = `${envPrefix} git -C ${shellQuote(cwdPath)} ${[...HARDENED_GIT_BASE_ARGS, ...subArgs].map(shellQuote).join(' ')}`
+        const out = await transport.execShell(cmd, { timeoutMs: 30_000 })
+        if (out.code !== 0 && !allowNonZero) {
+          throw new ProtocolError('E_VALIDATION', `remote git failed: ${scrubSecrets((out.stderr || out.stdout).trim(), []).slice(0, 1_500)}`)
+        }
+        return out
+      }
+
+      // Layer 2 secondary fail-closed check via remote Git's own parser on every config file (including config.worktree).
+      for (const cfgPath of Object.keys(meta.configs)) {
+        const dyn = await runRemoteGit(meta.repoRoot, ['config', '--list', '--null', '--no-includes', '--file', cfgPath], true)
+        if (dyn.code !== 0) {
+          throw new ProtocolError(
+            'E_GIT_UNSAFE_CONFIG',
+            `remote git failed to parse repository config file "${cfgPath}" (fail-closed)`,
+            { configPath: cfgPath },
+          )
+        }
+        const dynFindings = dyn.stdout.includes('\0')
+          ? scanGitConfigNullListOutput(dyn.stdout, cfgPath)
+          : scanGitConfigListOutput(dyn.stdout, cfgPath)
+        if (dynFindings.length > 0) {
+          throw new ProtocolError(
+            'E_GIT_UNSAFE_CONFIG',
+            `remote git config blocked (${dynFindings.map((f) => f.directive).slice(0, 5).join(', ')})`,
+            { findings: dynFindings.slice(0, 20) as never },
+          )
+        }
+      }
+
+      const resolveRemoteWorktreeTarget = async (rawWt: string): Promise<string> => {
+        const normWt = assertRemotePath(rawWt, 'worktreePath', cleanHome)
+        const wtCheckPy = [
+          'import os, sys',
+          'wt_root = os.path.realpath(sys.argv[1])',
+          'raw_cand = os.path.normpath(sys.argv[2])',
+          'cand = os.path.realpath(raw_cand)',
+          'prefix = wt_root.rstrip("/") + "/"',
+          'if cand == wt_root or not cand.startswith(prefix):',
+          '  print("__AA_FORBIDDEN__"); sys.exit(43)',
+          'probe = raw_cand',
+          'while probe != os.path.dirname(probe) and (probe == wt_root or probe.startswith(prefix) or probe.startswith(os.path.normpath(sys.argv[1]).rstrip("/") + "/")):',
+          '  if probe == wt_root or probe == os.path.normpath(sys.argv[1]): break',
+          '  if os.path.islink(probe): print("__AA_FORBIDDEN__"); sys.exit(43)',
+          '  probe = os.path.dirname(probe)',
+          'print(cand)',
+        ].join('\n')
+        const r = await transport.execShell(
+          `mkdir -p ${shellQuote(remoteWtRoot)} && python3 -c ${shellQuote(wtCheckPy)} ${shellQuote(remoteWtRoot)} ${shellQuote(normWt)}`,
+          { timeoutMs: 10_000 },
+        )
+        if (r.code !== 0) {
+          throw new ProtocolError('E_FORBIDDEN', 'remote worktreePath escapes <AA_HOME>/worktrees/ or traverses a symlink', { worktreePath: rawWt })
+        }
+        return r.stdout.trim()
+      }
+
+      const guardRemoteRelPaths = async (paths: readonly string[] | undefined): Promise<string[]> => {
+        if (!paths || paths.length === 0) return []
+        for (const rp of paths) {
+          if (!isSafeGitRelPath(rp)) throw new ProtocolError('E_VALIDATION', `unsafe path "${rp}"`)
+        }
+        const checkPy = [
+          'import json, os, sys',
+          'root = os.path.realpath(sys.argv[1])',
+          'prefix = root.rstrip("/") + "/"',
+          'for rp in json.loads(sys.argv[2]):',
+          '  cand = os.path.realpath(os.path.join(root, rp))',
+          '  if cand != root and not cand.startswith(prefix):',
+          '    print("__AA_FORBIDDEN__"); sys.exit(43)',
+        ].join('\n')
+        const r = await transport.execShell(
+          `python3 -c ${shellQuote(checkPy)} ${shellQuote(meta.repoRoot)} ${shellQuote(JSON.stringify(paths))}`,
+          { timeoutMs: 10_000 },
+        )
+        if (r.code !== 0) {
+          throw new ProtocolError('E_FORBIDDEN', 'relative path escapes remote repository root')
+        }
+        return [...paths]
+      }
+
+      const truncateRemoteUtf8 = (input: string, maxBytes: number): { text: string; truncated: boolean; bytes: number } => {
+        const buf = Buffer.from(input, 'utf8')
+        if (buf.length <= maxBytes) return { text: input, truncated: false, bytes: buf.length }
+        const sliced = trimIncompleteUtf8Tail(buf.subarray(0, maxBytes))
+        return { text: sliced.toString('utf8'), truncated: true, bytes: sliced.length }
+      }
+
+      const execRemoteStatus = async (): Promise<Extract<DeviceVerbResult, { verb: 'git.status' }>> => {
+        const res = await runRemoteGit(meta.repoRoot, ['status', '--porcelain=v2', '--branch', '-z'])
+        let branch: string | null = null
+        let headSha: string | null = null
+        let upstream: string | null = null
+        let ahead = 0
+        let behind = 0
+        const files: Array<{ path: string; indexStatus: string; worktreeStatus: string; origPath?: string }> = []
+        const entries = res.stdout.split('\0')
+        for (let i = 0; i < entries.length; i++) {
+          const e = entries[i]
+          if (!e) continue
+          if (e.startsWith('# branch.oid ')) { const o = e.slice(13).trim(); headSha = o === '(initial)' ? null : o }
+          else if (e.startsWith('# branch.head ')) { const b = e.slice(14).trim(); branch = b === '(detached)' ? null : b }
+          else if (e.startsWith('# branch.upstream ')) { upstream = e.slice(18).trim() || null }
+          else if (e.startsWith('# branch.ab ')) { const m = /\+(\d+)\s+-(\d+)/.exec(e); if (m) { ahead = Number(m[1]); behind = Number(m[2]) } }
+          else if (e.startsWith('1 ')) { const xy = e.slice(2, 4); files.push({ path: e.split(' ').slice(8).join(' '), indexStatus: xy[0] ?? '.', worktreeStatus: xy[1] ?? '.' }) }
+          else if (e.startsWith('2 ')) { const xy = e.slice(2, 4); const orig = entries[i + 1]; if (orig !== undefined) i += 1; files.push({ path: e.split(' ').slice(9).join(' '), indexStatus: xy[0] ?? '.', worktreeStatus: xy[1] ?? '.', ...(orig ? { origPath: orig } : {}) }) }
+          else if (e.startsWith('u ')) { const xy = e.slice(2, 4); files.push({ path: e.split(' ').slice(10).join(' '), indexStatus: xy[0] ?? 'U', worktreeStatus: xy[1] ?? 'U' }) }
+          else if (e.startsWith('? ')) { files.push({ path: e.slice(2), indexStatus: '?', worktreeStatus: '?' }) }
+        }
+        return { verb: 'git.status', repoRoot: meta.repoRoot, gitCommonDir: meta.commonGitDir, gitVersion: parsedVer.raw, branch, headSha, upstream, ahead, behind, dirty: files.length > 0, files }
+      }
+
+      const execRemoteWorktreeList = async (): Promise<Extract<DeviceVerbResult, { verb: 'git.worktree.list' }>> => {
+        const res = await runRemoteGit(meta.repoRoot, ['worktree', 'list', '--porcelain'])
+        const worktrees: Array<{ path: string; headSha: string | null; branch: string | null; bare: boolean; detached: boolean; locked: boolean; prunable: boolean }> = []
+        for (const block of res.stdout.trim().split(/\r?\n\r?\n/)) {
+          let wtPath = ''; let headSha: string | null = null; let branch: string | null = null
+          let bare = false; let detached = false; let locked = false; let prunable = false
+          for (const line of block.split(/\r?\n/).filter(Boolean)) {
+            if (line.startsWith('worktree ')) wtPath = line.slice(9).trim()
+            else if (line.startsWith('HEAD ')) headSha = line.slice(5).trim()
+            else if (line.startsWith('branch ')) { const ref = line.slice(7).trim(); branch = ref.startsWith('refs/heads/') ? ref.slice(11) : ref }
+            else if (line === 'bare') bare = true
+            else if (line === 'detached') detached = true
+            else if (line === 'locked' || line.startsWith('locked ')) locked = true
+            else if (line === 'prunable' || line.startsWith('prunable ')) prunable = true
+          }
+          if (wtPath) worktrees.push({ path: wtPath, headSha, branch, bare, detached, locked, prunable })
+        }
+        return { verb: 'git.worktree.list', repoRoot: meta.repoRoot, gitCommonDir: meta.commonGitDir, worktrees }
+      }
+
+      const execRemoteLog = async (baseRef?: string, ref?: string, rawLimit?: number): Promise<Extract<DeviceVerbResult, { verb: 'git.log' }>> => {
+        const limit = Math.min(Math.max(rawLimit ?? 20, 1), 200)
+        const range = baseRef && ref ? [`${baseRef}..${ref}`] : baseRef ? [`${baseRef}..HEAD`] : ref ? [ref] : []
+        const res = await runRemoteGit(meta.repoRoot, ['log', `--max-count=${limit}`, '--format=%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%aI%x1e', ...range, '--'], true)
+        if (res.code !== 0) {
+          if (/does not have any commits yet/i.test(res.stderr)) return { verb: 'git.log', repoRoot: meta.repoRoot, commits: [] }
+          throw new ProtocolError('E_VALIDATION', `remote git log failed: ${res.stderr.trim().slice(0, 1_500)}`)
+        }
+        const commits = res.stdout.split('\x1e').map((x) => x.trim()).filter(Boolean).map((rec) => {
+          const [sha = '', shortSha = '', subject = '', authorName = '', authorEmail = '', authoredAt = ''] = rec.split('\x1f')
+          return { sha, shortSha, subject, authorName, authorEmail, authoredAt }
+        })
+        return { verb: 'git.log', repoRoot: meta.repoRoot, commits }
+      }
+
+      switch (p.verb) {
+        case 'git.status':
+          return execRemoteStatus()
+        case 'git.worktree.list':
+          return execRemoteWorktreeList()
+        case 'git.worktree.create': {
+          if (!isSafeGitRef(p.branchName)) throw new ProtocolError('E_VALIDATION', 'invalid branchName')
+          const baseRef = p.baseRef ?? 'HEAD'
+          if (!isSafeGitRef(baseRef)) throw new ProtocolError('E_VALIDATION', 'invalid baseRef')
+          const targetWt = await resolveRemoteWorktreeTarget(p.worktreePath)
+          const existsCheck = await transport.execShell(`[ -e ${shellQuote(targetWt)} ] && echo EXISTS || true`, { timeoutMs: 10_000 })
+          if (existsCheck.stdout.trim() === 'EXISTS') {
+            throw new ProtocolError('E_WORKTREE_BUSY', `remote worktree target path already exists: ${targetWt}`, { worktreePath: targetWt })
+          }
+          const revCheck = await runRemoteGit(meta.repoRoot, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`], true)
+          if (revCheck.code !== 0) {
+            throw new ProtocolError('E_VALIDATION', `baseRef "${baseRef}" does not resolve to a commit`, { baseRef })
+          }
+          if (!p.detach) {
+            const brCheck = await runRemoteGit(meta.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${p.branchName}`], true)
+            if (brCheck.code === 0) {
+              throw new ProtocolError('E_WORKTREE_BUSY', `branch "${p.branchName}" already exists`, { branchName: p.branchName })
+            }
+          }
+          let dirtyForkStashSha: string | null = null
+          if (p.forkDirty) {
+            const st = await runRemoteGit(meta.repoRoot, ['stash', 'create', 'anywhereai-dirty-fork'], true)
+            if (st.code === 0 && /^[0-9a-f]{40,64}$/i.test(st.stdout.trim())) dirtyForkStashSha = st.stdout.trim()
+          }
+          await transport.execShell(`mkdir -p ${shellQuote(posix.dirname(targetWt))}`, { timeoutMs: 10_000 })
+          const addArgs = p.detach
+            ? ['worktree', 'add', '--detach', '--', targetWt, baseRef]
+            : ['worktree', 'add', '-b', p.branchName, '--', targetWt, baseRef]
+          const added = await runRemoteGit(meta.repoRoot, addArgs, true)
+          if (added.code !== 0) {
+            const msg = (added.stderr || added.stdout).trim()
+            if (/already (checked out|used by worktree|exists)/i.test(msg)) throw new ProtocolError('E_WORKTREE_BUSY', msg)
+            throw new ProtocolError('E_VALIDATION', `remote git worktree add failed: ${msg}`)
+          }
+          let dirtyApplied = false
+          if (dirtyForkStashSha) {
+            const ap = await runRemoteGit(targetWt, ['stash', 'apply', '--index', dirtyForkStashSha], true)
+            if (ap.code === 0) {
+              dirtyApplied = true
+            } else {
+              await runRemoteGit(targetWt, ['reset', '--hard', 'HEAD'], true)
+              await runRemoteGit(targetWt, ['clean', '-fd'], true)
+              const ap2 = await runRemoteGit(targetWt, ['stash', 'apply', dirtyForkStashSha], true)
+              if (ap2.code === 0) {
+                dirtyApplied = true
+              } else {
+                await runRemoteGit(targetWt, ['reset', '--hard', 'HEAD'], true)
+                await runRemoteGit(targetWt, ['clean', '-fd'], true)
+                dirtyApplied = false
+              }
+            }
+          }
+          const headRes = await runRemoteGit(targetWt, ['rev-parse', 'HEAD'], true)
+          return {
+            verb: 'git.worktree.create',
+            repoRoot: meta.repoRoot,
+            gitCommonDir: meta.commonGitDir,
+            worktreePath: targetWt,
+            branchName: p.branchName,
+            baseRef,
+            headSha: headRes.code === 0 ? headRes.stdout.trim() : null,
+            dirtyForkStashSha,
+            dirtyApplied,
+          }
+        }
+        case 'git.worktree.remove': {
+          const targetWt = await resolveRemoteWorktreeTarget(p.worktreePath)
+          if (targetWt === meta.repoRoot) throw new ProtocolError('E_FORBIDDEN', 'cannot remove main repository checkout')
+          const listed = await execRemoteWorktreeList()
+          const match = listed.worktrees.find((w) => posix.normalize(w.path) === posix.normalize(targetWt))
+          if (!match) {
+            throw new ProtocolError('E_NOT_FOUND', `linked remote worktree not found: ${targetWt}`, { worktreePath: targetWt })
+          }
+          if (match.locked && !p.force) {
+            throw new ProtocolError('E_WORKTREE_BUSY', 'remote worktree is locked; unlock or pass force after confirmation', { worktreePath: targetWt })
+          }
+          if (p.deleteBranch && p.branchName && (!match.branch || p.branchName !== match.branch)) {
+            throw new ProtocolError('E_FORBIDDEN', `refusing to delete branch "${p.branchName}" not checked out by target worktree`, {
+              worktreePath: targetWt,
+              requestedBranch: p.branchName,
+              worktreeBranch: match.branch,
+            })
+          }
+          const rmArgs = p.force ? ['worktree', 'remove', '--force', '--', targetWt] : ['worktree', 'remove', '--', targetWt]
+          const rm = await runRemoteGit(meta.repoRoot, rmArgs, true)
+          if (rm.code !== 0) {
+            const msg = (rm.stderr || rm.stdout).trim()
+            if (/contains modified or untracked|locked/i.test(msg)) throw new ProtocolError('E_WORKTREE_BUSY', msg)
+            throw new ProtocolError('E_VALIDATION', `remote git worktree remove failed: ${msg}`)
+          }
+          let branchDeleted = false
+          const branchToDelete = match.branch ?? undefined
+          if (p.deleteBranch && branchToDelete && isSafeGitRef(branchToDelete)) {
+            const d = await runRemoteGit(meta.repoRoot, ['branch', p.force ? '-D' : '-d', '--', branchToDelete], true)
+            branchDeleted = d.code === 0
+          }
+          return { verb: 'git.worktree.remove', repoRoot: meta.repoRoot, worktreePath: targetWt, removed: true, branchDeleted }
+        }
+        case 'git.diff': {
+          const safePaths = await guardRemoteRelPaths(p.paths)
+          const flags = ['diff', '--no-ext-diff', '--no-textconv', '--no-color', ...(p.staged ? ['--cached'] : []), ...(p.baseRef ? [p.baseRef] : [])]
+          const tail = safePaths.length ? ['--', ...safePaths] : ['--']
+          const [d, s] = await Promise.all([runRemoteGit(meta.repoRoot, [...flags, ...tail]), runRemoteGit(meta.repoRoot, [...flags, '--stat', ...tail])])
+          const capped = truncateRemoteUtf8(d.stdout, p.maxBytes ?? 262_144)
+          return { verb: 'git.diff', repoRoot: meta.repoRoot, diff: capped.text, stat: s.stdout.trim(), truncated: capped.truncated, bytes: capped.bytes }
+        }
+        case 'git.branches': {
+          const refs = p.includeRemote ? ['refs/heads', 'refs/remotes'] : ['refs/heads']
+          const res = await runRemoteGit(meta.repoRoot, ['for-each-ref', '--format=%(HEAD)%09%(refname)%09%(refname:short)%09%(objectname)%09%(upstream:short)', ...refs])
+          let currentBranch: string | null = null
+          const branches: Array<{ name: string; current: boolean; remote: boolean; headSha: string; upstream?: string | null }> = []
+          for (const raw of res.stdout.split(/\r?\n/)) {
+            if (!raw.trim()) continue
+            const [hm = '', full = '', short = '', sha = '', up = ''] = raw.split('\t')
+            const current = hm.trim() === '*'
+            if (current) currentBranch = short
+            branches.push({ name: short, current, remote: full.startsWith('refs/remotes/'), headSha: sha, upstream: up || null })
+          }
+          return { verb: 'git.branches', repoRoot: meta.repoRoot, currentBranch, branches }
+        }
+        case 'git.log':
+          return execRemoteLog(p.baseRef, p.ref, p.limit)
+        case 'git.commit': {
+          const safePaths = await guardRemoteRelPaths(p.paths)
+          if (safePaths.length) await runRemoteGit(meta.repoRoot, ['add', '--', ...safePaths])
+          else if (p.stageAll) await runRemoteGit(meta.repoRoot, ['add', '-A'])
+          const cachedCheck = await runRemoteGit(meta.repoRoot, ['diff', '--cached', '--quiet'], true)
+          if (cachedCheck.code === 0) {
+            throw new ProtocolError('E_VALIDATION', 'no staged changes to commit')
+          }
+          const localName = (await runRemoteGit(meta.repoRoot, ['config', '--local', '--get', 'user.name'], true)).stdout.trim()
+          const localEmail = (await runRemoteGit(meta.repoRoot, ['config', '--local', '--get', 'user.email'], true)).stdout.trim()
+          const name = p.authorName ?? (localName || 'AnywhereAI')
+          const email = p.authorEmail ?? (localEmail || 'anywhereai@local')
+          const cm = await runRemoteGit(meta.repoRoot, ['-c', `user.name=${name}`, '-c', `user.email=${email}`, 'commit', '-m', p.message, '--'])
+          const sha = (await runRemoteGit(meta.repoRoot, ['rev-parse', 'HEAD'])).stdout.trim()
+          const br = await runRemoteGit(meta.repoRoot, ['symbolic-ref', '--short', 'HEAD'], true)
+          return { verb: 'git.commit', repoRoot: meta.repoRoot, branch: br.code === 0 ? br.stdout.trim() : null, commitSha: sha, summary: cm.stdout.trim().slice(0, 500) }
+        }
+        case 'git.push': {
+          if (!isSafeGitRemoteUrl(p.remoteUrl, { allowLoopbackHttp: false })) {
+            throw new ProtocolError('E_FORBIDDEN', 'remoteUrl must be an explicit HTTPS URL with no embedded credentials or private/loopback host')
+          }
+          const remoteBranch = p.remoteBranch ?? p.branchName
+          const refspec = `refs/heads/${p.branchName}:refs/heads/${remoteBranch}`
+          const secrets = p.oauthToken ? [p.oauthToken] : []
+          if (p.oauthToken) {
+            const oauthUser = p.oauthUsername || 'x-access-token'
+            const remotePushCmd = [
+              'set -eu',
+              'umask 077',
+              'IFS= read -r AA_GIT_OAUTH_TOKEN',
+              'export AA_GIT_OAUTH_TOKEN',
+              `export AA_GIT_OAUTH_USER=${shellQuote(oauthUser)}`,
+              'd=$(mktemp -d "${TMPDIR:-/tmp}/aa-git-askpass-XXXXXX")',
+              'trap \'rm -rf "$d"\' EXIT INT TERM HUP',
+              'cat >"$d/askpass.sh" <<\'EOF\'',
+              '#!/bin/sh',
+              'case "$1" in',
+              '  *[Uu]sername*) printf "%s\\n" "$AA_GIT_OAUTH_USER" ;;',
+              '  *) printf "%s\\n" "$AA_GIT_OAUTH_TOKEN" ;;',
+              'esac',
+              'EOF',
+              'chmod 700 "$d/askpass.sh"',
+              `${envPrefix} GIT_ASKPASS="$d/askpass.sh" git -C ${shellQuote(meta.repoRoot)} ${HARDENED_GIT_BASE_ARGS.map(shellQuote).join(' ')} -c "core.askPass=$d/askpass.sh" push ${p.setUpstream ? '--set-upstream ' : ''}-- ${shellQuote(p.remoteUrl)} ${shellQuote(refspec)}`,
+            ].join('\n')
+            let res: { code: number | null; stdout: string; stderr: string }
+            try {
+              res = await transport.execShell(remotePushCmd, { stdin: `${p.oauthToken}\n`, timeoutMs: 60_000 })
+            } catch (err) {
+              throw new ProtocolError('E_VALIDATION', `remote git push failed: ${scrubSecrets(err instanceof Error ? err.message : String(err), secrets).slice(0, 1_500)}`)
+            }
+            if (res.code !== 0) {
+              throw new ProtocolError('E_VALIDATION', `remote git push failed: ${scrubSecrets((res.stderr || res.stdout).trim(), secrets).slice(0, 1_500)}`)
+            }
+            return { verb: 'git.push', repoRoot: meta.repoRoot, branchName: p.branchName, remoteBranch, pushed: true, summary: scrubSecrets((res.stderr || res.stdout || 'pushed').trim(), secrets).slice(0, 500) }
+          }
+          const res = await runRemoteGit(meta.repoRoot, ['push', ...(p.setUpstream ? ['--set-upstream'] : []), '--', p.remoteUrl, refspec])
+          return { verb: 'git.push', repoRoot: meta.repoRoot, branchName: p.branchName, remoteBranch, pushed: true, summary: scrubSecrets((res.stderr || res.stdout || 'pushed').trim(), secrets).slice(0, 500) }
+        }
+        case 'git.pr.prepare': {
+          const st = await execRemoteStatus()
+          const headBranch = p.headBranch ?? st.branch
+          if (!headBranch) throw new ProtocolError('E_VALIDATION', 'detached HEAD requires explicit headBranch')
+          const headSha = (await runRemoteGit(meta.repoRoot, ['rev-parse', '--verify', '--end-of-options', `${headBranch}^{commit}`])).stdout.trim()
+          const cnt = (await runRemoteGit(meta.repoRoot, ['rev-list', '--left-right', '--count', `${p.baseRef}...${headBranch}`])).stdout.trim().split(/\s+/)
+          const logRes = await execRemoteLog(p.baseRef, headBranch, 50)
+          const [d, s] = await Promise.all([
+            runRemoteGit(meta.repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', `${p.baseRef}...${headBranch}`, '--']),
+            runRemoteGit(meta.repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--stat', `${p.baseRef}...${headBranch}`, '--']),
+          ])
+          const capped = truncateRemoteUtf8(d.stdout, p.maxDiffBytes ?? 262_144)
+          return {
+            verb: 'git.pr.prepare',
+            repoRoot: meta.repoRoot,
+            baseRef: p.baseRef,
+            headBranch,
+            headSha,
+            ahead: Number(cnt[1] ?? '0') || 0,
+            behind: Number(cnt[0] ?? '0') || 0,
+            dirty: st.dirty,
+            commits: logRes.commits,
+            stat: s.stdout.trim(),
+            diff: capped.text,
+            diffTruncated: capped.truncated,
+          }
+        }
       }
     },
   }

@@ -9,6 +9,7 @@ import { z } from 'zod'
 import { Id, ProtocolError, isSafeSduiApiPath, issuesOf, type JsonValue } from '@anywhereai/protocol'
 import type { Principal } from '../../auth/service.ts'
 import { compilePrompt } from '../prompt-compiler.ts'
+import { freezeVerifiedContext, sanitizeCapabilityPayload } from './capability-registry.ts'
 import { assertDevDirsWithinAllowedRoots, loadDevPluginsFromDirs } from './dev-loader.ts'
 import type { PluginMcpGateway } from './mcp-gateway.ts'
 import type { PluginManager } from './manager.ts'
@@ -467,6 +468,7 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
       pluginId: id,
       navItems: (ui?.navItems ?? []).filter((n) => Boolean(n.sdui)).map((n) => ({ id: n.id, label: n.label, route: n.route, sdui: n.sdui })),
       inspectorTabs: (ui?.inspectorTabs ?? []).filter((t) => Boolean(t.sdui)).map((t) => ({ id: t.id, title: t.title, order: t.order, when: t.when, sdui: t.sdui })),
+      draftSessionOptions: ui?.draftSessionOptions ?? [],
       homeWidgets: (ui?.homeWidgets ?? []).filter((w) => Boolean(w.sdui)).map((w) => ({ id: w.id, title: w.title, defaultSize: w.defaultSize, sdui: w.sdui })),
       settingsSections: (ui?.settingsSections ?? []).filter((s) => Boolean(s.sdui)).map((s) => ({ id: s.id, title: s.title, group: s.group, sdui: s.sdui })),
     }
@@ -486,19 +488,29 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
     if (!rec.enabled) {
       throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${id}" is disabled or uninstalled`, { pluginId: id })
     }
-    // Try registered in-process HTTP/SDUI handler first (`http:<METHOD>:<path>` or `http:<path>`), then Sidecar RPC `http.handle`.
+    if (rec.trustTier !== 'official' && !(rec.manifest.permissions ?? []).includes('routes:http')) {
+      throw new ProtocolError('E_FORBIDDEN', `plugin "${id}" lacks required permission "routes:http"`, {
+        pluginId: id,
+        permission: 'routes:http',
+      })
+    }
+    const safeQuery = (sanitizeCapabilityPayload(req.query ?? {}) ?? {}) as Record<string, unknown>
+    const safeBody = (sanitizeCapabilityPayload(req.body ?? {}) ?? {}) as Record<string, unknown>
+    // Try registered in-process HTTP/SDUI handler first (`http:<METHOD>:<path>`, `http:<path>`, or wildcard `http:*`), then Sidecar RPC `http.handle`.
     const inProcHandler =
       plugins.getToolHandler(id, `http:${method}:${subPath}`)
       ?? plugins.getToolHandler(id, `http:${subPath}`)
+      ?? plugins.getToolHandler(id, `http:${method}:*`)
+      ?? plugins.getToolHandler(id, 'http:*')
     if (inProcHandler) {
       return inProcHandler(
         {
           method,
           path: subPath,
-          query: (req.query ?? {}) as Record<string, unknown>,
-          body: (req.body ?? {}) as Record<string, unknown>,
+          query: safeQuery,
+          body: safeBody,
         },
-        { callerActor: 'kernel' },
+        freezeVerifiedContext({ callerActor: `plugin:${id}` }),
       )
     }
     const sidecars = d.sidecars ?? plugins.sidecars
@@ -506,8 +518,8 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
       return sidecars.callMethod(id, 'http.handle', {
         method,
         path: subPath,
-        query: (req.query ?? {}) as Record<string, unknown>,
-        body: (req.body ?? {}) as Record<string, unknown>,
+        query: safeQuery,
+        body: safeBody,
       })
     }
     throw new ProtocolError('E_NOT_FOUND', `plugin "${id}" has no handler for ${method} /api/${subPath}`, {

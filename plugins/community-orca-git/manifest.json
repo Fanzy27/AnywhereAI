@@ -1,0 +1,989 @@
+{
+  "id": "community.orca-git",
+  "slug": "orcagit",
+  "version": "0.9.0",
+  "pluginApiVersion": "0.2-beta",
+  "displayName": {
+    "zh": "Orca Git & Worktree 工作流",
+    "en": "Orca Git & Worktree DevOps"
+  },
+  "description": {
+    "zh": "每会话隔离 Git Worktree、纯 SDUI Worktree & PR 面板、安全 Git 动词与每项目 PR 审查 Bot（v0.9 纯 SDUI 版）。",
+    "en": "Isolated git worktrees per session, pure sdui/1 Worktree & PR inspector tab, hardened git verbs, and per-project PR Reviewer Bot (v0.9)."
+  },
+  "author": {
+    "name": "AnywhereAI Community",
+    "url": "https://github.com/Fanzy27/anywhereai-plugins"
+  },
+  "license": "Apache-2.0",
+  "icon": "git-branch",
+  "distribution": {
+    "builtin": false,
+    "recommended": false,
+    "category": "devtools"
+  },
+  "engines": {
+    "anywhereai": ">=0.2.0-0",
+    "protocolFeatures": [
+      "plugins.v1",
+      "bot.templates.v1",
+      "device.verbs.git.v1"
+    ]
+  },
+  "runtime": {
+    "core": {
+      "kind": "out-of-proc-sidecar",
+      "stateScope": "device_workspace",
+      "defaultPlacement": "device-workspace",
+      "transport": "stdio",
+      "command": "node",
+      "args": [
+        "./sidecar.mjs"
+      ],
+      "idleSuspendSec": 600,
+      "memoryLimitMb": 160
+    },
+    "web": {
+      "tier": "sdui",
+      "sduiFile": "./manifest.json"
+    }
+  },
+  "permissions": [
+    "storage:kv",
+    "storage:sqlite",
+    {
+      "kind": "network:outbound",
+      "domains": [
+        "api.github.com",
+        "gitlab.com"
+      ]
+    },
+    {
+      "kind": "oauth:connector",
+      "providers": [
+        "github",
+        "gitlab"
+      ]
+    },
+    "routes:http",
+    "session:read",
+    "session:lifecycle",
+    "workspace:allocate",
+    {
+      "kind": "device:verbs",
+      "verbs": [
+        "git.worktree",
+        "git.inspect",
+        "git.push",
+        "workspace.read_meta"
+      ]
+    },
+    "bot:register",
+    "ai:inject:bots",
+    "ai:inject:user-sessions",
+    {
+      "kind": "capability:consume",
+      "capability": "inbox.cards"
+    },
+    {
+      "kind": "capability:consume",
+      "capability": "daily.todos"
+    }
+  ],
+  "capabilities": {
+    "provides": [
+      {
+        "id": "git.devops",
+        "version": "0.9.0",
+        "methods": [
+          "listWorktrees",
+          "getSessionBranch",
+          "preparePr"
+        ]
+      }
+    ],
+    "optional": [
+      {
+        "capability": "inbox.cards",
+        "versionRange": "^1.0.0"
+      },
+      {
+        "capability": "daily.todos",
+        "versionRange": "^1.0.0"
+      }
+    ]
+  },
+  "contributes": {
+    "ui": {
+      "draftSessionOptions": [
+        {
+          "id": "worktree-opts",
+          "label": {
+            "zh": "隔离 Git Worktree",
+            "en": "Isolated Git Worktree"
+          },
+          "icon": "git-fork",
+          "when": {
+            "workspaceContains": [
+              ".git"
+            ]
+          },
+          "fields": {
+            "useWorktree": {
+              "type": "boolean",
+              "title": {
+                "zh": "使用独立 Git Worktree 分支",
+                "en": "Use isolated git worktree"
+              },
+              "default": false,
+              "uiWidget": "toggle"
+            },
+            "baseRef": {
+              "type": "string",
+              "title": {
+                "zh": "基准分支",
+                "en": "Base branch / ref"
+              },
+              "default": "HEAD",
+              "uiWidget": "text"
+            },
+            "branchName": {
+              "type": "string",
+              "title": {
+                "zh": "分支名（可选）",
+                "en": "Branch name (optional)"
+              },
+              "uiWidget": "text"
+            },
+            "forkDirty": {
+              "type": "boolean",
+              "title": {
+                "zh": "复制未提交改动",
+                "en": "Fork uncommitted changes"
+              },
+              "default": false,
+              "uiWidget": "toggle"
+            }
+          }
+        }
+      ],
+      "inspectorTabs": [
+        {
+          "id": "worktree-pr",
+          "title": {
+            "zh": "Worktree & PR",
+            "en": "Worktree & PR"
+          },
+          "icon": "git-branch",
+          "order": 25,
+          "when": {
+            "surfaces": [
+              "chat"
+            ]
+          },
+          "keepMounted": false,
+          "sdui": {
+            "schemaVersion": "sdui/1",
+            "dataEndpoint": "sessions/:sessionId/worktree-pr",
+            "root": {
+              "type": "Tabs",
+              "tabs": [
+                {
+                  "id": "status",
+                  "label": {
+                    "zh": "状态与 Diff",
+                    "en": "Status & Diff"
+                  },
+                  "content": {
+                    "type": "Stack",
+                    "direction": "col",
+                    "gap": "md",
+                    "children": [
+                      {
+                        "type": "Grid",
+                        "cols": 3,
+                        "children": [
+                          {
+                            "type": "StatMetric",
+                            "label": {
+                              "zh": "当前分支",
+                              "en": "Branch"
+                            },
+                            "value": "$.branch",
+                            "tone": "ok"
+                          },
+                          {
+                            "type": "StatMetric",
+                            "label": {
+                              "zh": "未提交改动",
+                              "en": "Changed Files"
+                            },
+                            "value": "$.changedCount",
+                            "tone": "warn"
+                          },
+                          {
+                            "type": "StatMetric",
+                            "label": {
+                              "zh": "领先 / 落后",
+                              "en": "Ahead / Behind"
+                            },
+                            "value": "$.aheadBehind",
+                            "tone": "neutral"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "KeyValueList",
+                        "items": [
+                          {
+                            "label": {
+                              "zh": "基线分支",
+                              "en": "Base Ref"
+                            },
+                            "value": "$.baseRef",
+                            "mono": true
+                          },
+                          {
+                            "label": {
+                              "zh": "工作区路径",
+                              "en": "Worktree Path"
+                            },
+                            "value": "$.worktreePath",
+                            "mono": true
+                          },
+                          {
+                            "label": {
+                              "zh": "分配状态",
+                              "en": "Allocation"
+                            },
+                            "value": "$.allocationStatus"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "CodeDiffBlock",
+                        "diffPath": "$.unifiedDiff",
+                        "language": "diff",
+                        "maxLines": 200
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "worktrees",
+                  "label": {
+                    "zh": "Worktrees",
+                    "en": "Worktrees"
+                  },
+                  "content": {
+                    "type": "Stack",
+                    "direction": "col",
+                    "gap": "md",
+                    "children": [
+                      {
+                        "type": "DataList",
+                        "itemsPath": "$.worktrees",
+                        "itemTemplate": {
+                          "type": "Stack",
+                          "direction": "row",
+                          "gap": "sm",
+                          "children": [
+                            {
+                              "type": "Stack",
+                              "direction": "col",
+                              "gap": "xs",
+                              "children": [
+                                {
+                                  "type": "Text",
+                                  "value": "$.branch",
+                                  "variant": "title",
+                                  "maxLines": 1
+                                },
+                                {
+                                  "type": "Text",
+                                  "value": "$.worktreePath",
+                                  "variant": "mono",
+                                  "maxLines": 1
+                                }
+                              ]
+                            },
+                            {
+                              "type": "Badge",
+                              "label": "$.status",
+                              "tone": "info"
+                            },
+                            {
+                              "type": "ActionButton",
+                              "label": {
+                                "zh": "移除",
+                                "en": "Remove"
+                              },
+                              "action": {
+                                "kind": "api",
+                                "method": "POST",
+                                "path": "sessions/:sessionId/worktrees/$.id/remove",
+                                "bodyTemplate": {
+                                  "confirmDestructive": true
+                                },
+                                "confirm": {
+                                  "zh": "确认移除该 Worktree？",
+                                  "en": "Remove this git worktree?"
+                                }
+                              },
+                              "variant": "danger"
+                            }
+                          ]
+                        },
+                        "searchable": true,
+                        "emptyText": {
+                          "zh": "当前项目暂无活跃隔离 Worktree",
+                          "en": "No active isolated worktrees yet"
+                        }
+                      },
+                      {
+                        "type": "Form",
+                        "fields": {
+                          "branchName": {
+                            "type": "string",
+                            "title": {
+                              "zh": "新分支名",
+                              "en": "Branch Name"
+                            },
+                            "uiWidget": "text"
+                          },
+                          "baseRef": {
+                            "type": "string",
+                            "title": {
+                              "zh": "基线引用",
+                              "en": "Base Ref"
+                            },
+                            "default": "HEAD",
+                            "uiWidget": "text"
+                          },
+                          "forkDirty": {
+                            "type": "boolean",
+                            "title": {
+                              "zh": "复制未提交改动（只读 stash create）",
+                              "en": "Fork uncommitted changes (read-only stash create)"
+                            },
+                            "default": false,
+                            "uiWidget": "toggle"
+                          }
+                        },
+                        "submitLabel": {
+                          "zh": "创建隔离 Worktree",
+                          "en": "Create Worktree"
+                        },
+                        "submitAction": {
+                          "kind": "api",
+                          "method": "POST",
+                          "path": "sessions/:sessionId/worktrees",
+                          "bodyTemplate": {
+                            "branchName": "$.branchName",
+                            "baseRef": "$.baseRef",
+                            "forkDirty": "$.forkDirty"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "pr",
+                  "label": {
+                    "zh": "提交与 PR",
+                    "en": "Commit & PR"
+                  },
+                  "content": {
+                    "type": "Stack",
+                    "direction": "col",
+                    "gap": "md",
+                    "children": [
+                      {
+                        "type": "Form",
+                        "fields": {
+                          "message": {
+                            "type": "string",
+                            "title": {
+                              "zh": "提交说明",
+                              "en": "Commit Message"
+                            },
+                            "uiWidget": "textarea"
+                          },
+                          "stageAll": {
+                            "type": "boolean",
+                            "title": {
+                              "zh": "暂存全部改动",
+                              "en": "Stage all changes"
+                            },
+                            "default": true,
+                            "uiWidget": "toggle"
+                          }
+                        },
+                        "submitLabel": {
+                          "zh": "提交改动",
+                          "en": "Commit Changes"
+                        },
+                        "submitAction": {
+                          "kind": "api",
+                          "method": "POST",
+                          "path": "sessions/:sessionId/commit",
+                          "bodyTemplate": {
+                            "message": "$.message",
+                            "stageAll": "$.stageAll"
+                          }
+                        }
+                      },
+                      {
+                        "type": "Form",
+                        "fields": {
+                          "remoteUrl": {
+                            "type": "string",
+                            "title": {
+                              "zh": "远端 HTTPS 仓库地址",
+                              "en": "Remote HTTPS URL"
+                            },
+                            "uiWidget": "text"
+                          },
+                          "remoteBranch": {
+                            "type": "string",
+                            "title": {
+                              "zh": "远端分支名（可选）",
+                              "en": "Remote Branch (optional)"
+                            },
+                            "uiWidget": "text"
+                          }
+                        },
+                        "submitLabel": {
+                          "zh": "推送当前分支",
+                          "en": "Push Branch"
+                        },
+                        "submitAction": {
+                          "kind": "api",
+                          "method": "POST",
+                          "path": "sessions/:sessionId/push",
+                          "bodyTemplate": {
+                            "remoteUrl": "$.remoteUrl",
+                            "remoteBranch": "$.remoteBranch"
+                          },
+                          "confirm": {
+                            "zh": "确认将当前 Worktree 分支推送至远端？",
+                            "en": "Push the current worktree branch to remote?"
+                          }
+                        }
+                      },
+                      {
+                        "type": "Form",
+                        "fields": {
+                          "title": {
+                            "type": "string",
+                            "title": {
+                              "zh": "PR 标题",
+                              "en": "PR Title"
+                            },
+                            "uiWidget": "text"
+                          },
+                          "baseRef": {
+                            "type": "string",
+                            "title": {
+                              "zh": "目标分支",
+                              "en": "Target Base Branch"
+                            },
+                            "default": "main",
+                            "uiWidget": "text"
+                          },
+                          "body": {
+                            "type": "string",
+                            "title": {
+                              "zh": "PR 描述",
+                              "en": "PR Description"
+                            },
+                            "uiWidget": "textarea"
+                          }
+                        },
+                        "submitLabel": {
+                          "zh": "准备并创建 PR",
+                          "en": "Prepare & Open PR"
+                        },
+                        "submitAction": {
+                          "kind": "api",
+                          "method": "POST",
+                          "path": "sessions/:sessionId/pr",
+                          "bodyTemplate": {
+                            "title": "$.title",
+                            "baseRef": "$.baseRef",
+                            "body": "$.body"
+                          },
+                          "confirm": {
+                            "zh": "确认创建 Pull Request？",
+                            "en": "Create this Pull Request?"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "botTemplates": [
+      {
+        "key": "reviewer",
+        "defaultName": {
+          "zh": "代码审查员",
+          "en": "PR Reviewer"
+        },
+        "defaultRole": {
+          "zh": "审查 PR Diff、安全边界与测试覆盖并发表结构化评审意见",
+          "en": "Review PR diffs for security, regressions, and test coverage"
+        },
+        "cardinality": "per_project",
+        "autoProvision": false,
+        "nativeToolPolicy": "readonly_sandbox",
+        "headless": true,
+        "executionStance": "scoped_mcp_only",
+        "allowExternalMcpRelay": false,
+        "sessionMode": "ephemeral_worker",
+        "baseSystemPrompt": {
+          "zh": "你是严格的代码审查员。通过 {{tool:worktree_status}} / {{tool:worktree_diff}} / {{tool:prepare_pr}} 检查变更，仅使用 {{tool:post_review_comment}} 对当前绑定 PR 发表结构化评审意见（批准/合并须由人工显式确认）。",
+          "en": "You are a strict PR reviewer. Inspect diffs via {{tool:worktree_status}} / {{tool:worktree_diff}} / {{tool:prepare_pr}} and post structured review comments via {{tool:post_review_comment}} (approvals require explicit human confirmation)."
+        },
+        "defaultToolGrants": {
+          "pluginTools": [
+            "worktree_status",
+            "worktree_diff",
+            "prepare_pr",
+            "post_review_comment"
+          ],
+          "optionalCapabilityTools": [
+            {
+              "capability": "inbox.cards",
+              "tools": [
+                "review_request"
+              ]
+            }
+          ]
+        },
+        "triggers": [
+          {
+            "kind": "manual"
+          },
+          {
+            "kind": "event",
+            "eventName": "orcagit:pr.opened"
+          }
+        ]
+      }
+    ],
+    "tools": [
+      {
+        "name": "worktree_status",
+        "description": "Inspect current session git worktree branch, ahead/behind counts, and dirty files.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "repoPath": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "tier": "read",
+        "executor": {
+          "kind": "device_verb",
+          "verb": "git.status"
+        },
+        "recommendedTargets": {
+          "scopes": [
+            "workspace_sessions",
+            "plugin_bots"
+          ],
+          "botTemplates": [
+            "community.orca-git:reviewer"
+          ],
+          "workspaceContains": [
+            ".git"
+          ]
+        }
+      },
+      {
+        "name": "worktree_diff",
+        "description": "Inspect unified diff and diffstat of the current session git worktree.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "repoPath": {
+              "type": "string"
+            },
+            "baseRef": {
+              "type": "string"
+            },
+            "staged": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        "tier": "read",
+        "executor": {
+          "kind": "device_verb",
+          "verb": "git.diff"
+        },
+        "recommendedTargets": {
+          "scopes": [
+            "workspace_sessions",
+            "plugin_bots"
+          ],
+          "botTemplates": [
+            "community.orca-git:reviewer"
+          ],
+          "workspaceContains": [
+            ".git"
+          ]
+        }
+      },
+      {
+        "name": "list_worktrees",
+        "description": "List git worktrees attached to the current repository.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "repoPath": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "tier": "read",
+        "stewardControlPlane": true,
+        "executor": {
+          "kind": "device_verb",
+          "verb": "git.worktree.list"
+        },
+        "recommendedTargets": {
+          "scopes": [
+            "workspace_sessions",
+            "plugin_bots"
+          ],
+          "botTemplates": [
+            "community.orca-git:reviewer"
+          ],
+          "workspaceContains": [
+            ".git"
+          ]
+        }
+      },
+      {
+        "name": "list_branches",
+        "description": "List local and optional remote git branches.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "repoPath": {
+              "type": "string"
+            },
+            "includeRemote": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        "tier": "read",
+        "executor": {
+          "kind": "device_verb",
+          "verb": "git.branches"
+        },
+        "recommendedTargets": {
+          "scopes": [
+            "workspace_sessions"
+          ],
+          "workspaceContains": [
+            ".git"
+          ]
+        }
+      },
+      {
+        "name": "prepare_pr",
+        "description": "Collect commits, diffstat, and bounded unified diff against baseRef to prepare a PR.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "repoPath": {
+              "type": "string"
+            },
+            "baseRef": {
+              "type": "string"
+            },
+            "headBranch": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "baseRef"
+          ],
+          "additionalProperties": false
+        },
+        "tier": "read",
+        "executor": {
+          "kind": "device_verb",
+          "verb": "git.pr.prepare"
+        },
+        "recommendedTargets": {
+          "scopes": [
+            "workspace_sessions",
+            "plugin_bots"
+          ],
+          "botTemplates": [
+            "community.orca-git:reviewer"
+          ],
+          "workspaceContains": [
+            ".git"
+          ]
+        }
+      },
+      {
+        "name": "commit_worktree",
+        "description": "Stage and commit changes strictly inside the session-bound isolated git worktree.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "repoPath": {
+              "type": "string"
+            },
+            "branchName": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1
+            },
+            "stageAll": {
+              "type": "boolean"
+            },
+            "paths": {
+              "type": "array"
+            },
+            "force": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "message"
+          ],
+          "additionalProperties": false
+        },
+        "tier": "act",
+        "taintPolicy": "safe_scoped_sink",
+        "taintScope": {
+          "boundary": "bound_worktree",
+          "pathArgKeys": [
+            "repoPath"
+          ],
+          "branchArgKeys": [
+            "branchName"
+          ],
+          "forbidTrueArgKeys": [
+            "force"
+          ]
+        },
+        "executor": {
+          "kind": "device_verb",
+          "verb": "git.commit"
+        },
+        "recommendedTargets": {
+          "scopes": [
+            "workspace_sessions"
+          ],
+          "workspaceContains": [
+            ".git"
+          ]
+        }
+      },
+      {
+        "name": "post_review_comment",
+        "description": "Post non-destructive PR review comments strictly scoped to the triggering (repo, prNumber).",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string"
+            },
+            "prNumber": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "verdict": {
+              "type": "string",
+              "enum": [
+                "COMMENT",
+                "APPROVE",
+                "REQUEST_CHANGES"
+              ]
+            },
+            "summary": {
+              "type": "string",
+              "minLength": 1
+            },
+            "comments": {
+              "type": "array"
+            }
+          },
+          "required": [
+            "prNumber",
+            "summary"
+          ],
+          "additionalProperties": false
+        },
+        "tier": "act",
+        "taintPolicy": "safe_scoped_sink",
+        "taintScope": {
+          "boundary": "bound_pr",
+          "repoArgKeys": [
+            "repo"
+          ],
+          "prNumberArgKeys": [
+            "prNumber"
+          ],
+          "verdictArgKey": "verdict",
+          "allowedVerdicts": [
+            "COMMENT"
+          ]
+        },
+        "idempotent": true,
+        "executor": {
+          "kind": "sidecar_mcp",
+          "toolName": "post_review_comment"
+        },
+        "recommendedTargets": {
+          "scopes": [
+            "plugin_bots",
+            "workspace_sessions"
+          ],
+          "botTemplates": [
+            "community.orca-git:reviewer"
+          ]
+        }
+      },
+      {
+        "name": "push_branch",
+        "description": "Push the session worktree branch via hardened git.push (requires human confirmation under external taint).",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "repoPath": {
+              "type": "string"
+            },
+            "remoteUrl": {
+              "type": "string"
+            },
+            "branchName": {
+              "type": "string"
+            },
+            "remoteBranch": {
+              "type": "string"
+            },
+            "setUpstream": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "remoteUrl",
+            "branchName"
+          ],
+          "additionalProperties": false
+        },
+        "tier": "act",
+        "taintPolicy": "strict_confirm",
+        "executor": {
+          "kind": "device_verb",
+          "verb": "git.push"
+        },
+        "recommendedTargets": {
+          "scopes": [
+            "workspace_sessions"
+          ],
+          "workspaceContains": [
+            ".git"
+          ]
+        }
+      },
+      {
+        "name": "submit_pr_verdict",
+        "description": "Submit APPROVE or REQUEST_CHANGES verdict on a PR (always requires human confirmation under external taint).",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string"
+            },
+            "prNumber": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "verdict": {
+              "type": "string",
+              "enum": [
+                "APPROVE",
+                "REQUEST_CHANGES"
+              ]
+            },
+            "body": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "prNumber",
+            "verdict"
+          ],
+          "additionalProperties": false
+        },
+        "tier": "act",
+        "taintPolicy": "strict_confirm",
+        "idempotent": true,
+        "executor": {
+          "kind": "sidecar_mcp",
+          "toolName": "submit_pr_verdict"
+        },
+        "recommendedTargets": {
+          "scopes": [
+            "plugin_bots",
+            "workspace_sessions"
+          ],
+          "botTemplates": [
+            "community.orca-git:reviewer"
+          ]
+        }
+      }
+    ],
+    "prompts": [
+      {
+        "id": "git-worktree-discipline",
+        "channel": "static_system",
+        "priority": 120,
+        "semanticTags": [
+          "git_workflow",
+          "worktree"
+        ],
+        "tokenBudget": {
+          "maxTokens": 180,
+          "overflow": "truncate"
+        },
+        "recommendedTargets": {
+          "scopes": [
+            "workspace_sessions"
+          ],
+          "workspaceContains": [
+            ".git"
+          ]
+        },
+        "template": {
+          "zh": "Orca Git 插件已启用：在独立 Git Worktree 分支中开发时，通过 {{tool:worktree_status}} 与 {{tool:worktree_diff}} 核对改动，禁止强推 main/master，完成后通过 {{tool:prepare_pr}} 准备 PR 审查。",
+          "en": "Orca Git active: inspect changes via {{tool:worktree_status}} and {{tool:worktree_diff}}, never force-push main/master, and prepare PRs via {{tool:prepare_pr}}."
+        }
+      }
+    ]
+  }
+}

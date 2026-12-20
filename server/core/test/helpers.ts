@@ -96,6 +96,8 @@ export class TestDevice {
   tools: unknown[] | undefined
   /** optional extra `node.hello.meta` fields (e.g. `machineFingerprint` or `ssh-relay` metadata) */
   meta: Record<string, unknown> | undefined
+  /** optional override for `node.hello.paths` */
+  paths: NodeHello['paths'] | undefined
   /** optional protocol feature flags advertised in `core.hello` (defaults to current DeviceNode features unless overridden) */
   features: string[] | undefined
   constructor(env: Env, token: string, name = 'test-dev') { this.env = env; this.token = token; this.name = name }
@@ -110,10 +112,11 @@ export class TestDevice {
   }
   hello(revision = 1) {
     const base = nodeHello(this.name, revision, this.agents, this.tools ?? [])
-    const node = this.meta ? { ...base, meta: { ...(base.meta ?? {}), ...this.meta } } : base
+    const withPaths = this.paths ? { ...base, paths: this.paths } : base
+    const node = this.meta ? { ...withPaths, meta: { ...(withPaths.meta ?? {}), ...this.meta } } : withPaths
     const advertisedFeatures = this.features !== undefined
       ? this.features
-      : [FEATURES.eventsAfter, FEATURES.lease, FEATURES.deliver, FEATURES.idempotency, FEATURES.pluginsV1, FEATURES.botTemplatesV1]
+      : [FEATURES.eventsAfter, FEATURES.lease, FEATURES.deliver, FEATURES.idempotency, FEATURES.pluginsV1, FEATURES.botTemplatesV1, FEATURES.deviceVerbsGitV1]
     return this.rpc('core.hello', {
       protocolVersions: ['1.0'],
       deviceToken: this.token,

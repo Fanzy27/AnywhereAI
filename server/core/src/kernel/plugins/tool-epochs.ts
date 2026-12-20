@@ -26,6 +26,7 @@ import {
   type PluginInjectionScope,
   type PluginToolContribution,
   type PluginTrustTier,
+  type SafeScopedSinkPolicy,
 } from './types.ts'
 
 export interface FrozenPluginToolEntry {
@@ -40,6 +41,8 @@ export interface FrozenPluginToolEntry {
   inputSchema: Record<string, unknown>
   tier: 'none' | 'read' | 'act'
   taintPolicy: 'strict_confirm' | 'safe_scoped_sink'
+  taintScope?: SafeScopedSinkPolicy | undefined
+  executor?: PluginToolContribution['executor'] | undefined
   maxResultBytes?: number | undefined
   schemaTokens: number
 }
@@ -112,6 +115,10 @@ export interface RecordedToolCallAudit {
   status: string
   durationMs: number
   taintLevel?: 'trusted_metadata' | 'user_local' | 'external_untrusted'
+  taintPolicy?: 'strict_confirm' | 'safe_scoped_sink'
+  taintDecision?: string
+  taintBoundary?: string
+  taintReason?: string
 }
 
 export interface SessionInjectionSummary {
@@ -417,6 +424,8 @@ export class ToolEpochService {
         inputSchema: item.tool.inputSchema,
         tier: item.tool.tier,
         taintPolicy: item.tool.taintPolicy ?? 'strict_confirm',
+        ...(item.tool.taintScope ? { taintScope: item.tool.taintScope } : {}),
+        ...(item.tool.executor ? { executor: item.tool.executor } : {}),
         ...(item.tool.maxResultBytes !== undefined ? { maxResultBytes: item.tool.maxResultBytes } : {}),
         schemaTokens,
       })
@@ -724,6 +733,10 @@ export class ToolEpochService {
     status: string
     durationMs: number
     taintLevel?: 'trusted_metadata' | 'user_local' | 'external_untrusted' | undefined
+    taintPolicy?: 'strict_confirm' | 'safe_scoped_sink' | undefined
+    taintDecision?: string | undefined
+    taintBoundary?: string | undefined
+    taintReason?: string | undefined
   }): Promise<void> {
     const now = this.now()
     const entry: RecordedToolCallAudit = {
@@ -736,6 +749,10 @@ export class ToolEpochService {
       status: input.status,
       durationMs: Math.max(0, Math.round(input.durationMs)),
       ...(input.taintLevel ? { taintLevel: input.taintLevel } : {}),
+      ...(input.taintPolicy ? { taintPolicy: input.taintPolicy } : {}),
+      ...(input.taintDecision ? { taintDecision: input.taintDecision } : {}),
+      ...(input.taintBoundary ? { taintBoundary: input.taintBoundary } : {}),
+      ...(input.taintReason ? { taintReason: input.taintReason } : {}),
     }
     await this.db.tx(async (tx) => {
       await tx.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`aa_audit:${input.sessionId}`])

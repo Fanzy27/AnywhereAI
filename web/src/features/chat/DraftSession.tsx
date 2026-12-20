@@ -32,11 +32,17 @@ import { defaultPrefs, type Draft } from './useChatRuns'
 import { normalizeMentionRefs, reconcileMentionReferences } from './mentionRefs'
 import { BrandIcon, Button, Dot, brandOfAgent, cx, platformIcon } from '../../ui'
 import { isBot } from './botUi'
+import {
+  DraftSessionOptionsSlot,
+  buildActiveDraftPluginOptionsPayload,
+  type DraftPluginOptionsMap,
+} from '../plugins/DraftSessionOptionsSlot'
+import { useUiContributions } from '../../kernel/uiRegistry'
 import './chat-draft.css'
 import './chat-ext.css'
 
 /** What the user chose on the draft page; the chat page turns it into a real session in the background. */
-export interface DraftStart { cwd?: string; projectId?: string; permissionMode: 'read' | 'write' | 'full'; model?: string; effort?: string; planMode?: boolean; modeId?: string }
+export interface DraftStart { cwd?: string; projectId?: string; permissionMode: 'read' | 'write' | 'full'; model?: string; effort?: string; planMode?: boolean; modeId?: string; pluginOptions?: DraftPluginOptionsMap }
 
 /** Unsent draft state handed across an in-place agent switch on the draft page. */
 export interface DraftAgentSwitchCarry {
@@ -69,6 +75,7 @@ export function DraftSession({
   initialEffort,
   initialPlanMode,
   initialModeId,
+  initialPluginOptions,
   onStart,
   onSelectAgent,
   onTargetProjectChange,
@@ -94,6 +101,7 @@ export function DraftSession({
   initialEffort?: string
   initialPlanMode?: boolean
   initialModeId?: string
+  initialPluginOptions?: DraftPluginOptionsMap
   /** Send pressed: the chat page enters the conversation at once, then creates the session and delivers the message. */
   onStart: (start: DraftStart, firstMessage: string, attachments?: UserAttachment[], references?: MessageMentionRef[]) => void
   /** Switch to another execution agent while preserving unsent text, attachments, and same-device working directory. */
@@ -167,6 +175,8 @@ export function DraftSession({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftStorageKey])
   const [cwd, setCwd] = useState<string | undefined>(initialCwd ?? lockedProject?.rootPath)
+  const [pluginOptions, setPluginOptions] = useState<DraftPluginOptionsMap>(() => initialPluginOptions ?? {})
+  const uiContrib = useUiContributions()
 
   const deviceProjects = useMemo(
     () => (projects ?? []).filter((p) => p.status !== 'archived' && (!agent.deviceId || p.deviceId === agent.deviceId)),
@@ -177,6 +187,16 @@ export function DraftSession({
     () => resolveDraftMatchedProject({ cwd, deviceProjects, lockedProject }),
     [cwd, deviceProjects, lockedProject],
   )
+  // Reset pluginOptions whenever device, matched project, cwd, or connected Hub changes so stale
+  // worktree/branch selections from another workspace or hub never leak into the next session.
+  const pluginOptionsScopeKey = `${agent.deviceId ?? ''}|${matchedProject?.id ?? ''}|${cwd ?? ''}|${uiContrib.hubUrl ?? ''}`
+  const prevPluginOptionsScopeRef = useRef(pluginOptionsScopeKey)
+  useEffect(() => {
+    if (prevPluginOptionsScopeRef.current !== pluginOptionsScopeKey) {
+      prevPluginOptionsScopeRef.current = pluginOptionsScopeKey
+      setPluginOptions({})
+    }
+  }, [pluginOptionsScopeKey])
 
   useEffect(() => {
     onTargetProjectChange?.(matchedProject?.id ?? null)
@@ -432,6 +452,12 @@ export function DraftSession({
       }
     } catch { /* ignore */ }
     const refs = opts?.references?.length ? opts.references : undefined
+    const activePluginOptions = liveOn && agent.deviceId
+      ? buildActiveDraftPluginOptionsPayload(uiContrib.draftSessionOptions, pluginOptions, {
+          hasProject: Boolean(matchedProject),
+          cwd,
+        })
+      : undefined
     // No waiting here: the chat page opens the conversation immediately, so there is no intermediate "opening" screen.
     onStart(
       {
@@ -442,6 +468,7 @@ export function DraftSession({
         ...(effort ? { effort } : {}),
         ...(planMode ? { planMode: true } : {}),
         ...(modeId ? { modeId } : {}),
+        ...(activePluginOptions ? { pluginOptions: activePluginOptions } : {}),
       },
       body,
       attachments.length ? attachments : undefined,
@@ -667,6 +694,15 @@ export function DraftSession({
               )}
             </div>
           </div>
+        )}
+        {liveOn && agent.deviceId && (
+          <DraftSessionOptionsSlot
+            hasProject={Boolean(matchedProject)}
+            cwd={cwd}
+            disabled={!deviceOnline}
+            value={pluginOptions}
+            onChange={setPluginOptions}
+          />
         )}
         <Composer
           name={agent.name}

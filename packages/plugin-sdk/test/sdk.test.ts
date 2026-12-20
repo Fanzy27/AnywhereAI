@@ -197,5 +197,32 @@ describe('@anywhereai/plugin-sdk', () => {
       }),
       /wildcard/,
     )
+
+    assert.throws(
+      () => definePlugin({
+        manifest: {
+          id: 'community.bad-draft',
+          slug: 'baddraft',
+          version: '0.1.0',
+          pluginApiVersion: '0.2-beta',
+          displayName: 'Bad Draft',
+          description: 'Bad Draft',
+          author: { name: 'Test' },
+          license: 'MIT',
+          runtime: { web: { tier: 'sdui' } },
+          permissions: [],
+          contributes: {
+            ui: {
+              draftSessionOptions: [{
+                id: 'bad',
+                label: '<script>alert(1)</script>',
+                fields: { a: { type: 'boolean', title: 'A' } },
+              }],
+            },
+          },
+        },
+      }),
+      /invalid draftSessionOptions/,
+    )
   })
 })
