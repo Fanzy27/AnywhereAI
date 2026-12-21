@@ -8,6 +8,7 @@
 import type { FastifyReply, FastifyRequest } from 'fastify'
 import {
   ProtocolError,
+  SUPPORTED_PLUGIN_API_VERSIONS,
   type LinkSchemeContribution,
   type PluginViewRef,
   type ReplacesCoreTab,
@@ -21,6 +22,7 @@ import type { Log } from '../../util/logger.ts'
 import type { KernelOutboxService } from '../outbox.ts'
 import { CapabilityRegistry } from './capability-registry.ts'
 import { PluginContextSnapshotStore } from './context-snapshots.ts'
+import { satisfiesHostEngine } from './semver.ts'
 import type { SidecarHostManager } from './sidecar.ts'
 import type { PluginStorageService } from './storage.ts'
 import { WidgetSummaryService } from './widgets.ts'
@@ -267,7 +269,33 @@ export class PluginManager {
 
     this.records.clear()
     for (const [id, row] of existingById.entries()) {
-      const rec = rowToRecord(row, this.builtins.has(id))
+      let effectiveRow = row
+      if (
+        !this.builtins.has(id)
+        && row.enabled === true
+        && row.data_state === 'active'
+        && !this.isManifestCompatibleWithHost(row.manifest_json)
+      ) {
+        const quarantined = (await this.db.query<InstalledPluginRow>(
+          `UPDATE installed_plugins
+              SET enabled = FALSE,
+                  updated_at = $2
+            WHERE plugin_id = $1
+            RETURNING *`,
+          [id, now],
+        )).rows[0]
+        if (quarantined) effectiveRow = quarantined
+        this.log?.warn(
+          {
+            pluginId: id,
+            pluginApiVersion: row.manifest_json?.pluginApiVersion,
+            requiredEngine: row.manifest_json?.engines?.anywhereai,
+            hostVersion: this.hostVersion,
+          },
+          'quarantined incompatible persisted plugin on bootstrap',
+        )
+      }
+      const rec = rowToRecord(effectiveRow, this.builtins.has(id))
       this.records.set(id, rec)
       // Re-index officialToolOwners from persisted official plugins too
       if (rec.trustTier === 'official') {
@@ -531,14 +559,38 @@ export class PluginManager {
     }
   }
 
+  private isManifestCompatibleWithHost(manifest: PluginManifest | undefined): boolean {
+    if (!manifest || typeof manifest !== 'object') return false
+    const allowedApiVersions: ReadonlySet<string> = new Set(SUPPORTED_PLUGIN_API_VERSIONS)
+    if (!allowedApiVersions.has(String(manifest.pluginApiVersion ?? ''))) return false
+    if (this.hostVersion && manifest.engines?.anywhereai) {
+      if (!satisfiesHostEngine(this.hostVersion, manifest.engines.anywhereai)) return false
+    }
+    return true
+  }
+
   async enable(pluginId: string): Promise<InstalledPluginRecord> {
     const existing = this.records.get(pluginId)
     if (!existing) {
       throw new ProtocolError('E_NOT_FOUND', `plugin "${pluginId}" not found`, { pluginId })
     }
     const builtinReg = this.builtins.get(pluginId)
-    if (!builtinReg && this.revocationGuard) {
-      await this.revocationGuard(pluginId, existing.version, { builtin: false })
+    if (!builtinReg) {
+      if (!this.isManifestCompatibleWithHost(existing.manifest)) {
+        throw new ProtocolError(
+          'E_VALIDATION',
+          `plugin "${pluginId}" (api=${String(existing.manifest?.pluginApiVersion ?? '')}, engine=${String(existing.manifest?.engines?.anywhereai ?? '*')}) is incompatible with host "${this.hostVersion ?? 'unknown'}"`,
+          {
+            pluginId,
+            pluginApiVersion: existing.manifest?.pluginApiVersion ?? null,
+            requiredEngine: existing.manifest?.engines?.anywhereai ?? null,
+            hostVersion: this.hostVersion ?? null,
+          },
+        )
+      }
+      if (this.revocationGuard) {
+        await this.revocationGuard(pluginId, existing.version, { builtin: false })
+      }
     }
     if (existing.enabled && existing.installed && existing.dataState === 'active') {
       return existing

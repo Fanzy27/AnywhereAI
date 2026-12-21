@@ -857,8 +857,8 @@ export class ToolEpochService {
       const privacySkipped = privacy === 'sensitive' && rec.trustTier !== 'official'
       const effectiveEnabled = rec.enabled && ov !== false && !privacySkipped
 
-      const directList = directByPlugin.get(rec.pluginId) ?? []
-      const foldedList = foldedByPlugin.get(rec.pluginId) ?? []
+      const directList = privacySkipped ? [] : (directByPlugin.get(rec.pluginId) ?? [])
+      const foldedList = privacySkipped ? [] : (foldedByPlugin.get(rec.pluginId) ?? [])
       const officialToolCount = rec.trustTier === 'official'
         ? (rec.manifest.contributes?.tools ?? []).filter((t) => Boolean(t.officialAlias)).length
         : 0

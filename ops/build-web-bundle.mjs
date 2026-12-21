@@ -49,6 +49,23 @@ export function computeDefaultMinNativeVersion(version) {
   return `${Number(m[1])}.${Number(m[2])}.0`
 }
 
+function compareCoreVersionTriplet(a, b) {
+  const ma = /^(\d+)\.(\d+)\.(\d+)/.exec(String(a || '').trim().replace(/^v/i, ''))
+  const mb = /^(\d+)\.(\d+)\.(\d+)/.exec(String(b || '').trim().replace(/^v/i, ''))
+  if (!ma || !mb) return 0
+  for (let i = 1; i <= 3; i++) {
+    const da = Number(ma[i])
+    const db = Number(mb[i])
+    if (da !== db) return da > db ? 1 : -1
+  }
+  return 0
+}
+
+export function resolveMinNativeFloor(pkgMinNative, sameMinorFloor) {
+  if (!pkgMinNative) return sameMinorFloor
+  return compareCoreVersionTriplet(pkgMinNative, sameMinorFloor) >= 0 ? pkgMinNative : sameMinorFloor
+}
+
 export function collectWebFiles(rootDir) {
   const files = {}
   const walk = (dir) => {
@@ -99,8 +116,9 @@ export function buildWebBundle(opts = {}) {
     : ''
 
   const webVersion = String(opts.version || pkgVersion).trim().replace(/^v/i, '')
+  const sameMinorFloor = computeDefaultMinNativeVersion(webVersion)
   const minNativeVersion = String(
-    opts.minNativeVersion || process.env.AA_WEB_MIN_NATIVE_VERSION || pkgMinNative || computeDefaultMinNativeVersion(webVersion),
+    opts.minNativeVersion || process.env.AA_WEB_MIN_NATIVE_VERSION || resolveMinNativeFloor(pkgMinNative, sameMinorFloor),
   ).trim().replace(/^v/i, '')
 
   if (!existsSync(join(webDir, 'index.html'))) {

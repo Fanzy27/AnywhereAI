@@ -3,8 +3,9 @@
  * Generates validated plugin projects targeting frozen `@anywhereai/plugin-sdk@^1.0.0`
  * across 4 starter templates (`sdui-only`, `bot-and-tools`, `webview-companion`, `workspace-devops`).
  */
-import { lstatSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { ProtocolError } from '@anywhereai/protocol'
 import {
   isSafePluginLinkScheme,
@@ -14,6 +15,15 @@ import {
   validatePluginManifest,
   type PluginManifest,
 } from '@anywhereai/plugin-sdk'
+
+const OWN_TOOLING_VERSION: string = (() => {
+  try {
+    const raw = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8')) as { version?: unknown }
+    return typeof raw.version === 'string' && raw.version.trim() ? raw.version.trim() : '0.2.0'
+  } catch {
+    return '0.2.0'
+  }
+})()
 
 export type PluginTemplateKind = 'sdui-only' | 'bot-and-tools' | 'webview-companion' | 'workspace-devops'
 
@@ -368,8 +378,8 @@ export function scaffoldPlugin(opts: ScaffoldPluginOptions): ScaffoldPluginResul
           '@anywhereai/plugin-sdk': '^1.0.0',
         },
         devDependencies: {
-          '@anywhereai/plugin-cli': '^0.1.9',
-          '@anywhereai/plugin-test-kit': '^0.1.9',
+          '@anywhereai/plugin-cli': `^${OWN_TOOLING_VERSION}`,
+          '@anywhereai/plugin-test-kit': `^${OWN_TOOLING_VERSION}`,
           '@types/node': '^24.0.0',
           typescript: '^5.9.0',
         },

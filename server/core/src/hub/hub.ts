@@ -656,7 +656,13 @@ export class Hub {
     this.botHandoffs = new BotHandoffService(d.db, () => this.nowMs())
     this.botKvMemory = new BotKvMemoryService(d.db, () => this.nowMs())
     this.projectBotBindings = new ProjectBotBindingService(d.db, () => this.nowMs())
-    this.plugins = new PluginManager({ db: d.db, log: d.log, outbox: this.outbox, now: () => this.nowMs() })
+    this.plugins = new PluginManager({
+      db: d.db,
+      log: d.log,
+      outbox: this.outbox,
+      now: () => this.nowMs(),
+      hostVersion: d.hostVersion ?? '0.2.0',
+    })
     this.pluginStorage = new PluginStorageService({
       db: d.db,
       dataDir: d.cfg.AA_DATA_DIR,

@@ -838,20 +838,27 @@ export class PluginMcpGateway {
           const scopes: PluginInjectionScope[] = sessMeta?.botId
             ? injectionScopesForBotKind(sessMeta.botKind)
             : ['workspace_sessions', 'all_user_sessions']
+          const sessionPrivacy = sessMeta?.privacy ?? 'normal'
           const epoch = await this.epochs.ensureActiveEpoch({
             sessionId,
-            sessionPrivacy: sessMeta?.privacy ?? 'normal',
+            sessionPrivacy,
             scopes,
             ...(sessMeta?.botId !== undefined ? { botId: sessMeta.botId } : {}),
             ...(sessMeta?.botTemplateId !== undefined ? { botTemplateId: sessMeta.botTemplateId } : {}),
           })
-          const tools: Array<Record<string, unknown>> = epoch.directPluginTools.map((t) => ({
+          const visibleDirect = sessionPrivacy === 'sensitive'
+            ? epoch.directPluginTools.filter((t) => this.plugins.getPlugin(t.pluginId)?.trustTier === 'official')
+            : epoch.directPluginTools
+          const visibleFolded = sessionPrivacy === 'sensitive'
+            ? epoch.foldedReadonlyTools.filter((t) => this.plugins.getPlugin(t.pluginId)?.trustTier === 'official')
+            : epoch.foldedReadonlyTools
+          const tools: Array<Record<string, unknown>> = visibleDirect.map((t) => ({
             name: t.gatewayToolName,
             description: `${t.description} [permission: ${t.tier}]`,
             inputSchema: t.inputSchema,
           }))
-          if (epoch.foldedReadonlyTools.length > 0) {
-            tools.push(this.buildMetaToolDef(epoch))
+          if (visibleFolded.length > 0) {
+            tools.push(this.buildMetaToolDef({ ...epoch, foldedReadonlyTools: visibleFolded }))
           }
           return { jsonrpc: '2.0', id, result: { tools } }
         }

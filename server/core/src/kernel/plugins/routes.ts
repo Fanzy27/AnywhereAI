@@ -538,8 +538,18 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
     const { id } = parse(PluginIdParam, req.params)
     const sidecars = d.sidecars ?? plugins.sidecars
     if (!sidecars) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'sidecar runtime is not configured')
-    const placement = await sidecars.confirmLocalExecution(id, p.kind === 'admin' ? 'admin' : p.deviceId)
-    await audit(p, 'plugin.confirm_local_exec', 'plugin', id, { placementMode: placement.placementMode })
+    const body = parse(
+      z.object({
+        hostDeviceId: z.string().min(1).max(120).nullable().optional(),
+        placementMode: z.enum(['server-unit', 'device-pinned', 'device-workspace', 'remote-http']).optional(),
+      }).strict(),
+      req.body ?? {},
+    )
+    const placement = await sidecars.confirmLocalExecution(id, p.kind === 'admin' ? 'admin' : p.deviceId, body)
+    await audit(p, 'plugin.confirm_local_exec', 'plugin', id, {
+      placementMode: placement.placementMode,
+      hostDeviceId: placement.hostDeviceId,
+    })
     return { ok: true, placement }
   })
 

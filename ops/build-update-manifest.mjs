@@ -183,9 +183,18 @@ export function buildUpdateManifest(opts = {}) {
     }
   }
   const defaultMinNative = (() => {
-    if (pkgWebMinNative) return pkgWebMinNative
     const m = /^(\d+)\.(\d+)\./.exec(version)
-    return m ? `${Number(m[1])}.${Number(m[2])}.0` : version
+    const sameMinorFloor = m ? `${Number(m[1])}.${Number(m[2])}.0` : version
+    if (!pkgWebMinNative) return sameMinorFloor
+    const ma = /^(\d+)\.(\d+)\.(\d+)/.exec(pkgWebMinNative.replace(/^v/i, ''))
+    const mb = /^(\d+)\.(\d+)\.(\d+)/.exec(sameMinorFloor.replace(/^v/i, ''))
+    if (!ma || !mb) return pkgWebMinNative
+    for (let i = 1; i <= 3; i++) {
+      const da = Number(ma[i])
+      const db = Number(mb[i])
+      if (da !== db) return da > db ? pkgWebMinNative : sameMinorFloor
+    }
+    return pkgWebMinNative
   })()
   const webOnlyRelease = Boolean(
     opts.webOnly === true ||

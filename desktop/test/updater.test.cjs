@@ -1890,13 +1890,28 @@ test("updater: stable channel strictly rejects prerelease versions (0.2.0-dev.1/
       assert.ok(builtManifest.signature);
 
       process.env.AA_WEB_BUNDLE_SIGN_KEY = pem;
+      const out2Dir = path.join(tmp, "out2");
       const builtBundle = webBundleMod.buildWebBundle({
         webDir,
-        outDir: path.join(tmp, "out2"),
+        outDir: out2Dir,
         version: "0.2.0-dev.1",
         requireSigning: true,
       });
       assert.equal(builtBundle.meta.signed, true);
+      // Must clamp minNativeVersion up to >= 0.2.0 (never downgraded to stale 0.1.2 from package.json)!
+      assert.equal(builtBundle.meta.minNativeVersion, "0.2.0");
+      assert.equal(builtBundle.manifest.minNativeVersion, "0.2.0");
+
+      const gaManifestWithWebBundle = manifestMod.buildUpdateManifest({
+        dir: out2Dir,
+        tag: "v0.2.0",
+        notesPath: "",
+        migrationsDir: tmp,
+        requireSigning: false,
+      });
+      assert.equal(gaManifestWithWebBundle.webBundle?.minNativeVersion, "0.2.0");
+      assert.equal(webBundleMod.resolveMinNativeFloor("0.1.2", "0.1.0"), "0.1.2");
+      assert.equal(webBundleMod.resolveMinNativeFloor("0.1.2", "0.2.0"), "0.2.0");
     } finally {
       if (prevRelKey === undefined) delete process.env.AA_RELEASE_SIGN_KEY;
       else process.env.AA_RELEASE_SIGN_KEY = prevRelKey;

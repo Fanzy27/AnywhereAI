@@ -1641,6 +1641,74 @@ describe('0.2.0 Phase 5: Serverless Marketplace, Merkle/Ed25519, Triple-ID, Kill
         } finally {
           await env.core.sidecars.stop(templateManifest.id)
         }
+
+        // 5f. Cross-phase seam guard: Hub `POST /api/v1/plugins`, `bootstrap()`, and `enable()` enforce `engines.anywhereai`
+        const futureEngineManifest = makeSamplePluginManifest({
+          id: 'community.future-engine-only',
+          slug: 'futeng',
+          engines: { anywhereai: '>=99.0.0' },
+          contributes: {},
+        })
+        const futureInstallRes = await env.http('POST', '/api/v1/plugins', {
+          body: { manifest: futureEngineManifest },
+        })
+        assert.equal(futureInstallRes.status, 400, 'POST /api/v1/plugins must enforce hostVersion against engines.anywhereai')
+
+        // Simulate an incompatible third-party plugin left enabled in DB before a host upgrade -> quarantined on bootstrap & blocked on enable()
+        await env.core.db.query(
+          `INSERT INTO installed_plugins (
+             plugin_id, slug, version, trust_tier, runtime_kind, enabled,
+             installed_at, updated_at, config_json, data_state, manifest_json
+           ) VALUES ($1,$2,$3,'community_local','none',TRUE,$4,$4,'{}'::jsonb,'active',$5::jsonb)`,
+          ['community.future-engine-only', 'futeng', '1.0.0', Date.now(), JSON.stringify(futureEngineManifest)],
+        )
+        await env.core.plugins.bootstrap()
+        assert.equal(
+          env.core.plugins.isEnabled('community.future-engine-only'),
+          false,
+          'Incompatible persisted third-party plugin must be auto-quarantined on bootstrap',
+        )
+        const reEnableRes = await env.http('POST', '/api/v1/plugins/community.future-engine-only/enable')
+        assert.equal(reEnableRes.status, 400, 'Re-enabling an engine-incompatible plugin must fail closed')
+
+        // 5g. Cross-phase seam guard: `community_local` `device-workspace` archive sideload stages `awaitingLocalExecConfirmation`
+        //     and MUST block sidecar execution with `E_APPROVAL_REQUIRED` until explicit `confirm-local-exec`!
+        const localWsManifest = makeSamplePluginManifest({
+          id: 'community.local-ws-gate',
+          slug: 'locwsg',
+          runtime: {
+            core: {
+              kind: 'out-of-proc-sidecar',
+              stateScope: 'device_workspace',
+              defaultPlacement: 'device-workspace',
+              transport: 'stdio',
+              command: process.execPath,
+              args: ['-e', 'process.exit(0)'],
+            },
+            web: { tier: 'sdui' },
+          },
+          contributes: {},
+        })
+        const localWsArchive = createDeterministicAaplugBuffer([
+          { path: 'manifest.json', data: Buffer.from(JSON.stringify(localWsManifest, null, 2), 'utf8') },
+        ])
+        const wsSideloadRes = await env.http('POST', '/api/v1/plugins/marketplace/sideload/archive', {
+          body: { archiveBase64: localWsArchive.toString('base64'), confirmUntrusted: true },
+        })
+        assert.equal(wsSideloadRes.status, 201)
+        await assert.rejects(
+          () => env.core.sidecars.assertPlacementReady('community.local-ws-gate'),
+          (err: unknown) => (err as { code?: string })?.code === 'E_APPROVAL_REQUIRED',
+          'Unconfirmed community_local device-workspace plugin must not bypass local-exec confirmation via staged server-unit mode',
+        )
+        const confirmWsRes = await env.http('POST', '/api/v1/plugins/community.local-ws-gate/confirm-local-exec', {
+          body: {},
+        })
+        assert.equal(confirmWsRes.status, 200)
+        assert.ok(confirmWsRes.body.placement.localExecConfirmedAt)
+        assert.equal(confirmWsRes.body.placement.meta.awaitingLocalExecConfirmation, false)
+        const readyAfterConfirm = await env.core.sidecars.assertPlacementReady('community.local-ws-gate')
+        assert.ok(readyAfterConfirm.localExecConfirmedAt)
       } finally {
         await env.close()
         await mockSumSrv.close()

@@ -435,7 +435,10 @@ export class SidecarHostManager {
       localExecConfirmedAt: confirmedAt,
     })
 
-    const mergedMeta = { ...(existing?.meta ?? {}), ...(input.meta ?? {}) }
+    const mergedMeta: Record<string, unknown> = { ...(existing?.meta ?? {}), ...(input.meta ?? {}) }
+    if (confirmedAt !== null && mergedMeta['awaitingLocalExecConfirmation'] === true && input.meta?.['awaitingLocalExecConfirmation'] !== true) {
+      mergedMeta['awaitingLocalExecConfirmation'] = false
+    }
     const row = (await this.db.query<PlacementRow>(
       `INSERT INTO plugin_placements (
          plugin_id, state_scope, placement_mode, host_device_id, endpoint,
@@ -469,12 +472,27 @@ export class SidecarHostManager {
   }
 
   /** Record explicit user confirmation for a `community_local` plugin to execute on a local host. */
-  async confirmLocalExecution(pluginId: string, actor = 'user'): Promise<PluginPlacementRecord> {
+  async confirmLocalExecution(
+    pluginId: string,
+    actor = 'user',
+    opts: { hostDeviceId?: string | null | undefined; placementMode?: SidecarPlacementMode | undefined } = {},
+  ): Promise<PluginPlacementRecord> {
     const existing = await this.getPlacement(pluginId)
+    const requestedMode = existing?.meta?.['requestedPlacementMode']
+    const nextHostDeviceId = opts.hostDeviceId !== undefined ? opts.hostDeviceId : existing?.hostDeviceId
+    const promotedMode: SidecarPlacementMode | undefined = opts.placementMode
+      ?? (
+        opts.hostDeviceId !== undefined && (requestedMode === 'device-pinned' || requestedMode === 'device-workspace')
+          ? requestedMode
+          : existing?.placementMode
+      )
     return this.configurePlacement(pluginId, {
-      ...(existing ? { stateScope: existing.stateScope, placementMode: existing.placementMode, hostDeviceId: existing.hostDeviceId } : {}),
+      ...(existing ? { stateScope: existing.stateScope } : {}),
+      ...(promotedMode ? { placementMode: promotedMode } : {}),
+      ...(nextHostDeviceId !== undefined ? { hostDeviceId: nextHostDeviceId } : {}),
       confirmLocalExec: true,
       confirmedBy: actor,
+      meta: { awaitingLocalExecConfirmation: false },
     })
   }
 
@@ -514,6 +532,26 @@ export class SidecarHostManager {
       placementMode: placement.placementMode,
       localExecConfirmedAt: placement.localExecConfirmedAt,
     })
+    if (
+      plugin.trustTier === 'community_local'
+      && !plugin.builtin
+      && placement.meta['awaitingLocalExecConfirmation'] === true
+      && placement.localExecConfirmedAt === null
+    ) {
+      const requestedMode = typeof placement.meta['requestedPlacementMode'] === 'string'
+        ? placement.meta['requestedPlacementMode']
+        : placement.placementMode
+      throw new ProtocolError(
+        'E_APPROVAL_REQUIRED',
+        `community_local plugin "${pluginId}" requires explicit local host execution confirmation before running in "${requestedMode}" mode`,
+        {
+          pluginId,
+          trustTier: plugin.trustTier,
+          placementMode: requestedMode,
+          requiresLocalConfirmation: true,
+        },
+      )
+    }
 
     if (placement.stateScope === 'hub_singleton' && placement.placementMode === 'device-pinned') {
       const hostId = placement.hostDeviceId
