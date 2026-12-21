@@ -1,16 +1,21 @@
 /**
- * Desktop Chief Anywhere 4-card starter prompts seated above Chief's composer until completed or dismissed.
- * Replaces the old Today checklist on desktop with 4 actionable Super-Agent-first onboarding shortcuts.
+ * Desktop Chief Anywhere dynamic starter prompts seated above Chief's composer until completed or dismissed.
+ * Splits pure microkernel prompts (`dispatch`, `project`) from plugin-contributed prompts (`anywhere.daily:todo`,
+ * `anywhere.sources:source`, plus dynamic `ui.starterPrompts` from any active plugin) so disabling all official
+ * plugins leaves ZERO domain leakage.
  */
 import { CalendarCheck2, Check, FolderPlus, Radio, Sparkles, Terminal } from 'lucide-react'
 import type { Agent, Device } from '../../data/types'
-import { useT } from '../../lib/i18n'
+import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { getPrefs, setPrefs, usePrefs } from '../../kernel/prefs'
+import { usePluginEnabled, useUiContributions } from '../../kernel/uiRegistry'
+import { resolvePluginText } from '../../lib/api/plugins'
 import { cx } from '../../ui'
 import { isBot, isBuiltinWorkerBot, isProjectBotAgent } from './botUi'
 
 export type ChiefStarterStepKey = 'todo' | 'dispatch' | 'source' | 'project'
+export const DEFAULT_CHIEF_STARTER_KEYS: readonly ChiefStarterStepKey[] = ['todo', 'dispatch', 'source', 'project']
 
 export interface StarterStepsLike {
   chat?: boolean
@@ -56,7 +61,7 @@ export function findReadyLocalWorkAgent(
 
 export function computeChiefStarterProgress(
   steps: StarterStepsLike | undefined,
-  opts: { hasProjects?: boolean } = {},
+  opts: { hasProjects?: boolean; activeKeys?: readonly ChiefStarterStepKey[] } = {},
 ): ChiefStarterProgress {
   const done: Record<ChiefStarterStepKey, boolean> = {
     todo: Boolean(steps?.todo),
@@ -64,12 +69,14 @@ export function computeChiefStarterProgress(
     source: Boolean(steps?.source),
     project: Boolean(steps?.project || opts.hasProjects),
   }
-  const doneCount = Number(done.todo) + Number(done.dispatch) + Number(done.source) + Number(done.project)
+  const activeKeys = opts.activeKeys && opts.activeKeys.length > 0 ? opts.activeKeys : DEFAULT_CHIEF_STARTER_KEYS
+  const doneCount = activeKeys.reduce((acc, k) => acc + Number(done[k]), 0)
+  const total = activeKeys.length
   return {
     done,
     doneCount,
-    total: 4,
-    allDone: doneCount === 4,
+    total,
+    allDone: total > 0 && doneCount === total,
   }
 }
 
@@ -81,6 +88,18 @@ export interface ChiefStarterPromptsProps {
   onPrefillPrompt: (text: string) => void
   onCreateProject: () => void
   onOpenDevicesModal: (tab: 'list' | 'add') => void
+  onNavigate?: (route: string) => void
+}
+
+const SAFE_STARTER_HASH_ROUTE_RE = /^#\/(?!\/)[^\s\x00-\x1f\x7f\\]{0,480}$/
+
+/** Normalize & validate a plugin starter-prompt navigation target (internal hash route only). */
+export function normalizeStarterPromptRoute(raw?: string | null): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const candidate = trimmed.startsWith('#/') ? trimmed : trimmed.startsWith('/') ? `#${trimmed}` : ''
+  return SAFE_STARTER_HASH_ROUTE_RE.test(candidate) ? candidate : null
 }
 
 export function ChiefStarterPrompts({
@@ -91,14 +110,25 @@ export function ChiefStarterPrompts({
   onPrefillPrompt,
   onCreateProject,
   onOpenDevicesModal,
+  onNavigate,
 }: ChiefStarterPromptsProps) {
   const t = useT()
+  const lang = useLang()
   const prefs = usePrefs()
   const { toast } = useStore()
+  const uiContrib = useUiContributions()
+  const dailyEnabled = usePluginEnabled('anywhere.daily')
+  const sourcesEnabled = usePluginEnabled('anywhere.sources')
 
   if (prefs.guideDone) return null
 
-  const progress = computeChiefStarterProgress(prefs.starterSteps, { hasProjects })
+  const activeKeys: ChiefStarterStepKey[] = [
+    ...(dailyEnabled ? (['todo'] as const) : []),
+    'dispatch',
+    ...(sourcesEnabled ? (['source'] as const) : []),
+    'project',
+  ]
+  const progress = computeChiefStarterProgress(prefs.starterSteps, { hasProjects, activeKeys })
   const readyAgent = findReadyLocalWorkAgent(agents, devices, projectBotIds)
   const hasAnyWorkAgent = agents.some(
     (a) => !isBot(a) && !isBuiltinWorkerBot(a) && !isProjectBotAgent(a, projectBotIds),
@@ -107,7 +137,7 @@ export function ChiefStarterPrompts({
   const markStep = (key: ChiefStarterStepKey) => {
     const cur = getPrefs()
     const nextSteps = { ...cur.starterSteps, [key]: true }
-    const nextProgress = computeChiefStarterProgress(nextSteps, { hasProjects })
+    const nextProgress = computeChiefStarterProgress(nextSteps, { hasProjects, activeKeys })
     setPrefs({
       starterSteps: nextSteps,
       ...(nextProgress.allDone ? { guideDone: true } : {}),
@@ -122,24 +152,29 @@ export function ChiefStarterPrompts({
   }
 
   const cards: {
-    key: ChiefStarterStepKey
+    key: string
+    stepKey?: ChiefStarterStepKey
     icon: typeof CalendarCheck2
     title: string
     sub: string
     onClick: () => void
   }[] = [
-    {
-      key: 'todo',
-      icon: CalendarCheck2,
-      title: t('chat.starter.todo.title'),
-      sub: t('chat.starter.todo.sub'),
-      onClick: () => {
-        markStep('todo')
-        onPrefillPrompt(t('chat.starter.todo.prompt'))
-      },
-    },
+    ...(dailyEnabled
+      ? [{
+          key: 'todo',
+          stepKey: 'todo' as const,
+          icon: CalendarCheck2,
+          title: t('chat.starter.todo.title'),
+          sub: t('chat.starter.todo.sub'),
+          onClick: () => {
+            markStep('todo')
+            onPrefillPrompt(t('chat.starter.todo.prompt'))
+          },
+        }]
+      : []),
     {
       key: 'dispatch',
+      stepKey: 'dispatch',
       icon: Terminal,
       title: t('chat.starter.dispatch.title'),
       sub: readyAgent
@@ -154,18 +189,22 @@ export function ChiefStarterPrompts({
         }
       },
     },
-    {
-      key: 'source',
-      icon: Radio,
-      title: t('chat.starter.source.title'),
-      sub: t('chat.starter.source.sub'),
-      onClick: () => {
-        markStep('source')
-        onPrefillPrompt(t('chat.starter.source.prompt'))
-      },
-    },
+    ...(sourcesEnabled
+      ? [{
+          key: 'source',
+          stepKey: 'source' as const,
+          icon: Radio,
+          title: t('chat.starter.source.title'),
+          sub: t('chat.starter.source.sub'),
+          onClick: () => {
+            markStep('source')
+            onPrefillPrompt(t('chat.starter.source.prompt'))
+          },
+        }]
+      : []),
     {
       key: 'project',
+      stepKey: 'project',
       icon: FolderPlus,
       title: t('chat.starter.project.title'),
       sub: t('chat.starter.project.sub'),
@@ -174,6 +213,29 @@ export function ChiefStarterPrompts({
         onCreateProject()
       },
     },
+    // Dynamic starter prompts contributed by additional active plugins (`ui.starterPrompts`).
+    ...(uiContrib.starterPrompts ?? [])
+      .filter((sp) => !(sp.pluginId === 'anywhere.daily' && sp.id === 'todo') && !(sp.pluginId === 'anywhere.sources' && sp.id === 'source'))
+      .map((sp) => {
+        const title = resolvePluginText(sp.title, lang)
+        const subtitle = resolvePluginText(sp.subtitle, lang)
+        const promptText = resolvePluginText(sp.promptText, lang)
+        const safeNavRoute = sp.actionKind === 'navigate' ? normalizeStarterPromptRoute(sp.route) : null
+        return {
+          key: `${sp.pluginId}:${sp.id}`,
+          icon: Sparkles,
+          title,
+          sub: subtitle || (promptText.length > 56 ? `${promptText.slice(0, 56)}…` : promptText),
+          onClick: () => {
+            if (safeNavRoute) {
+              if (onNavigate) onNavigate(safeNavRoute)
+              else if (typeof window !== 'undefined') window.location.hash = safeNavRoute
+              return
+            }
+            onPrefillPrompt(promptText)
+          },
+        }
+      }),
   ]
 
   return (
@@ -203,7 +265,7 @@ export function ChiefStarterPrompts({
       <div className="chief-starter-grid">
         {cards.map((card) => {
           const Icon = card.icon
-          const isDone = progress.done[card.key]
+          const isDone = card.stepKey ? progress.done[card.stepKey] : false
           return (
             <button
               key={card.key}

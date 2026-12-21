@@ -79,7 +79,10 @@ export class ChiefService {
         this.wakeJobs.add(wrapped)
         void wrapped.finally(() => this.wakeJobs.delete(wrapped))
       }
-      const input = wakeForEvent(ev)
+      const input = wakeForEvent(ev, {
+        inboxEnabled: o.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
+        dailyEnabled: o.hub.plugins.isActiveOrUnbootstrapped('anywhere.daily'),
+      })
       if (input !== undefined) {
         track(this.wakes.enqueue(input).catch((err: unknown) => this.log.warn({ err: (err as Error).message, kind: ev.kind }, 'wake enqueue failed')))
       }

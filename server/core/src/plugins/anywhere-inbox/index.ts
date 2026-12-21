@@ -52,7 +52,7 @@ export const ANYWHERE_INBOX_MANIFEST: PluginManifest = {
   id: ANYWHERE_INBOX_PLUGIN_ID,
   slug: 'inbox',
   version: '0.2.0',
-  pluginApiVersion: '0.3-rc',
+  pluginApiVersion: '1.0',
   displayName: { zh: '统一收件箱与验收台', en: 'Unified Inbox & Acceptance Triage' },
   description: {
     zh: '管理 Agent 派活提案、交付验收卡、阻塞汇报卡与批量分诊台；停用或卸载不影响内核 HITL 审批、人工停机与顶栏「待你处理」抽屉。',
@@ -206,6 +206,12 @@ export const ANYWHERE_INBOX_MANIFEST: PluginManifest = {
     scheduledJobs: [
       { id: 'inbox_sweep_proposals', intervalMs: 30_000, method: 'inbox.sweep' },
     ],
+  },
+  migration: {
+    schemaVersion: 1,
+    export: 'inbox.export',
+    import: 'inbox.import',
+    fullResyncMethod: 'inbox.fullResync',
   },
 }
 
@@ -390,6 +396,346 @@ export function createAnywhereInboxPlugin(deps: {
       await tx.query(`DELETE FROM acceptances`)
       await tx.query(`DELETE FROM proposals`)
       await tx.query(`DELETE FROM plugin_event_cursors WHERE consumer_id = 'inbox.proposals'`)
+    },
+    migrationHandlers: {
+      async export({ includeSensitive }) {
+        const proposalRows = (await db.query<Record<string, unknown>>(
+          `SELECT id, title, goal, done_when, target, message, side_effects, budget, risk,
+                  content_hash, status, task_id, result_summary, rejection_reason, evidence,
+                  acceptance_mode, decision_note, created_at, updated_at
+             FROM proposals
+            ORDER BY created_at ASC, id ASC`,
+        )).rows
+        const acceptanceRows = (await db.query<Record<string, unknown>>(
+          includeSensitive
+            ? `SELECT id, proposal_id, task_id, status, summary, diff, evidence, decided_by, decided_at, reason,
+                      title, context, criteria, project_id, session_id, docs, owner_agent_id, owner_session_id,
+                      owner_name, replies, idempotency_key, updated_at, card_kind, blocker_kind, action_needed,
+                      usage_hint, input_options, allow_custom_input, sensitive_input, linked_todos, completed_todos,
+                      files, links, images, decision_note, turn_state, no_deliverables_reason, created_at
+                 FROM acceptances ORDER BY created_at ASC, id ASC`
+            : `SELECT a.id, a.proposal_id, a.task_id, a.status, a.summary, a.diff, a.evidence, a.decided_by, a.decided_at, a.reason,
+                      a.title, a.context, a.criteria, a.project_id, a.session_id, a.docs, a.owner_agent_id, a.owner_session_id,
+                      a.owner_name, a.replies, a.idempotency_key, a.updated_at, a.card_kind, a.blocker_kind, a.action_needed,
+                      a.usage_hint, a.input_options, a.allow_custom_input, a.sensitive_input, a.linked_todos, a.completed_todos,
+                      a.files, a.links, a.images, a.decision_note, a.turn_state, a.no_deliverables_reason, a.created_at
+                 FROM acceptances a
+                WHERE a.sensitive_input = false
+                  AND NOT EXISTS (
+                    SELECT 1 FROM sessions s
+                     WHERE (s.id = a.session_id OR s.id = a.owner_session_id)
+                       AND s.privacy = 'sensitive'
+                  )
+                ORDER BY a.created_at ASC, a.id ASC`,
+        )).rows
+        const accIds = acceptanceRows.map((r) => String(r['id']))
+        const ticketRows = accIds.length > 0
+          ? (await db.query<Record<string, unknown>>(
+              `SELECT acceptance_id, ticket_id, is_pending, created_at
+                 FROM acceptance_tickets
+                WHERE acceptance_id = ANY($1::text[])
+                ORDER BY created_at ASC, acceptance_id ASC, ticket_id ASC`,
+              [accIds],
+            )).rows
+          : []
+        return {
+          payload: {
+            proposals: proposalRows,
+            acceptances: acceptanceRows,
+            acceptanceTickets: ticketRows,
+          },
+          counts: {
+            proposals: proposalRows.length,
+            acceptances: acceptanceRows.length,
+            acceptanceTickets: ticketRows.length,
+          },
+        }
+      },
+      async import({ mode, allowSensitive, dryRun, payload, tx }) {
+        const safeBigInt = (v: unknown, fallback: number): number => {
+          const n = Number(v)
+          return Number.isFinite(n) && Number.isSafeInteger(Math.trunc(n)) && Math.trunc(n) >= 0 ? Math.trunc(n) : fallback
+        }
+        const noNul = (v: unknown): string => {
+          if (typeof v !== 'string') return ''
+          if (v.includes('\u0000')) throw new ProtocolError('E_VALIDATION', 'inbox migration field contains NUL byte')
+          return v
+        }
+        const VALID_RISK = new Set(['low', 'medium', 'high'])
+        const VALID_PROP_STATUS = new Set(['draft', 'pending', 'approved', 'dispatched', 'running', 'awaiting_acceptance', 'done', 'failed', 'rejected', 'deferred'])
+        const VALID_ACC_MODE = new Set(['user', 'auto'])
+        const VALID_ACC_STATUS = new Set(['pending', 'accepted', 'rejected'])
+        const VALID_TURN_STATE = new Set(['drafting', 'needs_user', 'waiting_agent', 'reworking', 'stale_no_reply'])
+        const VALID_BLOCKER_KIND = new Set(['credential', 'permission', 'decision', 'input'])
+
+        const rawProposals = Array.isArray(payload['proposals']) ? payload['proposals'] : []
+        const rawAcceptances = Array.isArray(payload['acceptances']) ? payload['acceptances'] : []
+        const rawTickets = Array.isArray(payload['acceptanceTickets']) ? payload['acceptanceTickets'] : []
+        const now = Date.now()
+        const imported = { proposals: 0, acceptances: 0, acceptanceTickets: 0 }
+        const skipped = { proposals: 0, acceptances: 0, acceptanceTickets: 0 }
+
+        const validProposals: Array<Record<string, unknown>> = []
+        for (const item of rawProposals) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) { skipped.proposals++; continue }
+          const r = item as Record<string, unknown>
+          const id = noNul(r['id']).trim()
+          const title = noNul(r['title']).trim()
+          if (!id || !title) { skipped.proposals++; continue }
+          noNul(r['goal']); noNul(r['message'])
+          validProposals.push({ ...r, id, title })
+        }
+
+        const validAcceptances: Array<Record<string, unknown>> = []
+        for (const item of rawAcceptances) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) { skipped.acceptances++; continue }
+          const r = item as Record<string, unknown>
+          const id = noNul(r['id']).trim()
+          const sensitiveInput = Boolean(r['sensitive_input'])
+          if (!id || (sensitiveInput && !allowSensitive)) { skipped.acceptances++; continue }
+          noNul(r['summary']); noNul(r['title']); noNul(r['context'])
+          validAcceptances.push({ ...r, id, sensitive_input: sensitiveInput })
+        }
+
+        const validTickets: Array<{ acceptance_id: string; ticket_id: string; is_pending: boolean; created_at: number }> = []
+        for (const item of rawTickets) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) { skipped.acceptanceTickets++; continue }
+          const r = item as Record<string, unknown>
+          const acceptanceId = noNul(r['acceptance_id']).trim()
+          const ticketId = noNul(r['ticket_id'] ?? r['task_id']).trim()
+          if (!acceptanceId || !ticketId) { skipped.acceptanceTickets++; continue }
+          validTickets.push({
+            acceptance_id: acceptanceId,
+            ticket_id: ticketId,
+            is_pending: r['is_pending'] !== false,
+            created_at: safeBigInt(r['created_at'], now),
+          })
+        }
+
+        if (dryRun) {
+          return {
+            imported: { proposals: validProposals.length, acceptances: validAcceptances.length, acceptanceTickets: validTickets.length },
+            skipped,
+          }
+        }
+
+        if (mode === 'replace') {
+          await tx.query(`DELETE FROM acceptance_tickets`)
+          await tx.query(`DELETE FROM acceptances`)
+          await tx.query(`DELETE FROM proposals`)
+        }
+
+        for (const r of validProposals) {
+          const risk = typeof r['risk'] === 'string' && VALID_RISK.has(r['risk']) ? r['risk'] : 'medium'
+          const status = typeof r['status'] === 'string' && VALID_PROP_STATUS.has(r['status']) ? r['status'] : 'pending'
+          const accMode = typeof r['acceptance_mode'] === 'string' && VALID_ACC_MODE.has(r['acceptance_mode']) ? r['acceptance_mode'] : 'user'
+          const createdAt = safeBigInt(r['created_at'], now)
+          const updatedAt = safeBigInt(r['updated_at'], now)
+          const contentHash = typeof r['content_hash'] === 'string' && r['content_hash'] ? noNul(r['content_hash']) : `mig_${String(r['id'])}`
+          await tx.query(
+            `INSERT INTO proposals (
+               id, candidate_id, title, goal, done_when, target, message, side_effects, budget, risk,
+               content_hash, status, task_id, result_summary, rejection_reason, evidence,
+               acceptance_mode, decision_note, created_at, updated_at
+             ) VALUES ($1,NULL,$2,$3,$4::jsonb,$5::jsonb,$6,$7::jsonb,$8::jsonb,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17,$18,$19)
+             ON CONFLICT (id) DO UPDATE SET
+               title = EXCLUDED.title,
+               goal = EXCLUDED.goal,
+               done_when = EXCLUDED.done_when,
+               target = EXCLUDED.target,
+               message = EXCLUDED.message,
+               side_effects = EXCLUDED.side_effects,
+               risk = EXCLUDED.risk,
+               status = EXCLUDED.status,
+               result_summary = EXCLUDED.result_summary,
+               rejection_reason = EXCLUDED.rejection_reason,
+               decision_note = EXCLUDED.decision_note,
+               updated_at = EXCLUDED.updated_at`,
+            [
+              r['id'],
+              r['title'],
+              typeof r['goal'] === 'string' ? r['goal'] : '',
+              JSON.stringify(Array.isArray(r['done_when']) ? r['done_when'] : []),
+              JSON.stringify(r['target'] && typeof r['target'] === 'object' ? r['target'] : {}),
+              typeof r['message'] === 'string' ? r['message'] : '',
+              JSON.stringify(Array.isArray(r['side_effects']) ? r['side_effects'] : []),
+              r['budget'] != null ? JSON.stringify(r['budget']) : null,
+              risk,
+              contentHash,
+              status,
+              typeof r['task_id'] === 'string' ? noNul(r['task_id']) : null,
+              typeof r['result_summary'] === 'string' ? noNul(r['result_summary']) : null,
+              typeof r['rejection_reason'] === 'string' ? noNul(r['rejection_reason']) : null,
+              r['evidence'] != null ? JSON.stringify(r['evidence']) : null,
+              accMode,
+              typeof r['decision_note'] === 'string' ? noNul(r['decision_note']) : null,
+              createdAt,
+              updatedAt,
+            ],
+          )
+          imported.proposals++
+        }
+
+        const existingProposalIds = new Set(
+          (await tx.query<{ id: string }>(`SELECT id FROM proposals`)).rows.map((row) => row.id),
+        )
+        const existingProjectIds = new Set(
+          (await tx.query<{ id: string }>(`SELECT id FROM projects`)).rows.map((row) => row.id),
+        )
+
+        for (const r of validAcceptances) {
+          const status = typeof r['status'] === 'string' && VALID_ACC_STATUS.has(r['status']) ? r['status'] : 'pending'
+          const turnState = typeof r['turn_state'] === 'string' && VALID_TURN_STATE.has(r['turn_state']) ? r['turn_state'] : 'needs_user'
+          const proposalId = typeof r['proposal_id'] === 'string' && existingProposalIds.has(r['proposal_id']) ? r['proposal_id'] : null
+          const projectId = typeof r['project_id'] === 'string' && existingProjectIds.has(r['project_id']) ? r['project_id'] : null
+          const createdAt = safeBigInt(r['created_at'], now)
+          const updatedAt = r['updated_at'] != null ? safeBigInt(r['updated_at'], now) : now
+          const decidedAt = r['decided_at'] != null ? safeBigInt(r['decided_at'], now) : null
+          const blockerKind = typeof r['blocker_kind'] === 'string' && VALID_BLOCKER_KIND.has(r['blocker_kind']) ? r['blocker_kind'] : null
+          const idempotencyKey = typeof r['idempotency_key'] === 'string' && r['idempotency_key'].trim() ? noNul(r['idempotency_key']).trim() : null
+
+          // Reconcile secondary UNIQUE constraints (`acceptances_idempotency_uniq` & `acceptances_pending(proposal_id)`).
+          let targetId = String(r['id'])
+          if (idempotencyKey) {
+            const clash = (await tx.query<{ id: string }>(
+              `SELECT id FROM acceptances WHERE idempotency_key = $1 LIMIT 1`,
+              [idempotencyKey],
+            )).rows[0]
+            if (clash && clash.id !== targetId) targetId = clash.id
+          }
+          if (status === 'pending' && proposalId) {
+            const pendClash = (await tx.query<{ id: string }>(
+              `SELECT id FROM acceptances WHERE proposal_id = $1 AND status = 'pending' LIMIT 1`,
+              [proposalId],
+            )).rows[0]
+            if (pendClash && pendClash.id !== targetId) targetId = pendClash.id
+          }
+
+          await tx.query(
+            `INSERT INTO acceptances (
+               id, proposal_id, task_id, status, summary, diff, evidence, decided_by, decided_at, reason,
+               title, context, criteria, project_id, session_id, docs, owner_agent_id, owner_session_id,
+               owner_name, replies, idempotency_key, updated_at, card_kind, blocker_kind, action_needed,
+               usage_hint, input_options, allow_custom_input, sensitive_input, linked_todos, completed_todos,
+               files, links, images, decision_note, turn_state, no_deliverables_reason, created_at
+             ) VALUES (
+               $1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8,$9,$10,
+               $11,$12,$13::jsonb,$14,$15,$16::jsonb,$17,$18,
+               $19,$20::jsonb,$21,$22,$23,$24,$25,
+               $26,$27::jsonb,$28,$29,$30::jsonb,$31::jsonb,
+               $32::jsonb,$33::jsonb,$34::jsonb,$35,$36,$37,$38
+             )
+             ON CONFLICT (id) DO UPDATE SET
+               status = EXCLUDED.status,
+               summary = EXCLUDED.summary,
+               diff = EXCLUDED.diff,
+               evidence = EXCLUDED.evidence,
+               title = EXCLUDED.title,
+               context = EXCLUDED.context,
+               criteria = EXCLUDED.criteria,
+               docs = EXCLUDED.docs,
+               replies = EXCLUDED.replies,
+               card_kind = EXCLUDED.card_kind,
+               blocker_kind = EXCLUDED.blocker_kind,
+               action_needed = EXCLUDED.action_needed,
+               usage_hint = EXCLUDED.usage_hint,
+               input_options = EXCLUDED.input_options,
+               allow_custom_input = EXCLUDED.allow_custom_input,
+               sensitive_input = EXCLUDED.sensitive_input,
+               linked_todos = EXCLUDED.linked_todos,
+               completed_todos = EXCLUDED.completed_todos,
+               files = EXCLUDED.files,
+               links = EXCLUDED.links,
+               images = EXCLUDED.images,
+               decided_by = EXCLUDED.decided_by,
+               decided_at = EXCLUDED.decided_at,
+               reason = EXCLUDED.reason,
+               decision_note = EXCLUDED.decision_note,
+               turn_state = EXCLUDED.turn_state,
+               no_deliverables_reason = EXCLUDED.no_deliverables_reason,
+               updated_at = EXCLUDED.updated_at`,
+            [
+              targetId,
+              proposalId,
+              typeof r['task_id'] === 'string' ? noNul(r['task_id']) : null,
+              status,
+              typeof r['summary'] === 'string' ? r['summary'] : null,
+              r['diff'] != null ? JSON.stringify(r['diff']) : null,
+              r['evidence'] != null ? JSON.stringify(r['evidence']) : null,
+              typeof r['decided_by'] === 'string' ? noNul(r['decided_by']) : null,
+              decidedAt,
+              typeof r['reason'] === 'string' ? noNul(r['reason']) : null,
+              typeof r['title'] === 'string' ? r['title'] : null,
+              typeof r['context'] === 'string' ? r['context'] : null,
+              JSON.stringify(Array.isArray(r['criteria']) ? r['criteria'] : []),
+              projectId,
+              typeof r['session_id'] === 'string' ? noNul(r['session_id']) : null,
+              JSON.stringify(Array.isArray(r['docs']) ? r['docs'] : []),
+              typeof r['owner_agent_id'] === 'string' ? noNul(r['owner_agent_id']) : null,
+              typeof r['owner_session_id'] === 'string' ? noNul(r['owner_session_id']) : null,
+              typeof r['owner_name'] === 'string' ? noNul(r['owner_name']) : null,
+              JSON.stringify(Array.isArray(r['replies']) ? r['replies'] : []),
+              idempotencyKey,
+              updatedAt,
+              r['card_kind'] === 'blocker' ? 'blocker' : 'acceptance',
+              blockerKind,
+              typeof r['action_needed'] === 'string' ? noNul(r['action_needed']) : null,
+              typeof r['usage_hint'] === 'string' ? noNul(r['usage_hint']) : null,
+              JSON.stringify(Array.isArray(r['input_options']) ? r['input_options'] : []),
+              r['allow_custom_input'] !== false,
+              Boolean(r['sensitive_input']),
+              JSON.stringify(Array.isArray(r['linked_todos']) ? r['linked_todos'] : []),
+              JSON.stringify(Array.isArray(r['completed_todos']) ? r['completed_todos'] : []),
+              JSON.stringify(Array.isArray(r['files']) ? r['files'] : []),
+              JSON.stringify(Array.isArray(r['links']) ? r['links'] : []),
+              JSON.stringify(Array.isArray(r['images']) ? r['images'] : []),
+              typeof r['decision_note'] === 'string' ? noNul(r['decision_note']) : null,
+              turnState,
+              typeof r['no_deliverables_reason'] === 'string' ? noNul(r['no_deliverables_reason']) : null,
+              createdAt,
+            ],
+          )
+          imported.acceptances++
+        }
+
+        if (validTickets.length > 0) {
+          const existingAccIds = new Set(
+            (await tx.query<{ id: string }>(`SELECT id FROM acceptances`)).rows.map((row) => row.id),
+          )
+          const existingTaskIds = new Set(
+            (await tx.query<{ id: string }>(`SELECT id FROM tasks`)).rows.map((row) => row.id),
+          )
+          for (const tk of validTickets) {
+            if (!existingAccIds.has(tk.acceptance_id) || !existingTaskIds.has(tk.ticket_id)) {
+              skipped.acceptanceTickets++
+              continue
+            }
+            await tx.query(
+              `INSERT INTO acceptance_tickets (acceptance_id, ticket_id, is_pending, created_at)
+               VALUES ($1, $2, $3, $4)
+               ON CONFLICT (acceptance_id, ticket_id) DO UPDATE SET is_pending = EXCLUDED.is_pending`,
+              [tk.acceptance_id, tk.ticket_id, tk.is_pending, tk.created_at],
+            )
+            imported.acceptanceTickets++
+          }
+        }
+
+        return { imported, skipped }
+      },
+      async fullResync() {
+        await hub.outbox.drainMatchingConsumers('dispatch.created').catch(() => undefined)
+        const [propCount, accCount] = await Promise.all([
+          db.query<{ c: string }>(`SELECT count(*)::text AS c FROM proposals`),
+          db.query<{ c: string }>(`SELECT count(*)::text AS c FROM acceptances`),
+        ])
+        return {
+          ok: true as const,
+          resynced: {
+            proposals: Number(propCount.rows[0]?.c ?? 0),
+            acceptances: Number(accCount.rows[0]?.c ?? 0),
+          },
+        }
+      },
     },
   }
 }

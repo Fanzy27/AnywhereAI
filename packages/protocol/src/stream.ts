@@ -67,5 +67,12 @@ export const StreamMsgSchema = z.discriminatedUnion('type', [
     errorCode: z.string().max(64).optional(),
     at: z.number().int().optional(),
   }),
+  /** Installed plugin lifecycle changed (install / enable / disable / uninstall): clients refetch `/api/v1/plugins`. */
+  looseObject({
+    type: z.literal('plugins_changed'),
+    pluginId: Id.optional(),
+    action: z.enum(['installed', 'enabled', 'disabled', 'uninstalled']).optional(),
+    at: z.number().int().optional(),
+  }),
 ])
 export type StreamMsg = z.infer<typeof StreamMsgSchema>

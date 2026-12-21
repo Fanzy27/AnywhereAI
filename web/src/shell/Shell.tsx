@@ -30,7 +30,7 @@ import { useDesktopTraySync } from '../features/notifications/useDesktopTraySync
 import { useWindowBarHost, WindowBarProvider } from './WindowBar'
 import { setShellInboxBadge, sidebarScopeForPage, toggleSidebarCollapsed, useSidebarCollapsed } from './sidebarState'
 import { usePrefs } from '../kernel/prefs'
-import { usePluginEnabled } from '../kernel/uiRegistry'
+import { useHasActiveTodayWidgets, usePluginEnabled } from '../kernel/uiRegistry'
 import { NeedsYouDrawer } from '../features/kernel/NeedsYouDrawer'
 import { computeNativeKeyboardViewport, phoneBackOf, phoneHasLargeTitle, phoneImmersive, phoneOwnBar, phoneTabLabelKey, phoneTabOf, phoneTabsFor, usePhoneDirectPushed } from './phone'
 
@@ -146,9 +146,16 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   const sourcesEnabled = usePluginEnabled('anywhere.sources')
   const inboxEnabled = usePluginEnabled('anywhere.inbox')
   const dailyEnabled = usePluginEnabled('anywhere.daily')
+  const docsEnabled = usePluginEnabled('anywhere.docs')
+  const hasToday = useHasActiveTodayWidgets()
   const visibleCoreNav = useMemo(
-    () => NAV.filter((n) => n.group === 'core' && (n.id !== 'inbox' || inboxEnabled) && (n.id !== 'today' || dailyEnabled)),
-    [inboxEnabled, dailyEnabled],
+    () => NAV.filter((n) => (
+      n.group === 'core'
+      && (n.id !== 'inbox' || inboxEnabled)
+      && (n.id !== 'today' || hasToday)
+      && (n.id !== 'docs' || docsEnabled)
+    )),
+    [inboxEnabled, hasToday, docsEnabled],
   )
   const livePending = usePendingNotifications({ manageBadge: false })
   const serverReminders = useServerReminders(dailyEnabled)
@@ -181,9 +188,10 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   const { suppressInAppArrival } = useDesktopTraySync(reminderCenter, go)
 
   // Native shells: app-icon badge mirrors unread notifications only (clears once viewed; pending inbox actions stay on Inbox nav badge).
+  const captureEnabled = dailyEnabled || docsEnabled
   const appBadge = reminderCenter.unreadCount
   useEffect(() => { setBadge(appBadge) }, [appBadge])
-  useEffect(() => onNativeCapture(() => setCaptureOpen(true)), [setCaptureOpen])
+  useEffect(() => onNativeCapture(() => { if (captureEnabled) setCaptureOpen(true) }), [captureEnabled, setCaptureOpen])
   useEffect(() => onNativeNavigate((h) => { window.location.hash = h }), [])
   useEffect(() => onNativeNotificationClick((h) => { window.location.hash = h }), [])
   // Browser/PWA Web Push: route notificationclick `aa:navigate` messages from sw.js (strict safe-hash guard) and resync on subscription changes.
@@ -311,6 +319,7 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
       const tag = targetEl?.tagName
       const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(targetEl?.isContentEditable)
       if (primaryMod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'j') {
+        if (!captureEnabled) return
         e.preventDefault()
         setCommandOpen(false)
         setShortcutsOpen(false)
@@ -320,11 +329,11 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
         if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], .ctx-menu, .sheet, .mob-inbox-sheet, .ph-push')) return
         if (e.key === '?') { e.preventDefault(); setShortcutsOpen((v) => !v); return }
         const idx = Number(e.key); if (idx >= 1 && idx <= visibleCoreNav.length) navGo(visibleCoreNav[idx - 1]!.id)
-        if (e.key === 'c') { e.preventDefault(); setCaptureOpen(true) }
+        if (e.key === 'c' && captureEnabled) { e.preventDefault(); setCaptureOpen(true) }
       }
     }
     window.addEventListener('keydown', k); return () => window.removeEventListener('keydown', k)
-  }, [navGo, setCaptureOpen, setCommandOpen, visibleCoreNav])
+  }, [navGo, setCaptureOpen, setCommandOpen, visibleCoreNav, captureEnabled])
 
   // Badge as primitives (not an element): the memoized nav items then skip re-rendering on every route change.
   const badgeOf = (id: PageId): { n?: number; tone?: 'alert' | 'plain'; dot?: boolean } => {
@@ -385,10 +394,9 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
       if (!isStripEmptyDoubleClickTarget(e.target)) return
       if (window.aaNative?.platform === 'linux') window.aaNative.toggleMaximize?.()
     }
-    const tab = phoneTabOf(page, mobileLayoutStyle)
-    const primaryTabs = phoneTabsFor(mobileLayoutStyle).filter((id) =>
-      (id !== 'inbox' || inboxEnabled) && (id !== 'today' || dailyEnabled),
-    )
+    const tabVisibility = { hasToday, inboxEnabled }
+    const tab = phoneTabOf(page, mobileLayoutStyle, tabVisibility)
+    const primaryTabs = phoneTabsFor(mobileLayoutStyle, tabVisibility)
     const handlePhoneTabTap = (targetId: PageId, isActiveTab: boolean) => {
       triggerHaptic('light')
       if (isActiveTab) {

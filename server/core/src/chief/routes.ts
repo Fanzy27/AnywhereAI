@@ -5,8 +5,7 @@
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
-import { ProtocolError, issuesOf, Id, ChiefEventKindSchema, PermissionTierSchema, PROJECT_BOT_TOOLS, type ChiefEventKind, type JsonValue } from '@anywhereai/protocol'
-import { projectConfigDocPath } from '@anywhereai/protocol'
+import { ProtocolError, issuesOf, Id, ChiefEventKindSchema, PermissionTierSchema, PROJECT_BOT_TOOLS, projectConfigDocPath, resolveEffectiveCodeWritePolicy, type ChiefEventKind, type JsonValue } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
 import type { Principal } from '../auth/service.ts'
 import { requireScope } from '../auth/service.ts'
@@ -270,10 +269,12 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   })
   const reportsGate = hub.plugins.routeGate('anywhere.reports')
   const sourcesGate = hub.plugins.routeGate('anywhere.sources')
+  const docsGate = hub.plugins.routeGate('anywhere.docs')
   // Always authenticate & rate-limit BEFORE evaluating the plugin switch gate so unauthenticated callers
   // never receive a plugin-state enumeration oracle (`401` vs `404 E_PLUGIN_DISABLED`).
   const reportsUserReadPre = [async (req: FastifyRequest) => { await userAuth(req) }, reportsGate]
   const reportsUserWritePre = [async (req: FastifyRequest) => { await userAuth(req, 'write') }, reportsGate]
+  const reportsAndDocsUserWritePre = [async (req: FastifyRequest) => { await userAuth(req, 'write') }, reportsGate, docsGate]
   const reportsChiefPre = [
     async (req: FastifyRequest) => {
       const p = await chiefAuth(req)
@@ -292,7 +293,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     const q = parse(WeeklyDigestQuery, req.query ?? {})
     return buildWeeklyDigest(hub.db, hub, q)
   })
-  app.post('/api/v1/digest/weekly/export', { preHandler: reportsUserWritePre }, async (req) => {
+  app.post('/api/v1/digest/weekly/export', { preHandler: reportsAndDocsUserWritePre }, async (req) => {
     const b = parse(WeeklyDigestExportBody, req.body ?? {})
     return exportWeeklyDigestDoc({ db: hub.db, hub, log: hub.log }, b)
   })
@@ -752,6 +753,8 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       projectBots: rows.map((r) => {
         const declName = r.bot_node_hello?.agents?.find((a) => a.id === r.bot_agent_id)?.name
         const botName = (r.bot_session_title && r.bot_session_title.trim() !== '' ? r.bot_session_title : undefined) ?? declName ?? `${r.name} 管家`
+        const docsEnabled = hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')
+        const effectiveCodeWritePolicy = resolveEffectiveCodeWritePolicy(r.code_write_policy ?? 'project_code', docsEnabled)
         const defaultAgentName = r.default_agent_id
           ? (r.device_node_hello?.agents?.find((a) => a.id === r.default_agent_id)?.name ?? null)
           : null
@@ -764,17 +767,20 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
           deviceId: r.device_id,
           deviceName: r.device_name ?? r.device_id,
           rootPath: r.root_path,
-          docPath: r.doc_path,
-          configDocPath: projectConfigDocPath(r.doc_path, r.slug),
+          docPath: docsEnabled ? r.doc_path : null,
+          configDocPath: docsEnabled ? projectConfigDocPath(r.doc_path, r.slug) : null,
+          docsEnabled,
           botAgentId: r.bot_agent_id,
           botName,
           botSessionId: r.bot_session_id,
           routingHint: r.routing_hint,
           autonomyMode: r.autonomy_mode,
-          codeWritePolicy: r.code_write_policy ?? 'project_code',
+          codeWritePolicy: effectiveCodeWritePolicy,
+          effectiveCodeWritePolicy,
+          configuredCodeWritePolicy: r.code_write_policy ?? 'project_code',
           defaultAgentId: r.default_agent_id,
           defaultAgentName,
-          defaultPermission: r.default_permission,
+          defaultPermission: effectiveCodeWritePolicy === 'read_only' ? 'read' : r.default_permission,
           defaultModeId: r.default_mode_id ?? null,
           defaultModel: r.default_model ?? null,
           defaultEffort: r.default_effort ?? null,
@@ -924,6 +930,12 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   app.get('/api/v1/chief/vault-overview', async (req, reply) => {
     const p = await chiefAuth(req)
     assertChiefRuntimeOnly(p, 'chief/vault-overview')
+    if (!hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) {
+      throw new ProtocolError('E_PLUGIN_DISABLED', 'Plugin "anywhere.docs" is disabled or uninstalled', {
+        pluginId: 'anywhere.docs',
+        feature_disabled: true,
+      })
+    }
     const botTeamSummary = await hub.botOrg?.buildChiefTeamOverview().catch(() => undefined)
     const v = await buildVaultOverview(hub.db, {
       maxChars: hub.cfg.AA_CHIEF_VAULT_CHARS,
@@ -947,6 +959,31 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     const q = (req.query ?? {}) as { bot_id?: unknown }
     const rawBotId = typeof q.bot_id === 'string' ? q.bot_id.trim().slice(0, 120) : ''
     const botId = rawBotId || 'chief'
+    if (!hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) {
+      const botRec = await hub.botRegistry?.getBot(botId).catch(() => null)
+      const projectScope = botRec?.kind === 'project' ? (botRec.projectId ?? null) : undefined
+      const kv = await hub.botKvMemory.buildFallbackMemoryContext({
+        botId,
+        ...(projectScope !== undefined ? { projectId: projectScope } : {}),
+        includeShared: true,
+        includePrivate: true,
+      })
+      const etag = `"${kv.hash}"`
+      void reply.header('etag', etag)
+      const inm = req.headers['if-none-match']
+      if (typeof inm === 'string' && inm.split(',').map((s) => s.trim()).includes(etag)) {
+        return reply.status(304).send()
+      }
+      return {
+        backend: 'bot_kv_memory',
+        text: kv.text,
+        hash: kv.hash,
+        chars: kv.text.length,
+        globalChars: 0,
+        botChars: kv.text.length,
+        botMemoryPath: null,
+      }
+    }
     const m = await buildBotMemoryContext(hub.db, {
       botId,
       includeActiveProjects: botId !== 'chief',

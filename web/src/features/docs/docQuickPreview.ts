@@ -4,6 +4,8 @@
  * Markdown or HTML vault document in a clean overlay without yanking the user into the Docs tab.
  */
 
+import { isPluginEnabled } from '../../kernel/uiRegistry'
+
 export interface DocQuickPreviewTarget {
   path: string
   title?: string
@@ -30,6 +32,7 @@ function normalizePath(raw: string): string {
 
 /** Open (or push onto the preview history stack) a vault document in the lightweight preview sheet. */
 export function openDocQuickPreview(target: DocQuickPreviewTarget): void {
+  if (!isPluginEnabled('anywhere.docs')) return
   const path = normalizePath(target.path)
   if (!path) return
   const normalized: DocQuickPreviewTarget = { ...target, path }

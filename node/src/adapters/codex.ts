@@ -19,7 +19,7 @@ import type { JsonRpcPeer } from './jsonrpc.ts'
 import { CodexSharedServerPool, type PooledCodexServer } from './codex-pool.ts'
 import type { ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
 import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, LiveCapabilitySnapshot, EngineSessionMeta, SideAskOptions, SideAskResult, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport, LocalAttachment, CommandListResult, ConfigureSessionOptions, ExecuteCommandOptions, ExecuteCommandResult, ForkOptions } from './types.ts'
-import { evaluateBotToolPermission, extractNonMcpNativeTools, resolveBotWorkingDir, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
+import { evaluateBotToolPermission, extractNonMcpNativeTools, isBotRuntimeReadOnlyClamped, resolveBotWorkingDir, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 import { stripLocalAttachments } from '../attachments.ts'
 
 export interface CodexSkillEntry {
@@ -2031,6 +2031,8 @@ class CodexHost {
         ...(activeBotRt.executionStance ? { executionStance: activeBotRt.executionStance } : {}),
         ...(activeBotRt.nativeToolPolicy ? { nativeToolPolicy: activeBotRt.nativeToolPolicy } : {}),
         ...(activeBotRt.headless !== undefined ? { headless: activeBotRt.headless } : {}),
+        ...(activeBotRt.codeWritePolicy ? { codeWritePolicy: activeBotRt.codeWritePolicy } : {}),
+        ...(activeBotRt.docsEnabled !== undefined ? { docsEnabled: activeBotRt.docsEnabled } : {}),
       })
       if (decision.action === 'deny') {
         return Promise.resolve(refusalFor(method))
@@ -2349,6 +2351,14 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
       }
       let modeChanged = false
       if (opts.planMode !== undefined || opts.modeId !== undefined) {
+        if (isBotRuntimeReadOnlyClamped(s.botRuntime)) {
+          if (
+            opts.planMode === false
+            || (typeof opts.modeId === 'string' && opts.modeId.trim() !== '' && opts.modeId !== 'read-only' && opts.modeId !== 'plan')
+          ) {
+            throw new Error('E_FORBIDDEN: cannot escalate sandbox mode on a read-only locked Bot session')
+          }
+        }
         if (isCodexPermissionModeId(opts.modeId)) {
           const prof = CODEX_PERMISSION_PROFILES[opts.modeId]
           if (s.planMode !== false || s.modeId !== opts.modeId) {

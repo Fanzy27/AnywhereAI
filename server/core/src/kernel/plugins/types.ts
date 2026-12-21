@@ -5,27 +5,43 @@
  * Enforces Spike S1 wire-name length limit: `('mcp__aa__' + slug + '_' + name).length <= 64`.
  */
 import {
+  MAX_STARTER_PROMPTS_PER_PLUGIN,
   ProtocolError,
   ReplacesCoreTabSchema,
+  SUPPORTED_PLUGIN_API_VERSIONS,
+  isValidSemverRangeSyntax,
   validateDraftSessionOption,
   validateLinkSchemeContribution,
+  validatePluginCapabilities,
+  validatePluginMigrationContract,
+  validatePluginNavItems,
+  validatePluginPermissions,
   validatePluginViewRef,
   validateSduiViewSpec,
+  validateStarterPromptContribution,
   validateWorkspaceViewerContribution,
   type LinkSchemeContribution,
+  type PluginApiVersion,
   type PluginContentPart,
+  type PluginMigrationContract,
+  type PluginMigrationImportMode,
   type PluginViewRef,
   type ReplacesCoreTab,
   type SduiDraftSessionOption,
+  type SduiFormField,
   type SduiViewSpec,
+  type StarterPromptContribution,
   type WorkspaceViewerContribution,
 } from '@anywhereai/protocol'
 
 export type {
   LinkSchemeContribution,
   PluginContentPart,
+  PluginMigrationContract,
+  PluginMigrationImportMode,
   PluginViewRef,
   ReplacesCoreTab,
+  StarterPromptContribution,
   WorkspaceViewerContribution,
 }
 import type { SqlRunner, Tx } from '../../db/pool.ts'
@@ -219,6 +235,7 @@ export interface PluginUiContributions {
   inspectorTabs?: PluginUiInspectorTabContribution[]
   draftSessionOptions?: SduiDraftSessionOption[]
   linkSchemes?: LinkSchemeContribution[]
+  starterPrompts?: StarterPromptContribution[]
   settingsSections?: Array<PluginUiSettingsSectionContribution & { sdui?: SduiViewSpec }>
   homeWidgets?: Array<{
     id: string
@@ -255,7 +272,7 @@ export interface PluginManifest {
   id: string
   slug: string
   version: string
-  pluginApiVersion: '0.1-alpha' | '0.2-beta' | '0.3-rc' | '1.0'
+  pluginApiVersion: PluginApiVersion
   displayName: LocalizedText
   description: LocalizedText
   author: { name: string; url?: string }
@@ -283,6 +300,12 @@ export interface PluginManifest {
       idleSuspendSec?: number
       memoryLimitMb?: number
     }
+    deviceNode?: {
+      kind: BackendRuntimeKind
+      command?: string
+      args?: string[]
+      platforms?: Array<'macos' | 'windows' | 'linux'>
+    }
     web?: {
       tier: 'builtin-chunk' | 'sdui' | 'sandboxed-webview'
       assetsDir?: string
@@ -296,7 +319,13 @@ export interface PluginManifest {
     optional?: CapabilityRequirement[]
     conflicts?: string[]
   }
+  /** Symmetric portable plugin data migration contract (`export` / `import` / `fullResyncMethod`). */
+  migration?: PluginMigrationContract
   contributes: PluginContributions
+  settingsSchema?: {
+    type: 'object'
+    properties: Record<string, SduiFormField>
+  }
 }
 
 export interface InstalledPluginRecord {
@@ -364,6 +393,23 @@ export type CapabilityMethodHandler = (
   ctx: VerifiedCapabilityCallContext,
 ) => Promise<unknown>
 
+export interface BuiltinPluginMigrationHandlers {
+  export: (opts: { includeSensitive: boolean }) => Promise<{ payload: Record<string, unknown>; counts?: Record<string, number> }>
+  /** Optional pre-transaction hook (e.g. pause background calendar/source pollers before atomic `import`). */
+  onBeforeImport?: (opts: { mode: PluginMigrationImportMode; dryRun: boolean }) => Promise<void> | void
+  import: (input: {
+    schemaVersion: number
+    mode: PluginMigrationImportMode
+    allowSensitive: boolean
+    dryRun: boolean
+    payload: Record<string, unknown>
+    tx: Tx
+  }) => Promise<{ imported: Record<string, number>; skipped?: Record<string, number>; postCommit?: () => Promise<void> | void }>
+  /** Optional finally hook invoked after `import` completes or rolls back (e.g. resume paused background pollers). */
+  onAfterImport?: (opts: { mode: PluginMigrationImportMode; dryRun: boolean; succeeded: boolean }) => Promise<void> | void
+  fullResync?: (opts: { reason?: string }) => Promise<{ ok: true; resynced?: Record<string, number> }>
+}
+
 export interface BuiltinPluginRegistration {
   trustTier: PluginTrustTier
   manifest: PluginManifest
@@ -373,6 +419,8 @@ export interface BuiltinPluginRegistration {
   capabilityHandlers?: Record<string, Record<string, CapabilityMethodHandler>>
   /** Optional widget summary providers contributing to `GET /api/v1/widgets/summary`. */
   widgetProviders?: WidgetSummaryProvider[]
+  /** Symmetric portable migration handlers (`export`, `import`, optional `fullResync`). */
+  migrationHandlers?: BuiltinPluginMigrationHandlers
   onEnable?: (q?: SqlRunner) => Promise<void> | void
   onDisable?: (q?: SqlRunner) => Promise<void> | void
   /** Pre-transaction disable hook (safe for stopping background pollers before transactional `purge(tx)`). */
@@ -382,6 +430,8 @@ export interface BuiltinPluginRegistration {
   onAfterDisable?: () => Promise<void> | void
   onUninstall?: (opts: { mode: 'keep_data' | 'purge'; tx: Tx }) => Promise<void> | void
   purge?: (tx: Tx) => Promise<void> | void
+  /** Post-commit purge hook for removing external on-disk blobs only after the DB purge tx commits. */
+  onAfterPurge?: () => Promise<void> | void
 }
 
 export function resolveLocalizedText(text: LocalizedText, lang: 'zh' | 'en' = 'zh'): string {
@@ -521,6 +571,11 @@ export function validatePluginManifest(
   if (typeof manifest.id !== 'string' || !PLUGIN_ID_RE.test(manifest.id)) {
     throw new ProtocolError('E_VALIDATION', `invalid plugin id "${String((manifest as { id?: unknown }).id)}"`, { pluginId: String((manifest as { id?: unknown }).id ?? '') })
   }
+  if (trustTier !== 'official' && manifest.id.startsWith('anywhere.')) {
+    throw new ProtocolError('E_FORBIDDEN', `non-official plugin may not use reserved "anywhere.*" namespace ("${manifest.id}")`, {
+      pluginId: manifest.id,
+    })
+  }
   if (typeof manifest.slug !== 'string' || !PLUGIN_SLUG_RE.test(manifest.slug)) {
     throw new ProtocolError('E_VALIDATION', `invalid plugin slug "${String((manifest as { slug?: unknown }).slug)}"`, { slug: String((manifest as { slug?: unknown }).slug ?? '') })
   }
@@ -530,8 +585,19 @@ export function validatePluginManifest(
   if (!manifest.runtime || typeof manifest.runtime !== 'object' || Array.isArray(manifest.runtime)) {
     throw new ProtocolError('E_VALIDATION', `plugin "${manifest.id}" manifest is missing runtime object`, { pluginId: manifest.id })
   }
-  if (!Array.isArray(manifest.permissions)) {
-    throw new ProtocolError('E_VALIDATION', `plugin "${manifest.id}" manifest is missing permissions array`, { pluginId: manifest.id })
+  const permRes = validatePluginPermissions(manifest.permissions, { isOfficial: trustTier === 'official' })
+  if (!permRes.ok) {
+    throw new ProtocolError('E_VALIDATION', `invalid permissions in plugin "${manifest.id}": ${permRes.issues.join('; ')}`, {
+      pluginId: manifest.id,
+      issues: permRes.issues,
+    })
+  }
+  const capRes = validatePluginCapabilities(manifest.capabilities, { isOfficial: trustTier === 'official' })
+  if (!capRes.ok) {
+    throw new ProtocolError('E_VALIDATION', `invalid capabilities in plugin "${manifest.id}": ${capRes.issues.join('; ')}`, {
+      pluginId: manifest.id,
+      issues: capRes.issues,
+    })
   }
   if (!manifest.contributes || typeof manifest.contributes !== 'object' || Array.isArray(manifest.contributes)) {
     throw new ProtocolError('E_VALIDATION', `plugin "${manifest.id}" manifest is missing contributes object`, { pluginId: manifest.id })
@@ -545,6 +611,12 @@ export function validatePluginManifest(
   if (manifest.contributes.botTemplates !== undefined && !Array.isArray(manifest.contributes.botTemplates)) {
     throw new ProtocolError('E_VALIDATION', `plugin "${manifest.id}" contributes.botTemplates must be an array`, { pluginId: manifest.id })
   }
+  if (manifest.engines?.anywhereai !== undefined && !isValidSemverRangeSyntax(manifest.engines.anywhereai)) {
+    throw new ProtocolError('E_VALIDATION', `invalid engines.anywhereai SemVer range "${String(manifest.engines.anywhereai)}" in plugin "${manifest.id}"`, {
+      pluginId: manifest.id,
+      requiredEngine: String(manifest.engines.anywhereai),
+    })
+  }
   if (opts.hostVersion && manifest.engines?.anywhereai) {
     if (!satisfiesHostEngine(opts.hostVersion, manifest.engines.anywhereai)) {
       throw new ProtocolError(
@@ -554,7 +626,7 @@ export function validatePluginManifest(
       )
     }
   }
-  const ALLOWED_PLUGIN_API_VERSIONS = new Set(['0.1-alpha', '0.2-beta', '0.3-rc', '1.0'])
+  const ALLOWED_PLUGIN_API_VERSIONS: ReadonlySet<string> = new Set(SUPPORTED_PLUGIN_API_VERSIONS)
   if (!ALLOWED_PLUGIN_API_VERSIONS.has(String(manifest.pluginApiVersion ?? ''))) {
     throw new ProtocolError('E_VALIDATION', `unsupported pluginApiVersion "${String(manifest.pluginApiVersion ?? '')}" in plugin "${manifest.id}"`, {
       pluginId: manifest.id,
@@ -565,6 +637,15 @@ export function validatePluginManifest(
     throw new ProtocolError('E_FORBIDDEN', `non-official plugin "${manifest.id}" may not declare distribution.builtin=true`, {
       pluginId: manifest.id,
     })
+  }
+  if (manifest.migration !== undefined) {
+    const migRes = validatePluginMigrationContract(manifest.migration)
+    if (!migRes.ok) {
+      throw new ProtocolError('E_VALIDATION', `invalid migration contract in plugin "${manifest.id}": ${migRes.issues.join('; ')}`, {
+        pluginId: manifest.id,
+        issues: migRes.issues,
+      })
+    }
   }
   const seenTools = new Set<string>()
   for (const tool of manifest.contributes.tools ?? []) {
@@ -618,6 +699,13 @@ export function validatePluginManifest(
   // Validate any declared SDUI/v1 trees strictly against the closed 16-primitive schema.
   const ui = manifest.contributes.ui
   if (ui) {
+    const navRes = validatePluginNavItems(ui.navItems, { isOfficial: trustTier === 'official' })
+    if (!navRes.ok) {
+      throw new ProtocolError('E_VALIDATION', `invalid navItems in plugin "${manifest.id}": ${navRes.issues.join('; ')}`, {
+        pluginId: manifest.id,
+        issues: navRes.issues,
+      })
+    }
     const checkSdui = (label: string, spec: unknown): void => {
       if (spec === undefined) return
       const res = validateSduiViewSpec(spec)
@@ -688,6 +776,29 @@ export function validatePluginManifest(
           pluginId: manifest.id,
           issues: res.issues,
         })
+      }
+    }
+    if (ui.starterPrompts !== undefined) {
+      if (ui.starterPrompts.length > MAX_STARTER_PROMPTS_PER_PLUGIN) {
+        throw new ProtocolError('E_VALIDATION', `plugin "${manifest.id}" starterPrompts exceeds maximum of ${MAX_STARTER_PROMPTS_PER_PLUGIN}`, {
+          pluginId: manifest.id,
+        })
+      }
+      const seenSp = new Set<string>()
+      for (const sp of ui.starterPrompts) {
+        const res = validateStarterPromptContribution(sp)
+        if (!res.ok) {
+          throw new ProtocolError('E_VALIDATION', `invalid starterPrompts entry in plugin "${manifest.id}": ${res.issues.join('; ')}`, {
+            pluginId: manifest.id,
+            issues: res.issues,
+          })
+        }
+        if (seenSp.has(res.prompt.id)) {
+          throw new ProtocolError('E_VALIDATION', `duplicate starterPrompts id "${res.prompt.id}" in plugin "${manifest.id}"`, {
+            pluginId: manifest.id,
+          })
+        }
+        seenSp.add(res.prompt.id)
       }
     }
   }

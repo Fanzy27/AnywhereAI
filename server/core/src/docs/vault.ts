@@ -125,6 +125,12 @@ export class MarkdownVault {
     if(this.issues.delete(path))this.stateDirty=true;this.mutations++
   }
   async start():Promise<void>{
+    this.closing=false
+    if(this.timer){clearTimeout(this.timer);this.timer=undefined}
+    this.watcher?.close();this.watcher=undefined
+    this.off?.();this.off=()=>{}
+    this.offFolders?.();this.offFolders=()=>{}
+    this.offAssets?.();this.offAssets=()=>{}
     if(this.root===dirname(this.root))throw new Error('AA_VAULT must not be a filesystem root')
     await mkdir(this.root,{recursive:true,mode:0o700})
     if((await lstat(this.root)).isSymbolicLink())throw new Error('AA_VAULT must not be a symlink')
@@ -617,11 +623,17 @@ export class MarkdownVault {
     await this.persist()
   }
   observe(deviceId:string,input:unknown):Promise<{accepted:number;results:ObserveCommitResult[]}>{
+    if(this.closing){
+      return Promise.reject(new ProtocolError('E_PLUGIN_DISABLED','Markdown workspace is stopped'))
+    }
     const next=this.job.then(()=>this.observeOnce(deviceId,input))
     this.job=next.then(()=>undefined,()=>undefined)
     return next
   }
   private observeOnce(deviceId:string,input:unknown):Promise<{accepted:number;results:ObserveCommitResult[]}>{
+    if(this.closing){
+      return Promise.reject(new ProtocolError('E_PLUGIN_DISABLED','Markdown workspace is stopped'))
+    }
     return this.opContext.run(true,async()=>{
     const parsed=VaultObservation.safeParse(input)
     if(!parsed.success)throw new ProtocolError('E_VALIDATION','invalid vault observation')
@@ -1055,6 +1067,6 @@ export class MarkdownVault {
     this.job=next.catch(()=>{})
     return next
   }
-  async stop():Promise<void>{this.closing=true;if(this.timer){clearTimeout(this.timer);this.timer=undefined}if(this.watcher){try{this.watcher.close()}catch{/* closed */}this.watcher=undefined}this.off();this.offFolders();this.offAssets();await this.job}
+  async stop():Promise<void>{this.closing=true;if(this.timer){clearTimeout(this.timer);this.timer=undefined}if(this.watcher){try{this.watcher.close()}catch{/* closed */}this.watcher=undefined}this.off();this.off=()=>{};this.offFolders();this.offFolders=()=>{};this.offAssets();this.offAssets=()=>{};await this.job}
   diagnostics():Issue[]{return [...this.issues.values()]}
 }

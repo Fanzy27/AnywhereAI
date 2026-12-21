@@ -60,7 +60,7 @@ import { bindChiefToLocalAgent, findReadyChiefLocalOptions, type ReadyChiefLocal
 import { ChiefStarterPrompts, findReadyLocalWorkAgent } from '../../features/chat/ChiefStarterPrompts'
 import { PluginInjectionPill } from '../../features/plugins/PluginInjectionPill'
 import { WorkspaceViewerPane } from '../../features/plugins/WorkspaceViewerPane'
-import { usePluginEnabled, useUiContributions } from '../../kernel/uiRegistry'
+import { useHasActiveTodayWidgets, usePluginEnabled, useUiContributions } from '../../kernel/uiRegistry'
 import { isSafeCustomLinkScheme } from '../../kernel/linkSchemes'
 import {
   closeWorkspaceViewer,
@@ -4796,13 +4796,14 @@ export const SessionList = memo(function SessionList({
   })()
 
   const inboxEnabled = usePluginEnabled('anywhere.inbox')
-  const dailyEnabled = usePluginEnabled('anywhere.daily')
+  const docsEnabled = usePluginEnabled('anywhere.docs')
   const sourcesEnabled = usePluginEnabled('anywhere.sources')
+  const hasToday = useHasActiveTodayWidgets()
   const dockNavItems: { id: PageId; icon: typeof MessageCircle; label: string; badge?: number }[] = [
     { id: 'chat', icon: MessageCircle, label: t('nav.chat') },
     ...(inboxEnabled ? [{ id: 'inbox' as PageId, icon: Inbox, label: t('nav.inbox'), badge: inboxBadgeCount > 0 ? inboxBadgeCount : undefined }] : []),
-    ...(dailyEnabled ? [{ id: 'today' as PageId, icon: CalendarDays, label: t('nav.today') }] : []),
-    { id: 'docs', icon: FileText, label: t('nav.docs') },
+    ...(hasToday ? [{ id: 'today' as PageId, icon: CalendarDays, label: t('nav.today') }] : []),
+    ...(docsEnabled ? [{ id: 'docs' as PageId, icon: FileText, label: t('nav.docs') }] : []),
     ...(sourcesEnabled ? [{ id: 'sources' as PageId, icon: Radio, label: t('nav.sources') }] : []),
     { id: 'settings', icon: Settings, label: t('nav.settings') },
   ]
@@ -7728,6 +7729,11 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       onPrefillPrompt={handleChiefStarterPrompt}
       onCreateProject={() => onCreateProject?.()}
       onOpenDevicesModal={(tab) => onOpenDevicesModal?.(tab)}
+      onNavigate={(route) => {
+        if (typeof window !== 'undefined' && /^#\/(?!\/)[^\s\x00-\x1f\x7f\\]{0,480}$/.test(route)) {
+          window.location.hash = route
+        }
+      }}
     />
   ) : null
 

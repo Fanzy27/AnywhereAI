@@ -38,6 +38,7 @@ import { LIMITS } from './limits.ts'
 import { EventsAfterRequestSchema, EventsAfterResponseSchema } from './recovery.ts'
 import { BotExecutionStanceSchema, BotKindSchema } from './bot-registry.ts'
 import { DeviceVerbParamsSchema, DeviceVerbResultSchema } from './device-verbs.ts'
+import { NodePluginSyncParamsSchema, NodePluginSyncResultSchema } from './plugin-phase4.ts'
 
 // ── event ingestion ────────────────────────────────────────────────────────────────────────────────────────────────
 /** Every appended draft MUST carry `source` so replays after a reconnect are de-duplicated by (streamId, source.seq, source.index). */
@@ -93,7 +94,8 @@ export const SessionOpenParamsSchema = looseObject({
     templateId: z.string().min(1).max(160).optional(),
     nativeToolPolicy: z.enum(['deny_all', 'readonly_sandbox', 'project_scoped', 'full']).optional(),
     headless: z.boolean().optional(),
-    codeWritePolicy: z.enum(['vault_only', 'repo_markdown', 'project_code']).optional(),
+    codeWritePolicy: z.enum(['read_only', 'vault_only', 'repo_markdown', 'project_code']).optional(),
+    docsEnabled: z.boolean().optional(),
     systemContract: z.string().max(40_000).optional(),
     providerAuth: looseObject({
       apiKey: z.string().min(1).max(2_000).optional(),
@@ -587,6 +589,8 @@ export const METHODS = {
   // ── MCP servers (probe stdio on host, push effective mounts per Super Agent) ────────────────────────────────
   'node.mcp.test': m('hub_to_device', NodeMcpTestParamsSchema, NodeMcpTestResultSchema, 'device', false),
   'node.mcp.sync': m('hub_to_device', NodeMcpSyncParamsSchema, NodeMcpSyncResultSchema, 'device', false),
+  // ── Device-side plugin lifecycle sync (e.g. `anywhere.docs` <-> `VaultReplica` start/stop) ─────────────────
+  'node.plugin.sync': m('hub_to_device', NodePluginSyncParamsSchema, NodePluginSyncResultSchema, 'device', false),
 } as const satisfies Record<string, MethodSpec>
 export type MethodName = keyof typeof METHODS
 export const METHOD_NAMES = Object.keys(METHODS) as MethodName[]

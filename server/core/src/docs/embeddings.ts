@@ -164,6 +164,7 @@ export class DocEmbedder {
   private activeEmbeds = 0
   private readonly embedWaiters: Array<() => void> = []
   private off: (() => void) | undefined
+  private stopped = false
 
   constructor(opts: DocEmbedderOpts) {
     this.db = opts.db
@@ -175,22 +176,26 @@ export class DocEmbedder {
 
   start(): void {
     if (this.off) return
+    this.stopped = false
     this.off = onDocCommitted(this.db, (paths) => this.enqueue(paths))
   }
 
   stop(): void {
+    this.stopped = true
     this.off?.()
     this.off = undefined
+    for (const timer of this.timers.values()) clearTimeout(timer)
+    this.timers.clear()
   }
 
   enqueue(paths: string[]): void {
-    if (!this.pgvectorEnabled || !this.embedder.configured) return
+    if (this.stopped || !this.pgvectorEnabled || !this.embedder.configured) return
     for (const p of paths) {
       if (isSealedPath(p)) continue
       if (this.debounceMs === 0) { this.run(p); continue }
       const prev = this.timers.get(p)
       if (prev) clearTimeout(prev)
-      const t = setTimeout(() => { this.timers.delete(p); this.run(p) }, this.debounceMs)
+      const t = setTimeout(() => { this.timers.delete(p); if (!this.stopped) this.run(p) }, this.debounceMs)
       t.unref()
       this.timers.set(p, t)
     }
@@ -211,8 +216,10 @@ export class DocEmbedder {
   }
 
   private run(p: string): void {
+    if (this.stopped) return
     const pTask = this.queue.run(p, async () => {
-      await this.withEmbedSlot(() => this.embedDoc(p))
+      if (this.stopped) return
+      await this.withEmbedSlot(() => (this.stopped ? Promise.resolve(false) : this.embedDoc(p)))
     })
     this.pending.add(pTask)
     void pTask.finally(() => this.pending.delete(pTask))

@@ -2,7 +2,7 @@
   "id": "community.literature",
   "slug": "lit",
   "version": "1.0.0",
-  "pluginApiVersion": "0.3-rc",
+  "pluginApiVersion": "1.0",
   "displayName": {
     "zh": "文献伴读与引文库",
     "en": "Literature Reader & Citations"
@@ -69,6 +69,12 @@
         ]
       }
     ]
+  },
+  "migration": {
+    "schemaVersion": 1,
+    "exportMethod": "migration.export",
+    "importMethod": "migration.import",
+    "fullResyncMethod": "migration.fullResync"
   },
   "contributes": {
     "ui": {

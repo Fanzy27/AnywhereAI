@@ -455,6 +455,7 @@ export async function executeBotModeSwitch(
       allowedTools: filterAdaptivePlatformTools(bot.permissionProfile.allowedTools, declared),
       vaultWriteScope: bot.permissionProfile.vaultWriteScope,
       inboxEnabled: hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
+      docsEnabled: hub.plugins.isActiveOrUnbootstrapped('anywhere.docs'),
     })
 
     if (parity.status === 'rejected') {
@@ -617,6 +618,13 @@ export async function executeBotModeSwitch(
   const rawReqModeId = req.permissionModeId === undefined
     ? undefined
     : (req.permissionModeId === null ? null : (req.permissionModeId.trim() || null))
+  if (targetDeviceId && targetExecutorKind !== 'external-mcp') {
+    await hub.assertDeviceSupportsBotPolicyAsync(targetDeviceId, {
+      ...bot,
+      executorKind: targetExecutorKind,
+      executorEngine: targetExecutorEngine,
+    })
+  }
   let effectiveBotPermission: BotPermissionMode
   let effectiveBotModeId: string | null
   if (targetExecutorKind === 'external-mcp') {

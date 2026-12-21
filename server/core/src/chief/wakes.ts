@@ -87,7 +87,12 @@ const WAKE_KINDS: Record<string, { priority: number; wake: boolean }> = {
 }
 
 /** Which emitted Chief event becomes a durable wake. Unknown kinds stay board-only. */
-export function wakeForEvent(ev: ChiefEvent): EnqueueInput | undefined {
+export function wakeForEvent(
+  ev: ChiefEvent,
+  opts: { inboxEnabled?: boolean; dailyEnabled?: boolean } = {},
+): EnqueueInput | undefined {
+  const inboxEnabled = opts.inboxEnabled !== false
+  const dailyEnabled = opts.dailyEnabled !== false
   const spec = WAKE_KINDS[ev.kind]
   if (!spec?.wake) return undefined
   const details = (ev.details ?? {}) as Record<string, unknown>
@@ -153,16 +158,20 @@ export function wakeForEvent(ev: ChiefEvent): EnqueueInput | undefined {
     }
   }
   const deliverableNote = candidateCols.length > 0
-    ? `\n\n[产物候选透传（由你筛选后通过 review_request 显式提交，系统不会自动塞入）]\n${candidateCols.join('\n')}${htmlDeliverables.length > 0 ? `\n[可交互 HTML 交付物] 候选含 ${htmlDeliverables.join('、')}：若需用户验收，请在 review_request(files=[...]) 中显式附带，严禁用静态截图（images）代替可交互 HTML（系统不会自动塞入）。` : ''}`
+    ? inboxEnabled
+      ? `\n\n[产物候选透传（由你筛选后通过 review_request 显式提交，系统不会自动塞入）]\n${candidateCols.join('\n')}${htmlDeliverables.length > 0 ? `\n[可交互 HTML 交付物] 候选含 ${htmlDeliverables.join('、')}：若需用户验收，请在 review_request(files=[...]) 中显式附带，严禁用静态截图（images）代替可交互 HTML（系统不会自动塞入）。` : ''}`
+      : `\n\n[本轮产出文件候选（仅供参考）]\n${candidateCols.join('\n')}`
     : ''
   let reviewHint = ''
   if (stoppedByHuman) {
     reviewHint = '\n\n[人工手动终止 · 严禁自动重派] 用户已手动中止本次执行派单，关联工单已进入 paused_by_human 硬锁状态。严禁自行重派（原会话或新开会话均会被服务端 E_HUMAN_STOPPED 拦截），请默认输出 `[NO_REPLY]` 静默等待用户指示；若用户稍后发来新指令再按新指令推进。'
+  } else if (!inboxEnabled && (ev.kind === 'task_review' || (ev.kind === 'turn_done' && details['outcome'] === 'done' && details['dispatchTool'] !== 'project_dispatch' && details['isProposal'] !== true))) {
+    reviewHint = '\n\n[收口提醒] 请核对本次执行结果：若已达到完成条件，请直接在对话中向用户清晰总结关键结果与产出路径（如需用户做决定请调用 ask_user）；若仍需继续执行，请按需推进。'
   } else if (ev.kind === 'task_review') {
     const existingCardId = typeof details['pendingCardId'] === 'string' && details['pendingCardId'].trim() !== ''
       ? details['pendingCardId'].trim()
       : undefined
-    const boundTodoId = typeof details['todoId'] === 'string' && details['todoId'].trim() !== ''
+    const boundTodoId = dailyEnabled && typeof details['todoId'] === 'string' && details['todoId'].trim() !== ''
       ? details['todoId'].trim()
       : undefined
     reviewHint = existingCardId
@@ -174,7 +183,7 @@ export function wakeForEvent(ev: ChiefEvent): EnqueueInput | undefined {
     && details['dispatchTool'] !== 'project_dispatch'
     && details['isProposal'] !== true
   ) {
-    const boundTodoId = typeof details['todoId'] === 'string' && details['todoId'].trim() !== ''
+    const boundTodoId = dailyEnabled && typeof details['todoId'] === 'string' && details['todoId'].trim() !== ''
       ? details['todoId'].trim()
       : undefined
     const pendingCardId = typeof details['pendingCardId'] === 'string' && details['pendingCardId'].trim() !== ''
@@ -201,7 +210,8 @@ export function wakeForEvent(ev: ChiefEvent): EnqueueInput | undefined {
     } else if (boundTodoId) {
       reviewHint = `\n\n[收口提醒] 本次派单关联待办 ${boundTodoId}。核对执行结果无误后，若已产出交付物或达到验收条件，请立即调用 review_request(todo="${boundTodoId}", ...) 向收件箱发验收卡（附报告/文档/非源码文件；若产出可交互 .html 原型/演示/报告必须直接附在 files，勿仅发截图替代；若看板上该待办已有未结验收卡则传原 card="acc_xxx" 原地更新，严禁另开新卡），严禁仅在聊天里口头交付或直接勾选待办；若仅是中间排查步骤尚未完工，请继续推进、不要提前发验收卡。`
     } else {
-      reviewHint = '\n\n[收口提醒] 请核对本次执行结果：若已产出报告、文档、可交互 HTML 原型、代码改动或明确结论达到交付条件，必须调用 review_request 向收件箱发验收卡（可交互 .html 须直接附在 files，勿用截图替代；先核对看板上是否已有未结原卡，若有必须传 card="acc_xxx" 原地更新、严禁另开新卡；新卡请附交付物并绑定对应待办 todo="td_xxx"，有 todo_add 权限且漏建待办时可先补登记再绑定），严禁仅在聊天里口头交付；若仅为中间排查、未完工步骤或纯只读查询，请不要提前发验收卡，按需继续推进或简短汇报。'
+      const todoClause = dailyEnabled ? '并绑定对应待办 todo="td_xxx"，有 todo_add 权限且漏建待办时可先补登记再绑定' : ''
+      reviewHint = `\n\n[收口提醒] 请核对本次执行结果：若已产出报告、文档、可交互 HTML 原型、代码改动或明确结论达到交付条件，必须调用 review_request 向收件箱发验收卡（可交互 .html 须直接附在 files，勿用截图替代；先核对看板上是否已有未结原卡，若有必须传 card="acc_xxx" 原地更新、严禁另开新卡；新卡请附交付物${todoClause}），严禁仅在聊天里口头交付；若仅为中间排查、未完工步骤或纯只读查询，请不要提前发验收卡，按需继续推进或简短汇报。`
     }
   }
   return {

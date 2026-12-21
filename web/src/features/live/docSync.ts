@@ -15,6 +15,7 @@ import { onIdle } from '../../lib/cache'
 import { DocumentStream, type LibraryChange, type LibrarySnapshot } from '../../lib/api/documentStream'
 import { libraryStore, type CachedDoc, type LibraryMeta } from './libraryCache'
 import { isApiError } from '../../lib/api/client'
+import { isPluginEnabled } from '../../kernel/uiRegistry'
 import { errText } from './errors'
 import type { CommitOutcome, DocBackend, DocIssue, FolderOutcome, MoveOutcome, PathWarnings, RemoteDoc } from '../../lib/api/docBackend'
 
@@ -256,11 +257,12 @@ export const docSync = {
   },
 
   /** Transaction-consistent library followed by its durable change log. */
-  async hydrate(): Promise<number> {
-    if (docBackend().kind !== 'http' || !host) return 0
+  async hydrate(prefetched?: LibrarySnapshot): Promise<number> {
+    if (docBackend().kind !== 'http' || !host || !isPluginEnabled('anywhere.docs')) return 0
     const epoch = libraryEpoch
-    const snapshot = await hubClient.get<LibrarySnapshot>('/api/v1/docs/sync')
+    const snapshot = prefetched ?? await hubClient.get<LibrarySnapshot>('/api/v1/docs/sync')
     if (epoch !== libraryEpoch || !host) return 0
+    if (snapshot.feature_disabled === true) return 0
     const present = new Set(snapshot.docs.map(d => d.path))
     const previous = new Set([...(host.paths?.() ?? []), ...revisions.keys(), ...state.unsynced])
     const batch: Array<{ path: string; body: string | undefined }> = []
@@ -301,7 +303,7 @@ export const docSync = {
    * cheaper). Changes already applied stay applied; the snapshot then reconciles the rest.
    */
   async catchUp(): Promise<boolean> {
-    if (docBackend().kind !== 'http' || !host || !libMeta || !libLoaded || libOwner !== libraryId()) return false
+    if (docBackend().kind !== 'http' || !host || !isPluginEnabled('anywhere.docs') || !libMeta || !libLoaded || libOwner !== libraryId()) return false
     const epoch = libraryEpoch
     let after = libMeta.asOfSeq
     let structural = libMeta.structSeq > libMeta.redirectsAt
@@ -347,7 +349,7 @@ export const docSync = {
     const start = async (): Promise<void> => {
       try {
         const hub = getHub()
-        if (!hub) return
+        if (!hub || !isPluginEnabled('anywhere.docs')) return
         const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(hub.url + '\0' + hub.token))
         if (stopped || epoch !== libraryEpoch) return
         const lib = libraryId()
@@ -384,9 +386,13 @@ export const docSync = {
           }
         } catch { /* malformed or unavailable cache */ }
         const caughtUp = await docSync.catchUp().catch(() => false)
-        if (stopped || epoch !== libraryEpoch) return
-        if (!caughtUp) await docSync.hydrate()
-        if (stopped || epoch !== libraryEpoch) return
+        if (stopped || epoch !== libraryEpoch || !isPluginEnabled('anywhere.docs')) return
+        if (!caughtUp) {
+          const snapshot = await hubClient.get<LibrarySnapshot>('/api/v1/docs/sync')
+          if (stopped || epoch !== libraryEpoch || !host || snapshot.feature_disabled === true) return
+          await docSync.hydrate(snapshot)
+        }
+        if (stopped || epoch !== libraryEpoch || !isPluginEnabled('anywhere.docs')) return
         library = new DocumentStream({
           client: hubClient,
           after: libraryCursor,
@@ -415,7 +421,9 @@ export const docSync = {
           },
         })
         library.start()
-      } catch {
+      } catch (err) {
+        // Stop cleanly without retry storm when `anywhere.docs` plugin is disabled/uninstalled.
+        if (isApiError(err) && err.code === 'E_PLUGIN_DISABLED') return
         if (!stopped && epoch === libraryEpoch) retry = setTimeout(() => void start(), 1000)
       }
     }
@@ -617,7 +625,7 @@ export const docSync = {
   /** Called by the store after it applied a local change. `body === undefined` = delete. */
   push(path: string, body: string | undefined): void {
     const b = docBackend()
-    if (b.kind !== 'http' || !host) return
+    if (b.kind !== 'http' || !host || !isPluginEnabled('anywhere.docs')) return
     drafts[path] = body ?? null
     const own = pushed.get(path) ?? []
     own.push(body ?? null); if (own.length > 8) own.shift()

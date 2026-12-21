@@ -4,7 +4,7 @@
  *  flight) is recorded as `unknown` and is NEVER re-sent automatically (dev-standards §4.7) - the caller must verify and use a new clientMessageId.
  */
 import { randomUUID, createHash } from 'node:crypto'
-import { projectConfigDocPath } from '@anywhereai/protocol'
+import { projectConfigDocPath, resolveEffectiveCodeWritePolicy, type EffectiveCodeWritePolicy } from '@anywhereai/protocol'
 import { ProtocolError, QUEUE_LIMIT, FEATURES, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, isBuiltinMonitorBotName, isBuiltinReporterBotName, ENGINE_PERMISSION_CATALOGS, isNativePermissionMode, nativeModeForTier, permissionCatalogFor, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, isUserQueueOrigin, type AgentDeliveryCapabilities, type AskMode, type BotExecutionMode, type BotExecutionStance, type BotPermissionMode, type BotRegistryRecord, type BotSwitchModeRequest, type BotSwitchModeResult, type DeliveryMode, type DeviceVerbParams, type DeviceVerbResultOf, type GitVerbName, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
 import { executeBotFallbackToDefault, executeBotModeSwitch, replayPendingRebindQueuesForDevice } from '../bots/switch.ts'
 import { loadActiveBuiltinBotPrompt } from '../bots/builtin-rules.ts'
@@ -22,6 +22,7 @@ import { WorkspaceAllocationService, type WorkspaceAllocationRecord } from '../k
 import {
   PluginManager,
   PluginMcpGateway,
+  PluginMigrationService,
   PluginStorageService,
   SidecarHostManager,
   ToolEpochService,
@@ -622,6 +623,7 @@ export class Hub {
   readonly plugins: PluginManager
   readonly pluginStorage: PluginStorageService
   readonly sidecars: SidecarHostManager
+  readonly pluginMigration: PluginMigrationService
   readonly toolEpochs: ToolEpochService
   readonly pluginGateway: PluginMcpGateway
   /** Microkernel Worktree Allocation Saga & Hardened Device Verb service (`workspace_allocations`). */
@@ -660,6 +662,13 @@ export class Hub {
     })
     this.plugins.storage = this.pluginStorage
     this.plugins.sidecars = this.sidecars
+    this.pluginMigration = new PluginMigrationService({
+      db: d.db,
+      plugins: this.plugins,
+      sidecars: this.sidecars,
+      outbox: this.outbox,
+      now: () => this.nowMs(),
+    })
     this.workspaces = new WorkspaceAllocationService({
       db: d.db,
       plugins: this.plugins,
@@ -1659,7 +1668,7 @@ export class Hub {
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     await this.ensureDeviceOnline(s.device_id)
     if (regBot && regBot.status !== 'deleted') {
-      this.assertDeviceSupportsBotPolicy(s.device_id, regBot)
+      await this.assertDeviceSupportsBotPolicyAsync(s.device_id, regBot)
     }
     const { decl, delivery: deliveryCaps } = preDelivery ?? await this.resolveAgentDelivery(s.device_id, s.agent_id)
     // Defense-in-depth: reject explicit interrupt on a running non-steer agent before touching the device or ledger,
@@ -2111,15 +2120,26 @@ export class Hub {
     const botRecord = s.bot_id && this.botRegistry
       ? await this.botRegistry.getBot(s.bot_id).catch(() => undefined)
       : undefined
+    const botFloor = botRecord
+      ? await this.resolveEffectiveBotSecurityFloor(botRecord)
+      : undefined
     if (botRecord) {
-      this.assertDeviceSupportsBotPolicy(deviceId, botRecord)
+      await this.assertDeviceSupportsBotPolicyAsync(deviceId, botRecord)
     }
-    const permissionMode = botRecord && botRecord.executorKind !== 'external-mcp'
-      ? (botRecord.permissionMode ?? 'full')
-      : (s.permission_mode ?? (s.started_by === 'device' ? 'write' : s.writes ? 'write' : 'read'))
     const botRuntime = s.bot_id && (s.executor_kind === 'local-cli' || s.executor_kind === 'acp')
       ? await this.buildBotRuntimeOpenConfig(s.bot_id, deviceId)
       : undefined
+    const botClampedReadOnly = Boolean(
+      botFloor
+      && (botFloor.vaultOnlyClamped || botFloor.nativeToolPolicy === 'deny_all' || botFloor.nativeToolPolicy === 'readonly_sandbox'),
+    )
+    const permissionMode: BotPermissionMode = botRuntime
+      ? (botRuntime.permissionMode ?? (botClampedReadOnly ? 'read' : 'full'))
+      : botClampedReadOnly
+        ? 'read'
+        : botRecord && botRecord.executorKind !== 'external-mcp'
+          ? (botRecord.permissionMode ?? 'full')
+          : (s.permission_mode ?? (s.started_by === 'device' ? 'write' : s.writes ? 'write' : 'read'))
     const isConfigurableBot = Boolean(
       botRecord
       && botRecord.executorKind !== 'external-mcp'
@@ -2128,12 +2148,18 @@ export class Hub {
       && !(botRecord.kind === 'project' && botRecord.executorKind === 'dsh-builtin'),
     )
     const botPermEngine = botRecord?.executorKind === 'dsh-builtin' ? 'dsh' : (botRecord?.executorEngine ?? 'dsh')
-    const effectiveModeId = isConfigurableBot
-      ? (botRecord!.permissionModeId ?? nativeModeForTier(botPermEngine, permissionMode) ?? s.mode_id ?? undefined)
-      : (s.mode_id ?? undefined)
-    const effectivePlanMode = isConfigurableBot
-      ? effectiveModeId === 'plan'
-      : (typeof s.plan_mode === 'boolean' ? s.plan_mode : undefined)
+    const effectiveModeId = botRuntime
+      ? (botRuntime.permissionModeId ?? nativeModeForTier(botPermEngine, permissionMode) ?? undefined)
+      : botClampedReadOnly
+        ? (nativeModeForTier(botPermEngine, 'read') ?? 'plan')
+        : isConfigurableBot
+          ? (botRecord!.permissionModeId ?? nativeModeForTier(botPermEngine, permissionMode) ?? s.mode_id ?? undefined)
+          : (s.mode_id ?? undefined)
+    const effectivePlanMode = botClampedReadOnly
+      ? true
+      : isConfigurableBot
+        ? effectiveModeId === 'plan'
+        : (typeof s.plan_mode === 'boolean' ? s.plan_mode : undefined)
     // Never forward a previous DSH default model (`dsh-default`) into a switched isolated CLI/ACP executor,
     // while still honoring an explicit per-executor auth model or user-chosen CLI/ACP model & effort.
     const nonDshModel = (m: string | null | undefined): string | undefined => {
@@ -2313,7 +2339,10 @@ export class Hub {
     }
     // A worker session is an EXTRA conversation: allowed for `server-bot` agents OR an isolated `monitor`/`reporter`
     // built-in worker Bot bound to a verified CLI/ACP executor (`input.botId` + `botRuntime`).
+    // Additionally, ANY non-deleted `input.botId` bound to `local-cli`/`acp` (e.g. cold-start Project Bot open)
+    // MUST build and enforce `isolatedBotRuntime` rather than opening an unisolated writable CLI session!
     let workerBot: BotRegistryRecord | undefined
+    let isolatedBot: BotRegistryRecord | undefined
     if (input.worker === true && decl.kind !== 'server-bot') {
       if (input.botId && this.botRegistry) {
         const candidate = await this.botRegistry.resolveBotIdOrAlias(input.botId).catch(() => undefined)
@@ -2324,30 +2353,34 @@ export class Hub {
           && (candidate.executorKind === 'local-cli' || candidate.executorKind === 'acp')
         ) {
           workerBot = candidate
+          isolatedBot = candidate
         }
       }
       if (!workerBot) {
         throw new ProtocolError('E_VALIDATION', 'worker sessions are only available to a server-bot agent', { agentId: input.agentId, kind: decl.kind })
       }
-    }
-    const workerBotRuntime = workerBot
-      ? await this.buildBotRuntimeOpenConfig(workerBot.id, input.deviceId)
-      : undefined
-    // Phase 2A fail-closed security gate (`bot.templates.v1`):
-    // Check ANY Bot session (`workerBot`, `input.botId`, or single-session `server-bot`) BEFORE opening on target DeviceNode.
-    if (this.botRegistry) {
-      const targetBotForGate = workerBot
-        ?? (input.botId ? await this.botRegistry.resolveBotIdOrAlias(input.botId).catch(() => undefined) : undefined)
-        ?? (decl.kind === 'server-bot' ? await this.botRegistry.resolveBotIdOrAlias(input.agentId).catch(() => undefined) : undefined)
-      if (targetBotForGate && targetBotForGate.status !== 'deleted') {
-        this.assertDeviceSupportsBotPolicy(input.deviceId, targetBotForGate)
+    } else if (input.botId && this.botRegistry && decl.kind !== 'server-bot' && decl.kind !== 'super') {
+      const candidate = await this.botRegistry.resolveBotIdOrAlias(input.botId).catch(() => undefined)
+      if (candidate && candidate.status !== 'deleted' && (candidate.executorKind === 'local-cli' || candidate.executorKind === 'acp')) {
+        isolatedBot = candidate
       }
     }
-    if (workerBot && !workerBotRuntime) {
-      throw new ProtocolError('E_VALIDATION', 'isolated worker bot runtime could not be built for this executor', {
-        botId: workerBot.id,
+    const targetBotForGate = isolatedBot
+      ?? (input.botId && this.botRegistry ? await this.botRegistry.resolveBotIdOrAlias(input.botId).catch(() => undefined) : undefined)
+      ?? (decl.kind === 'server-bot' && this.botRegistry ? await this.botRegistry.resolveBotIdOrAlias(input.agentId).catch(() => undefined) : undefined)
+    // Phase 2A/4 fail-closed security gate (`bot.templates.v1` + `vault_only -> read_only`):
+    // Check ANY Bot session BEFORE opening on target DeviceNode.
+    if (targetBotForGate && targetBotForGate.status !== 'deleted') {
+      await this.assertDeviceSupportsBotPolicyAsync(input.deviceId, targetBotForGate)
+    }
+    const workerBotRuntime = isolatedBot
+      ? await this.buildBotRuntimeOpenConfig(isolatedBot.id, input.deviceId)
+      : undefined
+    if (isolatedBot && !workerBotRuntime) {
+      throw new ProtocolError('E_VALIDATION', 'isolated bot runtime could not be built for this executor', {
+        botId: isolatedBot.id,
         agentId: input.agentId,
-        executorKind: workerBot.executorKind,
+        executorKind: isolatedBot.executorKind,
       })
     }
     if (isSingleSessionKind(decl.kind) && input.worker !== true) {
@@ -2362,7 +2395,7 @@ export class Hub {
           const primaryRow = await this.store.getRow(regBot.primarySessionId)
           if (primaryRow && primaryRow.state !== 'archived') {
             if (primaryRow.device_id && this.isOnline(primaryRow.device_id)) {
-              this.assertDeviceSupportsBotPolicy(primaryRow.device_id, regBot)
+              await this.assertDeviceSupportsBotPolicyAsync(primaryRow.device_id, regBot)
               await this.ensureDeviceSession(primaryRow.id).catch((err) => {
                 if (err instanceof ProtocolError && err.code === 'E_DEVICE_UPGRADE_REQUIRED') throw err
                 return undefined
@@ -2375,7 +2408,7 @@ export class Hub {
         if (existingByBot) {
           const row = await this.store.getRow(existingByBot)
           if (row?.device_id && this.isOnline(row.device_id)) {
-            this.assertDeviceSupportsBotPolicy(row.device_id, regBot)
+            await this.assertDeviceSupportsBotPolicyAsync(row.device_id, regBot)
             await this.ensureDeviceSession(existingByBot).catch((err) => {
               if (err instanceof ProtocolError && err.code === 'E_DEVICE_UPGRADE_REQUIRED') throw err
               return undefined
@@ -2391,7 +2424,7 @@ export class Hub {
           && regBot.hostAgentId
           && (regBot.hostDeviceId !== input.deviceId || regBot.hostAgentId !== input.agentId)
         ) {
-          this.assertDeviceSupportsBotPolicy(regBot.hostDeviceId, regBot)
+          await this.assertDeviceSupportsBotPolicyAsync(regBot.hostDeviceId, regBot)
           const opened = await this.openSession({
             ...input,
             deviceId: regBot.hostDeviceId,
@@ -2473,13 +2506,19 @@ export class Hub {
            (agentPref!.permissionMode === undefined || agentPref!.permissionMode === permissionMode)
           ? agentPref!.modeId
           : undefined))
+    if (workerBotRuntime) {
+      permissionMode = workerBotRuntime.permissionMode ?? 'read'
+    }
+    const effectiveOpenModeId = workerBotRuntime
+      ? (workerBotRuntime.permissionModeId ?? nativeModeForTier(engineId, permissionMode))
+      : modeId
     input = {
       ...input,
       cwd: effectiveCwd,
       permissionMode,
       ...(model !== undefined ? { model } : {}),
       ...(effort !== undefined ? { effort } : {}),
-      ...(modeId !== undefined ? { modeId, ...(modeId === 'plan' && input.planMode === undefined ? { planMode: true } : {}) } : { modeId: undefined }),
+      ...(effectiveOpenModeId !== undefined ? { modeId: effectiveOpenModeId, ...(effectiveOpenModeId === 'plan' && input.planMode === undefined ? { planMode: true } : {}) } : { modeId: undefined }),
     }
     const writes = permissionMode!=='read'
     const needsUserWriteLease = writes && !workerBotRuntime
@@ -2584,8 +2623,8 @@ export class Hub {
     let sessionPersisted = false
     try {
       const openEngineRef = workerBotRuntime && input.mode === 'new' ? undefined : input.engineRef
-      const openScopes: PluginInjectionScope[] = workerBot
-        ? injectionScopesForBotKind(workerBot.kind)
+      const openScopes: PluginInjectionScope[] = isolatedBot
+        ? injectionScopesForBotKind(isolatedBot.kind)
         : ['workspace_sessions', 'all_user_sessions']
       let openPluginMcp: { serverName: string; mcpPath: string; token: string; epochId: string } | undefined
       try {
@@ -2593,7 +2632,7 @@ export class Hub {
           sessionId,
           sessionPrivacy: input.privacy ?? 'normal',
           scopes: openScopes,
-          ...(workerBot?.templateId ? { botTemplateId: workerBot.templateId } : {}),
+          ...(isolatedBot?.templateId ? { botTemplateId: isolatedBot.templateId } : {}),
           ...(workerBotRuntime?.expectedTools ? { kernelTools: workerBotRuntime.expectedTools.filter((t) => !this.plugins.isPluginOwnedOfficialTool(t)) } : {}),
         })
         if ((input.privacy ?? 'normal') !== 'sensitive' && (epoch.directPluginTools.length > 0 || epoch.foldedReadonlyTools.length > 0)) {
@@ -2655,12 +2694,12 @@ export class Hub {
         }
       }
       sessionPersisted = true
-      if (workerBot && workerBotRuntime) {
+      if (isolatedBot && workerBotRuntime) {
         await this.db.query(
           `UPDATE sessions SET bot_id = $2, execution_mode = $3, executor_kind = $4 WHERE id = $1`,
-          [saved.id, workerBot.id, workerBot.executionMode, workerBot.executorKind],
+          [saved.id, isolatedBot.id, isolatedBot.executionMode, isolatedBot.executorKind],
         ).catch(() => undefined)
-        this.markBotSessionHydrated(saved.id, workerBot.id, input.deviceId, input.agentId)
+        this.markBotSessionHydrated(saved.id, isolatedBot.id, input.deviceId, input.agentId)
       } else if (input.worker === true && input.botId) {
         await this.db.query(
           `UPDATE sessions SET bot_id = $2, execution_mode = COALESCE(execution_mode, 'server'), executor_kind = COALESCE(executor_kind, 'dsh-builtin') WHERE id = $1`,
@@ -2834,7 +2873,43 @@ export class Hub {
     this.pendingConfigFlushTimers.set(sessionId, { timer, immediate: delayMs === 0 })
   }
 
+  private async assertSessionPermissionConfigureAllowed(s: SessionRow, patch: Pick<SessionPatch, 'permissionMode' | 'modeId' | 'planMode'>): Promise<void> {
+    if (patch.permissionMode === undefined && patch.modeId === undefined && patch.planMode === undefined) return
+    if (!s.bot_id || !this.botRegistry) return
+    const bot = await this.botRegistry.getBot(s.bot_id).catch(() => undefined)
+    if (!bot || bot.status === 'deleted') return
+    const floor = await this.resolveEffectiveBotSecurityFloor(bot)
+    const isClampedReadOnly = floor.vaultOnlyClamped
+      || floor.nativeToolPolicy === 'deny_all'
+      || floor.nativeToolPolicy === 'readonly_sandbox'
+    if (!isClampedReadOnly) return
+    const dev = s.device_id ? await this.auth.getDevice(s.device_id).catch(() => undefined) : undefined
+    const decl = (dev?.node_hello as NodeHello | undefined)?.agents?.find((a) => a.id === s.agent_id)
+    const engineId = engineIdOfAgentDecl(decl)
+    const requestedModeTier = typeof patch.modeId === 'string' && patch.modeId.trim()
+      ? tierForNativeMode(engineId, patch.modeId.trim())
+      : undefined
+    const escalatesPermission = patch.permissionMode !== undefined && patch.permissionMode !== 'read'
+    const escalatesModeId = typeof patch.modeId === 'string' && patch.modeId.trim() !== '' && requestedModeTier !== 'read'
+    const disablesPlanMode = patch.planMode === false
+    if (escalatesPermission || escalatesModeId || disablesPlanMode) {
+      throw new ProtocolError(
+        'E_FORBIDDEN',
+        floor.vaultOnlyClamped
+          ? 'cannot escalate permissions on a vault_only project bot while anywhere.docs is disabled (locked to read_only)'
+          : `cannot escalate permissions on a bot locked to "${floor.nativeToolPolicy}"`,
+        {
+          sessionId: s.id,
+          botId: bot.id,
+          nativeToolPolicy: floor.nativeToolPolicy,
+          ...(floor.effectiveCodeWritePolicy ? { effectiveCodeWritePolicy: floor.effectiveCodeWritePolicy } : {}),
+        },
+      )
+    }
+  }
+
   private async applyDeviceConfigureLocked(s: SessionRow, patch: SessionPatch): Promise<SessionMeta> {
+    await this.assertSessionPermissionConfigureAllowed(s, patch)
     const sessionId = s.id
     const deviceId = s.device_id
     if (!deviceId) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
@@ -3033,6 +3108,7 @@ export class Hub {
     return this.openLanes.run(`configure:${sessionId}`, async () => {
       const s = await this.store.require(sessionId)
       if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived', { reason: 'session_archived' })
+      await this.assertSessionPermissionConfigureAllowed(s, patch)
       if (patch.cwd !== undefined) {
         const activeBinding = await this.workspaces.getActiveSessionBinding(sessionId)
         if (
@@ -5066,9 +5142,9 @@ export class Hub {
     await this.ensureDeviceOnline(deviceId)
     const dev = await this.auth.getDevice(deviceId)
     const decl = (dev?.node_hello as NodeHello | undefined)?.agents?.find((a) => a.id === s.agent_id)
-    if (decl && isSingleSessionKind(decl.kind)) {
-      throw new ProtocolError('E_FORK_UNSUPPORTED', 'single-session agents cannot be forked', {
-        hint: 'single-session agents have one permanent conversation',
+    if (s.bot_id !== null || (decl && isSingleSessionKind(decl.kind))) {
+      throw new ProtocolError('E_FORK_UNSUPPORTED', 'bot / single-session agents cannot be forked', {
+        hint: 'bot sessions have one permanent identity and security boundary',
         fork: 'none',
       } as never)
     }
@@ -6367,12 +6443,43 @@ export class Hub {
   }
 
   /**
-   * Fail-closed `bot.templates.v1` protocol capability gate (Phase 2A, ADR-6):
-   * Refuses to open any Bot with `nativeToolPolicy !== 'full'` on a DeviceNode that has not
-   * negotiated `FEATURES.botTemplatesV1`, returning `E_DEVICE_UPGRADE_REQUIRED`.
+   * Async security floor resolver combining `resolveEffectiveBotNativeToolPolicy` with ADR-1
+   * (`vault_only` project bots lock to `read_only` + `readonly_sandbox` whenever `anywhere.docs` is disabled).
    */
-  assertDeviceSupportsBotPolicy(deviceId: string, bot: BotRegistryRecord): BotNativeToolPolicy {
-    const effectivePolicy = this.resolveEffectiveBotNativeToolPolicy(bot)
+  async resolveEffectiveBotSecurityFloor(bot: BotRegistryRecord): Promise<{
+    nativeToolPolicy: BotNativeToolPolicy
+    vaultOnlyClamped: boolean
+    effectiveCodeWritePolicy?: EffectiveCodeWritePolicy
+  }> {
+    const base = this.resolveEffectiveBotNativeToolPolicy(bot)
+    if (bot.kind === 'project' && bot.projectId) {
+      const docsEnabled = this.plugins.isActiveOrUnbootstrapped('anywhere.docs')
+      const pRow = (await this.db.query<{ code_write_policy: string | null }>(
+        `SELECT code_write_policy FROM projects WHERE id = $1 LIMIT 1`,
+        [bot.projectId],
+      ).catch(() => ({ rows: [] as Array<{ code_write_policy: string | null }> }))).rows[0]
+      if (pRow?.code_write_policy) {
+        const eff = resolveEffectiveCodeWritePolicy(pRow.code_write_policy, docsEnabled)
+        if (eff === 'read_only') {
+          return {
+            nativeToolPolicy: base === 'deny_all' ? 'deny_all' : 'readonly_sandbox',
+            vaultOnlyClamped: true,
+            effectiveCodeWritePolicy: eff,
+          }
+        }
+        return { nativeToolPolicy: base, vaultOnlyClamped: false, effectiveCodeWritePolicy: eff }
+      }
+    }
+    return { nativeToolPolicy: base, vaultOnlyClamped: false }
+  }
+
+  /**
+   * Fail-closed `bot.templates.v1` protocol capability gate (Phase 2A/4, ADR-6 + ADR-1):
+   * Refuses to open any Bot with `nativeToolPolicy !== 'full'` (including `vault_only` Project Bots
+   * clamped to `read_only` while `anywhere.docs` is disabled) on a DeviceNode lacking `bot.templates.v1`.
+   */
+  assertDeviceSupportsBotPolicy(deviceId: string, bot: BotRegistryRecord, overridePolicy?: BotNativeToolPolicy): BotNativeToolPolicy {
+    const effectivePolicy = overridePolicy ?? this.resolveEffectiveBotNativeToolPolicy(bot)
     if (effectivePolicy !== 'full' && !this.deviceHasFeature(deviceId, FEATURES.botTemplatesV1)) {
       throw new ProtocolError(
         'E_DEVICE_UPGRADE_REQUIRED',
@@ -6389,6 +6496,11 @@ export class Hub {
     return effectivePolicy
   }
 
+  async assertDeviceSupportsBotPolicyAsync(deviceId: string, bot: BotRegistryRecord): Promise<BotNativeToolPolicy> {
+    const floor = await this.resolveEffectiveBotSecurityFloor(bot)
+    return this.assertDeviceSupportsBotPolicy(deviceId, bot, floor.nativeToolPolicy)
+  }
+
   /** Build isolated per-Bot `botRuntime` config for `node.session.open` on `claude` / `codex` / verified ACP (`antigravity`) executors. */
   private async buildBotRuntimeOpenConfig(
     botId: string,
@@ -6397,7 +6509,7 @@ export class Hub {
     if (!this.botRegistry) return undefined
     const bot = await this.botRegistry.getBot(botId)
     if (!bot || bot.status === 'deleted') return undefined
-    const effectiveNativeToolPolicy = this.assertDeviceSupportsBotPolicy(deviceId, bot)
+    const effectiveNativeToolPolicy = await this.assertDeviceSupportsBotPolicyAsync(deviceId, bot)
     if (bot.runtimeHealth === 'circuit_open' || bot.circuitBreaker?.open === true) {
       throw new ProtocolError('E_BOT_CIRCUIT_OPEN', bot.circuitBreaker?.reason ?? 'Bot executor circuit breaker is open', {
         botId: bot.id,
@@ -6437,12 +6549,14 @@ export class Hub {
         }
       : undefined
 
-    const expectedMemoryTools = [...expectedMemoryToolsForKind(bot.kind)]
+    const docsEnabled = this.plugins.isActiveOrUnbootstrapped('anywhere.docs')
+    const expectedMemoryTools = [...expectedMemoryToolsForKind(bot.kind, { docsEnabled })]
     const dev = await this.auth.getDevice(deviceId).catch(() => undefined)
     const hello = dev?.node_hello as NodeHello | null | undefined
     const agentDecl = hello?.agents?.find((a) => a.id === (bot.hostAgentId ?? bot.id))
+    const baseAllowedTools = bot.permissionProfile.allowedTools.filter((t) => !this.plugins.isOfficialToolDisabled(t))
     const expectedTools = resolveBotEffectiveTools({
-      baseTools: bot.permissionProfile.allowedTools,
+      baseTools: baseAllowedTools,
       executorKind: bot.executorKind,
       executorEngine: engine,
       agentDecl,
@@ -6491,9 +6605,32 @@ export class Hub {
         }
       }
     }
+    const rawCodeWritePolicy = projectMeta?.codeWritePolicy === 'vault_only' || projectMeta?.codeWritePolicy === 'repo_markdown' || projectMeta?.codeWritePolicy === 'project_code'
+      ? projectMeta.codeWritePolicy
+      : undefined
+    // ADR-1 strict security floor: `vault_only` MUST clamp to `read_only` (and readonly_sandbox / read permission)
+    // whenever `anywhere.docs` is disabled or uninstalled — NEVER widened to `repo_markdown` or `project_code` / `full`!
+    const effectiveCodeWritePolicy = rawCodeWritePolicy
+      ? resolveEffectiveCodeWritePolicy(rawCodeWritePolicy, docsEnabled)
+      : undefined
+    const vaultOnlyClamped = effectiveCodeWritePolicy === 'read_only'
+    const enforcedNativeToolPolicy: BotNativeToolPolicy = vaultOnlyClamped
+      ? (effectiveNativeToolPolicy === 'deny_all' ? 'deny_all' : 'readonly_sandbox')
+      : effectiveNativeToolPolicy
+    this.assertDeviceSupportsBotPolicy(deviceId, bot, enforcedNativeToolPolicy)
+    const enforcedPermissionMode: BotPermissionMode = vaultOnlyClamped
+      ? 'read'
+      : (bot.permissionMode ?? 'full')
     const customBuiltinRule = bot.kind === 'monitor' || bot.kind === 'reporter'
       ? await loadActiveBuiltinBotPrompt(this.db, bot.kind).catch(() => '')
       : undefined
+    const effectiveProjectMeta = projectMeta
+      ? {
+          ...projectMeta,
+          ...(effectiveCodeWritePolicy ? { codeWritePolicy: effectiveCodeWritePolicy } : {}),
+          ...(!docsEnabled ? { docPath: null, configDocPath: null } : {}),
+        }
+      : null
     const systemContract = buildUnifiedRoleContract({
       bot: { ...bot, executorEngine: engine, executionStance },
       toolSurface: {
@@ -6504,14 +6641,11 @@ export class Hub {
         memoryEndpoint: `/api/v1/bots/${encodeURIComponent(bot.id)}/memory`,
       },
       diskless: true,
-      projectMeta,
+      projectMeta: effectiveProjectMeta,
       customBuiltinRule,
       compact: true,
+      plugins: this.plugins,
     })
-
-    const codeWritePolicy = projectMeta?.codeWritePolicy === 'vault_only' || projectMeta?.codeWritePolicy === 'repo_markdown' || projectMeta?.codeWritePolicy === 'project_code'
-      ? projectMeta.codeWritePolicy
-      : undefined
 
     return {
       botId: bot.id,
@@ -6526,16 +6660,19 @@ export class Hub {
       expectedMemoryTools,
       isolated: true,
       strictMcp: true,
-      permissionMode: bot.permissionMode ?? 'full',
+      permissionMode: enforcedPermissionMode,
       ...((): { permissionModeId?: string } => {
-        const modeId = bot.permissionModeId ?? nativeModeForTier(engine, bot.permissionMode ?? 'full')
+        const modeId = vaultOnlyClamped
+          ? nativeModeForTier(engine, 'read')
+          : (bot.permissionModeId ?? nativeModeForTier(engine, enforcedPermissionMode))
         return modeId ? { permissionModeId: modeId } : {}
       })(),
       executionStance,
       ...(bot.templateId ? { templateId: bot.templateId } : {}),
-      nativeToolPolicy: effectiveNativeToolPolicy,
+      nativeToolPolicy: enforcedNativeToolPolicy,
       headless: Boolean(bot.headless || bot.kind === 'monitor' || bot.kind === 'reporter'),
-      ...(codeWritePolicy ? { codeWritePolicy } : {}),
+      ...(effectiveCodeWritePolicy ? { codeWritePolicy: effectiveCodeWritePolicy } : {}),
+      docsEnabled,
       systemContract,
       ...(providerAuth && Object.keys(providerAuth).length > 0 ? { providerAuth } : {}),
     }
@@ -6604,10 +6741,14 @@ export class Hub {
     }
 
     if ((patch.permissionMode !== undefined || patch.permissionModeId !== undefined) && bot.executorKind !== 'external-mcp') {
-      const nextPerm: BotPermissionMode = bot.permissionMode ?? patch.permissionMode ?? 'full'
+      const floor = await this.resolveEffectiveBotSecurityFloor(bot)
+      const clampedReadOnly = floor.vaultOnlyClamped || floor.nativeToolPolicy === 'deny_all' || floor.nativeToolPolicy === 'readonly_sandbox'
+      const nextPerm: BotPermissionMode = clampedReadOnly ? 'read' : (bot.permissionMode ?? patch.permissionMode ?? 'full')
       const permEngine = bot.executorKind === 'dsh-builtin' ? 'dsh' : (bot.executorEngine ?? 'dsh')
-      const nextModeId = bot.permissionModeId ?? nativeModeForTier(permEngine, nextPerm)
-      const nextPlanMode = nextModeId === 'plan'
+      const nextModeId = clampedReadOnly
+        ? (nativeModeForTier(permEngine, 'read') ?? 'plan')
+        : (bot.permissionModeId ?? nativeModeForTier(permEngine, nextPerm))
+      const nextPlanMode = clampedReadOnly ? true : nextModeId === 'plan'
       if (bot.executorKind === 'local-cli' || bot.executorKind === 'acp') {
         this.clearHydratedBotSessionsForBot(bot.id)
       }

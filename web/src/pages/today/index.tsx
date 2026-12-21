@@ -30,9 +30,10 @@ import { NOW, currentTime, ymd } from '../../lib/clock'
 import { takeLegacyLayout } from '../../lib/workbench'
 import { WORKBENCH_PATH, WORKBENCH_MOBILE_PATH, defaultMobileWorkbenchText, defaultWorkbenchText, extractSection, parseWorkbench, serializeWorkbench, soleWidget } from '../../lib/workbenchDoc'
 import { getPrefs, setPrefs, usePrefs, type TodayDesktopView } from '../settings/prefs'
-import { WidgetSchedule, WidgetTodos } from '../../widgets'
+import { WidgetSchedule, WidgetTodos, WidgetWeeklyDigest } from '../../widgets'
 import { IconButton, Overlay, cx, EmptyState, Button } from '../../ui'
-import { usePluginEnabled } from '../../kernel/uiRegistry'
+import { isPluginEnabled, useHasActiveTodayWidgets, usePluginEnabled, useUiContributions } from '../../kernel/uiRegistry'
+import { SduiPanel } from '../../features/plugins/sdui/SduiPanel'
 import { HomeCardView, useDocLookup, useHomeCtx } from './Cards'
 import { ShellNotificationBell } from '../../shell/ShellNotificationContext'
 import { HomeLayoutEditor } from './HomeLayoutEditor'
@@ -81,18 +82,48 @@ function WeekStrip({
 
 export default function Page(props: PageProps) {
   const dailyEnabled = usePluginEnabled('anywhere.daily')
+  const reportsEnabled = usePluginEnabled('anywhere.reports')
+  const inboxEnabled = usePluginEnabled('anywhere.inbox')
+  const hasToday = useHasActiveTodayWidgets()
+  const uiContrib = useUiContributions()
   const t = useT()
   const live = useLiveMode()
   const demo = useDemoMode()
+  if (!hasToday) {
+    return null
+  }
   if (!dailyEnabled) {
+    const pluginHomeWidgets = (uiContrib.serverManifest?.homeWidgets ?? []).filter(
+      (w) => isPluginEnabled(w.pluginId) && Boolean(w.sdui),
+    )
     return (
-      <div className="page-pad" data-testid="plugin-disabled-daily">
-        <EmptyState
-          icon={House}
-          title={t('plugins.disabled.dailyTitle')}
-          body={t('plugins.disabled.dailyBody')}
-          action={<Button onClick={() => props.go('settings', 'mcp')}>{t('plugins.disabled.manageAction')}</Button>}
-        />
+      <div className="page-pad" data-testid="today-adaptive-widgets">
+        {reportsEnabled && <WidgetWeeklyDigest go={props.go} />}
+        {inboxEnabled && (
+          <EmptyState
+            icon={House}
+            title={t('nav.inbox')}
+            body={t('plugins.adaptive.inboxOnlyBody')}
+            action={<Button onClick={() => props.go('inbox')}>{t('nav.inbox')}</Button>}
+          />
+        )}
+        {pluginHomeWidgets.map((w) => (
+          w.sdui ? (
+            <SduiPanel
+              key={`${w.pluginId}:${w.id}`}
+              pluginId={w.pluginId}
+              spec={w.sdui}
+            />
+          ) : null
+        ))}
+        {!reportsEnabled && !inboxEnabled && pluginHomeWidgets.length === 0 && (
+          <EmptyState
+            icon={House}
+            title={t('plugins.disabled.dailyTitle')}
+            body={t('plugins.disabled.dailyBody')}
+            action={<Button onClick={() => props.go('settings', 'mcp')}>{t('plugins.disabled.manageAction')}</Button>}
+          />
+        )}
       </div>
     )
   }

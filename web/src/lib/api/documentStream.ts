@@ -7,7 +7,7 @@ import { fetchSseSource, type SseSource } from './stream'
 import { onNativeAppState, onNativeNetworkChange, onSystemResume } from '../native'
 import { createSleepClock, type SleepClock } from './streamClock'
 export interface LibraryChange { seq: number; path: string; revision: number; body: string | null; lang: 'zh' | 'en'; updatedAt: number; changesetId: string; change: 'create' | 'update' | 'delete' | 'revert' }
-export interface LibrarySnapshot { asOfSeq: number; docs: { path: string; revision: number; body: string; lang: 'zh' | 'en'; updatedAt: number }[]; folders?: string[]; redirects?: Record<string, string> }
+export interface LibrarySnapshot { asOfSeq: number; docs: { path: string; revision: number; body: string; lang: 'zh' | 'en'; updatedAt: number }[]; folders?: string[]; redirects?: Record<string, string>; feature_disabled?: boolean }
 export interface LibraryStreamOptions {
   client: HubClient
   after: number
@@ -208,7 +208,7 @@ export class DocumentStream {
       },
       (err: unknown) => {
         if (this.stopped || gen !== this.generation || this.activeProbeNonce !== nonce) return
-        if (isApiError(err) && AUTH_CODES.has(err.code)) {
+        if (isApiError(err) && (AUTH_CODES.has(err.code) || err.code === 'E_PLUGIN_DISABLED')) {
           this.stopOnAuthError()
           return
         }
@@ -393,7 +393,7 @@ export class DocumentStream {
       source.onerror = () => { if (gen === this.generation) this.reconnect() }
     } catch (err: unknown) {
       if (!this.stopped && gen === this.generation) {
-        if (isApiError(err) && AUTH_CODES.has(err.code)) {
+        if (isApiError(err) && (AUTH_CODES.has(err.code) || err.code === 'E_PLUGIN_DISABLED')) {
           this.stopOnAuthError()
         } else {
           this.reconnect()

@@ -362,10 +362,43 @@ if (role === 'agent') {
   let projectBotsSyncPromise=null
   const projectConfigFingerprint=meta=>meta?JSON.stringify([
     meta.projectId??'',meta.name??'',meta.description??'',meta.status??'',meta.deviceId??'',meta.rootPath??'',
-    meta.docPath??null,meta.configDocPath??null,meta.defaultAgentId??null,meta.defaultAgentName??null,
+    meta.docPath??null,meta.configDocPath??null,meta.docsEnabled??true,meta.defaultAgentId??null,meta.defaultAgentName??null,
     meta.defaultPermission??'full',meta.defaultModeId??null,meta.defaultModel??null,meta.defaultEffort??null,
-    meta.routingHint??'',meta.autonomyMode??'auto_low_risk',meta.codeWritePolicy??meta.code_write_policy??'project_code',meta.updatedAt??0,
+    meta.routingHint??'',meta.autonomyMode??'auto_low_risk',meta.effectiveCodeWritePolicy??meta.codeWritePolicy??meta.code_write_policy??'project_code',meta.updatedAt??0,
   ]):undefined
+  const resolveCoreProjectWritePolicy=(targetPath,opts={})=>{
+    if(typeof targetPath!=='string'||targetPath.trim()==='')return null
+    const filterDevice=typeof opts?.deviceId==='string'&&opts.deviceId.trim()!==''?opts.deviceId.trim():null
+    const norm=(p)=>String(p??'').trim().replace(/\\/g,'/').replace(/\/+$/,'').toLowerCase()
+    const cleanTarget=norm(targetPath)
+    let best=null
+    let bestLen=-1
+    for(const item of projectBotsByAgentId.values()){
+      if(!item?.rootPath)continue
+      if(filterDevice&&item.deviceId&&item.deviceId!==filterDevice)continue
+      const cleanRoot=norm(item.rootPath)
+      if(!cleanRoot)continue
+      if(cleanTarget===cleanRoot||cleanTarget.startsWith(`${cleanRoot}/`)){
+        if(cleanRoot.length>bestLen){
+          bestLen=cleanRoot.length
+          best={
+            rootPath:item.rootPath,
+            codeWritePolicy:item.effectiveCodeWritePolicy??item.codeWritePolicy??item.code_write_policy??'project_code',
+            docsEnabled:item.docsEnabled,
+            deviceId:item.deviceId??null,
+          }
+        }
+      }
+    }
+    return best
+  }
+  const anyProjectDocsEnabled=()=>{
+    for(const item of projectBotsByAgentId.values()){
+      if(item?.docsEnabled===false)return false
+      if(item?.docsEnabled===true)return true
+    }
+    return Boolean(vault)
+  }
   const projectBotInstructions=roleInstructions('project-bot',vault)
   const syncProjectBotsRegistry=async(force=false)=>{
     if(!force&&projectBotsSyncedAt>0&&Date.now()-projectBotsSyncedAt<PROJECT_BOT_REGISTRY_TTL_MS)return
@@ -468,7 +501,7 @@ if (role === 'agent') {
         const preAdaptive=resolveAdaptiveToolOpts(`pbot:${sid}`,preMeta,preReg)
         const preResolved=await ctx.get('sessionController').resolveAgent(sid).catch(()=>undefined)
         resolvedAgent=preResolved?.agent
-        if(resolvedAgent)enforceProjectBotPolicy({agent:resolvedAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:preMeta.docPath??null,configDocPath:preMeta.configDocPath??null,rootPath:preMeta.rootPath??null,botId:preMeta.botId??null,codeWritePolicy:preMeta.codeWritePolicy??preMeta.code_write_policy,browserPlugin:browserCfg.plugin,executionStance:preStance,nativeCapabilities:preAdaptive.nativeCapabilities,omittedAdaptiveTools:preAdaptive.omittedAdaptiveTools,excludedMcpTools:preAdaptive.excludedMcpTools,contractText:projectBotContract(vault,preMeta),isUserMcpTool})
+        if(resolvedAgent)enforceProjectBotPolicy({agent:resolvedAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:preMeta.docPath??null,configDocPath:preMeta.configDocPath??null,rootPath:preMeta.rootPath??null,botId:preMeta.botId??null,codeWritePolicy:preMeta.effectiveCodeWritePolicy??preMeta.codeWritePolicy??preMeta.code_write_policy,docsEnabled:preMeta.docsEnabled,browserPlugin:browserCfg.plugin,executionStance:preStance,nativeCapabilities:preAdaptive.nativeCapabilities,omittedAdaptiveTools:preAdaptive.omittedAdaptiveTools,excludedMcpTools:preAdaptive.excludedMcpTools,contractText:projectBotContract(vault,preMeta),isUserMcpTool})
       }
       if(typeof bot?.id==='string'&&bot.id!=='')await syncProjectBotsRegistry(!projectBotsByAgentId.has(bot.id))
       const registryMeta=typeof bot?.id==='string'?projectBotsByAgentId.get(bot.id):undefined
@@ -482,7 +515,7 @@ if (role === 'agent') {
       if(typeof sid==='string'&&sid!==''){
         const resolved=resolvedAgent?{agent:resolvedAgent}:await ctx.get('sessionController').resolveAgent(sid).catch(()=>undefined)
         resolvedAgent=resolved?.agent
-        if(resolvedAgent)enforceProjectBotPolicy({agent:resolvedAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:meta?.docPath??null,configDocPath:meta?.configDocPath??null,rootPath:meta?.rootPath??null,botId:meta?.botId??bot?.id??null,codeWritePolicy:meta?.codeWritePolicy??meta?.code_write_policy,browserPlugin:browserCfg.plugin,executionStance:pbotStance,nativeCapabilities:pbotAdaptive.nativeCapabilities,omittedAdaptiveTools:pbotAdaptive.omittedAdaptiveTools,excludedMcpTools:pbotAdaptive.excludedMcpTools,contractText,isUserMcpTool})
+        if(resolvedAgent)enforceProjectBotPolicy({agent:resolvedAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:meta?.docPath??null,configDocPath:meta?.configDocPath??null,rootPath:meta?.rootPath??null,botId:meta?.botId??bot?.id??null,codeWritePolicy:meta?.effectiveCodeWritePolicy??meta?.codeWritePolicy??meta?.code_write_policy,docsEnabled:meta?.docsEnabled,browserPlugin:browserCfg.plugin,executionStance:pbotStance,nativeCapabilities:pbotAdaptive.nativeCapabilities,omittedAdaptiveTools:pbotAdaptive.omittedAdaptiveTools,excludedMcpTools:pbotAdaptive.excludedMcpTools,contractText,isUserMcpTool})
       }
       if(!registryMeta?.projectId||typeof bot?.id!=='string'||bot.id==='')return {agent:resolvedAgent,toolNames:[]}
       let projectCfg=projectMcpConfigs.get(bot.id)
@@ -502,7 +535,7 @@ if (role === 'agent') {
       }
       if(!projectCfg)return {agent:resolvedAgent,toolNames:[]}
       const mounted=await mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:projectCfg.mcpConfig,requiredTool:ANYWHERE_MCP_TOOL,fingerprint:projectConfigFingerprint(registryMeta)})
-      enforceProjectBotPolicy({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:registryMeta.docPath??null,configDocPath:registryMeta.configDocPath??null,rootPath:registryMeta.rootPath??null,botId:bot?.id??null,codeWritePolicy:registryMeta.codeWritePolicy??registryMeta.code_write_policy,browserPlugin:browserCfg.plugin,executionStance:pbotStance,nativeCapabilities:pbotAdaptive.nativeCapabilities,omittedAdaptiveTools:pbotAdaptive.omittedAdaptiveTools,excludedMcpTools:pbotAdaptive.excludedMcpTools,contractText,isUserMcpTool})
+      enforceProjectBotPolicy({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:registryMeta.docPath??null,configDocPath:registryMeta.configDocPath??null,rootPath:registryMeta.rootPath??null,botId:bot?.id??null,codeWritePolicy:registryMeta.effectiveCodeWritePolicy??registryMeta.codeWritePolicy??registryMeta.code_write_policy,docsEnabled:registryMeta.docsEnabled,browserPlugin:browserCfg.plugin,executionStance:pbotStance,nativeCapabilities:pbotAdaptive.nativeCapabilities,omittedAdaptiveTools:pbotAdaptive.omittedAdaptiveTools,excludedMcpTools:pbotAdaptive.excludedMcpTools,contractText,isUserMcpTool})
       void mcpSync.syncBot(bot,mounted.agent).catch(()=>emit({type:'status',code:'E_DSH_MCP_SYNC'}))
       return mounted
     }
@@ -519,10 +552,11 @@ if (role === 'agent') {
     const scopedAdaptive=resolveAdaptiveToolOpts(isChiefBot?'chief':`sub:${bot?.id??bot?.sessionId??'anon'}`,subMeta,scopedRegBot)
     const applyScopedPolicy=(targetAgent)=>{
       if(!targetAgent)return
+      const liveDocsEnabled=anyProjectDocsEnabled()
       if(isChiefBot){
-        enforceChiefPolicy({agent:targetAgent,rootTools:ctx.get('tools'),vault,contractText:scopedContractText,isUserMcpTool,browserPlugin:browserCfg.plugin,executionStance:chiefStance,nativeCapabilities:scopedAdaptive.nativeCapabilities,omittedAdaptiveTools:scopedAdaptive.omittedAdaptiveTools,excludedMcpTools:scopedAdaptive.excludedMcpTools,isBuiltinWorkerTarget,isManagedProjectBotTarget})
+        enforceChiefPolicy({agent:targetAgent,rootTools:ctx.get('tools'),vault,docsEnabled:liveDocsEnabled,contractText:scopedContractText,isUserMcpTool,browserPlugin:browserCfg.plugin,executionStance:chiefStance,nativeCapabilities:scopedAdaptive.nativeCapabilities,omittedAdaptiveTools:scopedAdaptive.omittedAdaptiveTools,excludedMcpTools:scopedAdaptive.excludedMcpTools,isBuiltinWorkerTarget,isManagedProjectBotTarget,resolveProjectWritePolicy:resolveCoreProjectWritePolicy})
       }else{
-        enforceSubordinateBotPolicy({agent:targetAgent,rootTools:ctx.get('tools'),vault,botId:bot?.id??null,contractText:scopedContractText,isUserMcpTool,allowProjectDispatch,allowBrowser:false,browserPlugin:browserCfg.plugin,nativeCapabilities:scopedAdaptive.nativeCapabilities,omittedAdaptiveTools:scopedAdaptive.omittedAdaptiveTools,excludedMcpTools:scopedAdaptive.excludedMcpTools,isBuiltinWorkerTarget,isManagedProjectBotTarget})
+        enforceSubordinateBotPolicy({agent:targetAgent,rootTools:ctx.get('tools'),vault,docsEnabled:liveDocsEnabled,botId:bot?.id??null,contractText:scopedContractText,isUserMcpTool,allowProjectDispatch,allowBrowser:false,browserPlugin:browserCfg.plugin,nativeCapabilities:scopedAdaptive.nativeCapabilities,omittedAdaptiveTools:scopedAdaptive.omittedAdaptiveTools,excludedMcpTools:scopedAdaptive.excludedMcpTools,isBuiltinWorkerTarget,isManagedProjectBotTarget,resolveProjectWritePolicy:resolveCoreProjectWritePolicy})
       }
     }
     const sid=typeof bot?.sessionId==='string'&&bot.sessionId!==''?bot.sessionId:bot?.id
@@ -627,11 +661,11 @@ if (role === 'agent') {
       const preAdaptive=resolveAdaptiveToolOpts(`pbot:${sid}`,preMeta,findRegistryBot({id:sid,sessionId:sid}))
       const liveReg=findRegistryBot({id:sid})
       const liveStance=liveReg?.executionStance??'delegate_only'
-      enforceProjectBotPolicy({agent:liveAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:preMeta.docPath??null,configDocPath:preMeta.configDocPath??null,rootPath:preMeta.rootPath??null,botId:sid,codeWritePolicy:preMeta.codeWritePolicy??preMeta.code_write_policy,browserPlugin:browserCfg.plugin,executionStance:liveStance,nativeCapabilities:preAdaptive.nativeCapabilities,omittedAdaptiveTools:preAdaptive.omittedAdaptiveTools,excludedMcpTools:preAdaptive.excludedMcpTools,contractText:projectBotContract(vault,{...preMeta,executionStance:liveStance})})
+      enforceProjectBotPolicy({agent:liveAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:preMeta.docPath??null,configDocPath:preMeta.configDocPath??null,rootPath:preMeta.rootPath??null,botId:sid,codeWritePolicy:preMeta.effectiveCodeWritePolicy??preMeta.codeWritePolicy??preMeta.code_write_policy,docsEnabled:preMeta.docsEnabled,browserPlugin:browserCfg.plugin,executionStance:liveStance,nativeCapabilities:preAdaptive.nativeCapabilities,omittedAdaptiveTools:preAdaptive.omittedAdaptiveTools,excludedMcpTools:preAdaptive.excludedMcpTools,contractText:projectBotContract(vault,{...preMeta,executionStance:liveStance})})
     }else{
       const subMeta={...buildBotOrgPromptMeta({id:sid,name:intent.name,brief:intent.role},'custom'),botId:sid,botName:intent.name,...(intent.role?{role:intent.role}:{})}
       const subAdaptive=resolveAdaptiveToolOpts(`sub:${sid}`,subMeta,findRegistryBot({id:sid,sessionId:sid}))
-      enforceSubordinateBotPolicy({agent:liveAgent,rootTools:ctx.get('tools'),vault,botId:sid,contractText:platformContract(vault,'subordinate-bot',subMeta),allowProjectDispatch:false,allowBrowser:false,browserPlugin:browserCfg.plugin,nativeCapabilities:subAdaptive.nativeCapabilities,omittedAdaptiveTools:subAdaptive.omittedAdaptiveTools,excludedMcpTools:subAdaptive.excludedMcpTools,isBuiltinWorkerTarget,isManagedProjectBotTarget})
+      enforceSubordinateBotPolicy({agent:liveAgent,rootTools:ctx.get('tools'),vault,docsEnabled:anyProjectDocsEnabled(),botId:sid,contractText:platformContract(vault,'subordinate-bot',subMeta),allowProjectDispatch:false,allowBrowser:false,browserPlugin:browserCfg.plugin,nativeCapabilities:subAdaptive.nativeCapabilities,omittedAdaptiveTools:subAdaptive.omittedAdaptiveTools,excludedMcpTools:subAdaptive.excludedMcpTools,isBuiltinWorkerTarget,isManagedProjectBotTarget,resolveProjectWritePolicy:resolveCoreProjectWritePolicy})
     }
   })
   const extractDutyFromInstructions=raw=>{

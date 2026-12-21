@@ -175,10 +175,13 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
   if (notices.length > 0) head.push(`notices(${String(notices.length)}): ${notices.map((n) => `${n.from_agent}/${n.kind} ${truncateText(n.subject, 40)}${n.text ? ': ' + truncateText(n.text, 80) : ''}`).join('; ')}`)
   if (o.markRead === true && notices.length > 0) await db.query(`UPDATE chief_notices SET read_at=$1 WHERE id = ANY($2::text[])`, [now, notices.map((n) => n.id)])
   // Extraction pipeline: candidates waiting for Anywhere's decision, and proposals stuck before/after dispatch.
-  const sourcesRow = (await db.query<{ enabled: boolean; data_state: string }>(
-    `SELECT enabled, data_state FROM installed_plugins WHERE plugin_id = 'anywhere.sources' LIMIT 1`,
-  ).catch(() => ({ rows: [] as Array<{ enabled: boolean; data_state: string }> }))).rows[0]
+  const sourcesAndDocsRows = (await db.query<{ plugin_id: string; enabled: boolean; data_state: string }>(
+    `SELECT plugin_id, enabled, data_state FROM installed_plugins WHERE plugin_id IN ('anywhere.sources', 'anywhere.docs')`,
+  ).catch(() => ({ rows: [] as Array<{ plugin_id: string; enabled: boolean; data_state: string }> }))).rows
+  const sourcesRow = sourcesAndDocsRows.find((r) => r.plugin_id === 'anywhere.sources')
+  const docsRow = sourcesAndDocsRows.find((r) => r.plugin_id === 'anywhere.docs')
   const sourcesActive = !sourcesRow || (sourcesRow.enabled === true && sourcesRow.data_state === 'active')
+  const docsActive = !docsRow || (docsRow.enabled === true && docsRow.data_state === 'active')
   const candidates = sourcesActive
     ? (await db.query<{ id: string; title: string; kind: string }>(
         `SELECT id, title, kind FROM candidates WHERE status='pending' ORDER BY created_at, id LIMIT 5`)).rows
@@ -225,7 +228,7 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
       const pDev = devName.get(p.device_id) ?? p.device_id
       const botSess = p.bot_session_id ? sessionById.get(p.bot_session_id) : undefined
       const botState = botSess ? botSess.state : 'idle'
-      managedLines.push(`[${p.id}] ${truncateText(p.name, 28)} · ${pDev}:${shortPath(p.root_path)} · bot=${p.bot_agent_id ?? '?'}(${botState})${p.doc_path ? ` · doc=${p.doc_path}` : ''}`)
+      managedLines.push(`[${p.id}] ${truncateText(p.name, 28)} · ${pDev}:${shortPath(p.root_path)} · bot=${p.bot_agent_id ?? '?'}(${botState})${docsActive && p.doc_path ? ` · doc=${p.doc_path}` : ''}`)
       if (p.status_summary.trim()) {
         managedLines.push(`  status: ${truncateText(p.status_summary.trim().replace(/\/Users\/[^\s]+/g, '~'), 90)}`)
       }

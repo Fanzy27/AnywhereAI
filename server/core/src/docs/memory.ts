@@ -326,6 +326,7 @@ export class MemoryAtlasMaintainer {
 
   async start(): Promise<void> {
     if (this.off) return
+    this.stopped = false
     this.off = onDocCommitted(this.deps.db, (paths) => {
       if (this.stopped) return
       // Never re-trigger when only `memory` itself changed (prevents recursion).

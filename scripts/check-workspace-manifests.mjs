@@ -114,6 +114,8 @@ const fullRuntimeClosure = transitiveClosure(['@anywhereai/core', '@anywhereai/n
 const coreOnlyClosure = transitiveClosure(['@anywhereai/core'])
 
 // 2. Version alignment across all workspace & packaging manifests
+// Note: `@anywhereai/plugin-sdk` is independently frozen at `1.0.0` (0.2.0 Phase 4 SDK v1.0.0 freeze).
+const FROZEN_PLUGIN_SDK_VERSION = '1.0.0'
 const VERSION_ALIGNED_MANIFESTS = [
   'package.json',
   ...([...discovered.values()].map((p) => `${p.relDir}/package.json`)),
@@ -128,13 +130,49 @@ const VERSION_ALIGNED_MANIFESTS = [
 for (const rel of new Set(VERSION_ALIGNED_MANIFESTS)) {
   const json = readJson(rel)
   if (!json) continue
-  if (json.version !== rootVersion) {
-    fail('version-drift', join(REPO_ROOT, rel), `Expected version "${rootVersion}", found "${json.version}"`)
+  const expectedVer = json.name === '@anywhereai/plugin-sdk' ? FROZEN_PLUGIN_SDK_VERSION : rootVersion
+  if (json.version !== expectedVer) {
+    fail('version-drift', join(REPO_ROOT, rel), `Expected version "${expectedVer}", found "${json.version}"`)
   }
-  for (const [dep, ver] of Object.entries(json.dependencies ?? {})) {
-    if (!dep.startsWith('@anywhereai/')) continue
-    if (typeof ver === 'string' && !ver.startsWith('file:') && ver !== rootVersion && ver !== `^${rootVersion}`) {
-      fail('dep-version-drift', join(REPO_ROOT, rel), `Dependency ${dep} version "${ver}" diverges from root "${rootVersion}"`)
+  for (const depField of ['dependencies', 'devDependencies', 'peerDependencies']) {
+    for (const [dep, ver] of Object.entries(json[depField] ?? {})) {
+      if (!dep.startsWith('@anywhereai/')) continue
+      const expectedDepVer = dep === '@anywhereai/plugin-sdk' ? FROZEN_PLUGIN_SDK_VERSION : rootVersion
+      if (typeof ver === 'string' && !ver.startsWith('file:') && ver !== expectedDepVer && ver !== `^${expectedDepVer}`) {
+        fail('dep-version-drift', join(REPO_ROOT, rel), `${depField}.${dep} version "${ver}" diverges from expected "${expectedDepVer}"`)
+      }
+    }
+  }
+}
+
+// 2b. Validate root `package-lock.json` contains every npm workspace package in lockstep (prevents `npm ci` EUSAGE)
+const rootLock = readJson('package-lock.json')
+if (rootLock && rootLock.packages && typeof rootLock.packages === 'object') {
+  const pkgs = rootLock.packages
+  if (rootLock.version !== rootVersion) {
+    fail('root-lockfile', join(REPO_ROOT, 'package-lock.json'), `Root lockfile top-level version "${rootLock.version}" diverges from "${rootVersion}"`)
+  }
+  for (const info of discovered.values()) {
+    // `agents` is standalone (not in root `workspaces`)
+    if (info.relDir === 'agents') continue
+    const wsEntry = pkgs[info.relDir]
+    if (!wsEntry) {
+      fail('root-lockfile', join(REPO_ROOT, 'package-lock.json'), `Root package-lock.json is missing workspace entry "${info.relDir}" (${info.name}@${info.version})`)
+    } else {
+      if (wsEntry.version !== info.version) {
+        fail('root-lockfile', join(REPO_ROOT, 'package-lock.json'), `Root lockfile "${info.relDir}" version "${wsEntry.version}" diverges from "${info.version}"`)
+      }
+      for (const [dep, ver] of Object.entries(info.deps)) {
+        if (!dep.startsWith('@anywhereai/')) continue
+        if (wsEntry.dependencies?.[dep] !== ver) {
+          fail('root-lockfile', join(REPO_ROOT, 'package-lock.json'), `Root lockfile "${info.relDir}" dependency ${dep}="${wsEntry.dependencies?.[dep] ?? '(missing)'}" diverges from "${ver}"`)
+        }
+      }
+    }
+    const linkKey = `node_modules/${info.name}`
+    const linkEntry = pkgs[linkKey]
+    if (!linkEntry || linkEntry.resolved !== info.relDir || linkEntry.link !== true) {
+      fail('root-lockfile', join(REPO_ROOT, 'package-lock.json'), `Root package-lock.json is missing symlink entry "${linkKey}" -> "${info.relDir}"`)
     }
   }
 }
@@ -309,13 +347,19 @@ for (const requiredSdkPkg of ['@anywhereai/plugin-sdk', '@anywhereai/plugin-test
   if (!pkgJson.exports || !pkgJson.main || !pkgJson.types) {
     fail('plugin-sdk-workspace', join(REPO_ROOT, `${info.relDir}/package.json`), `Package "${requiredSdkPkg}" must declare main, types, and exports`)
   }
+  if (requiredSdkPkg === '@anywhereai/plugin-sdk') {
+    const sdkTypesSrc = readText(`${info.relDir}/src/types.ts`)
+    const verMatch = /export const PLUGIN_SDK_VERSION = ['"]([^'"]+)['"]/.exec(sdkTypesSrc)
+    if (!verMatch || verMatch[1] !== pkgJson.version) {
+      fail('plugin-sdk-workspace', join(REPO_ROOT, `${info.relDir}/src/types.ts`), `PLUGIN_SDK_VERSION (${verMatch?.[1] ?? 'missing'}) must match package.json version (${pkgJson.version})`)
+    }
+  }
 }
 
-// Validate any standalone `plugins/*/manifest.json` files (wire tool names <= 64 chars, valid IDs/slugs)
+// Validate any standalone `plugins/*/manifest.json` files (frozen 1.0 API, migration, wire tool names <= 64 chars)
 const PLUGINS_ROOT = join(REPO_ROOT, 'plugins')
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{2,80}$/
 const PLUGIN_SLUG_RE = /^[a-z0-9]{2,16}$/
-const ALLOWED_PLUGIN_API_VERSIONS = new Set(['0.1-alpha', '0.2-beta', '0.3-rc', '1.0'])
 if (existsSync(PLUGINS_ROOT) && statSync(PLUGINS_ROOT).isDirectory()) {
   for (const ent of readdirSync(PLUGINS_ROOT, { withFileTypes: true })) {
     if (!ent.isDirectory()) continue
@@ -329,8 +373,11 @@ if (existsSync(PLUGINS_ROOT) && statSync(PLUGINS_ROOT).isDirectory()) {
     if (typeof mJson.slug !== 'string' || !PLUGIN_SLUG_RE.test(mJson.slug)) {
       fail('plugin-manifest', mPath, `Invalid plugin manifest slug "${mJson.slug}"`)
     }
-    if (typeof mJson.pluginApiVersion !== 'string' || !ALLOWED_PLUGIN_API_VERSIONS.has(mJson.pluginApiVersion)) {
-      fail('plugin-manifest', mPath, `Invalid pluginApiVersion "${mJson.pluginApiVersion}"`)
+    if (mJson.pluginApiVersion !== '1.0') {
+      fail('plugin-manifest', mPath, `Repo flagship plugin "${mJson.id}" must target frozen pluginApiVersion "1.0" (found "${mJson.pluginApiVersion}")`)
+    }
+    if (!mJson.migration || (!mJson.migration.export && !mJson.migration.exportMethod) || (!mJson.migration.import && !mJson.migration.importMethod)) {
+      fail('plugin-manifest', mPath, `Repo flagship plugin "${mJson.id}" must declare a symmetric migration contract`)
     }
     if (typeof mJson.id === 'string' && !mJson.id.startsWith('anywhere.') && mJson.distribution?.builtin === true) {
       fail('plugin-manifest', mPath, `Community plugin "${mJson.id}" MUST NOT declare distribution.builtin === true`)
@@ -345,8 +392,8 @@ if (existsSync(PLUGINS_ROOT) && statSync(PLUGINS_ROOT).isDirectory()) {
   }
 }
 
-// Verify built-in Tier 0 official plugins are present under `server/core/src/plugins/`
-for (const builtinDir of ['anywhere-reports', 'anywhere-sources', 'anywhere-inbox', 'anywhere-daily']) {
+// Verify all 5 built-in Tier 0 official plugins are present under `server/core/src/plugins/`
+for (const builtinDir of ['anywhere-reports', 'anywhere-sources', 'anywhere-inbox', 'anywhere-daily', 'anywhere-docs']) {
   const entry = join(REPO_ROOT, 'server/core/src/plugins', builtinDir, 'index.ts')
   if (!existsSync(entry)) {
     fail('builtin-plugin-missing', entry, `Expected built-in official plugin module at server/core/src/plugins/${builtinDir}/index.ts`)

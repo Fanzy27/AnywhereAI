@@ -29,7 +29,7 @@ export const ANYWHERE_REPORTS_MANIFEST: PluginManifest = {
   id: ANYWHERE_REPORTS_PLUGIN_ID,
   slug: 'reports',
   version: '0.2.0',
-  pluginApiVersion: '0.1-alpha',
+  pluginApiVersion: '1.0',
   displayName: { zh: '周期简报与日报', en: 'Periodic Reports & Daily Digest' },
   description: {
     zh: '内置简报Bot（早报 / 日报 / 周复盘 / 月复盘）与本周 AI 沉淀回顾，可随时启用、停用或卸载。',
@@ -178,6 +178,12 @@ export const ANYWHERE_REPORTS_MANIFEST: PluginManifest = {
       { id: 'monthly_review', respectQuietHours: true, method: 'reports.dispatchMonthly' },
     ],
   },
+  migration: {
+    schemaVersion: 1,
+    export: 'reports.export',
+    import: 'reports.import',
+    fullResyncMethod: 'reports.fullResync',
+  },
 }
 
 export function createAnywhereReportsPlugin(deps: { db: Db; hub: Hub }): BuiltinPluginRegistration {
@@ -301,6 +307,181 @@ export function createAnywhereReportsPlugin(deps: { db: Db; hub: Hub }): Builtin
         [Date.now()],
       )
       await syncReporterBotTemplateMetadata(false, tx)
+    },
+    migrationHandlers: {
+      async export() {
+        const settingsRows = (await db.query<Record<string, unknown>>(
+          `SELECT id, enabled, local_time, timezone, last_run_date, updated_at
+             FROM daily_digest_settings`,
+        )).rows
+        const runRows = (await db.query<Record<string, unknown>>(
+          `SELECT id, scope_key, report_kind, period_key, dedupe_key, state, headline,
+                  handoff_markdown, docs_updated, meta, nudge_sent, error, started_at, delivered_at, updated_at
+             FROM periodic_report_runs
+            ORDER BY started_at ASC, id ASC`,
+        )).rows
+        return {
+          payload: {
+            settings: settingsRows,
+            runs: runRows,
+          },
+          counts: {
+            settings: settingsRows.length,
+            runs: runRows.length,
+          },
+        }
+      },
+      async import({ mode, dryRun, payload, tx }) {
+        const safeBigInt = (v: unknown, fallback: number): number => {
+          const n = Number(v)
+          return Number.isFinite(n) && Number.isSafeInteger(Math.trunc(n)) && Math.trunc(n) >= 0 ? Math.trunc(n) : fallback
+        }
+        const noNul = (v: unknown): string => {
+          if (typeof v !== 'string') return ''
+          if (v.includes('\u0000')) throw new ProtocolError('E_VALIDATION', 'reports migration field contains NUL byte')
+          return v
+        }
+        const VALID_KINDS = new Set(['morning_brief', 'evening_brief', 'daily_digest', 'weekly_review', 'monthly_review'])
+        const VALID_STATES = new Set(['running', 'delivered', 'failed'])
+        const rawSettings = Array.isArray(payload['settings']) ? payload['settings'] : []
+        const rawRuns = Array.isArray(payload['runs']) ? payload['runs'] : []
+        const now = Date.now()
+        const imported = { settings: 0, runs: 0 }
+        const skipped = { settings: 0, runs: 0 }
+
+        // Deduplicate settings onto singleton `id = 'default'` (last valid wins) BEFORE `dryRun`.
+        let validSetting: {
+          enabled: boolean
+          localTime: string
+          timezone: string
+          lastRunDate: string | null
+          updatedAt: number
+        } | null = null
+        for (const item of rawSettings) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) { skipped.settings++; continue }
+          const r = item as Record<string, unknown>
+          const localTime = typeof r['local_time'] === 'string' && /^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(r['local_time'])
+            ? r['local_time']
+            : '23:00'
+          const timezone = typeof r['timezone'] === 'string' && noNul(r['timezone']).trim() ? noNul(r['timezone']).trim() : 'Asia/Shanghai'
+          const updatedAt = safeBigInt(r['updated_at'], now)
+          if (validSetting) skipped.settings++
+          validSetting = {
+            enabled: Boolean(r['enabled']),
+            localTime,
+            timezone,
+            lastRunDate: typeof r['last_run_date'] === 'string' ? noNul(r['last_run_date']) : null,
+            updatedAt,
+          }
+        }
+
+        const validRuns: Array<Record<string, unknown>> = []
+        for (const item of rawRuns) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) { skipped.runs++; continue }
+          const r = item as Record<string, unknown>
+          const id = noNul(r['id']).trim()
+          const scopeKey = noNul(r['scope_key']).trim()
+          const reportKind = typeof r['report_kind'] === 'string' && VALID_KINDS.has(r['report_kind']) ? r['report_kind'] : ''
+          const periodKey = noNul(r['period_key']).trim()
+          const dedupeKey = noNul(r['dedupe_key']).trim()
+          if (!id || !scopeKey || !reportKind || !periodKey || !dedupeKey) { skipped.runs++; continue }
+          noNul(r['headline']); noNul(r['handoff_markdown']); noNul(r['error'])
+          validRuns.push({ ...r, id, scope_key: scopeKey, report_kind: reportKind, period_key: periodKey, dedupe_key: dedupeKey })
+        }
+
+        if (dryRun) {
+          return {
+            imported: { settings: validSetting ? 1 : 0, runs: validRuns.length },
+            skipped,
+          }
+        }
+
+        if (mode === 'replace') {
+          await tx.query(`DELETE FROM periodic_report_runs`)
+          await tx.query(`DELETE FROM report_worker_sessions`)
+          await tx.query(`DELETE FROM daily_digest_settings`)
+        }
+
+        if (validSetting) {
+          await tx.query(
+            `INSERT INTO daily_digest_settings (id, enabled, local_time, timezone, last_run_date, updated_at)
+             VALUES ('default', $1, $2, $3, $4, $5)
+             ON CONFLICT (id) DO UPDATE SET
+               enabled = EXCLUDED.enabled,
+               local_time = EXCLUDED.local_time,
+               timezone = EXCLUDED.timezone,
+               last_run_date = EXCLUDED.last_run_date,
+               updated_at = EXCLUDED.updated_at`,
+            [validSetting.enabled, validSetting.localTime, validSetting.timezone, validSetting.lastRunDate, validSetting.updatedAt],
+          )
+          imported.settings = 1
+        }
+
+        for (const r of validRuns) {
+          const state = typeof r['state'] === 'string' && VALID_STATES.has(r['state']) ? r['state'] : 'delivered'
+          const startedAt = safeBigInt(r['started_at'], now)
+          const deliveredAt = r['delivered_at'] != null ? safeBigInt(r['delivered_at'], now) : null
+          const updatedAt = safeBigInt(r['updated_at'], now)
+          // Reconcile secondary `UNIQUE (dedupe_key)` on merge so different IDs with the same dedupe_key never crash `23505`.
+          let targetId = String(r['id'])
+          const clash = (await tx.query<{ id: string }>(
+            `SELECT id FROM periodic_report_runs WHERE dedupe_key = $1 LIMIT 1`,
+            [r['dedupe_key']],
+          )).rows[0]
+          if (clash && clash.id !== targetId) targetId = clash.id
+
+          await tx.query(
+            `INSERT INTO periodic_report_runs (
+               id, scope_key, report_kind, period_key, dedupe_key, worker_session_id,
+               state, headline, handoff_markdown, docs_updated, meta, nudge_sent, error,
+               started_at, delivered_at, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,NULL,$6,$7,$8,$9::jsonb,$10::jsonb,$11,$12,$13,$14,$15)
+             ON CONFLICT (id) DO UPDATE SET
+               state = EXCLUDED.state,
+               headline = EXCLUDED.headline,
+               handoff_markdown = EXCLUDED.handoff_markdown,
+               docs_updated = EXCLUDED.docs_updated,
+               meta = EXCLUDED.meta,
+               nudge_sent = EXCLUDED.nudge_sent,
+               error = EXCLUDED.error,
+               delivered_at = EXCLUDED.delivered_at,
+               updated_at = EXCLUDED.updated_at`,
+            [
+              targetId,
+              r['scope_key'],
+              r['report_kind'],
+              r['period_key'],
+              r['dedupe_key'],
+              state,
+              typeof r['headline'] === 'string' ? r['headline'] : null,
+              typeof r['handoff_markdown'] === 'string' ? r['handoff_markdown'] : null,
+              JSON.stringify(Array.isArray(r['docs_updated']) ? r['docs_updated'] : []),
+              JSON.stringify(r['meta'] && typeof r['meta'] === 'object' ? r['meta'] : {}),
+              Boolean(r['nudge_sent']),
+              typeof r['error'] === 'string' ? r['error'] : null,
+              startedAt,
+              deliveredAt,
+              updatedAt,
+            ],
+          )
+          imported.runs++
+        }
+
+        return { imported, skipped }
+      },
+      async fullResync() {
+        const [setCount, runCount] = await Promise.all([
+          db.query<{ c: string }>(`SELECT count(*)::text AS c FROM daily_digest_settings`),
+          db.query<{ c: string }>(`SELECT count(*)::text AS c FROM periodic_report_runs`),
+        ])
+        return {
+          ok: true as const,
+          resynced: {
+            settings: Number(setCount.rows[0]?.c ?? 0),
+            runs: Number(runCount.rows[0]?.c ?? 0),
+          },
+        }
+      },
     },
   }
 }

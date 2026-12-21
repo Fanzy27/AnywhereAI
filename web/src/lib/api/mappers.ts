@@ -9,7 +9,7 @@ import type {
 } from '../../data/types'
 import type {
   AgentDeliveryCapabilities, AgentModeDecl, AskMode, BackgroundTaskSummary, DeliveryMode,
-  HumanPresenceMode, ProjectCodeWritePolicy, SessionMeta, SlashCommandDecl, TaskIntent, WorkingMode,
+  EffectiveCodeWritePolicy, HumanPresenceMode, ProjectCodeWritePolicy, SessionMeta, SlashCommandDecl, TaskIntent, WorkingMode,
 } from './protocol'
 import { inboxItemKey, type InboxPending } from './inbox'
 import { candidateCardsOf, failedTaskCandidatesOf, isAcceptanceActiveForUser, isAcceptanceStaleNoReply, type ExtractionInboxData } from './extraction'
@@ -459,6 +459,7 @@ const PROJECT_STATUSES: readonly ProjectStatus[] = ['active', 'paused', 'archive
 const PROJECT_PERMS: readonly ProjectPermission[] = ['read', 'write', 'full']
 const PROJECT_AUTONOMY: readonly ProjectAutonomyMode[] = ['ask_all', 'auto_low_risk', 'auto_all']
 const PROJECT_CODE_WRITE_POLICIES: readonly ProjectCodeWritePolicy[] = ['vault_only', 'repo_markdown', 'project_code']
+const EFFECTIVE_CODE_WRITE_POLICIES: readonly EffectiveCodeWritePolicy[] = ['vault_only', 'repo_markdown', 'project_code', 'read_only']
 const PROJECT_PINS: readonly ProjectPin[] = ['auto', 'manual', 'detached']
 const PROJECT_TIERS = new Set(['none', 'read', 'act'])
 
@@ -499,6 +500,11 @@ export function mapProjectView(raw: unknown): ProjectView | null {
     cwpRaw && (PROJECT_CODE_WRITE_POLICIES as readonly string[]).includes(cwpRaw)
       ? (cwpRaw as ProjectCodeWritePolicy)
       : 'project_code'
+  const effCwpRaw = str(raw.effectiveCodeWritePolicy) ?? str(raw.effective_code_write_policy)
+  const effectiveCodeWritePolicy: EffectiveCodeWritePolicy | undefined =
+    effCwpRaw && (EFFECTIVE_CODE_WRITE_POLICIES as readonly string[]).includes(effCwpRaw)
+      ? (effCwpRaw as EffectiveCodeWritePolicy)
+      : undefined
   const botAgentId = str(raw.botAgentId) ?? null
   const stats = mapProjectStats(raw.stats)
   return {
@@ -522,6 +528,7 @@ export function mapProjectView(raw: unknown): ProjectView | null {
     routingHint: typeof raw.routingHint === 'string' ? raw.routingHint : '',
     autonomyMode,
     codeWritePolicy,
+    ...(effectiveCodeWritePolicy ? { effectiveCodeWritePolicy } : {}),
     statusSummary: typeof raw.statusSummary === 'string' ? raw.statusSummary : '',
     statusMeta: mapStatusMeta(raw.statusMeta),
     createdAt: num(raw.createdAt) ?? 0,

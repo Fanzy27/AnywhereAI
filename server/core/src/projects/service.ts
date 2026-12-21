@@ -19,7 +19,7 @@ import {
   type ProjectView,
   type SessionMeta,
 } from '@anywhereai/protocol'
-import { projectConfigDocPath, projectDirOf } from '@anywhereai/protocol'
+import { projectConfigDocPath, projectDirOf, resolveEffectiveCodeWritePolicy } from '@anywhereai/protocol'
 import { parseProjectConfigDoc, renderProjectConfigDoc, renderProjectTemplateDoc } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
@@ -193,7 +193,12 @@ export class ProjectsService {
     return res.rows.length
   }
 
+  private docsEnabled(): boolean {
+    return this.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')
+  }
+
   async backfillConfigDocs(): Promise<number> {
+    if (!this.docsEnabled()) return 0
     const rows = (
       await this.db.query<ProjectDbRow>(
         `SELECT p.*, d.name AS device_name
@@ -271,6 +276,7 @@ export class ProjectsService {
 
   async syncConfigDocFromProject(row: ProjectDbRow, previousConfigPath?: string): Promise<string> {
     const cfgPath = projectConfigDocPath(row.doc_path, row.slug)
+    if (!this.docsEnabled()) return cfgPath
     const slashIdx = cfgPath.lastIndexOf('/')
     if (slashIdx > 0) {
       await createFolder(this.db, cfgPath.slice(0, slashIdx), this.now)
@@ -334,6 +340,7 @@ export class ProjectsService {
   }
 
   async syncFromConfigDoc(path: string): Promise<{ synced: boolean; projectId?: string; fields?: string[] }> {
+    if (!this.docsEnabled()) return { synced: false }
     if (!path.endsWith('/config') || this.syncingConfigPaths.has(path)) return { synced: false }
     const doc = await getDoc(this.db, path)
     if (!doc) return { synced: false }
@@ -469,6 +476,9 @@ export class ProjectsService {
   }
 
   private toView(row: ProjectDbRow, stats?: ProjectStats): ProjectView {
+    const docsOn = this.docsEnabled()
+    const storedPolicy = normalizeCodeWritePolicy(row.code_write_policy) ?? 'project_code'
+    const effectiveCodeWritePolicy = resolveEffectiveCodeWritePolicy(storedPolicy, docsOn)
     return {
       id: row.id,
       name: row.name,
@@ -477,8 +487,8 @@ export class ProjectsService {
       status: row.status,
       deviceId: row.device_id,
       rootPath: row.root_path,
-      docPath: row.doc_path,
-      configDocPath: projectConfigDocPath(row.doc_path, row.slug),
+      docPath: docsOn ? row.doc_path : null,
+      configDocPath: docsOn ? projectConfigDocPath(row.doc_path, row.slug) : null,
       botAgentId: row.bot_agent_id,
       botDeviceId: row.bot_device_id,
       botSessionId: row.bot_session_id,
@@ -492,7 +502,8 @@ export class ProjectsService {
       defaultEffort: row.default_effort,
       routingHint: row.routing_hint,
       autonomyMode: row.autonomy_mode,
-      codeWritePolicy: normalizeCodeWritePolicy(row.code_write_policy) ?? 'project_code',
+      codeWritePolicy: storedPolicy,
+      effectiveCodeWritePolicy,
       statusSummary: row.status_summary,
       statusMeta: row.status_meta ?? {},
       createdAt: Number(row.created_at),
@@ -668,7 +679,9 @@ export class ProjectsService {
     }
 
     let initialDocPath: string | null = null
-    if (input.docPath !== undefined && input.docPath !== null) {
+    if (!this.docsEnabled()) {
+      initialDocPath = null
+    } else if (input.docPath !== undefined && input.docPath !== null) {
       const normalizedDoc = normalizeDocPathInput(input.docPath)
       if (input.docMode === 'existing') {
         const doc = (await this.db.query<{ path: string }>(`SELECT path FROM documents WHERE path=$1`, [normalizedDoc])).rows[0]
@@ -928,6 +941,13 @@ export class ProjectsService {
       })
     }
     const stats = (await this.statsForProjects([id])).get(id)
+    if (
+      (patchCodeWritePolicy !== undefined || patch.autonomyMode !== undefined || patch.defaultPermission !== undefined)
+      && row.bot_agent_id
+    ) {
+      this.hub.clearHydratedBotSessionsForBot(row.bot_agent_id)
+      if (row.bot_session_id) this.hub.clearSessionInjectionState(row.bot_session_id)
+    }
     if (patch.statusSummary !== undefined || patch.statusMeta !== undefined) {
       this.hub.fanout.publishGlobal({
         type: 'project_status_updated',
@@ -1220,96 +1240,98 @@ export class ProjectsService {
       await this.validateDefaultAgentOnDevice(cur.device_id, body.defaultAgentId)
     }
 
-    // 3-state doc binding resolution
-    let effectiveMode = body.docMode
-    let matchedExistingPath: string | undefined
-    if (effectiveMode === undefined) {
-      if (body.docPath === null) {
-        effectiveMode = 'none'
-      } else if (typeof body.docPath === 'string') {
-        const candidate = normalizeDocPathInput(body.docPath)
-        const hit = (await this.db.query<{ path: string }>(`SELECT path FROM documents WHERE path=$1`, [candidate])).rows[0]
-        effectiveMode = hit ? 'existing' : 'create_template'
-        if (hit) matchedExistingPath = hit.path
-      } else {
-        const candidates = [cur.doc_path, `projects/${cur.slug}/index`, `projects/${cur.slug}`].filter((x): x is string => Boolean(x))
-        for (const c of candidates) {
-          const hit = (await this.db.query<{ path: string }>(`SELECT path FROM documents WHERE path=$1`, [c])).rows[0]
-          if (hit) {
-            matchedExistingPath = hit.path
-            break
-          }
-        }
-        effectiveMode = matchedExistingPath ? 'existing' : 'create_template'
-      }
-    }
-
+    // 3-state doc binding resolution (short-circuited cleanly when anywhere.docs is disabled)
     let resolvedDocPath: string | null = null
-    if (effectiveMode === 'none') {
-      resolvedDocPath = null
-    } else if (effectiveMode === 'existing') {
-      const explicitCandidate = body.docPath ?? matchedExistingPath ?? cur.doc_path
-      if (explicitCandidate) {
-        const candidate = normalizeDocPathInput(explicitCandidate)
-        const hit = (await this.db.query<{ path: string }>(`SELECT path FROM documents WHERE path=$1`, [candidate])).rows[0]
-        if (!hit) {
-          throw new ProtocolError('E_DOC_NOT_FOUND', 'project document not found', { docPath: candidate })
+    let effectiveMode = this.docsEnabled() ? body.docMode : 'none'
+    if (this.docsEnabled()) {
+      let matchedExistingPath: string | undefined
+      if (effectiveMode === undefined) {
+        if (body.docPath === null) {
+          effectiveMode = 'none'
+        } else if (typeof body.docPath === 'string') {
+          const candidate = normalizeDocPathInput(body.docPath)
+          const hit = (await this.db.query<{ path: string }>(`SELECT path FROM documents WHERE path=$1`, [candidate])).rows[0]
+          effectiveMode = hit ? 'existing' : 'create_template'
+          if (hit) matchedExistingPath = hit.path
+        } else {
+          const candidates = [cur.doc_path, `projects/${cur.slug}/index`, `projects/${cur.slug}`].filter((x): x is string => Boolean(x))
+          for (const c of candidates) {
+            const hit = (await this.db.query<{ path: string }>(`SELECT path FROM documents WHERE path=$1`, [c])).rows[0]
+            if (hit) {
+              matchedExistingPath = hit.path
+              break
+            }
+          }
+          effectiveMode = matchedExistingPath ? 'existing' : 'create_template'
+        }
+      }
+
+      if (effectiveMode === 'none') {
+        resolvedDocPath = null
+      } else if (effectiveMode === 'existing') {
+        const explicitCandidate = body.docPath ?? matchedExistingPath ?? cur.doc_path
+        if (explicitCandidate) {
+          const candidate = normalizeDocPathInput(explicitCandidate)
+          const hit = (await this.db.query<{ path: string }>(`SELECT path FROM documents WHERE path=$1`, [candidate])).rows[0]
+          if (!hit) {
+            throw new ProtocolError('E_DOC_NOT_FOUND', 'project document not found', { docPath: candidate })
+          }
+          resolvedDocPath = candidate
+        } else {
+          const fallbacks = [`projects/${cur.slug}/index`, `projects/${cur.slug}`] as const
+          let found: string | undefined
+          for (const c of fallbacks) {
+            const hit = (await this.db.query<{ path: string }>(`SELECT path FROM documents WHERE path=$1`, [c])).rows[0]
+            if (hit) {
+              found = hit.path
+              break
+            }
+          }
+          if (!found) {
+            throw new ProtocolError('E_DOC_NOT_FOUND', 'project document not found', { docPath: fallbacks[0] })
+          }
+          resolvedDocPath = found
+        }
+      } else if (effectiveMode === 'create_template') {
+        const rawCandidate = body.docPath ?? cur.doc_path ?? `projects/${cur.slug}/index`
+        const candidate = normalizeDocPathInput(rawCandidate)
+        const existing = (await this.db.query<{ path: string }>(`SELECT path FROM documents WHERE path=$1`, [candidate])).rows[0]
+        if (!existing) {
+          const slashIdx = candidate.lastIndexOf('/')
+          if (slashIdx > 0) {
+            const folder = candidate.slice(0, slashIdx)
+            await createFolder(this.db, folder, this.now)
+          }
+          if (candidate.endsWith('/index')) {
+            const projDir = projectDirOf(candidate)
+            if (projDir) {
+              await createFolder(this.db, `${projDir}/tasks`, this.now)
+              await createFolder(this.db, `${projDir}/docs`, this.now)
+            }
+          }
+          const tplBody = renderProjectTemplateBody(cur.name, now)
+          const res = await commit(
+            {
+              session: SYSTEM_SESSION,
+              lang: 'zh',
+              source: 'human',
+              description: `Create project document for ${cur.name}`,
+              writes: [{ path: candidate, body: tplBody, base_revision: 0 }],
+              deletes: [],
+              docScope: [],
+            },
+            { db: this.db, log: this.log, emit: timelineSink(this.hub.store), tokenize: this.tokenize, now: this.now },
+          )
+          if (!res.ok) {
+            throw new ProtocolError('E_CONFLICT', 'failed to create template project document', {
+              reason: 'template_doc_failed',
+              docPath: candidate,
+              code: res.code,
+            })
+          }
         }
         resolvedDocPath = candidate
-      } else {
-        const fallbacks = [`projects/${cur.slug}/index`, `projects/${cur.slug}`] as const
-        let found: string | undefined
-        for (const c of fallbacks) {
-          const hit = (await this.db.query<{ path: string }>(`SELECT path FROM documents WHERE path=$1`, [c])).rows[0]
-          if (hit) {
-            found = hit.path
-            break
-          }
-        }
-        if (!found) {
-          throw new ProtocolError('E_DOC_NOT_FOUND', 'project document not found', { docPath: fallbacks[0] })
-        }
-        resolvedDocPath = found
       }
-    } else if (effectiveMode === 'create_template') {
-      const rawCandidate = body.docPath ?? cur.doc_path ?? `projects/${cur.slug}/index`
-      const candidate = normalizeDocPathInput(rawCandidate)
-      const existing = (await this.db.query<{ path: string }>(`SELECT path FROM documents WHERE path=$1`, [candidate])).rows[0]
-      if (!existing) {
-        const slashIdx = candidate.lastIndexOf('/')
-        if (slashIdx > 0) {
-          const folder = candidate.slice(0, slashIdx)
-          await createFolder(this.db, folder, this.now)
-        }
-        if (candidate.endsWith('/index')) {
-          const projDir = projectDirOf(candidate)
-          if (projDir) {
-            await createFolder(this.db, `${projDir}/tasks`, this.now)
-            await createFolder(this.db, `${projDir}/docs`, this.now)
-          }
-        }
-        const tplBody = renderProjectTemplateBody(cur.name, now)
-        const res = await commit(
-          {
-            session: SYSTEM_SESSION,
-            lang: 'zh',
-            source: 'human',
-            description: `Create project document for ${cur.name}`,
-            writes: [{ path: candidate, body: tplBody, base_revision: 0 }],
-            deletes: [],
-            docScope: [],
-          },
-          { db: this.db, log: this.log, emit: timelineSink(this.hub.store), tokenize: this.tokenize, now: this.now },
-        )
-        if (!res.ok) {
-          throw new ProtocolError('E_CONFLICT', 'failed to create template project document', {
-            reason: 'template_doc_failed',
-            docPath: candidate,
-            code: res.code,
-          })
-        }
-      }
-      resolvedDocPath = candidate
     }
 
     let botAgentId = cur.bot_agent_id
@@ -1317,14 +1339,16 @@ export class ProjectsService {
     let botSessionId = cur.bot_session_id
     let createdNewBot = false
     let committedPreOpen = false
+    const docsOn = this.docsEnabled()
     const effectiveAutonomyMode = body.autonomyMode ?? cur.autonomy_mode
     const effectiveCodeWritePolicy: ProjectCodeWritePolicy =
       normalizeCodeWritePolicy(body.codeWritePolicy ?? (body as Record<string, unknown>)['code_write_policy'])
       ?? normalizeCodeWritePolicy(cur.code_write_policy)
       ?? 'project_code'
+    const enforcedCodeWritePolicy = resolveEffectiveCodeWritePolicy(effectiveCodeWritePolicy, docsOn)
     const effectiveRoutingHint = body.routingHint ?? cur.routing_hint
     const effectiveDefaultAgentId = body.defaultAgentId !== undefined ? body.defaultAgentId : cur.default_agent_id
-    const effectiveDefaultPermission = body.defaultPermission ?? cur.default_permission
+    const effectiveDefaultPermission = enforcedCodeWritePolicy === 'read_only' ? 'read' : (body.defaultPermission ?? cur.default_permission)
     const effectiveDefaultModeId = body.defaultModeId !== undefined ? body.defaultModeId : cur.default_mode_id
     const effectiveDefaultModel = body.defaultModel !== undefined ? body.defaultModel : cur.default_model
     const effectiveDefaultEffort = body.defaultEffort !== undefined ? body.defaultEffort : cur.default_effort
@@ -1357,10 +1381,10 @@ export class ProjectsService {
                 deviceId: cur.device_id,
                 ...(cur.device_name ? { deviceName: cur.device_name } : {}),
                 rootPath: cur.root_path,
-                docPath: resolvedDocPath,
-                configDocPath: projectConfigDocPath(resolvedDocPath, cur.slug),
+                docPath: docsOn ? resolvedDocPath : null,
+                configDocPath: docsOn ? projectConfigDocPath(resolvedDocPath, cur.slug) : null,
                 autonomyMode: effectiveAutonomyMode,
-                ...(effectiveCodeWritePolicy ? { codeWritePolicy: effectiveCodeWritePolicy } : {}),
+                codeWritePolicy: enforcedCodeWritePolicy,
                 ...(effectiveRoutingHint ? { routingHint: effectiveRoutingHint } : {}),
                 defaultAgentId: effectiveDefaultAgentId,
                 defaultAgentName: effectiveDefaultAgentName,
@@ -1954,7 +1978,11 @@ export class ProjectsService {
       ])
     ).rows[0]
     const deviceTier: PermissionTier = tierRow?.tier ?? this.cfg.AA_CHIEF_DEFAULT_TIER
-    const effectiveTier = intersectTier(deviceTier, row.autonomy_mode)
+    const rawEffectiveTier = intersectTier(deviceTier, row.autonomy_mode)
+    const effectiveCodePolicy = resolveEffectiveCodeWritePolicy(row.code_write_policy, this.docsEnabled())
+    const effectiveTier: PermissionTier = effectiveCodePolicy === 'read_only' && rawEffectiveTier === 'act'
+      ? 'read'
+      : rawEffectiveTier
 
     const dev = await this.hub.auth.getDevice(row.device_id)
     const hello = dev?.node_hello as NodeHello | null
@@ -2083,24 +2111,27 @@ export class ProjectsService {
       })
     }
 
-    const pendingAccRows = (
-      await this.db.query<{
-        id: string
-        card_kind: string | null
-        turn_state: string | null
-        title: string | null
-        session_id: string | null
-        task_id: string | null
-        linked_todos: unknown
-      }>(
-        `SELECT id, card_kind, turn_state, title, session_id, task_id, linked_todos
-           FROM acceptances
-          WHERE project_id = $1 AND status = 'pending'
-          ORDER BY (turn_state IN ('waiting_agent', 'stale_no_reply')) DESC, updated_at DESC, id ASC
-          LIMIT 10`,
-        [id],
-      )
-    ).rows
+    const inboxActive = this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
+    const pendingAccRows = inboxActive
+      ? (
+          await this.db.query<{
+            id: string
+            card_kind: string | null
+            turn_state: string | null
+            title: string | null
+            session_id: string | null
+            task_id: string | null
+            linked_todos: unknown
+          }>(
+            `SELECT id, card_kind, turn_state, title, session_id, task_id, linked_todos
+               FROM acceptances
+              WHERE project_id = $1 AND status = 'pending'
+              ORDER BY (turn_state IN ('waiting_agent', 'stale_no_reply')) DESC, updated_at DESC, id ASC
+              LIMIT 10`,
+            [id],
+          )
+        ).rows
+      : []
     const pendingAcceptances: NonNullable<ProjectBoard['pendingAcceptances']> = pendingAccRows.map((r) => {
       const todoIds = Array.isArray(r.linked_todos)
         ? r.linked_todos
@@ -2123,8 +2154,8 @@ export class ProjectsService {
       }
     })
 
-    let docOverview: ProjectBoard['docOverview'] = { path: row.doc_path, exists: false }
-    if (row.doc_path) {
+    let docOverview: ProjectBoard['docOverview'] = { path: this.docsEnabled() ? row.doc_path : null, exists: false }
+    if (this.docsEnabled() && row.doc_path) {
       const doc = (
         await this.db.query<{ path: string; revision: number; body: string; agent_access: string }>(
           `SELECT path, revision, body, agent_access FROM documents WHERE path = $1`,

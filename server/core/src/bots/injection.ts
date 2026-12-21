@@ -124,15 +124,20 @@ function boundText(text: string, maxChars: number, marker: string): string {
   return cut + marker
 }
 
-export function formatScopedProjectBoard(board: Record<string, unknown>, maxChars: number): string {
+export function formatScopedProjectBoard(
+  board: Record<string, unknown>,
+  maxChars: number,
+  opts: { docsEnabled?: boolean } = {},
+): string {
   const p = (board['project'] ?? {}) as Record<string, unknown>
   const docOverview = (board['docOverview'] ?? null) as Record<string, unknown> | null
   const statusMeta = (p['statusMeta'] ?? {}) as Record<string, unknown>
   const lines: string[] = []
   const devName = typeof p['deviceName'] === 'string' && p['deviceName'] !== '' ? `${p['deviceName']} (${String(p['deviceId'] ?? '')})` : String(p['deviceId'] ?? '')
   lines.push(`[Project Board] ${String(p['name'] ?? '')} (id=${String(p['id'] ?? '')}, slug=${String(p['slug'] ?? '')}) · status=${String(p['status'] ?? 'active')} · device=${devName} [${board['deviceOnline'] === true ? 'online' : 'offline'}] · tier=${String(board['effectiveTier'] ?? 'read')} · autonomy=${String(p['autonomyMode'] ?? 'auto_low_risk')}`)
+  const docsOn = opts.docsEnabled !== false
   const docPath = typeof docOverview?.['path'] === 'string' ? docOverview['path'] : (typeof p['docPath'] === 'string' ? p['docPath'] : null)
-  lines.push(`root=${String(p['rootPath'] ?? '')} · doc=${docPath ?? '(unbound)'}`)
+  lines.push(docsOn ? `root=${String(p['rootPath'] ?? '')} · doc=${docPath ?? '(unbound)'}` : `root=${String(p['rootPath'] ?? '')}`)
   const defaultAgent = stripDevicePrefix(p['defaultAgentId']) || 'auto'
   const defaultModel = typeof p['defaultModel'] === 'string' && p['defaultModel'] ? p['defaultModel'] : 'default'
   const defaultEffort = typeof p['defaultEffort'] === 'string' && p['defaultEffort'] ? p['defaultEffort'] : 'default'
@@ -359,7 +364,9 @@ export class BotInjectionService {
       deviceName: row.device_name,
       rootPath: row.root_path,
       docPath: row.doc_path,
-      configDocPath: projectConfigDocPath(row.doc_path, row.slug),
+      configDocPath: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')
+        ? projectConfigDocPath(row.doc_path, row.slug)
+        : null,
       defaultAgentId: row.default_agent_id,
       defaultModel: row.default_model,
       defaultEffort: row.default_effort,
@@ -367,7 +374,10 @@ export class BotInjectionService {
       defaultModeId: row.default_mode_id,
       routingHint: row.routing_hint,
       autonomyMode: row.autonomy_mode,
-      codeWritePolicy: row.code_write_policy,
+      codeWritePolicy:
+        row.code_write_policy === 'vault_only' && !this.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')
+          ? 'read_only'
+          : row.code_write_policy,
     }
   }
 
@@ -379,6 +389,7 @@ export class BotInjectionService {
       subordinates: Array<{ id: string; name: string; kind: BotKind }>
       diskless: boolean
       projectMeta?: ProjectContractMeta | null
+      includeSlots?: boolean
     },
   ): string {
     return buildUnifiedRoleContract({
@@ -388,23 +399,54 @@ export class BotInjectionService {
       subordinates: opts.subordinates,
       diskless: opts.diskless,
       projectMeta: opts.projectMeta ?? null,
+      plugins: this.hub.plugins,
+      includeSlots: opts.includeSlots,
       compact: false,
     })
   }
 
   private buildConventionsBlock(bot: BotRegistryRecord, toolSurface: InjectionToolSurface, diskless: boolean): string {
     const stance = resolveEffectiveExecutionStance(bot)
+    const docsEnabled = this.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')
+    const dailyEnabled = this.hub.plugins.isActiveOrUnbootstrapped('anywhere.daily')
+    const inboxEnabled = this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
     const rules: string[] = [
       '[Anywhere 统一行为约定]',
       '- `[NO_REPLY]` 静默约定：若本轮唤醒仅属内部回声/确认/无实质进展且无需向用户回复，完成内部记录后仅输出 `[NO_REPLY]` 结束本轮，切勿刷屏。',
-      '- 发卡与待办铁律：有 `todo_add` 权限时，派发实质执行任务前先 `todo_add` 建待办再传 `todo_id` 调 `agent_send`；严禁直接将未完成待办改为 `- [x]` 或 `state=done`；仅在任务完工交付时调用 `review_request` 发验收卡（未完工禁提前发卡）；产出可交互 `.html` 原型/演示/报告时必须原样附在 `files`（或 Vault `docs`）直发收件箱供用户交互预览，严禁用静态截图代替可交互 HTML（HTML 须离线自包含，勿依赖外网 CDN 脚本）；已有未结卡必须传原 `card="acc_xxx"` 原地更新，严禁另开新卡；刚派单/处理中严禁向原卡发「收到/已派发/处理中」类纯进度回复（会误将原卡状态翻成「已回复」）。',
-      '- 会话复用铁律：派单前必先 `session_list(query=..., include_archived=true)` 检索历史；命中可续会话优先传 `session="ses_xxx"` 或省略 `session` 触发自动热复用；仅确认无合适会话时传 `session="new"`（同任务有空闲热会话须提供 `new_session_reason`），新开必继承历史探索摘要。',
-      `- 记忆归属与读写：专属长期记忆位于 \`${bot.memoryPath}\`（共享背景在 \`memory\`）；${diskless ? `请直接调用 \`anywhere-memory\` MCP 工具（\`memory_read\` / \`memory_write\` / \`doc_list\` / \`doc_read\` / \`doc_write\`，接口 \`${toolSurface.memoryMcpEndpoint ?? toolSurface.memoryEndpoint}\`）读写记忆与受控文档。` : `可通过本地 Vault 或服务端接口 \`${toolSurface.memoryEndpoint}\` 读写。`}`,
     ]
+    if (dailyEnabled && inboxEnabled) {
+      rules.push(
+        '- 发卡与待办铁律：有 `todo_add` 权限时，派发实质执行任务前先 `todo_add` 建待办再传 `todo_id` 调 `agent_send`；严禁直接将未完成待办改为 `- [x]` 或 `state=done`；仅在任务完工交付时调用 `review_request` 发验收卡（未完工禁提前发卡）；产出可交互 `.html` 原型/演示/报告时必须原样附在 `files`' + (docsEnabled ? '（或 Vault `docs`）' : '') + '直发收件箱供用户交互预览，严禁用静态截图代替可交互 HTML（HTML 须离线自包含，勿依赖外网 CDN 脚本）；已有未结卡必须传原 `card="acc_xxx"` 原地更新，严禁另开新卡；刚派单/处理中严禁向原卡发「收到/已派发/处理中」类纯进度回复（会误将原卡状态翻成「已回复」）。',
+      )
+    } else if (inboxEnabled) {
+      rules.push(
+        '- 发卡铁律：仅在任务完工交付时调用 `review_request` 发验收卡（未完工禁提前发卡）；已有未结卡必须传原 `card="acc_xxx"` 原地更新，严禁另开新卡；刚派单/处理中严禁向原卡发纯进度回复。',
+      )
+    } else if (dailyEnabled) {
+      rules.push(
+        '- 待办铁律：有 `todo_add` 权限时，派发实质执行任务前先 `todo_add` 建待办再传 `todo_id` 调 `agent_send`；严禁直接将未完成待办标记为完成。',
+      )
+    } else {
+      rules.push(
+        '- 交互与汇报约定：任务完成并核验后直接在对话中清晰汇报最终结果与产物路径；需人工决策或澄清时调用 `ask_user`。',
+      )
+    }
+    rules.push(
+      '- 会话复用铁律：派单前必先 `session_list(query=..., include_archived=true)` 检索历史；命中可续会话优先传 `session="ses_xxx"` 或省略 `session` 触发自动热复用；仅确认无合适会话时传 `session="new"`（同任务有空闲热会话须提供 `new_session_reason`），新开必继承历史探索摘要。',
+    )
+    if (docsEnabled) {
+      rules.push(
+        `- 记忆归属与读写：专属长期记忆位于 \`${bot.memoryPath}\`（共享背景在 \`memory\`）；${diskless ? `请直接调用 \`anywhere-memory\` MCP 工具（\`memory_read\` / \`memory_write\` / \`doc_list\` / \`doc_read\` / \`doc_write\`，接口 \`${toolSurface.memoryMcpEndpoint ?? toolSurface.memoryEndpoint}\`）读写记忆与受控文档。` : `可通过本地 Vault 或服务端接口 \`${toolSurface.memoryEndpoint}\` 读写。`}`,
+      )
+    } else {
+      rules.push(
+        `- 记忆归属与读写：请通过 \`anywhere-memory\` MCP 工具（\`memory_read\` / \`memory_write\`，接口 \`${toolSurface.memoryMcpEndpoint ?? toolSurface.memoryEndpoint}\`）或服务端记忆接口 \`${toolSurface.memoryEndpoint}\` 读写内核持久化 KV 记忆。`,
+      )
+    }
     if (stance === 'delegate_only') {
       rules.push('- 管家不下场铁律：任何项目代码读码、调研、改码与命令执行必须派给执行会话，绝不自己用引擎原生工具或子代理直接代做。')
     }
-    if (bot.kind !== 'chief') {
+    if (bot.kind !== 'chief' && docsEnabled) {
       rules.push('- 组织关系约束：`bots/org.md` 仅总管 Anywhere 与人类用户可写，下级 Bot 严禁修改组织架构。')
     }
     return rules.join('\n')
@@ -495,6 +537,9 @@ export class BotInjectionService {
     const omittedAdaptiveTools = effectiveTools.omittedAdaptiveTools
     const nativeCapabilities = extractNativeCapabilities(effectiveTools.nativeCapabilities)
 
+    const docsEnabled = this.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')
+    const inboxEnabled = this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
+
     const parity = evaluateCapabilityParity({
       botKind: bot.kind,
       executionMode,
@@ -503,7 +548,8 @@ export class BotInjectionService {
       ...(executorKind === 'acp' ? { dialectId: resolveAcpDialectId(agentDecl, bot.hostAgentId ?? bot.id) } : {}),
       allowedTools,
       vaultWriteScope: bot.permissionProfile.vaultWriteScope,
-      inboxEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
+      inboxEnabled,
+      docsEnabled,
       now: this.now(),
     })
 
@@ -520,7 +566,7 @@ export class BotInjectionService {
       })
     }
 
-    const expectedMemoryTools = [...expectedMemoryToolsForKind(bot.kind)]
+    const expectedMemoryTools = [...expectedMemoryToolsForKind(bot.kind, { docsEnabled })]
     const kernelTools = allowedTools.filter((t) => !this.hub.plugins?.isPluginOwnedOfficialTool(t))
     const botScopes = injectionScopesForBotKind(bot.kind)
     const botTemplateId = bot.templateId
@@ -554,7 +600,7 @@ export class BotInjectionService {
       expectedMemoryTools,
       externalMcpServers,
       docWriteScope: bot.permissionProfile.vaultWriteScope,
-      serverDocApiAvailable: true,
+      serverDocApiAvailable: docsEnabled,
       nativeCapabilities,
       ...(omittedAdaptiveTools.length > 0 ? { omittedAdaptiveTools } : {}),
     }
@@ -570,15 +616,18 @@ export class BotInjectionService {
       .filter((b) => b.reportsTo === bot.id && b.kind !== 'monitor' && b.kind !== 'reporter')
       .map((b) => ({ id: b.id, name: b.name, kind: b.kind }))
 
-    const diskless = !declared.localVaultMirror
+    const diskless = !declared.localVaultMirror || !docsEnabled
     const projectMeta = bot.kind === 'project' ? await this.loadProjectContractMeta(bot.projectId) : null
     const rawRoleContract = this.buildRoleContract(bot, toolSurface, {
       supervisorName: supervisor?.name ?? (bot.reportsTo === CHIEF_BOT_ID ? CHIEF_BOT_NAME : bot.reportsTo),
       subordinates,
       diskless,
       projectMeta,
+      includeSlots: Boolean(this.hub.plugins?.isBootstrapped),
     })
-    // Compile through Core's single slotted Prompt Compiler when plugins have prompt contributions for this bot.
+    // Always compile through Core's single slotted Prompt Compiler when plugins are bootstrapped so
+    // slots (`{{work_tracking_rule}}`, `{{delivery_rule}}`, `{{memory_rule}}`) always resolve cleanly
+    // (to active plugins OR domain-neutral defaults with zero leaked placeholders).
     const compiled = this.hub.plugins?.isBootstrapped
       ? compilePrompt({
           lang: 'zh',
@@ -591,9 +640,7 @@ export class BotInjectionService {
           plugins: this.hub.plugins,
         })
       : null
-    const contractText = compiled && Object.keys(compiled.perPluginTokens).length > 0
-      ? compiled.text
-      : rawRoleContract
+    const contractText = compiled ? compiled.text : rawRoleContract
     const contractHash = sha256(contractText)
     const reset = rawReq.clientState?.reset === true
     const prevHashes = reset ? {} : (rawReq.clientState?.sectionHashes ?? {})
@@ -638,6 +685,7 @@ export class BotInjectionService {
         projectName: projectMeta?.name ?? null,
         nativeToolDriftCount: rawReq.clientState?.nativeToolDriftCount,
         recentNativeTools: rawReq.clientState?.recentNativeTools,
+        plugins: this.hub.plugins,
       })
       if (anchor) {
         pushSection('steward_anchor', 'anywhere-steward-anchor', anchor, {
@@ -655,34 +703,46 @@ export class BotInjectionService {
           isOnline: (id) => this.hub.isOnline(id),
           offlineSince: (id) => this.hub.offlineSinceOf(id),
         }),
-        (async () => {
-          const botTeamSummary = await this.hub.botOrg?.buildChiefTeamOverview().catch(() => undefined)
-          return buildVaultOverview(this.db, {
-            maxChars: this.cfg.AA_CHIEF_VAULT_CHARS,
-            vaultPath: this.cfg.AA_VAULT,
-            compact: true,
-            includeCuratedMemory: false,
-            ...(botTeamSummary ? { botTeamSummary } : {}),
-          })
-        })(),
-        buildBotMemoryContext(this.db, { botId: CHIEF_BOT_ID, includeActiveProjects: false }),
+        docsEnabled
+          ? (async () => {
+              const botTeamSummary = await this.hub.botOrg?.buildChiefTeamOverview().catch(() => undefined)
+              return buildVaultOverview(this.db, {
+                maxChars: this.cfg.AA_CHIEF_VAULT_CHARS,
+                vaultPath: this.cfg.AA_VAULT,
+                compact: true,
+                includeCuratedMemory: false,
+                ...(botTeamSummary ? { botTeamSummary } : {}),
+              })
+            })()
+          : Promise.resolve(null),
+        docsEnabled
+          ? buildBotMemoryContext(this.db, { botId: CHIEF_BOT_ID, includeActiveProjects: false })
+          : this.hub.botKvMemory.buildFallbackMemoryContext({ botId: CHIEF_BOT_ID, includeShared: true }),
       ])
       pushSection('board', 'anywhere-digest', board.text)
-      pushSection('vault_overview', 'anywhere-vault', vaultOverview.text)
+      if (vaultOverview?.text) pushSection('vault_overview', 'anywhere-vault', vaultOverview.text)
       if (mem.text) pushSection('memory', 'anywhere-memory', mem.text)
     } else if (bot.kind === 'project') {
       const [projBoard, mem] = await Promise.all([
         bot.projectId && this.hub.projects
           ? this.hub.projects.getBoard(bot.projectId, effectivePrincipal).catch(() => undefined)
           : Promise.resolve(undefined),
-        buildBotMemoryContext(this.db, { botId: bot.id, includeActiveProjects: true }),
+        docsEnabled
+          ? buildBotMemoryContext(this.db, { botId: bot.id, includeActiveProjects: true })
+          : this.hub.botKvMemory.buildFallbackMemoryContext({ botId: bot.id, projectId: bot.projectId, includeShared: true }),
       ])
       if (projBoard) {
-        pushSection('project_board', 'anywhere-digest', formatScopedProjectBoard(projBoard as unknown as Record<string, unknown>, this.cfg.AA_CHIEF_BOARD_CHARS))
+        pushSection(
+          'project_board',
+          'anywhere-digest',
+          formatScopedProjectBoard(projBoard as unknown as Record<string, unknown>, this.cfg.AA_CHIEF_BOARD_CHARS, { docsEnabled }),
+        )
       }
       if (mem.text) pushSection('memory', 'anywhere-memory', mem.text)
     } else if (bot.kind === 'custom' || bot.kind === 'external') {
-      const mem = await buildBotMemoryContext(this.db, { botId: bot.id, includeActiveProjects: true })
+      const mem = docsEnabled
+        ? await buildBotMemoryContext(this.db, { botId: bot.id, includeActiveProjects: true })
+        : await this.hub.botKvMemory.buildFallbackMemoryContext({ botId: bot.id, projectId: bot.projectId, includeShared: true })
       if (mem.text) pushSection('memory', 'anywhere-memory', mem.text)
     }
 
@@ -764,9 +824,9 @@ export class BotInjectionService {
       conventions: {
         noReplyToken: '[NO_REPLY]',
         silentAbsorb: isInteractive,
-        cardRulesRequired: isInteractive,
+        cardRulesRequired: isInteractive && inboxEnabled,
         memoryPath: bot.memoryPath,
-        orgDocReadOnly: bot.kind !== 'chief',
+        orgDocReadOnly: bot.kind !== 'chief' && docsEnabled,
       },
     }
   }

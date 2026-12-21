@@ -17,13 +17,17 @@ import { CHIEF_BOT_ID } from '@anywhereai/protocol'
 import { isGuidePath } from '@anywhereai/docs'
 import {
   BOT_MEMORY_ALL_TOOLS,
+  BOT_MEMORY_KV_ALL_TOOLS,
+  BOT_MEMORY_KV_READ_TOOLS,
   BOT_MEMORY_READ_TOOLS,
+  ProtocolError,
   type BotKind,
   type BotRegistryRecord,
 } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { Hub } from '../hub/hub.ts'
+import { SHARED_KV_MEMORY_BOT_ID, type BotKvPrivacy } from '../kernel/bot-kv-memory.ts'
 import { commit, type DocDeps } from '../docs/commit.ts'
 import { markGuideRead } from '../docs/guides.ts'
 import { buildBotMemoryContext } from '../docs/memory.ts'
@@ -60,9 +64,45 @@ const toToolResult = (payload: Record<string, unknown>, isError = false) => ({
   isError,
 })
 
-/** Exact expected memory/doc MCP tool names for a given Bot kind. */
-export function expectedMemoryToolsForKind(kind: BotKind): readonly string[] {
+/** Exact expected memory/doc MCP tool names for a given Bot kind (adapts cleanly when `anywhere.docs` is disabled). */
+export function expectedMemoryToolsForKind(kind: BotKind, opts: { docsEnabled?: boolean } = {}): readonly string[] {
+  if (opts.docsEnabled === false) {
+    return kind === 'monitor' ? BOT_MEMORY_KV_READ_TOOLS : BOT_MEMORY_KV_ALL_TOOLS
+  }
   return kind === 'monitor' ? BOT_MEMORY_READ_TOOLS : BOT_MEMORY_ALL_TOOLS
+}
+
+const KV_TOOL_DEFINITIONS: Record<string, { name: string; description: string; inputSchema: Record<string, unknown> }> = {
+  memory_read: {
+    name: 'memory_read',
+    description: 'Read this Bot\'s durable KV long-term memory entries (scoped by bot_id, project_id, and privacy) plus shared non-sensitive memory.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: { type: 'string', maxLength: 160 },
+        prefix: { type: 'string', maxLength: 160 },
+        q: { type: 'string', maxLength: 200 },
+      },
+      additionalProperties: false,
+    },
+  },
+  memory_write: {
+    name: 'memory_write',
+    description: 'Write, append, or delete an entry in this Bot\'s durable KV long-term memory (scoped by bot_id and project_id). Only Chief may pass target="shared".',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: { type: 'string', maxLength: 160, description: 'Memory entry key (defaults to "default")' },
+        mode: { type: 'string', enum: ['replace', 'append', 'delete'], description: 'replace (default when body given), append (appends entry), or delete' },
+        body: { type: 'string', description: 'Full text value when mode="replace"' },
+        entry: { type: 'string', description: 'Bullet/paragraph to append when mode="append"' },
+        target: { type: 'string', enum: ['self', 'shared'], description: 'self (default) or shared (Chief only)' },
+        privacy: { type: 'string', enum: ['normal', 'private'], description: 'Entry privacy boundary (default "normal")' },
+        description: { type: 'string', description: 'Optional audit note' },
+      },
+      additionalProperties: false,
+    },
+  },
 }
 
 const TOOL_DEFINITIONS: Record<string, { name: string; description: string; inputSchema: Record<string, unknown> }> = {
@@ -147,12 +187,20 @@ const TOOL_DEFINITIONS: Record<string, { name: string; description: string; inpu
   },
 }
 
+const MemoryReadArgs = z.object({
+  key: z.string().min(1).max(160).optional(),
+  prefix: z.string().min(1).max(160).optional(),
+  q: z.string().min(1).max(200).optional(),
+}).strict()
+
 const MemoryWriteArgs = z.object({
-  mode: z.enum(['replace', 'append']).optional(),
+  key: z.string().min(1).max(160).optional(),
+  mode: z.enum(['replace', 'append', 'delete']).optional(),
   body: z.string().max(MAX_BODY_CHARS).optional(),
   entry: z.string().min(1).max(32_000).optional(),
   base_revision: z.number().int().min(0).optional(),
   target: z.enum(['self', 'shared']).default('self'),
+  privacy: z.enum(['normal', 'private']).optional(),
   lang: Lang.default('zh'),
   description: z.string().max(500).optional(),
 }).strict()
@@ -214,8 +262,23 @@ export class BotMemoryMcpServer {
     return bot.primarySessionId ?? `bot:${bot.id}`
   }
 
+  private docsEnabled(): boolean {
+    return this.d.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')
+  }
+
   private async callTool(bot: BotRegistryRecord, name: string, rawArgs: Record<string, unknown>) {
-    const allowed = new Set(expectedMemoryToolsForKind(bot.kind))
+    const docsOn = this.docsEnabled()
+    if (!docsOn && (name === 'doc_list' || name === 'doc_read' || name === 'doc_write')) {
+      return toToolResult({
+        ok: false,
+        code: 'E_PLUGIN_DISABLED',
+        message: 'Plugin "anywhere.docs" is disabled or uninstalled',
+        feature_disabled: true,
+        pluginId: 'anywhere.docs',
+        retryable: false,
+      }, true)
+    }
+    const allowed = new Set(expectedMemoryToolsForKind(bot.kind, { docsEnabled: docsOn }))
     if (!allowed.has(name)) {
       return toToolResult({
         ok: false,
@@ -227,6 +290,87 @@ export class BotMemoryMcpServer {
 
     switch (name) {
       case 'memory_read': {
+        if (!docsOn) {
+          const parsedRead = MemoryReadArgs.safeParse(rawArgs ?? {})
+          if (!parsedRead.success) {
+            return toToolResult({
+              ok: false,
+              code: 'E_VALIDATION',
+              message: 'invalid memory_read arguments',
+              issues: parsedRead.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`),
+              retryable: false,
+            }, true)
+          }
+          const rq = parsedRead.data
+          const projectScope = bot.kind === 'project' ? (bot.projectId ?? null) : undefined
+          if (rq.key) {
+            const entry = await this.d.hub.botKvMemory.get(bot.id, rq.key, {
+              ...(projectScope !== undefined ? { projectId: projectScope } : {}),
+              includePrivate: true,
+              includeSensitive: false,
+            })
+            return toToolResult({
+              ok: true,
+              backend: 'bot_kv_memory',
+              botId: bot.id,
+              ...(bot.projectId ? { projectId: bot.projectId } : {}),
+              entry,
+            })
+          }
+          if (rq.q) {
+            const hits = await this.d.hub.botKvMemory.search(bot.id, rq.q, {
+              ...(projectScope !== undefined ? { projectId: projectScope } : {}),
+              includePrivate: true,
+              includeSensitive: false,
+              limit: 25,
+            })
+            return toToolResult({
+              ok: true,
+              backend: 'bot_kv_memory',
+              botId: bot.id,
+              ...(bot.projectId ? { projectId: bot.projectId } : {}),
+              entries: hits,
+            })
+          }
+          if (rq.prefix) {
+            const prefixEntries = await this.d.hub.botKvMemory.list(bot.id, {
+              prefix: rq.prefix,
+              ...(projectScope !== undefined ? { projectId: projectScope } : {}),
+              includePrivate: true,
+              includeSensitive: false,
+              limit: 100,
+            })
+            return toToolResult({
+              ok: true,
+              backend: 'bot_kv_memory',
+              botId: bot.id,
+              ...(bot.projectId ? { projectId: bot.projectId } : {}),
+              entries: prefixEntries,
+              ownEntries: prefixEntries,
+            })
+          }
+          const kvCtx = await this.d.hub.botKvMemory.buildFallbackMemoryContext({
+            botId: bot.id,
+            ...(projectScope !== undefined ? { projectId: projectScope } : {}),
+            includeShared: true,
+            includePrivate: true,
+          })
+          const primaryOwn = kvCtx.ownEntries.find((e) => e.key === 'default') ?? kvCtx.ownEntries[0] ?? null
+          const primaryShared = kvCtx.sharedEntries.find((e) => e.key === 'default') ?? kvCtx.sharedEntries[0] ?? null
+          return toToolResult({
+            ok: true,
+            backend: 'bot_kv_memory',
+            botId: bot.id,
+            ...(bot.projectId ? { projectId: bot.projectId } : {}),
+            memoryScope: bot.memoryScope,
+            hash: kvCtx.hash,
+            combinedText: kvCtx.text,
+            ownEntries: kvCtx.ownEntries,
+            sharedEntries: kvCtx.sharedEntries,
+            ownMemory: primaryOwn ? { key: primaryOwn.key, revision: primaryOwn.revision, body: primaryOwn.content, updatedAt: primaryOwn.updatedAt } : null,
+            sharedMemory: primaryShared ? { key: primaryShared.key, revision: primaryShared.revision, body: primaryShared.content, updatedAt: primaryShared.updatedAt } : null,
+          })
+        }
         const [ctx, ownDoc, sharedDoc] = await Promise.all([
           buildBotMemoryContext(this.d.db, { botId: bot.id, includeActiveProjects: bot.id !== CHIEF_BOT_ID }),
           this.getVisibleDoc(bot.memoryPath),
@@ -234,6 +378,7 @@ export class BotMemoryMcpServer {
         ])
         return toToolResult({
           ok: true,
+          backend: 'docs_vault',
           botId: bot.id,
           memoryPath: bot.memoryPath,
           memoryScope: bot.memoryScope,
@@ -257,6 +402,83 @@ export class BotMemoryMcpServer {
         }
         const a = parsed.data
         const mode = a.mode ?? (a.entry !== undefined && a.body === undefined ? 'append' : 'replace')
+        if (!docsOn) {
+          if (bot.primarySessionId) {
+            const sRow = (await this.d.db.query<{ privacy: string }>(
+              'SELECT privacy FROM sessions WHERE id = $1 LIMIT 1',
+              [bot.primarySessionId],
+            )).rows[0]
+            if (sRow?.privacy === 'sensitive') {
+              return toToolResult({
+                ok: false,
+                code: 'E_FORBIDDEN',
+                message: 'persistent bot_kv_memory writes are blocked in sensitive sessions',
+                retryable: false,
+              }, true)
+            }
+          }
+          if (a.target === 'shared' && bot.id !== CHIEF_BOT_ID) {
+            return toToolResult({
+              ok: false,
+              code: 'E_FORBIDDEN',
+              message: 'only Chief may write to shared memory',
+              retryable: false,
+            }, true)
+          }
+          const targetBotId = a.target === 'shared' ? SHARED_KV_MEMORY_BOT_ID : bot.id
+          if (targetBotId === SHARED_KV_MEMORY_BOT_ID && (bot.id !== CHIEF_BOT_ID || a.target !== 'shared')) {
+            return toToolResult({
+              ok: false,
+              code: 'E_FORBIDDEN',
+              message: 'shared bot_kv_memory namespace is restricted to Chief',
+              retryable: false,
+            }, true)
+          }
+          const targetProjectId = a.target === 'shared' ? null : (bot.projectId ?? null)
+          const key = (a.key ?? 'default').trim() || 'default'
+          if (mode === 'delete') {
+            const deleted = await this.d.hub.botKvMemory.delete(targetBotId, key, {
+              ...(targetProjectId !== null ? { projectId: targetProjectId } : { projectId: null }),
+              includePrivate: true,
+              includeSensitive: false,
+            })
+            return toToolResult({ ok: true, backend: 'bot_kv_memory', botId: targetBotId, key, deleted })
+          }
+          let nextContent: string
+          if (mode === 'append') {
+            const entryText = (a.entry ?? a.body ?? '').trim()
+            if (!entryText) {
+              return toToolResult({ ok: false, code: 'E_VALIDATION', message: 'entry (or body) is required for memory_write append mode', retryable: false }, true)
+            }
+            const existing = await this.d.hub.botKvMemory.get(targetBotId, key, {
+              ...(targetProjectId !== null ? { projectId: targetProjectId } : {}),
+              includePrivate: true,
+              includeSensitive: false,
+            })
+            const bullet = entryText.startsWith('-') || entryText.startsWith('#') ? entryText : `- ${entryText}`
+            nextContent = existing ? `${existing.content.replace(/\s+$/, '')}\n${bullet}` : bullet
+          } else {
+            if (typeof a.body !== 'string') {
+              return toToolResult({ ok: false, code: 'E_VALIDATION', message: 'body is required for memory_write replace mode', retryable: false }, true)
+            }
+            nextContent = a.body
+          }
+          const privacy: BotKvPrivacy = a.target === 'shared' ? 'normal' : (a.privacy ?? 'normal')
+          const saved = await this.d.hub.botKvMemory.set(targetBotId, key, nextContent, {
+            projectId: targetProjectId,
+            privacy,
+            updatedBy: bot.id,
+            metadata: a.description ? { description: a.description } : {},
+          })
+          return toToolResult({
+            ok: true,
+            backend: 'bot_kv_memory',
+            entry: saved,
+          })
+        }
+        if (mode === 'delete') {
+          return toToolResult({ ok: false, code: 'E_VALIDATION', message: 'mode="delete" is only supported in bot_kv_memory fallback mode', retryable: false }, true)
+        }
         const targetPath = a.target === 'shared' ? 'memory' : bot.memoryPath
         const writer = await this.d.registry.resolveDocWriter(bot.id)
         if (!writer) {
@@ -407,14 +629,17 @@ export class BotMemoryMcpServer {
         case 'initialize': {
           const want = (params as { protocolVersion?: string } | undefined)?.protocolVersion
           const v = (MCP_VERSIONS as readonly string[]).includes(want ?? '') ? (want as string) : MCP_VERSIONS[0]
+          const docsOn = this.docsEnabled()
           return {
             jsonrpc: '2.0',
             id: id ?? null,
             result: {
               protocolVersion: v,
               capabilities: { tools: { listChanged: false } },
-              serverInfo: { name: 'anywhere-memory', version: '0.1.0' },
-              instructions: `AnywhereAI per-Bot Memory & Vault MCP server for bot "${bot.id}" (${bot.kind}). Own memory path: "${bot.memoryPath}". Read/write long-term memory via memory_read/memory_write; read/search/write authorized Vault docs via doc_list/doc_read/doc_write. Sealed and agent_access="none" docs are inaccessible; bots/org is Chief-only.`,
+              serverInfo: { name: 'anywhere-memory', version: '0.2.0' },
+              instructions: docsOn
+                ? `AnywhereAI per-Bot Memory & Vault MCP server for bot "${bot.id}" (${bot.kind}). Own memory path: "${bot.memoryPath}". Read/write long-term memory via memory_read/memory_write; read/search/write authorized Vault docs via doc_list/doc_read/doc_write. Sealed and agent_access="none" docs are inaccessible; bots/org is Chief-only.`
+                : `AnywhereAI per-Bot Kernel KV Memory MCP server for bot "${bot.id}" (${bot.kind}). Read/write durable key-value memory via memory_read/memory_write (scoped by bot_id, project_id, and privacy boundary).`,
             },
           }
         }
@@ -426,7 +651,9 @@ export class BotMemoryMcpServer {
           return isNotification ? undefined : { jsonrpc: '2.0', id, result: { resourceTemplates: [] } }
         case 'tools/list': {
           if (isNotification) return undefined
-          const tools = expectedMemoryToolsForKind(bot.kind).map((name) => TOOL_DEFINITIONS[name]!)
+          const docsOn = this.docsEnabled()
+          const defs = docsOn ? TOOL_DEFINITIONS : KV_TOOL_DEFINITIONS
+          const tools = expectedMemoryToolsForKind(bot.kind, { docsEnabled: docsOn }).map((name) => defs[name]!)
           return { jsonrpc: '2.0', id, result: { tools } }
         }
         case 'tools/call': {
@@ -434,8 +661,21 @@ export class BotMemoryMcpServer {
           if (!q.success) {
             return isNotification ? undefined : err(id, -32602, 'Invalid params', { issues: q.error.issues.map((i) => i.message) })
           }
-          const out = await this.callTool(bot, q.data.name, q.data.arguments ?? {})
-          return isNotification ? undefined : { jsonrpc: '2.0', id, result: out }
+          try {
+            const out = await this.callTool(bot, q.data.name, q.data.arguments ?? {})
+            return isNotification ? undefined : { jsonrpc: '2.0', id, result: out }
+          } catch (e) {
+            if (e instanceof ProtocolError) {
+              return isNotification
+                ? undefined
+                : {
+                    jsonrpc: '2.0',
+                    id,
+                    result: toToolResult({ ok: false, code: e.code, message: e.message, retryable: false }, true),
+                  }
+            }
+            throw e
+          }
         }
         default:
           if (isNotification || method.startsWith('notifications/')) return undefined

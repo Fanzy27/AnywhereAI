@@ -2,7 +2,7 @@
   "id": "community.orca-git",
   "slug": "orcagit",
   "version": "1.0.0",
-  "pluginApiVersion": "0.3-rc",
+  "pluginApiVersion": "1.0",
   "displayName": {
     "zh": "Orca Git & Worktree 工作流",
     "en": "Orca Git & Worktree DevOps"
@@ -113,6 +113,12 @@
         "versionRange": "^1.0.0"
       }
     ]
+  },
+  "migration": {
+    "schemaVersion": 1,
+    "exportMethod": "migration.export",
+    "importMethod": "migration.import",
+    "fullResyncMethod": "migration.fullResync"
   },
   "contributes": {
     "ui": {

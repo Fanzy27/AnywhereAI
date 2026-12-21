@@ -103,10 +103,14 @@ export class BotOrgService {
     }
   }
 
+  private docsEnabled(): boolean {
+    return this.d.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')
+  }
+
   async start(): Promise<void> {
     if (this.offCommit) return
     this.offCommit = onDocCommitted(this.d.db, (paths) => {
-      if (this.stopped) return
+      if (this.stopped || !this.docsEnabled()) return
       if (paths.some((p) => p === BOT_ORG_PATH || p.startsWith(`${BOTS_DIR}/`))) {
         this.cachedSnapshot = undefined
         if (paths.includes(BOT_ORG_PATH) && this.d.hub.botRegistry) {
@@ -114,7 +118,7 @@ export class BotOrgService {
         }
       }
     })
-    if (this.autoCreate) {
+    if (this.autoCreate && this.docsEnabled()) {
       try {
         await this.reconcileFromRuntime({ createIfMissing: true })
       } catch (err) {
@@ -309,7 +313,7 @@ export class BotOrgService {
 
   /** Ensure one bot has its nameplate (unless Chief), long-term memory file, and entry in `bots/org`. */
   async ensureBot(input: EnsureBotInput): Promise<void> {
-    if (this.stopped) return
+    if (this.stopped || !this.docsEnabled()) return
     const id = input.id.trim()
     if (!id) return
     await this.queue.run('org', async () => {
@@ -411,7 +415,7 @@ export class BotOrgService {
 
   /** Remove a deleted bot from `bots/org` and reparent any orphaned subordinates back to `chief`. */
   async removeBot(botId: string): Promise<void> {
-    if (this.stopped) return
+    if (this.stopped || !this.docsEnabled()) return
     const id = botId.trim()
     if (!id || id === CHIEF_BOT_ID) return
     await this.queue.run('org', async () => {
@@ -456,7 +460,7 @@ export class BotOrgService {
 
   /** Reconcile `bots/org`, nameplates, and per-bot memories with all currently live `server-bot` declarations. */
   async reconcileFromRuntime(opts: { createIfMissing?: boolean } = {}): Promise<void> {
-    if (this.stopped) return
+    if (this.stopped || !this.docsEnabled()) return
     await this.queue.run('org', async () => {
       this.cachedSnapshot = undefined
       const existingOrg = await this.readDoc(BOT_ORG_PATH)
@@ -544,11 +548,14 @@ export class BotOrgService {
   async getOrgSnapshot(): Promise<BotOrgSnapshot> {
     if (this.cachedSnapshot) return this.cachedSnapshot
 
+    const docsOn = this.docsEnabled()
     const [orgDoc, profileDocs, liveBots] = await Promise.all([
-      this.readDoc(BOT_ORG_PATH),
-      this.d.db.query<{ path: string; body: string }>(
-        `SELECT path, body FROM documents WHERE path LIKE 'bots/%/profile' AND agent_access <> 'none'`,
-      ),
+      docsOn ? this.readDoc(BOT_ORG_PATH) : Promise.resolve(undefined),
+      docsOn
+        ? this.d.db.query<{ path: string; body: string }>(
+            `SELECT path, body FROM documents WHERE path LIKE 'bots/%/profile' AND agent_access <> 'none'`,
+          )
+        : Promise.resolve({ rows: [] as Array<{ path: string; body: string }> }),
       this.collectLiveBots().catch(() => []),
     ])
 
@@ -684,6 +691,7 @@ export class BotOrgService {
    * them as conversational or dispatchable team members.
    */
   async buildChiefTeamOverview(maxChars = 750): Promise<string | undefined> {
+    if (!this.docsEnabled()) return undefined
     const snap = await this.getOrgSnapshot()
     const interactiveMembers = snap.members.filter((m) => m.kind !== 'monitor' && m.kind !== 'reporter')
     if (interactiveMembers.length === 0) return undefined

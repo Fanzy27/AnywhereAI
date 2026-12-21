@@ -12,7 +12,7 @@
  * - Legacy `node_hello` mirroring NEVER resurrects deleted bots and NEVER overwrites server-authoritative
  *   `reports_to`, `execution_mode`, or `permission_profile`.
  */
-import { CHIEF_BOT_ID, CHIEF_BOT_NAME, CHIEF_MEMORY_PATH, botDirSegment, botMemoryPath, botProfilePath, projectConfigDocPath, projectDirOf, type BotOrgKind } from '@anywhereai/protocol'
+import { CHIEF_BOT_ID, CHIEF_BOT_NAME, CHIEF_MEMORY_PATH, botDirSegment, botMemoryPath, botProfilePath, projectConfigDocPath, projectDirOf, resolveEffectiveCodeWritePolicy, type BotOrgKind } from '@anywhereai/protocol'
 import {
   BATCH3_ENABLED_CLI_EXECUTORS,
   CHIEF_TOOL_NAMES,
@@ -675,6 +675,9 @@ export class BotRegistryService {
 
   /** Build exact `DocWriter` for Core's single `commit()` pipeline (Batch 1 Gate 2b compliant). */
   async resolveDocWriter(botId: string): Promise<DocWriter | undefined> {
+    if (this.hub.plugins && !this.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) {
+      return undefined
+    }
     const bot = await this.getBot(botId)
     if (!bot || bot.status === 'deleted') return undefined
     switch (bot.kind) {
@@ -719,6 +722,7 @@ export class BotRegistryService {
       allowedTools: filterAdaptivePlatformTools(perm.allowedTools, declared),
       vaultWriteScope: perm.vaultWriteScope,
       inboxEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
+      docsEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs'),
       now: this.now(),
     })
     const t = this.now()
@@ -1014,6 +1018,7 @@ export class BotRegistryService {
       allowedTools: filterAdaptivePlatformTools(bot.permissionProfile.allowedTools, declared),
       vaultWriteScope: bot.permissionProfile.vaultWriteScope,
       inboxEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
+      docsEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs'),
       now: this.now(),
     })
     const now = this.now()
@@ -1198,6 +1203,7 @@ export class BotRegistryService {
       allowedTools: filterAdaptivePlatformTools(perm.allowedTools, declared),
       vaultWriteScope: perm.vaultWriteScope,
       inboxEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
+      docsEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs'),
       now: this.now(),
     })
     const t = this.now()
@@ -1449,21 +1455,43 @@ export class BotRegistryService {
     const rawPatchModeId = patch.permissionModeId === undefined
       ? undefined
       : (patch.permissionModeId === null ? null : (patch.permissionModeId.trim() || null))
-    const nextPermissionMode: BotPermissionMode = existing.kind === 'monitor'
+    let vaultOnlyClamped = false
+    const existingProjectId = existing.projectId ?? null
+    if (existing.kind === 'project' && existingProjectId && !this.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) {
+      const pRow = (await this.db.query<{ code_write_policy: string | null }>(
+        `SELECT code_write_policy FROM projects WHERE id = $1 LIMIT 1`,
+        [existingProjectId],
+      ).catch(() => ({ rows: [] as Array<{ code_write_policy: string | null }> }))).rows[0]
+      if (pRow?.code_write_policy && resolveEffectiveCodeWritePolicy(pRow.code_write_policy, false) === 'read_only') {
+        vaultOnlyClamped = true
+      }
+    }
+    const requestedModeTier = rawPatchModeId ? resolveTierForNativeMode(permEngine, rawPatchModeId) : undefined
+    if (vaultOnlyClamped) {
+      if ((patch.permissionMode !== undefined && patch.permissionMode !== 'read') || (rawPatchModeId && requestedModeTier !== 'read')) {
+        throw new ProtocolError('E_FORBIDDEN', 'cannot escalate permissions on a vault_only project bot while anywhere.docs is disabled (locked to read_only)', {
+          botId: existing.id,
+          projectId: existingProjectId,
+        })
+      }
+    }
+    const nextPermissionMode: BotPermissionMode = existing.kind === 'monitor' || vaultOnlyClamped
       ? 'read'
       : existing.kind === 'reporter'
         ? 'write'
         : (patch.permissionMode
-          ?? (rawPatchModeId ? resolveTierForNativeMode(permEngine, rawPatchModeId) : undefined)
+          ?? requestedModeTier
           ?? existing.permissionMode
           ?? defaultPermissionModeForKind(existing.kind))
     const nextPermissionModeId: string | null = isSystemWorker
       ? null
-      : rawPatchModeId !== undefined
-        ? rawPatchModeId
-        : (patch.permissionMode !== undefined
-          ? (nativeModeForTier(permEngine, nextPermissionMode) ?? null)
-          : (existing.permissionModeId ?? null))
+      : vaultOnlyClamped
+        ? (nativeModeForTier(permEngine, 'read') ?? 'plan')
+        : rawPatchModeId !== undefined
+          ? rawPatchModeId
+          : (patch.permissionMode !== undefined
+            ? (nativeModeForTier(permEngine, nextPermissionMode) ?? null)
+            : (existing.permissionModeId ?? null))
     const nextExecutionStance: BotExecutionStance = existing.kind === 'monitor'
       ? 'readonly_mcp'
       : existing.kind === 'reporter'
@@ -2249,6 +2277,7 @@ export class BotRegistryService {
           allowedTools: filterAdaptivePlatformTools(bot.permissionProfile.allowedTools, declared),
           vaultWriteScope: bot.permissionProfile.vaultWriteScope,
           inboxEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
+      docsEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs'),
           now: this.now(),
         })
         const isCurrent = configuredHere && (bot.hostAgentId ?? bot.id) === targetAgentId
@@ -2306,6 +2335,7 @@ export class BotRegistryService {
           allowedTools: filterAdaptivePlatformTools(bot.permissionProfile.allowedTools, declared),
           vaultWriteScope: bot.permissionProfile.vaultWriteScope,
           inboxEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
+      docsEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs'),
           now: this.now(),
         })
         const isCurrent = bot.executorKind === execKind
@@ -2362,6 +2392,7 @@ export class BotRegistryService {
           allowedTools: filterAdaptivePlatformTools(bot.permissionProfile.allowedTools, declared),
           vaultWriteScope: bot.permissionProfile.vaultWriteScope,
           inboxEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
+      docsEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs'),
           now: this.now(),
         })
         parity.rejectedReasons.unshift(`executor_not_installed: no online server or local device advertises "${engine}"`)
@@ -2423,6 +2454,7 @@ export class BotRegistryService {
       allowedTools: filterAdaptivePlatformTools(bot.permissionProfile.allowedTools, extDeclared),
       vaultWriteScope: bot.permissionProfile.vaultWriteScope,
       inboxEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
+      docsEnabled: this.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs'),
       now: this.now(),
     })
     const extProviderLabel = extConn?.provider === 'grok_bot'

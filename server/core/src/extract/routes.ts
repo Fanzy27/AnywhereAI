@@ -453,6 +453,12 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
 
   app.post('/api/v1/acceptances/:id/sync-doc', async (req) => {
     await inboxClient(req, true)
+    if (!hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) {
+      throw new ProtocolError('E_PLUGIN_DISABLED', 'Plugin "anywhere.docs" is disabled or uninstalled', {
+        pluginId: 'anywhere.docs',
+        feature_disabled: true,
+      })
+    }
     const id = parse(z.object({ id: Id }), req.params).id
     const body = parse(
       z.object({

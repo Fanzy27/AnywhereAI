@@ -89,11 +89,21 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
   const deps: DocDeps = { db: d.hub.db, log: d.log, emit: d.emit, approvals, tokenize: d.tokenize }
 
   const bearer = (req: FastifyRequest): string | undefined => { const h = req.headers.authorization; return typeof h === 'string' && h.toLowerCase().startsWith('bearer ') ? h.slice(7).trim() : undefined }
+  const assertDocsEnabled = (): void => {
+    if (!d.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) {
+      throw new ProtocolError('E_PLUGIN_DISABLED', 'Plugin "anywhere.docs" is disabled or uninstalled', {
+        pluginId: 'anywhere.docs',
+        feature_disabled: true,
+      })
+    }
+  }
   const auth = async (req: FastifyRequest, o: { write?: boolean; scope?: 'write' } = {}): Promise<{ p: Principal; human: boolean }> => {
     rest.hit(req.ip)
     const p = await d.hub.auth.authenticate(bearer(req), req.ip)
     if (o.scope) requireScope(p, o.scope, 'writing documents')
     if (o.write) writes.hit(p.kind === 'admin' ? 'admin' : p.tokenId)
+    // Strictly AFTER auth and rate-limit so unauthenticated probes always get 401, never plugin state enumeration!
+    assertDocsEnabled()
     return { p, human: p.kind === 'admin' || p.role === 'client' }
   }
   const humanOnly = (human: boolean, what: string): void => { if (!human) throw new ProtocolError('E_FORBIDDEN', `${what} requires a client or admin token`) }

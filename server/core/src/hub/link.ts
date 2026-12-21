@@ -308,7 +308,17 @@ export class DeviceLink {
         }
         return { count }
       }
-      case 'core.vault.observe': { requireScope({kind:'token',role:'device',deviceId:this.dev(),tokenId:this.tokenId,scope:this.scope},'write','vault writes'); if(!hub.vault)throw new ProtocolError('E_UNSUPPORTED_METHOD','Markdown workspace is not configured');return hub.vault.observe(this.dev(),params) }
+      case 'core.vault.observe': {
+        requireScope({kind:'token',role:'device',deviceId:this.dev(),tokenId:this.tokenId,scope:this.scope},'write','vault writes')
+        if (!hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) {
+          throw new ProtocolError('E_PLUGIN_DISABLED', 'Plugin "anywhere.docs" is disabled or uninstalled', {
+            pluginId: 'anywhere.docs',
+            feature_disabled: true,
+          })
+        }
+        if(!hub.vault)throw new ProtocolError('E_UNSUPPORTED_METHOD','Markdown workspace is not configured')
+        return hub.vault.observe(this.dev(),params)
+      }
       case 'core.source.push': {
         requireScope({ kind: 'token', role: 'device', deviceId: this.dev(), tokenId: this.tokenId, scope: this.scope }, 'write', 'source push')
         if (!hub.sources) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'source connector manager is not configured')

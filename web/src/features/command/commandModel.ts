@@ -10,7 +10,7 @@ import type { HubClient } from '../../lib/api/client'
 import type { DocSearchMode } from '../../lib/api/docBackend'
 import { cleanBotDutyText, collectProjectBotIds, findLatestAgentSession, isBot, isBuiltinWorkerBot, isProjectBotAgent } from '../chat/botUi'
 import { sessionTitle } from '../chat/sessionTitle'
-import { isPluginEnabled } from '../../kernel/uiRegistry'
+import { hasActiveTodayWidgets, isPluginEnabled } from '../../kernel/uiRegistry'
 
 export type CommandGroup = 'nav' | 'action' | 'settings' | 'bot' | 'project' | 'session' | 'doc' | 'task' | 'todo' | 'event' | 'source'
 
@@ -646,12 +646,16 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
   const sourcesEnabled = isPluginEnabled('anywhere.sources')
   const inboxEnabled = isPluginEnabled('anywhere.inbox')
   const dailyEnabled = isPluginEnabled('anywhere.daily')
+  const docsEnabled = isPluginEnabled('anywhere.docs')
+  const hasToday = hasActiveTodayWidgets()
   const navItems: CommandItem[] = []
   if (allow('nav')) {
     for (const def of NAV_DEFS) {
       if (def.page === 'sources' && !sourcesEnabled) continue
       if (def.page === 'inbox' && !inboxEnabled) continue
-      if ((def.page === 'today' || def.page === 'calendar') && !dailyEnabled) continue
+      if (def.page === 'today' && !hasToday) continue
+      if (def.page === 'calendar' && !dailyEnabled) continue
+      if (def.page === 'docs' && !docsEnabled) continue
       const label = t(`nav.${def.page}`)
       const sc = scoreMatch(ql, [label, ...def.aliases])
       if (ql && sc === 0) continue
@@ -672,6 +676,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
     for (const sub of SETTINGS_SUBPAGE_DEFS) {
       if (sub.id === 'daily' && !isPluginEnabled('anywhere.reports')) continue
       if (sub.id === 'sources' && !sourcesEnabled) continue
+      if (sub.id === 'home' && !hasToday) continue
       const label = t(sub.titleKey)
       const subtitle = t(sub.subKey)
       const sc = scoreMatch(ql, [label, subtitle, sub.id, ...sub.aliases])
@@ -717,7 +722,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
       title: t('cmd.action.capture'),
       subtitle: t('cmd.action.captureSub'),
       aliases: ['capture', 'quick capture', '快速记录', '随手记', '记一笔'],
-      visible: true,
+      visible: dailyEnabled || docsEnabled,
     },
     {
       id: 'action:today-journal',
@@ -725,7 +730,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
       title: t('cmd.action.todayJournal'),
       subtitle: t('cmd.action.todayJournalSub'),
       aliases: ['journal', 'daily', 'diary', '今日日记', '日记', '复盘'],
-      visible: true,
+      visible: docsEnabled,
     },
     {
       id: 'action:sync-calendars',
@@ -956,7 +961,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
   const docFiles = flattenDocNodes(input.docs)
   const includeGuides = ql.includes('agents') || ql.includes('/')
   const docMap = new Map<string, CommandItem & { _recency?: number; _isSystem?: boolean }>()
-  if (allow('doc')) {
+  if (allow('doc') && docsEnabled) {
     for (const d of docFiles) {
       if (d.zone === 'sealed' || isSealedPath(d.path)) continue
       if ((d.path === 'AGENTS.md' || d.path.endsWith('/AGENTS.md')) && !includeGuides) continue
@@ -1043,7 +1048,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
 
   // 6. Todos (local + remote deduped by id; never expose sealed/ todos; routes directly to Today TodoBoard + detail sheet!)
   const todoMap = new Map<string, CommandItem>()
-  if (allow('todo') && (ql || scope === 'todo')) {
+  if (allow('todo') && dailyEnabled && (ql || scope === 'todo')) {
     for (const td of input.todos) {
       if (isSealedPath(td.doc?.path)) continue
       if (!ql && td.done) continue
@@ -1101,7 +1106,7 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
 
   // 7. Calendar Events (local + remote deduped by id; never expose sealed/ events)
   const eventMap = new Map<string, CommandItem>()
-  if (allow('event') && ql) {
+  if (allow('event') && dailyEnabled && ql) {
     for (const ev of input.events) {
       if (ev.status === 'cancelled' || isSealedPath(ev.doc?.path)) continue
       const sc = scoreMatch(ql, [ev.title, ev.location, ev.project, ev.start])

@@ -2,6 +2,7 @@
 import { z } from 'zod'
 import { EpochMs, Id, looseObject } from './common.ts'
 import { AskModeSchema } from './node-hello.ts'
+import { EffectiveCodeWritePolicySchema } from './plugin-phase4.ts'
 
 export const ProjectStatusSchema = z.enum(['active', 'paused', 'archived'])
 export type ProjectStatus = z.infer<typeof ProjectStatusSchema>
@@ -88,6 +89,7 @@ export const ProjectSchema = looseObject({
   routingHint: z.string().max(2_000),
   autonomyMode: ProjectAutonomyModeSchema,
   codeWritePolicy: ProjectCodeWritePolicySchema.optional(),
+  effectiveCodeWritePolicy: EffectiveCodeWritePolicySchema.optional(),
   statusSummary: z.string().max(2_000),
   statusMeta: ProjectStatusMetaSchema,
   createdAt: EpochMs,

@@ -6,8 +6,10 @@ import type {
   ContextProviderContribution,
   DefinedPlugin,
   PluginDefinition,
+  PluginMigrationContract,
   PluginTrustTier,
   PromptContribution,
+  StarterPromptContribution,
   ToolContribution,
 } from './types.ts'
 import { validatePluginManifest } from './validate.ts'
@@ -28,12 +30,21 @@ export function defineContextProvider(provider: ContextProviderContribution): Co
   return Object.freeze({ ...provider })
 }
 
+export function defineMigration(migration: PluginMigrationContract): PluginMigrationContract {
+  return Object.freeze({ ...migration })
+}
+
+export function defineStarterPrompt(prompt: StarterPromptContribution): StarterPromptContribution {
+  return Object.freeze({ ...prompt })
+}
+
 /**
  * Define and immediately validate an AnywhereAI plugin (manifest + handlers).
  * Enforces Spike S1 64-character wire tool names and closed 16-primitive `sdui/v1` trees at author time.
  */
 export function definePlugin(def: PluginDefinition): DefinedPlugin {
-  const trustTier: PluginTrustTier = def.trustTier ?? (def.manifest.distribution?.builtin ? 'official' : 'community_local')
+  // Security: default to `community_local`; official tier must be explicitly supplied by the kernel.
+  const trustTier: PluginTrustTier = def.trustTier ?? 'community_local'
   validatePluginManifest(def.manifest, { trustTier })
   const manifestCopy = structuredClone(def.manifest)
   return Object.freeze({
@@ -42,6 +53,7 @@ export function definePlugin(def: PluginDefinition): DefinedPlugin {
     tools: Object.freeze({ ...(def.tools ?? {}) }),
     routes: Object.freeze({ ...(def.routes ?? {}) }),
     capabilities: Object.freeze({ ...(def.capabilities ?? {}) }),
+    ...(def.migration ? { migration: Object.freeze({ ...def.migration }) } : {}),
     ...(def.onEnable ? { onEnable: def.onEnable } : {}),
     ...(def.onDisable ? { onDisable: def.onDisable } : {}),
     toManifestJson(indent = 2): string {

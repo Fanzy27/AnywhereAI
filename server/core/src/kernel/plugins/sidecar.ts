@@ -22,7 +22,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { ProtocolError } from '@anywhereai/protocol'
+import { MAX_PLUGIN_MIGRATION_BYTES, ProtocolError } from '@anywhereai/protocol'
 import type { Db } from '../../db/pool.ts'
 import type { Log } from '../../util/logger.ts'
 import {
@@ -47,6 +47,7 @@ export const SIDECAR_MAX_CRASHES_IN_WINDOW = 3
 export const SIDECAR_DEFAULT_RPC_TIMEOUT_MS = 15_000
 export const SIDECAR_GRACEFUL_SHUTDOWN_MS = 1_500
 export const SIDECAR_MAX_STDIO_LINE_BYTES = 4 * 1024 * 1024
+export const SIDECAR_MAX_MIGRATION_RESPONSE_BYTES = MAX_PLUGIN_MIGRATION_BYTES + 256 * 1024
 export const SIDECAR_MAX_READY_URL_BUF_BYTES = 64 * 1024
 export const SIDECAR_MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024
 const SIDECAR_MAX_STDERR_LINE_CHARS = 1_024
@@ -145,6 +146,7 @@ interface PendingRpc {
   resolve: (value: unknown) => void
   reject: (err: Error) => void
   timer: ReturnType<typeof setTimeout>
+  maxResponseBytes: number
 }
 
 interface RunningSidecar {
@@ -704,6 +706,9 @@ export class SidecarHostManager {
     const startTask = (async () => {
       const plugin = this.getPlugin(pluginId)
       if (!plugin) throw new ProtocolError('E_NOT_FOUND', `plugin "${pluginId}" not found`)
+      if (!plugin.installed || !plugin.enabled) {
+        throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${pluginId}" is disabled or uninstalled`, { pluginId })
+      }
       const placement = await this.assertPlacementReady(pluginId, { targetDeviceId: opts.targetDeviceId })
       if (isCancelled()) {
         throw new ProtocolError('E_PLUGIN_HOST_OFFLINE', `sidecar "${pluginId}" start was cancelled`)
@@ -836,9 +841,13 @@ export class SidecarHostManager {
         child.stdout.setEncoding('utf8')
         child.stdout.on('data', (chunk: string) => {
           entry.stdoutBuf += chunk
-          if (Buffer.byteLength(entry.stdoutBuf, 'utf8') > SIDECAR_MAX_STDIO_LINE_BYTES) {
+          let maxAllowedBytes = SIDECAR_MAX_STDIO_LINE_BYTES
+          for (const p of entry.pending.values()) {
+            if (p.maxResponseBytes > maxAllowedBytes) maxAllowedBytes = p.maxResponseBytes
+          }
+          if (Buffer.byteLength(entry.stdoutBuf, 'utf8') > maxAllowedBytes) {
             entry.stdoutBuf = ''
-            entry.stderrTail.push(`stdout frame exceeded ${SIDECAR_MAX_STDIO_LINE_BYTES} bytes`)
+            entry.stderrTail.push(`stdout frame exceeded ${maxAllowedBytes} bytes`)
             for (const p of entry.pending.values()) {
               clearTimeout(p.timer)
               p.reject(new ProtocolError('E_PAYLOAD_TOO_LARGE', `sidecar "${pluginId}" stdout frame exceeded limit`, { pluginId }))
@@ -1033,10 +1042,19 @@ export class SidecarHostManager {
     }
   }
 
-  private sendStdioJsonRpc(entry: RunningSidecar, method: string, params: unknown): Promise<unknown> {
+  private sendStdioJsonRpc(
+    entry: RunningSidecar,
+    method: string,
+    params: unknown,
+    opts: { maxResponseBytes?: number } = {},
+  ): Promise<unknown> {
     if (!entry.child || entry.child.exitCode !== null || entry.child.killed || !entry.child.stdin.writable) {
       return Promise.reject(new ProtocolError('E_PLUGIN_HOST_OFFLINE', `sidecar "${entry.pluginId}" stdio pipe is closed`))
     }
+    const maxResponseBytes = Math.min(
+      Math.max(SIDECAR_MAX_STDIO_LINE_BYTES, opts.maxResponseBytes ?? SIDECAR_MAX_STDIO_LINE_BYTES),
+      SIDECAR_MAX_MIGRATION_RESPONSE_BYTES,
+    )
     const id = entry.nextRpcId++
     return new Promise((resolveRpc, rejectRpc) => {
       const timer = setTimeout(() => {
@@ -1047,7 +1065,7 @@ export class SidecarHostManager {
         }))
       }, this.rpcTimeoutMs)
       timer.unref?.()
-      entry.pending.set(id, { resolve: resolveRpc, reject: rejectRpc, timer })
+      entry.pending.set(id, { resolve: resolveRpc, reject: rejectRpc, timer, maxResponseBytes })
       const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'
       entry.child!.stdin.write(payload, (err) => {
         if (err) {
@@ -1059,10 +1077,19 @@ export class SidecarHostManager {
     })
   }
 
-  private async sendHttpJsonRpc(entry: RunningSidecar, method: string, params: unknown): Promise<unknown> {
+  private async sendHttpJsonRpc(
+    entry: RunningSidecar,
+    method: string,
+    params: unknown,
+    opts: { maxResponseBytes?: number } = {},
+  ): Promise<unknown> {
     if (!entry.endpoint) {
       throw new ProtocolError('E_PLUGIN_HOST_OFFLINE', `sidecar "${entry.pluginId}" has no HTTP endpoint`)
     }
+    const maxResponseBytes = Math.min(
+      Math.max(SIDECAR_MAX_HTTP_RESPONSE_BYTES, opts.maxResponseBytes ?? SIDECAR_MAX_HTTP_RESPONSE_BYTES),
+      SIDECAR_MAX_MIGRATION_RESPONSE_BYTES,
+    )
     const id = entry.nextRpcId++
     const ac = new AbortController()
     const timer = setTimeout(() => ac.abort(), this.rpcTimeoutMs)
@@ -1076,7 +1103,7 @@ export class SidecarHostManager {
         : createSsrfGuardedFetch({
             resourceUrl: entry.endpoint,
             allowRedirects: false,
-            maxBytes: SIDECAR_MAX_HTTP_RESPONSE_BYTES,
+            maxBytes: maxResponseBytes,
             timeoutMs: this.rpcTimeoutMs,
             ...(this.customFetchFn ? { fetchFn: this.customFetchFn } : {}),
           })
@@ -1091,7 +1118,7 @@ export class SidecarHostManager {
         throw new ProtocolError('E_PLUGIN_HOST_OFFLINE', `sidecar HTTP ${resp.status}`, { pluginId: entry.pluginId, status: resp.status })
       }
       // Enforce bounded response size even on direct loopback HTTP sidecars (prevents OOM from huge JSON-RPC payloads).
-      const rawBuf = await this.readBoundedHttpBody(resp, SIDECAR_MAX_HTTP_RESPONSE_BYTES, entry.pluginId)
+      const rawBuf = await this.readBoundedHttpBody(resp, maxResponseBytes, entry.pluginId)
       const json = JSON.parse(rawBuf.toString('utf8')) as { result?: unknown; error?: { code?: number; message?: string } }
       if (json.error) {
         throw new ProtocolError('E_INTERNAL', json.error.message ?? 'sidecar HTTP JSON-RPC error', {
@@ -1171,6 +1198,11 @@ export class SidecarHostManager {
     ctx: VerifiedCapabilityCallContext,
     opts: { targetDeviceId?: string | null } = {},
   ): Promise<Record<string, unknown>> {
+    const plugin = this.getPlugin(pluginId)
+    if (!plugin) throw new ProtocolError('E_NOT_FOUND', `plugin "${pluginId}" not found`)
+    if (!plugin.installed || !plugin.enabled) {
+      throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${pluginId}" is disabled or uninstalled`, { pluginId })
+    }
     await this.assertPlacementReady(pluginId, { targetDeviceId: opts.targetDeviceId })
     let entry = this.running.get(pluginId)
     if (!entry || !entry.ready) {
@@ -1199,13 +1231,18 @@ export class SidecarHostManager {
     return { ok: true, result: res }
   }
 
-  /** Invoke an arbitrary JSON-RPC method on a plugin's sidecar (e.g. SDUI data endpoint or action handler). */
+  /** Invoke an arbitrary JSON-RPC method on a plugin's sidecar (e.g. SDUI data endpoint, migration, or action handler). */
   async callMethod(
     pluginId: string,
     method: string,
     params: unknown,
-    opts: { targetDeviceId?: string | null } = {},
+    opts: { targetDeviceId?: string | null; maxResponseBytes?: number } = {},
   ): Promise<unknown> {
+    const plugin = this.getPlugin(pluginId)
+    if (!plugin) throw new ProtocolError('E_NOT_FOUND', `plugin "${pluginId}" not found`)
+    if (!plugin.installed || !plugin.enabled) {
+      throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${pluginId}" is disabled or uninstalled`, { pluginId })
+    }
     await this.assertPlacementReady(pluginId, { targetDeviceId: opts.targetDeviceId })
     let entry = this.running.get(pluginId)
     if (!entry || !entry.ready) {
@@ -1215,9 +1252,10 @@ export class SidecarHostManager {
     if (!entry || !entry.ready) {
       throw new ProtocolError('E_PLUGIN_HOST_OFFLINE', `sidecar "${pluginId}" is unavailable`)
     }
+    const rpcOpts = opts.maxResponseBytes !== undefined ? { maxResponseBytes: opts.maxResponseBytes } : {}
     const res = entry.transport === 'stdio'
-      ? await this.sendStdioJsonRpc(entry, method, params)
-      : await this.sendHttpJsonRpc(entry, method, params)
+      ? await this.sendStdioJsonRpc(entry, method, params, rpcOpts)
+      : await this.sendHttpJsonRpc(entry, method, params, rpcOpts)
     await this.updatePlacementStatus(pluginId, 'ready', { lastSeenAt: this.now() })
     return res
   }

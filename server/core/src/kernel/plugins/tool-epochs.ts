@@ -398,7 +398,11 @@ export class ToolEpochService {
       if (input.botId && this.checkBotToolAccess) {
         const pluginRec = this.plugins.getPlugin(item.pluginId)
         const declaredDomains = (pluginRec?.manifest.permissions ?? [])
-          .flatMap((p) => (typeof p === 'object' && p !== null && p.kind === 'network:outbound' ? p.domains : []))
+          .flatMap((p) => (
+            typeof p === 'object' && p !== null && p.kind === 'network:outbound' && Array.isArray(p.domains)
+              ? p.domains.filter((d): d is string => typeof d === 'string')
+              : []
+          ))
         const access = await this.checkBotToolAccess(input.botId, {
           pluginId: item.pluginId,
           toolName: item.tool.name,

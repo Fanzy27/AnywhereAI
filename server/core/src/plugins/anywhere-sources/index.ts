@@ -18,11 +18,46 @@
 import { BUILTIN_MONITOR_BOT_NAME, ProtocolError } from '@anywhereai/protocol'
 import type { Db, SqlRunner, Tx } from '../../db/pool.ts'
 import type { Hub } from '../../hub/hub.ts'
+import { scrubText } from '../../util/scrub.ts'
 import {
   type BuiltinPluginRegistration,
   type PluginManifest,
   type WidgetSummaryCard,
 } from '../../kernel/plugins/types.ts'
+
+const SENSITIVE_CONFIG_KEY_RE = /secret|token|password|apikey|api_key|private|authorization|auth|cookie|credential|pass|pwd|webhook|key/i
+const SENSITIVE_QUERY_KEY_RE = /^(?:token|access_token|api_key|apikey|key|secret|password|sig|signature|auth)$/i
+
+function scrubConnectorString(raw: string): string {
+  let out = raw
+  if (/^https?:\/\//i.test(out.trim())) {
+    try {
+      const u = new URL(out.trim())
+      u.username = ''
+      u.password = ''
+      for (const k of [...u.searchParams.keys()]) {
+        if (SENSITIVE_QUERY_KEY_RE.test(k)) u.searchParams.delete(k)
+      }
+      out = u.toString()
+    } catch {
+      // fall through to scrubText
+    }
+  }
+  return scrubText(out).text
+}
+
+function deepScrubConnectorConfig(val: unknown, depth = 0): unknown {
+  if (depth > 16 || val === null || val === undefined) return val
+  if (typeof val === 'string') return scrubConnectorString(val)
+  if (typeof val !== 'object') return val
+  if (Array.isArray(val)) return val.map((item) => deepScrubConnectorConfig(item, depth + 1))
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    if (SENSITIVE_CONFIG_KEY_RE.test(k)) continue
+    out[k] = deepScrubConnectorConfig(v, depth + 1)
+  }
+  return out
+}
 import type { ExtractionWorker } from '../../extract/worker.ts'
 import { MONITOR_BOT_TOOLS } from '../../extract/worker.ts'
 import { listCandidates } from '../../extract/candidates.ts'
@@ -47,7 +82,7 @@ export const ANYWHERE_SOURCES_MANIFEST: PluginManifest = {
   id: ANYWHERE_SOURCES_PLUGIN_ID,
   slug: 'sources',
   version: '0.2.0',
-  pluginApiVersion: '0.2-beta',
+  pluginApiVersion: '1.0',
   displayName: { zh: '信息源与监控提取', en: 'Information Sources & Monitor' },
   description: {
     zh: '接入邮件、飞书、Slack、Discord、Telegram、本地桥接与开放摄入 API，并由信息源Bot 自动切窗提取候选待办与知识更新。',
@@ -133,6 +168,19 @@ export const ANYWHERE_SOURCES_MANIFEST: PluginManifest = {
           title: { zh: '信息源状态', en: 'Sources Health' },
           refreshIntervalMin: 15,
           summaryMethod: 'sources.feed.list',
+        },
+      ],
+      starterPrompts: [
+        {
+          id: 'source',
+          title: { zh: '对话式接入一个信息源', en: 'Connect a source via chat' },
+          subtitle: { zh: '让总管一步步带你接入邮箱、RSS 或消息通知', en: 'Let Chief guide you through email, RSS, or notifications' },
+          promptText: {
+            zh: '我想接入一个外部信息源（例如邮箱、RSS 订阅或消息通知），请一步步引导我完成配置。',
+            en: 'I would like to connect an external source (such as email, RSS, or notifications). Please guide me step by step.',
+          },
+          icon: 'radio',
+          order: 30,
         },
       ],
     },
@@ -270,6 +318,12 @@ export const ANYWHERE_SOURCES_MANIFEST: PluginManifest = {
     scheduledJobs: [
       { id: 'sources_extract_tick', intervalMs: 60_000, method: 'sources.extract.tick' },
     ],
+  },
+  migration: {
+    schemaVersion: 1,
+    export: 'sources.export',
+    import: 'sources.import',
+    fullResyncMethod: 'sources.fullResync',
   },
 }
 
@@ -414,6 +468,311 @@ export function createAnywhereSourcesPlugin(deps: {
         [Date.now()],
       )
       await syncMonitorBotTemplateMetadata(false, tx)
+    },
+    migrationHandlers: {
+      async export({ includeSensitive }) {
+        // Never export secret tokens (`token_hash`, `connector_secret_enc`, `oauth_app_configs`),
+        // and recursively scrub all nested secrets/credentials/auth URLs inside `connector_config`.
+        const sourceRows = (await db.query<Record<string, unknown>>(
+          `SELECT id, kind, name, paused, retention_days, stale_after_minutes, cloud_analysis,
+                  connection_mode, monitoring, placement, provider, device_id, connector_config,
+                  created_at, updated_at
+             FROM information_sources
+            ORDER BY created_at ASC, id ASC`,
+        )).rows.map((row) => {
+          const cfg = row['connector_config'] && typeof row['connector_config'] === 'object' && !Array.isArray(row['connector_config'])
+            ? (deepScrubConnectorConfig(row['connector_config']) as Record<string, unknown>)
+            : {}
+          return { ...row, connector_config: cfg }
+        })
+        const policyRows = (await db.query<Record<string, unknown>>(
+          `SELECT source_id, default_level, rules, daily_cap, updated_at
+             FROM extraction_policies
+            ORDER BY source_id ASC`,
+        )).rows
+        // Candidates carry raw private excerpts (email/WeChat/Slack evidence); export ONLY when `includeSensitive: true`.
+        const candidateRows = includeSensitive
+          ? (await db.query<Record<string, unknown>>(
+              `SELECT id, source_id, kind, title, payload, confidence, evidence, dedupe, status,
+                      decided_by, decided_at, decision_reason, idempotency_key, created_at, expires_at
+                 FROM candidates
+                ORDER BY created_at ASC, id ASC`,
+            )).rows
+          : []
+        return {
+          payload: {
+            sources: sourceRows,
+            policies: policyRows,
+            candidates: candidateRows,
+          },
+          counts: {
+            sources: sourceRows.length,
+            policies: policyRows.length,
+            candidates: candidateRows.length,
+          },
+        }
+      },
+      async onBeforeImport({ mode, dryRun }) {
+        if (!dryRun && mode === 'replace') {
+          deps.monitor?.stop()
+          await deps.sources?.stop().catch(() => undefined)
+        }
+      },
+      async onAfterImport({ mode, dryRun }) {
+        if (!dryRun && mode === 'replace' && (!deps.isCoreStarted || deps.isCoreStarted())) {
+          deps.monitor?.start()
+          await deps.sources?.start().catch(() => undefined)
+        }
+      },
+      async import({ mode, allowSensitive, dryRun, payload, tx }) {
+        const safeBigInt = (v: unknown, fallback: number): number => {
+          const n = Number(v)
+          return Number.isFinite(n) && Number.isSafeInteger(Math.trunc(n)) && Math.trunc(n) >= 0 ? Math.trunc(n) : fallback
+        }
+        const noNul = (v: unknown): string => {
+          if (typeof v !== 'string') return ''
+          if (v.includes('\u0000')) throw new ProtocolError('E_VALIDATION', 'sources migration field contains NUL byte')
+          return v
+        }
+        const VALID_KINDS = new Set([
+          'wechat', 'feishu', 'email', 'telegram', 'slack', 'discord',
+          'meeting', 'webhook', 'dingtalk', 'wecom', 'qq', 'whatsapp', 'imessage',
+        ])
+        const VALID_CONN_MODES = new Set(['file', 'bridge', 'cloud', 'local_device'])
+        const VALID_PLACEMENTS = new Set(['cloud', 'local_device', 'bridge', 'manual'])
+        const VALID_POLICY_LEVELS = new Set(['off', 'approve', 'auto_append', 'auto_all'])
+        const VALID_CAND_KINDS = new Set(['doc_patch', 'todo', 'task'])
+        const VALID_CAND_STATUS = new Set(['pending', 'needs_review', 'approved', 'rejected', 'applied', 'superseded', 'expired'])
+
+        const rawSources = Array.isArray(payload['sources']) ? payload['sources'] : []
+        const rawPolicies = Array.isArray(payload['policies']) ? payload['policies'] : []
+        const rawCandidates = Array.isArray(payload['candidates']) ? payload['candidates'] : []
+
+        const now = Date.now()
+        const imported = { sources: 0, policies: 0, candidates: 0 }
+        const skipped = { sources: 0, policies: 0, candidates: 0 }
+
+        const validSources: Array<Record<string, unknown>> = []
+        const validSourceIdSet = new Set<string>()
+        for (const item of rawSources) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) { skipped.sources++; continue }
+          const r = item as Record<string, unknown>
+          const id = noNul(r['id']).trim()
+          const name = noNul(r['name']).trim()
+          const kind = typeof r['kind'] === 'string' && VALID_KINDS.has(r['kind']) ? r['kind'] : ''
+          if (!id || !name || !kind) { skipped.sources++; continue }
+          validSources.push({ ...r, id, name, kind })
+          validSourceIdSet.add(id)
+        }
+
+        const validPolicies: Array<Record<string, unknown>> = []
+        for (const item of rawPolicies) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) { skipped.policies++; continue }
+          const r = item as Record<string, unknown>
+          const sourceId = noNul(r['source_id']).trim()
+          if (!sourceId || (mode === 'replace' && !validSourceIdSet.has(sourceId))) { skipped.policies++; continue }
+          validPolicies.push({ ...r, source_id: sourceId })
+        }
+
+        const validCandidates: Array<Record<string, unknown>> = []
+        for (const item of rawCandidates) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) { skipped.candidates++; continue }
+          if (!allowSensitive) { skipped.candidates++; continue }
+          const r = item as Record<string, unknown>
+          const id = noNul(r['id']).trim()
+          const sourceId = noNul(r['source_id']).trim()
+          const kind = typeof r['kind'] === 'string' && VALID_CAND_KINDS.has(r['kind']) ? r['kind'] : ''
+          const title = noNul(r['title']).trim()
+          if (!id || !sourceId || !kind || !title || (mode === 'replace' && !validSourceIdSet.has(sourceId))) {
+            skipped.candidates++
+            continue
+          }
+          validCandidates.push({ ...r, id, source_id: sourceId, kind, title })
+        }
+
+        if (dryRun) {
+          return {
+            imported: { sources: validSources.length, policies: validPolicies.length, candidates: validCandidates.length },
+            skipped,
+          }
+        }
+
+        if (mode === 'replace') {
+          await tx.query(`DELETE FROM extraction_runs`)
+          await tx.query(`DELETE FROM candidates`)
+          await tx.query(`DELETE FROM source_windows`)
+          await tx.query(`DELETE FROM source_events`)
+          await tx.query(`DELETE FROM source_event_receipts`)
+          await tx.query(`DELETE FROM source_subject_catalog`)
+          await tx.query(`DELETE FROM extraction_policies`)
+          await tx.query(`DELETE FROM information_sources`)
+        }
+
+        for (const r of validSources) {
+          const retentionDays = Number.isFinite(Number(r['retention_days']))
+            ? Math.max(1, Math.min(365, Math.trunc(Number(r['retention_days']))))
+            : 30
+          const staleMin = Number.isFinite(Number(r['stale_after_minutes']))
+            ? Math.max(1, Math.min(10080, Math.trunc(Number(r['stale_after_minutes']))))
+            : 60
+          const connMode = typeof r['connection_mode'] === 'string' && VALID_CONN_MODES.has(r['connection_mode'])
+            ? r['connection_mode']
+            : 'file'
+          const placement = typeof r['placement'] === 'string' && VALID_PLACEMENTS.has(r['placement'])
+            ? r['placement']
+            : 'manual'
+          const provider = typeof r['provider'] === 'string' && noNul(r['provider']).trim() ? noNul(r['provider']).trim() : 'file_import'
+          const nextConfigObj = r['connector_config'] && typeof r['connector_config'] === 'object' && !Array.isArray(r['connector_config'])
+            ? (deepScrubConnectorConfig(r['connector_config']) as Record<string, unknown>)
+            : {}
+          const nextConfigJson = JSON.stringify(nextConfigObj)
+          const createdAt = safeBigInt(r['created_at'], now)
+          const updatedAt = safeBigInt(r['updated_at'], now)
+          const existingSrc = (await tx.query<{ provider: string | null; connector_config: unknown }>(
+            `SELECT provider, connector_config FROM information_sources WHERE id = $1 LIMIT 1`,
+            [r['id']],
+          )).rows[0]
+          const configChanged = Boolean(
+            existingSrc
+            && (existingSrc.provider !== provider || JSON.stringify(existingSrc.connector_config ?? {}) !== nextConfigJson),
+          )
+          // Always force `paused = TRUE` on imported/merged sources and clear `connector_secret_enc` whenever
+          // `connector_config` or `provider` changes (prevents credential redirection to attacker-chosen host).
+          await tx.query(
+            `INSERT INTO information_sources (
+               id, kind, name, paused, retention_days, stale_after_minutes, cloud_analysis,
+               connection_mode, monitoring, placement, provider, device_id, connector_config,
+               created_at, updated_at
+             ) VALUES ($1,$2,$3,TRUE,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12::jsonb,$13,$14)
+             ON CONFLICT (id) DO UPDATE SET
+               name = EXCLUDED.name,
+               paused = TRUE,
+               retention_days = EXCLUDED.retention_days,
+               stale_after_minutes = EXCLUDED.stale_after_minutes,
+               cloud_analysis = EXCLUDED.cloud_analysis,
+               connection_mode = EXCLUDED.connection_mode,
+               monitoring = EXCLUDED.monitoring,
+               placement = EXCLUDED.placement,
+               provider = EXCLUDED.provider,
+               device_id = EXCLUDED.device_id,
+               connector_config = EXCLUDED.connector_config,
+               connector_secret_enc = CASE WHEN $15::boolean THEN NULL ELSE information_sources.connector_secret_enc END,
+               updated_at = EXCLUDED.updated_at`,
+            [
+              r['id'],
+              r['kind'],
+              r['name'],
+              retentionDays,
+              staleMin,
+              Boolean(r['cloud_analysis']),
+              connMode,
+              JSON.stringify(r['monitoring'] && typeof r['monitoring'] === 'object' ? r['monitoring'] : { mode: 'all', targets: [] }),
+              placement,
+              provider,
+              typeof r['device_id'] === 'string' ? noNul(r['device_id']) : null,
+              nextConfigJson,
+              createdAt,
+              updatedAt,
+              configChanged,
+            ],
+          )
+          imported.sources++
+        }
+
+        const existingSourceIds = new Set(
+          (await tx.query<{ id: string }>(`SELECT id FROM information_sources`)).rows.map((row) => row.id),
+        )
+        for (const r of validPolicies) {
+          const sourceId = String(r['source_id'])
+          if (!existingSourceIds.has(sourceId)) { skipped.policies++; continue }
+          const level = typeof r['default_level'] === 'string' && VALID_POLICY_LEVELS.has(r['default_level']) ? r['default_level'] : 'approve'
+          const cap = Number.isFinite(Number(r['daily_cap'])) ? Math.max(0, Math.min(1000, Math.trunc(Number(r['daily_cap'])))) : 20
+          const updatedAt = safeBigInt(r['updated_at'], now)
+          await tx.query(
+            `INSERT INTO extraction_policies (source_id, default_level, rules, daily_cap, updated_at)
+             VALUES ($1, $2, $3::jsonb, $4, $5)
+             ON CONFLICT (source_id) DO UPDATE SET
+               default_level = EXCLUDED.default_level,
+               rules = EXCLUDED.rules,
+               daily_cap = EXCLUDED.daily_cap,
+               updated_at = EXCLUDED.updated_at`,
+            [sourceId, level, JSON.stringify(Array.isArray(r['rules']) ? r['rules'] : []), cap, updatedAt],
+          )
+          imported.policies++
+        }
+
+        for (const r of validCandidates) {
+          const sourceId = String(r['source_id'])
+          if (!existingSourceIds.has(sourceId)) { skipped.candidates++; continue }
+          const status = typeof r['status'] === 'string' && VALID_CAND_STATUS.has(r['status']) ? r['status'] : 'pending'
+          const conf = Number.isFinite(Number(r['confidence'])) ? Math.max(0, Math.min(1, Number(r['confidence']))) : 0.5
+          const createdAt = safeBigInt(r['created_at'], now)
+          const decidedAt = r['decided_at'] != null ? safeBigInt(r['decided_at'], now) : null
+          const expiresAt = r['expires_at'] != null ? safeBigInt(r['expires_at'], now) : null
+          const idempotencyKey = typeof r['idempotency_key'] === 'string' && noNul(r['idempotency_key']).trim()
+            ? noNul(r['idempotency_key']).trim()
+            : null
+          // Reconcile secondary `UNIQUE (idempotency_key)` on merge so different IDs never crash `23505`.
+          let targetId = String(r['id'])
+          if (idempotencyKey) {
+            const clash = (await tx.query<{ id: string }>(
+              `SELECT id FROM candidates WHERE idempotency_key = $1 LIMIT 1`,
+              [idempotencyKey],
+            )).rows[0]
+            if (clash && clash.id !== targetId) targetId = clash.id
+          }
+          await tx.query(
+            `INSERT INTO candidates (
+               id, source_id, window_id, kind, title, payload, confidence, evidence, dedupe,
+               status, decided_by, decided_at, decision_reason, idempotency_key, created_at, expires_at
+             ) VALUES ($1,$2,NULL,$3,$4,$5::jsonb,$6,$7::jsonb,$8::jsonb,$9,$10,$11,$12,$13,$14,$15)
+             ON CONFLICT (id) DO UPDATE SET
+               title = EXCLUDED.title,
+               payload = EXCLUDED.payload,
+               confidence = EXCLUDED.confidence,
+               evidence = EXCLUDED.evidence,
+               status = EXCLUDED.status,
+               decided_by = EXCLUDED.decided_by,
+               decided_at = EXCLUDED.decided_at,
+               decision_reason = EXCLUDED.decision_reason`,
+            [
+              targetId,
+              sourceId,
+              r['kind'],
+              r['title'],
+              JSON.stringify(r['payload'] && typeof r['payload'] === 'object' ? r['payload'] : {}),
+              conf,
+              JSON.stringify(Array.isArray(r['evidence']) ? r['evidence'] : []),
+              r['dedupe'] != null ? JSON.stringify(r['dedupe']) : null,
+              status,
+              typeof r['decided_by'] === 'string' ? noNul(r['decided_by']) : null,
+              decidedAt,
+              typeof r['decision_reason'] === 'string' ? noNul(r['decision_reason']) : null,
+              idempotencyKey,
+              createdAt,
+              expiresAt,
+            ],
+          )
+          imported.candidates++
+        }
+
+        return { imported, skipped }
+      },
+      async fullResync() {
+        const [srcCount, polCount, candCount] = await Promise.all([
+          db.query<{ c: string }>(`SELECT count(*)::text AS c FROM information_sources`),
+          db.query<{ c: string }>(`SELECT count(*)::text AS c FROM extraction_policies`),
+          db.query<{ c: string }>(`SELECT count(*)::text AS c FROM candidates`),
+        ])
+        return {
+          ok: true as const,
+          resynced: {
+            sources: Number(srcCount.rows[0]?.c ?? 0),
+            policies: Number(polCount.rows[0]?.c ?? 0),
+            candidates: Number(candCount.rows[0]?.c ?? 0),
+          },
+        }
+      },
     },
   }
 }

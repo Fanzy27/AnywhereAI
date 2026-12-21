@@ -29,7 +29,7 @@
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
   },
   "dependencies": {
-    "@anywhereai/plugin-sdk": "0.1.9",
+    "@anywhereai/plugin-sdk": "1.0.0",
     "@anywhereai/protocol": "0.1.9"
   },
   "devDependencies": {

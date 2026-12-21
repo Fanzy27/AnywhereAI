@@ -1,26 +1,69 @@
 /**
- * Strongly typed contracts for `@anywhereai/plugin-sdk` (`0.2.0` Phase 3, `pluginApiVersion: '0.3-rc'`).
+ * Strongly typed frozen contracts for `@anywhereai/plugin-sdk` v1.0.0 (`pluginApiVersion: '1.0'`).
+ *
+ * Covers the complete Phase 1–4 surface:
+ *  - Manifest, runtime (`builtin-inproc` | `out-of-proc-sidecar` | `none`), stateScope, placement
+ *  - Closed 16-primitive `sdui/v1`, `ui.workspaceViewers`, `ui.linkSchemes`, `ui.draftSessionOptions`,
+ *    `ui.starterPrompts`, `replacesCoreTab`
+ *  - Multimodal `PluginContentPart`, `Selection <-> Reveal` bus types
+ *  - Symmetric `migration: { export, import, fullResyncMethod }` contract + JSON Schema
+ *  - Bot templates, tools, `safe_scoped_sink`, prompts, push/pull context providers, storage API
  */
-import type {
-  LinkSchemeContribution,
-  PluginContentPart,
-  PluginLocator,
-  PluginRevealRequest,
-  PluginSelectionRef,
-  PluginViewRef,
-  ReplacesCoreTab,
-  SduiAction,
-  SduiDraftSessionOption,
-  SduiFormField,
-  SduiNode,
-  SduiViewSpec,
-  WorkspaceViewerContribution,
+import {
+  MAX_PLUGIN_MIGRATION_BYTES,
+  PLUGIN_MIGRATION_FORMAT_VERSION,
+  PLUGIN_MIGRATION_JSON_SCHEMA,
+  PLUGIN_SDK_FROZEN_API_VERSION,
+  SUPPORTED_PLUGIN_API_VERSIONS,
+  buildMigrationChecksumCanonicalJson,
+  canonicalJsonStringify,
+  resolveEffectiveCodeWritePolicy,
+  type LinkSchemeContribution,
+  type MigrationChecksumEnvelope,
+  type NormalizedPluginMigrationContract,
+  type PluginApiVersion,
+  type PluginContentPart,
+  type PluginLocator,
+  type PluginMigrationBundle,
+  type PluginMigrationContract,
+  type PluginMigrationImportMode,
+  type PluginRevealRequest,
+  type PluginSelectionRef,
+  type PluginViewRef,
+  type ReplacesCoreTab,
+  type SduiAction,
+  type SduiDraftSessionOption,
+  type SduiFormField,
+  type SduiNode,
+  type SduiViewSpec,
+  type StarterPromptContribution,
+  type WorkspaceViewerContribution,
 } from '@anywhereai/protocol'
+
+export const PLUGIN_SDK_VERSION = '1.0.0' as const
+export const PLUGIN_API_VERSION = PLUGIN_SDK_FROZEN_API_VERSION
+
+export {
+  MAX_PLUGIN_MIGRATION_BYTES,
+  PLUGIN_MIGRATION_FORMAT_VERSION,
+  PLUGIN_MIGRATION_JSON_SCHEMA,
+  PLUGIN_SDK_FROZEN_API_VERSION,
+  SUPPORTED_PLUGIN_API_VERSIONS,
+  buildMigrationChecksumCanonicalJson,
+  canonicalJsonStringify,
+  resolveEffectiveCodeWritePolicy,
+}
 
 export type {
   LinkSchemeContribution,
+  MigrationChecksumEnvelope,
+  NormalizedPluginMigrationContract,
+  PluginApiVersion,
   PluginContentPart,
   PluginLocator,
+  PluginMigrationBundle,
+  PluginMigrationContract,
+  PluginMigrationImportMode,
   PluginRevealRequest,
   PluginSelectionRef,
   PluginViewRef,
@@ -30,6 +73,7 @@ export type {
   SduiFormField,
   SduiNode,
   SduiViewSpec,
+  StarterPromptContribution,
   WorkspaceViewerContribution,
 }
 
@@ -196,6 +240,7 @@ export interface PluginUiContributions {
   }>
   draftSessionOptions?: SduiDraftSessionOption[]
   linkSchemes?: LinkSchemeContribution[]
+  starterPrompts?: StarterPromptContribution[]
   settingsSections?: Array<{
     id: string
     group: 'connect' | 'control' | 'plugins' | 'app'
@@ -239,7 +284,7 @@ export interface PluginManifest {
   id: string
   slug: string
   version: string
-  pluginApiVersion: '0.1-alpha' | '0.2-beta' | '0.3-rc' | '1.0'
+  pluginApiVersion: PluginApiVersion
   displayName: LocalizedText
   description: LocalizedText
   author: { name: string; url?: string }
@@ -267,6 +312,12 @@ export interface PluginManifest {
       idleSuspendSec?: number
       memoryLimitMb?: number
     }
+    deviceNode?: {
+      kind: BackendRuntimeKind
+      command?: string
+      args?: string[]
+      platforms?: Array<'macos' | 'windows' | 'linux'>
+    }
     web?: {
       tier: UiSurfaceTier
       assetsDir?: string
@@ -280,6 +331,8 @@ export interface PluginManifest {
     optional?: CapabilityRequirement[]
     conflicts?: string[]
   }
+  /** Symmetric portable plugin data migration contract (`export` / `import` / `fullResyncMethod`). */
+  migration?: PluginMigrationContract
   contributes: PluginContributions
   settingsSchema?: {
     type: 'object'
@@ -287,11 +340,24 @@ export interface PluginManifest {
   }
 }
 
+export interface VerifiedSessionBoundScope {
+  readonly sessionId?: string | undefined
+  readonly projectId?: string | null | undefined
+  readonly deviceId?: string | null | undefined
+  readonly worktreePath?: string | undefined
+  readonly repoRoot?: string | undefined
+  readonly branchName?: string | undefined
+  readonly repo?: string | undefined
+  readonly prNumber?: number | undefined
+}
+
 export interface VerifiedCallContext {
   readonly callerActor: `plugin:${string}` | `bot:${string}` | 'kernel'
   readonly humanDecisionId?: string
   readonly sessionId?: string
   readonly sessionPrivacy?: 'normal' | 'private' | 'sensitive'
+  readonly taintLevel?: TaintLevel
+  readonly boundScope?: VerifiedSessionBoundScope
 }
 
 export interface PluginStorageApi {
@@ -347,12 +413,40 @@ export type PluginCapabilityHandler = (
   ctx: PluginRuntimeContext,
 ) => Promise<unknown> | unknown
 
+export type PluginMigrationExportHandler = (
+  opts: { includeSensitive: boolean },
+  ctx: PluginRuntimeContext,
+) => Promise<{ payload: Record<string, unknown>; counts?: Record<string, number> }> | { payload: Record<string, unknown>; counts?: Record<string, number> }
+
+export type PluginMigrationImportHandler = (
+  input: {
+    schemaVersion: number
+    mode: PluginMigrationImportMode
+    allowSensitive: boolean
+    dryRun: boolean
+    payload: Record<string, unknown>
+  },
+  ctx: PluginRuntimeContext,
+) => Promise<{ imported: Record<string, number>; skipped?: Record<string, number> }> | { imported: Record<string, number>; skipped?: Record<string, number> }
+
+export type PluginMigrationResyncHandler = (
+  opts: { reason?: string },
+  ctx: PluginRuntimeContext,
+) => Promise<{ ok: true; resynced?: Record<string, number> }> | { ok: true; resynced?: Record<string, number> }
+
+export interface PluginMigrationHandlers {
+  export: PluginMigrationExportHandler
+  import: PluginMigrationImportHandler
+  fullResync?: PluginMigrationResyncHandler
+}
+
 export interface PluginDefinition {
   manifest: PluginManifest
   trustTier?: Exclude<PluginTrustTier, 'official'> | 'official'
   tools?: Record<string, PluginToolHandler>
   routes?: Record<string, PluginRouteHandler>
   capabilities?: Record<string, Record<string, PluginCapabilityHandler>>
+  migration?: PluginMigrationHandlers
   onEnable?: (ctx: PluginRuntimeContext) => Promise<void> | void
   onDisable?: (ctx: PluginRuntimeContext) => Promise<void> | void
 }
@@ -363,6 +457,7 @@ export interface DefinedPlugin {
   readonly tools: Readonly<Record<string, PluginToolHandler>>
   readonly routes: Readonly<Record<string, PluginRouteHandler>>
   readonly capabilities: Readonly<Record<string, Readonly<Record<string, PluginCapabilityHandler>>>>
+  readonly migration?: Readonly<PluginMigrationHandlers>
   readonly onEnable?: (ctx: PluginRuntimeContext) => Promise<void> | void
   readonly onDisable?: (ctx: PluginRuntimeContext) => Promise<void> | void
   toManifestJson(indent?: number): string

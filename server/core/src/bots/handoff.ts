@@ -272,15 +272,16 @@ export async function requestOutgoingAgentHandover(
   if (Number(sess.turn_count) === 0 && Number(sess.last_seq) === 0) return undefined
 
   const seqBefore = Number(sess.last_seq)
+  const inboxOn = hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox')
   const prompt = [
     '[系统交接请求 · 仅内部交接，不直接向用户寒暄]',
     `你即将把「${bot.name}」的执行权交接给新的执行器（${toLabel}）。${reason ? `切换原因：${reason}。` : ''}`,
     '请直接输出一份 200~500 字的结构化交接备忘录（Markdown 列表），供继任执行器无缝接管：',
     '1. 当前进行中的事项与最新结论',
     '2. 关键上下文、用户偏好与已达成的约定',
-    '3. 尚未收口的风险、阻塞项或待办提醒',
+    '3. 尚未收口的风险、阻塞项或后续跟进要点',
     '4. 建议继任者优先跟进的下一步',
-    '要求：直接输出备忘录正文，不要调用外部派单或发卡工具。',
+    inboxOn ? '要求：直接输出备忘录正文，不要调用外部派单或发卡工具。' : '要求：直接输出备忘录正文，不要调用外部派单工具。',
   ].join('\n')
 
   let resolveDone: ((finished: boolean) => void) | undefined
@@ -531,19 +532,53 @@ export async function writeSwitchHandoffDocument(
     sections.push('')
   }
 
-  sections.push(
-    '## 记忆与关联文档',
-    `- 专属长期记忆：[[${bot.memoryPath}]]`,
-    '- 共享全局记忆：[[memory]]',
-  )
-  for (const r of recentDocsRes.rows) {
-    if (r.path && r.path !== docPath) {
-      sections.push(`- 近期写入文档：[[${r.path}]]`)
+  const docsActive = hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')
+  if (docsActive) {
+    sections.push(
+      '## 记忆与关联文档',
+      `- 专属长期记忆：[[${bot.memoryPath}]]`,
+      '- 共享全局记忆：[[memory]]',
+    )
+    for (const r of recentDocsRes.rows) {
+      if (r.path && r.path !== docPath) {
+        sections.push(`- 近期写入文档：[[${r.path}]]`)
+      }
     }
+    sections.push('')
   }
-  sections.push('')
+
+  const cardClause = inboxActive ? `、${String(accRes.rows.length)} 张未结卡片` : ''
+  const summaryText = input.outgoingMemo
+    ? boundText(input.outgoingMemo, 1_500, '\n... [memo truncated]')
+    : `切换自 ${fromDesc} 至 ${toDesc}（保留 ${String(turns.length)} 轮上下文${cardClause}、${String(taskRes.rows.length)} 项任务）`
 
   const body = sections.join('\n')
+  // Always persist durably in permanent microkernel `bot_handoffs` first (ADR-3).
+  await hub.botHandoffs.record({
+    botId: bot.id,
+    projectId: bot.projectId ?? null,
+    fromExecutor: fromDesc,
+    toExecutor: toDesc,
+    fromSessionId: sessionId,
+    toSessionId: sessionId,
+    summaryMarkdown: body,
+    extraContext: {
+      switchId,
+      handoffMode: input.handoffMode,
+      preservedTurnCount: input.preservedTurnCount,
+      preservedLastSeq: input.preservedLastSeq,
+      ...(input.reason ? { reason: input.reason } : {}),
+    },
+    mirroredDocPath: docsActive ? docPath : null,
+    now: switchedAt,
+  }).catch((err: unknown) => {
+    hub.log.warn({ botId: bot.id, switchId, err: err instanceof Error ? err.message : String(err) }, 'failed to persist kernel bot_handoffs row')
+  })
+
+  if (!docsActive) {
+    return { docPath: '', summaryText }
+  }
+
   const deps: DocDeps = {
     db: hub.db,
     log: hub.log,
@@ -565,18 +600,15 @@ export async function writeSwitchHandoffDocument(
     )
     if (!res.ok) {
       hub.log.warn({ botId: bot.id, switchId, docPath, code: res.code, issues: res.issues }, 'switch handoff doc commit rejected')
-      return undefined
+      return { docPath: '', summaryText }
     }
-    const summaryText = input.outgoingMemo
-      ? boundText(input.outgoingMemo, 1_500, '\n... [memo truncated]')
-      : `切换自 ${fromDesc} 至 ${toDesc}（保留 ${String(turns.length)} 轮上下文、${String(accRes.rows.length)} 张未结卡片、${String(taskRes.rows.length)} 项任务）`
     return { docPath, summaryText }
   } catch (err) {
     hub.log.warn(
       { botId: bot.id, switchId, docPath, err: err instanceof Error ? err.message : String(err) },
       'switch handoff doc commit threw',
     )
-    return undefined
+    return { docPath: '', summaryText }
   }
 }
 
@@ -640,10 +672,13 @@ export async function buildPostRebindHandoffSnapshot(
     if (legacyReboundAt <= 0) return undefined
   }
 
-  const inboxRow = (await db.query<{ enabled: boolean; data_state: string }>(
-    `SELECT enabled, data_state FROM installed_plugins WHERE plugin_id = 'anywhere.inbox' LIMIT 1`,
-  ).catch(() => ({ rows: [] as Array<{ enabled: boolean; data_state: string }> }))).rows[0]
+  const pluginRows = (await db.query<{ plugin_id: string; enabled: boolean; data_state: string }>(
+    `SELECT plugin_id, enabled, data_state FROM installed_plugins WHERE plugin_id IN ('anywhere.inbox', 'anywhere.docs')`,
+  ).catch(() => ({ rows: [] as Array<{ plugin_id: string; enabled: boolean; data_state: string }> }))).rows
+  const inboxRow = pluginRows.find((r) => r.plugin_id === 'anywhere.inbox')
+  const docsRow = pluginRows.find((r) => r.plugin_id === 'anywhere.docs')
   const inboxActive = !inboxRow || (inboxRow.enabled === true && inboxRow.data_state === 'active')
+  const docsActive = !docsRow || (docsRow.enabled === true && docsRow.data_state === 'active')
 
   const [turns, accRes, taskRes] = await Promise.all([
     extractRecentConversationTurns(db, sessionId, { maxDigests: 6, maxTailEvents: 200, maxCombined: 6 }),
@@ -676,12 +711,16 @@ export async function buildPostRebindHandoffSnapshot(
       `本会话执行器已从 ${unacked.from_mode}/${unacked.from_executor_kind} 切换为 ${unacked.to_mode}/${unacked.to_executor_kind}` +
       `${unacked.reason ? `（原因：${unacked.reason}）` : ''}。以下为切换前保留的上下文与未结事项，请在此基础上无缝继续：`,
     )
-    if (unacked.handoff_doc_path) {
+    if (unacked.handoff_doc_path && docsActive) {
       lines.push(`完整交接文档：[[${unacked.handoff_doc_path}]]（如需完整背景请调用 \`doc_read\` 查阅；专属记忆在 [[${bot.memoryPath}]]）。`)
     }
     if (unacked.handoff_summary && unacked.handoff_mode === 'graceful') {
       lines.push('前任执行器交接备忘录：')
-      lines.push(boundText(unacked.handoff_summary, 1_100, '\n... [备忘录节选，完整内容见交接文档]'))
+      lines.push(boundText(
+        unacked.handoff_summary,
+        1_100,
+        docsActive && unacked.handoff_doc_path ? '\n... [备忘录节选，完整内容见交接文档]' : '\n... [备忘录节选]',
+      ))
     }
   } else {
     lines.push(`[会话执行器切换续接快照 reboundAt=${String(legacyReboundAt)}]`)
@@ -729,13 +768,18 @@ export function buildExecutorTakeoverWakeText(input: {
   handoffDocPath?: string | undefined
   memoryPath: string
   reason?: string | undefined
+  docsEnabled?: boolean | undefined
+  inboxEnabled?: boolean | undefined
 }): string {
+  const docsOn = input.docsEnabled !== false
+  const inboxOn = input.inboxEnabled !== false
+  const readLine = docsOn && input.handoffDocPath
+    ? `请先调用 \`anywhere-memory\` 的 \`doc_read\` 阅读交接文档 \`${input.handoffDocPath}\`（[[${input.handoffDocPath}]]），并调用 \`memory_read\` 确认长期记忆（[[${input.memoryPath}]]），掌握前任交接内容、进行中的事项${inboxOn ? '、未结收件箱卡片' : ''}和用户约定。`
+    : `请先调用 \`anywhere-memory\` 的 \`memory_read\` 阅读长期记忆并吸收上方的切换交接快照，掌握当前进行中的事项${inboxOn ? '与未结卡片' : ''}。`
   return [
     `[执行器切换接管通知 · switchId=${input.switchId}]`,
     `你已正式接任「${input.botName}」的执行器（由 ${input.fromLabel} 切换至 ${input.toLabel}）${input.reason ? `，原因：${input.reason}` : ''}。`,
-    input.handoffDocPath
-      ? `请先调用 \`anywhere-memory\` 的 \`doc_read\` 阅读交接文档 \`${input.handoffDocPath}\`（[[${input.handoffDocPath}]]），并调用 \`memory_read\` 确认长期记忆（[[${input.memoryPath}]]），掌握前任交接内容、进行中的事项、未结收件箱卡片和用户约定。`
-      : `请先调用 \`anywhere-memory\` 的 \`memory_read\` 阅读长期记忆（[[${input.memoryPath}]]）并吸收上方的切换交接快照，掌握当前进行中的事项与未结卡片。`,
-    '完成阅读吸收后，请用 2~4 句简明扼要的话直接向用户确认已完成交接（说明当前执行器身份、是否已读交接文档、当前进行中事项/未结卡片概况，或说明暂无待处理事项），不要输出 `[NO_REPLY]`，也不要长篇寒暄或调用派单/发卡工具。',
+    readLine,
+    `完成阅读吸收后，请用 2~4 句简明扼要的话直接向用户确认已完成交接（说明当前执行器身份、当前进行中事项${inboxOn ? '/未结卡片' : ''}概况，或说明暂无待处理事项），不要输出 \`[NO_REPLY]\`，也不要长篇寒暄或调用派单工具。`,
   ].join('\n')
 }

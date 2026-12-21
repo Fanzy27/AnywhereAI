@@ -37,8 +37,27 @@ export class McpServer {
         case 'initialize': {
           const want = (params as { protocolVersion?: string } | undefined)?.protocolVersion
           const v = (MCP_VERSIONS as readonly string[]).includes(want ?? '') ? (want as string) : MCP_VERSIONS[0]
-          return { jsonrpc: '2.0', id: id ?? null, result: { protocolVersion: v, capabilities: { tools: { listChanged: false } }, serverInfo: this.info,
-            instructions: 'AnywhereAI Hub MCP control-plane tools (strict per-role whitelists). Stewards (Chief / Project Bots in delegate_only stance) orchestrate via session_list/agent_send/project_dispatch/agent_ask/todo_add/review_request and MUST delegate project code reading, research, edits, and shell commands to execution sessions instead of running them directly. Vault Markdown docs and Bot memory are accessed via anywhere-memory MCP (memory_read/memory_write/doc_list/doc_read/doc_write) on isolated/diskless executors, or via local Vault on built-in DSH. Creating/backfilling todos uses MCP todo_add directly when authorized. Errors are {ok:false, code, retryable, hint}.' } }
+          const flags = typeof this.router.getActivePluginFlags === 'function'
+            ? this.router.getActivePluginFlags()
+            : { docs: true, daily: true, inbox: true, sources: true, reports: true }
+          const orchTools = ['session_list', 'agent_send', 'project_dispatch', 'agent_ask']
+          if (flags.daily) orchTools.push('todo_add')
+          if (flags.inbox) orchTools.push('review_request')
+          else orchTools.push('ask_user')
+          const memDesc = flags.docs
+            ? 'Vault Markdown docs and Bot memory are accessed via anywhere-memory MCP (memory_read/memory_write/doc_list/doc_read/doc_write) on isolated/diskless executors, or via local Vault on built-in DSH.'
+            : 'Bot persistent KV memory is accessed via anywhere-memory MCP (memory_read/memory_write).'
+          const todoDesc = flags.daily ? ' Creating/backfilling todos uses MCP todo_add directly when authorized.' : ''
+          return {
+            jsonrpc: '2.0',
+            id: id ?? null,
+            result: {
+              protocolVersion: v,
+              capabilities: { tools: { listChanged: false } },
+              serverInfo: this.info,
+              instructions: `AnywhereAI Hub MCP control-plane tools (strict per-role whitelists). Stewards (Chief / Project Bots in delegate_only stance) orchestrate via ${orchTools.join('/')} and MUST delegate project code reading, research, edits, and shell commands to execution sessions instead of running them directly. ${memDesc}${todoDesc} Errors are {ok:false, code, retryable, hint}.`,
+            },
+          }
         }
         case 'ping': return isNotification ? undefined : { jsonrpc: '2.0', id, result: {} }
         case 'resources/list': return isNotification ? undefined : { jsonrpc: '2.0', id, result: { resources: [] } }

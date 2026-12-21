@@ -136,6 +136,13 @@ export type WorkspaceAllocationProgressEvent = {
   at?: number
 }
 
+export type PluginsChangedEvent = {
+  type: 'plugins_changed'
+  pluginId?: string
+  action?: 'installed' | 'enabled' | 'disabled' | 'uninstalled'
+  at?: number
+}
+
 type FrameListener = (frame: ClientFrame) => void
 type StateListener = (state: ClientStreamState, info: ClientStreamInfo) => void
 type PresenceListener = (frame: DevicePresenceFrame) => void
@@ -144,6 +151,7 @@ type ProjectListener = (ev: ProjectStreamEvent) => void
 type AgentPreferencesListener = (ev: AgentPreferencesUpdatedEvent) => void
 type BotStreamListener = (ev: BotStreamEvent) => void
 type WorkspaceAllocationProgressListener = (ev: WorkspaceAllocationProgressEvent) => void
+type PluginsChangedListener = (ev: PluginsChangedEvent) => void
 export type ResetListener = (seq?: number) => void
 
 const FRAME_TYPES = [
@@ -165,6 +173,7 @@ const FRAME_TYPES = [
   'bot_registry_updated',
   'bot_circuit_breaker',
   'workspace_allocation_progress',
+  'plugins_changed',
   'closing',
 ] as const
 const CONNECT_TIMEOUT_MS = 12_000
@@ -254,6 +263,7 @@ export class ClientEventStream {
   private readonly agentPrefListeners = new Set<AgentPreferencesListener>()
   private readonly botListeners = new Set<BotStreamListener>()
   private readonly workspaceAllocationListeners = new Set<WorkspaceAllocationProgressListener>()
+  private readonly pluginListeners = new Set<PluginsChangedListener>()
   private readonly resetListeners = new Set<ResetListener>()
   private readonly waiters: (() => void)[] = []
   private readonly openSse: typeof openFetchSse
@@ -633,6 +643,11 @@ export class ClientEventStream {
     this.workspaceAllocationListeners.add(fn)
     return () => { this.workspaceAllocationListeners.delete(fn) }
   }
+  /** The hub says installed plugin lifecycle changed (`installed` / `enabled` / `disabled` / `uninstalled`); clients should refresh `/api/v1/plugins`. */
+  subscribePlugins(fn: PluginsChangedListener): () => void {
+    this.pluginListeners.add(fn)
+    return () => { this.pluginListeners.delete(fn) }
+  }
   /** Hub-wide `reset` (no `sessionId`) or `snapshot_required` arrived; listeners should realign caches via snapshots. */
   subscribeReset(fn: ResetListener): () => void { this.resetListeners.add(fn); return () => { this.resetListeners.delete(fn) } }
   onState(fn: StateListener): () => void { this.states.add(fn); return () => { this.states.delete(fn) } }
@@ -942,6 +957,16 @@ export class ClientEventStream {
         ...(typeof msg.at === 'number' ? { at: msg.at } : {}),
       }
       for (const fn of this.workspaceAllocationListeners) { try { fn(ev) } catch { /* isolate bad listener */ } }
+      return
+    }
+    if (msg.type === 'plugins_changed') {
+      const ev: PluginsChangedEvent = {
+        type: 'plugins_changed',
+        ...(typeof msg.pluginId === 'string' ? { pluginId: msg.pluginId } : {}),
+        ...(typeof msg.action === 'string' ? { action: msg.action as PluginsChangedEvent['action'] } : {}),
+        ...(typeof msg.at === 'number' ? { at: msg.at } : {}),
+      }
+      for (const fn of this.pluginListeners) { try { fn(ev) } catch { /* isolate bad listener */ } }
       return
     }
     if (msg.type === 'subscribed') return

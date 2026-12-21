@@ -25,7 +25,7 @@ import { DraftEmitter } from './adapters/emitter.ts'
 import { LeaseStore } from './leases.ts'
 import { SessionQueue, effectiveQueueText, type QueueEntry } from './queue.ts'
 import { buildNodeInjectionAck, formatContextEnvelope, splitContextEnvelopePrefix, stripContextEnvelopePrefix } from './bot-runtime-client.ts'
-import { deriveHubHttpBase, extractNonMcpNativeTools, materializeBotExecutorSandbox, probeLiveMcpServerTools, resolveBotWorkingDir, type ResolvedBotRuntime } from './bot-executor-isolation.ts'
+import { deriveHubHttpBase, extractNonMcpNativeTools, isBotRuntimeReadOnlyClamped, materializeBotExecutorSandbox, probeLiveMcpServerTools, resolveBotWorkingDir, type ResolvedBotRuntime } from './bot-executor-isolation.ts'
 import {
   buildDynamicCliAgent,
   buildHostCliSearchDirs,
@@ -247,6 +247,8 @@ export interface DeviceNodeOptions {
   nodeMeta?: Record<string, unknown>
   /** Optional remote filesystem bridge for relayed virtual devices (e.g. SSH stdio relay). */
   remoteFs?: RemoteFsBridge
+  /** Callback invoked when Core pushes plugin enable/disable state (`node.plugin.sync`), e.g. toggling `VaultReplica` for `anywhere.docs`. */
+  onPluginSync?: (plugins: ParamsOf<'node.plugin.sync'>['plugins']) => Promise<{ vaultReplicaState?: string } | void> | { vaultReplicaState?: string } | void
   /** Optional remote terminal controller for relayed virtual devices. */
   remoteTerminals?: TerminalController
   /** Optional remote external-session discovery/import bridge for relayed virtual devices. */
@@ -684,6 +686,7 @@ export class DeviceNode {
   readonly terminals: TerminalController
   readonly ownership: ProviderOwnershipJournal
   readonly localSources: LocalSourceManager
+  private docsPluginEnabled = true
   readonly sharedSkillsDir: string
   readonly attachments: AttachmentCache
   private readonly sessionsFile: string
@@ -3989,10 +3992,12 @@ export class DeviceNode {
         system: r.botRuntime
           ? (r.botRuntime.systemContract ?? (
             r.botRuntime.executionStance === 'delegate_only'
-              ? 'You are an isolated AnywhereAI Steward Bot (`delegate_only`). Never directly read repository code, run research, edit business code, or execute shell commands — inspect history via `anywhere` MCP `session_list` and dispatch work via `project_dispatch` / `agent_send`, and use `anywhere-memory` MCP for Vault memory and documents.'
+              ? 'You are an isolated AnywhereAI Steward Bot (`delegate_only`). Never directly read repository code, run research, edit business code, or execute shell commands — inspect history via `anywhere` MCP `session_list` and dispatch work via `project_dispatch` / `agent_send`, and use `anywhere-memory` MCP for Bot memory.'
               : 'You are an isolated AnywhereAI Bot executor. Use your native tools on normal project/workspace paths and authorized MCP tools (`anywhere`, `anywhere-memory`, and bound external MCPs) for platform collaboration, while never accessing sensitive host credential/config/rc paths or unauthorized personal MCP servers.'
           ))
-          : `Shared Markdown document library: ${JSON.stringify(this.o.locations.vault.path)}. Use native file/search/edit tools to maintain .md files. Read root and target directory AGENTS.md first. When adding a todo with background, steps, or acceptance criteria, also create a companion detail note (<todo-doc>/<slug>.md, type: note) and link it on the task line via [[<todo-doc>/<slug>|详情]]. Changes are validated and synchronized by AnywhereAI; protected guides/system documents require user approval. Do not bypass validation or approval.`,
+          : (this.docsPluginEnabled
+              ? `Shared Markdown document library: ${JSON.stringify(this.o.locations.vault.path)}. Use native file/search/edit tools to maintain .md files. Read root and target directory AGENTS.md first. Changes are validated and synchronized by AnywhereAI; protected guides/system documents require user approval. Do not bypass validation or approval.`
+              : undefined),
       })
     } catch (err) {
       if (isRuntimeAuthFailure(err) && !r.botRuntime?.providerAuth) {
@@ -4837,6 +4842,18 @@ export class DeviceNode {
       // catalogue as any other agent), while permissions are applied via native DSH modeId (`danger-full-access` /
       // `workspace-write` / `read-only`) without CLI directory/write-lease changes.
       if (isSuper && (p.permissionMode !== undefined || p.cwd !== undefined || p.noProject !== undefined)) throw new ProtocolError('E_FORBIDDEN', 'Super Agent permissions and directory are configured on its host')
+      if (r.botRuntime && isBotRuntimeReadOnlyClamped(r.botRuntime)) {
+        const reqModeTier = p.modeId
+          ? (tierForNativeMode(r.agent.kind, cleanModeId(p.modeId) ?? '') ?? tierForNativeMode(r.agent.adapter.kind, cleanModeId(p.modeId) ?? ''))
+          : undefined
+        if (
+          (p.permissionMode !== undefined && p.permissionMode !== 'read')
+          || p.planMode === false
+          || (typeof p.modeId === 'string' && p.modeId.trim() !== '' && reqModeTier !== 'read')
+        ) {
+          throw new ProtocolError('E_FORBIDDEN', 'cannot escalate permissions on a read-only locked Bot session')
+        }
+      }
       const oldCwd = r.meta.cwd ?? this.o.locations.workspace.path
       const oldPermission = r.meta.permissionMode ?? (r.meta.writes ? 'write' : 'read')
       const nextCwd = p.cwd === undefined ? oldCwd : p.cwd === null ? await this.validateCwd(this.o.locations.workspace.path) : await this.validateCwd(p.cwd)
@@ -5218,7 +5235,10 @@ export class DeviceNode {
         ? materializeBotExecutorSandbox({
             dataDir: this.o.stateDir,
             hubUrl: this.o.hubUrl,
-            runtime: p.botRuntime,
+            runtime: {
+              ...p.botRuntime,
+              docsEnabled: p.botRuntime.docsEnabled ?? this.docsPluginEnabled,
+            },
             ...(p.cwd ? { cwd: p.cwd } : {}),
             ...(p.pluginMcp ? { pluginMcpServerName: p.pluginMcp.serverName || 'aa' } : {}),
             parentEnv: this.o.cliAgentHost?.enabled
@@ -5309,8 +5329,13 @@ export class DeviceNode {
       const detectedGitCommonDir = nextBotRuntime ? undefined : resolveGitCommonRoot(cwd)
       if (detectedGitCommonDir) meta.gitCommonDir = detectedGitCommonDir
       else delete meta.gitCommonDir
-      meta.writes = p.writes
-      meta.permissionMode = permissionMode
+      const botClampedReadOnly = Boolean(nextBotRuntime && isBotRuntimeReadOnlyClamped(nextBotRuntime))
+      meta.writes = botClampedReadOnly ? false : p.writes
+      meta.permissionMode = botClampedReadOnly ? 'read' : permissionMode
+      if (botClampedReadOnly && nextBotRuntime?.permissionModeId) {
+        meta.modeId = nextBotRuntime.permissionModeId
+        meta.planMode = nextBotRuntime.permissionModeId === 'plan'
+      }
       meta.noProject = p.noProject ?? existing?.meta.noProject ?? false
       // Resuming/attaching a CLI session the device discovered: reuse the engine's real name instead of a placeholder.
       if (existing === undefined && p.engineRef !== undefined && (meta.titleSource === 'default' || meta.titleSource === 'auto')) {
@@ -5375,7 +5400,9 @@ export class DeviceNode {
           || prevBotRuntime?.permissionMode !== nextBotRuntime.permissionMode
           || prevBotRuntime?.permissionModeId !== nextBotRuntime.permissionModeId
           || prevBotRuntime?.executionStance !== nextBotRuntime.executionStance
+          || prevBotRuntime?.nativeToolPolicy !== nextBotRuntime.nativeToolPolicy
           || prevBotRuntime?.codeWritePolicy !== nextBotRuntime.codeWritePolicy
+          || prevBotRuntime?.docsEnabled !== nextBotRuntime.docsEnabled
         )),
       )
       // An explicit model/effort/mode/agent/botRuntime change on open reopens the engine session cleanly.
@@ -6055,6 +6082,47 @@ export class DeviceNode {
     L.handle('node.source.probe', (async (p: ParamsOf<'node.source.probe'>) => this.localSources.probe(p)) as never)
     L.handle('node.source.sync', (async (p: ParamsOf<'node.source.sync'>) => this.localSources.sync(p)) as never)
     L.handle('node.source.watch', (async (p: ParamsOf<'node.source.watch'>) => ({ watching: this.localSources.setWatches(p.sources) })) as never)
+    L.handle('node.plugin.sync', (async (p: ParamsOf<'node.plugin.sync'>) => {
+      const applied: string[] = []
+      for (const [pluginId, state] of Object.entries(p.plugins ?? {})) {
+        applied.push(pluginId)
+        if (pluginId === 'anywhere.docs') {
+          this.docsPluginEnabled = state.enabled === true
+          for (const rec of this.recs.values()) {
+            if (!rec.botRuntime) continue
+            const nextDocs = this.docsPluginEnabled
+            const clampedNow = !nextDocs && rec.botRuntime.codeWritePolicy === 'vault_only'
+            rec.botRuntime = {
+              ...rec.botRuntime,
+              docsEnabled: nextDocs,
+              ...(clampedNow
+                ? {
+                    codeWritePolicy: 'read_only',
+                    permissionMode: 'read',
+                    nativeToolPolicy: rec.botRuntime.nativeToolPolicy === 'deny_all' ? 'deny_all' : 'readonly_sandbox',
+                  }
+                : {}),
+            }
+            if (clampedNow) {
+              rec.meta.permissionMode = 'read'
+              rec.meta.writes = false
+              if (rec.session && rec.meta.state === 'idle') {
+                rec.off?.()
+                await rec.session.close().catch(() => undefined)
+                rec.session = undefined
+              }
+            }
+          }
+        }
+      }
+      const res = await this.o.onPluginSync?.(p.plugins ?? {})
+      return {
+        applied,
+        ...(res && typeof res === 'object' && typeof res.vaultReplicaState === 'string'
+          ? { vaultReplicaState: res.vaultReplicaState }
+          : {}),
+      }
+    }) as never)
     L.onNotification('node.session.title_sync', (raw) => {
       const p = raw as { sessionId?: unknown; title?: unknown }
       if (typeof p?.sessionId !== 'string' || typeof p?.title !== 'string') return

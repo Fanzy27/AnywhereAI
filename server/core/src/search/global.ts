@@ -265,6 +265,9 @@ export async function runGlobalSearch(
     docs: GlobalSearchDocHit[]
   }> => {
     if (!types.has('doc')) return { docsMode: 'fts', docsDegradedReason: undefined, docs: [] }
+    if (!deps.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) {
+      return { docsMode: 'fts', docsDegradedReason: undefined, docs: [] }
+    }
     const res = await searchDocs(deps.hub.db, q, {
       limit,
       tokenize: deps.tokenize,
@@ -528,6 +531,7 @@ export async function runGlobalSearch(
       }
     }
     // Always exclude sealed/ and agent_access='none' documents regardless of includeSealed
+    if (!deps.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) return todos
     const todoDocs = await cachedDocItems(deps.hub.db, 'todo',
       `body LIKE '%[ ]%' OR body LIKE '%[x]%' OR body LIKE '%[X]%'`,
       (path, body) => {
@@ -591,6 +595,7 @@ export async function runGlobalSearch(
       }
     }
     // Always exclude sealed/ and agent_access='none' documents regardless of includeSealed
+    if (!deps.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) return events
     const eventDocs = await cachedDocItems(deps.hub.db, 'event',
       `path LIKE 'calendar/%' OR body LIKE '%<!-- event:%'`,
       (path, body) => parseEvents(path, body))

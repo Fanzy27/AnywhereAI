@@ -10,6 +10,7 @@
 import { useSyncExternalStore, type ComponentType } from 'react'
 import {
   fetchPlugins,
+  onPluginMutated,
   type LocalizedText,
   type PluginDraftSessionOptionView,
   type PluginLinkSchemeView,
@@ -69,6 +70,18 @@ export interface RegisteredAutonomySubCard {
   order: number
 }
 
+export interface RegisteredStarterPrompt {
+  id: string
+  pluginId: string
+  title: LocalizedText
+  subtitle: LocalizedText
+  promptText: LocalizedText
+  icon?: string
+  order?: number
+  actionKind?: 'prefill_prompt' | 'navigate'
+  route?: string
+}
+
 export interface UiContributionSnapshot {
   loadedFromHub: boolean
   hubUrl: string | null
@@ -80,6 +93,7 @@ export interface UiContributionSnapshot {
   linkSchemes: readonly RegisteredLinkSchemeContribution[]
   settingsSections: readonly RegisteredSettingsSection[]
   autonomySubCards: readonly RegisteredAutonomySubCard[]
+  starterPrompts: readonly RegisteredStarterPrompt[]
   serverManifest: PluginUiManifestSnapshot | null
 }
 
@@ -88,6 +102,7 @@ const DEFAULT_ENABLED_BUILTINS = [
   'anywhere.sources',
   'anywhere.inbox',
   'anywhere.daily',
+  'anywhere.docs',
 ] as const
 
 const inspectorTabMap = new Map<string, RegisteredInspectorTab>()
@@ -96,6 +111,7 @@ const workspaceViewerMap = new Map<string, RegisteredWorkspaceViewer>()
 const linkSchemeMap = new Map<string, RegisteredLinkSchemeContribution>()
 const settingsSectionMap = new Map<string, RegisteredSettingsSection>()
 const autonomySubCardMap = new Map<string, RegisteredAutonomySubCard>()
+const starterPromptMap = new Map<string, RegisteredStarterPrompt>()
 let enabledSet = new Set<string>(DEFAULT_ENABLED_BUILTINS)
 let disabledSet = new Set<string>()
 let loadedFromHub = false
@@ -164,6 +180,21 @@ export function getUiContributionsSnapshot(): UiContributionSnapshot {
     }
   }
   const linkSchemes = [...mergedSchemes.values()].sort((a, b) => a.scheme.localeCompare(b.scheme))
+  const mergedStarters = new Map<string, RegisteredStarterPrompt>()
+  for (const sp of starterPromptMap.values()) {
+    if (sp.pluginId === 'kernel' || isPluginEnabled(sp.pluginId)) {
+      mergedStarters.set(`${sp.pluginId}:${sp.id}`, sp)
+    }
+  }
+  for (const sp of serverManifest?.starterPrompts ?? []) {
+    if (isPluginEnabled(sp.pluginId)) {
+      const key = `${sp.pluginId}:${sp.id}`
+      if (!mergedStarters.has(key)) mergedStarters.set(key, sp)
+    }
+  }
+  const starterPrompts = [...mergedStarters.values()].sort(
+    (a, b) => (a.order ?? 50) - (b.order ?? 50) || `${a.pluginId}:${a.id}`.localeCompare(`${b.pluginId}:${b.id}`),
+  )
   cachedSnapshot = {
     loadedFromHub,
     hubUrl: loadedHubUrl,
@@ -175,6 +206,7 @@ export function getUiContributionsSnapshot(): UiContributionSnapshot {
     linkSchemes,
     settingsSections: sections,
     autonomySubCards,
+    starterPrompts,
     serverManifest,
   }
   return cachedSnapshot
@@ -214,6 +246,7 @@ export function resetUiContributionsForTest(): void {
   linkSchemeMap.clear()
   settingsSectionMap.clear()
   autonomySubCardMap.clear()
+  starterPromptMap.clear()
   refreshSeq++
   inFlightRefresh = null
   enabledSet = new Set(DEFAULT_ENABLED_BUILTINS)
@@ -256,6 +289,18 @@ export function registerAutonomySubCard(card: RegisteredAutonomySubCard): () => 
   return () => {
     if (autonomySubCardMap.get(card.id) === card) {
       autonomySubCardMap.delete(card.id)
+      emit()
+    }
+  }
+}
+
+export function registerStarterPrompt(prompt: RegisteredStarterPrompt): () => void {
+  const key = `${prompt.pluginId}:${prompt.id}`
+  starterPromptMap.set(key, prompt)
+  emit()
+  return () => {
+    if (starterPromptMap.get(key) === prompt) {
+      starterPromptMap.delete(key)
       emit()
     }
   }
@@ -433,7 +478,7 @@ function resetPluginStateToDefaults(): void {
 }
 
 /** Sync plugin enabled/disabled state & UI manifest from Core (`GET /api/v1/plugins`). */
-export async function refreshPluginsFromHub(): Promise<void> {
+export async function refreshPluginsFromHub(opts?: { force?: boolean }): Promise<void> {
   const hub = getHub()
   if (!hub) {
     refreshSeq++
@@ -444,7 +489,7 @@ export async function refreshPluginsFromHub(): Promise<void> {
     return
   }
   const hubKey = `${hub.url}\0${hub.token}`
-  if (inFlightRefresh && inFlightRefresh.hubKey === hubKey) {
+  if (!opts?.force && inFlightRefresh && inFlightRefresh.hubKey === hubKey) {
     return inFlightRefresh.promise
   }
   // If switching to a different Hub while an earlier Hub's state is cached, clear stale state immediately.
@@ -476,6 +521,10 @@ export async function refreshPluginsFromHub(): Promise<void> {
   return task
 }
 
+onPluginMutated(() => {
+  void refreshPluginsFromHub({ force: true })
+})
+
 export function useUiContributions(): UiContributionSnapshot {
   return useSyncExternalStore(subscribeUiContributions, getUiContributionsSnapshot, getUiContributionsSnapshot)
 }
@@ -486,4 +535,38 @@ export function usePluginEnabled(pluginId: string): boolean {
   if (snap.enabledPluginIds.has(pluginId)) return true
   if (!snap.loadedFromHub && pluginId.startsWith('anywhere.')) return true
   return false
+}
+
+/**
+ * Adaptive Today surface predicate (`0.2.0` Phase 4):
+ * Returns true if `anywhere.daily` is active OR any enabled plugin contributes `homeWidgets` in the
+ * synced plugin UI manifest. When all Today-contributing plugins/widgets are disabled/uninstalled,
+ * `#/today` automatically hides from nav/command-palette/mobile tabs and redirects to `#/chat`.
+ */
+export function hasActiveTodayWidgets(snap: UiContributionSnapshot = getUiContributionsSnapshot()): boolean {
+  if (isEnabledInSnapshot('anywhere.daily', snap)) return true
+  if (snap.serverManifest?.homeWidgets?.some((w) => isEnabledInSnapshot(w.pluginId, snap))) return true
+  return false
+}
+
+export function useHasActiveTodayWidgets(): boolean {
+  const snap = useUiContributions()
+  return hasActiveTodayWidgets(snap)
+}
+
+/**
+ * Pure adaptive fallback route resolver (`0.2.0` Phase 4):
+ * Smoothly redirects disabled plugin surfaces (`today`, `calendar`, `docs`, `inbox`, `sources`) to `'chat'`
+ * so disabling/uninstalling plugins never leaves users on empty, broken, or 404 routes.
+ */
+export function resolveAdaptiveFallbackRoute(
+  page: string,
+  snap: UiContributionSnapshot = getUiContributionsSnapshot(),
+): 'chat' | null {
+  if (page === 'today' && !hasActiveTodayWidgets(snap)) return 'chat'
+  if (page === 'calendar' && !isEnabledInSnapshot('anywhere.daily', snap)) return 'chat'
+  if (page === 'docs' && !isEnabledInSnapshot('anywhere.docs', snap)) return 'chat'
+  if (page === 'inbox' && !isEnabledInSnapshot('anywhere.inbox', snap)) return 'chat'
+  if (page === 'sources' && !isEnabledInSnapshot('anywhere.sources', snap)) return 'chat'
+  return null
 }

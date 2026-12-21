@@ -1,7 +1,7 @@
 {
   "name": "@anywhereai/plugin-sdk",
-  "version": "0.1.9",
-  "description": "AnywhereAI AI-Native Plugin SDK: definePlugin(), typed Manifest/Tool/Prompt/BotTemplate/SDUI v1 builders and static validators.",
+  "version": "1.0.0",
+  "description": "AnywhereAI AI-Native Plugin SDK (v1.0.0 frozen): definePlugin(), typed Manifest/Tool/Prompt/BotTemplate/SDUI v1/Migration builders and static validators.",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",

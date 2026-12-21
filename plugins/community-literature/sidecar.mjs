@@ -212,6 +212,61 @@ function handleHttp(params) {
   return { ok: false, code: 'E_NOT_FOUND', message: `unhandled route ${method} /${path}` }
 }
 
+function handleMigrationExport() {
+  const list = [...papers.values()].map((p) => ({ ...p }))
+  return {
+    payload: {
+      papers: list,
+      annotations: annotations.map((a) => ({ ...a })),
+    },
+    counts: {
+      papers: list.length,
+      annotations: annotations.length,
+    },
+  }
+}
+
+function handleMigrationImport(params) {
+  const mode = params?.mode === 'replace' ? 'replace' : 'merge'
+  const dryRun = params?.dryRun === true
+  const payload = (params?.payload && typeof params.payload === 'object' && !Array.isArray(params.payload)) ? params.payload : {}
+  const inPapers = Array.isArray(payload.papers)
+    ? payload.papers.filter((p) => p && typeof p === 'object' && typeof p.id === 'string' && typeof p.title === 'string').slice(0, 500)
+    : []
+  const inAnns = Array.isArray(payload.annotations)
+    ? payload.annotations.filter((a) => a && typeof a === 'object' && typeof a.id === 'string' && typeof a.paperId === 'string').slice(0, 500)
+    : []
+  if (!dryRun) {
+    if (mode === 'replace') {
+      papers.clear()
+      annotations.length = 0
+    }
+    for (const p of inPapers) {
+      papers.set(p.id, { ...p })
+    }
+    const annById = new Map(annotations.map((a) => [a.id, a]))
+    for (const a of inAnns) annById.set(a.id, { ...a })
+    annotations.length = 0
+    for (const a of [...annById.values()].slice(-500)) annotations.push(a)
+  }
+  return {
+    imported: {
+      papers: inPapers.length,
+      annotations: inAnns.length,
+    },
+  }
+}
+
+function handleMigrationFullResync() {
+  return {
+    ok: true,
+    resynced: {
+      papers: papers.size,
+      annotations: annotations.length,
+    },
+  }
+}
+
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
 rl.on('line', (raw) => {
   const line = raw.trim()
@@ -256,6 +311,15 @@ rl.on('line', (raw) => {
         return
       case 'http.handle':
         writeJson({ jsonrpc: '2.0', id, result: handleHttp(msg.params) })
+        return
+      case 'migration.export':
+        writeJson({ jsonrpc: '2.0', id, result: handleMigrationExport() })
+        return
+      case 'migration.import':
+        writeJson({ jsonrpc: '2.0', id, result: handleMigrationImport(msg.params) })
+        return
+      case 'migration.fullResync':
+        writeJson({ jsonrpc: '2.0', id, result: handleMigrationFullResync() })
         return
       default:
         writeJson({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } })

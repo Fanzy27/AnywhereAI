@@ -332,5 +332,8 @@ export default {
   "plugins.disabled.inboxBody": "你已禁用或卸载 anywhere.inbox；核心审批、提问与人工接管仍可在顶栏「待你处理」抽屉中正常使用。",
   "plugins.disabled.dailyTitle": "日常与日历插件已停用",
   "plugins.disabled.dailyBody": "你已禁用或卸载 anywhere.daily；前往「设置 › 插件」重新启用即可恢复今日工作台、待办与日历同步。",
+  "plugins.disabled.docsTitle": "文档与知识库插件已停用",
+  "plugins.disabled.docsBody": "你已禁用或卸载 anywhere.docs；Bot 长期记忆已自动回退至内核持久 KV 存储，前往「设置 › 插件」重新启用即可恢复文档与知识库。",
   "plugins.disabled.manageAction": "前往管理插件",
+  "plugins.adaptive.inboxOnlyBody": "待处理的提案、审批与验收卡片已汇总至收件箱，随时可前往处理。",
 } as Record<string, string>

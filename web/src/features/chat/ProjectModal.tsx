@@ -19,6 +19,7 @@ import type {
 import type { AgentModeDecl, ProjectCodeWritePolicy } from '../../lib/api/protocol'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
+import { usePluginEnabled } from '../../kernel/uiRegistry'
 import { projectConfigDocPath } from '../../lib/projectConfig'
 import { hubClient, getHub, hubKey, stableHubKey } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
@@ -138,11 +139,12 @@ export function ProjectModal({
   const [browserOpen, setBrowserOpen] = useState(false)
   const [selectedExistingIds, setSelectedExistingIds] = useState<Set<string>>(() => new Set())
 
+  const docsEnabled = usePluginEnabled('anywhere.docs')
   const [enableBot, setEnableBot] = useState(() => (mode === 'edit' && project ? project.hasBot : true))
   const [botName, setBotName] = useState('')
   const [botNameTouched, setBotNameTouched] = useState(false)
   const [defaultAgentId, setDefaultAgentId] = useState(() => (mode === 'edit' && project ? (project.defaultAgentId ?? '') : ''))
-  const [docMode, setDocMode] = useState<ProjectDocMode>(() => (mode === 'edit' && project && project.docPath === null ? 'none' : 'create_template'))
+  const [docMode, setDocMode] = useState<ProjectDocMode>(() => (!docsEnabled || (mode === 'edit' && project && project.docPath === null) ? 'none' : 'create_template'))
   const [docModeTouched, setDocModeTouched] = useState(() => mode === 'edit' && project?.docPath === null)
   const [docPath, setDocPath] = useState(() => (mode === 'edit' && project ? (project.docPath ?? '') : ''))
 
@@ -280,8 +282,8 @@ export function ProjectModal({
     setBotNameTouched(false)
     setDefaultAgentId('')
     setDocModeTouched(false)
-    setDocMode('create_template')
-    setDocPath(derivedName ? `projects/${slugifyProjectName(derivedName)}/index` : '')
+    setDocMode(docsEnabled ? 'create_template' : 'none')
+    setDocPath(docsEnabled && derivedName ? `projects/${slugifyProjectName(derivedName)}/index` : '')
     setAvatar(suggestBotAvatar(derivedName, '', takenAvatars))
     setAvatarTouched(false)
     setAutonomyMode('auto_low_risk')
@@ -981,6 +983,7 @@ export function ProjectModal({
             maxLength={80}
           />
 
+          {docsEnabled && (
           <div className="prj-doc-selector">
             <label className="field-label">{t('projects.modal.docLabel')}</label>
             <div className="prj-doc-tabs" role="radiogroup" aria-label={t('projects.modal.docLabel')}>
@@ -1036,6 +1039,7 @@ export function ProjectModal({
               </div>
             )}
           </div>
+          )}
 
           {(existingBotId ? mcpServers.length > 0 : mcpServers.some((s) => s.enabled)) && (
             <div className="prj-modal-field">
@@ -1065,7 +1069,7 @@ export function ProjectModal({
           )}
         </div>
       ) : (
-        plainDocOptions.length > 0 && (
+        docsEnabled && plainDocOptions.length > 0 && (
           <div className="prj-modal-field">
             <label className="field-label" htmlFor="prj-plain-doc">{t('projects.modal.plainDocOptional')}</label>
             <SelectField
@@ -1090,17 +1094,28 @@ export function ProjectModal({
     </>
   )
 
+  const availableCodeWritePolicies: readonly ProjectCodeWritePolicy[] = docsEnabled
+    ? (['project_code', 'repo_markdown', 'vault_only'] as const)
+    : ((codeWritePolicy === 'vault_only' || (mode === 'edit' && project?.codeWritePolicy === 'vault_only'))
+        ? (['project_code', 'repo_markdown', 'vault_only'] as const)
+        : (['project_code', 'repo_markdown'] as const))
+
   const codeWritePolicyField = (
     <div className="prj-modal-field" data-testid="project-code-write-policy">
       <span className="field-label">{t('projects.modal.codeWritePolicyTitle')}</span>
+      {!docsEnabled && codeWritePolicy === 'vault_only' && (
+        <div className="prj-policy-warn" role="status" data-testid="vault-only-readonly-banner">
+          {t('projects.codeWritePolicy.vaultOnlyLockedNotice')}
+        </div>
+      )}
       <div className="prj-policy-opts" role="radiogroup" aria-label={t('projects.modal.codeWritePolicyTitle')}>
-        {(['project_code', 'repo_markdown', 'vault_only'] as const).map((policy) => (
+        {availableCodeWritePolicies.map((policy) => (
           <button
             key={policy}
             type="button"
             role="radio"
             aria-checked={codeWritePolicy === policy}
-            disabled={busy}
+            disabled={busy || (!docsEnabled && policy === 'vault_only')}
             data-testid={`code-write-policy-${policy}`}
             className={cx('prj-policy-opt', codeWritePolicy === policy && 'is-active')}
             onClick={() => setCodeWritePolicy(policy)}

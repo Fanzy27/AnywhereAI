@@ -128,7 +128,30 @@ export interface PluginUiManifestSnapshot {
     defaultSize: string
     sdui?: SduiViewSpec
   }>
+  starterPrompts?: Array<{
+    pluginId: string
+    id: string
+    title: LocalizedText
+    subtitle: LocalizedText
+    promptText: LocalizedText
+    icon?: string
+    order?: number
+    actionKind?: 'prefill_prompt' | 'navigate'
+    route?: string
+  }>
   pluginRuntimeWeb?: Record<string, { slug: string; trustTier: PluginTrustTier; tier: string; hasWebAssets: boolean }>
+}
+
+export interface PluginMigrationBundleView {
+  formatVersion: 'aa-plugin-migration/1'
+  pluginId: string
+  pluginVersion: string
+  schemaVersion: number
+  exportedAt: number
+  includeSensitive: boolean
+  checksumSha256: string
+  counts?: Record<string, number>
+  payload: Record<string, unknown>
 }
 
 export interface WorkspaceAllocationView {
@@ -263,6 +286,18 @@ export function formatCompactTokens(tokens: number): string {
 }
 
 const cachedPluginSlugs = new Map<string, string>()
+const pluginMutationListeners = new Set<() => void>()
+
+export function onPluginMutated(fn: () => void): () => void {
+  pluginMutationListeners.add(fn)
+  return () => { pluginMutationListeners.delete(fn) }
+}
+
+function notifyPluginMutated(): void {
+  for (const fn of pluginMutationListeners) {
+    try { fn() } catch { /* isolate bad listener */ }
+  }
+}
 
 async function clearDesktopPluginWebviewStorage(pluginId: string, slugOverride?: string): Promise<void> {
   if (typeof window === 'undefined') return
@@ -288,6 +323,7 @@ export async function fetchPlugins(client: ClientLike = hubClient): Promise<Plug
 export async function enablePlugin(pluginId: string, client: ClientLike = hubClient): Promise<{ ok: true; plugin: InstalledPluginView }> {
   const res = await client.post<{ ok: true; plugin: InstalledPluginView }>(`/api/v1/plugins/${encodeURIComponent(pluginId)}/enable`)
   if (res.plugin?.slug) cachedPluginSlugs.set(pluginId, res.plugin.slug)
+  if (client === hubClient) notifyPluginMutated()
   return res
 }
 
@@ -295,6 +331,7 @@ export async function disablePlugin(pluginId: string, client: ClientLike = hubCl
   const res = await client.post<{ ok: true; plugin: InstalledPluginView }>(`/api/v1/plugins/${encodeURIComponent(pluginId)}/disable`)
   if (res.plugin?.slug) cachedPluginSlugs.set(pluginId, res.plugin.slug)
   await clearDesktopPluginWebviewStorage(pluginId, res.plugin?.slug)
+  if (client === hubClient) notifyPluginMutated()
   return res
 }
 
@@ -310,6 +347,7 @@ export async function uninstallPlugin(
   )
   await clearDesktopPluginWebviewStorage(pluginId, opts?.slug)
   if (mode === 'purge') cachedPluginSlugs.delete(pluginId)
+  if (client === hubClient) notifyPluginMutated()
   return res
 }
 
@@ -417,5 +455,52 @@ export async function decideBotTemplateApprovalApi(
   return client.post<{ ok: true; approval: PendingBotTemplateApproval; state: BotTemplatePromptState }>(
     `/api/v1/bots/${encodeURIComponent(botId)}/template-approvals/${encodeURIComponent(approvalId)}/decide`,
     { decision },
+  )
+}
+
+export async function exportPluginMigration(
+  pluginId: string,
+  opts: { includeSensitive?: boolean } = {},
+  client: ClientLike = hubClient,
+): Promise<{ ok: true; pluginId: string; method: string; bundle: PluginMigrationBundleView; byteLength: number }> {
+  return client.post(
+    `/api/v1/plugins/${encodeURIComponent(pluginId)}/migration/export`,
+    { includeSensitive: opts.includeSensitive === true },
+  )
+}
+
+export async function importPluginMigration(
+  pluginId: string,
+  input: {
+    bundle: PluginMigrationBundleView
+    mode?: 'merge' | 'replace'
+    allowSensitive?: boolean
+    dryRun?: boolean
+  },
+  client: ClientLike = hubClient,
+): Promise<{
+  ok: true
+  pluginId: string
+  method: string
+  mode: 'merge' | 'replace'
+  dryRun: boolean
+  imported: Record<string, number>
+  skipped?: Record<string, number>
+  missingDependencies?: string[]
+}> {
+  return client.post(
+    `/api/v1/plugins/${encodeURIComponent(pluginId)}/migration/import`,
+    input,
+  )
+}
+
+export async function resyncPluginMigration(
+  pluginId: string,
+  opts: { reason?: string; resetExpiredCursor?: boolean } = {},
+  client: ClientLike = hubClient,
+): Promise<{ ok: true; pluginId: string; method: string; cursorsReset: number; resynced?: Record<string, number> }> {
+  return client.post(
+    `/api/v1/plugins/${encodeURIComponent(pluginId)}/migration/full-resync`,
+    opts,
   )
 }

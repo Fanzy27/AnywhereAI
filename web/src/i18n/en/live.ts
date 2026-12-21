@@ -332,5 +332,8 @@ export default {
   "plugins.disabled.inboxBody": "You disabled or uninstalled anywhere.inbox. Core approvals and questions remain available in the top-bar Needs You drawer.",
   "plugins.disabled.dailyTitle": "Daily & Calendar plugin is disabled",
   "plugins.disabled.dailyBody": "You disabled or uninstalled anywhere.daily. Re-enable it in Settings › Plugins to restore Today, Todos, and Calendar sync.",
+  "plugins.disabled.docsTitle": "Docs & Vault plugin is disabled",
+  "plugins.disabled.docsBody": "You disabled or uninstalled anywhere.docs. Bot memory has automatically fallen back to kernel KV storage. Re-enable it in Settings › Plugins to restore Docs & Vault.",
   "plugins.disabled.manageAction": "Manage Plugins",
+  "plugins.adaptive.inboxOnlyBody": "Pending proposals, approvals, and acceptances are ready in your Inbox.",
 } as Record<string, string>

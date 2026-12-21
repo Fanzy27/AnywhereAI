@@ -53,6 +53,7 @@ import type { PageProps } from '../../App'
 import { cx } from '../../ui'
 import { answerLabel } from '../chat/questionPresentation'
 import { docPathFromHref, extractAcceptanceIdFromText, friendlyNoticeKey, sessionIdFromHref, workerSessionFromHref } from '../chat/wikilinks'
+import { isPluginEnabled } from '../../kernel/uiRegistry'
 import { openWorkerDrawer } from '../../lib/api/reports'
 import { openDocQuickPreview } from '../docs/docQuickPreview'
 import { createChatFileMentions, resolveChatFilePath } from '../chat/fileLinks'
@@ -3147,7 +3148,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     const docPath = docPathFromHref(href)
     if (docPath !== undefined) {
       e.preventDefault()
-      openDocQuickPreview({ path: docPath })
+      if (isPluginEnabled('anywhere.docs')) openDocQuickPreview({ path: docPath })
       return
     }
     const handledPluginLink = dispatchPluginLinkClick(href, uiContrib.linkSchemes, {

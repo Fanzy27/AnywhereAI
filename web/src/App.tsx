@@ -11,8 +11,16 @@ import { Button, Toasts } from './ui'
 import { PaneErrorBoundary } from './ui/PaneErrorBoundary'
 import { useStore } from './lib/store'
 import { subscribeKernelWorkerDrawer } from './kernel/workerRuns'
-import { refreshPluginsFromHub } from './kernel/uiRegistry'
-import { onHubChange } from './lib/api/hub'
+import {
+  hasActiveTodayWidgets,
+  refreshPluginsFromHub,
+  resolveAdaptiveFallbackRoute,
+  useHasActiveTodayWidgets,
+  usePluginEnabled,
+  useUiContributions,
+} from './kernel/uiRegistry'
+import { getHub, onHubChange } from './lib/api/hub'
+import { clientStream } from './lib/api/clientStream'
 import { subscribeDocQuickPreview } from './features/docs/docQuickPreview'
 import { isNativeApp, kind } from './lib/native'
 import { subscribePendingConnectCode } from './lib/api/join'
@@ -37,11 +45,12 @@ function KernelWorkerRunsDrawerHost({ go }: { go: PageProps['go'] }) {
 }
 
 function DocQuickPreviewHost({ go }: { go: PageProps['go'] }) {
+  const docsEnabled = usePluginEnabled('anywhere.docs')
   const [mounted, setMounted] = useState(false)
   useEffect(() => subscribeDocQuickPreview((st) => {
     if (st.stack.length > 0) setMounted(true)
   }), [])
-  if (!mounted) return null
+  if (!mounted || !docsEnabled) return null
   return (
     <Suspense fallback={null}>
       <DocQuickPreviewSheet go={go} />
@@ -75,9 +84,11 @@ export function App() {
   const bp = useBreakpoint()
   const [setupPaused, setSetupPaused] = useState(false)
   const [route, go] = useRoute()
+  const uiContrib = useUiContributions()
+  const hasToday = hasActiveTodayWidgets(uiContrib)
   const tick = useRef(0)
   // Bare root launch defaults to 'chat' everywhere (desktop, tablet, and phone Scheme A "direct").
-  // Phone Scheme C ("roster") redirects bare root launch to 'today' so its first bottom tab stays active.
+  // Phone Scheme C ("roster") redirects bare root launch to 'today' ONLY when Today widgets are active.
   const bareLaunchRef = useRef(typeof window !== 'undefined' && (!window.location.hash || window.location.hash === '#' || window.location.hash === '#/'))
   const appliedPhoneLandingRef = useRef(false)
   useEffect(() => {
@@ -85,9 +96,21 @@ export function App() {
     if (!prefs.onboardingDone) return
     if (bp !== 'phone' || prefs.mobileLayoutStyle !== 'roster') return
     if (!bareLaunchRef.current || route.page !== 'chat' || route.param) return
+    // Wait for Hub plugin manifest to load on live cold-boot so we never flicker to `#/today` then bounce back to `#/chat`.
+    if (getHub() && !uiContrib.loadedFromHub) return
     appliedPhoneLandingRef.current = true
-    go('today', undefined, { replace: true })
-  }, [bp, prefs.onboardingDone, prefs.mobileLayoutStyle, route.page, route.param, go])
+    if (hasToday) {
+      go('today', undefined, { replace: true })
+    }
+  }, [bp, prefs.onboardingDone, prefs.mobileLayoutStyle, route.page, route.param, hasToday, uiContrib.loadedFromHub, go])
+
+  // Adaptive collapse redirect: smoothly redirect disabled/empty plugin surfaces (e.g. empty #/today or disabled #/docs) to #/chat.
+  useEffect(() => {
+    const fallback = resolveAdaptiveFallbackRoute(route.page, uiContrib)
+    if (fallback && fallback !== route.page) {
+      go(fallback, undefined, { replace: true })
+    }
+  }, [route.page, uiContrib, go])
   const [slots, setSlots] = useState<Slot[]>(() => [{ page: route.page, param: route.param, query: route.query, key: 0, visited: ++tick.current }])
   const lastParamByPageRef = useRef<Partial<Record<PageId, string>>>({})
   lastParamByPageRef.current[route.page] = route.param
@@ -109,10 +132,15 @@ export function App() {
     go(target)
   }, [go, bp, prefs.mobileLayoutStyle])
 
-  // Sync active plugin registry & UI contributions on boot and whenever Hub connection changes.
+  // Sync active plugin registry & UI contributions on boot, Hub change, and live SSE `plugins_changed` events.
   useEffect(() => {
     void refreshPluginsFromHub()
-    return onHubChange(() => { void refreshPluginsFromHub() })
+    const offHub = onHubChange(() => { void refreshPluginsFromHub({ force: true }) })
+    const offPlugins = clientStream().subscribePlugins(() => { void refreshPluginsFromHub({ force: true }) })
+    return () => {
+      offHub()
+      offPlugins()
+    }
   }, [])
 
   // Confirm clean UI boot immediately on top-level mount (including onboarding screens) so a freshly
@@ -188,7 +216,7 @@ export function App() {
       body={t('common.errorBoundary.body')}
       retryLabel={t('common.retry')}
       homeLabel={t('common.errorBoundary.goHome')}
-      onGoHome={() => go('today')}
+      onGoHome={() => go(hasToday ? 'today' : 'chat')}
       copyLabel={t('common.errorBoundary.copySummary')}
       copiedLabel={t('common.errorBoundary.copied')}
     >
@@ -219,6 +247,7 @@ const PageSlot = memo(function PageSlot({ slot, active, routeParam, routeQuery, 
   const Page = loadPage(slot.page)
   const ref = useRef<HTMLDivElement>(null)
   const t = useT()
+  const hasToday = useHasActiveTodayWidgets()
   // Phone: iOS large title above the page (the shell's small centred title fades in once this scrolls away).
   const largeTitle = useBreakpoint() === 'phone' ? phoneLargeTitle(slot.page, active ? routeParam : slot.param) : null
   // Last scroll offset seen while this slot was visible. Recorded from `onScroll` only: by the time a deactivating
@@ -256,7 +285,7 @@ const PageSlot = memo(function PageSlot({ slot, active, routeParam, routeQuery, 
             body={t('common.errorBoundary.body')}
             retryLabel={t('common.retry')}
             homeLabel={t('common.errorBoundary.goHome')}
-            onGoHome={() => go('today')}
+            onGoHome={() => go(hasToday ? 'today' : 'chat')}
             copyLabel={t('common.errorBoundary.copySummary')}
             copiedLabel={t('common.errorBoundary.copied')}
           >

@@ -284,12 +284,17 @@ export function projectBotContract(vault, projectMeta = {}) {
   const defaultModeId = typeof projectMeta?.defaultModeId === 'string' && projectMeta.defaultModeId.trim() !== '' ? projectMeta.defaultModeId.trim() : ''
   const permDisplay = defaultModeId ? `\`${defaultPermission}\`（原生模式 \`${defaultModeId}\`）` : `\`${defaultPermission}\``
   const description = typeof projectMeta?.description === 'string' && projectMeta.description.trim() !== '' ? projectMeta.description.trim() : ''
-  const codeWritePolicy = normalizeCodeWritePolicy(projectMeta?.codeWritePolicy ?? projectMeta?.code_write_policy)
-  const writePolicyDesc = codeWritePolicy === 'project_code'
-    ? '允许直接读写本机/项目目录（`project_code` 默认：可读写 Vault 项目文档与本机/项目目录，仅保护敏感凭据与系统目录；重型多步改码与深度调研仍优先派给执行会话）'
-    : codeWritePolicy === 'repo_markdown'
-      ? '含仓库 Markdown 文档（`repo_markdown`：可写 Vault 与项目目录内 `.md` 文档，代码文件只读须派执行会话）'
-      : '仅 Vault 文档（`vault_only`：Vault 项目文档树可写，项目代码目录只读，改仓库一律经 `agent_send` 派给执行会话；若设备离线则友好转入待执行队列，勿暴露底层只读报错）'
+  const codeWritePolicy = normalizeCodeWritePolicy(
+    projectMeta?.effectiveCodeWritePolicy ?? projectMeta?.codeWritePolicy ?? projectMeta?.code_write_policy,
+    { docsEnabled: projectMeta?.docsEnabled },
+  )
+  const writePolicyDesc = codeWritePolicy === 'read_only'
+    ? '严格只读（`read_only`：文档库插件已停用，原 `vault_only` 严禁放宽为仓库写入；禁止直接写本机文件或运行写入命令，仅可读并在项目设置中由用户显式重选写策略）'
+    : codeWritePolicy === 'project_code'
+      ? '允许直接读写本机/项目目录（`project_code` 默认：可读写 Vault 项目文档与本机/项目目录，仅保护敏感凭据与系统目录；重型多步改码与深度调研仍优先派给执行会话）'
+      : codeWritePolicy === 'repo_markdown'
+        ? '含仓库 Markdown 文档（`repo_markdown`：可写 Vault 与项目目录内 `.md` 文档，代码文件只读须派执行会话）'
+        : '仅 Vault 文档（`vault_only`：Vault 项目文档树可写，项目代码目录只读，改仓库一律经 `agent_send` 派给执行会话；若设备离线则友好转入待执行队列，勿暴露底层只读报错）'
 
   const isDelegateOnlyProject = projectMeta?.executionStance !== 'hands_on'
   return `${PLATFORM_PROMPT_MARKER}
@@ -514,8 +519,11 @@ function formatAutonomyHuman(autonomyMode) {
   return '常规自动派活（常规排查、改码、测试可直接推进，高风险或不可逆操作先确认）'
 }
 
-function formatCodeWritePolicyHuman(codeWritePolicy) {
-  const policy = normalizeCodeWritePolicy(codeWritePolicy)
+function formatCodeWritePolicyHuman(codeWritePolicy, docsEnabled) {
+  const policy = normalizeCodeWritePolicy(codeWritePolicy, { docsEnabled })
+  if (policy === 'read_only') {
+    return '严格只读（文档库插件已停用，禁止任何直接文件写入，直到你重新启用文档库或在项目设置中另选策略）'
+  }
   if (policy === 'project_code') {
     return '默认允许访问项目目录（Vault 文档与正常本机/项目目录均可读写，仅保护敏感系统目录）'
   }
@@ -725,6 +733,17 @@ export async function resolveCompiledPlatformPrompt(opts = {}) {
   } = opts
   const localText = platformContract(vault, role, meta)
   const localHash = createHash('sha256').update(localText).digest('hex').slice(0, 16)
+  // When compiling via Core (`POST /api/v1/prompts/compile`), pass a domain-neutral slotted identity
+  // for ordinary sessions so Pure Microkernel mode never leaks hardcoded Vault/Todo/Inbox instructions.
+  const slottedIdentityText = role === 'agent'
+    ? [
+        PLATFORM_PROMPT_MARKER,
+        '你运行在 AnywhereAI 平台执行会话中。请遵循以下平台与已启用插件规则完成用户目标：',
+        '{{memory_rule}}',
+        '{{work_tracking_rule}}',
+        '{{delivery_rule}}',
+      ].join('\n\n')
+    : localText
 
   if (typeof hubUrl !== 'string' || !hubUrl.trim() || typeof token !== 'string' || !token.trim()) {
     return {
@@ -751,7 +770,7 @@ export async function resolveCompiledPlatformPrompt(opts = {}) {
         ...(sessionId ? { sessionId } : {}),
         ...(botId ? { botId } : {}),
         ...(botTemplateId ? { botTemplateId } : {}),
-        botIdentityText: localText,
+        botIdentityText: slottedIdentityText,
         officialToolStyle: 'bare',
         ...(Array.isArray(officialAllowedTools) ? { officialAllowedTools } : {}),
         ...(Array.isArray(scopes) ? { scopes } : {}),

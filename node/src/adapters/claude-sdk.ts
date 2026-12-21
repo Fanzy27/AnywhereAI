@@ -49,7 +49,7 @@ import { CLAUDE_MODES, discoverClaudeFilesystemCommands, mergeClaudeCommands, ty
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
 import type { AdapterSession, AdapterSessionState, AnswerInput, CommandListResult, ExecuteCommandOptions, ExecuteCommandResult, ForkOptions, LaunchSpec, LiveCapabilitySnapshot, LocalAttachment, ModelInfo, OpenOptions, PermissionTier, RemoteSpawnTransport, SubagentListOutcome } from './types.ts'
-import { CLAUDE_STEWARD_DISALLOWED_TOOLS, evaluateBotToolPermission, extractNonMcpNativeTools, resolveBotWorkingDir, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
+import { CLAUDE_STEWARD_DISALLOWED_TOOLS, evaluateBotToolPermission, extractNonMcpNativeTools, isBotRuntimeReadOnlyClamped, resolveBotWorkingDir, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 import { stripLocalAttachments } from '../attachments.ts'
 import { clampChars } from '../link/sanitize.ts'
 import { extractToolCallDescription } from './background-helpers.ts'
@@ -880,18 +880,26 @@ export class ClaudeSdkSession implements AdapterSession {
           ? (opts.modeId as ClaudePermissionMode)
           : mapPermissionTierToClaudeMode(this.mode)
     if (opts.botRuntime) {
-      const requestedBotModeId = opts.botRuntime.permissionModeId ?? opts.modeId
-      const logicalMode: ClaudePermissionMode = requestedBotModeId && validSdkModes.has(requestedBotModeId)
-        ? (requestedBotModeId as ClaudePermissionMode)
-        : mapPermissionTierToClaudeMode(this.mode)
-      this.planMode = logicalMode === 'plan' || opts.planMode === true
-      this.modeId = this.planMode ? 'plan' : logicalMode
-      const impliedTier = tierForNativeMode('claude', this.modeId)
-      if (impliedTier !== undefined) this.mode = impliedTier
-      else if (this.modeId === 'auto' || this.modeId === 'dontAsk') this.mode = 'write'
-      this.lastNonPlanModeId = logicalMode !== 'plan'
-        ? logicalMode
-        : mapPermissionTierToClaudeMode(this.mode === 'read' ? 'full' : this.mode)
+      const isClampedReadOnly = isBotRuntimeReadOnlyClamped(opts.botRuntime)
+      if (isClampedReadOnly) {
+        this.mode = 'read'
+        this.planMode = true
+        this.modeId = 'plan'
+        this.lastNonPlanModeId = 'default'
+      } else {
+        const requestedBotModeId = opts.botRuntime.permissionModeId ?? opts.modeId
+        const logicalMode: ClaudePermissionMode = requestedBotModeId && validSdkModes.has(requestedBotModeId)
+          ? (requestedBotModeId as ClaudePermissionMode)
+          : mapPermissionTierToClaudeMode(this.mode)
+        this.planMode = logicalMode === 'plan' || opts.planMode === true
+        this.modeId = this.planMode ? 'plan' : logicalMode
+        const impliedTier = tierForNativeMode('claude', this.modeId)
+        if (impliedTier !== undefined) this.mode = impliedTier
+        else if (this.modeId === 'auto' || this.modeId === 'dontAsk') this.mode = 'write'
+        this.lastNonPlanModeId = logicalMode !== 'plan'
+          ? logicalMode
+          : mapPermissionTierToClaudeMode(this.mode === 'read' ? 'full' : this.mode)
+      }
     } else {
       this.modeId = permMode
       if (!this.planMode) {
@@ -1037,6 +1045,8 @@ export class ClaudeSdkSession implements AdapterSession {
         ...(this.botRuntime.executionStance ? { executionStance: this.botRuntime.executionStance } : {}),
         ...(this.botRuntime.nativeToolPolicy ? { nativeToolPolicy: this.botRuntime.nativeToolPolicy } : {}),
         ...(this.botRuntime.headless !== undefined ? { headless: this.botRuntime.headless } : {}),
+        ...(this.botRuntime.codeWritePolicy ? { codeWritePolicy: this.botRuntime.codeWritePolicy } : {}),
+        ...(this.botRuntime.docsEnabled !== undefined ? { docsEnabled: this.botRuntime.docsEnabled } : {}),
       })
       if (decision.action === 'allow') {
         return { behavior: 'allow', updatedInput: input, toolUseID: ctx.toolUseID }

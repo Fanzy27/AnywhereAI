@@ -40,7 +40,7 @@ import { usePrefs, applyFontSize, getPrefs } from './prefs'
 import { openFeatureGuide } from '../../features/guide/guideModel'
 import { APP_VERSION } from './data'
 import { WORKBENCH_PATH, defaultWorkbenchText, parseWorkbench } from '../../lib/workbenchDoc'
-import { usePluginEnabled } from '../../kernel/uiRegistry'
+import { useHasActiveTodayWidgets, usePluginEnabled } from '../../kernel/uiRegistry'
 
 export type SectionId = 'server' | 'devices' | 'agents' | 'mcp' | 'console' | 'tokens' | 'notifications' | 'autonomy' | 'daily' | 'sources' | 'home' | 'widgets' | 'voice' | 'appearance' | 'data' | 'about'
 
@@ -190,10 +190,15 @@ export default function Page({ param, query, go }: PageProps) {
   const widgetConfig = useWidgetConfig()
   const reportsEnabled = usePluginEnabled('anywhere.reports')
   const sourcesEnabled = usePluginEnabled('anywhere.sources')
+  const docsEnabled = usePluginEnabled('anywhere.docs')
+  const dailyEnabled = usePluginEnabled('anywhere.daily')
+  const hasToday = useHasActiveTodayWidgets()
   const isSectionVisible = useCallback(
     (id: SectionId): boolean =>
-      !(id === 'daily' && !reportsEnabled) && !(id === 'sources' && !sourcesEnabled),
-    [reportsEnabled, sourcesEnabled],
+      !(id === 'daily' && !reportsEnabled)
+      && !(id === 'sources' && !sourcesEnabled)
+      && !(id === 'home' && !hasToday),
+    [reportsEnabled, sourcesEnabled, hasToday],
   )
 
   const section: SectionId | undefined = (ALL as string[]).includes(param ?? '') ? (param as SectionId) : undefined
@@ -225,6 +230,14 @@ export default function Page({ param, query, go }: PageProps) {
         </div>
       )
     }
+    if (sec === 'home' && !hasToday) {
+      return (
+        <div className="settings-section" data-testid="settings-plugin-disabled">
+          <p className="settings-hint"><strong>{t('plugins.disabled.sectionTitle')}</strong></p>
+          <p className="settings-hint">{t('plugins.disabled.sectionBody', { plugin: 'anywhere.daily' })}</p>
+        </div>
+      )
+    }
     return BODY[sec](go, query)
   }
 
@@ -234,7 +247,7 @@ export default function Page({ param, query, go }: PageProps) {
 
   const open = (s: SectionId) => go('settings', s)
   const startGuide = () => {
-    go('today')
+    go(hasToday ? 'today' : 'chat')
     openFeatureGuide()
   }
   const onboardCard = (
@@ -325,8 +338,8 @@ export default function Page({ param, query, go }: PageProps) {
                 </div>
               )}
               <ul className="ph-group has-tiles">
-                {row('docs', FileText, 't-blue', t('nav.docs'), () => go('docs'))}
-                {row('calendar', CalendarDays, 't-red', t('nav.calendar'), () => go('calendar'))}
+                {docsEnabled && row('docs', FileText, 't-blue', t('nav.docs'), () => go('docs'))}
+                {dailyEnabled && row('calendar', CalendarDays, 't-red', t('nav.calendar'), () => go('calendar'))}
                 {row('command', Search, 't-gray', t('shell.search'), () => setCommandOpen(true))}
                 {sourcesEnabled && row('sources', Radio, 't-teal', t('nav.sources'), () => go('sources'), sums.sources)}
                 {row('console', Activity, 't-orange', t('nav.console'), () => go('console'), sums.console)}

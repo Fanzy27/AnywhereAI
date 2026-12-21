@@ -71,12 +71,25 @@ export function phoneOwnBar(
   return page === 'today' || page === 'inbox' || (page === 'settings' && !param)
 }
 
-/** Bottom primary tabs (the 4th tab "More" always follows in Shell):
+export interface PhoneTabVisibility {
+  hasToday?: boolean
+  inboxEnabled?: boolean
+}
+
+/** Bottom primary tabs (the last tab "More" always follows in Shell):
  *  - 'roster' (Scheme C, default): Today · Inbox · Keepers · More (clean roster)
- *  - 'direct' (Scheme A): Keepers · Inbox · Today · More (chat-first) */
+ *  - 'direct' (Scheme A): Keepers · Inbox · Today · More (chat-first)
+ *  Adaptively collapses disabled plugin surfaces (`today`, `inbox`) while always keeping core `'chat'`. */
 export const PHONE_TABS: PageId[] = ['today', 'inbox', 'chat']
-export function phoneTabsFor(layout: MobileLayoutStyle = 'roster'): PageId[] {
-  return layout === 'roster' ? ['today', 'inbox', 'chat'] : ['chat', 'inbox', 'today']
+export function phoneTabsFor(layout: MobileLayoutStyle = 'roster', visibility?: PhoneTabVisibility): PageId[] {
+  const base: PageId[] = layout === 'roster' ? ['today', 'inbox', 'chat'] : ['chat', 'inbox', 'today']
+  const hasToday = visibility?.hasToday !== false
+  const inboxEnabled = visibility?.inboxEnabled !== false
+  return base.filter((id) => {
+    if (id === 'today' && !hasToday) return false
+    if (id === 'inbox' && !inboxEnabled) return false
+    return true
+  })
 }
 
 /** Tab label i18n key tailored to the keeper-first mobile vocabulary. */
@@ -87,8 +100,12 @@ export function phoneTabLabelKey(id: PageId): string {
 }
 
 /** Which tab is lit: the last tab ("More") owns every page that is not one of the primary tabs. */
-export function phoneTabOf(page: PageId, layout: MobileLayoutStyle = 'roster'): PageId | 'more' {
-  return (phoneTabsFor(layout) as string[]).includes(page) ? page : 'more'
+export function phoneTabOf(
+  page: PageId,
+  layout: MobileLayoutStyle = 'roster',
+  visibility?: PhoneTabVisibility,
+): PageId | 'more' {
+  return (phoneTabsFor(layout, visibility) as string[]).includes(page) ? page : 'more'
 }
 
 /** A back target for pushed pages inside the "More" tab. */

@@ -45,15 +45,74 @@ function walkTs(dir, out = []) {
   return out
 }
 
+function stripCommentsPreserveNewlines(content) {
+  let out = ''
+  let i = 0
+  const len = content.length
+  while (i < len) {
+    const ch = content[i]
+    const next = content[i + 1]
+    // Preserve string / template literals so URLs like 'http://...' are not treated as comments
+    if (ch === '\'' || ch === '"' || ch === '`') {
+      const quote = ch
+      out += ch
+      i++
+      while (i < len) {
+        const c = content[i]
+        out += c
+        if (c === '\\' && i + 1 < len) {
+          i++
+          out += content[i]
+          i++
+          continue
+        }
+        if (c === quote) {
+          i++
+          break
+        }
+        i++
+      }
+      continue
+    }
+    if (ch === '/' && next === '/') {
+      i += 2
+      while (i < len && content[i] !== '\n') i++
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      i += 2
+      while (i < len && !(content[i] === '*' && content[i + 1] === '/')) {
+        if (content[i] === '\n') out += '\n'
+        i++
+      }
+      i += 2
+      continue
+    }
+    out += ch
+    i++
+  }
+  return out
+}
+
 function extractImports(content) {
+  const clean = stripCommentsPreserveNewlines(content)
   const results = []
-  const re = /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g
+  // Match side-effect imports/exports and from-clause imports/exports without leaping across semicolons/newlines into unrelated lines
+  const fromRe = /(?:^|[\n;])\s*(?:import|export)\s+(?:type\s+)?[\s\S]*?\s+from\s+['"]([^'"]+)['"]/g
   let m
-  while ((m = re.exec(content)) !== null) {
+  while ((m = fromRe.exec(clean)) !== null) {
     results.push({ full: m[0], spec: m[1] })
   }
-  const dynRe = /import\(\s*['"]([^'"]+)['"]\s*\)/g
-  while ((m = dynRe.exec(content)) !== null) {
+  const sideEffectRe = /(?:^|[\n;])\s*import\s+['"]([^'"]+)['"]/g
+  while ((m = sideEffectRe.exec(clean)) !== null) {
+    results.push({ full: m[0], spec: m[1] })
+  }
+  const dynRe = /\bimport\(\s*['"`]([^'"`${}]+)['"`]\s*\)/g
+  while ((m = dynRe.exec(clean)) !== null) {
+    results.push({ full: m[0], spec: m[1] })
+  }
+  const reqRe = /\brequire\(\s*['"`]([^'"`${}]+)['"`]\s*\)/g
+  while ((m = reqRe.exec(clean)) !== null) {
     results.push({ full: m[0], spec: m[1] })
   }
   return results
@@ -154,8 +213,11 @@ for (const file of [...walkTs(CORE_SRC), ...walkTs(CORE_TEST)]) {
       }
     }
 
-    // `kernel/**` and `util/**` MUST NEVER depend on plugin business modules
+    // `kernel/**` and `util/**` MUST NEVER depend on plugin business modules or `@anywhereai/docs`
     if (rel.startsWith('src/kernel/') || rel.startsWith('src/util/')) {
+      if (spec === '@anywhereai/docs' || spec.startsWith('@anywhereai/docs/')) {
+        fail('kernel-isolation', file, `Kernel module must not import @anywhereai/docs (found: ${spec})`)
+      }
       for (const domain of KERNEL_FORBIDDEN_PLUGIN_DOMAINS) {
         if (new RegExp(`(?:^|\\.\\./)${domain}(?:/|$)`).test(spec)) {
           fail('kernel-isolation', file, `Kernel module must not reverse-depend on plugin domain "${domain}" (found: ${spec})`)
@@ -163,9 +225,19 @@ for (const file of [...walkTs(CORE_SRC), ...walkTs(CORE_TEST)]) {
       }
     }
 
-    // `docs/**` MUST NEVER import `extract/**` (circular dependency permanently severed)
-    if (rel.startsWith('src/docs/') && /(?:^|\.\.\/)extract(?:\/|$)/.test(spec)) {
-      fail('docs-extract-cycle', file, `docs/ must never import extract/ (found: ${spec})`)
+    // `docs/**` and `plugins/anywhere-docs/**` MUST NEVER import `extract/**`, `kernel/bot-kv-memory`, or sibling plugin domains
+    if (rel.startsWith('src/docs/') || rel.startsWith('src/plugins/anywhere-docs/')) {
+      if (/(?:^|\.\.\/)extract(?:\/|$)/.test(spec)) {
+        fail('docs-extract-cycle', file, `docs/ must never import extract/ (found: ${spec})`)
+      }
+      if (/(?:^|\/)kernel\/bot-kv-memory(?:\.ts)?$/.test(spec)) {
+        fail('docs-kv-isolation', file, `anywhere.docs must never depend on fallback kernel/bot-kv-memory (found: ${spec})`)
+      }
+      for (const sibling of ['daily', 'proposals', 'sources', 'reports', 'calendar-sync', 'reminders']) {
+        if (new RegExp(`(?:^|\\.\\./)${sibling}(?:/|$)`).test(spec)) {
+          fail('docs-plugin-isolation', file, `anywhere.docs must not directly depend on sibling plugin domain "${sibling}" (found: ${spec})`)
+        }
+      }
     }
   }
 }
@@ -310,6 +382,17 @@ if (existsSync(MIG_DIR)) {
     for (const tbl of ['daily_todos', 'daily_todo_aliases', 'daily_events', 'daily_oauth_tokens', 'daily_migration_state']) {
       if (!new RegExp(`CREATE\\s+TABLE\\s+IF\\s+NOT\\s+EXISTS\\s+${tbl}\\b`, 'i').test(sql104)) {
         fail('migration-guard', f104, `0104_daily_sql_ssot_phase3.sql missing idempotent table ${tbl}`)
+      }
+    }
+  }
+  const f105 = join(MIG_DIR, '0105_phase4_bot_kv_memory_scope.sql')
+  if (!existsSync(f105)) {
+    fail('migration-guard', f105, 'Missing 0.2.0 Phase 4 bot_kv_memory scope migration 0105_phase4_bot_kv_memory_scope.sql')
+  } else {
+    const sql105 = readFileSync(f105, 'utf8')
+    for (const col of ['project_id', 'privacy']) {
+      if (!new RegExp(`ADD\\s+COLUMN\\s+IF\\s+NOT\\s+EXISTS\\s+${col}\\b`, 'i').test(sql105)) {
+        fail('migration-guard', f105, `0105_phase4_bot_kv_memory_scope.sql missing column ${col} on bot_kv_memory`)
       }
     }
   }

@@ -21,8 +21,8 @@ import {
   vaultRelativePosix,
 } from './path-guard.mjs'
 
-/** 3-tier manager write policy for project code directories (v4 A5; default open: `project_code`). Vault writes remain allowed via native tools in all tiers. */
-export const CODE_WRITE_POLICIES = new Set(['vault_only', 'repo_markdown', 'project_code'])
+/** 3-tier manager write policy for project code directories (v4 A5; default open: `project_code`), plus `read_only` security floor when `vault_only` runs with `anywhere.docs` disabled. */
+export const CODE_WRITE_POLICIES = new Set(['read_only', 'vault_only', 'repo_markdown', 'project_code'])
 export const DEFAULT_CODE_WRITE_POLICY = 'project_code'
 
 function listHasToolName(list, name) {
@@ -63,12 +63,18 @@ export const REMOTE_FS_WRITE_TOOLS = new Set([
   'fs.rename',
 ])
 
-export function normalizeCodeWritePolicy(raw) {
+export function normalizeCodeWritePolicy(raw, opts = {}) {
+  let policy = DEFAULT_CODE_WRITE_POLICY
   if (typeof raw === 'string') {
     const clean = raw.trim().toLowerCase()
-    if (CODE_WRITE_POLICIES.has(clean)) return clean
+    if (CODE_WRITE_POLICIES.has(clean)) policy = clean
   }
-  return DEFAULT_CODE_WRITE_POLICY
+  // ADR-1 strict security floor: when `anywhere.docs` is disabled, `vault_only` MUST clamp to `read_only`
+  // (NEVER widened to `repo_markdown` or `project_code` / `full`).
+  if (policy === 'vault_only' && opts?.docsEnabled === false) {
+    return 'read_only'
+  }
+  return policy
 }
 
 export function isMarkdownFilePath(filePath) {
@@ -190,7 +196,7 @@ export function resolveVaultProjectWritePolicy(vaultRoot, targetPath, opts = {})
   return best
 }
 
-function checkRemoteDeviceFsWritePolicy({ callArgs, vault, resolveProjectWritePolicy, roleLabel }) {
+function checkRemoteDeviceFsWritePolicy({ callArgs, vault, resolveProjectWritePolicy, docsEnabled, roleLabel }) {
   const remoteTool = typeof callArgs?.tool === 'string' ? callArgs.tool.trim().toLowerCase() : ''
   if (!REMOTE_FS_WRITE_TOOLS.has(remoteTool)) return { ok: true }
   const remoteTarget = String(callArgs?.args?.path ?? callArgs?.params?.path ?? callArgs?.path ?? '').trim()
@@ -198,10 +204,18 @@ function checkRemoteDeviceFsWritePolicy({ callArgs, vault, resolveProjectWritePo
   const deviceId = typeof callArgs?.device === 'string' ? callArgs.device.trim() : (typeof callArgs?.device_id === 'string' ? callArgs.device_id.trim() : undefined)
   const projMatch = typeof resolveProjectWritePolicy === 'function'
     ? resolveProjectWritePolicy(remoteTarget, { deviceId })
-    : resolveVaultProjectWritePolicy(vault, remoteTarget, { deviceId })
+    : (docsEnabled !== false ? resolveVaultProjectWritePolicy(vault, remoteTarget, { deviceId }) : null)
   if (!projMatch || !projMatch.rootPath) return { ok: true }
-  const policy = normalizeCodeWritePolicy(projMatch.codeWritePolicy)
+  const effectiveDocsEnabled = projMatch.docsEnabled !== undefined ? projMatch.docsEnabled : docsEnabled
+  const policy = normalizeCodeWritePolicy(projMatch.codeWritePolicy, { docsEnabled: effectiveDocsEnabled })
   if (policy === 'project_code') return { ok: true, policy }
+  if (policy === 'read_only') {
+    return {
+      ok: false,
+      policy,
+      reason: `当前项目写权限策略已锁定为「只读」（read_only：文档库插件已停用，原 vault_only 严禁放宽）：禁止通过 device_call(${remoteTool}) 修改远端文件（${remoteTarget}）。`,
+    }
+  }
   if (policy === 'repo_markdown') {
     if (isMarkdownFilePath(remoteTarget)) return { ok: true, policy }
     return {
@@ -230,14 +244,22 @@ export function checkManagerProjectWritePolicy({
   rawTarget,
   rootPath = null,
   codeWritePolicy = DEFAULT_CODE_WRITE_POLICY,
+  docsEnabled = true,
   roleLabel = '项目管家',
 } = {}) {
-  const policy = normalizeCodeWritePolicy(codeWritePolicy)
+  const policy = normalizeCodeWritePolicy(codeWritePolicy, { docsEnabled })
   if (!resolved) {
     return { ok: false, policy, reason: `${roleLabel}写入目标路径无效（${String(rawTarget ?? '')}）。` }
   }
   if (policy === 'project_code') {
     return { ok: true, policy }
+  }
+  if (policy === 'read_only') {
+    return {
+      ok: false,
+      policy,
+      reason: `当前项目写权限策略已锁定为「严格只读」（read_only：anywhere.docs 已停用，原 vault_only 严禁放宽为仓库写入）：禁止直接写入（${rawTarget}）。请重新启用文档库插件或在项目设置中显式选择新写权限策略。`,
+    }
   }
   const canonicalRootPath = typeof rootPath === 'string' && rootPath.trim() !== '' ? canonicalPath(rootPath.trim()) : null
   if (policy === 'repo_markdown') {
@@ -1020,11 +1042,12 @@ export function syncContractSection(agent, contractText, label = 'anywhere: plat
 
 const chiefStates = new WeakMap()
 
-export function enforceChiefPolicy({ agent, rootTools, vault = null, contractText, isUserMcpTool, browserPlugin, executionStance, nativeCapabilities, excludedMcpTools, omittedAdaptiveTools, isBuiltinWorkerTarget, isManagedProjectBotTarget, resolveProjectWritePolicy, now = Date.now } = {}) {
+export function enforceChiefPolicy({ agent, rootTools, vault = null, docsEnabled, contractText, isUserMcpTool, browserPlugin, executionStance, nativeCapabilities, excludedMcpTools, omittedAdaptiveTools, isBuiltinWorkerTarget, isManagedProjectBotTarget, resolveProjectWritePolicy, now = Date.now } = {}) {
   if (!agent || !agent.ctx) {
     return { alreadyApplied: false, updated: false, allowedGlobal: [], deniedGlobal: [], guarded: false, promptOverridden: false, promptFiltered: false }
   }
   const normalizedVault = typeof vault === 'string' && vault.trim() !== '' ? vault.trim() : null
+  const normalizedDocsEnabled = docsEnabled === undefined ? Boolean(normalizedVault) : docsEnabled !== false
   const existing = chiefStates.get(agent)
   if (existing) {
     const nextUserMcp = typeof isUserMcpTool === 'function' ? isUserMcpTool : existing.isUserMcpTool
@@ -1044,6 +1067,7 @@ export function enforceChiefPolicy({ agent, rootTools, vault = null, contractTex
       nextExcludedMcp !== existing.excludedMcpTools ||
       nextOmittedAdaptive !== existing.omittedAdaptiveTools
     if (normalizedVault) existing.vault = normalizedVault
+    if (docsEnabled !== undefined) existing.docsEnabled = normalizedDocsEnabled
     existing.isUserMcpTool = nextUserMcp
     existing.browserPlugin = nextBrowser
     existing.executionStance = nextExecutionStance
@@ -1062,6 +1086,7 @@ export function enforceChiefPolicy({ agent, rootTools, vault = null, contractTex
 
   const state = {
     vault: normalizedVault,
+    docsEnabled: normalizedDocsEnabled,
     isUserMcpTool: typeof isUserMcpTool === 'function' ? isUserMcpTool : undefined,
     browserPlugin,
     executionStance,
@@ -1126,18 +1151,25 @@ export function enforceChiefPolicy({ agent, rootTools, vault = null, contractTex
           }
           if (mode === 'write') {
             if (relPosix !== null) {
+              if (state.docsEnabled === false) {
+                return {
+                  kind: 'deny',
+                  reason: '文档库插件（anywhere.docs）已停用：禁止直接写入 Vault 目录，请使用 memory_write 或在启用文档库插件后再操作。',
+                }
+              }
               const scope = validateBotVaultWriteScope({ relPosix, role: 'chief' })
               if (!scope.ok) return { kind: 'deny', reason: scope.reason }
             } else {
               const projMatch = typeof state.resolveProjectWritePolicy === 'function'
                 ? state.resolveProjectWritePolicy(resolved.canonical)
-                : (state.vault ? resolveVaultProjectWritePolicy(state.vault, resolved.canonical) : null)
+                : (state.docsEnabled !== false && state.vault ? resolveVaultProjectWritePolicy(state.vault, resolved.canonical) : null)
               if (projMatch && projMatch.rootPath) {
                 const policyCheck = checkManagerProjectWritePolicy({
                   resolved,
                   rawTarget: t,
                   rootPath: projMatch.rootPath,
                   codeWritePolicy: projMatch.codeWritePolicy,
+                  docsEnabled: projMatch.docsEnabled !== undefined ? projMatch.docsEnabled : state.docsEnabled,
                   roleLabel: '总管',
                 })
                 if (!policyCheck.ok) return { kind: 'deny', reason: policyCheck.reason }
@@ -1152,6 +1184,7 @@ export function enforceChiefPolicy({ agent, rootTools, vault = null, contractTex
           callArgs,
           vault: state.vault,
           resolveProjectWritePolicy: state.resolveProjectWritePolicy,
+          docsEnabled: state.docsEnabled,
           roleLabel: '总管',
         })
         if (!remoteCheck.ok) return { kind: 'deny', reason: remoteCheck.reason }
@@ -1192,6 +1225,7 @@ export function enforceSubordinateBotPolicy({
   rootTools,
   vault = null,
   botId = null,
+  docsEnabled,
   contractText,
   isUserMcpTool,
   allowProjectDispatch = false,
@@ -1202,12 +1236,14 @@ export function enforceSubordinateBotPolicy({
   omittedAdaptiveTools,
   isBuiltinWorkerTarget,
   isManagedProjectBotTarget,
+  resolveProjectWritePolicy,
   now = Date.now,
 } = {}) {
   if (!agent || !agent.ctx) {
     return { alreadyApplied: false, updated: false, allowedGlobal: [], deniedGlobal: [], guarded: false, promptOverridden: false, promptFiltered: false }
   }
   const normalizedVault = typeof vault === 'string' && vault.trim() !== '' ? vault.trim() : null
+  const normalizedDocsEnabled = docsEnabled === undefined ? Boolean(normalizedVault) : docsEnabled !== false
   const normalizedBotId = typeof botId === 'string' && botId.trim() !== '' ? botId.trim() : (typeof agent.id === 'string' && agent.id.trim() !== '' ? agent.id.trim() : null)
   const existing = subordinateStates.get(agent)
   if (existing) {
@@ -1220,6 +1256,7 @@ export function enforceSubordinateBotPolicy({
     const nextOmittedAdaptive = omittedAdaptiveTools !== undefined ? omittedAdaptiveTools : existing.omittedAdaptiveTools
     const nextWorkerTarget = typeof isBuiltinWorkerTarget === 'function' ? isBuiltinWorkerTarget : existing.isBuiltinWorkerTarget
     const nextProjectBotTarget = typeof isManagedProjectBotTarget === 'function' ? isManagedProjectBotTarget : existing.isManagedProjectBotTarget
+    const nextResolveProjectPolicy = typeof resolveProjectWritePolicy === 'function' ? resolveProjectWritePolicy : existing.resolveProjectWritePolicy
     const changed =
       nextUserMcp !== existing.isUserMcpTool ||
       nextDispatch !== existing.allowProjectDispatch ||
@@ -1229,6 +1266,7 @@ export function enforceSubordinateBotPolicy({
       nextExcludedMcp !== existing.excludedMcpTools ||
       nextOmittedAdaptive !== existing.omittedAdaptiveTools
     if (normalizedVault) existing.vault = normalizedVault
+    if (docsEnabled !== undefined) existing.docsEnabled = normalizedDocsEnabled
     if (normalizedBotId) existing.botId = normalizedBotId
     existing.isUserMcpTool = nextUserMcp
     existing.allowProjectDispatch = nextDispatch
@@ -1239,6 +1277,7 @@ export function enforceSubordinateBotPolicy({
     existing.omittedAdaptiveTools = nextOmittedAdaptive
     existing.isBuiltinWorkerTarget = nextWorkerTarget
     existing.isManagedProjectBotTarget = nextProjectBotTarget
+    existing.resolveProjectWritePolicy = nextResolveProjectPolicy
     if (typeof now === 'function') existing.now = now
     registerSessionLlmToolFilter(agent, existing.checkToolAllowed, 'anywhere: subordinate-bot llm tool filter')
     if (changed && typeof existing.reapplyRestriction === 'function') existing.reapplyRestriction()
@@ -1248,6 +1287,7 @@ export function enforceSubordinateBotPolicy({
 
   const state = {
     vault: normalizedVault,
+    docsEnabled: normalizedDocsEnabled,
     botId: normalizedBotId,
     isUserMcpTool: typeof isUserMcpTool === 'function' ? isUserMcpTool : undefined,
     allowProjectDispatch: Boolean(allowProjectDispatch),
@@ -1258,6 +1298,7 @@ export function enforceSubordinateBotPolicy({
     omittedAdaptiveTools,
     isBuiltinWorkerTarget: typeof isBuiltinWorkerTarget === 'function' ? isBuiltinWorkerTarget : undefined,
     isManagedProjectBotTarget: typeof isManagedProjectBotTarget === 'function' ? isManagedProjectBotTarget : undefined,
+    resolveProjectWritePolicy: typeof resolveProjectWritePolicy === 'function' ? resolveProjectWritePolicy : undefined,
     now: typeof now === 'function' ? now : Date.now,
     lastHumanUserAt: 0,
     messageBotSends: new Map(),
@@ -1314,20 +1355,29 @@ export function enforceSubordinateBotPolicy({
           }
           if (mode === 'write') {
             if (relPosix !== null) {
+              if (state.docsEnabled === false) {
+                return {
+                  kind: 'deny',
+                  reason: '文档库插件（anywhere.docs）已停用：禁止直接写入 Vault 目录，请使用 memory_write。',
+                }
+              }
               const scope = validateBotVaultWriteScope({
                 relPosix,
                 role: 'custom_bot',
                 botId: state.botId,
               })
               if (!scope.ok) return { kind: 'deny', reason: scope.reason }
-            } else if (state.vault) {
-              const projMatch = resolveVaultProjectWritePolicy(state.vault, resolved.canonical)
+            } else {
+              const projMatch = typeof state.resolveProjectWritePolicy === 'function'
+                ? state.resolveProjectWritePolicy(resolved.canonical)
+                : (state.docsEnabled !== false && state.vault ? resolveVaultProjectWritePolicy(state.vault, resolved.canonical) : null)
               if (projMatch && projMatch.rootPath) {
                 const policyCheck = checkManagerProjectWritePolicy({
                   resolved,
                   rawTarget: t,
                   rootPath: projMatch.rootPath,
                   codeWritePolicy: projMatch.codeWritePolicy,
+                  docsEnabled: projMatch.docsEnabled !== undefined ? projMatch.docsEnabled : state.docsEnabled,
                   roleLabel: '专项 Bot',
                 })
                 if (!policyCheck.ok) return { kind: 'deny', reason: policyCheck.reason }

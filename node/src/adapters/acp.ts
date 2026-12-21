@@ -95,7 +95,7 @@ import type {
   SubagentListOutcome,
 } from './types.ts'
 import { stripLocalAttachments } from '../attachments.ts'
-import { evaluateBotToolPermission, extractAcpMcpCallTarget, extractNonMcpNativeTools, probeLiveMcpServerTools, resolveBotSafeRuntimeDirs, resolveBotWorkingDir, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
+import { evaluateBotToolPermission, extractAcpMcpCallTarget, extractNonMcpNativeTools, isBotRuntimeReadOnlyClamped, probeLiveMcpServerTools, resolveBotSafeRuntimeDirs, resolveBotWorkingDir, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 
 export function buildAcpPromptBlocks(
   text: string,
@@ -5370,6 +5370,8 @@ class AcpHost {
           ...(s.botRuntime.executionStance ? { executionStance: s.botRuntime.executionStance } : {}),
           ...(s.botRuntime.nativeToolPolicy ? { nativeToolPolicy: s.botRuntime.nativeToolPolicy } : {}),
           ...(s.botRuntime.headless !== undefined ? { headless: s.botRuntime.headless } : {}),
+          ...(s.botRuntime.codeWritePolicy ? { codeWritePolicy: s.botRuntime.codeWritePolicy } : {}),
+          ...(s.botRuntime.docsEnabled !== undefined ? { docsEnabled: s.botRuntime.docsEnabled } : {}),
           ...(permissionKindForBot ? { acpToolKind: permissionKindForBot } : {}),
         })
         if (decision.action === 'allow') {
@@ -6018,6 +6020,15 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       const s = located?.session
       const targetHost = located?.targetHost
       if (!s || !targetHost || s.dead) return { hotSwitched: false }
+      if (isBotRuntimeReadOnlyClamped(s.botRuntime)) {
+        if (
+          (opts.permissionMode !== undefined && opts.permissionMode !== 'read')
+          || opts.planMode === false
+          || (typeof opts.modeId === 'string' && opts.modeId.trim() !== '' && opts.modeId !== 'plan' && opts.modeId !== 'default')
+        ) {
+          throw new Error('E_FORBIDDEN: cannot escalate permissions on a read-only locked Bot session')
+        }
+      }
       if (opts.permissionMode !== undefined) {
         await targetHost.applyPermissionMode(s, opts.permissionMode)
       }
@@ -6046,7 +6057,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       if (opts.botRuntime) {
         const rt = opts.botRuntime
         const authKeyFrag = (rt.providerAuth?.apiKey ?? rt.providerAuth?.authToken ?? '').slice(-6) || (rt.acpAuthMode ?? 'host_oauth')
-        const hostKey = `${rt.botId}\u0000${rt.configDir}\u0000${rt.botToken.slice(-8)}\u0000${authKeyFrag}\u0000${rt.executionStance ?? ''}`
+        const hostKey = `${rt.botId}\u0000${rt.configDir}\u0000${rt.botToken.slice(-8)}\u0000${authKeyFrag}\u0000${rt.executionStance ?? ''}\u0000${rt.nativeToolPolicy ?? ''}\u0000${rt.codeWritePolicy ?? ''}\u0000${String(rt.docsEnabled ?? '')}`
         let bh = botHosts.get(hostKey)
         if (!bh) {
           for (const [k, prevHost] of [...botHosts.entries()]) {
@@ -6314,20 +6325,26 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
           // override `'turbo'`/`'auto'` down to `'default'` so native edits and shell commands ALWAYS pass through
           // `session/request_permission` (where `evaluateBotToolPermission` auto-allows authorized MCPs and denies native exec/edits).
           const isDelegateOnly = opts.botRuntime.executionStance === 'delegate_only'
-          const botTier = opts.botRuntime.permissionMode ?? 'full'
-          const rawRequestedBotModeId = opts.botRuntime.permissionModeId ?? opts.modeId
-          const requestedBotModeId = isDelegateOnly && activeHost.isAntigravity()
+          const isClampedReadOnly = isBotRuntimeReadOnlyClamped(opts.botRuntime)
+          const botTier = isClampedReadOnly ? 'read' : (opts.botRuntime.permissionMode ?? 'full')
+          const rawRequestedBotModeId = isClampedReadOnly
+            ? (opts.botRuntime.permissionModeId ?? 'plan')
+            : (opts.botRuntime.permissionModeId ?? opts.modeId)
+          const requestedBotModeId = (isDelegateOnly || isClampedReadOnly) && activeHost.isAntigravity()
             ? (rawRequestedBotModeId === 'plan' ? 'plan' : 'default')
-            : rawRequestedBotModeId
+            : isClampedReadOnly
+              ? (rawRequestedBotModeId === 'plan' ? 'plan' : 'default')
+              : rawRequestedBotModeId
           if (requestedBotModeId) {
-            s.mode = isDelegateOnly ? 'read' : botTier
+            s.mode = (isDelegateOnly || isClampedReadOnly) ? 'read' : botTier
             try {
-              await activeHost.applyModeId(s, requestedBotModeId, { updateTier: true })
+              await activeHost.applyModeId(s, requestedBotModeId, { updateTier: !(isDelegateOnly || isClampedReadOnly) })
             } catch {
-              await activeHost.applyPermissionMode(s, isDelegateOnly ? 'read' : botTier)
+              await activeHost.applyPermissionMode(s, (isDelegateOnly || isClampedReadOnly) ? 'read' : botTier)
             }
+            if (isDelegateOnly || isClampedReadOnly) s.mode = 'read'
           } else {
-            await activeHost.applyPermissionMode(s, isDelegateOnly ? 'read' : botTier)
+            await activeHost.applyPermissionMode(s, (isDelegateOnly || isClampedReadOnly) ? 'read' : botTier)
           }
         } else {
           // Apply requested modeId / planMode, else dialect permission mode (unless resume/load already populated modeId).

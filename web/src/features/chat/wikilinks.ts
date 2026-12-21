@@ -83,9 +83,28 @@ export function encodeSessionHref(sessionId: string): string {
   return 'aa-session:' + encodeURIComponent(sessionId)
 }
 
+/** Wrap plain text as a CommonMark-safe inline code span so backticks in labels cannot break out and inject Markdown/HTML. */
+function formatInlineCode(label: string): string {
+  const clean = label.replace(/[\r\n]+/g, ' ').trim() || 'doc'
+  let maxRun = 0
+  let cur = 0
+  for (let i = 0; i < clean.length; i++) {
+    if (clean[i] === '`') {
+      cur++
+      if (cur > maxRun) maxRun = cur
+    } else {
+      cur = 0
+    }
+  }
+  const fence = '`'.repeat(maxRun + 1)
+  const needsPad = clean.startsWith('`') || clean.endsWith('`') || (clean.startsWith(' ') && clean.endsWith(' '))
+  return needsPad ? `${fence} ${clean} ${fence}` : `${fence}${clean}${fence}`
+}
+
 /** Replace `[[path|title]]`, `[[path]]`, `[[worker:<sessionId>|label]]`, and `[[session:<sessionId>|label]]` outside code fences/spans with Markdown links. */
-export function linkifyDocRefs(text: string): string {
+export function linkifyDocRefs(text: string, opts?: { docsEnabled?: boolean }): string {
   if (!text.includes('[[')) return text
+  const docsEnabled = opts?.docsEnabled !== false
   // Split on fenced code blocks first (``` ... ```), preserving them verbatim.
   const fenceParts = text.split(/(```[\s\S]*?```)/g)
   return fenceParts
@@ -110,6 +129,9 @@ export function linkifyDocRefs(text: string): string {
             const path = normalizeDocTarget(rawTarget)
             if (path === undefined) return full
             const label = (rawLabel?.trim() || defaultDocLabel(path)).replace(/[[\]]/g, '')
+            if (!docsEnabled) {
+              return formatInlineCode(label)
+            }
             return `[${label}](${encodeDocHash(path)})`
           })
         })
@@ -231,9 +253,11 @@ export function stripWikilinksForPreview(text: string): string {
  * to explicit `aa-doc:` / `aa-worker:` / `aa-session:` URIs so `MarkdownText`'s `new URL()` sanitizer preserves them as
  * clickable same-window `<a>` elements instead of stripping hash-relative links to plain text.
  */
-export function encodeInternalMarkdownLinks(text: string): string {
+export function encodeInternalMarkdownLinks(text: string, opts?: { docsEnabled?: boolean }): string {
+  const docsEnabled = opts?.docsEnabled !== false
   if (
     !text.includes('#/docs/')
+    && !text.includes('](aa-doc:')
     && !text.includes('#/worker-session/')
     && !text.includes('#/session/')
     && !text.includes('](worker:')
@@ -250,16 +274,23 @@ export function encodeInternalMarkdownLinks(text: string): string {
             i % 2 === 1
             || (
               !seg.includes('#/docs/')
+              && !seg.includes('](aa-doc:')
               && !seg.includes('#/worker-session/')
               && !seg.includes('#/session/')
               && !seg.includes('](worker:')
               && !seg.includes('](session:')
             )
           ) return seg
-          return seg.replace(
+          const afterDocDegrade = !docsEnabled
+            ? seg.replace(
+                /\[([^\]]+)\]\((?:#\/docs\/|aa-doc:)[^)\s]+(?:\s+(?:"[^"]*"|'[^']*'))?\)/g,
+                (_full, label: string) => formatInlineCode(label),
+              )
+            : seg
+          return afterDocDegrade.replace(
             /\]\((#\/(?:docs|worker-session|session)\/[^)\s]+|(?:worker|session):[^)\s]+)((?:\s+(?:"[^"]*"|'[^']*'))?)\)/g,
             (full, dest: string, titlePart: string) => {
-              if (dest.startsWith('#/docs/')) return `](aa-doc:${dest.slice('#/docs/'.length)}${titlePart})`
+              if (dest.startsWith('#/docs/')) return docsEnabled ? `](aa-doc:${dest.slice('#/docs/'.length)}${titlePart})` : full
               if (dest.startsWith('#/worker-session/')) return `](aa-worker:${dest.slice('#/worker-session/'.length)}${titlePart})`
               if (dest.startsWith('#/session/')) return `](aa-session:${dest.slice('#/session/'.length)}${titlePart})`
               const wid = normalizeWorkerTarget(dest)

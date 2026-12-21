@@ -13,6 +13,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type SyntheticEvent } from 'react'
 import { MarkdownDelegateProvider, MarkdownText, type MarkdownLabels, type MarkdownPathImages } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useT } from '../../../lib/i18n'
+import { usePluginEnabled } from '../../../kernel/uiRegistry'
 import { hubClient } from '../../../lib/api'
 import { errorFromResponse, isApiError } from '../../../lib/api/client'
 import { dirnameOfPath, normalizeMarkdownFileLinks, resolveChatFilePath } from '../../chat/fileLinks'
@@ -288,9 +289,10 @@ export const MarkdownViewer = memo(function MarkdownViewer({
     [rawShown, parsed, imageStates, imageLabels],
   )
 
+  const docsEnabled = usePluginEnabled('anywhere.docs')
   const shown = useMemo(
-    () => normalizeMarkdownBareUrls(normalizeMarkdownFileLinks(encodeInternalMarkdownLinks(linkifyDocRefs(rewritten.markdown)))),
-    [rewritten.markdown],
+    () => normalizeMarkdownBareUrls(normalizeMarkdownFileLinks(encodeInternalMarkdownLinks(linkifyDocRefs(rewritten.markdown, { docsEnabled }), { docsEnabled }))),
+    [rewritten.markdown, docsEnabled],
   )
 
   const pathImages = useMemo<MarkdownPathImages | undefined>(() => {
@@ -368,10 +370,11 @@ export const MarkdownViewer = memo(function MarkdownViewer({
     const docPath = docPathFromHref(href)
     if (docPath !== undefined) {
       e.preventDefault()
+      if (!docsEnabled) return
       const encoded = docPath.split('/').map((s) => encodeURIComponent(s)).join('/')
       window.location.hash = `#/docs/${encoded}`
     }
-  }, [rewritten.openablePathByBlobUrl, onOpenLinkedFile, scopeKey])
+  }, [rewritten.openablePathByBlobUrl, onOpenLinkedFile, scopeKey, docsEnabled])
 
   // Catch browser-level image decode errors (e.g., corrupted PNG bytes) and transition to readable error fallback.
   const handleErrorCapture = useCallback((e: SyntheticEvent<HTMLDivElement>) => {

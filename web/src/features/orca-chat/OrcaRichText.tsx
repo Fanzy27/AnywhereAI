@@ -5,13 +5,14 @@
 import { memo, useMemo, useRef } from 'react'
 import { MarkdownText, type MarkdownFileMentions } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useT } from '../../lib/i18n'
+import { usePluginEnabled } from '../../kernel/uiRegistry'
 import { encodeInternalMarkdownLinks, linkifyDocRefs } from '../chat/wikilinks'
 import { normalizeMarkdownFileLinks } from '../chat/fileLinks'
 import { normalizeMarkdownBareUrls } from '../chat/urlLinks'
 import { IncrementalMarkdownBlocks } from '../chat/engine/markdownBlocks'
 
-function normalizeMarkdownChunk(chunk: string): string {
-  return normalizeMarkdownBareUrls(normalizeMarkdownFileLinks(encodeInternalMarkdownLinks(linkifyDocRefs(chunk))))
+function normalizeMarkdownChunk(chunk: string, docsEnabled = true): string {
+  return normalizeMarkdownBareUrls(normalizeMarkdownFileLinks(encodeInternalMarkdownLinks(linkifyDocRefs(chunk, { docsEnabled }), { docsEnabled })))
 }
 
 const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
@@ -38,26 +39,32 @@ export const Rich = memo(function Rich({
   fileMentions?: MarkdownFileMentions
 }) {
   const t = useT()
+  const docsEnabled = usePluginEnabled('anywhere.docs')
   const copy = t('cx.copy')
   const copied = t('cx.copied')
   const footnotes = t('cx.footnotes')
   const labels = useMemo(() => ({ code: { copyLabel: copy, copiedLabel: copied }, footnotes }), [copy, copied, footnotes])
   const splitterRef = useRef<IncrementalMarkdownBlocks | null>(null)
+  const prevDocsEnabledRef = useRef(docsEnabled)
 
   // Orca incremental block-split pipeline: completed prefix blocks are normalized & split ONCE (true O(1) amortized
   // per streaming delta, zero O(N²) re-regexing/re-parsing), while only the active tail runs through `remend()`.
   const segments = useMemo(() => {
+    if (prevDocsEnabledRef.current !== docsEnabled) {
+      prevDocsEnabledRef.current = docsEnabled
+      splitterRef.current?.reset()
+    }
     if (!streaming || !text.includes('\n\n')) {
       splitterRef.current?.reset()
       return null
     }
     const splitter = (splitterRef.current ??= new IncrementalMarkdownBlocks())
-    return splitter.update(text, true, normalizeMarkdownChunk)
-  }, [text, streaming])
+    return splitter.update(text, true, (chunk) => normalizeMarkdownChunk(chunk, docsEnabled))
+  }, [text, streaming, docsEnabled])
 
   const rendered = useMemo(
-    () => (segments && segments.length > 1 ? null : normalizeMarkdownChunk(text)),
-    [segments, text],
+    () => (segments && segments.length > 1 ? null : normalizeMarkdownChunk(text, docsEnabled)),
+    [segments, text, docsEnabled],
   )
 
   if (segments && segments.length > 1) {

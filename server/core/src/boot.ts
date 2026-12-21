@@ -66,6 +66,7 @@ import { createAnywhereReportsPlugin } from './plugins/anywhere-reports/index.ts
 import { createAnywhereSourcesPlugin } from './plugins/anywhere-sources/index.ts'
 import { createAnywhereInboxPlugin } from './plugins/anywhere-inbox/index.ts'
 import { createAnywhereDailyPlugin } from './plugins/anywhere-daily/index.ts'
+import { createAnywhereDocsPlugin } from './plugins/anywhere-docs/index.ts'
 import { upgradeBotsForPluginManifest } from './bots/template-upgrades.ts'
 
 export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; workLinks: WorkLinkService; outbox: KernelOutboxService; botHandoffs: BotHandoffService; botKvMemory: BotKvMemoryService; projectBotBindings: ProjectBotBindingService; workspaces: WorkspaceAllocationService; plugins: PluginManager; pluginStorage: PluginStorageService; sidecars: SidecarHostManager; toolEpochs: ToolEpochService; pluginGateway: PluginMcpGateway; chief: ChiefService; watchers: WatchersService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; botOrg: BotOrgService; botRegistry: BotRegistryService; botInjection: BotInjectionService; externalBots: ExternalBotService; builtinBotRules: BuiltinBotRulesService; speech: HubSpeechService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; memoryDistiller?: NightlyMemoryDistiller; docEmbedder?: DocEmbedder; stop(): Promise<void> }
@@ -123,7 +124,6 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   const tokenize = opts.tokenizer === false ? undefined : (opts.tokenizer ?? loadDefaultTokenizer(log))
   const embedder = opts.embedder ?? embeddingClientFromConfig(cfg)
   const docEmbedder = new DocEmbedder({ db, embedder, pgvectorEnabled: cfg.AA_PGVECTOR, log })
-  docEmbedder.start()
   const secretVault = SecretVault.fromDataDir(cfg.AA_DATA_DIR, cfg.AA_SOURCE_SECRET_KEY)
   const chief = new ChiefService({ hub, cfg, log, tokenize, summarizer: opts.summarizer, embedder, vault: secretVault, llmFetch: opts.llmFetch, now: opts.chiefNow })
   hub.wakes = chief.wakes
@@ -132,13 +132,11 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   hub.rules = chief.rules
   await chief.start()
   const vault=cfg.AA_VAULT?new MarkdownVault(db,cfg.AA_VAULT,log,store,tokenize,docAssets):undefined
-  if(vault){await vault.start();hub.vault=vault
-}
+  if(vault){hub.vault=vault}
   const memoryAtlas = new MemoryAtlasMaintainer(
     { db, log, emit: timelineSink(store), tokenize, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) },
     { autoCreate: vault !== undefined },
   )
-  await memoryAtlas.start()
   hub.reminders=new Reminders(db,log,opts.chiefNow)
   hub.dailyDigest=new DailyDigest(db,log,opts.chiefNow)
   const memoryDistiller = new NightlyMemoryDistiller({
@@ -166,7 +164,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
     ...(opts.allowLoopbackWatchers === true ? { allowLoopbackForTest: true } : {}),
   })
   hub.watchers = watchers
-  const proactive=new ProactiveScheduler({db,log,wakes:hub.wakes!, ...(hub.reminders?{reminders:hub.reminders}:{}), ...(hub.dailyDigest?{daily:hub.dailyDigest}:{}), ...(hub.proactivity?{policy:hub.proactivity}:{}), ...(hub.rules?{rules:hub.rules}:{}), watchers, reports, memoryDistiller, push, ...(hub.notifications?{notifications:hub.notifications}:{}), enqueueManagedDailyDigest: () => chief.wakeDispatcher.enqueueDueDailyDigestIfManaged(), isReportsEnabled: () => hub.plugins.isEnabled('anywhere.reports'), isInboxEnabled: () => hub.plugins.isEnabled('anywhere.inbox'), isDailyEnabled: () => hub.plugins.isEnabled('anywhere.daily'), drainExpiredHumanLeases: (now) => hub.drainExpiredHumanLeaseWaitQueues(now), drainOutbox: () => hub.outbox.drainMatchingConsumers(), sweepProposals: async (now) => { await dispatchPendingProposals({ db, hub, tasks: chief.tasks, log, events: chief.events }, now); await sweepAcceptances({ db, hub, tasks: chief.tasks, log, events: chief.events }, now) }, ...(opts.chiefNow?{now:opts.chiefNow}:{})})
+  const proactive=new ProactiveScheduler({db,log,wakes:hub.wakes!, ...(hub.reminders?{reminders:hub.reminders}:{}), ...(hub.dailyDigest?{daily:hub.dailyDigest}:{}), ...(hub.proactivity?{policy:hub.proactivity}:{}), ...(hub.rules?{rules:hub.rules}:{}), watchers, reports, memoryDistiller, push, ...(hub.notifications?{notifications:hub.notifications}:{}), enqueueManagedDailyDigest: () => chief.wakeDispatcher.enqueueDueDailyDigestIfManaged(), isReportsEnabled: () => hub.plugins.isEnabled('anywhere.reports'), isInboxEnabled: () => hub.plugins.isEnabled('anywhere.inbox'), isDailyEnabled: () => hub.plugins.isEnabled('anywhere.daily'), isDocsEnabled: () => hub.plugins.isEnabled('anywhere.docs'), drainExpiredHumanLeases: (now) => hub.drainExpiredHumanLeaseWaitQueues(now), drainOutbox: () => hub.outbox.drainMatchingConsumers(), sweepProposals: async (now) => { await dispatchPendingProposals({ db, hub, tasks: chief.tasks, log, events: chief.events }, now); await sweepAcceptances({ db, hub, tasks: chief.tasks, log, events: chief.events }, now) }, ...(opts.chiefNow?{now:opts.chiefNow}:{})})
   hub.proactive=proactive
   const monitor = new ExtractionWorker({ db, log, cfg, hub, tasks: chief.tasks, tokenize, emit: timelineSink(store), llm: llmFromConfig(cfg), events: chief.events, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
   const sources = new SourceConnectorManager({ hub, log })
@@ -233,24 +231,24 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   hub.mcpProbe = mcpProbe
   hub.mcpRelay = mcpRelay
   const offMcpOnline = hub.onOnlineChange((deviceId, online) => {
-    if (online) void mcpSync.syncDevice(deviceId).catch(() => undefined)
+    if (online) {
+      void mcpSync.syncDevice(deviceId).catch(() => undefined)
+      void hub.callDevice(deviceId, 'node.plugin.sync', {
+        plugins: {
+          'anywhere.docs': { enabled: hub.plugins.isActiveOrUnbootstrapped('anywhere.docs') },
+        },
+      }).catch(() => undefined)
+    }
   })
   const projects = new ProjectsService({ db, hub, cfg, log, tokenize })
   hub.projects = projects
-  await projects.start()
   const botOrg = new BotOrgService(
     { db, hub, cfg, log, emit: timelineSink(store), tokenize, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) },
     { autoCreate: vault !== undefined },
   )
   hub.botOrg = botOrg
-  await botOrg.start()
   const botRegistry = new BotRegistryService({ db, hub, cfg, log, vault: secretVault, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
   hub.botRegistry = botRegistry
-  await botRegistry.start()
-  // Startup self-heal: reconcile historical superseded device references (acceptances, proposals, bots, config.md).
-  await hub.reconcileSupersededDevicesOnStartup().catch((err: unknown) => {
-    log.warn({ err: err instanceof Error ? err.message : String(err) }, 'startup superseded device reconciliation failed')
-  })
   const botInjection = new BotInjectionService({ db, hub, cfg, log, registry: botRegistry, router: chief.router, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
   hub.botInjection = botInjection
   const externalBots = new ExternalBotService({
@@ -334,7 +332,43 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
     calendarSync,
     isCoreStarted: () => coreStarted,
   }))
+  hub.plugins.registerBuiltin(createAnywhereDocsPlugin({
+    db,
+    hub,
+    log,
+    vault,
+    docAssets,
+    memoryAtlas,
+    docEmbedder,
+    tokenize,
+    emit: timelineSink(store),
+    isCoreStarted: () => coreStarted,
+    now: opts.docNow ?? opts.chiefNow,
+  }))
+  const offPluginFanout = hub.plugins.onLifecycle((ev) => {
+    hub.fanout.publishGlobal({
+      type: 'plugins_changed',
+      pluginId: ev.pluginId,
+      action: ev.action,
+      at: Date.now(),
+    })
+  })
+  void offPluginFanout
   await hub.plugins.bootstrap()
+  // Start projects, botOrg, and botRegistry AFTER plugins.bootstrap() so persisted `anywhere.docs` disabled state
+  // is already active and no Vault config.md / bots/org.md backfill runs when Docs is disabled.
+  await projects.start()
+  await botOrg.start()
+  await botRegistry.start()
+  // Startup self-heal: reconcile historical superseded device references after plugins & registry are live.
+  await hub.reconcileSupersededDevicesOnStartup().catch((err: unknown) => {
+    log.warn({ err: err instanceof Error ? err.message : String(err) }, 'startup superseded device reconciliation failed')
+  })
+  if (hub.plugins.isEnabled('anywhere.docs')) {
+    if (vault) await vault.start()
+    await memoryAtlas.start()
+    docEmbedder.start()
+  }
   await hub.outbox.drainMatchingConsumers().catch((err: unknown) => {
     log.warn({ err: err instanceof Error ? err.message : String(err) }, 'startup kernel outbox drain failed')
   })
@@ -384,6 +418,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
       stopped = true
       speech.stop()
       offMcpOnline()
+      offPluginFanout()
       botOrg.stop()
       projects.stop()
       mcpSync.beginClose()

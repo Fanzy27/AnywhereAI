@@ -9,8 +9,19 @@
  *  - Capability invocation across plugins
  *  - Push context snapshots & call audit inspection
  */
-import { createHash } from 'node:crypto'
-import { ProtocolError, validateSduiViewSpec } from '@anywhereai/protocol'
+import { createHash, timingSafeEqual } from 'node:crypto'
+import {
+  MAX_PLUGIN_MIGRATION_BYTES,
+  PLUGIN_MIGRATION_FORMAT_VERSION,
+  ProtocolError,
+  buildMigrationChecksumCanonicalJson,
+  sanitizeMigrationValue,
+  validateMigrationCounts,
+  validatePluginMigrationContract,
+  validateSduiViewSpec,
+  type PluginMigrationBundle,
+  type PluginMigrationImportMode,
+} from '@anywhereai/protocol'
 import {
   validatePluginManifest,
   type DataSensitivity,
@@ -74,6 +85,13 @@ export interface MockPluginHost {
     payload: TReq,
     ctx?: Partial<VerifiedCallContext>,
   ): Promise<TRes>
+  exportMigration(pluginId: string, opts?: { includeSensitive?: boolean }): Promise<PluginMigrationBundle>
+  importMigration(
+    pluginId: string,
+    bundle: PluginMigrationBundle,
+    opts?: { mode?: PluginMigrationImportMode; allowSensitive?: boolean; dryRun?: boolean },
+  ): Promise<{ ok: true; imported: Record<string, number>; skipped?: Record<string, number> }>
+  fullResyncMigration(pluginId: string, opts?: { reason?: string }): Promise<{ ok: true; resynced?: Record<string, number> }>
   getStorage(pluginId: string): PluginStorageApi
   getAudits(): readonly MockPluginAuditEntry[]
   getSnapshots(scopeKey?: string): readonly MockContextSnapshot[]
@@ -367,6 +385,144 @@ export function createMockPluginHost(opts: { now?: () => number } = {}): MockPlu
         return res
       }
       throw new ProtocolError('E_NOT_FOUND', `no active provider for capability "${capabilityId}"`)
+    },
+
+    async exportMigration(pluginId, mOpts = {}) {
+      const st = plugins.get(pluginId)
+      if (!st) throw new ProtocolError('E_NOT_FOUND', `plugin "${pluginId}" not found`)
+      if (!st.installed || !st.enabled) {
+        throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${pluginId}" must be installed and enabled to export`)
+      }
+      if (!st.plugin.manifest.migration || !st.plugin.migration?.export) {
+        throw new ProtocolError('E_UNSUPPORTED_METHOD', `plugin "${pluginId}" does not declare migration.export`)
+      }
+      const norm = validatePluginMigrationContract(st.plugin.manifest.migration)
+      if (!norm.ok) throw new ProtocolError('E_VALIDATION', norm.issues.join('; '))
+      const includeSensitive = mOpts.includeSensitive === true
+      const out = await st.plugin.migration.export({ includeSensitive }, buildCtx(st))
+      let payload: Record<string, unknown>
+      try {
+        const clean = sanitizeMigrationValue(out.payload)
+        if (!clean || typeof clean !== 'object' || Array.isArray(clean)) {
+          throw new Error('migration export payload must be a plain object')
+        }
+        payload = clean as Record<string, unknown>
+      } catch (err) {
+        throw new ProtocolError('E_VALIDATION', err instanceof Error ? err.message : String(err))
+      }
+      let validatedCounts: Record<string, number> | undefined
+      if (out.counts !== undefined) {
+        const cRes = validateMigrationCounts(out.counts)
+        if (!cRes.ok) throw new ProtocolError('E_VALIDATION', cRes.issue)
+        validatedCounts = cRes.counts
+      }
+      const canonical = buildMigrationChecksumCanonicalJson({
+        formatVersion: PLUGIN_MIGRATION_FORMAT_VERSION,
+        pluginId: st.plugin.manifest.id,
+        schemaVersion: norm.contract.schemaVersion,
+        includeSensitive,
+        payload,
+      })
+      const maxBytes = Math.min(norm.contract.maxPayloadBytes, MAX_PLUGIN_MIGRATION_BYTES)
+      if (Buffer.byteLength(canonical, 'utf8') > maxBytes) {
+        throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `migration export exceeds ${maxBytes} bytes`)
+      }
+      const checksumSha256 = createHash('sha256').update(canonical).digest('hex')
+      return {
+        formatVersion: PLUGIN_MIGRATION_FORMAT_VERSION,
+        pluginId: st.plugin.manifest.id,
+        pluginVersion: st.plugin.manifest.version,
+        schemaVersion: norm.contract.schemaVersion,
+        exportedAt: now(),
+        includeSensitive,
+        checksumSha256,
+        ...(validatedCounts ? { counts: validatedCounts } : {}),
+        payload,
+      }
+    },
+
+    async importMigration(pluginId, bundle, mOpts = {}) {
+      const st = plugins.get(pluginId)
+      if (!st) throw new ProtocolError('E_NOT_FOUND', `plugin "${pluginId}" not found`)
+      if (!st.installed || !st.enabled) {
+        throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${pluginId}" must be installed and enabled to import`)
+      }
+      if (!st.plugin.manifest.migration || !st.plugin.migration?.import) {
+        throw new ProtocolError('E_UNSUPPORTED_METHOD', `plugin "${pluginId}" does not declare migration.import`)
+      }
+      const norm = validatePluginMigrationContract(st.plugin.manifest.migration)
+      if (!norm.ok) throw new ProtocolError('E_VALIDATION', norm.issues.join('; '))
+      if (bundle.formatVersion !== PLUGIN_MIGRATION_FORMAT_VERSION) {
+        throw new ProtocolError('E_VALIDATION', `unsupported migration formatVersion "${String(bundle.formatVersion)}"`)
+      }
+      if (bundle.pluginId !== pluginId) {
+        throw new ProtocolError('E_VALIDATION', `migration bundle pluginId "${bundle.pluginId}" does not match "${pluginId}"`)
+      }
+      if (!Number.isInteger(bundle.schemaVersion) || bundle.schemaVersion < 1 || bundle.schemaVersion > norm.contract.schemaVersion) {
+        throw new ProtocolError('E_VALIDATION', `migration bundle schemaVersion ${String(bundle.schemaVersion)} exceeds supported ${norm.contract.schemaVersion}`)
+      }
+      if (typeof bundle.includeSensitive !== 'boolean') {
+        throw new ProtocolError('E_VALIDATION', 'migration bundle includeSensitive must be a boolean')
+      }
+      if (bundle.counts !== undefined) {
+        const cRes = validateMigrationCounts(bundle.counts)
+        if (!cRes.ok) throw new ProtocolError('E_VALIDATION', cRes.issue)
+      }
+      let cleanPayload: Record<string, unknown>
+      try {
+        const clean = sanitizeMigrationValue(bundle.payload)
+        if (!clean || typeof clean !== 'object' || Array.isArray(clean)) {
+          throw new Error('migration bundle payload must be a plain object')
+        }
+        cleanPayload = clean as Record<string, unknown>
+      } catch (err) {
+        throw new ProtocolError('E_VALIDATION', err instanceof Error ? err.message : String(err))
+      }
+      const canonical = buildMigrationChecksumCanonicalJson({
+        formatVersion: bundle.formatVersion,
+        pluginId: bundle.pluginId,
+        schemaVersion: bundle.schemaVersion,
+        includeSensitive: bundle.includeSensitive,
+        payload: cleanPayload,
+      })
+      const maxBytes = Math.min(norm.contract.maxPayloadBytes, MAX_PLUGIN_MIGRATION_BYTES)
+      if (Buffer.byteLength(canonical, 'utf8') > maxBytes) {
+        throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `migration bundle exceeds ${maxBytes} bytes`)
+      }
+      const computed = createHash('sha256').update(canonical).digest('hex')
+      const expected = typeof bundle.checksumSha256 === 'string' ? bundle.checksumSha256.toLowerCase() : ''
+      if (
+        expected.length !== computed.length
+        || !timingSafeEqual(Buffer.from(computed, 'utf8'), Buffer.from(expected, 'utf8'))
+      ) {
+        throw new ProtocolError('E_VALIDATION', 'migration bundle checksum mismatch')
+      }
+      if (bundle.includeSensitive && mOpts.allowSensitive !== true) {
+        throw new ProtocolError('E_FORBIDDEN', 'sensitive migration bundle requires allowSensitive: true')
+      }
+      const out = await st.plugin.migration.import(
+        {
+          schemaVersion: bundle.schemaVersion,
+          mode: mOpts.mode ?? 'merge',
+          allowSensitive: mOpts.allowSensitive === true,
+          dryRun: mOpts.dryRun === true,
+          payload: cleanPayload,
+        },
+        buildCtx(st),
+      )
+      return { ok: true, imported: out.imported, ...(out.skipped ? { skipped: out.skipped } : {}) }
+    },
+
+    async fullResyncMigration(pluginId, mOpts = {}) {
+      const st = plugins.get(pluginId)
+      if (!st) throw new ProtocolError('E_NOT_FOUND', `plugin "${pluginId}" not found`)
+      if (!st.installed || !st.enabled) {
+        throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${pluginId}" must be installed and enabled to resync`)
+      }
+      if (!st.plugin.manifest.migration?.fullResyncMethod || !st.plugin.migration?.fullResync) {
+        throw new ProtocolError('E_UNSUPPORTED_METHOD', `plugin "${pluginId}" does not declare fullResyncMethod`)
+      }
+      return st.plugin.migration.fullResync({ ...(mOpts.reason ? { reason: mOpts.reason } : {}) }, buildCtx(st))
     },
 
     getStorage(pluginId) {

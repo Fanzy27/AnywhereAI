@@ -8,6 +8,7 @@
  */
 import { memo, useMemo } from 'react'
 import { openWorkerDrawer } from '../../lib/api/reports'
+import { usePluginEnabled } from '../../kernel/uiRegistry'
 import { splitPlainTextTokens } from './wikilinks'
 
 export const PlainTextWithLinks = memo(function PlainTextWithLinks({
@@ -21,6 +22,7 @@ export const PlainTextWithLinks = memo(function PlainTextWithLinks({
   onOpenDoc?: (docPath: string, label?: string) => void
   onOpenSession?: (sessionId: string, label?: string) => void
 }) {
+  const docsEnabled = usePluginEnabled('anywhere.docs')
   const tokens = useMemo(() => splitPlainTextTokens(text), [text])
   if (tokens.length === 1 && tokens[0]!.kind === 'text') return <>{text}</>
   return (
@@ -76,6 +78,13 @@ export const PlainTextWithLinks = memo(function PlainTextWithLinks({
             >
               {tok.label}
             </a>
+          )
+        }
+        if (!docsEnabled) {
+          return (
+            <code key={i} className="cx-doc-pill-disabled" title={tok.path}>
+              {tok.label}
+            </code>
           )
         }
         return (

@@ -200,10 +200,15 @@ export class KernelOutboxService {
     return row ? rowToCursor(row) : null
   }
 
-  /** Advance a consumer's cursor to the latest event ID after completing a `fullResync()`. */
-  async resetExpiredCursor(consumerId: string, now = this.now()): Promise<PluginEventCursor> {
-    const maxRow = (await this.db.query<{ max_id: number | null }>(`SELECT MAX(id) AS max_id FROM kernel_events`)).rows[0]
-    const headId = maxRow?.max_id !== null && maxRow?.max_id !== undefined ? Number(maxRow.max_id) : 0
+  /** Advance a consumer's cursor to `targetEventId` (or the latest event ID) after completing a `fullResync()`. */
+  async resetExpiredCursor(consumerId: string, now = this.now(), targetEventId?: number): Promise<PluginEventCursor> {
+    let headId: number
+    if (typeof targetEventId === 'number' && Number.isSafeInteger(targetEventId) && targetEventId >= 0) {
+      headId = targetEventId
+    } else {
+      const maxRow = (await this.db.query<{ max_id: number | null }>(`SELECT MAX(id) AS max_id FROM kernel_events`)).rows[0]
+      headId = maxRow?.max_id !== null && maxRow?.max_id !== undefined ? Number(maxRow.max_id) : 0
+    }
     const res = await this.db.query<CursorRow>(
       `INSERT INTO plugin_event_cursors (consumer_id, last_event_id, status, last_processed_at, expired_at, updated_at)
        VALUES ($1, $2, 'active', $3, NULL, $3)

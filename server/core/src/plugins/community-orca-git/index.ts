@@ -1,13 +1,13 @@
 /**
- * Optional Core Integration Bridge for the flagship community plugin `community.orca-git` v0.9.0.
+ * Optional Core Integration Bridge for the flagship community plugin `community.orca-git` v1.0.0.
  *
  * IMPORTANT: `community.orca-git` is a THIRD-PARTY COMMUNITY PLUGIN (`trustTier: 'community_local'`,
  * `builtin: false`) — NEVER auto-installed as a Tier 0 official built-in plugin.
  *
  * This module provides:
- *  - `installOrcaGitPlugin(hub, opts?)`: installs `community.orca-git` v0.9.0 via the standard
+ *  - `installOrcaGitPlugin(hub, opts?)`: installs `community.orca-git` v1.0.0 via the standard
  *    `PluginManager.installPlugin()` pathway with `trustTier: 'community_local'` and connects its
- *    pure `sdui/1` `Worktree & PR` endpoints (`GET/POST /api/v1/plugins/community.orca-git/api/sessions/:id/...`)
+ *    `sdui/1` + sandboxed Webview `Worktree & PR` endpoints (`GET/POST /api/v1/plugins/community.orca-git/api/sessions/:id/...`)
  *    directly to the kernel's `WorkspaceAllocationService` and six-layer hardened Git Verbs!
  */
 import { existsSync, readFileSync } from 'node:fs'
@@ -34,7 +34,7 @@ export function resolveOrcaGitPluginDir(): string {
   return resolve(process.cwd(), 'plugins/community-orca-git')
 }
 
-/** Load the validated `community.orca-git` v0.9.0 manifest emitted by `@anywhereai/plugin-sdk` `definePlugin()`. */
+/** Load the validated `community.orca-git` v1.0.0 manifest emitted by `@anywhereai/plugin-sdk` `definePlugin()`. */
 export function loadOrcaGitManifest(pluginDir = resolveOrcaGitPluginDir()): PluginManifest {
   const manifestPath = resolve(pluginDir, 'manifest.json')
   if (!existsSync(manifestPath)) {
@@ -75,7 +75,7 @@ export interface OrcaGitBridgeState {
 }
 
 /**
- * Install `community.orca-git` v0.9.0 as a `community_local` plugin and wire its pure `sdui/1`
+ * Install `community.orca-git` v1.0.0 as a `community_local` plugin and wire its
  * `Worktree & PR` panel endpoints + scoped review handlers onto `hub.plugins`.
  * Disabling or uninstalling `community.orca-git` cleanly gates all endpoints and tools with `E_PLUGIN_DISABLED`.
  */

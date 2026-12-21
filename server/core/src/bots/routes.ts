@@ -40,6 +40,7 @@ import { DocPath, Lang, MAX_BODY_CHARS, type CommitFail } from '../docs/types.ts
 import { timelineSink } from '../docs/timeline.ts'
 import { evaluateCapabilityParity, resolveAcpDialectId, resolveExecutorCapabilities, resolveExecutorEngine } from './capabilities.ts'
 import { BotMemoryMcpServer } from './memory-mcp.ts'
+import { SHARED_KV_MEMORY_BOT_ID, type BotKvPrivacy } from '../kernel/bot-kv-memory.ts'
 import type { BotRegistryService } from './registry.ts'
 import type { BotInjectionService } from './injection.ts'
 import type { ExternalBotService } from './external.ts'
@@ -168,6 +169,10 @@ const BotMemoryPutBody = z.object({
   sessionId: Id.optional(),
   /** Target either the bot's own memory (`self`, default) or shared root `memory` (Chief only). */
   target: z.enum(['self', 'shared']).default('self'),
+  /** Optional KV key when `anywhere.docs` is disabled (defaults to `default`). */
+  key: z.string().trim().min(1).max(160).optional(),
+  /** Optional privacy classification when `anywhere.docs` is disabled (shared is always `normal`). */
+  privacy: z.enum(['normal', 'private']).optional(),
 }).strict()
 
 const BotDocsCommitBody = z.object({
@@ -321,7 +326,14 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
     const executorKind = b.executorKind ?? (b.kind === 'external' ? 'external-mcp' : 'dsh-builtin')
 
     const botId = b.id ?? (b.kind === 'external' ? newId('ext') : newId('bot'))
-    if (botId === CHIEF_BOT_ID || botId === 'ag_monitor' || botId === 'ag_reporter' || botId === 'dsh') {
+    if (
+      botId === CHIEF_BOT_ID
+      || botId === 'ag_monitor'
+      || botId === 'ag_reporter'
+      || botId === 'dsh'
+      || botId === SHARED_KV_MEMORY_BOT_ID
+      || botId.startsWith('__')
+    ) {
       throw new ProtocolError('E_FORBIDDEN', 'reserved system bot id cannot be created via registry API', { botId })
     }
     const existing = await registry.getBot(botId)
@@ -380,6 +392,7 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
       allowedTools: perm.allowedTools,
       vaultWriteScope: perm.vaultWriteScope,
       inboxEnabled: hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
+      docsEnabled: hub.plugins.isActiveOrUnbootstrapped('anywhere.docs'),
     })
     if (parity.status === 'rejected') {
       throw new ProtocolError('E_CAPABILITY_UNSUPPORTED', `executor (${executorKind}/${executionMode}) cannot run this ${b.kind} bot`, {
@@ -549,6 +562,7 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
       allowedTools: bot.permissionProfile.allowedTools,
       vaultWriteScope: bot.permissionProfile.vaultWriteScope,
       inboxEnabled: hub.plugins.isActiveOrUnbootstrapped('anywhere.inbox'),
+      docsEnabled: hub.plugins.isActiveOrUnbootstrapped('anywhere.docs'),
     })
     return { botId: bot.id, declaredCapabilities: declared, capabilityParity: parity }
   })
@@ -807,10 +821,48 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
     return doc
   }
 
+  const assertDocsEnabled = (): void => {
+    if (!hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) {
+      throw new ProtocolError('E_PLUGIN_DISABLED', 'Plugin "anywhere.docs" is disabled or uninstalled', {
+        pluginId: 'anywhere.docs',
+        feature_disabled: true,
+      })
+    }
+  }
+
   app.get('/api/v1/bots/:agentId/memory', async (req, reply) => {
     const { agentId } = parse(AgentIdParam, req.params)
     await botScopedAuth(req, agentId)
     const bot = await resolveBotOrThrow(agentId)
+    if (!hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) {
+      const projectScope = bot.kind === 'project' ? (bot.projectId ?? null) : undefined
+      const kvCtx = await hub.botKvMemory.buildFallbackMemoryContext({
+        botId: bot.id,
+        ...(projectScope !== undefined ? { projectId: projectScope } : {}),
+        includeShared: true,
+        includePrivate: true,
+      })
+      const etag = `"${kvCtx.hash}"`
+      void reply.header('etag', etag)
+      const inm = req.headers['if-none-match']
+      if (typeof inm === 'string' && inm.split(',').map((s) => s.trim()).includes(etag)) {
+        return reply.status(304).send()
+      }
+      const primaryOwn = kvCtx.ownEntries.find((e) => e.key === 'default') ?? kvCtx.ownEntries[0] ?? null
+      const primaryShared = kvCtx.sharedEntries.find((e) => e.key === 'default') ?? kvCtx.sharedEntries[0] ?? null
+      return {
+        backend: 'bot_kv_memory',
+        botId: bot.id,
+        ...(bot.projectId ? { projectId: bot.projectId } : {}),
+        memoryScope: bot.memoryScope,
+        hash: kvCtx.hash,
+        combinedText: kvCtx.text,
+        ownEntries: kvCtx.ownEntries,
+        sharedEntries: kvCtx.sharedEntries,
+        ownMemory: primaryOwn ? { key: primaryOwn.key, revision: primaryOwn.revision, body: primaryOwn.content, updatedAt: primaryOwn.updatedAt } : null,
+        sharedMemory: primaryShared ? { key: primaryShared.key, revision: primaryShared.revision, body: primaryShared.content, updatedAt: primaryShared.updatedAt } : null,
+      }
+    }
     const [ctx, ownDoc, sharedDoc] = await Promise.all([
       buildBotMemoryContext(hub.db, { botId: bot.id, includeActiveProjects: bot.id !== CHIEF_BOT_ID }),
       getAgentVisibleDoc(bot.memoryPath),
@@ -823,6 +875,7 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
       return reply.status(304).send()
     }
     return {
+      backend: 'docs_vault',
       botId: bot.id,
       memoryPath: bot.memoryPath,
       memoryScope: bot.memoryScope,
@@ -837,7 +890,36 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
     const { agentId } = parse(AgentIdParam, req.params)
     await botScopedAuth(req, agentId)
     const bot = await resolveBotOrThrow(agentId)
+    if (bot.kind === 'monitor') {
+      throw new ProtocolError('E_FORBIDDEN', 'monitor bot memory is read-only')
+    }
     const b = parse(BotMemoryPutBody, req.body ?? {})
+    if (!hub.plugins.isActiveOrUnbootstrapped('anywhere.docs')) {
+      const activeSid = b.sessionId ?? bot.primarySessionId
+      if (activeSid) {
+        const sRow = (await hub.db.query<{ privacy: string }>('SELECT privacy FROM sessions WHERE id = $1 LIMIT 1', [activeSid])).rows[0]
+        if (sRow?.privacy === 'sensitive') {
+          throw new ProtocolError('E_FORBIDDEN', 'persistent bot_kv_memory writes are blocked in sensitive sessions')
+        }
+      }
+      if (b.target === 'shared' && bot.id !== CHIEF_BOT_ID) {
+        throw new ProtocolError('E_FORBIDDEN', 'only Chief may update shared bot memory')
+      }
+      const targetBotId = b.target === 'shared' ? SHARED_KV_MEMORY_BOT_ID : bot.id
+      if (targetBotId === SHARED_KV_MEMORY_BOT_ID && (bot.id !== CHIEF_BOT_ID || b.target !== 'shared')) {
+        throw new ProtocolError('E_FORBIDDEN', 'shared bot_kv_memory namespace is restricted to Chief')
+      }
+      const targetProjectId = b.target === 'shared' ? null : (bot.projectId ?? null)
+      const memKey = b.key ?? 'default'
+      const privacy: BotKvPrivacy = b.target === 'shared' ? 'normal' : (b.privacy ?? 'normal')
+      const entry = await hub.botKvMemory.set(targetBotId, memKey, b.body, {
+        projectId: targetProjectId,
+        privacy,
+        updatedBy: bot.id,
+        metadata: b.description ? { description: b.description } : {},
+      })
+      return { ok: true, backend: 'bot_kv_memory', entry }
+    }
     const targetPath = b.target === 'shared' ? 'memory' : bot.memoryPath
     const writer = await registry.resolveDocWriter(bot.id)
     if (!writer) throw new ProtocolError('E_FORBIDDEN', 'cannot resolve bot document writer scope')
@@ -865,6 +947,7 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
   app.get('/api/v1/bots/:agentId/docs', async (req) => {
     const { agentId } = parse(AgentIdParam, req.params)
     await botScopedAuth(req, agentId)
+    assertDocsEnabled()
     await resolveBotOrThrow(agentId)
     const q = parse(BotDocsListQuery, req.query ?? {})
     if (q.q) {
@@ -885,6 +968,7 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
   app.get('/api/v1/bots/:agentId/docs/read', async (req) => {
     const { agentId } = parse(AgentIdParam, req.params)
     await botScopedAuth(req, agentId)
+    assertDocsEnabled()
     const bot = await resolveBotOrThrow(agentId)
     const q = parse(BotDocReadQuery, req.query ?? {})
     if (isSealedPath(q.path)) {
@@ -904,6 +988,7 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
   app.post('/api/v1/bots/:agentId/docs/commit', async (req, reply) => {
     const { agentId } = parse(AgentIdParam, req.params)
     await botScopedAuth(req, agentId)
+    assertDocsEnabled()
     const bot = await resolveBotOrThrow(agentId)
     const b = parse(BotDocsCommitBody, req.body ?? {})
     const writer = await registry.resolveDocWriter(bot.id)

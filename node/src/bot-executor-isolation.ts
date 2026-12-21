@@ -16,7 +16,26 @@ import { randomBytes } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
-import type { BotExecutionStance, BotKind, ParamsOf } from '@anywhereai/protocol'
+import { nativeModeForTier, type BotExecutionStance, type BotKind, type ParamsOf } from '@anywhereai/protocol'
+
+/**
+ * Authoritative DeviceNode ADR-1 + `bot.templates.v1` fail-closed read-only check:
+ * Returns `true` when the Bot MUST remain strictly read-only (`read_only`, `vault_only` without
+ * explicitly enabled `anywhere.docs`, `deny_all`, or `readonly_sandbox`).
+ */
+export function isBotRuntimeReadOnlyClamped(
+  rt: {
+    codeWritePolicy?: string | undefined
+    docsEnabled?: boolean | undefined
+    nativeToolPolicy?: string | undefined
+  } | null | undefined,
+): boolean {
+  if (!rt) return false
+  if (rt.codeWritePolicy === 'read_only') return true
+  if (rt.codeWritePolicy === 'vault_only' && rt.docsEnabled !== true) return true
+  if (rt.nativeToolPolicy === 'deny_all' || rt.nativeToolPolicy === 'readonly_sandbox') return true
+  return false
+}
 
 /** Native Claude Code tools physically hidden via `disallowedTools` when a Bot runs in `delegate_only` steward stance. */
 export const CLAUDE_STEWARD_DISALLOWED_TOOLS = [
@@ -55,7 +74,8 @@ export interface ResolvedBotRuntime {
   readonly templateId?: string | undefined
   readonly nativeToolPolicy?: 'deny_all' | 'readonly_sandbox' | 'project_scoped' | 'full' | undefined
   readonly headless?: boolean | undefined
-  readonly codeWritePolicy?: 'vault_only' | 'repo_markdown' | 'project_code' | undefined
+  readonly codeWritePolicy?: 'read_only' | 'vault_only' | 'repo_markdown' | 'project_code' | undefined
+  readonly docsEnabled?: boolean | undefined
   readonly systemContract?: string | undefined
   readonly providerAuth?: {
     readonly apiKey?: string | undefined
@@ -692,6 +712,9 @@ export interface BotToolPolicyOptions extends BotSensitivePathCheckOptions {
   readonly nativeToolPolicy?: 'deny_all' | 'readonly_sandbox' | 'project_scoped' | 'full' | undefined
   /** Whether the Bot runs strictly as a headless background worker (`bot.templates.v1`). */
   readonly headless?: boolean | undefined
+  /** Project code-write policy (`vault_only` clamps strictly to `read_only` whenever `docsEnabled === false`). */
+  readonly codeWritePolicy?: 'read_only' | 'vault_only' | 'repo_markdown' | 'project_code' | undefined
+  readonly docsEnabled?: boolean | undefined
   readonly acpToolKind?: string | undefined
 }
 
@@ -862,9 +885,16 @@ export function evaluateBotToolPermission(
     }
   }
 
-  // 2a. Kernel-enforced `bot.templates.v1` `nativeToolPolicy` & `scoped_mcp_only` enforcement
+  // 2a. Kernel-enforced `bot.templates.v1` `nativeToolPolicy`, `scoped_mcp_only`, and ADR-1 `vault_only -> read_only` floor
   //     (independent of hardcoded `botKind` literals so plugin template Bots are enforced uniformly!).
-  const effectivePolicy = opts.nativeToolPolicy
+  //     Fail-closed: `vault_only` clamps to `read_only` whenever `docsEnabled !== true`, AND even when
+  //     `docsEnabled === true`, `vault_only` on a diskless isolated CLI/ACP executor blocks direct repo writes!
+  const vaultOnlyClamped =
+    opts.codeWritePolicy === 'read_only'
+    || opts.codeWritePolicy === 'vault_only'
+  const effectivePolicy = vaultOnlyClamped
+    ? (opts.nativeToolPolicy === 'deny_all' ? 'deny_all' : 'readonly_sandbox')
+    : opts.nativeToolPolicy
   if (effectivePolicy === 'deny_all' || opts.executionStance === 'scoped_mcp_only') {
     return {
       allowed: false,
@@ -1582,7 +1612,7 @@ export function materializeBotExecutorSandbox(opts: {
           `# AnywhereAI Steward Role Boundary (${runtime.botId}, stance=delegate_only)`,
           '- You are an orchestrator/steward, NOT a hands-on code executor or researcher.',
           '- NEVER read/edit project source code, run shell commands, search the web, or spawn native subagents directly.',
-          '- Use `anywhere-memory` MCP for Vault memory/docs, and `anywhere` MCP (`session_list(query=..., include_archived=true)`, `agent_send`, `project_dispatch`, `todo_add`, `review_request`) for all execution work.',
+          '- Use `anywhere-memory` MCP for Bot memory, and `anywhere` MCP (`session_list(query=..., include_archived=true)`, `agent_send`, `project_dispatch`) for execution delegation.',
         ].join('\n')
       : '')
   if (workspaceRuleText !== '') {
@@ -1601,12 +1631,29 @@ export function materializeBotExecutorSandbox(opts: {
     }
   }
 
+  const effectiveCodeWritePolicy =
+    runtime.codeWritePolicy === 'vault_only' && runtime.docsEnabled !== true
+      ? 'read_only'
+      : runtime.codeWritePolicy
+  const vaultOnlyClamped = effectiveCodeWritePolicy === 'read_only' || runtime.codeWritePolicy === 'vault_only'
+  const effectiveNativeToolPolicy = vaultOnlyClamped
+    ? (runtime.nativeToolPolicy === 'deny_all' ? 'deny_all' : 'readonly_sandbox')
+    : runtime.nativeToolPolicy
+  const readOnlyLocked =
+    vaultOnlyClamped
+    || effectiveNativeToolPolicy === 'deny_all'
+    || effectiveNativeToolPolicy === 'readonly_sandbox'
+  const effectivePermissionMode = readOnlyLocked ? 'read' : (runtime.permissionMode ?? 'full')
+  const effectivePermissionModeId = readOnlyLocked
+    ? (nativeModeForTier(runtime.executorEngine, 'read') ?? 'plan')
+    : runtime.permissionModeId
+
   const workingDir = resolveBotWorkingDir(
     {
       workspaceDir,
       hostHomeDir: hostHome,
       executionStance: runtime.executionStance,
-      nativeToolPolicy: runtime.nativeToolPolicy,
+      nativeToolPolicy: effectiveNativeToolPolicy,
     },
     opts.cwd,
   )
@@ -1624,13 +1671,14 @@ export function materializeBotExecutorSandbox(opts: {
     expectedMemoryTools: [...runtime.expectedMemoryTools],
     isolated: true,
     strictMcp: true,
-    permissionMode: runtime.permissionMode ?? 'full',
-    ...(runtime.permissionModeId ? { permissionModeId: runtime.permissionModeId } : {}),
+    permissionMode: effectivePermissionMode,
+    ...(effectivePermissionModeId ? { permissionModeId: effectivePermissionModeId } : {}),
     ...(runtime.executionStance ? { executionStance: runtime.executionStance } : {}),
     ...(runtime.templateId ? { templateId: runtime.templateId } : {}),
-    ...(runtime.nativeToolPolicy ? { nativeToolPolicy: runtime.nativeToolPolicy } : {}),
+    ...(effectiveNativeToolPolicy ? { nativeToolPolicy: effectiveNativeToolPolicy } : {}),
     ...(runtime.headless !== undefined ? { headless: runtime.headless } : {}),
-    ...(runtime.codeWritePolicy ? { codeWritePolicy: runtime.codeWritePolicy } : {}),
+    ...(effectiveCodeWritePolicy ? { codeWritePolicy: effectiveCodeWritePolicy } : {}),
+    ...(runtime.docsEnabled !== undefined ? { docsEnabled: runtime.docsEnabled } : {}),
     ...(runtime.systemContract ? { systemContract: runtime.systemContract } : {}),
     ...(auth ? { providerAuth: { ...auth } } : {}),
     rootDir,

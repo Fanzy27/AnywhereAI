@@ -14,7 +14,9 @@
  *    and `strict_confirm` tools (`create_worktree`, `remove_worktree`, `push_branch`, `submit_pr_verdict`)
  */
 import {
+  PLUGIN_API_VERSION,
   defineBotTemplate,
+  defineMigration,
   definePlugin,
   definePrompt,
   defineTool,
@@ -208,7 +210,7 @@ export const orcaGitPlugin = definePlugin({
     id: ORCA_GIT_PLUGIN_ID,
     slug: ORCA_GIT_PLUGIN_SLUG,
     version: ORCA_GIT_VERSION,
-    pluginApiVersion: '0.3-rc',
+    pluginApiVersion: PLUGIN_API_VERSION,
     displayName: { zh: 'Orca Git & Worktree 工作流', en: 'Orca Git & Worktree DevOps' },
     description: {
       zh: '每会话隔离 Git Worktree、沙箱 Webview Diff 查看器（替换核心 Changes 并在停用时自动恢复）、安全 Git 动词与每项目 PR 审查 Bot（v1.0）。',
@@ -272,6 +274,12 @@ export const orcaGitPlugin = definePlugin({
         { capability: 'daily.todos', versionRange: '^1.0.0' },
       ],
     },
+    migration: defineMigration({
+      schemaVersion: 1,
+      exportMethod: 'migration.export',
+      importMethod: 'migration.import',
+      fullResyncMethod: 'migration.fullResync',
+    }),
     contributes: {
       ui: {
         draftSessionOptions: [

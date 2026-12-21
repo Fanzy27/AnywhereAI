@@ -47,7 +47,8 @@ import type { HtmlScrollHeadingTarget } from '../../features/inspector/viewers/S
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
-import { Button, ConfirmDialog, IconButton, Overlay, cx } from '../../ui'
+import { Button, ConfirmDialog, EmptyState, IconButton, Overlay, cx } from '../../ui'
+import { usePluginEnabled } from '../../kernel/uiRegistry'
 import { ContextMenu, type ContextMenuEntry } from '../../ui/ContextMenu'
 import { SwipeBackLayer } from '../../ui/SwipeBackLayer'
 import { PullToRefresh } from '../../ui/PullToRefresh'
@@ -224,8 +225,22 @@ function waitForDocIdle(path: string, timeoutMs = 4000): Promise<void> {
 }
 
 export default function Page(props: PageProps) {
+  const docsEnabled = usePluginEnabled('anywhere.docs')
+  const t = useT()
   const live = useLiveMode()
   const demo = useDemoMode()
+  if (!docsEnabled) {
+    return (
+      <div className="page-pad" data-testid="plugin-disabled-docs">
+        <EmptyState
+          icon={FileText}
+          title={t('plugins.disabled.docsTitle')}
+          body={t('plugins.disabled.docsBody')}
+          action={<Button onClick={() => props.go('settings', 'mcp')}>{t('plugins.disabled.manageAction')}</Button>}
+        />
+      </div>
+    )
+  }
   if (!live && !demo) {
     return <ServerRequiredState icon={FileText} titleKey="offline.docs.title" bodyKey="offline.docs.body" go={props.go} />
   }

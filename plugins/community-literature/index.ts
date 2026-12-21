@@ -12,7 +12,9 @@
  *    `add_annotation`, `extract_citation`) strictly gated by `session.privacy === 'sensitive'`
  */
 import {
+  PLUGIN_API_VERSION,
   defineBotTemplate,
+  defineMigration,
   definePlugin,
   definePrompt,
   defineTool,
@@ -108,7 +110,7 @@ export const literaturePlugin = definePlugin({
     id: LITERATURE_PLUGIN_ID,
     slug: LITERATURE_PLUGIN_SLUG,
     version: LITERATURE_VERSION,
-    pluginApiVersion: '0.3-rc',
+    pluginApiVersion: PLUGIN_API_VERSION,
     displayName: { zh: '文献伴读与引文库', en: 'Literature Reader & Citations' },
     description: {
       zh: '支持 HTTP 206 Range 流式 PDF 1:1 伴读分屏、paper:// 深链跳转、Selection↔Reveal 高亮联动与结构化引文提取。',
@@ -161,6 +163,12 @@ export const literaturePlugin = definePlugin({
         },
       ],
     },
+    migration: defineMigration({
+      schemaVersion: 1,
+      exportMethod: 'migration.export',
+      importMethod: 'migration.import',
+      fullResyncMethod: 'migration.fullResync',
+    }),
     contributes: {
       ui: {
         workspaceViewers: [

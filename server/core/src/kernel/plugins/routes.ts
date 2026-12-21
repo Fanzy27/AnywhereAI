@@ -8,13 +8,24 @@ import { existsSync, realpathSync, statSync, createReadStream } from 'node:fs'
 import { extname, isAbsolute, relative, resolve, sep } from 'node:path'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { z } from 'zod'
-import { Id, ProtocolError, isSafeSduiApiPath, issuesOf, type JsonValue } from '@anywhereai/protocol'
+import {
+  Id,
+  MAX_PLUGIN_MIGRATION_BYTES,
+  PluginMigrationExportRequestSchema,
+  PluginMigrationImportRequestSchema,
+  PluginMigrationResyncRequestSchema,
+  ProtocolError,
+  isSafeSduiApiPath,
+  issuesOf,
+  type JsonValue,
+} from '@anywhereai/protocol'
 import type { Principal } from '../../auth/service.ts'
 import { compilePrompt } from '../prompt-compiler.ts'
 import { freezeVerifiedContext, sanitizeCapabilityPayload } from './capability-registry.ts'
 import { assertDevDirsWithinAllowedRoots, loadDevPluginsFromDirs } from './dev-loader.ts'
 import type { PluginMcpGateway } from './mcp-gateway.ts'
 import type { PluginManager } from './manager.ts'
+import type { PluginMigrationService } from './migration.ts'
 import type { SidecarHostManager } from './sidecar.ts'
 import type { PluginStorageService } from './storage.ts'
 import { injectionScopesForBotKind, type ToolEpochService } from './tool-epochs.ts'
@@ -65,6 +76,7 @@ export interface PluginRouteDeps {
   gateway: PluginMcpGateway
   sidecars?: SidecarHostManager | undefined
   storage?: PluginStorageService | undefined
+  migration?: PluginMigrationService | undefined
   devPluginDirs?: string | undefined
   clientAuth: (req: FastifyRequest, need?: 'read' | 'write' | 'full') => Promise<Principal>
   chiefOrClientAuth: (req: FastifyRequest) => Promise<Principal>
@@ -868,4 +880,98 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
   app.post('/api/v1/plugins/:id/api/*', handlePluginApiRoute)
   app.patch('/api/v1/plugins/:id/api/*', handlePluginApiRoute)
   app.delete('/api/v1/plugins/:id/api/*', handlePluginApiRoute)
+
+  // ── 8. Phase 4 Symmetric Plugin Data Migration API (`export` / `import` / `full-resync`) ───────
+  // Authenticate (`full` scope) & rate-limit inside `preParsing` BEFORE Fastify buffers or parses up to
+  // 16.25 MiB of JSON body, preventing unauthenticated OOM DoS on low-memory hosts.
+  const authedMigrationPrincipals = new WeakMap<FastifyRequest, Principal>()
+  const migrationPreParsing = async (req: FastifyRequest, _reply: unknown, payload: unknown) => {
+    d.rateLimitHit?.(`migration:${req.ip}`)
+    const p = await clientAuth(req, 'full')
+    authedMigrationPrincipals.set(req, p)
+    return payload
+  }
+
+  app.post(
+    '/api/v1/plugins/:id/migration/export',
+    { preParsing: migrationPreParsing },
+    async (req) => {
+      const p = authedMigrationPrincipals.get(req) ?? (await clientAuth(req, 'full'))
+      const { id } = parse(PluginIdParam, req.params)
+      if (!d.migration) {
+        throw new ProtocolError('E_UNSUPPORTED_METHOD', 'plugin migration service is not configured')
+      }
+      const { sessionIds } = extractAllSessionIdsFromPluginRequest(req)
+      const sessionPrivacy = await assertPluginSessionPrivacyAllowed(p, id, sessionIds, 'api')
+      const body = parse(PluginMigrationExportRequestSchema, req.body ?? {})
+      const res = await d.migration.exportPlugin(id, {
+        includeSensitive: body.includeSensitive,
+        sessionPrivacy,
+      })
+      await audit(p, 'plugin.migration.export', 'plugin', id, {
+        method: res.method,
+        includeSensitive: body.includeSensitive,
+        byteLength: res.byteLength,
+        counts: res.bundle.counts ?? {},
+      })
+      return res
+    },
+  )
+
+  app.post(
+    '/api/v1/plugins/:id/migration/import',
+    { bodyLimit: MAX_PLUGIN_MIGRATION_BYTES + 256 * 1024, preParsing: migrationPreParsing },
+    async (req) => {
+      const p = authedMigrationPrincipals.get(req) ?? (await clientAuth(req, 'full'))
+      const { id } = parse(PluginIdParam, req.params)
+      if (!d.migration) {
+        throw new ProtocolError('E_UNSUPPORTED_METHOD', 'plugin migration service is not configured')
+      }
+      const { sessionIds } = extractAllSessionIdsFromPluginRequest(req)
+      const sessionPrivacy = await assertPluginSessionPrivacyAllowed(p, id, sessionIds, 'api')
+      const body = parse(PluginMigrationImportRequestSchema, req.body ?? {})
+      const res = await d.migration.importPlugin(id, {
+        bundle: body.bundle,
+        mode: body.mode,
+        allowSensitive: body.allowSensitive,
+        dryRun: body.dryRun,
+        sessionPrivacy,
+      })
+      await audit(p, 'plugin.migration.import', 'plugin', id, {
+        method: res.method,
+        mode: res.mode,
+        dryRun: res.dryRun,
+        allowSensitive: body.allowSensitive,
+        imported: res.imported,
+        skipped: res.skipped ?? {},
+      })
+      return res
+    },
+  )
+
+  app.post(
+    '/api/v1/plugins/:id/migration/full-resync',
+    { preParsing: migrationPreParsing },
+    async (req) => {
+      const p = authedMigrationPrincipals.get(req) ?? (await clientAuth(req, 'full'))
+      const { id } = parse(PluginIdParam, req.params)
+      if (!d.migration) {
+        throw new ProtocolError('E_UNSUPPORTED_METHOD', 'plugin migration service is not configured')
+      }
+      const { sessionIds } = extractAllSessionIdsFromPluginRequest(req)
+      const sessionPrivacy = await assertPluginSessionPrivacyAllowed(p, id, sessionIds, 'api')
+      const body = parse(PluginMigrationResyncRequestSchema, req.body ?? {})
+      const res = await d.migration.fullResyncPlugin(id, {
+        reason: body.reason,
+        resetExpiredCursor: body.resetExpiredCursor,
+        sessionPrivacy,
+      })
+      await audit(p, 'plugin.migration.full_resync', 'plugin', id, {
+        method: res.method,
+        cursorsReset: res.cursorsReset,
+        resynced: res.resynced ?? {},
+      })
+      return res
+    },
+  )
 }

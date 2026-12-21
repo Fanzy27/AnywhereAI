@@ -27,6 +27,7 @@ export type {
   CollectProjectSessionsInput, PatchSessionProjectInput,
 } from '../../../../packages/protocol/src/project.ts'
 export type { CodeWritePolicy, HumanPresenceMode } from '../../../../packages/protocol/src/chief.ts'
+export type { EffectiveCodeWritePolicy } from '../../../../packages/protocol/src/plugin-phase4.ts'
 export type { AcceptanceDiffSnapshot, AcceptanceDiffFileStat, AcceptanceLivenessState } from '../../../../packages/protocol/src/extraction.ts'
 export type { TaskIntent } from '../../../../packages/protocol/src/task.ts'
 import type { StreamMsg } from '../../../../packages/protocol/src/index.ts'

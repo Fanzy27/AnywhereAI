@@ -421,7 +421,11 @@ export class PluginMcpGateway {
       //     for elevated `act` tools and newly introduced `network:outbound` domains on the live call path!
       if (ctx.botId && this.checkBotToolAccess) {
         const declaredDomains = (pluginRec?.manifest.permissions ?? [])
-          .flatMap((p) => (typeof p === 'object' && p !== null && p.kind === 'network:outbound' ? p.domains : []))
+          .flatMap((p) => (
+            typeof p === 'object' && p !== null && p.kind === 'network:outbound' && Array.isArray(p.domains)
+              ? p.domains.filter((d): d is string => typeof d === 'string')
+              : []
+          ))
         const botAccess = await this.checkBotToolAccess(ctx.botId, {
           pluginId: entry.pluginId,
           toolName: entry.toolName,

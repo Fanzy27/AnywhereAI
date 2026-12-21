@@ -240,6 +240,10 @@ export const EXTERNAL_BOT_LIFECYCLE_TOOLS = [
 export type ExternalBotLifecycleToolName = (typeof EXTERNAL_BOT_LIFECYCLE_TOOLS)[number]
 
 /** Canonical MCP tool names exposed on the per-Bot Memory & Docs MCP endpoint (`/api/v1/bots/:agentId/mcp`). */
+export const BOT_MEMORY_KV_READ_TOOLS = ['memory_read'] as const
+export const BOT_MEMORY_KV_WRITE_TOOLS = ['memory_write'] as const
+export const BOT_MEMORY_KV_ALL_TOOLS = [...BOT_MEMORY_KV_READ_TOOLS, ...BOT_MEMORY_KV_WRITE_TOOLS] as const
+export const BOT_DOCS_TOOLS = ['doc_list', 'doc_read', 'doc_write'] as const
 export const BOT_MEMORY_READ_TOOLS = ['memory_read', 'doc_list', 'doc_read'] as const
 export const BOT_MEMORY_WRITE_TOOLS = ['memory_write', 'doc_write'] as const
 export const BOT_MEMORY_ALL_TOOLS = [...BOT_MEMORY_READ_TOOLS, ...BOT_MEMORY_WRITE_TOOLS] as const

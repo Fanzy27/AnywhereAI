@@ -32,6 +32,7 @@ import { hubClient } from './api'
 import { isApiError } from './api/client'
 import { clientStream, type ClientStreamState } from './api/clientStream'
 import { computeOnlineState } from './connectivity'
+import { usePluginEnabled } from '../kernel/uiRegistry'
 
 export interface Toast { id: number; text: string; undo?: () => void; tone?: 'default' | 'ok' | 'danger'; groupKey?: string; count?: number }
 export interface ToastOptions { undo?: () => void; tone?: Toast['tone']; groupKey?: string; durationMs?: number }
@@ -722,8 +723,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       return { ...mock, docs: withCalendarNodes(mock.docs, Object.keys(cached), langRef.current) }
     })
   }, [hub, live, demo])
+  const docsEnabled = usePluginEnabled('anywhere.docs')
   useEffect(() => { docSync.attach({ putLocal: (p, b) => putLocal(p, b), putLocalBatch, setFolders, setRedirects, bodyOf, paths: () => Object.keys(overridesRef.current), lang: () => langRef.current, toast, t: tr }) }, [putLocal, putLocalBatch, bodyOf, toast, tr])
-  useEffect(() => { if (!hub) return; return docSync.startLibrary() }, [hub])
+  useEffect(() => { if (!hub || !docsEnabled) return; return docSync.startLibrary() }, [hub, docsEnabled])
 
   const removeInbox = useCallback((id: string) => {
     let removed: InboxItem | undefined

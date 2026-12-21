@@ -14,7 +14,7 @@ import {
   deliveryCapabilitiesOf, type AgentDecl, type NodeHello, type PermissionTier, type AgentToolError, type JsonValue, type AskMode, type DeliveryMode,
   type ToolDecl, type ErrorCode, type InputAttachment,
 } from '@anywhereai/protocol'
-import { projectConfigDocPath, projectDirOf } from '@anywhereai/protocol'
+import { projectConfigDocPath, projectDirOf, resolveEffectiveCodeWritePolicy, type EffectiveCodeWritePolicy } from '@anywhereai/protocol'
 import { parseTodos, applyTodoPatch, appendTodo, validateTodos, TODO_SECTION, isRealDate, todoDetailOwnerDir, todoDetailPath, serializeTodoDetailDoc, PACK_IDS, packById, packList, diffAgainstPack, resetPlan, needsConfirm, isHtmlDocPath, extractHtmlTitle, type PackId, type ResetScope, type TodoItem } from '@anywhereai/docs'
 import { engineIdOfAgentDecl, isModeCompatibleWithEngine, isSuperAgent, stripDeviceAgentPrefix, type Hub } from '../hub/hub.ts'
 import { raiseKernelAskUser } from '../kernel/hitl.ts'
@@ -256,6 +256,8 @@ interface ProjectScope {
   defaultEffort: string | null
   routingHint: string
   autonomyMode: 'ask_all' | 'auto_low_risk' | 'auto_all'
+  codeWritePolicy: string
+  effectiveCodeWritePolicy: EffectiveCodeWritePolicy
   statusSummary: string
   statusMeta: Record<string, unknown>
 }
@@ -681,7 +683,7 @@ export class ToolRouter {
           limit: z.number().int().min(1).max(100).default(15),
           cursor: z.number().int().min(0).optional(),
         }), (c, a) => this.sessionGrepCall(c, a), DRILLDOWN_CAP),
-      t('agent_send', 'Dispatch to existing/new session (QUEUE-ONLY; agent_stop interrupts; agent_ask for read-only). Omit session to auto-reuse warm sessions, or pass an existing id from session_list(query=..., include_archived=true). session="new" over an idle match needs new_session_reason (else E_WARM_SESSION_EXISTS). Pass todo_id for deliverables (or no_todo_reason). Wait for receipt before replying on pending cards. Give goal/constraints/criteria only. Managed Projects use project_dispatch.', 'act',
+      t('agent_send', 'Dispatch to existing/new session (QUEUE-ONLY; agent_stop interrupts; use agent_ask for read-only questions). Omit session to auto-reuse warm sessions, or pass an existing id from session_list(query=..., include_archived=true). session="new" over an idle match needs new_session_reason (else E_WARM_SESSION_EXISTS). Pass todo_id for deliverables (or no_todo_reason). Wait for receipt before replying on pending cards. Give goal/constraints/criteria only (never prescribe implementation steps). Managed Projects use project_dispatch.', 'act',
         z.object({
           ...Opt,
           ...ModelPick,
@@ -1266,7 +1268,7 @@ export class ToolRouter {
           id: Id.optional(),
           params: z.record(z.string(), z.unknown()).optional(),
         }), (c, a) => this.customSourceCall(c, a)),
-      t('ask_user', 'Microkernel HITL tool: ask the human a durable structured question on a session timeline (always available even when anywhere.inbox is disabled or uninstalled).', 'act',
+      t('ask_user', 'Microkernel HITL tool: ask the human a durable structured question on a session timeline.', 'act',
         z.object({
           session: Id.optional().describe('Target session id (aliases: session_id; defaults to caller active session when omitted)'),
           question: z.string().min(1).max(4_000),
@@ -1404,6 +1406,124 @@ export class ToolRouter {
           request_id: RequestId,
         }), (c, a) => this.projectDispatchCall(c, a)),
     ]
+  }
+
+  getActivePluginFlags(): { docs: boolean; daily: boolean; inbox: boolean; sources: boolean; reports: boolean } {
+    const p = this.hub.plugins
+    if (!p) return { docs: true, daily: true, inbox: true, sources: true, reports: true }
+    return {
+      docs: p.isActiveOrUnbootstrapped('anywhere.docs'),
+      daily: p.isActiveOrUnbootstrapped('anywhere.daily'),
+      inbox: p.isActiveOrUnbootstrapped('anywhere.inbox'),
+      sources: p.isActiveOrUnbootstrapped('anywhere.sources'),
+      reports: p.isActiveOrUnbootstrapped('anywhere.reports'),
+    }
+  }
+
+  private adaptToolDescriptionForActivePlugins(info: ToolInfo): ToolInfo {
+    const flags = this.getActivePluginFlags()
+    if (flags.docs && flags.daily && flags.inbox && flags.sources && flags.reports) return info
+    const pruneSchemaProps = (
+      schema: Record<string, unknown>,
+      dropKeys: string[],
+      patchPropDesc?: Record<string, string>,
+    ): Record<string, unknown> => {
+      const rawProps = schema['properties']
+      if (!rawProps || typeof rawProps !== 'object' || Array.isArray(rawProps)) return schema
+      const nextProps: Record<string, unknown> = {}
+      const dropSet = new Set(dropKeys)
+      for (const [k, v] of Object.entries(rawProps as Record<string, unknown>)) {
+        if (dropSet.has(k)) continue
+        if (patchPropDesc && Object.hasOwn(patchPropDesc, k) && v && typeof v === 'object' && !Array.isArray(v)) {
+          nextProps[k] = { ...(v as Record<string, unknown>), description: patchPropDesc[k] }
+        } else {
+          nextProps[k] = v
+        }
+      }
+      const nextRequired = Array.isArray(schema['required'])
+        ? (schema['required'] as unknown[]).filter((r) => typeof r !== 'string' || !dropSet.has(r))
+        : undefined
+      return {
+        ...schema,
+        properties: nextProps,
+        ...(nextRequired ? { required: nextRequired } : {}),
+      }
+    }
+    switch (info.name) {
+      case 'agent_send': {
+        const parts = [
+          'Dispatch to existing/new session (QUEUE-ONLY; agent_stop interrupts; use agent_ask for read-only questions).',
+          'Omit session to auto-reuse warm sessions, or pass an existing id from session_list(query=..., include_archived=true).',
+          'session="new" over an idle match needs new_session_reason (else E_WARM_SESSION_EXISTS).',
+        ]
+        if (flags.daily) parts.push('Pass todo_id for deliverables (or no_todo_reason).')
+        if (flags.inbox) parts.push('Wait for receipt before replying on pending cards.')
+        parts.push('Give goal/constraints/criteria only (never prescribe implementation steps).', 'Managed Projects use project_dispatch.')
+        const dropKeys: string[] = []
+        const patchDesc: Record<string, string> = {}
+        if (!flags.daily) {
+          dropKeys.push('todo_id', 'no_todo_reason')
+          patchDesc['message'] = 'Task prompt (required unless open_only)'
+        }
+        if (!flags.docs) dropKeys.push('doc_path')
+        return {
+          ...info,
+          description: parts.join(' '),
+          inputSchema: dropKeys.length > 0 ? pruneSchemaProps(info.inputSchema, dropKeys, patchDesc) : info.inputSchema,
+        }
+      }
+      case 'agent_stop':
+        if (!flags.inbox) {
+          return {
+            ...info,
+            description: 'Stop the running turn of a session (user-started sessions create a kernel HITL confirmation request). Call before agent_send when interrupting or amending an in-flight query.',
+          }
+        }
+        return info
+      case 'session_archive':
+        if (!flags.inbox) {
+          return {
+            ...info,
+            description: 'Archive a session (user-started sessions require kernel HITL confirmation).',
+          }
+        }
+        return info
+      case 'notify_anywhere':
+        if (!flags.docs) {
+          return {
+            ...info,
+            description: 'Send a short one-way note to your configured supervisor (default: built-in Chief Anywhere). Bounded and rate-limited.',
+          }
+        }
+        return info
+      case 'project_board':
+        if (!flags.docs) {
+          return {
+            ...info,
+            description: `L1 project overview: device state, effective tier, bound-device agents, top ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)} child sessions, and waiting approvals. Optional for Project Bots.`,
+          }
+        }
+        return info
+      case 'project_status_update':
+        if (!flags.reports) {
+          return {
+            ...info,
+            description: 'Update a project live status_summary and status_meta (focus, blockers, next_steps). Refreshes boards and UI via SSE.',
+          }
+        }
+        return info
+      case 'project_dispatch':
+        if (!flags.sources) {
+          return {
+            ...info,
+            description: 'Chief/supervisor: forward a user request or sync note to a Managed Project Bot. Forward original intent (`goal`) & raw clues (`context`); leave `done_when` empty unless explicitly stated. Use reply_to="none" for one-way sync.',
+            inputSchema: pruneSchemaProps(info.inputSchema, ['candidates', 'candidate']),
+          }
+        }
+        return info
+      default:
+        return info
+    }
   }
 
   list(): ToolInfo[] {
@@ -1574,7 +1694,9 @@ export class ToolRouter {
         || principal.botKind === 'external'
       ))
     const filterPluginEnabled = (tools: ToolInfo[]): ToolInfo[] => {
-      const active = tools.filter((t) => !this.hub.plugins?.isOfficialToolDisabled(t.name))
+      const active = tools
+        .filter((t) => !this.hub.plugins?.isOfficialToolDisabled(t.name))
+        .map((t) => this.adaptToolDescriptionForActivePlugins(t))
       // When `anywhere.inbox` is disabled/uninstalled, automatically expose permanent Kernel `ask_user`
       // to interactive principals (never monitor/reporter) without breaking legacy tool count assertions when Inbox is enabled.
       if (inboxDisabled && canAutoExposeAskUser && !active.some((t) => t.name === 'ask_user')) {
@@ -1848,6 +1970,7 @@ export class ToolRouter {
         default_effort: string | null
         routing_hint: string
         autonomy_mode: 'ask_all' | 'auto_low_risk' | 'auto_all'
+        code_write_policy: string | null
         status_summary: string
         status_meta: Record<string, unknown>
         device_node_hello: { agents?: Array<{ id: string; name?: string }> } | null
@@ -1855,7 +1978,7 @@ export class ToolRouter {
         `SELECT p.id, p.name, p.slug, p.status, p.device_id, d.name AS device_name, p.root_path, p.doc_path,
                 p.bot_agent_id, p.bot_device_id, p.bot_session_id, p.default_agent_id, p.default_permission,
                 p.default_mode_id, p.default_model, p.default_effort, p.routing_hint, p.autonomy_mode,
-                p.status_summary, p.status_meta, d.node_hello AS device_node_hello
+                p.code_write_policy, p.status_summary, p.status_meta, d.node_hello AS device_node_hello
            FROM projects p
            LEFT JOIN devices d ON d.id = p.device_id
           WHERE p.id = $1`,
@@ -1871,6 +1994,9 @@ export class ToolRouter {
     const defaultAgentName = row.default_agent_id
       ? (row.device_node_hello?.agents?.find((a) => a.id === row.default_agent_id)?.name ?? null)
       : null
+    const rawCodeWritePolicy = row.code_write_policy ?? 'project_code'
+    const docsEnabled = this.hub.plugins ? this.hub.plugins.isActiveOrUnbootstrapped('anywhere.docs') : true
+    const effectiveCodeWritePolicy = resolveEffectiveCodeWritePolicy(rawCodeWritePolicy, docsEnabled)
     return {
       projectId: row.id,
       name: row.name,
@@ -1879,19 +2005,21 @@ export class ToolRouter {
       deviceId: row.device_id,
       deviceName: row.device_name ?? row.device_id,
       rootPath: row.root_path,
-      docPath: row.doc_path,
+      docPath: docsEnabled ? row.doc_path : null,
       configDocPath: projectConfigDocPath(row.doc_path, row.slug),
       botAgentId: row.bot_agent_id,
       botDeviceId: row.bot_device_id,
       botSessionId: row.bot_session_id,
       defaultAgentId: row.default_agent_id,
       defaultAgentName,
-      defaultPermission: row.default_permission,
+      defaultPermission: effectiveCodeWritePolicy === 'read_only' ? 'read' : row.default_permission,
       defaultModeId: row.default_mode_id ?? null,
       defaultModel: row.default_model,
       defaultEffort: row.default_effort,
       routingHint: row.routing_hint,
       autonomyMode: row.autonomy_mode,
+      codeWritePolicy: rawCodeWritePolicy,
+      effectiveCodeWritePolicy,
       statusSummary: row.status_summary,
       statusMeta: row.status_meta ?? {},
     }
@@ -1999,9 +2127,14 @@ export class ToolRouter {
     return row.id
   }
 
-  private async effectiveTier(deviceId: string, agentId: string | undefined, autonomyMode: 'ask_all' | 'auto_low_risk' | 'auto_all'): Promise<PermissionTier> {
+  private async effectiveTier(
+    deviceId: string,
+    agentId: string | undefined,
+    autonomyMode: 'ask_all' | 'auto_low_risk' | 'auto_all',
+    effectiveCodeWritePolicy?: EffectiveCodeWritePolicy,
+  ): Promise<PermissionTier> {
     const devTier = await this.tierOf(deviceId, agentId)
-    const cap: PermissionTier = autonomyMode === 'ask_all' ? 'read' : 'act'
+    const cap: PermissionTier = (autonomyMode === 'ask_all' || effectiveCodeWritePolicy === 'read_only') ? 'read' : 'act'
     return tierAtLeast(devTier, cap) ? cap : devTier
   }
 
@@ -2012,16 +2145,19 @@ export class ToolRouter {
     }
     if (!deviceId) return
     const devTier = await this.tierOf(deviceId, agentId)
-    const eff = await this.effectiveTier(deviceId, agentId, scope.autonomyMode)
+    const eff = await this.effectiveTier(deviceId, agentId, scope.autonomyMode, scope.effectiveCodeWritePolicy)
     if (!tierAtLeast(eff, need)) {
       throw new ProtocolError(
         'E_FORBIDDEN',
-        `effective permission "${eff}" (device="${devTier}", project autonomy="${scope.autonomyMode}") does not allow ${what} (needs "${need}"); use proposal_create to request user approval`,
+        scope.effectiveCodeWritePolicy === 'read_only'
+          ? `project code write policy is locked to "read_only" (vault_only while anywhere.docs is disabled) and does not allow ${what} (needs "${need}")`
+          : `effective permission "${eff}" (device="${devTier}", project autonomy="${scope.autonomyMode}") does not allow ${what} (needs "${need}"); use proposal_create to request user approval`,
         {
           deviceId,
           ...(agentId !== undefined ? { agentId } : {}),
           projectId: scope.projectId,
           autonomyMode: scope.autonomyMode,
+          effectiveCodeWritePolicy: scope.effectiveCodeWritePolicy,
           deviceTier: devTier,
           tier: eff,
           required: need,
@@ -4585,6 +4721,40 @@ export class ToolRouter {
       const need = requiredTier(decl.tier)
       if (need === 'never') throw new ProtocolError('E_FORBIDDEN', `the tool "${a.tool}" is declared as never callable`, { deviceId: dev.id, tool: a.tool })
       await this.needEffectiveTier(scope, dev.id, need, `calling the device tool "${a.tool}"`)
+      // Server-side codeWritePolicy enforcement on remote mutating device tools (blocks fs.write/edit/delete
+      // escapes even on isolated CLI/ACP bots that bypass DSH pre-execute hooks).
+      if (scope && need === 'act') {
+        const effPolicy = scope.effectiveCodeWritePolicy
+        const isFsWriteTool = /^fs\.(write|edit|delete|remove|rm|unlink|mkdir|move|rename|copy|patch|append|truncate)/i.test(a.tool)
+        if (effPolicy === 'read_only') {
+          throw new ProtocolError('E_FORBIDDEN', `device tool "${a.tool}" is blocked under read_only project write policy`, {
+            projectId: scope.projectId,
+            tool: a.tool,
+            effectiveCodeWritePolicy: effPolicy,
+          })
+        }
+        if (isFsWriteTool) {
+          if (effPolicy === 'vault_only') {
+            throw new ProtocolError('E_FORBIDDEN', `device filesystem write "${a.tool}" is blocked under vault_only project write policy`, {
+              projectId: scope.projectId,
+              tool: a.tool,
+              effectiveCodeWritePolicy: effPolicy,
+            })
+          }
+          if (effPolicy === 'repo_markdown') {
+            const targetPath = typeof a.args?.['path'] === 'string'
+              ? a.args['path']
+              : (typeof a.args?.['dst'] === 'string' ? a.args['dst'] : (typeof a.args?.['dest'] === 'string' ? a.args['dest'] : ''))
+            if (!targetPath || !/\.mdx?$/i.test(targetPath.trim())) {
+              throw new ProtocolError('E_FORBIDDEN', `device filesystem write "${a.tool}" is restricted to Markdown (.md) files under repo_markdown policy`, {
+                projectId: scope.projectId,
+                tool: a.tool,
+                effectiveCodeWritePolicy: effPolicy,
+              })
+            }
+          }
+        }
+      }
       await this.hub.ensureDeviceOnline(dev.id)
       const callArgs: Record<string, JsonValue> = { ...((a.args ?? {}) as Record<string, JsonValue>) }
       // Bound single-call fs.read chunks safely inside DRILLDOWN_CAP so callers receive clean UTF-8 pages + `nextOffset`

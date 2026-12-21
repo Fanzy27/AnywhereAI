@@ -103,8 +103,15 @@ export function createDeviceManager(o: ManagerOptions) {
   let dsh: DshHost | undefined
   let replica: VaultReplica | undefined
   let replicaStarting: Promise<void> | undefined
+  let replicaLane: Promise<void> = Promise.resolve()
   let lastVaultState: VaultReplicaStateSummary = { state: 'stopped', documents: 0, conflicts: 0, conflictPaths: [] }
+  let docsPluginEnabled = true
   let revoked = false
+  const runReplicaOp = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = replicaLane.then(fn, fn)
+    replicaLane = next.then(() => undefined, () => undefined)
+    return next
+  }
   const baseStateDir = (): string => { const d = join(storage.resolve().home.path, 'node'); mkdirSync(d, { recursive: true, mode: 0o700 }); return d }
   const tokenFile = (): string => join(baseStateDir(), 'device-token.json')
   const credentials = (): TokenStore => o.credentialStore ?? fileTokenStore(tokenFile())
@@ -140,6 +147,7 @@ export function createDeviceManager(o: ManagerOptions) {
 
   function build(url: string): DeviceNode {
     revoked = false
+    docsPluginEnabled = true
     const locations = storage.resolve()
     try {
       mkdirSync(locations.workspace.path, { recursive: true })
@@ -171,6 +179,36 @@ export function createDeviceManager(o: ManagerOptions) {
         await dsh?.sendMcpSync(payload)
         await o.onMcpSync?.(payload)
       },
+      onPluginSync: async (plugins) => {
+        const docsEntry = plugins['anywhere.docs']
+        if (!docsEntry) return
+        const wantEnabled = docsEntry.enabled === true
+        docsPluginEnabled = wantEnabled
+        return runReplicaOp(async () => {
+          // Re-check latest `docsPluginEnabled` inside the serialized lane so interleaved toggles converge cleanly.
+          if (!docsPluginEnabled) {
+            await replicaStarting?.catch(() => undefined)
+            const active = replica
+            if (active) {
+              lastVaultState = await active.setPluginEnabled(false)
+              replica = undefined
+            } else {
+              lastVaultState = { state: 'disabled', documents: 0, conflicts: 0, conflictPaths: [] }
+              o.vaultSync?.onState?.(lastVaultState)
+            }
+            return { vaultReplicaState: lastVaultState.state }
+          }
+          const activeUrl = hubUrl()
+          if (activeUrl && isWs(activeUrl) && o.vaultSync && o.vaultSync.enabled?.() !== false && !revoked && node?.link.state() !== 'revoked') {
+            if (replica) {
+              lastVaultState = await replica.setPluginEnabled(true)
+            } else {
+              await ensureVaultReplicaStartedLocked(activeUrl)
+            }
+          }
+          return { vaultReplicaState: (replica ? replica.stateSummary() : lastVaultState).state }
+        })
+      },
       onRevoked: () => {
         revoked = true
         const pendingStart = replicaStarting
@@ -187,6 +225,47 @@ export function createDeviceManager(o: ManagerOptions) {
         o.onRevoked?.()
       },
     })
+  }
+
+  async function ensureVaultReplicaStartedLocked(url: string): Promise<void> {
+    if (!docsPluginEnabled || !o.vaultSync || o.vaultSync.enabled?.() === false || replica || revoked || node?.link.state() === 'revoked') {
+      return
+    }
+    const l = storage.resolve()
+    const base = new URL(url)
+    base.protocol = base.protocol === 'wss:' ? 'https:' : 'http:'
+    base.pathname = ''
+    base.search = ''
+    base.hash = ''
+    const created = new VaultReplica({
+      root: l.vault.path,
+      stateDir: hubStateDir(url),
+      hubUrl: base.toString().replace(/\/$/, ''),
+      token: () => credentials().load()?.deviceToken,
+      clientToken: o.vaultSync.clientToken,
+      isAgentActive: () => node?.hasActiveAgentWork() ?? false,
+      canUpload: o.vaultSync.canUpload,
+      onState: (s) => {
+        lastVaultState = s
+        o.vaultSync?.onState?.(s)
+      },
+    })
+    replica = created
+    const starting = created.start()
+    replicaStarting = starting
+    try {
+      await starting
+    } finally {
+      if (replicaStarting === starting) replicaStarting = undefined
+    }
+    if (revoked || !docsPluginEnabled || node?.link.state() === 'revoked' || replica !== created) {
+      if (replica === created) replica = undefined
+      await created.stop().catch(() => undefined)
+    }
+  }
+
+  function ensureVaultReplicaStarted(url: string): Promise<void> {
+    return runReplicaOp(() => ensureVaultReplicaStartedLocked(url))
   }
 
   return {
@@ -209,10 +288,13 @@ export function createDeviceManager(o: ManagerOptions) {
     /** Adopt credentials issued by the hub's connection-code exchange (desktop `joinRemote`): token already exists. */
     async adoptDevice(input: { hubUrl: string; deviceId: string; deviceToken: string }): Promise<DeviceStatus> {
       if (!isWs(input.hubUrl)) throw new Error('a ws:// or wss:// hub URL is required')
-      await replicaStarting?.catch(() => undefined)
-      const prevReplica = replica
-      replica = undefined
-      await prevReplica?.stop()
+      await runReplicaOp(async () => {
+        await replicaStarting?.catch(() => undefined)
+        const prevReplica = replica
+        replica = undefined
+        await prevReplica?.stop()
+        docsPluginEnabled = true
+      })
       await node?.stop()
       node = undefined
       credentials().save({ deviceId: input.deviceId, deviceToken: input.deviceToken, hubUrl: input.hubUrl })
@@ -226,46 +308,17 @@ export function createDeviceManager(o: ManagerOptions) {
       if (url === undefined || !isWs(url)) throw new Error('not configured: pair with a hub first')
       node ??= build(url)
       await node.start()
-      if (o.vaultSync && o.vaultSync.enabled?.() !== false && !replica && !revoked && node.link.state() !== 'revoked') {
-        const l = storage.resolve()
-        const base = new URL(url)
-        base.protocol = base.protocol === 'wss:' ? 'https:' : 'http:'
-        base.pathname = ''
-        base.search = ''
-        base.hash = ''
-        const created = new VaultReplica({
-          root: l.vault.path,
-          stateDir: hubStateDir(url),
-          hubUrl: base.toString().replace(/\/$/, ''),
-          token: () => credentials().load()?.deviceToken,
-          clientToken: o.vaultSync.clientToken,
-          isAgentActive: () => node?.hasActiveAgentWork() ?? false,
-          canUpload: o.vaultSync.canUpload,
-          onState: (s) => {
-            lastVaultState = s
-            o.vaultSync?.onState?.(s)
-          },
-        })
-        replica = created
-        const starting = created.start()
-        replicaStarting = starting
-        try {
-          await starting
-        } finally {
-          if (replicaStarting === starting) replicaStarting = undefined
-        }
-        if (revoked || node?.link.state() === 'revoked' || replica !== created) {
-          if (replica === created) replica = undefined
-          await created.stop().catch(() => undefined)
-        }
-      }
+      await ensureVaultReplicaStarted(url)
       return this.status()
     },
     async stop(): Promise<DeviceStatus> {
-      await replicaStarting?.catch(() => undefined)
-      const prevReplica = replica
-      replica = undefined
-      await prevReplica?.stop()
+      await runReplicaOp(async () => {
+        await replicaStarting?.catch(() => undefined)
+        const prevReplica = replica
+        replica = undefined
+        await prevReplica?.stop()
+        docsPluginEnabled = true
+      })
       await node?.stop()
       node = undefined
       await dsh?.stop()

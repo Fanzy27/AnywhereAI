@@ -27,7 +27,7 @@ import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/super
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
 import { writeClaudeCustomTitle } from '../discovery/native-sync.ts'
 import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport, LocalAttachment, CommandListResult, ConfigureSessionOptions, ExecuteCommandOptions, ExecuteCommandResult, ForkOptions, LiveCapabilitySnapshot, PermissionTier, SideAskOptions, SideAskResult } from './types.ts'
-import { CLAUDE_STEWARD_DISALLOWED_TOOLS, evaluateBotToolPermission, extractNonMcpNativeTools, resolveBotWorkingDir, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
+import { CLAUDE_STEWARD_DISALLOWED_TOOLS, evaluateBotToolPermission, extractNonMcpNativeTools, isBotRuntimeReadOnlyClamped, resolveBotWorkingDir, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 import { stripLocalAttachments } from '../attachments.ts'
 import { extractToolCallDescription } from './background-helpers.ts'
 import { lineSplitter } from './jsonrpc.ts'
@@ -532,15 +532,23 @@ class ClaudeSession implements AdapterSession {
         args.push('--disallowedTools', CLAUDE_STEWARD_DISALLOWED_TOOLS.join(','))
       }
       if (opts.botRuntime.systemContract) args.push('--append-system-prompt', opts.botRuntime.systemContract)
-      const requestedBotModeId = opts.botRuntime.permissionModeId ?? opts.modeId
-      const logicalModeId = requestedBotModeId && isClaudeMode(requestedBotModeId)
-        ? requestedBotModeId
-        : MODE_FLAG[this.mode]
-      this.planMode = logicalModeId === 'plan' || opts.planMode === true
-      this.modeId = this.planMode ? 'plan' : logicalModeId
-      const impliedTier = tierOfClaudeMode(this.modeId)
-      if (impliedTier !== undefined) this.mode = impliedTier
-      this.lastNonPlanModeId = logicalModeId !== 'plan' ? logicalModeId : MODE_FLAG[this.mode === 'read' ? 'full' : this.mode]
+      const isClampedReadOnly = isBotRuntimeReadOnlyClamped(opts.botRuntime)
+      if (isClampedReadOnly) {
+        this.mode = 'read'
+        this.planMode = true
+        this.modeId = 'plan'
+        this.lastNonPlanModeId = 'default'
+      } else {
+        const requestedBotModeId = opts.botRuntime.permissionModeId ?? opts.modeId
+        const logicalModeId = requestedBotModeId && isClaudeMode(requestedBotModeId)
+          ? requestedBotModeId
+          : MODE_FLAG[this.mode]
+        this.planMode = logicalModeId === 'plan' || opts.planMode === true
+        this.modeId = this.planMode ? 'plan' : logicalModeId
+        const impliedTier = tierOfClaudeMode(this.modeId)
+        if (impliedTier !== undefined) this.mode = impliedTier
+        this.lastNonPlanModeId = logicalModeId !== 'plan' ? logicalModeId : MODE_FLAG[this.mode === 'read' ? 'full' : this.mode]
+      }
       args.push('--permission-mode', 'default')
     } else {
       // Ordinary user session (Spike S1): incrementally attach `aa` gateway WITHOUT `--strict-mcp-config`
@@ -1145,6 +1153,8 @@ class ClaudeSession implements AdapterSession {
             ...(this.botRuntime.executionStance ? { executionStance: this.botRuntime.executionStance } : {}),
             ...(this.botRuntime.nativeToolPolicy ? { nativeToolPolicy: this.botRuntime.nativeToolPolicy } : {}),
             ...(this.botRuntime.headless !== undefined ? { headless: this.botRuntime.headless } : {}),
+            ...(this.botRuntime.codeWritePolicy ? { codeWritePolicy: this.botRuntime.codeWritePolicy } : {}),
+            ...(this.botRuntime.docsEnabled !== undefined ? { docsEnabled: this.botRuntime.docsEnabled } : {}),
           })
           if (decision.action !== 'ask') {
             this.send({

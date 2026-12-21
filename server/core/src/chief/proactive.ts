@@ -192,14 +192,15 @@ export class ProactiveScheduler {
   private readonly isReportsEnabled: (() => boolean) | undefined
   private readonly isInboxEnabled: (() => boolean) | undefined
   private readonly isDailyEnabled: (() => boolean) | undefined
+  private readonly isDocsEnabled: (() => boolean) | undefined
   private readonly drainExpiredHumanLeases: ((now: number) => Promise<number>) | undefined
   private readonly drainOutbox: (() => Promise<number>) | undefined
   private readonly sweepProposals: ((now: number) => Promise<void>) | undefined
   private readonly now: () => number
   private readonly calendarDocCache = new Map<string, { revision: number; events: CalEvent[] }>()
   private lastTodoDigestDay: string | undefined
-  constructor(o: { db: Db; log: Log; wakes: ChiefWakes; reminders?: Reminders; daily?: DailyDigest; policy?: ProactivitySettings; rules?: Rules; watchers?: WatchersService; reports?: PeriodicReportRunner; memoryDistiller?: NightlyMemoryDistiller; push?: PushService; notifications?: Notifications; enqueueManagedDailyDigest?: () => Promise<boolean>; isReportsEnabled?: () => boolean; isInboxEnabled?: () => boolean; isDailyEnabled?: () => boolean; drainExpiredHumanLeases?: (now: number) => Promise<number>; drainOutbox?: () => Promise<number>; sweepProposals?: (now: number) => Promise<void>; now?: () => number }) {
-    this.db = o.db; this.log = o.log; this.wakes = o.wakes; this.reminders = o.reminders; this.daily = o.daily; this.policy = o.policy; this.rules = o.rules; this.watchers = o.watchers; this.reports = o.reports; this.memoryDistiller = o.memoryDistiller; this.push = o.push; this.notifications = o.notifications; this.enqueueManagedDailyDigest = o.enqueueManagedDailyDigest; this.isReportsEnabled = o.isReportsEnabled; this.isInboxEnabled = o.isInboxEnabled; this.isDailyEnabled = o.isDailyEnabled; this.drainExpiredHumanLeases = o.drainExpiredHumanLeases; this.drainOutbox = o.drainOutbox; this.sweepProposals = o.sweepProposals; this.now = o.now ?? Date.now
+  constructor(o: { db: Db; log: Log; wakes: ChiefWakes; reminders?: Reminders; daily?: DailyDigest; policy?: ProactivitySettings; rules?: Rules; watchers?: WatchersService; reports?: PeriodicReportRunner; memoryDistiller?: NightlyMemoryDistiller; push?: PushService; notifications?: Notifications; enqueueManagedDailyDigest?: () => Promise<boolean>; isReportsEnabled?: () => boolean; isInboxEnabled?: () => boolean; isDailyEnabled?: () => boolean; isDocsEnabled?: () => boolean; drainExpiredHumanLeases?: (now: number) => Promise<number>; drainOutbox?: () => Promise<number>; sweepProposals?: (now: number) => Promise<void>; now?: () => number }) {
+    this.db = o.db; this.log = o.log; this.wakes = o.wakes; this.reminders = o.reminders; this.daily = o.daily; this.policy = o.policy; this.rules = o.rules; this.watchers = o.watchers; this.reports = o.reports; this.memoryDistiller = o.memoryDistiller; this.push = o.push; this.notifications = o.notifications; this.enqueueManagedDailyDigest = o.enqueueManagedDailyDigest; this.isReportsEnabled = o.isReportsEnabled; this.isInboxEnabled = o.isInboxEnabled; this.isDailyEnabled = o.isDailyEnabled; this.isDocsEnabled = o.isDocsEnabled; this.drainExpiredHumanLeases = o.drainExpiredHumanLeases; this.drainOutbox = o.drainOutbox; this.sweepProposals = o.sweepProposals; this.now = o.now ?? Date.now
   }
 
   start(): void {
@@ -252,10 +253,12 @@ export class ProactiveScheduler {
       if (this.isDailyEnabled?.() !== false) {
         await this.remindersTick()
         if (this.stopped) return
-        await this.todosTick(today, tz, settings)
-        if (this.stopped) return
-        await this.calendarTick(tz, settings)
-        if (this.stopped) return
+        if (this.isDocsEnabled?.() !== false) {
+          await this.todosTick(today, tz, settings)
+          if (this.stopped) return
+          await this.calendarTick(tz, settings)
+          if (this.stopped) return
+        }
       }
       await this.approvalTick(settings)
       if (this.stopped) return
@@ -441,7 +444,7 @@ export class ProactiveScheduler {
     }
 
     // Nightly low-cost memory distillation & expiry cleanup (runs once per local day, 15 min after daily digest time).
-    if (this.memoryDistiller) {
+    if (this.memoryDistiller && this.isDocsEnabled?.() !== false) {
       const ds = this.daily ? await this.daily.get().catch(() => null) : null
       const mTz = ds?.timezone || tz
       const baseTime = ds?.localTime || '23:00'

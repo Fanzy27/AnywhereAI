@@ -37,6 +37,7 @@ import { parseFileHrefFallback, resolveChatFilePath } from '../chat/fileLinks'
 import { PlainTextWithLinks } from '../chat/PlainTextWithLinks'
 import { openWorkerDrawer } from '../../lib/api/reports'
 import { openDocQuickPreview } from '../docs/docQuickPreview'
+import { isPluginEnabled } from '../../kernel/uiRegistry'
 import { useSmoothText } from '../chat/useSmoothText'
 import { useElapsedSeconds } from '../chat/OptimisticSend'
 import { Rich } from './OrcaRichText'
@@ -1075,7 +1076,11 @@ export const AssistantMsg = memo(function AssistantMsg({
       return
     }
     const docPath = docPathFromHref(href)
-    if (docPath !== undefined) { e.preventDefault(); openDocQuickPreview({ path: docPath }); return }
+    if (docPath !== undefined) {
+      e.preventDefault()
+      if (isPluginEnabled('anywhere.docs')) openDocQuickPreview({ path: docPath })
+      return
+    }
     // Fallback for any `file://` or local path `<a>` anchor that bypassed `MarkdownFileLink`.
     if (onOpenFile) {
       const fileRef = parseFileHrefFallback(href)

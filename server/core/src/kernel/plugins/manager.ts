@@ -13,6 +13,7 @@ import {
   type ReplacesCoreTab,
   type SduiDraftSessionOption,
   type SduiViewSpec,
+  type StarterPromptContribution,
   type WorkspaceViewerContribution,
 } from '@anywhereai/protocol'
 import type { Db, Tx } from '../../db/pool.ts'
@@ -123,6 +124,7 @@ export class PluginManager {
   private readonly officialToolOwners = new Map<string, string>()
   /** Optional verified absolute static web assets directories per plugin (for sandboxed webviews & `aa-plugin://`). */
   private readonly webAssetsDirs = new Map<string, string>()
+  private readonly lifecycleListeners = new Set<(ev: { pluginId: string; action: 'installed' | 'enabled' | 'disabled' | 'uninstalled' }) => void>()
   private bootstrapped = false
 
   constructor(opts: {
@@ -310,6 +312,10 @@ export class PluginManager {
 
   getPlugin(pluginId: string): InstalledPluginRecord | undefined {
     return this.records.get(pluginId)
+  }
+
+  getBuiltinRegistration(pluginId: string): BuiltinPluginRegistration | undefined {
+    return this.builtins.get(pluginId)
   }
 
   listPlugins(opts: { includeUninstalled?: boolean } = {}): InstalledPluginRecord[] {
@@ -500,13 +506,30 @@ export class PluginManager {
         this.log?.warn({ pluginId: rec.pluginId, err: err instanceof Error ? err.message : String(err) }, 'onPluginUpgraded hook failed')
       })
     }
+    this.emitLifecycle({ pluginId: rec.pluginId, action: 'installed' })
     return rec
+  }
+
+  onLifecycle(fn: (ev: { pluginId: string; action: 'installed' | 'enabled' | 'disabled' | 'uninstalled' }) => void): () => void {
+    this.lifecycleListeners.add(fn)
+    return () => {
+      this.lifecycleListeners.delete(fn)
+    }
+  }
+
+  private emitLifecycle(ev: { pluginId: string; action: 'installed' | 'enabled' | 'disabled' | 'uninstalled' }): void {
+    for (const fn of [...this.lifecycleListeners]) {
+      try { fn(ev) } catch { /* listener failure must not break plugin lifecycle */ }
+    }
   }
 
   async enable(pluginId: string): Promise<InstalledPluginRecord> {
     const existing = this.records.get(pluginId)
     if (!existing) {
       throw new ProtocolError('E_NOT_FOUND', `plugin "${pluginId}" not found`, { pluginId })
+    }
+    if (existing.enabled && existing.installed && existing.dataState === 'active') {
+      return existing
     }
     const now = this.now()
     const builtinReg = this.builtins.get(pluginId)
@@ -535,6 +558,7 @@ export class PluginManager {
     const rec = rowToRecord(row, this.builtins.has(pluginId))
     this.records.set(pluginId, rec)
     await builtinReg?.onAfterEnable?.()
+    this.emitLifecycle({ pluginId, action: 'enabled' })
     await this.outbox?.drainMatchingConsumers('plugin.enabled').catch(() => undefined)
     return rec
   }
@@ -574,6 +598,7 @@ export class PluginManager {
     if (rec.runtimeKind === 'out-of-proc-sidecar') {
       await this.sidecars?.stop(pluginId).catch(() => undefined)
     }
+    this.emitLifecycle({ pluginId, action: 'disabled' })
     await this.outbox?.drainMatchingConsumers('plugin.disabled').catch(() => undefined)
     return rec
   }
@@ -644,6 +669,7 @@ export class PluginManager {
     if (mode === 'purge') {
       this.snapshots.evictPluginCache(pluginId)
       this.storage?.cleanupPluginFiles(pluginId)
+      await builtinReg?.onAfterPurge?.()
       if (!this.builtins.has(pluginId)) {
         const prefix = `${pluginId}:`
         for (const k of [...this.toolHandlers.keys()]) {
@@ -652,6 +678,7 @@ export class PluginManager {
         this.webAssetsDirs.delete(pluginId)
       }
     }
+    this.emitLifecycle({ pluginId, action: 'uninstalled' })
     await this.outbox?.drainMatchingConsumers('plugin.disabled').catch(() => undefined)
 
     return {
@@ -790,6 +817,7 @@ export class PluginManager {
     settingsSections: Array<{ pluginId: string; id: string; group: string; title: { zh: string; en: string } | string; icon: string; mode: string; sdui?: SduiViewSpec }>
     inspectorTabs: Array<{ pluginId: string; slug: string; trustTier: PluginTrustTier; id: string; title: { zh: string; en: string } | string; icon: string; order: number; replacesCoreTab?: ReplacesCoreTab; when?: Record<string, unknown>; keepMounted?: boolean; sdui?: SduiViewSpec; view?: PluginViewRef }>
     draftSessionOptions: Array<SduiDraftSessionOption & { pluginId: string }>
+    starterPrompts: Array<StarterPromptContribution & { pluginId: string }>
     homeWidgets: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; defaultSize: string; sdui?: SduiViewSpec }>
     pluginRuntimeWeb: Record<string, { slug: string; trustTier: PluginTrustTier; tier: string; hasWebAssets: boolean }>
   } {
@@ -801,6 +829,7 @@ export class PluginManager {
     const settingsSections: Array<{ pluginId: string; id: string; group: string; title: { zh: string; en: string } | string; icon: string; mode: string; sdui?: SduiViewSpec }> = []
     const inspectorTabs: Array<{ pluginId: string; slug: string; trustTier: PluginTrustTier; id: string; title: { zh: string; en: string } | string; icon: string; order: number; replacesCoreTab?: ReplacesCoreTab; when?: Record<string, unknown>; keepMounted?: boolean; sdui?: SduiViewSpec; view?: PluginViewRef }> = []
     const draftSessionOptions: Array<SduiDraftSessionOption & { pluginId: string }> = []
+    const starterPrompts: Array<StarterPromptContribution & { pluginId: string }> = []
     const homeWidgets: Array<{ pluginId: string; id: string; title: { zh: string; en: string } | string; defaultSize: string; sdui?: SduiViewSpec }> = []
     const pluginRuntimeWeb: Record<string, { slug: string; trustTier: PluginTrustTier; tier: string; hasWebAssets: boolean }> = {}
 
@@ -856,6 +885,9 @@ export class PluginManager {
         for (const opt of rec.manifest.contributes?.ui?.draftSessionOptions ?? []) {
           draftSessionOptions.push({ pluginId: rec.pluginId, ...opt })
         }
+        for (const sp of rec.manifest.contributes?.ui?.starterPrompts ?? []) {
+          starterPrompts.push({ pluginId: rec.pluginId, ...sp })
+        }
         for (const w of rec.manifest.contributes?.ui?.homeWidgets ?? []) {
           homeWidgets.push({
             pluginId: rec.pluginId,
@@ -871,6 +903,7 @@ export class PluginManager {
     }
     navItems.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
     inspectorTabs.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
+    starterPrompts.sort((a, b) => (a.order ?? 50) - (b.order ?? 50) || a.id.localeCompare(b.id))
     return {
       enabledPluginIds,
       disabledPluginIds,
@@ -880,6 +913,7 @@ export class PluginManager {
       settingsSections,
       inspectorTabs,
       draftSessionOptions,
+      starterPrompts,
       homeWidgets,
       pluginRuntimeWeb,
     }

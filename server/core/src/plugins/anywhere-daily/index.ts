@@ -16,11 +16,63 @@ import { ProtocolError } from '@anywhereai/protocol'
 import type { Db, Tx } from '../../db/pool.ts'
 import type { CalendarSyncService } from '../../calendar-sync/service.ts'
 import type { DailyService, DailyTodoPriority, DailyTodoState } from '../../daily/service.ts'
+import { isLoopbackHost, isPrivateOrMetadataIp } from '../../util/ssrf.ts'
 import {
   type BuiltinPluginRegistration,
   type PluginManifest,
   type WidgetSummaryCard,
 } from '../../kernel/plugins/types.ts'
+
+const DAILY_MIGRATION_ADVISORY_LOCK_KEY = 72_830_104
+
+function validateSafeCalendarAccountUrl(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null
+  if (typeof raw !== 'string') throw new ProtocolError('E_VALIDATION', 'calendar account url must be a string')
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  if (/[\x00-\x1f\x7f]/.test(trimmed) || trimmed.length > 2048) {
+    throw new ProtocolError('E_VALIDATION', 'calendar account url contains invalid characters or exceeds 2048 chars')
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new ProtocolError('E_VALIDATION', 'calendar account url is not a valid URL')
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new ProtocolError('E_VALIDATION', 'calendar account url must use http(s)')
+  }
+  if (parsed.username || parsed.password) {
+    throw new ProtocolError('E_VALIDATION', 'calendar account url must not embed credentials')
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '')
+  if (!host || isLoopbackHost(host) || isPrivateOrMetadataIp(host)) {
+    throw new ProtocolError('E_FORBIDDEN', 'calendar account url targets a blocked loopback/private/metadata host')
+  }
+  return parsed.toString()
+}
+
+function safeBigInt(v: unknown, fallback: number): number {
+  const n = Number(v)
+  return Number.isFinite(n) && Number.isSafeInteger(Math.trunc(n)) && Math.trunc(n) >= 0 ? Math.trunc(n) : fallback
+}
+
+function safeInt32(v: unknown): number | null {
+  if (v === null || v === undefined) return null
+  const n = Number(v)
+  if (!Number.isFinite(n)) return null
+  const t = Math.trunc(n)
+  if (t < -2_147_483_648 || t > 2_147_483_647) {
+    throw new ProtocolError('E_VALIDATION', 'integer field exceeds 32-bit range')
+  }
+  return t
+}
+
+function cleanNoNul(v: unknown, fallback = ''): string {
+  if (typeof v !== 'string') return fallback
+  if (v.includes('\u0000')) throw new ProtocolError('E_VALIDATION', 'string field contains NUL byte')
+  return v
+}
 
 export const ANYWHERE_DAILY_PLUGIN_ID = 'anywhere.daily'
 
@@ -33,7 +85,7 @@ export const ANYWHERE_DAILY_MANIFEST: PluginManifest = {
   id: ANYWHERE_DAILY_PLUGIN_ID,
   slug: 'daily',
   version: '0.2.0',
-  pluginApiVersion: '0.3-rc',
+  pluginApiVersion: '1.0',
   displayName: { zh: '日常管理（待办 / 日程 / 提醒）', en: 'Daily Manager (Todos / Calendar / Reminders)' },
   description: {
     zh: '以结构化 SQL 为单一事实源管理待办、日程、外部日历双向同步（ICS/CalDAV/飞书）与持久化提醒；无文档库亦可 100% 独立运行。',
@@ -138,6 +190,19 @@ export const ANYWHERE_DAILY_MANIFEST: PluginManifest = {
           summaryMethod: 'daily.calendar.list',
         },
       ],
+      starterPrompts: [
+        {
+          id: 'todo',
+          title: { zh: '记个日程和待办', en: 'Add a schedule & to-do' },
+          subtitle: { zh: '一句话让总管帮你安排时间并写入待办', en: 'Tell Chief to schedule it and add to your to-dos' },
+          promptText: {
+            zh: '帮我安排明天上午 10:00 的项目进度复盘（1 小时），并加一条待办：本周五前整理完核心演示文档。',
+            en: 'Schedule a 1-hour project review for tomorrow at 10:00 AM, and add a to-do to finish the demo doc by Friday.',
+          },
+          icon: 'calendar-check',
+          order: 10,
+        },
+      ],
     },
     tools: [
       {
@@ -237,6 +302,12 @@ export const ANYWHERE_DAILY_MANIFEST: PluginManifest = {
       { id: 'daily_calendar_sync', intervalMs: 60_000, method: 'daily.calendar.sync' },
       { id: 'daily_reminders_tick', intervalMs: 30_000, method: 'daily.reminders.tick' },
     ],
+  },
+  migration: {
+    schemaVersion: 1,
+    export: 'daily.export',
+    import: 'daily.import',
+    fullResyncMethod: 'daily.fullResync',
   },
 }
 
@@ -513,6 +584,429 @@ export function createAnywhereDailyPlugin(deps: {
       await tx.query(`DELETE FROM daily_migration_state`)
       await tx.query(`DELETE FROM calendar_sync_accounts`)
       await tx.query(`DELETE FROM reminders`)
+    },
+    migrationHandlers: {
+      async export({ includeSensitive }) {
+        const todoRows = (await db.query<Record<string, unknown>>(
+          includeSensitive
+            ? `SELECT * FROM daily_todos ORDER BY created_at ASC, id ASC`
+            : `SELECT * FROM daily_todos WHERE sensitivity = 'public' ORDER BY created_at ASC, id ASC`,
+        )).rows
+        const todoIds = todoRows.map((r) => String(r['id']))
+        const aliasRows = todoIds.length > 0
+          ? (await db.query<Record<string, unknown>>(
+              `SELECT alias_id, todo_id, source_doc_path, created_at
+                 FROM daily_todo_aliases
+                WHERE todo_id = ANY($1::text[])
+                ORDER BY created_at ASC, alias_id ASC`,
+              [todoIds],
+            )).rows
+          : []
+        const eventRows = (await db.query<Record<string, unknown>>(
+          includeSensitive
+            ? `SELECT * FROM daily_events ORDER BY start_at ASC, id ASC`
+            : `SELECT * FROM daily_events WHERE sensitivity = 'public' ORDER BY start_at ASC, id ASC`,
+        )).rows
+        const reminderRows = (await db.query<Record<string, unknown>>(
+          includeSensitive
+            ? `SELECT id, title, body, due_at, status, created_at, fired_at, ack_at, session_id, agent_id, device_id
+                 FROM reminders ORDER BY created_at ASC, id ASC`
+            : `SELECT r.id, r.title, r.body, r.due_at, r.status, r.created_at, r.fired_at, r.ack_at, r.session_id, r.agent_id, r.device_id
+                 FROM reminders r
+                 LEFT JOIN sessions s ON s.id = r.session_id
+                WHERE r.session_id IS NULL OR COALESCE(s.privacy, 'normal') = 'normal'
+                ORDER BY r.created_at ASC, r.id ASC`,
+        )).rows
+        // Deliberately exclude encrypted OAuth/CalDAV secrets (`credentials_enc`, `daily_oauth_tokens.secret_enc`),
+        // and redact private ICS/CalDAV URLs when `includeSensitive === false`.
+        const accountRows = (await db.query<Record<string, unknown>>(
+          `SELECT id, provider, name, url, calendar_id, source_id, direction, push_new_local_events,
+                  timezone, poll_interval_sec, paused, created_at, updated_at
+             FROM calendar_sync_accounts ORDER BY created_at ASC, id ASC`,
+        )).rows.map((row) => (includeSensitive ? row : { ...row, url: null }))
+        return {
+          payload: {
+            todos: todoRows,
+            aliases: aliasRows,
+            events: eventRows,
+            reminders: reminderRows,
+            calendarSyncAccounts: accountRows,
+          },
+          counts: {
+            todos: todoRows.length,
+            aliases: aliasRows.length,
+            events: eventRows.length,
+            reminders: reminderRows.length,
+            calendarSyncAccounts: accountRows.length,
+          },
+        }
+      },
+      async onBeforeImport({ dryRun }) {
+        if (!dryRun) {
+          await calendarSync?.stop().catch(() => undefined)
+        }
+      },
+      async onAfterImport({ dryRun }) {
+        if (!dryRun && (!deps.isCoreStarted || deps.isCoreStarted())) {
+          calendarSync?.start()
+        }
+      },
+      async import({ mode, allowSensitive, dryRun, payload, tx }) {
+        const VALID_TODO_STATES = new Set(['todo', 'doing', 'waiting', 'blocked', 'done', 'cancelled'])
+        const VALID_PRIORITIES = new Set(['p0', 'p1', 'p2', 'p3'])
+        const VALID_SENSITIVITY = new Set(['public', 'private', 'sealed'])
+        const VALID_EVENT_STATUS = new Set(['confirmed', 'tentative', 'cancelled'])
+        const VALID_REMINDER_STATUS = new Set(['pending', 'fired', 'cancelled'])
+        const VALID_PROVIDERS = new Set(['ics', 'caldav', 'feishu'])
+
+        const rawTodos = Array.isArray(payload['todos']) ? payload['todos'] : []
+        const rawAliases = Array.isArray(payload['aliases']) ? payload['aliases'] : []
+        const rawEvents = Array.isArray(payload['events']) ? payload['events'] : []
+        const rawReminders = Array.isArray(payload['reminders']) ? payload['reminders'] : []
+        const rawAccounts = Array.isArray(payload['calendarSyncAccounts']) ? payload['calendarSyncAccounts'] : []
+
+        const now = Date.now()
+        const imported = { todos: 0, aliases: 0, events: 0, reminders: 0, calendarSyncAccounts: 0 }
+        const skipped = { todos: 0, aliases: 0, events: 0, reminders: 0, calendarSyncAccounts: 0 }
+
+        const validTodos: Array<Record<string, unknown>> = []
+        const validTodoIdSet = new Set<string>()
+        for (const item of rawTodos) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) { skipped.todos++; continue }
+          const r = item as Record<string, unknown>
+          const id = cleanNoNul(r['id']).trim()
+          const title = cleanNoNul(r['title']).trim()
+          const sens = typeof r['sensitivity'] === 'string' && VALID_SENSITIVITY.has(r['sensitivity']) ? r['sensitivity'] : 'public'
+          if (!id || !title || (sens !== 'public' && !allowSensitive)) { skipped.todos++; continue }
+          cleanNoNul(r['notes'])
+          validTodos.push({ ...r, id, title, sensitivity: sens })
+          validTodoIdSet.add(id)
+        }
+
+        const validAliases: Array<{ alias_id: string; todo_id: string; source_doc_path: string | null; created_at: number }> = []
+        for (const item of rawAliases) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) { skipped.aliases++; continue }
+          const r = item as Record<string, unknown>
+          const aliasId = cleanNoNul(r['alias_id']).trim()
+          const todoId = cleanNoNul(r['todo_id']).trim()
+          if (!aliasId || !todoId) { skipped.aliases++; continue }
+          if (mode === 'replace' && !validTodoIdSet.has(todoId)) { skipped.aliases++; continue }
+          validAliases.push({
+            alias_id: aliasId,
+            todo_id: todoId,
+            source_doc_path: typeof r['source_doc_path'] === 'string' ? cleanNoNul(r['source_doc_path']) : null,
+            created_at: safeBigInt(r['created_at'], now),
+          })
+        }
+
+        const validEvents: Array<Record<string, unknown>> = []
+        for (const item of rawEvents) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) { skipped.events++; continue }
+          const r = item as Record<string, unknown>
+          const id = cleanNoNul(r['id']).trim()
+          const title = cleanNoNul(r['title']).trim()
+          const startAt = cleanNoNul(r['start_at']).trim()
+          const sens = typeof r['sensitivity'] === 'string' && VALID_SENSITIVITY.has(r['sensitivity']) ? r['sensitivity'] : 'public'
+          if (!id || !title || !startAt || (sens !== 'public' && !allowSensitive)) { skipped.events++; continue }
+          const remindMinutes = safeInt32(r['remind_minutes'])
+          validEvents.push({ ...r, id, title, start_at: startAt, sensitivity: sens, remind_minutes: remindMinutes })
+        }
+
+        const validReminders: Array<Record<string, unknown>> = []
+        for (const item of rawReminders) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) { skipped.reminders++; continue }
+          const r = item as Record<string, unknown>
+          const id = cleanNoNul(r['id']).trim()
+          const title = cleanNoNul(r['title']).trim()
+          const dueAtNum = Number(r['due_at'])
+          if (!id || !title || !Number.isFinite(dueAtNum) || !Number.isSafeInteger(Math.trunc(dueAtNum))) { skipped.reminders++; continue }
+          cleanNoNul(r['body'])
+          validReminders.push({ ...r, id, title, due_at: Math.trunc(dueAtNum) })
+        }
+
+        const validAccounts: Array<Record<string, unknown>> = []
+        for (const item of rawAccounts) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) { skipped.calendarSyncAccounts++; continue }
+          const r = item as Record<string, unknown>
+          const id = cleanNoNul(r['id']).trim()
+          const name = cleanNoNul(r['name']).trim()
+          const provider = typeof r['provider'] === 'string' && VALID_PROVIDERS.has(r['provider']) ? r['provider'] : ''
+          if (!id || !name || !provider) { skipped.calendarSyncAccounts++; continue }
+          const safeUrl = validateSafeCalendarAccountUrl(r['url'])
+          validAccounts.push({ ...r, id, name, provider, url: safeUrl })
+        }
+
+        if (dryRun) {
+          return {
+            imported: {
+              todos: validTodos.length,
+              aliases: validAliases.length,
+              events: validEvents.length,
+              reminders: validReminders.length,
+              calendarSyncAccounts: validAccounts.length,
+            },
+            skipped,
+          }
+        }
+
+        // Serialize against §6.2.1 `runDailySqlMigration()` so sync links and accounts cannot race.
+        await tx.query(`SELECT pg_advisory_xact_lock($1)`, [DAILY_MIGRATION_ADVISORY_LOCK_KEY])
+
+        if (mode === 'replace') {
+          // CRITICAL (§6.2.1): Pause ALL active external calendar accounts BEFORE clearing `calendar_event_links`
+          // so live Feishu/CalDAV accounts can NEVER trigger bulk duplicate pushes on next poll!
+          await tx.query(`UPDATE calendar_sync_accounts SET paused = TRUE, status = 'auth_required', updated_at = $1`, [now])
+          await tx.query(`DELETE FROM daily_todo_aliases`)
+          await tx.query(`DELETE FROM daily_todos`)
+          await tx.query(`DELETE FROM calendar_sync_conflicts`)
+          await tx.query(`DELETE FROM calendar_event_links`)
+          await tx.query(`DELETE FROM daily_events`)
+          await tx.query(`DELETE FROM reminders`)
+          if (rawAccounts.length > 0) {
+            await tx.query(`DELETE FROM daily_oauth_tokens`)
+            await tx.query(`DELETE FROM calendar_sync_accounts`)
+          }
+        }
+
+        for (const r of validTodos) {
+          const state = typeof r['state'] === 'string' && VALID_TODO_STATES.has(r['state']) ? r['state'] : 'todo'
+          const priority = typeof r['priority'] === 'string' && VALID_PRIORITIES.has(r['priority']) ? r['priority'] : null
+          const done = Boolean(r['done'] ?? (state === 'done'))
+          const createdAt = safeBigInt(r['created_at'], now)
+          const updatedAt = safeBigInt(r['updated_at'], now)
+          const completedAt = r['completed_at'] != null ? safeBigInt(r['completed_at'], now) : null
+          await tx.query(
+            `INSERT INTO daily_todos (
+               id, title, notes, state, done, priority, due_date, project_id, parent_id, recur,
+               sensitivity, source_doc_path, detail_doc_path, active_session_id, task_id,
+               launch_json, meta_json, created_by, completed_at, created_at, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17::jsonb,$18,$19,$20,$21)
+             ON CONFLICT (id) DO UPDATE SET
+               title = EXCLUDED.title,
+               notes = EXCLUDED.notes,
+               state = EXCLUDED.state,
+               done = EXCLUDED.done,
+               priority = EXCLUDED.priority,
+               due_date = EXCLUDED.due_date,
+               project_id = EXCLUDED.project_id,
+               parent_id = EXCLUDED.parent_id,
+               recur = EXCLUDED.recur,
+               sensitivity = EXCLUDED.sensitivity,
+               source_doc_path = EXCLUDED.source_doc_path,
+               detail_doc_path = EXCLUDED.detail_doc_path,
+               meta_json = EXCLUDED.meta_json,
+               completed_at = EXCLUDED.completed_at,
+               updated_at = EXCLUDED.updated_at`,
+            [
+              r['id'],
+              r['title'],
+              typeof r['notes'] === 'string' ? r['notes'] : '',
+              state,
+              done,
+              priority,
+              typeof r['due_date'] === 'string' ? cleanNoNul(r['due_date']) : null,
+              typeof r['project_id'] === 'string' ? cleanNoNul(r['project_id']) : null,
+              typeof r['parent_id'] === 'string' ? cleanNoNul(r['parent_id']) : null,
+              typeof r['recur'] === 'string' ? cleanNoNul(r['recur']) : null,
+              r['sensitivity'],
+              typeof r['source_doc_path'] === 'string' ? cleanNoNul(r['source_doc_path']) : null,
+              typeof r['detail_doc_path'] === 'string' ? cleanNoNul(r['detail_doc_path']) : null,
+              typeof r['active_session_id'] === 'string' ? cleanNoNul(r['active_session_id']) : null,
+              typeof r['task_id'] === 'string' ? cleanNoNul(r['task_id']) : null,
+              r['launch_json'] != null ? JSON.stringify(r['launch_json']) : null,
+              JSON.stringify(r['meta_json'] && typeof r['meta_json'] === 'object' ? r['meta_json'] : {}),
+              typeof r['created_by'] === 'string' ? cleanNoNul(r['created_by']) : 'human',
+              completedAt,
+              createdAt,
+              updatedAt,
+            ],
+          )
+          imported.todos++
+        }
+
+        const existingTodoIds = new Set(
+          (await tx.query<{ id: string }>(`SELECT id FROM daily_todos`)).rows.map((row) => row.id),
+        )
+        for (const a of validAliases) {
+          if (!existingTodoIds.has(a.todo_id)) { skipped.aliases++; continue }
+          await tx.query(
+            `INSERT INTO daily_todo_aliases (alias_id, todo_id, source_doc_path, created_at)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (alias_id) DO UPDATE SET todo_id = EXCLUDED.todo_id`,
+            [a.alias_id, a.todo_id, a.source_doc_path, a.created_at],
+          )
+          imported.aliases++
+        }
+
+        for (const r of validEvents) {
+          const status = typeof r['status'] === 'string' && VALID_EVENT_STATUS.has(r['status']) ? r['status'] : 'confirmed'
+          const createdAt = safeBigInt(r['created_at'], now)
+          const updatedAt = safeBigInt(r['updated_at'], now)
+          const remindMinutes = (r['remind_minutes'] as number | null) ?? null
+          const sourceDocPath = typeof r['source_doc_path'] === 'string' ? cleanNoNul(r['source_doc_path']) : null
+          const legacyEventId = typeof r['legacy_event_id'] === 'string' ? cleanNoNul(r['legacy_event_id']) : null
+          // Reconcile secondary unique index `daily_events_legacy_source_uniq(source_doc_path, legacy_event_id)` on merge.
+          let targetId = String(r['id'])
+          if (sourceDocPath && legacyEventId) {
+            const clash = (await tx.query<{ id: string }>(
+              `SELECT id FROM daily_events WHERE source_doc_path = $1 AND legacy_event_id = $2 LIMIT 1`,
+              [sourceDocPath, legacyEventId],
+            )).rows[0]
+            if (clash && clash.id !== targetId) targetId = clash.id
+          }
+          await tx.query(
+            `INSERT INTO daily_events (
+               id, title, start_at, end_at, all_day, timezone, location, attendees_json,
+               project_id, remind_minutes, status, sensitivity, source_doc_path, legacy_event_id,
+               meta_json, created_at, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17)
+             ON CONFLICT (id) DO UPDATE SET
+               title = EXCLUDED.title,
+               start_at = EXCLUDED.start_at,
+               end_at = EXCLUDED.end_at,
+               all_day = EXCLUDED.all_day,
+               timezone = EXCLUDED.timezone,
+               location = EXCLUDED.location,
+               attendees_json = EXCLUDED.attendees_json,
+               project_id = EXCLUDED.project_id,
+               remind_minutes = EXCLUDED.remind_minutes,
+               status = EXCLUDED.status,
+               sensitivity = EXCLUDED.sensitivity,
+               meta_json = EXCLUDED.meta_json,
+               updated_at = EXCLUDED.updated_at`,
+            [
+              targetId,
+              r['title'],
+              r['start_at'],
+              typeof r['end_at'] === 'string' ? cleanNoNul(r['end_at']) : null,
+              Boolean(r['all_day']),
+              typeof r['timezone'] === 'string' ? cleanNoNul(r['timezone']) : null,
+              typeof r['location'] === 'string' ? cleanNoNul(r['location']) : null,
+              JSON.stringify(Array.isArray(r['attendees_json']) ? r['attendees_json'] : []),
+              typeof r['project_id'] === 'string' ? cleanNoNul(r['project_id']) : null,
+              remindMinutes,
+              status,
+              r['sensitivity'],
+              sourceDocPath,
+              legacyEventId,
+              JSON.stringify(r['meta_json'] && typeof r['meta_json'] === 'object' ? r['meta_json'] : {}),
+              createdAt,
+              updatedAt,
+            ],
+          )
+          imported.events++
+        }
+
+        for (const r of validReminders) {
+          const status = typeof r['status'] === 'string' && VALID_REMINDER_STATUS.has(r['status']) ? r['status'] : 'pending'
+          const createdAt = safeBigInt(r['created_at'], now)
+          const firedAt = r['fired_at'] != null ? safeBigInt(r['fired_at'], now) : null
+          const ackAt = r['ack_at'] != null ? safeBigInt(r['ack_at'], now) : null
+          await tx.query(
+            `INSERT INTO reminders (id, title, body, due_at, status, created_at, fired_at, ack_at, session_id, agent_id, device_id)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+             ON CONFLICT (id) DO UPDATE SET
+               title = EXCLUDED.title,
+               body = EXCLUDED.body,
+               due_at = EXCLUDED.due_at,
+               status = EXCLUDED.status,
+               fired_at = EXCLUDED.fired_at,
+               ack_at = EXCLUDED.ack_at`,
+            [
+              r['id'],
+              String(r['title']).slice(0, 500),
+              typeof r['body'] === 'string' ? r['body'].slice(0, 4000) : '',
+              r['due_at'],
+              status,
+              createdAt,
+              firedAt,
+              ackAt,
+              typeof r['session_id'] === 'string' ? cleanNoNul(r['session_id']) : null,
+              typeof r['agent_id'] === 'string' ? cleanNoNul(r['agent_id']) : null,
+              typeof r['device_id'] === 'string' ? cleanNoNul(r['device_id']) : null,
+            ],
+          )
+          imported.reminders++
+        }
+
+        const existingSourceIds = new Set(
+          (await tx.query<{ id: string }>(`SELECT id FROM information_sources`)).rows.map((row) => row.id),
+        )
+        for (const r of validAccounts) {
+          const sourceId = typeof r['source_id'] === 'string' && existingSourceIds.has(r['source_id']) ? r['source_id'] : null
+          const direction = r['direction'] === 'pull' ? 'pull' : 'bidirectional'
+          const poll = Number.isFinite(Number(r['poll_interval_sec']))
+            ? Math.max(30, Math.min(86400, Math.trunc(Number(r['poll_interval_sec']))))
+            : 300
+          const createdAt = safeBigInt(r['created_at'], now)
+          const updatedAt = safeBigInt(r['updated_at'], now)
+          const nextUrl = (r['url'] as string | null) ?? null
+          const existingAcc = (await tx.query<{ provider: string; url: string | null }>(
+            `SELECT provider, url FROM calendar_sync_accounts WHERE id = $1 LIMIT 1`,
+            [r['id']],
+          )).rows[0]
+          const endpointChanged = Boolean(existingAcc && (existingAcc.provider !== r['provider'] || existingAcc.url !== nextUrl))
+          if (endpointChanged) {
+            // Prevent credential redirection attack: wipe stored secrets whenever URL or provider changes!
+            await tx.query(`DELETE FROM daily_oauth_tokens WHERE account_id = $1`, [r['id']])
+          }
+          // Always force `paused = TRUE` and `status = 'auth_required'` on imported accounts so no unverified
+          // bulk sync/push can ever run before explicit user re-authentication & reconciliation.
+          await tx.query(
+            `INSERT INTO calendar_sync_accounts (
+               id, provider, name, url, calendar_id, source_id, direction, push_new_local_events,
+               timezone, poll_interval_sec, paused, status, created_at, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,TRUE,'auth_required',$11,$12)
+             ON CONFLICT (id) DO UPDATE SET
+               provider = EXCLUDED.provider,
+               name = EXCLUDED.name,
+               url = EXCLUDED.url,
+               calendar_id = EXCLUDED.calendar_id,
+               source_id = EXCLUDED.source_id,
+               direction = EXCLUDED.direction,
+               push_new_local_events = EXCLUDED.push_new_local_events,
+               timezone = EXCLUDED.timezone,
+               poll_interval_sec = EXCLUDED.poll_interval_sec,
+               paused = TRUE,
+               status = 'auth_required',
+               credentials_enc = CASE WHEN $13::boolean THEN NULL ELSE calendar_sync_accounts.credentials_enc END,
+               updated_at = EXCLUDED.updated_at`,
+            [
+              r['id'],
+              r['provider'],
+              String(r['name']).slice(0, 200),
+              nextUrl,
+              typeof r['calendar_id'] === 'string' ? cleanNoNul(r['calendar_id']) : null,
+              sourceId,
+              direction,
+              Boolean(r['push_new_local_events']),
+              typeof r['timezone'] === 'string' ? cleanNoNul(r['timezone']) : 'Asia/Shanghai',
+              poll,
+              createdAt,
+              updatedAt,
+              endpointChanged,
+            ],
+          )
+          imported.calendarSyncAccounts++
+        }
+
+        return { imported, skipped }
+      },
+      async fullResync() {
+        const [todoCount, eventCount, remCount] = await Promise.all([
+          db.query<{ c: string }>(`SELECT count(*)::text AS c FROM daily_todos`),
+          db.query<{ c: string }>(`SELECT count(*)::text AS c FROM daily_events`),
+          db.query<{ c: string }>(`SELECT count(*)::text AS c FROM reminders`),
+        ])
+        return {
+          ok: true as const,
+          resynced: {
+            todos: Number(todoCount.rows[0]?.c ?? 0),
+            events: Number(eventCount.rows[0]?.c ?? 0),
+            reminders: Number(remCount.rows[0]?.c ?? 0),
+          },
+        }
+      },
     },
   }
 }
