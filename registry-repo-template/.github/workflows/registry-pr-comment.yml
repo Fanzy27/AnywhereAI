@@ -1,0 +1,218 @@
+name: Registry PR Comment
+
+# Isolated 2-Workflow Fork PR Commenter (OPUS-M-P1-2):
+# - Triggered via workflow_run after `Registry PR Check` completes.
+# - Root `permissions: {}` with minimal job-level `pull-requests: write` + `actions: read`.
+# - NEVER checks out PR head code, NEVER executes shell `unzip` (defeats symlink exfil & zip bombs),
+#   NEVER holds signing secrets, and NEVER reads PR number from untrusted artifacts.
+# - Parses strictly schema-validated `pr-report.json` in memory via `node:zlib` and renders an escaped,
+#   mention-neutralized review card bounded to <= 32 KiB UTF-8 AFTER escaping.
+on:
+  workflow_run:
+    workflows: ["Registry PR Check"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  post-pr-comment:
+    name: Post Sanitized Review Card
+    runs-on: ubuntu-latest
+    if: github.event.workflow_run.event == 'pull_request'
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      actions: read
+    steps:
+      - name: Parse pr-review-report in memory & post sanitized review card (zero PR checkout)
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        with:
+          script: |
+            const zlib = require('node:zlib');
+            const run = context.payload.workflow_run;
+            if (!run || run.repository?.id !== context.payload.repository?.id) {
+              core.info('workflow_run repository mismatch; skipping.');
+              return;
+            }
+
+            // Resolve PR number strictly from GitHub API metadata (handles both same-repo & fork PRs!)
+            let prNumber = Number(run.pull_requests?.[0]?.number ?? 0);
+            if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
+              const headOwner = run.head_repository?.owner?.login;
+              const headBranch = run.head_branch;
+              const headSha = run.head_sha;
+              if (headOwner && headBranch && headSha) {
+                const pulls = await github.rest.pulls.list({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  state: 'open',
+                  head: `${headOwner}:${headBranch}`,
+                  per_page: 20,
+                });
+                const matched = pulls.data.find(
+                  (pr) => pr.head?.sha === headSha && pr.head?.repo?.id === run.head_repository?.id,
+                );
+                if (matched) prNumber = Number(matched.number);
+              }
+            }
+            if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
+              core.info('No matching open pull request found for workflow_run; skipping comment.');
+              return;
+            }
+
+            // Strictly in-memory ZIP entry reader (zero filesystem extraction -> zero symlink / zip-slip risk)
+            const readZipEntryInMemory = (zipBuf, targetName, maxUncompressedBytes) => {
+              let eocdOffset = -1;
+              const minOffset = Math.max(0, zipBuf.byteLength - 65557);
+              for (let i = zipBuf.byteLength - 22; i >= minOffset; i--) {
+                if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+                  eocdOffset = i;
+                  break;
+                }
+              }
+              if (eocdOffset < 0) throw new Error('ZIP EOCD not found');
+              const cdSize = zipBuf.readUInt32LE(eocdOffset + 12);
+              const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
+              if (cdOffset + cdSize > zipBuf.byteLength) throw new Error('ZIP central directory out of bounds');
+
+              let pos = cdOffset;
+              const end = cdOffset + cdSize;
+              while (pos + 46 <= end) {
+                if (zipBuf.readUInt32LE(pos) !== 0x02014b50) throw new Error('Malformed ZIP CD header');
+                const method = zipBuf.readUInt16LE(pos + 10);
+                const compSize = zipBuf.readUInt32LE(pos + 20);
+                const uncompSize = zipBuf.readUInt32LE(pos + 24);
+                const nameLen = zipBuf.readUInt16LE(pos + 28);
+                const extraLen = zipBuf.readUInt16LE(pos + 30);
+                const commentLen = zipBuf.readUInt16LE(pos + 32);
+                const extAttr = zipBuf.readUInt32LE(pos + 38);
+                const localOffset = zipBuf.readUInt32LE(pos + 42);
+                const name = zipBuf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
+                pos += 46 + nameLen + extraLen + commentLen;
+                if (name !== targetName) continue;
+
+                // Reject Unix symlinks (S_IFLNK = 0o120000) and special files
+                const unixType = (extAttr >>> 16) & 0o170000;
+                if (unixType !== 0 && unixType !== 0o100000) {
+                  throw new Error(`Rejected non-regular ZIP entry mode: 0o${unixType.toString(8)}`);
+                }
+                if (uncompSize > maxUncompressedBytes || compSize > maxUncompressedBytes) {
+                  throw new Error('ZIP entry exceeds uncompressed size cap');
+                }
+                if (localOffset + 30 > zipBuf.byteLength || zipBuf.readUInt32LE(localOffset) !== 0x04034b50) {
+                  throw new Error('Malformed ZIP local header');
+                }
+                const lNameLen = zipBuf.readUInt16LE(localOffset + 26);
+                const lExtraLen = zipBuf.readUInt16LE(localOffset + 28);
+                const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+                if (dataStart + compSize > zipBuf.byteLength) throw new Error('ZIP entry payload out of bounds');
+                const compBuf = zipBuf.subarray(dataStart, dataStart + compSize);
+                if (method === 0) {
+                  return compBuf;
+                }
+                if (method === 8) {
+                  return zlib.inflateRawSync(compBuf, { maxOutputLength: maxUncompressedBytes });
+                }
+                throw new Error(`Unsupported ZIP compression method ${method}`);
+              }
+              return null;
+            };
+
+            const escCell = (val) =>
+              String(val ?? '')
+                .replace(/[\r\n\t]+/g, ' ')
+                .replace(/[&<>[\]!|`\\]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '[': '&#91;', ']': '&#93;', '!': '&#33;', '|': '&#124;', '`': '&#96;', '\\': '&#92;' }[ch] || ch))
+                .replace(/@/g, '@\u200B')
+                .slice(0, 200);
+
+            const runId = Number(process.env.RUN_ID);
+            const conclusion = escCell(process.env.RUN_CONCLUSION || 'unknown');
+            const artifacts = await github.rest.actions.listWorkflowRunArtifacts({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: runId,
+            });
+            const reportArtifact = artifacts.data.artifacts.find((a) => a.name === 'pr-review-report');
+
+            const lines = [`## AnywhereAI Registry PR Check: **${conclusion}**`, ''];
+            if (reportArtifact && !reportArtifact.expired && Number(reportArtifact.size_in_bytes) <= 128 * 1024) {
+              try {
+                const dl = await github.rest.actions.downloadArtifact({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  artifact_id: reportArtifact.id,
+                  archive_format: 'zip',
+                });
+                const jsonBuf = readZipEntryInMemory(Buffer.from(dl.data), 'pr-report.json', 64 * 1024);
+                if (jsonBuf) {
+                  const report = JSON.parse(jsonBuf.toString('utf8'));
+                  if (report && typeof report === 'object' && !Array.isArray(report)) {
+                    const statusLabel = report.ok === true ? 'PASS' : 'FAILED';
+                    const pluginCount = Number.isSafeInteger(report.pluginCount) ? report.pluginCount : 0;
+                    const errs = Array.isArray(report.errors) ? report.errors.slice(0, 50) : [];
+                    const warns = Array.isArray(report.warnings) ? report.warnings.slice(0, 50) : [];
+                    const plugins = Array.isArray(report.plugins) ? report.plugins.slice(0, 100) : [];
+                    lines.push(`- Validation: **${statusLabel}**`);
+                    lines.push(`- Plugins checked: **${pluginCount}** · Errors: **${errs.length}** · Warnings: **${warns.length}**`, '');
+                    if (plugins.length > 0) {
+                      lines.push('| Plugin ID | Slug | Latest | Tier | Capability Gate | Repo ID | Owner ID |');
+                      lines.push('|---|---|---|---|---|---|---|');
+                      for (const p of plugins) {
+                        lines.push(`| ${escCell(p?.id)} | ${escCell(p?.slug)} | ${escCell(p?.latestVersion)} | ${escCell(p?.trustTier)} | ${escCell(p?.capabilityTier)} | ${escCell(p?.githubRepoId)} | ${escCell(p?.githubOwnerId)} |`);
+                      }
+                      lines.push('');
+                    }
+                    if (errs.length > 0) {
+                      lines.push('### Errors');
+                      for (const e of errs) lines.push(`- ${escCell(e)}`);
+                      lines.push('');
+                    }
+                    if (warns.length > 0) {
+                      lines.push('### Warnings');
+                      for (const w of warns) lines.push(`- ${escCell(w)}`);
+                      lines.push('');
+                    }
+                  }
+                }
+              } catch (err) {
+                lines.push(`- Report artifact could not be parsed safely: ${escCell(err instanceof Error ? err.message : String(err))}`);
+              }
+            } else {
+              lines.push('- Validation artifact unavailable, expired, or exceeded 128 KiB safety cap.');
+            }
+
+            const marker = '<!-- anywhereai-registry-pr-review -->';
+            let body = `${marker}\n${lines.join('\n')}`;
+            // Enforce strict 32 KiB UTF-8 byte cap AFTER all escaping
+            if (Buffer.byteLength(body, 'utf8') > 32 * 1024) {
+              body = Buffer.from(body, 'utf8').subarray(0, 32 * 1024 - 64).toString('utf8') + '\n\n_(truncated)_';
+            }
+
+            const allComments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              per_page: 100,
+            });
+            // Only update comments authored by github-actions[bot] (prevents PR author marker-comment hijacking!)
+            const existing = allComments.find(
+              (c) => c.user?.login === 'github-actions[bot]' && typeof c.body === 'string' && c.body.includes(marker),
+            );
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNumber,
+                body,
+              });
+            }

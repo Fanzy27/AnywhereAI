@@ -1,0 +1,77 @@
+name: Registry PR Check
+
+# Stage 1 (Zero-Secret, Read-Only):
+# NEVER use pull_request_target to check out or run untrusted fork PR code.
+# Root `permissions: {}` with minimal job-level `contents: read` (zero write scopes, zero secrets).
+on:
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  registry-pr-check:
+    name: registry-pr-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout PR head (read-only, zero secrets)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+
+      - name: Check PR file scope & self-granted verified tier guard
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const fs = require("node:fs");
+            const base = process.env.BASE_SHA;
+            const head = process.env.HEAD_SHA;
+            if (!/^[0-9a-f]{40}$/i.test(base || "") || !/^[0-9a-f]{40}$/i.test(head || "")) {
+              console.error("Invalid base/head commit SHA");
+              process.exit(1);
+            }
+            const changed = execFileSync("git", ["diff", "--name-only", `${base}...${head}`], { encoding: "utf8" })
+              .split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+            const nonPluginChanges = changed.filter((f) => !/^plugins\/[a-z0-9][a-z0-9._-]{2,80}\.json$/.test(f));
+            if (nonPluginChanges.length > 0) {
+              console.log("::warning::PR modifies registry infrastructure outside plugins/*.json (CODEOWNERS review required): " + nonPluginChanges.join(", "));
+            }
+            for (const f of changed) {
+              if (!/^plugins\/.*\.json$/.test(f) || !fs.existsSync(f)) continue;
+              const doc = JSON.parse(fs.readFileSync(f, "utf8"));
+              if (doc.trustTier === "verified") {
+                console.log(`::warning::${f} declares trustTier="verified" — CODEOWNERS must explicitly confirm manual code audit.`);
+              }
+            }
+          '
+
+      - name: Validate registry schemas, triple-immutable GitHub IDs, and revocation guardrails
+        env:
+          REPORT_JSON: pr-report.json
+          REPORT_MD: pr-report.md
+        run: |
+          node scripts/validate-registry.mjs --report-json "$REPORT_JSON" --report-md "$REPORT_MD"
+          cat "$REPORT_MD" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload static validation report artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pr-review-report
+          path: |
+            pr-report.json
+            pr-report.md
+          retention-days: 7
+          if-no-files-found: warn

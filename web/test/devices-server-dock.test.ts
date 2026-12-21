@@ -417,9 +417,9 @@ test('Desktop Settings renders searchable 3-group flat nav without blind-box fol
   const mod = await loadBundle()
 
   assert.deepEqual(mod.COMMON_SETTINGS_IDS, ['devices', 'agents', 'server', 'notifications', 'appearance'])
-  assert.equal(mod.ADVANCED_SETTINGS_IDS.length, 11)
+  assert.equal(mod.ADVANCED_SETTINGS_IDS.length, 12)
   const combined = new Set([...mod.COMMON_SETTINGS_IDS, ...mod.ADVANCED_SETTINGS_IDS])
-  assert.equal(combined.size, 16, 'Common + Advanced legacy exports must still cover all 16 settings sections')
+  assert.equal(combined.size, 17, 'Common + Advanced legacy exports must still cover all 17 settings sections')
 
   for (const id of mod.COMMON_SETTINGS_IDS) {
     assert.equal(mod.isAdvancedSettingsSection(id), false)
@@ -429,9 +429,9 @@ test('Desktop Settings renders searchable 3-group flat nav without blind-box fol
   }
 
   const desktopIds = mod.DESKTOP_SETTINGS_GROUPS.flatMap((g: { items: readonly string[] }) => [...g.items])
-  assert.equal(desktopIds.length, 15, 'Desktop flat nav covers 15 desktop sections (excludes mobile-only widgets)')
+  assert.equal(desktopIds.length, 16, 'Desktop flat nav covers 16 desktop sections (excludes mobile-only widgets)')
   assert.ok(!desktopIds.includes('widgets'), 'Desktop nav hides mobile-only widgets item')
-  assert.ok(desktopIds.includes('mcp') && desktopIds.includes('autonomy') && desktopIds.includes('about'))
+  assert.ok(desktopIds.includes('mcp') && desktopIds.includes('plugins') && desktopIds.includes('autonomy') && desktopIds.includes('about'))
 
   ensureDomStubs({ desktop: false, width: 1280 })
   mod.clearHub()

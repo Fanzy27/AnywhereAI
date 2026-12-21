@@ -314,6 +314,7 @@ export class SidecarHostManager {
   private readonly crashWindowMs: number
   private readonly maxCrashesInWindow: number
   private readonly onSuspended: SidecarHostDeps['onSuspended']
+  beforeReadyCheck: ((pluginId: string, targetDeviceId: string | null) => Promise<void> | void) | undefined
 
   private readonly running = new Map<string, RunningSidecar>()
   private readonly startingLocks = new Map<string, Promise<void>>()
@@ -534,6 +535,20 @@ export class SidecarHostManager {
           { pluginId, stateScope: 'device_workspace', hostDeviceId: targetDev, placementMode: 'device-workspace' },
         )
       }
+    }
+
+    const targetDevForHook =
+      placement.placementMode === 'device-pinned'
+        ? placement.hostDeviceId
+        : placement.placementMode === 'device-workspace'
+          ? (opts.targetDeviceId ?? placement.hostDeviceId)
+          : null
+    if (this.beforeReadyCheck) {
+      await this.beforeReadyCheck(pluginId, targetDevForHook ?? null)
+    }
+    const refreshedPlugin = this.getPlugin(pluginId)
+    if (!refreshedPlugin || !refreshedPlugin.installed || !refreshedPlugin.enabled) {
+      throw new ProtocolError('E_PLUGIN_DISABLED', `plugin "${pluginId}" is disabled or revoked`, { pluginId })
     }
 
     return placement
@@ -795,9 +810,17 @@ export class SidecarHostManager {
         ...(opts.extraEnv ? { extraEnv: opts.extraEnv } : {}),
       })
 
-      const cwd = typeof placement.meta['devDir'] === 'string' && placement.meta['devDir'].trim()
-        ? resolve(placement.meta['devDir'])
-        : runtimeDir
+      const devDirRaw = placement.meta['devMode'] !== false && typeof placement.meta['devDir'] === 'string' && placement.meta['devDir'].trim()
+        ? placement.meta['devDir'].trim()
+        : null
+      const installedDirRaw = !devDirRaw && typeof placement.meta['installedDir'] === 'string' && placement.meta['installedDir'].trim()
+        ? placement.meta['installedDir'].trim()
+        : null
+      const cwd = devDirRaw
+        ? resolve(devDirRaw)
+        : installedDirRaw
+          ? resolve(installedDirRaw)
+          : runtimeDir
       const args = Array.isArray(coreRt.args) ? coreRt.args.map(String) : []
 
       if (isCancelled()) {

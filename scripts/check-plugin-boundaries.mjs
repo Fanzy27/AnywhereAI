@@ -233,10 +233,42 @@ for (const file of [...walkTs(CORE_SRC), ...walkTs(CORE_TEST)]) {
       if (/(?:^|\/)kernel\/bot-kv-memory(?:\.ts)?$/.test(spec)) {
         fail('docs-kv-isolation', file, `anywhere.docs must never depend on fallback kernel/bot-kv-memory (found: ${spec})`)
       }
-      for (const sibling of ['daily', 'proposals', 'sources', 'reports', 'calendar-sync', 'reminders']) {
+      for (const sibling of ['daily', 'proposals', 'sources', 'reports', 'calendar-sync', 'reminders', 'digest']) {
         if (new RegExp(`(?:^|\\.\\./)${sibling}(?:/|$)`).test(spec)) {
           fail('docs-plugin-isolation', file, `anywhere.docs must not directly depend on sibling plugin domain "${sibling}" (found: ${spec})`)
         }
+      }
+    }
+
+    // All 5 official Tier 0 built-in plugin packages MUST NEVER directly import each other (`../anywhere-*`)
+    const builtinPluginMatch = /^src\/plugins\/(anywhere-[a-z-]+)\//.exec(rel)
+    if (builtinPluginMatch) {
+      const selfDir = builtinPluginMatch[1]
+      const targetMatch = /(?:^|\/)(anywhere-[a-z-]+)(?:\/|$)/.exec(spec)
+      if (targetMatch && targetMatch[1] !== selfDir) {
+        fail('plugin-sibling-isolation', file, `Built-in plugin "${selfDir}" must not directly import sibling plugin "${targetMatch[1]}" (use kernel capabilities/outbox)`)
+      }
+    }
+  }
+}
+
+// =========================================================================
+// 2b. Plugin ecosystem packages MUST NEVER reverse-import `@anywhereai/core` or `@anywhereai/docs`
+// =========================================================================
+for (const pkgRelDir of [
+  'packages/plugin-sdk/src',
+  'packages/plugin-test-kit/src',
+  'packages/plugin-template/src',
+  'packages/create-plugin/src',
+  'packages/plugin-cli/src',
+]) {
+  const fullDir = join(REPO_ROOT, pkgRelDir)
+  if (!existsSync(fullDir)) continue
+  for (const file of walkTs(fullDir)) {
+    const content = readFileSync(file, 'utf8')
+    for (const imp of extractImports(content)) {
+      if (imp.spec === '@anywhereai/core' || imp.spec.startsWith('@anywhereai/core/') || imp.spec === '@anywhereai/docs' || imp.spec.startsWith('@anywhereai/docs/')) {
+        fail('plugin-pkg-isolation', file, `Plugin ecosystem package must not reverse-import "${imp.spec}"`)
       }
     }
   }
@@ -396,6 +428,17 @@ if (existsSync(MIG_DIR)) {
       }
     }
   }
+  const f106 = join(MIG_DIR, '0106_plugin_marketplace_phase5.sql')
+  if (!existsSync(f106)) {
+    fail('migration-guard', f106, 'Missing 0.2.0 Phase 5 marketplace migration 0106_plugin_marketplace_phase5.sql')
+  } else {
+    const sql106 = readFileSync(f106, 'utf8')
+    for (const tbl of ['plugin_registry_sources', 'plugin_provenance', 'plugin_revocation_state']) {
+      if (!new RegExp(`CREATE\\s+TABLE\\s+IF\\s+NOT\\s+EXISTS\\s+${tbl}\\b`, 'i').test(sql106)) {
+        fail('migration-guard', f106, `0106_plugin_marketplace_phase5.sql missing idempotent table ${tbl}`)
+      }
+    }
+  }
 }
 
 // =========================================================================
@@ -403,7 +446,11 @@ if (existsSync(MIG_DIR)) {
 // =========================================================================
 const releaseYmlPath = join(REPO_ROOT, '.github/workflows/release.yml')
 if (existsSync(releaseYmlPath)) {
+  // Strip YAML full-line comments so commented-out guards cannot falsely satisfy security gates
   const yml = readFileSync(releaseYmlPath, 'utf8')
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*#/.test(line))
+    .join('\n')
   if (!yml.includes("prerelease: ${{ steps.tag.outputs.prerelease == 'true' }}")) {
     fail('release-gate', releaseYmlPath, 'release.yml must pass prerelease flag to softprops/action-gh-release')
   }

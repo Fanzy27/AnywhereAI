@@ -52,6 +52,7 @@ export const MAX_WIRE_TOOL_NAME_LEN = 64
 export const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{2,80}$/
 export const PLUGIN_SLUG_RE = /^[a-z0-9]{2,16}$/
 export const PLUGIN_TOOL_NAME_RE = /^[a-z][a-z0-9_]{0,50}$/
+export const PLUGIN_VERSION_SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
 export const ALLOWED_PLUGIN_API_VERSIONS: ReadonlySet<string> = new Set(SUPPORTED_PLUGIN_API_VERSIONS)
 
 /** Compute canonical SHA-256 digest over an authenticated migration bundle envelope. */
@@ -87,7 +88,7 @@ export function validatePluginManifest(
   }
   // Security: NEVER infer `official` from untrusted `manifest.distribution.builtin`.
   const trustTier: PluginTrustTier = opts.trustTier ?? 'community_local'
-  if (typeof manifest.id !== 'string' || !PLUGIN_ID_RE.test(manifest.id)) {
+  if (typeof manifest.id !== 'string' || !PLUGIN_ID_RE.test(manifest.id) || manifest.id.includes('..')) {
     throw new ProtocolError('E_VALIDATION', `invalid plugin id "${String((manifest as { id?: unknown }).id)}"`)
   }
   if (trustTier !== 'official' && manifest.id.startsWith('anywhere.')) {
@@ -96,8 +97,12 @@ export function validatePluginManifest(
   if (typeof manifest.slug !== 'string' || !PLUGIN_SLUG_RE.test(manifest.slug)) {
     throw new ProtocolError('E_VALIDATION', `invalid plugin slug "${String((manifest as { slug?: unknown }).slug)}"`)
   }
-  if (typeof manifest.version !== 'string' || !manifest.version.trim() || manifest.version.length > 64) {
-    throw new ProtocolError('E_VALIDATION', 'plugin version is required')
+  if (
+    typeof manifest.version !== 'string'
+    || manifest.version.length > 64
+    || !PLUGIN_VERSION_SEMVER_RE.test(manifest.version)
+  ) {
+    throw new ProtocolError('E_VALIDATION', `invalid plugin SemVer version "${String((manifest as { version?: unknown }).version ?? '')}"`)
   }
   if (!manifest.runtime || typeof manifest.runtime !== 'object' || Array.isArray(manifest.runtime)) {
     throw new ProtocolError('E_VALIDATION', `plugin "${manifest.id}" manifest is missing runtime object`)

@@ -330,11 +330,17 @@ for (const pkgName of coreOnlyClosure) {
   }
 }
 
-// 9. Validate Phase 2A Plugin SDK & TestKit workspace packages + built-in/repo plugin manifests
-for (const requiredSdkPkg of ['@anywhereai/plugin-sdk', '@anywhereai/plugin-test-kit']) {
+// 9. Validate Phase 2A–5 Plugin SDK, TestKit, Template & CLI workspace packages + built-in/repo plugin manifests
+for (const requiredSdkPkg of [
+  '@anywhereai/plugin-sdk',
+  '@anywhereai/plugin-test-kit',
+  '@anywhereai/plugin-template',
+  '@anywhereai/create-plugin',
+  '@anywhereai/plugin-cli',
+]) {
   const info = discovered.get(requiredSdkPkg)
   if (!info) {
-    fail('plugin-sdk-workspace', join(REPO_ROOT, 'package.json'), `Required Phase 2A workspace package "${requiredSdkPkg}" is missing`)
+    fail('plugin-sdk-workspace', join(REPO_ROOT, 'package.json'), `Required plugin ecosystem workspace package "${requiredSdkPkg}" is missing`)
     continue
   }
   const pkgJson = readJson(`${info.relDir}/package.json`)
@@ -353,41 +359,101 @@ for (const requiredSdkPkg of ['@anywhereai/plugin-sdk', '@anywhereai/plugin-test
     if (!verMatch || verMatch[1] !== pkgJson.version) {
       fail('plugin-sdk-workspace', join(REPO_ROOT, `${info.relDir}/src/types.ts`), `PLUGIN_SDK_VERSION (${verMatch?.[1] ?? 'missing'}) must match package.json version (${pkgJson.version})`)
     }
+    if (!pkgJson.exports?.['./sdui']) {
+      fail('plugin-sdk-workspace', join(REPO_ROOT, `${info.relDir}/package.json`), `@anywhereai/plugin-sdk must export "./sdui" subpath`)
+    }
+  }
+  if (requiredSdkPkg === '@anywhereai/create-plugin' || requiredSdkPkg === '@anywhereai/plugin-cli') {
+    if (!pkgJson.bin || typeof pkgJson.bin !== 'object' || Object.keys(pkgJson.bin).length === 0) {
+      fail('plugin-sdk-workspace', join(REPO_ROOT, `${info.relDir}/package.json`), `CLI package "${requiredSdkPkg}" must declare bin entrypoints`)
+    }
   }
 }
 
-// Validate any standalone `plugins/*/manifest.json` files (frozen 1.0 API, migration, wire tool names <= 64 chars)
+// 9b. Verify Phase 5 official developer docs (01..06) and `registry-repo-template/` blueprint files exist
+for (const docFile of [
+  'docs/plugins/01-getting-started.md',
+  'docs/plugins/02-manifest-and-sdk.md',
+  'docs/plugins/03-capabilities-tools-and-prompts.md',
+  'docs/plugins/04-ui-sdui-and-webview.md',
+  'docs/plugins/05-security-sidecar-and-migration.md',
+  'docs/plugins/06-testing-packaging-and-publishing.md',
+]) {
+  const full = join(REPO_ROOT, docFile)
+  if (!existsSync(full)) {
+    fail('plugin-docs-missing', full, `Missing official Phase 5 developer guide: ${docFile}`)
+  }
+}
+
+for (const regFile of [
+  'registry-repo-template/README.md',
+  'registry-repo-template/index.json',
+  'registry-repo-template/revoked.json',
+  'registry-repo-template/.github/CODEOWNERS',
+  'registry-repo-template/.github/workflows/registry-pr-check.yml',
+  'registry-repo-template/.github/workflows/registry-pr-comment.yml',
+  'registry-repo-template/.github/workflows/registry-publish.yml',
+  'registry-repo-template/schemas/plugin-entry.schema.json',
+  'registry-repo-template/schemas/index.schema.json',
+  'registry-repo-template/schemas/revoked.schema.json',
+  'registry-repo-template/plugins/community.orca-git.json',
+  'registry-repo-template/plugins/community.literature.json',
+  'registry-repo-template/scripts/validate-registry.mjs',
+  'registry-repo-template/scripts/build-index.mjs',
+  'registry-repo-template/scripts/sign-registry.mjs',
+]) {
+  const full = join(REPO_ROOT, regFile)
+  if (!existsSync(full)) {
+    fail('registry-template-missing', full, `Missing Phase 5 registry-repo-template file: ${regFile}`)
+  }
+}
+
+// Validate any standalone `plugins/*/manifest.json` + official `packages/plugin-template/manifest.json`
 const PLUGINS_ROOT = join(REPO_ROOT, 'plugins')
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{2,80}$/
 const PLUGIN_SLUG_RE = /^[a-z0-9]{2,16}$/
+const PLUGIN_TOOL_NAME_RE = /^[a-z][a-z0-9_]{0,50}$/
+const STRICT_SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
+const manifestPathsToCheck = []
 if (existsSync(PLUGINS_ROOT) && statSync(PLUGINS_ROOT).isDirectory()) {
   for (const ent of readdirSync(PLUGINS_ROOT, { withFileTypes: true })) {
     if (!ent.isDirectory()) continue
     const mPath = join(PLUGINS_ROOT, ent.name, 'manifest.json')
-    if (!existsSync(mPath)) continue
-    const mJson = readJson(relative(REPO_ROOT, mPath))
-    if (!mJson) continue
-    if (typeof mJson.id !== 'string' || !PLUGIN_ID_RE.test(mJson.id)) {
-      fail('plugin-manifest', mPath, `Invalid plugin manifest id "${mJson.id}"`)
+    if (existsSync(mPath)) manifestPathsToCheck.push(mPath)
+  }
+}
+const templateManifestPath = join(REPO_ROOT, 'packages/plugin-template/manifest.json')
+if (existsSync(templateManifestPath)) manifestPathsToCheck.push(templateManifestPath)
+
+for (const mPath of manifestPathsToCheck) {
+  const mJson = readJson(relative(REPO_ROOT, mPath))
+  if (!mJson) continue
+  if (typeof mJson.id !== 'string' || !PLUGIN_ID_RE.test(mJson.id) || mJson.id.includes('..')) {
+    fail('plugin-manifest', mPath, `Invalid plugin manifest id "${mJson.id}"`)
+  }
+  if (typeof mJson.slug !== 'string' || !PLUGIN_SLUG_RE.test(mJson.slug)) {
+    fail('plugin-manifest', mPath, `Invalid plugin manifest slug "${mJson.slug}"`)
+  }
+  if (typeof mJson.version !== 'string' || !STRICT_SEMVER_RE.test(mJson.version)) {
+    fail('plugin-manifest', mPath, `Invalid SemVer version "${mJson.version}" in "${mJson.id}"`)
+  }
+  if (mJson.pluginApiVersion !== '1.0') {
+    fail('plugin-manifest', mPath, `Repo flagship/template plugin "${mJson.id}" must target frozen pluginApiVersion "1.0" (found "${mJson.pluginApiVersion}")`)
+  }
+  if (!mJson.migration || (!mJson.migration.export && !mJson.migration.exportMethod) || (!mJson.migration.import && !mJson.migration.importMethod)) {
+    fail('plugin-manifest', mPath, `Repo flagship/template plugin "${mJson.id}" must declare a symmetric migration contract`)
+  }
+  if (typeof mJson.id === 'string' && !mJson.id.startsWith('anywhere.') && mJson.distribution?.builtin === true) {
+    fail('plugin-manifest', mPath, `Community plugin "${mJson.id}" MUST NOT declare distribution.builtin === true`)
+  }
+  for (const tool of mJson.contributes?.tools ?? []) {
+    if (tool?.officialAlias && mJson.distribution?.builtin === true) continue
+    if (typeof tool?.name !== 'string' || !PLUGIN_TOOL_NAME_RE.test(tool.name)) {
+      fail('plugin-manifest', mPath, `Invalid tool name "${String(tool?.name)}" in "${mJson.id}"`)
     }
-    if (typeof mJson.slug !== 'string' || !PLUGIN_SLUG_RE.test(mJson.slug)) {
-      fail('plugin-manifest', mPath, `Invalid plugin manifest slug "${mJson.slug}"`)
-    }
-    if (mJson.pluginApiVersion !== '1.0') {
-      fail('plugin-manifest', mPath, `Repo flagship plugin "${mJson.id}" must target frozen pluginApiVersion "1.0" (found "${mJson.pluginApiVersion}")`)
-    }
-    if (!mJson.migration || (!mJson.migration.export && !mJson.migration.exportMethod) || (!mJson.migration.import && !mJson.migration.importMethod)) {
-      fail('plugin-manifest', mPath, `Repo flagship plugin "${mJson.id}" must declare a symmetric migration contract`)
-    }
-    if (typeof mJson.id === 'string' && !mJson.id.startsWith('anywhere.') && mJson.distribution?.builtin === true) {
-      fail('plugin-manifest', mPath, `Community plugin "${mJson.id}" MUST NOT declare distribution.builtin === true`)
-    }
-    for (const tool of mJson.contributes?.tools ?? []) {
-      if (tool?.officialAlias && mJson.distribution?.builtin === true) continue
-      const wireName = `mcp__aa__${mJson.slug}_${tool?.name ?? ''}`
-      if (wireName.length > 64) {
-        fail('plugin-manifest', mPath, `Plugin tool wire name "${wireName}" exceeds 64 chars (${wireName.length})`)
-      }
+    const wireName = `mcp__aa__${mJson.slug}_${tool?.name ?? ''}`
+    if (wireName.length > 64) {
+      fail('plugin-manifest', mPath, `Plugin tool wire name "${wireName}" exceeds 64 chars (${wireName.length})`)
     }
   }
 }

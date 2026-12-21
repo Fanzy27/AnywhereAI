@@ -270,12 +270,18 @@ export interface WidgetsSummaryResponse {
   cards: Array<WidgetSummaryCard & { widgetId: string; pluginId: string }>
 }
 
-type ClientLike = Pick<HubClient, 'get' | 'post' | 'patch'>
+type ClientLike = Pick<HubClient, 'get' | 'post' | 'patch'> & Partial<Pick<HubClient, 'delete'>>
 
-export function resolvePluginText(text: LocalizedText | undefined, lang: 'zh' | 'en'): string {
+export function resolvePluginText(text: LocalizedText | unknown, lang: 'zh' | 'en'): string {
   if (!text) return ''
   if (typeof text === 'string') return text
-  return lang === 'en' ? (text.en || text.zh) : (text.zh || text.en)
+  if (typeof text !== 'object' || Array.isArray(text)) return ''
+  const rec = text as { zh?: unknown; en?: unknown }
+  const primary = lang === 'en' ? rec.en : rec.zh
+  if (typeof primary === 'string' && primary.length > 0) return primary
+  const fallback = lang === 'en' ? rec.zh : rec.en
+  if (typeof fallback === 'string') return fallback
+  return ''
 }
 
 export function formatCompactTokens(tokens: number): string {
@@ -503,4 +509,435 @@ export async function resyncPluginMigration(
     `/api/v1/plugins/${encodeURIComponent(pluginId)}/migration/full-resync`,
     opts,
   )
+}
+
+// ── Phase 5 Plugin Marketplace, Impact Preview, Revocations, Archived Data & Profile API ─────────
+
+export type PluginCapabilityTier = 'high_risk_human_gate' | 'low_risk_auto_index'
+export type RevocationSeverity = 'advisory' | 'disable' | 'critical_malware'
+
+export interface RegistrySourceView {
+  sourceId: string
+  name: string
+  baseUrl: string
+  publicKeys: Record<string, string>
+  mirrorUrls: string[]
+  enabled: boolean
+  isDefault: boolean
+  lastIndexSerial: number
+  lastRevokedSerial: number
+  lastRevokedEtag: string | null
+  lastSyncedAt: number | null
+  lastError: string | null
+  createdAt: number
+  updatedAt: number
+}
+
+export interface PluginRevocationAlertView {
+  pluginId: string
+  sourceId: string
+  severity: RevocationSeverity
+  affectedVersions: string
+  assetSha256: string | null
+  reason: LocalizedText
+  fixedIn: string | null
+  issuedAt: string
+  revokedSerial: number
+  detectedAt: number
+  autoDisabledAt: number | null
+  acknowledgedAt: number | null
+}
+
+export interface PluginProvenanceView {
+  pluginId: string
+  sourceType: 'builtin' | 'registry' | 'sideload_repo' | 'sideload_archive' | 'dev_dir'
+  sourceId: string | null
+  repo: string | null
+  githubRepoId: number | null
+  githubOwnerId: number | null
+  maintainerUserIds: number[]
+  installedVersion: string
+  assetSha256: string | null
+  detailSha256: string | null
+  manifestSha256: string | null
+  capabilityTier: PluginCapabilityTier
+  reviewedVersion: string | null
+  sideloaded: boolean
+  installedDir: string | null
+  installedAt: number
+  updatedAt: number
+}
+
+export interface MarketplaceDiscoverItemView {
+  id: string
+  slug: string
+  displayName: LocalizedText
+  description: LocalizedText
+  version: string
+  latestVersion: string
+  trustTier: PluginTrustTier
+  capabilityTier: PluginCapabilityTier
+  category: string
+  tags: string[]
+  origin: 'builtin' | 'featured' | 'registry' | 'sideloaded'
+  sourceId: string | null
+  repo: string | null
+  homepage: string | null
+  installed: boolean
+  enabled: boolean
+  dataState: 'active' | 'kept' | 'purged' | 'not_installed'
+  installedVersion: string | null
+  updateAvailable: boolean
+  sideloaded: boolean
+  reviewed: boolean
+  compatibleWithHost: boolean
+  revocation: PluginRevocationAlertView | null
+  provenance: PluginProvenanceView | null
+  manifest?: Record<string, unknown>
+}
+
+export interface MarketplaceDiscoverResponse {
+  hostVersion: string
+  isPrereleaseHost: boolean
+  clockSkewWarning: boolean
+  sources: RegistrySourceView[]
+  items: MarketplaceDiscoverItemView[]
+  revocations: PluginRevocationAlertView[]
+}
+
+export interface InstallImpactPreviewView {
+  pluginId: string
+  slug: string
+  version: string
+  displayName: LocalizedText
+  description: LocalizedText
+  trustTier: PluginTrustTier
+  capabilityTier: PluginCapabilityTier
+  origin: 'builtin' | 'featured' | 'registry' | 'sideload_repo' | 'sideload_archive'
+  requiresRiskConfirmation: boolean
+  riskWarnings: string[]
+  tools: Array<{
+    name: string
+    wireName: string
+    tier: 'none' | 'read' | 'act'
+    taintPolicy: 'strict_confirm' | 'safe_scoped_sink'
+    schemaTokens: number
+    scopes: string[]
+    officialAlias?: string
+  }>
+  toolBudget: {
+    directToolCount: number
+    foldedToolCount: number
+    actToolCount: number
+    readToolCount: number
+    estimatedSchemaTokens: number
+    budgetLimitTools: number
+    budgetLimitSchemaTokens: number
+    tokenBudgetPercent: number
+  }
+  prompts: Array<{
+    id: string
+    slot: string | null
+    priority: number
+    maxTokens: number
+    scopes: string[]
+  }>
+  estimatedPromptTokens: number
+  contextProviders: Array<{
+    id: string
+    mode: string
+    minTaint: string
+    maxTokens: number
+  }>
+  estimatedContextTokens: number
+  botTemplates: Array<{
+    templateId: string
+    name: LocalizedText
+    cardinality: string
+    headless: boolean
+    declaredNativeToolPolicy: string
+    enforcedNativeToolPolicy: string
+    enforcedAllowExternalMcpRelay: boolean
+  }>
+  permissions: {
+    raw: unknown[]
+    outboundDomains: string[]
+    oauthProviders: string[]
+    deviceVerbs: string[]
+    storage: string[]
+    aiInjectionScopes: string[]
+  }
+  sidecar: {
+    runtimeKind: string
+    stateScope: string | null
+    defaultPlacement: string | null
+    memoryLimitMb: number | null
+    requiresLocalExecConfirmation: boolean
+  }
+  privacyStatement: {
+    sensitiveSessionBlocked: boolean
+    summary: LocalizedText
+  }
+  upgradeDiff: {
+    fromVersion: string
+    toVersion: string
+    addedTools: string[]
+    removedTools: string[]
+    addedPermissions: string[]
+    addedOutboundDomains: string[]
+  } | null
+}
+
+export interface ArchivedPluginDataItemView {
+  pluginId: string
+  slug: string
+  version: string
+  displayName: LocalizedText
+  trustTier: PluginTrustTier
+  builtin: boolean
+  updatedAt: number
+  storage: {
+    pluginId: string
+    kvEntries: number
+    collectionDocs: number
+    blobCount: number
+    blobBytes: number
+    sqliteBytes: number
+    totalDiskBytes: number
+  }
+  tableRowCounts: Record<string, number>
+  totalTableRows: number
+}
+
+export interface ArchivedPluginDataResponse {
+  items: ArchivedPluginDataItemView[]
+  totalDiskBytes: number
+  totalTableRows: number
+}
+
+export interface AnywhereProfileDocumentView {
+  schemaVersion: 'anywhere-profile/1'
+  exportedAt: string
+  hostVersion: string
+  plugins: Array<{
+    pluginId: string
+    slug: string
+    version: string
+    enabled: boolean
+    installed: boolean
+    trustTier: PluginTrustTier
+    builtin: boolean
+    sourceType: string
+    sourceId: string | null
+    repo: string | null
+    config: Record<string, unknown>
+  }>
+  registrySources: Array<{
+    sourceId: string
+    name: string
+    baseUrl: string
+    mirrorUrls: string[]
+    publicKeys: Record<string, string>
+    enabled: boolean
+    isDefault: boolean
+  }>
+}
+
+export interface ProfileImportResultView {
+  ok: true
+  dryRun: boolean
+  actions: Array<{
+    kind: 'enable' | 'disable' | 'update_config' | 'upsert_source' | 'skip_not_installed' | 'skip_invalid'
+    targetId: string
+    detail: string
+  }>
+  appliedCount: number
+  skippedCount: number
+  scrubbedKeysCount: number
+}
+
+export function formatStorageBytes(bytes: number): string {
+  const n = Math.max(0, Number.isFinite(bytes) ? bytes : 0)
+  if (n < 1024) return `${Math.round(n)} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+export async function fetchMarketplaceDiscover(
+  opts: { search?: string; category?: string; tier?: string; refresh?: boolean; signal?: AbortSignal } = {},
+  client: ClientLike = hubClient,
+): Promise<MarketplaceDiscoverResponse> {
+  return client.get<MarketplaceDiscoverResponse>('/api/v1/plugins/marketplace/discover', {
+    query: {
+      ...(opts.search ? { search: opts.search } : {}),
+      ...(opts.category && opts.category !== 'all' ? { category: opts.category } : {}),
+      ...(opts.tier && opts.tier !== 'all' ? { tier: opts.tier } : {}),
+      ...(opts.refresh ? { refresh: 'true' } : {}),
+    },
+    ...(opts.refresh ? { timeoutMs: 60_000 } : {}),
+    ...(opts.signal ? { signal: opts.signal } : {}),
+  })
+}
+
+export async function previewMarketplaceInstall(
+  input: {
+    pluginId?: string
+    sourceId?: string
+    version?: string
+    repoSpec?: string
+    manifest?: Record<string, unknown>
+    archiveBase64?: string
+    origin?: InstallImpactPreviewView['origin']
+  },
+  client: ClientLike = hubClient,
+): Promise<{ ok: true; preview: InstallImpactPreviewView; archiveSha256?: string; fileCount?: number; repo?: string }> {
+  return client.post('/api/v1/plugins/marketplace/preview', input, {
+    timeoutMs: input.archiveBase64 || input.repoSpec ? 120_000 : 60_000,
+  })
+}
+
+export async function installMarketplacePlugin(
+  input: { pluginId: string; sourceId?: string; version?: string; confirmRisk?: boolean },
+  client: ClientLike = hubClient,
+): Promise<{ ok: true; plugin: InstalledPluginView; preview: InstallImpactPreviewView }> {
+  const res = await client.post<{ ok: true; plugin: InstalledPluginView; preview: InstallImpactPreviewView }>(
+    '/api/v1/plugins/marketplace/install',
+    input,
+    { timeoutMs: 120_000 },
+  )
+  if (res.plugin?.slug) cachedPluginSlugs.set(res.plugin.pluginId, res.plugin.slug)
+  if (client === hubClient) notifyPluginMutated()
+  return res
+}
+
+export async function sideloadPluginFromRepo(
+  input: { repoSpec: string; confirmUntrusted: boolean },
+  client: ClientLike = hubClient,
+): Promise<{ ok: true; plugin: InstalledPluginView; provenance: PluginProvenanceView; preview: InstallImpactPreviewView }> {
+  const res = await client.post<{ ok: true; plugin: InstalledPluginView; provenance: PluginProvenanceView; preview: InstallImpactPreviewView }>(
+    '/api/v1/plugins/marketplace/sideload/repo',
+    input,
+    { timeoutMs: 120_000 },
+  )
+  if (res.plugin?.slug) cachedPluginSlugs.set(res.plugin.pluginId, res.plugin.slug)
+  if (client === hubClient) notifyPluginMutated()
+  return res
+}
+
+export async function sideloadPluginFromArchive(
+  input: { archiveBase64: string; confirmUntrusted: boolean },
+  client: ClientLike = hubClient,
+): Promise<{ ok: true; plugin: InstalledPluginView; provenance: PluginProvenanceView; preview: InstallImpactPreviewView }> {
+  const res = await client.post<{ ok: true; plugin: InstalledPluginView; provenance: PluginProvenanceView; preview: InstallImpactPreviewView }>(
+    '/api/v1/plugins/marketplace/sideload/archive',
+    input,
+    { timeoutMs: 120_000 },
+  )
+  if (res.plugin?.slug) cachedPluginSlugs.set(res.plugin.pluginId, res.plugin.slug)
+  if (client === hubClient) notifyPluginMutated()
+  return res
+}
+
+export async function fetchRegistrySources(client: ClientLike = hubClient): Promise<{ sources: RegistrySourceView[] }> {
+  return client.get('/api/v1/plugins/marketplace/sources')
+}
+
+export async function upsertRegistrySource(
+  input: {
+    sourceId: string
+    name: string
+    baseUrl: string
+    publicKeys: Record<string, string>
+    mirrorUrls?: string[]
+    enabled?: boolean
+  },
+  client: ClientLike = hubClient,
+): Promise<{ ok: true; source: RegistrySourceView }> {
+  return client.post('/api/v1/plugins/marketplace/sources', input)
+}
+
+export async function deleteRegistrySource(
+  sourceId: string,
+  client: ClientLike = hubClient,
+): Promise<{ ok: true; sourceId: string }> {
+  if (!client.delete) throw new Error('HTTP DELETE not supported by client')
+  return client.delete(`/api/v1/plugins/marketplace/sources/${encodeURIComponent(sourceId)}`)
+}
+
+export async function syncRegistrySource(
+  sourceId: string,
+  client: ClientLike = hubClient,
+): Promise<{ ok: true; source: RegistrySourceView; expired: boolean; clockSkewWarning: boolean }> {
+  return client.post(`/api/v1/plugins/marketplace/sources/${encodeURIComponent(sourceId)}/sync`, {}, { timeoutMs: 60_000 })
+}
+
+export async function checkPluginRevocations(
+  opts: { sourceId?: string; force?: boolean } = {},
+  client: ClientLike = hubClient,
+): Promise<{
+  ok: true
+  checkedSources?: number
+  notModifiedCount?: number
+  matchedRevocations?: PluginRevocationAlertView[]
+  autoDisabledPlugins?: string[]
+}> {
+  const res = await client.post<{
+    ok: true
+    checkedSources?: number
+    notModifiedCount?: number
+    matchedRevocations?: PluginRevocationAlertView[]
+    autoDisabledPlugins?: string[]
+  }>('/api/v1/plugins/marketplace/revocations/check', opts, { timeoutMs: 60_000 })
+  if (client === hubClient) notifyPluginMutated()
+  return res
+}
+
+export async function fetchArchivedPluginData(
+  clientOrOpts?: ClientLike | { signal?: AbortSignal },
+  maybeClient?: ClientLike,
+): Promise<ArchivedPluginDataResponse> {
+  let client: ClientLike = hubClient
+  let signal: AbortSignal | undefined
+  if (clientOrOpts && 'get' in clientOrOpts) {
+    client = clientOrOpts
+  } else if (clientOrOpts) {
+    signal = clientOrOpts.signal
+    if (maybeClient) client = maybeClient
+  }
+  return client.get('/api/v1/plugins/archived-data', signal ? { signal } : undefined)
+}
+
+export async function reloadDevPlugins(
+  opts: { dirs?: string } = {},
+  client: ClientLike = hubClient,
+): Promise<{
+  ok: true
+  scannedDirs: string[]
+  loaded: Array<{ dir: string; pluginId: string; version: string; status: string }>
+  errors: Array<{ dir: string; error?: string }>
+}> {
+  const res = await client.post<{
+    ok: true
+    scannedDirs: string[]
+    loaded: Array<{ dir: string; pluginId: string; version: string; status: string }>
+    errors: Array<{ dir: string; error?: string }>
+  }>('/api/v1/plugins/dev/reload', opts)
+  if (client === hubClient) notifyPluginMutated()
+  return res
+}
+
+export async function exportAnywhereProfile(
+  client: ClientLike = hubClient,
+): Promise<{ ok: true; profile: AnywhereProfileDocumentView; scrubbedKeysCount: number }> {
+  return client.get('/api/v1/plugins/profile/export')
+}
+
+export async function importAnywhereProfile(
+  input: { profile: Record<string, unknown>; dryRun?: boolean },
+  client: ClientLike = hubClient,
+): Promise<ProfileImportResultView> {
+  const res = await client.post<ProfileImportResultView>('/api/v1/plugins/profile/import', input)
+  if (!input.dryRun && client === hubClient) notifyPluginMutated()
+  return res
 }

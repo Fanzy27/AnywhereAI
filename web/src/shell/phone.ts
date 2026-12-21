@@ -3,7 +3,7 @@ import { useSyncExternalStore } from 'react'
 import type { PageId } from '../lib/router'
 import type { MobileLayoutStyle } from '../kernel/prefs'
 
-const SETTINGS_SECTIONS = new Set(['server', 'notifications', 'widgets', 'voice', 'autonomy', 'daily', 'devices', 'agents', 'mcp', 'console', 'tokens', 'sources', 'home', 'appearance', 'data', 'about'])
+const SETTINGS_SECTIONS = new Set(['server', 'notifications', 'widgets', 'voice', 'autonomy', 'daily', 'devices', 'agents', 'mcp', 'plugins', 'console', 'tokens', 'sources', 'home', 'appearance', 'data', 'about'])
 
 /* Reactive signal for Scheme A (direct layout): true only when the user explicitly drills down into
  * a non-keeper detail/CLI terminal from direct chat, so the shell can switch to full-screen pushed chrome. */

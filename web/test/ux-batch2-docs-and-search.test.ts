@@ -251,8 +251,8 @@ test('DOC-07 CommandPalette model: scopes, all 16 settings subpages, Bots (rebou
     return s
   }
 
-  // All 16 settings subpages registered
-  assert.equal(cmd.SETTINGS_SUBPAGE_DEFS.length, 16)
+  // All 17 settings subpages registered (including Phase 5 Plugin Marketplace)
+  assert.equal(cmd.SETTINGS_SUBPAGE_DEFS.length, 17)
   const settingsOnly = cmd.buildCommandItems({
     query: '',
     scope: 'settings',
@@ -268,8 +268,8 @@ test('DOC-07 CommandPalette model: scopes, all 16 settings subpages, Bots (rebou
     sources: [],
     resolvedTheme: 'light',
   })
-  assert.equal(settingsOnly.items.length, 16)
-  for (const id of ['devices', 'agents', 'server', 'notifications', 'appearance', 'mcp', 'console', 'tokens', 'autonomy', 'daily', 'sources', 'home', 'widgets', 'voice', 'data', 'about']) {
+  assert.equal(settingsOnly.items.length, 17)
+  for (const id of ['devices', 'agents', 'server', 'notifications', 'appearance', 'mcp', 'plugins', 'console', 'tokens', 'autonomy', 'daily', 'sources', 'home', 'widgets', 'voice', 'data', 'about']) {
     assert.ok(settingsOnly.items.some((i: { id: string }) => i.id === `nav:settings:${id}`), `missing settings subpage ${id}`)
   }
 

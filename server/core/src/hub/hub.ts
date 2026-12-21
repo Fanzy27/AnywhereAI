@@ -23,6 +23,7 @@ import {
   PluginManager,
   PluginMcpGateway,
   PluginMigrationService,
+  PluginRegistryService,
   PluginStorageService,
   SidecarHostManager,
   ToolEpochService,
@@ -223,6 +224,14 @@ export interface HubDeps {
   store: SessionStore
   fanout: Fanout
   serverVersion: string
+  /** Optional host app SemVer version for plugin `engines.anywhereai` evaluation (default `0.2.0`). */
+  hostVersion?: string | undefined
+  /** Optional Phase 5 plugin marketplace registry overrides / test seams. */
+  pluginRegistryUrl?: string | undefined
+  pluginRegistryPinnedKeys?: Readonly<Record<string, string>> | undefined
+  pluginRegistryFetch?: typeof fetch | undefined
+  allowLoopbackPluginRegistry?: boolean | undefined
+  pluginRevokedPollMs?: number | undefined
   /** Optional periodic external catch-up interval (ms); 0 disables. Defaults to env `AA_EXTERNAL_SYNC_CATCHUP_INTERVAL_MS` or 30 min. */
   externalCatchupIntervalMs?: number | undefined
   /** Maximum session `last_at` age (ms) included in periodic external catch-up (default 7 days). */
@@ -624,6 +633,8 @@ export class Hub {
   readonly pluginStorage: PluginStorageService
   readonly sidecars: SidecarHostManager
   readonly pluginMigration: PluginMigrationService
+  readonly pluginRegistry: PluginRegistryService
+  private readonly deviceReconnectRevocationSyncs = new Map<string, Promise<void>>()
   readonly toolEpochs: ToolEpochService
   readonly pluginGateway: PluginMcpGateway
   /** Microkernel Worktree Allocation Saga & Hardened Device Verb service (`workspace_allocations`). */
@@ -669,6 +680,84 @@ export class Hub {
       outbox: this.outbox,
       now: () => this.nowMs(),
     })
+    this.pluginRegistry = new PluginRegistryService({
+      db: d.db,
+      plugins: this.plugins,
+      storage: this.pluginStorage,
+      sidecars: this.sidecars,
+      dataDir: d.cfg.AA_DATA_DIR,
+      hostVersion: d.hostVersion ?? '0.2.0',
+      defaultRegistryUrl: d.pluginRegistryUrl ?? d.cfg.AA_PLUGIN_REGISTRY_URL,
+      pinnedKeys: d.pluginRegistryPinnedKeys,
+      log: d.log,
+      now: () => this.nowMs(),
+      fetchFn: d.pluginRegistryFetch,
+      allowLoopbackForTest: d.allowLoopbackPluginRegistry,
+      pollIntervalMs: d.pluginRevokedPollMs ?? d.cfg.AA_PLUGIN_REVOKED_POLL_MS,
+      onSecurityAudit: async (action, targetId, details) => {
+        await d.auth.audit({ kind: 'admin' }, action, 'plugin', targetId, details).catch(() => undefined)
+      },
+      onRevokePluginTokens: async (pluginId, reason) => {
+        // 1. Revoke active session gateway tokens for sessions carrying this revoked plugin in their active tool epoch
+        //    (uses native JSONB `@>` containment — never `::text LIKE` which fails on Postgres JSONB colon spacing!)
+        const matchNeedle = JSON.stringify([{ pluginId }])
+        const rows = (await d.db.query<{ session_id: string }>(
+          `SELECT DISTINCT session_id
+             FROM session_tool_epochs
+            WHERE active = TRUE
+              AND (
+                direct_plugin_tools_json @> $1::jsonb
+                OR folded_readonly_tools_json @> $1::jsonb
+              )`,
+          [matchNeedle],
+        ).catch(() => ({ rows: [] }))).rows
+        let count = 0
+        for (const r of rows) {
+          count += await this.toolEpochs.revokeSessionGatewayTokens(r.session_id, reason).catch(() => 0)
+        }
+        // 2. Also revoke active Bot device tokens provisioned from this revoked plugin's botTemplates (`<pluginId>:%`)
+        const escapedPrefix = `${pluginId.replace(/[\\%_]/g, '\\$&')}:%`
+        const botRows = (await d.db.query<{ id: string }>(
+          `SELECT id FROM bots WHERE template_id LIKE $1 ESCAPE '\\' AND status <> 'deleted'`,
+          [escapedPrefix],
+        ).catch(() => ({ rows: [] }))).rows
+        if (botRows.length > 0) {
+          const botIds = botRows.map((b) => b.id)
+          const revRes = await d.db.query(
+            `UPDATE device_tokens
+                SET revoked_at = $2
+              WHERE agent_id = ANY($1::text[])
+                AND revoked_at IS NULL`,
+            [botIds, this.nowMs()],
+          ).catch(() => ({ rowCount: 0 }))
+          count += revRes.rowCount ?? 0
+        }
+        return count
+      },
+    })
+    // Wire central revocation kill-switch guard into PluginManager (covers installPlugin, enable, dev/reload, POST /plugins)
+    this.plugins.revocationGuard = async (pluginId, version, opts) => {
+      if (opts?.builtin) return
+      await this.pluginRegistry.assertNotRevoked(pluginId, version, { assetSha256: opts?.assetSha256 })
+    }
+    // OPUS-M-P2-1: Ensure reconnecting devices complete revocation sync before their sidecars process requests
+    this.sidecars.beforeReadyCheck = async (_pluginId, targetDeviceId) => {
+      if (!targetDeviceId) return
+      const pending = this.deviceReconnectRevocationSyncs.get(targetDeviceId)
+      if (!pending) return
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          pending.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 5_000)
+            timer.unref?.()
+          }),
+        ])
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+      }
+    }
     this.workspaces = new WorkspaceAllocationService({
       db: d.db,
       plugins: this.plugins,
@@ -9264,6 +9353,16 @@ export class Hub {
     }
   }
 
+  /** Track a device's reconnect revocation check so sidecar RPCs wait for kill-switch sync (OPUS-M-P2-1). */
+  registerDeviceReconnectRevocationSync(deviceId: string, task: Promise<unknown>): void {
+    const wrapped = task.then(() => undefined, () => undefined).finally(() => {
+      if (this.deviceReconnectRevocationSyncs.get(deviceId) === wrapped) {
+        this.deviceReconnectRevocationSyncs.delete(deviceId)
+      }
+    })
+    this.deviceReconnectRevocationSyncs.set(deviceId, wrapped)
+  }
+
   async stop(): Promise<void> {
     await this.shutdown()
   }
@@ -9271,6 +9370,8 @@ export class Hub {
   async shutdown(): Promise<void> {
     this.shuttingDown = true
     this.stopPeriodicExternalCatchup()
+    this.pluginRegistry.stop()
+    this.deviceReconnectRevocationSyncs.clear()
     for (const grace of this.offlineGrace.values()) {
       clearTimeout(grace.timer)
       for (const resolve of grace.waiters) { try { resolve(false) } catch { /* ignore */ } }

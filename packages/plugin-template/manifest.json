@@ -1,0 +1,311 @@
+{
+  "id": "community.starter-bookmarks",
+  "slug": "starter",
+  "version": "1.0.0",
+  "pluginApiVersion": "1.0",
+  "displayName": {
+    "zh": "快速书签示例插件",
+    "en": "Quick Bookmarks Starter"
+  },
+  "description": {
+    "zh": "演示 @anywhereai/plugin-sdk v1.0.0 工具注入、SDUI 16 原语面板与对称迁移。",
+    "en": "Reference plugin showcasing @anywhereai/plugin-sdk v1.0.0 tools, SDUI/v1 panel, and symmetric migration."
+  },
+  "author": {
+    "name": "AnywhereAI Community",
+    "url": "https://github.com/Fanzy27/anywhereai-plugins"
+  },
+  "license": "Apache-2.0",
+  "icon": "bookmark",
+  "distribution": {
+    "builtin": false,
+    "recommended": false,
+    "category": "productivity"
+  },
+  "engines": {
+    "anywhereai": ">=0.2.0",
+    "protocolFeatures": [
+      "plugins.v1"
+    ]
+  },
+  "runtime": {
+    "core": {
+      "kind": "out-of-proc-sidecar",
+      "stateScope": "hub_singleton",
+      "defaultPlacement": "server-unit",
+      "transport": "stdio",
+      "command": "node",
+      "args": [
+        "./dist/index.js"
+      ],
+      "idleSuspendSec": 600,
+      "memoryLimitMb": 128
+    },
+    "web": {
+      "tier": "sdui",
+      "sduiFile": "./manifest.json"
+    }
+  },
+  "permissions": [
+    "storage:kv",
+    "routes:http",
+    "ai:inject:bots",
+    "ai:inject:user-sessions"
+  ],
+  "capabilities": {
+    "provides": [
+      {
+        "id": "starter.bookmarks",
+        "version": "1.0.0",
+        "methods": [
+          "listBookmarks"
+        ]
+      }
+    ]
+  },
+  "migration": {
+    "schemaVersion": 1,
+    "export": "migration.export",
+    "import": "migration.import",
+    "fullResyncMethod": "migration.fullResync"
+  },
+  "contributes": {
+    "ui": {
+      "inspectorTabs": [
+        {
+          "id": "bookmarks",
+          "title": {
+            "zh": "书签",
+            "en": "Bookmarks"
+          },
+          "icon": "bookmark",
+          "order": 45,
+          "when": {
+            "surfaces": [
+              "chat"
+            ]
+          },
+          "keepMounted": false,
+          "sdui": {
+            "schemaVersion": "sdui/1",
+            "dataEndpoint": "bookmarks",
+            "root": {
+              "type": "Stack",
+              "direction": "col",
+              "gap": "md",
+              "children": [
+                {
+                  "type": "Grid",
+                  "cols": 2,
+                  "children": [
+                    {
+                      "type": "StatMetric",
+                      "label": {
+                        "zh": "书签总数",
+                        "en": "Bookmarks"
+                      },
+                      "value": "$.count",
+                      "tone": "ok"
+                    },
+                    {
+                      "type": "StatMetric",
+                      "label": {
+                        "zh": "标签数",
+                        "en": "Tags"
+                      },
+                      "value": "$.tagCount",
+                      "tone": "neutral"
+                    }
+                  ]
+                },
+                {
+                  "type": "DataList",
+                  "itemsPath": "$.items",
+                  "itemTemplate": {
+                    "type": "Stack",
+                    "direction": "row",
+                    "gap": "sm",
+                    "children": [
+                      {
+                        "type": "Stack",
+                        "direction": "col",
+                        "gap": "xs",
+                        "children": [
+                          {
+                            "type": "Text",
+                            "value": "$.title",
+                            "variant": "title",
+                            "maxLines": 1
+                          },
+                          {
+                            "type": "Text",
+                            "value": "$.note",
+                            "variant": "muted",
+                            "maxLines": 2
+                          }
+                        ]
+                      },
+                      {
+                        "type": "Badge",
+                        "label": "$.tag",
+                        "tone": "info"
+                      }
+                    ]
+                  },
+                  "searchable": true,
+                  "emptyText": {
+                    "zh": "暂无书签，点击下方表单添加",
+                    "en": "No bookmarks yet; add one below"
+                  }
+                },
+                {
+                  "type": "Form",
+                  "fields": {
+                    "title": {
+                      "type": "string",
+                      "title": {
+                        "zh": "标题",
+                        "en": "Title"
+                      },
+                      "uiWidget": "text"
+                    },
+                    "note": {
+                      "type": "string",
+                      "title": {
+                        "zh": "备注",
+                        "en": "Note"
+                      },
+                      "uiWidget": "textarea"
+                    },
+                    "tag": {
+                      "type": "string",
+                      "title": {
+                        "zh": "标签",
+                        "en": "Tag"
+                      },
+                      "default": "general",
+                      "uiWidget": "text"
+                    }
+                  },
+                  "submitLabel": {
+                    "zh": "保存书签",
+                    "en": "Save Bookmark"
+                  },
+                  "submitAction": {
+                    "kind": "api",
+                    "method": "POST",
+                    "path": "bookmarks",
+                    "bodyTemplate": {
+                      "title": "$.title",
+                      "note": "$.note",
+                      "tag": "$.tag"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "starterPrompts": [
+        {
+          "id": "review-bookmarks",
+          "title": {
+            "zh": "整理我的书签",
+            "en": "Review my bookmarks"
+          },
+          "subtitle": {
+            "zh": "按标签归纳并提炼行动建议",
+            "en": "Group saved bookmarks by tag and suggest next steps"
+          },
+          "promptText": {
+            "zh": "请调用 list_bookmarks 列出我的书签，按标签分类总结。",
+            "en": "Call list_bookmarks to list my saved bookmarks and summarize them by tag."
+          },
+          "order": 60
+        }
+      ]
+    },
+    "tools": [
+      {
+        "name": "list_bookmarks",
+        "description": "List saved bookmarks, optionally filtered by tag.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "tag": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "tier": "read",
+        "recommendedTargets": {
+          "scopes": [
+            "workspace_sessions",
+            "plugin_bots"
+          ]
+        }
+      },
+      {
+        "name": "add_bookmark",
+        "description": "Save a new structured bookmark into isolated plugin storage.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "title": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "note": {
+              "type": "string",
+              "maxLength": 1000
+            },
+            "tag": {
+              "type": "string",
+              "maxLength": 40
+            }
+          },
+          "required": [
+            "title"
+          ],
+          "additionalProperties": false
+        },
+        "tier": "act",
+        "taintPolicy": "strict_confirm",
+        "idempotent": true,
+        "recommendedTargets": {
+          "scopes": [
+            "workspace_sessions",
+            "plugin_bots"
+          ]
+        }
+      }
+    ],
+    "prompts": [
+      {
+        "id": "bookmarks-hint",
+        "channel": "static_system",
+        "priority": 120,
+        "semanticTags": [
+          "bookmarks"
+        ],
+        "tokenBudget": {
+          "maxTokens": 120,
+          "overflow": "truncate"
+        },
+        "recommendedTargets": {
+          "scopes": [
+            "workspace_sessions",
+            "plugin_bots"
+          ]
+        },
+        "template": {
+          "zh": "书签插件已启用：需要查阅或保存参考条目时，可调用 {{tool:list_bookmarks}} 与 {{tool:add_bookmark}}。",
+          "en": "Bookmarks plugin active: use {{tool:list_bookmarks}} and {{tool:add_bookmark}} to inspect or record references."
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,87 @@
+{
+  "schemaVersion": "1.0",
+  "serial": 1,
+  "generatedAt": "2026-12-21T00:00:00Z",
+  "expiresAt": "2026-12-23T00:00:00Z",
+  "keyId": "aa-reg-2026-v1",
+  "plugins": [
+    {
+      "capabilityTier": "high_risk_human_gate",
+      "categories": [
+        "research",
+        "knowledge"
+      ],
+      "channels": {
+        "prerelease": "1.0.0",
+        "stable": "1.0.0"
+      },
+      "detailSha256": "1a9fdd62bc9373042069b22d25dd2921bf24011d4ba04dc3b4fe6191cb8806b0",
+      "detailSize": 1955,
+      "engines": {
+        "anywhereai": ">=0.2.0"
+      },
+      "id": "community.literature",
+      "latestVersion": "1.0.0",
+      "localization": {
+        "en": {
+          "name": "Literature Reader & Citations",
+          "summary": "Hub-singleton paper library, HTTP 206 streaming PDF 1:1 companion viewer, paper:// deep links, and Selection↔Reveal highlights."
+        },
+        "zh": {
+          "name": "文献伴读与引文库",
+          "summary": "单点论文库、HTTP 206 流式 PDF 1:1 伴读分屏、paper:// 深链跳转与 Selection↔Reveal 双向批注。"
+        }
+      },
+      "metaPath": "plugins/community.literature.json",
+      "reviewed": true,
+      "slug": "lit",
+      "tags": [
+        "pdf",
+        "papers",
+        "citations",
+        "research",
+        "companion"
+      ],
+      "trustTier": "verified"
+    },
+    {
+      "capabilityTier": "high_risk_human_gate",
+      "categories": [
+        "devtools",
+        "agent"
+      ],
+      "channels": {
+        "prerelease": "1.0.0",
+        "stable": "1.0.0"
+      },
+      "detailSha256": "b2c6cf185825de56348800ef153c5fd48fb8f27b76e696c7951b0bc893b13eaf",
+      "detailSize": 1965,
+      "engines": {
+        "anywhereai": ">=0.2.0"
+      },
+      "id": "community.orca-git",
+      "latestVersion": "1.0.0",
+      "localization": {
+        "en": {
+          "name": "Orca Git & Worktree DevOps",
+          "summary": "Isolated per-session Git worktrees, sandboxed Webview Diff inspector, hardened Git verbs, and per-project PR Reviewer Bot."
+        },
+        "zh": {
+          "name": "Orca Git & Worktree 工作流",
+          "summary": "每会话隔离 Git Worktree、沙箱 Webview Diff 检查器、六层加固 Git 动词与每项目 PR 审查 Bot。"
+        }
+      },
+      "metaPath": "plugins/community.orca-git.json",
+      "reviewed": true,
+      "slug": "orcagit",
+      "tags": [
+        "git",
+        "worktree",
+        "pr-review",
+        "github",
+        "gitlab"
+      ],
+      "trustTier": "verified"
+    }
+  ]
+}

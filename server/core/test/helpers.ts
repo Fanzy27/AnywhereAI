@@ -26,7 +26,7 @@ export interface Env {
   close(): Promise<void>
 }
 
-export async function makeEnv(over: Record<string, string> = {}, boot: { docNow?: () => number; tokenizer?: false; summarizer?: import('../src/digest/summarize.ts').Summarizer; chiefNow?: () => number; embedder?: import('../src/docs/embeddings.ts').EmbeddingClient; llmFetch?: typeof fetch; watcherFetch?: import('../src/chief/watchers.ts').SafeFetchImpl; allowLoopbackWatchers?: boolean; externalWebhookFetch?: typeof fetch; allowLoopbackExternalWebhooks?: boolean; externalSweepIntervalMs?: number } = {}): Promise<Env> {
+export async function makeEnv(over: Record<string, string> = {}, boot: { docNow?: () => number; tokenizer?: false; summarizer?: import('../src/digest/summarize.ts').Summarizer; chiefNow?: () => number; embedder?: import('../src/docs/embeddings.ts').EmbeddingClient; llmFetch?: typeof fetch; watcherFetch?: import('../src/chief/watchers.ts').SafeFetchImpl; allowLoopbackWatchers?: boolean; externalWebhookFetch?: typeof fetch; allowLoopbackExternalWebhooks?: boolean; externalSweepIntervalMs?: number; hostVersion?: string; pluginRegistryUrl?: string; pluginRegistryPinnedKeys?: Readonly<Record<string, string>>; pluginRegistryFetch?: typeof fetch; allowLoopbackPluginRegistry?: boolean; pluginRevokedPollMs?: number; startRevocationPoller?: boolean } = {}): Promise<Env> {
   let url = process.env['AA_TEST_PG_URL']
   if (!url) { sharedPg ??= await startEmbedded(); url = sharedPg.url }
   const dbUrl = await createDatabase(url, 't' + randomBytes(5).toString('hex'))
@@ -36,7 +36,7 @@ export async function makeEnv(over: Record<string, string> = {}, boot: { docNow?
   if (over['NO_ADMIN'] !== undefined) { delete envVars['AA_ADMIN_TOKEN']; delete envVars['NO_ADMIN'] }
   const cfg = loadConfig(envVars)
   const db = new Db(dbUrl, log)
-  const core = await bootCore(cfg, log, db, boot)
+  const core = await bootCore(cfg, log, db, { startRevocationPoller: false, ...boot })
   const { auth, store, hub, app, maint } = core
   const fanout = hub.fanout
   const port = (app.server.address() as { port: number }).port

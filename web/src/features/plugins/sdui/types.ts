@@ -192,16 +192,24 @@ export function resolveSduiTemplateObject(
     }
   }
   if (!template) return out
+  // Merge form/extra values on top of view data so Form bodyTemplate (`$.title`) reads submitted inputs first
+  const lookupScope: unknown =
+    extra && Object.keys(extra).length > 0
+      ? {
+          ...(data && typeof data === 'object' && !Array.isArray(data) ? (data as Record<string, unknown>) : {}),
+          ...out,
+        }
+      : data
   for (const [k, v] of Object.entries(template)) {
     if (FORBIDDEN_PATH_KEYS.has(k)) continue
     if (typeof v === 'string') {
       if (/^\$(?:\.[A-Za-z0-9_-]+|\[\d+\])+$/.test(v.trim())) {
-        out[k] = resolveJsonPath(data, v.trim())
+        out[k] = resolveJsonPath(lookupScope, v.trim())
       } else {
-        out[k] = interpolateSduiString(v, data)
+        out[k] = interpolateSduiString(v, lookupScope)
       }
     } else if (v && typeof v === 'object' && !Array.isArray(v)) {
-      out[k] = resolveSduiTemplateObject(v as Record<string, unknown>, data)
+      out[k] = resolveSduiTemplateObject(v as Record<string, unknown>, lookupScope)
     } else {
       out[k] = v
     }

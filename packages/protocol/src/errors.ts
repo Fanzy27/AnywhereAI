@@ -100,6 +100,11 @@ export const ERROR_REGISTRY = {
   E_GIT_TOO_OLD: spec(422, false, 'own', 'Device git binary is unavailable or older than the minimum required version (>= 2.45.1).'),
   E_WORKTREE_BUSY: spec(409, false, 'own', 'Git worktree or branch is currently locked, dirty, or bound to an active session.'),
   E_AGENT_TODO_DONE: spec(403, false, 'own', 'Agents may not mark todos done directly without human confirmation or a verified humanDecisionId.'),
+  E_REGISTRY_ROLLBACK: spec(409, false, 'own', 'Plugin registry index or revocation list serial regressed (possible rollback attack).'),
+  E_REGISTRY_SIGNATURE: spec(403, false, 'own', 'Plugin registry signature or Merkle SHA-256 verification failed.'),
+  E_REGISTRY_EXPIRED: spec(409, false, 'own', 'Plugin registry index has expired beyond clock skew tolerance.'),
+  E_OWNERSHIP_CHANGED: spec(403, false, 'own', 'Plugin GitHub repository ID, owner ID, or maintainer identity changed unexpectedly.'),
+  E_PLUGIN_REVOKED: spec(403, false, 'own', 'Plugin version is revoked by the security kill-switch and cannot be installed or enabled.'),
 } as const satisfies Record<string, ErrorSpec>
 
 export type ErrorCode = keyof typeof ERROR_REGISTRY

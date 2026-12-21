@@ -429,6 +429,7 @@ export const SETTINGS_SUBPAGE_DEFS: readonly SettingsSubpageDef[] = [
   { id: 'appearance', titleKey: 'settings.sec.appearance', subKey: 'settings.sec.appearance.sub', aliases: ['appearance', 'theme', 'language', 'dark', 'light', 'locale', 'font', '外观', '语言', '主题', '浅色', '深色', '中文', '英文'] },
   { id: 'mcp', titleKey: 'mcp.cmd.openMcp', subKey: 'mcp.cmd.openMcpSub', aliases: ['mcp', 'apps', 'integrations', 'connectors', 'plugins', 'tools', '应用', '插件', '连接', '工具', 'mcp服务'] },
   { id: 'console', titleKey: 'settings.sec.console', subKey: 'settings.sec.console.sub', aliases: ['console', 'agent console', 'runtime', 'monitor', '控制台', '运行态', '监控'] },
+  { id: 'plugins', titleKey: 'settings.sec.plugins', subKey: 'settings.sec.plugins.sub', aliases: ['plugins', 'plugin', 'marketplace', 'extensions', 'registry', 'sideload', '插件', '插件市场', '扩展', '管理插件'] },
   { id: 'tokens', titleKey: 'settings.tokens.cmd.open', subKey: 'settings.tokens.cmd.openSub', aliases: ['token', 'tokens', 'usage', 'cost', 'analytics', 'quota', 'billing', '消耗', '用量', '统计', '每日', '费用', 'token消耗'] },
   { id: 'autonomy', titleKey: 'settings.sec.autonomy', subKey: 'settings.sec.autonomy.sub', aliases: ['autonomy', 'permissions', 'approval', 'policy', 'tier', '自主权', '权限', '审批', '策略', '放行'] },
   { id: 'daily', titleKey: 'settings.sec.daily', subKey: 'settings.sec.daily.sub', aliases: ['daily', 'digest', 'report', 'briefing', 'summary', '日报', '每日日报', '简报', '汇总'] },

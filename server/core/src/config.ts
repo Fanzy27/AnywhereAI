@@ -147,6 +147,10 @@ export const ConfigSchema = z.object({
   AA_ANALYTICS_FILE_EXPORT: bool.default(true),
   /** Optional colon/comma-separated local developer plugin directories loaded at startup (`0.2.0` Phase 2A). */
   AA_PLUGIN_DEV_DIRS: z.string().max(4_000).optional(),
+  /** Optional custom static plugin registry base URL (defaults to https://registry.anywhereai.dev/v1/). */
+  AA_PLUGIN_REGISTRY_URL: z.string().url().max(512).optional(),
+  /** Periodic interval (ms) for ETag polling `revoked.json` kill-switch (default 15 minutes). */
+  AA_PLUGIN_REVOKED_POLL_MS: int(900_000, 5_000, 86_400_000),
 })
 export type Config = Omit<z.infer<typeof ConfigSchema>, 'AA_DB_URL' | 'AA_ADMIN_TOKEN'> & { AA_DB_URL: string | undefined; AA_ADMIN_TOKEN: string | undefined }
 

@@ -255,13 +255,25 @@ export function isSecureMcpEndpoint(url: URL): boolean {
   return false
 }
 
-export function assertSecureMcpEndpoint(url: URL, opts?: { allowInsecureHttp?: boolean | undefined }): void {
+export function assertSecureMcpEndpoint(
+  url: URL,
+  opts?: { allowInsecureHttp?: boolean | undefined; blockLoopback?: boolean | undefined },
+): void {
   if (url.username || url.password) {
     throw new McpSsrfError('embedded_credentials', url.origin, 'embedded credentials are not allowed in URL')
   }
   if (opts?.allowInsecureHttp === true) {
     if (url.protocol !== 'https:' && url.protocol !== 'http:') {
       throw new McpSsrfError('insecure', url.origin, 'URL must use https:// or http://')
+    }
+    return
+  }
+  if (opts?.blockLoopback === true) {
+    if (url.protocol !== 'https:') {
+      throw new McpSsrfError('insecure', url.origin, 'URL must use https://')
+    }
+    if (isLoopbackHost(url.hostname)) {
+      throw new McpSsrfError('private_endpoint', url.origin, 'loopback host is blocked')
     }
     return
   }
@@ -280,6 +292,8 @@ export async function defaultAddressLookup(hostname: string): Promise<readonly s
 async function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined, origin: string): Promise<T> {
   if (!signal) return promise
   if (signal.aborted) {
+    // Always consume late settlement so an already-started async op (e.g. dns.lookup) never triggers unhandledRejection.
+    void promise.catch(() => undefined)
     throw new McpSsrfError('timeout', origin, 'request aborted or timed out')
   }
   return new Promise<T>((resolve, reject) => {
@@ -305,6 +319,9 @@ async function resolveHostAddresses(
   lookup: AddressLookup,
   signal: AbortSignal | undefined,
 ): Promise<readonly string[]> {
+  if (signal?.aborted) {
+    throw new McpSsrfError('timeout', url.origin, 'request aborted or timed out')
+  }
   const bare = stripBracketsAndZone(url.hostname)
   if (isIP(bare) !== 0) return [bare]
   let addrs: readonly string[]
@@ -343,6 +360,10 @@ export interface SsrfFetchOptions {
   allowPrivateIp?: boolean | undefined
   /** Explicit opt-in allowing non-loopback `http://` URLs (default: false; private/metadata IP and credential guards still apply). */
   allowInsecureHttp?: boolean | undefined
+  /** Strictly forbid loopback hosts (`127.0.0.0/8`, `localhost`, `::1`) and require `https://` + public IPs on every hop. */
+  blockLoopback?: boolean | undefined
+  /** Optional per-hop URL validator executed before every request and every redirect hop (throw `McpSsrfError` to refuse). */
+  validateUrl?: ((url: URL) => void) | undefined
 }
 
 const SENSITIVE_HEADER_RE = /(?:^|[-_])(auth|token|secret|key|credential|session|cookie)(?:$|[-_])/i
@@ -366,11 +387,14 @@ async function assertUrlAllowed(
     resourceIsLoopbackTarget: boolean | null
     allowPrivateIp: boolean
     allowInsecureHttp: boolean
+    blockLoopback: boolean
+    validateUrl?: ((url: URL) => void) | undefined
     lookup: AddressLookup
     signal: AbortSignal | undefined
   },
 ): Promise<readonly string[]> {
-  assertSecureMcpEndpoint(url, { allowInsecureHttp: opts.allowInsecureHttp })
+  assertSecureMcpEndpoint(url, { allowInsecureHttp: opts.allowInsecureHttp, blockLoopback: opts.blockLoopback })
+  opts.validateUrl?.(url)
   const addrs = await resolveHostAddresses(url, opts.lookup, opts.signal)
   for (const addr of addrs) {
     if (isMetadataIp(addr)) {
@@ -378,6 +402,18 @@ async function assertUrlAllowed(
     }
   }
   if (opts.allowPrivateIp) return addrs
+
+  if (opts.blockLoopback) {
+    if (isLoopbackHost(url.hostname)) {
+      throw new McpSsrfError('private_endpoint', url.origin, 'loopback host is blocked')
+    }
+    for (const addr of addrs) {
+      if (!isPublicIp(addr)) {
+        throw new McpSsrfError('private_endpoint', url.origin, 'non-public IP address blocked')
+      }
+    }
+    return addrs
+  }
 
   if (opts.resourceIsLoopbackTarget === true) {
     // Direct loopback MCP target: allow explicit loopback endpoints resolving to loopback IPs, or public IPs.
@@ -700,6 +736,8 @@ async function executeGuardedFetch(
   const timeoutMs = opts.timeoutMs ?? DEFAULT_SSRF_TIMEOUT_MS
   const allowPrivateIp = opts.allowPrivateIp ?? false
   const allowInsecureHttp = opts.allowInsecureHttp ?? false
+  const blockLoopback = opts.blockLoopback ?? false
+  const validateUrl = opts.validateUrl
 
   let baseInit: RequestInit
   let requestSignal: AbortSignal | undefined
@@ -747,17 +785,18 @@ async function executeGuardedFetch(
 
   try {
     // Evaluate resourceUrl policy lazily so public resources forbid all non-public hops.
-    let resourceIsLoopbackTarget: boolean | null = null
+    let resourceIsLoopbackTarget: boolean | null = blockLoopback ? false : null
     if (opts.resourceUrl !== undefined) {
       const resourceUrl = new URL(opts.resourceUrl)
-      assertSecureMcpEndpoint(resourceUrl, { allowInsecureHttp })
+      assertSecureMcpEndpoint(resourceUrl, { allowInsecureHttp, blockLoopback })
+      validateUrl?.(resourceUrl)
       const resourceAddrs = await resolveHostAddresses(resourceUrl, lookup, combinedSignal)
       for (const addr of resourceAddrs) {
         if (isMetadataIp(addr)) {
           throw new McpSsrfError('private_endpoint', resourceUrl.origin, 'cloud metadata IP is blocked')
         }
       }
-      if (isLoopbackHost(resourceUrl.hostname)) {
+      if (!blockLoopback && isLoopbackHost(resourceUrl.hostname)) {
         for (const addr of resourceAddrs) {
           if (!isLoopbackIp(addr)) {
             throw new McpSsrfError('private_endpoint', resourceUrl.origin, 'loopback host resolved to non-loopback IP')
@@ -775,13 +814,15 @@ async function executeGuardedFetch(
     for (let hop = 0; ; hop++) {
       // Anchor target policy on hop 0 when resourceUrl is omitted so public URLs can never redirect to loopback.
       if (hop === 0 && resourceIsLoopbackTarget === null) {
-        resourceIsLoopbackTarget = isLoopbackHost(currentUrl.hostname)
+        resourceIsLoopbackTarget = !blockLoopback && isLoopbackHost(currentUrl.hostname)
       }
 
       const resolvedAddrs = await assertUrlAllowed(currentUrl, {
         resourceIsLoopbackTarget,
         allowPrivateIp,
         allowInsecureHttp,
+        blockLoopback,
+        validateUrl,
         lookup,
         signal: combinedSignal,
       })

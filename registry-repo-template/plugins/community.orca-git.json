@@ -1,0 +1,55 @@
+{
+  "$schema": "../schemas/plugin-entry.schema.json",
+  "id": "community.orca-git",
+  "slug": "orcagit",
+  "repo": "Fanzy27/anywhereai-plugin-orca-git",
+  "githubRepoId": 894123456,
+  "githubOwnerId": 41234567,
+  "trustTier": "verified",
+  "capabilityTier": "high_risk_human_gate",
+  "categories": ["devtools", "agent"],
+  "tags": ["git", "worktree", "pr-review", "github", "gitlab"],
+  "maintainers": [
+    {
+      "github": "Fanzy27",
+      "githubUserId": 41234567
+    }
+  ],
+  "homepage": "https://github.com/Fanzy27/anywhereai-plugin-orca-git",
+  "license": "Apache-2.0",
+  "releaseChannel": {
+    "tagPattern": "^v\\d+\\.\\d+\\.\\d+$",
+    "signerWorkflow": ".github/workflows/release-plugin.yml",
+    "requireImmutableReleases": true,
+    "requireAttestation": true,
+    "indexingPolicy": "human_gate_every_release"
+  },
+  "localization": {
+    "zh": {
+      "name": "Orca Git & Worktree 工作流",
+      "summary": "每会话隔离 Git Worktree、沙箱 Webview Diff 检查器、六层加固 Git 动词与每项目 PR 审查 Bot。"
+    },
+    "en": {
+      "name": "Orca Git & Worktree DevOps",
+      "summary": "Isolated per-session Git worktrees, sandboxed Webview Diff inspector, hardened Git verbs, and per-project PR Reviewer Bot."
+    }
+  },
+  "latestVersion": "1.0.0",
+  "versions": [
+    {
+      "version": "1.0.0",
+      "pluginApiVersion": "1.0",
+      "engines": {
+        "anywhereai": ">=0.2.0",
+        "protocolFeatures": ["plugins.v1", "bot.templates.v1", "device.verbs.git.v1"]
+      },
+      "assetUrl": "https://github.com/Fanzy27/anywhereai-plugin-orca-git/releases/download/v1.0.0/orcagit-1.0.0.aaplug",
+      "assetSha256": "4f8d2b6c1a9e7f3051c8d4a2b6e90f1234567890abcdef1234567890abcdef12",
+      "manifestSha256": "9c3e1a7b5d2f80461a9e7f3051c8d4a2b6e90f1234567890abcdef1234567890",
+      "releaseTag": "v1.0.0",
+      "releaseAuthorUserId": 41234567,
+      "publishedAt": "2026-12-21T00:00:00Z",
+      "reviewed": true
+    }
+  ]
+}

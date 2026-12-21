@@ -4,7 +4,7 @@
  * `#/settings/onboarding` renders the first-run wizard as a full-screen layer.
  */
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { Activity, BarChart3, CalendarClock, Compass, Cloud, Database, LayoutDashboard, LayoutGrid, Palette, ShieldCheck, type LucideIcon } from 'lucide-react'
+import { Activity, BarChart3, CalendarClock, Compass, Cloud, Database, LayoutDashboard, LayoutGrid, Package, Palette, ShieldCheck, type LucideIcon } from 'lucide-react'
 import { Bell, Bot, CalendarDays, ChevronRight, FileText, Info, Mic, Plug, Radio, Search, Smartphone, AiMark, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { cx } from '../../ui'
@@ -21,6 +21,7 @@ import { Server } from './Server'
 import { useDemoMode, useLiveMode } from '../../lib/api'
 import { Agents } from './Agents'
 import { McpServers } from './McpServers'
+import { PluginsMarketplace } from './Plugins'
 import { MobileOnboarding } from './MobileOnboarding'
 import { Sources } from './Sources'
 import { Appearance } from './Appearance'
@@ -40,15 +41,16 @@ import { usePrefs, applyFontSize, getPrefs } from './prefs'
 import { openFeatureGuide } from '../../features/guide/guideModel'
 import { APP_VERSION } from './data'
 import { WORKBENCH_PATH, defaultWorkbenchText, parseWorkbench } from '../../lib/workbenchDoc'
-import { useHasActiveTodayWidgets, usePluginEnabled } from '../../kernel/uiRegistry'
+import { useHasActiveTodayWidgets, usePluginEnabled, useUiContributions } from '../../kernel/uiRegistry'
 
-export type SectionId = 'server' | 'devices' | 'agents' | 'mcp' | 'console' | 'tokens' | 'notifications' | 'autonomy' | 'daily' | 'sources' | 'home' | 'widgets' | 'voice' | 'appearance' | 'data' | 'about'
+export type SectionId = 'server' | 'devices' | 'agents' | 'mcp' | 'plugins' | 'console' | 'tokens' | 'notifications' | 'autonomy' | 'daily' | 'sources' | 'home' | 'widgets' | 'voice' | 'appearance' | 'data' | 'about'
 
 const ITEM_ICON: Record<SectionId, LucideIcon> = {
   server: Cloud,
   devices: Smartphone,
   agents: Bot,
   mcp: Plug,
+  plugins: Package,
   console: Activity,
   tokens: BarChart3,
   notifications: Bell,
@@ -65,7 +67,7 @@ const ITEM_ICON: Record<SectionId, LucideIcon> = {
 
 /** Legacy exports kept for backward compatibility. */
 export const COMMON_SETTINGS_IDS: readonly SectionId[] = ['devices', 'agents', 'server', 'notifications', 'appearance']
-export const ADVANCED_SETTINGS_IDS: readonly SectionId[] = ['mcp', 'console', 'tokens', 'autonomy', 'daily', 'sources', 'home', 'widgets', 'voice', 'data', 'about']
+export const ADVANCED_SETTINGS_IDS: readonly SectionId[] = ['mcp', 'plugins', 'console', 'tokens', 'autonomy', 'daily', 'sources', 'home', 'widgets', 'voice', 'data', 'about']
 
 const ADVANCED_SETTINGS_SET: ReadonlySet<string> = new Set(ADVANCED_SETTINGS_IDS)
 export function isAdvancedSettingsSection(section?: string): boolean {
@@ -74,7 +76,7 @@ export function isAdvancedSettingsSection(section?: string): boolean {
 
 /** Desktop 3-group flat scannable navigation (SET-03): eliminates blind-box 11-item fold and hides mobile-only `widgets`. */
 export const DESKTOP_SETTINGS_GROUPS: readonly { id: 'connect' | 'control' | 'app'; items: readonly SectionId[] }[] = [
-  { id: 'connect', items: ['devices', 'agents', 'mcp', 'sources', 'server'] },
+  { id: 'connect', items: ['devices', 'agents', 'mcp', 'plugins', 'sources', 'server'] },
   { id: 'control', items: ['notifications', 'autonomy', 'console', 'tokens', 'daily', 'home'] },
   { id: 'app', items: ['appearance', 'voice', 'data', 'about'] },
 ]
@@ -84,6 +86,7 @@ export const SETTINGS_SEARCH_KEYWORDS: Record<SectionId, string> = {
   devices: 'devices pair qr ssh relay computer phone rename offline 设备 配对 二维码 中转 电脑 手机 重命名',
   agents: 'agents bot model api key claude codex dsh memory digest embedding acp 模型 密钥 智能体 管家 记忆 摘要',
   mcp: 'mcp tools oauth server stdio http plugin 工具 插件 服务',
+  plugins: 'plugins marketplace registry sideload aaplug profile discover archived 插件 市场 注册表 侧载 保留数据',
   console: 'console status queue running jobs tasks 控制台 状态 任务 队列',
   tokens: 'tokens usage cost billing quota stats 用量 消耗 账单 统计',
   notifications: 'notifications quiet hours push briefs rules watchers alerts 通知 勿扰 安静时段 推送 简报 规则 提醒',
@@ -114,14 +117,14 @@ export function filterSettingsSections(
 }
 
 const GROUPS: { id: string; items: { id: SectionId; icon: LucideIcon }[] }[] = [
-  { id: 'connect', items: [{ id: 'server', icon: Cloud }, { id: 'devices', icon: Smartphone }, { id: 'agents', icon: Bot }, { id: 'mcp', icon: Plug }, { id: 'console', icon: Activity }, { id: 'tokens', icon: BarChart3 }] },
+  { id: 'connect', items: [{ id: 'server', icon: Cloud }, { id: 'devices', icon: Smartphone }, { id: 'agents', icon: Bot }, { id: 'mcp', icon: Plug }, { id: 'plugins', icon: Package }, { id: 'console', icon: Activity }, { id: 'tokens', icon: BarChart3 }] },
   { id: 'control', items: [{ id: 'notifications', icon: Bell }, { id: 'autonomy', icon: ShieldCheck }, { id: 'daily', icon: CalendarClock }, { id: 'sources', icon: Radio }] },
   { id: 'app', items: [{ id: 'home', icon: LayoutDashboard }, { id: 'widgets', icon: LayoutGrid }, { id: 'voice', icon: Mic }, { id: 'appearance', icon: Palette }, { id: 'data', icon: Database }, { id: 'about', icon: Info }] },
 ]
 
 /** Phone tile colours (iOS Settings style). */
 const TILE: Record<SectionId, string> = {
-  server: 't-blue', devices: 't-green', agents: 't-teal', mcp: 't-indigo', console: 't-orange', tokens: 't-violet',
+  server: 't-blue', devices: 't-green', agents: 't-teal', mcp: 't-indigo', plugins: 't-violet', console: 't-orange', tokens: 't-violet',
   notifications: 't-orange', autonomy: 't-indigo', daily: 't-violet', sources: 't-teal',
   home: 't-blue', widgets: 't-indigo', voice: 't-blue', appearance: 't-gray', data: 't-slate', about: 't-gray',
 }
@@ -131,6 +134,7 @@ const BODY: Record<SectionId, (go: PageProps['go'], query?: string) => ReactNode
   devices: (go) => <DevicesSection go={go} />,
   agents: (go, query) => <Agents go={go} query={query} />,
   mcp: (go) => <McpServers go={go} />,
+  plugins: (go) => <PluginsMarketplace go={go} />,
   console: (go) => <ConsolePage embedded go={go} />,
   tokens: (go) => <TokenUsageSettings go={go} />,
   notifications: (go) => <Notifications go={go} />,
@@ -156,14 +160,18 @@ function useSummaries(): Record<SectionId, string> {
   const hubOn = useLiveMode()
   const demo = useDemoMode()
   const { servers: mcpServers } = useMcpServers(hubOn)
+  const uiContribs = useUiContributions()
   const bad = sources.filter((s) => s.state === 'error').length
   const mcpAttention = mcpServers.filter((s) => s.enabled && (s.connectionStatus === 'error' || mcpAuthNeedsSignIn(s))).length
   const activeAgents = agents.filter((a) => a.state === 'working' || a.state === 'waiting_user' || a.state === 'blocked').length
+  const enabledPluginCount = uiContribs.enabledPluginIds.size
+  const totalPluginCount = enabledPluginCount + uiContribs.disabledPluginIds.size
   return {
     server: hubOn ? t('live.server.sum.on') : t('live.server.sum.off'),
     devices: hubOn ? t('settings.sum.devices', { n: devices.length, m: devices.filter((d) => d.state === 'online').length }) : t('live.server.sum.off'),
     agents: hubOn ? t('settings.sum.agents', { n: agents.length }) : t('live.server.sum.off'),
     mcp: !hubOn ? t('live.server.sum.off') : mcpAttention ? t('settings.sum.mcpIssue', { n: mcpServers.length, m: mcpAttention }) : t('settings.sum.mcp', { n: mcpServers.length }),
+    plugins: t('settings.sum.plugins', { enabled: enabledPluginCount, total: totalPluginCount }),
     console: hubOn ? t('settings.sum.console', { n: activeAgents }) : t('live.server.sum.off'),
     tokens: (hubOn || demo) ? t('settings.sum.tokens') : t('live.server.sum.off'),
     notifications: hubOn ? t('settings.sum.notificationsLive') : t('settings.sum.notificationsOff'),
@@ -277,7 +285,7 @@ export default function Page({ param, query, go }: PageProps) {
         </button></li>
       )
       const phoneSummary = (id: SectionId): string | undefined => {
-        if (id === 'devices' || id === 'agents' || id === 'mcp' || id === 'notifications' || id === 'autonomy' || id === 'appearance' || id === 'widgets' || id === 'voice' || id === 'about') {
+        if (id === 'devices' || id === 'agents' || id === 'mcp' || id === 'plugins' || id === 'notifications' || id === 'autonomy' || id === 'appearance' || id === 'widgets' || id === 'voice' || id === 'about') {
           return sums[id]
         }
         return undefined

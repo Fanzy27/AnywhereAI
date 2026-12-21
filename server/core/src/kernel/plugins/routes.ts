@@ -26,6 +26,8 @@ import { assertDevDirsWithinAllowedRoots, loadDevPluginsFromDirs } from './dev-l
 import type { PluginMcpGateway } from './mcp-gateway.ts'
 import type { PluginManager } from './manager.ts'
 import type { PluginMigrationService } from './migration.ts'
+import { inspectAaplugArchive, MAX_AAPLUG_ARCHIVE_BYTES } from './archive.ts'
+import type { PluginRegistryService } from './registry.ts'
 import type { SidecarHostManager } from './sidecar.ts'
 import type { PluginStorageService } from './storage.ts'
 import { injectionScopesForBotKind, type ToolEpochService } from './tool-epochs.ts'
@@ -36,7 +38,7 @@ const SessionIdParam = z.object({ id: Id })
 
 const InstallPluginBody = z.object({
   manifest: z.record(z.string(), z.unknown()),
-  trustTier: z.enum(['verified', 'community_local']).optional(),
+  trustTier: z.enum(['community_local']).optional(),
   enabled: z.boolean().optional(),
   config: z.record(z.string(), z.unknown()).optional(),
 })
@@ -77,6 +79,7 @@ export interface PluginRouteDeps {
   sidecars?: SidecarHostManager | undefined
   storage?: PluginStorageService | undefined
   migration?: PluginMigrationService | undefined
+  registry?: PluginRegistryService | undefined
   devPluginDirs?: string | undefined
   clientAuth: (req: FastifyRequest, need?: 'read' | 'write' | 'full') => Promise<Principal>
   chiefOrClientAuth: (req: FastifyRequest) => Promise<Principal>
@@ -301,7 +304,7 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
     const b = parse(InstallPluginBody, req.body ?? {})
     const installed = await plugins.installPlugin({
       manifest: b.manifest as unknown as PluginManifest,
-      ...(b.trustTier ? { trustTier: b.trustTier as PluginTrustTier } : {}),
+      trustTier: 'community_local',
       ...(b.enabled !== undefined ? { enabled: b.enabled } : {}),
       ...(b.config ? { config: b.config } : {}),
     })
@@ -970,6 +973,400 @@ export function registerPluginKernelRoutes(app: FastifyInstance, d: PluginRouteD
         method: res.method,
         cursorsReset: res.cursorsReset,
         resynced: res.resynced ?? {},
+      })
+      return res
+    },
+  )
+
+  // ── 9. Phase 5 GitHub-Native Plugin Marketplace, Sideloading, Kill-Switch, Archived Data & Profile ──
+  const requireRegistry = (): PluginRegistryService => {
+    if (!d.registry) {
+      throw new ProtocolError('E_UNSUPPORTED_METHOD', 'plugin marketplace registry is not configured')
+    }
+    return d.registry
+  }
+
+  const authedArchivePrincipals = new WeakMap<FastifyRequest, Principal>()
+  const archiveUploadPreParsing = async (req: FastifyRequest, _reply: unknown, payload: unknown) => {
+    d.rateLimitHit?.(`plugin_archive:${req.ip}`)
+    const p = await clientAuth(req, 'full')
+    authedArchivePrincipals.set(req, p)
+    return payload
+  }
+
+  const authedProfilePrincipals = new WeakMap<FastifyRequest, Principal>()
+  const profileImportPreParsing = async (req: FastifyRequest, _reply: unknown, payload: unknown) => {
+    d.rateLimitHit?.(`plugin_profile:${req.ip}`)
+    const p = await clientAuth(req, 'full')
+    authedProfilePrincipals.set(req, p)
+    return payload
+  }
+
+  // Max base64 body for a 50 MiB .aaplug archive (~67 MiB JSON envelope)
+  const MAX_AAPLUG_BASE64_BODY_LIMIT = Math.ceil((MAX_AAPLUG_ARCHIVE_BYTES * 4) / 3) + 512 * 1024
+  const MAX_PROFILE_IMPORT_BYTES = 512 * 1024
+  const MAX_CONCURRENT_ARCHIVE_UNPACKS = 2
+  let activeArchiveUnpacks = 0
+
+  const withArchiveUnpackSlot = async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (activeArchiveUnpacks >= MAX_CONCURRENT_ARCHIVE_UNPACKS) {
+      throw new ProtocolError('E_RATE_LIMITED', 'too many concurrent .aaplug archive inspections; retry shortly')
+    }
+    activeArchiveUnpacks++
+    try {
+      return await fn()
+    } finally {
+      activeArchiveUnpacks--
+    }
+  }
+
+  const decodeStrictBase64Archive = (rawBase64: string): Buffer => {
+    const clean = rawBase64.replace(/\s+/g, '')
+    if (!clean || clean.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) {
+      throw new ProtocolError('E_VALIDATION', 'archiveBase64 must be valid base64')
+    }
+    const buf = Buffer.from(clean, 'base64')
+    if (buf.byteLength === 0 || buf.byteLength > MAX_AAPLUG_ARCHIVE_BYTES) {
+      throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `archive exceeds maximum size of ${MAX_AAPLUG_ARCHIVE_BYTES} bytes`)
+    }
+    return buf
+  }
+
+  app.get('/api/v1/plugins/marketplace/discover', async (req) => {
+    const q = parse(
+      z.object({
+        search: z.string().max(200).optional(),
+        category: z.string().max(64).optional(),
+        tier: z.string().max(32).optional(),
+        refresh: z.enum(['true', 'false', '1', '0']).optional(),
+      }),
+      req.query ?? {},
+    )
+    const refresh = q.refresh === 'true' || q.refresh === '1'
+    await clientAuth(req, refresh ? 'write' : 'read')
+    const reg = requireRegistry()
+    return reg.buildDiscoverCatalog({
+      search: q.search,
+      category: q.category,
+      tier: q.tier,
+      refresh,
+    })
+  })
+
+  app.get('/api/v1/plugins/marketplace/sources', async (req) => {
+    await clientAuth(req, 'read')
+    const reg = requireRegistry()
+    return { sources: await reg.listSources() }
+  })
+
+  app.post('/api/v1/plugins/marketplace/sources', async (req, reply) => {
+    const p = await clientAuth(req, 'full')
+    const reg = requireRegistry()
+    const body = parse(
+      z.object({
+        sourceId: z.string().min(2).max(64),
+        name: z.string().min(1).max(120),
+        baseUrl: z.string().min(8).max(512),
+        publicKeys: z.record(z.string(), z.string().min(32).max(4096)),
+        mirrorUrls: z.array(z.string().min(8).max(512)).max(10).optional(),
+        enabled: z.boolean().optional(),
+      }).strict(),
+      req.body ?? {},
+    )
+    const source = await reg.upsertSource(body)
+    await audit(p, 'plugin.registry.source.upsert', 'registry_source', source.sourceId, {
+      baseUrl: source.baseUrl,
+      keyIds: Object.keys(source.publicKeys),
+    })
+    reply.code(201)
+    return { ok: true, source }
+  })
+
+  app.delete('/api/v1/plugins/marketplace/sources/:sourceId', async (req) => {
+    const p = await clientAuth(req, 'full')
+    const reg = requireRegistry()
+    const { sourceId } = parse(z.object({ sourceId: z.string().min(2).max(64) }), req.params)
+    const res = await reg.deleteSource(sourceId)
+    await audit(p, 'plugin.registry.source.delete', 'registry_source', sourceId, {})
+    return res
+  })
+
+  app.post('/api/v1/plugins/marketplace/sources/:sourceId/sync', async (req) => {
+    const p = await clientAuth(req, 'full')
+    const reg = requireRegistry()
+    const { sourceId } = parse(z.object({ sourceId: z.string().min(2).max(64) }), req.params)
+    const synced = await reg.syncIndex(sourceId)
+    await audit(p, 'plugin.registry.source.sync', 'registry_source', sourceId, {
+      serial: synced.index.serial,
+      pluginCount: synced.index.plugins.length,
+      expired: synced.expired,
+    })
+    return { ok: true, ...synced }
+  })
+
+  app.post(
+    '/api/v1/plugins/marketplace/preview',
+    { bodyLimit: MAX_AAPLUG_BASE64_BODY_LIMIT, preParsing: archiveUploadPreParsing },
+    async (req) => {
+      authedArchivePrincipals.get(req) ?? (await clientAuth(req, 'full'))
+      const reg = requireRegistry()
+      const body = parse(
+        z.object({
+          pluginId: z.string().min(3).max(85).optional(),
+          sourceId: z.string().min(2).max(64).optional(),
+          version: z.string().min(1).max(64).optional(),
+          repoSpec: z.string().min(3).max(260).optional(),
+          manifest: z.record(z.string(), z.unknown()).optional(),
+          archiveBase64: z.string().min(16).optional(),
+          origin: z.enum(['builtin', 'featured', 'registry', 'sideload_repo', 'sideload_archive']).optional(),
+        }).strict(),
+        req.body ?? {},
+      )
+
+      if (body.archiveBase64) {
+        return withArchiveUnpackSlot(async () => {
+          const archiveBuf = decodeStrictBase64Archive(body.archiveBase64!)
+          const inspected = await inspectAaplugArchive(archiveBuf)
+          return {
+            ok: true,
+            archiveSha256: inspected.archiveSha256,
+            manifestSha256: inspected.manifestSha256,
+            fileCount: inspected.fileCount,
+            totalExtractedBytes: inspected.totalExtractedBytes,
+            preview: reg.computeInstallImpactPreview(inspected.manifest, {
+              trustTier: 'community_local',
+              origin: 'sideload_archive',
+              reviewed: false,
+            }),
+          }
+        })
+      }
+
+      if (body.repoSpec) {
+        return withArchiveUnpackSlot(async () => {
+          const res = await reg.previewGitHubRepoSideload({ repoSpec: body.repoSpec! })
+          return { ok: true, ...res }
+        })
+      }
+
+      if (body.manifest) {
+        const serialized = JSON.stringify(body.manifest)
+        if (Buffer.byteLength(serialized, 'utf8') > 512 * 1024) {
+          throw new ProtocolError('E_PAYLOAD_TOO_LARGE', 'manifest payload exceeds 512 KiB limit')
+        }
+        const rawManifest = body.manifest as unknown as PluginManifest
+        // Never grant `official` trustTier to untrusted caller-supplied manifest JSON
+        return {
+          ok: true,
+          preview: reg.computeInstallImpactPreview(rawManifest, {
+            trustTier: 'community_local',
+            origin: body.origin === 'builtin' ? 'registry' : (body.origin ?? 'registry'),
+            reviewed: false,
+          }),
+        }
+      }
+
+      if (body.pluginId) {
+        const builtin = plugins.getBuiltinRegistration(body.pluginId)
+        if (builtin) {
+          return {
+            ok: true,
+            preview: reg.computeInstallImpactPreview(builtin.manifest, {
+              trustTier: 'official',
+              origin: 'builtin',
+              reviewed: true,
+            }),
+          }
+        }
+        const catalog = await reg.buildDiscoverCatalog({})
+        const featured = catalog.items.find((it) => it.id === body.pluginId && it.manifest)
+        if (featured?.manifest && featured.origin === 'featured') {
+          return {
+            ok: true,
+            preview: reg.computeInstallImpactPreview(featured.manifest, {
+              trustTier: featured.trustTier,
+              origin: 'featured',
+              reviewed: featured.reviewed,
+            }),
+          }
+        }
+        const res = await reg.previewRegistryPlugin({
+          pluginId: body.pluginId,
+          sourceId: body.sourceId,
+          version: body.version,
+        })
+        return { ok: true, ...res }
+      }
+
+      throw new ProtocolError('E_VALIDATION', 'provide pluginId, repoSpec, manifest, or archiveBase64 to compute install impact preview')
+    },
+  )
+
+  app.post('/api/v1/plugins/marketplace/install', async (req, reply) => {
+    const p = await clientAuth(req, 'full')
+    const reg = requireRegistry()
+    const body = parse(
+      z.object({
+        pluginId: z.string().min(3).max(85),
+        sourceId: z.string().min(2).max(64).optional(),
+        version: z.string().min(1).max(64).optional(),
+        confirmRisk: z.boolean().optional(),
+      }).strict(),
+      req.body ?? {},
+    )
+    if (plugins.getBuiltinRegistration(body.pluginId) || body.sourceId === 'featured-local') {
+      const res = await reg.installBuiltinOrFeatured({
+        pluginId: body.pluginId,
+        confirmRisk: body.confirmRisk,
+      })
+      await audit(p, 'plugin.marketplace.install', 'plugin', res.plugin.pluginId, {
+        origin: res.preview.origin,
+        version: res.plugin.version,
+      })
+      reply.code(201)
+      return { ok: true, ...res }
+    }
+    const res = await reg.installFromRegistry(body)
+    await audit(p, 'plugin.marketplace.install', 'plugin', res.plugin.pluginId, {
+      sourceId: body.sourceId ?? 'official',
+      version: res.plugin.version,
+      assetSha256: res.provenance.assetSha256,
+      githubRepoId: res.provenance.githubRepoId,
+      githubOwnerId: res.provenance.githubOwnerId,
+    })
+    reply.code(201)
+    return { ok: true, ...res }
+  })
+
+  app.post('/api/v1/plugins/marketplace/sideload/repo', async (req, reply) => {
+    const p = await clientAuth(req, 'full')
+    const reg = requireRegistry()
+    const body = parse(
+      z.object({
+        repoSpec: z.string().min(3).max(260),
+        confirmUntrusted: z.boolean().optional(),
+      }).strict(),
+      req.body ?? {},
+    )
+    const res = await reg.sideloadFromGitHubRepo(body)
+    await audit(p, 'plugin.sideload.repo', 'plugin', res.plugin.pluginId, {
+      repo: res.provenance.repo,
+      version: res.plugin.version,
+      assetSha256: res.provenance.assetSha256,
+    })
+    reply.code(201)
+    return { ok: true, ...res }
+  })
+
+  app.post(
+    '/api/v1/plugins/marketplace/sideload/archive',
+    { bodyLimit: MAX_AAPLUG_BASE64_BODY_LIMIT, preParsing: archiveUploadPreParsing },
+    async (req, reply) => {
+      const p = authedArchivePrincipals.get(req) ?? (await clientAuth(req, 'full'))
+      const reg = requireRegistry()
+      const body = parse(
+        z.object({
+          archiveBase64: z.string().min(16),
+          confirmUntrusted: z.boolean().optional(),
+        }).strict(),
+        req.body ?? {},
+      )
+      if (body.confirmUntrusted !== true) {
+        throw new ProtocolError(
+          'E_APPROVAL_REQUIRED',
+          'sideloading an unsigned .aaplug archive requires explicit risk acknowledgement (confirmUntrusted: true)',
+        )
+      }
+      const res = await withArchiveUnpackSlot(async () => {
+        const archiveBytes = decodeStrictBase64Archive(body.archiveBase64)
+        return reg.installFromArchiveBuffer({
+          archiveBytes,
+          confirmUntrusted: body.confirmUntrusted,
+        })
+      })
+      await audit(p, 'plugin.sideload.archive', 'plugin', res.plugin.pluginId, {
+        version: res.plugin.version,
+        assetSha256: res.provenance.assetSha256,
+      })
+      reply.code(201)
+      return { ok: true, ...res }
+    },
+  )
+
+  app.get('/api/v1/plugins/marketplace/revocations', async (req) => {
+    await clientAuth(req, 'read')
+    const reg = requireRegistry()
+    return { revocations: await reg.listRevocationAlerts() }
+  })
+
+  app.post('/api/v1/plugins/marketplace/revocations/check', async (req) => {
+    const p = await clientAuth(req, 'full')
+    const reg = requireRegistry()
+    const body = parse(
+      z.object({
+        sourceId: z.string().min(2).max(64).optional(),
+        force: z.boolean().optional(),
+      }).strict(),
+      req.body ?? {},
+    )
+    if (body.sourceId) {
+      const res = await reg.checkSourceRevocations(body.sourceId, { force: body.force })
+      await audit(p, 'plugin.revocations.check', 'registry_source', body.sourceId, {
+        notModified: res.notModified,
+        matchedCount: res.matched.length,
+        autoDisabled: res.autoDisabled,
+      })
+      return { ok: true, ...res }
+    }
+    const res = await reg.checkAllRevocations({ force: body.force })
+    await audit(p, 'plugin.revocations.check', 'registry_source', null, {
+      checkedSources: res.checkedSources,
+      matchedCount: res.matchedRevocations.length,
+      autoDisabled: res.autoDisabledPlugins,
+    })
+    return { ok: true, ...res }
+  })
+
+  app.get('/api/v1/plugins/archived-data', async (req) => {
+    await clientAuth(req, 'read')
+    const reg = requireRegistry()
+    return reg.listArchivedPluginData()
+  })
+
+  app.get('/api/v1/plugins/profile/export', async (req) => {
+    const p = await clientAuth(req, 'full')
+    const reg = requireRegistry()
+    const res = await reg.exportProfile()
+    await audit(p, 'plugin.profile.export', 'plugin', null, {
+      pluginCount: res.profile.plugins.length,
+      sourceCount: res.profile.registrySources.length,
+      scrubbedKeysCount: res.scrubbedKeysCount,
+    })
+    return { ok: true, ...res }
+  })
+
+  app.post(
+    '/api/v1/plugins/profile/import',
+    { bodyLimit: MAX_PROFILE_IMPORT_BYTES, preParsing: profileImportPreParsing },
+    async (req) => {
+      const p = authedProfilePrincipals.get(req) ?? (await clientAuth(req, 'full'))
+      const reg = requireRegistry()
+      const body = parse(
+        z.object({
+          profile: z.record(z.string(), z.unknown()),
+          dryRun: z.boolean().optional(),
+        }).strict(),
+        req.body ?? {},
+      )
+      const res = await reg.importProfile({
+        profile: body.profile,
+        dryRun: body.dryRun,
+      })
+      await audit(p, 'plugin.profile.import', 'plugin', null, {
+        dryRun: res.dryRun,
+        appliedCount: res.appliedCount,
+        skippedCount: res.skippedCount,
+        scrubbedKeysCount: res.scrubbedKeysCount,
       })
       return res
     },

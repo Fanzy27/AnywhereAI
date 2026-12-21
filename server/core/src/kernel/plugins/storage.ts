@@ -85,6 +85,15 @@ function assertSafePluginId(pluginId: string): string {
   return pluginId
 }
 
+function lstatOrNull(p: string): ReturnType<typeof lstatSync> | null {
+  try {
+    return lstatSync(p)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null
+    throw err
+  }
+}
+
 function assertWithinRoot(root: string, target: string): string {
   const absRoot = resolve(root)
   const absTarget = resolve(target)
@@ -92,18 +101,21 @@ function assertWithinRoot(root: string, target: string): string {
   if (!rel || rel.startsWith('..') || rel.includes(`..${sep}`) || isAbsolute(rel) || absTarget === absRoot) {
     throw new ProtocolError('E_FORBIDDEN', 'plugin storage path escaped isolated root')
   }
-  // Defense against symlinks placed inside `<AA_DATA_DIR>/plugins/` escaping to arbitrary host files.
+  // Defense against symlinks (including dangling symlinks) placed inside `<AA_DATA_DIR>/plugins/`.
+  const rootLst = lstatOrNull(absRoot)
+  if (rootLst?.isSymbolicLink()) {
+    throw new ProtocolError('E_FORBIDDEN', 'plugin storage root must not be a symlink')
+  }
   const realRoot = (() => {
-    try { return existsSync(absRoot) ? realpathSync(absRoot) : absRoot } catch { return absRoot }
+    try { return rootLst ? realpathSync(absRoot) : absRoot } catch { return absRoot }
   })()
-  if (existsSync(absTarget)) {
-    let lst
+  const targetLst = lstatOrNull(absTarget)
+  if (targetLst) {
+    if (targetLst.isSymbolicLink()) {
+      throw new ProtocolError('E_FORBIDDEN', 'symlinks are forbidden in plugin storage')
+    }
     let realTarget: string
     try {
-      lst = lstatSync(absTarget)
-      if (lst.isSymbolicLink()) {
-        throw new ProtocolError('E_FORBIDDEN', 'symlinks are forbidden in plugin storage')
-      }
       realTarget = realpathSync(absTarget)
     } catch (err) {
       if (err instanceof ProtocolError) throw err
@@ -114,15 +126,16 @@ function assertWithinRoot(root: string, target: string): string {
       throw new ProtocolError('E_FORBIDDEN', 'plugin storage realpath escaped isolated root')
     }
   } else {
-    // Walk up to nearest existing ancestor to catch symlinked intermediate directories
+    // Walk up to nearest existing ancestor via lstat (catches dangling symlinks on intermediate segments too!)
     let cur = dirname(absTarget)
     while (cur && cur !== dirname(cur)) {
-      if (existsSync(cur)) {
+      const ancLst = lstatOrNull(cur)
+      if (ancLst) {
+        if (ancLst.isSymbolicLink()) {
+          throw new ProtocolError('E_FORBIDDEN', 'symlinks are forbidden in plugin storage')
+        }
         let realAncestor: string
         try {
-          if (lstatSync(cur).isSymbolicLink()) {
-            throw new ProtocolError('E_FORBIDDEN', 'symlinks are forbidden in plugin storage')
-          }
           realAncestor = realpathSync(cur)
         } catch (err) {
           if (err instanceof ProtocolError) throw err
@@ -141,12 +154,17 @@ function assertWithinRoot(root: string, target: string): string {
   return absTarget
 }
 
-function dirByteSize(dir: string): number {
-  if (!existsSync(dir)) return 0
+const MAX_DIR_SIZE_DEPTH = 32
+
+function dirByteSize(dir: string, depth = 0): number {
+  if (depth > MAX_DIR_SIZE_DEPTH) return 0
+  const lst = lstatOrNull(dir)
+  if (!lst || lst.isSymbolicLink() || !lst.isDirectory()) return 0
   let total = 0
   for (const ent of readdirSync(dir, { withFileTypes: true })) {
+    if (ent.isSymbolicLink()) continue
     const full = join(dir, ent.name)
-    if (ent.isDirectory()) total += dirByteSize(full)
+    if (ent.isDirectory()) total += dirByteSize(full, depth + 1)
     else if (ent.isFile()) {
       try { total += statSync(full).size } catch { /* ignore concurrent unlink */ }
     }
@@ -198,6 +216,12 @@ export class PluginStorageService {
   getPluginRuntimeDir(pluginId: string): string {
     const safe = assertSafePluginId(pluginId)
     const root = join(this.dataDir, 'plugins', 'runtime')
+    return assertWithinRoot(root, join(root, safe))
+  }
+
+  getPluginInstalledDir(pluginId: string): string {
+    const safe = assertSafePluginId(pluginId)
+    const root = join(this.dataDir, 'plugins', 'installed')
     return assertWithinRoot(root, join(root, safe))
   }
 
@@ -693,11 +717,16 @@ export class PluginStorageService {
     }
   }
 
-  /** Remove physical SQLite, blob, and runtime directories for `pluginId` (call AFTER transaction commit). */
+  /** Remove physical SQLite, blob, runtime, and installed code directories for `pluginId` (call AFTER transaction commit). */
   cleanupPluginFiles(pluginId: string): void {
     assertSafePluginId(pluginId)
     this.closeSqlite(pluginId)
-    for (const dir of [this.getPluginDataDir(pluginId), this.getPluginBlobsDir(pluginId), this.getPluginRuntimeDir(pluginId)]) {
+    for (const dir of [
+      this.getPluginDataDir(pluginId),
+      this.getPluginBlobsDir(pluginId),
+      this.getPluginRuntimeDir(pluginId),
+      this.getPluginInstalledDir(pluginId),
+    ]) {
       try { rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ }
     }
   }

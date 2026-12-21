@@ -1,4 +1,6 @@
 /** Shared wiring for `main.ts` (production) and `dev.ts`: migrations, admin/setup, hub, HTTP server, maintenance timers, and one `stop()` that undoes all of it. Own work. */
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { FastifyInstance } from 'fastify'
 import { PROTOCOL_VERSION } from '@anywhereai/protocol'
 import type { Config } from './config.ts'
@@ -55,8 +57,10 @@ import type { ProjectBotBindingService } from './kernel/project-bot-bindings.ts'
 import type { WorkspaceAllocationService } from './kernel/workspace-allocations.ts'
 import {
   loadDevPluginsFromDirs,
+  loadFeaturedManifestFromDir,
   type PluginManager,
   type PluginMcpGateway,
+  type PluginRegistryService,
   type PluginStorageService,
   type SidecarHostManager,
   type ToolEpochService,
@@ -69,7 +73,7 @@ import { createAnywhereDailyPlugin } from './plugins/anywhere-daily/index.ts'
 import { createAnywhereDocsPlugin } from './plugins/anywhere-docs/index.ts'
 import { upgradeBotsForPluginManifest } from './bots/template-upgrades.ts'
 
-export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; workLinks: WorkLinkService; outbox: KernelOutboxService; botHandoffs: BotHandoffService; botKvMemory: BotKvMemoryService; projectBotBindings: ProjectBotBindingService; workspaces: WorkspaceAllocationService; plugins: PluginManager; pluginStorage: PluginStorageService; sidecars: SidecarHostManager; toolEpochs: ToolEpochService; pluginGateway: PluginMcpGateway; chief: ChiefService; watchers: WatchersService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; botOrg: BotOrgService; botRegistry: BotRegistryService; botInjection: BotInjectionService; externalBots: ExternalBotService; builtinBotRules: BuiltinBotRulesService; speech: HubSpeechService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; memoryDistiller?: NightlyMemoryDistiller; docEmbedder?: DocEmbedder; stop(): Promise<void> }
+export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; workLinks: WorkLinkService; outbox: KernelOutboxService; botHandoffs: BotHandoffService; botKvMemory: BotKvMemoryService; projectBotBindings: ProjectBotBindingService; workspaces: WorkspaceAllocationService; plugins: PluginManager; pluginStorage: PluginStorageService; sidecars: SidecarHostManager; pluginRegistry: PluginRegistryService; toolEpochs: ToolEpochService; pluginGateway: PluginMcpGateway; chief: ChiefService; watchers: WatchersService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; botOrg: BotOrgService; botRegistry: BotRegistryService; botInjection: BotInjectionService; externalBots: ExternalBotService; builtinBotRules: BuiltinBotRulesService; speech: HubSpeechService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; memoryDistiller?: NightlyMemoryDistiller; docEmbedder?: DocEmbedder; stop(): Promise<void> }
 
 /** Print the one-time setup token. Goes to the server log exactly once; nothing else ever logs it. */
 export function printSetupToken(log: Log, raw: string): void {
@@ -79,7 +83,7 @@ export function printSetupToken(log: Log, raw: string): void {
 }
 
 /** `tokenizer`: undefined = try nodejieba (optional dependency); `false` = none (simple tsvector + substring only). `docNow` = clock of the document write limiter (tests). */
-export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: boolean; tokenizer?: Tokenizer | false; docNow?: () => number; summarizer?: Summarizer; chiefNow?: () => number; embedder?: EmbeddingClient; llmFetch?: typeof fetch; watcherFetch?: SafeFetchImpl; allowLoopbackWatchers?: boolean; externalWebhookFetch?: typeof fetch; allowLoopbackExternalWebhooks?: boolean; externalSweepIntervalMs?: number } = {}): Promise<Core> {
+export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: boolean; tokenizer?: Tokenizer | false; docNow?: () => number; summarizer?: Summarizer; chiefNow?: () => number; embedder?: EmbeddingClient; llmFetch?: typeof fetch; watcherFetch?: SafeFetchImpl; allowLoopbackWatchers?: boolean; externalWebhookFetch?: typeof fetch; allowLoopbackExternalWebhooks?: boolean; externalSweepIntervalMs?: number; hostVersion?: string; pluginRegistryUrl?: string; pluginRegistryPinnedKeys?: Readonly<Record<string, string>>; pluginRegistryFetch?: typeof fetch; allowLoopbackPluginRegistry?: boolean; pluginRevokedPollMs?: number; startRevocationPoller?: boolean } = {}): Promise<Core> {
   const mig = await runMigrations(db, { pgvector: cfg.AA_PGVECTOR })
   if (mig.deferred.length > 0) log.info({ deferred: mig.deferred }, 'conditional migrations not applied (AA_PGVECTOR is off)')
   const auth = new AuthService(db, log, { adminToken: cfg.AA_ADMIN_TOKEN, pairingCodeTtlSec: cfg.AA_PAIRING_TTL_SEC, serverVersion: PROTOCOL_VERSION, setupMaxFailures: cfg.AA_SETUP_MAX_FAILURES, setupLockSec: cfg.AA_SETUP_LOCK_SEC })
@@ -89,7 +93,21 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   const sseReplay = new SseReplayStore(db, log)
   await sseReplay.init()
   const fanout = new Fanout({ coalesceMs: cfg.AA_COALESCE_MS, maxBacklog: cfg.AA_STREAM_MAX_BACKLOG, maxBuffered: 5_000 }, sseReplay)
-  const hub = new Hub({ db, log, cfg, auth, store, fanout, serverVersion: PROTOCOL_VERSION })
+  const hub = new Hub({
+    db,
+    log,
+    cfg,
+    auth,
+    store,
+    fanout,
+    serverVersion: PROTOCOL_VERSION,
+    hostVersion: opts.hostVersion,
+    pluginRegistryUrl: opts.pluginRegistryUrl,
+    pluginRegistryPinnedKeys: opts.pluginRegistryPinnedKeys,
+    pluginRegistryFetch: opts.pluginRegistryFetch,
+    allowLoopbackPluginRegistry: opts.allowLoopbackPluginRegistry,
+    pluginRevokedPollMs: opts.pluginRevokedPollMs,
+  })
   hub.sseReplay = sseReplay
   const attachments = new AttachmentStore({ db, cfg, now: opts.chiefNow })
   hub.attachments = attachments
@@ -238,6 +256,12 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
           'anywhere.docs': { enabled: hub.plugins.isActiveOrUnbootstrapped('anywhere.docs') },
         },
       }).catch(() => undefined)
+      if (opts.startRevocationPoller === true || (opts.startRevocationPoller !== false && opts.listen !== false)) {
+        hub.registerDeviceReconnectRevocationSync(
+          deviceId,
+          hub.pluginRegistry.checkAllRevocations().catch(() => undefined),
+        )
+      }
     }
   })
   const projects = new ProjectsService({ db, hub, cfg, log, tokenize })
@@ -355,6 +379,32 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   })
   void offPluginFanout
   await hub.plugins.bootstrap()
+  await hub.pluginRegistry.bootstrap()
+  // Register repo-shipped flagship community showcase plugins for Discover (strictly non-builtin community tier)
+  const repoRootDir = resolve(fileURLToPath(new URL('../../../', import.meta.url)))
+  for (const rel of ['plugins/community-orca-git', 'plugins/community-literature']) {
+    const featured = loadFeaturedManifestFromDir(join(repoRootDir, rel))
+    if (featured) hub.pluginRegistry.registerFeaturedPlugin(featured)
+  }
+  // Register archived-data table row count providers for the 5 official built-in plugins
+  const countTables = async (tables: readonly string[]): Promise<Record<string, number>> => {
+    const out: Record<string, number> = {}
+    for (const tbl of tables) {
+      const r = await db.query<{ c: string }>(`SELECT count(*)::text AS c FROM ${tbl}`).catch(() => ({ rows: [{ c: '0' }] }))
+      out[tbl] = Number(r.rows[0]?.c ?? 0)
+    }
+    return out
+  }
+  hub.pluginRegistry.registerBuiltinTableStatsProvider('anywhere.reports', () =>
+    countTables(['periodic_report_runs', 'report_worker_sessions', 'daily_digest_settings']))
+  hub.pluginRegistry.registerBuiltinTableStatsProvider('anywhere.sources', () =>
+    countTables(['information_sources', 'source_events', 'source_windows', 'task_candidates']))
+  hub.pluginRegistry.registerBuiltinTableStatsProvider('anywhere.inbox', () =>
+    countTables(['proposals', 'acceptances', 'acceptance_tickets']))
+  hub.pluginRegistry.registerBuiltinTableStatsProvider('anywhere.daily', () =>
+    countTables(['daily_todos', 'daily_events', 'reminders', 'calendar_sync_accounts']))
+  hub.pluginRegistry.registerBuiltinTableStatsProvider('anywhere.docs', () =>
+    countTables(['documents', 'changesets', 'document_revisions', 'document_assets']))
   // Start projects, botOrg, and botRegistry AFTER plugins.bootstrap() so persisted `anywhere.docs` disabled state
   // is already active and no Vault config.md / bots/org.md backfill runs when Docs is disabled.
   await projects.start()
@@ -394,7 +444,17 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
     calendarSync.start()
   }
   analytics.start()
-  if (opts.listen !== false) await app.listen({ host: cfg.AA_HOST, port: cfg.AA_PORT })
+  if (opts.listen !== false) {
+    try {
+      await app.listen({ host: cfg.AA_HOST, port: cfg.AA_PORT })
+    } catch (err) {
+      hub.pluginRegistry.stop()
+      throw err
+    }
+  }
+  if (opts.startRevocationPoller === true || (opts.startRevocationPoller !== false && opts.listen !== false)) {
+    hub.pluginRegistry.startRevocationPoller()
+  }
   let stopped = false
   const withStopBudget = async (task: Promise<unknown> | undefined, ms: number): Promise<void> => {
     if (!task) return
@@ -412,11 +472,12 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
     }
   }
   return {
-    db, auth, store, hub, workLinks: hub.workLinks, outbox: hub.outbox, botHandoffs: hub.botHandoffs, botKvMemory: hub.botKvMemory, projectBotBindings: hub.projectBotBindings, workspaces: hub.workspaces, plugins: hub.plugins, pluginStorage: hub.pluginStorage, sidecars: hub.sidecars, toolEpochs: hub.toolEpochs, pluginGateway: hub.pluginGateway, chief, watchers, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, botOrg, botRegistry, botInjection, externalBots, builtinBotRules, speech, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, memoryDistiller, docEmbedder,
+    db, auth, store, hub, workLinks: hub.workLinks, outbox: hub.outbox, botHandoffs: hub.botHandoffs, botKvMemory: hub.botKvMemory, projectBotBindings: hub.projectBotBindings, workspaces: hub.workspaces, plugins: hub.plugins, pluginStorage: hub.pluginStorage, sidecars: hub.sidecars, pluginRegistry: hub.pluginRegistry, toolEpochs: hub.toolEpochs, pluginGateway: hub.pluginGateway, chief, watchers, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, botOrg, botRegistry, botInjection, externalBots, builtinBotRules, speech, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, memoryDistiller, docEmbedder,
     async stop() {
       if (stopped) return
       stopped = true
       speech.stop()
+      hub.pluginRegistry.stop()
       offMcpOnline()
       offPluginFanout()
       botOrg.stop()

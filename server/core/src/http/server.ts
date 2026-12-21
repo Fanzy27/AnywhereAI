@@ -502,6 +502,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     sidecars: hub.sidecars,
     storage: hub.pluginStorage,
     migration: hub.pluginMigration,
+    registry: hub.pluginRegistry,
     devPluginDirs: cfg.AA_PLUGIN_DEV_DIRS,
     clientAuth,
     chiefOrClientAuth: promptCompileAuth,

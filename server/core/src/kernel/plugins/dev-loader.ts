@@ -75,7 +75,7 @@ export function assertDevDirsWithinAllowedRoots(requestedRaw: string, allowedRaw
     const ok = allowedRoots.some((root) => {
       if (realDir === root) return true
       const rel = relative(root, realDir)
-      return Boolean(rel && !rel.startsWith('..') && !rel.includes(`..${sep}`))
+      return Boolean(rel && !isAbsolute(rel) && !rel.startsWith('..') && !rel.includes(`..${sep}`))
     })
     if (!ok) {
       throw new ProtocolError('E_FORBIDDEN', `requested dev plugin dir "${dir}" is outside configured AA_PLUGIN_DEV_DIRS`)

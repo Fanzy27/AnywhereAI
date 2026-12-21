@@ -45,7 +45,7 @@ export type {
   WorkspaceViewerContribution,
 }
 import type { SqlRunner, Tx } from '../../db/pool.ts'
-import { satisfiesHostEngine } from './semver.ts'
+import { isStrictSemverVersion, satisfiesHostEngine } from './semver.ts'
 
 export type PluginTrustTier = 'official' | 'verified' | 'community_local'
 export type BackendRuntimeKind = 'builtin-inproc' | 'out-of-proc-sidecar' | 'none'
@@ -568,7 +568,7 @@ export function validatePluginManifest(
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
     throw new ProtocolError('E_VALIDATION', 'plugin manifest must be an object')
   }
-  if (typeof manifest.id !== 'string' || !PLUGIN_ID_RE.test(manifest.id)) {
+  if (typeof manifest.id !== 'string' || !PLUGIN_ID_RE.test(manifest.id) || manifest.id.includes('..')) {
     throw new ProtocolError('E_VALIDATION', `invalid plugin id "${String((manifest as { id?: unknown }).id)}"`, { pluginId: String((manifest as { id?: unknown }).id ?? '') })
   }
   if (trustTier !== 'official' && manifest.id.startsWith('anywhere.')) {
@@ -579,8 +579,8 @@ export function validatePluginManifest(
   if (typeof manifest.slug !== 'string' || !PLUGIN_SLUG_RE.test(manifest.slug)) {
     throw new ProtocolError('E_VALIDATION', `invalid plugin slug "${String((manifest as { slug?: unknown }).slug)}"`, { slug: String((manifest as { slug?: unknown }).slug ?? '') })
   }
-  if (typeof manifest.version !== 'string' || !manifest.version.trim() || manifest.version.length > 64) {
-    throw new ProtocolError('E_VALIDATION', 'plugin version is required', { pluginId: manifest.id })
+  if (typeof manifest.version !== 'string' || !manifest.version.trim() || manifest.version.length > 64 || !isStrictSemverVersion(manifest.version)) {
+    throw new ProtocolError('E_VALIDATION', `invalid plugin SemVer version "${String((manifest as { version?: unknown }).version ?? '')}"`, { pluginId: manifest.id })
   }
   if (!manifest.runtime || typeof manifest.runtime !== 'object' || Array.isArray(manifest.runtime)) {
     throw new ProtocolError('E_VALIDATION', `plugin "${manifest.id}" manifest is missing runtime object`, { pluginId: manifest.id })

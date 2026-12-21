@@ -115,6 +115,7 @@ export class PluginManager {
   storage: PluginStorageService | undefined
   sidecars: SidecarHostManager | undefined
   onPluginUpgraded: ((prev: InstalledPluginRecord, next: InstalledPluginRecord) => Promise<void> | void) | undefined
+  revocationGuard: ((pluginId: string, version: string, opts?: { assetSha256?: string | null; builtin?: boolean }) => Promise<void> | void) | undefined
 
   private readonly builtins = new Map<string, BuiltinPluginRegistration>()
   private readonly records = new Map<string, InstalledPluginRecord>()
@@ -398,6 +399,9 @@ export class PluginManager {
     const trustTier: PluginTrustTier = builtinReg?.trustTier ?? input.trustTier ?? 'community_local'
     const effectiveManifest: PluginManifest = builtinReg ? builtinReg.manifest : input.manifest
     validatePluginManifest(effectiveManifest, trustTier, { ...(this.hostVersion ? { hostVersion: this.hostVersion } : {}) })
+    if (!builtinReg && this.revocationGuard) {
+      await this.revocationGuard(effectiveManifest.id, effectiveManifest.version, { builtin: false })
+    }
     const previousRecord = this.records.get(effectiveManifest.id)
 
     // Ensure slug does not collide with a different plugin_id
@@ -437,6 +441,10 @@ export class PluginManager {
     const enabled = input.enabled !== false
     const now = this.now()
     const configJson = input.config ?? {}
+
+    if (previousRecord?.runtimeKind === 'out-of-proc-sidecar') {
+      await this.sidecars?.stop(effectiveManifest.id).catch(() => undefined)
+    }
 
     const row = (await this.db.query<InstalledPluginRow>(
       `INSERT INTO installed_plugins (
@@ -528,11 +536,14 @@ export class PluginManager {
     if (!existing) {
       throw new ProtocolError('E_NOT_FOUND', `plugin "${pluginId}" not found`, { pluginId })
     }
+    const builtinReg = this.builtins.get(pluginId)
+    if (!builtinReg && this.revocationGuard) {
+      await this.revocationGuard(pluginId, existing.version, { builtin: false })
+    }
     if (existing.enabled && existing.installed && existing.dataState === 'active') {
       return existing
     }
     const now = this.now()
-    const builtinReg = this.builtins.get(pluginId)
     const row = await this.db.tx(async (tx: Tx) => {
       const updated = (await tx.query<InstalledPluginRow>(
         `UPDATE installed_plugins
@@ -632,9 +643,11 @@ export class PluginManager {
       if (mode === 'purge') {
         await builtinReg?.purge?.(tx)
         await this.storage?.purgePluginDbRows(pluginId, tx)
-        // Clear sidecar placement state (including local_exec_confirmed_at, endpoint, crash history) so purged
-        // plugins never retain stale local-execution approvals or endpoints across reinstall.
+        // Clear sidecar placement state (including local_exec_confirmed_at, endpoint, crash history), provenance,
+        // and per-plugin revocation alerts so purged plugins never retain stale approvals or metadata.
         await tx.query(`DELETE FROM plugin_placements WHERE plugin_id = $1`, [pluginId])
+        await tx.query(`DELETE FROM plugin_provenance WHERE plugin_id = $1`, [pluginId])
+        await tx.query(`DELETE FROM plugin_revocation_state WHERE plugin_id = $1`, [pluginId])
         purgedSnapshots = await this.snapshots.purgePlugin(pluginId, tx, { deferCacheEvict: true })
         const ovRes = await tx.query(`DELETE FROM session_plugin_overrides WHERE plugin_id = $1`, [pluginId])
         purgedOverrides = ovRes.rowCount ?? 0
@@ -707,15 +720,44 @@ export class PluginManager {
     if (!existing) {
       throw new ProtocolError('E_NOT_FOUND', `plugin "${pluginId}" not found`, { pluginId })
     }
+    if (existing.dataState === 'purged') {
+      throw new ProtocolError('E_CONFLICT', `cannot update config for purged plugin "${pluginId}"`, { pluginId })
+    }
+    const forbiddenKeys = new Set(['__proto__', 'constructor', 'prototype'])
+    const assertSafeConfig = (val: unknown, depth = 0): void => {
+      if (depth > 16) {
+        throw new ProtocolError('E_VALIDATION', 'plugin config exceeds maximum nesting depth (16)')
+      }
+      if (!val || typeof val !== 'object') return
+      if (Array.isArray(val)) {
+        for (const item of val) assertSafeConfig(item, depth + 1)
+        return
+      }
+      for (const k of Object.keys(val as Record<string, unknown>)) {
+        if (forbiddenKeys.has(k)) {
+          throw new ProtocolError('E_FORBIDDEN', `forbidden plugin config key "${k}"`)
+        }
+        assertSafeConfig((val as Record<string, unknown>)[k], depth + 1)
+      }
+    }
+    assertSafeConfig(patch)
     const now = this.now()
-    const merged = { ...existing.config, ...patch }
+    const merged: Record<string, unknown> = { ...existing.config }
+    for (const [k, v] of Object.entries(patch)) {
+      if (forbiddenKeys.has(k)) continue
+      merged[k] = v
+    }
+    const serialized = JSON.stringify(merged)
+    if (Buffer.byteLength(serialized, 'utf8') > 64 * 1024) {
+      throw new ProtocolError('E_PAYLOAD_TOO_LARGE', 'plugin config exceeds 64 KiB limit')
+    }
     const row = (await this.db.query<InstalledPluginRow>(
       `UPDATE installed_plugins
           SET config_json = $2::jsonb,
               updated_at = $3
         WHERE plugin_id = $1
         RETURNING *`,
-      [pluginId, JSON.stringify(merged), now],
+      [pluginId, serialized, now],
     )).rows[0]!
     const rec = rowToRecord(row, this.builtins.has(pluginId))
     this.records.set(pluginId, rec)
